@@ -9,7 +9,7 @@ use nyxia_vfs::{
     CancelToken, ProgressPhase, ProgressSnapshot, SzvdOptions, SzvdReader, SzvdWriter, VfsError,
 };
 
-use crate::library::{encode_hex, format_iec_bytes};
+use crate::library::{ScanResult, encode_hex, format_iec_bytes, scan_library_dirs};
 use crate::smoke::{self, SmokeReport, VulkanDeviceSummary};
 
 /// Kind of background `.szvd` or Vulkan job.
@@ -50,7 +50,7 @@ enum JobEvent {
 pub struct ActiveJobState {
     pub kind: JobKind,
     pub target_label: String,
-    pub library_entry_index: Option<usize>,
+    pub library_entry_path: Option<PathBuf>,
     pub transfer_started_at: Option<Instant>,
     pub snapshot: ProgressSnapshot,
     pub mb_per_sec: f64,
@@ -85,6 +85,16 @@ impl ActiveJobState {
 enum AuxEvent {
     DevicesProbed(Vec<VulkanDeviceSummary>),
     SmokeFinished { result: Result<SmokeReport, String> },
+    LibraryScanned(ScanResult),
+}
+
+/// Returned updates from polling background workers.
+#[derive(Default)]
+pub struct PollResults {
+    pub probed_devices: Option<Vec<VulkanDeviceSummary>>,
+    pub smoke_result: Option<Result<SmokeReport, String>>,
+    pub verify_done: Option<(Option<PathBuf>, JobCompletion)>,
+    pub library_scanned: Option<ScanResult>,
 }
 
 /// Owns background `.szvd` jobs and non-blocking GPU probe/smoke workers.
@@ -200,13 +210,13 @@ impl JobManager {
         file: PathBuf,
         base: Option<PathBuf>,
         threads: Option<usize>,
-        library_entry_index: Option<usize>,
+        library_entry_path: Option<PathBuf>,
     ) {
         let label = file.display().to_string();
         self.spawn_job(
             JobKind::Verify,
             label,
-            library_entry_index,
+            library_entry_path,
             move |cancel, tx| {
                 let reader = SzvdReader::open(&file)?;
                 let report = if let Some(base_path) = base {
@@ -255,11 +265,21 @@ impl JobManager {
         });
     }
 
+    /// Scan configured library directories on a background thread.
+    pub fn scan_library_async(&mut self, dirs: Vec<PathBuf>) {
+        let (tx, rx) = mpsc::channel();
+        self.aux_rx.push(rx);
+        thread::spawn(move || {
+            let scan = scan_library_dirs(&dirs);
+            let _ = tx.send(AuxEvent::LibraryScanned(scan));
+        });
+    }
+
     fn spawn_job<F>(
         &mut self,
         kind: JobKind,
         target_label: String,
-        library_entry_index: Option<usize>,
+        library_entry_path: Option<PathBuf>,
         work: F,
     ) where
         F: FnOnce(CancelToken, mpsc::Sender<JobEvent>) -> Result<String, VfsError> + Send + 'static,
@@ -273,7 +293,7 @@ impl JobManager {
         self.active_job = Some(ActiveJobState {
             kind,
             target_label,
-            library_entry_index,
+            library_entry_path,
             transfer_started_at: None,
             snapshot: ProgressSnapshot::default(),
             mb_per_sec: 0.0,
@@ -294,16 +314,10 @@ impl JobManager {
         });
     }
 
-    /// Poll worker channels and return any newly completed device probe / smoke results
-    /// and optional `(library_entry_index, completion)` verification result.
-    pub fn poll(
-        &mut self,
-    ) -> (
-        Option<Vec<VulkanDeviceSummary>>,
-        Option<Result<SmokeReport, String>>,
-        Option<(Option<usize>, JobCompletion)>,
-    ) {
-        let mut verify_done = None;
+    /// Poll worker channels and return any newly completed device probe,
+    /// library scan, smoke test, or verification results.
+    pub fn poll(&mut self) -> PollResults {
+        let mut results = PollResults::default();
 
         if let Some(rx) = &self.job_rx {
             while let Ok(evt) = rx.try_recv() {
@@ -330,7 +344,8 @@ impl JobManager {
                             };
                             job.finished = Some(completion.clone());
                             if job.kind == JobKind::Verify {
-                                verify_done = Some((job.library_entry_index, completion));
+                                results.verify_done =
+                                    Some((job.library_entry_path.clone(), completion));
                             }
                         }
                     }
@@ -345,18 +360,20 @@ impl JobManager {
             self.job_rx = None;
         }
 
-        let mut probed_devices = None;
-        let mut smoke_result = None;
         self.aux_rx.retain(|rx| {
             let mut keep = true;
             while let Ok(evt) = rx.try_recv() {
                 match evt {
                     AuxEvent::DevicesProbed(devs) => {
-                        probed_devices = Some(devs);
+                        results.probed_devices = Some(devs);
                         keep = false;
                     }
                     AuxEvent::SmokeFinished { result } => {
-                        smoke_result = Some(result);
+                        results.smoke_result = Some(result);
+                        keep = false;
+                    }
+                    AuxEvent::LibraryScanned(scan) => {
+                        results.library_scanned = Some(scan);
                         keep = false;
                     }
                 }
@@ -364,7 +381,7 @@ impl JobManager {
             keep
         });
 
-        (probed_devices, smoke_result, verify_done)
+        results
     }
 }
 
@@ -436,7 +453,7 @@ pub fn synthetic_showcase_job() -> ActiveJobState {
     ActiveJobState {
         kind: JobKind::Pack,
         target_label: "./samples/homebrew_demo -> ./library/homebrew_demo.szvd".to_string(),
-        library_entry_index: None,
+        library_entry_path: None,
         transfer_started_at: Some(Instant::now()),
         snapshot: ProgressSnapshot {
             phase: ProgressPhase::Packing,

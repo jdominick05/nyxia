@@ -152,7 +152,7 @@ pub fn load_config(path: &Path) -> (NyxiaConfig, ConfigStorageStatus) {
     }
 }
 
-/// Persist `cfg` to `path` as pretty-printed JSON.
+/// Persist `cfg` to `path` as pretty-printed JSON via a temp file + rename.
 pub fn save_config(path: &Path, cfg: &NyxiaConfig) -> Result<(), String> {
     let mut normalized = cfg.clone();
     normalized.normalize();
@@ -164,8 +164,14 @@ pub fn save_config(path: &Path, cfg: &NyxiaConfig) -> Result<(), String> {
         fs::create_dir_all(parent)
             .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
     }
-    fs::write(path, format!("{json}\n"))
-        .map_err(|e| format!("failed to write {}: {e}", path.display()))
+    let tmp_path = path.with_extension("json.tmp");
+    fs::write(&tmp_path, format!("{json}\n"))
+        .map_err(|e| format!("failed to write {}: {e}", tmp_path.display()))?;
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("failed to replace {}: {err}", path.display()));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -233,5 +239,26 @@ mod tests {
             p.file_name().and_then(|s| s.to_str()),
             Some(CONFIG_FILENAME)
         );
+    }
+
+    #[test]
+    fn corrupt_json_returns_in_memory_fallback_with_reason_and_save_leaves_no_tmp() {
+        let path = temp_config_path("corrupt");
+        fs::write(&path, "{not valid json").expect("write corrupt config");
+        let (cfg, status) = load_config(&path);
+        assert_eq!(cfg.default_chunk_kib, 128);
+        assert!(matches!(
+            status,
+            ConfigStorageStatus::InMemoryFallback { ref reason, .. } if reason.contains("invalid JSON")
+        ));
+
+        save_config(&path, &cfg).expect("atomic save overwrites corrupt file");
+        assert!(!path.with_extension("json.tmp").exists());
+        let (_reloaded, status_after) = load_config(&path);
+        assert_eq!(
+            status_after,
+            ConfigStorageStatus::PortableLoaded(path.clone())
+        );
+        let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 }

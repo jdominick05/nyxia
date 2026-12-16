@@ -49,6 +49,11 @@ jobs:
         run: cargo check --workspace --all-targets
       - name: Run workspace tests (Windows MSVC)
         run: cargo test --workspace
+      - name: Run headless UI visual PNG regression gate (Windows)
+        run: |
+          cargo run --release -p nyxia-app -- --dump-ui-png target/visual-actual
+          python -I tools/visual_check.py --self-test
+          python -I tools/visual_check.py --golden-dir tests/golden --actual-dir target/visual-actual --diff-dir target/visual-diffs --max-delta 2 --max-mean-delta 0.25
 
   linux-lavapipe:
     name: linux-lavapipe

@@ -17,8 +17,7 @@ use crate::config::{
 };
 use crate::jobs::{ActiveJobState, JobCompletion, JobManager};
 use crate::library::{
-    self, EntryKind, LibraryEntry, VerifyStatus, format_iec_bytes, scan_library_dirs,
-    synthetic_showcase_entries,
+    self, EntryKind, LibraryEntry, VerifyStatus, format_iec_bytes, synthetic_showcase_entries,
 };
 use crate::smoke::{SmokeReport, VulkanDeviceSummary};
 use crate::theme::{
@@ -88,6 +87,7 @@ pub struct NyxiaApp {
     pub jobs: JobManager,
     pub devices: Vec<VulkanDeviceSummary>,
     pub devices_probing: bool,
+    pub library_scanning: bool,
     pub smoke_running: bool,
     pub smoke_status: Option<Result<SmokeReport, String>>,
 
@@ -105,10 +105,19 @@ impl NyxiaApp {
 
         let config_path = resolve_portable_config_path();
         let (config, config_status) = config::load_config(&config_path);
-        let scan = scan_library_dirs(&config.library_dirs);
+        let config_feedback = match &config_status {
+            ConfigStorageStatus::InMemoryFallback { reason, .. } => {
+                Some(Err(format!("In-memory defaults ({reason})")))
+            }
+            _ => None,
+        };
 
         let mut jobs = JobManager::new();
         jobs.probe_devices_async();
+        let library_scanning = !config.library_dirs.is_empty();
+        if library_scanning {
+            jobs.scan_library_async(config.library_dirs.clone());
+        }
 
         Self {
             active_tab: Tab::Library,
@@ -118,9 +127,9 @@ impl NyxiaApp {
             packer_align_4k: config.align_4k,
             config,
             config_status,
-            config_feedback: None,
-            library_entries: scan.entries,
-            scan_warnings: scan.warnings,
+            config_feedback,
+            library_entries: Vec::new(),
+            scan_warnings: Vec::new(),
             search_query: String::new(),
             new_dir_input: String::new(),
             inspect_entry: None,
@@ -137,6 +146,7 @@ impl NyxiaApp {
             jobs,
             devices: Vec::new(),
             devices_probing: true,
+            library_scanning,
             smoke_running: false,
             smoke_status: None,
             deterministic: false,
@@ -215,6 +225,7 @@ impl NyxiaApp {
             jobs,
             devices,
             devices_probing: false,
+            library_scanning: false,
             smoke_running: false,
             smoke_status,
             deterministic: true,
@@ -261,17 +272,25 @@ impl NyxiaApp {
     }
 
     fn poll_background(&mut self, ctx: &egui::Context) {
-        let (devices, smoke_res, verify_done) = self.jobs.poll();
-        if let Some(devs) = devices {
+        let poll = self.jobs.poll();
+        if let Some(devs) = poll.probed_devices {
             self.devices = devs;
             self.devices_probing = false;
         }
-        if let Some(res) = smoke_res {
+        if let Some(res) = poll.smoke_result {
             self.smoke_running = false;
             self.smoke_status = Some(res);
         }
-        if let Some((Some(idx), completion)) = verify_done
-            && let Some(entry) = self.library_entries.get_mut(idx)
+        if let Some(scan) = poll.library_scanned {
+            self.library_entries = scan.entries;
+            self.scan_warnings = scan.warnings;
+            self.library_scanning = false;
+        }
+        if let Some((Some(verified_path), completion)) = poll.verify_done
+            && let Some(entry) = self
+                .library_entries
+                .iter_mut()
+                .find(|e| e.path == verified_path)
         {
             entry.verify_status = match completion {
                 JobCompletion::Success(_) => VerifyStatus::Verified {
@@ -282,15 +301,22 @@ impl NyxiaApp {
             };
         }
 
-        if self.jobs.is_job_running() || self.smoke_running || self.devices_probing {
+        if self.jobs.is_job_running()
+            || self.smoke_running
+            || self.devices_probing
+            || self.library_scanning
+        {
             ctx.request_repaint_after(Duration::from_millis(60));
         }
     }
 
     fn rescan_library(&mut self) {
-        let scan = scan_library_dirs(&self.config.library_dirs);
-        self.library_entries = scan.entries;
-        self.scan_warnings = scan.warnings;
+        if self.deterministic {
+            return;
+        }
+        self.library_scanning = true;
+        self.jobs
+            .scan_library_async(self.config.library_dirs.clone());
     }
 
     fn persist_config(&mut self) {
@@ -827,9 +853,14 @@ impl NyxiaApp {
             } else {
                 None
             };
+            let verify_target = file_path.clone();
             self.library_entries[idx].verify_status = VerifyStatus::Verifying;
-            self.jobs
-                .start_verify(file_path, base_path, Some(self.packer_threads), Some(idx));
+            self.jobs.start_verify(
+                file_path,
+                base_path,
+                Some(self.packer_threads),
+                Some(verify_target),
+            );
         }
         if let Some(idx) = inspect_request {
             self.inspect_entry = self.library_entries.get(idx).cloned();
@@ -1230,6 +1261,8 @@ impl NyxiaApp {
                             self.packer_zstd_level = self.config.default_zstd_level;
                             self.packer_threads = default_thread_count();
                             self.packer_align_4k = self.config.align_4k;
+                            self.persist_config();
+                            self.rescan_library();
                         }
                     });
                 });
@@ -1277,6 +1310,7 @@ impl NyxiaApp {
                 }
                 if let Some(idx) = remove_idx {
                     self.config.library_dirs.remove(idx);
+                    self.persist_config();
                     self.rescan_library();
                 }
 
@@ -1292,6 +1326,7 @@ impl NyxiaApp {
                             let pb = PathBuf::from(trimmed);
                             if !self.config.library_dirs.contains(&pb) {
                                 self.config.library_dirs.push(pb);
+                                self.persist_config();
                                 self.rescan_library();
                             }
                             self.new_dir_input.clear();
@@ -1363,6 +1398,7 @@ impl NyxiaApp {
                         .color(TEXT_MUTED),
                     );
                 } else {
+                    let mut select_device: Option<usize> = None;
                     for dev in &self.devices {
                         let selected = self.config.selected_device == dev.index;
                         let frame = if selected {
@@ -1398,7 +1434,7 @@ impl NyxiaApp {
                                                 EMERALD,
                                             );
                                         } else if ui.button("Select").clicked() {
-                                            self.config.selected_device = dev.index;
+                                            select_device = Some(dev.index);
                                         }
                                     },
                                 );
@@ -1429,6 +1465,10 @@ impl NyxiaApp {
                             });
                         });
                         ui.add_space(6.0);
+                    }
+                    if let Some(dev_idx) = select_device {
+                        self.config.selected_device = dev_idx;
+                        self.persist_config();
                     }
                 }
 
@@ -1583,7 +1623,8 @@ impl NyxiaApp {
                     ui.add_space(12.0);
                     ui.horizontal(|ui| {
                         if ui
-                            .add(
+                            .add_enabled(
+                                !self.smoke_running,
                                 egui::Button::new(
                                     RichText::new("Run Gantry Vulkan Smoke Test")
                                         .color(EMERALD_SOFT)
@@ -1603,7 +1644,7 @@ impl NyxiaApp {
                     });
                 });
         }
-        if run_smoke_now {
+        if run_smoke_now && !self.smoke_running {
             self.active_tab = Tab::Settings;
             self.smoke_running = true;
             self.jobs

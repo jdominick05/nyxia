@@ -43,10 +43,7 @@ struct Cli {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
-
-    if cli.smoke && cli.dump_ui_png.is_some() {
-        bail!("--smoke and --dump-ui-png are mutually exclusive");
-    }
+    validate_cli(&cli)?;
 
     if cli.smoke {
         return smoke::run_smoke(cli.device, cli.validation);
@@ -57,6 +54,38 @@ fn main() -> Result<()> {
     }
 
     run_gui()
+}
+
+fn validate_cli(cli: &Cli) -> Result<()> {
+    if cli.smoke && cli.dump_ui_png.is_some() {
+        bail!("--smoke and --dump-ui-png are mutually exclusive");
+    }
+
+    if !cli.smoke && (cli.device.is_some() || cli.validation) {
+        bail!("--device and --validation require --smoke");
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_rejects_smoke_flags_without_smoke() {
+        let cli = Cli::parse_from(["nyxia-app", "--validation"]);
+        assert!(validate_cli(&cli).is_err());
+
+        let cli = Cli::parse_from(["nyxia-app", "--device", "0"]);
+        assert!(validate_cli(&cli).is_err());
+    }
+
+    #[test]
+    fn cli_rejects_mutually_exclusive_modes() {
+        let cli = Cli::parse_from(["nyxia-app", "--smoke", "--dump-ui-png", "out"]);
+        assert!(validate_cli(&cli).is_err());
+    }
 }
 
 fn run_gui() -> Result<()> {
