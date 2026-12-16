@@ -27,6 +27,7 @@ struct LoadedModuleRecord {
     is_dll: bool,
     attached: bool,
     attaching: bool,
+    detaching: bool,
 }
 
 #[derive(Debug)]
@@ -217,6 +218,7 @@ impl ModuleManager {
         options: Option<LoadOptions>,
     ) -> HleResult<Arc<LoadedImage>> {
         let mut newly_loaded = Vec::new();
+        let mut incremented_existing = Vec::new();
         let root_image = {
             let _load_guard = self.load_lock.lock().unwrap_or_else(|e| e.into_inner());
             let (search_dirs, default_opts) = {
@@ -225,7 +227,7 @@ impl ModuleManager {
             };
             let opts = options.unwrap_or(default_opts);
             let mut stack = Vec::new();
-            self.load_recursive(
+            match self.load_recursive(
                 vfs,
                 memory,
                 guest_path_or_name,
@@ -235,7 +237,15 @@ impl ModuleManager {
                 true,
                 &mut stack,
                 &mut newly_loaded,
-            )?
+                &mut incremented_existing,
+            ) {
+                Ok(img) => img,
+                Err(e) => {
+                    // SAFETY: `newly_loaded` has not been attached yet; rollback removes records & restores refcounts.
+                    unsafe { self.rollback_batch(&newly_loaded, &incremented_existing) };
+                    return Err(e);
+                }
+            }
         };
 
         // Run static TLS callbacks and DllMain(DLL_PROCESS_ATTACH) in topological order
@@ -276,8 +286,10 @@ impl ModuleManager {
                     }
                 }
                 Ok(false) | Err(_) => {
-                    // Roll back the failed module and any unattached modules from this load batch.
-                    self.rollback_unattached(&newly_loaded[idx..]);
+                    // Roll back ALL newly loaded modules in this batch (detaching any already-attached
+                    // ones in reverse order) and restore refcounts on pre-existing dependencies.
+                    // SAFETY: caller guarantees mapped teardown callbacks are valid Win64 code.
+                    unsafe { self.rollback_batch(&newly_loaded, &incremented_existing) };
                     return match attach_res {
                         Err(e) => Err(e),
                         Ok(false) => Err(HleError::InvalidPe(format!(
@@ -292,17 +304,49 @@ impl ModuleManager {
         Ok(root_image)
     }
 
-    fn rollback_unattached(&self, remaining: &[(String, Arc<LoadedImage>, bool)]) {
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        for (name, _, _) in remaining.iter().rev() {
-            if let Some(rec) = guard.modules.get(name)
-                && !rec.attached
-            {
-                guard.modules.remove(name);
-                guard.load_order.retain(|n| n != name);
-                if guard.primary_module.as_deref() == Some(name.as_str()) {
-                    guard.primary_module = None;
+    /// # Safety
+    /// Any attached modules in `newly_loaded` must have valid Win64 `DllMain`/`TLS` detach code.
+    unsafe fn rollback_batch(
+        &self,
+        newly_loaded: &[(String, Arc<LoadedImage>, bool)],
+        incremented_existing: &[String],
+    ) {
+        let to_detach: Vec<(Arc<LoadedImage>, bool)> = {
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            newly_loaded
+                .iter()
+                .rev()
+                .filter_map(|(name, img, is_dll)| {
+                    guard
+                        .modules
+                        .get(name)
+                        .filter(|r| r.attached)
+                        .map(|_| (Arc::clone(img), *is_dll))
+                })
+                .collect()
+        };
+
+        for (image, is_dll) in to_detach {
+            // SAFETY: caller guarantees mapped teardown callbacks are valid Win64 code.
+            unsafe {
+                let _ = image.run_tls_callbacks(DLL_PROCESS_DETACH);
+                if is_dll {
+                    let _ = image.call_dll_main(DLL_PROCESS_DETACH, 0);
                 }
+            }
+        }
+
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        for (name, _, _) in newly_loaded.iter().rev() {
+            guard.modules.remove(name);
+            guard.load_order.retain(|n| n != name);
+            if guard.primary_module.as_deref() == Some(name.as_str()) {
+                guard.primary_module = None;
+            }
+        }
+        for name in incremented_existing {
+            if let Some(rec) = guard.modules.get_mut(name) {
+                rec.ref_count = rec.ref_count.saturating_sub(1);
             }
         }
         let _ = rebuild_combined_exports(&mut guard);
@@ -320,6 +364,7 @@ impl ModuleManager {
         is_root_request: bool,
         loading_stack: &mut Vec<String>,
         newly_loaded: &mut Vec<(String, Arc<LoadedImage>, bool)>,
+        incremented_existing: &mut Vec<String>,
     ) -> HleResult<Arc<LoadedImage>> {
         let canonical = normalize_module_name(file_name_part(raw_name_or_path));
         if canonical.is_empty() {
@@ -336,8 +381,11 @@ impl ModuleManager {
 
         {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(existing) = guard.modules.get_mut(&canonical) {
+            if let Some(existing) = guard.modules.get_mut(&canonical)
+                && !existing.detaching
+            {
                 existing.ref_count = existing.ref_count.saturating_add(1);
+                incremented_existing.push(canonical.clone());
                 let is_dll = existing.is_dll;
                 let img = Arc::clone(&existing.image);
                 if is_root_request && guard.primary_module.is_none() && !is_dll {
@@ -356,6 +404,26 @@ impl ModuleManager {
 
         let mut loaded_deps = Vec::new();
         for imp in &pe.imports {
+            let dep_canon = normalize_module_name(file_name_part(&imp.name));
+            let already_guest = {
+                let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(existing) = guard.modules.get_mut(&dep_canon)
+                    && !existing.detaching
+                {
+                    existing.ref_count = existing.ref_count.saturating_add(1);
+                    incremented_existing.push(dep_canon.clone());
+                    true
+                } else {
+                    false
+                }
+            };
+            if already_guest {
+                if !loaded_deps.contains(&dep_canon) {
+                    loaded_deps.push(dep_canon);
+                }
+                continue;
+            }
+
             let needs_guest_dll = {
                 let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 imp.entries.iter().any(|e| {
@@ -376,10 +444,10 @@ impl ModuleManager {
                     false,
                     loading_stack,
                     newly_loaded,
+                    incremented_existing,
                 );
                 match res {
                     Ok(_) => {
-                        let dep_canon = normalize_module_name(file_name_part(&imp.name));
                         if !loaded_deps.contains(&dep_canon) {
                             loaded_deps.push(dep_canon);
                         }
@@ -421,6 +489,7 @@ impl ModuleManager {
                     is_dll,
                     attached: false,
                     attaching: false,
+                    detaching: false,
                 },
             );
             guard.load_order.push(canonical.clone());
@@ -448,7 +517,7 @@ impl ModuleManager {
             guard
                 .modules
                 .iter()
-                .find(|(_, rec)| rec.image.base() == hmodule)
+                .find(|(_, rec)| rec.image.base() == hmodule && !rec.detaching)
                 .map(|(k, _)| k.clone())
         };
         let Some(key) = initial_key else {
@@ -456,7 +525,7 @@ impl ModuleManager {
         };
 
         // Collect modules reaching ref_count == 0 (in parent-before-child detach order)
-        // while keeping them registered during DLL_PROCESS_DETACH.
+        // while keeping them registered (and marked `detaching`) during DLL_PROCESS_DETACH.
         let to_detach: Vec<(String, Arc<LoadedImage>, bool, bool)> = {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let mut pending = vec![key];
@@ -465,8 +534,12 @@ impl ModuleManager {
                 let Some(rec) = guard.modules.get_mut(&cur_key) else {
                     continue;
                 };
+                if rec.detaching {
+                    continue;
+                }
                 rec.ref_count = rec.ref_count.saturating_sub(1);
                 if rec.ref_count == 0 {
+                    rec.detaching = true;
                     let deps = rec.dependencies.clone();
                     detaching.push((cur_key, Arc::clone(&rec.image), rec.is_dll, rec.attached));
                     for dep in deps {

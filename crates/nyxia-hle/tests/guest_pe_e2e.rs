@@ -1238,7 +1238,13 @@ fn build_minimal_dll(
     rdata[32..36].copy_from_slice(&(RDATA_RVA + names_off as u32).to_le_bytes());
     rdata[36..40].copy_from_slice(&(RDATA_RVA + ords_off as u32).to_le_bytes());
 
-    let mut dirs = vec![(0usize, RDATA_RVA, export_dir_size)];
+    let mut dirs = vec![
+        (0usize, RDATA_RVA, export_dir_size),
+        (IMAGE_DIRECTORY_ENTRY_BASERELOC, 0x4000, 12),
+    ];
+    let mut reloc_sec = vec![0u8; 0x200];
+    reloc_sec[0..4].copy_from_slice(&0x1000u32.to_le_bytes());
+    reloc_sec[4..8].copy_from_slice(&12u32.to_le_bytes());
     if let Some((imp_dll, imp_sym)) = import_dll {
         let imp_dll_rva = push_s(&mut rdata, &mut cur, imp_dll);
         if !cur.is_multiple_of(2) {
@@ -1264,7 +1270,7 @@ fn build_minimal_dll(
         &text_sec,
         &rdata,
         &[0u8; 0x200],
-        &[0u8; 0x200],
+        &reloc_sec,
     )
 }
 
@@ -1294,6 +1300,45 @@ fn multi_module_cycle_detection_dedup_and_forwarders() {
     fs::write(
         tmp.path().join("cyc_b.dll"),
         build_minimal_dll("cyc_b.dll", "SymB", Some(("cyc_a.dll", "SymA")), None),
+    )
+    .unwrap();
+    let fail_dll_bytes = {
+        let mut pe = build_minimal_dll("fail_init.dll", "FailSym", None, None);
+        pe[0xA8..0xAC].copy_from_slice(&0x1000u32.to_le_bytes());
+        pe[0x400..0x403].copy_from_slice(&[0x31, 0xC0, 0xC3]);
+        pe
+    };
+    fs::write(tmp.path().join("fail_init.dll"), fail_dll_bytes).unwrap();
+    let fail_dep_bytes = {
+        let mut pe = build_minimal_dll(
+            "fail_parent.dll",
+            "ParentSym",
+            Some(("helper.dll", "HelperMulAdd")),
+            None,
+        );
+        pe[0xA8..0xAC].copy_from_slice(&0x1000u32.to_le_bytes());
+        pe[0x400..0x403].copy_from_slice(&[0x31, 0xC0, 0xC3]);
+        pe
+    };
+    fs::write(tmp.path().join("fail_parent.dll"), fail_dep_bytes).unwrap();
+    fs::write(
+        tmp.path().join("root_x.dll"),
+        build_minimal_dll(
+            "root_x.dll",
+            "SymX",
+            Some(("helper.dll", "HelperMulAdd")),
+            None,
+        ),
+    )
+    .unwrap();
+    fs::write(
+        tmp.path().join("root_y.dll"),
+        build_minimal_dll(
+            "root_y.dll",
+            "SymY",
+            Some(("helper.dll", "HelperMulAdd")),
+            None,
+        ),
     )
     .unwrap();
 
@@ -1364,17 +1409,23 @@ fn multi_module_cycle_detection_dedup_and_forwarders() {
     );
 
     // 5. DllMain returning FALSE rolls back registration so it is not handed out unattached.
-    let fail_dll_bytes = {
-        let mut pe = build_minimal_dll("fail_init.dll", "FailSym", None, None);
-        pe[0xA8..0xAC].copy_from_slice(&0x1000u32.to_le_bytes());
-        pe[0x400..0x403].copy_from_slice(&[0x31, 0xC0, 0xC3]);
-        pe
-    };
-    fs::write(tmp.path().join("fail_init.dll"), fail_dll_bytes).unwrap();
     assert!(unsafe { ctx.load_module("fail_init.dll", None) }.is_err());
     assert!(ctx.modules().get_image("fail_init.dll").is_none());
     assert_eq!(
         unsafe { abi::win64_get_module_handle_a(c"fail_init.dll".as_ptr().cast()) },
         0
     );
+
+    // 6. Multi-module attach failure rolls back newly loaded dependencies too.
+    assert!(unsafe { ctx.load_module("fail_parent.dll", None) }.is_err());
+    assert!(ctx.modules().get_image("fail_parent.dll").is_none());
+    assert!(ctx.modules().get_image("helper.dll").is_none());
+
+    // 7. Shared dependency refcounting: two roots importing helper.dll keep it alive until both free.
+    let rx = unsafe { ctx.load_module("root_x.dll", None) }.unwrap();
+    let ry = unsafe { ctx.load_module("root_y.dll", None) }.unwrap();
+    assert_eq!(unsafe { abi::win64_free_library(rx.base()) }, 1);
+    assert!(ctx.modules().get_image("helper.dll").is_some());
+    assert_eq!(unsafe { abi::win64_free_library(ry.base()) }, 1);
+    assert!(ctx.modules().get_image("helper.dll").is_none());
 }
