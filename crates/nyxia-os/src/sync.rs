@@ -625,9 +625,12 @@ fn try_wait_multiple_once(objects: &[Waitable<'_>], wait_all: bool) -> Option<us
         if ok {
             return Some(0);
         }
-        // Best-effort rollback for any mutex/semaphore acquired before a rare race.
+        // Best-effort rollback for any mutex/semaphore/auto-reset event acquired before a race.
         for obj in &objects[..acquired_count] {
             match obj {
+                Waitable::Event(ev) if ev.mode() == EventResetMode::Auto => {
+                    ev.set();
+                }
                 Waitable::Semaphore(sem) => {
                     let _ = sem.release(1);
                 }

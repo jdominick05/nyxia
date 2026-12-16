@@ -99,6 +99,18 @@ impl ExportRegistry {
         candidates
     }
 
+    /// Resolve `raw_module` (including aliases like `kernel32` or `api-ms-win-core-*`)
+    /// to the canonical module name that owns registered exports, if any.
+    #[must_use]
+    pub fn resolve_host_module(&self, raw_module: &str) -> Option<String> {
+        for candidate in self.resolve_module_candidates(raw_module) {
+            if self.entries.keys().any(|(m, _)| m == &candidate) {
+                return Some(candidate);
+            }
+        }
+        None
+    }
+
     /// Resolve a single imported symbol to its host function pointer address.
     #[must_use]
     pub fn resolve(&self, module: &str, symbol: &ImportSymbol) -> Option<usize> {

@@ -1332,9 +1332,49 @@ fn multi_module_cycle_detection_dedup_and_forwarders() {
         .unwrap();
     assert_eq!(fwd_addr, direct_addr);
 
-    // 3. Deduplication + ref-counted FreeLibrary.
+    // 3. Deduplication + ref-counted FreeLibrary + dependency cascade.
     let helper_again = unsafe { ctx.load_module("helper.dll", None) }.unwrap();
     assert_eq!(helper_again.base(), helper_img.base());
     assert_eq!(unsafe { abi::win64_free_library(helper_img.base()) }, 1);
     assert!(ctx.modules().get_image("helper.dll").is_some());
+
+    // Freeing fwd.dll cascades to decrement helper.dll's remaining ref_count to 0.
+    assert_eq!(unsafe { abi::win64_free_library(fwd_img.base()) }, 1);
+    assert!(ctx.modules().get_image("fwd.dll").is_none());
+    assert!(ctx.modules().get_image("helper.dll").is_none());
+
+    // 4. Host system modules resolve via LoadLibraryA / GetModuleHandleA / GetProcAddress.
+    let k32 = unsafe { abi::win64_get_module_handle_a(c"kernel32.dll".as_ptr().cast()) };
+    let kb = unsafe { abi::win64_load_library_a(c"kernelbase.dll".as_ptr().cast()) };
+    let xi = unsafe { abi::win64_load_library_a(c"xinput1_4.dll".as_ptr().cast()) };
+    assert_ne!(k32, 0);
+    assert_eq!(k32, kb);
+    assert_ne!(xi, 0);
+    assert_ne!(k32, xi);
+    let create_thread_addr =
+        unsafe { abi::win64_get_proc_address(k32, c"CreateThread".as_ptr().cast()) };
+    assert_eq!(
+        create_thread_addr,
+        abi::win64_create_thread as *const () as usize
+    );
+    let xinput_addr = unsafe { abi::win64_get_proc_address(xi, c"XInputGetState".as_ptr().cast()) };
+    assert_eq!(
+        xinput_addr,
+        abi::win64_xinput_get_state as *const () as usize
+    );
+
+    // 5. DllMain returning FALSE rolls back registration so it is not handed out unattached.
+    let fail_dll_bytes = {
+        let mut pe = build_minimal_dll("fail_init.dll", "FailSym", None, None);
+        pe[0xA8..0xAC].copy_from_slice(&0x1000u32.to_le_bytes());
+        pe[0x400..0x403].copy_from_slice(&[0x31, 0xC0, 0xC3]);
+        pe
+    };
+    fs::write(tmp.path().join("fail_init.dll"), fail_dll_bytes).unwrap();
+    assert!(unsafe { ctx.load_module("fail_init.dll", None) }.is_err());
+    assert!(ctx.modules().get_image("fail_init.dll").is_none());
+    assert_eq!(
+        unsafe { abi::win64_get_module_handle_a(c"fail_init.dll".as_ptr().cast()) },
+        0
+    );
 }

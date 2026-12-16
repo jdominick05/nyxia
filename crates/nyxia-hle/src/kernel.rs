@@ -1,7 +1,7 @@
 //! Core clean-room Win64 kernel HLE context (`KernelContext`) and `extern "win64"` ABI thunks.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::CStr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -337,33 +337,30 @@ impl SrwLockState {
     }
 }
 
-#[derive(Debug, Default)]
-struct CondVarState {
-    seq: Mutex<u64>,
+#[derive(Debug)]
+struct CondWaiter {
+    woken: Mutex<bool>,
     cv: Condvar,
 }
 
-impl CondVarState {
-    fn current_seq(&self) -> u64 {
-        *self.seq.lock().unwrap_or_else(|e| e.into_inner())
+impl CondWaiter {
+    fn new() -> Self {
+        Self {
+            woken: Mutex::new(false),
+            cv: Condvar::new(),
+        }
     }
 
-    fn wake_one(&self) {
-        let mut g = self.seq.lock().unwrap_or_else(|e| e.into_inner());
-        *g = g.wrapping_add(1);
+    fn wake(&self) {
+        let mut g = self.woken.lock().unwrap_or_else(|e| e.into_inner());
+        *g = true;
         self.cv.notify_one();
     }
 
-    fn wake_all(&self) {
-        let mut g = self.seq.lock().unwrap_or_else(|e| e.into_inner());
-        *g = g.wrapping_add(1);
-        self.cv.notify_all();
-    }
-
-    fn wait_since(&self, seen_seq: u64, timeout: Option<Duration>) -> bool {
+    fn wait_timeout(&self, timeout: Option<Duration>) -> bool {
         let deadline = timeout.and_then(|d| Instant::now().checked_add(d));
-        let mut g = self.seq.lock().unwrap_or_else(|e| e.into_inner());
-        while *g == seen_seq {
+        let mut g = self.woken.lock().unwrap_or_else(|e| e.into_inner());
+        while !*g {
             if let Some(dl) = deadline {
                 let now = Instant::now();
                 if now >= dl {
@@ -374,7 +371,7 @@ impl CondVarState {
                     .wait_timeout(g, dl.saturating_duration_since(now))
                     .unwrap_or_else(|e| e.into_inner());
                 g = ng;
-                if *g != seen_seq {
+                if *g {
                     return true;
                 }
                 if res.timed_out() {
@@ -385,6 +382,52 @@ impl CondVarState {
             }
         }
         true
+    }
+}
+
+#[derive(Debug, Default)]
+struct CondVarState {
+    waiters: Mutex<VecDeque<Arc<CondWaiter>>>,
+}
+
+impl CondVarState {
+    fn register_waiter(&self) -> Arc<CondWaiter> {
+        let w = Arc::new(CondWaiter::new());
+        self.waiters
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push_back(Arc::clone(&w));
+        w
+    }
+
+    fn remove_waiter(&self, waiter: &Arc<CondWaiter>) {
+        self.waiters
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|entry| !Arc::ptr_eq(entry, waiter));
+    }
+
+    fn wake_one(&self) {
+        let w = self
+            .waiters
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop_front();
+        if let Some(waiter) = w {
+            waiter.wake();
+        }
+    }
+
+    fn wake_all(&self) {
+        let all: Vec<Arc<CondWaiter>> = self
+            .waiters
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain(..)
+            .collect();
+        for waiter in all {
+            waiter.wake();
+        }
     }
 }
 
@@ -1359,11 +1402,14 @@ impl KernelContext {
         }
         let cv = self.get_or_insert_cv(cv_addr);
         let cs = self.get_or_insert_cs(cs_addr);
-        let seen = cv.current_seq();
+        let waiter = cv.register_waiter();
         let _ = cs.release();
         let timeout =
             (timeout_ms != INFINITE).then(|| Duration::from_millis(u64::from(timeout_ms)));
-        let woken = cv.wait_since(seen, timeout);
+        let woken = waiter.wait_timeout(timeout);
+        if !woken {
+            cv.remove_waiter(&waiter);
+        }
         let _ = cs.wait();
         if woken {
             set_last_error(ERROR_SUCCESS);
@@ -1388,7 +1434,7 @@ impl KernelContext {
         let cv = self.get_or_insert_cv(cv_addr);
         let srw = self.get_or_insert_srw(srw_addr);
         let shared = (flags & CONDITION_VARIABLE_LOCKMODE_SHARED) != 0;
-        let seen = cv.current_seq();
+        let waiter = cv.register_waiter();
         if shared {
             srw.release_shared();
         } else {
@@ -1396,7 +1442,10 @@ impl KernelContext {
         }
         let timeout =
             (timeout_ms != INFINITE).then(|| Duration::from_millis(u64::from(timeout_ms)));
-        let woken = cv.wait_since(seen, timeout);
+        let woken = waiter.wait_timeout(timeout);
+        if !woken {
+            cv.remove_waiter(&waiter);
+        }
         if shared {
             srw.acquire_shared();
         } else {
@@ -2228,10 +2277,13 @@ pub mod abi {
             return 0;
         };
         // SAFETY: caller guarantees loaded guest DLL callbacks/DllMain are valid Win64 code.
-        match unsafe { ctx.load_module(name, None) } {
-            Ok(img) => {
+        match unsafe {
+            ctx.modules
+                .load_library_handle(&*ctx.vfs, &ctx.memory, name, None)
+        } {
+            Ok(base) => {
                 set_last_error(ERROR_SUCCESS);
-                img.base()
+                base
             }
             Err(_) => {
                 set_last_error(ERROR_MOD_NOT_FOUND);
@@ -2254,10 +2306,13 @@ pub mod abi {
             return 0;
         };
         // SAFETY: caller guarantees loaded guest DLL callbacks/DllMain are valid Win64 code.
-        match unsafe { ctx.load_module(&name, None) } {
-            Ok(img) => {
+        match unsafe {
+            ctx.modules
+                .load_library_handle(&*ctx.vfs, &ctx.memory, &name, None)
+        } {
+            Ok(base) => {
                 set_last_error(ERROR_SUCCESS);
-                img.base()
+                base
             }
             Err(_) => {
                 set_last_error(ERROR_MOD_NOT_FOUND);

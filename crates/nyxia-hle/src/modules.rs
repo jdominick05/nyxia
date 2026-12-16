@@ -15,11 +15,14 @@ use crate::pe::{ExportSymbol, ImportSymbol, PeImage};
 use crate::tls::{DLL_PROCESS_ATTACH, DLL_PROCESS_DETACH, DLL_THREAD_ATTACH, DLL_THREAD_DETACH};
 
 const MAX_FORWARDER_DEPTH: usize = 16;
+const HOST_MODULE_BASE: usize = 0x7FFE_0000_0000;
+const HOST_MODULE_STRIDE: usize = 0x0001_0000;
 
 #[derive(Debug)]
 struct LoadedModuleRecord {
     canonical_name: String,
     image: Arc<LoadedImage>,
+    dependencies: Vec<String>,
     ref_count: usize,
     is_dll: bool,
     attached: bool,
@@ -30,6 +33,8 @@ struct LoadedModuleRecord {
 struct ModuleManagerState {
     base_exports: ExportRegistry,
     combined_exports: ExportRegistry,
+    host_handles: HashMap<String, usize>,
+    next_host_handle: usize,
     modules: HashMap<String, LoadedModuleRecord>,
     load_order: Vec<String>,
     primary_module: Option<String>,
@@ -44,6 +49,7 @@ struct ModuleManagerState {
 /// and dynamic `LoadLibrary` / `GetModuleHandle` / `GetProcAddress` / `FreeLibrary`.
 #[derive(Debug)]
 pub struct ModuleManager {
+    load_lock: Mutex<()>,
     state: Mutex<ModuleManagerState>,
 }
 
@@ -52,9 +58,12 @@ impl ModuleManager {
     #[must_use]
     pub fn new(base_exports: ExportRegistry, default_options: LoadOptions) -> Self {
         Self {
+            load_lock: Mutex::new(()),
             state: Mutex::new(ModuleManagerState {
                 combined_exports: base_exports.clone(),
                 base_exports,
+                host_handles: HashMap::new(),
+                next_host_handle: HOST_MODULE_BASE,
                 modules: HashMap::new(),
                 load_order: Vec::new(),
                 primary_module: None,
@@ -85,7 +94,7 @@ impl ModuleManager {
             .map(|rec| rec.image.base())
     }
 
-    /// Look up a loaded module's [`LoadedImage`] by module name (case-insensitive, `.dll` optional).
+    /// Look up a loaded guest module's [`LoadedImage`] by module name (case-insensitive, `.dll` optional).
     #[must_use]
     pub fn get_image(&self, module_name: &str) -> Option<Arc<LoadedImage>> {
         let key = normalize_module_name(file_name_part(module_name));
@@ -93,13 +102,31 @@ impl ModuleManager {
         guard.modules.get(&key).map(|rec| Arc::clone(&rec.image))
     }
 
-    /// Look up a loaded module's base address (`HMODULE`) by name.
+    fn get_or_alloc_host_handle(state: &mut ModuleManagerState, raw_name: &str) -> Option<usize> {
+        let canonical = state
+            .base_exports
+            .resolve_host_module(file_name_part(raw_name))?;
+        if let Some(&handle) = state.host_handles.get(&canonical) {
+            return Some(handle);
+        }
+        let handle = state.next_host_handle;
+        state.next_host_handle = state.next_host_handle.wrapping_add(HOST_MODULE_STRIDE);
+        state.host_handles.insert(canonical, handle);
+        Some(handle)
+    }
+
+    /// Look up a loaded guest or host HLE module's handle (`HMODULE`) by name.
     #[must_use]
     pub fn get_module_handle(&self, module_name: Option<&str>) -> Option<usize> {
-        match module_name {
-            None => self.primary_module_base(),
-            Some(name) => self.get_image(name).map(|img| img.base()),
+        let Some(name) = module_name else {
+            return self.primary_module_base();
+        };
+        let key = normalize_module_name(file_name_part(name));
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(rec) = guard.modules.get(&key) {
+            return Some(rec.image.base());
         }
+        Self::get_or_alloc_host_handle(&mut guard, name)
     }
 
     /// Number of currently loaded guest modules (EXEs + DLLs).
@@ -112,7 +139,7 @@ impl ModuleManager {
             .len()
     }
 
-    /// Return module canonical names in topological load order.
+    /// Return guest module canonical names in topological load order.
     #[must_use]
     pub fn load_order(&self) -> Vec<String> {
         self.state
@@ -132,12 +159,46 @@ impl ModuleManager {
             .clone()
     }
 
-    /// Resolve an exported symbol from the loaded module at `hmodule`.
+    /// Resolve an exported symbol from the loaded guest or host HLE module at `hmodule`.
     #[must_use]
     pub fn get_proc_address(&self, hmodule: usize, symbol: &ImportSymbol) -> Option<usize> {
         let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let rec = guard.modules.values().find(|r| r.image.base() == hmodule)?;
-        guard.combined_exports.resolve(&rec.canonical_name, symbol)
+        if let Some(rec) = guard.modules.values().find(|r| r.image.base() == hmodule) {
+            return guard.combined_exports.resolve(&rec.canonical_name, symbol);
+        }
+        if let Some((host_name, _)) = guard.host_handles.iter().find(|&(_, &h)| h == hmodule) {
+            return guard.combined_exports.resolve(host_name, symbol);
+        }
+        None
+    }
+
+    /// Load a library by name/path for `LoadLibraryA`/`W`, returning either a synthetic
+    /// host HLE `HMODULE` or the mapped guest [`LoadedImage::base`].
+    ///
+    /// # Safety
+    ///
+    /// Loaded guest `DllMain` and TLS callback code must be valid `extern "win64"` machine code
+    /// for the active [`KernelContext`](crate::KernelContext) on the calling thread.
+    pub unsafe fn load_library_handle(
+        &self,
+        vfs: &dyn TitleVfs,
+        memory: &Arc<dyn HostMemory>,
+        guest_path_or_name: &str,
+        options: Option<LoadOptions>,
+    ) -> HleResult<usize> {
+        if !guest_path_or_name.contains(['/', '\\', ':']) {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let key = normalize_module_name(file_name_part(guest_path_or_name));
+            if !guard.modules.contains_key(&key)
+                && let Some(host_hmodule) =
+                    Self::get_or_alloc_host_handle(&mut guard, guest_path_or_name)
+            {
+                return Ok(host_hmodule);
+            }
+        }
+        // SAFETY: caller guarantees mapped guest init code is valid Win64 code.
+        let img = unsafe { self.load_module(vfs, memory, guest_path_or_name, options)? };
+        Ok(img.base())
     }
 
     /// Load a PE32+ executable or DLL from `vfs` (and recursively all dependent guest DLLs),
@@ -155,37 +216,35 @@ impl ModuleManager {
         guest_path_or_name: &str,
         options: Option<LoadOptions>,
     ) -> HleResult<Arc<LoadedImage>> {
-        let search_dirs = {
-            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            guard.search_dirs.clone()
-        };
-        let opts = options.unwrap_or_else(|| {
-            self.state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .default_options
-        });
-
-        let mut stack = Vec::new();
         let mut newly_loaded = Vec::new();
-        let root_image = self.load_recursive(
-            vfs,
-            memory,
-            guest_path_or_name,
-            None,
-            &search_dirs,
-            opts,
-            true,
-            &mut stack,
-            &mut newly_loaded,
-        )?;
+        let root_image = {
+            let _load_guard = self.load_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let (search_dirs, default_opts) = {
+                let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                (guard.search_dirs.clone(), guard.default_options)
+            };
+            let opts = options.unwrap_or(default_opts);
+            let mut stack = Vec::new();
+            self.load_recursive(
+                vfs,
+                memory,
+                guest_path_or_name,
+                None,
+                &search_dirs,
+                opts,
+                true,
+                &mut stack,
+                &mut newly_loaded,
+            )?
+        };
 
         // Run static TLS callbacks and DllMain(DLL_PROCESS_ATTACH) in topological order
-        // outside the module lock so callbacks may call LoadLibrary/GetModuleHandle/TlsAlloc.
-        for (canonical, image, is_dll) in newly_loaded {
+        // outside the module locks so callbacks may call LoadLibrary/GetModuleHandle/TlsAlloc.
+        for idx in 0..newly_loaded.len() {
+            let (ref canonical, ref image, is_dll) = newly_loaded[idx];
             {
                 let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                let Some(rec) = guard.modules.get_mut(&canonical) else {
+                let Some(rec) = guard.modules.get_mut(canonical) else {
                     continue;
                 };
                 if rec.attached || rec.attaching {
@@ -196,30 +255,57 @@ impl ModuleManager {
 
             // SAFETY: caller guarantees mapped TLS callbacks and DllMain are valid Win64 code.
             let attach_res = unsafe {
-                image.run_tls_callbacks(DLL_PROCESS_ATTACH)?;
-                if is_dll {
-                    image.call_dll_main(DLL_PROCESS_ATTACH, 0)
-                } else {
-                    Ok(true)
+                match image.run_tls_callbacks(DLL_PROCESS_ATTACH) {
+                    Ok(_) => {
+                        if is_dll {
+                            image.call_dll_main(DLL_PROCESS_ATTACH, 0)
+                        } else {
+                            Ok(true)
+                        }
+                    }
+                    Err(e) => Err(e),
                 }
             };
 
-            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(rec) = guard.modules.get_mut(&canonical) {
-                rec.attaching = false;
-                if matches!(attach_res, Ok(true)) {
-                    rec.attached = true;
+            match attach_res {
+                Ok(true) => {
+                    let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(rec) = guard.modules.get_mut(canonical) {
+                        rec.attaching = false;
+                        rec.attached = true;
+                    }
                 }
-            }
-
-            if !attach_res? {
-                return Err(HleError::InvalidPe(format!(
-                    "DllMain(DLL_PROCESS_ATTACH) returned FALSE for '{canonical}'"
-                )));
+                Ok(false) | Err(_) => {
+                    // Roll back the failed module and any unattached modules from this load batch.
+                    self.rollback_unattached(&newly_loaded[idx..]);
+                    return match attach_res {
+                        Err(e) => Err(e),
+                        Ok(false) => Err(HleError::InvalidPe(format!(
+                            "DllMain(DLL_PROCESS_ATTACH) returned FALSE for '{canonical}'"
+                        ))),
+                        Ok(true) => unreachable!(),
+                    };
+                }
             }
         }
 
         Ok(root_image)
+    }
+
+    fn rollback_unattached(&self, remaining: &[(String, Arc<LoadedImage>, bool)]) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        for (name, _, _) in remaining.iter().rev() {
+            if let Some(rec) = guard.modules.get(name)
+                && !rec.attached
+            {
+                guard.modules.remove(name);
+                guard.load_order.retain(|n| n != name);
+                if guard.primary_module.as_deref() == Some(name.as_str()) {
+                    guard.primary_module = None;
+                }
+            }
+        }
+        let _ = rebuild_combined_exports(&mut guard);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -268,7 +354,7 @@ impl ModuleManager {
 
         loading_stack.push(canonical.clone());
 
-        // Recursively load any guest DLL dependencies not fully satisfied by host HLE exports.
+        let mut loaded_deps = Vec::new();
         for imp in &pe.imports {
             let needs_guest_dll = {
                 let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -291,16 +377,23 @@ impl ModuleManager {
                     loading_stack,
                     newly_loaded,
                 );
-                if let Err(err) = res {
-                    loading_stack.pop();
-                    return Err(err);
+                match res {
+                    Ok(_) => {
+                        let dep_canon = normalize_module_name(file_name_part(&imp.name));
+                        if !loaded_deps.contains(&dep_canon) {
+                            loaded_deps.push(dep_canon);
+                        }
+                    }
+                    Err(err) => {
+                        loading_stack.pop();
+                        return Err(err);
+                    }
                 }
             }
         }
 
         loading_stack.pop();
 
-        // Map this image using the current combined export registry (host + all loaded dependencies).
         let exports_snapshot = {
             let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             guard.combined_exports.clone()
@@ -323,6 +416,7 @@ impl ModuleManager {
                 LoadedModuleRecord {
                     canonical_name: canonical.clone(),
                     image: Arc::clone(&image),
+                    dependencies: loaded_deps,
                     ref_count: 1,
                     is_dll,
                     attached: false,
@@ -338,7 +432,7 @@ impl ModuleManager {
     }
 
     /// Decrement the reference count of `hmodule` (`FreeLibrary`), unloading and calling
-    /// `DLL_PROCESS_DETACH` when it reaches zero.
+    /// `DLL_PROCESS_DETACH` when it reaches zero (and cascading to dependencies).
     ///
     /// Returns `Ok(true)` if `hmodule` was found, or `Ok(false)` if unknown.
     ///
@@ -346,44 +440,65 @@ impl ModuleManager {
     ///
     /// If the module is unloaded, its TLS callbacks and `DllMain` must be valid Win64 code.
     pub unsafe fn free_library(&self, hmodule: usize) -> HleResult<bool> {
-        let removed = {
-            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let target_key = guard
+        let initial_key = {
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.host_handles.values().any(|&h| h == hmodule) {
+                return Ok(true);
+            }
+            guard
                 .modules
                 .iter()
                 .find(|(_, rec)| rec.image.base() == hmodule)
-                .map(|(k, _)| k.clone());
-            let Some(key) = target_key else {
-                return Ok(false);
-            };
-            let should_unload = {
-                let rec = guard.modules.get_mut(&key).expect("key exists");
-                rec.ref_count = rec.ref_count.saturating_sub(1);
-                rec.ref_count == 0
-            };
-            if !should_unload {
-                return Ok(true);
-            }
-            let rec = guard.modules.remove(&key).expect("key exists");
-            guard.load_order.retain(|name| name != &key);
-            if guard.primary_module.as_deref() == Some(key.as_str()) {
-                guard.primary_module = None;
-            }
-            rebuild_combined_exports(&mut guard)?;
-            Some(rec)
+                .map(|(k, _)| k.clone())
+        };
+        let Some(key) = initial_key else {
+            return Ok(false);
         };
 
-        if let Some(rec) = removed {
-            if rec.attached {
-                // SAFETY: caller guarantees mapped TLS callbacks and DllMain are valid Win64 code.
-                unsafe {
-                    let _ = rec.image.run_tls_callbacks(DLL_PROCESS_DETACH);
-                    if rec.is_dll {
-                        let _ = rec.image.call_dll_main(DLL_PROCESS_DETACH, 0);
+        // Collect modules reaching ref_count == 0 (in parent-before-child detach order)
+        // while keeping them registered during DLL_PROCESS_DETACH.
+        let to_detach: Vec<(String, Arc<LoadedImage>, bool, bool)> = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut pending = vec![key];
+            let mut detaching = Vec::new();
+            while let Some(cur_key) = pending.pop() {
+                let Some(rec) = guard.modules.get_mut(&cur_key) else {
+                    continue;
+                };
+                rec.ref_count = rec.ref_count.saturating_sub(1);
+                if rec.ref_count == 0 {
+                    let deps = rec.dependencies.clone();
+                    detaching.push((cur_key, Arc::clone(&rec.image), rec.is_dll, rec.attached));
+                    for dep in deps {
+                        pending.push(dep);
                     }
                 }
             }
-            drop(rec.image);
+            detaching
+        };
+
+        for (_, image, is_dll, attached) in &to_detach {
+            if *attached {
+                // SAFETY: caller guarantees mapped TLS callbacks and DllMain are valid Win64 code.
+                unsafe {
+                    let _ = image.run_tls_callbacks(DLL_PROCESS_DETACH);
+                    if *is_dll {
+                        let _ = image.call_dll_main(DLL_PROCESS_DETACH, 0);
+                    }
+                }
+            }
+        }
+
+        if !to_detach.is_empty() {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            for (name, _, _, _) in &to_detach {
+                guard.modules.remove(name);
+                guard.load_order.retain(|n| n != name);
+                if guard.primary_module.as_deref() == Some(name.as_str()) {
+                    guard.primary_module = None;
+                }
+            }
+            rebuild_combined_exports(&mut guard)?;
         }
 
         Ok(true)
@@ -421,32 +536,38 @@ impl ModuleManager {
     ///
     /// Mapped `DllMain` and static TLS callbacks must be valid Win64 machine code.
     pub unsafe fn detach_all(&self) {
-        let records = {
-            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let mut out = Vec::with_capacity(guard.load_order.len());
-            let order: Vec<String> = guard.load_order.drain(..).rev().collect();
-            for name in order {
-                if let Some(rec) = guard.modules.remove(&name) {
-                    out.push(rec);
-                }
-            }
-            guard.primary_module = None;
-            guard.combined_exports = guard.base_exports.clone();
-            out
+        let records: Vec<(Arc<LoadedImage>, bool, bool)> = {
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .load_order
+                .iter()
+                .rev()
+                .filter_map(|name| {
+                    guard
+                        .modules
+                        .get(name)
+                        .map(|rec| (Arc::clone(&rec.image), rec.is_dll, rec.attached))
+                })
+                .collect()
         };
 
-        for rec in records {
-            if rec.attached {
+        for (image, is_dll, attached) in records {
+            if attached {
                 // SAFETY: caller guarantees mapped TLS callbacks and DllMain are valid Win64 code.
                 unsafe {
-                    let _ = rec.image.run_tls_callbacks(DLL_PROCESS_DETACH);
-                    if rec.is_dll {
-                        let _ = rec.image.call_dll_main(DLL_PROCESS_DETACH, 0);
+                    let _ = image.run_tls_callbacks(DLL_PROCESS_DETACH);
+                    if is_dll {
+                        let _ = image.call_dll_main(DLL_PROCESS_DETACH, 0);
                     }
                 }
             }
-            drop(rec.image);
         }
+
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.load_order.clear();
+        guard.modules.clear();
+        guard.primary_module = None;
+        guard.combined_exports = guard.base_exports.clone();
     }
 }
 
