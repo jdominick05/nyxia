@@ -8,6 +8,8 @@ pub mod clock;
 pub mod error;
 pub mod memory;
 pub mod stubs;
+pub mod sync;
+pub mod thread;
 pub mod watch;
 
 #[cfg(target_os = "linux")]
@@ -18,7 +20,12 @@ pub mod windows;
 pub use clock::HostClock;
 pub use error::{OsError, OsResult};
 pub use memory::{ALLOCATION_GRANULARITY, HostMemory, MemoryProtection, VirtualRegion};
-pub use stubs::{HostAudio, HostInput, HostThread, InputEvent, ThreadPriority};
+pub use stubs::{HostAudio, HostInput, InputEvent, ThreadPriority};
+pub use sync::{EventResetMode, HostEvent, HostSemaphore, WaitResult};
+pub use thread::{
+    HostThread, HostThreadHandle, StdHostThread, ThreadConfig, current_thread_id,
+    current_thread_name,
+};
 pub use watch::{PageWatch, WatchCallback, WatchHandle};
 
 #[cfg(target_os = "linux")]
@@ -63,4 +70,10 @@ pub fn default_clock() -> Box<dyn HostClock> {
     {
         Box::new(LinuxClock::new())
     }
+}
+
+/// Return the default platform [`HostThread`] implementation.
+#[must_use]
+pub fn default_thread() -> Box<dyn HostThread> {
+    Box::new(StdHostThread::new())
 }

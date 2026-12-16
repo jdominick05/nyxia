@@ -139,6 +139,18 @@ pub trait HostMemory: Send + Sync {
     /// `alignment` of `0` defaults to [`ALLOCATION_GRANULARITY`] (64 KiB).
     fn reserve(&self, size: usize, alignment: usize) -> OsResult<VirtualRegion>;
 
+    /// Reserve an unbacked virtual address range of `size` bytes, optionally
+    /// attempting to map at `preferred_base` first.
+    ///
+    /// When `preferred_base` is unavailable or unaligned, implementations fall
+    /// back gracefully to any available virtual address aligned to `alignment`.
+    fn reserve_at(
+        &self,
+        preferred_base: Option<usize>,
+        size: usize,
+        alignment: usize,
+    ) -> OsResult<VirtualRegion>;
+
     /// Reserve a virtual address range with hardware/OS dirty-page write-watch
     /// tracking enabled when supported by the platform.
     fn reserve_watched(&self, size: usize, alignment: usize) -> OsResult<VirtualRegion>;

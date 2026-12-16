@@ -1,30 +1,20 @@
-//! Neutral trait seams for Slice 2+ threading, audio, and input backends.
+//! Neutral trait seams for Slice 2+ audio and input backends (and re-exports for [`HostThread`]).
 
 use crate::error::OsResult;
+pub use crate::thread::HostThread;
 
 /// Neutral thread scheduling priority hint.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum ThreadPriority {
     /// Background / low priority.
     Low,
     /// Standard scheduling priority.
+    #[default]
     Normal,
     /// Elevated scheduling priority.
     High,
     /// Time-critical audio/render thread priority.
     TimeCritical,
-}
-
-/// Neutral host thread management seam (Slice 2+).
-pub trait HostThread: Send + Sync {
-    /// Set a human-readable debug name for the calling thread.
-    fn set_current_name(&self, name: &str) -> OsResult<()>;
-
-    /// Apply a scheduling priority hint to the calling thread.
-    fn set_current_priority(&self, priority: ThreadPriority) -> OsResult<()>;
-
-    /// Logical hardware concurrency count.
-    fn hardware_concurrency(&self) -> usize;
 }
 
 /// Neutral host audio output seam (Slice 2+).
