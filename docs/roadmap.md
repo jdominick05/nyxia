@@ -24,9 +24,9 @@ Nyxia targets **Windows x86-64** as the initial shipping host while enforcing st
 
 | Stage | Platform | Execution & Graphics Path | Status |
 |---|---|---|---|
-| **C.1** | **Windows x86-64** | Native x86-64 · Win32 backends · Gantry `VkHost` (Vulkan 1.3) | ✅ Primary bringup target (verified in CI) |
+| **C.1** | **Windows x86-64** | Native x86-64 · Win32 `HostMemory` / `PageWatch` / `HostClock` (`HostThread` / `HostAudio` / `HostInput` planned) · Gantry `VkHost` (Vulkan 1.3) | ✅ Primary bringup target (verified in CI) |
 | **C.2** | **Windows ARM64EC** *(e.g. Snapdragon X Elite)* | Native ARM64EC Rust HLE + Gantry · Windows Prism guest translation · Vulkan 1.3 | 🔜 Planned |
-| **C.3** | **Linux x86-64 & Steam Deck / SteamOS** | Native x86-64 · `mmap` / `userfaultfd` / `futex` / PipeWire · Tier-1 RADV Vulkan 1.3 | ✅ Foundation verified in CI (Ubuntu 24.04 + `llvmpipe`) |
+| **C.3** | **Linux x86-64 & Steam Deck / SteamOS** | Native x86-64 · `mmap` `HostMemory` & `HostClock` verified (`userfaultfd` `PageWatch`, `futex`, PipeWire planned) · Vulkan 1.3 (`llvmpipe` in CI; RADV Tier-1 target) | ✅ Foundation verified in CI (Ubuntu 24.04 + `llvmpipe`) |
 | **C.4** | **Apple Silicon (macOS & Asahi Linux)** | Rosetta 2 / FEX-Emu · MoltenVK / Honeykrisp initially, optional future `MetalHost` | 🔜 Planned |
 | **C.5** | **Android / iOS (Mobile)** | FEX-Emu / host translation · Vulkan 1.3 (Turnip / vendor) or Metal | 🔜 Planned |
 

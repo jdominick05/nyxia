@@ -6,7 +6,7 @@
 ---
 
 ### Which consoles does Nyxia target?
-Nyxia targets the **Xbox Series X and Xbox Series S (9th-generation / Gen9)** console architecture—carrying forward the open-source Xbox emulation lineage (`xemu` → `Xenia` → `Nyxia`).
+Nyxia targets the **Xbox Series X and Xbox Series S (9th-generation / Gen9)** console architecture, built from scratch as an independent clean-room project (with zero code derived from other emulators).
 
 ---
 
