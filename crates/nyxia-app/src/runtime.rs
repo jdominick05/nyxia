@@ -168,11 +168,18 @@ impl LaunchSession {
         }
     }
 
-    /// Request a clean guest exit and join the background runtime thread.
+    /// Request a clean cooperative guest exit without blocking the UI thread.
+    ///
+    /// Spawns a lightweight reaper thread to join the guest runtime thread once it observes
+    /// `FrameSink::is_stop_requested()`.
     pub fn stop(&mut self) {
         self.frame_sink.request_stop();
         if let Some(handle) = self.join_handle.take() {
-            let _ = handle.join();
+            let _ = std::thread::Builder::new()
+                .name("nyxia-guest-reaper".to_string())
+                .spawn(move || {
+                    let _ = handle.join();
+                });
         }
         let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
         if matches!(*st, RuntimeState::Running { .. } | RuntimeState::Starting) {
@@ -349,6 +356,7 @@ fn run_session_thread(
             }
         }
     }
+    frame_sink.request_stop();
 }
 
 fn run_session_inner(
@@ -536,9 +544,14 @@ fn inspect_unresolved_imports(
     let mut imported_dlls = Vec::new();
     let mut unresolved = Vec::new();
 
+    let exe_dir = exe_path.rsplit_once('/').map(|(dir, _)| dir);
+
     for module in &pe.imports {
         let mut syms = Vec::new();
-        let has_vfs_dll = vfs.stat(&module.name).is_ok();
+        let has_vfs_dll = vfs.stat(&module.name).is_ok()
+            || exe_dir
+                .map(|dir| vfs.stat(&format!("{dir}/{}", module.name)).is_ok())
+                .unwrap_or(false);
         for entry in &module.entries {
             let sym_label = match &entry.symbol {
                 ImportSymbol::Name { name, .. } => name.clone(),

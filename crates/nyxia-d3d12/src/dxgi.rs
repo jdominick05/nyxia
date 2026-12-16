@@ -259,7 +259,8 @@ impl FrameSink {
         self.inner.lock().unwrap_or_else(|p| p.into_inner()).count
     }
 
-    /// Block until at least `min_frame_count` frames have been published or `timeout` expires.
+    /// Block until at least `min_frame_count` frames have been published, `request_stop` is
+    /// called, or `timeout` expires.
     #[must_use]
     pub fn wait_for_frame(
         &self,
@@ -268,7 +269,7 @@ impl FrameSink {
     ) -> Option<PresentedFrame> {
         let deadline = Instant::now() + timeout;
         let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        while guard.count < min_frame_count {
+        while guard.count < min_frame_count && !self.stop_requested.load(Ordering::Acquire) {
             let now = Instant::now();
             if now >= deadline {
                 return None;
@@ -282,7 +283,11 @@ impl FrameSink {
                 return None;
             }
         }
-        guard.latest.clone()
+        if guard.count < min_frame_count {
+            None
+        } else {
+            guard.latest.clone()
+        }
     }
 }
 
@@ -1180,8 +1185,14 @@ unsafe extern "win64" fn swap_chain_present(
     let tex_id = guard.buffers[idx as usize].texture_id;
     let width = guard.desc.width.max(1);
     let height = guard.desc.height.max(1);
+    let dxgi_fmt = guard.desc.format;
+    let bpp: u32 = match format_from_dxgi(dxgi_fmt) {
+        Format::R16G16B16A16Float | Format::R16G16B16A16Unorm => 8,
+        Format::R32G32B32A32Float => 16,
+        _ => 4,
+    };
 
-    let unaligned_row_bytes = width.saturating_mul(4);
+    let unaligned_row_bytes = width.saturating_mul(bpp);
     let row_pitch = align_up_u32(unaligned_row_bytes, 256);
     let slice_pitch = u64::from(row_pitch).saturating_mul(u64::from(height));
 
@@ -1259,10 +1270,30 @@ unsafe extern "win64" fn swap_chain_present(
 
         let row_bytes = unaligned_row_bytes as usize;
         let pitch_bytes = row_pitch as usize;
-        let mut rgba8 = Vec::with_capacity(row_bytes.saturating_mul(height as usize));
+        let is_bgra = matches!(
+            format_from_dxgi(dxgi_fmt),
+            Format::B8G8R8A8Unorm | Format::B8G8R8A8UnormSrgb
+        );
+        let mut rgba8 = Vec::with_capacity(
+            (width as usize)
+                .saturating_mul(height as usize)
+                .saturating_mul(4),
+        );
         for y in 0..(height as usize) {
             let start = y * pitch_bytes;
-            rgba8.extend_from_slice(&raw[start..start + row_bytes]);
+            let row = &raw[start..start + row_bytes];
+            if is_bgra {
+                for px in row.chunks_exact(4) {
+                    rgba8.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
+                }
+            } else if bpp == 4 {
+                rgba8.extend_from_slice(row);
+            } else {
+                // Fallback for >32bpp formats: copy leading 4 bytes per pixel
+                for px in row.chunks_exact(bpp as usize) {
+                    rgba8.extend_from_slice(&px[..4]);
+                }
+            }
         }
         Ok::<Vec<u8>, gantry_host_api::GpuError>(rgba8)
     })();
