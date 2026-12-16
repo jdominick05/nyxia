@@ -10,6 +10,7 @@ use crate::exports::ExportRegistry;
 use crate::pe::{
     IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ, IMAGE_SCN_MEM_WRITE, PeImage, RelocKind,
 };
+use crate::tls;
 
 /// Options controlling [`PeLoader`] virtual address placement and import handling.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -137,6 +138,43 @@ impl LoadedImage {
         // SAFETY: caller guarantees `entry_point_ptr()` points to valid executable Win64 code.
         let entry: unsafe extern "win64" fn(u64) -> u64 = unsafe { std::mem::transmute(ptr) };
         Ok(unsafe { entry(arg) })
+    }
+
+    /// Execute a mapped DLL's `DllMain(hinstDLL, fdwReason, lpvReserved)` entry point.
+    ///
+    /// Returns `Ok(true)` if `entry_point_rva() == 0` (no `DllMain`) or if `DllMain`
+    /// returns non-zero (`TRUE`).
+    ///
+    /// # Safety
+    ///
+    /// If `self.entry_point_rva() != 0`, it must point to valid AMD64 machine code
+    /// implementing `extern "win64" fn(usize, u32, usize) -> i32`.
+    pub unsafe fn call_dll_main(&self, reason: u32, reserved: usize) -> HleResult<bool> {
+        if self.entry_point_rva() == 0 {
+            return Ok(true);
+        }
+        let ptr = self.entry_point_ptr();
+        // SAFETY: caller guarantees `entry_point_ptr()` points to valid executable Win64 DllMain code.
+        let dll_main: unsafe extern "win64" fn(usize, u32, usize) -> i32 =
+            unsafe { std::mem::transmute(ptr) };
+        Ok(unsafe { dll_main(self.base(), reason, reserved) } != 0)
+    }
+
+    /// Collect validated static PE TLS callback addresses from `IMAGE_TLS_DIRECTORY64`.
+    pub fn tls_callbacks(&self) -> HleResult<Vec<usize>> {
+        // SAFETY: `self.region` is committed for `self.image_size()` while `LoadedImage` is alive.
+        unsafe { tls::collect_tls_callbacks(&self.pe, self.base()) }
+    }
+
+    /// Invoke all static PE TLS callbacks with `reason` (`DLL_PROCESS_ATTACH`, etc.).
+    ///
+    /// # Safety
+    ///
+    /// All TLS callback entries in the image must point to valid Win64 machine code
+    /// implementing `extern "win64" fn(usize, u32, usize)`.
+    pub unsafe fn run_tls_callbacks(&self, reason: u32) -> HleResult<usize> {
+        // SAFETY: caller guarantees TLS callbacks are valid executable Win64 functions.
+        unsafe { tls::run_tls_callbacks(&self.pe, self.base(), reason) }
     }
 }
 

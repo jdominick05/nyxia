@@ -1,11 +1,13 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 
 use nyxia_os::{
-    ALLOCATION_GRANULARITY, EventResetMode, HostEvent, HostSemaphore, MemoryProtection, OsError,
-    ThreadConfig, ThreadPriority, WaitResult, current_thread_name, default_clock, default_memory,
-    default_page_watch, default_thread,
+    ALLOCATION_GRANULARITY, AddressWaitTable, EventResetMode, GamepadState, HostAudio, HostEvent,
+    HostInput, HostMutex, HostSemaphore, InputEvent, MemoryProtection, MultiWaitResult, OsError,
+    RingBufferAudio, ThreadConfig, ThreadPriority, VirtualInput, WaitResult, Waitable,
+    current_thread_name, default_clock, default_memory, default_page_watch, default_thread,
+    wait_multiple,
 };
 
 #[test]
@@ -272,4 +274,229 @@ fn host_memory_rx_executable_page_executes_clean_room_machine_code() {
     assert_eq!(func(0), 42);
 
     mem.free(region).unwrap();
+}
+
+#[test]
+fn ring_buffer_audio_metrics_and_drain() {
+    assert!(RingBufferAudio::new(0, 2, 16).is_err());
+    assert!(RingBufferAudio::new(48_000, 0, 16).is_err());
+    assert!(RingBufferAudio::new(48_000, 2, 0).is_err());
+
+    let audio = RingBufferAudio::new(48_000, 2, 4).unwrap();
+    assert_eq!(audio.sample_rate_hz(), 48_000);
+    assert_eq!(audio.channels(), 2);
+    assert_eq!(audio.capacity_samples(), 4);
+
+    // Submit 6 samples into 4-sample ring: 4 accepted, 2 dropped.
+    let accepted = audio
+        .submit_pcm_f32(&[0.25, -0.25, 0.5, -0.5, 0.75, -0.75])
+        .unwrap();
+    assert_eq!(accepted, 4);
+
+    let m1 = audio.metrics();
+    assert_eq!(m1.submitted_samples, 6);
+    assert_eq!(m1.dropped_samples, 2);
+    assert_eq!(m1.buffered_samples, 4);
+
+    // Drain 6 samples: 4 read, 2 zero-filled underrun.
+    let mut out = [1.0f32; 6];
+    let read = audio.drain_pcm_f32(&mut out);
+    assert_eq!(read, 4);
+    assert_eq!(out, [0.25, -0.25, 0.5, -0.5, 0.0, 0.0]);
+
+    let m2 = audio.metrics();
+    assert_eq!(m2.underrun_count, 1);
+    assert_eq!(m2.underrun_samples, 2);
+    assert_eq!(m2.buffered_samples, 0);
+
+    audio.submit_pcm_f32(&[0.1, 0.2]).unwrap();
+    audio.clear();
+    assert_eq!(audio.metrics().buffered_samples, 0);
+}
+
+#[test]
+fn virtual_input_gamepad_slots_and_event_queue() {
+    let input = VirtualInput::new();
+    assert!(input.gamepad_state(4).is_err());
+    assert!(!input.gamepad_state(0).unwrap().connected);
+
+    input
+        .set_gamepad_state(
+            0,
+            GamepadState {
+                connected: true,
+                packet_number: 0,
+                buttons: 0x1001,
+                left_trigger: 128,
+                right_trigger: 255,
+                thumb_lx: -1234,
+                thumb_ly: 4321,
+                thumb_rx: 100,
+                thumb_ry: -200,
+            },
+        )
+        .unwrap();
+
+    let pad0 = input.gamepad_state(0).unwrap();
+    assert!(pad0.connected);
+    assert_eq!(pad0.buttons, 0x1001);
+    assert_eq!(pad0.left_trigger, 128);
+    assert_eq!(pad0.right_trigger, 255);
+    assert_eq!(pad0.thumb_lx, -1234);
+    assert_eq!(pad0.thumb_ly, 4321);
+    assert_eq!(pad0.packet_number, 1);
+
+    input.push_event(InputEvent::Key {
+        scancode: 0x1E,
+        pressed: true,
+    });
+    let mut events = Vec::new();
+    let count = input.poll_events(&mut events).unwrap();
+    assert_eq!(count, 2);
+    assert_eq!(input.pending_event_count(), 0);
+
+    input.set_gamepad_connected(0, false).unwrap();
+    let disconnected = input.gamepad_state(0).unwrap();
+    assert!(!disconnected.connected);
+    assert_eq!(disconnected.buttons, 0);
+}
+
+#[test]
+fn host_mutex_recursion_ownership_and_timeout() {
+    let mtx = Arc::new(HostMutex::new(true));
+    assert!(mtx.is_owned());
+    // Recursive acquisition on owning thread succeeds.
+    assert_eq!(mtx.wait_timeout(Duration::ZERO), WaitResult::Signaled);
+
+    let mtx_worker = Arc::clone(&mtx);
+    let threads = default_thread();
+    let t = threads
+        .spawn(
+            ThreadConfig::default(),
+            Box::new(move || {
+                // Owned by main thread -> times out and release fails.
+                assert_eq!(
+                    mtx_worker.wait_timeout(Duration::from_millis(10)),
+                    WaitResult::TimedOut
+                );
+                assert!(mtx_worker.release().is_err());
+                // Now wait for main thread to release both recursive holds.
+                assert_eq!(
+                    mtx_worker.wait_timeout(Duration::from_secs(2)),
+                    WaitResult::Signaled
+                );
+                mtx_worker.release().unwrap();
+            }),
+        )
+        .unwrap();
+
+    std::thread::sleep(Duration::from_millis(25));
+    mtx.release().unwrap();
+    assert!(mtx.is_owned());
+    mtx.release().unwrap();
+    t.join().unwrap();
+    assert!(!mtx.is_owned());
+}
+
+#[test]
+fn address_wait_table_wake_single_and_all() {
+    let table = Arc::new(AddressWaitTable::new());
+    let word = Arc::new(AtomicU32::new(7));
+    let addr = Arc::as_ptr(&word).cast::<u8>() as usize;
+
+    // Immediate return when value differs.
+    let mismatch = 99u32.to_le_bytes();
+    let res = unsafe {
+        table.wait_on_address(addr as *const u8, &mismatch, Some(Duration::from_secs(1)))
+    }
+    .unwrap();
+    assert_eq!(res, WaitResult::Signaled);
+
+    // Timeout when value matches and nobody wakes.
+    let expected = 7u32.to_le_bytes();
+    let res = unsafe {
+        table.wait_on_address(
+            addr as *const u8,
+            &expected,
+            Some(Duration::from_millis(10)),
+        )
+    }
+    .unwrap();
+    assert_eq!(res, WaitResult::TimedOut);
+
+    // Spawn two waiters, wake_all wakes both after value changes.
+    let threads = default_thread();
+    let mut handles = Vec::new();
+    for _ in 0..2 {
+        let t_ref = Arc::clone(&table);
+        let w_ref = Arc::clone(&word);
+        handles.push(
+            threads
+                .spawn(
+                    ThreadConfig::default(),
+                    Box::new(move || {
+                        let ptr = Arc::as_ptr(&w_ref).cast::<u8>();
+                        let cmp = 7u32.to_le_bytes();
+                        let r = unsafe {
+                            t_ref.wait_on_address(ptr, &cmp, Some(Duration::from_secs(2)))
+                        }
+                        .unwrap();
+                        assert_eq!(r, WaitResult::Signaled);
+                    }),
+                )
+                .unwrap(),
+        );
+    }
+
+    std::thread::sleep(Duration::from_millis(20));
+    word.store(8, Ordering::SeqCst);
+    table.wake_all(addr);
+    for h in handles {
+        h.join().unwrap();
+    }
+}
+
+#[test]
+fn wait_multiple_any_and_all_across_primitives_and_threads() {
+    let ev = Arc::new(HostEvent::new(EventResetMode::Manual, false));
+    let sem = Arc::new(HostSemaphore::new(0, 4).unwrap());
+    let mtx = Arc::new(HostMutex::new(false));
+    let threads = default_thread();
+
+    let ev_w = Arc::clone(&ev);
+    let sem_w = Arc::clone(&sem);
+    let th = threads
+        .spawn(
+            ThreadConfig::default(),
+            Box::new(move || {
+                std::thread::sleep(Duration::from_millis(15));
+                sem_w.release(1).unwrap();
+                std::thread::sleep(Duration::from_millis(15));
+                ev_w.set();
+            }),
+        )
+        .unwrap();
+
+    // wait_all = false wakes on first signaled object (sem at index 1).
+    let objs_any = [
+        Waitable::Event(&ev),
+        Waitable::Semaphore(&sem),
+        Waitable::Thread(&th),
+    ];
+    let res_any = wait_multiple(&objs_any, false, Some(Duration::from_secs(2))).unwrap();
+    assert_eq!(res_any, MultiWaitResult::Signaled(1));
+
+    // Re-arm semaphore for wait_all = true across Event, Semaphore, Mutex, Thread.
+    sem.release(1).unwrap();
+    let objs_all = [
+        Waitable::Event(&ev),
+        Waitable::Semaphore(&sem),
+        Waitable::Mutex(&mtx),
+        Waitable::Thread(&th),
+    ];
+    let res_all = wait_multiple(&objs_all, true, Some(Duration::from_secs(2))).unwrap();
+    assert_eq!(res_all, MultiWaitResult::Signaled(0));
+    assert!(mtx.is_owned());
+    mtx.release().unwrap();
+    th.join().unwrap();
 }

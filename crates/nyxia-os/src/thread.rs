@@ -6,6 +6,7 @@ use std::sync::{Arc, Condvar, Mutex};
 
 use crate::error::{OsError, OsResult};
 use crate::stubs::ThreadPriority;
+use crate::sync::{EventResetMode, HostEvent, WaitResult};
 
 static NEXT_THREAD_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -43,6 +44,7 @@ pub struct ThreadConfig<'a> {
 pub struct HostThreadHandle {
     id: u64,
     join: Option<std::thread::JoinHandle<()>>,
+    done_event: Arc<HostEvent>,
 }
 
 impl HostThreadHandle {
@@ -50,6 +52,23 @@ impl HostThreadHandle {
     #[must_use]
     pub const fn id(&self) -> u64 {
         self.id
+    }
+
+    /// Returns `true` once the thread entry function has finished executing.
+    #[must_use]
+    pub fn is_finished(&self) -> bool {
+        self.done_event.is_signaled()
+    }
+
+    /// Access the manual-reset completion [`HostEvent`] signaled when this thread exits.
+    #[must_use]
+    pub const fn completion_event(&self) -> &Arc<HostEvent> {
+        &self.done_event
+    }
+
+    /// Wait for the thread to signal completion, returning [`WaitResult::TimedOut`] if `timeout` elapses.
+    pub fn wait_timeout(&self, timeout: std::time::Duration) -> WaitResult {
+        self.done_event.wait_timeout(timeout)
     }
 
     /// Wait for the thread to terminate.
@@ -145,10 +164,20 @@ impl HostThread for StdHostThread {
 
         let id_slot = Arc::new((Mutex::new(None::<u64>), Condvar::new()));
         let id_slot_child = Arc::clone(&id_slot);
+        let done_event = Arc::new(HostEvent::new(EventResetMode::Manual, false));
+        let done_event_child = Arc::clone(&done_event);
         let priority = config.priority;
+
+        struct SignalOnDrop(Arc<HostEvent>);
+        impl Drop for SignalOnDrop {
+            fn drop(&mut self) {
+                self.0.set();
+            }
+        }
 
         let join = builder
             .spawn(move || {
+                let _done_guard = SignalOnDrop(done_event_child);
                 let tid = current_thread_id();
                 if let Some(name) = &owned_name {
                     apply_os_thread_name(name);
@@ -176,6 +205,7 @@ impl HostThread for StdHostThread {
         Ok(HostThreadHandle {
             id,
             join: Some(join),
+            done_event,
         })
     }
 

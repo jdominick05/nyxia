@@ -4,8 +4,10 @@
 //! crates remain strictly platform-independent while allowing Windows-first
 //! shipping and Linux (`ubuntu-24.04`) verification.
 
+pub mod audio;
 pub mod clock;
 pub mod error;
+pub mod input;
 pub mod memory;
 pub mod stubs;
 pub mod sync;
@@ -17,11 +19,16 @@ pub mod linux;
 #[cfg(windows)]
 pub mod windows;
 
+pub use audio::{AudioMetrics, RingBufferAudio};
 pub use clock::HostClock;
 pub use error::{OsError, OsResult};
+pub use input::{GamepadState, MAX_GAMEPAD_SLOTS, VirtualInput};
 pub use memory::{ALLOCATION_GRANULARITY, HostMemory, MemoryProtection, VirtualRegion};
 pub use stubs::{HostAudio, HostInput, InputEvent, ThreadPriority};
-pub use sync::{EventResetMode, HostEvent, HostSemaphore, WaitResult};
+pub use sync::{
+    AddressWaitTable, EventResetMode, HostEvent, HostMutex, HostSemaphore, MultiWaitResult,
+    WaitResult, Waitable, wait_multiple,
+};
 pub use thread::{
     HostThread, HostThreadHandle, StdHostThread, ThreadConfig, current_thread_id,
     current_thread_name,
