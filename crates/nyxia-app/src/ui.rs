@@ -1534,7 +1534,8 @@ impl NyxiaApp {
                                         }
 
                                         ui.add_space(6.0);
-                                        ui.horizontal(|ui| {
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 5.0;
                                             if ui.add(accent_button("Launch", palette)).clicked() {
                                                 launch_request = Some(idx);
                                             }

@@ -24,6 +24,8 @@ const THUMB_MAX_W: u32 = 360;
 const THUMB_MAX_H: u32 = 480;
 /// Portable art cache folder name stored beside the executable.
 const ART_CACHE_DIRNAME: &str = "art-cache";
+/// Version suffix for `360x480` cached thumbnails so legacy `160x200` caches upgrade cleanly.
+const ART_CACHE_VERSION_SUFFIX: &str = "_v2";
 
 /// Decoded RGBA8 thumbnail ready to upload to `egui::Context::load_texture`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,11 +71,9 @@ pub fn art_cache_key(entry: &LibraryEntry) -> String {
     }
 }
 
-/// Load cached cover art for `key` from `cache_dir` if present and valid.
-#[must_use]
-pub fn load_cached_art(cache_dir: &Path, key: &str) -> Option<DecodedArt> {
+fn load_cached_art_with_suffix(cache_dir: &Path, key: &str, suffix: &str) -> Option<DecodedArt> {
     for ext in ["png", "jpg", "jpeg", "webp"] {
-        let candidate = cache_dir.join(format!("{key}.{ext}"));
+        let candidate = cache_dir.join(format!("{key}{suffix}.{ext}"));
         if candidate.is_file()
             && let Ok(bytes) = fs::read(&candidate)
             && bytes.len() <= MAX_ART_BYTES
@@ -85,14 +85,17 @@ pub fn load_cached_art(cache_dir: &Path, key: &str) -> Option<DecodedArt> {
     None
 }
 
-/// Save `art` as a PNG in `cache_dir/<key>.png` using a unique temp file.
+/// Save `art` as a PNG in `cache_dir/<key>_v2.png` using a unique temp file.
 pub fn save_cached_art(cache_dir: &Path, key: &str, art: &DecodedArt) -> Result<PathBuf, String> {
     static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
     fs::create_dir_all(cache_dir)
         .map_err(|e| format!("failed to create {}: {e}", cache_dir.display()))?;
-    let dest = cache_dir.join(format!("{key}.png"));
+    let dest = cache_dir.join(format!("{key}{ART_CACHE_VERSION_SUFFIX}.png"));
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = cache_dir.join(format!("{key}.{}.{seq}.png.tmp", std::process::id()));
+    let tmp = cache_dir.join(format!(
+        "{key}{ART_CACHE_VERSION_SUFFIX}.{}.{seq}.png.tmp",
+        std::process::id()
+    ));
     let img = image::RgbaImage::from_raw(art.width as u32, art.height as u32, art.rgba.clone())
         .ok_or_else(|| "invalid RGBA buffer dimensions".to_string())?;
     let mut encoded = Vec::new();
@@ -184,14 +187,14 @@ pub fn set_custom_art_from_file(
 #[must_use]
 pub fn resolve_local_or_embedded_art(cache_dir: &Path, entry: &LibraryEntry) -> Option<DecodedArt> {
     let key = art_cache_key(entry);
-    if let Some(cached) = load_cached_art(cache_dir, &key) {
+    if let Some(cached) = load_cached_art_with_suffix(cache_dir, &key, ART_CACHE_VERSION_SUFFIX) {
         return Some(cached);
     }
     if let Some(art) = extract_embedded_art(entry) {
         let _ = save_cached_art(cache_dir, &key, &art);
         return Some(art);
     }
-    None
+    load_cached_art_with_suffix(cache_dir, &key, "")
 }
 
 /// Inspect a `.szvd` archive or loose directory for embedded package cover art.
@@ -989,5 +992,93 @@ mod tests {
             .is_none()
         );
         assert!(match_title_confidence("Unrelated Other App", "Sample Title").is_none());
+    }
+
+    #[test]
+    fn upgrades_legacy_cache_for_embedded_art_while_preserving_custom_legacy_art() {
+        let root = std::env::temp_dir().join(format!(
+            "nyxia-art-cache-upgrade-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let cache_dir = root.join("art-cache");
+        let pkg_dir = root.join("pkg");
+        let loose_no_art = root.join("loose_custom");
+        fs::create_dir_all(&cache_dir).unwrap();
+        fs::create_dir_all(pkg_dir.join("Assets")).unwrap();
+        fs::create_dir_all(&loose_no_art).unwrap();
+
+        let hi_res_png = make_test_png_bytes(400, 400, [245, 158, 11, 255]);
+        fs::write(pkg_dir.join("Assets/Square150.png"), &hi_res_png).unwrap();
+        fs::write(
+            pkg_dir.join("MicrosoftGame.config"),
+            br#"<Game><ShellVisuals Square150x150Logo="Assets\Square150.png" /></Game>"#,
+        )
+        .unwrap();
+        let szvd_path = root.join("sample.szvd");
+        SzvdWriter::pack_dir(&pkg_dir, &szvd_path, SzvdOptions::default()).unwrap();
+
+        let szvd_entry = LibraryEntry {
+            display_name: "Sample".to_string(),
+            path: szvd_path,
+            kind: EntryKind::SzvdBase,
+            logical_bytes: 0,
+            container_bytes: 0,
+            file_count: 2,
+            dir_count: 1,
+            whiteout_count: 0,
+            chunk_size: 128 * 1024,
+            chunk_count: 1,
+            zero_chunks: 0,
+            raw_chunks: 0,
+            zstd_chunks: 1,
+            parent_ref_chunks: 0,
+            root_hash_hex: "0123456789abcdef0123456789abcdef".to_string(),
+            parent_root_hash_hex: String::new(),
+            verify_status: crate::library::VerifyStatus::Unverified,
+            delta_overlays: Vec::new(),
+        };
+        let szvd_key = art_cache_key(&szvd_entry);
+        let legacy_png = make_test_png_bytes(160, 160, [16, 185, 129, 255]);
+        fs::write(cache_dir.join(format!("{szvd_key}.png")), &legacy_png).unwrap();
+
+        // Embedded art should bypass stale legacy cache and re-extract at 360x360 into _v2.
+        let upgraded =
+            resolve_local_or_embedded_art(&cache_dir, &szvd_entry).expect("upgraded art");
+        assert_eq!((upgraded.width, upgraded.height), (360, 360));
+        assert!(
+            cache_dir
+                .join(format!("{szvd_key}{ART_CACHE_VERSION_SUFFIX}.png"))
+                .is_file()
+        );
+
+        // User-chosen custom art without embedded fallback must still be preserved via legacy cache.
+        let custom_entry = LibraryEntry {
+            display_name: "Custom".to_string(),
+            path: loose_no_art,
+            kind: EntryKind::LooseDir,
+            logical_bytes: 0,
+            container_bytes: 0,
+            file_count: 0,
+            dir_count: 0,
+            whiteout_count: 0,
+            chunk_size: 0,
+            chunk_count: 0,
+            zero_chunks: 0,
+            raw_chunks: 0,
+            zstd_chunks: 0,
+            parent_ref_chunks: 0,
+            root_hash_hex: "loose-dir".to_string(),
+            parent_root_hash_hex: String::new(),
+            verify_status: crate::library::VerifyStatus::Unverified,
+            delta_overlays: Vec::new(),
+        };
+        let custom_key = art_cache_key(&custom_entry);
+        fs::write(cache_dir.join(format!("{custom_key}.png")), &legacy_png).unwrap();
+        let preserved =
+            resolve_local_or_embedded_art(&cache_dir, &custom_entry).expect("preserved custom art");
+        assert_eq!((preserved.width, preserved.height), (160, 160));
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

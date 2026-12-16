@@ -206,8 +206,8 @@ impl ThemeId {
                 text_primary: Color32::from_rgb(15, 23, 42),
                 text_secondary: Color32::from_rgb(51, 65, 85),
                 text_muted: Color32::from_rgb(100, 116, 139),
-                badge_ok_bg: Color32::from_rgb(219, 234, 254),
-                badge_ok_fg: Color32::from_rgb(30, 64, 175),
+                badge_ok_bg: Color32::from_rgb(209, 250, 229),
+                badge_ok_fg: Color32::from_rgb(6, 95, 70),
                 badge_warn_bg: Color32::from_rgb(254, 243, 199),
                 badge_warn_fg: Color32::from_rgb(146, 64, 14),
                 badge_warn_border: Color32::from_rgb(217, 119, 6),
@@ -566,6 +566,7 @@ impl egui::Widget for AnimatedButton<'_> {
             let enabled = ui.is_enabled();
             let hovered = enabled && resp.hovered();
             let pressed = enabled && resp.is_pointer_button_down_on();
+            let focused = enabled && resp.has_focus();
             let deterministic = ui.style().animation_time == 0.0;
             let t = if deterministic {
                 0.0
@@ -573,8 +574,12 @@ impl egui::Widget for AnimatedButton<'_> {
                 ui.ctx().animate_bool_with_time(resp.id, hovered, 0.14)
             };
 
-            let (fill, border_col, stroke_w, text_col) =
+            let (fill, mut border_col, mut stroke_w, text_col) =
                 resolve_button_colors(self.variant, self.palette, enabled, pressed, t);
+            if focused && !hovered && !pressed {
+                border_col = self.palette.accent_bright;
+                stroke_w = stroke_w.max(1.5);
+            }
 
             let galley = egui::WidgetText::from(self.text.color(text_col)).into_galley(
                 ui,
@@ -817,6 +822,10 @@ mod tests {
                 p.badge_ok_fg, emerald_ok_fg_light,
                 "{theme:?} leaked light emerald badge_ok_fg"
             );
+            assert_eq!(p.badge_ok_bg, p.accent_soft_bg, "{theme:?} badge_ok_bg");
+        }
+        for theme in ThemeId::ALL {
+            let p = theme.palette();
             assert_eq!(p.badge_ok_bg, p.accent_soft_bg, "{theme:?} badge_ok_bg");
         }
     }
