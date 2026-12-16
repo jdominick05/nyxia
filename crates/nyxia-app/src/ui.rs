@@ -3,28 +3,28 @@
 //! [`NyxiaApp`] implements both [`eframe::App`] (for the live desktop window)
 //! and [`NyxiaApp::render_ui`] (for deterministic headless PNG captures).
 
-use std::path::PathBuf;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use egui::{
-    Align2, Color32, CornerRadius, Margin, ProgressBar, RichText, ScrollArea, Stroke, TextEdit, Ui,
-    Vec2, Window,
+    Align2, CornerRadius, Margin, ProgressBar, RichText, ScrollArea, Stroke, TextEdit,
+    TextureHandle, TextureOptions, Ui, Vec2, Window,
 };
-use nyxia_vfs::SzvdOptions;
+use nyxia_vfs::{SzvdOptions, TitleVfs, VfsDirEntry, VfsNodeKind};
 
+use crate::artwork::{self, DecodedArt};
 use crate::config::{
     self, ConfigStorageStatus, NyxiaConfig, default_thread_count, resolve_portable_config_path,
 };
 use crate::jobs::{ActiveJobState, JobCompletion, JobManager};
 use crate::library::{
-    self, EntryKind, LibraryEntry, VerifyStatus, format_iec_bytes, synthetic_showcase_entries,
+    self, EntryKind, LibraryEntry, LibraryKindFilter, VerifyStatus, format_iec_bytes,
+    synthetic_showcase_entries,
 };
 use crate::smoke::{SmokeReport, VulkanDeviceSummary};
-use crate::theme::{
-    self, AMBER, AMBER_DARK_FILL, BG_INPUT, BG_OBSIDIAN, BG_SIDEBAR, BG_SURFACE,
-    BG_SURFACE_ELEVATED, BORDER_EMERALD, BORDER_SUBTLE, EMERALD, EMERALD_BRIGHT, EMERALD_DARK_FILL,
-    EMERALD_SOFT, RED, RED_DARK_FILL, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
-};
+use crate::theme::{self, ThemeId, ThemePalette};
 
 /// Primary navigation tabs in the Nyxia desktop shell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,9 +64,20 @@ pub struct NyxiaApp {
     pub library_entries: Vec<LibraryEntry>,
     pub scan_warnings: Vec<String>,
     pub search_query: String,
+    pub kind_filter: LibraryKindFilter,
     pub new_dir_input: String,
     pub inspect_entry: Option<LibraryEntry>,
+    pub inspect_vfs: Option<Arc<dyn TitleVfs>>,
+    pub inspect_vfs_path: String,
+    pub inspect_vfs_entries: Vec<VfsDirEntry>,
+    pub inspect_vfs_err: Option<String>,
     pub launch_modal_entry: Option<LibraryEntry>,
+
+    // Cover artwork state
+    pub art_cache_dir: PathBuf,
+    pub art_textures: HashMap<PathBuf, TextureHandle>,
+    pub art_feedback: Option<String>,
+    pub show_sgdb_key: bool,
 
     // Packer / Converter state
     pub packer_mode: PackerMode,
@@ -93,18 +104,19 @@ pub struct NyxiaApp {
 
     // Deterministic capture mode disables background probing/timers for golden PNGs.
     deterministic: bool,
-    theme_applied: bool,
+    applied_theme: Option<ThemeId>,
 }
 
 impl NyxiaApp {
     /// Construct the live desktop application, loading `nyxia-config.json` from
-    /// next to the executable and scanning configured library folders.
+    /// next to the executable and scanning configured library folders/files.
     #[must_use]
     pub fn new_live(cc: &eframe::CreationContext<'_>) -> Self {
-        theme::apply_nyxia_theme(&cc.egui_ctx, false);
-
         let config_path = resolve_portable_config_path();
         let (config, config_status) = config::load_config(&config_path);
+        let palette = config.theme.palette();
+        theme::apply_nyxia_theme(&cc.egui_ctx, &palette, false);
+
         let config_feedback = match &config_status {
             ConfigStorageStatus::InMemoryFallback { reason, .. } => {
                 Some(Err(format!("In-memory defaults ({reason})")))
@@ -114,9 +126,9 @@ impl NyxiaApp {
 
         let mut jobs = JobManager::new();
         jobs.probe_devices_async();
-        let library_scanning = !config.library_dirs.is_empty();
+        let library_scanning = !config.library_dirs.is_empty() || !config.library_files.is_empty();
         if library_scanning {
-            jobs.scan_library_async(config.library_dirs.clone());
+            jobs.scan_library_async(config.library_dirs.clone(), config.library_files.clone());
         }
 
         Self {
@@ -125,15 +137,25 @@ impl NyxiaApp {
             packer_zstd_level: config.default_zstd_level,
             packer_threads: config.default_threads,
             packer_align_4k: config.align_4k,
+            applied_theme: Some(config.theme),
             config,
             config_status,
             config_feedback,
             library_entries: Vec::new(),
             scan_warnings: Vec::new(),
             search_query: String::new(),
+            kind_filter: LibraryKindFilter::All,
             new_dir_input: String::new(),
             inspect_entry: None,
+            inspect_vfs: None,
+            inspect_vfs_path: String::new(),
+            inspect_vfs_entries: Vec::new(),
+            inspect_vfs_err: None,
             launch_modal_entry: None,
+            art_cache_dir: artwork::resolve_art_cache_dir(),
+            art_textures: HashMap::new(),
+            art_feedback: None,
+            show_sgdb_key: false,
             packer_mode: PackerMode::Pack,
             pack_input_dir: String::new(),
             pack_output_szvd: String::new(),
@@ -150,22 +172,33 @@ impl NyxiaApp {
             smoke_running: false,
             smoke_status: None,
             deterministic: false,
-            theme_applied: true,
         }
     }
 
     /// Construct a deterministic synthetic showcase state for `--dump-ui-png`
-    /// golden PNG regression tests (zero real titles or host GPU calls).
+    /// golden PNG regression tests (zero real titles, network calls, or host GPUs).
     #[must_use]
-    pub fn new_showcase(tab: Tab) -> Self {
+    pub fn new_showcase(tab: Tab, theme_id: ThemeId) -> Self {
         let mut jobs = JobManager::new();
-        if tab == Tab::Packer {
-            jobs.active_job = Some(crate::jobs::synthetic_showcase_job());
+        let mut entries = synthetic_showcase_entries();
+        match tab {
+            Tab::Library => {
+                entries[1].verify_status = VerifyStatus::Verifying;
+                jobs.active_job = Some(crate::jobs::synthetic_showcase_verify_job());
+            }
+            Tab::Packer => {
+                jobs.active_job = Some(crate::jobs::synthetic_showcase_job());
+            }
+            Tab::Settings => {}
         }
 
         let showcase_cfg = NyxiaConfig {
             version: config::CONFIG_VERSION,
-            library_dirs: vec![PathBuf::from("./library"), PathBuf::from("./homebrew")],
+            library_dirs: vec![PathBuf::from("./library")],
+            library_files: vec![PathBuf::from("./standalone/demo_disc.szvd")],
+            theme: theme_id,
+            allow_online_art: false,
+            steamgriddb_api_key: String::new(),
             default_chunk_kib: 128,
             default_zstd_level: 3,
             default_threads: 8,
@@ -207,12 +240,21 @@ impl NyxiaApp {
             config_feedback: Some(Ok(
                 "Portable configuration ready beside executable.".to_string()
             )),
-            library_entries: synthetic_showcase_entries(),
+            library_entries: entries,
             scan_warnings: Vec::new(),
             search_query: String::new(),
+            kind_filter: LibraryKindFilter::All,
             new_dir_input: "./homebrew_packs".to_string(),
             inspect_entry: None,
+            inspect_vfs: None,
+            inspect_vfs_path: String::new(),
+            inspect_vfs_entries: Vec::new(),
+            inspect_vfs_err: None,
             launch_modal_entry: None,
+            art_cache_dir: PathBuf::from("./art-cache"),
+            art_textures: HashMap::new(),
+            art_feedback: None,
+            show_sgdb_key: false,
             packer_mode: PackerMode::Pack,
             pack_input_dir: "./samples/homebrew_demo".to_string(),
             pack_output_szvd: "./library/homebrew_demo.szvd".to_string(),
@@ -229,46 +271,58 @@ impl NyxiaApp {
             smoke_running: false,
             smoke_status,
             deterministic: true,
-            theme_applied: false,
+            applied_theme: None,
+        }
+    }
+
+    #[must_use]
+    pub fn palette(&self) -> ThemePalette {
+        self.config.theme.palette()
+    }
+
+    fn ensure_theme_applied(&mut self, ctx: &egui::Context) {
+        if self.applied_theme != Some(self.config.theme) {
+            let p = self.palette();
+            theme::apply_nyxia_theme(ctx, &p, self.deterministic);
+            self.applied_theme = Some(self.config.theme);
         }
     }
 
     /// Render the complete Nyxia UI into `ctx` (used by headless PNG capture
     /// and shared with [`eframe::App::ui`]).
     pub fn render_ui(&mut self, ctx: &egui::Context) {
-        if !self.theme_applied {
-            theme::apply_nyxia_theme(ctx, self.deterministic);
-            self.theme_applied = true;
-        }
+        self.ensure_theme_applied(ctx);
         ctx.root_ui(|ui| self.render_ui_in(ui));
     }
 
     /// Render the Nyxia UI inside a root [`egui::Ui`].
     pub fn render_ui_in(&mut self, ui: &mut Ui) {
-        if !self.theme_applied {
-            theme::apply_nyxia_theme(ui.ctx(), self.deterministic);
-            self.theme_applied = true;
-        }
+        self.ensure_theme_applied(ui.ctx());
 
         if !self.deterministic {
             self.poll_background(ui.ctx());
+            self.handle_drag_and_drop(ui.ctx());
         }
 
-        self.render_sidebar(ui);
+        let palette = self.palette();
+        self.render_sidebar(ui, &palette);
 
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::NONE
-                    .fill(BG_OBSIDIAN)
+                    .fill(palette.bg_canvas)
                     .inner_margin(Margin::symmetric(22, 18)),
             )
             .show(ui, |ui| match self.active_tab {
-                Tab::Library => self.render_library_tab(ui),
-                Tab::Packer => self.render_packer_tab(ui),
-                Tab::Settings => self.render_settings_tab(ui),
+                Tab::Library => self.render_library_tab(ui, &palette),
+                Tab::Packer => self.render_packer_tab(ui, &palette),
+                Tab::Settings => self.render_settings_tab(ui, &palette),
             });
 
-        self.render_modals(ui.ctx());
+        self.render_modals(ui.ctx(), &palette);
+        if !self.deterministic {
+            self.render_drop_overlay(ui.ctx(), &palette);
+        }
     }
 
     fn poll_background(&mut self, ctx: &egui::Context) {
@@ -285,6 +339,14 @@ impl NyxiaApp {
             self.library_entries = scan.entries;
             self.scan_warnings = scan.warnings;
             self.library_scanning = false;
+            self.jobs
+                .resolve_local_art_async(self.library_entries.clone(), self.art_cache_dir.clone());
+        }
+        for (path, art) in poll.art_ready {
+            self.upload_art_texture(ctx, &path, &art);
+        }
+        if let Some(summary) = poll.art_batch_done {
+            self.art_feedback = Some(summary);
         }
         if let Some((Some(verified_path), completion)) = poll.verify_done
             && let Some(entry) = self
@@ -302,21 +364,98 @@ impl NyxiaApp {
         }
 
         if self.jobs.is_job_running()
+            || self.jobs.is_art_fetching()
             || self.smoke_running
             || self.devices_probing
             || self.library_scanning
         {
-            ctx.request_repaint_after(Duration::from_millis(60));
+            ctx.request_repaint_after(Duration::from_millis(50));
         }
     }
 
+    fn upload_art_texture(&mut self, ctx: &egui::Context, path: &Path, art: &DecodedArt) {
+        let tex_name = format!("cover:{}", path.to_string_lossy());
+        let handle = ctx.load_texture(tex_name, art.to_color_image(), TextureOptions::LINEAR);
+        self.art_textures.insert(path.to_path_buf(), handle);
+    }
+
+    fn handle_drag_and_drop(&mut self, ctx: &egui::Context) {
+        let dropped = ctx.input(|i| i.raw.dropped_files.clone());
+        if dropped.is_empty() {
+            return;
+        }
+        let mut library_changed = false;
+        for file in dropped {
+            let path = file.path().to_path_buf();
+            if self.active_tab == Tab::Packer {
+                if path.is_dir() {
+                    match self.packer_mode {
+                        PackerMode::Pack => self.pack_input_dir = path.display().to_string(),
+                        PackerMode::Delta => self.delta_updated_dir = path.display().to_string(),
+                        PackerMode::Verify => {}
+                    }
+                } else if library::is_szvd_file(&path) {
+                    match self.packer_mode {
+                        PackerMode::Verify => self.verify_target_szvd = path.display().to_string(),
+                        PackerMode::Delta => self.delta_base_szvd = path.display().to_string(),
+                        PackerMode::Pack => {}
+                    }
+                }
+            } else if path.is_dir() {
+                if !self.config.library_dirs.contains(&path) {
+                    self.config.library_dirs.push(path);
+                    library_changed = true;
+                }
+            } else if library::is_szvd_file(&path) && !self.config.library_files.contains(&path) {
+                self.config.library_files.push(path);
+                library_changed = true;
+            }
+        }
+        if library_changed {
+            self.persist_config();
+            self.rescan_library();
+        }
+    }
+
+    fn render_drop_overlay(&self, ctx: &egui::Context, palette: &ThemePalette) {
+        let hovering = ctx.input(|i| !i.raw.hovered_files.is_empty());
+        if !hovering {
+            return;
+        }
+        let message = if self.active_tab == Tab::Packer {
+            "Drop folder or .szvd file to populate Packer input"
+        } else {
+            "Drop .szvd files or title folders to add to Nyxia Library"
+        };
+        egui::Area::new(egui::Id::unique("nyxia_drop_overlay"))
+            .anchor(Align2::CENTER_TOP, Vec2::new(0.0, 18.0))
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(palette.accent_soft_bg)
+                    .stroke(Stroke::new(2.0, palette.accent_bright))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::symmetric(20, 12))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(message)
+                                .size(14.0)
+                                .strong()
+                                .color(palette.accent_soft),
+                        );
+                    });
+            });
+    }
+
     fn rescan_library(&mut self) {
-        if self.deterministic {
+        if self.deterministic || self.library_scanning {
             return;
         }
         self.library_scanning = true;
-        self.jobs
-            .scan_library_async(self.config.library_dirs.clone());
+        self.jobs.scan_library_async(
+            self.config.library_dirs.clone(),
+            self.config.library_files.clone(),
+        );
     }
 
     fn persist_config(&mut self) {
@@ -336,20 +475,140 @@ impl NyxiaApp {
         }
     }
 
-    fn render_sidebar(&mut self, ui: &mut Ui) {
+    fn set_theme(&mut self, ctx: &egui::Context, new_theme: ThemeId) {
+        if self.config.theme != new_theme {
+            self.config.theme = new_theme;
+            self.applied_theme = None;
+            self.ensure_theme_applied(ctx);
+            if !self.deterministic {
+                self.persist_config();
+            }
+        }
+    }
+
+    fn pick_and_add_library_folder(&mut self) {
+        if self.deterministic {
+            return;
+        }
+        if let Some(dir) = rfd::FileDialog::new()
+            .set_title("Select Title Library Folder")
+            .pick_folder()
+        {
+            if !self.config.library_dirs.contains(&dir) {
+                self.config.library_dirs.push(dir);
+                self.persist_config();
+                self.rescan_library();
+            }
+        }
+    }
+
+    fn pick_and_add_szvd_file(&mut self) {
+        if self.deterministic {
+            return;
+        }
+        if let Some(file) = rfd::FileDialog::new()
+            .set_title("Select .szvd Virtual Disk")
+            .add_filter("SZVD Virtual Disk", &["szvd"])
+            .pick_file()
+        {
+            if !self.config.library_files.contains(&file) {
+                self.config.library_files.push(file);
+                self.persist_config();
+                self.rescan_library();
+            }
+        }
+    }
+
+    fn pick_and_set_entry_art(&mut self, ctx: &egui::Context, entry: &LibraryEntry) {
+        if self.deterministic {
+            return;
+        }
+        if let Some(file) = rfd::FileDialog::new()
+            .set_title(format!("Select Cover Art for {}", entry.display_name))
+            .add_filter("Images", &["png", "jpg", "jpeg", "webp"])
+            .pick_file()
+        {
+            match artwork::set_custom_art_from_file(&self.art_cache_dir, entry, &file) {
+                Ok(art) => {
+                    self.upload_art_texture(ctx, &entry.path, &art);
+                    self.art_feedback =
+                        Some(format!("Updated cover art for {}.", entry.display_name));
+                }
+                Err(err) => {
+                    self.art_feedback = Some(format!("Failed to set art: {err}"));
+                }
+            }
+        }
+    }
+
+    fn trigger_fetch_art_for(&mut self, entries: Vec<LibraryEntry>) {
+        if self.deterministic {
+            return;
+        }
+        if !self.config.allow_online_art {
+            self.art_feedback =
+                Some("Online cover art fetch is disabled in Settings (Cover Art).".to_string());
+            return;
+        }
+        self.art_feedback = None;
+        self.jobs.fetch_online_art_async(
+            entries,
+            self.art_cache_dir.clone(),
+            self.config.steamgriddb_api_key.clone(),
+        );
+    }
+
+    fn open_inspect_modal(&mut self, entry: LibraryEntry) {
+        self.inspect_vfs = None;
+        self.inspect_vfs_path.clear();
+        self.inspect_vfs_entries.clear();
+        self.inspect_vfs_err = None;
+        if !self.deterministic {
+            match library::open_entry_vfs(&entry) {
+                Ok(vfs) => {
+                    let vfs: Arc<dyn TitleVfs> = Arc::from(vfs);
+                    match library::list_vfs_children(vfs.as_ref(), "") {
+                        Ok(items) => self.inspect_vfs_entries = items,
+                        Err(err) => self.inspect_vfs_err = Some(err),
+                    }
+                    self.inspect_vfs = Some(vfs);
+                }
+                Err(err) => self.inspect_vfs_err = Some(err),
+            }
+        }
+        self.inspect_entry = Some(entry);
+    }
+
+    fn navigate_inspect_vfs(&mut self, new_path: String) {
+        let Some(vfs) = &self.inspect_vfs else {
+            return;
+        };
+        match library::list_vfs_children(vfs.as_ref(), &new_path) {
+            Ok(items) => {
+                self.inspect_vfs_path = new_path;
+                self.inspect_vfs_entries = items;
+                self.inspect_vfs_err = None;
+            }
+            Err(err) => {
+                self.inspect_vfs_err = Some(err);
+            }
+        }
+    }
+
+    fn render_sidebar(&mut self, ui: &mut Ui, palette: &ThemePalette) {
         egui::Panel::left("nyxia_sidebar")
             .resizable(false)
             .exact_size(214.0)
             .show_separator_line(false)
             .frame(
                 egui::Frame::NONE
-                    .fill(BG_SIDEBAR)
-                    .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                    .fill(palette.bg_sidebar)
+                    .stroke(Stroke::new(1.0, palette.border_subtle))
                     .inner_margin(Margin::symmetric(14, 18)),
             )
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    theme::paint_nx_badge(ui, 40.0);
+                    theme::paint_nx_badge(ui, 40.0, palette);
                     ui.add_space(4.0);
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 1.0;
@@ -357,13 +616,13 @@ impl NyxiaApp {
                             RichText::new("NYXIA")
                                 .size(20.0)
                                 .strong()
-                                .color(TEXT_PRIMARY),
+                                .color(palette.text_primary),
                         );
                         ui.label(
                             RichText::new("XBOX SERIES X|S")
                                 .size(9.5)
                                 .strong()
-                                .color(EMERALD_BRIGHT),
+                                .color(palette.accent_bright),
                         );
                     });
                 });
@@ -373,67 +632,116 @@ impl NyxiaApp {
                     Vec2::new(ui.available_width(), 2.0),
                     egui::Sense::hover(),
                 );
-                ui.painter().rect_filled(line_rect, 1.0, BORDER_EMERALD);
+                ui.painter().rect_filled(line_rect, 1.0, palette.border);
                 ui.add_space(12.0);
 
                 ui.label(
                     RichText::new("NAVIGATION")
                         .size(10.0)
                         .strong()
-                        .color(TEXT_MUTED),
+                        .color(palette.text_muted),
                 );
                 ui.add_space(4.0);
 
-                self.nav_button(ui, Tab::Library, "Game Library", "Browse .szvd & folders");
+                self.nav_button(
+                    ui,
+                    palette,
+                    Tab::Library,
+                    "Game Library",
+                    "Browse .szvd & folders",
+                );
                 ui.add_space(4.0);
-                self.nav_button(ui, Tab::Packer, ".szvd Packer", "Compress, delta & verify");
+                self.nav_button(
+                    ui,
+                    palette,
+                    Tab::Packer,
+                    ".szvd Packer",
+                    "Compress, delta & verify",
+                );
                 ui.add_space(4.0);
-                self.nav_button(ui, Tab::Settings, "Settings", "Portable config & GPU");
+                self.nav_button(
+                    ui,
+                    palette,
+                    Tab::Settings,
+                    "Settings",
+                    "Themes, config & GPU",
+                );
 
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
                     ui.add_space(2.0);
                     ui.label(
                         RichText::new("Gantry VkHost · Vulkan 1.3")
                             .size(10.5)
-                            .color(TEXT_MUTED),
+                            .color(palette.text_muted),
                     );
                     ui.label(
                         RichText::new(self.config_status.summary_label())
                             .size(10.5)
-                            .color(TEXT_SECONDARY),
+                            .color(palette.text_secondary),
                     );
-                    ui.add_space(4.0);
+                    ui.add_space(6.0);
+
+                    let toggle_label = if self.config.theme.is_dark() {
+                        "Switch to Light Theme"
+                    } else {
+                        "Switch to Dark Theme"
+                    };
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(toggle_label)
+                                    .size(11.5)
+                                    .color(palette.text_primary),
+                            )
+                            .min_size(Vec2::new(ui.available_width(), 26.0))
+                            .fill(palette.bg_card_elevated)
+                            .stroke(Stroke::new(1.0, palette.border_subtle)),
+                        )
+                        .clicked()
+                    {
+                        let next = self.config.theme.toggled_dark_light();
+                        self.set_theme(ui.ctx(), next);
+                    }
+
+                    ui.add_space(6.0);
                     ui.horizontal(|ui| {
                         theme::pill_badge(
                             ui,
                             "PORTABLE",
-                            EMERALD_DARK_FILL,
-                            EMERALD_SOFT,
-                            BORDER_EMERALD,
+                            palette.badge_ok_bg,
+                            palette.badge_ok_fg,
+                            palette.border,
                         );
                         theme::pill_badge(
                             ui,
                             "PRE-ALPHA",
-                            AMBER_DARK_FILL,
-                            AMBER,
-                            Color32::from_rgb(146, 92, 14),
+                            palette.badge_warn_bg,
+                            palette.badge_warn_fg,
+                            palette.badge_warn_border,
                         );
                     });
                 });
             });
     }
 
-    fn nav_button(&mut self, ui: &mut Ui, tab: Tab, title: &str, subtitle: &str) {
+    fn nav_button(
+        &mut self,
+        ui: &mut Ui,
+        palette: &ThemePalette,
+        tab: Tab,
+        title: &str,
+        subtitle: &str,
+    ) {
         let selected = self.active_tab == tab;
         let fill = if selected {
-            EMERALD_DARK_FILL
+            palette.accent_soft_bg
         } else {
-            BG_SURFACE
+            palette.bg_card
         };
         let stroke = if selected {
-            Stroke::new(1.2, EMERALD)
+            Stroke::new(1.2, palette.accent)
         } else {
-            Stroke::new(1.0, BORDER_SUBTLE)
+            Stroke::new(1.0, palette.border_subtle)
         };
 
         let resp = egui::Frame::NONE
@@ -446,11 +754,11 @@ impl NyxiaApp {
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 2.0;
                     ui.label(RichText::new(title).size(13.5).strong().color(if selected {
-                        EMERALD_SOFT
+                        palette.accent_soft
                     } else {
-                        TEXT_PRIMARY
+                        palette.text_primary
                     }));
-                    ui.label(RichText::new(subtitle).size(10.5).color(TEXT_MUTED));
+                    ui.label(RichText::new(subtitle).size(10.5).color(palette.text_muted));
                 });
             })
             .response
@@ -461,7 +769,7 @@ impl NyxiaApp {
         }
     }
 
-    fn render_library_tab(&mut self, ui: &mut Ui) {
+    fn render_library_tab(&mut self, ui: &mut Ui, palette: &ThemePalette) {
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
@@ -469,29 +777,48 @@ impl NyxiaApp {
                     RichText::new("Game Library")
                         .size(22.0)
                         .strong()
-                        .color(TEXT_PRIMARY),
+                        .color(palette.text_primary),
                 );
                 ui.label(
                     RichText::new(
                         "Portable .szvd virtual disks, delta overlays, and loose title directories",
                     )
                     .size(12.0)
-                    .color(TEXT_MUTED),
+                    .color(palette.text_muted),
                 );
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
-                    .add(
-                        egui::Button::new(RichText::new("Rescan").color(EMERALD_SOFT).strong())
-                            .fill(EMERALD_DARK_FILL)
-                            .stroke(Stroke::new(1.0, BORDER_EMERALD)),
-                    )
+                    .add_enabled(!self.library_scanning, accent_button("Rescan", palette))
                     .clicked()
                 {
                     self.rescan_library();
                 }
+                let missing_art_count = self
+                    .library_entries
+                    .iter()
+                    .filter(|e| !self.art_textures.contains_key(&e.path))
+                    .count();
+                if ui
+                    .add_enabled(
+                        !self.jobs.is_art_fetching() && missing_art_count > 0,
+                        egui::Button::new("Fetch Missing Art"),
+                    )
+                    .clicked()
+                {
+                    let targets: Vec<LibraryEntry> = self
+                        .library_entries
+                        .iter()
+                        .filter(|e| !self.art_textures.contains_key(&e.path))
+                        .cloned()
+                        .collect();
+                    self.trigger_fetch_art_for(targets);
+                }
+                if ui.button("Add .szvd File...").clicked() {
+                    self.pick_and_add_szvd_file();
+                }
                 if ui.button("Add Folder...").clicked() {
-                    self.active_tab = Tab::Settings;
+                    self.pick_and_add_library_folder();
                 }
             });
         });
@@ -518,6 +845,7 @@ impl NyxiaApp {
         ui.columns(4, |cols| {
             stat_card(
                 &mut cols[0],
+                palette,
                 "TOTAL TITLES",
                 &total_count.to_string(),
                 &format!("{szvd_count} .szvd · {loose_count} loose"),
@@ -525,6 +853,7 @@ impl NyxiaApp {
             );
             stat_card(
                 &mut cols[1],
+                palette,
                 "LOGICAL SIZE",
                 &format_iec_bytes(total_logical),
                 "Uncompressed footprint",
@@ -532,6 +861,7 @@ impl NyxiaApp {
             );
             stat_card(
                 &mut cols[2],
+                palette,
                 "ON-DISK SIZE",
                 &format_iec_bytes(total_disk),
                 "Actual host storage",
@@ -539,6 +869,7 @@ impl NyxiaApp {
             );
             stat_card(
                 &mut cols[3],
+                palette,
                 "SPACE SAVED",
                 &format!("{saved_pct:.1}%"),
                 &format!("{} reclaimed", format_iec_bytes(total_saved)),
@@ -548,57 +879,188 @@ impl NyxiaApp {
 
         ui.add_space(10.0);
 
-        // Search + folder add strip
-        theme::card_frame()
+        // Filter + kind pills + quick path add strip
+        theme::card_frame(palette)
             .inner_margin(Margin::symmetric(12, 9))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Filter:").color(TEXT_SECONDARY).size(12.5));
-                    ui.add(
-                        TextEdit::singleline(&mut self.search_query)
-                            .desired_width(290.0)
-                            .hint_text("Search titles or paths..."),
-                    );
-
-                    ui.add_space(10.0);
                     ui.label(
-                        RichText::new("Add folder:")
-                            .color(TEXT_SECONDARY)
+                        RichText::new("Filter:")
+                            .color(palette.text_secondary)
                             .size(12.5),
                     );
-                    ui.add(
-                        TextEdit::singleline(&mut self.new_dir_input)
-                            .desired_width(220.0)
-                            .hint_text("Path to .szvd / titles folder"),
+                    text_input_with_menu(
+                        ui,
+                        &mut self.search_query,
+                        215.0,
+                        "Search titles or paths...",
+                        false,
                     );
-                    if ui.button("+ Add").clicked() {
-                        let trimmed = self.new_dir_input.trim();
-                        if !trimmed.is_empty() {
-                            let pb = PathBuf::from(trimmed);
-                            if !self.config.library_dirs.contains(&pb) {
-                                self.config.library_dirs.push(pb);
-                                self.persist_config();
-                                self.rescan_library();
-                            }
-                            self.new_dir_input.clear();
+
+                    ui.add_space(6.0);
+                    for kind in [
+                        LibraryKindFilter::All,
+                        LibraryKindFilter::SzvdOnly,
+                        LibraryKindFilter::LooseOnly,
+                    ] {
+                        let selected = self.kind_filter == kind;
+                        if ui
+                            .add(toggle_pill_button(kind.label(), selected, palette))
+                            .clicked()
+                        {
+                            self.kind_filter = kind;
                         }
                     }
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("+ Add").clicked() {
+                            let trimmed = self.new_dir_input.trim();
+                            if !trimmed.is_empty() {
+                                let pb = PathBuf::from(trimmed);
+                                let mut added = false;
+                                if library::is_szvd_file(&pb) {
+                                    if !self.config.library_files.contains(&pb) {
+                                        self.config.library_files.push(pb);
+                                        added = true;
+                                    }
+                                } else if !self.config.library_dirs.contains(&pb) {
+                                    self.config.library_dirs.push(pb);
+                                    added = true;
+                                }
+                                if added {
+                                    self.persist_config();
+                                    self.rescan_library();
+                                }
+                                self.new_dir_input.clear();
+                            }
+                        }
+                        text_input_with_menu(
+                            ui,
+                            &mut self.new_dir_input,
+                            185.0,
+                            "Paste folder or .szvd path",
+                            false,
+                        );
+                    });
                 });
             });
 
         ui.add_space(8.0);
 
+        // Live library scan progress banner
+        if let Some(scan) = &self.jobs.active_scan {
+            let frac = scan.fraction();
+            theme::accent_card_frame(palette)
+                .inner_margin(Margin::symmetric(12, 8))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Scanning Library")
+                                .size(12.5)
+                                .strong()
+                                .color(palette.text_primary),
+                        );
+                        let bar_w = (ui.available_width() - 260.0).max(120.0);
+                        ui.add(
+                            ProgressBar::new(frac)
+                                .desired_width(bar_w)
+                                .desired_height(12.0)
+                                .fill(palette.accent)
+                                .animate(!self.deterministic),
+                        );
+                        ui.label(
+                            RichText::new(format!(
+                                "{:4.0}% · {} found · {}",
+                                frac * 100.0,
+                                scan.progress.entries_found,
+                                scan.progress.current_label
+                            ))
+                            .size(11.5)
+                            .color(palette.text_secondary),
+                        );
+                    });
+                });
+            ui.add_space(6.0);
+        }
+
+        // Live online cover art fetch progress banner
+        let mut cancel_art_fetch = false;
+        if let Some(art) = &self.jobs.active_art_fetch {
+            let frac = art.fraction();
+            theme::accent_card_frame(palette)
+                .inner_margin(Margin::symmetric(12, 8))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "Fetching art {} / {} — {}",
+                                (art.done + 1).min(art.total),
+                                art.total,
+                                art.current_title
+                            ))
+                            .size(12.5)
+                            .strong()
+                            .color(palette.text_primary),
+                        );
+                        let bar_w = (ui.available_width() - 140.0).max(120.0);
+                        ui.add(
+                            ProgressBar::new(frac)
+                                .desired_width(bar_w)
+                                .desired_height(12.0)
+                                .fill(palette.accent)
+                                .animate(!self.deterministic),
+                        );
+                        ui.label(
+                            RichText::new(format!("{:4.0}%", frac * 100.0))
+                                .size(12.0)
+                                .strong()
+                                .color(palette.accent_bright),
+                        );
+                        if ui.button("Cancel").clicked() {
+                            cancel_art_fetch = true;
+                        }
+                    });
+                });
+            ui.add_space(6.0);
+        }
+        if cancel_art_fetch {
+            self.jobs.cancel_art_fetch();
+        }
+
+        let mut dismiss_art_feedback = false;
+        if let Some(msg) = &self.art_feedback {
+            theme::card_frame(palette)
+                .inner_margin(Margin::symmetric(12, 7))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(msg).size(12.0).color(palette.text_secondary));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("Dismiss").clicked() {
+                                dismiss_art_feedback = true;
+                            }
+                        });
+                    });
+                });
+            ui.add_space(6.0);
+        }
+        if dismiss_art_feedback {
+            self.art_feedback = None;
+        }
+
         if !self.scan_warnings.is_empty() {
             egui::Frame::NONE
-                .fill(AMBER_DARK_FILL)
-                .stroke(Stroke::new(1.0, AMBER))
+                .fill(palette.badge_warn_bg)
+                .stroke(Stroke::new(1.0, palette.badge_warn_border))
                 .corner_radius(CornerRadius::same(8))
                 .inner_margin(Margin::symmetric(12, 8))
                 .show(ui, |ui| {
                     ui.label(
                         RichText::new(self.scan_warnings[0].as_str())
                             .size(12.0)
-                            .color(AMBER),
+                            .color(palette.badge_warn_fg),
                     );
                 });
             ui.add_space(6.0);
@@ -610,34 +1072,35 @@ impl NyxiaApp {
             .iter()
             .enumerate()
             .filter(|(_, e)| {
-                query.is_empty()
-                    || e.display_name.to_ascii_lowercase().contains(&query)
-                    || e.path
-                        .to_string_lossy()
-                        .to_ascii_lowercase()
-                        .contains(&query)
+                self.kind_filter.matches(e.kind)
+                    && (query.is_empty()
+                        || e.display_name.to_ascii_lowercase().contains(&query)
+                        || e.path
+                            .to_string_lossy()
+                            .to_ascii_lowercase()
+                            .contains(&query))
             })
             .map(|(i, _)| i)
             .collect();
 
         if matching_indices.is_empty() {
-            theme::card_frame().show(ui, |ui| {
+            theme::card_frame(palette).show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.vertical_centered(|ui| {
                     ui.add_space(28.0);
                     ui.label(
-                        RichText::new("No titles found in configured library directories")
+                        RichText::new("No matching titles in configured library sources")
                             .size(15.0)
                             .strong()
-                            .color(TEXT_PRIMARY),
+                            .color(palette.text_primary),
                     );
                     ui.add_space(4.0);
                     ui.label(
                         RichText::new(
-                            "Add a folder above (or in Settings) containing .szvd archives or loose title folders, or pack one in the .szvd Packer tab.",
+                            "Click \"Add Folder...\" or \"Add .szvd File...\", or drag-and-drop .szvd archives / folders into this window.",
                         )
                         .size(12.0)
-                        .color(TEXT_MUTED),
+                        .color(palette.text_muted),
                     );
                     ui.add_space(28.0);
                 });
@@ -646,200 +1109,314 @@ impl NyxiaApp {
         }
 
         let mut verify_request: Option<usize> = None;
+        let mut cancel_verify_request = false;
         let mut inspect_request: Option<usize> = None;
         let mut launch_request: Option<usize> = None;
+        let mut fetch_art_request: Option<usize> = None;
+        let mut set_art_request: Option<usize> = None;
         let job_running = self.jobs.is_job_running();
+        let art_fetching = self.jobs.is_art_fetching();
 
         ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 for idx in matching_indices {
                     let entry = &self.library_entries[idx];
-                    theme::card_frame().show(ui, |ui| {
-                        ui.set_min_width(ui.available_width());
-
-                        // Top row: Name + badges on left, action buttons on right
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(&entry.display_name)
-                                    .size(15.5)
-                                    .strong()
-                                    .color(TEXT_PRIMARY),
-                            );
-                            match entry.kind {
-                                EntryKind::SzvdBase => theme::pill_badge(
-                                    ui,
-                                    entry.kind.badge_label(),
-                                    EMERALD_DARK_FILL,
-                                    EMERALD_SOFT,
-                                    BORDER_EMERALD,
-                                ),
-                                EntryKind::SzvdDelta => theme::pill_badge(
-                                    ui,
-                                    entry.kind.badge_label(),
-                                    Color32::from_rgb(12, 34, 52),
-                                    Color32::from_rgb(125, 211, 252),
-                                    Color32::from_rgb(14, 116, 144),
-                                ),
-                                EntryKind::LooseDir => theme::pill_badge(
-                                    ui,
-                                    entry.kind.badge_label(),
-                                    BG_SURFACE_ELEVATED,
-                                    TEXT_SECONDARY,
-                                    BORDER_SUBTLE,
-                                ),
-                            }
-
-                            match &entry.verify_status {
-                                VerifyStatus::Verified { root_prefix } => {
-                                    theme::pill_badge(
-                                        ui,
-                                        &format!("VERIFIED · {root_prefix}"),
-                                        EMERALD_DARK_FILL,
-                                        EMERALD_BRIGHT,
-                                        BORDER_EMERALD,
-                                    );
-                                }
-                                VerifyStatus::Verifying => {
-                                    theme::pill_badge(
-                                        ui,
-                                        "VERIFYING...",
-                                        AMBER_DARK_FILL,
-                                        AMBER,
-                                        AMBER,
-                                    );
-                                }
-                                VerifyStatus::Failed(_) => {
-                                    theme::pill_badge(ui, "VERIFY FAILED", RED_DARK_FILL, RED, RED);
-                                }
-                                VerifyStatus::Unverified => {
-                                    theme::pill_badge(
-                                        ui,
-                                        if entry.kind == EntryKind::LooseDir {
-                                            "UNPACKED DIR"
-                                        } else {
-                                            "UNVERIFIED"
-                                        },
-                                        BG_INPUT,
-                                        TEXT_MUTED,
-                                        BORDER_SUBTLE,
-                                    );
-                                }
-                            }
-
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if ui
-                                        .add(
-                                            egui::Button::new(
-                                                RichText::new("Launch")
-                                                    .color(EMERALD_SOFT)
-                                                    .strong(),
-                                            )
-                                            .fill(EMERALD_DARK_FILL)
-                                            .stroke(Stroke::new(1.0, BORDER_EMERALD)),
-                                        )
-                                        .clicked()
-                                    {
-                                        launch_request = Some(idx);
-                                    }
-                                    if ui.button("Inspect").clicked() {
-                                        inspect_request = Some(idx);
-                                    }
-                                    let can_verify =
-                                        entry.kind != EntryKind::LooseDir && !job_running;
-                                    if ui
-                                        .add_enabled(can_verify, egui::Button::new("Verify"))
-                                        .clicked()
-                                    {
-                                        verify_request = Some(idx);
-                                    }
-                                },
-                            );
-                        });
-
-                        ui.add_space(4.0);
-
-                        // Metadata row
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(
-                                RichText::new(entry.path.display().to_string())
-                                    .size(11.5)
-                                    .color(TEXT_MUTED),
-                            );
-                            ui.label(RichText::new("·").color(TEXT_MUTED));
-                            let meta_summary = if entry.kind == EntryKind::LooseDir {
-                                format!("{} files · {} dirs", entry.file_count, entry.dir_count)
-                            } else {
-                                format!(
-                                    "{} files · {} chunks ({} KiB)",
-                                    entry.file_count,
-                                    entry.chunk_count,
-                                    entry.chunk_size / 1024
-                                )
-                            };
-                            ui.label(RichText::new(meta_summary).size(11.5).color(TEXT_SECONDARY));
-
-                            if !entry.delta_overlays.is_empty() {
-                                ui.label(RichText::new("·").color(TEXT_MUTED));
-                                let names: Vec<String> = entry
-                                    .delta_overlays
-                                    .iter()
-                                    .filter_map(|p| {
-                                        p.file_name()
-                                            .and_then(|s| s.to_str())
-                                            .map(ToString::to_string)
-                                    })
-                                    .collect();
-                                ui.label(
-                                    RichText::new(format!("Overlays: {}", names.join(", ")))
-                                        .size(11.5)
-                                        .color(EMERALD_BRIGHT),
-                                );
-                            }
-                        });
-
-                        ui.add_space(6.0);
-
-                        // Space-saved bar row
-                        let ratio_on_disk = if entry.logical_bytes > 0 {
-                            (entry.container_bytes as f32 / entry.logical_bytes as f32)
-                                .clamp(0.0, 1.0)
-                        } else {
-                            1.0
-                        };
-                        let saved = entry.space_saved_pct();
-                        ui.horizontal(|ui| {
-                            ui.add(
-                                ProgressBar::new(ratio_on_disk)
-                                    .desired_width(240.0)
-                                    .desired_height(8.0)
-                                    .fill(if saved > 1.0 { EMERALD } else { TEXT_MUTED }),
-                            );
-                            ui.label(
-                                RichText::new(format!(
-                                    "{} on disk / {} logical",
-                                    format_iec_bytes(entry.container_bytes),
-                                    format_iec_bytes(entry.logical_bytes),
-                                ))
-                                .size(11.5)
-                                .color(TEXT_SECONDARY),
-                            );
-                            if saved > 0.05 {
-                                ui.label(
-                                    RichText::new(format!("({saved:.1}% saved)"))
-                                        .size(11.5)
-                                        .strong()
-                                        .color(EMERALD_BRIGHT),
-                                );
-                            }
-                        });
+                    let matching_verify_job = self.jobs.active_job.as_ref().filter(|job| {
+                        job.finished.is_none()
+                            && job.library_entry_path.as_ref() == Some(&entry.path)
                     });
+                    let cover_tex = self.art_textures.get(&entry.path);
+
+                    theme::card_frame(palette)
+                        .inner_margin(Margin::symmetric(12, 10))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                // Left cover art slot (64x84)
+                                let (cover_rect, _) = ui.allocate_exact_size(
+                                    Vec2::new(62.0, 82.0),
+                                    egui::Sense::hover(),
+                                );
+                                if let Some(tex) = cover_tex {
+                                    artwork::paint_cover_texture(ui, cover_rect, tex, palette);
+                                } else {
+                                    artwork::paint_procedural_cover(ui, cover_rect, entry, palette);
+                                }
+
+                                ui.add_space(6.0);
+
+                                // Right metadata + actions column
+                                ui.vertical(|ui| {
+                                    ui.set_min_width(ui.available_width());
+
+                                    // Row 1: Title + badges + primary buttons
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(&entry.display_name)
+                                                .size(15.5)
+                                                .strong()
+                                                .color(palette.text_primary),
+                                        );
+                                        match entry.kind {
+                                            EntryKind::SzvdBase => theme::pill_badge(
+                                                ui,
+                                                entry.kind.badge_label(),
+                                                palette.badge_ok_bg,
+                                                palette.badge_ok_fg,
+                                                palette.border,
+                                            ),
+                                            EntryKind::SzvdDelta => theme::pill_badge(
+                                                ui,
+                                                entry.kind.badge_label(),
+                                                palette.badge_info_bg,
+                                                palette.badge_info_fg,
+                                                palette.badge_info_border,
+                                            ),
+                                            EntryKind::LooseDir => theme::pill_badge(
+                                                ui,
+                                                entry.kind.badge_label(),
+                                                palette.bg_card_elevated,
+                                                palette.text_secondary,
+                                                palette.border_subtle,
+                                            ),
+                                        }
+
+                                        match &entry.verify_status {
+                                            VerifyStatus::Verified { root_prefix } => {
+                                                theme::pill_badge(
+                                                    ui,
+                                                    &format!("VERIFIED · {root_prefix}"),
+                                                    palette.badge_ok_bg,
+                                                    palette.accent_bright,
+                                                    palette.border,
+                                                );
+                                            }
+                                            VerifyStatus::Verifying => {
+                                                let pct = matching_verify_job
+                                                    .map_or(0.0, |j| j.progress_fraction() * 100.0);
+                                                theme::pill_badge(
+                                                    ui,
+                                                    &format!("VERIFYING · {pct:.1}%"),
+                                                    palette.badge_warn_bg,
+                                                    palette.badge_warn_fg,
+                                                    palette.badge_warn_border,
+                                                );
+                                            }
+                                            VerifyStatus::Failed(_) => {
+                                                theme::pill_badge(
+                                                    ui,
+                                                    "VERIFY FAILED",
+                                                    palette.badge_err_bg,
+                                                    palette.danger,
+                                                    palette.danger,
+                                                );
+                                            }
+                                            VerifyStatus::Unverified => {
+                                                theme::pill_badge(
+                                                    ui,
+                                                    if entry.kind == EntryKind::LooseDir {
+                                                        "UNPACKED DIR"
+                                                    } else {
+                                                        "UNVERIFIED"
+                                                    },
+                                                    palette.bg_input,
+                                                    palette.text_muted,
+                                                    palette.border_subtle,
+                                                );
+                                            }
+                                        }
+
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if ui
+                                                    .add(accent_button("Launch", palette))
+                                                    .clicked()
+                                                {
+                                                    launch_request = Some(idx);
+                                                }
+                                                if ui.button("Inspect").clicked() {
+                                                    inspect_request = Some(idx);
+                                                }
+                                                if matching_verify_job.is_some() {
+                                                    if ui
+                                                        .add(danger_button("Cancel", palette))
+                                                        .clicked()
+                                                    {
+                                                        cancel_verify_request = true;
+                                                    }
+                                                } else {
+                                                    let can_verify = entry.kind
+                                                        != EntryKind::LooseDir
+                                                        && !job_running;
+                                                    if ui
+                                                        .add_enabled(
+                                                            can_verify,
+                                                            egui::Button::new("Verify"),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        verify_request = Some(idx);
+                                                    }
+                                                }
+                                            },
+                                        );
+                                    });
+
+                                    ui.add_space(3.0);
+
+                                    // Row 2: Path + file/chunk counts + overlay names
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(
+                                            RichText::new(entry.path.display().to_string())
+                                                .size(11.5)
+                                                .color(palette.text_muted),
+                                        );
+                                        ui.label(RichText::new("·").color(palette.text_muted));
+                                        let meta_summary = if entry.kind == EntryKind::LooseDir {
+                                            format!(
+                                                "{} files · {} dirs",
+                                                entry.file_count, entry.dir_count
+                                            )
+                                        } else {
+                                            format!(
+                                                "{} files · {} chunks ({} KiB)",
+                                                entry.file_count,
+                                                entry.chunk_count,
+                                                entry.chunk_size / 1024
+                                            )
+                                        };
+                                        ui.label(
+                                            RichText::new(meta_summary)
+                                                .size(11.5)
+                                                .color(palette.text_secondary),
+                                        );
+
+                                        if !entry.delta_overlays.is_empty() {
+                                            ui.label(RichText::new("·").color(palette.text_muted));
+                                            let names: Vec<String> = entry
+                                                .delta_overlays
+                                                .iter()
+                                                .filter_map(|p| {
+                                                    p.file_name()
+                                                        .and_then(|s| s.to_str())
+                                                        .map(ToString::to_string)
+                                                })
+                                                .collect();
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "Overlays: {}",
+                                                    names.join(", ")
+                                                ))
+                                                .size(11.5)
+                                                .color(palette.accent_bright),
+                                            );
+                                        }
+                                    });
+
+                                    ui.add_space(5.0);
+
+                                    // Row 3: Live Verify Progress OR Disk Ratio + Cover Art Actions
+                                    if let Some(job) = matching_verify_job {
+                                        let frac = job.progress_fraction();
+                                        let pct = frac * 100.0;
+                                        ui.horizontal(|ui| {
+                                            let bar_w = (ui.available_width() - 335.0).max(150.0);
+                                            ui.add(
+                                                ProgressBar::new(frac)
+                                                    .desired_width(bar_w)
+                                                    .desired_height(13.0)
+                                                    .fill(palette.accent)
+                                                    .animate(false),
+                                            );
+                                            ui.label(
+                                                RichText::new(format!("{pct:5.1}%"))
+                                                    .size(12.0)
+                                                    .strong()
+                                                    .color(palette.accent_bright),
+                                            );
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "{} / {} · {:.0} MB/s · ETA {}",
+                                                    format_iec_bytes(job.snapshot.bytes_done),
+                                                    format_iec_bytes(job.snapshot.bytes_total),
+                                                    job.mb_per_sec,
+                                                    job.eta_text
+                                                ))
+                                                .size(11.5)
+                                                .color(palette.text_secondary),
+                                            );
+                                        });
+                                    } else {
+                                        let ratio_on_disk = if entry.logical_bytes > 0 {
+                                            (entry.container_bytes as f32
+                                                / entry.logical_bytes as f32)
+                                                .clamp(0.0, 1.0)
+                                        } else {
+                                            1.0
+                                        };
+                                        let saved = entry.space_saved_pct();
+                                        ui.horizontal(|ui| {
+                                            ui.add(
+                                                ProgressBar::new(ratio_on_disk)
+                                                    .desired_width(185.0)
+                                                    .desired_height(8.0)
+                                                    .fill(if saved > 1.0 {
+                                                        palette.accent
+                                                    } else {
+                                                        palette.text_muted
+                                                    }),
+                                            );
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "{} on disk / {} logical",
+                                                    format_iec_bytes(entry.container_bytes),
+                                                    format_iec_bytes(entry.logical_bytes),
+                                                ))
+                                                .size(11.5)
+                                                .color(palette.text_secondary),
+                                            );
+                                            if saved > 0.05 {
+                                                ui.label(
+                                                    RichText::new(format!("({saved:.1}% saved)"))
+                                                        .size(11.5)
+                                                        .strong()
+                                                        .color(palette.accent_bright),
+                                                );
+                                            }
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    if ui.small_button("Set Art...").clicked() {
+                                                        set_art_request = Some(idx);
+                                                    }
+                                                    if ui
+                                                        .add_enabled(
+                                                            !art_fetching,
+                                                            egui::Button::new(
+                                                                RichText::new("Fetch Art")
+                                                                    .size(11.5),
+                                                            ),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        fetch_art_request = Some(idx);
+                                                    }
+                                                },
+                                            );
+                                        });
+                                    }
+                                });
+                            });
+                        });
                     ui.add_space(6.0);
                 }
             });
 
+        if cancel_verify_request {
+            self.jobs.cancel_active();
+        }
         if let Some(idx) = verify_request
             && idx < self.library_entries.len()
         {
@@ -862,29 +1439,41 @@ impl NyxiaApp {
                 Some(verify_target),
             );
         }
-        if let Some(idx) = inspect_request {
-            self.inspect_entry = self.library_entries.get(idx).cloned();
+        if let Some(idx) = inspect_request
+            && let Some(entry) = self.library_entries.get(idx).cloned()
+        {
+            self.open_inspect_modal(entry);
         }
         if let Some(idx) = launch_request {
             self.launch_modal_entry = self.library_entries.get(idx).cloned();
         }
+        if let Some(idx) = set_art_request
+            && let Some(entry) = self.library_entries.get(idx).cloned()
+        {
+            self.pick_and_set_entry_art(ui.ctx(), &entry);
+        }
+        if let Some(idx) = fetch_art_request
+            && let Some(entry) = self.library_entries.get(idx).cloned()
+        {
+            self.trigger_fetch_art_for(vec![entry]);
+        }
     }
 
-    fn render_packer_tab(&mut self, ui: &mut Ui) {
+    fn render_packer_tab(&mut self, ui: &mut Ui, palette: &ThemePalette) {
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
             ui.label(
                 RichText::new(".szvd Archive & Delta Manager")
                     .size(22.0)
                     .strong()
-                    .color(TEXT_PRIMARY),
+                    .color(palette.text_primary),
             );
             ui.label(
                 RichText::new(
                     "Multi-threaded seekable Zstd compression, delta overlays, and BLAKE3 Merkle verification",
                 )
                 .size(12.0)
-                .color(TEXT_MUTED),
+                .color(palette.text_muted),
             );
         });
 
@@ -894,22 +1483,10 @@ impl NyxiaApp {
         ui.horizontal(|ui| {
             for mode in [PackerMode::Pack, PackerMode::Delta, PackerMode::Verify] {
                 let selected = self.packer_mode == mode;
-                let btn =
-                    egui::Button::new(RichText::new(mode.label()).strong().color(if selected {
-                        EMERALD_SOFT
-                    } else {
-                        TEXT_SECONDARY
-                    }))
-                    .fill(if selected {
-                        EMERALD_DARK_FILL
-                    } else {
-                        BG_SURFACE
-                    })
-                    .stroke(Stroke::new(
-                        1.0,
-                        if selected { EMERALD } else { BORDER_SUBTLE },
-                    ));
-                if ui.add(btn).clicked() {
+                if ui
+                    .add(toggle_pill_button(mode.label(), selected, palette))
+                    .clicked()
+                {
                     self.packer_mode = mode;
                     self.packer_validation_err = None;
                 }
@@ -919,102 +1496,128 @@ impl NyxiaApp {
         ui.add_space(10.0);
 
         let is_running = self.jobs.is_job_running();
+        let det = self.deterministic;
 
         // Configuration card
-        theme::card_frame().show(ui, |ui| {
+        theme::card_frame(palette).show(ui, |ui| {
             ui.set_min_width(ui.available_width());
 
-            egui::Grid::new("packer_paths_grid")
-                .num_columns(2)
-                .spacing([14.0, 8.0])
-                .show(ui, |ui| match self.packer_mode {
-                    PackerMode::Pack => {
-                        ui.label(RichText::new("Input Folder").color(TEXT_SECONDARY));
-                        ui.add(
-                            TextEdit::singleline(&mut self.pack_input_dir)
-                                .desired_width(640.0)
-                                .hint_text("./dumped_title_folder"),
-                        );
-                        ui.end_row();
+            let browse_dir = |buf: &mut String, title: &str| {
+                if !det && let Some(dir) = rfd::FileDialog::new().set_title(title).pick_folder() {
+                    *buf = dir.display().to_string();
+                }
+            };
+            let browse_open_szvd = |buf: &mut String, title: &str| {
+                if !det
+                    && let Some(file) = rfd::FileDialog::new()
+                        .set_title(title)
+                        .add_filter("SZVD Virtual Disk", &["szvd"])
+                        .pick_file()
+                {
+                    *buf = file.display().to_string();
+                }
+            };
+            let browse_save_szvd = |buf: &mut String, title: &str| {
+                if !det
+                    && let Some(file) = rfd::FileDialog::new()
+                        .set_title(title)
+                        .add_filter("SZVD Virtual Disk", &["szvd"])
+                        .save_file()
+                {
+                    *buf = file.display().to_string();
+                }
+            };
 
-                        ui.label(RichText::new("Output .szvd").color(TEXT_SECONDARY));
-                        ui.add(
-                            TextEdit::singleline(&mut self.pack_output_szvd)
-                                .desired_width(640.0)
-                                .hint_text("./library/title.szvd"),
-                        );
-                        ui.end_row();
+            match self.packer_mode {
+                PackerMode::Pack => {
+                    if packer_path_row(
+                        ui,
+                        palette,
+                        "Input Folder",
+                        &mut self.pack_input_dir,
+                        "./dumped_title_folder",
+                        "Browse...",
+                    ) {
+                        browse_dir(&mut self.pack_input_dir, "Select Input Title Folder");
                     }
-                    PackerMode::Delta => {
-                        ui.label(RichText::new("Base .szvd").color(TEXT_SECONDARY));
-                        ui.add(
-                            TextEdit::singleline(&mut self.delta_base_szvd)
-                                .desired_width(640.0)
-                                .hint_text("./library/base.szvd"),
-                        );
-                        ui.end_row();
-
-                        ui.label(RichText::new("Updated Folder").color(TEXT_SECONDARY));
-                        ui.add(
-                            TextEdit::singleline(&mut self.delta_updated_dir)
-                                .desired_width(640.0)
-                                .hint_text("./updated_title_folder"),
-                        );
-                        ui.end_row();
-
-                        ui.label(RichText::new("Output Delta .szvd").color(TEXT_SECONDARY));
-                        ui.add(
-                            TextEdit::singleline(&mut self.delta_output_szvd)
-                                .desired_width(640.0)
-                                .hint_text("./library/update_delta.szvd"),
-                        );
-                        ui.end_row();
+                    if packer_path_row(
+                        ui,
+                        palette,
+                        "Output .szvd",
+                        &mut self.pack_output_szvd,
+                        "./library/title.szvd",
+                        "Save As...",
+                    ) {
+                        browse_save_szvd(&mut self.pack_output_szvd, "Save Output .szvd Archive");
                     }
-                    PackerMode::Verify => {
-                        ui.label(RichText::new("Target .szvd").color(TEXT_SECONDARY));
-                        ui.add(
-                            TextEdit::singleline(&mut self.verify_target_szvd)
-                                .desired_width(640.0)
-                                .hint_text("./library/title.szvd"),
-                        );
-                        ui.end_row();
-
-                        ui.label(RichText::new("Base .szvd (optional)").color(TEXT_SECONDARY));
-                        ui.add(
-                            TextEdit::singleline(&mut self.verify_base_szvd)
-                                .desired_width(640.0)
-                                .hint_text("Required only when verifying a delta overlay"),
-                        );
-                        ui.end_row();
+                }
+                PackerMode::Delta => {
+                    if packer_path_row(
+                        ui,
+                        palette,
+                        "Base .szvd",
+                        &mut self.delta_base_szvd,
+                        "./library/base.szvd",
+                        "Browse...",
+                    ) {
+                        browse_open_szvd(&mut self.delta_base_szvd, "Select Base .szvd Archive");
                     }
-                });
+                    if packer_path_row(
+                        ui,
+                        palette,
+                        "Updated Folder",
+                        &mut self.delta_updated_dir,
+                        "./updated_title_folder",
+                        "Browse...",
+                    ) {
+                        browse_dir(&mut self.delta_updated_dir, "Select Updated Title Folder");
+                    }
+                    if packer_path_row(
+                        ui,
+                        palette,
+                        "Output Delta .szvd",
+                        &mut self.delta_output_szvd,
+                        "./library/update_delta.szvd",
+                        "Save As...",
+                    ) {
+                        browse_save_szvd(&mut self.delta_output_szvd, "Save Delta .szvd Overlay");
+                    }
+                }
+                PackerMode::Verify => {
+                    if packer_path_row(
+                        ui,
+                        palette,
+                        "Target .szvd",
+                        &mut self.verify_target_szvd,
+                        "./library/title.szvd",
+                        "Browse...",
+                    ) {
+                        browse_open_szvd(&mut self.verify_target_szvd, "Select .szvd to Verify");
+                    }
+                    if packer_path_row(
+                        ui,
+                        palette,
+                        "Base .szvd (optional)",
+                        &mut self.verify_base_szvd,
+                        "Required only when verifying a delta overlay",
+                        "Browse...",
+                    ) {
+                        browse_open_szvd(&mut self.verify_base_szvd, "Select Base .szvd for Delta");
+                    }
+                }
+            }
 
             ui.add_space(10.0);
 
             if self.packer_mode != PackerMode::Verify {
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new("Chunk Size:").color(TEXT_SECONDARY));
+                    ui.label(RichText::new("Chunk Size:").color(palette.text_secondary));
                     for kib in [64u32, 128, 256] {
                         let active = self.packer_chunk_kib == kib;
                         if ui
                             .add_enabled(
                                 self.packer_mode == PackerMode::Pack,
-                                egui::Button::new(
-                                    RichText::new(format!("{kib} KiB")).color(if active {
-                                        EMERALD_SOFT
-                                    } else {
-                                        TEXT_PRIMARY
-                                    }),
-                                )
-                                .fill(if active {
-                                    EMERALD_DARK_FILL
-                                } else {
-                                    BG_SURFACE_ELEVATED
-                                })
-                                .stroke(Stroke::new(
-                                    1.0,
-                                    if active { EMERALD } else { BORDER_SUBTLE },
-                                )),
+                                toggle_pill_button(&format!("{kib} KiB"), active, palette),
                             )
                             .clicked()
                         {
@@ -1023,28 +1626,10 @@ impl NyxiaApp {
                     }
 
                     ui.add_space(14.0);
-                    ui.label(RichText::new("Zstd Level:").color(TEXT_SECONDARY));
+                    ui.label(RichText::new("Zstd Level:").color(palette.text_secondary));
                     for (label, lvl) in [("Fast 1", 1), ("Balanced 3", 3), ("Compact 6", 6)] {
                         let active = self.packer_zstd_level == lvl;
-                        if ui
-                            .add(
-                                egui::Button::new(RichText::new(label).color(if active {
-                                    EMERALD_SOFT
-                                } else {
-                                    TEXT_PRIMARY
-                                }))
-                                .fill(if active {
-                                    EMERALD_DARK_FILL
-                                } else {
-                                    BG_SURFACE_ELEVATED
-                                })
-                                .stroke(Stroke::new(
-                                    1.0,
-                                    if active { EMERALD } else { BORDER_SUBTLE },
-                                )),
-                            )
-                            .clicked()
-                        {
+                        if ui.add(toggle_pill_button(label, active, palette)).clicked() {
                             self.packer_zstd_level = lvl;
                         }
                     }
@@ -1055,7 +1640,7 @@ impl NyxiaApp {
             }
 
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Worker Threads:").color(TEXT_SECONDARY));
+                ui.label(RichText::new("Worker Threads:").color(palette.text_secondary));
                 ui.add(
                     egui::DragValue::new(&mut self.packer_threads)
                         .range(1..=nyxia_vfs::MAX_THREADS)
@@ -1068,12 +1653,7 @@ impl NyxiaApp {
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
-                        .add_enabled(
-                            is_running,
-                            egui::Button::new(RichText::new("Cancel").color(RED).strong())
-                                .fill(RED_DARK_FILL)
-                                .stroke(Stroke::new(1.0, RED)),
-                        )
+                        .add_enabled(is_running, danger_button("Cancel", palette))
                         .clicked()
                     {
                         self.jobs.cancel_active();
@@ -1085,14 +1665,7 @@ impl NyxiaApp {
                         PackerMode::Verify => "Start Verify",
                     };
                     if ui
-                        .add_enabled(
-                            !is_running,
-                            egui::Button::new(
-                                RichText::new(start_label).color(EMERALD_SOFT).strong(),
-                            )
-                            .fill(EMERALD_DARK_FILL)
-                            .stroke(Stroke::new(1.2, EMERALD)),
-                        )
+                        .add_enabled(!is_running, accent_button(start_label, palette))
                         .clicked()
                     {
                         self.start_packer_job();
@@ -1102,7 +1675,7 @@ impl NyxiaApp {
 
             if let Some(err) = &self.packer_validation_err {
                 ui.add_space(6.0);
-                ui.label(RichText::new(err).size(12.0).color(RED));
+                ui.label(RichText::new(err).size(12.0).color(palette.danger));
             }
         });
 
@@ -1110,22 +1683,22 @@ impl NyxiaApp {
 
         // Live progress card
         if let Some(job) = &self.jobs.active_job {
-            render_job_progress_card(ui, job);
+            render_job_progress_card(ui, palette, job);
         } else {
-            theme::card_frame().show(ui, |ui| {
+            theme::card_frame(palette).show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.label(
                     RichText::new("No active operation")
                         .size(14.0)
                         .strong()
-                        .color(TEXT_PRIMARY),
+                        .color(palette.text_primary),
                 );
                 ui.label(
                     RichText::new(
                         "Choose an input folder and output .szvd above, then click Start Pack to stream, deduplicate, and compress chunks with live MB/s and ETA.",
                     )
                     .size(12.0)
-                    .color(TEXT_MUTED),
+                    .color(palette.text_muted),
                 );
             });
         }
@@ -1192,36 +1765,145 @@ impl NyxiaApp {
         }
     }
 
-    fn render_settings_tab(&mut self, ui: &mut Ui) {
+    fn render_settings_tab(&mut self, ui: &mut Ui, palette: &ThemePalette) {
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
             ui.label(
                 RichText::new("System & Settings")
                     .size(22.0)
                     .strong()
-                    .color(TEXT_PRIMARY),
+                    .color(palette.text_primary),
             );
             ui.label(
                 RichText::new(
-                    "Portable zero-installer config beside executable and Gantry Vulkan 1.3 GPU hardware",
+                    "Appearance themes, cover artwork, portable zero-installer config, and Gantry Vulkan 1.3 GPU hardware",
                 )
                 .size(12.0)
-                .color(TEXT_MUTED),
+                .color(palette.text_muted),
             );
         });
 
-        ui.add_space(10.0);
+        ui.add_space(4.0);
 
         ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            // Card 1: Portable config & Library folders
-            theme::card_frame().show(ui, |ui| {
+            // Card 1: Appearance / Dark & Light Themes + Cover Art
+            theme::card_frame(palette)
+                .inner_margin(Margin::symmetric(13, 8))
+                .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Appearance & Color Theme")
+                            .size(15.0)
+                            .strong()
+                            .color(palette.text_primary),
+                    );
+                    theme::pill_badge(
+                        ui,
+                        self.config.theme.label(),
+                        palette.accent_soft_bg,
+                        palette.accent_soft,
+                        palette.border,
+                    );
+                });
+                ui.add_space(6.0);
+
+                let mut chosen_theme = None;
+                ui.columns(4, |cols| {
+                    for (i, theme_id) in ThemeId::ALL[0..4].iter().enumerate() {
+                        let active = self.config.theme == *theme_id;
+                        if cols[i]
+                            .add(theme_swatch_button(*theme_id, active, palette))
+                            .clicked()
+                        {
+                            chosen_theme = Some(*theme_id);
+                        }
+                    }
+                });
+                ui.add_space(4.0);
+                ui.columns(4, |cols| {
+                    for (i, theme_id) in ThemeId::ALL[4..8].iter().enumerate() {
+                        let active = self.config.theme == *theme_id;
+                        if cols[i]
+                            .add(theme_swatch_button(*theme_id, active, palette))
+                            .clicked()
+                        {
+                            chosen_theme = Some(*theme_id);
+                        }
+                    }
+                });
+                if let Some(new_theme) = chosen_theme {
+                    self.set_theme(ui.ctx(), new_theme);
+                }
+
+                ui.add_space(8.0);
+                ui.separator();
+                ui.add_space(6.0);
+
+                // Cover Art configuration inside same compact card
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new("Cover Art:")
+                            .size(13.0)
+                            .strong()
+                            .color(palette.text_primary),
+                    );
+                    if ui
+                        .checkbox(&mut self.config.allow_online_art, "Allow online cover art fetch")
+                        .changed()
+                        && !self.deterministic
+                    {
+                        self.persist_config();
+                    }
+                    ui.add_space(10.0);
+                    ui.label(
+                        RichText::new("SteamGridDB API Key:")
+                            .size(12.0)
+                            .color(palette.text_secondary),
+                    );
+                    let resp = text_input_with_menu(
+                        ui,
+                        &mut self.config.steamgriddb_api_key,
+                        185.0,
+                        "Optional (Steam fallback used if blank)",
+                        !self.show_sgdb_key,
+                    );
+                    if resp.lost_focus() && !self.deterministic {
+                        self.persist_config();
+                    }
+                    if ui
+                        .button(if self.show_sgdb_key { "Hide" } else { "Show" })
+                        .clicked()
+                    {
+                        self.show_sgdb_key = !self.show_sgdb_key;
+                    }
+                    if ui.button("Clear Cache").clicked() && !self.deterministic {
+                        match artwork::clear_art_cache(&self.art_cache_dir) {
+                            Ok(n) => {
+                                self.art_textures.clear();
+                                self.art_feedback = Some(format!("Cleared {n} cached cover(s)."));
+                            }
+                            Err(err) => {
+                                self.art_feedback = Some(format!("Clear failed: {err}"));
+                            }
+                        }
+                    }
+                });
+            });
+
+            ui.add_space(5.0);
+
+            // Card 2: Portable config & Library folders/files
+            theme::card_frame(palette)
+                .inner_margin(Margin::symmetric(13, 8))
+                .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new("Portable Configuration")
-                            .size(15.5)
+                            .size(15.0)
                             .strong()
-                            .color(TEXT_PRIMARY),
+                            .color(palette.text_primary),
                     );
                     let is_fallback = matches!(
                         self.config_status,
@@ -1231,24 +1913,23 @@ impl NyxiaApp {
                         ui,
                         self.config_status.summary_label(),
                         if is_fallback {
-                            AMBER_DARK_FILL
+                            palette.badge_warn_bg
                         } else {
-                            EMERALD_DARK_FILL
+                            palette.badge_ok_bg
                         },
-                        if is_fallback { AMBER } else { EMERALD_SOFT },
-                        if is_fallback { AMBER } else { BORDER_EMERALD },
+                        if is_fallback {
+                            palette.badge_warn_fg
+                        } else {
+                            palette.badge_ok_fg
+                        },
+                        if is_fallback {
+                            palette.badge_warn_border
+                        } else {
+                            palette.border
+                        },
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new("Save Config").color(EMERALD_SOFT).strong(),
-                                )
-                                .fill(EMERALD_DARK_FILL)
-                                .stroke(Stroke::new(1.0, BORDER_EMERALD)),
-                            )
-                            .clicked()
-                        {
+                        if ui.add(accent_button("Save Config", palette)).clicked() {
                             self.config.default_chunk_kib = self.packer_chunk_kib;
                             self.config.default_zstd_level = self.packer_zstd_level;
                             self.config.default_threads = self.packer_threads;
@@ -1261,110 +1942,152 @@ impl NyxiaApp {
                             self.packer_zstd_level = self.config.default_zstd_level;
                             self.packer_threads = default_thread_count();
                             self.packer_align_4k = self.config.align_4k;
+                            self.applied_theme = None;
+                            self.ensure_theme_applied(ui.ctx());
                             self.persist_config();
                             self.rescan_library();
                         }
                     });
                 });
 
+                ui.add_space(2.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "Config file: {} (schema v{})",
+                            self.config_status.path().display(),
+                            self.config.version
+                        ))
+                        .size(11.5)
+                        .color(palette.text_secondary),
+                    );
+                    if let Some(feedback) = &self.config_feedback {
+                        ui.label(RichText::new("·").color(palette.text_muted));
+                        let (msg, color) = match feedback {
+                            Ok(s) => (s.as_str(), palette.accent_bright),
+                            Err(e) => (e.as_str(), palette.badge_warn_fg),
+                        };
+                        ui.label(RichText::new(msg).size(11.5).color(color));
+                    }
+                });
+
                 ui.add_space(4.0);
                 ui.label(
-                    RichText::new(format!(
-                        "Config file: {} (schema v{})",
-                        self.config_status.path().display(),
-                        self.config.version
-                    ))
-                    .size(12.0)
-                    .color(TEXT_SECONDARY),
-                );
-                if let Some(feedback) = &self.config_feedback {
-                    let (msg, color) = match feedback {
-                        Ok(s) => (s.as_str(), EMERALD_BRIGHT),
-                        Err(e) => (e.as_str(), AMBER),
-                    };
-                    ui.label(RichText::new(msg).size(11.5).color(color));
-                }
-
-                ui.add_space(8.0);
-                ui.label(
-                    RichText::new("Library Folders")
-                        .size(13.0)
+                    RichText::new("Library Folders & Standalone .szvd Files")
+                        .size(12.5)
                         .strong()
-                        .color(TEXT_PRIMARY),
+                        .color(palette.text_primary),
                 );
 
-                let mut remove_idx: Option<usize> = None;
+                let mut remove_dir_idx: Option<usize> = None;
                 for (i, dir) in self.config.library_dirs.iter().enumerate() {
                     ui.horizontal(|ui| {
                         ui.label(
-                            RichText::new(dir.display().to_string())
+                            RichText::new(format!("[DIR] {}", dir.display()))
                                 .size(12.0)
-                                .color(TEXT_SECONDARY),
+                                .color(palette.text_secondary),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.button("Remove").clicked() {
-                                remove_idx = Some(i);
+                            if ui.small_button("Remove").clicked() {
+                                remove_dir_idx = Some(i);
                             }
                         });
                     });
                 }
-                if let Some(idx) = remove_idx {
+                if let Some(idx) = remove_dir_idx {
                     self.config.library_dirs.remove(idx);
                     self.persist_config();
                     self.rescan_library();
                 }
 
+                let mut remove_file_idx: Option<usize> = None;
+                for (i, file) in self.config.library_files.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!("[.SZVD] {}", file.display()))
+                                .size(12.0)
+                                .color(palette.text_secondary),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("Remove").clicked() {
+                                remove_file_idx = Some(i);
+                            }
+                        });
+                    });
+                }
+                if let Some(idx) = remove_file_idx {
+                    self.config.library_files.remove(idx);
+                    self.persist_config();
+                    self.rescan_library();
+                }
+
                 ui.horizontal(|ui| {
-                    ui.add(
-                        TextEdit::singleline(&mut self.new_dir_input)
-                            .desired_width(420.0)
-                            .hint_text("Enter library folder path..."),
+                    text_input_with_menu(
+                        ui,
+                        &mut self.new_dir_input,
+                        320.0,
+                        "Enter library folder or .szvd path...",
+                        false,
                     );
-                    if ui.button("+ Add Folder").clicked() {
+                    if ui.button("+ Add Path").clicked() {
                         let trimmed = self.new_dir_input.trim();
                         if !trimmed.is_empty() {
                             let pb = PathBuf::from(trimmed);
-                            if !self.config.library_dirs.contains(&pb) {
+                            let mut changed = false;
+                            if library::is_szvd_file(&pb) {
+                                if !self.config.library_files.contains(&pb) {
+                                    self.config.library_files.push(pb);
+                                    changed = true;
+                                }
+                            } else if !self.config.library_dirs.contains(&pb) {
                                 self.config.library_dirs.push(pb);
+                                changed = true;
+                            }
+                            if changed {
                                 self.persist_config();
                                 self.rescan_library();
                             }
                             self.new_dir_input.clear();
                         }
                     }
-                    if ui.button("Rescan Now").clicked() {
+                    if ui.button("Browse Folder...").clicked() {
+                        self.pick_and_add_library_folder();
+                    }
+                    if ui.button("Add .szvd File...").clicked() {
+                        self.pick_and_add_szvd_file();
+                    }
+                    if ui.button("Rescan").clicked() {
                         self.rescan_library();
                     }
                 });
             });
 
-            ui.add_space(12.0);
+            ui.add_space(5.0);
 
-            // Card 2: Gantry Vulkan 1.3 GPU & Validation Self-Test
-            theme::card_frame().show(ui, |ui| {
+            // Card 3: Gantry Vulkan 1.3 GPU & Validation Self-Test
+            theme::card_frame(palette)
+                .inner_margin(Margin::symmetric(13, 8))
+                .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new("Gantry Vulkan 1.3 GPU & Validation Self-Test")
-                            .size(15.5)
+                            .size(15.0)
                             .strong()
-                            .color(TEXT_PRIMARY),
+                            .color(palette.text_primary),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
                             .add_enabled(
                                 !self.smoke_running,
-                                egui::Button::new(
-                                    RichText::new(if self.smoke_running {
+                                accent_button(
+                                    if self.smoke_running {
                                         "Running Smoke Test..."
                                     } else {
                                         "Run Vulkan Validation Smoke Test"
-                                    })
-                                    .color(EMERALD_SOFT)
-                                    .strong(),
-                                )
-                                .fill(EMERALD_DARK_FILL)
-                                .stroke(Stroke::new(1.2, EMERALD)),
+                                    },
+                                    palette,
+                                ),
                             )
                             .clicked()
                             && !self.deterministic
@@ -1385,7 +2108,30 @@ impl NyxiaApp {
                     });
                 });
 
-                ui.add_space(8.0);
+                if self.smoke_running || self.devices_probing {
+                    ui.add_space(6.0);
+                    let status_txt = if self.smoke_running {
+                        "Running Gantry Vulkan 1.3 compute shader & validation self-test..."
+                    } else {
+                        "Probing Vulkan 1.3 physical devices via Gantry VkHost..."
+                    };
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            ProgressBar::new(0.65)
+                                .desired_width(220.0)
+                                .desired_height(10.0)
+                                .fill(palette.accent)
+                                .animate(!self.deterministic),
+                        );
+                        ui.label(
+                            RichText::new(status_txt)
+                                .size(11.5)
+                                .color(palette.text_secondary),
+                        );
+                    });
+                }
+
+                ui.add_space(6.0);
 
                 if self.devices.is_empty() {
                     ui.label(
@@ -1395,32 +2141,32 @@ impl NyxiaApp {
                             "No Vulkan 1.3 adapters detected on this host."
                         })
                         .size(12.0)
-                        .color(TEXT_MUTED),
+                        .color(palette.text_muted),
                     );
                 } else {
                     let mut select_device: Option<usize> = None;
                     for dev in &self.devices {
                         let selected = self.config.selected_device == dev.index;
                         let frame = if selected {
-                            theme::accent_card_frame()
+                            theme::accent_card_frame(palette)
                         } else {
-                            theme::card_frame()
+                            theme::card_frame(palette)
                         };
-                        frame.inner_margin(Margin::symmetric(12, 10)).show(ui, |ui| {
+                        frame.inner_margin(Margin::symmetric(12, 9)).show(ui, |ui| {
                             ui.set_min_width(ui.available_width());
                             ui.horizontal(|ui| {
                                 theme::pill_badge(
                                     ui,
                                     &format!("GPU {}", dev.index),
-                                    EMERALD_DARK_FILL,
-                                    EMERALD_SOFT,
-                                    BORDER_EMERALD,
+                                    palette.accent_soft_bg,
+                                    palette.accent_soft,
+                                    palette.border,
                                 );
                                 ui.label(
                                     RichText::new(&dev.name)
                                         .size(13.5)
                                         .strong()
-                                        .color(TEXT_PRIMARY),
+                                        .color(palette.text_primary),
                                 );
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
@@ -1429,9 +2175,9 @@ impl NyxiaApp {
                                             theme::pill_badge(
                                                 ui,
                                                 "SELECTED",
-                                                EMERALD_DARK_FILL,
-                                                EMERALD_BRIGHT,
-                                                EMERALD,
+                                                palette.badge_ok_bg,
+                                                palette.accent_bright,
+                                                palette.accent,
                                             );
                                         } else if ui.button("Select").clicked() {
                                             select_device = Some(dev.index);
@@ -1439,7 +2185,7 @@ impl NyxiaApp {
                                     },
                                 );
                             });
-                            ui.add_space(4.0);
+                            ui.add_space(3.0);
                             ui.horizontal_wrapped(|ui| {
                                 let mem_label = if dev.memory_budget_mib > 0 {
                                     format!("{} MiB VRAM budget", dev.memory_budget_mib)
@@ -1460,7 +2206,7 @@ impl NyxiaApp {
                                         if dev.dynamic_rendering { "yes" } else { "no" },
                                     ))
                                     .size(11.5)
-                                    .color(TEXT_SECONDARY),
+                                    .color(palette.text_secondary),
                                 );
                             });
                         });
@@ -1477,8 +2223,8 @@ impl NyxiaApp {
                     match res {
                         Ok(report) => {
                             egui::Frame::NONE
-                                .fill(EMERALD_DARK_FILL)
-                                .stroke(Stroke::new(1.0, EMERALD))
+                                .fill(palette.badge_ok_bg)
+                                .stroke(Stroke::new(1.0, palette.accent))
                                 .corner_radius(CornerRadius::same(8))
                                 .inner_margin(Margin::symmetric(12, 9))
                                 .show(ui, |ui| {
@@ -1487,9 +2233,9 @@ impl NyxiaApp {
                                         theme::pill_badge(
                                             ui,
                                             "SMOKE PASS",
-                                            BG_OBSIDIAN,
-                                            EMERALD_BRIGHT,
-                                            EMERALD,
+                                            palette.bg_canvas,
+                                            palette.accent_bright,
+                                            palette.accent,
                                         );
                                         ui.label(
                                             RichText::new(format!(
@@ -1501,15 +2247,15 @@ impl NyxiaApp {
                                                 report.elapsed_ms
                                             ))
                                             .size(12.0)
-                                            .color(TEXT_PRIMARY),
+                                            .color(palette.text_primary),
                                         );
                                     });
                                 });
                         }
                         Err(err) => {
                             egui::Frame::NONE
-                                .fill(RED_DARK_FILL)
-                                .stroke(Stroke::new(1.0, RED))
+                                .fill(palette.badge_err_bg)
+                                .stroke(Stroke::new(1.0, palette.danger))
                                 .corner_radius(CornerRadius::same(8))
                                 .inner_margin(Margin::symmetric(12, 9))
                                 .show(ui, |ui| {
@@ -1517,7 +2263,7 @@ impl NyxiaApp {
                                     ui.label(
                                         RichText::new(format!("Vulkan Smoke Failed: {err}"))
                                             .size(12.0)
-                                            .color(RED),
+                                            .color(palette.danger),
                                     );
                                 });
                         }
@@ -1527,72 +2273,213 @@ impl NyxiaApp {
         });
     }
 
-    fn render_modals(&mut self, ctx: &egui::Context) {
+    fn render_modals(&mut self, ctx: &egui::Context, palette: &ThemePalette) {
         let mut close_inspect = false;
-        if let Some(entry) = &self.inspect_entry {
+        let mut nav_target: Option<String> = None;
+        let mut modal_set_art: Option<LibraryEntry> = None;
+        let mut modal_fetch_art: Option<LibraryEntry> = None;
+
+        if let Some(entry) = self.inspect_entry.clone() {
+            let cover_tex = self.art_textures.get(&entry.path);
             Window::new(format!("Inspect — {}", entry.display_name))
                 .collapsible(false)
                 .resizable(false)
                 .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-                .fixed_size(Vec2::new(520.0, 0.0))
+                .fixed_size(Vec2::new(620.0, 0.0))
                 .show(ctx, |ui| {
-                    ui.label(
-                        RichText::new(entry.path.display().to_string())
-                            .size(12.0)
-                            .color(TEXT_MUTED),
-                    );
-                    ui.add_space(8.0);
-                    egui::Grid::new("inspect_grid")
-                        .num_columns(2)
-                        .spacing([18.0, 6.0])
-                        .show(ui, |ui| {
-                            ui.label("Kind");
-                            ui.label(entry.kind.badge_label());
-                            ui.end_row();
-                            ui.label("Logical Size");
-                            ui.label(format_iec_bytes(entry.logical_bytes));
-                            ui.end_row();
-                            ui.label("On-Disk Size");
-                            ui.label(format!(
-                                "{} ({:.1}% saved)",
-                                format_iec_bytes(entry.container_bytes),
-                                entry.space_saved_pct()
-                            ));
-                            ui.end_row();
-                            ui.label("Files / Dirs");
-                            ui.label(format!(
-                                "{} files / {} dirs",
-                                entry.file_count, entry.dir_count
-                            ));
-                            ui.end_row();
-                            ui.label("Chunks (Zstd / Raw / Zero / ParentRef)");
-                            ui.label(format!(
-                                "{} ({} / {} / {} / {})",
-                                entry.chunk_count,
-                                entry.zstd_chunks,
-                                entry.raw_chunks,
-                                entry.zero_chunks,
-                                entry.parent_ref_chunks
-                            ));
-                            ui.end_row();
-                            ui.label("BLAKE3 Root");
-                            ui.label(
-                                RichText::new(&entry.root_hash_hex)
-                                    .size(11.0)
-                                    .color(EMERALD_SOFT),
-                            );
-                            ui.end_row();
-                        });
-                    ui.add_space(10.0);
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("Close").clicked() {
-                            close_inspect = true;
+                    ui.horizontal(|ui| {
+                        let (cover_rect, _) =
+                            ui.allocate_exact_size(Vec2::new(72.0, 96.0), egui::Sense::hover());
+                        if let Some(tex) = cover_tex {
+                            artwork::paint_cover_texture(ui, cover_rect, tex, palette);
+                        } else {
+                            artwork::paint_procedural_cover(ui, cover_rect, &entry, palette);
                         }
+                        ui.add_space(8.0);
+                        ui.vertical(|ui| {
+                            ui.label(
+                                RichText::new(entry.path.display().to_string())
+                                    .size(11.5)
+                                    .color(palette.text_muted),
+                            );
+                            ui.add_space(6.0);
+                            egui::Grid::new("inspect_grid")
+                                .num_columns(2)
+                                .spacing([16.0, 4.0])
+                                .show(ui, |ui| {
+                                    ui.label("Kind");
+                                    ui.label(entry.kind.badge_label());
+                                    ui.end_row();
+                                    ui.label("Logical / On-Disk");
+                                    ui.label(format!(
+                                        "{} / {} ({:.1}% saved)",
+                                        format_iec_bytes(entry.logical_bytes),
+                                        format_iec_bytes(entry.container_bytes),
+                                        entry.space_saved_pct()
+                                    ));
+                                    ui.end_row();
+                                    ui.label("Files / Dirs");
+                                    ui.label(format!(
+                                        "{} files / {} dirs",
+                                        entry.file_count, entry.dir_count
+                                    ));
+                                    ui.end_row();
+                                    ui.label("Chunks (Z/R/0/P)");
+                                    ui.label(format!(
+                                        "{} ({} / {} / {} / {})",
+                                        entry.chunk_count,
+                                        entry.zstd_chunks,
+                                        entry.raw_chunks,
+                                        entry.zero_chunks,
+                                        entry.parent_ref_chunks
+                                    ));
+                                    ui.end_row();
+                                    ui.label("BLAKE3 Root");
+                                    ui.label(
+                                        RichText::new(&entry.root_hash_hex)
+                                            .size(10.5)
+                                            .color(palette.accent_bright),
+                                    );
+                                    ui.end_row();
+                                });
+                        });
+                    });
+
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+
+                    // Interactive Virtual File Browser (TitleVfs::read_dir)
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Virtual File Browser")
+                                .size(13.0)
+                                .strong()
+                                .color(palette.text_primary),
+                        );
+                        let crumb = if self.inspect_vfs_path.is_empty() {
+                            "/".to_string()
+                        } else {
+                            format!("/{}", self.inspect_vfs_path)
+                        };
+                        ui.label(RichText::new(crumb).size(12.0).color(palette.accent_bright));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if !self.inspect_vfs_path.is_empty()
+                                && ui.small_button("Up (..)").clicked()
+                            {
+                                let parent = self
+                                    .inspect_vfs_path
+                                    .rsplit_once('/')
+                                    .map_or(String::new(), |(p, _)| p.to_string());
+                                nav_target = Some(parent);
+                            }
+                        });
+                    });
+
+                    ui.add_space(4.0);
+                    theme::card_frame(palette)
+                        .inner_margin(Margin::same(8))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            if let Some(err) = &self.inspect_vfs_err {
+                                ui.label(
+                                    RichText::new(format!("Cannot browse archive: {err}"))
+                                        .size(12.0)
+                                        .color(palette.danger),
+                                );
+                            } else if self.inspect_vfs_entries.is_empty() {
+                                ui.label(
+                                    RichText::new("(Empty directory)")
+                                        .size(12.0)
+                                        .color(palette.text_muted),
+                                );
+                            } else {
+                                ScrollArea::vertical()
+                                    .id_salt("inspect_vfs_scroll")
+                                    .max_height(180.0)
+                                    .auto_shrink([false, false])
+                                    .show(ui, |ui| {
+                                        for item in &self.inspect_vfs_entries {
+                                            ui.horizontal(|ui| {
+                                                if item.kind == VfsNodeKind::Directory {
+                                                    if ui
+                                                        .button(
+                                                            RichText::new(format!(
+                                                                "[DIR] {}",
+                                                                item.name
+                                                            ))
+                                                            .color(palette.accent_bright),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        nav_target = Some(item.path.clone());
+                                                    }
+                                                } else {
+                                                    ui.label(
+                                                        RichText::new(&item.name)
+                                                            .size(12.0)
+                                                            .color(palette.text_primary),
+                                                    );
+                                                }
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(
+                                                        egui::Align::Center,
+                                                    ),
+                                                    |ui| {
+                                                        let size_label = if item.kind
+                                                            == VfsNodeKind::Directory
+                                                        {
+                                                            "DIR".to_string()
+                                                        } else {
+                                                            format_iec_bytes(item.size)
+                                                        };
+                                                        ui.label(
+                                                            RichText::new(size_label)
+                                                                .size(11.5)
+                                                                .color(palette.text_muted),
+                                                        );
+                                                    },
+                                                );
+                                            });
+                                        }
+                                    });
+                            }
+                        });
+
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Set Art...").clicked() {
+                            modal_set_art = Some(entry.clone());
+                        }
+                        if ui
+                            .add_enabled(
+                                !self.jobs.is_art_fetching(),
+                                egui::Button::new("Fetch Online Art"),
+                            )
+                            .clicked()
+                        {
+                            modal_fetch_art = Some(entry.clone());
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button("Close").clicked() {
+                                close_inspect = true;
+                            }
+                        });
                     });
                 });
         }
+        if let Some(new_path) = nav_target {
+            self.navigate_inspect_vfs(new_path);
+        }
+        if let Some(entry) = modal_set_art {
+            self.pick_and_set_entry_art(ctx, &entry);
+        }
+        if let Some(entry) = modal_fetch_art {
+            self.trigger_fetch_art_for(vec![entry]);
+        }
         if close_inspect {
             self.inspect_entry = None;
+            self.inspect_vfs = None;
         }
 
         let mut close_launch = false;
@@ -1610,28 +2497,22 @@ impl NyxiaApp {
                         )
                         .size(13.5)
                         .strong()
-                        .color(AMBER),
+                        .color(palette.badge_warn_fg),
                     );
                     ui.add_space(6.0);
                     ui.label(
                         RichText::new(
-                            "Console kernel HLE (nyxia-hle) and the D3D12 graphics bridge (nyxia-d3d12) are planned for Milestones 3–4. Today you can verify .szvd integrity and run the live Gantry Vulkan 1.3 compute shader smoke test.",
+                            "Console kernel HLE (nyxia-hle) and the D3D12 graphics bridge (nyxia-d3d12) are planned for Milestones 3–4. Today you can verify .szvd integrity, browse virtual files, and run the live Gantry Vulkan 1.3 compute shader smoke test.",
                         )
                         .size(12.0)
-                        .color(TEXT_SECONDARY),
+                        .color(palette.text_secondary),
                     );
                     ui.add_space(12.0);
                     ui.horizontal(|ui| {
                         if ui
                             .add_enabled(
                                 !self.smoke_running,
-                                egui::Button::new(
-                                    RichText::new("Run Gantry Vulkan Smoke Test")
-                                        .color(EMERALD_SOFT)
-                                        .strong(),
-                                )
-                                .fill(EMERALD_DARK_FILL)
-                                .stroke(Stroke::new(1.0, EMERALD)),
+                                accent_button("Run Gantry Vulkan Smoke Test", palette),
                             )
                             .clicked()
                         {
@@ -1662,40 +2543,226 @@ impl eframe::App for NyxiaApp {
     }
 }
 
-fn stat_card(ui: &mut Ui, label: &str, value: &str, sublabel: &str, highlight: bool) {
-    let frame = if highlight {
-        theme::accent_card_frame()
+fn accent_button<'a>(label: &'a str, palette: &ThemePalette) -> egui::Button<'a> {
+    egui::Button::new(RichText::new(label).color(palette.accent_soft).strong())
+        .fill(palette.accent_soft_bg)
+        .stroke(Stroke::new(1.0, palette.border))
+}
+
+fn danger_button<'a>(label: &'a str, palette: &ThemePalette) -> egui::Button<'a> {
+    egui::Button::new(RichText::new(label).color(palette.danger).strong())
+        .fill(palette.badge_err_bg)
+        .stroke(Stroke::new(1.0, palette.danger))
+}
+
+fn toggle_pill_button<'a>(
+    label: &'a str,
+    selected: bool,
+    palette: &ThemePalette,
+) -> egui::Button<'a> {
+    egui::Button::new(RichText::new(label).strong().color(if selected {
+        palette.accent_soft
     } else {
-        theme::card_frame()
+        palette.text_secondary
+    }))
+    .fill(if selected {
+        palette.accent_soft_bg
+    } else {
+        palette.bg_card_elevated
+    })
+    .stroke(Stroke::new(
+        1.0,
+        if selected {
+            palette.accent
+        } else {
+            palette.border_subtle
+        },
+    ))
+}
+
+fn theme_swatch_button(
+    theme_id: ThemeId,
+    selected: bool,
+    active_palette: &ThemePalette,
+) -> egui::Button<'_> {
+    let preview = theme_id.palette();
+    egui::Button::new(
+        RichText::new(theme_id.label())
+            .size(11.5)
+            .strong()
+            .color(preview.text_primary),
+    )
+    .min_size(Vec2::new(160.0, 28.0))
+    .fill(preview.bg_card)
+    .stroke(Stroke::new(
+        if selected { 2.0 } else { 1.0 },
+        if selected {
+            active_palette.accent_bright
+        } else {
+            preview.border
+        },
+    ))
+}
+
+fn packer_path_row(
+    ui: &mut Ui,
+    palette: &ThemePalette,
+    label: &str,
+    buf: &mut String,
+    hint: &str,
+    button_label: &str,
+) -> bool {
+    let mut clicked = false;
+    ui.horizontal(|ui| {
+        ui.add_sized(
+            Vec2::new(136.0, 22.0),
+            egui::Label::new(RichText::new(label).color(palette.text_secondary)),
+        );
+        let input_w = (ui.available_width() - 96.0).max(200.0);
+        text_input_with_menu(ui, buf, input_w, hint, false);
+        if ui
+            .add(egui::Button::new(button_label).min_size(Vec2::new(84.0, 24.0)))
+            .clicked()
+        {
+            clicked = true;
+        }
+    });
+    clicked
+}
+
+/// Single-line `TextEdit` with a reliable cross-platform right-click context
+/// menu (`Paste`, `Copy`, `Clear`) alongside standard `Ctrl+V`/`C`/`X`/`A`.
+fn text_input_with_menu(
+    ui: &mut Ui,
+    buf: &mut String,
+    width: f32,
+    hint: &str,
+    password: bool,
+) -> egui::Response {
+    let resp = ui.add(
+        TextEdit::singleline(buf)
+            .desired_width(width)
+            .hint_text(hint)
+            .password(password),
+    );
+    let edit_id = resp.id;
+    resp.context_menu(|ui| {
+        if ui.button("Paste").clicked() {
+            if let Some(pasted) = read_clipboard_text() {
+                paste_into_text_edit(ui.ctx(), edit_id, buf, &pasted);
+            }
+            ui.close();
+        }
+        if !password && ui.button("Copy").clicked() {
+            let copied = copy_from_text_edit(ui.ctx(), edit_id, buf);
+            ui.ctx().copy_text(copied);
+            ui.close();
+        }
+        if ui.button("Clear").clicked() {
+            buf.clear();
+            ui.close();
+        }
+    });
+    resp
+}
+
+fn char_to_byte_idx(s: &str, char_idx: usize) -> usize {
+    s.char_indices()
+        .nth(char_idx)
+        .map_or(s.len(), |(byte_idx, _)| byte_idx)
+}
+
+fn paste_into_text_edit(ctx: &egui::Context, id: egui::Id, buf: &mut String, pasted: &str) {
+    if let Some(mut state) = TextEdit::load_state(ctx, id)
+        && let Some(range) = state.cursor.char_range()
+    {
+        let [start_c, end_c] = range.sorted_cursors();
+        let start_u: usize = start_c.index.into();
+        let end_u: usize = end_c.index.into();
+        let start_b = char_to_byte_idx(buf, start_u);
+        let end_b = char_to_byte_idx(buf, end_u);
+        buf.replace_range(start_b..end_b, pasted);
+        let new_char_idx = start_u + pasted.chars().count();
+        let new_c = egui::text::CCursor::new(new_char_idx);
+        state
+            .cursor
+            .set_char_range(Some(egui::text::CCursorRange::one(new_c)));
+        state.store(ctx, id);
+    } else {
+        *buf = pasted.to_string();
+    }
+}
+
+fn copy_from_text_edit(ctx: &egui::Context, id: egui::Id, buf: &str) -> String {
+    if let Some(state) = TextEdit::load_state(ctx, id)
+        && let Some(range) = state.cursor.char_range()
+        && !range.is_empty()
+    {
+        let [start_c, end_c] = range.sorted_cursors();
+        let start_b = char_to_byte_idx(buf, start_c.index.into());
+        let end_b = char_to_byte_idx(buf, end_c.index.into());
+        return buf[start_b..end_b].to_string();
+    }
+    buf.to_string()
+}
+
+fn read_clipboard_text() -> Option<String> {
+    let mut cb = arboard::Clipboard::new().ok()?;
+    let text = cb.get_text().ok()?;
+    let cleaned = text.trim_matches(|c| c == '\r' || c == '\n').to_string();
+    Some(cleaned)
+}
+
+fn stat_card(
+    ui: &mut Ui,
+    palette: &ThemePalette,
+    label: &str,
+    value: &str,
+    sublabel: &str,
+    highlight: bool,
+) {
+    let frame = if highlight {
+        theme::accent_card_frame(palette)
+    } else {
+        theme::card_frame(palette)
     };
     frame
         .inner_margin(Margin::symmetric(13, 11))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 3.0;
-            ui.label(RichText::new(label).size(10.0).strong().color(TEXT_MUTED));
+            ui.label(
+                RichText::new(label)
+                    .size(10.0)
+                    .strong()
+                    .color(palette.text_muted),
+            );
             ui.label(
                 RichText::new(value)
                     .size(20.0)
                     .strong()
                     .color(if highlight {
-                        EMERALD_BRIGHT
+                        palette.accent_bright
                     } else {
-                        TEXT_PRIMARY
+                        palette.text_primary
                     }),
             );
-            ui.label(RichText::new(sublabel).size(11.0).color(TEXT_SECONDARY));
+            ui.label(
+                RichText::new(sublabel)
+                    .size(11.0)
+                    .color(palette.text_secondary),
+            );
         });
 }
 
-fn render_job_progress_card(ui: &mut Ui, job: &ActiveJobState) {
+fn render_job_progress_card(ui: &mut Ui, palette: &ThemePalette, job: &ActiveJobState) {
     let frame = match &job.finished {
         Some(JobCompletion::Error(_)) => egui::Frame::NONE
-            .fill(RED_DARK_FILL)
-            .stroke(Stroke::new(1.0, RED))
+            .fill(palette.badge_err_bg)
+            .stroke(Stroke::new(1.0, palette.danger))
             .corner_radius(CornerRadius::same(10))
             .inner_margin(Margin::same(14)),
-        _ => theme::accent_card_frame(),
+        _ => theme::accent_card_frame(palette),
     };
 
     frame.show(ui, |ui| {
@@ -1706,15 +2773,33 @@ fn render_job_progress_card(ui: &mut Ui, job: &ActiveJobState) {
                 RichText::new(job.kind.label())
                     .size(15.0)
                     .strong()
-                    .color(TEXT_PRIMARY),
+                    .color(palette.text_primary),
             );
             let (badge_label, bg, fg, border) = match &job.finished {
-                None => ("RUNNING", EMERALD_DARK_FILL, EMERALD_BRIGHT, EMERALD),
-                Some(JobCompletion::Success(_)) => {
-                    ("COMPLETE", EMERALD_DARK_FILL, EMERALD_SOFT, EMERALD)
-                }
-                Some(JobCompletion::Cancelled) => ("CANCELLED", AMBER_DARK_FILL, AMBER, AMBER),
-                Some(JobCompletion::Error(_)) => ("FAILED", RED_DARK_FILL, RED, RED),
+                None => (
+                    "RUNNING",
+                    palette.badge_ok_bg,
+                    palette.accent_bright,
+                    palette.accent,
+                ),
+                Some(JobCompletion::Success(_)) => (
+                    "COMPLETE",
+                    palette.badge_ok_bg,
+                    palette.accent_soft,
+                    palette.accent,
+                ),
+                Some(JobCompletion::Cancelled) => (
+                    "CANCELLED",
+                    palette.badge_warn_bg,
+                    palette.badge_warn_fg,
+                    palette.badge_warn_border,
+                ),
+                Some(JobCompletion::Error(_)) => (
+                    "FAILED",
+                    palette.badge_err_bg,
+                    palette.danger,
+                    palette.danger,
+                ),
             };
             theme::pill_badge(ui, badge_label, bg, fg, border);
 
@@ -1722,7 +2807,7 @@ fn render_job_progress_card(ui: &mut Ui, job: &ActiveJobState) {
                 ui.label(
                     RichText::new(&job.target_label)
                         .size(11.5)
-                        .color(TEXT_SECONDARY),
+                        .color(palette.text_secondary),
                 );
             });
         });
@@ -1737,14 +2822,14 @@ fn render_job_progress_card(ui: &mut Ui, job: &ActiveJobState) {
                 ProgressBar::new(frac)
                     .desired_width(bar_w)
                     .desired_height(18.0)
-                    .fill(EMERALD)
+                    .fill(palette.accent)
                     .animate(false),
             );
             ui.label(
                 RichText::new(format!("{pct:5.1}%"))
                     .size(14.5)
                     .strong()
-                    .color(EMERALD_BRIGHT),
+                    .color(palette.accent_bright),
             );
         });
 
@@ -1753,6 +2838,7 @@ fn render_job_progress_card(ui: &mut Ui, job: &ActiveJobState) {
         ui.columns(4, |cols| {
             stat_card(
                 &mut cols[0],
+                palette,
                 "PROCESSED",
                 &library::format_iec_bytes(job.snapshot.bytes_done),
                 &format!("of {}", library::format_iec_bytes(job.snapshot.bytes_total)),
@@ -1760,6 +2846,7 @@ fn render_job_progress_card(ui: &mut Ui, job: &ActiveJobState) {
             );
             stat_card(
                 &mut cols[1],
+                palette,
                 "THROUGHPUT",
                 &format!("{:.1} MB/s", job.mb_per_sec),
                 "Multi-threaded pipeline",
@@ -1767,6 +2854,7 @@ fn render_job_progress_card(ui: &mut Ui, job: &ActiveJobState) {
             );
             stat_card(
                 &mut cols[2],
+                palette,
                 "SPACE SAVED",
                 &format!("{:.1}%", job.space_saved_pct),
                 &format!(
@@ -1777,6 +2865,7 @@ fn render_job_progress_card(ui: &mut Ui, job: &ActiveJobState) {
             );
             stat_card(
                 &mut cols[3],
+                palette,
                 "ETA",
                 &job.eta_text,
                 &format!(
@@ -1791,7 +2880,7 @@ fn render_job_progress_card(ui: &mut Ui, job: &ActiveJobState) {
         ui.label(
             RichText::new(&job.status_message)
                 .size(12.0)
-                .color(TEXT_SECONDARY),
+                .color(palette.text_secondary),
         );
     });
 }

@@ -25,14 +25,18 @@ Adapted from Gantry (`tools/privacy_scan.py` and `tools/visual_check.py`, MIT Li
 | Crate | Manifest | License | Used By |
 |---|---|---|---|
 | `anyhow` | `1` | MIT OR Apache-2.0 | `nyxia-pack`, `nyxia-app` |
+| `arboard` | `3` | MIT OR Apache-2.0 | `nyxia-app` (`default-features = false`, clipboard context-menu support) |
 | `blake3` | `1` | CC0-1.0 OR Apache-2.0 OR Apache-2.0 WITH LLVM-exception | `nyxia-vfs`, `nyxia-pack`, `nyxia-app` |
 | `clap` | `4` | MIT OR Apache-2.0 | `nyxia-pack`, `nyxia-app` |
-| `eframe` | `0.38` | MIT OR Apache-2.0 | `nyxia-app` (`glow` + `x11` + `wayland`, `default-features = false`) |
+| `eframe` | `0.38` | MIT OR Apache-2.0 | `nyxia-app` (`clipboard` + `glow` + `default_fonts` + `x11` + `wayland`, `default-features = false`) |
 | `egui` | `0.38` | MIT OR Apache-2.0 | `nyxia-app` (`default_fonts`, `default-features = false`) |
+| `image` | `0.25` | MIT OR Apache-2.0 | `nyxia-app` (`png`, `jpeg`, `webp`, `default-features = false`) |
 | `libc` | `0.2` | MIT OR Apache-2.0 | `nyxia-os` (`cfg(unix)`) |
+| `rfd` | `0.15` | MIT OR Apache-2.0 | `nyxia-app` (`xdg-portal`, `async-std`, `default-features = false`) |
 | `serde` | `1` | MIT OR Apache-2.0 | `nyxia-app` |
 | `serde_json` | `1` | MIT OR Apache-2.0 | `nyxia-app` |
 | `thiserror` | `2` | MIT OR Apache-2.0 | `nyxia-vfs`, `nyxia-os` |
+| `ureq` | `3` | MIT OR Apache-2.0 | `nyxia-app` (`rustls`, `json`, `default-features = false`) |
 | `windows-sys` | `0.61` | MIT OR Apache-2.0 | `nyxia-os` (`cfg(windows)`) |
 | `zstd` | `0.13` | MIT | `nyxia-vfs` |
 

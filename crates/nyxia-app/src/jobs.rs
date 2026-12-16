@@ -1,4 +1,5 @@
-//! Background worker manager for `.szvd` pack/delta/verify and Gantry smoke tasks.
+//! Background worker manager for `.szvd` pack/delta/verify, library
+//! scanning, cover art resolution/fetching, and Gantry Vulkan tasks.
 
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
@@ -9,10 +10,14 @@ use nyxia_vfs::{
     CancelToken, ProgressPhase, ProgressSnapshot, SzvdOptions, SzvdReader, SzvdWriter, VfsError,
 };
 
-use crate::library::{ScanResult, encode_hex, format_iec_bytes, scan_library_dirs};
+use crate::artwork::{self, DecodedArt};
+use crate::library::{
+    LibraryEntry, LibraryScanProgress, ScanResult, encode_hex, format_iec_bytes,
+    scan_library_sources_with_progress,
+};
 use crate::smoke::{self, SmokeReport, VulkanDeviceSummary};
 
-/// Kind of background `.szvd` or Vulkan job.
+/// Kind of background `.szvd` job.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JobKind {
     Pack,
@@ -82,10 +87,64 @@ impl ActiveJobState {
     }
 }
 
+/// Live progress for background library scanning.
+#[derive(Debug, Clone, Default)]
+pub struct ActiveScanState {
+    pub progress: LibraryScanProgress,
+}
+
+impl ActiveScanState {
+    /// Completion fraction in `0.0..=1.0`.
+    #[must_use]
+    pub fn fraction(&self) -> f32 {
+        if self.progress.dirs_total == 0 {
+            0.0
+        } else {
+            (self.progress.dirs_done as f32 / self.progress.dirs_total as f32).clamp(0.0, 1.0)
+        }
+    }
+}
+
+/// Live progress for user-triggered online cover art fetching.
+#[derive(Debug, Clone)]
+pub struct ActiveArtFetchState {
+    pub done: usize,
+    pub total: usize,
+    pub current_title: String,
+    pub cancel_token: CancelToken,
+}
+
+impl ActiveArtFetchState {
+    /// Completion fraction in `0.0..=1.0`.
+    #[must_use]
+    pub fn fraction(&self) -> f32 {
+        if self.total == 0 {
+            0.0
+        } else {
+            (self.done as f32 / self.total as f32).clamp(0.0, 1.0)
+        }
+    }
+}
+
 enum AuxEvent {
     DevicesProbed(Vec<VulkanDeviceSummary>),
-    SmokeFinished { result: Result<SmokeReport, String> },
+    SmokeFinished {
+        result: Result<SmokeReport, String>,
+    },
+    ScanProgress(LibraryScanProgress),
     LibraryScanned(ScanResult),
+    ArtReady {
+        path: PathBuf,
+        art: DecodedArt,
+    },
+    ArtProgress {
+        done: usize,
+        total: usize,
+        title: String,
+    },
+    ArtBatchFinished {
+        summary: String,
+    },
 }
 
 /// Returned updates from polling background workers.
@@ -95,11 +154,15 @@ pub struct PollResults {
     pub smoke_result: Option<Result<SmokeReport, String>>,
     pub verify_done: Option<(Option<PathBuf>, JobCompletion)>,
     pub library_scanned: Option<ScanResult>,
+    pub art_ready: Vec<(PathBuf, DecodedArt)>,
+    pub art_batch_done: Option<String>,
 }
 
-/// Owns background `.szvd` jobs and non-blocking GPU probe/smoke workers.
+/// Owns background `.szvd` jobs and non-blocking GPU/library/artwork workers.
 pub struct JobManager {
     pub active_job: Option<ActiveJobState>,
+    pub active_scan: Option<ActiveScanState>,
+    pub active_art_fetch: Option<ActiveArtFetchState>,
     job_rx: Option<Receiver<JobEvent>>,
     aux_rx: Vec<Receiver<AuxEvent>>,
 }
@@ -116,6 +179,8 @@ impl JobManager {
     pub fn new() -> Self {
         Self {
             active_job: None,
+            active_scan: None,
+            active_art_fetch: None,
             job_rx: None,
             aux_rx: Vec::new(),
         }
@@ -129,13 +194,26 @@ impl JobManager {
             .is_some_and(|j| j.finished.is_none())
     }
 
-    /// Request cancellation of the active job, if any.
+    /// Return `true` if an online cover art fetch batch is currently running.
+    #[must_use]
+    pub fn is_art_fetching(&self) -> bool {
+        self.active_art_fetch.is_some()
+    }
+
+    /// Request cancellation of the active `.szvd` job, if any.
     pub fn cancel_active(&mut self) {
         if let Some(job) = &mut self.active_job
             && job.finished.is_none()
         {
             job.cancel_token.cancel();
             job.status_message = "Cancelling after current chunk...".to_string();
+        }
+    }
+
+    /// Request cancellation of an active online cover art fetch batch.
+    pub fn cancel_art_fetch(&mut self) {
+        if let Some(art) = &self.active_art_fetch {
+            art.cancel_token.cancel();
         }
     }
 
@@ -265,13 +343,103 @@ impl JobManager {
         });
     }
 
-    /// Scan configured library directories on a background thread.
-    pub fn scan_library_async(&mut self, dirs: Vec<PathBuf>) {
+    /// Scan configured library directories and standalone files on a background thread.
+    pub fn scan_library_async(&mut self, dirs: Vec<PathBuf>, files: Vec<PathBuf>) {
+        let (tx, rx) = mpsc::channel();
+        self.aux_rx.push(rx);
+        self.active_scan = Some(ActiveScanState {
+            progress: LibraryScanProgress {
+                dirs_done: 0,
+                dirs_total: dirs.len() + usize::from(!files.is_empty()),
+                entries_found: 0,
+                current_label: "Starting library scan...".to_string(),
+            },
+        });
+        thread::spawn(move || {
+            let scan = scan_library_sources_with_progress(&dirs, &files, |prog| {
+                let _ = tx.send(AuxEvent::ScanProgress(prog));
+            });
+            let _ = tx.send(AuxEvent::LibraryScanned(scan));
+        });
+    }
+
+    /// Resolve local cached or embedded `.szvd`/loose art offline on a background thread.
+    pub fn resolve_local_art_async(&mut self, entries: Vec<LibraryEntry>, cache_dir: PathBuf) {
+        if entries.is_empty() {
+            return;
+        }
         let (tx, rx) = mpsc::channel();
         self.aux_rx.push(rx);
         thread::spawn(move || {
-            let scan = scan_library_dirs(&dirs);
-            let _ = tx.send(AuxEvent::LibraryScanned(scan));
+            for entry in entries {
+                if let Some(art) = artwork::resolve_local_or_embedded_art(&cache_dir, &entry) {
+                    let _ = tx.send(AuxEvent::ArtReady {
+                        path: entry.path,
+                        art,
+                    });
+                }
+            }
+        });
+    }
+
+    /// User-triggered online cover art fetch for one or more entries.
+    pub fn fetch_online_art_async(
+        &mut self,
+        entries: Vec<LibraryEntry>,
+        cache_dir: PathBuf,
+        steamgriddb_api_key: String,
+    ) {
+        if entries.is_empty() || self.is_art_fetching() {
+            return;
+        }
+        let total = entries.len();
+        let cancel_token = CancelToken::new();
+        let first_title = entries[0].display_name.clone();
+        self.active_art_fetch = Some(ActiveArtFetchState {
+            done: 0,
+            total,
+            current_title: first_title,
+            cancel_token: cancel_token.clone(),
+        });
+
+        let (tx, rx) = mpsc::channel();
+        self.aux_rx.push(rx);
+        thread::spawn(move || {
+            let mut fetched = 0usize;
+            let mut missed = 0usize;
+            for (idx, entry) in entries.into_iter().enumerate() {
+                if cancel_token.is_cancelled() {
+                    let _ = tx.send(AuxEvent::ArtBatchFinished {
+                        summary: format!(
+                            "Art fetch cancelled ({fetched} updated, {} remaining).",
+                            total.saturating_sub(idx)
+                        ),
+                    });
+                    return;
+                }
+                let _ = tx.send(AuxEvent::ArtProgress {
+                    done: idx,
+                    total,
+                    title: entry.display_name.clone(),
+                });
+                match artwork::fetch_online_art(&cache_dir, &entry, &steamgriddb_api_key) {
+                    Ok(art) => {
+                        fetched += 1;
+                        let _ = tx.send(AuxEvent::ArtReady {
+                            path: entry.path,
+                            art,
+                        });
+                    }
+                    Err(_) => {
+                        missed += 1;
+                    }
+                }
+            }
+            let _ = tx.send(AuxEvent::ArtBatchFinished {
+                summary: format!(
+                    "Cover art fetch complete: {fetched} downloaded, {missed} unavailable."
+                ),
+            });
         });
     }
 
@@ -299,7 +467,7 @@ impl JobManager {
             mb_per_sec: 0.0,
             space_saved_pct: 0.0,
             eta_text: "--:--".to_string(),
-            status_message: "Scanning files...".to_string(),
+            status_message: "Starting...".to_string(),
             cancel_token: cancel_token.clone(),
             finished: None,
         });
@@ -315,7 +483,7 @@ impl JobManager {
     }
 
     /// Poll worker channels and return any newly completed device probe,
-    /// library scan, smoke test, or verification results.
+    /// library scan, artwork, smoke test, or verification results.
     pub fn poll(&mut self) -> PollResults {
         let mut results = PollResults::default();
 
@@ -360,6 +528,8 @@ impl JobManager {
             self.job_rx = None;
         }
 
+        let mut scan_progress_update = None;
+        let mut art_progress_update = None;
         self.aux_rx.retain(|rx| {
             let mut keep = true;
             while let Ok(evt) = rx.try_recv() {
@@ -372,14 +542,42 @@ impl JobManager {
                         results.smoke_result = Some(result);
                         keep = false;
                     }
+                    AuxEvent::ScanProgress(prog) => {
+                        scan_progress_update = Some(prog);
+                    }
                     AuxEvent::LibraryScanned(scan) => {
                         results.library_scanned = Some(scan);
+                        self.active_scan = None;
+                        keep = false;
+                    }
+                    AuxEvent::ArtReady { path, art } => {
+                        results.art_ready.push((path, art));
+                    }
+                    AuxEvent::ArtProgress { done, total, title } => {
+                        art_progress_update = Some((done, total, title));
+                    }
+                    AuxEvent::ArtBatchFinished { summary } => {
+                        results.art_batch_done = Some(summary);
+                        self.active_art_fetch = None;
                         keep = false;
                     }
                 }
             }
             keep
         });
+
+        if let Some(prog) = scan_progress_update
+            && let Some(scan) = &mut self.active_scan
+        {
+            scan.progress = prog;
+        }
+        if let Some((done, total, title)) = art_progress_update
+            && let Some(art) = &mut self.active_art_fetch
+        {
+            art.done = done;
+            art.total = total;
+            art.current_title = title;
+        }
 
         results
     }
@@ -443,7 +641,7 @@ pub fn format_eta(seconds: f64) -> String {
     }
 }
 
-/// Deterministic showcase job state for `--dump-ui-png` (`ui_packer.png`).
+/// Deterministic showcase pack job state for `--dump-ui-png` (`ui_packer.png`).
 #[must_use]
 pub fn synthetic_showcase_job() -> ActiveJobState {
     const GIB: u64 = 1024 * 1024 * 1024;
@@ -478,6 +676,39 @@ pub fn synthetic_showcase_job() -> ActiveJobState {
     }
 }
 
+/// Deterministic showcase verify job state for `--dump-ui-png` (`ui_library.png` & `ui_library_light.png`).
+#[must_use]
+pub fn synthetic_showcase_verify_job() -> ActiveJobState {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    let total = (18.4 * GIB as f64) as u64;
+    let done = (11.8 * GIB as f64) as u64;
+    ActiveJobState {
+        kind: JobKind::Verify,
+        target_label: "./library/vulkan_compute_demo.szvd".to_string(),
+        library_entry_path: Some(PathBuf::from("./library/vulkan_compute_demo.szvd")),
+        transfer_started_at: Some(Instant::now()),
+        snapshot: ProgressSnapshot {
+            phase: ProgressPhase::Verifying,
+            files_done: 264,
+            files_total: 412,
+            bytes_done: done,
+            bytes_total: total,
+            chunks_done: 96_769,
+            chunks_total: 150_732,
+            written_bytes: 0,
+            zero_chunks: 7_110,
+            dedup_chunks: 0,
+            parent_ref_chunks: 0,
+        },
+        mb_per_sec: 1420.0,
+        space_saved_pct: 0.0,
+        eta_text: "00:05".to_string(),
+        status_message: "Verifying chunk 96769 / 150732...".to_string(),
+        cancel_token: CancelToken::new(),
+        finished: None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -494,5 +725,12 @@ mod tests {
         let job = synthetic_showcase_job();
         let frac = job.progress_fraction();
         assert!((0.67..=0.70).contains(&frac), "unexpected fraction: {frac}");
+    }
+
+    #[test]
+    fn showcase_verify_job_progress_is_around_64_percent() {
+        let job = synthetic_showcase_verify_job();
+        let frac = job.progress_fraction();
+        assert!((0.63..=0.66).contains(&frac), "unexpected fraction: {frac}");
     }
 }

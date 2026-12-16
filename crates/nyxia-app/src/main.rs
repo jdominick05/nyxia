@@ -4,6 +4,7 @@
 //! - `--smoke [--device N] [--validation]`: runs the headless Slice 1 Vulkan 1.3 proof.
 //! - `--dump-ui-png <dir>`: renders deterministic showcase UI PNGs for visual regression.
 
+mod artwork;
 mod config;
 mod headless_png;
 mod jobs;
@@ -92,6 +93,7 @@ fn run_gui() -> Result<()> {
     let native_options = eframe::NativeOptions {
         viewport: ViewportBuilder::default()
             .with_title("Nyxia — Xbox Series X|S Emulator (Pre-Alpha)")
+            .with_icon(artwork::build_nx_window_icon())
             .with_inner_size(Vec2::new(1120.0, 700.0))
             .with_min_inner_size(Vec2::new(920.0, 580.0)),
         persist_window: false,
