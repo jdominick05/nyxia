@@ -29,7 +29,7 @@ The implemented foundation enforces strict module and license boundaries from da
 
 ```mermaid
 flowchart TD
-    APP["nyxia-app<br/>(Runtime & --smoke runner)"]
+    APP["nyxia-app<br/>(Portable egui GUI, --smoke & --dump-ui-png)"]
     PACK["nyxia-pack<br/>(CLI: pack / delta / verify / info / extract)"]
     VFS["nyxia-vfs<br/>(TitleVfs, .szvd v1, LooseDirVfs, LayeredVfs)"]
     OS["nyxia-os<br/>(HostMemory, PageWatch, HostClock, HostThread/Audio/Input)"]
@@ -54,7 +54,7 @@ flowchart TD
 | `crates/nyxia-vfs` | Implemented | `TitleVfs` trait (`read_at` via lock-free positional OS I/O), `.szvd` v1 reader/writer, `LooseDirVfs`, `LayeredVfs` with delta overlays and whiteouts, and raw image adapter traits (`RawImageAdapter`, `XvdAdapter`). |
 | `crates/nyxia-pack` | Implemented | Standalone CLI tool for creating, patching (`delta`), verifying, inspecting (`info`), and extracting `.szvd` v1 virtual disk containers. |
 | `crates/nyxia-os` | Implemented | Cross-platform neutral OS trait seam: `HostMemory`, `PageWatch`, and `HostClock` implemented for Windows (`windows-sys`) and Linux (`libc`, with Linux `PageWatch` currently a Slice 2+ stub); `HostThread`, `HostAudio`, and `HostInput` are trait-only stubs planned for Slice 2+. |
-| `crates/nyxia-app` | Implemented | Runtime entry point currently proving `.szvd` mount/verify → `gfx10-spv` SPIR-V 1.6 compilation → `VkHost` (`Box<dyn HostGpu>`) execution with Vulkan validation; future host for the `egui` desktop shell. |
+| `crates/nyxia-app` | Implemented | Portable `egui`/`eframe` desktop shell (`config.rs`, `library.rs`, `jobs.rs`, `theme.rs`, `ui.rs`), deterministic headless software UI rasterizer (`--dump-ui-png`), and Slice 1 `.szvd` → `gfx10-spv` → `VkHost` `--smoke` runner. |
 | `crates/nyxia-hle` | Planned | Clean-room console kernel, Win64, audio, input, and storage high-level emulation over `nyxia-os` and `nyxia-vfs`. |
 | `crates/nyxia-d3d12` | Planned | Console D3D12-family command and shader-container translation onto `gfx10-spv` and `HostGpu`. |
 

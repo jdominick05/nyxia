@@ -1,0 +1,498 @@
+//! Background worker manager for `.szvd` pack/delta/verify and Gantry smoke tasks.
+
+use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver};
+use std::thread;
+use std::time::Instant;
+
+use nyxia_vfs::{
+    CancelToken, ProgressPhase, ProgressSnapshot, SzvdOptions, SzvdReader, SzvdWriter, VfsError,
+};
+
+use crate::library::{ScanResult, encode_hex, format_iec_bytes, scan_library_dirs};
+use crate::smoke::{self, SmokeReport, VulkanDeviceSummary};
+
+/// Kind of background `.szvd` or Vulkan job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JobKind {
+    Pack,
+    Delta,
+    Verify,
+}
+
+impl JobKind {
+    /// Human-readable label for UI status banners.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Pack => "Pack Folder -> .szvd",
+            Self::Delta => "Create Delta Patch",
+            Self::Verify => "Verify .szvd Integrity",
+        }
+    }
+}
+
+/// Terminal outcome of a background job.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JobCompletion {
+    Success(String),
+    Cancelled,
+    Error(String),
+}
+
+enum JobEvent {
+    Progress(ProgressSnapshot),
+    Finished(JobCompletion),
+}
+
+/// Live UI-facing state for the currently active or most recently finished job.
+#[derive(Debug, Clone)]
+pub struct ActiveJobState {
+    pub kind: JobKind,
+    pub target_label: String,
+    pub library_entry_path: Option<PathBuf>,
+    pub transfer_started_at: Option<Instant>,
+    pub snapshot: ProgressSnapshot,
+    pub mb_per_sec: f64,
+    pub space_saved_pct: f64,
+    pub eta_text: String,
+    pub status_message: String,
+    pub cancel_token: CancelToken,
+    pub finished: Option<JobCompletion>,
+}
+
+impl ActiveJobState {
+    /// Completion fraction in `0.0..=1.0`.
+    #[must_use]
+    pub fn progress_fraction(&self) -> f32 {
+        if self.finished.is_some() && matches!(self.finished, Some(JobCompletion::Success(_))) {
+            return 1.0;
+        }
+        if self.snapshot.bytes_total > 0 {
+            (self.snapshot.bytes_done as f64 / self.snapshot.bytes_total as f64).clamp(0.0, 1.0)
+                as f32
+        } else if matches!(
+            self.snapshot.phase,
+            ProgressPhase::Finalizing | ProgressPhase::Verifying
+        ) {
+            1.0
+        } else {
+            0.0
+        }
+    }
+}
+
+enum AuxEvent {
+    DevicesProbed(Vec<VulkanDeviceSummary>),
+    SmokeFinished { result: Result<SmokeReport, String> },
+    LibraryScanned(ScanResult),
+}
+
+/// Returned updates from polling background workers.
+#[derive(Default)]
+pub struct PollResults {
+    pub probed_devices: Option<Vec<VulkanDeviceSummary>>,
+    pub smoke_result: Option<Result<SmokeReport, String>>,
+    pub verify_done: Option<(Option<PathBuf>, JobCompletion)>,
+    pub library_scanned: Option<ScanResult>,
+}
+
+/// Owns background `.szvd` jobs and non-blocking GPU probe/smoke workers.
+pub struct JobManager {
+    pub active_job: Option<ActiveJobState>,
+    job_rx: Option<Receiver<JobEvent>>,
+    aux_rx: Vec<Receiver<AuxEvent>>,
+}
+
+impl Default for JobManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl JobManager {
+    /// Create an idle job manager.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            active_job: None,
+            job_rx: None,
+            aux_rx: Vec::new(),
+        }
+    }
+
+    /// Return `true` if a `.szvd` pack/delta/verify job is currently running.
+    #[must_use]
+    pub fn is_job_running(&self) -> bool {
+        self.active_job
+            .as_ref()
+            .is_some_and(|j| j.finished.is_none())
+    }
+
+    /// Request cancellation of the active job, if any.
+    pub fn cancel_active(&mut self) {
+        if let Some(job) = &mut self.active_job
+            && job.finished.is_none()
+        {
+            job.cancel_token.cancel();
+            job.status_message = "Cancelling after current chunk...".to_string();
+        }
+    }
+
+    /// Start packing `input_dir` into `output`.
+    pub fn start_pack(&mut self, input_dir: PathBuf, output: PathBuf, options: SzvdOptions) {
+        let label = format!("{} -> {}", input_dir.display(), output.display());
+        self.spawn_job(JobKind::Pack, label, None, move |cancel, tx| {
+            let info = SzvdWriter::pack_dir_with_progress(
+                &input_dir,
+                &output,
+                options,
+                Some(&cancel),
+                |snap| {
+                    let _ = tx.send(JobEvent::Progress(*snap));
+                },
+            )?;
+            let saved =
+                if info.uncompressed_bytes > 0 && info.container_bytes < info.uncompressed_bytes {
+                    ((info.uncompressed_bytes - info.container_bytes) as f64
+                        / info.uncompressed_bytes as f64)
+                        * 100.0
+                } else {
+                    0.0
+                };
+            Ok(format!(
+                "Packed {} files ({} -> {}, {:.1}% saved, root {}...)",
+                info.file_count,
+                format_iec_bytes(info.uncompressed_bytes),
+                format_iec_bytes(info.container_bytes),
+                saved,
+                &encode_hex(&info.root_hash)[..12],
+            ))
+        });
+    }
+
+    /// Start creating a delta overlay from `base` + `updated_dir` into `output`.
+    pub fn start_delta(
+        &mut self,
+        base: PathBuf,
+        updated_dir: PathBuf,
+        output: PathBuf,
+        options: SzvdOptions,
+    ) {
+        let label = format!("{} (delta) -> {}", updated_dir.display(), output.display());
+        self.spawn_job(JobKind::Delta, label, None, move |cancel, tx| {
+            let base_reader = SzvdReader::open(&base)?;
+            let base_info = base_reader.info();
+            let aligned_opts = options.with_chunk_kib(base_info.chunk_size / 1024)?;
+            let info = SzvdWriter::pack_delta_with_progress(
+                &base_reader,
+                &updated_dir,
+                &output,
+                aligned_opts,
+                Some(&cancel),
+                |snap| {
+                    let _ = tx.send(JobEvent::Progress(*snap));
+                },
+            )?;
+            Ok(format!(
+                "Delta created: {} files, {} whiteouts, {} parent refs ({})",
+                info.file_count,
+                info.whiteout_count,
+                info.parent_ref_chunks,
+                format_iec_bytes(info.container_bytes),
+            ))
+        });
+    }
+
+    /// Start verifying `file` (and optional `base` for delta overlays).
+    pub fn start_verify(
+        &mut self,
+        file: PathBuf,
+        base: Option<PathBuf>,
+        threads: Option<usize>,
+        library_entry_path: Option<PathBuf>,
+    ) {
+        let label = file.display().to_string();
+        self.spawn_job(
+            JobKind::Verify,
+            label,
+            library_entry_path,
+            move |cancel, tx| {
+                let reader = SzvdReader::open(&file)?;
+                let report = if let Some(base_path) = base {
+                    let base_reader = SzvdReader::open(&base_path)?;
+                    reader.verify_with_base_progress(
+                        &base_reader,
+                        threads,
+                        Some(&cancel),
+                        |snap| {
+                            let _ = tx.send(JobEvent::Progress(*snap));
+                        },
+                    )?
+                } else {
+                    reader.verify_with_progress(threads, Some(&cancel), |snap| {
+                        let _ = tx.send(JobEvent::Progress(*snap));
+                    })?
+                };
+                Ok(format!(
+                    "Verified {} files, {} chunks ({}), root {}",
+                    report.files_verified,
+                    report.chunks_verified,
+                    format_iec_bytes(report.bytes_verified),
+                    &encode_hex(&report.root_hash)[..12],
+                ))
+            },
+        );
+    }
+
+    /// Probe Vulkan 1.3 devices on a background thread.
+    pub fn probe_devices_async(&mut self) {
+        let (tx, rx) = mpsc::channel();
+        self.aux_rx.push(rx);
+        thread::spawn(move || {
+            let devices = smoke::probe_vulkan_devices();
+            let _ = tx.send(AuxEvent::DevicesProbed(devices));
+        });
+    }
+
+    /// Run Gantry Vulkan validation smoke test on a background thread.
+    pub fn start_smoke_async(&mut self, device: Option<usize>, validation: bool) {
+        let (tx, rx) = mpsc::channel();
+        self.aux_rx.push(rx);
+        thread::spawn(move || {
+            let result = smoke::run_smoke_report(device, validation).map_err(|e| e.to_string());
+            let _ = tx.send(AuxEvent::SmokeFinished { result });
+        });
+    }
+
+    /// Scan configured library directories on a background thread.
+    pub fn scan_library_async(&mut self, dirs: Vec<PathBuf>) {
+        let (tx, rx) = mpsc::channel();
+        self.aux_rx.push(rx);
+        thread::spawn(move || {
+            let scan = scan_library_dirs(&dirs);
+            let _ = tx.send(AuxEvent::LibraryScanned(scan));
+        });
+    }
+
+    fn spawn_job<F>(
+        &mut self,
+        kind: JobKind,
+        target_label: String,
+        library_entry_path: Option<PathBuf>,
+        work: F,
+    ) where
+        F: FnOnce(CancelToken, mpsc::Sender<JobEvent>) -> Result<String, VfsError> + Send + 'static,
+    {
+        if self.is_job_running() {
+            return;
+        }
+        let cancel_token = CancelToken::new();
+        let (tx, rx) = mpsc::channel();
+        self.job_rx = Some(rx);
+        self.active_job = Some(ActiveJobState {
+            kind,
+            target_label,
+            library_entry_path,
+            transfer_started_at: None,
+            snapshot: ProgressSnapshot::default(),
+            mb_per_sec: 0.0,
+            space_saved_pct: 0.0,
+            eta_text: "--:--".to_string(),
+            status_message: "Scanning files...".to_string(),
+            cancel_token: cancel_token.clone(),
+            finished: None,
+        });
+
+        thread::spawn(move || {
+            let completion = match work(cancel_token, tx.clone()) {
+                Ok(msg) => JobCompletion::Success(msg),
+                Err(VfsError::Cancelled) => JobCompletion::Cancelled,
+                Err(err) => JobCompletion::Error(err.to_string()),
+            };
+            let _ = tx.send(JobEvent::Finished(completion));
+        });
+    }
+
+    /// Poll worker channels and return any newly completed device probe,
+    /// library scan, smoke test, or verification results.
+    pub fn poll(&mut self) -> PollResults {
+        let mut results = PollResults::default();
+
+        if let Some(rx) = &self.job_rx {
+            while let Ok(evt) = rx.try_recv() {
+                if let Some(job) = &mut self.active_job {
+                    match evt {
+                        JobEvent::Progress(snap) => {
+                            if matches!(
+                                snap.phase,
+                                ProgressPhase::Packing | ProgressPhase::Verifying
+                            ) && job.transfer_started_at.is_none()
+                            {
+                                job.transfer_started_at = Some(Instant::now());
+                            }
+                            job.snapshot = snap;
+                            update_metrics(job);
+                        }
+                        JobEvent::Finished(completion) => {
+                            job.status_message = match &completion {
+                                JobCompletion::Success(msg) => msg.clone(),
+                                JobCompletion::Cancelled => {
+                                    "Operation cancelled by user.".to_string()
+                                }
+                                JobCompletion::Error(err) => format!("Failed: {err}"),
+                            };
+                            job.finished = Some(completion.clone());
+                            if job.kind == JobKind::Verify {
+                                results.verify_done =
+                                    Some((job.library_entry_path.clone(), completion));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if self
+            .active_job
+            .as_ref()
+            .is_some_and(|j| j.finished.is_some())
+        {
+            self.job_rx = None;
+        }
+
+        self.aux_rx.retain(|rx| {
+            let mut keep = true;
+            while let Ok(evt) = rx.try_recv() {
+                match evt {
+                    AuxEvent::DevicesProbed(devs) => {
+                        results.probed_devices = Some(devs);
+                        keep = false;
+                    }
+                    AuxEvent::SmokeFinished { result } => {
+                        results.smoke_result = Some(result);
+                        keep = false;
+                    }
+                    AuxEvent::LibraryScanned(scan) => {
+                        results.library_scanned = Some(scan);
+                        keep = false;
+                    }
+                }
+            }
+            keep
+        });
+
+        results
+    }
+}
+
+fn update_metrics(job: &mut ActiveJobState) {
+    let snap = &job.snapshot;
+    let elapsed_secs = job
+        .transfer_started_at
+        .map_or(0.0, |t| t.elapsed().as_secs_f64());
+
+    job.mb_per_sec = if elapsed_secs > 0.001 && snap.bytes_done > 0 {
+        (snap.bytes_done as f64) / (1_000_000.0 * elapsed_secs)
+    } else {
+        0.0
+    };
+
+    job.space_saved_pct = if snap.bytes_done > 0 && snap.written_bytes <= snap.bytes_done {
+        ((snap.bytes_done - snap.written_bytes) as f64 / snap.bytes_done as f64) * 100.0
+    } else {
+        0.0
+    };
+
+    job.eta_text = if snap.bytes_total > 0 && snap.bytes_done >= snap.bytes_total {
+        "00:00".to_string()
+    } else if snap.bytes_done > 0 && elapsed_secs > 0.05 && snap.bytes_total > snap.bytes_done {
+        let rate = (snap.bytes_done as f64) / elapsed_secs;
+        let rem = ((snap.bytes_total - snap.bytes_done) as f64) / rate;
+        format_eta(rem)
+    } else {
+        "--:--".to_string()
+    };
+
+    job.status_message = match snap.phase {
+        ProgressPhase::Scanning => format!("Scanning {} files...", snap.files_total),
+        ProgressPhase::Packing => format!(
+            "Compressing chunk {} / {} ({} deduped, {} zero-skip)...",
+            snap.chunks_done, snap.chunks_total, snap.dedup_chunks, snap.zero_chunks
+        ),
+        ProgressPhase::Finalizing => {
+            "Writing chunk table, manifest, and BLAKE3 Merkle tree...".to_string()
+        }
+        ProgressPhase::Verifying => format!(
+            "Verifying chunk {} / {}...",
+            snap.chunks_done, snap.chunks_total
+        ),
+    };
+}
+
+/// Format an ETA duration in seconds as `MM:SS` or `HH:MM:SS`.
+#[must_use]
+pub fn format_eta(seconds: f64) -> String {
+    let total = seconds.round().max(0.0) as u64;
+    let hours = total / 3600;
+    let mins = (total % 3600) / 60;
+    let secs = total % 60;
+    if hours > 0 {
+        format!("{hours:02}:{mins:02}:{secs:02}")
+    } else {
+        format!("{mins:02}:{secs:02}")
+    }
+}
+
+/// Deterministic showcase job state for `--dump-ui-png` (`ui_packer.png`).
+#[must_use]
+pub fn synthetic_showcase_job() -> ActiveJobState {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    let total = (42.8 * GIB as f64) as u64;
+    let done = (29.3 * GIB as f64) as u64;
+    let written = (16.6 * GIB as f64) as u64;
+    ActiveJobState {
+        kind: JobKind::Pack,
+        target_label: "./samples/homebrew_demo -> ./library/homebrew_demo.szvd".to_string(),
+        library_entry_path: None,
+        transfer_started_at: Some(Instant::now()),
+        snapshot: ProgressSnapshot {
+            phase: ProgressPhase::Packing,
+            files_done: 974,
+            files_total: 1420,
+            bytes_done: done,
+            bytes_total: total,
+            chunks_done: 240_024,
+            chunks_total: 350_617,
+            written_bytes: written,
+            zero_chunks: 12_890,
+            dedup_chunks: 4_215,
+            parent_ref_chunks: 0,
+        },
+        mb_per_sec: 642.5,
+        space_saved_pct: 43.3,
+        eta_text: "00:21".to_string(),
+        status_message: "Compressing chunk 240024 / 350617 (4215 deduped, 12890 zero-skip)..."
+            .to_string(),
+        cancel_token: CancelToken::new(),
+        finished: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn eta_formats_minutes_and_hours() {
+        assert_eq!(format_eta(21.0), "00:21");
+        assert_eq!(format_eta(125.0), "02:05");
+        assert_eq!(format_eta(3661.0), "01:01:01");
+    }
+
+    #[test]
+    fn showcase_job_progress_is_around_68_percent() {
+        let job = synthetic_showcase_job();
+        let frac = job.progress_fraction();
+        assert!((0.67..=0.70).contains(&frac), "unexpected fraction: {frac}");
+    }
+}

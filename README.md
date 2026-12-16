@@ -48,11 +48,21 @@
 | Core `.szvd` storage & CLI (`nyxia-vfs`, `nyxia-pack`) | ✅ Working | Pack, verify, inspect, extract, and create update/mod delta overlays |
 | Cross-platform OS layer (`nyxia-os`) | ✅ Working | Host memory & clock backends for Windows & Linux (plus Windows page watch; threading, audio, input & Linux `userfaultfd` planned) |
 | Vulkan 1.3 GPU smoke via Gantry (`nyxia-app --smoke`) | ✅ Working | Mounts `.szvd`, compiles GFX10.3 → SPIR-V 1.6, executes on `VkHost` cleanly |
-| Portable `egui` UI & Game Library | 🔜 Planned | Desktop shell, `.szvd` library browser, controller config, shader cache |
+| Portable `egui` UI & Game Library | ✅ Working | Portable desktop shell (`nyxia-app`), `.szvd` library scanner, live packer/delta/verify GUI, and Gantry GPU self-test |
 | Console Kernel / OS HLE (`nyxia-hle`) | 🔜 Planned | Clean-room console kernel, threading, audio, input, and storage APIs |
 | D3D12 Bridge & First Game Boot (`nyxia-d3d12`) | 🔜 Planned | Command & shader bridge onto Gantry + compatibility tracking |
 
 See [docs/roadmap.md](docs/roadmap.md) for the full milestone and platform rollout plan.
+
+### Desktop UI Preview
+
+<p align="center">
+  <img src="docs/assets/nyxia-ui-library.png" alt="Nyxia Portable Game Library UI" width="49%">
+  <img src="docs/assets/nyxia-ui-packer.png" alt="Nyxia .szvd Archive & Delta Manager UI" width="49%">
+</p>
+<p align="center">
+  <sub>Nyxia portable <code>egui</code> desktop shell (rendered deterministically in CI with synthetic sample entries — retail games do not boot yet).</sub>
+</p>
 
 ## Target Hardware Requirements
 
@@ -96,11 +106,18 @@ cargo run --release -p nyxia-pack -- extract game.szvd --overlay update.szvd -o 
 <summary>Quick build, test, and Vulkan smoke check commands (requires Rust 1.88+)</summary>
 
 ```bash
+# Launch the portable egui desktop application
+cargo run --release -p nyxia-app
+
 # Run the full test suite across all workspace crates
 cargo test --workspace
 
 # Run the end-to-end .szvd + GFX10.3 -> SPIR-V 1.6 + Vulkan 1.3 smoke proof
 cargo run --release -p nyxia-app -- --smoke --device 0 --validation
+
+# Render deterministic UI screenshots and check against golden PNGs
+cargo run --release -p nyxia-app -- --dump-ui-png target/visual-actual
+python3 -I tools/visual_check.py --golden-dir tests/golden --actual-dir target/visual-actual --diff-dir target/visual-diffs --max-delta 2 --max-mean-delta 0.25
 ```
 
 For crate boundaries, Mermaid architecture diagrams, and contributor setup, see [docs/architecture.md](docs/architecture.md) and [CONTRIBUTING.md](CONTRIBUTING.md).

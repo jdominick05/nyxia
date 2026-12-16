@@ -12,7 +12,7 @@ Nyxia follows a phased, clean-room bringup: prove storage, OS isolation, and Vul
 | Milestone | Status | Key Deliverables |
 |---|---|---|
 | **1. Foundation & Storage** | ✅ Complete | `.szvd` v1 seekable Zstd container & `LayeredVfs` (`nyxia-vfs`), `nyxia-pack` CLI, cross-platform `nyxia-os` traits (Windows + Linux), `nyxia-app --smoke` proving GFX10.3 → SPIR-V 1.6 → Vulkan 1.3 via [Gantry](https://github.com/jdominick05/gantry), CI & privacy gates. |
-| **2. Portable Shell & Library (`egui`)** | 🔜 Next | Lightweight cross-platform `egui` desktop UI, `.szvd` game library scanner & metadata browser, delta/mod overlay manager, controller mapping UI, persistent shader cache, headless visual PNG regression suite in CI. |
+| **2. Portable Shell & Library (`egui`)** | ✅ Core Complete | Portable `egui`/`eframe` desktop UI (`nyxia-config.json` beside executable), `.szvd` library scanner & metadata inspector, live pack/delta/verify GUI, Gantry GPU probe/self-test, and deterministic headless visual PNG regression suite in CI *(controller mapping & shader cache UI follow with HLE/D3D12)*. |
 | **3. Console Kernel / OS HLE (`nyxia-hle`)** | 🔜 Planned | Clean-room console kernel & Win64 HLE built over `nyxia-os` (`HostMemory`, `PageWatch`, `HostThread`, `HostClock`, `HostAudio`, `HostInput`) and `TitleVfs`. |
 | **4. D3D12 Bridge & First Game Boot (`nyxia-d3d12`)** | 🔜 Planned | Console D3D12 command & shader-container bridge onto `gfx10-spv` and `HostGpu`, homebrew & first bootable title targets, public compatibility tracker (`docs/compatibility.md`). |
 

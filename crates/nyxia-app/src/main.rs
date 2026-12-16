@@ -1,388 +1,108 @@
-//! Headless Nyxia Slice 1 integration smoke runner.
+//! Nyxia portable desktop application and headless CLI entry point.
 //!
-//! Proves the end-to-end clean-room pipeline:
-//! `SzvdWriter` -> `LayeredVfs` (`TitleVfs::read_at` + BLAKE3 `verify`) ->
-//! `gfx10_spv` (GFX10.3 -> SPIR-V 1.6) -> `gantry_host::vkhost::VkHost`
-//! (`Box<dyn HostGpu>`) -> exact readback with `0` Vulkan validation errors.
+//! - Default (no args): launches the portable `eframe` desktop GUI window.
+//! - `--smoke [--device N] [--validation]`: runs the headless Slice 1 Vulkan 1.3 proof.
+//! - `--dump-ui-png <dir>`: renders deterministic showcase UI PNGs for visual regression.
 
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::Duration;
+mod config;
+mod headless_png;
+mod jobs;
+mod library;
+mod smoke;
+mod theme;
+mod ui;
 
-use anyhow::{Context as AnyhowContext, Result, anyhow, bail, ensure};
+use std::path::PathBuf;
+
+use anyhow::{Result, bail};
 use clap::Parser;
-use gantry_host::context::{Context, validation_errors};
-use gantry_host::vkhost::VkHost;
-use gantry_host_api::command::{
-    Barrier, BufferCopy, BufferRange, CommandListKind, DispatchArgs, RootConstants, RootDescriptor,
-    SubmitDesc,
-};
-use gantry_host_api::pipeline::{
-    ComputePipelineDesc, RootParameter, RootSignatureDesc, ShaderCode, ShaderDesc, ShaderStage,
-};
-use gantry_host_api::resource::{BufferDesc, BufferUsage, MemoryClass, ResourceState};
-use gantry_host_api::{HostGpu, RootSignatureId};
-use gfx10_spv::io::{Input, Io};
-use gfx10_spv::ir::Reg;
-use gfx10_spv::spirv::{EmitOptions, RootBlock, RootShape, SgprBinding, emit_compute_root_with};
-use nyxia_os::default_clock;
-use nyxia_vfs::{LayeredVfs, SzvdOptions, SzvdReader, SzvdWriter, TitleVfs};
-
-const LANES: u32 = 64;
-const BYTES: u64 = (LANES as u64) * 4;
-const CONST_ADD: u32 = 0x1000;
-const CONST_BIAS: u32 = 7;
-const TIMEOUT_NS: u64 = 10_000_000_000;
-const NULL_SOFFSET: u32 = gfx10_spv::gfx10::NULL as u32;
+use egui::{Vec2, ViewportBuilder};
 
 #[derive(Debug, Parser)]
-#[command(name = "nyxia-app", about = "Nyxia runtime & headless smoke proof")]
+#[command(
+    name = "nyxia-app",
+    about = "Nyxia — Xbox Series X|S Emulator (Pre-Alpha) portable GUI and headless smoke runner"
+)]
 struct Cli {
     /// Run the Slice 1 end-to-end VFS + gfx10-spv + VkHost compute smoke proof.
     #[arg(long)]
     smoke: bool,
 
-    /// Vulkan physical device index to select.
+    /// Vulkan physical device index to select for --smoke.
     #[arg(long)]
     device: Option<usize>,
 
     /// Enable VK_LAYER_KHRONOS_validation and fail on any validation error.
     #[arg(long)]
     validation: bool,
-}
 
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(prefix: &str) -> Result<Self> {
-        let dir = std::env::temp_dir().join(format!("nyxia-app-{prefix}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir)?;
-        Ok(Self(dir))
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-/// Encode an RDNA2 MUBUF instruction with `offen` control.
-const fn encode_mubuf(
-    opcode: u32,
-    vdata: u32,
-    vaddr: u32,
-    srsrc_base: u32,
-    offset: u16,
-    offen: bool,
-) -> [u32; 2] {
-    let w0 = 0xE000_0000 | (opcode << 18) | (offset as u32) | if offen { 1 << 12 } else { 0 };
-    let w1 = (NULL_SOFFSET << 24) | ((srsrc_base / 4) << 16) | (vdata << 8) | vaddr;
-    [w0, w1]
-}
-
-/// Clean-room hand-assembled GFX10.3 compute shader:
-/// ```text
-///   v_lshlrev_b32 v2, 2, v0                 ; byte offset = lane * 4
-///   buffer_load_dword v1, v2, s[4:7] offen  ; v1 = srv[lane]
-///   v_add_nc_u32 v1, s0, v1                 ; v1 += c0
-///   v_add_nc_u32 v1, s1, v1                 ; v1 += c1
-///   v_add_nc_u32 v1, v0, v1                 ; v1 += lane
-///   buffer_store_dword v1, v2, s[8:11] offen; uav[lane] = v1
-///   s_endpgm
-/// ```
-fn assemble_smoke_compute_shader() -> Vec<u8> {
-    let mut words = Vec::new();
-    words.push(0x3404_0082); // v_lshlrev_b32 v2, 2, v0
-    words.extend(encode_mubuf(0x0C, 1, 2, 4, 0, true)); // buffer_load_dword v1, v2, s[4:7] offen
-    words.push(0x4A02_0200); // v_add_nc_u32 v1, s0, v1
-    words.push(0x4A02_0201); // v_add_nc_u32 v1, s1, v1
-    words.push(0x4A02_0300); // v_add_nc_u32 v1, v0, v1
-    words.extend(encode_mubuf(0x1C, 1, 2, 8, 0, true)); // buffer_store_dword v1, v2, s[8:11] offen
-    words.push(0xBF81_0000); // s_endpgm
-    words.into_iter().flat_map(u32::to_le_bytes).collect()
+    /// Render deterministic showcase UI PNGs (Library, Packer, Settings) into DIR.
+    #[arg(long = "dump-ui-png", value_name = "DIR")]
+    dump_ui_png: Option<PathBuf>,
 }
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
-    if !cli.smoke {
-        bail!("no mode selected; pass --smoke [--device N] [--validation]");
+    validate_cli(&cli)?;
+
+    if cli.smoke {
+        return smoke::run_smoke(cli.device, cli.validation);
     }
-    run_smoke(cli.device, cli.validation)
+
+    if let Some(dir) = cli.dump_ui_png {
+        return headless_png::dump_showcase_pngs(&dir);
+    }
+
+    run_gui()
 }
 
-fn run_smoke(device: Option<usize>, validation: bool) -> Result<()> {
-    let clock = default_clock();
-    let t0 = clock.now_nanos();
+fn validate_cli(cli: &Cli) -> Result<()> {
+    if cli.smoke && cli.dump_ui_png.is_some() {
+        bail!("--smoke and --dump-ui-png are mutually exclusive");
+    }
 
-    // 1. Pack synthetic directory containing clean-room GFX10.3 compute shader into .szvd.
-    let tmp = TempDir::new("smoke")?;
-    let input_dir = tmp.path().join("pkg");
-    let archive_path = tmp.path().join("smoke.szvd");
-    fs::create_dir_all(input_dir.join("shaders"))?;
+    if !cli.smoke && (cli.device.is_some() || cli.validation) {
+        bail!("--device and --validation require --smoke");
+    }
 
-    let expected_shader_bytes = assemble_smoke_compute_shader();
-    let expected_shader_hash = *blake3::hash(&expected_shader_bytes).as_bytes();
-    fs::write(
-        input_dir.join("shaders/compute_smoke.bin"),
-        &expected_shader_bytes,
-    )?;
-    fs::write(input_dir.join("manifest.txt"), b"nyxia-smoke-v1\n")?;
-
-    SzvdWriter::pack_dir(&input_dir, &archive_path, SzvdOptions::default())
-        .context("failed to pack smoke .szvd")?;
-
-    // 2. Mount via LayeredVfs (TitleVfs), verify container, read shader via read_at, check BLAKE3.
-    let reader = Arc::new(SzvdReader::open(&archive_path)?);
-    let vfs = LayeredVfs::new(vec![reader as Arc<dyn TitleVfs>])?;
-    let verify_report = vfs.verify()?;
-    ensure!(
-        verify_report.merkle_verified,
-        "Merkle verification did not run"
-    );
-
-    let handle = vfs.open("SHADERS/COMPUTE_SMOKE.BIN")?;
-    let mut shader_bytes = vec![0u8; handle.size() as usize];
-    let n = vfs.read_at(&handle, 0, &mut shader_bytes)?;
-    ensure!(n == expected_shader_bytes.len(), "short shader read");
-    ensure!(
-        *blake3::hash(&shader_bytes).as_bytes() == expected_shader_hash,
-        "loaded shader BLAKE3 mismatch"
-    );
-
-    // 3. Compile GFX10.3 machine code -> SPIR-V 1.6 via gfx10-spv.
-    let program = gfx10_spv::ir::build(&shader_bytes, false, 16)
-        .map_err(|e| anyhow!("gfx10_spv::ir::build failed: {e}"))?;
-    let tid_x = program
-        .inputs
-        .iter()
-        .find(|(reg, _)| *reg == Reg::V(0))
-        .map(|(_, val)| *val)
-        .ok_or_else(|| anyhow!("shader program does not read ThreadIdInGroup(0) v0"))?;
-    let io = Io {
-        inputs: vec![(tid_x, Input::ThreadIdInGroup(0))],
-        interps: Vec::new(),
-        exports: Vec::new(),
-        initialized_sgprs: None,
-    };
-    let root_block = RootBlock::layout(
-        &[
-            RootShape::Constants(2),
-            RootShape::Descriptor,
-            RootShape::Descriptor,
-        ],
-        false,
-    )?;
-    let bindings = [
-        (0, SgprBinding::Constant { field: 0, dword: 0 }),
-        (1, SgprBinding::Constant { field: 0, dword: 1 }),
-        (4, SgprBinding::Descriptor { field: 1, dword: 0 }),
-        (5, SgprBinding::Descriptor { field: 1, dword: 1 }),
-        (6, SgprBinding::Descriptor { field: 1, dword: 2 }),
-        (7, SgprBinding::Descriptor { field: 1, dword: 3 }),
-        (8, SgprBinding::Descriptor { field: 2, dword: 0 }),
-        (9, SgprBinding::Descriptor { field: 2, dword: 1 }),
-        (10, SgprBinding::Descriptor { field: 2, dword: 2 }),
-        (11, SgprBinding::Descriptor { field: 2, dword: 3 }),
-    ];
-    let spirv_module = emit_compute_root_with(
-        &program,
-        &io,
-        &root_block,
-        &bindings,
-        [LANES, 1, 1],
-        0,
-        EmitOptions::default(),
-    )?;
-
-    // 4. Execute on Box<dyn HostGpu> (gantry_host::vkhost::VkHost) with validation & readback.
-    let context = Context::new(validation, device, None)?;
-    let adapter_name = {
-        let host: Box<dyn HostGpu> = Box::new(VkHost::new(context)?);
-        let name = host.adapter_info().name.clone();
-
-        let root_params = [
-            RootParameter::Constants {
-                shader_register: 0,
-                register_space: 0,
-                dword_count: 2,
-            },
-            RootParameter::Srv {
-                shader_register: 0,
-                register_space: 0,
-            },
-            RootParameter::Uav {
-                shader_register: 0,
-                register_space: 0,
-            },
-        ];
-        let root_sig: RootSignatureId =
-            host.create_root_signature(&RootSignatureDesc::new(&root_params))?;
-        let pipeline = host.create_compute_pipeline(&ComputePipelineDesc::new(
-            root_sig,
-            ShaderDesc::new(
-                ShaderStage::Compute,
-                ShaderCode::Spirv(&spirv_module.words),
-                "main",
-            ),
-        ))?;
-
-        let upload = host.create_buffer(
-            &BufferDesc::new(
-                BYTES,
-                BufferUsage {
-                    copy_source: true,
-                    ..BufferUsage::NONE
-                },
-            )
-            .in_memory(MemoryClass::Upload),
-        )?;
-        let srv = host.create_buffer(
-            &BufferDesc::new(
-                BYTES,
-                BufferUsage {
-                    copy_dest: true,
-                    shader_read: true,
-                    ..BufferUsage::NONE
-                },
-            )
-            .in_memory(MemoryClass::Device),
-        )?;
-        let uav = host.create_buffer(
-            &BufferDesc::new(
-                BYTES,
-                BufferUsage {
-                    copy_source: true,
-                    unordered_access: true,
-                    ..BufferUsage::NONE
-                },
-            )
-            .in_memory(MemoryClass::Device),
-        )?;
-        let readback = host.create_buffer(
-            &BufferDesc::new(BYTES, BufferUsage::STAGING).in_memory(MemoryClass::Readback),
-        )?;
-
-        let input_words: Vec<u32> = (0..LANES).map(|i| (i * 11) + 3).collect();
-        let input_bytes: Vec<u8> = input_words.iter().flat_map(|w| w.to_le_bytes()).collect();
-        {
-            let mut mapped = host.map_buffer(upload, 0, BYTES)?;
-            mapped.write(0, &input_bytes)?;
-            host.unmap_buffer(mapped);
-        }
-
-        let cmd = host.create_command_list(CommandListKind::Compute)?;
-        host.begin_command_list(cmd)?;
-        host.barriers(
-            cmd,
-            &[
-                Barrier::buffer(srv, ResourceState::Common, ResourceState::CopyDest),
-                Barrier::buffer(uav, ResourceState::Common, ResourceState::UnorderedAccess),
-                Barrier::buffer(readback, ResourceState::Common, ResourceState::CopyDest),
-            ],
-        )?;
-        host.copy_buffer(
-            cmd,
-            &BufferCopy::new(BufferRange::new(upload, 0, BYTES), srv, 0),
-        )?;
-        host.barriers(
-            cmd,
-            &[Barrier::buffer(
-                srv,
-                ResourceState::CopyDest,
-                ResourceState::ShaderResource,
-            )],
-        )?;
-        host.bind_compute_pipeline(cmd, pipeline)?;
-        host.set_root_constants(cmd, RootConstants::new(0, &[CONST_ADD, CONST_BIAS]))?;
-        host.set_root_descriptor(
-            cmd,
-            RootDescriptor {
-                parameter: 1,
-                address: host.buffer_address(srv)?,
-                size: BYTES,
-            },
-        )?;
-        host.set_root_descriptor(
-            cmd,
-            RootDescriptor {
-                parameter: 2,
-                address: host.buffer_address(uav)?,
-                size: BYTES,
-            },
-        )?;
-        host.dispatch(cmd, DispatchArgs::new(1, 1, 1))?;
-        host.barriers(
-            cmd,
-            &[Barrier::buffer(
-                uav,
-                ResourceState::UnorderedAccess,
-                ResourceState::CopySource,
-            )],
-        )?;
-        host.copy_buffer(
-            cmd,
-            &BufferCopy::new(BufferRange::new(uav, 0, BYTES), readback, 0),
-        )?;
-        host.end_command_list(cmd)?;
-
-        let fence = host.create_fence(0)?;
-        host.submit(&SubmitDesc::new(&[cmd]).signalling(fence, 1))?;
-        host.wait_fence(fence, 1, Some(TIMEOUT_NS))?;
-
-        let mut got_bytes = vec![0u8; BYTES as usize];
-        {
-            let mut mapped = host.map_buffer(readback, 0, BYTES)?;
-            mapped.read(0, &mut got_bytes)?;
-            host.unmap_buffer(mapped);
-        }
-        let got_words: Vec<u32> = got_bytes
-            .chunks_exact(4)
-            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-            .collect();
-        let want_words: Vec<u32> = input_words
-            .iter()
-            .enumerate()
-            .map(|(lane, &val)| {
-                val.wrapping_add(CONST_ADD)
-                    .wrapping_add(CONST_BIAS)
-                    .wrapping_add(lane as u32)
-            })
-            .collect();
-        ensure!(
-            got_words == want_words,
-            "GPU readback mismatch: got {got_words:?}, expected {want_words:?}"
-        );
-
-        host.destroy_fence(fence);
-        host.destroy_command_list(cmd);
-        host.destroy_buffer(readback);
-        host.destroy_buffer(uav);
-        host.destroy_buffer(srv);
-        host.destroy_buffer(upload);
-        host.destroy_compute_pipeline(pipeline);
-        host.destroy_root_signature(root_sig);
-        drop(host);
-        name
-    };
-
-    let errors = validation_errors();
-    ensure!(
-        errors == 0,
-        "smoke failed with {errors} Vulkan validation error(s)"
-    );
-
-    let elapsed = Duration::from_nanos(clock.now_nanos().saturating_sub(t0));
-    println!(
-        "nyxia smoke PASS: device={adapter_name} | lanes={LANES} | spirv_words={} | validation_errors={errors} | elapsed_ms={:.2}",
-        spirv_module.words.len(),
-        elapsed.as_secs_f64() * 1000.0
-    );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_rejects_smoke_flags_without_smoke() {
+        let cli = Cli::parse_from(["nyxia-app", "--validation"]);
+        assert!(validate_cli(&cli).is_err());
+
+        let cli = Cli::parse_from(["nyxia-app", "--device", "0"]);
+        assert!(validate_cli(&cli).is_err());
+    }
+
+    #[test]
+    fn cli_rejects_mutually_exclusive_modes() {
+        let cli = Cli::parse_from(["nyxia-app", "--smoke", "--dump-ui-png", "out"]);
+        assert!(validate_cli(&cli).is_err());
+    }
+}
+
+fn run_gui() -> Result<()> {
+    let native_options = eframe::NativeOptions {
+        viewport: ViewportBuilder::default()
+            .with_title("Nyxia — Xbox Series X|S Emulator (Pre-Alpha)")
+            .with_inner_size(Vec2::new(1120.0, 700.0))
+            .with_min_inner_size(Vec2::new(920.0, 580.0)),
+        persist_window: false,
+        system_font_fallback: false,
+        ..Default::default()
+    };
+
+    eframe::run_native(
+        "Nyxia",
+        native_options,
+        Box::new(|cc| Ok(Box::new(ui::NyxiaApp::new_live(cc)))),
+    )
+    .map_err(|e| anyhow::anyhow!("eframe desktop UI failed: {e}"))
 }
