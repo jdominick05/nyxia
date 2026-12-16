@@ -1,20 +1,31 @@
 //! Core clean-room Win64 kernel HLE context (`KernelContext`) and `extern "win64"` ABI thunks.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::CStr;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use nyxia_os::{
-    ALLOCATION_GRANULARITY, EventResetMode, HostClock, HostEvent, HostMemory, MemoryProtection,
-    VirtualRegion, WaitResult,
+    ALLOCATION_GRANULARITY, AddressWaitTable, EventResetMode, HostClock, HostEvent, HostMemory,
+    HostMutex, HostSemaphore, HostThread, MemoryProtection, MultiWaitResult, ThreadConfig,
+    VirtualInput, VirtualRegion, WaitResult, Waitable, current_thread_id, default_thread,
+    wait_multiple,
 };
 use nyxia_vfs::{TitleVfs, VfsError, normalize_path};
 
 use crate::error::{HleError, HleResult};
 use crate::exports::ExportRegistry;
-use crate::handles::{FileHandleState, HandleTable, HleHandle, INVALID_HANDLE_VALUE};
+use crate::handles::{
+    FileHandleState, HandleTable, HleHandle, INVALID_HANDLE_VALUE, ThreadHandleState,
+    WaitableHandle,
+};
+use crate::heap::HeapManager;
+use crate::loader::{LoadOptions, LoadedImage};
+use crate::modules::ModuleManager;
+use crate::pe::ImportSymbol;
+use crate::tls::{TLS_OUT_OF_INDEXES, TlsManager};
 
 /// Win32 `ERROR_SUCCESS`.
 pub const ERROR_SUCCESS: u32 = 0;
@@ -34,6 +45,23 @@ pub const ERROR_NEGATIVE_SEEK: u32 = 131;
 pub const ERROR_ALREADY_EXISTS: u32 = 183;
 /// Win32 `ERROR_INVALID_ADDRESS`.
 pub const ERROR_INVALID_ADDRESS: u32 = 487;
+/// Win32 `ERROR_MOD_NOT_FOUND`.
+pub const ERROR_MOD_NOT_FOUND: u32 = 126;
+/// Win32 `ERROR_PROC_NOT_FOUND`.
+pub const ERROR_PROC_NOT_FOUND: u32 = 127;
+/// Win32 `ERROR_DEVICE_NOT_CONNECTED`.
+pub const ERROR_DEVICE_NOT_CONNECTED: u32 = 1167;
+/// Win32 `ERROR_TIMEOUT`.
+pub const ERROR_TIMEOUT: u32 = 1460;
+
+/// Win32 `STILL_ACTIVE` thread exit code (`259`).
+pub const STILL_ACTIVE: u32 = 259;
+/// Win32 `CREATE_SUSPENDED` thread creation flag (`0x4`).
+pub const CREATE_SUSPENDED: u32 = 0x0000_0004;
+/// Win32 `CONDITION_VARIABLE_LOCKMODE_SHARED` flag (`0x1`).
+pub const CONDITION_VARIABLE_LOCKMODE_SHARED: u32 = 0x0000_0001;
+/// Win32 `MAXIMUM_WAIT_OBJECTS` (`64`).
+pub const MAXIMUM_WAIT_OBJECTS: usize = 64;
 
 /// Win32 `GENERIC_READ` access flag.
 pub const GENERIC_READ: u32 = 0x8000_0000;
@@ -189,14 +217,237 @@ impl Drop for KernelGuard {
     }
 }
 
+/// Clean-room `XINPUT_GAMEPAD` ABI layout (`12` bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct XInputGamepad {
+    /// Digital button bitmask.
+    pub w_buttons: u16,
+    /// Left analog trigger (`0..=255`).
+    pub b_left_trigger: u8,
+    /// Right analog trigger (`0..=255`).
+    pub b_right_trigger: u8,
+    /// Left thumbstick X axis.
+    pub s_thumb_lx: i16,
+    /// Left thumbstick Y axis.
+    pub s_thumb_ly: i16,
+    /// Right thumbstick X axis.
+    pub s_thumb_rx: i16,
+    /// Right thumbstick Y axis.
+    pub s_thumb_ry: i16,
+}
+
+/// Clean-room `XINPUT_STATE` ABI layout (`16` bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct XInputState {
+    /// State change packet counter.
+    pub dw_packet_number: u32,
+    /// Current controller state.
+    pub gamepad: XInputGamepad,
+}
+
+/// Clean-room `XINPUT_VIBRATION` ABI layout (`4` bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct XInputVibration {
+    /// Low-frequency motor speed (`0..=65535`).
+    pub w_left_motor_speed: u16,
+    /// High-frequency motor speed (`0..=65535`).
+    pub w_right_motor_speed: u16,
+}
+
+/// Clean-room `XINPUT_CAPABILITIES` ABI layout (`20` bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct XInputCapabilities {
+    /// Device type (`0x01` for gamepad).
+    pub dev_type: u8,
+    /// Device subtype (`0x01` for standard gamepad).
+    pub sub_type: u8,
+    /// Capability flags.
+    pub flags: u16,
+    /// Supported gamepad fields.
+    pub gamepad: XInputGamepad,
+    /// Supported vibration fields.
+    pub vibration: XInputVibration,
+}
+
+#[derive(Debug, Default)]
+struct SrwInner {
+    readers: u32,
+    writer: bool,
+}
+
+#[derive(Debug, Default)]
+struct SrwLockState {
+    inner: Mutex<SrwInner>,
+    cv: Condvar,
+}
+
+impl SrwLockState {
+    fn acquire_exclusive(&self) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        while g.writer || g.readers > 0 {
+            g = self.cv.wait(g).unwrap_or_else(|e| e.into_inner());
+        }
+        g.writer = true;
+    }
+
+    fn try_acquire_exclusive(&self) -> bool {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if g.writer || g.readers > 0 {
+            false
+        } else {
+            g.writer = true;
+            true
+        }
+    }
+
+    fn release_exclusive(&self) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.writer = false;
+        self.cv.notify_all();
+    }
+
+    fn acquire_shared(&self) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        while g.writer {
+            g = self.cv.wait(g).unwrap_or_else(|e| e.into_inner());
+        }
+        g.readers = g.readers.saturating_add(1);
+    }
+
+    fn try_acquire_shared(&self) -> bool {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if g.writer {
+            false
+        } else {
+            g.readers = g.readers.saturating_add(1);
+            true
+        }
+    }
+
+    fn release_shared(&self) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.readers = g.readers.saturating_sub(1);
+        if g.readers == 0 {
+            self.cv.notify_all();
+        }
+    }
+}
+
+#[derive(Debug)]
+struct CondWaiter {
+    woken: Mutex<bool>,
+    cv: Condvar,
+}
+
+impl CondWaiter {
+    fn new() -> Self {
+        Self {
+            woken: Mutex::new(false),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn wake(&self) {
+        let mut g = self.woken.lock().unwrap_or_else(|e| e.into_inner());
+        *g = true;
+        self.cv.notify_one();
+    }
+
+    fn wait_timeout(&self, timeout: Option<Duration>) -> bool {
+        let deadline = timeout.and_then(|d| Instant::now().checked_add(d));
+        let mut g = self.woken.lock().unwrap_or_else(|e| e.into_inner());
+        while !*g {
+            if let Some(dl) = deadline {
+                let now = Instant::now();
+                if now >= dl {
+                    return false;
+                }
+                let (ng, res) = self
+                    .cv
+                    .wait_timeout(g, dl.saturating_duration_since(now))
+                    .unwrap_or_else(|e| e.into_inner());
+                g = ng;
+                if *g {
+                    return true;
+                }
+                if res.timed_out() {
+                    return false;
+                }
+            } else {
+                g = self.cv.wait(g).unwrap_or_else(|e| e.into_inner());
+            }
+        }
+        true
+    }
+}
+
+#[derive(Debug, Default)]
+struct CondVarState {
+    waiters: Mutex<VecDeque<Arc<CondWaiter>>>,
+}
+
+impl CondVarState {
+    fn register_waiter(&self) -> Arc<CondWaiter> {
+        let w = Arc::new(CondWaiter::new());
+        self.waiters
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push_back(Arc::clone(&w));
+        w
+    }
+
+    fn remove_waiter(&self, waiter: &Arc<CondWaiter>) {
+        self.waiters
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|entry| !Arc::ptr_eq(entry, waiter));
+    }
+
+    fn wake_one(&self) {
+        let w = self
+            .waiters
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop_front();
+        if let Some(waiter) = w {
+            waiter.wake();
+        }
+    }
+
+    fn wake_all(&self) {
+        let all: Vec<Arc<CondWaiter>> = self
+            .waiters
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain(..)
+            .collect();
+        for waiter in all {
+            waiter.wake();
+        }
+    }
+}
+
 /// Clean-room kernel HLE runtime context bridging [`TitleVfs`], [`HostMemory`],
-/// [`HostClock`], and `nyxia-os` sync primitives.
+/// [`HostClock`], [`HostThread`], [`VirtualInput`], and `nyxia-os` sync primitives.
 pub struct KernelContext {
     vfs: Arc<dyn TitleVfs>,
     memory: Arc<dyn HostMemory>,
     clock: Arc<dyn HostClock>,
+    threads: Arc<dyn HostThread>,
+    input: Arc<VirtualInput>,
     handles: HandleTable,
     allocations: Mutex<HashMap<usize, GuestAllocation>>,
+    modules: ModuleManager,
+    tls: TlsManager,
+    heap: HeapManager,
+    critical_sections: Mutex<HashMap<usize, Arc<HostMutex>>>,
+    srw_locks: Mutex<HashMap<usize, Arc<SrwLockState>>>,
+    cond_vars: Mutex<HashMap<usize, Arc<CondVarState>>>,
+    address_wait_table: AddressWaitTable,
 }
 
 impl std::fmt::Debug for KernelContext {
@@ -211,6 +462,8 @@ impl std::fmt::Debug for KernelContext {
                     .unwrap_or_else(|e| e.into_inner())
                     .len(),
             )
+            .field("loaded_modules", &self.modules.loaded_count())
+            .field("heap_allocations", &self.heap.total_allocations())
             .finish()
     }
 }
@@ -223,13 +476,76 @@ impl KernelContext {
         memory: Arc<dyn HostMemory>,
         clock: Arc<dyn HostClock>,
     ) -> Arc<Self> {
+        let threads: Arc<dyn HostThread> = Arc::from(default_thread());
+        let modules = ModuleManager::new(Self::default_exports(), LoadOptions::default());
         Arc::new(Self {
             vfs,
             memory,
             clock,
+            threads,
+            input: Arc::new(VirtualInput::new()),
             handles: HandleTable::new(),
             allocations: Mutex::new(HashMap::new()),
+            modules,
+            tls: TlsManager::default(),
+            heap: HeapManager::new(),
+            critical_sections: Mutex::new(HashMap::new()),
+            srw_locks: Mutex::new(HashMap::new()),
+            cond_vars: Mutex::new(HashMap::new()),
+            address_wait_table: AddressWaitTable::new(),
         })
+    }
+
+    /// Access the virtual gamepad/keyboard input backend.
+    #[must_use]
+    pub const fn input(&self) -> &Arc<VirtualInput> {
+        &self.input
+    }
+
+    /// Access the multi-module PE32+ loader and runtime module registry.
+    #[must_use]
+    pub const fn modules(&self) -> &ModuleManager {
+        &self.modules
+    }
+
+    /// Access the dynamic TLS slot manager.
+    #[must_use]
+    pub const fn tls(&self) -> &TlsManager {
+        &self.tls
+    }
+
+    /// Access the guest process heap manager.
+    #[must_use]
+    pub const fn heap(&self) -> &HeapManager {
+        &self.heap
+    }
+
+    /// Load a PE32+ executable or DLL (and its recursive guest DLL dependencies) from `vfs`,
+    /// running static TLS callbacks and `DllMain(DLL_PROCESS_ATTACH)` in topological order.
+    ///
+    /// # Safety
+    ///
+    /// Mapped guest `DllMain` and TLS callback code must be valid `extern "win64"` machine code.
+    pub unsafe fn load_module(
+        &self,
+        guest_path_or_name: &str,
+        options: Option<LoadOptions>,
+    ) -> HleResult<Arc<LoadedImage>> {
+        // SAFETY: caller guarantees mapped guest initialization code is valid Win64 code.
+        unsafe {
+            self.modules
+                .load_module(&*self.vfs, &self.memory, guest_path_or_name, options)
+        }
+    }
+
+    /// Detach and unload all modules in reverse topological order (`DLL_PROCESS_DETACH`).
+    ///
+    /// # Safety
+    ///
+    /// Mapped guest `DllMain` and TLS callback code must be valid `extern "win64"` machine code.
+    pub unsafe fn unload_modules(&self) {
+        // SAFETY: caller guarantees mapped guest teardown code is valid Win64 code.
+        unsafe { self.modules.detach_all() };
     }
 
     /// Bind `ctx` as the active thread-local context for `extern "win64"` HLE thunks
@@ -678,26 +994,575 @@ impl KernelContext {
     }
 
     /// Guest `WaitForSingleObject` returning `WAIT_OBJECT_0`, `WAIT_TIMEOUT`, or `WAIT_FAILED`.
+    ///
+    /// Supports Event, Thread, Semaphore, and Mutex handles.
     pub fn wait_for_single_object(&self, handle: u64, timeout_ms: u32) -> u32 {
-        let Ok(ev) = self.handles.get_event(HleHandle::from_raw(handle)) else {
+        let Ok(waitable) = self.handles.get_waitable(HleHandle::from_raw(handle)) else {
             set_last_error(ERROR_INVALID_HANDLE);
             return WAIT_FAILED;
         };
-        let res = if timeout_ms == INFINITE {
-            ev.wait()
+        let timeout = if timeout_ms == INFINITE {
+            None
         } else {
-            ev.wait_timeout(Duration::from_millis(u64::from(timeout_ms)))
+            Some(Duration::from_millis(u64::from(timeout_ms)))
+        };
+        let w = as_os_waitable(&waitable);
+        match wait_multiple(&[w], false, timeout) {
+            Ok(MultiWaitResult::Signaled(_)) => {
+                set_last_error(ERROR_SUCCESS);
+                WAIT_OBJECT_0
+            }
+            Ok(MultiWaitResult::TimedOut) => {
+                set_last_error(ERROR_SUCCESS);
+                WAIT_TIMEOUT
+            }
+            Err(_) => {
+                set_last_error(ERROR_INVALID_PARAMETER);
+                WAIT_FAILED
+            }
+        }
+    }
+
+    /// Guest `WaitForMultipleObjects` across Event, Thread, Semaphore, and Mutex handles.
+    pub fn wait_for_multiple_objects(
+        &self,
+        handles: &[u64],
+        wait_all: bool,
+        timeout_ms: u32,
+    ) -> u32 {
+        if handles.is_empty() || handles.len() > MAXIMUM_WAIT_OBJECTS {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return WAIT_FAILED;
+        }
+        let mut owned = Vec::with_capacity(handles.len());
+        for &raw in handles {
+            let Ok(w) = self.handles.get_waitable(HleHandle::from_raw(raw)) else {
+                set_last_error(ERROR_INVALID_HANDLE);
+                return WAIT_FAILED;
+            };
+            owned.push(w);
+        }
+        let waitables: Vec<Waitable<'_>> = owned.iter().map(as_os_waitable).collect();
+        let timeout = if timeout_ms == INFINITE {
+            None
+        } else {
+            Some(Duration::from_millis(u64::from(timeout_ms)))
+        };
+        match wait_multiple(&waitables, wait_all, timeout) {
+            Ok(MultiWaitResult::Signaled(idx)) => {
+                set_last_error(ERROR_SUCCESS);
+                WAIT_OBJECT_0.saturating_add(idx as u32)
+            }
+            Ok(MultiWaitResult::TimedOut) => {
+                set_last_error(ERROR_SUCCESS);
+                WAIT_TIMEOUT
+            }
+            Err(_) => {
+                set_last_error(ERROR_INVALID_PARAMETER);
+                WAIT_FAILED
+            }
+        }
+    }
+
+    /// Guest `CreateThread` over [`HostThread`], propagating this [`KernelContext`]
+    /// into the spawned guest thread automatically.
+    ///
+    /// Returns `(handle, thread_id)` on success.
+    ///
+    /// # Safety
+    ///
+    /// `start_address` must point to valid AMD64 machine code implementing
+    /// `extern "win64" fn(usize) -> u32`.
+    pub unsafe fn create_thread(
+        self: &Arc<Self>,
+        stack_size: usize,
+        start_address: usize,
+        parameter: usize,
+        creation_flags: u32,
+    ) -> HleResult<(u64, u32)> {
+        if start_address == 0 {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return Err(HleError::InvalidArgument(
+                "CreateThread start_address cannot be null".into(),
+            ));
+        }
+
+        let suspended = (creation_flags & CREATE_SUSPENDED) != 0;
+        let done_event = Arc::new(HostEvent::new(EventResetMode::Manual, false));
+        let start_gate = suspended.then(|| Arc::new(HostEvent::new(EventResetMode::Manual, false)));
+
+        let state = Arc::new(ThreadHandleState {
+            thread_id: AtomicU64::new(0),
+            exit_code: AtomicU32::new(STILL_ACTIVE),
+            finished: AtomicBool::new(false),
+            done_event,
+            start_gate: start_gate.clone(),
+            suspend_count: Mutex::new(u32::from(suspended)),
+            join_handle: Mutex::new(None),
+        });
+
+        let ctx_child = Arc::clone(self);
+        let state_child = Arc::clone(&state);
+
+        struct ThreadCleanup {
+            ctx: Arc<KernelContext>,
+            state: Arc<ThreadHandleState>,
+        }
+        impl Drop for ThreadCleanup {
+            fn drop(&mut self) {
+                // SAFETY: `notify_thread_tls` runs on thread exit with active KernelContext.
+                unsafe { self.ctx.modules.notify_thread_tls(false) };
+                self.state.finished.store(true, Ordering::Release);
+                self.state.done_event.set();
+            }
+        }
+
+        let cfg = ThreadConfig {
+            stack_size: (stack_size != 0).then_some(stack_size),
+            ..Default::default()
+        };
+
+        let host_handle = self
+            .threads
+            .spawn(
+                cfg,
+                Box::new(move || {
+                    let _kernel_guard = KernelContext::enter(&ctx_child);
+                    let _cleanup = ThreadCleanup {
+                        ctx: Arc::clone(&ctx_child),
+                        state: Arc::clone(&state_child),
+                    };
+                    if let Some(gate) = &start_gate {
+                        let _ = gate.wait();
+                    }
+                    // SAFETY: caller guarantees mapped TLS callbacks are valid Win64 code.
+                    unsafe { ctx_child.modules.notify_thread_tls(true) };
+                    // SAFETY: caller guarantees `start_address` is valid `extern "win64" fn(usize) -> u32`.
+                    let entry: unsafe extern "win64" fn(usize) -> u32 =
+                        unsafe { std::mem::transmute(start_address) };
+                    let code = unsafe { entry(parameter) };
+                    state_child.exit_code.store(code, Ordering::Release);
+                }),
+            )
+            .inspect_err(|_| set_last_error(ERROR_NOT_ENOUGH_MEMORY))?;
+
+        let tid = host_handle.id();
+        state.thread_id.store(tid, Ordering::Release);
+        *state.join_handle.lock().unwrap_or_else(|e| e.into_inner()) = Some(host_handle);
+
+        let h = self.handles.insert_thread(state);
+        set_last_error(ERROR_SUCCESS);
+        Ok((h.raw(), tid as u32))
+    }
+
+    /// Guest `ResumeThread`, returning previous suspend count or `u32::MAX` on invalid handle.
+    pub fn resume_thread(&self, handle: u64) -> u32 {
+        let Ok(th) = self.handles.get_thread(HleHandle::from_raw(handle)) else {
+            set_last_error(ERROR_INVALID_HANDLE);
+            return u32::MAX;
+        };
+        let prev = {
+            let mut count = th.suspend_count.lock().unwrap_or_else(|e| e.into_inner());
+            let prev = *count;
+            if *count > 0 {
+                *count -= 1;
+                if *count == 0
+                    && let Some(gate) = &th.start_gate
+                {
+                    gate.set();
+                }
+            }
+            prev
         };
         set_last_error(ERROR_SUCCESS);
-        match res {
-            WaitResult::Signaled => WAIT_OBJECT_0,
-            WaitResult::TimedOut => WAIT_TIMEOUT,
+        prev
+    }
+
+    /// Guest `GetExitCodeThread`, returning `STILL_ACTIVE` while running.
+    pub fn get_exit_code_thread(&self, handle: u64) -> HleResult<u32> {
+        let th = self
+            .handles
+            .get_thread(HleHandle::from_raw(handle))
+            .inspect_err(|_| {
+                set_last_error(ERROR_INVALID_HANDLE);
+            })?;
+        let code = th.exit_code().unwrap_or(STILL_ACTIVE);
+        set_last_error(ERROR_SUCCESS);
+        Ok(code)
+    }
+
+    /// Guest `CreateSemaphoreA` / `CreateSemaphoreW`.
+    pub fn create_semaphore(&self, initial_count: i32, max_count: i32) -> u64 {
+        if initial_count < 0 || max_count <= 0 || initial_count > max_count {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
         }
+        let Ok(sem) = HostSemaphore::new(initial_count as u32, max_count as u32) else {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        };
+        let h = self.handles.insert_semaphore(Arc::new(sem));
+        set_last_error(ERROR_SUCCESS);
+        h.raw()
+    }
+
+    /// Guest `ReleaseSemaphore`.
+    pub fn release_semaphore(&self, handle: u64, release_count: i32) -> HleResult<u32> {
+        if release_count <= 0 {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return Err(HleError::InvalidArgument(
+                "ReleaseSemaphore count must be positive".into(),
+            ));
+        }
+        let sem = self
+            .handles
+            .get_semaphore(HleHandle::from_raw(handle))
+            .inspect_err(|_| set_last_error(ERROR_INVALID_HANDLE))?;
+        let prev = sem
+            .release(release_count as u32)
+            .inspect_err(|_| set_last_error(ERROR_INVALID_PARAMETER))?;
+        set_last_error(ERROR_SUCCESS);
+        Ok(prev)
+    }
+
+    /// Guest `CreateMutexA` / `CreateMutexW`.
+    pub fn create_mutex(&self, initial_owner: bool) -> u64 {
+        let mtx = Arc::new(HostMutex::new(initial_owner));
+        let h = self.handles.insert_mutex(mtx);
+        set_last_error(ERROR_SUCCESS);
+        h.raw()
+    }
+
+    /// Guest `ReleaseMutex`.
+    pub fn release_mutex(&self, handle: u64) -> HleResult<()> {
+        let mtx = self
+            .handles
+            .get_mutex(HleHandle::from_raw(handle))
+            .inspect_err(|_| set_last_error(ERROR_INVALID_HANDLE))?;
+        mtx.release()
+            .inspect_err(|_| set_last_error(ERROR_ACCESS_DENIED))?;
+        set_last_error(ERROR_SUCCESS);
+        Ok(())
+    }
+
+    fn get_or_insert_cs(&self, addr: usize) -> Arc<HostMutex> {
+        let mut guard = self
+            .critical_sections
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        Arc::clone(
+            guard
+                .entry(addr)
+                .or_insert_with(|| Arc::new(HostMutex::new(false))),
+        )
+    }
+
+    /// Guest `InitializeCriticalSection` / `InitializeCriticalSectionAndSpinCount`.
+    pub fn initialize_critical_section(&self, addr: usize) {
+        if addr != 0 {
+            let mut guard = self
+                .critical_sections
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.insert(addr, Arc::new(HostMutex::new(false)));
+        }
+    }
+
+    /// Guest `EnterCriticalSection`.
+    pub fn enter_critical_section(&self, addr: usize) {
+        if addr != 0 {
+            let mtx = self.get_or_insert_cs(addr);
+            let _ = mtx.wait();
+        }
+    }
+
+    /// Guest `TryEnterCriticalSection`.
+    #[must_use]
+    pub fn try_enter_critical_section(&self, addr: usize) -> bool {
+        addr != 0 && self.get_or_insert_cs(addr).try_acquire()
+    }
+
+    /// Guest `LeaveCriticalSection`.
+    pub fn leave_critical_section(&self, addr: usize) {
+        if addr != 0 {
+            let mtx = self.get_or_insert_cs(addr);
+            let _ = mtx.release();
+        }
+    }
+
+    /// Guest `DeleteCriticalSection`.
+    pub fn delete_critical_section(&self, addr: usize) {
+        if addr != 0 {
+            let mut guard = self
+                .critical_sections
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.remove(&addr);
+        }
+    }
+
+    fn get_or_insert_srw(&self, addr: usize) -> Arc<SrwLockState> {
+        let mut guard = self.srw_locks.lock().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(
+            guard
+                .entry(addr)
+                .or_insert_with(|| Arc::new(SrwLockState::default())),
+        )
+    }
+
+    /// Guest `InitializeSRWLock`.
+    pub fn initialize_srw_lock(&self, addr: usize) {
+        if addr != 0 {
+            let mut guard = self.srw_locks.lock().unwrap_or_else(|e| e.into_inner());
+            guard.insert(addr, Arc::new(SrwLockState::default()));
+        }
+    }
+
+    /// Guest `AcquireSRWLockExclusive`.
+    pub fn acquire_srw_exclusive(&self, addr: usize) {
+        if addr != 0 {
+            self.get_or_insert_srw(addr).acquire_exclusive();
+        }
+    }
+
+    /// Guest `TryAcquireSRWLockExclusive`.
+    #[must_use]
+    pub fn try_acquire_srw_exclusive(&self, addr: usize) -> bool {
+        addr != 0 && self.get_or_insert_srw(addr).try_acquire_exclusive()
+    }
+
+    /// Guest `ReleaseSRWLockExclusive`.
+    pub fn release_srw_exclusive(&self, addr: usize) {
+        if addr != 0 {
+            self.get_or_insert_srw(addr).release_exclusive();
+        }
+    }
+
+    /// Guest `AcquireSRWLockShared`.
+    pub fn acquire_srw_shared(&self, addr: usize) {
+        if addr != 0 {
+            self.get_or_insert_srw(addr).acquire_shared();
+        }
+    }
+
+    /// Guest `TryAcquireSRWLockShared`.
+    #[must_use]
+    pub fn try_acquire_srw_shared(&self, addr: usize) -> bool {
+        addr != 0 && self.get_or_insert_srw(addr).try_acquire_shared()
+    }
+
+    /// Guest `ReleaseSRWLockShared`.
+    pub fn release_srw_shared(&self, addr: usize) {
+        if addr != 0 {
+            self.get_or_insert_srw(addr).release_shared();
+        }
+    }
+
+    fn get_or_insert_cv(&self, addr: usize) -> Arc<CondVarState> {
+        let mut guard = self.cond_vars.lock().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(
+            guard
+                .entry(addr)
+                .or_insert_with(|| Arc::new(CondVarState::default())),
+        )
+    }
+
+    /// Guest `InitializeConditionVariable`.
+    pub fn initialize_condition_variable(&self, addr: usize) {
+        if addr != 0 {
+            let mut guard = self.cond_vars.lock().unwrap_or_else(|e| e.into_inner());
+            guard.insert(addr, Arc::new(CondVarState::default()));
+        }
+    }
+
+    /// Guest `WakeConditionVariable`.
+    pub fn wake_condition_variable(&self, addr: usize) {
+        if addr != 0 {
+            self.get_or_insert_cv(addr).wake_one();
+        }
+    }
+
+    /// Guest `WakeAllConditionVariable`.
+    pub fn wake_all_condition_variable(&self, addr: usize) {
+        if addr != 0 {
+            self.get_or_insert_cv(addr).wake_all();
+        }
+    }
+
+    /// Guest `SleepConditionVariableCS`.
+    pub fn sleep_condition_variable_cs(
+        &self,
+        cv_addr: usize,
+        cs_addr: usize,
+        timeout_ms: u32,
+    ) -> bool {
+        if cv_addr == 0 || cs_addr == 0 {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return false;
+        }
+        let cv = self.get_or_insert_cv(cv_addr);
+        let cs = self.get_or_insert_cs(cs_addr);
+        let waiter = cv.register_waiter();
+        let _ = cs.release();
+        let timeout =
+            (timeout_ms != INFINITE).then(|| Duration::from_millis(u64::from(timeout_ms)));
+        let woken = waiter.wait_timeout(timeout);
+        if !woken {
+            cv.remove_waiter(&waiter);
+        }
+        let _ = cs.wait();
+        if woken {
+            set_last_error(ERROR_SUCCESS);
+        } else {
+            set_last_error(ERROR_TIMEOUT);
+        }
+        woken
+    }
+
+    /// Guest `SleepConditionVariableSRW`.
+    pub fn sleep_condition_variable_srw(
+        &self,
+        cv_addr: usize,
+        srw_addr: usize,
+        timeout_ms: u32,
+        flags: u32,
+    ) -> bool {
+        if cv_addr == 0 || srw_addr == 0 {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return false;
+        }
+        let cv = self.get_or_insert_cv(cv_addr);
+        let srw = self.get_or_insert_srw(srw_addr);
+        let shared = (flags & CONDITION_VARIABLE_LOCKMODE_SHARED) != 0;
+        let waiter = cv.register_waiter();
+        if shared {
+            srw.release_shared();
+        } else {
+            srw.release_exclusive();
+        }
+        let timeout =
+            (timeout_ms != INFINITE).then(|| Duration::from_millis(u64::from(timeout_ms)));
+        let woken = waiter.wait_timeout(timeout);
+        if !woken {
+            cv.remove_waiter(&waiter);
+        }
+        if shared {
+            srw.acquire_shared();
+        } else {
+            srw.acquire_exclusive();
+        }
+        if woken {
+            set_last_error(ERROR_SUCCESS);
+        } else {
+            set_last_error(ERROR_TIMEOUT);
+        }
+        woken
+    }
+
+    /// Guest `WaitOnAddress`.
+    ///
+    /// # Safety
+    /// `address` and `compare_address` must be readable for `address_size` bytes.
+    pub unsafe fn wait_on_address(
+        &self,
+        address: *const u8,
+        compare_address: *const u8,
+        address_size: usize,
+        timeout_ms: u32,
+    ) -> bool {
+        if address.is_null() || compare_address.is_null() || !matches!(address_size, 1 | 2 | 4 | 8)
+        {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return false;
+        }
+        // SAFETY: caller guarantees `compare_address` is readable for `address_size` bytes.
+        let cmp = unsafe { std::slice::from_raw_parts(compare_address, address_size) };
+        let timeout =
+            (timeout_ms != INFINITE).then(|| Duration::from_millis(u64::from(timeout_ms)));
+        // SAFETY: caller guarantees `address` is readable for `address_size` bytes.
+        match unsafe {
+            self.address_wait_table
+                .wait_on_address(address, cmp, timeout)
+        } {
+            Ok(WaitResult::Signaled) => {
+                set_last_error(ERROR_SUCCESS);
+                true
+            }
+            Ok(WaitResult::TimedOut) => {
+                set_last_error(ERROR_TIMEOUT);
+                false
+            }
+            Err(_) => {
+                set_last_error(ERROR_INVALID_PARAMETER);
+                false
+            }
+        }
+    }
+
+    /// Guest `WakeByAddressSingle`.
+    pub fn wake_by_address_single(&self, address: usize) {
+        self.address_wait_table.wake_single(address);
+    }
+
+    /// Guest `WakeByAddressAll`.
+    pub fn wake_by_address_all(&self, address: usize) {
+        self.address_wait_table.wake_all(address);
+    }
+
+    /// Guest `XInputGetState`.
+    pub fn xinput_get_state(&self, user_index: u32) -> Result<XInputState, u32> {
+        let Ok(slot) = u8::try_from(user_index) else {
+            return Err(ERROR_DEVICE_NOT_CONNECTED);
+        };
+        let Ok(pad) = self.input.gamepad_state(slot) else {
+            return Err(ERROR_DEVICE_NOT_CONNECTED);
+        };
+        if !pad.connected {
+            return Err(ERROR_DEVICE_NOT_CONNECTED);
+        }
+        Ok(XInputState {
+            dw_packet_number: pad.packet_number,
+            gamepad: XInputGamepad {
+                w_buttons: (pad.buttons & 0xFFFF) as u16,
+                b_left_trigger: pad.left_trigger,
+                b_right_trigger: pad.right_trigger,
+                s_thumb_lx: pad.thumb_lx,
+                s_thumb_ly: pad.thumb_ly,
+                s_thumb_rx: pad.thumb_rx,
+                s_thumb_ry: pad.thumb_ry,
+            },
+        })
+    }
+
+    /// Guest `XInputGetCapabilities`.
+    pub fn xinput_get_capabilities(&self, user_index: u32) -> Result<XInputCapabilities, u32> {
+        let state = self.xinput_get_state(user_index)?;
+        Ok(XInputCapabilities {
+            dev_type: 0x01,
+            sub_type: 0x01,
+            flags: 0,
+            gamepad: state.gamepad,
+            vibration: XInputVibration {
+                w_left_motor_speed: 0xFFFF,
+                w_right_motor_speed: 0xFFFF,
+            },
+        })
+    }
+}
+
+fn as_os_waitable(handle: &WaitableHandle) -> Waitable<'_> {
+    match handle {
+        WaitableHandle::Event(ev) => Waitable::Event(ev),
+        WaitableHandle::Semaphore(sem) => Waitable::Semaphore(sem),
+        WaitableHandle::Mutex(mtx) => Waitable::Mutex(mtx),
+        WaitableHandle::Thread(th) => Waitable::Event(&th.done_event),
     }
 }
 
 impl Drop for KernelContext {
     fn drop(&mut self) {
+        // SAFETY: `KernelContext` owns all loaded module images; detach remaining DLLs on teardown.
+        unsafe { self.modules.detach_all() };
         let allocs = {
             let mut guard = self.allocations.lock().unwrap_or_else(|e| e.into_inner());
             std::mem::take(&mut *guard)
@@ -809,6 +1674,264 @@ pub fn register_kernel_exports(registry: &mut ExportRegistry) {
         m,
         "SetLastError",
         abi::win64_set_last_error as *const () as usize,
+    );
+
+    // Dynamic loader & TLS
+    registry.register_fn(
+        m,
+        "LoadLibraryA",
+        abi::win64_load_library_a as *const () as usize,
+    );
+    registry.register_fn(
+        m,
+        "LoadLibraryW",
+        abi::win64_load_library_w as *const () as usize,
+    );
+    registry.register_fn(
+        m,
+        "GetModuleHandleA",
+        abi::win64_get_module_handle_a as *const () as usize,
+    );
+    registry.register_fn(
+        m,
+        "GetModuleHandleW",
+        abi::win64_get_module_handle_w as *const () as usize,
+    );
+    registry.register_fn(
+        m,
+        "GetProcAddress",
+        abi::win64_get_proc_address as *const () as usize,
+    );
+    registry.register_fn(
+        m,
+        "FreeLibrary",
+        abi::win64_free_library as *const () as usize,
+    );
+    registry.register_fn(m, "TlsAlloc", abi::win64_tls_alloc as *const () as usize);
+    registry.register_fn(m, "TlsFree", abi::win64_tls_free as *const () as usize);
+    registry.register_fn(
+        m,
+        "TlsGetValue",
+        abi::win64_tls_get_value as *const () as usize,
+    );
+    registry.register_fn(
+        m,
+        "TlsSetValue",
+        abi::win64_tls_set_value as *const () as usize,
+    );
+
+    // Threading & multi-wait
+    registry.register_fn(
+        m,
+        "CreateThread",
+        abi::win64_create_thread as *const () as usize,
+    );
+    registry.register_fn(
+        m,
+        "ResumeThread",
+        abi::win64_resume_thread as *const () as usize,
+    );
+    registry.register_fn(
+        m,
+        "GetCurrentThreadId",
+        abi::win64_get_current_thread_id as *const () as usize,
+    );
+    registry.register_fn(
+        m,
+        "GetCurrentProcessId",
+        abi::win64_get_current_process_id as *const () as usize,
+    );
+    registry.register_fn(
+        m,
+        "SwitchToThread",
+        abi::win64_switch_to_thread as *const () as usize,
+    );
+    registry.register_fn(
+        m,
+        "GetExitCodeThread",
+        abi::win64_get_exit_code_thread as *const () as usize,
+    );
+    registry.register_fn(
+        m,
+        "WaitForMultipleObjects",
+        abi::win64_wait_for_multiple_objects as *const () as usize,
+    );
+
+    // Synchronization
+    registry.register_fn(
+        m,
+        "InitializeCriticalSection",
+        abi::win64_initialize_critical_section as *const () as usize,
+    );
+    registry.register_fn(
+        m,
+        "InitializeCriticalSectionAndSpinCount",
+        abi::win64_initialize_critical_section_and_spin_count as *const () as usize,
+    );
+    registry.register_fn(
+        m,
+        "EnterCriticalSection",
+        abi::win64_enter_critical_section as *const () as usize,
+    );
+    registry.register_fn(
+        m,
+        "TryEnterCriticalSection",
+        abi::win64_try_enter_critical_section as *const () as usize,
+    );
+    registry.register_fn(
+        m,
+        "LeaveCriticalSection",
+        abi::win64_leave_critical_section as *const () as usize,
+    );
+    registry.register_fn(
+        m,
+        "DeleteCriticalSection",
+        abi::win64_delete_critical_section as *const () as usize,
+    );
+    registry.register_fn(
+        m,
+        "InitializeSRWLock",
+        abi::win64_initialize_srw_lock as *const () as usize,
+    );
+    registry.register_fn(
+        m,
+        "AcquireSRWLockExclusive",
+        abi::win64_acquire_srw_lock_exclusive as *const () as usize,
+    );
+    registry.register_fn(
+        m,
+        "ReleaseSRWLockExclusive",
+        abi::win64_release_srw_lock_exclusive as *const () as usize,
+    );
+    registry.register_fn(
+        m,
+        "AcquireSRWLockShared",
+        abi::win64_acquire_srw_lock_shared as *const () as usize,
+    );
+    registry.register_fn(
+        m,
+        "ReleaseSRWLockShared",
+        abi::win64_release_srw_lock_shared as *const () as usize,
+    );
+    registry.register_fn(
+        m,
+        "TryAcquireSRWLockExclusive",
+        abi::win64_try_acquire_srw_lock_exclusive as *const () as usize,
+    );
+    registry.register_fn(
+        m,
+        "TryAcquireSRWLockShared",
+        abi::win64_try_acquire_srw_lock_shared as *const () as usize,
+    );
+    registry.register_fn(
+        m,
+        "InitializeConditionVariable",
+        abi::win64_initialize_condition_variable as *const () as usize,
+    );
+    registry.register_fn(
+        m,
+        "SleepConditionVariableCS",
+        abi::win64_sleep_condition_variable_cs as *const () as usize,
+    );
+    registry.register_fn(
+        m,
+        "SleepConditionVariableSRW",
+        abi::win64_sleep_condition_variable_srw as *const () as usize,
+    );
+    registry.register_fn(
+        m,
+        "WakeConditionVariable",
+        abi::win64_wake_condition_variable as *const () as usize,
+    );
+    registry.register_fn(
+        m,
+        "WakeAllConditionVariable",
+        abi::win64_wake_all_condition_variable as *const () as usize,
+    );
+    registry.register_fn(
+        m,
+        "CreateSemaphoreA",
+        abi::win64_create_semaphore_a as *const () as usize,
+    );
+    registry.register_fn(
+        m,
+        "CreateSemaphoreW",
+        abi::win64_create_semaphore_w as *const () as usize,
+    );
+    registry.register_fn(
+        m,
+        "ReleaseSemaphore",
+        abi::win64_release_semaphore as *const () as usize,
+    );
+    registry.register_fn(
+        m,
+        "CreateMutexA",
+        abi::win64_create_mutex_a as *const () as usize,
+    );
+    registry.register_fn(
+        m,
+        "CreateMutexW",
+        abi::win64_create_mutex_w as *const () as usize,
+    );
+    registry.register_fn(
+        m,
+        "ReleaseMutex",
+        abi::win64_release_mutex as *const () as usize,
+    );
+    registry.register_fn(
+        m,
+        "WaitOnAddress",
+        abi::win64_wait_on_address as *const () as usize,
+    );
+    registry.register_fn(
+        m,
+        "WakeByAddressSingle",
+        abi::win64_wake_by_address_single as *const () as usize,
+    );
+    registry.register_fn(
+        m,
+        "WakeByAddressAll",
+        abi::win64_wake_by_address_all as *const () as usize,
+    );
+
+    // Heap
+    registry.register_fn(
+        m,
+        "GetProcessHeap",
+        abi::win64_get_process_heap as *const () as usize,
+    );
+    registry.register_fn(
+        m,
+        "HeapCreate",
+        abi::win64_heap_create as *const () as usize,
+    );
+    registry.register_fn(
+        m,
+        "HeapDestroy",
+        abi::win64_heap_destroy as *const () as usize,
+    );
+    registry.register_fn(m, "HeapAlloc", abi::win64_heap_alloc as *const () as usize);
+    registry.register_fn(
+        m,
+        "HeapReAlloc",
+        abi::win64_heap_realloc as *const () as usize,
+    );
+    registry.register_fn(m, "HeapFree", abi::win64_heap_free as *const () as usize);
+    registry.register_fn(m, "HeapSize", abi::win64_heap_size as *const () as usize);
+
+    // Input (XInput)
+    let xi = "xinput1_4";
+    registry.register_alias("xinput1_3", xi);
+    registry.register_alias("xinput9_1_0", xi);
+    registry.register_fn(
+        xi,
+        "XInputGetState",
+        abi::win64_xinput_get_state as *const () as usize,
+    );
+    registry.register_fn(
+        xi,
+        "XInputGetCapabilities",
+        abi::win64_xinput_get_capabilities as *const () as usize,
     );
 }
 
@@ -1134,5 +2257,765 @@ pub mod abi {
     /// Win64 ABI thunk for `SetLastError`.
     pub extern "win64" fn win64_set_last_error(dw_err_code: u32) {
         set_last_error(dw_err_code);
+    }
+
+    /// Win64 ABI thunk for `LoadLibraryA`.
+    ///
+    /// # Safety
+    /// `lp_lib_file_name` must be null or a valid NUL-terminated ASCII C string.
+    pub unsafe extern "win64" fn win64_load_library_a(lp_lib_file_name: *const u8) -> usize {
+        let Some(ctx) = active_ctx() else {
+            return 0;
+        };
+        if lp_lib_file_name.is_null() {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        // SAFETY: `lp_lib_file_name` is non-null and NUL-terminated per Win64 contract.
+        let Ok(name) = (unsafe { CStr::from_ptr(lp_lib_file_name.cast()) }).to_str() else {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        };
+        // SAFETY: caller guarantees loaded guest DLL callbacks/DllMain are valid Win64 code.
+        match unsafe {
+            ctx.modules
+                .load_library_handle(&*ctx.vfs, &ctx.memory, name, None)
+        } {
+            Ok(base) => {
+                set_last_error(ERROR_SUCCESS);
+                base
+            }
+            Err(_) => {
+                set_last_error(ERROR_MOD_NOT_FOUND);
+                0
+            }
+        }
+    }
+
+    /// Win64 ABI thunk for `LoadLibraryW`.
+    ///
+    /// # Safety
+    /// `lp_lib_file_name` must be null or a valid NUL-terminated UTF-16 string.
+    pub unsafe extern "win64" fn win64_load_library_w(lp_lib_file_name: *const u16) -> usize {
+        let Some(ctx) = active_ctx() else {
+            return 0;
+        };
+        // SAFETY: `lp_lib_file_name` is null-checked inside `read_utf16_z`.
+        let Some(name) = (unsafe { read_utf16_z(lp_lib_file_name) }) else {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        };
+        // SAFETY: caller guarantees loaded guest DLL callbacks/DllMain are valid Win64 code.
+        match unsafe {
+            ctx.modules
+                .load_library_handle(&*ctx.vfs, &ctx.memory, &name, None)
+        } {
+            Ok(base) => {
+                set_last_error(ERROR_SUCCESS);
+                base
+            }
+            Err(_) => {
+                set_last_error(ERROR_MOD_NOT_FOUND);
+                0
+            }
+        }
+    }
+
+    /// Win64 ABI thunk for `GetModuleHandleA`.
+    ///
+    /// # Safety
+    /// `lp_module_name` must be null or a valid NUL-terminated ASCII C string.
+    pub unsafe extern "win64" fn win64_get_module_handle_a(lp_module_name: *const u8) -> usize {
+        let Some(ctx) = active_ctx() else {
+            return 0;
+        };
+        let name = if lp_module_name.is_null() {
+            None
+        } else {
+            // SAFETY: `lp_module_name` is non-null and NUL-terminated per Win64 contract.
+            let Ok(s) = (unsafe { CStr::from_ptr(lp_module_name.cast()) }).to_str() else {
+                set_last_error(ERROR_INVALID_PARAMETER);
+                return 0;
+            };
+            Some(s)
+        };
+        match ctx.modules.get_module_handle(name) {
+            Some(base) => {
+                set_last_error(ERROR_SUCCESS);
+                base
+            }
+            None => {
+                set_last_error(ERROR_MOD_NOT_FOUND);
+                0
+            }
+        }
+    }
+
+    /// Win64 ABI thunk for `GetModuleHandleW`.
+    ///
+    /// # Safety
+    /// `lp_module_name` must be null or a valid NUL-terminated UTF-16 string.
+    pub unsafe extern "win64" fn win64_get_module_handle_w(lp_module_name: *const u16) -> usize {
+        let Some(ctx) = active_ctx() else {
+            return 0;
+        };
+        let owned = if lp_module_name.is_null() {
+            None
+        } else {
+            // SAFETY: `lp_module_name` is null-checked inside `read_utf16_z`.
+            let Some(s) = (unsafe { read_utf16_z(lp_module_name) }) else {
+                set_last_error(ERROR_INVALID_PARAMETER);
+                return 0;
+            };
+            Some(s)
+        };
+        match ctx.modules.get_module_handle(owned.as_deref()) {
+            Some(base) => {
+                set_last_error(ERROR_SUCCESS);
+                base
+            }
+            None => {
+                set_last_error(ERROR_MOD_NOT_FOUND);
+                0
+            }
+        }
+    }
+
+    /// Win64 ABI thunk for `GetProcAddress`.
+    ///
+    /// # Safety
+    /// If `(lp_proc_name as usize) > 0xFFFF`, it must point to a valid NUL-terminated ASCII C string.
+    pub unsafe extern "win64" fn win64_get_proc_address(
+        h_module: usize,
+        lp_proc_name: *const u8,
+    ) -> usize {
+        let Some(ctx) = active_ctx() else {
+            return 0;
+        };
+        let raw = lp_proc_name as usize;
+        if raw == 0 || h_module == 0 {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        let symbol = if raw <= 0xFFFF {
+            ImportSymbol::Ordinal(raw as u16)
+        } else {
+            // SAFETY: `raw > 0xFFFF` indicates a C string pointer per Win64 `GetProcAddress` contract.
+            let Ok(name) = (unsafe { CStr::from_ptr(lp_proc_name.cast()) }).to_str() else {
+                set_last_error(ERROR_INVALID_PARAMETER);
+                return 0;
+            };
+            ImportSymbol::Name {
+                hint: 0,
+                name: name.to_string(),
+            }
+        };
+        match ctx.modules.get_proc_address(h_module, &symbol) {
+            Some(addr) => {
+                set_last_error(ERROR_SUCCESS);
+                addr
+            }
+            None => {
+                set_last_error(ERROR_PROC_NOT_FOUND);
+                0
+            }
+        }
+    }
+
+    /// Win64 ABI thunk for `FreeLibrary`.
+    ///
+    /// # Safety
+    /// If the library is unloaded, its `DllMain`/`TLS` detach callbacks must be valid Win64 code.
+    pub unsafe extern "win64" fn win64_free_library(h_lib_module: usize) -> i32 {
+        let Some(ctx) = active_ctx() else {
+            return 0;
+        };
+        // SAFETY: caller guarantees mapped teardown callbacks are valid Win64 code.
+        match unsafe { ctx.modules.free_library(h_lib_module) } {
+            Ok(true) => {
+                set_last_error(ERROR_SUCCESS);
+                1
+            }
+            _ => {
+                set_last_error(ERROR_MOD_NOT_FOUND);
+                0
+            }
+        }
+    }
+
+    /// Win64 ABI thunk for `TlsAlloc`.
+    pub extern "win64" fn win64_tls_alloc() -> u32 {
+        let Some(ctx) = active_ctx() else {
+            return TLS_OUT_OF_INDEXES;
+        };
+        let idx = ctx.tls.alloc();
+        if idx == TLS_OUT_OF_INDEXES {
+            set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        } else {
+            set_last_error(ERROR_SUCCESS);
+        }
+        idx
+    }
+
+    /// Win64 ABI thunk for `TlsFree`.
+    pub extern "win64" fn win64_tls_free(dw_tls_index: u32) -> i32 {
+        let Some(ctx) = active_ctx() else {
+            return 0;
+        };
+        if ctx.tls.free(dw_tls_index) {
+            set_last_error(ERROR_SUCCESS);
+            1
+        } else {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            0
+        }
+    }
+
+    /// Win64 ABI thunk for `TlsGetValue`.
+    pub extern "win64" fn win64_tls_get_value(dw_tls_index: u32) -> usize {
+        let Some(ctx) = active_ctx() else {
+            return 0;
+        };
+        match ctx.tls.get_value(dw_tls_index) {
+            Ok(v) => {
+                set_last_error(ERROR_SUCCESS);
+                v
+            }
+            Err(()) => {
+                set_last_error(ERROR_INVALID_PARAMETER);
+                0
+            }
+        }
+    }
+
+    /// Win64 ABI thunk for `TlsSetValue`.
+    pub extern "win64" fn win64_tls_set_value(dw_tls_index: u32, lp_tls_value: usize) -> i32 {
+        let Some(ctx) = active_ctx() else {
+            return 0;
+        };
+        if ctx.tls.set_value(dw_tls_index, lp_tls_value) {
+            set_last_error(ERROR_SUCCESS);
+            1
+        } else {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            0
+        }
+    }
+
+    /// Win64 ABI thunk for `CreateThread`.
+    ///
+    /// # Safety
+    /// `lp_start_address` must point to valid `extern "win64" fn(usize) -> u32` code,
+    /// and `lp_thread_id` (when non-null) must point to writable `u32` storage.
+    pub unsafe extern "win64" fn win64_create_thread(
+        _lp_thread_attributes: usize,
+        dw_stack_size: usize,
+        lp_start_address: usize,
+        lp_parameter: usize,
+        dw_creation_flags: u32,
+        lp_thread_id: *mut u32,
+    ) -> u64 {
+        let Some(ctx) = active_ctx() else {
+            return 0;
+        };
+        // SAFETY: caller guarantees `lp_start_address` is valid Win64 thread entry code.
+        match unsafe {
+            ctx.create_thread(
+                dw_stack_size,
+                lp_start_address,
+                lp_parameter,
+                dw_creation_flags,
+            )
+        } {
+            Ok((handle, tid)) => {
+                if !lp_thread_id.is_null() {
+                    // SAFETY: `lp_thread_id` is non-null and writable per Win64 contract.
+                    unsafe { *lp_thread_id = tid };
+                }
+                handle
+            }
+            Err(_) => 0,
+        }
+    }
+
+    /// Win64 ABI thunk for `ResumeThread`.
+    pub extern "win64" fn win64_resume_thread(h_thread: u64) -> u32 {
+        let Some(ctx) = active_ctx() else {
+            return u32::MAX;
+        };
+        ctx.resume_thread(h_thread)
+    }
+
+    /// Win64 ABI thunk for `GetCurrentThreadId`.
+    pub extern "win64" fn win64_get_current_thread_id() -> u32 {
+        current_thread_id() as u32
+    }
+
+    /// Win64 ABI thunk for `GetCurrentProcessId`.
+    pub extern "win64" fn win64_get_current_process_id() -> u32 {
+        std::process::id()
+    }
+
+    /// Win64 ABI thunk for `SwitchToThread`.
+    pub extern "win64" fn win64_switch_to_thread() -> i32 {
+        std::thread::yield_now();
+        1
+    }
+
+    /// Win64 ABI thunk for `GetExitCodeThread`.
+    ///
+    /// # Safety
+    /// `lp_exit_code` must point to writable `u32` storage.
+    pub unsafe extern "win64" fn win64_get_exit_code_thread(
+        h_thread: u64,
+        lp_exit_code: *mut u32,
+    ) -> i32 {
+        let Some(ctx) = active_ctx() else {
+            return 0;
+        };
+        if lp_exit_code.is_null() {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        match ctx.get_exit_code_thread(h_thread) {
+            Ok(code) => {
+                // SAFETY: `lp_exit_code` is non-null and writable per Win64 contract.
+                unsafe { *lp_exit_code = code };
+                1
+            }
+            Err(_) => 0,
+        }
+    }
+
+    /// Win64 ABI thunk for `WaitForMultipleObjects`.
+    ///
+    /// # Safety
+    /// `lp_handles` must be readable for `n_count` `u64` handle elements.
+    pub unsafe extern "win64" fn win64_wait_for_multiple_objects(
+        n_count: u32,
+        lp_handles: *const u64,
+        b_wait_all: i32,
+        dw_milliseconds: u32,
+    ) -> u32 {
+        let Some(ctx) = active_ctx() else {
+            return WAIT_FAILED;
+        };
+        let count = n_count as usize;
+        if count == 0 || count > MAXIMUM_WAIT_OBJECTS || lp_handles.is_null() {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return WAIT_FAILED;
+        }
+        // SAFETY: caller guarantees `lp_handles` points to `count` valid `u64` handles.
+        let handles = unsafe { std::slice::from_raw_parts(lp_handles, count) };
+        ctx.wait_for_multiple_objects(handles, b_wait_all != 0, dw_milliseconds)
+    }
+
+    /// Win64 ABI thunk for `InitializeCriticalSection`.
+    pub extern "win64" fn win64_initialize_critical_section(lp_critical_section: usize) {
+        if let Some(ctx) = active_ctx() {
+            ctx.initialize_critical_section(lp_critical_section);
+        }
+    }
+
+    /// Win64 ABI thunk for `InitializeCriticalSectionAndSpinCount`.
+    pub extern "win64" fn win64_initialize_critical_section_and_spin_count(
+        lp_critical_section: usize,
+        _dw_spin_count: u32,
+    ) -> i32 {
+        let Some(ctx) = active_ctx() else {
+            return 0;
+        };
+        ctx.initialize_critical_section(lp_critical_section);
+        1
+    }
+
+    /// Win64 ABI thunk for `EnterCriticalSection`.
+    pub extern "win64" fn win64_enter_critical_section(lp_critical_section: usize) {
+        if let Some(ctx) = active_ctx() {
+            ctx.enter_critical_section(lp_critical_section);
+        }
+    }
+
+    /// Win64 ABI thunk for `TryEnterCriticalSection`.
+    pub extern "win64" fn win64_try_enter_critical_section(lp_critical_section: usize) -> i32 {
+        let Some(ctx) = active_ctx() else {
+            return 0;
+        };
+        i32::from(ctx.try_enter_critical_section(lp_critical_section))
+    }
+
+    /// Win64 ABI thunk for `LeaveCriticalSection`.
+    pub extern "win64" fn win64_leave_critical_section(lp_critical_section: usize) {
+        if let Some(ctx) = active_ctx() {
+            ctx.leave_critical_section(lp_critical_section);
+        }
+    }
+
+    /// Win64 ABI thunk for `DeleteCriticalSection`.
+    pub extern "win64" fn win64_delete_critical_section(lp_critical_section: usize) {
+        if let Some(ctx) = active_ctx() {
+            ctx.delete_critical_section(lp_critical_section);
+        }
+    }
+
+    /// Win64 ABI thunk for `InitializeSRWLock`.
+    pub extern "win64" fn win64_initialize_srw_lock(srw_lock: usize) {
+        if let Some(ctx) = active_ctx() {
+            ctx.initialize_srw_lock(srw_lock);
+        }
+    }
+
+    /// Win64 ABI thunk for `AcquireSRWLockExclusive`.
+    pub extern "win64" fn win64_acquire_srw_lock_exclusive(srw_lock: usize) {
+        if let Some(ctx) = active_ctx() {
+            ctx.acquire_srw_exclusive(srw_lock);
+        }
+    }
+
+    /// Win64 ABI thunk for `ReleaseSRWLockExclusive`.
+    pub extern "win64" fn win64_release_srw_lock_exclusive(srw_lock: usize) {
+        if let Some(ctx) = active_ctx() {
+            ctx.release_srw_exclusive(srw_lock);
+        }
+    }
+
+    /// Win64 ABI thunk for `AcquireSRWLockShared`.
+    pub extern "win64" fn win64_acquire_srw_lock_shared(srw_lock: usize) {
+        if let Some(ctx) = active_ctx() {
+            ctx.acquire_srw_shared(srw_lock);
+        }
+    }
+
+    /// Win64 ABI thunk for `ReleaseSRWLockShared`.
+    pub extern "win64" fn win64_release_srw_lock_shared(srw_lock: usize) {
+        if let Some(ctx) = active_ctx() {
+            ctx.release_srw_shared(srw_lock);
+        }
+    }
+
+    /// Win64 ABI thunk for `TryAcquireSRWLockExclusive`.
+    pub extern "win64" fn win64_try_acquire_srw_lock_exclusive(srw_lock: usize) -> u8 {
+        let Some(ctx) = active_ctx() else {
+            return 0;
+        };
+        u8::from(ctx.try_acquire_srw_exclusive(srw_lock))
+    }
+
+    /// Win64 ABI thunk for `TryAcquireSRWLockShared`.
+    pub extern "win64" fn win64_try_acquire_srw_lock_shared(srw_lock: usize) -> u8 {
+        let Some(ctx) = active_ctx() else {
+            return 0;
+        };
+        u8::from(ctx.try_acquire_srw_shared(srw_lock))
+    }
+
+    /// Win64 ABI thunk for `InitializeConditionVariable`.
+    pub extern "win64" fn win64_initialize_condition_variable(cv: usize) {
+        if let Some(ctx) = active_ctx() {
+            ctx.initialize_condition_variable(cv);
+        }
+    }
+
+    /// Win64 ABI thunk for `SleepConditionVariableCS`.
+    pub extern "win64" fn win64_sleep_condition_variable_cs(
+        cv: usize,
+        cs: usize,
+        dw_milliseconds: u32,
+    ) -> i32 {
+        let Some(ctx) = active_ctx() else {
+            return 0;
+        };
+        i32::from(ctx.sleep_condition_variable_cs(cv, cs, dw_milliseconds))
+    }
+
+    /// Win64 ABI thunk for `SleepConditionVariableSRW`.
+    pub extern "win64" fn win64_sleep_condition_variable_srw(
+        cv: usize,
+        srw: usize,
+        dw_milliseconds: u32,
+        flags: u32,
+    ) -> i32 {
+        let Some(ctx) = active_ctx() else {
+            return 0;
+        };
+        i32::from(ctx.sleep_condition_variable_srw(cv, srw, dw_milliseconds, flags))
+    }
+
+    /// Win64 ABI thunk for `WakeConditionVariable`.
+    pub extern "win64" fn win64_wake_condition_variable(cv: usize) {
+        if let Some(ctx) = active_ctx() {
+            ctx.wake_condition_variable(cv);
+        }
+    }
+
+    /// Win64 ABI thunk for `WakeAllConditionVariable`.
+    pub extern "win64" fn win64_wake_all_condition_variable(cv: usize) {
+        if let Some(ctx) = active_ctx() {
+            ctx.wake_all_condition_variable(cv);
+        }
+    }
+
+    /// Win64 ABI thunk for `CreateSemaphoreA`.
+    pub extern "win64" fn win64_create_semaphore_a(
+        _lp_semaphore_attributes: usize,
+        l_initial_count: i32,
+        l_maximum_count: i32,
+        _lp_name: *const u8,
+    ) -> u64 {
+        let Some(ctx) = active_ctx() else {
+            return 0;
+        };
+        ctx.create_semaphore(l_initial_count, l_maximum_count)
+    }
+
+    /// Win64 ABI thunk for `CreateSemaphoreW`.
+    pub extern "win64" fn win64_create_semaphore_w(
+        _lp_semaphore_attributes: usize,
+        l_initial_count: i32,
+        l_maximum_count: i32,
+        _lp_name: *const u16,
+    ) -> u64 {
+        let Some(ctx) = active_ctx() else {
+            return 0;
+        };
+        ctx.create_semaphore(l_initial_count, l_maximum_count)
+    }
+
+    /// Win64 ABI thunk for `ReleaseSemaphore`.
+    ///
+    /// # Safety
+    /// `lp_previous_count` must be null or point to writable `i32` storage.
+    pub unsafe extern "win64" fn win64_release_semaphore(
+        h_semaphore: u64,
+        l_release_count: i32,
+        lp_previous_count: *mut i32,
+    ) -> i32 {
+        let Some(ctx) = active_ctx() else {
+            return 0;
+        };
+        match ctx.release_semaphore(h_semaphore, l_release_count) {
+            Ok(prev) => {
+                if !lp_previous_count.is_null() {
+                    // SAFETY: `lp_previous_count` is non-null and writable per Win64 contract.
+                    unsafe { *lp_previous_count = prev as i32 };
+                }
+                1
+            }
+            Err(_) => 0,
+        }
+    }
+
+    /// Win64 ABI thunk for `CreateMutexA`.
+    pub extern "win64" fn win64_create_mutex_a(
+        _lp_mutex_attributes: usize,
+        b_initial_owner: i32,
+        _lp_name: *const u8,
+    ) -> u64 {
+        let Some(ctx) = active_ctx() else {
+            return 0;
+        };
+        ctx.create_mutex(b_initial_owner != 0)
+    }
+
+    /// Win64 ABI thunk for `CreateMutexW`.
+    pub extern "win64" fn win64_create_mutex_w(
+        _lp_mutex_attributes: usize,
+        b_initial_owner: i32,
+        _lp_name: *const u16,
+    ) -> u64 {
+        let Some(ctx) = active_ctx() else {
+            return 0;
+        };
+        ctx.create_mutex(b_initial_owner != 0)
+    }
+
+    /// Win64 ABI thunk for `ReleaseMutex`.
+    pub extern "win64" fn win64_release_mutex(h_mutex: u64) -> i32 {
+        let Some(ctx) = active_ctx() else {
+            return 0;
+        };
+        i32::from(ctx.release_mutex(h_mutex).is_ok())
+    }
+
+    /// Win64 ABI thunk for `WaitOnAddress`.
+    ///
+    /// # Safety
+    /// `address` and `compare_address` must be readable for `address_size` bytes.
+    pub unsafe extern "win64" fn win64_wait_on_address(
+        address: *const u8,
+        compare_address: *const u8,
+        address_size: usize,
+        dw_milliseconds: u32,
+    ) -> i32 {
+        let Some(ctx) = active_ctx() else {
+            return 0;
+        };
+        // SAFETY: caller guarantees `address` and `compare_address` are readable.
+        i32::from(unsafe {
+            ctx.wait_on_address(address, compare_address, address_size, dw_milliseconds)
+        })
+    }
+
+    /// Win64 ABI thunk for `WakeByAddressSingle`.
+    pub extern "win64" fn win64_wake_by_address_single(address: usize) {
+        if let Some(ctx) = active_ctx() {
+            ctx.wake_by_address_single(address);
+        }
+    }
+
+    /// Win64 ABI thunk for `WakeByAddressAll`.
+    pub extern "win64" fn win64_wake_by_address_all(address: usize) {
+        if let Some(ctx) = active_ctx() {
+            ctx.wake_by_address_all(address);
+        }
+    }
+
+    /// Win64 ABI thunk for `GetProcessHeap`.
+    pub extern "win64" fn win64_get_process_heap() -> usize {
+        let Some(ctx) = active_ctx() else {
+            return 0;
+        };
+        set_last_error(ERROR_SUCCESS);
+        ctx.heap.process_heap()
+    }
+
+    /// Win64 ABI thunk for `HeapCreate`.
+    pub extern "win64" fn win64_heap_create(
+        _fl_options: u32,
+        _dw_initial_size: usize,
+        _dw_maximum_size: usize,
+    ) -> usize {
+        let Some(ctx) = active_ctx() else {
+            return 0;
+        };
+        set_last_error(ERROR_SUCCESS);
+        ctx.heap.create_heap()
+    }
+
+    /// Win64 ABI thunk for `HeapDestroy`.
+    pub extern "win64" fn win64_heap_destroy(h_heap: usize) -> i32 {
+        let Some(ctx) = active_ctx() else {
+            return 0;
+        };
+        if ctx.heap.destroy_heap(h_heap) {
+            set_last_error(ERROR_SUCCESS);
+            1
+        } else {
+            set_last_error(ERROR_INVALID_HANDLE);
+            0
+        }
+    }
+
+    /// Win64 ABI thunk for `HeapAlloc`.
+    pub extern "win64" fn win64_heap_alloc(h_heap: usize, dw_flags: u32, dw_bytes: usize) -> usize {
+        let Some(ctx) = active_ctx() else {
+            return 0;
+        };
+        let ptr = ctx.heap.alloc(h_heap, dw_flags, dw_bytes);
+        if ptr == 0 {
+            set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        } else {
+            set_last_error(ERROR_SUCCESS);
+        }
+        ptr
+    }
+
+    /// Win64 ABI thunk for `HeapReAlloc`.
+    pub extern "win64" fn win64_heap_realloc(
+        h_heap: usize,
+        dw_flags: u32,
+        lp_mem: usize,
+        dw_bytes: usize,
+    ) -> usize {
+        let Some(ctx) = active_ctx() else {
+            return 0;
+        };
+        let ptr = ctx.heap.realloc(h_heap, dw_flags, lp_mem, dw_bytes);
+        if ptr == 0 {
+            set_last_error(ERROR_INVALID_PARAMETER);
+        } else {
+            set_last_error(ERROR_SUCCESS);
+        }
+        ptr
+    }
+
+    /// Win64 ABI thunk for `HeapFree`.
+    pub extern "win64" fn win64_heap_free(h_heap: usize, _dw_flags: u32, lp_mem: usize) -> i32 {
+        let Some(ctx) = active_ctx() else {
+            return 0;
+        };
+        if ctx.heap.free(h_heap, lp_mem) {
+            set_last_error(ERROR_SUCCESS);
+            1
+        } else {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            0
+        }
+    }
+
+    /// Win64 ABI thunk for `HeapSize`.
+    pub extern "win64" fn win64_heap_size(h_heap: usize, _dw_flags: u32, lp_mem: usize) -> usize {
+        let Some(ctx) = active_ctx() else {
+            return usize::MAX;
+        };
+        match ctx.heap.size(h_heap, lp_mem) {
+            Some(sz) => {
+                set_last_error(ERROR_SUCCESS);
+                sz
+            }
+            None => {
+                set_last_error(ERROR_INVALID_PARAMETER);
+                usize::MAX
+            }
+        }
+    }
+
+    /// Win64 ABI thunk for `XInputGetState`.
+    ///
+    /// # Safety
+    /// `p_state` must point to writable [`XInputState`] storage.
+    pub unsafe extern "win64" fn win64_xinput_get_state(
+        dw_user_index: u32,
+        p_state: *mut XInputState,
+    ) -> u32 {
+        let Some(ctx) = active_ctx() else {
+            return ERROR_DEVICE_NOT_CONNECTED;
+        };
+        if p_state.is_null() {
+            return ERROR_INVALID_PARAMETER;
+        }
+        match ctx.xinput_get_state(dw_user_index) {
+            Ok(state) => {
+                // SAFETY: `p_state` is non-null and writable per Win64 XInput contract.
+                unsafe { *p_state = state };
+                ERROR_SUCCESS
+            }
+            Err(code) => code,
+        }
+    }
+
+    /// Win64 ABI thunk for `XInputGetCapabilities`.
+    ///
+    /// # Safety
+    /// `p_capabilities` must point to writable [`XInputCapabilities`] storage.
+    pub unsafe extern "win64" fn win64_xinput_get_capabilities(
+        dw_user_index: u32,
+        _dw_flags: u32,
+        p_capabilities: *mut XInputCapabilities,
+    ) -> u32 {
+        let Some(ctx) = active_ctx() else {
+            return ERROR_DEVICE_NOT_CONNECTED;
+        };
+        if p_capabilities.is_null() {
+            return ERROR_INVALID_PARAMETER;
+        }
+        match ctx.xinput_get_capabilities(dw_user_index) {
+            Ok(caps) => {
+                // SAFETY: `p_capabilities` is non-null and writable per Win64 XInput contract.
+                unsafe { *p_capabilities = caps };
+                ERROR_SUCCESS
+            }
+            Err(code) => code,
+        }
     }
 }

@@ -3,16 +3,32 @@
 pub mod error;
 pub mod exports;
 pub mod handles;
+pub mod heap;
 pub mod kernel;
 pub mod loader;
+pub mod modules;
 pub mod pe;
+pub mod tls;
 
 pub use error::{HleError, HleResult};
 pub use exports::{ExportKey, ExportRegistry, normalize_module_name};
-pub use handles::{FileHandleState, HandleObject, HandleTable, HleHandle, INVALID_HANDLE_VALUE};
-pub use kernel::{KernelContext, KernelGuard, register_kernel_exports, translate_guest_path};
+pub use handles::{
+    FileHandleState, HandleObject, HandleTable, HleHandle, INVALID_HANDLE_VALUE, ThreadHandleState,
+    WaitableHandle,
+};
+pub use heap::{HEAP_ALIGNMENT, HEAP_ZERO_MEMORY, HeapManager};
+pub use kernel::{
+    KernelContext, KernelGuard, XInputCapabilities, XInputGamepad, XInputState, XInputVibration,
+    register_kernel_exports, translate_guest_path,
+};
 pub use loader::{LoadOptions, LoadedImage, PeLoader};
+pub use modules::ModuleManager;
 pub use pe::{
-    CoffHeader, DataDirectory, ExportDirectory, ExportSymbol, ImportEntry, ImportModule,
-    ImportSymbol, OptionalHeader64, PeImage, RelocEntry, RelocKind, SectionHeader, TlsDirectory64,
+    CoffHeader, DataDirectory, ExportDirectory, ExportSymbol, IMAGE_FILE_DLL, ImportEntry,
+    ImportModule, ImportSymbol, OptionalHeader64, PeImage, RelocEntry, RelocKind, SectionHeader,
+    TlsDirectory64,
+};
+pub use tls::{
+    DEFAULT_TLS_CAPACITY, DLL_PROCESS_ATTACH, DLL_PROCESS_DETACH, DLL_THREAD_ATTACH,
+    DLL_THREAD_DETACH, TLS_OUT_OF_INDEXES, TlsManager,
 };

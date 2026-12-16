@@ -1,9 +1,10 @@
 //! Thread-safe kernel object handle table (`HleHandle`).
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use nyxia_os::HostEvent;
+use nyxia_os::{HostEvent, HostMutex, HostSemaphore, HostThreadHandle};
 use nyxia_vfs::VfsFileHandle;
 
 use crate::error::{HleError, HleResult};
@@ -42,6 +43,62 @@ pub struct FileHandleState {
     pub size: u64,
 }
 
+/// Runtime state for a guest thread handle created via `CreateThread`.
+#[derive(Debug)]
+pub struct ThreadHandleState {
+    /// Platform-neutral thread ID (`HostThreadHandle::id()`).
+    pub thread_id: AtomicU64,
+    /// Exit code returned by the thread entry function.
+    pub exit_code: AtomicU32,
+    /// Whether the thread has finished executing.
+    pub finished: AtomicBool,
+    /// Manual-reset event signaled upon thread exit (used for waits).
+    pub done_event: Arc<HostEvent>,
+    /// Optional start gate for `CREATE_SUSPENDED` threads.
+    pub start_gate: Option<Arc<HostEvent>>,
+    /// Current suspension count (`0` when running/resumed).
+    pub suspend_count: Mutex<u32>,
+    /// Underlying OS thread join handle.
+    pub join_handle: Mutex<Option<HostThreadHandle>>,
+}
+
+impl ThreadHandleState {
+    /// Return the OS/host thread ID as a 32-bit guest thread ID.
+    #[must_use]
+    pub fn guest_thread_id(&self) -> u32 {
+        self.thread_id.load(Ordering::Acquire) as u32
+    }
+
+    /// Return `true` once the guest thread has finished.
+    #[must_use]
+    pub fn is_finished(&self) -> bool {
+        self.finished.load(Ordering::Acquire)
+    }
+
+    /// Return the exit code if finished, or `None` if still active.
+    #[must_use]
+    pub fn exit_code(&self) -> Option<u32> {
+        if self.is_finished() {
+            Some(self.exit_code.load(Ordering::Acquire))
+        } else {
+            None
+        }
+    }
+}
+
+/// Owned reference to a waitable kernel object extracted from [`HandleTable`].
+#[derive(Debug, Clone)]
+pub enum WaitableHandle {
+    /// Synchronization event.
+    Event(Arc<HostEvent>),
+    /// Counting semaphore.
+    Semaphore(Arc<HostSemaphore>),
+    /// Recursive owner-tracked mutex.
+    Mutex(Arc<HostMutex>),
+    /// Spawned guest thread (waits on `done_event`).
+    Thread(Arc<ThreadHandleState>),
+}
+
 /// Kernel object stored behind an [`HleHandle`].
 #[derive(Debug)]
 pub enum HandleObject {
@@ -49,6 +106,12 @@ pub enum HandleObject {
     File(FileHandleState),
     /// Synchronization event primitive.
     Event(Arc<HostEvent>),
+    /// Counting semaphore primitive.
+    Semaphore(Arc<HostSemaphore>),
+    /// Recursive mutex primitive.
+    Mutex(Arc<HostMutex>),
+    /// Spawned guest thread.
+    Thread(Arc<ThreadHandleState>),
 }
 
 #[derive(Debug)]
@@ -113,6 +176,30 @@ impl HandleTable {
         HleHandle(id)
     }
 
+    /// Insert a counting semaphore object and return its allocated [`HleHandle`].
+    pub fn insert_semaphore(&self, semaphore: Arc<HostSemaphore>) -> HleHandle {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let id = Self::alloc_id(&mut guard);
+        guard.entries.insert(id, HandleObject::Semaphore(semaphore));
+        HleHandle(id)
+    }
+
+    /// Insert a mutex object and return its allocated [`HleHandle`].
+    pub fn insert_mutex(&self, mutex: Arc<HostMutex>) -> HleHandle {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let id = Self::alloc_id(&mut guard);
+        guard.entries.insert(id, HandleObject::Mutex(mutex));
+        HleHandle(id)
+    }
+
+    /// Insert a spawned thread object and return its allocated [`HleHandle`].
+    pub fn insert_thread(&self, thread: Arc<ThreadHandleState>) -> HleHandle {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let id = Self::alloc_id(&mut guard);
+        guard.entries.insert(id, HandleObject::Thread(thread));
+        HleHandle(id)
+    }
+
     /// Access a file handle mutably while holding the handle-table lock.
     pub fn with_file_mut<R>(
         &self,
@@ -137,6 +224,57 @@ impl HandleTable {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         match guard.entries.get(&handle.0) {
             Some(HandleObject::Event(ev)) => Ok(Arc::clone(ev)),
+            _ => Err(HleError::InvalidHandle(handle.0)),
+        }
+    }
+
+    /// Clone the [`HostSemaphore`] referenced by `handle`.
+    pub fn get_semaphore(&self, handle: HleHandle) -> HleResult<Arc<HostSemaphore>> {
+        if handle.0 == 0 || handle.0 == INVALID_HANDLE_VALUE {
+            return Err(HleError::InvalidHandle(handle.0));
+        }
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        match guard.entries.get(&handle.0) {
+            Some(HandleObject::Semaphore(sem)) => Ok(Arc::clone(sem)),
+            _ => Err(HleError::InvalidHandle(handle.0)),
+        }
+    }
+
+    /// Clone the [`HostMutex`] referenced by `handle`.
+    pub fn get_mutex(&self, handle: HleHandle) -> HleResult<Arc<HostMutex>> {
+        if handle.0 == 0 || handle.0 == INVALID_HANDLE_VALUE {
+            return Err(HleError::InvalidHandle(handle.0));
+        }
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        match guard.entries.get(&handle.0) {
+            Some(HandleObject::Mutex(mtx)) => Ok(Arc::clone(mtx)),
+            _ => Err(HleError::InvalidHandle(handle.0)),
+        }
+    }
+
+    /// Clone the [`ThreadHandleState`] referenced by `handle`.
+    pub fn get_thread(&self, handle: HleHandle) -> HleResult<Arc<ThreadHandleState>> {
+        if handle.0 == 0 || handle.0 == INVALID_HANDLE_VALUE {
+            return Err(HleError::InvalidHandle(handle.0));
+        }
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        match guard.entries.get(&handle.0) {
+            Some(HandleObject::Thread(th)) => Ok(Arc::clone(th)),
+            _ => Err(HleError::InvalidHandle(handle.0)),
+        }
+    }
+
+    /// Extract a waitable object reference for `handle` without holding the table lock during wait.
+    pub fn get_waitable(&self, handle: HleHandle) -> HleResult<WaitableHandle> {
+        if handle.0 == 0 || handle.0 == INVALID_HANDLE_VALUE {
+            return Err(HleError::InvalidHandle(handle.0));
+        }
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        match guard.entries.get(&handle.0) {
+            Some(HandleObject::Event(ev)) => Ok(WaitableHandle::Event(Arc::clone(ev))),
+            Some(HandleObject::Semaphore(sem)) => Ok(WaitableHandle::Semaphore(Arc::clone(sem))),
+            Some(HandleObject::Mutex(mtx)) => Ok(WaitableHandle::Mutex(Arc::clone(mtx))),
+            Some(HandleObject::Thread(th)) => Ok(WaitableHandle::Thread(Arc::clone(th))),
             _ => Err(HleError::InvalidHandle(handle.0)),
         }
     }

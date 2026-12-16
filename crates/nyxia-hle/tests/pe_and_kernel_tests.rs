@@ -500,3 +500,311 @@ fn win64_abi_thunks_cover_utf16_files_memory_clock_and_events() {
     abi::win64_set_last_error(42);
     assert_eq!(abi::win64_get_last_error(), 42);
 }
+
+#[test]
+fn heap_hle_alloc_zero_realloc_free_and_safety_guards() {
+    use nyxia_hle::HEAP_ZERO_MEMORY;
+    use nyxia_hle::kernel::abi;
+
+    let tmp = TempDir::new("heap");
+    let vfs: Arc<dyn nyxia_vfs::TitleVfs> = Arc::new(LooseDirVfs::open(tmp.path()).unwrap());
+    let mem: Arc<dyn nyxia_os::HostMemory> = Arc::from(default_memory());
+    let clock: Arc<dyn nyxia_os::HostClock> = Arc::from(default_clock());
+    let ctx = KernelContext::new(vfs, mem, clock);
+    let _guard = KernelContext::enter(&ctx);
+
+    let proc_heap = abi::win64_get_process_heap();
+    assert_ne!(proc_heap, 0);
+    // Cannot destroy process heap.
+    assert_eq!(abi::win64_heap_destroy(proc_heap), 0);
+
+    let p = abi::win64_heap_alloc(proc_heap, HEAP_ZERO_MEMORY, 64);
+    assert_ne!(p, 0);
+    assert_eq!(p % 16, 0);
+    assert_eq!(abi::win64_heap_size(proc_heap, 0, p), 64);
+    // SAFETY: `p` is a valid 64-byte zeroed allocation.
+    unsafe {
+        let slice = std::slice::from_raw_parts_mut(p as *mut u8, 64);
+        assert!(slice.iter().all(|&b| b == 0));
+        slice[0] = 0xAA;
+        slice[63] = 0xBB;
+    }
+
+    let p2 = abi::win64_heap_realloc(proc_heap, HEAP_ZERO_MEMORY, p, 128);
+    assert_ne!(p2, 0);
+    assert_eq!(p2 % 16, 0);
+    assert_eq!(abi::win64_heap_size(proc_heap, 0, p2), 128);
+    // SAFETY: `p2` is a valid 128-byte allocation preserving first 64 bytes and zeroing tail.
+    unsafe {
+        let slice = std::slice::from_raw_parts(p2 as *const u8, 128);
+        assert_eq!(slice[0], 0xAA);
+        assert_eq!(slice[63], 0xBB);
+        assert!(slice[64..128].iter().all(|&b| b == 0));
+    }
+
+    assert_eq!(abi::win64_heap_free(proc_heap, 0, p2), 1);
+    // Double free refused.
+    assert_eq!(abi::win64_heap_free(proc_heap, 0, p2), 0);
+    // NULL free is a no-op returning 1.
+    assert_eq!(abi::win64_heap_free(proc_heap, 0, 0), 1);
+
+    let priv_heap = abi::win64_heap_create(0, 0, 0);
+    assert_ne!(priv_heap, 0);
+    let p3 = abi::win64_heap_alloc(priv_heap, 0, 32);
+    assert_ne!(p3, 0);
+    assert_eq!(abi::win64_heap_destroy(priv_heap), 1);
+    assert_eq!(ctx.heap().total_allocations(), 0);
+}
+
+#[test]
+fn tls_manager_alloc_exhaustion_per_thread_isolation_and_generation_reuse() {
+    use nyxia_hle::{TLS_OUT_OF_INDEXES, TlsManager};
+
+    let mgr = Arc::new(TlsManager::new(2));
+    let s0 = mgr.alloc();
+    let s1 = mgr.alloc();
+    assert_eq!(s0, 0);
+    assert_eq!(s1, 1);
+    assert_eq!(mgr.alloc(), TLS_OUT_OF_INDEXES);
+
+    assert!(mgr.set_value(s0, 0x1234_5678));
+    assert_eq!(mgr.get_value(s0), Ok(0x1234_5678));
+
+    let mgr_w = Arc::clone(&mgr);
+    let th = default_thread()
+        .spawn(
+            ThreadConfig::default(),
+            Box::new(move || {
+                // Separate thread starts with 0.
+                assert_eq!(mgr_w.get_value(s0), Ok(0));
+                assert!(mgr_w.set_value(s0, 0xCAFE_BABE));
+                assert_eq!(mgr_w.get_value(s0), Ok(0xCAFE_BABE));
+            }),
+        )
+        .unwrap();
+    th.join().unwrap();
+    // Main thread unaffected.
+    assert_eq!(mgr.get_value(s0), Ok(0x1234_5678));
+
+    // Free and re-allocating resets value to 0 via generation bump.
+    assert!(mgr.free(s0));
+    assert!(!mgr.free(s0));
+    let s0_reused = mgr.alloc();
+    assert_eq!(s0_reused, 0);
+    assert_eq!(mgr.get_value(s0_reused), Ok(0));
+}
+
+#[test]
+fn sync_hle_cs_srw_condvar_semaphore_mutex_and_wait_on_address() {
+    use nyxia_hle::kernel::abi;
+
+    let tmp = TempDir::new("sync");
+    let vfs: Arc<dyn nyxia_vfs::TitleVfs> = Arc::new(LooseDirVfs::open(tmp.path()).unwrap());
+    let mem: Arc<dyn nyxia_os::HostMemory> = Arc::from(default_memory());
+    let clock: Arc<dyn nyxia_os::HostClock> = Arc::from(default_clock());
+    let ctx = KernelContext::new(vfs, mem, clock);
+    let _guard = KernelContext::enter(&ctx);
+
+    // CriticalSection + ConditionVariableCS
+    let cs_storage = Box::into_raw(Box::new([0u64; 5])) as usize;
+    let cv_storage = Box::into_raw(Box::new(0u64)) as usize;
+    abi::win64_initialize_critical_section(cs_storage);
+    abi::win64_initialize_condition_variable(cv_storage);
+
+    abi::win64_enter_critical_section(cs_storage);
+    assert_eq!(abi::win64_try_enter_critical_section(cs_storage), 1);
+    abi::win64_leave_critical_section(cs_storage);
+
+    let ctx_w = Arc::clone(&ctx);
+    let t = default_thread()
+        .spawn(
+            ThreadConfig::default(),
+            Box::new(move || {
+                let _g = KernelContext::enter(&ctx_w);
+                std::thread::sleep(std::time::Duration::from_millis(15));
+                abi::win64_enter_critical_section(cs_storage);
+                abi::win64_wake_condition_variable(cv_storage);
+                abi::win64_leave_critical_section(cs_storage);
+            }),
+        )
+        .unwrap();
+    assert_eq!(
+        abi::win64_sleep_condition_variable_cs(cv_storage, cs_storage, 2000),
+        1
+    );
+    abi::win64_leave_critical_section(cs_storage);
+    t.join().unwrap();
+    abi::win64_delete_critical_section(cs_storage);
+    // SAFETY: reclaimed once worker exited.
+    unsafe {
+        drop(Box::from_raw(cs_storage as *mut [u64; 5]));
+        drop(Box::from_raw(cv_storage as *mut u64));
+    }
+
+    // SRWLock shared/exclusive
+    let srw_storage = 0xDEAD_0001usize;
+    abi::win64_initialize_srw_lock(srw_storage);
+    assert_eq!(abi::win64_try_acquire_srw_lock_shared(srw_storage), 1);
+    assert_eq!(abi::win64_try_acquire_srw_lock_shared(srw_storage), 1);
+    assert_eq!(abi::win64_try_acquire_srw_lock_exclusive(srw_storage), 0);
+    abi::win64_release_srw_lock_shared(srw_storage);
+    abi::win64_release_srw_lock_shared(srw_storage);
+    assert_eq!(abi::win64_try_acquire_srw_lock_exclusive(srw_storage), 1);
+    abi::win64_release_srw_lock_exclusive(srw_storage);
+
+    // Semaphore & Mutex handles
+    let sem = abi::win64_create_semaphore_a(0, 1, 2, std::ptr::null());
+    assert_ne!(sem, 0);
+    assert_eq!(abi::win64_wait_for_single_object(sem, 0), WAIT_OBJECT_0);
+    assert_eq!(abi::win64_wait_for_single_object(sem, 0), WAIT_TIMEOUT);
+    let mut prev = -1i32;
+    assert_eq!(
+        unsafe { abi::win64_release_semaphore(sem, 1, &mut prev) },
+        1
+    );
+    assert_eq!(prev, 0);
+    assert_eq!(abi::win64_close_handle(sem), 1);
+
+    let mtx = abi::win64_create_mutex_a(0, 1, std::ptr::null());
+    assert_ne!(mtx, 0);
+    assert_eq!(abi::win64_release_mutex(mtx), 1);
+    assert_eq!(abi::win64_close_handle(mtx), 1);
+
+    // WaitOnAddress / WakeByAddressSingle
+    let target = Arc::new(std::sync::atomic::AtomicU32::new(10));
+    let target_w = Arc::clone(&target);
+    let ctx_w2 = Arc::clone(&ctx);
+    let t2 = default_thread()
+        .spawn(
+            ThreadConfig::default(),
+            Box::new(move || {
+                let _g = KernelContext::enter(&ctx_w2);
+                std::thread::sleep(std::time::Duration::from_millis(15));
+                target_w.store(20, std::sync::atomic::Ordering::SeqCst);
+                abi::win64_wake_by_address_single(Arc::as_ptr(&target_w) as usize);
+            }),
+        )
+        .unwrap();
+    let cmp = 10u32;
+    let woken = unsafe {
+        abi::win64_wait_on_address(
+            Arc::as_ptr(&target).cast::<u8>(),
+            (&raw const cmp).cast::<u8>(),
+            4,
+            2000,
+        )
+    };
+    assert_eq!(woken, 1);
+    t2.join().unwrap();
+}
+
+#[test]
+fn threading_hle_create_suspended_resume_exit_code_and_wait_multiple() {
+    use nyxia_hle::kernel::{CREATE_SUSPENDED, STILL_ACTIVE, abi};
+
+    extern "win64" fn worker_entry(param: usize) -> u32 {
+        // Verify KernelContext was propagated automatically into this thread!
+        assert!(KernelContext::current().is_some());
+        assert_ne!(abi::win64_get_current_thread_id(), 0);
+        assert_eq!(abi::win64_get_current_process_id(), std::process::id());
+        let ev = param as u64;
+        assert_eq!(abi::win64_set_event(ev), 1);
+        0x1337
+    }
+
+    let tmp = TempDir::new("threads");
+    let vfs: Arc<dyn nyxia_vfs::TitleVfs> = Arc::new(LooseDirVfs::open(tmp.path()).unwrap());
+    let mem: Arc<dyn nyxia_os::HostMemory> = Arc::from(default_memory());
+    let clock: Arc<dyn nyxia_os::HostClock> = Arc::from(default_clock());
+    let ctx = KernelContext::new(vfs, mem, clock);
+    let _guard = KernelContext::enter(&ctx);
+
+    let ev = abi::win64_create_event_a(0, 1, 0, std::ptr::null());
+    let mut tid = 0u32;
+    let th = unsafe {
+        abi::win64_create_thread(
+            0,
+            0,
+            worker_entry as *const () as usize,
+            ev as usize,
+            CREATE_SUSPENDED,
+            &mut tid,
+        )
+    };
+    assert_ne!(th, 0);
+    assert_ne!(tid, 0);
+
+    let mut code = 0u32;
+    assert_eq!(unsafe { abi::win64_get_exit_code_thread(th, &mut code) }, 1);
+    assert_eq!(code, STILL_ACTIVE);
+    assert_eq!(abi::win64_wait_for_single_object(ev, 5), WAIT_TIMEOUT);
+
+    // Resume and wait for BOTH event and thread via WaitForMultipleObjects.
+    assert_eq!(abi::win64_resume_thread(th), 1);
+    let handles = [ev, th];
+    assert_eq!(
+        unsafe { abi::win64_wait_for_multiple_objects(2, handles.as_ptr(), 1, 2000) },
+        WAIT_OBJECT_0
+    );
+    assert_eq!(unsafe { abi::win64_get_exit_code_thread(th, &mut code) }, 1);
+    assert_eq!(code, 0x1337);
+
+    assert_eq!(abi::win64_close_handle(th), 1);
+    assert_eq!(abi::win64_close_handle(ev), 1);
+}
+
+#[test]
+fn xinput_hle_get_state_and_capabilities() {
+    use nyxia_hle::kernel::{ERROR_DEVICE_NOT_CONNECTED, abi};
+    use nyxia_hle::{XInputCapabilities, XInputState};
+    use nyxia_os::GamepadState;
+
+    let tmp = TempDir::new("xinput");
+    let vfs: Arc<dyn nyxia_vfs::TitleVfs> = Arc::new(LooseDirVfs::open(tmp.path()).unwrap());
+    let mem: Arc<dyn nyxia_os::HostMemory> = Arc::from(default_memory());
+    let clock: Arc<dyn nyxia_os::HostClock> = Arc::from(default_clock());
+    let ctx = KernelContext::new(vfs, mem, clock);
+    let _guard = KernelContext::enter(&ctx);
+
+    let mut state = XInputState::default();
+    assert_eq!(
+        unsafe { abi::win64_xinput_get_state(0, &mut state) },
+        ERROR_DEVICE_NOT_CONNECTED
+    );
+
+    ctx.input()
+        .set_gamepad_state(
+            0,
+            GamepadState {
+                connected: true,
+                packet_number: 0,
+                buttons: 0x4000,
+                left_trigger: 77,
+                right_trigger: 200,
+                thumb_lx: -5000,
+                thumb_ly: 12000,
+                thumb_rx: 300,
+                thumb_ry: -400,
+            },
+        )
+        .unwrap();
+
+    assert_eq!(
+        unsafe { abi::win64_xinput_get_state(0, &mut state) },
+        ERROR_SUCCESS
+    );
+    assert_eq!(state.dw_packet_number, 1);
+    assert_eq!(state.gamepad.w_buttons, 0x4000);
+    assert_eq!(state.gamepad.b_left_trigger, 77);
+    assert_eq!(state.gamepad.b_right_trigger, 200);
+    assert_eq!(state.gamepad.s_thumb_lx, -5000);
+    assert_eq!(state.gamepad.s_thumb_ly, 12000);
+
+    let mut caps = XInputCapabilities::default();
+    assert_eq!(
+        unsafe { abi::win64_xinput_get_capabilities(0, 0, &mut caps) },
+        ERROR_SUCCESS
+    );
+    assert_eq!(caps.dev_type, 0x01);
+    assert_eq!(caps.sub_type, 0x01);
+}

@@ -10,6 +10,8 @@ pub const IMAGE_DOS_SIGNATURE: u16 = 0x5A4D;
 pub const IMAGE_NT_SIGNATURE: u32 = 0x0000_4550;
 /// COFF machine ID for AMD64 / x86-64.
 pub const IMAGE_FILE_MACHINE_AMD64: u16 = 0x8664;
+/// COFF characteristic flag indicating a DLL image.
+pub const IMAGE_FILE_DLL: u16 = 0x2000;
 /// Optional header magic for PE32+ (64-bit).
 pub const IMAGE_NT_OPTIONAL_HDR64_MAGIC: u16 = 0x020B;
 /// Optional header magic for 32-bit PE32 (explicitly rejected).
@@ -565,6 +567,12 @@ impl PeImage {
     #[must_use]
     pub fn data_directory(&self, index: usize) -> Option<DataDirectory> {
         self.optional.data_directories.get(index).copied()
+    }
+
+    /// Return `true` if the COFF characteristics mark this image as a DLL (`IMAGE_FILE_DLL`).
+    #[must_use]
+    pub const fn is_dll(&self) -> bool {
+        (self.coff.characteristics & IMAGE_FILE_DLL) != 0
     }
 
     /// Return `true` if a non-empty Base Relocation directory is declared.
