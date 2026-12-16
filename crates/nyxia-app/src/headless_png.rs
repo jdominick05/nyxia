@@ -169,7 +169,11 @@ pub fn dump_showcase_pngs(output_dir: &Path) -> Result<()> {
 #[must_use]
 pub fn render_showcase_rgba(tab: Tab, theme_id: ThemeId, width: usize, height: usize) -> Vec<u8> {
     let mut app = NyxiaApp::new_showcase(tab, theme_id);
-    let bg = theme_id.palette().bg_canvas.to_array();
+    render_app_rgba(&mut app, width, height)
+}
+
+fn render_app_rgba(app: &mut NyxiaApp, width: usize, height: usize) -> Vec<u8> {
+    let bg = app.palette().bg_canvas.to_array();
     let ctx = Context::default();
     let mut textures: HashMap<TextureId, TextureBuffer> = HashMap::new();
     let pixels_per_point = 1.0f32;
@@ -542,5 +546,45 @@ mod tests {
         assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
         assert_eq!(&png[12..16], b"IHDR");
         assert_eq!(&png[png.len() - 8..png.len() - 4], b"IEND");
+    }
+
+    #[test]
+    fn non_emerald_themes_render_zero_emerald_leak_pixels_in_library_and_packer() {
+        for theme_id in [ThemeId::AmberDark, ThemeId::BlueDark, ThemeId::MonoDark] {
+            for tab in [Tab::Library, Tab::Packer] {
+                let rgba = render_showcase_rgba(tab, theme_id, SHOWCASE_WIDTH, SHOWCASE_HEIGHT);
+                let leaked = rgba
+                    .chunks_exact(4)
+                    .filter(|px| {
+                        px[1] > px[0].saturating_add(25)
+                            && px[1] > px[2].saturating_add(15)
+                            && px[1] > 90
+                    })
+                    .count();
+                assert_eq!(
+                    leaked, 0,
+                    "{tab:?}/{theme_id:?} rendered {leaked} unexpected green pixels"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn grid_view_renders_deterministically_without_emerald_leak_in_amber_dark() {
+        let mut app_a = NyxiaApp::new_showcase(Tab::Library, ThemeId::AmberDark);
+        app_a.config.library_view = crate::config::LibraryViewMode::Grid;
+        let a = render_app_rgba(&mut app_a, SHOWCASE_WIDTH, SHOWCASE_HEIGHT);
+
+        let mut app_b = NyxiaApp::new_showcase(Tab::Library, ThemeId::AmberDark);
+        app_b.config.library_view = crate::config::LibraryViewMode::Grid;
+        let b = render_app_rgba(&mut app_b, SHOWCASE_WIDTH, SHOWCASE_HEIGHT);
+        assert_eq!(a, b);
+        let leaked = a
+            .chunks_exact(4)
+            .filter(|px| {
+                px[1] > px[0].saturating_add(25) && px[1] > px[2].saturating_add(15) && px[1] > 90
+            })
+            .count();
+        assert_eq!(leaked, 0, "AmberDark grid view leaked green pixels");
     }
 }

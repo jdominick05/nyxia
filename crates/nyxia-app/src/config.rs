@@ -19,6 +19,14 @@ const fn default_true() -> bool {
     true
 }
 
+/// Library display layout mode (`List` or `Grid`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum LibraryViewMode {
+    #[default]
+    List,
+    Grid,
+}
+
 /// Persistent portable configuration for `nyxia-app`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -31,6 +39,9 @@ pub struct NyxiaConfig {
     pub library_files: Vec<PathBuf>,
     /// Active Dark or Light UI color theme preset.
     pub theme: ThemeId,
+    /// Game Library display layout (`List` or `Grid`).
+    #[serde(default)]
+    pub library_view: LibraryViewMode,
     /// Allow user-triggered online cover art fetches (SteamGridDB / Steam Store).
     #[serde(default = "default_true")]
     pub allow_online_art: bool,
@@ -55,6 +66,7 @@ impl Default for NyxiaConfig {
             library_dirs: Vec::new(),
             library_files: Vec::new(),
             theme: ThemeId::default(),
+            library_view: LibraryViewMode::default(),
             allow_online_art: true,
             steamgriddb_api_key: String::new(),
             default_chunk_kib: 128,
@@ -215,6 +227,7 @@ mod tests {
             library_dirs: vec![PathBuf::from("./library"), PathBuf::from("./homebrew")],
             library_files: vec![PathBuf::from("./standalone/demo.szvd")],
             theme: ThemeId::EmeraldLight,
+            library_view: LibraryViewMode::Grid,
             allow_online_art: false,
             steamgriddb_api_key: "test-key".to_string(),
             default_chunk_kib: 256,

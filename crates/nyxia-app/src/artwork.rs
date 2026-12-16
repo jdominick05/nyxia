@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use egui::{Color32, ColorImage, CornerRadius, FontId, IconData, Pos2, Rect, Stroke, Vec2};
+use egui::{ColorImage, CornerRadius, FontId, IconData, Pos2, Rect, Stroke};
 use image::imageops::FilterType;
 use image::{ImageFormat, ImageReader, Limits};
 use nyxia_vfs::{LooseDirVfs, SzvdReader, TitleVfs, VfsNodeKind};
@@ -19,11 +19,13 @@ use crate::theme::ThemePalette;
 /// Maximum raw image bytes read from `.szvd` / loose folders or HTTP responses.
 const MAX_ART_BYTES: usize = 8 * 1024 * 1024;
 /// Maximum thumbnail width in pixels after aspect-preserving resize.
-const THUMB_MAX_W: u32 = 160;
+const THUMB_MAX_W: u32 = 360;
 /// Maximum thumbnail height in pixels after aspect-preserving resize.
-const THUMB_MAX_H: u32 = 200;
+const THUMB_MAX_H: u32 = 480;
 /// Portable art cache folder name stored beside the executable.
 const ART_CACHE_DIRNAME: &str = "art-cache";
+/// Version suffix for `360x480` cached thumbnails so legacy `160x200` caches upgrade cleanly.
+const ART_CACHE_VERSION_SUFFIX: &str = "_v2";
 
 /// Decoded RGBA8 thumbnail ready to upload to `egui::Context::load_texture`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,11 +71,9 @@ pub fn art_cache_key(entry: &LibraryEntry) -> String {
     }
 }
 
-/// Load cached cover art for `key` from `cache_dir` if present and valid.
-#[must_use]
-pub fn load_cached_art(cache_dir: &Path, key: &str) -> Option<DecodedArt> {
+fn load_cached_art_with_suffix(cache_dir: &Path, key: &str, suffix: &str) -> Option<DecodedArt> {
     for ext in ["png", "jpg", "jpeg", "webp"] {
-        let candidate = cache_dir.join(format!("{key}.{ext}"));
+        let candidate = cache_dir.join(format!("{key}{suffix}.{ext}"));
         if candidate.is_file()
             && let Ok(bytes) = fs::read(&candidate)
             && bytes.len() <= MAX_ART_BYTES
@@ -85,14 +85,17 @@ pub fn load_cached_art(cache_dir: &Path, key: &str) -> Option<DecodedArt> {
     None
 }
 
-/// Save `art` as a PNG in `cache_dir/<key>.png` using a unique temp file.
+/// Save `art` as a PNG in `cache_dir/<key>_v2.png` using a unique temp file.
 pub fn save_cached_art(cache_dir: &Path, key: &str, art: &DecodedArt) -> Result<PathBuf, String> {
     static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
     fs::create_dir_all(cache_dir)
         .map_err(|e| format!("failed to create {}: {e}", cache_dir.display()))?;
-    let dest = cache_dir.join(format!("{key}.png"));
+    let dest = cache_dir.join(format!("{key}{ART_CACHE_VERSION_SUFFIX}.png"));
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = cache_dir.join(format!("{key}.{}.{seq}.png.tmp", std::process::id()));
+    let tmp = cache_dir.join(format!(
+        "{key}{ART_CACHE_VERSION_SUFFIX}.{}.{seq}.png.tmp",
+        std::process::id()
+    ));
     let img = image::RgbaImage::from_raw(art.width as u32, art.height as u32, art.rgba.clone())
         .ok_or_else(|| "invalid RGBA buffer dimensions".to_string())?;
     let mut encoded = Vec::new();
@@ -124,7 +127,7 @@ pub fn clear_art_cache(cache_dir: &Path) -> Result<usize, String> {
 }
 
 /// Decode `bytes` (PNG/JPEG/WebP) with strict dimension/memory caps and resize
-/// cleanly within `160x200`.
+/// cleanly within `360x480`.
 pub fn decode_and_resize_cover(bytes: &[u8]) -> Result<DecodedArt, String> {
     const MAX_DIM: u32 = 8192;
     const MAX_ALLOC: u64 = 64 * 1024 * 1024;
@@ -150,7 +153,7 @@ pub fn decode_and_resize_cover(bytes: &[u8]) -> Result<DecodedArt, String> {
         return Err("zero-dimension image".to_string());
     }
     let resized = if w > THUMB_MAX_W || h > THUMB_MAX_H {
-        img.resize(THUMB_MAX_W, THUMB_MAX_H, FilterType::Triangle)
+        img.resize(THUMB_MAX_W, THUMB_MAX_H, FilterType::CatmullRom)
     } else {
         img
     };
@@ -184,14 +187,14 @@ pub fn set_custom_art_from_file(
 #[must_use]
 pub fn resolve_local_or_embedded_art(cache_dir: &Path, entry: &LibraryEntry) -> Option<DecodedArt> {
     let key = art_cache_key(entry);
-    if let Some(cached) = load_cached_art(cache_dir, &key) {
+    if let Some(cached) = load_cached_art_with_suffix(cache_dir, &key, ART_CACHE_VERSION_SUFFIX) {
         return Some(cached);
     }
     if let Some(art) = extract_embedded_art(entry) {
         let _ = save_cached_art(cache_dir, &key, &art);
         return Some(art);
     }
-    None
+    load_cached_art_with_suffix(cache_dir, &key, "")
 }
 
 /// Inspect a `.szvd` archive or loose directory for embedded package cover art.
@@ -704,11 +707,12 @@ pub fn paint_procedural_cover(
     // Monogram initials centered in the cover tile.
     let initials = title_initials(&entry.display_name);
     let center = Pos2::new(rect.center().x, rect.center().y - 6.0);
+    let initials_size = (rect.width() * 0.24).clamp(18.0, 34.0);
     painter.text(
         center,
         egui::Align2::CENTER_CENTER,
         initials,
-        FontId::proportional(20.0),
+        FontId::proportional(initials_size),
         if palette.is_dark {
             palette.accent_soft
         } else {
@@ -746,18 +750,18 @@ fn title_initials(name: &str) -> String {
     }
 }
 
-/// Rasterize the obsidian-and-emerald hexagonal `NX` window/taskbar icon (`64x64` RGBA).
+/// Rasterize the theme-aware hexagonal `NX` window/taskbar icon (`64x64` RGBA).
 #[must_use]
-pub fn build_nx_window_icon() -> IconData {
+pub fn build_nx_window_icon(palette: &ThemePalette) -> IconData {
     const SIZE: usize = 64;
     let mut rgba = vec![0u8; SIZE * SIZE * 4];
     let c = (SIZE as f32) * 0.5;
     let r = 28.0f32;
 
-    let fill_color = [13u8, 23, 20, 255];
-    let border_color = [16u8, 185, 129, 255];
-    let n_color = [241u8, 245, 249, 255];
-    let x_color = [52u8, 211, 153, 255];
+    let fill_color = palette.bg_card.to_array();
+    let border_color = palette.accent.to_array();
+    let n_color = palette.text_primary.to_array();
+    let x_color = palette.accent_bright.to_array();
 
     for y in 0..SIZE {
         for x in 0..SIZE {
@@ -840,37 +844,42 @@ fn draw_thick_segment(
     }
 }
 
-/// Paint a `Vec2` cover size helper (aspect-fitted into `rect`).
+/// Paint a rounded aspect-fill cover texture into `rect` with no letterbox bars.
 pub fn paint_cover_texture(
     ui: &mut egui::Ui,
     rect: Rect,
     texture: &egui::TextureHandle,
     palette: &ThemePalette,
 ) {
-    let painter = ui.painter_at(rect);
-    painter.rect(
-        rect,
-        CornerRadius::same(7),
-        palette.bg_input,
-        Stroke::new(1.0, palette.border_subtle),
-        egui::StrokeKind::Inside,
-    );
     let inner = rect.shrink(1.0);
     let tex_size = texture.resolution_vec2();
-    let scale = (inner.width() / tex_size.x.max(1.0)).min(inner.height() / tex_size.y.max(1.0));
-    let draw_size = Vec2::new(tex_size.x * scale, tex_size.y * scale);
-    let draw_rect = Rect::from_center_size(inner.center(), draw_size);
-    painter.image(
-        texture.id(),
-        draw_rect,
-        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-        Color32::WHITE,
+    let rect_aspect = (inner.width() / inner.height().max(1.0)).max(0.01);
+    let tex_aspect = (tex_size.x / tex_size.y.max(1.0)).max(0.01);
+    let uv = if tex_aspect > rect_aspect {
+        let half_u = 0.5 * (rect_aspect / tex_aspect);
+        Rect::from_min_max(Pos2::new(0.5 - half_u, 0.0), Pos2::new(0.5 + half_u, 1.0))
+    } else {
+        let half_v = 0.5 * (tex_aspect / rect_aspect);
+        Rect::from_min_max(Pos2::new(0.0, 0.5 - half_v), Pos2::new(1.0, 0.5 + half_v))
+    };
+
+    egui::Image::new((texture.id(), inner.size()))
+        .uv(uv)
+        .corner_radius(CornerRadius::same(6))
+        .paint_at(ui, inner);
+
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::same(7),
+        Stroke::new(1.0, palette.border_subtle),
+        egui::StrokeKind::Inside,
     );
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::theme::ThemeId;
     use nyxia_vfs::{SzvdOptions, SzvdWriter};
 
     fn make_test_png_bytes(w: u32, h: u32, rgba: [u8; 4]) -> Vec<u8> {
@@ -886,7 +895,7 @@ mod tests {
 
     #[test]
     fn window_icon_has_expected_dimensions_and_alpha() {
-        let icon = build_nx_window_icon();
+        let icon = build_nx_window_icon(&ThemeId::EmeraldDark.palette());
         assert_eq!(icon.width, 64);
         assert_eq!(icon.height, 64);
         assert_eq!(icon.rgba.len(), 64 * 64 * 4);
@@ -895,6 +904,24 @@ mod tests {
         // Center region has opaque pixels.
         let center_alpha = icon.rgba[(32 * 64 + 32) * 4 + 3];
         assert_eq!(center_alpha, 255);
+    }
+
+    #[test]
+    fn window_icon_recolors_per_theme() {
+        let emerald = build_nx_window_icon(&ThemeId::EmeraldDark.palette());
+        for theme in [ThemeId::AmberDark, ThemeId::BlueDark, ThemeId::MonoDark] {
+            let themed = build_nx_window_icon(&theme.palette());
+            assert_ne!(themed.rgba, emerald.rgba, "{theme:?} icon matched emerald");
+            let accent = theme.palette().accent.to_array();
+            let has_accent_pixel = themed.rgba.chunks_exact(4).any(|px| px == accent);
+            assert!(
+                has_accent_pixel,
+                "{theme:?} icon missing active accent border"
+            );
+            let emerald_accent = [16u8, 185, 129, 255];
+            let has_emerald = themed.rgba.chunks_exact(4).any(|px| px == emerald_accent);
+            assert!(!has_emerald, "{theme:?} icon leaked emerald accent");
+        }
     }
 
     #[test]
@@ -965,5 +992,93 @@ mod tests {
             .is_none()
         );
         assert!(match_title_confidence("Unrelated Other App", "Sample Title").is_none());
+    }
+
+    #[test]
+    fn upgrades_legacy_cache_for_embedded_art_while_preserving_custom_legacy_art() {
+        let root = std::env::temp_dir().join(format!(
+            "nyxia-art-cache-upgrade-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let cache_dir = root.join("art-cache");
+        let pkg_dir = root.join("pkg");
+        let loose_no_art = root.join("loose_custom");
+        fs::create_dir_all(&cache_dir).unwrap();
+        fs::create_dir_all(pkg_dir.join("Assets")).unwrap();
+        fs::create_dir_all(&loose_no_art).unwrap();
+
+        let hi_res_png = make_test_png_bytes(400, 400, [245, 158, 11, 255]);
+        fs::write(pkg_dir.join("Assets/Square150.png"), &hi_res_png).unwrap();
+        fs::write(
+            pkg_dir.join("MicrosoftGame.config"),
+            br#"<Game><ShellVisuals Square150x150Logo="Assets\Square150.png" /></Game>"#,
+        )
+        .unwrap();
+        let szvd_path = root.join("sample.szvd");
+        SzvdWriter::pack_dir(&pkg_dir, &szvd_path, SzvdOptions::default()).unwrap();
+
+        let szvd_entry = LibraryEntry {
+            display_name: "Sample".to_string(),
+            path: szvd_path,
+            kind: EntryKind::SzvdBase,
+            logical_bytes: 0,
+            container_bytes: 0,
+            file_count: 2,
+            dir_count: 1,
+            whiteout_count: 0,
+            chunk_size: 128 * 1024,
+            chunk_count: 1,
+            zero_chunks: 0,
+            raw_chunks: 0,
+            zstd_chunks: 1,
+            parent_ref_chunks: 0,
+            root_hash_hex: "0123456789abcdef0123456789abcdef".to_string(),
+            parent_root_hash_hex: String::new(),
+            verify_status: crate::library::VerifyStatus::Unverified,
+            delta_overlays: Vec::new(),
+        };
+        let szvd_key = art_cache_key(&szvd_entry);
+        let legacy_png = make_test_png_bytes(160, 160, [16, 185, 129, 255]);
+        fs::write(cache_dir.join(format!("{szvd_key}.png")), &legacy_png).unwrap();
+
+        // Embedded art should bypass stale legacy cache and re-extract at 360x360 into _v2.
+        let upgraded =
+            resolve_local_or_embedded_art(&cache_dir, &szvd_entry).expect("upgraded art");
+        assert_eq!((upgraded.width, upgraded.height), (360, 360));
+        assert!(
+            cache_dir
+                .join(format!("{szvd_key}{ART_CACHE_VERSION_SUFFIX}.png"))
+                .is_file()
+        );
+
+        // User-chosen custom art without embedded fallback must still be preserved via legacy cache.
+        let custom_entry = LibraryEntry {
+            display_name: "Custom".to_string(),
+            path: loose_no_art,
+            kind: EntryKind::LooseDir,
+            logical_bytes: 0,
+            container_bytes: 0,
+            file_count: 0,
+            dir_count: 0,
+            whiteout_count: 0,
+            chunk_size: 0,
+            chunk_count: 0,
+            zero_chunks: 0,
+            raw_chunks: 0,
+            zstd_chunks: 0,
+            parent_ref_chunks: 0,
+            root_hash_hex: "loose-dir".to_string(),
+            parent_root_hash_hex: String::new(),
+            verify_status: crate::library::VerifyStatus::Unverified,
+            delta_overlays: Vec::new(),
+        };
+        let custom_key = art_cache_key(&custom_entry);
+        fs::write(cache_dir.join(format!("{custom_key}.png")), &legacy_png).unwrap();
+        let preserved =
+            resolve_local_or_embedded_art(&cache_dir, &custom_entry).expect("preserved custom art");
+        assert_eq!((preserved.width, preserved.height), (160, 160));
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
