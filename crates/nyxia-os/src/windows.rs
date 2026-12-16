@@ -122,6 +122,27 @@ impl HostMemory for WindowsMemory {
         self.reserve_internal(size, alignment, false)
     }
 
+    fn reserve_at(
+        &self,
+        preferred_base: Option<usize>,
+        size: usize,
+        alignment: usize,
+    ) -> OsResult<VirtualRegion> {
+        let align = validate_reserve_args(size, alignment)?;
+        if let Some(hint) = preferred_base
+            && hint != 0
+            && hint.is_multiple_of(align)
+        {
+            // SAFETY: probing exact preferred base address with PAGE_NOACCESS; falls back if unavailable.
+            let ptr =
+                unsafe { VirtualAlloc(hint as *const c_void, size, MEM_RESERVE, PAGE_NOACCESS) };
+            if !ptr.is_null() {
+                return Ok(VirtualRegion::from_raw(ptr as usize, size, false));
+            }
+        }
+        self.reserve(size, alignment)
+    }
+
     fn reserve_watched(&self, size: usize, alignment: usize) -> OsResult<VirtualRegion> {
         self.reserve_internal(size, alignment, true)
     }

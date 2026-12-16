@@ -106,6 +106,40 @@ impl HostMemory for LinuxMemory {
         self.reserve_internal(size, alignment, false)
     }
 
+    fn reserve_at(
+        &self,
+        preferred_base: Option<usize>,
+        size: usize,
+        alignment: usize,
+    ) -> OsResult<VirtualRegion> {
+        let align = validate_reserve_args(size, alignment)?;
+        if let Some(hint) = preferred_base
+            && hint != 0
+            && hint.is_multiple_of(align)
+        {
+            // SAFETY: hint-only anonymous PROT_NONE mmap without MAP_FIXED; never overwrites existing mappings.
+            let raw = unsafe {
+                libc::mmap(
+                    hint as *mut c_void,
+                    size,
+                    libc::PROT_NONE,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                    -1,
+                    0,
+                )
+            };
+            if raw != libc::MAP_FAILED {
+                let addr = raw as usize;
+                if addr.is_multiple_of(align) {
+                    return Ok(VirtualRegion::from_raw(addr, size, false));
+                }
+                // SAFETY: `raw` is a fresh anonymous mapping of `size` bytes that did not satisfy `align`.
+                unsafe { libc::munmap(raw, size) };
+            }
+        }
+        self.reserve(size, alignment)
+    }
+
     fn reserve_watched(&self, size: usize, alignment: usize) -> OsResult<VirtualRegion> {
         self.reserve_internal(size, alignment, false)
     }

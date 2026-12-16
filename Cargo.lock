@@ -2073,6 +2073,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "nyxia-hle"
+version = "0.1.0"
+dependencies = [
+ "nyxia-os",
+ "nyxia-vfs",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "nyxia-os"
 version = "0.1.0"
 dependencies = [
