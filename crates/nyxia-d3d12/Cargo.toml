@@ -1,0 +1,18 @@
+[package]
+name = "nyxia-d3d12"
+description = "Clean-room Win64 COM and D3D12-family bridge backed by public MIT Gantry HostGpu and gfx10-spv"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+readme.workspace = true
+
+[dependencies]
+blake3.workspace = true
+gantry-host-api.workspace = true
+gfx10-spv.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+gantry-host.workspace = true

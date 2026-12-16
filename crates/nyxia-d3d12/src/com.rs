@@ -1,0 +1,408 @@
+//! Clean-room Win64 COM vtable ABI, GUIDs, HRESULTs, and refcounted object wrapper.
+
+use std::ffi::c_void;
+use std::marker::PhantomData;
+use std::ops::Deref;
+use std::ptr::NonNull;
+use std::sync::atomic::{AtomicU32, Ordering, fence};
+
+/// Win32 / COM `HRESULT` status code.
+pub type HRESULT = i32;
+
+/// Operation succeeded.
+pub const S_OK: HRESULT = 0;
+/// Operation succeeded with non-fatal false/partial status.
+pub const S_FALSE: HRESULT = 1;
+/// Requested interface is not supported.
+pub const E_NOINTERFACE: HRESULT = 0x8000_4002_u32 as i32;
+/// Null pointer passed where a valid pointer was required.
+pub const E_POINTER: HRESULT = 0x8000_4003_u32 as i32;
+/// Unspecified failure.
+pub const E_FAIL: HRESULT = 0x8000_4005_u32 as i32;
+/// One or more arguments are invalid.
+pub const E_INVALIDARG: HRESULT = 0x8007_0057_u32 as i32;
+/// Out of memory.
+pub const E_OUTOFMEMORY: HRESULT = 0x8007_000E_u32 as i32;
+/// Not implemented.
+pub const E_NOTIMPL: HRESULT = 0x8000_4001_u32 as i32;
+/// GPU device instance has been suspended or removed.
+pub const DXGI_ERROR_DEVICE_REMOVED: HRESULT = 0x887A_0005_u32 as i32;
+
+/// Returns `true` when `hr` indicates success (`hr >= 0`).
+#[inline]
+pub const fn succeeded(hr: HRESULT) -> bool {
+    hr >= 0
+}
+
+/// Returns `true` when `hr` indicates failure (`hr < 0`).
+#[inline]
+pub const fn failed(hr: HRESULT) -> bool {
+    hr < 0
+}
+
+/// Win64 COM `GUID` (`#[repr(C)]`, 16 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct GUID {
+    /// First 32-bit group.
+    pub data1: u32,
+    /// Second 16-bit group.
+    pub data2: u16,
+    /// Third 16-bit group.
+    pub data3: u16,
+    /// Final 8-byte sequence.
+    pub data4: [u8; 8],
+}
+
+impl GUID {
+    /// Construct a `GUID` from its canonical fields.
+    pub const fn new(data1: u32, data2: u16, data3: u16, data4: [u8; 8]) -> Self {
+        Self {
+            data1,
+            data2,
+            data3,
+            data4,
+        }
+    }
+}
+
+/// `IID_IUnknown` (`{00000000-0000-0000-C000-000000000046}`).
+pub const IID_IUNKNOWN: GUID = GUID::new(
+    0x0000_0000,
+    0x0000,
+    0x0000,
+    [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46],
+);
+
+/// `IID_ID3D12Object` (`{c4fec28f-7966-4e95-9f94-f431cb56c3b8}`).
+pub const IID_ID3D12OBJECT: GUID = GUID::new(
+    0xc4fe_c28f,
+    0x7966,
+    0x4e95,
+    [0x9f, 0x94, 0xf4, 0x31, 0xcb, 0x56, 0xc3, 0xb8],
+);
+
+/// `IID_ID3D12DeviceChild` (`{905db94b-a00c-4140-9df5-2b64ca9ea357}`).
+pub const IID_ID3D12DEVICE_CHILD: GUID = GUID::new(
+    0x905d_b94b,
+    0xa00c,
+    0x4140,
+    [0x9d, 0xf5, 0x2b, 0x64, 0xca, 0x9e, 0xa3, 0x57],
+);
+
+/// `IID_ID3D12Pageable` (`{63ee58fb-1268-4835-86da-f008ce62f0d6}`).
+pub const IID_ID3D12PAGEABLE: GUID = GUID::new(
+    0x63ee_58fb,
+    0x1268,
+    0x4835,
+    [0x86, 0xda, 0xf0, 0x08, 0xce, 0x62, 0xf0, 0xd6],
+);
+
+/// `IID_ID3D12Device` (`{189819f1-1db6-4b57-be54-1821339b85f7}`).
+pub const IID_ID3D12DEVICE: GUID = GUID::new(
+    0x1898_19f1,
+    0x1db6,
+    0x4b57,
+    [0xbe, 0x54, 0x18, 0x21, 0x33, 0x9b, 0x85, 0xf7],
+);
+
+/// `IID_ID3D12Resource` (`{696442be-a72e-4059-bc79-5b5c98040fad}`).
+pub const IID_ID3D12RESOURCE: GUID = GUID::new(
+    0x6964_42be,
+    0xa72e,
+    0x4059,
+    [0xbc, 0x79, 0x5b, 0x5c, 0x98, 0x04, 0x0f, 0xad],
+);
+
+/// `IID_ID3D12DescriptorHeap` (`{8efb471d-616c-4f49-90f7-127bb763fa51}`).
+pub const IID_ID3D12DESCRIPTOR_HEAP: GUID = GUID::new(
+    0x8efb_471d,
+    0x616c,
+    0x4f49,
+    [0x90, 0xf7, 0x12, 0x7b, 0xb7, 0x63, 0xfa, 0x51],
+);
+
+/// `IID_ID3D12CommandAllocator` (`{6102dee4-af59-4b09-b999-b44d73f09b24}`).
+pub const IID_ID3D12COMMAND_ALLOCATOR: GUID = GUID::new(
+    0x6102_dee4,
+    0xaf59,
+    0x4b09,
+    [0xb9, 0x99, 0xb4, 0x4d, 0x73, 0xf0, 0x9b, 0x24],
+);
+
+/// `IID_ID3D12CommandList` (`{7116d91c-e7e4-47ce-b8c6-ec8168f437e5}`).
+pub const IID_ID3D12COMMAND_LIST: GUID = GUID::new(
+    0x7116_d91c,
+    0xe7e4,
+    0x47ce,
+    [0xb8, 0xc6, 0xec, 0x81, 0x68, 0xf4, 0x37, 0xe5],
+);
+
+/// `IID_ID3D12GraphicsCommandList` (`{5b160d0f-ac1b-4185-8ba8-b3ae42a5a455}`).
+pub const IID_ID3D12GRAPHICS_COMMAND_LIST: GUID = GUID::new(
+    0x5b16_0d0f,
+    0xac1b,
+    0x4185,
+    [0x8b, 0xa8, 0xb3, 0xae, 0x42, 0xa5, 0xa4, 0x55],
+);
+
+/// `IID_ID3D12CommandQueue` (`{0ec870a6-5d7e-4c22-8cfc-5baae07616ed}`).
+pub const IID_ID3D12COMMAND_QUEUE: GUID = GUID::new(
+    0x0ec8_70a6,
+    0x5d7e,
+    0x4c22,
+    [0x8c, 0xfc, 0x5b, 0xaa, 0xe0, 0x76, 0x16, 0xed],
+);
+
+/// `IID_ID3D12Fence` (`{0a753dcf-c4d8-4b91-adf6-be5a60d95a76}`).
+pub const IID_ID3D12FENCE: GUID = GUID::new(
+    0x0a75_3dcf,
+    0xc4d8,
+    0x4b91,
+    [0xad, 0xf6, 0xbe, 0x5a, 0x60, 0xd9, 0x5a, 0x76],
+);
+
+/// `IID_ID3D12RootSignature` (`{c54a6b66-72df-4ee8-8be5-a946a1429214}`).
+pub const IID_ID3D12ROOT_SIGNATURE: GUID = GUID::new(
+    0xc54a_6b66,
+    0x72df,
+    0x4ee8,
+    [0x8b, 0xe5, 0xa9, 0x46, 0xa1, 0x42, 0x92, 0x14],
+);
+
+/// `IID_ID3D12PipelineState` (`{765a30f3-f624-4c6f-a828-ace948622445}`).
+pub const IID_ID3D12PIPELINE_STATE: GUID = GUID::new(
+    0x765a_30f3,
+    0xf624,
+    0x4c6f,
+    [0xa8, 0x28, 0xac, 0xe9, 0x48, 0x62, 0x24, 0x45],
+);
+
+/// Base `IUnknown` vtable (`extern "win64"`).
+#[repr(C)]
+pub struct IUnknownVtbl {
+    /// `IUnknown::QueryInterface`.
+    pub query_interface:
+        unsafe extern "win64" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
+    /// `IUnknown::AddRef`.
+    pub add_ref: unsafe extern "win64" fn(*mut c_void) -> u32,
+    /// `IUnknown::Release`.
+    pub release: unsafe extern "win64" fn(*mut c_void) -> u32,
+}
+
+/// Marker trait for COM object state types that declare supported interface IIDs.
+pub trait ComImpl: Sized {
+    /// Interface IIDs supported by `Self` (in addition to `IID_IUNKNOWN`).
+    const IIDS: &'static [GUID];
+}
+
+/// Layout-compatible COM object header + vtable pointer + state.
+///
+/// The first field is always `*const V`, matching the Win64 COM ABI where an
+/// interface pointer points directly to a pointer to its vtable.
+#[repr(C)]
+pub struct ComObject<V: 'static, S: ComImpl> {
+    /// Pointer to the static vtable whose first field is [`IUnknownVtbl`].
+    pub vtbl: *const V,
+    refcount: AtomicU32,
+    /// Inner object state.
+    pub state: S,
+}
+
+impl<V: 'static, S: ComImpl> ComObject<V, S> {
+    /// Allocate a new COM object on the heap with initial refcount `1`.
+    pub fn new(vtbl: &'static V, state: S) -> ComPtr<Self> {
+        let boxed = Box::new(Self {
+            vtbl: vtbl as *const V,
+            refcount: AtomicU32::new(1),
+            state,
+        });
+        // SAFETY: `Box::into_raw` returns a non-null aligned pointer with refcount 1.
+        unsafe { ComPtr::from_raw_owned(Box::into_raw(boxed)) }
+    }
+
+    /// Return the current strong reference count (primarily for diagnostics/tests).
+    pub fn ref_count(&self) -> u32 {
+        self.refcount.load(Ordering::Acquire)
+    }
+
+    /// Recover a shared reference to the inner [`ComObject`] from a raw COM pointer.
+    ///
+    /// # Safety
+    /// `this` must be a valid, live `*mut ComObject<V, S>` whose refcount is `>= 1`.
+    pub unsafe fn from_raw<'a>(this: *mut c_void) -> Option<&'a Self> {
+        if this.is_null() {
+            return None;
+        }
+        // SAFETY: Caller guarantees `this` points to a valid live `ComObject<V, S>`.
+        Some(unsafe { &*(this as *const Self) })
+    }
+
+    /// Increment reference count (`IUnknown::AddRef`).
+    ///
+    /// # Safety
+    /// `this` must be a valid pointer to `ComObject<V, S>` with refcount `>= 1`.
+    pub unsafe extern "win64" fn add_ref(this: *mut c_void) -> u32 {
+        if this.is_null() {
+            return 0;
+        }
+        // SAFETY: Caller guarantees `this` is a valid live `ComObject<V, S>`.
+        let obj = unsafe { &*(this as *const Self) };
+        obj.refcount.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    /// Decrement reference count and drop on 0 (`IUnknown::Release`).
+    ///
+    /// # Safety
+    /// `this` must be a valid pointer to `ComObject<V, S>` with refcount `>= 1`.
+    pub unsafe extern "win64" fn release(this: *mut c_void) -> u32 {
+        if this.is_null() {
+            return 0;
+        }
+        // SAFETY: Caller guarantees `this` is a valid live `ComObject<V, S>`.
+        let obj = unsafe { &*(this as *const Self) };
+        let prev = obj.refcount.fetch_sub(1, Ordering::Release);
+        if prev == 1 {
+            fence(Ordering::Acquire);
+            // SAFETY: Refcount reached 0; this thread has exclusive ownership to free.
+            unsafe {
+                drop(Box::from_raw(this as *mut Self));
+            }
+            0
+        } else {
+            prev - 1
+        }
+    }
+
+    /// Query for an interface IID (`IUnknown::QueryInterface`).
+    ///
+    /// # Safety
+    /// `this` must be a valid live `ComObject<V, S>`; `riid` and `ppv_object` must be
+    /// valid pointers if non-null.
+    pub unsafe extern "win64" fn query_interface(
+        this: *mut c_void,
+        riid: *const GUID,
+        ppv_object: *mut *mut c_void,
+    ) -> HRESULT {
+        if ppv_object.is_null() {
+            return E_POINTER;
+        }
+        // SAFETY: `ppv_object` was checked non-null.
+        unsafe { *ppv_object = std::ptr::null_mut() };
+        if this.is_null() || riid.is_null() {
+            return E_INVALIDARG;
+        }
+        // SAFETY: `riid` was checked non-null.
+        let iid = unsafe { *riid };
+        if iid == IID_IUNKNOWN || S::IIDS.contains(&iid) {
+            // SAFETY: `this` is valid and live.
+            unsafe { Self::add_ref(this) };
+            // SAFETY: `ppv_object` is valid.
+            unsafe { *ppv_object = this };
+            S_OK
+        } else {
+            E_NOINTERFACE
+        }
+    }
+}
+
+/// Owned RAII smart pointer for a COM object whose layout begins with `*const IUnknownVtbl`.
+pub struct ComPtr<T> {
+    ptr: NonNull<T>,
+    _marker: PhantomData<T>,
+}
+
+// SAFETY: `ComObject<V, S>` uses atomic reference counting; `ComPtr<T>` is `Send` when `T: Sync + Send`.
+unsafe impl<T: Send + Sync> Send for ComPtr<T> {}
+// SAFETY: `ComObject<V, S>` uses atomic reference counting; `ComPtr<T>` is `Sync` when `T: Sync + Send`.
+unsafe impl<T: Send + Sync> Sync for ComPtr<T> {}
+
+impl<T> ComPtr<T> {
+    /// Wrap a raw COM pointer that already owns one reference (`refcount >= 1`).
+    ///
+    /// # Safety
+    /// `ptr` must be non-null, properly aligned, and point to a COM object whose
+    /// first field is a `*const IUnknownVtbl` (or a vtable beginning with `IUnknownVtbl`).
+    pub unsafe fn from_raw_owned(ptr: *mut T) -> Self {
+        Self {
+            ptr: NonNull::new(ptr).expect("ComPtr::from_raw_owned called with null"),
+            _marker: PhantomData,
+        }
+    }
+
+    /// Wrap a borrowed raw COM pointer by calling `AddRef`.
+    ///
+    /// # Safety
+    /// `ptr` must be null or point to a valid live COM object.
+    pub unsafe fn from_raw_addref(ptr: *mut T) -> Option<Self> {
+        let non_null = NonNull::new(ptr)?;
+        // SAFETY: `non_null` points to a COM object whose first field is `*const IUnknownVtbl`.
+        unsafe {
+            let vtbl = *(non_null.as_ptr() as *const *const IUnknownVtbl);
+            ((*vtbl).add_ref)(non_null.as_ptr() as *mut c_void);
+        }
+        Some(Self {
+            ptr: non_null,
+            _marker: PhantomData,
+        })
+    }
+
+    /// Return the underlying raw pointer without modifying the refcount.
+    pub fn as_ptr(&self) -> *mut T {
+        self.ptr.as_ptr()
+    }
+
+    /// Return the underlying raw `*mut c_void` pointer without modifying the refcount.
+    pub fn as_void_ptr(&self) -> *mut c_void {
+        self.ptr.as_ptr() as *mut c_void
+    }
+
+    /// Consume `self` and transfer ownership of the reference to the caller.
+    pub fn into_raw(self) -> *mut T {
+        let ptr = self.ptr.as_ptr();
+        std::mem::forget(self);
+        ptr
+    }
+}
+
+impl<T> Deref for ComPtr<T> {
+    type Target = T;
+
+    fn deref(&self) -> &Self::Target {
+        // SAFETY: `ComPtr` holds a live reference to `self.ptr`.
+        unsafe { self.ptr.as_ref() }
+    }
+}
+
+impl<T> Clone for ComPtr<T> {
+    fn clone(&self) -> Self {
+        // SAFETY: `self.ptr` is live and its vtable begins with `IUnknownVtbl`.
+        unsafe {
+            let vtbl = *(self.ptr.as_ptr() as *const *const IUnknownVtbl);
+            ((*vtbl).add_ref)(self.ptr.as_ptr() as *mut c_void);
+        }
+        Self {
+            ptr: self.ptr,
+            _marker: PhantomData,
+        }
+    }
+}
+
+impl<T> Drop for ComPtr<T> {
+    fn drop(&mut self) {
+        // SAFETY: `self.ptr` is live and owns one reference; releasing it is valid.
+        unsafe {
+            let vtbl = *(self.ptr.as_ptr() as *const *const IUnknownVtbl);
+            ((*vtbl).release)(self.ptr.as_ptr() as *mut c_void);
+        }
+    }
+}
+
+/// Build the `IUnknownVtbl` prefix for a `ComObject<V, S>` type.
+pub const fn unknown_vtbl<V: 'static, S: ComImpl>() -> IUnknownVtbl {
+    IUnknownVtbl {
+        query_interface: ComObject::<V, S>::query_interface,
+        add_ref: ComObject::<V, S>::add_ref,
+        release: ComObject::<V, S>::release,
+    }
+}

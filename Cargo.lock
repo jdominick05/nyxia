@@ -2073,6 +2073,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "nyxia-d3d12"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "gantry-host",
+ "gantry-host-api",
+ "gfx10-spv",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "nyxia-hle"
 version = "0.1.0"
 dependencies = [
