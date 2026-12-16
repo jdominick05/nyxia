@@ -41,6 +41,10 @@ pub enum VfsError {
     #[error("unsupported VFS operation: {0}")]
     Unsupported(&'static str),
 
+    /// Operation was cancelled by the caller via [`CancelToken`](crate::CancelToken).
+    #[error("operation cancelled")]
+    Cancelled,
+
     /// Underlying OS I/O failure.
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),

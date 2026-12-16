@@ -5,7 +5,8 @@ use std::sync::Arc;
 use std::thread;
 
 use nyxia_vfs::{
-    LayeredVfs, LooseDirVfs, SzvdOptions, SzvdReader, SzvdWriter, TitleVfs, VfsError, szvd_extract,
+    CancelToken, LayeredVfs, LooseDirVfs, ProgressPhase, ProgressSnapshot, SzvdOptions, SzvdReader,
+    SzvdWriter, TitleVfs, VfsError, szvd_extract,
 };
 
 struct TempDir(PathBuf);
@@ -340,4 +341,270 @@ fn bit_flip_corruption_returns_integrity_mismatch() {
         ),
         "checked read_at() must detect bit flip in chunk payload"
     );
+}
+
+fn incompressible_bytes(len: usize, mut seed: u32) -> Vec<u8> {
+    let mut out = vec![0u8; len];
+    for b in &mut out {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        *b = seed as u8;
+    }
+    out
+}
+
+#[test]
+fn determinism_1_thread_vs_4_threads_byte_identical() {
+    let tmp = TempDir::new("determinism");
+    let src = tmp.path().join("src");
+    let updated = tmp.path().join("updated");
+    fs::create_dir_all(src.join("sub")).unwrap();
+    fs::create_dir_all(updated.join("sub")).unwrap();
+
+    // Mix zero blocks, compressible chunks, incompressible chunks, and duplicate chunks.
+    let mut mixed = Vec::new();
+    mixed.extend(vec![0u8; 64 * 1024]);
+    mixed.extend(deterministic_bytes(192 * 1024, 17));
+    mixed.extend(incompressible_bytes(128 * 1024, 0xDEAD_BEEF));
+    let dup = deterministic_bytes(96 * 1024, 31);
+
+    fs::write(src.join("mixed.bin"), &mixed).unwrap();
+    fs::write(src.join("dup_a.bin"), &dup).unwrap();
+    fs::write(src.join("sub/dup_b.bin"), &dup).unwrap();
+    fs::write(src.join("empty.dat"), &[]).unwrap();
+
+    let out_1t = tmp.path().join("base_1t.szvd");
+    let out_4t = tmp.path().join("base_4t.szvd");
+    let opts_1t = SzvdOptions::default()
+        .with_chunk_kib(64)
+        .unwrap()
+        .with_threads(Some(1));
+    let opts_4t = SzvdOptions::default()
+        .with_chunk_kib(64)
+        .unwrap()
+        .with_threads(Some(4));
+
+    let info_1t = SzvdWriter::pack_dir(&src, &out_1t, opts_1t).unwrap();
+    let info_4t = SzvdWriter::pack_dir(&src, &out_4t, opts_4t).unwrap();
+    assert_eq!(info_1t.root_hash, info_4t.root_hash);
+    assert_eq!(info_1t, info_4t);
+    assert_eq!(fs::read(&out_1t).unwrap(), fs::read(&out_4t).unwrap());
+
+    // Also verify delta packing determinism across 1 vs 4 threads.
+    let mut mixed_v2 = mixed.clone();
+    mixed_v2[70_000] ^= 0xAA;
+    fs::write(updated.join("mixed.bin"), &mixed_v2).unwrap();
+    fs::write(updated.join("dup_a.bin"), &dup).unwrap();
+    fs::write(
+        updated.join("sub/added.bin"),
+        deterministic_bytes(80 * 1024, 55),
+    )
+    .unwrap();
+
+    let base_reader = SzvdReader::open(&out_1t).unwrap();
+    let delta_1t = tmp.path().join("delta_1t.szvd");
+    let delta_4t = tmp.path().join("delta_4t.szvd");
+    let dinfo_1t = SzvdWriter::pack_delta(&base_reader, &updated, &delta_1t, opts_1t).unwrap();
+    let dinfo_4t = SzvdWriter::pack_delta(&base_reader, &updated, &delta_4t, opts_4t).unwrap();
+    assert_eq!(dinfo_1t.root_hash, dinfo_4t.root_hash);
+    assert_eq!(dinfo_1t, dinfo_4t);
+    assert_eq!(fs::read(&delta_1t).unwrap(), fs::read(&delta_4t).unwrap());
+}
+
+#[test]
+fn streaming_multi_chunk_dedup_zero_raw_zstd_and_parallel_verify() {
+    let tmp = TempDir::new("streaming-multi");
+    let src = tmp.path().join("src");
+    let archive = tmp.path().join("stream.szvd");
+    fs::create_dir_all(&src).unwrap();
+
+    // > 4 MiB across 64+ chunks (64 KiB each): zero, compressible, raw, and duplicated segments.
+    let mut big = Vec::with_capacity(4 * 1024 * 1024 + 12345);
+    let repeated_block = deterministic_bytes(128 * 1024, 91);
+    big.extend(vec![0u8; 512 * 1024]); // 8 zero chunks
+    big.extend(&repeated_block); // 2 compressible chunks
+    big.extend(incompressible_bytes(256 * 1024, 0xCAFE_BABE)); // 4 raw chunks
+    big.extend(&repeated_block); // 2 duplicated chunks
+    big.extend(deterministic_bytes(3 * 1024 * 1024 + 12345, 77));
+
+    fs::write(src.join("large_stream.bin"), &big).unwrap();
+    fs::write(src.join("twin_block.bin"), &repeated_block).unwrap();
+
+    let mut opts = SzvdOptions::default()
+        .with_chunk_kib(64)
+        .unwrap()
+        .with_threads(Some(4));
+    opts.zstd_level = 1;
+
+    let info = SzvdWriter::pack_dir(&src, &archive, opts).unwrap();
+    assert_eq!(info.file_count, 2);
+    assert!(info.zero_chunks >= 1);
+    assert!(info.raw_chunks >= 4);
+    assert!(info.zstd_chunks >= 4);
+
+    let reader = SzvdReader::open(&archive).unwrap();
+    let report = reader.verify_with_progress(Some(4), None, |_| {}).unwrap();
+    assert!(report.merkle_verified);
+    assert_eq!(report.files_verified, 2);
+    assert_eq!(
+        report.bytes_verified,
+        big.len() as u64 + repeated_block.len() as u64
+    );
+
+    let extracted = tmp.path().join("out");
+    szvd_extract(&reader, &extracted).unwrap();
+    assert_eq!(fs::read(extracted.join("large_stream.bin")).unwrap(), big);
+    assert_eq!(
+        fs::read(extracted.join("twin_block.bin")).unwrap(),
+        repeated_block
+    );
+}
+
+#[test]
+fn cancellation_aborts_cleanly_and_leaves_no_partial_files() {
+    let tmp = TempDir::new("cancel");
+    let src = tmp.path().join("src");
+    let archive = tmp.path().join("cancelled.szvd");
+    let valid_archive = tmp.path().join("valid.szvd");
+    fs::create_dir_all(&src).unwrap();
+
+    // Enough chunks so cancellation triggers mid-stream.
+    for i in 0..8 {
+        fs::write(
+            src.join(format!("part_{i}.bin")),
+            deterministic_bytes(256 * 1024, 100 + i),
+        )
+        .unwrap();
+    }
+
+    let cancel = CancelToken::new();
+    let opts = SzvdOptions::default()
+        .with_chunk_kib(64)
+        .unwrap()
+        .with_threads(Some(2));
+    let cancel_clone = cancel.clone();
+    let res = SzvdWriter::pack_dir_with_progress(&src, &archive, opts, Some(&cancel), |snap| {
+        if snap.phase == ProgressPhase::Packing && snap.chunks_done >= 2 {
+            cancel_clone.cancel();
+        }
+    });
+    assert!(matches!(res, Err(VfsError::Cancelled)));
+    assert!(
+        !archive.exists(),
+        "cancelled pack must not leave output file"
+    );
+    let leftovers: Vec<_> = fs::read_dir(tmp.path())
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().contains(".part."))
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "cancelled pack must clean up temp .part files: {leftovers:?}"
+    );
+
+    // Pack cleanly first, then test mid-verify cancellation.
+    SzvdWriter::pack_dir(&src, &valid_archive, opts).unwrap();
+    let reader = SzvdReader::open(&valid_archive).unwrap();
+    let verify_cancel = CancelToken::new();
+    let vc_clone = verify_cancel.clone();
+    let vres = reader.verify_with_progress(Some(2), Some(&verify_cancel), |snap| {
+        if snap.chunks_done >= 1 {
+            vc_clone.cancel();
+        }
+    });
+    assert!(matches!(vres, Err(VfsError::Cancelled)));
+}
+
+#[test]
+fn progress_callbacks_are_monotonic_and_accurate() {
+    let tmp = TempDir::new("progress");
+    let base_dir = tmp.path().join("base");
+    let updated_dir = tmp.path().join("updated");
+    let base_archive = tmp.path().join("base.szvd");
+    let delta_archive = tmp.path().join("delta.szvd");
+    fs::create_dir_all(&base_dir).unwrap();
+    fs::create_dir_all(&updated_dir).unwrap();
+
+    let f1 = deterministic_bytes(300 * 1024, 1);
+    let f2 = vec![0u8; 256 * 1024];
+    fs::write(base_dir.join("a.bin"), &f1).unwrap();
+    fs::write(base_dir.join("b.bin"), &f2).unwrap();
+
+    let opts = SzvdOptions::default()
+        .with_chunk_kib(64)
+        .unwrap()
+        .with_threads(Some(2));
+    let mut snapshots: Vec<ProgressSnapshot> = Vec::new();
+    let info = SzvdWriter::pack_dir_with_progress(&base_dir, &base_archive, opts, None, |s| {
+        snapshots.push(*s);
+    })
+    .unwrap();
+
+    assert!(snapshots.iter().any(|s| s.phase == ProgressPhase::Scanning));
+    assert!(snapshots.iter().any(|s| s.phase == ProgressPhase::Packing));
+    assert_eq!(snapshots.last().unwrap().phase, ProgressPhase::Finalizing);
+    let last = snapshots.last().unwrap();
+    assert_eq!(last.files_done, 2);
+    assert_eq!(last.files_total, 2);
+    assert_eq!(last.bytes_done, info.uncompressed_bytes);
+    assert_eq!(last.bytes_total, info.uncompressed_bytes);
+    assert_eq!(last.chunks_done, last.chunks_total);
+    for pair in snapshots.windows(2) {
+        assert!(pair[1].bytes_done >= pair[0].bytes_done);
+        assert!(pair[1].chunks_done >= pair[0].chunks_done);
+    }
+
+    // Verify progress monotonicity on base.
+    let reader = SzvdReader::open(&base_archive).unwrap();
+    let mut v_snaps = Vec::new();
+    reader
+        .verify_with_progress(Some(2), None, |s| v_snaps.push(*s))
+        .unwrap();
+    assert!(!v_snaps.is_empty());
+    let v_last = v_snaps.last().unwrap();
+    assert_eq!(v_last.phase, ProgressPhase::Verifying);
+    assert_eq!(v_last.files_done, 2);
+    assert_eq!(v_last.files_total, 2);
+    assert_eq!(v_last.bytes_done, v_last.bytes_total);
+    assert_eq!(v_last.chunks_done, v_last.chunks_total);
+    for pair in v_snaps.windows(2) {
+        assert!(pair[1].bytes_done >= pair[0].bytes_done);
+        assert!(pair[1].chunks_done >= pair[0].chunks_done);
+    }
+
+    // Delta with one unchanged file + one modified file keeps progress exact and monotonic.
+    let mut f1_mod = f1.clone();
+    f1_mod[100] ^= 0xFF;
+    fs::write(updated_dir.join("a.bin"), &f1_mod).unwrap();
+    fs::write(updated_dir.join("b.bin"), &f2).unwrap();
+
+    let mut d_snaps = Vec::new();
+    SzvdWriter::pack_delta_with_progress(&reader, &updated_dir, &delta_archive, opts, None, |s| {
+        d_snaps.push(*s);
+    })
+    .unwrap();
+    let d_last = d_snaps.last().unwrap();
+    assert_eq!(d_last.files_done, 2);
+    assert_eq!(d_last.files_total, 2);
+    assert_eq!(d_last.bytes_done, d_last.bytes_total);
+    assert_eq!(d_last.chunks_done, d_last.chunks_total);
+    for pair in d_snaps.windows(2) {
+        assert!(pair[1].bytes_done >= pair[0].bytes_done);
+    }
+
+    // Combined delta+base verify progress is monotonic across both layers.
+    let delta_reader = SzvdReader::open(&delta_archive).unwrap();
+    let mut vb_snaps = Vec::new();
+    delta_reader
+        .verify_with_base_progress(&reader, Some(2), None, |s| vb_snaps.push(*s))
+        .unwrap();
+    let vb_last = vb_snaps.last().unwrap();
+    assert_eq!(vb_last.bytes_done, vb_last.bytes_total);
+    assert_eq!(vb_last.chunks_done, vb_last.chunks_total);
+    for pair in vb_snaps.windows(2) {
+        assert!(pair[1].bytes_done >= pair[0].bytes_done);
+        assert!(pair[1].chunks_done >= pair[0].chunks_done);
+    }
 }
