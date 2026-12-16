@@ -1,13 +1,18 @@
 //! CLI for `.szvd` v1 seekable Zstd virtual disk containers.
 
+use std::io::{self, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use nyxia_vfs::{
-    LayeredVfs, SzvdInfo, SzvdOptions, SzvdReader, SzvdWriter, TitleVfs, szvd_extract,
+    LayeredVfs, MAX_THREADS, ProgressPhase, ProgressSnapshot, SzvdInfo, SzvdOptions, SzvdReader,
+    SzvdWriter, TitleVfs, szvd_extract,
 };
+
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(250);
 
 #[derive(Debug, Parser)]
 #[command(
@@ -15,6 +20,10 @@ use nyxia_vfs::{
     about = "Manage .szvd v1 seekable Zstd virtual disks"
 )]
 struct Cli {
+    /// Suppress live progress output on stderr.
+    #[arg(short = 'q', long = "quiet", global = true)]
+    quiet: bool,
+
     #[command(subcommand)]
     command: Command,
 }
@@ -31,12 +40,15 @@ enum Command {
         /// Chunk size in KiB (64, 128, or 256).
         #[arg(long = "chunk-kib", default_value_t = 128, value_parser = parse_chunk_kib)]
         chunk_kib: u32,
-        /// Zstd compression level (3..=19).
+        /// Zstd compression level (1..=19).
         #[arg(long = "level", default_value_t = 3, value_parser = parse_level)]
         level: i32,
         /// Align physical chunk offsets to 4096-byte boundaries.
         #[arg(long = "align-4k")]
         align_4k: bool,
+        /// Worker thread count (defaults to available CPU parallelism).
+        #[arg(long = "threads", value_parser = parse_threads)]
+        threads: Option<usize>,
     },
     /// Create a delta .szvd overlay against a base .szvd container.
     Delta {
@@ -48,9 +60,12 @@ enum Command {
         /// Output delta .szvd path.
         #[arg(short = 'o', long = "output")]
         output: PathBuf,
-        /// Zstd compression level (3..=19).
+        /// Zstd compression level (1..=19).
         #[arg(long = "level", default_value_t = 3, value_parser = parse_level)]
         level: i32,
+        /// Worker thread count (defaults to available CPU parallelism).
+        #[arg(long = "threads", value_parser = parse_threads)]
+        threads: Option<usize>,
     },
     /// Verify header/footer CRC-32C, BLAKE3 Merkle tree, and chunk payloads.
     Verify {
@@ -59,6 +74,9 @@ enum Command {
         /// Optional base .szvd container when verifying a delta layer.
         #[arg(long = "base")]
         base: Option<PathBuf>,
+        /// Worker thread count (defaults to available CPU parallelism).
+        #[arg(long = "threads", value_parser = parse_threads)]
+        threads: Option<usize>,
     },
     /// Print container header, chunk stats, and root digest.
     Info {
@@ -94,15 +112,185 @@ fn parse_level(s: &str) -> Result<i32, String> {
     let val: i32 = s
         .parse()
         .map_err(|_| format!("invalid integer '{s}' for --level"))?;
-    if (3..=19).contains(&val) {
+    if (1..=19).contains(&val) {
         Ok(val)
     } else {
-        Err(format!("unsupported --level {val}: expected 3..=19"))
+        Err(format!("unsupported --level {val}: expected 1..=19"))
+    }
+}
+
+fn parse_threads(s: &str) -> Result<usize, String> {
+    let val: usize = s
+        .parse()
+        .map_err(|_| format!("invalid integer '{s}' for --threads"))?;
+    if (1..=MAX_THREADS).contains(&val) {
+        Ok(val)
+    } else {
+        Err(format!(
+            "unsupported --threads {val}: expected 1..={MAX_THREADS}"
+        ))
+    }
+}
+
+struct ProgressPrinter {
+    quiet: bool,
+    is_pack: bool,
+    transfer_start: Option<Instant>,
+    last_print: Option<Instant>,
+    last_phase: Option<ProgressPhase>,
+    last_line_len: usize,
+    last_snapshot: Option<ProgressSnapshot>,
+}
+
+impl ProgressPrinter {
+    fn new(quiet: bool, is_pack: bool) -> Self {
+        Self {
+            quiet,
+            is_pack,
+            transfer_start: None,
+            last_print: None,
+            last_phase: None,
+            last_line_len: 0,
+            last_snapshot: None,
+        }
+    }
+
+    fn update(&mut self, snap: &ProgressSnapshot) {
+        if self.quiet {
+            return;
+        }
+        if matches!(
+            snap.phase,
+            ProgressPhase::Packing | ProgressPhase::Verifying
+        ) && self.transfer_start.is_none()
+        {
+            self.transfer_start = Some(Instant::now());
+        }
+        self.last_snapshot = Some(*snap);
+
+        let phase_changed = self.last_phase != Some(snap.phase);
+        let due = self
+            .last_print
+            .is_none_or(|t| t.elapsed() >= PROGRESS_INTERVAL);
+        if !phase_changed && !due {
+            return;
+        }
+        self.emit_line(snap, false);
+        self.last_print = Some(Instant::now());
+        self.last_phase = Some(snap.phase);
+    }
+
+    fn finish(&mut self) {
+        if self.quiet {
+            return;
+        }
+        if let Some(snap) = self.last_snapshot {
+            self.emit_line(&snap, true);
+        }
+    }
+
+    fn emit_line(&mut self, snap: &ProgressSnapshot, newline: bool) {
+        let phase_label = match snap.phase {
+            ProgressPhase::Scanning => "scan",
+            ProgressPhase::Packing => "pack",
+            ProgressPhase::Finalizing => "finalize",
+            ProgressPhase::Verifying => "verify",
+        };
+        let pct = if snap.bytes_total > 0 {
+            (snap.bytes_done as f64 / snap.bytes_total as f64) * 100.0
+        } else if matches!(
+            snap.phase,
+            ProgressPhase::Finalizing | ProgressPhase::Verifying
+        ) {
+            100.0
+        } else {
+            0.0
+        };
+
+        let elapsed_secs = self
+            .transfer_start
+            .map_or(0.0, |t| t.elapsed().as_secs_f64());
+        let mb_per_sec = if elapsed_secs > 0.001 && snap.bytes_done > 0 {
+            (snap.bytes_done as f64) / (1_000_000.0 * elapsed_secs)
+        } else {
+            0.0
+        };
+
+        let eta = if snap.bytes_total > 0 && snap.bytes_done >= snap.bytes_total {
+            "00:00".to_string()
+        } else if snap.bytes_done > 0 && elapsed_secs > 0.05 && snap.bytes_total > snap.bytes_done {
+            let rate = (snap.bytes_done as f64) / elapsed_secs;
+            let rem = ((snap.bytes_total - snap.bytes_done) as f64) / rate;
+            format_eta(rem)
+        } else {
+            "--:--".to_string()
+        };
+
+        let mut line = if self.is_pack {
+            let ratio_pct = if snap.bytes_done > 0 {
+                (snap.written_bytes as f64 / snap.bytes_done as f64) * 100.0
+            } else {
+                100.0
+            };
+            format!(
+                "[{phase_label}] {pct:5.1}% | {} / {} | {mb_per_sec:6.1} MB/s | ratio {ratio_pct:5.1}% | ETA {eta}",
+                format_iec_bytes(snap.bytes_done),
+                format_iec_bytes(snap.bytes_total),
+            )
+        } else {
+            format!(
+                "[{phase_label}] {pct:5.1}% | {} / {} | {mb_per_sec:6.1} MB/s | ETA {eta}",
+                format_iec_bytes(snap.bytes_done),
+                format_iec_bytes(snap.bytes_total),
+            )
+        };
+
+        let cur_len = line.len();
+        if cur_len < self.last_line_len {
+            line.push_str(&" ".repeat(self.last_line_len - cur_len));
+        }
+        self.last_line_len = cur_len;
+
+        if newline {
+            eprintln!("\r{line}");
+        } else {
+            eprint!("\r{line}");
+            let _ = io::stderr().flush();
+        }
+    }
+}
+
+fn format_iec_bytes(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GIB {
+        format!("{:.2} GiB", b / GIB)
+    } else if b >= MIB {
+        format!("{:.1} MiB", b / MIB)
+    } else if b >= KIB {
+        format!("{:.1} KiB", b / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn format_eta(seconds: f64) -> String {
+    let total = seconds.round().max(0.0) as u64;
+    let hours = total / 3600;
+    let mins = (total % 3600) / 60;
+    let secs = total % 60;
+    if hours > 0 {
+        format!("{hours:02}:{mins:02}:{secs:02}")
+    } else {
+        format!("{mins:02}:{secs:02}")
     }
 }
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    let quiet = cli.quiet;
     match cli.command {
         Command::Pack {
             input_dir,
@@ -110,12 +298,20 @@ fn main() -> Result<()> {
             chunk_kib,
             level,
             align_4k,
+            threads,
         } => {
-            let mut opts = SzvdOptions::default().with_chunk_kib(chunk_kib)?;
+            let mut opts = SzvdOptions::default()
+                .with_chunk_kib(chunk_kib)?
+                .with_threads(threads);
             opts.zstd_level = level;
             opts.align_4k = align_4k;
-            let info = SzvdWriter::pack_dir(&input_dir, &output, opts)
+            let mut printer = ProgressPrinter::new(quiet, true);
+            let info =
+                SzvdWriter::pack_dir_with_progress(&input_dir, &output, opts, None, |snap| {
+                    printer.update(snap);
+                })
                 .with_context(|| format!("failed to pack {}", input_dir.display()))?;
+            printer.finish();
             println!(
                 "packed {} -> {} ({} files, {} chunks, {} -> {} bytes)",
                 input_dir.display(),
@@ -131,14 +327,28 @@ fn main() -> Result<()> {
             updated_dir,
             output,
             level,
+            threads,
         } => {
             let base_reader = SzvdReader::open(&base)
                 .with_context(|| format!("failed to open base {}", base.display()))?;
             let base_info = base_reader.info();
-            let mut opts = SzvdOptions::default().with_chunk_kib(base_info.chunk_size / 1024)?;
+            let mut opts = SzvdOptions::default()
+                .with_chunk_kib(base_info.chunk_size / 1024)?
+                .with_threads(threads);
             opts.zstd_level = level;
-            let info = SzvdWriter::pack_delta(&base_reader, &updated_dir, &output, opts)
-                .with_context(|| format!("failed to create delta {}", output.display()))?;
+            let mut printer = ProgressPrinter::new(quiet, true);
+            let info = SzvdWriter::pack_delta_with_progress(
+                &base_reader,
+                &updated_dir,
+                &output,
+                opts,
+                None,
+                |snap| {
+                    printer.update(snap);
+                },
+            )
+            .with_context(|| format!("failed to create delta {}", output.display()))?;
+            printer.finish();
             println!(
                 "delta {} (base {}) -> {} ({} files, {} whiteouts, {} parent_refs, {} bytes)",
                 updated_dir.display(),
@@ -150,17 +360,27 @@ fn main() -> Result<()> {
                 info.container_bytes
             );
         }
-        Command::Verify { file, base } => {
+        Command::Verify {
+            file,
+            base,
+            threads,
+        } => {
             let reader = SzvdReader::open(&file)
                 .with_context(|| format!("failed to open {}", file.display()))?;
+            let mut printer = ProgressPrinter::new(quiet, false);
             let report = match base {
                 Some(base_path) => {
                     let base_reader = SzvdReader::open(&base_path)
                         .with_context(|| format!("failed to open base {}", base_path.display()))?;
-                    reader.verify_with_base(&base_reader)?
+                    reader.verify_with_base_progress(&base_reader, threads, None, |snap| {
+                        printer.update(snap);
+                    })?
                 }
-                None => reader.verify()?,
+                None => reader.verify_with_progress(threads, None, |snap| {
+                    printer.update(snap);
+                })?,
             };
+            printer.finish();
             println!(
                 "verified {}: {} files, {} chunks, {} bytes, merkle={}, root={}",
                 file.display(),

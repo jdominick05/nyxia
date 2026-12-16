@@ -157,3 +157,113 @@ fn cli_exercises_all_five_subcommands() {
     assert_eq!(fs::read(out_dir.join("added.txt")).unwrap(), b"hello nyxia");
     assert!(!out_dir.join("remove_me.txt").exists());
 }
+
+#[test]
+fn cli_supports_level_1_threads_and_quiet_flags() {
+    let tmp = TempDir::new("fast-flags");
+    let base_dir = tmp.path().join("base");
+    let updated_dir = tmp.path().join("updated");
+    let base_szvd = tmp.path().join("base.szvd");
+    let patch_szvd = tmp.path().join("patch.szvd");
+
+    fs::create_dir_all(&base_dir).unwrap();
+    fs::create_dir_all(&updated_dir).unwrap();
+
+    let payload = vec![0x33u8; 512 * 1024];
+    let mut modified = payload.clone();
+    modified[0] ^= 0xFF;
+
+    fs::write(base_dir.join("data.bin"), &payload).unwrap();
+    fs::write(updated_dir.join("data.bin"), &modified).unwrap();
+
+    // 1. pack with --level 1 --threads 2 --quiet
+    let out = Command::new(bin())
+        .args(["pack"])
+        .arg(&base_dir)
+        .arg("-o")
+        .arg(&base_szvd)
+        .args(["--level", "1", "--threads", "2", "--quiet"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "quiet fast pack failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        out.stderr.is_empty(),
+        "expected empty stderr with --quiet, got: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // 2. delta with --level 1 --threads 2 -q
+    let out = Command::new(bin())
+        .args(["-q", "delta", "--base"])
+        .arg(&base_szvd)
+        .arg(&updated_dir)
+        .arg("-o")
+        .arg(&patch_szvd)
+        .args(["--level", "1", "--threads", "2"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "quiet fast delta failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.stderr.is_empty());
+
+    // 3. verify with --threads 2 --quiet and without --quiet
+    let out = Command::new(bin())
+        .args(["verify"])
+        .arg(&patch_szvd)
+        .arg("--base")
+        .arg(&base_szvd)
+        .args(["--threads", "2", "--quiet"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert!(out.stderr.is_empty());
+
+    let out_noisy = Command::new(bin())
+        .args(["verify"])
+        .arg(&base_szvd)
+        .args(["--threads", "2"])
+        .output()
+        .unwrap();
+    assert!(out_noisy.status.success());
+    let stderr_text = String::from_utf8_lossy(&out_noisy.stderr);
+    assert!(
+        stderr_text.contains("[verify]") && stderr_text.contains("100.0%"),
+        "expected live verify progress on stderr, got: {stderr_text}"
+    );
+
+    // 4. invalid --threads 0, --threads 999999, and --level 0 are rejected cleanly
+    let bad_threads_zero = Command::new(bin())
+        .args(["verify"])
+        .arg(&base_szvd)
+        .args(["--threads", "0"])
+        .output()
+        .unwrap();
+    assert!(!bad_threads_zero.status.success());
+
+    let bad_threads_huge = Command::new(bin())
+        .args(["pack"])
+        .arg(&base_dir)
+        .arg("-o")
+        .arg(&base_szvd)
+        .args(["--threads", "999999"])
+        .output()
+        .unwrap();
+    assert!(!bad_threads_huge.status.success());
+
+    let bad_level = Command::new(bin())
+        .args(["pack"])
+        .arg(&base_dir)
+        .arg("-o")
+        .arg(&base_szvd)
+        .args(["--level", "0"])
+        .output()
+        .unwrap();
+    assert!(!bad_level.status.success());
+}

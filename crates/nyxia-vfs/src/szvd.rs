@@ -1,14 +1,19 @@
 //! `.szvd` v1 seekable Zstd virtual disk reader, writer, and integrity verifier.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use crate::crc32c::crc32c;
 use crate::error::{VfsError, VfsResult};
 use crate::path::{CaseIndex, ancestors, normalize_path, split_parent};
+use crate::progress::{CancelToken, ProgressPhase, ProgressSnapshot};
+use crate::szvd_pipeline::{
+    is_cancelled, resolve_threads, verify_chunks_parallel, write_container_with_progress,
+};
 use crate::vfs::{
     TitleVfs, VerifyReport, VfsDirEntry, VfsFileHandle, VfsMetadata, VfsNodeKind, next_vfs_id,
     pread_exact,
@@ -35,7 +40,9 @@ const KNOWN_FLAGS_MASK: u16 = FLAG_HAS_MERKLE | FLAG_ALIGN_4K | FLAG_DELTA_LAYER
 
 const DEFAULT_CHUNK_SHIFT: u8 = 17; // 128 KiB
 const DEFAULT_ZSTD_LEVEL: i32 = 3;
-const RAW_THRESHOLD_PCT: usize = 98;
+pub(crate) const RAW_THRESHOLD_PCT: usize = 98;
+/// Maximum allowed worker thread count for `.szvd` pack and verify operations.
+pub const MAX_THREADS: usize = 256;
 const MAX_METADATA_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_ENTRY_COUNT: usize = 16 * 1024 * 1024;
 const MAX_CHUNK_COUNT: usize = 64 * 1024 * 1024;
@@ -51,6 +58,8 @@ pub struct SzvdOptions {
     pub has_merkle: bool,
     /// Align physical chunk offsets to 4096 bytes (`FLAG_ALIGN_4K`).
     pub align_4k: bool,
+    /// Worker thread count for chunk hashing and compression (`None` = auto, `1..=256`).
+    pub threads: Option<usize>,
 }
 
 impl Default for SzvdOptions {
@@ -60,6 +69,7 @@ impl Default for SzvdOptions {
             zstd_level: DEFAULT_ZSTD_LEVEL,
             has_merkle: true,
             align_4k: false,
+            threads: None,
         }
     }
 }
@@ -80,7 +90,14 @@ impl SzvdOptions {
         Ok(self)
     }
 
-    fn validate(self) -> VfsResult<()> {
+    /// Set the worker thread count (`None` uses available parallelism).
+    #[must_use]
+    pub const fn with_threads(mut self, threads: Option<usize>) -> Self {
+        self.threads = threads;
+        self
+    }
+
+    pub(crate) fn validate(self) -> VfsResult<()> {
         if !(16..=18).contains(&self.chunk_shift) {
             return Err(VfsError::InvalidFormat(format!(
                 "unsupported chunk_shift {} (expected 16, 17, or 18)",
@@ -93,10 +110,17 @@ impl SzvdOptions {
                 self.zstd_level
             )));
         }
+        if let Some(threads) = self.threads
+            && !(1..=MAX_THREADS).contains(&threads)
+        {
+            return Err(VfsError::InvalidFormat(format!(
+                "unsupported thread count {threads} (expected 1..={MAX_THREADS})"
+            )));
+        }
         Ok(())
     }
 
-    const fn chunk_size(self) -> usize {
+    pub(crate) const fn chunk_size(self) -> usize {
         1usize << self.chunk_shift
     }
 }
@@ -144,7 +168,7 @@ pub struct ChunkEntry {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
-enum ManifestKind {
+pub(crate) enum ManifestKind {
     File = 0,
     Directory = 1,
     Whiteout = 2,
@@ -164,12 +188,12 @@ impl ManifestKind {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct ManifestEntry {
-    kind: ManifestKind,
-    attributes: u32,
-    size: u64,
-    path: String,
-    chunk_indices: Vec<u32>,
+pub(crate) struct ManifestEntry {
+    pub(crate) kind: ManifestKind,
+    pub(crate) attributes: u32,
+    pub(crate) size: u64,
+    pub(crate) path: String,
+    pub(crate) chunk_indices: Vec<u32>,
 }
 
 /// Summary metadata for an `.szvd` container.
@@ -210,21 +234,21 @@ pub struct SzvdInfo {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct ParsedHeader {
-    flags: u16,
-    chunk_shift: u8,
-    parent_root_hash: [u8; 32],
+pub(crate) struct ParsedHeader {
+    pub(crate) flags: u16,
+    pub(crate) chunk_shift: u8,
+    pub(crate) parent_root_hash: [u8; 32],
 }
 
 #[derive(Debug, Clone, Copy)]
-struct ParsedFooter {
-    manifest_offset: u64,
-    manifest_len: u64,
-    chunk_table_offset: u64,
-    chunk_table_len: u64,
-    merkle_offset: u64,
-    merkle_len: u64,
-    root_hash: [u8; 32],
+pub(crate) struct ParsedFooter {
+    pub(crate) manifest_offset: u64,
+    pub(crate) manifest_len: u64,
+    pub(crate) chunk_table_offset: u64,
+    pub(crate) chunk_table_len: u64,
+    pub(crate) merkle_offset: u64,
+    pub(crate) merkle_len: u64,
+    pub(crate) root_hash: [u8; 32],
 }
 
 /// Builder/writer for `.szvd` v1 base and delta containers.
@@ -237,7 +261,29 @@ impl SzvdWriter {
         output_path: impl AsRef<Path>,
         options: SzvdOptions,
     ) -> VfsResult<SzvdInfo> {
-        Self::write_internal(input_dir.as_ref(), output_path.as_ref(), options, None)
+        Self::pack_dir_with_progress(input_dir, output_path, options, None, |_| {})
+    }
+
+    /// Pack a host directory tree into a base `.szvd` v1 container with
+    /// streaming progress updates and optional cancellation.
+    pub fn pack_dir_with_progress<F>(
+        input_dir: impl AsRef<Path>,
+        output_path: impl AsRef<Path>,
+        options: SzvdOptions,
+        cancel: Option<&CancelToken>,
+        on_progress: F,
+    ) -> VfsResult<SzvdInfo>
+    where
+        F: FnMut(&ProgressSnapshot),
+    {
+        write_container_with_progress(
+            input_dir.as_ref(),
+            output_path.as_ref(),
+            options,
+            None,
+            cancel,
+            on_progress,
+        )
     }
 
     /// Pack `updated_dir` as a delta `.szvd` layer against `base`.
@@ -251,409 +297,43 @@ impl SzvdWriter {
         output_path: impl AsRef<Path>,
         options: SzvdOptions,
     ) -> VfsResult<SzvdInfo> {
-        Self::write_internal(
+        Self::pack_delta_with_progress(base, updated_dir, output_path, options, None, |_| {})
+    }
+
+    /// Pack `updated_dir` as a delta `.szvd` layer against `base` with
+    /// streaming progress updates and optional cancellation.
+    pub fn pack_delta_with_progress<F>(
+        base: &SzvdReader,
+        updated_dir: impl AsRef<Path>,
+        output_path: impl AsRef<Path>,
+        options: SzvdOptions,
+        cancel: Option<&CancelToken>,
+        on_progress: F,
+    ) -> VfsResult<SzvdInfo>
+    where
+        F: FnMut(&ProgressSnapshot),
+    {
+        write_container_with_progress(
             updated_dir.as_ref(),
             output_path.as_ref(),
             options,
             Some(base),
+            cancel,
+            on_progress,
         )
     }
-
-    fn write_internal(
-        input_dir: &Path,
-        output_path: &Path,
-        options: SzvdOptions,
-        base: Option<&SzvdReader>,
-    ) -> VfsResult<SzvdInfo> {
-        options.validate()?;
-        let meta = fs::metadata(input_dir)?;
-        if !meta.is_dir() {
-            return Err(VfsError::KindMismatch {
-                path: input_dir.display().to_string(),
-                expected: "directory",
-            });
-        }
-
-        if let Some(parent) = output_path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent)?;
-        }
-
-        let collected = collect_input_tree(input_dir)?;
-
-        let mut flags = 0u16;
-        if options.has_merkle {
-            flags |= FLAG_HAS_MERKLE;
-        }
-        if options.align_4k {
-            flags |= FLAG_ALIGN_4K;
-        }
-        let parent_root_hash = if let Some(base_reader) = base {
-            flags |= FLAG_DELTA_LAYER;
-            base_reader.footer.root_hash
-        } else {
-            [0u8; 32]
-        };
-
-        let file = File::create(output_path)?;
-        let mut writer = BufWriter::new(file);
-
-        let header_bytes = encode_header(flags, options.chunk_shift, parent_root_hash);
-        writer.write_all(&header_bytes)?;
-        let mut cursor: u64 = HEADER_SIZE as u64;
-        if options.align_4k {
-            let pad_len = (4096 - (cursor % 4096)) % 4096;
-            if pad_len > 0 {
-                write_zeros(&mut writer, pad_len)?;
-                cursor += pad_len;
-            }
-        }
-
-        let chunk_size = options.chunk_size();
-        let mut chunk_table: Vec<ChunkEntry> = Vec::new();
-        let mut zero_dedup: HashMap<(u32, [u8; 32]), u32> = HashMap::new();
-        let mut parent_dedup: HashMap<(u32, [u8; 32]), u32> = HashMap::new();
-        let mut payload_dedup: HashMap<(u32, [u8; 32]), u32> = HashMap::new();
-        let mut manifest: Vec<ManifestEntry> = Vec::new();
-
-        // Track visited normalized paths (exact and lowercase) to emit whiteouts in delta mode.
-        let mut present_paths: BTreeSet<String> = BTreeSet::new();
-        let mut present_lower: BTreeSet<String> = BTreeSet::new();
-
-        for item in &collected {
-            present_paths.insert(item.norm_path.clone());
-            present_lower.insert(item.norm_path.to_lowercase());
-        }
-
-        for item in collected {
-            match item.kind {
-                VfsNodeKind::Directory => {
-                    if let Some(base_reader) = base
-                        && let Ok(base_meta) = base_reader.stat(&item.norm_path)
-                        && base_meta.kind == VfsNodeKind::Directory
-                        && base_meta.attributes == item.attributes
-                    {
-                        continue;
-                    }
-                    manifest.push(ManifestEntry {
-                        kind: ManifestKind::Directory,
-                        attributes: item.attributes,
-                        size: 0,
-                        path: item.norm_path,
-                        chunk_indices: Vec::new(),
-                    });
-                }
-                VfsNodeKind::File => {
-                    let bytes = fs::read(&item.host_path)?;
-                    let file_size = bytes.len() as u64;
-
-                    // Precompute chunk hashes so untouched files in delta mode can be skipped cleanly.
-                    let mut chunk_slices: Vec<(&[u8], [u8; 32])> = Vec::new();
-                    for slice in bytes.chunks(chunk_size) {
-                        let hash = *blake3::hash(slice).as_bytes();
-                        chunk_slices.push((slice, hash));
-                    }
-
-                    if let Some(base_reader) = base
-                        && base_file_unchanged(
-                            base_reader,
-                            &item.norm_path,
-                            file_size,
-                            item.attributes,
-                            &chunk_slices,
-                        )
-                    {
-                        continue;
-                    }
-
-                    let mut chunk_indices = Vec::with_capacity(chunk_slices.len());
-                    for (slice, hash) in chunk_slices {
-                        let raw_len = slice.len() as u32;
-                        if slice.iter().all(|&b| b == 0) {
-                            let idx = if let Some(&existing) = zero_dedup.get(&(raw_len, hash)) {
-                                existing
-                            } else {
-                                let idx = u32::try_from(chunk_table.len()).map_err(|_| {
-                                    VfsError::InvalidFormat("chunk count exceeds u32".into())
-                                })?;
-                                chunk_table.push(ChunkEntry {
-                                    phys_offset: 0,
-                                    phys_len: 0,
-                                    raw_len,
-                                    kind: ChunkKind::Zero,
-                                    blake3: hash,
-                                });
-                                zero_dedup.insert((raw_len, hash), idx);
-                                idx
-                            };
-                            chunk_indices.push(idx);
-                            continue;
-                        }
-
-                        if let Some(base_reader) = base
-                            && base_reader.has_chunk_hash(&hash, raw_len)
-                        {
-                            let idx = if let Some(&existing) = parent_dedup.get(&(raw_len, hash)) {
-                                existing
-                            } else {
-                                let idx = u32::try_from(chunk_table.len()).map_err(|_| {
-                                    VfsError::InvalidFormat("chunk count exceeds u32".into())
-                                })?;
-                                chunk_table.push(ChunkEntry {
-                                    phys_offset: 0,
-                                    phys_len: 0,
-                                    raw_len,
-                                    kind: ChunkKind::ParentRef,
-                                    blake3: hash,
-                                });
-                                parent_dedup.insert((raw_len, hash), idx);
-                                idx
-                            };
-                            chunk_indices.push(idx);
-                            continue;
-                        }
-
-                        let idx = if let Some(&existing) = payload_dedup.get(&(raw_len, hash)) {
-                            existing
-                        } else {
-                            if options.align_4k {
-                                let pad_len = (4096 - (cursor % 4096)) % 4096;
-                                if pad_len > 0 {
-                                    write_zeros(&mut writer, pad_len)?;
-                                    cursor += pad_len;
-                                }
-                            }
-                            let compressed = zstd::bulk::compress(slice, options.zstd_level)
-                                .map_err(|e| {
-                                    VfsError::InvalidFormat(format!("zstd compress failed: {e}"))
-                                })?;
-                            let (kind, payload_slice): (ChunkKind, &[u8]) =
-                                if compressed.len() * 100 >= slice.len() * RAW_THRESHOLD_PCT {
-                                    (ChunkKind::Raw, slice)
-                                } else {
-                                    (ChunkKind::Zstd, &compressed)
-                                };
-                            let phys_offset = cursor;
-                            let phys_len = u32::try_from(payload_slice.len()).map_err(|_| {
-                                VfsError::InvalidFormat("chunk payload exceeds u32".into())
-                            })?;
-                            writer.write_all(payload_slice)?;
-                            cursor += u64::from(phys_len);
-
-                            let idx = u32::try_from(chunk_table.len()).map_err(|_| {
-                                VfsError::InvalidFormat("chunk count exceeds u32".into())
-                            })?;
-                            chunk_table.push(ChunkEntry {
-                                phys_offset,
-                                phys_len,
-                                raw_len,
-                                kind,
-                                blake3: hash,
-                            });
-                            payload_dedup.insert((raw_len, hash), idx);
-                            idx
-                        };
-                        chunk_indices.push(idx);
-                    }
-
-                    manifest.push(ManifestEntry {
-                        kind: ManifestKind::File,
-                        attributes: item.attributes,
-                        size: file_size,
-                        path: item.norm_path,
-                        chunk_indices,
-                    });
-                }
-            }
-        }
-
-        if let Some(base_reader) = base {
-            for entry in &base_reader.manifest {
-                if entry.kind == ManifestKind::Whiteout {
-                    continue;
-                }
-                let lower = entry.path.to_lowercase();
-                if !present_paths.contains(&entry.path) && !present_lower.contains(&lower) {
-                    manifest.push(ManifestEntry {
-                        kind: ManifestKind::Whiteout,
-                        attributes: 0,
-                        size: 0,
-                        path: entry.path.clone(),
-                        chunk_indices: Vec::new(),
-                    });
-                }
-            }
-        }
-
-        manifest.sort_by(|a, b| {
-            a.path
-                .cmp(&b.path)
-                .then_with(|| (a.kind as u8).cmp(&(b.kind as u8)))
-        });
-
-        let chunk_table_raw = encode_chunk_table(&chunk_table)?;
-        let chunk_table_bytes = zstd::bulk::compress(&chunk_table_raw, options.zstd_level)
-            .map_err(|e| VfsError::InvalidFormat(format!("zstd chunk table failed: {e}")))?;
-
-        let manifest_raw = encode_manifest(&manifest)?;
-        let manifest_bytes = zstd::bulk::compress(&manifest_raw, options.zstd_level)
-            .map_err(|e| VfsError::InvalidFormat(format!("zstd manifest failed: {e}")))?;
-
-        let merkle_bytes = if options.has_merkle {
-            encode_merkle_section(&chunk_table)
-        } else {
-            Vec::new()
-        };
-
-        let chunk_table_offset = cursor;
-        let chunk_table_len = chunk_table_bytes.len() as u64;
-        writer.write_all(&chunk_table_bytes)?;
-        cursor += chunk_table_len;
-
-        let manifest_offset = cursor;
-        let manifest_len = manifest_bytes.len() as u64;
-        writer.write_all(&manifest_bytes)?;
-        cursor += manifest_len;
-
-        let (merkle_offset, merkle_len) = if options.has_merkle {
-            let off = cursor;
-            let len = merkle_bytes.len() as u64;
-            writer.write_all(&merkle_bytes)?;
-            cursor += len;
-            (off, len)
-        } else {
-            (0, 0)
-        };
-
-        let mut root_hasher = blake3::Hasher::new();
-        root_hasher.update(&chunk_table_bytes);
-        root_hasher.update(&manifest_bytes);
-        root_hasher.update(&merkle_bytes);
-        let root_hash = *root_hasher.finalize().as_bytes();
-
-        let footer_bytes = encode_footer(&ParsedFooter {
-            manifest_offset,
-            manifest_len,
-            chunk_table_offset,
-            chunk_table_len,
-            merkle_offset,
-            merkle_len,
-            root_hash,
-        });
-        writer.write_all(&footer_bytes)?;
-        cursor += FOOTER_SIZE as u64;
-        writer.flush()?;
-        drop(writer);
-
-        Ok(build_info(
-            flags,
-            options.chunk_shift,
-            parent_root_hash,
-            root_hash,
-            &chunk_table,
-            &manifest,
-            cursor,
-        ))
-    }
-}
-
-fn base_file_unchanged(
-    base: &SzvdReader,
-    norm_path: &str,
-    file_size: u64,
-    attributes: u32,
-    chunks: &[(&[u8], [u8; 32])],
-) -> bool {
-    let Some((_, &entry_idx)) = base.active_index.get(norm_path) else {
-        return false;
-    };
-    let base_entry = &base.manifest[entry_idx];
-    if base_entry.kind != ManifestKind::File
-        || base_entry.path != norm_path
-        || base_entry.size != file_size
-        || base_entry.attributes != attributes
-        || base_entry.chunk_indices.len() != chunks.len()
-    {
-        return false;
-    }
-    for (&chunk_idx, &(slice, hash)) in base_entry.chunk_indices.iter().zip(chunks.iter()) {
-        let Some(base_chunk) = base.chunk_table.get(chunk_idx as usize) else {
-            return false;
-        };
-        if base_chunk.raw_len as usize != slice.len() || base_chunk.blake3 != hash {
-            return false;
-        }
-    }
-    true
-}
-
-struct CollectedInput {
-    norm_path: String,
-    host_path: PathBuf,
-    kind: VfsNodeKind,
-    attributes: u32,
-}
-
-fn collect_input_tree(root: &Path) -> VfsResult<Vec<CollectedInput>> {
-    let mut out = Vec::new();
-    collect_input_rec(root, "", &mut out)?;
-    out.sort_by(|a, b| a.norm_path.cmp(&b.norm_path));
-    Ok(out)
-}
-
-fn collect_input_rec(dir: &Path, prefix: &str, out: &mut Vec<CollectedInput>) -> VfsResult<()> {
-    let mut entries = Vec::new();
-    for res in fs::read_dir(dir)? {
-        let entry = res?;
-        let name = entry
-            .file_name()
-            .into_string()
-            .map_err(|_| VfsError::InvalidPath("non-UTF-8 filename in input dir".to_string()))?;
-        let host_path = entry.path();
-        let meta = fs::metadata(&host_path)?;
-        entries.push((name, host_path, meta));
-    }
-    entries.sort_by(|a, b| a.0.cmp(&b.0));
-
-    for (name, host_path, meta) in entries {
-        let norm_path = if prefix.is_empty() {
-            name
-        } else {
-            format!("{prefix}/{name}")
-        };
-        let norm_path = normalize_path(&norm_path)?;
-        let attributes = u32::from(meta.permissions().readonly());
-        if meta.is_dir() {
-            out.push(CollectedInput {
-                norm_path: norm_path.clone(),
-                host_path: host_path.clone(),
-                kind: VfsNodeKind::Directory,
-                attributes,
-            });
-            collect_input_rec(&host_path, &norm_path, out)?;
-        } else if meta.is_file() {
-            out.push(CollectedInput {
-                norm_path,
-                host_path,
-                kind: VfsNodeKind::File,
-                attributes,
-            });
-        }
-    }
-    Ok(())
 }
 
 /// Read-only, lock-free thread-safe `.szvd` v1 container reader.
 pub struct SzvdReader {
     vfs_id: u64,
-    file: File,
+    pub(crate) file: File,
     file_len: u64,
-    header: ParsedHeader,
-    footer: ParsedFooter,
-    chunk_table: Vec<ChunkEntry>,
-    manifest: Vec<ManifestEntry>,
-    active_index: CaseIndex<usize>,
+    pub(crate) header: ParsedHeader,
+    pub(crate) footer: ParsedFooter,
+    pub(crate) chunk_table: Vec<ChunkEntry>,
+    pub(crate) manifest: Vec<ManifestEntry>,
+    pub(crate) active_index: CaseIndex<usize>,
     whiteout_index: CaseIndex<()>,
     children: BTreeMap<String, Vec<usize>>,
     chunk_by_hash: HashMap<([u8; 32], u32), usize>,
@@ -870,8 +550,38 @@ impl SzvdReader {
             .collect())
     }
 
+    /// Verify container integrity with multi-threaded chunk verification,
+    /// streaming progress callbacks, and optional cancellation.
+    pub fn verify_with_progress<F>(
+        &self,
+        threads: Option<usize>,
+        cancel: Option<&CancelToken>,
+        mut on_progress: F,
+    ) -> VfsResult<VerifyReport>
+    where
+        F: FnMut(&ProgressSnapshot),
+    {
+        self.verify_internal(None, threads, cancel, &mut on_progress)
+    }
+
     /// Verify a delta `.szvd` against an explicit `base` container.
     pub fn verify_with_base(&self, base: &SzvdReader) -> VfsResult<VerifyReport> {
+        self.verify_with_base_progress(base, None, None, |_| {})
+    }
+
+    /// Verify a delta `.szvd` against an explicit `base` container with
+    /// multi-threaded chunk verification, streaming progress callbacks, and
+    /// optional cancellation.
+    pub fn verify_with_base_progress<F>(
+        &self,
+        base: &SzvdReader,
+        threads: Option<usize>,
+        cancel: Option<&CancelToken>,
+        mut on_progress: F,
+    ) -> VfsResult<VerifyReport>
+    where
+        F: FnMut(&ProgressSnapshot),
+    {
         if self.header.flags & FLAG_DELTA_LAYER == 0 {
             return Err(VfsError::InvalidFormat(
                 "container is not a delta layer".into(),
@@ -882,8 +592,37 @@ impl SzvdReader {
                 "delta parent_root_hash does not match base root_hash".into(),
             ));
         }
-        let base_report = base.verify()?;
-        let self_report = self.verify_internal(Some(base))?;
+
+        let base_files = base.file_entry_count();
+        let self_files = self.file_entry_count();
+        let base_chunks = base.chunk_table.len() as u64;
+        let self_chunks = self.chunk_table.len() as u64;
+        let base_chunk_bytes = base.total_chunk_raw_bytes();
+        let self_chunk_bytes = self.total_chunk_raw_bytes();
+
+        let total_files = base_files + self_files;
+        let total_chunks = base_chunks + self_chunks;
+        let total_bytes = base_chunk_bytes + self_chunk_bytes;
+
+        let base_report = base.verify_internal(None, threads, cancel, &mut |snap| {
+            let mut combined = *snap;
+            combined.files_total = total_files;
+            combined.chunks_total = total_chunks;
+            combined.bytes_total = total_bytes;
+            on_progress(&combined);
+        })?;
+
+        let self_report = self.verify_internal(Some(base), threads, cancel, &mut |snap| {
+            let mut combined = *snap;
+            combined.files_done = base_files + snap.files_done;
+            combined.files_total = total_files;
+            combined.chunks_done = base_chunks + snap.chunks_done;
+            combined.chunks_total = total_chunks;
+            combined.bytes_done = base_chunk_bytes + snap.bytes_done;
+            combined.bytes_total = total_bytes;
+            on_progress(&combined);
+        })?;
+
         Ok(VerifyReport {
             files_verified: base_report.files_verified + self_report.files_verified,
             chunks_verified: base_report.chunks_verified + self_report.chunks_verified,
@@ -891,6 +630,17 @@ impl SzvdReader {
             root_hash: self_report.root_hash,
             merkle_verified: base_report.merkle_verified && self_report.merkle_verified,
         })
+    }
+
+    fn file_entry_count(&self) -> u64 {
+        self.manifest
+            .iter()
+            .filter(|e| e.kind == ManifestKind::File)
+            .count() as u64
+    }
+
+    fn total_chunk_raw_bytes(&self) -> u64 {
+        self.chunk_table.iter().map(|c| u64::from(c.raw_len)).sum()
     }
 
     pub(crate) fn has_chunk_hash(&self, blake3: &[u8; 32], raw_len: u32) -> bool {
@@ -1060,7 +810,20 @@ impl SzvdReader {
         }
     }
 
-    fn verify_internal(&self, base_override: Option<&SzvdReader>) -> VfsResult<VerifyReport> {
+    fn verify_internal<F>(
+        &self,
+        base_override: Option<&SzvdReader>,
+        threads: Option<usize>,
+        cancel: Option<&CancelToken>,
+        on_progress: &mut F,
+    ) -> VfsResult<VerifyReport>
+    where
+        F: FnMut(&ProgressSnapshot),
+    {
+        if is_cancelled(cancel) {
+            return Err(VfsError::Cancelled);
+        }
+        let threads = resolve_threads(threads)?;
         let base = base_override.or(self.parent.as_deref());
         let footer_offset = self.file_len - FOOTER_SIZE as u64;
 
@@ -1117,24 +880,8 @@ impl SzvdReader {
             false
         };
 
-        for chunk in &self.chunk_table {
-            match chunk.kind {
-                ChunkKind::ParentRef => {
-                    let base_reader = base.ok_or_else(|| {
-                        VfsError::InvalidFormat(
-                            "delta verification requires --base container".into(),
-                        )
-                    })?;
-                    if !base_reader.has_chunk_hash(&chunk.blake3, chunk.raw_len) {
-                        return Err(VfsError::IntegrityMismatch(
-                            "ParentRef chunk missing from base container".into(),
-                        ));
-                    }
-                }
-                _ => {
-                    let _ = self.read_local_chunk(chunk)?;
-                }
-            }
+        if is_cancelled(cancel) {
+            return Err(VfsError::Cancelled);
         }
 
         let mut files_verified = 0u64;
@@ -1145,10 +892,44 @@ impl SzvdReader {
                 bytes_verified += entry.size;
             }
         }
+        let chunk_bytes_total = self.total_chunk_raw_bytes();
+        let chunks_total = self.chunk_table.len() as u64;
+
+        let initial = ProgressSnapshot {
+            phase: ProgressPhase::Verifying,
+            files_done: 0,
+            files_total: files_verified,
+            bytes_done: 0,
+            bytes_total: chunk_bytes_total,
+            chunks_done: 0,
+            chunks_total,
+            written_bytes: 0,
+            zero_chunks: 0,
+            dedup_chunks: 0,
+            parent_ref_chunks: 0,
+        };
+
+        verify_chunks_parallel(self, base, threads, cancel, initial, |snap| {
+            on_progress(snap);
+        })?;
+
+        on_progress(&ProgressSnapshot {
+            phase: ProgressPhase::Verifying,
+            files_done: files_verified,
+            files_total: files_verified,
+            bytes_done: chunk_bytes_total,
+            bytes_total: chunk_bytes_total,
+            chunks_done: chunks_total,
+            chunks_total,
+            written_bytes: 0,
+            zero_chunks: 0,
+            dedup_chunks: 0,
+            parent_ref_chunks: 0,
+        });
 
         Ok(VerifyReport {
             files_verified,
-            chunks_verified: self.chunk_table.len() as u64,
+            chunks_verified: chunks_total,
             bytes_verified,
             root_hash: self.footer.root_hash,
             merkle_verified,
@@ -1268,7 +1049,7 @@ impl TitleVfs for SzvdReader {
     }
 
     fn verify(&self) -> VfsResult<VerifyReport> {
-        self.verify_internal(None)
+        self.verify_with_progress(None, None, |_| {})
     }
 
     fn as_szvd(&self) -> Option<&SzvdReader> {
@@ -1317,7 +1098,7 @@ fn extract_dir_rec(vfs: &dyn TitleVfs, vfs_dir: &str, host_dir: &Path) -> VfsRes
     Ok(count)
 }
 
-fn write_zeros(writer: &mut BufWriter<File>, mut count: u64) -> VfsResult<()> {
+pub(crate) fn write_zeros(writer: &mut BufWriter<File>, mut count: u64) -> VfsResult<()> {
     const ZEROS: [u8; 4096] = [0u8; 4096];
     while count > 0 {
         let take = (count as usize).min(ZEROS.len());
@@ -1327,7 +1108,11 @@ fn write_zeros(writer: &mut BufWriter<File>, mut count: u64) -> VfsResult<()> {
     Ok(())
 }
 
-fn encode_header(flags: u16, chunk_shift: u8, parent_root_hash: [u8; 32]) -> [u8; HEADER_SIZE] {
+pub(crate) fn encode_header(
+    flags: u16,
+    chunk_shift: u8,
+    parent_root_hash: [u8; 32],
+) -> [u8; HEADER_SIZE] {
     let mut buf = [0u8; HEADER_SIZE];
     buf[0..8].copy_from_slice(&HEADER_MAGIC);
     buf[8..10].copy_from_slice(&FORMAT_VERSION.to_le_bytes());
@@ -1382,7 +1167,7 @@ fn decode_header(buf: &[u8; HEADER_SIZE]) -> VfsResult<ParsedHeader> {
     })
 }
 
-fn encode_footer(footer: &ParsedFooter) -> [u8; FOOTER_SIZE] {
+pub(crate) fn encode_footer(footer: &ParsedFooter) -> [u8; FOOTER_SIZE] {
     let mut buf = [0u8; FOOTER_SIZE];
     buf[0..8].copy_from_slice(&footer.manifest_offset.to_le_bytes());
     buf[8..16].copy_from_slice(&footer.manifest_len.to_le_bytes());
@@ -1456,7 +1241,7 @@ fn read_section(file: &File, offset: u64, len: u64, name: &'static str) -> VfsRe
     Ok(buf)
 }
 
-fn encode_chunk_table(entries: &[ChunkEntry]) -> VfsResult<Vec<u8>> {
+pub(crate) fn encode_chunk_table(entries: &[ChunkEntry]) -> VfsResult<Vec<u8>> {
     let mut out = Vec::with_capacity(8 + entries.len() * 49);
     out.extend_from_slice(&(entries.len() as u64).to_le_bytes());
     for e in entries {
@@ -1557,7 +1342,7 @@ fn decode_chunk_table(
     Ok(entries)
 }
 
-fn encode_manifest(entries: &[ManifestEntry]) -> VfsResult<Vec<u8>> {
+pub(crate) fn encode_manifest(entries: &[ManifestEntry]) -> VfsResult<Vec<u8>> {
     let mut out = Vec::new();
     out.extend_from_slice(&(entries.len() as u64).to_le_bytes());
     for e in entries {
@@ -1673,7 +1458,7 @@ fn decode_manifest(
     Ok(entries)
 }
 
-fn encode_merkle_section(chunk_table: &[ChunkEntry]) -> Vec<u8> {
+pub(crate) fn encode_merkle_section(chunk_table: &[ChunkEntry]) -> Vec<u8> {
     let leaf_count = chunk_table.len() as u64;
     let mut level: Vec<[u8; 32]> = if chunk_table.is_empty() {
         let mut h = blake3::Hasher::new();
@@ -1723,7 +1508,7 @@ fn encode_merkle_section(chunk_table: &[ChunkEntry]) -> Vec<u8> {
     out
 }
 
-fn build_info(
+pub(crate) fn build_info(
     flags: u16,
     chunk_shift: u8,
     parent_root_hash: [u8; 32],
