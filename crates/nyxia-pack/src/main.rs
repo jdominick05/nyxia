@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use nyxia_vfs::{
-    LayeredVfs, ProgressPhase, ProgressSnapshot, SzvdInfo, SzvdOptions, SzvdReader, SzvdWriter,
-    TitleVfs, szvd_extract,
+    LayeredVfs, MAX_THREADS, ProgressPhase, ProgressSnapshot, SzvdInfo, SzvdOptions, SzvdReader,
+    SzvdWriter, TitleVfs, szvd_extract,
 };
 
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(250);
@@ -123,10 +123,12 @@ fn parse_threads(s: &str) -> Result<usize, String> {
     let val: usize = s
         .parse()
         .map_err(|_| format!("invalid integer '{s}' for --threads"))?;
-    if val >= 1 {
+    if (1..=MAX_THREADS).contains(&val) {
         Ok(val)
     } else {
-        Err("unsupported --threads 0: expected >= 1".to_string())
+        Err(format!(
+            "unsupported --threads {val}: expected 1..={MAX_THREADS}"
+        ))
     }
 }
 

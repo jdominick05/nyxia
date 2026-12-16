@@ -5,8 +5,8 @@ use std::sync::Arc;
 use std::thread;
 
 use nyxia_vfs::{
-    CancelToken, LayeredVfs, LooseDirVfs, ProgressPhase, ProgressSnapshot, SzvdOptions, SzvdReader,
-    SzvdWriter, TitleVfs, VfsError, szvd_extract,
+    CancelToken, LayeredVfs, LooseDirVfs, MAX_THREADS, ProgressPhase, ProgressSnapshot,
+    SzvdOptions, SzvdReader, SzvdWriter, TitleVfs, VfsError, szvd_extract,
 };
 
 struct TempDir(PathBuf);
@@ -607,4 +607,75 @@ fn progress_callbacks_are_monotonic_and_accurate() {
         assert!(pair[1].bytes_done >= pair[0].bytes_done);
         assert!(pair[1].chunks_done >= pair[0].chunks_done);
     }
+}
+
+#[test]
+fn duplicate_heavy_archive_deduplicates_deterministically_and_bounds_threads() {
+    let tmp = TempDir::new("dup-bounds");
+    let src = tmp.path().join("src");
+    fs::create_dir_all(&src).unwrap();
+
+    // 16 identical 128 KiB blocks across 4 files -> 15 duplicate hits after the first chunk.
+    let block = deterministic_bytes(128 * 1024, 404);
+    let mut four_blocks = Vec::with_capacity(block.len() * 4);
+    for _ in 0..4 {
+        four_blocks.extend_from_slice(&block);
+    }
+    for i in 0..4 {
+        fs::write(src.join(format!("copy_{i}.bin")), &four_blocks).unwrap();
+    }
+
+    let out_1t = tmp.path().join("dup_1t.szvd");
+    let out_4t = tmp.path().join("dup_4t.szvd");
+
+    // Reject 0 and > MAX_THREADS on pack_dir.
+    assert!(matches!(
+        SzvdWriter::pack_dir(&src, &out_1t, SzvdOptions::default().with_threads(Some(0))),
+        Err(VfsError::InvalidFormat(_))
+    ));
+    assert!(matches!(
+        SzvdWriter::pack_dir(
+            &src,
+            &out_1t,
+            SzvdOptions::default().with_threads(Some(MAX_THREADS + 1)),
+        ),
+        Err(VfsError::InvalidFormat(_))
+    ));
+
+    let mut snap_1t = ProgressSnapshot::default();
+    let info_1t = SzvdWriter::pack_dir_with_progress(
+        &src,
+        &out_1t,
+        SzvdOptions::default().with_threads(Some(1)),
+        None,
+        |s| snap_1t = *s,
+    )
+    .unwrap();
+
+    let mut snap_4t = ProgressSnapshot::default();
+    let info_4t = SzvdWriter::pack_dir_with_progress(
+        &src,
+        &out_4t,
+        SzvdOptions::default().with_threads(Some(4)),
+        None,
+        |s| snap_4t = *s,
+    )
+    .unwrap();
+
+    assert_eq!(info_1t.chunk_count, 1);
+    assert_eq!(info_1t, info_4t);
+    assert_eq!(snap_1t.dedup_chunks, 15);
+    assert_eq!(snap_4t.dedup_chunks, 15);
+    assert_eq!(fs::read(&out_1t).unwrap(), fs::read(&out_4t).unwrap());
+
+    // Reject 0 and > MAX_THREADS on verify_with_progress.
+    let reader = SzvdReader::open(&out_4t).unwrap();
+    assert!(matches!(
+        reader.verify_with_progress(Some(0), None, |_| {}),
+        Err(VfsError::InvalidFormat(_))
+    ));
+    assert!(matches!(
+        reader.verify_with_progress(Some(MAX_THREADS + 1), None, |_| {}),
+        Err(VfsError::InvalidFormat(_))
+    ));
 }

@@ -20,6 +20,6 @@ pub use loose::LooseDirVfs;
 pub use path::normalize_path;
 pub use progress::{CancelToken, ProgressPhase, ProgressSnapshot};
 pub use szvd::{
-    ChunkEntry, ChunkKind, SzvdInfo, SzvdOptions, SzvdReader, SzvdWriter, szvd_extract,
+    ChunkEntry, ChunkKind, MAX_THREADS, SzvdInfo, SzvdOptions, SzvdReader, SzvdWriter, szvd_extract,
 };
 pub use vfs::{TitleVfs, VerifyReport, VfsDirEntry, VfsFileHandle, VfsMetadata, VfsNodeKind};

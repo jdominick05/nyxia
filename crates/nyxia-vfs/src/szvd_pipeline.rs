@@ -1,20 +1,20 @@
 //! Bounded-memory streaming multi-threaded packer and verifier for `.szvd` v1.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Condvar, Mutex, mpsc};
+use std::sync::{Condvar, Mutex, RwLock, mpsc};
 
 use crate::error::{VfsError, VfsResult};
 use crate::path::normalize_path;
 use crate::progress::{CancelToken, ProgressPhase, ProgressSnapshot};
 use crate::szvd::{
     ChunkEntry, ChunkKind, FLAG_ALIGN_4K, FLAG_DELTA_LAYER, FLAG_HAS_MERKLE, FOOTER_SIZE,
-    HEADER_SIZE, ManifestEntry, ManifestKind, ParsedFooter, RAW_THRESHOLD_PCT, SzvdInfo,
-    SzvdOptions, SzvdReader, build_info, encode_chunk_table, encode_footer, encode_header,
-    encode_manifest, encode_merkle_section, write_zeros,
+    HEADER_SIZE, MAX_THREADS, ManifestEntry, ManifestKind, ParsedFooter, RAW_THRESHOLD_PCT,
+    SzvdInfo, SzvdOptions, SzvdReader, build_info, encode_chunk_table, encode_footer,
+    encode_header, encode_manifest, encode_merkle_section, write_zeros,
 };
 use crate::vfs::{TitleVfs, VfsNodeKind, pread_exact};
 
@@ -36,14 +36,14 @@ pub(crate) fn is_cancelled(cancel: Option<&CancelToken>) -> bool {
 
 pub(crate) fn resolve_threads(threads: Option<usize>) -> VfsResult<usize> {
     match threads {
-        Some(0) => Err(VfsError::InvalidFormat(
-            "thread count must be >= 1".to_string(),
-        )),
-        Some(n) => Ok(n),
+        Some(n) if (1..=MAX_THREADS).contains(&n) => Ok(n),
+        Some(n) => Err(VfsError::InvalidFormat(format!(
+            "unsupported thread count {n} (expected 1..={MAX_THREADS})"
+        ))),
         None => Ok(std::thread::available_parallelism()
             .map(std::num::NonZeroUsize::get)
             .unwrap_or(1)
-            .max(1)),
+            .clamp(1, MAX_THREADS)),
     }
 }
 
@@ -179,6 +179,9 @@ enum PreparedPayload {
     Zero,
     MatchesExpectedBase,
     ParentRef,
+    KnownDuplicate {
+        raw_buf: Vec<u8>,
+    },
     Raw(Vec<u8>),
     Zstd {
         compressed: Vec<u8>,
@@ -196,21 +199,26 @@ struct PreparedChunk {
 impl PreparedChunk {
     fn take_recycled_buf(&mut self) -> Option<Vec<u8>> {
         match &mut self.payload {
-            PreparedPayload::Zstd { raw_buf, .. } => Some(std::mem::take(raw_buf)),
-            PreparedPayload::Raw(buf) => Some(std::mem::take(buf)),
+            PreparedPayload::KnownDuplicate { raw_buf }
+            | PreparedPayload::Zstd { raw_buf, .. }
+            | PreparedPayload::Raw(raw_buf) => Some(std::mem::take(raw_buf)),
             _ => None,
         }
     }
 }
 
-fn prepare_chunk(
+fn prepare_chunk<K>(
     seq_id: u64,
     data: Vec<u8>,
     expected_base_hash: Option<[u8; 32]>,
     base: Option<&SzvdReader>,
+    is_known_payload: K,
     compressor: &mut zstd::bulk::Compressor<'static>,
     compress_scratch: &mut Vec<u8>,
-) -> VfsResult<PreparedChunk> {
+) -> VfsResult<PreparedChunk>
+where
+    K: Fn(u32, &[u8; 32]) -> bool,
+{
     let raw_len = u32::try_from(data.len())
         .map_err(|_| VfsError::InvalidFormat("chunk length exceeds u32".into()))?;
     let is_zero = is_all_zero(&data);
@@ -240,6 +248,15 @@ fn prepare_chunk(
             raw_len,
             blake3,
             payload: PreparedPayload::ParentRef,
+        });
+    }
+
+    if is_known_payload(raw_len, &blake3) {
+        return Ok(PreparedChunk {
+            seq_id,
+            raw_len,
+            blake3,
+            payload: PreparedPayload::KnownDuplicate { raw_buf: data },
         });
     }
 
@@ -486,17 +503,46 @@ impl<'a> PackWriterState<'a> {
         Ok(idx)
     }
 
-    fn emit_prepared_chunk(&mut self, chunk: &PreparedChunk) -> VfsResult<u32> {
+    fn emit_prepared_chunk(
+        &mut self,
+        chunk: &PreparedChunk,
+        known_payloads: Option<&RwLock<HashSet<(u32, [u8; 32])>>>,
+    ) -> VfsResult<u32> {
         match &chunk.payload {
             PreparedPayload::Zero => self.emit_zero(chunk.raw_len, chunk.blake3),
             PreparedPayload::MatchesExpectedBase | PreparedPayload::ParentRef => {
                 self.emit_parent_ref(chunk.raw_len, chunk.blake3)
             }
+            PreparedPayload::KnownDuplicate { .. } => {
+                if let Some(&existing) = self.payload_dedup.get(&(chunk.raw_len, chunk.blake3)) {
+                    self.progress.dedup_chunks += 1;
+                    Ok(existing)
+                } else {
+                    Err(VfsError::InvalidFormat(
+                        "known duplicate payload missing from dedup table".into(),
+                    ))
+                }
+            }
             PreparedPayload::Raw(bytes) => {
-                self.emit_payload(chunk.raw_len, chunk.blake3, ChunkKind::Raw, bytes)
+                let is_new = !self
+                    .payload_dedup
+                    .contains_key(&(chunk.raw_len, chunk.blake3));
+                let idx = self.emit_payload(chunk.raw_len, chunk.blake3, ChunkKind::Raw, bytes)?;
+                if is_new && let Some(known) = known_payloads {
+                    known.write().unwrap().insert((chunk.raw_len, chunk.blake3));
+                }
+                Ok(idx)
             }
             PreparedPayload::Zstd { compressed, .. } => {
-                self.emit_payload(chunk.raw_len, chunk.blake3, ChunkKind::Zstd, compressed)
+                let is_new = !self
+                    .payload_dedup
+                    .contains_key(&(chunk.raw_len, chunk.blake3));
+                let idx =
+                    self.emit_payload(chunk.raw_len, chunk.blake3, ChunkKind::Zstd, compressed)?;
+                if is_new && let Some(known) = known_payloads {
+                    known.write().unwrap().insert((chunk.raw_len, chunk.blake3));
+                }
+                Ok(idx)
             }
         }
     }
@@ -527,6 +573,7 @@ impl<'a> PackWriterState<'a> {
         &mut self,
         active: &mut ActiveOutputFile,
         chunk: &PreparedChunk,
+        known_payloads: Option<&RwLock<HashSet<(u32, [u8; 32])>>>,
     ) -> VfsResult<()> {
         active.actual_size += u64::from(chunk.raw_len);
         self.progress.bytes_done += u64::from(chunk.raw_len);
@@ -551,13 +598,13 @@ impl<'a> PackWriterState<'a> {
                     *matched_count = count + 1;
                 } else {
                     let mut chunk_indices = self.flush_matched_prefix(base_idx, count)?;
-                    let idx = self.emit_prepared_chunk(chunk)?;
+                    let idx = self.emit_prepared_chunk(chunk, known_payloads)?;
                     chunk_indices.push(idx);
                     active.match_state = FileMatchState::Modified { chunk_indices };
                 }
             }
             FileMatchState::Modified { chunk_indices } => {
-                let idx = self.emit_prepared_chunk(chunk)?;
+                let idx = self.emit_prepared_chunk(chunk, known_payloads)?;
                 chunk_indices.push(idx);
             }
         }
@@ -713,10 +760,11 @@ where
                 chunk_vec,
                 expected_base_hash,
                 base,
+                |len, hash| state.payload_dedup.contains_key(&(len, *hash)),
                 &mut compressor,
                 &mut compress_scratch,
             )?;
-            state.process_file_chunk(&mut active, &prepared)?;
+            state.process_file_chunk(&mut active, &prepared, None)?;
             if let Some(recycled) = prepared.take_recycled_buf() {
                 raw_buf = recycled;
             }
@@ -750,6 +798,7 @@ where
     let max_in_flight = (threads * 4).clamp(4, 64);
     let abort = AtomicBool::new(false);
     let first_err: Mutex<Option<VfsError>> = Mutex::new(None);
+    let known_payloads: RwLock<HashSet<(u32, [u8; 32])>> = RwLock::new(HashSet::new());
     let queue_pair = (
         Mutex::new(WorkQueue {
             tasks: VecDeque::with_capacity(max_in_flight),
@@ -785,6 +834,7 @@ where
         for _ in 0..threads {
             let q_pair = &queue_pair;
             let abort_ref = &abort;
+            let known_ref = &known_payloads;
             let w_tx = writer_tx.clone();
             let err_fn = &record_error;
             scope.spawn(move || {
@@ -829,6 +879,7 @@ where
                         task.data,
                         task.expected_base_hash,
                         base,
+                        |len, hash| known_ref.read().unwrap().contains(&(len, *hash)),
                         &mut compressor,
                         &mut compress_scratch,
                     ) {
@@ -1015,7 +1066,8 @@ where
                     let Some(mut chunk) = pending_chunks.remove(&next_seq_id) else {
                         break;
                     };
-                    if let Err(e) = state.process_file_chunk(active, &chunk) {
+                    if let Err(e) = state.process_file_chunk(active, &chunk, Some(&known_payloads))
+                    {
                         let mut guard = first_err.lock().unwrap();
                         if guard.is_none() {
                             *guard = Some(e);
@@ -1623,4 +1675,69 @@ where
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prepare_chunk_skips_zstd_when_payload_already_known() {
+        let mut compressor = zstd::bulk::Compressor::new(3).unwrap();
+        let mut scratch = Vec::new();
+        let data = vec![0x5Au8; 64 * 1024];
+
+        // Pass 1: unknown -> runs Zstd compression.
+        let first = prepare_chunk(
+            0,
+            data.clone(),
+            None,
+            None,
+            |_, _| false,
+            &mut compressor,
+            &mut scratch,
+        )
+        .unwrap();
+        assert!(matches!(first.payload, PreparedPayload::Zstd { .. }));
+
+        // Pass 2: known -> skips Zstd compression completely and preserves buffer for recycling.
+        scratch.clear();
+        let mut second = prepare_chunk(
+            1,
+            data,
+            None,
+            None,
+            |len, hash| len == first.raw_len && *hash == first.blake3,
+            &mut compressor,
+            &mut scratch,
+        )
+        .unwrap();
+        assert!(matches!(
+            second.payload,
+            PreparedPayload::KnownDuplicate { .. }
+        ));
+        assert!(
+            scratch.is_empty(),
+            "known duplicate must not run Zstd compression"
+        );
+        assert_eq!(second.take_recycled_buf().unwrap().len(), 64 * 1024);
+    }
+
+    #[test]
+    fn resolve_threads_rejects_zero_and_above_max() {
+        assert!(matches!(
+            resolve_threads(Some(0)),
+            Err(VfsError::InvalidFormat(_))
+        ));
+        assert!(matches!(
+            resolve_threads(Some(MAX_THREADS + 1)),
+            Err(VfsError::InvalidFormat(_))
+        ));
+        assert!(matches!(
+            resolve_threads(Some(999_999)),
+            Err(VfsError::InvalidFormat(_))
+        ));
+        assert_eq!(resolve_threads(Some(1)).unwrap(), 1);
+        assert_eq!(resolve_threads(Some(MAX_THREADS)).unwrap(), MAX_THREADS);
+    }
 }

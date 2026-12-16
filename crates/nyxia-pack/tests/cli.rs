@@ -238,14 +238,24 @@ fn cli_supports_level_1_threads_and_quiet_flags() {
         "expected live verify progress on stderr, got: {stderr_text}"
     );
 
-    // 4. invalid --threads 0 and --level 0 are rejected cleanly
-    let bad_threads = Command::new(bin())
+    // 4. invalid --threads 0, --threads 999999, and --level 0 are rejected cleanly
+    let bad_threads_zero = Command::new(bin())
         .args(["verify"])
         .arg(&base_szvd)
         .args(["--threads", "0"])
         .output()
         .unwrap();
-    assert!(!bad_threads.status.success());
+    assert!(!bad_threads_zero.status.success());
+
+    let bad_threads_huge = Command::new(bin())
+        .args(["pack"])
+        .arg(&base_dir)
+        .arg("-o")
+        .arg(&base_szvd)
+        .args(["--threads", "999999"])
+        .output()
+        .unwrap();
+    assert!(!bad_threads_huge.status.success());
 
     let bad_level = Command::new(bin())
         .args(["pack"])

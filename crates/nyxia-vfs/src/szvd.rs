@@ -41,6 +41,8 @@ const KNOWN_FLAGS_MASK: u16 = FLAG_HAS_MERKLE | FLAG_ALIGN_4K | FLAG_DELTA_LAYER
 const DEFAULT_CHUNK_SHIFT: u8 = 17; // 128 KiB
 const DEFAULT_ZSTD_LEVEL: i32 = 3;
 pub(crate) const RAW_THRESHOLD_PCT: usize = 98;
+/// Maximum allowed worker thread count for `.szvd` pack and verify operations.
+pub const MAX_THREADS: usize = 256;
 const MAX_METADATA_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_ENTRY_COUNT: usize = 16 * 1024 * 1024;
 const MAX_CHUNK_COUNT: usize = 64 * 1024 * 1024;
@@ -56,7 +58,7 @@ pub struct SzvdOptions {
     pub has_merkle: bool,
     /// Align physical chunk offsets to 4096 bytes (`FLAG_ALIGN_4K`).
     pub align_4k: bool,
-    /// Worker thread count for chunk hashing and compression (`None` = auto).
+    /// Worker thread count for chunk hashing and compression (`None` = auto, `1..=256`).
     pub threads: Option<usize>,
 }
 
@@ -108,10 +110,12 @@ impl SzvdOptions {
                 self.zstd_level
             )));
         }
-        if self.threads == Some(0) {
-            return Err(VfsError::InvalidFormat(
-                "thread count must be >= 1".to_string(),
-            ));
+        if let Some(threads) = self.threads
+            && !(1..=MAX_THREADS).contains(&threads)
+        {
+            return Err(VfsError::InvalidFormat(format!(
+                "unsupported thread count {threads} (expected 1..={MAX_THREADS})"
+            )));
         }
         Ok(())
     }
