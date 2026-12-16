@@ -18,13 +18,17 @@ readme = "README.md"
 [workspace.dependencies]
 anyhow = "1"
 blake3 = "1"
+arboard = { version = "3", default-features = false }
 clap = { version = "4", features = ["derive"] }
-eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "x11", "wayland"] }
+eframe = { version = "0.38", default-features = false, features = ["clipboard", "glow", "default_fonts", "x11", "wayland"] }
 egui = { version = "0.38", default-features = false, features = ["default_fonts"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 libc = "0.2"
+rfd = { version = "0.15", default-features = false, features = ["xdg-portal"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
+ureq = { version = "3", default-features = false, features = ["rustls", "json"] }
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_System_Memory",

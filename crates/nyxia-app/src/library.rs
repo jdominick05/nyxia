@@ -1,10 +1,12 @@
 //! Library scanner for `.szvd` virtual disks, delta overlays, and loose directories.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use nyxia_vfs::{SzvdReader, szvd::FLAG_DELTA_LAYER};
+use nyxia_vfs::{
+    LooseDirVfs, SzvdReader, TitleVfs, VfsDirEntry, VfsNodeKind, szvd::FLAG_DELTA_LAYER,
+};
 
 /// Kind of library entry discovered in a configured title folder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -25,6 +27,37 @@ impl EntryKind {
             Self::SzvdBase => ".SZVD",
             Self::SzvdDelta => "DELTA",
             Self::LooseDir => "LOOSE",
+        }
+    }
+}
+
+/// Library toolbar kind filter pill.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LibraryKindFilter {
+    #[default]
+    All,
+    SzvdOnly,
+    LooseOnly,
+}
+
+impl LibraryKindFilter {
+    /// Display label for toolbar filter pills.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::SzvdOnly => ".szvd",
+            Self::LooseOnly => "Loose",
+        }
+    }
+
+    /// Return `true` when `kind` matches this filter.
+    #[must_use]
+    pub const fn matches(self, kind: EntryKind) -> bool {
+        match self {
+            Self::All => true,
+            Self::SzvdOnly => matches!(kind, EntryKind::SzvdBase | EntryKind::SzvdDelta),
+            Self::LooseOnly => matches!(kind, EntryKind::LooseDir),
         }
     }
 }
@@ -107,7 +140,16 @@ impl LibraryEntry {
     }
 }
 
-/// Output of scanning configured library folders.
+/// Live progress update emitted while scanning library folders and files.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct LibraryScanProgress {
+    pub dirs_done: usize,
+    pub dirs_total: usize,
+    pub entries_found: usize,
+    pub current_label: String,
+}
+
+/// Output of scanning configured library folders and individual `.szvd` files.
 #[derive(Debug, Default, Clone)]
 pub struct ScanResult {
     /// Discovered `.szvd` archives and loose directories, deterministically sorted.
@@ -116,18 +158,71 @@ pub struct ScanResult {
     pub warnings: Vec<String>,
 }
 
-/// Scan all configured `dirs` for `.szvd` archives and immediate loose subdirectories.
+/// Scan all configured `dirs` for `.szvd` archives and clean loose subdirectories.
+#[cfg(test)]
 #[must_use]
 pub fn scan_library_dirs(dirs: &[PathBuf]) -> ScanResult {
-    let mut result = ScanResult::default();
-    let mut seen_paths = std::collections::HashSet::new();
+    scan_library_sources_with_progress(dirs, &[], |_| {})
+}
 
+/// Scan configured `dirs` and standalone `files`, reporting live progress.
+pub fn scan_library_sources_with_progress<F>(
+    dirs: &[PathBuf],
+    files: &[PathBuf],
+    mut on_progress: F,
+) -> ScanResult
+where
+    F: FnMut(LibraryScanProgress),
+{
+    let mut result = ScanResult::default();
+    let mut seen_paths = HashSet::new();
+    let total_sources = dirs.len() + usize::from(!files.is_empty());
+
+    // 1. Scan explicitly added standalone `.szvd` files first.
+    if !files.is_empty() {
+        on_progress(LibraryScanProgress {
+            dirs_done: 0,
+            dirs_total: total_sources,
+            entries_found: 0,
+            current_label: format!("Checking {} standalone .szvd file(s)...", files.len()),
+        });
+        for file in files {
+            let canonical = fs::canonicalize(file).unwrap_or_else(|_| file.clone());
+            if !seen_paths.insert(canonical) {
+                continue;
+            }
+            if !file.is_file() || !is_szvd_file(file) {
+                result.warnings.push(format!(
+                    "Skipped missing or non-.szvd file: {}",
+                    file.display()
+                ));
+                continue;
+            }
+            match inspect_szvd(file) {
+                Ok(entry) => result.entries.push(entry),
+                Err(err) => result
+                    .warnings
+                    .push(format!("Skipped {}: {err}", file.display())),
+            }
+        }
+    }
+
+    // 2. Scan configured library directories.
+    let mut completed_sources = usize::from(!files.is_empty());
     for dir in dirs {
+        on_progress(LibraryScanProgress {
+            dirs_done: completed_sources,
+            dirs_total: total_sources,
+            entries_found: result.entries.len(),
+            current_label: format!("Scanning {}...", dir.display()),
+        });
+
         if !dir.is_dir() {
             result.warnings.push(format!(
                 "Library folder does not exist or is not a directory: {}",
                 dir.display()
             ));
+            completed_sources += 1;
             continue;
         }
         let read_dir = match fs::read_dir(dir) {
@@ -136,14 +231,12 @@ pub fn scan_library_dirs(dirs: &[PathBuf]) -> ScanResult {
                 result
                     .warnings
                     .push(format!("Cannot read {}: {err}", dir.display()));
+                completed_sources += 1;
                 continue;
             }
         };
 
-        let mut children: Vec<PathBuf> = Vec::new();
-        for item in read_dir.flatten() {
-            children.push(item.path());
-        }
+        let mut children: Vec<PathBuf> = read_dir.flatten().map(|item| item.path()).collect();
         children.sort();
 
         for path in children {
@@ -153,16 +246,38 @@ pub fn scan_library_dirs(dirs: &[PathBuf]) -> ScanResult {
             }
             if path.is_file() && is_szvd_file(&path) {
                 match inspect_szvd(&path) {
-                    Ok(entry) => result.entries.push(entry),
+                    Ok(entry) => {
+                        result.entries.push(entry);
+                        on_progress(LibraryScanProgress {
+                            dirs_done: completed_sources,
+                            dirs_total: total_sources,
+                            entries_found: result.entries.len(),
+                            current_label: format!("Found {}", path.display()),
+                        });
+                    }
                     Err(err) => result
                         .warnings
                         .push(format!("Skipped {}: {err}", path.display())),
                 }
-            } else if path.is_dir() {
+            } else if path.is_dir() && !should_skip_loose_dir(&path) {
                 let entry = inspect_loose_dir(&path);
                 result.entries.push(entry);
+                on_progress(LibraryScanProgress {
+                    dirs_done: completed_sources,
+                    dirs_total: total_sources,
+                    entries_found: result.entries.len(),
+                    current_label: format!("Indexed {}", path.display()),
+                });
             }
         }
+
+        completed_sources += 1;
+        on_progress(LibraryScanProgress {
+            dirs_done: completed_sources,
+            dirs_total: total_sources,
+            entries_found: result.entries.len(),
+            current_label: format!("Finished {}", dir.display()),
+        });
     }
 
     // Link discovered delta overlays onto matching base archives by root hash.
@@ -195,10 +310,69 @@ pub fn scan_library_dirs(dirs: &[PathBuf]) -> ScanResult {
     result
 }
 
-fn is_szvd_file(path: &Path) -> bool {
+/// Return `true` when `path` is a `.szvd` file by extension.
+#[must_use]
+pub fn is_szvd_file(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("szvd"))
+}
+
+/// Return `true` when a subdirectory should be skipped during loose title scanning
+/// (hidden dot-dirs, build/cache outputs, or source-code repositories).
+#[must_use]
+pub fn should_skip_loose_dir(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return true;
+    };
+    if name.starts_with('.') {
+        return true;
+    }
+    let lower = name.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "target"
+            | "node_modules"
+            | "backups"
+            | "actions-runner"
+            | "dist"
+            | "build"
+            | "__pycache__"
+            | "art-cache"
+    ) || lower.starts_with("target-")
+    {
+        return true;
+    }
+    path.join(".git").exists()
+        || path.join("Cargo.toml").exists()
+        || path.join("package.json").exists()
+}
+
+/// List direct children of `vfs_path` inside a `.szvd` container or loose directory.
+pub fn list_vfs_directory(
+    entry: &LibraryEntry,
+    vfs_path: &str,
+) -> Result<Vec<VfsDirEntry>, String> {
+    let mut children = match entry.kind {
+        EntryKind::LooseDir => {
+            let vfs = LooseDirVfs::open(&entry.path).map_err(|e| e.to_string())?;
+            vfs.read_dir(vfs_path).map_err(|e| e.to_string())?
+        }
+        EntryKind::SzvdBase | EntryKind::SzvdDelta => {
+            let vfs = SzvdReader::open(&entry.path).map_err(|e| e.to_string())?;
+            vfs.read_dir(vfs_path).map_err(|e| e.to_string())?
+        }
+    };
+    children.sort_by(|a, b| {
+        let a_is_dir = a.kind == VfsNodeKind::Directory;
+        let b_is_dir = b.kind == VfsNodeKind::Directory;
+        b_is_dir.cmp(&a_is_dir).then_with(|| {
+            a.name
+                .to_ascii_lowercase()
+                .cmp(&b.name.to_ascii_lowercase())
+        })
+    });
+    Ok(children)
 }
 
 fn inspect_szvd(path: &Path) -> Result<LibraryEntry, String> {
@@ -457,6 +631,100 @@ mod tests {
         assert_eq!(loose.kind, EntryKind::LooseDir);
         assert_eq!(loose.logical_bytes, 4096);
         assert_eq!(loose.file_count, 1);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn smart_dir_filter_skips_repos_and_build_dirs_but_surfaces_szvd() {
+        let root =
+            std::env::temp_dir().join(format!("nyxia-app-smart-filter-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let parent = root.join("workspace_root");
+        let title_src = root.join("title_src");
+        fs::create_dir_all(parent.join(".git")).unwrap();
+        fs::create_dir_all(parent.join("target-cache")).unwrap();
+        fs::create_dir_all(parent.join("node_modules")).unwrap();
+        fs::create_dir_all(parent.join("rust-repo")).unwrap();
+        fs::write(parent.join("rust-repo/Cargo.toml"), b"[package]\n").unwrap();
+        fs::create_dir_all(parent.join("git-repo/.git")).unwrap();
+        fs::create_dir_all(parent.join("Valid Loose Title")).unwrap();
+        fs::write(parent.join("Valid Loose Title/boot.bin"), b"ok").unwrap();
+        fs::create_dir_all(&title_src).unwrap();
+        fs::write(title_src.join("data.bin"), b"szvd-data").unwrap();
+        SzvdWriter::pack_dir(
+            &title_src,
+            parent.join("Clean.szvd"),
+            SzvdOptions::default(),
+        )
+        .unwrap();
+
+        let scan = scan_library_dirs(&[parent]);
+        let names: Vec<&str> = scan
+            .entries
+            .iter()
+            .map(|e| e.display_name.as_str())
+            .collect();
+        assert_eq!(names, vec!["Clean", "Valid Loose Title"]);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn scans_explicit_library_files_and_deduplicates_with_dirs() {
+        let root =
+            std::env::temp_dir().join(format!("nyxia-app-files-scan-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let lib_dir = root.join("lib");
+        let standalone_dir = root.join("standalone");
+        let src = root.join("src");
+        fs::create_dir_all(&lib_dir).unwrap();
+        fs::create_dir_all(&standalone_dir).unwrap();
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("file.bin"), b"payload").unwrap();
+
+        let in_dir = lib_dir.join("DirTitle.szvd");
+        let outside = standalone_dir.join("SoloTitle.szvd");
+        SzvdWriter::pack_dir(&src, &in_dir, SzvdOptions::default()).unwrap();
+        SzvdWriter::pack_dir(&src, &outside, SzvdOptions::default()).unwrap();
+
+        let scan =
+            scan_library_sources_with_progress(&[lib_dir], &[in_dir.clone(), outside], |_| {});
+        assert!(scan.warnings.is_empty(), "{:?}", scan.warnings);
+        let names: Vec<&str> = scan
+            .entries
+            .iter()
+            .map(|e| e.display_name.as_str())
+            .collect();
+        assert_eq!(names, vec!["DirTitle", "SoloTitle"]);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn list_vfs_directory_browses_szvd_tree() {
+        let root =
+            std::env::temp_dir().join(format!("nyxia-app-vfs-browse-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let src = root.join("src");
+        fs::create_dir_all(src.join("shaders")).unwrap();
+        fs::write(src.join("manifest.txt"), b"hello").unwrap();
+        fs::write(src.join("shaders/test.bin"), vec![1u8; 64]).unwrap();
+
+        let szvd = root.join("browse.szvd");
+        SzvdWriter::pack_dir(&src, &szvd, SzvdOptions::default()).unwrap();
+        let entry = inspect_szvd(&szvd).unwrap();
+
+        let root_items = list_vfs_directory(&entry, "").unwrap();
+        assert_eq!(root_items.len(), 2);
+        assert_eq!(root_items[0].name, "shaders");
+        assert_eq!(root_items[0].kind, VfsNodeKind::Directory);
+        assert_eq!(root_items[1].name, "manifest.txt");
+
+        let sub_items = list_vfs_directory(&entry, "shaders").unwrap();
+        assert_eq!(sub_items.len(), 1);
+        assert_eq!(sub_items[0].name, "test.bin");
+        assert_eq!(sub_items[0].size, 64);
 
         let _ = fs::remove_dir_all(&root);
     }

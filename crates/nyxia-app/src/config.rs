@@ -8,10 +8,16 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::theme::ThemeId;
+
 /// Current portable configuration schema version.
 pub const CONFIG_VERSION: u32 = 1;
 /// Portable configuration filename stored beside the executable.
 pub const CONFIG_FILENAME: &str = "nyxia-config.json";
+
+const fn default_true() -> bool {
+    true
+}
 
 /// Persistent portable configuration for `nyxia-app`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -21,6 +27,15 @@ pub struct NyxiaConfig {
     pub version: u32,
     /// Configured library directories scanned for `.szvd` archives and loose titles.
     pub library_dirs: Vec<PathBuf>,
+    /// Individual `.szvd` files explicitly added to the library.
+    pub library_files: Vec<PathBuf>,
+    /// Active Dark or Light UI color theme preset.
+    pub theme: ThemeId,
+    /// Allow user-triggered online cover art fetches (SteamGridDB / Steam Store).
+    #[serde(default = "default_true")]
+    pub allow_online_art: bool,
+    /// Optional SteamGridDB API key for higher-resolution cover grids.
+    pub steamgriddb_api_key: String,
     /// Default `.szvd` chunk size in KiB (`64`, `128`, or `256`).
     pub default_chunk_kib: u32,
     /// Default Zstd compression level (`1..=19`).
@@ -38,6 +53,10 @@ impl Default for NyxiaConfig {
         Self {
             version: CONFIG_VERSION,
             library_dirs: Vec::new(),
+            library_files: Vec::new(),
+            theme: ThemeId::default(),
+            allow_online_art: true,
+            steamgriddb_api_key: String::new(),
             default_chunk_kib: 128,
             default_zstd_level: 3,
             default_threads: default_thread_count(),
@@ -194,6 +213,10 @@ mod tests {
         let cfg = NyxiaConfig {
             version: CONFIG_VERSION,
             library_dirs: vec![PathBuf::from("./library"), PathBuf::from("./homebrew")],
+            library_files: vec![PathBuf::from("./standalone/demo.szvd")],
+            theme: ThemeId::EmeraldLight,
+            allow_online_art: false,
+            steamgriddb_api_key: "test-key".to_string(),
             default_chunk_kib: 256,
             default_zstd_level: 6,
             default_threads: 8,
@@ -217,6 +240,9 @@ mod tests {
         let mut cfg: NyxiaConfig = serde_json::from_str(raw).expect("parse partial json");
         cfg.normalize();
         assert_eq!(cfg.version, CONFIG_VERSION);
+        assert_eq!(cfg.theme, ThemeId::EmeraldDark);
+        assert!(cfg.library_files.is_empty());
+        assert!(cfg.allow_online_art);
         assert_eq!(cfg.default_chunk_kib, 128);
         assert_eq!(cfg.default_zstd_level, 19);
         assert!(cfg.default_threads >= 1);

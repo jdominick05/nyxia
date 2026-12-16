@@ -48,7 +48,7 @@
 | Core `.szvd` storage & CLI (`nyxia-vfs`, `nyxia-pack`) | ✅ Working | Pack, verify, inspect, extract, and create update/mod delta overlays |
 | Cross-platform OS layer (`nyxia-os`) | ✅ Working | Host memory & clock backends for Windows & Linux (plus Windows page watch; threading, audio, input & Linux `userfaultfd` planned) |
 | Vulkan 1.3 GPU smoke via Gantry (`nyxia-app --smoke`) | ✅ Working | Mounts `.szvd`, compiles GFX10.3 → SPIR-V 1.6, executes on `VkHost` cleanly |
-| Portable `egui` UI & Game Library | ✅ Working | Portable desktop shell (`nyxia-app`), `.szvd` library scanner, live packer/delta/verify GUI, and Gantry GPU self-test |
+| Portable `egui` UI & Game Library | ✅ Working | Portable desktop shell (`nyxia-app`) with Dark & Light themes, cover art, `.szvd` browser, live packer/delta/verify GUI, and Gantry GPU self-test |
 | Console Kernel / OS HLE (`nyxia-hle`) | 🔜 Planned | Clean-room console kernel, threading, audio, input, and storage APIs |
 | D3D12 Bridge & First Game Boot (`nyxia-d3d12`) | 🔜 Planned | Command & shader bridge onto Gantry + compatibility tracking |
 

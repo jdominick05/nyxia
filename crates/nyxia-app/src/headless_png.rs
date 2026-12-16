@@ -16,7 +16,7 @@ use egui::{
     Context, Pos2, RawInput, Rect, TextureFilter, TextureId, TextureOptions, TextureWrapMode, Vec2,
 };
 
-use crate::theme::BG_OBSIDIAN;
+use crate::theme::ThemeId;
 use crate::ui::{NyxiaApp, Tab};
 
 /// Fixed showcase PNG width in pixels.
@@ -139,19 +139,20 @@ fn is_top_left(a: Pos2, b: Pos2) -> bool {
     (a.y == b.y && b.x > a.x) || (b.y < a.y)
 }
 
-/// Render all three deterministic showcase PNGs into `output_dir`.
+/// Render all four deterministic showcase PNGs into `output_dir`.
 pub fn dump_showcase_pngs(output_dir: &Path) -> Result<()> {
     fs::create_dir_all(output_dir)
         .with_context(|| format!("failed to create {}", output_dir.display()))?;
 
     let views = [
-        ("ui_library.png", Tab::Library),
-        ("ui_packer.png", Tab::Packer),
-        ("ui_settings.png", Tab::Settings),
+        ("ui_library.png", Tab::Library, ThemeId::EmeraldDark),
+        ("ui_library_light.png", Tab::Library, ThemeId::EmeraldLight),
+        ("ui_packer.png", Tab::Packer, ThemeId::EmeraldDark),
+        ("ui_settings.png", Tab::Settings, ThemeId::EmeraldDark),
     ];
 
-    for (filename, tab) in views {
-        let rgba = render_showcase_rgba(tab, SHOWCASE_WIDTH, SHOWCASE_HEIGHT);
+    for (filename, tab, theme_id) in views {
+        let rgba = render_showcase_rgba(tab, theme_id, SHOWCASE_WIDTH, SHOWCASE_HEIGHT);
         let png = encode_rgba_png(SHOWCASE_WIDTH, SHOWCASE_HEIGHT, &rgba)?;
         let out_path = output_dir.join(filename);
         fs::write(&out_path, png)
@@ -164,10 +165,11 @@ pub fn dump_showcase_pngs(output_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Render a deterministic showcase tab into a tight `width * height * 4` RGBA buffer.
+/// Render a deterministic showcase tab + theme into a tight `width * height * 4` RGBA buffer.
 #[must_use]
-pub fn render_showcase_rgba(tab: Tab, width: usize, height: usize) -> Vec<u8> {
-    let mut app = NyxiaApp::new_showcase(tab);
+pub fn render_showcase_rgba(tab: Tab, theme_id: ThemeId, width: usize, height: usize) -> Vec<u8> {
+    let mut app = NyxiaApp::new_showcase(tab, theme_id);
+    let bg = theme_id.palette().bg_canvas.to_array();
     let ctx = Context::default();
     let mut textures: HashMap<TextureId, TextureBuffer> = HashMap::new();
     let pixels_per_point = 1.0f32;
@@ -213,6 +215,7 @@ pub fn render_showcase_rgba(tab: Tab, width: usize, height: usize) -> Vec<u8> {
         width,
         height,
         pixels_per_point,
+        bg,
         &final_primitives,
         &textures,
     )
@@ -222,10 +225,10 @@ fn rasterize_primitives(
     width: usize,
     height: usize,
     ppp: f32,
+    bg: [u8; 4],
     primitives: &[ClippedPrimitive],
     textures: &HashMap<TextureId, TextureBuffer>,
 ) -> Vec<u8> {
-    let bg = BG_OBSIDIAN.to_array();
     let mut fb = vec![bg; width * height];
 
     for ClippedPrimitive {
@@ -477,35 +480,55 @@ mod tests {
     use super::*;
 
     #[test]
-    fn renders_all_three_showcase_views_non_blank_and_deterministic() {
-        for tab in [Tab::Library, Tab::Packer, Tab::Settings] {
-            let img_a = render_showcase_rgba(tab, SHOWCASE_WIDTH, SHOWCASE_HEIGHT);
-            let img_b = render_showcase_rgba(tab, SHOWCASE_WIDTH, SHOWCASE_HEIGHT);
+    fn renders_all_four_showcase_views_non_blank_and_deterministic() {
+        let views = [
+            (Tab::Library, ThemeId::EmeraldDark),
+            (Tab::Library, ThemeId::EmeraldLight),
+            (Tab::Packer, ThemeId::EmeraldDark),
+            (Tab::Settings, ThemeId::EmeraldDark),
+        ];
+        for (tab, theme_id) in views {
+            let img_a = render_showcase_rgba(tab, theme_id, SHOWCASE_WIDTH, SHOWCASE_HEIGHT);
+            let img_b = render_showcase_rgba(tab, theme_id, SHOWCASE_WIDTH, SHOWCASE_HEIGHT);
             assert_eq!(img_a.len(), SHOWCASE_WIDTH * SHOWCASE_HEIGHT * 4);
             assert_eq!(
                 img_a, img_b,
-                "headless render for {tab:?} must be deterministic"
+                "headless render for {tab:?}/{theme_id:?} must be deterministic"
             );
 
-            let bg = BG_OBSIDIAN.to_array();
+            let bg = theme_id.palette().bg_canvas.to_array();
             let mut non_bg_pixels = 0usize;
             let mut emerald_pixels = 0usize;
+            let mut luma_sum = 0u64;
             for px in img_a.chunks_exact(4) {
                 assert_eq!(px[3], 255, "framebuffer must remain opaque");
                 if px != bg {
                     non_bg_pixels += 1;
                 }
-                if px[1] > px[0].saturating_add(40) && px[1] > 120 {
+                if px[1] > px[0].saturating_add(25) && px[1] > 90 {
                     emerald_pixels += 1;
                 }
+                luma_sum += (u64::from(px[0]) + u64::from(px[1]) + u64::from(px[2])) / 3;
+            }
+            let mean_luma = luma_sum as f64 / (SHOWCASE_WIDTH * SHOWCASE_HEIGHT) as f64;
+            if theme_id.is_dark() {
+                assert!(
+                    mean_luma < 80.0,
+                    "dark theme {tab:?} mean luma unexpectedly bright: {mean_luma:.1}"
+                );
+            } else {
+                assert!(
+                    mean_luma > 180.0,
+                    "light theme {tab:?} mean luma unexpectedly dark: {mean_luma:.1}"
+                );
             }
             assert!(
                 non_bg_pixels > 50_000,
-                "{tab:?} rendered too few non-background pixels ({non_bg_pixels})"
+                "{tab:?}/{theme_id:?} rendered too few non-background pixels ({non_bg_pixels})"
             );
             assert!(
-                emerald_pixels > 2_000,
-                "{tab:?} missing emerald UI accents ({emerald_pixels})"
+                emerald_pixels > 1_500,
+                "{tab:?}/{theme_id:?} missing emerald UI accents ({emerald_pixels})"
             );
         }
     }
