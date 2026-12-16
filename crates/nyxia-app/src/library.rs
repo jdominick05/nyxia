@@ -348,21 +348,23 @@ pub fn should_skip_loose_dir(path: &Path) -> bool {
         || path.join("package.json").exists()
 }
 
-/// List direct children of `vfs_path` inside a `.szvd` container or loose directory.
-pub fn list_vfs_directory(
-    entry: &LibraryEntry,
-    vfs_path: &str,
-) -> Result<Vec<VfsDirEntry>, String> {
-    let mut children = match entry.kind {
+/// Open a [`TitleVfs`] handle for a `.szvd` archive or loose directory.
+pub fn open_entry_vfs(entry: &LibraryEntry) -> Result<Box<dyn TitleVfs>, String> {
+    match entry.kind {
         EntryKind::LooseDir => {
             let vfs = LooseDirVfs::open(&entry.path).map_err(|e| e.to_string())?;
-            vfs.read_dir(vfs_path).map_err(|e| e.to_string())?
+            Ok(Box::new(vfs))
         }
         EntryKind::SzvdBase | EntryKind::SzvdDelta => {
             let vfs = SzvdReader::open(&entry.path).map_err(|e| e.to_string())?;
-            vfs.read_dir(vfs_path).map_err(|e| e.to_string())?
+            Ok(Box::new(vfs))
         }
-    };
+    }
+}
+
+/// List direct children of `vfs_path` on an already-opened [`TitleVfs`].
+pub fn list_vfs_children(vfs: &dyn TitleVfs, vfs_path: &str) -> Result<Vec<VfsDirEntry>, String> {
+    let mut children = vfs.read_dir(vfs_path).map_err(|e| e.to_string())?;
     children.sort_by(|a, b| {
         let a_is_dir = a.kind == VfsNodeKind::Directory;
         let b_is_dir = b.kind == VfsNodeKind::Directory;
@@ -373,6 +375,16 @@ pub fn list_vfs_directory(
         })
     });
     Ok(children)
+}
+
+/// List direct children of `vfs_path` inside a `.szvd` container or loose directory.
+#[cfg(test)]
+pub fn list_vfs_directory(
+    entry: &LibraryEntry,
+    vfs_path: &str,
+) -> Result<Vec<VfsDirEntry>, String> {
+    let vfs = open_entry_vfs(entry)?;
+    list_vfs_children(vfs.as_ref(), vfs_path)
 }
 
 fn inspect_szvd(path: &Path) -> Result<LibraryEntry, String> {

@@ -4,11 +4,12 @@
 use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use egui::{Color32, ColorImage, CornerRadius, FontId, IconData, Pos2, Rect, Stroke, Vec2};
-use image::ImageFormat;
 use image::imageops::FilterType;
+use image::{ImageFormat, ImageReader, Limits};
 use nyxia_vfs::{LooseDirVfs, SzvdReader, TitleVfs, VfsNodeKind};
 use serde::Deserialize;
 
@@ -84,12 +85,14 @@ pub fn load_cached_art(cache_dir: &Path, key: &str) -> Option<DecodedArt> {
     None
 }
 
-/// Save `art` as a PNG in `cache_dir/<key>.png`.
+/// Save `art` as a PNG in `cache_dir/<key>.png` using a unique temp file.
 pub fn save_cached_art(cache_dir: &Path, key: &str, art: &DecodedArt) -> Result<PathBuf, String> {
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
     fs::create_dir_all(cache_dir)
         .map_err(|e| format!("failed to create {}: {e}", cache_dir.display()))?;
     let dest = cache_dir.join(format!("{key}.png"));
-    let tmp = cache_dir.join(format!("{key}.png.tmp"));
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = cache_dir.join(format!("{key}.{}.{seq}.png.tmp", std::process::id()));
     let img = image::RgbaImage::from_raw(art.width as u32, art.height as u32, art.rgba.clone())
         .ok_or_else(|| "invalid RGBA buffer dimensions".to_string())?;
     let mut encoded = Vec::new();
@@ -120,15 +123,28 @@ pub fn clear_art_cache(cache_dir: &Path) -> Result<usize, String> {
     Ok(removed)
 }
 
-/// Decode `bytes` (PNG/JPEG/WebP) and resize cleanly within `160x200`.
+/// Decode `bytes` (PNG/JPEG/WebP) with strict dimension/memory caps and resize
+/// cleanly within `160x200`.
 pub fn decode_and_resize_cover(bytes: &[u8]) -> Result<DecodedArt, String> {
+    const MAX_DIM: u32 = 8192;
+    const MAX_ALLOC: u64 = 64 * 1024 * 1024;
     if bytes.is_empty() {
         return Err("empty image payload".to_string());
     }
     if bytes.len() > MAX_ART_BYTES {
         return Err("image payload exceeds 8 MiB limit".to_string());
     }
-    let img = image::load_from_memory(bytes).map_err(|e| format!("unsupported image: {e}"))?;
+    let mut reader = ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| format!("cannot inspect image format: {e}"))?;
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_DIM);
+    limits.max_image_height = Some(MAX_DIM);
+    limits.max_alloc = Some(MAX_ALLOC);
+    reader.limits(limits);
+    let img = reader
+        .decode()
+        .map_err(|e| format!("unsupported or oversized image: {e}"))?;
     let (w, h) = (img.width(), img.height());
     if w == 0 || h == 0 {
         return Err("zero-dimension image".to_string());
@@ -413,6 +429,8 @@ struct SgdbSearchResp {
 #[derive(Debug, Deserialize)]
 struct SgdbGame {
     id: u64,
+    #[serde(default)]
+    name: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -437,7 +455,60 @@ struct SteamSearchResp {
 struct SteamSearchItem {
     id: u64,
     #[serde(default)]
+    name: String,
+    #[serde(default)]
     tiny_image: String,
+}
+
+fn normalize_title_words(s: &str) -> Vec<String> {
+    s.split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect()
+}
+
+/// Return a confidence score (`Some(score)`) when `candidate` is a genuine
+/// match for `query`, or `None` when it is unrelated.
+#[must_use]
+pub fn match_title_confidence(candidate: &str, query: &str) -> Option<u32> {
+    let q_words = normalize_title_words(query);
+    let c_words = normalize_title_words(candidate);
+    if q_words.is_empty() || c_words.is_empty() {
+        return None;
+    }
+    if c_words == q_words {
+        return Some(100);
+    }
+    // Candidate starts with the exact query word sequence and adds at most 2 edition/subtitle words.
+    if c_words.len() >= q_words.len()
+        && c_words[..q_words.len()] == q_words[..]
+        && c_words.len() <= q_words.len() + 2
+    {
+        return Some(85);
+    }
+    // All query words appear in order inside candidate with at most 2 extra words total.
+    let mut qi = 0usize;
+    for cw in &c_words {
+        if qi < q_words.len() && cw == &q_words[qi] {
+            qi += 1;
+        }
+    }
+    if qi == q_words.len() && c_words.len() <= q_words.len() + 2 {
+        return Some(70);
+    }
+    None
+}
+
+fn select_best_match<'a, T>(
+    items: &'a [T],
+    query: &str,
+    get_name: impl Fn(&T) -> &str,
+) -> Option<&'a T> {
+    items
+        .iter()
+        .filter_map(|item| match_title_confidence(get_name(item), query).map(|score| (score, item)))
+        .max_by_key(|(score, _)| *score)
+        .map(|(_, item)| item)
 }
 
 /// Fetch cover art online using SteamGridDB (when `steamgriddb_api_key` is
@@ -492,7 +563,9 @@ fn fetch_steamgriddb(
         return Err("no SteamGridDB match found".to_string());
     }
 
-    let game_id = search.data[0].id;
+    let game = select_best_match(&search.data, query, |g| &g.name)
+        .ok_or_else(|| format!("no confident SteamGridDB match found for \"{query}\""))?;
+    let game_id = game.id;
     let grids_url = format!(
         "https://www.steamgriddb.com/api/v2/grids/game/{game_id}?dimensions=600x900,342x482"
     );
@@ -537,10 +610,8 @@ fn fetch_steam_store(agent: &ureq::Agent, query: &str) -> Result<DecodedArt, Str
         .read_json()
         .map_err(|e| format!("online art response invalid: {e}"))?;
 
-    let item = resp
-        .items
-        .first()
-        .ok_or_else(|| format!("no cover art match found for \"{query}\""))?;
+    let item = select_best_match(&resp.items, query, |i| &i.name)
+        .ok_or_else(|| format!("no confident cover art match found for \"{query}\""))?;
 
     let candidates = [
         format!(
@@ -878,5 +949,21 @@ mod tests {
         assert_eq!((art_b.width, art_b.height), (64, 64));
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn title_matcher_accepts_exact_and_rejects_unrelated_hits() {
+        assert!(match_title_confidence("Sample Title", "Sample Title").is_some());
+        assert!(
+            match_title_confidence("Sample Title: Definitive Edition", "Sample Title").is_some()
+        );
+        assert!(
+            match_title_confidence(
+                "Visual Novel Maker - Dark Horror ME Sample Collection",
+                "Sample Dark"
+            )
+            .is_none()
+        );
+        assert!(match_title_confidence("Unrelated Other App", "Sample Title").is_none());
     }
 }

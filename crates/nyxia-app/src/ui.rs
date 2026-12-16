@@ -5,13 +5,14 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use egui::{
     Align2, CornerRadius, Margin, ProgressBar, RichText, ScrollArea, Stroke, TextEdit,
     TextureHandle, TextureOptions, Ui, Vec2, Window,
 };
-use nyxia_vfs::{SzvdOptions, VfsDirEntry, VfsNodeKind};
+use nyxia_vfs::{SzvdOptions, TitleVfs, VfsDirEntry, VfsNodeKind};
 
 use crate::artwork::{self, DecodedArt};
 use crate::config::{
@@ -66,6 +67,7 @@ pub struct NyxiaApp {
     pub kind_filter: LibraryKindFilter,
     pub new_dir_input: String,
     pub inspect_entry: Option<LibraryEntry>,
+    pub inspect_vfs: Option<Arc<dyn TitleVfs>>,
     pub inspect_vfs_path: String,
     pub inspect_vfs_entries: Vec<VfsDirEntry>,
     pub inspect_vfs_err: Option<String>,
@@ -145,6 +147,7 @@ impl NyxiaApp {
             kind_filter: LibraryKindFilter::All,
             new_dir_input: String::new(),
             inspect_entry: None,
+            inspect_vfs: None,
             inspect_vfs_path: String::new(),
             inspect_vfs_entries: Vec::new(),
             inspect_vfs_err: None,
@@ -243,6 +246,7 @@ impl NyxiaApp {
             kind_filter: LibraryKindFilter::All,
             new_dir_input: "./homebrew_packs".to_string(),
             inspect_entry: None,
+            inspect_vfs: None,
             inspect_vfs_path: String::new(),
             inspect_vfs_entries: Vec::new(),
             inspect_vfs_err: None,
@@ -444,7 +448,7 @@ impl NyxiaApp {
     }
 
     fn rescan_library(&mut self) {
-        if self.deterministic {
+        if self.deterministic || self.library_scanning {
             return;
         }
         self.library_scanning = true;
@@ -555,12 +559,20 @@ impl NyxiaApp {
     }
 
     fn open_inspect_modal(&mut self, entry: LibraryEntry) {
+        self.inspect_vfs = None;
         self.inspect_vfs_path.clear();
         self.inspect_vfs_entries.clear();
         self.inspect_vfs_err = None;
         if !self.deterministic {
-            match library::list_vfs_directory(&entry, "") {
-                Ok(items) => self.inspect_vfs_entries = items,
+            match library::open_entry_vfs(&entry) {
+                Ok(vfs) => {
+                    let vfs: Arc<dyn TitleVfs> = Arc::from(vfs);
+                    match library::list_vfs_children(vfs.as_ref(), "") {
+                        Ok(items) => self.inspect_vfs_entries = items,
+                        Err(err) => self.inspect_vfs_err = Some(err),
+                    }
+                    self.inspect_vfs = Some(vfs);
+                }
                 Err(err) => self.inspect_vfs_err = Some(err),
             }
         }
@@ -568,10 +580,10 @@ impl NyxiaApp {
     }
 
     fn navigate_inspect_vfs(&mut self, new_path: String) {
-        let Some(entry) = &self.inspect_entry else {
+        let Some(vfs) = &self.inspect_vfs else {
             return;
         };
-        match library::list_vfs_directory(entry, &new_path) {
+        match library::list_vfs_children(vfs.as_ref(), &new_path) {
             Ok(items) => {
                 self.inspect_vfs_path = new_path;
                 self.inspect_vfs_entries = items;
@@ -2467,6 +2479,7 @@ impl NyxiaApp {
         }
         if close_inspect {
             self.inspect_entry = None;
+            self.inspect_vfs = None;
         }
 
         let mut close_launch = false;
@@ -2632,15 +2645,17 @@ fn text_input_with_menu(
             .hint_text(hint)
             .password(password),
     );
+    let edit_id = resp.id;
     resp.context_menu(|ui| {
         if ui.button("Paste").clicked() {
             if let Some(pasted) = read_clipboard_text() {
-                *buf = pasted;
+                paste_into_text_edit(ui.ctx(), edit_id, buf, &pasted);
             }
             ui.close();
         }
         if !password && ui.button("Copy").clicked() {
-            ui.ctx().copy_text(buf.clone());
+            let copied = copy_from_text_edit(ui.ctx(), edit_id, buf);
+            ui.ctx().copy_text(copied);
             ui.close();
         }
         if ui.button("Clear").clicked() {
@@ -2649,6 +2664,46 @@ fn text_input_with_menu(
         }
     });
     resp
+}
+
+fn char_to_byte_idx(s: &str, char_idx: usize) -> usize {
+    s.char_indices()
+        .nth(char_idx)
+        .map_or(s.len(), |(byte_idx, _)| byte_idx)
+}
+
+fn paste_into_text_edit(ctx: &egui::Context, id: egui::Id, buf: &mut String, pasted: &str) {
+    if let Some(mut state) = TextEdit::load_state(ctx, id)
+        && let Some(range) = state.cursor.char_range()
+    {
+        let [start_c, end_c] = range.sorted_cursors();
+        let start_u: usize = start_c.index.into();
+        let end_u: usize = end_c.index.into();
+        let start_b = char_to_byte_idx(buf, start_u);
+        let end_b = char_to_byte_idx(buf, end_u);
+        buf.replace_range(start_b..end_b, pasted);
+        let new_char_idx = start_u + pasted.chars().count();
+        let new_c = egui::text::CCursor::new(new_char_idx);
+        state
+            .cursor
+            .set_char_range(Some(egui::text::CCursorRange::one(new_c)));
+        state.store(ctx, id);
+    } else {
+        *buf = pasted.to_string();
+    }
+}
+
+fn copy_from_text_edit(ctx: &egui::Context, id: egui::Id, buf: &str) -> String {
+    if let Some(state) = TextEdit::load_state(ctx, id)
+        && let Some(range) = state.cursor.char_range()
+        && !range.is_empty()
+    {
+        let [start_c, end_c] = range.sorted_cursors();
+        let start_b = char_to_byte_idx(buf, start_c.index.into());
+        let end_b = char_to_byte_idx(buf, end_c.index.into());
+        return buf[start_b..end_b].to_string();
+    }
+    buf.to_string()
 }
 
 fn read_clipboard_text() -> Option<String> {

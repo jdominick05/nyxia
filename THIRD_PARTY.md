@@ -32,7 +32,7 @@ Adapted from Gantry (`tools/privacy_scan.py` and `tools/visual_check.py`, MIT Li
 | `egui` | `0.38` | MIT OR Apache-2.0 | `nyxia-app` (`default_fonts`, `default-features = false`) |
 | `image` | `0.25` | MIT OR Apache-2.0 | `nyxia-app` (`png`, `jpeg`, `webp`, `default-features = false`) |
 | `libc` | `0.2` | MIT OR Apache-2.0 | `nyxia-os` (`cfg(unix)`) |
-| `rfd` | `0.15` | MIT OR Apache-2.0 | `nyxia-app` (`xdg-portal`, `default-features = false`) |
+| `rfd` | `0.15` | MIT OR Apache-2.0 | `nyxia-app` (`xdg-portal`, `async-std`, `default-features = false`) |
 | `serde` | `1` | MIT OR Apache-2.0 | `nyxia-app` |
 | `serde_json` | `1` | MIT OR Apache-2.0 | `nyxia-app` |
 | `thiserror` | `2` | MIT OR Apache-2.0 | `nyxia-vfs`, `nyxia-os` |
