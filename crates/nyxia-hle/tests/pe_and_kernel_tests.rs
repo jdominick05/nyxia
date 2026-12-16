@@ -3,15 +3,16 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use nyxia_hle::kernel::{
-    FILE_BEGIN, FILE_CURRENT, FILE_END, GENERIC_READ, GENERIC_WRITE, MEM_COMMIT, MEM_DECOMMIT,
-    MEM_RELEASE, MEM_RESERVE, OPEN_EXISTING, PAGE_EXECUTE_READ, PAGE_READONLY, PAGE_READWRITE,
-    TRUNCATE_EXISTING, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    ERROR_ALREADY_EXISTS, ERROR_SUCCESS, FILE_BEGIN, FILE_CURRENT, FILE_END, GENERIC_READ,
+    GENERIC_WRITE, MEM_COMMIT, MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE, OPEN_ALWAYS, OPEN_EXISTING,
+    PAGE_EXECUTE_READ, PAGE_READONLY, PAGE_READWRITE, TRUNCATE_EXISTING, WAIT_FAILED,
+    WAIT_OBJECT_0, WAIT_TIMEOUT, get_last_error,
 };
 use nyxia_hle::pe::{
     IMAGE_DIRECTORY_ENTRY_BASERELOC, IMAGE_DIRECTORY_ENTRY_EXCEPTION, IMAGE_DIRECTORY_ENTRY_EXPORT,
-    IMAGE_DIRECTORY_ENTRY_IMPORT, IMAGE_DIRECTORY_ENTRY_TLS, IMAGE_FILE_MACHINE_AMD64,
-    IMAGE_NT_OPTIONAL_HDR32_MAGIC, IMAGE_NT_OPTIONAL_HDR64_MAGIC, IMAGE_SCN_MEM_READ,
-    IMAGE_SCN_MEM_WRITE, ImportSymbol,
+    IMAGE_DIRECTORY_ENTRY_IMPORT, IMAGE_DIRECTORY_ENTRY_SECURITY, IMAGE_DIRECTORY_ENTRY_TLS,
+    IMAGE_FILE_MACHINE_AMD64, IMAGE_NT_OPTIONAL_HDR32_MAGIC, IMAGE_NT_OPTIONAL_HDR64_MAGIC,
+    IMAGE_SCN_MEM_READ, IMAGE_SCN_MEM_WRITE, ImportSymbol,
 };
 use nyxia_hle::{
     ExportRegistry, HleError, INVALID_HANDLE_VALUE, KernelContext, LoadOptions, PeImage, PeLoader,
@@ -222,6 +223,28 @@ fn pe_parser_reads_exports_tls_and_exception_directories() {
     assert_eq!(exp.symbols[0].rva, 0x1100);
     assert_eq!(parsed.exception_directory.unwrap().virtual_address, 0x10D0);
     assert_eq!(parsed.tls.unwrap().size_of_zero_fill, 64);
+
+    // Certificate Table (index 4) is a file offset (can exceed SizeOfImage when in overlay).
+    let mut signed = build_minimal_pe32_plus();
+    signed.resize(0x2800, 0xCC);
+    let sec_dd = 0x98 + 112 + IMAGE_DIRECTORY_ENTRY_SECURITY * 8;
+    signed[sec_dd..sec_dd + 4].copy_from_slice(&0x2400u32.to_le_bytes());
+    signed[sec_dd + 4..sec_dd + 8].copy_from_slice(&0x0400u32.to_le_bytes());
+    let signed_pe = PeImage::parse(&signed).unwrap();
+    assert_eq!(
+        signed_pe
+            .data_directory(IMAGE_DIRECTORY_ENTRY_SECURITY)
+            .unwrap()
+            .virtual_address,
+        0x2400
+    );
+
+    // Out-of-file Certificate Table still fails cleanly with BoundsViolation.
+    signed[sec_dd + 4..sec_dd + 8].copy_from_slice(&0x0500u32.to_le_bytes());
+    assert!(matches!(
+        PeImage::parse(&signed),
+        Err(HleError::BoundsViolation(_))
+    ));
 }
 
 #[test]
@@ -326,7 +349,14 @@ fn guest_path_translation_and_kernel_vfs_memory_sync_hle() {
     // Open read-only, query size, read, seek, and close
     let h = ctx.create_file(r"D:\data\hello.bin", GENERIC_READ, OPEN_EXISTING);
     assert_ne!(h, INVALID_HANDLE_VALUE);
+    assert_eq!(get_last_error(), ERROR_SUCCESS);
     assert_eq!(ctx.get_file_size_ex(h).unwrap(), 16);
+
+    // OPEN_ALWAYS on an existing VFS file succeeds with ERROR_ALREADY_EXISTS.
+    let h_always = ctx.create_file(r"D:\data\hello.bin", GENERIC_READ, OPEN_ALWAYS);
+    assert_ne!(h_always, INVALID_HANDLE_VALUE);
+    assert_eq!(get_last_error(), ERROR_ALREADY_EXISTS);
+    ctx.close_handle(h_always).unwrap();
 
     let mut buf = [0u8; 6];
     assert_eq!(ctx.read_file(h, &mut buf).unwrap(), 6);

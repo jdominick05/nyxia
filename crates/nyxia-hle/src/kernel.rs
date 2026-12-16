@@ -30,6 +30,8 @@ pub const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
 pub const ERROR_INVALID_PARAMETER: u32 = 87;
 /// Win32 `ERROR_NEGATIVE_SEEK`.
 pub const ERROR_NEGATIVE_SEEK: u32 = 131;
+/// Win32 `ERROR_ALREADY_EXISTS`.
+pub const ERROR_ALREADY_EXISTS: u32 = 183;
 /// Win32 `ERROR_INVALID_ADDRESS`.
 pub const ERROR_INVALID_ADDRESS: u32 = 487;
 
@@ -312,7 +314,12 @@ impl KernelContext {
                     cursor: 0,
                     size,
                 });
-                set_last_error(ERROR_SUCCESS);
+                let err = if creation_disposition == OPEN_ALWAYS {
+                    ERROR_ALREADY_EXISTS
+                } else {
+                    ERROR_SUCCESS
+                };
+                set_last_error(err);
                 handle.raw()
             }
             Err(VfsError::NotFound(_)) => {

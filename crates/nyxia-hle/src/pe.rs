@@ -28,6 +28,8 @@ pub const IMAGE_DIRECTORY_ENTRY_EXPORT: usize = 0;
 pub const IMAGE_DIRECTORY_ENTRY_IMPORT: usize = 1;
 /// Data directory index for Exception Table (`.pdata`).
 pub const IMAGE_DIRECTORY_ENTRY_EXCEPTION: usize = 3;
+/// Data directory index for Certificate / Security Table (file offset, not RVA).
+pub const IMAGE_DIRECTORY_ENTRY_SECURITY: usize = 4;
 /// Data directory index for Base Relocation Table (`.reloc`).
 pub const IMAGE_DIRECTORY_ENTRY_BASERELOC: usize = 5;
 /// Data directory index for Thread Local Storage (TLS).
@@ -410,12 +412,29 @@ impl PeImage {
                 size,
             };
             if dir.is_present() {
-                validate_rva_range(
-                    dir.virtual_address,
-                    dir.size,
-                    size_of_image,
-                    "DataDirectory",
-                )?;
+                if idx == IMAGE_DIRECTORY_ENTRY_SECURITY {
+                    let sec_end = (dir.virtual_address as usize)
+                        .checked_add(dir.size as usize)
+                        .ok_or_else(|| {
+                            HleError::BoundsViolation(
+                                "Security directory offset + size overflow".into(),
+                            )
+                        })?;
+                    if sec_end > bytes.len() {
+                        return Err(HleError::BoundsViolation(format!(
+                            "Security directory range {:#x}..{sec_end:#x} exceeds file length ({:#x})",
+                            dir.virtual_address,
+                            bytes.len()
+                        )));
+                    }
+                } else {
+                    validate_rva_range(
+                        dir.virtual_address,
+                        dir.size,
+                        size_of_image,
+                        "DataDirectory",
+                    )?;
+                }
             }
             data_directories.push(dir);
         }
