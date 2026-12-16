@@ -16,7 +16,8 @@ use nyxia_vfs::{SzvdOptions, TitleVfs, VfsDirEntry, VfsNodeKind};
 
 use crate::artwork::{self, DecodedArt};
 use crate::config::{
-    self, ConfigStorageStatus, NyxiaConfig, default_thread_count, resolve_portable_config_path,
+    self, ConfigStorageStatus, LibraryViewMode, NyxiaConfig, default_thread_count,
+    resolve_portable_config_path,
 };
 use crate::jobs::{ActiveJobState, JobCompletion, JobManager};
 use crate::library::{
@@ -24,7 +25,7 @@ use crate::library::{
     synthetic_showcase_entries,
 };
 use crate::smoke::{SmokeReport, VulkanDeviceSummary};
-use crate::theme::{self, ThemeId, ThemePalette};
+use crate::theme::{self, AnimatedButton, ButtonVariant, ThemeId, ThemePalette};
 
 /// Primary navigation tabs in the Nyxia desktop shell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -197,6 +198,7 @@ impl NyxiaApp {
             library_dirs: vec![PathBuf::from("./library")],
             library_files: vec![PathBuf::from("./standalone/demo_disc.szvd")],
             theme: theme_id,
+            library_view: LibraryViewMode::default(),
             allow_online_art: false,
             steamgriddb_api_key: String::new(),
             default_chunk_kib: 128,
@@ -284,6 +286,10 @@ impl NyxiaApp {
         if self.applied_theme != Some(self.config.theme) {
             let p = self.palette();
             theme::apply_nyxia_theme(ctx, &p, self.deterministic);
+            if !self.deterministic {
+                let icon = artwork::build_nx_window_icon(&p);
+                ctx.send_viewport_cmd(egui::ViewportCommand::Icon(Some(Arc::new(icon))));
+            }
             self.applied_theme = Some(self.config.theme);
         }
     }
@@ -688,14 +694,8 @@ impl NyxiaApp {
                     };
                     if ui
                         .add(
-                            egui::Button::new(
-                                RichText::new(toggle_label)
-                                    .size(11.5)
-                                    .color(palette.text_primary),
-                            )
-                            .min_size(Vec2::new(ui.available_width(), 26.0))
-                            .fill(palette.bg_card_elevated)
-                            .stroke(Stroke::new(1.0, palette.border_subtle)),
+                            theme::animated_button(toggle_label, palette)
+                                .min_size(Vec2::new(ui.available_width(), 26.0)),
                         )
                         .clicked()
                     {
@@ -708,8 +708,8 @@ impl NyxiaApp {
                         theme::pill_badge(
                             ui,
                             "PORTABLE",
-                            palette.badge_ok_bg,
-                            palette.badge_ok_fg,
+                            palette.accent_soft_bg,
+                            palette.accent_soft,
                             palette.border,
                         );
                         theme::pill_badge(
@@ -733,20 +733,8 @@ impl NyxiaApp {
         subtitle: &str,
     ) {
         let selected = self.active_tab == tab;
-        let fill = if selected {
-            palette.accent_soft_bg
-        } else {
-            palette.bg_card
-        };
-        let stroke = if selected {
-            Stroke::new(1.2, palette.accent)
-        } else {
-            Stroke::new(1.0, palette.border_subtle)
-        };
-
-        let resp = egui::Frame::NONE
-            .fill(fill)
-            .stroke(stroke)
+        let bg_idx = ui.painter().add(egui::Shape::Noop);
+        let inner_resp = egui::Frame::NONE
             .corner_radius(CornerRadius::same(8))
             .inner_margin(Margin::symmetric(11, 9))
             .show(ui, |ui| {
@@ -761,9 +749,56 @@ impl NyxiaApp {
                     ui.label(RichText::new(subtitle).size(10.5).color(palette.text_muted));
                 });
             })
-            .response
-            .interact(egui::Sense::click());
+            .response;
 
+        let rect = inner_resp.rect;
+        let mut resp = inner_resp.interact(egui::Sense::click());
+        let hovered = resp.hovered();
+        let pressed = resp.is_pointer_button_down_on();
+        let t = if self.deterministic {
+            0.0
+        } else {
+            ui.ctx().animate_bool_with_time(resp.id, hovered, 0.14)
+        };
+
+        let (rest_fill, hover_fill, rest_border, hover_border, base_stroke) = if selected {
+            (
+                palette.accent_soft_bg,
+                palette.accent_soft_bg.lerp_to_gamma(palette.accent, 0.18),
+                palette.accent,
+                palette.accent_bright,
+                1.2,
+            )
+        } else {
+            (
+                palette.bg_card,
+                palette.bg_hover,
+                palette.border_subtle,
+                palette.accent_bright,
+                1.0,
+            )
+        };
+        let fill = if pressed {
+            palette.accent_soft_bg
+        } else {
+            rest_fill.lerp_to_gamma(hover_fill, t)
+        };
+        let border_col = rest_border.lerp_to_gamma(hover_border, t);
+        let stroke_w = base_stroke + 0.5 * t;
+        ui.painter().set(
+            bg_idx,
+            egui::epaint::RectShape::new(
+                rect,
+                CornerRadius::same(8),
+                fill,
+                Stroke::new(stroke_w, border_col),
+                egui::StrokeKind::Inside,
+            ),
+        );
+
+        if hovered {
+            resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+        }
         if resp.clicked() {
             self.active_tab = tab;
         }
@@ -802,7 +837,7 @@ impl NyxiaApp {
                 if ui
                     .add_enabled(
                         !self.jobs.is_art_fetching() && missing_art_count > 0,
-                        egui::Button::new("Fetch Missing Art"),
+                        theme::animated_button("Fetch Missing Art", palette),
                     )
                     .clicked()
                 {
@@ -814,10 +849,16 @@ impl NyxiaApp {
                         .collect();
                     self.trigger_fetch_art_for(targets);
                 }
-                if ui.button("Add .szvd File...").clicked() {
+                if ui
+                    .add(theme::animated_button("Add .szvd File...", palette))
+                    .clicked()
+                {
                     self.pick_and_add_szvd_file();
                 }
-                if ui.button("Add Folder...").clicked() {
+                if ui
+                    .add(theme::animated_button("Add Folder...", palette))
+                    .clicked()
+                {
                     self.pick_and_add_library_folder();
                 }
             });
@@ -891,13 +932,14 @@ impl NyxiaApp {
                     );
                     text_input_with_menu(
                         ui,
+                        palette,
                         &mut self.search_query,
-                        215.0,
+                        185.0,
                         "Search titles or paths...",
                         false,
                     );
 
-                    ui.add_space(6.0);
+                    ui.add_space(4.0);
                     for kind in [
                         LibraryKindFilter::All,
                         LibraryKindFilter::SzvdOnly,
@@ -912,8 +954,26 @@ impl NyxiaApp {
                         }
                     }
 
+                    ui.add_space(6.0);
+                    for (view_mode, label) in [
+                        (LibraryViewMode::List, "List"),
+                        (LibraryViewMode::Grid, "Grid"),
+                    ] {
+                        let selected = self.config.library_view == view_mode;
+                        if ui
+                            .add(toggle_pill_button(label, selected, palette))
+                            .clicked()
+                            && self.config.library_view != view_mode
+                        {
+                            self.config.library_view = view_mode;
+                            if !self.deterministic {
+                                self.persist_config();
+                            }
+                        }
+                    }
+
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("+ Add").clicked() {
+                        if ui.add(theme::animated_button("+ Add", palette)).clicked() {
                             let trimmed = self.new_dir_input.trim();
                             if !trimmed.is_empty() {
                                 let pb = PathBuf::from(trimmed);
@@ -936,8 +996,9 @@ impl NyxiaApp {
                         }
                         text_input_with_menu(
                             ui,
+                            palette,
                             &mut self.new_dir_input,
-                            185.0,
+                            165.0,
                             "Paste folder or .szvd path",
                             false,
                         );
@@ -1018,7 +1079,7 @@ impl NyxiaApp {
                                 .strong()
                                 .color(palette.accent_bright),
                         );
-                        if ui.button("Cancel").clicked() {
+                        if ui.add(danger_button("Cancel", palette)).clicked() {
                             cancel_art_fetch = true;
                         }
                     });
@@ -1038,7 +1099,10 @@ impl NyxiaApp {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(msg).size(12.0).color(palette.text_secondary));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.small_button("Dismiss").clicked() {
+                            if ui
+                                .add(theme::animated_small_button("Dismiss", palette))
+                                .clicked()
+                            {
                                 dismiss_art_feedback = true;
                             }
                         });
@@ -1119,298 +1183,441 @@ impl NyxiaApp {
 
         ScrollArea::vertical()
             .auto_shrink([false, false])
-            .show(ui, |ui| {
-                for idx in matching_indices {
-                    let entry = &self.library_entries[idx];
-                    let matching_verify_job = self.jobs.active_job.as_ref().filter(|job| {
-                        job.finished.is_none()
-                            && job.library_entry_path.as_ref() == Some(&entry.path)
-                    });
-                    let cover_tex = self.art_textures.get(&entry.path);
+            .show(ui, |ui| match self.config.library_view {
+                LibraryViewMode::List => {
+                    for idx in matching_indices {
+                        let entry = &self.library_entries[idx];
+                        let matching_verify_job = self.jobs.active_job.as_ref().filter(|job| {
+                            job.finished.is_none()
+                                && job.library_entry_path.as_ref() == Some(&entry.path)
+                        });
+                        let cover_tex = self.art_textures.get(&entry.path);
 
-                    theme::card_frame(palette)
-                        .inner_margin(Margin::symmetric(12, 10))
-                        .show(ui, |ui| {
-                            ui.set_min_width(ui.available_width());
-                            ui.horizontal(|ui| {
-                                // Left cover art slot (64x84)
-                                let (cover_rect, _) = ui.allocate_exact_size(
-                                    Vec2::new(62.0, 82.0),
-                                    egui::Sense::hover(),
-                                );
-                                if let Some(tex) = cover_tex {
-                                    artwork::paint_cover_texture(ui, cover_rect, tex, palette);
-                                } else {
-                                    artwork::paint_procedural_cover(ui, cover_rect, entry, palette);
-                                }
-
-                                ui.add_space(6.0);
-
-                                // Right metadata + actions column
-                                ui.vertical(|ui| {
-                                    ui.set_min_width(ui.available_width());
-
-                                    // Row 1: Title + badges + primary buttons
-                                    ui.horizontal(|ui| {
-                                        ui.label(
-                                            RichText::new(&entry.display_name)
-                                                .size(15.5)
-                                                .strong()
-                                                .color(palette.text_primary),
-                                        );
-                                        match entry.kind {
-                                            EntryKind::SzvdBase => theme::pill_badge(
-                                                ui,
-                                                entry.kind.badge_label(),
-                                                palette.badge_ok_bg,
-                                                palette.badge_ok_fg,
-                                                palette.border,
-                                            ),
-                                            EntryKind::SzvdDelta => theme::pill_badge(
-                                                ui,
-                                                entry.kind.badge_label(),
-                                                palette.badge_info_bg,
-                                                palette.badge_info_fg,
-                                                palette.badge_info_border,
-                                            ),
-                                            EntryKind::LooseDir => theme::pill_badge(
-                                                ui,
-                                                entry.kind.badge_label(),
-                                                palette.bg_card_elevated,
-                                                palette.text_secondary,
-                                                palette.border_subtle,
-                                            ),
-                                        }
-
-                                        match &entry.verify_status {
-                                            VerifyStatus::Verified { root_prefix } => {
-                                                theme::pill_badge(
-                                                    ui,
-                                                    &format!("VERIFIED · {root_prefix}"),
-                                                    palette.badge_ok_bg,
-                                                    palette.accent_bright,
-                                                    palette.border,
-                                                );
-                                            }
-                                            VerifyStatus::Verifying => {
-                                                let pct = matching_verify_job
-                                                    .map_or(0.0, |j| j.progress_fraction() * 100.0);
-                                                theme::pill_badge(
-                                                    ui,
-                                                    &format!("VERIFYING · {pct:.1}%"),
-                                                    palette.badge_warn_bg,
-                                                    palette.badge_warn_fg,
-                                                    palette.badge_warn_border,
-                                                );
-                                            }
-                                            VerifyStatus::Failed(_) => {
-                                                theme::pill_badge(
-                                                    ui,
-                                                    "VERIFY FAILED",
-                                                    palette.badge_err_bg,
-                                                    palette.danger,
-                                                    palette.danger,
-                                                );
-                                            }
-                                            VerifyStatus::Unverified => {
-                                                theme::pill_badge(
-                                                    ui,
-                                                    if entry.kind == EntryKind::LooseDir {
-                                                        "UNPACKED DIR"
-                                                    } else {
-                                                        "UNVERIFIED"
-                                                    },
-                                                    palette.bg_input,
-                                                    palette.text_muted,
-                                                    palette.border_subtle,
-                                                );
-                                            }
-                                        }
-
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Center),
-                                            |ui| {
-                                                if ui
-                                                    .add(accent_button("Launch", palette))
-                                                    .clicked()
-                                                {
-                                                    launch_request = Some(idx);
-                                                }
-                                                if ui.button("Inspect").clicked() {
-                                                    inspect_request = Some(idx);
-                                                }
-                                                if matching_verify_job.is_some() {
-                                                    if ui
-                                                        .add(danger_button("Cancel", palette))
-                                                        .clicked()
-                                                    {
-                                                        cancel_verify_request = true;
-                                                    }
-                                                } else {
-                                                    let can_verify = entry.kind
-                                                        != EntryKind::LooseDir
-                                                        && !job_running;
-                                                    if ui
-                                                        .add_enabled(
-                                                            can_verify,
-                                                            egui::Button::new("Verify"),
-                                                        )
-                                                        .clicked()
-                                                    {
-                                                        verify_request = Some(idx);
-                                                    }
-                                                }
-                                            },
-                                        );
-                                    });
-
-                                    ui.add_space(3.0);
-
-                                    // Row 2: Path + file/chunk counts + overlay names
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.label(
-                                            RichText::new(entry.path.display().to_string())
-                                                .size(11.5)
-                                                .color(palette.text_muted),
-                                        );
-                                        ui.label(RichText::new("·").color(palette.text_muted));
-                                        let meta_summary = if entry.kind == EntryKind::LooseDir {
-                                            format!(
-                                                "{} files · {} dirs",
-                                                entry.file_count, entry.dir_count
-                                            )
-                                        } else {
-                                            format!(
-                                                "{} files · {} chunks ({} KiB)",
-                                                entry.file_count,
-                                                entry.chunk_count,
-                                                entry.chunk_size / 1024
-                                            )
-                                        };
-                                        ui.label(
-                                            RichText::new(meta_summary)
-                                                .size(11.5)
-                                                .color(palette.text_secondary),
-                                        );
-
-                                        if !entry.delta_overlays.is_empty() {
-                                            ui.label(RichText::new("·").color(palette.text_muted));
-                                            let names: Vec<String> = entry
-                                                .delta_overlays
-                                                .iter()
-                                                .filter_map(|p| {
-                                                    p.file_name()
-                                                        .and_then(|s| s.to_str())
-                                                        .map(ToString::to_string)
-                                                })
-                                                .collect();
-                                            ui.label(
-                                                RichText::new(format!(
-                                                    "Overlays: {}",
-                                                    names.join(", ")
-                                                ))
-                                                .size(11.5)
-                                                .color(palette.accent_bright),
-                                            );
-                                        }
-                                    });
-
-                                    ui.add_space(5.0);
-
-                                    // Row 3: Live Verify Progress OR Disk Ratio + Cover Art Actions
-                                    if let Some(job) = matching_verify_job {
-                                        let frac = job.progress_fraction();
-                                        let pct = frac * 100.0;
-                                        ui.horizontal(|ui| {
-                                            let bar_w = (ui.available_width() - 335.0).max(150.0);
-                                            ui.add(
-                                                ProgressBar::new(frac)
-                                                    .desired_width(bar_w)
-                                                    .desired_height(13.0)
-                                                    .fill(palette.accent)
-                                                    .animate(false),
-                                            );
-                                            ui.label(
-                                                RichText::new(format!("{pct:5.1}%"))
-                                                    .size(12.0)
-                                                    .strong()
-                                                    .color(palette.accent_bright),
-                                            );
-                                            ui.label(
-                                                RichText::new(format!(
-                                                    "{} / {} · {:.0} MB/s · ETA {}",
-                                                    format_iec_bytes(job.snapshot.bytes_done),
-                                                    format_iec_bytes(job.snapshot.bytes_total),
-                                                    job.mb_per_sec,
-                                                    job.eta_text
-                                                ))
-                                                .size(11.5)
-                                                .color(palette.text_secondary),
-                                            );
-                                        });
+                        theme::card_frame(palette)
+                            .inner_margin(Margin::symmetric(12, 10))
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.horizontal(|ui| {
+                                    // Left cover art slot (88x88 crisp square tile)
+                                    let (cover_rect, _) = ui.allocate_exact_size(
+                                        Vec2::new(88.0, 88.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    if let Some(tex) = cover_tex {
+                                        artwork::paint_cover_texture(ui, cover_rect, tex, palette);
                                     } else {
-                                        let ratio_on_disk = if entry.logical_bytes > 0 {
-                                            (entry.container_bytes as f32
-                                                / entry.logical_bytes as f32)
-                                                .clamp(0.0, 1.0)
-                                        } else {
-                                            1.0
-                                        };
-                                        let saved = entry.space_saved_pct();
+                                        artwork::paint_procedural_cover(
+                                            ui, cover_rect, entry, palette,
+                                        );
+                                    }
+
+                                    ui.add_space(8.0);
+
+                                    // Right metadata + actions column
+                                    ui.vertical(|ui| {
+                                        ui.set_min_width(ui.available_width());
+
+                                        // Row 1: Title + badges + primary buttons
                                         ui.horizontal(|ui| {
-                                            ui.add(
-                                                ProgressBar::new(ratio_on_disk)
-                                                    .desired_width(185.0)
-                                                    .desired_height(8.0)
-                                                    .fill(if saved > 1.0 {
-                                                        palette.accent
-                                                    } else {
-                                                        palette.text_muted
-                                                    }),
-                                            );
                                             ui.label(
-                                                RichText::new(format!(
-                                                    "{} on disk / {} logical",
-                                                    format_iec_bytes(entry.container_bytes),
-                                                    format_iec_bytes(entry.logical_bytes),
-                                                ))
-                                                .size(11.5)
-                                                .color(palette.text_secondary),
+                                                RichText::new(&entry.display_name)
+                                                    .size(15.5)
+                                                    .strong()
+                                                    .color(palette.text_primary),
                                             );
-                                            if saved > 0.05 {
-                                                ui.label(
-                                                    RichText::new(format!("({saved:.1}% saved)"))
-                                                        .size(11.5)
-                                                        .strong()
-                                                        .color(palette.accent_bright),
-                                                );
-                                            }
+                                            render_entry_kind_badge(ui, entry, palette);
+                                            render_entry_verify_badge(
+                                                ui,
+                                                entry,
+                                                matching_verify_job,
+                                                palette,
+                                            );
+
                                             ui.with_layout(
                                                 egui::Layout::right_to_left(egui::Align::Center),
                                                 |ui| {
-                                                    if ui.small_button("Set Art...").clicked() {
-                                                        set_art_request = Some(idx);
-                                                    }
                                                     if ui
-                                                        .add_enabled(
-                                                            !art_fetching,
-                                                            egui::Button::new(
-                                                                RichText::new("Fetch Art")
-                                                                    .size(11.5),
-                                                            ),
-                                                        )
+                                                        .add(accent_button("Launch", palette))
                                                         .clicked()
                                                     {
-                                                        fetch_art_request = Some(idx);
+                                                        launch_request = Some(idx);
+                                                    }
+                                                    if ui
+                                                        .add(theme::animated_button(
+                                                            "Inspect", palette,
+                                                        ))
+                                                        .clicked()
+                                                    {
+                                                        inspect_request = Some(idx);
+                                                    }
+                                                    if matching_verify_job.is_some() {
+                                                        if ui
+                                                            .add(danger_button("Cancel", palette))
+                                                            .clicked()
+                                                        {
+                                                            cancel_verify_request = true;
+                                                        }
+                                                    } else {
+                                                        let can_verify = entry.kind
+                                                            != EntryKind::LooseDir
+                                                            && !job_running;
+                                                        if ui
+                                                            .add_enabled(
+                                                                can_verify,
+                                                                theme::animated_button(
+                                                                    "Verify", palette,
+                                                                ),
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            verify_request = Some(idx);
+                                                        }
                                                     }
                                                 },
                                             );
                                         });
-                                    }
+
+                                        ui.add_space(3.0);
+
+                                        // Row 2: Path + file/chunk counts + overlay names
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.label(
+                                                RichText::new(entry.path.display().to_string())
+                                                    .size(11.5)
+                                                    .color(palette.text_muted),
+                                            );
+                                            ui.label(RichText::new("·").color(palette.text_muted));
+                                            let meta_summary = if entry.kind == EntryKind::LooseDir
+                                            {
+                                                format!(
+                                                    "{} files · {} dirs",
+                                                    entry.file_count, entry.dir_count
+                                                )
+                                            } else {
+                                                format!(
+                                                    "{} files · {} chunks ({} KiB)",
+                                                    entry.file_count,
+                                                    entry.chunk_count,
+                                                    entry.chunk_size / 1024
+                                                )
+                                            };
+                                            ui.label(
+                                                RichText::new(meta_summary)
+                                                    .size(11.5)
+                                                    .color(palette.text_secondary),
+                                            );
+
+                                            if !entry.delta_overlays.is_empty() {
+                                                ui.label(
+                                                    RichText::new("·").color(palette.text_muted),
+                                                );
+                                                let names: Vec<String> = entry
+                                                    .delta_overlays
+                                                    .iter()
+                                                    .filter_map(|p| {
+                                                        p.file_name()
+                                                            .and_then(|s| s.to_str())
+                                                            .map(ToString::to_string)
+                                                    })
+                                                    .collect();
+                                                ui.label(
+                                                    RichText::new(format!(
+                                                        "Overlays: {}",
+                                                        names.join(", ")
+                                                    ))
+                                                    .size(11.5)
+                                                    .color(palette.accent_bright),
+                                                );
+                                            }
+                                        });
+
+                                        ui.add_space(5.0);
+
+                                        // Row 3: Live Verify Progress OR Disk Ratio + Cover Art Actions
+                                        if let Some(job) = matching_verify_job {
+                                            let frac = job.progress_fraction();
+                                            let pct = frac * 100.0;
+                                            ui.horizontal(|ui| {
+                                                let bar_w =
+                                                    (ui.available_width() - 335.0).max(150.0);
+                                                ui.add(
+                                                    ProgressBar::new(frac)
+                                                        .desired_width(bar_w)
+                                                        .desired_height(13.0)
+                                                        .fill(palette.accent)
+                                                        .animate(false),
+                                                );
+                                                ui.label(
+                                                    RichText::new(format!("{pct:5.1}%"))
+                                                        .size(12.0)
+                                                        .strong()
+                                                        .color(palette.accent_bright),
+                                                );
+                                                ui.label(
+                                                    RichText::new(format!(
+                                                        "{} / {} · {:.0} MB/s · ETA {}",
+                                                        format_iec_bytes(job.snapshot.bytes_done),
+                                                        format_iec_bytes(job.snapshot.bytes_total),
+                                                        job.mb_per_sec,
+                                                        job.eta_text
+                                                    ))
+                                                    .size(11.5)
+                                                    .color(palette.text_secondary),
+                                                );
+                                            });
+                                        } else {
+                                            let ratio_on_disk = if entry.logical_bytes > 0 {
+                                                (entry.container_bytes as f32
+                                                    / entry.logical_bytes as f32)
+                                                    .clamp(0.0, 1.0)
+                                            } else {
+                                                1.0
+                                            };
+                                            let saved = entry.space_saved_pct();
+                                            ui.horizontal(|ui| {
+                                                ui.add(
+                                                    ProgressBar::new(ratio_on_disk)
+                                                        .desired_width(185.0)
+                                                        .desired_height(8.0)
+                                                        .fill(if saved > 1.0 {
+                                                            palette.accent
+                                                        } else {
+                                                            palette.text_muted
+                                                        }),
+                                                );
+                                                ui.label(
+                                                    RichText::new(format!(
+                                                        "{} on disk / {} logical",
+                                                        format_iec_bytes(entry.container_bytes),
+                                                        format_iec_bytes(entry.logical_bytes),
+                                                    ))
+                                                    .size(11.5)
+                                                    .color(palette.text_secondary),
+                                                );
+                                                if saved > 0.05 {
+                                                    ui.label(
+                                                        RichText::new(format!(
+                                                            "({saved:.1}% saved)"
+                                                        ))
+                                                        .size(11.5)
+                                                        .strong()
+                                                        .color(palette.accent_bright),
+                                                    );
+                                                }
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(
+                                                        egui::Align::Center,
+                                                    ),
+                                                    |ui| {
+                                                        if ui
+                                                            .add(theme::animated_small_button(
+                                                                "Set Art...",
+                                                                palette,
+                                                            ))
+                                                            .clicked()
+                                                        {
+                                                            set_art_request = Some(idx);
+                                                        }
+                                                        if ui
+                                                            .add_enabled(
+                                                                !art_fetching,
+                                                                theme::animated_small_button(
+                                                                    RichText::new("Fetch Art")
+                                                                        .size(11.5),
+                                                                    palette,
+                                                                ),
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            fetch_art_request = Some(idx);
+                                                        }
+                                                    },
+                                                );
+                                            });
+                                        }
+                                    });
                                 });
                             });
+                        ui.add_space(6.0);
+                    }
+                }
+                LibraryViewMode::Grid => {
+                    let cols = ((ui.available_width() + 10.0) / 215.0)
+                        .floor()
+                        .clamp(2.0, 5.0) as usize;
+                    for chunk in matching_indices.chunks(cols) {
+                        ui.columns(cols, |col_uis| {
+                            for (col_idx, &idx) in chunk.iter().enumerate() {
+                                let col_ui = &mut col_uis[col_idx];
+                                let entry = &self.library_entries[idx];
+                                let matching_verify_job =
+                                    self.jobs.active_job.as_ref().filter(|job| {
+                                        job.finished.is_none()
+                                            && job.library_entry_path.as_ref() == Some(&entry.path)
+                                    });
+                                let cover_tex = self.art_textures.get(&entry.path);
+                                let card_bg_idx = col_ui.painter().add(egui::Shape::Noop);
+                                let card_resp = egui::Frame::NONE
+                                    .corner_radius(CornerRadius::same(10))
+                                    .inner_margin(Margin::same(10))
+                                    .show(col_ui, |ui| {
+                                        ui.set_min_width(ui.available_width());
+                                        let poster_w = ui.available_width().max(150.0);
+                                        let poster_h = (poster_w * 1.28).clamp(210.0, 250.0);
+                                        let (cover_rect, _) = ui.allocate_exact_size(
+                                            Vec2::new(poster_w, poster_h),
+                                            egui::Sense::hover(),
+                                        );
+                                        if let Some(tex) = cover_tex {
+                                            artwork::paint_cover_texture(
+                                                ui, cover_rect, tex, palette,
+                                            );
+                                        } else {
+                                            artwork::paint_procedural_cover(
+                                                ui, cover_rect, entry, palette,
+                                            );
+                                        }
+
+                                        ui.add_space(6.0);
+                                        ui.label(
+                                            RichText::new(&entry.display_name)
+                                                .size(14.0)
+                                                .strong()
+                                                .color(palette.text_primary),
+                                        );
+                                        ui.add_space(3.0);
+                                        ui.horizontal_wrapped(|ui| {
+                                            render_entry_kind_badge(ui, entry, palette);
+                                            render_entry_verify_badge(
+                                                ui,
+                                                entry,
+                                                matching_verify_job,
+                                                palette,
+                                            );
+                                        });
+                                        ui.add_space(3.0);
+
+                                        if let Some(job) = matching_verify_job {
+                                            let frac = job.progress_fraction();
+                                            ui.horizontal(|ui| {
+                                                let bar_w = (ui.available_width() - 48.0).max(80.0);
+                                                ui.add(
+                                                    ProgressBar::new(frac)
+                                                        .desired_width(bar_w)
+                                                        .desired_height(10.0)
+                                                        .fill(palette.accent)
+                                                        .animate(false),
+                                                );
+                                                ui.label(
+                                                    RichText::new(format!("{:.0}%", frac * 100.0))
+                                                        .size(11.0)
+                                                        .strong()
+                                                        .color(palette.accent_bright),
+                                                );
+                                            });
+                                        } else {
+                                            let saved = entry.space_saved_pct();
+                                            let size_line = if saved > 0.05 {
+                                                format!(
+                                                    "{} · {:.0}% saved",
+                                                    format_iec_bytes(entry.container_bytes),
+                                                    saved
+                                                )
+                                            } else {
+                                                format_iec_bytes(entry.container_bytes)
+                                            };
+                                            ui.label(
+                                                RichText::new(size_line)
+                                                    .size(11.5)
+                                                    .color(palette.text_secondary),
+                                            );
+                                        }
+
+                                        ui.add_space(6.0);
+                                        ui.horizontal(|ui| {
+                                            if ui.add(accent_button("Launch", palette)).clicked() {
+                                                launch_request = Some(idx);
+                                            }
+                                            if ui
+                                                .add(theme::animated_button("Inspect", palette))
+                                                .clicked()
+                                            {
+                                                inspect_request = Some(idx);
+                                            }
+                                            if matching_verify_job.is_some() {
+                                                if ui
+                                                    .add(danger_button("Cancel", palette))
+                                                    .clicked()
+                                                {
+                                                    cancel_verify_request = true;
+                                                }
+                                            } else {
+                                                let can_verify = entry.kind != EntryKind::LooseDir
+                                                    && !job_running;
+                                                if ui
+                                                    .add_enabled(
+                                                        can_verify,
+                                                        theme::animated_button("Verify", palette),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    verify_request = Some(idx);
+                                                }
+                                            }
+                                        });
+                                        ui.add_space(3.0);
+                                        ui.horizontal(|ui| {
+                                            if ui
+                                                .add_enabled(
+                                                    !art_fetching,
+                                                    theme::animated_small_button(
+                                                        "Fetch Art",
+                                                        palette,
+                                                    ),
+                                                )
+                                                .clicked()
+                                            {
+                                                fetch_art_request = Some(idx);
+                                            }
+                                            if ui
+                                                .add(theme::animated_small_button(
+                                                    "Set Art...",
+                                                    palette,
+                                                ))
+                                                .clicked()
+                                            {
+                                                set_art_request = Some(idx);
+                                            }
+                                        });
+                                    })
+                                    .response;
+
+                                let card_hovered = col_ui.rect_contains_pointer(card_resp.rect);
+                                let card_t = if self.deterministic {
+                                    0.0
+                                } else {
+                                    col_ui.ctx().animate_bool_with_time(
+                                        col_ui.make_persistent_id(("grid_card", idx)),
+                                        card_hovered,
+                                        0.14,
+                                    )
+                                };
+                                let border_col =
+                                    palette.border_subtle.lerp_to_gamma(palette.accent, card_t);
+                                col_ui.painter().set(
+                                    card_bg_idx,
+                                    egui::epaint::RectShape::new(
+                                        card_resp.rect,
+                                        CornerRadius::same(10),
+                                        palette.bg_card,
+                                        Stroke::new(1.0 + 0.3 * card_t, border_col),
+                                        egui::StrokeKind::Inside,
+                                    ),
+                                );
+                            }
                         });
-                    ui.add_space(6.0);
+                        ui.add_space(8.0);
+                    }
                 }
             });
 
@@ -1648,7 +1855,8 @@ impl NyxiaApp {
                 );
                 ui.add_space(14.0);
                 if self.packer_mode != PackerMode::Verify {
-                    ui.checkbox(&mut self.packer_align_4k, "4 KiB Align Physical Chunks");
+                    ui.checkbox(&mut self.packer_align_4k, "4 KiB Align Physical Chunks")
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1850,6 +2058,7 @@ impl NyxiaApp {
                     );
                     if ui
                         .checkbox(&mut self.config.allow_online_art, "Allow online cover art fetch")
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
                         .changed()
                         && !self.deterministic
                     {
@@ -1863,6 +2072,7 @@ impl NyxiaApp {
                     );
                     let resp = text_input_with_menu(
                         ui,
+                        palette,
                         &mut self.config.steamgriddb_api_key,
                         185.0,
                         "Optional (Steam fallback used if blank)",
@@ -1872,12 +2082,19 @@ impl NyxiaApp {
                         self.persist_config();
                     }
                     if ui
-                        .button(if self.show_sgdb_key { "Hide" } else { "Show" })
+                        .add(theme::animated_button(
+                            if self.show_sgdb_key { "Hide" } else { "Show" },
+                            palette,
+                        ))
                         .clicked()
                     {
                         self.show_sgdb_key = !self.show_sgdb_key;
                     }
-                    if ui.button("Clear Cache").clicked() && !self.deterministic {
+                    if ui
+                        .add(theme::animated_button("Clear Cache", palette))
+                        .clicked()
+                        && !self.deterministic
+                    {
                         match artwork::clear_art_cache(&self.art_cache_dir) {
                             Ok(n) => {
                                 self.art_textures.clear();
@@ -1915,12 +2132,12 @@ impl NyxiaApp {
                         if is_fallback {
                             palette.badge_warn_bg
                         } else {
-                            palette.badge_ok_bg
+                            palette.accent_soft_bg
                         },
                         if is_fallback {
                             palette.badge_warn_fg
                         } else {
-                            palette.badge_ok_fg
+                            palette.accent_soft
                         },
                         if is_fallback {
                             palette.badge_warn_border
@@ -1936,7 +2153,10 @@ impl NyxiaApp {
                             self.config.align_4k = self.packer_align_4k;
                             self.persist_config();
                         }
-                        if ui.button("Reset Defaults").clicked() {
+                        if ui
+                            .add(theme::animated_button("Reset Defaults", palette))
+                            .clicked()
+                        {
                             self.config = NyxiaConfig::default();
                             self.packer_chunk_kib = self.config.default_chunk_kib;
                             self.packer_zstd_level = self.config.default_zstd_level;
@@ -1988,7 +2208,10 @@ impl NyxiaApp {
                                 .color(palette.text_secondary),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.small_button("Remove").clicked() {
+                            if ui
+                                .add(theme::animated_danger_button("Remove", palette).small())
+                                .clicked()
+                            {
                                 remove_dir_idx = Some(i);
                             }
                         });
@@ -2009,7 +2232,10 @@ impl NyxiaApp {
                                 .color(palette.text_secondary),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.small_button("Remove").clicked() {
+                            if ui
+                                .add(theme::animated_danger_button("Remove", palette).small())
+                                .clicked()
+                            {
                                 remove_file_idx = Some(i);
                             }
                         });
@@ -2024,12 +2250,16 @@ impl NyxiaApp {
                 ui.horizontal(|ui| {
                     text_input_with_menu(
                         ui,
+                        palette,
                         &mut self.new_dir_input,
                         320.0,
                         "Enter library folder or .szvd path...",
                         false,
                     );
-                    if ui.button("+ Add Path").clicked() {
+                    if ui
+                        .add(theme::animated_button("+ Add Path", palette))
+                        .clicked()
+                    {
                         let trimmed = self.new_dir_input.trim();
                         if !trimmed.is_empty() {
                             let pb = PathBuf::from(trimmed);
@@ -2050,13 +2280,22 @@ impl NyxiaApp {
                             self.new_dir_input.clear();
                         }
                     }
-                    if ui.button("Browse Folder...").clicked() {
+                    if ui
+                        .add(theme::animated_button("Browse Folder...", palette))
+                        .clicked()
+                    {
                         self.pick_and_add_library_folder();
                     }
-                    if ui.button("Add .szvd File...").clicked() {
+                    if ui
+                        .add(theme::animated_button("Add .szvd File...", palette))
+                        .clicked()
+                    {
                         self.pick_and_add_szvd_file();
                     }
-                    if ui.button("Rescan").clicked() {
+                    if ui
+                        .add(theme::animated_button("Rescan", palette))
+                        .clicked()
+                    {
                         self.rescan_library();
                     }
                 });
@@ -2098,7 +2337,10 @@ impl NyxiaApp {
                         }
 
                         if ui
-                            .add_enabled(!self.devices_probing, egui::Button::new("Refresh GPUs"))
+                            .add_enabled(
+                                !self.devices_probing,
+                                theme::animated_button("Refresh GPUs", palette),
+                            )
                             .clicked()
                             && !self.deterministic
                         {
@@ -2175,11 +2417,14 @@ impl NyxiaApp {
                                             theme::pill_badge(
                                                 ui,
                                                 "SELECTED",
-                                                palette.badge_ok_bg,
+                                                palette.accent_soft_bg,
                                                 palette.accent_bright,
                                                 palette.accent,
                                             );
-                                        } else if ui.button("Select").clicked() {
+                                        } else if ui
+                                            .add(theme::animated_button("Select", palette))
+                                            .clicked()
+                                        {
                                             select_device = Some(dev.index);
                                         }
                                     },
@@ -2223,7 +2468,7 @@ impl NyxiaApp {
                     match res {
                         Ok(report) => {
                             egui::Frame::NONE
-                                .fill(palette.badge_ok_bg)
+                                .fill(palette.accent_soft_bg)
                                 .stroke(Stroke::new(1.0, palette.accent))
                                 .corner_radius(CornerRadius::same(8))
                                 .inner_margin(Margin::symmetric(12, 9))
@@ -2365,7 +2610,9 @@ impl NyxiaApp {
                         ui.label(RichText::new(crumb).size(12.0).color(palette.accent_bright));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if !self.inspect_vfs_path.is_empty()
-                                && ui.small_button("Up (..)").clicked()
+                                && ui
+                                    .add(theme::animated_small_button("Up (..)", palette))
+                                    .clicked()
                             {
                                 let parent = self
                                     .inspect_vfs_path
@@ -2403,12 +2650,24 @@ impl NyxiaApp {
                                             ui.horizontal(|ui| {
                                                 if item.kind == VfsNodeKind::Directory {
                                                     if ui
-                                                        .button(
-                                                            RichText::new(format!(
-                                                                "[DIR] {}",
-                                                                item.name
-                                                            ))
-                                                            .color(palette.accent_bright),
+                                                        .add(
+                                                            AnimatedButton::new(
+                                                                format!("[DIR] {}", item.name),
+                                                                ButtonVariant::Custom {
+                                                                    fill: palette.bg_card_elevated,
+                                                                    hover_fill: palette.bg_hover,
+                                                                    active_fill: palette
+                                                                        .accent_soft_bg,
+                                                                    text: palette.accent_bright,
+                                                                    hover_text: palette.accent_soft,
+                                                                    border: palette.border_subtle,
+                                                                    hover_border: palette
+                                                                        .accent_bright,
+                                                                    base_stroke: 1.0,
+                                                                },
+                                                                palette,
+                                                            )
+                                                            .small(),
                                                         )
                                                         .clicked()
                                                     {
@@ -2448,20 +2707,23 @@ impl NyxiaApp {
 
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
-                        if ui.button("Set Art...").clicked() {
+                        if ui
+                            .add(theme::animated_button("Set Art...", palette))
+                            .clicked()
+                        {
                             modal_set_art = Some(entry.clone());
                         }
                         if ui
                             .add_enabled(
                                 !self.jobs.is_art_fetching(),
-                                egui::Button::new("Fetch Online Art"),
+                                theme::animated_button("Fetch Online Art", palette),
                             )
                             .clicked()
                         {
                             modal_fetch_art = Some(entry.clone());
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.button("Close").clicked() {
+                            if ui.add(theme::animated_button("Close", palette)).clicked() {
                                 close_inspect = true;
                             }
                         });
@@ -2519,7 +2781,7 @@ impl NyxiaApp {
                             run_smoke_now = true;
                             close_launch = true;
                         }
-                        if ui.button("Close").clicked() {
+                        if ui.add(theme::animated_button("Close", palette)).clicked() {
                             close_launch = true;
                         }
                     });
@@ -2543,65 +2805,128 @@ impl eframe::App for NyxiaApp {
     }
 }
 
-fn accent_button<'a>(label: &'a str, palette: &ThemePalette) -> egui::Button<'a> {
-    egui::Button::new(RichText::new(label).color(palette.accent_soft).strong())
-        .fill(palette.accent_soft_bg)
-        .stroke(Stroke::new(1.0, palette.border))
+fn render_entry_kind_badge(ui: &mut Ui, entry: &LibraryEntry, palette: &ThemePalette) {
+    match entry.kind {
+        EntryKind::SzvdBase => theme::pill_badge(
+            ui,
+            entry.kind.badge_label(),
+            palette.accent_soft_bg,
+            palette.accent_soft,
+            palette.border,
+        ),
+        EntryKind::SzvdDelta => theme::pill_badge(
+            ui,
+            entry.kind.badge_label(),
+            palette.badge_info_bg,
+            palette.badge_info_fg,
+            palette.badge_info_border,
+        ),
+        EntryKind::LooseDir => theme::pill_badge(
+            ui,
+            entry.kind.badge_label(),
+            palette.bg_card_elevated,
+            palette.text_secondary,
+            palette.border_subtle,
+        ),
+    }
 }
 
-fn danger_button<'a>(label: &'a str, palette: &ThemePalette) -> egui::Button<'a> {
-    egui::Button::new(RichText::new(label).color(palette.danger).strong())
-        .fill(palette.badge_err_bg)
-        .stroke(Stroke::new(1.0, palette.danger))
+fn render_entry_verify_badge(
+    ui: &mut Ui,
+    entry: &LibraryEntry,
+    matching_verify_job: Option<&ActiveJobState>,
+    palette: &ThemePalette,
+) {
+    match &entry.verify_status {
+        VerifyStatus::Verified { root_prefix } => {
+            theme::pill_badge(
+                ui,
+                &format!("VERIFIED · {root_prefix}"),
+                palette.accent_soft_bg,
+                palette.accent_bright,
+                palette.border,
+            );
+        }
+        VerifyStatus::Verifying => {
+            let pct = matching_verify_job.map_or(0.0, |j| j.progress_fraction() * 100.0);
+            theme::pill_badge(
+                ui,
+                &format!("VERIFYING · {pct:.1}%"),
+                palette.badge_warn_bg,
+                palette.badge_warn_fg,
+                palette.badge_warn_border,
+            );
+        }
+        VerifyStatus::Failed(_) => {
+            theme::pill_badge(
+                ui,
+                "VERIFY FAILED",
+                palette.badge_err_bg,
+                palette.danger,
+                palette.danger,
+            );
+        }
+        VerifyStatus::Unverified => {
+            theme::pill_badge(
+                ui,
+                if entry.kind == EntryKind::LooseDir {
+                    "UNPACKED DIR"
+                } else {
+                    "UNVERIFIED"
+                },
+                palette.bg_input,
+                palette.text_muted,
+                palette.border_subtle,
+            );
+        }
+    }
+}
+
+fn accent_button<'a>(label: &'a str, palette: &'a ThemePalette) -> AnimatedButton<'a> {
+    theme::animated_accent_button(RichText::new(label).strong(), palette)
+}
+
+fn danger_button<'a>(label: &'a str, palette: &'a ThemePalette) -> AnimatedButton<'a> {
+    theme::animated_danger_button(RichText::new(label).strong(), palette)
 }
 
 fn toggle_pill_button<'a>(
     label: &'a str,
     selected: bool,
-    palette: &ThemePalette,
-) -> egui::Button<'a> {
-    egui::Button::new(RichText::new(label).strong().color(if selected {
-        palette.accent_soft
-    } else {
-        palette.text_secondary
-    }))
-    .fill(if selected {
-        palette.accent_soft_bg
-    } else {
-        palette.bg_card_elevated
-    })
-    .stroke(Stroke::new(
-        1.0,
-        if selected {
-            palette.accent
-        } else {
-            palette.border_subtle
-        },
-    ))
+    palette: &'a ThemePalette,
+) -> AnimatedButton<'a> {
+    theme::animated_pill_button(RichText::new(label).strong(), selected, palette)
 }
 
-fn theme_swatch_button(
+fn theme_swatch_button<'a>(
     theme_id: ThemeId,
     selected: bool,
-    active_palette: &ThemePalette,
-) -> egui::Button<'_> {
+    active_palette: &'a ThemePalette,
+) -> AnimatedButton<'a> {
     let preview = theme_id.palette();
-    egui::Button::new(
-        RichText::new(theme_id.label())
-            .size(11.5)
-            .strong()
-            .color(preview.text_primary),
+    AnimatedButton::new(
+        RichText::new(theme_id.label()).size(11.5).strong(),
+        ButtonVariant::Custom {
+            fill: preview.bg_card,
+            hover_fill: preview.bg_hover,
+            active_fill: preview.accent_soft_bg,
+            text: preview.text_primary,
+            hover_text: preview.text_primary,
+            border: if selected {
+                active_palette.accent_bright
+            } else {
+                preview.border
+            },
+            hover_border: if selected {
+                active_palette.accent_bright
+            } else {
+                preview.accent_bright
+            },
+            base_stroke: if selected { 2.0 } else { 1.0 },
+        },
+        active_palette,
     )
     .min_size(Vec2::new(160.0, 28.0))
-    .fill(preview.bg_card)
-    .stroke(Stroke::new(
-        if selected { 2.0 } else { 1.0 },
-        if selected {
-            active_palette.accent_bright
-        } else {
-            preview.border
-        },
-    ))
 }
 
 fn packer_path_row(
@@ -2619,9 +2944,9 @@ fn packer_path_row(
             egui::Label::new(RichText::new(label).color(palette.text_secondary)),
         );
         let input_w = (ui.available_width() - 96.0).max(200.0);
-        text_input_with_menu(ui, buf, input_w, hint, false);
+        text_input_with_menu(ui, palette, buf, input_w, hint, false);
         if ui
-            .add(egui::Button::new(button_label).min_size(Vec2::new(84.0, 24.0)))
+            .add(theme::animated_button(button_label, palette).min_size(Vec2::new(84.0, 24.0)))
             .clicked()
         {
             clicked = true;
@@ -2634,6 +2959,7 @@ fn packer_path_row(
 /// menu (`Paste`, `Copy`, `Clear`) alongside standard `Ctrl+V`/`C`/`X`/`A`.
 fn text_input_with_menu(
     ui: &mut Ui,
+    palette: &ThemePalette,
     buf: &mut String,
     width: f32,
     hint: &str,
@@ -2647,18 +2973,28 @@ fn text_input_with_menu(
     );
     let edit_id = resp.id;
     resp.context_menu(|ui| {
-        if ui.button("Paste").clicked() {
+        if ui
+            .add(theme::animated_small_button("Paste", palette))
+            .clicked()
+        {
             if let Some(pasted) = read_clipboard_text() {
                 paste_into_text_edit(ui.ctx(), edit_id, buf, &pasted);
             }
             ui.close();
         }
-        if !password && ui.button("Copy").clicked() {
+        if !password
+            && ui
+                .add(theme::animated_small_button("Copy", palette))
+                .clicked()
+        {
             let copied = copy_from_text_edit(ui.ctx(), edit_id, buf);
             ui.ctx().copy_text(copied);
             ui.close();
         }
-        if ui.button("Clear").clicked() {
+        if ui
+            .add(theme::animated_small_button("Clear", palette))
+            .clicked()
+        {
             buf.clear();
             ui.close();
         }
@@ -2778,13 +3114,13 @@ fn render_job_progress_card(ui: &mut Ui, palette: &ThemePalette, job: &ActiveJob
             let (badge_label, bg, fg, border) = match &job.finished {
                 None => (
                     "RUNNING",
-                    palette.badge_ok_bg,
+                    palette.accent_soft_bg,
                     palette.accent_bright,
                     palette.accent,
                 ),
                 Some(JobCompletion::Success(_)) => (
                     "COMPLETE",
-                    palette.badge_ok_bg,
+                    palette.accent_soft_bg,
                     palette.accent_soft,
                     palette.accent,
                 ),

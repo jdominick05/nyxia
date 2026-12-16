@@ -3,7 +3,9 @@
 //! Provides [`ThemeId`] presets (4 Dark, 4 Light) and [`ThemePalette`] tokens so
 //! every panel, card, badge, input, and monogram adapts cleanly across themes.
 
-use egui::{Color32, CornerRadius, Frame, Margin, Painter, Pos2, Rect, Stroke, Vec2, Visuals};
+use egui::{
+    Color32, CornerRadius, Frame, Margin, NumExt as _, Painter, Pos2, Rect, Stroke, Vec2, Visuals,
+};
 use serde::{Deserialize, Serialize};
 
 /// Selectable Dark and Light color presets persisted in `nyxia-config.json`.
@@ -120,8 +122,8 @@ impl ThemeId {
                 text_primary: Color32::from_rgb(241, 245, 249),
                 text_secondary: Color32::from_rgb(203, 213, 225),
                 text_muted: Color32::from_rgb(148, 163, 184),
-                badge_ok_bg: Color32::from_rgb(6, 52, 40),
-                badge_ok_fg: Color32::from_rgb(110, 231, 183),
+                badge_ok_bg: Color32::from_rgb(18, 38, 74),
+                badge_ok_fg: Color32::from_rgb(147, 197, 253),
                 badge_warn_bg: Color32::from_rgb(46, 31, 8),
                 badge_warn_fg: Color32::from_rgb(245, 158, 11),
                 badge_warn_border: Color32::from_rgb(146, 92, 14),
@@ -148,8 +150,8 @@ impl ThemeId {
                 text_primary: Color32::from_rgb(250, 246, 240),
                 text_secondary: Color32::from_rgb(220, 210, 196),
                 text_muted: Color32::from_rgb(168, 154, 136),
-                badge_ok_bg: Color32::from_rgb(12, 52, 38),
-                badge_ok_fg: Color32::from_rgb(110, 231, 183),
+                badge_ok_bg: Color32::from_rgb(54, 35, 9),
+                badge_ok_fg: Color32::from_rgb(253, 224, 138),
                 badge_warn_bg: Color32::from_rgb(54, 35, 9),
                 badge_warn_fg: Color32::from_rgb(251, 191, 36),
                 badge_warn_border: Color32::from_rgb(180, 108, 12),
@@ -176,8 +178,8 @@ impl ThemeId {
                 text_primary: Color32::from_rgb(244, 245, 247),
                 text_secondary: Color32::from_rgb(203, 210, 217),
                 text_muted: Color32::from_rgb(142, 150, 164),
-                badge_ok_bg: Color32::from_rgb(16, 54, 40),
-                badge_ok_fg: Color32::from_rgb(110, 231, 183),
+                badge_ok_bg: Color32::from_rgb(44, 48, 56),
+                badge_ok_fg: Color32::from_rgb(241, 245, 249),
                 badge_warn_bg: Color32::from_rgb(52, 36, 10),
                 badge_warn_fg: Color32::from_rgb(251, 191, 36),
                 badge_warn_border: Color32::from_rgb(161, 98, 7),
@@ -204,8 +206,8 @@ impl ThemeId {
                 text_primary: Color32::from_rgb(15, 23, 42),
                 text_secondary: Color32::from_rgb(51, 65, 85),
                 text_muted: Color32::from_rgb(100, 116, 139),
-                badge_ok_bg: Color32::from_rgb(209, 250, 229),
-                badge_ok_fg: Color32::from_rgb(6, 95, 70),
+                badge_ok_bg: Color32::from_rgb(219, 234, 254),
+                badge_ok_fg: Color32::from_rgb(30, 64, 175),
                 badge_warn_bg: Color32::from_rgb(254, 243, 199),
                 badge_warn_fg: Color32::from_rgb(146, 64, 14),
                 badge_warn_border: Color32::from_rgb(217, 119, 6),
@@ -232,8 +234,8 @@ impl ThemeId {
                 text_primary: Color32::from_rgb(15, 23, 42),
                 text_secondary: Color32::from_rgb(51, 65, 85),
                 text_muted: Color32::from_rgb(100, 116, 139),
-                badge_ok_bg: Color32::from_rgb(209, 250, 229),
-                badge_ok_fg: Color32::from_rgb(6, 95, 70),
+                badge_ok_bg: Color32::from_rgb(219, 234, 254),
+                badge_ok_fg: Color32::from_rgb(30, 64, 175),
                 badge_warn_bg: Color32::from_rgb(254, 243, 199),
                 badge_warn_fg: Color32::from_rgb(146, 64, 14),
                 badge_warn_border: Color32::from_rgb(217, 119, 6),
@@ -260,8 +262,8 @@ impl ThemeId {
                 text_primary: Color32::from_rgb(34, 28, 22),
                 text_secondary: Color32::from_rgb(82, 71, 59),
                 text_muted: Color32::from_rgb(126, 112, 97),
-                badge_ok_bg: Color32::from_rgb(209, 250, 229),
-                badge_ok_fg: Color32::from_rgb(6, 95, 70),
+                badge_ok_bg: Color32::from_rgb(254, 240, 212),
+                badge_ok_fg: Color32::from_rgb(124, 58, 12),
                 badge_warn_bg: Color32::from_rgb(254, 240, 212),
                 badge_warn_fg: Color32::from_rgb(146, 64, 14),
                 badge_warn_border: Color32::from_rgb(217, 119, 6),
@@ -448,11 +450,7 @@ fn paint_hexagon_monogram(painter: &Painter, rect: Rect, palette: &ThemePalette)
         Pos2::new(c.x - dx, c.y + dy),
         Pos2::new(c.x - dx, c.y - dy),
     ];
-    let hex_fill = if palette.is_dark {
-        Color32::from_rgb(13, 23, 20)
-    } else {
-        palette.bg_card
-    };
+    let hex_fill = palette.bg_card;
     painter.add(egui::Shape::convex_polygon(
         hex,
         hex_fill,
@@ -477,6 +475,290 @@ fn paint_hexagon_monogram(painter: &Painter, rect: Rect, palette: &ThemePalette)
     painter.line_segment([Pos2::new(x_right, top), Pos2::new(x_left, bot)], x_stroke);
 }
 
+/// Visual styling variant for [`AnimatedButton`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ButtonVariant {
+    Standard,
+    Accent,
+    Danger,
+    Pill {
+        selected: bool,
+    },
+    Custom {
+        fill: Color32,
+        hover_fill: Color32,
+        active_fill: Color32,
+        text: Color32,
+        hover_text: Color32,
+        border: Color32,
+        hover_border: Color32,
+        base_stroke: f32,
+    },
+}
+
+/// Clickable button with smooth `0.14s` hover color/border interpolation and
+/// `PointingHand` cursor, staying 100% deterministic when `animation_time == 0.0`.
+pub struct AnimatedButton<'a> {
+    text: egui::RichText,
+    palette: &'a ThemePalette,
+    variant: ButtonVariant,
+    min_size: Vec2,
+    padding: Option<Vec2>,
+    corner_radius: CornerRadius,
+    small: bool,
+}
+
+impl<'a> AnimatedButton<'a> {
+    /// Create a new animated button with the given `variant`.
+    #[must_use]
+    pub fn new(
+        text: impl Into<egui::RichText>,
+        variant: ButtonVariant,
+        palette: &'a ThemePalette,
+    ) -> Self {
+        Self {
+            text: text.into(),
+            palette,
+            variant,
+            min_size: Vec2::ZERO,
+            padding: None,
+            corner_radius: CornerRadius::same(7),
+            small: false,
+        }
+    }
+
+    /// Set minimum widget size.
+    #[must_use]
+    pub fn min_size(mut self, min_size: Vec2) -> Self {
+        self.min_size = min_size;
+        self
+    }
+
+    /// Use compact small-button spacing.
+    #[must_use]
+    pub fn small(mut self) -> Self {
+        self.small = true;
+        self.padding = Some(Vec2::new(8.0, 3.0));
+        self
+    }
+}
+
+impl egui::Widget for AnimatedButton<'_> {
+    fn ui(self, ui: &mut egui::Ui) -> egui::Response {
+        let padding = self.padding.unwrap_or(ui.spacing().button_padding);
+        let min_h = if self.small {
+            0.0
+        } else {
+            ui.spacing().interact_size.y
+        };
+        let min_size = self.min_size.at_least(Vec2::new(0.0, min_h));
+
+        let measure = egui::WidgetText::from(self.text.clone()).into_galley(
+            ui,
+            Some(egui::TextWrapMode::Extend),
+            f32::INFINITY,
+            egui::TextStyle::Button,
+        );
+        let desired_size = (measure.size() + padding * 2.0).at_least(min_size);
+        let (rect, mut resp) = ui.allocate_exact_size(desired_size, egui::Sense::click());
+
+        if ui.is_rect_visible(rect) {
+            let enabled = ui.is_enabled();
+            let hovered = enabled && resp.hovered();
+            let pressed = enabled && resp.is_pointer_button_down_on();
+            let deterministic = ui.style().animation_time == 0.0;
+            let t = if deterministic {
+                0.0
+            } else {
+                ui.ctx().animate_bool_with_time(resp.id, hovered, 0.14)
+            };
+
+            let (fill, border_col, stroke_w, text_col) =
+                resolve_button_colors(self.variant, self.palette, enabled, pressed, t);
+
+            let galley = egui::WidgetText::from(self.text.color(text_col)).into_galley(
+                ui,
+                Some(egui::TextWrapMode::Extend),
+                f32::INFINITY,
+                egui::TextStyle::Button,
+            );
+            ui.painter().rect(
+                rect,
+                self.corner_radius,
+                fill,
+                Stroke::new(stroke_w, border_col),
+                egui::StrokeKind::Inside,
+            );
+            let text_pos = rect.center() - galley.size() * 0.5;
+            ui.painter().galley(text_pos, galley, text_col);
+        }
+
+        if ui.is_enabled() && resp.hovered() {
+            resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+        }
+        resp
+    }
+}
+
+fn resolve_button_colors(
+    variant: ButtonVariant,
+    palette: &ThemePalette,
+    enabled: bool,
+    pressed: bool,
+    t: f32,
+) -> (Color32, Color32, f32, Color32) {
+    let (
+        rest_fill,
+        hover_fill,
+        active_fill,
+        rest_text,
+        hover_text,
+        rest_border,
+        hover_border,
+        base_stroke,
+    ) = match variant {
+        ButtonVariant::Standard => (
+            palette.bg_card_elevated,
+            palette.bg_hover,
+            palette.accent_soft_bg,
+            palette.text_primary,
+            palette.text_primary,
+            palette.border_subtle,
+            palette.accent_bright,
+            1.0,
+        ),
+        ButtonVariant::Accent => (
+            palette.accent_soft_bg,
+            palette.accent_soft_bg.lerp_to_gamma(palette.accent, 0.22),
+            palette
+                .accent_soft_bg
+                .lerp_to_gamma(palette.bg_canvas, 0.25),
+            palette.accent_soft,
+            palette.accent_soft,
+            palette.border,
+            palette.accent_bright,
+            1.0,
+        ),
+        ButtonVariant::Danger => (
+            palette.badge_err_bg,
+            palette.badge_err_bg.lerp_to_gamma(palette.danger, 0.22),
+            palette.badge_err_bg.lerp_to_gamma(palette.bg_canvas, 0.25),
+            palette.danger,
+            palette.danger,
+            palette.danger,
+            palette.danger,
+            1.0,
+        ),
+        ButtonVariant::Pill { selected: true } => (
+            palette.accent_soft_bg,
+            palette.accent_soft_bg.lerp_to_gamma(palette.accent, 0.20),
+            palette
+                .accent_soft_bg
+                .lerp_to_gamma(palette.bg_canvas, 0.25),
+            palette.accent_soft,
+            palette.accent_soft,
+            palette.accent,
+            palette.accent_bright,
+            1.0,
+        ),
+        ButtonVariant::Pill { selected: false } => (
+            palette.bg_card_elevated,
+            palette.bg_hover,
+            palette.accent_soft_bg,
+            palette.text_secondary,
+            palette.text_primary,
+            palette.border_subtle,
+            palette.accent_bright,
+            1.0,
+        ),
+        ButtonVariant::Custom {
+            fill,
+            hover_fill,
+            active_fill,
+            text,
+            hover_text,
+            border,
+            hover_border,
+            base_stroke,
+        } => (
+            fill,
+            hover_fill,
+            active_fill,
+            text,
+            hover_text,
+            border,
+            hover_border,
+            base_stroke,
+        ),
+    };
+
+    if !enabled {
+        return (
+            palette.bg_card.lerp_to_gamma(rest_fill, 0.65),
+            palette.bg_card.lerp_to_gamma(rest_border, 0.55),
+            base_stroke,
+            palette.text_muted,
+        );
+    }
+
+    let mut fill = rest_fill.lerp_to_gamma(hover_fill, t);
+    let mut border = rest_border.lerp_to_gamma(hover_border, t);
+    let mut stroke_w = base_stroke + 0.5 * t;
+    let text = rest_text.lerp_to_gamma(hover_text, t);
+    if pressed {
+        fill = active_fill;
+        border = hover_border;
+        stroke_w = base_stroke + 0.5;
+    }
+    (fill, border, stroke_w, text)
+}
+
+/// Standard animated button.
+#[must_use]
+pub fn animated_button<'a>(
+    text: impl Into<egui::RichText>,
+    palette: &'a ThemePalette,
+) -> AnimatedButton<'a> {
+    AnimatedButton::new(text, ButtonVariant::Standard, palette)
+}
+
+/// Compact small animated button.
+#[must_use]
+pub fn animated_small_button<'a>(
+    text: impl Into<egui::RichText>,
+    palette: &'a ThemePalette,
+) -> AnimatedButton<'a> {
+    AnimatedButton::new(text, ButtonVariant::Standard, palette).small()
+}
+
+/// Primary accent animated button.
+#[must_use]
+pub fn animated_accent_button<'a>(
+    text: impl Into<egui::RichText>,
+    palette: &'a ThemePalette,
+) -> AnimatedButton<'a> {
+    AnimatedButton::new(text, ButtonVariant::Accent, palette)
+}
+
+/// Destructive/cancel animated button.
+#[must_use]
+pub fn animated_danger_button<'a>(
+    text: impl Into<egui::RichText>,
+    palette: &'a ThemePalette,
+) -> AnimatedButton<'a> {
+    AnimatedButton::new(text, ButtonVariant::Danger, palette)
+}
+
+/// Toggle pill animated button.
+#[must_use]
+pub fn animated_pill_button<'a>(
+    text: impl Into<egui::RichText>,
+    selected: bool,
+    palette: &'a ThemePalette,
+) -> AnimatedButton<'a> {
+    AnimatedButton::new(text, ButtonVariant::Pill { selected }, palette)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -498,6 +780,44 @@ mod tests {
                 theme
             );
             assert_ne!(theme.toggled_dark_light().is_dark(), theme.is_dark());
+        }
+    }
+
+    #[test]
+    fn non_emerald_themes_have_no_emerald_accent_or_badge_colors() {
+        let emerald_accent = Color32::from_rgb(16, 185, 129);
+        let emerald_bright = Color32::from_rgb(52, 211, 153);
+        let emerald_ok_fg_dark = Color32::from_rgb(110, 231, 183);
+        let emerald_ok_bg_light = Color32::from_rgb(209, 250, 229);
+        let emerald_ok_fg_light = Color32::from_rgb(6, 95, 70);
+
+        for theme in [
+            ThemeId::AmberDark,
+            ThemeId::BlueDark,
+            ThemeId::MonoDark,
+            ThemeId::BlueLight,
+            ThemeId::WarmLight,
+            ThemeId::HighContrastLight,
+        ] {
+            let p = theme.palette();
+            assert_ne!(p.accent, emerald_accent, "{theme:?} leaked emerald accent");
+            assert_ne!(
+                p.accent_bright, emerald_bright,
+                "{theme:?} leaked emerald accent_bright"
+            );
+            assert_ne!(
+                p.badge_ok_fg, emerald_ok_fg_dark,
+                "{theme:?} leaked dark emerald badge_ok_fg"
+            );
+            assert_ne!(
+                p.badge_ok_bg, emerald_ok_bg_light,
+                "{theme:?} leaked light emerald badge_ok_bg"
+            );
+            assert_ne!(
+                p.badge_ok_fg, emerald_ok_fg_light,
+                "{theme:?} leaked light emerald badge_ok_fg"
+            );
+            assert_eq!(p.badge_ok_bg, p.accent_soft_bg, "{theme:?} badge_ok_bg");
         }
     }
 

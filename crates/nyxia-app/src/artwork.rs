@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use egui::{Color32, ColorImage, CornerRadius, FontId, IconData, Pos2, Rect, Stroke, Vec2};
+use egui::{ColorImage, CornerRadius, FontId, IconData, Pos2, Rect, Stroke};
 use image::imageops::FilterType;
 use image::{ImageFormat, ImageReader, Limits};
 use nyxia_vfs::{LooseDirVfs, SzvdReader, TitleVfs, VfsNodeKind};
@@ -19,9 +19,9 @@ use crate::theme::ThemePalette;
 /// Maximum raw image bytes read from `.szvd` / loose folders or HTTP responses.
 const MAX_ART_BYTES: usize = 8 * 1024 * 1024;
 /// Maximum thumbnail width in pixels after aspect-preserving resize.
-const THUMB_MAX_W: u32 = 160;
+const THUMB_MAX_W: u32 = 360;
 /// Maximum thumbnail height in pixels after aspect-preserving resize.
-const THUMB_MAX_H: u32 = 200;
+const THUMB_MAX_H: u32 = 480;
 /// Portable art cache folder name stored beside the executable.
 const ART_CACHE_DIRNAME: &str = "art-cache";
 
@@ -124,7 +124,7 @@ pub fn clear_art_cache(cache_dir: &Path) -> Result<usize, String> {
 }
 
 /// Decode `bytes` (PNG/JPEG/WebP) with strict dimension/memory caps and resize
-/// cleanly within `160x200`.
+/// cleanly within `360x480`.
 pub fn decode_and_resize_cover(bytes: &[u8]) -> Result<DecodedArt, String> {
     const MAX_DIM: u32 = 8192;
     const MAX_ALLOC: u64 = 64 * 1024 * 1024;
@@ -150,7 +150,7 @@ pub fn decode_and_resize_cover(bytes: &[u8]) -> Result<DecodedArt, String> {
         return Err("zero-dimension image".to_string());
     }
     let resized = if w > THUMB_MAX_W || h > THUMB_MAX_H {
-        img.resize(THUMB_MAX_W, THUMB_MAX_H, FilterType::Triangle)
+        img.resize(THUMB_MAX_W, THUMB_MAX_H, FilterType::CatmullRom)
     } else {
         img
     };
@@ -704,11 +704,12 @@ pub fn paint_procedural_cover(
     // Monogram initials centered in the cover tile.
     let initials = title_initials(&entry.display_name);
     let center = Pos2::new(rect.center().x, rect.center().y - 6.0);
+    let initials_size = (rect.width() * 0.24).clamp(18.0, 34.0);
     painter.text(
         center,
         egui::Align2::CENTER_CENTER,
         initials,
-        FontId::proportional(20.0),
+        FontId::proportional(initials_size),
         if palette.is_dark {
             palette.accent_soft
         } else {
@@ -746,18 +747,18 @@ fn title_initials(name: &str) -> String {
     }
 }
 
-/// Rasterize the obsidian-and-emerald hexagonal `NX` window/taskbar icon (`64x64` RGBA).
+/// Rasterize the theme-aware hexagonal `NX` window/taskbar icon (`64x64` RGBA).
 #[must_use]
-pub fn build_nx_window_icon() -> IconData {
+pub fn build_nx_window_icon(palette: &ThemePalette) -> IconData {
     const SIZE: usize = 64;
     let mut rgba = vec![0u8; SIZE * SIZE * 4];
     let c = (SIZE as f32) * 0.5;
     let r = 28.0f32;
 
-    let fill_color = [13u8, 23, 20, 255];
-    let border_color = [16u8, 185, 129, 255];
-    let n_color = [241u8, 245, 249, 255];
-    let x_color = [52u8, 211, 153, 255];
+    let fill_color = palette.bg_card.to_array();
+    let border_color = palette.accent.to_array();
+    let n_color = palette.text_primary.to_array();
+    let x_color = palette.accent_bright.to_array();
 
     for y in 0..SIZE {
         for x in 0..SIZE {
@@ -840,37 +841,42 @@ fn draw_thick_segment(
     }
 }
 
-/// Paint a `Vec2` cover size helper (aspect-fitted into `rect`).
+/// Paint a rounded aspect-fill cover texture into `rect` with no letterbox bars.
 pub fn paint_cover_texture(
     ui: &mut egui::Ui,
     rect: Rect,
     texture: &egui::TextureHandle,
     palette: &ThemePalette,
 ) {
-    let painter = ui.painter_at(rect);
-    painter.rect(
-        rect,
-        CornerRadius::same(7),
-        palette.bg_input,
-        Stroke::new(1.0, palette.border_subtle),
-        egui::StrokeKind::Inside,
-    );
     let inner = rect.shrink(1.0);
     let tex_size = texture.resolution_vec2();
-    let scale = (inner.width() / tex_size.x.max(1.0)).min(inner.height() / tex_size.y.max(1.0));
-    let draw_size = Vec2::new(tex_size.x * scale, tex_size.y * scale);
-    let draw_rect = Rect::from_center_size(inner.center(), draw_size);
-    painter.image(
-        texture.id(),
-        draw_rect,
-        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-        Color32::WHITE,
+    let rect_aspect = (inner.width() / inner.height().max(1.0)).max(0.01);
+    let tex_aspect = (tex_size.x / tex_size.y.max(1.0)).max(0.01);
+    let uv = if tex_aspect > rect_aspect {
+        let half_u = 0.5 * (rect_aspect / tex_aspect);
+        Rect::from_min_max(Pos2::new(0.5 - half_u, 0.0), Pos2::new(0.5 + half_u, 1.0))
+    } else {
+        let half_v = 0.5 * (tex_aspect / rect_aspect);
+        Rect::from_min_max(Pos2::new(0.0, 0.5 - half_v), Pos2::new(1.0, 0.5 + half_v))
+    };
+
+    egui::Image::new((texture.id(), inner.size()))
+        .uv(uv)
+        .corner_radius(CornerRadius::same(6))
+        .paint_at(ui, inner);
+
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::same(7),
+        Stroke::new(1.0, palette.border_subtle),
+        egui::StrokeKind::Inside,
     );
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::theme::ThemeId;
     use nyxia_vfs::{SzvdOptions, SzvdWriter};
 
     fn make_test_png_bytes(w: u32, h: u32, rgba: [u8; 4]) -> Vec<u8> {
@@ -886,7 +892,7 @@ mod tests {
 
     #[test]
     fn window_icon_has_expected_dimensions_and_alpha() {
-        let icon = build_nx_window_icon();
+        let icon = build_nx_window_icon(&ThemeId::EmeraldDark.palette());
         assert_eq!(icon.width, 64);
         assert_eq!(icon.height, 64);
         assert_eq!(icon.rgba.len(), 64 * 64 * 4);
@@ -895,6 +901,24 @@ mod tests {
         // Center region has opaque pixels.
         let center_alpha = icon.rgba[(32 * 64 + 32) * 4 + 3];
         assert_eq!(center_alpha, 255);
+    }
+
+    #[test]
+    fn window_icon_recolors_per_theme() {
+        let emerald = build_nx_window_icon(&ThemeId::EmeraldDark.palette());
+        for theme in [ThemeId::AmberDark, ThemeId::BlueDark, ThemeId::MonoDark] {
+            let themed = build_nx_window_icon(&theme.palette());
+            assert_ne!(themed.rgba, emerald.rgba, "{theme:?} icon matched emerald");
+            let accent = theme.palette().accent.to_array();
+            let has_accent_pixel = themed.rgba.chunks_exact(4).any(|px| px == accent);
+            assert!(
+                has_accent_pixel,
+                "{theme:?} icon missing active accent border"
+            );
+            let emerald_accent = [16u8, 185, 129, 255];
+            let has_emerald = themed.rgba.chunks_exact(4).any(|px| px == emerald_accent);
+            assert!(!has_emerald, "{theme:?} icon leaked emerald accent");
+        }
     }
 
     #[test]

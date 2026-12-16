@@ -90,10 +90,14 @@ mod tests {
 }
 
 fn run_gui() -> Result<()> {
+    let config_path = config::resolve_portable_config_path();
+    let (initial_cfg, _) = config::load_config(&config_path);
+    let initial_icon = artwork::build_nx_window_icon(&initial_cfg.theme.palette());
+
     let native_options = eframe::NativeOptions {
         viewport: ViewportBuilder::default()
             .with_title("Nyxia — Xbox Series X|S Emulator (Pre-Alpha)")
-            .with_icon(artwork::build_nx_window_icon())
+            .with_icon(initial_icon)
             .with_inner_size(Vec2::new(1120.0, 700.0))
             .with_min_inner_size(Vec2::new(920.0, 580.0)),
         persist_window: false,
