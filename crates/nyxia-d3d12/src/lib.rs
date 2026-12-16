@@ -13,6 +13,8 @@ pub mod allocator;
 pub mod cmdlist;
 pub mod com;
 pub mod device;
+pub mod dxgi;
+pub mod exports;
 pub mod fence;
 pub mod heap;
 pub mod pipeline;
@@ -24,6 +26,11 @@ pub mod types;
 
 pub use device::{
     ID3D12Device, create_device, create_device_with_event_signaler, d3d12_create_device,
+};
+pub use dxgi::{FrameSink, IDXGIFactory4, IDXGISwapChain3, PresentedFrame, create_dxgi_factory4};
+pub use exports::{
+    D3D12RuntimeContext, D3D12RuntimeGuard, EventSignalerCallback, d3d12_export_table,
+    win64_create_dxgi_factory1, win64_create_dxgi_factory2, win64_d3d12_create_device,
 };
 pub use shader::{
     NYXS_MAGIC, NYXS_VERSION, NyxsExport, NyxsExportTarget, NyxsInput, NyxsInputKind,

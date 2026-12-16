@@ -2,6 +2,7 @@
 //!
 //! - Default (no args): launches the portable `eframe` desktop GUI window.
 //! - `--smoke [--device N] [--validation]`: runs the headless Slice 1 Vulkan 1.3 proof.
+//! - `--homebrew-demo [--device N] [--validation] [--dump-png <path>]`: runs the clean-room D3D12 homebrew demo.
 //! - `--dump-ui-png <dir>`: renders deterministic showcase UI PNGs for visual regression.
 
 mod artwork;
@@ -9,6 +10,7 @@ mod config;
 mod headless_png;
 mod jobs;
 mod library;
+mod runtime;
 mod smoke;
 mod theme;
 mod ui;
@@ -29,13 +31,21 @@ struct Cli {
     #[arg(long)]
     smoke: bool,
 
-    /// Vulkan physical device index to select for --smoke.
+    /// Run the built-in clean-room D3D12 + GFX10.3 homebrew demo headlessly.
+    #[arg(long = "homebrew-demo")]
+    homebrew_demo: bool,
+
+    /// Vulkan physical device index to select for --smoke or --homebrew-demo.
     #[arg(long)]
     device: Option<usize>,
 
     /// Enable VK_LAYER_KHRONOS_validation and fail on any validation error.
     #[arg(long)]
     validation: bool,
+
+    /// Save frame 0 of --homebrew-demo as an RGBA8 PNG.
+    #[arg(long = "dump-png", value_name = "PATH")]
+    dump_png: Option<PathBuf>,
 
     /// Render deterministic showcase UI PNGs (Library, Packer, Settings) into DIR.
     #[arg(long = "dump-ui-png", value_name = "DIR")]
@@ -50,6 +60,10 @@ fn main() -> Result<()> {
         return smoke::run_smoke(cli.device, cli.validation);
     }
 
+    if cli.homebrew_demo {
+        return runtime::run_homebrew_demo_cli(cli.device, cli.validation, cli.dump_png.as_deref());
+    }
+
     if let Some(dir) = cli.dump_ui_png {
         return headless_png::dump_showcase_pngs(&dir);
     }
@@ -58,12 +72,18 @@ fn main() -> Result<()> {
 }
 
 fn validate_cli(cli: &Cli) -> Result<()> {
-    if cli.smoke && cli.dump_ui_png.is_some() {
-        bail!("--smoke and --dump-ui-png are mutually exclusive");
+    let modes =
+        u8::from(cli.smoke) + u8::from(cli.homebrew_demo) + u8::from(cli.dump_ui_png.is_some());
+    if modes > 1 {
+        bail!("--smoke, --homebrew-demo, and --dump-ui-png are mutually exclusive");
     }
 
-    if !cli.smoke && (cli.device.is_some() || cli.validation) {
-        bail!("--device and --validation require --smoke");
+    if !cli.smoke && !cli.homebrew_demo && (cli.device.is_some() || cli.validation) {
+        bail!("--device and --validation require --smoke or --homebrew-demo");
+    }
+
+    if cli.dump_png.is_some() && !cli.homebrew_demo {
+        bail!("--dump-png requires --homebrew-demo");
     }
 
     Ok(())

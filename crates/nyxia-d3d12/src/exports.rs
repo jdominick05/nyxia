@@ -1,0 +1,212 @@
+//! Runtime context binding and Win64 ABI export table for `d3d12.dll` and `dxgi.dll`.
+
+use std::cell::RefCell;
+use std::ffi::c_void;
+use std::sync::{Arc, Mutex};
+
+use gantry_host_api::HostGpu;
+
+use crate::com::{E_FAIL, E_POINTER, GUID, HRESULT, S_OK};
+use crate::device::create_device_with_event_signaler;
+use crate::dxgi::{FrameSink, create_dxgi_factory4};
+use crate::fence::FenceEventSignaler;
+
+/// Event signaler callback taking a Win32 `HANDLE` value (`u64`).
+pub type EventSignalerCallback = Arc<dyn Fn(u64) + Send + Sync>;
+
+/// Active D3D12/DXGI runtime state bound during guest PE32+ execution.
+pub struct D3D12RuntimeContext {
+    /// Host GPU backend (`VkHost` or `MockHost`).
+    pub host: Arc<dyn HostGpu>,
+    /// Shared cross-platform frame sink receiving `IDXGISwapChain3::Present` frames.
+    pub frame_sink: Arc<FrameSink>,
+    /// Optional Win32 event signaler invoked by `ID3D12Fence::SetEventOnCompletion`.
+    pub event_signaler: Option<EventSignalerCallback>,
+}
+
+thread_local! {
+    static THREAD_CONTEXTS: RefCell<Vec<Arc<D3D12RuntimeContext>>> = const { RefCell::new(Vec::new()) };
+}
+
+static PROCESS_CONTEXTS: Mutex<Vec<Arc<D3D12RuntimeContext>>> = Mutex::new(Vec::new());
+
+/// Scoped RAII guard binding a [`D3D12RuntimeContext`] for the current thread (with a
+/// process-scoped fallback for secondary guest threads).
+pub struct D3D12RuntimeGuard {
+    ctx: Arc<D3D12RuntimeContext>,
+}
+
+impl Drop for D3D12RuntimeGuard {
+    fn drop(&mut self) {
+        THREAD_CONTEXTS.with(|stack| {
+            let _ = stack.borrow_mut().pop();
+        });
+        let mut global = PROCESS_CONTEXTS.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(pos) = global.iter().rposition(|c| Arc::ptr_eq(c, &self.ctx)) {
+            global.remove(pos);
+        }
+    }
+}
+
+impl D3D12RuntimeContext {
+    /// Create a new [`D3D12RuntimeContext`].
+    #[must_use]
+    pub fn new(
+        host: Arc<dyn HostGpu>,
+        frame_sink: Arc<FrameSink>,
+        event_signaler: Option<EventSignalerCallback>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            host,
+            frame_sink,
+            event_signaler,
+        })
+    }
+
+    /// Bind this context for the lifetime of the returned [`D3D12RuntimeGuard`].
+    #[must_use]
+    pub fn enter(self: &Arc<Self>) -> D3D12RuntimeGuard {
+        THREAD_CONTEXTS.with(|stack| {
+            stack.borrow_mut().push(Arc::clone(self));
+        });
+        PROCESS_CONTEXTS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(Arc::clone(self));
+        D3D12RuntimeGuard {
+            ctx: Arc::clone(self),
+        }
+    }
+
+    /// Retrieve the currently active [`D3D12RuntimeContext`] for the calling thread,
+    /// falling back to the most recently entered process-wide context.
+    #[must_use]
+    pub fn current() -> Option<Arc<Self>> {
+        let local = THREAD_CONTEXTS.with(|stack| stack.borrow().last().cloned());
+        if local.is_some() {
+            return local;
+        }
+        PROCESS_CONTEXTS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .last()
+            .cloned()
+    }
+}
+
+/// Win64 ABI thunk for `d3d12.dll!D3D12CreateDevice`.
+///
+/// # Safety
+/// `pp_device` (when non-null) must point to a writable `*mut c_void`, and `riid` (when non-null)
+/// must point to a valid [`GUID`].
+pub unsafe extern "win64" fn win64_d3d12_create_device(
+    _p_adapter: *mut c_void,
+    _minimum_feature_level: u32,
+    riid: *const GUID,
+    pp_device: *mut *mut c_void,
+) -> HRESULT {
+    if pp_device.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: Checked non-null.
+    unsafe { *pp_device = std::ptr::null_mut() };
+    let Some(ctx) = D3D12RuntimeContext::current() else {
+        return E_FAIL;
+    };
+
+    let fence_signaler: Option<FenceEventSignaler> =
+        ctx.event_signaler.as_ref().map(|cb| -> FenceEventSignaler {
+            let cb = Arc::clone(cb);
+            Arc::new(move |h_event: *mut c_void| {
+                if !h_event.is_null() {
+                    cb(h_event as u64);
+                }
+            })
+        });
+
+    let dev = create_device_with_event_signaler(Arc::clone(&ctx.host), fence_signaler);
+    if !riid.is_null() {
+        // SAFETY: Valid `ID3D12Device` COM pointer and caller-provided `riid`.
+        let hr =
+            unsafe { ((*dev.vtbl).unknown.query_interface)(dev.as_void_ptr(), riid, pp_device) };
+        drop(dev);
+        return hr;
+    }
+    // SAFETY: Checked non-null.
+    unsafe { *pp_device = dev.into_raw() as *mut c_void };
+    S_OK
+}
+
+/// Win64 ABI thunk for `dxgi.dll!CreateDXGIFactory1`.
+///
+/// # Safety
+/// `pp_factory` (when non-null) must point to a writable `*mut c_void`, and `riid` (when non-null)
+/// must point to a valid [`GUID`].
+pub unsafe extern "win64" fn win64_create_dxgi_factory1(
+    riid: *const GUID,
+    pp_factory: *mut *mut c_void,
+) -> HRESULT {
+    unsafe { win64_create_dxgi_factory2(0, riid, pp_factory) }
+}
+
+/// Win64 ABI thunk for `dxgi.dll!CreateDXGIFactory2`.
+///
+/// # Safety
+/// `pp_factory` (when non-null) must point to a writable `*mut c_void`, and `riid` (when non-null)
+/// must point to a valid [`GUID`].
+pub unsafe extern "win64" fn win64_create_dxgi_factory2(
+    flags: u32,
+    riid: *const GUID,
+    pp_factory: *mut *mut c_void,
+) -> HRESULT {
+    if pp_factory.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: Checked non-null.
+    unsafe { *pp_factory = std::ptr::null_mut() };
+    let Some(ctx) = D3D12RuntimeContext::current() else {
+        return E_FAIL;
+    };
+
+    let factory = create_dxgi_factory4(Arc::clone(&ctx.host), Arc::clone(&ctx.frame_sink), flags);
+    if !riid.is_null() {
+        // SAFETY: Valid `IDXGIFactory4` COM pointer and caller-provided `riid`.
+        let hr = unsafe {
+            ((*factory.vtbl).unknown.query_interface)(factory.as_void_ptr(), riid, pp_factory)
+        };
+        drop(factory);
+        return hr;
+    }
+    // SAFETY: Checked non-null.
+    unsafe { *pp_factory = factory.into_raw() as *mut c_void };
+    S_OK
+}
+
+/// Export table of `(module_name, symbol_name, fn_addr)` entries for `nyxia-hle::ExportRegistry`.
+#[must_use]
+pub fn d3d12_export_table() -> &'static [(&'static str, &'static str, usize)] {
+    // Cache function addresses in a static slice via `OnceLock`? No, function pointers cast to
+    // `usize` are not `const` in all Rust versions, so we store in a `OnceLock` or return a
+    // `LazyLock`.
+    use std::sync::OnceLock;
+    static TABLE: OnceLock<[(&'static str, &'static str, usize); 3]> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        [
+            (
+                "d3d12.dll",
+                "D3D12CreateDevice",
+                win64_d3d12_create_device as *const () as usize,
+            ),
+            (
+                "dxgi.dll",
+                "CreateDXGIFactory1",
+                win64_create_dxgi_factory1 as *const () as usize,
+            ),
+            (
+                "dxgi.dll",
+                "CreateDXGIFactory2",
+                win64_create_dxgi_factory2 as *const () as usize,
+            ),
+        ]
+    })
+}

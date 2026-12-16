@@ -23,6 +23,8 @@ gantry-host.workspace = true
 gantry-host-api.workspace = true
 gfx10-spv.workspace = true
 image.workspace = true
+nyxia-d3d12 = { path = "../nyxia-d3d12" }
+nyxia-hle = { path = "../nyxia-hle" }
 nyxia-os = { path = "../nyxia-os" }
 nyxia-vfs = { path = "../nyxia-vfs" }
 rfd.workspace = true

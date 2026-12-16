@@ -178,6 +178,110 @@ pub const IID_ID3D12PIPELINE_STATE: GUID = GUID::new(
     [0xa8, 0x28, 0xac, 0xe9, 0x48, 0x62, 0x24, 0x45],
 );
 
+/// `IID_IDXGIObject` (`{aec22fb8-76f3-4639-9be0-28eb43a67a2e}`).
+pub const IID_IDXGI_OBJECT: GUID = GUID::new(
+    0xaec2_2fb8,
+    0x76f3,
+    0x4639,
+    [0x9b, 0xe0, 0x28, 0xeb, 0x43, 0xa6, 0x7a, 0x2e],
+);
+
+/// `IID_IDXGIDeviceSubObject` (`{3d3e0379-f9de-4d58-bb6c-18d62992f1a6}`).
+pub const IID_IDXGI_DEVICE_SUB_OBJECT: GUID = GUID::new(
+    0x3d3e_0379,
+    0xf9de,
+    0x4d58,
+    [0xbb, 0x6c, 0x18, 0xd6, 0x29, 0x92, 0xf1, 0xa6],
+);
+
+/// `IID_IDXGIAdapter` (`{2411e7e1-12ac-4ccf-bd14-9798e8534dc0}`).
+pub const IID_IDXGI_ADAPTER: GUID = GUID::new(
+    0x2411_e7e1,
+    0x12ac,
+    0x4ccf,
+    [0xbd, 0x14, 0x97, 0x98, 0xe8, 0x53, 0x4d, 0xc0],
+);
+
+/// `IID_IDXGIAdapter1` (`{29038f61-3839-4626-91fd-086879011a05}`).
+pub const IID_IDXGI_ADAPTER1: GUID = GUID::new(
+    0x2903_8f61,
+    0x3839,
+    0x4626,
+    [0x91, 0xfd, 0x08, 0x68, 0x79, 0x01, 0x1a, 0x05],
+);
+
+/// `IID_IDXGIFactory` (`{7b7166ec-21c7-44ae-b21a-c9ae321ae369}`).
+pub const IID_IDXGI_FACTORY: GUID = GUID::new(
+    0x7b71_66ec,
+    0x21c7,
+    0x44ae,
+    [0xb2, 0x1a, 0xc9, 0xae, 0x32, 0x1a, 0xe3, 0x69],
+);
+
+/// `IID_IDXGIFactory1` (`{770aae78-f26f-4dba-a829-253c83d1b387}`).
+pub const IID_IDXGI_FACTORY1: GUID = GUID::new(
+    0x770a_ae78,
+    0xf26f,
+    0x4dba,
+    [0xa8, 0x29, 0x25, 0x3c, 0x83, 0xd1, 0xb3, 0x87],
+);
+
+/// `IID_IDXGIFactory2` (`{50c83a1c-e072-4c48-87b0-3630fa36a6d0}`).
+pub const IID_IDXGI_FACTORY2: GUID = GUID::new(
+    0x50c8_3a1c,
+    0xe072,
+    0x4c48,
+    [0x87, 0xb0, 0x36, 0x30, 0xfa, 0x36, 0xa6, 0xd0],
+);
+
+/// `IID_IDXGIFactory3` (`{25483823-cd46-4c7d-86ca-47aa95b837bd}`).
+pub const IID_IDXGI_FACTORY3: GUID = GUID::new(
+    0x2548_3823,
+    0xcd46,
+    0x4c7d,
+    [0x86, 0xca, 0x47, 0xaa, 0x95, 0xb8, 0x37, 0xbd],
+);
+
+/// `IID_IDXGIFactory4` (`{1bc6ea02-ef36-464f-bf0c-21ca39e5168a}`).
+pub const IID_IDXGI_FACTORY4: GUID = GUID::new(
+    0x1bc6_ea02,
+    0xef36,
+    0x464f,
+    [0xbf, 0x0c, 0x21, 0xca, 0x39, 0xe5, 0x16, 0x8a],
+);
+
+/// `IID_IDXGISwapChain` (`{310d36a0-d2e7-4c0a-aa04-6a9d23b8886a}`).
+pub const IID_IDXGI_SWAP_CHAIN: GUID = GUID::new(
+    0x310d_36a0,
+    0xd2e7,
+    0x4c0a,
+    [0xaa, 0x04, 0x6a, 0x9d, 0x23, 0xb8, 0x88, 0x6a],
+);
+
+/// `IID_IDXGISwapChain1` (`{790a45f7-0d42-4876-983a-0a55cfe6f4aa}`).
+pub const IID_IDXGI_SWAP_CHAIN1: GUID = GUID::new(
+    0x790a_45f7,
+    0x0d42,
+    0x4876,
+    [0x98, 0x3a, 0x0a, 0x55, 0xcf, 0xe6, 0xf4, 0xaa],
+);
+
+/// `IID_IDXGISwapChain2` (`{a8be2ac4-199f-4946-b331-79599fb98de7}`).
+pub const IID_IDXGI_SWAP_CHAIN2: GUID = GUID::new(
+    0xa8be_2ac4,
+    0x199f,
+    0x4946,
+    [0xb3, 0x31, 0x79, 0x59, 0x9f, 0xb9, 0x8d, 0xe7],
+);
+
+/// `IID_IDXGISwapChain3` (`{94d99bdb-f1f8-4ab0-b236-7da0170edab1}`).
+pub const IID_IDXGI_SWAP_CHAIN3: GUID = GUID::new(
+    0x94d9_9bdb,
+    0xf1f8,
+    0x4ab0,
+    [0xb2, 0x36, 0x7d, 0xa0, 0x17, 0x0e, 0xda, 0xb1],
+);
+
 /// Base `IUnknown` vtable (`extern "win64"`).
 #[repr(C)]
 pub struct IUnknownVtbl {
