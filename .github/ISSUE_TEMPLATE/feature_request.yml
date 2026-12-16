@@ -1,0 +1,40 @@
+name: Feature Request
+description: Suggest a player feature, UI improvement, or quality-of-life enhancement
+title: "[feature] "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Have an idea for Nyxia's upcoming `egui` desktop UI, `.szvd` tooling, or usability? Share it below!
+        Check [docs/roadmap.md](https://github.com/jdominick05/nyxia/blob/main/docs/roadmap.md) first to see what is already planned.
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What are you trying to do, or what friction does this solve?
+    validations:
+      required: true
+
+  - type: textarea
+    id: solution
+    attributes:
+      label: Proposed solution
+      description: Describe how you would like this to work for players or developers.
+    validations:
+      required: true
+
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional context
+      description: Optional mockups, comparisons, or technical notes.
+
+  - type: checkboxes
+    id: cleanroom
+    attributes:
+      label: Clean-Room Check
+      options:
+        - label: This request contains zero copyrighted assets, code from other emulators, or commercial game title names.
+          required: true

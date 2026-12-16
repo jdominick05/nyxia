@@ -1,0 +1,81 @@
+name: Bug Report
+description: Report a crash, Vulkan error, .szvd issue, or unexpected behavior
+title: "[bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for helping improve Nyxia! Please note that **Nyxia is in early development and cannot boot retail games yet**.
+
+        **Clean-Room Rule:** Never attach or link to copyrighted game files, ROMs, firmware, keys, shader dumps, or GPU captures, and never name commercial game titles.
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Clear summary of the bug or unexpected behavior.
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: Commands, inputs, or steps to trigger the issue using clean-room/synthetic data.
+      placeholder: |
+        1. Run `cargo run --release -p nyxia-app -- --smoke --device 0 --validation`
+        2. Observe ...
+    validations:
+      required: true
+
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options:
+        - nyxia-app (runtime / smoke runner)
+        - nyxia-pack (.szvd CLI)
+        - nyxia-vfs (.szvd / LayeredVfs)
+        - nyxia-os (host OS layer)
+        - Documentation / Build
+        - Other
+    validations:
+      required: true
+
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating System
+      options:
+        - Windows 11 (x86-64)
+        - Windows 10 (x86-64)
+        - Windows ARM64
+        - Linux (x86-64 / SteamOS)
+        - macOS
+        - Other
+    validations:
+      required: true
+
+  - type: input
+    id: gpu
+    attributes:
+      label: GPU & Vulkan Driver Version (if applicable)
+      placeholder: "e.g., AMD Radeon RX 7800 XT — Adrenalin 24.x / Mesa RADV 24.x"
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs / Console Output
+      description: Paste relevant terminal output or Vulkan validation messages (remove any personal machine paths if needed).
+      render: shell
+
+  - type: checkboxes
+    id: cleanroom
+    attributes:
+      label: Clean-Room & Pre-Submit Checklist
+      options:
+        - label: I searched existing issues to confirm this is not a duplicate.
+          required: true
+        - label: This report contains zero copyrighted files, keys, captures, or commercial game title names.
+          required: true
