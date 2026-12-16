@@ -1,0 +1,764 @@
+//! Clean-room shader container (`NYXS`) & SPIR-V bridge with BLAKE3 caching.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
+
+use gantry_host_api::pipeline::ShaderStage;
+use gfx10_spv::Usage;
+use gfx10_spv::io::{Export, Input, Io, Target};
+use gfx10_spv::ir::Reg;
+use gfx10_spv::spirv::{
+    EmitOptions, HeapKind, ParamWidths, RootBlock, RootShape, SgprBinding, VertexOptions,
+    emit_compute_root_with, emit_fragment_root_with, emit_vertex_root_with,
+};
+use thiserror::Error;
+
+/// SPIR-V magic word (`0x0723_0203`).
+pub const SPIRV_MAGIC: u32 = 0x0723_0203;
+
+/// Clean-room `NYXS` shader package magic bytes.
+pub const NYXS_MAGIC: [u8; 4] = *b"NYXS";
+
+/// Current `NYXS` shader package format version.
+pub const NYXS_VERSION: u32 = 1;
+
+/// Errors produced by shader decoding, `gfx10-spv` compilation, or validation.
+#[derive(Debug, Error)]
+pub enum ShaderBridgeError {
+    /// Input blob is empty or truncated.
+    #[error("malformed shader blob: {0}")]
+    Malformed(&'static str),
+    /// Unsupported shader stage or format version.
+    #[error("unsupported shader format or stage: {0}")]
+    Unsupported(&'static str),
+    /// `gfx10-spv` IR or SPIR-V emission error.
+    #[error("gfx10-spv compilation failed: {0}")]
+    Gfx10Spv(#[from] gfx10_spv::ShaderError),
+}
+
+/// Logical input binding for a `NYXS` shader package.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NyxsInputKind {
+    /// Compute thread ID within the threadgroup (`v0..v2`).
+    ThreadIdInGroup(u8),
+    /// Compute threadgroup ID (`s*`).
+    GroupId(u8),
+    /// Vertex ID (`v0`).
+    VertexId,
+    /// Instance ID (`v3`).
+    InstanceId,
+    /// Primitive ID (`v2`).
+    PrimitiveId,
+    /// Vertex attribute `(row, channel)`.
+    Attribute {
+        /// Attribute row index.
+        row: u8,
+        /// Attribute channel index (`0..4`).
+        channel: u8,
+    },
+    /// Pixel position channel (`0..4`).
+    Position(u8),
+    /// Pixel front-face flag.
+    FrontFace,
+}
+
+/// Register-to-input declaration in a `NYXS` shader package.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NyxsInput {
+    /// `true` for SGPR (`Reg::S`), `false` for VGPR (`Reg::V`).
+    pub is_sgpr: bool,
+    /// Hardware register index.
+    pub reg: u8,
+    /// Semantic meaning.
+    pub kind: NyxsInputKind,
+}
+
+/// Export target in a `NYXS` vertex or fragment shader package.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NyxsExportTarget {
+    /// Render target colour output (`mrt<index>`).
+    Color(u8),
+    /// Vertex position output (`pos<index>`).
+    Position(u8),
+    /// Vertex generic parameter output (`param<row>`).
+    Param(u8),
+    /// Depth export (`mrtz`).
+    Depth,
+    /// Null export.
+    Null,
+}
+
+/// Export declaration in a `NYXS` shader package.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NyxsExport {
+    /// Block index in `Program`.
+    pub block: usize,
+    /// Instruction index in `Program::blocks[block]`.
+    pub inst: usize,
+    /// Export target.
+    pub target: NyxsExportTarget,
+    /// Optional VGPR indices for the 4 exported channels (`u8::MAX` = none).
+    pub vgprs: [u8; 4],
+    /// Whether this is the final export (`done`).
+    pub done: bool,
+    /// Whether values are compressed f16 pairs.
+    pub compressed: bool,
+}
+
+/// Root parameter shape in a `NYXS` shader package.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NyxsRootShape {
+    /// Inline 32-bit constants (`dword_count`).
+    Constants(u32),
+    /// Single 4-dword root descriptor (`V#`).
+    Descriptor,
+    /// Descriptor table with `ranges` ranges.
+    Table(u32),
+    /// Resource or sampler heap (`0` = Resource, `1` = Sampler).
+    Heap(u8),
+}
+
+/// SGPR-to-root-field binding in a `NYXS` shader package.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NyxsSgprBinding {
+    /// Inline constant dword `(field, dword)`.
+    Constant {
+        /// Root field index.
+        field: usize,
+        /// Dword offset within the constant block.
+        dword: u32,
+    },
+    /// Root descriptor dword `(field, dword)`.
+    Descriptor {
+        /// Root field index.
+        field: usize,
+        /// Dword lane (`0..4`).
+        dword: u32,
+    },
+    /// Descriptor table range low 32 bits.
+    TableLo {
+        /// Root field index.
+        field: usize,
+        /// Range index.
+        range: u32,
+    },
+    /// Descriptor table range high 32 bits.
+    TableHi {
+        /// Root field index.
+        field: usize,
+        /// Range index.
+        range: u32,
+    },
+}
+
+/// Clean-room tagged GFX10.3 shader package (`NYXS`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NyxsShaderPackage {
+    /// Target shader stage (`Vertex`, `Fragment`, `Compute`).
+    pub stage: ShaderStage,
+    /// Compute workgroup size `[x, y, z]`.
+    pub workgroup: [u32; 3],
+    /// GFX10.3 machine code bytes (multiple of 4).
+    pub code: Vec<u8>,
+    /// Input register bindings.
+    pub inputs: Vec<NyxsInput>,
+    /// Export declarations (for Vertex/Fragment stages).
+    pub exports: Vec<NyxsExport>,
+    /// Root signature parameter shapes.
+    pub root_shapes: Vec<NyxsRootShape>,
+    /// User-data SGPR bindings `(sgpr_index, binding)`.
+    pub sgpr_bindings: Vec<(u8, NyxsSgprBinding)>,
+    /// Optional compute initialized SGPR count.
+    pub initialized_sgprs: Option<u8>,
+    /// Compute LDS size in dwords.
+    pub lds_dwords: u32,
+    /// Whether the shader executes in wave64 mode.
+    pub wave64: bool,
+    /// Whether the shader uses static samplers.
+    pub has_static_samplers: bool,
+}
+
+impl NyxsShaderPackage {
+    /// Serialize this `NYXS` package into bytes.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&NYXS_MAGIC);
+        out.extend_from_slice(&NYXS_VERSION.to_le_bytes());
+        let stage_byte: u8 = match self.stage {
+            ShaderStage::Vertex => 0,
+            ShaderStage::Fragment => 1,
+            ShaderStage::Compute => 2,
+            _ => 255,
+        };
+        out.push(stage_byte);
+        out.push(u8::from(self.wave64));
+        out.push(u8::from(self.has_static_samplers));
+        out.push(self.initialized_sgprs.unwrap_or(0xFF));
+        for w in self.workgroup {
+            out.extend_from_slice(&w.to_le_bytes());
+        }
+        out.extend_from_slice(&self.lds_dwords.to_le_bytes());
+
+        // Code bytes
+        out.extend_from_slice(&(self.code.len() as u32).to_le_bytes());
+        out.extend_from_slice(&self.code);
+
+        // Inputs
+        out.extend_from_slice(&(self.inputs.len() as u32).to_le_bytes());
+        for inp in &self.inputs {
+            out.push(u8::from(inp.is_sgpr));
+            out.push(inp.reg);
+            match inp.kind {
+                NyxsInputKind::ThreadIdInGroup(c) => {
+                    out.push(0);
+                    out.push(c);
+                    out.push(0);
+                }
+                NyxsInputKind::GroupId(c) => {
+                    out.push(1);
+                    out.push(c);
+                    out.push(0);
+                }
+                NyxsInputKind::VertexId => {
+                    out.push(2);
+                    out.push(0);
+                    out.push(0);
+                }
+                NyxsInputKind::InstanceId => {
+                    out.push(3);
+                    out.push(0);
+                    out.push(0);
+                }
+                NyxsInputKind::PrimitiveId => {
+                    out.push(4);
+                    out.push(0);
+                    out.push(0);
+                }
+                NyxsInputKind::Attribute { row, channel } => {
+                    out.push(5);
+                    out.push(row);
+                    out.push(channel);
+                }
+                NyxsInputKind::Position(c) => {
+                    out.push(6);
+                    out.push(c);
+                    out.push(0);
+                }
+                NyxsInputKind::FrontFace => {
+                    out.push(7);
+                    out.push(0);
+                    out.push(0);
+                }
+            }
+        }
+
+        // Exports
+        out.extend_from_slice(&(self.exports.len() as u32).to_le_bytes());
+        for exp in &self.exports {
+            out.extend_from_slice(&(exp.block as u32).to_le_bytes());
+            out.extend_from_slice(&(exp.inst as u32).to_le_bytes());
+            match exp.target {
+                NyxsExportTarget::Color(idx) => {
+                    out.push(0);
+                    out.push(idx);
+                }
+                NyxsExportTarget::Position(idx) => {
+                    out.push(1);
+                    out.push(idx);
+                }
+                NyxsExportTarget::Param(row) => {
+                    out.push(2);
+                    out.push(row);
+                }
+                NyxsExportTarget::Depth => {
+                    out.push(3);
+                    out.push(0);
+                }
+                NyxsExportTarget::Null => {
+                    out.push(4);
+                    out.push(0);
+                }
+            }
+            out.extend_from_slice(&exp.vgprs);
+            out.push(u8::from(exp.done));
+            out.push(u8::from(exp.compressed));
+        }
+
+        // Root shapes
+        out.extend_from_slice(&(self.root_shapes.len() as u32).to_le_bytes());
+        for shape in &self.root_shapes {
+            match *shape {
+                NyxsRootShape::Constants(n) => {
+                    out.push(0);
+                    out.extend_from_slice(&n.to_le_bytes());
+                }
+                NyxsRootShape::Descriptor => {
+                    out.push(1);
+                    out.extend_from_slice(&0u32.to_le_bytes());
+                }
+                NyxsRootShape::Table(r) => {
+                    out.push(2);
+                    out.extend_from_slice(&r.to_le_bytes());
+                }
+                NyxsRootShape::Heap(k) => {
+                    out.push(3);
+                    out.extend_from_slice(&u32::from(k).to_le_bytes());
+                }
+            }
+        }
+
+        // SGPR bindings
+        out.extend_from_slice(&(self.sgpr_bindings.len() as u32).to_le_bytes());
+        for &(sgpr, binding) in &self.sgpr_bindings {
+            out.push(sgpr);
+            match binding {
+                NyxsSgprBinding::Constant { field, dword } => {
+                    out.push(0);
+                    out.extend_from_slice(&(field as u32).to_le_bytes());
+                    out.extend_from_slice(&dword.to_le_bytes());
+                }
+                NyxsSgprBinding::Descriptor { field, dword } => {
+                    out.push(1);
+                    out.extend_from_slice(&(field as u32).to_le_bytes());
+                    out.extend_from_slice(&dword.to_le_bytes());
+                }
+                NyxsSgprBinding::TableLo { field, range } => {
+                    out.push(2);
+                    out.extend_from_slice(&(field as u32).to_le_bytes());
+                    out.extend_from_slice(&range.to_le_bytes());
+                }
+                NyxsSgprBinding::TableHi { field, range } => {
+                    out.push(3);
+                    out.extend_from_slice(&(field as u32).to_le_bytes());
+                    out.extend_from_slice(&range.to_le_bytes());
+                }
+            }
+        }
+
+        out
+    }
+
+    /// Decode a `NYXS` shader package from bytes.
+    pub fn decode(bytes: &[u8]) -> Result<Self, ShaderBridgeError> {
+        let mut cur = Cursor::new(bytes);
+        let magic = cur.read_bytes(4)?;
+        if magic != NYXS_MAGIC {
+            return Err(ShaderBridgeError::Malformed("invalid NYXS magic"));
+        }
+        let version = cur.read_u32()?;
+        if version != NYXS_VERSION {
+            return Err(ShaderBridgeError::Unsupported("unsupported NYXS version"));
+        }
+        let stage = match cur.read_u8()? {
+            0 => ShaderStage::Vertex,
+            1 => ShaderStage::Fragment,
+            2 => ShaderStage::Compute,
+            _ => return Err(ShaderBridgeError::Unsupported("unknown NYXS stage")),
+        };
+        let wave64 = cur.read_u8()? != 0;
+        let has_static_samplers = cur.read_u8()? != 0;
+        let init_sgpr_raw = cur.read_u8()?;
+        let initialized_sgprs = if init_sgpr_raw == 0xFF {
+            None
+        } else {
+            Some(init_sgpr_raw)
+        };
+        let workgroup = [cur.read_u32()?, cur.read_u32()?, cur.read_u32()?];
+        let lds_dwords = cur.read_u32()?;
+
+        let code_len = cur.read_u32()? as usize;
+        if code_len == 0 || code_len % 4 != 0 {
+            return Err(ShaderBridgeError::Malformed(
+                "code length must be non-zero multiple of 4",
+            ));
+        }
+        let code = cur.read_bytes(code_len)?.to_vec();
+
+        let input_count = cur.read_u32()? as usize;
+        let mut inputs = Vec::with_capacity(input_count.min(256));
+        for _ in 0..input_count {
+            let is_sgpr = cur.read_u8()? != 0;
+            let reg = cur.read_u8()?;
+            let tag = cur.read_u8()?;
+            let p0 = cur.read_u8()?;
+            let p1 = cur.read_u8()?;
+            let kind = match tag {
+                0 => NyxsInputKind::ThreadIdInGroup(p0),
+                1 => NyxsInputKind::GroupId(p0),
+                2 => NyxsInputKind::VertexId,
+                3 => NyxsInputKind::InstanceId,
+                4 => NyxsInputKind::PrimitiveId,
+                5 => NyxsInputKind::Attribute {
+                    row: p0,
+                    channel: p1,
+                },
+                6 => NyxsInputKind::Position(p0),
+                7 => NyxsInputKind::FrontFace,
+                _ => return Err(ShaderBridgeError::Malformed("invalid NYXS input kind")),
+            };
+            inputs.push(NyxsInput { is_sgpr, reg, kind });
+        }
+
+        let export_count = cur.read_u32()? as usize;
+        let mut exports = Vec::with_capacity(export_count.min(64));
+        for _ in 0..export_count {
+            let block = cur.read_u32()? as usize;
+            let inst = cur.read_u32()? as usize;
+            let tag = cur.read_u8()?;
+            let param = cur.read_u8()?;
+            let target = match tag {
+                0 => NyxsExportTarget::Color(param),
+                1 => NyxsExportTarget::Position(param),
+                2 => NyxsExportTarget::Param(param),
+                3 => NyxsExportTarget::Depth,
+                4 => NyxsExportTarget::Null,
+                _ => return Err(ShaderBridgeError::Malformed("invalid NYXS export target")),
+            };
+            let v = cur.read_bytes(4)?;
+            let vgprs = [v[0], v[1], v[2], v[3]];
+            let done = cur.read_u8()? != 0;
+            let compressed = cur.read_u8()? != 0;
+            exports.push(NyxsExport {
+                block,
+                inst,
+                target,
+                vgprs,
+                done,
+                compressed,
+            });
+        }
+
+        let shape_count = cur.read_u32()? as usize;
+        let mut root_shapes = Vec::with_capacity(shape_count.min(64));
+        for _ in 0..shape_count {
+            let tag = cur.read_u8()?;
+            let val = cur.read_u32()?;
+            let shape = match tag {
+                0 => NyxsRootShape::Constants(val),
+                1 => NyxsRootShape::Descriptor,
+                2 => NyxsRootShape::Table(val),
+                3 => NyxsRootShape::Heap(val as u8),
+                _ => return Err(ShaderBridgeError::Malformed("invalid NYXS root shape")),
+            };
+            root_shapes.push(shape);
+        }
+
+        let binding_count = cur.read_u32()? as usize;
+        let mut sgpr_bindings = Vec::with_capacity(binding_count.min(128));
+        for _ in 0..binding_count {
+            let sgpr = cur.read_u8()?;
+            let tag = cur.read_u8()?;
+            let field = cur.read_u32()? as usize;
+            let arg = cur.read_u32()?;
+            let binding = match tag {
+                0 => NyxsSgprBinding::Constant { field, dword: arg },
+                1 => NyxsSgprBinding::Descriptor { field, dword: arg },
+                2 => NyxsSgprBinding::TableLo { field, range: arg },
+                3 => NyxsSgprBinding::TableHi { field, range: arg },
+                _ => return Err(ShaderBridgeError::Malformed("invalid NYXS SGPR binding")),
+            };
+            sgpr_bindings.push((sgpr, binding));
+        }
+
+        Ok(Self {
+            stage,
+            workgroup,
+            code,
+            inputs,
+            exports,
+            root_shapes,
+            sgpr_bindings,
+            initialized_sgprs,
+            lds_dwords,
+            wave64,
+            has_static_samplers,
+        })
+    }
+
+    /// Compile this `NYXS` package via `gfx10-spv` to SPIR-V 1.6 words.
+    pub fn compile_to_spirv(&self) -> Result<Vec<u32>, ShaderBridgeError> {
+        let user_sgprs = self
+            .sgpr_bindings
+            .iter()
+            .map(|(sgpr, _)| sgpr.saturating_add(1))
+            .max()
+            .unwrap_or(0)
+            .max(16);
+        let program = gfx10_spv::ir::build(&self.code, self.wave64, u16::from(user_sgprs))?;
+
+        let mut io_inputs = Vec::with_capacity(self.inputs.len());
+        for inp in &self.inputs {
+            let target_reg = if inp.is_sgpr {
+                Reg::S(inp.reg)
+            } else {
+                Reg::V(inp.reg)
+            };
+            let val = program
+                .inputs
+                .iter()
+                .find(|(reg, _)| *reg == target_reg)
+                .map(|(_, v)| *v)
+                .ok_or(ShaderBridgeError::Malformed(
+                    "declared input register not read by shader",
+                ))?;
+            let kind = match inp.kind {
+                NyxsInputKind::ThreadIdInGroup(c) => Input::ThreadIdInGroup(c),
+                NyxsInputKind::GroupId(c) => Input::GroupId(c),
+                NyxsInputKind::VertexId => Input::VertexId,
+                NyxsInputKind::InstanceId => Input::InstanceId,
+                NyxsInputKind::PrimitiveId => Input::PrimitiveId,
+                NyxsInputKind::Attribute { row, channel } => Input::Attribute { row, channel },
+                NyxsInputKind::Position(c) => Input::Position(c),
+                NyxsInputKind::FrontFace => Input::FrontFace,
+            };
+            io_inputs.push((val, kind));
+        }
+
+        let mut io_exports = Vec::with_capacity(self.exports.len());
+        for exp in &self.exports {
+            let target = match exp.target {
+                NyxsExportTarget::Color(i) => Target::Color(i),
+                NyxsExportTarget::Position(i) => Target::Position(i),
+                NyxsExportTarget::Param(row) => Target::Param {
+                    usage: Usage::Generic,
+                    row,
+                },
+                NyxsExportTarget::Depth => Target::Depth,
+                NyxsExportTarget::Null => Target::Null,
+            };
+            let mut values = [None; 4];
+            for (ch, &vgpr) in exp.vgprs.iter().enumerate() {
+                if vgpr != u8::MAX {
+                    if let Some((_, val)) =
+                        program.inputs.iter().find(|(reg, _)| *reg == Reg::V(vgpr))
+                    {
+                        values[ch] = Some(*val);
+                    }
+                }
+            }
+            io_exports.push(Export {
+                site: (exp.block, exp.inst),
+                target,
+                values,
+                compressed: exp.compressed,
+                done: exp.done,
+            });
+        }
+
+        let io = Io {
+            inputs: io_inputs,
+            interps: Vec::new(),
+            exports: io_exports,
+            initialized_sgprs: self.initialized_sgprs,
+        };
+
+        let shapes: Vec<RootShape> = self
+            .root_shapes
+            .iter()
+            .map(|s| match *s {
+                NyxsRootShape::Constants(n) => RootShape::Constants(n),
+                NyxsRootShape::Descriptor => RootShape::Descriptor,
+                NyxsRootShape::Table(r) => RootShape::Table(r),
+                NyxsRootShape::Heap(0) => RootShape::Heap(HeapKind::Resource),
+                NyxsRootShape::Heap(_) => RootShape::Heap(HeapKind::Sampler),
+            })
+            .collect();
+        let root_block = RootBlock::layout(&shapes, self.has_static_samplers)?;
+
+        let bindings: Vec<(u8, SgprBinding)> = self
+            .sgpr_bindings
+            .iter()
+            .map(|&(sgpr, b)| {
+                let mapped = match b {
+                    NyxsSgprBinding::Constant { field, dword } => {
+                        SgprBinding::Constant { field, dword }
+                    }
+                    NyxsSgprBinding::Descriptor { field, dword } => {
+                        SgprBinding::Descriptor { field, dword }
+                    }
+                    NyxsSgprBinding::TableLo { field, range } => {
+                        SgprBinding::TableLo { field, range }
+                    }
+                    NyxsSgprBinding::TableHi { field, range } => {
+                        SgprBinding::TableHi { field, range }
+                    }
+                };
+                (sgpr, mapped)
+            })
+            .collect();
+
+        let module = match self.stage {
+            ShaderStage::Compute => emit_compute_root_with(
+                &program,
+                &io,
+                &root_block,
+                &bindings,
+                self.workgroup,
+                self.lds_dwords,
+                EmitOptions::default(),
+            )?,
+            ShaderStage::Vertex => emit_vertex_root_with(
+                &program,
+                &io,
+                &root_block,
+                &bindings,
+                VertexOptions::default(),
+                &ParamWidths::default(),
+            )?,
+            ShaderStage::Fragment => emit_fragment_root_with(
+                &program,
+                &io,
+                &root_block,
+                &bindings,
+                &ParamWidths::default(),
+            )?,
+            _ => return Err(ShaderBridgeError::Unsupported("unsupported shader stage")),
+        };
+
+        Ok(module.words)
+    }
+}
+
+struct Cursor<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Cursor<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, pos: 0 }
+    }
+
+    fn read_bytes(&mut self, len: usize) -> Result<&'a [u8], ShaderBridgeError> {
+        let end = self
+            .pos
+            .checked_add(len)
+            .ok_or(ShaderBridgeError::Malformed("offset overflow"))?;
+        if end > self.bytes.len() {
+            return Err(ShaderBridgeError::Malformed("unexpected end of NYXS blob"));
+        }
+        let slice = &self.bytes[self.pos..end];
+        self.pos = end;
+        Ok(slice)
+    }
+
+    fn read_u8(&mut self) -> Result<u8, ShaderBridgeError> {
+        Ok(self.read_bytes(1)?[0])
+    }
+
+    fn read_u32(&mut self) -> Result<u32, ShaderBridgeError> {
+        let b = self.read_bytes(4)?;
+        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+}
+
+/// In-memory BLAKE3-keyed cache of compiled SPIR-V modules.
+pub struct ShaderCache {
+    modules: RwLock<HashMap<[u8; 32], Arc<Vec<u32>>>>,
+    hits: AtomicU64,
+    misses: AtomicU64,
+}
+
+impl Default for ShaderCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ShaderCache {
+    /// Create an empty shader cache.
+    pub fn new() -> Self {
+        Self {
+            modules: RwLock::new(HashMap::new()),
+            hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
+        }
+    }
+
+    /// Number of distinct modules currently cached.
+    pub fn len(&self) -> usize {
+        self.modules.read().unwrap_or_else(|p| p.into_inner()).len()
+    }
+
+    /// Whether the cache is empty.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Total cache hits recorded.
+    pub fn hits(&self) -> u64 {
+        self.hits.load(Ordering::Relaxed)
+    }
+
+    /// Total cache misses recorded.
+    pub fn misses(&self) -> u64 {
+        self.misses.load(Ordering::Relaxed)
+    }
+
+    /// Resolve a shader blob (raw SPIR-V or `NYXS` package) into SPIR-V words,
+    /// caching the result by BLAKE3 digest of `bytes`.
+    pub fn get_or_compile(
+        &self,
+        bytes: &[u8],
+        expected_stage: ShaderStage,
+    ) -> Result<Arc<Vec<u32>>, ShaderBridgeError> {
+        if bytes.len() < 4 {
+            return Err(ShaderBridgeError::Malformed(
+                "shader blob shorter than 4 bytes",
+            ));
+        }
+        let digest: [u8; 32] = *blake3::hash(bytes).as_bytes();
+        {
+            let guard = self.modules.read().unwrap_or_else(|p| p.into_inner());
+            if let Some(cached) = guard.get(&digest) {
+                self.hits.fetch_add(1, Ordering::Relaxed);
+                return Ok(Arc::clone(cached));
+            }
+        }
+
+        let words = compile_shader_blob(bytes, expected_stage)?;
+        let arc = Arc::new(words);
+        let mut guard = self.modules.write().unwrap_or_else(|p| p.into_inner());
+        let entry = guard.entry(digest).or_insert_with(|| Arc::clone(&arc));
+        self.misses.fetch_add(1, Ordering::Relaxed);
+        Ok(Arc::clone(entry))
+    }
+}
+
+/// Decode or compile `bytes` (raw SPIR-V or `NYXS` package) without caching.
+pub fn compile_shader_blob(
+    bytes: &[u8],
+    expected_stage: ShaderStage,
+) -> Result<Vec<u32>, ShaderBridgeError> {
+    if bytes.len() < 4 {
+        return Err(ShaderBridgeError::Malformed(
+            "shader blob shorter than 4 bytes",
+        ));
+    }
+    let magic = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    if magic == SPIRV_MAGIC {
+        if bytes.len() % 4 != 0 {
+            return Err(ShaderBridgeError::Malformed(
+                "SPIR-V bytecode length is not a multiple of 4",
+            ));
+        }
+        let words: Vec<u32> = bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        return Ok(words);
+    }
+    if bytes[..4] == NYXS_MAGIC {
+        let pkg = NyxsShaderPackage::decode(bytes)?;
+        if pkg.stage != expected_stage {
+            return Err(ShaderBridgeError::Malformed(
+                "NYXS shader stage does not match pipeline stage",
+            ));
+        }
+        return pkg.compile_to_spirv();
+    }
+    Err(ShaderBridgeError::Unsupported(
+        "unrecognized shader blob (expected SPIR-V magic or NYXS container)",
+    ))
+}

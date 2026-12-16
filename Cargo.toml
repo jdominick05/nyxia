@@ -5,6 +5,7 @@ members = [
     "crates/nyxia-pack",
     "crates/nyxia-os",
     "crates/nyxia-hle",
+    "crates/nyxia-d3d12",
     "crates/nyxia-app",
 ]
 

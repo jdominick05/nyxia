@@ -95,6 +95,7 @@ jobs:
           vulkaninfo --summary 2>/dev/null | grep -qi 'llvmpipe'
           test -f /usr/share/vulkan/explicit_layer.d/VkLayer_khronos_validation.json
           cargo run --release -p nyxia-app -- --smoke --validation
+          cargo test --release -p nyxia-d3d12 --test vk_bridge_e2e -- --ignored --nocapture
       - name: Run headless UI visual PNG regression gate
         run: |
           cargo run --release -p nyxia-app -- --dump-ui-png target/visual-actual

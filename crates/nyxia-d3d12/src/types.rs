@@ -1,0 +1,1381 @@
+//! Clean-room Win64 D3D12-family POD types, enums, and Gantry `HostGpu` conversions.
+
+use std::ffi::c_void;
+
+use gantry_host_api::command::IndexFormat;
+use gantry_host_api::descriptor::{AddressMode, BorderColor, CompareOp, Filter, SamplerDesc};
+use gantry_host_api::pipeline::{
+    BlendFactor, BlendOp, BlendState, ColorWriteMask, CullMode, DepthState, FillMode, FrontFace,
+    PrimitiveTopology, RasterState, StencilFaceState, StencilOp, StencilState, VertexFormat,
+};
+use gantry_host_api::resource::{Format, MemoryClass, ResourceState};
+
+/// GPU virtual address (64-bit).
+pub type D3D12_GPU_VIRTUAL_ADDRESS = u64;
+
+/// CPU descriptor handle (`#[repr(C)]`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct D3D12_CPU_DESCRIPTOR_HANDLE {
+    /// Opaque handle value (host-encoded `(heap_id, slot_index)`).
+    pub ptr: usize,
+}
+
+/// GPU descriptor handle (`#[repr(C)]`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct D3D12_GPU_DESCRIPTOR_HANDLE {
+    /// Opaque handle value (`0` for non-shader-visible heaps).
+    pub ptr: u64,
+}
+
+/// Byte range for `Map` / `Unmap`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct D3D12_RANGE {
+    /// Inclusive start byte offset.
+    pub begin: usize,
+    /// Exclusive end byte offset.
+    pub end: usize,
+}
+
+/// Box region for `CopyTextureRegion`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct D3D12_BOX {
+    /// Left X.
+    pub left: u32,
+    /// Top Y.
+    pub top: u32,
+    /// Front Z.
+    pub front: u32,
+    /// Right X (exclusive).
+    pub right: u32,
+    /// Bottom Y (exclusive).
+    pub bottom: u32,
+    /// Back Z (exclusive).
+    pub back: u32,
+}
+
+/// Viewport (`D3D12_VIEWPORT`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct D3D12_VIEWPORT {
+    /// Left X.
+    pub top_left_x: f32,
+    /// Top Y.
+    pub top_left_y: f32,
+    /// Width.
+    pub width: f32,
+    /// Height.
+    pub height: f32,
+    /// Minimum depth.
+    pub min_depth: f32,
+    /// Maximum depth.
+    pub max_depth: f32,
+}
+
+/// Scissor rectangle (`D3D12_RECT` / Win32 `RECT`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct D3D12_RECT {
+    /// Left edge.
+    pub left: i32,
+    /// Top edge.
+    pub top: i32,
+    /// Right edge.
+    pub right: i32,
+    /// Bottom edge.
+    pub bottom: i32,
+}
+
+/// DXGI format subset mapped to Gantry [`Format`].
+pub type DXGI_FORMAT = u32;
+
+/// Unknown / typeless placeholder.
+pub const DXGI_FORMAT_UNKNOWN: DXGI_FORMAT = 0;
+/// `R32G32B32A32_FLOAT`.
+pub const DXGI_FORMAT_R32G32B32A32_FLOAT: DXGI_FORMAT = 2;
+/// `R32G32B32A32_UINT`.
+pub const DXGI_FORMAT_R32G32B32A32_UINT: DXGI_FORMAT = 3;
+/// `R32G32B32A32_SINT`.
+pub const DXGI_FORMAT_R32G32B32A32_SINT: DXGI_FORMAT = 4;
+/// `R32G32B32_FLOAT`.
+pub const DXGI_FORMAT_R32G32B32_FLOAT: DXGI_FORMAT = 6;
+/// `R16G16B16A16_FLOAT`.
+pub const DXGI_FORMAT_R16G16B16A16_FLOAT: DXGI_FORMAT = 10;
+/// `R16G16B16A16_UNORM`.
+pub const DXGI_FORMAT_R16G16B16A16_UNORM: DXGI_FORMAT = 11;
+/// `R16G16B16A16_UINT`.
+pub const DXGI_FORMAT_R16G16B16A16_UINT: DXGI_FORMAT = 12;
+/// `R16G16B16A16_SNORM`.
+pub const DXGI_FORMAT_R16G16B16A16_SNORM: DXGI_FORMAT = 13;
+/// `R16G16B16A16_SINT`.
+pub const DXGI_FORMAT_R16G16B16A16_SINT: DXGI_FORMAT = 14;
+/// `R32G32_FLOAT`.
+pub const DXGI_FORMAT_R32G32_FLOAT: DXGI_FORMAT = 16;
+/// `R32G32_UINT`.
+pub const DXGI_FORMAT_R32G32_UINT: DXGI_FORMAT = 17;
+/// `R32G32_SINT`.
+pub const DXGI_FORMAT_R32G32_SINT: DXGI_FORMAT = 18;
+/// `D32_FLOAT_S8X24_UINT`.
+pub const DXGI_FORMAT_D32_FLOAT_S8X24_UINT: DXGI_FORMAT = 20;
+/// `R10G10B10A2_UNORM`.
+pub const DXGI_FORMAT_R10G10B10A2_UNORM: DXGI_FORMAT = 24;
+/// `R10G10B10A2_UINT`.
+pub const DXGI_FORMAT_R10G10B10A2_UINT: DXGI_FORMAT = 25;
+/// `R11G11B10_FLOAT`.
+pub const DXGI_FORMAT_R11G11B10_FLOAT: DXGI_FORMAT = 26;
+/// `R8G8B8A8_UNORM`.
+pub const DXGI_FORMAT_R8G8B8A8_UNORM: DXGI_FORMAT = 28;
+/// `R8G8B8A8_UNORM_SRGB`.
+pub const DXGI_FORMAT_R8G8B8A8_UNORM_SRGB: DXGI_FORMAT = 29;
+/// `R8G8B8A8_UINT`.
+pub const DXGI_FORMAT_R8G8B8A8_UINT: DXGI_FORMAT = 30;
+/// `R8G8B8A8_SNORM`.
+pub const DXGI_FORMAT_R8G8B8A8_SNORM: DXGI_FORMAT = 31;
+/// `R8G8B8A8_SINT`.
+pub const DXGI_FORMAT_R8G8B8A8_SINT: DXGI_FORMAT = 32;
+/// `R16G16_FLOAT`.
+pub const DXGI_FORMAT_R16G16_FLOAT: DXGI_FORMAT = 34;
+/// `R16G16_UNORM`.
+pub const DXGI_FORMAT_R16G16_UNORM: DXGI_FORMAT = 35;
+/// `R16G16_UINT`.
+pub const DXGI_FORMAT_R16G16_UINT: DXGI_FORMAT = 36;
+/// `R16G16_SNORM`.
+pub const DXGI_FORMAT_R16G16_SNORM: DXGI_FORMAT = 37;
+/// `R16G16_SINT`.
+pub const DXGI_FORMAT_R16G16_SINT: DXGI_FORMAT = 38;
+/// `D32_FLOAT`.
+pub const DXGI_FORMAT_D32_FLOAT: DXGI_FORMAT = 40;
+/// `R32_FLOAT`.
+pub const DXGI_FORMAT_R32_FLOAT: DXGI_FORMAT = 41;
+/// `R32_UINT`.
+pub const DXGI_FORMAT_R32_UINT: DXGI_FORMAT = 42;
+/// `R32_SINT`.
+pub const DXGI_FORMAT_R32_SINT: DXGI_FORMAT = 43;
+/// `D24_UNORM_S8_UINT`.
+pub const DXGI_FORMAT_D24_UNORM_S8_UINT: DXGI_FORMAT = 45;
+/// `R8G8_UNORM`.
+pub const DXGI_FORMAT_R8G8_UNORM: DXGI_FORMAT = 49;
+/// `R8G8_UINT`.
+pub const DXGI_FORMAT_R8G8_UINT: DXGI_FORMAT = 50;
+/// `R8G8_SNORM`.
+pub const DXGI_FORMAT_R8G8_SNORM: DXGI_FORMAT = 51;
+/// `R8G8_SINT`.
+pub const DXGI_FORMAT_R8G8_SINT: DXGI_FORMAT = 52;
+/// `R16_FLOAT`.
+pub const DXGI_FORMAT_R16_FLOAT: DXGI_FORMAT = 54;
+/// `D16_UNORM`.
+pub const DXGI_FORMAT_D16_UNORM: DXGI_FORMAT = 55;
+/// `R16_UNORM`.
+pub const DXGI_FORMAT_R16_UNORM: DXGI_FORMAT = 56;
+/// `R16_UINT`.
+pub const DXGI_FORMAT_R16_UINT: DXGI_FORMAT = 57;
+/// `R16_SNORM`.
+pub const DXGI_FORMAT_R16_SNORM: DXGI_FORMAT = 58;
+/// `R16_SINT`.
+pub const DXGI_FORMAT_R16_SINT: DXGI_FORMAT = 59;
+/// `R8_UNORM`.
+pub const DXGI_FORMAT_R8_UNORM: DXGI_FORMAT = 61;
+/// `R8_UINT`.
+pub const DXGI_FORMAT_R8_UINT: DXGI_FORMAT = 62;
+/// `R8_SNORM`.
+pub const DXGI_FORMAT_R8_SNORM: DXGI_FORMAT = 63;
+/// `R8_SINT`.
+pub const DXGI_FORMAT_R8_SINT: DXGI_FORMAT = 64;
+/// `A8_UNORM`.
+pub const DXGI_FORMAT_A8_UNORM: DXGI_FORMAT = 65;
+/// `R9G9B9E5_SHAREDEXP`.
+pub const DXGI_FORMAT_R9G9B9E5_SHAREDEXP: DXGI_FORMAT = 67;
+/// `BC1_UNORM`.
+pub const DXGI_FORMAT_BC1_UNORM: DXGI_FORMAT = 71;
+/// `BC1_UNORM_SRGB`.
+pub const DXGI_FORMAT_BC1_UNORM_SRGB: DXGI_FORMAT = 72;
+/// `BC2_UNORM`.
+pub const DXGI_FORMAT_BC2_UNORM: DXGI_FORMAT = 74;
+/// `BC2_UNORM_SRGB`.
+pub const DXGI_FORMAT_BC2_UNORM_SRGB: DXGI_FORMAT = 75;
+/// `BC3_UNORM`.
+pub const DXGI_FORMAT_BC3_UNORM: DXGI_FORMAT = 77;
+/// `BC3_UNORM_SRGB`.
+pub const DXGI_FORMAT_BC3_UNORM_SRGB: DXGI_FORMAT = 78;
+/// `BC4_UNORM`.
+pub const DXGI_FORMAT_BC4_UNORM: DXGI_FORMAT = 80;
+/// `BC4_SNORM`.
+pub const DXGI_FORMAT_BC4_SNORM: DXGI_FORMAT = 81;
+/// `BC5_UNORM`.
+pub const DXGI_FORMAT_BC5_UNORM: DXGI_FORMAT = 83;
+/// `BC5_SNORM`.
+pub const DXGI_FORMAT_BC5_SNORM: DXGI_FORMAT = 84;
+/// `B8G8R8A8_UNORM`.
+pub const DXGI_FORMAT_B8G8R8A8_UNORM: DXGI_FORMAT = 87;
+/// `B8G8R8A8_UNORM_SRGB`.
+pub const DXGI_FORMAT_B8G8R8A8_UNORM_SRGB: DXGI_FORMAT = 91;
+/// `BC6H_UF16`.
+pub const DXGI_FORMAT_BC6H_UF16: DXGI_FORMAT = 95;
+/// `BC6H_SF16`.
+pub const DXGI_FORMAT_BC6H_SF16: DXGI_FORMAT = 96;
+/// `BC7_UNORM`.
+pub const DXGI_FORMAT_BC7_UNORM: DXGI_FORMAT = 98;
+/// `BC7_UNORM_SRGB`.
+pub const DXGI_FORMAT_BC7_UNORM_SRGB: DXGI_FORMAT = 99;
+
+/// Convert a `DXGI_FORMAT` into a Gantry [`Format`].
+pub const fn dxgi_to_format(fmt: DXGI_FORMAT) -> Option<Format> {
+    Some(match fmt {
+        DXGI_FORMAT_R32G32B32A32_FLOAT => Format::R32G32B32A32Float,
+        DXGI_FORMAT_R32G32B32A32_UINT => Format::R32G32B32A32Uint,
+        DXGI_FORMAT_R32G32B32A32_SINT => Format::R32G32B32A32Sint,
+        DXGI_FORMAT_R32G32B32_FLOAT => Format::R32G32B32Float,
+        DXGI_FORMAT_R16G16B16A16_FLOAT => Format::R16G16B16A16Float,
+        DXGI_FORMAT_R16G16B16A16_UNORM => Format::R16G16B16A16Unorm,
+        DXGI_FORMAT_R16G16B16A16_UINT => Format::R16G16B16A16Uint,
+        DXGI_FORMAT_R16G16B16A16_SNORM => Format::R16G16B16A16Snorm,
+        DXGI_FORMAT_R16G16B16A16_SINT => Format::R16G16B16A16Sint,
+        DXGI_FORMAT_R32G32_FLOAT => Format::R32G32Float,
+        DXGI_FORMAT_R32G32_UINT => Format::R32G32Uint,
+        DXGI_FORMAT_R32G32_SINT => Format::R32G32Sint,
+        DXGI_FORMAT_D32_FLOAT_S8X24_UINT => Format::D32FloatS8Uint,
+        DXGI_FORMAT_R10G10B10A2_UNORM => Format::R10G10B10A2Unorm,
+        DXGI_FORMAT_R10G10B10A2_UINT => Format::R10G10B10A2Uint,
+        DXGI_FORMAT_R11G11B10_FLOAT => Format::R11G11B10Float,
+        DXGI_FORMAT_R8G8B8A8_UNORM => Format::R8G8B8A8Unorm,
+        DXGI_FORMAT_R8G8B8A8_UNORM_SRGB => Format::R8G8B8A8UnormSrgb,
+        DXGI_FORMAT_R8G8B8A8_UINT => Format::R8G8B8A8Uint,
+        DXGI_FORMAT_R8G8B8A8_SNORM => Format::R8G8B8A8Snorm,
+        DXGI_FORMAT_R8G8B8A8_SINT => Format::R8G8B8A8Sint,
+        DXGI_FORMAT_R16G16_FLOAT => Format::R16G16Float,
+        DXGI_FORMAT_R16G16_UNORM => Format::R16G16Unorm,
+        DXGI_FORMAT_R16G16_UINT => Format::R16G16Uint,
+        DXGI_FORMAT_R16G16_SNORM => Format::R16G16Snorm,
+        DXGI_FORMAT_R16G16_SINT => Format::R16G16Sint,
+        DXGI_FORMAT_D32_FLOAT => Format::D32Float,
+        DXGI_FORMAT_R32_FLOAT => Format::R32Float,
+        DXGI_FORMAT_R32_UINT => Format::R32Uint,
+        DXGI_FORMAT_R32_SINT => Format::R32Sint,
+        DXGI_FORMAT_D24_UNORM_S8_UINT => Format::D24UnormS8Uint,
+        DXGI_FORMAT_R8G8_UNORM => Format::R8G8Unorm,
+        DXGI_FORMAT_R8G8_UINT => Format::R8G8Uint,
+        DXGI_FORMAT_R8G8_SNORM => Format::R8G8Snorm,
+        DXGI_FORMAT_R8G8_SINT => Format::R8G8Sint,
+        DXGI_FORMAT_R16_FLOAT => Format::R16Float,
+        DXGI_FORMAT_D16_UNORM => Format::D16Unorm,
+        DXGI_FORMAT_R16_UNORM => Format::R16Unorm,
+        DXGI_FORMAT_R16_UINT => Format::R16Uint,
+        DXGI_FORMAT_R16_SNORM => Format::R16Snorm,
+        DXGI_FORMAT_R16_SINT => Format::R16Sint,
+        DXGI_FORMAT_R8_UNORM => Format::R8Unorm,
+        DXGI_FORMAT_R8_UINT => Format::R8Uint,
+        DXGI_FORMAT_R8_SNORM => Format::R8Snorm,
+        DXGI_FORMAT_R8_SINT => Format::R8Sint,
+        DXGI_FORMAT_A8_UNORM => Format::A8Unorm,
+        DXGI_FORMAT_R9G9B9E5_SHAREDEXP => Format::R9G9B9E5Ufloat,
+        DXGI_FORMAT_BC1_UNORM => Format::Bc1Unorm,
+        DXGI_FORMAT_BC1_UNORM_SRGB => Format::Bc1UnormSrgb,
+        DXGI_FORMAT_BC2_UNORM => Format::Bc2Unorm,
+        DXGI_FORMAT_BC2_UNORM_SRGB => Format::Bc2UnormSrgb,
+        DXGI_FORMAT_BC3_UNORM => Format::Bc3Unorm,
+        DXGI_FORMAT_BC3_UNORM_SRGB => Format::Bc3UnormSrgb,
+        DXGI_FORMAT_BC4_UNORM => Format::Bc4Unorm,
+        DXGI_FORMAT_BC4_SNORM => Format::Bc4Snorm,
+        DXGI_FORMAT_BC5_UNORM => Format::Bc5Unorm,
+        DXGI_FORMAT_BC5_SNORM => Format::Bc5Snorm,
+        DXGI_FORMAT_B8G8R8A8_UNORM => Format::B8G8R8A8Unorm,
+        DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => Format::B8G8R8A8UnormSrgb,
+        DXGI_FORMAT_BC6H_UF16 => Format::Bc6hUfloat,
+        DXGI_FORMAT_BC6H_SF16 => Format::Bc6hSfloat,
+        DXGI_FORMAT_BC7_UNORM => Format::Bc7Unorm,
+        DXGI_FORMAT_BC7_UNORM_SRGB => Format::Bc7UnormSrgb,
+        _ => return None,
+    })
+}
+
+/// Convert a `DXGI_FORMAT` into a Gantry [`VertexFormat`].
+pub const fn dxgi_to_vertex_format(fmt: DXGI_FORMAT) -> Option<VertexFormat> {
+    Some(match fmt {
+        DXGI_FORMAT_R8G8_UNORM => VertexFormat::Unorm8x2,
+        DXGI_FORMAT_R8G8_SNORM => VertexFormat::Snorm8x2,
+        DXGI_FORMAT_R8G8_UINT => VertexFormat::Uint8x2,
+        DXGI_FORMAT_R8G8_SINT => VertexFormat::Sint8x2,
+        DXGI_FORMAT_R8G8B8A8_UNORM => VertexFormat::Unorm8x4,
+        DXGI_FORMAT_R8G8B8A8_SNORM => VertexFormat::Snorm8x4,
+        DXGI_FORMAT_R8G8B8A8_UINT => VertexFormat::Uint8x4,
+        DXGI_FORMAT_R8G8B8A8_SINT => VertexFormat::Sint8x4,
+        DXGI_FORMAT_R16_FLOAT => VertexFormat::Float16,
+        DXGI_FORMAT_R16_UNORM => VertexFormat::Unorm16,
+        DXGI_FORMAT_R16_SNORM => VertexFormat::Snorm16,
+        DXGI_FORMAT_R16_UINT => VertexFormat::Uint16,
+        DXGI_FORMAT_R16_SINT => VertexFormat::Sint16,
+        DXGI_FORMAT_R16G16_FLOAT => VertexFormat::Float16x2,
+        DXGI_FORMAT_R16G16_UNORM => VertexFormat::Unorm16x2,
+        DXGI_FORMAT_R16G16_SNORM => VertexFormat::Snorm16x2,
+        DXGI_FORMAT_R16G16_UINT => VertexFormat::Uint16x2,
+        DXGI_FORMAT_R16G16_SINT => VertexFormat::Sint16x2,
+        DXGI_FORMAT_R16G16B16A16_FLOAT => VertexFormat::Float16x4,
+        DXGI_FORMAT_R16G16B16A16_UNORM => VertexFormat::Unorm16x4,
+        DXGI_FORMAT_R16G16B16A16_SNORM => VertexFormat::Snorm16x4,
+        DXGI_FORMAT_R16G16B16A16_UINT => VertexFormat::Uint16x4,
+        DXGI_FORMAT_R16G16B16A16_SINT => VertexFormat::Sint16x4,
+        DXGI_FORMAT_R32_FLOAT => VertexFormat::Float32,
+        DXGI_FORMAT_R32G32_FLOAT => VertexFormat::Float32x2,
+        DXGI_FORMAT_R32G32B32_FLOAT => VertexFormat::Float32x3,
+        DXGI_FORMAT_R32G32B32A32_FLOAT => VertexFormat::Float32x4,
+        DXGI_FORMAT_R32_UINT => VertexFormat::Uint32,
+        DXGI_FORMAT_R32G32_UINT => VertexFormat::Uint32x2,
+        DXGI_FORMAT_R32G32B32A32_UINT => VertexFormat::Uint32x4,
+        DXGI_FORMAT_R32_SINT => VertexFormat::Sint32,
+        DXGI_FORMAT_R32G32_SINT => VertexFormat::Sint32x2,
+        DXGI_FORMAT_R32G32B32A32_SINT => VertexFormat::Sint32x4,
+        DXGI_FORMAT_R10G10B10A2_UNORM => VertexFormat::Unorm10_10_10_2,
+        _ => return None,
+    })
+}
+
+/// Convert a `DXGI_FORMAT` into an [`IndexFormat`].
+pub const fn dxgi_to_index_format(fmt: DXGI_FORMAT) -> Option<IndexFormat> {
+    match fmt {
+        DXGI_FORMAT_R16_UINT => Some(IndexFormat::Uint16),
+        DXGI_FORMAT_R32_UINT => Some(IndexFormat::Uint32),
+        _ => None,
+    }
+}
+
+/// `DXGI_SAMPLE_DESC`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DXGI_SAMPLE_DESC {
+    /// Sample count (typically 1).
+    pub count: u32,
+    /// Quality level (typically 0).
+    pub quality: u32,
+}
+
+impl Default for DXGI_SAMPLE_DESC {
+    fn default() -> Self {
+        Self {
+            count: 1,
+            quality: 0,
+        }
+    }
+}
+
+/// `D3D12_COMMAND_LIST_TYPE`.
+pub type D3D12_COMMAND_LIST_TYPE = u32;
+/// Direct (graphics + compute + copy).
+pub const D3D12_COMMAND_LIST_TYPE_DIRECT: D3D12_COMMAND_LIST_TYPE = 0;
+/// Bundle.
+pub const D3D12_COMMAND_LIST_TYPE_BUNDLE: D3D12_COMMAND_LIST_TYPE = 1;
+/// Compute.
+pub const D3D12_COMMAND_LIST_TYPE_COMPUTE: D3D12_COMMAND_LIST_TYPE = 2;
+/// Copy.
+pub const D3D12_COMMAND_LIST_TYPE_COPY: D3D12_COMMAND_LIST_TYPE = 3;
+
+/// `D3D12_COMMAND_QUEUE_DESC`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct D3D12_COMMAND_QUEUE_DESC {
+    /// Command list type.
+    pub ty: D3D12_COMMAND_LIST_TYPE,
+    /// Priority.
+    pub priority: i32,
+    /// Flags.
+    pub flags: u32,
+    /// Node mask.
+    pub node_mask: u32,
+}
+
+/// `D3D12_HEAP_TYPE`.
+pub type D3D12_HEAP_TYPE = u32;
+/// Device-local default heap.
+pub const D3D12_HEAP_TYPE_DEFAULT: D3D12_HEAP_TYPE = 1;
+/// Host-visible upload heap.
+pub const D3D12_HEAP_TYPE_UPLOAD: D3D12_HEAP_TYPE = 2;
+/// Host-visible readback heap.
+pub const D3D12_HEAP_TYPE_READBACK: D3D12_HEAP_TYPE = 3;
+/// Custom heap.
+pub const D3D12_HEAP_TYPE_CUSTOM: D3D12_HEAP_TYPE = 4;
+
+/// `D3D12_HEAP_PROPERTIES`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct D3D12_HEAP_PROPERTIES {
+    /// Heap type.
+    pub ty: D3D12_HEAP_TYPE,
+    /// CPU page property.
+    pub cpu_page_property: u32,
+    /// Memory pool preference.
+    pub memory_pool_preference: u32,
+    /// Creation node mask.
+    pub creation_node_mask: u32,
+    /// Visible node mask.
+    pub visible_node_mask: u32,
+}
+
+impl D3D12_HEAP_PROPERTIES {
+    /// Convenience constructor for a standard heap type.
+    pub const fn new(ty: D3D12_HEAP_TYPE) -> Self {
+        Self {
+            ty,
+            cpu_page_property: 0,
+            memory_pool_preference: 0,
+            creation_node_mask: 1,
+            visible_node_mask: 1,
+        }
+    }
+
+    /// Convert to Gantry [`MemoryClass`].
+    pub const fn to_memory_class(&self) -> Option<MemoryClass> {
+        match self.ty {
+            D3D12_HEAP_TYPE_DEFAULT => Some(MemoryClass::Device),
+            D3D12_HEAP_TYPE_UPLOAD => Some(MemoryClass::Upload),
+            D3D12_HEAP_TYPE_READBACK => Some(MemoryClass::Readback),
+            _ => None,
+        }
+    }
+}
+
+/// `D3D12_HEAP_FLAGS`.
+pub type D3D12_HEAP_FLAGS = u32;
+/// No heap flags.
+pub const D3D12_HEAP_FLAG_NONE: D3D12_HEAP_FLAGS = 0;
+
+/// `D3D12_RESOURCE_DIMENSION`.
+pub type D3D12_RESOURCE_DIMENSION = u32;
+/// Unknown.
+pub const D3D12_RESOURCE_DIMENSION_UNKNOWN: D3D12_RESOURCE_DIMENSION = 0;
+/// Buffer.
+pub const D3D12_RESOURCE_DIMENSION_BUFFER: D3D12_RESOURCE_DIMENSION = 1;
+/// 1D Texture.
+pub const D3D12_RESOURCE_DIMENSION_TEXTURE1D: D3D12_RESOURCE_DIMENSION = 2;
+/// 2D Texture.
+pub const D3D12_RESOURCE_DIMENSION_TEXTURE2D: D3D12_RESOURCE_DIMENSION = 3;
+/// 3D Texture.
+pub const D3D12_RESOURCE_DIMENSION_TEXTURE3D: D3D12_RESOURCE_DIMENSION = 4;
+
+/// `D3D12_TEXTURE_LAYOUT`.
+pub type D3D12_TEXTURE_LAYOUT = u32;
+/// Unknown layout.
+pub const D3D12_TEXTURE_LAYOUT_UNKNOWN: D3D12_TEXTURE_LAYOUT = 0;
+/// Row-major (buffers).
+pub const D3D12_TEXTURE_LAYOUT_ROW_MAJOR: D3D12_TEXTURE_LAYOUT = 1;
+
+/// `D3D12_RESOURCE_FLAGS`.
+pub type D3D12_RESOURCE_FLAGS = u32;
+/// No flags.
+pub const D3D12_RESOURCE_FLAG_NONE: D3D12_RESOURCE_FLAGS = 0;
+/// Allow render target.
+pub const D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET: D3D12_RESOURCE_FLAGS = 0x1;
+/// Allow depth stencil.
+pub const D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL: D3D12_RESOURCE_FLAGS = 0x2;
+/// Allow unordered access.
+pub const D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS: D3D12_RESOURCE_FLAGS = 0x4;
+/// Deny shader resource.
+pub const D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE: D3D12_RESOURCE_FLAGS = 0x8;
+
+/// `D3D12_RESOURCE_DESC`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct D3D12_RESOURCE_DESC {
+    /// Resource dimension.
+    pub dimension: D3D12_RESOURCE_DIMENSION,
+    /// Alignment (0 for default).
+    pub alignment: u64,
+    /// Width in bytes (Buffer) or texels (Texture).
+    pub width: u64,
+    /// Height in texels (1 for Buffer/1D).
+    pub height: u32,
+    /// Depth or array size.
+    pub depth_or_array_size: u16,
+    /// Mip levels.
+    pub mip_levels: u16,
+    /// DXGI format.
+    pub format: DXGI_FORMAT,
+    /// Multisample settings.
+    pub sample_desc: DXGI_SAMPLE_DESC,
+    /// Texture layout.
+    pub layout: D3D12_TEXTURE_LAYOUT,
+    /// Resource flags.
+    pub flags: D3D12_RESOURCE_FLAGS,
+}
+
+impl D3D12_RESOURCE_DESC {
+    /// Create a buffer description.
+    pub const fn buffer(size: u64, flags: D3D12_RESOURCE_FLAGS) -> Self {
+        Self {
+            dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            alignment: 0,
+            width: size,
+            height: 1,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: DXGI_FORMAT_UNKNOWN,
+            sample_desc: DXGI_SAMPLE_DESC {
+                count: 1,
+                quality: 0,
+            },
+            layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            flags,
+        }
+    }
+
+    /// Create a 2D texture description.
+    pub const fn texture_2d(
+        format: DXGI_FORMAT,
+        width: u64,
+        height: u32,
+        flags: D3D12_RESOURCE_FLAGS,
+    ) -> Self {
+        Self {
+            dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            alignment: 0,
+            width,
+            height,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format,
+            sample_desc: DXGI_SAMPLE_DESC {
+                count: 1,
+                quality: 0,
+            },
+            layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            flags,
+        }
+    }
+}
+
+/// `D3D12_RESOURCE_STATES`.
+pub type D3D12_RESOURCE_STATES = u32;
+/// Common state.
+pub const D3D12_RESOURCE_STATE_COMMON: D3D12_RESOURCE_STATES = 0;
+/// Vertex and constant buffer.
+pub const D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER: D3D12_RESOURCE_STATES = 0x1;
+/// Index buffer.
+pub const D3D12_RESOURCE_STATE_INDEX_BUFFER: D3D12_RESOURCE_STATES = 0x2;
+/// Render target.
+pub const D3D12_RESOURCE_STATE_RENDER_TARGET: D3D12_RESOURCE_STATES = 0x4;
+/// Unordered access.
+pub const D3D12_RESOURCE_STATE_UNORDERED_ACCESS: D3D12_RESOURCE_STATES = 0x8;
+/// Depth write.
+pub const D3D12_RESOURCE_STATE_DEPTH_WRITE: D3D12_RESOURCE_STATES = 0x10;
+/// Depth read.
+pub const D3D12_RESOURCE_STATE_DEPTH_READ: D3D12_RESOURCE_STATES = 0x20;
+/// Non-pixel shader resource.
+pub const D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE: D3D12_RESOURCE_STATES = 0x40;
+/// Pixel shader resource.
+pub const D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE: D3D12_RESOURCE_STATES = 0x80;
+/// Indirect argument.
+pub const D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT: D3D12_RESOURCE_STATES = 0x200;
+/// Copy destination.
+pub const D3D12_RESOURCE_STATE_COPY_DEST: D3D12_RESOURCE_STATES = 0x400;
+/// Copy source.
+pub const D3D12_RESOURCE_STATE_COPY_SOURCE: D3D12_RESOURCE_STATES = 0x800;
+/// Generic read (`0x1 | 0x2 | 0x40 | 0x80 | 0x200 | 0x800`).
+pub const D3D12_RESOURCE_STATE_GENERIC_READ: D3D12_RESOURCE_STATES = 0xAC3;
+/// Present.
+pub const D3D12_RESOURCE_STATE_PRESENT: D3D12_RESOURCE_STATES = 0;
+
+/// Convert `D3D12_RESOURCE_STATES` to Gantry [`ResourceState`].
+pub const fn d3d12_state_to_gantry(state: D3D12_RESOURCE_STATES) -> ResourceState {
+    if state == D3D12_RESOURCE_STATE_COMMON {
+        ResourceState::Common
+    } else if state & D3D12_RESOURCE_STATE_RENDER_TARGET != 0 {
+        ResourceState::RenderTarget
+    } else if state & D3D12_RESOURCE_STATE_UNORDERED_ACCESS != 0 {
+        ResourceState::UnorderedAccess
+    } else if state & D3D12_RESOURCE_STATE_DEPTH_WRITE != 0 {
+        ResourceState::DepthStencilWrite
+    } else if state & D3D12_RESOURCE_STATE_DEPTH_READ != 0 {
+        ResourceState::DepthStencilRead
+    } else if state & D3D12_RESOURCE_STATE_COPY_DEST != 0 {
+        ResourceState::CopyDest
+    } else if state & D3D12_RESOURCE_STATE_COPY_SOURCE != 0 {
+        ResourceState::CopySource
+    } else if state & D3D12_RESOURCE_STATE_INDEX_BUFFER != 0 {
+        ResourceState::IndexBuffer
+    } else if state & D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER != 0 {
+        ResourceState::VertexBuffer
+    } else if state & D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT != 0 {
+        ResourceState::IndirectArgument
+    } else if state
+        & (D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+            | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)
+        != 0
+    {
+        ResourceState::ShaderResource
+    } else {
+        ResourceState::Common
+    }
+}
+
+/// `D3D12_RESOURCE_BARRIER_TYPE`.
+pub type D3D12_RESOURCE_BARRIER_TYPE = u32;
+/// State transition barrier.
+pub const D3D12_RESOURCE_BARRIER_TYPE_TRANSITION: D3D12_RESOURCE_BARRIER_TYPE = 0;
+/// Aliasing barrier.
+pub const D3D12_RESOURCE_BARRIER_TYPE_ALIASING: D3D12_RESOURCE_BARRIER_TYPE = 1;
+/// UAV barrier.
+pub const D3D12_RESOURCE_BARRIER_TYPE_UAV: D3D12_RESOURCE_BARRIER_TYPE = 2;
+
+/// `D3D12_RESOURCE_BARRIER_FLAGS`.
+pub type D3D12_RESOURCE_BARRIER_FLAGS = u32;
+/// No flags.
+pub const D3D12_RESOURCE_BARRIER_FLAG_NONE: D3D12_RESOURCE_BARRIER_FLAGS = 0;
+
+/// All subresources sentinel (`0xFFFF_FFFF`).
+pub const D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES: u32 = u32::MAX;
+
+/// `D3D12_RESOURCE_TRANSITION_BARRIER`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct D3D12_RESOURCE_TRANSITION_BARRIER {
+    /// Target `ID3D12Resource` pointer.
+    pub resource: *mut c_void,
+    /// Subresource index or `D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES`.
+    pub subresource: u32,
+    /// Before state.
+    pub state_before: D3D12_RESOURCE_STATES,
+    /// After state.
+    pub state_after: D3D12_RESOURCE_STATES,
+}
+
+/// `D3D12_RESOURCE_UAV_BARRIER`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct D3D12_RESOURCE_UAV_BARRIER {
+    /// Target `ID3D12Resource` pointer (or null).
+    pub resource: *mut c_void,
+}
+
+/// Union payload of `D3D12_RESOURCE_BARRIER`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub union D3D12_RESOURCE_BARRIER_UNION {
+    /// Transition barrier payload.
+    pub transition: D3D12_RESOURCE_TRANSITION_BARRIER,
+    /// UAV barrier payload.
+    pub uav: D3D12_RESOURCE_UAV_BARRIER,
+}
+
+/// `D3D12_RESOURCE_BARRIER`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct D3D12_RESOURCE_BARRIER {
+    /// Barrier type.
+    pub ty: D3D12_RESOURCE_BARRIER_TYPE,
+    /// Flags.
+    pub flags: D3D12_RESOURCE_BARRIER_FLAGS,
+    /// Payload union.
+    pub u: D3D12_RESOURCE_BARRIER_UNION,
+}
+
+impl D3D12_RESOURCE_BARRIER {
+    /// Construct a transition barrier.
+    pub const fn transition(
+        resource: *mut c_void,
+        subresource: u32,
+        state_before: D3D12_RESOURCE_STATES,
+        state_after: D3D12_RESOURCE_STATES,
+    ) -> Self {
+        Self {
+            ty: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+            flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            u: D3D12_RESOURCE_BARRIER_UNION {
+                transition: D3D12_RESOURCE_TRANSITION_BARRIER {
+                    resource,
+                    subresource,
+                    state_before,
+                    state_after,
+                },
+            },
+        }
+    }
+
+    /// Construct a UAV barrier.
+    pub const fn uav(resource: *mut c_void) -> Self {
+        Self {
+            ty: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+            flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            u: D3D12_RESOURCE_BARRIER_UNION {
+                uav: D3D12_RESOURCE_UAV_BARRIER { resource },
+            },
+        }
+    }
+}
+
+/// `D3D12_DESCRIPTOR_HEAP_TYPE`.
+pub type D3D12_DESCRIPTOR_HEAP_TYPE = u32;
+/// CBV / SRV / UAV heap.
+pub const D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV: D3D12_DESCRIPTOR_HEAP_TYPE = 0;
+/// Sampler heap.
+pub const D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER: D3D12_DESCRIPTOR_HEAP_TYPE = 1;
+/// Render target view heap.
+pub const D3D12_DESCRIPTOR_HEAP_TYPE_RTV: D3D12_DESCRIPTOR_HEAP_TYPE = 2;
+/// Depth stencil view heap.
+pub const D3D12_DESCRIPTOR_HEAP_TYPE_DSV: D3D12_DESCRIPTOR_HEAP_TYPE = 3;
+
+/// `D3D12_DESCRIPTOR_HEAP_FLAGS`.
+pub type D3D12_DESCRIPTOR_HEAP_FLAGS = u32;
+/// CPU-only heap.
+pub const D3D12_DESCRIPTOR_HEAP_FLAG_NONE: D3D12_DESCRIPTOR_HEAP_FLAGS = 0;
+/// Shader-visible heap.
+pub const D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE: D3D12_DESCRIPTOR_HEAP_FLAGS = 1;
+
+/// `D3D12_DESCRIPTOR_HEAP_DESC`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct D3D12_DESCRIPTOR_HEAP_DESC {
+    /// Heap type.
+    pub ty: D3D12_DESCRIPTOR_HEAP_TYPE,
+    /// Slot count.
+    pub num_descriptors: u32,
+    /// Flags.
+    pub flags: D3D12_DESCRIPTOR_HEAP_FLAGS,
+    /// Node mask.
+    pub node_mask: u32,
+}
+
+/// `D3D12_CONSTANT_BUFFER_VIEW_DESC`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct D3D12_CONSTANT_BUFFER_VIEW_DESC {
+    /// GPU virtual address of buffer.
+    pub buffer_location: D3D12_GPU_VIRTUAL_ADDRESS,
+    /// Size in bytes.
+    pub size_in_bytes: u32,
+}
+
+/// `D3D12_SHADER_RESOURCE_VIEW_DESC` (subset for buffer and 2D texture SRVs).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct D3D12_SHADER_RESOURCE_VIEW_DESC {
+    /// Format.
+    pub format: DXGI_FORMAT,
+    /// View dimension (`1` = Buffer, `4` = Texture2D).
+    pub view_dimension: u32,
+    /// Shader 4-component mapping (`0x1688` = identity).
+    pub shader_4_component_mapping: u32,
+    /// First element (Buffer) or most detailed mip (Texture2D).
+    pub first_element_or_mip: u64,
+    /// Number of elements (Buffer) or mip levels (Texture2D).
+    pub num_elements_or_mips: u32,
+    /// Structure byte stride (Buffer, 0 for raw/typed).
+    pub structure_byte_stride: u32,
+}
+
+/// `D3D12_UNORDERED_ACCESS_VIEW_DESC` (subset for buffer and 2D texture UAVs).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct D3D12_UNORDERED_ACCESS_VIEW_DESC {
+    /// Format.
+    pub format: DXGI_FORMAT,
+    /// View dimension (`1` = Buffer, `4` = Texture2D).
+    pub view_dimension: u32,
+    /// First element (Buffer) or mip slice (Texture2D).
+    pub first_element_or_mip: u64,
+    /// Number of elements (Buffer) or plane slice (Texture2D).
+    pub num_elements_or_plane: u32,
+    /// Structure byte stride (Buffer).
+    pub structure_byte_stride: u32,
+}
+
+/// `D3D12_RENDER_TARGET_VIEW_DESC`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct D3D12_RENDER_TARGET_VIEW_DESC {
+    /// Format.
+    pub format: DXGI_FORMAT,
+    /// View dimension (`4` = Texture2D).
+    pub view_dimension: u32,
+    /// Mip slice.
+    pub mip_slice: u32,
+    /// Plane slice.
+    pub plane_slice: u32,
+}
+
+/// `D3D12_DEPTH_STENCIL_VIEW_DESC`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct D3D12_DEPTH_STENCIL_VIEW_DESC {
+    /// Format.
+    pub format: DXGI_FORMAT,
+    /// View dimension (`4` = Texture2D).
+    pub view_dimension: u32,
+    /// Flags.
+    pub flags: u32,
+    /// Mip slice.
+    pub mip_slice: u32,
+}
+
+/// `D3D12_CLEAR_FLAGS` for `ClearDepthStencilView`.
+pub type D3D12_CLEAR_FLAGS = u32;
+/// Clear depth plane.
+pub const D3D12_CLEAR_FLAG_DEPTH: D3D12_CLEAR_FLAGS = 0x1;
+/// Clear stencil plane.
+pub const D3D12_CLEAR_FLAG_STENCIL: D3D12_CLEAR_FLAGS = 0x2;
+
+/// `D3D12_SHADER_BYTECODE`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct D3D12_SHADER_BYTECODE {
+    /// Pointer to shader bytecode (SPIR-V words or `NYXS` blob).
+    pub shader_bytecode: *const c_void,
+    /// Byte length of shader bytecode.
+    pub byte_length: usize,
+}
+
+impl Default for D3D12_SHADER_BYTECODE {
+    fn default() -> Self {
+        Self {
+            shader_bytecode: std::ptr::null(),
+            byte_length: 0,
+        }
+    }
+}
+
+/// `D3D12_COMPUTE_PIPELINE_STATE_DESC`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct D3D12_COMPUTE_PIPELINE_STATE_DESC {
+    /// Root signature pointer.
+    pub root_signature: *mut c_void,
+    /// Compute shader bytecode.
+    pub cs: D3D12_SHADER_BYTECODE,
+    /// Node mask.
+    pub node_mask: u32,
+    /// Cached PSO pointer (ignored).
+    pub cached_pso: *const c_void,
+    /// Cached PSO size (ignored).
+    pub cached_pso_size: usize,
+    /// Pipeline flags.
+    pub flags: u32,
+}
+
+/// `D3D12_INPUT_ELEMENT_DESC`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct D3D12_INPUT_ELEMENT_DESC {
+    /// Semantic name pointer (UTF-8/ASCII C string).
+    pub semantic_name: *const u8,
+    /// Semantic index.
+    pub semantic_index: u32,
+    /// Attribute format.
+    pub format: DXGI_FORMAT,
+    /// Input slot (vertex buffer binding).
+    pub input_slot: u32,
+    /// Byte offset inside vertex.
+    pub aligned_byte_offset: u32,
+    /// Input slot class (`0` = per-vertex, `1` = per-instance).
+    pub input_slot_class: u32,
+    /// Instance data step rate.
+    pub instance_data_step_rate: u32,
+}
+
+/// `D3D12_INPUT_LAYOUT_DESC`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct D3D12_INPUT_LAYOUT_DESC {
+    /// Pointer to input element array.
+    pub input_element_descs: *const D3D12_INPUT_ELEMENT_DESC,
+    /// Number of elements.
+    pub num_elements: u32,
+}
+
+impl Default for D3D12_INPUT_LAYOUT_DESC {
+    fn default() -> Self {
+        Self {
+            input_element_descs: std::ptr::null(),
+            num_elements: 0,
+        }
+    }
+}
+
+/// `D3D12_RENDER_TARGET_BLEND_DESC`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct D3D12_RENDER_TARGET_BLEND_DESC {
+    /// Enable blending (`0` = false, non-zero = true).
+    pub blend_enable: i32,
+    /// Enable logic op (unsupported if non-zero).
+    pub logic_op_enable: i32,
+    /// Source color blend factor.
+    pub src_blend: u32,
+    /// Dest color blend factor.
+    pub dest_blend: u32,
+    /// Color blend op.
+    pub blend_op: u32,
+    /// Source alpha blend factor.
+    pub src_blend_alpha: u32,
+    /// Dest alpha blend factor.
+    pub dest_blend_alpha: u32,
+    /// Alpha blend op.
+    pub blend_op_alpha: u32,
+    /// Logic op.
+    pub logic_op: u32,
+    /// 4-bit write mask.
+    pub render_target_write_mask: u8,
+}
+
+impl Default for D3D12_RENDER_TARGET_BLEND_DESC {
+    fn default() -> Self {
+        Self {
+            blend_enable: 0,
+            logic_op_enable: 0,
+            src_blend: 2,        // ONE
+            dest_blend: 1,       // ZERO
+            blend_op: 1,         // ADD
+            src_blend_alpha: 2,  // ONE
+            dest_blend_alpha: 1, // ZERO
+            blend_op_alpha: 1,   // ADD
+            logic_op: 4,
+            render_target_write_mask: 0xF,
+        }
+    }
+}
+
+/// `D3D12_BLEND_DESC`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct D3D12_BLEND_DESC {
+    /// Alpha-to-coverage enable.
+    pub alpha_to_coverage_enable: i32,
+    /// Independent blend enable.
+    pub independent_blend_enable: i32,
+    /// Render target blend descs.
+    pub render_target: [D3D12_RENDER_TARGET_BLEND_DESC; 8],
+}
+
+/// `D3D12_RASTERIZER_DESC`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct D3D12_RASTERIZER_DESC {
+    /// Fill mode (`2` = Wireframe, `3` = Solid).
+    pub fill_mode: u32,
+    /// Cull mode (`1` = None, `2` = Front, `3` = Back).
+    pub cull_mode: u32,
+    /// Front counter-clockwise (`0` = false, non-zero = true).
+    pub front_counter_clockwise: i32,
+    /// Depth bias.
+    pub depth_bias: i32,
+    /// Depth bias clamp.
+    pub depth_bias_clamp: f32,
+    /// Slope-scaled depth bias.
+    pub slope_scaled_depth_bias: f32,
+    /// Depth clip enable.
+    pub depth_clip_enable: i32,
+    /// Multisample enable.
+    pub multisample_enable: i32,
+    /// Antialiased line enable.
+    pub antialiased_line_enable: i32,
+    /// Forced sample count.
+    pub forced_sample_count: u32,
+    /// Conservative raster mode.
+    pub conservative_raster: u32,
+}
+
+impl Default for D3D12_RASTERIZER_DESC {
+    fn default() -> Self {
+        Self {
+            fill_mode: 3, // SOLID
+            cull_mode: 3, // BACK
+            front_counter_clockwise: 0,
+            depth_bias: 0,
+            depth_bias_clamp: 0.0,
+            slope_scaled_depth_bias: 0.0,
+            depth_clip_enable: 1,
+            multisample_enable: 0,
+            antialiased_line_enable: 0,
+            forced_sample_count: 0,
+            conservative_raster: 0,
+        }
+    }
+}
+
+/// `D3D12_DEPTH_STENCILOP_DESC`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct D3D12_DEPTH_STENCILOP_DESC {
+    /// Stencil fail op.
+    pub stencil_fail_op: u32,
+    /// Stencil depth fail op.
+    pub stencil_depth_fail_op: u32,
+    /// Stencil pass op.
+    pub stencil_pass_op: u32,
+    /// Stencil func.
+    pub stencil_func: u32,
+}
+
+impl Default for D3D12_DEPTH_STENCILOP_DESC {
+    fn default() -> Self {
+        Self {
+            stencil_fail_op: 1,       // KEEP
+            stencil_depth_fail_op: 1, // KEEP
+            stencil_pass_op: 1,       // KEEP
+            stencil_func: 8,          // ALWAYS
+        }
+    }
+}
+
+/// `D3D12_DEPTH_STENCIL_DESC`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct D3D12_DEPTH_STENCIL_DESC {
+    /// Depth test enable.
+    pub depth_enable: i32,
+    /// Depth write mask (`0` = Zero, `1` = All).
+    pub depth_write_mask: u32,
+    /// Depth comparison func.
+    pub depth_func: u32,
+    /// Stencil test enable.
+    pub stencil_enable: i32,
+    /// Stencil read mask.
+    pub stencil_read_mask: u8,
+    /// Stencil write mask.
+    pub stencil_write_mask: u8,
+    /// Front face stencil op.
+    pub front_face: D3D12_DEPTH_STENCILOP_DESC,
+    /// Back face stencil op.
+    pub back_face: D3D12_DEPTH_STENCILOP_DESC,
+}
+
+impl Default for D3D12_DEPTH_STENCIL_DESC {
+    fn default() -> Self {
+        Self {
+            depth_enable: 0,
+            depth_write_mask: 1,
+            depth_func: 4, // LESS_EQUAL
+            stencil_enable: 0,
+            stencil_read_mask: 0xFF,
+            stencil_write_mask: 0xFF,
+            front_face: D3D12_DEPTH_STENCILOP_DESC::default(),
+            back_face: D3D12_DEPTH_STENCILOP_DESC::default(),
+        }
+    }
+}
+
+/// `D3D12_PRIMITIVE_TOPOLOGY_TYPE`.
+pub type D3D12_PRIMITIVE_TOPOLOGY_TYPE = u32;
+/// Point.
+pub const D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT: D3D12_PRIMITIVE_TOPOLOGY_TYPE = 1;
+/// Line.
+pub const D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE: D3D12_PRIMITIVE_TOPOLOGY_TYPE = 2;
+/// Triangle.
+pub const D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE: D3D12_PRIMITIVE_TOPOLOGY_TYPE = 3;
+
+/// `D3D_PRIMITIVE_TOPOLOGY`.
+pub type D3D_PRIMITIVE_TOPOLOGY = u32;
+/// Point list.
+pub const D3D_PRIMITIVE_TOPOLOGY_POINTLIST: D3D_PRIMITIVE_TOPOLOGY = 1;
+/// Line list.
+pub const D3D_PRIMITIVE_TOPOLOGY_LINELIST: D3D_PRIMITIVE_TOPOLOGY = 2;
+/// Line strip.
+pub const D3D_PRIMITIVE_TOPOLOGY_LINESTRIP: D3D_PRIMITIVE_TOPOLOGY = 3;
+/// Triangle list.
+pub const D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST: D3D_PRIMITIVE_TOPOLOGY = 4;
+/// Triangle strip.
+pub const D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP: D3D_PRIMITIVE_TOPOLOGY = 5;
+
+/// `D3D12_GRAPHICS_PIPELINE_STATE_DESC`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+    /// Root signature pointer.
+    pub root_signature: *mut c_void,
+    /// Vertex shader bytecode.
+    pub vs: D3D12_SHADER_BYTECODE,
+    /// Pixel (fragment) shader bytecode.
+    pub ps: D3D12_SHADER_BYTECODE,
+    /// Blend state.
+    pub blend_state: D3D12_BLEND_DESC,
+    /// Sample mask.
+    pub sample_mask: u32,
+    /// Rasterizer state.
+    pub rasterizer_state: D3D12_RASTERIZER_DESC,
+    /// Depth-stencil state.
+    pub depth_stencil_state: D3D12_DEPTH_STENCIL_DESC,
+    /// Input layout.
+    pub input_layout: D3D12_INPUT_LAYOUT_DESC,
+    /// Primitive topology type.
+    pub primitive_topology_type: D3D12_PRIMITIVE_TOPOLOGY_TYPE,
+    /// Number of render targets.
+    pub num_render_targets: u32,
+    /// Render target formats.
+    pub rtv_formats: [DXGI_FORMAT; 8],
+    /// Depth-stencil format.
+    pub dsv_format: DXGI_FORMAT,
+    /// Multisample settings.
+    pub sample_desc: DXGI_SAMPLE_DESC,
+    /// Node mask.
+    pub node_mask: u32,
+    /// Flags.
+    pub flags: u32,
+}
+
+/// `D3D12_VERTEX_BUFFER_VIEW`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct D3D12_VERTEX_BUFFER_VIEW {
+    /// GPU virtual address.
+    pub buffer_location: D3D12_GPU_VIRTUAL_ADDRESS,
+    /// Size in bytes.
+    pub size_in_bytes: u32,
+    /// Stride in bytes.
+    pub stride_in_bytes: u32,
+}
+
+/// `D3D12_INDEX_BUFFER_VIEW`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct D3D12_INDEX_BUFFER_VIEW {
+    /// GPU virtual address.
+    pub buffer_location: D3D12_GPU_VIRTUAL_ADDRESS,
+    /// Size in bytes.
+    pub size_in_bytes: u32,
+    /// Index format (`R16_UINT` or `R32_UINT`).
+    pub format: DXGI_FORMAT,
+}
+
+/// `D3D12_PLACED_SUBRESOURCE_FOOTPRINT`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+    /// Byte offset inside buffer.
+    pub offset: u64,
+    /// Format.
+    pub format: DXGI_FORMAT,
+    /// Width in texels.
+    pub width: u32,
+    /// Height in texels.
+    pub height: u32,
+    /// Depth in texels.
+    pub depth: u32,
+    /// Row pitch in bytes.
+    pub row_pitch: u32,
+}
+
+/// `D3D12_TEXTURE_COPY_TYPE`.
+pub type D3D12_TEXTURE_COPY_TYPE = u32;
+/// Subresource index (texture).
+pub const D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX: D3D12_TEXTURE_COPY_TYPE = 0;
+/// Placed footprint (buffer).
+pub const D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT: D3D12_TEXTURE_COPY_TYPE = 1;
+
+/// Payload union for `D3D12_TEXTURE_COPY_LOCATION`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub union D3D12_TEXTURE_COPY_LOCATION_UNION {
+    /// Placed footprint (when `ty == PLACED_FOOTPRINT`).
+    pub placed_footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    /// Subresource index (when `ty == SUBRESOURCE_INDEX`).
+    pub subresource_index: u32,
+}
+
+/// `D3D12_TEXTURE_COPY_LOCATION`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct D3D12_TEXTURE_COPY_LOCATION {
+    /// Target `ID3D12Resource` pointer.
+    pub resource: *mut c_void,
+    /// Copy location type.
+    pub ty: D3D12_TEXTURE_COPY_TYPE,
+    /// Payload union.
+    pub u: D3D12_TEXTURE_COPY_LOCATION_UNION,
+}
+
+impl D3D12_TEXTURE_COPY_LOCATION {
+    /// Construct a subresource-index texture location.
+    pub const fn subresource(resource: *mut c_void, subresource_index: u32) -> Self {
+        Self {
+            resource,
+            ty: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            u: D3D12_TEXTURE_COPY_LOCATION_UNION { subresource_index },
+        }
+    }
+
+    /// Construct a placed-footprint buffer location.
+    pub const fn placed_footprint(
+        resource: *mut c_void,
+        placed_footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    ) -> Self {
+        Self {
+            resource,
+            ty: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            u: D3D12_TEXTURE_COPY_LOCATION_UNION { placed_footprint },
+        }
+    }
+}
+
+/// `D3D12_FENCE_FLAGS`.
+pub type D3D12_FENCE_FLAGS = u32;
+/// No fence flags.
+pub const D3D12_FENCE_FLAG_NONE: D3D12_FENCE_FLAGS = 0;
+
+/// Convert `D3D12_PRIMITIVE_TOPOLOGY_TYPE` to Gantry [`PrimitiveTopology`].
+pub const fn d3d12_topology_type_to_gantry(ty: D3D12_PRIMITIVE_TOPOLOGY_TYPE) -> PrimitiveTopology {
+    match ty {
+        D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT => PrimitiveTopology::PointList,
+        D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE => PrimitiveTopology::LineList,
+        _ => PrimitiveTopology::TriangleList,
+    }
+}
+
+/// Convert `D3D_PRIMITIVE_TOPOLOGY` to Gantry [`PrimitiveTopology`].
+pub const fn d3d_topology_to_gantry(topo: D3D_PRIMITIVE_TOPOLOGY) -> PrimitiveTopology {
+    match topo {
+        D3D_PRIMITIVE_TOPOLOGY_POINTLIST => PrimitiveTopology::PointList,
+        D3D_PRIMITIVE_TOPOLOGY_LINELIST => PrimitiveTopology::LineList,
+        D3D_PRIMITIVE_TOPOLOGY_LINESTRIP => PrimitiveTopology::LineStrip,
+        D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP => PrimitiveTopology::TriangleStrip,
+        _ => PrimitiveTopology::TriangleList,
+    }
+}
+
+/// Convert D3D12 blend factor (`1..=19`) to Gantry [`BlendFactor`].
+pub const fn d3d12_blend_factor(v: u32) -> BlendFactor {
+    match v {
+        1 => BlendFactor::Zero,
+        2 => BlendFactor::One,
+        3 => BlendFactor::SrcColor,
+        4 => BlendFactor::OneMinusSrcColor,
+        5 => BlendFactor::SrcAlpha,
+        6 => BlendFactor::OneMinusSrcAlpha,
+        7 => BlendFactor::DstAlpha,
+        8 => BlendFactor::OneMinusDstAlpha,
+        9 => BlendFactor::DstColor,
+        10 => BlendFactor::OneMinusDstColor,
+        11 => BlendFactor::SrcAlphaSaturate,
+        14 => BlendFactor::ConstantColor,
+        15 => BlendFactor::OneMinusConstantColor,
+        16 => BlendFactor::Src1Color,
+        17 => BlendFactor::OneMinusSrc1Color,
+        18 => BlendFactor::Src1Alpha,
+        19 => BlendFactor::OneMinusSrc1Alpha,
+        _ => BlendFactor::One,
+    }
+}
+
+/// Convert D3D12 blend op (`1..=5`) to Gantry [`BlendOp`].
+pub const fn d3d12_blend_op(v: u32) -> BlendOp {
+    match v {
+        1 => BlendOp::Add,
+        2 => BlendOp::Subtract,
+        3 => BlendOp::ReverseSubtract,
+        4 => BlendOp::Min,
+        5 => BlendOp::Max,
+        _ => BlendOp::Add,
+    }
+}
+
+/// Convert [`D3D12_RENDER_TARGET_BLEND_DESC`] to Gantry [`BlendState`] and [`ColorWriteMask`].
+pub fn d3d12_rt_blend_to_gantry(
+    desc: &D3D12_RENDER_TARGET_BLEND_DESC,
+) -> (BlendState, ColorWriteMask) {
+    let write_mask = ColorWriteMask::from_bits(desc.render_target_write_mask & 0xF)
+        .unwrap_or(ColorWriteMask::ALL);
+    if desc.blend_enable == 0 {
+        return (BlendState::replace(), write_mask);
+    }
+    let blend = BlendState::separate(
+        d3d12_blend_factor(desc.src_blend),
+        d3d12_blend_factor(desc.dest_blend),
+        d3d12_blend_op(desc.blend_op),
+        d3d12_blend_factor(desc.src_blend_alpha),
+        d3d12_blend_factor(desc.dest_blend_alpha),
+        d3d12_blend_op(desc.blend_op_alpha),
+    );
+    (blend, write_mask)
+}
+
+/// Convert [`D3D12_RASTERIZER_DESC`] to Gantry [`RasterState`].
+pub fn d3d12_raster_to_gantry(desc: &D3D12_RASTERIZER_DESC) -> RasterState {
+    RasterState {
+        fill: if desc.fill_mode == 2 {
+            FillMode::Wireframe
+        } else {
+            FillMode::Solid
+        },
+        cull: match desc.cull_mode {
+            1 => CullMode::None,
+            2 => CullMode::Front,
+            _ => CullMode::Back,
+        },
+        front_face: if desc.front_counter_clockwise != 0 {
+            FrontFace::CounterClockwise
+        } else {
+            FrontFace::Clockwise
+        },
+        depth_clip: desc.depth_clip_enable != 0,
+        ..RasterState::default()
+    }
+}
+
+/// Convert D3D12 comparison function (`1..=8`) to Gantry [`CompareOp`].
+pub const fn d3d12_compare_op(v: u32) -> CompareOp {
+    match v {
+        1 => CompareOp::Never,
+        2 => CompareOp::Less,
+        3 => CompareOp::Equal,
+        4 => CompareOp::LessEqual,
+        5 => CompareOp::Greater,
+        6 => CompareOp::NotEqual,
+        7 => CompareOp::GreaterEqual,
+        _ => CompareOp::Always,
+    }
+}
+
+/// Convert D3D12 stencil op (`1..=8`) to Gantry [`StencilOp`].
+pub const fn d3d12_stencil_op(v: u32) -> StencilOp {
+    match v {
+        2 => StencilOp::Zero,
+        3 => StencilOp::Replace,
+        4 => StencilOp::IncrementClamp,
+        5 => StencilOp::DecrementClamp,
+        6 => StencilOp::Invert,
+        7 => StencilOp::IncrementWrap,
+        8 => StencilOp::DecrementWrap,
+        _ => StencilOp::Keep,
+    }
+}
+
+/// Convert [`D3D12_DEPTH_STENCIL_DESC`] to Gantry [`DepthState`].
+pub fn d3d12_depth_to_gantry(desc: &D3D12_DEPTH_STENCIL_DESC) -> DepthState {
+    let stencil = if desc.stencil_enable != 0 {
+        let map_face = |f: D3D12_DEPTH_STENCILOP_DESC| StencilFaceState {
+            compare: d3d12_compare_op(f.stencil_func),
+            fail: d3d12_stencil_op(f.stencil_fail_op),
+            pass: d3d12_stencil_op(f.stencil_pass_op),
+            depth_fail: d3d12_stencil_op(f.stencil_depth_fail_op),
+        };
+        Some(
+            StencilState::new(map_face(desc.front_face))
+                .with_faces(map_face(desc.front_face), map_face(desc.back_face))
+                .with_masks(desc.stencil_read_mask, desc.stencil_write_mask),
+        )
+    } else {
+        None
+    };
+    DepthState {
+        test: desc.depth_enable != 0,
+        write: desc.depth_write_mask != 0,
+        compare: d3d12_compare_op(desc.depth_func),
+        stencil,
+        depth_bounds_test: false,
+    }
+}
+
+/// Convert D3D12 sampler filter / address mode defaults into Gantry [`SamplerDesc`].
+pub const fn default_sampler_desc() -> SamplerDesc {
+    SamplerDesc {
+        filter: Filter::Linear,
+        mip_filter: Filter::Linear,
+        address_u: AddressMode::Wrap,
+        address_v: AddressMode::Wrap,
+        address_w: AddressMode::Wrap,
+        mip_lod_bias: 0.0,
+        max_anisotropy: 1,
+        compare: None,
+        min_lod: 0.0,
+        max_lod: f32::MAX,
+        border_color: BorderColor::TransparentBlack,
+    }
+}

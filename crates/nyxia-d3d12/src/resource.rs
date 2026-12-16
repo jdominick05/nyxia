@@ -1,0 +1,406 @@
+//! `ID3D12Resource` COM object and sound `Map`/`Unmap` shadow-buffer staging.
+
+use std::ffi::c_void;
+use std::sync::{Arc, Mutex, Weak};
+
+use gantry_host_api::resource::{Format, MemoryClass};
+use gantry_host_api::{BufferId, GpuResult, HostGpu, TextureId};
+
+use crate::com::{
+    ComImpl, ComObject, ComPtr, E_FAIL, E_INVALIDARG, E_NOTIMPL, GUID, HRESULT,
+    IID_ID3D12DEVICE_CHILD, IID_ID3D12OBJECT, IID_ID3D12PAGEABLE, IID_ID3D12RESOURCE, IUnknownVtbl,
+    S_OK, unknown_vtbl,
+};
+use crate::types::{
+    D3D12_GPU_VIRTUAL_ADDRESS, D3D12_HEAP_PROPERTIES, D3D12_RANGE, D3D12_RESOURCE_DESC,
+};
+
+/// Underlying Gantry resource handle.
+#[derive(Clone, Copy, Debug)]
+pub enum ResourceHandle {
+    /// Buffer resource.
+    Buffer(BufferId),
+    /// Texture resource.
+    Texture {
+        /// Gantry texture ID.
+        id: TextureId,
+        /// Gantry texture format.
+        format: Format,
+    },
+}
+
+struct ShadowBuffer {
+    data: Box<[u8]>,
+    map_count: u32,
+}
+
+/// Shared inner resource state so `ID3D12CommandQueue::ExecuteCommandLists` can
+/// flush any persistently-mapped Upload buffers before `HostGpu::submit`.
+pub struct ResourceInner {
+    /// Host GPU handle.
+    pub host: Arc<dyn HostGpu>,
+    /// Underlying Gantry handle.
+    pub handle: ResourceHandle,
+    /// D3D12 resource description.
+    pub desc: D3D12_RESOURCE_DESC,
+    /// Heap properties.
+    pub heap_props: D3D12_HEAP_PROPERTIES,
+    /// Memory class (`Device`, `Upload`, or `Readback`).
+    pub memory_class: MemoryClass,
+    /// Cached GPU virtual address (`0` for textures).
+    pub gpu_address: D3D12_GPU_VIRTUAL_ADDRESS,
+    /// Safe heap-allocated shadow buffer for `Map`/`Unmap` (no lifetime-transmutation UB).
+    shadow: Mutex<Option<ShadowBuffer>>,
+}
+
+impl ResourceInner {
+    /// Flush shadow buffer contents to the host Upload buffer if mapped.
+    pub fn flush_upload_if_mapped(&self) -> GpuResult<()> {
+        let ResourceHandle::Buffer(buf_id) = self.handle else {
+            return Ok(());
+        };
+        if self.memory_class != MemoryClass::Upload {
+            return Ok(());
+        }
+        let guard = self.shadow.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(shadow) = guard.as_ref() else {
+            return Ok(());
+        };
+        if shadow.map_count == 0 {
+            return Ok(());
+        }
+        let size = shadow.data.len() as u64;
+        if size == 0 {
+            return Ok(());
+        }
+        let mut mapped = self.host.map_buffer(buf_id, 0, size)?;
+        mapped.write(0, &shadow.data)?;
+        self.host.unmap_buffer(mapped);
+        Ok(())
+    }
+
+    fn map(&self, pp_data: *mut *mut c_void) -> HRESULT {
+        let ResourceHandle::Buffer(buf_id) = self.handle else {
+            return E_INVALIDARG;
+        };
+        if !self.memory_class.is_host_visible() {
+            return E_INVALIDARG;
+        }
+        let size = self.desc.width;
+        let mut guard = self.shadow.lock().unwrap_or_else(|p| p.into_inner());
+        let shadow = guard.get_or_insert_with(|| ShadowBuffer {
+            data: vec![0u8; size as usize].into_boxed_slice(),
+            map_count: 0,
+        });
+        if self.memory_class == MemoryClass::Readback && shadow.map_count == 0 && size > 0 {
+            let Ok(mut mapped) = self.host.map_buffer(buf_id, 0, size) else {
+                return E_FAIL;
+            };
+            if mapped.read(0, &mut shadow.data).is_err() {
+                self.host.unmap_buffer(mapped);
+                return E_FAIL;
+            }
+            self.host.unmap_buffer(mapped);
+        }
+        shadow.map_count = shadow.map_count.saturating_add(1);
+        if !pp_data.is_null() {
+            // SAFETY: Caller passed a valid output pointer; `shadow.data` is heap-allocated
+            // (`Box<[u8]>`) and stays at a stable address for the lifetime of `ResourceInner`.
+            unsafe { *pp_data = shadow.data.as_mut_ptr() as *mut c_void };
+        }
+        S_OK
+    }
+
+    fn unmap(&self) {
+        let ResourceHandle::Buffer(buf_id) = self.handle else {
+            return;
+        };
+        if !self.memory_class.is_host_visible() {
+            return;
+        }
+        let mut guard = self.shadow.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(shadow) = guard.as_mut() else {
+            return;
+        };
+        if shadow.map_count == 0 {
+            return;
+        }
+        shadow.map_count -= 1;
+        if self.memory_class == MemoryClass::Upload && !shadow.data.is_empty() {
+            let size = shadow.data.len() as u64;
+            if let Ok(mut mapped) = self.host.map_buffer(buf_id, 0, size) {
+                let _ = mapped.write(0, &shadow.data);
+                self.host.unmap_buffer(mapped);
+            }
+        }
+    }
+}
+
+impl Drop for ResourceInner {
+    fn drop(&mut self) {
+        match self.handle {
+            ResourceHandle::Buffer(id) => self.host.destroy_buffer(id),
+            ResourceHandle::Texture { id, .. } => self.host.destroy_texture(id),
+        }
+    }
+}
+
+/// Device-wide tracker of live Upload resources for persistent-map flushing on submit.
+#[derive(Default)]
+pub struct UploadTracker {
+    uploads: Mutex<Vec<Weak<ResourceInner>>>,
+}
+
+impl UploadTracker {
+    /// Register an Upload resource.
+    pub fn register(&self, res: &Arc<ResourceInner>) {
+        if res.memory_class == MemoryClass::Upload {
+            self.uploads
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(Arc::downgrade(res));
+        }
+    }
+
+    /// Flush all currently-mapped Upload resources to `HostGpu`.
+    pub fn flush_all_mapped(&self) -> GpuResult<()> {
+        let mut guard = self.uploads.lock().unwrap_or_else(|p| p.into_inner());
+        let mut alive = Vec::with_capacity(guard.len());
+        for weak in guard.drain(..) {
+            if let Some(res) = weak.upgrade() {
+                res.flush_upload_if_mapped()?;
+                alive.push(weak);
+            }
+        }
+        *guard = alive;
+        Ok(())
+    }
+}
+
+/// `ID3D12Resource` Win64 COM vtable.
+#[repr(C)]
+pub struct ID3D12ResourceVtbl {
+    /// `IUnknown` base.
+    pub unknown: IUnknownVtbl,
+    /// `ID3D12Object::GetPrivateData`.
+    pub get_private_data:
+        unsafe extern "win64" fn(*mut c_void, *const GUID, *mut u32, *mut c_void) -> HRESULT,
+    /// `ID3D12Object::SetPrivateData`.
+    pub set_private_data:
+        unsafe extern "win64" fn(*mut c_void, *const GUID, u32, *const c_void) -> HRESULT,
+    /// `ID3D12Object::SetPrivateDataInterface`.
+    pub set_private_data_interface:
+        unsafe extern "win64" fn(*mut c_void, *const GUID, *const c_void) -> HRESULT,
+    /// `ID3D12Object::SetName`.
+    pub set_name: unsafe extern "win64" fn(*mut c_void, *const u16) -> HRESULT,
+    /// `ID3D12DeviceChild::GetDevice`.
+    pub get_device: unsafe extern "win64" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
+    /// `ID3D12Resource::Map`.
+    pub map:
+        unsafe extern "win64" fn(*mut c_void, u32, *const D3D12_RANGE, *mut *mut c_void) -> HRESULT,
+    /// `ID3D12Resource::Unmap`.
+    pub unmap: unsafe extern "win64" fn(*mut c_void, u32, *const D3D12_RANGE),
+    /// `ID3D12Resource::GetDesc`.
+    pub get_desc: unsafe extern "win64" fn(*mut c_void) -> D3D12_RESOURCE_DESC,
+    /// `ID3D12Resource::GetGPUVirtualAddress`.
+    pub get_gpu_virtual_address: unsafe extern "win64" fn(*mut c_void) -> D3D12_GPU_VIRTUAL_ADDRESS,
+    /// `ID3D12Resource::WriteToSubresource`.
+    pub write_to_subresource: unsafe extern "win64" fn(
+        *mut c_void,
+        u32,
+        *const c_void,
+        *const c_void,
+        u32,
+        u32,
+    ) -> HRESULT,
+    /// `ID3D12Resource::ReadFromSubresource`.
+    pub read_from_subresource:
+        unsafe extern "win64" fn(*mut c_void, *mut c_void, u32, u32, u32, *const c_void) -> HRESULT,
+    /// `ID3D12Resource::GetHeapProperties`.
+    pub get_heap_properties:
+        unsafe extern "win64" fn(*mut c_void, *mut D3D12_HEAP_PROPERTIES, *mut u32) -> HRESULT,
+}
+
+/// Inner state of `ID3D12Resource`.
+pub struct ResourceState {
+    /// Shared resource payload.
+    pub inner: Arc<ResourceInner>,
+}
+
+impl ComImpl for ResourceState {
+    const IIDS: &'static [GUID] = &[
+        IID_ID3D12OBJECT,
+        IID_ID3D12DEVICE_CHILD,
+        IID_ID3D12PAGEABLE,
+        IID_ID3D12RESOURCE,
+    ];
+}
+
+/// `ID3D12Resource` COM object type.
+pub type ID3D12Resource = ComObject<ID3D12ResourceVtbl, ResourceState>;
+
+static RESOURCE_VTBL: ID3D12ResourceVtbl = ID3D12ResourceVtbl {
+    unknown: unknown_vtbl::<ID3D12ResourceVtbl, ResourceState>(),
+    get_private_data: stub_get_private_data,
+    set_private_data: stub_set_private_data,
+    set_private_data_interface: stub_set_private_data_interface,
+    set_name: stub_set_name,
+    get_device: stub_get_device,
+    map: resource_map,
+    unmap: resource_unmap,
+    get_desc: resource_get_desc,
+    get_gpu_virtual_address: resource_get_gpu_virtual_address,
+    write_to_subresource: stub_write_to_subresource,
+    read_from_subresource: stub_read_from_subresource,
+    get_heap_properties: resource_get_heap_properties,
+};
+
+/// Create an `ID3D12Resource` COM object.
+pub fn new_resource(
+    host: Arc<dyn HostGpu>,
+    handle: ResourceHandle,
+    desc: D3D12_RESOURCE_DESC,
+    heap_props: D3D12_HEAP_PROPERTIES,
+    memory_class: MemoryClass,
+    gpu_address: D3D12_GPU_VIRTUAL_ADDRESS,
+    upload_tracker: &UploadTracker,
+) -> ComPtr<ID3D12Resource> {
+    let inner = Arc::new(ResourceInner {
+        host,
+        handle,
+        desc,
+        heap_props,
+        memory_class,
+        gpu_address,
+        shadow: Mutex::new(None),
+    });
+    upload_tracker.register(&inner);
+    ComObject::new(&RESOURCE_VTBL, ResourceState { inner })
+}
+
+unsafe extern "win64" fn resource_map(
+    this: *mut c_void,
+    _subresource: u32,
+    _read_range: *const D3D12_RANGE,
+    pp_data: *mut *mut c_void,
+) -> HRESULT {
+    // SAFETY: Caller passes a valid `ID3D12Resource`.
+    let Some(obj) = (unsafe { ID3D12Resource::from_raw(this) }) else {
+        return E_INVALIDARG;
+    };
+    obj.state.inner.map(pp_data)
+}
+
+unsafe extern "win64" fn resource_unmap(
+    this: *mut c_void,
+    _subresource: u32,
+    _written_range: *const D3D12_RANGE,
+) {
+    // SAFETY: Caller passes a valid `ID3D12Resource`.
+    let Some(obj) = (unsafe { ID3D12Resource::from_raw(this) }) else {
+        return;
+    };
+    obj.state.inner.unmap();
+}
+
+unsafe extern "win64" fn resource_get_desc(this: *mut c_void) -> D3D12_RESOURCE_DESC {
+    // SAFETY: Caller passes a valid `ID3D12Resource`.
+    let Some(obj) = (unsafe { ID3D12Resource::from_raw(this) }) else {
+        return D3D12_RESOURCE_DESC::buffer(0, 0);
+    };
+    obj.state.inner.desc
+}
+
+unsafe extern "win64" fn resource_get_gpu_virtual_address(
+    this: *mut c_void,
+) -> D3D12_GPU_VIRTUAL_ADDRESS {
+    // SAFETY: Caller passes a valid `ID3D12Resource`.
+    let Some(obj) = (unsafe { ID3D12Resource::from_raw(this) }) else {
+        return 0;
+    };
+    obj.state.inner.gpu_address
+}
+
+unsafe extern "win64" fn resource_get_heap_properties(
+    this: *mut c_void,
+    heap_properties: *mut D3D12_HEAP_PROPERTIES,
+    heap_flags: *mut u32,
+) -> HRESULT {
+    // SAFETY: Caller passes a valid `ID3D12Resource`.
+    let Some(obj) = (unsafe { ID3D12Resource::from_raw(this) }) else {
+        return E_INVALIDARG;
+    };
+    if !heap_properties.is_null() {
+        // SAFETY: Checked non-null.
+        unsafe { *heap_properties = obj.state.inner.heap_props };
+    }
+    if !heap_flags.is_null() {
+        // SAFETY: Checked non-null.
+        unsafe { *heap_flags = 0 };
+    }
+    S_OK
+}
+
+unsafe extern "win64" fn stub_get_private_data(
+    _this: *mut c_void,
+    _guid: *const GUID,
+    _data_size: *mut u32,
+    _data: *mut c_void,
+) -> HRESULT {
+    E_NOTIMPL
+}
+
+unsafe extern "win64" fn stub_set_private_data(
+    _this: *mut c_void,
+    _guid: *const GUID,
+    _data_size: u32,
+    _data: *const c_void,
+) -> HRESULT {
+    S_OK
+}
+
+unsafe extern "win64" fn stub_set_private_data_interface(
+    _this: *mut c_void,
+    _guid: *const GUID,
+    _data: *const c_void,
+) -> HRESULT {
+    S_OK
+}
+
+unsafe extern "win64" fn stub_set_name(_this: *mut c_void, _name: *const u16) -> HRESULT {
+    S_OK
+}
+
+unsafe extern "win64" fn stub_get_device(
+    _this: *mut c_void,
+    _riid: *const GUID,
+    ppv: *mut *mut c_void,
+) -> HRESULT {
+    if !ppv.is_null() {
+        // SAFETY: Checked non-null.
+        unsafe { *ppv = std::ptr::null_mut() };
+    }
+    E_NOTIMPL
+}
+
+unsafe extern "win64" fn stub_write_to_subresource(
+    _this: *mut c_void,
+    _dst_subresource: u32,
+    _dst_box: *const c_void,
+    _src_data: *const c_void,
+    _src_row_pitch: u32,
+    _src_depth_pitch: u32,
+) -> HRESULT {
+    E_NOTIMPL
+}
+
+unsafe extern "win64" fn stub_read_from_subresource(
+    _this: *mut c_void,
+    _dst_data: *mut c_void,
+    _dst_row_pitch: u32,
+    _dst_depth_pitch: u32,
+    _src_subresource: u32,
+    _src_box: *const c_void,
+) -> HRESULT {
+    E_NOTIMPL
+}
