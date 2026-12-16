@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security Vulnerability
+    url: https://github.com/jdominick05/nyxia/security/advisories/new
+    about: Report security vulnerabilities privately via GitHub Security Advisories (do not open a public issue).
+  - name: Player FAQ & Documentation
+    url: https://github.com/jdominick05/nyxia/blob/main/docs/faq.md
+    about: Check answers to common questions about game support, .szvd archives, hardware requirements, and legal policy.
