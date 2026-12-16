@@ -1,0 +1,110 @@
+name: CI
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux-check:
+    name: linux-check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: false
+      - name: Check workspace formatting
+        run: cargo fmt --all -- --check
+      - name: Check rustdoc links and warnings
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: cargo doc --workspace --no-deps
+      - name: Check all workspace targets
+        run: cargo check --workspace --all-targets
+
+  windows-check:
+    name: windows-check
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: false
+      - name: Check all workspace targets
+        run: cargo check --workspace --all-targets
+      - name: Run workspace tests (Windows MSVC)
+        run: cargo test --workspace
+
+  linux-lavapipe:
+    name: linux-lavapipe
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: false
+      - name: Install Mesa lavapipe and Vulkan validation layers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            mesa-vulkan-drivers \
+            vulkan-tools \
+            libvulkan1 \
+            vulkan-validationlayers
+      - name: Run workspace release tests
+        run: cargo test --release --workspace
+      - name: Run headless smoke proof on lavapipe with validation
+        run: |
+          icd=""
+          for candidate in \
+            /usr/share/vulkan/icd.d/lvp_icd.x86_64.json \
+            /usr/share/vulkan/icd.d/lvp_icd.json; do
+            if [ -f "$candidate" ]; then
+              icd="$candidate"
+              break
+            fi
+          done
+          if [ -z "$icd" ]; then
+            echo "lavapipe ICD not found in /usr/share/vulkan/icd.d" >&2
+            exit 1
+          fi
+          export VK_DRIVER_FILES="$icd"
+          export VK_ICD_FILENAMES="$icd"
+          vulkaninfo --summary 2>/dev/null | grep -qi 'llvmpipe'
+          test -f /usr/share/vulkan/explicit_layer.d/VkLayer_khronos_validation.json
+          cargo run --release -p nyxia-app -- --smoke --validation
+      - name: Upload visual diff artifacts on failure
+        uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: visual-diffs
+          path: target/visual-diffs/
+          if-no-files-found: ignore
+
+  privacy:
+    name: privacy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Privacy scanner self-test
+        run: python3 -I tools/privacy_scan.py --self-test
+      - name: Scan tracked files
+        run: python3 -I tools/privacy_scan.py .

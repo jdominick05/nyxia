@@ -1,0 +1,33 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/nyxia-vfs",
+    "crates/nyxia-pack",
+    "crates/nyxia-os",
+    "crates/nyxia-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-or-later"
+rust-version = "1.88"
+repository = "https://github.com/jdominick05/nyxia"
+readme = "README.md"
+
+[workspace.dependencies]
+anyhow = "1"
+blake3 = "1"
+clap = { version = "4", features = ["derive"] }
+libc = "0.2"
+thiserror = "2"
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_Memory",
+    "Win32_System_Performance",
+    "Win32_System_SystemInformation",
+] }
+zstd = "0.13"
+gfx10-spv = { git = "https://github.com/jdominick05/gantry", tag = "v0.1.0-alpha.1" }
+gantry-host-api = { git = "https://github.com/jdominick05/gantry", tag = "v0.1.0-alpha.1" }
+gantry-host = { git = "https://github.com/jdominick05/gantry", tag = "v0.1.0-alpha.1" }

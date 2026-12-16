@@ -1,0 +1,18 @@
+[package]
+name = "nyxia-pack"
+description = "CLI tool for packing, patching, verifying, inspecting, and extracting .szvd virtual disks"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+readme.workspace = true
+
+[[bin]]
+name = "nyxia-pack"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+nyxia-vfs = { path = "../nyxia-vfs" }

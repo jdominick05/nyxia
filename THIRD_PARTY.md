@@ -1,0 +1,37 @@
+# Third-Party Components and Provenance
+
+Nyxia is licensed under the **GNU Affero General Public License v3.0 or later** (`AGPL-3.0-or-later`, see [LICENSE](LICENSE)).
+
+## Original Source
+
+All code in `crates/nyxia-vfs`, `crates/nyxia-pack`, `crates/nyxia-os`, and `crates/nyxia-app`, together with `docs/szvd-format.md`, is original clean-room work licensed under `AGPL-3.0-or-later`. No source code, structs, shaders, or test fixtures were copied from external emulators or private runtimes.
+
+## Upstream GPU Runtime Dependency (MIT)
+
+| Crate | Source | Tag | License | Scope |
+|---|---|---|---|---|
+| `gfx10-spv` | `https://github.com/jdominick05/gantry` | `v0.1.0-alpha.1` | MIT | GFX10.3 machine code to SPIR-V 1.6 compiler (`nyxia-app`) |
+| `gantry-host-api` | `https://github.com/jdominick05/gantry` | `v0.1.0-alpha.1` | MIT | Neutral `HostGpu` trait surface (`nyxia-app`) |
+| `gantry-host` | `https://github.com/jdominick05/gantry` | `v0.1.0-alpha.1` | MIT | Vulkan 1.3 `VkHost` implementation (`nyxia-app`) |
+
+## Tooling
+
+### `tools/privacy_scan.py` — MIT
+
+Copied from Gantry (`tools/privacy_scan.py`, MIT License) to enforce clean-room and secret/path hygiene on tracked files.
+
+## Direct Crate Dependencies
+
+| Crate | Manifest | License | Used By |
+|---|---|---|---|
+| `anyhow` | `1` | MIT OR Apache-2.0 | `nyxia-pack`, `nyxia-app` |
+| `blake3` | `1` | CC0-1.0 OR Apache-2.0 OR Apache-2.0 WITH LLVM-exception | `nyxia-vfs`, `nyxia-pack`, `nyxia-app` |
+| `clap` | `4` | MIT OR Apache-2.0 | `nyxia-pack` |
+| `libc` | `0.2` | MIT OR Apache-2.0 | `nyxia-os` (`cfg(unix)`) |
+| `thiserror` | `2` | MIT OR Apache-2.0 | `nyxia-vfs`, `nyxia-os` |
+| `windows-sys` | `0.61` | MIT OR Apache-2.0 | `nyxia-os` (`cfg(windows)`) |
+| `zstd` | `0.13` | MIT | `nyxia-vfs` |
+
+## Data & Test Assets
+
+No title files, firmware, shader dumps, or GPU captures exist in this repository. All test inputs are synthetic byte patterns, and the smoke compute shader in `nyxia-app` is hand-assembled from public AMD RDNA2 ISA documentation.

@@ -1,0 +1,14 @@
+[package]
+name = "nyxia-vfs"
+description = "Clean-room TitleVfs abstraction, .szvd v1 seekable Zstd virtual disk, and overlay VFS"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+readme.workspace = true
+
+[dependencies]
+blake3.workspace = true
+thiserror.workspace = true
+zstd.workspace = true
