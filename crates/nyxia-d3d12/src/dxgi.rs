@@ -1,0 +1,1701 @@
+//! Clean-room Win64 DXGI COM objects (`IDXGIFactory4`, `IDXGIAdapter1`, `IDXGISwapChain3`)
+//! and cross-platform [`FrameSink`] / [`PresentedFrame`] presentation bridge.
+
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+use gantry_host_api::command::{
+    Barrier, BufferTextureCopy, CommandListKind, Extent3, SubmitDesc, TextureSubresource,
+};
+use gantry_host_api::resource::{
+    BufferDesc, BufferUsage, Format, MemoryClass, ResourceState, SubresourceRange, TextureAspect,
+    TextureDesc, TextureUsage,
+};
+use gantry_host_api::{BufferId, CommandListId, FenceId, HostGpu, TextureId};
+
+use crate::com::{
+    ComImpl, ComObject, ComPtr, DXGI_ERROR_DEVICE_REMOVED, E_FAIL, E_INVALIDARG, E_NOTIMPL,
+    E_POINTER, GUID, HRESULT, IID_IDXGI_ADAPTER, IID_IDXGI_ADAPTER1, IID_IDXGI_DEVICE_SUB_OBJECT,
+    IID_IDXGI_FACTORY, IID_IDXGI_FACTORY1, IID_IDXGI_FACTORY2, IID_IDXGI_FACTORY3,
+    IID_IDXGI_FACTORY4, IID_IDXGI_OBJECT, IID_IDXGI_SWAP_CHAIN, IID_IDXGI_SWAP_CHAIN1,
+    IID_IDXGI_SWAP_CHAIN2, IID_IDXGI_SWAP_CHAIN3, IUnknownVtbl, S_OK, unknown_vtbl,
+};
+use crate::resource::{ResourceHandle, UploadTracker, new_resource};
+use crate::types::{
+    D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC,
+    D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, DXGI_FORMAT, DXGI_FORMAT_R8G8B8A8_UNORM,
+    DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC, dxgi_to_format,
+};
+
+/// `DXGI_ERROR_NOT_FOUND` (`0x887A0002`).
+pub const DXGI_ERROR_NOT_FOUND: HRESULT = 0x887A_0002_u32 as i32;
+
+/// `DXGI_USAGE_RENDER_TARGET_OUTPUT`.
+pub const DXGI_USAGE_RENDER_TARGET_OUTPUT: u32 = 1 << 5;
+
+/// `DXGI_SWAP_EFFECT_FLIP_DISCARD`.
+pub const DXGI_SWAP_EFFECT_FLIP_DISCARD: u32 = 4;
+
+/// `DXGI_SCALING_STRETCH`.
+pub const DXGI_SCALING_STRETCH: u32 = 0;
+
+/// `DXGI_ALPHA_MODE_UNSPECIFIED`.
+pub const DXGI_ALPHA_MODE_UNSPECIFIED: u32 = 0;
+
+/// Win32 `LUID` (`#[repr(C)]`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LUID {
+    /// Low 32 bits.
+    pub low_part: u32,
+    /// High 32 bits.
+    pub high_part: i32,
+}
+
+/// `DXGI_RATIONAL` (`#[repr(C)]`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DXGI_RATIONAL {
+    /// Numerator.
+    pub numerator: u32,
+    /// Denominator.
+    pub denominator: u32,
+}
+
+/// `DXGI_MODE_DESC` (`#[repr(C)]`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DXGI_MODE_DESC {
+    /// Width in pixels.
+    pub width: u32,
+    /// Height in pixels.
+    pub height: u32,
+    /// Refresh rate.
+    pub refresh_rate: DXGI_RATIONAL,
+    /// Pixel format.
+    pub format: DXGI_FORMAT,
+    /// Scanline ordering.
+    pub scanline_ordering: u32,
+    /// Scaling mode.
+    pub scaling: u32,
+}
+
+/// `DXGI_SWAP_CHAIN_DESC` (`#[repr(C)]`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DXGI_SWAP_CHAIN_DESC {
+    /// Buffer display mode.
+    pub buffer_desc: DXGI_MODE_DESC,
+    /// Multisample parameters.
+    pub sample_desc: DXGI_SAMPLE_DESC,
+    /// Buffer usage flags.
+    pub buffer_usage: u32,
+    /// Number of back buffers.
+    pub buffer_count: u32,
+    /// Output window handle (ignored in headless/cross-platform sink).
+    pub output_window: *mut c_void,
+    /// Windowed flag (`1` for windowed).
+    pub windowed: i32,
+    /// Swap effect.
+    pub swap_effect: u32,
+    /// Swapchain flags.
+    pub flags: u32,
+}
+
+/// `DXGI_SWAP_CHAIN_DESC1` (`#[repr(C)]`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DXGI_SWAP_CHAIN_DESC1 {
+    /// Back buffer width in pixels.
+    pub width: u32,
+    /// Back buffer height in pixels.
+    pub height: u32,
+    /// Back buffer DXGI format.
+    pub format: DXGI_FORMAT,
+    /// Stereo flag (`0` for mono).
+    pub stereo: i32,
+    /// Multisample parameters.
+    pub sample_desc: DXGI_SAMPLE_DESC,
+    /// Buffer usage flags.
+    pub buffer_usage: u32,
+    /// Number of back buffers.
+    pub buffer_count: u32,
+    /// Scaling mode.
+    pub scaling: u32,
+    /// Swap effect.
+    pub swap_effect: u32,
+    /// Alpha mode.
+    pub alpha_mode: u32,
+    /// Swapchain flags.
+    pub flags: u32,
+}
+
+impl Default for DXGI_SWAP_CHAIN_DESC1 {
+    fn default() -> Self {
+        Self {
+            width: 256,
+            height: 256,
+            format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            stereo: 0,
+            sample_desc: DXGI_SAMPLE_DESC::default(),
+            buffer_usage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+            buffer_count: 2,
+            scaling: DXGI_SCALING_STRETCH,
+            swap_effect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+            alpha_mode: DXGI_ALPHA_MODE_UNSPECIFIED,
+            flags: 0,
+        }
+    }
+}
+
+/// `DXGI_ADAPTER_DESC1` (`#[repr(C)]`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct DXGI_ADAPTER_DESC1 {
+    /// UTF-16 adapter description string.
+    pub description: [u16; 128],
+    /// PCI vendor ID.
+    pub vendor_id: u32,
+    /// PCI device ID.
+    pub device_id: u32,
+    /// Subsystem ID.
+    pub sub_sys_id: u32,
+    /// Revision.
+    pub revision: u32,
+    /// Dedicated video memory in bytes.
+    pub dedicated_video_memory: usize,
+    /// Dedicated system memory in bytes.
+    pub dedicated_system_memory: usize,
+    /// Shared system memory in bytes.
+    pub shared_system_memory: usize,
+    /// Locally unique identifier.
+    pub adapter_luid: LUID,
+    /// Adapter flags.
+    pub flags: u32,
+}
+
+/// A single RGBA8 frame published by [`IDXGISwapChain3`] `Present`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PresentedFrame {
+    /// Frame width in pixels.
+    pub width: u32,
+    /// Frame height in pixels.
+    pub height: u32,
+    /// Tightly-packed `RGBA8` pixel data (`width * height * 4` bytes).
+    pub rgba8: Vec<u8>,
+    /// Zero-based presented frame index.
+    pub frame_index: u64,
+    /// Elapsed milliseconds since swapchain creation.
+    pub elapsed_ms: f64,
+}
+
+struct FrameSinkInner {
+    latest: Option<PresentedFrame>,
+    count: u64,
+}
+
+/// Thread-safe cross-platform frame sink receiving presented swapchain frames.
+pub struct FrameSink {
+    inner: Mutex<FrameSinkInner>,
+    cv: Condvar,
+    stop_requested: std::sync::atomic::AtomicBool,
+}
+
+impl Default for FrameSink {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FrameSink {
+    /// Create an empty [`FrameSink`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            inner: Mutex::new(FrameSinkInner {
+                latest: None,
+                count: 0,
+            }),
+            cv: Condvar::new(),
+            stop_requested: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    /// Signal the swapchain to stop presenting (`Present` returns `DXGI_ERROR_DEVICE_REMOVED`).
+    pub fn request_stop(&self) {
+        self.stop_requested.store(true, Ordering::Release);
+        self.cv.notify_all();
+    }
+
+    /// Returns `true` if [`FrameSink::request_stop`] has been called.
+    #[must_use]
+    pub fn is_stop_requested(&self) -> bool {
+        self.stop_requested.load(Ordering::Acquire)
+    }
+
+    /// Publish a newly presented frame and wake any waiting consumers.
+    pub fn publish(&self, frame: PresentedFrame) {
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        guard.latest = Some(frame);
+        guard.count = guard.count.saturating_add(1);
+        self.cv.notify_all();
+    }
+
+    /// Non-blocking snapshot of the latest presented frame, if any.
+    #[must_use]
+    pub fn latest_frame(&self) -> Option<PresentedFrame> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .latest
+            .clone()
+    }
+
+    /// Total number of frames published to this sink.
+    #[must_use]
+    pub fn frame_count(&self) -> u64 {
+        self.inner.lock().unwrap_or_else(|p| p.into_inner()).count
+    }
+
+    /// Block until at least `min_frame_count` frames have been published, `request_stop` is
+    /// called, or `timeout` expires.
+    #[must_use]
+    pub fn wait_for_frame(
+        &self,
+        min_frame_count: u64,
+        timeout: Duration,
+    ) -> Option<PresentedFrame> {
+        let deadline = Instant::now() + timeout;
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        while guard.count < min_frame_count && !self.stop_requested.load(Ordering::Acquire) {
+            let now = Instant::now();
+            if now >= deadline {
+                return None;
+            }
+            let (next_guard, res) = self
+                .cv
+                .wait_timeout(guard, deadline.saturating_duration_since(now))
+                .unwrap_or_else(|p| p.into_inner());
+            guard = next_guard;
+            if res.timed_out() && guard.count < min_frame_count {
+                return None;
+            }
+        }
+        if guard.count < min_frame_count {
+            None
+        } else {
+            guard.latest.clone()
+        }
+    }
+}
+
+// ============================================================================
+// IDXGIAdapter1
+// ============================================================================
+
+/// `IDXGIAdapter1` Win64 COM vtable.
+#[repr(C)]
+pub struct IDXGIAdapter1Vtbl {
+    /// `IUnknown` base.
+    pub unknown: IUnknownVtbl,
+    /// `IDXGIObject::SetPrivateData`.
+    pub set_private_data:
+        unsafe extern "win64" fn(*mut c_void, *const GUID, u32, *const c_void) -> HRESULT,
+    /// `IDXGIObject::SetPrivateDataInterface`.
+    pub set_private_data_interface:
+        unsafe extern "win64" fn(*mut c_void, *const GUID, *const c_void) -> HRESULT,
+    /// `IDXGIObject::GetPrivateData`.
+    pub get_private_data:
+        unsafe extern "win64" fn(*mut c_void, *const GUID, *mut u32, *mut c_void) -> HRESULT,
+    /// `IDXGIObject::GetParent`.
+    pub get_parent: unsafe extern "win64" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
+    /// `IDXGIAdapter::EnumOutputs`.
+    pub enum_outputs: unsafe extern "win64" fn(*mut c_void, u32, *mut *mut c_void) -> HRESULT,
+    /// `IDXGIAdapter::GetDesc`.
+    pub get_desc: unsafe extern "win64" fn(*mut c_void, *mut c_void) -> HRESULT,
+    /// `IDXGIAdapter::CheckInterfaceSupport`.
+    pub check_interface_support:
+        unsafe extern "win64" fn(*mut c_void, *const GUID, *mut i64) -> HRESULT,
+    /// `IDXGIAdapter1::GetDesc1`.
+    pub get_desc1: unsafe extern "win64" fn(*mut c_void, *mut DXGI_ADAPTER_DESC1) -> HRESULT,
+}
+
+/// Inner state of `IDXGIAdapter1`.
+pub struct AdapterState {
+    /// Adapter description populated from `HostGpu::adapter_info()`.
+    pub desc: DXGI_ADAPTER_DESC1,
+}
+
+impl ComImpl for AdapterState {
+    const IIDS: &'static [GUID] = &[IID_IDXGI_OBJECT, IID_IDXGI_ADAPTER, IID_IDXGI_ADAPTER1];
+}
+
+/// `IDXGIAdapter1` COM object type.
+pub type IDXGIAdapter1 = ComObject<IDXGIAdapter1Vtbl, AdapterState>;
+
+static ADAPTER_VTBL: IDXGIAdapter1Vtbl = IDXGIAdapter1Vtbl {
+    unknown: unknown_vtbl::<IDXGIAdapter1Vtbl, AdapterState>(),
+    set_private_data: dxgi_stub_set_private_data,
+    set_private_data_interface: dxgi_stub_set_private_data_interface,
+    get_private_data: dxgi_stub_get_private_data,
+    get_parent: dxgi_stub_get_parent,
+    enum_outputs: adapter_enum_outputs,
+    get_desc: adapter_get_desc,
+    check_interface_support: adapter_check_interface_support,
+    get_desc1: adapter_get_desc1,
+};
+
+fn new_adapter(host: &dyn HostGpu) -> ComPtr<IDXGIAdapter1> {
+    let info = host.adapter_info();
+    let mut description = [0u16; 128];
+    for (dst, code_unit) in description
+        .iter_mut()
+        .zip(info.name.encode_utf16().take(127))
+    {
+        *dst = code_unit;
+    }
+    let desc = DXGI_ADAPTER_DESC1 {
+        description,
+        vendor_id: info.vendor_id,
+        device_id: info.device_id,
+        sub_sys_id: 0,
+        revision: 0,
+        dedicated_video_memory: 8 * 1024 * 1024 * 1024,
+        dedicated_system_memory: 0,
+        shared_system_memory: 0,
+        adapter_luid: LUID {
+            low_part: 1,
+            high_part: 0,
+        },
+        flags: 0,
+    };
+    ComObject::new(&ADAPTER_VTBL, AdapterState { desc })
+}
+
+unsafe extern "win64" fn adapter_enum_outputs(
+    _this: *mut c_void,
+    _output: u32,
+    pp_output: *mut *mut c_void,
+) -> HRESULT {
+    if !pp_output.is_null() {
+        // SAFETY: Checked non-null.
+        unsafe { *pp_output = std::ptr::null_mut() };
+    }
+    DXGI_ERROR_NOT_FOUND
+}
+
+unsafe extern "win64" fn adapter_get_desc(this: *mut c_void, p_desc: *mut c_void) -> HRESULT {
+    if p_desc.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: Valid `IDXGIAdapter1`.
+    let Some(obj) = (unsafe { IDXGIAdapter1::from_raw(this) }) else {
+        return E_INVALIDARG;
+    };
+    // `DXGI_ADAPTER_DESC` is identical to `DXGI_ADAPTER_DESC1` without the trailing `flags: u32`.
+    let bytes_to_copy = size_of::<DXGI_ADAPTER_DESC1>() - size_of::<u32>();
+    // SAFETY: Caller guarantees `p_desc` points to a valid `DXGI_ADAPTER_DESC`.
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            (&obj.state.desc as *const DXGI_ADAPTER_DESC1).cast::<u8>(),
+            p_desc.cast::<u8>(),
+            bytes_to_copy,
+        );
+    }
+    S_OK
+}
+
+unsafe extern "win64" fn adapter_check_interface_support(
+    _this: *mut c_void,
+    _interface_name: *const GUID,
+    p_umd_version: *mut i64,
+) -> HRESULT {
+    if !p_umd_version.is_null() {
+        // SAFETY: Checked non-null.
+        unsafe { *p_umd_version = 1 };
+    }
+    S_OK
+}
+
+unsafe extern "win64" fn adapter_get_desc1(
+    this: *mut c_void,
+    p_desc: *mut DXGI_ADAPTER_DESC1,
+) -> HRESULT {
+    if p_desc.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: Valid `IDXGIAdapter1`.
+    let Some(obj) = (unsafe { IDXGIAdapter1::from_raw(this) }) else {
+        return E_INVALIDARG;
+    };
+    // SAFETY: Checked non-null.
+    unsafe { *p_desc = obj.state.desc };
+    S_OK
+}
+
+// ============================================================================
+// IDXGIFactory4
+// ============================================================================
+
+/// `IDXGIFactory4` Win64 COM vtable.
+#[repr(C)]
+pub struct IDXGIFactory4Vtbl {
+    /// `IUnknown` base.
+    pub unknown: IUnknownVtbl,
+    /// `IDXGIObject::SetPrivateData`.
+    pub set_private_data:
+        unsafe extern "win64" fn(*mut c_void, *const GUID, u32, *const c_void) -> HRESULT,
+    /// `IDXGIObject::SetPrivateDataInterface`.
+    pub set_private_data_interface:
+        unsafe extern "win64" fn(*mut c_void, *const GUID, *const c_void) -> HRESULT,
+    /// `IDXGIObject::GetPrivateData`.
+    pub get_private_data:
+        unsafe extern "win64" fn(*mut c_void, *const GUID, *mut u32, *mut c_void) -> HRESULT,
+    /// `IDXGIObject::GetParent`.
+    pub get_parent: unsafe extern "win64" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
+    /// `IDXGIFactory::EnumAdapters`.
+    pub enum_adapters: unsafe extern "win64" fn(*mut c_void, u32, *mut *mut c_void) -> HRESULT,
+    /// `IDXGIFactory::MakeWindowAssociation`.
+    pub make_window_association: unsafe extern "win64" fn(*mut c_void, *mut c_void, u32) -> HRESULT,
+    /// `IDXGIFactory::GetWindowAssociation`.
+    pub get_window_association: unsafe extern "win64" fn(*mut c_void, *mut *mut c_void) -> HRESULT,
+    /// `IDXGIFactory::CreateSwapChain`.
+    pub create_swap_chain: unsafe extern "win64" fn(
+        *mut c_void,
+        *mut c_void,
+        *const DXGI_SWAP_CHAIN_DESC,
+        *mut *mut c_void,
+    ) -> HRESULT,
+    /// `IDXGIFactory::CreateSoftwareAdapter`.
+    pub create_software_adapter:
+        unsafe extern "win64" fn(*mut c_void, *mut c_void, *mut *mut c_void) -> HRESULT,
+    /// `IDXGIFactory1::EnumAdapters1`.
+    pub enum_adapters1: unsafe extern "win64" fn(*mut c_void, u32, *mut *mut c_void) -> HRESULT,
+    /// `IDXGIFactory1::IsCurrent`.
+    pub is_current: unsafe extern "win64" fn(*mut c_void) -> i32,
+    /// `IDXGIFactory2::IsWindowedStereoEnabled`.
+    pub is_windowed_stereo_enabled: unsafe extern "win64" fn(*mut c_void) -> i32,
+    /// `IDXGIFactory2::CreateSwapChainForHwnd`.
+    pub create_swap_chain_for_hwnd: unsafe extern "win64" fn(
+        *mut c_void,
+        *mut c_void,
+        *mut c_void,
+        *const DXGI_SWAP_CHAIN_DESC1,
+        *const c_void,
+        *mut c_void,
+        *mut *mut c_void,
+    ) -> HRESULT,
+    /// `IDXGIFactory2::CreateSwapChainForCoreWindow`.
+    pub create_swap_chain_for_core_window: unsafe extern "win64" fn(
+        *mut c_void,
+        *mut c_void,
+        *mut c_void,
+        *const DXGI_SWAP_CHAIN_DESC1,
+        *mut c_void,
+        *mut *mut c_void,
+    ) -> HRESULT,
+    /// `IDXGIFactory2::GetSharedResourceAdapterLuid`.
+    pub get_shared_resource_adapter_luid:
+        unsafe extern "win64" fn(*mut c_void, *mut c_void, *mut LUID) -> HRESULT,
+    /// `IDXGIFactory2::RegisterStereoStatusWindow`.
+    pub register_stereo_status_window:
+        unsafe extern "win64" fn(*mut c_void, *mut c_void, u32, *mut u32) -> HRESULT,
+    /// `IDXGIFactory2::RegisterStereoStatusEvent`.
+    pub register_stereo_status_event:
+        unsafe extern "win64" fn(*mut c_void, *mut c_void, *mut u32) -> HRESULT,
+    /// `IDXGIFactory2::UnregisterStereoStatus`.
+    pub unregister_stereo_status: unsafe extern "win64" fn(*mut c_void, u32),
+    /// `IDXGIFactory2::RegisterOcclusionStatusWindow`.
+    pub register_occlusion_status_window:
+        unsafe extern "win64" fn(*mut c_void, *mut c_void, u32, *mut u32) -> HRESULT,
+    /// `IDXGIFactory2::RegisterOcclusionStatusEvent`.
+    pub register_occlusion_status_event:
+        unsafe extern "win64" fn(*mut c_void, *mut c_void, *mut u32) -> HRESULT,
+    /// `IDXGIFactory2::UnregisterOcclusionStatus`.
+    pub unregister_occlusion_status: unsafe extern "win64" fn(*mut c_void, u32),
+    /// `IDXGIFactory2::CreateSwapChainForComposition`.
+    pub create_swap_chain_for_composition: unsafe extern "win64" fn(
+        *mut c_void,
+        *mut c_void,
+        *const DXGI_SWAP_CHAIN_DESC1,
+        *mut c_void,
+        *mut *mut c_void,
+    ) -> HRESULT,
+    /// `IDXGIFactory3::GetCreationFlags`.
+    pub get_creation_flags: unsafe extern "win64" fn(*mut c_void) -> u32,
+    /// `IDXGIFactory4::EnumAdapterByLuid`.
+    pub enum_adapter_by_luid:
+        unsafe extern "win64" fn(*mut c_void, LUID, *const GUID, *mut *mut c_void) -> HRESULT,
+    /// `IDXGIFactory4::EnumWarpAdapter`.
+    pub enum_warp_adapter:
+        unsafe extern "win64" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
+}
+
+/// Inner state of `IDXGIFactory4`.
+pub struct FactoryState {
+    /// Host GPU handle.
+    pub host: Arc<dyn HostGpu>,
+    /// Shared cross-platform frame sink.
+    pub frame_sink: Arc<FrameSink>,
+    /// Creation flags passed to `CreateDXGIFactory2`.
+    pub creation_flags: u32,
+}
+
+impl ComImpl for FactoryState {
+    const IIDS: &'static [GUID] = &[
+        IID_IDXGI_OBJECT,
+        IID_IDXGI_FACTORY,
+        IID_IDXGI_FACTORY1,
+        IID_IDXGI_FACTORY2,
+        IID_IDXGI_FACTORY3,
+        IID_IDXGI_FACTORY4,
+    ];
+}
+
+/// `IDXGIFactory4` COM object type.
+pub type IDXGIFactory4 = ComObject<IDXGIFactory4Vtbl, FactoryState>;
+
+static FACTORY_VTBL: IDXGIFactory4Vtbl = IDXGIFactory4Vtbl {
+    unknown: unknown_vtbl::<IDXGIFactory4Vtbl, FactoryState>(),
+    set_private_data: dxgi_stub_set_private_data,
+    set_private_data_interface: dxgi_stub_set_private_data_interface,
+    get_private_data: dxgi_stub_get_private_data,
+    get_parent: dxgi_stub_get_parent,
+    enum_adapters: factory_enum_adapters1,
+    make_window_association: factory_make_window_association,
+    get_window_association: factory_get_window_association,
+    create_swap_chain: factory_create_swap_chain,
+    create_software_adapter: factory_create_software_adapter,
+    enum_adapters1: factory_enum_adapters1,
+    is_current: factory_is_current,
+    is_windowed_stereo_enabled: factory_is_windowed_stereo_enabled,
+    create_swap_chain_for_hwnd: factory_create_swap_chain_for_hwnd,
+    create_swap_chain_for_core_window: factory_create_swap_chain_for_core_window,
+    get_shared_resource_adapter_luid: factory_get_shared_resource_adapter_luid,
+    register_stereo_status_window: factory_register_stub,
+    register_stereo_status_event: factory_register_event_stub,
+    unregister_stereo_status: factory_unregister_stub,
+    register_occlusion_status_window: factory_register_stub,
+    register_occlusion_status_event: factory_register_event_stub,
+    unregister_occlusion_status: factory_unregister_stub,
+    create_swap_chain_for_composition: factory_create_swap_chain_for_composition,
+    get_creation_flags: factory_get_creation_flags,
+    enum_adapter_by_luid: factory_enum_adapter_by_luid,
+    enum_warp_adapter: factory_enum_warp_adapter,
+};
+
+/// Create a clean-room `IDXGIFactory4` COM object backed by `host` and `frame_sink`.
+#[must_use]
+pub fn create_dxgi_factory4(
+    host: Arc<dyn HostGpu>,
+    frame_sink: Arc<FrameSink>,
+    creation_flags: u32,
+) -> ComPtr<IDXGIFactory4> {
+    ComObject::new(
+        &FACTORY_VTBL,
+        FactoryState {
+            host,
+            frame_sink,
+            creation_flags,
+        },
+    )
+}
+
+unsafe extern "win64" fn factory_enum_adapters1(
+    this: *mut c_void,
+    adapter_idx: u32,
+    pp_adapter: *mut *mut c_void,
+) -> HRESULT {
+    if pp_adapter.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: Checked non-null.
+    unsafe { *pp_adapter = std::ptr::null_mut() };
+    // SAFETY: Valid `IDXGIFactory4`.
+    let Some(obj) = (unsafe { IDXGIFactory4::from_raw(this) }) else {
+        return E_INVALIDARG;
+    };
+    if adapter_idx != 0 {
+        return DXGI_ERROR_NOT_FOUND;
+    }
+    let adapter = new_adapter(&*obj.state.host);
+    // SAFETY: Checked non-null.
+    unsafe { *pp_adapter = adapter.into_raw() as *mut c_void };
+    S_OK
+}
+
+unsafe extern "win64" fn factory_make_window_association(
+    _this: *mut c_void,
+    _hwnd: *mut c_void,
+    _flags: u32,
+) -> HRESULT {
+    S_OK
+}
+
+unsafe extern "win64" fn factory_get_window_association(
+    _this: *mut c_void,
+    p_hwnd: *mut *mut c_void,
+) -> HRESULT {
+    if !p_hwnd.is_null() {
+        // SAFETY: Checked non-null.
+        unsafe { *p_hwnd = std::ptr::null_mut() };
+    }
+    S_OK
+}
+
+unsafe extern "win64" fn factory_create_swap_chain(
+    this: *mut c_void,
+    p_device: *mut c_void,
+    p_desc: *const DXGI_SWAP_CHAIN_DESC,
+    pp_swap_chain: *mut *mut c_void,
+) -> HRESULT {
+    if p_desc.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: Checked non-null.
+    let d = unsafe { &*p_desc };
+    let desc1 = DXGI_SWAP_CHAIN_DESC1 {
+        width: d.buffer_desc.width,
+        height: d.buffer_desc.height,
+        format: d.buffer_desc.format,
+        stereo: 0,
+        sample_desc: d.sample_desc,
+        buffer_usage: d.buffer_usage,
+        buffer_count: d.buffer_count,
+        scaling: DXGI_SCALING_STRETCH,
+        swap_effect: d.swap_effect,
+        alpha_mode: DXGI_ALPHA_MODE_UNSPECIFIED,
+        flags: d.flags,
+    };
+    unsafe {
+        factory_create_swap_chain_for_hwnd(
+            this,
+            p_device,
+            d.output_window,
+            &desc1,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            pp_swap_chain,
+        )
+    }
+}
+
+unsafe extern "win64" fn factory_create_software_adapter(
+    _this: *mut c_void,
+    _module: *mut c_void,
+    pp_adapter: *mut *mut c_void,
+) -> HRESULT {
+    if !pp_adapter.is_null() {
+        // SAFETY: Checked non-null.
+        unsafe { *pp_adapter = std::ptr::null_mut() };
+    }
+    E_NOTIMPL
+}
+
+unsafe extern "win64" fn factory_is_current(_this: *mut c_void) -> i32 {
+    1
+}
+
+unsafe extern "win64" fn factory_is_windowed_stereo_enabled(_this: *mut c_void) -> i32 {
+    0
+}
+
+unsafe extern "win64" fn factory_create_swap_chain_for_hwnd(
+    this: *mut c_void,
+    p_device: *mut c_void,
+    _hwnd: *mut c_void,
+    p_desc: *const DXGI_SWAP_CHAIN_DESC1,
+    _p_fullscreen_desc: *const c_void,
+    _p_restrict_to_output: *mut c_void,
+    pp_swap_chain: *mut *mut c_void,
+) -> HRESULT {
+    if pp_swap_chain.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: Checked non-null.
+    unsafe { *pp_swap_chain = std::ptr::null_mut() };
+    if p_device.is_null() || p_desc.is_null() {
+        return E_INVALIDARG;
+    }
+    // SAFETY: Valid `IDXGIFactory4`.
+    let Some(factory) = (unsafe { IDXGIFactory4::from_raw(this) }) else {
+        return E_INVALIDARG;
+    };
+    // SAFETY: Checked non-null.
+    let mut desc = unsafe { *p_desc };
+    if desc.width == 0 {
+        desc.width = 256;
+    }
+    if desc.height == 0 {
+        desc.height = 256;
+    }
+    if desc.format == DXGI_FORMAT_UNKNOWN {
+        desc.format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    }
+    if desc.buffer_count == 0 {
+        desc.buffer_count = 2;
+    }
+
+    let Ok(sc) = new_swap_chain(
+        Arc::clone(&factory.state.host),
+        Arc::clone(&factory.state.frame_sink),
+        desc,
+    ) else {
+        return E_FAIL;
+    };
+    // SAFETY: Checked non-null.
+    unsafe { *pp_swap_chain = sc.into_raw() as *mut c_void };
+    S_OK
+}
+
+unsafe extern "win64" fn factory_create_swap_chain_for_core_window(
+    this: *mut c_void,
+    p_device: *mut c_void,
+    p_window: *mut c_void,
+    p_desc: *const DXGI_SWAP_CHAIN_DESC1,
+    p_restrict_to_output: *mut c_void,
+    pp_swap_chain: *mut *mut c_void,
+) -> HRESULT {
+    unsafe {
+        factory_create_swap_chain_for_hwnd(
+            this,
+            p_device,
+            p_window,
+            p_desc,
+            std::ptr::null(),
+            p_restrict_to_output,
+            pp_swap_chain,
+        )
+    }
+}
+
+unsafe extern "win64" fn factory_create_swap_chain_for_composition(
+    this: *mut c_void,
+    p_device: *mut c_void,
+    p_desc: *const DXGI_SWAP_CHAIN_DESC1,
+    p_restrict_to_output: *mut c_void,
+    pp_swap_chain: *mut *mut c_void,
+) -> HRESULT {
+    unsafe {
+        factory_create_swap_chain_for_hwnd(
+            this,
+            p_device,
+            std::ptr::null_mut(),
+            p_desc,
+            std::ptr::null(),
+            p_restrict_to_output,
+            pp_swap_chain,
+        )
+    }
+}
+
+unsafe extern "win64" fn factory_get_shared_resource_adapter_luid(
+    _this: *mut c_void,
+    _h_resource: *mut c_void,
+    p_luid: *mut LUID,
+) -> HRESULT {
+    if p_luid.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: Checked non-null.
+    unsafe {
+        *p_luid = LUID {
+            low_part: 1,
+            high_part: 0,
+        };
+    }
+    S_OK
+}
+
+unsafe extern "win64" fn factory_register_stub(
+    _this: *mut c_void,
+    _hwnd: *mut c_void,
+    _msg: u32,
+    p_cookie: *mut u32,
+) -> HRESULT {
+    if !p_cookie.is_null() {
+        // SAFETY: Checked non-null.
+        unsafe { *p_cookie = 1 };
+    }
+    S_OK
+}
+
+unsafe extern "win64" fn factory_register_event_stub(
+    _this: *mut c_void,
+    _event: *mut c_void,
+    p_cookie: *mut u32,
+) -> HRESULT {
+    if !p_cookie.is_null() {
+        // SAFETY: Checked non-null.
+        unsafe { *p_cookie = 1 };
+    }
+    S_OK
+}
+
+unsafe extern "win64" fn factory_unregister_stub(_this: *mut c_void, _cookie: u32) {}
+
+unsafe extern "win64" fn factory_get_creation_flags(this: *mut c_void) -> u32 {
+    // SAFETY: Valid `IDXGIFactory4`.
+    unsafe { IDXGIFactory4::from_raw(this) }
+        .map(|f| f.state.creation_flags)
+        .unwrap_or(0)
+}
+
+unsafe extern "win64" fn factory_enum_adapter_by_luid(
+    this: *mut c_void,
+    _luid: LUID,
+    riid: *const GUID,
+    pp_adapter: *mut *mut c_void,
+) -> HRESULT {
+    if pp_adapter.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: Checked non-null.
+    unsafe { *pp_adapter = std::ptr::null_mut() };
+    // SAFETY: Valid `IDXGIFactory4`.
+    let Some(obj) = (unsafe { IDXGIFactory4::from_raw(this) }) else {
+        return E_INVALIDARG;
+    };
+    let adapter = new_adapter(&*obj.state.host);
+    if !riid.is_null() {
+        // SAFETY: Valid `IDXGIAdapter1` COM pointer.
+        let hr = unsafe {
+            ((*adapter.vtbl).unknown.query_interface)(adapter.as_void_ptr(), riid, pp_adapter)
+        };
+        drop(adapter);
+        return hr;
+    }
+    // SAFETY: Checked non-null.
+    unsafe { *pp_adapter = adapter.into_raw() as *mut c_void };
+    S_OK
+}
+
+unsafe extern "win64" fn factory_enum_warp_adapter(
+    this: *mut c_void,
+    riid: *const GUID,
+    pp_adapter: *mut *mut c_void,
+) -> HRESULT {
+    unsafe { factory_enum_adapter_by_luid(this, LUID::default(), riid, pp_adapter) }
+}
+
+// ============================================================================
+// IDXGISwapChain3
+// ============================================================================
+
+/// `IDXGISwapChain3` Win64 COM vtable.
+#[repr(C)]
+pub struct IDXGISwapChain3Vtbl {
+    /// `IUnknown` base.
+    pub unknown: IUnknownVtbl,
+    /// `IDXGIObject::SetPrivateData`.
+    pub set_private_data:
+        unsafe extern "win64" fn(*mut c_void, *const GUID, u32, *const c_void) -> HRESULT,
+    /// `IDXGIObject::SetPrivateDataInterface`.
+    pub set_private_data_interface:
+        unsafe extern "win64" fn(*mut c_void, *const GUID, *const c_void) -> HRESULT,
+    /// `IDXGIObject::GetPrivateData`.
+    pub get_private_data:
+        unsafe extern "win64" fn(*mut c_void, *const GUID, *mut u32, *mut c_void) -> HRESULT,
+    /// `IDXGIObject::GetParent`.
+    pub get_parent: unsafe extern "win64" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
+    /// `IDXGIDeviceSubObject::GetDevice`.
+    pub get_device: unsafe extern "win64" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
+    /// `IDXGISwapChain::Present`.
+    pub present: unsafe extern "win64" fn(*mut c_void, u32, u32) -> HRESULT,
+    /// `IDXGISwapChain::GetBuffer`.
+    pub get_buffer:
+        unsafe extern "win64" fn(*mut c_void, u32, *const GUID, *mut *mut c_void) -> HRESULT,
+    /// `IDXGISwapChain::SetFullscreenState`.
+    pub set_fullscreen_state: unsafe extern "win64" fn(*mut c_void, i32, *mut c_void) -> HRESULT,
+    /// `IDXGISwapChain::GetFullscreenState`.
+    pub get_fullscreen_state:
+        unsafe extern "win64" fn(*mut c_void, *mut i32, *mut *mut c_void) -> HRESULT,
+    /// `IDXGISwapChain::GetDesc`.
+    pub get_desc: unsafe extern "win64" fn(*mut c_void, *mut DXGI_SWAP_CHAIN_DESC) -> HRESULT,
+    /// `IDXGISwapChain::ResizeBuffers`.
+    pub resize_buffers:
+        unsafe extern "win64" fn(*mut c_void, u32, u32, u32, DXGI_FORMAT, u32) -> HRESULT,
+    /// `IDXGISwapChain::ResizeTarget`.
+    pub resize_target: unsafe extern "win64" fn(*mut c_void, *const c_void) -> HRESULT,
+    /// `IDXGISwapChain::GetContainingOutput`.
+    pub get_containing_output: unsafe extern "win64" fn(*mut c_void, *mut *mut c_void) -> HRESULT,
+    /// `IDXGISwapChain::GetFrameStatistics`.
+    pub get_frame_statistics: unsafe extern "win64" fn(*mut c_void, *mut c_void) -> HRESULT,
+    /// `IDXGISwapChain::GetLastPresentCount`.
+    pub get_last_present_count: unsafe extern "win64" fn(*mut c_void, *mut u32) -> HRESULT,
+    /// `IDXGISwapChain1::GetDesc1`.
+    pub get_desc1: unsafe extern "win64" fn(*mut c_void, *mut DXGI_SWAP_CHAIN_DESC1) -> HRESULT,
+    /// `IDXGISwapChain1::GetFullscreenDesc`.
+    pub get_fullscreen_desc: unsafe extern "win64" fn(*mut c_void, *mut c_void) -> HRESULT,
+    /// `IDXGISwapChain1::GetHwnd`.
+    pub get_hwnd: unsafe extern "win64" fn(*mut c_void, *mut *mut c_void) -> HRESULT,
+    /// `IDXGISwapChain1::GetCoreWindow`.
+    pub get_core_window:
+        unsafe extern "win64" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
+    /// `IDXGISwapChain1::Present1`.
+    pub present1: unsafe extern "win64" fn(*mut c_void, u32, u32, *const c_void) -> HRESULT,
+    /// `IDXGISwapChain1::IsTemporaryMonoSupported`.
+    pub is_temporary_mono_supported: unsafe extern "win64" fn(*mut c_void) -> i32,
+    /// `IDXGISwapChain1::GetRestrictToOutput`.
+    pub get_restrict_to_output: unsafe extern "win64" fn(*mut c_void, *mut *mut c_void) -> HRESULT,
+    /// `IDXGISwapChain1::SetBackgroundColor`.
+    pub set_background_color: unsafe extern "win64" fn(*mut c_void, *const f32) -> HRESULT,
+    /// `IDXGISwapChain1::GetBackgroundColor`.
+    pub get_background_color: unsafe extern "win64" fn(*mut c_void, *mut f32) -> HRESULT,
+    /// `IDXGISwapChain1::SetRotation`.
+    pub set_rotation: unsafe extern "win64" fn(*mut c_void, u32) -> HRESULT,
+    /// `IDXGISwapChain1::GetRotation`.
+    pub get_rotation: unsafe extern "win64" fn(*mut c_void, *mut u32) -> HRESULT,
+    /// `IDXGISwapChain2::SetSourceSize`.
+    pub set_source_size: unsafe extern "win64" fn(*mut c_void, u32, u32) -> HRESULT,
+    /// `IDXGISwapChain2::GetSourceSize`.
+    pub get_source_size: unsafe extern "win64" fn(*mut c_void, *mut u32, *mut u32) -> HRESULT,
+    /// `IDXGISwapChain2::SetMaximumFrameLatency`.
+    pub set_maximum_frame_latency: unsafe extern "win64" fn(*mut c_void, u32) -> HRESULT,
+    /// `IDXGISwapChain2::GetMaximumFrameLatency`.
+    pub get_maximum_frame_latency: unsafe extern "win64" fn(*mut c_void, *mut u32) -> HRESULT,
+    /// `IDXGISwapChain2::GetFrameLatencyWaitableObject`.
+    pub get_frame_latency_waitable_object: unsafe extern "win64" fn(*mut c_void) -> *mut c_void,
+    /// `IDXGISwapChain2::SetMatrixTransform`.
+    pub set_matrix_transform: unsafe extern "win64" fn(*mut c_void, *const c_void) -> HRESULT,
+    /// `IDXGISwapChain2::GetMatrixTransform`.
+    pub get_matrix_transform: unsafe extern "win64" fn(*mut c_void, *mut c_void) -> HRESULT,
+    /// `IDXGISwapChain3::GetCurrentBackBufferIndex`.
+    pub get_current_back_buffer_index: unsafe extern "win64" fn(*mut c_void) -> u32,
+    /// `IDXGISwapChain3::CheckColorSpaceSupport`.
+    pub check_color_space_support: unsafe extern "win64" fn(*mut c_void, u32, *mut u32) -> HRESULT,
+    /// `IDXGISwapChain3::SetColorSpace1`.
+    pub set_color_space1: unsafe extern "win64" fn(*mut c_void, u32) -> HRESULT,
+    /// `IDXGISwapChain3::ResizeBuffers1`.
+    pub resize_buffers1: unsafe extern "win64" fn(
+        *mut c_void,
+        u32,
+        u32,
+        u32,
+        DXGI_FORMAT,
+        u32,
+        *const u32,
+        *const *mut c_void,
+    ) -> HRESULT,
+}
+
+struct BackBuffer {
+    resource: ComPtr<crate::resource::ID3D12Resource>,
+    texture_id: TextureId,
+}
+
+struct SwapChainBuffers {
+    desc: DXGI_SWAP_CHAIN_DESC1,
+    buffers: Vec<BackBuffer>,
+    staging_buffer: Option<(BufferId, u64)>,
+}
+
+/// Inner state of `IDXGISwapChain3`.
+pub struct SwapChainState {
+    host: Arc<dyn HostGpu>,
+    frame_sink: Arc<FrameSink>,
+    upload_tracker: Arc<UploadTracker>,
+    inner: Mutex<SwapChainBuffers>,
+    current_index: AtomicU32,
+    frame_counter: AtomicU64,
+    readback_cmd: CommandListId,
+    readback_fence: FenceId,
+    fence_value: AtomicU64,
+    created_at: Instant,
+}
+
+impl Drop for SwapChainState {
+    fn drop(&mut self) {
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some((buf_id, _)) = guard.staging_buffer.take() {
+            self.host.destroy_buffer(buf_id);
+        }
+        guard.buffers.clear();
+        self.host.destroy_command_list(self.readback_cmd);
+        self.host.destroy_fence(self.readback_fence);
+    }
+}
+
+impl ComImpl for SwapChainState {
+    const IIDS: &'static [GUID] = &[
+        IID_IDXGI_OBJECT,
+        IID_IDXGI_DEVICE_SUB_OBJECT,
+        IID_IDXGI_SWAP_CHAIN,
+        IID_IDXGI_SWAP_CHAIN1,
+        IID_IDXGI_SWAP_CHAIN2,
+        IID_IDXGI_SWAP_CHAIN3,
+    ];
+}
+
+/// `IDXGISwapChain3` COM object type.
+pub type IDXGISwapChain3 = ComObject<IDXGISwapChain3Vtbl, SwapChainState>;
+
+static SWAP_CHAIN_VTBL: IDXGISwapChain3Vtbl = IDXGISwapChain3Vtbl {
+    unknown: unknown_vtbl::<IDXGISwapChain3Vtbl, SwapChainState>(),
+    set_private_data: dxgi_stub_set_private_data,
+    set_private_data_interface: dxgi_stub_set_private_data_interface,
+    get_private_data: dxgi_stub_get_private_data,
+    get_parent: dxgi_stub_get_parent,
+    get_device: swap_chain_get_device,
+    present: swap_chain_present,
+    get_buffer: swap_chain_get_buffer,
+    set_fullscreen_state: swap_chain_set_fullscreen_state,
+    get_fullscreen_state: swap_chain_get_fullscreen_state,
+    get_desc: swap_chain_get_desc,
+    resize_buffers: swap_chain_resize_buffers,
+    resize_target: swap_chain_ok_ptr_stub,
+    get_containing_output: swap_chain_notimpl_out,
+    get_frame_statistics: swap_chain_notimpl_ptr,
+    get_last_present_count: swap_chain_get_last_present_count,
+    get_desc1: swap_chain_get_desc1,
+    get_fullscreen_desc: swap_chain_notimpl_ptr,
+    get_hwnd: swap_chain_notimpl_out,
+    get_core_window: swap_chain_get_core_window,
+    present1: swap_chain_present1,
+    is_temporary_mono_supported: swap_chain_false_stub,
+    get_restrict_to_output: swap_chain_notimpl_out,
+    set_background_color: swap_chain_ok_ptr_stub_f32,
+    get_background_color: swap_chain_notimpl_f32,
+    set_rotation: swap_chain_ok_u32_stub,
+    get_rotation: swap_chain_get_rotation,
+    set_source_size: swap_chain_ok_u32_u32_stub,
+    get_source_size: swap_chain_get_source_size,
+    set_maximum_frame_latency: swap_chain_ok_u32_stub,
+    get_maximum_frame_latency: swap_chain_get_maximum_frame_latency,
+    get_frame_latency_waitable_object: swap_chain_null_stub,
+    set_matrix_transform: swap_chain_ok_ptr_stub,
+    get_matrix_transform: swap_chain_notimpl_ptr,
+    get_current_back_buffer_index: swap_chain_get_current_back_buffer_index,
+    check_color_space_support: swap_chain_check_color_space_support,
+    set_color_space1: swap_chain_ok_u32_stub,
+    resize_buffers1: swap_chain_resize_buffers1,
+};
+
+fn format_from_dxgi(dxgi: DXGI_FORMAT) -> Format {
+    dxgi_to_format(dxgi).unwrap_or(Format::R8G8B8A8Unorm)
+}
+
+fn allocate_back_buffers(
+    host: &Arc<dyn HostGpu>,
+    upload_tracker: &Arc<UploadTracker>,
+    desc: &DXGI_SWAP_CHAIN_DESC1,
+) -> Result<Vec<BackBuffer>, ()> {
+    let format = format_from_dxgi(desc.format);
+    let count = desc.buffer_count.max(1);
+    let mut buffers = Vec::with_capacity(count as usize);
+    for _ in 0..count {
+        let tex_desc = TextureDesc::texture_2d(
+            desc.width,
+            desc.height,
+            format,
+            TextureUsage {
+                sampled: false,
+                unordered_access: false,
+                render_target: true,
+                depth_stencil: false,
+                copy_source: true,
+                copy_dest: true,
+            },
+        )
+        .in_memory(MemoryClass::Device)
+        .starting_in(ResourceState::Common);
+        let tex_id = host.create_texture(&tex_desc).map_err(|_| ())?;
+        let d3d_desc = D3D12_RESOURCE_DESC::texture_2d(
+            desc.format,
+            u64::from(desc.width),
+            desc.height,
+            D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        );
+        let resource = new_resource(
+            Arc::clone(host),
+            ResourceHandle::Texture { id: tex_id, format },
+            d3d_desc,
+            D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT),
+            MemoryClass::Device,
+            0,
+            upload_tracker,
+        );
+        buffers.push(BackBuffer {
+            resource,
+            texture_id: tex_id,
+        });
+    }
+    Ok(buffers)
+}
+
+fn new_swap_chain(
+    host: Arc<dyn HostGpu>,
+    frame_sink: Arc<FrameSink>,
+    desc: DXGI_SWAP_CHAIN_DESC1,
+) -> Result<ComPtr<IDXGISwapChain3>, ()> {
+    let upload_tracker = Arc::new(UploadTracker::default());
+    let buffers = allocate_back_buffers(&host, &upload_tracker, &desc)?;
+    let readback_cmd = host
+        .create_command_list(CommandListKind::Copy)
+        .map_err(|_| ())?;
+    let readback_fence = host.create_fence(0).map_err(|_| ())?;
+
+    Ok(ComObject::new(
+        &SWAP_CHAIN_VTBL,
+        SwapChainState {
+            host,
+            frame_sink,
+            upload_tracker,
+            inner: Mutex::new(SwapChainBuffers {
+                desc,
+                buffers,
+                staging_buffer: None,
+            }),
+            current_index: AtomicU32::new(0),
+            frame_counter: AtomicU64::new(0),
+            readback_cmd,
+            readback_fence,
+            fence_value: AtomicU64::new(0),
+            created_at: Instant::now(),
+        },
+    ))
+}
+
+#[inline]
+const fn align_up_u32(val: u32, align: u32) -> u32 {
+    (val + (align - 1)) & !(align - 1)
+}
+
+unsafe extern "win64" fn swap_chain_present(
+    this: *mut c_void,
+    _sync_interval: u32,
+    _flags: u32,
+) -> HRESULT {
+    // SAFETY: Valid `IDXGISwapChain3`.
+    let Some(sc) = (unsafe { IDXGISwapChain3::from_raw(this) }) else {
+        return E_INVALIDARG;
+    };
+    if sc.state.frame_sink.is_stop_requested() {
+        return DXGI_ERROR_DEVICE_REMOVED;
+    }
+
+    let mut guard = sc.state.inner.lock().unwrap_or_else(|p| p.into_inner());
+    let count = guard.buffers.len() as u32;
+    if count == 0 {
+        return DXGI_ERROR_DEVICE_REMOVED;
+    }
+    let idx = sc.state.current_index.load(Ordering::Acquire) % count;
+    let tex_id = guard.buffers[idx as usize].texture_id;
+    let width = guard.desc.width.max(1);
+    let height = guard.desc.height.max(1);
+    let dxgi_fmt = guard.desc.format;
+    let bpp: u32 = match format_from_dxgi(dxgi_fmt) {
+        Format::R16G16B16A16Float | Format::R16G16B16A16Unorm => 8,
+        Format::R32G32B32A32Float => 16,
+        _ => 4,
+    };
+
+    let unaligned_row_bytes = width.saturating_mul(bpp);
+    let row_pitch = align_up_u32(unaligned_row_bytes, 256);
+    let slice_pitch = u64::from(row_pitch).saturating_mul(u64::from(height));
+
+    let recreate_staging = match guard.staging_buffer {
+        Some((_, size)) => size < slice_pitch,
+        None => true,
+    };
+    if recreate_staging {
+        if let Some((old_id, _)) = guard.staging_buffer.take() {
+            sc.state.host.destroy_buffer(old_id);
+        }
+        let buf_desc = BufferDesc::new(
+            slice_pitch,
+            BufferUsage {
+                copy_dest: true,
+                ..Default::default()
+            },
+        )
+        .in_memory(MemoryClass::Readback);
+        let Ok(buf_id) = sc.state.host.create_buffer(&buf_desc) else {
+            return E_FAIL;
+        };
+        guard.staging_buffer = Some((buf_id, slice_pitch));
+    }
+    let Some((staging_buf_id, _)) = guard.staging_buffer else {
+        return E_FAIL;
+    };
+
+    let cmd = sc.state.readback_cmd;
+    let fence = sc.state.readback_fence;
+    let next_val = sc.state.fence_value.fetch_add(1, Ordering::AcqRel) + 1;
+
+    let copy = BufferTextureCopy {
+        buffer: staging_buf_id,
+        buffer_offset: 0,
+        row_pitch,
+        slice_pitch: slice_pitch as u32,
+        texture: TextureSubresource::whole(tex_id, TextureAspect::Color),
+        extent: Extent3::new(width, height, 1),
+    };
+
+    let gpu_res = (|| {
+        let range = SubresourceRange::whole(TextureAspect::Color, 1, 1);
+        sc.state.host.begin_command_list(cmd)?;
+        sc.state.host.barriers(
+            cmd,
+            &[Barrier::texture(
+                tex_id,
+                range,
+                ResourceState::Common,
+                ResourceState::CopySource,
+            )],
+        )?;
+        sc.state.host.copy_texture_to_buffer(cmd, &copy)?;
+        sc.state.host.barriers(
+            cmd,
+            &[Barrier::texture(
+                tex_id,
+                range,
+                ResourceState::CopySource,
+                ResourceState::Common,
+            )],
+        )?;
+        sc.state.host.end_command_list(cmd)?;
+        sc.state
+            .host
+            .submit(&SubmitDesc::new(&[cmd]).signalling(fence, next_val))?;
+        sc.state.host.wait_fence(fence, next_val, None)?;
+
+        let mut mapped = sc.state.host.map_buffer(staging_buf_id, 0, slice_pitch)?;
+        let mut raw = vec![0u8; slice_pitch as usize];
+        let read_res = mapped.read(0, &mut raw);
+        sc.state.host.unmap_buffer(mapped);
+        read_res?;
+
+        let row_bytes = unaligned_row_bytes as usize;
+        let pitch_bytes = row_pitch as usize;
+        let is_bgra = matches!(
+            format_from_dxgi(dxgi_fmt),
+            Format::B8G8R8A8Unorm | Format::B8G8R8A8UnormSrgb
+        );
+        let mut rgba8 = Vec::with_capacity(
+            (width as usize)
+                .saturating_mul(height as usize)
+                .saturating_mul(4),
+        );
+        for y in 0..(height as usize) {
+            let start = y * pitch_bytes;
+            let row = &raw[start..start + row_bytes];
+            if is_bgra {
+                for px in row.chunks_exact(4) {
+                    rgba8.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
+                }
+            } else if bpp == 4 {
+                rgba8.extend_from_slice(row);
+            } else {
+                // Fallback for >32bpp formats: copy leading 4 bytes per pixel
+                for px in row.chunks_exact(bpp as usize) {
+                    rgba8.extend_from_slice(&px[..4]);
+                }
+            }
+        }
+        Ok::<Vec<u8>, gantry_host_api::GpuError>(rgba8)
+    })();
+
+    let Ok(rgba8) = gpu_res else {
+        return E_FAIL;
+    };
+
+    let frame_index = sc.state.frame_counter.fetch_add(1, Ordering::AcqRel);
+    let elapsed_ms = sc.state.created_at.elapsed().as_secs_f64() * 1000.0;
+    sc.state.frame_sink.publish(PresentedFrame {
+        width,
+        height,
+        rgba8,
+        frame_index,
+        elapsed_ms,
+    });
+
+    sc.state
+        .current_index
+        .store((idx + 1) % count, Ordering::Release);
+    S_OK
+}
+
+unsafe extern "win64" fn swap_chain_present1(
+    this: *mut c_void,
+    sync_interval: u32,
+    present_flags: u32,
+    _present_params: *const c_void,
+) -> HRESULT {
+    unsafe { swap_chain_present(this, sync_interval, present_flags) }
+}
+
+unsafe extern "win64" fn swap_chain_get_buffer(
+    this: *mut c_void,
+    buffer: u32,
+    riid: *const GUID,
+    pp_surface: *mut *mut c_void,
+) -> HRESULT {
+    if pp_surface.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: Checked non-null.
+    unsafe { *pp_surface = std::ptr::null_mut() };
+    // SAFETY: Valid `IDXGISwapChain3`.
+    let Some(sc) = (unsafe { IDXGISwapChain3::from_raw(this) }) else {
+        return E_INVALIDARG;
+    };
+    let guard = sc.state.inner.lock().unwrap_or_else(|p| p.into_inner());
+    let Some(bb) = guard.buffers.get(buffer as usize) else {
+        return E_INVALIDARG;
+    };
+    if !riid.is_null() {
+        // SAFETY: Valid `ID3D12Resource` COM pointer.
+        return unsafe {
+            ((*bb.resource.vtbl).unknown.query_interface)(
+                bb.resource.as_void_ptr(),
+                riid,
+                pp_surface,
+            )
+        };
+    }
+    // SAFETY: Valid `ID3D12Resource` COM pointer.
+    unsafe {
+        ((*bb.resource.vtbl).unknown.add_ref)(bb.resource.as_void_ptr());
+        *pp_surface = bb.resource.as_void_ptr();
+    }
+    S_OK
+}
+
+unsafe extern "win64" fn swap_chain_get_current_back_buffer_index(this: *mut c_void) -> u32 {
+    // SAFETY: Valid `IDXGISwapChain3`.
+    let Some(sc) = (unsafe { IDXGISwapChain3::from_raw(this) }) else {
+        return 0;
+    };
+    let count = sc
+        .state
+        .inner
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .buffers
+        .len()
+        .max(1) as u32;
+    sc.state.current_index.load(Ordering::Acquire) % count
+}
+
+unsafe extern "win64" fn swap_chain_resize_buffers(
+    this: *mut c_void,
+    buffer_count: u32,
+    width: u32,
+    height: u32,
+    new_format: DXGI_FORMAT,
+    swap_chain_flags: u32,
+) -> HRESULT {
+    // SAFETY: Valid `IDXGISwapChain3`.
+    let Some(sc) = (unsafe { IDXGISwapChain3::from_raw(this) }) else {
+        return E_INVALIDARG;
+    };
+    let mut guard = sc.state.inner.lock().unwrap_or_else(|p| p.into_inner());
+    let mut next_desc = guard.desc;
+    if buffer_count != 0 {
+        next_desc.buffer_count = buffer_count;
+    }
+    if width != 0 {
+        next_desc.width = width;
+    }
+    if height != 0 {
+        next_desc.height = height;
+    }
+    if new_format != DXGI_FORMAT_UNKNOWN {
+        next_desc.format = new_format;
+    }
+    next_desc.flags = swap_chain_flags;
+
+    guard.buffers.clear();
+    let Ok(new_bufs) = allocate_back_buffers(&sc.state.host, &sc.state.upload_tracker, &next_desc)
+    else {
+        return E_FAIL;
+    };
+    guard.desc = next_desc;
+    guard.buffers = new_bufs;
+    sc.state.current_index.store(0, Ordering::Release);
+    S_OK
+}
+
+unsafe extern "win64" fn swap_chain_resize_buffers1(
+    this: *mut c_void,
+    buffer_count: u32,
+    width: u32,
+    height: u32,
+    format: DXGI_FORMAT,
+    swap_chain_flags: u32,
+    _creation_node_mask: *const u32,
+    _present_queue: *const *mut c_void,
+) -> HRESULT {
+    unsafe {
+        swap_chain_resize_buffers(this, buffer_count, width, height, format, swap_chain_flags)
+    }
+}
+
+unsafe extern "win64" fn swap_chain_get_desc1(
+    this: *mut c_void,
+    p_desc: *mut DXGI_SWAP_CHAIN_DESC1,
+) -> HRESULT {
+    if p_desc.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: Valid `IDXGISwapChain3`.
+    let Some(sc) = (unsafe { IDXGISwapChain3::from_raw(this) }) else {
+        return E_INVALIDARG;
+    };
+    let guard = sc.state.inner.lock().unwrap_or_else(|p| p.into_inner());
+    // SAFETY: Checked non-null.
+    unsafe { *p_desc = guard.desc };
+    S_OK
+}
+
+unsafe extern "win64" fn swap_chain_get_desc(
+    this: *mut c_void,
+    p_desc: *mut DXGI_SWAP_CHAIN_DESC,
+) -> HRESULT {
+    if p_desc.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: Valid `IDXGISwapChain3`.
+    let Some(sc) = (unsafe { IDXGISwapChain3::from_raw(this) }) else {
+        return E_INVALIDARG;
+    };
+    let guard = sc.state.inner.lock().unwrap_or_else(|p| p.into_inner());
+    let d1 = guard.desc;
+    // SAFETY: Checked non-null.
+    unsafe {
+        *p_desc = DXGI_SWAP_CHAIN_DESC {
+            buffer_desc: DXGI_MODE_DESC {
+                width: d1.width,
+                height: d1.height,
+                refresh_rate: DXGI_RATIONAL {
+                    numerator: 60,
+                    denominator: 1,
+                },
+                format: d1.format,
+                scanline_ordering: 0,
+                scaling: d1.scaling,
+            },
+            sample_desc: d1.sample_desc,
+            buffer_usage: d1.buffer_usage,
+            buffer_count: d1.buffer_count,
+            output_window: std::ptr::null_mut(),
+            windowed: 1,
+            swap_effect: d1.swap_effect,
+            flags: d1.flags,
+        };
+    }
+    S_OK
+}
+
+unsafe extern "win64" fn swap_chain_get_device(
+    _this: *mut c_void,
+    _riid: *const GUID,
+    pp_device: *mut *mut c_void,
+) -> HRESULT {
+    if !pp_device.is_null() {
+        // SAFETY: Checked non-null.
+        unsafe { *pp_device = std::ptr::null_mut() };
+    }
+    E_NOTIMPL
+}
+
+unsafe extern "win64" fn swap_chain_set_fullscreen_state(
+    _this: *mut c_void,
+    _fullscreen: i32,
+    _target: *mut c_void,
+) -> HRESULT {
+    S_OK
+}
+
+unsafe extern "win64" fn swap_chain_get_fullscreen_state(
+    _this: *mut c_void,
+    p_fullscreen: *mut i32,
+    pp_target: *mut *mut c_void,
+) -> HRESULT {
+    if !p_fullscreen.is_null() {
+        // SAFETY: Checked non-null.
+        unsafe { *p_fullscreen = 0 };
+    }
+    if !pp_target.is_null() {
+        // SAFETY: Checked non-null.
+        unsafe { *pp_target = std::ptr::null_mut() };
+    }
+    S_OK
+}
+
+unsafe extern "win64" fn swap_chain_get_last_present_count(
+    this: *mut c_void,
+    p_count: *mut u32,
+) -> HRESULT {
+    if p_count.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: Valid `IDXGISwapChain3`.
+    let Some(sc) = (unsafe { IDXGISwapChain3::from_raw(this) }) else {
+        return E_INVALIDARG;
+    };
+    let count = sc.state.frame_counter.load(Ordering::Acquire) as u32;
+    // SAFETY: Checked non-null.
+    unsafe { *p_count = count };
+    S_OK
+}
+
+unsafe extern "win64" fn swap_chain_get_core_window(
+    _this: *mut c_void,
+    _riid: *const GUID,
+    pp_unk: *mut *mut c_void,
+) -> HRESULT {
+    if !pp_unk.is_null() {
+        // SAFETY: Checked non-null.
+        unsafe { *pp_unk = std::ptr::null_mut() };
+    }
+    E_NOTIMPL
+}
+
+unsafe extern "win64" fn swap_chain_get_rotation(
+    _this: *mut c_void,
+    p_rotation: *mut u32,
+) -> HRESULT {
+    if !p_rotation.is_null() {
+        // SAFETY: Checked non-null.
+        unsafe { *p_rotation = 1 };
+    }
+    S_OK
+}
+
+unsafe extern "win64" fn swap_chain_get_source_size(
+    this: *mut c_void,
+    p_width: *mut u32,
+    p_height: *mut u32,
+) -> HRESULT {
+    let Some(sc) = (unsafe { IDXGISwapChain3::from_raw(this) }) else {
+        return E_INVALIDARG;
+    };
+    let guard = sc.state.inner.lock().unwrap_or_else(|p| p.into_inner());
+    if !p_width.is_null() {
+        // SAFETY: Checked non-null.
+        unsafe { *p_width = guard.desc.width };
+    }
+    if !p_height.is_null() {
+        // SAFETY: Checked non-null.
+        unsafe { *p_height = guard.desc.height };
+    }
+    S_OK
+}
+
+unsafe extern "win64" fn swap_chain_get_maximum_frame_latency(
+    _this: *mut c_void,
+    p_max: *mut u32,
+) -> HRESULT {
+    if !p_max.is_null() {
+        // SAFETY: Checked non-null.
+        unsafe { *p_max = 1 };
+    }
+    S_OK
+}
+
+unsafe extern "win64" fn swap_chain_check_color_space_support(
+    _this: *mut c_void,
+    _color_space: u32,
+    p_support: *mut u32,
+) -> HRESULT {
+    if !p_support.is_null() {
+        // SAFETY: Checked non-null.
+        unsafe { *p_support = 1 };
+    }
+    S_OK
+}
+
+unsafe extern "win64" fn dxgi_stub_set_private_data(
+    _this: *mut c_void,
+    _guid: *const GUID,
+    _size: u32,
+    _data: *const c_void,
+) -> HRESULT {
+    S_OK
+}
+
+unsafe extern "win64" fn dxgi_stub_set_private_data_interface(
+    _this: *mut c_void,
+    _guid: *const GUID,
+    _data: *const c_void,
+) -> HRESULT {
+    S_OK
+}
+
+unsafe extern "win64" fn dxgi_stub_get_private_data(
+    _this: *mut c_void,
+    _guid: *const GUID,
+    _size: *mut u32,
+    _data: *mut c_void,
+) -> HRESULT {
+    E_NOTIMPL
+}
+
+unsafe extern "win64" fn dxgi_stub_get_parent(
+    _this: *mut c_void,
+    _riid: *const GUID,
+    pp_parent: *mut *mut c_void,
+) -> HRESULT {
+    if !pp_parent.is_null() {
+        // SAFETY: Checked non-null.
+        unsafe { *pp_parent = std::ptr::null_mut() };
+    }
+    E_NOTIMPL
+}
+
+unsafe extern "win64" fn swap_chain_ok_ptr_stub(
+    _this: *mut c_void,
+    _ptr: *const c_void,
+) -> HRESULT {
+    S_OK
+}
+
+unsafe extern "win64" fn swap_chain_ok_ptr_stub_f32(
+    _this: *mut c_void,
+    _ptr: *const f32,
+) -> HRESULT {
+    S_OK
+}
+
+unsafe extern "win64" fn swap_chain_ok_u32_stub(_this: *mut c_void, _val: u32) -> HRESULT {
+    S_OK
+}
+
+unsafe extern "win64" fn swap_chain_ok_u32_u32_stub(
+    _this: *mut c_void,
+    _a: u32,
+    _b: u32,
+) -> HRESULT {
+    S_OK
+}
+
+unsafe extern "win64" fn swap_chain_notimpl_ptr(_this: *mut c_void, _ptr: *mut c_void) -> HRESULT {
+    E_NOTIMPL
+}
+
+unsafe extern "win64" fn swap_chain_notimpl_f32(_this: *mut c_void, _ptr: *mut f32) -> HRESULT {
+    E_NOTIMPL
+}
+
+unsafe extern "win64" fn swap_chain_notimpl_out(
+    _this: *mut c_void,
+    pp: *mut *mut c_void,
+) -> HRESULT {
+    if !pp.is_null() {
+        // SAFETY: Checked non-null.
+        unsafe { *pp = std::ptr::null_mut() };
+    }
+    E_NOTIMPL
+}
+
+unsafe extern "win64" fn swap_chain_false_stub(_this: *mut c_void) -> i32 {
+    0
+}
+
+unsafe extern "win64" fn swap_chain_null_stub(_this: *mut c_void) -> *mut c_void {
+    std::ptr::null_mut()
+}

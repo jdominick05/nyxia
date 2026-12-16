@@ -2064,6 +2064,8 @@ dependencies = [
  "gantry-host-api",
  "gfx10-spv",
  "image",
+ "nyxia-d3d12",
+ "nyxia-hle",
  "nyxia-os",
  "nyxia-vfs",
  "rfd",

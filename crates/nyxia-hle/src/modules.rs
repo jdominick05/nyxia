@@ -74,6 +74,13 @@ impl ModuleManager {
         }
     }
 
+    /// Register an additional host HLE export into both base and combined export tables.
+    pub fn register_export(&self, module: &str, symbol: &str, addr: usize) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.base_exports.register_fn(module, symbol, addr);
+        guard.combined_exports.register_fn(module, symbol, addr);
+    }
+
     /// Add a normalized VFS directory to the DLL search order.
     pub fn add_search_dir(&self, dir: &str) -> HleResult<()> {
         let norm = normalize_path(dir)?;

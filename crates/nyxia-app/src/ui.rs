@@ -6,12 +6,14 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 
 use egui::{
-    Align2, CornerRadius, Margin, ProgressBar, RichText, ScrollArea, Stroke, TextEdit,
-    TextureHandle, TextureOptions, Ui, Vec2, Window,
+    Align2, Color32, ColorImage, CornerRadius, Image, Margin, ProgressBar, RichText, ScrollArea,
+    Stroke, TextEdit, TextureHandle, TextureOptions, Ui, Vec2, Window,
 };
+use nyxia_os::GamepadState;
 use nyxia_vfs::{SzvdOptions, TitleVfs, VfsDirEntry, VfsNodeKind};
 
 use crate::artwork::{self, DecodedArt};
@@ -24,6 +26,7 @@ use crate::library::{
     self, EntryKind, LibraryEntry, LibraryKindFilter, VerifyStatus, format_iec_bytes,
     synthetic_showcase_entries,
 };
+use crate::runtime::{LaunchSession, RuntimeState};
 use crate::smoke::{SmokeReport, VulkanDeviceSummary};
 use crate::theme::{self, AnimatedButton, ButtonVariant, ThemeId, ThemePalette};
 
@@ -72,7 +75,12 @@ pub struct NyxiaApp {
     pub inspect_vfs_path: String,
     pub inspect_vfs_entries: Vec<VfsDirEntry>,
     pub inspect_vfs_err: Option<String>,
-    pub launch_modal_entry: Option<LibraryEntry>,
+    pub launch_session: Option<LaunchSession>,
+    pub viewport_texture: Option<TextureHandle>,
+    pub last_frame_index: Option<u64>,
+    pub viewport_fps_ema: f32,
+    pub last_frame_instant: Option<Instant>,
+    pub show_runtime_logs: bool,
 
     // Cover artwork state
     pub art_cache_dir: PathBuf,
@@ -152,7 +160,12 @@ impl NyxiaApp {
             inspect_vfs_path: String::new(),
             inspect_vfs_entries: Vec::new(),
             inspect_vfs_err: None,
-            launch_modal_entry: None,
+            launch_session: None,
+            viewport_texture: None,
+            last_frame_index: None,
+            viewport_fps_ema: 0.0,
+            last_frame_instant: None,
+            show_runtime_logs: false,
             art_cache_dir: artwork::resolve_art_cache_dir(),
             art_textures: HashMap::new(),
             art_feedback: None,
@@ -252,7 +265,12 @@ impl NyxiaApp {
             inspect_vfs_path: String::new(),
             inspect_vfs_entries: Vec::new(),
             inspect_vfs_err: None,
-            launch_modal_entry: None,
+            launch_session: None,
+            viewport_texture: None,
+            last_frame_index: None,
+            viewport_fps_ema: 0.0,
+            last_frame_instant: None,
+            show_runtime_logs: false,
             art_cache_dir: PathBuf::from("./art-cache"),
             art_textures: HashMap::new(),
             art_feedback: None,
@@ -829,39 +847,47 @@ impl NyxiaApp {
                 {
                     self.rescan_library();
                 }
-                let missing_art_count = self
+                if ui.add(accent_button("Run D3D12 Demo", palette)).clicked() && !self.deterministic
+                {
+                    self.start_homebrew_demo();
+                }
+            });
+        });
+
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            if ui
+                .add(theme::animated_button("Add Folder...", palette))
+                .clicked()
+            {
+                self.pick_and_add_library_folder();
+            }
+            if ui
+                .add(theme::animated_button("Add .szvd File...", palette))
+                .clicked()
+            {
+                self.pick_and_add_szvd_file();
+            }
+            let missing_art_count = self
+                .library_entries
+                .iter()
+                .filter(|e| !self.art_textures.contains_key(&e.path))
+                .count();
+            if ui
+                .add_enabled(
+                    !self.jobs.is_art_fetching() && missing_art_count > 0,
+                    theme::animated_button("Fetch Missing Art", palette),
+                )
+                .clicked()
+            {
+                let targets: Vec<LibraryEntry> = self
                     .library_entries
                     .iter()
                     .filter(|e| !self.art_textures.contains_key(&e.path))
-                    .count();
-                if ui
-                    .add_enabled(
-                        !self.jobs.is_art_fetching() && missing_art_count > 0,
-                        theme::animated_button("Fetch Missing Art", palette),
-                    )
-                    .clicked()
-                {
-                    let targets: Vec<LibraryEntry> = self
-                        .library_entries
-                        .iter()
-                        .filter(|e| !self.art_textures.contains_key(&e.path))
-                        .cloned()
-                        .collect();
-                    self.trigger_fetch_art_for(targets);
-                }
-                if ui
-                    .add(theme::animated_button("Add .szvd File...", palette))
-                    .clicked()
-                {
-                    self.pick_and_add_szvd_file();
-                }
-                if ui
-                    .add(theme::animated_button("Add Folder...", palette))
-                    .clicked()
-                {
-                    self.pick_and_add_library_folder();
-                }
-            });
+                    .cloned()
+                    .collect();
+                self.trigger_fetch_art_for(targets);
+            }
         });
 
         ui.add_space(10.0);
@@ -1652,8 +1678,11 @@ impl NyxiaApp {
         {
             self.open_inspect_modal(entry);
         }
-        if let Some(idx) = launch_request {
-            self.launch_modal_entry = self.library_entries.get(idx).cloned();
+        if let Some(idx) = launch_request
+            && let Some(entry) = self.library_entries.get(idx).cloned()
+            && !self.deterministic
+        {
+            self.start_title_launch(entry);
         }
         if let Some(idx) = set_art_request
             && let Some(entry) = self.library_entries.get(idx).cloned()
@@ -2745,59 +2774,318 @@ impl NyxiaApp {
             self.inspect_vfs = None;
         }
 
-        let mut close_launch = false;
-        let mut run_smoke_now = false;
-        if let Some(entry) = &self.launch_modal_entry {
-            Window::new(format!("Early Development Notice — {}", entry.display_name))
-                .collapsible(false)
-                .resizable(false)
-                .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-                .fixed_size(Vec2::new(500.0, 0.0))
-                .show(ctx, |ui| {
-                    ui.label(
-                        RichText::new(
-                            "Nyxia is in Pre-Alpha bringup and cannot boot retail Xbox Series X|S titles yet.",
-                        )
-                        .size(13.5)
-                        .strong()
-                        .color(palette.badge_warn_fg),
+        self.show_launch_viewport(ctx, palette);
+    }
+
+    fn start_homebrew_demo(&mut self) {
+        if let Some(mut prev) = self.launch_session.take() {
+            prev.stop();
+        }
+        self.viewport_texture = None;
+        self.last_frame_index = None;
+        self.viewport_fps_ema = 0.0;
+        self.last_frame_instant = None;
+        self.launch_session = Some(LaunchSession::start_homebrew_demo(
+            Some(self.config.selected_device),
+            true,
+        ));
+    }
+
+    fn start_title_launch(&mut self, entry: LibraryEntry) {
+        if let Some(mut prev) = self.launch_session.take() {
+            prev.stop();
+        }
+        self.viewport_texture = None;
+        self.last_frame_index = None;
+        self.viewport_fps_ema = 0.0;
+        self.last_frame_instant = None;
+        self.launch_session = Some(LaunchSession::start_title(
+            entry.display_name,
+            entry.path,
+            Some(self.config.selected_device),
+            true,
+        ));
+    }
+
+    fn show_launch_viewport(&mut self, ctx: &egui::Context, palette: &ThemePalette) {
+        let Some(session) = self.launch_session.as_mut() else {
+            return;
+        };
+
+        ctx.request_repaint_after(Duration::from_millis(16));
+
+        // Keyboard -> VirtualInput gamepad forwarding & Esc to stop
+        let mut stop_clicked = false;
+        let mut buttons: u32 = 0;
+        ctx.input(|i| {
+            if i.key_pressed(egui::Key::Escape) {
+                stop_clicked = true;
+            }
+            if i.key_down(egui::Key::ArrowUp) || i.key_down(egui::Key::W) {
+                buttons |= 0x0001;
+            }
+            if i.key_down(egui::Key::ArrowDown) || i.key_down(egui::Key::S) {
+                buttons |= 0x0002;
+            }
+            if i.key_down(egui::Key::ArrowLeft) || i.key_down(egui::Key::A) {
+                buttons |= 0x0004;
+            }
+            if i.key_down(egui::Key::ArrowRight) || i.key_down(egui::Key::D) {
+                buttons |= 0x0008;
+            }
+            if i.key_down(egui::Key::Space) {
+                buttons |= 0x1000; // A
+            }
+            if i.key_down(egui::Key::Enter) {
+                buttons |= 0x0010; // Start
+            }
+        });
+        session.set_gamepad_state(GamepadState {
+            connected: true,
+            buttons,
+            ..Default::default()
+        });
+
+        // Upload newest PresentedFrame into egui TextureHandle
+        let latest = session.frame_sink.latest_frame();
+        if let Some(frame) = &latest
+            && self.last_frame_index != Some(frame.frame_index)
+        {
+            let now = Instant::now();
+            if let Some(prev) = self.last_frame_instant {
+                let dt = now.duration_since(prev).as_secs_f32();
+                if dt > 0.0001 {
+                    let inst_fps = 1.0 / dt;
+                    self.viewport_fps_ema = if self.viewport_fps_ema == 0.0 {
+                        inst_fps
+                    } else {
+                        self.viewport_fps_ema * 0.85 + inst_fps * 0.15
+                    };
+                }
+            }
+            self.last_frame_instant = Some(now);
+            self.last_frame_index = Some(frame.frame_index);
+
+            let img = ColorImage::from_rgba_unmultiplied(
+                [frame.width as usize, frame.height as usize],
+                &frame.rgba8,
+            );
+            match &mut self.viewport_texture {
+                Some(tex) => tex.set(img, TextureOptions::NEAREST),
+                None => {
+                    self.viewport_texture =
+                        Some(ctx.load_texture("nyxia-live-viewport", img, TextureOptions::NEAREST));
+                }
+            }
+        }
+
+        let runtime_state = session
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let frame_count = session.frame_sink.frame_count();
+        let val_errs = session.validation_errors.load(Ordering::Acquire);
+        let logs_snapshot = session
+            .logs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let title_name = session.title_name.clone();
+
+        Window::new(format!("Emulation Viewport — {title_name}"))
+            .collapsible(false)
+            .resizable(true)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .default_size(Vec2::new(620.0, 520.0))
+            .show(ctx, |ui| {
+                // Status pills bar
+                ui.horizontal_wrapped(|ui| {
+                    let adapter_label = match &runtime_state {
+                        RuntimeState::Running { adapter_name } => adapter_name.as_str(),
+                        RuntimeState::Starting => "Starting...",
+                        RuntimeState::Diagnostics(_) => "PE32+ Diagnostics",
+                        RuntimeState::Failed(_) => "Failed",
+                        RuntimeState::Stopped => "Stopped",
+                    };
+                    status_pill(ui, palette, adapter_label, false);
+
+                    if let Some(f) = &latest {
+                        status_pill(ui, palette, &format!("{}x{}", f.width, f.height), false);
+                    }
+                    status_pill(ui, palette, &format!("Frames: {frame_count}"), false);
+                    status_pill(
+                        ui,
+                        palette,
+                        &format!("FPS: {:.1}", self.viewport_fps_ema),
+                        false,
                     );
-                    ui.add_space(6.0);
-                    ui.label(
-                        RichText::new(
-                            "Console kernel HLE (nyxia-hle) and the D3D12 graphics bridge (nyxia-d3d12) are planned for Milestones 3–4. Today you can verify .szvd integrity, browse virtual files, and run the live Gantry Vulkan 1.3 compute shader smoke test.",
-                        )
-                        .size(12.0)
-                        .color(palette.text_secondary),
+                    status_pill(
+                        ui,
+                        palette,
+                        &format!("{val_errs} validation errors"),
+                        val_errs > 0,
                     );
-                    ui.add_space(12.0);
-                    ui.horizontal(|ui| {
-                        if ui
-                            .add_enabled(
-                                !self.smoke_running,
-                                accent_button("Run Gantry Vulkan Smoke Test", palette),
-                            )
-                            .clicked()
-                        {
-                            run_smoke_now = true;
-                            close_launch = true;
-                        }
-                        if ui.add(theme::animated_button("Close", palette)).clicked() {
-                            close_launch = true;
-                        }
-                    });
                 });
-        }
-        if run_smoke_now && !self.smoke_running {
-            self.active_tab = Tab::Settings;
-            self.smoke_running = true;
-            self.jobs
-                .start_smoke_async(Some(self.config.selected_device), true);
-        }
-        if close_launch {
-            self.launch_modal_entry = None;
+
+                ui.add_space(8.0);
+
+                // Main viewport or diagnostics area
+                match &runtime_state {
+                    RuntimeState::Diagnostics(diag) => {
+                        theme::card_frame(palette).show(ui, |ui| {
+                            ui.label(
+                                RichText::new("Unsupported / Unresolved Guest Imports")
+                                    .size(14.0)
+                                    .strong()
+                                    .color(palette.badge_warn_fg),
+                            );
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new(format!(
+                                    "Executable: {} | Entry RVA: 0x{:08X} | ImageBase: 0x{:016X}",
+                                    diag.executable_path, diag.entry_point_rva, diag.image_base
+                                ))
+                                .size(11.5)
+                                .color(palette.text_secondary),
+                            );
+                            ui.label(
+                                RichText::new(format!(
+                                    "Sections: {} | Imported DLLs: {} | Unresolved APIs: {}",
+                                    diag.sections.len(),
+                                    diag.imported_dlls.len(),
+                                    diag.unresolved.len()
+                                ))
+                                .size(11.5)
+                                .color(palette.text_secondary),
+                            );
+                            ui.add_space(6.0);
+                            ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
+                                for (dll, sym) in &diag.unresolved {
+                                    ui.label(
+                                        RichText::new(format!("• {dll} ! {sym}"))
+                                            .size(11.5)
+                                            .color(palette.text_primary),
+                                    );
+                                }
+                            });
+                        });
+                    }
+                    RuntimeState::Failed(err) => {
+                        theme::card_frame(palette).show(ui, |ui| {
+                            ui.label(
+                                RichText::new("Guest Runtime Error")
+                                    .size(14.0)
+                                    .strong()
+                                    .color(palette.badge_warn_fg),
+                            );
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new(err)
+                                    .size(12.0)
+                                    .color(palette.text_secondary),
+                            );
+                        });
+                    }
+                    _ => {
+                        egui::Frame::NONE
+                            .fill(Color32::from_rgb(8, 11, 15))
+                            .stroke(Stroke::new(1.0, palette.border))
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(Margin::same(10))
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.vertical_centered(|ui| {
+                                    if let Some(tex) = &self.viewport_texture {
+                                        let size = tex.resolution_vec2();
+                                        let max_dim = 320.0f32;
+                                        let scale = (max_dim / size.x.max(size.y).max(1.0))
+                                            .clamp(1.0, 2.0);
+                                        ui.add(Image::new((tex.id(), size * scale)));
+                                    } else {
+                                        ui.add_space(96.0);
+                                        ui.label(
+                                            RichText::new("Booting PE32+ guest & Gantry VkHost...")
+                                                .size(13.0)
+                                                .color(palette.text_secondary),
+                                        );
+                                        ui.add_space(96.0);
+                                    }
+                                });
+                            });
+                    }
+                }
+
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(
+                        "Controls: Arrow Keys / WASD = D-Pad · Space = A · Enter = Start · Esc = Stop",
+                    )
+                    .size(11.0)
+                    .color(palette.text_muted),
+                );
+                ui.add_space(6.0);
+
+                ui.horizontal(|ui| {
+                    if ui.add(danger_button("Stop", palette)).clicked() {
+                        stop_clicked = true;
+                    }
+                    let log_label = if self.show_runtime_logs {
+                        "Hide HLE Logs"
+                    } else {
+                        "Show HLE Logs"
+                    };
+                    if ui.add(theme::animated_button(log_label, palette)).clicked() {
+                        self.show_runtime_logs = !self.show_runtime_logs;
+                    }
+                });
+
+                if self.show_runtime_logs {
+                    ui.add_space(6.0);
+                    theme::card_frame(palette).show(ui, |ui| {
+                        ScrollArea::vertical().max_height(120.0).show(ui, |ui| {
+                            for line in &logs_snapshot {
+                                ui.label(
+                                    RichText::new(line)
+                                        .size(11.0)
+                                        .color(palette.text_secondary),
+                                );
+                            }
+                        });
+                    });
+                }
+            });
+
+        if stop_clicked {
+            if let Some(mut s) = self.launch_session.take() {
+                s.stop();
+            }
+            self.viewport_texture = None;
+            self.last_frame_index = None;
+            self.viewport_fps_ema = 0.0;
+            self.last_frame_instant = None;
         }
     }
+}
+
+fn status_pill(ui: &mut egui::Ui, palette: &ThemePalette, text: &str, warn: bool) {
+    let (bg, border, fg) = if warn {
+        (
+            palette.badge_warn_bg,
+            palette.badge_warn_border,
+            palette.badge_warn_fg,
+        )
+    } else {
+        (palette.badge_ok_bg, palette.accent, palette.badge_ok_fg)
+    };
+    egui::Frame::NONE
+        .fill(bg)
+        .stroke(Stroke::new(1.0, border))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(Margin::symmetric(8, 3))
+        .show(ui, |ui| {
+            ui.label(RichText::new(text).size(11.0).color(fg));
+        });
 }
 
 impl eframe::App for NyxiaApp {
