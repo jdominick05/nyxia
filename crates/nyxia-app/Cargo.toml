@@ -16,8 +16,12 @@ path = "src/main.rs"
 anyhow.workspace = true
 blake3.workspace = true
 clap.workspace = true
+eframe.workspace = true
+egui.workspace = true
 gantry-host.workspace = true
 gantry-host-api.workspace = true
 gfx10-spv.workspace = true
 nyxia-os = { path = "../nyxia-os" }
 nyxia-vfs = { path = "../nyxia-vfs" }
+serde.workspace = true
+serde_json.workspace = true

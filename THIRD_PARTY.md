@@ -16,9 +16,9 @@ All code in `crates/nyxia-vfs`, `crates/nyxia-pack`, `crates/nyxia-os`, and `cra
 
 ## Tooling
 
-### `tools/privacy_scan.py` — MIT
+### `tools/privacy_scan.py` & `tools/visual_check.py` — MIT
 
-Copied from Gantry (`tools/privacy_scan.py`, MIT License) to enforce clean-room and secret/path hygiene on tracked files.
+Adapted from Gantry (`tools/privacy_scan.py` and `tools/visual_check.py`, MIT License) to enforce clean-room/secret/path hygiene and deterministic RGBA PNG visual regression checks.
 
 ## Direct Crate Dependencies
 
@@ -26,8 +26,12 @@ Copied from Gantry (`tools/privacy_scan.py`, MIT License) to enforce clean-room 
 |---|---|---|---|
 | `anyhow` | `1` | MIT OR Apache-2.0 | `nyxia-pack`, `nyxia-app` |
 | `blake3` | `1` | CC0-1.0 OR Apache-2.0 OR Apache-2.0 WITH LLVM-exception | `nyxia-vfs`, `nyxia-pack`, `nyxia-app` |
-| `clap` | `4` | MIT OR Apache-2.0 | `nyxia-pack` |
+| `clap` | `4` | MIT OR Apache-2.0 | `nyxia-pack`, `nyxia-app` |
+| `eframe` | `0.38` | MIT OR Apache-2.0 | `nyxia-app` (`glow` + `x11` + `wayland`, `default-features = false`) |
+| `egui` | `0.38` | MIT OR Apache-2.0 | `nyxia-app` (`default_fonts`, `default-features = false`) |
 | `libc` | `0.2` | MIT OR Apache-2.0 | `nyxia-os` (`cfg(unix)`) |
+| `serde` | `1` | MIT OR Apache-2.0 | `nyxia-app` |
+| `serde_json` | `1` | MIT OR Apache-2.0 | `nyxia-app` |
 | `thiserror` | `2` | MIT OR Apache-2.0 | `nyxia-vfs`, `nyxia-os` |
 | `windows-sys` | `0.61` | MIT OR Apache-2.0 | `nyxia-os` (`cfg(windows)`) |
 | `zstd` | `0.13` | MIT | `nyxia-vfs` |

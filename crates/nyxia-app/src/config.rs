@@ -1,0 +1,237 @@
+//! Portable configuration management for `nyxia-config.json`.
+//!
+//! Resolves configuration right beside the running executable (with a cwd
+//! fallback) so Nyxia stays a zero-installer, zero-registry portable app.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+/// Current portable configuration schema version.
+pub const CONFIG_VERSION: u32 = 1;
+/// Portable configuration filename stored beside the executable.
+pub const CONFIG_FILENAME: &str = "nyxia-config.json";
+
+/// Persistent portable configuration for `nyxia-app`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NyxiaConfig {
+    /// Configuration schema version.
+    pub version: u32,
+    /// Configured library directories scanned for `.szvd` archives and loose titles.
+    pub library_dirs: Vec<PathBuf>,
+    /// Default `.szvd` chunk size in KiB (`64`, `128`, or `256`).
+    pub default_chunk_kib: u32,
+    /// Default Zstd compression level (`1..=19`).
+    pub default_zstd_level: i32,
+    /// Default worker thread count (`1..=256`).
+    pub default_threads: usize,
+    /// Align `.szvd` chunk payloads to 4 KiB boundaries by default.
+    pub align_4k: bool,
+    /// Preferred Vulkan physical device index.
+    pub selected_device: usize,
+}
+
+impl Default for NyxiaConfig {
+    fn default() -> Self {
+        Self {
+            version: CONFIG_VERSION,
+            library_dirs: Vec::new(),
+            default_chunk_kib: 128,
+            default_zstd_level: 3,
+            default_threads: default_thread_count(),
+            align_4k: false,
+            selected_device: 0,
+        }
+    }
+}
+
+impl NyxiaConfig {
+    /// Clamp numeric settings to valid `.szvd` / host ranges.
+    pub fn normalize(&mut self) {
+        if self.version == 0 {
+            self.version = CONFIG_VERSION;
+        }
+        if !matches!(self.default_chunk_kib, 64 | 128 | 256) {
+            self.default_chunk_kib = 128;
+        }
+        self.default_zstd_level = self.default_zstd_level.clamp(1, 19);
+        self.default_threads = self.default_threads.clamp(1, nyxia_vfs::MAX_THREADS);
+    }
+}
+
+/// Default worker thread count based on host CPU parallelism.
+#[must_use]
+pub fn default_thread_count() -> usize {
+    std::thread::available_parallelism()
+        .map_or(4, |n| n.get())
+        .clamp(1, nyxia_vfs::MAX_THREADS)
+}
+
+/// Status of the portable `nyxia-config.json` backing file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfigStorageStatus {
+    /// Loaded from an existing portable config file beside the executable.
+    PortableLoaded(PathBuf),
+    /// No config existed yet; will write beside the executable when saved.
+    PortableNew(PathBuf),
+    /// Config path could not be read or written; running with in-memory defaults.
+    InMemoryFallback { path: PathBuf, reason: String },
+}
+
+impl ConfigStorageStatus {
+    /// Display path associated with this configuration.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        match self {
+            Self::PortableLoaded(p)
+            | Self::PortableNew(p)
+            | Self::InMemoryFallback { path: p, .. } => p,
+        }
+    }
+
+    /// Short human-readable badge text describing portable persistence state.
+    #[must_use]
+    pub fn summary_label(&self) -> &'static str {
+        match self {
+            Self::PortableLoaded(_) => "Portable · Loaded",
+            Self::PortableNew(_) => "Portable · Ready",
+            Self::InMemoryFallback { .. } => "In-Memory Fallback",
+        }
+    }
+}
+
+/// Resolve `nyxia-config.json` right beside `std::env::current_exe()`, falling
+/// back to the current working directory if the executable directory is unavailable.
+#[must_use]
+pub fn resolve_portable_config_path() -> PathBuf {
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        return dir.join(CONFIG_FILENAME);
+    }
+    std::env::current_dir().map_or_else(
+        |_| PathBuf::from(CONFIG_FILENAME),
+        |cwd| cwd.join(CONFIG_FILENAME),
+    )
+}
+
+/// Load `nyxia-config.json` from `path`, returning normalized defaults if absent
+/// or unreadable.
+#[must_use]
+pub fn load_config(path: &Path) -> (NyxiaConfig, ConfigStorageStatus) {
+    if !path.exists() {
+        return (
+            NyxiaConfig::default(),
+            ConfigStorageStatus::PortableNew(path.to_path_buf()),
+        );
+    }
+
+    match fs::read_to_string(path) {
+        Ok(raw) => match serde_json::from_str::<NyxiaConfig>(&raw) {
+            Ok(mut cfg) => {
+                cfg.normalize();
+                (cfg, ConfigStorageStatus::PortableLoaded(path.to_path_buf()))
+            }
+            Err(err) => (
+                NyxiaConfig::default(),
+                ConfigStorageStatus::InMemoryFallback {
+                    path: path.to_path_buf(),
+                    reason: format!("invalid JSON: {err}"),
+                },
+            ),
+        },
+        Err(err) => (
+            NyxiaConfig::default(),
+            ConfigStorageStatus::InMemoryFallback {
+                path: path.to_path_buf(),
+                reason: format!("read failed: {err}"),
+            },
+        ),
+    }
+}
+
+/// Persist `cfg` to `path` as pretty-printed JSON.
+pub fn save_config(path: &Path, cfg: &NyxiaConfig) -> Result<(), String> {
+    let mut normalized = cfg.clone();
+    normalized.normalize();
+    let json = serde_json::to_string_pretty(&normalized)
+        .map_err(|e| format!("failed to serialize config: {e}"))?;
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+    }
+    fs::write(path, format!("{json}\n"))
+        .map_err(|e| format!("failed to write {}: {e}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_config_path(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "nyxia-app-config-test-{}-{name}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp test dir");
+        dir.join(CONFIG_FILENAME)
+    }
+
+    #[test]
+    fn round_trip_preserves_fields() {
+        let path = temp_config_path("roundtrip");
+        let cfg = NyxiaConfig {
+            version: CONFIG_VERSION,
+            library_dirs: vec![PathBuf::from("./library"), PathBuf::from("./homebrew")],
+            default_chunk_kib: 256,
+            default_zstd_level: 6,
+            default_threads: 8,
+            align_4k: true,
+            selected_device: 1,
+        };
+        save_config(&path, &cfg).expect("save config");
+        let (loaded, status) = load_config(&path);
+        assert_eq!(loaded, cfg);
+        assert_eq!(status, ConfigStorageStatus::PortableLoaded(path.clone()));
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn tolerates_unknown_and_missing_fields_and_normalizes() {
+        let raw = r#"{
+            "unknown_future_key": 42,
+            "default_chunk_kib": 999,
+            "default_zstd_level": 99
+        }"#;
+        let mut cfg: NyxiaConfig = serde_json::from_str(raw).expect("parse partial json");
+        cfg.normalize();
+        assert_eq!(cfg.version, CONFIG_VERSION);
+        assert_eq!(cfg.default_chunk_kib, 128);
+        assert_eq!(cfg.default_zstd_level, 19);
+        assert!(cfg.default_threads >= 1);
+    }
+
+    #[test]
+    fn missing_file_returns_portable_new_defaults() {
+        let path = std::env::temp_dir()
+            .join(format!("nyxia-missing-{}", std::process::id()))
+            .join(CONFIG_FILENAME);
+        let (cfg, status) = load_config(&path);
+        assert_eq!(cfg.default_chunk_kib, 128);
+        assert_eq!(status, ConfigStorageStatus::PortableNew(path));
+    }
+
+    #[test]
+    fn resolve_portable_config_path_ends_with_expected_filename() {
+        let p = resolve_portable_config_path();
+        assert_eq!(
+            p.file_name().and_then(|s| s.to_str()),
+            Some(CONFIG_FILENAME)
+        );
+    }
+}
