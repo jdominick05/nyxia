@@ -653,9 +653,20 @@ impl<'a> Cursor<'a> {
     }
 }
 
+fn stage_key(stage: ShaderStage) -> u8 {
+    match stage {
+        ShaderStage::Vertex => 0,
+        ShaderStage::Fragment => 1,
+        ShaderStage::Compute => 2,
+        ShaderStage::Task => 3,
+        ShaderStage::Mesh => 4,
+        _ => 255,
+    }
+}
+
 /// In-memory BLAKE3-keyed cache of compiled SPIR-V modules.
 pub struct ShaderCache {
-    modules: RwLock<HashMap<[u8; 32], Arc<Vec<u32>>>>,
+    modules: RwLock<HashMap<([u8; 32], u8), Arc<Vec<u32>>>>,
     hits: AtomicU64,
     misses: AtomicU64,
 }
@@ -709,9 +720,10 @@ impl ShaderCache {
             ));
         }
         let digest: [u8; 32] = *blake3::hash(bytes).as_bytes();
+        let key = (digest, stage_key(expected_stage));
         {
             let guard = self.modules.read().unwrap_or_else(|p| p.into_inner());
-            if let Some(cached) = guard.get(&digest) {
+            if let Some(cached) = guard.get(&key) {
                 self.hits.fetch_add(1, Ordering::Relaxed);
                 return Ok(Arc::clone(cached));
             }
@@ -720,7 +732,7 @@ impl ShaderCache {
         let words = compile_shader_blob(bytes, expected_stage)?;
         let arc = Arc::new(words);
         let mut guard = self.modules.write().unwrap_or_else(|p| p.into_inner());
-        let entry = guard.entry(digest).or_insert_with(|| Arc::clone(&arc));
+        let entry = guard.entry(key).or_insert_with(|| Arc::clone(&arc));
         self.misses.fetch_add(1, Ordering::Relaxed);
         Ok(Arc::clone(entry))
     }

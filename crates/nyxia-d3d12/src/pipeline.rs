@@ -1,9 +1,15 @@
-//! `ID3D12PipelineState` COM object for Compute and Graphics PSOs.
+//! `ID3D12PipelineState` COM object for Compute and Graphics PSOs (with per-topology variants).
 
+use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
-use gantry_host_api::{ComputePipelineId, GraphicsPipelineId, HostGpu};
+use gantry_host_api::pipeline::{
+    DepthState, GraphicsPipelineDesc, PrimitiveTopology, RasterState, RenderTargetState,
+    ShaderCode, ShaderDesc, ShaderStage, VertexElement,
+};
+use gantry_host_api::resource::Format;
+use gantry_host_api::{ComputePipelineId, GpuResult, GraphicsPipelineId, HostGpu, RootSignatureId};
 
 use crate::com::{
     ComImpl, ComObject, ComPtr, E_NOTIMPL, GUID, HRESULT, IID_ID3D12DEVICE_CHILD, IID_ID3D12OBJECT,
@@ -32,28 +38,97 @@ pub struct ID3D12PipelineStateVtbl {
     pub get_cached_blob: unsafe extern "win64" fn(*mut c_void, *mut *mut c_void) -> HRESULT,
 }
 
+/// Owned template for lazily creating per-topology graphics pipeline variants
+/// when `IASetPrimitiveTopology` overrides the PSO's `PrimitiveTopologyType`.
+pub struct GraphicsPipelineTemplate {
+    /// Root signature ID.
+    pub root_signature: RootSignatureId,
+    /// Compiled vertex shader SPIR-V words.
+    pub vs_words: Arc<Vec<u32>>,
+    /// Compiled fragment shader SPIR-V words.
+    pub ps_words: Arc<Vec<u32>>,
+    /// Vertex input elements.
+    pub vertices: Vec<VertexElement>,
+    /// Render target states.
+    pub render_targets: Vec<RenderTargetState>,
+    /// Optional depth format.
+    pub depth_format: Option<Format>,
+    /// Depth/stencil state.
+    pub depth: DepthState,
+    /// Rasterizer state.
+    pub raster: RasterState,
+    /// Sample count.
+    pub sample_count: u32,
+    /// Default topology from `PrimitiveTopologyType`.
+    pub base_topology: PrimitiveTopology,
+    /// Cached per-topology Gantry `GraphicsPipelineId`s.
+    pub variants: Mutex<HashMap<PrimitiveTopology, GraphicsPipelineId>>,
+}
+
+impl GraphicsPipelineTemplate {
+    /// Resolve or lazily compile a `GraphicsPipelineId` for `topology`.
+    pub fn get_or_create(
+        &self,
+        host: &dyn HostGpu,
+        topology: PrimitiveTopology,
+    ) -> GpuResult<GraphicsPipelineId> {
+        let mut guard = self.variants.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(&id) = guard.get(&topology) {
+            return Ok(id);
+        }
+        let desc = GraphicsPipelineDesc {
+            root_signature: self.root_signature,
+            vertex: ShaderDesc::new(
+                ShaderStage::Vertex,
+                ShaderCode::Spirv(&self.vs_words),
+                "main",
+            ),
+            fragment: ShaderDesc::new(
+                ShaderStage::Fragment,
+                ShaderCode::Spirv(&self.ps_words),
+                "main",
+            ),
+            vertices: &self.vertices,
+            topology,
+            render_targets: &self.render_targets,
+            depth_format: self.depth_format,
+            depth: self.depth,
+            raster: self.raster,
+            sample_count: self.sample_count,
+        };
+        let id = host.create_graphics_pipeline(&desc)?;
+        guard.insert(topology, id);
+        Ok(id)
+    }
+}
+
 /// Pipeline kind stored in [`PipelineState`].
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone)]
 pub enum PipelineKind {
     /// Compute pipeline.
     Compute(ComputePipelineId),
-    /// Graphics pipeline.
-    Graphics(GraphicsPipelineId),
+    /// Graphics pipeline (supports per-topology variants via `IASetPrimitiveTopology`).
+    Graphics(Arc<GraphicsPipelineTemplate>),
 }
 
 /// Inner state of `ID3D12PipelineState`.
 pub struct PipelineState {
     /// Host GPU handle.
     pub host: Arc<dyn HostGpu>,
-    /// Pipeline handle.
+    /// Pipeline handle/template.
     pub kind: PipelineKind,
 }
 
 impl Drop for PipelineState {
     fn drop(&mut self) {
-        match self.kind {
-            PipelineKind::Compute(id) => self.host.destroy_compute_pipeline(id),
-            PipelineKind::Graphics(id) => self.host.destroy_graphics_pipeline(id),
+        match &self.kind {
+            PipelineKind::Compute(id) => self.host.destroy_compute_pipeline(*id),
+            PipelineKind::Graphics(tmpl) => {
+                let mut guard = tmpl.variants.lock().unwrap_or_else(|p| p.into_inner());
+                for (_, id) in guard.drain() {
+                    self.host.destroy_graphics_pipeline(id);
+                }
+            }
         }
     }
 }
@@ -94,16 +169,16 @@ pub fn new_compute_pipeline(
     )
 }
 
-/// Wrap a [`GraphicsPipelineId`] in an `ID3D12PipelineState` COM object.
+/// Wrap a [`GraphicsPipelineTemplate`] in an `ID3D12PipelineState` COM object.
 pub fn new_graphics_pipeline(
     host: Arc<dyn HostGpu>,
-    id: GraphicsPipelineId,
+    template: GraphicsPipelineTemplate,
 ) -> ComPtr<ID3D12PipelineState> {
     ComObject::new(
         &PSO_VTBL,
         PipelineState {
             host,
-            kind: PipelineKind::Graphics(id),
+            kind: PipelineKind::Graphics(Arc::new(template)),
         },
     )
 }

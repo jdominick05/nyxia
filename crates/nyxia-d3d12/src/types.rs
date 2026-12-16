@@ -1363,6 +1363,100 @@ pub fn d3d12_depth_to_gantry(desc: &D3D12_DEPTH_STENCIL_DESC) -> DepthState {
     }
 }
 
+/// `D3D12_SAMPLER_DESC`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct D3D12_SAMPLER_DESC {
+    /// Filter mode (`D3D12_FILTER`).
+    pub filter: u32,
+    /// Address mode U (`1` = Wrap, `2` = Mirror, `3` = Clamp, `4` = Border, `5` = MirrorOnce).
+    pub address_u: u32,
+    /// Address mode V.
+    pub address_v: u32,
+    /// Address mode W.
+    pub address_w: u32,
+    /// Mip LOD bias.
+    pub mip_lod_bias: f32,
+    /// Maximum anisotropy (`1..=16`).
+    pub max_anisotropy: u32,
+    /// Comparison function (`1..=8`).
+    pub comparison_func: u32,
+    /// Border color RGBA.
+    pub border_color: [f32; 4],
+    /// Minimum LOD.
+    pub min_lod: f32,
+    /// Maximum LOD.
+    pub max_lod: f32,
+}
+
+impl Default for D3D12_SAMPLER_DESC {
+    fn default() -> Self {
+        Self {
+            filter: 0x15, // MIN_MAG_MIP_LINEAR
+            address_u: 1,
+            address_v: 1,
+            address_w: 1,
+            mip_lod_bias: 0.0,
+            max_anisotropy: 1,
+            comparison_func: 8, // ALWAYS
+            border_color: [0.0, 0.0, 0.0, 0.0],
+            min_lod: 0.0,
+            max_lod: f32::MAX,
+        }
+    }
+}
+
+/// Convert D3D12 texture address mode (`1..=5`) to Gantry [`AddressMode`].
+pub const fn d3d12_address_mode(v: u32) -> AddressMode {
+    match v {
+        2 => AddressMode::Mirror,
+        3 => AddressMode::Clamp,
+        4 => AddressMode::Border,
+        5 => AddressMode::MirrorOnce,
+        _ => AddressMode::Wrap,
+    }
+}
+
+/// Convert [`D3D12_SAMPLER_DESC`] to Gantry [`SamplerDesc`].
+pub fn d3d12_sampler_to_gantry(desc: &D3D12_SAMPLER_DESC) -> SamplerDesc {
+    // D3D12_FILTER encodes min/mag/mip bits and comparison bit (0x80).
+    let is_comparison = (desc.filter & 0x80) != 0;
+    let is_aniso = (desc.filter & 0x40) != 0;
+    let min_linear = is_aniso || (desc.filter & 0x10) != 0;
+    let mag_linear = is_aniso || (desc.filter & 0x04) != 0;
+    let mip_linear = is_aniso || (desc.filter & 0x01) != 0;
+    let filter = if min_linear || mag_linear {
+        Filter::Linear
+    } else {
+        Filter::Nearest
+    };
+    let mip_filter = if mip_linear {
+        Filter::Linear
+    } else {
+        Filter::Nearest
+    };
+    let border_color = if desc.border_color == [1.0, 1.0, 1.0, 1.0] {
+        BorderColor::OpaqueWhite
+    } else if desc.border_color == [0.0, 0.0, 0.0, 1.0] {
+        BorderColor::OpaqueBlack
+    } else {
+        BorderColor::TransparentBlack
+    };
+    SamplerDesc {
+        filter,
+        mip_filter,
+        address_u: d3d12_address_mode(desc.address_u),
+        address_v: d3d12_address_mode(desc.address_v),
+        address_w: d3d12_address_mode(desc.address_w),
+        mip_lod_bias: desc.mip_lod_bias,
+        max_anisotropy: desc.max_anisotropy.max(1),
+        compare: is_comparison.then(|| d3d12_compare_op(desc.comparison_func)),
+        min_lod: desc.min_lod,
+        max_lod: desc.max_lod,
+        border_color,
+    }
+}
+
 /// Convert D3D12 sampler filter / address mode defaults into Gantry [`SamplerDesc`].
 pub const fn default_sampler_desc() -> SamplerDesc {
     SamplerDesc {

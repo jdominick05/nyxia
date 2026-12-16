@@ -1,7 +1,8 @@
 //! `ID3D12Device` COM object and `create_device` / `d3d12_create_device` entry points.
 
+use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use gantry_host_api::descriptor::{
     BufferView, Descriptor, DescriptorHeapDesc, DescriptorKind, DescriptorRange,
@@ -26,7 +27,7 @@ use crate::heap::{
     CpuDescriptorSlot, DESCRIPTOR_HANDLE_INCREMENT, DescriptorRegistry, decode_cpu_handle,
     new_descriptor_heap,
 };
-use crate::pipeline::{new_compute_pipeline, new_graphics_pipeline};
+use crate::pipeline::{GraphicsPipelineTemplate, new_compute_pipeline, new_graphics_pipeline};
 use crate::queue::new_command_queue;
 use crate::resource::{ID3D12Resource, ResourceHandle, UploadTracker, new_resource};
 use crate::root_sig::{ID3D12RootSignature, NyrsRootSignature, new_root_signature};
@@ -43,10 +44,10 @@ use crate::types::{
     D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_DIMENSION_TEXTURE3D,
     D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
     D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE,
-    D3D12_RESOURCE_STATES, D3D12_SHADER_RESOURCE_VIEW_DESC, D3D12_UNORDERED_ACCESS_VIEW_DESC,
-    DXGI_FORMAT_UNKNOWN, d3d12_depth_to_gantry, d3d12_raster_to_gantry, d3d12_rt_blend_to_gantry,
-    d3d12_state_to_gantry, d3d12_topology_type_to_gantry, default_sampler_desc, dxgi_to_format,
-    dxgi_to_vertex_format,
+    D3D12_RESOURCE_STATES, D3D12_SAMPLER_DESC, D3D12_SHADER_RESOURCE_VIEW_DESC,
+    D3D12_UNORDERED_ACCESS_VIEW_DESC, DXGI_FORMAT_UNKNOWN, d3d12_depth_to_gantry,
+    d3d12_raster_to_gantry, d3d12_rt_blend_to_gantry, d3d12_sampler_to_gantry,
+    d3d12_state_to_gantry, d3d12_topology_type_to_gantry, dxgi_to_format, dxgi_to_vertex_format,
 };
 
 /// `ID3D12Device` Win64 COM vtable.
@@ -160,8 +161,11 @@ pub struct ID3D12DeviceVtbl {
         D3D12_CPU_DESCRIPTOR_HANDLE,
     ),
     /// `ID3D12Device::CreateSampler`.
-    pub create_sampler:
-        unsafe extern "win64" fn(*mut c_void, *const c_void, D3D12_CPU_DESCRIPTOR_HANDLE),
+    pub create_sampler: unsafe extern "win64" fn(
+        *mut c_void,
+        *const D3D12_SAMPLER_DESC,
+        D3D12_CPU_DESCRIPTOR_HANDLE,
+    ),
     /// `ID3D12Device::CreateCommittedResource`.
     pub create_committed_resource: unsafe extern "win64" fn(
         *mut c_void,
@@ -613,23 +617,43 @@ unsafe extern "win64" fn dev_create_graphics_pipeline_state(
         }
     };
 
+    let base_topology = d3d12_topology_type_to_gantry(d.primitive_topology_type);
+    let depth = d3d12_depth_to_gantry(&d.depth_stencil_state);
+    let raster = d3d12_raster_to_gantry(&d.rasterizer_state);
+    let sample_count = d.sample_desc.count.max(1);
+
     let pipe_desc = GraphicsPipelineDesc {
         root_signature: rs.state.id,
         vertex: ShaderDesc::new(ShaderStage::Vertex, ShaderCode::Spirv(&vs_words), "main"),
         fragment: ShaderDesc::new(ShaderStage::Fragment, ShaderCode::Spirv(&ps_words), "main"),
         vertices: &vertices,
-        topology: d3d12_topology_type_to_gantry(d.primitive_topology_type),
+        topology: base_topology,
         render_targets: &render_targets,
         depth_format,
-        depth: d3d12_depth_to_gantry(&d.depth_stencil_state),
-        raster: d3d12_raster_to_gantry(&d.rasterizer_state),
-        sample_count: d.sample_desc.count.max(1),
+        depth,
+        raster,
+        sample_count,
     };
 
     let Ok(id) = dev.state.host.create_graphics_pipeline(&pipe_desc) else {
         return E_FAIL;
     };
-    let pso = new_graphics_pipeline(Arc::clone(&dev.state.host), id);
+    let mut variants = HashMap::new();
+    variants.insert(base_topology, id);
+    let template = GraphicsPipelineTemplate {
+        root_signature: rs.state.id,
+        vs_words,
+        ps_words,
+        vertices,
+        render_targets,
+        depth_format,
+        depth,
+        raster,
+        sample_count,
+        base_topology,
+        variants: Mutex::new(variants),
+    };
+    let pso = new_graphics_pipeline(Arc::clone(&dev.state.host), template);
     return_com_interface(pso, riid, pp_pipeline_state)
 }
 
@@ -703,18 +727,25 @@ unsafe extern "win64" fn dev_create_shader_resource_view(
             write_shader_descriptor(&*dev.state.host, &heap, slot, Descriptor::Buffer(bv));
         }
         ResourceHandle::Texture { id, format } => {
-            let view_fmt = if desc.is_null() {
-                format
+            let (view_fmt, base_mip, mip_count) = if desc.is_null() {
+                (format, 0, 1)
             } else {
                 // SAFETY: Checked non-null.
                 let d = unsafe { &*desc };
-                dxgi_to_format(d.format).unwrap_or(format)
+                let fmt = if d.format == DXGI_FORMAT_UNKNOWN {
+                    format
+                } else {
+                    dxgi_to_format(d.format).unwrap_or(format)
+                };
+                (
+                    fmt,
+                    d.first_element_or_mip as u32,
+                    d.num_elements_or_mips.max(1),
+                )
             };
-            if let Ok(view_id) = dev
-                .state
-                .host
-                .create_texture_view(&TextureViewDesc::level_zero(id, view_fmt))
-            {
+            let view_desc =
+                TextureViewDesc::level_zero(id, view_fmt).with_mips(base_mip, mip_count);
+            if let Ok(view_id) = dev.state.host.create_texture_view(&view_desc) {
                 write_shader_descriptor(
                     &*dev.state.host,
                     &heap,
@@ -770,18 +801,20 @@ unsafe extern "win64" fn dev_create_unordered_access_view(
             write_shader_descriptor(&*dev.state.host, &heap, slot, Descriptor::Buffer(bv));
         }
         ResourceHandle::Texture { id, format } => {
-            let view_fmt = if desc.is_null() {
-                format
+            let (view_fmt, base_mip) = if desc.is_null() {
+                (format, 0)
             } else {
                 // SAFETY: Checked non-null.
                 let d = unsafe { &*desc };
-                dxgi_to_format(d.format).unwrap_or(format)
+                let fmt = if d.format == DXGI_FORMAT_UNKNOWN {
+                    format
+                } else {
+                    dxgi_to_format(d.format).unwrap_or(format)
+                };
+                (fmt, d.first_element_or_mip as u32)
             };
-            if let Ok(view_id) = dev
-                .state
-                .host
-                .create_texture_view(&TextureViewDesc::level_zero(id, view_fmt))
-            {
+            let view_desc = TextureViewDesc::level_zero(id, view_fmt).with_mips(base_mip, 1);
+            if let Ok(view_id) = dev.state.host.create_texture_view(&view_desc) {
                 write_shader_descriptor(
                     &*dev.state.host,
                     &heap,
@@ -816,21 +849,22 @@ unsafe extern "win64" fn dev_create_render_target_view(
     let Some(heap) = dev.state.descriptors.get(heap_id) else {
         return;
     };
-    let view_fmt = if desc.is_null() {
-        format
+    let (view_fmt, base_mip) = if desc.is_null() {
+        (format, 0)
     } else {
         // SAFETY: Checked non-null.
         let d = unsafe { &*desc };
-        if d.format == DXGI_FORMAT_UNKNOWN {
+        let fmt = if d.format == DXGI_FORMAT_UNKNOWN {
             format
         } else {
             dxgi_to_format(d.format).unwrap_or(format)
-        }
+        };
+        (fmt, d.mip_slice)
     };
     let Ok(view_id) = dev
         .state
         .host
-        .create_texture_view(&TextureViewDesc::level_zero(id, view_fmt))
+        .create_texture_view(&TextureViewDesc::level_zero(id, view_fmt).with_mips(base_mip, 1))
     else {
         return;
     };
@@ -874,21 +908,22 @@ unsafe extern "win64" fn dev_create_depth_stencil_view(
     let Some(heap) = dev.state.descriptors.get(heap_id) else {
         return;
     };
-    let view_fmt = if desc.is_null() {
-        format
+    let (view_fmt, base_mip) = if desc.is_null() {
+        (format, 0)
     } else {
         // SAFETY: Checked non-null.
         let d = unsafe { &*desc };
-        if d.format == DXGI_FORMAT_UNKNOWN {
+        let fmt = if d.format == DXGI_FORMAT_UNKNOWN {
             format
         } else {
             dxgi_to_format(d.format).unwrap_or(format)
-        }
+        };
+        (fmt, d.mip_slice)
     };
     let Ok(view_id) = dev
         .state
         .host
-        .create_texture_view(&TextureViewDesc::level_zero(id, view_fmt))
+        .create_texture_view(&TextureViewDesc::level_zero(id, view_fmt).with_mips(base_mip, 1))
     else {
         return;
     };
@@ -909,25 +944,25 @@ unsafe extern "win64" fn dev_create_depth_stencil_view(
 
 unsafe extern "win64" fn dev_create_sampler(
     this: *mut c_void,
-    _desc: *const c_void,
+    desc: *const D3D12_SAMPLER_DESC,
     dest: D3D12_CPU_DESCRIPTOR_HANDLE,
 ) {
     // SAFETY: Valid `ID3D12Device`.
     let Some(dev) = (unsafe { ID3D12Device::from_raw(this) }) else {
         return;
     };
+    if desc.is_null() {
+        return;
+    }
     let Some((heap_id, slot)) = decode_cpu_handle(dest) else {
         return;
     };
     let Some(heap) = dev.state.descriptors.get(heap_id) else {
         return;
     };
-    write_shader_descriptor(
-        &*dev.state.host,
-        &heap,
-        slot,
-        Descriptor::Sampler(default_sampler_desc()),
-    );
+    // SAFETY: Checked non-null.
+    let sampler = d3d12_sampler_to_gantry(unsafe { &*desc });
+    write_shader_descriptor(&*dev.state.host, &heap, slot, Descriptor::Sampler(sampler));
 }
 
 fn write_shader_descriptor(

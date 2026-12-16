@@ -11,8 +11,12 @@ use gantry_host_api::command::{
     StoreOp, TextureCopy, TextureSubresource, VertexBufferView, Viewport,
 };
 use gantry_host_api::descriptor::DescriptorRange;
+use gantry_host_api::pipeline::PrimitiveTopology;
 use gantry_host_api::resource::{ResourceState, SubresourceRange};
-use gantry_host_api::{BufferId, CommandListId, GpuResult, HostGpu, TextureViewId};
+use gantry_host_api::{
+    BufferId, CommandListId, ComputePipelineId, DescriptorHeapId, GpuResult, GraphicsPipelineId,
+    HostGpu, TextureViewId,
+};
 
 use crate::com::{
     ComImpl, ComObject, ComPtr, E_FAIL, E_INVALIDARG, E_NOTIMPL, GUID, HRESULT,
@@ -20,7 +24,7 @@ use crate::com::{
     IID_ID3D12OBJECT, IUnknownVtbl, S_OK, unknown_vtbl,
 };
 use crate::heap::{CpuDescriptorSlot, DescriptorRegistry, decode_cpu_handle, decode_gpu_handle};
-use crate::pipeline::{ID3D12PipelineState, PipelineKind};
+use crate::pipeline::{GraphicsPipelineTemplate, ID3D12PipelineState, PipelineKind};
 use crate::resource::{ID3D12Resource, ResourceHandle};
 use crate::root_sig::{ID3D12RootSignature, RootParamMeta};
 use crate::types::{
@@ -28,10 +32,11 @@ use crate::types::{
     D3D12_CLEAR_FLAGS, D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_LIST_TYPE_COMPUTE,
     D3D12_COMMAND_LIST_TYPE_COPY, D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_GPU_DESCRIPTOR_HANDLE,
     D3D12_GPU_VIRTUAL_ADDRESS, D3D12_INDEX_BUFFER_VIEW, D3D12_RECT, D3D12_RESOURCE_BARRIER,
-    D3D12_RESOURCE_BARRIER_TYPE_TRANSITION, D3D12_RESOURCE_BARRIER_TYPE_UAV,
-    D3D12_TEXTURE_COPY_LOCATION, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-    D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, D3D12_VERTEX_BUFFER_VIEW, D3D12_VIEWPORT,
-    d3d12_state_to_gantry, dxgi_to_format, dxgi_to_index_format,
+    D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+    D3D12_RESOURCE_BARRIER_TYPE_UAV, D3D12_TEXTURE_COPY_LOCATION,
+    D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+    D3D12_VERTEX_BUFFER_VIEW, D3D12_VIEWPORT, d3d_topology_to_gantry, d3d12_state_to_gantry,
+    dxgi_to_format, dxgi_to_index_format,
 };
 
 /// Registry of live buffer GPU virtual address ranges for `IASetVertexBuffers`,
@@ -205,6 +210,43 @@ struct Segment {
     ended: bool,
 }
 
+#[derive(Default)]
+struct PhaseRootState {
+    params: Vec<RootParamMeta>,
+    constants: HashMap<u32, Vec<u32>>,
+    descriptors: HashMap<u32, (u64, u64)>,
+    tables: HashMap<u32, Vec<DescriptorRange>>,
+}
+
+impl PhaseRootState {
+    fn clear(&mut self) {
+        self.params.clear();
+        self.constants.clear();
+        self.descriptors.clear();
+        self.tables.clear();
+    }
+
+    fn replay(&self, host: &dyn HostGpu, cmd: CommandListId) -> GpuResult<()> {
+        for (&param, words) in &self.constants {
+            host.set_root_constants(cmd, RootConstants::new(param, words))?;
+        }
+        for (&param, &(address, size)) in &self.descriptors {
+            host.set_root_descriptor(
+                cmd,
+                RootDescriptor {
+                    parameter: param,
+                    address,
+                    size,
+                },
+            )?;
+        }
+        for (&param, ranges) in &self.tables {
+            host.set_descriptor_table(cmd, DescriptorTable::new(param, ranges))?;
+        }
+        Ok(())
+    }
+}
+
 struct Recording {
     list_type: D3D12_COMMAND_LIST_TYPE,
     segments: Vec<Segment>,
@@ -212,11 +254,17 @@ struct Recording {
     in_pass: bool,
     bound_rtvs: Vec<TextureViewId>,
     bound_dsv: Option<TextureViewId>,
-    compute_root_params: Vec<RootParamMeta>,
-    graphics_root_params: Vec<RootParamMeta>,
-    root_constants_shadow: HashMap<u32, Vec<u32>>,
+    compute_root: PhaseRootState,
+    graphics_root: PhaseRootState,
+    compute_pso: Option<ComputePipelineId>,
+    graphics_pso: Option<Arc<GraphicsPipelineTemplate>>,
+    bound_graphics_variant: Option<GraphicsPipelineId>,
+    topology: Option<PrimitiveTopology>,
+    descriptor_heaps: Vec<DescriptorHeapId>,
     viewports: Vec<Viewport>,
     scissors: Vec<ScissorRect>,
+    vertex_buffers: Vec<(u32, Vec<VertexBufferView>)>,
+    index_buffer: Option<IndexBufferView>,
     last_error: Option<gantry_host_api::GpuError>,
 }
 
@@ -230,6 +278,23 @@ impl Recording {
             if self.last_error.is_none() {
                 self.last_error = Some(e);
             }
+        }
+    }
+
+    fn ensure_graphics_variant(&mut self, host: &dyn HostGpu, cmd: CommandListId) {
+        let Some(tmpl) = &self.graphics_pso else {
+            return;
+        };
+        let wanted_topo = self.topology.unwrap_or(tmpl.base_topology);
+        match tmpl.get_or_create(host, wanted_topo) {
+            Ok(pipe_id) => {
+                if self.bound_graphics_variant != Some(pipe_id) {
+                    let r = host.bind_graphics_pipeline(cmd, pipe_id);
+                    self.record_err(r);
+                    self.bound_graphics_variant = Some(pipe_id);
+                }
+            }
+            Err(e) => self.record_err(Err(e)),
         }
     }
 
@@ -274,6 +339,50 @@ impl Recording {
                     kind: wanted,
                     ended: false,
                 });
+                // Replay retained state onto the newly created segment.
+                if !self.descriptor_heaps.is_empty() && host.features().descriptor_heap_roots {
+                    let r = host.set_descriptor_heaps(id, &self.descriptor_heaps);
+                    self.record_err(r);
+                }
+                match wanted {
+                    CommandListKind::Compute => {
+                        if let Some(pso) = self.compute_pso {
+                            let r = host.bind_compute_pipeline(id, pso);
+                            self.record_err(r);
+                        }
+                        let r = self.compute_root.replay(host, id);
+                        self.record_err(r);
+                    }
+                    CommandListKind::Graphics => {
+                        self.bound_graphics_variant = None;
+                        self.ensure_graphics_variant(host, id);
+                        let r = self.graphics_root.replay(host, id);
+                        self.record_err(r);
+                        if !self.viewports.is_empty() {
+                            let r = host.set_viewports(id, &self.viewports);
+                            self.record_err(r);
+                        }
+                        if !self.scissors.is_empty() {
+                            let r = host.set_scissors(id, &self.scissors);
+                            self.record_err(r);
+                        }
+                        let mut vb_err = None;
+                        for (slot, views) in &self.vertex_buffers {
+                            if let Err(e) = host.set_vertex_buffers(id, *slot, views) {
+                                vb_err = Some(e);
+                                break;
+                            }
+                        }
+                        if let Some(e) = vb_err {
+                            self.record_err(Err(e));
+                        }
+                        if let Some(ib) = self.index_buffer {
+                            let r = host.set_index_buffer(id, ib);
+                            self.record_err(r);
+                        }
+                    }
+                    CommandListKind::Copy => {}
+                }
                 Some(id)
             }
             Err(e) => {
@@ -294,7 +403,8 @@ impl Recording {
     }
 
     fn ensure_pass_open(&mut self, host: &dyn HostGpu) -> Option<CommandListId> {
-        let cmd = self.active_segment()?.id;
+        let cmd = self.ensure_segment_kind(host, CommandListKind::Graphics)?;
+        self.ensure_graphics_variant(host, cmd);
         if !self.in_pass {
             if self.bound_rtvs.is_empty() && self.bound_dsv.is_none() {
                 return Some(cmd);
@@ -460,11 +570,17 @@ pub fn new_command_list(
         in_pass: false,
         bound_rtvs: Vec::new(),
         bound_dsv: None,
-        compute_root_params: Vec::new(),
-        graphics_root_params: Vec::new(),
-        root_constants_shadow: HashMap::new(),
+        compute_root: PhaseRootState::default(),
+        graphics_root: PhaseRootState::default(),
+        compute_pso: None,
+        graphics_pso: None,
+        bound_graphics_variant: None,
+        topology: None,
+        descriptor_heaps: Vec::new(),
         viewports: Vec::new(),
         scissors: Vec::new(),
+        vertex_buffers: Vec::new(),
+        index_buffer: None,
         last_error: None,
     };
     let ptr = ComObject::new(
@@ -565,11 +681,17 @@ unsafe extern "win64" fn cmd_reset(
         rec.in_pass = false;
         rec.bound_rtvs.clear();
         rec.bound_dsv = None;
-        rec.compute_root_params.clear();
-        rec.graphics_root_params.clear();
-        rec.root_constants_shadow.clear();
+        rec.compute_root.clear();
+        rec.graphics_root.clear();
+        rec.compute_pso = None;
+        rec.graphics_pso = None;
+        rec.bound_graphics_variant = None;
+        rec.topology = None;
+        rec.descriptor_heaps.clear();
         rec.viewports.clear();
         rec.scissors.clear();
+        rec.vertex_buffers.clear();
+        rec.index_buffer = None;
         rec.last_error = None;
     }
     if !initial_pso.is_null() {
@@ -593,7 +715,15 @@ unsafe extern "win64" fn cmd_clear_state(this: *mut c_void, pso: *mut c_void) {
         rec.end_pass_if_active(&*obj.state.host);
         rec.bound_rtvs.clear();
         rec.bound_dsv = None;
-        rec.root_constants_shadow.clear();
+        rec.compute_root.clear();
+        rec.graphics_root.clear();
+        rec.compute_pso = None;
+        rec.graphics_pso = None;
+        rec.bound_graphics_variant = None;
+        rec.topology = None;
+        rec.descriptor_heaps.clear();
+        rec.vertex_buffers.clear();
+        rec.index_buffer = None;
     }
     if !pso.is_null() {
         // SAFETY: Valid PSO pointer.
@@ -934,10 +1064,19 @@ unsafe extern "win64" fn cmd_copy_resource(
 }
 
 unsafe extern "win64" fn cmd_ia_set_primitive_topology(
-    _this: *mut c_void,
-    _topology: D3D_PRIMITIVE_TOPOLOGY,
+    this: *mut c_void,
+    topology: D3D_PRIMITIVE_TOPOLOGY,
 ) {
-    // Topology is baked into the graphics pipeline state in Gantry.
+    // SAFETY: Valid command list pointer.
+    let Some(obj) = (unsafe { ID3D12GraphicsCommandList::from_raw(this) }) else {
+        return;
+    };
+    let mut rec = obj
+        .state
+        .recording
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    rec.topology = Some(d3d_topology_to_gantry(topology));
 }
 
 unsafe extern "win64" fn cmd_rs_set_viewports(
@@ -1071,18 +1210,21 @@ unsafe extern "win64" fn cmd_set_pipeline_state(this: *mut c_void, pso_ptr: *mut
         .recording
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    match pso.state.kind {
+    match &pso.state.kind {
         PipelineKind::Compute(id) => {
+            let id = *id;
+            rec.compute_pso = Some(id);
             if let Some(cmd) = rec.ensure_segment_kind(&*obj.state.host, CommandListKind::Compute) {
                 let r = obj.state.host.bind_compute_pipeline(cmd, id);
                 rec.record_err(r);
             }
         }
-        PipelineKind::Graphics(id) => {
+        PipelineKind::Graphics(tmpl) => {
+            rec.graphics_pso = Some(Arc::clone(tmpl));
+            rec.bound_graphics_variant = None;
             if let Some(cmd) = rec.ensure_segment_kind(&*obj.state.host, CommandListKind::Graphics)
             {
-                let r = obj.state.host.bind_graphics_pipeline(cmd, id);
-                rec.record_err(r);
+                rec.ensure_graphics_variant(&*obj.state.host, cmd);
             }
         }
     }
@@ -1123,11 +1265,22 @@ unsafe extern "win64" fn cmd_resource_barrier(
                         translated.push(Barrier::buffer(buf_id, before, after));
                     }
                     ResourceHandle::Texture { id: tex_id, format } => {
-                        let range = SubresourceRange::whole(
-                            format.aspect(),
-                            u32::from(res.state.inner.desc.mip_levels).max(1),
-                            u32::from(res.state.inner.desc.depth_or_array_size).max(1),
-                        );
+                        let mip_levels = u32::from(res.state.inner.desc.mip_levels).max(1);
+                        let array_layers =
+                            u32::from(res.state.inner.desc.depth_or_array_size).max(1);
+                        let range = if t.subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES {
+                            SubresourceRange::whole(format.aspect(), mip_levels, array_layers)
+                        } else {
+                            let base_mip = (t.subresource % mip_levels).min(mip_levels - 1);
+                            let base_layer = (t.subresource / mip_levels).min(array_layers - 1);
+                            SubresourceRange {
+                                aspect: format.aspect(),
+                                base_mip,
+                                mip_count: 1,
+                                base_layer,
+                                layer_count: 1,
+                            }
+                        };
                         translated.push(Barrier::texture(tex_id, range, before, after));
                     }
                 }
@@ -1215,11 +1368,12 @@ unsafe extern "win64" fn cmd_set_descriptor_heaps(
             }
         }
     }
-    let rec = obj
+    let mut rec = obj
         .state
         .recording
         .lock()
         .unwrap_or_else(|p| p.into_inner());
+    rec.descriptor_heaps = ids.clone();
     if let Some(seg) = rec.active_segment() {
         let _ = obj.state.host.set_descriptor_heaps(seg.id, &ids);
     }
@@ -1239,8 +1393,8 @@ unsafe extern "win64" fn cmd_set_compute_root_signature(this: *mut c_void, root_
         .recording
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    rec.compute_root_params = rs.state.parameters.clone();
-    rec.root_constants_shadow.clear();
+    rec.compute_root.clear();
+    rec.compute_root.params = rs.state.parameters.clone();
 }
 
 unsafe extern "win64" fn cmd_set_graphics_root_signature(this: *mut c_void, root_sig: *mut c_void) {
@@ -1257,8 +1411,8 @@ unsafe extern "win64" fn cmd_set_graphics_root_signature(this: *mut c_void, root
         .recording
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    rec.graphics_root_params = rs.state.parameters.clone();
-    rec.root_constants_shadow.clear();
+    rec.graphics_root.clear();
+    rec.graphics_root.params = rs.state.parameters.clone();
 }
 
 fn record_root_table(
@@ -1281,12 +1435,12 @@ fn record_root_table(
         .recording
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    let params = if is_compute {
-        &rec.compute_root_params
+    let phase = if is_compute {
+        &mut rec.compute_root
     } else {
-        &rec.graphics_root_params
+        &mut rec.graphics_root
     };
-    let Some(RootParamMeta::Table { ranges, .. }) = params.get(param_index as usize) else {
+    let Some(RootParamMeta::Table { ranges, .. }) = phase.params.get(param_index as usize) else {
         return;
     };
     let mut cursor = start_slot;
@@ -1298,13 +1452,21 @@ fn record_root_table(
             dr
         })
         .collect();
+    phase.tables.insert(param_index, desc_ranges.clone());
+    let wanted_kind = if is_compute {
+        CommandListKind::Compute
+    } else {
+        CommandListKind::Graphics
+    };
     if let Some(seg) = rec.active_segment() {
-        let cmd = seg.id;
-        let r = obj
-            .state
-            .host
-            .set_descriptor_table(cmd, DescriptorTable::new(param_index, &desc_ranges));
-        rec.record_err(r);
+        if seg.kind == wanted_kind && !seg.ended {
+            let cmd = seg.id;
+            let r = obj
+                .state
+                .host
+                .set_descriptor_table(cmd, DescriptorTable::new(param_index, &desc_ranges));
+            rec.record_err(r);
+        }
     }
 }
 
@@ -1344,19 +1506,17 @@ fn record_root_constants(
         .recording
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    let expected_len = {
-        let params = if is_compute {
-            &rec.compute_root_params
-        } else {
-            &rec.graphics_root_params
-        };
-        match params.get(param_index as usize) {
-            Some(RootParamMeta::Constants { dword_count, .. }) => *dword_count as usize,
-            _ => dest_offset as usize + words.len(),
-        }
+    let phase = if is_compute {
+        &mut rec.compute_root
+    } else {
+        &mut rec.graphics_root
     };
-    let shadow = rec
-        .root_constants_shadow
+    let expected_len = match phase.params.get(param_index as usize) {
+        Some(RootParamMeta::Constants { dword_count, .. }) => *dword_count as usize,
+        _ => dest_offset as usize + words.len(),
+    };
+    let shadow = phase
+        .constants
         .entry(param_index)
         .or_insert_with(|| vec![0u32; expected_len]);
     let needed = dest_offset as usize + words.len();
@@ -1365,13 +1525,20 @@ fn record_root_constants(
     }
     shadow[dest_offset as usize..needed].copy_from_slice(words);
     let data = shadow.clone();
+    let wanted_kind = if is_compute {
+        CommandListKind::Compute
+    } else {
+        CommandListKind::Graphics
+    };
     if let Some(seg) = rec.active_segment() {
-        let cmd = seg.id;
-        let r = obj
-            .state
-            .host
-            .set_root_constants(cmd, RootConstants::new(param_index, &data));
-        rec.record_err(r);
+        if seg.kind == wanted_kind && !seg.ended {
+            let cmd = seg.id;
+            let r = obj
+                .state
+                .host
+                .set_root_constants(cmd, RootConstants::new(param_index, &data));
+            rec.record_err(r);
+        }
     }
 }
 
@@ -1443,6 +1610,7 @@ unsafe extern "win64" fn cmd_set_graphics_root_32bit_constants(
 
 fn record_root_descriptor(
     obj: &ID3D12GraphicsCommandList,
+    is_compute: bool,
     param_index: u32,
     gpu_va: D3D12_GPU_VIRTUAL_ADDRESS,
 ) {
@@ -1457,17 +1625,30 @@ fn record_root_descriptor(
         .recording
         .lock()
         .unwrap_or_else(|p| p.into_inner());
+    let phase = if is_compute {
+        &mut rec.compute_root
+    } else {
+        &mut rec.graphics_root
+    };
+    phase.descriptors.insert(param_index, (gpu_va, size));
+    let wanted_kind = if is_compute {
+        CommandListKind::Compute
+    } else {
+        CommandListKind::Graphics
+    };
     if let Some(seg) = rec.active_segment() {
-        let cmd = seg.id;
-        let r = obj.state.host.set_root_descriptor(
-            cmd,
-            RootDescriptor {
-                parameter: param_index,
-                address: gpu_va,
-                size,
-            },
-        );
-        rec.record_err(r);
+        if seg.kind == wanted_kind && !seg.ended {
+            let cmd = seg.id;
+            let r = obj.state.host.set_root_descriptor(
+                cmd,
+                RootDescriptor {
+                    parameter: param_index,
+                    address: gpu_va,
+                    size,
+                },
+            );
+            rec.record_err(r);
+        }
     }
 }
 
@@ -1480,7 +1661,7 @@ unsafe extern "win64" fn cmd_set_compute_root_constant_buffer_view(
     let Some(obj) = (unsafe { ID3D12GraphicsCommandList::from_raw(this) }) else {
         return;
     };
-    record_root_descriptor(obj, param_index, gpu_va);
+    record_root_descriptor(obj, true, param_index, gpu_va);
 }
 
 unsafe extern "win64" fn cmd_set_graphics_root_constant_buffer_view(
@@ -1492,7 +1673,7 @@ unsafe extern "win64" fn cmd_set_graphics_root_constant_buffer_view(
     let Some(obj) = (unsafe { ID3D12GraphicsCommandList::from_raw(this) }) else {
         return;
     };
-    record_root_descriptor(obj, param_index, gpu_va);
+    record_root_descriptor(obj, false, param_index, gpu_va);
 }
 
 unsafe extern "win64" fn cmd_set_compute_root_shader_resource_view(
@@ -1504,7 +1685,7 @@ unsafe extern "win64" fn cmd_set_compute_root_shader_resource_view(
     let Some(obj) = (unsafe { ID3D12GraphicsCommandList::from_raw(this) }) else {
         return;
     };
-    record_root_descriptor(obj, param_index, gpu_va);
+    record_root_descriptor(obj, true, param_index, gpu_va);
 }
 
 unsafe extern "win64" fn cmd_set_graphics_root_shader_resource_view(
@@ -1516,7 +1697,7 @@ unsafe extern "win64" fn cmd_set_graphics_root_shader_resource_view(
     let Some(obj) = (unsafe { ID3D12GraphicsCommandList::from_raw(this) }) else {
         return;
     };
-    record_root_descriptor(obj, param_index, gpu_va);
+    record_root_descriptor(obj, false, param_index, gpu_va);
 }
 
 unsafe extern "win64" fn cmd_set_compute_root_unordered_access_view(
@@ -1528,7 +1709,7 @@ unsafe extern "win64" fn cmd_set_compute_root_unordered_access_view(
     let Some(obj) = (unsafe { ID3D12GraphicsCommandList::from_raw(this) }) else {
         return;
     };
-    record_root_descriptor(obj, param_index, gpu_va);
+    record_root_descriptor(obj, true, param_index, gpu_va);
 }
 
 unsafe extern "win64" fn cmd_set_graphics_root_unordered_access_view(
@@ -1540,7 +1721,7 @@ unsafe extern "win64" fn cmd_set_graphics_root_unordered_access_view(
     let Some(obj) = (unsafe { ID3D12GraphicsCommandList::from_raw(this) }) else {
         return;
     };
-    record_root_descriptor(obj, param_index, gpu_va);
+    record_root_descriptor(obj, false, param_index, gpu_va);
 }
 
 unsafe extern "win64" fn cmd_ia_set_index_buffer(
@@ -1562,23 +1743,22 @@ unsafe extern "win64" fn cmd_ia_set_index_buffer(
     let Some(format) = dxgi_to_index_format(v.format) else {
         return;
     };
+    let ib_view = IndexBufferView {
+        buffer,
+        offset,
+        size: u64::from(v.size_in_bytes),
+        format,
+    };
     let mut rec = obj
         .state
         .recording
         .lock()
         .unwrap_or_else(|p| p.into_inner());
+    rec.index_buffer = Some(ib_view);
     if let Some(seg) = rec.active_segment() {
         if seg.kind == CommandListKind::Graphics {
             let cmd = seg.id;
-            let r = obj.state.host.set_index_buffer(
-                cmd,
-                IndexBufferView {
-                    buffer,
-                    offset,
-                    size: u64::from(v.size_in_bytes),
-                    format,
-                },
-            );
+            let r = obj.state.host.set_index_buffer(cmd, ib_view);
             rec.record_err(r);
         }
     }
@@ -1616,6 +1796,8 @@ unsafe extern "win64" fn cmd_ia_set_vertex_buffers(
         .recording
         .lock()
         .unwrap_or_else(|p| p.into_inner());
+    rec.vertex_buffers.retain(|(s, _)| *s != start_slot);
+    rec.vertex_buffers.push((start_slot, mapped.clone()));
     if let Some(seg) = rec.active_segment() {
         if seg.kind == CommandListKind::Graphics {
             let cmd = seg.id;

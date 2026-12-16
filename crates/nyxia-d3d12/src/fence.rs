@@ -121,15 +121,33 @@ unsafe extern "win64" fn fence_set_event_on_completion(
         return E_INVALIDARG;
     };
     let cpu = obj.state.cpu_value.load(Ordering::Acquire);
-    if cpu < value {
-        if obj
-            .state
-            .host
-            .wait_fence(obj.state.id, value, None)
-            .is_err()
-        {
-            return E_FAIL;
+    let gpu = obj.state.host.fence_value(obj.state.id).unwrap_or(0);
+    if cpu.max(gpu) >= value {
+        if let Some(signaler) = &obj.state.event_signaler {
+            signaler(h_event);
         }
+        return S_OK;
+    }
+    if !h_event.is_null() {
+        if let Some(signaler) = obj.state.event_signaler.clone() {
+            let host = Arc::clone(&obj.state.host);
+            let id = obj.state.id;
+            let event_addr = h_event as usize;
+            std::thread::spawn(move || {
+                if host.wait_fence(id, value, None).is_ok() {
+                    signaler(event_addr as *mut c_void);
+                }
+            });
+            return S_OK;
+        }
+    }
+    if obj
+        .state
+        .host
+        .wait_fence(obj.state.id, value, None)
+        .is_err()
+    {
+        return E_FAIL;
     }
     if let Some(signaler) = &obj.state.event_signaler {
         signaler(h_event);

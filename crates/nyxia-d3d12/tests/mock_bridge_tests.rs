@@ -867,3 +867,253 @@ fn mock_bridge_descriptors_graphics_pso_and_draw() {
         com_release(srv_heap);
     }
 }
+
+#[test]
+fn shader_cache_checks_stage_and_sampler_roundtrips() {
+    use gantry_host_api::descriptor::{AddressMode, BorderColor, CompareOp, Filter, SamplerDesc};
+    use gantry_host_api::pipeline::StaticSampler;
+    use nyxia_d3d12::types::{D3D12_SAMPLER_DESC, d3d12_sampler_to_gantry};
+
+    let nyxs = build_test_compute_nyxs();
+    let cache = ShaderCache::new();
+    assert!(cache.get_or_compile(&nyxs, ShaderStage::Compute).is_ok());
+    // Same blob requested for a different stage must NOT hit the compute entry.
+    assert!(cache.get_or_compile(&nyxs, ShaderStage::Vertex).is_err());
+
+    let sd = D3D12_SAMPLER_DESC {
+        filter: 0x80, // comparison, point
+        address_u: 3, // Clamp
+        address_v: 2, // Mirror
+        address_w: 4, // Border
+        mip_lod_bias: -0.5,
+        max_anisotropy: 4,
+        comparison_func: 4, // LessEqual
+        border_color: [1.0, 1.0, 1.0, 1.0],
+        min_lod: 0.0,
+        max_lod: 8.0,
+    };
+    let gantry_sd = d3d12_sampler_to_gantry(&sd);
+    assert_eq!(gantry_sd.filter, Filter::Nearest);
+    assert_eq!(gantry_sd.address_u, AddressMode::Clamp);
+    assert_eq!(gantry_sd.address_v, AddressMode::Mirror);
+    assert_eq!(gantry_sd.address_w, AddressMode::Border);
+    assert_eq!(gantry_sd.compare, Some(CompareOp::LessEqual));
+    assert_eq!(gantry_sd.border_color, BorderColor::OpaqueWhite);
+
+    let nyrs = NyrsRootSignature {
+        parameters: Vec::new(),
+        static_samplers: vec![StaticSampler {
+            shader_register: 2,
+            register_space: 1,
+            desc: SamplerDesc {
+                filter: Filter::Nearest,
+                address_u: AddressMode::Clamp,
+                compare: Some(CompareOp::LessEqual),
+                ..gantry_sd
+            },
+        }],
+    };
+    let encoded = nyrs.encode();
+    let decoded = NyrsRootSignature::decode(&encoded).expect("decode NYRS");
+    assert_eq!(decoded.static_samplers.len(), 1);
+    assert_eq!(decoded.static_samplers[0].desc.filter, Filter::Nearest);
+    assert_eq!(
+        decoded.static_samplers[0].desc.address_u,
+        AddressMode::Clamp
+    );
+    assert_eq!(
+        decoded.static_samplers[0].desc.compare,
+        Some(CompareOp::LessEqual)
+    );
+}
+
+#[test]
+fn direct_list_preserves_root_state_across_segment_switches_and_topology() {
+    use nyxia_d3d12::types::D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP;
+
+    let host: Arc<dyn HostGpu> = Arc::new(MockHost::new());
+    let dev = create_device(host);
+
+    unsafe {
+        let dvt = &*dev.vtbl;
+        let dp = dev.as_void_ptr();
+
+        let nyrs = NyrsRootSignature {
+            parameters: vec![RootParamMeta::Constants {
+                shader_register: 0,
+                register_space: 0,
+                dword_count: 2,
+            }],
+            static_samplers: Vec::new(),
+        }
+        .encode();
+        let mut rs_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_root_signature)(
+                dp,
+                0,
+                nyrs.as_ptr() as *const c_void,
+                nyrs.len(),
+                &IID_ID3D12ROOT_SIGNATURE,
+                &mut rs_ptr
+            ),
+            S_OK
+        );
+
+        let nyxs_cs = build_test_compute_nyxs();
+        let mut cs_pso: *mut c_void = std::ptr::null_mut();
+        // Need a compute RS with 2 descriptors for nyxs_cs? MockHost doesn't inspect SPIR-V!
+        let cs_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            root_signature: rs_ptr,
+            cs: D3D12_SHADER_BYTECODE {
+                shader_bytecode: nyxs_cs.as_ptr() as *const c_void,
+                byte_length: nyxs_cs.len(),
+            },
+            node_mask: 0,
+            cached_pso: std::ptr::null(),
+            cached_pso_size: 0,
+            flags: 0,
+        };
+        assert_eq!(
+            (dvt.create_compute_pipeline_state)(
+                dp,
+                &cs_desc,
+                &IID_ID3D12PIPELINE_STATE,
+                &mut cs_pso
+            ),
+            S_OK
+        );
+
+        let spv = minimal_spirv_words();
+        let mut gfx_desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+            root_signature: rs_ptr,
+            vs: D3D12_SHADER_BYTECODE {
+                shader_bytecode: spv.as_ptr() as *const c_void,
+                byte_length: spv.len(),
+            },
+            ps: D3D12_SHADER_BYTECODE {
+                shader_bytecode: spv.as_ptr() as *const c_void,
+                byte_length: spv.len(),
+            },
+            blend_state: Default::default(),
+            sample_mask: u32::MAX,
+            rasterizer_state: Default::default(),
+            depth_stencil_state: Default::default(),
+            input_layout: D3D12_INPUT_LAYOUT_DESC::default(),
+            primitive_topology_type: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+            num_render_targets: 1,
+            rtv_formats: [DXGI_FORMAT_UNKNOWN; 8],
+            dsv_format: DXGI_FORMAT_UNKNOWN,
+            sample_desc: Default::default(),
+            node_mask: 0,
+            flags: 0,
+        };
+        gfx_desc.rtv_formats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+        let mut gfx_pso: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_graphics_pipeline_state)(
+                dp,
+                &gfx_desc,
+                &IID_ID3D12PIPELINE_STATE,
+                &mut gfx_pso
+            ),
+            S_OK
+        );
+
+        let mut alloc_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_command_allocator)(
+                dp,
+                D3D12_COMMAND_LIST_TYPE_DIRECT,
+                &IID_ID3D12COMMAND_ALLOCATOR,
+                &mut alloc_ptr
+            ),
+            S_OK
+        );
+        let mut cl_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_command_list)(
+                dp,
+                0,
+                D3D12_COMMAND_LIST_TYPE_DIRECT,
+                alloc_ptr,
+                std::ptr::null_mut(),
+                &IID_ID3D12GRAPHICS_COMMAND_LIST,
+                &mut cl_ptr
+            ),
+            S_OK
+        );
+        let cl_vt = &*(*(cl_ptr as *const nyxia_d3d12::cmdlist::ID3D12GraphicsCommandList)).vtbl;
+
+        // Create an RTV so `MockHost` has an active render pass for `DrawInstanced`.
+        let mut rtv_heap: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_descriptor_heap)(
+                dp,
+                &D3D12_DESCRIPTOR_HEAP_DESC {
+                    ty: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+                    num_descriptors: 1,
+                    flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+                    node_mask: 0,
+                },
+                &IID_ID3D12DESCRIPTOR_HEAP,
+                &mut rtv_heap
+            ),
+            S_OK
+        );
+        let default_hp = D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT);
+        let mut rt_tex: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_committed_resource)(
+                dp,
+                &default_hp,
+                D3D12_HEAP_FLAG_NONE,
+                &D3D12_RESOURCE_DESC::texture_2d(
+                    DXGI_FORMAT_R8G8B8A8_UNORM,
+                    16,
+                    16,
+                    D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET
+                ),
+                D3D12_RESOURCE_STATE_RENDER_TARGET,
+                std::ptr::null(),
+                &IID_ID3D12RESOURCE,
+                &mut rt_tex
+            ),
+            S_OK
+        );
+        let rtv_vt = &*(*(rtv_heap as *const nyxia_d3d12::heap::ID3D12DescriptorHeap)).vtbl;
+        let rtv_h = (rtv_vt.get_cpu_handle)(rtv_heap);
+        (dvt.create_render_target_view)(dp, rt_tex, std::ptr::null(), rtv_h);
+
+        // Set graphics root & compute root BEFORE switching segments, then dispatch, then draw with TRIANGLESTRIP.
+        let consts = [1u32, 2u32];
+        (cl_vt.set_graphics_root_signature)(cl_ptr, rs_ptr);
+        (cl_vt.set_graphics_root_32bit_constants)(
+            cl_ptr,
+            0,
+            2,
+            consts.as_ptr() as *const c_void,
+            0,
+        );
+        (cl_vt.set_compute_root_signature)(cl_ptr, rs_ptr);
+        (cl_vt.set_compute_root_32bit_constants)(cl_ptr, 0, 2, consts.as_ptr() as *const c_void, 0);
+
+        (cl_vt.set_pipeline_state)(cl_ptr, cs_pso);
+        (cl_vt.dispatch)(cl_ptr, 1, 1, 1);
+
+        (cl_vt.set_pipeline_state)(cl_ptr, gfx_pso);
+        (cl_vt.om_set_render_targets)(cl_ptr, 1, &rtv_h, 1, std::ptr::null());
+        (cl_vt.ia_set_primitive_topology)(cl_ptr, D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+        (cl_vt.draw_instanced)(cl_ptr, 4, 1, 0, 0);
+
+        assert_eq!((cl_vt.close)(cl_ptr), S_OK);
+
+        com_release(rt_tex);
+        com_release(rtv_heap);
+        com_release(cl_ptr);
+        com_release(alloc_ptr);
+        com_release(gfx_pso);
+        com_release(cs_pso);
+        com_release(rs_ptr);
+    }
+}

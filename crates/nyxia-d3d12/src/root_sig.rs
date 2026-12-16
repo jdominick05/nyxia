@@ -3,7 +3,9 @@
 use std::ffi::c_void;
 use std::sync::Arc;
 
-use gantry_host_api::descriptor::DescriptorKind;
+use gantry_host_api::descriptor::{
+    AddressMode, BorderColor, CompareOp, DescriptorKind, Filter, SamplerDesc,
+};
 use gantry_host_api::pipeline::{RootParameter, RootSignatureDesc, StaticSampler, TableRange};
 use gantry_host_api::{HostGpu, RootSignatureId};
 
@@ -11,7 +13,6 @@ use crate::com::{
     ComImpl, ComObject, ComPtr, E_INVALIDARG, E_NOTIMPL, GUID, HRESULT, IID_ID3D12DEVICE_CHILD,
     IID_ID3D12OBJECT, IID_ID3D12ROOT_SIGNATURE, IUnknownVtbl, S_OK, unknown_vtbl,
 };
-use crate::types::default_sampler_desc;
 
 /// Magic bytes for clean-room serialized root signature blobs (`"NYRS"`).
 pub const NYRS_MAGIC: [u8; 4] = *b"NYRS";
@@ -142,6 +143,40 @@ impl NyrsRootSignature {
         for s in &self.static_samplers {
             out.extend_from_slice(&s.shader_register.to_le_bytes());
             out.extend_from_slice(&s.register_space.to_le_bytes());
+            out.push(u8::from(matches!(s.desc.filter, Filter::Linear)));
+            out.push(u8::from(matches!(s.desc.mip_filter, Filter::Linear)));
+            let enc_addr = |a: AddressMode| match a {
+                AddressMode::Wrap => 0u8,
+                AddressMode::Mirror => 1,
+                AddressMode::Clamp => 2,
+                AddressMode::Border => 3,
+                AddressMode::MirrorOnce => 4,
+            };
+            out.push(enc_addr(s.desc.address_u));
+            out.push(enc_addr(s.desc.address_v));
+            out.push(enc_addr(s.desc.address_w));
+            out.extend_from_slice(&s.desc.mip_lod_bias.to_le_bytes());
+            out.extend_from_slice(&s.desc.max_anisotropy.to_le_bytes());
+            let cmp = match s.desc.compare {
+                None => 0u8,
+                Some(CompareOp::Never) => 1,
+                Some(CompareOp::Less) => 2,
+                Some(CompareOp::Equal) => 3,
+                Some(CompareOp::LessEqual) => 4,
+                Some(CompareOp::Greater) => 5,
+                Some(CompareOp::NotEqual) => 6,
+                Some(CompareOp::GreaterEqual) => 7,
+                Some(CompareOp::Always) => 8,
+            };
+            out.push(cmp);
+            out.extend_from_slice(&s.desc.min_lod.to_le_bytes());
+            out.extend_from_slice(&s.desc.max_lod.to_le_bytes());
+            let bc = match s.desc.border_color {
+                BorderColor::TransparentBlack => 0u8,
+                BorderColor::OpaqueBlack => 1,
+                BorderColor::OpaqueWhite => 2,
+            };
+            out.push(bc);
         }
         out
     }
@@ -215,15 +250,71 @@ impl NyrsRootSignature {
             };
             parameters.push(meta);
         }
+        let read_f32 = |pos: &mut usize| -> Option<f32> {
+            let b = read_bytes(pos, 4)?;
+            Some(f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        };
         let sampler_count = read_u32(&mut pos)? as usize;
         let mut static_samplers = Vec::with_capacity(sampler_count.min(64));
         for _ in 0..sampler_count {
             let shader_register = read_u32(&mut pos)?;
             let register_space = read_u32(&mut pos)?;
+            let filter = if read_u8(&mut pos)? != 0 {
+                Filter::Linear
+            } else {
+                Filter::Nearest
+            };
+            let mip_filter = if read_u8(&mut pos)? != 0 {
+                Filter::Linear
+            } else {
+                Filter::Nearest
+            };
+            let dec_addr = |b: u8| match b {
+                1 => AddressMode::Mirror,
+                2 => AddressMode::Clamp,
+                3 => AddressMode::Border,
+                4 => AddressMode::MirrorOnce,
+                _ => AddressMode::Wrap,
+            };
+            let address_u = dec_addr(read_u8(&mut pos)?);
+            let address_v = dec_addr(read_u8(&mut pos)?);
+            let address_w = dec_addr(read_u8(&mut pos)?);
+            let mip_lod_bias = read_f32(&mut pos)?;
+            let max_anisotropy = read_u32(&mut pos)?;
+            let compare = match read_u8(&mut pos)? {
+                0 => None,
+                1 => Some(CompareOp::Never),
+                2 => Some(CompareOp::Less),
+                3 => Some(CompareOp::Equal),
+                4 => Some(CompareOp::LessEqual),
+                5 => Some(CompareOp::Greater),
+                6 => Some(CompareOp::NotEqual),
+                7 => Some(CompareOp::GreaterEqual),
+                _ => Some(CompareOp::Always),
+            };
+            let min_lod = read_f32(&mut pos)?;
+            let max_lod = read_f32(&mut pos)?;
+            let border_color = match read_u8(&mut pos)? {
+                1 => BorderColor::OpaqueBlack,
+                2 => BorderColor::OpaqueWhite,
+                _ => BorderColor::TransparentBlack,
+            };
             static_samplers.push(StaticSampler {
                 shader_register,
                 register_space,
-                desc: default_sampler_desc(),
+                desc: SamplerDesc {
+                    filter,
+                    mip_filter,
+                    address_u,
+                    address_v,
+                    address_w,
+                    mip_lod_bias,
+                    max_anisotropy,
+                    compare,
+                    min_lod,
+                    max_lod,
+                    border_color,
+                },
             });
         }
         Some(Self {
