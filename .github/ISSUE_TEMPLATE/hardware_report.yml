@@ -1,0 +1,59 @@
+name: Hardware Compatibility Report
+description: Submit a privacy-safe nyxia-bench hardware compatibility & Vulkan feature report
+title: "[hw-report] "
+labels: ["hardware-report"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for sharing your hardware compatibility results with Nyxia!
+        Click **"Run All 6 & Copy Hardware Report"** inside **Nyxia Capability Bench** (or run `nyxia-app --bench --page all --json-report report.json`) and paste the privacy-safe report below.
+
+        **Clean-Room Rule:** Never attach or link to copyrighted game files, ROMs, firmware, keys, shader dumps, or GPU captures, and never name commercial game titles.
+
+  - type: textarea
+    id: bench_report
+    attributes:
+      label: Nyxia Capability Bench Report
+      description: Paste the Markdown table copied by "Run All 6 & Copy Hardware Report" (contains zero usernames or local paths).
+      placeholder: |
+        ### Nyxia Capability Bench — Hardware Compatibility Report
+        - **Overall:** `PASS`
+        - **OS / Arch:** `windows` / `x86_64`
+        ...
+    validations:
+      required: true
+
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating System
+      options:
+        - Windows 11 (x86-64)
+        - Windows 10 (x86-64)
+        - Windows ARM64
+        - Linux (x86-64 / SteamOS)
+        - macOS
+        - Other
+    validations:
+      required: true
+
+  - type: input
+    id: driver_notes
+    attributes:
+      label: Driver & Environment Notes (Optional)
+      placeholder: "e.g., AMD Adrenalin 24.x / Mesa RADV 24.x / NVIDIA 560.x"
+
+  - type: textarea
+    id: observations
+    attributes:
+      label: Visual or Performance Observations (Optional)
+      description: Describe any visual artifacts, validation errors, or unexpected frame times on any of the 6 pages (Compute, 3D Raster, Textures, Temporal, I/O, BVH RT).
+
+  - type: checkboxes
+    id: cleanroom
+    attributes:
+      label: Clean-Room & Privacy Checklist
+      options:
+        - label: I confirmed the pasted report contains no personal paths, usernames, or copyrighted game names/files.
+          required: true

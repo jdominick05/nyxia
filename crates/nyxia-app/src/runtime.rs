@@ -5,7 +5,7 @@ use std::cell::RefCell;
 use std::fs;
 use std::mem::offset_of;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -53,6 +53,7 @@ use nyxia_hle::{ExportRegistry, KernelContext, register_kernel_exports};
 use nyxia_os::{GamepadState, HostClock, HostMemory, VirtualInput, default_clock, default_memory};
 use nyxia_vfs::{LayeredVfs, LooseDirVfs, SzvdOptions, SzvdReader, SzvdWriter, TitleVfs};
 
+use crate::bench::{BENCH_DISPLAY_TITLE, BenchSessionSettings, run_bench_session_thread};
 use crate::demo3d::{Demo3dSettings, run_3d_session_thread};
 use crate::upscale::FrameCapMode;
 
@@ -156,6 +157,8 @@ pub struct LaunchSession {
     pub validation_errors: Arc<AtomicUsize>,
     pub frame_cap: Arc<AtomicU8>,
     pub demo3d_settings: Option<Arc<Mutex<Demo3dSettings>>>,
+    pub bench_settings: Option<Arc<Mutex<BenchSessionSettings>>>,
+    pub bench_paused: Option<Arc<AtomicBool>>,
     join_handle: Option<JoinHandle<()>>,
 }
 
@@ -224,6 +227,64 @@ impl LaunchSession {
             validation_errors: val_errs,
             frame_cap,
             demo3d_settings: Some(settings),
+            bench_settings: None,
+            bench_paused: None,
+            join_handle: Some(handle),
+        }
+    }
+
+    /// Launch the bundled 6-page `nyxia-bench.szvd` interactive capability bench.
+    #[must_use]
+    pub fn start_bench(
+        device: Option<usize>,
+        validation: bool,
+        settings: Arc<Mutex<BenchSessionSettings>>,
+    ) -> Self {
+        let frame_sink = Arc::new(FrameSink::new());
+        let input_target = Arc::new(Mutex::new(None));
+        let logs = Arc::new(Mutex::new(Vec::new()));
+        let state = Arc::new(Mutex::new(RuntimeState::Starting));
+        let val_errs = Arc::new(AtomicUsize::new(0));
+        let initial_cap = settings.lock().unwrap_or_else(|p| p.into_inner()).frame_cap;
+        let frame_cap = Arc::new(AtomicU8::new(frame_cap_to_u8(initial_cap)));
+        let pause_flag = Arc::new(AtomicBool::new(false));
+
+        let sink_bg = Arc::clone(&frame_sink);
+        let input_bg = Arc::clone(&input_target);
+        let logs_bg = Arc::clone(&logs);
+        let state_bg = Arc::clone(&state);
+        let val_bg = Arc::clone(&val_errs);
+        let settings_bg = Arc::clone(&settings);
+        let pause_bg = Arc::clone(&pause_flag);
+
+        let handle = std::thread::Builder::new()
+            .name("nyxia-bench-runtime".to_string())
+            .spawn(move || {
+                run_bench_session_thread(
+                    device,
+                    validation,
+                    sink_bg,
+                    input_bg,
+                    logs_bg,
+                    state_bg,
+                    val_bg,
+                    settings_bg,
+                    pause_bg,
+                );
+            })
+            .expect("spawn bench runtime thread");
+
+        Self {
+            title_name: BENCH_DISPLAY_TITLE.to_string(),
+            frame_sink,
+            input_target,
+            logs,
+            state,
+            validation_errors: val_errs,
+            frame_cap,
+            demo3d_settings: None,
+            bench_settings: Some(settings),
+            bench_paused: Some(pause_flag),
             join_handle: Some(handle),
         }
     }
@@ -245,6 +306,9 @@ impl LaunchSession {
         self.frame_cap
             .store(frame_cap_to_u8(mode), Ordering::Release);
         if let Some(settings) = &self.demo3d_settings {
+            settings.lock().unwrap_or_else(|p| p.into_inner()).frame_cap = mode;
+        }
+        if let Some(settings) = &self.bench_settings {
             settings.lock().unwrap_or_else(|p| p.into_inner()).frame_cap = mode;
         }
     }
@@ -301,6 +365,8 @@ impl LaunchSession {
             validation_errors: val_errs,
             frame_cap,
             demo3d_settings: None,
+            bench_settings: None,
+            bench_paused: None,
             join_handle: Some(handle),
         }
     }

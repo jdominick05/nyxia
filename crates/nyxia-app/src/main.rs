@@ -7,6 +7,7 @@
 //! - `--dump-ui-png <dir>`: renders deterministic showcase UI PNGs for visual regression.
 
 mod artwork;
+mod bench;
 mod config;
 mod demo3d;
 mod headless_png;
@@ -42,7 +43,23 @@ struct Cli {
     #[arg(long = "homebrew-3d-demo")]
     homebrew_3d_demo: bool,
 
-    /// Vulkan physical device index to select for --smoke, --homebrew-demo, or --homebrew-3d-demo.
+    /// Run the bundled 6-page `nyxia-bench.szvd` GPU capability benchmark headlessly.
+    #[arg(long)]
+    bench: bool,
+
+    /// Benchmark page for `--bench` (`compute|raster3d|textures|temporal|io|bvh-rt|all`).
+    #[arg(long, default_value = "all", value_name = "PAGE")]
+    page: String,
+
+    /// Frames to render per page for `--bench`.
+    #[arg(long, default_value_t = 1, value_name = "N")]
+    frames: u64,
+
+    /// Export a clean `nyxia-bench.szvd` archive to PATH and exit.
+    #[arg(long = "export-bench", value_name = "PATH")]
+    export_bench: Option<PathBuf>,
+
+    /// Vulkan physical device index to select for --smoke, --homebrew-demo, --homebrew-3d-demo, or --bench.
     #[arg(long)]
     device: Option<usize>,
 
@@ -53,6 +70,14 @@ struct Cli {
     /// Save the final frame of --homebrew-demo or --homebrew-3d-demo as an RGBA8 PNG.
     #[arg(long = "dump-png", value_name = "PATH")]
     dump_png: Option<PathBuf>,
+
+    /// Save per-page 256x256 RGBA8 PNGs from `--bench` into DIR.
+    #[arg(long = "dump-dir", value_name = "DIR")]
+    dump_dir: Option<PathBuf>,
+
+    /// Write structured privacy-safe JSON report from `--bench` to PATH.
+    #[arg(long = "json-report", value_name = "PATH")]
+    json_report: Option<PathBuf>,
 
     /// Render deterministic showcase UI PNGs (Library, Packer, Settings) into DIR.
     #[arg(long = "dump-ui-png", value_name = "DIR")]
@@ -79,6 +104,26 @@ fn main() -> Result<()> {
         );
     }
 
+    if cli.bench {
+        return bench::run_bench_cli(
+            &cli.page,
+            cli.frames,
+            cli.device,
+            cli.validation,
+            cli.dump_dir.as_deref(),
+            cli.json_report.as_deref(),
+        );
+    }
+
+    if let Some(export_path) = cli.export_bench {
+        bench::build_bench_szvd(&export_path)?;
+        println!(
+            "Exported clean nyxia-bench.szvd to {}",
+            export_path.display()
+        );
+        return Ok(());
+    }
+
     if let Some(dir) = cli.dump_ui_png {
         return headless_png::dump_showcase_pngs(&dir);
     }
@@ -90,23 +135,32 @@ fn validate_cli(cli: &Cli) -> Result<()> {
     let modes = u8::from(cli.smoke)
         + u8::from(cli.homebrew_demo)
         + u8::from(cli.homebrew_3d_demo)
+        + u8::from(cli.bench)
+        + u8::from(cli.export_bench.is_some())
         + u8::from(cli.dump_ui_png.is_some());
     if modes > 1 {
         bail!(
-            "--smoke, --homebrew-demo, --homebrew-3d-demo, and --dump-ui-png are mutually exclusive"
+            "--smoke, --homebrew-demo, --homebrew-3d-demo, --bench, --export-bench, and --dump-ui-png are mutually exclusive"
         );
     }
 
     if !cli.smoke
         && !cli.homebrew_demo
         && !cli.homebrew_3d_demo
+        && !cli.bench
         && (cli.device.is_some() || cli.validation)
     {
-        bail!("--device and --validation require --smoke, --homebrew-demo, or --homebrew-3d-demo");
+        bail!(
+            "--device and --validation require --smoke, --homebrew-demo, --homebrew-3d-demo, or --bench"
+        );
     }
 
     if cli.dump_png.is_some() && !cli.homebrew_demo && !cli.homebrew_3d_demo {
         bail!("--dump-png requires --homebrew-demo or --homebrew-3d-demo");
+    }
+
+    if (cli.dump_dir.is_some() || cli.json_report.is_some()) && !cli.bench {
+        bail!("--dump-dir and --json-report require --bench");
     }
 
     Ok(())
