@@ -177,6 +177,9 @@ pub(crate) fn run_boot_probe(
                 )?;
 
             let _ = writeln!(out, "Boot Probe (Stage: map):");
+            if device.is_some() || validation {
+                out.push_str("GPU Runtime: skipped in map stage (--device/--validation ignored)\n");
+            }
             let _ = writeln!(out, "Entry Executable: {entry_path}");
             match session.entry_point_va() {
                 Some(va) => {
@@ -322,30 +325,37 @@ pub(crate) fn run_boot_probe(
                     session.registered_pdata_entries()
                 );
 
-                let (tx, rx) = std::sync::mpsc::channel::<i32>();
+                let (tx, rx) = std::sync::mpsc::channel::<Result<i32, String>>();
                 let worker_ctx = Arc::clone(&ctx);
                 let worker_d3d = d3d_ctx.clone();
+                let entry_image = Arc::clone(session.entry_image());
+                let entry_base = session.entry_module_base() as u64;
                 let handle = std::thread::Builder::new()
                     .name("nyxia-guest-entry".to_string())
                     .spawn(move || {
                         let _kg = KernelContext::enter(&worker_ctx);
                         let _dg = worker_d3d.as_ref().map(|c| c.enter());
-                        // SAFETY: `entry_va` is the mapped PE32+ AddressOfEntryPoint for the loaded Win64 entry image.
-                        let code = unsafe {
-                            let entry_fn: unsafe extern "win64" fn() -> i32 =
-                                std::mem::transmute(entry_va);
-                            entry_fn()
-                        };
-                        let _ = tx.send(code);
+                        // SAFETY: `entry_image` is mapped and its `AddressOfEntryPoint` is valid Win64 code.
+                        // `call_entry_u64` installs the `run_guest_entry` landing pad for `ExitProcess`
+                        // and passes `entry_base` in RCX per Win64 entry convention.
+                        let res = unsafe { entry_image.call_entry_u64(entry_base) }
+                            .map(|code| code as i32)
+                            .map_err(|e| e.to_string());
+                        let _ = tx.send(res);
                     })
                     .map_err(|e| anyhow::anyhow!("spawn guest entry worker thread: {e}"))?;
 
                 match rx.recv_timeout(Duration::from_millis(timeout_ms)) {
-                    Ok(exit_code) => {
+                    Ok(Ok(exit_code)) => {
                         let _ = handle.join();
                         let _ = writeln!(out, "Entry Exit Code: {exit_code}");
                         session.shutdown();
                         let _ = writeln!(out, "Status: EXITED");
+                    }
+                    Ok(Err(err)) => {
+                        let _ = handle.join();
+                        session.shutdown();
+                        bail!("guest entry invocation failed: {err}");
                     }
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                         let _ = writeln!(out, "Status: TIMEOUT after {timeout_ms} ms");
@@ -566,14 +576,13 @@ fn resolve_entry_executable(
     config_paths.sort_by_key(|p| (p.matches('/').count(), p.as_str()));
 
     for cfg_path in config_paths {
-        if let Ok(xml) = read_vfs_text(vfs, cfg_path) {
-            for exe_rel in parse_microsoft_game_config_executables(&xml) {
-                let candidate = join_relative_vfs_path(parent_dir(cfg_path), &exe_rel);
-                if let Ok(norm) = normalize_path(&candidate)
-                    && vfs.stat(&norm).is_ok()
-                {
-                    return Ok(norm);
-                }
+        let xml = read_vfs_text(vfs, cfg_path)?;
+        for exe_rel in parse_microsoft_game_config_executables(&xml) {
+            let candidate = join_relative_vfs_path(parent_dir(cfg_path), &exe_rel);
+            if let Ok(norm) = normalize_path(&candidate)
+                && vfs.stat(&norm).is_ok()
+            {
+                return Ok(norm);
             }
         }
     }
@@ -833,7 +842,8 @@ mod veh {
             return EXCEPTION_CONTINUE_SEARCH;
         }
         // SAFETY: Both pointers were verified non-null above.
-        let (code, ctx) = unsafe { ((*record_ptr).exception_code, &*ctx_ptr) };
+        let (record, ctx) = unsafe { (&*record_ptr, &*ctx_ptr) };
+        let code = record.exception_code;
         let Some(name) = fault_name(code) else {
             return EXCEPTION_CONTINUE_SEARCH;
         };
@@ -841,14 +851,34 @@ mod veh {
         let Some(base) = lookup_module_base_for_pc(rip) else {
             return EXCEPTION_CONTINUE_SEARCH;
         };
+        let rva = rip.saturating_sub(base);
+        let num_params =
+            (record.number_parameters as usize).min(record.exception_information.len());
 
-        let mut stack_buf = [0u8; 512];
+        let mut stack_buf = [0u8; 320];
         let len = {
             let mut cursor = Cursor::new(&mut stack_buf[..]);
+            let _ = write!(
+                cursor,
+                "[nyxia-veh] guest fault {name} (0x{code:08X}) rip=0x{:016X} base=0x{base:016X} rva=0x{rva:X}",
+                ctx.rip
+            );
+            if code == EXCEPTION_ACCESS_VIOLATION && num_params >= 2 {
+                let op = match record.exception_information[0] {
+                    0 => "read",
+                    1 => "write",
+                    8 => "exec",
+                    _ => "unknown",
+                };
+                let fault_addr = record.exception_information[1];
+                let _ = write!(cursor, " av={op} fault_addr=0x{fault_addr:016X}");
+            } else if num_params >= 1 {
+                let _ = write!(cursor, " info0=0x{:X}", record.exception_information[0]);
+            }
             let _ = writeln!(
                 cursor,
-                "[nyxia-veh] guest fault {name} (0x{code:08X}) rip=0x{:016X} (module_base=0x{base:016X}) rsp=0x{:016X} rcx=0x{:016X} rdx=0x{:016X} r8=0x{:016X} r9=0x{:016X}",
-                ctx.rip, ctx.rsp, ctx.rcx, ctx.rdx, ctx.r8, ctx.r9
+                " rsp=0x{:016X} rcx=0x{:016X} rdx=0x{:016X} r8=0x{:016X} r9=0x{:016X}",
+                ctx.rsp, ctx.rcx, ctx.rdx, ctx.r8, ctx.r9
             );
             cursor.position() as usize
         };
@@ -1357,6 +1387,31 @@ mod tests {
                 "{entry_report}"
             );
             assert!(entry_report.contains("Status: EXITED"), "{entry_report}");
+
+            // Stage Entry with ExitProcess landing pad: `mov ecx, 77; jmp qword ptr [rip + disp32]` -> ExitProcess(77).
+            let mut exit_exe =
+                build_synthetic_pe(false, &[], &[("kernel32.dll", &["ExitProcess"])], &[], 1);
+            let imp_dd_off = 0x98 + 112 + IMAGE_DIRECTORY_ENTRY_IMPORT * 8;
+            let desc_rva =
+                u32::from_le_bytes(exit_exe[imp_dd_off..imp_dd_off + 4].try_into().unwrap());
+            let desc_off = 0x400 + (desc_rva - 0x2000) as usize;
+            let iat_rva =
+                u32::from_le_bytes(exit_exe[desc_off + 16..desc_off + 20].try_into().unwrap());
+            // mov ecx, 77 (5 bytes: B9 4D 00 00 00) + jmp [rip + disp32] (6 bytes: FF 25 disp32)
+            let disp32 = (iat_rva as i32) - 0x100B;
+            exit_exe[0x200..0x207].copy_from_slice(&[0xB9, 0x4D, 0x00, 0x00, 0x00, 0xFF, 0x25]);
+            exit_exe[0x207..0x20B].copy_from_slice(&disp32.to_le_bytes());
+
+            let exit_dir = tmp.join("exit_proc");
+            std::fs::create_dir_all(&exit_dir).unwrap();
+            std::fs::write(exit_dir.join("exit_app.exe"), &exit_exe).unwrap();
+            let exit_szvd = tmp.join("exit_proc.szvd");
+            SzvdWriter::pack_dir(&exit_dir, &exit_szvd, SzvdOptions::default()).unwrap();
+
+            let exit_report =
+                run_boot_probe(&exit_szvd, None, BootStage::Entry, 5000, None, false).unwrap();
+            assert!(exit_report.contains("Entry Exit Code: 77"), "{exit_report}");
+            assert!(exit_report.contains("Status: EXITED"), "{exit_report}");
         }
 
         let _ = std::fs::remove_dir_all(&tmp);
