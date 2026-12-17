@@ -1,8 +1,8 @@
 # Nyxia Architecture
 
-Nyxia is a clean-room `AGPL-3.0-or-later` Xbox Series X|S (Gen9) emulator workspace built in Rust on top of the MIT-licensed [Gantry](https://github.com/jdominick05/gantry) GPU core (`v0.1.0-alpha.1`).
+Nyxia is a clean-room `AGPL-3.0-or-later` Xbox Series X|S (Gen9) emulator workspace built in Rust on top of the MIT-licensed [Gantry](https://github.com/jdominick05/gantry) GPU core (`rev = "bf89983"`).
 
-See [README.md](../README.md) for the player-facing overview and [docs/roadmap.md](roadmap.md) for upcoming milestones.
+See [README.md](../README.md) for the player-facing overview, [docs/compatibility.md](compatibility.md) for compatibility status, and [docs/roadmap.md](roadmap.md) for upcoming milestones.
 
 ---
 
@@ -12,12 +12,13 @@ Nyxia owns what determines compatibility, storage efficiency, portability, and l
 
 ```mermaid
 flowchart TD
-    Title["User-Owned Decrypted Title<br/>(Loose Dir / Raw Image / .szvd Container)"] --> VFS["Unified TitleVfs Trait<br/>(nyxia-vfs)"]
-    VFS --> HLE["Clean-Room Console / Win64 HLE (Planned: nyxia-hle)<br/>HostMemory | PageWatch | HostThread | HostClock | HostAudio | HostInput"]
-    HLE --> CPU["CPU Execution Layer (Pluggable)<br/>x86-64 Native | Windows ARM64EC + Prism | macOS Rosetta 2 | Linux/Android FEX-Emu"]
-    HLE --> D3D["D3D12 Command & Shader Bridge (Planned: nyxia-d3d12)"]
-    D3D --> GPU["Gantry GPU Core (Pinned MIT Dependency)<br/>gfx10-spv + gantry-host-api (HostGpu)"]
-    GPU --> VK["VkHost (gantry-host, Vulkan 1.3)<br/>Verified in CI: llvmpipe · Target GPUs: AMD RDNA / NVIDIA / Intel / Turnip"]
+    Title["User-Owned Decrypted Title (Loose Dir / Raw Image / .szvd Container)"] --> VFS["Unified TitleVfs Trait (nyxia-vfs)"]
+    VFS --> HLE["Clean-Room Console / Win64 HLE (nyxia-hle) over nyxia-os"]
+    HLE --> CPU["CPU Execution Layer (x86-64 Native / Prism / Rosetta 2 / FEX-Emu)"]
+    HLE --> D3D["D3D12 & DXGI Bridge (nyxia-d3d12)"]
+    D3D --> GPU["Gantry GPU Core (Pinned MIT: gfx10-spv + gantry-host-api)"]
+    GPU --> VK["VkHost (gantry-host, Vulkan 1.3 · llvmpipe CI / AMD RDNA / NVIDIA / Intel)"]
+    D3D --> SINK["Cross-Platform FrameSink + FidelityFX 2.x Upscaler Seam"]
     GPU -. "Future" .-> MTL["Future MetalHost (Apple Silicon Metal 3)"]
 ```
 
@@ -29,20 +30,28 @@ The implemented foundation enforces strict module and license boundaries from da
 
 ```mermaid
 flowchart TD
-    APP["nyxia-app<br/>(Portable egui GUI, --smoke & --dump-ui-png)"]
-    PACK["nyxia-pack<br/>(CLI: pack / delta / verify / info / extract)"]
-    VFS["nyxia-vfs<br/>(TitleVfs, .szvd v1, LooseDirVfs, LayeredVfs)"]
-    OS["nyxia-os<br/>(HostMemory, PageWatch, HostClock, HostThread/Audio/Input)"]
-    SPV["gfx10-spv (MIT)<br/>(GFX10.3 -> SPIR-V 1.6)"]
-    API["gantry-host-api (MIT)<br/>(Box&lt;dyn HostGpu&gt;)"]
-    VK["gantry-host (MIT)<br/>(Vulkan 1.3 VkHost)"]
+    APP["nyxia-app (Portable egui GUI, Launch Viewport, Upscaler Seam, CLI Demos)"]
+    PACK["nyxia-pack (CLI: pack / delta / verify / info / extract)"]
+    HLE["nyxia-hle (PE32+ Loader, Win64/CRT/user32 HLE, XInput)"]
+    D3D["nyxia-d3d12 (Win64 COM D3D12, DXGI FrameSink, DXBC/NYXS Shaders)"]
+    VFS["nyxia-vfs (TitleVfs, .szvd v1, LooseDirVfs, LayeredVfs)"]
+    OS["nyxia-os (HostMemory, PageWatch, HostClock, HostThread, Sync, Audio, Input)"]
+    SPV["gfx10-spv (MIT: GFX10.3 to SPIR-V 1.6)"]
+    API["gantry-host-api (MIT: HostGpu Trait)"]
+    VK["gantry-host (MIT: Vulkan 1.3 VkHost)"]
 
     APP --> VFS
     APP --> OS
+    APP --> HLE
+    APP --> D3D
     APP --> SPV
     APP --> API
     APP --> VK
     PACK --> VFS
+    HLE --> VFS
+    HLE --> OS
+    D3D --> SPV
+    D3D --> API
     VK --> API
     VK --> SPV
 ```
@@ -51,18 +60,26 @@ flowchart TD
 
 | Crate / Module | Status | Responsibility |
 |---|---|---|
-| `crates/nyxia-vfs` | Implemented | `TitleVfs` trait (`read_at` via lock-free positional OS I/O), `.szvd` v1 reader/writer, `LooseDirVfs`, `LayeredVfs` with delta overlays and whiteouts, and raw image adapter traits (`RawImageAdapter`, `XvdAdapter`). |
+| `crates/nyxia-vfs` | Implemented | `TitleVfs` trait (`read_at` via lock-free positional OS I/O), `.szvd` v1 streaming multi-threaded reader/writer, `LooseDirVfs`, `LayeredVfs` with delta overlays and whiteouts, BLAKE3 Merkle integrity, and raw image adapter traits (`RawImageAdapter`, `XvdAdapter`). |
 | `crates/nyxia-pack` | Implemented | Standalone CLI tool for creating, patching (`delta`), verifying, inspecting (`info`), and extracting `.szvd` v1 virtual disk containers. |
-| `crates/nyxia-os` | Implemented | Cross-platform neutral OS trait seam: `HostMemory`, `PageWatch`, and `HostClock` implemented for Windows (`windows-sys`) and Linux (`libc`, with Linux `PageWatch` currently a Slice 2+ stub); `HostThread`, `HostAudio`, and `HostInput` are trait-only stubs planned for Slice 2+. |
-| `crates/nyxia-app` | Implemented | Portable `egui`/`eframe` desktop shell (`config.rs`, `library.rs`, `jobs.rs`, `theme.rs`, `ui.rs`), deterministic headless software UI rasterizer (`--dump-ui-png`), and Slice 1 `.szvd` → `gfx10-spv` → `VkHost` `--smoke` runner. |
-| `crates/nyxia-hle` | Planned | Clean-room console kernel, Win64, audio, input, and storage high-level emulation over `nyxia-os` and `nyxia-vfs`. |
-| `crates/nyxia-d3d12` | Planned | Console D3D12-family command and shader-container translation onto `gfx10-spv` and `HostGpu`. |
+| `crates/nyxia-os` | Implemented | Cross-platform neutral OS trait seam: `HostMemory`, `PageWatch`, `HostClock`, `HostThread` (`StdHostThread`), sync primitives (`HostEvent`, `HostSemaphore`, `HostMutex`, `AddressWaitTable`), `RingBufferAudio`, and `VirtualInput` (Linux `PageWatch` currently stubbed). |
+| `crates/nyxia-hle` | Implemented | Clean-room PE32+ (AMD64) loader, recursive `.szvd` DLL loading, export forwarders, `DllMain` & PE static/dynamic TLS, Win64 threads/sync/heap/XInput, MSVC CRT stubs, and virtual headless `user32.dll`. |
+| `crates/nyxia-d3d12` | Implemented | Clean-room Win64 `extern "win64"` COM D3D12 + DXGI swapchain (`FrameSink`), Gantry RFC 0021 placed resources (`CreateHeap`/`CreatePlacedResource`), `D3D12SerializeRootSignature`, pure-Rust DXBC SM5 → SPIR-V 1.6 (+ DXIL detection), and `NYXS` GFX10.3 → `gfx10-spv` BLAKE3 shader cache. |
+| `crates/nyxia-app` | Implemented | Portable `egui`/`eframe` desktop shell (8 Dark/Light themes, List/Grid cover art, `.szvd` browser & packer), live Launch emulation viewport (`Uncapped`/`60`/`120` pacing), FidelityFX 2.x (`FSR 3.1.5` / `FSR 4 INT8/FP8`) upscaler seam, deterministic `--dump-ui-png`, and `--smoke` / `--homebrew-demo` / `--homebrew-3d-demo` runners. |
+
+---
+
+## Graphics, Presentation & Upscaling Bridges
+
+- **Gantry RFC 0021 Placed Resources:** `nyxia-d3d12` implements `ID3D12Device::CreateHeap` and `CreatePlacedResource` on top of `gantry-host-api`, enabling explicit heap-backed resource aliasing without per-resource driver allocations.
+- **Shader Bridge (DXBC SM5 & `NYXS` GFX10.3):** `nyxia-d3d12` supports both clean-room `NYXS` GFX10.3 shader packages (compiled via `gfx10-spv` and cached by BLAKE3 digest) and pure-Rust DXBC SM5 → SPIR-V 1.6 translation, alongside DXIL container detection and `D3D12SerializeRootSignature`.
+- **Cross-Platform `FrameSink` & Temporal Upscaling:** `IDXGISwapChain3` presents rendered frames into a neutral `FrameSink` consumed by `nyxia-app`'s live Launch viewport and FidelityFX 2.x temporal upscaler seam (`BuiltInTemporal`, `Fsr315`, `Fsr4` INT8/FP8). See [docs/upscaling.md](upscaling.md) for details.
 
 ---
 
 ## Strict Dependency & Clean-Room Rules
 
-- **Versioned MIT Gantry boundary:** `nyxia-app` (and planned `nyxia-d3d12`) depend only on tagged MIT Gantry crates (`gfx10-spv`, `gantry-host-api`, `gantry-host` at `v0.1.0-alpha.1` in `Cargo.toml`). Emulator-specific logic never leaks back into Gantry.
+- **Versioned MIT Gantry boundary:** `nyxia-d3d12` and `nyxia-app` depend only on pinned MIT Gantry crates (`gfx10-spv`, `gantry-host-api`, `gantry-host` at `rev = "bf89983"` in `Cargo.toml`). Emulator-specific logic never leaks back into Gantry.
 - **OS trait isolation:** `nyxia-os` exposes pure Rust traits and typed errors so Windows, Linux, and future platforms share identical upper-layer contracts.
 - **Clean-room provenance:** All crates and specifications (including [docs/szvd-format.md](szvd-format.md)) are original clean-room implementations; third-party dependencies are tracked in [THIRD_PARTY.md](../THIRD_PARTY.md).
 

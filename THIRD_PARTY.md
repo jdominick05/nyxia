@@ -4,15 +4,15 @@ Nyxia is licensed under the **GNU Affero General Public License v3.0 or later** 
 
 ## Original Source
 
-All code in `crates/nyxia-vfs`, `crates/nyxia-pack`, `crates/nyxia-os`, and `crates/nyxia-app`, together with `docs/szvd-format.md`, is original clean-room work licensed under `AGPL-3.0-or-later`. No source code, structs, shaders, or test fixtures were copied from external emulators or private runtimes.
+All code in `crates/nyxia-vfs`, `crates/nyxia-pack`, `crates/nyxia-os`, `crates/nyxia-hle`, `crates/nyxia-d3d12`, and `crates/nyxia-app`, together with `docs/szvd-format.md`, is original clean-room work licensed under `AGPL-3.0-or-later`. No source code, structs, shaders, or test fixtures were copied from external emulators or private runtimes.
 
 ## Upstream GPU Runtime Dependency (MIT)
 
-| Crate | Source | Tag | License | Scope |
+| Crate | Source | Revision | License | Scope |
 |---|---|---|---|---|
-| `gfx10-spv` | `https://github.com/jdominick05/gantry` | `v0.1.0-alpha.1` | MIT | GFX10.3 machine code to SPIR-V 1.6 compiler (`nyxia-app`) |
-| `gantry-host-api` | `https://github.com/jdominick05/gantry` | `v0.1.0-alpha.1` | MIT | Neutral `HostGpu` trait surface (`nyxia-app`) |
-| `gantry-host` | `https://github.com/jdominick05/gantry` | `v0.1.0-alpha.1` | MIT | Vulkan 1.3 `VkHost` implementation (`nyxia-app`) |
+| `gfx10-spv` | `https://github.com/jdominick05/gantry` | `bf89983` | MIT | GFX10.3 machine code to SPIR-V 1.6 compiler (`nyxia-d3d12`, `nyxia-app`) |
+| `gantry-host-api` | `https://github.com/jdominick05/gantry` | `bf89983` | MIT | Neutral `HostGpu` trait surface (`nyxia-d3d12`, `nyxia-app`) |
+| `gantry-host` | `https://github.com/jdominick05/gantry` | `bf89983` | MIT | Vulkan 1.3 `VkHost` implementation (`nyxia-app`, `nyxia-d3d12` dev-dependencies) |
 
 ## Tooling
 
@@ -26,7 +26,7 @@ Adapted from Gantry (`tools/privacy_scan.py` and `tools/visual_check.py`, MIT Li
 |---|---|---|---|
 | `anyhow` | `1` | MIT OR Apache-2.0 | `nyxia-pack`, `nyxia-app` |
 | `arboard` | `3` | MIT OR Apache-2.0 | `nyxia-app` (`default-features = false`, clipboard context-menu support) |
-| `blake3` | `1` | CC0-1.0 OR Apache-2.0 OR Apache-2.0 WITH LLVM-exception | `nyxia-vfs`, `nyxia-pack`, `nyxia-app` |
+| `blake3` | `1` | CC0-1.0 OR Apache-2.0 OR Apache-2.0 WITH LLVM-exception | `nyxia-vfs`, `nyxia-d3d12`, `nyxia-app` |
 | `clap` | `4` | MIT OR Apache-2.0 | `nyxia-pack`, `nyxia-app` |
 | `eframe` | `0.38` | MIT OR Apache-2.0 | `nyxia-app` (`clipboard` + `glow` + `default_fonts` + `x11` + `wayland`, `default-features = false`) |
 | `egui` | `0.38` | MIT OR Apache-2.0 | `nyxia-app` (`default_fonts`, `default-features = false`) |
@@ -35,7 +35,7 @@ Adapted from Gantry (`tools/privacy_scan.py` and `tools/visual_check.py`, MIT Li
 | `rfd` | `0.15` | MIT OR Apache-2.0 | `nyxia-app` (`xdg-portal`, `async-std`, `default-features = false`) |
 | `serde` | `1` | MIT OR Apache-2.0 | `nyxia-app` |
 | `serde_json` | `1` | MIT OR Apache-2.0 | `nyxia-app` |
-| `thiserror` | `2` | MIT OR Apache-2.0 | `nyxia-vfs`, `nyxia-os` |
+| `thiserror` | `2` | MIT OR Apache-2.0 | `nyxia-vfs`, `nyxia-os`, `nyxia-hle`, `nyxia-d3d12` |
 | `ureq` | `3` | MIT OR Apache-2.0 | `nyxia-app` (`rustls`, `json`, `default-features = false`) |
 | `windows-sys` | `0.61` | MIT OR Apache-2.0 | `nyxia-os` (`cfg(windows)`) |
 | `zstd` | `0.13` | MIT | `nyxia-vfs` |

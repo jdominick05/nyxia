@@ -12,11 +12,13 @@
   <img src="https://img.shields.io/badge/Status-Early_Development-f59e0b?style=flat-square" alt="Status: Early Development">
   <img src="https://img.shields.io/badge/Platforms-Windows_%7C_Linux_%7C_macOS%2FMobile_planned-0ea5e9?style=flat-square" alt="Platforms">
   <a href="https://github.com/jdominick05/gantry"><img src="https://img.shields.io/badge/GPU_Core-Powered_by_Gantry-10b981?style=flat-square" alt="GPU Core: Powered by Gantry"></a>
+  <a href="https://github.com/jdominick05/nyxia/attestations"><img src="https://img.shields.io/badge/SLSA-Level%203%20Provenance-10B981?style=flat-square&logo=sigstore&logoColor=white" alt="SLSA Level 3"></a>
 </p>
 
 <p align="center">
   <a href="#why-nyxia">Features</a> ·
   <a href="#current-progress">Status</a> ·
+  <a href="docs/compatibility.md">Compatibility</a> ·
   <a href="docs/faq.md">FAQ</a> ·
   <a href="docs/roadmap.md">Roadmap</a> ·
   <a href="docs/architecture.md">Architecture</a> ·
@@ -26,9 +28,9 @@
 ---
 
 > [!NOTE]
-> **Early Development Status:** Nyxia is in active early bringup and **cannot boot retail Xbox Series X|S games yet**.
+> **Early Development Status:** Nyxia is in active bringup (**Milestone 4B+**) and **cannot boot retail Xbox Series X|S games yet**.
 >
-> **What works today:** The `.szvd` space-saving game archive toolkit (`nyxia-pack`), the cross-platform OS abstraction layer (`nyxia-os`), and an end-to-end Vulkan 1.3 compute proof (`nyxia-app --smoke`) running on top of [Gantry](https://github.com/jdominick05/gantry) with zero Vulkan validation errors. Follow the [Roadmap](docs/roadmap.md) as we build out the `egui` desktop UI, console HLE, and D3D12 graphics bridge.
+> **What works today:** Clean-room Win64 PE32+ + D3D12 + GFX10.3 homebrew demos (`--homebrew-demo`, `--homebrew-3d-demo`) and the Vulkan 1.3 compute proof (`--smoke`) run end-to-end on [Gantry](https://github.com/jdominick05/gantry) with zero Vulkan validation errors, alongside the `.szvd` v1 game archive toolkit (`nyxia-pack`) and portable `egui` desktop shell (`nyxia-app`). Follow the [Roadmap](docs/roadmap.md) and [Compatibility Matrix](docs/compatibility.md) as we expand Win32/console HLE and shader coverage.
 
 ## Why Nyxia?
 
@@ -45,14 +47,13 @@
 
 | Area | Status | Notes |
 |---|---|---|
-| Core `.szvd` storage & CLI (`nyxia-vfs`, `nyxia-pack`) | ✅ Working | Pack, verify, inspect, extract, and create update/mod delta overlays |
-| Cross-platform OS layer (`nyxia-os`) | ✅ Working | Host memory & clock backends for Windows & Linux (plus Windows page watch; threading, audio, input & Linux `userfaultfd` planned) |
-| Vulkan 1.3 GPU smoke via Gantry (`nyxia-app --smoke`) | ✅ Working | Mounts `.szvd`, compiles GFX10.3 → SPIR-V 1.6, executes on `VkHost` cleanly |
-| Portable `egui` UI & Game Library | ✅ Working | Portable desktop shell (`nyxia-app`) with Dark & Light themes, cover art, `.szvd` browser, live packer/delta/verify GUI, and Gantry GPU self-test |
-| Console Kernel / OS HLE (`nyxia-hle`) | 🔜 Planned | Clean-room console kernel, threading, audio, input, and storage APIs |
-| D3D12 Bridge & First Game Boot (`nyxia-d3d12`) | 🔜 Planned | Command & shader bridge onto Gantry + compatibility tracking |
+| Core `.szvd` storage & CLI (`nyxia-vfs`, `nyxia-pack`) | ✅ Working | `.szvd` v1 streaming multi-threaded packer, delta overlays & whiteouts, CRC-32C + BLAKE3 Merkle integrity |
+| Cross-platform OS layer (`nyxia-os`) | ✅ Working | `HostMemory`, `PageWatch`, `HostClock`, `HostThread`, `HostEvent`/`HostSemaphore`/`HostMutex`/`AddressWaitTable`, `RingBufferAudio`, `VirtualInput` |
+| Console Kernel / OS HLE (`nyxia-hle`) | ✅ Working (Bringup) | PE32+ loader, recursive `.szvd` DLL loading, export forwarders, `DllMain` & PE static/dynamic TLS, Win64 threads/sync/heap/XInput, MSVC CRT + virtual headless `user32.dll` |
+| D3D12 & Shader Bridge (`nyxia-d3d12`) | ✅ Working (Bringup) | Win64 COM D3D12 + DXGI swapchain (`FrameSink`), Gantry RFC 0021 placed resources (`CreateHeap`/`CreatePlacedResource`), `D3D12SerializeRootSignature`, pure-Rust DXBC SM5 → SPIR-V 1.6 (+ DXIL detection), `NYXS` GFX10.3 → `gfx10-spv` shader cache |
+| Portable `egui` UI & Runtime (`nyxia-app`) | ✅ Working | 8 Dark/Light themes, List/Grid cover art, `.szvd` browser & packer, live Launch emulation viewport, `Uncapped/60/120` pacing, FidelityFX 2.x `FSR 3.1.5` / `FSR 4 INT8/FP8` upscaler seam, `--smoke`, `--homebrew-demo`, `--homebrew-3d-demo` |
 
-See [docs/roadmap.md](docs/roadmap.md) for the full milestone and platform rollout plan.
+See [docs/roadmap.md](docs/roadmap.md) for the milestone plan and [docs/compatibility.md](docs/compatibility.md) for current compatibility status.
 
 ### Desktop UI Preview
 
@@ -100,10 +101,30 @@ cargo run --release -p nyxia-pack -- extract game.szvd --overlay update.szvd -o 
 - **Bring your own legally dumped game files.** Nyxia does **not** provide games, firmware, keys, or BIOS, and does not include any DRM-bypass or decryption tools.
 - **100% clean-room open source.** Nyxia (`AGPL-3.0-or-later`) is built from scratch using public hardware and OS specifications on top of the MIT-licensed [Gantry](https://github.com/jdominick05/gantry) GPU core. Zero code, shaders, keys, or assets are taken from private runtimes or third-party emulators, and piracy is strictly unsupported.
 
-## Building from Source (Developers)
+## Verifying Official Releases (SLSA Level 3)
 
-<details>
-<summary>Quick build, test, and Vulkan smoke check commands (requires Rust 1.88+)</summary>
+Official portable release archives (`nyxia-<tag>-windows-x86_64.zip` and `nyxia-<tag>-linux-x86_64.tar.gz`) are built on GitHub-hosted runners and signed with **SLSA Build Level 3** provenance attestations. Always verify downloads before running them:
+
+```bash
+# 1. Verify SLSA Build Level 3 provenance against this repository (requires GitHub CLI `gh`)
+gh attestation verify nyxia-<tag>-windows-x86_64.zip --repo jdominick05/nyxia
+gh attestation verify nyxia-<tag>-linux-x86_64.tar.gz --repo jdominick05/nyxia
+
+# 2. Verify SHA-256 checksums against the attested SHA256SUMS.txt
+gh attestation verify SHA256SUMS.txt --repo jdominick05/nyxia
+sha256sum -c SHA256SUMS.txt --ignore-missing
+```
+
+On Windows PowerShell, you can check the SHA-256 hash with `Get-FileHash nyxia-<tag>-windows-x86_64.zip -Algorithm SHA256` and compare it against `SHA256SUMS.txt`. See [SECURITY.md](SECURITY.md) for details.
+
+## Building from Source
+
+### Prerequisites
+
+- **All platforms:** Rust **1.88+**, `git` (for fetching public MIT [Gantry](https://github.com/jdominick05/gantry) from GitHub), and a **Vulkan 1.3** driver (`VK_LAYER_KHRONOS_validation` if running with `--validation`).
+- **Linux desktop:** `libvulkan1`, `mesa-vulkan-drivers` (or your vendor Vulkan ICD), an X11 or Wayland runtime, and `xdg-desktop-portal` for native file pickers (`vulkan-tools` and `vulkan-validationlayers` are helpful for diagnostics).
+
+### Build, Test & Smoke Commands
 
 ```bash
 # Launch the portable egui desktop application
@@ -115,11 +136,13 @@ cargo test --workspace
 # Run the end-to-end .szvd + GFX10.3 -> SPIR-V 1.6 + Vulkan 1.3 smoke proof
 cargo run --release -p nyxia-app -- --smoke --device 0 --validation
 
+# Run the clean-room D3D12 and 3D Temporal GFX10.3 homebrew demos
+cargo run --release -p nyxia-app -- --homebrew-demo --validation
+cargo run --release -p nyxia-app -- --homebrew-3d-demo --validation
+
 # Render deterministic UI screenshots and check against golden PNGs
 cargo run --release -p nyxia-app -- --dump-ui-png target/visual-actual
 python3 -I tools/visual_check.py --golden-dir tests/golden --actual-dir target/visual-actual --diff-dir target/visual-diffs --max-delta 2 --max-mean-delta 0.25
 ```
 
 For crate boundaries, Mermaid architecture diagrams, and contributor setup, see [docs/architecture.md](docs/architecture.md) and [CONTRIBUTING.md](CONTRIBUTING.md).
-
-</details>
