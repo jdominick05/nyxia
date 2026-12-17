@@ -1,9 +1,11 @@
 //! Clean-room UCRT `api-ms-win-crt-time-*` HLE exports.
 
 use std::cell::UnsafeCell;
+use std::ffi::c_void;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::exports::ExportRegistry;
+use crate::kernel::abi::{win64_crt_calloc, win64_crt_malloc};
 
 use super::{EINVAL, set_errno_val};
 
@@ -363,9 +365,127 @@ unsafe extern "win64" fn win64_strftime(
     bytes.len()
 }
 
-/// Register all 9 `api-ms-win-crt-time-*` exports on `ucrtbase`.
+const MSVC_DAYS_STR: &[u8] =
+    b":Sun:Sunday:Mon:Monday:Tue:Tuesday:Wed:Wednesday:Thu:Thursday:Fri:Friday:Sat:Saturday\0";
+const MSVC_MONTHS_STR: &[u8] = b":Jan:January:Feb:February:Mar:March:Apr:April:May:May:Jun:June:Jul:July:Aug:August:Sep:September:Oct:October:Nov:November:Dec:December\0";
+
+fn alloc_narrow_copy(bytes: &[u8]) -> *mut u8 {
+    let ptr = win64_crt_malloc(bytes.len()) as *mut u8;
+    if !ptr.is_null() {
+        // SAFETY: `ptr` has `bytes.len()` writable bytes.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len()) };
+    }
+    ptr
+}
+
+fn alloc_wide_copy(ascii_with_nul: &[u8]) -> *mut u16 {
+    let byte_len = ascii_with_nul
+        .len()
+        .saturating_mul(std::mem::size_of::<u16>());
+    let ptr = win64_crt_malloc(byte_len) as *mut u16;
+    if !ptr.is_null() {
+        for (i, &b) in ascii_with_nul.iter().enumerate() {
+            // SAFETY: `i < ascii_with_nul.len()`.
+            unsafe { *ptr.add(i) = b as u16 };
+        }
+    }
+    ptr
+}
+
+unsafe extern "win64" fn win64_getdays() -> *mut u8 {
+    alloc_narrow_copy(MSVC_DAYS_STR)
+}
+
+unsafe extern "win64" fn win64_getmonths() -> *mut u8 {
+    alloc_narrow_copy(MSVC_MONTHS_STR)
+}
+
+unsafe extern "win64" fn win64_gettnames() -> *mut c_void {
+    win64_crt_calloc(1, 64) as *mut c_void
+}
+
+unsafe extern "win64" fn win64_w_getdays() -> *mut u16 {
+    alloc_wide_copy(MSVC_DAYS_STR)
+}
+
+unsafe extern "win64" fn win64_w_getmonths() -> *mut u16 {
+    alloc_wide_copy(MSVC_MONTHS_STR)
+}
+
+unsafe extern "win64" fn win64_w_gettnames() -> *mut c_void {
+    win64_crt_calloc(1, 64) as *mut c_void
+}
+
+unsafe extern "win64" fn win64_c_strftime(
+    str_dest: *mut u8,
+    maxsize: usize,
+    format: *const u8,
+    timeptr: *const CrtTm,
+    _lc_time_arg: *mut c_void,
+) -> usize {
+    // SAFETY: delegates to `strftime`.
+    unsafe { win64_strftime(str_dest, maxsize, format, timeptr) }
+}
+
+unsafe extern "win64" fn win64_c_wcsftime(
+    str_dest: *mut u16,
+    maxsize: usize,
+    format: *const u16,
+    timeptr: *const CrtTm,
+    _lc_time_arg: *mut c_void,
+) -> usize {
+    if str_dest.is_null() || maxsize == 0 || format.is_null() || timeptr.is_null() {
+        set_errno_val(EINVAL);
+        return 0;
+    }
+    let mut fmt_units = Vec::new();
+    let mut i = 0usize;
+    loop {
+        // SAFETY: caller guarantees NUL-terminated `format`.
+        let u = unsafe { *format.add(i) };
+        if u == 0 {
+            break;
+        }
+        fmt_units.push(u);
+        i += 1;
+    }
+    let fmt_str = String::from_utf16_lossy(&fmt_units);
+    let mut fmt_cstr = fmt_str.into_bytes();
+    fmt_cstr.push(0);
+
+    let mut narrow_buf = vec![0u8; maxsize.saturating_mul(4).max(256)];
+    // SAFETY: `narrow_buf` and `fmt_cstr` are valid NUL-terminated buffers.
+    let narrow_len = unsafe {
+        win64_strftime(
+            narrow_buf.as_mut_ptr(),
+            narrow_buf.len(),
+            fmt_cstr.as_ptr(),
+            timeptr,
+        )
+    };
+    if narrow_len == 0 && !fmt_units.is_empty() {
+        // SAFETY: `maxsize >= 1`.
+        unsafe { *str_dest = 0 };
+        return 0;
+    }
+    let rendered = String::from_utf8_lossy(&narrow_buf[..narrow_len]);
+    let utf16: Vec<u16> = rendered.encode_utf16().collect();
+    if utf16.len() + 1 > maxsize {
+        // SAFETY: `maxsize >= 1`.
+        unsafe { *str_dest = 0 };
+        return 0;
+    }
+    // SAFETY: bounds checked above.
+    unsafe {
+        std::ptr::copy_nonoverlapping(utf16.as_ptr(), str_dest, utf16.len());
+        *str_dest.add(utf16.len()) = 0;
+    }
+    utf16.len()
+}
+
+/// Register all 17 `api-ms-win-crt-time-*` exports on `ucrtbase`.
 pub(super) fn register(registry: &mut ExportRegistry) {
-    let fns: [(&str, usize); 9] = [
+    let fns: [(&str, usize); 17] = [
         ("_time64", win64_time64 as *const () as usize),
         ("_ftime64", win64_ftime64 as *const () as usize),
         ("_gmtime64", win64_gmtime64 as *const () as usize),
@@ -375,6 +495,14 @@ pub(super) fn register(registry: &mut ExportRegistry) {
         ("_mkgmtime64", win64_mkgmtime64 as *const () as usize),
         ("_difftime64", win64_difftime64 as *const () as usize),
         ("strftime", win64_strftime as *const () as usize),
+        ("_Getdays", win64_getdays as *const () as usize),
+        ("_Getmonths", win64_getmonths as *const () as usize),
+        ("_Gettnames", win64_gettnames as *const () as usize),
+        ("_Strftime", win64_c_strftime as *const () as usize),
+        ("_W_Getdays", win64_w_getdays as *const () as usize),
+        ("_W_Getmonths", win64_w_getmonths as *const () as usize),
+        ("_W_Gettnames", win64_w_gettnames as *const () as usize),
+        ("_Wcsftime", win64_c_wcsftime as *const () as usize),
     ];
     for (name, addr) in fns {
         registry.register_fn("ucrtbase", name, addr);

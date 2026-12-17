@@ -2,7 +2,7 @@
 
 use crate::exports::ExportRegistry;
 
-use super::{EINVAL, ERANGE, set_errno_val};
+use super::{EILSEQ, EINVAL, ERANGE, STRUNCATE, set_errno_val};
 
 fn is_c_space(b: u8) -> bool {
     matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0B | 0x0C)
@@ -342,13 +342,376 @@ unsafe extern "win64" fn win64_itoa(value: i32, buffer: *mut u8, radix: i32) -> 
     buffer
 }
 
-/// Register all 12 `api-ms-win-crt-convert-*` exports on `ucrtbase`.
+unsafe fn read_wstr_units<'a>(s: *const u16) -> &'a [u16] {
+    if s.is_null() {
+        return &[];
+    }
+    let mut len = 0usize;
+    // SAFETY: caller guarantees NUL-terminated wide string.
+    while unsafe { *s.add(len) } != 0 {
+        len += 1;
+    }
+    // SAFETY: `s` is valid for `len` `u16` elements.
+    unsafe { std::slice::from_raw_parts(s, len) }
+}
+
+unsafe fn set_wendptr(nptr: *const u16, endptr: *mut *mut u16, consumed: usize) {
+    if !endptr.is_null() {
+        let ptr = if nptr.is_null() {
+            std::ptr::null_mut()
+        } else {
+            // SAFETY: `consumed <= wcslen(nptr)`.
+            unsafe { nptr.add(consumed) }.cast_mut()
+        };
+        // SAFETY: caller guarantees `endptr` is writable when non-null.
+        unsafe { *endptr = ptr };
+    }
+}
+
+fn parse_unsigned_wide(units: &[u16], mut base: i32, allow_sign: bool) -> (u64, bool, bool, usize) {
+    let mut i = 0usize;
+    while i < units.len() && units[i] <= 0x7F && is_c_space(units[i] as u8) {
+        i += 1;
+    }
+    let mut negative = false;
+    if allow_sign && i < units.len() {
+        if units[i] == b'-' as u16 {
+            negative = true;
+            i += 1;
+        } else if units[i] == b'+' as u16 {
+            i += 1;
+        }
+    }
+
+    if base != 0 && !(2..=36).contains(&base) {
+        return (0, negative, false, 0);
+    }
+
+    let is_w_hex = |u: u16| u <= 0x7F && (u as u8).is_ascii_hexdigit();
+    if base == 0 {
+        if i + 1 < units.len()
+            && units[i] == b'0' as u16
+            && (units[i + 1] == b'x' as u16 || units[i + 1] == b'X' as u16)
+            && units.get(i + 2).copied().is_some_and(is_w_hex)
+        {
+            base = 16;
+            i += 2;
+        } else if i < units.len() && units[i] == b'0' as u16 {
+            base = 8;
+        } else {
+            base = 10;
+        }
+    } else if base == 16
+        && i + 1 < units.len()
+        && units[i] == b'0' as u16
+        && (units[i + 1] == b'x' as u16 || units[i + 1] == b'X' as u16)
+        && units.get(i + 2).copied().is_some_and(is_w_hex)
+    {
+        i += 2;
+    }
+
+    let radix = base as u64;
+    let mut acc: u64 = 0;
+    let mut overflow = false;
+    let mut any_digit = false;
+
+    while i < units.len() {
+        let u = units[i];
+        if u > 0x7F {
+            break;
+        }
+        let b = u as u8;
+        let d = match b {
+            b'0'..=b'9' => (b - b'0') as u64,
+            b'a'..=b'z' => (b - b'a' + 10) as u64,
+            b'A'..=b'Z' => (b - b'A' + 10) as u64,
+            _ => break,
+        };
+        if d >= radix {
+            break;
+        }
+        any_digit = true;
+        if !overflow {
+            if let Some(next) = acc.checked_mul(radix).and_then(|v| v.checked_add(d)) {
+                acc = next;
+            } else {
+                overflow = true;
+            }
+        }
+        i += 1;
+    }
+
+    let consumed = if any_digit { i } else { 0 };
+    (acc, negative, overflow, consumed)
+}
+
+unsafe extern "win64" fn win64_atol(nptr: *const u8) -> i32 {
+    // SAFETY: on Win64 `long` is 32-bit; delegates to `strtol`.
+    unsafe { win64_strtol(nptr, std::ptr::null_mut(), 10) }
+}
+
+unsafe extern "win64" fn win64_wcstoull(nptr: *const u16, endptr: *mut *mut u16, base: i32) -> u64 {
+    if nptr.is_null() {
+        set_errno_val(EINVAL);
+        // SAFETY: `endptr` checked inside.
+        unsafe { set_wendptr(nptr, endptr, 0) };
+        return 0;
+    }
+    if base != 0 && !(2..=36).contains(&base) {
+        set_errno_val(EINVAL);
+        // SAFETY: `endptr` checked inside.
+        unsafe { set_wendptr(nptr, endptr, 0) };
+        return 0;
+    }
+    // SAFETY: caller guarantees NUL-terminated `nptr`.
+    let units = unsafe { read_wstr_units(nptr) };
+    let (mag, negative, overflow, consumed) = parse_unsigned_wide(units, base, true);
+    // SAFETY: `consumed <= units.len()`.
+    unsafe { set_wendptr(nptr, endptr, consumed) };
+    if overflow {
+        set_errno_val(ERANGE);
+        return u64::MAX;
+    }
+    if negative { mag.wrapping_neg() } else { mag }
+}
+
+unsafe extern "win64" fn win64_wcstoul(nptr: *const u16, endptr: *mut *mut u16, base: i32) -> u32 {
+    // SAFETY: delegates to `wcstoull`.
+    let val = unsafe { win64_wcstoull(nptr, endptr, base) };
+    if val > u32::MAX as u64 {
+        set_errno_val(ERANGE);
+        u32::MAX
+    } else {
+        val as u32
+    }
+}
+
+unsafe extern "win64" fn win64_wtoi(str_ptr: *const u16) -> i32 {
+    if str_ptr.is_null() {
+        set_errno_val(EINVAL);
+        return 0;
+    }
+    // SAFETY: caller guarantees NUL-terminated `str_ptr`.
+    let units = unsafe { read_wstr_units(str_ptr) };
+    let (mag, negative, overflow, _) = parse_unsigned_wide(units, 10, true);
+    if overflow {
+        return if negative { i32::MIN } else { i32::MAX };
+    }
+    if negative {
+        if mag > (i32::MAX as u64) + 1 {
+            i32::MIN
+        } else {
+            (mag as i64).wrapping_neg() as i32
+        }
+    } else if mag > i32::MAX as u64 {
+        i32::MAX
+    } else {
+        mag as i32
+    }
+}
+
+unsafe extern "win64" fn win64_itow_s(
+    value: i32,
+    buffer: *mut u16,
+    size_in_words: usize,
+    radix: i32,
+) -> i32 {
+    if buffer.is_null() || size_in_words == 0 {
+        set_errno_val(EINVAL);
+        return EINVAL;
+    }
+    if !(2..=36).contains(&radix) {
+        // SAFETY: `size_in_words > 0`.
+        unsafe { *buffer = 0 };
+        set_errno_val(EINVAL);
+        return EINVAL;
+    }
+    let mut digits = [0u16; 34];
+    let mut idx = 0usize;
+    let is_neg = value < 0 && radix == 10;
+    let mut uval: u32 = if is_neg {
+        value.wrapping_neg() as u32
+    } else {
+        value as u32
+    };
+    let r = radix as u32;
+    loop {
+        let d = (uval % r) as u16;
+        digits[idx] = if d < 10 {
+            b'0' as u16 + d
+        } else {
+            b'a' as u16 + (d - 10)
+        };
+        idx += 1;
+        uval /= r;
+        if uval == 0 {
+            break;
+        }
+    }
+    let needed = idx + usize::from(is_neg) + 1;
+    if needed > size_in_words {
+        // SAFETY: `size_in_words > 0`.
+        unsafe { *buffer = 0 };
+        set_errno_val(ERANGE);
+        return ERANGE;
+    }
+    let mut out_idx = 0usize;
+    if is_neg {
+        // SAFETY: `out_idx < size_in_words`.
+        unsafe { *buffer.add(out_idx) = b'-' as u16 };
+        out_idx += 1;
+    }
+    while idx > 0 {
+        idx -= 1;
+        // SAFETY: `out_idx < size_in_words`.
+        unsafe { *buffer.add(out_idx) = digits[idx] };
+        out_idx += 1;
+    }
+    // SAFETY: `out_idx < size_in_words`.
+    unsafe { *buffer.add(out_idx) = 0 };
+    0
+}
+
+unsafe extern "win64" fn win64_btowc(c: i32) -> u16 {
+    if !(0..=0xFF).contains(&c) {
+        0xFFFF // WEOF
+    } else {
+        c as u16
+    }
+}
+
+fn utf16_to_utf8_bytes(units: &[u16]) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(units.len());
+    for decoded in char::decode_utf16(units.iter().copied()) {
+        let Ok(ch) = decoded else {
+            return None;
+        };
+        let mut buf = [0u8; 4];
+        out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+    }
+    Some(out)
+}
+
+unsafe extern "win64" fn win64_wcstombs(mbstr: *mut u8, wcstr: *const u16, count: usize) -> usize {
+    if wcstr.is_null() {
+        set_errno_val(EINVAL);
+        return usize::MAX;
+    }
+    // SAFETY: caller guarantees NUL-terminated `wcstr`.
+    let units = unsafe { read_wstr_units(wcstr) };
+    let Some(utf8) = utf16_to_utf8_bytes(units) else {
+        set_errno_val(EILSEQ);
+        return usize::MAX;
+    };
+    if mbstr.is_null() {
+        return utf8.len();
+    }
+    let copy_len = utf8.len().min(count);
+    if copy_len > 0 {
+        // SAFETY: `mbstr` has at least `count` writable bytes.
+        unsafe { std::ptr::copy_nonoverlapping(utf8.as_ptr(), mbstr, copy_len) };
+    }
+    if copy_len < count {
+        // SAFETY: `copy_len < count`, so `mbstr.add(copy_len)` is within buffer.
+        unsafe { *mbstr.add(copy_len) = 0 };
+    }
+    copy_len
+}
+
+unsafe extern "win64" fn win64_wcstombs_s(
+    p_return_value: *mut usize,
+    mbstr: *mut u8,
+    size_in_bytes: usize,
+    wcstr: *const u16,
+    count: usize,
+) -> i32 {
+    if !p_return_value.is_null() {
+        // SAFETY: `p_return_value` is non-null.
+        unsafe { *p_return_value = 0 };
+    }
+    if wcstr.is_null()
+        || (mbstr.is_null() && size_in_bytes > 0)
+        || (!mbstr.is_null() && size_in_bytes == 0)
+    {
+        if !mbstr.is_null() && size_in_bytes > 0 {
+            // SAFETY: `size_in_bytes > 0`.
+            unsafe { *mbstr = 0 };
+        }
+        set_errno_val(EINVAL);
+        return EINVAL;
+    }
+    // SAFETY: caller guarantees NUL-terminated `wcstr`.
+    let units = unsafe { read_wstr_units(wcstr) };
+    let Some(utf8) = utf16_to_utf8_bytes(units) else {
+        if !mbstr.is_null() && size_in_bytes > 0 {
+            // SAFETY: `size_in_bytes > 0`.
+            unsafe { *mbstr = 0 };
+        }
+        set_errno_val(EILSEQ);
+        return EILSEQ;
+    };
+
+    if mbstr.is_null() {
+        if !p_return_value.is_null() {
+            // SAFETY: `p_return_value` is non-null.
+            unsafe { *p_return_value = utf8.len() + 1 };
+        }
+        return 0;
+    }
+
+    const TRUNCATE: usize = usize::MAX;
+    if count == TRUNCATE {
+        let mut copy_len = utf8.len().min(size_in_bytes - 1);
+        while copy_len > 0 && (utf8[copy_len] & 0xC0) == 0x80 && copy_len < utf8.len() {
+            copy_len -= 1;
+        }
+        if copy_len > 0 {
+            // SAFETY: `copy_len < size_in_bytes`.
+            unsafe { std::ptr::copy_nonoverlapping(utf8.as_ptr(), mbstr, copy_len) };
+        }
+        // SAFETY: `copy_len < size_in_bytes`.
+        unsafe { *mbstr.add(copy_len) = 0 };
+        if !p_return_value.is_null() {
+            // SAFETY: `p_return_value` is non-null.
+            unsafe { *p_return_value = copy_len + 1 };
+        }
+        if utf8.len() >= size_in_bytes {
+            return STRUNCATE;
+        }
+        return 0;
+    }
+
+    let copy_len = count.min(utf8.len());
+    if copy_len >= size_in_bytes {
+        // SAFETY: `size_in_bytes > 0`.
+        unsafe { *mbstr = 0 };
+        set_errno_val(ERANGE);
+        return ERANGE;
+    }
+    if copy_len > 0 {
+        // SAFETY: `copy_len < size_in_bytes`.
+        unsafe { std::ptr::copy_nonoverlapping(utf8.as_ptr(), mbstr, copy_len) };
+    }
+    // SAFETY: `copy_len < size_in_bytes`.
+    unsafe { *mbstr.add(copy_len) = 0 };
+    if !p_return_value.is_null() {
+        // SAFETY: `p_return_value` is non-null.
+        unsafe { *p_return_value = copy_len + 1 };
+    }
+    0
+}
+
+/// Register all 20 `api-ms-win-crt-convert-*` exports on `ucrtbase`.
 pub(super) fn register(registry: &mut ExportRegistry) {
-    let fns: [(&str, usize); 12] = [
+    let fns: [(&str, usize); 20] = [
         ("atoi", win64_atoi as *const () as usize),
+        ("atol", win64_atol as *const () as usize),
         ("atof", win64_atof as *const () as usize),
         ("atoll", win64_atoll as *const () as usize),
         ("_itoa", win64_itoa as *const () as usize),
+        ("_itow_s", win64_itow_s as *const () as usize),
+        ("_wtoi", win64_wtoi as *const () as usize),
+        ("btowc", win64_btowc as *const () as usize),
         ("strtol", win64_strtol as *const () as usize),
         ("strtoll", win64_strtoll as *const () as usize),
         ("strtoul", win64_strtoul as *const () as usize),
@@ -357,6 +720,10 @@ pub(super) fn register(registry: &mut ExportRegistry) {
         ("_strtoui64", win64_strtoull as *const () as usize),
         ("strtod", win64_strtod as *const () as usize),
         ("strtof", win64_strtof as *const () as usize),
+        ("wcstombs", win64_wcstombs as *const () as usize),
+        ("wcstombs_s", win64_wcstombs_s as *const () as usize),
+        ("wcstoul", win64_wcstoul as *const () as usize),
+        ("wcstoull", win64_wcstoull as *const () as usize),
     ];
     for (name, addr) in fns {
         registry.register_fn("ucrtbase", name, addr);

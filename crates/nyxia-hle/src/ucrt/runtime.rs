@@ -2,11 +2,17 @@
 
 use std::cell::Cell;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicI32, AtomicU32, AtomicUsize, Ordering};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::exports::ExportRegistry;
+use crate::kernel::KernelContext;
 
-use super::{EINVAL, errno_ptr, set_errno_val};
+use super::{
+    EACCES, EAGAIN, EBADF, EILSEQ, EINVAL, ENOENT, ENOMEM, ENOTDIR, ERANGE, EROFS, STRUNCATE,
+    errno_ptr, set_errno_val,
+};
 
 type ComparFn = unsafe extern "win64" fn(*const u8, *const u8) -> i32;
 
@@ -270,19 +276,180 @@ unsafe extern "win64" fn win64_set_invalid_parameter_handler(handler: usize) -> 
     INVALID_PARAM_HANDLER.swap(handler, Ordering::Relaxed)
 }
 
-/// Register `crt-utility` (4), `crt-locale` (2), `crt-heap` (1), and `crt-runtime` (9) exports.
+static NEW_HANDLER: AtomicUsize = AtomicUsize::new(0);
+static QUICK_EXIT_HANDLERS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+static RAND_S_COUNTER: AtomicU64 = AtomicU64::new(0x9E37_79B9_7F4A_7C15);
+
+pub(crate) fn get_new_handler() -> usize {
+    NEW_HANDLER.load(Ordering::SeqCst)
+}
+
+unsafe extern "win64" fn win64_set_new_handler(handler: usize) -> usize {
+    NEW_HANDLER.swap(handler, Ordering::SeqCst)
+}
+
+/// MSVC `_onexit_table_t` (`#[repr(C)]`).
+#[repr(C)]
+pub struct CrtOnexitTable {
+    /// Pointer to first entry.
+    pub first: *mut usize,
+    /// Pointer one past last populated entry.
+    pub last: *mut usize,
+    /// Pointer one past allocated capacity.
+    pub end: *mut usize,
+}
+
+unsafe extern "win64" fn win64_execute_onexit_table(table: *mut CrtOnexitTable) -> i32 {
+    if table.is_null() {
+        set_errno_val(EINVAL);
+        return -1;
+    }
+    // SAFETY: `table` is non-null.
+    let first = unsafe { (*table).first };
+    // SAFETY: `table` is non-null.
+    let last = unsafe { (*table).last };
+    if !first.is_null() && !last.is_null() && (last as usize) > (first as usize) {
+        let byte_len = (last as usize) - (first as usize);
+        let count = byte_len / std::mem::size_of::<usize>();
+        for i in (0..count).rev() {
+            // SAFETY: `i < count` lies within `[first, last)`.
+            let fn_ptr = unsafe { *first.add(i) };
+            if fn_ptr != 0 && fn_ptr != usize::MAX {
+                // SAFETY: caller populated `_onexit_table_t` with valid Win64 `_PVFV` pointers.
+                let func: unsafe extern "win64" fn() -> i32 =
+                    unsafe { std::mem::transmute(fn_ptr) };
+                // SAFETY: invoking registered onexit function in LIFO order.
+                let _ = unsafe { func() };
+            }
+        }
+    }
+    // SAFETY: `table` is non-null.
+    unsafe {
+        (*table).first = std::ptr::null_mut();
+        (*table).last = std::ptr::null_mut();
+        (*table).end = std::ptr::null_mut();
+    }
+    0
+}
+
+unsafe extern "win64" fn win64_crt_at_quick_exit(func: usize) -> i32 {
+    if func == 0 {
+        set_errno_val(EINVAL);
+        return -1;
+    }
+    let mut guard = QUICK_EXIT_HANDLERS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard.push(func);
+    0
+}
+
+unsafe extern "win64" fn win64_rand_s(random_value: *mut u32) -> i32 {
+    if random_value.is_null() {
+        set_errno_val(EINVAL);
+        return EINVAL;
+    }
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0u64, |d| d.as_nanos() as u64);
+    let seq = RAND_S_COUNTER.fetch_add(0x9E37_79B9_7F4A_7C15, Ordering::Relaxed);
+    let mut x = nanos ^ seq ^ (random_value as usize as u64);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^= x >> 31;
+    // SAFETY: `random_value` is non-null.
+    unsafe { *random_value = (x >> 16) as u32 };
+    0
+}
+
+unsafe extern "win64" fn win64_strerror(errnum: i32) -> *mut u8 {
+    let msg: &'static [u8] = match errnum {
+        0 => b"No error\0",
+        ENOENT => b"No such file or directory\0",
+        EBADF => b"Bad file descriptor\0",
+        EAGAIN => b"Resource temporarily unavailable\0",
+        ENOMEM => b"Not enough space\0",
+        EACCES => b"Permission denied\0",
+        ENOTDIR => b"Not a directory\0",
+        EINVAL => b"Invalid argument\0",
+        EROFS => b"Read-only file system\0",
+        ERANGE => b"Result too large\0",
+        EILSEQ => b"Illegal byte sequence\0",
+        STRUNCATE => b"String was truncated\0",
+        _ => b"Unknown error\0",
+    };
+    msg.as_ptr().cast_mut()
+}
+
+unsafe extern "win64" fn win64_invoke_watson(
+    _expression: *const u16,
+    _function_name: *const u16,
+    _file_name: *const u16,
+    _line_number: u32,
+    _reserved: usize,
+) {
+    // Clean-room no-op to avoid terminating host test runners.
+}
+
+unsafe extern "win64" fn win64_wassert(_message: *const u16, _file: *const u16, _line: u32) {
+    // Clean-room no-op to avoid terminating host test runners.
+}
+
+unsafe extern "win64" fn win64_beginthreadex(
+    _security: usize,
+    stack_size: u32,
+    start_address: usize,
+    arglist: usize,
+    initflag: u32,
+    thrdaddr: *mut u32,
+) -> usize {
+    if start_address == 0 {
+        set_errno_val(EINVAL);
+        return 0;
+    }
+    let Some(ctx) = KernelContext::current() else {
+        set_errno_val(EAGAIN);
+        return 0;
+    };
+    // SAFETY: caller guarantees `start_address` is valid Win64 thread entry code.
+    match unsafe { ctx.create_thread(stack_size as usize, start_address, arglist, initflag) } {
+        Ok((handle, tid)) => {
+            if !thrdaddr.is_null() {
+                // SAFETY: `thrdaddr` is non-null and writable per Win64 contract.
+                unsafe { *thrdaddr = tid };
+            }
+            handle as usize
+        }
+        Err(_) => {
+            set_errno_val(EAGAIN);
+            0
+        }
+    }
+}
+
+unsafe extern "win64" fn win64_endthreadex(_retval: u32) {
+    // Clean-room return without aborting host test process.
+}
+
+/// Register `crt-utility`, `crt-locale`, `crt-heap`, and `crt-runtime` exports.
 pub(super) fn register(registry: &mut ExportRegistry) {
-    let fns: [(&str, usize); 16] = [
+    let fns: [(&str, usize); 25] = [
         ("qsort", win64_qsort as *const () as usize),
         ("bsearch", win64_bsearch as *const () as usize),
         ("rand", win64_rand as *const () as usize),
         ("srand", win64_srand as *const () as usize),
+        ("rand_s", win64_rand_s as *const () as usize),
+        ("strerror", win64_strerror as *const () as usize),
         (
             "_configthreadlocale",
             win64_configthreadlocale as *const () as usize,
         ),
         ("localeconv", win64_localeconv as *const () as usize),
         ("_set_new_mode", win64_set_new_mode as *const () as usize),
+        (
+            "_set_new_handler",
+            win64_set_new_handler as *const () as usize,
+        ),
         ("_errno", win64_errno as *const () as usize),
         ("_get_errno", win64_get_errno as *const () as usize),
         ("_set_errno", win64_set_errno as *const () as usize),
@@ -307,6 +474,18 @@ pub(super) fn register(registry: &mut ExportRegistry) {
             "_set_invalid_parameter_handler",
             win64_set_invalid_parameter_handler as *const () as usize,
         ),
+        (
+            "_execute_onexit_table",
+            win64_execute_onexit_table as *const () as usize,
+        ),
+        (
+            "_crt_at_quick_exit",
+            win64_crt_at_quick_exit as *const () as usize,
+        ),
+        ("_invoke_watson", win64_invoke_watson as *const () as usize),
+        ("_wassert", win64_wassert as *const () as usize),
+        ("_beginthreadex", win64_beginthreadex as *const () as usize),
+        ("_endthreadex", win64_endthreadex as *const () as usize),
     ];
     for (name, addr) in fns {
         registry.register_fn("ucrtbase", name, addr);
