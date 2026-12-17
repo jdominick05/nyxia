@@ -735,9 +735,27 @@ mod win_tls {
         {
             let region_end = (mbi.base_address as usize).saturating_add(mbi.region_size);
             let avail_bytes = region_end.saturating_sub(old_ptr as usize);
-            return (avail_bytes / 8).min(256);
+            // Windows does not expose a public size query for `gs:[0x58]` (`HeapSize` faults on
+            // interior `TLS_VECTOR` pointers), so cap at 32 host static-TLS slots within the
+            // `VirtualQuery`-verified `MEM_COMMIT` readable region.
+            return (avail_bytes / 8).min(32);
         }
         0
+    }
+
+    /// Copy `count` pointer slots from `src` (`gs:[0x58]`) into `dst` without requiring 8-byte
+    /// alignment on `src`.
+    ///
+    /// # Safety
+    ///
+    /// `src` must be readable for `count` `usize`-sized slots (guaranteed either by
+    /// `ACTIVE_GUEST_TLS_LEN` for an outer `ActiveTlsTable.table` allocation or by
+    /// `probe_host_tls_slot_count`'s `VirtualQuery` `MEM_COMMIT` region bound).
+    unsafe fn copy_host_tls_slots(src: *const *mut u8, dst: &mut [*mut u8], count: usize) {
+        for (i, slot) in dst[..count].iter_mut().enumerate() {
+            // SAFETY: Caller guarantees `src.add(i)` is within the readable `count`-slot range.
+            *slot = unsafe { std::ptr::read_unaligned(src.add(i)) };
+        }
     }
 
     pub fn enter_guest_static_tls(
@@ -791,14 +809,10 @@ mod win_tls {
         }
         let mut new_table = vec![std::ptr::null_mut::<u8>(); table_len].into_boxed_slice();
         if copy_slots > 0 && !old_ptr.is_null() {
-            // SAFETY: `copy_slots` was bounds-checked against `ACTIVE_GUEST_TLS_LEN` or
-            // `VirtualQuery` committed region size; `read_unaligned` avoids UB if host
-            // `gs:[0x58]` is less than 8-byte aligned.
-            unsafe {
-                for (i, dst) in new_table[..copy_slots].iter_mut().enumerate() {
-                    *dst = std::ptr::read_unaligned(old_ptr.add(i));
-                }
-            }
+            // SAFETY: `copy_slots` is bounded by `ACTIVE_GUEST_TLS_LEN` (for an outer Rust
+            // `ActiveTlsTable.table`) or by `probe_host_tls_slot_count`'s `VirtualQuery`
+            // `MEM_COMMIT` region bound (capped at 32 slots).
+            unsafe { copy_host_tls_slots(old_ptr, &mut new_table, copy_slots) };
         }
 
         let mut blocks = Vec::with_capacity(templates.len());
@@ -890,14 +904,10 @@ mod win_tls {
             if active.swapped {
                 new_table[..active.table.len()].copy_from_slice(&active.table);
             } else if copy_slots > 0 && !old_ptr_for_copy.is_null() {
-                // SAFETY: `copy_slots` was bounds-checked against `ACTIVE_GUEST_TLS_LEN` or
-                // `VirtualQuery` committed region size; `read_unaligned` avoids UB if host
-                // `gs:[0x58]` is less than 8-byte aligned.
-                unsafe {
-                    for (i, dst) in new_table[..copy_slots].iter_mut().enumerate() {
-                        *dst = std::ptr::read_unaligned(old_ptr_for_copy.add(i));
-                    }
-                }
+                // SAFETY: `copy_slots` is bounded by `ACTIVE_GUEST_TLS_LEN` (for an outer Rust
+                // `ActiveTlsTable.table`) or by `probe_host_tls_slot_count`'s `VirtualQuery`
+                // `MEM_COMMIT` region bound (capped at 32 slots).
+                unsafe { copy_host_tls_slots(old_ptr_for_copy, &mut new_table, copy_slots) };
             }
             populate_missing_blocks(templates, &mut new_table, &mut active.blocks)?;
 
