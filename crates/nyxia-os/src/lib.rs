@@ -16,6 +16,8 @@ pub mod watch;
 
 #[cfg(target_os = "linux")]
 pub mod linux;
+#[cfg(target_os = "macos")]
+pub mod macos;
 #[cfg(windows)]
 pub mod windows;
 
@@ -39,6 +41,8 @@ pub use watch::{PageWatch, WatchCallback, WatchHandle};
 
 #[cfg(target_os = "linux")]
 pub use linux::{LinuxClock, LinuxMemory, LinuxPageWatch};
+#[cfg(target_os = "macos")]
+pub use macos::{DarwinClock, DarwinMemory, DarwinPageWatch};
 #[cfg(windows)]
 pub use windows::{WindowsClock, WindowsMemory, WindowsPageWatch};
 
@@ -53,6 +57,10 @@ pub fn default_memory() -> Box<dyn HostMemory> {
     {
         Box::new(LinuxMemory::new())
     }
+    #[cfg(target_os = "macos")]
+    {
+        Box::new(DarwinMemory::new())
+    }
 }
 
 /// Return the default platform [`PageWatch`] implementation.
@@ -65,6 +73,10 @@ pub fn default_page_watch() -> Box<dyn PageWatch> {
     #[cfg(target_os = "linux")]
     {
         Box::new(LinuxPageWatch::new())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Box::new(DarwinPageWatch::new())
     }
 }
 
@@ -79,6 +91,10 @@ pub fn default_clock() -> Box<dyn HostClock> {
     {
         Box::new(LinuxClock::new())
     }
+    #[cfg(target_os = "macos")]
+    {
+        Box::new(DarwinClock::new())
+    }
 }
 
 /// Return the default platform [`HostThread`] implementation.
@@ -86,3 +102,6 @@ pub fn default_clock() -> Box<dyn HostClock> {
 pub fn default_thread() -> Box<dyn HostThread> {
     Box::new(StdHostThread::new())
 }
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+compile_error!("nyxia-os supports Windows, Linux, and macOS targets");

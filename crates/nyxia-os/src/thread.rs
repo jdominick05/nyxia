@@ -137,6 +137,28 @@ fn apply_os_thread_name(name: &str) {
             libc::prctl(libc::PR_SET_NAME, buf.as_ptr() as libc::c_ulong, 0, 0, 0);
         }
     }
+    #[cfg(target_os = "macos")]
+    {
+        // macOS pthread_setname_np sets the calling thread's name from a
+        // NUL-terminated C string; MAXTHREADNAMESIZE is 64 bytes including the
+        // NUL terminator, leaving at most 63 bytes of content. Truncate on a
+        // UTF-8 character boundary so multi-byte sequences are never split.
+        const MAX_NAME_BYTES: usize = 63;
+        let mut buf = [0u8; MAX_NAME_BYTES + 1];
+        let bytes = name.as_bytes();
+        let mut copy_len = bytes.len().min(MAX_NAME_BYTES);
+        while copy_len > 0 && !name.is_char_boundary(copy_len) {
+            copy_len -= 1;
+        }
+        for (idx, &b) in bytes[..copy_len].iter().enumerate() {
+            buf[idx] = if b == 0 { b'_' } else { b };
+        }
+        // SAFETY: `buf` is a zero-initialized 64-byte buffer holding at most 63
+        // content bytes followed by a NUL terminator, passed to pthread_setname_np.
+        unsafe {
+            libc::pthread_setname_np(buf.as_ptr().cast::<libc::c_char>());
+        }
+    }
 }
 
 impl HostThread for StdHostThread {
