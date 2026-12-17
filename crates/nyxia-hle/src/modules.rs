@@ -1009,11 +1009,12 @@ pub struct LaunchPlan {
     pub entry_module_name: String,
     /// Ordered `DllMain(DLL_PROCESS_ATTACH)` initialization list (dependencies before dependents).
     pub dll_main_init_order: Vec<String>,
-    /// Full topological module order (including the entry executable).
+    /// Full topological module order for the eager startup closure (including the entry executable).
     pub module_load_order: Vec<String>,
     /// Any dependency cycle edges `(dependent, dependency)` broken deterministically.
     pub broken_cycles: Vec<(String, String)>,
-    /// Per-module planned load metadata, ordered by `module_load_order`.
+    /// Per-module planned load metadata: eager modules in `module_load_order` followed
+    /// by any delay-load-only VFS siblings in discovery order.
     pub modules: Vec<PlannedModule>,
     /// Sum of declared `SizeOfImage` across all modules in the eager closure.
     pub total_image_footprint: usize,
