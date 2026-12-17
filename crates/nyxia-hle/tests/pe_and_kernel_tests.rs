@@ -1029,13 +1029,36 @@ fn crt_kernel32_and_virtual_user32_hle_work_end_to_end() {
     abi::win64_exit_process(42);
     assert_eq!(ctx.exit_code(), Some(42));
 
-    // ExitProcess inside run_guest_entry unwinds without executing following code
-    let exit_rc = nyxia_hle::kernel::run_guest_entry(|| {
-        abi::win64_exit_process(77);
-        unreachable!("ExitProcess must unwind before reaching sentinel");
-    });
-    assert_eq!(exit_rc, 77);
-    assert_eq!(ctx.exit_code(), Some(77));
+    // ExitProcess from real mapped guest machine code (no .pdata/DWARF) transfers control
+    // cleanly via non-unwinding landing pad without reaching trailing `ud2` sentinel.
+    #[cfg(target_arch = "x86_64")]
+    {
+        use nyxia_os::{MemoryProtection, default_memory as os_default_memory};
+        let mem = os_default_memory();
+        let region = mem.reserve(65536, 65536).expect("reserve RX page");
+        mem.commit(&region, 0, 4096, MemoryProtection::ReadWrite)
+            .expect("commit RW");
+        let exit_fn = abi::win64_exit_process as *const () as u64;
+        let mut code = Vec::new();
+        code.extend_from_slice(&[0x48, 0x83, 0xEC, 0x28]); // sub rsp, 0x28
+        code.extend_from_slice(&[0xB9]); // mov ecx, 77
+        code.extend_from_slice(&77u32.to_le_bytes());
+        code.extend_from_slice(&[0x48, 0xB8]); // mov rax, imm64
+        code.extend_from_slice(&exit_fn.to_le_bytes());
+        code.extend_from_slice(&[0xFF, 0xD0]); // call rax
+        code.extend_from_slice(&[0x0F, 0x0B]); // ud2 (must never execute!)
+        unsafe {
+            std::ptr::copy_nonoverlapping(code.as_ptr(), region.base() as *mut u8, code.len());
+        }
+        mem.protect(&region, 0, 4096, MemoryProtection::ExecuteRead)
+            .expect("protect RX");
+        let guest_entry: unsafe extern "win64" fn() -> u64 =
+            unsafe { std::mem::transmute(region.base()) };
+        let exit_rc = nyxia_hle::kernel::run_guest_entry(|| unsafe { guest_entry() });
+        assert_eq!(exit_rc, 77);
+        assert_eq!(ctx.exit_code(), Some(77));
+        mem.free(region).expect("free RX page");
+    }
 
     // Virtual headless user32.dll window & message loop with counting WNDPROC
     use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};

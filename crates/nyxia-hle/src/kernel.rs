@@ -461,33 +461,91 @@ pub struct KernelContext {
     unhandled_exception_filter: std::sync::atomic::AtomicUsize,
 }
 
-/// Panic payload used by `ExitProcess` to unwind guest execution back to the entry boundary.
-#[derive(Clone, Copy, Debug)]
-pub struct GuestExitCode(pub u32);
-
-thread_local! {
-    static IN_GUEST_ENTRY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+/// Saved register state for non-unwinding `ExitProcess` transfer back to [`run_guest_entry`].
+#[repr(C)]
+#[derive(Default)]
+struct GuestJumpBuf {
+    rbx: u64,
+    rbp: u64,
+    rdi: u64,
+    rsi: u64,
+    r12: u64,
+    r13: u64,
+    r14: u64,
+    r15: u64,
+    rsp: u64,
+    rip: u64,
 }
 
-/// Run a guest entry closure inside an `ExitProcess` unwind boundary.
+#[cfg(target_arch = "x86_64")]
+std::arch::global_asm!(
+    ".global nyxia_hle_setjmp",
+    "nyxia_hle_setjmp:",
+    "mov [rcx + 0], rbx",
+    "mov [rcx + 8], rbp",
+    "mov [rcx + 16], rdi",
+    "mov [rcx + 24], rsi",
+    "mov [rcx + 32], r12",
+    "mov [rcx + 40], r13",
+    "mov [rcx + 48], r14",
+    "mov [rcx + 56], r15",
+    "lea rax, [rsp + 8]",
+    "mov [rcx + 64], rax",
+    "mov rax, [rsp]",
+    "mov [rcx + 72], rax",
+    "xor eax, eax",
+    "ret",
+    ".global nyxia_hle_longjmp",
+    "nyxia_hle_longjmp:",
+    "mov rbx, [rcx + 0]",
+    "mov rbp, [rcx + 8]",
+    "mov rdi, [rcx + 16]",
+    "mov rsi, [rcx + 24]",
+    "mov r12, [rcx + 32]",
+    "mov r13, [rcx + 40]",
+    "mov r14, [rcx + 48]",
+    "mov r15, [rcx + 56]",
+    "mov rsp, [rcx + 64]",
+    "mov eax, 1",
+    "jmp qword ptr [rcx + 72]",
+);
+
+#[cfg(target_arch = "x86_64")]
+unsafe extern "win64" {
+    fn nyxia_hle_setjmp(buf: *mut GuestJumpBuf) -> u32;
+    fn nyxia_hle_longjmp(buf: *const GuestJumpBuf) -> !;
+}
+
+thread_local! {
+    static GUEST_EXIT_ENV: std::cell::Cell<*mut GuestJumpBuf> =
+        const { std::cell::Cell::new(std::ptr::null_mut()) };
+    static GUEST_EXIT_CODE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Run a guest entry closure inside an `ExitProcess` non-unwinding landing pad.
 pub fn run_guest_entry<F: FnOnce() -> u64>(f: F) -> u64 {
-    struct ResetGuard(bool);
-    impl Drop for ResetGuard {
-        fn drop(&mut self) {
-            IN_GUEST_ENTRY.with(|c| c.set(self.0));
-        }
-    }
-    let prev = IN_GUEST_ENTRY.with(|c| c.replace(true));
-    let _guard = ResetGuard(prev);
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
-        Ok(val) => val,
-        Err(payload) => {
-            if let Some(code) = payload.downcast_ref::<GuestExitCode>() {
-                u64::from(code.0)
-            } else {
-                std::panic::resume_unwind(payload);
+    #[cfg(target_arch = "x86_64")]
+    {
+        struct ResetGuard(*mut GuestJumpBuf);
+        impl Drop for ResetGuard {
+            fn drop(&mut self) {
+                GUEST_EXIT_ENV.with(|c| c.set(self.0));
             }
         }
+        let mut buf = GuestJumpBuf::default();
+        let prev = GUEST_EXIT_ENV.with(|c| c.replace(&mut buf as *mut GuestJumpBuf));
+        let _guard = ResetGuard(prev);
+        // SAFETY: `buf` is stack-pinned for the duration of `run_guest_entry` and
+        // `nyxia_hle_setjmp` returns 0 on initial setup and 1 when jumped to by `ExitProcess`.
+        if unsafe { nyxia_hle_setjmp(&mut buf) } == 0 {
+            f()
+        } else {
+            u64::from(GUEST_EXIT_CODE.with(|c| c.get()))
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        f()
     }
 }
 
@@ -1237,7 +1295,7 @@ impl KernelContext {
                     // SAFETY: caller guarantees `start_address` is valid `extern "win64" fn(usize) -> u32`.
                     let entry: unsafe extern "win64" fn(usize) -> u32 =
                         unsafe { std::mem::transmute(start_address) };
-                    let code = unsafe { entry(parameter) };
+                    let code = run_guest_entry(|| u64::from(unsafe { entry(parameter) })) as u32;
                     state_child.exit_code.store(code, Ordering::Release);
                 }),
             )
@@ -3443,13 +3501,19 @@ pub mod abi {
     }
 
     /// Win64 ABI thunk for `kernel32!ExitProcess` (records exit code in [`KernelContext`] and
-    /// unwinds guest execution when inside a [`run_guest_entry`] boundary).
-    pub extern "win64-unwind" fn win64_exit_process(u_exit_code: u32) {
+    /// transfers control back to the active [`run_guest_entry`] landing pad).
+    pub extern "win64" fn win64_exit_process(u_exit_code: u32) {
         if let Some(ctx) = KernelContext::current() {
             *ctx.exit_code.lock().unwrap_or_else(|e| e.into_inner()) = Some(u_exit_code);
         }
-        if IN_GUEST_ENTRY.with(|c| c.get()) {
-            std::panic::panic_any(GuestExitCode(u_exit_code));
+        #[cfg(target_arch = "x86_64")]
+        {
+            let env = GUEST_EXIT_ENV.with(|c| c.get());
+            if !env.is_null() {
+                GUEST_EXIT_CODE.with(|c| c.set(u_exit_code));
+                // SAFETY: `env` points to a live stack-pinned `GuestJumpBuf` in `run_guest_entry`.
+                unsafe { nyxia_hle_longjmp(env) };
+            }
         }
     }
 
