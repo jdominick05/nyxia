@@ -1,0 +1,151 @@
+name: Release (SLSA Level 3)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Build and package portable archives without attesting or publishing a GitHub Release"
+        type: boolean
+        required: false
+        default: true
+
+permissions: {}
+
+jobs:
+  build-windows:
+    name: build-windows
+    runs-on: windows-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - name: Determine release tag
+        id: tag
+        shell: pwsh
+        run: |
+          if ("${{ github.ref_type }}" -eq "tag") {
+            $tag = "${{ github.ref_name }}"
+          } else {
+            $shortSha = "${{ github.sha }}".Substring(0, 7)
+            $tag = "dev-$shortSha"
+          }
+          "value=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+      - name: Build release binaries (nyxia-app, nyxia-pack)
+        shell: pwsh
+        run: cargo build --release --locked -p nyxia-app -p nyxia-pack
+
+      - name: Package portable Windows archive
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.tag.outputs.value }}"
+          $stage = "staging/nyxia-$tag-windows-x86_64"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item "target/release/nyxia-app.exe" "$stage/"
+          Copy-Item "target/release/nyxia-pack.exe" "$stage/"
+          Copy-Item "LICENSE", "README.md", "THIRD_PARTY.md" "$stage/"
+          if (Test-Path "titles/nyxia-bench.szvd") {
+            New-Item -ItemType Directory -Force -Path "$stage/titles" | Out-Null
+            Copy-Item "titles/nyxia-bench.szvd" "$stage/titles/"
+          }
+          New-Item -ItemType Directory -Force -Path "out" | Out-Null
+          Compress-Archive -Path "$stage/*" -DestinationPath "out/nyxia-$tag-windows-x86_64.zip" -CompressionLevel Optimal
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-windows
+          path: out/nyxia-*-windows-x86_64.zip
+          if-no-files-found: error
+
+  build-linux:
+    name: build-linux
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - name: Determine release tag
+        id: tag
+        run: |
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            TAG="${{ github.ref_name }}"
+          else
+            TAG="dev-${GITHUB_SHA::7}"
+          fi
+          echo "value=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Build release binaries (nyxia-app, nyxia-pack)
+        run: cargo build --release --locked -p nyxia-app -p nyxia-pack
+
+      - name: Package portable Linux archive
+        run: |
+          TAG="${{ steps.tag.outputs.value }}"
+          STAGE="staging/nyxia-${TAG}-linux-x86_64"
+          mkdir -p "${STAGE}" out
+          cp target/release/nyxia-app "${STAGE}/"
+          cp target/release/nyxia-pack "${STAGE}/"
+          cp LICENSE README.md THIRD_PARTY.md "${STAGE}/"
+          if [ -f "titles/nyxia-bench.szvd" ]; then
+            mkdir -p "${STAGE}/titles"
+            cp titles/nyxia-bench.szvd "${STAGE}/titles/"
+          fi
+          tar -C staging -czf "out/nyxia-${TAG}-linux-x86_64.tar.gz" "nyxia-${TAG}-linux-x86_64"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-linux
+          path: out/nyxia-*-linux-x86_64.tar.gz
+          if-no-files-found: error
+
+  release:
+    name: release
+    runs-on: ubuntu-24.04
+    needs: [build-windows, build-linux]
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd dist
+          sha256sum nyxia-*.zip nyxia-*.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Attest build provenance (SLSA Build Level 3)
+        if: github.event_name == 'push'
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d92929409be # v2
+        with:
+          subject-path: |
+            dist/*.zip
+            dist/*.tar.gz
+            dist/SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ github.ref_name }}"
+          ARGS=("$TAG" dist/* --generate-notes)
+          if [[ "$TAG" == *-* ]]; then
+            ARGS+=(--prerelease)
+          fi
+          gh release create "${ARGS[@]}"
