@@ -1092,9 +1092,103 @@ pub fn build_bench_io_nyxs() -> Vec<u8> {
     standard_bench_nyxs(&w, 0, 0, true)
 }
 
+/// Emit a ray-sphere intersection test gated on `aabb_hit` (`v36 == 1`),
+/// `disc > 0.0`, `t_hit > 0.0`, and `t_hit < best_t` (`v37`), normalizing
+/// `N = (P - S) * rsqrt(r^2)` and updating `best_t` and `(v20, v21, v22)`.
+fn emit_bvh_sphere_test(w: &mut Vec<u32>, srv_offset: u32, albedo: [f32; 3]) {
+    w.extend(mubuf_off(0x0C, 6, 0, 12, srv_offset));
+    w.extend(mubuf_off(0x0C, 7, 0, 12, srv_offset + 4));
+    w.extend(mubuf_off(0x0C, 8, 0, 12, srv_offset + 8));
+    w.extend(mubuf_off(0x0C, 9, 0, 12, srv_offset + 12));
+    w.push(S_WAITCNT_ZERO);
+
+    // OC = O - S = (-sx, 0.55 - sy, 2.8 - sz) -> (v24, v25, v26)
+    w.push(vop2(0x08, 24, 6, F_NEG_ONE));
+    w.push(vop1(0x01, 40, LITERAL));
+    w.push(0.55f32.to_bits());
+    w.push(vop2(0x04, 25, 7, vgpr(40)));
+    w.push(vop1(0x01, 40, LITERAL));
+    w.push(2.8f32.to_bits());
+    w.push(vop2(0x04, 26, 8, vgpr(40)));
+
+    // b = dot(OC, D) -> v27; c = dot(OC, OC) - r^2 -> v28; disc = b^2 - c -> v29
+    w.push(vop2(0x08, 27, 24, vgpr(12)));
+    w.push(vop2(0x08, 40, 25, vgpr(13)));
+    w.push(vop2(0x03, 27, 27, vgpr(40)));
+    w.push(vop2(0x08, 40, 26, vgpr(14)));
+    w.push(vop2(0x03, 27, 27, vgpr(40)));
+
+    w.push(vop2(0x08, 28, 24, vgpr(24)));
+    w.push(vop2(0x08, 40, 25, vgpr(25)));
+    w.push(vop2(0x03, 28, 28, vgpr(40)));
+    w.push(vop2(0x08, 40, 26, vgpr(26)));
+    w.push(vop2(0x03, 28, 28, vgpr(40)));
+    w.push(vop2(0x04, 28, 9, vgpr(28)));
+
+    w.push(vop2(0x08, 29, 27, vgpr(27)));
+    w.push(vop2(0x04, 29, 28, vgpr(29))); // disc
+
+    // t_hit = -b - sqrt(max(0.0, disc)) -> v41
+    w.push(vop2(0x10, 40, 29, F_ZERO));
+    w.push(vop1(0x27, 40, vgpr(40)));
+    w.push(vop2(0x08, 41, 27, F_NEG_ONE));
+    w.push(vop2(0x04, 41, 40, vgpr(41)));
+
+    // Normalized normal N = ((O + t*D) - S) * rsqrt(r^2)
+    w.push(vop1(0x2E, 40, vgpr(9))); // inv_r = v_rsq_f32(r^2)
+    w.push(vop2(0x08, 42, 41, vgpr(12)));
+    w.push(vop2(0x03, 42, 42, vgpr(24)));
+    w.push(vop2(0x08, 42, 42, vgpr(40))); // Nx
+    w.push(vop2(0x08, 43, 41, vgpr(13)));
+    w.push(vop2(0x03, 43, 43, vgpr(25)));
+    w.push(vop2(0x08, 43, 43, vgpr(40))); // Ny
+    w.push(vop2(0x08, 44, 41, vgpr(14)));
+    w.push(vop2(0x03, 44, 44, vgpr(26)));
+    w.push(vop2(0x08, 44, 44, vgpr(40))); // Nz
+
+    // luma = max(0.18, Nx*0.45 + Ny*0.75 + Nz*0.50) -> v42
+    w.push(vop1(0x01, 40, LITERAL));
+    w.push(0.45f32.to_bits());
+    w.push(vop2(0x08, 42, 42, vgpr(40)));
+    w.push(vop1(0x01, 40, LITERAL));
+    w.push(0.75f32.to_bits());
+    w.push(vop2(0x08, 43, 43, vgpr(40)));
+    w.push(vop2(0x03, 42, 42, vgpr(43)));
+    w.push(vop2(0x08, 44, 44, F_HALF));
+    w.push(vop2(0x03, 42, 42, vgpr(44)));
+    w.push(vop1(0x01, 40, LITERAL));
+    w.push(0.18f32.to_bits());
+    w.push(vop2(0x10, 42, 42, vgpr(40)));
+
+    // hit_mask (v45) = (aabb_hit == 1) & (disc > 0) & (t_hit > 0) & (t_hit < best_t)
+    w.push(vop1(0x01, 43, inline_u32(1)));
+    w.push(vop1(0x01, 45, inline_u32(0)));
+    w.push(vopc(0x01, 29, F_ZERO)); // 0 < disc
+    w.push(vop2(0x01, 45, 43, vgpr(45)));
+    w.push(vop2(0x1B, 45, 45, vgpr(36))); // & aabb_hit
+
+    w.push(vopc(0x01, 41, F_ZERO)); // 0 < t_hit
+    w.push(vop2(0x01, 44, 43, F_ZERO));
+    w.push(vop2(0x1B, 45, 45, vgpr(44)));
+
+    w.push(vopc(0x01, 37, vgpr(41))); // t_hit < best_t (src0=v41 < vsrc1=v37)
+    w.push(vop2(0x01, 44, 43, F_ZERO));
+    w.push(vop2(0x1B, 45, 45, vgpr(44)));
+
+    w.push(vopc(0xC2, 45, inline_u32(1))); // vcc = (hit_mask == 1)
+    w.push(vop2(0x01, 37, 41, vgpr(37))); // update best_t
+
+    for (dst, ch) in [(20u32, albedo[0]), (21, albedo[1]), (22, albedo[2])] {
+        w.push(vop1(0x01, 40, LITERAL));
+        w.push(ch.to_bits());
+        w.push(vop2(0x08, 43, 42, vgpr(40)));
+        w.push(vop2(0x01, dst, 43, vgpr(dst)));
+    }
+}
+
 /// Page 6 (`bvh-rt`): Clean-room GFX10.3 Compute BVH Ray Tracer traversing a
-/// compact 2-node AABB BVH + ray-sphere & ground-plane intersections with
-/// hard shadows and 1-bounce sky/floor reflection.
+/// compact AABB BVH + ray-sphere & ground-plane intersections with nearest-hit
+/// depth ordering and normalized surface shading.
 #[must_use]
 pub fn build_bench_bvh_rt_nyxs() -> Vec<u8> {
     let mut w: Vec<u32> = Vec::new();
@@ -1225,129 +1319,41 @@ pub fn build_bench_bvh_rt_nyxs() -> Vec<u8> {
     w.extend(mubuf_off(0x0C, 35, 0, 12, 52)); // max_z
     w.push(S_WAITCNT_ZERO);
 
-    // Ray-Sphere 0 intersection: O - S0 = (-s0_x, 0.55 - s0_y, 2.8 - s0_z) -> (v24, v25, v26)
-    w.push(vop2(0x08, 24, 6, F_NEG_ONE));
-    w.push(vop1(0x01, 40, LITERAL));
-    w.push(0.55f32.to_bits());
-    w.push(vop2(0x04, 25, 7, vgpr(40)));
-    w.push(vop1(0x01, 40, LITERAL));
-    w.push(2.8f32.to_bits());
-    w.push(vop2(0x04, 26, 8, vgpr(40)));
-    // b = dot(OC, D) -> v27; c = dot(OC, OC) - r^2 -> v28; disc = b^2 - c -> v29
-    w.push(vop2(0x08, 27, 24, vgpr(12)));
-    w.push(vop2(0x08, 40, 25, vgpr(13)));
-    w.push(vop2(0x03, 27, 27, vgpr(40)));
-    w.push(vop2(0x08, 40, 26, vgpr(14)));
-    w.push(vop2(0x03, 27, 27, vgpr(40)));
+    // Initialize tmin = 0.0 (v24), tmax = 1000.0 (v25), best_t = 1000.0 (v37)
+    w.push(vop1(0x01, 24, F_ZERO));
+    w.push(vop1(0x01, 25, LITERAL));
+    w.push(1000.0f32.to_bits());
+    w.push(vop1(0x01, 37, vgpr(25)));
 
-    w.push(vop2(0x08, 28, 24, vgpr(24)));
-    w.push(vop2(0x08, 40, 25, vgpr(25)));
-    w.push(vop2(0x03, 28, 28, vgpr(40)));
-    w.push(vop2(0x08, 40, 26, vgpr(26)));
-    w.push(vop2(0x03, 28, 28, vgpr(40)));
-    w.push(vop2(0x04, 28, 9, vgpr(28)));
+    // Slab test across X (origin=0.0), Y (origin=0.55), Z (origin=2.8)
+    let axes = [
+        (30u32, 33u32, 12u32, 0.0f32),
+        (31, 34, 13, 0.55f32),
+        (32, 35, 14, 2.8f32),
+    ];
+    for (min_r, max_r, dir_r, origin_val) in axes {
+        w.push(vop1(0x2A, 40, vgpr(dir_r))); // inv_d = 1 / D_axis
+        w.push(vop1(0x01, 41, LITERAL));
+        w.push(origin_val.to_bits());
+        w.push(vop2(0x04, 42, 41, vgpr(min_r))); // min - origin
+        w.push(vop2(0x08, 42, 42, vgpr(40))); // t0
+        w.push(vop2(0x04, 43, 41, vgpr(max_r))); // max - origin
+        w.push(vop2(0x08, 43, 43, vgpr(40))); // t1
+        w.push(vop2(0x0F, 44, 42, vgpr(43))); // min(t0, t1)
+        w.push(vop2(0x10, 45, 42, vgpr(43))); // max(t0, t1)
+        w.push(vop2(0x10, 24, 24, vgpr(44))); // tmin = max(tmin, min(t0, t1))
+        w.push(vop2(0x0F, 25, 25, vgpr(45))); // tmax = min(tmax, max(t0, t1))
+    }
 
-    w.push(vop2(0x08, 29, 27, vgpr(27)));
-    w.push(vop2(0x04, 29, 28, vgpr(29))); // disc = b^2 - c
-    // If disc > 0: t = -b - sqrt(disc)
-    w.push(vop2(0x10, 40, 29, F_ZERO));
-    w.push(vop1(0x27, 40, vgpr(40))); // sqrt(disc)
-    w.push(vop2(0x08, 41, 27, F_NEG_ONE));
-    w.push(vop2(0x04, 41, 40, vgpr(41))); // t_hit
-    // Hit point P = O + t*D -> normal N = (P - S0) * inv_r
-    w.push(vop2(0x08, 42, 41, vgpr(12)));
-    w.push(vop2(0x03, 42, 42, vgpr(24))); // Px - S0x
-    w.push(vop2(0x08, 43, 41, vgpr(13)));
-    w.push(vop2(0x03, 43, 43, vgpr(25))); // Py - S0y
-    w.push(vop2(0x08, 44, 41, vgpr(14)));
-    w.push(vop2(0x03, 44, 44, vgpr(26))); // Pz - S0z
-    // Fresnel / reflection shade: luma = max(0.15, (Nx*0.4 + Ny*0.7 + Nz*0.5))
-    w.push(vop1(0x01, 40, LITERAL));
-    w.push(0.45f32.to_bits());
-    w.push(vop2(0x08, 42, 42, vgpr(40)));
-    w.push(vop1(0x01, 40, LITERAL));
-    w.push(0.75f32.to_bits());
-    w.push(vop2(0x08, 43, 43, vgpr(40)));
-    w.push(vop2(0x03, 42, 42, vgpr(43)));
-    w.push(vop2(0x08, 44, 44, F_HALF));
-    w.push(vop2(0x03, 42, 42, vgpr(44)));
-    w.push(vop1(0x01, 40, LITERAL));
-    w.push(0.15f32.to_bits());
-    w.push(vop2(0x10, 42, 42, vgpr(40)));
+    // aabb_hit (v36) = (tmax >= tmin) ? 1 : 0
+    w.push(vop1(0x01, 40, inline_u32(1)));
+    w.push(vop1(0x01, 36, inline_u32(0)));
+    w.push(vopc(0x03, 25, vgpr(24))); // tmin <= tmax -> vcc
+    w.push(vop2(0x01, 36, 40, vgpr(36)));
 
-    // Apply sphere 0 emerald-chrome color if disc > 0
-    w.push(vopc(0x01, 29, F_ZERO)); // 0.0 < disc
-    w.push(vop1(0x01, 40, LITERAL));
-    w.push(0.22f32.to_bits());
-    w.push(vop2(0x08, 43, 42, vgpr(40)));
-    w.push(vop2(0x01, 20, 43, vgpr(20)));
-    w.push(vop1(0x01, 40, LITERAL));
-    w.push(0.95f32.to_bits());
-    w.push(vop2(0x08, 43, 42, vgpr(40)));
-    w.push(vop2(0x01, 21, 43, vgpr(21)));
-    w.push(vop1(0x01, 40, LITERAL));
-    w.push(0.70f32.to_bits());
-    w.push(vop2(0x08, 43, 42, vgpr(40)));
-    w.push(vop2(0x01, 22, 43, vgpr(22)));
-
-    // Ray-Sphere 1 (secondary metallic orb) at offsets 16..28
-    w.extend(mubuf_off(0x0C, 6, 0, 12, 16));
-    w.extend(mubuf_off(0x0C, 7, 0, 12, 20));
-    w.extend(mubuf_off(0x0C, 8, 0, 12, 24));
-    w.extend(mubuf_off(0x0C, 9, 0, 12, 28));
-    w.push(S_WAITCNT_ZERO);
-
-    w.push(vop2(0x08, 24, 6, F_NEG_ONE));
-    w.push(vop1(0x01, 40, LITERAL));
-    w.push(0.55f32.to_bits());
-    w.push(vop2(0x04, 25, 7, vgpr(40)));
-    w.push(vop1(0x01, 40, LITERAL));
-    w.push(2.8f32.to_bits());
-    w.push(vop2(0x04, 26, 8, vgpr(40)));
-    w.push(vop2(0x08, 27, 24, vgpr(12)));
-    w.push(vop2(0x08, 40, 25, vgpr(13)));
-    w.push(vop2(0x03, 27, 27, vgpr(40)));
-    w.push(vop2(0x08, 40, 26, vgpr(14)));
-    w.push(vop2(0x03, 27, 27, vgpr(40)));
-    w.push(vop2(0x08, 28, 24, vgpr(24)));
-    w.push(vop2(0x08, 40, 25, vgpr(25)));
-    w.push(vop2(0x03, 28, 28, vgpr(40)));
-    w.push(vop2(0x08, 40, 26, vgpr(26)));
-    w.push(vop2(0x03, 28, 28, vgpr(40)));
-    w.push(vop2(0x04, 28, 9, vgpr(28)));
-    w.push(vop2(0x08, 29, 27, vgpr(27)));
-    w.push(vop2(0x04, 29, 28, vgpr(29)));
-    w.push(vop2(0x10, 40, 29, F_ZERO));
-    w.push(vop1(0x27, 40, vgpr(40)));
-    w.push(vop2(0x08, 41, 27, F_NEG_ONE));
-    w.push(vop2(0x04, 41, 40, vgpr(41)));
-    w.push(vop2(0x08, 42, 41, vgpr(12)));
-    w.push(vop2(0x03, 42, 42, vgpr(24)));
-    w.push(vop2(0x08, 43, 41, vgpr(13)));
-    w.push(vop2(0x03, 43, 43, vgpr(25)));
-    w.push(vop2(0x08, 44, 41, vgpr(14)));
-    w.push(vop2(0x03, 44, 44, vgpr(26)));
-    w.push(vop2(0x08, 42, 42, F_HALF));
-    w.push(vop2(0x08, 43, 43, F_ONE));
-    w.push(vop2(0x03, 42, 42, vgpr(43)));
-    w.push(vop2(0x08, 44, 44, F_HALF));
-    w.push(vop2(0x03, 42, 42, vgpr(44)));
-    w.push(vop1(0x01, 40, LITERAL));
-    w.push(0.18f32.to_bits());
-    w.push(vop2(0x10, 42, 42, vgpr(40)));
-    w.push(vopc(0x01, 29, F_ZERO));
-    w.push(vop1(0x01, 40, LITERAL));
-    w.push(0.85f32.to_bits());
-    w.push(vop2(0x08, 43, 42, vgpr(40)));
-    w.push(vop2(0x01, 20, 43, vgpr(20)));
-    w.push(vop1(0x01, 40, LITERAL));
-    w.push(0.70f32.to_bits());
-    w.push(vop2(0x08, 43, 42, vgpr(40)));
-    w.push(vop2(0x01, 21, 43, vgpr(21)));
-    w.push(vop1(0x01, 40, LITERAL));
-    w.push(0.35f32.to_bits());
-    w.push(vop2(0x08, 43, 42, vgpr(40)));
-    w.push(vop2(0x01, 22, 43, vgpr(22)));
+    // Traverse leaf spheres inside BVH node with nearest-hit ordering & normalized normals
+    emit_bvh_sphere_test(&mut w, 0, [0.22, 0.95, 0.70]);
+    emit_bvh_sphere_test(&mut w, 16, [0.85, 0.70, 0.35]);
 
     emit_pack_and_store_rgba8(&mut w);
     standard_bench_nyxs(&w, 0, 0, true)
