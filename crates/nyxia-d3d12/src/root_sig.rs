@@ -19,7 +19,9 @@ use crate::types::{
     D3D12_DESCRIPTOR_RANGE_TYPE_SRV, D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
     D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS, D3D12_ROOT_PARAMETER_TYPE_CBV,
     D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE, D3D12_ROOT_PARAMETER_TYPE_SRV,
-    D3D12_ROOT_PARAMETER_TYPE_UAV, D3D12_ROOT_SIGNATURE_DESC, D3D12_SAMPLER_DESC,
+    D3D12_ROOT_PARAMETER_TYPE_UAV, D3D12_ROOT_SIGNATURE_DESC,
+    D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED,
+    D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED, D3D12_SAMPLER_DESC,
     D3D12_STATIC_SAMPLER_DESC, D3D12_VERSIONED_ROOT_SIGNATURE_DESC, d3d12_sampler_to_gantry,
 };
 
@@ -70,6 +72,10 @@ pub enum RootParamMeta {
         /// Ranges in register order.
         ranges: Vec<TableRange>,
     },
+    /// SM 6.6 `ResourceDescriptorHeap[]` root.
+    ResourceHeap,
+    /// SM 6.6 `SamplerDescriptorHeap[]` root.
+    SamplerHeap,
 }
 
 /// Clean-room root signature builder / serializer (`NYRS`).
@@ -145,6 +151,16 @@ impl NyrsRootSignature {
                         out.push(kind_byte);
                         out.extend_from_slice(&r.count.to_le_bytes());
                     }
+                }
+                RootParamMeta::ResourceHeap => {
+                    out.push(5);
+                    out.extend_from_slice(&0u32.to_le_bytes());
+                    out.extend_from_slice(&0u32.to_le_bytes());
+                }
+                RootParamMeta::SamplerHeap => {
+                    out.push(6);
+                    out.extend_from_slice(&0u32.to_le_bytes());
+                    out.extend_from_slice(&0u32.to_le_bytes());
                 }
             }
         }
@@ -255,6 +271,8 @@ impl NyrsRootSignature {
                         ranges,
                     }
                 }
+                5 => RootParamMeta::ResourceHeap,
+                6 => RootParamMeta::SamplerHeap,
                 _ => return None,
             };
             parameters.push(meta);
@@ -404,6 +422,8 @@ impl NyrsRootSignature {
                         ranges,
                     }
                 }
+                RootParamMeta::ResourceHeap => RootParameter::ResourceHeap,
+                RootParamMeta::SamplerHeap => RootParameter::SamplerHeap,
             })
             .collect();
         let desc = RootSignatureDesc::new(&params).with_static_samplers(&self.static_samplers);
@@ -687,6 +707,12 @@ pub unsafe fn serialize_root_signature_desc(
             parameters.push(meta);
         }
     }
+    if (desc.flags & D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED) != 0 {
+        parameters.push(RootParamMeta::ResourceHeap);
+    }
+    if (desc.flags & D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED) != 0 {
+        parameters.push(RootParamMeta::SamplerHeap);
+    }
 
     let static_samplers =
         convert_static_samplers(desc.num_static_samplers, desc.p_static_samplers)?;
@@ -807,6 +833,12 @@ pub unsafe fn serialize_versioned_root_signature_desc(
                     };
                     parameters.push(meta);
                 }
+            }
+            if (d.flags & D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED) != 0 {
+                parameters.push(RootParamMeta::ResourceHeap);
+            }
+            if (d.flags & D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED) != 0 {
+                parameters.push(RootParamMeta::SamplerHeap);
             }
             let static_samplers =
                 convert_static_samplers(d.num_static_samplers, d.p_static_samplers)?;

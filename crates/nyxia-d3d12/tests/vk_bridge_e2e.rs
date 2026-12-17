@@ -4846,3 +4846,1266 @@ fn real_dxc_sm6_branch_ps_e2e() {
     println!("real_dxc_sm6_branch_ps_e2e PASS: adapter={adapter_name} | validation_errors={errs}");
     assert_eq!(errs, 0, "expected 0 Vulkan validation errors, got {errs}");
 }
+
+#[test]
+#[ignore = "requires Vulkan 1.3 ICD (run via ci linux-lavapipe or local GPU with --ignored)"]
+fn real_dxc_sm6_tex_sample_ps_e2e() {
+    use nyxia_d3d12::blob::ID3DBlob;
+    use nyxia_d3d12::com::{IID_IDXGI_FACTORY4, IID_IDXGI_SWAP_CHAIN3};
+    use nyxia_d3d12::dxgi::{
+        DXGI_ALPHA_MODE_UNSPECIFIED, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
+        DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT, FrameSink, IDXGIFactory4,
+        IDXGISwapChain3, create_dxgi_factory4,
+    };
+    use nyxia_d3d12::types::{
+        D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, D3D_ROOT_SIGNATURE_VERSION_1_0, D3D12_BOX,
+        D3D12_CONSTANT_BUFFER_VIEW_DESC, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, D3D12_DESCRIPTOR_RANGE,
+        D3D12_DESCRIPTOR_RANGE_TYPE_CBV, D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC, D3D12_INPUT_LAYOUT_DESC,
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, D3D12_RECT,
+        D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+        D3D12_RESOURCE_STATE_PRESENT, D3D12_ROOT_DESCRIPTOR_TABLE, D3D12_ROOT_PARAMETER,
+        D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE, D3D12_ROOT_SIGNATURE_DESC,
+        D3D12_ROOT_SIGNATURE_FLAG_NONE, D3D12_SHADER_RESOURCE_VIEW_DESC,
+        D3D12_SHADER_VISIBILITY_ALL, D3D12_STATIC_SAMPLER_DESC, D3D12_TEXTURE_COPY_LOCATION,
+        D3D12_VIEWPORT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC,
+    };
+    use nyxia_d3d12::win64_d3d12_serialize_root_signature;
+
+    let baseline = validation_errors();
+    let ctx = Context::new(true, None, None).expect("Vulkan context with validation");
+    let host: Arc<dyn HostGpu> = Arc::new(VkHost::new(ctx).expect("VkHost"));
+    let adapter_name = host.adapter_info().name.clone();
+    let dev = create_device(Arc::clone(&host));
+
+    let vs_dxil = include_bytes!("fixtures/tri_vs_6_0.dxil");
+    let ps_dxil = include_bytes!("fixtures/tex_sample_ps_6_0.dxil");
+
+    const W: u32 = 64;
+    const H: u32 = 64;
+
+    // SAFETY: All COM pointers and descriptors are valid for the duration of the test.
+    unsafe {
+        let dvt = &*dev.vtbl;
+        let dp = dev.as_void_ptr();
+
+        let ranges = [
+            D3D12_DESCRIPTOR_RANGE {
+                range_type: D3D12_DESCRIPTOR_RANGE_TYPE_CBV,
+                num_descriptors: 1,
+                base_shader_register: 0,
+                register_space: 0,
+                offset_in_descriptors_from_table_start: 0,
+            },
+            D3D12_DESCRIPTOR_RANGE {
+                range_type: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+                num_descriptors: 1,
+                base_shader_register: 0,
+                register_space: 0,
+                offset_in_descriptors_from_table_start: 1,
+            },
+        ];
+        let root_param = D3D12_ROOT_PARAMETER {
+            parameter_type: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+            u: nyxia_d3d12::types::D3D12_ROOT_PARAMETER_UNION {
+                descriptor_table: D3D12_ROOT_DESCRIPTOR_TABLE {
+                    num_descriptor_ranges: 2,
+                    p_descriptor_ranges: ranges.as_ptr(),
+                },
+            },
+            shader_visibility: D3D12_SHADER_VISIBILITY_ALL,
+        };
+        let static_sampler = D3D12_STATIC_SAMPLER_DESC {
+            filter: 0,
+            address_u: 3,
+            address_v: 3,
+            address_w: 3,
+            mip_lod_bias: 0.0,
+            max_anisotropy: 1,
+            comparison_func: 1,
+            border_color: 0,
+            min_lod: 0.0,
+            max_lod: 0.0,
+            shader_register: 0,
+            register_space: 0,
+            shader_visibility: D3D12_SHADER_VISIBILITY_ALL,
+        };
+        let rs_desc = D3D12_ROOT_SIGNATURE_DESC {
+            num_parameters: 1,
+            p_parameters: &root_param,
+            num_static_samplers: 1,
+            p_static_samplers: &static_sampler,
+            flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
+        };
+        let mut rs_blob: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            win64_d3d12_serialize_root_signature(
+                &rs_desc,
+                D3D_ROOT_SIGNATURE_VERSION_1_0,
+                &mut rs_blob,
+                std::ptr::null_mut(),
+            ),
+            S_OK
+        );
+        let rs_b = &*(rs_blob as *const ID3DBlob);
+        let mut rs_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_root_signature)(
+                dp,
+                0,
+                ((*rs_b.vtbl).get_buffer_pointer)(rs_blob),
+                ((*rs_b.vtbl).get_buffer_size)(rs_blob),
+                &IID_ID3D12ROOT_SIGNATURE,
+                &mut rs_ptr,
+            ),
+            S_OK
+        );
+        com_release(rs_blob);
+
+        let mut pso_desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+            root_signature: rs_ptr,
+            vs: D3D12_SHADER_BYTECODE {
+                shader_bytecode: vs_dxil.as_ptr() as *const c_void,
+                byte_length: vs_dxil.len(),
+            },
+            ps: D3D12_SHADER_BYTECODE {
+                shader_bytecode: ps_dxil.as_ptr() as *const c_void,
+                byte_length: ps_dxil.len(),
+            },
+            blend_state: Default::default(),
+            sample_mask: u32::MAX,
+            rasterizer_state: Default::default(),
+            depth_stencil_state: Default::default(),
+            input_layout: D3D12_INPUT_LAYOUT_DESC {
+                input_element_descs: std::ptr::null(),
+                num_elements: 0,
+            },
+            primitive_topology_type: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+            num_render_targets: 1,
+            rtv_formats: [DXGI_FORMAT_R8G8B8A8_UNORM, 0, 0, 0, 0, 0, 0, 0],
+            dsv_format: 0,
+            sample_desc: DXGI_SAMPLE_DESC {
+                count: 1,
+                quality: 0,
+            },
+            node_mask: 0,
+            flags: 0,
+        };
+        pso_desc.blend_state.render_target[0].render_target_write_mask = 0xF;
+        pso_desc.rasterizer_state.cull_mode = 1;
+        let mut pso_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_graphics_pipeline_state)(
+                dp,
+                &pso_desc,
+                &IID_ID3D12PIPELINE_STATE,
+                &mut pso_ptr,
+            ),
+            S_OK
+        );
+
+        let q_desc = D3D12_COMMAND_QUEUE_DESC {
+            ty: D3D12_COMMAND_LIST_TYPE_DIRECT,
+            priority: 0,
+            flags: 0,
+            node_mask: 0,
+        };
+        let mut queue_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_command_queue)(dp, &q_desc, &IID_ID3D12COMMAND_QUEUE, &mut queue_ptr),
+            S_OK
+        );
+        let mut alloc_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_command_allocator)(
+                dp,
+                D3D12_COMMAND_LIST_TYPE_DIRECT,
+                &IID_ID3D12COMMAND_ALLOCATOR,
+                &mut alloc_ptr,
+            ),
+            S_OK
+        );
+        let mut cl_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_command_list)(
+                dp,
+                0,
+                D3D12_COMMAND_LIST_TYPE_DIRECT,
+                alloc_ptr,
+                pso_ptr,
+                &IID_ID3D12GRAPHICS_COMMAND_LIST,
+                &mut cl_ptr,
+            ),
+            S_OK
+        );
+        let mut fence_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_fence)(dp, 0, 0, &IID_ID3D12FENCE, &mut fence_ptr),
+            S_OK
+        );
+
+        // 4x4 RGBA8 texture: top-right quadrant (x>=2, y<2) is (200, 100, 50, 255).
+        let tex_desc = D3D12_RESOURCE_DESC::texture_2d(DXGI_FORMAT_R8G8B8A8_UNORM, 4, 4, 0);
+        let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+        let mut num_rows = 0u32;
+        let mut row_size = 0u64;
+        let mut upload_bytes = 0u64;
+        (dvt.get_copyable_footprints)(
+            dp,
+            &tex_desc,
+            0,
+            1,
+            0,
+            &mut footprint,
+            &mut num_rows,
+            &mut row_size,
+            &mut upload_bytes,
+        );
+        let default_hp = D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT);
+        let mut tex_res: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_committed_resource)(
+                dp,
+                &default_hp,
+                D3D12_HEAP_FLAG_NONE,
+                &tex_desc,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                std::ptr::null(),
+                &IID_ID3D12RESOURCE,
+                &mut tex_res,
+            ),
+            S_OK
+        );
+        let upload_hp = D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_UPLOAD);
+        let mut tex_up: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_committed_resource)(
+                dp,
+                &upload_hp,
+                D3D12_HEAP_FLAG_NONE,
+                &D3D12_RESOURCE_DESC::buffer(upload_bytes, 0),
+                D3D12_RESOURCE_STATE_GENERIC_READ,
+                std::ptr::null(),
+                &IID_ID3D12RESOURCE,
+                &mut tex_up,
+            ),
+            S_OK
+        );
+        let tup_vt = &*(*(tex_up as *const nyxia_d3d12::resource::ID3D12Resource)).vtbl;
+        let mut tup_map: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (tup_vt.map)(tex_up, 0, std::ptr::null(), &mut tup_map),
+            S_OK
+        );
+        let dst_slice = std::slice::from_raw_parts_mut(tup_map as *mut u8, upload_bytes as usize);
+        let row_pitch = footprint.row_pitch as usize;
+        for y in 0..4usize {
+            for x in 0..4usize {
+                let off = footprint.offset as usize + y * row_pitch + x * 4;
+                let px: [u8; 4] = if x >= 2 && y < 2 {
+                    [200, 100, 50, 255]
+                } else {
+                    [10, 20, 30, 255]
+                };
+                dst_slice[off..off + 4].copy_from_slice(&px);
+            }
+        }
+        (tup_vt.unmap)(tex_up, 0, std::ptr::null());
+
+        let sink = Arc::new(FrameSink::new());
+        let factory = create_dxgi_factory4(Arc::clone(&host), Arc::clone(&sink), 0);
+        let mut fac_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            ((*factory.vtbl).unknown.query_interface)(
+                factory.as_void_ptr(),
+                &IID_IDXGI_FACTORY4,
+                &mut fac_ptr,
+            ),
+            S_OK
+        );
+        let fac_vt = &*(*(fac_ptr as *const IDXGIFactory4)).vtbl;
+        let sc_desc = DXGI_SWAP_CHAIN_DESC1 {
+            width: W,
+            height: H,
+            format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            stereo: 0,
+            sample_desc: DXGI_SAMPLE_DESC {
+                count: 1,
+                quality: 0,
+            },
+            buffer_usage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+            buffer_count: 2,
+            scaling: DXGI_SCALING_STRETCH,
+            swap_effect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+            alpha_mode: DXGI_ALPHA_MODE_UNSPECIFIED,
+            flags: 0,
+        };
+        let mut sc1_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (fac_vt.create_swap_chain_for_hwnd)(
+                fac_ptr,
+                queue_ptr,
+                std::ptr::null_mut(),
+                &sc_desc,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                &mut sc1_ptr,
+            ),
+            S_OK
+        );
+        com_release(fac_ptr);
+        let mut sc3_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            ((*(*(sc1_ptr as *const IDXGISwapChain3)).vtbl)
+                .unknown
+                .query_interface)(sc1_ptr, &IID_IDXGI_SWAP_CHAIN3, &mut sc3_ptr),
+            S_OK
+        );
+        com_release(sc1_ptr);
+        let sc_vt = &*(*(sc3_ptr as *const IDXGISwapChain3)).vtbl;
+        let mut bb0: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (sc_vt.get_buffer)(sc3_ptr, 0, &IID_ID3D12RESOURCE, &mut bb0),
+            S_OK
+        );
+
+        let mut rtv_heap: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_descriptor_heap)(
+                dp,
+                &D3D12_DESCRIPTOR_HEAP_DESC {
+                    ty: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+                    num_descriptors: 1,
+                    flags: 0,
+                    node_mask: 0,
+                },
+                &IID_ID3D12DESCRIPTOR_HEAP,
+                &mut rtv_heap,
+            ),
+            S_OK
+        );
+        let rtv_hvt = &*(*(rtv_heap as *const nyxia_d3d12::heap::ID3D12DescriptorHeap)).vtbl;
+        let rtv_cpu = (rtv_hvt.get_cpu_handle)(rtv_heap);
+        (dvt.create_render_target_view)(dp, bb0, std::ptr::null(), rtv_cpu);
+
+        let mut srv_heap: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_descriptor_heap)(
+                dp,
+                &D3D12_DESCRIPTOR_HEAP_DESC {
+                    ty: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    num_descriptors: 2,
+                    flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    node_mask: 0,
+                },
+                &IID_ID3D12DESCRIPTOR_HEAP,
+                &mut srv_heap,
+            ),
+            S_OK
+        );
+        let srv_hvt = &*(*(srv_heap as *const nyxia_d3d12::heap::ID3D12DescriptorHeap)).vtbl;
+        let srv_cpu0 = (srv_hvt.get_cpu_handle)(srv_heap);
+        let srv_cpu1 = nyxia_d3d12::types::D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: srv_cpu0.ptr + 32,
+        };
+        let srv_gpu = (srv_hvt.get_gpu_handle)(srv_heap);
+
+        let mut cb_res: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_committed_resource)(
+                dp,
+                &upload_hp,
+                D3D12_HEAP_FLAG_NONE,
+                &D3D12_RESOURCE_DESC::buffer(256, 0),
+                D3D12_RESOURCE_STATE_GENERIC_READ,
+                std::ptr::null(),
+                &IID_ID3D12RESOURCE,
+                &mut cb_res,
+            ),
+            S_OK
+        );
+        let cb_vt = &*(*(cb_res as *const nyxia_d3d12::resource::ID3D12Resource)).vtbl;
+        let mut cb_map: *mut c_void = std::ptr::null_mut();
+        assert_eq!((cb_vt.map)(cb_res, 0, std::ptr::null(), &mut cb_map), S_OK);
+        // tri_vs_6_0 passes cb_color as COLOR0 (location 1) -> tex_sample_ps_6_0 reads TEXCOORD0.xy (location 1).
+        // Sample at uv = (0.75, 0.25) -> top-right quadrant -> (200, 100, 50, 255).
+        let cb_vals = [0.75f32, 0.25, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0];
+        std::ptr::copy_nonoverlapping(cb_vals.as_ptr() as *const u8, cb_map as *mut u8, 32);
+        (cb_vt.unmap)(cb_res, 0, std::ptr::null());
+        let cb_va = (cb_vt.get_gpu_virtual_address)(cb_res);
+        (dvt.create_constant_buffer_view)(
+            dp,
+            &D3D12_CONSTANT_BUFFER_VIEW_DESC {
+                buffer_location: cb_va,
+                size_in_bytes: 256,
+            },
+            srv_cpu0,
+        );
+        let srv_desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            view_dimension: 3, // TEXTURE2D
+            shader_4_component_mapping: 0x1688,
+            first_element_or_mip: 0,
+            num_elements_or_mips: 1,
+            structure_byte_stride: 0,
+        };
+        (dvt.create_shader_resource_view)(dp, tex_res, &srv_desc, srv_cpu1);
+
+        let cl_vt = &*(*(cl_ptr as *const nyxia_d3d12::cmdlist::ID3D12GraphicsCommandList)).vtbl;
+        let dst_loc = D3D12_TEXTURE_COPY_LOCATION::subresource(tex_res, 0);
+        let src_loc = D3D12_TEXTURE_COPY_LOCATION::placed_footprint(tex_up, footprint);
+        let src_box = D3D12_BOX {
+            left: 0,
+            top: 0,
+            front: 0,
+            right: 4,
+            bottom: 4,
+            back: 1,
+        };
+        (cl_vt.copy_texture_region)(cl_ptr, &dst_loc, 0, 0, 0, &src_loc, &src_box);
+        let to_srv = D3D12_RESOURCE_BARRIER::transition(
+            tex_res,
+            D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+        );
+        (cl_vt.resource_barrier)(cl_ptr, 1, &to_srv);
+
+        (cl_vt.set_pipeline_state)(cl_ptr, pso_ptr);
+        let to_rt = D3D12_RESOURCE_BARRIER::transition(
+            bb0,
+            D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+            D3D12_RESOURCE_STATE_PRESENT,
+            D3D12_RESOURCE_STATE_RENDER_TARGET,
+        );
+        (cl_vt.resource_barrier)(cl_ptr, 1, &to_rt);
+        let vp = D3D12_VIEWPORT {
+            top_left_x: 0.0,
+            top_left_y: 0.0,
+            width: W as f32,
+            height: H as f32,
+            min_depth: 0.0,
+            max_depth: 1.0,
+        };
+        let sc = D3D12_RECT {
+            left: 0,
+            top: 0,
+            right: W as i32,
+            bottom: H as i32,
+        };
+        (cl_vt.rs_set_viewports)(cl_ptr, 1, &vp);
+        (cl_vt.rs_set_scissor_rects)(cl_ptr, 1, &sc);
+        (cl_vt.om_set_render_targets)(cl_ptr, 1, &rtv_cpu, 1, std::ptr::null());
+        let clear = [0.0f32, 0.0, 0.0, 1.0];
+        (cl_vt.clear_render_target_view)(cl_ptr, rtv_cpu, &clear, 0, std::ptr::null());
+        (cl_vt.set_graphics_root_signature)(cl_ptr, rs_ptr);
+        let heaps = [srv_heap];
+        (cl_vt.set_descriptor_heaps)(cl_ptr, 1, heaps.as_ptr());
+        (cl_vt.set_graphics_root_descriptor_table)(cl_ptr, 0, srv_gpu);
+        (cl_vt.ia_set_primitive_topology)(cl_ptr, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        (cl_vt.draw_instanced)(cl_ptr, 3, 1, 0, 0);
+
+        let to_present = D3D12_RESOURCE_BARRIER::transition(
+            bb0,
+            D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+            D3D12_RESOURCE_STATE_RENDER_TARGET,
+            D3D12_RESOURCE_STATE_PRESENT,
+        );
+        (cl_vt.resource_barrier)(cl_ptr, 1, &to_present);
+        assert_eq!((cl_vt.close)(cl_ptr), S_OK);
+
+        let q_vt = &*(*(queue_ptr as *const nyxia_d3d12::queue::ID3D12CommandQueue)).vtbl;
+        let lists = [cl_ptr];
+        (q_vt.execute_command_lists)(queue_ptr, 1, lists.as_ptr());
+        assert_eq!((q_vt.signal)(queue_ptr, fence_ptr, 1), S_OK);
+        let f_vt = &*(*(fence_ptr as *const nyxia_d3d12::fence::ID3D12Fence)).vtbl;
+        assert_eq!(
+            (f_vt.set_event_on_completion)(fence_ptr, 1, std::ptr::null_mut()),
+            S_OK
+        );
+
+        assert_eq!((sc_vt.present)(sc3_ptr, 0, 0), S_OK);
+        let frame = sink.latest_frame().expect("frame published");
+        let off = (32 * (W as usize) + 32) * 4;
+        let px = &frame.rgba8[off..off + 4];
+        assert!(
+            px[0].abs_diff(200) <= 2
+                && px[1].abs_diff(100) <= 2
+                && px[2].abs_diff(50) <= 2
+                && px[3] >= 253,
+            "expected sampled texel ~(200,100,50,255) at (32,32), got {px:?}"
+        );
+
+        com_release(bb0);
+        com_release(sc3_ptr);
+        com_release(cb_res);
+        com_release(tex_up);
+        com_release(tex_res);
+        com_release(srv_heap);
+        com_release(rtv_heap);
+        com_release(fence_ptr);
+        com_release(cl_ptr);
+        com_release(alloc_ptr);
+        com_release(queue_ptr);
+        com_release(pso_ptr);
+        com_release(rs_ptr);
+    }
+
+    drop(dev);
+    drop(host);
+    let errs = validation_errors().saturating_sub(baseline);
+    println!(
+        "real_dxc_sm6_tex_sample_ps_e2e PASS: adapter={adapter_name} | validation_errors={errs}"
+    );
+    assert_eq!(errs, 0, "expected 0 Vulkan validation errors, got {errs}");
+}
+
+#[test]
+#[ignore = "requires Vulkan 1.3 ICD (run via ci linux-lavapipe or local GPU with --ignored)"]
+fn real_dxc_sm6_tex_rw_cs_e2e() {
+    use nyxia_d3d12::blob::ID3DBlob;
+    use nyxia_d3d12::types::{
+        D3D_ROOT_SIGNATURE_VERSION_1_0, D3D12_BOX, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, D3D12_DESCRIPTOR_RANGE,
+        D3D12_DESCRIPTOR_RANGE_TYPE_SRV, D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE,
+        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        D3D12_ROOT_DESCRIPTOR_TABLE, D3D12_ROOT_PARAMETER,
+        D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE, D3D12_ROOT_SIGNATURE_DESC,
+        D3D12_ROOT_SIGNATURE_FLAG_NONE, D3D12_SHADER_RESOURCE_VIEW_DESC,
+        D3D12_SHADER_VISIBILITY_ALL, D3D12_TEXTURE_COPY_LOCATION, D3D12_UNORDERED_ACCESS_VIEW_DESC,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+    };
+    use nyxia_d3d12::win64_d3d12_serialize_root_signature;
+
+    let baseline = validation_errors();
+    let ctx = Context::new(true, None, None).expect("Vulkan context with validation");
+    let host: Arc<dyn HostGpu> = Arc::new(VkHost::new(ctx).expect("VkHost"));
+    let adapter_name = host.adapter_info().name.clone();
+    let dev = create_device(Arc::clone(&host));
+
+    let cs_dxil = include_bytes!("fixtures/tex_rw_cs_6_0.dxil");
+
+    // SAFETY: All COM pointers and descriptors are valid for the duration of the test.
+    unsafe {
+        let dvt = &*dev.vtbl;
+        let dp = dev.as_void_ptr();
+
+        let ranges = [
+            D3D12_DESCRIPTOR_RANGE {
+                range_type: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+                num_descriptors: 1,
+                base_shader_register: 0,
+                register_space: 0,
+                offset_in_descriptors_from_table_start: 0,
+            },
+            D3D12_DESCRIPTOR_RANGE {
+                range_type: D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
+                num_descriptors: 1,
+                base_shader_register: 0,
+                register_space: 0,
+                offset_in_descriptors_from_table_start: 1,
+            },
+        ];
+        let root_param = D3D12_ROOT_PARAMETER {
+            parameter_type: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+            u: nyxia_d3d12::types::D3D12_ROOT_PARAMETER_UNION {
+                descriptor_table: D3D12_ROOT_DESCRIPTOR_TABLE {
+                    num_descriptor_ranges: 2,
+                    p_descriptor_ranges: ranges.as_ptr(),
+                },
+            },
+            shader_visibility: D3D12_SHADER_VISIBILITY_ALL,
+        };
+        let rs_desc = D3D12_ROOT_SIGNATURE_DESC {
+            num_parameters: 1,
+            p_parameters: &root_param,
+            num_static_samplers: 0,
+            p_static_samplers: std::ptr::null(),
+            flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
+        };
+        let mut rs_blob: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            win64_d3d12_serialize_root_signature(
+                &rs_desc,
+                D3D_ROOT_SIGNATURE_VERSION_1_0,
+                &mut rs_blob,
+                std::ptr::null_mut(),
+            ),
+            S_OK
+        );
+        let rs_b = &*(rs_blob as *const ID3DBlob);
+        let mut rs_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_root_signature)(
+                dp,
+                0,
+                ((*rs_b.vtbl).get_buffer_pointer)(rs_blob),
+                ((*rs_b.vtbl).get_buffer_size)(rs_blob),
+                &IID_ID3D12ROOT_SIGNATURE,
+                &mut rs_ptr,
+            ),
+            S_OK
+        );
+        com_release(rs_blob);
+
+        let pso_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            root_signature: rs_ptr,
+            cs: D3D12_SHADER_BYTECODE {
+                shader_bytecode: cs_dxil.as_ptr() as *const c_void,
+                byte_length: cs_dxil.len(),
+            },
+            cached_pso: std::ptr::null(),
+            cached_pso_size: 0,
+            node_mask: 0,
+            flags: 0,
+        };
+        let mut pso_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_compute_pipeline_state)(
+                dp,
+                &pso_desc,
+                &IID_ID3D12PIPELINE_STATE,
+                &mut pso_ptr,
+            ),
+            S_OK
+        );
+
+        let q_desc = D3D12_COMMAND_QUEUE_DESC {
+            ty: D3D12_COMMAND_LIST_TYPE_DIRECT,
+            priority: 0,
+            flags: 0,
+            node_mask: 0,
+        };
+        let mut queue_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_command_queue)(dp, &q_desc, &IID_ID3D12COMMAND_QUEUE, &mut queue_ptr),
+            S_OK
+        );
+        let mut alloc_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_command_allocator)(
+                dp,
+                D3D12_COMMAND_LIST_TYPE_DIRECT,
+                &IID_ID3D12COMMAND_ALLOCATOR,
+                &mut alloc_ptr,
+            ),
+            S_OK
+        );
+        let mut cl_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_command_list)(
+                dp,
+                0,
+                D3D12_COMMAND_LIST_TYPE_DIRECT,
+                alloc_ptr,
+                pso_ptr,
+                &IID_ID3D12GRAPHICS_COMMAND_LIST,
+                &mut cl_ptr,
+            ),
+            S_OK
+        );
+        let mut fence_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_fence)(dp, 0, 0, &IID_ID3D12FENCE, &mut fence_ptr),
+            S_OK
+        );
+
+        let src_desc = D3D12_RESOURCE_DESC::texture_2d(DXGI_FORMAT_R8G8B8A8_UNORM, 4, 4, 0);
+        let dst_desc = D3D12_RESOURCE_DESC::texture_2d(
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            4,
+            4,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        );
+        let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+        let mut num_rows = 0u32;
+        let mut row_size = 0u64;
+        let mut staging_bytes = 0u64;
+        (dvt.get_copyable_footprints)(
+            dp,
+            &src_desc,
+            0,
+            1,
+            0,
+            &mut footprint,
+            &mut num_rows,
+            &mut row_size,
+            &mut staging_bytes,
+        );
+
+        let default_hp = D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT);
+        let upload_hp = D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_UPLOAD);
+        let readback_hp = D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_READBACK);
+
+        let mut src_tex: *mut c_void = std::ptr::null_mut();
+        let mut dst_tex: *mut c_void = std::ptr::null_mut();
+        let mut up_buf: *mut c_void = std::ptr::null_mut();
+        let mut rb_buf: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_committed_resource)(
+                dp,
+                &default_hp,
+                D3D12_HEAP_FLAG_NONE,
+                &src_desc,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                std::ptr::null(),
+                &IID_ID3D12RESOURCE,
+                &mut src_tex,
+            ),
+            S_OK
+        );
+        assert_eq!(
+            (dvt.create_committed_resource)(
+                dp,
+                &default_hp,
+                D3D12_HEAP_FLAG_NONE,
+                &dst_desc,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                std::ptr::null(),
+                &IID_ID3D12RESOURCE,
+                &mut dst_tex,
+            ),
+            S_OK
+        );
+        assert_eq!(
+            (dvt.create_committed_resource)(
+                dp,
+                &upload_hp,
+                D3D12_HEAP_FLAG_NONE,
+                &D3D12_RESOURCE_DESC::buffer(staging_bytes, 0),
+                D3D12_RESOURCE_STATE_GENERIC_READ,
+                std::ptr::null(),
+                &IID_ID3D12RESOURCE,
+                &mut up_buf,
+            ),
+            S_OK
+        );
+        assert_eq!(
+            (dvt.create_committed_resource)(
+                dp,
+                &readback_hp,
+                D3D12_HEAP_FLAG_NONE,
+                &D3D12_RESOURCE_DESC::buffer(staging_bytes, 0),
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                std::ptr::null(),
+                &IID_ID3D12RESOURCE,
+                &mut rb_buf,
+            ),
+            S_OK
+        );
+
+        let up_vt = &*(*(up_buf as *const nyxia_d3d12::resource::ID3D12Resource)).vtbl;
+        let mut up_map: *mut c_void = std::ptr::null_mut();
+        assert_eq!((up_vt.map)(up_buf, 0, std::ptr::null(), &mut up_map), S_OK);
+        let up_slice = std::slice::from_raw_parts_mut(up_map as *mut u8, staging_bytes as usize);
+        let row_pitch = footprint.row_pitch as usize;
+        for y in 0..4usize {
+            for x in 0..4usize {
+                let off = footprint.offset as usize + y * row_pitch + x * 4;
+                up_slice[off] = (x * 40 + 10) as u8;
+                up_slice[off + 1] = (y * 50 + 20) as u8;
+                up_slice[off + 2] = 128;
+                up_slice[off + 3] = 255;
+            }
+        }
+        (up_vt.unmap)(up_buf, 0, std::ptr::null());
+
+        let mut heap: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_descriptor_heap)(
+                dp,
+                &D3D12_DESCRIPTOR_HEAP_DESC {
+                    ty: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    num_descriptors: 2,
+                    flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    node_mask: 0,
+                },
+                &IID_ID3D12DESCRIPTOR_HEAP,
+                &mut heap,
+            ),
+            S_OK
+        );
+        let hvt = &*(*(heap as *const nyxia_d3d12::heap::ID3D12DescriptorHeap)).vtbl;
+        let cpu0 = (hvt.get_cpu_handle)(heap);
+        let cpu1 = nyxia_d3d12::types::D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu0.ptr + 32 };
+        let gpu0 = (hvt.get_gpu_handle)(heap);
+        (dvt.create_shader_resource_view)(
+            dp,
+            src_tex,
+            &D3D12_SHADER_RESOURCE_VIEW_DESC {
+                format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                view_dimension: 3,
+                shader_4_component_mapping: 0x1688,
+                first_element_or_mip: 0,
+                num_elements_or_mips: 1,
+                structure_byte_stride: 0,
+            },
+            cpu0,
+        );
+        (dvt.create_unordered_access_view)(
+            dp,
+            dst_tex,
+            std::ptr::null_mut(),
+            &D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                view_dimension: 4, // TEXTURE2D
+                first_element_or_mip: 0,
+                num_elements_or_plane: 0,
+                structure_byte_stride: 0,
+            },
+            cpu1,
+        );
+
+        let cl_vt = &*(*(cl_ptr as *const nyxia_d3d12::cmdlist::ID3D12GraphicsCommandList)).vtbl;
+        let dst_loc = D3D12_TEXTURE_COPY_LOCATION::subresource(src_tex, 0);
+        let src_loc = D3D12_TEXTURE_COPY_LOCATION::placed_footprint(up_buf, footprint);
+        let box4 = D3D12_BOX {
+            left: 0,
+            top: 0,
+            front: 0,
+            right: 4,
+            bottom: 4,
+            back: 1,
+        };
+        (cl_vt.copy_texture_region)(cl_ptr, &dst_loc, 0, 0, 0, &src_loc, &box4);
+        let to_srv = D3D12_RESOURCE_BARRIER::transition(
+            src_tex,
+            D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+        );
+        (cl_vt.resource_barrier)(cl_ptr, 1, &to_srv);
+
+        (cl_vt.set_pipeline_state)(cl_ptr, pso_ptr);
+        (cl_vt.set_compute_root_signature)(cl_ptr, rs_ptr);
+        let heaps = [heap];
+        (cl_vt.set_descriptor_heaps)(cl_ptr, 1, heaps.as_ptr());
+        (cl_vt.set_compute_root_descriptor_table)(cl_ptr, 0, gpu0);
+        (cl_vt.dispatch)(cl_ptr, 1, 1, 1);
+
+        let to_src = D3D12_RESOURCE_BARRIER::transition(
+            dst_tex,
+            D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_COPY_SOURCE,
+        );
+        (cl_vt.resource_barrier)(cl_ptr, 1, &to_src);
+        let rb_dst = D3D12_TEXTURE_COPY_LOCATION::placed_footprint(rb_buf, footprint);
+        let rb_src = D3D12_TEXTURE_COPY_LOCATION::subresource(dst_tex, 0);
+        (cl_vt.copy_texture_region)(cl_ptr, &rb_dst, 0, 0, 0, &rb_src, &box4);
+        assert_eq!((cl_vt.close)(cl_ptr), S_OK);
+
+        let q_vt = &*(*(queue_ptr as *const nyxia_d3d12::queue::ID3D12CommandQueue)).vtbl;
+        let lists = [cl_ptr];
+        (q_vt.execute_command_lists)(queue_ptr, 1, lists.as_ptr());
+        assert_eq!((q_vt.signal)(queue_ptr, fence_ptr, 1), S_OK);
+        let f_vt = &*(*(fence_ptr as *const nyxia_d3d12::fence::ID3D12Fence)).vtbl;
+        assert_eq!(
+            (f_vt.set_event_on_completion)(fence_ptr, 1, std::ptr::null_mut()),
+            S_OK
+        );
+
+        let rb_vt = &*(*(rb_buf as *const nyxia_d3d12::resource::ID3D12Resource)).vtbl;
+        let mut rb_map: *mut c_void = std::ptr::null_mut();
+        assert_eq!((rb_vt.map)(rb_buf, 0, std::ptr::null(), &mut rb_map), S_OK);
+        let rb_slice = std::slice::from_raw_parts(rb_map as *const u8, staging_bytes as usize);
+        for y in 0..4usize {
+            for x in 0..4usize {
+                let off = footprint.offset as usize + y * row_pitch + x * 4;
+                let exp_r = 255u8.saturating_sub((x * 40 + 10) as u8);
+                let exp_g = ((y * 50 + 20) as u8) / 2;
+                assert!(
+                    rb_slice[off].abs_diff(exp_r) <= 1
+                        && rb_slice[off + 1].abs_diff(exp_g) <= 1
+                        && rb_slice[off + 2].abs_diff(128) <= 1
+                        && rb_slice[off + 3] >= 254,
+                    "texel ({x},{y}) mismatch: got {:?}, expected ~[{exp_r},{exp_g},128,255]",
+                    &rb_slice[off..off + 4]
+                );
+            }
+        }
+        (rb_vt.unmap)(rb_buf, 0, std::ptr::null());
+
+        com_release(rb_buf);
+        com_release(up_buf);
+        com_release(dst_tex);
+        com_release(src_tex);
+        com_release(heap);
+        com_release(fence_ptr);
+        com_release(cl_ptr);
+        com_release(alloc_ptr);
+        com_release(queue_ptr);
+        com_release(pso_ptr);
+        com_release(rs_ptr);
+    }
+
+    drop(dev);
+    drop(host);
+    let errs = validation_errors().saturating_sub(baseline);
+    println!("real_dxc_sm6_tex_rw_cs_e2e PASS: adapter={adapter_name} | validation_errors={errs}");
+    assert_eq!(errs, 0, "expected 0 Vulkan validation errors, got {errs}");
+}
+
+#[test]
+#[ignore = "requires Vulkan 1.3 ICD (run via ci linux-lavapipe or local GPU with --ignored)"]
+fn real_dxc_sm66_heap_cs_e2e() {
+    use nyxia_d3d12::blob::ID3DBlob;
+    use nyxia_d3d12::types::{
+        D3D_ROOT_SIGNATURE_VERSION_1_0, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE,
+        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        D3D12_ROOT_DESCRIPTOR, D3D12_ROOT_PARAMETER, D3D12_ROOT_PARAMETER_TYPE_CBV,
+        D3D12_ROOT_SIGNATURE_DESC, D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED,
+        D3D12_SHADER_RESOURCE_VIEW_DESC, D3D12_SHADER_VISIBILITY_ALL,
+        D3D12_UNORDERED_ACCESS_VIEW_DESC,
+    };
+    use nyxia_d3d12::win64_d3d12_serialize_root_signature;
+
+    let baseline = validation_errors();
+    let ctx = Context::new(true, None, None).expect("Vulkan context with validation");
+    let host: Arc<dyn HostGpu> = Arc::new(VkHost::new(ctx).expect("VkHost"));
+    let adapter_name = host.adapter_info().name.clone();
+    let dev = create_device(Arc::clone(&host));
+
+    let cs_dxil = include_bytes!("fixtures/sm66_heap_cs_6_6.dxil");
+
+    // SAFETY: All COM pointers and descriptors are valid for the duration of the test.
+    unsafe {
+        let dvt = &*dev.vtbl;
+        let dp = dev.as_void_ptr();
+
+        let root_param = D3D12_ROOT_PARAMETER {
+            parameter_type: D3D12_ROOT_PARAMETER_TYPE_CBV,
+            u: nyxia_d3d12::types::D3D12_ROOT_PARAMETER_UNION {
+                descriptor: D3D12_ROOT_DESCRIPTOR {
+                    shader_register: 0,
+                    register_space: 0,
+                },
+            },
+            shader_visibility: D3D12_SHADER_VISIBILITY_ALL,
+        };
+        let rs_desc = D3D12_ROOT_SIGNATURE_DESC {
+            num_parameters: 1,
+            p_parameters: &root_param,
+            num_static_samplers: 0,
+            p_static_samplers: std::ptr::null(),
+            flags: D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED,
+        };
+        let mut rs_blob: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            win64_d3d12_serialize_root_signature(
+                &rs_desc,
+                D3D_ROOT_SIGNATURE_VERSION_1_0,
+                &mut rs_blob,
+                std::ptr::null_mut(),
+            ),
+            S_OK
+        );
+        let rs_b = &*(rs_blob as *const ID3DBlob);
+        let mut rs_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_root_signature)(
+                dp,
+                0,
+                ((*rs_b.vtbl).get_buffer_pointer)(rs_blob),
+                ((*rs_b.vtbl).get_buffer_size)(rs_blob),
+                &IID_ID3D12ROOT_SIGNATURE,
+                &mut rs_ptr,
+            ),
+            S_OK
+        );
+        com_release(rs_blob);
+
+        let pso_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            root_signature: rs_ptr,
+            cs: D3D12_SHADER_BYTECODE {
+                shader_bytecode: cs_dxil.as_ptr() as *const c_void,
+                byte_length: cs_dxil.len(),
+            },
+            cached_pso: std::ptr::null(),
+            cached_pso_size: 0,
+            node_mask: 0,
+            flags: 0,
+        };
+        let mut pso_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_compute_pipeline_state)(
+                dp,
+                &pso_desc,
+                &IID_ID3D12PIPELINE_STATE,
+                &mut pso_ptr,
+            ),
+            S_OK
+        );
+
+        let q_desc = D3D12_COMMAND_QUEUE_DESC {
+            ty: D3D12_COMMAND_LIST_TYPE_DIRECT,
+            priority: 0,
+            flags: 0,
+            node_mask: 0,
+        };
+        let mut queue_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_command_queue)(dp, &q_desc, &IID_ID3D12COMMAND_QUEUE, &mut queue_ptr),
+            S_OK
+        );
+        let mut alloc_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_command_allocator)(
+                dp,
+                D3D12_COMMAND_LIST_TYPE_DIRECT,
+                &IID_ID3D12COMMAND_ALLOCATOR,
+                &mut alloc_ptr,
+            ),
+            S_OK
+        );
+        let mut cl_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_command_list)(
+                dp,
+                0,
+                D3D12_COMMAND_LIST_TYPE_DIRECT,
+                alloc_ptr,
+                pso_ptr,
+                &IID_ID3D12GRAPHICS_COMMAND_LIST,
+                &mut cl_ptr,
+            ),
+            S_OK
+        );
+        let mut fence_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_fence)(dp, 0, 0, &IID_ID3D12FENCE, &mut fence_ptr),
+            S_OK
+        );
+
+        const COUNT: usize = 8;
+        const BUF_BYTES: u64 = (COUNT * 4) as u64;
+        let default_hp = D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT);
+        let upload_hp = D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_UPLOAD);
+        let readback_hp = D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_READBACK);
+
+        let mut cb_buf: *mut c_void = std::ptr::null_mut();
+        let mut srv_up: *mut c_void = std::ptr::null_mut();
+        let mut srv_buf: *mut c_void = std::ptr::null_mut();
+        let mut uav_buf: *mut c_void = std::ptr::null_mut();
+        let mut rb_buf: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_committed_resource)(
+                dp,
+                &upload_hp,
+                D3D12_HEAP_FLAG_NONE,
+                &D3D12_RESOURCE_DESC::buffer(256, 0),
+                D3D12_RESOURCE_STATE_GENERIC_READ,
+                std::ptr::null(),
+                &IID_ID3D12RESOURCE,
+                &mut cb_buf,
+            ),
+            S_OK
+        );
+        assert_eq!(
+            (dvt.create_committed_resource)(
+                dp,
+                &upload_hp,
+                D3D12_HEAP_FLAG_NONE,
+                &D3D12_RESOURCE_DESC::buffer(BUF_BYTES, 0),
+                D3D12_RESOURCE_STATE_GENERIC_READ,
+                std::ptr::null(),
+                &IID_ID3D12RESOURCE,
+                &mut srv_up,
+            ),
+            S_OK
+        );
+        assert_eq!(
+            (dvt.create_committed_resource)(
+                dp,
+                &default_hp,
+                D3D12_HEAP_FLAG_NONE,
+                &D3D12_RESOURCE_DESC::buffer(BUF_BYTES, 0),
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                std::ptr::null(),
+                &IID_ID3D12RESOURCE,
+                &mut srv_buf,
+            ),
+            S_OK
+        );
+        assert_eq!(
+            (dvt.create_committed_resource)(
+                dp,
+                &default_hp,
+                D3D12_HEAP_FLAG_NONE,
+                &D3D12_RESOURCE_DESC::buffer(BUF_BYTES, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                std::ptr::null(),
+                &IID_ID3D12RESOURCE,
+                &mut uav_buf,
+            ),
+            S_OK
+        );
+        assert_eq!(
+            (dvt.create_committed_resource)(
+                dp,
+                &readback_hp,
+                D3D12_HEAP_FLAG_NONE,
+                &D3D12_RESOURCE_DESC::buffer(BUF_BYTES, 0),
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                std::ptr::null(),
+                &IID_ID3D12RESOURCE,
+                &mut rb_buf,
+            ),
+            S_OK
+        );
+
+        let cb_vt = &*(*(cb_buf as *const nyxia_d3d12::resource::ID3D12Resource)).vtbl;
+        let mut cb_map: *mut c_void = std::ptr::null_mut();
+        assert_eq!((cb_vt.map)(cb_buf, 0, std::ptr::null(), &mut cb_map), S_OK);
+        // HeapIndices: srv=1, uav=3, count=8, pad=0
+        let cb_words: [u32; 4] = [1, 3, COUNT as u32, 0];
+        std::ptr::copy_nonoverlapping(cb_words.as_ptr() as *const u8, cb_map as *mut u8, 16);
+        (cb_vt.unmap)(cb_buf, 0, std::ptr::null());
+        let cb_va = (cb_vt.get_gpu_virtual_address)(cb_buf);
+
+        let sup_vt = &*(*(srv_up as *const nyxia_d3d12::resource::ID3D12Resource)).vtbl;
+        let mut sup_map: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (sup_vt.map)(srv_up, 0, std::ptr::null(), &mut sup_map),
+            S_OK
+        );
+        let input_words: [u32; COUNT] = [
+            0x1111_0000,
+            0x2222_0001,
+            0x3333_0002,
+            0x4444_0003,
+            0x5555_0004,
+            0x6666_0005,
+            0x7777_0006,
+            0x8888_0007,
+        ];
+        std::ptr::copy_nonoverlapping(
+            input_words.as_ptr() as *const u8,
+            sup_map as *mut u8,
+            BUF_BYTES as usize,
+        );
+        (sup_vt.unmap)(srv_up, 0, std::ptr::null());
+
+        let mut heap: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_descriptor_heap)(
+                dp,
+                &D3D12_DESCRIPTOR_HEAP_DESC {
+                    ty: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    num_descriptors: 4,
+                    flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    node_mask: 0,
+                },
+                &IID_ID3D12DESCRIPTOR_HEAP,
+                &mut heap,
+            ),
+            S_OK
+        );
+        let hvt = &*(*(heap as *const nyxia_d3d12::heap::ID3D12DescriptorHeap)).vtbl;
+        let cpu0 = (hvt.get_cpu_handle)(heap);
+        let cpu_srv1 = nyxia_d3d12::types::D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu0.ptr + 32 };
+        let cpu_uav3 = nyxia_d3d12::types::D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: cpu0.ptr + 3 * 32,
+        };
+        (dvt.create_shader_resource_view)(
+            dp,
+            srv_buf,
+            &D3D12_SHADER_RESOURCE_VIEW_DESC {
+                format: 0,
+                view_dimension: 1, // BUFFER
+                shader_4_component_mapping: 0x1688,
+                first_element_or_mip: 0,
+                num_elements_or_mips: COUNT as u32,
+                structure_byte_stride: 0,
+            },
+            cpu_srv1,
+        );
+        (dvt.create_unordered_access_view)(
+            dp,
+            uav_buf,
+            std::ptr::null_mut(),
+            &D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                format: 0,
+                view_dimension: 1, // BUFFER
+                first_element_or_mip: 0,
+                num_elements_or_plane: COUNT as u32,
+                structure_byte_stride: 0,
+            },
+            cpu_uav3,
+        );
+
+        let cl_vt = &*(*(cl_ptr as *const nyxia_d3d12::cmdlist::ID3D12GraphicsCommandList)).vtbl;
+        (cl_vt.copy_buffer_region)(cl_ptr, srv_buf, 0, srv_up, 0, BUF_BYTES);
+        let to_srv = D3D12_RESOURCE_BARRIER::transition(
+            srv_buf,
+            D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+        );
+        (cl_vt.resource_barrier)(cl_ptr, 1, &to_srv);
+
+        (cl_vt.set_pipeline_state)(cl_ptr, pso_ptr);
+        (cl_vt.set_compute_root_signature)(cl_ptr, rs_ptr);
+        let heaps = [heap];
+        (cl_vt.set_descriptor_heaps)(cl_ptr, 1, heaps.as_ptr());
+        (cl_vt.set_compute_root_constant_buffer_view)(cl_ptr, 0, cb_va);
+        (cl_vt.dispatch)(cl_ptr, 1, 1, 1);
+
+        let to_src = D3D12_RESOURCE_BARRIER::transition(
+            uav_buf,
+            D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_COPY_SOURCE,
+        );
+        (cl_vt.resource_barrier)(cl_ptr, 1, &to_src);
+        (cl_vt.copy_buffer_region)(cl_ptr, rb_buf, 0, uav_buf, 0, BUF_BYTES);
+        assert_eq!((cl_vt.close)(cl_ptr), S_OK);
+
+        let q_vt = &*(*(queue_ptr as *const nyxia_d3d12::queue::ID3D12CommandQueue)).vtbl;
+        let lists = [cl_ptr];
+        (q_vt.execute_command_lists)(queue_ptr, 1, lists.as_ptr());
+        assert_eq!((q_vt.signal)(queue_ptr, fence_ptr, 1), S_OK);
+        let f_vt = &*(*(fence_ptr as *const nyxia_d3d12::fence::ID3D12Fence)).vtbl;
+        assert_eq!(
+            (f_vt.set_event_on_completion)(fence_ptr, 1, std::ptr::null_mut()),
+            S_OK
+        );
+
+        let rb_vt = &*(*(rb_buf as *const nyxia_d3d12::resource::ID3D12Resource)).vtbl;
+        let mut rb_map: *mut c_void = std::ptr::null_mut();
+        assert_eq!((rb_vt.map)(rb_buf, 0, std::ptr::null(), &mut rb_map), S_OK);
+        let out_words = std::slice::from_raw_parts(rb_map as *const u32, COUNT);
+        for i in 0..COUNT {
+            let expected = input_words[i] ^ 0x5A5A_1234;
+            assert_eq!(
+                out_words[i], expected,
+                "sm66_heap_cs_6_6 output[{i}] mismatch"
+            );
+        }
+        (rb_vt.unmap)(rb_buf, 0, std::ptr::null());
+
+        com_release(rb_buf);
+        com_release(uav_buf);
+        com_release(srv_buf);
+        com_release(srv_up);
+        com_release(cb_buf);
+        com_release(heap);
+        com_release(fence_ptr);
+        com_release(cl_ptr);
+        com_release(alloc_ptr);
+        com_release(queue_ptr);
+        com_release(pso_ptr);
+        com_release(rs_ptr);
+    }
+
+    drop(dev);
+    drop(host);
+    let errs = validation_errors().saturating_sub(baseline);
+    println!("real_dxc_sm66_heap_cs_e2e PASS: adapter={adapter_name} | validation_errors={errs}");
+    assert_eq!(errs, 0, "expected 0 Vulkan validation errors, got {errs}");
+}

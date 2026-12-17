@@ -109,6 +109,9 @@ const DXOP_DOT4: u32 = 56;
 const DXOP_CREATE_HANDLE: u32 = 57;
 const DXOP_CBUFFER_LOAD_LEGACY: u32 = 59;
 const DXOP_SAMPLE: u32 = 60;
+const DXOP_SAMPLE_LEVEL: u32 = 62;
+const DXOP_TEXTURE_LOAD: u32 = 66;
+const DXOP_TEXTURE_STORE: u32 = 67;
 const DXOP_BUFFER_LOAD: u32 = 68;
 const DXOP_BUFFER_STORE: u32 = 69;
 const DXOP_THREAD_ID: u32 = 93;
@@ -116,6 +119,10 @@ const DXOP_GROUP_ID: u32 = 94;
 const DXOP_THREAD_ID_IN_GROUP: u32 = 95;
 const DXOP_RAW_BUFFER_LOAD: u32 = 139;
 const DXOP_RAW_BUFFER_STORE: u32 = 140;
+const DXOP_CREATE_HANDLE_FOR_LIB: u32 = 160;
+const DXOP_ANNOTATE_HANDLE: u32 = 216;
+const DXOP_CREATE_HANDLE_FROM_BINDING: u32 = 217;
+const DXOP_CREATE_HANDLE_FROM_HEAP: u32 = 218;
 
 // SPIR-V opcodes & constants
 const OP_EXTENSION: u16 = 10;
@@ -151,6 +158,10 @@ const OP_COMPOSITE_CONSTRUCT: u16 = 80;
 const OP_COMPOSITE_EXTRACT: u16 = 81;
 const OP_SAMPLED_IMAGE: u16 = 86;
 const OP_IMAGE_SAMPLE_IMPLICIT_LOD: u16 = 87;
+const OP_IMAGE_SAMPLE_EXPLICIT_LOD: u16 = 88;
+const OP_IMAGE_FETCH: u16 = 95;
+const OP_IMAGE_READ: u16 = 98;
+const OP_IMAGE_WRITE: u16 = 99;
 const OP_CONVERT_F_TO_U: u16 = 109;
 const OP_CONVERT_F_TO_S: u16 = 110;
 const OP_CONVERT_S_TO_F: u16 = 111;
@@ -215,7 +226,7 @@ const GLSL_CEIL: u32 = 9;
 const GLSL_FRACT: u32 = 10;
 const GLSL_SIN: u32 = 13;
 const GLSL_COS: u32 = 14;
-const GLSL_EXP2: u32 = 28;
+const GLSL_EXP2: u32 = 29;
 const GLSL_LOG2: u32 = 30;
 const GLSL_SQRT: u32 = 31;
 const GLSL_INVERSE_SQRT: u32 = 32;
@@ -229,10 +240,14 @@ const GLSL_FCLAMP: u32 = 43;
 const GLSL_FMA: u32 = 50;
 
 const CAP_SHADER: u32 = 1;
+const CAP_STORAGE_IMAGE_READ_WITHOUT_FORMAT: u32 = 55;
+const CAP_STORAGE_IMAGE_WRITE_WITHOUT_FORMAT: u32 = 56;
 const CAP_SHADER_NON_UNIFORM: u32 = 5301;
 const CAP_RUNTIME_DESCRIPTOR_ARRAY: u32 = 5302;
 const CAP_SAMPLED_IMAGE_ARRAY_NON_UNIFORM: u32 = 5307;
+const CAP_STORAGE_IMAGE_ARRAY_NON_UNIFORM: u32 = 5308;
 const CAP_PHYSICAL_STORAGE_BUFFER_ADDRESSES: u32 = 5347;
+const IMG_OPERAND_LOD: u32 = 0x02;
 const MEM_ACCESS_ALIGNED: u32 = 0x02;
 const EXEC_MODEL_VERTEX: u32 = 0;
 const EXEC_MODEL_FRAGMENT: u32 = 4;
@@ -706,6 +721,8 @@ pub struct DxilResourceBinding {
     pub register: u32,
     /// Binding range size.
     pub count: u32,
+    /// DXIL `ResourceKind` (`2`=Texture2D, `10`=TypedBuffer, `11`=RawBuffer, `12`=StructuredBuffer, `13`=CBuffer, `14`=Sampler).
+    pub kind: u32,
     /// Optional resource name.
     pub name: String,
 }
@@ -1392,12 +1409,15 @@ pub fn parse_dxil_bitcode(
                                         get_md_int(fields.get(4).copied().flatten()).unwrap_or(0);
                                     let count =
                                         get_md_int(fields.get(5).copied().flatten()).unwrap_or(1);
+                                    let kind =
+                                        get_md_int(fields.get(6).copied().flatten()).unwrap_or(0);
                                     resources.push(DxilResourceBinding {
                                         class: class_idx as u8,
                                         range_id,
                                         space,
                                         register,
                                         count,
+                                        kind,
                                         name,
                                     });
                                 }
@@ -1517,7 +1537,15 @@ enum SpirvScalarTy {
 enum DxilVal {
     Scalar(u32, SpirvScalarTy),
     Aggregate(Vec<(u32, SpirvScalarTy)>),
-    Handle { class: u8, register: u32 },
+    Handle {
+        class: u8,
+        register: u32,
+    },
+    HeapHandle {
+        index_id: u32,
+        is_sampler: bool,
+        class: u8,
+    },
 }
 
 struct DxilCfg {
@@ -1526,6 +1554,7 @@ struct DxilCfg {
     loop_merge: HashMap<usize, usize>,
     loop_latches: HashMap<usize, Vec<usize>>,
     sel_merge: HashMap<usize, usize>,
+    sel_merge_synth: HashMap<usize, usize>,
 }
 
 impl DxilCfg {
@@ -1748,6 +1777,7 @@ impl DxilCfg {
         let ipdom = Self::compute_idom(n + 1, vexit, &rev_rpo, &rev_rpo_pos, &rev_preds);
 
         let mut sel_merge: HashMap<usize, usize> = HashMap::new();
+        let mut sel_merge_synth: HashMap<usize, usize> = HashMap::new();
         for &b in &rpo {
             if let Some(LlvmInst::BrCond {
                 true_bb, false_bb, ..
@@ -1770,9 +1800,45 @@ impl DxilCfg {
                         if m < n {
                             sel_merge.insert(b, m);
                         } else {
-                            return Err(ShaderBridgeError::UnsupportedDxil(
-                                "branch without structured merge block in DXIL",
-                            ));
+                            // If all forward-CFG leaves reachable from `b` are latches of an
+                            // enclosing loop `h`, the loop's synthetic continue block acts as
+                            // the selection merge target.
+                            let mut fwd_leaves = Vec::new();
+                            let mut seen = vec![false; n];
+                            let mut stack = vec![b];
+                            seen[b] = true;
+                            while let Some(cur) = stack.pop() {
+                                let mut any_fwd = false;
+                                for &v in &succs[cur] {
+                                    if !Self::dominates(&idom, 0, v, cur) {
+                                        any_fwd = true;
+                                        if !seen[v] {
+                                            seen[v] = true;
+                                            stack.push(v);
+                                        }
+                                    }
+                                }
+                                if !any_fwd {
+                                    fwd_leaves.push(cur);
+                                }
+                            }
+                            let enclosing_h = loop_latches
+                                .iter()
+                                .filter(|&(&h, latches)| {
+                                    h != b
+                                        && Self::dominates(&idom, 0, h, b)
+                                        && !fwd_leaves.is_empty()
+                                        && fwd_leaves.iter().all(|leaf| latches.contains(leaf))
+                                })
+                                .max_by_key(|&(&h, _)| rpo_pos[h])
+                                .map(|(&h, _)| h);
+                            if let Some(h) = enclosing_h {
+                                sel_merge_synth.insert(b, h);
+                            } else {
+                                return Err(ShaderBridgeError::UnsupportedDxil(
+                                    "branch without structured merge block in DXIL",
+                                ));
+                            }
                         }
                     }
                 }
@@ -1785,6 +1851,7 @@ impl DxilCfg {
             loop_merge,
             loop_latches,
             sel_merge,
+            sel_merge_synth,
         })
     }
 }
@@ -1826,6 +1893,8 @@ fn emit_dxil_spirv(
 
     let ty_v2u32 = b.alloc();
     SpvBuilder::emit(&mut b.types_consts, OP_TYPE_VECTOR, &[ty_v2u32, ty_u32, 2]);
+    let ty_v2i32 = b.alloc();
+    SpvBuilder::emit(&mut b.types_consts, OP_TYPE_VECTOR, &[ty_v2i32, ty_i32, 2]);
     let ty_v3u32 = b.alloc();
     SpvBuilder::emit(&mut b.types_consts, OP_TYPE_VECTOR, &[ty_v3u32, ty_u32, 3]);
     let ty_v4u32 = b.alloc();
@@ -1905,6 +1974,7 @@ fn emit_dxil_spirv(
     let mut uses_gid = false;
     let mut uses_gtid = false;
     let mut uses_srv_tex = false;
+    let mut uses_uav_tex = false;
     let mut uses_sampler = false;
 
     let get_const_u32 = |vid: usize| -> Option<u32> {
@@ -1934,9 +2004,18 @@ fn emit_dxil_spirv(
                     DXOP_THREAD_ID => uses_tid = true,
                     DXOP_GROUP_ID => uses_gid = true,
                     DXOP_THREAD_ID_IN_GROUP => uses_gtid = true,
-                    DXOP_SAMPLE => {
+                    DXOP_SAMPLE | DXOP_SAMPLE_LEVEL => {
                         uses_srv_tex = true;
                         uses_sampler = true;
+                    }
+                    DXOP_TEXTURE_LOAD => {
+                        uses_srv_tex = true;
+                        if module.resources.iter().any(|r| r.class == 1 && r.kind == 2) {
+                            uses_uav_tex = true;
+                        }
+                    }
+                    DXOP_TEXTURE_STORE => {
+                        uses_uav_tex = true;
                     }
                     _ => {}
                 }
@@ -2107,7 +2186,7 @@ fn emit_dxil_spirv(
         &[ty_sampled_img, ty_img2d],
     );
 
-    if uses_srv_tex || uses_sampler {
+    if uses_srv_tex || uses_sampler || uses_uav_tex {
         SpvBuilder::emit(&mut b.caps, OP_CAPABILITY, &[CAP_SHADER_NON_UNIFORM]);
         SpvBuilder::emit(&mut b.caps, OP_CAPABILITY, &[CAP_RUNTIME_DESCRIPTOR_ARRAY]);
     }
@@ -2116,6 +2195,23 @@ fn emit_dxil_spirv(
             &mut b.caps,
             OP_CAPABILITY,
             &[CAP_SAMPLED_IMAGE_ARRAY_NON_UNIFORM],
+        );
+    }
+    if uses_uav_tex {
+        SpvBuilder::emit(
+            &mut b.caps,
+            OP_CAPABILITY,
+            &[CAP_STORAGE_IMAGE_READ_WITHOUT_FORMAT],
+        );
+        SpvBuilder::emit(
+            &mut b.caps,
+            OP_CAPABILITY,
+            &[CAP_STORAGE_IMAGE_WRITE_WITHOUT_FORMAT],
+        );
+        SpvBuilder::emit(
+            &mut b.caps,
+            OP_CAPABILITY,
+            &[CAP_STORAGE_IMAGE_ARRAY_NON_UNIFORM],
         );
     }
 
@@ -2193,6 +2289,50 @@ fn emit_dxil_spirv(
         samplers_arr_var = Some(var_s);
     }
 
+    let mut uav_images_arr_var = None;
+    let mut ptr_uc_uav_img2d = 0;
+    let mut ty_uav_img2d = 0;
+    if uses_uav_tex {
+        ty_uav_img2d = b.alloc();
+        SpvBuilder::emit(
+            &mut b.types_consts,
+            OP_TYPE_IMAGE,
+            &[ty_uav_img2d, ty_f32, 1, 0, 0, 0, 2, 0],
+        );
+        let ty_uav_img_arr = b.alloc();
+        SpvBuilder::emit(
+            &mut b.types_consts,
+            OP_TYPE_RUNTIME_ARRAY,
+            &[ty_uav_img_arr, ty_uav_img2d],
+        );
+        let ptr_uc_uav_img_arr = b.alloc();
+        SpvBuilder::emit(
+            &mut b.types_consts,
+            OP_TYPE_POINTER,
+            &[ptr_uc_uav_img_arr, SC_UNIFORM_CONSTANT, ty_uav_img_arr],
+        );
+        ptr_uc_uav_img2d = b.alloc();
+        SpvBuilder::emit(
+            &mut b.types_consts,
+            OP_TYPE_POINTER,
+            &[ptr_uc_uav_img2d, SC_UNIFORM_CONSTANT, ty_uav_img2d],
+        );
+        let var_u = b.alloc();
+        SpvBuilder::emit(
+            &mut b.types_consts,
+            OP_VARIABLE,
+            &[ptr_uc_uav_img_arr, var_u, SC_UNIFORM_CONSTANT],
+        );
+        SpvBuilder::emit(
+            &mut b.decorations,
+            OP_DECORATE,
+            &[var_u, DEC_DESCRIPTOR_SET, 0],
+        );
+        SpvBuilder::emit(&mut b.decorations, OP_DECORATE, &[var_u, DEC_BINDING, 2]);
+        iface_vars.push(var_u);
+        uav_images_arr_var = Some(var_u);
+    }
+
     // PushConstant RootBlock layout
     let mut pc_member_types: Vec<u32> = Vec::new();
     let mut pc_member_offsets: Vec<u32> = Vec::new();
@@ -2200,6 +2340,8 @@ fn emit_dxil_spirv(
     let mut srv_sources: HashMap<u32, BufferSource> = HashMap::new();
     let mut uav_sources: HashMap<u32, BufferSource> = HashMap::new();
     let mut sampler_sources: HashMap<u32, SamplerSource> = HashMap::new();
+    let mut resource_heap_member: Option<usize> = None;
+    let mut sampler_heap_member: Option<usize> = None;
 
     if let Some(rs) = root_sig {
         let mut at_dwords = 0u32;
@@ -2307,6 +2449,22 @@ fn emit_dxil_spirv(
                         }
                     }
                 }
+                RootParamMeta::ResourceHeap => {
+                    at_dwords = at_dwords.next_multiple_of(4);
+                    let member_idx = pc_member_types.len();
+                    pc_member_types.push(ty_v4u32);
+                    pc_member_offsets.push(at_dwords * 4);
+                    at_dwords += 4;
+                    resource_heap_member = Some(member_idx);
+                }
+                RootParamMeta::SamplerHeap => {
+                    at_dwords = at_dwords.next_multiple_of(4);
+                    let member_idx = pc_member_types.len();
+                    pc_member_types.push(ty_v4u32);
+                    pc_member_offsets.push(at_dwords * 4);
+                    at_dwords += 4;
+                    sampler_heap_member = Some(member_idx);
+                }
             }
         }
         if !rs.static_samplers.is_empty() {
@@ -2413,13 +2571,22 @@ fn emit_dxil_spirv(
         bb_lbls[bb] = b.alloc();
     }
 
-    // Synthetic continue blocks for self-loops (latch == header) or multi-latch loops
+    // Synthetic continue blocks for self-loops (latch == header), multi-latch loops,
+    // or single-latch loops whose latch is also a selection-merge target.
     let mut synth_cont_lbl: HashMap<usize, u32> = HashMap::new();
+    let mut synth_pre_cont_lbl: HashMap<usize, u32> = HashMap::new();
     let mut latch_redirect: HashMap<(usize, usize), usize> = HashMap::new();
     for (&h, latches) in &cfg.loop_latches {
-        if latches.len() > 1 || latches[0] == h {
+        let is_sel_merge_target = latches
+            .iter()
+            .any(|&l| cfg.sel_merge.values().any(|&m| m == l));
+        let has_sel_merge_synth = cfg.sel_merge_synth.values().any(|&sh| sh == h);
+        if latches.len() > 1 || latches[0] == h || is_sel_merge_target || has_sel_merge_synth {
             let clbl = b.alloc();
             synth_cont_lbl.insert(h, clbl);
+            if has_sel_merge_synth {
+                synth_pre_cont_lbl.insert(h, b.alloc());
+            }
             for &l in latches {
                 latch_redirect.insert((l, h), h);
             }
@@ -2651,6 +2818,203 @@ fn emit_dxil_spirv(
             );
             base
         };
+
+    let load_heap_vsharp = |b: &mut SpvBuilder,
+                            index_id: u32,
+                            is_sampler: bool,
+                            u32_consts: &mut HashMap<u32, u32>|
+     -> Result<u32, ShaderBridgeError> {
+        let member_idx = if is_sampler {
+            sampler_heap_member
+        } else {
+            resource_heap_member
+        }
+        .ok_or(ShaderBridgeError::Unsupported(
+            "descriptor heap not mapped in root signature",
+        ))?;
+        let m_const = get_u32_const(b, u32_consts, member_idx as u32);
+        let ptr = b.alloc();
+        SpvBuilder::emit(
+            &mut b.body,
+            OP_ACCESS_CHAIN,
+            &[ptr_pc_v4u32, ptr, var_pc, m_const],
+        );
+        let heap_vsharp = b.alloc();
+        SpvBuilder::emit(&mut b.body, OP_LOAD, &[ty_v4u32, heap_vsharp, ptr]);
+        let h_lo = b.alloc();
+        SpvBuilder::emit(
+            &mut b.body,
+            OP_COMPOSITE_EXTRACT,
+            &[ty_u32, h_lo, heap_vsharp, 0],
+        );
+        let h_hi_raw = b.alloc();
+        SpvBuilder::emit(
+            &mut b.body,
+            OP_COMPOSITE_EXTRACT,
+            &[ty_u32, h_hi_raw, heap_vsharp, 1],
+        );
+        let mask_const = get_u32_const(b, u32_consts, 0xFFFF);
+        let h_hi = b.alloc();
+        SpvBuilder::emit(
+            &mut b.body,
+            OP_BITWISE_AND,
+            &[ty_u32, h_hi, h_hi_raw, mask_const],
+        );
+        let heap_base = b.alloc();
+        SpvBuilder::emit(
+            &mut b.body,
+            OP_COMPOSITE_CONSTRUCT,
+            &[ty_v2u32, heap_base, h_lo, h_hi],
+        );
+        let stride = get_u32_const(b, u32_consts, if is_sampler { 16 } else { 32 });
+        let byte_off = b.alloc();
+        SpvBuilder::emit(&mut b.body, OP_I_MUL, &[ty_u32, byte_off, index_id, stride]);
+        let slot_addr = add_u64_offset(b, heap_base, byte_off);
+        let psb_ptr = b.alloc();
+        SpvBuilder::emit(
+            &mut b.body,
+            OP_BITCAST,
+            &[ptr_psb_v4u32, psb_ptr, slot_addr],
+        );
+        let vsharp = b.alloc();
+        SpvBuilder::emit(
+            &mut b.body,
+            OP_LOAD,
+            &[ty_v4u32, vsharp, psb_ptr, MEM_ACCESS_ALIGNED, 16],
+        );
+        Ok(vsharp)
+    };
+
+    let load_handle_base_va = |b: &mut SpvBuilder,
+                               handle: &DxilVal,
+                               is_uav: bool,
+                               u32_consts: &mut HashMap<u32, u32>|
+     -> Result<u32, ShaderBridgeError> {
+        match *handle {
+            DxilVal::Handle { class, register } => {
+                let src = if is_uav || class == 1 {
+                    uav_sources.get(&register).copied()
+                } else {
+                    srv_sources.get(&register).copied()
+                }
+                .ok_or(ShaderBridgeError::Unsupported(
+                    "SRV/UAV buffer slot not mapped in root signature",
+                ))?;
+                Ok(load_buffer_base_va(b, src, u32_consts))
+            }
+            DxilVal::HeapHandle {
+                index_id,
+                is_sampler,
+                ..
+            } => {
+                let vsharp = load_heap_vsharp(b, index_id, is_sampler, u32_consts)?;
+                let lo = b.alloc();
+                SpvBuilder::emit(&mut b.body, OP_COMPOSITE_EXTRACT, &[ty_u32, lo, vsharp, 0]);
+                let hi_raw = b.alloc();
+                SpvBuilder::emit(
+                    &mut b.body,
+                    OP_COMPOSITE_EXTRACT,
+                    &[ty_u32, hi_raw, vsharp, 1],
+                );
+                let mask_const = get_u32_const(b, u32_consts, 0xFFFF);
+                let hi = b.alloc();
+                SpvBuilder::emit(
+                    &mut b.body,
+                    OP_BITWISE_AND,
+                    &[ty_u32, hi, hi_raw, mask_const],
+                );
+                let base = b.alloc();
+                SpvBuilder::emit(
+                    &mut b.body,
+                    OP_COMPOSITE_CONSTRUCT,
+                    &[ty_v2u32, base, lo, hi],
+                );
+                Ok(base)
+            }
+            _ => Err(ShaderBridgeError::Malformed("expected handle")),
+        }
+    };
+
+    let load_handle_desc_slot = |b: &mut SpvBuilder,
+                                 handle: &DxilVal,
+                                 u32_consts: &mut HashMap<u32, u32>|
+     -> Result<u32, ShaderBridgeError> {
+        match *handle {
+            DxilVal::Handle { class, register } => {
+                let src = match class {
+                    3 => match sampler_sources.get(&register).copied().ok_or(
+                        ShaderBridgeError::Unsupported("sampler slot not mapped in root signature"),
+                    )? {
+                        SamplerSource::StaticSampler {
+                            member_idx,
+                            byte_offset,
+                        }
+                        | SamplerSource::TableSlot {
+                            member_idx,
+                            byte_offset,
+                        } => BufferSource::TableSlot {
+                            member_idx,
+                            byte_offset,
+                        },
+                    },
+                    1 => uav_sources.get(&register).copied().ok_or(
+                        ShaderBridgeError::Unsupported("UAV slot not mapped in root signature"),
+                    )?,
+                    _ => srv_sources.get(&register).copied().ok_or(
+                        ShaderBridgeError::Unsupported("SRV slot not mapped in root signature"),
+                    )?,
+                };
+                let BufferSource::TableSlot {
+                    member_idx,
+                    byte_offset,
+                } = src
+                else {
+                    return Err(ShaderBridgeError::Unsupported(
+                        "texture/sampler requires descriptor table",
+                    ));
+                };
+                let m_const = get_u32_const(b, u32_consts, member_idx as u32);
+                let pc_ptr = b.alloc();
+                SpvBuilder::emit(
+                    &mut b.body,
+                    OP_ACCESS_CHAIN,
+                    &[ptr_pc_v2u32, pc_ptr, var_pc, m_const],
+                );
+                let base = b.alloc();
+                SpvBuilder::emit(&mut b.body, OP_LOAD, &[ty_v2u32, base, pc_ptr]);
+                let addr = if byte_offset == 0 {
+                    base
+                } else {
+                    let off_c = get_u32_const(b, u32_consts, byte_offset);
+                    add_u64_offset(b, base, off_c)
+                };
+                let psb_ptr = b.alloc();
+                SpvBuilder::emit(&mut b.body, OP_BITCAST, &[ptr_psb_v4u32, psb_ptr, addr]);
+                let desc = b.alloc();
+                SpvBuilder::emit(
+                    &mut b.body,
+                    OP_LOAD,
+                    &[ty_v4u32, desc, psb_ptr, MEM_ACCESS_ALIGNED, 16],
+                );
+                let slot = b.alloc();
+                SpvBuilder::emit(&mut b.body, OP_COMPOSITE_EXTRACT, &[ty_u32, slot, desc, 0]);
+                SpvBuilder::emit(&mut b.decorations, OP_DECORATE, &[slot, DEC_NON_UNIFORM]);
+                Ok(slot)
+            }
+            DxilVal::HeapHandle {
+                index_id,
+                is_sampler,
+                ..
+            } => {
+                let desc = load_heap_vsharp(b, index_id, is_sampler, u32_consts)?;
+                let slot = b.alloc();
+                SpvBuilder::emit(&mut b.body, OP_COMPOSITE_EXTRACT, &[ty_u32, slot, desc, 0]);
+                SpvBuilder::emit(&mut b.decorations, OP_DECORATE, &[slot, DEC_NON_UNIFORM]);
+                Ok(slot)
+            }
+            _ => Err(ShaderBridgeError::Malformed("expected handle")),
+        }
+    };
 
     let coerce_scalar = |b: &mut SpvBuilder,
                          val: u32,
@@ -3234,6 +3598,95 @@ fn emit_dxil_spirv(
                                 },
                             );
                         }
+                        DXOP_CREATE_HANDLE_FROM_BINDING => {
+                            let bind_vid = args.get(1).copied().unwrap_or(0);
+                            let idx = args.get(2).and_then(|&a| get_const_u32(a)).unwrap_or(0);
+                            let (mut lower_bound, mut class) = (0u32, 0u8);
+                            if let Some(LlvmConst::Aggregate(elems)) = func
+                                .consts
+                                .get(&bind_vid)
+                                .or_else(|| module.global_consts.get(&bind_vid))
+                            {
+                                lower_bound =
+                                    elems.get(1).and_then(|&a| get_const_u32(a)).unwrap_or(0);
+                                class =
+                                    elems.get(3).and_then(|&a| get_const_u32(a)).unwrap_or(0) as u8;
+                            }
+                            vals.insert(
+                                *res_id,
+                                DxilVal::Handle {
+                                    class,
+                                    register: lower_bound + idx,
+                                },
+                            );
+                        }
+                        DXOP_CREATE_HANDLE_FROM_HEAP => {
+                            let idx_vid = *args.get(1).ok_or(ShaderBridgeError::Malformed(
+                                "createHandleFromHeap missing index",
+                            ))?;
+                            let DxilVal::Scalar(idx_id, idx_s) = resolve_val(
+                                idx_vid,
+                                &mut vals,
+                                &mut b,
+                                &mut u32_consts,
+                                &mut i32_consts,
+                                &mut f32_consts,
+                            )?
+                            else {
+                                return Err(ShaderBridgeError::Malformed(
+                                    "createHandleFromHeap non-scalar index",
+                                ));
+                            };
+                            let index_id =
+                                coerce_scalar(&mut b, idx_id, idx_s, SpirvScalarTy::U32)?;
+                            let is_sampler =
+                                args.get(2).and_then(|&a| get_const_u32(a)).unwrap_or(0) != 0;
+                            vals.insert(
+                                *res_id,
+                                DxilVal::HeapHandle {
+                                    index_id,
+                                    is_sampler,
+                                    class: if is_sampler { 3 } else { 0 },
+                                },
+                            );
+                        }
+                        DXOP_ANNOTATE_HANDLE => {
+                            let h_vid = *args.get(1).ok_or(ShaderBridgeError::Malformed(
+                                "annotateHandle missing handle",
+                            ))?;
+                            let mut h = vals
+                                .get(&h_vid)
+                                .cloned()
+                                .ok_or(ShaderBridgeError::Malformed("annotateHandle bad handle"))?;
+                            if let Some(&props_vid) = args.get(2) {
+                                if let Some(LlvmConst::Aggregate(elems)) = func
+                                    .consts
+                                    .get(&props_vid)
+                                    .or_else(|| module.global_consts.get(&props_vid))
+                                {
+                                    let word0 =
+                                        elems.first().and_then(|&a| get_const_u32(a)).unwrap_or(0);
+                                    if (word0 & 0x1000) != 0 {
+                                        if let DxilVal::HeapHandle { ref mut class, .. } = h {
+                                            *class = 1;
+                                        }
+                                    }
+                                }
+                            }
+                            vals.insert(*res_id, h);
+                        }
+                        DXOP_CREATE_HANDLE_FOR_LIB => {
+                            let h_vid = *args.get(1).ok_or(ShaderBridgeError::Malformed(
+                                "createHandleForLib missing resource",
+                            ))?;
+                            if let Some(existing) = vals.get(&h_vid).cloned() {
+                                vals.insert(*res_id, existing);
+                            } else {
+                                return Err(ShaderBridgeError::UnsupportedDxil(
+                                    "createHandleForLib requires library linking",
+                                ));
+                            }
+                        }
                         DXOP_CBUFFER_LOAD_LEGACY => {
                             let h_vid = *args.get(1).ok_or(ShaderBridgeError::Malformed(
                                 "cbufferLoadLegacy missing handle",
@@ -3264,17 +3717,23 @@ fn emit_dxil_spirv(
                                 );
                                 add_u64_offset(&mut b, cb_base, off_c)
                             };
+                            let is_f32 = cname.ends_with(".f32");
+                            let (ptr_ty, vec_ty, elem_ty, scalar_ty) = if is_f32 {
+                                (ptr_psb_v4f32, ty_v4f32, ty_f32, SpirvScalarTy::F32)
+                            } else {
+                                (ptr_psb_v4u32, ty_v4u32, ty_u32, SpirvScalarTy::U32)
+                            };
                             let elem_ptr = b.alloc();
                             SpvBuilder::emit(
                                 &mut b.body,
                                 OP_BITCAST,
-                                &[ptr_psb_v4f32, elem_ptr, elem_addr],
+                                &[ptr_ty, elem_ptr, elem_addr],
                             );
                             let vec = b.alloc();
                             SpvBuilder::emit(
                                 &mut b.body,
                                 OP_LOAD,
-                                &[ty_v4f32, vec, elem_ptr, MEM_ACCESS_ALIGNED, 16],
+                                &[vec_ty, vec, elem_ptr, MEM_ACCESS_ALIGNED, 16],
                             );
                             let mut fields = Vec::with_capacity(4);
                             for ch in 0..4 {
@@ -3282,49 +3741,27 @@ fn emit_dxil_spirv(
                                 SpvBuilder::emit(
                                     &mut b.body,
                                     OP_COMPOSITE_EXTRACT,
-                                    &[ty_f32, c, vec, ch],
+                                    &[elem_ty, c, vec, ch],
                                 );
-                                fields.push((c, SpirvScalarTy::F32));
+                                fields.push((c, scalar_ty));
                             }
                             vals.insert(*res_id, DxilVal::Aggregate(fields));
                         }
-                        DXOP_SAMPLE => {
+                        DXOP_SAMPLE | DXOP_SAMPLE_LEVEL => {
                             let srv_vid = *args
                                 .get(1)
                                 .ok_or(ShaderBridgeError::Malformed("sample missing SRV"))?;
                             let samp_vid = *args
                                 .get(2)
                                 .ok_or(ShaderBridgeError::Malformed("sample missing sampler"))?;
-                            let (
-                                DxilVal::Handle {
-                                    register: srv_reg, ..
-                                },
-                                DxilVal::Handle {
-                                    register: samp_reg, ..
-                                },
-                            ) = (
-                                vals.get(&srv_vid)
-                                    .cloned()
-                                    .ok_or(ShaderBridgeError::Malformed("sample bad SRV"))?,
-                                vals.get(&samp_vid)
-                                    .cloned()
-                                    .ok_or(ShaderBridgeError::Malformed("sample bad sampler"))?,
-                            )
-                            else {
-                                return Err(ShaderBridgeError::Malformed(
-                                    "sample expected handles",
-                                ));
-                            };
-                            let srv_slot = srv_sources.get(&srv_reg).copied().ok_or(
-                                ShaderBridgeError::Unsupported(
-                                    "SRV slot not mapped in root signature",
-                                ),
-                            )?;
-                            let samp_src = sampler_sources.get(&samp_reg).copied().ok_or(
-                                ShaderBridgeError::Unsupported(
-                                    "sampler slot not mapped in root signature",
-                                ),
-                            )?;
+                            let srv_h = vals
+                                .get(&srv_vid)
+                                .cloned()
+                                .ok_or(ShaderBridgeError::Malformed("sample bad SRV"))?;
+                            let samp_h = vals
+                                .get(&samp_vid)
+                                .cloned()
+                                .ok_or(ShaderBridgeError::Malformed("sample bad sampler"))?;
                             let u_vid = *args
                                 .get(3)
                                 .ok_or(ShaderBridgeError::Malformed("sample missing u"))?;
@@ -3367,80 +3804,8 @@ fn emit_dxil_spirv(
                             let samplers_var = samplers_arr_var
                                 .ok_or(ShaderBridgeError::Malformed("missing samplers array"))?;
 
-                            let load_desc_idx =
-                                |b: &mut SpvBuilder,
-                                 src: BufferSource,
-                                 u32_consts: &mut HashMap<u32, u32>|
-                                 -> Result<u32, ShaderBridgeError> {
-                                    let BufferSource::TableSlot {
-                                        member_idx,
-                                        byte_offset,
-                                    } = src
-                                    else {
-                                        return Err(ShaderBridgeError::Unsupported(
-                                            "texture/sampler requires descriptor table",
-                                        ));
-                                    };
-                                    let m_const = get_u32_const(b, u32_consts, member_idx as u32);
-                                    let pc_ptr = b.alloc();
-                                    SpvBuilder::emit(
-                                        &mut b.body,
-                                        OP_ACCESS_CHAIN,
-                                        &[ptr_pc_v2u32, pc_ptr, var_pc, m_const],
-                                    );
-                                    let base = b.alloc();
-                                    SpvBuilder::emit(
-                                        &mut b.body,
-                                        OP_LOAD,
-                                        &[ty_v2u32, base, pc_ptr],
-                                    );
-                                    let addr = if byte_offset == 0 {
-                                        base
-                                    } else {
-                                        let off_c = get_u32_const(b, u32_consts, byte_offset);
-                                        add_u64_offset(b, base, off_c)
-                                    };
-                                    let psb_ptr = b.alloc();
-                                    SpvBuilder::emit(
-                                        &mut b.body,
-                                        OP_BITCAST,
-                                        &[ptr_psb_v4u32, psb_ptr, addr],
-                                    );
-                                    let desc = b.alloc();
-                                    SpvBuilder::emit(
-                                        &mut b.body,
-                                        OP_LOAD,
-                                        &[ty_v4u32, desc, psb_ptr, MEM_ACCESS_ALIGNED, 16],
-                                    );
-                                    let slot = b.alloc();
-                                    SpvBuilder::emit(
-                                        &mut b.body,
-                                        OP_COMPOSITE_EXTRACT,
-                                        &[ty_u32, slot, desc, 0],
-                                    );
-                                    SpvBuilder::emit(
-                                        &mut b.decorations,
-                                        OP_DECORATE,
-                                        &[slot, DEC_NON_UNIFORM],
-                                    );
-                                    Ok(slot)
-                                };
-
-                            let t_slot = load_desc_idx(&mut b, srv_slot, &mut u32_consts)?;
-                            let samp_buf = match samp_src {
-                                SamplerSource::StaticSampler {
-                                    member_idx,
-                                    byte_offset,
-                                }
-                                | SamplerSource::TableSlot {
-                                    member_idx,
-                                    byte_offset,
-                                } => BufferSource::TableSlot {
-                                    member_idx,
-                                    byte_offset,
-                                },
-                            };
-                            let s_slot = load_desc_idx(&mut b, samp_buf, &mut u32_consts)?;
+                            let t_slot = load_handle_desc_slot(&mut b, &srv_h, &mut u32_consts)?;
+                            let s_slot = load_handle_desc_slot(&mut b, &samp_h, &mut u32_consts)?;
 
                             let img_ptr = b.alloc();
                             SpvBuilder::emit(
@@ -3465,11 +3830,36 @@ fn emit_dxil_spirv(
                                 &[ty_sampled_img, sampled, img, samp],
                             );
                             let texel = b.alloc();
-                            SpvBuilder::emit(
-                                &mut b.body,
-                                OP_IMAGE_SAMPLE_IMPLICIT_LOD,
-                                &[ty_v4f32, texel, sampled, uv],
-                            );
+                            if dxop == DXOP_SAMPLE_LEVEL {
+                                let lod_vid = *args.get(10).ok_or(ShaderBridgeError::Malformed(
+                                    "sampleLevel missing LOD",
+                                ))?;
+                                let DxilVal::Scalar(l_id, l_s) = resolve_val(
+                                    lod_vid,
+                                    &mut vals,
+                                    &mut b,
+                                    &mut u32_consts,
+                                    &mut i32_consts,
+                                    &mut f32_consts,
+                                )?
+                                else {
+                                    return Err(ShaderBridgeError::Malformed(
+                                        "sampleLevel non-scalar LOD",
+                                    ));
+                                };
+                                let lod_f = coerce_scalar(&mut b, l_id, l_s, SpirvScalarTy::F32)?;
+                                SpvBuilder::emit(
+                                    &mut b.body,
+                                    OP_IMAGE_SAMPLE_EXPLICIT_LOD,
+                                    &[ty_v4f32, texel, sampled, uv, IMG_OPERAND_LOD, lod_f],
+                                );
+                            } else {
+                                SpvBuilder::emit(
+                                    &mut b.body,
+                                    OP_IMAGE_SAMPLE_IMPLICIT_LOD,
+                                    &[ty_v4f32, texel, sampled, uv],
+                                );
+                            }
                             let mut fields = Vec::with_capacity(5);
                             for ch in 0..4 {
                                 let c = b.alloc();
@@ -3483,25 +3873,220 @@ fn emit_dxil_spirv(
                             fields.push((c_i32_0, SpirvScalarTy::I32));
                             vals.insert(*res_id, DxilVal::Aggregate(fields));
                         }
+                        DXOP_TEXTURE_LOAD => {
+                            let h_vid = *args.get(1).ok_or(ShaderBridgeError::Malformed(
+                                "textureLoad missing handle",
+                            ))?;
+                            let h = vals
+                                .get(&h_vid)
+                                .cloned()
+                                .ok_or(ShaderBridgeError::Malformed("textureLoad bad handle"))?;
+                            let is_uav = matches!(
+                                h,
+                                DxilVal::Handle { class: 1, .. }
+                                    | DxilVal::HeapHandle { class: 1, .. }
+                            );
+                            let mip_vid = *args
+                                .get(2)
+                                .ok_or(ShaderBridgeError::Malformed("textureLoad missing mip"))?;
+                            let x_vid = *args
+                                .get(3)
+                                .ok_or(ShaderBridgeError::Malformed("textureLoad missing x"))?;
+                            let y_vid = *args
+                                .get(4)
+                                .ok_or(ShaderBridgeError::Malformed("textureLoad missing y"))?;
+                            let (
+                                DxilVal::Scalar(m_id, m_s),
+                                DxilVal::Scalar(x_id, x_s),
+                                DxilVal::Scalar(y_id, y_s),
+                            ) = (
+                                resolve_val(
+                                    mip_vid,
+                                    &mut vals,
+                                    &mut b,
+                                    &mut u32_consts,
+                                    &mut i32_consts,
+                                    &mut f32_consts,
+                                )?,
+                                resolve_val(
+                                    x_vid,
+                                    &mut vals,
+                                    &mut b,
+                                    &mut u32_consts,
+                                    &mut i32_consts,
+                                    &mut f32_consts,
+                                )?,
+                                resolve_val(
+                                    y_vid,
+                                    &mut vals,
+                                    &mut b,
+                                    &mut u32_consts,
+                                    &mut i32_consts,
+                                    &mut f32_consts,
+                                )?,
+                            )
+                            else {
+                                return Err(ShaderBridgeError::Malformed(
+                                    "textureLoad non-scalar coord",
+                                ));
+                            };
+                            let mip_i = coerce_scalar(&mut b, m_id, m_s, SpirvScalarTy::I32)?;
+                            let x_i = coerce_scalar(&mut b, x_id, x_s, SpirvScalarTy::I32)?;
+                            let y_i = coerce_scalar(&mut b, y_id, y_s, SpirvScalarTy::I32)?;
+                            let coord = b.alloc();
+                            SpvBuilder::emit(
+                                &mut b.body,
+                                OP_COMPOSITE_CONSTRUCT,
+                                &[ty_v2i32, coord, x_i, y_i],
+                            );
+                            let slot = load_handle_desc_slot(&mut b, &h, &mut u32_consts)?;
+                            let texel = b.alloc();
+                            if is_uav {
+                                let uav_var = uav_images_arr_var.ok_or(
+                                    ShaderBridgeError::Malformed("missing UAV images array"),
+                                )?;
+                                let img_ptr = b.alloc();
+                                SpvBuilder::emit(
+                                    &mut b.body,
+                                    OP_ACCESS_CHAIN,
+                                    &[ptr_uc_uav_img2d, img_ptr, uav_var, slot],
+                                );
+                                let img = b.alloc();
+                                SpvBuilder::emit(
+                                    &mut b.body,
+                                    OP_LOAD,
+                                    &[ty_uav_img2d, img, img_ptr],
+                                );
+                                SpvBuilder::emit(
+                                    &mut b.body,
+                                    OP_IMAGE_READ,
+                                    &[ty_v4f32, texel, img, coord],
+                                );
+                            } else {
+                                let images_var = images_arr_var
+                                    .ok_or(ShaderBridgeError::Malformed("missing images array"))?;
+                                let img_ptr = b.alloc();
+                                SpvBuilder::emit(
+                                    &mut b.body,
+                                    OP_ACCESS_CHAIN,
+                                    &[ptr_uc_img2d, img_ptr, images_var, slot],
+                                );
+                                let img = b.alloc();
+                                SpvBuilder::emit(&mut b.body, OP_LOAD, &[ty_img2d, img, img_ptr]);
+                                SpvBuilder::emit(
+                                    &mut b.body,
+                                    OP_IMAGE_FETCH,
+                                    &[ty_v4f32, texel, img, coord, IMG_OPERAND_LOD, mip_i],
+                                );
+                            }
+                            let mut fields = Vec::with_capacity(5);
+                            for ch in 0..4 {
+                                let c = b.alloc();
+                                SpvBuilder::emit(
+                                    &mut b.body,
+                                    OP_COMPOSITE_EXTRACT,
+                                    &[ty_f32, c, texel, ch],
+                                );
+                                fields.push((c, SpirvScalarTy::F32));
+                            }
+                            fields.push((c_i32_0, SpirvScalarTy::I32));
+                            vals.insert(*res_id, DxilVal::Aggregate(fields));
+                        }
+                        DXOP_TEXTURE_STORE => {
+                            let h_vid = *args.get(1).ok_or(ShaderBridgeError::Malformed(
+                                "textureStore missing handle",
+                            ))?;
+                            let h = vals
+                                .get(&h_vid)
+                                .cloned()
+                                .ok_or(ShaderBridgeError::Malformed("textureStore bad handle"))?;
+                            let x_vid = *args
+                                .get(2)
+                                .ok_or(ShaderBridgeError::Malformed("textureStore missing x"))?;
+                            let y_vid = *args
+                                .get(3)
+                                .ok_or(ShaderBridgeError::Malformed("textureStore missing y"))?;
+                            let (DxilVal::Scalar(x_id, x_s), DxilVal::Scalar(y_id, y_s)) = (
+                                resolve_val(
+                                    x_vid,
+                                    &mut vals,
+                                    &mut b,
+                                    &mut u32_consts,
+                                    &mut i32_consts,
+                                    &mut f32_consts,
+                                )?,
+                                resolve_val(
+                                    y_vid,
+                                    &mut vals,
+                                    &mut b,
+                                    &mut u32_consts,
+                                    &mut i32_consts,
+                                    &mut f32_consts,
+                                )?,
+                            ) else {
+                                return Err(ShaderBridgeError::Malformed(
+                                    "textureStore non-scalar coord",
+                                ));
+                            };
+                            let x_i = coerce_scalar(&mut b, x_id, x_s, SpirvScalarTy::I32)?;
+                            let y_i = coerce_scalar(&mut b, y_id, y_s, SpirvScalarTy::I32)?;
+                            let coord = b.alloc();
+                            SpvBuilder::emit(
+                                &mut b.body,
+                                OP_COMPOSITE_CONSTRUCT,
+                                &[ty_v2i32, coord, x_i, y_i],
+                            );
+                            let mut val_ids = [c_f32_0; 4];
+                            for ch in 0..4 {
+                                let v_vid = *args.get(5 + ch).ok_or(
+                                    ShaderBridgeError::Malformed("textureStore missing value"),
+                                )?;
+                                let DxilVal::Scalar(v_id, v_s) = resolve_val(
+                                    v_vid,
+                                    &mut vals,
+                                    &mut b,
+                                    &mut u32_consts,
+                                    &mut i32_consts,
+                                    &mut f32_consts,
+                                )?
+                                else {
+                                    return Err(ShaderBridgeError::Malformed(
+                                        "textureStore non-scalar value",
+                                    ));
+                                };
+                                val_ids[ch] = coerce_scalar(&mut b, v_id, v_s, SpirvScalarTy::F32)?;
+                            }
+                            let val_vec = b.alloc();
+                            SpvBuilder::emit(
+                                &mut b.body,
+                                OP_COMPOSITE_CONSTRUCT,
+                                &[
+                                    ty_v4f32, val_vec, val_ids[0], val_ids[1], val_ids[2],
+                                    val_ids[3],
+                                ],
+                            );
+                            let uav_var = uav_images_arr_var
+                                .ok_or(ShaderBridgeError::Malformed("missing UAV images array"))?;
+                            let slot = load_handle_desc_slot(&mut b, &h, &mut u32_consts)?;
+                            let img_ptr = b.alloc();
+                            SpvBuilder::emit(
+                                &mut b.body,
+                                OP_ACCESS_CHAIN,
+                                &[ptr_uc_uav_img2d, img_ptr, uav_var, slot],
+                            );
+                            let img = b.alloc();
+                            SpvBuilder::emit(&mut b.body, OP_LOAD, &[ty_uav_img2d, img, img_ptr]);
+                            SpvBuilder::emit(&mut b.body, OP_IMAGE_WRITE, &[img, coord, val_vec]);
+                        }
                         DXOP_RAW_BUFFER_LOAD | DXOP_BUFFER_LOAD => {
                             let h_vid = *args
                                 .get(1)
                                 .ok_or(ShaderBridgeError::Malformed("bufferLoad missing handle"))?;
-                            let DxilVal::Handle { class, register } = vals
+                            let h = vals
                                 .get(&h_vid)
                                 .cloned()
-                                .ok_or(ShaderBridgeError::Malformed("bufferLoad bad handle"))?
-                            else {
-                                return Err(ShaderBridgeError::Malformed("expected handle"));
-                            };
-                            let src = if class == 1 {
-                                uav_sources.get(&register).copied()
-                            } else {
-                                srv_sources.get(&register).copied()
-                            }
-                            .ok_or(ShaderBridgeError::Unsupported(
-                                "SRV/UAV buffer slot not mapped in root signature",
-                            ))?;
+                                .ok_or(ShaderBridgeError::Malformed("bufferLoad bad handle"))?;
+                            let base_va = load_handle_base_va(&mut b, &h, false, &mut u32_consts)?;
                             let idx_vid = *args
                                 .get(2)
                                 .ok_or(ShaderBridgeError::Malformed("bufferLoad missing index"))?;
@@ -3527,23 +4112,48 @@ fn emit_dxil_spirv(
                                 SpvBuilder::emit(&mut b.body, OP_I_MUL, &[ty_u32, o, idx_u, four]);
                                 o
                             };
-                            let base_va = load_buffer_base_va(&mut b, src, &mut u32_consts);
-                            let elem_addr = add_u64_offset(&mut b, base_va, byte_off);
-                            let elem_ptr = b.alloc();
-                            SpvBuilder::emit(
-                                &mut b.body,
-                                OP_BITCAST,
-                                &[ptr_psb_u32, elem_ptr, elem_addr],
-                            );
-                            let loaded = b.alloc();
-                            SpvBuilder::emit(
-                                &mut b.body,
-                                OP_LOAD,
-                                &[ty_u32, loaded, elem_ptr, MEM_ACCESS_ALIGNED, 4],
-                            );
+                            let is_f32 = cname.ends_with(".f32");
+                            let mask = if dxop == DXOP_RAW_BUFFER_LOAD {
+                                args.get(4).and_then(|&a| get_const_u32(a)).unwrap_or(1)
+                            } else {
+                                0xF
+                            };
+                            let (ptr_ty, elem_ty, scalar_ty, zero_id) = if is_f32 {
+                                (ptr_psb_f32, ty_f32, SpirvScalarTy::F32, c_f32_0)
+                            } else {
+                                (ptr_psb_u32, ty_u32, SpirvScalarTy::U32, c_u32_0)
+                            };
                             let mut fields = Vec::with_capacity(5);
-                            for _ in 0..4 {
-                                fields.push((loaded, SpirvScalarTy::U32));
+                            for ch in 0..4u32 {
+                                if (mask & (1 << ch)) == 0 {
+                                    fields.push((zero_id, scalar_ty));
+                                    continue;
+                                }
+                                let addr = if ch == 0 {
+                                    add_u64_offset(&mut b, base_va, byte_off)
+                                } else {
+                                    let ch_off = get_u32_const(&mut b, &mut u32_consts, ch * 4);
+                                    let total_off = b.alloc();
+                                    SpvBuilder::emit(
+                                        &mut b.body,
+                                        OP_I_ADD,
+                                        &[ty_u32, total_off, byte_off, ch_off],
+                                    );
+                                    add_u64_offset(&mut b, base_va, total_off)
+                                };
+                                let elem_ptr = b.alloc();
+                                SpvBuilder::emit(
+                                    &mut b.body,
+                                    OP_BITCAST,
+                                    &[ptr_ty, elem_ptr, addr],
+                                );
+                                let loaded = b.alloc();
+                                SpvBuilder::emit(
+                                    &mut b.body,
+                                    OP_LOAD,
+                                    &[elem_ty, loaded, elem_ptr, MEM_ACCESS_ALIGNED, 4],
+                                );
+                                fields.push((loaded, scalar_ty));
                             }
                             fields.push((c_i32_0, SpirvScalarTy::I32));
                             vals.insert(*res_id, DxilVal::Aggregate(fields));
@@ -3552,18 +4162,11 @@ fn emit_dxil_spirv(
                             let h_vid = *args.get(1).ok_or(ShaderBridgeError::Malformed(
                                 "bufferStore missing handle",
                             ))?;
-                            let DxilVal::Handle { register, .. } = vals
+                            let h = vals
                                 .get(&h_vid)
                                 .cloned()
-                                .ok_or(ShaderBridgeError::Malformed("bufferStore bad handle"))?
-                            else {
-                                return Err(ShaderBridgeError::Malformed("expected handle"));
-                            };
-                            let src = uav_sources.get(&register).copied().ok_or(
-                                ShaderBridgeError::Unsupported(
-                                    "UAV buffer slot not mapped in root signature",
-                                ),
-                            )?;
+                                .ok_or(ShaderBridgeError::Malformed("bufferStore bad handle"))?;
+                            let base_va = load_handle_base_va(&mut b, &h, true, &mut u32_consts)?;
                             let idx_vid = *args
                                 .get(2)
                                 .ok_or(ShaderBridgeError::Malformed("bufferStore missing index"))?;
@@ -3590,7 +4193,6 @@ fn emit_dxil_spirv(
                                 o
                             };
                             let mask = args.get(8).and_then(|&a| get_const_u32(a)).unwrap_or(1);
-                            let base_va = load_buffer_base_va(&mut b, src, &mut u32_consts);
                             for ch in 0..4u32 {
                                 if (mask & (1 << ch)) == 0 {
                                     continue;
@@ -3899,7 +4501,10 @@ fn emit_dxil_spirv(
                 LlvmInst::Phi { .. } => {}
                 LlvmInst::Br { dest } => {
                     let target_lbl = if latch_redirect.contains_key(&(bb, *dest)) {
-                        synth_cont_lbl[dest]
+                        synth_pre_cont_lbl
+                            .get(dest)
+                            .copied()
+                            .unwrap_or(synth_cont_lbl[dest])
                     } else {
                         bb_lbls[*dest]
                     };
@@ -3948,7 +4553,10 @@ fn emit_dxil_spirv(
                     };
                     if *true_bb == *false_bb {
                         let target_lbl = if latch_redirect.contains_key(&(bb, *true_bb)) {
-                            synth_cont_lbl[true_bb]
+                            synth_pre_cont_lbl
+                                .get(true_bb)
+                                .copied()
+                                .unwrap_or(synth_cont_lbl[true_bb])
                         } else {
                             bb_lbls[*true_bb]
                         };
@@ -3971,14 +4579,26 @@ fn emit_dxil_spirv(
                                 OP_SELECTION_MERGE,
                                 &[bb_lbls[merge_bb], 0],
                             );
+                        } else if let Some(&loop_h) = cfg.sel_merge_synth.get(&bb) {
+                            SpvBuilder::emit(
+                                &mut bb_term[bb],
+                                OP_SELECTION_MERGE,
+                                &[synth_pre_cont_lbl[&loop_h], 0],
+                            );
                         }
                         let t_lbl = if latch_redirect.contains_key(&(bb, *true_bb)) {
-                            synth_cont_lbl[true_bb]
+                            synth_pre_cont_lbl
+                                .get(true_bb)
+                                .copied()
+                                .unwrap_or(synth_cont_lbl[true_bb])
                         } else {
                             bb_lbls[*true_bb]
                         };
                         let f_lbl = if latch_redirect.contains_key(&(bb, *false_bb)) {
-                            synth_cont_lbl[false_bb]
+                            synth_pre_cont_lbl
+                                .get(false_bb)
+                                .copied()
+                                .unwrap_or(synth_cont_lbl[false_bb])
                         } else {
                             bb_lbls[*false_bb]
                         };
@@ -4072,18 +4692,48 @@ fn emit_dxil_spirv(
         SpvBuilder::emit(&mut bb_phis[bb], OP_PHI, &phi_ops);
     }
 
+    let mut rpo_pos = vec![usize::MAX; func.blocks.len()];
+    for (pos, &bb) in cfg.rpo.iter().enumerate() {
+        rpo_pos[bb] = pos;
+    }
+    let mut synth_after_bb: HashMap<usize, Vec<usize>> = HashMap::new();
+    for &h in synth_cont_lbl.keys() {
+        let last_latch = cfg.loop_latches[&h]
+            .iter()
+            .copied()
+            .max_by_key(|&l| rpo_pos[l])
+            .unwrap_or(h);
+        synth_after_bb.entry(last_latch).or_default().push(h);
+    }
+    for headers in synth_after_bb.values_mut() {
+        headers.sort_by_key(|&h| rpo_pos[h]);
+    }
+
     b.body = fn_header;
     for &bb in &cfg.rpo {
         SpvBuilder::emit(&mut b.body, OP_LABEL, &[bb_lbls[bb]]);
         b.body.extend_from_slice(&bb_phis[bb]);
         b.body.extend_from_slice(&bb_insts[bb]);
         b.body.extend_from_slice(&bb_term[bb]);
-        if let Some(&clbl) = synth_cont_lbl.get(&bb) {
-            SpvBuilder::emit(&mut b.body, OP_LABEL, &[clbl]);
-            if let Some(cphis) = synth_cont_phis.get(&bb) {
-                b.body.extend_from_slice(cphis);
+        if let Some(headers) = synth_after_bb.get(&bb) {
+            for &h in headers {
+                let clbl = synth_cont_lbl[&h];
+                if let Some(&pre_lbl) = synth_pre_cont_lbl.get(&h) {
+                    SpvBuilder::emit(&mut b.body, OP_LABEL, &[pre_lbl]);
+                    if let Some(cphis) = synth_cont_phis.get(&h) {
+                        b.body.extend_from_slice(cphis);
+                    }
+                    SpvBuilder::emit(&mut b.body, OP_BRANCH, &[clbl]);
+                    SpvBuilder::emit(&mut b.body, OP_LABEL, &[clbl]);
+                    SpvBuilder::emit(&mut b.body, OP_BRANCH, &[bb_lbls[h]]);
+                } else {
+                    SpvBuilder::emit(&mut b.body, OP_LABEL, &[clbl]);
+                    if let Some(cphis) = synth_cont_phis.get(&h) {
+                        b.body.extend_from_slice(cphis);
+                    }
+                    SpvBuilder::emit(&mut b.body, OP_BRANCH, &[bb_lbls[h]]);
+                }
             }
-            SpvBuilder::emit(&mut b.body, OP_BRANCH, &[bb_lbls[bb]]);
         }
     }
 

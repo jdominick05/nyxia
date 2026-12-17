@@ -1040,6 +1040,45 @@ fn scan_spv_opcodes(spv: &[u32]) -> Vec<u16> {
     ops
 }
 
+fn scan_glsl_ext_opcodes(spv: &[u32]) -> Vec<u32> {
+    let mut ext_ops = Vec::new();
+    let mut i = 5usize;
+    while i < spv.len() {
+        let wc = (spv[i] >> 16) as usize;
+        let op = (spv[i] & 0xFFFF) as u16;
+        // OpExtInst = 12: [res_ty, res_id, set, instruction, ...]
+        if op == 12 && wc >= 5 {
+            ext_ops.push(spv[i + 4]);
+        }
+        i += wc.max(1);
+    }
+    ext_ops
+}
+
+fn validate_spirv_if_available(name: &str, spv: &[u32]) {
+    if let Ok(status) = std::process::Command::new("spirv-val")
+        .arg("--version")
+        .status()
+    {
+        if status.success() {
+            let path = std::env::temp_dir().join(format!("nyxia_{name}.spv"));
+            let bytes: Vec<u8> = spv.iter().flat_map(|w| w.to_le_bytes()).collect();
+            std::fs::write(&path, bytes).expect("write spv");
+            let out = std::process::Command::new("spirv-val")
+                .arg("--target-env")
+                .arg("vulkan1.3")
+                .arg(&path)
+                .output()
+                .expect("run spirv-val");
+            assert!(
+                out.status.success(),
+                "spirv-val failed for {name}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+}
+
 #[test]
 fn real_dxc_sm6_branch_loop_and_branch_ps_compile_to_spirv() {
     let cs_bytes = include_bytes!("fixtures/branch_loop_cs_6_0.dxil");
@@ -1337,4 +1376,282 @@ fn dxil_cfg_math_bitwise_and_phi_ops() {
     assert!(ops.contains(&135), "missing OpSDiv");
     assert!(ops.contains(&138), "missing OpUMod");
     assert!(ops.contains(&139), "missing OpSRem");
+    let glsl_ops = scan_glsl_ext_opcodes(&spv);
+    for expected in [14u32, 13, 29, 10, 30, 8, 9] {
+        assert!(
+            glsl_ops.contains(&expected),
+            "missing GLSL.std.450 ext opcode {expected}, got {glsl_ops:?}"
+        );
+    }
+    validate_spirv_if_available("dxil_cfg_math_bitwise_and_phi_ops", &spv);
+}
+
+#[test]
+fn dxil_loop_sole_latch_is_sel_merge_target_validates_spirv() {
+    // Regression test: a loop with a single latch that is ALSO a selection-merge
+    // target (e.g. `while` loop ending in `if/else` with no trailing statements)
+    // must get a distinct synthetic continue block.
+    // CFG: BB0 -> BB1 (header, cond -> BB2 or BB5 exit)
+    //      BB2 (if cond -> BB3 or BB4)
+    //      BB3 -> BB6 (latch & sel_merge of BB2)
+    //      BB4 -> BB6
+    //      BB6 -> BB1 (back-edge)
+    //      BB5: ret
+    let mut bw = BitWriter::new();
+    bw.enter_subblock(8, 4);
+    bw.enter_subblock(17, 4);
+    bw.unabbrev(2, &[]); // 0: void
+    bw.unabbrev(7, &[32]); // 1: i32
+    bw.unabbrev(7, &[1]); // 2: i1
+    bw.unabbrev(21, &[0, 0]); // 3: void()
+    bw.unabbrev(21, &[0, 1, 1, 1]); // 4: threadId
+    bw.end_block();
+
+    bw.unabbrev(8, &[3, 0, 0, 0]); // 0: main
+    bw.unabbrev(8, &[4, 0, 1, 0]); // 1: dx.op.threadId.i32
+
+    bw.enter_subblock(11, 4);
+    bw.unabbrev(1, &[1]); // i32
+    bw.unabbrev(4, &[encode_sign_rotated(0)]); // 2: 0
+    bw.unabbrev(4, &[encode_sign_rotated(1)]); // 3: 1
+    bw.unabbrev(4, &[encode_sign_rotated(4)]); // 4: 4
+    bw.unabbrev(4, &[encode_sign_rotated(93)]); // 5: 93 (THREAD_ID)
+    bw.end_block();
+
+    bw.enter_subblock(14, 4);
+    bw.unabbrev_str(1, &[0], "main");
+    bw.unabbrev_str(1, &[1], "dx.op.threadId.i32");
+    bw.end_block();
+
+    bw.enter_subblock(12, 4);
+    bw.unabbrev(1, &[7]); // 7 blocks: 0..6
+    let mut nv = 6u64;
+    let rel = |target: u64, cur: u64| -> u64 { cur - target };
+
+    // BB 0:
+    // 6: tid = threadId(93, 0)
+    bw.unabbrev(34, &[0, 0, rel(1, nv), rel(5, nv), rel(2, nv)]);
+    nv += 1;
+    bw.unabbrev(11, &[1]); // br BB 1
+
+    // BB 1 (loop header):
+    // 7: i = phi [0, BB 0], [next_i, BB 6] -> next_i is val 11
+    bw.unabbrev(
+        16,
+        &[
+            1,
+            encode_sign_rotated((nv - 2) as i64),
+            0,
+            encode_sign_rotated(-4), // 11 - 7 = 4 -> -4
+            6,
+        ],
+    );
+    nv += 1;
+    // 8: cmp = icmp ult i(7), 4(4) (op 36)
+    bw.unabbrev(28, &[rel(7, nv), rel(4, nv), 36]);
+    nv += 1;
+    bw.unabbrev(11, &[2, 5, rel(8, nv)]); // br cmp, BB 2, BB 5
+
+    // BB 2:
+    // 9: parity = and i(7), 1(3) (BINOP 10)
+    bw.unabbrev(2, &[rel(7, nv), rel(3, nv), 10]);
+    nv += 1;
+    // 10: c2 = trunc parity(9) -> i1 (CAST 0)
+    bw.unabbrev(3, &[rel(9, nv), 2, 0]);
+    nv += 1;
+    bw.unabbrev(11, &[3, 4, rel(10, nv)]); // br c2, BB 3, BB 4
+
+    // BB 3:
+    bw.unabbrev(11, &[6]); // br BB 6
+
+    // BB 4:
+    bw.unabbrev(11, &[6]); // br BB 6
+
+    // BB 5 (exit):
+    bw.unabbrev(10, &[]); // ret void
+
+    // BB 6 (sole latch AND sel_merge target of BB 2):
+    // 11: next_i = add i(7), 1(3)
+    bw.unabbrev(2, &[rel(7, nv), rel(3, nv), 0]);
+    bw.unabbrev(11, &[1]); // br BB 1
+
+    bw.end_block();
+    bw.end_block();
+
+    let dxil = build_dxil_chunk(5, 6, 0, &bw.finish());
+    let dxbc = build_dxbc_container(&[(b"DXIL", &dxil)]);
+    let spv = compile_dxil_to_spirv(&dxbc, ShaderStage::Compute, None)
+        .expect("compile sole-latch-sel-merge loop DXIL");
+    assert_eq!(spv[0], SPIRV_MAGIC);
+    validate_spirv_if_available("sole_latch_sel_merge_loop", &spv);
+}
+
+#[test]
+fn dxil_multi_latch_deeper_dominator_validates_spirv() {
+    // Regression test: multi-latch loop where both latches (BB3, BB4) are
+    // dominated by BB2 (deeper than header BB1). The synthetic continue block
+    // must be emitted AFTER BB3/BB4 in RPO so it follows its immediate dominator BB2.
+    // CFG: BB0 -> BB1 (header, cond -> BB2 or BB5)
+    //      BB2 (cond -> BB3 or BB4)
+    //      BB3 -> BB1 (latch 1)
+    //      BB4 -> BB1 (latch 2)
+    //      BB5: ret
+    let mut bw = BitWriter::new();
+    bw.enter_subblock(8, 4);
+    bw.enter_subblock(17, 4);
+    bw.unabbrev(2, &[]); // 0: void
+    bw.unabbrev(7, &[32]); // 1: i32
+    bw.unabbrev(7, &[1]); // 2: i1
+    bw.unabbrev(21, &[0, 0]); // 3: void()
+    bw.unabbrev(21, &[0, 1, 1, 1]); // 4: threadId
+    bw.end_block();
+
+    bw.unabbrev(8, &[3, 0, 0, 0]); // 0: main
+    bw.unabbrev(8, &[4, 0, 1, 0]); // 1: dx.op.threadId.i32
+
+    bw.enter_subblock(11, 4);
+    bw.unabbrev(1, &[1]); // i32
+    bw.unabbrev(4, &[encode_sign_rotated(0)]); // 2: 0
+    bw.unabbrev(4, &[encode_sign_rotated(1)]); // 3: 1
+    bw.unabbrev(4, &[encode_sign_rotated(2)]); // 4: 2
+    bw.unabbrev(4, &[encode_sign_rotated(8)]); // 5: 8
+    bw.unabbrev(4, &[encode_sign_rotated(93)]); // 6: 93 (THREAD_ID)
+    bw.end_block();
+
+    bw.enter_subblock(14, 4);
+    bw.unabbrev_str(1, &[0], "main");
+    bw.unabbrev_str(1, &[1], "dx.op.threadId.i32");
+    bw.end_block();
+
+    bw.enter_subblock(12, 4);
+    bw.unabbrev(1, &[6]); // 6 blocks: 0..5
+    let mut nv = 7u64;
+    let rel = |target: u64, cur: u64| -> u64 { cur - target };
+
+    // BB 0:
+    // 7: tid = threadId(93, 0)
+    bw.unabbrev(34, &[0, 0, rel(1, nv), rel(6, nv), rel(2, nv)]);
+    nv += 1;
+    bw.unabbrev(11, &[1]); // br BB 1
+
+    // BB 1 (header):
+    // 8: i = phi [0, BB 0], [v3(12), BB 3], [v4(13), BB 4]
+    bw.unabbrev(
+        16,
+        &[
+            1,
+            encode_sign_rotated((nv - 2) as i64),
+            0,
+            encode_sign_rotated(-4), // 12 - 8 = 4
+            3,
+            encode_sign_rotated(-5), // 13 - 8 = 5
+            4,
+        ],
+    );
+    nv += 1;
+    // 9: cmp = icmp ult i(8), 8(5)
+    bw.unabbrev(28, &[rel(8, nv), rel(5, nv), 36]);
+    nv += 1;
+    bw.unabbrev(11, &[2, 5, rel(9, nv)]); // br cmp, BB 2, BB 5
+
+    // BB 2 (deeper dominator of latches BB 3 and BB 4):
+    // 10: parity = and i(8), 1(3) (BINOP 10)
+    bw.unabbrev(2, &[rel(8, nv), rel(3, nv), 10]);
+    nv += 1;
+    // 11: c2 = trunc parity(10) -> i1
+    bw.unabbrev(3, &[rel(10, nv), 2, 0]);
+    nv += 1;
+    bw.unabbrev(11, &[3, 4, rel(11, nv)]); // br c2, BB 3, BB 4
+
+    // BB 3 (latch 1):
+    // 12: v3 = add i(8), 1(3)
+    bw.unabbrev(2, &[rel(8, nv), rel(3, nv), 0]);
+    nv += 1;
+    bw.unabbrev(11, &[1]); // br BB 1
+
+    // BB 4 (latch 2):
+    // 13: v4 = add i(8), 2(4)
+    bw.unabbrev(2, &[rel(8, nv), rel(4, nv), 0]);
+    bw.unabbrev(11, &[1]); // br BB 1
+
+    // BB 5 (exit):
+    bw.unabbrev(10, &[]); // ret void
+
+    bw.end_block();
+    bw.end_block();
+
+    let dxil = build_dxil_chunk(5, 6, 0, &bw.finish());
+    let dxbc = build_dxbc_container(&[(b"DXIL", &dxil)]);
+    let spv = compile_dxil_to_spirv(&dxbc, ShaderStage::Compute, None)
+        .expect("compile multi-latch deeper-dominator loop DXIL");
+    assert_eq!(spv[0], SPIRV_MAGIC);
+    validate_spirv_if_available("multi_latch_deeper_dom", &spv);
+}
+
+#[test]
+fn real_dxc_sm6_tex_sample_tex_rw_and_sm66_heap_compile_to_spirv() {
+    let ps_bytes = include_bytes!("fixtures/tex_sample_ps_6_0.dxil");
+    let ps_root = NyrsRootSignature {
+        parameters: vec![
+            RootParamMeta::Table {
+                shader_register: 0,
+                register_space: 0,
+                ranges: vec![TableRange::new(DescriptorKind::ShaderResourceView, 1)],
+            },
+            RootParamMeta::Table {
+                shader_register: 0,
+                register_space: 0,
+                ranges: vec![TableRange::new(DescriptorKind::Sampler, 1)],
+            },
+        ],
+        static_samplers: vec![],
+    };
+    let ps_spv = compile_dxil_to_spirv(ps_bytes, ShaderStage::Fragment, Some(&ps_root))
+        .expect("compile tex_sample_ps_6_0");
+    assert_eq!(ps_spv[0], SPIRV_MAGIC);
+    let ps_ops = scan_spv_opcodes(&ps_spv);
+    assert!(ps_ops.contains(&86), "missing OpSampledImage");
+    assert!(ps_ops.contains(&87), "missing OpImageSampleImplicitLod");
+    assert!(ps_ops.contains(&88), "missing OpImageSampleExplicitLod");
+    validate_spirv_if_available("tex_sample_ps_6_0", &ps_spv);
+
+    let rw_bytes = include_bytes!("fixtures/tex_rw_cs_6_0.dxil");
+    let rw_root = NyrsRootSignature {
+        parameters: vec![
+            RootParamMeta::Table {
+                shader_register: 0,
+                register_space: 0,
+                ranges: vec![TableRange::new(DescriptorKind::ShaderResourceView, 1)],
+            },
+            RootParamMeta::Table {
+                shader_register: 0,
+                register_space: 0,
+                ranges: vec![TableRange::new(DescriptorKind::UnorderedAccessView, 1)],
+            },
+        ],
+        static_samplers: vec![],
+    };
+    let rw_spv = compile_dxil_to_spirv(rw_bytes, ShaderStage::Compute, Some(&rw_root))
+        .expect("compile tex_rw_cs_6_0");
+    assert_eq!(rw_spv[0], SPIRV_MAGIC);
+    let rw_ops = scan_spv_opcodes(&rw_spv);
+    assert!(rw_ops.contains(&95), "missing OpImageFetch");
+    assert!(rw_ops.contains(&99), "missing OpImageWrite");
+    validate_spirv_if_available("tex_rw_cs_6_0", &rw_spv);
+
+    let sm66_bytes = include_bytes!("fixtures/sm66_heap_cs_6_6.dxil");
+    let sm66_root = NyrsRootSignature {
+        parameters: vec![
+            RootParamMeta::Cbv {
+                shader_register: 0,
+                register_space: 0,
+            },
+            RootParamMeta::ResourceHeap,
+        ],
+        static_samplers: vec![],
+    };
+    let sm66_spv = compile_dxil_to_spirv(sm66_bytes, ShaderStage::Compute, Some(&sm66_root))
+        .expect("compile sm66_heap_cs_6_6");
+    assert_eq!(sm66_spv[0], SPIRV_MAGIC);
+    validate_spirv_if_available("sm66_heap_cs_6_6", &sm66_spv);
 }
