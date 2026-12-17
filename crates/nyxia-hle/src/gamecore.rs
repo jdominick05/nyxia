@@ -15,9 +15,9 @@ use crate::dstorage::E_NOTIMPL;
 use crate::exports::ExportRegistry;
 use crate::gdk::{E_INVALIDARG, E_POINTER, S_OK};
 use crate::kernel::{
-    ERROR_INVALID_PARAMETER, ERROR_SUCCESS, KernelContext, MEM_COMMIT, MEM_DECOMMIT, MEM_RESERVE,
-    PAGE_EXECUTE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_NOACCESS, PAGE_READONLY,
-    PAGE_READWRITE, set_last_error,
+    ERROR_INVALID_PARAMETER, ERROR_SUCCESS, KernelContext, MEM_COMMIT, MEM_DECOMMIT,
+    MEM_REPLACE_PLACEHOLDER, MEM_RESERVE, MEM_RESERVE_PLACEHOLDER, PAGE_EXECUTE, PAGE_EXECUTE_READ,
+    PAGE_EXECUTE_READWRITE, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, set_last_error,
 };
 
 const GAMEINPUT_E_READING_NOT_FOUND: i32 = 0x838A_0001u32 as i32;
@@ -1154,10 +1154,26 @@ fn normalize_xmem_protect(alloc_bits: u32, fl_protect: u32) -> u32 {
     }
 }
 
+fn trace_xmem_virtual_alloc(
+    preferred: usize,
+    dw_size: usize,
+    fl_allocation_type: u32,
+    xmem_flags: u64,
+    fl_protect: u32,
+    result: usize,
+) {
+    if crate::trace::hle_trace_stderr_enabled() {
+        crate::trace::record_hle_call(format!(
+            "XMemVirtualAlloc(addr={preferred:#x}, size={dw_size:#x}, type={fl_allocation_type:#x}, flags={xmem_flags:#x}, prot={fl_protect:#x}) -> {result:#x}"
+        ));
+    }
+}
+
 unsafe extern "win64" fn win64_xmem_virtual_alloc(
     lp_address: *mut c_void,
     dw_size: usize,
     fl_allocation_type: u32,
+    xmem_flags: u64,
     fl_protect: u32,
 ) -> *mut c_void {
     // Xbox console-specific VirtualAlloc flags; host backing uses standard Win32 reserve/commit bits.
@@ -1166,9 +1182,105 @@ unsafe extern "win64" fn win64_xmem_virtual_alloc(
     const MEM_TITLE: u32 = 0x4000_0000;
     const MEM_4MB_PAGES: u32 = 0x8000_0000;
 
+    let preferred = if lp_address.is_null() {
+        0
+    } else {
+        lp_address as usize
+    };
     if dw_size == 0 {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        trace_xmem_virtual_alloc(
+            preferred,
+            dw_size,
+            fl_allocation_type,
+            xmem_flags,
+            fl_protect,
+            0,
+        );
         return std::ptr::null_mut();
     }
+
+    if (fl_allocation_type & MEM_REPLACE_PLACEHOLDER) != 0 {
+        let Some(ctx) = KernelContext::current() else {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            trace_xmem_virtual_alloc(
+                preferred,
+                dw_size,
+                fl_allocation_type,
+                xmem_flags,
+                fl_protect,
+                0,
+            );
+            return std::ptr::null_mut();
+        };
+        if lp_address.is_null() {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            trace_xmem_virtual_alloc(
+                preferred,
+                dw_size,
+                fl_allocation_type,
+                xmem_flags,
+                fl_protect,
+                0,
+            );
+            return std::ptr::null_mut();
+        }
+        let prot = normalize_xmem_protect(fl_allocation_type, fl_protect);
+        let ptr = ctx.virtual_replace_placeholder(
+            preferred,
+            dw_size,
+            fl_allocation_type,
+            prot,
+            xmem_flags,
+        );
+        trace_xmem_virtual_alloc(
+            preferred,
+            dw_size,
+            fl_allocation_type,
+            xmem_flags,
+            fl_protect,
+            ptr,
+        );
+        return ptr as *mut c_void;
+    }
+
+    if (fl_allocation_type & MEM_RESERVE_PLACEHOLDER) != 0 {
+        if (fl_allocation_type & MEM_RESERVE) == 0 || (fl_allocation_type & MEM_COMMIT) != 0 {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            trace_xmem_virtual_alloc(
+                preferred,
+                dw_size,
+                fl_allocation_type,
+                xmem_flags,
+                fl_protect,
+                0,
+            );
+            return std::ptr::null_mut();
+        }
+        let Some(ctx) = KernelContext::current() else {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            trace_xmem_virtual_alloc(
+                preferred,
+                dw_size,
+                fl_allocation_type,
+                xmem_flags,
+                fl_protect,
+                0,
+            );
+            return std::ptr::null_mut();
+        };
+        let ptr = ctx.virtual_alloc_placeholder(preferred, dw_size, xmem_flags);
+        trace_xmem_virtual_alloc(
+            preferred,
+            dw_size,
+            fl_allocation_type,
+            xmem_flags,
+            fl_protect,
+            ptr,
+        );
+        return ptr as *mut c_void;
+    }
+
     let _console_flags =
         fl_allocation_type & (MEM_GRAPHICS | MEM_LARGE_PAGES | MEM_TITLE | MEM_4MB_PAGES);
     let raw_alloc_bits = fl_allocation_type & (MEM_RESERVE | MEM_COMMIT);
@@ -1178,39 +1290,42 @@ unsafe extern "win64" fn win64_xmem_virtual_alloc(
         raw_alloc_bits
     };
     let prot = normalize_xmem_protect(alloc_bits, fl_protect);
-    let preferred = if lp_address.is_null() {
-        0
-    } else {
-        lp_address as usize
-    };
 
     if let Some(ctx) = KernelContext::current() {
         let ptr = ctx.virtual_alloc(preferred, dw_size, alloc_bits, prot);
         if ptr != 0 {
-            if crate::trace::hle_trace_stderr_enabled() {
-                crate::trace::record_hle_call(format!(
-                    "XMemVirtualAlloc(addr={preferred:#x}, size={dw_size:#x}, type={fl_allocation_type:#x}, prot={fl_protect:#x}) -> {ptr:#x}"
-                ));
-            }
+            trace_xmem_virtual_alloc(
+                preferred,
+                dw_size,
+                fl_allocation_type,
+                xmem_flags,
+                fl_protect,
+                ptr,
+            );
             return ptr as *mut c_void;
         }
         if (alloc_bits & MEM_COMMIT) == 0 {
-            if crate::trace::hle_trace_stderr_enabled() {
-                crate::trace::record_hle_call(format!(
-                    "XMemVirtualAlloc(addr={preferred:#x}, size={dw_size:#x}, type={fl_allocation_type:#x}, prot={fl_protect:#x}) -> 0x0"
-                ));
-            }
+            trace_xmem_virtual_alloc(
+                preferred,
+                dw_size,
+                fl_allocation_type,
+                xmem_flags,
+                fl_protect,
+                0,
+            );
             return std::ptr::null_mut();
         }
     }
     // Fallback to tracked XMem allocation without `XMemAlloc` trace double-logging.
     let ptr = xmem_alloc_inner(dw_size);
-    if crate::trace::hle_trace_stderr_enabled() {
-        crate::trace::record_hle_call(format!(
-            "XMemVirtualAlloc(addr={preferred:#x}, size={dw_size:#x}, type={fl_allocation_type:#x}, prot={fl_protect:#x}) -> {:#x}",
-            ptr as usize
-        ));
-    }
+    trace_xmem_virtual_alloc(
+        preferred,
+        dw_size,
+        fl_allocation_type,
+        xmem_flags,
+        fl_protect,
+        ptr as usize,
+    );
     ptr
 }
 

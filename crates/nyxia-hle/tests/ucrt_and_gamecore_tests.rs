@@ -1032,7 +1032,7 @@ fn xmem_virtual_alloc_reserve_commit_subrange_and_map_physical_pages() {
         .unwrap_or_else(|| panic!("missing xmem!{name}"))
     };
 
-    let xmem_valloc: unsafe extern "win64" fn(*mut c_void, usize, u32, u32) -> *mut c_void =
+    let xmem_valloc: unsafe extern "win64" fn(*mut c_void, usize, u32, u64, u32) -> *mut c_void =
         unsafe { std::mem::transmute(resolve("XMemVirtualAlloc")) };
     let xmem_vquery: unsafe extern "win64" fn(
         *const c_void,
@@ -1051,6 +1051,7 @@ fn xmem_virtual_alloc_reserve_commit_subrange_and_map_physical_pages() {
             std::ptr::null_mut(),
             RESERVE_SIZE,
             MEM_RESERVE,
+            0,
             PAGE_READWRITE,
         );
         assert!(!base.is_null(), "256 MiB MEM_RESERVE must succeed");
@@ -1068,7 +1069,13 @@ fn xmem_virtual_alloc_reserve_commit_subrange_and_map_physical_pages() {
         assert!(mbi.region_size >= RESERVE_SIZE);
 
         let sub_commit = base.cast::<u8>().add(SUBRANGE_SIZE);
-        let committed = xmem_valloc(sub_commit.cast(), SUBRANGE_SIZE, MEM_COMMIT, PAGE_READWRITE);
+        let committed = xmem_valloc(
+            sub_commit.cast(),
+            SUBRANGE_SIZE,
+            MEM_COMMIT,
+            0,
+            PAGE_READWRITE,
+        );
         assert_eq!(committed, sub_commit.cast());
 
         let mut commit_mbi = TestMemoryBasicInformation::default();
@@ -1189,7 +1196,7 @@ fn xmem_virtual_alloc_normalizes_xbox_protection_flags_and_decommits_bitset() {
         .unwrap_or_else(|| panic!("missing xmem!{name}"))
     };
 
-    let xmem_valloc: unsafe extern "win64" fn(*mut c_void, usize, u32, u32) -> *mut c_void =
+    let xmem_valloc: unsafe extern "win64" fn(*mut c_void, usize, u32, u64, u32) -> *mut c_void =
         unsafe { std::mem::transmute(resolve("XMemVirtualAlloc")) };
     let xmem_vquery: unsafe extern "win64" fn(
         *const c_void,
@@ -1198,7 +1205,13 @@ fn xmem_virtual_alloc_normalizes_xbox_protection_flags_and_decommits_bitset() {
     ) -> usize = unsafe { std::mem::transmute(resolve("XMemVirtualQuery")) };
 
     unsafe {
-        let base = xmem_valloc(std::ptr::null_mut(), RESERVE_SIZE, 0x2040_2000, 0x21);
+        let base = xmem_valloc(
+            std::ptr::null_mut(),
+            RESERVE_SIZE,
+            0x2040_2000,
+            0x21,
+            PAGE_NOACCESS,
+        );
         assert!(
             !base.is_null(),
             "256 MiB XMemVirtualAlloc reserve with Xbox flags 0x2040_2000 / 0x21 must succeed"
@@ -1221,6 +1234,7 @@ fn xmem_virtual_alloc_normalizes_xbox_protection_flags_and_decommits_bitset() {
             sub_commit.cast(),
             SUBRANGE_SIZE,
             MEM_COMMIT,
+            0,
             PAGE_READWRITE | PAGE_WRITECOMBINE,
         );
         assert_eq!(committed, sub_commit.cast());
@@ -1263,6 +1277,7 @@ fn xmem_virtual_alloc_normalizes_xbox_protection_flags_and_decommits_bitset() {
             noaccess_page.cast(),
             4096,
             MEM_COMMIT,
+            0,
             PAGE_NOACCESS | PAGE_GUARD,
         );
         assert_eq!(noaccess_ptr, noaccess_page.cast());
@@ -1279,8 +1294,13 @@ fn xmem_virtual_alloc_normalizes_xbox_protection_flags_and_decommits_bitset() {
         assert_eq!(noaccess_mbi.protect, PAGE_NOACCESS);
 
         let noaccess_xbox_page = base.cast::<u8>().add(32 * 4096);
-        let noaccess_xbox_ptr =
-            xmem_valloc(noaccess_xbox_page.cast(), 4096, MEM_COMMIT, 0x2040_0001);
+        let noaccess_xbox_ptr = xmem_valloc(
+            noaccess_xbox_page.cast(),
+            4096,
+            MEM_COMMIT,
+            0x21,
+            0x2040_0001,
+        );
         assert_eq!(noaccess_xbox_ptr, noaccess_xbox_page.cast());
         let mut noaccess_xbox_mbi = TestMemoryBasicInformation::default();
         assert_eq!(
@@ -1298,7 +1318,8 @@ fn xmem_virtual_alloc_normalizes_xbox_protection_flags_and_decommits_bitset() {
         const PAGE_SIZE: usize = 4096;
         let span_base = base.cast::<u8>().add(60 * PAGE_SIZE);
         let span_size = 70 * PAGE_SIZE;
-        let span_committed = xmem_valloc(span_base.cast(), span_size, MEM_COMMIT, PAGE_READWRITE);
+        let span_committed =
+            xmem_valloc(span_base.cast(), span_size, MEM_COMMIT, 0, PAGE_READWRITE);
         assert_eq!(span_committed, span_base.cast());
 
         for (page, expected_state, expected_base, expected_size) in [
@@ -1452,7 +1473,7 @@ fn xmem_working_set_statistics_layout_and_abi_refusals() {
         .unwrap_or_else(|| panic!("missing xmem!{name}"))
     };
 
-    let xmem_valloc: unsafe extern "win64" fn(*mut c_void, usize, u32, u32) -> *mut c_void =
+    let xmem_valloc: unsafe extern "win64" fn(*mut c_void, usize, u32, u64, u32) -> *mut c_void =
         unsafe { std::mem::transmute(resolve("XMemVirtualAlloc")) };
     let xmem_vquery: unsafe extern "win64" fn(
         *const c_void,
@@ -1617,6 +1638,7 @@ fn xmem_working_set_statistics_layout_and_abi_refusals() {
             std::ptr::null_mut(),
             RESERVE_SIZE,
             MEM_RESERVE,
+            0,
             PAGE_READWRITE,
         );
         assert!(!base.is_null(), "reservation must succeed");
@@ -1929,5 +1951,310 @@ fn xmem_working_set_statistics_layout_and_abi_refusals() {
         assert_eq!(xmem_transfer(1, 4096), 1);
         assert_eq!(xmem_transfer(0, 0), 1);
         assert_eq!(xmem_tools(), 1);
+    }
+}
+
+#[test]
+fn xmem_virtual_alloc_five_arg_abi_and_placeholder_lifecycle() {
+    let _xmem_lock = XMEM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    const MEM_COMMIT: u32 = 0x1000;
+    const MEM_RESERVE: u32 = 0x2000;
+    const MEM_RELEASE: u32 = 0x8000;
+    const MEM_REPLACE_PLACEHOLDER: u32 = 0x0000_4000;
+    const MEM_RESERVE_PLACEHOLDER: u32 = 0x0004_0000;
+    const MEM_64K_PAGES: u32 = 0x2040_0000;
+    const MEM_COALESCE_PLACEHOLDERS: u32 = 0x0000_0001;
+    const MEM_PRESERVE_PLACEHOLDER: u32 = 0x0000_0002;
+    const PAGE_NOACCESS: u32 = 0x01;
+    const PAGE_READONLY: u32 = 0x02;
+    const PAGE_READWRITE: u32 = 0x04;
+    const GRANULARITY: usize = 65_536;
+
+    let dir = TempDir::new("xmem-placeholder");
+    let ctx = test_ctx(&dir);
+    let _guard = KernelContext::enter(&ctx);
+    let reg = make_registry();
+    let resolve = |name: &str| -> usize {
+        reg.resolve(
+            "xmem",
+            &ImportSymbol::Name {
+                hint: 0,
+                name: name.to_string(),
+            },
+        )
+        .unwrap_or_else(|| panic!("missing xmem!{name}"))
+    };
+
+    let xmem_valloc: unsafe extern "win64" fn(*mut c_void, usize, u32, u64, u32) -> *mut c_void =
+        unsafe { std::mem::transmute(resolve("XMemVirtualAlloc")) };
+    let xmem_alloc_phys: unsafe extern "win64" fn(u32, *mut u64, *mut u64) -> i32 =
+        unsafe { std::mem::transmute(resolve("XMemAllocatePhysicalPages")) };
+    let xmem_free_phys: unsafe extern "win64" fn(usize, *const u64) -> i32 =
+        unsafe { std::mem::transmute(resolve("XMemFreePhysicalPages")) };
+    let xmem_map_phys: unsafe extern "win64" fn(*mut c_void, usize, *const u64) -> *mut c_void =
+        unsafe { std::mem::transmute(resolve("XMemMapPhysicalPages")) };
+
+    unsafe {
+        // 1. Public 5-arg ABI: XMemFlags must not be interpreted as protection.
+        let abi_flags = 0x21u64; // would normalize to PAGE_EXECUTE_READ if treated as protect
+        let abi_buf = xmem_valloc(
+            std::ptr::null_mut(),
+            4 * GRANULARITY,
+            MEM_RESERVE | MEM_COMMIT,
+            abi_flags,
+            PAGE_READONLY,
+        );
+        assert!(!abi_buf.is_null(), "5-arg reserve+commit must succeed");
+        let abi_info = ctx
+            .query_virtual_allocation(abi_buf as usize)
+            .expect("5-arg allocation must be tracked");
+        assert!(abi_info.committed);
+        assert_eq!(
+            abi_info.protection, PAGE_READONLY,
+            "protection must come from the fifth argument, not XMemFlags"
+        );
+        assert_eq!(abi_info.allocation_size, 4 * GRANULARITY);
+        assert!(ctx.virtual_free(abi_buf as usize, 0, MEM_RELEASE));
+        assert_eq!(ctx.allocation_count(), 0);
+
+        let abi_flags2 = 0x40u64; // would normalize differently if used as protect
+        let abi_buf2 = xmem_valloc(
+            std::ptr::null_mut(),
+            GRANULARITY,
+            MEM_RESERVE | MEM_COMMIT,
+            abi_flags2,
+            PAGE_READWRITE,
+        );
+        assert!(!abi_buf2.is_null());
+        assert_eq!(
+            ctx.query_virtual_allocation(abi_buf2 as usize)
+                .expect("second 5-arg allocation must be tracked")
+                .protection,
+            PAGE_READWRITE
+        );
+        assert!(ctx.virtual_free(abi_buf2 as usize, 0, MEM_RELEASE));
+        assert_eq!(ctx.allocation_count(), 0);
+
+        // 2. Placeholder reserve and rejected placeholder combinations.
+        let total = 4 * GRANULARITY;
+        let base = xmem_valloc(
+            std::ptr::null_mut(),
+            total,
+            MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+            0x7,
+            PAGE_NOACCESS,
+        );
+        assert!(!base.is_null(), "placeholder reserve must succeed");
+        assert_eq!((base as usize) % GRANULARITY, 0);
+        assert_eq!(ctx.allocation_count(), 1);
+        let info = ctx
+            .query_virtual_allocation(base as usize)
+            .expect("placeholder must be tracked");
+        assert_eq!(info.allocation_base, base as usize);
+        assert_eq!(info.allocation_size, total);
+        assert_eq!(info.region_size, total);
+        assert!(!info.committed);
+        assert_eq!(info.protection, PAGE_NOACCESS);
+
+        assert!(
+            xmem_valloc(
+                std::ptr::null_mut(),
+                total,
+                MEM_RESERVE_PLACEHOLDER,
+                0x7,
+                PAGE_NOACCESS,
+            )
+            .is_null()
+        );
+        assert!(
+            xmem_valloc(
+                std::ptr::null_mut(),
+                total,
+                MEM_RESERVE | MEM_COMMIT | MEM_RESERVE_PLACEHOLDER,
+                0x7,
+                PAGE_NOACCESS,
+            )
+            .is_null()
+        );
+        assert!(
+            xmem_valloc(
+                std::ptr::null_mut(),
+                0,
+                MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+                0x7,
+                PAGE_NOACCESS,
+            )
+            .is_null()
+        );
+        assert_eq!(ctx.allocation_count(), 1);
+
+        // 3. Placeholder cannot be committed/mapped before replacement.
+        let mut count = 1u64;
+        let mut page_id = 0u64;
+        assert_eq!(xmem_alloc_phys(0, &mut count, &mut page_id), 1);
+        assert!(xmem_map_phys(base, 1, &page_id).is_null());
+        let after_reject = ctx
+            .query_virtual_allocation(base as usize)
+            .expect("placeholder must remain tracked after rejected map");
+        assert!(!after_reject.committed);
+        assert_eq!(after_reject.protection, PAGE_NOACCESS);
+
+        // 4. Split placeholder into 64 KiB + 192 KiB; reject invalid splits unchanged.
+        assert!(ctx.virtual_free(
+            base as usize,
+            GRANULARITY,
+            MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER,
+        ));
+        assert_eq!(ctx.allocation_count(), 2);
+        let lower = ctx
+            .query_virtual_allocation(base as usize)
+            .expect("lower placeholder piece");
+        assert_eq!(lower.allocation_base, base as usize);
+        assert_eq!(lower.region_size, GRANULARITY);
+        assert!(!lower.committed);
+        assert_eq!(lower.protection, PAGE_NOACCESS);
+        let upper_addr = base as usize + GRANULARITY;
+        let upper = ctx
+            .query_virtual_allocation(upper_addr)
+            .expect("upper placeholder piece");
+        assert_eq!(upper.allocation_base, upper_addr);
+        assert_eq!(upper.region_size, 3 * GRANULARITY);
+
+        assert!(!ctx.virtual_free(base as usize, 0, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER,));
+        assert!(!ctx.virtual_free(
+            base as usize,
+            GRANULARITY + 1,
+            MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER,
+        ));
+        assert!(!ctx.virtual_free(
+            base as usize,
+            4 * GRANULARITY,
+            MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER,
+        ));
+        assert_eq!(ctx.allocation_count(), 2);
+        assert_eq!(
+            ctx.query_virtual_allocation(upper_addr)
+                .expect("upper piece unchanged")
+                .region_size,
+            3 * GRANULARITY
+        );
+
+        // Split the upper 192 KiB piece into 64 KiB + 128 KiB.
+        assert!(ctx.virtual_free(
+            upper_addr,
+            GRANULARITY,
+            MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER,
+        ));
+        assert_eq!(ctx.allocation_count(), 3);
+        let tail_addr = base as usize + 2 * GRANULARITY;
+        assert_eq!(
+            ctx.query_virtual_allocation(tail_addr)
+                .expect("tail placeholder piece")
+                .region_size,
+            2 * GRANULARITY
+        );
+
+        // 5. Coalesce the first two 64 KiB pieces into one 128 KiB placeholder.
+        assert!(ctx.virtual_free(
+            base as usize,
+            2 * GRANULARITY,
+            MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS,
+        ));
+        assert_eq!(ctx.allocation_count(), 2);
+        let merged = ctx
+            .query_virtual_allocation(base as usize)
+            .expect("coalesced placeholder piece");
+        assert_eq!(merged.allocation_base, base as usize);
+        assert_eq!(merged.region_size, 2 * GRANULARITY);
+        assert!(!merged.committed);
+        assert_eq!(
+            ctx.query_virtual_allocation(tail_addr)
+                .expect("tail piece unchanged after coalesce")
+                .region_size,
+            2 * GRANULARITY
+        );
+        assert!(!ctx.virtual_free(
+            base as usize,
+            GRANULARITY,
+            MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS,
+        ));
+        assert!(!ctx.virtual_free(
+            base as usize,
+            3 * GRANULARITY,
+            MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS,
+        ));
+        assert_eq!(ctx.allocation_count(), 2);
+
+        // 6. Replace the tail placeholder piece with a normal reservation.
+        let tail_ptr = tail_addr as *mut c_void;
+        assert!(
+            xmem_valloc(
+                tail_ptr,
+                GRANULARITY,
+                MEM_RESERVE | MEM_REPLACE_PLACEHOLDER | MEM_64K_PAGES,
+                0x27,
+                PAGE_NOACCESS,
+            )
+            .is_null(),
+            "placeholder replacement must require exact size"
+        );
+        let replaced = xmem_valloc(
+            tail_ptr,
+            2 * GRANULARITY,
+            MEM_RESERVE | MEM_REPLACE_PLACEHOLDER | MEM_64K_PAGES,
+            0x27,
+            PAGE_NOACCESS,
+        );
+        assert_eq!(replaced, tail_ptr);
+        let replaced_info = ctx
+            .query_virtual_allocation(tail_addr)
+            .expect("replaced piece must remain tracked");
+        assert!(!replaced_info.committed);
+        assert_eq!(replaced_info.protection, PAGE_NOACCESS);
+
+        // 7. Map a physical page into the replaced piece and write/read it.
+        assert_eq!(xmem_map_phys(tail_ptr, 1, &page_id), tail_ptr);
+        let mapped_ptr = tail_ptr.cast::<u8>();
+        mapped_ptr.write_volatile(0x5A);
+        mapped_ptr.add(GRANULARITY - 1).write_volatile(0xA5);
+        assert_eq!(mapped_ptr.read_volatile(), 0x5A);
+        assert_eq!(mapped_ptr.add(GRANULARITY - 1).read_volatile(), 0xA5);
+        let mapped_info = ctx
+            .query_virtual_allocation(tail_addr)
+            .expect("mapped piece must be tracked");
+        assert!(mapped_info.committed);
+        assert_eq!(mapped_info.protection, PAGE_READWRITE);
+
+        // 8. Free the replaced allocation back to a placeholder.
+        assert!(ctx.virtual_free(tail_addr, 0, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER,));
+        assert_eq!(ctx.allocation_count(), 2);
+        let back_to_placeholder = ctx
+            .query_virtual_allocation(tail_addr)
+            .expect("free-back placeholder piece");
+        assert!(!back_to_placeholder.committed);
+        assert_eq!(back_to_placeholder.protection, PAGE_NOACCESS);
+
+        // 9. Release pieces one at a time; only the last release frees the host reservation.
+        assert!(ctx.virtual_free(base as usize, 0, MEM_RELEASE));
+        assert_eq!(ctx.allocation_count(), 1);
+        assert!(ctx.query_virtual_allocation(tail_addr).is_some());
+        assert!(ctx.virtual_free(tail_addr, 0, MEM_RELEASE));
+        assert_eq!(ctx.allocation_count(), 0);
+        assert!(ctx.query_virtual_allocation(tail_addr).is_none());
+        assert_eq!(xmem_free_phys(1, &page_id), 1);
+
+        // 10. Host memory remains usable after the last piece releases its reservation.
+        let fresh = xmem_valloc(
+            std::ptr::null_mut(),
+            GRANULARITY,
+            MEM_RESERVE | MEM_COMMIT,
+            0x3,
+            PAGE_READWRITE,
+        );
+        assert!(!fresh.is_null());
+        fresh.cast::<u8>().write_volatile(0x77);
+        assert_eq!(fresh.cast::<u8>().read_volatile(), 0x77);
+        assert!(ctx.virtual_free(fresh as usize, 0, MEM_RELEASE));
+        assert_eq!(ctx.allocation_count(), 0);
     }
 }
