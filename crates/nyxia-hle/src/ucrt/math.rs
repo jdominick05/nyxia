@@ -5,6 +5,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::exports::ExportRegistry;
 
+use super::{ERANGE, set_errno_val};
+
 const FP_INFINITE: i16 = 1;
 const FP_NAN: i16 = 2;
 const FP_NORMAL: i16 = -1;
@@ -297,9 +299,109 @@ unsafe extern "win64" fn win64_setusermatherr(handler: usize) {
     USER_MATHERR_HANDLER.store(handler, Ordering::Relaxed);
 }
 
-/// Register all 41 `api-ms-win-crt-math-*` exports on `ucrtbase`.
+unsafe extern "win64" fn win64_dsign(x: f64) -> i32 {
+    if x.is_sign_negative() { 0x8000 } else { 0 }
+}
+
+unsafe extern "win64" fn win64_isnan(x: f64) -> i32 {
+    i32::from(x.is_nan())
+}
+
+unsafe extern "win64" fn win64_ceil(x: f64) -> f64 {
+    x.ceil()
+}
+
+unsafe extern "win64" fn win64_floor(x: f64) -> f64 {
+    x.floor()
+}
+
+unsafe extern "win64" fn win64_sqrt(x: f64) -> f64 {
+    x.sqrt()
+}
+
+unsafe extern "win64" fn win64_sqrtf(x: f32) -> f32 {
+    x.sqrt()
+}
+
+unsafe extern "win64" fn win64_sinh(x: f64) -> f64 {
+    x.sinh()
+}
+
+unsafe extern "win64" fn win64_cosh(x: f64) -> f64 {
+    x.cosh()
+}
+
+unsafe extern "win64" fn win64_expm1(x: f64) -> f64 {
+    x.exp_m1()
+}
+
+unsafe extern "win64" fn win64_log1p(x: f64) -> f64 {
+    x.ln_1p()
+}
+
+unsafe extern "win64" fn win64_frexp(x: f64, expptr: *mut i32) -> f64 {
+    if x == 0.0 || x.is_nan() || x.is_infinite() {
+        if !expptr.is_null() {
+            // SAFETY: caller guarantees `expptr` is writable when non-null.
+            unsafe { *expptr = 0 };
+        }
+        return x;
+    }
+    let bits = x.to_bits();
+    let sign = bits & (1u64 << 63);
+    let mut exp = ((bits >> 52) & 0x7FF) as i32;
+    let mut mant = bits & ((1u64 << 52) - 1);
+    if exp == 0 {
+        // Subnormal: normalize mantissa
+        exp = 1;
+        while (mant & (1u64 << 52)) == 0 {
+            mant <<= 1;
+            exp -= 1;
+        }
+        mant &= (1u64 << 52) - 1;
+    }
+    if !expptr.is_null() {
+        // SAFETY: caller guarantees `expptr` is writable when non-null.
+        unsafe { *expptr = exp - 1022 };
+    }
+    f64::from_bits(sign | (1022u64 << 52) | mant)
+}
+
+unsafe extern "win64" fn win64_ldexp(x: f64, exp: i32) -> f64 {
+    if x == 0.0 || x.is_nan() || x.is_infinite() || exp == 0 {
+        return x;
+    }
+    let mut val = x;
+    let mut rem = exp;
+    let step_up = f64::from_bits((1023u64 + 512) << 52); // 2^512
+    let step_down = f64::from_bits((1023u64 - 512) << 52); // 2^-512
+    let mut steps = 0;
+    while rem > 512 && steps < 5 {
+        val *= step_up;
+        rem -= 512;
+        steps += 1;
+    }
+    while rem < -512 && steps < 5 {
+        val *= step_down;
+        rem += 512;
+        steps += 1;
+    }
+    if rem > 512 {
+        val *= f64::INFINITY;
+    } else if rem < -512 {
+        val *= 0.0;
+    } else if rem != 0 {
+        val *= f64::from_bits(((1023i32 + rem) as u64) << 52);
+    }
+    if val.is_infinite() || val == 0.0 {
+        set_errno_val(ERANGE);
+    }
+    val
+}
+
+/// Register all 54 `api-ms-win-crt-math-*` exports on `ucrtbase`.
 pub(super) fn register(registry: &mut ExportRegistry) {
-    let fns: [(&str, usize); 41] = [
+    let fns: [(&str, usize); 54] = [
         ("sin", win64_sin as *const () as usize),
         ("sinf", win64_sinf as *const () as usize),
         ("cos", win64_cos as *const () as usize),
@@ -318,8 +420,10 @@ pub(super) fn register(registry: &mut ExportRegistry) {
         ("expf", win64_expf as *const () as usize),
         ("exp2", win64_exp2 as *const () as usize),
         ("exp2f", win64_exp2f as *const () as usize),
+        ("expm1", win64_expm1 as *const () as usize),
         ("log", win64_log as *const () as usize),
         ("logf", win64_logf as *const () as usize),
+        ("log1p", win64_log1p as *const () as usize),
         ("log2", win64_log2 as *const () as usize),
         ("log2f", win64_log2f as *const () as usize),
         ("log10f", win64_log10f as *const () as usize),
@@ -327,19 +431,30 @@ pub(super) fn register(registry: &mut ExportRegistry) {
         ("powf", win64_powf as *const () as usize),
         ("fmod", win64_fmod as *const () as usize),
         ("fmodf", win64_fmodf as *const () as usize),
+        ("ceil", win64_ceil as *const () as usize),
         ("ceilf", win64_ceilf as *const () as usize),
+        ("floor", win64_floor as *const () as usize),
+        ("sqrt", win64_sqrt as *const () as usize),
+        ("sqrtf", win64_sqrtf as *const () as usize),
         ("cbrtf", win64_cbrtf as *const () as usize),
         ("erff", win64_erff as *const () as usize),
+        ("sinh", win64_sinh as *const () as usize),
         ("sinhf", win64_sinhf as *const () as usize),
+        ("cosh", win64_cosh as *const () as usize),
         ("lroundf", win64_lroundf as *const () as usize),
         ("modf", win64_modf as *const () as usize),
         ("modff", win64_modff as *const () as usize),
+        ("frexp", win64_frexp as *const () as usize),
+        ("ldexp", win64_ldexp as *const () as usize),
         ("nextafterf", win64_nextafterf as *const () as usize),
         ("nexttowardf", win64_nexttowardf as *const () as usize),
         ("remainderf", win64_remainderf as *const () as usize),
         ("_dtest", win64_dtest as *const () as usize),
         ("_fdtest", win64_fdtest as *const () as usize),
+        ("_dsign", win64_dsign as *const () as usize),
+        ("_ldsign", win64_dsign as *const () as usize),
         ("_fdsign", win64_fdsign as *const () as usize),
+        ("_isnan", win64_isnan as *const () as usize),
         (
             "__setusermatherr",
             win64_setusermatherr as *const () as usize,

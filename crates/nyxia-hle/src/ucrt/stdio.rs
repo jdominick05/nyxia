@@ -10,7 +10,7 @@ use nyxia_vfs::{VfsFileHandle, VfsNodeKind};
 use crate::exports::ExportRegistry;
 use crate::kernel::{KernelContext, translate_guest_path};
 
-use super::{EBADF, EINVAL, ENOENT, ERANGE, set_errno_val};
+use super::{EACCES, EBADF, EINVAL, ENOENT, ERANGE, set_errno_val};
 
 const SEEK_SET: i32 = 0;
 const SEEK_CUR: i32 = 1;
@@ -39,6 +39,7 @@ struct OpenStream {
     eof: bool,
     err: bool,
     ungot: Option<u8>,
+    ungot_w: Option<u16>,
     is_std: bool,
     _boxed_ptr: usize,
 }
@@ -55,6 +56,7 @@ static STREAMS: LazyLock<Mutex<HashMap<usize, OpenStream>>> = LazyLock::new(|| {
                 eof: false,
                 err: false,
                 ungot: None,
+                ungot_w: None,
                 is_std: true,
                 _boxed_ptr: 0,
             },
@@ -62,6 +64,15 @@ static STREAMS: LazyLock<Mutex<HashMap<usize, OpenStream>>> = LazyLock::new(|| {
     }
     Mutex::new(map)
 });
+
+struct OpenFd {
+    handle: Option<VfsFileHandle>,
+    pos: u64,
+    size: u64,
+}
+
+static NEXT_FD: AtomicI32 = AtomicI32::new(3);
+static FDS: LazyLock<Mutex<HashMap<i32, OpenFd>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// MSVC UCRT `struct __stat64` (`#[repr(C)]`, 48 bytes).
 #[repr(C)]
@@ -134,7 +145,8 @@ fn open_vfs_stream(guest_path: &str, mode: &str) -> *mut CrtFile {
         set_errno_val(ENOENT);
         return std::ptr::null_mut();
     };
-    let Ok(vfs_path) = translate_guest_path(guest_path) else {
+    let resolved = super::filesystem::resolve_guest_path_with_cwd(guest_path);
+    let Ok(vfs_path) = translate_guest_path(&resolved) else {
         set_errno_val(ENOENT);
         return std::ptr::null_mut();
     };
@@ -161,6 +173,7 @@ fn open_vfs_stream(guest_path: &str, mode: &str) -> *mut CrtFile {
             eof: false,
             err: false,
             ungot: None,
+            ungot_w: None,
             is_std: false,
             _boxed_ptr: boxed as usize,
         },
@@ -325,6 +338,7 @@ unsafe extern "win64" fn win64_fseeki64(stream: *mut CrtFile, offset: i64, origi
     s.pos = target as u64;
     s.eof = false;
     s.ungot = None;
+    s.ungot_w = None;
     0
 }
 
@@ -345,7 +359,9 @@ unsafe extern "win64" fn win64_ftell(stream: *mut CrtFile) -> i32 {
         set_errno_val(EBADF);
         return -1;
     };
-    let pos = s.pos.saturating_sub(u64::from(s.ungot.is_some()));
+    let pos = s
+        .pos
+        .saturating_sub(u64::from(s.ungot.is_some()) + u64::from(s.ungot_w.is_some()));
     i32::try_from(pos).unwrap_or(-1)
 }
 
@@ -1315,7 +1331,8 @@ unsafe extern "win64" fn win64_wstat64(path: *const u16, buffer: *mut CrtStat64)
     };
     // SAFETY: caller guarantees NUL-terminated wide `path`.
     let guest_path = unsafe { read_wstr(path) };
-    let Ok(vfs_path) = translate_guest_path(&guest_path) else {
+    let resolved = super::filesystem::resolve_guest_path_with_cwd(&guest_path);
+    let Ok(vfs_path) = translate_guest_path(&resolved) else {
         set_errno_val(ENOENT);
         return -1;
     };
@@ -1349,31 +1366,394 @@ unsafe extern "win64" fn win64_lock_file(_stream: *mut c_void) {}
 
 unsafe extern "win64" fn win64_unlock_file(_stream: *mut c_void) {}
 
-/// Register `crt-filesystem` (4) and `crt-stdio` (28) exports on `ucrtbase`.
+unsafe extern "win64" fn win64_fsopen(
+    filename: *const u8,
+    mode: *const u8,
+    _shflag: i32,
+) -> *mut CrtFile {
+    // SAFETY: delegates to `fopen`.
+    unsafe { win64_fopen(filename, mode) }
+}
+
+unsafe extern "win64" fn win64_wfsopen(
+    filename: *const u16,
+    mode: *const u16,
+    _shflag: i32,
+) -> *mut CrtFile {
+    // SAFETY: delegates to `_wfopen`.
+    unsafe { win64_wfopen(filename, mode) }
+}
+
+unsafe extern "win64" fn win64_ftelli64(stream: *mut CrtFile) -> i64 {
+    if stream.is_null() {
+        set_errno_val(EINVAL);
+        return -1;
+    }
+    // SAFETY: `stream` is non-null.
+    let id = unsafe { (*stream).id };
+    let guard = STREAMS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(s) = guard.get(&id) else {
+        set_errno_val(EBADF);
+        return -1;
+    };
+    s.pos
+        .saturating_sub(u64::from(s.ungot.is_some()) + u64::from(s.ungot_w.is_some())) as i64
+}
+
+unsafe extern "win64" fn win64_ferror(stream: *mut CrtFile) -> i32 {
+    if stream.is_null() {
+        set_errno_val(EINVAL);
+        return 0;
+    }
+    // SAFETY: `stream` is non-null.
+    let id = unsafe { (*stream).id };
+    let guard = STREAMS.lock().unwrap_or_else(|e| e.into_inner());
+    guard.get(&id).map_or(0, |s| i32::from(s.err))
+}
+
+unsafe extern "win64" fn win64_fputs(s: *const u8, stream: *mut CrtFile) -> i32 {
+    if s.is_null() || stream.is_null() {
+        set_errno_val(EINVAL);
+        return -1;
+    }
+    let mut len = 0usize;
+    // SAFETY: caller guarantees NUL-terminated `s`.
+    while unsafe { *s.add(len) } != 0 {
+        len += 1;
+    }
+    if len == 0 {
+        return 0;
+    }
+    // SAFETY: `s` is readable for `len` bytes.
+    let written = unsafe { win64_fwrite(s, 1, len, stream) };
+    if written == len { 0 } else { -1 }
+}
+
+unsafe extern "win64" fn win64_fgetwc(stream: *mut CrtFile) -> u16 {
+    if stream.is_null() {
+        set_errno_val(EINVAL);
+        return 0xFFFF;
+    }
+    // SAFETY: `stream` is non-null.
+    let id = unsafe { (*stream).id };
+    {
+        let mut guard = STREAMS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(s) = guard.get_mut(&id)
+            && let Some(w) = s.ungot_w.take()
+        {
+            return w;
+        }
+    }
+    let mut byte = 0u8;
+    // SAFETY: `byte` is 1 writable byte; in `"C"` locale (`MB_CUR_MAX == 1`), `fgetwc` reads 1 byte.
+    let n = unsafe { win64_fread(&mut byte, 1, 1, stream) };
+    if n == 1 { byte as u16 } else { 0xFFFF }
+}
+
+unsafe extern "win64" fn win64_fputwc(c: u16, stream: *mut CrtFile) -> u16 {
+    if stream.is_null() {
+        set_errno_val(EINVAL);
+        return 0xFFFF;
+    }
+    if c > 0xFF {
+        set_errno_val(super::EILSEQ);
+        return 0xFFFF;
+    }
+    let byte = c as u8;
+    // SAFETY: `byte` is 1 readable byte.
+    let n = unsafe { win64_fwrite(&byte, 1, 1, stream) };
+    if n == 1 { c } else { 0xFFFF }
+}
+
+unsafe extern "win64" fn win64_ungetwc(c: u16, stream: *mut CrtFile) -> u16 {
+    if c == 0xFFFF || stream.is_null() {
+        return 0xFFFF;
+    }
+    // SAFETY: `stream` is non-null.
+    let id = unsafe { (*stream).id };
+    let mut guard = STREAMS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(s) = guard.get_mut(&id) else {
+        return 0xFFFF;
+    };
+    s.ungot_w = Some(c);
+    s.eof = false;
+    c
+}
+
+unsafe extern "win64" fn win64_stdio_common_vsnprintf_s(
+    _options: u64,
+    buffer: *mut u8,
+    buffer_count: usize,
+    max_count: usize,
+    format: *const u8,
+    _locale: usize,
+    arglist: *const usize,
+) -> i32 {
+    if buffer.is_null() || buffer_count == 0 || format.is_null() {
+        set_errno_val(EINVAL);
+        return -1;
+    }
+    // SAFETY: caller guarantees NUL-terminated `format`.
+    let fmt = unsafe { read_cstr(format) };
+    // SAFETY: `arglist` is a Win64 `va_list`.
+    let rendered = unsafe { format_printf_args(&fmt, arglist) };
+    let bytes = rendered.as_bytes();
+    const TRUNCATE: usize = usize::MAX;
+
+    if max_count == TRUNCATE {
+        let copy_len = bytes.len().min(buffer_count - 1);
+        if copy_len > 0 {
+            // SAFETY: `copy_len < buffer_count`.
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), buffer, copy_len) };
+        }
+        // SAFETY: `copy_len < buffer_count`.
+        unsafe { *buffer.add(copy_len) = 0 };
+        if bytes.len() >= buffer_count {
+            return -1;
+        }
+        return bytes.len() as i32;
+    }
+
+    let limit = buffer_count.min(max_count.saturating_add(1));
+    if bytes.len() >= limit {
+        if bytes.len() >= buffer_count {
+            // SAFETY: `buffer_count >= 1`.
+            unsafe { *buffer = 0 };
+            set_errno_val(ERANGE);
+            return -1;
+        }
+        // Truncated by `max_count < buffer_count - 1`.
+        let copy_len = max_count.min(buffer_count - 1);
+        if copy_len > 0 {
+            // SAFETY: `copy_len < buffer_count`.
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), buffer, copy_len) };
+        }
+        // SAFETY: `copy_len < buffer_count`.
+        unsafe { *buffer.add(copy_len) = 0 };
+        return -1;
+    }
+
+    if !bytes.is_empty() {
+        // SAFETY: `bytes.len() < buffer_count`.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), buffer, bytes.len()) };
+    }
+    // SAFETY: `bytes.len() < buffer_count`.
+    unsafe { *buffer.add(bytes.len()) = 0 };
+    bytes.len() as i32
+}
+
+fn open_vfs_fd(guest_path: &str, oflag: i32) -> i32 {
+    const O_WRONLY: i32 = 0x0001;
+    const O_RDWR: i32 = 0x0002;
+    const O_CREAT: i32 = 0x0100;
+    const O_TRUNC: i32 = 0x0200;
+
+    if (oflag & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC)) != 0 {
+        set_errno_val(EACCES);
+        return -1;
+    }
+    let Some(ctx) = KernelContext::current() else {
+        set_errno_val(ENOENT);
+        return -1;
+    };
+    let resolved = super::filesystem::resolve_guest_path_with_cwd(guest_path);
+    let Ok(vfs_path) = translate_guest_path(&resolved) else {
+        set_errno_val(ENOENT);
+        return -1;
+    };
+    let Ok(handle) = ctx.vfs().open(&vfs_path) else {
+        set_errno_val(ENOENT);
+        return -1;
+    };
+    let size = handle.size();
+    let fd = NEXT_FD.fetch_add(1, Ordering::Relaxed);
+    let mut guard = FDS.lock().unwrap_or_else(|e| e.into_inner());
+    guard.insert(
+        fd,
+        OpenFd {
+            handle: Some(handle),
+            pos: 0,
+            size,
+        },
+    );
+    fd
+}
+
+unsafe extern "win64" fn win64_open(filename: *const u8, oflag: i32, _pmode: i32) -> i32 {
+    if filename.is_null() {
+        set_errno_val(EINVAL);
+        return -1;
+    }
+    // SAFETY: caller guarantees NUL-terminated `filename`.
+    let path = unsafe { read_cstr(filename) };
+    if path.is_empty() {
+        set_errno_val(EINVAL);
+        return -1;
+    }
+    open_vfs_fd(&path, oflag)
+}
+
+unsafe extern "win64" fn win64_wopen(filename: *const u16, oflag: i32, _pmode: i32) -> i32 {
+    if filename.is_null() {
+        set_errno_val(EINVAL);
+        return -1;
+    }
+    // SAFETY: caller guarantees NUL-terminated UTF-16 `filename`.
+    let path = unsafe { read_wstr(filename) };
+    if path.is_empty() {
+        set_errno_val(EINVAL);
+        return -1;
+    }
+    open_vfs_fd(&path, oflag)
+}
+
+unsafe extern "win64" fn win64_close(fd: i32) -> i32 {
+    if fd < 0 {
+        set_errno_val(EBADF);
+        return -1;
+    }
+    if fd <= 2 {
+        return 0;
+    }
+    let mut guard = FDS.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.remove(&fd).is_some() {
+        0
+    } else {
+        set_errno_val(EBADF);
+        -1
+    }
+}
+
+unsafe extern "win64" fn win64_read(fd: i32, buffer: *mut u8, buffer_size: u32) -> i32 {
+    if buffer.is_null() {
+        set_errno_val(EINVAL);
+        return -1;
+    }
+    if fd == 0 {
+        return 0;
+    }
+    if fd < 0 || fd == 1 || fd == 2 {
+        set_errno_val(EBADF);
+        return -1;
+    }
+    if buffer_size == 0 {
+        return 0;
+    }
+    let ctx = KernelContext::current();
+    let mut guard = FDS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(entry) = guard.get_mut(&fd) else {
+        set_errno_val(EBADF);
+        return -1;
+    };
+    let Some(handle) = entry.handle.as_ref() else {
+        set_errno_val(EBADF);
+        return -1;
+    };
+    let Some(ctx) = ctx else {
+        set_errno_val(EBADF);
+        return -1;
+    };
+    let avail = entry.size.saturating_sub(entry.pos);
+    let to_read = (buffer_size as u64).min(avail).min(i32::MAX as u64) as usize;
+    if to_read == 0 {
+        return 0;
+    }
+    // SAFETY: `buffer` has at least `buffer_size >= to_read` writable bytes.
+    let dst = unsafe { std::slice::from_raw_parts_mut(buffer, to_read) };
+    match ctx.vfs().read_at(handle, entry.pos, dst) {
+        Ok(n) => {
+            entry.pos += n as u64;
+            n as i32
+        }
+        Err(_) => {
+            set_errno_val(EBADF);
+            -1
+        }
+    }
+}
+
+unsafe extern "win64" fn win64_write(fd: i32, buffer: *const u8, count: u32) -> i32 {
+    if buffer.is_null() {
+        set_errno_val(EINVAL);
+        return -1;
+    }
+    if fd == 1 || fd == 2 {
+        return count as i32;
+    }
+    set_errno_val(EBADF);
+    -1
+}
+
+unsafe extern "win64" fn win64_lseeki64(fd: i32, offset: i64, origin: i32) -> i64 {
+    if fd <= 2 {
+        set_errno_val(EBADF);
+        return -1;
+    }
+    let mut guard = FDS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(entry) = guard.get_mut(&fd) else {
+        set_errno_val(EBADF);
+        return -1;
+    };
+    let base: i64 = match origin {
+        SEEK_SET => 0,
+        SEEK_CUR => entry.pos as i64,
+        SEEK_END => entry.size as i64,
+        _ => {
+            set_errno_val(EINVAL);
+            return -1;
+        }
+    };
+    let Some(new_pos) = base.checked_add(offset) else {
+        set_errno_val(EINVAL);
+        return -1;
+    };
+    if new_pos < 0 {
+        set_errno_val(EINVAL);
+        return -1;
+    }
+    entry.pos = new_pos as u64;
+    new_pos
+}
+
+/// Register `crt-filesystem` and `crt-stdio` exports on `ucrtbase`.
 pub(super) fn register(registry: &mut ExportRegistry) {
-    let fns: [(&str, usize); 32] = [
+    let fns: [(&str, usize); 47] = [
         // crt-filesystem (4)
         ("_wstat64", win64_wstat64 as *const () as usize),
         ("remove", win64_remove as *const () as usize),
         ("_lock_file", win64_lock_file as *const () as usize),
         ("_unlock_file", win64_unlock_file as *const () as usize),
-        // crt-stdio (28)
+        // crt-stdio & low-level fd I/O (43)
         ("fopen", win64_fopen as *const () as usize),
         ("_wfopen", win64_wfopen as *const () as usize),
+        ("_fsopen", win64_fsopen as *const () as usize),
+        ("_wfsopen", win64_wfsopen as *const () as usize),
         ("fclose", win64_fclose as *const () as usize),
         ("fread", win64_fread as *const () as usize),
         ("fwrite", win64_fwrite as *const () as usize),
         ("fseek", win64_fseek as *const () as usize),
         ("_fseeki64", win64_fseeki64 as *const () as usize),
         ("ftell", win64_ftell as *const () as usize),
+        ("_ftelli64", win64_ftelli64 as *const () as usize),
         ("fgetpos", win64_fgetpos as *const () as usize),
         ("fsetpos", win64_fsetpos as *const () as usize),
         ("fflush", win64_fflush as *const () as usize),
+        ("ferror", win64_ferror as *const () as usize),
         ("fgetc", win64_fgetc as *const () as usize),
         ("fputc", win64_fputc as *const () as usize),
+        ("fputs", win64_fputs as *const () as usize),
         ("ungetc", win64_ungetc as *const () as usize),
+        ("fgetwc", win64_fgetwc as *const () as usize),
+        ("fputwc", win64_fputwc as *const () as usize),
+        ("ungetwc", win64_ungetwc as *const () as usize),
         ("rewind", win64_rewind as *const () as usize),
         ("setvbuf", win64_setvbuf as *const () as usize),
+        ("_open", win64_open as *const () as usize),
+        ("_wopen", win64_wopen as *const () as usize),
+        ("_close", win64_close as *const () as usize),
+        ("_read", win64_read as *const () as usize),
+        ("_write", win64_write as *const () as usize),
+        ("_lseeki64", win64_lseeki64 as *const () as usize),
         ("__acrt_iob_func", win64_acrt_iob_func as *const () as usize),
         ("__p__commode", win64_p_commode as *const () as usize),
         (
@@ -1395,6 +1775,10 @@ pub(super) fn register(registry: &mut ExportRegistry) {
         (
             "__stdio_common_vsprintf_s",
             win64_stdio_common_vsprintf_s as *const () as usize,
+        ),
+        (
+            "__stdio_common_vsnprintf_s",
+            win64_stdio_common_vsnprintf_s as *const () as usize,
         ),
         (
             "__stdio_common_vsnwprintf_s",

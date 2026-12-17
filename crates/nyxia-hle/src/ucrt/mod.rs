@@ -1,6 +1,9 @@
 //! Clean-room Universal C Runtime (`ucrtbase.dll` & `api-ms-win-crt-*`) HLE exports.
 
 pub mod convert;
+pub mod filesystem;
+pub mod heap;
+pub mod locale;
 pub mod math;
 pub mod runtime;
 pub mod stdio;
@@ -13,8 +16,15 @@ use crate::exports::ExportRegistry;
 
 pub(crate) const ENOENT: i32 = 2;
 pub(crate) const EBADF: i32 = 9;
+pub(crate) const EAGAIN: i32 = 11;
+pub(crate) const ENOMEM: i32 = 12;
+pub(crate) const EACCES: i32 = 13;
+pub(crate) const ENOTDIR: i32 = 20;
 pub(crate) const EINVAL: i32 = 22;
+pub(crate) const EROFS: i32 = 30;
 pub(crate) const ERANGE: i32 = 34;
+pub(crate) const EILSEQ: i32 = 42;
+pub(crate) const STRUNCATE: i32 = 80;
 
 thread_local! {
     static TLS_ERRNO: UnsafeCell<i32> = const { UnsafeCell::new(0) };
@@ -39,4 +49,7 @@ pub fn register_ucrt_exports(registry: &mut ExportRegistry) {
     time::register(registry);
     stdio::register(registry);
     runtime::register(registry);
+    filesystem::register(registry);
+    heap::register(registry);
+    locale::register(registry);
 }
