@@ -2064,6 +2064,7 @@ dependencies = [
  "gantry-host-api",
  "gfx10-spv",
  "image",
+ "libc",
  "nyxia-d3d12",
  "nyxia-hle",
  "nyxia-os",
@@ -2072,6 +2073,7 @@ dependencies = [
  "serde",
  "serde_json",
  "ureq",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

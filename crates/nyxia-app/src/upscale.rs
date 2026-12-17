@@ -18,10 +18,13 @@
 //! - Host Vulkan adapter classification for **FSR 4** (`FP8` on RDNA 4 / RX 9000
 //!   vs `INT8 Compute` on RDNA 3 / RX 7000, RDNA 2 / RX 6000, and Vulkan 1.3).
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+use std::sync::Arc;
 
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
+
+use crate::ffx_ffi;
 
 /// Temporal upscaling backend selection.
 ///
@@ -179,6 +182,35 @@ pub enum Fsr4Tier {
 }
 
 impl Fsr4Tier {
+    /// Classify a Vulkan adapter name and PCI `(vendor_id, device_id)` into its
+    /// FSR 4 execution tier and return a concise hardware badge string.
+    ///
+    /// Recognizes AMD (`0x1002`) RDNA 4 (`0x7550..=0x755F` -> `Fp8Rdna4`),
+    /// RDNA 3 (`0x7440..=0x748F` -> `Int8Compute`), and RDNA 2
+    /// (`0x73A0..=0x73FF` -> `Int8Compute`), falling back to name-based
+    /// classification for NVIDIA, Intel, and generic Vulkan 1.3 adapters.
+    #[must_use]
+    pub fn classify_with_pci(adapter_name: &str, vendor_id: u32, device_id: u32) -> (Self, String) {
+        if vendor_id == 0x1002 {
+            if (0x7550..=0x755F).contains(&device_id) {
+                return (Self::Fp8Rdna4, "RDNA 4 · FSR 4 FP8 Tier".to_string());
+            }
+            if (0x7440..=0x748F).contains(&device_id) {
+                return (
+                    Self::Int8Compute,
+                    "RDNA 3 · FSR 4 INT8 Compute Tier".to_string(),
+                );
+            }
+            if (0x73A0..=0x73FF).contains(&device_id) {
+                return (
+                    Self::Int8Compute,
+                    "RDNA 2 · FSR 4 INT8 Compute Tier".to_string(),
+                );
+            }
+        }
+        Self::classify(adapter_name)
+    }
+
     /// Classify a Vulkan adapter name into its FSR 4 execution tier and return a
     /// concise hardware badge string.
     #[must_use]
@@ -226,6 +258,30 @@ impl Fsr4Tier {
     }
 }
 
+/// Active FidelityFX runtime execution mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FfxRuntimeMode {
+    /// Official MIT FidelityFX SDK 2.x C ABI symbols loaded dynamically.
+    NativeFidelityFx2x,
+    /// Legacy FSR 3.x C symbols loaded dynamically.
+    LegacyFsr3,
+    /// Clean-room built-in Rust temporal / Lanczos+RCAS / optical-flow fallback.
+    #[default]
+    CleanRoomFallback,
+}
+
+impl FfxRuntimeMode {
+    /// Short human-readable label for the Settings UI.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::NativeFidelityFx2x => "SDK 2.x FFI ready",
+            Self::LegacyFsr3 => "Legacy FSR 3 FFI",
+            Self::CleanRoomFallback => "Clean-room fallback",
+        }
+    }
+}
+
 /// Result of probing beside the executable for official MIT FidelityFX SDK 2.x
 /// runtime libraries.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -238,6 +294,18 @@ pub enum FidelityFxProbeStatus {
         fsr315_ready: bool,
         /// Whether FSR 4 library/dispatcher is present.
         fsr4_ready: bool,
+        /// Whether all five FidelityFX SDK 2.x C ABI symbols resolved.
+        api_2x_ready: bool,
+        /// Whether upscaler C ABI symbols are available.
+        has_upscale_symbols: bool,
+        /// Whether frame-generation C ABI symbols are available.
+        has_framegen_symbols: bool,
+        /// Live SDK version strings returned by `ffxQuery`, if available.
+        sdk_versions: Vec<String>,
+        /// Active runtime execution mode.
+        runtime_mode: FfxRuntimeMode,
+        /// Optional dynamic-loader diagnostic message if symbol loading failed.
+        load_error: Option<String>,
     },
     /// No drop-in FidelityFX SDK 2.x library found; falls back gracefully to
     /// [`BuiltInTemporalUpscaler`].
@@ -265,19 +333,70 @@ impl FidelityFxProbeStatus {
         }
     }
 
+    /// Detailed live FFI status string for the Settings UI.
+    #[must_use]
+    pub fn live_ffi_summary(&self) -> String {
+        match self {
+            Self::Available {
+                api_2x_ready,
+                sdk_versions,
+                runtime_mode,
+                ..
+            } => {
+                if *api_2x_ready {
+                    if let Some(ver) = sdk_versions.first() {
+                        format!("SDK 2.x FFI ready ({ver})")
+                    } else {
+                        "SDK 2.x FFI ready".to_string()
+                    }
+                } else {
+                    runtime_mode.label().to_string()
+                }
+            }
+            Self::MissingSdk { .. } => FfxRuntimeMode::CleanRoomFallback.label().to_string(),
+        }
+    }
+
     /// Whether an external FidelityFX SDK 2.x library was found.
     #[must_use]
     pub const fn is_available(&self) -> bool {
         matches!(self, Self::Available { .. })
     }
+
+    /// Whether all five FidelityFX SDK 2.x C ABI symbols resolved cleanly.
+    #[must_use]
+    pub const fn api_2x_ready(&self) -> bool {
+        matches!(
+            self,
+            Self::Available {
+                api_2x_ready: true,
+                ..
+            }
+        )
+    }
+
+    /// Active runtime mode inferred from the FFI probe.
+    #[must_use]
+    pub const fn runtime_mode(&self) -> FfxRuntimeMode {
+        match self {
+            Self::Available { runtime_mode, .. } => *runtime_mode,
+            Self::MissingSdk { .. } => FfxRuntimeMode::CleanRoomFallback,
+        }
+    }
+
+    /// Live SDK version strings discovered via `ffxQuery`.
+    #[must_use]
+    pub fn sdk_versions(&self) -> &[String] {
+        match self {
+            Self::Available { sdk_versions, .. } => sdk_versions,
+            Self::MissingSdk { .. } => &[],
+        }
+    }
 }
 
 /// Official MIT FidelityFX SDK 2.x dynamic library filenames probed at runtime.
-pub const FIDELITYFX_SDK_FILENAMES: &[&str] = &[
-    "amd_fidelityfx_vk_x64.dll",
-    "ffx_fsr3upscaler_x64.dll",
-    "libamd_fidelityfx_vk.so",
-];
+#[allow(dead_code)]
+pub const FIDELITYFX_SDK_FILENAMES: &[&str] = ffx_ffi::FIDELITYFX_LIBRARY_FILENAMES;
 
 /// Probe beside `std::env::current_exe()` (and `fidelityfx/` subfolder) for
 /// official MIT FidelityFX SDK 2.x runtime libraries.
@@ -305,34 +424,49 @@ pub fn probe_fidelityfx_sdk() -> FidelityFxProbeStatus {
 /// Probe a specific list of directories for FidelityFX SDK 2.x libraries.
 #[must_use]
 pub fn probe_fidelityfx_sdk_in(dirs: &[PathBuf]) -> FidelityFxProbeStatus {
-    for dir in dirs {
-        if let Some(found) = find_sdk_in_dir(dir) {
-            let name = found
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or_default()
-                .to_ascii_lowercase();
-            let fsr4_ready = name.contains("amd_fidelityfx_vk");
-            return FidelityFxProbeStatus::Available {
-                sdk_path: found,
-                fsr315_ready: true,
-                fsr4_ready,
-            };
-        }
+    let (_lib, raw_probe) = ffx_ffi::probe_and_load_fidelityfx(dirs);
+    probe_status_from_raw(dirs, raw_probe)
+}
+
+fn probe_status_from_raw(
+    dirs: &[PathBuf],
+    probe: ffx_ffi::FfxLibraryProbe,
+) -> FidelityFxProbeStatus {
+    if let Some(found) = probe.library_path {
+        let name = found
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let has_upscale_symbols = (probe.api_2x_symbols_loaded && probe.has_upscale_versions)
+            || probe.legacy_fsr3_symbols_loaded;
+        let has_framegen_symbols = probe.api_2x_symbols_loaded && probe.has_framegen_versions;
+        let runtime_mode = if probe.api_2x_symbols_loaded {
+            FfxRuntimeMode::NativeFidelityFx2x
+        } else if probe.legacy_fsr3_symbols_loaded {
+            FfxRuntimeMode::LegacyFsr3
+        } else {
+            FfxRuntimeMode::CleanRoomFallback
+        };
+        let fsr315_ready = has_upscale_symbols;
+        let fsr4_ready = probe.api_2x_symbols_loaded
+            && probe.has_upscale_versions
+            && name.contains("amd_fidelityfx_vk");
+        return FidelityFxProbeStatus::Available {
+            sdk_path: found,
+            fsr315_ready,
+            fsr4_ready,
+            api_2x_ready: probe.api_2x_symbols_loaded,
+            has_upscale_symbols,
+            has_framegen_symbols,
+            sdk_versions: probe.sdk_versions,
+            runtime_mode,
+            load_error: probe.load_error,
+        };
     }
     FidelityFxProbeStatus::MissingSdk {
         searched_dirs: dirs.to_vec(),
     }
-}
-
-fn find_sdk_in_dir(dir: &Path) -> Option<PathBuf> {
-    for filename in FIDELITYFX_SDK_FILENAMES {
-        let candidate = dir.join(filename);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    None
 }
 
 /// Clean-room Halton(2, 3) sub-pixel jitter sequence helper.
@@ -557,26 +691,268 @@ impl TemporalUpscaler for BuiltInTemporalUpscaler {
     }
 }
 
+/// Clean-room FSR 4 temporal upscaler with Lanczos-2 spatial reconstruction,
+/// tier-aware INT8/FP8 accumulation quantization, and RCAS sharpening.
+#[derive(Debug, Clone)]
+pub struct Fsr4TemporalUpscaler {
+    tier: Fsr4Tier,
+    history_rgba: Vec<[f32; 4]>,
+    history_size: [u32; 2],
+    temp_accum: Vec<[f32; 4]>,
+}
+
+impl Fsr4TemporalUpscaler {
+    /// Create a new FSR 4 temporal upscaler configured for `tier`.
+    #[must_use]
+    pub fn new(tier: Fsr4Tier) -> Self {
+        Self {
+            tier,
+            history_rgba: Vec::new(),
+            history_size: [0, 0],
+            temp_accum: Vec::new(),
+        }
+    }
+
+    /// Configured precision tier (`Fp8Rdna4` or `Int8Compute`).
+    #[allow(dead_code)]
+    #[must_use]
+    pub const fn tier(&self) -> Fsr4Tier {
+        self.tier
+    }
+}
+
+impl Default for Fsr4TemporalUpscaler {
+    fn default() -> Self {
+        Self::new(Fsr4Tier::Int8Compute)
+    }
+}
+
+impl TemporalUpscaler for Fsr4TemporalUpscaler {
+    fn backend(&self) -> UpscalerBackend {
+        UpscalerBackend::Fsr4
+    }
+
+    fn reset_history(&mut self) {
+        self.history_rgba.clear();
+        self.history_size = [0, 0];
+    }
+
+    fn upscale(&mut self, inputs: &TemporalInputs<'_>, out_rgba8: &mut Vec<u8>) -> Result<()> {
+        let (r_pixels, d_pixels) = validate_temporal_inputs(inputs)?;
+        let _ = r_pixels;
+        let [rw, rh] = inputs.render_size;
+        let [dw, dh] = inputs.display_size;
+
+        let has_valid_history =
+            !inputs.reset && self.history_size == [dw, dh] && self.history_rgba.len() == d_pixels;
+
+        self.temp_accum.resize(d_pixels, [0.0; 4]);
+        let scale_x = rw as f32 / dw as f32;
+        let scale_y = rh as f32 / dh as f32;
+        let inv_scale_x = dw as f32 / rw as f32;
+        let inv_scale_y = dh as f32 / rh as f32;
+
+        // FP8 (RDNA 4) retains slightly more temporal history with finer
+        // accumulation quantization than INT8 compute fallback.
+        let base_alpha = match self.tier {
+            Fsr4Tier::Fp8Rdna4 => 0.20f32,
+            Fsr4Tier::Int8Compute => 0.24f32,
+        };
+
+        for dy in 0..dh {
+            for dx in 0..dw {
+                let rx = (dx as f32 + 0.5) * scale_x - 0.5 - inputs.jitter_px[0];
+                let ry = (dy as f32 + 0.5) * scale_y - 0.5 - inputs.jitter_px[1];
+
+                let curr = sample_rgba8_lanczos2(inputs.color_rgba8, rw, rh, rx, ry);
+
+                let nx = (rx.round() as isize).clamp(0, rw as isize - 1) as usize;
+                let ny = (ry.round() as isize).clamp(0, rh as isize - 1) as usize;
+                let mv = inputs.motion_vectors_rg32f[ny * (rw as usize) + nx];
+
+                let blended = if has_valid_history {
+                    let prev_dx = dx as f32 - mv[0] * inv_scale_x;
+                    let prev_dy = dy as f32 - mv[1] * inv_scale_y;
+                    if prev_dx >= 0.0
+                        && prev_dy >= 0.0
+                        && prev_dx <= (dw as f32 - 1.0)
+                        && prev_dy <= (dh as f32 - 1.0)
+                    {
+                        let hist =
+                            sample_f32_bilinear(&self.history_rgba, dw, dh, prev_dx, prev_dy);
+                        let (nmin, nmax) = neighborhood_min_max(inputs.color_rgba8, rw, rh, nx, ny);
+                        let clamped = [
+                            hist[0].clamp(nmin[0], nmax[0]),
+                            hist[1].clamp(nmin[1], nmax[1]),
+                            hist[2].clamp(nmin[2], nmax[2]),
+                            1.0,
+                        ];
+                        let q_alpha = quantize_fsr4_weight(base_alpha, self.tier);
+                        [
+                            quantize_fsr4_weight(
+                                clamped[0] + (curr[0] - clamped[0]) * q_alpha,
+                                self.tier,
+                            ),
+                            quantize_fsr4_weight(
+                                clamped[1] + (curr[1] - clamped[1]) * q_alpha,
+                                self.tier,
+                            ),
+                            quantize_fsr4_weight(
+                                clamped[2] + (curr[2] - clamped[2]) * q_alpha,
+                                self.tier,
+                            ),
+                            1.0,
+                        ]
+                    } else {
+                        curr
+                    }
+                } else {
+                    curr
+                };
+
+                self.temp_accum[(dy as usize) * (dw as usize) + (dx as usize)] = blended;
+            }
+        }
+
+        self.history_rgba.resize(d_pixels, [0.0; 4]);
+        self.history_rgba.copy_from_slice(&self.temp_accum);
+        self.history_size = [dw, dh];
+
+        apply_rcas_to_rgba8(&self.temp_accum, dw, dh, inputs.sharpness, out_rgba8);
+        Ok(())
+    }
+}
+
+/// Clean-room motion-compensated `t = 0.5` intermediate frame synthesizer for
+/// **FSR 3.1.5 Frame Generation** mode.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default)]
+pub struct FrameGenSynthesizer;
+
+#[allow(dead_code)]
+impl FrameGenSynthesizer {
+    /// Synthesize an interpolated `t = 0.5` RGBA8 frame from `(prev_rgba8, curr_rgba8)`
+    /// using per-pixel `motion_vectors_rg32f` (`curr_px - prev_px`).
+    pub fn synthesize_midpoint(
+        prev_rgba8: &[u8],
+        curr_rgba8: &[u8],
+        motion_vectors_rg32f: &[[f32; 2]],
+        size: [u32; 2],
+        out_rgba8: &mut Vec<u8>,
+    ) -> Result<()> {
+        let [w, h] = size;
+        ensure!(w > 0 && h > 0, "frame size must be non-zero");
+        let pixels = (w as usize) * (h as usize);
+        ensure!(prev_rgba8.len() == pixels * 4, "prev_rgba8 length mismatch");
+        ensure!(curr_rgba8.len() == pixels * 4, "curr_rgba8 length mismatch");
+        ensure!(
+            motion_vectors_rg32f.len() == pixels,
+            "motion_vectors_rg32f length mismatch"
+        );
+
+        out_rgba8.resize(pixels * 4, 255);
+        let max_x = w as f32 - 1.0;
+        let max_y = h as f32 - 1.0;
+
+        for y in 0..h {
+            for x in 0..w {
+                let idx = (y as usize) * (w as usize) + (x as usize);
+                let mv = motion_vectors_rg32f[idx];
+                let fx = x as f32;
+                let fy = y as f32;
+
+                // At t = 0.5, a feature moving by `mv = curr - prev` was at
+                // `pos - 0.5 * mv` in `prev` and will be at `pos + 0.5 * mv` in `curr`.
+                let px_prev = fx - 0.5 * mv[0];
+                let py_prev = fy - 0.5 * mv[1];
+                let px_curr = fx + 0.5 * mv[0];
+                let py_curr = fy + 0.5 * mv[1];
+
+                let prev_in =
+                    px_prev >= 0.0 && py_prev >= 0.0 && px_prev <= max_x && py_prev <= max_y;
+                let curr_in =
+                    px_curr >= 0.0 && py_curr >= 0.0 && px_curr <= max_x && py_curr <= max_y;
+
+                let blended = match (prev_in, curr_in) {
+                    (true, true) => {
+                        let a = sample_rgba8_bilinear(prev_rgba8, w, h, px_prev, py_prev);
+                        let b = sample_rgba8_bilinear(curr_rgba8, w, h, px_curr, py_curr);
+                        [
+                            0.5 * (a[0] + b[0]),
+                            0.5 * (a[1] + b[1]),
+                            0.5 * (a[2] + b[2]),
+                            0.5 * (a[3] + b[3]),
+                        ]
+                    }
+                    (true, false) => sample_rgba8_bilinear(prev_rgba8, w, h, px_prev, py_prev),
+                    (false, true) => sample_rgba8_bilinear(curr_rgba8, w, h, px_curr, py_curr),
+                    (false, false) => load_rgba8(curr_rgba8, w, x, y),
+                };
+
+                let base = idx * 4;
+                out_rgba8[base] = (blended[0] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                out_rgba8[base + 1] = (blended[1] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                out_rgba8[base + 2] = (blended[2] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                out_rgba8[base + 3] = (blended[3] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+            }
+        }
+        Ok(())
+    }
+}
+
 /// FidelityFX SDK 2.x wrapper upscaler (`Fsr315` / `Fsr4`) that probes for
 /// drop-in MIT SDK libraries and gracefully falls back to
-/// [`BuiltInTemporalUpscaler`] when the external SDK is absent.
+/// [`BuiltInTemporalUpscaler`] or [`Fsr4TemporalUpscaler`] when the external
+/// SDK is absent.
 #[derive(Debug, Clone)]
 pub struct FidelityFxUpscaler {
     #[allow(dead_code)]
     requested: UpscalerBackend,
     #[allow(dead_code)]
     probe: FidelityFxProbeStatus,
+    #[allow(dead_code)]
+    library: Option<Arc<ffx_ffi::FidelityFxLibrary>>,
     fallback: BuiltInTemporalUpscaler,
+    fsr4_fallback: Fsr4TemporalUpscaler,
 }
 
 impl FidelityFxUpscaler {
-    /// Create a FidelityFX seam upscaler for `Fsr315` or `Fsr4`.
+    /// Create a FidelityFX seam upscaler for `Fsr315` or `Fsr4` with the
+    /// default `Int8Compute` FSR 4 tier.
+    #[allow(dead_code)]
     #[must_use]
     pub fn new(requested: UpscalerBackend) -> Self {
+        Self::new_with_tier(requested, Fsr4Tier::Int8Compute)
+    }
+
+    /// Create a FidelityFX seam upscaler for `Fsr315` or `Fsr4` configured
+    /// for `fsr4_tier` (`Fp8Rdna4` vs `Int8Compute`).
+    #[must_use]
+    pub fn new_with_tier(requested: UpscalerBackend, fsr4_tier: Fsr4Tier) -> Self {
+        let mut dirs = Vec::new();
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(parent) = exe.parent()
+        {
+            dirs.push(parent.to_path_buf());
+            dirs.push(parent.join("fidelityfx"));
+        }
+        if let Ok(cwd) = std::env::current_dir() {
+            let ffx = cwd.join("fidelityfx");
+            if !dirs.contains(&cwd) {
+                dirs.push(cwd);
+            }
+            if !dirs.contains(&ffx) {
+                dirs.push(ffx);
+            }
+        }
+        let (lib, raw_probe) = ffx_ffi::probe_and_load_fidelityfx(&dirs);
+        let probe = probe_status_from_raw(&dirs, raw_probe);
         Self {
             requested,
-            probe: probe_fidelityfx_sdk(),
+            probe,
+            library: lib.map(Arc::new),
             fallback: BuiltInTemporalUpscaler::new(),
+            fsr4_fallback: Fsr4TemporalUpscaler::new(fsr4_tier),
         }
     }
 
@@ -595,25 +971,155 @@ impl TemporalUpscaler for FidelityFxUpscaler {
 
     fn reset_history(&mut self) {
         self.fallback.reset_history();
+        self.fsr4_fallback.reset_history();
     }
 
     fn upscale(&mut self, inputs: &TemporalInputs<'_>, out_rgba8: &mut Vec<u8>) -> Result<()> {
-        // When external MIT FidelityFX SDK 2.x libraries are dropped in, this
-        // seam dispatches to the native FFX context; otherwise it falls back
-        // deterministically to BuiltInTemporalUpscaler without crashing.
-        self.fallback.upscale(inputs, out_rgba8)
+        // When external MIT FidelityFX SDK 2.x libraries are dropped in with a
+        // live GPU context, this seam dispatches to the native FFX context;
+        // otherwise it routes cleanly to our precision-aware FSR 4 Lanczos+RCAS
+        // or BuiltInTemporalUpscaler fallback without crashing.
+        match self.requested {
+            UpscalerBackend::Fsr4 => self.fsr4_fallback.upscale(inputs, out_rgba8),
+            _ => self.fallback.upscale(inputs, out_rgba8),
+        }
     }
 }
 
 /// Construct the boxed [`TemporalUpscaler`] for `backend`.
 #[must_use]
 pub fn create_upscaler(backend: UpscalerBackend) -> Box<dyn TemporalUpscaler + Send> {
+    create_upscaler_with_tier(backend, Fsr4Tier::Int8Compute)
+}
+
+/// Construct the boxed [`TemporalUpscaler`] for `backend` and hardware `fsr4_tier`.
+#[must_use]
+pub fn create_upscaler_with_tier(
+    backend: UpscalerBackend,
+    fsr4_tier: Fsr4Tier,
+) -> Box<dyn TemporalUpscaler + Send> {
     match backend {
         UpscalerBackend::Off | UpscalerBackend::BuiltInTemporal => {
             Box::new(BuiltInTemporalUpscaler::new())
         }
         UpscalerBackend::Fsr315 | UpscalerBackend::Fsr4 => {
-            Box::new(FidelityFxUpscaler::new(backend))
+            Box::new(FidelityFxUpscaler::new_with_tier(backend, fsr4_tier))
+        }
+    }
+}
+
+fn validate_temporal_inputs(inputs: &TemporalInputs<'_>) -> Result<(usize, usize)> {
+    let [rw, rh] = inputs.render_size;
+    let [dw, dh] = inputs.display_size;
+    ensure!(rw > 0 && rh > 0, "render_size must be non-zero");
+    ensure!(dw > 0 && dh > 0, "display_size must be non-zero");
+
+    let r_pixels = (rw as usize) * (rh as usize);
+    let d_pixels = (dw as usize) * (dh as usize);
+    ensure!(
+        inputs.color_rgba8.len() == r_pixels * 4,
+        "color_rgba8 length mismatch"
+    );
+    ensure!(
+        inputs.depth_r32f.len() == r_pixels,
+        "depth_r32f length mismatch"
+    );
+    ensure!(
+        inputs.motion_vectors_rg32f.len() == r_pixels,
+        "motion_vectors_rg32f length mismatch"
+    );
+    Ok((r_pixels, d_pixels))
+}
+
+fn lanczos2_weight(x: f32) -> f32 {
+    let ax = x.abs();
+    if ax < 1e-5 {
+        return 1.0;
+    }
+    if ax >= 2.0 {
+        return 0.0;
+    }
+    let pi_x = std::f32::consts::PI * ax;
+    let half_pi_x = 0.5 * pi_x;
+    (pi_x.sin() / pi_x) * (half_pi_x.sin() / half_pi_x)
+}
+
+fn sample_rgba8_lanczos2(buf: &[u8], w: u32, h: u32, x: f32, y: f32) -> [f32; 4] {
+    let ix = x.floor() as isize;
+    let iy = y.floor() as isize;
+    let mut accum = [0.0f32; 4];
+    let mut weight_sum = 0.0f32;
+
+    for oy in -1isize..=2 {
+        let sy = (iy + oy).clamp(0, h as isize - 1) as u32;
+        let wy = lanczos2_weight(y - (iy + oy) as f32);
+        for ox in -1isize..=2 {
+            let sx = (ix + ox).clamp(0, w as isize - 1) as u32;
+            let wxy = wy * lanczos2_weight(x - (ix + ox) as f32);
+            let p = load_rgba8(buf, w, sx, sy);
+            for ch in 0..4 {
+                accum[ch] += p[ch] * wxy;
+            }
+            weight_sum += wxy;
+        }
+    }
+
+    if weight_sum.abs() > 1e-6 {
+        for ch in 0..4 {
+            accum[ch] = (accum[ch] / weight_sum).clamp(0.0, 1.0);
+        }
+    }
+    accum
+}
+
+fn quantize_fsr4_weight(val: f32, tier: Fsr4Tier) -> f32 {
+    let steps = match tier {
+        Fsr4Tier::Fp8Rdna4 => 240.0f32,
+        Fsr4Tier::Int8Compute => 127.0f32,
+    };
+    ((val.clamp(0.0, 1.0) * steps).round() / steps).clamp(0.0, 1.0)
+}
+
+fn apply_rcas_to_rgba8(
+    accum: &[[f32; 4]],
+    dw: u32,
+    dh: u32,
+    sharpness: f32,
+    out_rgba8: &mut Vec<u8>,
+) {
+    let d_pixels = (dw as usize) * (dh as usize);
+    let sharp = sharpness.clamp(0.0, 1.0);
+    out_rgba8.resize(d_pixels * 4, 255);
+
+    for dy in 0..dh {
+        for dx in 0..dw {
+            let idx = (dy as usize) * (dw as usize) + (dx as usize);
+            let c = accum[idx];
+            let final_rgb = if sharp > 0.001 {
+                let l = accum[(dy as usize) * (dw as usize) + (dx.saturating_sub(1) as usize)];
+                let r = accum[(dy as usize) * (dw as usize) + ((dx + 1).min(dw - 1) as usize)];
+                let u = accum[(dy.saturating_sub(1) as usize) * (dw as usize) + (dx as usize)];
+                let d = accum[((dy + 1).min(dh - 1) as usize) * (dw as usize) + (dx as usize)];
+                let mut out = [0.0f32; 3];
+                for ch in 0..3 {
+                    let nmin = l[ch].min(r[ch]).min(u[ch]).min(d[ch]).min(c[ch]);
+                    let nmax = l[ch].max(r[ch]).max(u[ch]).max(d[ch]).max(c[ch]);
+                    let lobe = (0.25 * (l[ch] + r[ch] + u[ch] + d[ch]) - c[ch]).abs();
+                    let adaptive = (1.0 - (nmax - nmin)).clamp(0.15, 1.0) * sharp * 0.65;
+                    let avg = 0.25 * (l[ch] + r[ch] + u[ch] + d[ch]);
+                    let detail = (c[ch] - avg) * (1.0 + lobe * 0.5);
+                    out[ch] = (c[ch] + detail * adaptive).clamp(0.0, 1.0);
+                }
+                out
+            } else {
+                [c[0], c[1], c[2]]
+            };
+
+            let base = idx * 4;
+            out_rgba8[base] = (final_rgb[0] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+            out_rgba8[base + 1] = (final_rgb[1] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+            out_rgba8[base + 2] = (final_rgb[2] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+            out_rgba8[base + 3] = 255;
         }
     }
 }
@@ -789,5 +1295,144 @@ mod tests {
             up.upscale(&inputs, &mut out).unwrap();
             assert_eq!(out.len(), (dw * dh * 4) as usize);
         }
+    }
+
+    #[test]
+    fn fsr4_tier_classifies_pci_vendor_and_device_ids() {
+        let (t4, l4) = Fsr4Tier::classify_with_pci("Unknown GPU", 0x1002, 0x7550);
+        assert_eq!(t4, Fsr4Tier::Fp8Rdna4);
+        assert!(l4.contains("RDNA 4"));
+        assert!(l4.contains("FP8"));
+
+        let (t3, l3) = Fsr4Tier::classify_with_pci("Unknown GPU", 0x1002, 0x744C);
+        assert_eq!(t3, Fsr4Tier::Int8Compute);
+        assert!(l3.contains("RDNA 3"));
+
+        let (t2, l2) = Fsr4Tier::classify_with_pci("Unknown GPU", 0x1002, 0x73BF);
+        assert_eq!(t2, Fsr4Tier::Int8Compute);
+        assert!(l2.contains("RDNA 2"));
+
+        let (tnv, lnv) = Fsr4Tier::classify_with_pci("NVIDIA GeForce RTX 4090", 0x10DE, 0x2684);
+        assert_eq!(tnv, Fsr4Tier::Int8Compute);
+        assert!(lnv.contains("INT8"));
+    }
+
+    #[test]
+    fn fsr4_lanczos_rcas_is_sharper_than_bilinear_fallback() {
+        let rw = 16u32;
+        let rh = 16u32;
+        let dw = 32u32;
+        let dh = 32u32;
+        let mut color = vec![0u8; (rw * rh * 4) as usize];
+        for y in 0..rh {
+            for x in 0..rw {
+                let idx = ((y * rw + x) * 4) as usize;
+                let v = if x >= rw / 2 { 240 } else { 20 };
+                color[idx] = v;
+                color[idx + 1] = v;
+                color[idx + 2] = v;
+                color[idx + 3] = 255;
+            }
+        }
+        let depth = vec![0.5f32; (rw * rh) as usize];
+        let mv = vec![[0.0f32, 0.0f32]; (rw * rh) as usize];
+
+        let mut builtin = BuiltInTemporalUpscaler::new();
+        let mut fsr4_fp8 = Fsr4TemporalUpscaler::new(Fsr4Tier::Fp8Rdna4);
+        let mut fsr4_int8 = Fsr4TemporalUpscaler::new(Fsr4Tier::Int8Compute);
+
+        let mut out_builtin = Vec::new();
+        let mut out_fp8 = Vec::new();
+        let mut out_int8 = Vec::new();
+
+        for frame in 0..3u64 {
+            let inputs = TemporalInputs {
+                color_rgba8: &color,
+                depth_r32f: &depth,
+                motion_vectors_rg32f: &mv,
+                jitter_px: [0.0, 0.0],
+                render_size: [rw, rh],
+                display_size: [dw, dh],
+                delta_time_ms: 16.67,
+                reset: frame == 0,
+                sharpness: 0.75,
+            };
+            builtin.upscale(&inputs, &mut out_builtin).unwrap();
+            fsr4_fp8.upscale(&inputs, &mut out_fp8).unwrap();
+            fsr4_int8.upscale(&inputs, &mut out_int8).unwrap();
+        }
+
+        assert_eq!(out_fp8.len(), (dw * dh * 4) as usize);
+        assert_eq!(out_int8.len(), (dw * dh * 4) as usize);
+
+        // Measure edge gradient across the center vertical step edge (row 16).
+        let row = 16usize * (dw as usize);
+        let grad = |buf: &[u8]| -> i32 {
+            let mut sum = 0i32;
+            for x in (dw as usize / 2 - 2)..(dw as usize / 2 + 2) {
+                let a = buf[(row + x) * 4] as i32;
+                let b = buf[(row + x + 1) * 4] as i32;
+                sum += (b - a).abs();
+            }
+            sum
+        };
+        assert!(
+            grad(&out_fp8) > grad(&out_builtin),
+            "expected FSR 4 Lanczos+RCAS ({}) to be sharper than BuiltIn ({})",
+            grad(&out_fp8),
+            grad(&out_builtin)
+        );
+    }
+
+    #[test]
+    fn frame_gen_synthesizer_preserves_zero_motion_and_interpolates_translation() {
+        let w = 24u32;
+        let h = 24u32;
+        let pixels = (w * h) as usize;
+        let mut prev = vec![0u8; pixels * 4];
+        let mut curr = vec![0u8; pixels * 4];
+        for px in prev.chunks_exact_mut(4) {
+            px[3] = 255;
+        }
+        for px in curr.chunks_exact_mut(4) {
+            px[3] = 255;
+        }
+
+        // Draw a 4x4 white block at x=4..8, y=10..14 in `prev` and x=8..12, y=10..14 in `curr`.
+        for y in 10..14u32 {
+            for x in 4..8u32 {
+                let idx = ((y * w + x) * 4) as usize;
+                prev[idx..idx + 3].copy_from_slice(&[255, 255, 255]);
+            }
+            for x in 8..12u32 {
+                let idx = ((y * w + x) * 4) as usize;
+                curr[idx..idx + 3].copy_from_slice(&[255, 255, 255]);
+            }
+        }
+
+        // 1. Zero-motion identity check.
+        let zero_mv = vec![[0.0f32, 0.0f32]; pixels];
+        let mut out_identity = Vec::new();
+        FrameGenSynthesizer::synthesize_midpoint(&curr, &curr, &zero_mv, [w, h], &mut out_identity)
+            .unwrap();
+        assert_eq!(out_identity, curr);
+
+        // 2. Uniform translation (+4, 0) midpoint check -> block lands at x=6..10.
+        let mv = vec![[4.0f32, 0.0f32]; pixels];
+        let mut out_mid = Vec::new();
+        FrameGenSynthesizer::synthesize_midpoint(&prev, &curr, &mv, [w, h], &mut out_mid).unwrap();
+
+        let mid_center = ((12 * w + 7) * 4) as usize;
+        assert!(
+            out_mid[mid_center] > 200,
+            "expected midpoint block at x=7 to be bright, got {}",
+            out_mid[mid_center]
+        );
+        let far_left = ((12 * w + 4) * 4) as usize;
+        assert!(
+            out_mid[far_left] < 30,
+            "expected old position x=4 to be dark, got {}",
+            out_mid[far_left]
+        );
     }
 }

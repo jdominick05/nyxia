@@ -2715,13 +2715,20 @@ impl NyxiaApp {
                 .inner_margin(Margin::symmetric(13, 8))
                 .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
-                let active_adapter = self
+                let selected_dev = self
                     .devices
                     .get(self.config.selected_device)
-                    .or_else(|| self.devices.first())
+                    .or_else(|| self.devices.first());
+                let active_adapter = selected_dev
                     .map(|d| d.name.as_str())
                     .unwrap_or("Vulkan 1.3 Adapter");
-                let (_, fsr4_badge) = Fsr4Tier::classify(active_adapter);
+                let (_, fsr4_badge) = if self.deterministic {
+                    Fsr4Tier::classify(active_adapter)
+                } else if let Some(dev) = selected_dev {
+                    Fsr4Tier::classify_with_pci(&dev.name, dev.vendor_id, dev.device_id)
+                } else {
+                    Fsr4Tier::classify(active_adapter)
+                };
 
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
@@ -2737,10 +2744,17 @@ impl NyxiaApp {
                         palette.accent_soft,
                         palette.border,
                     );
-                    let sdk_ok = self.ffx_probe.is_available();
+                    let (sdk_ok, sdk_label) = if self.deterministic {
+                        (self.ffx_probe.is_available(), self.ffx_probe.summary())
+                    } else {
+                        (
+                            self.ffx_probe.api_2x_ready(),
+                            self.ffx_probe.live_ffi_summary(),
+                        )
+                    };
                     theme::pill_badge(
                         ui,
-                        &self.ffx_probe.summary(),
+                        &sdk_label,
                         if sdk_ok {
                             palette.badge_ok_bg
                         } else {
@@ -2753,6 +2767,19 @@ impl NyxiaApp {
                         },
                         palette.border,
                     );
+                    if !self.deterministic {
+                        let mode_label = self.ffx_probe.runtime_mode().label();
+                        let versions = self.ffx_probe.sdk_versions();
+                        if !versions.is_empty() {
+                            theme::pill_badge(
+                                ui,
+                                &format!("{mode_label} · {}", versions.join(", ")),
+                                palette.accent_soft_bg,
+                                palette.accent_soft,
+                                palette.border,
+                            );
+                        }
+                    }
                 });
                 ui.add_space(6.0);
 

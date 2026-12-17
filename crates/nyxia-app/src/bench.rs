@@ -33,7 +33,7 @@ use crate::library::encode_hex;
 use crate::runtime::{RuntimeState, build_homebrew_guest_pe};
 use crate::upscale::{
     FrameCapMode, Fsr4Tier, Halton23, TemporalInputs, UpscalerBackend, UpscalerQuality,
-    create_upscaler,
+    create_upscaler, create_upscaler_with_tier,
 };
 
 /// Fixed output width for all 6 `nyxia-bench` pages.
@@ -1816,7 +1816,8 @@ pub fn run_bench_suite(
     let adapter = host.adapter_info();
     let dev = host.device_info();
     let features = host.features();
-    let (_, fsr4_label) = Fsr4Tier::classify(&adapter.name);
+    let (fsr4_tier, fsr4_label) =
+        Fsr4Tier::classify_with_pci(&adapter.name, adapter.vendor_id, adapter.device_id);
 
     let cache = ShaderCache::new();
     let max_pixels = (BENCH_WIDTH as u64) * (BENCH_HEIGHT as u64);
@@ -1880,7 +1881,7 @@ pub fn run_bench_suite(
     for &page in pages {
         let page_baseline_errs = validation_errors();
         let pipe = create_page_pipeline(&host, &cache, &vfs, page)?;
-        let mut upscaler = create_upscaler(upscaler_backend);
+        let mut upscaler = create_upscaler_with_tier(upscaler_backend, fsr4_tier);
         let [rw, rh] = if page == BenchPage::Temporal && upscaler_backend != UpscalerBackend::Off {
             upscaler_quality.render_size([BENCH_WIDTH, BENCH_HEIGHT])
         } else {
