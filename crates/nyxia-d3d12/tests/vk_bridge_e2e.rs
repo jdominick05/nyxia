@@ -6109,3 +6109,397 @@ fn real_dxc_sm66_heap_cs_e2e() {
     println!("real_dxc_sm66_heap_cs_e2e PASS: adapter={adapter_name} | validation_errors={errs}");
     assert_eq!(errs, 0, "expected 0 Vulkan validation errors, got {errs}");
 }
+
+#[test]
+#[ignore = "requires Vulkan 1.3 ICD (run via ci linux-lavapipe or local GPU with --ignored)"]
+fn real_dxc_sm6_wave_tgsm_atomic_rs11_e2e() {
+    use nyxia_d3d12::blob::ID3DBlob;
+    use nyxia_d3d12::root_sig::{
+        ID3D12VersionedRootSignatureDeserializer, IID_ID3D12VERSIONED_ROOT_SIGNATURE_DESERIALIZER,
+    };
+    use nyxia_d3d12::types::{
+        D3D_ROOT_SIGNATURE_VERSION_1_1, D3D_SHADER_MODEL_6_6, D3D12_FEATURE_D3D12_OPTIONS1,
+        D3D12_FEATURE_D3D12_OPTIONS12, D3D12_FEATURE_DATA_D3D12_OPTIONS1,
+        D3D12_FEATURE_DATA_D3D12_OPTIONS12, D3D12_FEATURE_DATA_ROOT_SIGNATURE,
+        D3D12_FEATURE_DATA_SHADER_MODEL, D3D12_FEATURE_ROOT_SIGNATURE, D3D12_FEATURE_SHADER_MODEL,
+        D3D12_ROOT_DESCRIPTOR1, D3D12_ROOT_PARAMETER_TYPE_UAV, D3D12_ROOT_PARAMETER1,
+        D3D12_ROOT_PARAMETER1_UNION, D3D12_ROOT_SIGNATURE_DESC1, D3D12_ROOT_SIGNATURE_FLAG_NONE,
+        D3D12_SHADER_VISIBILITY_ALL, D3D12_VERSIONED_ROOT_SIGNATURE_DESC,
+        D3D12_VERSIONED_ROOT_SIGNATURE_DESC_UNION,
+    };
+    use nyxia_d3d12::{
+        win64_d3d12_create_versioned_root_signature_deserializer,
+        win64_d3d12_serialize_versioned_root_signature,
+    };
+
+    let baseline = validation_errors();
+    let ctx = Context::new(true, None, None).expect("Vulkan context with validation");
+    let host: Arc<dyn HostGpu> = Arc::new(VkHost::new(ctx).expect("VkHost"));
+    let adapter_name = host.adapter_info().name.clone();
+    let dev = create_device(Arc::clone(&host));
+    let dp = dev.as_void_ptr();
+
+    let cs_bytes = include_bytes!("fixtures/wave_tgsm_atomic_cs_6_0.dxil");
+
+    const COUNT: usize = 64;
+    const BUF_BYTES: u64 = (COUNT * 4) as u64;
+
+    unsafe {
+        let dvt = &*dev.vtbl;
+
+        // 1. Verify CheckFeatureSupport on live device
+        let mut o1 = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
+        assert_eq!(
+            (dvt.check_feature_support)(
+                dp,
+                D3D12_FEATURE_D3D12_OPTIONS1,
+                (&raw mut o1).cast(),
+                std::mem::size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS1>() as u32,
+            ),
+            S_OK
+        );
+        assert_eq!(o1.wave_ops, 0);
+
+        let mut rs_feat = D3D12_FEATURE_DATA_ROOT_SIGNATURE {
+            highest_version: D3D_ROOT_SIGNATURE_VERSION_1_1,
+        };
+        assert_eq!(
+            (dvt.check_feature_support)(
+                dp,
+                D3D12_FEATURE_ROOT_SIGNATURE,
+                (&raw mut rs_feat).cast(),
+                std::mem::size_of::<D3D12_FEATURE_DATA_ROOT_SIGNATURE>() as u32,
+            ),
+            S_OK
+        );
+        assert_eq!(rs_feat.highest_version, D3D_ROOT_SIGNATURE_VERSION_1_1);
+
+        let mut sm_feat = D3D12_FEATURE_DATA_SHADER_MODEL {
+            highest_shader_model: D3D_SHADER_MODEL_6_6,
+        };
+        assert_eq!(
+            (dvt.check_feature_support)(
+                dp,
+                D3D12_FEATURE_SHADER_MODEL,
+                (&raw mut sm_feat).cast(),
+                std::mem::size_of::<D3D12_FEATURE_DATA_SHADER_MODEL>() as u32,
+            ),
+            S_OK
+        );
+        assert_eq!(sm_feat.highest_shader_model, D3D_SHADER_MODEL_6_6);
+
+        let mut o12 = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
+        assert_eq!(
+            (dvt.check_feature_support)(
+                dp,
+                D3D12_FEATURE_D3D12_OPTIONS12,
+                (&raw mut o12).cast(),
+                std::mem::size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS12>() as u32,
+            ),
+            S_OK
+        );
+        assert_eq!(o12.enhanced_barriers_supported, 0);
+
+        // 2. Serialize & Deserialize Root Signature 1.1 (root UAV u0)
+        let param = D3D12_ROOT_PARAMETER1 {
+            parameter_type: D3D12_ROOT_PARAMETER_TYPE_UAV,
+            u: D3D12_ROOT_PARAMETER1_UNION {
+                descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                    shader_register: 0,
+                    register_space: 0,
+                    flags: 0,
+                },
+            },
+            shader_visibility: D3D12_SHADER_VISIBILITY_ALL,
+        };
+        let rs11_desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
+            version: D3D_ROOT_SIGNATURE_VERSION_1_1,
+            u: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_UNION {
+                desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
+                    num_parameters: 1,
+                    p_parameters: &param,
+                    num_static_samplers: 0,
+                    p_static_samplers: std::ptr::null(),
+                    flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
+                },
+            },
+        };
+        let mut blob_ptr: *mut c_void = std::ptr::null_mut();
+        let mut err_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            win64_d3d12_serialize_versioned_root_signature(&rs11_desc, &mut blob_ptr, &mut err_ptr),
+            S_OK
+        );
+        let blob = blob_ptr as *mut ID3DBlob;
+        let blob_data = ((*(*blob).vtbl).get_buffer_pointer)(blob_ptr);
+        let blob_len = ((*(*blob).vtbl).get_buffer_size)(blob_ptr);
+
+        let mut deser_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            win64_d3d12_create_versioned_root_signature_deserializer(
+                blob_data,
+                blob_len,
+                &IID_ID3D12VERSIONED_ROOT_SIGNATURE_DESERIALIZER,
+                &mut deser_ptr,
+            ),
+            S_OK
+        );
+        let deser = deser_ptr as *mut ID3D12VersionedRootSignatureDeserializer;
+        let mut v11_ptr: *const D3D12_VERSIONED_ROOT_SIGNATURE_DESC = std::ptr::null();
+        assert_eq!(
+            ((*(*deser).vtbl).get_root_signature_desc_at_version)(
+                deser_ptr,
+                D3D_ROOT_SIGNATURE_VERSION_1_1,
+                &mut v11_ptr,
+            ),
+            S_OK
+        );
+        assert_eq!((*v11_ptr).u.desc_1_1.num_parameters, 1);
+
+        let mut rs_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_root_signature)(
+                dp,
+                0,
+                blob_data,
+                blob_len,
+                &IID_ID3D12ROOT_SIGNATURE,
+                &mut rs_ptr,
+            ),
+            S_OK
+        );
+        com_release(deser_ptr);
+        com_release(blob_ptr);
+
+        // 3. Create Compute PSO + Queue + Allocator + List + Fence
+        let pso_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            root_signature: rs_ptr,
+            cs: D3D12_SHADER_BYTECODE {
+                shader_bytecode: cs_bytes.as_ptr().cast(),
+                byte_length: cs_bytes.len(),
+            },
+            cached_pso: std::ptr::null(),
+            cached_pso_size: 0,
+            node_mask: 0,
+            flags: 0,
+        };
+        let mut pso_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_compute_pipeline_state)(
+                dp,
+                &pso_desc,
+                &IID_ID3D12PIPELINE_STATE,
+                &mut pso_ptr,
+            ),
+            S_OK
+        );
+
+        let mut queue_ptr: *mut c_void = std::ptr::null_mut();
+        let qd = D3D12_COMMAND_QUEUE_DESC {
+            ty: D3D12_COMMAND_LIST_TYPE_DIRECT,
+            ..Default::default()
+        };
+        assert_eq!(
+            (dvt.create_command_queue)(dp, &qd, &IID_ID3D12COMMAND_QUEUE, &mut queue_ptr),
+            S_OK
+        );
+        let mut alloc_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_command_allocator)(
+                dp,
+                D3D12_COMMAND_LIST_TYPE_DIRECT,
+                &IID_ID3D12COMMAND_ALLOCATOR,
+                &mut alloc_ptr,
+            ),
+            S_OK
+        );
+        let mut cl_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_command_list)(
+                dp,
+                0,
+                D3D12_COMMAND_LIST_TYPE_DIRECT,
+                alloc_ptr,
+                pso_ptr,
+                &IID_ID3D12GRAPHICS_COMMAND_LIST,
+                &mut cl_ptr,
+            ),
+            S_OK
+        );
+        let mut fence_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_fence)(dp, 0, 0, &IID_ID3D12FENCE, &mut fence_ptr),
+            S_OK
+        );
+
+        // 4. Zero-initialized UAV buffer + upload + readback
+        let default_hp = D3D12_HEAP_PROPERTIES {
+            ty: D3D12_HEAP_TYPE_DEFAULT,
+            ..Default::default()
+        };
+        let upload_hp = D3D12_HEAP_PROPERTIES {
+            ty: D3D12_HEAP_TYPE_UPLOAD,
+            ..Default::default()
+        };
+        let readback_hp = D3D12_HEAP_PROPERTIES {
+            ty: D3D12_HEAP_TYPE_READBACK,
+            ..Default::default()
+        };
+        let uav_desc =
+            D3D12_RESOURCE_DESC::buffer(BUF_BYTES, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        let mut uav_buf: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_committed_resource)(
+                dp,
+                &default_hp,
+                D3D12_HEAP_FLAG_NONE,
+                &uav_desc,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                std::ptr::null(),
+                &IID_ID3D12RESOURCE,
+                &mut uav_buf,
+            ),
+            S_OK
+        );
+
+        let mut up_buf: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_committed_resource)(
+                dp,
+                &upload_hp,
+                D3D12_HEAP_FLAG_NONE,
+                &D3D12_RESOURCE_DESC::buffer(BUF_BYTES, 0),
+                D3D12_RESOURCE_STATE_GENERIC_READ,
+                std::ptr::null(),
+                &IID_ID3D12RESOURCE,
+                &mut up_buf,
+            ),
+            S_OK
+        );
+        let up_vt = &*(*(up_buf as *const nyxia_d3d12::resource::ID3D12Resource)).vtbl;
+        let mut up_map: *mut c_void = std::ptr::null_mut();
+        assert_eq!((up_vt.map)(up_buf, 0, std::ptr::null(), &mut up_map), S_OK);
+        std::ptr::write_bytes(up_map.cast::<u8>(), 0, BUF_BYTES as usize);
+        (up_vt.unmap)(up_buf, 0, std::ptr::null());
+
+        let mut rb_buf: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_committed_resource)(
+                dp,
+                &readback_hp,
+                D3D12_HEAP_FLAG_NONE,
+                &D3D12_RESOURCE_DESC::buffer(BUF_BYTES, 0),
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                std::ptr::null(),
+                &IID_ID3D12RESOURCE,
+                &mut rb_buf,
+            ),
+            S_OK
+        );
+
+        let uav_vt = &*(*(uav_buf as *const nyxia_d3d12::resource::ID3D12Resource)).vtbl;
+        let uav_va = (uav_vt.get_gpu_virtual_address)(uav_buf);
+
+        let cl_vt = &*(*(cl_ptr as *const nyxia_d3d12::cmdlist::ID3D12GraphicsCommandList)).vtbl;
+        (cl_vt.copy_buffer_region)(cl_ptr, uav_buf, 0, up_buf, 0, BUF_BYTES);
+        let to_uav = D3D12_RESOURCE_BARRIER::transition(
+            uav_buf,
+            D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        );
+        (cl_vt.resource_barrier)(cl_ptr, 1, &to_uav);
+
+        (cl_vt.set_pipeline_state)(cl_ptr, pso_ptr);
+        (cl_vt.set_compute_root_signature)(cl_ptr, rs_ptr);
+        (cl_vt.set_compute_root_unordered_access_view)(cl_ptr, 0, uav_va);
+        (cl_vt.dispatch)(cl_ptr, 1, 1, 1);
+
+        let to_src = D3D12_RESOURCE_BARRIER::transition(
+            uav_buf,
+            D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_COPY_SOURCE,
+        );
+        (cl_vt.resource_barrier)(cl_ptr, 1, &to_src);
+        (cl_vt.copy_buffer_region)(cl_ptr, rb_buf, 0, uav_buf, 0, BUF_BYTES);
+        assert_eq!((cl_vt.close)(cl_ptr), S_OK);
+
+        let q_vt = &*(*(queue_ptr as *const nyxia_d3d12::queue::ID3D12CommandQueue)).vtbl;
+        let lists = [cl_ptr];
+        (q_vt.execute_command_lists)(queue_ptr, 1, lists.as_ptr());
+        assert_eq!((q_vt.signal)(queue_ptr, fence_ptr, 1), S_OK);
+        let f_vt = &*(*(fence_ptr as *const nyxia_d3d12::fence::ID3D12Fence)).vtbl;
+        assert_eq!(
+            (f_vt.set_event_on_completion)(fence_ptr, 1, std::ptr::null_mut()),
+            S_OK
+        );
+
+        // 5. Verify TGSM, Barrier, Wave intrinsics (for ANY subgroup width), and Buffer Atomics
+        let rb_vt = &*(*(rb_buf as *const nyxia_d3d12::resource::ID3D12Resource)).vtbl;
+        let mut rb_map: *mut c_void = std::ptr::null_mut();
+        assert_eq!((rb_vt.map)(rb_buf, 0, std::ptr::null(), &mut rb_map), S_OK);
+        let out = std::slice::from_raw_parts(rb_map as *const u32, COUNT);
+
+        for t in 0..8usize {
+            let expected_peer = ((t + 1) & 7) as u32 + 1;
+            assert_eq!(out[t], expected_peer, "TGSM peer[{t}] mismatch");
+        }
+        assert_eq!(out[16], 36, "InterlockedAdd sum 1..=8 mismatch");
+        assert_eq!(out[17], 0xFF, "InterlockedOr bitmask mismatch");
+
+        let lane_count = out[18] as usize;
+        assert!(
+            lane_count >= 4,
+            "unexpected subgroup lane_count={lane_count}"
+        );
+        assert_eq!(out[19], 3, "WaveActiveAllTrue / WaveActiveAnyTrue mismatch");
+        assert_eq!(out[36], 0xF, "WaveActiveBitOr mismatch");
+
+        for t in 0..8usize {
+            let sg_start = (t / lane_count) * lane_count;
+            let sg_end = (sg_start + lane_count).min(8);
+            let expected_wave_sum: u32 = (sg_start..sg_end).map(|k| (k + 1) as u32).sum();
+            assert_eq!(
+                out[8 + t],
+                expected_wave_sum,
+                "WaveActiveSum[{t}] mismatch (lane_count={lane_count})"
+            );
+            assert_eq!(
+                out[20 + t],
+                (sg_start + 10) as u32,
+                "WaveReadLaneFirst[{t}] mismatch"
+            );
+            assert_eq!(
+                out[28 + t],
+                ((t ^ 1) + 100) as u32,
+                "WaveReadLaneAt[{t}] mismatch"
+            );
+            assert_eq!(
+                out[37 + t],
+                (t % lane_count) as u32,
+                "WaveGetLaneIndex[{t}] mismatch"
+            );
+        }
+
+        (rb_vt.unmap)(rb_buf, 0, std::ptr::null());
+
+        com_release(rb_buf);
+        com_release(up_buf);
+        com_release(uav_buf);
+        com_release(fence_ptr);
+        com_release(cl_ptr);
+        com_release(alloc_ptr);
+        com_release(queue_ptr);
+        com_release(pso_ptr);
+        com_release(rs_ptr);
+    }
+
+    drop(dev);
+    drop(host);
+    let errs = validation_errors().saturating_sub(baseline);
+    println!(
+        "real_dxc_sm6_wave_tgsm_atomic_rs11_e2e PASS: adapter={adapter_name} | validation_errors={errs}"
+    );
+    assert_eq!(errs, 0, "expected 0 Vulkan validation errors, got {errs}");
+}

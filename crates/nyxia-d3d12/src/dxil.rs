@@ -53,6 +53,8 @@ const CST_CODE_UNDEF: u64 = 3;
 const CST_CODE_INTEGER: u64 = 4;
 const CST_CODE_FLOAT: u64 = 6;
 const CST_CODE_AGGREGATE: u64 = 7;
+const CST_CODE_CE_GEP: u64 = 12;
+const CST_CODE_CE_INBOUNDS_GEP: u64 = 20;
 const CST_CODE_DATA: u64 = 22;
 
 // Value symtab records
@@ -76,11 +78,13 @@ const FUNC_CODE_INST_SWITCH: u64 = 12;
 const FUNC_CODE_INST_UNREACHABLE: u64 = 15;
 const FUNC_CODE_INST_PHI: u64 = 16;
 const FUNC_CODE_INST_LOAD: u64 = 20;
+const FUNC_CODE_INST_STORE_OLD: u64 = 24;
 const FUNC_CODE_INST_EXTRACTVAL: u64 = 26;
 const FUNC_CODE_INST_CMP2: u64 = 28;
 const FUNC_CODE_INST_VSELECT: u64 = 29;
 const FUNC_CODE_INST_CALL: u64 = 34;
 const FUNC_CODE_INST_GEP: u64 = 43;
+const FUNC_CODE_INST_STORE: u64 = 44;
 
 // DXIL opcodes
 const DXOP_LOAD_INPUT: u32 = 4;
@@ -114,9 +118,20 @@ const DXOP_TEXTURE_LOAD: u32 = 66;
 const DXOP_TEXTURE_STORE: u32 = 67;
 const DXOP_BUFFER_LOAD: u32 = 68;
 const DXOP_BUFFER_STORE: u32 = 69;
+const DXOP_ATOMIC_BIN_OP: u32 = 78;
+const DXOP_ATOMIC_COMPARE_EXCHANGE: u32 = 79;
+const DXOP_BARRIER: u32 = 80;
 const DXOP_THREAD_ID: u32 = 93;
 const DXOP_GROUP_ID: u32 = 94;
 const DXOP_THREAD_ID_IN_GROUP: u32 = 95;
+const DXOP_WAVE_GET_LANE_INDEX: u32 = 111;
+const DXOP_WAVE_GET_LANE_COUNT: u32 = 112;
+const DXOP_WAVE_ACTIVE_ANY_TRUE: u32 = 113;
+const DXOP_WAVE_ACTIVE_ALL_TRUE: u32 = 114;
+const DXOP_WAVE_READ_LANE_AT: u32 = 117;
+const DXOP_WAVE_READ_LANE_FIRST: u32 = 118;
+const DXOP_WAVE_ACTIVE_OP: u32 = 119;
+const DXOP_WAVE_ACTIVE_BIT: u32 = 120;
 const DXOP_RAW_BUFFER_LOAD: u32 = 139;
 const DXOP_RAW_BUFFER_STORE: u32 = 140;
 const DXOP_CREATE_HANDLE_FOR_LIB: u32 = 160;
@@ -211,6 +226,17 @@ const OP_SHIFT_LEFT_LOGICAL: u16 = 196;
 const OP_BITWISE_OR: u16 = 197;
 const OP_BITWISE_XOR: u16 = 198;
 const OP_BITWISE_AND: u16 = 199;
+const OP_CONTROL_BARRIER: u16 = 224;
+const OP_ATOMIC_EXCHANGE: u16 = 229;
+const OP_ATOMIC_COMPARE_EXCHANGE: u16 = 230;
+const OP_ATOMIC_I_ADD: u16 = 234;
+const OP_ATOMIC_S_MIN: u16 = 236;
+const OP_ATOMIC_U_MIN: u16 = 237;
+const OP_ATOMIC_S_MAX: u16 = 238;
+const OP_ATOMIC_U_MAX: u16 = 239;
+const OP_ATOMIC_AND: u16 = 240;
+const OP_ATOMIC_OR: u16 = 241;
+const OP_ATOMIC_XOR: u16 = 242;
 const OP_PHI: u16 = 245;
 const OP_LOOP_MERGE: u16 = 246;
 const OP_SELECTION_MERGE: u16 = 247;
@@ -219,6 +245,23 @@ const OP_BRANCH: u16 = 249;
 const OP_BRANCH_CONDITIONAL: u16 = 250;
 const OP_RETURN: u16 = 253;
 const OP_UNREACHABLE: u16 = 255;
+const OP_GROUP_NON_UNIFORM_ALL: u16 = 334;
+const OP_GROUP_NON_UNIFORM_ANY: u16 = 335;
+const OP_GROUP_NON_UNIFORM_BROADCAST_FIRST: u16 = 338;
+const OP_GROUP_NON_UNIFORM_SHUFFLE: u16 = 345;
+const OP_GROUP_NON_UNIFORM_I_ADD: u16 = 349;
+const OP_GROUP_NON_UNIFORM_F_ADD: u16 = 350;
+const OP_GROUP_NON_UNIFORM_I_MUL: u16 = 351;
+const OP_GROUP_NON_UNIFORM_F_MUL: u16 = 352;
+const OP_GROUP_NON_UNIFORM_S_MIN: u16 = 353;
+const OP_GROUP_NON_UNIFORM_U_MIN: u16 = 354;
+const OP_GROUP_NON_UNIFORM_F_MIN: u16 = 355;
+const OP_GROUP_NON_UNIFORM_S_MAX: u16 = 356;
+const OP_GROUP_NON_UNIFORM_U_MAX: u16 = 357;
+const OP_GROUP_NON_UNIFORM_F_MAX: u16 = 358;
+const OP_GROUP_NON_UNIFORM_BITWISE_AND: u16 = 359;
+const OP_GROUP_NON_UNIFORM_BITWISE_OR: u16 = 360;
+const OP_GROUP_NON_UNIFORM_BITWISE_XOR: u16 = 361;
 
 const GLSL_FABS: u32 = 4;
 const GLSL_FLOOR: u32 = 8;
@@ -242,6 +285,11 @@ const GLSL_FMA: u32 = 50;
 const CAP_SHADER: u32 = 1;
 const CAP_STORAGE_IMAGE_READ_WITHOUT_FORMAT: u32 = 55;
 const CAP_STORAGE_IMAGE_WRITE_WITHOUT_FORMAT: u32 = 56;
+const CAP_GROUP_NON_UNIFORM: u32 = 61;
+const CAP_GROUP_NON_UNIFORM_VOTE: u32 = 62;
+const CAP_GROUP_NON_UNIFORM_ARITHMETIC: u32 = 63;
+const CAP_GROUP_NON_UNIFORM_BALLOT: u32 = 64;
+const CAP_GROUP_NON_UNIFORM_SHUFFLE: u32 = 65;
 const CAP_SHADER_NON_UNIFORM: u32 = 5301;
 const CAP_RUNTIME_DESCRIPTOR_ARRAY: u32 = 5302;
 const CAP_SAMPLED_IMAGE_ARRAY_NON_UNIFORM: u32 = 5307;
@@ -259,6 +307,7 @@ const SC_UNIFORM_CONSTANT: u32 = 0;
 const SC_INPUT: u32 = 1;
 const SC_PRIVATE: u32 = 6;
 const SC_OUTPUT: u32 = 3;
+const SC_WORKGROUP: u32 = 4;
 const SC_PUSH_CONSTANT: u32 = 9;
 const SC_PHYSICAL_STORAGE_BUFFER: u32 = 5349;
 
@@ -274,6 +323,8 @@ const BUILTIN_POSITION: u32 = 0;
 const BUILTIN_WORKGROUP_ID: u32 = 26;
 const BUILTIN_LOCAL_INVOCATION_ID: u32 = 27;
 const BUILTIN_GLOBAL_INVOCATION_ID: u32 = 28;
+const BUILTIN_SUBGROUP_SIZE: u32 = 36;
+const BUILTIN_SUBGROUP_LOCAL_INVOCATION_ID: u32 = 41;
 const BUILTIN_VERTEX_INDEX: u32 = 42;
 const BUILTIN_INSTANCE_INDEX: u32 = 43;
 
@@ -592,7 +643,7 @@ enum LlvmType {
     Metadata,
     Integer(u32),
     Pointer(usize),
-    Array(usize),
+    Array(usize, u64),
     Vector(usize),
     Struct(Vec<usize>),
     Function(usize, Vec<usize>),
@@ -606,6 +657,7 @@ enum LlvmConst {
     Float(u32),
     Aggregate(Vec<usize>),
     Data(Vec<u64>),
+    CeGep { ptr: usize, indices: Vec<usize> },
 }
 
 #[derive(Clone, Debug)]
@@ -657,6 +709,10 @@ enum LlvmInst {
         res_id: usize,
         ty: usize,
         ptr: usize,
+    },
+    Store {
+        ptr: usize,
+        val: usize,
     },
     Call {
         res_id: usize,
@@ -729,6 +785,12 @@ pub struct DxilResourceBinding {
     pub name: String,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct GlobalVarMeta {
+    ty_id: usize,
+    addrspace: u32,
+}
+
 /// Parsed DXIL module ready for SPIR-V emission.
 #[derive(Clone, Debug)]
 pub struct DxilModule {
@@ -741,6 +803,7 @@ pub struct DxilModule {
     types: Vec<LlvmType>,
     global_consts: HashMap<usize, LlvmConst>,
     global_vars: HashMap<usize, usize>,
+    global_var_metas: HashMap<usize, GlobalVarMeta>,
     func_names: HashMap<usize, String>,
     entry_func: Option<LlvmFunction>,
 }
@@ -772,6 +835,7 @@ pub fn parse_dxil_bitcode(
     let mut struct_name_pending = false;
     let mut global_consts: HashMap<usize, LlvmConst> = HashMap::new();
     let mut global_vars: HashMap<usize, usize> = HashMap::new();
+    let mut global_var_metas: HashMap<usize, GlobalVarMeta> = HashMap::new();
     let mut global_val_types: Vec<usize> = Vec::new();
     let mut global_funcs: Vec<LlvmFunction> = Vec::new();
     let mut func_names: HashMap<usize, String> = HashMap::new();
@@ -934,17 +998,31 @@ pub fn parse_dxil_bitcode(
                     MODULE_BLOCK_ID => {
                         if code == MODULE_CODE_GLOBALVAR && !ops.is_empty() {
                             let raw_ty = ops[0] as usize;
-                            let is_explicit_ty = (ops.get(1).copied().unwrap_or(0) & 2) != 0;
-                            let ptr_ty = if is_explicit_ty {
-                                types
+                            let flags = ops.get(1).copied().unwrap_or(0);
+                            let is_explicit_ty = (flags & 2) != 0;
+                            let addrspace = (flags >> 2) as u32;
+                            let (ptr_ty, val_ty) = if is_explicit_ty {
+                                let pt = types
                                     .iter()
                                     .position(|t| matches!(t, LlvmType::Pointer(inner) if *inner == raw_ty))
-                                    .unwrap_or(raw_ty)
+                                    .unwrap_or(raw_ty);
+                                (pt, raw_ty)
                             } else {
-                                raw_ty
+                                let vt = match types.get(raw_ty) {
+                                    Some(LlvmType::Pointer(inner)) => *inner,
+                                    _ => raw_ty,
+                                };
+                                (raw_ty, vt)
                             };
                             let val_id = global_val_types.len();
                             global_val_types.push(ptr_ty);
+                            global_var_metas.insert(
+                                val_id,
+                                GlobalVarMeta {
+                                    ty_id: val_ty,
+                                    addrspace,
+                                },
+                            );
                             if let Some(&init_enc) = ops.get(2)
                                 && init_enc > 0
                             {
@@ -991,8 +1069,9 @@ pub fn parse_dxil_bitcode(
                             types.push(LlvmType::Pointer(pointee));
                         }
                         TYPE_CODE_ARRAY => {
+                            let count = ops.first().copied().unwrap_or(0);
                             let elem = ops.get(1).copied().unwrap_or(0) as usize;
-                            types.push(LlvmType::Array(elem));
+                            types.push(LlvmType::Array(elem, count));
                         }
                         TYPE_CODE_VECTOR => {
                             let elem = ops.get(1).copied().unwrap_or(0) as usize;
@@ -1034,6 +1113,19 @@ pub fn parse_dxil_bitcode(
                                     LlvmConst::Aggregate(ops.iter().map(|&v| v as usize).collect())
                                 }
                                 CST_CODE_DATA => LlvmConst::Data(ops.clone()),
+                                CST_CODE_CE_GEP | CST_CODE_CE_INBOUNDS_GEP => {
+                                    // Format: [pointee_ty?, ptr_ty, ptr_val, idx0_ty, idx0_val, ...]
+                                    let pair_start = if ops.len() % 2 == 1 { 1 } else { 0 };
+                                    let ptr =
+                                        ops.get(pair_start + 1).copied().unwrap_or(0) as usize;
+                                    let mut indices = Vec::new();
+                                    let mut k = pair_start + 2;
+                                    while k + 1 < ops.len() {
+                                        indices.push(ops[k + 1] as usize);
+                                        k += 2;
+                                    }
+                                    LlvmConst::CeGep { ptr, indices }
+                                }
                                 _ => LlvmConst::Undef(cur_const_ty),
                             };
                             if active_func.is_some() {
@@ -1194,7 +1286,9 @@ pub fn parse_dxil_bitcode(
                                     Some(LlvmType::Struct(fields)) => {
                                         fields.get(idx).copied().unwrap_or(0)
                                     }
-                                    Some(LlvmType::Array(et)) | Some(LlvmType::Vector(et)) => *et,
+                                    Some(LlvmType::Array(et, _)) | Some(LlvmType::Vector(et)) => {
+                                        *et
+                                    }
                                     _ => 0,
                                 };
                                 let res_id = func_next_val;
@@ -1212,7 +1306,9 @@ pub fn parse_dxil_bitcode(
                                     .map(|&a| decode_rel(a, func_next_val))
                                     .collect();
                                 let elem_ty = match types.get(pointee_ty) {
-                                    Some(LlvmType::Array(et)) | Some(LlvmType::Vector(et)) => *et,
+                                    Some(LlvmType::Array(et, _)) | Some(LlvmType::Vector(et)) => {
+                                        *et
+                                    }
                                     _ => pointee_ty,
                                 };
                                 let ptr_ty = types
@@ -1249,6 +1345,13 @@ pub fn parse_dxil_bitcode(
                                 func_val_types.push(ty);
                                 if let Some(f) = active_func.as_mut() {
                                     f.push_inst(LlvmInst::Load { res_id, ty, ptr }, false);
+                                }
+                            }
+                            FUNC_CODE_INST_STORE | FUNC_CODE_INST_STORE_OLD if ops.len() >= 2 => {
+                                let ptr = decode_rel(ops[0], func_next_val);
+                                let val = decode_rel(ops[1], func_next_val);
+                                if let Some(f) = active_func.as_mut() {
+                                    f.push_inst(LlvmInst::Store { ptr, val }, false);
                                 }
                             }
                             FUNC_CODE_INST_CALL if ops.len() >= 3 => {
@@ -1500,6 +1603,7 @@ pub fn parse_dxil_bitcode(
         types,
         global_consts,
         global_vars,
+        global_var_metas,
         func_names,
         entry_func,
     })
@@ -1563,12 +1667,14 @@ enum DxilVal {
         class: u8,
         register: u32,
         stride: u32,
+        kind: u32,
     },
     HeapHandle {
         index_id: u32,
         is_sampler: bool,
         class: u8,
         stride: u32,
+        kind: u32,
     },
 }
 
@@ -1893,7 +1999,13 @@ fn emit_dxil_spirv(
         ))?;
 
     let mut b = SpvBuilder::new();
-    SpvBuilder::emit(&mut b.caps, OP_CAPABILITY, &[CAP_SHADER]);
+    let mut emitted_caps: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    let mut ensure_cap = |b: &mut SpvBuilder, cap: u32| {
+        if emitted_caps.insert(cap) {
+            SpvBuilder::emit(&mut b.caps, OP_CAPABILITY, &[cap]);
+        }
+    };
+    ensure_cap(&mut b, CAP_SHADER);
 
     let glsl_ext = b.alloc();
     SpvBuilder::emit_str(
@@ -2737,7 +2849,7 @@ fn emit_dxil_spirv(
                     SpirvScalarTy::Bool => DxilVal::Scalar(c_bool_false, SpirvScalarTy::Bool),
                     _ => DxilVal::Scalar(get_u32_const(b, u32_consts, 0), SpirvScalarTy::U32),
                 },
-                LlvmConst::Aggregate(_) | LlvmConst::Data(_) => {
+                LlvmConst::Aggregate(_) | LlvmConst::Data(_) | LlvmConst::CeGep { .. } => {
                     return Err(ShaderBridgeError::UnsupportedDxil(
                         "aggregate constant in DXIL",
                     ));
@@ -2751,6 +2863,9 @@ fn emit_dxil_spirv(
 
     let mut gep_targets: HashMap<usize, (usize, usize)> = HashMap::new();
     let mut global_spv_arrays: HashMap<usize, (u32, u32)> = HashMap::new();
+    let mut workgroup_vars: HashMap<usize, (u32, u32, SpirvScalarTy)> = HashMap::new();
+    let mut subgroup_lane_var: Option<u32> = None;
+    let mut subgroup_size_var: Option<u32> = None;
     let add_u64_offset = |b: &mut SpvBuilder, base_uvec2: u32, offset_id: u32| -> u32 {
         let lo = b.alloc();
         SpvBuilder::emit(
@@ -3424,6 +3539,122 @@ fn emit_dxil_spirv(
                     gep_targets.insert(*res_id, (*ptr, indices[1]));
                 }
                 LlvmInst::Load { res_id, ty, ptr } => {
+                    // Check if `ptr` targets an `addrspace(3)` (`groupshared` TGSM) global
+                    let resolved_gep = gep_targets.get(ptr).copied().or_else(|| {
+                        match func
+                            .consts
+                            .get(ptr)
+                            .or_else(|| module.global_consts.get(ptr))
+                        {
+                            Some(LlvmConst::CeGep {
+                                ptr: base_ptr,
+                                indices,
+                                ..
+                            }) if indices.len() == 2 => Some((*base_ptr, indices[1])),
+                            _ => None,
+                        }
+                    });
+                    let tgsm_gv_id = resolved_gep
+                        .map(|(gv, _)| gv)
+                        .or_else(|| module.global_var_metas.contains_key(ptr).then_some(*ptr))
+                        .filter(|gv| {
+                            module
+                                .global_var_metas
+                                .get(gv)
+                                .is_some_and(|m| m.addrspace == 3)
+                        });
+                    if let Some(gv_id) = tgsm_gv_id {
+                        let (spv_var, ptr_wg_elem, elem_s) =
+                            if let Some(&cached) = workgroup_vars.get(&gv_id) {
+                                cached
+                            } else {
+                                let meta = module.global_var_metas[&gv_id];
+                                let (elem_ty_id, arr_len) = match module.types.get(meta.ty_id) {
+                                    Some(LlvmType::Array(et, len)) => (*et, Some(*len)),
+                                    _ => (meta.ty_id, None),
+                                };
+                                let elem_s = llvm_ty_to_scalar(elem_ty_id);
+                                let spv_elem_ty = match elem_s {
+                                    SpirvScalarTy::F32 => ty_f32,
+                                    SpirvScalarTy::I32 => ty_i32,
+                                    SpirvScalarTy::U32 => ty_u32,
+                                    SpirvScalarTy::Bool => ty_bool,
+                                    SpirvScalarTy::Void => ty_u32,
+                                };
+                                let ptr_wg_elem = b.alloc();
+                                SpvBuilder::emit(
+                                    &mut b.types_consts,
+                                    OP_TYPE_POINTER,
+                                    &[ptr_wg_elem, SC_WORKGROUP, spv_elem_ty],
+                                );
+                                let spv_var = b.alloc();
+                                if let Some(len) = arr_len {
+                                    let len_c = get_u32_const(&mut b, &mut u32_consts, len as u32);
+                                    let arr_ty = b.alloc();
+                                    SpvBuilder::emit(
+                                        &mut b.types_consts,
+                                        OP_TYPE_ARRAY,
+                                        &[arr_ty, spv_elem_ty, len_c],
+                                    );
+                                    let ptr_wg_arr = b.alloc();
+                                    SpvBuilder::emit(
+                                        &mut b.types_consts,
+                                        OP_TYPE_POINTER,
+                                        &[ptr_wg_arr, SC_WORKGROUP, arr_ty],
+                                    );
+                                    SpvBuilder::emit(
+                                        &mut b.types_consts,
+                                        OP_VARIABLE,
+                                        &[ptr_wg_arr, spv_var, SC_WORKGROUP],
+                                    );
+                                } else {
+                                    SpvBuilder::emit(
+                                        &mut b.types_consts,
+                                        OP_VARIABLE,
+                                        &[ptr_wg_elem, spv_var, SC_WORKGROUP],
+                                    );
+                                }
+                                iface_vars.push(spv_var);
+                                workgroup_vars.insert(gv_id, (spv_var, ptr_wg_elem, elem_s));
+                                (spv_var, ptr_wg_elem, elem_s)
+                            };
+                        let elem_spv_ty = match elem_s {
+                            SpirvScalarTy::F32 => ty_f32,
+                            SpirvScalarTy::I32 => ty_i32,
+                            SpirvScalarTy::U32 => ty_u32,
+                            SpirvScalarTy::Bool => ty_bool,
+                            SpirvScalarTy::Void => ty_u32,
+                        };
+                        let access_ptr = if let Some((_, idx_vid)) = resolved_gep {
+                            let DxilVal::Scalar(idx_id, idx_s) = resolve_val(
+                                idx_vid,
+                                &mut vals,
+                                &mut b,
+                                &mut u32_consts,
+                                &mut i32_consts,
+                                &mut f32_consts,
+                            )?
+                            else {
+                                return Err(ShaderBridgeError::Malformed("non-scalar GEP index"));
+                            };
+                            let idx_u32 = coerce_scalar(&mut b, idx_id, idx_s, SpirvScalarTy::U32)?;
+                            let ep = b.alloc();
+                            SpvBuilder::emit(
+                                &mut b.body,
+                                OP_ACCESS_CHAIN,
+                                &[ptr_wg_elem, ep, spv_var, idx_u32],
+                            );
+                            ep
+                        } else {
+                            spv_var
+                        };
+                        let loaded = b.alloc();
+                        SpvBuilder::emit(&mut b.body, OP_LOAD, &[elem_spv_ty, loaded, access_ptr]);
+                        let dst_s = llvm_ty_to_scalar(*ty);
+                        let final_id = coerce_scalar(&mut b, loaded, elem_s, dst_s)?;
+                        vals.insert(*res_id, DxilVal::Scalar(final_id, dst_s));
+                        continue;
+                    }
                     if llvm_ty_to_scalar(*ty) != SpirvScalarTy::F32 {
                         return Err(ShaderBridgeError::UnsupportedDxil(
                             "only scalar f32 loads from global arrays are supported in DXIL",
@@ -3538,6 +3769,125 @@ fn emit_dxil_spirv(
                     let final_id = coerce_scalar(&mut b, loaded, SpirvScalarTy::F32, dst_s)?;
                     vals.insert(*res_id, DxilVal::Scalar(final_id, dst_s));
                 }
+                LlvmInst::Store { ptr, val } => {
+                    let resolved_gep = gep_targets.get(ptr).copied().or_else(|| {
+                        match func
+                            .consts
+                            .get(ptr)
+                            .or_else(|| module.global_consts.get(ptr))
+                        {
+                            Some(LlvmConst::CeGep {
+                                ptr: base_ptr,
+                                indices,
+                                ..
+                            }) if indices.len() == 2 => Some((*base_ptr, indices[1])),
+                            _ => None,
+                        }
+                    });
+                    let gv_id = resolved_gep
+                        .map(|(gv, _)| gv)
+                        .or_else(|| module.global_var_metas.contains_key(ptr).then_some(*ptr))
+                        .ok_or(ShaderBridgeError::UnsupportedDxil(
+                            "unsupported store pointer in DXIL",
+                        ))?;
+                    let meta = module.global_var_metas.get(&gv_id).copied().ok_or(
+                        ShaderBridgeError::UnsupportedDxil("store to non-global pointer in DXIL"),
+                    )?;
+                    if meta.addrspace != 3 {
+                        return Err(ShaderBridgeError::UnsupportedDxil(
+                            "only addrspace(3) TGSM stores are supported in DXIL",
+                        ));
+                    }
+                    let (spv_var, ptr_wg_elem, elem_s) =
+                        if let Some(&cached) = workgroup_vars.get(&gv_id) {
+                            cached
+                        } else {
+                            let (elem_ty_id, arr_len) = match module.types.get(meta.ty_id) {
+                                Some(LlvmType::Array(et, len)) => (*et, Some(*len)),
+                                _ => (meta.ty_id, None),
+                            };
+                            let elem_s = llvm_ty_to_scalar(elem_ty_id);
+                            let spv_elem_ty = match elem_s {
+                                SpirvScalarTy::F32 => ty_f32,
+                                SpirvScalarTy::I32 => ty_i32,
+                                SpirvScalarTy::U32 => ty_u32,
+                                SpirvScalarTy::Bool => ty_bool,
+                                SpirvScalarTy::Void => ty_u32,
+                            };
+                            let ptr_wg_elem = b.alloc();
+                            SpvBuilder::emit(
+                                &mut b.types_consts,
+                                OP_TYPE_POINTER,
+                                &[ptr_wg_elem, SC_WORKGROUP, spv_elem_ty],
+                            );
+                            let spv_var = b.alloc();
+                            if let Some(len) = arr_len {
+                                let len_c = get_u32_const(&mut b, &mut u32_consts, len as u32);
+                                let arr_ty = b.alloc();
+                                SpvBuilder::emit(
+                                    &mut b.types_consts,
+                                    OP_TYPE_ARRAY,
+                                    &[arr_ty, spv_elem_ty, len_c],
+                                );
+                                let ptr_wg_arr = b.alloc();
+                                SpvBuilder::emit(
+                                    &mut b.types_consts,
+                                    OP_TYPE_POINTER,
+                                    &[ptr_wg_arr, SC_WORKGROUP, arr_ty],
+                                );
+                                SpvBuilder::emit(
+                                    &mut b.types_consts,
+                                    OP_VARIABLE,
+                                    &[ptr_wg_arr, spv_var, SC_WORKGROUP],
+                                );
+                            } else {
+                                SpvBuilder::emit(
+                                    &mut b.types_consts,
+                                    OP_VARIABLE,
+                                    &[ptr_wg_elem, spv_var, SC_WORKGROUP],
+                                );
+                            }
+                            iface_vars.push(spv_var);
+                            workgroup_vars.insert(gv_id, (spv_var, ptr_wg_elem, elem_s));
+                            (spv_var, ptr_wg_elem, elem_s)
+                        };
+                    let DxilVal::Scalar(v_id, v_s) = resolve_val(
+                        *val,
+                        &mut vals,
+                        &mut b,
+                        &mut u32_consts,
+                        &mut i32_consts,
+                        &mut f32_consts,
+                    )?
+                    else {
+                        return Err(ShaderBridgeError::Malformed("non-scalar TGSM store value"));
+                    };
+                    let v_coerced = coerce_scalar(&mut b, v_id, v_s, elem_s)?;
+                    let access_ptr = if let Some((_, idx_vid)) = resolved_gep {
+                        let DxilVal::Scalar(idx_id, idx_s) = resolve_val(
+                            idx_vid,
+                            &mut vals,
+                            &mut b,
+                            &mut u32_consts,
+                            &mut i32_consts,
+                            &mut f32_consts,
+                        )?
+                        else {
+                            return Err(ShaderBridgeError::Malformed("non-scalar GEP index"));
+                        };
+                        let idx_u32 = coerce_scalar(&mut b, idx_id, idx_s, SpirvScalarTy::U32)?;
+                        let ep = b.alloc();
+                        SpvBuilder::emit(
+                            &mut b.body,
+                            OP_ACCESS_CHAIN,
+                            &[ptr_wg_elem, ep, spv_var, idx_u32],
+                        );
+                        ep
+                    } else {
+                        spv_var
+                    };
+                    SpvBuilder::emit(&mut b.body, OP_STORE, &[access_ptr, v_coerced]);
+                }
                 LlvmInst::Call {
                     res_id,
                     ty,
@@ -3628,17 +3978,18 @@ fn emit_dxil_spirv(
                             let class =
                                 args.get(1).and_then(|&a| get_const_u32(a)).unwrap_or(0) as u8;
                             let range_id = args.get(2).and_then(|&a| get_const_u32(a)).unwrap_or(0);
-                            let (reg, stride) = module
+                            let (reg, stride, kind) = module
                                 .resources
                                 .iter()
                                 .find(|r| r.class == class && r.range_id == range_id)
-                                .map_or((range_id, 0), |r| (r.register, r.stride));
+                                .map_or((range_id, 0, 0), |r| (r.register, r.stride, r.kind));
                             vals.insert(
                                 *res_id,
                                 DxilVal::Handle {
                                     class,
                                     register: reg,
                                     stride,
+                                    kind,
                                 },
                             );
                         }
@@ -3677,7 +4028,7 @@ fn emit_dxil_spirv(
                                     "createHandleFromBinding index out of range",
                                 ));
                             }
-                            let stride = module
+                            let (stride, kind) = module
                                 .resources
                                 .iter()
                                 .find(|r| {
@@ -3686,13 +4037,14 @@ fn emit_dxil_spirv(
                                         && register >= r.register
                                         && register < r.register.saturating_add(r.count)
                                 })
-                                .map_or(0, |r| r.stride);
+                                .map_or((0, 0), |r| (r.stride, r.kind));
                             vals.insert(
                                 *res_id,
                                 DxilVal::Handle {
                                     class,
                                     register,
                                     stride,
+                                    kind,
                                 },
                             );
                         }
@@ -3724,6 +4076,7 @@ fn emit_dxil_spirv(
                                     is_sampler,
                                     class: if is_sampler { 3 } else { 0 },
                                     stride: 0,
+                                    kind: 0,
                                 },
                             );
                         }
@@ -3750,16 +4103,23 @@ fn emit_dxil_spirv(
                                         DxilVal::HeapHandle {
                                             ref mut class,
                                             ref mut stride,
+                                            ref mut kind,
                                             ..
                                         } => {
                                             if (word0 & 0x1000) != 0 {
                                                 *class = 1;
                                             }
+                                            *kind = res_kind;
                                             if res_kind == 12 && word1 > 0 {
                                                 *stride = word1;
                                             }
                                         }
-                                        DxilVal::Handle { ref mut stride, .. } => {
+                                        DxilVal::Handle {
+                                            ref mut stride,
+                                            ref mut kind,
+                                            ..
+                                        } => {
+                                            *kind = res_kind;
                                             if res_kind == 12 && word1 > 0 {
                                                 *stride = word1;
                                             }
@@ -4451,6 +4811,492 @@ fn emit_dxil_spirv(
                                 &[ty_u32, c, v3, comp.min(2)],
                             );
                             vals.insert(*res_id, DxilVal::Scalar(c, SpirvScalarTy::U32));
+                        }
+                        DXOP_BARRIER => {
+                            let mode = args.get(1).and_then(|&a| get_const_u32(a)).unwrap_or(9);
+                            let exec_scope = get_u32_const(&mut b, &mut u32_consts, 2); // Scope::Workgroup
+                            let mem_scope = if (mode & 0x2) != 0 {
+                                get_u32_const(&mut b, &mut u32_consts, 1) // Scope::Device
+                            } else {
+                                get_u32_const(&mut b, &mut u32_consts, 2) // Scope::Workgroup
+                            };
+                            let mut sem = 0x8u32; // AcquireRelease
+                            if (mode & 0x8) != 0 {
+                                sem |= 0x100; // WorkgroupMemory
+                            }
+                            if (mode & 0x6) != 0 {
+                                sem |= 0x40; // UniformMemory
+                            }
+                            if sem == 0x8 {
+                                sem |= 0x100;
+                            }
+                            let sem_id = get_u32_const(&mut b, &mut u32_consts, sem);
+                            SpvBuilder::emit(
+                                &mut b.body,
+                                OP_CONTROL_BARRIER,
+                                &[exec_scope, mem_scope, sem_id],
+                            );
+                        }
+                        DXOP_WAVE_GET_LANE_INDEX => {
+                            ensure_cap(&mut b, CAP_GROUP_NON_UNIFORM);
+                            let var = if let Some(v) = subgroup_lane_var {
+                                v
+                            } else {
+                                let v = b.alloc();
+                                SpvBuilder::emit(
+                                    &mut b.types_consts,
+                                    OP_VARIABLE,
+                                    &[ptr_in_u32, v, SC_INPUT],
+                                );
+                                SpvBuilder::emit(
+                                    &mut b.decorations,
+                                    OP_DECORATE,
+                                    &[v, DEC_BUILTIN, BUILTIN_SUBGROUP_LOCAL_INVOCATION_ID],
+                                );
+                                iface_vars.push(v);
+                                subgroup_lane_var = Some(v);
+                                v
+                            };
+                            let res = b.alloc();
+                            SpvBuilder::emit(&mut b.body, OP_LOAD, &[ty_u32, res, var]);
+                            vals.insert(*res_id, DxilVal::Scalar(res, SpirvScalarTy::U32));
+                        }
+                        DXOP_WAVE_GET_LANE_COUNT => {
+                            ensure_cap(&mut b, CAP_GROUP_NON_UNIFORM);
+                            let var = if let Some(v) = subgroup_size_var {
+                                v
+                            } else {
+                                let v = b.alloc();
+                                SpvBuilder::emit(
+                                    &mut b.types_consts,
+                                    OP_VARIABLE,
+                                    &[ptr_in_u32, v, SC_INPUT],
+                                );
+                                SpvBuilder::emit(
+                                    &mut b.decorations,
+                                    OP_DECORATE,
+                                    &[v, DEC_BUILTIN, BUILTIN_SUBGROUP_SIZE],
+                                );
+                                iface_vars.push(v);
+                                subgroup_size_var = Some(v);
+                                v
+                            };
+                            let res = b.alloc();
+                            SpvBuilder::emit(&mut b.body, OP_LOAD, &[ty_u32, res, var]);
+                            vals.insert(*res_id, DxilVal::Scalar(res, SpirvScalarTy::U32));
+                        }
+                        DXOP_WAVE_ACTIVE_ANY_TRUE | DXOP_WAVE_ACTIVE_ALL_TRUE => {
+                            ensure_cap(&mut b, CAP_GROUP_NON_UNIFORM_VOTE);
+                            let cond_vid = *args.get(1).ok_or(ShaderBridgeError::Malformed(
+                                "waveActiveVote missing cond",
+                            ))?;
+                            let DxilVal::Scalar(c_id, c_s) = resolve_val(
+                                cond_vid,
+                                &mut vals,
+                                &mut b,
+                                &mut u32_consts,
+                                &mut i32_consts,
+                                &mut f32_consts,
+                            )?
+                            else {
+                                return Err(ShaderBridgeError::Malformed(
+                                    "waveActiveVote non-scalar cond",
+                                ));
+                            };
+                            let c_bool = coerce_scalar(&mut b, c_id, c_s, SpirvScalarTy::Bool)?;
+                            let sg_scope = get_u32_const(&mut b, &mut u32_consts, 3);
+                            let spv_op = if dxop == DXOP_WAVE_ACTIVE_ANY_TRUE {
+                                OP_GROUP_NON_UNIFORM_ANY
+                            } else {
+                                OP_GROUP_NON_UNIFORM_ALL
+                            };
+                            let res = b.alloc();
+                            SpvBuilder::emit(
+                                &mut b.body,
+                                spv_op,
+                                &[ty_bool, res, sg_scope, c_bool],
+                            );
+                            vals.insert(*res_id, DxilVal::Scalar(res, SpirvScalarTy::Bool));
+                        }
+                        DXOP_WAVE_READ_LANE_AT => {
+                            ensure_cap(&mut b, CAP_GROUP_NON_UNIFORM_SHUFFLE);
+                            let val_vid = *args.get(1).ok_or(ShaderBridgeError::Malformed(
+                                "waveReadLaneAt missing value",
+                            ))?;
+                            let lane_vid = *args.get(2).ok_or(ShaderBridgeError::Malformed(
+                                "waveReadLaneAt missing lane",
+                            ))?;
+                            let DxilVal::Scalar(v_id, v_s) = resolve_val(
+                                val_vid,
+                                &mut vals,
+                                &mut b,
+                                &mut u32_consts,
+                                &mut i32_consts,
+                                &mut f32_consts,
+                            )?
+                            else {
+                                return Err(ShaderBridgeError::Malformed(
+                                    "waveReadLaneAt non-scalar value",
+                                ));
+                            };
+                            let DxilVal::Scalar(l_id, l_s) = resolve_val(
+                                lane_vid,
+                                &mut vals,
+                                &mut b,
+                                &mut u32_consts,
+                                &mut i32_consts,
+                                &mut f32_consts,
+                            )?
+                            else {
+                                return Err(ShaderBridgeError::Malformed(
+                                    "waveReadLaneAt non-scalar lane",
+                                ));
+                            };
+                            let l_u32 = coerce_scalar(&mut b, l_id, l_s, SpirvScalarTy::U32)?;
+                            let dst_s = llvm_ty_to_scalar(*ty);
+                            let v_coerced = coerce_scalar(&mut b, v_id, v_s, dst_s)?;
+                            let spv_ty = match dst_s {
+                                SpirvScalarTy::F32 => ty_f32,
+                                SpirvScalarTy::I32 => ty_i32,
+                                SpirvScalarTy::U32 => ty_u32,
+                                SpirvScalarTy::Bool => ty_bool,
+                                SpirvScalarTy::Void => ty_u32,
+                            };
+                            let sg_scope = get_u32_const(&mut b, &mut u32_consts, 3);
+                            let res = b.alloc();
+                            SpvBuilder::emit(
+                                &mut b.body,
+                                OP_GROUP_NON_UNIFORM_SHUFFLE,
+                                &[spv_ty, res, sg_scope, v_coerced, l_u32],
+                            );
+                            vals.insert(*res_id, DxilVal::Scalar(res, dst_s));
+                        }
+                        DXOP_WAVE_READ_LANE_FIRST => {
+                            ensure_cap(&mut b, CAP_GROUP_NON_UNIFORM_BALLOT);
+                            let val_vid = *args.get(1).ok_or(ShaderBridgeError::Malformed(
+                                "waveReadLaneFirst missing value",
+                            ))?;
+                            let DxilVal::Scalar(v_id, v_s) = resolve_val(
+                                val_vid,
+                                &mut vals,
+                                &mut b,
+                                &mut u32_consts,
+                                &mut i32_consts,
+                                &mut f32_consts,
+                            )?
+                            else {
+                                return Err(ShaderBridgeError::Malformed(
+                                    "waveReadLaneFirst non-scalar value",
+                                ));
+                            };
+                            let dst_s = llvm_ty_to_scalar(*ty);
+                            let v_coerced = coerce_scalar(&mut b, v_id, v_s, dst_s)?;
+                            let spv_ty = match dst_s {
+                                SpirvScalarTy::F32 => ty_f32,
+                                SpirvScalarTy::I32 => ty_i32,
+                                SpirvScalarTy::U32 => ty_u32,
+                                SpirvScalarTy::Bool => ty_bool,
+                                SpirvScalarTy::Void => ty_u32,
+                            };
+                            let sg_scope = get_u32_const(&mut b, &mut u32_consts, 3);
+                            let res = b.alloc();
+                            SpvBuilder::emit(
+                                &mut b.body,
+                                OP_GROUP_NON_UNIFORM_BROADCAST_FIRST,
+                                &[spv_ty, res, sg_scope, v_coerced],
+                            );
+                            vals.insert(*res_id, DxilVal::Scalar(res, dst_s));
+                        }
+                        DXOP_WAVE_ACTIVE_OP => {
+                            ensure_cap(&mut b, CAP_GROUP_NON_UNIFORM_ARITHMETIC);
+                            let val_vid = *args.get(1).ok_or(ShaderBridgeError::Malformed(
+                                "waveActiveOp missing value",
+                            ))?;
+                            let op_kind = args.get(2).and_then(|&a| get_const_u32(a)).unwrap_or(0);
+                            let sop_kind = args.get(3).and_then(|&a| get_const_u32(a)).unwrap_or(0);
+                            let DxilVal::Scalar(v_id, v_s) = resolve_val(
+                                val_vid,
+                                &mut vals,
+                                &mut b,
+                                &mut u32_consts,
+                                &mut i32_consts,
+                                &mut f32_consts,
+                            )?
+                            else {
+                                return Err(ShaderBridgeError::Malformed(
+                                    "waveActiveOp non-scalar value",
+                                ));
+                            };
+                            let ret_s = llvm_ty_to_scalar(*ty);
+                            let is_float = ret_s == SpirvScalarTy::F32;
+                            let is_unsigned = !is_float && sop_kind == 1;
+                            let (spv_op, target_s, spv_ty) = match (op_kind, is_float, is_unsigned)
+                            {
+                                (0, true, _) => {
+                                    (OP_GROUP_NON_UNIFORM_F_ADD, SpirvScalarTy::F32, ty_f32)
+                                }
+                                (0, false, _) => {
+                                    (OP_GROUP_NON_UNIFORM_I_ADD, SpirvScalarTy::U32, ty_u32)
+                                }
+                                (1, true, _) => {
+                                    (OP_GROUP_NON_UNIFORM_F_MUL, SpirvScalarTy::F32, ty_f32)
+                                }
+                                (1, false, _) => {
+                                    (OP_GROUP_NON_UNIFORM_I_MUL, SpirvScalarTy::U32, ty_u32)
+                                }
+                                (2, true, _) => {
+                                    (OP_GROUP_NON_UNIFORM_F_MIN, SpirvScalarTy::F32, ty_f32)
+                                }
+                                (2, false, true) => {
+                                    (OP_GROUP_NON_UNIFORM_U_MIN, SpirvScalarTy::U32, ty_u32)
+                                }
+                                (2, false, false) => {
+                                    (OP_GROUP_NON_UNIFORM_S_MIN, SpirvScalarTy::I32, ty_i32)
+                                }
+                                (3, true, _) => {
+                                    (OP_GROUP_NON_UNIFORM_F_MAX, SpirvScalarTy::F32, ty_f32)
+                                }
+                                (3, false, true) => {
+                                    (OP_GROUP_NON_UNIFORM_U_MAX, SpirvScalarTy::U32, ty_u32)
+                                }
+                                (3, false, false) => {
+                                    (OP_GROUP_NON_UNIFORM_S_MAX, SpirvScalarTy::I32, ty_i32)
+                                }
+                                _ => {
+                                    return Err(ShaderBridgeError::UnsupportedDxil(
+                                        "unsupported dx.op.waveActiveOp kind",
+                                    ));
+                                }
+                            };
+                            let v_coerced = coerce_scalar(&mut b, v_id, v_s, target_s)?;
+                            let sg_scope = get_u32_const(&mut b, &mut u32_consts, 3);
+                            let res = b.alloc();
+                            SpvBuilder::emit(
+                                &mut b.body,
+                                spv_op,
+                                &[spv_ty, res, sg_scope, 0, v_coerced],
+                            );
+                            let final_id = coerce_scalar(&mut b, res, target_s, ret_s)?;
+                            vals.insert(*res_id, DxilVal::Scalar(final_id, ret_s));
+                        }
+                        DXOP_WAVE_ACTIVE_BIT => {
+                            ensure_cap(&mut b, CAP_GROUP_NON_UNIFORM_ARITHMETIC);
+                            let val_vid = *args.get(1).ok_or(ShaderBridgeError::Malformed(
+                                "waveActiveBit missing value",
+                            ))?;
+                            let op_kind = args.get(2).and_then(|&a| get_const_u32(a)).unwrap_or(0);
+                            let DxilVal::Scalar(v_id, v_s) = resolve_val(
+                                val_vid,
+                                &mut vals,
+                                &mut b,
+                                &mut u32_consts,
+                                &mut i32_consts,
+                                &mut f32_consts,
+                            )?
+                            else {
+                                return Err(ShaderBridgeError::Malformed(
+                                    "waveActiveBit non-scalar value",
+                                ));
+                            };
+                            let spv_op = match op_kind {
+                                0 => OP_GROUP_NON_UNIFORM_BITWISE_AND,
+                                1 => OP_GROUP_NON_UNIFORM_BITWISE_OR,
+                                2 => OP_GROUP_NON_UNIFORM_BITWISE_XOR,
+                                _ => {
+                                    return Err(ShaderBridgeError::UnsupportedDxil(
+                                        "unsupported dx.op.waveActiveBit kind",
+                                    ));
+                                }
+                            };
+                            let v_u32 = coerce_scalar(&mut b, v_id, v_s, SpirvScalarTy::U32)?;
+                            let sg_scope = get_u32_const(&mut b, &mut u32_consts, 3);
+                            let res = b.alloc();
+                            SpvBuilder::emit(
+                                &mut b.body,
+                                spv_op,
+                                &[ty_u32, res, sg_scope, 0, v_u32],
+                            );
+                            let ret_s = llvm_ty_to_scalar(*ty);
+                            let final_id = coerce_scalar(&mut b, res, SpirvScalarTy::U32, ret_s)?;
+                            vals.insert(*res_id, DxilVal::Scalar(final_id, ret_s));
+                        }
+                        DXOP_ATOMIC_BIN_OP | DXOP_ATOMIC_COMPARE_EXCHANGE => {
+                            let h_vid = *args
+                                .get(1)
+                                .ok_or(ShaderBridgeError::Malformed("atomicOp missing handle"))?;
+                            let h = vals
+                                .get(&h_vid)
+                                .cloned()
+                                .ok_or(ShaderBridgeError::Malformed("atomicOp bad handle"))?;
+                            let base_va = load_handle_base_va(&mut b, &h, true, &mut u32_consts)?;
+                            let (handle_kind, handle_stride) = match h {
+                                DxilVal::Handle { kind, stride, .. }
+                                | DxilVal::HeapHandle { kind, stride, .. } => (kind, stride),
+                                _ => (0, 0),
+                            };
+                            let coord0_idx = if dxop == DXOP_ATOMIC_BIN_OP { 3 } else { 2 };
+                            let coord0_vid = *args
+                                .get(coord0_idx)
+                                .ok_or(ShaderBridgeError::Malformed("atomicOp missing coord0"))?;
+                            let DxilVal::Scalar(c0_id, c0_s) = resolve_val(
+                                coord0_vid,
+                                &mut vals,
+                                &mut b,
+                                &mut u32_consts,
+                                &mut i32_consts,
+                                &mut f32_consts,
+                            )?
+                            else {
+                                return Err(ShaderBridgeError::Malformed(
+                                    "atomicOp non-scalar coord0",
+                                ));
+                            };
+                            let c0_u = coerce_scalar(&mut b, c0_id, c0_s, SpirvScalarTy::U32)?;
+                            let byte_off = if handle_kind == 11 {
+                                // RawBuffer (RWByteAddressBuffer): coord0 is already byte offset
+                                c0_u
+                            } else if handle_stride > 0 {
+                                // StructuredBuffer: coord0 * stride + coord1
+                                let sc = get_u32_const(&mut b, &mut u32_consts, handle_stride);
+                                let scaled = b.alloc();
+                                SpvBuilder::emit(
+                                    &mut b.body,
+                                    OP_I_MUL,
+                                    &[ty_u32, scaled, c0_u, sc],
+                                );
+                                let coord1_vid = args.get(coord0_idx + 1).copied();
+                                let c1_undef = coord1_vid.is_none_or(|cv| {
+                                    matches!(
+                                        func.consts
+                                            .get(&cv)
+                                            .or_else(|| module.global_consts.get(&cv)),
+                                        Some(LlvmConst::Undef(_))
+                                    )
+                                });
+                                if c1_undef {
+                                    scaled
+                                } else {
+                                    let DxilVal::Scalar(c1_id, c1_s) = resolve_val(
+                                        coord1_vid.unwrap(),
+                                        &mut vals,
+                                        &mut b,
+                                        &mut u32_consts,
+                                        &mut i32_consts,
+                                        &mut f32_consts,
+                                    )?
+                                    else {
+                                        return Err(ShaderBridgeError::Malformed(
+                                            "atomicOp non-scalar coord1",
+                                        ));
+                                    };
+                                    let c1_u =
+                                        coerce_scalar(&mut b, c1_id, c1_s, SpirvScalarTy::U32)?;
+                                    let total = b.alloc();
+                                    SpvBuilder::emit(
+                                        &mut b.body,
+                                        OP_I_ADD,
+                                        &[ty_u32, total, scaled, c1_u],
+                                    );
+                                    total
+                                }
+                            } else {
+                                // TypedBuffer (RWBuffer<uint>): element index * 4
+                                let c4 = get_u32_const(&mut b, &mut u32_consts, 4);
+                                let off = b.alloc();
+                                SpvBuilder::emit(&mut b.body, OP_I_MUL, &[ty_u32, off, c0_u, c4]);
+                                off
+                            };
+                            let addr = add_u64_offset(&mut b, base_va, byte_off);
+                            let ptr = b.alloc();
+                            SpvBuilder::emit(&mut b.body, OP_BITCAST, &[ptr_psb_u32, ptr, addr]);
+                            let dev_scope = get_u32_const(&mut b, &mut u32_consts, 1); // Scope::Device
+                            let sem_none = get_u32_const(&mut b, &mut u32_consts, 0); // Relaxed/None
+                            let res = b.alloc();
+                            if dxop == DXOP_ATOMIC_BIN_OP {
+                                let bin_op =
+                                    args.get(2).and_then(|&a| get_const_u32(a)).unwrap_or(0);
+                                let new_vid = *args.get(6).ok_or(ShaderBridgeError::Malformed(
+                                    "atomicBinOp missing newValue",
+                                ))?;
+                                let DxilVal::Scalar(nv_id, nv_s) = resolve_val(
+                                    new_vid,
+                                    &mut vals,
+                                    &mut b,
+                                    &mut u32_consts,
+                                    &mut i32_consts,
+                                    &mut f32_consts,
+                                )?
+                                else {
+                                    return Err(ShaderBridgeError::Malformed(
+                                        "atomicBinOp non-scalar newValue",
+                                    ));
+                                };
+                                let nv_u = coerce_scalar(&mut b, nv_id, nv_s, SpirvScalarTy::U32)?;
+                                let spv_op = match bin_op {
+                                    0 => OP_ATOMIC_I_ADD,
+                                    1 => OP_ATOMIC_AND,
+                                    2 => OP_ATOMIC_OR,
+                                    3 => OP_ATOMIC_XOR,
+                                    4 => OP_ATOMIC_S_MIN,
+                                    5 => OP_ATOMIC_S_MAX,
+                                    6 => OP_ATOMIC_U_MIN,
+                                    7 => OP_ATOMIC_U_MAX,
+                                    8 => OP_ATOMIC_EXCHANGE,
+                                    _ => {
+                                        return Err(ShaderBridgeError::UnsupportedDxil(
+                                            "unsupported dx.op.atomicBinOp operation",
+                                        ));
+                                    }
+                                };
+                                SpvBuilder::emit(
+                                    &mut b.body,
+                                    spv_op,
+                                    &[ty_u32, res, ptr, dev_scope, sem_none, nv_u],
+                                );
+                            } else {
+                                let cmp_vid = *args.get(5).ok_or(ShaderBridgeError::Malformed(
+                                    "atomicCompareExchange missing compareValue",
+                                ))?;
+                                let new_vid = *args.get(6).ok_or(ShaderBridgeError::Malformed(
+                                    "atomicCompareExchange missing newValue",
+                                ))?;
+                                let DxilVal::Scalar(cv_id, cv_s) = resolve_val(
+                                    cmp_vid,
+                                    &mut vals,
+                                    &mut b,
+                                    &mut u32_consts,
+                                    &mut i32_consts,
+                                    &mut f32_consts,
+                                )?
+                                else {
+                                    return Err(ShaderBridgeError::Malformed(
+                                        "atomicCompareExchange non-scalar compareValue",
+                                    ));
+                                };
+                                let DxilVal::Scalar(nv_id, nv_s) = resolve_val(
+                                    new_vid,
+                                    &mut vals,
+                                    &mut b,
+                                    &mut u32_consts,
+                                    &mut i32_consts,
+                                    &mut f32_consts,
+                                )?
+                                else {
+                                    return Err(ShaderBridgeError::Malformed(
+                                        "atomicCompareExchange non-scalar newValue",
+                                    ));
+                                };
+                                let cv_u = coerce_scalar(&mut b, cv_id, cv_s, SpirvScalarTy::U32)?;
+                                let nv_u = coerce_scalar(&mut b, nv_id, nv_s, SpirvScalarTy::U32)?;
+                                SpvBuilder::emit(
+                                    &mut b.body,
+                                    OP_ATOMIC_COMPARE_EXCHANGE,
+                                    &[ty_u32, res, ptr, dev_scope, sem_none, sem_none, nv_u, cv_u],
+                                );
+                            }
+                            let ret_s = llvm_ty_to_scalar(*ty);
+                            let final_id = coerce_scalar(&mut b, res, SpirvScalarTy::U32, ret_s)?;
+                            vals.insert(*res_id, DxilVal::Scalar(final_id, ret_s));
                         }
                         DXOP_FABS | DXOP_SATURATE | DXOP_COS | DXOP_SIN | DXOP_EXP | DXOP_FRC
                         | DXOP_LOG | DXOP_SQRT | DXOP_RSQRT | DXOP_FLOOR | DXOP_CEIL => {

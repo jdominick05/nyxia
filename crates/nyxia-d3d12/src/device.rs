@@ -34,24 +34,60 @@ use crate::resource::{ID3D12Resource, ResourceHandle, UploadTracker, new_resourc
 use crate::root_sig::{ID3D12RootSignature, NyrsRootSignature, new_root_signature};
 use crate::shader::ShaderCache;
 use crate::types::{
-    D3D12_APPEND_ALIGNED_ELEMENT, D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_QUEUE_DESC,
-    D3D12_COMPUTE_PIPELINE_STATE_DESC, D3D12_CONSTANT_BUFFER_VIEW_DESC,
+    D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_12_2, D3D_ROOT_SIGNATURE_VERSION_1_1,
+    D3D_SHADER_MODEL_6_6, D3D12_APPEND_ALIGNED_ELEMENT, D3D12_COMMAND_LIST_TYPE,
+    D3D12_COMMAND_QUEUE_DESC, D3D12_COMPUTE_PIPELINE_STATE_DESC, D3D12_CONSTANT_BUFFER_VIEW_DESC,
     D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_DEPTH_STENCIL_VIEW_DESC, D3D12_DESCRIPTOR_HEAP_DESC,
     D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, D3D12_DESCRIPTOR_HEAP_TYPE,
     D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, D3D12_DESCRIPTOR_HEAP_TYPE_DSV,
-    D3D12_DESCRIPTOR_HEAP_TYPE_RTV, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, D3D12_FENCE_FLAGS,
-    D3D12_GRAPHICS_PIPELINE_STATE_DESC, D3D12_HEAP_DESC, D3D12_HEAP_FLAGS, D3D12_HEAP_PROPERTIES,
-    D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_RENDER_TARGET_VIEW_DESC,
-    D3D12_RESOURCE_ALLOCATION_INFO, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER,
-    D3D12_RESOURCE_DIMENSION_TEXTURE1D, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-    D3D12_RESOURCE_DIMENSION_TEXTURE3D, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
-    D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-    D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE, D3D12_RESOURCE_STATES, D3D12_SAMPLER_DESC,
-    D3D12_SHADER_RESOURCE_VIEW_DESC, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT,
-    D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT, D3D12_UNORDERED_ACCESS_VIEW_DESC, DXGI_FORMAT_UNKNOWN,
-    d3d12_depth_to_gantry, d3d12_raster_to_gantry, d3d12_rt_blend_to_gantry,
-    d3d12_sampler_to_gantry, d3d12_state_to_gantry, d3d12_topology_type_to_gantry,
-    dxgi_format_block_info, dxgi_to_format, dxgi_to_vertex_format, vertex_format_byte_size,
+    D3D12_DESCRIPTOR_HEAP_TYPE_RTV, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, D3D12_FEATURE,
+    D3D12_FEATURE_ARCHITECTURE, D3D12_FEATURE_ARCHITECTURE1, D3D12_FEATURE_D3D12_OPTIONS,
+    D3D12_FEATURE_D3D12_OPTIONS1, D3D12_FEATURE_D3D12_OPTIONS5, D3D12_FEATURE_D3D12_OPTIONS7,
+    D3D12_FEATURE_D3D12_OPTIONS12, D3D12_FEATURE_DATA_ARCHITECTURE,
+    D3D12_FEATURE_DATA_ARCHITECTURE1, D3D12_FEATURE_DATA_D3D12_OPTIONS,
+    D3D12_FEATURE_DATA_D3D12_OPTIONS1, D3D12_FEATURE_DATA_D3D12_OPTIONS5,
+    D3D12_FEATURE_DATA_D3D12_OPTIONS7, D3D12_FEATURE_DATA_D3D12_OPTIONS12,
+    D3D12_FEATURE_DATA_FEATURE_LEVELS, D3D12_FEATURE_DATA_FORMAT_SUPPORT,
+    D3D12_FEATURE_DATA_GPU_VIRTUAL_ADDRESS_SUPPORT, D3D12_FEATURE_DATA_MULTISAMPLE_QUALITY_LEVELS,
+    D3D12_FEATURE_DATA_ROOT_SIGNATURE, D3D12_FEATURE_DATA_SHADER_MODEL,
+    D3D12_FEATURE_FEATURE_LEVELS, D3D12_FEATURE_FORMAT_SUPPORT,
+    D3D12_FEATURE_GPU_VIRTUAL_ADDRESS_SUPPORT, D3D12_FEATURE_MULTISAMPLE_QUALITY_LEVELS,
+    D3D12_FEATURE_ROOT_SIGNATURE, D3D12_FEATURE_SHADER_MODEL, D3D12_FENCE_FLAGS,
+    D3D12_FORMAT_SUPPORT1_BLENDABLE, D3D12_FORMAT_SUPPORT1_BUFFER,
+    D3D12_FORMAT_SUPPORT1_CAST_WITHIN_BIT_LAYOUT, D3D12_FORMAT_SUPPORT1_DEPTH_STENCIL,
+    D3D12_FORMAT_SUPPORT1_DISPLAY, D3D12_FORMAT_SUPPORT1_IA_INDEX_BUFFER,
+    D3D12_FORMAT_SUPPORT1_IA_VERTEX_BUFFER, D3D12_FORMAT_SUPPORT1_MIP,
+    D3D12_FORMAT_SUPPORT1_MULTISAMPLE_LOAD, D3D12_FORMAT_SUPPORT1_MULTISAMPLE_RENDERTARGET,
+    D3D12_FORMAT_SUPPORT1_MULTISAMPLE_RESOLVE, D3D12_FORMAT_SUPPORT1_RENDER_TARGET,
+    D3D12_FORMAT_SUPPORT1_SHADER_LOAD, D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE,
+    D3D12_FORMAT_SUPPORT1_TEXTURE1D, D3D12_FORMAT_SUPPORT1_TEXTURE2D,
+    D3D12_FORMAT_SUPPORT1_TEXTURE3D, D3D12_FORMAT_SUPPORT1_TEXTURECUBE,
+    D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW, D3D12_FORMAT_SUPPORT2_UAV_ATOMIC_ADD,
+    D3D12_FORMAT_SUPPORT2_UAV_ATOMIC_BITWISE_OPS,
+    D3D12_FORMAT_SUPPORT2_UAV_ATOMIC_COMPARE_STORE_OR_COMPARE_EXCHANGE,
+    D3D12_FORMAT_SUPPORT2_UAV_ATOMIC_EXCHANGE, D3D12_FORMAT_SUPPORT2_UAV_ATOMIC_SIGNED_MIN_OR_MAX,
+    D3D12_FORMAT_SUPPORT2_UAV_ATOMIC_UNSIGNED_MIN_OR_MAX, D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD,
+    D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE, D3D12_GRAPHICS_PIPELINE_STATE_DESC, D3D12_HEAP_DESC,
+    D3D12_HEAP_FLAGS, D3D12_HEAP_PROPERTIES, D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    D3D12_RENDER_TARGET_VIEW_DESC, D3D12_RESOURCE_ALLOCATION_INFO, D3D12_RESOURCE_DESC,
+    D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_DIMENSION_TEXTURE1D,
+    D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+    D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE,
+    D3D12_RESOURCE_STATES, D3D12_SAMPLER_DESC, D3D12_SHADER_RESOURCE_VIEW_DESC,
+    D3D12_TEXTURE_DATA_PITCH_ALIGNMENT, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT,
+    D3D12_UNORDERED_ACCESS_VIEW_DESC, DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM,
+    DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, DXGI_FORMAT_BC1_UNORM, DXGI_FORMAT_BC1_UNORM_SRGB,
+    DXGI_FORMAT_BC2_UNORM, DXGI_FORMAT_BC2_UNORM_SRGB, DXGI_FORMAT_BC3_UNORM,
+    DXGI_FORMAT_BC3_UNORM_SRGB, DXGI_FORMAT_BC4_SNORM, DXGI_FORMAT_BC4_UNORM,
+    DXGI_FORMAT_BC5_SNORM, DXGI_FORMAT_BC5_UNORM, DXGI_FORMAT_BC6H_SF16, DXGI_FORMAT_BC6H_UF16,
+    DXGI_FORMAT_BC7_UNORM, DXGI_FORMAT_BC7_UNORM_SRGB, DXGI_FORMAT_D24_UNORM_S8_UINT,
+    DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+    DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_UINT,
+    DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_UNKNOWN, d3d12_depth_to_gantry,
+    d3d12_raster_to_gantry, d3d12_rt_blend_to_gantry, d3d12_sampler_to_gantry,
+    d3d12_state_to_gantry, d3d12_topology_type_to_gantry, dxgi_format_block_info, dxgi_to_format,
+    dxgi_to_vertex_format, vertex_format_byte_size,
 };
 
 /// `ID3D12Device` Win64 COM vtable.
@@ -110,6 +146,9 @@ pub struct ID3D12DeviceVtbl {
         *const GUID,
         *mut *mut c_void,
     ) -> HRESULT,
+    /// `ID3D12Device::CheckFeatureSupport`.
+    pub check_feature_support:
+        unsafe extern "win64" fn(*mut c_void, D3D12_FEATURE, *mut c_void, u32) -> HRESULT,
     /// `ID3D12Device::CreateDescriptorHeap`.
     pub create_descriptor_heap: unsafe extern "win64" fn(
         *mut c_void,
@@ -264,6 +303,7 @@ static DEVICE_VTBL: ID3D12DeviceVtbl = ID3D12DeviceVtbl {
     create_graphics_pipeline_state: dev_create_graphics_pipeline_state,
     create_compute_pipeline_state: dev_create_compute_pipeline_state,
     create_command_list: dev_create_command_list,
+    check_feature_support: dev_check_feature_support,
     create_descriptor_heap: dev_create_descriptor_heap,
     get_descriptor_handle_increment_size: dev_get_descriptor_handle_increment_size,
     create_root_signature: dev_create_root_signature,
@@ -415,6 +455,332 @@ unsafe extern "win64" fn dev_create_command_list(
         return E_FAIL;
     };
     return_com_interface(cl, riid, pp_command_list)
+}
+
+fn format_support_for_dxgi(format: DXGI_FORMAT) -> (u32, u32) {
+    let color_rt_s1 = D3D12_FORMAT_SUPPORT1_TEXTURE1D
+        | D3D12_FORMAT_SUPPORT1_TEXTURE2D
+        | D3D12_FORMAT_SUPPORT1_TEXTURE3D
+        | D3D12_FORMAT_SUPPORT1_TEXTURECUBE
+        | D3D12_FORMAT_SUPPORT1_SHADER_LOAD
+        | D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE
+        | D3D12_FORMAT_SUPPORT1_MIP
+        | D3D12_FORMAT_SUPPORT1_RENDER_TARGET
+        | D3D12_FORMAT_SUPPORT1_BLENDABLE
+        | D3D12_FORMAT_SUPPORT1_MULTISAMPLE_RESOLVE
+        | D3D12_FORMAT_SUPPORT1_CAST_WITHIN_BIT_LAYOUT
+        | D3D12_FORMAT_SUPPORT1_MULTISAMPLE_RENDERTARGET
+        | D3D12_FORMAT_SUPPORT1_MULTISAMPLE_LOAD;
+    let uav_rw_s2 = D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD | D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE;
+    let bc_s1 = D3D12_FORMAT_SUPPORT1_TEXTURE2D
+        | D3D12_FORMAT_SUPPORT1_TEXTURECUBE
+        | D3D12_FORMAT_SUPPORT1_SHADER_LOAD
+        | D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE
+        | D3D12_FORMAT_SUPPORT1_MIP
+        | D3D12_FORMAT_SUPPORT1_CAST_WITHIN_BIT_LAYOUT;
+
+    match format {
+        DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM => (
+            color_rt_s1
+                | D3D12_FORMAT_SUPPORT1_BUFFER
+                | D3D12_FORMAT_SUPPORT1_DISPLAY
+                | D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW,
+            uav_rw_s2,
+        ),
+        DXGI_FORMAT_R8G8B8A8_UNORM_SRGB | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => {
+            (color_rt_s1 | D3D12_FORMAT_SUPPORT1_DISPLAY, 0)
+        }
+        DXGI_FORMAT_R16G16B16A16_FLOAT | DXGI_FORMAT_R32G32B32A32_FLOAT => (
+            color_rt_s1
+                | D3D12_FORMAT_SUPPORT1_BUFFER
+                | D3D12_FORMAT_SUPPORT1_IA_VERTEX_BUFFER
+                | D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW,
+            uav_rw_s2,
+        ),
+        DXGI_FORMAT_R32_FLOAT => (
+            color_rt_s1
+                | D3D12_FORMAT_SUPPORT1_BUFFER
+                | D3D12_FORMAT_SUPPORT1_IA_VERTEX_BUFFER
+                | D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW,
+            uav_rw_s2 | D3D12_FORMAT_SUPPORT2_UAV_ATOMIC_EXCHANGE,
+        ),
+        DXGI_FORMAT_R32_UINT => (
+            D3D12_FORMAT_SUPPORT1_BUFFER
+                | D3D12_FORMAT_SUPPORT1_IA_VERTEX_BUFFER
+                | D3D12_FORMAT_SUPPORT1_IA_INDEX_BUFFER
+                | D3D12_FORMAT_SUPPORT1_TEXTURE1D
+                | D3D12_FORMAT_SUPPORT1_TEXTURE2D
+                | D3D12_FORMAT_SUPPORT1_TEXTURE3D
+                | D3D12_FORMAT_SUPPORT1_TEXTURECUBE
+                | D3D12_FORMAT_SUPPORT1_SHADER_LOAD
+                | D3D12_FORMAT_SUPPORT1_MIP
+                | D3D12_FORMAT_SUPPORT1_RENDER_TARGET
+                | D3D12_FORMAT_SUPPORT1_CAST_WITHIN_BIT_LAYOUT
+                | D3D12_FORMAT_SUPPORT1_MULTISAMPLE_RENDERTARGET
+                | D3D12_FORMAT_SUPPORT1_MULTISAMPLE_LOAD
+                | D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW,
+            uav_rw_s2
+                | D3D12_FORMAT_SUPPORT2_UAV_ATOMIC_ADD
+                | D3D12_FORMAT_SUPPORT2_UAV_ATOMIC_BITWISE_OPS
+                | D3D12_FORMAT_SUPPORT2_UAV_ATOMIC_COMPARE_STORE_OR_COMPARE_EXCHANGE
+                | D3D12_FORMAT_SUPPORT2_UAV_ATOMIC_EXCHANGE
+                | D3D12_FORMAT_SUPPORT2_UAV_ATOMIC_SIGNED_MIN_OR_MAX
+                | D3D12_FORMAT_SUPPORT2_UAV_ATOMIC_UNSIGNED_MIN_OR_MAX,
+        ),
+        DXGI_FORMAT_D32_FLOAT | DXGI_FORMAT_D24_UNORM_S8_UINT => (
+            D3D12_FORMAT_SUPPORT1_TEXTURE2D
+                | D3D12_FORMAT_SUPPORT1_TEXTURECUBE
+                | D3D12_FORMAT_SUPPORT1_SHADER_LOAD
+                | D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE
+                | D3D12_FORMAT_SUPPORT1_MIP
+                | D3D12_FORMAT_SUPPORT1_DEPTH_STENCIL
+                | D3D12_FORMAT_SUPPORT1_MULTISAMPLE_RENDERTARGET
+                | D3D12_FORMAT_SUPPORT1_MULTISAMPLE_LOAD,
+            0,
+        ),
+        DXGI_FORMAT_BC1_UNORM
+        | DXGI_FORMAT_BC1_UNORM_SRGB
+        | DXGI_FORMAT_BC2_UNORM
+        | DXGI_FORMAT_BC2_UNORM_SRGB
+        | DXGI_FORMAT_BC3_UNORM
+        | DXGI_FORMAT_BC3_UNORM_SRGB
+        | DXGI_FORMAT_BC4_UNORM
+        | DXGI_FORMAT_BC4_SNORM
+        | DXGI_FORMAT_BC5_UNORM
+        | DXGI_FORMAT_BC5_SNORM
+        | DXGI_FORMAT_BC6H_UF16
+        | DXGI_FORMAT_BC6H_SF16
+        | DXGI_FORMAT_BC7_UNORM
+        | DXGI_FORMAT_BC7_UNORM_SRGB => (bc_s1, 0),
+        _ => (0, 0),
+    }
+}
+
+unsafe extern "win64" fn dev_check_feature_support(
+    this: *mut c_void,
+    feature: D3D12_FEATURE,
+    p_feature_support_data: *mut c_void,
+    feature_support_data_size: u32,
+) -> HRESULT {
+    const DXGI_ERROR_UNSUPPORTED: HRESULT = 0x887A_0004_u32 as i32;
+
+    if p_feature_support_data.is_null() {
+        return E_INVALIDARG;
+    }
+    // SAFETY: Valid `ID3D12Device`.
+    let Some(_dev) = (unsafe { ID3D12Device::from_raw(this) }) else {
+        return E_INVALIDARG;
+    };
+
+    let size = feature_support_data_size as usize;
+    match feature {
+        D3D12_FEATURE_D3D12_OPTIONS => {
+            if size != std::mem::size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS>() {
+                return E_INVALIDARG;
+            }
+            // SAFETY: Size and non-null checked above.
+            let out =
+                unsafe { &mut *p_feature_support_data.cast::<D3D12_FEATURE_DATA_D3D12_OPTIONS>() };
+            *out = D3D12_FEATURE_DATA_D3D12_OPTIONS {
+                double_precision_float_shader_ops: 0,
+                output_merger_logic_op: 0,
+                min_precision_support: 0,
+                tiled_resources_tier: 0,
+                resource_binding_tier: 3,
+                ps_specified_stencil_ref_supported: 1,
+                typed_uav_load_additional_formats: 1,
+                rovs_supported: 0,
+                conservative_rasterization_tier: 0,
+                max_gpu_virtual_address_bits_per_resource: 40,
+                standard_swizzle_64kb_supported: 0,
+                cross_node_sharing_tier: 0,
+                cross_adapter_row_major_texture_supported: 0,
+                vp_and_rt_array_index_from_any_shader_feeding_rasterizer_supported_without_gs_emulation: 1,
+                resource_heap_tier: 2,
+            };
+            S_OK
+        }
+        D3D12_FEATURE_ARCHITECTURE => {
+            if size != std::mem::size_of::<D3D12_FEATURE_DATA_ARCHITECTURE>() {
+                return E_INVALIDARG;
+            }
+            // SAFETY: Size and non-null checked above.
+            let out =
+                unsafe { &mut *p_feature_support_data.cast::<D3D12_FEATURE_DATA_ARCHITECTURE>() };
+            out.tile_based_renderer = 0;
+            out.uma = 0;
+            out.cache_coherent_uma = 0;
+            S_OK
+        }
+        D3D12_FEATURE_ARCHITECTURE1 => {
+            if size != std::mem::size_of::<D3D12_FEATURE_DATA_ARCHITECTURE1>() {
+                return E_INVALIDARG;
+            }
+            // SAFETY: Size and non-null checked above.
+            let out =
+                unsafe { &mut *p_feature_support_data.cast::<D3D12_FEATURE_DATA_ARCHITECTURE1>() };
+            out.tile_based_renderer = 0;
+            out.uma = 0;
+            out.cache_coherent_uma = 0;
+            out.isolated_mmu = 0;
+            S_OK
+        }
+        D3D12_FEATURE_FEATURE_LEVELS => {
+            if size != std::mem::size_of::<D3D12_FEATURE_DATA_FEATURE_LEVELS>() {
+                return E_INVALIDARG;
+            }
+            // SAFETY: Size and non-null checked above.
+            let out =
+                unsafe { &mut *p_feature_support_data.cast::<D3D12_FEATURE_DATA_FEATURE_LEVELS>() };
+            if out.num_feature_levels == 0 || out.p_feature_levels_requested.is_null() {
+                return E_INVALIDARG;
+            }
+            // SAFETY: Caller guarantees `num_feature_levels` elements are readable.
+            let requested = unsafe {
+                std::slice::from_raw_parts(
+                    out.p_feature_levels_requested,
+                    out.num_feature_levels as usize,
+                )
+            };
+            let best = requested
+                .iter()
+                .copied()
+                .filter(|&lvl| (D3D_FEATURE_LEVEL_11_0..=D3D_FEATURE_LEVEL_12_2).contains(&lvl))
+                .max();
+            match best {
+                Some(lvl) => {
+                    out.max_supported_feature_level = lvl;
+                    S_OK
+                }
+                None => {
+                    out.max_supported_feature_level = 0;
+                    DXGI_ERROR_UNSUPPORTED
+                }
+            }
+        }
+        D3D12_FEATURE_FORMAT_SUPPORT => {
+            if size != std::mem::size_of::<D3D12_FEATURE_DATA_FORMAT_SUPPORT>() {
+                return E_INVALIDARG;
+            }
+            // SAFETY: Size and non-null checked above.
+            let out =
+                unsafe { &mut *p_feature_support_data.cast::<D3D12_FEATURE_DATA_FORMAT_SUPPORT>() };
+            let (s1, s2) = format_support_for_dxgi(out.format);
+            out.support1 = s1;
+            out.support2 = s2;
+            S_OK
+        }
+        D3D12_FEATURE_MULTISAMPLE_QUALITY_LEVELS => {
+            if size != std::mem::size_of::<D3D12_FEATURE_DATA_MULTISAMPLE_QUALITY_LEVELS>() {
+                return E_INVALIDARG;
+            }
+            // SAFETY: Size and non-null checked above.
+            let out = unsafe {
+                &mut *p_feature_support_data.cast::<D3D12_FEATURE_DATA_MULTISAMPLE_QUALITY_LEVELS>()
+            };
+            let (s1, _) = format_support_for_dxgi(out.format);
+            let supports_msaa = (s1 & D3D12_FORMAT_SUPPORT1_MULTISAMPLE_RENDERTARGET) != 0;
+            out.num_quality_levels = match out.sample_count {
+                1 if s1 != 0 => 1,
+                2 | 4 | 8 if supports_msaa => 1,
+                _ => 0,
+            };
+            S_OK
+        }
+        D3D12_FEATURE_GPU_VIRTUAL_ADDRESS_SUPPORT => {
+            if size != std::mem::size_of::<D3D12_FEATURE_DATA_GPU_VIRTUAL_ADDRESS_SUPPORT>() {
+                return E_INVALIDARG;
+            }
+            // SAFETY: Size and non-null checked above.
+            let out = unsafe {
+                &mut *p_feature_support_data
+                    .cast::<D3D12_FEATURE_DATA_GPU_VIRTUAL_ADDRESS_SUPPORT>()
+            };
+            out.max_gpu_virtual_address_bits_per_resource = 40;
+            out.max_gpu_virtual_address_bits_per_process = 48;
+            S_OK
+        }
+        D3D12_FEATURE_SHADER_MODEL => {
+            if size != std::mem::size_of::<D3D12_FEATURE_DATA_SHADER_MODEL>() {
+                return E_INVALIDARG;
+            }
+            // SAFETY: Size and non-null checked above.
+            let out =
+                unsafe { &mut *p_feature_support_data.cast::<D3D12_FEATURE_DATA_SHADER_MODEL>() };
+            out.highest_shader_model = out.highest_shader_model.min(D3D_SHADER_MODEL_6_6);
+            S_OK
+        }
+        D3D12_FEATURE_D3D12_OPTIONS1 => {
+            if size != std::mem::size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS1>() {
+                return E_INVALIDARG;
+            }
+            // SAFETY: Size and non-null checked above.
+            let out =
+                unsafe { &mut *p_feature_support_data.cast::<D3D12_FEATURE_DATA_D3D12_OPTIONS1>() };
+            *out = D3D12_FEATURE_DATA_D3D12_OPTIONS1 {
+                wave_ops: 0,
+                wave_lane_count_min: 0,
+                wave_lane_count_max: 0,
+                total_lane_count: 0,
+                expanded_compute_resource_states: 1,
+                int64_shader_ops: 0,
+            };
+            S_OK
+        }
+        D3D12_FEATURE_ROOT_SIGNATURE => {
+            if size != std::mem::size_of::<D3D12_FEATURE_DATA_ROOT_SIGNATURE>() {
+                return E_INVALIDARG;
+            }
+            // SAFETY: Size and non-null checked above.
+            let out =
+                unsafe { &mut *p_feature_support_data.cast::<D3D12_FEATURE_DATA_ROOT_SIGNATURE>() };
+            out.highest_version = out.highest_version.min(D3D_ROOT_SIGNATURE_VERSION_1_1);
+            S_OK
+        }
+        D3D12_FEATURE_D3D12_OPTIONS5 => {
+            if size != std::mem::size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS5>() {
+                return E_INVALIDARG;
+            }
+            // SAFETY: Size and non-null checked above.
+            let out =
+                unsafe { &mut *p_feature_support_data.cast::<D3D12_FEATURE_DATA_D3D12_OPTIONS5>() };
+            *out = D3D12_FEATURE_DATA_D3D12_OPTIONS5 {
+                srv_only_tiled_resource_tier3: 0,
+                render_passes_tier: 0,
+                raytracing_tier: 0,
+            };
+            S_OK
+        }
+        D3D12_FEATURE_D3D12_OPTIONS7 => {
+            if size != std::mem::size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS7>() {
+                return E_INVALIDARG;
+            }
+            // SAFETY: Size and non-null checked above.
+            let out =
+                unsafe { &mut *p_feature_support_data.cast::<D3D12_FEATURE_DATA_D3D12_OPTIONS7>() };
+            *out = D3D12_FEATURE_DATA_D3D12_OPTIONS7 {
+                mesh_shader_tier: 0,
+                sampler_feedback_tier: 0,
+            };
+            S_OK
+        }
+        D3D12_FEATURE_D3D12_OPTIONS12 => {
+            if size != std::mem::size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS12>() {
+                return E_INVALIDARG;
+            }
+            // SAFETY: Size and non-null checked above.
+            let out = unsafe {
+                &mut *p_feature_support_data.cast::<D3D12_FEATURE_DATA_D3D12_OPTIONS12>()
+            };
+            *out = D3D12_FEATURE_DATA_D3D12_OPTIONS12 {
+                ms_primitives_pipeline_statistic_includes_culled_primitives: 0,
+                enhanced_barriers_supported: 0,
+                relaxed_format_casting_supported: 0,
+            };
+            S_OK
+        }
+        _ => E_INVALIDARG,
+    }
 }
 
 unsafe extern "win64" fn dev_create_descriptor_heap(

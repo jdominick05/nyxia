@@ -1877,3 +1877,296 @@ pub struct D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
     /// Versioned description union.
     pub u: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_UNION,
 }
+
+// ============================================================================
+// CheckFeatureSupport types & constants
+// ============================================================================
+
+/// `D3D12_FEATURE` enum value.
+pub type D3D12_FEATURE = u32;
+/// Query `D3D12_FEATURE_DATA_D3D12_OPTIONS`.
+pub const D3D12_FEATURE_D3D12_OPTIONS: D3D12_FEATURE = 0;
+/// Query `D3D12_FEATURE_DATA_ARCHITECTURE`.
+pub const D3D12_FEATURE_ARCHITECTURE: D3D12_FEATURE = 1;
+/// Query `D3D12_FEATURE_DATA_FEATURE_LEVELS`.
+pub const D3D12_FEATURE_FEATURE_LEVELS: D3D12_FEATURE = 2;
+/// Query `D3D12_FEATURE_DATA_FORMAT_SUPPORT`.
+pub const D3D12_FEATURE_FORMAT_SUPPORT: D3D12_FEATURE = 3;
+/// Query `D3D12_FEATURE_DATA_MULTISAMPLE_QUALITY_LEVELS`.
+pub const D3D12_FEATURE_MULTISAMPLE_QUALITY_LEVELS: D3D12_FEATURE = 4;
+/// Query `D3D12_FEATURE_DATA_GPU_VIRTUAL_ADDRESS_SUPPORT`.
+pub const D3D12_FEATURE_GPU_VIRTUAL_ADDRESS_SUPPORT: D3D12_FEATURE = 6;
+/// Query `D3D12_FEATURE_DATA_SHADER_MODEL`.
+pub const D3D12_FEATURE_SHADER_MODEL: D3D12_FEATURE = 7;
+/// Query `D3D12_FEATURE_DATA_D3D12_OPTIONS1`.
+pub const D3D12_FEATURE_D3D12_OPTIONS1: D3D12_FEATURE = 8;
+/// Query `D3D12_FEATURE_DATA_ROOT_SIGNATURE`.
+pub const D3D12_FEATURE_ROOT_SIGNATURE: D3D12_FEATURE = 12;
+/// Query `D3D12_FEATURE_DATA_ARCHITECTURE1`.
+pub const D3D12_FEATURE_ARCHITECTURE1: D3D12_FEATURE = 16;
+/// Query `D3D12_FEATURE_DATA_D3D12_OPTIONS5`.
+pub const D3D12_FEATURE_D3D12_OPTIONS5: D3D12_FEATURE = 27;
+/// Query `D3D12_FEATURE_DATA_D3D12_OPTIONS7`.
+pub const D3D12_FEATURE_D3D12_OPTIONS7: D3D12_FEATURE = 32;
+/// Query `D3D12_FEATURE_DATA_D3D12_OPTIONS12`.
+pub const D3D12_FEATURE_D3D12_OPTIONS12: D3D12_FEATURE = 41;
+
+/// `D3D_FEATURE_LEVEL_11_0`.
+pub const D3D_FEATURE_LEVEL_11_0: u32 = 0xb000;
+/// `D3D_FEATURE_LEVEL_11_1`.
+pub const D3D_FEATURE_LEVEL_11_1: u32 = 0xb100;
+/// `D3D_FEATURE_LEVEL_12_0`.
+pub const D3D_FEATURE_LEVEL_12_0: u32 = 0xc000;
+/// `D3D_FEATURE_LEVEL_12_1`.
+pub const D3D_FEATURE_LEVEL_12_1: u32 = 0xc100;
+/// `D3D_FEATURE_LEVEL_12_2`.
+pub const D3D_FEATURE_LEVEL_12_2: u32 = 0xc200;
+
+/// `D3D_SHADER_MODEL_6_0`.
+pub const D3D_SHADER_MODEL_6_0: u32 = 0x60;
+/// `D3D_SHADER_MODEL_6_6`.
+pub const D3D_SHADER_MODEL_6_6: u32 = 0x66;
+
+/// `D3D12_FORMAT_SUPPORT1` bitmask.
+pub type D3D12_FORMAT_SUPPORT1 = u32;
+/// Format can be used as a buffer.
+pub const D3D12_FORMAT_SUPPORT1_BUFFER: D3D12_FORMAT_SUPPORT1 = 0x0000_0001;
+/// Format can be used as a vertex buffer.
+pub const D3D12_FORMAT_SUPPORT1_IA_VERTEX_BUFFER: D3D12_FORMAT_SUPPORT1 = 0x0000_0002;
+/// Format can be used as an index buffer.
+pub const D3D12_FORMAT_SUPPORT1_IA_INDEX_BUFFER: D3D12_FORMAT_SUPPORT1 = 0x0000_0004;
+/// Format can be used as a 1D texture.
+pub const D3D12_FORMAT_SUPPORT1_TEXTURE1D: D3D12_FORMAT_SUPPORT1 = 0x0000_0010;
+/// Format can be used as a 2D texture.
+pub const D3D12_FORMAT_SUPPORT1_TEXTURE2D: D3D12_FORMAT_SUPPORT1 = 0x0000_0020;
+/// Format can be used as a 3D texture.
+pub const D3D12_FORMAT_SUPPORT1_TEXTURE3D: D3D12_FORMAT_SUPPORT1 = 0x0000_0040;
+/// Format can be used as a cube texture.
+pub const D3D12_FORMAT_SUPPORT1_TEXTURECUBE: D3D12_FORMAT_SUPPORT1 = 0x0000_0080;
+/// Format supports `Load` in shaders.
+pub const D3D12_FORMAT_SUPPORT1_SHADER_LOAD: D3D12_FORMAT_SUPPORT1 = 0x0000_0100;
+/// Format supports `Sample` in shaders.
+pub const D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE: D3D12_FORMAT_SUPPORT1 = 0x0000_0200;
+/// Format supports mipmaps.
+pub const D3D12_FORMAT_SUPPORT1_MIP: D3D12_FORMAT_SUPPORT1 = 0x0000_1000;
+/// Format can be used as a render target.
+pub const D3D12_FORMAT_SUPPORT1_RENDER_TARGET: D3D12_FORMAT_SUPPORT1 = 0x0000_4000;
+/// Format supports blendable render target operations.
+pub const D3D12_FORMAT_SUPPORT1_BLENDABLE: D3D12_FORMAT_SUPPORT1 = 0x0000_8000;
+/// Format can be used as a depth-stencil target.
+pub const D3D12_FORMAT_SUPPORT1_DEPTH_STENCIL: D3D12_FORMAT_SUPPORT1 = 0x0001_0000;
+/// Format supports multisample resolve.
+pub const D3D12_FORMAT_SUPPORT1_MULTISAMPLE_RESOLVE: D3D12_FORMAT_SUPPORT1 = 0x0004_0000;
+/// Format supports display scanout.
+pub const D3D12_FORMAT_SUPPORT1_DISPLAY: D3D12_FORMAT_SUPPORT1 = 0x0008_0000;
+/// Format can be cast within its bit layout.
+pub const D3D12_FORMAT_SUPPORT1_CAST_WITHIN_BIT_LAYOUT: D3D12_FORMAT_SUPPORT1 = 0x0010_0000;
+/// Format supports multisample render targets.
+pub const D3D12_FORMAT_SUPPORT1_MULTISAMPLE_RENDERTARGET: D3D12_FORMAT_SUPPORT1 = 0x0020_0000;
+/// Format supports multisample shader load.
+pub const D3D12_FORMAT_SUPPORT1_MULTISAMPLE_LOAD: D3D12_FORMAT_SUPPORT1 = 0x0040_0000;
+/// Format supports typed UAVs.
+pub const D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW: D3D12_FORMAT_SUPPORT1 = 0x0100_0000;
+
+/// `D3D12_FORMAT_SUPPORT2` bitmask.
+pub type D3D12_FORMAT_SUPPORT2 = u32;
+/// Format supports atomic add on UAVs.
+pub const D3D12_FORMAT_SUPPORT2_UAV_ATOMIC_ADD: D3D12_FORMAT_SUPPORT2 = 0x0000_0001;
+/// Format supports bitwise atomics on UAVs.
+pub const D3D12_FORMAT_SUPPORT2_UAV_ATOMIC_BITWISE_OPS: D3D12_FORMAT_SUPPORT2 = 0x0000_0002;
+/// Format supports compare-exchange atomics on UAVs.
+pub const D3D12_FORMAT_SUPPORT2_UAV_ATOMIC_COMPARE_STORE_OR_COMPARE_EXCHANGE:
+    D3D12_FORMAT_SUPPORT2 = 0x0000_0004;
+/// Format supports atomic exchange on UAVs.
+pub const D3D12_FORMAT_SUPPORT2_UAV_ATOMIC_EXCHANGE: D3D12_FORMAT_SUPPORT2 = 0x0000_0008;
+/// Format supports signed min/max atomics on UAVs.
+pub const D3D12_FORMAT_SUPPORT2_UAV_ATOMIC_SIGNED_MIN_OR_MAX: D3D12_FORMAT_SUPPORT2 = 0x0000_0010;
+/// Format supports unsigned min/max atomics on UAVs.
+pub const D3D12_FORMAT_SUPPORT2_UAV_ATOMIC_UNSIGNED_MIN_OR_MAX: D3D12_FORMAT_SUPPORT2 = 0x0000_0020;
+/// Format supports typed UAV loads.
+pub const D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD: D3D12_FORMAT_SUPPORT2 = 0x0000_0040;
+/// Format supports typed UAV stores.
+pub const D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE: D3D12_FORMAT_SUPPORT2 = 0x0000_0080;
+
+/// `D3D12_FEATURE_DATA_D3D12_OPTIONS`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct D3D12_FEATURE_DATA_D3D12_OPTIONS {
+    /// Double-precision float shader ops supported.
+    pub double_precision_float_shader_ops: i32,
+    /// Output-merger logic op supported.
+    pub output_merger_logic_op: i32,
+    /// Min-precision support flags.
+    pub min_precision_support: u32,
+    /// Tiled resources tier (`0..=3`).
+    pub tiled_resources_tier: u32,
+    /// Resource binding tier (`1..=3`).
+    pub resource_binding_tier: u32,
+    /// PS-specified stencil ref supported.
+    pub ps_specified_stencil_ref_supported: i32,
+    /// Typed UAV load for additional formats supported.
+    pub typed_uav_load_additional_formats: i32,
+    /// Rasterizer-ordered views supported.
+    pub rovs_supported: i32,
+    /// Conservative rasterization tier (`0..=3`).
+    pub conservative_rasterization_tier: u32,
+    /// Max GPU virtual address bits per resource.
+    pub max_gpu_virtual_address_bits_per_resource: u32,
+    /// 64KB standard swizzle supported.
+    pub standard_swizzle_64kb_supported: i32,
+    /// Cross-node sharing tier.
+    pub cross_node_sharing_tier: u32,
+    /// Cross-adapter row-major texture supported.
+    pub cross_adapter_row_major_texture_supported: i32,
+    /// VP and RT array index from any shader feeding rasterizer supported.
+    pub vp_and_rt_array_index_from_any_shader_feeding_rasterizer_supported_without_gs_emulation:
+        i32,
+    /// Resource heap tier (`1..=2`).
+    pub resource_heap_tier: u32,
+}
+
+/// `D3D12_FEATURE_DATA_ARCHITECTURE`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct D3D12_FEATURE_DATA_ARCHITECTURE {
+    /// Node index (input).
+    pub node_index: u32,
+    /// Tile-based renderer.
+    pub tile_based_renderer: i32,
+    /// Unified memory architecture.
+    pub uma: i32,
+    /// Cache-coherent UMA.
+    pub cache_coherent_uma: i32,
+}
+
+/// `D3D12_FEATURE_DATA_ARCHITECTURE1`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct D3D12_FEATURE_DATA_ARCHITECTURE1 {
+    /// Node index (input).
+    pub node_index: u32,
+    /// Tile-based renderer.
+    pub tile_based_renderer: i32,
+    /// Unified memory architecture.
+    pub uma: i32,
+    /// Cache-coherent UMA.
+    pub cache_coherent_uma: i32,
+    /// Isolated MMU.
+    pub isolated_mmu: i32,
+}
+
+/// `D3D12_FEATURE_DATA_FEATURE_LEVELS`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct D3D12_FEATURE_DATA_FEATURE_LEVELS {
+    /// Number of requested feature levels (input).
+    pub num_feature_levels: u32,
+    /// Pointer to requested feature levels array (input).
+    pub p_feature_levels_requested: *const u32,
+    /// Highest supported feature level (output).
+    pub max_supported_feature_level: u32,
+}
+
+/// `D3D12_FEATURE_DATA_FORMAT_SUPPORT`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct D3D12_FEATURE_DATA_FORMAT_SUPPORT {
+    /// `DXGI_FORMAT` (input).
+    pub format: DXGI_FORMAT,
+    /// `D3D12_FORMAT_SUPPORT1` flags (output).
+    pub support1: D3D12_FORMAT_SUPPORT1,
+    /// `D3D12_FORMAT_SUPPORT2` flags (output).
+    pub support2: D3D12_FORMAT_SUPPORT2,
+}
+
+/// `D3D12_FEATURE_DATA_MULTISAMPLE_QUALITY_LEVELS`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct D3D12_FEATURE_DATA_MULTISAMPLE_QUALITY_LEVELS {
+    /// `DXGI_FORMAT` (input).
+    pub format: DXGI_FORMAT,
+    /// Sample count (input).
+    pub sample_count: u32,
+    /// Multisample quality level flags (input).
+    pub flags: u32,
+    /// Number of quality levels (output).
+    pub num_quality_levels: u32,
+}
+
+/// `D3D12_FEATURE_DATA_GPU_VIRTUAL_ADDRESS_SUPPORT`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct D3D12_FEATURE_DATA_GPU_VIRTUAL_ADDRESS_SUPPORT {
+    /// Max GPU virtual address bits per resource.
+    pub max_gpu_virtual_address_bits_per_resource: u32,
+    /// Max GPU virtual address bits per process.
+    pub max_gpu_virtual_address_bits_per_process: u32,
+}
+
+/// `D3D12_FEATURE_DATA_SHADER_MODEL`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct D3D12_FEATURE_DATA_SHADER_MODEL {
+    /// Highest shader model (input/output).
+    pub highest_shader_model: u32,
+}
+
+/// `D3D12_FEATURE_DATA_D3D12_OPTIONS1`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct D3D12_FEATURE_DATA_D3D12_OPTIONS1 {
+    /// Wave/subgroup operations supported.
+    pub wave_ops: i32,
+    /// Minimum wave lane count.
+    pub wave_lane_count_min: u32,
+    /// Maximum wave lane count.
+    pub wave_lane_count_max: u32,
+    /// Total lane count.
+    pub total_lane_count: u32,
+    /// Expanded compute resource states supported.
+    pub expanded_compute_resource_states: i32,
+    /// 64-bit integer shader ops supported.
+    pub int64_shader_ops: i32,
+}
+
+/// `D3D12_FEATURE_DATA_ROOT_SIGNATURE`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct D3D12_FEATURE_DATA_ROOT_SIGNATURE {
+    /// Highest root signature version (input/output).
+    pub highest_version: D3D_ROOT_SIGNATURE_VERSION,
+}
+
+/// `D3D12_FEATURE_DATA_D3D12_OPTIONS5`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct D3D12_FEATURE_DATA_D3D12_OPTIONS5 {
+    /// SRV-only tiled resource tier 3.
+    pub srv_only_tiled_resource_tier3: i32,
+    /// Render passes tier.
+    pub render_passes_tier: u32,
+    /// Raytracing tier.
+    pub raytracing_tier: u32,
+}
+
+/// `D3D12_FEATURE_DATA_D3D12_OPTIONS7`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct D3D12_FEATURE_DATA_D3D12_OPTIONS7 {
+    /// Mesh shader tier.
+    pub mesh_shader_tier: u32,
+    /// Sampler feedback tier.
+    pub sampler_feedback_tier: u32,
+}
+
+/// `D3D12_FEATURE_DATA_D3D12_OPTIONS12`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct D3D12_FEATURE_DATA_D3D12_OPTIONS12 {
+    /// Mesh shader primitives pipeline statistic includes culled primitives.
+    pub ms_primitives_pipeline_statistic_includes_culled_primitives: i32,
+    /// Enhanced barriers supported.
+    pub enhanced_barriers_supported: i32,
+    /// Relaxed format casting supported.
+    pub relaxed_format_casting_supported: i32,
+}
