@@ -859,6 +859,9 @@ mod veh {
     static VEH_HOST_TLS_SLOT0: AtomicUsize = AtomicUsize::new(0);
     static VEH_GUEST_TLS_BLOCK: AtomicUsize = AtomicUsize::new(0);
     static VEH_GUEST_TLS_INDEX: AtomicU32 = AtomicU32::new(0);
+    static HOST_FAULT_LOG_COUNT: AtomicU32 = AtomicU32::new(0);
+
+    const MAX_HOST_FAULT_LOGS: u32 = 4;
 
     const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
     const STD_ERROR_HANDLE: u32 = 0xFFFF_FFF4; // (DWORD)-12
@@ -878,7 +881,7 @@ mod veh {
     const PAGE_GUARD: u32 = 0x100;
     const READABLE_PROTECT_MASK: u32 =
         PAGE_READONLY | PAGE_READWRITE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE;
-    const STACK_SCAN_QWORDS: usize = 16;
+    const STACK_SCAN_QWORDS: usize = 32;
 
     #[repr(C)]
     struct ExceptionRecord {
@@ -977,6 +980,29 @@ mod veh {
         pub(super) fn SetThreadStackGuarantee(stack_size_in_bytes: *mut u32) -> i32;
     }
 
+    pub(super) fn is_fatal_host_fault(code: u32) -> bool {
+        matches!(
+            code,
+            EXCEPTION_ACCESS_VIOLATION
+                | EXCEPTION_ILLEGAL_INSTRUCTION
+                | EXCEPTION_INT_DIVIDE_BY_ZERO
+                | EXCEPTION_PRIV_INSTRUCTION
+                | EXCEPTION_STACK_OVERFLOW
+        )
+    }
+
+    pub(super) fn reset_host_fault_log_count() {
+        HOST_FAULT_LOG_COUNT.store(0, Ordering::Release);
+    }
+
+    pub(super) fn try_claim_host_fault_log_slot() -> bool {
+        HOST_FAULT_LOG_COUNT
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+                (count < MAX_HOST_FAULT_LOGS).then_some(count + 1)
+            })
+            .is_ok()
+    }
+
     fn fault_name(code: u32) -> Option<&'static str> {
         match code {
             EXCEPTION_ACCESS_VIOLATION => Some("ACCESS_VIOLATION"),
@@ -1048,7 +1074,7 @@ mod veh {
 
     #[inline(never)]
     unsafe fn emit_stack_scan(rsp: usize) {
-        let mut scan_buf = [0u8; 1536];
+        let mut scan_buf = [0u8; 3072];
         let len = {
             let mut cursor = Cursor::new(&mut scan_buf[..]);
             for i in 0..STACK_SCAN_QWORDS {
@@ -1097,21 +1123,31 @@ mod veh {
             return EXCEPTION_CONTINUE_SEARCH;
         };
         let rip = ctx.rip as usize;
-        let Some(base) = lookup_module_base_for_pc(rip) else {
+        let module_base = lookup_module_base_for_pc(rip);
+        if module_base.is_none() && (!is_fatal_host_fault(code) || !try_claim_host_fault_log_slot())
+        {
             return EXCEPTION_CONTINUE_SEARCH;
-        };
-        let rva = rip.saturating_sub(base);
+        }
         let num_params =
             (record.number_parameters as usize).min(record.exception_information.len());
 
         let mut header_buf = [0u8; 768];
         let header_len = {
             let mut cursor = Cursor::new(&mut header_buf[..]);
-            let _ = write!(
-                cursor,
-                "[nyxia-veh] guest fault {name} (0x{code:08X}) rip=0x{:016X} base=0x{base:016X} rva=0x{rva:X}",
-                ctx.rip
-            );
+            if let Some(base) = module_base {
+                let rva = rip.saturating_sub(base);
+                let _ = write!(
+                    cursor,
+                    "[nyxia-veh] guest fault {name} (0x{code:08X}) rip=0x{:016X} base=0x{base:016X} rva=0x{rva:X}",
+                    ctx.rip
+                );
+            } else {
+                let _ = write!(
+                    cursor,
+                    "[nyxia-veh] host/external fault {name} (0x{code:08X}) rip=0x{:016X}",
+                    ctx.rip
+                );
+            }
             if code == EXCEPTION_ACCESS_VIOLATION && num_params >= 2 {
                 let op = match record.exception_information[0] {
                     0 => "read",
@@ -1167,6 +1203,7 @@ mod veh {
 
     impl DiagnosticVehGuard {
         pub(super) fn install() -> Self {
+            reset_host_fault_log_count();
             // SAFETY: `diagnostic_veh_handler` has `extern "system"` ABI and never unwinds.
             let handle = unsafe { AddVectoredExceptionHandler(1, diagnostic_veh_handler) };
             Self { handle }
@@ -1992,6 +2029,7 @@ mod tests {
     #[cfg(all(windows, target_arch = "x86_64"))]
     #[test]
     fn boot_probe_entry_preserves_static_tls_callback_slot_on_same_thread() {
+        let _trace_lock = TRACE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let tmp = std::env::temp_dir().join(format!(
             "nyxia-boot-probe-static-tls-test-{}",
             std::process::id()
@@ -2015,5 +2053,51 @@ mod tests {
         assert!(report.contains("Status: EXITED"), "{report}");
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    fn veh_is_fatal_host_fault_filters_expected_codes() {
+        assert!(veh::is_fatal_host_fault(0xC000_0005)); // EXCEPTION_ACCESS_VIOLATION
+        assert!(veh::is_fatal_host_fault(0xC000_001D)); // EXCEPTION_ILLEGAL_INSTRUCTION
+        assert!(veh::is_fatal_host_fault(0xC000_0094)); // EXCEPTION_INT_DIVIDE_BY_ZERO
+        assert!(veh::is_fatal_host_fault(0xC000_0096)); // EXCEPTION_PRIV_INSTRUCTION
+        assert!(veh::is_fatal_host_fault(0xC000_00FD)); // EXCEPTION_STACK_OVERFLOW
+
+        assert!(!veh::is_fatal_host_fault(0x8000_0003)); // EXCEPTION_BREAKPOINT
+        assert!(!veh::is_fatal_host_fault(0xE06D_7363)); // MSVC C++ EH exception
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    fn veh_host_fault_log_slot_caps_at_four_and_resets() {
+        let _trace_lock = TRACE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        veh::reset_host_fault_log_count();
+        for i in 0..4 {
+            assert!(
+                veh::try_claim_host_fault_log_slot(),
+                "slot {i} should succeed"
+            );
+        }
+        assert!(
+            !veh::try_claim_host_fault_log_slot(),
+            "5th slot should be rejected"
+        );
+        assert!(
+            !veh::try_claim_host_fault_log_slot(),
+            "6th slot should remain rejected"
+        );
+
+        let _veh = DiagnosticVehGuard::install();
+        for i in 0..4 {
+            assert!(
+                veh::try_claim_host_fault_log_slot(),
+                "slot {i} should succeed after DiagnosticVehGuard::install() reset"
+            );
+        }
+        assert!(
+            !veh::try_claim_host_fault_log_slot(),
+            "5th slot after reset should be rejected"
+        );
     }
 }
