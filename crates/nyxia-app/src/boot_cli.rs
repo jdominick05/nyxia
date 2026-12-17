@@ -21,6 +21,12 @@ use nyxia_vfs::{SzvdReader, TitleVfs, VfsNodeKind, normalize_path};
 /// Maximum size in bytes for `MicrosoftGame.config` reads to prevent OOM on malformed archives.
 const MAX_CONFIG_BYTES: usize = 512 * 1024;
 
+/// Elapsed milliseconds of the last `BootStage::Entry` timeout phase: measured from
+/// immediately before `recv_timeout` through the report append and non-blocking teardown.
+#[cfg(test)]
+static LAST_TIMEOUT_PHASE_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(u64::MAX);
+
 /// Execution stage for `--boot-probe`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub(crate) enum BootStage {
@@ -481,6 +487,8 @@ pub(crate) fn run_boot_probe(
                     }
                 };
 
+                #[cfg(test)]
+                let timeout_started = std::time::Instant::now();
                 match rx.recv_timeout(Duration::from_millis(timeout_ms)) {
                     Ok(Ok(res)) => {
                         let _ = handle.join();
@@ -510,6 +518,12 @@ pub(crate) fn run_boot_probe(
                         std::mem::forget(_d3d_guard);
                         drop(_kernel_guard);
                         std::mem::forget(ctx);
+                        #[cfg(test)]
+                        LAST_TIMEOUT_PHASE_MS.store(
+                            u64::try_from(timeout_started.elapsed().as_millis())
+                                .unwrap_or(u64::MAX),
+                            std::sync::atomic::Ordering::Relaxed,
+                        );
                     }
                     Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                         if let Ok((entry_va, pdata_count)) = meta_rx.try_recv() {
@@ -2340,17 +2354,23 @@ mod tests {
         let szvd_path = tmp.join("block_probe.szvd");
         SzvdWriter::pack_dir(&src_dir, &szvd_path, SzvdOptions::default()).unwrap();
 
+        LAST_TIMEOUT_PHASE_MS.store(u64::MAX, std::sync::atomic::Ordering::Relaxed);
         let started = std::time::Instant::now();
         let report =
             run_boot_probe(&szvd_path, None, BootStage::Entry, 300, None, false, true).unwrap();
         let elapsed = started.elapsed();
-        // Vulkan initialization runs inside run_boot_probe; on CI software lavapipe it
-        // can take several seconds. The 300 ms timeout and prompt teardown are checked
-        // by the Status: TIMEOUT report assertions below; this generous finite bound
-        // still catches startup/teardown hangs.
+        let timeout_phase_ms = LAST_TIMEOUT_PHASE_MS.load(std::sync::atomic::Ordering::Relaxed);
+        // The outer bound is dominated by software Vulkan (lavapipe) initialization inside
+        // run_boot_probe, which can take several seconds on CI. The separate timeout-phase
+        // measurement below tightly guards the 300 ms timeout plus report append and
+        // non-blocking teardown.
         assert!(
             elapsed < Duration::from_secs(20),
             "boot probe timeout must return promptly, took {elapsed:?}"
+        );
+        assert!(
+            timeout_phase_ms >= 200 && timeout_phase_ms < 2000,
+            "boot probe timeout phase (300 ms timeout + report append + teardown) must be tightly bounded, took {timeout_phase_ms} ms"
         );
         assert!(report.contains("Boot Probe (Stage: entry):"), "{report}");
         assert!(
