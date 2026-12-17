@@ -40,6 +40,8 @@ jobs:
 
       - name: Build release binaries (nyxia-app, nyxia-pack)
         shell: pwsh
+        env:
+          NYXIA_RELEASE_TAG: ${{ steps.tag.outputs.value }}
         run: cargo build --release --locked -p nyxia-app -p nyxia-pack
 
       - name: Package portable Windows archive
@@ -86,6 +88,8 @@ jobs:
           echo "value=${TAG}" >> "$GITHUB_OUTPUT"
 
       - name: Build release binaries (nyxia-app, nyxia-pack)
+        env:
+          NYXIA_RELEASE_TAG: ${{ steps.tag.outputs.value }}
         run: cargo build --release --locked -p nyxia-app -p nyxia-pack
 
       - name: Package portable Linux archive

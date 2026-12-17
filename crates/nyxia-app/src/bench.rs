@@ -274,6 +274,8 @@ pub struct BenchPageReport {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BenchSuiteReport {
     pub schema_version: u32,
+    #[serde(default)]
+    pub nyxia_version: String,
     pub os: String,
     pub arch: String,
     pub adapter_name: String,
@@ -299,6 +301,9 @@ impl BenchSuiteReport {
         let mut md = String::new();
         md.push_str("### Nyxia Capability Bench — Hardware Compatibility Report\n\n");
         md.push_str(&format!("- **Overall:** `{overall}`\n"));
+        if !self.nyxia_version.is_empty() {
+            md.push_str(&format!("- **Nyxia Version:** `{}`\n", self.nyxia_version));
+        }
         md.push_str(&format!(
             "- **OS / Arch:** `{}` / `{}`\n",
             self.os, self.arch
@@ -2116,6 +2121,7 @@ pub fn run_bench_suite(
 
     Ok(BenchSuiteReport {
         schema_version: 1,
+        nyxia_version: crate::version::full_version_string(),
         os: std::env::consts::OS.to_string(),
         arch: std::env::consts::ARCH.to_string(),
         adapter_name: adapter.name.clone(),
@@ -2784,6 +2790,7 @@ mod tests {
     fn bench_report_json_and_markdown_are_privacy_safe() {
         let report = BenchSuiteReport {
             schema_version: 1,
+            nyxia_version: "v0.1.0-alpha.1 (abc1234)".to_string(),
             os: "windows".to_string(),
             arch: "x86_64".to_string(),
             adapter_name: "AMD Radeon RX 7900 XTX".to_string(),
@@ -2819,6 +2826,7 @@ mod tests {
             assert!(!text.contains(concat!("/", "Users", "/")));
             assert!(!text.contains(concat!("/", "home", "/")));
         }
+        assert!(md.contains("v0.1.0-alpha.1 (abc1234)"));
         assert!(md.contains("AMD Radeon RX 7900 XTX"));
         assert!(md.contains("| `bvh-rt` | PASS | 256x256 |"));
     }

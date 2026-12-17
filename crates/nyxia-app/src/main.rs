@@ -17,7 +17,9 @@ mod runtime;
 mod smoke;
 mod theme;
 mod ui;
+mod updater;
 mod upscale;
+mod version;
 
 use std::path::PathBuf;
 
@@ -28,6 +30,7 @@ use egui::{Vec2, ViewportBuilder};
 #[derive(Debug, Parser)]
 #[command(
     name = "nyxia-app",
+    version = version::CLI_VERSION,
     about = "Nyxia — Xbox Series X|S Emulator (Pre-Alpha) portable GUI and headless smoke runner"
 )]
 struct Cli {
@@ -184,6 +187,16 @@ mod tests {
         let cli = Cli::parse_from(["nyxia-app", "--smoke", "--dump-ui-png", "out"]);
         assert!(validate_cli(&cli).is_err());
     }
+
+    #[test]
+    fn cli_version_flag_outputs_package_version_and_sha() {
+        let err = Cli::try_parse_from(["nyxia-app", "--version"])
+            .expect_err("--version exits via clap DisplayVersion");
+        assert_eq!(err.kind(), clap::error::ErrorKind::DisplayVersion);
+        let text = err.to_string();
+        assert!(text.contains(version::display_version()));
+        assert!(text.contains(version::PKG_VERSION));
+    }
 }
 
 fn run_gui() -> Result<()> {
@@ -193,7 +206,7 @@ fn run_gui() -> Result<()> {
 
     let native_options = eframe::NativeOptions {
         viewport: ViewportBuilder::default()
-            .with_title("Nyxia — Xbox Series X|S Emulator (Pre-Alpha)")
+            .with_title(version::window_title())
             .with_icon(initial_icon)
             .with_inner_size(Vec2::new(1120.0, 700.0))
             .with_min_inner_size(Vec2::new(920.0, 580.0)),
