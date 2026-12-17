@@ -32,8 +32,8 @@ The implemented foundation enforces strict module and license boundaries from da
 flowchart TD
     APP["nyxia-app (Portable egui GUI, Launch Viewport, Upscaler Seam, CLI Demos)"]
     PACK["nyxia-pack (CLI: pack / delta / verify / info / extract)"]
-    HLE["nyxia-hle (PE32+ Loader, Win64/CRT/user32 HLE, XInput)"]
-    D3D["nyxia-d3d12 (Win64 COM D3D12, DXGI FrameSink, DXBC/NYXS Shaders)"]
+    HLE["nyxia-hle (PE32+ Loader, Win64/CRT/user32 HLE, Xbox GDK, DirectStorage, XAudio2)"]
+    D3D["nyxia-d3d12 (Win64 COM D3D12, DXGI FrameSink, DXBC/DXIL/NYXS Shaders)"]
     VFS["nyxia-vfs (TitleVfs, .szvd v1, LooseDirVfs, LayeredVfs)"]
     OS["nyxia-os (HostMemory, PageWatch, HostClock, HostThread, Sync, Audio, Input)"]
     SPV["gfx10-spv (MIT: GFX10.3 to SPIR-V 1.6)"]
@@ -63,17 +63,17 @@ flowchart TD
 | `crates/nyxia-vfs` | Implemented | `TitleVfs` trait (`read_at` via lock-free positional OS I/O), `.szvd` v1 streaming multi-threaded reader/writer, `LooseDirVfs`, `LayeredVfs` with delta overlays and whiteouts, BLAKE3 Merkle integrity, and raw image adapter traits (`RawImageAdapter`, `XvdAdapter`). |
 | `crates/nyxia-pack` | Implemented | Standalone CLI tool for creating, patching (`delta`), verifying, inspecting (`info`), and extracting `.szvd` v1 virtual disk containers. |
 | `crates/nyxia-os` | Implemented | Cross-platform neutral OS trait seam: `HostMemory`, `PageWatch`, `HostClock`, `HostThread` (`StdHostThread`), sync primitives (`HostEvent`, `HostSemaphore`, `HostMutex`, `AddressWaitTable`), `RingBufferAudio`, and `VirtualInput` (Linux `PageWatch` currently stubbed). |
-| `crates/nyxia-hle` | Implemented | Clean-room PE32+ (AMD64) loader, recursive `.szvd` DLL loading, export forwarders, `DllMain` & PE static/dynamic TLS, Win64 threads/sync/heap/XInput, MSVC CRT stubs, and virtual headless `user32.dll`. |
-| `crates/nyxia-d3d12` | Implemented | Clean-room Win64 `extern "win64"` COM D3D12 + DXGI swapchain (`FrameSink`), Gantry RFC 0021 placed resources (`CreateHeap`/`CreatePlacedResource`), `D3D12SerializeRootSignature`, pure-Rust DXBC SM5 → SPIR-V 1.6 (+ DXIL detection), and `NYXS` GFX10.3 → `gfx10-spv` BLAKE3 shader cache. |
-| `crates/nyxia-app` | Implemented | Portable `egui`/`eframe` desktop shell (8 Dark/Light themes, List/Grid cover art, `.szvd` browser & packer), live Launch emulation viewport (`Uncapped`/`60`/`120` pacing), FidelityFX 2.x (`FSR 3.1.5` / `FSR 4 INT8/FP8`) upscaler seam, deterministic `--dump-ui-png`, and `--smoke` / `--homebrew-demo` / `--homebrew-3d-demo` runners. |
+| `crates/nyxia-hle` | Implemented | Clean-room PE32+ (AMD64) loader, recursive `.szvd` DLL loading, export forwarders, `DllMain` & PE static/dynamic TLS, Win64 threads/sync/heap/XInput, MSVC CRT stubs, `Win32Application` `user32.dll`, Xbox GDK (`xgameruntime`), `DirectStorage` over `.szvd`, and `XAudio2` over `RingBufferAudio`. |
+| `crates/nyxia-d3d12` | Implemented | Clean-room Win64 `extern "win64"` COM D3D12 + DXGI swapchain (`FrameSink`), Gantry RFC 0021 placed resources (`CreateHeap`/`CreatePlacedResource`), `D3D12SerializeRootSignature`, pure-Rust DXBC SM5 → SPIR-V 1.6, clean-room DXIL SM 6.0+ (LLVM 3.7 bitcode) → SPIR-V 1.6, and `NYXS` GFX10.3 → `gfx10-spv` BLAKE3 shader cache. |
+| `crates/nyxia-app` | Implemented | Portable `egui`/`eframe` desktop shell (8 Dark/Light themes, List/Grid cover art, `.szvd` browser & packer, no-blank-console Windows GUI, one-click SHA-256-verified in-place updater), live Launch emulation viewport (`Uncapped`/`60`/`120` pacing), 9-page living `nyxia-bench.szvd` showcase, FidelityFX SDK 2.x FFI + `FSR 3.1.5` Frame Gen + `FSR 4 INT8/FP8` upscaler seam, deterministic `--dump-ui-png`, and `--smoke` / `--homebrew-demo` / `--homebrew-3d-demo` / `--bench` runners. |
 
 ---
 
 ## Graphics, Presentation & Upscaling Bridges
 
 - **Gantry RFC 0021 Placed Resources:** `nyxia-d3d12` implements `ID3D12Device::CreateHeap` and `CreatePlacedResource` on top of `gantry-host-api`, enabling explicit heap-backed resource aliasing without per-resource driver allocations.
-- **Shader Bridge (DXBC SM5 & `NYXS` GFX10.3):** `nyxia-d3d12` supports both clean-room `NYXS` GFX10.3 shader packages (compiled via `gfx10-spv` and cached by BLAKE3 digest) and pure-Rust DXBC SM5 → SPIR-V 1.6 translation, alongside DXIL container detection and `D3D12SerializeRootSignature`.
-- **Cross-Platform `FrameSink` & Temporal Upscaling:** `IDXGISwapChain3` presents rendered frames into a neutral `FrameSink` consumed by `nyxia-app`'s live Launch viewport and FidelityFX 2.x temporal upscaler seam (`BuiltInTemporal`, `Fsr315`, `Fsr4` INT8/FP8). See [docs/upscaling.md](upscaling.md) for details.
+- **Shader Bridge (DXBC SM5, DXIL SM 6.0+ & `NYXS` GFX10.3):** `nyxia-d3d12` supports clean-room `NYXS` GFX10.3 shader packages (compiled via `gfx10-spv` and cached by BLAKE3 digest), pure-Rust DXBC SM5 → SPIR-V 1.6 translation, and clean-room DXIL SM 6.0+ (LLVM 3.7 bitcode) → SPIR-V 1.6 compilation alongside `D3D12SerializeRootSignature`.
+- **Cross-Platform `FrameSink` & Temporal Upscaling:** `IDXGISwapChain3` presents rendered frames into a neutral `FrameSink` consumed by `nyxia-app`'s live Launch viewport and FidelityFX SDK 2.x FFI / temporal upscaler seam (`BuiltInTemporal`, `Fsr315`, `FrameGenSynthesizer`, `Fsr4` INT8/FP8). See [docs/upscaling.md](upscaling.md) for details.
 
 ---
 

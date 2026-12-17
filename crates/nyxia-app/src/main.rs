@@ -48,11 +48,11 @@ struct Cli {
     #[arg(long = "homebrew-3d-demo")]
     homebrew_3d_demo: bool,
 
-    /// Run the bundled 6-page `nyxia-bench.szvd` GPU capability benchmark headlessly.
+    /// Run the bundled 9-page `nyxia-bench.szvd` GPU capability benchmark headlessly.
     #[arg(long)]
     bench: bool,
 
-    /// Benchmark page for `--bench` (`compute|raster3d|textures|temporal|io|bvh-rt|all`).
+    /// Benchmark page for `--bench` (`compute|raster3d|textures|temporal|io|bvh-rt|dxil-sm6|fsr4-fg|xbox-gdk|all`).
     #[arg(long, default_value = "all", value_name = "PAGE")]
     page: String,
 

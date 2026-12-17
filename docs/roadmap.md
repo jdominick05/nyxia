@@ -3,7 +3,7 @@
 Nyxia follows a phased, clean-room bringup: prove storage, OS isolation, and Vulkan 1.3 shader execution first, then layer the portable `egui` shell, console HLE, and D3D12 graphics bridge on top.
 
 > [!NOTE]
-> Nyxia has reached **Milestone 4B (Live D3D12 Homebrew Boot)**. Clean-room Win64 PE32+ + D3D12 + GFX10.3 homebrew executables boot live on Gantry `VkHost`; retail console titles remain unsupported while additional console DLLs/APIs are implemented.
+> Nyxia has reached **Milestone 5C (DXIL SM 6.0+, FidelityFX 2.x / FSR 4 / Frame Gen, and Xbox GDK / `XAudio2` / `DirectStorage` HLE)**. Clean-room Win64 PE32+ + D3D12 + GFX10.3/DXIL homebrew executables and the 9-page living `nyxia-bench.szvd` showcase boot live on Gantry `VkHost`; retail console titles remain unsupported while broader console kernel/shader coverage is expanded.
 
 ---
 
@@ -16,7 +16,11 @@ Nyxia follows a phased, clean-room bringup: prove storage, OS isolation, and Vul
 | **3. Console Kernel / OS HLE (`nyxia-hle`)** | ✅ Complete (3A–3B) | Clean-room PE32+ (AMD64) loader, dynamic DLL import/export resolution, TLS, guest threading/sync/heap, VFS file I/O, and `XInputGetState` over `nyxia-os` and `TitleVfs`. |
 | **4A. D3D12 Bridge (`nyxia-d3d12`)** | ✅ Complete | Clean-room Win64 `extern "win64"` COM vtable bridge (`ID3D12Device`, `ID3D12CommandQueue`, `ID3D12GraphicsCommandList`, `ID3D12Resource`, `ID3D12Fence`, `ID3D12RootSignature`, `ID3D12PipelineState`), `NYXS` GFX10.3 → SPIR-V 1.6 shader cache, and `VkHost` E2E tests. |
 | **4B. DXGI Presentation & Live Homebrew Viewport** | ✅ Complete | Cross-platform `IDXGIFactory4` / `IDXGISwapChain3` + `FrameSink`, `nyxia-hle` + `nyxia-d3d12` runtime integration, interactive **Launch** emulation viewport with keyboard→`XInput` forwarding & PE32+ import diagnostics, built-in clean-room D3D12 homebrew demo (`--homebrew-demo`), and real Vulkan rendered-frame CI golden gate. |
-| **4C+. Retail Bringup & Compatibility** | 🔜 In Progress | Expanded Win32/console kernel APIs, shader/PSO coverage, and public compatibility tracker ([docs/compatibility.md](compatibility.md)). |
+| **4C. `DirectX-Graphics-Samples` DXBC CBV/Texture & `Win32Application`** | ✅ Complete | Pure-Rust DXBC SM5 CBV/SRV/static sampler translation, `GetCopyableFootprints`, `D3D12_APPEND_ALIGNED_ELEMENT`, and `Win32Application` message loop in `user32.dll`, plus one-click SHA-256-verified in-place updater and no-blank-console Windows GUI subsystem. |
+| **5A. Clean-Room DXIL SM 6.0+ → SPIR-V 1.6** | ✅ Complete | Pure-Rust LLVM 3.7 bitcode DXIL parser and SPIR-V 1.6 emitter (`dxil-sm6` live in `nyxia-bench.szvd`) supporting `cs_6_0`/`vs_6_0`/`ps_6_0` and `DxilResource`/RootSignature binding. |
+| **5B. FidelityFX SDK 2.x FFI + FSR 3.1.5 Frame Gen + FSR 4 INT8/FP8** | ✅ Complete | Dynamic FidelityFX SDK 2.x FFI seam, motion-compensated `t = 0.5` optical-flow `FrameGenSynthesizer`, and `Fsr4TemporalUpscaler` (`Fp8Rdna4` / `Int8Compute` Lanczos-2 + RCAS), showcased live on Page 8 (`fsr4-fg`) of `nyxia-bench.szvd`. |
+| **5C. Xbox GDK / `XAudio2` / `DirectStorage` HLE** | ✅ Complete | `xgameruntime.dll` (`XGameRuntimeInitialize`, `XTaskQueue`, `XAsync`, `XUser`, `XSystem`), `dstorage.dll` (`DStorageGetFactory`, async file readback from `.szvd`), and `xaudio2_9.dll` (`XAudio2Create`, mastering/source voices over `RingBufferAudio`), showcased live on Page 9 (`xbox-gdk`) of `nyxia-bench.szvd`. |
+| **6+. Retail Bringup & Compatibility** | 🔜 In Progress | Expanded Win32/console kernel APIs, broader DXIL/D3D12 coverage, living `nyxia-bench.szvd` capability pages (each new major capability adds a showcase page + hardware-report verification), and public compatibility tracker ([docs/compatibility.md](compatibility.md)). |
 
 ---
 

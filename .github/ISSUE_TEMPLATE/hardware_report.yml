@@ -7,7 +7,7 @@ body:
     attributes:
       value: |
         Thanks for sharing your hardware compatibility results with Nyxia!
-        Click **"Run All 6 & Copy Hardware Report"** inside **Nyxia Capability Bench** (or run `nyxia-app --bench --page all --json-report report.json`) and paste the privacy-safe report below.
+        Click **"Run All 9 & Copy Hardware Report"** inside **Nyxia Capability Bench** (or run `nyxia-app --bench --page all --json-report report.json`) and paste the privacy-safe report below.
 
         **Clean-Room Rule:** Never attach or link to copyrighted game files, ROMs, firmware, keys, shader dumps, or GPU captures, and never name commercial game titles.
 
@@ -15,7 +15,7 @@ body:
     id: bench_report
     attributes:
       label: Nyxia Capability Bench Report
-      description: Paste the Markdown table copied by "Run All 6 & Copy Hardware Report" (contains zero usernames or local paths).
+      description: Paste the Markdown table copied by "Run All 9 & Copy Hardware Report" (contains zero usernames or local paths).
       placeholder: |
         ### Nyxia Capability Bench — Hardware Compatibility Report
         - **Overall:** `PASS`
