@@ -156,6 +156,8 @@ pub struct DxbcContainer<'a> {
     pub shader_bytes: Option<&'a [u8]>,
     /// Whether a `DXIL` chunk (SM 6.x LLVM bitcode) is present.
     pub has_dxil: bool,
+    /// Raw `DXIL` chunk bytes (SM 6.x program header + LLVM 3.7 bitcode) if present.
+    pub dxil_bytes: Option<&'a [u8]>,
     /// Resource definition chunk (`RDEF`) if present.
     pub rdef_bytes: Option<&'a [u8]>,
 }
@@ -186,6 +188,7 @@ pub fn parse_dxbc_container(bytes: &[u8]) -> Result<DxbcContainer<'_>, ShaderBri
         outputs: Vec::new(),
         shader_bytes: None,
         has_dxil: false,
+        dxil_bytes: None,
         rdef_bytes: None,
     };
 
@@ -221,7 +224,10 @@ pub fn parse_dxbc_container(bytes: &[u8]) -> Result<DxbcContainer<'_>, ShaderBri
             b"OSGN" => container.outputs = parse_signature_chunk(payload, false)?,
             b"OSG1" => container.outputs = parse_signature_chunk(payload, true)?,
             b"SHEX" | b"SHDR" => container.shader_bytes = Some(payload),
-            b"DXIL" => container.has_dxil = true,
+            b"DXIL" => {
+                container.has_dxil = true;
+                container.dxil_bytes = Some(payload);
+            }
             b"RDEF" => container.rdef_bytes = Some(payload),
             _ => {}
         }
@@ -694,20 +700,20 @@ fn parse_sm_program(bytes: &[u8]) -> Result<SmProgram, ShaderBridgeError> {
     Ok(SmProgram { stage, insts })
 }
 
-struct SpvBuilder {
-    next_id: u32,
-    caps: Vec<u32>,
-    exts: Vec<u32>,
-    ext_imports: Vec<u32>,
-    entry_points: Vec<u32>,
-    exec_modes: Vec<u32>,
-    decorations: Vec<u32>,
-    types_consts: Vec<u32>,
-    body: Vec<u32>,
+pub(crate) struct SpvBuilder {
+    pub(crate) next_id: u32,
+    pub(crate) caps: Vec<u32>,
+    pub(crate) exts: Vec<u32>,
+    pub(crate) ext_imports: Vec<u32>,
+    pub(crate) entry_points: Vec<u32>,
+    pub(crate) exec_modes: Vec<u32>,
+    pub(crate) decorations: Vec<u32>,
+    pub(crate) types_consts: Vec<u32>,
+    pub(crate) body: Vec<u32>,
 }
 
 impl SpvBuilder {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             next_id: 1,
             caps: Vec::new(),
@@ -721,19 +727,25 @@ impl SpvBuilder {
         }
     }
 
-    fn alloc(&mut self) -> u32 {
+    pub(crate) fn alloc(&mut self) -> u32 {
         let id = self.next_id;
         self.next_id += 1;
         id
     }
 
-    fn emit(buf: &mut Vec<u32>, opcode: u16, operands: &[u32]) {
+    pub(crate) fn emit(buf: &mut Vec<u32>, opcode: u16, operands: &[u32]) {
         let wc = (1 + operands.len()) as u32;
         buf.push((wc << 16) | u32::from(opcode));
         buf.extend_from_slice(operands);
     }
 
-    fn emit_str(buf: &mut Vec<u32>, opcode: u16, prefix: &[u32], s: &str, suffix: &[u32]) {
+    pub(crate) fn emit_str(
+        buf: &mut Vec<u32>,
+        opcode: u16,
+        prefix: &[u32],
+        s: &str,
+        suffix: &[u32],
+    ) {
         let bytes = s.as_bytes();
         let word_count = (bytes.len() + 1).div_ceil(4);
         let mut str_words = vec![0u32; word_count];
@@ -747,7 +759,7 @@ impl SpvBuilder {
         buf.extend_from_slice(suffix);
     }
 
-    fn finish(self, use_psb64: bool) -> Vec<u32> {
+    pub(crate) fn finish(self, use_psb64: bool) -> Vec<u32> {
         let mut words = Vec::with_capacity(
             5 + self.caps.len()
                 + self.exts.len()
@@ -798,6 +810,14 @@ pub fn compile_dxbc_to_spirv_with_root(
     root_sig: Option<&NyrsRootSignature>,
 ) -> Result<Vec<u32>, ShaderBridgeError> {
     let container = parse_dxbc_container(bytes)?;
+    if let Some(dxil_bytes) = container.dxil_bytes {
+        return crate::dxil::compile_dxil_to_spirv_with_container(
+            &container,
+            dxil_bytes,
+            expected_stage,
+            root_sig,
+        );
+    }
     if container.has_dxil && container.shader_bytes.is_none() {
         return Err(ShaderBridgeError::UnsupportedDxil(
             "DXBC container holds DXIL (SM 6.x LLVM bitcode); SM4/5 DXBC bytecode is required",

@@ -16,6 +16,7 @@ pub mod com;
 pub mod device;
 pub mod dxbc;
 pub mod dxgi;
+pub mod dxil;
 pub mod exports;
 pub mod fence;
 pub mod heap;

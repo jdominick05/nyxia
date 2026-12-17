@@ -2430,3 +2430,1172 @@ fn d3d12_hello_texture_e2e() {
     println!("d3d12_hello_texture_e2e PASS: adapter={adapter_name} | validation_errors={errs}");
     assert_eq!(errs, 0, "expected 0 Vulkan validation errors, got {errs}");
 }
+
+struct DxilBitWriter {
+    bytes: Vec<u8>,
+    bit_pos: usize,
+    width_stack: Vec<(u32, usize)>,
+}
+
+impl DxilBitWriter {
+    fn new() -> Self {
+        Self {
+            bytes: nyxia_d3d12::dxil::LLVM_BITCODE_MAGIC.to_vec(),
+            bit_pos: 32,
+            width_stack: vec![(2, 0)],
+        }
+    }
+
+    fn cur_width(&self) -> u32 {
+        self.width_stack.last().map_or(2, |w| w.0)
+    }
+
+    fn write_bits(&mut self, val: u64, width: u32) {
+        for i in 0..width as usize {
+            let bp = self.bit_pos + i;
+            if bp / 8 >= self.bytes.len() {
+                self.bytes.push(0);
+            }
+            if ((val >> i) & 1) != 0 {
+                self.bytes[bp / 8] |= 1 << (bp % 8);
+            }
+        }
+        self.bit_pos += width as usize;
+    }
+
+    fn write_vbr(&mut self, mut val: u64, width: u32) {
+        let mask = (1u64 << (width - 1)) - 1;
+        let cont = 1u64 << (width - 1);
+        loop {
+            let chunk = val & mask;
+            val >>= width - 1;
+            if val == 0 {
+                self.write_bits(chunk, width);
+                break;
+            } else {
+                self.write_bits(chunk | cont, width);
+            }
+        }
+    }
+
+    fn align_32(&mut self) {
+        let rem = self.bit_pos % 32;
+        if rem != 0 {
+            self.write_bits(0, (32 - rem) as u32);
+        }
+    }
+
+    fn enter_subblock(&mut self, block_id: u32, new_width: u32) {
+        let cw = self.cur_width();
+        self.write_bits(1, cw);
+        self.write_vbr(u64::from(block_id), 8);
+        self.write_vbr(u64::from(new_width), 4);
+        self.align_32();
+        let size_pos = self.bit_pos;
+        self.write_bits(0, 32);
+        self.width_stack.push((new_width, size_pos));
+    }
+
+    fn end_block(&mut self) {
+        let cw = self.cur_width();
+        self.write_bits(0, cw);
+        self.align_32();
+        let (_, size_pos) = self.width_stack.pop().expect("block stack");
+        let words = ((self.bit_pos - (size_pos + 32)) / 32) as u32;
+        let byte_idx = size_pos / 8;
+        self.bytes[byte_idx..byte_idx + 4].copy_from_slice(&words.to_le_bytes());
+    }
+
+    fn unabbrev(&mut self, code: u64, ops: &[u64]) {
+        let cw = self.cur_width();
+        self.write_bits(3, cw);
+        self.write_vbr(code, 6);
+        self.write_vbr(ops.len() as u64, 6);
+        for &op in ops {
+            self.write_vbr(op, 6);
+        }
+    }
+
+    fn unabbrev_str(&mut self, code: u64, prefix: &[u64], s: &str) {
+        let mut ops = prefix.to_vec();
+        for &b in s.as_bytes() {
+            ops.push(u64::from(b));
+        }
+        self.unabbrev(code, &ops);
+    }
+
+    fn finish(self) -> Vec<u8> {
+        self.bytes
+    }
+}
+
+fn dxil_sign_rot(v: i64) -> u64 {
+    if v >= 0 {
+        (v as u64) << 1
+    } else {
+        ((-v as u64) << 1) | 1
+    }
+}
+
+fn build_dxil_program_chunk(kind: u16, bitcode: &[u8]) -> Vec<u8> {
+    let prog_ver = (u32::from(kind) << 16) | (6u32 << 4);
+    let total_bytes = 24 + bitcode.len();
+    let size_u32 = total_bytes.div_ceil(4) as u32;
+    let mut out = Vec::with_capacity(size_u32 as usize * 4);
+    out.extend_from_slice(&prog_ver.to_le_bytes());
+    out.extend_from_slice(&size_u32.to_le_bytes());
+    out.extend_from_slice(&nyxia_d3d12::dxil::DXIL_MAGIC.to_le_bytes());
+    out.extend_from_slice(&0x0001_0000u32.to_le_bytes());
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&(bitcode.len() as u32).to_le_bytes());
+    out.extend_from_slice(bitcode);
+    while out.len() % 4 != 0 {
+        out.push(0);
+    }
+    out
+}
+
+fn build_e2e_dxil_vs_cbv() -> Vec<u8> {
+    let mut bw = DxilBitWriter::new();
+    bw.enter_subblock(8, 4);
+    bw.enter_subblock(17, 4);
+    bw.unabbrev(2, &[]); // 0: void
+    bw.unabbrev(7, &[32]); // 1: i32
+    bw.unabbrev(3, &[]); // 2: f32
+    bw.unabbrev(7, &[8]); // 3: i8
+    bw.unabbrev(7, &[1]); // 4: i1
+    bw.unabbrev(6, &[]); // 5: handle
+    bw.unabbrev(18, &[0, 2, 2, 2, 2]); // 6: {f32,f32,f32,f32}
+    bw.unabbrev(21, &[0, 0]); // 7: void()
+    bw.unabbrev(21, &[0, 2, 1, 1, 1, 3, 1]); // 8: loadInput
+    bw.unabbrev(21, &[0, 0, 1, 1, 1, 3, 2]); // 9: storeOutput
+    bw.unabbrev(21, &[0, 5, 1, 3, 1, 1, 4]); // 10: createHandle
+    bw.unabbrev(21, &[0, 6, 1, 1, 5, 1]); // 11: cbufferLoadLegacy
+    bw.end_block();
+
+    bw.unabbrev(8, &[7, 0, 0, 0]); // 0: main
+    bw.unabbrev(8, &[8, 0, 1, 0]); // 1: loadInput
+    bw.unabbrev(8, &[9, 0, 1, 0]); // 2: storeOutput
+    bw.unabbrev(8, &[10, 0, 1, 0]); // 3: createHandle
+    bw.unabbrev(8, &[11, 0, 1, 0]); // 4: cbufferLoadLegacy
+
+    bw.enter_subblock(11, 4);
+    bw.unabbrev(1, &[1]); // i32
+    bw.unabbrev(4, &[dxil_sign_rot(0)]); // 5
+    bw.unabbrev(4, &[dxil_sign_rot(1)]); // 6
+    bw.unabbrev(4, &[dxil_sign_rot(2)]); // 7
+    bw.unabbrev(4, &[dxil_sign_rot(3)]); // 8
+    bw.unabbrev(4, &[dxil_sign_rot(4)]); // 9
+    bw.unabbrev(4, &[dxil_sign_rot(5)]); // 10
+    bw.unabbrev(4, &[dxil_sign_rot(57)]); // 11: CREATE_HANDLE
+    bw.unabbrev(4, &[dxil_sign_rot(59)]); // 12
+    bw.unabbrev(1, &[3]); // i8
+    bw.unabbrev(4, &[dxil_sign_rot(2)]); // 13: CBV class
+    bw.unabbrev(1, &[4]); // i1
+    bw.unabbrev(4, &[dxil_sign_rot(0)]); // 14
+    bw.end_block();
+
+    bw.enter_subblock(14, 4);
+    bw.unabbrev_str(1, &[0], "main");
+    bw.unabbrev_str(1, &[1], "dx.op.loadInput.f32");
+    bw.unabbrev_str(1, &[2], "dx.op.storeOutput.f32");
+    bw.unabbrev_str(1, &[3], "dx.op.createHandle");
+    bw.unabbrev_str(1, &[4], "dx.op.cbufferLoadLegacy.f32");
+    bw.end_block();
+
+    bw.enter_subblock(15, 4);
+    bw.unabbrev_str(1, &[], "cb0"); // md 0
+    bw.unabbrev(2, &[1, 5]); // md 1: 0
+    bw.unabbrev(2, &[1, 6]); // md 2: 1
+    bw.unabbrev(3, &[2, 0, 1, 2, 2, 3]); // md 3
+    bw.unabbrev(3, &[4]); // md 4
+    bw.unabbrev(3, &[0, 0, 5, 0]); // md 5
+    bw.unabbrev_str(4, &[], "dx.resources");
+    bw.unabbrev(10, &[5]);
+    bw.end_block();
+
+    bw.enter_subblock(12, 4);
+    bw.unabbrev(1, &[1]);
+    let mut nv = 15u64;
+    let rel = |t: u64, c: u64| c - t;
+
+    bw.unabbrev(
+        34,
+        &[
+            0,
+            0,
+            rel(3, nv),
+            rel(11, nv),
+            rel(13, nv),
+            rel(5, nv),
+            rel(5, nv),
+            rel(14, nv),
+        ],
+    );
+    nv += 1; // 15: handle
+    bw.unabbrev(
+        34,
+        &[0, 0, rel(4, nv), rel(12, nv), rel(15, nv), rel(5, nv)],
+    );
+    nv += 1; // 16: cb
+    bw.unabbrev(26, &[rel(16, nv), 0]);
+    nv += 1; // 17: dx_off
+    for col in [5u64, 6, 7, 8] {
+        bw.unabbrev(
+            34,
+            &[
+                0,
+                0,
+                rel(1, nv),
+                rel(9, nv),
+                rel(5, nv),
+                rel(5, nv),
+                rel(col, nv),
+                rel(5, nv),
+            ],
+        );
+        nv += 1;
+    } // 18..21: pos
+    bw.unabbrev(2, &[rel(18, nv), rel(17, nv), 0]);
+    nv += 1; // 22: pos.x + dx_off
+    bw.unabbrev(
+        34,
+        &[
+            0,
+            0,
+            rel(2, nv),
+            rel(10, nv),
+            rel(5, nv),
+            rel(5, nv),
+            rel(5, nv),
+            rel(22, nv),
+        ],
+    );
+    for (col, src) in [(6u64, 19u64), (7, 20), (8, 21)] {
+        bw.unabbrev(
+            34,
+            &[
+                0,
+                0,
+                rel(2, nv),
+                rel(10, nv),
+                rel(5, nv),
+                rel(5, nv),
+                rel(col, nv),
+                rel(src, nv),
+            ],
+        );
+    }
+    for col in [5u64, 6, 7, 8] {
+        bw.unabbrev(
+            34,
+            &[
+                0,
+                0,
+                rel(1, nv),
+                rel(9, nv),
+                rel(6, nv),
+                rel(5, nv),
+                rel(col, nv),
+                rel(5, nv),
+            ],
+        );
+        nv += 1;
+    } // 23..26: color
+    for (col, src) in [(5u64, 23u64), (6, 24), (7, 25), (8, 26)] {
+        bw.unabbrev(
+            34,
+            &[
+                0,
+                0,
+                rel(2, nv),
+                rel(10, nv),
+                rel(6, nv),
+                rel(5, nv),
+                rel(col, nv),
+                rel(src, nv),
+            ],
+        );
+    }
+    bw.unabbrev(10, &[]);
+    bw.end_block();
+    bw.end_block();
+
+    let dxil = build_dxil_program_chunk(1, &bw.finish());
+    let isgn = build_dxbc_sig(&[("POSITION", 0, 0, 3, 0, 0xF), ("COLOR", 0, 0, 3, 1, 0xF)]);
+    let osgn = build_dxbc_sig(&[("SV_Position", 0, 1, 3, 0, 0xF), ("COLOR", 0, 0, 3, 1, 0xF)]);
+    build_dxbc_blob(&[(b"ISGN", &isgn), (b"OSGN", &osgn), (b"DXIL", &dxil)])
+}
+
+fn build_e2e_dxil_ps() -> Vec<u8> {
+    let mut bw = DxilBitWriter::new();
+    bw.enter_subblock(8, 4);
+    bw.enter_subblock(17, 4);
+    bw.unabbrev(2, &[]); // 0: void
+    bw.unabbrev(7, &[32]); // 1: i32
+    bw.unabbrev(3, &[]); // 2: f32
+    bw.unabbrev(7, &[8]); // 3: i8
+    bw.unabbrev(21, &[0, 0]); // 4: void()
+    bw.unabbrev(21, &[0, 2, 1, 1, 1, 3, 1]); // 5: loadInput
+    bw.unabbrev(21, &[0, 0, 1, 1, 1, 3, 2]); // 6: storeOutput
+    bw.end_block();
+
+    bw.unabbrev(8, &[4, 0, 0, 0]);
+    bw.unabbrev(8, &[5, 0, 1, 0]);
+    bw.unabbrev(8, &[6, 0, 1, 0]);
+
+    bw.enter_subblock(11, 4);
+    bw.unabbrev(1, &[1]);
+    bw.unabbrev(4, &[dxil_sign_rot(0)]); // 3
+    bw.unabbrev(4, &[dxil_sign_rot(1)]); // 4
+    bw.unabbrev(4, &[dxil_sign_rot(2)]); // 5
+    bw.unabbrev(4, &[dxil_sign_rot(3)]); // 6
+    bw.unabbrev(4, &[dxil_sign_rot(4)]); // 7
+    bw.unabbrev(4, &[dxil_sign_rot(5)]); // 8
+    bw.end_block();
+
+    bw.enter_subblock(14, 4);
+    bw.unabbrev_str(1, &[0], "main");
+    bw.unabbrev_str(1, &[1], "dx.op.loadInput.f32");
+    bw.unabbrev_str(1, &[2], "dx.op.storeOutput.f32");
+    bw.end_block();
+
+    bw.enter_subblock(12, 4);
+    bw.unabbrev(1, &[1]);
+    let mut nv = 9u64;
+    let rel = |t: u64, c: u64| c - t;
+    for col in [3u64, 4, 5, 6] {
+        bw.unabbrev(
+            34,
+            &[
+                0,
+                0,
+                rel(1, nv),
+                rel(7, nv),
+                rel(4, nv),
+                rel(3, nv),
+                rel(col, nv),
+                rel(3, nv),
+            ],
+        );
+        nv += 1;
+    }
+    for (col, src) in [(3u64, 9u64), (4, 10), (5, 11), (6, 12)] {
+        bw.unabbrev(
+            34,
+            &[
+                0,
+                0,
+                rel(2, nv),
+                rel(8, nv),
+                rel(3, nv),
+                rel(3, nv),
+                rel(col, nv),
+                rel(src, nv),
+            ],
+        );
+    }
+    bw.unabbrev(10, &[]);
+    bw.end_block();
+    bw.end_block();
+
+    let dxil = build_dxil_program_chunk(0, &bw.finish());
+    let isgn = build_dxbc_sig(&[("SV_Position", 0, 1, 3, 0, 0xF), ("COLOR", 0, 0, 3, 1, 0xF)]);
+    let osgn = build_dxbc_sig(&[("SV_Target", 0, 0, 3, 0, 0xF)]);
+    build_dxbc_blob(&[(b"ISGN", &isgn), (b"OSGN", &osgn), (b"DXIL", &dxil)])
+}
+
+fn build_e2e_dxil_cs_uav() -> Vec<u8> {
+    let mut bw = DxilBitWriter::new();
+    bw.enter_subblock(8, 4);
+    bw.enter_subblock(17, 4);
+    bw.unabbrev(2, &[]); // 0: void
+    bw.unabbrev(7, &[32]); // 1: i32
+    bw.unabbrev(7, &[8]); // 2: i8
+    bw.unabbrev(7, &[1]); // 3: i1
+    bw.unabbrev(6, &[]); // 4: handle
+    bw.unabbrev(21, &[0, 0]); // 5: void()
+    bw.unabbrev(21, &[0, 1, 1, 1]); // 6: threadId
+    bw.unabbrev(21, &[0, 4, 1, 2, 1, 1, 3]); // 7: createHandle
+    bw.unabbrev(21, &[0, 0, 1, 4, 1, 1, 1, 1, 1, 1, 2, 1]); // 8: rawBufferStore
+    bw.end_block();
+
+    bw.unabbrev(8, &[5, 0, 0, 0]); // 0: main
+    bw.unabbrev(8, &[6, 0, 1, 0]); // 1: threadId
+    bw.unabbrev(8, &[7, 0, 1, 0]); // 2: createHandle
+    bw.unabbrev(8, &[8, 0, 1, 0]); // 3: rawBufferStore
+
+    bw.enter_subblock(11, 4);
+    bw.unabbrev(1, &[1]); // i32
+    bw.unabbrev(4, &[dxil_sign_rot(0)]); // 4: 0
+    bw.unabbrev(4, &[dxil_sign_rot(1)]); // 5: 1
+    bw.unabbrev(4, &[dxil_sign_rot(4)]); // 6: 4
+    bw.unabbrev(4, &[dxil_sign_rot(57)]); // 7: CREATE_HANDLE
+    bw.unabbrev(4, &[dxil_sign_rot(93)]); // 8: THREAD_ID
+    bw.unabbrev(4, &[dxil_sign_rot(140)]); // 9: RAW_BUFFER_STORE
+    bw.unabbrev(4, &[dxil_sign_rot(64)]); // 10: 64
+    bw.unabbrev(4, &[dxil_sign_rot(0x1000)]); // 11: 0x1000
+    bw.unabbrev(1, &[2]); // i8
+    bw.unabbrev(4, &[dxil_sign_rot(1)]); // 12: i8 1 (UAV / mask 1)
+    bw.unabbrev(1, &[3]); // i1
+    bw.unabbrev(4, &[dxil_sign_rot(0)]); // 13: i1 0
+    bw.end_block();
+
+    bw.enter_subblock(14, 4);
+    bw.unabbrev_str(1, &[0], "main");
+    bw.unabbrev_str(1, &[1], "dx.op.threadId.i32");
+    bw.unabbrev_str(1, &[2], "dx.op.createHandle");
+    bw.unabbrev_str(1, &[3], "dx.op.rawBufferStore.i32");
+    bw.end_block();
+
+    bw.enter_subblock(15, 4);
+    bw.unabbrev_str(1, &[], "uav0"); // md 0
+    bw.unabbrev(2, &[1, 4]); // md 1: 0
+    bw.unabbrev(2, &[1, 5]); // md 2: 1
+    bw.unabbrev(2, &[1, 6]); // md 3: 4 (numThreads)
+    bw.unabbrev(2, &[1, 10]); // md 4: 64
+    bw.unabbrev(3, &[2, 0, 1, 2, 2, 3]); // md 5
+    bw.unabbrev(3, &[6]); // md 6
+    bw.unabbrev(3, &[0, 7, 0, 0]); // md 7: dx.resources
+    bw.unabbrev(3, &[5, 3, 3]); // md 8: [64, 1, 1]
+    bw.unabbrev(3, &[4, 9]); // md 9: props
+    bw.unabbrev(3, &[0, 0, 0, 0, 10]); // md 10: entryPoint
+    bw.unabbrev_str(4, &[], "dx.resources");
+    bw.unabbrev(10, &[7]);
+    bw.unabbrev_str(4, &[], "dx.entryPoints");
+    bw.unabbrev(10, &[10]);
+    bw.end_block();
+
+    bw.enter_subblock(12, 4);
+    bw.unabbrev(1, &[1]);
+    let mut nv = 14u64;
+    let rel = |t: u64, c: u64| c - t;
+    bw.unabbrev(34, &[0, 0, rel(1, nv), rel(8, nv), rel(4, nv)]);
+    nv += 1; // 14: tid
+    bw.unabbrev(2, &[rel(14, nv), rel(6, nv), 2]);
+    nv += 1; // 15: byte_off = tid * 4
+    bw.unabbrev(2, &[rel(14, nv), rel(11, nv), 0]);
+    nv += 1; // 16: val = tid + 0x1000
+    bw.unabbrev(
+        34,
+        &[
+            0,
+            0,
+            rel(2, nv),
+            rel(7, nv),
+            rel(12, nv),
+            rel(4, nv),
+            rel(4, nv),
+            rel(13, nv),
+        ],
+    );
+    nv += 1; // 17: handle
+    bw.unabbrev(
+        34,
+        &[
+            0,
+            0,
+            rel(3, nv),
+            rel(9, nv),
+            rel(17, nv),
+            rel(15, nv),
+            rel(4, nv),
+            rel(16, nv),
+            rel(4, nv),
+            rel(4, nv),
+            rel(4, nv),
+            rel(12, nv),
+            rel(6, nv),
+        ],
+    );
+    bw.unabbrev(10, &[]);
+    bw.end_block();
+    bw.end_block();
+
+    let dxil = build_dxil_program_chunk(5, &bw.finish());
+    build_dxbc_blob(&[(b"DXIL", &dxil)])
+}
+
+#[test]
+#[ignore = "requires Vulkan 1.3 ICD (run via ci linux-lavapipe or local GPU with --ignored)"]
+fn dxil_sm6_triangle_cbv_e2e() {
+    use nyxia_d3d12::blob::ID3DBlob;
+    use nyxia_d3d12::com::{IID_IDXGI_FACTORY4, IID_IDXGI_SWAP_CHAIN3};
+    use nyxia_d3d12::dxgi::{
+        DXGI_ALPHA_MODE_UNSPECIFIED, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
+        DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT, FrameSink, IDXGIFactory4,
+        IDXGISwapChain3, create_dxgi_factory4,
+    };
+    use nyxia_d3d12::types::{
+        D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, D3D_ROOT_SIGNATURE_VERSION_1_0,
+        D3D12_APPEND_ALIGNED_ELEMENT, D3D12_CONSTANT_BUFFER_VIEW_DESC,
+        D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        D3D12_DESCRIPTOR_RANGE, D3D12_DESCRIPTOR_RANGE_TYPE_CBV,
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC, D3D12_INPUT_ELEMENT_DESC, D3D12_INPUT_LAYOUT_DESC,
+        D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, D3D12_RECT, D3D12_RESOURCE_STATE_PRESENT,
+        D3D12_ROOT_DESCRIPTOR_TABLE, D3D12_ROOT_PARAMETER,
+        D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE, D3D12_ROOT_SIGNATURE_DESC,
+        D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT, D3D12_SHADER_VISIBILITY_ALL,
+        D3D12_VERTEX_BUFFER_VIEW, D3D12_VIEWPORT, DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_SAMPLE_DESC,
+    };
+    use nyxia_d3d12::win64_d3d12_serialize_root_signature;
+
+    let baseline = validation_errors();
+    let ctx = Context::new(true, None, None).expect("Vulkan context with validation");
+    let host: Arc<dyn HostGpu> = Arc::new(VkHost::new(ctx).expect("VkHost"));
+    let adapter_name = host.adapter_info().name.clone();
+    let dev = create_device(Arc::clone(&host));
+
+    let vs_dxbc = build_e2e_dxil_vs_cbv();
+    let ps_dxbc = build_e2e_dxil_ps();
+
+    const W: u32 = 64;
+    const H: u32 = 64;
+
+    unsafe {
+        let dvt = &*dev.vtbl;
+        let dp = dev.as_void_ptr();
+
+        let mut queue_ptr: *mut c_void = std::ptr::null_mut();
+        let qdesc = D3D12_COMMAND_QUEUE_DESC {
+            ty: D3D12_COMMAND_LIST_TYPE_DIRECT,
+            ..Default::default()
+        };
+        assert_eq!(
+            (dvt.create_command_queue)(dp, &qdesc, &IID_ID3D12COMMAND_QUEUE, &mut queue_ptr),
+            S_OK
+        );
+
+        let sink = Arc::new(FrameSink::new());
+        let mut factory_ptr: *mut c_void = std::ptr::null_mut();
+        let factory = create_dxgi_factory4(Arc::clone(&host), Arc::clone(&sink), 0);
+        assert_eq!(
+            ((*factory.vtbl).unknown.query_interface)(
+                factory.as_void_ptr(),
+                &IID_IDXGI_FACTORY4,
+                &mut factory_ptr,
+            ),
+            S_OK
+        );
+        drop(factory);
+        let f_vt = &*(*(factory_ptr as *const IDXGIFactory4)).vtbl;
+
+        let sc_desc = DXGI_SWAP_CHAIN_DESC1 {
+            width: W,
+            height: H,
+            format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            stereo: 0,
+            sample_desc: DXGI_SAMPLE_DESC::default(),
+            buffer_usage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+            buffer_count: 2,
+            scaling: DXGI_SCALING_STRETCH,
+            swap_effect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+            alpha_mode: DXGI_ALPHA_MODE_UNSPECIFIED,
+            flags: 0,
+        };
+        let mut sc_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (f_vt.create_swap_chain_for_hwnd)(
+                factory_ptr,
+                queue_ptr,
+                std::ptr::null_mut(),
+                &sc_desc,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                &mut sc_ptr,
+            ),
+            S_OK
+        );
+        let mut sc3_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            ((*(*(sc_ptr as *const IDXGISwapChain3)).vtbl)
+                .unknown
+                .query_interface)(sc_ptr, &IID_IDXGI_SWAP_CHAIN3, &mut sc3_ptr),
+            S_OK
+        );
+        com_release(sc_ptr);
+        com_release(factory_ptr);
+        let sc_vt = &*(*(sc3_ptr as *const IDXGISwapChain3)).vtbl;
+        let mut bb0: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (sc_vt.get_buffer)(sc3_ptr, 0, &IID_ID3D12RESOURCE, &mut bb0),
+            S_OK
+        );
+
+        let mut alloc_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_command_allocator)(
+                dp,
+                D3D12_COMMAND_LIST_TYPE_DIRECT,
+                &IID_ID3D12COMMAND_ALLOCATOR,
+                &mut alloc_ptr,
+            ),
+            S_OK
+        );
+        let mut cl_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_command_list)(
+                dp,
+                0,
+                D3D12_COMMAND_LIST_TYPE_DIRECT,
+                alloc_ptr,
+                std::ptr::null_mut(),
+                &IID_ID3D12GRAPHICS_COMMAND_LIST,
+                &mut cl_ptr,
+            ),
+            S_OK
+        );
+        let mut fence_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_fence)(
+                dp,
+                0,
+                D3D12_FENCE_FLAG_NONE,
+                &IID_ID3D12FENCE,
+                &mut fence_ptr
+            ),
+            S_OK
+        );
+
+        let cbv_range = D3D12_DESCRIPTOR_RANGE {
+            range_type: D3D12_DESCRIPTOR_RANGE_TYPE_CBV,
+            num_descriptors: 1,
+            base_shader_register: 0,
+            register_space: 0,
+            offset_in_descriptors_from_table_start: 0,
+        };
+        let root_param = D3D12_ROOT_PARAMETER {
+            parameter_type: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+            u: nyxia_d3d12::types::D3D12_ROOT_PARAMETER_UNION {
+                descriptor_table: D3D12_ROOT_DESCRIPTOR_TABLE {
+                    num_descriptor_ranges: 1,
+                    p_descriptor_ranges: &cbv_range,
+                },
+            },
+            shader_visibility: D3D12_SHADER_VISIBILITY_ALL,
+        };
+        let rs_desc = D3D12_ROOT_SIGNATURE_DESC {
+            num_parameters: 1,
+            p_parameters: &root_param,
+            num_static_samplers: 0,
+            p_static_samplers: std::ptr::null(),
+            flags: D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT,
+        };
+        let mut rs_blob: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            win64_d3d12_serialize_root_signature(
+                &rs_desc,
+                D3D_ROOT_SIGNATURE_VERSION_1_0,
+                &mut rs_blob,
+                std::ptr::null_mut(),
+            ),
+            S_OK
+        );
+        let rs_b = &*(rs_blob as *const ID3DBlob);
+        let mut rs_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_root_signature)(
+                dp,
+                0,
+                ((*rs_b.vtbl).get_buffer_pointer)(rs_blob),
+                ((*rs_b.vtbl).get_buffer_size)(rs_blob),
+                &IID_ID3D12ROOT_SIGNATURE,
+                &mut rs_ptr,
+            ),
+            S_OK
+        );
+        com_release(rs_blob);
+
+        let sem_pos = b"POSITION\0";
+        let sem_col = b"COLOR\0";
+        let input_elems = [
+            D3D12_INPUT_ELEMENT_DESC {
+                semantic_name: sem_pos.as_ptr(),
+                semantic_index: 0,
+                format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+                input_slot: 0,
+                aligned_byte_offset: 0,
+                input_slot_class: 0,
+                instance_data_step_rate: 0,
+            },
+            D3D12_INPUT_ELEMENT_DESC {
+                semantic_name: sem_col.as_ptr(),
+                semantic_index: 0,
+                format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+                input_slot: 0,
+                aligned_byte_offset: D3D12_APPEND_ALIGNED_ELEMENT,
+                input_slot_class: 0,
+                instance_data_step_rate: 0,
+            },
+        ];
+        let mut pso_desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+            root_signature: rs_ptr,
+            vs: D3D12_SHADER_BYTECODE {
+                shader_bytecode: vs_dxbc.as_ptr() as *const c_void,
+                byte_length: vs_dxbc.len(),
+            },
+            ps: D3D12_SHADER_BYTECODE {
+                shader_bytecode: ps_dxbc.as_ptr() as *const c_void,
+                byte_length: ps_dxbc.len(),
+            },
+            blend_state: Default::default(),
+            sample_mask: u32::MAX,
+            rasterizer_state: Default::default(),
+            depth_stencil_state: Default::default(),
+            input_layout: D3D12_INPUT_LAYOUT_DESC {
+                input_element_descs: input_elems.as_ptr(),
+                num_elements: 2,
+            },
+            primitive_topology_type: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+            num_render_targets: 1,
+            rtv_formats: [DXGI_FORMAT_R8G8B8A8_UNORM, 0, 0, 0, 0, 0, 0, 0],
+            dsv_format: 0,
+            sample_desc: DXGI_SAMPLE_DESC {
+                count: 1,
+                quality: 0,
+            },
+            node_mask: 0,
+            flags: 0,
+        };
+        pso_desc.rasterizer_state.cull_mode = 1;
+
+        let mut pso_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_graphics_pipeline_state)(
+                dp,
+                &pso_desc,
+                &IID_ID3D12PIPELINE_STATE,
+                &mut pso_ptr,
+            ),
+            S_OK
+        );
+
+        let mut rtv_heap: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_descriptor_heap)(
+                dp,
+                &D3D12_DESCRIPTOR_HEAP_DESC {
+                    ty: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+                    num_descriptors: 1,
+                    flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+                    node_mask: 0,
+                },
+                &IID_ID3D12DESCRIPTOR_HEAP,
+                &mut rtv_heap,
+            ),
+            S_OK
+        );
+        let rtv_hvt = &*(*(rtv_heap as *const nyxia_d3d12::heap::ID3D12DescriptorHeap)).vtbl;
+        let rtv_cpu = (rtv_hvt.get_cpu_handle)(rtv_heap);
+        (dvt.create_render_target_view)(dp, bb0, std::ptr::null(), rtv_cpu);
+
+        let mut cbv_heap: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_descriptor_heap)(
+                dp,
+                &D3D12_DESCRIPTOR_HEAP_DESC {
+                    ty: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    num_descriptors: 1,
+                    flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    node_mask: 0,
+                },
+                &IID_ID3D12DESCRIPTOR_HEAP,
+                &mut cbv_heap,
+            ),
+            S_OK
+        );
+        let cbv_hvt = &*(*(cbv_heap as *const nyxia_d3d12::heap::ID3D12DescriptorHeap)).vtbl;
+        let cbv_cpu = (cbv_hvt.get_cpu_handle)(cbv_heap);
+        let cbv_gpu = (cbv_hvt.get_gpu_handle)(cbv_heap);
+
+        let mut cb_res: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_committed_resource)(
+                dp,
+                &D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_UPLOAD),
+                D3D12_HEAP_FLAG_NONE,
+                &D3D12_RESOURCE_DESC::buffer(256, 0),
+                D3D12_RESOURCE_STATE_GENERIC_READ,
+                std::ptr::null(),
+                &IID_ID3D12RESOURCE,
+                &mut cb_res,
+            ),
+            S_OK
+        );
+        let cb_vt = &*(*(cb_res as *const nyxia_d3d12::resource::ID3D12Resource)).vtbl;
+        let mut cb_map: *mut c_void = std::ptr::null_mut();
+        assert_eq!((cb_vt.map)(cb_res, 0, std::ptr::null(), &mut cb_map), S_OK);
+        let cb_data = [0.5f32, 0.0, 0.0, 0.0];
+        std::ptr::copy_nonoverlapping(cb_data.as_ptr() as *const u8, cb_map as *mut u8, 16);
+        (cb_vt.unmap)(cb_res, 0, std::ptr::null());
+        let cb_va = (cb_vt.get_gpu_virtual_address)(cb_res);
+        (dvt.create_constant_buffer_view)(
+            dp,
+            &D3D12_CONSTANT_BUFFER_VIEW_DESC {
+                buffer_location: cb_va,
+                size_in_bytes: 256,
+            },
+            cbv_cpu,
+        );
+
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct Vertex {
+            pos: [f32; 4],
+            col: [f32; 4],
+        }
+        let verts = [
+            Vertex {
+                pos: [-0.5, 0.5, 0.0, 1.0],
+                col: [0.0, 1.0, 0.0, 1.0],
+            },
+            Vertex {
+                pos: [-0.25, -0.5, 0.0, 1.0],
+                col: [0.0, 1.0, 0.0, 1.0],
+            },
+            Vertex {
+                pos: [-0.75, -0.5, 0.0, 1.0],
+                col: [0.0, 1.0, 0.0, 1.0],
+            },
+        ];
+        let vb_bytes = std::mem::size_of_val(&verts) as u64;
+        let mut vb_res: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_committed_resource)(
+                dp,
+                &D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_UPLOAD),
+                D3D12_HEAP_FLAG_NONE,
+                &D3D12_RESOURCE_DESC::buffer(vb_bytes, 0),
+                D3D12_RESOURCE_STATE_GENERIC_READ,
+                std::ptr::null(),
+                &IID_ID3D12RESOURCE,
+                &mut vb_res,
+            ),
+            S_OK
+        );
+        let vb_vt = &*(*(vb_res as *const nyxia_d3d12::resource::ID3D12Resource)).vtbl;
+        let mut vb_map: *mut c_void = std::ptr::null_mut();
+        assert_eq!((vb_vt.map)(vb_res, 0, std::ptr::null(), &mut vb_map), S_OK);
+        std::ptr::copy_nonoverlapping(
+            verts.as_ptr() as *const u8,
+            vb_map as *mut u8,
+            vb_bytes as usize,
+        );
+        (vb_vt.unmap)(vb_res, 0, std::ptr::null());
+        let vb_va = (vb_vt.get_gpu_virtual_address)(vb_res);
+
+        let cl_vt = &*(*(cl_ptr as *const nyxia_d3d12::cmdlist::ID3D12GraphicsCommandList)).vtbl;
+        (cl_vt.set_pipeline_state)(cl_ptr, pso_ptr);
+        let to_rt = D3D12_RESOURCE_BARRIER::transition(
+            bb0,
+            D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+            D3D12_RESOURCE_STATE_PRESENT,
+            D3D12_RESOURCE_STATE_RENDER_TARGET,
+        );
+        (cl_vt.resource_barrier)(cl_ptr, 1, &to_rt);
+
+        let vp = D3D12_VIEWPORT {
+            top_left_x: 0.0,
+            top_left_y: 0.0,
+            width: W as f32,
+            height: H as f32,
+            min_depth: 0.0,
+            max_depth: 1.0,
+        };
+        let sc = D3D12_RECT {
+            left: 0,
+            top: 0,
+            right: W as i32,
+            bottom: H as i32,
+        };
+        (cl_vt.rs_set_viewports)(cl_ptr, 1, &vp);
+        (cl_vt.rs_set_scissor_rects)(cl_ptr, 1, &sc);
+        (cl_vt.om_set_render_targets)(cl_ptr, 1, &rtv_cpu, 1, std::ptr::null());
+        let clear = [0.0f32, 0.0, 0.5, 1.0];
+        (cl_vt.clear_render_target_view)(cl_ptr, rtv_cpu, &clear, 0, std::ptr::null());
+
+        (cl_vt.set_graphics_root_signature)(cl_ptr, rs_ptr);
+        let heaps = [cbv_heap];
+        (cl_vt.set_descriptor_heaps)(cl_ptr, 1, heaps.as_ptr());
+        (cl_vt.set_graphics_root_descriptor_table)(cl_ptr, 0, cbv_gpu);
+        (cl_vt.ia_set_primitive_topology)(cl_ptr, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        let vbv = D3D12_VERTEX_BUFFER_VIEW {
+            buffer_location: vb_va,
+            size_in_bytes: vb_bytes as u32,
+            stride_in_bytes: std::mem::size_of::<Vertex>() as u32,
+        };
+        (cl_vt.ia_set_vertex_buffers)(cl_ptr, 0, 1, &vbv);
+        (cl_vt.draw_instanced)(cl_ptr, 3, 1, 0, 0);
+
+        let to_present = D3D12_RESOURCE_BARRIER::transition(
+            bb0,
+            D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+            D3D12_RESOURCE_STATE_RENDER_TARGET,
+            D3D12_RESOURCE_STATE_PRESENT,
+        );
+        (cl_vt.resource_barrier)(cl_ptr, 1, &to_present);
+        assert_eq!((cl_vt.close)(cl_ptr), S_OK);
+
+        let q_vt = &*(*(queue_ptr as *const nyxia_d3d12::queue::ID3D12CommandQueue)).vtbl;
+        let lists = [cl_ptr];
+        (q_vt.execute_command_lists)(queue_ptr, 1, lists.as_ptr());
+        assert_eq!((q_vt.signal)(queue_ptr, fence_ptr, 1), S_OK);
+        let f_vt = &*(*(fence_ptr as *const nyxia_d3d12::fence::ID3D12Fence)).vtbl;
+        assert_eq!(
+            (f_vt.set_event_on_completion)(fence_ptr, 1, std::ptr::null_mut()),
+            S_OK
+        );
+
+        assert_eq!((sc_vt.present)(sc3_ptr, 0, 0), S_OK);
+        let frame = sink.latest_frame().expect("frame published");
+        let px_at = |x: usize, y: usize| -> [u8; 4] {
+            let off = (y * (W as usize) + x) * 4;
+            [
+                frame.rgba8[off],
+                frame.rgba8[off + 1],
+                frame.rgba8[off + 2],
+                frame.rgba8[off + 3],
+            ]
+        };
+        let shifted_center = px_at(32, 32);
+        let unshifted_left = px_at(16, 32);
+        assert!(
+            shifted_center[0] <= 2
+                && shifted_center[1] >= 253
+                && shifted_center[2] <= 2
+                && shifted_center[3] >= 253,
+            "expected green shifted triangle at (32,32), got {shifted_center:?}"
+        );
+        assert!(
+            unshifted_left[0] <= 2
+                && unshifted_left[1] <= 2
+                && unshifted_left[2].abs_diff(128) <= 2
+                && unshifted_left[3] >= 253,
+            "expected blue background at (16,32), got {unshifted_left:?}"
+        );
+
+        com_release(bb0);
+        com_release(sc3_ptr);
+        com_release(vb_res);
+        com_release(cb_res);
+        com_release(cbv_heap);
+        com_release(rtv_heap);
+        com_release(fence_ptr);
+        com_release(cl_ptr);
+        com_release(alloc_ptr);
+        com_release(queue_ptr);
+        com_release(pso_ptr);
+        com_release(rs_ptr);
+    }
+
+    drop(dev);
+    drop(host);
+    let errs = validation_errors().saturating_sub(baseline);
+    println!("dxil_sm6_triangle_cbv_e2e PASS: adapter={adapter_name} | validation_errors={errs}");
+    assert_eq!(errs, 0, "expected 0 Vulkan validation errors, got {errs}");
+}
+
+#[test]
+#[ignore = "requires Vulkan 1.3 ICD (run via ci linux-lavapipe or local GPU with --ignored)"]
+fn dxil_sm6_compute_e2e() {
+    let baseline = validation_errors();
+    let ctx = Context::new(true, None, None).expect("Vulkan context with validation");
+    let host: Arc<dyn HostGpu> = Arc::new(VkHost::new(ctx).expect("VkHost"));
+    let adapter_name = host.adapter_info().name.clone();
+    let dev = create_device(Arc::clone(&host));
+
+    const LANES: usize = 64;
+    const BYTES: u64 = (LANES as u64) * 4;
+
+    unsafe {
+        let dvt = &*dev.vtbl;
+        let dp = dev.as_void_ptr();
+
+        let mut queue_ptr: *mut c_void = std::ptr::null_mut();
+        let qdesc = D3D12_COMMAND_QUEUE_DESC {
+            ty: D3D12_COMMAND_LIST_TYPE_COMPUTE,
+            ..Default::default()
+        };
+        assert_eq!(
+            (dvt.create_command_queue)(dp, &qdesc, &IID_ID3D12COMMAND_QUEUE, &mut queue_ptr),
+            S_OK
+        );
+        let mut alloc_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_command_allocator)(
+                dp,
+                D3D12_COMMAND_LIST_TYPE_COMPUTE,
+                &IID_ID3D12COMMAND_ALLOCATOR,
+                &mut alloc_ptr
+            ),
+            S_OK
+        );
+        let mut cl_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_command_list)(
+                dp,
+                0,
+                D3D12_COMMAND_LIST_TYPE_COMPUTE,
+                alloc_ptr,
+                std::ptr::null_mut(),
+                &IID_ID3D12GRAPHICS_COMMAND_LIST,
+                &mut cl_ptr
+            ),
+            S_OK
+        );
+        let mut fence_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_fence)(
+                dp,
+                0,
+                D3D12_FENCE_FLAG_NONE,
+                &IID_ID3D12FENCE,
+                &mut fence_ptr
+            ),
+            S_OK
+        );
+
+        let default_hp = D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT);
+        let readback_hp = D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_READBACK);
+        let mut uav_ptr: *mut c_void = std::ptr::null_mut();
+        let mut readback_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_committed_resource)(
+                dp,
+                &default_hp,
+                D3D12_HEAP_FLAG_NONE,
+                &D3D12_RESOURCE_DESC::buffer(BYTES, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
+                D3D12_RESOURCE_STATE_COMMON,
+                std::ptr::null(),
+                &IID_ID3D12RESOURCE,
+                &mut uav_ptr
+            ),
+            S_OK
+        );
+        assert_eq!(
+            (dvt.create_committed_resource)(
+                dp,
+                &readback_hp,
+                D3D12_HEAP_FLAG_NONE,
+                &D3D12_RESOURCE_DESC::buffer(BYTES, 0),
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                std::ptr::null(),
+                &IID_ID3D12RESOURCE,
+                &mut readback_ptr
+            ),
+            S_OK
+        );
+
+        let nyrs = NyrsRootSignature {
+            parameters: vec![RootParamMeta::Uav {
+                shader_register: 0,
+                register_space: 0,
+            }],
+            static_samplers: Vec::new(),
+        }
+        .encode();
+        let mut rs_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_root_signature)(
+                dp,
+                0,
+                nyrs.as_ptr() as *const c_void,
+                nyrs.len(),
+                &IID_ID3D12ROOT_SIGNATURE,
+                &mut rs_ptr
+            ),
+            S_OK
+        );
+
+        let cs_dxbc = build_e2e_dxil_cs_uav();
+        let pso_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            root_signature: rs_ptr,
+            cs: D3D12_SHADER_BYTECODE {
+                shader_bytecode: cs_dxbc.as_ptr() as *const c_void,
+                byte_length: cs_dxbc.len(),
+            },
+            node_mask: 0,
+            cached_pso: std::ptr::null(),
+            cached_pso_size: 0,
+            flags: 0,
+        };
+        let mut pso_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_compute_pipeline_state)(
+                dp,
+                &pso_desc,
+                &IID_ID3D12PIPELINE_STATE,
+                &mut pso_ptr
+            ),
+            S_OK
+        );
+
+        let cl_vt = &*(*(cl_ptr as *const nyxia_d3d12::cmdlist::ID3D12GraphicsCommandList)).vtbl;
+        let b_init = [D3D12_RESOURCE_BARRIER::transition(
+            uav_ptr,
+            D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+            D3D12_RESOURCE_STATE_COMMON,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        )];
+        (cl_vt.resource_barrier)(cl_ptr, 1, b_init.as_ptr());
+
+        let uav_vt = &*(*(uav_ptr as *const nyxia_d3d12::resource::ID3D12Resource)).vtbl;
+        let uav_va = (uav_vt.get_gpu_virtual_address)(uav_ptr);
+        (cl_vt.set_pipeline_state)(cl_ptr, pso_ptr);
+        (cl_vt.set_compute_root_signature)(cl_ptr, rs_ptr);
+        (cl_vt.set_compute_root_unordered_access_view)(cl_ptr, 0, uav_va);
+        (cl_vt.dispatch)(cl_ptr, 1, 1, 1);
+
+        let b_readback = [D3D12_RESOURCE_BARRIER::transition(
+            uav_ptr,
+            D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_COPY_SOURCE,
+        )];
+        (cl_vt.resource_barrier)(cl_ptr, 1, b_readback.as_ptr());
+        (cl_vt.copy_buffer_region)(cl_ptr, readback_ptr, 0, uav_ptr, 0, BYTES);
+        assert_eq!((cl_vt.close)(cl_ptr), S_OK);
+
+        let q_vt = &*(*(queue_ptr as *const nyxia_d3d12::queue::ID3D12CommandQueue)).vtbl;
+        let lists = [cl_ptr];
+        (q_vt.execute_command_lists)(queue_ptr, 1, lists.as_ptr());
+        assert_eq!((q_vt.signal)(queue_ptr, fence_ptr, 1), S_OK);
+        let f_vt = &*(*(fence_ptr as *const nyxia_d3d12::fence::ID3D12Fence)).vtbl;
+        assert_eq!(
+            (f_vt.set_event_on_completion)(fence_ptr, 1, std::ptr::null_mut()),
+            S_OK
+        );
+
+        let rb_vt = &*(*(readback_ptr as *const nyxia_d3d12::resource::ID3D12Resource)).vtbl;
+        let mut rb_map: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (rb_vt.map)(readback_ptr, 0, std::ptr::null(), &mut rb_map),
+            S_OK
+        );
+        let mut got = [0u32; LANES];
+        std::ptr::copy_nonoverlapping(
+            rb_map as *const u8,
+            got.as_mut_ptr() as *mut u8,
+            BYTES as usize,
+        );
+        (rb_vt.unmap)(readback_ptr, 0, std::ptr::null());
+
+        let want: [u32; LANES] = std::array::from_fn(|i| 0x1000u32 + i as u32);
+        assert_eq!(got, want, "DXIL 64-lane compute readback mismatch");
+
+        com_release(pso_ptr);
+        com_release(rs_ptr);
+        com_release(readback_ptr);
+        com_release(uav_ptr);
+        com_release(fence_ptr);
+        com_release(cl_ptr);
+        com_release(alloc_ptr);
+        com_release(queue_ptr);
+    }
+
+    drop(dev);
+    drop(host);
+    let errs = validation_errors().saturating_sub(baseline);
+    println!("dxil_sm6_compute_e2e PASS: adapter={adapter_name} | validation_errors={errs}");
+    assert_eq!(errs, 0, "expected 0 Vulkan validation errors, got {errs}");
+}
