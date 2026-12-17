@@ -4240,6 +4240,9 @@ pub mod abi {
 
     /// Win64 ABI thunk for `kernel32!GetModuleHandleExW`.
     ///
+    /// Note: `GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS` (`0x4`) returns the primary
+    /// module base for happy-path CRT startup without per-image address lookup.
+    ///
     /// # Safety
     /// `ph_module` must be writable if non-null; `lp_module_name` must be null,
     /// a valid UTF-16 string, or an image address when `dw_flags & 4 != 0`.
@@ -4292,7 +4295,8 @@ pub mod abi {
         1
     }
 
-    /// Win64 ABI thunk for `RtlCaptureContext`.
+    /// Win64 ABI thunk for `RtlCaptureContext` (happy-path CRT/SEH stub: zeroes `CONTEXT`
+    /// and sets `CONTEXT_AMD64 | CONTEXT_CONTROL` without capturing live host registers).
     ///
     /// # Safety
     /// `context_record` (if non-null) must point to 1232 bytes of writable `CONTEXT` storage.
@@ -4346,7 +4350,8 @@ pub mod abi {
         0
     }
 
-    /// Win64 ABI thunk for `RtlAddFunctionTable`.
+    /// Win64 ABI thunk for `RtlAddFunctionTable` (happy-path CRT/SEH stub: returns `TRUE`
+    /// without registering dynamic unwind tables).
     pub extern "win64" fn win64_rtl_add_function_table(
         _function_table: usize,
         _entry_count: u32,

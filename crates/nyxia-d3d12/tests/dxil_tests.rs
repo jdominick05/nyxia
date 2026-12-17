@@ -899,3 +899,131 @@ fn real_dxc_sm6_fixtures_parse_and_compile_to_spirv() {
         compile_dxil_to_spirv(cs_bytes, ShaderStage::Compute, Some(&cs_root)).expect("cs spirv");
     assert_eq!(cs_spv[0], SPIRV_MAGIC);
 }
+
+#[test]
+fn dxil_vs_6_0_vertex_id_and_instance_id_builtins() {
+    // Build a VS declaring SV_VertexID (system_value_type=6) + SV_InstanceID (system_value_type=7)
+    // and assert emitted SPIR-V decorates them with BuiltIn VertexIndex (42) and InstanceIndex (43).
+    let mut bw = BitWriter::new();
+    bw.enter_subblock(8, 4);
+
+    bw.enter_subblock(17, 4);
+    bw.unabbrev(2, &[]); // 0: void
+    bw.unabbrev(7, &[32]); // 1: i32
+    bw.unabbrev(3, &[]); // 2: f32
+    bw.unabbrev(7, &[8]); // 3: i8
+    bw.unabbrev(21, &[0, 0]); // 4: void()
+    bw.unabbrev(21, &[0, 1, 1, 1, 1, 3, 1]); // 5: i32(i32, i32, i32, i8, i32)
+    bw.unabbrev(21, &[0, 0, 1, 1, 1, 3, 2]); // 6: void(i32, i32, i32, i8, f32)
+    bw.end_block();
+
+    bw.unabbrev(8, &[4, 0, 0, 0]); // 0: main
+    bw.unabbrev(8, &[5, 0, 1, 0]); // 1: dx.op.loadInput.i32
+    bw.unabbrev(8, &[6, 0, 1, 0]); // 2: dx.op.storeOutput.f32
+
+    bw.enter_subblock(11, 4);
+    bw.unabbrev(1, &[1]); // i32
+    bw.unabbrev(4, &[encode_sign_rotated(0)]); // 3: i32 0
+    bw.unabbrev(4, &[encode_sign_rotated(1)]); // 4: i32 1
+    bw.unabbrev(4, &[encode_sign_rotated(4)]); // 5: i32 4 (LOAD_INPUT)
+    bw.unabbrev(4, &[encode_sign_rotated(5)]); // 6: i32 5 (STORE_OUTPUT)
+    bw.unabbrev(1, &[3]); // i8
+    bw.unabbrev(4, &[encode_sign_rotated(0)]); // 7: i8 0
+    bw.end_block();
+
+    bw.enter_subblock(14, 4);
+    bw.unabbrev_str(1, &[0], "main");
+    bw.unabbrev_str(1, &[1], "dx.op.loadInput.i32");
+    bw.unabbrev_str(1, &[2], "dx.op.storeOutput.f32");
+    bw.end_block();
+
+    bw.enter_subblock(12, 4);
+    bw.unabbrev(1, &[1]);
+    let mut nv = 8u64;
+    let rel = |target: u64, cur: u64| -> u64 { cur - target };
+    // 8: vid = loadInput(4, sig=0, row=0, col=0, gs=0)
+    bw.unabbrev(
+        34,
+        &[
+            0,
+            0,
+            rel(1, nv),
+            rel(5, nv),
+            rel(3, nv),
+            rel(3, nv),
+            rel(7, nv),
+            rel(3, nv),
+        ],
+    );
+    nv += 1;
+    // 9: iid = loadInput(4, sig=1, row=0, col=0, gs=0)
+    bw.unabbrev(
+        34,
+        &[
+            0,
+            0,
+            rel(1, nv),
+            rel(5, nv),
+            rel(4, nv),
+            rel(3, nv),
+            rel(7, nv),
+            rel(3, nv),
+        ],
+    );
+    nv += 1;
+    // 10: sum = add vid, iid (BINOP ADD=0)
+    bw.unabbrev(2, &[rel(8, nv), rel(9, nv), 0]);
+    nv += 1;
+    // 11: fsum = uitofp sum -> f32 (CAST 5)
+    bw.unabbrev(3, &[rel(10, nv), 2, 5]);
+    nv += 1;
+    // storeOutput(5, sig=0, row=0, col=0, fsum)
+    bw.unabbrev(
+        34,
+        &[
+            0,
+            0,
+            rel(2, nv),
+            rel(6, nv),
+            rel(3, nv),
+            rel(3, nv),
+            rel(7, nv),
+            rel(11, nv),
+        ],
+    );
+    bw.unabbrev(10, &[]);
+    bw.end_block();
+
+    bw.end_block();
+
+    let isgn = build_sig_chunk(&[
+        ("SV_VertexID", 0, 6, 1, 0, 1),
+        ("SV_InstanceID", 0, 7, 1, 1, 1),
+    ]);
+    let osgn = build_sig_chunk(&[("SV_Position", 0, 1, 3, 0, 0xF)]);
+    let dxil = build_dxil_chunk(1, 6, 0, &bw.finish());
+    let dxbc = build_dxbc_container(&[(b"ISGN", &isgn), (b"OSGN", &osgn), (b"DXIL", &dxil)]);
+
+    let spv = compile_dxil_to_spirv(&dxbc, ShaderStage::Vertex, None)
+        .expect("compile VertexID+InstanceID VS");
+    assert_eq!(spv[0], SPIRV_MAGIC);
+
+    // Scan OpDecorate (opcode 71, 4 words) for BuiltIn (11) -> VertexIndex (42) and InstanceIndex (43).
+    let mut has_vertex_index = false;
+    let mut has_instance_index = false;
+    let mut i = 5usize;
+    while i < spv.len() {
+        let wc = (spv[i] >> 16) as usize;
+        let op = (spv[i] & 0xFFFF) as u16;
+        if op == 71 && wc == 4 && spv[i + 2] == 11 {
+            if spv[i + 3] == 42 {
+                has_vertex_index = true;
+            } else if spv[i + 3] == 43 {
+                has_instance_index = true;
+            }
+        }
+        i += wc.max(1);
+    }
+    assert!(has_vertex_index, "missing BuiltIn VertexIndex (42)");
+    assert!(has_instance_index, "missing BuiltIn InstanceIndex (43)");
+}

@@ -1535,12 +1535,12 @@ fn emit_dxil_spirv(
     let mut input_vars: HashMap<u32, u32> = HashMap::new();
     let mut scalar_input_regs: std::collections::HashSet<u32> = std::collections::HashSet::new();
     for elem in &container.inputs {
-        let is_vertex_id = module.header.stage == ShaderStage::Vertex
-            && (elem.system_value_type == 7
-                || elem.semantic_name.eq_ignore_ascii_case("SV_VertexID"));
-        let is_instance_id = module.header.stage == ShaderStage::Vertex
-            && (elem.system_value_type == 8
-                || elem.semantic_name.eq_ignore_ascii_case("SV_InstanceID"));
+        let is_vs = module.header.stage == ShaderStage::Vertex;
+        let by_name_vid = elem.semantic_name.eq_ignore_ascii_case("SV_VertexID");
+        let by_name_iid = elem.semantic_name.eq_ignore_ascii_case("SV_InstanceID");
+        let is_vertex_id = is_vs && (by_name_vid || (!by_name_iid && elem.system_value_type == 6));
+        let is_instance_id =
+            is_vs && (by_name_iid || (!by_name_vid && elem.system_value_type == 7));
         let var_id = b.alloc();
         if is_vertex_id || is_instance_id {
             SpvBuilder::emit(
@@ -2498,11 +2498,32 @@ fn emit_dxil_spirv(
                 ptr,
                 indices,
             } => {
-                if let Some(&idx_vid) = indices.last() {
-                    gep_targets.insert(*res_id, (*ptr, idx_vid));
+                if indices.len() != 2 {
+                    return Err(ShaderBridgeError::UnsupportedDxil(
+                        "only 2-index GEP [0, i] into global arrays is supported in DXIL",
+                    ));
                 }
+                let first_zero = match module.global_consts.get(&indices[0]) {
+                    Some(LlvmConst::Null(_)) | Some(LlvmConst::Int(_, 0)) => true,
+                    Some(_) => false,
+                    None => matches!(
+                        func.consts.get(&indices[0]),
+                        Some(LlvmConst::Null(_)) | Some(LlvmConst::Int(_, 0))
+                    ),
+                };
+                if !first_zero {
+                    return Err(ShaderBridgeError::UnsupportedDxil(
+                        "non-zero base GEP index is not supported in DXIL",
+                    ));
+                }
+                gep_targets.insert(*res_id, (*ptr, indices[1]));
             }
             LlvmInst::Load { res_id, ty, ptr } => {
+                if llvm_ty_to_scalar(*ty) != SpirvScalarTy::F32 {
+                    return Err(ShaderBridgeError::UnsupportedDxil(
+                        "only scalar f32 loads from global arrays are supported in DXIL",
+                    ));
+                }
                 let (gv_id, idx_vid) =
                     gep_targets
                         .get(ptr)
@@ -2525,14 +2546,21 @@ fn emit_dxil_spirv(
                     )?;
                     let f32_bits: Vec<u32> = match init_c {
                         LlvmConst::Data(raw) => raw.iter().map(|&v| v as u32).collect(),
-                        LlvmConst::Aggregate(elem_ids) => elem_ids
-                            .iter()
-                            .map(|eid| match module.global_consts.get(eid) {
-                                Some(LlvmConst::Float(bits)) => *bits,
-                                Some(LlvmConst::Null(_)) => 0,
-                                _ => 0,
-                            })
-                            .collect(),
+                        LlvmConst::Aggregate(elem_ids) => {
+                            let mut out = Vec::with_capacity(elem_ids.len());
+                            for eid in elem_ids {
+                                match module.global_consts.get(eid) {
+                                    Some(LlvmConst::Float(bits)) => out.push(*bits),
+                                    Some(LlvmConst::Null(_)) => out.push(0),
+                                    _ => {
+                                        return Err(ShaderBridgeError::UnsupportedDxil(
+                                            "non-float element in global array initializer",
+                                        ));
+                                    }
+                                }
+                            }
+                            out
+                        }
                         _ => {
                             return Err(ShaderBridgeError::UnsupportedDxil(
                                 "unsupported global array initializer",

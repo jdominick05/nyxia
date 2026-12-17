@@ -123,6 +123,8 @@ pub struct VfsImportAudit {
     pub sibling_dlls: BTreeMap<String, String>,
     /// Per-executable PE32+ import audit reports.
     pub executables: Vec<PeImportAudit>,
+    /// Files (`.dll` or `.exe`) that could not be read or parsed (`(vfs_path, error)`).
+    pub skipped_files: Vec<(String, String)>,
 }
 
 /// Audit a raw PE32+ image against the built-in clean-room kernel/CRT [`ExportRegistry`].
@@ -155,28 +157,32 @@ pub fn audit_vfs_imports(
     let mut sibling_dlls = BTreeMap::new();
     let mut sibling_exports: HashMap<String, HashSet<ExportKey>> = HashMap::new();
     let mut exe_paths = Vec::new();
+    let mut skipped_files = Vec::new();
 
     for path in all_files {
         let lower = path.to_ascii_lowercase();
         if lower.ends_with(".dll") {
-            if let Ok(bytes) = read_vfs_all(vfs, &path)
-                && let Ok(pe) = PeImage::parse(&bytes)
-            {
-                let file_name = path.rsplit('/').next().unwrap_or(&path);
-                let norm = normalize_module_name(file_name);
-                sibling_dlls
-                    .entry(norm.clone())
-                    .or_insert_with(|| path.clone());
-                let keys = sibling_exports.entry(norm).or_default();
-                if let Some(exp) = &pe.exports {
-                    for sym in &exp.symbols {
-                        if let Some(name) = &sym.name {
-                            keys.insert(ExportKey::Name(name.clone()));
-                        }
-                        if let Ok(ord) = u16::try_from(sym.ordinal) {
-                            keys.insert(ExportKey::Ordinal(ord));
+            match read_vfs_all(vfs, &path).and_then(|bytes| PeImage::parse(&bytes)) {
+                Ok(pe) => {
+                    let file_name = path.rsplit('/').next().unwrap_or(&path);
+                    let norm = normalize_module_name(file_name);
+                    sibling_dlls
+                        .entry(norm.clone())
+                        .or_insert_with(|| path.clone());
+                    let keys = sibling_exports.entry(norm).or_default();
+                    if let Some(exp) = &pe.exports {
+                        for sym in &exp.symbols {
+                            if let Some(name) = &sym.name {
+                                keys.insert(ExportKey::Name(name.clone()));
+                            }
+                            if let Ok(ord) = u16::try_from(sym.ordinal) {
+                                keys.insert(ExportKey::Ordinal(ord));
+                            }
                         }
                     }
+                }
+                Err(err) => {
+                    skipped_files.push((path, err.to_string()));
                 }
             }
         } else if lower.ends_with(".exe") {
@@ -186,19 +192,24 @@ pub fn audit_vfs_imports(
 
     let mut executables = Vec::with_capacity(exe_paths.len());
     for exe_path in exe_paths {
-        let bytes = read_vfs_all(vfs, &exe_path)?;
-        let pe = PeImage::parse(&bytes)?;
-        executables.push(audit_parsed_pe(
-            &pe,
-            registry,
-            &sibling_exports,
-            Some(&exe_path),
-        ));
+        match read_vfs_all(vfs, &exe_path).and_then(|bytes| {
+            let pe = PeImage::parse(&bytes)?;
+            Ok(audit_parsed_pe(
+                &pe,
+                registry,
+                &sibling_exports,
+                Some(&exe_path),
+            ))
+        }) {
+            Ok(audit) => executables.push(audit),
+            Err(err) => skipped_files.push((exe_path, err.to_string())),
+        }
     }
 
     Ok(VfsImportAudit {
         sibling_dlls,
         executables,
+        skipped_files,
     })
 }
 
