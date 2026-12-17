@@ -9,6 +9,7 @@ pub mod loader;
 pub mod modules;
 pub mod pe;
 pub mod tls;
+pub mod user32;
 
 pub use error::{HleError, HleResult};
 pub use exports::{ExportKey, ExportRegistry, normalize_module_name};
@@ -32,3 +33,4 @@ pub use tls::{
     DEFAULT_TLS_CAPACITY, DLL_PROCESS_ATTACH, DLL_PROCESS_DETACH, DLL_THREAD_ATTACH,
     DLL_THREAD_DETACH, TLS_OUT_OF_INDEXES, TlsManager,
 };
+pub use user32::{MSG, POINT, RECT, VirtualWindowManager, WNDCLASSEXW, register_user32_exports};

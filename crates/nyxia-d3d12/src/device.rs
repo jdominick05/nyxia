@@ -12,9 +12,10 @@ use gantry_host_api::pipeline::{
     ShaderStage, VertexElement,
 };
 use gantry_host_api::resource::{
-    BufferDesc, BufferUsage, MemoryClass, TextureDesc, TextureUsage, TextureViewDesc,
+    BufferDesc, BufferUsage, Format, MemoryClass, MemoryHeapDesc, MemoryRequirements, TextureDesc,
+    TextureUsage, TextureViewDesc,
 };
-use gantry_host_api::{HostGpu, RootSignatureId};
+use gantry_host_api::{GpuError, HostGpu, RootSignatureId};
 
 use crate::allocator::new_command_allocator;
 use crate::cmdlist::{BufferAddressRegistry, new_command_list};
@@ -24,8 +25,8 @@ use crate::com::{
 };
 use crate::fence::{FenceEventSignaler, new_fence};
 use crate::heap::{
-    CpuDescriptorSlot, DESCRIPTOR_HANDLE_INCREMENT, DescriptorRegistry, decode_cpu_handle,
-    new_descriptor_heap,
+    CpuDescriptorSlot, DESCRIPTOR_HANDLE_INCREMENT, DescriptorRegistry, ID3D12Heap,
+    decode_cpu_handle, new_descriptor_heap, new_memory_heap,
 };
 use crate::pipeline::{GraphicsPipelineTemplate, new_compute_pipeline, new_graphics_pipeline};
 use crate::queue::new_command_queue;
@@ -39,15 +40,16 @@ use crate::types::{
     D3D12_DESCRIPTOR_HEAP_TYPE, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
     D3D12_DESCRIPTOR_HEAP_TYPE_DSV, D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
     D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, D3D12_FENCE_FLAGS, D3D12_GRAPHICS_PIPELINE_STATE_DESC,
-    D3D12_HEAP_FLAGS, D3D12_HEAP_PROPERTIES, D3D12_RENDER_TARGET_VIEW_DESC, D3D12_RESOURCE_DESC,
-    D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_DIMENSION_TEXTURE1D,
-    D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_DIMENSION_TEXTURE3D,
-    D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
-    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE,
-    D3D12_RESOURCE_STATES, D3D12_SAMPLER_DESC, D3D12_SHADER_RESOURCE_VIEW_DESC,
-    D3D12_UNORDERED_ACCESS_VIEW_DESC, DXGI_FORMAT_UNKNOWN, d3d12_depth_to_gantry,
-    d3d12_raster_to_gantry, d3d12_rt_blend_to_gantry, d3d12_sampler_to_gantry,
-    d3d12_state_to_gantry, d3d12_topology_type_to_gantry, dxgi_to_format, dxgi_to_vertex_format,
+    D3D12_HEAP_DESC, D3D12_HEAP_FLAGS, D3D12_HEAP_PROPERTIES, D3D12_RENDER_TARGET_VIEW_DESC,
+    D3D12_RESOURCE_ALLOCATION_INFO, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER,
+    D3D12_RESOURCE_DIMENSION_TEXTURE1D, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+    D3D12_RESOURCE_DIMENSION_TEXTURE3D, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+    D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE, D3D12_RESOURCE_STATES, D3D12_SAMPLER_DESC,
+    D3D12_SHADER_RESOURCE_VIEW_DESC, D3D12_UNORDERED_ACCESS_VIEW_DESC, DXGI_FORMAT_UNKNOWN,
+    d3d12_depth_to_gantry, d3d12_raster_to_gantry, d3d12_rt_blend_to_gantry,
+    d3d12_sampler_to_gantry, d3d12_state_to_gantry, d3d12_topology_type_to_gantry, dxgi_to_format,
+    dxgi_to_vertex_format,
 };
 
 /// `ID3D12Device` Win64 COM vtable.
@@ -185,6 +187,32 @@ pub struct ID3D12DeviceVtbl {
         *const GUID,
         *mut *mut c_void,
     ) -> HRESULT,
+    /// `ID3D12Device::CreateHeap`.
+    pub create_heap: unsafe extern "win64" fn(
+        *mut c_void,
+        *const D3D12_HEAP_DESC,
+        *const GUID,
+        *mut *mut c_void,
+    ) -> HRESULT,
+    /// `ID3D12Device::CreatePlacedResource`.
+    pub create_placed_resource: unsafe extern "win64" fn(
+        *mut c_void,
+        *mut c_void,
+        u64,
+        *const D3D12_RESOURCE_DESC,
+        D3D12_RESOURCE_STATES,
+        *const c_void,
+        *const GUID,
+        *mut *mut c_void,
+    ) -> HRESULT,
+    /// `ID3D12Device::GetResourceAllocationInfo`.
+    pub get_resource_allocation_info: unsafe extern "win64" fn(
+        *mut c_void,
+        u32,
+        u32,
+        *const D3D12_RESOURCE_DESC,
+    )
+        -> D3D12_RESOURCE_ALLOCATION_INFO,
 }
 
 /// Inner state of `ID3D12Device`.
@@ -233,6 +261,9 @@ static DEVICE_VTBL: ID3D12DeviceVtbl = ID3D12DeviceVtbl {
     create_sampler: dev_create_sampler,
     create_committed_resource: dev_create_committed_resource,
     create_fence: dev_create_fence,
+    create_heap: dev_create_heap,
+    create_placed_resource: dev_create_placed_resource,
+    get_resource_allocation_info: dev_get_resource_allocation_info,
 };
 
 /// Create a new `ID3D12Device` COM object backed by `host`.
@@ -982,41 +1013,21 @@ fn write_shader_descriptor(
     }
 }
 
-unsafe extern "win64" fn dev_create_committed_resource(
-    this: *mut c_void,
-    heap_properties: *const D3D12_HEAP_PROPERTIES,
-    _heap_flags: D3D12_HEAP_FLAGS,
-    desc: *const D3D12_RESOURCE_DESC,
-    initial_resource_state: D3D12_RESOURCE_STATES,
-    _optimized_clear_value: *const c_void,
-    riid: *const GUID,
-    pp_resource: *mut *mut c_void,
-) -> HRESULT {
-    if pp_resource.is_null() {
-        return E_POINTER;
-    }
-    // SAFETY: Checked non-null.
-    unsafe { *pp_resource = std::ptr::null_mut() };
-    // SAFETY: Valid `ID3D12Device`.
-    let Some(dev) = (unsafe { ID3D12Device::from_raw(this) }) else {
-        return E_INVALIDARG;
-    };
-    if heap_properties.is_null() || desc.is_null() {
-        return E_INVALIDARG;
-    }
-    // SAFETY: Checked non-null.
-    let hp = unsafe { *heap_properties };
-    // SAFETY: Checked non-null.
-    let rd = unsafe { *desc };
-    let Some(memory_class) = hp.to_memory_class() else {
-        return E_INVALIDARG;
-    };
-    let initial_state = d3d12_state_to_gantry(initial_resource_state);
+enum GantryResourceDesc {
+    Buffer(BufferDesc),
+    Texture(TextureDesc, Format),
+}
 
-    let (handle, gpu_address) = match rd.dimension {
+fn d3d12_resource_desc_to_gantry(
+    rd: &D3D12_RESOURCE_DESC,
+    memory_class: MemoryClass,
+    initial_resource_state: D3D12_RESOURCE_STATES,
+) -> Result<GantryResourceDesc, HRESULT> {
+    let initial_state = d3d12_state_to_gantry(initial_resource_state);
+    match rd.dimension {
         D3D12_RESOURCE_DIMENSION_BUFFER => {
             if rd.width == 0 {
-                return E_INVALIDARG;
+                return Err(E_INVALIDARG);
             }
             let usage = match memory_class {
                 MemoryClass::Upload => BufferUsage {
@@ -1042,18 +1053,13 @@ unsafe extern "win64" fn dev_create_committed_resource(
             let buf_desc = BufferDesc::new(rd.width, usage)
                 .in_memory(memory_class)
                 .starting_in(initial_state);
-            let Ok(buf_id) = dev.state.host.create_buffer(&buf_desc) else {
-                return E_FAIL;
-            };
-            let addr = dev.state.host.buffer_address(buf_id).unwrap_or(0);
-            dev.state.buffer_addrs.insert(addr, rd.width, buf_id);
-            (ResourceHandle::Buffer(buf_id), addr)
+            Ok(GantryResourceDesc::Buffer(buf_desc))
         }
         D3D12_RESOURCE_DIMENSION_TEXTURE1D
         | D3D12_RESOURCE_DIMENSION_TEXTURE2D
         | D3D12_RESOURCE_DIMENSION_TEXTURE3D => {
             let Some(format) = dxgi_to_format(rd.format) else {
-                return E_INVALIDARG;
+                return Err(E_INVALIDARG);
             };
             let is_ds = (rd.flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0;
             let usage = TextureUsage {
@@ -1083,12 +1089,63 @@ unsafe extern "win64" fn dev_create_committed_resource(
             .in_memory(memory_class)
             .starting_in(initial_state);
             tex_desc.sample_count = rd.sample_desc.count.max(1);
+            Ok(GantryResourceDesc::Texture(tex_desc, format))
+        }
+        _ => Err(E_INVALIDARG),
+    }
+}
+
+unsafe extern "win64" fn dev_create_committed_resource(
+    this: *mut c_void,
+    heap_properties: *const D3D12_HEAP_PROPERTIES,
+    _heap_flags: D3D12_HEAP_FLAGS,
+    desc: *const D3D12_RESOURCE_DESC,
+    initial_resource_state: D3D12_RESOURCE_STATES,
+    _optimized_clear_value: *const c_void,
+    riid: *const GUID,
+    pp_resource: *mut *mut c_void,
+) -> HRESULT {
+    if pp_resource.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: Checked non-null.
+    unsafe { *pp_resource = std::ptr::null_mut() };
+    // SAFETY: Valid `ID3D12Device`.
+    let Some(dev) = (unsafe { ID3D12Device::from_raw(this) }) else {
+        return E_INVALIDARG;
+    };
+    if heap_properties.is_null() || desc.is_null() {
+        return E_INVALIDARG;
+    }
+    // SAFETY: Checked non-null.
+    let hp = unsafe { *heap_properties };
+    // SAFETY: Checked non-null.
+    let rd = unsafe { *desc };
+    let Some(memory_class) = hp.to_memory_class() else {
+        return E_INVALIDARG;
+    };
+
+    let gantry_desc = match d3d12_resource_desc_to_gantry(&rd, memory_class, initial_resource_state)
+    {
+        Ok(d) => d,
+        Err(hr) => return hr,
+    };
+
+    let (handle, gpu_address) = match gantry_desc {
+        GantryResourceDesc::Buffer(buf_desc) => {
+            let Ok(buf_id) = dev.state.host.create_buffer(&buf_desc) else {
+                return E_FAIL;
+            };
+            let addr = dev.state.host.buffer_address(buf_id).unwrap_or(0);
+            dev.state.buffer_addrs.insert(addr, rd.width, buf_id);
+            (ResourceHandle::Buffer(buf_id), addr)
+        }
+        GantryResourceDesc::Texture(tex_desc, format) => {
             let Ok(tex_id) = dev.state.host.create_texture(&tex_desc) else {
                 return E_FAIL;
             };
             (ResourceHandle::Texture { id: tex_id, format }, 0)
         }
-        _ => return E_INVALIDARG,
     };
 
     let res = new_resource(
@@ -1129,6 +1186,181 @@ unsafe extern "win64" fn dev_create_fence(
         dev.state.event_signaler.clone(),
     );
     return_com_interface(fence, riid, pp_fence)
+}
+
+unsafe extern "win64" fn dev_create_heap(
+    this: *mut c_void,
+    desc: *const D3D12_HEAP_DESC,
+    riid: *const GUID,
+    ppv_heap: *mut *mut c_void,
+) -> HRESULT {
+    if ppv_heap.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: Checked non-null.
+    unsafe { *ppv_heap = std::ptr::null_mut() };
+    // SAFETY: Valid `ID3D12Device`.
+    let Some(dev) = (unsafe { ID3D12Device::from_raw(this) }) else {
+        return E_INVALIDARG;
+    };
+    if desc.is_null() {
+        return E_INVALIDARG;
+    }
+    if !dev.state.host.features().placed_resources {
+        return E_NOTIMPL;
+    }
+    // SAFETY: Checked non-null.
+    let hd = unsafe { *desc };
+    let Some(memory_class) = hd.properties.to_memory_class() else {
+        return E_INVALIDARG;
+    };
+    let mut heap_desc = MemoryHeapDesc::new(hd.size_in_bytes, memory_class);
+    if hd.alignment != 0 {
+        heap_desc = heap_desc.with_alignment(hd.alignment);
+    }
+    let heap_id = match dev.state.host.create_heap(&heap_desc) {
+        Ok(id) => id,
+        Err(GpuError::Unsupported(_)) => return E_NOTIMPL,
+        Err(_) => return E_FAIL,
+    };
+    let heap = new_memory_heap(Arc::clone(&dev.state.host), heap_id, hd, memory_class);
+    return_com_interface(heap, riid, ppv_heap)
+}
+
+unsafe extern "win64" fn dev_create_placed_resource(
+    this: *mut c_void,
+    p_heap: *mut c_void,
+    heap_offset: u64,
+    desc: *const D3D12_RESOURCE_DESC,
+    initial_resource_state: D3D12_RESOURCE_STATES,
+    _optimized_clear_value: *const c_void,
+    riid: *const GUID,
+    ppv_resource: *mut *mut c_void,
+) -> HRESULT {
+    if ppv_resource.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: Checked non-null.
+    unsafe { *ppv_resource = std::ptr::null_mut() };
+    // SAFETY: Valid `ID3D12Device`.
+    let Some(dev) = (unsafe { ID3D12Device::from_raw(this) }) else {
+        return E_INVALIDARG;
+    };
+    // SAFETY: Valid `ID3D12Heap`.
+    let Some(heap) = (unsafe { ID3D12Heap::from_raw(p_heap) }) else {
+        return E_INVALIDARG;
+    };
+    if desc.is_null() {
+        return E_INVALIDARG;
+    }
+    if !dev.state.host.features().placed_resources {
+        return E_NOTIMPL;
+    }
+    // SAFETY: Checked non-null.
+    let rd = unsafe { *desc };
+    let memory_class = heap.state.memory_class;
+    let gantry_desc = match d3d12_resource_desc_to_gantry(&rd, memory_class, initial_resource_state)
+    {
+        Ok(d) => d,
+        Err(hr) => return hr,
+    };
+
+    let (handle, gpu_address) = match gantry_desc {
+        GantryResourceDesc::Buffer(buf_desc) => {
+            let buf_id = match dev.state.host.create_placed_buffer(
+                heap.state.heap_id,
+                heap_offset,
+                &buf_desc,
+            ) {
+                Ok(id) => id,
+                Err(GpuError::Unsupported(_)) => return E_NOTIMPL,
+                Err(_) => return E_FAIL,
+            };
+            let addr = dev.state.host.buffer_address(buf_id).unwrap_or(0);
+            dev.state.buffer_addrs.insert(addr, rd.width, buf_id);
+            (ResourceHandle::Buffer(buf_id), addr)
+        }
+        GantryResourceDesc::Texture(tex_desc, format) => {
+            let tex_id = match dev.state.host.create_placed_texture(
+                heap.state.heap_id,
+                heap_offset,
+                &tex_desc,
+            ) {
+                Ok(id) => id,
+                Err(GpuError::Unsupported(_)) => return E_NOTIMPL,
+                Err(_) => return E_FAIL,
+            };
+            (ResourceHandle::Texture { id: tex_id, format }, 0)
+        }
+    };
+
+    let res = new_resource(
+        Arc::clone(&dev.state.host),
+        handle,
+        rd,
+        heap.state.desc.properties,
+        memory_class,
+        gpu_address,
+        &dev.state.upload_tracker,
+    );
+    return_com_interface(res, riid, ppv_resource)
+}
+
+unsafe extern "win64" fn dev_get_resource_allocation_info(
+    this: *mut c_void,
+    _visible_mask: u32,
+    num_resource_descs: u32,
+    resource_descs: *const D3D12_RESOURCE_DESC,
+) -> D3D12_RESOURCE_ALLOCATION_INFO {
+    let Some(dev) = (unsafe { ID3D12Device::from_raw(this) }) else {
+        return D3D12_RESOURCE_ALLOCATION_INFO::default();
+    };
+    if num_resource_descs == 0 || resource_descs.is_null() {
+        return D3D12_RESOURCE_ALLOCATION_INFO::default();
+    }
+    // SAFETY: Caller guarantees `num_resource_descs` valid elements at `resource_descs`.
+    let descs = unsafe { std::slice::from_raw_parts(resource_descs, num_resource_descs as usize) };
+    let mut total_size = 0u64;
+    let mut max_align = 1u64;
+    for rd in descs {
+        let req = match d3d12_resource_desc_to_gantry(rd, MemoryClass::Device, 0) {
+            Ok(GantryResourceDesc::Buffer(buf_desc)) => dev
+                .state
+                .host
+                .buffer_memory_requirements(&buf_desc)
+                .unwrap_or(MemoryRequirements {
+                    size: rd.width.max(1),
+                    alignment: rd.alignment.max(MemoryHeapDesc::DEFAULT_ALIGNMENT),
+                }),
+            Ok(GantryResourceDesc::Texture(tex_desc, _)) => dev
+                .state
+                .host
+                .texture_memory_requirements(&tex_desc)
+                .unwrap_or(MemoryRequirements {
+                    size: rd
+                        .width
+                        .saturating_mul(u64::from(rd.height).max(1))
+                        .saturating_mul(u64::from(rd.depth_or_array_size).max(1))
+                        .saturating_mul(4)
+                        .max(MemoryHeapDesc::DEFAULT_ALIGNMENT),
+                    alignment: rd.alignment.max(MemoryHeapDesc::DEFAULT_ALIGNMENT),
+                }),
+            Err(_) => {
+                return D3D12_RESOURCE_ALLOCATION_INFO {
+                    size_in_bytes: u64::MAX,
+                    alignment: 0,
+                };
+            }
+        };
+        let align = req.alignment.max(1);
+        max_align = max_align.max(align);
+        let aligned_offset = (total_size + align - 1) & !(align - 1);
+        total_size = aligned_offset.saturating_add(req.size);
+    }
+    D3D12_RESOURCE_ALLOCATION_INFO {
+        size_in_bytes: total_size,
+        alignment: max_align,
+    }
 }
 
 fn return_com_interface<V: 'static, S: ComImpl>(

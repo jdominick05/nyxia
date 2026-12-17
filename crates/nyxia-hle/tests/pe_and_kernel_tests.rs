@@ -808,3 +808,296 @@ fn xinput_hle_get_state_and_capabilities() {
     assert_eq!(caps.dev_type, 0x01);
     assert_eq!(caps.sub_type, 0x01);
 }
+
+#[test]
+fn crt_kernel32_and_virtual_user32_hle_work_end_to_end() {
+    use nyxia_hle::kernel::{abi, register_kernel_exports};
+    use nyxia_hle::user32::{
+        MSG, PM_REMOVE, RECT, WM_QUIT, WNDCLASSEXW, WS_OVERLAPPEDWINDOW, win64_adjust_window_rect,
+        win64_create_window_ex_w, win64_def_window_proc_w, win64_destroy_window,
+        win64_dispatch_message_w, win64_get_client_rect, win64_get_message_w, win64_peek_message_w,
+        win64_post_quit_message, win64_register_class_ex_w, win64_show_window,
+        win64_translate_message, win64_update_window,
+    };
+
+    // Verify all new kernel32 + user32 exports are registered
+    let mut reg = ExportRegistry::new();
+    register_kernel_exports(&mut reg);
+    for sym in [
+        "GetCommandLineA",
+        "GetCommandLineW",
+        "GetEnvironmentStringsW",
+        "FreeEnvironmentStringsW",
+        "GetStdHandle",
+        "GetFileType",
+        "WriteFile",
+        "WriteConsoleA",
+        "WriteConsoleW",
+        "ExitProcess",
+        "GetModuleFileNameA",
+        "GetModuleFileNameW",
+        "GetStartupInfoW",
+        "GetSystemTimeAsFileTime",
+        "IsProcessorFeaturePresent",
+        "IsDebuggerPresent",
+        "SetUnhandledExceptionFilter",
+        "UnhandledExceptionFilter",
+        "EncodePointer",
+        "DecodePointer",
+        "FlsAlloc",
+        "FlsFree",
+        "FlsGetValue",
+        "FlsSetValue",
+        "InitializeSListHead",
+        "GetACP",
+        "GetCPInfo",
+        "MultiByteToWideChar",
+        "WideCharToMultiByte",
+        "OutputDebugStringA",
+        "OutputDebugStringW",
+    ] {
+        assert!(
+            reg.resolve(
+                "kernel32.dll",
+                &ImportSymbol::Name {
+                    hint: 0,
+                    name: sym.to_string()
+                }
+            )
+            .is_some(),
+            "missing kernel32 export {sym}"
+        );
+    }
+    for sym in [
+        "RegisterClassExW",
+        "CreateWindowExW",
+        "DestroyWindow",
+        "ShowWindow",
+        "UpdateWindow",
+        "PeekMessageW",
+        "GetMessageW",
+        "TranslateMessage",
+        "DispatchMessageW",
+        "DefWindowProcW",
+        "GetClientRect",
+        "AdjustWindowRect",
+        "PostQuitMessage",
+    ] {
+        assert!(
+            reg.resolve(
+                "user32.dll",
+                &ImportSymbol::Name {
+                    hint: 0,
+                    name: sym.to_string()
+                }
+            )
+            .is_some(),
+            "missing user32 export {sym}"
+        );
+    }
+
+    let tmp = TempDir::new("crt-user32");
+    let vfs = Arc::new(LooseDirVfs::open(tmp.path()).unwrap());
+    let ctx = KernelContext::new(vfs, Arc::from(default_memory()), Arc::from(default_clock()));
+    let _guard = KernelContext::enter(&ctx);
+
+    // Command line, env, module filename, startup info, filetime, pointer encoding
+    assert!(!abi::win64_get_command_line_a().is_null());
+    assert!(!abi::win64_get_command_line_w().is_null());
+    let env_w = abi::win64_get_environment_strings_w();
+    assert!(!env_w.is_null());
+    assert_eq!(abi::win64_free_environment_strings_w(env_w), 1);
+
+    let mut mod_a = [0u8; 64];
+    let len_a = unsafe { abi::win64_get_module_file_name_a(0, mod_a.as_mut_ptr(), 64) };
+    assert!(len_a > 0);
+    let mut mod_w = [0u16; 64];
+    let len_w = unsafe { abi::win64_get_module_file_name_w(0, mod_w.as_mut_ptr(), 64) };
+    assert!(len_w > 0);
+
+    let mut si = [0xAAu8; 104];
+    unsafe { abi::win64_get_startup_info_w(si.as_mut_ptr()) };
+    assert_eq!(u32::from_le_bytes([si[0], si[1], si[2], si[3]]), 104);
+
+    let mut ft = abi::FILETIME::default();
+    unsafe { abi::win64_get_system_time_as_file_time(&mut ft) };
+    assert!(ft.dw_high_date_time > 0);
+
+    assert_eq!(abi::win64_is_processor_feature_present(10), 1); // SSE2
+    assert_eq!(abi::win64_is_debugger_present(), 0);
+    let prev = abi::win64_set_unhandled_exception_filter(0x1234_5678);
+    assert_eq!(prev, 0);
+    assert_eq!(abi::win64_set_unhandled_exception_filter(0), 0x1234_5678);
+    assert_eq!(abi::win64_unhandled_exception_filter(std::ptr::null()), 1);
+
+    let encoded = abi::win64_encode_pointer(0xDEAD_BEEF);
+    assert_ne!(encoded, 0xDEAD_BEEF);
+    assert_eq!(abi::win64_decode_pointer(encoded), 0xDEAD_BEEF);
+
+    // FLS & SList
+    let fls_idx = abi::win64_fls_alloc(0);
+    assert_ne!(fls_idx, u32::MAX);
+    assert_eq!(abi::win64_fls_set_value(fls_idx, 0xCAFE_BABE), 1);
+    assert_eq!(abi::win64_fls_get_value(fls_idx), 0xCAFE_BABE);
+    assert_eq!(abi::win64_fls_free(fls_idx), 1);
+    let mut slist = [u64::MAX; 2];
+    unsafe { abi::win64_initialize_slist_head(&mut slist) };
+    assert_eq!(slist, [0, 0]);
+
+    // Codepage & UTF-8 <-> UTF-16
+    assert_eq!(abi::win64_get_acp(), 65001);
+    let mut cp = abi::CPINFO::default();
+    assert_eq!(unsafe { abi::win64_get_cp_info(65001, &mut cp) }, 1);
+    assert_eq!(cp.max_char_size, 4);
+
+    let src_utf8 = b"Hello\0";
+    let mut wbuf = [0u16; 16];
+    let wlen = unsafe {
+        abi::win64_multi_byte_to_wide_char(65001, 0, src_utf8.as_ptr(), -1, wbuf.as_mut_ptr(), 16)
+    };
+    assert_eq!(wlen, 6);
+    let mut mbuf = [0u8; 16];
+    let mlen = unsafe {
+        abi::win64_wide_char_to_multi_byte(
+            65001,
+            0,
+            wbuf.as_ptr(),
+            -1,
+            mbuf.as_mut_ptr(),
+            16,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+        )
+    };
+    assert_eq!(mlen, 6);
+    assert_eq!(&mbuf[..6], b"Hello\0");
+
+    // Stdout/stderr & OutputDebugString & ExitProcess
+    let stdout_h = abi::win64_get_std_handle((-11i32) as u32);
+    let stderr_h = abi::win64_get_std_handle((-12i32) as u32);
+    assert_eq!(abi::win64_get_file_type(stdout_h), 2);
+    let mut written = 0u32;
+    assert_eq!(
+        unsafe {
+            abi::win64_write_file(
+                stdout_h,
+                b"out1".as_ptr(),
+                4,
+                &mut written,
+                std::ptr::null_mut(),
+            )
+        },
+        1
+    );
+    assert_eq!(written, 4);
+    assert_eq!(
+        unsafe {
+            abi::win64_write_console_a(
+                stderr_h,
+                b"err1".as_ptr(),
+                4,
+                &mut written,
+                std::ptr::null_mut(),
+            )
+        },
+        1
+    );
+    let wmsg: Vec<u16> = "out2".encode_utf16().collect();
+    assert_eq!(
+        unsafe {
+            abi::win64_write_console_w(
+                stdout_h,
+                wmsg.as_ptr(),
+                wmsg.len() as u32,
+                &mut written,
+                std::ptr::null_mut(),
+            )
+        },
+        1
+    );
+    assert_eq!(ctx.stdout_bytes(), b"out1out2");
+    assert_eq!(ctx.stderr_bytes(), b"err1");
+
+    unsafe { abi::win64_output_debug_string_a(b"dbgA\0".as_ptr()) };
+    let dbg_w: Vec<u16> = "dbgW\0".encode_utf16().collect();
+    unsafe { abi::win64_output_debug_string_w(dbg_w.as_ptr()) };
+    assert_eq!(
+        ctx.debug_strings(),
+        vec!["dbgA".to_string(), "dbgW".to_string()]
+    );
+
+    abi::win64_exit_process(42);
+    assert_eq!(ctx.exit_code(), Some(42));
+
+    // Virtual headless user32.dll window & message loop
+    let cls_name: Vec<u16> = "NyxiaTestWnd\0".encode_utf16().collect();
+    let wcx = WNDCLASSEXW {
+        cb_size: std::mem::size_of::<WNDCLASSEXW>() as u32,
+        style: 0,
+        lpfn_wnd_proc: win64_def_window_proc_w as *const () as usize,
+        cb_cls_extra: 0,
+        cb_wnd_extra: 0,
+        h_instance: 0,
+        h_icon: 0,
+        h_cursor: 0,
+        hbr_background: 0,
+        lpsz_menu_name: std::ptr::null(),
+        lpsz_class_name: cls_name.as_ptr(),
+        h_icon_sm: 0,
+    };
+    let atom = unsafe { win64_register_class_ex_w(&wcx) };
+    assert_ne!(atom, 0);
+
+    let mut rect = RECT {
+        left: 0,
+        top: 0,
+        right: 800,
+        bottom: 600,
+    };
+    assert_eq!(
+        unsafe { win64_adjust_window_rect(&mut rect, WS_OVERLAPPEDWINDOW, 0) },
+        1
+    );
+    assert!(rect.right - rect.left > 800);
+
+    let hwnd = unsafe {
+        win64_create_window_ex_w(
+            0,
+            cls_name.as_ptr(),
+            cls_name.as_ptr(),
+            WS_OVERLAPPEDWINDOW,
+            0,
+            0,
+            800,
+            600,
+            0,
+            0,
+            0,
+            std::ptr::null_mut(),
+        )
+    };
+    assert_ne!(hwnd, 0);
+    assert_eq!(win64_show_window(hwnd, 1), 0);
+    assert_eq!(win64_update_window(hwnd), 1);
+
+    let mut client_rect = RECT::default();
+    assert_eq!(unsafe { win64_get_client_rect(hwnd, &mut client_rect) }, 1);
+    assert_eq!(client_rect.right, 800);
+    assert_eq!(client_rect.bottom, 600);
+
+    win64_post_quit_message(7);
+    let mut msg = MSG::default();
+    assert_eq!(
+        unsafe { win64_peek_message_w(&mut msg, hwnd, 0, 0, PM_REMOVE) },
+        1
+    );
+    assert_eq!(msg.message, WM_QUIT);
+    assert_eq!(msg.wparam, 7);
+    assert_eq!(win64_translate_message(&msg), 1);
+    unsafe { win64_dispatch_message_w(&msg) };
+
+    assert_eq!(win64_destroy_window(hwnd), 1);
+    let mut msg2 = MSG::default();
+    assert_eq!(unsafe { win64_get_message_w(&mut msg2, 0, 0, 0) }, 1); // WM_DESTROY
+    assert_eq!(unsafe { win64_get_message_w(&mut msg2, 0, 0, 0) }, 0); // WM_QUIT
+}

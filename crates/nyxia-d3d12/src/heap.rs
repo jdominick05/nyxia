@@ -6,16 +6,17 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, RwLock};
 
 use gantry_host_api::descriptor::Descriptor;
-use gantry_host_api::resource::Format;
-use gantry_host_api::{DescriptorHeapId, HostGpu, TextureId, TextureViewId};
+use gantry_host_api::resource::{Format, MemoryClass};
+use gantry_host_api::{DescriptorHeapId, HeapId, HostGpu, TextureId, TextureViewId};
 
 use crate::com::{
     ComImpl, ComObject, ComPtr, E_NOTIMPL, GUID, HRESULT, IID_ID3D12DESCRIPTOR_HEAP,
-    IID_ID3D12DEVICE_CHILD, IID_ID3D12OBJECT, IID_ID3D12PAGEABLE, IUnknownVtbl, S_OK, unknown_vtbl,
+    IID_ID3D12DEVICE_CHILD, IID_ID3D12HEAP, IID_ID3D12OBJECT, IID_ID3D12PAGEABLE, IUnknownVtbl,
+    S_OK, unknown_vtbl,
 };
 use crate::types::{
     D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_DESCRIPTOR_HEAP_DESC,
-    D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, D3D12_GPU_DESCRIPTOR_HANDLE,
+    D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, D3D12_GPU_DESCRIPTOR_HANDLE, D3D12_HEAP_DESC,
 };
 
 /// Fixed descriptor handle increment size (32 bytes per slot).
@@ -326,4 +327,92 @@ unsafe extern "win64" fn stub_get_device(
         unsafe { *ppv = std::ptr::null_mut() };
     }
     E_NOTIMPL
+}
+
+/// `ID3D12Heap` Win64 COM vtable.
+#[repr(C)]
+pub struct ID3D12HeapVtbl {
+    /// `IUnknown` base.
+    pub unknown: IUnknownVtbl,
+    /// `ID3D12Object::GetPrivateData`.
+    pub get_private_data:
+        unsafe extern "win64" fn(*mut c_void, *const GUID, *mut u32, *mut c_void) -> HRESULT,
+    /// `ID3D12Object::SetPrivateData`.
+    pub set_private_data:
+        unsafe extern "win64" fn(*mut c_void, *const GUID, u32, *const c_void) -> HRESULT,
+    /// `ID3D12Object::SetPrivateDataInterface`.
+    pub set_private_data_interface:
+        unsafe extern "win64" fn(*mut c_void, *const GUID, *const c_void) -> HRESULT,
+    /// `ID3D12Object::SetName`.
+    pub set_name: unsafe extern "win64" fn(*mut c_void, *const u16) -> HRESULT,
+    /// `ID3D12DeviceChild::GetDevice`.
+    pub get_device: unsafe extern "win64" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
+    /// `ID3D12Heap::GetDesc`.
+    pub get_desc: unsafe extern "win64" fn(*mut c_void) -> D3D12_HEAP_DESC,
+}
+
+/// Inner state of `ID3D12Heap`.
+pub struct MemoryHeapState {
+    /// Host GPU handle.
+    pub host: Arc<dyn HostGpu>,
+    /// Gantry heap ID.
+    pub heap_id: HeapId,
+    /// D3D12 heap description.
+    pub desc: D3D12_HEAP_DESC,
+    /// Resolved Gantry memory class.
+    pub memory_class: MemoryClass,
+}
+
+impl Drop for MemoryHeapState {
+    fn drop(&mut self) {
+        self.host.destroy_heap(self.heap_id);
+    }
+}
+
+impl ComImpl for MemoryHeapState {
+    const IIDS: &'static [GUID] = &[
+        IID_ID3D12OBJECT,
+        IID_ID3D12DEVICE_CHILD,
+        IID_ID3D12PAGEABLE,
+        IID_ID3D12HEAP,
+    ];
+}
+
+/// `ID3D12Heap` COM object type.
+pub type ID3D12Heap = ComObject<ID3D12HeapVtbl, MemoryHeapState>;
+
+static MEMORY_HEAP_VTBL: ID3D12HeapVtbl = ID3D12HeapVtbl {
+    unknown: unknown_vtbl::<ID3D12HeapVtbl, MemoryHeapState>(),
+    get_private_data: stub_get_private_data,
+    set_private_data: stub_set_private_data,
+    set_private_data_interface: stub_set_private_data_interface,
+    set_name: stub_set_name,
+    get_device: stub_get_device,
+    get_desc: memory_heap_get_desc,
+};
+
+/// Construct a new `ID3D12Heap` COM object.
+pub fn new_memory_heap(
+    host: Arc<dyn HostGpu>,
+    heap_id: HeapId,
+    desc: D3D12_HEAP_DESC,
+    memory_class: MemoryClass,
+) -> ComPtr<ID3D12Heap> {
+    ComObject::new(
+        &MEMORY_HEAP_VTBL,
+        MemoryHeapState {
+            host,
+            heap_id,
+            desc,
+            memory_class,
+        },
+    )
+}
+
+unsafe extern "win64" fn memory_heap_get_desc(this: *mut c_void) -> D3D12_HEAP_DESC {
+    // SAFETY: Caller passes a valid `ID3D12Heap`.
+    let Some(obj) = (unsafe { ID3D12Heap::from_raw(this) }) else {
+        return D3D12_HEAP_DESC::default();
+    };
+    obj.state.desc
 }

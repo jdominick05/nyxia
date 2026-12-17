@@ -6,10 +6,15 @@ use std::sync::{Arc, Mutex};
 
 use gantry_host_api::HostGpu;
 
-use crate::com::{E_FAIL, E_POINTER, GUID, HRESULT, S_OK};
+use crate::blob::create_blob;
+use crate::com::{E_FAIL, E_INVALIDARG, E_NOINTERFACE, E_POINTER, GUID, HRESULT, S_OK};
 use crate::device::create_device_with_event_signaler;
 use crate::dxgi::{FrameSink, create_dxgi_factory4};
 use crate::fence::FenceEventSignaler;
+use crate::root_sig::{serialize_root_signature_desc, serialize_versioned_root_signature_desc};
+use crate::types::{
+    D3D_ROOT_SIGNATURE_VERSION_1_0, D3D12_ROOT_SIGNATURE_DESC, D3D12_VERSIONED_ROOT_SIGNATURE_DESC,
+};
 
 /// Event signaler callback taking a Win32 `HANDLE` value (`u64`).
 pub type EventSignalerCallback = Arc<dyn Fn(u64) + Send + Sync>;
@@ -182,6 +187,110 @@ pub unsafe extern "win64" fn win64_create_dxgi_factory2(
     S_OK
 }
 
+/// Win64 ABI thunk for `d3d12.dll!D3D12SerializeRootSignature`.
+///
+/// # Safety
+/// `p_root_signature` must point to a valid [`D3D12_ROOT_SIGNATURE_DESC`], and `pp_blob`
+/// (when non-null) must point to a writable `*mut c_void`.
+pub unsafe extern "win64" fn win64_d3d12_serialize_root_signature(
+    p_root_signature: *const D3D12_ROOT_SIGNATURE_DESC,
+    version: u32,
+    pp_blob: *mut *mut c_void,
+    pp_error_blob: *mut *mut c_void,
+) -> HRESULT {
+    if !pp_error_blob.is_null() {
+        // SAFETY: Checked non-null.
+        unsafe { *pp_error_blob = std::ptr::null_mut() };
+    }
+    if pp_blob.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: Checked non-null.
+    unsafe { *pp_blob = std::ptr::null_mut() };
+    if p_root_signature.is_null() || version != D3D_ROOT_SIGNATURE_VERSION_1_0 {
+        return E_INVALIDARG;
+    }
+    // SAFETY: Caller guarantees valid `D3D12_ROOT_SIGNATURE_DESC`.
+    let desc = unsafe { &*p_root_signature };
+    match unsafe { serialize_root_signature_desc(desc) } {
+        Ok(bytes) => {
+            let blob = create_blob(bytes);
+            // SAFETY: Checked non-null.
+            unsafe { *pp_blob = blob.into_raw() as *mut c_void };
+            S_OK
+        }
+        Err((hr, msg)) => {
+            if !pp_error_blob.is_null() {
+                let mut err_bytes = msg.into_bytes();
+                err_bytes.push(0);
+                let err_blob = create_blob(err_bytes);
+                // SAFETY: Checked non-null.
+                unsafe { *pp_error_blob = err_blob.into_raw() as *mut c_void };
+            }
+            hr
+        }
+    }
+}
+
+/// Win64 ABI thunk for `d3d12.dll!D3D12SerializeVersionedRootSignature`.
+///
+/// # Safety
+/// `p_root_signature` must point to a valid [`D3D12_VERSIONED_ROOT_SIGNATURE_DESC`], and
+/// `pp_blob` (when non-null) must point to a writable `*mut c_void`.
+pub unsafe extern "win64" fn win64_d3d12_serialize_versioned_root_signature(
+    p_root_signature: *const D3D12_VERSIONED_ROOT_SIGNATURE_DESC,
+    pp_blob: *mut *mut c_void,
+    pp_error_blob: *mut *mut c_void,
+) -> HRESULT {
+    if !pp_error_blob.is_null() {
+        // SAFETY: Checked non-null.
+        unsafe { *pp_error_blob = std::ptr::null_mut() };
+    }
+    if pp_blob.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: Checked non-null.
+    unsafe { *pp_blob = std::ptr::null_mut() };
+    if p_root_signature.is_null() {
+        return E_INVALIDARG;
+    }
+    // SAFETY: Caller guarantees valid `D3D12_VERSIONED_ROOT_SIGNATURE_DESC`.
+    let desc = unsafe { &*p_root_signature };
+    match unsafe { serialize_versioned_root_signature_desc(desc) } {
+        Ok(bytes) => {
+            let blob = create_blob(bytes);
+            // SAFETY: Checked non-null.
+            unsafe { *pp_blob = blob.into_raw() as *mut c_void };
+            S_OK
+        }
+        Err((hr, msg)) => {
+            if !pp_error_blob.is_null() {
+                let mut err_bytes = msg.into_bytes();
+                err_bytes.push(0);
+                let err_blob = create_blob(err_bytes);
+                // SAFETY: Checked non-null.
+                unsafe { *pp_error_blob = err_blob.into_raw() as *mut c_void };
+            }
+            hr
+        }
+    }
+}
+
+/// Win64 ABI thunk for `d3d12.dll!D3D12GetDebugInterface`.
+///
+/// # Safety
+/// `ppv_debug` (when non-null) must point to a writable `*mut c_void`.
+pub unsafe extern "win64" fn win64_d3d12_get_debug_interface(
+    _riid: *const GUID,
+    ppv_debug: *mut *mut c_void,
+) -> HRESULT {
+    if !ppv_debug.is_null() {
+        // SAFETY: Checked non-null.
+        unsafe { *ppv_debug = std::ptr::null_mut() };
+    }
+    E_NOINTERFACE
+}
+
 /// Export table of `(module_name, symbol_name, fn_addr)` entries for `nyxia-hle::ExportRegistry`.
 #[must_use]
 pub fn d3d12_export_table() -> &'static [(&'static str, &'static str, usize)] {
@@ -189,13 +298,28 @@ pub fn d3d12_export_table() -> &'static [(&'static str, &'static str, usize)] {
     // `usize` are not `const` in all Rust versions, so we store in a `OnceLock` or return a
     // `LazyLock`.
     use std::sync::OnceLock;
-    static TABLE: OnceLock<[(&'static str, &'static str, usize); 3]> = OnceLock::new();
+    static TABLE: OnceLock<[(&'static str, &'static str, usize); 6]> = OnceLock::new();
     TABLE.get_or_init(|| {
         [
             (
                 "d3d12.dll",
                 "D3D12CreateDevice",
                 win64_d3d12_create_device as *const () as usize,
+            ),
+            (
+                "d3d12.dll",
+                "D3D12SerializeRootSignature",
+                win64_d3d12_serialize_root_signature as *const () as usize,
+            ),
+            (
+                "d3d12.dll",
+                "D3D12SerializeVersionedRootSignature",
+                win64_d3d12_serialize_versioned_root_signature as *const () as usize,
+            ),
+            (
+                "d3d12.dll",
+                "D3D12GetDebugInterface",
+                win64_d3d12_get_debug_interface as *const () as usize,
             ),
             (
                 "dxgi.dll",

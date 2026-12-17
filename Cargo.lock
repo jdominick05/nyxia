@@ -1280,7 +1280,7 @@ dependencies = [
 [[package]]
 name = "gantry-host"
 version = "0.1.0-alpha.1"
-source = "git+https://github.com/jdominick05/gantry?tag=v0.1.0-alpha.1#d292984164e1e4613f012fbc199273668fbc4484"
+source = "git+https://github.com/jdominick05/gantry?rev=bf89983#bf899836ab0008554cd206febdaab67d85f97108"
 dependencies = [
  "anyhow",
  "ash",
@@ -1292,7 +1292,7 @@ dependencies = [
 [[package]]
 name = "gantry-host-api"
 version = "0.1.0-alpha.1"
-source = "git+https://github.com/jdominick05/gantry?tag=v0.1.0-alpha.1#d292984164e1e4613f012fbc199273668fbc4484"
+source = "git+https://github.com/jdominick05/gantry?rev=bf89983#bf899836ab0008554cd206febdaab67d85f97108"
 
 [[package]]
 name = "gethostname"
@@ -1343,7 +1343,7 @@ dependencies = [
 [[package]]
 name = "gfx10-spv"
 version = "0.1.0-alpha.1"
-source = "git+https://github.com/jdominick05/gantry?tag=v0.1.0-alpha.1#d292984164e1e4613f012fbc199273668fbc4484"
+source = "git+https://github.com/jdominick05/gantry?rev=bf89983#bf899836ab0008554cd206febdaab67d85f97108"
 dependencies = [
  "thiserror 2.0.21",
 ]
