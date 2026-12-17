@@ -3,7 +3,10 @@
 use std::ffi::c_void;
 
 use gantry_host_api::command::IndexFormat;
-use gantry_host_api::descriptor::{AddressMode, BorderColor, CompareOp, Filter, SamplerDesc};
+use gantry_host_api::descriptor::{
+    AddressMode, BorderColor, CompareOp, Filter, SamplerBorder, SamplerDesc, SamplerDescEx,
+    SamplerReduction,
+};
 use gantry_host_api::pipeline::{
     BlendFactor, BlendOp, BlendState, ColorWriteMask, CullMode, DepthState, FillMode, FrontFace,
     PrimitiveTopology, RasterState, StencilFaceState, StencilOp, StencilState, VertexFormat,
@@ -616,6 +619,10 @@ pub type D3D12_TEXTURE_LAYOUT = u32;
 pub const D3D12_TEXTURE_LAYOUT_UNKNOWN: D3D12_TEXTURE_LAYOUT = 0;
 /// Row-major (buffers).
 pub const D3D12_TEXTURE_LAYOUT_ROW_MAJOR: D3D12_TEXTURE_LAYOUT = 1;
+/// 64 KiB undefined swizzle (required layout for reserved/tiled textures).
+pub const D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE: D3D12_TEXTURE_LAYOUT = 2;
+/// 64 KiB standard swizzle.
+pub const D3D12_TEXTURE_LAYOUT_64KB_STANDARD_SWIZZLE: D3D12_TEXTURE_LAYOUT = 3;
 
 /// `D3D12_RESOURCE_FLAGS`.
 pub type D3D12_RESOURCE_FLAGS = u32;
@@ -629,6 +636,16 @@ pub const D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL: D3D12_RESOURCE_FLAGS = 0x2;
 pub const D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS: D3D12_RESOURCE_FLAGS = 0x4;
 /// Deny shader resource.
 pub const D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE: D3D12_RESOURCE_FLAGS = 0x8;
+/// Allow cross-adapter sharing (`ID3D12Device10` flag; outside the Gantry resource model).
+pub const D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER: D3D12_RESOURCE_FLAGS = 0x10;
+/// Allow simultaneous access.
+pub const D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS: D3D12_RESOURCE_FLAGS = 0x20;
+/// Video decode reference-only resource.
+pub const D3D12_RESOURCE_FLAG_VIDEO_DECODE_REFERENCE_ONLY: D3D12_RESOURCE_FLAGS = 0x40;
+/// Video encode reference-only resource.
+pub const D3D12_RESOURCE_FLAG_VIDEO_ENCODE_REFERENCE_ONLY: D3D12_RESOURCE_FLAGS = 0x80;
+/// Raytracing acceleration structure resource.
+pub const D3D12_RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE: D3D12_RESOURCE_FLAGS = 0x100;
 
 /// `D3D12_RESOURCE_DESC`.
 #[repr(C)]
@@ -765,6 +782,96 @@ pub const fn d3d12_state_to_gantry(state: D3D12_RESOURCE_STATES) -> ResourceStat
     }
 }
 
+/// `D3D12_BARRIER_LAYOUT` (public Windows SDK 10.0.26100.0 `um/d3d12.h`).
+pub type D3D12_BARRIER_LAYOUT = u32;
+/// No barrier layout is defined (`0xffff_ffff`).
+pub const D3D12_BARRIER_LAYOUT_UNDEFINED: D3D12_BARRIER_LAYOUT = 0xffff_ffff;
+/// Common layout (alias of [`D3D12_BARRIER_LAYOUT_PRESENT`]).
+pub const D3D12_BARRIER_LAYOUT_COMMON: D3D12_BARRIER_LAYOUT = 0;
+/// Present layout (alias of [`D3D12_BARRIER_LAYOUT_COMMON`]).
+pub const D3D12_BARRIER_LAYOUT_PRESENT: D3D12_BARRIER_LAYOUT = 0;
+/// Generic read layout.
+pub const D3D12_BARRIER_LAYOUT_GENERIC_READ: D3D12_BARRIER_LAYOUT = 1;
+/// Render target layout.
+pub const D3D12_BARRIER_LAYOUT_RENDER_TARGET: D3D12_BARRIER_LAYOUT = 2;
+/// Unordered access layout.
+pub const D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS: D3D12_BARRIER_LAYOUT = 3;
+/// Depth/stencil write layout.
+pub const D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE: D3D12_BARRIER_LAYOUT = 4;
+/// Depth/stencil read layout.
+pub const D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_READ: D3D12_BARRIER_LAYOUT = 5;
+/// Shader resource layout.
+pub const D3D12_BARRIER_LAYOUT_SHADER_RESOURCE: D3D12_BARRIER_LAYOUT = 6;
+/// Copy source layout.
+pub const D3D12_BARRIER_LAYOUT_COPY_SOURCE: D3D12_BARRIER_LAYOUT = 7;
+/// Copy destination layout.
+pub const D3D12_BARRIER_LAYOUT_COPY_DEST: D3D12_BARRIER_LAYOUT = 8;
+/// Resolve source layout.
+pub const D3D12_BARRIER_LAYOUT_RESOLVE_SOURCE: D3D12_BARRIER_LAYOUT = 9;
+/// Resolve destination layout.
+pub const D3D12_BARRIER_LAYOUT_RESOLVE_DEST: D3D12_BARRIER_LAYOUT = 10;
+/// Shading-rate source layout.
+pub const D3D12_BARRIER_LAYOUT_SHADING_RATE_SOURCE: D3D12_BARRIER_LAYOUT = 11;
+/// Video decode read layout.
+pub const D3D12_BARRIER_LAYOUT_VIDEO_DECODE_READ: D3D12_BARRIER_LAYOUT = 12;
+/// Video decode write layout.
+pub const D3D12_BARRIER_LAYOUT_VIDEO_DECODE_WRITE: D3D12_BARRIER_LAYOUT = 13;
+/// Video process read layout.
+pub const D3D12_BARRIER_LAYOUT_VIDEO_PROCESS_READ: D3D12_BARRIER_LAYOUT = 14;
+/// Video process write layout.
+pub const D3D12_BARRIER_LAYOUT_VIDEO_PROCESS_WRITE: D3D12_BARRIER_LAYOUT = 15;
+/// Video encode read layout.
+pub const D3D12_BARRIER_LAYOUT_VIDEO_ENCODE_READ: D3D12_BARRIER_LAYOUT = 16;
+/// Video encode write layout.
+pub const D3D12_BARRIER_LAYOUT_VIDEO_ENCODE_WRITE: D3D12_BARRIER_LAYOUT = 17;
+/// Direct queue common layout.
+pub const D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COMMON: D3D12_BARRIER_LAYOUT = 18;
+/// Direct queue generic read layout.
+pub const D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_GENERIC_READ: D3D12_BARRIER_LAYOUT = 19;
+/// Direct queue unordered access layout.
+pub const D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_UNORDERED_ACCESS: D3D12_BARRIER_LAYOUT = 20;
+/// Direct queue shader resource layout.
+pub const D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_SHADER_RESOURCE: D3D12_BARRIER_LAYOUT = 21;
+/// Direct queue copy source layout.
+pub const D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COPY_SOURCE: D3D12_BARRIER_LAYOUT = 22;
+/// Direct queue copy destination layout.
+pub const D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COPY_DEST: D3D12_BARRIER_LAYOUT = 23;
+/// Compute queue common layout.
+pub const D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COMMON: D3D12_BARRIER_LAYOUT = 24;
+/// Compute queue generic read layout.
+pub const D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_GENERIC_READ: D3D12_BARRIER_LAYOUT = 25;
+/// Compute queue unordered access layout.
+pub const D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_UNORDERED_ACCESS: D3D12_BARRIER_LAYOUT = 26;
+/// Compute queue shader resource layout.
+pub const D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_SHADER_RESOURCE: D3D12_BARRIER_LAYOUT = 27;
+/// Compute queue copy source layout.
+pub const D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COPY_SOURCE: D3D12_BARRIER_LAYOUT = 28;
+/// Compute queue copy destination layout.
+pub const D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COPY_DEST: D3D12_BARRIER_LAYOUT = 29;
+/// Video queue common layout.
+pub const D3D12_BARRIER_LAYOUT_VIDEO_QUEUE_COMMON: D3D12_BARRIER_LAYOUT = 30;
+
+/// Map a supported public [`D3D12_BARRIER_LAYOUT`] to the nearest Gantry [`ResourceState`].
+///
+/// Documented-but-unsupported layouts (`RESOLVE_*`, `SHADING_RATE_SOURCE`, video and
+/// queue-specific layouts) and unknown numeric values return `None`; handlers distinguish
+/// `E_NOTIMPL` from `E_INVALIDARG` separately.
+pub const fn d3d12_barrier_layout_to_gantry(layout: D3D12_BARRIER_LAYOUT) -> Option<ResourceState> {
+    match layout {
+        D3D12_BARRIER_LAYOUT_UNDEFINED => Some(ResourceState::Undefined),
+        D3D12_BARRIER_LAYOUT_COMMON => Some(ResourceState::Common),
+        D3D12_BARRIER_LAYOUT_GENERIC_READ => Some(ResourceState::ShaderResource),
+        D3D12_BARRIER_LAYOUT_RENDER_TARGET => Some(ResourceState::RenderTarget),
+        D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS => Some(ResourceState::UnorderedAccess),
+        D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE => Some(ResourceState::DepthStencilWrite),
+        D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_READ => Some(ResourceState::DepthStencilRead),
+        D3D12_BARRIER_LAYOUT_SHADER_RESOURCE => Some(ResourceState::ShaderResource),
+        D3D12_BARRIER_LAYOUT_COPY_SOURCE => Some(ResourceState::CopySource),
+        D3D12_BARRIER_LAYOUT_COPY_DEST => Some(ResourceState::CopyDest),
+        _ => None,
+    }
+}
+
 /// `D3D12_RESOURCE_BARRIER_TYPE`.
 pub type D3D12_RESOURCE_BARRIER_TYPE = u32;
 /// State transition barrier.
@@ -870,6 +977,11 @@ pub const D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER: D3D12_DESCRIPTOR_HEAP_TYPE = 1;
 pub const D3D12_DESCRIPTOR_HEAP_TYPE_RTV: D3D12_DESCRIPTOR_HEAP_TYPE = 2;
 /// Depth stencil view heap.
 pub const D3D12_DESCRIPTOR_HEAP_TYPE_DSV: D3D12_DESCRIPTOR_HEAP_TYPE = 3;
+/// Number of public `D3D12_DESCRIPTOR_HEAP_TYPE` values (`CBV_SRV_UAV`..=`DSV`).
+///
+/// Reference/test documentation only; descriptor handles always use the uniform
+/// 32-byte stride in [`crate::heap::DESCRIPTOR_HANDLE_INCREMENT`].
+pub const D3D12_DESCRIPTOR_HEAP_TYPE_NUM_TYPES: u32 = 4;
 
 /// `D3D12_DESCRIPTOR_HEAP_FLAGS`.
 pub type D3D12_DESCRIPTOR_HEAP_FLAGS = u32;
@@ -1575,6 +1687,12 @@ pub const fn d3d12_address_mode(v: u32) -> AddressMode {
 }
 
 /// Convert [`D3D12_SAMPLER_DESC`] to Gantry [`SamplerDesc`].
+///
+/// Public D3D12 semantics use `MaxAnisotropy` only for anisotropic filters (the `0x40`
+/// filter bit, covering anisotropic/comparison-anisotropic/min/max-anisotropic encodings).
+/// Non-anisotropic filters normalize to `max_anisotropy = 1` so Gantry/Vulkan does not enable
+/// anisotropy the guest did not request; anisotropic filters keep the guest value clamped to
+/// at least 1 (existing slot-22 behavior).
 pub fn d3d12_sampler_to_gantry(desc: &D3D12_SAMPLER_DESC) -> SamplerDesc {
     // D3D12_FILTER encodes min/mag/mip bits and comparison bit (0x80).
     let is_comparison = (desc.filter & 0x80) != 0;
@@ -1599,6 +1717,11 @@ pub fn d3d12_sampler_to_gantry(desc: &D3D12_SAMPLER_DESC) -> SamplerDesc {
     } else {
         BorderColor::TransparentBlack
     };
+    let max_anisotropy = if is_aniso {
+        desc.max_anisotropy.max(1)
+    } else {
+        1
+    };
     SamplerDesc {
         filter,
         mip_filter,
@@ -1606,12 +1729,241 @@ pub fn d3d12_sampler_to_gantry(desc: &D3D12_SAMPLER_DESC) -> SamplerDesc {
         address_v: d3d12_address_mode(desc.address_v),
         address_w: d3d12_address_mode(desc.address_w),
         mip_lod_bias: desc.mip_lod_bias,
-        max_anisotropy: desc.max_anisotropy.max(1),
+        max_anisotropy,
         compare: is_comparison.then(|| d3d12_compare_op(desc.comparison_func)),
         min_lod: desc.min_lod,
         max_lod: desc.max_lod,
         border_color,
     }
+}
+
+/// `D3D12_SAMPLER_FLAGS` (`ID3D12Device11::CreateSampler2` / `D3D12_SAMPLER_DESC2`).
+pub type D3D12_SAMPLER_FLAGS = u32;
+/// No sampler flags.
+pub const D3D12_SAMPLER_FLAG_NONE: D3D12_SAMPLER_FLAGS = 0;
+/// Interpret the border color union as integer RGBA values.
+pub const D3D12_SAMPLER_FLAG_UINT_BORDER_COLOR: D3D12_SAMPLER_FLAGS = 0x1;
+/// Sampler coordinates are not normalized.
+pub const D3D12_SAMPLER_FLAG_NON_NORMALIZED_COORDINATES: D3D12_SAMPLER_FLAGS = 0x2;
+
+/// `D3D12_SAMPLER_DESC2` border-color union (`FloatBorderColor` / `UintBorderColor`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub union D3D12_SAMPLER_BORDER_COLOR {
+    /// Floating-point RGBA border color.
+    pub float_border_color: [f32; 4],
+    /// Unsigned integer RGBA border color (same bytes as `float_border_color`).
+    pub uint_border_color: [u32; 4],
+}
+
+impl D3D12_SAMPLER_BORDER_COLOR {
+    /// Construct from floating-point RGBA components.
+    pub const fn from_floats(rgba: [f32; 4]) -> Self {
+        Self {
+            float_border_color: rgba,
+        }
+    }
+
+    /// Construct from unsigned integer RGBA components.
+    pub const fn from_uints(rgba: [u32; 4]) -> Self {
+        Self {
+            uint_border_color: rgba,
+        }
+    }
+
+    /// Return the floating-point RGBA components (bit-preserving union read).
+    pub const fn floats(&self) -> [f32; 4] {
+        // SAFETY: Both union fields are 16-byte arrays occupying the same storage.
+        unsafe { self.float_border_color }
+    }
+
+    /// Return the unsigned integer RGBA components (bit-preserving union read).
+    pub const fn uints(&self) -> [u32; 4] {
+        // SAFETY: Both union fields are 16-byte arrays occupying the same storage.
+        unsafe { self.uint_border_color }
+    }
+
+    /// Return the four RGBA components as raw 32-bit bit patterns.
+    pub const fn bit_patterns(&self) -> [u32; 4] {
+        let value = self.uints();
+        [value[0], value[1], value[2], value[3]]
+    }
+}
+
+impl Default for D3D12_SAMPLER_BORDER_COLOR {
+    fn default() -> Self {
+        Self::from_floats([0.0, 0.0, 0.0, 0.0])
+    }
+}
+
+/// `D3D12_SAMPLER_DESC2` (56 bytes, alignment 4; matches SDK 10.0.26100.0 `um/d3d12.h`).
+///
+/// This SDK layout has no extra LOD-bias field after `Flags`. Field order:
+/// `Filter` (0), `AddressU` (4), `AddressV` (8), `AddressW` (12), `MipLODBias` (16),
+/// `MaxAnisotropy` (20), `ComparisonFunc` (24), the anonymous border-color union (28),
+/// `MinLOD` (44), `MaxLOD` (48), `Flags` (52).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct D3D12_SAMPLER_DESC2 {
+    /// Filter mode (`D3D12_FILTER`).
+    pub filter: u32,
+    /// Address mode U (`1` = Wrap, `2` = Mirror, `3` = Clamp, `4` = Border, `5` = MirrorOnce).
+    pub address_u: u32,
+    /// Address mode V.
+    pub address_v: u32,
+    /// Address mode W.
+    pub address_w: u32,
+    /// Mip LOD bias.
+    pub mip_lod_bias: f32,
+    /// Maximum anisotropy (`1..=16`).
+    pub max_anisotropy: u32,
+    /// Comparison function (`1..=8` for comparison filters).
+    pub comparison_func: u32,
+    /// Float/uint RGBA border color union.
+    pub border_color: D3D12_SAMPLER_BORDER_COLOR,
+    /// Minimum LOD.
+    pub min_lod: f32,
+    /// Maximum LOD.
+    pub max_lod: f32,
+    /// `D3D12_SAMPLER_FLAGS`.
+    pub flags: D3D12_SAMPLER_FLAGS,
+}
+
+impl Default for D3D12_SAMPLER_DESC2 {
+    fn default() -> Self {
+        Self {
+            filter: 0x15, // MIN_MAG_MIP_LINEAR
+            address_u: 1,
+            address_v: 1,
+            address_w: 1,
+            mip_lod_bias: 0.0,
+            max_anisotropy: 1,
+            comparison_func: 8, // ALWAYS
+            border_color: D3D12_SAMPLER_BORDER_COLOR::default(),
+            min_lod: 0.0,
+            max_lod: f32::MAX,
+            flags: D3D12_SAMPLER_FLAG_NONE,
+        }
+    }
+}
+
+/// Convert a [`D3D12_SAMPLER_DESC2`] to Gantry [`SamplerDescEx`], or `None` if unrepresentable.
+///
+/// Rejects non-zero sampler flags (`UINT_BORDER_COLOR`, `NON_NORMALIZED_COORDINATES`, and
+/// unknown bits), malformed filter type bits, out-of-range address modes, out-of-range
+/// anisotropy for anisotropic filters, out-of-range comparison functions, non-finite floats,
+/// inverted LOD ranges, and anisotropic filters whose min/mag/mip type bits are not all
+/// linear. Non-anisotropic filters ignore `max_anisotropy` and normalize it to `1`, matching
+/// public D3D12 semantics and the legacy slot-22 conversion.
+pub fn d3d12_sampler_desc2_to_gantry(desc: &D3D12_SAMPLER_DESC2) -> Option<SamplerDescEx> {
+    if desc.flags != D3D12_SAMPLER_FLAG_NONE {
+        return None;
+    }
+    let filter = desc.filter;
+    if filter & !0x1FF != 0 {
+        return None;
+    }
+    let reduction_bits = (filter >> 7) & 0x3;
+    let min_bits = (filter >> 4) & 0x3;
+    let mag_bits = (filter >> 2) & 0x3;
+    let mip_bits = filter & 0x3;
+    let anisotropic = (filter & 0x40) != 0;
+    if anisotropic {
+        if min_bits != 1 || mag_bits != 1 || mip_bits != 1 {
+            return None;
+        }
+    } else if min_bits > 1 || mag_bits > 1 || mip_bits > 1 {
+        return None;
+    }
+    let min_filter = if min_bits == 1 {
+        Filter::Linear
+    } else {
+        Filter::Nearest
+    };
+    let mag_filter = if mag_bits == 1 {
+        Filter::Linear
+    } else {
+        Filter::Nearest
+    };
+    let mip_filter = if mip_bits == 1 {
+        Filter::Linear
+    } else {
+        Filter::Nearest
+    };
+    let reduction = match reduction_bits {
+        0 | 1 => SamplerReduction::WeightedAverage,
+        2 => SamplerReduction::Min,
+        _ => SamplerReduction::Max,
+    };
+    let compare = if reduction_bits == 1 {
+        if !(1..=8).contains(&desc.comparison_func) {
+            return None;
+        }
+        Some(d3d12_compare_op(desc.comparison_func))
+    } else {
+        None
+    };
+    let map_address = |mode: u32| -> Option<AddressMode> {
+        match mode {
+            1 => Some(AddressMode::Wrap),
+            2 => Some(AddressMode::Mirror),
+            3 => Some(AddressMode::Clamp),
+            4 => Some(AddressMode::Border),
+            5 => Some(AddressMode::MirrorOnce),
+            _ => None,
+        }
+    };
+    let address_u = map_address(desc.address_u)?;
+    let address_v = map_address(desc.address_v)?;
+    let address_w = map_address(desc.address_w)?;
+    let max_anisotropy = if anisotropic {
+        if !(1..=16).contains(&desc.max_anisotropy) {
+            return None;
+        }
+        desc.max_anisotropy
+    } else {
+        1
+    };
+    if !desc.mip_lod_bias.is_finite()
+        || !desc.min_lod.is_finite()
+        || !desc.max_lod.is_finite()
+        || !(desc.min_lod <= desc.max_lod)
+    {
+        return None;
+    }
+    let border_floats = desc.border_color.floats();
+    if !border_floats.iter().all(|component| component.is_finite()) {
+        return None;
+    }
+    let border = SamplerBorder::custom_float(border_floats).canonical();
+    let legacy = SamplerDesc {
+        filter: min_filter,
+        mip_filter,
+        address_u,
+        address_v,
+        address_w,
+        mip_lod_bias: desc.mip_lod_bias,
+        max_anisotropy,
+        compare,
+        min_lod: desc.min_lod,
+        max_lod: desc.max_lod,
+        border_color: BorderColor::TransparentBlack,
+    };
+    let mut ex = SamplerDescEx::from_legacy(&legacy);
+    ex.min_filter = min_filter;
+    ex.mag_filter = mag_filter;
+    ex.mip_filter = mip_filter;
+    ex.reduction = reduction;
+    ex.address_u = address_u;
+    ex.address_v = address_v;
+    ex.address_w = address_w;
+    ex.mip_lod_bias = desc.mip_lod_bias;
+    ex.max_anisotropy = max_anisotropy;
+    ex.compare = compare;
+    ex.min_lod = desc.min_lod;
+    ex.max_lod = desc.max_lod;
+    ex.border = border;
+    Some(ex)
 }
 
 /// Convert D3D12 sampler filter / address mode defaults into Gantry [`SamplerDesc`].

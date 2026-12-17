@@ -3,19 +3,20 @@
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::mem::align_of;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use gantry_host_api::descriptor::{
-    BufferView, Descriptor, DescriptorHeapDesc, DescriptorKind, DescriptorRange,
+    BufferView, Descriptor, DescriptorHeapDesc, DescriptorKind, DescriptorRange, SamplerBorder,
+    SamplerReduction,
 };
 use gantry_host_api::pipeline::{
     ComputePipelineDesc, GraphicsPipelineDesc, RenderTargetState, ShaderCode, ShaderDesc,
     ShaderStage, VertexElement,
 };
 use gantry_host_api::resource::{
-    BufferDesc, BufferUsage, Format, MemoryClass, MemoryHeapDesc, MemoryRequirements, TextureDesc,
-    TextureUsage, TextureViewDesc,
+    BufferDesc, BufferUsage, Format, MemoryClass, MemoryHeapDesc, MemoryRequirements,
+    ResourceState, TextureDesc, TextureUsage, TextureViewDesc,
 };
 use gantry_host_api::{GpuError, HostGpu, RootSignatureId};
 
@@ -26,8 +27,8 @@ use crate::com::{
     HRESULT, IID_ID3D12_XBOX_GRAPHICS_COMMAND_LIST, IID_ID3D12DEVICE, IID_ID3D12DEVICE1,
     IID_ID3D12DEVICE2, IID_ID3D12DEVICE3, IID_ID3D12DEVICE4, IID_ID3D12DEVICE5, IID_ID3D12DEVICE6,
     IID_ID3D12DEVICE7, IID_ID3D12DEVICE8, IID_ID3D12DEVICE9, IID_ID3D12DEVICE10,
-    IID_ID3D12DEVICE11, IID_ID3D12GRAPHICS_COMMAND_LIST, IID_ID3D12OBJECT, IUnknownVtbl, S_OK,
-    unknown_vtbl,
+    IID_ID3D12DEVICE11, IID_ID3D12GRAPHICS_COMMAND_LIST, IID_ID3D12OBJECT, IUnknownVtbl, S_FALSE,
+    S_OK, unknown_vtbl,
 };
 use crate::device_registry;
 use crate::device_stubs::{
@@ -39,13 +40,13 @@ use crate::device_stubs::{
     dev_create_placed_resource1, dev_create_placed_resource2,
     dev_create_protected_resource_session, dev_create_protected_resource_session1,
     dev_create_query_heap, dev_create_reserved_resource, dev_create_reserved_resource1,
-    dev_create_reserved_resource2, dev_create_sampler_feedback_unordered_access_view,
-    dev_create_sampler2, dev_create_shared_handle, dev_create_state_object,
-    dev_enqueue_make_resident, dev_enumerate_meta_command_parameters, dev_enumerate_meta_commands,
-    dev_evict, dev_get_adapter_luid, dev_get_copyable_footprints1, dev_get_custom_heap_properties,
-    dev_get_device_removed_reason, dev_get_raytracing_acceleration_structure_prebuild_info,
-    dev_get_resource_allocation_info1, dev_get_resource_allocation_info2, dev_get_resource_tiling,
-    dev_make_resident, dev_open_existing_heap_from_file_mapping, dev_open_shared_handle,
+    dev_create_sampler_feedback_unordered_access_view, dev_create_shared_handle,
+    dev_create_state_object, dev_enqueue_make_resident, dev_enumerate_meta_command_parameters,
+    dev_enumerate_meta_commands, dev_evict, dev_get_adapter_luid, dev_get_copyable_footprints1,
+    dev_get_custom_heap_properties, dev_get_device_removed_reason,
+    dev_get_raytracing_acceleration_structure_prebuild_info, dev_get_resource_allocation_info1,
+    dev_get_resource_allocation_info2, dev_get_resource_tiling, dev_make_resident,
+    dev_open_existing_heap_from_file_mapping, dev_open_shared_handle,
     dev_open_shared_handle_by_name, dev_remove_device, dev_set_background_processing_mode,
     dev_set_event_on_multiple_fence_completion, dev_set_residency_priority,
     dev_set_stable_power_state, dev_shader_cache_control,
@@ -58,18 +59,23 @@ use crate::heap::{
 };
 use crate::pipeline::{GraphicsPipelineTemplate, new_compute_pipeline, new_graphics_pipeline};
 use crate::queue::new_command_queue;
-use crate::resource::{ID3D12Resource, ResourceHandle, UploadTracker, new_resource};
+use crate::resource::{
+    ID3D12Resource, ResourceHandle, UploadTracker, new_reserved_resource, new_resource,
+};
 use crate::root_sig::{ID3D12RootSignature, NyrsRootSignature, new_root_signature};
 use crate::shader::ShaderCache;
 use crate::shader_cache::new_shader_cache_session;
 use crate::trace::{
-    trace_create_shader_cache_session, trace_device_slot, trace_open_existing_heap_from_address,
-    trace_xbox_create_command_list, trace_xbox_create_command_queue,
+    trace_create_reserved_resource2, trace_create_sampler2, trace_create_shader_cache_session,
+    trace_device_slot, trace_open_existing_heap_from_address, trace_xbox_create_command_list,
+    trace_xbox_create_command_queue, trace_xbox_schedule_frame_event_x,
+    trace_xbox_set_frame_interval_x,
 };
 use crate::types::{
     D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_12_2, D3D_ROOT_SIGNATURE_VERSION_1_1,
-    D3D_SHADER_MODEL_6_6, D3D12_APPEND_ALIGNED_ELEMENT, D3D12_COMMAND_LIST_TYPE,
-    D3D12_COMMAND_QUEUE_DESC, D3D12_COMPUTE_PIPELINE_STATE_DESC, D3D12_CONSTANT_BUFFER_VIEW_DESC,
+    D3D_SHADER_MODEL_6_6, D3D12_APPEND_ALIGNED_ELEMENT, D3D12_BARRIER_LAYOUT,
+    D3D12_BARRIER_LAYOUT_UNDEFINED, D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_QUEUE_DESC,
+    D3D12_COMPUTE_PIPELINE_STATE_DESC, D3D12_CONSTANT_BUFFER_VIEW_DESC,
     D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
     D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT, D3D12_DEPTH_STENCIL_VIEW_DESC,
     D3D12_DESCRIPTOR_HEAP_DESC, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
@@ -106,16 +112,22 @@ use crate::types::{
     D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE, D3D12_GRAPHICS_PIPELINE_STATE_DESC, D3D12_HEAP_DESC,
     D3D12_HEAP_FLAG_NONE, D3D12_HEAP_FLAG_SHARED, D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER,
     D3D12_HEAP_FLAGS, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE, D3D12_HEAP_TYPE_CUSTOM,
-    D3D12_MEMORY_POOL_L0, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_RENDER_TARGET_VIEW_DESC,
-    D3D12_RESOURCE_ALLOCATION_INFO, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER,
-    D3D12_RESOURCE_DIMENSION_TEXTURE1D, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-    D3D12_RESOURCE_DIMENSION_TEXTURE3D, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
-    D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-    D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE, D3D12_RESOURCE_STATES, D3D12_SAMPLER_DESC,
-    D3D12_SHADER_CACHE_FLAG_DRIVER_VERSIONED, D3D12_SHADER_CACHE_FLAG_USE_WORKING_DIR,
-    D3D12_SHADER_CACHE_MODE_DISK, D3D12_SHADER_CACHE_MODE_MEMORY, D3D12_SHADER_CACHE_SESSION_DESC,
+    D3D12_HEAP_TYPE_DEFAULT, D3D12_MEMORY_POOL_L0, D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    D3D12_RENDER_TARGET_VIEW_DESC, D3D12_RESOURCE_ALLOCATION_INFO, D3D12_RESOURCE_DESC,
+    D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_DIMENSION_TEXTURE1D,
+    D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+    D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+    D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS,
+    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE,
+    D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE,
+    D3D12_RESOURCE_FLAG_VIDEO_DECODE_REFERENCE_ONLY,
+    D3D12_RESOURCE_FLAG_VIDEO_ENCODE_REFERENCE_ONLY, D3D12_RESOURCE_FLAGS, D3D12_RESOURCE_STATES,
+    D3D12_SAMPLER_DESC, D3D12_SAMPLER_DESC2, D3D12_SHADER_CACHE_FLAG_DRIVER_VERSIONED,
+    D3D12_SHADER_CACHE_FLAG_USE_WORKING_DIR, D3D12_SHADER_CACHE_MODE_DISK,
+    D3D12_SHADER_CACHE_MODE_MEMORY, D3D12_SHADER_CACHE_SESSION_DESC,
     D3D12_SHADER_CACHE_SUPPORT_SHADER_SESSION_DELETE, D3D12_SHADER_RESOURCE_VIEW_DESC,
     D3D12_TEXTURE_DATA_PITCH_ALIGNMENT, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT,
+    D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
     D3D12_UNORDERED_ACCESS_VIEW_DESC, DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM,
     DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, DXGI_FORMAT_BC1_UNORM, DXGI_FORMAT_BC1_UNORM_SRGB,
     DXGI_FORMAT_BC2_UNORM, DXGI_FORMAT_BC2_UNORM_SRGB, DXGI_FORMAT_BC3_UNORM,
@@ -124,10 +136,11 @@ use crate::types::{
     DXGI_FORMAT_BC7_UNORM, DXGI_FORMAT_BC7_UNORM_SRGB, DXGI_FORMAT_D24_UNORM_S8_UINT,
     DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
     DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_UINT,
-    DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_UNKNOWN, d3d12_depth_to_gantry,
-    d3d12_raster_to_gantry, d3d12_rt_blend_to_gantry, d3d12_sampler_to_gantry,
-    d3d12_state_to_gantry, d3d12_topology_type_to_gantry, dxgi_format_block_info, dxgi_to_format,
-    dxgi_to_vertex_format, vertex_format_byte_size,
+    DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_UNKNOWN, d3d12_barrier_layout_to_gantry,
+    d3d12_depth_to_gantry, d3d12_raster_to_gantry, d3d12_rt_blend_to_gantry,
+    d3d12_sampler_desc2_to_gantry, d3d12_sampler_to_gantry, d3d12_state_to_gantry,
+    d3d12_topology_type_to_gantry, dxgi_format_block_info, dxgi_to_format, dxgi_to_vertex_format,
+    vertex_format_byte_size,
 };
 
 /// Slot-73 `ID3D12Device` vtable entry for both device origins.
@@ -144,6 +157,44 @@ pub type ID3D12DeviceSlot73Fn = unsafe extern "win64" fn(
     *const GUID,
     *mut *mut c_void,
 ) -> HRESULT;
+
+/// ABI-widened slot-78 vtable entry covering both observed device origins.
+///
+/// Windows-origin devices call the public `ID3D12Device10::CreateReservedResource2` layout:
+/// `rcx = this`, `rdx = pDesc`, `r8d = InitialLayout`, `r9 = pOptimizedClearValue`,
+/// `[rsp+0x28] = pProtectedSession`, `[rsp+0x30] = NumCastableFormats`,
+/// `[rsp+0x38] = pCastableFormats`, `[rsp+0x40] = riid`, `[rsp+0x48] = ppvResource`;
+/// returns `HRESULT`.
+///
+/// Xbox-origin devices call the observed console `SetFrameIntervalX` layout:
+/// `rcx = this`, `rdx = pOutput` (opaque), `r8d = PeriodMicroseconds`,
+/// `r9d = MaxFrameLatency`, `[rsp+0x28] = Flags`; returns `HRESULT`. Trailing words are
+/// unread by the console handler. Both origins therefore share one raw Win64 word signature
+/// without casting between incompatible function-pointer types.
+pub type ID3D12DeviceSlot78Fn = unsafe extern "win64" fn(
+    *mut c_void,
+    usize,
+    usize,
+    usize,
+    usize,
+    usize,
+    usize,
+    usize,
+    usize,
+) -> HRESULT;
+
+/// ABI-widened slot-79 vtable entry covering both observed device origins.
+///
+/// Windows-origin devices call the public `ID3D12Device11::CreateSampler2` layout:
+/// `rcx = this`, `rdx = pDesc` (`*const D3D12_SAMPLER_DESC2`), `r8 = DestDescriptor`
+/// (8-byte `D3D12_CPU_DESCRIPTOR_HANDLE` value) and ignore the return value (the public
+/// wrapper returns `S_OK` in `eax`).
+///
+/// Xbox-origin devices call the observed console `ScheduleFrameEventX` layout:
+/// `rcx = this`, `edx = Event`, `r8d = DelayMicroseconds`, `r9 = hEvent` (opaque),
+/// `[rsp+0x28] = Flags`; returns `HRESULT`.
+pub type ID3D12DeviceSlot79Fn =
+    unsafe extern "win64" fn(*mut c_void, usize, usize, usize, usize) -> HRESULT;
 
 /// `ID3D12Device` Win64 COM vtable: the canonical 80-slot public `ID3D12Device11` prefix
 /// (slots 0..=79) followed by the nyxia-owned 64-slot Xbox discovery region (slots 80..=143).
@@ -518,12 +569,12 @@ pub struct ID3D12DeviceVtbl {
     /// `ID3D12Device10::CreatePlacedResource2` (slot 77, `E_NOTIMPL` stub).
     pub create_placed_resource2:
         unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> HRESULT,
-    /// `ID3D12Device10::CreateReservedResource2` (slot 78, `E_NOTIMPL` stub).
-    pub create_reserved_resource2:
-        unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> HRESULT,
-    /// `ID3D12Device11::CreateSampler2` (slot 79, void no-op).
-    pub create_sampler2:
-        unsafe extern "win64" fn(*mut c_void, *const c_void, D3D12_CPU_DESCRIPTOR_HANDLE),
+    /// Slot 78: Windows-origin `ID3D12Device10::CreateReservedResource2` /
+    /// Xbox-origin observed console `SetFrameIntervalX` (ABI-widened word signature).
+    pub create_reserved_resource2: ID3D12DeviceSlot78Fn,
+    /// Slot 79: Windows-origin `ID3D12Device11::CreateSampler2` /
+    /// Xbox-origin observed console `ScheduleFrameEventX` (ABI-widened word signature).
+    pub create_sampler2: ID3D12DeviceSlot79Fn,
     /// Nyxia-owned Xbox discovery region for slots 80..=143 (byte offset 640, 64 slots).
     pub xbox_discovery: crate::xbox_device::ID3D12DeviceXboxDiscoveryVtbl,
 }
@@ -553,8 +604,14 @@ pub struct DeviceState {
     pub event_signaler: Option<FenceEventSignaler>,
     /// Optional guest virtual-allocation query for `ID3D12Device3::OpenExistingHeapFromAddress`.
     pub virtual_allocation_query: Option<crate::exports::VirtualAllocationQueryCallback>,
-    /// Origin of this device; selects Windows vs Xbox slot-48 semantics.
+    /// Origin of this device; selects Windows vs Xbox slot-48/73/78/79 semantics.
     pub device_origin: DeviceOrigin,
+    /// Last Xbox-origin slot-78 `SetFrameIntervalX` period in microseconds (`0` before first call).
+    pub xbox_frame_interval_us: AtomicU32,
+    /// Last Xbox-origin slot-78 `SetFrameIntervalX` maximum frame latency.
+    pub xbox_frame_latency: AtomicU32,
+    /// Accepted Xbox-origin slot-79 `ScheduleFrameEventX` calls recorded on this device.
+    pub xbox_frame_event_count: AtomicU32,
     /// Exact heap address of this COM object as registered in the live-device registry.
     ///
     /// Kept private so registration cannot be bypassed by external literal construction.
@@ -592,7 +649,7 @@ impl ComImpl for DeviceState {
 pub type ID3D12Device = ComObject<ID3D12DeviceVtbl, DeviceState>;
 
 macro_rules! device_vtbl {
-    ($slot48:ident, $slot73:ident) => {
+    ($slot48:ident, $slot73:ident, $slot78:ident, $slot79:ident) => {
         ID3D12DeviceVtbl {
             unknown: unknown_vtbl::<ID3D12DeviceVtbl, DeviceState>(),
             get_private_data: stub_get_private_data,
@@ -672,8 +729,8 @@ macro_rules! device_vtbl {
             create_command_queue1: dev_create_command_queue1,
             create_committed_resource3: dev_create_committed_resource3,
             create_placed_resource2: dev_create_placed_resource2,
-            create_reserved_resource2: dev_create_reserved_resource2,
-            create_sampler2: dev_create_sampler2,
+            create_reserved_resource2: $slot78,
+            create_sampler2: $slot79,
             xbox_discovery: crate::xbox_device::discovery_vtbl(),
         }
     };
@@ -681,11 +738,15 @@ macro_rules! device_vtbl {
 
 static DEVICE_VTBL: ID3D12DeviceVtbl = device_vtbl!(
     dev_open_existing_heap_from_address,
-    dev_create_shader_cache_session
+    dev_create_shader_cache_session,
+    dev_create_reserved_resource2,
+    dev_create_sampler2
 );
 static XBOX_DEVICE_VTBL: ID3D12DeviceVtbl = device_vtbl!(
     dev_xbox_create_command_queue_x,
-    dev_xbox_create_command_list_x
+    dev_xbox_create_command_list_x,
+    dev_xbox_set_frame_interval_x,
+    dev_xbox_schedule_frame_event_x
 );
 
 /// Create a new `ID3D12Device` COM object backed by `host`.
@@ -745,6 +806,9 @@ pub(crate) fn create_device_with_callbacks_and_origin(
             event_signaler,
             virtual_allocation_query,
             device_origin,
+            xbox_frame_interval_us: AtomicU32::new(0),
+            xbox_frame_latency: AtomicU32::new(0),
+            xbox_frame_event_count: AtomicU32::new(0),
             com_this: AtomicUsize::new(0),
         },
     );
@@ -1007,7 +1071,7 @@ unsafe extern "win64" fn dev_check_feature_support(
                 double_precision_float_shader_ops: 0,
                 output_merger_logic_op: 0,
                 min_precision_support: 0,
-                tiled_resources_tier: 0,
+                tiled_resources_tier: u32::from(dev.state.host.features().sparse_resources),
                 resource_binding_tier: 3,
                 ps_specified_stencil_ref_supported: 1,
                 typed_uav_load_additional_formats: 1,
@@ -1287,6 +1351,12 @@ unsafe extern "win64" fn dev_create_descriptor_heap(
     return_com_interface(heap, riid, pp_heap)
 }
 
+/// `ID3D12Device::GetDescriptorHandleIncrementSize` (slot 15): uniform `32` bytes per slot.
+///
+/// Public docs leave the increment implementation/device specific (it includes padding), but
+/// this crate's CPU/GPU handles are self-encoded by `heap.rs` with the single stride
+/// `DESCRIPTOR_HANDLE_INCREMENT = 32`, so every `D3D12_DESCRIPTOR_HEAP_TYPE` (including valid
+/// types `0..=3`) returns `32` to keep guest handle arithmetic and decoding consistent.
 unsafe extern "win64" fn dev_get_descriptor_handle_increment_size(
     this: *mut c_void,
     _ty: D3D12_DESCRIPTOR_HEAP_TYPE,
@@ -1874,6 +1944,141 @@ fn write_shader_descriptor(
     }
 }
 
+struct CreateSampler2Trace {
+    desc: Option<D3D12_SAMPLER_DESC2>,
+    status: &'static str,
+}
+
+/// `ID3D12Device11::CreateSampler2` (slot 79, Windows-origin public ABI).
+///
+/// ABI-widened wrapper: on Windows-origin devices `rdx` is `pDesc` and `r8` is the 8-byte
+/// `DestDescriptor` handle value; any trailing words are unread. The public method returns
+/// `void`, so the wrapper returns `S_OK` in `eax` and callers ignore it.
+unsafe extern "win64" fn dev_create_sampler2(
+    this: *mut c_void,
+    a1: usize,
+    a2: usize,
+    _a3: usize,
+    _a4: usize,
+) -> HRESULT {
+    let mut trace = CreateSampler2Trace {
+        desc: None,
+        status: "skipped-invalid-device",
+    };
+    let dest = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: a2 };
+    // SAFETY: Windows-origin slot 79 passes the public `(pDesc, DestDescriptor)` layout.
+    unsafe { sampler2_inner(this, a1 as *const D3D12_SAMPLER_DESC2, dest, &mut trace) };
+    trace_create_sampler2(this, trace.desc, dest, trace.status);
+    S_OK
+}
+
+/// Checked `CreateSampler2` core: validates the destination sampler-heap handle before reading
+/// `p_desc`, converts `D3D12_SAMPLER_DESC2` to a legacy or extended Gantry sampler descriptor,
+/// and only flushes/updates the local slot after a successful host descriptor write.
+unsafe fn sampler2_inner(
+    this: *mut c_void,
+    p_desc: *const D3D12_SAMPLER_DESC2,
+    dest: D3D12_CPU_DESCRIPTOR_HANDLE,
+    trace: &mut CreateSampler2Trace,
+) {
+    trace_device_slot(79, "CreateSampler2", this);
+    if !is_active_device(this) {
+        trace.status = "skipped-invalid-device";
+        return;
+    }
+    // SAFETY: `is_active_device(this)` confirmed a live registered `ID3D12Device` pointer.
+    let Some(dev) = (unsafe { ID3D12Device::from_raw(this) }) else {
+        trace.status = "skipped-invalid-device";
+        return;
+    };
+    // Validate the destination handle before touching `p_desc`.
+    if (dest.ptr as u32) % (DESCRIPTOR_HANDLE_INCREMENT as u32) != 0 {
+        trace.status = "skipped-invalid-handle";
+        return;
+    }
+    let Some((heap_id, slot)) = decode_cpu_handle(dest) else {
+        trace.status = "skipped-invalid-handle";
+        return;
+    };
+    let Some(heap) = dev.state.descriptors.get(heap_id) else {
+        trace.status = "skipped-invalid-handle";
+        return;
+    };
+    if heap.desc.ty != D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER
+        || slot >= heap.desc.num_descriptors
+        || heap.host_heap.is_none()
+    {
+        trace.status = "skipped-invalid-handle";
+        return;
+    }
+    {
+        let slots = heap.slots.read().unwrap_or_else(|p| p.into_inner());
+        if slots.get(slot as usize).is_none() {
+            trace.status = "skipped-invalid-handle";
+            return;
+        }
+    }
+    let Some(host_heap) = heap.host_heap else {
+        trace.status = "skipped-invalid-handle";
+        return;
+    };
+    if p_desc.is_null() {
+        trace.status = "skipped-null-desc";
+        return;
+    }
+    // SAFETY: Non-null guest descriptor pointer; copied once with an unaligned 56-byte read.
+    let desc = unsafe { std::ptr::read_unaligned(p_desc) };
+    trace.desc = Some(desc);
+    let Some(ex) = d3d12_sampler_desc2_to_gantry(&desc) else {
+        trace.status = "skipped-unsupported-desc";
+        return;
+    };
+    let descriptor = if let Some(legacy) = ex.to_legacy() {
+        Descriptor::Sampler(legacy)
+    } else {
+        let features = dev.state.host.features();
+        if !features.extended_samplers {
+            trace.status = "skipped-unsupported-feature";
+            return;
+        }
+        if ex.reduction != SamplerReduction::WeightedAverage && !features.sampler_reduction {
+            trace.status = "skipped-unsupported-feature";
+            return;
+        }
+        if matches!(ex.border.canonical(), SamplerBorder::CustomFloat(_))
+            && !features.sampler_custom_border_colors
+        {
+            trace.status = "skipped-unsupported-feature";
+            return;
+        }
+        Descriptor::SamplerEx(ex)
+    };
+    match dev
+        .state
+        .host
+        .write_descriptors(host_heap, slot, &[descriptor])
+    {
+        Ok(()) => {
+            dev.state
+                .host
+                .descriptors_written(DescriptorRange::new(host_heap, slot, 1));
+            let mut slots = heap.slots.write().unwrap_or_else(|p| p.into_inner());
+            if let Some(target) = slots.get_mut(slot as usize) {
+                *target = CpuDescriptorSlot::Shader(descriptor);
+            }
+            trace.status = "written";
+        }
+        Err(error) => {
+            trace.status = match error {
+                GpuError::InvalidArgument(_) => "skipped-invalid",
+                GpuError::Unsupported(_) => "skipped-unsupported",
+                GpuError::OutOfRange => "skipped-out-of-range",
+                _ => "skipped-host-error",
+            };
+        }
+    }
+}
+
 enum GantryResourceDesc {
     Buffer(BufferDesc),
     Texture(TextureDesc, Format),
@@ -1885,6 +2090,14 @@ fn d3d12_resource_desc_to_gantry(
     initial_resource_state: D3D12_RESOURCE_STATES,
 ) -> Result<GantryResourceDesc, HRESULT> {
     let initial_state = d3d12_state_to_gantry(initial_resource_state);
+    d3d12_resource_desc_to_gantry_with_state(rd, memory_class, initial_state)
+}
+
+fn d3d12_resource_desc_to_gantry_with_state(
+    rd: &D3D12_RESOURCE_DESC,
+    memory_class: MemoryClass,
+    initial_state: ResourceState,
+) -> Result<GantryResourceDesc, HRESULT> {
     match rd.dimension {
         D3D12_RESOURCE_DIMENSION_BUFFER => {
             if rd.width == 0 {
@@ -1954,6 +2167,288 @@ fn d3d12_resource_desc_to_gantry(
         }
         _ => Err(E_INVALIDARG),
     }
+}
+
+struct CreateReservedResource2Trace {
+    desc: Option<D3D12_RESOURCE_DESC>,
+    layout: D3D12_BARRIER_LAYOUT,
+    clear_present: bool,
+    protected_present: bool,
+    num_castable_formats: u32,
+    riid: Option<GUID>,
+    capability_probe: bool,
+    backing: &'static str,
+}
+
+const PUBLIC_RESOURCE_FLAGS_MASK: D3D12_RESOURCE_FLAGS = D3D12_RESOURCE_FLAG_NONE
+    | D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET
+    | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL
+    | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
+    | D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE
+    | D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER
+    | D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS
+    | D3D12_RESOURCE_FLAG_VIDEO_DECODE_REFERENCE_ONLY
+    | D3D12_RESOURCE_FLAG_VIDEO_ENCODE_REFERENCE_ONLY
+    | D3D12_RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE;
+
+const UNSUPPORTED_RESOURCE_FLAGS_MASK: D3D12_RESOURCE_FLAGS =
+    D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER
+        | D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS
+        | D3D12_RESOURCE_FLAG_VIDEO_DECODE_REFERENCE_ONLY
+        | D3D12_RESOURCE_FLAG_VIDEO_ENCODE_REFERENCE_ONLY
+        | D3D12_RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE;
+
+fn map_reserved_host_error(error: GpuError) -> HRESULT {
+    match error {
+        GpuError::OutOfMemory => E_OUTOFMEMORY,
+        GpuError::Unsupported(_) => E_NOTIMPL,
+        GpuError::InvalidArgument(_) | GpuError::OutOfRange => E_INVALIDARG,
+        _ => E_FAIL,
+    }
+}
+
+fn validate_reserved_barrier_layout(
+    rd: &D3D12_RESOURCE_DESC,
+    layout: D3D12_BARRIER_LAYOUT,
+) -> Result<ResourceState, HRESULT> {
+    if rd.dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
+        if layout != D3D12_BARRIER_LAYOUT_UNDEFINED {
+            return Err(E_INVALIDARG);
+        }
+        return Ok(ResourceState::Common);
+    }
+    match d3d12_barrier_layout_to_gantry(layout) {
+        Some(state) => Ok(state),
+        // Documented D3D12_BARRIER_LAYOUT_RESOLVE_SOURCE (9) through VIDEO_QUEUE_COMMON (30).
+        None if matches!(layout, 9..=30) => Err(E_NOTIMPL),
+        None => Err(E_INVALIDARG),
+    }
+}
+
+fn validate_reserved_resource_shape(rd: &D3D12_RESOURCE_DESC) -> Result<(), HRESULT> {
+    if rd.flags & !PUBLIC_RESOURCE_FLAGS_MASK != 0 {
+        return Err(E_INVALIDARG);
+    }
+    if rd.flags & UNSUPPORTED_RESOURCE_FLAGS_MASK != 0 {
+        return Err(E_NOTIMPL);
+    }
+    if rd.alignment != 0 && rd.alignment != D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT {
+        return Err(E_INVALIDARG);
+    }
+    match rd.dimension {
+        D3D12_RESOURCE_DIMENSION_BUFFER => {
+            if rd.width == 0
+                || rd.height != 1
+                || rd.depth_or_array_size != 1
+                || rd.mip_levels != 1
+                || rd.format != DXGI_FORMAT_UNKNOWN
+                || rd.sample_desc.count != 1
+                || rd.sample_desc.quality != 0
+                || rd.layout != D3D12_TEXTURE_LAYOUT_ROW_MAJOR
+            {
+                return Err(E_INVALIDARG);
+            }
+            Ok(())
+        }
+        D3D12_RESOURCE_DIMENSION_TEXTURE1D
+        | D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        | D3D12_RESOURCE_DIMENSION_TEXTURE3D => {
+            if rd.width == 0
+                || rd.width > u32::MAX as u64
+                || rd.height == 0
+                || rd.depth_or_array_size == 0
+            {
+                return Err(E_INVALIDARG);
+            }
+            if rd.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D && rd.height != 1 {
+                return Err(E_INVALIDARG);
+            }
+            if dxgi_to_format(rd.format).is_none() {
+                return Err(E_INVALIDARG);
+            }
+            if rd.layout != D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE {
+                return Err(E_INVALIDARG);
+            }
+            Ok(())
+        }
+        _ => Err(E_INVALIDARG),
+    }
+}
+
+/// `ID3D12Device10::CreateReservedResource2` (slot 78, Windows-origin public ABI).
+///
+/// ABI-widened wrapper: on Windows-origin devices `rdx = pDesc`, `r8d = InitialLayout`,
+/// `r9 = pOptimizedClearValue`, stack `[+0x28] = pProtectedSession`,
+/// `[+0x30] = NumCastableFormats`, `[+0x38] = pCastableFormats`, `[+0x40] = riid`,
+/// `[+0x48] = ppvResource`. Reinterprets those public register/stack positions, runs the
+/// typed validation/backing core, and returns its `HRESULT`.
+unsafe extern "win64" fn dev_create_reserved_resource2(
+    this: *mut c_void,
+    a1: usize,
+    a2: usize,
+    a3: usize,
+    a4: usize,
+    a5: usize,
+    a6: usize,
+    a7: usize,
+    a8: usize,
+) -> HRESULT {
+    let mut trace = CreateReservedResource2Trace {
+        desc: None,
+        layout: D3D12_BARRIER_LAYOUT_UNDEFINED,
+        clear_present: false,
+        protected_present: false,
+        num_castable_formats: 0,
+        riid: None,
+        capability_probe: false,
+        backing: "none",
+    };
+    // SAFETY: Windows-origin slot 78 passes the public nine-argument CreateReservedResource2
+    // layout in the registers and stack words reinterpreted here.
+    let hr = unsafe {
+        create_reserved_resource2_inner(
+            this,
+            a1 as *const D3D12_RESOURCE_DESC,
+            a2 as u32,
+            a3 as *const c_void,
+            a4 as *mut c_void,
+            a5 as u32,
+            a6 as *const DXGI_FORMAT,
+            a7 as *const GUID,
+            a8 as *mut *mut c_void,
+            &mut trace,
+        )
+    };
+    trace_create_reserved_resource2(
+        this,
+        trace.desc,
+        trace.layout,
+        trace.clear_present,
+        trace.protected_present,
+        trace.num_castable_formats,
+        trace.riid,
+        trace.capability_probe,
+        trace.backing,
+        hr,
+    );
+    hr
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn create_reserved_resource2_inner(
+    this: *mut c_void,
+    p_desc: *const D3D12_RESOURCE_DESC,
+    initial_layout: D3D12_BARRIER_LAYOUT,
+    p_optimized_clear_value: *const c_void,
+    p_protected_session: *mut c_void,
+    num_castable_formats: u32,
+    p_castable_formats: *const DXGI_FORMAT,
+    riid: *const GUID,
+    ppv_resource: *mut *mut c_void,
+    trace: &mut CreateReservedResource2Trace,
+) -> HRESULT {
+    trace_device_slot(78, "CreateReservedResource2", this);
+    if !ppv_resource.is_null() {
+        if (ppv_resource as usize) % align_of::<*mut c_void>() != 0 {
+            return E_INVALIDARG;
+        }
+        // SAFETY: Non-null, aligned out pointer; zeroed once before any validation.
+        unsafe { *ppv_resource = std::ptr::null_mut() };
+    }
+    if !is_active_device(this) {
+        return E_INVALIDARG;
+    }
+    // SAFETY: `is_active_device(this)` confirmed a live registered `ID3D12Device` pointer.
+    let Some(dev) = (unsafe { ID3D12Device::from_raw(this) }) else {
+        return E_INVALIDARG;
+    };
+    if p_desc.is_null() {
+        return E_INVALIDARG;
+    }
+    // SAFETY: Non-null guest descriptor pointer; copied once with an unaligned 56-byte read.
+    let rd = unsafe { std::ptr::read_unaligned(p_desc) };
+    trace.desc = Some(rd);
+    trace.layout = initial_layout;
+    trace.clear_present = !p_optimized_clear_value.is_null();
+    trace.protected_present = !p_protected_session.is_null();
+    let initial_state = match validate_reserved_barrier_layout(&rd, initial_layout) {
+        Ok(state) => state,
+        Err(hr) => return hr,
+    };
+    if rd.dimension == D3D12_RESOURCE_DIMENSION_BUFFER && !p_optimized_clear_value.is_null() {
+        return E_INVALIDARG;
+    }
+    if !p_protected_session.is_null() {
+        return E_NOTIMPL;
+    }
+    trace.num_castable_formats = num_castable_formats;
+    if num_castable_formats != 0 {
+        if p_castable_formats.is_null() {
+            return E_INVALIDARG;
+        }
+        return E_NOTIMPL;
+    }
+    if let Err(hr) = validate_reserved_resource_shape(&rd) {
+        return hr;
+    }
+    let gantry_desc =
+        match d3d12_resource_desc_to_gantry_with_state(&rd, MemoryClass::Device, initial_state) {
+            Ok(desc) => desc,
+            Err(hr) => return hr,
+        };
+    let sparse = dev.state.host.features().sparse_resources;
+    let backing = if sparse { "sparse" } else { "none" };
+    if ppv_resource.is_null() {
+        trace.capability_probe = true;
+        trace.backing = backing;
+        return if sparse { S_FALSE } else { E_NOTIMPL };
+    }
+    // Read `riid` exactly once after all pointer arguments have been validated.
+    let riid_copy: Option<GUID> = if riid.is_null() {
+        None
+    } else {
+        // SAFETY: Caller passes a readable GUID when `riid` is non-null.
+        Some(unsafe { std::ptr::read_unaligned(riid) })
+    };
+    trace.riid = riid_copy;
+    if !sparse {
+        trace.backing = "none";
+        return E_NOTIMPL;
+    }
+    trace.backing = "sparse";
+    let (handle, gpu_address) = match gantry_desc {
+        GantryResourceDesc::Buffer(buf_desc) => {
+            let buf_id = match dev.state.host.create_reserved_buffer(&buf_desc) {
+                Ok(id) => id,
+                Err(error) => return map_reserved_host_error(error),
+            };
+            let addr = dev.state.host.buffer_address(buf_id).unwrap_or(0);
+            dev.state.buffer_addrs.insert(addr, rd.width, buf_id);
+            (ResourceHandle::Buffer(buf_id), addr)
+        }
+        GantryResourceDesc::Texture(tex_desc, format) => {
+            let tex_id = match dev.state.host.create_reserved_texture(&tex_desc) {
+                Ok(id) => id,
+                Err(error) => return map_reserved_host_error(error),
+            };
+            (ResourceHandle::Texture { id: tex_id, format }, 0)
+        }
+    };
+    let res = new_reserved_resource(
+        Arc::clone(&dev.state.host),
+        handle,
+        rd,
+        D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT),
+        D3D12_HEAP_FLAG_NONE,
+        MemoryClass::Device,
+        gpu_address,
+        &dev.state.upload_tracker,
+    );
+    let riid_ptr: *const GUID = match trace.riid.as_ref() {
+        Some(guid) => guid as *const GUID,
+        None => std::ptr::null(),
+    };
+    return_com_interface(res, riid_ptr, ppv_resource)
 }
 
 unsafe extern "win64" fn dev_create_committed_resource(
@@ -2570,6 +3065,120 @@ unsafe fn xbox_create_command_queue_x_inner(
         desc,
     );
     return_com_interface(queue, riid_ptr, ppv_queue)
+}
+
+/// Console-origin slot-78 `SetFrameIntervalX` (observed Xbox ABI, ABI-widened wrapper).
+///
+/// Observed live layout: `rcx = this`, `rdx = pOutput` (opaque output pointer, may be null),
+/// `r8d = PeriodMicroseconds`, `r9d = MaxFrameLatency`, `[rsp+0x28] = Flags`; returns
+/// `HRESULT`. Trailing words of the widened signature are unread. `pOutput` is never
+/// dereferenced; the interval/latency values are recorded on the device as pacing state.
+unsafe extern "win64" fn dev_xbox_set_frame_interval_x(
+    this: *mut c_void,
+    a1: usize,
+    a2: usize,
+    a3: usize,
+    a4: usize,
+    _a5: usize,
+    _a6: usize,
+    _a7: usize,
+    _a8: usize,
+) -> HRESULT {
+    let output_present = a1 != 0;
+    let period_us = a2 as u32;
+    let max_frame_latency = a3 as u32;
+    let flags = a4 as u32;
+    // SAFETY: Same pointer contract as this thunk; opaque output pointer is never read.
+    let hr =
+        unsafe { xbox_set_frame_interval_x_inner(this, a1, period_us, max_frame_latency, flags) };
+    trace_xbox_set_frame_interval_x(
+        this,
+        output_present,
+        period_us,
+        max_frame_latency,
+        flags,
+        hr,
+    );
+    hr
+}
+
+unsafe fn xbox_set_frame_interval_x_inner(
+    this: *mut c_void,
+    p_output: usize,
+    period_us: u32,
+    max_frame_latency: u32,
+    _flags: u32,
+) -> HRESULT {
+    trace_device_slot(78, "SetFrameIntervalX", this);
+    if !is_active_device(this) {
+        return E_INVALIDARG;
+    }
+    // SAFETY: `is_active_device(this)` confirmed a live registered `ID3D12Device` pointer.
+    let Some(dev) = (unsafe { ID3D12Device::from_raw(this) }) else {
+        return E_INVALIDARG;
+    };
+    if dev.state.device_origin != DeviceOrigin::Xbox {
+        return E_INVALIDARG;
+    }
+    // `p_output` is an opaque output pointer and is never dereferenced in this handler.
+    let _ = p_output;
+    dev.state
+        .xbox_frame_interval_us
+        .store(period_us, Ordering::Relaxed);
+    dev.state
+        .xbox_frame_latency
+        .store(max_frame_latency, Ordering::Relaxed);
+    S_OK
+}
+
+/// Console-origin slot-79 `ScheduleFrameEventX` (observed Xbox ABI, ABI-widened wrapper).
+///
+/// Observed live layout: `rcx = this`, `edx = Event`, `r8d = DelayMicroseconds`,
+/// `r9 = hEvent` (opaque event handle, may be null), `[rsp+0x28] = Flags`; returns
+/// `HRESULT`. `hEvent` is never dereferenced or signalled; accepted scheduling calls are
+/// counted on the device.
+unsafe extern "win64" fn dev_xbox_schedule_frame_event_x(
+    this: *mut c_void,
+    a1: usize,
+    a2: usize,
+    a3: usize,
+    a4: usize,
+) -> HRESULT {
+    let event = a1 as u32;
+    let delay_us = a2 as u32;
+    let handle_present = a3 != 0;
+    let flags = a4 as u32;
+    // SAFETY: Same pointer contract as this thunk; opaque event handle is never read.
+    let hr = unsafe { xbox_schedule_frame_event_x_inner(this, event, delay_us, a3, flags) };
+    trace_xbox_schedule_frame_event_x(this, event, delay_us, handle_present, flags, hr);
+    hr
+}
+
+unsafe fn xbox_schedule_frame_event_x_inner(
+    this: *mut c_void,
+    event: u32,
+    _delay_us: u32,
+    h_event: usize,
+    _flags: u32,
+) -> HRESULT {
+    trace_device_slot(79, "ScheduleFrameEventX", this);
+    if !is_active_device(this) {
+        return E_INVALIDARG;
+    }
+    // SAFETY: `is_active_device(this)` confirmed a live registered `ID3D12Device` pointer.
+    let Some(dev) = (unsafe { ID3D12Device::from_raw(this) }) else {
+        return E_INVALIDARG;
+    };
+    if dev.state.device_origin != DeviceOrigin::Xbox {
+        return E_INVALIDARG;
+    }
+    // `h_event` is opaque caller state and is never dereferenced or signalled.
+    let _ = h_event;
+    let _ = event;
+    dev.state
+        .xbox_frame_event_count
+        .fetch_add(1, Ordering::Relaxed);
+    S_OK
 }
 
 /// `ID3D12Device::GetResourceAllocationInfo` (slot 25) with dual-convention sret support:

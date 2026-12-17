@@ -52,6 +52,9 @@ pub struct ResourceInner {
     pub memory_class: MemoryClass,
     /// Cached GPU virtual address (`0` for textures).
     pub gpu_address: D3D12_GPU_VIRTUAL_ADDRESS,
+    /// Whether this resource was created as a reserved resource (`GetHeapProperties` returns
+    /// `E_INVALIDARG` for reserved resources).
+    pub reserved: bool,
     /// Safe heap-allocated shadow buffer for `Map`/`Unmap` (no lifetime-transmutation UB).
     shadow: Mutex<Option<ShadowBuffer>>,
 }
@@ -269,6 +272,58 @@ pub fn new_resource(
     gpu_address: D3D12_GPU_VIRTUAL_ADDRESS,
     upload_tracker: &UploadTracker,
 ) -> ComPtr<ID3D12Resource> {
+    new_resource_inner(
+        host,
+        handle,
+        desc,
+        heap_props,
+        heap_flags,
+        memory_class,
+        gpu_address,
+        upload_tracker,
+        false,
+    )
+}
+
+/// Create an `ID3D12Resource` COM object marked as a reserved resource.
+///
+/// Reserved resources report `E_INVALIDARG` from `ID3D12Resource::GetHeapProperties` without
+/// writing its output arguments.
+pub fn new_reserved_resource(
+    host: Arc<dyn HostGpu>,
+    handle: ResourceHandle,
+    desc: D3D12_RESOURCE_DESC,
+    heap_props: D3D12_HEAP_PROPERTIES,
+    heap_flags: D3D12_HEAP_FLAGS,
+    memory_class: MemoryClass,
+    gpu_address: D3D12_GPU_VIRTUAL_ADDRESS,
+    upload_tracker: &UploadTracker,
+) -> ComPtr<ID3D12Resource> {
+    new_resource_inner(
+        host,
+        handle,
+        desc,
+        heap_props,
+        heap_flags,
+        memory_class,
+        gpu_address,
+        upload_tracker,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn new_resource_inner(
+    host: Arc<dyn HostGpu>,
+    handle: ResourceHandle,
+    desc: D3D12_RESOURCE_DESC,
+    heap_props: D3D12_HEAP_PROPERTIES,
+    heap_flags: D3D12_HEAP_FLAGS,
+    memory_class: MemoryClass,
+    gpu_address: D3D12_GPU_VIRTUAL_ADDRESS,
+    upload_tracker: &UploadTracker,
+    reserved: bool,
+) -> ComPtr<ID3D12Resource> {
     let inner = Arc::new(ResourceInner {
         host,
         handle,
@@ -277,6 +332,7 @@ pub fn new_resource(
         heap_flags,
         memory_class,
         gpu_address,
+        reserved,
         shadow: Mutex::new(None),
     });
     upload_tracker.register(&inner);
@@ -335,6 +391,9 @@ unsafe extern "win64" fn resource_get_heap_properties(
     let Some(obj) = (unsafe { ID3D12Resource::from_raw(this) }) else {
         return E_INVALIDARG;
     };
+    if obj.state.inner.reserved {
+        return E_INVALIDARG;
+    }
     if !heap_properties.is_null() {
         // SAFETY: Checked non-null.
         unsafe { *heap_properties = obj.state.inner.heap_props };

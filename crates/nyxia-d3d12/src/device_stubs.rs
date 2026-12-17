@@ -324,12 +324,3 @@ hresult_notimpl_stub!(
     "CreateCommittedResource3"
 );
 hresult_notimpl_stub!(dev_create_placed_resource2, 77, "CreatePlacedResource2");
-hresult_notimpl_stub!(dev_create_reserved_resource2, 78, "CreateReservedResource2");
-
-pub(crate) unsafe extern "win64" fn dev_create_sampler2(
-    this: *mut c_void,
-    _desc: *const c_void,
-    _dest_descriptor: D3D12_CPU_DESCRIPTOR_HANDLE,
-) {
-    trace_device_slot(79, "CreateSampler2", this);
-}

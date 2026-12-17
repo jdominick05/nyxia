@@ -805,7 +805,8 @@ fn device_vtable_raw_slot_dispatch() {
         copy_simple(std::ptr::null_mut(), 0, 0, 0, 0);
     }
 
-    // Slot 79: CreateSampler2 void no-op with null/sentinel args.
+    // Slot 79: CreateSampler2 invalid-argument safe void call (the invalid destination
+    // handle is rejected before the sentinel descriptor pointer is read).
     type CreateSampler2Fn = unsafe extern "win64" fn(*mut c_void, *const c_void, usize);
     let create_sampler2 = slot_fn!(vtbl, 79usize, CreateSampler2Fn);
     unsafe {
@@ -817,7 +818,7 @@ fn device_vtable_raw_slot_dispatch() {
     type HrSlotFn = unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> HRESULT;
     let notimpl_slots = [
         30usize, 31, 32, 33, 34, 35, 39, 40, 41, 44, 45, 46, 47, 49, 50, 51, 52, 53, 54, 55, 57,
-        59, 60, 61, 62, 65, 66, 67, 69, 70, 74, 75, 76, 77, 78,
+        59, 60, 61, 62, 65, 66, 67, 69, 70, 74, 75, 76, 77,
     ];
     for slot in notimpl_slots {
         let f = slot_fn!(vtbl, slot, HrSlotFn);
@@ -835,6 +836,9 @@ fn device_vtable_raw_slot_dispatch() {
     assert!(notimpl_slots.contains(&30));
     // Slot 73 (`CreateShaderCacheSession`) has dedicated tests in `shader_cache_tests.rs`.
     assert!(!notimpl_slots.contains(&73));
+    // Slots 78/79 have dedicated origin-aware handler tests in `device_78_79_tests.rs`.
+    assert!(!notimpl_slots.contains(&78));
+    assert!(!notimpl_slots.contains(&79));
     assert!(notimpl_slots.contains(&75));
 }
 
