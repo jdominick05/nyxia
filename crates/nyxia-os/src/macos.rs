@@ -30,6 +30,12 @@
 //! and per-thread `pthread_jit_write_protect_np` toggles around writes and before
 //! execution. This module does not fake that support.
 //!
+//! On Apple Silicon, a non-`MAP_JIT` anonymous page may accept
+//! `mprotect(PROT_EXEC)` / `ExecuteRead` successfully (`Ok(())`) while the first
+//! execution attempt is still terminated by code-signing/W^X policy. Therefore
+//! `Ok(())` from `commit` or `protect` does not guarantee that the page is
+//! executable without the follow-up `MAP_JIT` capability.
+//!
 //! # Decommit on Darwin
 //!
 //! Decommit replaces the validated host-page-aligned subrange with a fresh
@@ -194,7 +200,12 @@ impl DarwinMemory {
             // own fresh mapping.
             let rc = unsafe { libc::munmap(raw, prefix) };
             if rc != 0 {
-                return Err(OsError::Io(std::io::Error::last_os_error()));
+                let err = std::io::Error::last_os_error();
+                // SAFETY: prefix trimming failed, so the full fresh mapping
+                // `raw..raw+total` is still owned by us; release it best-effort so
+                // the caller is not charged for an unreturnable region.
+                unsafe { libc::munmap(raw, total) };
+                return Err(OsError::Io(err));
             }
         }
         if suffix > 0 {
@@ -202,7 +213,14 @@ impl DarwinMemory {
             // our own fresh mapping.
             let rc = unsafe { libc::munmap(suffix_addr as *mut c_void, suffix) };
             if rc != 0 {
-                return Err(OsError::Io(std::io::Error::last_os_error()));
+                let err = std::io::Error::last_os_error();
+                // SAFETY: the prefix was already unmapped (or was zero), so
+                // `aligned..raw+total` is the remaining fresh mapping owned by us
+                // (`total - prefix` bytes); release it best-effort before returning
+                // the trim error.
+                let remaining_len = total - prefix;
+                unsafe { libc::munmap(aligned as *mut c_void, remaining_len) };
+                return Err(OsError::Io(err));
             }
         }
 
