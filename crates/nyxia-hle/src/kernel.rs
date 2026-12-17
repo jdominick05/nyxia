@@ -1312,6 +1312,7 @@ impl KernelContext {
         }
         impl Drop for ThreadCleanup {
             fn drop(&mut self) {
+                self.ctx.modules.sync_active_guest_static_tls();
                 // SAFETY: `notify_thread_tls` runs on thread exit with active KernelContext.
                 unsafe { self.ctx.modules.notify_thread_tls(false) };
                 self.state.finished.store(true, Ordering::Release);

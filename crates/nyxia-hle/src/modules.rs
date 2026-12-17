@@ -259,7 +259,7 @@ impl ModuleManager {
     /// guest TLS blocks.
     pub fn enter_guest_static_tls(&self) -> HleResult<GuestStaticTlsGuard> {
         let templates = self.collect_static_tls_templates();
-        GuestStaticTlsGuard::enter(&templates)
+        GuestStaticTlsGuard::enter_upgradeable(&templates)
     }
 
     /// Synchronize the calling thread's active [`GuestStaticTlsGuard`] (if any) with
@@ -273,9 +273,8 @@ impl ModuleManager {
             return;
         }
         let templates = self.collect_static_tls_templates();
-        if GuestStaticTlsGuard::refresh_active(&templates).unwrap_or(false) {
-            THREAD_SYNCED.with(|c| c.set((self.id, current)));
-        }
+        let _ = GuestStaticTlsGuard::refresh_active(&templates);
+        THREAD_SYNCED.with(|c| c.set((self.id, current)));
     }
 
     fn collect_static_tls_templates(&self) -> Vec<(u32, StaticTlsTemplate)> {

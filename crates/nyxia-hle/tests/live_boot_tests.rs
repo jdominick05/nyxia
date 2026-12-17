@@ -1255,7 +1255,8 @@ fn windows_x64_runtime_load_library_refreshes_active_static_tls_table() {
     let dll_bytes = dll.finish();
 
     let mut exe = PeBuilder::new(0x1_4000_0000, false);
-    exe.add_static_tls(&0x1111_2222u32.to_le_bytes(), 16, 0x0050_0000);
+    // Intentionally NO static TLS on `app.exe` so the worker starts with an unswapped
+    // placeholder guard and upgrades in-place when `late_dep.dll` is loaded on main thread.
     let iat = exe.add_imports(&[("kernel32.dll", &["LoadLibraryA", "GetProcAddress"])]);
     let load_lib_iat_rva = iat[0][0];
     let get_proc_iat_rva = iat[0][1];
@@ -1343,6 +1344,13 @@ fn windows_x64_out_of_order_guard_drop_and_cross_thread_load_library_refresh() {
     let g_outer = GuestStaticTlsGuard::enter(&[(40, tpl_a.clone())]).unwrap();
     let g_inner = GuestStaticTlsGuard::enter(&[(40, tpl_a), (41, tpl_b.clone())]).unwrap();
     drop(g_outer); // Out-of-order drop!
+    // Slot 40's block must remain valid and retain its initialized bytes through `g_inner`.
+    let slot40_val = unsafe {
+        let tls_table: *const *const u32;
+        core::arch::asm!("mov {}, gs:[0x58]", out(reg) tls_table, options(nostack, readonly, preserves_flags));
+        *(*tls_table.add(40))
+    };
+    assert_eq!(slot40_val, 0x4433_2211);
     assert!(GuestStaticTlsGuard::refresh_active(&[(42, tpl_b)]).unwrap());
     drop(g_inner);
 
@@ -1366,7 +1374,8 @@ fn windows_x64_out_of_order_guard_drop_and_cross_thread_load_library_refresh() {
     let dll_bytes = dll.finish();
 
     let mut exe = PeBuilder::new(0x1_4000_0000, false);
-    exe.add_static_tls(&0x1111_2222u32.to_le_bytes(), 16, 0x0050_0000);
+    // Intentionally NO static TLS on `app.exe` so the worker starts with an unswapped
+    // placeholder guard and upgrades in-place when `late_dep.dll` is loaded on main thread.
     let iat = exe.add_imports(&[("kernel32.dll", &["GetModuleHandleA", "GetProcAddress"])]);
     let get_mod_iat_rva = iat[0][0];
     let get_proc_iat_rva = iat[0][1];
