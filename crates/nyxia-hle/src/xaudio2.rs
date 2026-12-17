@@ -1203,17 +1203,26 @@ static SOURCE_VOICE_VTBL: IXAudio2SourceVoiceVtbl = IXAudio2SourceVoiceVtbl {
 /// `pp_xaudio2` must be a valid writable pointer to receive the `IXAudio2*` COM interface.
 pub unsafe extern "win64" fn win64_xaudio2_create(
     pp_xaudio2: *mut *mut c_void,
-    _flags: u32,
-    _xaudio2_processor: u32,
+    flags: u32,
+    xaudio2_processor: u32,
 ) -> i32 {
     if pp_xaudio2.is_null() {
+        crate::trace::record_hle_call(format!(
+            "XAudio2Create(ppXAudio2=0x0, flags={flags:#x}, proc={xaudio2_processor:#x}) -> {E_POINTER:#x}"
+        ));
         return E_POINTER;
     }
     let ring = match KernelContext::current() {
         Some(ctx) => Arc::clone(ctx.audio()),
         None => match RingBufferAudio::new(48_000, 2, 32_768) {
             Ok(r) => Arc::new(r),
-            Err(_) => return E_FAIL,
+            Err(_) => {
+                crate::trace::record_hle_call(format!(
+                    "XAudio2Create(ppXAudio2={:#x}, flags={flags:#x}, proc={xaudio2_processor:#x}) -> {E_FAIL:#x}",
+                    pp_xaudio2 as usize
+                ));
+                return E_FAIL;
+            }
         },
     };
     let engine = Arc::new(XAudio2EngineState {
@@ -1228,10 +1237,15 @@ pub unsafe extern "win64" fn win64_xaudio2_create(
         refcount: AtomicU32::new(1),
         engine,
     });
+    let ptr = Box::into_raw(obj) as *mut c_void;
     // SAFETY: `pp_xaudio2` is non-null and writable.
     unsafe {
-        *pp_xaudio2 = Box::into_raw(obj) as *mut c_void;
+        *pp_xaudio2 = ptr;
     }
+    crate::trace::record_hle_call(format!(
+        "XAudio2Create(ppXAudio2={:#x}, flags={flags:#x}, proc={xaudio2_processor:#x}) -> S_OK ({:#x})",
+        pp_xaudio2 as usize, ptr as usize
+    ));
     S_OK
 }
 

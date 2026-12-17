@@ -1330,6 +1330,7 @@ impl KernelContext {
                 cfg,
                 Box::new(move || {
                     let _kernel_guard = KernelContext::enter(&ctx_child);
+                    let _tls_guard = ctx_child.modules.enter_guest_static_tls();
                     let _cleanup = ThreadCleanup {
                         ctx: Arc::clone(&ctx_child),
                         state: Arc::clone(&state_child),
@@ -2468,7 +2469,11 @@ pub mod abi {
             set_last_error(ERROR_INVALID_PARAMETER);
             return INVALID_HANDLE_VALUE;
         };
-        ctx.create_file(path, dw_desired_access, dw_creation_disposition)
+        let handle = ctx.create_file(path, dw_desired_access, dw_creation_disposition);
+        crate::trace::record_hle_call(format!(
+            "CreateFileA(\"{path}\", access={dw_desired_access:#x}, disp={dw_creation_disposition}) -> {handle:#x}"
+        ));
+        handle
     }
 
     /// Win64 ABI thunk for `CreateFileW`.
@@ -2492,7 +2497,11 @@ pub mod abi {
             set_last_error(ERROR_INVALID_PARAMETER);
             return INVALID_HANDLE_VALUE;
         };
-        ctx.create_file(&path, dw_desired_access, dw_creation_disposition)
+        let handle = ctx.create_file(&path, dw_desired_access, dw_creation_disposition);
+        crate::trace::record_hle_call(format!(
+            "CreateFileW(\"{path}\", access={dw_desired_access:#x}, disp={dw_creation_disposition}) -> {handle:#x}"
+        ));
+        handle
     }
 
     /// Win64 ABI thunk for `ReadFile`.
@@ -2601,7 +2610,11 @@ pub mod abi {
         let Some(ctx) = active_ctx() else {
             return 0;
         };
-        ctx.virtual_alloc(lp_address, dw_size, fl_allocation_type, fl_protect)
+        let addr = ctx.virtual_alloc(lp_address, dw_size, fl_allocation_type, fl_protect);
+        crate::trace::record_hle_call(format!(
+            "VirtualAlloc(addr={lp_address:#x}, size={dw_size:#x}, type={fl_allocation_type:#x}, prot={fl_protect:#x}) -> {addr:#x}"
+        ));
+        addr
     }
 
     /// Win64 ABI thunk for `VirtualProtect`.
@@ -2756,7 +2769,7 @@ pub mod abi {
             return 0;
         };
         // SAFETY: caller guarantees loaded guest DLL callbacks/DllMain are valid Win64 code.
-        match unsafe {
+        let res = match unsafe {
             ctx.modules
                 .load_library_handle(&*ctx.vfs, &ctx.memory, name, None)
         } {
@@ -2768,7 +2781,9 @@ pub mod abi {
                 set_last_error(ERROR_MOD_NOT_FOUND);
                 0
             }
-        }
+        };
+        crate::trace::record_hle_call(format!("LoadLibraryA(\"{name}\") -> {res:#x}"));
+        res
     }
 
     /// Win64 ABI thunk for `LoadLibraryW`.
@@ -2785,7 +2800,7 @@ pub mod abi {
             return 0;
         };
         // SAFETY: caller guarantees loaded guest DLL callbacks/DllMain are valid Win64 code.
-        match unsafe {
+        let res = match unsafe {
             ctx.modules
                 .load_library_handle(&*ctx.vfs, &ctx.memory, &name, None)
         } {
@@ -2797,7 +2812,9 @@ pub mod abi {
                 set_last_error(ERROR_MOD_NOT_FOUND);
                 0
             }
-        }
+        };
+        crate::trace::record_hle_call(format!("LoadLibraryW(\"{name}\") -> {res:#x}"));
+        res
     }
 
     /// Win64 ABI thunk for `GetModuleHandleA`.
@@ -2818,7 +2835,7 @@ pub mod abi {
             };
             Some(s)
         };
-        match ctx.modules.get_module_handle(name) {
+        let res = match ctx.modules.get_module_handle(name) {
             Some(base) => {
                 set_last_error(ERROR_SUCCESS);
                 base
@@ -2827,7 +2844,12 @@ pub mod abi {
                 set_last_error(ERROR_MOD_NOT_FOUND);
                 0
             }
-        }
+        };
+        crate::trace::record_hle_call(format!(
+            "GetModuleHandleA({}) -> {res:#x}",
+            name.unwrap_or("<null>")
+        ));
+        res
     }
 
     /// Win64 ABI thunk for `GetModuleHandleW`.
@@ -2848,7 +2870,7 @@ pub mod abi {
             };
             Some(s)
         };
-        match ctx.modules.get_module_handle(owned.as_deref()) {
+        let res = match ctx.modules.get_module_handle(owned.as_deref()) {
             Some(base) => {
                 set_last_error(ERROR_SUCCESS);
                 base
@@ -2857,7 +2879,12 @@ pub mod abi {
                 set_last_error(ERROR_MOD_NOT_FOUND);
                 0
             }
-        }
+        };
+        crate::trace::record_hle_call(format!(
+            "GetModuleHandleW({}) -> {res:#x}",
+            owned.as_deref().unwrap_or("<null>")
+        ));
+        res
     }
 
     /// Win64 ABI thunk for `GetProcAddress`.
@@ -2889,7 +2916,7 @@ pub mod abi {
                 name: name.to_string(),
             }
         };
-        match ctx.modules.get_proc_address(h_module, &symbol) {
+        let res = match ctx.modules.get_proc_address(h_module, &symbol) {
             Some(addr) => {
                 set_last_error(ERROR_SUCCESS);
                 addr
@@ -2898,7 +2925,11 @@ pub mod abi {
                 set_last_error(ERROR_PROC_NOT_FOUND);
                 0
             }
-        }
+        };
+        crate::trace::record_hle_call(format!(
+            "GetProcAddress(hModule={h_module:#x}, proc={symbol:?}) -> {res:#x}"
+        ));
+        res
     }
 
     /// Win64 ABI thunk for `FreeLibrary`.
@@ -2998,7 +3029,7 @@ pub mod abi {
             return 0;
         };
         // SAFETY: caller guarantees `lp_start_address` is valid Win64 thread entry code.
-        match unsafe {
+        let (handle, tid_out) = match unsafe {
             ctx.create_thread(
                 dw_stack_size,
                 lp_start_address,
@@ -3011,10 +3042,14 @@ pub mod abi {
                     // SAFETY: `lp_thread_id` is non-null and writable per Win64 contract.
                     unsafe { *lp_thread_id = tid };
                 }
-                handle
+                (handle, tid)
             }
-            Err(_) => 0,
-        }
+            Err(_) => (0, 0),
+        };
+        crate::trace::record_hle_call(format!(
+            "CreateThread(start={lp_start_address:#x}, param={lp_parameter:#x}, flags={dw_creation_flags:#x}) -> handle={handle:#x}, tid={tid_out}"
+        ));
+        handle
     }
 
     /// Win64 ABI thunk for `ResumeThread`.
@@ -3707,6 +3742,7 @@ pub mod abi {
     /// Win64 ABI thunk for `kernel32!ExitProcess` (records exit code in [`KernelContext`] and
     /// transfers control back to the active [`run_guest_entry`] landing pad).
     pub extern "win64" fn win64_exit_process(u_exit_code: u32) {
+        crate::trace::record_hle_call(format!("ExitProcess(code={u_exit_code})"));
         if let Some(ctx) = KernelContext::current() {
             *ctx.exit_code.lock().unwrap_or_else(|e| e.into_inner()) = Some(u_exit_code);
         }
@@ -4118,10 +4154,12 @@ pub mod abi {
         }
         // SAFETY: `len` bytes are valid.
         let slice = unsafe { std::slice::from_raw_parts(lp_output_string, len) };
+        let msg = String::from_utf8_lossy(slice).into_owned();
+        crate::trace::record_hle_call(format!("OutputDebugStringA(\"{msg}\")"));
         ctx.debug_strings
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .push(String::from_utf8_lossy(slice).into_owned());
+            .push(msg);
     }
 
     /// Win64 ABI thunk for `kernel32!OutputDebugStringW`.
@@ -4133,6 +4171,7 @@ pub mod abi {
             return;
         };
         if let Some(s) = unsafe { read_utf16_z(lp_output_string) } {
+            crate::trace::record_hle_call(format!("OutputDebugStringW(\"{s}\")"));
             ctx.debug_strings
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -4281,20 +4320,33 @@ pub mod abi {
         if (dw_flags & GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS) != 0 {
             let Some(ctx) = active_ctx() else {
                 unsafe { *ph_module = 0 };
+                crate::trace::record_hle_call(format!(
+                    "GetModuleHandleExW(flags={dw_flags:#x}, addr={:#x}) -> 0",
+                    lp_module_name as usize
+                ));
                 return 0;
             };
             let base = ctx.modules.primary_module_base().unwrap_or(0);
             unsafe { *ph_module = base };
+            let ok = i32::from(base != 0);
             if base != 0 {
                 set_last_error(ERROR_SUCCESS);
-                return 1;
+            } else {
+                set_last_error(ERROR_MOD_NOT_FOUND);
             }
-            set_last_error(ERROR_MOD_NOT_FOUND);
-            return 0;
+            crate::trace::record_hle_call(format!(
+                "GetModuleHandleExW(flags={dw_flags:#x}, addr={:#x}) -> {ok} (base={base:#x})",
+                lp_module_name as usize
+            ));
+            return ok;
         }
         let h = unsafe { win64_get_module_handle_w(lp_module_name) };
         unsafe { *ph_module = h };
-        i32::from(h != 0)
+        let ok = i32::from(h != 0);
+        crate::trace::record_hle_call(format!(
+            "GetModuleHandleExW(flags={dw_flags:#x}) -> {ok} (base={h:#x})"
+        ));
+        ok
     }
 
     /// Win64 ABI thunk for `kernel32!InitializeCriticalSectionEx`.

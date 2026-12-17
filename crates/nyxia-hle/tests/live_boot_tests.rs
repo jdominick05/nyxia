@@ -344,6 +344,32 @@ impl PeBuilder {
         self.set_data_dir(IMAGE_DIRECTORY_ENTRY_TLS, tls_rva, 40);
     }
 
+    fn add_static_tls(
+        &mut self,
+        raw_data: &[u8],
+        size_of_zero_fill: u32,
+        characteristics: u32,
+    ) -> (u32, u32) {
+        let (raw_off, raw_rva) = self.alloc_rdata(raw_data.len().max(1), 16);
+        self.buf[raw_off..raw_off + raw_data.len()].copy_from_slice(raw_data);
+        let (idx_off, idx_rva) = self.alloc_rdata(4, 4);
+        let _ = idx_off;
+        let (tls_off, tls_rva) = self.alloc_rdata(40, 8);
+        let start_va = self.image_base + u64::from(raw_rva);
+        let end_va = start_va + raw_data.len() as u64;
+        let idx_va = self.image_base + u64::from(idx_rva);
+        self.buf[tls_off..tls_off + 8].copy_from_slice(&start_va.to_le_bytes());
+        self.buf[tls_off + 8..tls_off + 16].copy_from_slice(&end_va.to_le_bytes());
+        self.buf[tls_off + 16..tls_off + 24].copy_from_slice(&idx_va.to_le_bytes());
+        self.buf[tls_off + 32..tls_off + 36].copy_from_slice(&size_of_zero_fill.to_le_bytes());
+        self.buf[tls_off + 36..tls_off + 40].copy_from_slice(&characteristics.to_le_bytes());
+        self.reloc_rvas.push(tls_rva);
+        self.reloc_rvas.push(tls_rva + 8);
+        self.reloc_rvas.push(tls_rva + 16);
+        self.set_data_dir(IMAGE_DIRECTORY_ENTRY_TLS, tls_rva, 40);
+        (idx_rva, tls_rva)
+    }
+
     fn finish(mut self) -> Vec<u8> {
         let _ = self.is_dll;
         if !self.reloc_rvas.is_empty() {
@@ -900,4 +926,252 @@ fn live_boot_metadata_and_span_lookup_cross_platform() {
     assert_eq!(session.registered_pdata_entries(), 0);
     assert_eq!(lookup_module_base_for_pc(exe_base + 0x1040), None);
     assert_eq!(lookup_module_base_for_pc(dep_base + 0x1000), None);
+}
+
+#[test]
+fn hle_trace_ring_buffer_wraps_at_256_and_preserves_order() {
+    use nyxia_hle::{
+        clear_hle_trace, hle_trace_stderr_enabled, recent_hle_calls, record_hle_call,
+        set_hle_trace_stderr,
+    };
+
+    clear_hle_trace();
+    assert!(recent_hle_calls(10).is_empty());
+
+    let prev_stderr = hle_trace_stderr_enabled();
+    set_hle_trace_stderr(false);
+    assert!(!hle_trace_stderr_enabled());
+
+    for i in 0..300 {
+        record_hle_call(format!("call-{i}"));
+    }
+
+    let all = recent_hle_calls(300);
+    assert_eq!(all.len(), 256);
+    assert!(all.first().unwrap().ends_with("call-44"));
+    assert!(all.last().unwrap().ends_with("call-299"));
+
+    let tail5 = recent_hle_calls(5);
+    assert_eq!(tail5.len(), 5);
+    assert!(tail5[0].ends_with("call-295"));
+    assert!(tail5[4].ends_with("call-299"));
+
+    clear_hle_trace();
+    assert!(recent_hle_calls(10).is_empty());
+
+    // Instrumented HLE entrypoint records into the ring buffer.
+    let rc = nyxia_hle::gdk::win64_xgame_runtime_initialize();
+    assert_eq!(rc, 0);
+    let recorded = recent_hle_calls(4);
+    assert!(
+        recorded
+            .iter()
+            .any(|line| line.contains("XGameRuntimeInitialize() -> S_OK")),
+        "expected XGameRuntimeInitialize in trace: {recorded:?}"
+    );
+
+    clear_hle_trace();
+    set_hle_trace_stderr(prev_stderr);
+}
+
+#[test]
+fn static_tls_address_of_index_patching_and_unique_multi_module_indices() {
+    let mut dep = PeBuilder::new(0x1_8000_0000, true);
+    let dep_raw = [0xAAu8, 0xBB, 0xCC, 0xDD];
+    let (_dep_idx_rva, _) = dep.add_static_tls(&dep_raw, 16, 0x0060_0000); // 32-byte align
+    let dep_export_rva = dep.write_text_at(0, &[0xC3]);
+    dep.add_exports("dep.dll", &[("dep_fn", dep_export_rva)]);
+    let dep_bytes = dep.finish();
+
+    let mut exe = PeBuilder::new(0x1_4000_0000, false);
+    let exe_raw = [0x11u8, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+    let (_exe_idx_rva, _) = exe.add_static_tls(&exe_raw, 24, 0x0050_0000); // 16-byte align
+    let _ = exe.add_imports(&[("dep.dll", &["dep_fn"])]);
+    let entry_rva = exe.write_text_at(0, &[0xC3]);
+    exe.set_entry_point(entry_rva);
+    let exe_bytes = exe.finish();
+
+    let dir = TempDir::new("static_tls_idx");
+    let src = dir.path().join("src");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(src.join("app.exe"), &exe_bytes).unwrap();
+    fs::write(src.join("dep.dll"), &dep_bytes).unwrap();
+    let vfs = LooseDirVfs::open(&src).unwrap();
+
+    let mem: Arc<dyn HostMemory> = Arc::from(default_memory());
+    let modules = Arc::new(ModuleManager::new(
+        make_test_exports(),
+        LoadOptions {
+            force_rebase: true,
+            ..LoadOptions::default()
+        },
+    ));
+
+    let mut session = unsafe {
+        modules
+            .boot_from_vfs(
+                &vfs,
+                &mem,
+                "app.exe",
+                BootOptions {
+                    resolve_delay_imports: false,
+                    invoke_tls_callbacks: false,
+                    invoke_dll_main: false,
+                    load_options: LoadOptions {
+                        force_rebase: true,
+                        ..LoadOptions::default()
+                    },
+                },
+            )
+            .unwrap()
+    };
+
+    let dep_idx = modules
+        .static_tls_index("dep.dll")
+        .expect("dep.dll static TLS index");
+    let exe_idx = modules
+        .static_tls_index("app.exe")
+        .expect("app.exe static TLS index");
+    assert_ne!(dep_idx, exe_idx);
+    assert!(dep_idx >= nyxia_hle::GUEST_STATIC_TLS_BASE_INDEX);
+    assert!(exe_idx >= nyxia_hle::GUEST_STATIC_TLS_BASE_INDEX);
+
+    let dep_img = modules.get_image("dep.dll").unwrap();
+    let dep_tpl = dep_img.static_tls_template().unwrap();
+    assert_eq!(dep_tpl.raw_data, dep_raw);
+    assert_eq!(dep_tpl.size_of_zero_fill, 16);
+    assert_eq!(dep_tpl.alignment, 32);
+    let patched_dep_idx = unsafe {
+        std::ptr::read_unaligned((dep_img.base() + dep_tpl.address_of_index_rva) as *const u32)
+    };
+    assert_eq!(patched_dep_idx, dep_idx);
+
+    let exe_img = modules.get_image("app.exe").unwrap();
+    let exe_tpl = exe_img.static_tls_template().unwrap();
+    assert_eq!(exe_tpl.raw_data, exe_raw);
+    assert_eq!(exe_tpl.size_of_zero_fill, 24);
+    assert_eq!(exe_tpl.alignment, 16);
+    let patched_exe_idx = unsafe {
+        std::ptr::read_unaligned((exe_img.base() + exe_tpl.address_of_index_rva) as *const u32)
+    };
+    assert_eq!(patched_exe_idx, exe_idx);
+
+    session.shutdown();
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[test]
+fn windows_x64_static_tls_gs_58_execution_and_host_tls_preservation() {
+    use std::cell::Cell;
+
+    thread_local! {
+        static HOST_TLS_COUNTER: Cell<u32> = const { Cell::new(0) };
+    }
+
+    extern "win64" fn host_tls_tick() -> u32 {
+        HOST_TLS_COUNTER.with(|c| {
+            let next = c.get() + 1;
+            c.set(next);
+            next
+        })
+    }
+
+    let mut exports = make_test_exports();
+    exports.register_fn(
+        "host_test",
+        "host_tls_tick",
+        host_tls_tick as *const () as usize,
+    );
+
+    let mut exe = PeBuilder::new(0x1_4000_0000, false);
+    let mut tls_raw = [0u8; 8];
+    tls_raw[0..4].copy_from_slice(&0x1122_3344u32.to_le_bytes());
+    tls_raw[4..8].copy_from_slice(&0x5566_7788u32.to_le_bytes());
+    let (tls_idx_rva, _) = exe.add_static_tls(&tls_raw, 16, 0x0050_0000);
+    let iat = exe.add_imports(&[("host_test.dll", &["host_tls_tick"])]);
+    let tick_iat_rva = iat[0][0];
+
+    // Assemble Win64 entry:
+    //   sub rsp, 0x28
+    //   call qword ptr [rip + disp_iat]
+    //   mov eax, dword ptr [rip + disp_tls_idx]
+    //   mov rcx, qword ptr gs:[0x58]
+    //   mov rdx, qword ptr [rcx + rax*8]
+    //   mov eax, dword ptr [rdx + 4]
+    //   add rsp, 0x28
+    //   ret
+    let entry_rva = 0x1000u32;
+    let mut code = Vec::new();
+    code.extend_from_slice(&[0x48, 0x83, 0xEC, 0x28]); // sub rsp, 0x28
+    let call_disp_ip = entry_rva + code.len() as u32 + 6;
+    let call_disp = (tick_iat_rva as i32) - (call_disp_ip as i32);
+    code.extend_from_slice(&[0xFF, 0x15]);
+    code.extend_from_slice(&call_disp.to_le_bytes());
+
+    let idx_disp_ip = entry_rva + code.len() as u32 + 6;
+    let idx_disp = (tls_idx_rva as i32) - (idx_disp_ip as i32);
+    code.extend_from_slice(&[0x8B, 0x05]);
+    code.extend_from_slice(&idx_disp.to_le_bytes());
+
+    code.extend_from_slice(&[0x65, 0x48, 0x8B, 0x0C, 0x25, 0x58, 0x00, 0x00, 0x00]); // mov rcx, gs:[0x58]
+    code.extend_from_slice(&[0x48, 0x8B, 0x14, 0xC1]); // mov rdx, [rcx + rax*8]
+    code.extend_from_slice(&[0x8B, 0x42, 0x04]); // mov eax, [rdx + 4]
+    code.extend_from_slice(&[0x48, 0x83, 0xC4, 0x28]); // add rsp, 0x28
+    code.push(0xC3); // ret
+
+    let written_rva = exe.write_text_at(0, &code);
+    assert_eq!(written_rva, entry_rva);
+    exe.set_entry_point(entry_rva);
+    let exe_bytes = exe.finish();
+
+    let dir = TempDir::new("static_tls_exec");
+    let src = dir.path().join("src");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(src.join("app.exe"), &exe_bytes).unwrap();
+    let vfs = LooseDirVfs::open(&src).unwrap();
+
+    let mem: Arc<dyn HostMemory> = Arc::from(default_memory());
+    let modules = Arc::new(ModuleManager::new(
+        exports,
+        LoadOptions {
+            force_rebase: true,
+            ..LoadOptions::default()
+        },
+    ));
+
+    HOST_TLS_COUNTER.with(|c| c.set(1));
+    assert_eq!(HOST_TLS_COUNTER.with(Cell::get), 1);
+
+    let mut session = unsafe {
+        modules
+            .boot_from_vfs(
+                &vfs,
+                &mem,
+                "app.exe",
+                BootOptions {
+                    resolve_delay_imports: false,
+                    invoke_tls_callbacks: false,
+                    invoke_dll_main: false,
+                    load_options: LoadOptions {
+                        force_rebase: true,
+                        ..LoadOptions::default()
+                    },
+                },
+            )
+            .unwrap()
+    };
+
+    {
+        let _tls_guard = modules.enter_guest_static_tls();
+        let val = unsafe { session.entry_image().call_entry_u64(0).unwrap() };
+        assert_eq!(val, 0x5566_7788);
+        assert_eq!(HOST_TLS_COUNTER.with(Cell::get), 2);
+    }
+
+    // After dropping GuestStaticTlsGuard, host thread_local! remains intact.
+    assert_eq!(HOST_TLS_COUNTER.with(Cell::get), 2);
+    HOST_TLS_COUNTER.with(|c| c.set(c.get() + 1));
+    assert_eq!(HOST_TLS_COUNTER.with(Cell::get), 3);
+
+    session.shutdown();
 }

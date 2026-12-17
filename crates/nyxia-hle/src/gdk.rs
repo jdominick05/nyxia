@@ -473,7 +473,11 @@ unsafe fn write_utf8_z_field(src: &[u8], dst_size: usize, dst: *mut u8, used: *m
 
 /// `XGameRuntimeInitialize() -> HRESULT`.
 pub extern "win64" fn win64_xgame_runtime_initialize() -> i32 {
-    RUNTIME_INIT_REFS.fetch_add(1, Ordering::AcqRel);
+    let prev = RUNTIME_INIT_REFS.fetch_add(1, Ordering::AcqRel);
+    crate::trace::record_hle_call(format!(
+        "XGameRuntimeInitialize() -> S_OK (refs={})",
+        prev + 1
+    ));
     S_OK
 }
 

@@ -11,7 +11,7 @@ use crate::pe::{
     IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ, IMAGE_SCN_MEM_WRITE, PeImage, RelocKind,
     RuntimeFunction,
 };
-use crate::tls;
+use crate::tls::{self, StaticTlsTemplate};
 
 /// Options controlling [`PeLoader`] virtual address placement and import handling.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -39,6 +39,7 @@ pub struct LoadedImage {
     stubbed_imports: usize,
     page_protections: Vec<MemoryProtection>,
     page_size: usize,
+    static_tls_template: Option<StaticTlsTemplate>,
 }
 
 impl std::fmt::Debug for LoadedImage {
@@ -123,6 +124,72 @@ impl LoadedImage {
     #[must_use]
     pub fn runtime_function_count(&self) -> usize {
         self.pe.runtime_functions.len()
+    }
+
+    /// Extracted PE32+ static TLS template (`IMAGE_TLS_DIRECTORY64`), if present.
+    #[must_use]
+    pub const fn static_tls_template(&self) -> Option<&StaticTlsTemplate> {
+        self.static_tls_template.as_ref()
+    }
+
+    /// Write the assigned static TLS index (`u32`, little-endian) into
+    /// `IMAGE_TLS_DIRECTORY64::AddressOfIndex` in this mapped image.
+    ///
+    /// Temporarily transitions non-writable pages containing the 4-byte slot to
+    /// [`MemoryProtection::ReadWrite`] and restores their original W^X protections
+    /// afterward. Returns `Ok(())` as a no-op if the image has no static TLS template.
+    pub fn write_static_tls_index(&self, index: u32) -> HleResult<()> {
+        let Some(tpl) = &self.static_tls_template else {
+            return Ok(());
+        };
+        let region_ref = self.region.as_ref().ok_or_else(|| {
+            HleError::BoundsViolation("cannot write static TLS index on unmapped image".into())
+        })?;
+        let rva = tpl.address_of_index_rva;
+        let image_size = self.image_size();
+        if rva.checked_add(4).is_none_or(|end| end > image_size) {
+            return Err(HleError::BoundsViolation(format!(
+                "TLS AddressOfIndex RVA {rva:#x} exceeds SizeOfImage {image_size:#x}"
+            )));
+        }
+        let start_page = rva / self.page_size;
+        let end_page = (rva + 3) / self.page_size;
+        let needs_protect = (start_page..=end_page).any(|p| {
+            !matches!(
+                self.page_protections.get(p).copied(),
+                Some(MemoryProtection::ReadWrite | MemoryProtection::ExecuteReadWrite)
+            )
+        });
+        if needs_protect {
+            self.memory.protect(
+                region_ref,
+                start_page * self.page_size,
+                (end_page - start_page + 1) * self.page_size,
+                MemoryProtection::ReadWrite,
+            )?;
+        }
+
+        // SAFETY: `rva + 4 <= image_size` and affected pages are writable.
+        unsafe {
+            std::ptr::write_unaligned((self.base() + rva) as *mut u32, index);
+        }
+
+        if needs_protect {
+            for page_idx in start_page..=end_page {
+                let orig_prot = self
+                    .page_protections
+                    .get(page_idx)
+                    .copied()
+                    .unwrap_or(MemoryProtection::ReadOnly);
+                self.memory.protect(
+                    region_ref,
+                    page_idx * self.page_size,
+                    self.page_size,
+                    orig_prot,
+                )?;
+            }
+        }
+        Ok(())
     }
 
     /// Query the applied [`MemoryProtection`] on the first page of section `name`.
@@ -362,6 +429,7 @@ impl PeLoader {
             stubbed_imports: 0,
             page_protections: Vec::new(),
             page_size,
+            static_tls_template: None,
         };
 
         let base = loaded.base();
@@ -497,6 +565,10 @@ impl PeLoader {
                 }
             }
         }
+
+        // 4.5. Extract and validate static TLS template while memory is still RW and relocated.
+        // SAFETY: `region_ref` is committed for `commit_size >= image_size` at `base`.
+        loaded.static_tls_template = unsafe { tls::extract_static_tls_template(&loaded.pe, base)? };
 
         // 5. Apply per-page W^X protections across headers and sections.
         let page_prots = compute_page_protections(&loaded.pe, commit_size, page_size);

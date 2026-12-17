@@ -1,5 +1,6 @@
 //! Clean-room PE static TLS callback dispatch and dynamic TLS slots (`TlsAlloc`/`TlsFree`/`TlsGetValue`/`TlsSetValue`).
 
+use std::alloc::{Layout, dealloc};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -310,4 +311,419 @@ pub unsafe fn run_tls_callbacks(pe: &PeImage, base: usize, reason: u32) -> HleRe
         unsafe { func(base, reason, 0) };
     }
     Ok(count)
+}
+
+/// Default minimum static TLS slot index reserved for guest PE32+ modules.
+pub const GUEST_STATIC_TLS_BASE_INDEX: u32 = 32;
+
+/// Extracted PE32+ static TLS template from `IMAGE_TLS_DIRECTORY64`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StaticTlsTemplate {
+    /// Initialized static TLS template bytes (`StartAddressOfRawData..EndAddressOfRawData`).
+    pub raw_data: Vec<u8>,
+    /// Trailing zero-fill byte count (`SizeOfZeroFill`).
+    pub size_of_zero_fill: usize,
+    /// Required block alignment in bytes (power of two, `16..=4096`).
+    pub alignment: usize,
+    /// RVA of the 4-byte `AddressOfIndex` slot within the mapped image.
+    pub address_of_index_rva: usize,
+}
+
+/// Extract and validate [`StaticTlsTemplate`] from a mapped PE32+ image.
+///
+/// Returns `Ok(None)` if `pe.tls` (`IMAGE_DIRECTORY_ENTRY_TLS`) is absent.
+///
+/// # Safety
+///
+/// `[base, base + pe.optional.size_of_image)` must be readable mapped image memory.
+pub unsafe fn extract_static_tls_template(
+    pe: &PeImage,
+    base: usize,
+) -> HleResult<Option<StaticTlsTemplate>> {
+    let Some(tls) = &pe.tls else {
+        return Ok(None);
+    };
+
+    let image_size = pe.optional.size_of_image as usize;
+    let index_rva_u64 = tls
+        .address_of_index
+        .checked_sub(pe.optional.image_base)
+        .ok_or_else(|| {
+            HleError::BoundsViolation(format!(
+                "TLS AddressOfIndex ({:#x}) is below ImageBase ({:#x})",
+                tls.address_of_index, pe.optional.image_base
+            ))
+        })?;
+    let address_of_index_rva = usize::try_from(index_rva_u64).map_err(|_| {
+        HleError::BoundsViolation(format!(
+            "TLS AddressOfIndex RVA ({index_rva_u64:#x}) overflows usize"
+        ))
+    })?;
+    if address_of_index_rva
+        .checked_add(4)
+        .is_none_or(|end| end > image_size)
+    {
+        return Err(HleError::BoundsViolation(format!(
+            "TLS AddressOfIndex RVA ({address_of_index_rva:#x}) exceeds SizeOfImage ({image_size:#x})"
+        )));
+    }
+
+    let raw_data = if tls.start_address_of_raw_data == 0 && tls.end_address_of_raw_data == 0 {
+        Vec::new()
+    } else {
+        if tls.end_address_of_raw_data < tls.start_address_of_raw_data {
+            return Err(HleError::BoundsViolation(format!(
+                "TLS EndAddressOfRawData ({:#x}) < StartAddressOfRawData ({:#x})",
+                tls.end_address_of_raw_data, tls.start_address_of_raw_data
+            )));
+        }
+        let start_rva_u64 = tls
+            .start_address_of_raw_data
+            .checked_sub(pe.optional.image_base)
+            .ok_or_else(|| {
+                HleError::BoundsViolation(format!(
+                    "TLS StartAddressOfRawData ({:#x}) is below ImageBase ({:#x})",
+                    tls.start_address_of_raw_data, pe.optional.image_base
+                ))
+            })?;
+        let end_rva_u64 = tls
+            .end_address_of_raw_data
+            .checked_sub(pe.optional.image_base)
+            .ok_or_else(|| {
+                HleError::BoundsViolation(format!(
+                    "TLS EndAddressOfRawData ({:#x}) is below ImageBase ({:#x})",
+                    tls.end_address_of_raw_data, pe.optional.image_base
+                ))
+            })?;
+        let start_rva = usize::try_from(start_rva_u64).map_err(|_| {
+            HleError::BoundsViolation("TLS StartAddressOfRawData RVA overflows usize".into())
+        })?;
+        let end_rva = usize::try_from(end_rva_u64).map_err(|_| {
+            HleError::BoundsViolation("TLS EndAddressOfRawData RVA overflows usize".into())
+        })?;
+        if end_rva > image_size {
+            return Err(HleError::BoundsViolation(format!(
+                "TLS raw data range ({start_rva:#x}..{end_rva:#x}) exceeds SizeOfImage ({image_size:#x})"
+            )));
+        }
+        let len = end_rva - start_rva;
+        let mut buf = vec![0u8; len];
+        if len > 0 {
+            // SAFETY: `start_rva..end_rva` is within `[0, image_size)` of mapped `base`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    (base + start_rva) as *const u8,
+                    buf.as_mut_ptr(),
+                    len,
+                );
+            }
+        }
+        buf
+    };
+
+    let align_bits = (tls.characteristics >> 20) & 0xF;
+    let alignment = if align_bits != 0 {
+        (1usize << (align_bits - 1)).clamp(16, 4096)
+    } else {
+        16
+    };
+
+    Ok(Some(StaticTlsTemplate {
+        raw_data,
+        size_of_zero_fill: tls.size_of_zero_fill as usize,
+        alignment,
+        address_of_index_rva,
+    }))
+}
+
+struct AlignedTlsBlock {
+    ptr: *mut u8,
+    layout: Layout,
+}
+
+impl Drop for AlignedTlsBlock {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            // SAFETY: `self.ptr` was allocated with `alloc_zeroed(self.layout)`.
+            unsafe { dealloc(self.ptr, self.layout) };
+        }
+    }
+}
+
+/// RAII guard installing per-thread guest static TLS blocks into `gs:[0x58]`
+/// (`ThreadLocalStoragePointer`) while preserving all host TLS slots.
+///
+/// Restores the previous `gs:[0x58]` pointer on [`Drop`]. On non-Windows-x86_64
+/// targets or when no guest modules have static TLS templates, this is an inert
+/// no-op guard.
+pub struct GuestStaticTlsGuard {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    active: bool,
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    old_ptr: *mut *mut u8,
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    prev_len: usize,
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    _table: Option<Box<[*mut u8]>>,
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    _blocks: Vec<AlignedTlsBlock>,
+}
+
+impl std::fmt::Debug for GuestStaticTlsGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        {
+            f.debug_struct("GuestStaticTlsGuard")
+                .field("active", &self.active)
+                .field("block_count", &self._blocks.len())
+                .finish()
+        }
+        #[cfg(not(all(windows, target_arch = "x86_64")))]
+        {
+            f.debug_struct("GuestStaticTlsGuard")
+                .field("active", &false)
+                .finish()
+        }
+    }
+}
+
+impl GuestStaticTlsGuard {
+    /// Create an inert no-op guard.
+    #[must_use]
+    pub fn inert() -> Self {
+        Self {
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            active: false,
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            old_ptr: std::ptr::null_mut(),
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            prev_len: 0,
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            _table: None,
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            _blocks: Vec::new(),
+        }
+    }
+
+    /// Install per-thread guest static TLS blocks for `(static_tls_index, template)` pairs.
+    #[must_use]
+    pub fn enter(templates: &[(u32, StaticTlsTemplate)]) -> Self {
+        if templates.is_empty() {
+            return Self::inert();
+        }
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        {
+            win_tls::enter_guest_static_tls(templates)
+        }
+        #[cfg(not(all(windows, target_arch = "x86_64")))]
+        {
+            Self::inert()
+        }
+    }
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+impl Drop for GuestStaticTlsGuard {
+    fn drop(&mut self) {
+        if self.active {
+            // SAFETY: Restores the exact `gs:[0x58]` pointer saved on `enter` before
+            // `_table` and `_blocks` are dropped.
+            unsafe { win_tls::write_gs_tls_pointer(self.old_ptr) };
+            win_tls::set_active_guest_tls_len(self.prev_len);
+        }
+    }
+}
+
+/// Query the current host thread's readable `gs:[0x58]` TLS slot count.
+#[must_use]
+pub fn host_tls_slot_count() -> usize {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    {
+        // SAFETY: Reads `gs:[0x58]` on Windows x86_64 and bounds-checks via `HeapSize`/`VirtualQuery`.
+        let ptr = unsafe { win_tls::read_gs_tls_pointer() };
+        win_tls::probe_host_tls_slot_count(ptr)
+    }
+    #[cfg(not(all(windows, target_arch = "x86_64")))]
+    {
+        0
+    }
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod win_tls {
+    use core::ffi::c_void;
+    use std::alloc::{Layout, alloc_zeroed};
+    use std::cell::Cell;
+
+    use super::{AlignedTlsBlock, GuestStaticTlsGuard, StaticTlsTemplate};
+
+    thread_local! {
+        static ACTIVE_GUEST_TLS_LEN: Cell<usize> = const { Cell::new(0) };
+    }
+
+    #[repr(C)]
+    struct MemoryBasicInformation {
+        base_address: *mut c_void,
+        allocation_base: *mut c_void,
+        allocation_protect: u32,
+        partition_id: u16,
+        _pad: u16,
+        region_size: usize,
+        state: u32,
+        protect: u32,
+        type_: u32,
+    }
+
+    const MEM_COMMIT: u32 = 0x1000;
+    const PAGE_NOACCESS: u32 = 0x01;
+    const PAGE_GUARD: u32 = 0x100;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn VirtualQuery(
+            lp_address: *const c_void,
+            lp_buffer: *mut MemoryBasicInformation,
+            dw_length: usize,
+        ) -> usize;
+    }
+
+    #[inline]
+    pub unsafe fn read_gs_tls_pointer() -> *mut *mut u8 {
+        let ptr: *mut *mut u8;
+        // SAFETY: `gs:[0x58]` is the Win64 TEB `ThreadLocalStoragePointer` field.
+        unsafe {
+            core::arch::asm!(
+                "mov {}, gs:[0x58]",
+                out(reg) ptr,
+                options(nostack, readonly, preserves_flags)
+            );
+        }
+        ptr
+    }
+
+    #[inline]
+    pub unsafe fn write_gs_tls_pointer(ptr: *mut *mut u8) {
+        // SAFETY: Restores or installs `gs:[0x58]` `ThreadLocalStoragePointer` on Win64.
+        unsafe {
+            core::arch::asm!(
+                "mov gs:[0x58], {}",
+                in(reg) ptr,
+                options(nostack, preserves_flags)
+            );
+        }
+    }
+
+    pub fn set_active_guest_tls_len(len: usize) {
+        ACTIVE_GUEST_TLS_LEN.with(|c| c.set(len));
+    }
+
+    pub fn probe_host_tls_slot_count(old_ptr: *mut *mut u8) -> usize {
+        if old_ptr.is_null() {
+            return 0;
+        }
+
+        let mut mbi = MemoryBasicInformation {
+            base_address: std::ptr::null_mut(),
+            allocation_base: std::ptr::null_mut(),
+            allocation_protect: 0,
+            partition_id: 0,
+            _pad: 0,
+            region_size: 0,
+            state: 0,
+            protect: 0,
+            type_: 0,
+        };
+        // SAFETY: `mbi` is valid writable stack storage of `size_of::<MemoryBasicInformation>()`.
+        let queried = unsafe {
+            VirtualQuery(
+                old_ptr as *const c_void,
+                &mut mbi,
+                std::mem::size_of::<MemoryBasicInformation>(),
+            )
+        };
+        if queried != 0
+            && mbi.state == MEM_COMMIT
+            && (mbi.protect & (PAGE_NOACCESS | PAGE_GUARD)) == 0
+        {
+            let region_end = (mbi.base_address as usize).saturating_add(mbi.region_size);
+            let avail_bytes = region_end.saturating_sub(old_ptr as usize);
+            return (avail_bytes / 8).min(16);
+        }
+        0
+    }
+
+    pub fn enter_guest_static_tls(templates: &[(u32, StaticTlsTemplate)]) -> GuestStaticTlsGuard {
+        let Some(max_guest_index) = templates.iter().map(|(idx, _)| *idx as usize).max() else {
+            return GuestStaticTlsGuard::inert();
+        };
+
+        // SAFETY: Reads current thread's `gs:[0x58]` on Windows x86_64.
+        let old_ptr = unsafe { read_gs_tls_pointer() };
+        let prev_len = ACTIVE_GUEST_TLS_LEN.with(Cell::get);
+        let copy_slots = if prev_len > 0 && !old_ptr.is_null() {
+            prev_len
+        } else {
+            probe_host_tls_slot_count(old_ptr)
+        };
+
+        let table_len = (max_guest_index + 1).max(copy_slots);
+        let mut new_table = vec![std::ptr::null_mut::<u8>(); table_len].into_boxed_slice();
+        if copy_slots > 0 && !old_ptr.is_null() {
+            // SAFETY: `copy_slots` was bounds-checked against `ACTIVE_GUEST_TLS_LEN` or
+            // `HeapSize`/`VirtualQuery`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(old_ptr, new_table.as_mut_ptr(), copy_slots);
+            }
+        }
+
+        let mut blocks = Vec::with_capacity(templates.len());
+        for (idx, tpl) in templates {
+            let slot = *idx as usize;
+            // Preserve an already-populated guest TLS block when nesting guards.
+            if !new_table[slot].is_null() {
+                continue;
+            }
+            let total_size = tpl
+                .raw_data
+                .len()
+                .saturating_add(tpl.size_of_zero_fill)
+                .max(16);
+            let align = tpl.alignment.max(16).next_power_of_two();
+            let layout =
+                Layout::from_size_align(total_size, align).expect("valid static TLS block layout");
+            // SAFETY: `layout.size() >= 16` and `layout.align()` is a power of two.
+            let block_ptr = unsafe { alloc_zeroed(layout) };
+            if block_ptr.is_null() {
+                std::alloc::handle_alloc_error(layout);
+            }
+            if !tpl.raw_data.is_empty() {
+                // SAFETY: `block_ptr` has `total_size >= tpl.raw_data.len()` writable bytes.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        tpl.raw_data.as_ptr(),
+                        block_ptr,
+                        tpl.raw_data.len(),
+                    );
+                }
+            }
+            new_table[slot] = block_ptr;
+            blocks.push(AlignedTlsBlock {
+                ptr: block_ptr,
+                layout,
+            });
+        }
+
+        let new_ptr = new_table.as_mut_ptr();
+        // SAFETY: `new_ptr` points to `new_table` which remains pinned on heap until `Drop`.
+        unsafe { write_gs_tls_pointer(new_ptr) };
+        set_active_guest_tls_len(table_len);
+
+        GuestStaticTlsGuard {
+            active: true,
+            old_ptr,
+            prev_len,
+            _table: Some(new_table),
+            _blocks: blocks,
+        }
+    }
 }

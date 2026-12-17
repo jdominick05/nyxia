@@ -1050,9 +1050,14 @@ pub unsafe extern "win64" fn win64_dstorage_get_factory(
     ppv: *mut *mut c_void,
 ) -> i32 {
     if ppv.is_null() {
+        crate::trace::record_hle_call(format!("DStorageGetFactory(ppv=0x0) -> {E_POINTER:#x}"));
         return E_POINTER;
     }
     let Some(ctx) = KernelContext::current() else {
+        crate::trace::record_hle_call(format!(
+            "DStorageGetFactory(ppv={:#x}) -> {E_FAIL:#x}",
+            ppv as usize
+        ));
         return E_FAIL;
     };
     let factory = Box::new(DStorageFactoryObject {
@@ -1061,9 +1066,14 @@ pub unsafe extern "win64" fn win64_dstorage_get_factory(
         vfs: Arc::clone(ctx.vfs()),
     });
     // SAFETY: `ppv` is non-null and writable.
+    let ptr = Box::into_raw(factory) as *mut c_void;
     unsafe {
-        *ppv = Box::into_raw(factory) as *mut c_void;
+        *ppv = ptr;
     }
+    crate::trace::record_hle_call(format!(
+        "DStorageGetFactory(ppv={:#x}) -> S_OK ({:#x})",
+        ppv as usize, ptr as usize
+    ));
     S_OK
 }
 

@@ -60,7 +60,13 @@ pub use seh::{RegisteredModuleSpan, SehRegistrationGuard, lookup_module_base_for
 pub use threadpool::register_threadpool_exports;
 pub use tls::{
     DEFAULT_TLS_CAPACITY, DLL_PROCESS_ATTACH, DLL_PROCESS_DETACH, DLL_THREAD_ATTACH,
-    DLL_THREAD_DETACH, TLS_OUT_OF_INDEXES, TlsManager,
+    DLL_THREAD_DETACH, GUEST_STATIC_TLS_BASE_INDEX, GuestStaticTlsGuard, StaticTlsTemplate,
+    TLS_OUT_OF_INDEXES, TlsManager,
+};
+pub mod trace;
+pub use trace::{
+    clear_hle_trace, hle_trace_stderr_enabled, recent_hle_calls, record_hle_call,
+    set_hle_trace_stderr,
 };
 pub use ucrt::register_ucrt_exports;
 pub use user32::{MSG, POINT, RECT, VirtualWindowManager, WNDCLASSEXW, register_user32_exports};
