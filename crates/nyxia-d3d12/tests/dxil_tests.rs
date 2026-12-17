@@ -852,3 +852,50 @@ fn dxil_blockinfo_define_abbrev_distinct_md_and_branch_rejection() {
     let err = compile_dxil_to_spirv(&dxbc, ShaderStage::Vertex, None).unwrap_err();
     assert!(matches!(err, ShaderBridgeError::UnsupportedDxil(_)));
 }
+
+#[test]
+fn real_dxc_sm6_fixtures_parse_and_compile_to_spirv() {
+    use nyxia_d3d12::dxbc::parse_dxbc_container;
+
+    let vs_bytes = include_bytes!("fixtures/tri_vs_6_0.dxil");
+    let ps_bytes = include_bytes!("fixtures/tri_ps_6_0.dxil");
+    let cs_bytes = include_bytes!("fixtures/fill_cs_6_0.dxil");
+
+    let vs_root = NyrsRootSignature {
+        parameters: vec![RootParamMeta::Cbv {
+            shader_register: 0,
+            register_space: 0,
+        }],
+        static_samplers: vec![],
+    };
+    let vs_c = parse_dxbc_container(vs_bytes).expect("parse vs dxbc");
+    let vs_dxil = vs_c.dxil_bytes.expect("vs DXIL chunk");
+    let (vs_hdr, vs_bc) = parse_dxil_program_header(vs_dxil).expect("vs hdr");
+    let _vs_mod = parse_dxil_bitcode(vs_hdr, vs_bc).expect("vs bitcode");
+    let vs_spv =
+        compile_dxil_to_spirv(vs_bytes, ShaderStage::Vertex, Some(&vs_root)).expect("vs spirv");
+    assert_eq!(vs_spv[0], SPIRV_MAGIC);
+
+    let ps_c = parse_dxbc_container(ps_bytes).expect("parse ps dxbc");
+    let ps_dxil = ps_c.dxil_bytes.expect("ps DXIL chunk");
+    let (ps_hdr, ps_bc) = parse_dxil_program_header(ps_dxil).expect("ps hdr");
+    let _ps_mod = parse_dxil_bitcode(ps_hdr, ps_bc).expect("ps bitcode");
+    let ps_spv = compile_dxil_to_spirv(ps_bytes, ShaderStage::Fragment, None).expect("ps spirv");
+    assert_eq!(ps_spv[0], SPIRV_MAGIC);
+
+    let cs_root = NyrsRootSignature {
+        parameters: vec![RootParamMeta::Uav {
+            shader_register: 0,
+            register_space: 0,
+        }],
+        static_samplers: vec![],
+    };
+    let cs_c = parse_dxbc_container(cs_bytes).expect("parse cs dxbc");
+    let cs_dxil = cs_c.dxil_bytes.expect("cs DXIL chunk");
+    let (cs_hdr, cs_bc) = parse_dxil_program_header(cs_dxil).expect("cs hdr");
+    let cs_mod = parse_dxil_bitcode(cs_hdr, cs_bc).expect("cs bitcode");
+    assert_eq!(cs_mod.thread_group, [8, 8, 1]);
+    let cs_spv =
+        compile_dxil_to_spirv(cs_bytes, ShaderStage::Compute, Some(&cs_root)).expect("cs spirv");
+    assert_eq!(cs_spv[0], SPIRV_MAGIC);
+}

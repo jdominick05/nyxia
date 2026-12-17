@@ -25,6 +25,7 @@ const METADATA_BLOCK_ID: u32 = 15;
 const TYPE_BLOCK_ID_NEW: u32 = 17;
 
 // Module records
+const MODULE_CODE_GLOBALVAR: u64 = 7;
 const MODULE_CODE_FUNCTION: u64 = 8;
 
 // Type records
@@ -52,6 +53,7 @@ const CST_CODE_UNDEF: u64 = 3;
 const CST_CODE_INTEGER: u64 = 4;
 const CST_CODE_FLOAT: u64 = 6;
 const CST_CODE_AGGREGATE: u64 = 7;
+const CST_CODE_DATA: u64 = 22;
 
 // Value symtab records
 const VST_CODE_ENTRY: u64 = 1;
@@ -72,10 +74,12 @@ const FUNC_CODE_INST_RET: u64 = 10;
 const FUNC_CODE_INST_BR: u64 = 11;
 const FUNC_CODE_INST_SWITCH: u64 = 12;
 const FUNC_CODE_INST_PHI: u64 = 16;
+const FUNC_CODE_INST_LOAD: u64 = 20;
 const FUNC_CODE_INST_EXTRACTVAL: u64 = 26;
 const FUNC_CODE_INST_CMP2: u64 = 28;
 const FUNC_CODE_INST_VSELECT: u64 = 29;
 const FUNC_CODE_INST_CALL: u64 = 34;
+const FUNC_CODE_INST_GEP: u64 = 43;
 
 // DXIL opcodes
 const DXOP_LOAD_INPUT: u32 = 4;
@@ -116,11 +120,13 @@ const OP_TYPE_VECTOR: u16 = 23;
 const OP_TYPE_IMAGE: u16 = 25;
 const OP_TYPE_SAMPLER: u16 = 26;
 const OP_TYPE_SAMPLED_IMAGE: u16 = 27;
+const OP_TYPE_ARRAY: u16 = 28;
 const OP_TYPE_RUNTIME_ARRAY: u16 = 29;
 const OP_TYPE_STRUCT: u16 = 30;
 const OP_TYPE_POINTER: u16 = 32;
 const OP_TYPE_FUNCTION: u16 = 33;
 const OP_CONSTANT: u16 = 43;
+const OP_CONSTANT_COMPOSITE: u16 = 44;
 const OP_FUNCTION: u16 = 54;
 const OP_FUNCTION_END: u16 = 56;
 const OP_VARIABLE: u16 = 59;
@@ -202,6 +208,7 @@ const EXEC_MODE_LOCAL_SIZE: u32 = 17;
 
 const SC_UNIFORM_CONSTANT: u32 = 0;
 const SC_INPUT: u32 = 1;
+const SC_PRIVATE: u32 = 6;
 const SC_OUTPUT: u32 = 3;
 const SC_PUSH_CONSTANT: u32 = 9;
 const SC_PHYSICAL_STORAGE_BUFFER: u32 = 5349;
@@ -218,6 +225,8 @@ const BUILTIN_POSITION: u32 = 0;
 const BUILTIN_WORKGROUP_ID: u32 = 26;
 const BUILTIN_LOCAL_INVOCATION_ID: u32 = 27;
 const BUILTIN_GLOBAL_INVOCATION_ID: u32 = 28;
+const BUILTIN_VERTEX_INDEX: u32 = 42;
+const BUILTIN_INSTANCE_INDEX: u32 = 43;
 
 /// Parsed DXIL program header (`DxilProgramHeader`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -546,7 +555,8 @@ enum LlvmConst {
     Undef(usize),
     Int(usize, i64),
     Float(u32),
-    Aggregate,
+    Aggregate(Vec<usize>),
+    Data(Vec<u64>),
 }
 
 #[derive(Clone, Debug)]
@@ -588,6 +598,16 @@ enum LlvmInst {
         res_id: usize,
         agg: usize,
         idx: usize,
+    },
+    Gep {
+        res_id: usize,
+        ptr: usize,
+        indices: Vec<usize>,
+    },
+    Load {
+        res_id: usize,
+        ty: usize,
+        ptr: usize,
     },
     Call {
         res_id: usize,
@@ -636,6 +656,7 @@ pub struct DxilModule {
     pub resources: Vec<DxilResourceBinding>,
     types: Vec<LlvmType>,
     global_consts: HashMap<usize, LlvmConst>,
+    global_vars: HashMap<usize, usize>,
     func_names: HashMap<usize, String>,
     entry_func: Option<LlvmFunction>,
 }
@@ -666,6 +687,7 @@ pub fn parse_dxil_bitcode(
     let mut types: Vec<LlvmType> = Vec::new();
     let mut struct_name_pending = false;
     let mut global_consts: HashMap<usize, LlvmConst> = HashMap::new();
+    let mut global_vars: HashMap<usize, usize> = HashMap::new();
     let mut global_val_types: Vec<usize> = Vec::new();
     let mut global_funcs: Vec<LlvmFunction> = Vec::new();
     let mut func_names: HashMap<usize, String> = HashMap::new();
@@ -825,7 +847,25 @@ pub fn parse_dxil_bitcode(
                         }
                     }
                     MODULE_BLOCK_ID => {
-                        if code == MODULE_CODE_FUNCTION && !ops.is_empty() {
+                        if code == MODULE_CODE_GLOBALVAR && !ops.is_empty() {
+                            let raw_ty = ops[0] as usize;
+                            let is_explicit_ty = (ops.get(1).copied().unwrap_or(0) & 2) != 0;
+                            let ptr_ty = if is_explicit_ty {
+                                types
+                                    .iter()
+                                    .position(|t| matches!(t, LlvmType::Pointer(inner) if *inner == raw_ty))
+                                    .unwrap_or(raw_ty)
+                            } else {
+                                raw_ty
+                            };
+                            let val_id = global_val_types.len();
+                            global_val_types.push(ptr_ty);
+                            if let Some(&init_enc) = ops.get(2)
+                                && init_enc > 0
+                            {
+                                global_vars.insert(val_id, (init_enc - 1) as usize);
+                            }
+                        } else if code == MODULE_CODE_FUNCTION && !ops.is_empty() {
                             let raw_ty = ops[0] as usize;
                             let fn_ty = match types.get(raw_ty) {
                                 Some(LlvmType::Pointer(inner)) => *inner,
@@ -904,7 +944,10 @@ pub fn parse_dxil_bitcode(
                                     let bits = ops.first().copied().unwrap_or(0) as u32;
                                     LlvmConst::Float(bits)
                                 }
-                                CST_CODE_AGGREGATE => LlvmConst::Aggregate,
+                                CST_CODE_AGGREGATE => {
+                                    LlvmConst::Aggregate(ops.iter().map(|&v| v as usize).collect())
+                                }
+                                CST_CODE_DATA => LlvmConst::Data(ops.clone()),
                                 _ => LlvmConst::Undef(cur_const_ty),
                             };
                             if active_func.is_some() {
@@ -1054,6 +1097,50 @@ pub fn parse_dxil_bitcode(
                                 func_val_types.push(elem_ty);
                                 if let Some(f) = active_func.as_mut() {
                                     f.insts.push(LlvmInst::ExtractVal { res_id, agg, idx });
+                                }
+                            }
+                            FUNC_CODE_INST_GEP if ops.len() >= 4 => {
+                                let pointee_ty = ops[1] as usize;
+                                let ptr = decode_rel(ops[2], func_next_val);
+                                let indices: Vec<usize> = ops[3..]
+                                    .iter()
+                                    .map(|&a| decode_rel(a, func_next_val))
+                                    .collect();
+                                let elem_ty = match types.get(pointee_ty) {
+                                    Some(LlvmType::Array(et)) | Some(LlvmType::Vector(et)) => *et,
+                                    _ => pointee_ty,
+                                };
+                                let ptr_ty = types
+                                    .iter()
+                                    .position(|t| matches!(t, LlvmType::Pointer(inner) if *inner == elem_ty))
+                                    .unwrap_or(0);
+                                let res_id = func_next_val;
+                                func_next_val += 1;
+                                func_val_types.push(ptr_ty);
+                                if let Some(f) = active_func.as_mut() {
+                                    f.insts.push(LlvmInst::Gep {
+                                        res_id,
+                                        ptr,
+                                        indices,
+                                    });
+                                }
+                            }
+                            FUNC_CODE_INST_LOAD if ops.len() >= 3 => {
+                                let ptr = decode_rel(ops[0], func_next_val);
+                                let ty = if ops.len() >= 4 {
+                                    ops[1] as usize
+                                } else {
+                                    let ptr_ty = func_val_types.get(ptr).copied().unwrap_or(0);
+                                    match types.get(ptr_ty) {
+                                        Some(LlvmType::Pointer(inner)) => *inner,
+                                        _ => 0,
+                                    }
+                                };
+                                let res_id = func_next_val;
+                                func_next_val += 1;
+                                func_val_types.push(ty);
+                                if let Some(f) = active_func.as_mut() {
+                                    f.insts.push(LlvmInst::Load { res_id, ty, ptr });
                                 }
                             }
                             FUNC_CODE_INST_CALL if ops.len() >= 3 => {
@@ -1226,6 +1313,7 @@ pub fn parse_dxil_bitcode(
         resources,
         types,
         global_consts,
+        global_vars,
         func_names,
         entry_func,
     })
@@ -1366,6 +1454,12 @@ fn emit_dxil_spirv(
         OP_TYPE_POINTER,
         &[ptr_in_f32, SC_INPUT, ty_f32],
     );
+    let ptr_in_u32 = b.alloc();
+    SpvBuilder::emit(
+        &mut b.types_consts,
+        OP_TYPE_POINTER,
+        &[ptr_in_u32, SC_INPUT, ty_u32],
+    );
 
     let ty_fn_void = b.alloc();
     SpvBuilder::emit(
@@ -1439,25 +1533,51 @@ fn emit_dxil_spirv(
 
     let mut iface_vars = Vec::new();
     let mut input_vars: HashMap<u32, u32> = HashMap::new();
+    let mut scalar_input_regs: std::collections::HashSet<u32> = std::collections::HashSet::new();
     for elem in &container.inputs {
+        let is_vertex_id = module.header.stage == ShaderStage::Vertex
+            && (elem.system_value_type == 7
+                || elem.semantic_name.eq_ignore_ascii_case("SV_VertexID"));
+        let is_instance_id = module.header.stage == ShaderStage::Vertex
+            && (elem.system_value_type == 8
+                || elem.semantic_name.eq_ignore_ascii_case("SV_InstanceID"));
         let var_id = b.alloc();
-        SpvBuilder::emit(
-            &mut b.types_consts,
-            OP_VARIABLE,
-            &[ptr_in_v4f32, var_id, SC_INPUT],
-        );
-        if elem.system_value_type == 1 && module.header.stage == ShaderStage::Fragment {
+        if is_vertex_id || is_instance_id {
+            SpvBuilder::emit(
+                &mut b.types_consts,
+                OP_VARIABLE,
+                &[ptr_in_u32, var_id, SC_INPUT],
+            );
+            let builtin = if is_vertex_id {
+                BUILTIN_VERTEX_INDEX
+            } else {
+                BUILTIN_INSTANCE_INDEX
+            };
             SpvBuilder::emit(
                 &mut b.decorations,
                 OP_DECORATE,
-                &[var_id, DEC_BUILTIN, BUILTIN_POSITION],
+                &[var_id, DEC_BUILTIN, builtin],
             );
+            scalar_input_regs.insert(elem.register);
         } else {
             SpvBuilder::emit(
-                &mut b.decorations,
-                OP_DECORATE,
-                &[var_id, DEC_LOCATION, elem.register],
+                &mut b.types_consts,
+                OP_VARIABLE,
+                &[ptr_in_v4f32, var_id, SC_INPUT],
             );
+            if elem.system_value_type == 1 && module.header.stage == ShaderStage::Fragment {
+                SpvBuilder::emit(
+                    &mut b.decorations,
+                    OP_DECORATE,
+                    &[var_id, DEC_BUILTIN, BUILTIN_POSITION],
+                );
+            } else {
+                SpvBuilder::emit(
+                    &mut b.decorations,
+                    OP_DECORATE,
+                    &[var_id, DEC_LOCATION, elem.register],
+                );
+            }
         }
         iface_vars.push(var_id);
         input_vars.insert(elem.register, var_id);
@@ -1845,13 +1965,6 @@ fn emit_dxil_spirv(
         ShaderStage::Compute => EXEC_MODEL_GLCOMPUTE,
         _ => EXEC_MODEL_VERTEX,
     };
-    SpvBuilder::emit_str(
-        &mut b.entry_points,
-        OP_ENTRY_POINT,
-        &[exec_model, main_fn],
-        "main",
-        &iface_vars,
-    );
 
     match module.header.stage {
         ShaderStage::Fragment => {
@@ -1986,7 +2099,7 @@ fn emit_dxil_spirv(
                     SpirvScalarTy::Bool => DxilVal::Scalar(c_bool_false, SpirvScalarTy::Bool),
                     _ => DxilVal::Scalar(get_u32_const(b, u32_consts, 0), SpirvScalarTy::U32),
                 },
-                LlvmConst::Aggregate => {
+                LlvmConst::Aggregate(_) | LlvmConst::Data(_) => {
                     return Err(ShaderBridgeError::UnsupportedDxil(
                         "aggregate constant in DXIL",
                     ));
@@ -1998,6 +2111,8 @@ fn emit_dxil_spirv(
         Err(ShaderBridgeError::Malformed("unresolved DXIL SSA value"))
     };
 
+    let mut gep_targets: HashMap<usize, (usize, usize)> = HashMap::new();
+    let mut global_spv_arrays: HashMap<usize, (u32, u32)> = HashMap::new();
     let add_u64_offset = |b: &mut SpvBuilder, base_uvec2: u32, offset_id: u32| -> u32 {
         let lo = b.alloc();
         SpvBuilder::emit(
@@ -2378,6 +2493,112 @@ fn emit_dxil_spirv(
                 ))?;
                 vals.insert(*res_id, DxilVal::Scalar(fid, fs));
             }
+            LlvmInst::Gep {
+                res_id,
+                ptr,
+                indices,
+            } => {
+                if let Some(&idx_vid) = indices.last() {
+                    gep_targets.insert(*res_id, (*ptr, idx_vid));
+                }
+            }
+            LlvmInst::Load { res_id, ty, ptr } => {
+                let (gv_id, idx_vid) =
+                    gep_targets
+                        .get(ptr)
+                        .copied()
+                        .ok_or(ShaderBridgeError::UnsupportedDxil(
+                            "unsupported load pointer in DXIL",
+                        ))?;
+                let (spv_var_id, ptr_priv_elem) = if let Some(&cached) =
+                    global_spv_arrays.get(&gv_id)
+                {
+                    cached
+                } else {
+                    let init_id = *module.global_vars.get(&gv_id).ok_or(
+                        ShaderBridgeError::UnsupportedDxil(
+                            "load from uninitialized global in DXIL",
+                        ),
+                    )?;
+                    let init_c = module.global_consts.get(&init_id).ok_or(
+                        ShaderBridgeError::UnsupportedDxil("missing global initializer constant"),
+                    )?;
+                    let f32_bits: Vec<u32> = match init_c {
+                        LlvmConst::Data(raw) => raw.iter().map(|&v| v as u32).collect(),
+                        LlvmConst::Aggregate(elem_ids) => elem_ids
+                            .iter()
+                            .map(|eid| match module.global_consts.get(eid) {
+                                Some(LlvmConst::Float(bits)) => *bits,
+                                Some(LlvmConst::Null(_)) => 0,
+                                _ => 0,
+                            })
+                            .collect(),
+                        _ => {
+                            return Err(ShaderBridgeError::UnsupportedDxil(
+                                "unsupported global array initializer",
+                            ));
+                        }
+                    };
+                    if f32_bits.is_empty() {
+                        return Err(ShaderBridgeError::Malformed("empty global array"));
+                    }
+                    let len_c = get_u32_const(&mut b, &mut u32_consts, f32_bits.len() as u32);
+                    let arr_ty = b.alloc();
+                    SpvBuilder::emit(&mut b.types_consts, OP_TYPE_ARRAY, &[arr_ty, ty_f32, len_c]);
+                    let mut elem_consts = Vec::with_capacity(f32_bits.len() + 2);
+                    let comp_id = b.alloc();
+                    elem_consts.push(arr_ty);
+                    elem_consts.push(comp_id);
+                    for bits in f32_bits {
+                        elem_consts.push(get_f32_const(&mut b, &mut f32_consts, bits));
+                    }
+                    SpvBuilder::emit(&mut b.types_consts, OP_CONSTANT_COMPOSITE, &elem_consts);
+                    let ptr_priv_arr = b.alloc();
+                    SpvBuilder::emit(
+                        &mut b.types_consts,
+                        OP_TYPE_POINTER,
+                        &[ptr_priv_arr, SC_PRIVATE, arr_ty],
+                    );
+                    let ptr_priv_f32 = b.alloc();
+                    SpvBuilder::emit(
+                        &mut b.types_consts,
+                        OP_TYPE_POINTER,
+                        &[ptr_priv_f32, SC_PRIVATE, ty_f32],
+                    );
+                    let var_id = b.alloc();
+                    SpvBuilder::emit(
+                        &mut b.types_consts,
+                        OP_VARIABLE,
+                        &[ptr_priv_arr, var_id, SC_PRIVATE, comp_id],
+                    );
+                    iface_vars.push(var_id);
+                    global_spv_arrays.insert(gv_id, (var_id, ptr_priv_f32));
+                    (var_id, ptr_priv_f32)
+                };
+                let idx_v = resolve_val(
+                    idx_vid,
+                    &mut vals,
+                    &mut b,
+                    &mut u32_consts,
+                    &mut i32_consts,
+                    &mut f32_consts,
+                )?;
+                let DxilVal::Scalar(idx_id, idx_s) = idx_v else {
+                    return Err(ShaderBridgeError::Malformed("non-scalar GEP index"));
+                };
+                let idx_u32 = coerce_scalar(&mut b, idx_id, idx_s, SpirvScalarTy::U32)?;
+                let elem_ptr = b.alloc();
+                SpvBuilder::emit(
+                    &mut b.body,
+                    OP_ACCESS_CHAIN,
+                    &[ptr_priv_elem, elem_ptr, spv_var_id, idx_u32],
+                );
+                let loaded = b.alloc();
+                SpvBuilder::emit(&mut b.body, OP_LOAD, &[ty_f32, loaded, elem_ptr]);
+                let dst_s = llvm_ty_to_scalar(*ty);
+                let final_id = coerce_scalar(&mut b, loaded, SpirvScalarTy::F32, dst_s)?;
+                vals.insert(*res_id, DxilVal::Scalar(final_id, dst_s));
+            }
             LlvmInst::Call {
                 res_id,
                 ty,
@@ -2409,17 +2630,25 @@ fn emit_dxil_spirv(
                         let iv = *input_vars
                             .get(&reg)
                             .ok_or(ShaderBridgeError::Malformed("undeclared DXIL input"))?;
-                        let vec = b.alloc();
-                        SpvBuilder::emit(&mut b.body, OP_LOAD, &[ty_v4f32, vec, iv]);
-                        let comp = b.alloc();
-                        SpvBuilder::emit(
-                            &mut b.body,
-                            OP_COMPOSITE_EXTRACT,
-                            &[ty_f32, comp, vec, col],
-                        );
                         let dst_s = llvm_ty_to_scalar(*ty);
-                        let final_id = coerce_scalar(&mut b, comp, SpirvScalarTy::F32, dst_s)?;
-                        vals.insert(*res_id, DxilVal::Scalar(final_id, dst_s));
+                        if scalar_input_regs.contains(&reg) {
+                            let raw_u32 = b.alloc();
+                            SpvBuilder::emit(&mut b.body, OP_LOAD, &[ty_u32, raw_u32, iv]);
+                            let final_id =
+                                coerce_scalar(&mut b, raw_u32, SpirvScalarTy::U32, dst_s)?;
+                            vals.insert(*res_id, DxilVal::Scalar(final_id, dst_s));
+                        } else {
+                            let vec = b.alloc();
+                            SpvBuilder::emit(&mut b.body, OP_LOAD, &[ty_v4f32, vec, iv]);
+                            let comp = b.alloc();
+                            SpvBuilder::emit(
+                                &mut b.body,
+                                OP_COMPOSITE_EXTRACT,
+                                &[ty_f32, comp, vec, col],
+                            );
+                            let final_id = coerce_scalar(&mut b, comp, SpirvScalarTy::F32, dst_s)?;
+                            vals.insert(*res_id, DxilVal::Scalar(final_id, dst_s));
+                        }
                     }
                     DXOP_STORE_OUTPUT => {
                         let sig_id = args.get(1).and_then(|&a| get_const_u32(a)).unwrap_or(0);
@@ -3085,6 +3314,13 @@ fn emit_dxil_spirv(
         SpvBuilder::emit(&mut b.body, OP_RETURN, &[]);
     }
     SpvBuilder::emit(&mut b.body, OP_FUNCTION_END, &[]);
+    SpvBuilder::emit_str(
+        &mut b.entry_points,
+        OP_ENTRY_POINT,
+        &[exec_model, main_fn],
+        "main",
+        &iface_vars,
+    );
 
     let _ = (OP_F_NEGATE, ptr_in_f32);
     Ok(b.finish(use_psb64))

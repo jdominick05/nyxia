@@ -192,7 +192,7 @@ impl ImportSymbol {
     pub fn display_name(&self) -> String {
         match self {
             Self::Name { name, .. } => name.clone(),
-            Self::Ordinal(ord) => format!("#{ord}"),
+            Self::Ordinal(ord) => format!("Ordinal(#{ord})"),
         }
     }
 }

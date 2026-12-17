@@ -87,6 +87,10 @@ struct Cli {
     /// Render deterministic showcase UI PNGs (Library, Packer, Settings) into DIR.
     #[arg(long = "dump-ui-png", value_name = "DIR")]
     dump_ui_png: Option<PathBuf>,
+
+    /// Audit PE32+ imports for a raw .exe/.dll file or a .szvd virtual disk and exit.
+    #[arg(long = "audit-imports", value_name = "PATH")]
+    audit_imports: Option<PathBuf>,
 }
 
 fn main() -> Result<()> {
@@ -134,7 +138,54 @@ fn main() -> Result<()> {
         return headless_png::dump_showcase_pngs(&dir);
     }
 
+    if let Some(path) = cli.audit_imports {
+        let report = run_audit_imports(&path)?;
+        print!("{report}");
+        return Ok(());
+    }
+
     run_gui()
+}
+
+fn build_full_hle_registry() -> nyxia_hle::ExportRegistry {
+    let mut registry = nyxia_hle::ExportRegistry::new();
+    nyxia_hle::register_kernel_exports(&mut registry);
+    for &(module, symbol, addr) in nyxia_d3d12::d3d12_export_table() {
+        registry.register_fn(module, symbol, addr);
+    }
+    registry
+}
+
+fn run_audit_imports(path: &std::path::Path) -> Result<String> {
+    let registry = build_full_hle_registry();
+    let is_szvd = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("szvd"));
+    if is_szvd {
+        let vfs = nyxia_vfs::SzvdReader::open(path)
+            .map_err(|e| anyhow::anyhow!("open .szvd '{}': {e}", path.display()))?;
+        let audit = nyxia_hle::audit_vfs_imports(&vfs, &registry)
+            .map_err(|e| anyhow::anyhow!("audit .szvd '{}': {e}", path.display()))?;
+        let mut out = String::new();
+        out.push_str(&format!(
+            "SZVD Import Audit: {} ({} executable(s), {} bundled sibling DLL(s))\n",
+            path.display(),
+            audit.executables.len(),
+            audit.sibling_dlls.len()
+        ));
+        for exe in &audit.executables {
+            out.push_str(&exe.format_report());
+        }
+        Ok(out)
+    } else {
+        let bytes = std::fs::read(path)
+            .map_err(|e| anyhow::anyhow!("read PE '{}': {e}", path.display()))?;
+        let label = path.display().to_string();
+        let audit = nyxia_hle::audit_pe_imports_with_registry(&bytes, &registry, Some(&label))
+            .map_err(|e| anyhow::anyhow!("audit PE '{}': {e}", path.display()))?;
+        Ok(audit.format_report())
+    }
 }
 
 fn validate_cli(cli: &Cli) -> Result<()> {
@@ -143,10 +194,11 @@ fn validate_cli(cli: &Cli) -> Result<()> {
         + u8::from(cli.homebrew_3d_demo)
         + u8::from(cli.bench)
         + u8::from(cli.export_bench.is_some())
-        + u8::from(cli.dump_ui_png.is_some());
+        + u8::from(cli.dump_ui_png.is_some())
+        + u8::from(cli.audit_imports.is_some());
     if modes > 1 {
         bail!(
-            "--smoke, --homebrew-demo, --homebrew-3d-demo, --bench, --export-bench, and --dump-ui-png are mutually exclusive"
+            "--smoke, --homebrew-demo, --homebrew-3d-demo, --bench, --export-bench, --dump-ui-png, and --audit-imports are mutually exclusive"
         );
     }
 
@@ -199,6 +251,64 @@ mod tests {
         let text = err.to_string();
         assert!(text.contains(version::display_version()));
         assert!(text.contains(version::PKG_VERSION));
+    }
+
+    #[test]
+    fn cli_audit_imports_audits_raw_pe_and_szvd() {
+        use nyxia_hle::pe::{
+            IMAGE_FILE_MACHINE_AMD64, IMAGE_NT_OPTIONAL_HDR64_MAGIC, IMAGE_SCN_MEM_READ,
+            IMAGE_SCN_MEM_WRITE,
+        };
+        use nyxia_vfs::{SzvdOptions, SzvdWriter};
+
+        // Minimal valid PE32+ with no imports.
+        let mut pe = vec![0u8; 0x400];
+        pe[0..2].copy_from_slice(&0x5A4Du16.to_le_bytes());
+        pe[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+        let coff = 0x84;
+        pe[coff..coff + 2].copy_from_slice(&IMAGE_FILE_MACHINE_AMD64.to_le_bytes());
+        pe[coff + 2..coff + 4].copy_from_slice(&1u16.to_le_bytes());
+        pe[coff + 16..coff + 18].copy_from_slice(&240u16.to_le_bytes());
+        pe[coff + 18..coff + 20].copy_from_slice(&0x0022u16.to_le_bytes());
+        let opt = 0x98;
+        pe[opt..opt + 2].copy_from_slice(&IMAGE_NT_OPTIONAL_HDR64_MAGIC.to_le_bytes());
+        pe[opt + 16..opt + 20].copy_from_slice(&0x1000u32.to_le_bytes());
+        pe[opt + 24..opt + 32].copy_from_slice(&0x0000_0001_4000_0000u64.to_le_bytes());
+        pe[opt + 32..opt + 36].copy_from_slice(&0x1000u32.to_le_bytes());
+        pe[opt + 36..opt + 40].copy_from_slice(&0x0200u32.to_le_bytes());
+        pe[opt + 56..opt + 60].copy_from_slice(&0x2000u32.to_le_bytes());
+        pe[opt + 60..opt + 64].copy_from_slice(&0x0200u32.to_le_bytes());
+        pe[opt + 68..opt + 70].copy_from_slice(&3u16.to_le_bytes());
+        pe[opt + 108..opt + 112].copy_from_slice(&16u32.to_le_bytes());
+        let sec = opt + 240;
+        pe[sec..sec + 5].copy_from_slice(b".data");
+        pe[sec + 8..sec + 12].copy_from_slice(&0x200u32.to_le_bytes());
+        pe[sec + 12..sec + 16].copy_from_slice(&0x1000u32.to_le_bytes());
+        pe[sec + 16..sec + 20].copy_from_slice(&0x200u32.to_le_bytes());
+        pe[sec + 20..sec + 24].copy_from_slice(&0x200u32.to_le_bytes());
+        pe[sec + 36..sec + 40]
+            .copy_from_slice(&(IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE).to_le_bytes());
+
+        let tmp = std::env::temp_dir().join(format!("nyxia-app-audit-test-{}", std::process::id()));
+        let src_dir = tmp.join("src");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&src_dir).unwrap();
+
+        let raw_exe = src_dir.join("sample.exe");
+        std::fs::write(&raw_exe, &pe).unwrap();
+        let raw_report = run_audit_imports(&raw_exe).unwrap();
+        assert!(raw_report.contains("PE32+ Import Audit:"));
+        assert!(raw_report.contains("0 DLL(s), 0 total import(s)"));
+
+        let szvd_path = tmp.join("sample.szvd");
+        SzvdWriter::pack_dir(&src_dir, &szvd_path, SzvdOptions::default()).unwrap();
+
+        let szvd_report = run_audit_imports(&szvd_path).unwrap();
+        assert!(szvd_report.contains("SZVD Import Audit:"));
+        assert!(szvd_report.contains("1 executable(s), 0 bundled sibling DLL(s)"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
 

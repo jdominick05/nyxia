@@ -1,5 +1,6 @@
 //! Clean-room PE32+ (AMD64) loader and Win64/kernel HLE over `nyxia-os` and `nyxia-vfs`.
 
+pub mod audit;
 pub mod dstorage;
 pub mod error;
 pub mod exports;
@@ -14,6 +15,10 @@ pub mod tls;
 pub mod user32;
 pub mod xaudio2;
 
+pub use audit::{
+    DllImportAudit, ImportedSymbolAudit, PeImportAudit, SymbolAuditStatus, VfsImportAudit,
+    audit_pe_imports, audit_pe_imports_with_registry, audit_vfs_imports,
+};
 pub use error::{HleError, HleResult};
 pub use exports::{ExportKey, ExportRegistry, normalize_module_name};
 pub use gdk::register_gdk_exports;
