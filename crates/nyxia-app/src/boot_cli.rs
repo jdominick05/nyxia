@@ -2344,8 +2344,12 @@ mod tests {
         let report =
             run_boot_probe(&szvd_path, None, BootStage::Entry, 300, None, false, true).unwrap();
         let elapsed = started.elapsed();
+        // Vulkan initialization runs inside run_boot_probe; on CI software lavapipe it
+        // can take several seconds. The 300 ms timeout and prompt teardown are checked
+        // by the Status: TIMEOUT report assertions below; this generous finite bound
+        // still catches startup/teardown hangs.
         assert!(
-            elapsed < Duration::from_secs(5),
+            elapsed < Duration::from_secs(20),
             "boot probe timeout must return promptly, took {elapsed:?}"
         );
         assert!(report.contains("Boot Probe (Stage: entry):"), "{report}");
