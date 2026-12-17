@@ -434,6 +434,12 @@ impl ModuleManager {
                 })
             };
             if needs_load {
+                let nested_opts = LoadOptions {
+                    resolve_delay_imports: true,
+                    ..opts
+                };
+                let saved_newly_len = newly_loaded.len();
+                let saved_inc_len = incremented_existing.len();
                 // SAFETY: caller guarantees mapped guest init code is valid Win64 code when enabled.
                 match unsafe {
                     self.load_module_transactional(
@@ -441,7 +447,7 @@ impl ModuleManager {
                         memory,
                         &dimp.name,
                         vfs_dir.as_deref(),
-                        Some(opts),
+                        Some(nested_opts),
                         invoke_tls,
                         invoke_dll_main,
                         delay_visited,
@@ -450,7 +456,17 @@ impl ModuleManager {
                     )
                 } {
                     Ok(_) => {}
-                    Err(HleError::Vfs(VfsError::NotFound(_))) if opts.allow_stub_missing => {}
+                    Err(HleError::Vfs(VfsError::NotFound(_))) if opts.allow_stub_missing => {
+                        // SAFETY: caller guarantees mapped teardown callbacks are valid Win64 code.
+                        unsafe {
+                            self.rollback_batch(
+                                &newly_loaded[saved_newly_len..],
+                                &incremented_existing[saved_inc_len..],
+                            );
+                        }
+                        newly_loaded.truncate(saved_newly_len);
+                        incremented_existing.truncate(saved_inc_len);
+                    }
                     Err(err) => return Err(err),
                 }
             }
