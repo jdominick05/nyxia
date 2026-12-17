@@ -156,6 +156,68 @@ impl TlsManager {
     }
 }
 
+/// Count static TLS callbacks in a raw (unmapped) PE32+ image without executing them.
+pub fn count_tls_callbacks_in_pe(pe: &PeImage, bytes: &[u8]) -> HleResult<usize> {
+    let Some(tls_dir) = pe.data_directory(IMAGE_DIRECTORY_ENTRY_TLS) else {
+        return Ok(0);
+    };
+    if !tls_dir.is_present() {
+        return Ok(0);
+    }
+    let Some(tls) = &pe.tls else {
+        return Ok(0);
+    };
+    if tls.address_of_callbacks == 0 {
+        return Ok(0);
+    }
+
+    let rva_u64 = tls
+        .address_of_callbacks
+        .checked_sub(pe.optional.image_base)
+        .ok_or_else(|| {
+            HleError::BoundsViolation(format!(
+                "TLS AddressOfCallBacks ({:#x}) is below ImageBase ({:#x})",
+                tls.address_of_callbacks, pe.optional.image_base
+            ))
+        })?;
+    let base_rva = u32::try_from(rva_u64).map_err(|_| {
+        HleError::BoundsViolation(format!(
+            "TLS AddressOfCallBacks RVA ({rva_u64:#x}) overflows u32"
+        ))
+    })?;
+    let image_base = pe.optional.image_base;
+    let image_end = image_base.saturating_add(u64::from(pe.optional.size_of_image));
+
+    let mut count = 0usize;
+    for idx in 0..MAX_TLS_CALLBACKS {
+        let slot_rva = base_rva
+            .checked_add((idx * 8) as u32)
+            .ok_or_else(|| HleError::BoundsViolation("TLS callback RVA overflow".into()))?;
+        let off = pe.rva_to_file_offset(bytes, slot_rva, 8)?;
+        let cb_va = u64::from_le_bytes([
+            bytes[off],
+            bytes[off + 1],
+            bytes[off + 2],
+            bytes[off + 3],
+            bytes[off + 4],
+            bytes[off + 5],
+            bytes[off + 6],
+            bytes[off + 7],
+        ]);
+        if cb_va == 0 {
+            break;
+        }
+        if cb_va < image_base || cb_va >= image_end {
+            return Err(HleError::BoundsViolation(format!(
+                "TLS callback entry ({cb_va:#x}) outside image {image_base:#x}..{image_end:#x}"
+            )));
+        }
+        count += 1;
+    }
+
+    Ok(count)
+}
+
 /// Extract runtime static TLS callback addresses from a mapped PE32+ image.
 ///
 /// Validates that `AddressOfCallBacks` and every non-zero callback entry fall

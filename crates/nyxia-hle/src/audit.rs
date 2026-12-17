@@ -7,7 +7,7 @@ use nyxia_vfs::{TitleVfs, VfsNodeKind};
 use crate::error::HleResult;
 use crate::exports::{ExportKey, ExportRegistry, normalize_module_name};
 use crate::kernel::register_kernel_exports;
-use crate::pe::{ImportSymbol, PeImage};
+use crate::pe::{ImportModule, ImportSymbol, PeImage};
 
 /// Resolution status for one imported symbol.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,6 +50,8 @@ pub struct DllImportAudit {
     pub redirected_to: Option<String>,
     /// Whether a bundled sibling DLL matched this module.
     pub bundled_sibling: bool,
+    /// Whether this DLL was declared in `DataDirectory[13]` (delay-load imports).
+    pub is_delay_load: bool,
     /// Per-symbol audit entries.
     pub symbols: Vec<ImportedSymbolAudit>,
     /// Count of resolved symbols in this DLL.
@@ -74,6 +76,22 @@ pub struct PeImportAudit {
 }
 
 impl PeImportAudit {
+    /// Number of delay-load DLL descriptors included in [`Self::dlls`].
+    #[must_use]
+    pub fn delay_dll_count(&self) -> usize {
+        self.dlls.iter().filter(|d| d.is_delay_load).count()
+    }
+
+    /// Iterate over eager (IAT) DLL import groups.
+    pub fn eager_dlls(&self) -> impl Iterator<Item = &DllImportAudit> {
+        self.dlls.iter().filter(|d| !d.is_delay_load)
+    }
+
+    /// Iterate over delay-load (`DataDirectory[13]`) DLL import groups.
+    pub fn delay_dlls(&self) -> impl Iterator<Item = &DllImportAudit> {
+        self.dlls.iter().filter(|d| d.is_delay_load)
+    }
+
     /// Format a human-readable, grouped diagnostic summary.
     #[must_use]
     pub fn format_report(&self) -> String {
@@ -84,16 +102,31 @@ impl PeImportAudit {
         } else {
             let _ = writeln!(out, "PE32+ Import Audit:");
         }
-        let _ = writeln!(
-            out,
-            "Summary: {} DLL(s), {} total import(s), {} resolved, {} missing",
-            self.dlls.len(),
-            self.total_imports,
-            self.resolved_count,
-            self.missing_count
-        );
+        let delay_count = self.delay_dll_count();
+        if delay_count > 0 {
+            let _ = writeln!(
+                out,
+                "Summary: {} DLL(s) ({delay_count} delay-load), {} total import(s), {} resolved, {} missing",
+                self.dlls.len(),
+                self.total_imports,
+                self.resolved_count,
+                self.missing_count
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "Summary: {} DLL(s), {} total import(s), {} resolved, {} missing",
+                self.dlls.len(),
+                self.total_imports,
+                self.resolved_count,
+                self.missing_count
+            );
+        }
         for dll in &self.dlls {
             let mut label = dll.dll_name.clone();
+            if dll.is_delay_load {
+                label.push_str(" [delay-load]");
+            }
             if let Some(target) = &dll.redirected_to {
                 let _ = write!(label, " -> {target}");
             } else if dll.bundled_sibling {
@@ -108,11 +141,21 @@ impl PeImportAudit {
             );
             for sym in &dll.symbols {
                 if !sym.is_resolved() {
-                    let _ = writeln!(out, "    [MISSING] {}", sym.symbol);
+                    if dll.is_delay_load {
+                        let _ = writeln!(out, "    [MISSING] {} (delay-load)", sym.symbol);
+                    } else {
+                        let _ = writeln!(out, "    [MISSING] {}", sym.symbol);
+                    }
                 }
             }
         }
         out
+    }
+}
+
+impl std::fmt::Display for PeImportAudit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.format_report())
     }
 }
 
@@ -123,8 +166,86 @@ pub struct VfsImportAudit {
     pub sibling_dlls: BTreeMap<String, String>,
     /// Per-executable PE32+ import audit reports.
     pub executables: Vec<PeImportAudit>,
+    /// Per-bundled-sibling-DLL PE32+ import audit reports (eager + delay-load).
+    pub sibling_dll_audits: Vec<PeImportAudit>,
     /// Files (`.dll` or `.exe`) that could not be read or parsed (`(vfs_path, error)`).
     pub skipped_files: Vec<(String, String)>,
+}
+
+impl VfsImportAudit {
+    /// Total resolved imports across all executables and bundled sibling DLLs.
+    #[must_use]
+    pub fn total_resolved(&self) -> usize {
+        self.executables
+            .iter()
+            .chain(self.sibling_dll_audits.iter())
+            .map(|a| a.resolved_count)
+            .sum()
+    }
+
+    /// Total missing imports across all executables and bundled sibling DLLs.
+    #[must_use]
+    pub fn total_missing(&self) -> usize {
+        self.executables
+            .iter()
+            .chain(self.sibling_dll_audits.iter())
+            .map(|a| a.missing_count)
+            .sum()
+    }
+
+    /// Deduplicated map of `(normalized_dll, symbol_name) -> occurrence_count` for all
+    /// missing imports across executables and bundled sibling DLLs.
+    #[must_use]
+    pub fn deduplicated_missing_symbols(&self) -> BTreeMap<(String, String), usize> {
+        let mut counts = BTreeMap::new();
+        for audit in self
+            .executables
+            .iter()
+            .chain(self.sibling_dll_audits.iter())
+        {
+            for dll in &audit.dlls {
+                for sym in &dll.symbols {
+                    if !sym.is_resolved() {
+                        *counts
+                            .entry((dll.normalized_name.clone(), sym.symbol.clone()))
+                            .or_insert(0) += 1;
+                    }
+                }
+            }
+        }
+        counts
+    }
+
+    /// Format a combined human-readable report covering executables and bundled sibling DLLs.
+    #[must_use]
+    pub fn format_report(&self) -> String {
+        use std::fmt::Write;
+        let mut out = String::new();
+        let _ = writeln!(
+            out,
+            "VFS Import Audit: {} executable(s), {} bundled sibling DLL(s), {} total resolved, {} total missing",
+            self.executables.len(),
+            self.sibling_dlls.len(),
+            self.total_resolved(),
+            self.total_missing()
+        );
+        for exe in &self.executables {
+            out.push_str(&exe.format_report());
+        }
+        for dll in &self.sibling_dll_audits {
+            out.push_str(&dll.format_report());
+        }
+        for (path, err) in &self.skipped_files {
+            let _ = writeln!(out, "Skipped '{path}': {err}");
+        }
+        out
+    }
+}
+
+impl std::fmt::Display for VfsImportAudit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.format_report())
+    }
 }
 
 /// Audit a raw PE32+ image against the built-in clean-room kernel/CRT [`ExportRegistry`].
@@ -156,6 +277,7 @@ pub fn audit_vfs_imports(
 
     let mut sibling_dlls = BTreeMap::new();
     let mut sibling_exports: HashMap<String, HashSet<ExportKey>> = HashMap::new();
+    let mut parsed_dlls: Vec<(String, PeImage)> = Vec::new();
     let mut exe_paths = Vec::new();
     let mut skipped_files = Vec::new();
 
@@ -180,6 +302,7 @@ pub fn audit_vfs_imports(
                             }
                         }
                     }
+                    parsed_dlls.push((path, pe));
                 }
                 Err(err) => {
                     skipped_files.push((path, err.to_string()));
@@ -206,9 +329,20 @@ pub fn audit_vfs_imports(
         }
     }
 
+    let mut sibling_dll_audits = Vec::with_capacity(parsed_dlls.len());
+    for (dll_path, pe) in parsed_dlls {
+        sibling_dll_audits.push(audit_parsed_pe(
+            &pe,
+            registry,
+            &sibling_exports,
+            Some(&dll_path),
+        ));
+    }
+
     Ok(VfsImportAudit {
         sibling_dlls,
         executables,
+        sibling_dll_audits,
         skipped_files,
     })
 }
@@ -219,12 +353,45 @@ fn audit_parsed_pe(
     sibling_exports: &HashMap<String, HashSet<ExportKey>>,
     image_path: Option<&str>,
 ) -> PeImportAudit {
-    let mut dlls = Vec::with_capacity(pe.imports.len());
+    let mut dlls = Vec::with_capacity(pe.imports.len() + pe.delay_imports.len());
     let mut total_imports = 0usize;
     let mut total_resolved = 0usize;
     let mut total_missing = 0usize;
 
-    for module in &pe.imports {
+    for (modules, is_delay_load) in [(&pe.imports, false), (&pe.delay_imports, true)] {
+        audit_import_modules(
+            modules,
+            is_delay_load,
+            registry,
+            sibling_exports,
+            &mut dlls,
+            &mut total_imports,
+            &mut total_resolved,
+            &mut total_missing,
+        );
+    }
+
+    PeImportAudit {
+        image_path: image_path.map(ToOwned::to_owned),
+        dlls,
+        total_imports,
+        resolved_count: total_resolved,
+        missing_count: total_missing,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn audit_import_modules(
+    modules: &[ImportModule],
+    is_delay_load: bool,
+    registry: &ExportRegistry,
+    sibling_exports: &HashMap<String, HashSet<ExportKey>>,
+    dlls: &mut Vec<DllImportAudit>,
+    total_imports: &mut usize,
+    total_resolved: &mut usize,
+    total_missing: &mut usize,
+) {
+    for module in modules {
         let norm = normalize_module_name(&module.name);
         let redirected_to = registry.redirect_target_hint(&module.name);
         let sibling_set = sibling_exports.get(&norm);
@@ -235,7 +402,7 @@ fn audit_parsed_pe(
         let mut missing_count = 0usize;
 
         for entry in &module.entries {
-            total_imports += 1;
+            *total_imports += 1;
             let is_ordinal = matches!(entry.symbol, ImportSymbol::Ordinal(_));
             let key = match &entry.symbol {
                 ImportSymbol::Name { name, .. } => ExportKey::Name(name.clone()),
@@ -246,17 +413,17 @@ fn audit_parsed_pe(
                 registry.resolve_with_target(&module.name, &entry.symbol)
             {
                 resolved_count += 1;
-                total_resolved += 1;
+                *total_resolved += 1;
                 SymbolAuditStatus::ResolvedHle { target_module }
             } else if sibling_set.is_some_and(|set| set.contains(&key)) {
                 resolved_count += 1;
-                total_resolved += 1;
+                *total_resolved += 1;
                 SymbolAuditStatus::ResolvedSiblingDll {
                     target_module: norm.clone(),
                 }
             } else {
                 missing_count += 1;
-                total_missing += 1;
+                *total_missing += 1;
                 SymbolAuditStatus::Missing
             };
 
@@ -272,18 +439,11 @@ fn audit_parsed_pe(
             normalized_name: norm,
             redirected_to,
             bundled_sibling,
+            is_delay_load,
             symbols,
             resolved_count,
             missing_count,
         });
-    }
-
-    PeImportAudit {
-        image_path: image_path.map(ToOwned::to_owned),
-        dlls,
-        total_imports,
-        resolved_count: total_resolved,
-        missing_count: total_missing,
     }
 }
 
