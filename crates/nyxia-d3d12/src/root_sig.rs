@@ -10,21 +10,24 @@ use gantry_host_api::pipeline::{RootParameter, RootSignatureDesc, StaticSampler,
 use gantry_host_api::{HostGpu, RootSignatureId};
 
 use crate::com::{
-    ComImpl, ComObject, ComPtr, E_INVALIDARG, E_NOTIMPL, GUID, HRESULT, IID_ID3D12DEVICE_CHILD,
-    IID_ID3D12OBJECT, IID_ID3D12ROOT_SIGNATURE, IUnknownVtbl, S_OK, unknown_vtbl,
+    ComImpl, ComObject, ComPtr, E_INVALIDARG, E_NOTIMPL, E_POINTER, GUID, HRESULT,
+    IID_ID3D12DEVICE_CHILD, IID_ID3D12OBJECT, IID_ID3D12ROOT_SIGNATURE, IUnknownVtbl, S_OK,
+    unknown_vtbl,
 };
 use crate::types::{
-    D3D_ROOT_SIGNATURE_VERSION_1_0, D3D_ROOT_SIGNATURE_VERSION_1_1, D3D12_DESCRIPTOR_RANGE,
-    D3D12_DESCRIPTOR_RANGE_TYPE_CBV, D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER,
-    D3D12_DESCRIPTOR_RANGE_TYPE_SRV, D3D12_DESCRIPTOR_RANGE_TYPE_UAV, D3D12_ROOT_CONSTANTS,
-    D3D12_ROOT_DESCRIPTOR, D3D12_ROOT_DESCRIPTOR_TABLE, D3D12_ROOT_PARAMETER,
+    D3D_ROOT_SIGNATURE_VERSION, D3D_ROOT_SIGNATURE_VERSION_1_0, D3D_ROOT_SIGNATURE_VERSION_1_1,
+    D3D12_DESCRIPTOR_RANGE, D3D12_DESCRIPTOR_RANGE_TYPE_CBV, D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER,
+    D3D12_DESCRIPTOR_RANGE_TYPE_SRV, D3D12_DESCRIPTOR_RANGE_TYPE_UAV, D3D12_DESCRIPTOR_RANGE1,
+    D3D12_ROOT_CONSTANTS, D3D12_ROOT_DESCRIPTOR, D3D12_ROOT_DESCRIPTOR_TABLE,
+    D3D12_ROOT_DESCRIPTOR_TABLE1, D3D12_ROOT_DESCRIPTOR1, D3D12_ROOT_PARAMETER,
     D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS, D3D12_ROOT_PARAMETER_TYPE_CBV,
     D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE, D3D12_ROOT_PARAMETER_TYPE_SRV,
-    D3D12_ROOT_PARAMETER_TYPE_UAV, D3D12_ROOT_PARAMETER_UNION, D3D12_ROOT_SIGNATURE_DESC,
+    D3D12_ROOT_PARAMETER_TYPE_UAV, D3D12_ROOT_PARAMETER_UNION, D3D12_ROOT_PARAMETER1,
+    D3D12_ROOT_PARAMETER1_UNION, D3D12_ROOT_SIGNATURE_DESC, D3D12_ROOT_SIGNATURE_DESC1,
     D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED, D3D12_ROOT_SIGNATURE_FLAG_NONE,
     D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED, D3D12_SAMPLER_DESC,
     D3D12_SHADER_VISIBILITY_ALL, D3D12_STATIC_SAMPLER_DESC, D3D12_VERSIONED_ROOT_SIGNATURE_DESC,
-    d3d12_sampler_to_gantry,
+    D3D12_VERSIONED_ROOT_SIGNATURE_DESC_UNION, d3d12_sampler_to_gantry,
 };
 
 /// Magic bytes for clean-room serialized root signature blobs (`"NYRS"`).
@@ -836,6 +839,337 @@ pub fn create_root_signature_deserializer(
             desc,
             _params: params_box,
             _ranges: ranges_box,
+            _samplers: samplers,
+        },
+    ))
+}
+
+// ============================================================================
+// ID3D12VersionedRootSignatureDeserializer
+// ============================================================================
+
+/// IID for `ID3D12VersionedRootSignatureDeserializer`
+/// (`{7F91CE67-090C-4BB7-B78E-ED8FF2E31DA0}`).
+pub const IID_ID3D12VERSIONED_ROOT_SIGNATURE_DESERIALIZER: GUID = GUID {
+    data1: 0x7F91_CE67,
+    data2: 0x090C,
+    data3: 0x4BB7,
+    data4: [0xB7, 0x8E, 0xED, 0x8F, 0xF2, 0xE3, 0x1D, 0xA0],
+};
+
+/// `ID3D12VersionedRootSignatureDeserializer` vtable.
+#[repr(C)]
+pub struct ID3D12VersionedRootSignatureDeserializerVtbl {
+    /// `IUnknown` base methods.
+    pub unknown: IUnknownVtbl,
+    /// `GetRootSignatureDescAtVersion`.
+    pub get_root_signature_desc_at_version: unsafe extern "win64" fn(
+        *mut c_void,
+        D3D_ROOT_SIGNATURE_VERSION,
+        *mut *const D3D12_VERSIONED_ROOT_SIGNATURE_DESC,
+    ) -> HRESULT,
+    /// `GetUnconvertedRootSignatureDesc`.
+    pub get_unconverted_root_signature_desc:
+        unsafe extern "win64" fn(*mut c_void) -> *const D3D12_VERSIONED_ROOT_SIGNATURE_DESC,
+}
+
+/// Owned state for `ID3D12VersionedRootSignatureDeserializer`.
+pub struct VersionedRootSignatureDeserializerState {
+    desc_1_0: D3D12_VERSIONED_ROOT_SIGNATURE_DESC,
+    desc_1_1: D3D12_VERSIONED_ROOT_SIGNATURE_DESC,
+    _params_1_0: Box<[D3D12_ROOT_PARAMETER]>,
+    _ranges_1_0: Box<[Box<[D3D12_DESCRIPTOR_RANGE]>]>,
+    _params_1_1: Box<[D3D12_ROOT_PARAMETER1]>,
+    _ranges_1_1: Box<[Box<[D3D12_DESCRIPTOR_RANGE1]>]>,
+    _samplers: Box<[D3D12_STATIC_SAMPLER_DESC]>,
+}
+
+// SAFETY: All pointers inside `desc_1_0`, `desc_1_1`, and parameter tables point
+// exclusively to heap-pinned boxed slices owned by this struct for its entire lifetime.
+unsafe impl Send for VersionedRootSignatureDeserializerState {}
+// SAFETY: Same as `Send`; all owned slices are immutable after construction.
+unsafe impl Sync for VersionedRootSignatureDeserializerState {}
+
+impl ComImpl for VersionedRootSignatureDeserializerState {
+    const IIDS: &'static [GUID] = &[IID_ID3D12VERSIONED_ROOT_SIGNATURE_DESERIALIZER];
+}
+
+/// `ID3D12VersionedRootSignatureDeserializer` COM object type.
+pub type ID3D12VersionedRootSignatureDeserializer = ComObject<
+    ID3D12VersionedRootSignatureDeserializerVtbl,
+    VersionedRootSignatureDeserializerState,
+>;
+
+static VERSIONED_ROOT_SIG_DESER_VTBL: ID3D12VersionedRootSignatureDeserializerVtbl =
+    ID3D12VersionedRootSignatureDeserializerVtbl {
+        unknown: unknown_vtbl::<
+            ID3D12VersionedRootSignatureDeserializerVtbl,
+            VersionedRootSignatureDeserializerState,
+        >(),
+        get_root_signature_desc_at_version: versioned_root_sig_deser_get_desc_at_version,
+        get_unconverted_root_signature_desc: versioned_root_sig_deser_get_unconverted_desc,
+    };
+
+unsafe extern "win64" fn versioned_root_sig_deser_get_desc_at_version(
+    this: *mut c_void,
+    convert_to_version: D3D_ROOT_SIGNATURE_VERSION,
+    pp_desc: *mut *const D3D12_VERSIONED_ROOT_SIGNATURE_DESC,
+) -> HRESULT {
+    if pp_desc.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: Checked non-null.
+    unsafe { *pp_desc = std::ptr::null() };
+    if this.is_null() {
+        return E_INVALIDARG;
+    }
+    // SAFETY: `this` is a valid `ID3D12VersionedRootSignatureDeserializer` COM object.
+    let obj = unsafe { &*(this as *const ID3D12VersionedRootSignatureDeserializer) };
+    match convert_to_version {
+        D3D_ROOT_SIGNATURE_VERSION_1_0 => {
+            // SAFETY: Checked non-null.
+            unsafe { *pp_desc = &raw const obj.state.desc_1_0 };
+            S_OK
+        }
+        D3D_ROOT_SIGNATURE_VERSION_1_1 => {
+            // SAFETY: Checked non-null.
+            unsafe { *pp_desc = &raw const obj.state.desc_1_1 };
+            S_OK
+        }
+        _ => E_INVALIDARG,
+    }
+}
+
+unsafe extern "win64" fn versioned_root_sig_deser_get_unconverted_desc(
+    this: *mut c_void,
+) -> *const D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
+    if this.is_null() {
+        return std::ptr::null();
+    }
+    // SAFETY: `this` is a valid `ID3D12VersionedRootSignatureDeserializer` COM object.
+    let obj = unsafe { &*(this as *const ID3D12VersionedRootSignatureDeserializer) };
+    &raw const obj.state.desc_1_1
+}
+
+/// Deserialize a `NYRS` root signature byte blob into an
+/// `ID3D12VersionedRootSignatureDeserializer` COM object.
+#[must_use]
+pub fn create_versioned_root_signature_deserializer(
+    bytes: &[u8],
+) -> Option<ComPtr<ID3D12VersionedRootSignatureDeserializer>> {
+    let nyrs = NyrsRootSignature::decode(bytes)?;
+    let mut flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
+    let mut ranges_1_0_storage: Vec<Box<[D3D12_DESCRIPTOR_RANGE]>> = Vec::new();
+    let mut params_1_0: Vec<D3D12_ROOT_PARAMETER> = Vec::new();
+    let mut ranges_1_1_storage: Vec<Box<[D3D12_DESCRIPTOR_RANGE1]>> = Vec::new();
+    let mut params_1_1: Vec<D3D12_ROOT_PARAMETER1> = Vec::new();
+
+    for p in &nyrs.parameters {
+        match p {
+            RootParamMeta::Constants {
+                shader_register,
+                register_space,
+                dword_count,
+            } => {
+                let constants = D3D12_ROOT_CONSTANTS {
+                    shader_register: *shader_register,
+                    register_space: *register_space,
+                    num_32bit_values: *dword_count,
+                };
+                params_1_0.push(D3D12_ROOT_PARAMETER {
+                    parameter_type: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+                    u: D3D12_ROOT_PARAMETER_UNION { constants },
+                    shader_visibility: D3D12_SHADER_VISIBILITY_ALL,
+                });
+                params_1_1.push(D3D12_ROOT_PARAMETER1 {
+                    parameter_type: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+                    u: D3D12_ROOT_PARAMETER1_UNION { constants },
+                    shader_visibility: D3D12_SHADER_VISIBILITY_ALL,
+                });
+            }
+            RootParamMeta::Cbv {
+                shader_register,
+                register_space,
+            }
+            | RootParamMeta::Srv {
+                shader_register,
+                register_space,
+            }
+            | RootParamMeta::Uav {
+                shader_register,
+                register_space,
+            } => {
+                let param_type = match p {
+                    RootParamMeta::Cbv { .. } => D3D12_ROOT_PARAMETER_TYPE_CBV,
+                    RootParamMeta::Srv { .. } => D3D12_ROOT_PARAMETER_TYPE_SRV,
+                    _ => D3D12_ROOT_PARAMETER_TYPE_UAV,
+                };
+                params_1_0.push(D3D12_ROOT_PARAMETER {
+                    parameter_type: param_type,
+                    u: D3D12_ROOT_PARAMETER_UNION {
+                        descriptor: D3D12_ROOT_DESCRIPTOR {
+                            shader_register: *shader_register,
+                            register_space: *register_space,
+                        },
+                    },
+                    shader_visibility: D3D12_SHADER_VISIBILITY_ALL,
+                });
+                params_1_1.push(D3D12_ROOT_PARAMETER1 {
+                    parameter_type: param_type,
+                    u: D3D12_ROOT_PARAMETER1_UNION {
+                        descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                            shader_register: *shader_register,
+                            register_space: *register_space,
+                            flags: 0,
+                        },
+                    },
+                    shader_visibility: D3D12_SHADER_VISIBILITY_ALL,
+                });
+            }
+            RootParamMeta::Table {
+                shader_register,
+                register_space,
+                ranges,
+            } => {
+                let mut next_reg = *shader_register;
+                let mut offset = 0u32;
+                let mut r_1_0 = Vec::with_capacity(ranges.len());
+                let mut r_1_1 = Vec::with_capacity(ranges.len());
+                for r in ranges {
+                    let range_type = descriptor_kind_to_d3d12(r.kind);
+                    r_1_0.push(D3D12_DESCRIPTOR_RANGE {
+                        range_type,
+                        num_descriptors: r.count,
+                        base_shader_register: next_reg,
+                        register_space: *register_space,
+                        offset_in_descriptors_from_table_start: offset,
+                    });
+                    r_1_1.push(D3D12_DESCRIPTOR_RANGE1 {
+                        range_type,
+                        num_descriptors: r.count,
+                        base_shader_register: next_reg,
+                        register_space: *register_space,
+                        flags: 0,
+                        offset_in_descriptors_from_table_start: offset,
+                    });
+                    next_reg = next_reg.saturating_add(r.count);
+                    offset = offset.saturating_add(r.count);
+                }
+                let box_1_0 = r_1_0.into_boxed_slice();
+                let box_1_1 = r_1_1.into_boxed_slice();
+                let ptr_1_0 = if box_1_0.is_empty() {
+                    std::ptr::null()
+                } else {
+                    box_1_0.as_ptr()
+                };
+                let ptr_1_1 = if box_1_1.is_empty() {
+                    std::ptr::null()
+                } else {
+                    box_1_1.as_ptr()
+                };
+                let count = box_1_0.len() as u32;
+                ranges_1_0_storage.push(box_1_0);
+                ranges_1_1_storage.push(box_1_1);
+                params_1_0.push(D3D12_ROOT_PARAMETER {
+                    parameter_type: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                    u: D3D12_ROOT_PARAMETER_UNION {
+                        descriptor_table: D3D12_ROOT_DESCRIPTOR_TABLE {
+                            num_descriptor_ranges: count,
+                            p_descriptor_ranges: ptr_1_0,
+                        },
+                    },
+                    shader_visibility: D3D12_SHADER_VISIBILITY_ALL,
+                });
+                params_1_1.push(D3D12_ROOT_PARAMETER1 {
+                    parameter_type: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                    u: D3D12_ROOT_PARAMETER1_UNION {
+                        descriptor_table: D3D12_ROOT_DESCRIPTOR_TABLE1 {
+                            num_descriptor_ranges: count,
+                            p_descriptor_ranges: ptr_1_1,
+                        },
+                    },
+                    shader_visibility: D3D12_SHADER_VISIBILITY_ALL,
+                });
+            }
+            RootParamMeta::ResourceHeap => {
+                flags |= D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED;
+            }
+            RootParamMeta::SamplerHeap => {
+                flags |= D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED;
+            }
+        }
+    }
+
+    let samplers: Box<[D3D12_STATIC_SAMPLER_DESC]> = nyrs
+        .static_samplers
+        .iter()
+        .map(|s| D3D12_STATIC_SAMPLER_DESC {
+            filter: filter_to_d3d12(s.desc.filter, s.desc.mip_filter)
+                | if s.desc.compare.is_some() { 0x80 } else { 0 },
+            address_u: address_mode_to_d3d12(s.desc.address_u),
+            address_v: address_mode_to_d3d12(s.desc.address_v),
+            address_w: address_mode_to_d3d12(s.desc.address_w),
+            mip_lod_bias: s.desc.mip_lod_bias,
+            max_anisotropy: s.desc.max_anisotropy,
+            comparison_func: s.desc.compare.map_or(1, compare_op_to_d3d12),
+            border_color: border_color_to_d3d12(s.desc.border_color),
+            min_lod: s.desc.min_lod,
+            max_lod: s.desc.max_lod,
+            shader_register: s.shader_register,
+            register_space: s.register_space,
+            shader_visibility: D3D12_SHADER_VISIBILITY_ALL,
+        })
+        .collect::<Vec<_>>()
+        .into_boxed_slice();
+
+    let params_1_0_box = params_1_0.into_boxed_slice();
+    let ranges_1_0_box = ranges_1_0_storage.into_boxed_slice();
+    let params_1_1_box = params_1_1.into_boxed_slice();
+    let ranges_1_1_box = ranges_1_1_storage.into_boxed_slice();
+    let samplers_ptr = if samplers.is_empty() {
+        std::ptr::null()
+    } else {
+        samplers.as_ptr()
+    };
+
+    let d1_0 = D3D12_ROOT_SIGNATURE_DESC {
+        num_parameters: params_1_0_box.len() as u32,
+        p_parameters: if params_1_0_box.is_empty() {
+            std::ptr::null()
+        } else {
+            params_1_0_box.as_ptr()
+        },
+        num_static_samplers: samplers.len() as u32,
+        p_static_samplers: samplers_ptr,
+        flags,
+    };
+    let d1_1 = D3D12_ROOT_SIGNATURE_DESC1 {
+        num_parameters: params_1_1_box.len() as u32,
+        p_parameters: if params_1_1_box.is_empty() {
+            std::ptr::null()
+        } else {
+            params_1_1_box.as_ptr()
+        },
+        num_static_samplers: samplers.len() as u32,
+        p_static_samplers: samplers_ptr,
+        flags,
+    };
+
+    Some(ComObject::new(
+        &VERSIONED_ROOT_SIG_DESER_VTBL,
+        VersionedRootSignatureDeserializerState {
+            desc_1_0: D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
+                version: D3D_ROOT_SIGNATURE_VERSION_1_0,
+                u: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_UNION { desc_1_0: d1_0 },
+            },
+            desc_1_1: D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
+                version: D3D_ROOT_SIGNATURE_VERSION_1_1,
+                u: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_UNION { desc_1_1: d1_1 },
+            },
+            _params_1_0: params_1_0_box,
+            _ranges_1_0: ranges_1_0_box,
+            _params_1_1: params_1_1_box,
+            _ranges_1_1: ranges_1_1_box,
             _samplers: samplers,
         },
     ))

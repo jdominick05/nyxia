@@ -1455,3 +1455,228 @@ fn get_copyable_footprints_computes_buffer_2d_and_3d_mips() {
         assert_eq!(bc7_total, 16);
     }
 }
+
+#[test]
+fn check_feature_support_queries_and_validation() {
+    use nyxia_d3d12::com::E_INVALIDARG;
+    use nyxia_d3d12::types::{
+        D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_12_2, D3D_ROOT_SIGNATURE_VERSION_1_1,
+        D3D_SHADER_MODEL_6_6, D3D12_FEATURE_ARCHITECTURE, D3D12_FEATURE_ARCHITECTURE1,
+        D3D12_FEATURE_D3D12_OPTIONS, D3D12_FEATURE_D3D12_OPTIONS1, D3D12_FEATURE_D3D12_OPTIONS5,
+        D3D12_FEATURE_D3D12_OPTIONS7, D3D12_FEATURE_D3D12_OPTIONS12,
+        D3D12_FEATURE_DATA_ARCHITECTURE, D3D12_FEATURE_DATA_ARCHITECTURE1,
+        D3D12_FEATURE_DATA_D3D12_OPTIONS, D3D12_FEATURE_DATA_D3D12_OPTIONS1,
+        D3D12_FEATURE_DATA_D3D12_OPTIONS5, D3D12_FEATURE_DATA_D3D12_OPTIONS7,
+        D3D12_FEATURE_DATA_D3D12_OPTIONS12, D3D12_FEATURE_DATA_FEATURE_LEVELS,
+        D3D12_FEATURE_DATA_FORMAT_SUPPORT, D3D12_FEATURE_DATA_GPU_VIRTUAL_ADDRESS_SUPPORT,
+        D3D12_FEATURE_DATA_MULTISAMPLE_QUALITY_LEVELS, D3D12_FEATURE_DATA_ROOT_SIGNATURE,
+        D3D12_FEATURE_DATA_SHADER_MODEL, D3D12_FEATURE_FEATURE_LEVELS,
+        D3D12_FEATURE_FORMAT_SUPPORT, D3D12_FEATURE_GPU_VIRTUAL_ADDRESS_SUPPORT,
+        D3D12_FEATURE_MULTISAMPLE_QUALITY_LEVELS, D3D12_FEATURE_ROOT_SIGNATURE,
+        D3D12_FEATURE_SHADER_MODEL, D3D12_FORMAT_SUPPORT1_RENDER_TARGET,
+        D3D12_FORMAT_SUPPORT2_UAV_ATOMIC_ADD, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R32_UINT,
+    };
+
+    let host: Arc<dyn HostGpu> = Arc::new(MockHost::new());
+    let dev = create_device(host);
+    let dp = dev.as_void_ptr();
+
+    unsafe {
+        let dvt = &*dev.vtbl;
+
+        // Bad pointer / bad size -> E_INVALIDARG
+        assert_eq!(
+            (dvt.check_feature_support)(dp, D3D12_FEATURE_D3D12_OPTIONS, std::ptr::null_mut(), 60),
+            E_INVALIDARG
+        );
+        let mut opts = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
+        assert_eq!(
+            (dvt.check_feature_support)(dp, D3D12_FEATURE_D3D12_OPTIONS, (&raw mut opts).cast(), 4),
+            E_INVALIDARG
+        );
+
+        // OPTIONS
+        assert_eq!(
+            (dvt.check_feature_support)(
+                dp,
+                D3D12_FEATURE_D3D12_OPTIONS,
+                (&raw mut opts).cast(),
+                std::mem::size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS>() as u32
+            ),
+            S_OK
+        );
+        assert_eq!(opts.resource_binding_tier, 3);
+        assert_eq!(opts.tiled_resources_tier, 3);
+        assert_eq!(opts.resource_heap_tier, 2);
+        assert_eq!(opts.conservative_rasterization_tier, 3);
+
+        // ARCHITECTURE / ARCHITECTURE1
+        let mut arch = D3D12_FEATURE_DATA_ARCHITECTURE::default();
+        assert_eq!(
+            (dvt.check_feature_support)(
+                dp,
+                D3D12_FEATURE_ARCHITECTURE,
+                (&raw mut arch).cast(),
+                std::mem::size_of::<D3D12_FEATURE_DATA_ARCHITECTURE>() as u32
+            ),
+            S_OK
+        );
+        let mut arch1 = D3D12_FEATURE_DATA_ARCHITECTURE1::default();
+        assert_eq!(
+            (dvt.check_feature_support)(
+                dp,
+                D3D12_FEATURE_ARCHITECTURE1,
+                (&raw mut arch1).cast(),
+                std::mem::size_of::<D3D12_FEATURE_DATA_ARCHITECTURE1>() as u32
+            ),
+            S_OK
+        );
+
+        // FEATURE_LEVELS
+        let levels = [D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_12_2, 0xd000];
+        let mut fl = D3D12_FEATURE_DATA_FEATURE_LEVELS {
+            num_feature_levels: levels.len() as u32,
+            p_feature_levels_requested: levels.as_ptr(),
+            max_supported_feature_level: 0,
+        };
+        assert_eq!(
+            (dvt.check_feature_support)(
+                dp,
+                D3D12_FEATURE_FEATURE_LEVELS,
+                (&raw mut fl).cast(),
+                std::mem::size_of::<D3D12_FEATURE_DATA_FEATURE_LEVELS>() as u32
+            ),
+            S_OK
+        );
+        assert_eq!(fl.max_supported_feature_level, D3D_FEATURE_LEVEL_12_2);
+
+        // FORMAT_SUPPORT
+        let mut fmt = D3D12_FEATURE_DATA_FORMAT_SUPPORT {
+            format: DXGI_FORMAT_R32_UINT,
+            support1: 0,
+            support2: 0,
+        };
+        assert_eq!(
+            (dvt.check_feature_support)(
+                dp,
+                D3D12_FEATURE_FORMAT_SUPPORT,
+                (&raw mut fmt).cast(),
+                std::mem::size_of::<D3D12_FEATURE_DATA_FORMAT_SUPPORT>() as u32
+            ),
+            S_OK
+        );
+        assert_ne!(fmt.support1 & D3D12_FORMAT_SUPPORT1_RENDER_TARGET, 0);
+        assert_ne!(fmt.support2 & D3D12_FORMAT_SUPPORT2_UAV_ATOMIC_ADD, 0);
+
+        // MULTISAMPLE_QUALITY_LEVELS
+        let mut ms = D3D12_FEATURE_DATA_MULTISAMPLE_QUALITY_LEVELS {
+            format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            sample_count: 4,
+            flags: 0,
+            num_quality_levels: 0,
+        };
+        assert_eq!(
+            (dvt.check_feature_support)(
+                dp,
+                D3D12_FEATURE_MULTISAMPLE_QUALITY_LEVELS,
+                (&raw mut ms).cast(),
+                std::mem::size_of::<D3D12_FEATURE_DATA_MULTISAMPLE_QUALITY_LEVELS>() as u32
+            ),
+            S_OK
+        );
+        assert_eq!(ms.num_quality_levels, 1);
+
+        // GPU_VIRTUAL_ADDRESS_SUPPORT
+        let mut va = D3D12_FEATURE_DATA_GPU_VIRTUAL_ADDRESS_SUPPORT::default();
+        assert_eq!(
+            (dvt.check_feature_support)(
+                dp,
+                D3D12_FEATURE_GPU_VIRTUAL_ADDRESS_SUPPORT,
+                (&raw mut va).cast(),
+                std::mem::size_of::<D3D12_FEATURE_DATA_GPU_VIRTUAL_ADDRESS_SUPPORT>() as u32
+            ),
+            S_OK
+        );
+        assert_eq!(va.max_gpu_virtual_address_bits_per_resource, 40);
+        assert_eq!(va.max_gpu_virtual_address_bits_per_process, 48);
+
+        // SHADER_MODEL
+        let mut sm = D3D12_FEATURE_DATA_SHADER_MODEL {
+            highest_shader_model: 0x68,
+        };
+        assert_eq!(
+            (dvt.check_feature_support)(
+                dp,
+                D3D12_FEATURE_SHADER_MODEL,
+                (&raw mut sm).cast(),
+                std::mem::size_of::<D3D12_FEATURE_DATA_SHADER_MODEL>() as u32
+            ),
+            S_OK
+        );
+        assert_eq!(sm.highest_shader_model, D3D_SHADER_MODEL_6_6);
+
+        // OPTIONS1
+        let mut o1 = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
+        assert_eq!(
+            (dvt.check_feature_support)(
+                dp,
+                D3D12_FEATURE_D3D12_OPTIONS1,
+                (&raw mut o1).cast(),
+                std::mem::size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS1>() as u32
+            ),
+            S_OK
+        );
+        assert_eq!(o1.wave_ops, 1);
+        assert_eq!(o1.wave_lane_count_min, 32);
+        assert_eq!(o1.wave_lane_count_max, 64);
+        assert_eq!(o1.int64_shader_ops, 1);
+
+        // ROOT_SIGNATURE
+        let mut rs = D3D12_FEATURE_DATA_ROOT_SIGNATURE {
+            highest_version: 0x10,
+        };
+        assert_eq!(
+            (dvt.check_feature_support)(
+                dp,
+                D3D12_FEATURE_ROOT_SIGNATURE,
+                (&raw mut rs).cast(),
+                std::mem::size_of::<D3D12_FEATURE_DATA_ROOT_SIGNATURE>() as u32
+            ),
+            S_OK
+        );
+        assert_eq!(rs.highest_version, D3D_ROOT_SIGNATURE_VERSION_1_1);
+
+        // OPTIONS5 / OPTIONS7 / OPTIONS12
+        let mut o5 = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
+        assert_eq!(
+            (dvt.check_feature_support)(
+                dp,
+                D3D12_FEATURE_D3D12_OPTIONS5,
+                (&raw mut o5).cast(),
+                std::mem::size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS5>() as u32
+            ),
+            S_OK
+        );
+        let mut o7 = D3D12_FEATURE_DATA_D3D12_OPTIONS7::default();
+        assert_eq!(
+            (dvt.check_feature_support)(
+                dp,
+                D3D12_FEATURE_D3D12_OPTIONS7,
+                (&raw mut o7).cast(),
+                std::mem::size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS7>() as u32
+            ),
+            S_OK
+        );
+        let mut o12 = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
+        assert_eq!(
+            (dvt.check_feature_support)(
+                dp,
+                D3D12_FEATURE_D3D12_OPTIONS12,
+                (&raw mut o12).cast(),
+                std::mem::size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS12>() as u32
+            ),
+            S_OK
+        );
+        assert_eq!(o12.enhanced_barriers_supported, 1);
+    }
+}

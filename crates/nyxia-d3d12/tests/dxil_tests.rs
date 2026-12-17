@@ -1655,3 +1655,32 @@ fn real_dxc_sm6_tex_sample_tex_rw_and_sm66_heap_compile_to_spirv() {
     assert_eq!(sm66_spv[0], SPIRV_MAGIC);
     validate_spirv_if_available("sm66_heap_cs_6_6", &sm66_spv);
 }
+
+#[test]
+fn real_dxc_sm6_wave_tgsm_atomic_compiles_to_valid_spirv() {
+    let cs_bytes = include_bytes!("fixtures/wave_tgsm_atomic_cs_6_0.dxil");
+    let root = NyrsRootSignature {
+        parameters: vec![RootParamMeta::Uav {
+            shader_register: 0,
+            register_space: 0,
+        }],
+        static_samplers: vec![],
+    };
+    let spv = compile_dxil_to_spirv(cs_bytes, ShaderStage::Compute, Some(&root))
+        .expect("compile wave_tgsm_atomic_cs_6_0");
+    assert_eq!(spv[0], SPIRV_MAGIC);
+    let ops = scan_spv_opcodes(&spv);
+    assert!(ops.contains(&224), "missing OpControlBarrier");
+    assert!(ops.contains(&234), "missing OpAtomicIAdd");
+    assert!(ops.contains(&241), "missing OpAtomicOr");
+    assert!(ops.contains(&349), "missing OpGroupNonUniformIAdd");
+    assert!(ops.contains(&345), "missing OpGroupNonUniformShuffle");
+    assert!(
+        ops.contains(&338),
+        "missing OpGroupNonUniformBroadcastFirst"
+    );
+    assert!(ops.contains(&334), "missing OpGroupNonUniformAll");
+    assert!(ops.contains(&335), "missing OpGroupNonUniformAny");
+    assert!(ops.contains(&360), "missing OpGroupNonUniformBitwiseOr");
+    validate_spirv_if_available("wave_tgsm_atomic_cs_6_0", &spv);
+}
