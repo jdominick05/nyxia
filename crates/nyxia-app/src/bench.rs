@@ -283,11 +283,28 @@ pub struct BenchSuiteReport {
     pub device_id: u32,
     pub api_version: String,
     pub driver_version: String,
+    #[serde(default)]
+    pub validation_requested: bool,
+    #[serde(default)]
+    pub validation_active: bool,
     pub features: BenchFeaturesReport,
     pub pages: Vec<BenchPageReport>,
 }
 
 impl BenchSuiteReport {
+    /// Human-readable Vulkan validation status label for Markdown and UI reports.
+    #[must_use]
+    pub fn validation_status_label(&self) -> String {
+        if self.validation_active {
+            let total_errs: usize = self.pages.iter().map(|p| p.validation_errors).sum();
+            format!("active ({total_errs} error(s))")
+        } else if self.validation_requested {
+            "inactive (VK_LAYER_KHRONOS_validation not installed)".to_string()
+        } else {
+            "disabled".to_string()
+        }
+    }
+
     /// Format a privacy-safe Markdown compatibility report suitable for
     /// pasting into `.github/ISSUE_TEMPLATE/hardware_report.yml`.
     #[must_use]
@@ -317,6 +334,10 @@ impl BenchSuiteReport {
             self.api_version, self.driver_version
         ));
         md.push_str(&format!(
+            "- **Validation:** `{}`\n",
+            self.validation_status_label()
+        ));
+        md.push_str(&format!(
             "- **Features:** timeline_fences=`{}` · dynamic_rendering=`{}` · descriptor_buffers=`{}` · mesh_shaders=`{}` · placed_resources=`{}` · fsr4_tier=`{}`\n\n",
             self.features.timeline_fences,
             self.features.dynamic_rendering,
@@ -329,6 +350,11 @@ impl BenchSuiteReport {
         md.push_str("| --- | --- | --- | ---: | ---: | ---: | ---: | --- |\n");
         for p in &self.pages {
             let short_hash = &p.readback_blake3[..p.readback_blake3.len().min(12)];
+            let val_err_cell = if self.validation_active {
+                p.validation_errors.to_string()
+            } else {
+                "N/A".to_string()
+            };
             md.push_str(&format!(
                 "| `{}` | {} | {}x{} | {} | {:.2} | {:.1} | {} | `{}` |\n",
                 p.page,
@@ -338,7 +364,7 @@ impl BenchSuiteReport {
                 p.frames,
                 p.avg_frame_ms,
                 p.uncapped_fps,
-                p.validation_errors,
+                val_err_cell,
                 short_hash,
             ));
         }
@@ -1747,6 +1773,21 @@ fn exercise_io_diagnostics(vfs_ok: bool) -> f32 {
     peak
 }
 
+/// Return `true` when validation was requested and `VK_LAYER_KHRONOS_validation`
+/// is actually installed on the host Vulkan loader.
+fn is_validation_layer_active(vk_ctx: &GantryContext, validation_requested: bool) -> bool {
+    validation_requested
+        && unsafe { vk_ctx.entry.enumerate_instance_layer_properties() }
+            .map(|layers| {
+                layers.iter().any(|layer| {
+                    // SAFETY: Vulkan guarantees `layer_name` is a NUL-terminated C string.
+                    unsafe { std::ffi::CStr::from_ptr(layer.layer_name.as_ptr()) }.to_string_lossy()
+                        == "VK_LAYER_KHRONOS_validation"
+                })
+            })
+            .unwrap_or(false)
+}
+
 /// Run the full 6-page (or single-page) benchmark suite on Gantry `VkHost`,
 /// optionally dumping PNGs into `dump_dir`, and returning a privacy-safe [`BenchSuiteReport`].
 pub fn run_bench_suite(
@@ -1768,6 +1809,7 @@ pub fn run_bench_suite(
 
     let vk_ctx = GantryContext::new(validation, device, None)
         .map_err(|e| anyhow!("Vulkan 1.3 initialization failed: {e}"))?;
+    let validation_active = is_validation_layer_active(&vk_ctx, validation);
     let host: Arc<dyn HostGpu> =
         Arc::new(VkHost::new(vk_ctx).map_err(|e| anyhow!("Gantry VkHost creation failed: {e}"))?);
 
@@ -2129,6 +2171,8 @@ pub fn run_bench_suite(
         device_id: adapter.device_id,
         api_version: format!("{}.{}", dev.api_version.0, dev.api_version.1),
         driver_version: format!("{}.{}", dev.driver_version.0, dev.driver_version.1),
+        validation_requested: validation,
+        validation_active,
         features: BenchFeaturesReport {
             timeline_fences: features.timeline_fences,
             dynamic_rendering: features.dynamic_rendering,
@@ -2179,7 +2223,7 @@ pub fn run_bench_cli(
 
     for p in &report.pages {
         println!(
-            "nyxia bench {}: page={} | render={}x{} | display={}x{} | frames={} | avg_ms={:.2} | fps={:.1} | validation_errors={} | blake3={}",
+            "nyxia bench {}: page={} | render={}x{} | display={}x{} | frames={} | avg_ms={:.2} | fps={:.1} | validation_active={} | validation_errors={} | blake3={}",
             p.status,
             p.page,
             p.render_size[0],
@@ -2189,6 +2233,7 @@ pub fn run_bench_cli(
             p.frames,
             p.avg_frame_ms,
             p.uncapped_fps,
+            report.validation_active,
             p.validation_errors,
             &p.readback_blake3[..12],
         );
@@ -2343,10 +2388,18 @@ fn run_bench_session_inner(
 
     let vk_ctx = GantryContext::new(validation, device, None)
         .map_err(|e| anyhow!("Vulkan 1.3 initialization failed: {e}"))?;
+    let validation_active = is_validation_layer_active(&vk_ctx, validation);
     let host: Arc<dyn HostGpu> =
         Arc::new(VkHost::new(vk_ctx).map_err(|e| anyhow!("Gantry VkHost creation failed: {e}"))?);
     let adapter_name = host.adapter_info().name.clone();
-    push_log(format!("GPU adapter ready: {adapter_name}"));
+    push_log(format!(
+        "GPU adapter ready: {adapter_name} (validation={})",
+        if validation_active {
+            "active"
+        } else {
+            "inactive"
+        }
+    ));
     *state.lock().unwrap_or_else(|p| p.into_inner()) = RuntimeState::Running { adapter_name };
 
     let vinput = Arc::new(VirtualInput::new());
@@ -2798,6 +2851,8 @@ mod tests {
             device_id: 0x744C,
             api_version: "1.3".to_string(),
             driver_version: "24.1".to_string(),
+            validation_requested: true,
+            validation_active: true,
             features: BenchFeaturesReport {
                 timeline_fences: true,
                 dynamic_rendering: true,
@@ -2828,6 +2883,32 @@ mod tests {
         }
         assert!(md.contains("v0.1.0-alpha.1 (abc1234)"));
         assert!(md.contains("AMD Radeon RX 7900 XTX"));
-        assert!(md.contains("| `bvh-rt` | PASS | 256x256 |"));
+        assert!(md.contains("- **Validation:** `active (0 error(s))`"));
+        assert!(
+            md.contains("| `bvh-rt` | PASS | 256x256 | 1 | 0.42 | 2380.9 | 0 | `0123456789ab` |")
+        );
+
+        // When validation was requested but the layer isn't installed, report N/A instead of 0.
+        let mut inactive = report.clone();
+        inactive.validation_active = false;
+        let inactive_md = inactive.to_markdown();
+        assert!(
+            inactive_md.contains(
+                "- **Validation:** `inactive (VK_LAYER_KHRONOS_validation not installed)`"
+            )
+        );
+        assert!(
+            inactive_md.contains(
+                "| `bvh-rt` | PASS | 256x256 | 1 | 0.42 | 2380.9 | N/A | `0123456789ab` |"
+            )
+        );
+
+        // When validation was disabled, report disabled and N/A.
+        let mut disabled = report;
+        disabled.validation_requested = false;
+        disabled.validation_active = false;
+        let disabled_md = disabled.to_markdown();
+        assert!(disabled_md.contains("- **Validation:** `disabled`"));
+        assert!(disabled_md.contains("| N/A |"));
     }
 }

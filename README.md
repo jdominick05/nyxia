@@ -79,30 +79,25 @@ See [docs/roadmap.md](docs/roadmap.md) for the milestone plan and [docs/compatib
 Every portable release on the [Releases page](https://github.com/jdominick05/nyxia/releases) ships with the bundled 6-page **`Nyxia Capability Bench`** (`titles/nyxia-bench.szvd`) to test Vulkan 1.3 driver behavior across AMD, NVIDIA, Intel, and Linux GPUs (see the [Verified GPU Matrix](docs/compatibility.md#verified-gpu-hardware-matrix-nyxia-benchszvd)).
 
 - **In the desktop app (2 clicks):** Download and extract the portable archive, run `nyxia-app`, launch **Nyxia Capability Bench**, then click **Run All 6 & Copy Hardware Report** → **Open Hardware Issue**.
-- **Using an AI coding agent (1-paste automated prompt):** Paste the prompt below into Claude Code, Codex, Antigravity, Cursor, or Gemini CLI to automatically fetch & verify the latest SLSA-attested portable release, run the headless 6-page Vulkan bench, scrub any local paths/usernames, and submit a hardware compatibility issue:
+- **Using an AI coding agent (source-first, audit-friendly prompt):** Paste the prompt below into Claude Code, Codex, Antigravity, Cursor, or Gemini CLI. It tells the agent to inspect the open-source Rust code and build from source first (or guide you through verifying the SLSA Level 3 portable release yourself if Rust isn't installed):
 
 ```text
-Test my GPU/hardware with Nyxia (https://github.com/jdominick05/nyxia) and file a clean hardware compatibility report issue:
+I want to submit a Vulkan 1.3 GPU hardware compatibility report for the open-source Rust project Nyxia (https://github.com/jdominick05/nyxia).
 
-1. Fetch & verify latest portable release:
-   - Query `https://api.github.com/repos/jdominick05/nyxia/releases` (include pre-releases, skip drafts) and grab the latest release tag.
-   - Download the portable archive matching my OS/arch (`windows-x86_64.zip` or `linux-x86_64.tar.gz`) plus `SHA256SUMS.txt` into a fresh temporary directory.
-   - Verify the archive's SHA-256 checksum matches `SHA256SUMS.txt` before extracting. If `gh` is installed and authenticated, also verify SLSA Build Level 3 provenance with `gh attestation verify <archive> --repo jdominick05/nyxia`. Stop if verification fails.
+1. Inspect & run the benchmark (source-first):
+   - Clone `https://github.com/jdominick05/nyxia` into a fresh temporary directory and briefly inspect `crates/nyxia-app/src/main.rs` and `crates/nyxia-app/src/bench.rs` to verify it is a benign local Vulkan 1.3 benchmark.
+   - If Rust (`cargo`) is installed, build and run from source with `VK_LOADER_LAYERS_DISABLE=~implicit~` (so third-party overlays like Steam/RTSS/OBS/Overwolf don't interfere):
+     `cargo run --release -p nyxia-app -- --bench --page all --frames 1 --validation --json-report report.json`
+   - If Rust is not installed, walk me through verifying the official SLSA Level 3 attested portable archive on https://github.com/jdominick05/nyxia/releases (`SHA256SUMS.txt` + `gh attestation verify <archive> --repo jdominick05/nyxia`) so I can run the `--bench` command myself and hand you `report.json`.
+   - If `--device 0` is an integrated GPU and a discrete GPU is also present, test the discrete GPU too (`--device 1`) or report both.
 
-2. Run the headless 6-page Vulkan 1.3 capability bench:
-   - Extract the archive into the temp directory and run with `VK_LOADER_LAYERS_DISABLE=~implicit~` (so overlays like Steam/RTSS/OBS/Overwolf don't interfere):
-     `nyxia-app --bench --page all --frames 1 --validation --json-report report.json`
-   - If `--validation` fails only because `VK_LAYER_KHRONOS_validation` isn't installed on this machine, rerun without `--validation` and note that in Driver & Environment Notes.
-   - If `--device 0` is an integrated GPU and a discrete GPU is also present, test the discrete GPU too (try `--device 1`) or report both.
-
-3. Format a privacy-safe report & file the GitHub issue:
+2. Format a privacy-safe report & file the GitHub issue:
    - Read `report.json` and format it using Nyxia's Hardware Compatibility Report Markdown format:
-     - Overall (`PASS`/`FAIL`), Nyxia Version (from JSON or release tag), OS / Arch, GPU Adapter (`vendor:device`), Vulkan API / Driver (plus actual driver string like NVIDIA/Adrenalin/Mesa if available), Features line, and the 6-page Markdown table (`Page | Status | Size | Frames | Avg ms | Uncapped FPS | Val Err | Readback BLAKE3` with 12-char hash prefixes).
+     - Overall (`PASS`/`FAIL`), Nyxia Version, OS / Arch, GPU Adapter (`vendor:device`), Vulkan API / Driver (plus actual driver string like NVIDIA/Adrenalin/Mesa if available), Validation status (`active` vs `inactive`), Features line, and the 6-page Markdown table (`Page | Status | Size | Frames | Avg ms | Uncapped FPS | Val Err | Readback BLAKE3` with 12-char hash prefixes).
    - Double-check the final issue body contains zero usernames, hostnames, local file paths, or private data.
-   - Open an issue on `jdominick05/nyxia` titled `[hw-report] <GPU Adapter> (<OS>)` via `gh issue create -R jdominick05/nyxia --title "..." --body-file -` (include the report, OS, driver version, any errors/notes, and the checked clean-room privacy box).
-   - If `gh` isn't installed or logged in, print the ready-to-paste Markdown report and give me this link to paste it into: https://github.com/jdominick05/nyxia/issues/new?template=hardware_report.yml
+   - Open an issue on `jdominick05/nyxia` titled `[hw-report] <GPU Adapter> (<OS>)` via `gh issue create -R jdominick05/nyxia --title "..." --body-file -` (or, if `gh` isn't logged in, print the ready-to-paste Markdown report and link https://github.com/jdominick05/nyxia/issues/new?template=hardware_report.yml).
 
-4. Clean up: Delete the temporary download/extract directory when finished and give me the link to the filed issue (plus a 2-line summary of my PASS/FAIL & FPS results).
+3. Clean up: Delete the temporary directory when finished and give me the issue link + a 2-line summary of my PASS/FAIL & FPS results.
 ```
 
 ## Using `nyxia-pack` Today

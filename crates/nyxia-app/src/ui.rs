@@ -3939,6 +3939,21 @@ impl NyxiaApp {
                                                 .strong()
                                                 .color(palette.text_primary),
                                             );
+                                            let val_color = if report.validation_active {
+                                                palette.badge_ok_fg
+                                            } else if report.validation_requested {
+                                                palette.badge_warn_fg
+                                            } else {
+                                                palette.text_muted
+                                            };
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "Validation: {}",
+                                                    report.validation_status_label()
+                                                ))
+                                                .size(11.0)
+                                                .color(val_color),
+                                            );
                                             ui.add_space(4.0);
                                             egui::Grid::new((
                                                 "bench_report_grid",
@@ -3984,12 +3999,13 @@ impl NyxiaApp {
                                                         ))
                                                         .size(11.0),
                                                     );
+                                                    let val_err_txt = if report.validation_active {
+                                                        p.validation_errors.to_string()
+                                                    } else {
+                                                        "N/A".to_string()
+                                                    };
                                                     ui.label(
-                                                        RichText::new(format!(
-                                                            "{}",
-                                                            p.validation_errors
-                                                        ))
-                                                        .size(11.0),
+                                                        RichText::new(val_err_txt).size(11.0),
                                                     );
                                                     let short_h = &p.readback_blake3
                                                         [..p.readback_blake3.len().min(12)];
