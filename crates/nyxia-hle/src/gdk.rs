@@ -11,6 +11,39 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::exports::ExportRegistry;
+use crate::kernel::{KernelContext, KernelGuard};
+use crate::tls::GuestStaticTlsGuard;
+
+struct TlsExitNotifier(Arc<KernelContext>);
+
+impl Drop for TlsExitNotifier {
+    fn drop(&mut self) {
+        self.0.modules().sync_active_guest_static_tls();
+        // SAFETY: `notify_thread_tls(false)` runs while KernelContext and static TLS are active.
+        unsafe { self.0.modules().notify_thread_tls(false) };
+    }
+}
+
+struct WorkerContextGuard {
+    _tls_exit: TlsExitNotifier,
+    _tls_guard: Option<GuestStaticTlsGuard>,
+    _kernel_guard: KernelGuard,
+}
+
+impl WorkerContextGuard {
+    fn enter(ctx: &Arc<KernelContext>) -> Self {
+        let kernel_guard = KernelContext::enter(ctx);
+        let tls_guard = ctx.modules().enter_guest_static_tls().ok();
+        ctx.modules().sync_active_guest_static_tls();
+        // SAFETY: `notify_thread_tls(true)` runs after entering KernelContext and static TLS.
+        unsafe { ctx.modules().notify_thread_tls(true) };
+        Self {
+            _tls_exit: TlsExitNotifier(Arc::clone(ctx)),
+            _tls_guard: tls_guard,
+            _kernel_guard: kernel_guard,
+        }
+    }
+}
 
 /// `S_OK` (`0`).
 pub const S_OK: i32 = 0;
@@ -199,7 +232,7 @@ struct PortQueue {
 }
 
 impl PortQueue {
-    fn new(mode: XTaskQueueDispatchMode) -> Arc<Self> {
+    fn new(mode: XTaskQueueDispatchMode, parent_ctx: Option<Arc<KernelContext>>) -> Arc<Self> {
         let port = Arc::new(Self {
             mode,
             items: Mutex::new(VecDeque::new()),
@@ -213,6 +246,7 @@ impl PortQueue {
         ) {
             let weak = Arc::downgrade(&port);
             let handle = thread::spawn(move || {
+                let _worker_ctx = parent_ctx.as_ref().map(WorkerContextGuard::enter);
                 while let Some(p) = weak.upgrade() {
                     let task = {
                         let mut guard = p.items.lock().unwrap_or_else(|e| e.into_inner());
@@ -228,6 +262,9 @@ impl PortQueue {
                     };
                     match task {
                         Some(item) => {
+                            if let Some(ref ctx) = parent_ctx {
+                                ctx.modules().sync_active_guest_static_tls();
+                            }
                             // SAFETY: guest callback and context were registered via XTaskQueueSubmitCallback.
                             unsafe {
                                 (item.callback)(item.context as *mut c_void, item.canceled);
@@ -647,9 +684,10 @@ pub unsafe extern "win64" fn win64_xtask_queue_create(
         return E_INVALIDARG;
     };
 
+    let parent_ctx = KernelContext::current();
     let state = Arc::new(TaskQueueState {
-        work: PortQueue::new(work),
-        completion: PortQueue::new(completion),
+        work: PortQueue::new(work, parent_ctx.clone()),
+        completion: PortQueue::new(completion, parent_ctx),
     });
 
     let mut guard = TASK_QUEUES.lock().unwrap_or_else(|e| e.into_inner());
@@ -798,6 +836,14 @@ pub unsafe extern "win64" fn win64_xtask_queue_submit_callback(
     context: *mut c_void,
     callback: Option<XTaskQueueCallback>,
 ) -> i32 {
+    if crate::trace::hle_trace_stderr_enabled() {
+        crate::trace::record_hle_call(format!(
+            "XTaskQueueSubmitCallback(queue={:#x}, port={port}, cb={:#x}, ctx={:#x})",
+            queue as usize,
+            callback.map_or(0, |f| f as usize),
+            context as usize
+        ));
+    }
     // SAFETY: delegates to delayed submission with `delay_ms = 0`.
     unsafe { win64_xtask_queue_submit_delayed_callback(queue, port, 0, context, callback) }
 }
@@ -832,9 +878,11 @@ pub unsafe extern "win64" fn win64_xtask_queue_submit_delayed_callback(
     let target_port = Arc::clone(state.port(port_kind));
 
     if delay_ms > 0 {
+        let parent_ctx = KernelContext::current();
         thread::spawn(move || {
             thread::sleep(Duration::from_millis(u64::from(delay_ms)));
             if target_port.mode == XTaskQueueDispatchMode::Immediate {
+                let _worker_ctx = parent_ctx.as_ref().map(WorkerContextGuard::enter);
                 // SAFETY: caller guaranteed `cb` and `context` remain valid.
                 unsafe {
                     (item.callback)(item.context as *mut c_void, item.canceled);

@@ -876,3 +876,134 @@ fn raise_exception_passes_arguments_to_veh() {
     );
     assert_eq!(rem_veh(h), 1);
 }
+
+unsafe extern "win64" fn remote_thread_entry(param: usize) -> u32 {
+    let flag = unsafe { &*(param as *const AtomicU32) };
+    flag.store(0xCAFE_1234, Ordering::SeqCst);
+    99
+}
+
+#[test]
+fn create_remote_thread_ex_passes_start_address_and_parameter() {
+    let dir = TempDir::new("remote-thread");
+    let vfs = Arc::new(LooseDirVfs::open(&dir.0).unwrap());
+    let ctx = KernelContext::new(vfs, Arc::from(default_memory()), Arc::from(default_clock()));
+    let _guard = KernelContext::enter(&ctx);
+
+    let reg = make_registry();
+    let create_remote: unsafe extern "win64" fn(
+        u64,
+        *mut c_void,
+        usize,
+        usize,
+        usize,
+        u32,
+        *mut c_void,
+        *mut u32,
+    ) -> u64 = unsafe { std::mem::transmute(resolve_fn(&reg, "kernel32", "CreateRemoteThreadEx")) };
+    let wait_single: extern "win64" fn(u64, u32) -> u32 =
+        unsafe { std::mem::transmute(resolve_fn(&reg, "kernel32", "WaitForSingleObject")) };
+    let get_exit_code: unsafe extern "win64" fn(u64, *mut u32) -> i32 =
+        unsafe { std::mem::transmute(resolve_fn(&reg, "kernel32", "GetExitCodeThread")) };
+    let close_handle: extern "win64" fn(u64) -> i32 =
+        unsafe { std::mem::transmute(resolve_fn(&reg, "kernel32", "CloseHandle")) };
+
+    let flag = AtomicU32::new(0);
+    let mut tid = 0u32;
+    let handle = unsafe {
+        create_remote(
+            u64::MAX,
+            std::ptr::null_mut(),
+            0,
+            remote_thread_entry as *const () as usize,
+            (&raw const flag) as usize,
+            0,
+            std::ptr::null_mut(),
+            &raw mut tid,
+        )
+    };
+    assert_ne!(handle, 0);
+    assert_ne!(tid, 0);
+    assert_eq!(wait_single(handle, 5_000), 0);
+
+    let mut exit_code = 0u32;
+    assert_ne!(unsafe { get_exit_code(handle, &raw mut exit_code) }, 0);
+    assert_eq!(exit_code, 99);
+    assert_eq!(flag.load(Ordering::SeqCst), 0xCAFE_1234);
+    assert_ne!(close_handle(handle), 0);
+}
+
+unsafe extern "win64" fn tp_work_check_ctx(_instance: usize, context: usize, _work: usize) {
+    let seen = unsafe { &*(context as *const AtomicU32) };
+    if KernelContext::current().is_some() {
+        seen.store(1, Ordering::SeqCst);
+    }
+}
+
+struct QuwiCheckState {
+    seen: AtomicU32,
+    done_event: u64,
+}
+
+unsafe extern "win64" fn quwi_check_ctx(context: usize) -> u32 {
+    let state = unsafe { &*(context as *const QuwiCheckState) };
+    if let Some(ctx) = KernelContext::current() {
+        state.seen.store(1, Ordering::SeqCst);
+        let _ = ctx.set_event(state.done_event);
+    }
+    0
+}
+
+#[test]
+fn threadpool_work_and_queue_user_work_item_propagate_kernel_context() {
+    let dir = TempDir::new("tp-ctx");
+    let vfs = Arc::new(LooseDirVfs::open(&dir.0).unwrap());
+    let ctx = KernelContext::new(vfs, Arc::from(default_memory()), Arc::from(default_clock()));
+    let _guard = KernelContext::enter(&ctx);
+
+    let reg = make_registry();
+    let create_work: extern "win64" fn(usize, usize, *const c_void) -> usize =
+        unsafe { std::mem::transmute(resolve_fn(&reg, "kernel32", "CreateThreadpoolWork")) };
+    let submit_work: extern "win64" fn(usize) =
+        unsafe { std::mem::transmute(resolve_fn(&reg, "kernel32", "SubmitThreadpoolWork")) };
+    let wait_work: extern "win64" fn(usize, i32) = unsafe {
+        std::mem::transmute(resolve_fn(
+            &reg,
+            "kernel32",
+            "WaitForThreadpoolWorkCallbacks",
+        ))
+    };
+    let close_work: extern "win64" fn(usize) =
+        unsafe { std::mem::transmute(resolve_fn(&reg, "kernel32", "CloseThreadpoolWork")) };
+    let queue_user_work_item: extern "win64" fn(usize, usize, u32) -> i32 =
+        unsafe { std::mem::transmute(resolve_fn(&reg, "kernel32", "QueueUserWorkItem")) };
+
+    let tp_seen = AtomicU32::new(0);
+    let wk = create_work(
+        tp_work_check_ctx as *const () as usize,
+        (&raw const tp_seen) as usize,
+        std::ptr::null(),
+    );
+    assert_ne!(wk, 0);
+    submit_work(wk);
+    wait_work(wk, 0);
+    close_work(wk);
+    assert_eq!(tp_seen.load(Ordering::SeqCst), 1);
+
+    let done_event = ctx.create_event(true, false);
+    let quwi_state = QuwiCheckState {
+        seen: AtomicU32::new(0),
+        done_event,
+    };
+    assert_ne!(
+        queue_user_work_item(
+            quwi_check_ctx as *const () as usize,
+            (&raw const quwi_state) as usize,
+            0,
+        ),
+        0
+    );
+    assert_eq!(ctx.wait_for_single_object(done_event, 5_000), 0);
+    assert_eq!(quwi_state.seen.load(Ordering::SeqCst), 1);
+    let _ = ctx.close_handle(done_event);
+}

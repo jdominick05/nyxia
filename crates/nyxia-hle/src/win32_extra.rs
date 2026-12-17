@@ -2304,9 +2304,9 @@ unsafe extern "win64" fn win64_create_remote_thread_ex(
     };
     match unsafe {
         ctx.create_thread(
+            dw_stack_size,
             lp_start_address,
             lp_parameter,
-            dw_stack_size,
             dw_creation_flags,
         )
     } {
@@ -2315,9 +2315,21 @@ unsafe extern "win64" fn win64_create_remote_thread_ex(
                 // SAFETY: Caller guarantees `lp_thread_id` is writable.
                 unsafe { *lp_thread_id = tid };
             }
+            if crate::trace::hle_trace_stderr_enabled() {
+                crate::trace::record_hle_call(format!(
+                    "CreateRemoteThreadEx(start={lp_start_address:#x}, param={lp_parameter:#x}, flags={dw_creation_flags:#x}) -> handle={handle:#x}, tid={tid}"
+                ));
+            }
             handle
         }
-        Err(_) => 0,
+        Err(_) => {
+            if crate::trace::hle_trace_stderr_enabled() {
+                crate::trace::record_hle_call(format!(
+                    "CreateRemoteThreadEx(start={lp_start_address:#x}, param={lp_parameter:#x}, flags={dw_creation_flags:#x}) -> 0"
+                ));
+            }
+            0
+        }
     }
 }
 
