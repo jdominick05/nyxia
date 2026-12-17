@@ -1087,34 +1087,14 @@ pub fn dry_run_load_plan_from_vfs(
     let mut discovered: HashMap<String, DiscoveredPe> = HashMap::new();
     let mut guest_exports: HashMap<String, HashSet<ExportKey>> = HashMap::new();
     let mut adjacency: HashMap<String, Vec<String>> = HashMap::new();
-    let mut eager_reachable: HashSet<String> = HashSet::new();
-    let mut queue: VecDeque<(String, String, bool)> = VecDeque::new();
+    let mut queue: VecDeque<(String, String)> = VecDeque::new();
     let mut queued: HashSet<String> = HashSet::new();
     let mut discovery_order: Vec<String> = Vec::new();
 
     queued.insert(entry_canon.clone());
-    eager_reachable.insert(entry_canon.clone());
-    queue.push_back((entry_canon.clone(), entry_vfs_path.clone(), true));
+    queue.push_back((entry_canon.clone(), entry_vfs_path.clone()));
 
-    while let Some((canon, vfs_path, is_eager)) = queue.pop_front() {
-        if discovered.contains_key(&canon) {
-            if is_eager && eager_reachable.insert(canon.clone()) {
-                // Newly promoted from delay-only to eager: re-propagate eager reachability
-                // to its already-discovered eager dependencies.
-                let mut promo_q = VecDeque::from([canon]);
-                while let Some(cur) = promo_q.pop_front() {
-                    if let Some(deps) = adjacency.get(&cur) {
-                        for dep in deps {
-                            if eager_reachable.insert(dep.clone()) {
-                                promo_q.push_back(dep.clone());
-                            }
-                        }
-                    }
-                }
-            }
-            continue;
-        }
-
+    while let Some((canon, vfs_path)) = queue.pop_front() {
         let bytes = read_all_vfs_bytes(vfs, &vfs_path)?;
         let pe = PeImage::parse(&bytes)?;
         let tls_callback_count = count_tls_callbacks_in_pe(&pe, &bytes)?;
@@ -1138,11 +1118,8 @@ pub fn dry_run_load_plan_from_vfs(
                 if !deps.contains(&dep_canon) {
                     deps.push(dep_canon.clone());
                 }
-                if is_eager {
-                    eager_reachable.insert(dep_canon.clone());
-                }
-                if queued.insert(dep_canon.clone()) || is_eager {
-                    queue.push_back((dep_canon, dep_vfs_path, is_eager));
+                if queued.insert(dep_canon.clone()) {
+                    queue.push_back((dep_canon, dep_vfs_path));
                 }
             }
         }
@@ -1162,7 +1139,7 @@ pub fn dry_run_load_plan_from_vfs(
             {
                 let dep_canon = normalize_module_name(file_name_part(&dep_vfs_path));
                 if queued.insert(dep_canon.clone()) {
-                    queue.push_back((dep_canon, dep_vfs_path, false));
+                    queue.push_back((dep_canon, dep_vfs_path));
                 }
             }
         }
@@ -1179,6 +1156,21 @@ pub fn dry_run_load_plan_from_vfs(
                 deps,
             },
         );
+    }
+
+    // Compute the exact eager-reachable closure over `adjacency` (order-independent of delay edges).
+    let mut eager_reachable: HashSet<String> = HashSet::new();
+    let mut eager_q: VecDeque<String> = VecDeque::new();
+    eager_reachable.insert(entry_canon.clone());
+    eager_q.push_back(entry_canon.clone());
+    while let Some(cur) = eager_q.pop_front() {
+        if let Some(deps) = adjacency.get(&cur) {
+            for dep in deps {
+                if eager_reachable.insert(dep.clone()) {
+                    eager_q.push_back(dep.clone());
+                }
+            }
+        }
     }
 
     let init_order = compute_dll_main_init_order(std::slice::from_ref(&entry_canon), &adjacency);

@@ -706,3 +706,50 @@ fn dry_run_launch_plan_audits_transitive_delay_loaded_siblings() {
         )]
     );
 }
+
+#[test]
+fn dry_run_launch_plan_promotes_delay_first_module_and_its_eager_closure() {
+    let tmp = TempDir::new("delay-promote");
+    let src_dir = tmp.path().join("src");
+    fs::create_dir_all(&src_dir).unwrap();
+
+    // Diamond: game.exe delay->a, game.exe eager->b->a->c
+    let mod_c = build_synthetic_pe(&PeSpec {
+        is_dll: true,
+        exports: &["CFn"],
+        ..Default::default()
+    });
+    let mod_a = build_synthetic_pe(&PeSpec {
+        is_dll: true,
+        imports: &[("mod_c.dll", &[TestSym::Name("CFn")])],
+        exports: &["AFn"],
+        ..Default::default()
+    });
+    let mod_b = build_synthetic_pe(&PeSpec {
+        is_dll: true,
+        imports: &[("mod_a.dll", &[TestSym::Name("AFn")])],
+        exports: &["BFn"],
+        ..Default::default()
+    });
+    let game_exe = build_synthetic_pe(&PeSpec {
+        is_dll: false,
+        imports: &[("mod_b.dll", &[TestSym::Name("BFn")])],
+        delay_imports: &[("mod_a.dll", &[TestSym::Name("AFn")])],
+        ..Default::default()
+    });
+
+    fs::write(src_dir.join("mod_c.dll"), &mod_c).unwrap();
+    fs::write(src_dir.join("mod_a.dll"), &mod_a).unwrap();
+    fs::write(src_dir.join("mod_b.dll"), &mod_b).unwrap();
+    fs::write(src_dir.join("game.exe"), &game_exe).unwrap();
+
+    let szvd_path = tmp.path().join("delay_promote.szvd");
+    SzvdWriter::pack_dir(&src_dir, &szvd_path, SzvdOptions::default()).unwrap();
+    let vfs: Arc<dyn TitleVfs> = Arc::new(SzvdReader::open(&szvd_path).unwrap());
+
+    let registry = ExportRegistry::new();
+    let plan = dry_run_load_plan_from_vfs(&*vfs, "game.exe", &registry, &[]).unwrap();
+    assert!(plan.is_fully_resolved());
+    assert_eq!(plan.dll_main_init_order, vec!["mod_c", "mod_a", "mod_b"]);
+    assert_eq!(plan.total_image_footprint, 4 * 0x4000);
+}
