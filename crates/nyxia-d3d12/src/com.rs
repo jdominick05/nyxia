@@ -1,10 +1,14 @@
 //! Clean-room Win64 COM vtable ABI, GUIDs, HRESULTs, and refcounted object wrapper.
 
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::ffi::c_void;
 use std::marker::PhantomData;
+use std::mem::{align_of, size_of};
 use std::ops::Deref;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU32, Ordering, fence};
+use std::sync::{Mutex, OnceLock};
 
 /// Win32 / COM `HRESULT` status code.
 pub type HRESULT = i32;
@@ -319,6 +323,117 @@ pub trait ComImpl: Sized {
     const IIDS: &'static [GUID];
 }
 
+mod sealed {
+    pub trait Sealed {}
+}
+
+/// Marker trait for `#[repr(C)]` COM vtable structs composed exclusively of
+/// `usize`-sized function pointers.
+///
+/// # Safety
+///
+/// Implementors must be `#[repr(C)]` structs with `align_of::<Self>() == align_of::<usize>()`,
+/// non-zero `size_of::<Self>()` that is a multiple of `size_of::<usize>()`, and contain
+/// exclusively function-pointer slots (or nested `ComVtable` structs).
+pub unsafe trait ComVtable: sealed::Sealed + 'static {}
+
+macro_rules! impl_com_vtable {
+    ($($vtbl:ty),* $(,)?) => {
+        $(
+            impl sealed::Sealed for $vtbl {}
+            // SAFETY: Every listed vtable is a `#[repr(C)]` struct of `extern "win64"` fn pointers
+            // (and nested `IUnknownVtbl`).
+            unsafe impl ComVtable for $vtbl {}
+        )*
+    };
+}
+
+impl_com_vtable!(
+    IUnknownVtbl,
+    crate::allocator::ID3D12CommandAllocatorVtbl,
+    crate::blob::ID3DBlobVtbl,
+    crate::cmdlist::ID3D12GraphicsCommandListVtbl,
+    crate::device::ID3D12DeviceVtbl,
+    crate::dxgi::IDXGIAdapter1Vtbl,
+    crate::dxgi::IDXGIFactory4Vtbl,
+    crate::dxgi::IDXGISwapChain3Vtbl,
+    crate::fence::ID3D12FenceVtbl,
+    crate::heap::ID3D12DescriptorHeapVtbl,
+    crate::heap::ID3D12HeapVtbl,
+    crate::pipeline::ID3D12PipelineStateVtbl,
+    crate::queue::ID3D12CommandQueueVtbl,
+    crate::resource::ID3D12ResourceVtbl,
+    crate::root_sig::ID3D12RootSignatureVtbl,
+    crate::root_sig::ID3D12RootSignatureDeserializerVtbl,
+    crate::root_sig::ID3D12VersionedRootSignatureDeserializerVtbl,
+);
+
+/// Wrapper callback applied to each non-zero function-pointer slot of a COM vtable.
+pub type ComVtableSlotWrapper = fn(usize) -> usize;
+
+static VTABLE_SLOT_WRAPPER: OnceLock<ComVtableSlotWrapper> = OnceLock::new();
+static WRAPPED_VTBL_CACHE: OnceLock<Mutex<HashMap<(usize, usize, usize), usize>>> = OnceLock::new();
+
+/// Register the process-wide COM vtable slot wrapper used by [`ComObject::new`].
+///
+/// First registration wins; subsequent calls are no-ops.
+pub fn set_com_vtable_slot_wrapper(wrapper: ComVtableSlotWrapper) {
+    let _ = VTABLE_SLOT_WRAPPER.set(wrapper);
+}
+
+fn wrap_vtbl_with<V: ComVtable>(vtbl: &'static V, wrapper: ComVtableSlotWrapper) -> *const V {
+    let vtbl_addr = vtbl as *const V as usize;
+    assert!(
+        size_of::<V>() > 0 && size_of::<V>().is_multiple_of(size_of::<usize>()),
+        "COM vtable type must have non-zero size that is a multiple of size_of::<usize>()"
+    );
+    assert_eq!(
+        align_of::<V>(),
+        align_of::<usize>(),
+        "COM vtable type alignment must match usize"
+    );
+    assert_eq!(
+        vtbl_addr % align_of::<usize>(),
+        0,
+        "COM vtable pointer must be usize-aligned"
+    );
+
+    let key = (vtbl_addr, size_of::<V>(), wrapper as usize);
+    let cache = WRAPPED_VTBL_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    {
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(&cached) = guard.get(&key) {
+            return cached as *const V;
+        }
+    }
+
+    let count = size_of::<V>() / size_of::<usize>();
+    // SAFETY: `V: ComVtable` is a static `#[repr(C)]` vtable of `count` `usize`-sized fn pointers,
+    // verified above for non-zero `usize`-multiple size and `usize` alignment.
+    let src = unsafe { std::slice::from_raw_parts((vtbl as *const V).cast::<usize>(), count) };
+    let mut slots = Vec::with_capacity(count);
+    for &raw_slot in src {
+        let wrapped = if raw_slot == 0 {
+            0
+        } else {
+            let candidate = wrapper(raw_slot);
+            if candidate == 0 { raw_slot } else { candidate }
+        };
+        slots.push(wrapped);
+    }
+
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    let ptr = match guard.entry(key) {
+        Entry::Occupied(entry) => *entry.get(),
+        Entry::Vacant(entry) => {
+            let leaked = Box::into_raw(slots.into_boxed_slice()) as *const usize as usize;
+            entry.insert(leaked);
+            leaked
+        }
+    };
+    ptr as *const V
+}
+
 /// Layout-compatible COM object header + vtable pointer + state.
 ///
 /// The first field is always `*const V`, matching the Win64 COM ABI where an
@@ -334,9 +449,16 @@ pub struct ComObject<V: 'static, S: ComImpl> {
 
 impl<V: 'static, S: ComImpl> ComObject<V, S> {
     /// Allocate a new COM object on the heap with initial refcount `1`.
-    pub fn new(vtbl: &'static V, state: S) -> ComPtr<Self> {
+    pub fn new(vtbl: &'static V, state: S) -> ComPtr<Self>
+    where
+        V: ComVtable,
+    {
+        let vtbl_ptr = match VTABLE_SLOT_WRAPPER.get() {
+            Some(&w) => wrap_vtbl_with(vtbl, w),
+            None => vtbl as *const V,
+        };
         let boxed = Box::new(Self {
-            vtbl: vtbl as *const V,
+            vtbl: vtbl_ptr,
             refcount: AtomicU32::new(1),
             state,
         });
@@ -527,5 +649,128 @@ pub const fn unknown_vtbl<V: 'static, S: ComImpl>() -> IUnknownVtbl {
         query_interface: ComObject::<V, S>::query_interface,
         add_ref: ComObject::<V, S>::add_ref,
         release: ComObject::<V, S>::release,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct DummyState;
+
+    impl ComImpl for DummyState {
+        const IIDS: &'static [GUID] = &[];
+    }
+
+    #[repr(C)]
+    struct TestFourSlotVtbl {
+        unknown: IUnknownVtbl,
+        extra: unsafe extern "win64" fn(*mut c_void) -> u32,
+    }
+
+    impl super::sealed::Sealed for TestFourSlotVtbl {}
+    // SAFETY: `TestFourSlotVtbl` is a `#[repr(C)]` struct of 4 `extern "win64"` fn pointers.
+    unsafe impl ComVtable for TestFourSlotVtbl {}
+
+    unsafe extern "win64" fn dummy_extra(_this: *mut c_void) -> u32 {
+        42
+    }
+
+    static TEST_FOUR_SLOT_VTBL: TestFourSlotVtbl = TestFourSlotVtbl {
+        unknown: unknown_vtbl::<TestFourSlotVtbl, DummyState>(),
+        extra: dummy_extra,
+    };
+
+    static TEST_UNKNOWN_VTBL: IUnknownVtbl = unknown_vtbl::<IUnknownVtbl, DummyState>();
+
+    fn wrapper_add_one(slot: usize) -> usize {
+        slot.wrapping_add(1)
+    }
+
+    fn wrapper_xor_tag(slot: usize) -> usize {
+        slot ^ 0x1000
+    }
+
+    fn wrapper_returns_zero(_slot: usize) -> usize {
+        0
+    }
+
+    #[test]
+    fn wrap_vtbl_with_transforms_all_slots_and_caches_per_wrapper() {
+        let first = wrap_vtbl_with(&TEST_UNKNOWN_VTBL, wrapper_add_one);
+        let second = wrap_vtbl_with(&TEST_UNKNOWN_VTBL, wrapper_add_one);
+        assert_eq!(
+            first, second,
+            "repeated calls with the same (vtbl, wrapper) must hit cache"
+        );
+        assert_ne!(
+            first as usize, &TEST_UNKNOWN_VTBL as *const IUnknownVtbl as usize,
+            "wrapped vtable must be distinct from the static original"
+        );
+
+        let distinct = wrap_vtbl_with(&TEST_UNKNOWN_VTBL, wrapper_xor_tag);
+        assert_ne!(
+            first, distinct,
+            "distinct wrappers must not alias the same cached vtable"
+        );
+
+        // SAFETY: `first` and `distinct` point to valid boxed `IUnknownVtbl`-sized slot arrays.
+        unsafe {
+            let orig_slots = std::slice::from_raw_parts(
+                (&TEST_UNKNOWN_VTBL as *const IUnknownVtbl).cast::<usize>(),
+                3,
+            );
+            let first_slots = std::slice::from_raw_parts(first.cast::<usize>(), 3);
+            let distinct_slots = std::slice::from_raw_parts(distinct.cast::<usize>(), 3);
+            for i in 0..3 {
+                assert_eq!(first_slots[i], wrapper_add_one(orig_slots[i]));
+                assert_eq!(distinct_slots[i], wrapper_xor_tag(orig_slots[i]));
+            }
+        }
+
+        let fallback = wrap_vtbl_with(&TEST_UNKNOWN_VTBL, wrapper_returns_zero);
+        // SAFETY: `fallback` points to a valid boxed `IUnknownVtbl`-sized slot array.
+        unsafe {
+            let orig_slots = std::slice::from_raw_parts(
+                (&TEST_UNKNOWN_VTBL as *const IUnknownVtbl).cast::<usize>(),
+                3,
+            );
+            let fallback_slots = std::slice::from_raw_parts(fallback.cast::<usize>(), 3);
+            assert_eq!(
+                fallback_slots, orig_slots,
+                "zero return from wrapper must preserve original non-zero slot"
+            );
+        }
+    }
+
+    #[test]
+    fn wrap_vtbl_with_does_not_alias_prefix_at_same_address() {
+        assert_eq!(
+            (&TEST_FOUR_SLOT_VTBL as *const TestFourSlotVtbl as usize),
+            (&TEST_FOUR_SLOT_VTBL.unknown as *const IUnknownVtbl as usize),
+        );
+
+        let full_wrapped = wrap_vtbl_with(&TEST_FOUR_SLOT_VTBL, wrapper_add_one);
+        let prefix_wrapped = wrap_vtbl_with(&TEST_FOUR_SLOT_VTBL.unknown, wrapper_add_one);
+        assert_ne!(
+            full_wrapped as usize, prefix_wrapped as usize,
+            "full vtable and its IUnknownVtbl prefix at the same address must not alias in cache"
+        );
+
+        // SAFETY: `full_wrapped` has 4 slots and `prefix_wrapped` has 3 slots.
+        unsafe {
+            let orig_full = std::slice::from_raw_parts(
+                (&TEST_FOUR_SLOT_VTBL as *const TestFourSlotVtbl).cast::<usize>(),
+                4,
+            );
+            let wrapped_full = std::slice::from_raw_parts(full_wrapped.cast::<usize>(), 4);
+            let wrapped_prefix = std::slice::from_raw_parts(prefix_wrapped.cast::<usize>(), 3);
+            for i in 0..4 {
+                assert_eq!(wrapped_full[i], wrapper_add_one(orig_full[i]));
+            }
+            for i in 0..3 {
+                assert_eq!(wrapped_prefix[i], wrapper_add_one(orig_full[i]));
+            }
+        }
     }
 }

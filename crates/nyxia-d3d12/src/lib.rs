@@ -28,6 +28,7 @@ pub mod shader;
 pub mod types;
 
 pub use blob::{ID3DBlob, create_blob};
+pub use com::{ComVtable, ComVtableSlotWrapper, set_com_vtable_slot_wrapper};
 pub use device::{
     ID3D12Device, create_device, create_device_with_event_signaler, d3d12_create_device,
 };

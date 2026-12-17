@@ -170,6 +170,7 @@ pub(crate) fn run_boot_probe(
     let mut gpu_note = String::new();
     let d3d_ctx: Option<Arc<D3D12RuntimeContext>> =
         if matches!(stage, BootStage::Init | BootStage::Entry) {
+            nyxia_d3d12::set_com_vtable_slot_wrapper(nyxia_hle::tls_bridge::wrap_host_thunk);
             let explicit_gpu = device.is_some() || validation;
             match init_d3d12_runtime(&ctx, device, validation) {
                 Ok((runtime_ctx, adapter_name)) => {
@@ -847,6 +848,15 @@ fn collect_search_dirs(entry_path: &str) -> Vec<String> {
     }
 }
 
+/// Compute the relative virtual address (`rip - base`) when `rip` falls inside `[base, base + size)`.
+fn compute_host_rva(rip: usize, base: usize, size: usize) -> Option<usize> {
+    if base != 0 && size != 0 && rip >= base && rip < base.saturating_add(size) {
+        Some(rip - base)
+    } else {
+        None
+    }
+}
+
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod veh {
     use std::ffi::c_void;
@@ -859,6 +869,8 @@ mod veh {
     static VEH_HOST_TLS_SLOT0: AtomicUsize = AtomicUsize::new(0);
     static VEH_GUEST_TLS_BLOCK: AtomicUsize = AtomicUsize::new(0);
     static VEH_GUEST_TLS_INDEX: AtomicU32 = AtomicU32::new(0);
+    static VEH_HOST_IMAGE_BASE: AtomicUsize = AtomicUsize::new(0);
+    static VEH_HOST_IMAGE_SIZE: AtomicUsize = AtomicUsize::new(0);
     static HOST_FAULT_LOG_COUNT: AtomicU32 = AtomicU32::new(0);
 
     const MAX_HOST_FAULT_LOGS: u32 = 4;
@@ -965,6 +977,7 @@ mod veh {
         ) -> *mut c_void;
         fn RemoveVectoredExceptionHandler(handle: *mut c_void) -> u32;
         fn GetStdHandle(n_std_handle: u32) -> *mut c_void;
+        fn GetModuleHandleW(lp_module_name: *const u16) -> *mut c_void;
         fn VirtualQuery(
             lp_address: *const c_void,
             lp_buffer: *mut MemoryBasicInformation,
@@ -1142,11 +1155,21 @@ mod veh {
                     ctx.rip
                 );
             } else {
-                let _ = write!(
-                    cursor,
-                    "[nyxia-veh] host/external fault {name} (0x{code:08X}) rip=0x{:016X}",
-                    ctx.rip
-                );
+                let host_base = VEH_HOST_IMAGE_BASE.load(Ordering::Acquire);
+                let host_size = VEH_HOST_IMAGE_SIZE.load(Ordering::Acquire);
+                if let Some(host_rva) = super::compute_host_rva(rip, host_base, host_size) {
+                    let _ = write!(
+                        cursor,
+                        "[nyxia-veh] host/external fault {name} (0x{code:08X}) rip=0x{:016X} host_base=0x{host_base:016X} host_rva=0x{host_rva:X}",
+                        ctx.rip
+                    );
+                } else {
+                    let _ = write!(
+                        cursor,
+                        "[nyxia-veh] host/external fault {name} (0x{code:08X}) rip=0x{:016X}",
+                        ctx.rip
+                    );
+                }
             }
             if code == EXCEPTION_ACCESS_VIOLATION && num_params >= 2 {
                 let op = match record.exception_information[0] {
@@ -1197,6 +1220,48 @@ mod veh {
         EXCEPTION_CONTINUE_SEARCH
     }
 
+    pub(super) fn snapshot_host_image_bounds() -> (usize, usize) {
+        // SAFETY: `GetModuleHandleW(null)` returns the current executable's HMODULE (image base).
+        let base = unsafe { GetModuleHandleW(std::ptr::null()) as usize };
+        let size_of_image = (|| -> Option<usize> {
+            if base == 0 || !is_readable_range(base, 0x40) {
+                return None;
+            }
+            // SAFETY: `is_readable_range` confirmed `[base, base + 0x40)` is readable.
+            let mz = unsafe { std::ptr::read_unaligned(base as *const u16) };
+            if mz != 0x5A4D {
+                return None;
+            }
+            // SAFETY: `e_lfanew` is at offset `0x3C` within the validated 0x40-byte DOS header.
+            let e_lfanew =
+                unsafe { std::ptr::read_unaligned((base + 0x3C) as *const u32) } as usize;
+            let pe_header = base.checked_add(e_lfanew)?;
+            if !is_readable_range(pe_header, 0x58) {
+                return None;
+            }
+            // SAFETY: `is_readable_range` confirmed `[pe_header, pe_header + 0x58)` is readable.
+            let pe_sig = unsafe { std::ptr::read_unaligned(pe_header as *const u32) };
+            if pe_sig != 0x0000_4550 {
+                return None;
+            }
+            // SAFETY: Optional header magic is at `pe_header + 0x18`, within the 0x58-byte range.
+            let opt_magic = unsafe { std::ptr::read_unaligned((pe_header + 0x18) as *const u16) };
+            if opt_magic != 0x020B {
+                return None;
+            }
+            // SAFETY: `SizeOfImage` is at `pe_header + 0x50`, within the 0x58-byte range.
+            let size =
+                unsafe { std::ptr::read_unaligned((pe_header + 0x50) as *const u32) } as usize;
+            (size != 0).then_some(size)
+        })()
+        .unwrap_or(0);
+
+        let stored_base = if size_of_image != 0 { base } else { 0 };
+        VEH_HOST_IMAGE_BASE.store(stored_base, Ordering::Release);
+        VEH_HOST_IMAGE_SIZE.store(size_of_image, Ordering::Release);
+        (stored_base, size_of_image)
+    }
+
     pub(super) struct DiagnosticVehGuard {
         handle: *mut c_void,
     }
@@ -1204,6 +1269,7 @@ mod veh {
     impl DiagnosticVehGuard {
         pub(super) fn install() -> Self {
             reset_host_fault_log_count();
+            let _ = snapshot_host_image_bounds();
             // SAFETY: `diagnostic_veh_handler` has `extern "system"` ABI and never unwinds.
             let handle = unsafe { AddVectoredExceptionHandler(1, diagnostic_veh_handler) };
             Self { handle }
@@ -2098,6 +2164,36 @@ mod tests {
         assert!(
             !veh::try_claim_host_fault_log_slot(),
             "5th slot after reset should be rejected"
+        );
+    }
+
+    #[test]
+    fn compute_host_rva_checks_bounds() {
+        assert_eq!(
+            compute_host_rva(0x1400_0123, 0x1400_0000, 0x1_0000),
+            Some(0x123)
+        );
+        assert_eq!(
+            compute_host_rva(0x1400_0000, 0x1400_0000, 0x1_0000),
+            Some(0)
+        );
+        assert_eq!(compute_host_rva(0x1401_0000, 0x1400_0000, 0x1_0000), None);
+        assert_eq!(compute_host_rva(0x13FF_FFFF, 0x1400_0000, 0x1_0000), None);
+        assert_eq!(compute_host_rva(0x1400_0100, 0, 0x1_0000), None);
+        assert_eq!(compute_host_rva(0x1400_0100, 0x1400_0000, 0), None);
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    fn veh_snapshot_host_image_bounds_is_non_zero() {
+        let (base, size) = veh::snapshot_host_image_bounds();
+        assert_ne!(base, 0, "host image base must be non-zero");
+        assert_ne!(size, 0, "host image size must be non-zero");
+        let fn_addr = veh_snapshot_host_image_bounds_is_non_zero as *const () as usize;
+        assert!(
+            compute_host_rva(fn_addr, base, size).is_some(),
+            "test function address 0x{fn_addr:X} should fall inside host image [0x{base:X}, 0x{:X})",
+            base.saturating_add(size)
         );
     }
 }
