@@ -4,10 +4,10 @@ use std::time::Duration;
 
 use nyxia_os::{
     ALLOCATION_GRANULARITY, AddressWaitTable, EventResetMode, GamepadState, HostAudio, HostEvent,
-    HostInput, HostMutex, HostSemaphore, InputEvent, MemoryProtection, MultiWaitResult, OsError,
-    RingBufferAudio, ThreadConfig, ThreadPriority, VirtualInput, WaitResult, Waitable,
-    current_thread_name, default_clock, default_memory, default_page_watch, default_thread,
-    wait_multiple,
+    HostGamepadPoller, HostInput, HostMutex, HostSemaphore, InputEvent, MemoryProtection,
+    MultiWaitResult, OsError, RingBufferAudio, ThreadConfig, ThreadPriority, VirtualInput,
+    WaitResult, Waitable, current_thread_name, default_clock, default_memory, default_page_watch,
+    default_thread, merge_gamepad_with_keyboard, wait_multiple,
 };
 
 #[test]
@@ -499,4 +499,58 @@ fn wait_multiple_any_and_all_across_primitives_and_threads() {
     assert!(mtx.is_owned());
     mtx.release().unwrap();
     th.join().unwrap();
+}
+
+#[test]
+fn host_gamepad_poller_lifecycle_and_poll_slots() {
+    let poller = HostGamepadPoller::new();
+    let slots = poller.poll_slots();
+    assert_eq!(slots.len(), 4);
+    for slot in slots {
+        if !slot.connected {
+            assert_eq!(slot, GamepadState::default());
+        }
+    }
+    drop(poller);
+}
+
+#[test]
+fn merge_gamepad_with_keyboard_preserves_hw_analogs_and_ors_buttons() {
+    let hw = GamepadState {
+        connected: true,
+        packet_number: 42,
+        buttons: 0x1000, // A
+        left_trigger: 128,
+        right_trigger: 255,
+        thumb_lx: 12_345,
+        thumb_ly: -23_456,
+        thumb_rx: 500,
+        thumb_ry: -500,
+    };
+    let kb = GamepadState {
+        connected: true,
+        packet_number: 1,
+        buttons: 0x0100 | 0x0001, // LB + D-pad Up
+        left_trigger: 10,
+        right_trigger: 20,
+        thumb_lx: 111,
+        thumb_ly: 222,
+        thumb_rx: 333,
+        thumb_ry: 444,
+    };
+    let merged = merge_gamepad_with_keyboard(hw, kb);
+    assert!(merged.connected);
+    assert_eq!(merged.packet_number, 42);
+    assert_eq!(merged.buttons, 0x1101);
+    assert_eq!(merged.left_trigger, 128);
+    assert_eq!(merged.right_trigger, 255);
+    assert_eq!(merged.thumb_lx, 12_345);
+    assert_eq!(merged.thumb_ly, -23_456);
+    assert_eq!(merged.thumb_rx, 500);
+    assert_eq!(merged.thumb_ry, -500);
+
+    // When hw is disconnected, kb provides connected state, buttons, and analogs.
+    let disconnected_hw = GamepadState::default();
+    let kb_only = merge_gamepad_with_keyboard(disconnected_hw, kb);
+    assert_eq!(kb_only, kb);
 }

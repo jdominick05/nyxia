@@ -13,7 +13,7 @@ use egui::{
     Align2, Color32, ColorImage, CornerRadius, Image, Margin, ProgressBar, RichText, ScrollArea,
     Stroke, TextEdit, TextureHandle, TextureOptions, Ui, Vec2, ViewportBuilder, ViewportId, Window,
 };
-use nyxia_os::GamepadState;
+use nyxia_os::{GamepadState, HostGamepadPoller, MAX_GAMEPAD_SLOTS, merge_gamepad_with_keyboard};
 use nyxia_vfs::{SzvdOptions, TitleVfs, VfsDirEntry, VfsNodeKind};
 
 use crate::artwork::{self, DecodedArt};
@@ -78,6 +78,7 @@ pub struct TitleWindowSession {
     pub bench_report_running: bool,
     bench_report_rx: Option<std::sync::mpsc::Receiver<Result<BenchSuiteReport, String>>>,
     pub open_issue_status: Option<Result<String, String>>,
+    pub prev_gamepad_buttons: u32,
 }
 
 impl TitleWindowSession {
@@ -96,6 +97,7 @@ impl TitleWindowSession {
             bench_report_running: false,
             bench_report_rx: None,
             open_issue_status: None,
+            prev_gamepad_buttons: 0,
         }
     }
 }
@@ -203,6 +205,7 @@ pub struct NyxiaApp {
     // Deterministic capture mode disables background probing/timers for golden PNGs.
     deterministic: bool,
     applied_theme: Option<ThemeId>,
+    gamepad_poller: HostGamepadPoller,
 }
 
 impl NyxiaApp {
@@ -280,6 +283,7 @@ impl NyxiaApp {
             smoke_status: None,
             bundled_bench_path,
             deterministic: false,
+            gamepad_poller: HostGamepadPoller::new(),
         }
     }
 
@@ -387,6 +391,7 @@ impl NyxiaApp {
             bundled_bench_path: None,
             deterministic: true,
             applied_theme: None,
+            gamepad_poller: HostGamepadPoller::new(),
         }
     }
 
@@ -3156,6 +3161,21 @@ impl NyxiaApp {
         let mut frame_cap_mode = self.config.frame_cap_mode;
         let mut pending_frame_cap: Option<FrameCapMode> = None;
         let mut to_remove: Vec<usize> = Vec::new();
+        let hw_slots = if self.deterministic {
+            [GamepadState::default(); MAX_GAMEPAD_SLOTS]
+        } else {
+            self.gamepad_poller.poll_slots()
+        };
+        let single_window = self.title_windows.len() == 1;
+        let hw_connected_count = hw_slots.iter().filter(|s| s.connected).count();
+        let first_hw_slot = hw_slots.iter().position(|s| s.connected);
+        let input_badge_label = if hw_connected_count == 1 {
+            format!("Gamepad {}", first_hw_slot.unwrap_or(0) + 1)
+        } else if hw_connected_count > 1 {
+            format!("{hw_connected_count} Gamepads")
+        } else {
+            "Keyboard".to_string()
+        };
 
         for (idx, win) in self.title_windows.iter_mut().enumerate() {
             let mut close_requested = false;
@@ -3209,64 +3229,92 @@ impl NyxiaApp {
                     }
                 }
 
-                // Keyboard -> VirtualInput gamepad forwarding & Esc to stop
-                let mut buttons: u32 = 0;
+                // Physical XInput + Keyboard -> VirtualInput gamepad forwarding & Esc to stop
+                let mut kb_buttons: u32 = 0;
                 let mut direct_page: Option<BenchPage> = None;
-                vp_ctx.input(|i| {
-                    if i.key_pressed(egui::Key::Escape) {
-                        stop_clicked = true;
-                    }
-                    if i.key_pressed(egui::Key::Q) {
-                        buttons |= 0x0100; // LB
-                    }
-                    if i.key_pressed(egui::Key::E) {
-                        buttons |= 0x0200; // RB
-                    }
-                    if i.key_pressed(egui::Key::Num1) {
-                        direct_page = Some(BenchPage::Compute);
-                    } else if i.key_pressed(egui::Key::Num2) {
-                        direct_page = Some(BenchPage::Raster3d);
-                    } else if i.key_pressed(egui::Key::Num3) {
-                        direct_page = Some(BenchPage::Textures);
-                    } else if i.key_pressed(egui::Key::Num4) {
-                        direct_page = Some(BenchPage::Temporal);
-                    } else if i.key_pressed(egui::Key::Num5) {
-                        direct_page = Some(BenchPage::Io);
-                    } else if i.key_pressed(egui::Key::Num6) {
-                        direct_page = Some(BenchPage::BvhRt);
-                    }
-                    if i.key_down(egui::Key::ArrowUp) || i.key_down(egui::Key::W) {
-                        buttons |= 0x0001;
-                    }
-                    if i.key_down(egui::Key::ArrowDown) || i.key_down(egui::Key::S) {
-                        buttons |= 0x0002;
-                    }
-                    if i.key_down(egui::Key::ArrowLeft) || i.key_down(egui::Key::A) {
-                        buttons |= 0x0004;
-                    }
-                    if i.key_down(egui::Key::ArrowRight) || i.key_down(egui::Key::D) {
-                        buttons |= 0x0008;
-                    }
-                    if i.key_down(egui::Key::Space) {
-                        buttons |= 0x1000; // A
-                    }
-                    if i.key_down(egui::Key::Enter) {
-                        buttons |= 0x0010; // Start
-                    }
-                });
-                if let Some(p) = direct_page
-                    && let Some(bench_cfg) = &win.session.bench_settings
-                {
-                    bench_cfg
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .active_page = p;
+                let vp_focused = vp_ctx.input(|i| i.focused);
+                if vp_focused {
+                    vp_ctx.input(|i| {
+                        if i.key_pressed(egui::Key::Escape) {
+                            stop_clicked = true;
+                        }
+                        if i.key_pressed(egui::Key::Q) {
+                            kb_buttons |= 0x0100; // LB
+                        }
+                        if i.key_pressed(egui::Key::E) {
+                            kb_buttons |= 0x0200; // RB
+                        }
+                        if i.key_pressed(egui::Key::Num1) {
+                            direct_page = Some(BenchPage::Compute);
+                        } else if i.key_pressed(egui::Key::Num2) {
+                            direct_page = Some(BenchPage::Raster3d);
+                        } else if i.key_pressed(egui::Key::Num3) {
+                            direct_page = Some(BenchPage::Textures);
+                        } else if i.key_pressed(egui::Key::Num4) {
+                            direct_page = Some(BenchPage::Temporal);
+                        } else if i.key_pressed(egui::Key::Num5) {
+                            direct_page = Some(BenchPage::Io);
+                        } else if i.key_pressed(egui::Key::Num6) {
+                            direct_page = Some(BenchPage::BvhRt);
+                        }
+                        if i.key_down(egui::Key::ArrowUp) || i.key_down(egui::Key::W) {
+                            kb_buttons |= 0x0001;
+                        }
+                        if i.key_down(egui::Key::ArrowDown) || i.key_down(egui::Key::S) {
+                            kb_buttons |= 0x0002;
+                        }
+                        if i.key_down(egui::Key::ArrowLeft) || i.key_down(egui::Key::A) {
+                            kb_buttons |= 0x0004;
+                        }
+                        if i.key_down(egui::Key::ArrowRight) || i.key_down(egui::Key::D) {
+                            kb_buttons |= 0x0008;
+                        }
+                        if i.key_down(egui::Key::Space) {
+                            kb_buttons |= 0x1000; // A
+                        }
+                        if i.key_down(egui::Key::Enter) {
+                            kb_buttons |= 0x0010; // Start
+                        }
+                    });
                 }
-                win.session.set_gamepad_state(GamepadState {
-                    connected: true,
-                    buttons,
-                    ..Default::default()
-                });
+
+                if single_window || vp_focused {
+                    let kb_state = GamepadState {
+                        connected: true,
+                        buttons: kb_buttons,
+                        ..Default::default()
+                    };
+                    let merged_slot0 = merge_gamepad_with_keyboard(hw_slots[0], kb_state);
+                    let newly_pressed = merged_slot0.buttons & !win.prev_gamepad_buttons;
+                    win.prev_gamepad_buttons = merged_slot0.buttons;
+
+                    if let Some(bench_cfg) = &win.session.bench_settings {
+                        let mut cfg = bench_cfg.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(p) = direct_page {
+                            cfg.active_page = p;
+                        } else if newly_pressed & 0x0100 != 0 {
+                            cfg.active_page = cfg.active_page.prev();
+                        } else if newly_pressed & 0x0200 != 0 {
+                            cfg.active_page = cfg.active_page.next();
+                        }
+                    }
+
+                    if let Some(input) = win.session.input() {
+                        let _ = input.set_gamepad_state(0, merged_slot0);
+                        for (slot_idx, gp) in hw_slots.iter().enumerate().skip(1) {
+                            let _ = input.set_gamepad_state(slot_idx as u8, *gp);
+                        }
+                    }
+                } else {
+                    // Sync with current hardware buttons so a held LB/RB doesn't trigger
+                    // a spurious rising edge when this window regains focus.
+                    win.prev_gamepad_buttons = hw_slots[0].buttons;
+                    if let Some(input) = win.session.input() {
+                        for slot_idx in 0..MAX_GAMEPAD_SLOTS {
+                            let _ = input.set_gamepad_state(slot_idx as u8, GamepadState::default());
+                        }
+                    }
+                }
 
                 // Upload newest PresentedFrame into this window's TextureHandle
                 let latest = win.session.frame_sink.latest_frame();
@@ -3377,6 +3425,17 @@ impl NyxiaApp {
                             }
                             status_pill(ui, palette, &format!("Frames: {frame_count}"), false);
                             status_pill(ui, palette, &format!("FPS: {:.1}", win.fps_ema), false);
+                            if hw_connected_count > 0 {
+                                status_pill(ui, palette, &input_badge_label, false);
+                            } else {
+                                theme::pill_badge(
+                                    ui,
+                                    &input_badge_label,
+                                    palette.bg_card_elevated,
+                                    palette.text_secondary,
+                                    palette.border_subtle,
+                                );
+                            }
 
                             for cap in FrameCapMode::ALL {
                                 let active = frame_cap_mode == cap;
