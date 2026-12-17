@@ -1138,3 +1138,137 @@ fn xmem_virtual_alloc_reserve_commit_subrange_and_map_physical_pages() {
         assert!(ctx.virtual_free(base as usize, 0, MEM_RELEASE));
     }
 }
+
+#[test]
+fn xmem_virtual_alloc_normalizes_xbox_protection_flags_and_decommits_bitset() {
+    #[repr(C)]
+    #[derive(Default)]
+    struct TestMemoryBasicInformation {
+        base_address: usize,
+        allocation_base: usize,
+        allocation_protect: u32,
+        partition_id: u16,
+        _pad: u16,
+        region_size: usize,
+        state: u32,
+        protect: u32,
+        memory_type: u32,
+    }
+
+    const MEM_COMMIT: u32 = 0x1000;
+    const MEM_RESERVE: u32 = 0x2000;
+    const MEM_DECOMMIT: u32 = 0x4000;
+    const MEM_RELEASE: u32 = 0x8000;
+    const PAGE_READWRITE: u32 = 0x04;
+    const PAGE_WRITECOPY: u32 = 0x08;
+    const PAGE_EXECUTE_WRITECOPY: u32 = 0x80;
+    const PAGE_GUARD: u32 = 0x100;
+    const PAGE_NOCACHE: u32 = 0x200;
+    const PAGE_WRITECOMBINE: u32 = 0x400;
+    const RESERVE_SIZE: usize = 256 * 1024 * 1024;
+    const SUBRANGE_SIZE: usize = 65_536;
+
+    let dir = TempDir::new("xmem-prot");
+    let ctx = test_ctx(&dir);
+    let _guard = KernelContext::enter(&ctx);
+    let reg = make_registry();
+    let resolve = |name: &str| -> usize {
+        reg.resolve(
+            "xmem",
+            &ImportSymbol::Name {
+                hint: 0,
+                name: name.to_string(),
+            },
+        )
+        .unwrap_or_else(|| panic!("missing xmem!{name}"))
+    };
+
+    let xmem_valloc: unsafe extern "win64" fn(*mut c_void, usize, u32, u32) -> *mut c_void =
+        unsafe { std::mem::transmute(resolve("XMemVirtualAlloc")) };
+    let xmem_vquery: unsafe extern "win64" fn(
+        *const c_void,
+        *mut TestMemoryBasicInformation,
+        usize,
+    ) -> usize = unsafe { std::mem::transmute(resolve("XMemVirtualQuery")) };
+
+    unsafe {
+        let base = xmem_valloc(std::ptr::null_mut(), RESERVE_SIZE, 0x2040_2000, 0x21);
+        assert!(
+            !base.is_null(),
+            "256 MiB XMemVirtualAlloc reserve with Xbox flags 0x2040_2000 / 0x21 must succeed"
+        );
+
+        let mut mbi = TestMemoryBasicInformation::default();
+        let queried = xmem_vquery(
+            base.cast_const(),
+            &mut mbi,
+            std::mem::size_of::<TestMemoryBasicInformation>(),
+        );
+        assert_eq!(queried, std::mem::size_of::<TestMemoryBasicInformation>());
+        assert_eq!(mbi.base_address, base as usize);
+        assert_eq!(mbi.allocation_base, base as usize);
+        assert_eq!(mbi.state, MEM_RESERVE);
+        assert!(mbi.region_size >= RESERVE_SIZE);
+
+        let sub_commit = base.cast::<u8>().add(SUBRANGE_SIZE);
+        let committed = xmem_valloc(
+            sub_commit.cast(),
+            SUBRANGE_SIZE,
+            MEM_COMMIT,
+            PAGE_READWRITE | PAGE_WRITECOMBINE,
+        );
+        assert_eq!(committed, sub_commit.cast());
+
+        let mut commit_mbi = TestMemoryBasicInformation::default();
+        assert_eq!(
+            xmem_vquery(
+                sub_commit.cast_const().cast(),
+                &mut commit_mbi,
+                std::mem::size_of::<TestMemoryBasicInformation>(),
+            ),
+            std::mem::size_of::<TestMemoryBasicInformation>()
+        );
+        assert_eq!(commit_mbi.state, MEM_COMMIT);
+        assert_eq!(commit_mbi.allocation_base, base as usize);
+        assert_eq!(commit_mbi.region_size, SUBRANGE_SIZE);
+
+        sub_commit.write_volatile(0x42);
+        sub_commit.add(SUBRANGE_SIZE - 1).write_volatile(0x24);
+        assert_eq!(sub_commit.read_volatile(), 0x42);
+        assert_eq!(sub_commit.add(SUBRANGE_SIZE - 1).read_volatile(), 0x24);
+
+        assert!(ctx.virtual_free(sub_commit as usize, SUBRANGE_SIZE, MEM_DECOMMIT));
+        let mut decommit_mbi = TestMemoryBasicInformation::default();
+        assert_eq!(
+            xmem_vquery(
+                sub_commit.cast_const().cast(),
+                &mut decommit_mbi,
+                std::mem::size_of::<TestMemoryBasicInformation>(),
+            ),
+            std::mem::size_of::<TestMemoryBasicInformation>()
+        );
+        assert_eq!(decommit_mbi.state, MEM_RESERVE);
+        assert_eq!(decommit_mbi.base_address, base as usize);
+        assert!(decommit_mbi.region_size >= RESERVE_SIZE);
+
+        assert!(ctx.virtual_free(base as usize, 0, MEM_RELEASE));
+    }
+
+    // Verify Win32 modifier masking & copy-on-write mappings in KernelContext.
+    let mod_base = ctx.virtual_alloc(
+        0,
+        SUBRANGE_SIZE,
+        MEM_RESERVE | MEM_COMMIT,
+        PAGE_READWRITE | PAGE_NOCACHE | PAGE_WRITECOMBINE,
+    );
+    assert_ne!(mod_base, 0);
+    assert!(
+        ctx.virtual_protect(mod_base, SUBRANGE_SIZE, PAGE_WRITECOPY | PAGE_GUARD)
+            .is_ok()
+    );
+    assert!(
+        ctx.virtual_protect(mod_base, SUBRANGE_SIZE, PAGE_EXECUTE_WRITECOPY)
+            .is_ok()
+    );
+    assert!(ctx.virtual_free(mod_base, 0, MEM_RELEASE));
+}
