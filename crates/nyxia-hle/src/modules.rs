@@ -362,7 +362,49 @@ impl ModuleManager {
         invoke_tls: bool,
         invoke_dll_main: bool,
     ) -> HleResult<usize> {
+        let mut newly_loaded = Vec::new();
+        let mut incremented_existing = Vec::new();
+        let mut delay_visited = HashSet::new();
+        // SAFETY: caller guarantees mapped guest init code is valid Win64 code when enabled.
+        match unsafe {
+            self.resolve_delay_imports_transactional(
+                vfs,
+                memory,
+                module_name_or_path,
+                options,
+                invoke_tls,
+                invoke_dll_main,
+                &mut delay_visited,
+                &mut newly_loaded,
+                &mut incremented_existing,
+            )
+        } {
+            Ok(count) => Ok(count),
+            Err(err) => {
+                // SAFETY: caller guarantees mapped teardown callbacks are valid Win64 code.
+                unsafe { self.rollback_batch(&newly_loaded, &incremented_existing) };
+                Err(err)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn resolve_delay_imports_transactional(
+        &self,
+        vfs: &dyn TitleVfs,
+        memory: &Arc<dyn HostMemory>,
+        module_name_or_path: &str,
+        options: Option<LoadOptions>,
+        invoke_tls: bool,
+        invoke_dll_main: bool,
+        delay_visited: &mut HashSet<String>,
+        newly_loaded: &mut Vec<(String, Arc<LoadedImage>, bool)>,
+        incremented_existing: &mut Vec<String>,
+    ) -> HleResult<usize> {
         let canonical = normalize_module_name(file_name_part(module_name_or_path));
+        if !delay_visited.insert(canonical.clone()) {
+            return Ok(0);
+        }
         let (image, vfs_dir, default_opts) = {
             let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let rec = guard.modules.get(&canonical).ok_or_else(|| {
@@ -381,10 +423,6 @@ impl ModuleManager {
             return Ok(0);
         }
 
-        let inner_opts = LoadOptions {
-            resolve_delay_imports: false,
-            ..opts
-        };
         for dimp in &image.pe().delay_imports {
             let needs_load = {
                 let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -398,14 +436,17 @@ impl ModuleManager {
             if needs_load {
                 // SAFETY: caller guarantees mapped guest init code is valid Win64 code when enabled.
                 match unsafe {
-                    self.load_module_with_caller_dir(
+                    self.load_module_transactional(
                         vfs,
                         memory,
                         &dimp.name,
                         vfs_dir.as_deref(),
-                        Some(inner_opts),
+                        Some(opts),
                         invoke_tls,
                         invoke_dll_main,
+                        delay_visited,
+                        newly_loaded,
+                        incremented_existing,
                     )
                 } {
                     Ok(_) => {}
@@ -455,6 +496,46 @@ impl ModuleManager {
     ) -> HleResult<Arc<LoadedImage>> {
         let mut newly_loaded = Vec::new();
         let mut incremented_existing = Vec::new();
+        let mut delay_visited = HashSet::new();
+        // SAFETY: caller guarantees mapped guest init code is valid Win64 code when enabled.
+        match unsafe {
+            self.load_module_transactional(
+                vfs,
+                memory,
+                guest_path_or_name,
+                caller_dir,
+                options,
+                invoke_tls,
+                invoke_dll_main,
+                &mut delay_visited,
+                &mut newly_loaded,
+                &mut incremented_existing,
+            )
+        } {
+            Ok(img) => Ok(img),
+            Err(err) => {
+                // SAFETY: caller guarantees mapped teardown callbacks are valid Win64 code.
+                unsafe { self.rollback_batch(&newly_loaded, &incremented_existing) };
+                Err(err)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn load_module_transactional(
+        &self,
+        vfs: &dyn TitleVfs,
+        memory: &Arc<dyn HostMemory>,
+        guest_path_or_name: &str,
+        caller_dir: Option<&str>,
+        options: Option<LoadOptions>,
+        invoke_tls: bool,
+        invoke_dll_main: bool,
+        delay_visited: &mut HashSet<String>,
+        newly_loaded: &mut Vec<(String, Arc<LoadedImage>, bool)>,
+        incremented_existing: &mut Vec<String>,
+    ) -> HleResult<Arc<LoadedImage>> {
+        let batch_start = newly_loaded.len();
         let opts = options.unwrap_or_else(|| {
             self.state
                 .lock()
@@ -472,7 +553,7 @@ impl ModuleManager {
                 guard.search_dirs.clone()
             };
             let mut stack = Vec::new();
-            match self.load_recursive(
+            self.load_recursive(
                 vfs,
                 memory,
                 guest_path_or_name,
@@ -481,21 +562,14 @@ impl ModuleManager {
                 eager_opts,
                 true,
                 &mut stack,
-                &mut newly_loaded,
-                &mut incremented_existing,
-            ) {
-                Ok(img) => img,
-                Err(e) => {
-                    // SAFETY: `newly_loaded` has not been attached yet; rollback removes records & restores refcounts.
-                    unsafe { self.rollback_batch(&newly_loaded, &incremented_existing) };
-                    return Err(e);
-                }
-            }
+                newly_loaded,
+                incremented_existing,
+            )?
         };
 
         // Run static TLS callbacks and DllMain(DLL_PROCESS_ATTACH) in topological order
         // outside the module locks so callbacks may call LoadLibrary/GetModuleHandle/TlsAlloc.
-        for idx in 0..newly_loaded.len() {
+        for idx in batch_start..newly_loaded.len() {
             let (ref canonical, ref image, is_dll) = newly_loaded[idx];
             {
                 let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -537,38 +611,34 @@ impl ModuleManager {
                         rec.run_dll_main_on_detach = invoke_dll_main && is_dll;
                     }
                 }
-                Ok(false) | Err(_) => {
-                    // Roll back ALL newly loaded modules in this batch (detaching any already-attached
-                    // ones in reverse order) and restore refcounts on pre-existing dependencies.
-                    // SAFETY: caller guarantees mapped teardown callbacks are valid Win64 code.
-                    unsafe { self.rollback_batch(&newly_loaded, &incremented_existing) };
-                    return match attach_res {
-                        Err(e) => Err(e),
-                        Ok(false) => Err(HleError::InvalidPe(format!(
-                            "DllMain(DLL_PROCESS_ATTACH) returned FALSE for '{canonical}'"
-                        ))),
-                        Ok(true) => unreachable!(),
-                    };
+                Ok(false) => {
+                    return Err(HleError::InvalidPe(format!(
+                        "DllMain(DLL_PROCESS_ATTACH) returned FALSE for '{canonical}'"
+                    )));
                 }
+                Err(e) => return Err(e),
             }
         }
 
         if opts.resolve_delay_imports {
-            for (canonical, _, _) in &newly_loaded {
+            let batch_names: Vec<String> = newly_loaded[batch_start..]
+                .iter()
+                .map(|(canonical, _, _)| canonical.clone())
+                .collect();
+            for canonical in batch_names {
                 // SAFETY: caller guarantees mapped guest init code is valid Win64 code when enabled.
-                if let Err(err) = unsafe {
-                    self.resolve_delay_imports_for_module_with_flags(
+                unsafe {
+                    self.resolve_delay_imports_transactional(
                         vfs,
                         memory,
-                        canonical,
+                        &canonical,
                         Some(opts),
                         invoke_tls,
                         invoke_dll_main,
-                    )
-                } {
-                    // SAFETY: caller guarantees mapped teardown callbacks are valid Win64 code.
-                    unsafe { self.rollback_batch(&newly_loaded, &incremented_existing) };
-                    return Err(err);
+                        delay_visited,
+                        newly_loaded,
+                        incremented_existing,
+                    )?;
                 }
             }
         }

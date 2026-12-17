@@ -799,6 +799,56 @@ fn live_boot_explicit_delay_load_and_dllmain_false_rollback() {
     assert_eq!(modules.total_runtime_functions(), 0);
     // dep.dll attached (TLS + DllMain), fail.dll returned FALSE, dep.dll rolled back (TLS + DllMain detach).
     assert_eq!(take_events(), vec![0x1001, 0x2001, 0x5001, 0x1000, 0x2000]);
+
+    // 3. Delay-phase rollback test: delay_dep.dll attaches first, then patching a missing
+    //    delay-load symbol fails -> all eager + delay modules must detach and unregister.
+    let (exe_base_bytes, dep_base_bytes, delay_base_bytes) = build_multi_module_images();
+    let _ = exe_base_bytes;
+    let mut exe_bad_delay = PeBuilder::new(0x1_4000_0000, false);
+    let iats = exe_bad_delay.add_imports(&[
+        ("dep.dll", &["dep_transform"]),
+        ("test_hle.dll", &["record_event"]),
+    ]);
+    let _ = exe_bad_delay.add_delay_imports(&[
+        ("delay_dep.dll", &["delay_add"]),
+        ("delay_dep.dll", &["missing_delay_symbol"]),
+    ]);
+    let tls_code = encode_event_callback_stub(0x1000, iats[1][0], 0x4000, 1);
+    let tls_rva = exe_bad_delay.write_text_at(0x000, &tls_code);
+    exe_bad_delay.add_tls_callbacks(&[tls_rva]);
+
+    let src3 = dir.path().join("case3");
+    fs::create_dir_all(&src3).unwrap();
+    fs::write(src3.join("app.exe"), exe_bad_delay.finish()).unwrap();
+    fs::write(src3.join("dep.dll"), dep_base_bytes).unwrap();
+    fs::write(src3.join("delay_dep.dll"), delay_base_bytes).unwrap();
+    let vfs3 = LooseDirVfs::open(&src3).unwrap();
+
+    let err = unsafe {
+        modules
+            .boot_from_vfs(
+                &vfs3,
+                &mem,
+                "app.exe",
+                BootOptions {
+                    resolve_delay_imports: true,
+                    invoke_tls_callbacks: true,
+                    invoke_dll_main: true,
+                    load_options: LoadOptions::default(),
+                },
+            )
+            .unwrap_err()
+    };
+    assert!(matches!(err, HleError::UnresolvedImport { .. }));
+    assert_eq!(modules.loaded_count(), 0);
+    assert_eq!(modules.total_runtime_functions(), 0);
+    assert_eq!(
+        take_events(),
+        vec![
+            0x1001, 0x2001, 0x4001, 0x3001, // attach dep, app TLS, delay_dep
+            0x3000, 0x4000, 0x1000, 0x2000, // reverse detach delay_dep, app TLS, dep
+        ]
+    );
 }
 
 #[test]

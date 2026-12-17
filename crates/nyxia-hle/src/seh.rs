@@ -186,7 +186,7 @@ pub fn register_loaded_image(image: &LoadedImage) -> SehRegistrationGuard {
             && pdata_ptr.is_multiple_of(RUNTIME_FUNCTION_ALIGN)
             && let Ok(entry_count) = u32::try_from(pdata_size / RUNTIME_FUNCTION_SIZE)
             && entry_count > 0
-            && image.runtime_function_count() == entry_count as usize
+            && image.runtime_function_count() > 0
         {
             // SAFETY: `LoadedImage` commits `[base, base + image_size)` for its lifetime,
             // and we verified `pdata_ptr..pdata_ptr + pdata_size` lies within it and is aligned.
