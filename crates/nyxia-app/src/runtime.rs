@@ -77,16 +77,22 @@ thread_local! {
         const { RefCell::new(None) };
 }
 
-extern "win64" fn guest_paced_sleep(_ms: u32) {
-    PACED_CLOCK.with(|slot| {
+extern "win64" fn guest_paced_sleep(ms: u32) {
+    if ms != 16 {
+        if ms > 0 {
+            std::thread::sleep(Duration::from_millis(u64::from(ms)));
+        }
+        return;
+    }
+    let handled = PACED_CLOCK.with(|slot| {
         let mut guard = slot.borrow_mut();
         let Some((clock, cap_atomic, next_deadline)) = guard.as_mut() else {
-            return;
+            return false;
         };
         let mode = frame_cap_from_u8(cap_atomic.load(Ordering::Acquire));
         let interval = mode.target_interval_ns();
         if interval == 0 {
-            return;
+            return true;
         }
         *next_deadline += interval;
         let now = clock.now_nanos();
@@ -101,7 +107,11 @@ extern "win64" fn guest_paced_sleep(_ms: u32) {
         } else {
             *next_deadline = now;
         }
+        true
     });
+    if !handled && ms > 0 {
+        std::thread::sleep(Duration::from_millis(u64::from(ms)));
+    }
 }
 
 pub const DEMO_WIDTH: u32 = 256;
@@ -500,6 +510,7 @@ fn run_session_inner(
     state: &Arc<Mutex<RuntimeState>>,
     frame_cap: &Arc<AtomicU8>,
 ) -> Result<()> {
+    let is_homebrew = title_path.is_none();
     let _temp_guard: Option<TempDir>;
     let vfs: Arc<LayeredVfs> = if let Some(path) = title_path {
         _temp_guard = None;
@@ -571,11 +582,13 @@ fn run_session_inner(
     for &(module, symbol, addr) in d3d12_export_table() {
         kernel.modules().register_export(module, symbol, addr);
     }
-    kernel.modules().register_export(
-        "kernelbase.dll",
-        "Sleep",
-        guest_paced_sleep as *const () as usize,
-    );
+    if is_homebrew {
+        kernel.modules().register_export(
+            "kernelbase.dll",
+            "Sleep",
+            guest_paced_sleep as *const () as usize,
+        );
+    }
     PACED_CLOCK.with(|slot| {
         *slot.borrow_mut() = Some((Arc::clone(&clock), Arc::clone(frame_cap), clock.now_nanos()));
     });
