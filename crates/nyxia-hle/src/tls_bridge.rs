@@ -60,6 +60,20 @@ pub fn wrap_host_thunks<'a>(addrs: impl IntoIterator<Item = &'a mut usize>) {
     }
 }
 
+/// Wrap all non-null `usize`-sized function pointer slots in a `#[repr(C)]` COM vtable.
+///
+/// # Safety
+///
+/// `T` must be a `#[repr(C)]` struct whose fields are exclusively function pointers
+/// (`usize`-sized).
+pub(crate) unsafe fn wrap_vtbl_slots<T>(vtbl: &mut T) {
+    debug_assert_eq!(std::mem::size_of::<T>() % std::mem::size_of::<usize>(), 0);
+    let count = std::mem::size_of::<T>() / std::mem::size_of::<usize>();
+    // SAFETY: Caller guarantees `T` is a `#[repr(C)]` struct of `usize`-sized fn pointers.
+    let slots = unsafe { std::slice::from_raw_parts_mut((vtbl as *mut T).cast::<usize>(), count) };
+    wrap_host_thunks(slots.iter_mut());
+}
+
 /// RAII scope that activates the calling thread's guest `gs:[0x58]` table
 /// (`guest_tls_ptr`) immediately before jumping from host Rust into guest
 /// x86-64 code, and restores `host_tls_ptr` (plus `ret_sp`) on drop — including
@@ -69,8 +83,6 @@ pub struct GuestTlsExecScope {
     frame: *mut win64::ThreadTlsSwapFrame,
     #[cfg(all(windows, target_arch = "x86_64"))]
     prev_in_guest: usize,
-    #[cfg(all(windows, target_arch = "x86_64"))]
-    prev_ret_sp: usize,
     #[cfg(all(windows, target_arch = "x86_64"))]
     active: bool,
 }
@@ -98,7 +110,6 @@ impl Drop for GuestTlsExecScope {
             // SAFETY: `self.frame` was read from `gs:[NYXIA_SWAP_TEB_OFFSET]` on this
             // thread and remains pinned in `GUARD_STACK` for the lifetime of the guard.
             unsafe {
-                (*self.frame).ret_sp = self.prev_ret_sp;
                 (*self.frame).in_guest = self.prev_in_guest;
                 let ptr = if self.prev_in_guest != 0 {
                     (*self.frame).guest_tls_ptr
@@ -120,7 +131,6 @@ pub(crate) mod win64 {
 
     use super::GuestTlsExecScope;
 
-    pub const RET_STACK_CAPACITY: usize = 256;
     const TEB_TLS_SLOTS_OFFSET: u32 = 0x1480;
     const INLINE_TEB_TLS_LIMIT: u32 = 64;
     const TLS_OUT_OF_INDEXES: u32 = 0xFFFF_FFFF;
@@ -173,18 +183,12 @@ pub(crate) mod win64 {
         pub host_tls_ptr: *mut *mut u8,
         pub guest_tls_ptr: *mut *mut u8,
         pub in_guest: usize,
-        pub ret_sp: usize,
-        pub scratch: usize,
-        pub ret_stack: [usize; RET_STACK_CAPACITY],
     }
 
     const _: () = {
         assert!(core::mem::offset_of!(ThreadTlsSwapFrame, host_tls_ptr) == 0x00);
         assert!(core::mem::offset_of!(ThreadTlsSwapFrame, guest_tls_ptr) == 0x08);
         assert!(core::mem::offset_of!(ThreadTlsSwapFrame, in_guest) == 0x10);
-        assert!(core::mem::offset_of!(ThreadTlsSwapFrame, ret_sp) == 0x18);
-        assert!(core::mem::offset_of!(ThreadTlsSwapFrame, scratch) == 0x20);
-        assert!(core::mem::offset_of!(ThreadTlsSwapFrame, ret_stack) == 0x28);
     };
 
     impl ThreadTlsSwapFrame {
@@ -194,17 +198,17 @@ pub(crate) mod win64 {
                 host_tls_ptr,
                 guest_tls_ptr,
                 in_guest: 0,
-                ret_sp: 0,
-                scratch: 0,
-                ret_stack: [0; RET_STACK_CAPACITY],
             }
         }
     }
 
     core::arch::global_asm!(
         ".globl nyxia_guest_to_host_bridge",
-        ".globl nyxia_host_to_guest_return",
+        ".seh_proc nyxia_guest_to_host_bridge",
         "nyxia_guest_to_host_bridge:",
+        "    sub rsp, 0x58",
+        "    .seh_stackalloc 0x58",
+        "    .seh_endprologue",
         "    mov eax, dword ptr [rip + NYXIA_SWAP_TEB_OFFSET]",
         "    test eax, eax",
         "    jz 2f",
@@ -213,35 +217,33 @@ pub(crate) mod win64 {
         "    jz 2f",
         "    cmp qword ptr [r11 + 0x10], 0",
         "    je 2f",
-        "    mov rax, qword ptr [r11 + 0x18]",
-        "    cmp rax, 256",
-        "    jae 3f",
-        "    mov qword ptr [r11 + 0x20], rcx",
-        "    mov rcx, qword ptr [rsp]",
-        "    mov qword ptr [r11 + rax*8 + 0x28], rcx",
-        "    inc rax",
-        "    mov qword ptr [r11 + 0x18], rax",
-        "    lea rcx, [rip + nyxia_host_to_guest_return]",
-        "    mov qword ptr [rsp], rcx",
-        "    mov rcx, qword ptr [r11 + 0x20]",
+        "    mov rax, qword ptr [rsp + 0x80]",
+        "    mov qword ptr [rsp + 0x20], rax",
+        "    mov rax, qword ptr [rsp + 0x88]",
+        "    mov qword ptr [rsp + 0x28], rax",
+        "    mov rax, qword ptr [rsp + 0x90]",
+        "    mov qword ptr [rsp + 0x30], rax",
+        "    mov rax, qword ptr [rsp + 0x98]",
+        "    mov qword ptr [rsp + 0x38], rax",
+        "    mov rax, qword ptr [rsp + 0xA0]",
+        "    mov qword ptr [rsp + 0x40], rax",
+        "    mov rax, qword ptr [rsp + 0xA8]",
+        "    mov qword ptr [rsp + 0x48], rax",
         "    mov qword ptr [r11 + 0x10], 0",
         "    mov rax, qword ptr [r11 + 0x00]",
         "    mov qword ptr gs:[0x58], rax",
-        "2:",
-        "    jmp r10",
-        "3:",
-        "    ud2",
-        "nyxia_host_to_guest_return:",
+        "    call r10",
         "    mov r10d, dword ptr [rip + NYXIA_SWAP_TEB_OFFSET]",
         "    mov r11, qword ptr gs:[r10]",
         "    mov r10, qword ptr [r11 + 0x08]",
         "    mov qword ptr [r11 + 0x10], 1",
         "    mov qword ptr gs:[0x58], r10",
-        "    mov r10, qword ptr [r11 + 0x18]",
-        "    dec r10",
-        "    mov qword ptr [r11 + 0x18], r10",
-        "    mov r10, qword ptr [r11 + r10*8 + 0x28]",
+        "    add rsp, 0x58",
+        "    ret",
+        "2:",
+        "    add rsp, 0x58",
         "    jmp r10",
+        ".seh_endproc",
     );
 
     unsafe extern "C" {
@@ -307,7 +309,6 @@ pub(crate) mod win64 {
             return GuestTlsExecScope {
                 frame: std::ptr::null_mut(),
                 prev_in_guest: 0,
-                prev_ret_sp: 0,
                 active: false,
             };
         }
@@ -317,18 +318,15 @@ pub(crate) mod win64 {
                 return GuestTlsExecScope {
                     frame: std::ptr::null_mut(),
                     prev_in_guest: 0,
-                    prev_ret_sp: 0,
                     active: false,
                 };
             }
             let prev_in_guest = (*frame).in_guest;
-            let prev_ret_sp = (*frame).ret_sp;
             (*frame).in_guest = 1;
             crate::tls::write_gs_tls_pointer((*frame).guest_tls_ptr);
             GuestTlsExecScope {
                 frame,
                 prev_in_guest,
-                prev_ret_sp,
                 active: true,
             }
         }
@@ -370,7 +368,9 @@ pub(crate) mod win64 {
                 .last()
                 .is_none_or(|s| s.is_rx || s.used + STUB_SIZE > PAGE_SIZE);
             if need_new_slab {
-                self.seal_active_slab();
+                if !self.seal_active_slab() {
+                    return real_addr;
+                }
                 // SAFETY: Allocates one committed RW page for W^X trampoline emission.
                 // Never downgrade an already-sealed RX slab to RW because another thread
                 // may be concurrently executing a stub on that page.
@@ -382,10 +382,9 @@ pub(crate) mod win64 {
                         PAGE_READWRITE,
                     )
                 };
-                assert!(
-                    !page.is_null(),
-                    "VirtualAlloc failed for TLS trampoline slab"
-                );
+                if page.is_null() {
+                    return real_addr;
+                }
                 self.slabs.push(Slab {
                     base: page.cast::<u8>(),
                     used: 0,
@@ -429,12 +428,12 @@ pub(crate) mod win64 {
             stub_addr
         }
 
-        fn seal_active_slab(&mut self) {
+        fn seal_active_slab(&mut self) -> bool {
             let Some(slab) = self.slabs.last_mut() else {
-                return;
+                return true;
             };
             if slab.is_rx {
-                return;
+                return true;
             }
             let mut old_prot = 0u32;
             // SAFETY: `slab.base` is a 4 KiB committed page owned by `TrampolinePool`.
@@ -446,12 +445,15 @@ pub(crate) mod win64 {
                     &mut old_prot,
                 )
             };
-            assert!(ok != 0, "VirtualProtect(RX) failed on TLS trampoline slab");
+            if ok == 0 {
+                return false;
+            }
             // SAFETY: Flush instruction cache for the newly written trampoline page.
             unsafe {
                 FlushInstructionCache(GetCurrentProcess(), slab.base.cast::<c_void>(), slab.used);
             }
             slab.is_rx = true;
+            true
         }
     }
 

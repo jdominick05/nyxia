@@ -562,7 +562,7 @@ unsafe extern "win64" fn xa2_create_source_voice(
         .fetch_add(1, Ordering::Relaxed);
 
     let voice = Box::new(SourceVoiceObject {
-        lp_vtbl: &SOURCE_VOICE_VTBL,
+        lp_vtbl: source_voice_vtbl(),
         details: XAudio2VoiceDetails {
             creation_flags: flags,
             active_flags: flags,
@@ -600,7 +600,7 @@ unsafe extern "win64" fn xa2_create_submix_voice(
     // SAFETY: `this` is a valid `XAudio2Object`.
     let obj = unsafe { &*(this as *const XAudio2Object) };
     let voice = Box::new(MasteringVoiceObject {
-        lp_vtbl: &MASTERING_VOICE_VTBL,
+        lp_vtbl: mastering_voice_vtbl(),
         details: XAudio2VoiceDetails {
             creation_flags: flags,
             active_flags: flags,
@@ -637,7 +637,7 @@ unsafe extern "win64" fn xa2_create_mastering_voice(
     // SAFETY: `this` is a valid `XAudio2Object`.
     let obj = unsafe { &*(this as *const XAudio2Object) };
     let voice = Box::new(MasteringVoiceObject {
-        lp_vtbl: &MASTERING_VOICE_VTBL,
+        lp_vtbl: mastering_voice_vtbl(),
         details: XAudio2VoiceDetails {
             creation_flags: flags,
             active_flags: flags,
@@ -715,21 +715,29 @@ unsafe extern "win64" fn xa2_set_debug_configuration(
 ) {
 }
 
-static XAUDIO2_VTBL: IXAudio2Vtbl = IXAudio2Vtbl {
-    query_interface: xa2_query_interface,
-    add_ref: xa2_add_ref,
-    release: xa2_release,
-    register_for_callbacks: xa2_register_for_callbacks,
-    unregister_for_callbacks: xa2_unregister_for_callbacks,
-    create_source_voice: xa2_create_source_voice,
-    create_submix_voice: xa2_create_submix_voice,
-    create_mastering_voice: xa2_create_mastering_voice,
-    start_engine: xa2_start_engine,
-    stop_engine: xa2_stop_engine,
-    commit_changes: xa2_commit_changes,
-    get_performance_data: xa2_get_performance_data,
-    set_debug_configuration: xa2_set_debug_configuration,
-};
+fn xaudio2_vtbl() -> &'static IXAudio2Vtbl {
+    static VTBL: std::sync::OnceLock<IXAudio2Vtbl> = std::sync::OnceLock::new();
+    VTBL.get_or_init(|| {
+        let mut v = IXAudio2Vtbl {
+            query_interface: xa2_query_interface,
+            add_ref: xa2_add_ref,
+            release: xa2_release,
+            register_for_callbacks: xa2_register_for_callbacks,
+            unregister_for_callbacks: xa2_unregister_for_callbacks,
+            create_source_voice: xa2_create_source_voice,
+            create_submix_voice: xa2_create_submix_voice,
+            create_mastering_voice: xa2_create_mastering_voice,
+            start_engine: xa2_start_engine,
+            stop_engine: xa2_stop_engine,
+            commit_changes: xa2_commit_changes,
+            get_performance_data: xa2_get_performance_data,
+            set_debug_configuration: xa2_set_debug_configuration,
+        };
+        // SAFETY: `IXAudio2Vtbl` is a `#[repr(C)]` struct of fn pointers.
+        unsafe { crate::tls_bridge::wrap_vtbl_slots(&mut v) };
+        v
+    })
+}
 
 // ============================================================================
 // Common IXAudio2Voice stubs + Mastering/Source methods
@@ -925,30 +933,38 @@ unsafe extern "win64" fn master_get_channel_mask(
     S_OK
 }
 
-static MASTERING_VOICE_VTBL: IXAudio2MasteringVoiceVtbl = IXAudio2MasteringVoiceVtbl {
-    base: IXAudio2VoiceVtbl {
-        get_voice_details: master_get_voice_details,
-        set_output_voices: voice_set_output_voices,
-        set_effect_chain: voice_set_effect_chain,
-        enable_effect: voice_enable_effect,
-        disable_effect: voice_disable_effect,
-        get_effect_state: voice_get_effect_state,
-        set_effect_parameters: voice_set_effect_parameters,
-        get_effect_parameters: voice_get_effect_parameters,
-        set_filter_parameters: voice_set_filter_parameters,
-        get_filter_parameters: voice_get_filter_parameters,
-        set_output_filter_parameters: voice_set_output_filter_parameters,
-        get_output_filter_parameters: voice_get_output_filter_parameters,
-        set_volume: master_set_volume,
-        get_volume: master_get_volume,
-        set_channel_volumes: voice_set_channel_volumes,
-        get_channel_volumes: voice_get_channel_volumes,
-        set_output_matrix: voice_set_output_matrix,
-        get_output_matrix: voice_get_output_matrix,
-        destroy_voice: master_destroy_voice,
-    },
-    get_channel_mask: master_get_channel_mask,
-};
+fn mastering_voice_vtbl() -> &'static IXAudio2MasteringVoiceVtbl {
+    static VTBL: std::sync::OnceLock<IXAudio2MasteringVoiceVtbl> = std::sync::OnceLock::new();
+    VTBL.get_or_init(|| {
+        let mut v = IXAudio2MasteringVoiceVtbl {
+            base: IXAudio2VoiceVtbl {
+                get_voice_details: master_get_voice_details,
+                set_output_voices: voice_set_output_voices,
+                set_effect_chain: voice_set_effect_chain,
+                enable_effect: voice_enable_effect,
+                disable_effect: voice_disable_effect,
+                get_effect_state: voice_get_effect_state,
+                set_effect_parameters: voice_set_effect_parameters,
+                get_effect_parameters: voice_get_effect_parameters,
+                set_filter_parameters: voice_set_filter_parameters,
+                get_filter_parameters: voice_get_filter_parameters,
+                set_output_filter_parameters: voice_set_output_filter_parameters,
+                get_output_filter_parameters: voice_get_output_filter_parameters,
+                set_volume: master_set_volume,
+                get_volume: master_get_volume,
+                set_channel_volumes: voice_set_channel_volumes,
+                get_channel_volumes: voice_get_channel_volumes,
+                set_output_matrix: voice_set_output_matrix,
+                get_output_matrix: voice_get_output_matrix,
+                destroy_voice: master_destroy_voice,
+            },
+            get_channel_mask: master_get_channel_mask,
+        };
+        // SAFETY: `IXAudio2MasteringVoiceVtbl` is a `#[repr(C)]` struct of fn pointers.
+        unsafe { crate::tls_bridge::wrap_vtbl_slots(&mut v) };
+        v
+    })
+}
 
 // SourceVoice specifics
 unsafe extern "win64" fn source_get_voice_details(
@@ -1162,39 +1178,47 @@ unsafe extern "win64" fn source_set_source_sample_rate(
     S_OK
 }
 
-static SOURCE_VOICE_VTBL: IXAudio2SourceVoiceVtbl = IXAudio2SourceVoiceVtbl {
-    base: IXAudio2VoiceVtbl {
-        get_voice_details: source_get_voice_details,
-        set_output_voices: voice_set_output_voices,
-        set_effect_chain: voice_set_effect_chain,
-        enable_effect: voice_enable_effect,
-        disable_effect: voice_disable_effect,
-        get_effect_state: voice_get_effect_state,
-        set_effect_parameters: voice_set_effect_parameters,
-        get_effect_parameters: voice_get_effect_parameters,
-        set_filter_parameters: voice_set_filter_parameters,
-        get_filter_parameters: voice_get_filter_parameters,
-        set_output_filter_parameters: voice_set_output_filter_parameters,
-        get_output_filter_parameters: voice_get_output_filter_parameters,
-        set_volume: source_set_volume,
-        get_volume: source_get_volume,
-        set_channel_volumes: voice_set_channel_volumes,
-        get_channel_volumes: voice_get_channel_volumes,
-        set_output_matrix: voice_set_output_matrix,
-        get_output_matrix: voice_get_output_matrix,
-        destroy_voice: source_destroy_voice,
-    },
-    start: source_start,
-    stop: source_stop,
-    submit_source_buffer: source_submit_source_buffer,
-    flush_source_buffers: source_flush_source_buffers,
-    discontinuity: source_discontinuity,
-    exit_loop: source_exit_loop,
-    get_state: source_get_state,
-    set_frequency_ratio: source_set_frequency_ratio,
-    get_frequency_ratio: source_get_frequency_ratio,
-    set_source_sample_rate: source_set_source_sample_rate,
-};
+fn source_voice_vtbl() -> &'static IXAudio2SourceVoiceVtbl {
+    static VTBL: std::sync::OnceLock<IXAudio2SourceVoiceVtbl> = std::sync::OnceLock::new();
+    VTBL.get_or_init(|| {
+        let mut v = IXAudio2SourceVoiceVtbl {
+            base: IXAudio2VoiceVtbl {
+                get_voice_details: source_get_voice_details,
+                set_output_voices: voice_set_output_voices,
+                set_effect_chain: voice_set_effect_chain,
+                enable_effect: voice_enable_effect,
+                disable_effect: voice_disable_effect,
+                get_effect_state: voice_get_effect_state,
+                set_effect_parameters: voice_set_effect_parameters,
+                get_effect_parameters: voice_get_effect_parameters,
+                set_filter_parameters: voice_set_filter_parameters,
+                get_filter_parameters: voice_get_filter_parameters,
+                set_output_filter_parameters: voice_set_output_filter_parameters,
+                get_output_filter_parameters: voice_get_output_filter_parameters,
+                set_volume: source_set_volume,
+                get_volume: source_get_volume,
+                set_channel_volumes: voice_set_channel_volumes,
+                get_channel_volumes: voice_get_channel_volumes,
+                set_output_matrix: voice_set_output_matrix,
+                get_output_matrix: voice_get_output_matrix,
+                destroy_voice: source_destroy_voice,
+            },
+            start: source_start,
+            stop: source_stop,
+            submit_source_buffer: source_submit_source_buffer,
+            flush_source_buffers: source_flush_source_buffers,
+            discontinuity: source_discontinuity,
+            exit_loop: source_exit_loop,
+            get_state: source_get_state,
+            set_frequency_ratio: source_set_frequency_ratio,
+            get_frequency_ratio: source_get_frequency_ratio,
+            set_source_sample_rate: source_set_source_sample_rate,
+        };
+        // SAFETY: `IXAudio2SourceVoiceVtbl` is a `#[repr(C)]` struct of fn pointers.
+        unsafe { crate::tls_bridge::wrap_vtbl_slots(&mut v) };
+        v
+    })
+}
 
 /// `XAudio2Create(ppXAudio2, Flags, XAudio2Processor) -> HRESULT`.
 ///
@@ -1233,7 +1257,7 @@ pub unsafe extern "win64" fn win64_xaudio2_create(
         active_source_voices: AtomicU32::new(0),
     });
     let obj = Box::new(XAudio2Object {
-        lp_vtbl: &XAUDIO2_VTBL,
+        lp_vtbl: xaudio2_vtbl(),
         refcount: AtomicU32::new(1),
         engine,
     });

@@ -649,17 +649,20 @@ mod win_tls {
                 // block ownership into the next inner guard so surviving tables stay valid
                 // and the innermost guard restores the original `gs:[0x58]` when it drops.
                 let mut entry = stack.remove(pos);
+                if entry.swap_frame.is_some() && stack[pos].swap_frame.is_none() {
+                    stack[pos].prev_swap_frame = entry.prev_swap_frame;
+                    stack[pos].swap_frame = entry.swap_frame.take();
+                } else if entry.swap_frame.is_some() {
+                    stack[pos].prev_swap_frame = entry.prev_swap_frame;
+                }
                 if entry.swapped && !stack[pos].swapped {
                     stack[pos].swapped = true;
                     stack[pos].old_ptr = entry.old_ptr;
                     stack[pos].prev_len = entry.prev_len;
-                    stack[pos].prev_swap_frame = entry.prev_swap_frame;
-                    stack[pos].swap_frame = entry.swap_frame.take();
                     stack[pos].table = std::mem::take(&mut entry.table);
                 } else if entry.swapped {
                     stack[pos].old_ptr = entry.old_ptr;
                     stack[pos].prev_len = entry.prev_len;
-                    stack[pos].prev_swap_frame = entry.prev_swap_frame;
                 }
                 stack[pos].blocks.append(&mut entry.blocks);
                 Some(entry)

@@ -491,6 +491,7 @@ pub unsafe fn complete_async_block(block: *mut XAsyncBlock, result: i32, payload
             }
         }
         // SAFETY: no queue (or invalid queue) -> invoke directly per GDK contract.
+        let _exec_scope = crate::tls_bridge::GuestTlsExecScope::enter();
         unsafe {
             cb(block);
         }
@@ -1047,6 +1048,7 @@ pub unsafe extern "win64" fn win64_xasync_cancel(async_block: *mut XAsyncBlock) 
                 }
             }
             // SAFETY: invoke directly when no queue is attached.
+            let _exec_scope = crate::tls_bridge::GuestTlsExecScope::enter();
             unsafe {
                 cb(async_block);
             }

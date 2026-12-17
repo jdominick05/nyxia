@@ -1965,3 +1965,136 @@ fn windows_x64_slot0_exit_process_restores_host_tls_and_ret_sp() {
 
     unsafe { ctx.unload_modules() };
 }
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[test]
+fn windows_x64_slot0_seh_unwinds_through_bridge_to_guest_handler() {
+    use nyxia_hle::{KernelContext, RuntimeFunction};
+
+    unsafe extern "win64" fn host_raise_seh_thunk() -> u64 {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn RaiseException(
+                dw_exception_code: u32,
+                dw_exception_flags: u32,
+                n_number_of_arguments: u32,
+                lp_arguments: *const usize,
+            );
+        }
+        // SAFETY: Raises a non-continuable-style custom SEH exception so Windows
+        // `RtlDispatchException` walks through `nyxia_guest_to_host_bridge`'s `.pdata`
+        // frame to the guest caller's `.pdata` exception handler.
+        unsafe { RaiseException(0xE000_5E40, 0, 0, std::ptr::null()) };
+        0
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn RtlUnwind(
+            target_frame: usize,
+            target_ip: usize,
+            exception_record: usize,
+            return_value: usize,
+        );
+    }
+
+    let mut exe = PeBuilder::new(0x1_4000_0000, false);
+    let mut tls_raw = Vec::with_capacity(4);
+    tls_raw.extend_from_slice(&0x5E40_0001u32.to_le_bytes());
+    let (_tls_idx_rva, _) = exe.add_static_tls(&tls_raw, 16, 0x0050_0000);
+    let iat = exe.add_imports(&[("test_hle.dll", &["raise_seh", "rtl_unwind"])]);
+    let raise_iat_rva = iat[0][0];
+    let unwind_iat_rva = iat[0][1];
+
+    // Entry at RVA 0x1000:
+    //   0x1000: sub rsp, 0x28          (4B)  -- prolog
+    //   0x1004: call [rip + raise_iat] (6B)
+    //   0x100A: xor eax, eax           (2B)  -- not reached if SEH unwinds
+    //   0x100C: add rsp, 0x28          (4B)
+    //   0x1010: ret                    (1B)
+    //   0x1011: add rsp, 0x28          (4B)  -- landing_pad (rax already set by RtlUnwind)
+    //   0x1015: ret                    (1B)
+    let entry_rva = 0x1000u32;
+    let landing_rva = 0x1011u32;
+    let handler_rva = 0x1020u32;
+
+    let mut code = Vec::new();
+    code.extend_from_slice(&[0x48, 0x83, 0xEC, 0x28]); // sub rsp, 0x28
+    let call_next_ip = entry_rva + code.len() as u32 + 6;
+    code.extend_from_slice(&[0xFF, 0x15]);
+    code.extend_from_slice(&((raise_iat_rva as i32) - (call_next_ip as i32)).to_le_bytes());
+    code.extend_from_slice(&[0x31, 0xC0, 0x48, 0x83, 0xC4, 0x28, 0xC3]);
+    // landing_pad (0x1011):
+    code.extend_from_slice(&[0x48, 0x83, 0xC4, 0x28, 0xC3]);
+    // Pad to 0x1020:
+    while code.len() < (handler_rva - entry_rva) as usize {
+        code.push(0xCC);
+    }
+    // Guest SEH handler (rcx=ExceptionRecord, rdx=EstablisherFrame, r8=ContextRecord, r9=DispatcherContext):
+    //   if *(u32*)rcx == 0xE000_5E40 {
+    //       RtlUnwind(EstablisherFrame, ImageBase + landing_rva, ExceptionRecord, 0x5E40_C0DE);
+    //   }
+    //   return 1; // ExceptionContinueSearch
+    code.extend_from_slice(&[0x81, 0x39]); // cmp dword ptr [rcx], imm32
+    code.extend_from_slice(&0xE000_5E40u32.to_le_bytes());
+    code.extend_from_slice(&[0x74, 0x06]); // je +6
+    code.extend_from_slice(&[0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3]); // mov eax, 1; ret
+    code.extend_from_slice(&[0x48, 0x83, 0xEC, 0x28]); // sub rsp, 0x28
+    code.extend_from_slice(&[0x49, 0x89, 0xC8]); // mov r8, rcx (ExceptionRecord)
+    code.extend_from_slice(&[0x48, 0x89, 0xD1]); // mov rcx, rdx (EstablisherFrame)
+    code.extend_from_slice(&[0x49, 0x8B, 0x51, 0x08]); // mov rdx, [r9 + 8] (ImageBase)
+    code.extend_from_slice(&[0x48, 0x81, 0xC2]); // add rdx, imm32 (landing_rva)
+    code.extend_from_slice(&landing_rva.to_le_bytes());
+    code.extend_from_slice(&[0x41, 0xB9]); // mov r9d, 0x5E40_C0DE
+    code.extend_from_slice(&0x5E40_C0DEu32.to_le_bytes());
+    let unwind_call_ip = entry_rva + code.len() as u32 + 6;
+    code.extend_from_slice(&[0xFF, 0x15]);
+    code.extend_from_slice(&((unwind_iat_rva as i32) - (unwind_call_ip as i32)).to_le_bytes());
+    code.extend_from_slice(&[0x48, 0x83, 0xC4, 0x28, 0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3]);
+
+    exe.write_text_at(0, &code);
+    exe.set_entry_point(entry_rva);
+
+    // Emit UNWIND_INFO at RDATA_RVA + 0x200:
+    //   Version=1, Flags=UNW_FLAG_EHANDLER (0x01) -> 0x09
+    //   SizeOfProlog=4, CountOfCodes=1, FrameReg/Offset=0
+    //   Code: OffsetInProlog=4, UWOP_ALLOC_SMALL (2), OpInfo=(0x28-8)/8 = 4 -> [0x04, 0x42]
+    //   Pad to 4 bytes: [0x00, 0x00]
+    //   ExceptionHandler RVA = handler_rva
+    let unwind_rva = 0x1200u32;
+    let mut unwind = Vec::new();
+    unwind.extend_from_slice(&[0x09, 0x04, 0x01, 0x00]);
+    unwind.extend_from_slice(&[0x04, 0x42, 0x00, 0x00]);
+    unwind.extend_from_slice(&handler_rva.to_le_bytes());
+    exe.write_text_at(0x200, &unwind);
+    exe.add_pdata(&[RuntimeFunction {
+        begin_address: entry_rva,
+        end_address: entry_rva + 0x1B,
+        unwind_info_address: unwind_rva,
+    }]);
+
+    let exe_bytes = exe.finish();
+
+    let dir = TempDir::new("slot0_seh_unwind");
+    let src = dir.path().join("src");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(src.join("seh_app.exe"), &exe_bytes).unwrap();
+    let vfs: Arc<dyn nyxia_vfs::TitleVfs> = Arc::new(LooseDirVfs::open(&src).unwrap());
+    let mem: Arc<dyn HostMemory> = Arc::from(default_memory());
+    let clock: Arc<dyn nyxia_os::HostClock> = Arc::from(nyxia_os::default_clock());
+    let ctx = KernelContext::new(vfs, mem, clock);
+    ctx.modules().register_export(
+        "test_hle",
+        "raise_seh",
+        host_raise_seh_thunk as *const () as usize,
+    );
+    ctx.modules()
+        .register_export("test_hle", "rtl_unwind", RtlUnwind as *const () as usize);
+
+    let _kernel_guard = KernelContext::enter(&ctx);
+    let entry_img = unsafe { ctx.load_module("seh_app.exe", None).unwrap() };
+    let val = unsafe { entry_img.call_entry_u64(0).unwrap() };
+    assert_eq!(val, 0x5E40_C0DE);
+
+    unsafe { ctx.unload_modules() };
+}
