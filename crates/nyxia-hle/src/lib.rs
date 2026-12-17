@@ -1,5 +1,6 @@
 //! Clean-room PE32+ (AMD64) loader and Win64/kernel HLE over `nyxia-os` and `nyxia-vfs`.
 
+pub mod audio_dsp;
 pub mod audit;
 pub mod dstorage;
 pub mod error;
@@ -10,14 +11,18 @@ pub mod handles;
 pub mod heap;
 pub mod kernel;
 pub mod loader;
+pub mod media;
 pub mod modules;
 pub mod pe;
 pub mod tls;
 pub mod ucrt;
 pub mod user32;
 pub mod win32_extra;
+pub mod winhttp;
+pub mod winsock;
 pub mod xaudio2;
 
+pub use audio_dsp::register_audio_dsp_exports;
 pub use audit::{
     DllImportAudit, ImportedSymbolAudit, PeImportAudit, SymbolAuditStatus, VfsImportAudit,
     audit_pe_imports, audit_pe_imports_with_registry, audit_vfs_imports,
@@ -36,6 +41,7 @@ pub use kernel::{
     register_kernel_exports, translate_guest_path,
 };
 pub use loader::{LoadOptions, LoadedImage, PeLoader};
+pub use media::register_media_exports;
 pub use modules::ModuleManager;
 pub use pe::{
     CoffHeader, DataDirectory, ExportDirectory, ExportSymbol, IMAGE_FILE_DLL, ImportEntry,
@@ -49,3 +55,5 @@ pub use tls::{
 pub use ucrt::register_ucrt_exports;
 pub use user32::{MSG, POINT, RECT, VirtualWindowManager, WNDCLASSEXW, register_user32_exports};
 pub use win32_extra::register_win32_extra_exports;
+pub use winhttp::register_winhttp_exports;
+pub use winsock::register_winsock_exports;

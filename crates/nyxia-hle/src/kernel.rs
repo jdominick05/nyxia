@@ -2393,6 +2393,12 @@ pub fn register_kernel_exports(registry: &mut ExportRegistry) {
     // Xbox GDK / XAudio2 / DirectStorage / GameCore
     crate::gdk::register_gdk_exports(registry);
     crate::gamecore::register_gamecore_exports(registry);
+
+    // Offline-safe Winsock2, WinHTTP, Media Foundation, and Xbox Audio/DSP
+    crate::winsock::register_winsock_exports(registry);
+    crate::winhttp::register_winhttp_exports(registry);
+    crate::media::register_media_exports(registry);
+    crate::audio_dsp::register_audio_dsp_exports(registry);
 }
 
 /// Guest-callable `extern "win64"` HLE ABI thunks dispatching to the active [`KernelContext`].
