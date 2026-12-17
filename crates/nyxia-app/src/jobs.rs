@@ -16,7 +16,10 @@ use crate::library::{
     scan_library_sources_with_progress,
 };
 use crate::smoke::{self, SmokeReport, VulkanDeviceSummary};
-use crate::updater::{UpdateCheckOutcome, check_for_updates_blocking};
+use crate::updater::{
+    ReleaseInfo, UpdateCheckOutcome, UpdateInstallProgress, UpdateInstallStage,
+    apply_update_in_place, check_for_updates_blocking,
+};
 
 /// Kind of background `.szvd` job.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -127,6 +130,12 @@ impl ActiveArtFetchState {
     }
 }
 
+/// Live progress for in-place update download, verification, and installation.
+#[derive(Debug, Clone)]
+pub struct ActiveUpdateInstallState {
+    pub progress: UpdateInstallProgress,
+}
+
 enum AuxEvent {
     DevicesProbed(Vec<VulkanDeviceSummary>),
     SmokeFinished {
@@ -147,6 +156,8 @@ enum AuxEvent {
         summary: String,
     },
     UpdateChecked(Result<UpdateCheckOutcome, String>),
+    UpdateInstallProgress(UpdateInstallProgress),
+    UpdateInstalled(Result<PathBuf, String>),
 }
 
 /// Returned updates from polling background workers.
@@ -159,6 +170,7 @@ pub struct PollResults {
     pub art_ready: Vec<(PathBuf, DecodedArt)>,
     pub art_batch_done: Option<String>,
     pub update_checked: Option<Result<UpdateCheckOutcome, String>>,
+    pub update_installed: Option<Result<PathBuf, String>>,
 }
 
 /// Owns background `.szvd` jobs and non-blocking GPU/library/artwork workers.
@@ -166,6 +178,7 @@ pub struct JobManager {
     pub active_job: Option<ActiveJobState>,
     pub active_scan: Option<ActiveScanState>,
     pub active_art_fetch: Option<ActiveArtFetchState>,
+    pub active_update_install: Option<ActiveUpdateInstallState>,
     job_rx: Option<Receiver<JobEvent>>,
     aux_rx: Vec<Receiver<AuxEvent>>,
 }
@@ -184,6 +197,7 @@ impl JobManager {
             active_job: None,
             active_scan: None,
             active_art_fetch: None,
+            active_update_install: None,
             job_rx: None,
             aux_rx: Vec::new(),
         }
@@ -203,6 +217,12 @@ impl JobManager {
         self.active_art_fetch.is_some()
     }
 
+    /// Return `true` if an in-place update install is currently running.
+    #[must_use]
+    pub fn is_update_installing(&self) -> bool {
+        self.active_update_install.is_some()
+    }
+
     /// Spawn a background thread to check GitHub Releases for a newer version.
     pub fn check_updates_async(&mut self, include_prereleases: bool) {
         let (tx, rx) = mpsc::channel();
@@ -210,6 +230,29 @@ impl JobManager {
         thread::spawn(move || {
             let result = check_for_updates_blocking(include_prereleases);
             let _ = tx.send(AuxEvent::UpdateChecked(result));
+        });
+    }
+
+    /// Spawn a background thread to download, SHA-256 verify, and install `info` in-place.
+    pub fn install_update_async(&mut self, info: ReleaseInfo) {
+        if self.active_update_install.is_some() {
+            return;
+        }
+        self.active_update_install = Some(ActiveUpdateInstallState {
+            progress: UpdateInstallProgress {
+                stage: UpdateInstallStage::Preparing,
+                bytes_downloaded: 0,
+                bytes_total: None,
+                status_text: "Preparing update...".to_string(),
+            },
+        });
+        let (tx, rx) = mpsc::channel();
+        self.aux_rx.push(rx);
+        thread::spawn(move || {
+            let result = apply_update_in_place(&info, |prog| {
+                let _ = tx.send(AuxEvent::UpdateInstallProgress(prog));
+            });
+            let _ = tx.send(AuxEvent::UpdateInstalled(result));
         });
     }
 
@@ -543,6 +586,7 @@ impl JobManager {
 
         let mut scan_progress_update = None;
         let mut art_progress_update = None;
+        let mut update_install_progress_update = None;
         self.aux_rx.retain(|rx| {
             let mut keep = true;
             while let Ok(evt) = rx.try_recv() {
@@ -578,6 +622,14 @@ impl JobManager {
                         results.update_checked = Some(result);
                         keep = false;
                     }
+                    AuxEvent::UpdateInstallProgress(prog) => {
+                        update_install_progress_update = Some(prog);
+                    }
+                    AuxEvent::UpdateInstalled(result) => {
+                        results.update_installed = Some(result);
+                        self.active_update_install = None;
+                        keep = false;
+                    }
                 }
             }
             keep
@@ -594,6 +646,11 @@ impl JobManager {
             art.done = done;
             art.total = total;
             art.current_title = title;
+        }
+        if let Some(prog) = update_install_progress_update
+            && let Some(install) = &mut self.active_update_install
+        {
+            install.progress = prog;
         }
 
         results
