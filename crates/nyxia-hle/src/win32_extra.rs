@@ -308,6 +308,30 @@ unsafe extern "win64" fn win64_load_library_ex_w(
     res
 }
 
+unsafe fn write_static_utf16_dir(path: &str, lp_buffer: *mut u16, u_size: u32) -> u32 {
+    let units: Vec<u16> = path.encode_utf16().collect();
+    let needed_with_nul = units.len() + 1;
+    if lp_buffer.is_null() || (u_size as usize) < needed_with_nul {
+        return needed_with_nul as u32;
+    }
+    // SAFETY: caller guarantees `lp_buffer` has space for `u_size` UTF-16 code units.
+    unsafe {
+        std::ptr::copy_nonoverlapping(units.as_ptr(), lp_buffer, units.len());
+        *lp_buffer.add(units.len()) = 0;
+    }
+    units.len() as u32
+}
+
+unsafe extern "win64" fn win64_get_system_directory_w(lp_buffer: *mut u16, u_size: u32) -> u32 {
+    // SAFETY: caller guarantees `lp_buffer` validity per Win32 `GetSystemDirectoryW` contract.
+    unsafe { write_static_utf16_dir("C:\\Windows\\System32", lp_buffer, u_size) }
+}
+
+unsafe extern "win64" fn win64_get_windows_directory_w(lp_buffer: *mut u16, u_size: u32) -> u32 {
+    // SAFETY: caller guarantees `lp_buffer` validity per Win32 `GetWindowsDirectoryW` contract.
+    unsafe { write_static_utf16_dir("C:\\Windows", lp_buffer, u_size) }
+}
+
 unsafe extern "win64" fn win64_get_current_thread_stack_limits(
     low_limit: *mut usize,
     high_limit: *mut usize,
@@ -2650,7 +2674,7 @@ unsafe extern "win64" fn win64_bcrypt_close_algorithm_provider(
 /// Register additional `kernelbase`/`kernel32`, `ole32`, `advapi32`, and `bcrypt` exports.
 pub fn register_win32_extra_exports(registry: &mut ExportRegistry) {
     let m = "kernelbase";
-    let kernel_fns: [(&str, usize); 54] = [
+    let kernel_fns: [(&str, usize); 56] = [
         (
             "SetProcessPriorityBoost",
             win64_set_process_priority_boost as *const () as usize,
@@ -2673,6 +2697,14 @@ pub fn register_win32_extra_exports(registry: &mut ExportRegistry) {
         (
             "LoadLibraryExW",
             win64_load_library_ex_w as *const () as usize,
+        ),
+        (
+            "GetSystemDirectoryW",
+            win64_get_system_directory_w as *const () as usize,
+        ),
+        (
+            "GetWindowsDirectoryW",
+            win64_get_windows_directory_w as *const () as usize,
         ),
         (
             "CreateDirectoryW",

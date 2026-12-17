@@ -39,10 +39,67 @@ pub const SYNTHETIC_XBOX_TITLE_ID: u32 = 0x4E59_5831;
 pub const SYNTHETIC_XUID: u64 = 0x0009_0000_0000_0001;
 
 const SYNTHETIC_GAMERTAG: &[u8] = b"NyxiaPlayer\0";
-const SYNTHETIC_CONSOLE_ID: &[u8] = b"NYXIA-CONSOLE-0001\0";
+const SYNTHETIC_CONSOLE_ID: &[u8] = b"00000000.00000000.00000000.00000000.00\0";
+const SYNTHETIC_SANDBOX_ID: &[u8] = b"RETAIL\0";
 const SYNTHETIC_APP_DEVICE_ID: &[u8] = b"NYXIA-DEVICE-0001\0";
 const ASYNC_MAGIC: u64 = 0x4E59_5841_5359_4E43; // "NYXASYNC"
 const INFINITE_TIMEOUT: u32 = 0xFFFF_FFFF;
+
+/// Clean-room `XGameRuntimeOptions` matching the public Win64 GDK ABI layout.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct XGameRuntimeOptions {
+    /// Game config source (`XGameRuntimeGameConfigSource`).
+    pub game_config_source: u32,
+    /// Optional pointer to game config path or inline XML.
+    pub game_config: *const c_void,
+}
+
+/// Clean-room `XVersion` matching the public Win64 GDK ABI layout.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct XVersion {
+    /// Major version.
+    pub major: u16,
+    /// Minor version.
+    pub minor: u16,
+    /// Build number.
+    pub build: u16,
+    /// Revision number.
+    pub revision: u16,
+}
+
+/// Clean-room `XSystemAnalyticsInfo` matching the public Win64 GDK ABI layout.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct XSystemAnalyticsInfo {
+    /// Guest OS version.
+    pub os_version: XVersion,
+    /// Hosting OS version.
+    pub hosting_os_version: XVersion,
+    /// Device family (e.g., `"Xbox"`).
+    pub family: [u8; 64],
+    /// Device form (e.g., `"Xbox Series X"`).
+    pub form: [u8; 64],
+}
+
+/// Clean-room 16-byte GUID matching Win32 `GUID` layout.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GdkGuid {
+    /// First 32-bit group.
+    pub data1: u32,
+    /// Second 16-bit group.
+    pub data2: u16,
+    /// Third 16-bit group.
+    pub data3: u16,
+    /// Remaining 8 bytes.
+    pub data4: [u8; 8],
+}
+
+/// `XErrorCallback` signature (`extern "win64"`).
+pub type XErrorCallback =
+    unsafe extern "win64" fn(hr: i32, msg: *const u8, context: *mut c_void) -> bool;
 
 /// Opaque handle to an `XTaskQueue`.
 pub type XTaskQueueHandle = *mut c_void;
@@ -280,6 +337,31 @@ static RUNTIME_INIT_REFS: AtomicUsize = AtomicUsize::new(0);
 static TASK_QUEUES: LazyLock<Mutex<TaskQueueTable>> =
     LazyLock::new(|| Mutex::new(TaskQueueTable::new()));
 
+#[derive(Debug, Clone, Copy)]
+enum ProcessTaskQueueState {
+    Uninitialized,
+    Active(usize),
+    Cleared,
+}
+
+static PROCESS_TASK_QUEUE: Mutex<ProcessTaskQueueState> =
+    Mutex::new(ProcessTaskQueueState::Uninitialized);
+
+#[derive(Default)]
+struct ErrorReportingState {
+    callback: Option<usize>,
+    context: usize,
+    options_debugger_present: u32,
+    options_debugger_not_present: u32,
+}
+
+static ERROR_REPORTING: LazyLock<Mutex<ErrorReportingState>> =
+    LazyLock::new(|| Mutex::new(ErrorReportingState::default()));
+
+thread_local! {
+    static THREAD_TIME_SENSITIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 fn lookup_queue(handle: XTaskQueueHandle) -> Option<Arc<TaskQueueState>> {
     if handle.is_null() {
         return None;
@@ -481,9 +563,50 @@ pub extern "win64" fn win64_xgame_runtime_initialize() -> i32 {
     S_OK
 }
 
+/// `XGameRuntimeInitializeWithOptions(options) -> HRESULT`.
+///
+/// # Safety
+///
+/// `options` may be null or point to a valid [`XGameRuntimeOptions`].
+pub unsafe extern "win64" fn win64_xgame_runtime_initialize_with_options(
+    options: *const XGameRuntimeOptions,
+) -> i32 {
+    let source = if options.is_null() {
+        None
+    } else {
+        // SAFETY: caller guarantees `options` is readable when non-null.
+        Some(unsafe { (*options).game_config_source })
+    };
+    let prev = RUNTIME_INIT_REFS.fetch_add(1, Ordering::AcqRel);
+    crate::trace::record_hle_call(format!(
+        "XGameRuntimeInitializeWithOptions(source={source:?}) -> S_OK (refs={})",
+        prev + 1
+    ));
+    S_OK
+}
+
+/// `XGameRuntimeInitializeInternal(version, options) -> HRESULT`.
+///
+/// # Safety
+///
+/// `options` may be null or point to a valid [`XGameRuntimeOptions`].
+pub unsafe extern "win64" fn win64_xgame_runtime_initialize_internal(
+    version: u32,
+    options: *const XGameRuntimeOptions,
+) -> i32 {
+    let prev = RUNTIME_INIT_REFS.fetch_add(1, Ordering::AcqRel);
+    crate::trace::record_hle_call(format!(
+        "XGameRuntimeInitializeInternal(version={version:#x}, has_options={}) -> S_OK (refs={})",
+        !options.is_null(),
+        prev + 1
+    ));
+    S_OK
+}
+
 /// `XGameRuntimeUninitialize()`.
 pub extern "win64" fn win64_xgame_runtime_uninitialize() {
     let mut cur = RUNTIME_INIT_REFS.load(Ordering::Acquire);
+    let mut next_val = cur;
     while cur > 0 {
         match RUNTIME_INIT_REFS.compare_exchange_weak(
             cur,
@@ -491,10 +614,17 @@ pub extern "win64" fn win64_xgame_runtime_uninitialize() {
             Ordering::AcqRel,
             Ordering::Acquire,
         ) {
-            Ok(_) => break,
-            Err(next) => cur = next,
+            Ok(_) => {
+                next_val = cur - 1;
+                break;
+            }
+            Err(next) => {
+                cur = next;
+                next_val = cur;
+            }
         }
     }
+    crate::trace::record_hle_call(format!("XGameRuntimeUninitialize() (refs={next_val})"));
 }
 
 /// `XTaskQueueCreate(work_mode, completion_mode, queue) -> HRESULT`.
@@ -586,6 +716,75 @@ pub unsafe extern "win64" fn win64_xtask_queue_duplicate_handle(
         *duplicated_queue = queue;
     }
     S_OK
+}
+
+/// `XTaskQueueGetCurrentProcessTaskQueue(queue) -> bool`.
+///
+/// # Safety
+///
+/// `queue` must be a valid writable pointer to [`XTaskQueueHandle`].
+pub unsafe extern "win64" fn win64_xtask_queue_get_current_process_task_queue(
+    queue: *mut XTaskQueueHandle,
+) -> bool {
+    if queue.is_null() {
+        return false;
+    }
+    let mut ptq = PROCESS_TASK_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    let handle = match *ptq {
+        ProcessTaskQueueState::Uninitialized => {
+            let mut created: XTaskQueueHandle = std::ptr::null_mut();
+            // SAFETY: `created` is a valid stack pointer.
+            let hr = unsafe {
+                win64_xtask_queue_create(
+                    XTaskQueueDispatchMode::ThreadPool as u32,
+                    XTaskQueueDispatchMode::ThreadPool as u32,
+                    &mut created,
+                )
+            };
+            if hr != S_OK || created.is_null() {
+                // SAFETY: `queue` is non-null and writable.
+                unsafe { *queue = std::ptr::null_mut() };
+                return false;
+            }
+            *ptq = ProcessTaskQueueState::Active(created as usize);
+            created
+        }
+        ProcessTaskQueueState::Active(raw) => raw as XTaskQueueHandle,
+        ProcessTaskQueueState::Cleared => {
+            // SAFETY: `queue` is non-null and writable.
+            unsafe { *queue = std::ptr::null_mut() };
+            return false;
+        }
+    };
+    // SAFETY: `queue` is non-null and writable.
+    let hr = unsafe { win64_xtask_queue_duplicate_handle(handle, queue) };
+    hr == S_OK
+}
+
+/// `XTaskQueueSetCurrentProcessTaskQueue(queue)`.
+pub extern "win64" fn win64_xtask_queue_set_current_process_task_queue(queue: XTaskQueueHandle) {
+    let old_handle = {
+        let mut ptq = PROCESS_TASK_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        let next_state = if queue.is_null() {
+            ProcessTaskQueueState::Cleared
+        } else {
+            let mut dup: XTaskQueueHandle = std::ptr::null_mut();
+            // SAFETY: `dup` is a valid stack pointer.
+            if unsafe { win64_xtask_queue_duplicate_handle(queue, &mut dup) } != S_OK {
+                return;
+            }
+            ProcessTaskQueueState::Active(dup as usize)
+        };
+        let prev = *ptq;
+        *ptq = next_state;
+        match prev {
+            ProcessTaskQueueState::Active(raw) => Some(raw as XTaskQueueHandle),
+            ProcessTaskQueueState::Uninitialized | ProcessTaskQueueState::Cleared => None,
+        }
+    };
+    if let Some(old) = old_handle {
+        win64_xtask_queue_close_handle(old);
+    }
 }
 
 /// `XTaskQueueSubmitCallback(queue, port, context, callback) -> HRESULT`.
@@ -1061,6 +1260,116 @@ pub unsafe extern "win64" fn win64_xgame_get_xbox_title_id(title_id: *mut u32) -
     S_OK
 }
 
+/// `XSystemGetXboxLiveSandboxId(sandbox_id_size, sandbox_id, sandbox_id_used) -> HRESULT`.
+///
+/// # Safety
+///
+/// `sandbox_id` (if non-null) must be writable for `sandbox_id_size` bytes, and
+/// `sandbox_id_used` (if non-null) must be writable.
+pub unsafe extern "win64" fn win64_xsystem_get_xbox_live_sandbox_id(
+    sandbox_id_size: usize,
+    sandbox_id: *mut u8,
+    sandbox_id_used: *mut usize,
+) -> i32 {
+    // SAFETY: caller guarantees `sandbox_id` and `sandbox_id_used` validity per contract.
+    unsafe {
+        write_utf8_z_field(
+            SYNTHETIC_SANDBOX_ID,
+            sandbox_id_size,
+            sandbox_id,
+            sandbox_id_used,
+        )
+    }
+}
+
+fn copy_fixed_cstr<const N: usize>(src: &[u8]) -> [u8; N] {
+    let mut buf = [0u8; N];
+    let n = src.len().min(N.saturating_sub(1));
+    buf[..n].copy_from_slice(&src[..n]);
+    buf
+}
+
+/// `XSystemGetAnalyticsInfo() -> XSystemAnalyticsInfo`.
+pub extern "win64" fn win64_xsystem_get_analytics_info() -> XSystemAnalyticsInfo {
+    let ver = XVersion {
+        major: 10,
+        minor: 0,
+        build: 22621,
+        revision: 0,
+    };
+    XSystemAnalyticsInfo {
+        os_version: ver,
+        hosting_os_version: ver,
+        family: copy_fixed_cstr(b"Xbox"),
+        form: copy_fixed_cstr(b"Xbox Series X"),
+    }
+}
+
+/// `XSystemGetInstallationId(installation_id) -> HRESULT`.
+///
+/// # Safety
+///
+/// `installation_id` must be a valid writable pointer to [`GdkGuid`].
+pub unsafe extern "win64" fn win64_xsystem_get_installation_id(
+    installation_id: *mut GdkGuid,
+) -> i32 {
+    if installation_id.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: `installation_id` is non-null and writable.
+    unsafe {
+        *installation_id = GdkGuid {
+            data1: 0x4E59_5849,
+            data2: 0x4130,
+            data3: 0x4744,
+            data4: [0x4B, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07],
+        };
+    }
+    S_OK
+}
+
+/// `XErrorSetCallback(callback, context) -> HRESULT`.
+pub extern "win64" fn win64_xerror_set_callback(
+    callback: Option<XErrorCallback>,
+    context: *mut c_void,
+) -> i32 {
+    let mut guard = ERROR_REPORTING.lock().unwrap_or_else(|e| e.into_inner());
+    guard.callback = callback.map(|cb| cb as usize);
+    guard.context = context as usize;
+    S_OK
+}
+
+/// `XErrorSetOptions(options_debugger_present, options_debugger_not_present) -> HRESULT`.
+pub extern "win64" fn win64_xerror_set_options(
+    options_debugger_present: u32,
+    options_debugger_not_present: u32,
+) -> i32 {
+    let mut guard = ERROR_REPORTING.lock().unwrap_or_else(|e| e.into_inner());
+    guard.options_debugger_present = options_debugger_present;
+    guard.options_debugger_not_present = options_debugger_not_present;
+    S_OK
+}
+
+/// `XThreadIsTimeSensitive() -> bool`.
+pub extern "win64" fn win64_xthread_is_time_sensitive() -> bool {
+    THREAD_TIME_SENSITIVE.with(std::cell::Cell::get)
+}
+
+/// `XThreadSetTimeSensitive(is_time_sensitive) -> HRESULT`.
+pub extern "win64" fn win64_xthread_set_time_sensitive(is_time_sensitive: bool) -> i32 {
+    THREAD_TIME_SENSITIVE.with(|flag| flag.set(is_time_sensitive));
+    S_OK
+}
+
+/// `XThreadAssertNotTimeSensitive()`.
+pub extern "win64" fn win64_xthread_assert_not_time_sensitive() {
+    if THREAD_TIME_SENSITIVE.with(std::cell::Cell::get) {
+        crate::trace::record_hle_call(
+            "XThreadAssertNotTimeSensitive() called on time-sensitive thread".to_string(),
+        );
+    }
+}
+
 /// Register all Xbox GDK, XAudio2, and DirectStorage HLE exports in `registry`.
 pub fn register_gdk_exports(registry: &mut ExportRegistry) {
     let gdk = "xgameruntime";
@@ -1070,6 +1379,16 @@ pub fn register_gdk_exports(registry: &mut ExportRegistry) {
         gdk,
         "XGameRuntimeInitialize",
         win64_xgame_runtime_initialize as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XGameRuntimeInitializeWithOptions",
+        win64_xgame_runtime_initialize_with_options as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XGameRuntimeInitializeInternal",
+        win64_xgame_runtime_initialize_internal as *const () as usize,
     );
     registry.register_fn(
         gdk,
@@ -1090,6 +1409,16 @@ pub fn register_gdk_exports(registry: &mut ExportRegistry) {
         gdk,
         "XTaskQueueDuplicateHandle",
         win64_xtask_queue_duplicate_handle as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XTaskQueueGetCurrentProcessTaskQueue",
+        win64_xtask_queue_get_current_process_task_queue as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XTaskQueueSetCurrentProcessTaskQueue",
+        win64_xtask_queue_set_current_process_task_queue as *const () as usize,
     );
     registry.register_fn(
         gdk,
@@ -1172,6 +1501,46 @@ pub fn register_gdk_exports(registry: &mut ExportRegistry) {
         gdk,
         "XGameGetXboxTitleId",
         win64_xgame_get_xbox_title_id as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XSystemGetXboxLiveSandboxId",
+        win64_xsystem_get_xbox_live_sandbox_id as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XSystemGetAnalyticsInfo",
+        win64_xsystem_get_analytics_info as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XSystemGetInstallationId",
+        win64_xsystem_get_installation_id as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XErrorSetCallback",
+        win64_xerror_set_callback as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XErrorSetOptions",
+        win64_xerror_set_options as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XThreadIsTimeSensitive",
+        win64_xthread_is_time_sensitive as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XThreadSetTimeSensitive",
+        win64_xthread_set_time_sensitive as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XThreadAssertNotTimeSensitive",
+        win64_xthread_assert_not_time_sensitive as *const () as usize,
     );
 
     crate::xaudio2::register_xaudio2_exports(registry);

@@ -1478,3 +1478,175 @@ fn windows_x64_out_of_order_guard_drop_and_cross_thread_load_library_refresh() {
     ctx.close_handle(h_thread).unwrap();
     unsafe { ctx.unload_modules() };
 }
+
+#[test]
+fn load_library_w_system32_falls_back_to_host_hle_and_resolves_gdk_procs() {
+    use nyxia_hle::KernelContext;
+    use nyxia_hle::kernel::abi;
+
+    let dir = TempDir::new("sys32_gdk_fallback");
+    let src = dir.path().join("src");
+    fs::create_dir_all(&src).unwrap();
+    let vfs: Arc<dyn nyxia_vfs::TitleVfs> = Arc::new(LooseDirVfs::open(&src).unwrap());
+    let mem: Arc<dyn HostMemory> = Arc::from(default_memory());
+    let clock: Arc<dyn nyxia_os::HostClock> = Arc::from(nyxia_os::default_clock());
+    let ctx = KernelContext::new(vfs, mem, clock);
+    let _kernel_guard = KernelContext::enter(&ctx);
+
+    let wide_path: Vec<u16> = "C:\\Windows\\System32\\xgameruntime.dll\0"
+        .encode_utf16()
+        .collect();
+    let h_mod = unsafe { abi::win64_load_library_w(wide_path.as_ptr()) };
+    assert_ne!(h_mod, 0);
+    assert_eq!(
+        ctx.modules().module_name_for_handle(h_mod).as_deref(),
+        Some("xgameruntime")
+    );
+
+    for sym in [
+        b"XGameRuntimeInitialize\0".as_slice(),
+        b"XGameRuntimeInitializeWithOptions\0".as_slice(),
+        b"XGameRuntimeInitializeInternal\0".as_slice(),
+        b"XTaskQueueGetCurrentProcessTaskQueue\0".as_slice(),
+    ] {
+        let addr = unsafe { abi::win64_get_proc_address(h_mod, sym.as_ptr()) };
+        assert_ne!(addr, 0, "expected export {:?}", std::str::from_utf8(sym));
+    }
+}
+
+#[test]
+fn load_library_w_prefers_bundled_vfs_dll_when_path_exists() {
+    use nyxia_hle::KernelContext;
+    use nyxia_hle::kernel::abi;
+
+    // Build a minimal valid Win64 DLL with an export `BundledMarker`.
+    let mut dll = PeBuilder::new(0x1_8000_0000, true);
+    let code = [0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3]; // mov eax, 1; ret
+    dll.write_text_at(0, &code);
+    dll.add_exports("xgameruntime.dll", &[("BundledMarker", 0x1000)]);
+    let dll_bytes = dll.finish();
+
+    let dir = TempDir::new("vfs_dll_precedence");
+    let src = dir.path().join("src");
+    let sys_dir = src.join("Windows").join("System32");
+    fs::create_dir_all(&sys_dir).unwrap();
+    fs::write(sys_dir.join("xgameruntime.dll"), &dll_bytes).unwrap();
+
+    let vfs: Arc<dyn nyxia_vfs::TitleVfs> = Arc::new(LooseDirVfs::open(&src).unwrap());
+    let mem: Arc<dyn HostMemory> = Arc::from(default_memory());
+    let clock: Arc<dyn nyxia_os::HostClock> = Arc::from(nyxia_os::default_clock());
+    let ctx = KernelContext::new(vfs, mem, clock);
+    let _kernel_guard = KernelContext::enter(&ctx);
+
+    let wide_path: Vec<u16> = "Windows\\System32\\xgameruntime.dll\0"
+        .encode_utf16()
+        .collect();
+    let h_mod = unsafe { abi::win64_load_library_w(wide_path.as_ptr()) };
+    assert_ne!(h_mod, 0);
+
+    // Must resolve the bundled VFS DLL's export rather than the synthetic host HLE handle.
+    let marker = unsafe { abi::win64_get_proc_address(h_mod, b"BundledMarker\0".as_ptr()) };
+    assert_ne!(marker, 0);
+    unsafe { ctx.unload_modules() };
+}
+
+#[test]
+fn get_module_handle_ex_w_from_address_returns_mapped_module_base() {
+    use nyxia_hle::KernelContext;
+    use nyxia_hle::kernel::abi;
+
+    let mut exe = PeBuilder::new(0x1_4000_0000, false);
+    exe.write_text_at(0, &[0xB8, 0x00, 0x00, 0x00, 0x00, 0xC3]);
+    exe.set_entry_point(0x1000);
+    let exe_bytes = exe.finish();
+
+    let mut dll = PeBuilder::new(0x1_8000_0000, true);
+    let dll_code = [0xB8, 0x2A, 0x00, 0x00, 0x00, 0xC3];
+    dll.write_text_at(0, &dll_code);
+    dll.add_exports("sub.dll", &[("DllFn", 0x1000)]);
+    let dll_bytes = dll.finish();
+
+    let dir = TempDir::new("get_module_handle_ex_from_addr");
+    let src = dir.path().join("src");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(src.join("app.exe"), &exe_bytes).unwrap();
+    fs::write(src.join("sub.dll"), &dll_bytes).unwrap();
+
+    let vfs: Arc<dyn nyxia_vfs::TitleVfs> = Arc::new(LooseDirVfs::open(&src).unwrap());
+    let mem: Arc<dyn HostMemory> = Arc::from(default_memory());
+    let clock: Arc<dyn nyxia_os::HostClock> = Arc::from(nyxia_os::default_clock());
+    let ctx = KernelContext::new(vfs, mem, clock);
+    let _kernel_guard = KernelContext::enter(&ctx);
+
+    let exe_img = unsafe { ctx.load_module("app.exe", None).unwrap() };
+    let dll_img = unsafe { ctx.load_module("sub.dll", None).unwrap() };
+    assert_ne!(exe_img.base(), dll_img.base());
+
+    const GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS: u32 = 0x0000_0004;
+    let dll_code_ptr = (dll_img.base() + 0x1000) as *const u16;
+    let mut out_base: usize = 0;
+    let ok = unsafe {
+        abi::win64_get_module_handle_ex_w(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+            dll_code_ptr,
+            &mut out_base,
+        )
+    };
+    assert_eq!(ok, 1);
+    assert_eq!(out_base, dll_img.base());
+
+    // Unmapped address must return 0 (FALSE) and zero out_base without dereferencing.
+    let mut missing_base: usize = 0xDEAD;
+    let ok_missing = unsafe {
+        abi::win64_get_module_handle_ex_w(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+            0x0000_0000_0001_2340 as *const u16,
+            &mut missing_base,
+        )
+    };
+    assert_eq!(ok_missing, 0);
+    assert_eq!(missing_base, 0);
+
+    unsafe { ctx.unload_modules() };
+}
+
+#[test]
+fn system_and_windows_directory_w_exports_work() {
+    let mut reg = ExportRegistry::new();
+    register_kernel_exports(&mut reg);
+    register_win32_extra_exports(&mut reg);
+
+    let sys_addr = reg
+        .resolve(
+            "kernel32.dll",
+            &nyxia_hle::pe::ImportSymbol::Name {
+                name: "GetSystemDirectoryW".into(),
+                hint: 0,
+            },
+        )
+        .expect("GetSystemDirectoryW must be registered");
+    let win_addr = reg
+        .resolve(
+            "kernel32.dll",
+            &nyxia_hle::pe::ImportSymbol::Name {
+                name: "GetWindowsDirectoryW".into(),
+                hint: 0,
+            },
+        )
+        .expect("GetWindowsDirectoryW must be registered");
+
+    let get_sys_dir: unsafe extern "win64" fn(*mut u16, u32) -> u32 =
+        unsafe { std::mem::transmute(sys_addr) };
+    let get_win_dir: unsafe extern "win64" fn(*mut u16, u32) -> u32 =
+        unsafe { std::mem::transmute(win_addr) };
+
+    let mut buf = [0u16; 64];
+    let sys_len = unsafe { get_sys_dir(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    assert_eq!(
+        String::from_utf16_lossy(&buf[..sys_len]),
+        "C:\\Windows\\System32"
+    );
+
+    let win_len = unsafe { get_win_dir(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    assert_eq!(String::from_utf16_lossy(&buf[..win_len]), "C:\\Windows");
+}

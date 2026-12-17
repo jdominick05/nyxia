@@ -2260,10 +2260,14 @@ pub fn register_kernel_exports(registry: &mut ExportRegistry) {
     }
 
     // Additional Win64 kernel / exception-unwinding / CRT-startup exports
-    let extra_kernel_fns: [(&str, usize); 9] = [
+    let extra_kernel_fns: [(&str, usize); 10] = [
         (
             "GetCurrentProcess",
             abi::win64_get_current_process as *const () as usize,
+        ),
+        (
+            "GetModuleHandleExA",
+            abi::win64_get_module_handle_ex_a as *const () as usize,
         ),
         (
             "GetModuleHandleExW",
@@ -2932,8 +2936,16 @@ pub mod abi {
                 0
             }
         };
+        let mod_name = ctx
+            .modules
+            .module_name_for_handle(h_module)
+            .unwrap_or_else(|| "<unknown>".to_string());
+        let sym_display = match &symbol {
+            ImportSymbol::Name { name, .. } => format!("\"{name}\""),
+            ImportSymbol::Ordinal(ord) => format!("#{ord}"),
+        };
         crate::trace::record_hle_call(format!(
-            "GetProcAddress(hModule={h_module:#x}, proc={symbol:?}) -> {res:#x}"
+            "GetProcAddress({mod_name} [{h_module:#x}], {sym_display}) -> {res:#x}"
         ));
         res
     }
@@ -4305,10 +4317,56 @@ pub mod abi {
         -1
     }
 
-    /// Win64 ABI thunk for `kernel32!GetModuleHandleExW`.
+    const GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS: u32 = 0x0000_0004;
+
+    unsafe fn get_module_handle_from_address(addr: usize, ph_module: *mut usize) -> (i32, usize) {
+        let base = crate::seh::lookup_module_base_for_pc(addr).unwrap_or(0);
+        // SAFETY: caller guarantees `ph_module` is non-null and writable.
+        unsafe { *ph_module = base };
+        let ok = i32::from(base != 0);
+        if base != 0 {
+            set_last_error(ERROR_SUCCESS);
+        } else {
+            set_last_error(ERROR_MOD_NOT_FOUND);
+        }
+        (ok, base)
+    }
+
+    /// Win64 ABI thunk for `kernel32!GetModuleHandleExA`.
     ///
-    /// Note: `GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS` (`0x4`) returns the primary
-    /// module base for happy-path CRT startup without per-image address lookup.
+    /// # Safety
+    /// `ph_module` must be writable if non-null; `lp_module_name` must be null,
+    /// a valid NUL-terminated ASCII string, or an image address when `dw_flags & 4 != 0`.
+    pub unsafe extern "win64" fn win64_get_module_handle_ex_a(
+        dw_flags: u32,
+        lp_module_name: *const u8,
+        ph_module: *mut usize,
+    ) -> i32 {
+        if ph_module.is_null() {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        if (dw_flags & GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS) != 0 {
+            let addr = lp_module_name as usize;
+            // SAFETY: `ph_module` is non-null and writable.
+            let (ok, base) = unsafe { get_module_handle_from_address(addr, ph_module) };
+            crate::trace::record_hle_call(format!(
+                "GetModuleHandleExA(flags={dw_flags:#x}, addr={addr:#x}) -> {ok} (base={base:#x})"
+            ));
+            return ok;
+        }
+        // SAFETY: caller guarantees `lp_module_name` is null or valid ASCII C string.
+        let h = unsafe { win64_get_module_handle_a(lp_module_name) };
+        // SAFETY: `ph_module` is non-null and writable.
+        unsafe { *ph_module = h };
+        let ok = i32::from(h != 0);
+        crate::trace::record_hle_call(format!(
+            "GetModuleHandleExA(flags={dw_flags:#x}) -> {ok} (base={h:#x})"
+        ));
+        ok
+    }
+
+    /// Win64 ABI thunk for `kernel32!GetModuleHandleExW`.
     ///
     /// # Safety
     /// `ph_module` must be writable if non-null; `lp_module_name` must be null,
@@ -4322,31 +4380,18 @@ pub mod abi {
             set_last_error(ERROR_INVALID_PARAMETER);
             return 0;
         }
-        const GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS: u32 = 0x0000_0004;
         if (dw_flags & GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS) != 0 {
-            let Some(ctx) = active_ctx() else {
-                unsafe { *ph_module = 0 };
-                crate::trace::record_hle_call(format!(
-                    "GetModuleHandleExW(flags={dw_flags:#x}, addr={:#x}) -> 0",
-                    lp_module_name as usize
-                ));
-                return 0;
-            };
-            let base = ctx.modules.primary_module_base().unwrap_or(0);
-            unsafe { *ph_module = base };
-            let ok = i32::from(base != 0);
-            if base != 0 {
-                set_last_error(ERROR_SUCCESS);
-            } else {
-                set_last_error(ERROR_MOD_NOT_FOUND);
-            }
+            let addr = lp_module_name as usize;
+            // SAFETY: `ph_module` is non-null and writable.
+            let (ok, base) = unsafe { get_module_handle_from_address(addr, ph_module) };
             crate::trace::record_hle_call(format!(
-                "GetModuleHandleExW(flags={dw_flags:#x}, addr={:#x}) -> {ok} (base={base:#x})",
-                lp_module_name as usize
+                "GetModuleHandleExW(flags={dw_flags:#x}, addr={addr:#x}) -> {ok} (base={base:#x})"
             ));
             return ok;
         }
+        // SAFETY: caller guarantees `lp_module_name` is null or valid UTF-16 string.
         let h = unsafe { win64_get_module_handle_w(lp_module_name) };
+        // SAFETY: `ph_module` is non-null and writable.
         unsafe { *ph_module = h };
         let ok = i32::from(h != 0);
         crate::trace::record_hle_call(format!(
