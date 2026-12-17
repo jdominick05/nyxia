@@ -9,8 +9,49 @@ use std::sync::{Arc, Mutex};
 use nyxia_vfs::{TitleVfs, VfsFileHandle};
 
 use crate::exports::ExportRegistry;
-use crate::gdk::{E_FAIL, E_INVALIDARG, E_POINTER, S_OK};
+use crate::gdk::{E_FAIL, E_INVALIDARG, E_NOINTERFACE, E_POINTER, S_OK};
 use crate::kernel::{KernelContext, translate_guest_path};
+
+/// Canonical `IID_IUnknown` (`{00000000-0000-0000-C000-000000000046}`).
+pub const IID_IUNKNOWN: [u8; 16] = [
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46,
+];
+/// Canonical `IID_IDStorageFactory` (`{6924ea0c-c3cd-4826-b10a-f64f4ed927c1}`).
+pub const IID_IDSTORAGE_FACTORY: [u8; 16] = [
+    0x0c, 0xea, 0x24, 0x69, 0xcd, 0xc3, 0x26, 0x48, 0xb1, 0x0a, 0xf6, 0x4f, 0x4e, 0xd9, 0x27, 0xc1,
+];
+/// Canonical `IID_IDStorageFactoryX` (`{fb3b54ac-bf82-463a-b777-73195837864d}`).
+pub const IID_IDSTORAGE_FACTORY_X: [u8; 16] = [
+    0xac, 0x54, 0x3b, 0xfb, 0x82, 0xbf, 0x3a, 0x46, 0xb7, 0x77, 0x73, 0x19, 0x58, 0x37, 0x86, 0x4d,
+];
+/// Canonical `IID_IDStorageFactoryX1` (`{c74c2a5b-1e43-46a5-a224-9116358e1118}`).
+pub const IID_IDSTORAGE_FACTORY_X1: [u8; 16] = [
+    0x5b, 0x2a, 0x4c, 0xc7, 0x43, 0x1e, 0xa5, 0x46, 0xa2, 0x24, 0x91, 0x16, 0x35, 0x8e, 0x11, 0x18,
+];
+/// Canonical `IID_IDStorageFactoryX2` (`{62959d11-d45f-4884-a0a3-f7862ea243ae}`).
+pub const IID_IDSTORAGE_FACTORY_X2: [u8; 16] = [
+    0x11, 0x9d, 0x95, 0x62, 0x5f, 0xd4, 0x84, 0x48, 0xa0, 0xa3, 0xf7, 0x86, 0x2e, 0xa2, 0x43, 0xae,
+];
+
+/// Format a 16-byte COM `GUID` pointer as `{XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX}` or `<null>`.
+///
+/// # Safety
+///
+/// When `riid` is non-null, it must point to at least 16 readable bytes.
+pub(crate) unsafe fn format_riid(riid: *const u8) -> String {
+    if riid.is_null() {
+        return "<null>".to_string();
+    }
+    // SAFETY: caller guarantees `riid` points to a readable 16-byte COM GUID when non-null.
+    let b = unsafe { std::slice::from_raw_parts(riid, 16) };
+    let d1 = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+    let d2 = u16::from_le_bytes([b[4], b[5]]);
+    let d3 = u16::from_le_bytes([b[6], b[7]]);
+    format!(
+        "{{{d1:08X}-{d2:04X}-{d3:04X}-{:02X}{:02X}-{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}}}",
+        b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]
+    )
+}
 
 /// `E_NOTIMPL` (`0x80004001`).
 pub const E_NOTIMPL: i32 = 0x8000_4001u32 as i32;
@@ -19,9 +60,9 @@ pub const E_FILE_NOT_FOUND: i32 = 0x8007_0002u32 as i32;
 /// `HRESULT_FROM_WIN32(ERROR_HANDLE_EOF)` (`0x80070026`).
 pub const E_HANDLE_EOF: i32 = 0x8007_0026u32 as i32;
 /// `DSTORAGE_REQUEST_SOURCE_FILE` (`0`).
-pub const DSTORAGE_REQUEST_SOURCE_FILE: u32 = 0;
+pub const DSTORAGE_REQUEST_SOURCE_FILE: u64 = 0;
 /// `DSTORAGE_REQUEST_SOURCE_MEMORY` (`1`).
-pub const DSTORAGE_REQUEST_SOURCE_MEMORY: u32 = 1;
+pub const DSTORAGE_REQUEST_SOURCE_MEMORY: u64 = 1;
 /// `DSTORAGE_REQUEST_DESTINATION_MEMORY` (`0`).
 pub const DSTORAGE_REQUEST_DESTINATION_MEMORY: u32 = 0;
 
@@ -45,18 +86,16 @@ pub struct DStorageConfiguration {
     pub disable_gpu_decompression: u32,
 }
 
-/// Public `DSTORAGE_QUEUE_DESC` (`#[repr(C)]`).
+/// Public `DSTORAGE_QUEUE_DESC` (Windows `dstorage.h`, `#[repr(C)]`, 32 bytes).
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct DStorageQueueDesc {
     /// Source type (`DSTORAGE_REQUEST_SOURCE_FILE` or `DSTORAGE_REQUEST_SOURCE_MEMORY`).
-    pub source_type: u32,
+    pub source_type: u64,
     /// Maximum number of requests the queue can hold.
     pub capacity: u16,
     /// Queue priority (`DSTORAGE_PRIORITY`).
     pub priority: i8,
-    /// Padding byte.
-    pub _pad: u8,
     /// Optional ANSI queue name.
     pub name: *const u8,
     /// Optional `ID3D12Device*`.
@@ -69,11 +108,135 @@ impl Default for DStorageQueueDesc {
             source_type: DSTORAGE_REQUEST_SOURCE_FILE,
             capacity: 256,
             priority: 0,
-            _pad: 0,
             name: std::ptr::null(),
             device: std::ptr::null_mut(),
         }
     }
+}
+
+/// Public GDK `DSTORAGE_QUEUE_DESC` (Xbox `dstorage_xs.h`, `#[repr(C)]`, 24 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct DStorageQueueDescXbox {
+    /// Source type (`DSTORAGE_REQUEST_SOURCE_FILE` or `DSTORAGE_REQUEST_SOURCE_MEMORY`).
+    pub source_type: u64,
+    /// Maximum number of requests the queue can hold.
+    pub capacity: u16,
+    /// Queue priority (`DSTORAGE_PRIORITY`).
+    pub priority: i8,
+    /// Optional ANSI queue name.
+    pub name: *const u8,
+}
+
+impl Default for DStorageQueueDescXbox {
+    fn default() -> Self {
+        Self {
+            source_type: DSTORAGE_REQUEST_SOURCE_FILE,
+            capacity: 256,
+            priority: 0,
+            name: std::ptr::null(),
+        }
+    }
+}
+
+/// Public GDK `DSTORAGE_QUEUE_DESC1` (Xbox `dstorage_xs.h`, `#[repr(C)]`, 32 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct DStorageQueueDesc1 {
+    /// Source type (`DSTORAGE_REQUEST_SOURCE_FILE` or `DSTORAGE_REQUEST_SOURCE_MEMORY`).
+    pub source_type: u64,
+    /// Maximum number of requests the queue can hold.
+    pub capacity: u16,
+    /// Queue priority (`DSTORAGE_PRIORITY`).
+    pub priority: i8,
+    /// Optional ANSI queue name.
+    pub name: *const u8,
+    /// Queue creation options (`DSTORAGE_QUEUE_OPTIONS`).
+    pub options: u64,
+}
+
+impl Default for DStorageQueueDesc1 {
+    fn default() -> Self {
+        Self {
+            source_type: DSTORAGE_REQUEST_SOURCE_FILE,
+            capacity: 256,
+            priority: 0,
+            name: std::ptr::null(),
+            options: 0,
+        }
+    }
+}
+
+/// Public GDK `DSTORAGE_PRIORITY_STATS` (`#[repr(C)]`, 48 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DStoragePriorityStats {
+    /// Current number of queues at this priority.
+    pub current_queue_count: u32,
+    /// Peak number of queues at this priority.
+    pub max_queue_count: u32,
+    /// Cumulative number of queues created at this priority.
+    pub cumulative_queue_count: u32,
+    /// Total number of status entries enqueued.
+    pub total_status_count: u32,
+    /// Total number of fence signals enqueued.
+    pub total_fence_count: u32,
+    /// Number of pending requests.
+    pub pending_request_count: u32,
+    /// Total number of requests processed.
+    pub total_request_count: u32,
+    /// Total source bytes across requests.
+    pub total_request_source_byte_count: u64,
+    /// Total destination bytes across requests.
+    pub total_request_destination_byte_count: u64,
+}
+
+/// Public GDK `DSTORAGE_STATS` (`#[repr(C)]`, 256 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DStorageStats {
+    /// Statistics for low-priority queues.
+    pub low_priority_stats: DStoragePriorityStats,
+    /// Statistics for normal-priority queues.
+    pub normal_priority_stats: DStoragePriorityStats,
+    /// Statistics for high-priority queues.
+    pub high_priority_stats: DStoragePriorityStats,
+    /// Statistics for realtime-priority queues.
+    pub realtime_priority_stats: DStoragePriorityStats,
+    /// Current number of open virtual disks.
+    pub current_open_virtual_disk_count: u8,
+    /// Peak number of open virtual disks.
+    pub max_open_virtual_disk_count: u8,
+    /// Cumulative number of virtual disks opened.
+    pub cumulative_open_virtual_disk_count: u32,
+    /// Number of pending storage requests.
+    pub pending_storage_request_count: u32,
+    /// Total number of storage requests.
+    pub total_storage_request_count: u32,
+    /// Number of storage retries.
+    pub storage_retries: u32,
+    /// Number of storage errors.
+    pub storage_errors: u32,
+    /// Number of pending decompression requests.
+    pub pending_decompression_request_count: u32,
+    /// Total number of decompression requests.
+    pub total_decompression_request_count: u32,
+    /// Number of decompression errors.
+    pub decompression_errors: u32,
+    /// Number of staging buffer stalls.
+    pub staging_buffer_stall_count: u32,
+    /// Current number of open files.
+    pub current_open_file_count: u32,
+    /// Peak number of open files.
+    pub max_open_file_count: u32,
+    /// Cumulative number of files opened.
+    pub cumulative_open_file_count: u32,
+    /// Current title memory usage in bytes.
+    pub current_title_memory_usage_bytes: u32,
+    /// Peak title memory usage in bytes.
+    pub max_title_memory_usage_bytes: u32,
+    /// Total error count.
+    pub error_count: u32,
 }
 
 /// Public `DSTORAGE_REQUEST_OPTIONS` 128-bit bitfield (`#[repr(C)]`, 16 bytes).
@@ -94,9 +257,9 @@ pub struct DStorageRequestOptions {
 impl DStorageRequestOptions {
     /// Construct request options from `source_type`, `destination_type`, and `compression_format`.
     #[must_use]
-    pub const fn new(source_type: u32, destination_type: u32, compression_format: u32) -> Self {
+    pub const fn new(source_type: u64, destination_type: u32, compression_format: u32) -> Self {
         let lo = (compression_format as u64) & 0xFF;
-        let hi = ((source_type as u64) & 0x1) | (((destination_type as u64) & 0x7F) << 1);
+        let hi = (source_type & 0x1) | (((destination_type as u64) & 0x7F) << 1);
         Self { words: [lo, hi] }
     }
 
@@ -108,8 +271,8 @@ impl DStorageRequestOptions {
 
     /// Extract `SourceType` bit (`0` = File, `1` = Memory).
     #[must_use]
-    pub const fn source_type(self) -> u32 {
-        (self.words[1] & 0x1) as u32
+    pub const fn source_type(self) -> u64 {
+        self.words[1] & 0x1
     }
 
     /// Extract `DestinationType` bits (`0` = Memory).
@@ -215,12 +378,36 @@ pub struct ByHandleFileInformation {
     pub n_file_index_low: u32,
 }
 
-/// Public `DSTORAGE_QUEUE_INFO` (`#[repr(C)]`).
+/// Public `DSTORAGE_QUEUE_INFO` (`#[repr(C)]`, 40 bytes).
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct DStorageQueueInfo {
     /// Queue creation descriptor.
     pub desc: DStorageQueueDesc,
+    /// Number of empty slots available in the queue.
+    pub empty_slot_count: u16,
+    /// Number of requests until auto-submit triggers.
+    pub request_count_until_auto_submit: u16,
+}
+
+/// Public GDK `DSTORAGE_QUEUE_INFO` (Xbox `dstorage_xs.h`, `#[repr(C)]`, 32 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct DStorageQueueInfoXbox {
+    /// Xbox queue creation descriptor.
+    pub desc: DStorageQueueDescXbox,
+    /// Number of empty slots available in the queue.
+    pub empty_slot_count: u16,
+    /// Number of requests until auto-submit triggers.
+    pub request_count_until_auto_submit: u16,
+}
+
+/// Public GDK `DSTORAGE_QUEUE_INFO1` (Xbox `dstorage_xs.h`, `#[repr(C)]`, 40 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct DStorageQueueInfo1 {
+    /// Xbox queue1 creation descriptor (includes `options` at +24).
+    pub desc: DStorageQueueDesc1,
     /// Number of empty slots available in the queue.
     pub empty_slot_count: u16,
     /// Number of requests until auto-submit triggers.
@@ -241,7 +428,7 @@ pub struct DStorageErrorRecord {
     pub failed_request_tag: u64,
 }
 
-/// COM vtable for `IDStorageFactory`.
+/// COM vtable for Windows `IDStorageFactory` (`dstorage.h`, 8 slots).
 #[repr(C)]
 pub struct IDStorageFactoryVtbl {
     /// `IUnknown::QueryInterface`.
@@ -277,6 +464,55 @@ pub struct IDStorageFactoryVtbl {
     pub set_debug_flags: unsafe extern "win64" fn(this: *mut c_void, flags: u32),
     /// `IDStorageFactory::SetStagingBufferSize`.
     pub set_staging_buffer_size: unsafe extern "win64" fn(this: *mut c_void, size: u32) -> i32,
+}
+
+/// COM vtable for Xbox GDK `IDStorageFactoryX` / `X1` / `X2` (`dstorage_xs.h`, 11 slots).
+#[repr(C)]
+pub struct IDStorageFactoryX2Vtbl {
+    /// `IUnknown::QueryInterface` (slot 0).
+    pub query_interface:
+        unsafe extern "win64" fn(this: *mut c_void, riid: *const u8, ppv: *mut *mut c_void) -> i32,
+    /// `IUnknown::AddRef` (slot 1).
+    pub add_ref: unsafe extern "win64" fn(this: *mut c_void) -> u32,
+    /// `IUnknown::Release` (slot 2).
+    pub release: unsafe extern "win64" fn(this: *mut c_void) -> u32,
+    /// `IDStorageFactoryX::CreateQueue` (slot 3).
+    pub create_queue: unsafe extern "win64" fn(
+        this: *mut c_void,
+        desc: *const DStorageQueueDescXbox,
+        riid: *const u8,
+        ppv: *mut *mut c_void,
+    ) -> i32,
+    /// `IDStorageFactoryX::OpenFile` (slot 4).
+    pub open_file: unsafe extern "win64" fn(
+        this: *mut c_void,
+        path: *const u16,
+        riid: *const u8,
+        ppv: *mut *mut c_void,
+    ) -> i32,
+    /// `IDStorageFactoryX::CreateStatusArray` (slot 5).
+    pub create_status_array: unsafe extern "win64" fn(
+        this: *mut c_void,
+        capacity: u32,
+        name: *const u8,
+        riid: *const u8,
+        ppv: *mut *mut c_void,
+    ) -> i32,
+    /// `IDStorageFactoryX::SetCpuAffinity` (slot 6).
+    pub set_cpu_affinity: unsafe extern "win64" fn(this: *mut c_void, affinity: u64),
+    /// `IDStorageFactoryX::SetDebugFlags` (slot 7).
+    pub set_debug_flags: unsafe extern "win64" fn(this: *mut c_void, flags: u32),
+    /// `IDStorageFactoryX::SetStagingBufferSize` (slot 8).
+    pub set_staging_buffer_size: unsafe extern "win64" fn(this: *mut c_void, size: u32) -> i32,
+    /// `IDStorageFactoryX1::GetStats` (slot 9).
+    pub get_stats: unsafe extern "win64" fn(this: *mut c_void, stats: *mut DStorageStats),
+    /// `IDStorageFactoryX2::CreateQueue1` (slot 10).
+    pub create_queue1: unsafe extern "win64" fn(
+        this: *mut c_void,
+        desc: *const DStorageQueueDesc1,
+        riid: *const u8,
+        ppv: *mut *mut c_void,
+    ) -> i32,
 }
 
 /// COM vtable for `IDStorageFile`.
@@ -330,6 +566,44 @@ pub struct IDStorageQueueVtbl {
     pub query: unsafe extern "win64" fn(this: *mut c_void, info: *mut DStorageQueueInfo),
 }
 
+/// COM vtable for Xbox GDK `IDStorageQueueX` / `X1` / `X2` (`dstorage_xs.h`, 14 slots).
+#[repr(C)]
+pub struct IDStorageQueueX2Vtbl {
+    /// `IUnknown::QueryInterface` (slot 0).
+    pub query_interface:
+        unsafe extern "win64" fn(this: *mut c_void, riid: *const u8, ppv: *mut *mut c_void) -> i32,
+    /// `IUnknown::AddRef` (slot 1).
+    pub add_ref: unsafe extern "win64" fn(this: *mut c_void) -> u32,
+    /// `IUnknown::Release` (slot 2).
+    pub release: unsafe extern "win64" fn(this: *mut c_void) -> u32,
+    /// `IDStorageQueueX::EnqueueRequest` (slot 3).
+    pub enqueue_request:
+        unsafe extern "win64" fn(this: *mut c_void, request: *const DStorageRequest),
+    /// `IDStorageQueueX::EnqueueStatus` (slot 4).
+    pub enqueue_status:
+        unsafe extern "win64" fn(this: *mut c_void, status_array: *mut c_void, index: u32),
+    /// `IDStorageQueueX::EnqueueSignal` (slot 5).
+    pub enqueue_signal: unsafe extern "win64" fn(this: *mut c_void, fence: *mut c_void, value: u64),
+    /// `IDStorageQueueX::Submit` (slot 6).
+    pub submit: unsafe extern "win64" fn(this: *mut c_void),
+    /// `IDStorageQueueX::CancelRequestsWithTag` (slot 7).
+    pub cancel_requests_with_tag:
+        unsafe extern "win64" fn(this: *mut c_void, mask: u64, value: u64),
+    /// `IDStorageQueueX::Close` (slot 8).
+    pub close: unsafe extern "win64" fn(this: *mut c_void),
+    /// `IDStorageQueueX::GetErrorEvent` (slot 9).
+    pub get_error_event: unsafe extern "win64" fn(this: *mut c_void) -> *mut c_void,
+    /// `IDStorageQueueX::RetrieveErrorRecord` (slot 10).
+    pub retrieve_error_record:
+        unsafe extern "win64" fn(this: *mut c_void, record: *mut DStorageErrorRecord),
+    /// `IDStorageQueueX::Query` (slot 11).
+    pub query: unsafe extern "win64" fn(this: *mut c_void, info: *mut DStorageQueueInfoXbox),
+    /// `IDStorageQueueX1::EnqueueSetEvent` (slot 12).
+    pub enqueue_set_event: unsafe extern "win64" fn(this: *mut c_void, handle: *mut c_void),
+    /// `IDStorageQueueX2::Query1` (slot 13).
+    pub query1: unsafe extern "win64" fn(this: *mut c_void, info: *mut DStorageQueueInfo1),
+}
+
 /// COM vtable for `IDStorageStatusArray`.
 #[repr(C)]
 pub struct IDStorageStatusArrayVtbl {
@@ -346,10 +620,17 @@ pub struct IDStorageStatusArrayVtbl {
     pub get_hresult: unsafe extern "win64" fn(this: *mut c_void, index: u32) -> i32,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FactoryFlavor {
+    Windows,
+    Xbox,
+}
+
 #[repr(C)]
 struct DStorageFactoryObject {
-    lp_vtbl: *const IDStorageFactoryVtbl,
+    lp_vtbl: *const c_void,
     refcount: AtomicU32,
+    flavor: FactoryFlavor,
     vfs: Arc<dyn TitleVfs>,
 }
 
@@ -383,14 +664,29 @@ enum QueuedOp {
     SetEvent(usize),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum QueueFlavor {
+    Windows,
+    Xbox,
+    Xbox1,
+}
+
+#[derive(Default)]
+struct QueueErrorState {
+    record: DStorageErrorRecord,
+    error_events: Vec<u64>,
+}
+
 #[repr(C)]
 struct DStorageQueueObject {
-    lp_vtbl: *const IDStorageQueueVtbl,
+    lp_vtbl: *const c_void,
     refcount: AtomicU32,
+    flavor: QueueFlavor,
     desc: DStorageQueueDesc,
+    options: u64,
     closed: AtomicBool,
     pending: Mutex<Vec<QueuedOp>>,
-    error_record: Mutex<DStorageErrorRecord>,
+    error_state: Mutex<QueueErrorState>,
 }
 
 unsafe fn read_utf16_z(ptr: *const u16) -> Option<String> {
@@ -420,20 +716,69 @@ unsafe fn read_utf16_z(ptr: *const u16) -> Option<String> {
 
 unsafe extern "win64" fn factory_query_interface(
     this: *mut c_void,
-    _riid: *const u8,
+    riid: *const u8,
     ppv: *mut *mut c_void,
 ) -> i32 {
     if ppv.is_null() {
+        if crate::trace::hle_trace_stderr_enabled() {
+            let riid_str = unsafe { format_riid(riid) };
+            crate::trace::record_hle_call(format!(
+                "IDStorageFactory::QueryInterface(riid={riid_str}, ppv=0x0) -> {E_POINTER:#x}"
+            ));
+        }
         return E_POINTER;
     }
     if this.is_null() {
+        if crate::trace::hle_trace_stderr_enabled() {
+            let riid_str = unsafe { format_riid(riid) };
+            crate::trace::record_hle_call(format!(
+                "IDStorageFactory::QueryInterface(riid={riid_str}) -> {E_INVALIDARG:#x}"
+            ));
+        }
         return E_INVALIDARG;
     }
-    unsafe {
-        factory_add_ref(this);
-        *ppv = this;
+    if riid.is_null() {
+        // SAFETY: `ppv` is non-null and writable.
+        unsafe { *ppv = std::ptr::null_mut() };
+        if crate::trace::hle_trace_stderr_enabled() {
+            crate::trace::record_hle_call(format!(
+                "IDStorageFactory::QueryInterface(riid=<null>) -> {E_POINTER:#x}"
+            ));
+        }
+        return E_POINTER;
     }
-    S_OK
+    // SAFETY: `this` is a valid `DStorageFactoryObject`.
+    let factory = unsafe { &*(this as *const DStorageFactoryObject) };
+    // SAFETY: `riid` is non-null and points to a 16-byte COM GUID.
+    let iid = unsafe { *(riid as *const [u8; 16]) };
+    let supported = match factory.flavor {
+        FactoryFlavor::Windows => matches!(iid, IID_IUNKNOWN | IID_IDSTORAGE_FACTORY),
+        FactoryFlavor::Xbox => matches!(
+            iid,
+            IID_IUNKNOWN
+                | IID_IDSTORAGE_FACTORY_X
+                | IID_IDSTORAGE_FACTORY_X1
+                | IID_IDSTORAGE_FACTORY_X2
+        ),
+    };
+    let hr = if supported {
+        unsafe {
+            factory_add_ref(this);
+            *ppv = this;
+        }
+        S_OK
+    } else {
+        // SAFETY: `ppv` is non-null and writable.
+        unsafe { *ppv = std::ptr::null_mut() };
+        E_NOINTERFACE
+    };
+    if crate::trace::hle_trace_stderr_enabled() {
+        let riid_str = unsafe { format_riid(riid) };
+        crate::trace::record_hle_call(format!(
+            "IDStorageFactory::QueryInterface(riid={riid_str}) -> {hr:#x}"
+        ));
+    }
+    hr
 }
 
 unsafe extern "win64" fn factory_add_ref(this: *mut c_void) -> u32 {
@@ -460,28 +805,93 @@ unsafe extern "win64" fn factory_release(this: *mut c_void) -> u32 {
     }
 }
 
+unsafe fn create_queue_impl(
+    flavor: QueueFlavor,
+    q_desc: DStorageQueueDesc,
+    options: u64,
+    ppv: *mut *mut c_void,
+) -> *mut c_void {
+    let lp_vtbl = match flavor {
+        QueueFlavor::Windows => dstorage_queue_vtbl() as *const IDStorageQueueVtbl as *const c_void,
+        QueueFlavor::Xbox | QueueFlavor::Xbox1 => {
+            dstorage_queue_x2_vtbl() as *const IDStorageQueueX2Vtbl as *const c_void
+        }
+    };
+    let queue = Box::new(DStorageQueueObject {
+        lp_vtbl,
+        refcount: AtomicU32::new(1),
+        flavor,
+        desc: q_desc,
+        options,
+        closed: AtomicBool::new(false),
+        pending: Mutex::new(Vec::new()),
+        error_state: Mutex::new(QueueErrorState::default()),
+    });
+    let ptr = Box::into_raw(queue) as *mut c_void;
+    // SAFETY: `ppv` is non-null and writable.
+    unsafe {
+        *ppv = ptr;
+    }
+    ptr
+}
+
 unsafe extern "win64" fn factory_create_queue(
     this: *mut c_void,
     desc: *const DStorageQueueDesc,
-    _riid: *const u8,
+    riid: *const u8,
     ppv: *mut *mut c_void,
 ) -> i32 {
     if this.is_null() || desc.is_null() || ppv.is_null() {
+        if crate::trace::hle_trace_stderr_enabled() {
+            crate::trace::record_hle_call(format!(
+                "IDStorageFactory::CreateQueue() -> {E_POINTER:#x}"
+            ));
+        }
         return E_POINTER;
     }
     // SAFETY: `desc` is non-null and readable.
     let q_desc = unsafe { *desc };
-    let queue = Box::new(DStorageQueueObject {
-        lp_vtbl: dstorage_queue_vtbl(),
-        refcount: AtomicU32::new(1),
-        desc: q_desc,
-        closed: AtomicBool::new(false),
-        pending: Mutex::new(Vec::new()),
-        error_record: Mutex::new(DStorageErrorRecord::default()),
-    });
-    // SAFETY: `ppv` is non-null and writable.
-    unsafe {
-        *ppv = Box::into_raw(queue) as *mut c_void;
+    let ptr = unsafe { create_queue_impl(QueueFlavor::Windows, q_desc, 0, ppv) };
+    if crate::trace::hle_trace_stderr_enabled() {
+        let riid_str = unsafe { format_riid(riid) };
+        crate::trace::record_hle_call(format!(
+            "IDStorageFactory::CreateQueue(source_type={}, capacity={}, priority={}, riid={riid_str}) -> S_OK ({:#x})",
+            q_desc.source_type, q_desc.capacity, q_desc.priority, ptr as usize
+        ));
+    }
+    S_OK
+}
+
+unsafe extern "win64" fn factory_create_queue_xbox(
+    this: *mut c_void,
+    desc: *const DStorageQueueDescXbox,
+    riid: *const u8,
+    ppv: *mut *mut c_void,
+) -> i32 {
+    if this.is_null() || desc.is_null() || ppv.is_null() {
+        if crate::trace::hle_trace_stderr_enabled() {
+            crate::trace::record_hle_call(format!(
+                "IDStorageFactoryX::CreateQueue() -> {E_POINTER:#x}"
+            ));
+        }
+        return E_POINTER;
+    }
+    // SAFETY: `desc` is non-null and readable.
+    let dx = unsafe { *desc };
+    let q_desc = DStorageQueueDesc {
+        source_type: dx.source_type,
+        capacity: dx.capacity,
+        priority: dx.priority,
+        name: dx.name,
+        device: std::ptr::null_mut(),
+    };
+    let ptr = unsafe { create_queue_impl(QueueFlavor::Xbox, q_desc, 0, ppv) };
+    if crate::trace::hle_trace_stderr_enabled() {
+        let riid_str = unsafe { format_riid(riid) };
+        crate::trace::record_hle_call(format!(
+            "IDStorageFactoryX::CreateQueue(source_type={}, capacity={}, priority={}, riid={riid_str}) -> S_OK ({:#x})",
+            dx.source_type, dx.capacity, dx.priority, ptr as usize
+        ));
     }
     S_OK
 }
@@ -489,21 +899,41 @@ unsafe extern "win64" fn factory_create_queue(
 unsafe extern "win64" fn factory_open_file(
     this: *mut c_void,
     path: *const u16,
-    _riid: *const u8,
+    riid: *const u8,
     ppv: *mut *mut c_void,
 ) -> i32 {
     if this.is_null() || path.is_null() || ppv.is_null() {
+        if crate::trace::hle_trace_stderr_enabled() {
+            crate::trace::record_hle_call(format!(
+                "IDStorageFactory::OpenFile(path=<null>) -> {E_POINTER:#x}"
+            ));
+        }
         return E_POINTER;
     }
     // SAFETY: `this` is a valid `DStorageFactoryObject`.
     let factory = unsafe { &*(this as *const DStorageFactoryObject) };
     let Some(raw_path) = (unsafe { read_utf16_z(path) }) else {
+        if crate::trace::hle_trace_stderr_enabled() {
+            crate::trace::record_hle_call(format!(
+                "IDStorageFactory::OpenFile(path=<invalid-utf16>) -> {E_INVALIDARG:#x}"
+            ));
+        }
         return E_INVALIDARG;
     };
     let Ok(norm_path) = translate_guest_path(&raw_path) else {
+        if crate::trace::hle_trace_stderr_enabled() {
+            crate::trace::record_hle_call(format!(
+                "IDStorageFactory::OpenFile(path=\"{raw_path}\") -> {E_FILE_NOT_FOUND:#x}"
+            ));
+        }
         return E_FILE_NOT_FOUND;
     };
     let Ok(handle) = factory.vfs.open(&norm_path) else {
+        if crate::trace::hle_trace_stderr_enabled() {
+            crate::trace::record_hle_call(format!(
+                "IDStorageFactory::OpenFile(path=\"{norm_path}\") -> {E_FILE_NOT_FOUND:#x}"
+            ));
+        }
         return E_FILE_NOT_FOUND;
     };
     let file_size = factory
@@ -520,9 +950,17 @@ unsafe extern "win64" fn factory_open_file(
         file_size,
         closed: AtomicBool::new(false),
     });
+    let ptr = Box::into_raw(file) as *mut c_void;
     // SAFETY: `ppv` is non-null and writable.
     unsafe {
-        *ppv = Box::into_raw(file) as *mut c_void;
+        *ppv = ptr;
+    }
+    if crate::trace::hle_trace_stderr_enabled() {
+        let riid_str = unsafe { format_riid(riid) };
+        crate::trace::record_hle_call(format!(
+            "IDStorageFactory::OpenFile(path=\"{norm_path}\", riid={riid_str}) -> S_OK ({:#x})",
+            ptr as usize
+        ));
     }
     S_OK
 }
@@ -531,13 +969,23 @@ unsafe extern "win64" fn factory_create_status_array(
     _this: *mut c_void,
     capacity: u32,
     _name: *const u8,
-    _riid: *const u8,
+    riid: *const u8,
     ppv: *mut *mut c_void,
 ) -> i32 {
     if ppv.is_null() {
+        if crate::trace::hle_trace_stderr_enabled() {
+            crate::trace::record_hle_call(format!(
+                "IDStorageFactory::CreateStatusArray(capacity={capacity}, ppv=0x0) -> {E_POINTER:#x}"
+            ));
+        }
         return E_POINTER;
     }
     if capacity == 0 {
+        if crate::trace::hle_trace_stderr_enabled() {
+            crate::trace::record_hle_call(format!(
+                "IDStorageFactory::CreateStatusArray(capacity=0) -> {E_INVALIDARG:#x}"
+            ));
+        }
         return E_INVALIDARG;
     }
     let arr = Box::new(DStorageStatusArrayObject {
@@ -551,16 +999,97 @@ unsafe extern "win64" fn factory_create_status_array(
             capacity as usize
         ]),
     });
+    let ptr = Box::into_raw(arr) as *mut c_void;
     // SAFETY: `ppv` is non-null and writable.
     unsafe {
-        *ppv = Box::into_raw(arr) as *mut c_void;
+        *ppv = ptr;
+    }
+    if crate::trace::hle_trace_stderr_enabled() {
+        let riid_str = unsafe { format_riid(riid) };
+        crate::trace::record_hle_call(format!(
+            "IDStorageFactory::CreateStatusArray(capacity={capacity}, riid={riid_str}) -> S_OK ({:#x})",
+            ptr as usize
+        ));
     }
     S_OK
 }
 
-unsafe extern "win64" fn factory_set_debug_flags(_this: *mut c_void, _flags: u32) {}
+unsafe extern "win64" fn factory_set_debug_flags(_this: *mut c_void, flags: u32) {
+    if crate::trace::hle_trace_stderr_enabled() {
+        crate::trace::record_hle_call(format!("IDStorageFactory::SetDebugFlags(flags={flags:#x})"));
+    }
+}
 
-unsafe extern "win64" fn factory_set_staging_buffer_size(_this: *mut c_void, _size: u32) -> i32 {
+unsafe extern "win64" fn factory_set_staging_buffer_size(_this: *mut c_void, size: u32) -> i32 {
+    if crate::trace::hle_trace_stderr_enabled() {
+        crate::trace::record_hle_call(format!(
+            "IDStorageFactory::SetStagingBufferSize(size={size}) -> S_OK"
+        ));
+    }
+    S_OK
+}
+
+unsafe extern "win64" fn factory_set_cpu_affinity(_this: *mut c_void, affinity: u64) {
+    if crate::trace::hle_trace_stderr_enabled() {
+        crate::trace::record_hle_call(format!(
+            "IDStorageFactoryX::SetCpuAffinity(affinity={affinity:#x})"
+        ));
+    }
+}
+
+unsafe extern "win64" fn factory_get_stats(this: *mut c_void, stats: *mut DStorageStats) {
+    if this.is_null() || stats.is_null() {
+        if crate::trace::hle_trace_stderr_enabled() {
+            crate::trace::record_hle_call(format!(
+                "IDStorageFactoryX1::GetStats(stats={:#x}) -> <null>",
+                stats as usize
+            ));
+        }
+        return;
+    }
+    // SAFETY: `stats` is non-null and writable.
+    unsafe {
+        *stats = DStorageStats::default();
+    }
+    if crate::trace::hle_trace_stderr_enabled() {
+        crate::trace::record_hle_call(format!(
+            "IDStorageFactoryX1::GetStats(stats={:#x})",
+            stats as usize
+        ));
+    }
+}
+
+unsafe extern "win64" fn factory_create_queue1(
+    this: *mut c_void,
+    desc: *const DStorageQueueDesc1,
+    riid: *const u8,
+    ppv: *mut *mut c_void,
+) -> i32 {
+    if this.is_null() || desc.is_null() || ppv.is_null() {
+        if crate::trace::hle_trace_stderr_enabled() {
+            crate::trace::record_hle_call(format!(
+                "IDStorageFactoryX2::CreateQueue1() -> {E_POINTER:#x}"
+            ));
+        }
+        return E_POINTER;
+    }
+    // SAFETY: `desc` is non-null and readable.
+    let d1 = unsafe { *desc };
+    let q_desc = DStorageQueueDesc {
+        source_type: d1.source_type,
+        capacity: d1.capacity,
+        priority: d1.priority,
+        name: d1.name,
+        device: std::ptr::null_mut(),
+    };
+    let ptr = unsafe { create_queue_impl(QueueFlavor::Xbox1, q_desc, d1.options, ppv) };
+    if crate::trace::hle_trace_stderr_enabled() {
+        let riid_str = unsafe { format_riid(riid) };
+        crate::trace::record_hle_call(format!(
+            "IDStorageFactoryX2::CreateQueue1(source_type={}, capacity={}, priority={}, options={:#x}, riid={riid_str}) -> S_OK ({:#x})",
+            d1.source_type, d1.capacity, d1.priority, d1.options, ptr as usize
+        ));
+    }
     S_OK
 }
 
@@ -578,6 +1107,28 @@ fn dstorage_factory_vtbl() -> &'static IDStorageFactoryVtbl {
             set_staging_buffer_size: factory_set_staging_buffer_size,
         };
         // SAFETY: `IDStorageFactoryVtbl` is a `#[repr(C)]` struct of fn pointers.
+        unsafe { crate::tls_bridge::wrap_vtbl_slots(&mut v) };
+        v
+    })
+}
+
+fn dstorage_factory_x2_vtbl() -> &'static IDStorageFactoryX2Vtbl {
+    static VTBL: std::sync::OnceLock<IDStorageFactoryX2Vtbl> = std::sync::OnceLock::new();
+    VTBL.get_or_init(|| {
+        let mut v = IDStorageFactoryX2Vtbl {
+            query_interface: factory_query_interface,
+            add_ref: factory_add_ref,
+            release: factory_release,
+            create_queue: factory_create_queue_xbox,
+            open_file: factory_open_file,
+            create_status_array: factory_create_status_array,
+            set_cpu_affinity: factory_set_cpu_affinity,
+            set_debug_flags: factory_set_debug_flags,
+            set_staging_buffer_size: factory_set_staging_buffer_size,
+            get_stats: factory_get_stats,
+            create_queue1: factory_create_queue1,
+        };
+        // SAFETY: `IDStorageFactoryX2Vtbl` is a `#[repr(C)]` struct of fn pointers.
         unsafe { crate::tls_bridge::wrap_vtbl_slots(&mut v) };
         v
     })
@@ -633,6 +1184,9 @@ unsafe extern "win64" fn file_close(this: *mut c_void) {
     if this.is_null() {
         return;
     }
+    if crate::trace::hle_trace_stderr_enabled() {
+        crate::trace::record_hle_call(format!("IDStorageFile::Close(this={:#x})", this as usize));
+    }
     let obj = unsafe { &*(this as *const DStorageFileObject) };
     obj.closed.store(true, Ordering::Release);
 }
@@ -642,10 +1196,22 @@ unsafe extern "win64" fn file_get_file_information(
     info: *mut ByHandleFileInformation,
 ) -> i32 {
     if this.is_null() || info.is_null() {
+        if crate::trace::hle_trace_stderr_enabled() {
+            crate::trace::record_hle_call(format!(
+                "IDStorageFile::GetFileInformation(this={:#x}, info={:#x}) -> {E_POINTER:#x}",
+                this as usize, info as usize
+            ));
+        }
         return E_POINTER;
     }
     let obj = unsafe { &*(this as *const DStorageFileObject) };
     if obj.closed.load(Ordering::Acquire) {
+        if crate::trace::hle_trace_stderr_enabled() {
+            crate::trace::record_hle_call(format!(
+                "IDStorageFile::GetFileInformation(this={:#x}) -> {E_INVALIDARG:#x}",
+                this as usize
+            ));
+        }
         return E_INVALIDARG;
     }
     let out = ByHandleFileInformation {
@@ -658,6 +1224,12 @@ unsafe extern "win64" fn file_get_file_information(
     // SAFETY: `info` is non-null and writable.
     unsafe {
         *info = out;
+    }
+    if crate::trace::hle_trace_stderr_enabled() {
+        crate::trace::record_hle_call(format!(
+            "IDStorageFile::GetFileInformation(this={:#x}, size={}) -> S_OK",
+            this as usize, obj.file_size
+        ));
     }
     S_OK
 }
@@ -816,6 +1388,16 @@ unsafe extern "win64" fn queue_enqueue_request(this: *mut c_void, request: *cons
     }
     // SAFETY: `request` is non-null and readable.
     let req = unsafe { *request };
+    if crate::trace::hle_trace_stderr_enabled() {
+        crate::trace::record_hle_call(format!(
+            "IDStorageQueue::EnqueueRequest(this={:#x}, src={}, dst={}, uncompressed_size={}, tag={:#x})",
+            this as usize,
+            req.options.source_type(),
+            req.options.destination_type(),
+            req.uncompressed_size,
+            req.cancellation_tag
+        ));
+    }
     obj.pending
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -834,6 +1416,12 @@ unsafe extern "win64" fn queue_enqueue_status(
     if obj.closed.load(Ordering::Acquire) {
         return;
     }
+    if crate::trace::hle_trace_stderr_enabled() {
+        crate::trace::record_hle_call(format!(
+            "IDStorageQueue::EnqueueStatus(this={:#x}, status_array={:#x}, index={index})",
+            this as usize, status_array as usize
+        ));
+    }
     obj.pending
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -843,11 +1431,13 @@ unsafe extern "win64" fn queue_enqueue_status(
         });
 }
 
-unsafe extern "win64" fn queue_enqueue_signal(
-    _this: *mut c_void,
-    _fence: *mut c_void,
-    _value: u64,
-) {
+unsafe extern "win64" fn queue_enqueue_signal(this: *mut c_void, fence: *mut c_void, value: u64) {
+    if crate::trace::hle_trace_stderr_enabled() {
+        crate::trace::record_hle_call(format!(
+            "IDStorageQueue::EnqueueSignal(this={:#x}, fence={:#x}, value={value})",
+            this as usize, fence as usize
+        ));
+    }
 }
 
 unsafe extern "win64" fn queue_enqueue_set_event(this: *mut c_void, handle: *mut c_void) {
@@ -857,6 +1447,12 @@ unsafe extern "win64" fn queue_enqueue_set_event(this: *mut c_void, handle: *mut
     let obj = unsafe { &*(this as *const DStorageQueueObject) };
     if obj.closed.load(Ordering::Acquire) {
         return;
+    }
+    if crate::trace::hle_trace_stderr_enabled() {
+        crate::trace::record_hle_call(format!(
+            "IDStorageQueue::EnqueueSetEvent(this={:#x}, handle={:#x})",
+            this as usize, handle as usize
+        ));
     }
     obj.pending
         .lock()
@@ -940,6 +1536,13 @@ unsafe extern "win64" fn queue_submit(this: *mut c_void) {
         let mut guard = obj.pending.lock().unwrap_or_else(|e| e.into_inner());
         std::mem::take(&mut *guard)
     };
+    if crate::trace::hle_trace_stderr_enabled() {
+        crate::trace::record_hle_call(format!(
+            "IDStorageQueue::Submit(this={:#x}, ops={})",
+            this as usize,
+            ops.len()
+        ));
+    }
 
     let mut batch_hr = S_OK;
     for op in ops {
@@ -950,13 +1553,16 @@ unsafe extern "win64" fn queue_submit(this: *mut c_void) {
                     if batch_hr == S_OK {
                         batch_hr = hr;
                     }
-                    let mut err = obj.error_record.lock().unwrap_or_else(|e| e.into_inner());
-                    if err.failure_count == 0 {
-                        err.first_failure_hresult = hr;
-                        err.first_failure_command_type = 0;
-                        err.failed_request_tag = req.cancellation_tag;
+                    let mut state = obj.error_state.lock().unwrap_or_else(|e| e.into_inner());
+                    if state.record.failure_count == 0 {
+                        state.record.first_failure_hresult = hr;
+                        state.record.first_failure_command_type = 0;
+                        state.record.failed_request_tag = req.cancellation_tag;
                     }
-                    err.failure_count = err.failure_count.saturating_add(1);
+                    state.record.failure_count = state.record.failure_count.saturating_add(1);
+                    if let Some(ctx) = KernelContext::current() {
+                        state.error_events.retain(|&h| ctx.set_event(h).is_ok());
+                    }
                 }
             }
             QueuedOp::Status { array, index } => {
@@ -996,6 +1602,9 @@ unsafe extern "win64" fn queue_close(this: *mut c_void) {
     if this.is_null() {
         return;
     }
+    if crate::trace::hle_trace_stderr_enabled() {
+        crate::trace::record_hle_call(format!("IDStorageQueue::Close(this={:#x})", this as usize));
+    }
     let obj = unsafe { &*(this as *const DStorageQueueObject) };
     obj.closed.store(true, Ordering::Release);
     obj.pending
@@ -1012,12 +1621,44 @@ unsafe extern "win64" fn queue_retrieve_error_record(
         return;
     }
     let obj = unsafe { &*(this as *const DStorageQueueObject) };
-    let mut err = obj.error_record.lock().unwrap_or_else(|e| e.into_inner());
+    let mut state = obj.error_state.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::trace::hle_trace_stderr_enabled() {
+        crate::trace::record_hle_call(format!(
+            "IDStorageQueue::RetrieveErrorRecord(this={:#x}, failure_count={})",
+            this as usize, state.record.failure_count
+        ));
+    }
     // SAFETY: `record` is non-null and writable.
     unsafe {
-        *record = *err;
+        *record = state.record;
     }
-    *err = DStorageErrorRecord::default();
+    state.record = DStorageErrorRecord::default();
+    if let Some(ctx) = KernelContext::current() {
+        state.error_events.retain(|&h| ctx.reset_event(h).is_ok());
+    }
+}
+
+unsafe extern "win64" fn queue_get_error_event(this: *mut c_void) -> *mut c_void {
+    if this.is_null() {
+        return std::ptr::null_mut();
+    }
+    let obj = unsafe { &*(this as *const DStorageQueueObject) };
+    let mut state = obj.error_state.lock().unwrap_or_else(|e| e.into_inner());
+    let handle = if let Some(ctx) = KernelContext::current() {
+        let signalled = state.record.failure_count > 0;
+        let h = ctx.create_event(true, signalled);
+        state.error_events.push(h);
+        h as usize
+    } else {
+        0
+    };
+    if crate::trace::hle_trace_stderr_enabled() {
+        crate::trace::record_hle_call(format!(
+            "IDStorageQueueX::GetErrorEvent(this={:#x}) -> {handle:#x}",
+            this as usize
+        ));
+    }
+    handle as *mut c_void
 }
 
 unsafe extern "win64" fn queue_query(this: *mut c_void, info: *mut DStorageQueueInfo) {
@@ -1027,12 +1668,77 @@ unsafe extern "win64" fn queue_query(this: *mut c_void, info: *mut DStorageQueue
     let obj = unsafe { &*(this as *const DStorageQueueObject) };
     let pending_len = obj.pending.lock().unwrap_or_else(|e| e.into_inner()).len();
     let empty = obj.desc.capacity.saturating_sub(pending_len as u16);
+    if crate::trace::hle_trace_stderr_enabled() {
+        crate::trace::record_hle_call(format!(
+            "IDStorageQueue::Query(this={:#x}, empty_slots={empty})",
+            this as usize
+        ));
+    }
     let out = DStorageQueueInfo {
         desc: obj.desc,
         empty_slot_count: empty,
         request_count_until_auto_submit: obj.desc.capacity,
     };
-    // SAFETY: `info` is non-null and writable.
+    // SAFETY: `info` is non-null and writable for `DStorageQueueInfo` (40 bytes).
+    unsafe {
+        *info = out;
+    }
+}
+
+unsafe extern "win64" fn queue_query_xbox(this: *mut c_void, info: *mut DStorageQueueInfoXbox) {
+    if this.is_null() || info.is_null() {
+        return;
+    }
+    let obj = unsafe { &*(this as *const DStorageQueueObject) };
+    let pending_len = obj.pending.lock().unwrap_or_else(|e| e.into_inner()).len();
+    let empty = obj.desc.capacity.saturating_sub(pending_len as u16);
+    if crate::trace::hle_trace_stderr_enabled() {
+        crate::trace::record_hle_call(format!(
+            "IDStorageQueueX::Query(this={:#x}, empty_slots={empty})",
+            this as usize
+        ));
+    }
+    let out = DStorageQueueInfoXbox {
+        desc: DStorageQueueDescXbox {
+            source_type: obj.desc.source_type,
+            capacity: obj.desc.capacity,
+            priority: obj.desc.priority,
+            name: obj.desc.name,
+        },
+        empty_slot_count: empty,
+        request_count_until_auto_submit: obj.desc.capacity,
+    };
+    // SAFETY: `info` is non-null and writable for `DStorageQueueInfoXbox` (32 bytes).
+    unsafe {
+        *info = out;
+    }
+}
+
+unsafe extern "win64" fn queue_query1(this: *mut c_void, info: *mut DStorageQueueInfo1) {
+    if this.is_null() || info.is_null() {
+        return;
+    }
+    let obj = unsafe { &*(this as *const DStorageQueueObject) };
+    let pending_len = obj.pending.lock().unwrap_or_else(|e| e.into_inner()).len();
+    let empty = obj.desc.capacity.saturating_sub(pending_len as u16);
+    if crate::trace::hle_trace_stderr_enabled() {
+        crate::trace::record_hle_call(format!(
+            "IDStorageQueueX2::Query1(this={:#x}, empty_slots={empty}, options={:#x})",
+            this as usize, obj.options
+        ));
+    }
+    let out = DStorageQueueInfo1 {
+        desc: DStorageQueueDesc1 {
+            source_type: obj.desc.source_type,
+            capacity: obj.desc.capacity,
+            priority: obj.desc.priority,
+            name: obj.desc.name,
+            options: obj.options,
+        },
+        empty_slot_count: empty,
+        request_count_until_auto_submit: obj.desc.capacity,
+    };
+    // SAFETY: `info` is non-null and writable for `DStorageQueueInfo1` (40 bytes).
     unsafe {
         *info = out;
     }
@@ -1061,6 +1767,31 @@ fn dstorage_queue_vtbl() -> &'static IDStorageQueueVtbl {
     })
 }
 
+fn dstorage_queue_x2_vtbl() -> &'static IDStorageQueueX2Vtbl {
+    static VTBL: std::sync::OnceLock<IDStorageQueueX2Vtbl> = std::sync::OnceLock::new();
+    VTBL.get_or_init(|| {
+        let mut v = IDStorageQueueX2Vtbl {
+            query_interface: queue_query_interface,
+            add_ref: queue_add_ref,
+            release: queue_release,
+            enqueue_request: queue_enqueue_request,
+            enqueue_status: queue_enqueue_status,
+            enqueue_signal: queue_enqueue_signal,
+            submit: queue_submit,
+            cancel_requests_with_tag: queue_cancel_requests_with_tag,
+            close: queue_close,
+            get_error_event: queue_get_error_event,
+            retrieve_error_record: queue_retrieve_error_record,
+            query: queue_query_xbox,
+            enqueue_set_event: queue_enqueue_set_event,
+            query1: queue_query1,
+        };
+        // SAFETY: `IDStorageQueueX2Vtbl` is a `#[repr(C)]` struct of fn pointers.
+        unsafe { crate::tls_bridge::wrap_vtbl_slots(&mut v) };
+        v
+    })
+}
+
 // ============================================================================
 // DLL Exports
 // ============================================================================
@@ -1072,29 +1803,59 @@ pub extern "win64" fn win64_dstorage_set_configuration(
     S_OK
 }
 
-/// `DStorageGetFactory(riid, ppv) -> HRESULT`.
-///
-/// # Safety
-///
-/// `ppv` must be a valid writable pointer to receive the `IDStorageFactory*` interface.
-pub unsafe extern "win64" fn win64_dstorage_get_factory(
-    _riid: *const u8,
+unsafe fn dstorage_get_factory_impl(
+    fn_name: &str,
+    default_flavor: FactoryFlavor,
+    riid: *const u8,
     ppv: *mut *mut c_void,
 ) -> i32 {
     if ppv.is_null() {
-        crate::trace::record_hle_call(format!("DStorageGetFactory(ppv=0x0) -> {E_POINTER:#x}"));
+        if crate::trace::hle_trace_stderr_enabled() {
+            let riid_str = unsafe { format_riid(riid) };
+            crate::trace::record_hle_call(format!(
+                "{fn_name}(riid={riid_str}, ppv=0x0) -> {E_POINTER:#x}"
+            ));
+        }
         return E_POINTER;
     }
     let Some(ctx) = KernelContext::current() else {
-        crate::trace::record_hle_call(format!(
-            "DStorageGetFactory(ppv={:#x}) -> {E_FAIL:#x}",
-            ppv as usize
-        ));
+        if crate::trace::hle_trace_stderr_enabled() {
+            let riid_str = unsafe { format_riid(riid) };
+            crate::trace::record_hle_call(format!(
+                "{fn_name}(riid={riid_str}, ppv={:#x}) -> {E_FAIL:#x}",
+                ppv as usize
+            ));
+        }
         return E_FAIL;
     };
+    let flavor = if riid.is_null() {
+        default_flavor
+    } else {
+        // SAFETY: `riid` is non-null and points to a 16-byte COM GUID.
+        let iid = unsafe { *(riid as *const [u8; 16]) };
+        if matches!(
+            iid,
+            IID_IDSTORAGE_FACTORY_X | IID_IDSTORAGE_FACTORY_X1 | IID_IDSTORAGE_FACTORY_X2
+        ) {
+            FactoryFlavor::Xbox
+        } else if iid == IID_IDSTORAGE_FACTORY {
+            FactoryFlavor::Windows
+        } else {
+            default_flavor
+        }
+    };
+    let lp_vtbl = match flavor {
+        FactoryFlavor::Windows => {
+            dstorage_factory_vtbl() as *const IDStorageFactoryVtbl as *const c_void
+        }
+        FactoryFlavor::Xbox => {
+            dstorage_factory_x2_vtbl() as *const IDStorageFactoryX2Vtbl as *const c_void
+        }
+    };
     let factory = Box::new(DStorageFactoryObject {
-        lp_vtbl: dstorage_factory_vtbl(),
+        lp_vtbl,
         refcount: AtomicU32::new(1),
+        flavor,
         vfs: Arc::clone(ctx.vfs()),
     });
     // SAFETY: `ppv` is non-null and writable.
@@ -1102,11 +1863,40 @@ pub unsafe extern "win64" fn win64_dstorage_get_factory(
     unsafe {
         *ppv = ptr;
     }
-    crate::trace::record_hle_call(format!(
-        "DStorageGetFactory(ppv={:#x}) -> S_OK ({:#x})",
-        ppv as usize, ptr as usize
-    ));
+    if crate::trace::hle_trace_stderr_enabled() {
+        let riid_str = unsafe { format_riid(riid) };
+        crate::trace::record_hle_call(format!(
+            "{fn_name}(riid={riid_str}, ppv={:#x}) -> S_OK ({:#x})",
+            ppv as usize, ptr as usize
+        ));
+    }
     S_OK
+}
+
+/// `dstorage.dll!DStorageGetFactory(riid, ppv) -> HRESULT`.
+///
+/// # Safety
+///
+/// `ppv` must be a valid writable pointer to receive the `IDStorageFactory*` interface.
+pub unsafe extern "win64" fn win64_dstorage_get_factory(
+    riid: *const u8,
+    ppv: *mut *mut c_void,
+) -> i32 {
+    unsafe { dstorage_get_factory_impl("DStorageGetFactory", FactoryFlavor::Windows, riid, ppv) }
+}
+
+/// `xcrdapi.dll!DStorageGetFactory(riid, ppv) -> HRESULT`.
+///
+/// # Safety
+///
+/// `ppv` must be a valid writable pointer to receive the `IDStorageFactoryX*` interface.
+pub unsafe extern "win64" fn win64_xcrdapi_dstorage_get_factory(
+    riid: *const u8,
+    ppv: *mut *mut c_void,
+) -> i32 {
+    unsafe {
+        dstorage_get_factory_impl("xcrdapi!DStorageGetFactory", FactoryFlavor::Xbox, riid, ppv)
+    }
 }
 
 /// Register `dstorage.dll` exports.

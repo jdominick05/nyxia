@@ -579,7 +579,6 @@ fn dstorage_szvd_archive_read_status_and_error_record() {
         source_type: DSTORAGE_REQUEST_SOURCE_FILE,
         capacity: 64,
         priority: 0,
-        _pad: 0,
         name: std::ptr::null(),
         device: std::ptr::null_mut(),
     };
