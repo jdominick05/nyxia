@@ -235,6 +235,9 @@ pub unsafe extern "win64" fn win64_winhttp_open(
 ) -> usize {
     let h = alloc_handle(WinHttpHandleKind::Session);
     set_last_error(ERROR_SUCCESS);
+    if crate::trace::hle_trace_stderr_enabled() {
+        crate::trace::record_hle_call(format!("WinHttpOpen() -> {h:#x}"));
+    }
     h
 }
 

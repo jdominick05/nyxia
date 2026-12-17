@@ -708,6 +708,10 @@ unsafe extern "win64" fn win64_xmem_alloc(size: usize, _attributes: u64) -> *mut
     guard.allocs.insert(ptr as usize, actual);
     guard.allocated_virtual_bytes = guard.allocated_virtual_bytes.saturating_add(actual as u64);
     guard.update_peak();
+    drop(guard);
+    if crate::trace::hle_trace_stderr_enabled() {
+        crate::trace::record_hle_call(format!("XMemAlloc(size={size}) -> {:#x}", ptr as usize));
+    }
     ptr as *mut c_void
 }
 
@@ -847,11 +851,23 @@ unsafe extern "win64" fn win64_xmem_virtual_alloc(
         };
         let ptr = ctx.virtual_alloc(preferred, dw_size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
         if ptr != 0 {
+            if crate::trace::hle_trace_stderr_enabled() {
+                crate::trace::record_hle_call(format!(
+                    "XMemVirtualAlloc(size={dw_size}) -> {ptr:#x}"
+                ));
+            }
             return ptr as *mut c_void;
         }
     }
     // SAFETY: fallback to tracked XMem allocation.
-    unsafe { win64_xmem_alloc(dw_size, 0) }
+    let ptr = unsafe { win64_xmem_alloc(dw_size, 0) };
+    if crate::trace::hle_trace_stderr_enabled() {
+        crate::trace::record_hle_call(format!(
+            "XMemVirtualAlloc(size={dw_size}) -> {:#x}",
+            ptr as usize
+        ));
+    }
+    ptr
 }
 
 /// Win64 `MEMORY_BASIC_INFORMATION` (`#[repr(C)]`, 48 bytes).
@@ -941,6 +957,10 @@ unsafe extern "win64" fn win64_xmem_get_working_set_statistics(
             active_physical_pages: guard.physical_pages.len() as u64,
             active_mappings: guard.mappings.len() as u64,
         };
+    }
+    drop(guard);
+    if crate::trace::hle_trace_stderr_enabled() {
+        crate::trace::record_hle_call("XMemGetWorkingSetStatistics() -> S_OK".to_string());
     }
     S_OK
 }

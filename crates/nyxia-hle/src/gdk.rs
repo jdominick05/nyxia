@@ -1054,6 +1054,9 @@ pub unsafe extern "win64" fn win64_xuser_add_async(
     unsafe {
         complete_async_block(async_block, S_OK, handle.to_le_bytes().to_vec());
     }
+    if crate::trace::hle_trace_stderr_enabled() {
+        crate::trace::record_hle_call(format!("XUserAddAsync() -> S_OK (user={handle:#x})"));
+    }
     S_OK
 }
 
@@ -1197,6 +1200,11 @@ pub unsafe extern "win64" fn win64_xuser_get_state(user: XUserHandle, state: *mu
 
 /// `XSystemGetDeviceType() -> u32`.
 pub extern "win64" fn win64_xsystem_get_device_type() -> u32 {
+    if crate::trace::hle_trace_stderr_enabled() {
+        crate::trace::record_hle_call(format!(
+            "XSystemGetDeviceType() -> {XSYSTEM_DEVICE_TYPE_XBOX_SERIES_X}"
+        ));
+    }
     XSYSTEM_DEVICE_TYPE_XBOX_SERIES_X
 }
 
@@ -1272,14 +1280,18 @@ pub unsafe extern "win64" fn win64_xsystem_get_xbox_live_sandbox_id(
     sandbox_id_used: *mut usize,
 ) -> i32 {
     // SAFETY: caller guarantees `sandbox_id` and `sandbox_id_used` validity per contract.
-    unsafe {
+    let hr = unsafe {
         write_utf8_z_field(
             SYNTHETIC_SANDBOX_ID,
             sandbox_id_size,
             sandbox_id,
             sandbox_id_used,
         )
+    };
+    if crate::trace::hle_trace_stderr_enabled() {
+        crate::trace::record_hle_call(format!("XSystemGetXboxLiveSandboxId() -> {hr:#x}"));
     }
+    hr
 }
 
 fn copy_fixed_cstr<const N: usize>(src: &[u8]) -> [u8; N] {
@@ -1291,6 +1303,9 @@ fn copy_fixed_cstr<const N: usize>(src: &[u8]) -> [u8; N] {
 
 /// `XSystemGetAnalyticsInfo() -> XSystemAnalyticsInfo`.
 pub extern "win64" fn win64_xsystem_get_analytics_info() -> XSystemAnalyticsInfo {
+    if crate::trace::hle_trace_stderr_enabled() {
+        crate::trace::record_hle_call("XSystemGetAnalyticsInfo()".to_string());
+    }
     let ver = XVersion {
         major: 10,
         minor: 0,
@@ -1328,26 +1343,24 @@ pub unsafe extern "win64" fn win64_xsystem_get_installation_id(
     S_OK
 }
 
-/// `XErrorSetCallback(callback, context) -> HRESULT`.
+/// `XErrorSetCallback(callback, context)`.
 pub extern "win64" fn win64_xerror_set_callback(
     callback: Option<XErrorCallback>,
     context: *mut c_void,
-) -> i32 {
+) {
     let mut guard = ERROR_REPORTING.lock().unwrap_or_else(|e| e.into_inner());
     guard.callback = callback.map(|cb| cb as usize);
     guard.context = context as usize;
-    S_OK
 }
 
-/// `XErrorSetOptions(options_debugger_present, options_debugger_not_present) -> HRESULT`.
+/// `XErrorSetOptions(options_debugger_present, options_debugger_not_present)`.
 pub extern "win64" fn win64_xerror_set_options(
     options_debugger_present: u32,
     options_debugger_not_present: u32,
-) -> i32 {
+) {
     let mut guard = ERROR_REPORTING.lock().unwrap_or_else(|e| e.into_inner());
     guard.options_debugger_present = options_debugger_present;
     guard.options_debugger_not_present = options_debugger_not_present;
-    S_OK
 }
 
 /// `XThreadIsTimeSensitive() -> bool`.

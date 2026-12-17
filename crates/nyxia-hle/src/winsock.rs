@@ -167,6 +167,11 @@ pub unsafe extern "win64" fn win64_wsa_startup(
     unsafe { ptr::write(lp_wsa_data, data) };
     WSA_INIT_COUNT.fetch_add(1, Ordering::Relaxed);
     set_wsa_last_error(0);
+    if crate::trace::hle_trace_stderr_enabled() {
+        crate::trace::record_hle_call(format!(
+            "WSAStartup(ver={w_version_requested:#x}) -> 0 (negotiated={negotiated:#x})"
+        ));
+    }
     0
 }
 
