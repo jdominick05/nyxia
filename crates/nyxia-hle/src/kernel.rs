@@ -2114,7 +2114,7 @@ pub fn register_kernel_exports(registry: &mut ExportRegistry) {
     );
 
     // CRT / Process / Console / String / Exception HLE
-    let crt_fns: [(&str, usize); 31] = [
+    let crt_fns: [(&str, usize); 33] = [
         (
             "GetCommandLineA",
             abi::win64_get_command_line_a as *const () as usize,
@@ -2221,10 +2221,22 @@ pub fn register_kernel_exports(registry: &mut ExportRegistry) {
             "OutputDebugStringW",
             abi::win64_output_debug_string_w as *const () as usize,
         ),
+        (
+            "GetTickCount64",
+            abi::win64_get_tick_count64 as *const () as usize,
+        ),
+        ("LocalFree", abi::win64_local_free as *const () as usize),
     ];
     for (name, addr) in crt_fns {
         registry.register_fn(m, name, addr);
     }
+
+    // Virtual shell32.dll
+    registry.register_fn(
+        "shell32",
+        "CommandLineToArgvW",
+        abi::win64_command_line_to_argv_w as *const () as usize,
+    );
 
     // Virtual headless user32.dll
     crate::user32::register_user32_exports(registry);
@@ -3958,5 +3970,120 @@ pub mod abi {
                 .unwrap_or_else(|e| e.into_inner())
                 .push(s);
         }
+    }
+
+    /// Win64 ABI thunk for `kernel32!GetTickCount64`.
+    pub extern "win64" fn win64_get_tick_count64() -> u64 {
+        let Some(ctx) = active_ctx() else {
+            return 0;
+        };
+        let freq = u128::from(ctx.query_performance_frequency().max(1));
+        let count = u128::from(ctx.query_performance_counter());
+        ((count * 1000) / freq) as u64
+    }
+
+    /// Win64 ABI thunk for `kernel32!LocalFree`.
+    pub extern "win64" fn win64_local_free(h_mem: usize) -> usize {
+        if h_mem == 0 {
+            set_last_error(ERROR_SUCCESS);
+            return 0;
+        }
+        let Some(ctx) = active_ctx() else {
+            return h_mem;
+        };
+        if ctx.heap.free(ctx.heap.process_heap(), h_mem) {
+            set_last_error(ERROR_SUCCESS);
+            0
+        } else {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            h_mem
+        }
+    }
+
+    fn split_command_line_args(cmd: &str) -> Vec<String> {
+        let mut args = Vec::new();
+        let mut cur = String::new();
+        let mut in_quotes = false;
+        let mut has_token = false;
+        for ch in cmd.chars() {
+            match ch {
+                '"' => {
+                    in_quotes = !in_quotes;
+                    has_token = true;
+                }
+                c if c.is_whitespace() && !in_quotes => {
+                    if has_token {
+                        args.push(std::mem::take(&mut cur));
+                        has_token = false;
+                    }
+                }
+                c => {
+                    cur.push(c);
+                    has_token = true;
+                }
+            }
+        }
+        if has_token {
+            args.push(cur);
+        }
+        if args.is_empty() {
+            args.push("nyxia.exe".to_string());
+        }
+        args
+    }
+
+    /// Win64 ABI thunk for `shell32!CommandLineToArgvW`.
+    ///
+    /// # Safety
+    /// `lp_cmd_line` (if non-null) must be a NUL-terminated UTF-16 string and
+    /// `p_num_args` must point to writable `i32` storage.
+    pub unsafe extern "win64" fn win64_command_line_to_argv_w(
+        lp_cmd_line: *const u16,
+        p_num_args: *mut i32,
+    ) -> *mut *mut u16 {
+        let Some(ctx) = active_ctx() else {
+            return std::ptr::null_mut();
+        };
+        if p_num_args.is_null() {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return std::ptr::null_mut();
+        }
+        let cmd = unsafe { read_utf16_z(lp_cmd_line) }
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                let slice = &ctx.command_line_w;
+                let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+                String::from_utf16_lossy(&slice[..end])
+            });
+        let args = split_command_line_args(&cmd);
+        let utf16_args: Vec<Vec<u16>> = args
+            .iter()
+            .map(|a| a.encode_utf16().chain(std::iter::once(0)).collect())
+            .collect();
+        let table_bytes = (utf16_args.len() + 1) * std::mem::size_of::<usize>();
+        let str_bytes: usize = utf16_args.iter().map(|v| v.len() * 2).sum();
+        let total_bytes = table_bytes + str_bytes;
+        let base = ctx.heap.alloc(ctx.heap.process_heap(), 0, total_bytes);
+        if base == 0 {
+            set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return std::ptr::null_mut();
+        }
+        let table_ptr = base as *mut usize;
+        let mut str_cursor = base + table_bytes;
+        for (i, units) in utf16_args.iter().enumerate() {
+            // SAFETY: `base` was allocated with `total_bytes` capacity.
+            unsafe {
+                *table_ptr.add(i) = str_cursor;
+                std::ptr::copy_nonoverlapping(units.as_ptr(), str_cursor as *mut u16, units.len());
+            }
+            str_cursor += units.len() * 2;
+        }
+        // SAFETY: Trailing NULL pointer in argv table + valid `p_num_args`.
+        unsafe {
+            *table_ptr.add(utf16_args.len()) = 0;
+            *p_num_args = utf16_args.len() as i32;
+        }
+        set_last_error(ERROR_SUCCESS);
+        base as *mut *mut u16
     }
 }

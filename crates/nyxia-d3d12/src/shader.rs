@@ -717,12 +717,30 @@ impl ShaderCache {
         bytes: &[u8],
         expected_stage: ShaderStage,
     ) -> Result<Arc<Vec<u32>>, ShaderBridgeError> {
+        self.get_or_compile_with_root(bytes, expected_stage, None)
+    }
+
+    /// Resolve a shader blob into SPIR-V words using an optional [`crate::root_sig::NyrsRootSignature`]
+    /// for DXBC `RootBlock` layout, caching by BLAKE3 digest of `(bytes, root_sig)`.
+    pub fn get_or_compile_with_root(
+        &self,
+        bytes: &[u8],
+        expected_stage: ShaderStage,
+        root_sig: Option<&crate::root_sig::NyrsRootSignature>,
+    ) -> Result<Arc<Vec<u32>>, ShaderBridgeError> {
         if bytes.len() < 4 {
             return Err(ShaderBridgeError::Malformed(
                 "shader blob shorter than 4 bytes",
             ));
         }
-        let digest: [u8; 32] = *blake3::hash(bytes).as_bytes();
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(bytes);
+        if bytes[..4] == crate::dxbc::DXBC_MAGIC
+            && let Some(rs) = root_sig
+        {
+            hasher.update(&rs.encode());
+        }
+        let digest: [u8; 32] = *hasher.finalize().as_bytes();
         let key = (digest, stage_key(expected_stage));
         {
             let guard = self.modules.read().unwrap_or_else(|p| p.into_inner());
@@ -732,7 +750,7 @@ impl ShaderCache {
             }
         }
 
-        let words = compile_shader_blob(bytes, expected_stage)?;
+        let words = compile_shader_blob_with_root(bytes, expected_stage, root_sig)?;
         let arc = Arc::new(words);
         let mut guard = self.modules.write().unwrap_or_else(|p| p.into_inner());
         let entry = guard.entry(key).or_insert_with(|| Arc::clone(&arc));
@@ -745,6 +763,15 @@ impl ShaderCache {
 pub fn compile_shader_blob(
     bytes: &[u8],
     expected_stage: ShaderStage,
+) -> Result<Vec<u32>, ShaderBridgeError> {
+    compile_shader_blob_with_root(bytes, expected_stage, None)
+}
+
+/// Decode or compile `bytes` with an optional [`crate::root_sig::NyrsRootSignature`] for DXBC `RootBlock` layout.
+pub fn compile_shader_blob_with_root(
+    bytes: &[u8],
+    expected_stage: ShaderStage,
+    root_sig: Option<&crate::root_sig::NyrsRootSignature>,
 ) -> Result<Vec<u32>, ShaderBridgeError> {
     if bytes.len() < 4 {
         return Err(ShaderBridgeError::Malformed(
@@ -774,7 +801,7 @@ pub fn compile_shader_blob(
         return pkg.compile_to_spirv();
     }
     if bytes[..4] == crate::dxbc::DXBC_MAGIC {
-        return crate::dxbc::compile_dxbc_to_spirv(bytes, expected_stage);
+        return crate::dxbc::compile_dxbc_to_spirv_with_root(bytes, expected_stage, root_sig);
     }
     Err(ShaderBridgeError::Unsupported(
         "unrecognized shader blob (expected SPIR-V magic, NYXS container, or DXBC container)",

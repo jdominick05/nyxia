@@ -337,6 +337,26 @@ impl NyrsRootSignature {
         &self,
         host: &dyn HostGpu,
     ) -> gantry_host_api::GpuResult<RootSignatureId> {
+        let mapped_tables: Vec<Vec<TableRange>> = self
+            .parameters
+            .iter()
+            .filter_map(|p| match p {
+                RootParamMeta::Table { ranges, .. } => Some(
+                    ranges
+                        .iter()
+                        .map(|r| match r.kind {
+                            DescriptorKind::Sampler => {
+                                TableRange::new(DescriptorKind::Sampler, r.count)
+                            }
+                            // D3D12 unifies CBV/SRV/UAV into a single heap type (`ShaderResourceView` in Gantry).
+                            _ => TableRange::new(DescriptorKind::ShaderResourceView, r.count),
+                        })
+                        .collect(),
+                ),
+                _ => None,
+            })
+            .collect();
+        let mut table_idx = 0usize;
         let params: Vec<RootParameter<'_>> = self
             .parameters
             .iter()
@@ -374,12 +394,16 @@ impl NyrsRootSignature {
                 RootParamMeta::Table {
                     shader_register,
                     register_space,
-                    ranges,
-                } => RootParameter::Table {
-                    shader_register: *shader_register,
-                    register_space: *register_space,
-                    ranges: ranges.as_slice(),
-                },
+                    ..
+                } => {
+                    let ranges = mapped_tables[table_idx].as_slice();
+                    table_idx += 1;
+                    RootParameter::Table {
+                        shader_register: *shader_register,
+                        register_space: *register_space,
+                        ranges,
+                    }
+                }
             })
             .collect();
         let desc = RootSignatureDesc::new(&params).with_static_samplers(&self.static_samplers);
@@ -415,6 +439,8 @@ pub struct RootSignatureState {
     pub id: RootSignatureId,
     /// Parameter metadata.
     pub parameters: Vec<RootParamMeta>,
+    /// Static sampler metadata.
+    pub static_samplers: Vec<StaticSampler>,
 }
 
 impl Drop for RootSignatureState {
@@ -448,6 +474,7 @@ pub fn new_root_signature(
     host: Arc<dyn HostGpu>,
     id: RootSignatureId,
     parameters: Vec<RootParamMeta>,
+    static_samplers: Vec<StaticSampler>,
 ) -> ComPtr<ID3D12RootSignature> {
     ComObject::new(
         &ROOT_SIG_VTBL,
@@ -455,6 +482,7 @@ pub fn new_root_signature(
             host,
             id,
             parameters,
+            static_samplers,
         },
     )
 }
