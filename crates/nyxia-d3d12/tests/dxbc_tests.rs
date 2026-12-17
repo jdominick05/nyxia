@@ -339,3 +339,82 @@ fn dxbc_sm5_compute_alu_and_descriptor_rejection() {
     let err = compile_dxbc_to_spirv(&cb_dxbc, ShaderStage::Compute).unwrap_err();
     assert!(matches!(err, ShaderBridgeError::Unsupported(_)));
 }
+
+#[test]
+fn dxbc_sm5_sampler_table_uses_16_byte_stride_for_s1() {
+    use gantry_host_api::descriptor::DescriptorKind;
+    use gantry_host_api::pipeline::TableRange;
+    use nyxia_d3d12::dxbc::compile_dxbc_to_spirv_with_root;
+    use nyxia_d3d12::root_sig::{NyrsRootSignature, RootParamMeta};
+
+    let ps_isgn = build_sig_chunk(&[
+        ("SV_Position", 0, 1, 3, 0, 0xF),
+        ("TEXCOORD", 0, 0, 3, 1, 0x3),
+    ]);
+    let ps_osgn = build_sig_chunk(&[("SV_Target", 0, 0, 3, 0, 0xF)]);
+    let mut ps_body = Vec::new();
+    let samp_tok =
+        |slot: u32| -> [u32; 2] { [2 | (1 << 2) | (0xE4 << 4) | (6 << 12) | (1 << 20), slot] };
+    let res_tok =
+        |slot: u32| -> [u32; 2] { [2 | (1 << 2) | (0xE4 << 4) | (7 << 12) | (1 << 20), slot] };
+    // dcl_sampler s1
+    ps_body.extend(sm_inst(0x5A, 0, &samp_tok(1)));
+    // dcl_resource_texture2d t0
+    ps_body.extend(sm_inst(
+        0x58,
+        2 << 11,
+        &[res_tok(0)[0], res_tok(0)[1], 0x5555],
+    ));
+    // dcl_input_ps linear v1.xy
+    ps_body.extend(sm_inst(0x62, 2 << 11, &op_mask(1, 0x3, 1)));
+    // dcl_output o0
+    ps_body.extend(sm_inst(0x65, 0, &op_mask(2, 0xF, 0)));
+    // sample o0, v1, t0, s1
+    ps_body.extend(sm_inst(
+        0x45,
+        0,
+        &[
+            op_mask(2, 0xF, 0)[0],
+            op_mask(2, 0xF, 0)[1],
+            op_swizzle(1, [0, 1, 2, 3], 1)[0],
+            op_swizzle(1, [0, 1, 2, 3], 1)[1],
+            res_tok(0)[0],
+            res_tok(0)[1],
+            samp_tok(1)[0],
+            samp_tok(1)[1],
+        ],
+    ));
+    ps_body.extend(sm_inst(0x3E, 0, &[]));
+    let ps_dxbc = build_dxbc_container(&[
+        (b"ISGN", &ps_isgn),
+        (b"OSGN", &ps_osgn),
+        (b"SHEX", &build_shex(0, 5, 0, &ps_body)),
+    ]);
+
+    let rs = NyrsRootSignature {
+        parameters: vec![
+            RootParamMeta::Table {
+                shader_register: 0,
+                register_space: 0,
+                ranges: vec![TableRange::new(DescriptorKind::ShaderResourceView, 1)],
+            },
+            RootParamMeta::Table {
+                shader_register: 0,
+                register_space: 0,
+                ranges: vec![TableRange::new(DescriptorKind::Sampler, 2)],
+            },
+        ],
+        static_samplers: Vec::new(),
+    };
+    let spv = compile_dxbc_to_spirv_with_root(&ps_dxbc, ShaderStage::Fragment, Some(&rs))
+        .expect("compile PS with s1");
+    assert_eq!(spv[0], SPIRV_MAGIC);
+    // Verify OpConstant %u32 16 is emitted for s1 (16-byte sampler heap stride), not 32.
+    let has_const_16 = spv.windows(4).any(|w| (w[0] & 0xFFFF) == 43 && w[3] == 16);
+    let has_const_32 = spv.windows(4).any(|w| (w[0] & 0xFFFF) == 43 && w[3] == 32);
+    assert!(has_const_16, "expected 16-byte offset constant for s1");
+    assert!(
+        !has_const_32,
+        "must not use 32-byte stride for sampler table"
+    );
+}

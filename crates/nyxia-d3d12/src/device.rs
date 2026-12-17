@@ -1412,7 +1412,7 @@ unsafe extern "win64" fn dev_get_copyable_footprints(
     if resource_desc.is_null() {
         if !total_bytes.is_null() {
             // SAFETY: Checked non-null.
-            unsafe { *total_bytes = 0 };
+            unsafe { *total_bytes = u64::MAX };
         }
         return;
     }
@@ -1457,32 +1457,55 @@ unsafe extern "win64" fn dev_get_copyable_footprints(
     let Some((block_dim, block_bytes)) = dxgi_format_block_info(rd.format) else {
         if !total_bytes.is_null() {
             // SAFETY: Checked non-null.
-            unsafe { *total_bytes = 0 };
+            unsafe { *total_bytes = u64::MAX };
         }
         return;
     };
 
-    let mip_levels = u32::from(rd.mip_levels.max(1));
+    let base_w = (rd.width as u32).max(1);
+    let base_h = if rd.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D {
+        1
+    } else {
+        rd.height.max(1)
+    };
+    let base_d = if rd.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+        u32::from(rd.depth_or_array_size).max(1)
+    } else {
+        1
+    };
+    let mip_levels = if rd.mip_levels == 0 {
+        let max_dim = base_w.max(base_h).max(base_d);
+        32 - max_dim.leading_zeros()
+    } else {
+        u32::from(rd.mip_levels)
+    };
+    let array_size = if rd.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+        1
+    } else {
+        u32::from(rd.depth_or_array_size).max(1)
+    };
+    let total_subresources = mip_levels.saturating_mul(array_size);
     let mut cur_offset = base_offset;
     let mut computed_total = 0u64;
 
     for i in 0..num_subresources {
         let sub = first_subresource + i;
+        if sub >= total_subresources {
+            if !total_bytes.is_null() {
+                // SAFETY: Checked non-null.
+                unsafe { *total_bytes = u64::MAX };
+            }
+            return;
+        }
         let mip = sub % mip_levels;
-        let w = ((rd.width as u32) >> mip).max(1);
-        let h = if rd.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D {
-            1
-        } else {
-            (rd.height >> mip).max(1)
-        };
-        let d = if rd.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
-            (u32::from(rd.depth_or_array_size) >> mip).max(1)
-        } else {
-            1
-        };
+        let w = (base_w >> mip).max(1);
+        let h = (base_h >> mip).max(1);
+        let d = (base_d >> mip).max(1);
 
         let blocks_w = w.div_ceil(block_dim);
         let rows = h.div_ceil(block_dim);
+        let footprint_w = blocks_w.saturating_mul(block_dim);
+        let footprint_h = rows.saturating_mul(block_dim);
         let row_size = blocks_w.saturating_mul(block_bytes);
         let row_pitch = align_up_u32(row_size, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
 
@@ -1496,8 +1519,8 @@ unsafe extern "win64" fn dev_get_copyable_footprints(
                 *layouts.add(i as usize) = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
                     offset: cur_offset,
                     format: rd.format,
-                    width: w,
-                    height: h,
+                    width: footprint_w,
+                    height: footprint_h,
                     depth: d,
                     row_pitch,
                 };

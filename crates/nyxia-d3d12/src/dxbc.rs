@@ -1306,8 +1306,13 @@ fn emit_spirv(
                         };
                         let base_reg = shader_register + next_reg[kind_idx];
                         next_reg[kind_idx] += r.count;
+                        let stride = if matches!(r.kind, DescriptorKind::Sampler) {
+                            16
+                        } else {
+                            32
+                        };
                         for k in 0..r.count {
-                            let byte_offset = k * 32;
+                            let byte_offset = k * stride;
                             match r.kind {
                                 DescriptorKind::ConstantBufferView => {
                                     cbv_sources.insert(
