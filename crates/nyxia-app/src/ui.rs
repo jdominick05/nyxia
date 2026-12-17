@@ -3680,6 +3680,12 @@ impl NyxiaApp {
                             direct_page = Some(BenchPage::Io);
                         } else if i.key_pressed(egui::Key::Num6) {
                             direct_page = Some(BenchPage::BvhRt);
+                        } else if i.key_pressed(egui::Key::Num7) {
+                            direct_page = Some(BenchPage::DxilSm6);
+                        } else if i.key_pressed(egui::Key::Num8) {
+                            direct_page = Some(BenchPage::Fsr4Fg);
+                        } else if i.key_pressed(egui::Key::Num9) {
+                            direct_page = Some(BenchPage::XboxGdk);
                         }
                         if i.key_down(egui::Key::ArrowUp) || i.key_down(egui::Key::W) {
                             kb_buttons |= 0x0001;
@@ -3935,9 +3941,9 @@ impl NyxiaApp {
                                     }
                                 }
                                 let run_label = if win.bench_report_running {
-                                    "Running All 6..."
+                                    "Running All 9..."
                                 } else {
-                                    "Run All 6 & Copy Hardware Report"
+                                    "Run All 9 & Copy Hardware Report"
                                 };
                                 if ui
                                     .add_enabled(
@@ -4007,7 +4013,7 @@ impl NyxiaApp {
                     .show(vp_ctx, |ui| {
                         ui.label(
                             RichText::new(
-                                "Controls: Arrow Keys / WASD = D-Pad · Space = A · Enter = Start · 1-6 / Q / E = Bench Page · Esc = Stop",
+                                "Controls: Arrow Keys / WASD = D-Pad · Space = A · Enter = Start · 1-9 / Q / E = Bench Page · Esc = Stop",
                             )
                             .size(11.0)
                             .color(palette.text_muted),

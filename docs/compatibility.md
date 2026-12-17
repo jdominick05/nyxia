@@ -1,6 +1,6 @@
 # Nyxia Compatibility Status
 
-Nyxia is in **early active bringup** (**Milestone 4C**). Clean-room Win64 PE32+ + D3D12 + GFX10.3 homebrew executables and Microsoft `DirectX-Graphics-Samples` patterns (`D3D12HelloTriangle`, `D3D12HelloConstBuffers`, `D3D12HelloTexture`) run live on [Gantry](https://github.com/jdominick05/gantry) `VkHost` with zero Vulkan validation errors, while retail Xbox Series X|S titles are **not yet supported**.
+Nyxia is in **early active bringup** (**Milestone 5C+**). Clean-room Win64 PE32+ + D3D12 + GFX10.3/DXIL homebrew executables, Microsoft `DirectX-Graphics-Samples` patterns (`D3D12HelloTriangle`, `D3D12HelloConstBuffers`, `D3D12HelloTexture`), and Xbox GDK / `DirectStorage` / `XAudio2` HLE workloads run live on [Gantry](https://github.com/jdominick05/gantry) `VkHost` with zero Vulkan validation errors, while retail Xbox Series X|S titles are **not yet supported**.
 
 See [docs/roadmap.md](roadmap.md) for the milestone plan and [docs/upscaling.md](upscaling.md) for temporal upscaling and frame pacing details.
 
@@ -23,35 +23,37 @@ See [docs/roadmap.md](roadmap.md) for the milestone plan and [docs/upscaling.md]
 
 | Target / Workload | Category | Status | Verified Environments | Notes |
 |---|---|---|---|---|
-| **Bundled `Nyxia Capability Bench`** (`titles/nyxia-bench.szvd`, `--bench`) | Clean-Room Homebrew | **Playable** | AMD RDNA 3/4 (Windows) · NVIDIA Turing/Blackwell (Windows) · Mesa `llvmpipe` (Ubuntu 24.04 CI) | 6-page GFX10.3/Vulkan 1.3 hardware test suite (`compute`, `raster3d`, `textures`, `temporal`, `io`, `bvh-rt`) with pop-out window, XInput/audio feedback, and `0` validation errors. |
+| **Bundled `Nyxia Capability Bench`** (`titles/nyxia-bench.szvd`, `--bench`) | Clean-Room Homebrew | **Playable** | AMD RDNA 3/4 (Windows) · NVIDIA Turing/Blackwell (Windows) · Mesa `llvmpipe` (Ubuntu 24.04 CI / Linux) | 9-page living capability showcase (`compute`, `raster3d`, `textures`, `temporal`, `io`, `bvh-rt`, `dxil-sm6`, `fsr4-fg`, `xbox-gdk`) with pop-out window, XInput/audio feedback, and `0` validation errors. Every future major capability adds a living showcase page + hardware-report verification. |
 | **Built-in D3D12 Homebrew Demo** (`nyxia-app --homebrew-demo`) | Clean-Room Homebrew | **Playable** | AMD RDNA3 (Windows) · Mesa `llvmpipe` (Ubuntu 24.04 CI) | Exercises `nyxia-hle` PE32+ + `nyxia-d3d12` (`ID3D12Device`, `IDXGISwapChain3`, `FrameSink`, `XInput`) with `0` Vulkan validation errors. |
 | **Built-in 3D Temporal GFX10.3 Demo** (`nyxia-app --homebrew-3d-demo`) | Clean-Room Homebrew | **Playable** | AMD RDNA3 (Windows) · Mesa `llvmpipe` (Ubuntu 24.04 CI) | Rotating 3D geometry with `GFX10.3 -> SPIR-V 1.6`, depth + motion vectors, and FidelityFX 2.x temporal upscaler seam (`0` Vulkan validation errors). |
 | **Gantry GPU Smoke Proof** (`nyxia-app --smoke`) | Diagnostics | **Diagnostics Only** | AMD RDNA3 (Windows) · Mesa `llvmpipe` (Ubuntu 24.04 CI) | Mounts `.szvd` via `LayeredVfs`, verifies BLAKE3 integrity, compiles GFX10.3 compute shader, and verifies exact buffer readback. |
-| **Open-Source D3D12 / GDK Bringup (DXBC SM5)** | Open-Source Bringup | **In-Game** | AMD RDNA3 (Windows) · Mesa `llvmpipe` (Ubuntu 24.04 CI) | `DirectX-Graphics-Samples` patterns (`D3D12HelloTriangle`, `D3D12HelloConstBuffers`, `D3D12HelloTexture` — DXBC SM5 CBV/SRV/static sampler, `GetCopyableFootprints`, `D3D12_APPEND_ALIGNED_ELEMENT`, and `Win32Application` message loop) verified end-to-end with `0` Vulkan validation errors. |
-| **DXIL Shaders & Retail Xbox Series X|S Titles** | Retail / DXIL | **Nothing** | — | DXIL container detection is implemented; full DXIL translation and broader console kernel/DLL APIs are tracked under Milestone 4D+. |
+| **Open-Source D3D12 / GDK Bringup (DXBC SM5, DXIL SM 6.0+, Xbox GDK)** | Open-Source Bringup | **In-Game** | AMD RDNA3 (Windows) · Mesa `llvmpipe` (Ubuntu 24.04 CI) | `DirectX-Graphics-Samples` patterns (`D3D12HelloTriangle`, `D3D12HelloConstBuffers`, `D3D12HelloTexture` — DXBC SM5 CBV/SRV/static sampler, `GetCopyableFootprints`, `D3D12_APPEND_ALIGNED_ELEMENT`, `Win32Application`), clean-room DXIL SM 6.0+ → SPIR-V 1.6, and Xbox GDK / `DirectStorage` / `XAudio2` HLE verified end-to-end with `0` Vulkan validation errors. |
+| **Retail Xbox Series X|S Titles** | Retail | **Nothing** | — | Broader console kernel/DLL APIs and full retail shader coverage are tracked under Milestone 6+. |
 
 ---
 
 ## Verified GPU Hardware Matrix (`nyxia-bench.szvd`)
 
-Community and CI hardware reports verifying the 6-page GFX10.3 → SPIR-V 1.6 + Vulkan 1.3 capability suite:
+Community and CI hardware reports verifying the evolving `nyxia-bench.szvd` capability suite (earlier 6-page reports noted; 9-page reports now active):
 
-| GPU Adapter | Arch / PCI ID | OS / Driver | Result (6 Pages) | Validation | Uncapped FPS Range | FSR 4 Tier Detected | Report |
+| GPU Adapter | Arch / PCI ID | OS / Driver | Result | Validation | Uncapped FPS Range | FSR 4 Tier Detected | Report |
 |---|---|---|---|---|---|---|---|
-| **AMD Radeon RX 9070 XT** | RDNA 4 (`0x1002:0x7550`) | Windows 11 · Vulkan 1.3 | **6/6 PASS** | N/A *(no SDK layer)* | `395 – 4,885 FPS` | RDNA 4 · FP8 Tier | [#38](https://github.com/jdominick05/nyxia/issues/38) |
-| **AMD Radeon RX 7900 XTX** | RDNA 3 (`0x1002:0x744C`) | Windows 11 · Adrenalin 26.11.2 | **6/6 PASS** | `0` errors *(active)* | `428 – 1,817 FPS` | RDNA 3 · INT8 Compute | [#31](https://github.com/jdominick05/nyxia/issues/31) |
-| **NVIDIA GeForce RTX 5070** | Blackwell (`0x10DE`) | Windows 11 · Driver `621.47` | **6/6 PASS** | N/A *(no SDK layer)* | `460 – 5,774 FPS` | Vulkan 1.3 · INT8 Compute | [#37](https://github.com/jdominick05/nyxia/issues/37) |
-| **NVIDIA GeForce RTX 2070** | Turing (`0x10DE:0x1F02`) | Windows 11 · Driver `610.88` | **6/6 PASS** | `0` errors *(active)* | `401 – 1,678 FPS` | Vulkan 1.3 · INT8 Compute | [#34](https://github.com/jdominick05/nyxia/issues/34) |
-| **Mesa `llvmpipe` (CPU)** | Software | Ubuntu 24.04 CI | **6/6 PASS** | `0` errors *(active)* | CI golden-gated | Software fallback | `linux-lavapipe` CI |
+| **AMD Radeon RX 9070 XT** | RDNA 4 (`0x1002:0x7550`) | Windows 11 · Vulkan 1.3 | **6/6 PASS** *(v1)* | N/A *(no SDK layer)* | `395 – 4,885 FPS` | RDNA 4 · FP8 Tier | [#38](https://github.com/jdominick05/nyxia/issues/38) |
+| **AMD Radeon RX 7900 XTX** | RDNA 3 (`0x1002:0x744C`) | Windows 11 · Adrenalin 26.11.2 | **6/6 PASS** *(v1)* | `0` errors *(active)* | `428 – 1,817 FPS` | RDNA 3 · INT8 Compute | [#31](https://github.com/jdominick05/nyxia/issues/31) |
+| **NVIDIA GeForce RTX 5070** | Blackwell (`0x10DE`) | Windows 11 · Driver `621.47` | **6/6 PASS** *(v1)* | N/A *(no SDK layer)* | `460 – 5,774 FPS` | Vulkan 1.3 · INT8 Compute | [#37](https://github.com/jdominick05/nyxia/issues/37) |
+| **NVIDIA GeForce RTX 2070** | Turing (`0x10DE:0x1F02`) | Windows 11 · Driver `610.88` | **6/6 PASS** *(v1)* | `0` errors *(active)* | `401 – 1,678 FPS` | Vulkan 1.3 · INT8 Compute | [#34](https://github.com/jdominick05/nyxia/issues/34) |
+| **Mesa `llvmpipe` (LLVM 22.1.8)** | Software | Linux (Community) & Ubuntu 24.04 CI | **PASS** | `0` errors *(active)* | `16.8 – 60.4 FPS` | Software fallback | [#43](https://github.com/jdominick05/nyxia/issues/43) |
 
 > [!NOTE]
-> **Cross-generation & cross-vendor determinism:** All 6 pages produced **bit-for-bit identical BLAKE3 hashes** between AMD RDNA 3 ([#31](https://github.com/jdominick05/nyxia/issues/31)) and AMD RDNA 4 ([#38](https://github.com/jdominick05/nyxia/issues/38)), and **all 6 pages matched bit-for-bit** between NVIDIA Turing ([#34](https://github.com/jdominick05/nyxia/issues/34)) and NVIDIA Blackwell ([#37](https://github.com/jdominick05/nyxia/issues/37)). Across AMD and NVIDIA, 4 of 6 pages (`compute`, `raster3d`, `textures`, `io`) match bit-for-bit, with `temporal` and `bvh-rt` differing only by expected FP32 rounding.
+> **Tracked Linux Mesa RADV Phoenix (`0x1002:0x15BF`) follow-up:** Alongside the passing Linux `llvmpipe` report in [#43](https://github.com/jdominick05/nyxia/issues/43), Linux Mesa RADV Phoenix (`0x1002:0x15BF`) exposed a Gantry >48-bit buffer device address issue that is tracked for a Gantry fix.
+>
+> **Cross-generation & cross-vendor determinism:** All 6 v1 pages produced **bit-for-bit identical BLAKE3 hashes** between AMD RDNA 3 ([#31](https://github.com/jdominick05/nyxia/issues/31)) and AMD RDNA 4 ([#38](https://github.com/jdominick05/nyxia/issues/38)), and **all 6 pages matched bit-for-bit** between NVIDIA Turing ([#34](https://github.com/jdominick05/nyxia/issues/34)) and NVIDIA Blackwell ([#37](https://github.com/jdominick05/nyxia/issues/37)). Across AMD and NVIDIA, 4 of 6 v1 pages (`compute`, `raster3d`, `textures`, `io`) match bit-for-bit, with `temporal` and `bvh-rt` differing only by expected FP32 rounding.
 
 ---
 
 ## Reporting Compatibility Findings
 
-- **GUI (2 clicks):** Launch **Nyxia Capability Bench** inside `nyxia-app`, click **Run All 6 & Copy Hardware Report**, then click **Open Hardware Issue** (or open the [Hardware Compatibility Report template](https://github.com/jdominick05/nyxia/issues/new?template=hardware_report.yml)).
+- **GUI (2 clicks):** Launch **Nyxia Capability Bench** inside `nyxia-app`, click **Run All 9 & Copy Hardware Report**, then click **Open Hardware Issue** (or open the [Hardware Compatibility Report template](https://github.com/jdominick05/nyxia/issues/new?template=hardware_report.yml)).
 - **Headless CLI:** Run `VK_LOADER_LAYERS_DISABLE=~implicit~ nyxia-app --bench --page all --frames 1 --validation --json-report report.json`.
 - **AI Coding Agent (source-first, audit-friendly workflow):** Paste the prompt below into Claude Code, Codex, Antigravity, Cursor, or Gemini CLI. Inspecting and building from source avoids untrusted-binary safety refusals while still producing a verified hardware report:
 
@@ -67,7 +69,7 @@ I want to submit a Vulkan 1.3 GPU hardware compatibility report for the open-sou
 
 2. Format a privacy-safe report & file the GitHub issue:
    - Read `report.json` and format it using Nyxia's Hardware Compatibility Report Markdown format:
-     - Overall (`PASS`/`FAIL`), Nyxia Version, OS / Arch, GPU Adapter (`vendor:device`), Vulkan API / Driver (plus actual driver string like NVIDIA/Adrenalin/Mesa if available), Validation status (`active` vs `inactive`), Features line, and the 6-page Markdown table (`Page | Status | Size | Frames | Avg ms | Uncapped FPS | Val Err | Readback BLAKE3` with 12-char hash prefixes).
+     - Overall (`PASS`/`FAIL`), Nyxia Version, OS / Arch, GPU Adapter (`vendor:device`), Vulkan API / Driver (plus actual driver string like NVIDIA/Adrenalin/Mesa if available), Validation status (`active` vs `inactive`), Features line, and the 9-page Markdown table (`Page | Status | Size | Frames | Avg ms | Uncapped FPS | Val Err | Readback BLAKE3` with 12-char hash prefixes).
    - Double-check the final issue body contains zero usernames, hostnames, local file paths, or private data.
    - Open an issue on `jdominick05/nyxia` titled `[hw-report] <GPU Adapter> (<OS>)` via `gh issue create -R jdominick05/nyxia --title "..." --body-file -` (or, if `gh` isn't logged in, print the ready-to-paste Markdown report and link https://github.com/jdominick05/nyxia/issues/new?template=hardware_report.yml).
 

@@ -1,4 +1,4 @@
-//! Bundled 6-page clean-room `nyxia-bench.szvd` capability bench, headless
+//! Bundled 9-page clean-room `nyxia-bench.szvd` capability bench, headless
 //! CLI runner, and privacy-safe hardware compatibility report generator.
 
 use std::fs;
@@ -20,11 +20,35 @@ use gantry_host_api::pipeline::{
     ComputePipelineDesc, RootParameter, RootSignatureDesc, ShaderCode, ShaderDesc, ShaderStage,
 };
 use gantry_host_api::resource::{BufferDesc, BufferUsage, MemoryClass, ResourceState};
+use nyxia_d3d12::dxbc::DXBC_MAGIC;
+use nyxia_d3d12::dxil::{DXIL_MAGIC, LLVM_BITCODE_MAGIC, compile_dxil_to_spirv};
+use nyxia_d3d12::root_sig::{NyrsRootSignature, RootParamMeta};
 use nyxia_d3d12::shader::{
     NyxsInput, NyxsInputKind, NyxsRootShape, NyxsSgprBinding, NyxsShaderPackage, ShaderCache,
 };
 use nyxia_d3d12::{FrameSink, PresentedFrame};
-use nyxia_os::{GamepadState, HostAudio, RingBufferAudio, VirtualInput, default_clock};
+use nyxia_hle::KernelContext;
+use nyxia_hle::dstorage::{
+    DSTORAGE_REQUEST_DESTINATION_MEMORY, DSTORAGE_REQUEST_SOURCE_FILE, DStorageConfiguration,
+    DStorageDestination, DStorageDestinationMemory, DStorageQueueDesc, DStorageRequest,
+    DStorageRequestOptions, DStorageSource, DStorageSourceFile, IDStorageFactoryVtbl,
+    IDStorageFileVtbl, IDStorageQueueVtbl, IDStorageStatusArrayVtbl,
+};
+use nyxia_hle::gdk::{
+    S_OK, XAsyncBlock, XSYSTEM_DEVICE_TYPE_XBOX_SERIES_X, XTaskQueueDispatchMode, XTaskQueueHandle,
+    XTaskQueuePort, XUserHandle, win64_xasync_wait, win64_xgame_runtime_initialize,
+    win64_xsystem_get_device_type, win64_xtask_queue_close_handle, win64_xtask_queue_create,
+    win64_xtask_queue_dispatch, win64_xuser_add_async, win64_xuser_add_result,
+    win64_xuser_close_handle, win64_xuser_get_gamertag,
+};
+use nyxia_hle::pe::ImportSymbol;
+use nyxia_hle::xaudio2::{
+    IXAudio2MasteringVoiceVtbl, IXAudio2SourceVoiceVtbl, IXAudio2Vtbl, WAVE_FORMAT_PCM,
+    WaveFormatEx, XAudio2Buffer,
+};
+use nyxia_os::{
+    GamepadState, HostAudio, RingBufferAudio, VirtualInput, default_clock, default_memory,
+};
 use nyxia_vfs::{LayeredVfs, SzvdOptions, SzvdReader, SzvdWriter, TitleVfs};
 use serde::{Deserialize, Serialize};
 
@@ -32,13 +56,13 @@ use crate::headless_png::encode_rgba_png;
 use crate::library::encode_hex;
 use crate::runtime::{RuntimeState, build_homebrew_guest_pe};
 use crate::upscale::{
-    FrameCapMode, Fsr4Tier, Halton23, TemporalInputs, UpscalerBackend, UpscalerQuality,
-    create_upscaler, create_upscaler_with_tier,
+    FrameCapMode, FrameGenSynthesizer, Fsr4TemporalUpscaler, Fsr4Tier, Halton23, TemporalInputs,
+    TemporalUpscaler, UpscalerBackend, UpscalerQuality, create_upscaler, create_upscaler_with_tier,
 };
 
-/// Fixed output width for all 6 `nyxia-bench` pages.
+/// Fixed output width for all 9 `nyxia-bench` pages.
 pub const BENCH_WIDTH: u32 = 256;
-/// Fixed output height for all 6 `nyxia-bench` pages.
+/// Fixed output height for all 9 `nyxia-bench` pages.
 pub const BENCH_HEIGHT: u32 = 256;
 /// Default archive filename for the bundled capability bench.
 pub const BENCH_SZVD_FILENAME: &str = "nyxia-bench.szvd";
@@ -113,7 +137,7 @@ const fn mubuf_off(opcode: u32, vdata: u32, vaddr: u32, srsrc_base: u32, offset:
     [w0, w1]
 }
 
-/// The 6 benchmark pages inside `nyxia-bench.szvd`.
+/// The 9 benchmark pages inside `nyxia-bench.szvd`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum BenchPage {
@@ -123,17 +147,23 @@ pub enum BenchPage {
     Temporal,
     Io,
     BvhRt,
+    DxilSm6,
+    Fsr4Fg,
+    XboxGdk,
 }
 
 impl BenchPage {
-    /// All 6 benchmark pages in canonical display order.
-    pub const ALL: [Self; 6] = [
+    /// All 9 benchmark pages in canonical display order.
+    pub const ALL: [Self; 9] = [
         Self::Compute,
         Self::Raster3d,
         Self::Textures,
         Self::Temporal,
         Self::Io,
         Self::BvhRt,
+        Self::DxilSm6,
+        Self::Fsr4Fg,
+        Self::XboxGdk,
     ];
 
     /// Parse a CLI `--page` value.
@@ -145,8 +175,11 @@ impl BenchPage {
             "temporal" => Ok(Self::Temporal),
             "io" => Ok(Self::Io),
             "bvh-rt" | "bvh_rt" => Ok(Self::BvhRt),
+            "dxil-sm6" | "dxil_sm6" => Ok(Self::DxilSm6),
+            "fsr4-fg" | "fsr4_fg" => Ok(Self::Fsr4Fg),
+            "xbox-gdk" | "xbox_gdk" => Ok(Self::XboxGdk),
             other => Err(anyhow!(
-                "unknown bench page '{other}' (expected compute|raster3d|textures|temporal|io|bvh-rt|all)"
+                "unknown bench page '{other}' (expected compute|raster3d|textures|temporal|io|bvh-rt|dxil-sm6|fsr4-fg|xbox-gdk|all)"
             )),
         }
     }
@@ -161,6 +194,9 @@ impl BenchPage {
             Self::Temporal => "temporal",
             Self::Io => "io",
             Self::BvhRt => "bvh-rt",
+            Self::DxilSm6 => "dxil-sm6",
+            Self::Fsr4Fg => "fsr4-fg",
+            Self::XboxGdk => "xbox-gdk",
         }
     }
 
@@ -174,6 +210,9 @@ impl BenchPage {
             Self::Temporal => "Temporal Upscaling & Motion Vectors",
             Self::Io => "Input, Audio & .szvd VFS",
             Self::BvhRt => "BVH Ray Tracing (GFX10.3)",
+            Self::DxilSm6 => "DXIL SM 6.0+ -> SPIR-V 1.6",
+            Self::Fsr4Fg => "FSR 4 Lanczos+RCAS & Frame Gen",
+            Self::XboxGdk => "Xbox GDK, DirectStorage & XAudio2",
         }
     }
 
@@ -187,6 +226,9 @@ impl BenchPage {
             Self::Temporal => "4: Temporal",
             Self::Io => "5: I/O & Audio",
             Self::BvhRt => "6: BVH RT",
+            Self::DxilSm6 => "7: DXIL SM6",
+            Self::Fsr4Fg => "8: FSR 4 / FG",
+            Self::XboxGdk => "9: Xbox GDK",
         }
     }
 
@@ -200,10 +242,13 @@ impl BenchPage {
             Self::Temporal => "bench_temporal.png",
             Self::Io => "bench_io.png",
             Self::BvhRt => "bench_bvh_rt.png",
+            Self::DxilSm6 => "bench_dxil_sm6.png",
+            Self::Fsr4Fg => "bench_fsr4_fg.png",
+            Self::XboxGdk => "bench_xbox_gdk.png",
         }
     }
 
-    /// Path of the compiled `NYXS` shader inside `nyxia-bench.szvd`.
+    /// Path of the compiled shader (`NYXS` or `DXIL`) inside `nyxia-bench.szvd`.
     #[must_use]
     pub const fn nyxs_path(self) -> &'static str {
         match self {
@@ -213,6 +258,9 @@ impl BenchPage {
             Self::Temporal => "shaders/bench_temporal.nyxs",
             Self::Io => "shaders/bench_io.nyxs",
             Self::BvhRt => "shaders/bench_bvh_rt.nyxs",
+            Self::DxilSm6 => "shaders/bench_dxil_sm6.dxil",
+            Self::Fsr4Fg => "shaders/bench_fsr4_fg.nyxs",
+            Self::XboxGdk => "shaders/bench_xbox_gdk.nyxs",
         }
     }
 
@@ -225,7 +273,10 @@ impl BenchPage {
             Self::Textures => Self::Temporal,
             Self::Temporal => Self::Io,
             Self::Io => Self::BvhRt,
-            Self::BvhRt => Self::Compute,
+            Self::BvhRt => Self::DxilSm6,
+            Self::DxilSm6 => Self::Fsr4Fg,
+            Self::Fsr4Fg => Self::XboxGdk,
+            Self::XboxGdk => Self::Compute,
         }
     }
 
@@ -233,12 +284,15 @@ impl BenchPage {
     #[must_use]
     pub const fn prev(self) -> Self {
         match self {
-            Self::Compute => Self::BvhRt,
+            Self::Compute => Self::XboxGdk,
             Self::Raster3d => Self::Compute,
             Self::Textures => Self::Raster3d,
             Self::Temporal => Self::Textures,
             Self::Io => Self::Temporal,
             Self::BvhRt => Self::Io,
+            Self::DxilSm6 => Self::BvhRt,
+            Self::Fsr4Fg => Self::DxilSm6,
+            Self::XboxGdk => Self::Fsr4Fg,
         }
     }
 }
@@ -1436,6 +1490,488 @@ pub fn build_bench_bvh_rt_nyxs() -> Vec<u8> {
     standard_bench_nyxs(&w, 0, 0, true)
 }
 
+struct DxilBitWriter {
+    bytes: Vec<u8>,
+    bit_pos: usize,
+    width_stack: Vec<(u32, usize)>,
+}
+
+impl DxilBitWriter {
+    fn new() -> Self {
+        Self {
+            bytes: LLVM_BITCODE_MAGIC.to_vec(),
+            bit_pos: 32,
+            width_stack: vec![(2, 0)],
+        }
+    }
+
+    fn cur_width(&self) -> u32 {
+        self.width_stack.last().map_or(2, |w| w.0)
+    }
+
+    fn write_bits(&mut self, val: u64, width: u32) {
+        for i in 0..width as usize {
+            let bp = self.bit_pos + i;
+            if bp / 8 >= self.bytes.len() {
+                self.bytes.push(0);
+            }
+            if ((val >> i) & 1) != 0 {
+                self.bytes[bp / 8] |= 1 << (bp % 8);
+            }
+        }
+        self.bit_pos += width as usize;
+    }
+
+    fn write_vbr(&mut self, mut val: u64, width: u32) {
+        let mask = (1u64 << (width - 1)) - 1;
+        let cont = 1u64 << (width - 1);
+        loop {
+            let chunk = val & mask;
+            val >>= width - 1;
+            if val == 0 {
+                self.write_bits(chunk, width);
+                break;
+            } else {
+                self.write_bits(chunk | cont, width);
+            }
+        }
+    }
+
+    fn align_32(&mut self) {
+        let rem = self.bit_pos % 32;
+        if rem != 0 {
+            self.write_bits(0, (32 - rem) as u32);
+        }
+    }
+
+    fn enter_subblock(&mut self, block_id: u32, new_width: u32) {
+        let cw = self.cur_width();
+        self.write_bits(1, cw);
+        self.write_vbr(u64::from(block_id), 8);
+        self.write_vbr(u64::from(new_width), 4);
+        self.align_32();
+        let size_pos = self.bit_pos;
+        self.write_bits(0, 32);
+        self.width_stack.push((new_width, size_pos));
+    }
+
+    fn end_block(&mut self) {
+        let cw = self.cur_width();
+        self.write_bits(0, cw);
+        self.align_32();
+        let (_, size_pos) = self.width_stack.pop().expect("block stack");
+        let words = ((self.bit_pos - (size_pos + 32)) / 32) as u32;
+        let byte_idx = size_pos / 8;
+        self.bytes[byte_idx..byte_idx + 4].copy_from_slice(&words.to_le_bytes());
+    }
+
+    fn unabbrev(&mut self, code: u64, ops: &[u64]) {
+        let cw = self.cur_width();
+        self.write_bits(3, cw);
+        self.write_vbr(code, 6);
+        self.write_vbr(ops.len() as u64, 6);
+        for &op in ops {
+            self.write_vbr(op, 6);
+        }
+    }
+
+    fn unabbrev_str(&mut self, code: u64, prefix: &[u64], s: &str) {
+        let mut ops = prefix.to_vec();
+        for &b in s.as_bytes() {
+            ops.push(u64::from(b));
+        }
+        self.unabbrev(code, &ops);
+    }
+
+    fn finish(self) -> Vec<u8> {
+        self.bytes
+    }
+}
+
+fn encode_dxil_sign_rotated(v: i64) -> u64 {
+    if v >= 0 {
+        (v as u64) << 1
+    } else {
+        ((-v as u64) << 1) | 1
+    }
+}
+
+fn build_dxil_container(bitcode: &[u8]) -> Vec<u8> {
+    let prog_ver = (5u32 << 16) | (6u32 << 4); // cs_6_0
+    let total_bytes = 24 + bitcode.len();
+    let size_u32 = total_bytes.div_ceil(4) as u32;
+    let mut dxil = Vec::with_capacity(size_u32 as usize * 4);
+    dxil.extend_from_slice(&prog_ver.to_le_bytes());
+    dxil.extend_from_slice(&size_u32.to_le_bytes());
+    dxil.extend_from_slice(&DXIL_MAGIC.to_le_bytes());
+    dxil.extend_from_slice(&0x0001_0000u32.to_le_bytes());
+    dxil.extend_from_slice(&16u32.to_le_bytes());
+    dxil.extend_from_slice(&(bitcode.len() as u32).to_le_bytes());
+    dxil.extend_from_slice(bitcode);
+    while dxil.len() % 4 != 0 {
+        dxil.push(0);
+    }
+
+    let header_size = 36usize; // 32 + 1 chunk * 4
+    let total_container = header_size + 8 + dxil.len();
+    let mut out = Vec::with_capacity(total_container);
+    out.extend_from_slice(&DXBC_MAGIC);
+    out.extend_from_slice(&[0u8; 16]);
+    out.extend_from_slice(&1u32.to_le_bytes());
+    out.extend_from_slice(&(total_container as u32).to_le_bytes());
+    out.extend_from_slice(&1u32.to_le_bytes());
+    out.extend_from_slice(&(header_size as u32).to_le_bytes());
+    out.extend_from_slice(b"DXIL");
+    out.extend_from_slice(&(dxil.len() as u32).to_le_bytes());
+    out.extend_from_slice(&dxil);
+    out
+}
+
+/// Page 7 (`dxil-sm6`): Clean-room LLVM 3.7 Bitcode DXIL `cs_6_0` container
+/// using `dx.op.threadId.i32`, `dx.op.createHandle`, and `dx.op.rawBufferStore.i32`.
+#[must_use]
+pub fn build_bench_dxil_sm6() -> Vec<u8> {
+    let mut bw = DxilBitWriter::new();
+    bw.enter_subblock(8, 4); // MODULE_BLOCK_ID
+
+    // TYPE_BLOCK_ID_NEW (17)
+    bw.enter_subblock(17, 4);
+    bw.unabbrev(2, &[]); // 0: void
+    bw.unabbrev(7, &[32]); // 1: i32
+    bw.unabbrev(7, &[8]); // 2: i8
+    bw.unabbrev(7, &[1]); // 3: i1
+    bw.unabbrev(6, &[]); // 4: handle
+    bw.unabbrev(21, &[0, 0]); // 5: void()
+    bw.unabbrev(21, &[0, 1, 1, 1]); // 6: i32(i32, i32) threadId
+    bw.unabbrev(21, &[0, 4, 1, 2, 1, 1, 3]); // 7: handle(i32, i8, i32, i32, i1) createHandle
+    bw.unabbrev(21, &[0, 0, 1, 4, 1, 1, 1, 1, 1, 1, 2, 1]); // 8: rawBufferStore.i32
+    bw.end_block();
+
+    // FUNCTION declarations (0..3)
+    bw.unabbrev(8, &[5, 0, 0, 0]); // 0: main
+    bw.unabbrev(8, &[6, 0, 1, 0]); // 1: dx.op.threadId.i32
+    bw.unabbrev(8, &[7, 0, 1, 0]); // 2: dx.op.createHandle
+    bw.unabbrev(8, &[8, 0, 1, 0]); // 3: dx.op.rawBufferStore.i32
+
+    // CONSTANTS_BLOCK_ID (11), value IDs 4..20
+    bw.enter_subblock(11, 4);
+    bw.unabbrev(1, &[1]); // i32
+    bw.unabbrev(4, &[encode_dxil_sign_rotated(0)]); // 4: 0
+    bw.unabbrev(4, &[encode_dxil_sign_rotated(1)]); // 5: 1
+    bw.unabbrev(4, &[encode_dxil_sign_rotated(2)]); // 6: 2
+    bw.unabbrev(4, &[encode_dxil_sign_rotated(4)]); // 7: 4
+    bw.unabbrev(4, &[encode_dxil_sign_rotated(8)]); // 8: 8
+    bw.unabbrev(4, &[encode_dxil_sign_rotated(57)]); // 9: CREATE_HANDLE
+    bw.unabbrev(4, &[encode_dxil_sign_rotated(93)]); // 10: THREAD_ID
+    bw.unabbrev(4, &[encode_dxil_sign_rotated(140)]); // 11: RAW_BUFFER_STORE
+    bw.unabbrev(4, &[encode_dxil_sign_rotated(128)]); // 12: 128
+    bw.unabbrev(4, &[encode_dxil_sign_rotated(255)]); // 13: 255
+    bw.unabbrev(
+        4,
+        &[encode_dxil_sign_rotated(i64::from(0xFF00_0000u32 as i32))],
+    ); // 14: alpha mask
+    bw.unabbrev(4, &[encode_dxil_sign_rotated(16)]); // 15: 16
+    bw.unabbrev(4, &[encode_dxil_sign_rotated(2304)]); // 16: 48^2 radius^2
+    bw.unabbrev(
+        4,
+        &[encode_dxil_sign_rotated(i64::from(0xFF40_C8F8u32 as i32))],
+    ); // 17: gold RGBA8
+    bw.unabbrev(4, &[encode_dxil_sign_rotated(7)]); // 18: 7
+    bw.unabbrev(1, &[2]); // i8
+    bw.unabbrev(4, &[encode_dxil_sign_rotated(1)]); // 19: i8 1 (UAV / mask=1)
+    bw.unabbrev(1, &[3]); // i1
+    bw.unabbrev(4, &[encode_dxil_sign_rotated(0)]); // 20: i1 0
+    bw.end_block();
+
+    // VALUE_SYMTAB_BLOCK_ID (14)
+    bw.enter_subblock(14, 4);
+    bw.unabbrev_str(1, &[0], "main");
+    bw.unabbrev_str(1, &[1], "dx.op.threadId.i32");
+    bw.unabbrev_str(1, &[2], "dx.op.createHandle");
+    bw.unabbrev_str(1, &[3], "dx.op.rawBufferStore.i32");
+    bw.end_block();
+
+    // METADATA_BLOCK_ID (15)
+    bw.enter_subblock(15, 4);
+    bw.unabbrev_str(1, &[], "out_buf"); // md 0
+    bw.unabbrev(2, &[1, 4]); // md 1: i32 0
+    bw.unabbrev(2, &[1, 5]); // md 2: i32 1
+    bw.unabbrev(2, &[1, 7]); // md 3: i32 4 (numThreads tag)
+    bw.unabbrev(2, &[1, 8]); // md 4: i32 8
+    bw.unabbrev(3, &[2, 0, 1, 2, 2, 3]); // md 5: UAV entry u0
+    bw.unabbrev(3, &[6]); // md 6: uav list [md 5]
+    bw.unabbrev(3, &[0, 7, 0, 0]); // md 7: dx.resources
+    bw.unabbrev(3, &[5, 5, 3]); // md 8: [8, 8, 1]
+    bw.unabbrev(3, &[4, 9]); // md 9: props [tag=4, md 8]
+    bw.unabbrev(3, &[0, 0, 0, 0, 10]); // md 10: entryPoint
+    bw.unabbrev_str(4, &[], "dx.resources");
+    bw.unabbrev(10, &[7]);
+    bw.unabbrev_str(4, &[], "dx.entryPoints");
+    bw.unabbrev(10, &[10]);
+    bw.end_block();
+
+    // FUNCTION_BLOCK_ID (12), nv = 21
+    bw.enter_subblock(12, 4);
+    bw.unabbrev(1, &[1]);
+    let mut nv = 21u64;
+    let rel = |target: u64, cur: u64| -> u64 { cur - target };
+
+    // 21: tx = threadId(93, 0)
+    bw.unabbrev(34, &[0, 0, rel(1, nv), rel(10, nv), rel(4, nv)]);
+    nv += 1;
+    // 22: ty = threadId(93, 1)
+    bw.unabbrev(34, &[0, 0, rel(1, nv), rel(10, nv), rel(5, nv)]);
+    nv += 1;
+    // 23: row = ty << 8
+    bw.unabbrev(2, &[rel(22, nv), rel(8, nv), 7]);
+    nv += 1;
+    // 24: idx = row + tx
+    bw.unabbrev(2, &[rel(23, nv), rel(21, nv), 0]);
+    nv += 1;
+    // 25: byte_off = idx << 2
+    bw.unabbrev(2, &[rel(24, nv), rel(6, nv), 7]);
+    nv += 1;
+    // 26: xor_v = tx ^ ty
+    bw.unabbrev(2, &[rel(21, nv), rel(22, nv), 12]);
+    nv += 1;
+    // 27: dx = tx - 128
+    bw.unabbrev(2, &[rel(21, nv), rel(12, nv), 1]);
+    nv += 1;
+    // 28: dy = ty - 128
+    bw.unabbrev(2, &[rel(22, nv), rel(12, nv), 1]);
+    nv += 1;
+    // 29: dx2 = dx * dx
+    bw.unabbrev(2, &[rel(27, nv), rel(27, nv), 2]);
+    nv += 1;
+    // 30: dy2 = dy * dy
+    bw.unabbrev(2, &[rel(28, nv), rel(28, nv), 2]);
+    nv += 1;
+    // 31: d2 = dx2 + dy2
+    bw.unabbrev(2, &[rel(29, nv), rel(30, nv), 0]);
+    nv += 1;
+    // 32: ring_sh = d2 >> 7 (ashr)
+    bw.unabbrev(2, &[rel(31, nv), rel(18, nv), 9]);
+    nv += 1;
+    // 33: ring_band = ring_sh & 255
+    bw.unabbrev(2, &[rel(32, nv), rel(13, nv), 10]);
+    nv += 1;
+    // 34: r_raw = tx + ring_band
+    bw.unabbrev(2, &[rel(21, nv), rel(33, nv), 0]);
+    nv += 1;
+    // 35: r_sh = r_raw >> 1
+    bw.unabbrev(2, &[rel(34, nv), rel(5, nv), 8]);
+    nv += 1;
+    // 36: r = r_sh & 255
+    bw.unabbrev(2, &[rel(35, nv), rel(13, nv), 10]);
+    nv += 1;
+    // 37: g_raw = xor_v ^ ring_band
+    bw.unabbrev(2, &[rel(26, nv), rel(33, nv), 12]);
+    nv += 1;
+    // 38: g = g_raw & 255
+    bw.unabbrev(2, &[rel(37, nv), rel(13, nv), 10]);
+    nv += 1;
+    // 39: b_sub = 255 - ty
+    bw.unabbrev(2, &[rel(13, nv), rel(22, nv), 1]);
+    nv += 1;
+    // 40: b = b_sub & 255
+    bw.unabbrev(2, &[rel(39, nv), rel(13, nv), 10]);
+    nv += 1;
+    // 41: g_sh = g << 8
+    bw.unabbrev(2, &[rel(38, nv), rel(8, nv), 7]);
+    nv += 1;
+    // 42: b_sh = b << 16
+    bw.unabbrev(2, &[rel(40, nv), rel(15, nv), 7]);
+    nv += 1;
+    // 43: rg = r | g_sh
+    bw.unabbrev(2, &[rel(36, nv), rel(41, nv), 11]);
+    nv += 1;
+    // 44: rgb = rg | b_sh
+    bw.unabbrev(2, &[rel(43, nv), rel(42, nv), 11]);
+    nv += 1;
+    // 45: bg_rgba = rgb | 0xFF00_0000
+    bw.unabbrev(2, &[rel(44, nv), rel(14, nv), 11]);
+    nv += 1;
+    // 46: in_circle = icmp ult d2, 2304
+    bw.unabbrev(28, &[rel(31, nv), rel(16, nv), 36]);
+    nv += 1;
+    // 47: rgba = select in_circle, 0xFF40_C8F8, bg_rgba
+    bw.unabbrev(29, &[rel(17, nv), rel(45, nv), rel(46, nv)]);
+    nv += 1;
+    // 48: handle = createHandle(57, i8 1, 0, 0, i1 0)
+    bw.unabbrev(
+        34,
+        &[
+            0,
+            0,
+            rel(2, nv),
+            rel(9, nv),
+            rel(19, nv),
+            rel(4, nv),
+            rel(4, nv),
+            rel(20, nv),
+        ],
+    );
+    nv += 1;
+    // rawBufferStore(140, handle, byte_off, 0, rgba, 0, 0, 0, i8 1, 4)
+    bw.unabbrev(
+        34,
+        &[
+            0,
+            0,
+            rel(3, nv),
+            rel(11, nv),
+            rel(48, nv),
+            rel(25, nv),
+            rel(4, nv),
+            rel(47, nv),
+            rel(4, nv),
+            rel(4, nv),
+            rel(4, nv),
+            rel(19, nv),
+            rel(7, nv),
+        ],
+    );
+    bw.unabbrev(10, &[]);
+    bw.end_block();
+    bw.end_block();
+
+    build_dxil_container(&bw.finish())
+}
+
+/// Page 8 (`fsr4-fg`): High-contrast moving geometric bands, foreground diamond,
+/// depth, and 2D motion vectors for `Fsr4TemporalUpscaler` + `FrameGenSynthesizer`.
+#[must_use]
+pub fn build_bench_fsr4_fg_nyxs() -> Vec<u8> {
+    build_bench_temporal_nyxs()
+}
+
+/// Deterministic 64 KiB payload embedded as `assets/gdk_stream.bin` in `nyxia-bench.szvd`.
+#[must_use]
+pub fn build_gdk_stream_payload() -> Vec<u8> {
+    let mut out = vec![0u8; 64 * 1024];
+    for (i, b) in out.iter_mut().enumerate() {
+        *b = ((i.wrapping_mul(131) ^ (i >> 8).wrapping_mul(17)) & 0xFF) as u8;
+    }
+    out
+}
+
+/// Page 9 (`xbox-gdk`): Visualizes live Milestone 5C Xbox GDK, `DirectStorage`,
+/// and `XAudio2` subsystem pass bars + harmonic stereo waveform.
+#[must_use]
+pub fn build_bench_xbox_gdk_nyxs() -> Vec<u8> {
+    let mut w: Vec<u32> = Vec::new();
+    emit_compute_coords(&mut w);
+
+    // SRV0 (s[16:19]): [user_ok, task_ok, dstorage_ok, xaudio_ok, audio_peak, phase]
+    w.extend(mubuf_off(0x0C, 6, 0, 12, 0)); // user_ok
+    w.extend(mubuf_off(0x0C, 7, 0, 12, 4)); // task_ok
+    w.extend(mubuf_off(0x0C, 8, 0, 12, 8)); // dstorage_ok
+    w.extend(mubuf_off(0x0C, 9, 0, 12, 12)); // xaudio_ok
+    w.extend(mubuf_off(0x0C, 10, 0, 12, 16)); // audio_peak
+    w.extend(mubuf_off(0x0C, 11, 0, 12, 20)); // phase
+    w.push(S_WAITCNT_ZERO);
+
+    // u, v in v12, v13
+    w.push(vop1(0x06, 38, 0));
+    w.push(vop1(0x2A, 38, vgpr(38)));
+    w.push(vop1(0x06, 39, 1));
+    w.push(vop1(0x2A, 39, vgpr(39)));
+    w.push(vop1(0x06, 12, vgpr(2)));
+    w.push(vop2(0x03, 12, 12, F_HALF));
+    w.push(vop2(0x08, 12, 12, vgpr(38)));
+    w.push(vop1(0x06, 13, vgpr(3)));
+    w.push(vop2(0x03, 13, 13, F_HALF));
+    w.push(vop2(0x08, 13, 13, vgpr(39)));
+
+    // Dark obsidian background (0.04, 0.06, 0.08)
+    w.push(vop1(0x01, 20, LITERAL));
+    w.push(0.04f32.to_bits());
+    w.push(vop1(0x01, 21, LITERAL));
+    w.push(0.06f32.to_bits());
+    w.push(vop1(0x01, 22, LITERAL));
+    w.push(0.08f32.to_bits());
+
+    // 4 horizontal subsystem health bars in upper half:
+    // y bands: [0.10..0.18], [0.22..0.30], [0.34..0.42], [0.46..0.54], x in [0.12..0.88]
+    let bands: [(f32, f32, u32); 4] = [
+        (0.10, 0.18, 6), // XUser / XSystem
+        (0.22, 0.30, 7), // XTaskQueue / XAsync
+        (0.34, 0.42, 8), // DirectStorage .szvd
+        (0.46, 0.54, 9), // XAudio2 Stereo
+    ];
+    for (y0, y1, ok_vgpr) in bands {
+        w.push(vop1(0x01, 43, F_ONE));
+        w.push(vop1(0x01, 44, LITERAL));
+        w.push(y0.to_bits());
+        w.push(vopc(0x03, 13, vgpr(44)));
+        w.push(vop2(0x01, 43, 43, F_ZERO));
+        w.push(vop1(0x01, 44, LITERAL));
+        w.push(y1.to_bits());
+        w.push(vopc(0x01, 44, vgpr(13)));
+        w.push(vop2(0x01, 43, 43, F_ZERO));
+        w.push(vop1(0x01, 44, LITERAL));
+        w.push(0.12f32.to_bits());
+        w.push(vopc(0x03, 12, vgpr(44)));
+        w.push(vop2(0x01, 43, 43, F_ZERO));
+        w.push(vop1(0x01, 44, LITERAL));
+        w.push(0.88f32.to_bits());
+        w.push(vopc(0x01, 44, vgpr(12)));
+        w.push(vop2(0x01, 43, 43, F_ZERO));
+        w.push(vopc(0x01, 43, F_HALF)); // bar_mask in vcc
+
+        // Pass color: (0.10, 0.85 * ok + 0.15, 0.35 * ok + 0.12)
+        w.push(vop1(0x01, 40, LITERAL));
+        w.push(0.12f32.to_bits());
+        w.push(vop2(0x01, 20, 40, vgpr(20)));
+        w.push(vop1(0x01, 41, LITERAL));
+        w.push(0.76f32.to_bits());
+        w.push(vop2(0x08, 40, ok_vgpr, vgpr(41)));
+        w.push(vop1(0x01, 41, LITERAL));
+        w.push(0.12f32.to_bits());
+        w.push(vop2(0x03, 40, 40, vgpr(41)));
+        w.push(vop2(0x01, 21, 40, vgpr(21)));
+        w.push(vop1(0x01, 41, LITERAL));
+        w.push(0.32f32.to_bits());
+        w.push(vop2(0x08, 40, ok_vgpr, vgpr(41)));
+        w.push(vop1(0x01, 41, LITERAL));
+        w.push(0.10f32.to_bits());
+        w.push(vop2(0x03, 40, 40, vgpr(41)));
+        w.push(vop2(0x01, 22, 40, vgpr(22)));
+    }
+
+    // Harmonic waveform in lower half: y_wave = 0.76 + 0.14 * audio_peak * sin(u * 4.0 + phase)
+    w.push(vop1(0x01, 40, LITERAL));
+    w.push(4.0f32.to_bits());
+    w.push(vop2(0x08, 41, 12, vgpr(40)));
+    w.push(vop2(0x03, 41, 41, vgpr(11)));
+    w.push(vop1(0x35, 41, vgpr(41))); // sin
+    w.push(vop1(0x01, 40, LITERAL));
+    w.push(0.14f32.to_bits());
+    w.push(vop2(0x08, 41, 41, vgpr(40)));
+    w.push(vop2(0x08, 41, 41, vgpr(10))); // * audio_peak
+    w.push(vop1(0x01, 40, LITERAL));
+    w.push(0.76f32.to_bits());
+    w.push(vop2(0x03, 41, 41, vgpr(40)));
+    w.push(vop2(0x04, 41, 41, vgpr(13))); // v - y_wave
+    w.push(vop2(0x08, 41, 41, vgpr(41)));
+    w.push(vop1(0x33, 41, vgpr(41))); // |v - y_wave|
+    w.push(vop1(0x01, 42, LITERAL));
+    w.push(0.025f32.to_bits());
+    w.push(vopc(0x01, 42, vgpr(41)));
+    w.push(vop1(0x01, 40, LITERAL));
+    w.push(0.25f32.to_bits());
+    w.push(vop2(0x01, 20, 40, vgpr(20)));
+    w.push(vop1(0x01, 40, LITERAL));
+    w.push(0.95f32.to_bits());
+    w.push(vop2(0x01, 21, 40, vgpr(21)));
+    w.push(vop1(0x01, 40, LITERAL));
+    w.push(0.60f32.to_bits());
+    w.push(vop2(0x01, 22, 40, vgpr(22)));
+
+    emit_pack_and_store_rgba8(&mut w);
+    standard_bench_nyxs(&w, 0, 0, true)
+}
+
 /// Generate crisp 160x160 obsidian/emerald cover art PNG bytes for `nyxia-bench.szvd`.
 #[must_use]
 pub fn build_bench_cover_png() -> Vec<u8> {
@@ -1483,7 +2019,7 @@ pub fn build_bench_cover_png() -> Vec<u8> {
     encode_rgba_png(w, h, &rgba).expect("encode bench cover PNG")
 }
 
-/// Build the clean-room 6-page `nyxia-bench.szvd` archive at `dest_szvd`.
+/// Build the clean-room 9-page `nyxia-bench.szvd` archive at `dest_szvd`.
 pub fn build_bench_szvd(dest_szvd: &Path) -> Result<()> {
     if let Some(parent) = dest_szvd.parent()
         && !parent.as_os_str().is_empty()
@@ -1519,6 +2055,10 @@ pub fn build_bench_szvd(dest_szvd: &Path) -> Result<()> {
         stage.join("assets").join("cover.png"),
         build_bench_cover_png(),
     )?;
+    fs::write(
+        stage.join("assets").join("gdk_stream.bin"),
+        build_gdk_stream_payload(),
+    )?;
     fs::write(stage.join("nyxia-bench.exe"), build_homebrew_guest_pe())?;
 
     fs::write(
@@ -1541,6 +2081,18 @@ pub fn build_bench_szvd(dest_szvd: &Path) -> Result<()> {
     fs::write(
         stage.join(BenchPage::BvhRt.nyxs_path()),
         build_bench_bvh_rt_nyxs(),
+    )?;
+    fs::write(
+        stage.join(BenchPage::DxilSm6.nyxs_path()),
+        build_bench_dxil_sm6(),
+    )?;
+    fs::write(
+        stage.join(BenchPage::Fsr4Fg.nyxs_path()),
+        build_bench_fsr4_fg_nyxs(),
+    )?;
+    fs::write(
+        stage.join(BenchPage::XboxGdk.nyxs_path()),
+        build_bench_xbox_gdk_nyxs(),
     )?;
 
     let res = SzvdWriter::pack_dir(&stage, dest_szvd, SzvdOptions::default());
@@ -1599,19 +2151,40 @@ fn create_page_pipeline(
     vfs: &LayeredVfs,
     page: BenchPage,
 ) -> Result<PageGpuPipeline> {
-    let nyxs_path = page.nyxs_path();
-    let handle = vfs.open(nyxs_path)?;
-    let stat = vfs.stat(nyxs_path)?;
-    let mut nyxs_bytes = vec![0u8; stat.size as usize];
-    let n = vfs.read_at(&handle, 0, &mut nyxs_bytes)?;
-    nyxs_bytes.truncate(n);
-    let spirv_words = cache.get_or_compile(&nyxs_bytes, ShaderStage::Compute)?;
+    let shader_path = page.nyxs_path();
+    let handle = vfs.open(shader_path)?;
+    let stat = vfs.stat(shader_path)?;
+    let mut shader_bytes = vec![0u8; stat.size as usize];
+    let n = vfs.read_at(&handle, 0, &mut shader_bytes)?;
+    shader_bytes.truncate(n);
 
     let extra_uavs = match page {
-        BenchPage::Temporal => 2,
+        BenchPage::Temporal | BenchPage::Fsr4Fg => 2,
         _ => 0,
     };
-    let with_srv = !matches!(page, BenchPage::Compute);
+    let with_srv = !matches!(page, BenchPage::Compute | BenchPage::DxilSm6);
+
+    let spirv_words = if page == BenchPage::DxilSm6 {
+        let nyrs_root_sig = NyrsRootSignature {
+            parameters: vec![
+                RootParamMeta::Constants {
+                    shader_register: 0,
+                    register_space: 0,
+                    dword_count: 4,
+                },
+                RootParamMeta::Uav {
+                    shader_register: 0,
+                    register_space: 0,
+                },
+            ],
+            static_samplers: Vec::new(),
+        };
+        compile_dxil_to_spirv(&shader_bytes, ShaderStage::Compute, Some(&nyrs_root_sig))?
+    } else {
+        cache
+            .get_or_compile(&shader_bytes, ShaderStage::Compute)?
+            .to_vec()
+    };
 
     let mut params = vec![
         RootParameter::Constants {
@@ -1655,6 +2228,15 @@ fn create_page_pipeline(
     })
 }
 
+#[derive(Debug, Clone, Copy)]
+struct XboxGdkDiagResult {
+    user_ok: bool,
+    task_ok: bool,
+    dstorage_ok: bool,
+    xaudio_ok: bool,
+    audio_peak: f32,
+}
+
 fn fill_srv_payload_for_page(
     page: BenchPage,
     frame_idx: u64,
@@ -1662,10 +2244,11 @@ fn fill_srv_payload_for_page(
     gp: &GamepadState,
     audio_peak: f32,
     vfs_ok: bool,
+    gdk_diag: &XboxGdkDiagResult,
 ) -> Vec<u8> {
     let mut floats: Vec<f32> = Vec::new();
     match page {
-        BenchPage::Compute => {}
+        BenchPage::Compute | BenchPage::DxilSm6 => {}
         BenchPage::Raster3d => {
             let angle = (frame_idx as f32) * 0.05;
             floats.extend_from_slice(&[angle.sin(), angle.cos(), 0.0, 0.0]);
@@ -1696,6 +2279,15 @@ fn fill_srv_payload_for_page(
             };
             floats.extend_from_slice(&[jitter[0], jitter[1], phase, prev_phase]);
         }
+        BenchPage::Fsr4Fg => {
+            let phase = (frame_idx as f32) * 0.16;
+            let prev_phase = if frame_idx == 0 {
+                phase
+            } else {
+                ((frame_idx - 1) as f32) * 0.16
+            };
+            floats.extend_from_slice(&[jitter[0], jitter[1], phase, prev_phase]);
+        }
         BenchPage::Io => {
             let stick_x = (gp.thumb_lx as f32) / 32768.0;
             let stick_y = (gp.thumb_ly as f32) / 32768.0;
@@ -1721,6 +2313,17 @@ fn fill_srv_payload_for_page(
                 s0_x, s0_y, s0_z, s0_r2, s1_x, s1_y, s1_z, s1_r2, -1.2, -0.65, -1.2, 1.2, 0.85, 0.6,
             ]);
         }
+        BenchPage::XboxGdk => {
+            let phase = (frame_idx as f32) * 0.08;
+            floats.extend_from_slice(&[
+                if gdk_diag.user_ok { 1.0 } else { 0.0 },
+                if gdk_diag.task_ok { 1.0 } else { 0.0 },
+                if gdk_diag.dstorage_ok { 1.0 } else { 0.0 },
+                if gdk_diag.xaudio_ok { 1.0 } else { 0.0 },
+                gdk_diag.audio_peak,
+                phase,
+            ]);
+        }
     }
     let mut bytes = vec![0u8; (floats.len() * 4).max(256)];
     for (i, f) in floats.iter().enumerate() {
@@ -1729,7 +2332,7 @@ fn fill_srv_payload_for_page(
     bytes
 }
 
-fn open_bench_vfs() -> Result<(LayeredVfs, bool)> {
+fn open_bench_vfs() -> Result<(Arc<LayeredVfs>, bool)> {
     let temp_szvd = std::env::temp_dir().join(format!(
         "nyxia-bench-rt-{}-{:?}.szvd",
         std::process::id(),
@@ -1744,9 +2347,385 @@ fn open_bench_vfs() -> Result<(LayeredVfs, bool)> {
     };
     let reader = SzvdReader::open(&bench_path)?;
     let vfs_ok = reader.verify().is_ok();
-    let vfs = LayeredVfs::new(vec![Arc::new(reader)])?;
+    let vfs = Arc::new(LayeredVfs::new(vec![Arc::new(reader)])?);
     let _ = fs::remove_file(&temp_szvd);
     Ok((vfs, vfs_ok))
+}
+
+fn exercise_xbox_gdk_diagnostics(vfs: &Arc<LayeredVfs>) -> XboxGdkDiagResult {
+    use std::ffi::c_void;
+
+    let vfs_dyn: Arc<dyn TitleVfs> = Arc::clone(vfs) as Arc<dyn TitleVfs>;
+    let ctx = KernelContext::new(
+        vfs_dyn,
+        Arc::from(default_memory()),
+        Arc::from(default_clock()),
+    );
+    let _guard = KernelContext::enter(&ctx);
+
+    // 1. XGameRuntimeInitialize + XSystemGetDeviceType + XTaskQueue + XUserAddAsync
+    let mut user_ok = false;
+    let mut task_ok = false;
+    if win64_xgame_runtime_initialize() == S_OK {
+        let dev_ok = win64_xsystem_get_device_type() == XSYSTEM_DEVICE_TYPE_XBOX_SERIES_X;
+
+        let mut queue: XTaskQueueHandle = std::ptr::null_mut();
+        let q_ok = unsafe {
+            win64_xtask_queue_create(
+                XTaskQueueDispatchMode::Manual as u32,
+                XTaskQueueDispatchMode::Manual as u32,
+                &mut queue,
+            )
+        } == S_OK
+            && !queue.is_null();
+
+        if q_ok {
+            let cb_ran = AtomicBool::new(false);
+            unsafe extern "win64" fn on_user_added(block: *mut XAsyncBlock) {
+                unsafe {
+                    let flag = &*((*block).context as *const AtomicBool);
+                    flag.store(true, Ordering::Release);
+                }
+            }
+            let mut async_block = XAsyncBlock {
+                queue,
+                context: (&cb_ran as *const AtomicBool) as *mut c_void,
+                callback: Some(on_user_added),
+                internal: [0u8; 32],
+            };
+            let add_ok = unsafe { win64_xuser_add_async(0, &mut async_block) } == S_OK
+                && unsafe { win64_xasync_wait(&mut async_block, 1_000) } == S_OK;
+            let dispatched =
+                win64_xtask_queue_dispatch(queue, XTaskQueuePort::Completion as u32, 0);
+            task_ok = add_ok && dispatched && cb_ran.load(Ordering::Acquire);
+
+            let mut user_handle: XUserHandle = std::ptr::null_mut();
+            if unsafe { win64_xuser_add_result(&mut async_block, &mut user_handle) } == S_OK
+                && !user_handle.is_null()
+            {
+                let mut tag_buf = [0u8; 32];
+                let mut written = 0usize;
+                let tag_ok = unsafe {
+                    win64_xuser_get_gamertag(
+                        user_handle,
+                        0,
+                        tag_buf.len(),
+                        tag_buf.as_mut_ptr(),
+                        &mut written,
+                    )
+                } == S_OK
+                    && written > 0
+                    && tag_buf[..written - 1] == *b"NyxiaPlayer";
+                user_ok = dev_ok && tag_ok;
+                let _ = win64_xuser_close_handle(user_handle);
+            }
+            let _ = win64_xtask_queue_close_handle(queue);
+        }
+    }
+
+    // 2. DirectStorage readback from nyxia-bench.szvd (assets/gdk_stream.bin)
+    #[repr(C)]
+    struct ComObject<V> {
+        lp_vtbl: *const V,
+    }
+    let mut dstorage_ok = false;
+    let exports = KernelContext::default_exports();
+    if let Some(get_factory_addr) = exports.resolve(
+        "dstorage.dll",
+        &ImportSymbol::Name {
+            name: "DStorageGetFactory".into(),
+            hint: 0,
+        },
+    ) {
+        if let Some(set_cfg_addr) = exports.resolve(
+            "dstorage.dll",
+            &ImportSymbol::Name {
+                name: "DStorageSetConfiguration".into(),
+                hint: 0,
+            },
+        ) {
+            let dstorage_set_cfg: unsafe extern "win64" fn(*const DStorageConfiguration) -> i32 =
+                unsafe { std::mem::transmute(set_cfg_addr) };
+            let cfg = DStorageConfiguration::default();
+            unsafe {
+                let _ = dstorage_set_cfg(&cfg);
+            }
+        }
+        let dstorage_get_factory: unsafe extern "win64" fn(*const u8, *mut *mut c_void) -> i32 =
+            unsafe { std::mem::transmute(get_factory_addr) };
+        let mut factory_ptr: *mut c_void = std::ptr::null_mut();
+        if unsafe { dstorage_get_factory(std::ptr::null(), &mut factory_ptr) } == S_OK
+            && !factory_ptr.is_null()
+        {
+            let factory = unsafe { &*(factory_ptr as *const ComObject<IDStorageFactoryVtbl>) };
+            let factory_vtbl = unsafe { &*factory.lp_vtbl };
+            let path_w: Vec<u16> = "D:\\assets\\gdk_stream.bin\0".encode_utf16().collect();
+            let mut file_ptr: *mut c_void = std::ptr::null_mut();
+            if unsafe {
+                (factory_vtbl.open_file)(
+                    factory_ptr,
+                    path_w.as_ptr(),
+                    std::ptr::null(),
+                    &mut file_ptr,
+                )
+            } == S_OK
+                && !file_ptr.is_null()
+            {
+                let q_desc = DStorageQueueDesc {
+                    source_type: DSTORAGE_REQUEST_SOURCE_FILE,
+                    capacity: 16,
+                    priority: 0,
+                    _pad: 0,
+                    name: std::ptr::null(),
+                    device: std::ptr::null_mut(),
+                };
+                let mut queue_ptr: *mut c_void = std::ptr::null_mut();
+                let mut status_ptr: *mut c_void = std::ptr::null_mut();
+                let q_ok = unsafe {
+                    (factory_vtbl.create_queue)(
+                        factory_ptr,
+                        &q_desc,
+                        std::ptr::null(),
+                        &mut queue_ptr,
+                    )
+                } == S_OK
+                    && !queue_ptr.is_null();
+                let s_ok = unsafe {
+                    (factory_vtbl.create_status_array)(
+                        factory_ptr,
+                        2,
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        &mut status_ptr,
+                    )
+                } == S_OK
+                    && !status_ptr.is_null();
+                if q_ok && s_ok {
+                    let expected = build_gdk_stream_payload();
+                    let mut guest_buf = vec![0u8; expected.len()];
+                    let req = DStorageRequest {
+                        options: DStorageRequestOptions::new(
+                            DSTORAGE_REQUEST_SOURCE_FILE,
+                            DSTORAGE_REQUEST_DESTINATION_MEMORY,
+                            0,
+                        ),
+                        source: DStorageSource {
+                            file: DStorageSourceFile {
+                                source: file_ptr,
+                                offset: 0,
+                                size: expected.len() as u32,
+                            },
+                        },
+                        destination: DStorageDestination {
+                            memory: DStorageDestinationMemory {
+                                buffer: guest_buf.as_mut_ptr() as *mut c_void,
+                                size: expected.len() as u32,
+                            },
+                        },
+                        uncompressed_size: expected.len() as u32,
+                        cancellation_tag: 0x52,
+                        name: std::ptr::null(),
+                    };
+                    let queue = unsafe { &*(queue_ptr as *const ComObject<IDStorageQueueVtbl>) };
+                    let queue_vtbl = unsafe { &*queue.lp_vtbl };
+                    let status =
+                        unsafe { &*(status_ptr as *const ComObject<IDStorageStatusArrayVtbl>) };
+                    let status_vtbl = unsafe { &*status.lp_vtbl };
+                    unsafe {
+                        (queue_vtbl.enqueue_request)(queue_ptr, &req);
+                        (queue_vtbl.enqueue_status)(queue_ptr, status_ptr, 0);
+                        (queue_vtbl.submit)(queue_ptr);
+                        if (status_vtbl.is_complete)(status_ptr, 0)
+                            && (status_vtbl.get_hresult)(status_ptr, 0) == S_OK
+                        {
+                            dstorage_ok = guest_buf == expected;
+                        }
+                        (status_vtbl.release)(status_ptr);
+                        (queue_vtbl.release)(queue_ptr);
+                    }
+                }
+                let file = unsafe { &*(file_ptr as *const ComObject<IDStorageFileVtbl>) };
+                let file_vtbl = unsafe { &*file.lp_vtbl };
+                unsafe {
+                    (file_vtbl.release)(file_ptr);
+                }
+            }
+            unsafe {
+                (factory_vtbl.release)(factory_ptr);
+            }
+        }
+    }
+
+    // 3. XAudio2 deterministic stereo PCM16 chord -> RingBufferAudio
+    let mut xaudio_ok = false;
+    let mut audio_peak = 0.0f32;
+    if let Some(create_addr) = exports.resolve(
+        "xaudio2_9.dll",
+        &ImportSymbol::Name {
+            name: "XAudio2Create".into(),
+            hint: 0,
+        },
+    ) {
+        let xaudio2_create: unsafe extern "win64" fn(*mut *mut c_void, u32, u32) -> i32 =
+            unsafe { std::mem::transmute(create_addr) };
+        let mut xa2_ptr: *mut c_void = std::ptr::null_mut();
+        if unsafe { xaudio2_create(&mut xa2_ptr, 0, 0) } == S_OK && !xa2_ptr.is_null() {
+            let xa2 = unsafe { &*(xa2_ptr as *const ComObject<IXAudio2Vtbl>) };
+            let vtbl = unsafe { &*xa2.lp_vtbl };
+            let mut master_ptr: *mut c_void = std::ptr::null_mut();
+            if unsafe {
+                (vtbl.create_mastering_voice)(
+                    xa2_ptr,
+                    &mut master_ptr,
+                    2,
+                    48_000,
+                    0,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    0,
+                )
+            } == S_OK
+                && !master_ptr.is_null()
+            {
+                let fmt_pcm16 = WaveFormatEx {
+                    w_format_tag: WAVE_FORMAT_PCM,
+                    n_channels: 2,
+                    n_samples_per_sec: 48_000,
+                    n_avg_bytes_per_sec: 48_000 * 4,
+                    n_block_align: 4,
+                    w_bits_per_sample: 16,
+                    cb_size: 0,
+                };
+                let mut src_ptr: *mut c_void = std::ptr::null_mut();
+                if unsafe {
+                    (vtbl.create_source_voice)(
+                        xa2_ptr,
+                        &mut src_ptr,
+                        &fmt_pcm16,
+                        0,
+                        2.0,
+                        std::ptr::null_mut(),
+                        std::ptr::null(),
+                        std::ptr::null(),
+                    )
+                } == S_OK
+                    && !src_ptr.is_null()
+                {
+                    let mut pcm16 = Vec::with_capacity(512 * 2);
+                    for i in 0..512usize {
+                        let t = i as f32 / 48_000.0;
+                        let s_l = ((t * 440.0 * std::f32::consts::TAU).sin() * 0.45
+                            + (t * 659.25 * std::f32::consts::TAU).sin() * 0.35)
+                            * 24_000.0;
+                        let s_r = ((t * 554.37 * std::f32::consts::TAU).sin() * 0.45
+                            + (t * 659.25 * std::f32::consts::TAU).sin() * 0.35)
+                            * 24_000.0;
+                        pcm16.push(s_l.round() as i16);
+                        pcm16.push(s_r.round() as i16);
+                    }
+                    let pcm_bytes: Vec<u8> = pcm16.iter().flat_map(|s| s.to_le_bytes()).collect();
+                    let buf = XAudio2Buffer {
+                        flags: 0,
+                        audio_bytes: pcm_bytes.len() as u32,
+                        p_audio_data: pcm_bytes.as_ptr(),
+                        play_begin: 0,
+                        play_length: 0,
+                        loop_begin: 0,
+                        loop_length: 0,
+                        loop_count: 0,
+                        p_context: std::ptr::null_mut(),
+                    };
+                    let src = unsafe { &*(src_ptr as *const ComObject<IXAudio2SourceVoiceVtbl>) };
+                    let src_vtbl = unsafe { &*src.lp_vtbl };
+                    unsafe {
+                        let _ = (src_vtbl.submit_source_buffer)(src_ptr, &buf, std::ptr::null());
+                        let _ = (src_vtbl.start)(src_ptr, 0, 0);
+                        (src_vtbl.base.destroy_voice)(src_ptr);
+                    }
+                    let mut drained = vec![0.0f32; 512 * 2];
+                    let count = ctx.audio().drain_pcm_f32(&mut drained);
+                    if count > 0 {
+                        audio_peak = drained[..count]
+                            .iter()
+                            .fold(0.0f32, |acc, &v| acc.max(v.abs()))
+                            .clamp(0.0, 1.0);
+                        xaudio_ok = audio_peak > 0.05;
+                    }
+                }
+                let master =
+                    unsafe { &*(master_ptr as *const ComObject<IXAudio2MasteringVoiceVtbl>) };
+                let master_vtbl = unsafe { &*master.lp_vtbl };
+                unsafe {
+                    (master_vtbl.base.destroy_voice)(master_ptr);
+                }
+            }
+            unsafe {
+                (vtbl.release)(xa2_ptr);
+            }
+        }
+    }
+
+    XboxGdkDiagResult {
+        user_ok,
+        task_ok,
+        dstorage_ok,
+        xaudio_ok,
+        audio_peak,
+    }
+}
+
+fn composite_fsr4_fg_split_screen(
+    low_res_rgba: &[u8],
+    render_size: [u32; 2],
+    fsr4_rgba: &[u8],
+    fg_rgba: &[u8],
+) -> Vec<u8> {
+    let [rw, rh] = render_size;
+    let dw = BENCH_WIDTH;
+    let dh = BENCH_HEIGHT;
+    let mut out = vec![0u8; (dw as usize) * (dh as usize) * 4];
+    for y in 0..dh {
+        let sy = ((y as u64 * rh as u64) / dh as u64).min((rh - 1) as u64) as usize;
+        for x in 0..dw {
+            let dst = ((y as usize) * (dw as usize) + (x as usize)) * 4;
+            if (84..86).contains(&x) || (170..172).contains(&x) {
+                out[dst] = 220;
+                out[dst + 1] = 242;
+                out[dst + 2] = 255;
+                out[dst + 3] = 255;
+            } else if x < 84 {
+                let sx = ((x as u64 * rw as u64) / dw as u64).min((rw - 1) as u64) as usize;
+                let src = (sy * (rw as usize) + sx) * 4;
+                out[dst..dst + 4].copy_from_slice(&low_res_rgba[src..src + 4]);
+            } else if x < 170 {
+                out[dst..dst + 4].copy_from_slice(&fsr4_rgba[dst..dst + 4]);
+            } else {
+                out[dst..dst + 4].copy_from_slice(&fg_rgba[dst..dst + 4]);
+            }
+        }
+    }
+    out
+}
+
+fn scale_mv_to_display(
+    mv_f32: &[[f32; 2]],
+    render_size: [u32; 2],
+    display_size: [u32; 2],
+) -> Vec<[f32; 2]> {
+    let [rw, rh] = render_size;
+    let [dw, dh] = display_size;
+    let sx_scale = dw as f32 / rw as f32;
+    let sy_scale = dh as f32 / rh as f32;
+    let mut out = Vec::with_capacity((dw as usize) * (dh as usize));
+    for y in 0..dh {
+        let sy = ((y as u64 * rh as u64) / dh as u64).min((rh - 1) as u64) as usize;
+        for x in 0..dw {
+            let sx = ((x as u64 * rw as u64) / dw as u64).min((rw - 1) as u64) as usize;
+            let mv = mv_f32[sy * (rw as usize) + sx];
+            out.push([mv[0] * sx_scale, mv[1] * sy_scale]);
+        }
+    }
+    out
 }
 
 fn exercise_io_diagnostics(vfs_ok: bool) -> f32 {
@@ -1788,7 +2767,7 @@ fn is_validation_layer_active(vk_ctx: &GantryContext, validation_requested: bool
             .unwrap_or(false)
 }
 
-/// Run the full 6-page (or single-page) benchmark suite on Gantry `VkHost`,
+/// Run the full 9-page (or single-page) benchmark suite on Gantry `VkHost`,
 /// optionally dumping PNGs into `dump_dir`, and returning a privacy-safe [`BenchSuiteReport`].
 pub fn run_bench_suite(
     pages: &[BenchPage],
@@ -1870,6 +2849,7 @@ pub fn run_bench_suite(
     let fence = host.create_fence(0)?;
 
     let audio_peak = exercise_io_diagnostics(vfs_ok);
+    let gdk_diag = exercise_xbox_gdk_diagnostics(&vfs);
     let mut fence_val = 0u64;
     let mut initialized_res = false;
     let mut page_reports = Vec::with_capacity(pages.len());
@@ -1882,7 +2862,11 @@ pub fn run_bench_suite(
         let page_baseline_errs = validation_errors();
         let pipe = create_page_pipeline(&host, &cache, &vfs, page)?;
         let mut upscaler = create_upscaler_with_tier(upscaler_backend, fsr4_tier);
-        let [rw, rh] = if page == BenchPage::Temporal && upscaler_backend != UpscalerBackend::Off {
+        let mut fsr4_upscaler = Fsr4TemporalUpscaler::new(Fsr4Tier::Int8Compute);
+        let mut prev_fsr4_rgba: Option<Vec<u8>> = None;
+        let [rw, rh] = if (page == BenchPage::Temporal && upscaler_backend != UpscalerBackend::Off)
+            || page == BenchPage::Fsr4Fg
+        {
             upscaler_quality.render_size([BENCH_WIDTH, BENCH_HEIGHT])
         } else {
             [BENCH_WIDTH, BENCH_HEIGHT]
@@ -1891,9 +2875,16 @@ pub fn run_bench_suite(
 
         let mut final_rgba = Vec::new();
         let started = Instant::now();
+        let dispatch_frames = if page == BenchPage::Fsr4Fg && frames_per_page == 1 {
+            2
+        } else {
+            frames_per_page
+        };
 
-        for f_idx in 0..frames_per_page {
-            let jitter = if page == BenchPage::Temporal && upscaler_backend != UpscalerBackend::Off
+        for f_idx in 0..dispatch_frames {
+            let jitter = if (page == BenchPage::Temporal
+                && upscaler_backend != UpscalerBackend::Off)
+                || page == BenchPage::Fsr4Fg
             {
                 Halton23::jitter_for_frame(f_idx)
             } else {
@@ -1908,6 +2899,7 @@ pub fn run_bench_suite(
                     &GamepadState::default(),
                     audio_peak,
                     vfs_ok,
+                    &gdk_diag,
                 );
                 let mut mapped = host.map_buffer(srv_upload, 0, payload.len() as u64)?;
                 mapped.write(0, &payload)?;
@@ -2079,7 +3071,9 @@ pub fn run_bench_suite(
                 host.unmap_buffer(mapped);
             }
 
-            if page == BenchPage::Temporal && upscaler_backend != UpscalerBackend::Off {
+            if (page == BenchPage::Temporal && upscaler_backend != UpscalerBackend::Off)
+                || page == BenchPage::Fsr4Fg
+            {
                 let mut depth_bytes = vec![0u8; (r_pixels * 4) as usize];
                 let mut mv_bytes = vec![0u8; (r_pixels * 8) as usize];
                 {
@@ -2106,21 +3100,44 @@ pub fn run_bench_suite(
                     })
                     .collect();
                 let mut out_display = vec![0u8; (BENCH_WIDTH * BENCH_HEIGHT * 4) as usize];
-                upscaler.upscale(
-                    &TemporalInputs {
-                        color_rgba8: &color_rgba,
-                        depth_r32f: &depth_f32,
-                        motion_vectors_rg32f: &mv_f32,
-                        jitter_px: jitter,
-                        render_size: [rw, rh],
-                        display_size: [BENCH_WIDTH, BENCH_HEIGHT],
-                        delta_time_ms: 16.67,
-                        sharpness: 0.35,
-                        reset: f_idx == 0,
-                    },
-                    &mut out_display,
-                )?;
-                final_rgba = out_display;
+                let inputs = TemporalInputs {
+                    color_rgba8: &color_rgba,
+                    depth_r32f: &depth_f32,
+                    motion_vectors_rg32f: &mv_f32,
+                    jitter_px: jitter,
+                    render_size: [rw, rh],
+                    display_size: [BENCH_WIDTH, BENCH_HEIGHT],
+                    delta_time_ms: 16.67,
+                    sharpness: 0.35,
+                    reset: f_idx == 0,
+                };
+                if page == BenchPage::Fsr4Fg {
+                    fsr4_upscaler.upscale(&inputs, &mut out_display)?;
+                    let mut fg_rgba = Vec::new();
+                    if let Some(prev) = &prev_fsr4_rgba {
+                        let mv_display =
+                            scale_mv_to_display(&mv_f32, [rw, rh], [BENCH_WIDTH, BENCH_HEIGHT]);
+                        FrameGenSynthesizer::synthesize_midpoint(
+                            prev,
+                            &out_display,
+                            &mv_display,
+                            [BENCH_WIDTH, BENCH_HEIGHT],
+                            &mut fg_rgba,
+                        )?;
+                    } else {
+                        fg_rgba = out_display.clone();
+                    }
+                    prev_fsr4_rgba = Some(out_display.clone());
+                    final_rgba = composite_fsr4_fg_split_screen(
+                        &color_rgba,
+                        [rw, rh],
+                        &out_display,
+                        &fg_rgba,
+                    );
+                } else {
+                    upscaler.upscale(&inputs, &mut out_display)?;
+                    final_rgba = out_display;
+                }
             } else {
                 final_rgba = color_rgba;
             }
@@ -2407,10 +3424,14 @@ fn run_bench_session_inner(
     *input_target.lock().unwrap_or_else(|p| p.into_inner()) = Some(Arc::clone(&vinput));
 
     let cache = ShaderCache::new();
-    let mut pipelines = Vec::with_capacity(6);
+    let mut pipelines = Vec::with_capacity(BenchPage::ALL.len());
     for &p in &BenchPage::ALL {
         pipelines.push((p, create_page_pipeline(&host, &cache, &vfs, p)?));
     }
+    let fsr4_tier = {
+        let adapter = host.adapter_info();
+        Fsr4Tier::classify_with_pci(&adapter.name, adapter.vendor_id, adapter.device_id).0
+    };
 
     let max_pixels = (BENCH_WIDTH as u64) * (BENCH_HEIGHT as u64);
     let uav_usage = BufferUsage {
@@ -2464,6 +3485,7 @@ fn run_bench_session_inner(
     let clock = default_clock();
     let started = Instant::now();
     let base_audio_peak = exercise_io_diagnostics(vfs_ok);
+    let gdk_diag = exercise_xbox_gdk_diagnostics(&vfs);
     let mut audio_synth = Page5AudioSynth::new();
     let mut prev_page = settings
         .lock()
@@ -2471,6 +3493,8 @@ fn run_bench_session_inner(
         .active_page;
     let mut active_backend = settings.lock().unwrap_or_else(|p| p.into_inner()).backend;
     let mut upscaler = create_upscaler(active_backend);
+    let mut fsr4_upscaler = Fsr4TemporalUpscaler::new(fsr4_tier);
+    let mut prev_fsr4_rgba: Option<Vec<u8>> = None;
     let mut frame_idx = 0u64;
     let mut fence_val = 0u64;
     let mut initialized_res = false;
@@ -2529,26 +3553,34 @@ fn run_bench_session_inner(
             base_audio_peak
         };
         prev_page = page;
+        if page != BenchPage::Fsr4Fg {
+            prev_fsr4_rgba = None;
+        }
         let pipe = &pipelines
             .iter()
             .find(|(p, _)| *p == page)
-            .expect("all 6 pipelines initialized")
+            .expect("all 9 pipelines initialized")
             .1;
 
-        let [rw, rh] = if page == BenchPage::Temporal && cfg.backend != UpscalerBackend::Off {
+        let [rw, rh] = if (page == BenchPage::Temporal && cfg.backend != UpscalerBackend::Off)
+            || page == BenchPage::Fsr4Fg
+        {
             cfg.quality.render_size([BENCH_WIDTH, BENCH_HEIGHT])
         } else {
             [BENCH_WIDTH, BENCH_HEIGHT]
         };
-        let jitter = if page == BenchPage::Temporal && cfg.backend != UpscalerBackend::Off {
+        let jitter = if (page == BenchPage::Temporal && cfg.backend != UpscalerBackend::Off)
+            || page == BenchPage::Fsr4Fg
+        {
             Halton23::jitter_for_frame(frame_idx)
         } else {
             [0.0, 0.0]
         };
 
         if pipe.with_srv {
-            let payload =
-                fill_srv_payload_for_page(page, frame_idx, jitter, &gp, audio_peak, vfs_ok);
+            let payload = fill_srv_payload_for_page(
+                page, frame_idx, jitter, &gp, audio_peak, vfs_ok, &gdk_diag,
+            );
             let mut mapped = host.map_buffer(srv_upload, 0, payload.len() as u64)?;
             mapped.write(0, &payload)?;
             host.unmap_buffer(mapped);
@@ -2716,7 +3748,9 @@ fn run_bench_session_inner(
             host.unmap_buffer(mapped);
         }
 
-        let display_rgba = if page == BenchPage::Temporal && cfg.backend != UpscalerBackend::Off {
+        let display_rgba = if (page == BenchPage::Temporal && cfg.backend != UpscalerBackend::Off)
+            || page == BenchPage::Fsr4Fg
+        {
             let mut depth_bytes = vec![0u8; (r_pixels * 4) as usize];
             let mut mv_bytes = vec![0u8; (r_pixels * 8) as usize];
             {
@@ -2743,21 +3777,39 @@ fn run_bench_session_inner(
                 })
                 .collect();
             let mut out_display = vec![0u8; (BENCH_WIDTH * BENCH_HEIGHT * 4) as usize];
-            upscaler.upscale(
-                &TemporalInputs {
-                    color_rgba8: &color_rgba,
-                    depth_r32f: &depth_f32,
-                    motion_vectors_rg32f: &mv_f32,
-                    jitter_px: jitter,
-                    render_size: [rw, rh],
-                    display_size: [BENCH_WIDTH, BENCH_HEIGHT],
-                    delta_time_ms: 16.67,
-                    sharpness: cfg.sharpness,
-                    reset: frame_idx == 0,
-                },
-                &mut out_display,
-            )?;
-            out_display
+            let inputs = TemporalInputs {
+                color_rgba8: &color_rgba,
+                depth_r32f: &depth_f32,
+                motion_vectors_rg32f: &mv_f32,
+                jitter_px: jitter,
+                render_size: [rw, rh],
+                display_size: [BENCH_WIDTH, BENCH_HEIGHT],
+                delta_time_ms: 16.67,
+                sharpness: cfg.sharpness,
+                reset: frame_idx == 0,
+            };
+            if page == BenchPage::Fsr4Fg {
+                fsr4_upscaler.upscale(&inputs, &mut out_display)?;
+                let mut fg_rgba = Vec::new();
+                if let Some(prev) = &prev_fsr4_rgba {
+                    let mv_display =
+                        scale_mv_to_display(&mv_f32, [rw, rh], [BENCH_WIDTH, BENCH_HEIGHT]);
+                    FrameGenSynthesizer::synthesize_midpoint(
+                        prev,
+                        &out_display,
+                        &mv_display,
+                        [BENCH_WIDTH, BENCH_HEIGHT],
+                        &mut fg_rgba,
+                    )?;
+                } else {
+                    fg_rgba = out_display.clone();
+                }
+                prev_fsr4_rgba = Some(out_display.clone());
+                composite_fsr4_fg_split_screen(&color_rgba, [rw, rh], &out_display, &fg_rgba)
+            } else {
+                upscaler.upscale(&inputs, &mut out_display)?;
+                out_display
+            }
         } else {
             color_rgba
         };
@@ -2791,17 +3843,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn all_six_bench_nyxs_shaders_compile_to_spirv_cleanly() {
+    fn all_nine_bench_shaders_compile_to_spirv_cleanly() {
         let cache = ShaderCache::new();
-        let shaders = [
+        let nyxs_shaders = [
             ("compute", build_bench_compute_nyxs()),
             ("raster3d", build_bench_raster3d_nyxs()),
             ("textures", build_bench_textures_nyxs()),
             ("temporal", build_bench_temporal_nyxs()),
             ("io", build_bench_io_nyxs()),
             ("bvh-rt", build_bench_bvh_rt_nyxs()),
+            ("fsr4-fg", build_bench_fsr4_fg_nyxs()),
+            ("xbox-gdk", build_bench_xbox_gdk_nyxs()),
         ];
-        for (name, bytes) in shaders {
+        for (name, bytes) in nyxs_shaders {
             let spirv = cache
                 .get_or_compile(&bytes, ShaderStage::Compute)
                 .unwrap_or_else(|e| panic!("bench shader '{name}' failed gfx10-spv: {e}"));
@@ -2810,6 +3864,26 @@ mod tests {
                 "bench shader '{name}' produced unexpectedly tiny SPIR-V"
             );
         }
+
+        let dxil_bytes = build_bench_dxil_sm6();
+        let nyrs_root_sig = NyrsRootSignature {
+            parameters: vec![
+                RootParamMeta::Constants {
+                    shader_register: 0,
+                    register_space: 0,
+                    dword_count: 4,
+                },
+                RootParamMeta::Uav {
+                    shader_register: 0,
+                    register_space: 0,
+                },
+            ],
+            static_samplers: Vec::new(),
+        };
+        let dxil_spirv =
+            compile_dxil_to_spirv(&dxil_bytes, ShaderStage::Compute, Some(&nyrs_root_sig))
+                .expect("bench DXIL SM 6.0 shader compiles cleanly to SPIR-V 1.6");
+        assert!(dxil_spirv.len() > 16);
     }
 
     #[test]
@@ -2830,6 +3904,7 @@ mod tests {
             .expect("verify BLAKE3 Merkle tree of checked-in nyxia-bench.szvd");
         assert!(reader.stat("MicrosoftGame.config").is_ok());
         assert!(reader.stat("assets/cover.png").is_ok());
+        assert!(reader.stat("assets/gdk_stream.bin").is_ok());
         assert!(reader.stat("nyxia-bench.exe").is_ok());
         for page in BenchPage::ALL {
             assert!(
