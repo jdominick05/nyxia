@@ -647,3 +647,62 @@ fn dry_run_launch_plan_and_module_metadata_pdata_wiring() {
     );
     assert_eq!(ctx.modules().total_runtime_functions(), 3);
 }
+
+#[test]
+fn dry_run_launch_plan_audits_transitive_delay_loaded_siblings() {
+    let tmp = TempDir::new("delay-closure");
+    let src_dir = tmp.path().join("src");
+    fs::create_dir_all(&src_dir).unwrap();
+
+    // delay_b.dll: exports DelayBFn, imports missing HLE symbol MissingTransitiveFn
+    let delay_b = build_synthetic_pe(&PeSpec {
+        is_dll: true,
+        imports: &[("kernel32.dll", &[TestSym::Name("MissingTransitiveFn")])],
+        exports: &["DelayBFn"],
+        ..Default::default()
+    });
+
+    // delay_a.dll: exports DelayAFn, delay-loads delay_b!DelayBFn
+    let delay_a = build_synthetic_pe(&PeSpec {
+        is_dll: true,
+        delay_imports: &[("delay_b.dll", &[TestSym::Name("DelayBFn")])],
+        exports: &["DelayAFn"],
+        ..Default::default()
+    });
+
+    // game.exe: delay-loads delay_a!DelayAFn
+    let game_exe = build_synthetic_pe(&PeSpec {
+        is_dll: false,
+        delay_imports: &[("delay_a.dll", &[TestSym::Name("DelayAFn")])],
+        ..Default::default()
+    });
+
+    fs::write(src_dir.join("delay_b.dll"), &delay_b).unwrap();
+    fs::write(src_dir.join("delay_a.dll"), &delay_a).unwrap();
+    fs::write(src_dir.join("game.exe"), &game_exe).unwrap();
+
+    let szvd_path = tmp.path().join("delay_closure.szvd");
+    SzvdWriter::pack_dir(&src_dir, &szvd_path, SzvdOptions::default()).unwrap();
+    let vfs: Arc<dyn TitleVfs> = Arc::new(SzvdReader::open(&szvd_path).unwrap());
+
+    let mut registry = ExportRegistry::new();
+    register_kernel_exports(&mut registry);
+
+    let plan = dry_run_load_plan_from_vfs(&*vfs, "game.exe", &registry, &[]).unwrap();
+    // Delay-loaded siblings stay out of DllMain process-attach init order
+    assert!(plan.dll_main_init_order.is_empty());
+    // Both delay_a -> delay_b delay edges resolved, and delay_b's missing eager import is surfaced
+    assert_eq!(plan.delay_resolved_count, 2);
+    assert_eq!(plan.delay_missing_count, 0);
+    assert_eq!(plan.eager_missing_count, 1);
+    assert!(!plan.is_ready());
+    assert!(!plan.is_fully_resolved());
+    assert_eq!(
+        plan.missing_eager_imports,
+        vec![(
+            "delay_b".to_string(),
+            "kernel32.dll".to_string(),
+            "MissingTransitiveFn".to_string()
+        )]
+    );
+}

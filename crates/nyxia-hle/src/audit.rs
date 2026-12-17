@@ -193,6 +193,29 @@ impl VfsImportAudit {
             .sum()
     }
 
+    /// Deduplicated map of `(normalized_dll, symbol_name) -> occurrence_count` for all
+    /// missing imports across executables and bundled sibling DLLs.
+    #[must_use]
+    pub fn deduplicated_missing_symbols(&self) -> BTreeMap<(String, String), usize> {
+        let mut counts = BTreeMap::new();
+        for audit in self
+            .executables
+            .iter()
+            .chain(self.sibling_dll_audits.iter())
+        {
+            for dll in &audit.dlls {
+                for sym in &dll.symbols {
+                    if !sym.is_resolved() {
+                        *counts
+                            .entry((dll.normalized_name.clone(), sym.symbol.clone()))
+                            .or_insert(0) += 1;
+                    }
+                }
+            }
+        }
+        counts
+    }
+
     /// Format a combined human-readable report covering executables and bundled sibling DLLs.
     #[must_use]
     pub fn format_report(&self) -> String {

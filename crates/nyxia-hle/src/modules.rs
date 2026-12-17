@@ -924,7 +924,7 @@ pub struct DllInitOrder {
 /// Compute a cycle-safe topological `DllMain` initialization order (`dependencies`
 /// before `dependents`) starting from `roots`.
 ///
-/// Cycles are broken deterministically via DFS post-order: a node on the active
+/// Cycles are broken deterministically via iterative DFS post-order: a node on the active
 /// recursion stack is not re-entered, and each cycle edge encountered is recorded
 /// in [`DllInitOrder::broken_cycles`].
 #[must_use]
@@ -932,46 +932,39 @@ pub fn compute_dll_main_init_order(
     roots: &[String],
     adjacency: &HashMap<String, Vec<String>>,
 ) -> DllInitOrder {
-    fn dfs(
-        node: &str,
-        adjacency: &HashMap<String, Vec<String>>,
-        visiting: &mut HashSet<String>,
-        visited: &mut HashSet<String>,
-        order: &mut Vec<String>,
-        broken_cycles: &mut Vec<(String, String)>,
-    ) {
-        if visited.contains(node) {
-            return;
-        }
-        visiting.insert(node.to_string());
-        if let Some(deps) = adjacency.get(node) {
-            for dep in deps {
-                if visiting.contains(dep) {
-                    broken_cycles.push((node.to_string(), dep.clone()));
-                } else if !visited.contains(dep) {
-                    dfs(dep, adjacency, visiting, visited, order, broken_cycles);
-                }
-            }
-        }
-        visiting.remove(node);
-        visited.insert(node.to_string());
-        order.push(node.to_string());
-    }
-
     let mut visiting = HashSet::new();
     let mut visited = HashSet::new();
     let mut order = Vec::new();
     let mut broken_cycles = Vec::new();
+    let mut stack: Vec<(String, usize)> = Vec::new();
 
     for root in roots {
-        dfs(
-            root,
-            adjacency,
-            &mut visiting,
-            &mut visited,
-            &mut order,
-            &mut broken_cycles,
-        );
+        if visited.contains(root) {
+            continue;
+        }
+        visiting.insert(root.clone());
+        stack.push((root.clone(), 0));
+
+        while let Some((node, next_idx)) = stack.pop() {
+            let next_dep = adjacency
+                .get(&node)
+                .and_then(|deps| deps.get(next_idx))
+                .cloned();
+            if let Some(dep) = next_dep {
+                stack.push((node.clone(), next_idx + 1));
+                if visiting.contains(&dep) {
+                    broken_cycles.push((node, dep));
+                } else if !visited.contains(&dep) {
+                    visiting.insert(dep.clone());
+                    stack.push((dep, 0));
+                }
+            } else {
+                visiting.remove(&node);
+                if visited.insert(node.clone()) {
+                    order.push(node);
+                }
+            }
+        }
     }
 
     DllInitOrder {
@@ -1093,13 +1086,34 @@ pub fn dry_run_load_plan_from_vfs(
     let mut discovered: HashMap<String, DiscoveredPe> = HashMap::new();
     let mut guest_exports: HashMap<String, HashSet<ExportKey>> = HashMap::new();
     let mut adjacency: HashMap<String, Vec<String>> = HashMap::new();
-    let mut queue: VecDeque<(String, String)> = VecDeque::new();
+    let mut eager_reachable: HashSet<String> = HashSet::new();
+    let mut queue: VecDeque<(String, String, bool)> = VecDeque::new();
     let mut queued: HashSet<String> = HashSet::new();
+    let mut discovery_order: Vec<String> = Vec::new();
 
     queued.insert(entry_canon.clone());
-    queue.push_back((entry_canon.clone(), entry_vfs_path.clone()));
+    eager_reachable.insert(entry_canon.clone());
+    queue.push_back((entry_canon.clone(), entry_vfs_path.clone(), true));
 
-    while let Some((canon, vfs_path)) = queue.pop_front() {
+    while let Some((canon, vfs_path, is_eager)) = queue.pop_front() {
+        if discovered.contains_key(&canon) {
+            if is_eager && eager_reachable.insert(canon.clone()) {
+                // Newly promoted from delay-only to eager: re-propagate eager reachability
+                // to its already-discovered eager dependencies.
+                let mut promo_q = VecDeque::from([canon]);
+                while let Some(cur) = promo_q.pop_front() {
+                    if let Some(deps) = adjacency.get(&cur) {
+                        for dep in deps {
+                            if eager_reachable.insert(dep.clone()) {
+                                promo_q.push_back(dep.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+
         let bytes = read_all_vfs_bytes(vfs, &vfs_path)?;
         let pe = PeImage::parse(&bytes)?;
         let tls_callback_count = count_tls_callbacks_in_pe(&pe, &bytes)?;
@@ -1123,13 +1137,17 @@ pub fn dry_run_load_plan_from_vfs(
                 if !deps.contains(&dep_canon) {
                     deps.push(dep_canon.clone());
                 }
-                if queued.insert(dep_canon.clone()) {
-                    queue.push_back((dep_canon, dep_vfs_path));
+                if is_eager {
+                    eager_reachable.insert(dep_canon.clone());
+                }
+                if queued.insert(dep_canon.clone()) || is_eager {
+                    queue.push_back((dep_canon, dep_vfs_path, is_eager));
                 }
             }
         }
 
-        // Also index bundled VFS DLLs referenced only via delay-load imports.
+        // Recursively queue bundled VFS DLLs referenced via delay-load imports so their
+        // own eager + delay-load closures are audited, while keeping them out of `DllMain` init order.
         for dimp in &pe.delay_imports {
             let needs_guest = dimp
                 .entries
@@ -1142,16 +1160,14 @@ pub fn dry_run_load_plan_from_vfs(
                 resolve_vfs_module_path(vfs, &dimp.name, this_dir, &norm_search_dirs)
             {
                 let dep_canon = normalize_module_name(file_name_part(&dep_vfs_path));
-                if !guest_exports.contains_key(&dep_canon)
-                    && let Ok(dep_bytes) = read_all_vfs_bytes(vfs, &dep_vfs_path)
-                    && let Ok(dep_pe) = PeImage::parse(&dep_bytes)
-                {
-                    record_pe_exports(&dep_canon, &dep_pe, &mut guest_exports);
+                if queued.insert(dep_canon.clone()) {
+                    queue.push_back((dep_canon, dep_vfs_path, false));
                 }
             }
         }
 
         adjacency.insert(canon.clone(), deps.clone());
+        discovery_order.push(canon.clone());
         discovered.insert(
             canon.clone(),
             DiscoveredPe {
@@ -1168,11 +1184,13 @@ pub fn dry_run_load_plan_from_vfs(
     let module_load_order = init_order.order;
     let dll_main_init_order: Vec<String> = module_load_order
         .iter()
-        .filter(|name| discovered.get(*name).is_some_and(|d| d.pe.is_dll()))
+        .filter(|name| {
+            eager_reachable.contains(*name) && discovered.get(*name).is_some_and(|d| d.pe.is_dll())
+        })
         .cloned()
         .collect();
 
-    let mut modules = Vec::with_capacity(module_load_order.len());
+    let mut modules = Vec::with_capacity(discovered.len());
     let mut total_image_footprint = 0usize;
     let mut total_relocation_count = 0usize;
     let mut total_tls_callback_count = 0usize;
@@ -1184,7 +1202,15 @@ pub fn dry_run_load_plan_from_vfs(
     let mut missing_eager_imports = Vec::new();
     let mut missing_delay_imports = Vec::new();
 
-    for mod_name in &module_load_order {
+    // Emit eager modules in topological order first, then any delay-only siblings in discovery order.
+    let mut all_ordered: Vec<String> = module_load_order.clone();
+    for name in discovery_order {
+        if !all_ordered.contains(&name) {
+            all_ordered.push(name);
+        }
+    }
+
+    for mod_name in &all_ordered {
         let Some(rec) = discovered.get(mod_name) else {
             continue;
         };
@@ -1208,11 +1234,14 @@ pub fn dry_run_load_plan_from_vfs(
             &mut missing_delay_imports,
         );
 
-        total_image_footprint = total_image_footprint.saturating_add(image_size);
-        total_relocation_count = total_relocation_count.saturating_add(relocation_count);
-        total_tls_callback_count = total_tls_callback_count.saturating_add(rec.tls_callback_count);
-        total_runtime_function_count =
-            total_runtime_function_count.saturating_add(runtime_function_count);
+        if eager_reachable.contains(mod_name) {
+            total_image_footprint = total_image_footprint.saturating_add(image_size);
+            total_relocation_count = total_relocation_count.saturating_add(relocation_count);
+            total_tls_callback_count =
+                total_tls_callback_count.saturating_add(rec.tls_callback_count);
+            total_runtime_function_count =
+                total_runtime_function_count.saturating_add(runtime_function_count);
+        }
         eager_resolved_count += eager_resolved;
         eager_missing_count += eager_missing;
         delay_resolved_count += delay_resolved;
