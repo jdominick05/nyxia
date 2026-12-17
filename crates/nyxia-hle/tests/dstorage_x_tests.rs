@@ -8,10 +8,11 @@ use nyxia_hle::dstorage::{
     ByHandleFileInformation, DSTORAGE_REQUEST_DESTINATION_MEMORY, DSTORAGE_REQUEST_SOURCE_MEMORY,
     DStorageDestination, DStorageDestinationMemory, DStorageErrorRecord, DStoragePriorityStats,
     DStorageQueueDesc, DStorageQueueDesc1, DStorageQueueDescXbox, DStorageQueueInfo,
-    DStorageRequest, DStorageRequestOptions, DStorageSource, DStorageSourceMemory, DStorageStats,
-    IDStorageFactoryVtbl, IDStorageFactoryX2Vtbl, IDStorageFileVtbl, IDStorageQueueVtbl,
-    IDStorageStatusArrayVtbl, IID_IDSTORAGE_FACTORY, IID_IDSTORAGE_FACTORY_X,
-    IID_IDSTORAGE_FACTORY_X1, IID_IDSTORAGE_FACTORY_X2, IID_IUNKNOWN, win64_dstorage_get_factory,
+    DStorageQueueInfo1, DStorageQueueInfoXbox, DStorageRequest, DStorageRequestOptions,
+    DStorageSource, DStorageSourceMemory, DStorageStats, IDStorageFactoryVtbl,
+    IDStorageFactoryX2Vtbl, IDStorageFileVtbl, IDStorageQueueVtbl, IDStorageStatusArrayVtbl,
+    IID_IDSTORAGE_FACTORY, IID_IDSTORAGE_FACTORY_X, IID_IDSTORAGE_FACTORY_X1,
+    IID_IDSTORAGE_FACTORY_X2, IID_IUNKNOWN, win64_dstorage_get_factory,
     win64_xcrdapi_dstorage_get_factory,
 };
 use nyxia_hle::gamecore::win64_game_input_create;
@@ -163,6 +164,28 @@ fn dstorage_x_struct_layouts_and_vtbl_slots_match_headers() {
     assert_eq!(std::mem::offset_of!(DStorageQueueDesc1, priority), 10);
     assert_eq!(std::mem::offset_of!(DStorageQueueDesc1, name), 16);
     assert_eq!(std::mem::offset_of!(DStorageQueueDesc1, options), 24);
+
+    // DStorageQueueInfoXbox (dstorage_xs.h, 32 bytes) & DStorageQueueInfo1 (40 bytes)
+    assert_eq!(std::mem::size_of::<DStorageQueueInfoXbox>(), 32);
+    assert_eq!(std::mem::offset_of!(DStorageQueueInfoXbox, desc), 0);
+    assert_eq!(
+        std::mem::offset_of!(DStorageQueueInfoXbox, empty_slot_count),
+        24
+    );
+    assert_eq!(
+        std::mem::offset_of!(DStorageQueueInfoXbox, request_count_until_auto_submit),
+        26
+    );
+    assert_eq!(std::mem::size_of::<DStorageQueueInfo1>(), 40);
+    assert_eq!(std::mem::offset_of!(DStorageQueueInfo1, desc), 0);
+    assert_eq!(
+        std::mem::offset_of!(DStorageQueueInfo1, empty_slot_count),
+        32
+    );
+    assert_eq!(
+        std::mem::offset_of!(DStorageQueueInfo1, request_count_until_auto_submit),
+        34
+    );
 
     // DStoragePriorityStats (48 bytes)
     assert_eq!(std::mem::size_of::<DStoragePriorityStats>(), 48);
@@ -356,12 +379,51 @@ fn dstorage_factory_windows_vs_xbox_dispatch_and_methods() {
         }
         assert_eq!(stats, DStorageStats::default());
 
-        // CreateQueue1 creates a working queue.
+        // CreateQueue (Xbox) writes 32-byte DStorageQueueInfoXbox without touching guard bytes.
+        let desc_x = DStorageQueueDescXbox {
+            source_type: DSTORAGE_REQUEST_SOURCE_MEMORY,
+            capacity: 48,
+            priority: 0,
+            name: std::ptr::null(),
+        };
+        let mut queue_x_ptr: *mut c_void = std::ptr::null_mut();
+        unsafe {
+            assert_eq!(
+                (vtbl.create_queue)(factory_ptr, &desc_x, std::ptr::null(), &mut queue_x_ptr),
+                S_OK
+            );
+        }
+        assert!(!queue_x_ptr.is_null());
+        let queue_x = unsafe { &*(queue_x_ptr as *const ComObject<IDStorageQueueVtbl>) };
+        let qx_vtbl = unsafe { &*queue_x.lp_vtbl };
+        let mut info_buf = [0xAAu8; 40];
+        unsafe {
+            (qx_vtbl.query)(queue_x_ptr, info_buf.as_mut_ptr() as *mut DStorageQueueInfo);
+            (qx_vtbl.close)(queue_x_ptr);
+            (qx_vtbl.release)(queue_x_ptr);
+        }
+        assert_eq!(
+            u16::from_le_bytes([info_buf[24], info_buf[25]]),
+            48,
+            "Xbox Query empty_slot_count at +24"
+        );
+        assert_eq!(
+            u16::from_le_bytes([info_buf[26], info_buf[27]]),
+            48,
+            "Xbox Query request_count_until_auto_submit at +26"
+        );
+        assert_eq!(
+            &info_buf[32..40],
+            &[0xAAu8; 8],
+            "Xbox Query must not write past byte 32"
+        );
+
+        // CreateQueue1 creates a working queue and echoes options at +24 and counts at +32/+34.
         let desc1 = DStorageQueueDesc1 {
             source_type: DSTORAGE_REQUEST_SOURCE_MEMORY,
             capacity: 64,
             priority: 1,
-            options: 0x1,
+            options: 0x1234_5678_9ABC_DEF0,
             ..Default::default()
         };
         let mut queue_ptr: *mut c_void = std::ptr::null_mut();
@@ -375,6 +437,26 @@ fn dstorage_factory_windows_vs_xbox_dispatch_and_methods() {
 
         let queue = unsafe { &*(queue_ptr as *const ComObject<IDStorageQueueVtbl>) };
         let q_vtbl = unsafe { &*queue.lp_vtbl };
+
+        let mut info1_buf = [0u8; 40];
+        unsafe {
+            (q_vtbl.query)(queue_ptr, info1_buf.as_mut_ptr() as *mut DStorageQueueInfo);
+        }
+        assert_eq!(
+            u64::from_le_bytes(info1_buf[24..32].try_into().unwrap()),
+            0x1234_5678_9ABC_DEF0,
+            "Xbox1 Query must echo desc.options at +24"
+        );
+        assert_eq!(
+            u16::from_le_bytes([info1_buf[32], info1_buf[33]]),
+            64,
+            "Xbox1 Query empty_slot_count at +32"
+        );
+        assert_eq!(
+            u16::from_le_bytes([info1_buf[34], info1_buf[35]]),
+            64,
+            "Xbox1 Query request_count_until_auto_submit at +34"
+        );
 
         let src_buf = [0x5Au8; 16];
         let mut dst_buf = [0u8; 16];

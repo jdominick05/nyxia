@@ -378,12 +378,36 @@ pub struct ByHandleFileInformation {
     pub n_file_index_low: u32,
 }
 
-/// Public `DSTORAGE_QUEUE_INFO` (`#[repr(C)]`).
+/// Public `DSTORAGE_QUEUE_INFO` (`#[repr(C)]`, 40 bytes).
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct DStorageQueueInfo {
     /// Queue creation descriptor.
     pub desc: DStorageQueueDesc,
+    /// Number of empty slots available in the queue.
+    pub empty_slot_count: u16,
+    /// Number of requests until auto-submit triggers.
+    pub request_count_until_auto_submit: u16,
+}
+
+/// Public GDK `DSTORAGE_QUEUE_INFO` (Xbox `dstorage_xs.h`, `#[repr(C)]`, 32 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct DStorageQueueInfoXbox {
+    /// Xbox queue creation descriptor.
+    pub desc: DStorageQueueDescXbox,
+    /// Number of empty slots available in the queue.
+    pub empty_slot_count: u16,
+    /// Number of requests until auto-submit triggers.
+    pub request_count_until_auto_submit: u16,
+}
+
+/// Public GDK `DSTORAGE_QUEUE_INFO1` (Xbox `dstorage_xs.h`, `#[repr(C)]`, 40 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct DStorageQueueInfo1 {
+    /// Xbox queue1 creation descriptor (includes `options` at +24).
+    pub desc: DStorageQueueDesc1,
     /// Number of empty slots available in the queue.
     pub empty_slot_count: u16,
     /// Number of requests until auto-submit triggers.
@@ -602,10 +626,18 @@ enum QueuedOp {
     SetEvent(usize),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum QueueFlavor {
+    Windows,
+    Xbox,
+    Xbox1,
+}
+
 #[repr(C)]
 struct DStorageQueueObject {
     lp_vtbl: *const IDStorageQueueVtbl,
     refcount: AtomicU32,
+    flavor: QueueFlavor,
     desc: DStorageQueueDesc,
     options: u64,
     closed: AtomicBool,
@@ -730,6 +762,7 @@ unsafe extern "win64" fn factory_release(this: *mut c_void) -> u32 {
 }
 
 unsafe fn create_queue_impl(
+    flavor: QueueFlavor,
     q_desc: DStorageQueueDesc,
     options: u64,
     ppv: *mut *mut c_void,
@@ -737,6 +770,7 @@ unsafe fn create_queue_impl(
     let queue = Box::new(DStorageQueueObject {
         lp_vtbl: dstorage_queue_vtbl(),
         refcount: AtomicU32::new(1),
+        flavor,
         desc: q_desc,
         options,
         closed: AtomicBool::new(false),
@@ -767,7 +801,7 @@ unsafe extern "win64" fn factory_create_queue(
     }
     // SAFETY: `desc` is non-null and readable.
     let q_desc = unsafe { *desc };
-    let ptr = unsafe { create_queue_impl(q_desc, 0, ppv) };
+    let ptr = unsafe { create_queue_impl(QueueFlavor::Windows, q_desc, 0, ppv) };
     if crate::trace::hle_trace_stderr_enabled() {
         let riid_str = unsafe { format_riid(riid) };
         crate::trace::record_hle_call(format!(
@@ -801,7 +835,7 @@ unsafe extern "win64" fn factory_create_queue_xbox(
         name: dx.name,
         device: std::ptr::null_mut(),
     };
-    let ptr = unsafe { create_queue_impl(q_desc, 0, ppv) };
+    let ptr = unsafe { create_queue_impl(QueueFlavor::Xbox, q_desc, 0, ppv) };
     if crate::trace::hle_trace_stderr_enabled() {
         let riid_str = unsafe { format_riid(riid) };
         crate::trace::record_hle_call(format!(
@@ -998,7 +1032,7 @@ unsafe extern "win64" fn factory_create_queue1(
         name: d1.name,
         device: std::ptr::null_mut(),
     };
-    let ptr = unsafe { create_queue_impl(q_desc, d1.options, ppv) };
+    let ptr = unsafe { create_queue_impl(QueueFlavor::Xbox1, q_desc, d1.options, ppv) };
     if crate::trace::hle_trace_stderr_enabled() {
         let riid_str = unsafe { format_riid(riid) };
         crate::trace::record_hle_call(format!(
@@ -1561,14 +1595,51 @@ unsafe extern "win64" fn queue_query(this: *mut c_void, info: *mut DStorageQueue
             this as usize
         ));
     }
-    let out = DStorageQueueInfo {
-        desc: obj.desc,
-        empty_slot_count: empty,
-        request_count_until_auto_submit: obj.desc.capacity,
-    };
-    // SAFETY: `info` is non-null and writable.
-    unsafe {
-        *info = out;
+    match obj.flavor {
+        QueueFlavor::Windows => {
+            let out = DStorageQueueInfo {
+                desc: obj.desc,
+                empty_slot_count: empty,
+                request_count_until_auto_submit: obj.desc.capacity,
+            };
+            // SAFETY: `info` is non-null and writable for `DStorageQueueInfo` (40 bytes).
+            unsafe {
+                *info = out;
+            }
+        }
+        QueueFlavor::Xbox => {
+            let out = DStorageQueueInfoXbox {
+                desc: DStorageQueueDescXbox {
+                    source_type: obj.desc.source_type,
+                    capacity: obj.desc.capacity,
+                    priority: obj.desc.priority,
+                    name: obj.desc.name,
+                },
+                empty_slot_count: empty,
+                request_count_until_auto_submit: obj.desc.capacity,
+            };
+            // SAFETY: `info` is non-null and writable for `DStorageQueueInfoXbox` (32 bytes).
+            unsafe {
+                *(info as *mut DStorageQueueInfoXbox) = out;
+            }
+        }
+        QueueFlavor::Xbox1 => {
+            let out = DStorageQueueInfo1 {
+                desc: DStorageQueueDesc1 {
+                    source_type: obj.desc.source_type,
+                    capacity: obj.desc.capacity,
+                    priority: obj.desc.priority,
+                    name: obj.desc.name,
+                    options: obj.options,
+                },
+                empty_slot_count: empty,
+                request_count_until_auto_submit: obj.desc.capacity,
+            };
+            // SAFETY: `info` is non-null and writable for `DStorageQueueInfo1` (40 bytes).
+            unsafe {
+                *(info as *mut DStorageQueueInfo1) = out;
+            }
+        }
     }
 }
 
