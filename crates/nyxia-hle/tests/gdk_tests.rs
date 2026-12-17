@@ -13,15 +13,18 @@ use nyxia_hle::dstorage::{
     IDStorageQueueVtbl, IDStorageStatusArrayVtbl,
 };
 use nyxia_hle::gdk::{
-    E_ABORT, E_INSUFFICIENT_BUFFER, E_PENDING, GdkGuid, S_OK, SYNTHETIC_XBOX_TITLE_ID,
-    SYNTHETIC_XUID, XAsyncBlock, XGameRuntimeOptions, XSYSTEM_DEVICE_TYPE_XBOX_SERIES_X,
-    XTaskQueueDispatchMode, XTaskQueueHandle, XTaskQueuePort, XUSER_STATE_SIGNED_IN, XUserHandle,
+    E_ABORT, E_INSUFFICIENT_BUFFER, E_INVALIDARG, E_NOINTERFACE, E_PENDING, E_POINTER, GdkGuid,
+    S_OK, SYNTHETIC_XBOX_TITLE_ID, SYNTHETIC_XUID, XAsyncBlock, XGameRuntimeOptions,
+    XSYSTEM_DEVICE_TYPE_XBOX_SERIES_X, XTaskQueueDispatchMode, XTaskQueueHandle, XTaskQueuePort,
+    XUSER_STATE_SIGNED_IN, XUserHandle, win64_initialize_api_impl, win64_initialize_api_impl_ex,
+    win64_initialize_api_impl_ex2, win64_query_api_impl, win64_uninitialize_api_impl,
     win64_xasync_cancel, win64_xasync_get_result_size, win64_xasync_get_status, win64_xasync_wait,
-    win64_xerror_set_callback, win64_xerror_set_options, win64_xgame_get_xbox_title_id,
-    win64_xgame_runtime_initialize, win64_xgame_runtime_initialize_internal,
-    win64_xgame_runtime_initialize_with_options, win64_xgame_runtime_uninitialize,
-    win64_xsystem_get_analytics_info, win64_xsystem_get_app_specific_device_id,
-    win64_xsystem_get_console_id, win64_xsystem_get_device_type, win64_xsystem_get_installation_id,
+    win64_xerror_report, win64_xerror_set_callback, win64_xerror_set_options,
+    win64_xgame_get_xbox_title_id, win64_xgame_runtime_initialize,
+    win64_xgame_runtime_initialize_internal, win64_xgame_runtime_initialize_with_options,
+    win64_xgame_runtime_uninitialize, win64_xsystem_get_analytics_info,
+    win64_xsystem_get_app_specific_device_id, win64_xsystem_get_console_id,
+    win64_xsystem_get_device_type, win64_xsystem_get_installation_id,
     win64_xsystem_get_xbox_live_sandbox_id, win64_xtask_queue_close_handle,
     win64_xtask_queue_create, win64_xtask_queue_dispatch, win64_xtask_queue_duplicate_handle,
     win64_xtask_queue_get_current_process_task_queue,
@@ -861,4 +864,101 @@ fn gdk_xgameruntime_expansion_system_process_queue_thread_and_error() {
 
     win64_xgame_runtime_uninitialize();
     win64_xgame_runtime_uninitialize();
+}
+
+#[test]
+fn gdk_api_impl_and_xerror_report() {
+    // 1. Export registry includes all 6 new xgameruntime exports.
+    let mut reg = nyxia_hle::ExportRegistry::new();
+    register_gdk_exports(&mut reg);
+    for name in [
+        "InitializeApiImpl",
+        "InitializeApiImplEx",
+        "InitializeApiImplEx2",
+        "UninitializeApiImpl",
+        "QueryApiImpl",
+        "XErrorReport",
+    ] {
+        assert!(
+            reg.resolve(
+                "xgameruntime.dll",
+                &ImportSymbol::Name {
+                    name: name.into(),
+                    hint: 0,
+                }
+            )
+            .is_some(),
+            "missing export {name} in xgameruntime.dll"
+        );
+    }
+
+    // 2. InitializeApiImpl / Ex / Ex2 + balanced UninitializeApiImpl.
+    unsafe {
+        assert_eq!(win64_initialize_api_impl(0x0001_0000, 0x1234), S_OK);
+        assert_eq!(win64_initialize_api_impl_ex(0x0001_0000, 0x1234, 0x3), S_OK);
+        assert_eq!(
+            win64_initialize_api_impl_ex2(0x0001_0000, 0x1234, 0xDEAD_BEEFusize as *const c_void),
+            S_OK
+        );
+        win64_uninitialize_api_impl();
+        win64_uninitialize_api_impl();
+        win64_uninitialize_api_impl();
+    }
+
+    // 3. QueryApiImpl pointer validation & mixed-endian GUID formatting.
+    let provider: [u8; 16] = [
+        0x78, 0x56, 0x34, 0x12, // Data1 LE -> 12345678
+        0xBC, 0x9A, // Data2 LE -> 9ABC
+        0xF0, 0xDE, // Data3 LE -> DEF0
+        0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, // Data4 BE
+    ];
+    let iid: [u8; 16] = [
+        0x04, 0x03, 0x02, 0x01, // Data1 LE -> 01020304
+        0x06, 0x05, // Data2 LE -> 0506
+        0x08, 0x07, // Data3 LE -> 0708
+        0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x00, // Data4 BE
+    ];
+    let mut out_ptr: *mut c_void = 0x1234usize as *mut c_void;
+    unsafe {
+        assert_eq!(
+            win64_query_api_impl(&provider, &iid, std::ptr::null_mut()),
+            E_POINTER
+        );
+
+        assert_eq!(
+            win64_query_api_impl(std::ptr::null(), &iid, &mut out_ptr),
+            E_INVALIDARG
+        );
+        assert!(out_ptr.is_null());
+
+        out_ptr = 0x1234usize as *mut c_void;
+        assert_eq!(
+            win64_query_api_impl(&provider, std::ptr::null(), &mut out_ptr),
+            E_INVALIDARG
+        );
+        assert!(out_ptr.is_null());
+
+        nyxia_hle::clear_hle_trace();
+        out_ptr = 0x1234usize as *mut c_void;
+        assert_eq!(
+            win64_query_api_impl(&provider, &iid, &mut out_ptr),
+            E_NOINTERFACE
+        );
+        assert!(out_ptr.is_null());
+    }
+    let trace = nyxia_hle::recent_hle_calls(16);
+    assert!(trace.iter().any(|line| line.contains(
+        "QueryApiImpl(provider={12345678-9ABC-DEF0-1122-334455667788}, iid={01020304-0506-0708-99AA-BBCCDDEEFF00}) -> E_NOINTERFACE"
+    )));
+
+    // 4. XErrorReport returns 0 (false) for null, normal C-string, and >512-byte buffer.
+    let long_msg = [b'A'; 600];
+    unsafe {
+        assert_eq!(win64_xerror_report(-2147467259, std::ptr::null()), 0);
+        assert_eq!(
+            win64_xerror_report(-2147467259, b"test error\0".as_ptr()),
+            0
+        );
+        assert_eq!(win64_xerror_report(-2147467259, long_msg.as_ptr()), 0);
+    }
 }
