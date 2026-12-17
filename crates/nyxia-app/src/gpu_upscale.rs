@@ -1389,11 +1389,16 @@ pub fn build_fsr4_fg_split_spirv() -> Vec<u32> {
     let row_r = b.binop(OP_I_MUL, b.ty_u32, sy, rw);
     let idx_r = b.binop(OP_I_ADD, b.ty_u32, row_r, sx);
 
-    // Band boundaries: divider at [84, 86) and [170, 172)
-    let c_84 = b.const_u32(84);
-    let c_86 = b.const_u32(86);
-    let c_170 = b.const_u32(170);
-    let c_172 = b.const_u32(172);
+    // Band boundaries: 2px dividers at ~1/3 and ~2/3 of display width
+    // (for dw=256: [84, 86) and [170, 172)).
+    let c_u2 = b.const_u32(2);
+    let c_u3 = b.const_u32(3);
+    let dw_div3 = b.binop(OP_U_DIV, b.ty_u32, dw, c_u3);
+    let c_84 = b.binop(OP_I_SUB, b.ty_u32, dw_div3, b.c_u1);
+    let c_86 = b.binop(OP_I_ADD, b.ty_u32, c_84, c_u2);
+    let dw_mul2 = b.binop(OP_I_MUL, b.ty_u32, dw, c_u2);
+    let c_170 = b.binop(OP_U_DIV, b.ty_u32, dw_mul2, c_u3);
+    let c_172 = b.binop(OP_I_ADD, b.ty_u32, c_170, c_u2);
     let c_div_rgba = b.const_u32(0xFFFF_F2DC); // (220, 242, 255, 255)
 
     let lt_84 = b.binop(OP_U_LESS_THAN, b.ty_bool, x, c_84);
@@ -2092,9 +2097,17 @@ mod tests {
                 }
             }
         }
-        let sdk_candidate = std::path::Path::new(r"C:\VulkanSDK\1.4.363.0\Bin\spirv-val.exe");
-        if sdk_candidate.is_file() {
-            return Some(sdk_candidate.to_path_buf());
+        if let Ok(sdk_dir) = std::env::var("VULKAN_SDK") {
+            let sdk_candidate = std::path::Path::new(&sdk_dir)
+                .join(if cfg!(windows) { "Bin" } else { "bin" })
+                .join(if cfg!(windows) {
+                    "spirv-val.exe"
+                } else {
+                    "spirv-val"
+                });
+            if sdk_candidate.is_file() {
+                return Some(sdk_candidate);
+            }
         }
         None
     }
