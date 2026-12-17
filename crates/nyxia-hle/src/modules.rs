@@ -246,24 +246,26 @@ impl ModuleManager {
     /// Install per-thread guest static TLS blocks into `gs:[0x58]` for all currently
     /// loaded guest modules that declare an `IMAGE_TLS_DIRECTORY64` template.
     ///
-    /// Snapshots the currently loaded modules at entry; modules loaded later via
-    /// `LoadLibrary` are visible to subsequent or nested `enter_guest_static_tls` guards
-    /// (which preserve already-populated outer guest TLS blocks). Preserves all host TLS
-    /// slots and restores the previous `gs:[0x58]` pointer on [`Drop`].
+    /// Preserves all host TLS slots and restores the previous `gs:[0x58]` pointer on [`Drop`].
+    /// Runtime `LoadLibrary` calls on a thread with an active guard refresh the active
+    /// table in place via [`GuestStaticTlsGuard::refresh_active`] while preserving existing
+    /// guest TLS blocks.
     pub fn enter_guest_static_tls(&self) -> HleResult<GuestStaticTlsGuard> {
-        let templates: Vec<(u32, StaticTlsTemplate)> = {
-            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            guard
-                .modules
-                .values()
-                .filter_map(|rec| {
-                    let idx = rec.static_tls_index?;
-                    let tpl = rec.image.static_tls_template()?.clone();
-                    Some((idx, tpl))
-                })
-                .collect()
-        };
+        let templates = self.collect_static_tls_templates();
         GuestStaticTlsGuard::enter(&templates)
+    }
+
+    fn collect_static_tls_templates(&self) -> Vec<(u32, StaticTlsTemplate)> {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .modules
+            .values()
+            .filter_map(|rec| {
+                let idx = rec.static_tls_index?;
+                let tpl = rec.image.static_tls_template()?.clone();
+                Some((idx, tpl))
+            })
+            .collect()
     }
 
     /// Resolve an exported symbol from the loaded guest or host HLE module at `hmodule`.
@@ -625,7 +627,14 @@ impl ModuleManager {
 
         // Run static TLS callbacks and DllMain(DLL_PROCESS_ATTACH) in topological order
         // outside the module locks so callbacks may call LoadLibrary/GetModuleHandle/TlsAlloc.
-        let _tls_guard = self.enter_guest_static_tls()?;
+        // If an outer guard is already active on this thread (e.g. `call_entry_u64`), refresh
+        // its table in place so attach-time writes persist after `LoadLibrary` returns.
+        let templates = self.collect_static_tls_templates();
+        let _tls_guard = if GuestStaticTlsGuard::refresh_active(&templates)? {
+            GuestStaticTlsGuard::inert()
+        } else {
+            GuestStaticTlsGuard::enter(&templates)?
+        };
         for idx in batch_start..newly_loaded.len() {
             let (ref canonical, ref image, is_dll) = newly_loaded[idx];
             {

@@ -1228,3 +1228,95 @@ fn call_entry_without_kernel_context_rejects_unpatched_and_oversized_tls_index()
     let err_oversized = unsafe { img.call_entry_u64(0) }.unwrap_err();
     assert!(matches!(err_oversized, HleError::BoundsViolation(_)));
 }
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[test]
+fn windows_x64_runtime_load_library_refreshes_active_static_tls_table() {
+    use nyxia_hle::KernelContext;
+    use nyxia_hle::kernel::abi;
+
+    let mut dll = PeBuilder::new(0x1_8000_0000, true);
+    let mut dll_tls_raw = [0u8; 4];
+    dll_tls_raw.copy_from_slice(&0xCAFE_BABEu32.to_le_bytes());
+    let (dll_tls_idx_rva, _) = dll.add_static_tls(&dll_tls_raw, 16, 0x0050_0000);
+    // Export `read_dll_tls() -> u32`: reads `gs:[0x58][dll_tls_idx][0]`.
+    let dll_fn_rva = 0x1000u32;
+    let mut dll_code = Vec::new();
+    let idx_disp_ip = dll_fn_rva + 6;
+    let idx_disp = (dll_tls_idx_rva as i32) - (idx_disp_ip as i32);
+    dll_code.extend_from_slice(&[0x8B, 0x05]);
+    dll_code.extend_from_slice(&idx_disp.to_le_bytes());
+    dll_code.extend_from_slice(&[0x65, 0x48, 0x8B, 0x0C, 0x25, 0x58, 0x00, 0x00, 0x00]); // mov rcx, gs:[0x58]
+    dll_code.extend_from_slice(&[0x48, 0x8B, 0x14, 0xC1]); // mov rdx, [rcx + rax*8]
+    dll_code.extend_from_slice(&[0x8B, 0x02]); // mov eax, [rdx]
+    dll_code.push(0xC3); // ret
+    dll.write_text_at(0, &dll_code);
+    dll.add_exports("runtime_dep.dll", &[("read_dll_tls", dll_fn_rva)]);
+    let dll_bytes = dll.finish();
+
+    let mut exe = PeBuilder::new(0x1_4000_0000, false);
+    exe.add_static_tls(&0x1111_2222u32.to_le_bytes(), 16, 0x0050_0000);
+    let iat = exe.add_imports(&[("kernel32.dll", &["LoadLibraryA", "GetProcAddress"])]);
+    let load_lib_iat_rva = iat[0][0];
+    let get_proc_iat_rva = iat[0][1];
+    let dll_name_rva = exe.write_cstr_rdata("runtime_dep.dll");
+    let proc_name_rva = exe.write_cstr_rdata("read_dll_tls");
+
+    // Entry:
+    //   sub rsp, 0x28
+    //   lea rcx, [rip + dll_name_rva]
+    //   call [rip + load_lib_iat_rva]
+    //   mov rcx, rax
+    //   lea rdx, [rip + proc_name_rva]
+    //   call [rip + get_proc_iat_rva]
+    //   call rax
+    //   add rsp, 0x28
+    //   ret
+    let entry_rva = 0x1000u32;
+    let mut code = Vec::new();
+    code.extend_from_slice(&[0x48, 0x83, 0xEC, 0x28]); // sub rsp, 0x28
+    let lea1_ip = entry_rva + code.len() as u32 + 7;
+    code.extend_from_slice(&[0x48, 0x8D, 0x0D]);
+    code.extend_from_slice(&((dll_name_rva as i32) - (lea1_ip as i32)).to_le_bytes());
+    let call1_ip = entry_rva + code.len() as u32 + 6;
+    code.extend_from_slice(&[0xFF, 0x15]);
+    code.extend_from_slice(&((load_lib_iat_rva as i32) - (call1_ip as i32)).to_le_bytes());
+    code.extend_from_slice(&[0x48, 0x89, 0xC1]); // mov rcx, rax
+    let lea2_ip = entry_rva + code.len() as u32 + 7;
+    code.extend_from_slice(&[0x48, 0x8D, 0x15]);
+    code.extend_from_slice(&((proc_name_rva as i32) - (lea2_ip as i32)).to_le_bytes());
+    let call2_ip = entry_rva + code.len() as u32 + 6;
+    code.extend_from_slice(&[0xFF, 0x15]);
+    code.extend_from_slice(&((get_proc_iat_rva as i32) - (call2_ip as i32)).to_le_bytes());
+    code.extend_from_slice(&[0xFF, 0xD0]); // call rax
+    code.extend_from_slice(&[0x48, 0x83, 0xC4, 0x28]); // add rsp, 0x28
+    code.push(0xC3); // ret
+    exe.write_text_at(0, &code);
+    exe.set_entry_point(entry_rva);
+    let exe_bytes = exe.finish();
+
+    let dir = TempDir::new("runtime_load_tls");
+    let src = dir.path().join("src");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(src.join("app.exe"), &exe_bytes).unwrap();
+    fs::write(src.join("runtime_dep.dll"), &dll_bytes).unwrap();
+    let vfs: Arc<dyn nyxia_vfs::TitleVfs> = Arc::new(LooseDirVfs::open(&src).unwrap());
+    let mem: Arc<dyn HostMemory> = Arc::from(default_memory());
+    let clock: Arc<dyn nyxia_os::HostClock> = Arc::from(nyxia_os::default_clock());
+    let ctx = KernelContext::new(vfs, mem, clock);
+    ctx.modules().register_export(
+        "kernel32",
+        "LoadLibraryA",
+        abi::win64_load_library_a as *const () as usize,
+    );
+    ctx.modules().register_export(
+        "kernel32",
+        "GetProcAddress",
+        abi::win64_get_proc_address as *const () as usize,
+    );
+
+    let _kernel_guard = KernelContext::enter(&ctx);
+    let entry_img = unsafe { ctx.load_module("app.exe", None).unwrap() };
+    let val = unsafe { entry_img.call_entry_u64(0).unwrap() };
+    assert_eq!(val, 0xCAFE_BABE);
+}
