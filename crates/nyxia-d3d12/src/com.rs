@@ -110,6 +110,94 @@ pub const IID_ID3D12DEVICE: GUID = GUID::new(
     [0xbe, 0x54, 0x18, 0x21, 0x33, 0x9b, 0x85, 0xf7],
 );
 
+/// `IID_ID3D12Device1` (`{77acce80-638e-4e65-8895-c1f23386863e}`).
+pub const IID_ID3D12DEVICE1: GUID = GUID::new(
+    0x77ac_ce80,
+    0x638e,
+    0x4e65,
+    [0x88, 0x95, 0xc1, 0xf2, 0x33, 0x86, 0x86, 0x3e],
+);
+
+/// `IID_ID3D12Device2` (`{30baa41e-b15b-475c-a0bb-1af5c5b64328}`).
+pub const IID_ID3D12DEVICE2: GUID = GUID::new(
+    0x30ba_a41e,
+    0xb15b,
+    0x475c,
+    [0xa0, 0xbb, 0x1a, 0xf5, 0xc5, 0xb6, 0x43, 0x28],
+);
+
+/// `IID_ID3D12Device3` (`{81dadc15-2bad-4392-93c5-101345c4aa98}`).
+pub const IID_ID3D12DEVICE3: GUID = GUID::new(
+    0x81da_dc15,
+    0x2bad,
+    0x4392,
+    [0x93, 0xc5, 0x10, 0x13, 0x45, 0xc4, 0xaa, 0x98],
+);
+
+/// `IID_ID3D12Device4` (`{e865df17-a9ee-46f9-a463-3098315aa2e5}`).
+pub const IID_ID3D12DEVICE4: GUID = GUID::new(
+    0xe865_df17,
+    0xa9ee,
+    0x46f9,
+    [0xa4, 0x63, 0x30, 0x98, 0x31, 0x5a, 0xa2, 0xe5],
+);
+
+/// `IID_ID3D12Device5` (`{8b4f173b-2fea-4b80-8f58-4307191ab95d}`).
+pub const IID_ID3D12DEVICE5: GUID = GUID::new(
+    0x8b4f_173b,
+    0x2fea,
+    0x4b80,
+    [0x8f, 0x58, 0x43, 0x07, 0x19, 0x1a, 0xb9, 0x5d],
+);
+
+/// `IID_ID3D12Device6` (`{c70b221b-40e4-4a17-89af-025a0727a6dc}`).
+pub const IID_ID3D12DEVICE6: GUID = GUID::new(
+    0xc70b_221b,
+    0x40e4,
+    0x4a17,
+    [0x89, 0xaf, 0x02, 0x5a, 0x07, 0x27, 0xa6, 0xdc],
+);
+
+/// `IID_ID3D12Device7` (`{5c014b53-68a1-4b9b-8bd1-dd6046b9358b}`).
+pub const IID_ID3D12DEVICE7: GUID = GUID::new(
+    0x5c01_4b53,
+    0x68a1,
+    0x4b9b,
+    [0x8b, 0xd1, 0xdd, 0x60, 0x46, 0xb9, 0x35, 0x8b],
+);
+
+/// `IID_ID3D12Device8` (`{9218e6bb-f944-4f7e-a75c-b1b2c7b701f3}`).
+pub const IID_ID3D12DEVICE8: GUID = GUID::new(
+    0x9218_e6bb,
+    0xf944,
+    0x4f7e,
+    [0xa7, 0x5c, 0xb1, 0xb2, 0xc7, 0xb7, 0x01, 0xf3],
+);
+
+/// `IID_ID3D12Device9` (`{4c80e962-f032-4f60-bc9e-ebc2cfa1d83c}`).
+pub const IID_ID3D12DEVICE9: GUID = GUID::new(
+    0x4c80_e962,
+    0xf032,
+    0x4f60,
+    [0xbc, 0x9e, 0xeb, 0xc2, 0xcf, 0xa1, 0xd8, 0x3c],
+);
+
+/// `IID_ID3D12Device10` (`{517f8718-aa66-49f9-b02b-a7ab89c06031}`).
+pub const IID_ID3D12DEVICE10: GUID = GUID::new(
+    0x517f_8718,
+    0xaa66,
+    0x49f9,
+    [0xb0, 0x2b, 0xa7, 0xab, 0x89, 0xc0, 0x60, 0x31],
+);
+
+/// `IID_ID3D12Device11` (`{5405c344-d457-444e-b4dd-2366e45aee39}`).
+pub const IID_ID3D12DEVICE11: GUID = GUID::new(
+    0x5405_c344,
+    0xd457,
+    0x444e,
+    [0xb4, 0xdd, 0x23, 0x66, 0xe4, 0x5a, 0xee, 0x39],
+);
+
 /// `IID_ID3D12Resource` (`{696442be-a72e-4059-bc79-5b5c98040fad}`).
 pub const IID_ID3D12RESOURCE: GUID = GUID::new(
     0x6964_42be,
@@ -366,6 +454,9 @@ impl_com_vtable!(
     crate::root_sig::ID3D12RootSignatureVtbl,
     crate::root_sig::ID3D12RootSignatureDeserializerVtbl,
     crate::root_sig::ID3D12VersionedRootSignatureDeserializerVtbl,
+    // SAFETY: `#[repr(C)]`, `align_of == align_of::<usize>()`, size `64 * 8 = 512`, and all 64
+    // elements are `extern "win64"` function pointers.
+    crate::xbox_device::ID3D12DeviceXboxDiscoveryVtbl,
 );
 
 /// Wrapper callback applied to each non-zero function-pointer slot of a COM vtable.
@@ -539,7 +630,7 @@ impl<V: 'static, S: ComImpl> ComObject<V, S> {
         }
         // SAFETY: `riid` was checked non-null.
         let iid = unsafe { *riid };
-        if iid == IID_IUNKNOWN || S::IIDS.contains(&iid) {
+        let hr = if iid == IID_IUNKNOWN || S::IIDS.contains(&iid) {
             // SAFETY: `this` is valid and live.
             unsafe { Self::add_ref(this) };
             // SAFETY: `ppv_object` is valid.
@@ -547,7 +638,9 @@ impl<V: 'static, S: ComImpl> ComObject<V, S> {
             S_OK
         } else {
             E_NOINTERFACE
-        }
+        };
+        crate::trace::trace_query_interface(this, &iid, hr);
+        hr
     }
 }
 
