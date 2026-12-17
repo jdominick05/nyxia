@@ -51,8 +51,8 @@ use nyxia_hle::pe::{
 };
 use nyxia_hle::{ExportRegistry, KernelContext, register_kernel_exports};
 use nyxia_os::{
-    AudioPlaybackStream, GamepadState, HostClock, HostMemory, RingBufferAudio, VirtualInput,
-    default_clock, default_memory,
+    AudioPlaybackStream, HostClock, HostMemory, RingBufferAudio, VirtualInput, default_clock,
+    default_memory,
 };
 use nyxia_vfs::{LayeredVfs, LooseDirVfs, SzvdOptions, SzvdReader, SzvdWriter, TitleVfs};
 
@@ -332,16 +332,14 @@ impl LaunchSession {
         }
     }
 
-    /// Forward a virtual gamepad state snapshot to the running guest's `VirtualInput`.
-    pub fn set_gamepad_state(&self, gp: GamepadState) {
-        if let Some(input) = self
-            .input_target
+    /// Return a handle to the running guest's [`VirtualInput`] if initialized.
+    #[must_use]
+    pub fn input(&self) -> Option<Arc<VirtualInput>> {
+        self.input_target
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .as_ref()
-        {
-            let _ = input.set_gamepad_state(0, gp);
-        }
+            .map(Arc::clone)
     }
 
     /// Return whether this session has an active host audio playback stream.

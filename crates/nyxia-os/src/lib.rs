@@ -22,7 +22,9 @@ pub mod windows;
 pub use audio::{AudioMetrics, AudioPlaybackStream, RingBufferAudio};
 pub use clock::HostClock;
 pub use error::{OsError, OsResult};
-pub use input::{GamepadState, MAX_GAMEPAD_SLOTS, VirtualInput};
+pub use input::{
+    GamepadState, HostGamepadPoller, MAX_GAMEPAD_SLOTS, VirtualInput, merge_gamepad_with_keyboard,
+};
 pub use memory::{ALLOCATION_GRANULARITY, HostMemory, MemoryProtection, VirtualRegion};
 pub use stubs::{HostAudio, HostInput, InputEvent, ThreadPriority};
 pub use sync::{

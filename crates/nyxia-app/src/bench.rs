@@ -1040,14 +1040,51 @@ pub fn build_bench_io_nyxs() -> Vec<u8> {
     w.push(vop1(0x01, 42, LITERAL));
     w.push((0.06f32 * 0.06f32).to_bits());
     w.push(vopc(0x01, 42, vgpr(16)));
-    w.push(vop1(0x01, 40, LITERAL));
+    // Reticle Red: 0.12 + 0.78 * activity (0.12 when neutral, bright gold when button/trigger active)
+    w.push(vop1(0x01, 41, LITERAL));
+    w.push(0.78f32.to_bits());
+    w.push(vop2(0x08, 40, 6, vgpr(41)));
+    w.push(vop1(0x01, 41, LITERAL));
     w.push(0.12f32.to_bits());
+    w.push(vop2(0x03, 40, 40, vgpr(41)));
     w.push(vop2(0x01, 20, 40, vgpr(20)));
     w.push(vop1(0x01, 40, LITERAL));
     w.push(0.88f32.to_bits());
     w.push(vop2(0x01, 21, 40, vgpr(21)));
     w.push(vop1(0x01, 40, LITERAL));
     w.push(0.55f32.to_bits());
+    w.push(vop2(0x01, 22, 40, vgpr(22)));
+
+    // Trigger / button activity bar: v in [0.26, 0.34), u in [0.56, 0.56 + 0.32 * v6)
+    // When v6 == 0.0 (neutral input), [0.56, 0.56) is empty so zero pixels are modified.
+    w.push(vop1(0x01, 43, F_ONE));
+    w.push(vop1(0x01, 44, LITERAL));
+    w.push(0.26f32.to_bits());
+    w.push(vopc(0x03, 13, vgpr(44))); // 0.26 <= v
+    w.push(vop2(0x01, 43, 43, F_ZERO));
+    w.push(vop1(0x01, 44, LITERAL));
+    w.push(0.34f32.to_bits());
+    w.push(vopc(0x01, 44, vgpr(13))); // v < 0.34
+    w.push(vop2(0x01, 43, 43, F_ZERO));
+    w.push(vop1(0x01, 44, LITERAL));
+    w.push(0.56f32.to_bits());
+    w.push(vopc(0x03, 12, vgpr(44))); // 0.56 <= u
+    w.push(vop2(0x01, 43, 43, F_ZERO));
+    w.push(vop1(0x01, 45, LITERAL));
+    w.push(0.32f32.to_bits());
+    w.push(vop2(0x08, 45, 6, vgpr(45)));
+    w.push(vop2(0x03, 45, 45, vgpr(44))); // 0.56 + 0.32 * v6
+    w.push(vopc(0x01, 45, vgpr(12))); // u < 0.56 + 0.32 * v6
+    w.push(vop2(0x01, 43, 43, F_ZERO));
+    w.push(vopc(0x01, 43, F_HALF)); // 0.5 < mask
+    w.push(vop1(0x01, 40, LITERAL));
+    w.push(0.95f32.to_bits());
+    w.push(vop2(0x01, 20, 40, vgpr(20)));
+    w.push(vop1(0x01, 40, LITERAL));
+    w.push(0.65f32.to_bits());
+    w.push(vop2(0x01, 21, 40, vgpr(21)));
+    w.push(vop1(0x01, 40, LITERAL));
+    w.push(0.15f32.to_bits());
     w.push(vop2(0x01, 22, 40, vgpr(22)));
 
     // Middle Audio oscilloscope bar: |v - (0.62 + 0.10*audio_peak*sin)|
@@ -1631,10 +1668,13 @@ fn fill_srv_payload_for_page(
         BenchPage::Io => {
             let stick_x = (gp.thumb_lx as f32) / 32768.0;
             let stick_y = (gp.thumb_ly as f32) / 32768.0;
-            let btn_norm = if gp.buttons != 0 { 1.0 } else { 0.0 };
+            let lt_norm = f32::from(gp.left_trigger) / 255.0;
+            let rt_norm = f32::from(gp.right_trigger) / 255.0;
+            let btn_norm = if gp.buttons != 0 { 1.0f32 } else { 0.0 };
+            let activity = btn_norm.max(lt_norm).max(rt_norm);
             let vfs_flag = if vfs_ok { 1.0 } else { 0.0 };
             let phase = (frame_idx as f32) * 0.07;
-            floats.extend_from_slice(&[btn_norm, stick_x, stick_y, audio_peak, vfs_flag, phase]);
+            floats.extend_from_slice(&[activity, stick_x, stick_y, audio_peak, vfs_flag, phase]);
         }
         BenchPage::BvhRt => {
             let t = (frame_idx as f32) * 0.04;
@@ -2376,6 +2416,7 @@ fn run_bench_session_inner(
     let mut initialized_res = false;
     let mut next_deadline_ns = clock.now_nanos();
     let mut prev_buttons = 0u32;
+    let mut prev_triggers_active = false;
 
     while !frame_sink.is_stop_requested() {
         if pause_flag.load(Ordering::Acquire) {
@@ -2389,17 +2430,12 @@ fn run_bench_session_inner(
         let gp = vinput.gamepad_state(0).unwrap_or_default();
         let newly_pressed = gp.buttons & !prev_buttons;
         prev_buttons = gp.buttons;
+        let triggers_active = gp.left_trigger > 32 || gp.right_trigger > 32;
+        let trigger_rising = triggers_active && !prev_triggers_active;
+        prev_triggers_active = triggers_active;
 
         {
             let mut s = settings.lock().unwrap_or_else(|p| p.into_inner());
-            if newly_pressed & 0x0100 != 0 {
-                // LB -> previous page
-                s.active_page = s.active_page.prev();
-            }
-            if newly_pressed & 0x0200 != 0 {
-                // RB -> next page
-                s.active_page = s.active_page.next();
-            }
             if newly_pressed & 0x0004 != 0 {
                 // D-pad Left -> decrease workload
                 s.workload_level = s.workload_level.saturating_sub(1).max(1);
@@ -2419,7 +2455,7 @@ fn run_bench_session_inner(
         let page = cfg.active_page;
         let audio_peak = if let Some(ring) = audio_ring {
             if page == BenchPage::Io {
-                if newly_pressed != 0 {
+                if newly_pressed != 0 || trigger_rising {
                     audio_synth.trigger_beep(ring.sample_rate_hz());
                 }
                 audio_synth.pump(ring)
