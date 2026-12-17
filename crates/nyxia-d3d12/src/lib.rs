@@ -27,6 +27,7 @@ pub mod queue;
 pub mod resource;
 pub mod root_sig;
 pub mod shader;
+pub mod shader_cache;
 pub mod trace;
 pub mod types;
 pub mod xbox_device;

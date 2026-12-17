@@ -278,6 +278,14 @@ pub const IID_ID3D12HEAP: GUID = GUID::new(
     [0x90, 0xee, 0x98, 0x84, 0x26, 0x5e, 0x8d, 0xf3],
 );
 
+/// `IID_ID3D12ShaderCacheSession` (`{28e2495d-0f64-4ae4-a6ec-129255dc49a8}`).
+pub const IID_ID3D12SHADER_CACHE_SESSION: GUID = GUID::new(
+    0x28e2_495d,
+    0x0f64,
+    0x4ae4,
+    [0xa6, 0xec, 0x12, 0x92, 0x55, 0xdc, 0x49, 0xa8],
+);
+
 /// `IID_ID3DBlob` / `IID_ID3D10Blob` (`{8ba5fb08-5195-40e2-ac58-0d989c3a0102}`).
 pub const IID_ID3DBLOB: GUID = GUID::new(
     0x8ba5_fb08,
@@ -454,6 +462,9 @@ impl_com_vtable!(
     crate::root_sig::ID3D12RootSignatureVtbl,
     crate::root_sig::ID3D12RootSignatureDeserializerVtbl,
     crate::root_sig::ID3D12VersionedRootSignatureDeserializerVtbl,
+    // SAFETY: `#[repr(C)]`, `align_of == align_of::<usize>()`, size `12 * 8 = 96`, and all 12
+    // elements are `extern "win64"` function pointers (with nested `IUnknownVtbl`).
+    crate::shader_cache::ID3D12ShaderCacheSessionVtbl,
     // SAFETY: `#[repr(C)]`, `align_of == align_of::<usize>()`, size `64 * 8 = 512`, and all 64
     // elements are `extern "win64"` function pointers.
     crate::xbox_device::ID3D12DeviceXboxDiscoveryVtbl,

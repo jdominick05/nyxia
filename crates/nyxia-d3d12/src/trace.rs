@@ -18,15 +18,15 @@ use crate::com::{
     IID_ID3D12DEVICE6, IID_ID3D12DEVICE7, IID_ID3D12DEVICE8, IID_ID3D12DEVICE9, IID_ID3D12DEVICE10,
     IID_ID3D12DEVICE11, IID_ID3D12FENCE, IID_ID3D12GRAPHICS_COMMAND_LIST, IID_ID3D12HEAP,
     IID_ID3D12OBJECT, IID_ID3D12PAGEABLE, IID_ID3D12PIPELINE_STATE, IID_ID3D12RESOURCE,
-    IID_ID3D12ROOT_SIGNATURE, IID_ID3DBLOB, IID_IDXGI_ADAPTER, IID_IDXGI_ADAPTER1,
-    IID_IDXGI_DEVICE_SUB_OBJECT, IID_IDXGI_FACTORY, IID_IDXGI_FACTORY1, IID_IDXGI_FACTORY2,
-    IID_IDXGI_FACTORY3, IID_IDXGI_FACTORY4, IID_IDXGI_OBJECT, IID_IDXGI_SWAP_CHAIN,
-    IID_IDXGI_SWAP_CHAIN1, IID_IDXGI_SWAP_CHAIN2, IID_IDXGI_SWAP_CHAIN3, IID_IUNKNOWN, S_FALSE,
-    S_OK,
+    IID_ID3D12ROOT_SIGNATURE, IID_ID3D12SHADER_CACHE_SESSION, IID_ID3DBLOB, IID_IDXGI_ADAPTER,
+    IID_IDXGI_ADAPTER1, IID_IDXGI_DEVICE_SUB_OBJECT, IID_IDXGI_FACTORY, IID_IDXGI_FACTORY1,
+    IID_IDXGI_FACTORY2, IID_IDXGI_FACTORY3, IID_IDXGI_FACTORY4, IID_IDXGI_OBJECT,
+    IID_IDXGI_SWAP_CHAIN, IID_IDXGI_SWAP_CHAIN1, IID_IDXGI_SWAP_CHAIN2, IID_IDXGI_SWAP_CHAIN3,
+    IID_IUNKNOWN, S_FALSE, S_OK,
 };
 use crate::dxgi::DXGI_ERROR_NOT_FOUND;
 use crate::exports::GuestVirtualAllocation;
-use crate::types::{D3D12_COMMAND_QUEUE_DESC, D3D12_HEAP_DESC};
+use crate::types::{D3D12_COMMAND_QUEUE_DESC, D3D12_HEAP_DESC, D3D12_SHADER_CACHE_SESSION_DESC};
 
 /// Number of public `ID3D12Device11` vtable slots (0..=79).
 const PUBLIC_DEVICE_SLOT_COUNT: u32 = 80;
@@ -119,6 +119,7 @@ pub fn iid_name(iid: &GUID) -> Option<&'static str> {
         IID_ID3D12ROOT_SIGNATURE => "ID3D12RootSignature",
         IID_ID3D12PIPELINE_STATE => "ID3D12PipelineState",
         IID_ID3D12HEAP => "ID3D12Heap",
+        IID_ID3D12SHADER_CACHE_SESSION => "ID3D12ShaderCacheSession",
         IID_ID3DBLOB => "ID3DBlob",
         IID_IDXGI_OBJECT => "IDXGIObject",
         IID_IDXGI_DEVICE_SUB_OBJECT => "IDXGIDeviceSubObject",
@@ -259,6 +260,66 @@ pub fn format_open_existing_heap_trace(
         "[nyxia-d3d12] OpenExistingHeapFromAddress(this={this:p}, pAddress={p_address:p}, {riid_desc}, {allocation_desc}, {heap_desc}) -> hr={}",
         format_hr(hr)
     )
+}
+
+/// Format one `CreateShaderCacheSession` trace line.
+///
+/// `this` is formatted as an opaque pointer and never dereferenced; `desc` and `riid` are
+/// already-copied values.
+#[must_use]
+pub fn format_create_shader_cache_session_trace(
+    this: *mut c_void,
+    desc: Option<D3D12_SHADER_CACHE_SESSION_DESC>,
+    riid: Option<GUID>,
+    hr: HRESULT,
+) -> String {
+    let desc_desc = match desc {
+        Some(d) => format!(
+            "desc={{identifier={}, mode={}, flags={:#x}, maxMemoryBytes={:#x}, maxEntries={:#x}, maxValueFileSize={:#x}, version={:#x}}}",
+            format_guid(&d.identifier),
+            d.mode,
+            d.flags,
+            d.maximum_in_memory_cache_size_bytes,
+            d.maximum_in_memory_cache_entries,
+            d.maximum_value_file_size_bytes,
+            d.version
+        ),
+        None => "desc=none".to_string(),
+    };
+    let riid_desc = match riid {
+        Some(guid) => format!(
+            "riid={} bytes={}",
+            format_iid(Some(&guid)),
+            format_iid_bytes(Some(guid_to_bytes(&guid)))
+        ),
+        None => "riid=null".to_string(),
+    };
+    format!(
+        "[nyxia-d3d12] CreateShaderCacheSession(this={this:p}, {desc_desc}, {riid_desc}) -> hr={}",
+        format_hr(hr)
+    )
+}
+
+/// Emit one `CreateShaderCacheSession` trace line (capped at 64 per process).
+///
+/// The disabled path returns before formatting, touching atomics, or allocating.
+pub fn trace_create_shader_cache_session(
+    this: *mut c_void,
+    desc: Option<D3D12_SHADER_CACHE_SESSION_DESC>,
+    riid: Option<GUID>,
+    hr: HRESULT,
+) {
+    if !d3d12_trace_enabled() {
+        return;
+    }
+    static EMITTED: AtomicU32 = AtomicU32::new(0);
+    if EMITTED.fetch_add(1, Ordering::Relaxed) >= 64 {
+        return;
+    }
+    eprintln!(
+        "{}",
+        format_create_shader_cache_session_trace(this, desc, riid, hr)
+    );
 }
 
 /// Emit one `OpenExistingHeapFromAddress` trace line (capped at 64 per process).
@@ -543,6 +604,56 @@ mod tests {
         assert_eq!(
             none_line,
             "[nyxia-d3d12] CreateCommandQueueX(this=0x0, desc=none, riid=null) -> hr=0x80070057 (E_INVALIDARG)"
+        );
+    }
+
+    #[test]
+    fn create_shader_cache_session_trace_formats_desc_riid_and_missing_paths() {
+        use crate::types::{
+            D3D12_SHADER_CACHE_FLAG_DRIVER_VERSIONED, D3D12_SHADER_CACHE_FLAG_USE_WORKING_DIR,
+            D3D12_SHADER_CACHE_MODE_MEMORY, D3D12_SHADER_CACHE_SESSION_DESC,
+        };
+
+        let this = 0x1000usize as *mut c_void;
+        let desc = D3D12_SHADER_CACHE_SESSION_DESC {
+            identifier: GUID::new(
+                0x0123_4567,
+                0x89ab,
+                0xcdef,
+                [0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef],
+            ),
+            mode: D3D12_SHADER_CACHE_MODE_MEMORY,
+            flags: D3D12_SHADER_CACHE_FLAG_DRIVER_VERSIONED
+                | D3D12_SHADER_CACHE_FLAG_USE_WORKING_DIR,
+            maximum_in_memory_cache_size_bytes: 0x10000,
+            maximum_in_memory_cache_entries: 0x80,
+            maximum_value_file_size_bytes: 0x100000,
+            version: 0x2,
+        };
+        let line = format_create_shader_cache_session_trace(
+            this,
+            Some(desc),
+            Some(IID_ID3D12SHADER_CACHE_SESSION),
+            S_OK,
+        );
+        assert_eq!(
+            line,
+            "[nyxia-d3d12] CreateShaderCacheSession(this=0x1000, desc={identifier=01234567-89ab-cdef-0123-456789abcdef, mode=0, flags=0x3, maxMemoryBytes=0x10000, maxEntries=0x80, maxValueFileSize=0x100000, version=0x2}, riid=ID3D12ShaderCacheSession {28e2495d-0f64-4ae4-a6ec-129255dc49a8} bytes=5d49e228640fe44aa6ec129255dc49a8) -> hr=0x00000000 (S_OK)"
+        );
+
+        let none_line = format_create_shader_cache_session_trace(
+            std::ptr::null_mut(),
+            None,
+            None,
+            E_INVALIDARG,
+        );
+        assert_eq!(
+            none_line,
+            "[nyxia-d3d12] CreateShaderCacheSession(this=0x0, desc=none, riid=null) -> hr=0x80070057 (E_INVALIDARG)"
+        );
+        assert_eq!(
+            iid_name(&IID_ID3D12SHADER_CACHE_SESSION),
+            Some("ID3D12ShaderCacheSession")
         );
     }
 
