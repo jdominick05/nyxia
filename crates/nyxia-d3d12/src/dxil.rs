@@ -73,6 +73,7 @@ const FUNC_CODE_INST_CAST: u64 = 3;
 const FUNC_CODE_INST_RET: u64 = 10;
 const FUNC_CODE_INST_BR: u64 = 11;
 const FUNC_CODE_INST_SWITCH: u64 = 12;
+const FUNC_CODE_INST_UNREACHABLE: u64 = 15;
 const FUNC_CODE_INST_PHI: u64 = 16;
 const FUNC_CODE_INST_LOAD: u64 = 20;
 const FUNC_CODE_INST_EXTRACTVAL: u64 = 26;
@@ -86,10 +87,21 @@ const DXOP_LOAD_INPUT: u32 = 4;
 const DXOP_STORE_OUTPUT: u32 = 5;
 const DXOP_FABS: u32 = 6;
 const DXOP_SATURATE: u32 = 7;
+const DXOP_COS: u32 = 12;
+const DXOP_SIN: u32 = 13;
+const DXOP_EXP: u32 = 21;
+const DXOP_FRC: u32 = 22;
+const DXOP_LOG: u32 = 23;
 const DXOP_SQRT: u32 = 24;
 const DXOP_RSQRT: u32 = 25;
+const DXOP_FLOOR: u32 = 27;
+const DXOP_CEIL: u32 = 28;
 const DXOP_FMAX: u32 = 35;
 const DXOP_FMIN: u32 = 36;
+const DXOP_IMAX: u32 = 37;
+const DXOP_IMIN: u32 = 38;
+const DXOP_UMAX: u32 = 39;
+const DXOP_UMIN: u32 = 40;
 const DXOP_FMAD: u32 = 46;
 const DXOP_DOT2: u32 = 54;
 const DXOP_DOT3: u32 = 55;
@@ -151,7 +163,12 @@ const OP_I_SUB: u16 = 130;
 const OP_F_SUB: u16 = 131;
 const OP_I_MUL: u16 = 132;
 const OP_F_MUL: u16 = 133;
+const OP_U_DIV: u16 = 134;
+const OP_S_DIV: u16 = 135;
 const OP_F_DIV: u16 = 136;
+const OP_U_MOD: u16 = 138;
+const OP_S_REM: u16 = 139;
+const OP_F_REM: u16 = 140;
 const OP_DOT: u16 = 148;
 const OP_I_ADD_CARRY: u16 = 149;
 const OP_SELECT: u16 = 169;
@@ -183,14 +200,31 @@ const OP_SHIFT_LEFT_LOGICAL: u16 = 196;
 const OP_BITWISE_OR: u16 = 197;
 const OP_BITWISE_XOR: u16 = 198;
 const OP_BITWISE_AND: u16 = 199;
+const OP_PHI: u16 = 245;
+const OP_LOOP_MERGE: u16 = 246;
+const OP_SELECTION_MERGE: u16 = 247;
 const OP_LABEL: u16 = 248;
+const OP_BRANCH: u16 = 249;
+const OP_BRANCH_CONDITIONAL: u16 = 250;
 const OP_RETURN: u16 = 253;
+const OP_UNREACHABLE: u16 = 255;
 
 const GLSL_FABS: u32 = 4;
+const GLSL_FLOOR: u32 = 8;
+const GLSL_CEIL: u32 = 9;
+const GLSL_FRACT: u32 = 10;
+const GLSL_SIN: u32 = 13;
+const GLSL_COS: u32 = 14;
+const GLSL_EXP2: u32 = 28;
+const GLSL_LOG2: u32 = 30;
 const GLSL_SQRT: u32 = 31;
 const GLSL_INVERSE_SQRT: u32 = 32;
 const GLSL_FMIN: u32 = 37;
+const GLSL_UMIN: u32 = 38;
+const GLSL_SMIN: u32 = 39;
 const GLSL_FMAX: u32 = 40;
+const GLSL_UMAX: u32 = 41;
+const GLSL_SMAX: u32 = 42;
 const GLSL_FCLAMP: u32 = 43;
 const GLSL_FMA: u32 = 50;
 
@@ -615,7 +649,21 @@ enum LlvmInst {
         callee: usize,
         args: Vec<usize>,
     },
-    UnsupportedControlFlow,
+    Phi {
+        res_id: usize,
+        ty: usize,
+        incoming: Vec<(usize, usize)>,
+    },
+    Br {
+        dest: usize,
+    },
+    BrCond {
+        cond: usize,
+        true_bb: usize,
+        false_bb: usize,
+    },
+    Unreachable,
+    UnsupportedSwitch,
     Ret,
 }
 
@@ -624,8 +672,25 @@ struct LlvmFunction {
     ty_id: usize,
     is_proto: bool,
     val_id: usize,
-    insts: Vec<LlvmInst>,
+    blocks: Vec<Vec<LlvmInst>>,
+    cur_bb: usize,
     consts: HashMap<usize, LlvmConst>,
+}
+
+impl LlvmFunction {
+    fn push_inst(&mut self, inst: LlvmInst, is_terminator: bool) {
+        if self.cur_bb >= self.blocks.len() {
+            self.blocks.resize_with(self.cur_bb + 1, Vec::new);
+        }
+        self.blocks[self.cur_bb].push(inst);
+        if is_terminator {
+            self.cur_bb += 1;
+        }
+    }
+
+    fn all_insts(&self) -> impl Iterator<Item = &LlvmInst> {
+        self.blocks.iter().flat_map(|bb| bb.iter())
+    }
 }
 
 /// Decoded DXIL resource binding from `dx.resources` metadata.
@@ -749,7 +814,7 @@ pub fn parse_dxil_bitcode(
                 if block_id == FUNCTION_BLOCK_ID {
                     if let Some(f) = global_funcs
                         .iter()
-                        .position(|gf| !gf.is_proto && gf.insts.is_empty())
+                        .position(|gf| !gf.is_proto && gf.blocks.is_empty())
                     {
                         let func = global_funcs.remove(f);
                         func_val_types = global_val_types.clone();
@@ -767,7 +832,8 @@ pub fn parse_dxil_bitcode(
                             ty_id: 0,
                             is_proto: false,
                             val_id: 0,
-                            insts: Vec::new(),
+                            blocks: Vec::new(),
+                            cur_bb: 0,
                             consts: HashMap::new(),
                         });
                     }
@@ -878,7 +944,8 @@ pub fn parse_dxil_bitcode(
                                 ty_id: fn_ty,
                                 is_proto,
                                 val_id,
-                                insts: Vec::new(),
+                                blocks: Vec::new(),
+                                cur_bb: 0,
                                 consts: HashMap::new(),
                             });
                         }
@@ -1011,7 +1078,14 @@ pub fn parse_dxil_bitcode(
                             }
                         };
                         match code {
-                            FUNC_CODE_DECLAREBLOCKS => {}
+                            FUNC_CODE_DECLAREBLOCKS if !ops.is_empty() => {
+                                let n = (ops[0] as usize).min(65536);
+                                if let Some(f) = active_func.as_mut() {
+                                    if f.blocks.len() < n {
+                                        f.blocks.resize_with(n, Vec::new);
+                                    }
+                                }
+                            }
                             FUNC_CODE_INST_BINOP if ops.len() >= 3 => {
                                 let lhs = decode_rel(ops[0], func_next_val);
                                 let rhs = decode_rel(ops[1], func_next_val);
@@ -1020,13 +1094,16 @@ pub fn parse_dxil_bitcode(
                                 func_next_val += 1;
                                 func_val_types.push(ty);
                                 if let Some(f) = active_func.as_mut() {
-                                    f.insts.push(LlvmInst::BinOp {
-                                        res_id,
-                                        ty,
-                                        lhs,
-                                        rhs,
-                                        opcode: ops[2],
-                                    });
+                                    f.push_inst(
+                                        LlvmInst::BinOp {
+                                            res_id,
+                                            ty,
+                                            lhs,
+                                            rhs,
+                                            opcode: ops[2],
+                                        },
+                                        false,
+                                    );
                                 }
                             }
                             FUNC_CODE_INST_CAST if ops.len() >= 3 => {
@@ -1036,12 +1113,15 @@ pub fn parse_dxil_bitcode(
                                 func_next_val += 1;
                                 func_val_types.push(ty);
                                 if let Some(f) = active_func.as_mut() {
-                                    f.insts.push(LlvmInst::Cast {
-                                        res_id,
-                                        ty,
-                                        val,
-                                        opcode: ops[2],
-                                    });
+                                    f.push_inst(
+                                        LlvmInst::Cast {
+                                            res_id,
+                                            ty,
+                                            val,
+                                            opcode: ops[2],
+                                        },
+                                        false,
+                                    );
                                 }
                             }
                             FUNC_CODE_INST_CMP2 if ops.len() >= 3 => {
@@ -1055,12 +1135,15 @@ pub fn parse_dxil_bitcode(
                                 func_next_val += 1;
                                 func_val_types.push(ty_i1);
                                 if let Some(f) = active_func.as_mut() {
-                                    f.insts.push(LlvmInst::Cmp {
-                                        res_id,
-                                        lhs,
-                                        rhs,
-                                        pred: ops[2],
-                                    });
+                                    f.push_inst(
+                                        LlvmInst::Cmp {
+                                            res_id,
+                                            lhs,
+                                            rhs,
+                                            pred: ops[2],
+                                        },
+                                        false,
+                                    );
                                 }
                             }
                             FUNC_CODE_INST_VSELECT if ops.len() >= 3 => {
@@ -1072,13 +1155,16 @@ pub fn parse_dxil_bitcode(
                                 func_next_val += 1;
                                 func_val_types.push(ty);
                                 if let Some(f) = active_func.as_mut() {
-                                    f.insts.push(LlvmInst::Select {
-                                        res_id,
-                                        ty,
-                                        cond,
-                                        t_val,
-                                        f_val,
-                                    });
+                                    f.push_inst(
+                                        LlvmInst::Select {
+                                            res_id,
+                                            ty,
+                                            cond,
+                                            t_val,
+                                            f_val,
+                                        },
+                                        false,
+                                    );
                                 }
                             }
                             FUNC_CODE_INST_EXTRACTVAL if ops.len() >= 2 => {
@@ -1096,7 +1182,7 @@ pub fn parse_dxil_bitcode(
                                 func_next_val += 1;
                                 func_val_types.push(elem_ty);
                                 if let Some(f) = active_func.as_mut() {
-                                    f.insts.push(LlvmInst::ExtractVal { res_id, agg, idx });
+                                    f.push_inst(LlvmInst::ExtractVal { res_id, agg, idx }, false);
                                 }
                             }
                             FUNC_CODE_INST_GEP if ops.len() >= 4 => {
@@ -1118,11 +1204,14 @@ pub fn parse_dxil_bitcode(
                                 func_next_val += 1;
                                 func_val_types.push(ptr_ty);
                                 if let Some(f) = active_func.as_mut() {
-                                    f.insts.push(LlvmInst::Gep {
-                                        res_id,
-                                        ptr,
-                                        indices,
-                                    });
+                                    f.push_inst(
+                                        LlvmInst::Gep {
+                                            res_id,
+                                            ptr,
+                                            indices,
+                                        },
+                                        false,
+                                    );
                                 }
                             }
                             FUNC_CODE_INST_LOAD if ops.len() >= 3 => {
@@ -1140,7 +1229,7 @@ pub fn parse_dxil_bitcode(
                                 func_next_val += 1;
                                 func_val_types.push(ty);
                                 if let Some(f) = active_func.as_mut() {
-                                    f.insts.push(LlvmInst::Load { res_id, ty, ptr });
+                                    f.push_inst(LlvmInst::Load { res_id, ty, ptr }, false);
                                 }
                             }
                             FUNC_CODE_INST_CALL if ops.len() >= 3 => {
@@ -1177,23 +1266,78 @@ pub fn parse_dxil_bitcode(
                                         id
                                     };
                                     if let Some(f) = active_func.as_mut() {
-                                        f.insts.push(LlvmInst::Call {
+                                        f.push_inst(
+                                            LlvmInst::Call {
+                                                res_id,
+                                                ty: ret_ty,
+                                                callee,
+                                                args,
+                                            },
+                                            false,
+                                        );
+                                    }
+                                }
+                            }
+                            FUNC_CODE_INST_PHI if !ops.is_empty() => {
+                                let ty = ops[0] as usize;
+                                let res_id = func_next_val;
+                                let mut incoming = Vec::new();
+                                let mut i = 1;
+                                while i + 1 < ops.len() {
+                                    let rel = decode_sign_rotated(ops[i]);
+                                    let val_id = (func_next_val as isize - rel as isize) as usize;
+                                    let pred_bb = ops[i + 1] as usize;
+                                    incoming.push((val_id, pred_bb));
+                                    i += 2;
+                                }
+                                func_next_val += 1;
+                                func_val_types.push(ty);
+                                if let Some(f) = active_func.as_mut() {
+                                    f.push_inst(
+                                        LlvmInst::Phi {
                                             res_id,
-                                            ty: ret_ty,
-                                            callee,
-                                            args,
-                                        });
+                                            ty,
+                                            incoming,
+                                        },
+                                        false,
+                                    );
+                                }
+                            }
+                            FUNC_CODE_INST_BR if !ops.is_empty() => {
+                                if ops.len() == 1 {
+                                    let dest = ops[0] as usize;
+                                    if let Some(f) = active_func.as_mut() {
+                                        f.push_inst(LlvmInst::Br { dest }, true);
+                                    }
+                                } else if ops.len() >= 3 {
+                                    let true_bb = ops[0] as usize;
+                                    let false_bb = ops[1] as usize;
+                                    let cond = decode_rel(ops[2], func_next_val);
+                                    if let Some(f) = active_func.as_mut() {
+                                        f.push_inst(
+                                            LlvmInst::BrCond {
+                                                cond,
+                                                true_bb,
+                                                false_bb,
+                                            },
+                                            true,
+                                        );
                                     }
                                 }
                             }
                             FUNC_CODE_INST_RET => {
                                 if let Some(f) = active_func.as_mut() {
-                                    f.insts.push(LlvmInst::Ret);
+                                    f.push_inst(LlvmInst::Ret, true);
                                 }
                             }
-                            FUNC_CODE_INST_BR | FUNC_CODE_INST_SWITCH | FUNC_CODE_INST_PHI => {
+                            FUNC_CODE_INST_UNREACHABLE => {
                                 if let Some(f) = active_func.as_mut() {
-                                    f.insts.push(LlvmInst::UnsupportedControlFlow);
+                                    f.push_inst(LlvmInst::Unreachable, true);
+                                }
+                            }
+                            FUNC_CODE_INST_SWITCH => {
+                                if let Some(f) = active_func.as_mut() {
+                                    f.push_inst(LlvmInst::UnsupportedSwitch, true);
                                 }
                             }
                             _ => {}
@@ -1376,6 +1520,275 @@ enum DxilVal {
     Handle { class: u8, register: u32 },
 }
 
+struct DxilCfg {
+    rpo: Vec<usize>,
+    reachable: Vec<bool>,
+    loop_merge: HashMap<usize, usize>,
+    loop_latches: HashMap<usize, Vec<usize>>,
+    sel_merge: HashMap<usize, usize>,
+}
+
+impl DxilCfg {
+    fn compute_idom(
+        num_nodes: usize,
+        entry: usize,
+        rpo: &[usize],
+        rpo_pos: &[usize],
+        preds: &[Vec<usize>],
+    ) -> Vec<usize> {
+        let mut idom = vec![usize::MAX; num_nodes];
+        idom[entry] = entry;
+        let intersect = |mut b1: usize, mut b2: usize, idom: &[usize]| -> usize {
+            while b1 != b2 {
+                while rpo_pos[b1] > rpo_pos[b2] {
+                    b1 = idom[b1];
+                }
+                while rpo_pos[b2] > rpo_pos[b1] {
+                    b2 = idom[b2];
+                }
+            }
+            b1
+        };
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for &b in rpo {
+                if b == entry {
+                    continue;
+                }
+                let mut iter = preds[b].iter().copied().filter(|&p| idom[p] != usize::MAX);
+                let Some(first_p) = iter.next() else {
+                    continue;
+                };
+                let mut new_idom = first_p;
+                for p in iter {
+                    new_idom = intersect(p, new_idom, &idom);
+                }
+                if idom[b] != new_idom {
+                    idom[b] = new_idom;
+                    changed = true;
+                }
+            }
+        }
+        idom
+    }
+
+    fn dominates(idom: &[usize], entry: usize, a: usize, b: usize) -> bool {
+        let mut cur = b;
+        loop {
+            if cur == a {
+                return true;
+            }
+            if cur == entry || idom[cur] == cur || idom[cur] == usize::MAX {
+                return false;
+            }
+            cur = idom[cur];
+        }
+    }
+
+    fn analyze(blocks: &[Vec<LlvmInst>]) -> Result<Self, ShaderBridgeError> {
+        let n = blocks.len();
+        if n == 0 {
+            return Err(ShaderBridgeError::Malformed(
+                "DXIL function has no basic blocks",
+            ));
+        }
+
+        let mut succs: Vec<Vec<usize>> = vec![Vec::new(); n];
+        for (i, bb) in blocks.iter().enumerate() {
+            match bb.last() {
+                Some(LlvmInst::Br { dest }) => {
+                    if *dest >= n {
+                        return Err(ShaderBridgeError::Malformed(
+                            "DXIL branch target out of bounds",
+                        ));
+                    }
+                    succs[i].push(*dest);
+                }
+                Some(LlvmInst::BrCond {
+                    true_bb, false_bb, ..
+                }) => {
+                    if *true_bb >= n || *false_bb >= n {
+                        return Err(ShaderBridgeError::Malformed(
+                            "DXIL branch target out of bounds",
+                        ));
+                    }
+                    succs[i].push(*true_bb);
+                    if *false_bb != *true_bb {
+                        succs[i].push(*false_bb);
+                    }
+                }
+                Some(LlvmInst::UnsupportedSwitch) => {
+                    return Err(ShaderBridgeError::UnsupportedDxil(
+                        "switch control flow is not supported in DXIL",
+                    ));
+                }
+                _ => {}
+            }
+        }
+
+        // Reachability & RPO from block 0
+        let mut reachable = vec![false; n];
+        let mut postorder = Vec::with_capacity(n);
+        let mut stack: Vec<(usize, usize)> = vec![(0, 0)];
+        reachable[0] = true;
+        while let Some((u, idx)) = stack.last_mut() {
+            let u = *u;
+            if *idx < succs[u].len() {
+                let v = succs[u][*idx];
+                *idx += 1;
+                if !reachable[v] {
+                    reachable[v] = true;
+                    stack.push((v, 0));
+                }
+            } else {
+                postorder.push(u);
+                stack.pop();
+            }
+        }
+        let rpo: Vec<usize> = postorder.into_iter().rev().collect();
+        let mut rpo_pos = vec![usize::MAX; n];
+        for (pos, &b) in rpo.iter().enumerate() {
+            rpo_pos[b] = pos;
+        }
+
+        let mut preds = vec![Vec::new(); n];
+        for &u in &rpo {
+            for &v in &succs[u] {
+                if !preds[v].contains(&u) {
+                    preds[v].push(u);
+                }
+            }
+        }
+
+        let idom = Self::compute_idom(n, 0, &rpo, &rpo_pos, &preds);
+
+        // Natural loop headers and latches
+        let mut loop_latches: HashMap<usize, Vec<usize>> = HashMap::new();
+        for &u in &rpo {
+            for &h in &succs[u] {
+                if Self::dominates(&idom, 0, h, u) {
+                    loop_latches.entry(h).or_default().push(u);
+                }
+            }
+        }
+
+        let mut loop_merge: HashMap<usize, usize> = HashMap::new();
+        for (&h, latches) in &loop_latches {
+            let mut body: std::collections::HashSet<usize> = std::collections::HashSet::new();
+            body.insert(h);
+            let mut wl = Vec::new();
+            for &l in latches {
+                if body.insert(l) {
+                    wl.push(l);
+                }
+            }
+            while let Some(cur) = wl.pop() {
+                for &p in &preds[cur] {
+                    if reachable[p] && body.insert(p) {
+                        wl.push(p);
+                    }
+                }
+            }
+            let mut exits = Vec::new();
+            for &u in &body {
+                for &v in &succs[u] {
+                    if !body.contains(&v) && !exits.contains(&v) {
+                        exits.push(v);
+                    }
+                }
+            }
+            if exits.len() == 1 {
+                loop_merge.insert(h, exits[0]);
+            }
+        }
+
+        // Post-dominators on forward CFG (excluding back-edges)
+        let vexit = n;
+        let mut rev_succs = vec![Vec::new(); n + 1];
+        let mut rev_preds = vec![Vec::new(); n + 1];
+        for &u in &rpo {
+            let mut has_fwd = false;
+            for &v in &succs[u] {
+                if !Self::dominates(&idom, 0, v, u) {
+                    rev_succs[v].push(u);
+                    rev_preds[u].push(v);
+                    has_fwd = true;
+                }
+            }
+            if !has_fwd {
+                rev_succs[vexit].push(u);
+                rev_preds[u].push(vexit);
+            }
+        }
+
+        let mut rev_visited = vec![false; n + 1];
+        let mut rev_post = Vec::with_capacity(n + 1);
+        let mut rev_stack: Vec<(usize, usize)> = vec![(vexit, 0)];
+        rev_visited[vexit] = true;
+        while let Some((u, idx)) = rev_stack.last_mut() {
+            let u = *u;
+            if *idx < rev_succs[u].len() {
+                let v = rev_succs[u][*idx];
+                *idx += 1;
+                if !rev_visited[v] {
+                    rev_visited[v] = true;
+                    rev_stack.push((v, 0));
+                }
+            } else {
+                rev_post.push(u);
+                rev_stack.pop();
+            }
+        }
+        let rev_rpo: Vec<usize> = rev_post.into_iter().rev().collect();
+        let mut rev_rpo_pos = vec![usize::MAX; n + 1];
+        for (pos, &b) in rev_rpo.iter().enumerate() {
+            rev_rpo_pos[b] = pos;
+        }
+        let ipdom = Self::compute_idom(n + 1, vexit, &rev_rpo, &rev_rpo_pos, &rev_preds);
+
+        let mut sel_merge: HashMap<usize, usize> = HashMap::new();
+        for &b in &rpo {
+            if let Some(LlvmInst::BrCond {
+                true_bb, false_bb, ..
+            }) = blocks[b].last()
+            {
+                if true_bb != false_bb {
+                    if loop_latches.contains_key(&b) {
+                        if !loop_merge.contains_key(&b) {
+                            let m = ipdom[b];
+                            if m < n {
+                                loop_merge.insert(b, m);
+                            } else {
+                                return Err(ShaderBridgeError::UnsupportedDxil(
+                                    "loop without structured exit in DXIL",
+                                ));
+                            }
+                        }
+                    } else {
+                        let m = ipdom[b];
+                        if m < n {
+                            sel_merge.insert(b, m);
+                        } else {
+                            return Err(ShaderBridgeError::UnsupportedDxil(
+                                "branch without structured merge block in DXIL",
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(Self {
+            rpo,
+            reachable,
+            loop_merge,
+            loop_latches,
+            sel_merge,
+        })
+    }
+}
+
 fn emit_dxil_spirv(
     container: &DxbcContainer<'_>,
     module: &DxilModule,
@@ -1505,7 +1918,7 @@ fn emit_dxil_spirv(
             })
     };
 
-    for inst in &func.insts {
+    for inst in func.all_insts() {
         if let LlvmInst::Call { callee, args, .. } = inst {
             let cname = module
                 .func_names
@@ -1990,9 +2403,28 @@ fn emit_dxil_spirv(
         _ => {}
     }
 
+    let cfg = DxilCfg::analyze(&func.blocks)?;
+
     SpvBuilder::emit(&mut b.body, OP_FUNCTION, &[ty_void, main_fn, 0, ty_fn_void]);
-    let entry_lbl = b.alloc();
-    SpvBuilder::emit(&mut b.body, OP_LABEL, &[entry_lbl]);
+    let fn_header = std::mem::take(&mut b.body);
+
+    let mut bb_lbls: Vec<u32> = vec![0; func.blocks.len()];
+    for &bb in &cfg.rpo {
+        bb_lbls[bb] = b.alloc();
+    }
+
+    // Synthetic continue blocks for self-loops (latch == header) or multi-latch loops
+    let mut synth_cont_lbl: HashMap<usize, u32> = HashMap::new();
+    let mut latch_redirect: HashMap<(usize, usize), usize> = HashMap::new();
+    for (&h, latches) in &cfg.loop_latches {
+        if latches.len() > 1 || latches[0] == h {
+            let clbl = b.alloc();
+            synth_cont_lbl.insert(h, clbl);
+            for &l in latches {
+                latch_redirect.insert((l, h), h);
+            }
+        }
+    }
 
     let mut u32_consts: HashMap<u32, u32> = HashMap::new();
     u32_consts.insert(0, c_u32_0);
@@ -2246,837 +2678,835 @@ fn emit_dxil_spirv(
         }
     };
 
-    for inst in &func.insts {
-        match inst {
-            LlvmInst::BinOp {
+    let mut bb_phis: Vec<Vec<u32>> = vec![Vec::new(); func.blocks.len()];
+    let mut bb_insts: Vec<Vec<u32>> = vec![Vec::new(); func.blocks.len()];
+    let mut bb_term: Vec<Vec<u32>> = vec![Vec::new(); func.blocks.len()];
+    let mut pending_phis: Vec<(usize, u32, SpirvScalarTy, &Vec<(usize, usize)>)> = Vec::new();
+
+    // Pre-allocate SPIR-V IDs for all reachable OpPhi instructions so forward/back-edge
+    // references inside loop bodies resolve to the right ID.
+    for &bb in &cfg.rpo {
+        for inst in &func.blocks[bb] {
+            if let LlvmInst::Phi {
                 res_id,
                 ty,
-                lhs,
-                rhs,
-                opcode,
-            } => {
-                let lv = resolve_val(
-                    *lhs,
-                    &mut vals,
-                    &mut b,
-                    &mut u32_consts,
-                    &mut i32_consts,
-                    &mut f32_consts,
-                )?;
-                let rv = resolve_val(
-                    *rhs,
-                    &mut vals,
-                    &mut b,
-                    &mut u32_consts,
-                    &mut i32_consts,
-                    &mut f32_consts,
-                )?;
-                let (DxilVal::Scalar(l_id, l_ty), DxilVal::Scalar(r_id, r_ty)) = (lv, rv) else {
-                    return Err(ShaderBridgeError::UnsupportedDxil(
-                        "non-scalar BINOP in DXIL",
-                    ));
-                };
-                let is_float =
-                    llvm_ty_to_scalar(*ty) == SpirvScalarTy::F32 || l_ty == SpirvScalarTy::F32;
-                let target_s = if is_float { SpirvScalarTy::F32 } else { l_ty };
-                let l_c = coerce_scalar(&mut b, l_id, l_ty, target_s)?;
-                let r_c = coerce_scalar(&mut b, r_id, r_ty, target_s)?;
-                let spv_ty = spv_ty_for_scalar(target_s);
-                let spv_op = match (*opcode, is_float) {
-                    (0, true) => OP_F_ADD,
-                    (1, true) => OP_F_SUB,
-                    (2, true) => OP_F_MUL,
-                    (4, true) => OP_F_DIV,
-                    (0, false) => OP_I_ADD,
-                    (1, false) => OP_I_SUB,
-                    (2, false) => OP_I_MUL,
-                    (7, false) => OP_SHIFT_LEFT_LOGICAL,
-                    (8, false) => OP_SHIFT_RIGHT_LOGICAL,
-                    (9, false) => OP_SHIFT_RIGHT_ARITHMETIC,
-                    (10, false) => OP_BITWISE_AND,
-                    (11, false) => OP_BITWISE_OR,
-                    (12, false) => OP_BITWISE_XOR,
-                    _ => {
-                        return Err(ShaderBridgeError::UnsupportedDxil(
-                            "unsupported LLVM BINOP opcode in DXIL",
-                        ));
-                    }
-                };
-                let out = b.alloc();
-                SpvBuilder::emit(&mut b.body, spv_op, &[spv_ty, out, l_c, r_c]);
-                vals.insert(*res_id, DxilVal::Scalar(out, target_s));
-            }
-            LlvmInst::Cast {
-                res_id,
-                ty,
-                val,
-                opcode,
-            } => {
-                let sv = resolve_val(
-                    *val,
-                    &mut vals,
-                    &mut b,
-                    &mut u32_consts,
-                    &mut i32_consts,
-                    &mut f32_consts,
-                )?;
-                let DxilVal::Scalar(v_id, v_ty) = sv else {
-                    return Err(ShaderBridgeError::UnsupportedDxil(
-                        "non-scalar CAST in DXIL",
-                    ));
-                };
+                incoming,
+            } = inst
+            {
                 let dst_s = llvm_ty_to_scalar(*ty);
-                let spv_ty = spv_ty_for_scalar(dst_s);
-                let out = match *opcode {
-                    3 => {
-                        let c = coerce_scalar(&mut b, v_id, v_ty, SpirvScalarTy::F32)?;
-                        let o = b.alloc();
-                        SpvBuilder::emit(&mut b.body, OP_CONVERT_F_TO_U, &[ty_u32, o, c]);
-                        o
-                    }
-                    4 => {
-                        let c = coerce_scalar(&mut b, v_id, v_ty, SpirvScalarTy::F32)?;
-                        let o = b.alloc();
-                        SpvBuilder::emit(&mut b.body, OP_CONVERT_F_TO_S, &[ty_i32, o, c]);
-                        o
-                    }
-                    5 => {
-                        let c = coerce_scalar(&mut b, v_id, v_ty, SpirvScalarTy::U32)?;
-                        let o = b.alloc();
-                        SpvBuilder::emit(&mut b.body, OP_CONVERT_U_TO_F, &[ty_f32, o, c]);
-                        o
-                    }
-                    6 => {
-                        let c = coerce_scalar(&mut b, v_id, v_ty, SpirvScalarTy::I32)?;
-                        let o = b.alloc();
-                        SpvBuilder::emit(&mut b.body, OP_CONVERT_S_TO_F, &[ty_f32, o, c]);
-                        o
-                    }
-                    11 => {
-                        if v_ty == dst_s {
-                            v_id
-                        } else {
-                            let o = b.alloc();
-                            SpvBuilder::emit(&mut b.body, OP_BITCAST, &[spv_ty, o, v_id]);
-                            o
-                        }
-                    }
-                    0 | 1 | 2 | 7 | 8 => v_id,
-                    _ => {
-                        return Err(ShaderBridgeError::UnsupportedDxil(
-                            "unsupported LLVM CAST opcode in DXIL",
-                        ));
-                    }
-                };
-                vals.insert(*res_id, DxilVal::Scalar(out, dst_s));
+                let phi_id = b.alloc();
+                vals.insert(*res_id, DxilVal::Scalar(phi_id, dst_s));
+                pending_phis.push((bb, phi_id, dst_s, incoming));
             }
-            LlvmInst::Cmp {
-                res_id,
-                lhs,
-                rhs,
-                pred,
-            } => {
-                let lv = resolve_val(
-                    *lhs,
-                    &mut vals,
-                    &mut b,
-                    &mut u32_consts,
-                    &mut i32_consts,
-                    &mut f32_consts,
-                )?;
-                let rv = resolve_val(
-                    *rhs,
-                    &mut vals,
-                    &mut b,
-                    &mut u32_consts,
-                    &mut i32_consts,
-                    &mut f32_consts,
-                )?;
-                let (DxilVal::Scalar(l_id, l_ty), DxilVal::Scalar(r_id, r_ty)) = (lv, rv) else {
-                    return Err(ShaderBridgeError::UnsupportedDxil("non-scalar CMP in DXIL"));
-                };
-                let (op, target_s) = match *pred {
-                    1 => (OP_F_ORD_EQUAL, SpirvScalarTy::F32),
-                    2 => (OP_F_ORD_GREATER_THAN, SpirvScalarTy::F32),
-                    3 => (OP_F_ORD_GREATER_THAN_EQUAL, SpirvScalarTy::F32),
-                    4 => (OP_F_ORD_LESS_THAN, SpirvScalarTy::F32),
-                    5 => (OP_F_ORD_LESS_THAN_EQUAL, SpirvScalarTy::F32),
-                    6 => (OP_F_ORD_NOT_EQUAL, SpirvScalarTy::F32),
-                    9 => (OP_F_UNORD_EQUAL, SpirvScalarTy::F32),
-                    10 => (OP_F_UNORD_GREATER_THAN, SpirvScalarTy::F32),
-                    11 => (OP_F_UNORD_GREATER_THAN_EQUAL, SpirvScalarTy::F32),
-                    12 => (OP_F_UNORD_LESS_THAN, SpirvScalarTy::F32),
-                    13 => (OP_F_UNORD_LESS_THAN_EQUAL, SpirvScalarTy::F32),
-                    14 => (OP_F_UNORD_NOT_EQUAL, SpirvScalarTy::F32),
-                    32 => (OP_I_EQUAL, SpirvScalarTy::U32),
-                    33 => (OP_I_NOT_EQUAL, SpirvScalarTy::U32),
-                    34 => (OP_U_GREATER_THAN, SpirvScalarTy::U32),
-                    35 => (OP_U_GREATER_THAN_EQUAL, SpirvScalarTy::U32),
-                    36 => (OP_U_LESS_THAN, SpirvScalarTy::U32),
-                    37 => (OP_U_LESS_THAN_EQUAL, SpirvScalarTy::U32),
-                    38 => (OP_S_GREATER_THAN, SpirvScalarTy::I32),
-                    39 => (OP_S_GREATER_THAN_EQUAL, SpirvScalarTy::I32),
-                    40 => (OP_S_LESS_THAN, SpirvScalarTy::I32),
-                    41 => (OP_S_LESS_THAN_EQUAL, SpirvScalarTy::I32),
-                    _ => {
-                        return Err(ShaderBridgeError::UnsupportedDxil(
-                            "unsupported CMP predicate in DXIL",
-                        ));
-                    }
-                };
-                let l_c = coerce_scalar(&mut b, l_id, l_ty, target_s)?;
-                let r_c = coerce_scalar(&mut b, r_id, r_ty, target_s)?;
-                let out = b.alloc();
-                SpvBuilder::emit(&mut b.body, op, &[ty_bool, out, l_c, r_c]);
-                vals.insert(*res_id, DxilVal::Scalar(out, SpirvScalarTy::Bool));
-            }
-            LlvmInst::Select {
-                res_id,
-                ty,
-                cond,
-                t_val,
-                f_val,
-            } => {
-                let cv = resolve_val(
-                    *cond,
-                    &mut vals,
-                    &mut b,
-                    &mut u32_consts,
-                    &mut i32_consts,
-                    &mut f32_consts,
-                )?;
-                let tv = resolve_val(
-                    *t_val,
-                    &mut vals,
-                    &mut b,
-                    &mut u32_consts,
-                    &mut i32_consts,
-                    &mut f32_consts,
-                )?;
-                let fv = resolve_val(
-                    *f_val,
-                    &mut vals,
-                    &mut b,
-                    &mut u32_consts,
-                    &mut i32_consts,
-                    &mut f32_consts,
-                )?;
-                let (
-                    DxilVal::Scalar(c_id, SpirvScalarTy::Bool),
-                    DxilVal::Scalar(t_id, t_s),
-                    DxilVal::Scalar(f_id, f_s),
-                ) = (cv, tv, fv)
-                else {
-                    return Err(ShaderBridgeError::UnsupportedDxil(
-                        "non-scalar SELECT in DXIL",
-                    ));
-                };
-                let dst_s = llvm_ty_to_scalar(*ty);
-                let t_c = coerce_scalar(&mut b, t_id, t_s, dst_s)?;
-                let f_c = coerce_scalar(&mut b, f_id, f_s, dst_s)?;
-                let spv_ty = spv_ty_for_scalar(dst_s);
-                let out = b.alloc();
-                SpvBuilder::emit(&mut b.body, OP_SELECT, &[spv_ty, out, c_id, t_c, f_c]);
-                vals.insert(*res_id, DxilVal::Scalar(out, dst_s));
-            }
-            LlvmInst::ExtractVal { res_id, agg, idx } => {
-                let av = vals.get(agg).ok_or(ShaderBridgeError::Malformed(
-                    "extractvalue on missing aggregate",
-                ))?;
-                let DxilVal::Aggregate(fields) = av else {
-                    return Err(ShaderBridgeError::Malformed(
-                        "extractvalue on non-aggregate",
-                    ));
-                };
-                let (fid, fs) = *fields.get(*idx).ok_or(ShaderBridgeError::Malformed(
-                    "extractvalue index out of range",
-                ))?;
-                vals.insert(*res_id, DxilVal::Scalar(fid, fs));
-            }
-            LlvmInst::Gep {
-                res_id,
-                ptr,
-                indices,
-            } => {
-                if indices.len() != 2 {
-                    return Err(ShaderBridgeError::UnsupportedDxil(
-                        "only 2-index GEP [0, i] into global arrays is supported in DXIL",
-                    ));
-                }
-                let first_zero = match module.global_consts.get(&indices[0]) {
-                    Some(LlvmConst::Null(_)) | Some(LlvmConst::Int(_, 0)) => true,
-                    Some(_) => false,
-                    None => matches!(
-                        func.consts.get(&indices[0]),
-                        Some(LlvmConst::Null(_)) | Some(LlvmConst::Int(_, 0))
-                    ),
-                };
-                if !first_zero {
-                    return Err(ShaderBridgeError::UnsupportedDxil(
-                        "non-zero base GEP index is not supported in DXIL",
-                    ));
-                }
-                gep_targets.insert(*res_id, (*ptr, indices[1]));
-            }
-            LlvmInst::Load { res_id, ty, ptr } => {
-                if llvm_ty_to_scalar(*ty) != SpirvScalarTy::F32 {
-                    return Err(ShaderBridgeError::UnsupportedDxil(
-                        "only scalar f32 loads from global arrays are supported in DXIL",
-                    ));
-                }
-                let (gv_id, idx_vid) =
-                    gep_targets
-                        .get(ptr)
-                        .copied()
-                        .ok_or(ShaderBridgeError::UnsupportedDxil(
-                            "unsupported load pointer in DXIL",
-                        ))?;
-                let (spv_var_id, ptr_priv_elem) = if let Some(&cached) =
-                    global_spv_arrays.get(&gv_id)
-                {
-                    cached
-                } else {
-                    let init_id = *module.global_vars.get(&gv_id).ok_or(
-                        ShaderBridgeError::UnsupportedDxil(
-                            "load from uninitialized global in DXIL",
-                        ),
+        }
+    }
+
+    for &bb in &cfg.rpo {
+        b.body.clear();
+        let mut terminated = false;
+        for inst in &func.blocks[bb] {
+            match inst {
+                LlvmInst::BinOp {
+                    res_id,
+                    ty,
+                    lhs,
+                    rhs,
+                    opcode,
+                } => {
+                    let lv = resolve_val(
+                        *lhs,
+                        &mut vals,
+                        &mut b,
+                        &mut u32_consts,
+                        &mut i32_consts,
+                        &mut f32_consts,
                     )?;
-                    let init_c = module.global_consts.get(&init_id).ok_or(
-                        ShaderBridgeError::UnsupportedDxil("missing global initializer constant"),
+                    let rv = resolve_val(
+                        *rhs,
+                        &mut vals,
+                        &mut b,
+                        &mut u32_consts,
+                        &mut i32_consts,
+                        &mut f32_consts,
                     )?;
-                    let f32_bits: Vec<u32> = match init_c {
-                        LlvmConst::Data(raw) => raw.iter().map(|&v| v as u32).collect(),
-                        LlvmConst::Aggregate(elem_ids) => {
-                            let mut out = Vec::with_capacity(elem_ids.len());
-                            for eid in elem_ids {
-                                match module.global_consts.get(eid) {
-                                    Some(LlvmConst::Float(bits)) => out.push(*bits),
-                                    Some(LlvmConst::Null(_)) => out.push(0),
-                                    _ => {
-                                        return Err(ShaderBridgeError::UnsupportedDxil(
-                                            "non-float element in global array initializer",
-                                        ));
-                                    }
-                                }
-                            }
-                            out
-                        }
+                    let (DxilVal::Scalar(l_id, l_ty), DxilVal::Scalar(r_id, r_ty)) = (lv, rv)
+                    else {
+                        return Err(ShaderBridgeError::UnsupportedDxil(
+                            "non-scalar BINOP in DXIL",
+                        ));
+                    };
+                    let is_float =
+                        llvm_ty_to_scalar(*ty) == SpirvScalarTy::F32 || l_ty == SpirvScalarTy::F32;
+                    let target_s = if is_float {
+                        SpirvScalarTy::F32
+                    } else if matches!(*opcode, 3 | 5) {
+                        SpirvScalarTy::U32
+                    } else if matches!(*opcode, 4 | 6) {
+                        SpirvScalarTy::I32
+                    } else {
+                        l_ty
+                    };
+                    let l_c = coerce_scalar(&mut b, l_id, l_ty, target_s)?;
+                    let r_c = coerce_scalar(&mut b, r_id, r_ty, target_s)?;
+                    let spv_ty = spv_ty_for_scalar(target_s);
+                    let spv_op = match (*opcode, is_float) {
+                        (0, true) => OP_F_ADD,
+                        (1, true) => OP_F_SUB,
+                        (2, true) => OP_F_MUL,
+                        (4, true) => OP_F_DIV,
+                        (6, true) => OP_F_REM,
+                        (0, false) => OP_I_ADD,
+                        (1, false) => OP_I_SUB,
+                        (2, false) => OP_I_MUL,
+                        (3, false) => OP_U_DIV,
+                        (4, false) => OP_S_DIV,
+                        (5, false) => OP_U_MOD,
+                        (6, false) => OP_S_REM,
+                        (7, false) => OP_SHIFT_LEFT_LOGICAL,
+                        (8, false) => OP_SHIFT_RIGHT_LOGICAL,
+                        (9, false) => OP_SHIFT_RIGHT_ARITHMETIC,
+                        (10, false) => OP_BITWISE_AND,
+                        (11, false) => OP_BITWISE_OR,
+                        (12, false) => OP_BITWISE_XOR,
                         _ => {
                             return Err(ShaderBridgeError::UnsupportedDxil(
-                                "unsupported global array initializer",
+                                "unsupported LLVM BINOP opcode in DXIL",
                             ));
                         }
                     };
-                    if f32_bits.is_empty() {
-                        return Err(ShaderBridgeError::Malformed("empty global array"));
-                    }
-                    let len_c = get_u32_const(&mut b, &mut u32_consts, f32_bits.len() as u32);
-                    let arr_ty = b.alloc();
-                    SpvBuilder::emit(&mut b.types_consts, OP_TYPE_ARRAY, &[arr_ty, ty_f32, len_c]);
-                    let mut elem_consts = Vec::with_capacity(f32_bits.len() + 2);
-                    let comp_id = b.alloc();
-                    elem_consts.push(arr_ty);
-                    elem_consts.push(comp_id);
-                    for bits in f32_bits {
-                        elem_consts.push(get_f32_const(&mut b, &mut f32_consts, bits));
-                    }
-                    SpvBuilder::emit(&mut b.types_consts, OP_CONSTANT_COMPOSITE, &elem_consts);
-                    let ptr_priv_arr = b.alloc();
-                    SpvBuilder::emit(
-                        &mut b.types_consts,
-                        OP_TYPE_POINTER,
-                        &[ptr_priv_arr, SC_PRIVATE, arr_ty],
-                    );
-                    let ptr_priv_f32 = b.alloc();
-                    SpvBuilder::emit(
-                        &mut b.types_consts,
-                        OP_TYPE_POINTER,
-                        &[ptr_priv_f32, SC_PRIVATE, ty_f32],
-                    );
-                    let var_id = b.alloc();
-                    SpvBuilder::emit(
-                        &mut b.types_consts,
-                        OP_VARIABLE,
-                        &[ptr_priv_arr, var_id, SC_PRIVATE, comp_id],
-                    );
-                    iface_vars.push(var_id);
-                    global_spv_arrays.insert(gv_id, (var_id, ptr_priv_f32));
-                    (var_id, ptr_priv_f32)
-                };
-                let idx_v = resolve_val(
-                    idx_vid,
-                    &mut vals,
-                    &mut b,
-                    &mut u32_consts,
-                    &mut i32_consts,
-                    &mut f32_consts,
-                )?;
-                let DxilVal::Scalar(idx_id, idx_s) = idx_v else {
-                    return Err(ShaderBridgeError::Malformed("non-scalar GEP index"));
-                };
-                let idx_u32 = coerce_scalar(&mut b, idx_id, idx_s, SpirvScalarTy::U32)?;
-                let elem_ptr = b.alloc();
-                SpvBuilder::emit(
-                    &mut b.body,
-                    OP_ACCESS_CHAIN,
-                    &[ptr_priv_elem, elem_ptr, spv_var_id, idx_u32],
-                );
-                let loaded = b.alloc();
-                SpvBuilder::emit(&mut b.body, OP_LOAD, &[ty_f32, loaded, elem_ptr]);
-                let dst_s = llvm_ty_to_scalar(*ty);
-                let final_id = coerce_scalar(&mut b, loaded, SpirvScalarTy::F32, dst_s)?;
-                vals.insert(*res_id, DxilVal::Scalar(final_id, dst_s));
-            }
-            LlvmInst::Call {
-                res_id,
-                ty,
-                callee,
-                args,
-            } => {
-                let cname = module
-                    .func_names
-                    .get(callee)
-                    .map(String::as_str)
-                    .unwrap_or("");
-                if !cname.starts_with("dx.op.") {
-                    return Err(ShaderBridgeError::UnsupportedDxil(
-                        "non-dx.op function call in DXIL",
-                    ));
+                    let out = b.alloc();
+                    SpvBuilder::emit(&mut b.body, spv_op, &[spv_ty, out, l_c, r_c]);
+                    vals.insert(*res_id, DxilVal::Scalar(out, target_s));
                 }
-                let dxop = args
-                    .first()
-                    .and_then(|&a| get_const_u32(a))
-                    .ok_or(ShaderBridgeError::Malformed("dx.op call missing opcode"))?;
-                match dxop {
-                    DXOP_LOAD_INPUT => {
-                        let sig_id = args.get(1).and_then(|&a| get_const_u32(a)).unwrap_or(0);
-                        let col = args.get(3).and_then(|&a| get_const_u32(a)).unwrap_or(0);
-                        let reg = container
-                            .inputs
-                            .get(sig_id as usize)
-                            .map_or(sig_id, |e| e.register);
-                        let iv = *input_vars
-                            .get(&reg)
-                            .ok_or(ShaderBridgeError::Malformed("undeclared DXIL input"))?;
-                        let dst_s = llvm_ty_to_scalar(*ty);
-                        if scalar_input_regs.contains(&reg) {
-                            let raw_u32 = b.alloc();
-                            SpvBuilder::emit(&mut b.body, OP_LOAD, &[ty_u32, raw_u32, iv]);
-                            let final_id =
-                                coerce_scalar(&mut b, raw_u32, SpirvScalarTy::U32, dst_s)?;
-                            vals.insert(*res_id, DxilVal::Scalar(final_id, dst_s));
-                        } else {
-                            let vec = b.alloc();
-                            SpvBuilder::emit(&mut b.body, OP_LOAD, &[ty_v4f32, vec, iv]);
-                            let comp = b.alloc();
+                LlvmInst::Cast {
+                    res_id,
+                    ty,
+                    val,
+                    opcode,
+                } => {
+                    let sv = resolve_val(
+                        *val,
+                        &mut vals,
+                        &mut b,
+                        &mut u32_consts,
+                        &mut i32_consts,
+                        &mut f32_consts,
+                    )?;
+                    let DxilVal::Scalar(v_id, v_ty) = sv else {
+                        return Err(ShaderBridgeError::UnsupportedDxil(
+                            "non-scalar CAST in DXIL",
+                        ));
+                    };
+                    let dst_s = llvm_ty_to_scalar(*ty);
+                    let spv_ty = spv_ty_for_scalar(dst_s);
+                    let out = match *opcode {
+                        3 => {
+                            let c = coerce_scalar(&mut b, v_id, v_ty, SpirvScalarTy::F32)?;
+                            let o = b.alloc();
+                            SpvBuilder::emit(&mut b.body, OP_CONVERT_F_TO_U, &[ty_u32, o, c]);
+                            o
+                        }
+                        4 => {
+                            let c = coerce_scalar(&mut b, v_id, v_ty, SpirvScalarTy::F32)?;
+                            let o = b.alloc();
+                            SpvBuilder::emit(&mut b.body, OP_CONVERT_F_TO_S, &[ty_i32, o, c]);
+                            o
+                        }
+                        5 => {
+                            let c = coerce_scalar(&mut b, v_id, v_ty, SpirvScalarTy::U32)?;
+                            let o = b.alloc();
+                            SpvBuilder::emit(&mut b.body, OP_CONVERT_U_TO_F, &[ty_f32, o, c]);
+                            o
+                        }
+                        6 => {
+                            let c = coerce_scalar(&mut b, v_id, v_ty, SpirvScalarTy::I32)?;
+                            let o = b.alloc();
+                            SpvBuilder::emit(&mut b.body, OP_CONVERT_S_TO_F, &[ty_f32, o, c]);
+                            o
+                        }
+                        11 => {
+                            if v_ty == dst_s {
+                                v_id
+                            } else {
+                                let o = b.alloc();
+                                SpvBuilder::emit(&mut b.body, OP_BITCAST, &[spv_ty, o, v_id]);
+                                o
+                            }
+                        }
+                        0 if dst_s == SpirvScalarTy::Bool && v_ty != SpirvScalarTy::Bool => {
+                            let one = get_i32_const(&mut b, &mut i32_consts, 1);
+                            let v_i = coerce_scalar(&mut b, v_id, v_ty, SpirvScalarTy::I32)?;
+                            let masked = b.alloc();
                             SpvBuilder::emit(
                                 &mut b.body,
-                                OP_COMPOSITE_EXTRACT,
-                                &[ty_f32, comp, vec, col],
+                                OP_BITWISE_AND,
+                                &[ty_i32, masked, v_i, one],
                             );
-                            let final_id = coerce_scalar(&mut b, comp, SpirvScalarTy::F32, dst_s)?;
-                            vals.insert(*res_id, DxilVal::Scalar(final_id, dst_s));
-                        }
-                    }
-                    DXOP_STORE_OUTPUT => {
-                        let sig_id = args.get(1).and_then(|&a| get_const_u32(a)).unwrap_or(0);
-                        let col = args.get(3).and_then(|&a| get_const_u32(a)).unwrap_or(0);
-                        let val_vid = *args
-                            .get(4)
-                            .ok_or(ShaderBridgeError::Malformed("storeOutput missing value"))?;
-                        let sv = resolve_val(
-                            val_vid,
-                            &mut vals,
-                            &mut b,
-                            &mut u32_consts,
-                            &mut i32_consts,
-                            &mut f32_consts,
-                        )?;
-                        let DxilVal::Scalar(v_id, v_s) = sv else {
-                            return Err(ShaderBridgeError::Malformed("storeOutput non-scalar"));
-                        };
-                        let f_val = coerce_scalar(&mut b, v_id, v_s, SpirvScalarTy::F32)?;
-                        let reg = container
-                            .outputs
-                            .get(sig_id as usize)
-                            .map_or(sig_id, |e| e.register);
-                        let ov = *output_vars
-                            .get(&reg)
-                            .ok_or(ShaderBridgeError::Malformed("undeclared DXIL output"))?;
-                        let col_const = get_u32_const(&mut b, &mut u32_consts, col);
-                        let ptr = b.alloc();
-                        SpvBuilder::emit(
-                            &mut b.body,
-                            OP_ACCESS_CHAIN,
-                            &[ptr_out_f32, ptr, ov, col_const],
-                        );
-                        SpvBuilder::emit(&mut b.body, OP_STORE, &[ptr, f_val]);
-                    }
-                    DXOP_CREATE_HANDLE => {
-                        let class = args.get(1).and_then(|&a| get_const_u32(a)).unwrap_or(0) as u8;
-                        let range_id = args.get(2).and_then(|&a| get_const_u32(a)).unwrap_or(0);
-                        let reg = module
-                            .resources
-                            .iter()
-                            .find(|r| r.class == class && r.range_id == range_id)
-                            .map_or(range_id, |r| r.register);
-                        vals.insert(
-                            *res_id,
-                            DxilVal::Handle {
-                                class,
-                                register: reg,
-                            },
-                        );
-                    }
-                    DXOP_CBUFFER_LOAD_LEGACY => {
-                        let h_vid = *args.get(1).ok_or(ShaderBridgeError::Malformed(
-                            "cbufferLoadLegacy missing handle",
-                        ))?;
-                        let DxilVal::Handle { register, .. } = vals
-                            .get(&h_vid)
-                            .cloned()
-                            .ok_or(ShaderBridgeError::Malformed("cbufferLoadLegacy bad handle"))?
-                        else {
-                            return Err(ShaderBridgeError::Malformed("expected handle"));
-                        };
-                        let cb_src = cbv_sources.get(&register).copied().ok_or(
-                            ShaderBridgeError::Unsupported("CBV slot not mapped in root signature"),
-                        )?;
-                        let reg_idx = args.get(2).and_then(|&a| get_const_u32(a)).unwrap_or(0);
-                        let cb_base = load_buffer_base_va(&mut b, cb_src, &mut u32_consts);
-                        let elem_addr = if reg_idx == 0 {
-                            cb_base
-                        } else {
-                            let off_c =
-                                get_u32_const(&mut b, &mut u32_consts, reg_idx.saturating_mul(16));
-                            add_u64_offset(&mut b, cb_base, off_c)
-                        };
-                        let elem_ptr = b.alloc();
-                        SpvBuilder::emit(
-                            &mut b.body,
-                            OP_BITCAST,
-                            &[ptr_psb_v4f32, elem_ptr, elem_addr],
-                        );
-                        let vec = b.alloc();
-                        SpvBuilder::emit(
-                            &mut b.body,
-                            OP_LOAD,
-                            &[ty_v4f32, vec, elem_ptr, MEM_ACCESS_ALIGNED, 16],
-                        );
-                        let mut fields = Vec::with_capacity(4);
-                        for ch in 0..4 {
-                            let c = b.alloc();
+                            let o = b.alloc();
                             SpvBuilder::emit(
                                 &mut b.body,
-                                OP_COMPOSITE_EXTRACT,
-                                &[ty_f32, c, vec, ch],
+                                OP_I_NOT_EQUAL,
+                                &[ty_bool, o, masked, c_i32_0],
                             );
-                            fields.push((c, SpirvScalarTy::F32));
+                            o
                         }
-                        vals.insert(*res_id, DxilVal::Aggregate(fields));
+                        1 | 2 if v_ty == SpirvScalarTy::Bool && dst_s != SpirvScalarTy::Bool => {
+                            let true_val = if *opcode == 1 { 1 } else { -1 };
+                            let tv = get_i32_const(&mut b, &mut i32_consts, true_val);
+                            let fv = c_i32_0;
+                            let sel = b.alloc();
+                            SpvBuilder::emit(&mut b.body, OP_SELECT, &[ty_i32, sel, v_id, tv, fv]);
+                            coerce_scalar(&mut b, sel, SpirvScalarTy::I32, dst_s)?
+                        }
+                        0 | 1 | 2 | 7 | 8 => v_id,
+                        _ => {
+                            return Err(ShaderBridgeError::UnsupportedDxil(
+                                "unsupported LLVM CAST opcode in DXIL",
+                            ));
+                        }
+                    };
+                    vals.insert(*res_id, DxilVal::Scalar(out, dst_s));
+                }
+                LlvmInst::Cmp {
+                    res_id,
+                    lhs,
+                    rhs,
+                    pred,
+                } => {
+                    let lv = resolve_val(
+                        *lhs,
+                        &mut vals,
+                        &mut b,
+                        &mut u32_consts,
+                        &mut i32_consts,
+                        &mut f32_consts,
+                    )?;
+                    let rv = resolve_val(
+                        *rhs,
+                        &mut vals,
+                        &mut b,
+                        &mut u32_consts,
+                        &mut i32_consts,
+                        &mut f32_consts,
+                    )?;
+                    let (DxilVal::Scalar(l_id, l_ty), DxilVal::Scalar(r_id, r_ty)) = (lv, rv)
+                    else {
+                        return Err(ShaderBridgeError::UnsupportedDxil("non-scalar CMP in DXIL"));
+                    };
+                    let (op, target_s) = match *pred {
+                        1 => (OP_F_ORD_EQUAL, SpirvScalarTy::F32),
+                        2 => (OP_F_ORD_GREATER_THAN, SpirvScalarTy::F32),
+                        3 => (OP_F_ORD_GREATER_THAN_EQUAL, SpirvScalarTy::F32),
+                        4 => (OP_F_ORD_LESS_THAN, SpirvScalarTy::F32),
+                        5 => (OP_F_ORD_LESS_THAN_EQUAL, SpirvScalarTy::F32),
+                        6 => (OP_F_ORD_NOT_EQUAL, SpirvScalarTy::F32),
+                        9 => (OP_F_UNORD_EQUAL, SpirvScalarTy::F32),
+                        10 => (OP_F_UNORD_GREATER_THAN, SpirvScalarTy::F32),
+                        11 => (OP_F_UNORD_GREATER_THAN_EQUAL, SpirvScalarTy::F32),
+                        12 => (OP_F_UNORD_LESS_THAN, SpirvScalarTy::F32),
+                        13 => (OP_F_UNORD_LESS_THAN_EQUAL, SpirvScalarTy::F32),
+                        14 => (OP_F_UNORD_NOT_EQUAL, SpirvScalarTy::F32),
+                        32 => (OP_I_EQUAL, SpirvScalarTy::U32),
+                        33 => (OP_I_NOT_EQUAL, SpirvScalarTy::U32),
+                        34 => (OP_U_GREATER_THAN, SpirvScalarTy::U32),
+                        35 => (OP_U_GREATER_THAN_EQUAL, SpirvScalarTy::U32),
+                        36 => (OP_U_LESS_THAN, SpirvScalarTy::U32),
+                        37 => (OP_U_LESS_THAN_EQUAL, SpirvScalarTy::U32),
+                        38 => (OP_S_GREATER_THAN, SpirvScalarTy::I32),
+                        39 => (OP_S_GREATER_THAN_EQUAL, SpirvScalarTy::I32),
+                        40 => (OP_S_LESS_THAN, SpirvScalarTy::I32),
+                        41 => (OP_S_LESS_THAN_EQUAL, SpirvScalarTy::I32),
+                        _ => {
+                            return Err(ShaderBridgeError::UnsupportedDxil(
+                                "unsupported CMP predicate in DXIL",
+                            ));
+                        }
+                    };
+                    let l_c = coerce_scalar(&mut b, l_id, l_ty, target_s)?;
+                    let r_c = coerce_scalar(&mut b, r_id, r_ty, target_s)?;
+                    let out = b.alloc();
+                    SpvBuilder::emit(&mut b.body, op, &[ty_bool, out, l_c, r_c]);
+                    vals.insert(*res_id, DxilVal::Scalar(out, SpirvScalarTy::Bool));
+                }
+                LlvmInst::Select {
+                    res_id,
+                    ty,
+                    cond,
+                    t_val,
+                    f_val,
+                } => {
+                    let cv = resolve_val(
+                        *cond,
+                        &mut vals,
+                        &mut b,
+                        &mut u32_consts,
+                        &mut i32_consts,
+                        &mut f32_consts,
+                    )?;
+                    let tv = resolve_val(
+                        *t_val,
+                        &mut vals,
+                        &mut b,
+                        &mut u32_consts,
+                        &mut i32_consts,
+                        &mut f32_consts,
+                    )?;
+                    let fv = resolve_val(
+                        *f_val,
+                        &mut vals,
+                        &mut b,
+                        &mut u32_consts,
+                        &mut i32_consts,
+                        &mut f32_consts,
+                    )?;
+                    let (
+                        DxilVal::Scalar(c_id, SpirvScalarTy::Bool),
+                        DxilVal::Scalar(t_id, t_s),
+                        DxilVal::Scalar(f_id, f_s),
+                    ) = (cv, tv, fv)
+                    else {
+                        return Err(ShaderBridgeError::UnsupportedDxil(
+                            "non-scalar SELECT in DXIL",
+                        ));
+                    };
+                    let dst_s = llvm_ty_to_scalar(*ty);
+                    let t_c = coerce_scalar(&mut b, t_id, t_s, dst_s)?;
+                    let f_c = coerce_scalar(&mut b, f_id, f_s, dst_s)?;
+                    let spv_ty = spv_ty_for_scalar(dst_s);
+                    let out = b.alloc();
+                    SpvBuilder::emit(&mut b.body, OP_SELECT, &[spv_ty, out, c_id, t_c, f_c]);
+                    vals.insert(*res_id, DxilVal::Scalar(out, dst_s));
+                }
+                LlvmInst::ExtractVal { res_id, agg, idx } => {
+                    let av = vals.get(agg).ok_or(ShaderBridgeError::Malformed(
+                        "extractvalue on missing aggregate",
+                    ))?;
+                    let DxilVal::Aggregate(fields) = av else {
+                        return Err(ShaderBridgeError::Malformed(
+                            "extractvalue on non-aggregate",
+                        ));
+                    };
+                    let (fid, fs) = *fields.get(*idx).ok_or(ShaderBridgeError::Malformed(
+                        "extractvalue index out of range",
+                    ))?;
+                    vals.insert(*res_id, DxilVal::Scalar(fid, fs));
+                }
+                LlvmInst::Gep {
+                    res_id,
+                    ptr,
+                    indices,
+                } => {
+                    if indices.len() != 2 {
+                        return Err(ShaderBridgeError::UnsupportedDxil(
+                            "only 2-index GEP [0, i] into global arrays is supported in DXIL",
+                        ));
                     }
-                    DXOP_SAMPLE => {
-                        let srv_vid = *args
-                            .get(1)
-                            .ok_or(ShaderBridgeError::Malformed("sample missing SRV"))?;
-                        let samp_vid = *args
-                            .get(2)
-                            .ok_or(ShaderBridgeError::Malformed("sample missing sampler"))?;
-                        let (
-                            DxilVal::Handle {
-                                register: srv_reg, ..
-                            },
-                            DxilVal::Handle {
-                                register: samp_reg, ..
-                            },
-                        ) = (
-                            vals.get(&srv_vid)
-                                .cloned()
-                                .ok_or(ShaderBridgeError::Malformed("sample bad SRV"))?,
-                            vals.get(&samp_vid)
-                                .cloned()
-                                .ok_or(ShaderBridgeError::Malformed("sample bad sampler"))?,
-                        )
-                        else {
-                            return Err(ShaderBridgeError::Malformed("sample expected handles"));
-                        };
-                        let srv_slot = srv_sources.get(&srv_reg).copied().ok_or(
-                            ShaderBridgeError::Unsupported("SRV slot not mapped in root signature"),
-                        )?;
-                        let samp_src = sampler_sources.get(&samp_reg).copied().ok_or(
-                            ShaderBridgeError::Unsupported(
-                                "sampler slot not mapped in root signature",
+                    let first_zero = match module.global_consts.get(&indices[0]) {
+                        Some(LlvmConst::Null(_)) | Some(LlvmConst::Int(_, 0)) => true,
+                        Some(_) => false,
+                        None => matches!(
+                            func.consts.get(&indices[0]),
+                            Some(LlvmConst::Null(_)) | Some(LlvmConst::Int(_, 0))
+                        ),
+                    };
+                    if !first_zero {
+                        return Err(ShaderBridgeError::UnsupportedDxil(
+                            "non-zero base GEP index is not supported in DXIL",
+                        ));
+                    }
+                    gep_targets.insert(*res_id, (*ptr, indices[1]));
+                }
+                LlvmInst::Load { res_id, ty, ptr } => {
+                    if llvm_ty_to_scalar(*ty) != SpirvScalarTy::F32 {
+                        return Err(ShaderBridgeError::UnsupportedDxil(
+                            "only scalar f32 loads from global arrays are supported in DXIL",
+                        ));
+                    }
+                    let (gv_id, idx_vid) =
+                        gep_targets
+                            .get(ptr)
+                            .copied()
+                            .ok_or(ShaderBridgeError::UnsupportedDxil(
+                                "unsupported load pointer in DXIL",
+                            ))?;
+                    let (spv_var_id, ptr_priv_elem) = if let Some(&cached) =
+                        global_spv_arrays.get(&gv_id)
+                    {
+                        cached
+                    } else {
+                        let init_id = *module.global_vars.get(&gv_id).ok_or(
+                            ShaderBridgeError::UnsupportedDxil(
+                                "load from uninitialized global in DXIL",
                             ),
                         )?;
-                        let u_vid = *args
-                            .get(3)
-                            .ok_or(ShaderBridgeError::Malformed("sample missing u"))?;
-                        let v_vid = *args
-                            .get(4)
-                            .ok_or(ShaderBridgeError::Malformed("sample missing v"))?;
-                        let (DxilVal::Scalar(u_id, u_s), DxilVal::Scalar(v_id, v_s)) = (
-                            resolve_val(
-                                u_vid,
-                                &mut vals,
-                                &mut b,
-                                &mut u32_consts,
-                                &mut i32_consts,
-                                &mut f32_consts,
-                            )?,
-                            resolve_val(
-                                v_vid,
-                                &mut vals,
-                                &mut b,
-                                &mut u32_consts,
-                                &mut i32_consts,
-                                &mut f32_consts,
-                            )?,
-                        ) else {
-                            return Err(ShaderBridgeError::Malformed("sample non-scalar coord"));
+                        let init_c = module.global_consts.get(&init_id).ok_or(
+                            ShaderBridgeError::UnsupportedDxil(
+                                "missing global initializer constant",
+                            ),
+                        )?;
+                        let f32_bits: Vec<u32> = match init_c {
+                            LlvmConst::Data(raw) => raw.iter().map(|&v| v as u32).collect(),
+                            LlvmConst::Aggregate(elem_ids) => {
+                                let mut out = Vec::with_capacity(elem_ids.len());
+                                for eid in elem_ids {
+                                    match module.global_consts.get(eid) {
+                                        Some(LlvmConst::Float(bits)) => out.push(*bits),
+                                        Some(LlvmConst::Null(_)) => out.push(0),
+                                        _ => {
+                                            return Err(ShaderBridgeError::UnsupportedDxil(
+                                                "non-float element in global array initializer",
+                                            ));
+                                        }
+                                    }
+                                }
+                                out
+                            }
+                            _ => {
+                                return Err(ShaderBridgeError::UnsupportedDxil(
+                                    "unsupported global array initializer",
+                                ));
+                            }
                         };
-                        let u_f = coerce_scalar(&mut b, u_id, u_s, SpirvScalarTy::F32)?;
-                        let v_f = coerce_scalar(&mut b, v_id, v_s, SpirvScalarTy::F32)?;
-                        let uv = b.alloc();
+                        if f32_bits.is_empty() {
+                            return Err(ShaderBridgeError::Malformed("empty global array"));
+                        }
+                        let len_c = get_u32_const(&mut b, &mut u32_consts, f32_bits.len() as u32);
+                        let arr_ty = b.alloc();
                         SpvBuilder::emit(
-                            &mut b.body,
-                            OP_COMPOSITE_CONSTRUCT,
-                            &[ty_v2f32, uv, u_f, v_f],
+                            &mut b.types_consts,
+                            OP_TYPE_ARRAY,
+                            &[arr_ty, ty_f32, len_c],
                         );
-
-                        let images_var = images_arr_var
-                            .ok_or(ShaderBridgeError::Malformed("missing images array"))?;
-                        let samplers_var = samplers_arr_var
-                            .ok_or(ShaderBridgeError::Malformed("missing samplers array"))?;
-
-                        let load_desc_idx =
-                            |b: &mut SpvBuilder,
-                             src: BufferSource,
-                             u32_consts: &mut HashMap<u32, u32>|
-                             -> Result<u32, ShaderBridgeError> {
-                                let BufferSource::TableSlot {
-                                    member_idx,
-                                    byte_offset,
-                                } = src
-                                else {
-                                    return Err(ShaderBridgeError::Unsupported(
-                                        "texture/sampler requires descriptor table",
-                                    ));
-                                };
-                                let m_const = get_u32_const(b, u32_consts, member_idx as u32);
-                                let pc_ptr = b.alloc();
-                                SpvBuilder::emit(
-                                    &mut b.body,
-                                    OP_ACCESS_CHAIN,
-                                    &[ptr_pc_v2u32, pc_ptr, var_pc, m_const],
-                                );
-                                let base = b.alloc();
-                                SpvBuilder::emit(&mut b.body, OP_LOAD, &[ty_v2u32, base, pc_ptr]);
-                                let addr = if byte_offset == 0 {
-                                    base
-                                } else {
-                                    let off_c = get_u32_const(b, u32_consts, byte_offset);
-                                    add_u64_offset(b, base, off_c)
-                                };
-                                let psb_ptr = b.alloc();
-                                SpvBuilder::emit(
-                                    &mut b.body,
-                                    OP_BITCAST,
-                                    &[ptr_psb_v4u32, psb_ptr, addr],
-                                );
-                                let desc = b.alloc();
-                                SpvBuilder::emit(
-                                    &mut b.body,
-                                    OP_LOAD,
-                                    &[ty_v4u32, desc, psb_ptr, MEM_ACCESS_ALIGNED, 16],
-                                );
-                                let slot = b.alloc();
+                        let mut elem_consts = Vec::with_capacity(f32_bits.len() + 2);
+                        let comp_id = b.alloc();
+                        elem_consts.push(arr_ty);
+                        elem_consts.push(comp_id);
+                        for bits in f32_bits {
+                            elem_consts.push(get_f32_const(&mut b, &mut f32_consts, bits));
+                        }
+                        SpvBuilder::emit(&mut b.types_consts, OP_CONSTANT_COMPOSITE, &elem_consts);
+                        let ptr_priv_arr = b.alloc();
+                        SpvBuilder::emit(
+                            &mut b.types_consts,
+                            OP_TYPE_POINTER,
+                            &[ptr_priv_arr, SC_PRIVATE, arr_ty],
+                        );
+                        let ptr_priv_f32 = b.alloc();
+                        SpvBuilder::emit(
+                            &mut b.types_consts,
+                            OP_TYPE_POINTER,
+                            &[ptr_priv_f32, SC_PRIVATE, ty_f32],
+                        );
+                        let var_id = b.alloc();
+                        SpvBuilder::emit(
+                            &mut b.types_consts,
+                            OP_VARIABLE,
+                            &[ptr_priv_arr, var_id, SC_PRIVATE, comp_id],
+                        );
+                        iface_vars.push(var_id);
+                        global_spv_arrays.insert(gv_id, (var_id, ptr_priv_f32));
+                        (var_id, ptr_priv_f32)
+                    };
+                    let idx_v = resolve_val(
+                        idx_vid,
+                        &mut vals,
+                        &mut b,
+                        &mut u32_consts,
+                        &mut i32_consts,
+                        &mut f32_consts,
+                    )?;
+                    let DxilVal::Scalar(idx_id, idx_s) = idx_v else {
+                        return Err(ShaderBridgeError::Malformed("non-scalar GEP index"));
+                    };
+                    let idx_u32 = coerce_scalar(&mut b, idx_id, idx_s, SpirvScalarTy::U32)?;
+                    let elem_ptr = b.alloc();
+                    SpvBuilder::emit(
+                        &mut b.body,
+                        OP_ACCESS_CHAIN,
+                        &[ptr_priv_elem, elem_ptr, spv_var_id, idx_u32],
+                    );
+                    let loaded = b.alloc();
+                    SpvBuilder::emit(&mut b.body, OP_LOAD, &[ty_f32, loaded, elem_ptr]);
+                    let dst_s = llvm_ty_to_scalar(*ty);
+                    let final_id = coerce_scalar(&mut b, loaded, SpirvScalarTy::F32, dst_s)?;
+                    vals.insert(*res_id, DxilVal::Scalar(final_id, dst_s));
+                }
+                LlvmInst::Call {
+                    res_id,
+                    ty,
+                    callee,
+                    args,
+                } => {
+                    let cname = module
+                        .func_names
+                        .get(callee)
+                        .map(String::as_str)
+                        .unwrap_or("");
+                    if !cname.starts_with("dx.op.") {
+                        return Err(ShaderBridgeError::UnsupportedDxil(
+                            "non-dx.op function call in DXIL",
+                        ));
+                    }
+                    let dxop = args
+                        .first()
+                        .and_then(|&a| get_const_u32(a))
+                        .ok_or(ShaderBridgeError::Malformed("dx.op call missing opcode"))?;
+                    match dxop {
+                        DXOP_LOAD_INPUT => {
+                            let sig_id = args.get(1).and_then(|&a| get_const_u32(a)).unwrap_or(0);
+                            let col = args.get(3).and_then(|&a| get_const_u32(a)).unwrap_or(0);
+                            let reg = container
+                                .inputs
+                                .get(sig_id as usize)
+                                .map_or(sig_id, |e| e.register);
+                            let iv = *input_vars
+                                .get(&reg)
+                                .ok_or(ShaderBridgeError::Malformed("undeclared DXIL input"))?;
+                            let dst_s = llvm_ty_to_scalar(*ty);
+                            if scalar_input_regs.contains(&reg) {
+                                let raw_u32 = b.alloc();
+                                SpvBuilder::emit(&mut b.body, OP_LOAD, &[ty_u32, raw_u32, iv]);
+                                let final_id =
+                                    coerce_scalar(&mut b, raw_u32, SpirvScalarTy::U32, dst_s)?;
+                                vals.insert(*res_id, DxilVal::Scalar(final_id, dst_s));
+                            } else {
+                                let vec = b.alloc();
+                                SpvBuilder::emit(&mut b.body, OP_LOAD, &[ty_v4f32, vec, iv]);
+                                let comp = b.alloc();
                                 SpvBuilder::emit(
                                     &mut b.body,
                                     OP_COMPOSITE_EXTRACT,
-                                    &[ty_u32, slot, desc, 0],
+                                    &[ty_f32, comp, vec, col],
                                 );
-                                SpvBuilder::emit(
-                                    &mut b.decorations,
-                                    OP_DECORATE,
-                                    &[slot, DEC_NON_UNIFORM],
-                                );
-                                Ok(slot)
-                            };
-
-                        let t_slot = load_desc_idx(&mut b, srv_slot, &mut u32_consts)?;
-                        let samp_buf = match samp_src {
-                            SamplerSource::StaticSampler {
-                                member_idx,
-                                byte_offset,
+                                let final_id =
+                                    coerce_scalar(&mut b, comp, SpirvScalarTy::F32, dst_s)?;
+                                vals.insert(*res_id, DxilVal::Scalar(final_id, dst_s));
                             }
-                            | SamplerSource::TableSlot {
-                                member_idx,
-                                byte_offset,
-                            } => BufferSource::TableSlot {
-                                member_idx,
-                                byte_offset,
-                            },
-                        };
-                        let s_slot = load_desc_idx(&mut b, samp_buf, &mut u32_consts)?;
-
-                        let img_ptr = b.alloc();
-                        SpvBuilder::emit(
-                            &mut b.body,
-                            OP_ACCESS_CHAIN,
-                            &[ptr_uc_img2d, img_ptr, images_var, t_slot],
-                        );
-                        let img = b.alloc();
-                        SpvBuilder::emit(&mut b.body, OP_LOAD, &[ty_img2d, img, img_ptr]);
-                        let samp_ptr = b.alloc();
-                        SpvBuilder::emit(
-                            &mut b.body,
-                            OP_ACCESS_CHAIN,
-                            &[ptr_uc_sampler, samp_ptr, samplers_var, s_slot],
-                        );
-                        let samp = b.alloc();
-                        SpvBuilder::emit(&mut b.body, OP_LOAD, &[ty_sampler, samp, samp_ptr]);
-                        let sampled = b.alloc();
-                        SpvBuilder::emit(
-                            &mut b.body,
-                            OP_SAMPLED_IMAGE,
-                            &[ty_sampled_img, sampled, img, samp],
-                        );
-                        let texel = b.alloc();
-                        SpvBuilder::emit(
-                            &mut b.body,
-                            OP_IMAGE_SAMPLE_IMPLICIT_LOD,
-                            &[ty_v4f32, texel, sampled, uv],
-                        );
-                        let mut fields = Vec::with_capacity(5);
-                        for ch in 0..4 {
-                            let c = b.alloc();
+                        }
+                        DXOP_STORE_OUTPUT => {
+                            let sig_id = args.get(1).and_then(|&a| get_const_u32(a)).unwrap_or(0);
+                            let col = args.get(3).and_then(|&a| get_const_u32(a)).unwrap_or(0);
+                            let val_vid = *args
+                                .get(4)
+                                .ok_or(ShaderBridgeError::Malformed("storeOutput missing value"))?;
+                            let sv = resolve_val(
+                                val_vid,
+                                &mut vals,
+                                &mut b,
+                                &mut u32_consts,
+                                &mut i32_consts,
+                                &mut f32_consts,
+                            )?;
+                            let DxilVal::Scalar(v_id, v_s) = sv else {
+                                return Err(ShaderBridgeError::Malformed("storeOutput non-scalar"));
+                            };
+                            let f_val = coerce_scalar(&mut b, v_id, v_s, SpirvScalarTy::F32)?;
+                            let reg = container
+                                .outputs
+                                .get(sig_id as usize)
+                                .map_or(sig_id, |e| e.register);
+                            let ov = *output_vars
+                                .get(&reg)
+                                .ok_or(ShaderBridgeError::Malformed("undeclared DXIL output"))?;
+                            let col_const = get_u32_const(&mut b, &mut u32_consts, col);
+                            let ptr = b.alloc();
                             SpvBuilder::emit(
                                 &mut b.body,
-                                OP_COMPOSITE_EXTRACT,
-                                &[ty_f32, c, texel, ch],
+                                OP_ACCESS_CHAIN,
+                                &[ptr_out_f32, ptr, ov, col_const],
                             );
-                            fields.push((c, SpirvScalarTy::F32));
+                            SpvBuilder::emit(&mut b.body, OP_STORE, &[ptr, f_val]);
                         }
-                        fields.push((c_i32_0, SpirvScalarTy::I32));
-                        vals.insert(*res_id, DxilVal::Aggregate(fields));
-                    }
-                    DXOP_RAW_BUFFER_LOAD | DXOP_BUFFER_LOAD => {
-                        let h_vid = *args
-                            .get(1)
-                            .ok_or(ShaderBridgeError::Malformed("bufferLoad missing handle"))?;
-                        let DxilVal::Handle { class, register } = vals
-                            .get(&h_vid)
-                            .cloned()
-                            .ok_or(ShaderBridgeError::Malformed("bufferLoad bad handle"))?
-                        else {
-                            return Err(ShaderBridgeError::Malformed("expected handle"));
-                        };
-                        let src = if class == 1 {
-                            uav_sources.get(&register).copied()
-                        } else {
-                            srv_sources.get(&register).copied()
+                        DXOP_CREATE_HANDLE => {
+                            let class =
+                                args.get(1).and_then(|&a| get_const_u32(a)).unwrap_or(0) as u8;
+                            let range_id = args.get(2).and_then(|&a| get_const_u32(a)).unwrap_or(0);
+                            let reg = module
+                                .resources
+                                .iter()
+                                .find(|r| r.class == class && r.range_id == range_id)
+                                .map_or(range_id, |r| r.register);
+                            vals.insert(
+                                *res_id,
+                                DxilVal::Handle {
+                                    class,
+                                    register: reg,
+                                },
+                            );
                         }
-                        .ok_or(ShaderBridgeError::Unsupported(
-                            "SRV/UAV buffer slot not mapped in root signature",
-                        ))?;
-                        let idx_vid = *args
-                            .get(2)
-                            .ok_or(ShaderBridgeError::Malformed("bufferLoad missing index"))?;
-                        let DxilVal::Scalar(idx_id, idx_s) = resolve_val(
-                            idx_vid,
-                            &mut vals,
-                            &mut b,
-                            &mut u32_consts,
-                            &mut i32_consts,
-                            &mut f32_consts,
-                        )?
-                        else {
-                            return Err(ShaderBridgeError::Malformed(
-                                "bufferLoad non-scalar index",
-                            ));
-                        };
-                        let idx_u = coerce_scalar(&mut b, idx_id, idx_s, SpirvScalarTy::U32)?;
-                        let byte_off = if dxop == DXOP_RAW_BUFFER_LOAD {
-                            idx_u
-                        } else {
-                            let four = get_u32_const(&mut b, &mut u32_consts, 4);
-                            let o = b.alloc();
-                            SpvBuilder::emit(&mut b.body, OP_I_MUL, &[ty_u32, o, idx_u, four]);
-                            o
-                        };
-                        let base_va = load_buffer_base_va(&mut b, src, &mut u32_consts);
-                        let elem_addr = add_u64_offset(&mut b, base_va, byte_off);
-                        let elem_ptr = b.alloc();
-                        SpvBuilder::emit(
-                            &mut b.body,
-                            OP_BITCAST,
-                            &[ptr_psb_u32, elem_ptr, elem_addr],
-                        );
-                        let loaded = b.alloc();
-                        SpvBuilder::emit(
-                            &mut b.body,
-                            OP_LOAD,
-                            &[ty_u32, loaded, elem_ptr, MEM_ACCESS_ALIGNED, 4],
-                        );
-                        let mut fields = Vec::with_capacity(5);
-                        for _ in 0..4 {
-                            fields.push((loaded, SpirvScalarTy::U32));
-                        }
-                        fields.push((c_i32_0, SpirvScalarTy::I32));
-                        vals.insert(*res_id, DxilVal::Aggregate(fields));
-                    }
-                    DXOP_RAW_BUFFER_STORE | DXOP_BUFFER_STORE => {
-                        let h_vid = *args
-                            .get(1)
-                            .ok_or(ShaderBridgeError::Malformed("bufferStore missing handle"))?;
-                        let DxilVal::Handle { register, .. } = vals
-                            .get(&h_vid)
-                            .cloned()
-                            .ok_or(ShaderBridgeError::Malformed("bufferStore bad handle"))?
-                        else {
-                            return Err(ShaderBridgeError::Malformed("expected handle"));
-                        };
-                        let src = uav_sources.get(&register).copied().ok_or(
-                            ShaderBridgeError::Unsupported(
-                                "UAV buffer slot not mapped in root signature",
-                            ),
-                        )?;
-                        let idx_vid = *args
-                            .get(2)
-                            .ok_or(ShaderBridgeError::Malformed("bufferStore missing index"))?;
-                        let DxilVal::Scalar(idx_id, idx_s) = resolve_val(
-                            idx_vid,
-                            &mut vals,
-                            &mut b,
-                            &mut u32_consts,
-                            &mut i32_consts,
-                            &mut f32_consts,
-                        )?
-                        else {
-                            return Err(ShaderBridgeError::Malformed(
-                                "bufferStore non-scalar index",
-                            ));
-                        };
-                        let idx_u = coerce_scalar(&mut b, idx_id, idx_s, SpirvScalarTy::U32)?;
-                        let base_byte_off = if dxop == DXOP_RAW_BUFFER_STORE {
-                            idx_u
-                        } else {
-                            let four = get_u32_const(&mut b, &mut u32_consts, 4);
-                            let o = b.alloc();
-                            SpvBuilder::emit(&mut b.body, OP_I_MUL, &[ty_u32, o, idx_u, four]);
-                            o
-                        };
-                        let mask = args.get(8).and_then(|&a| get_const_u32(a)).unwrap_or(1);
-                        let base_va = load_buffer_base_va(&mut b, src, &mut u32_consts);
-                        for ch in 0..4u32 {
-                            if (mask & (1 << ch)) == 0 {
-                                continue;
+                        DXOP_CBUFFER_LOAD_LEGACY => {
+                            let h_vid = *args.get(1).ok_or(ShaderBridgeError::Malformed(
+                                "cbufferLoadLegacy missing handle",
+                            ))?;
+                            let DxilVal::Handle { register, .. } = vals
+                                .get(&h_vid)
+                                .cloned()
+                                .ok_or(ShaderBridgeError::Malformed(
+                                    "cbufferLoadLegacy bad handle",
+                                ))?
+                            else {
+                                return Err(ShaderBridgeError::Malformed("expected handle"));
+                            };
+                            let cb_src = cbv_sources.get(&register).copied().ok_or(
+                                ShaderBridgeError::Unsupported(
+                                    "CBV slot not mapped in root signature",
+                                ),
+                            )?;
+                            let reg_idx = args.get(2).and_then(|&a| get_const_u32(a)).unwrap_or(0);
+                            let cb_base = load_buffer_base_va(&mut b, cb_src, &mut u32_consts);
+                            let elem_addr = if reg_idx == 0 {
+                                cb_base
+                            } else {
+                                let off_c = get_u32_const(
+                                    &mut b,
+                                    &mut u32_consts,
+                                    reg_idx.saturating_mul(16),
+                                );
+                                add_u64_offset(&mut b, cb_base, off_c)
+                            };
+                            let elem_ptr = b.alloc();
+                            SpvBuilder::emit(
+                                &mut b.body,
+                                OP_BITCAST,
+                                &[ptr_psb_v4f32, elem_ptr, elem_addr],
+                            );
+                            let vec = b.alloc();
+                            SpvBuilder::emit(
+                                &mut b.body,
+                                OP_LOAD,
+                                &[ty_v4f32, vec, elem_ptr, MEM_ACCESS_ALIGNED, 16],
+                            );
+                            let mut fields = Vec::with_capacity(4);
+                            for ch in 0..4 {
+                                let c = b.alloc();
+                                SpvBuilder::emit(
+                                    &mut b.body,
+                                    OP_COMPOSITE_EXTRACT,
+                                    &[ty_f32, c, vec, ch],
+                                );
+                                fields.push((c, SpirvScalarTy::F32));
                             }
-                            let val_vid = *args
-                                .get(4 + ch as usize)
-                                .ok_or(ShaderBridgeError::Malformed("bufferStore missing value"))?;
-                            let DxilVal::Scalar(v_id, v_s) = resolve_val(
-                                val_vid,
+                            vals.insert(*res_id, DxilVal::Aggregate(fields));
+                        }
+                        DXOP_SAMPLE => {
+                            let srv_vid = *args
+                                .get(1)
+                                .ok_or(ShaderBridgeError::Malformed("sample missing SRV"))?;
+                            let samp_vid = *args
+                                .get(2)
+                                .ok_or(ShaderBridgeError::Malformed("sample missing sampler"))?;
+                            let (
+                                DxilVal::Handle {
+                                    register: srv_reg, ..
+                                },
+                                DxilVal::Handle {
+                                    register: samp_reg, ..
+                                },
+                            ) = (
+                                vals.get(&srv_vid)
+                                    .cloned()
+                                    .ok_or(ShaderBridgeError::Malformed("sample bad SRV"))?,
+                                vals.get(&samp_vid)
+                                    .cloned()
+                                    .ok_or(ShaderBridgeError::Malformed("sample bad sampler"))?,
+                            )
+                            else {
+                                return Err(ShaderBridgeError::Malformed(
+                                    "sample expected handles",
+                                ));
+                            };
+                            let srv_slot = srv_sources.get(&srv_reg).copied().ok_or(
+                                ShaderBridgeError::Unsupported(
+                                    "SRV slot not mapped in root signature",
+                                ),
+                            )?;
+                            let samp_src = sampler_sources.get(&samp_reg).copied().ok_or(
+                                ShaderBridgeError::Unsupported(
+                                    "sampler slot not mapped in root signature",
+                                ),
+                            )?;
+                            let u_vid = *args
+                                .get(3)
+                                .ok_or(ShaderBridgeError::Malformed("sample missing u"))?;
+                            let v_vid = *args
+                                .get(4)
+                                .ok_or(ShaderBridgeError::Malformed("sample missing v"))?;
+                            let (DxilVal::Scalar(u_id, u_s), DxilVal::Scalar(v_id, v_s)) = (
+                                resolve_val(
+                                    u_vid,
+                                    &mut vals,
+                                    &mut b,
+                                    &mut u32_consts,
+                                    &mut i32_consts,
+                                    &mut f32_consts,
+                                )?,
+                                resolve_val(
+                                    v_vid,
+                                    &mut vals,
+                                    &mut b,
+                                    &mut u32_consts,
+                                    &mut i32_consts,
+                                    &mut f32_consts,
+                                )?,
+                            ) else {
+                                return Err(ShaderBridgeError::Malformed(
+                                    "sample non-scalar coord",
+                                ));
+                            };
+                            let u_f = coerce_scalar(&mut b, u_id, u_s, SpirvScalarTy::F32)?;
+                            let v_f = coerce_scalar(&mut b, v_id, v_s, SpirvScalarTy::F32)?;
+                            let uv = b.alloc();
+                            SpvBuilder::emit(
+                                &mut b.body,
+                                OP_COMPOSITE_CONSTRUCT,
+                                &[ty_v2f32, uv, u_f, v_f],
+                            );
+
+                            let images_var = images_arr_var
+                                .ok_or(ShaderBridgeError::Malformed("missing images array"))?;
+                            let samplers_var = samplers_arr_var
+                                .ok_or(ShaderBridgeError::Malformed("missing samplers array"))?;
+
+                            let load_desc_idx =
+                                |b: &mut SpvBuilder,
+                                 src: BufferSource,
+                                 u32_consts: &mut HashMap<u32, u32>|
+                                 -> Result<u32, ShaderBridgeError> {
+                                    let BufferSource::TableSlot {
+                                        member_idx,
+                                        byte_offset,
+                                    } = src
+                                    else {
+                                        return Err(ShaderBridgeError::Unsupported(
+                                            "texture/sampler requires descriptor table",
+                                        ));
+                                    };
+                                    let m_const = get_u32_const(b, u32_consts, member_idx as u32);
+                                    let pc_ptr = b.alloc();
+                                    SpvBuilder::emit(
+                                        &mut b.body,
+                                        OP_ACCESS_CHAIN,
+                                        &[ptr_pc_v2u32, pc_ptr, var_pc, m_const],
+                                    );
+                                    let base = b.alloc();
+                                    SpvBuilder::emit(
+                                        &mut b.body,
+                                        OP_LOAD,
+                                        &[ty_v2u32, base, pc_ptr],
+                                    );
+                                    let addr = if byte_offset == 0 {
+                                        base
+                                    } else {
+                                        let off_c = get_u32_const(b, u32_consts, byte_offset);
+                                        add_u64_offset(b, base, off_c)
+                                    };
+                                    let psb_ptr = b.alloc();
+                                    SpvBuilder::emit(
+                                        &mut b.body,
+                                        OP_BITCAST,
+                                        &[ptr_psb_v4u32, psb_ptr, addr],
+                                    );
+                                    let desc = b.alloc();
+                                    SpvBuilder::emit(
+                                        &mut b.body,
+                                        OP_LOAD,
+                                        &[ty_v4u32, desc, psb_ptr, MEM_ACCESS_ALIGNED, 16],
+                                    );
+                                    let slot = b.alloc();
+                                    SpvBuilder::emit(
+                                        &mut b.body,
+                                        OP_COMPOSITE_EXTRACT,
+                                        &[ty_u32, slot, desc, 0],
+                                    );
+                                    SpvBuilder::emit(
+                                        &mut b.decorations,
+                                        OP_DECORATE,
+                                        &[slot, DEC_NON_UNIFORM],
+                                    );
+                                    Ok(slot)
+                                };
+
+                            let t_slot = load_desc_idx(&mut b, srv_slot, &mut u32_consts)?;
+                            let samp_buf = match samp_src {
+                                SamplerSource::StaticSampler {
+                                    member_idx,
+                                    byte_offset,
+                                }
+                                | SamplerSource::TableSlot {
+                                    member_idx,
+                                    byte_offset,
+                                } => BufferSource::TableSlot {
+                                    member_idx,
+                                    byte_offset,
+                                },
+                            };
+                            let s_slot = load_desc_idx(&mut b, samp_buf, &mut u32_consts)?;
+
+                            let img_ptr = b.alloc();
+                            SpvBuilder::emit(
+                                &mut b.body,
+                                OP_ACCESS_CHAIN,
+                                &[ptr_uc_img2d, img_ptr, images_var, t_slot],
+                            );
+                            let img = b.alloc();
+                            SpvBuilder::emit(&mut b.body, OP_LOAD, &[ty_img2d, img, img_ptr]);
+                            let samp_ptr = b.alloc();
+                            SpvBuilder::emit(
+                                &mut b.body,
+                                OP_ACCESS_CHAIN,
+                                &[ptr_uc_sampler, samp_ptr, samplers_var, s_slot],
+                            );
+                            let samp = b.alloc();
+                            SpvBuilder::emit(&mut b.body, OP_LOAD, &[ty_sampler, samp, samp_ptr]);
+                            let sampled = b.alloc();
+                            SpvBuilder::emit(
+                                &mut b.body,
+                                OP_SAMPLED_IMAGE,
+                                &[ty_sampled_img, sampled, img, samp],
+                            );
+                            let texel = b.alloc();
+                            SpvBuilder::emit(
+                                &mut b.body,
+                                OP_IMAGE_SAMPLE_IMPLICIT_LOD,
+                                &[ty_v4f32, texel, sampled, uv],
+                            );
+                            let mut fields = Vec::with_capacity(5);
+                            for ch in 0..4 {
+                                let c = b.alloc();
+                                SpvBuilder::emit(
+                                    &mut b.body,
+                                    OP_COMPOSITE_EXTRACT,
+                                    &[ty_f32, c, texel, ch],
+                                );
+                                fields.push((c, SpirvScalarTy::F32));
+                            }
+                            fields.push((c_i32_0, SpirvScalarTy::I32));
+                            vals.insert(*res_id, DxilVal::Aggregate(fields));
+                        }
+                        DXOP_RAW_BUFFER_LOAD | DXOP_BUFFER_LOAD => {
+                            let h_vid = *args
+                                .get(1)
+                                .ok_or(ShaderBridgeError::Malformed("bufferLoad missing handle"))?;
+                            let DxilVal::Handle { class, register } = vals
+                                .get(&h_vid)
+                                .cloned()
+                                .ok_or(ShaderBridgeError::Malformed("bufferLoad bad handle"))?
+                            else {
+                                return Err(ShaderBridgeError::Malformed("expected handle"));
+                            };
+                            let src = if class == 1 {
+                                uav_sources.get(&register).copied()
+                            } else {
+                                srv_sources.get(&register).copied()
+                            }
+                            .ok_or(ShaderBridgeError::Unsupported(
+                                "SRV/UAV buffer slot not mapped in root signature",
+                            ))?;
+                            let idx_vid = *args
+                                .get(2)
+                                .ok_or(ShaderBridgeError::Malformed("bufferLoad missing index"))?;
+                            let DxilVal::Scalar(idx_id, idx_s) = resolve_val(
+                                idx_vid,
                                 &mut vals,
                                 &mut b,
                                 &mut u32_consts,
@@ -3085,204 +3515,233 @@ fn emit_dxil_spirv(
                             )?
                             else {
                                 return Err(ShaderBridgeError::Malformed(
-                                    "bufferStore non-scalar value",
+                                    "bufferLoad non-scalar index",
                                 ));
                             };
-                            let v_u = coerce_scalar(&mut b, v_id, v_s, SpirvScalarTy::U32)?;
-                            let addr = if ch == 0 {
-                                add_u64_offset(&mut b, base_va, base_byte_off)
+                            let idx_u = coerce_scalar(&mut b, idx_id, idx_s, SpirvScalarTy::U32)?;
+                            let byte_off = if dxop == DXOP_RAW_BUFFER_LOAD {
+                                idx_u
                             } else {
-                                let ch_off = get_u32_const(&mut b, &mut u32_consts, ch * 4);
-                                let total_off = b.alloc();
-                                SpvBuilder::emit(
-                                    &mut b.body,
-                                    OP_I_ADD,
-                                    &[ty_u32, total_off, base_byte_off, ch_off],
-                                );
-                                add_u64_offset(&mut b, base_va, total_off)
+                                let four = get_u32_const(&mut b, &mut u32_consts, 4);
+                                let o = b.alloc();
+                                SpvBuilder::emit(&mut b.body, OP_I_MUL, &[ty_u32, o, idx_u, four]);
+                                o
                             };
-                            let ptr = b.alloc();
-                            SpvBuilder::emit(&mut b.body, OP_BITCAST, &[ptr_psb_u32, ptr, addr]);
+                            let base_va = load_buffer_base_va(&mut b, src, &mut u32_consts);
+                            let elem_addr = add_u64_offset(&mut b, base_va, byte_off);
+                            let elem_ptr = b.alloc();
                             SpvBuilder::emit(
                                 &mut b.body,
-                                OP_STORE,
-                                &[ptr, v_u, MEM_ACCESS_ALIGNED, 4],
+                                OP_BITCAST,
+                                &[ptr_psb_u32, elem_ptr, elem_addr],
                             );
+                            let loaded = b.alloc();
+                            SpvBuilder::emit(
+                                &mut b.body,
+                                OP_LOAD,
+                                &[ty_u32, loaded, elem_ptr, MEM_ACCESS_ALIGNED, 4],
+                            );
+                            let mut fields = Vec::with_capacity(5);
+                            for _ in 0..4 {
+                                fields.push((loaded, SpirvScalarTy::U32));
+                            }
+                            fields.push((c_i32_0, SpirvScalarTy::I32));
+                            vals.insert(*res_id, DxilVal::Aggregate(fields));
                         }
-                    }
-                    DXOP_THREAD_ID | DXOP_GROUP_ID | DXOP_THREAD_ID_IN_GROUP => {
-                        let comp = args.get(1).and_then(|&a| get_const_u32(a)).unwrap_or(0);
-                        let var = match dxop {
-                            DXOP_THREAD_ID => tid_var,
-                            DXOP_GROUP_ID => gid_var,
-                            _ => gtid_var,
+                        DXOP_RAW_BUFFER_STORE | DXOP_BUFFER_STORE => {
+                            let h_vid = *args.get(1).ok_or(ShaderBridgeError::Malformed(
+                                "bufferStore missing handle",
+                            ))?;
+                            let DxilVal::Handle { register, .. } = vals
+                                .get(&h_vid)
+                                .cloned()
+                                .ok_or(ShaderBridgeError::Malformed("bufferStore bad handle"))?
+                            else {
+                                return Err(ShaderBridgeError::Malformed("expected handle"));
+                            };
+                            let src = uav_sources.get(&register).copied().ok_or(
+                                ShaderBridgeError::Unsupported(
+                                    "UAV buffer slot not mapped in root signature",
+                                ),
+                            )?;
+                            let idx_vid = *args
+                                .get(2)
+                                .ok_or(ShaderBridgeError::Malformed("bufferStore missing index"))?;
+                            let DxilVal::Scalar(idx_id, idx_s) = resolve_val(
+                                idx_vid,
+                                &mut vals,
+                                &mut b,
+                                &mut u32_consts,
+                                &mut i32_consts,
+                                &mut f32_consts,
+                            )?
+                            else {
+                                return Err(ShaderBridgeError::Malformed(
+                                    "bufferStore non-scalar index",
+                                ));
+                            };
+                            let idx_u = coerce_scalar(&mut b, idx_id, idx_s, SpirvScalarTy::U32)?;
+                            let base_byte_off = if dxop == DXOP_RAW_BUFFER_STORE {
+                                idx_u
+                            } else {
+                                let four = get_u32_const(&mut b, &mut u32_consts, 4);
+                                let o = b.alloc();
+                                SpvBuilder::emit(&mut b.body, OP_I_MUL, &[ty_u32, o, idx_u, four]);
+                                o
+                            };
+                            let mask = args.get(8).and_then(|&a| get_const_u32(a)).unwrap_or(1);
+                            let base_va = load_buffer_base_va(&mut b, src, &mut u32_consts);
+                            for ch in 0..4u32 {
+                                if (mask & (1 << ch)) == 0 {
+                                    continue;
+                                }
+                                let val_vid = *args.get(4 + ch as usize).ok_or(
+                                    ShaderBridgeError::Malformed("bufferStore missing value"),
+                                )?;
+                                let DxilVal::Scalar(v_id, v_s) = resolve_val(
+                                    val_vid,
+                                    &mut vals,
+                                    &mut b,
+                                    &mut u32_consts,
+                                    &mut i32_consts,
+                                    &mut f32_consts,
+                                )?
+                                else {
+                                    return Err(ShaderBridgeError::Malformed(
+                                        "bufferStore non-scalar value",
+                                    ));
+                                };
+                                let v_u = coerce_scalar(&mut b, v_id, v_s, SpirvScalarTy::U32)?;
+                                let addr = if ch == 0 {
+                                    add_u64_offset(&mut b, base_va, base_byte_off)
+                                } else {
+                                    let ch_off = get_u32_const(&mut b, &mut u32_consts, ch * 4);
+                                    let total_off = b.alloc();
+                                    SpvBuilder::emit(
+                                        &mut b.body,
+                                        OP_I_ADD,
+                                        &[ty_u32, total_off, base_byte_off, ch_off],
+                                    );
+                                    add_u64_offset(&mut b, base_va, total_off)
+                                };
+                                let ptr = b.alloc();
+                                SpvBuilder::emit(
+                                    &mut b.body,
+                                    OP_BITCAST,
+                                    &[ptr_psb_u32, ptr, addr],
+                                );
+                                SpvBuilder::emit(
+                                    &mut b.body,
+                                    OP_STORE,
+                                    &[ptr, v_u, MEM_ACCESS_ALIGNED, 4],
+                                );
+                            }
                         }
-                        .ok_or(ShaderBridgeError::Malformed("missing compute builtin var"))?;
-                        let v3 = b.alloc();
-                        SpvBuilder::emit(&mut b.body, OP_LOAD, &[ty_v3u32, v3, var]);
-                        let c = b.alloc();
-                        SpvBuilder::emit(
-                            &mut b.body,
-                            OP_COMPOSITE_EXTRACT,
-                            &[ty_u32, c, v3, comp.min(2)],
-                        );
-                        vals.insert(*res_id, DxilVal::Scalar(c, SpirvScalarTy::U32));
-                    }
-                    DXOP_FABS | DXOP_SATURATE | DXOP_SQRT | DXOP_RSQRT => {
-                        let v_vid = *args
-                            .get(1)
-                            .ok_or(ShaderBridgeError::Malformed("unary dx.op missing arg"))?;
-                        let DxilVal::Scalar(v_id, v_s) = resolve_val(
-                            v_vid,
-                            &mut vals,
-                            &mut b,
-                            &mut u32_consts,
-                            &mut i32_consts,
-                            &mut f32_consts,
-                        )?
-                        else {
-                            return Err(ShaderBridgeError::Malformed("unary dx.op non-scalar"));
-                        };
-                        let f_id = coerce_scalar(&mut b, v_id, v_s, SpirvScalarTy::F32)?;
-                        let out = b.alloc();
-                        match dxop {
-                            DXOP_FABS => SpvBuilder::emit(
+                        DXOP_THREAD_ID | DXOP_GROUP_ID | DXOP_THREAD_ID_IN_GROUP => {
+                            let comp = args.get(1).and_then(|&a| get_const_u32(a)).unwrap_or(0);
+                            let var = match dxop {
+                                DXOP_THREAD_ID => tid_var,
+                                DXOP_GROUP_ID => gid_var,
+                                _ => gtid_var,
+                            }
+                            .ok_or(ShaderBridgeError::Malformed("missing compute builtin var"))?;
+                            let v3 = b.alloc();
+                            SpvBuilder::emit(&mut b.body, OP_LOAD, &[ty_v3u32, v3, var]);
+                            let c = b.alloc();
+                            SpvBuilder::emit(
                                 &mut b.body,
-                                OP_EXT_INST,
-                                &[ty_f32, out, glsl_ext, GLSL_FABS, f_id],
-                            ),
-                            DXOP_SQRT => SpvBuilder::emit(
-                                &mut b.body,
-                                OP_EXT_INST,
-                                &[ty_f32, out, glsl_ext, GLSL_SQRT, f_id],
-                            ),
-                            DXOP_RSQRT => SpvBuilder::emit(
-                                &mut b.body,
-                                OP_EXT_INST,
-                                &[ty_f32, out, glsl_ext, GLSL_INVERSE_SQRT, f_id],
-                            ),
-                            _ => SpvBuilder::emit(
-                                &mut b.body,
-                                OP_EXT_INST,
-                                &[ty_f32, out, glsl_ext, GLSL_FCLAMP, f_id, c_f32_0, c_f32_1],
-                            ),
+                                OP_COMPOSITE_EXTRACT,
+                                &[ty_u32, c, v3, comp.min(2)],
+                            );
+                            vals.insert(*res_id, DxilVal::Scalar(c, SpirvScalarTy::U32));
                         }
-                        vals.insert(*res_id, DxilVal::Scalar(out, SpirvScalarTy::F32));
-                    }
-                    DXOP_FMAX | DXOP_FMIN => {
-                        let a_vid = *args
-                            .get(1)
-                            .ok_or(ShaderBridgeError::Malformed("binary dx.op missing arg0"))?;
-                        let b_vid = *args
-                            .get(2)
-                            .ok_or(ShaderBridgeError::Malformed("binary dx.op missing arg1"))?;
-                        let (DxilVal::Scalar(a_id, a_s), DxilVal::Scalar(b_id, b_s)) = (
-                            resolve_val(
-                                a_vid,
+                        DXOP_FABS | DXOP_SATURATE | DXOP_COS | DXOP_SIN | DXOP_EXP | DXOP_FRC
+                        | DXOP_LOG | DXOP_SQRT | DXOP_RSQRT | DXOP_FLOOR | DXOP_CEIL => {
+                            let v_vid = *args
+                                .get(1)
+                                .ok_or(ShaderBridgeError::Malformed("unary dx.op missing arg"))?;
+                            let DxilVal::Scalar(v_id, v_s) = resolve_val(
+                                v_vid,
                                 &mut vals,
                                 &mut b,
                                 &mut u32_consts,
                                 &mut i32_consts,
                                 &mut f32_consts,
-                            )?,
-                            resolve_val(
-                                b_vid,
-                                &mut vals,
-                                &mut b,
-                                &mut u32_consts,
-                                &mut i32_consts,
-                                &mut f32_consts,
-                            )?,
-                        ) else {
-                            return Err(ShaderBridgeError::Malformed("binary dx.op non-scalar"));
-                        };
-                        let af = coerce_scalar(&mut b, a_id, a_s, SpirvScalarTy::F32)?;
-                        let bf = coerce_scalar(&mut b, b_id, b_s, SpirvScalarTy::F32)?;
-                        let ext_op = if dxop == DXOP_FMAX {
-                            GLSL_FMAX
-                        } else {
-                            GLSL_FMIN
-                        };
-                        let out = b.alloc();
-                        SpvBuilder::emit(
-                            &mut b.body,
-                            OP_EXT_INST,
-                            &[ty_f32, out, glsl_ext, ext_op, af, bf],
-                        );
-                        vals.insert(*res_id, DxilVal::Scalar(out, SpirvScalarTy::F32));
-                    }
-                    DXOP_FMAD => {
-                        let a_vid = *args
-                            .get(1)
-                            .ok_or(ShaderBridgeError::Malformed("fmad missing a"))?;
-                        let b_vid = *args
-                            .get(2)
-                            .ok_or(ShaderBridgeError::Malformed("fmad missing b"))?;
-                        let c_vid = *args
-                            .get(3)
-                            .ok_or(ShaderBridgeError::Malformed("fmad missing c"))?;
-                        let (
-                            DxilVal::Scalar(a_id, a_s),
-                            DxilVal::Scalar(b_id, b_s),
-                            DxilVal::Scalar(c_id, c_s),
-                        ) = (
-                            resolve_val(
-                                a_vid,
-                                &mut vals,
-                                &mut b,
-                                &mut u32_consts,
-                                &mut i32_consts,
-                                &mut f32_consts,
-                            )?,
-                            resolve_val(
-                                b_vid,
-                                &mut vals,
-                                &mut b,
-                                &mut u32_consts,
-                                &mut i32_consts,
-                                &mut f32_consts,
-                            )?,
-                            resolve_val(
-                                c_vid,
-                                &mut vals,
-                                &mut b,
-                                &mut u32_consts,
-                                &mut i32_consts,
-                                &mut f32_consts,
-                            )?,
-                        )
-                        else {
-                            return Err(ShaderBridgeError::Malformed("fmad non-scalar"));
-                        };
-                        let af = coerce_scalar(&mut b, a_id, a_s, SpirvScalarTy::F32)?;
-                        let bf = coerce_scalar(&mut b, b_id, b_s, SpirvScalarTy::F32)?;
-                        let cf = coerce_scalar(&mut b, c_id, c_s, SpirvScalarTy::F32)?;
-                        let fma = b.alloc();
-                        SpvBuilder::emit(
-                            &mut b.body,
-                            OP_EXT_INST,
-                            &[ty_f32, fma, glsl_ext, GLSL_FMA, af, bf, cf],
-                        );
-                        vals.insert(*res_id, DxilVal::Scalar(fma, SpirvScalarTy::F32));
-                    }
-                    DXOP_DOT2 | DXOP_DOT3 | DXOP_DOT4 => {
-                        let n = match dxop {
-                            DXOP_DOT2 => 2usize,
-                            DXOP_DOT3 => 3usize,
-                            _ => 4usize,
-                        };
-                        let mut va = Vec::with_capacity(n);
-                        let mut vb = Vec::with_capacity(n);
-                        for i in 0..n {
-                            let av = *args
-                                .get(1 + i)
-                                .ok_or(ShaderBridgeError::Malformed("dot missing arg"))?;
-                            let bv = *args
-                                .get(1 + n + i)
-                                .ok_or(ShaderBridgeError::Malformed("dot missing arg"))?;
-                            let (DxilVal::Scalar(ai, as_), DxilVal::Scalar(bi, bs)) = (
+                            )?
+                            else {
+                                return Err(ShaderBridgeError::Malformed("unary dx.op non-scalar"));
+                            };
+                            let f_id = coerce_scalar(&mut b, v_id, v_s, SpirvScalarTy::F32)?;
+                            let out = b.alloc();
+                            match dxop {
+                                DXOP_FABS => SpvBuilder::emit(
+                                    &mut b.body,
+                                    OP_EXT_INST,
+                                    &[ty_f32, out, glsl_ext, GLSL_FABS, f_id],
+                                ),
+                                DXOP_COS => SpvBuilder::emit(
+                                    &mut b.body,
+                                    OP_EXT_INST,
+                                    &[ty_f32, out, glsl_ext, GLSL_COS, f_id],
+                                ),
+                                DXOP_SIN => SpvBuilder::emit(
+                                    &mut b.body,
+                                    OP_EXT_INST,
+                                    &[ty_f32, out, glsl_ext, GLSL_SIN, f_id],
+                                ),
+                                DXOP_EXP => SpvBuilder::emit(
+                                    &mut b.body,
+                                    OP_EXT_INST,
+                                    &[ty_f32, out, glsl_ext, GLSL_EXP2, f_id],
+                                ),
+                                DXOP_FRC => SpvBuilder::emit(
+                                    &mut b.body,
+                                    OP_EXT_INST,
+                                    &[ty_f32, out, glsl_ext, GLSL_FRACT, f_id],
+                                ),
+                                DXOP_LOG => SpvBuilder::emit(
+                                    &mut b.body,
+                                    OP_EXT_INST,
+                                    &[ty_f32, out, glsl_ext, GLSL_LOG2, f_id],
+                                ),
+                                DXOP_SQRT => SpvBuilder::emit(
+                                    &mut b.body,
+                                    OP_EXT_INST,
+                                    &[ty_f32, out, glsl_ext, GLSL_SQRT, f_id],
+                                ),
+                                DXOP_RSQRT => SpvBuilder::emit(
+                                    &mut b.body,
+                                    OP_EXT_INST,
+                                    &[ty_f32, out, glsl_ext, GLSL_INVERSE_SQRT, f_id],
+                                ),
+                                DXOP_FLOOR => SpvBuilder::emit(
+                                    &mut b.body,
+                                    OP_EXT_INST,
+                                    &[ty_f32, out, glsl_ext, GLSL_FLOOR, f_id],
+                                ),
+                                DXOP_CEIL => SpvBuilder::emit(
+                                    &mut b.body,
+                                    OP_EXT_INST,
+                                    &[ty_f32, out, glsl_ext, GLSL_CEIL, f_id],
+                                ),
+                                _ => SpvBuilder::emit(
+                                    &mut b.body,
+                                    OP_EXT_INST,
+                                    &[ty_f32, out, glsl_ext, GLSL_FCLAMP, f_id, c_f32_0, c_f32_1],
+                                ),
+                            }
+                            vals.insert(*res_id, DxilVal::Scalar(out, SpirvScalarTy::F32));
+                        }
+                        DXOP_FMAX | DXOP_FMIN | DXOP_IMAX | DXOP_IMIN | DXOP_UMAX | DXOP_UMIN => {
+                            let a_vid = *args
+                                .get(1)
+                                .ok_or(ShaderBridgeError::Malformed("binary dx.op missing arg0"))?;
+                            let b_vid = *args
+                                .get(2)
+                                .ok_or(ShaderBridgeError::Malformed("binary dx.op missing arg1"))?;
+                            let (DxilVal::Scalar(a_id, a_s), DxilVal::Scalar(b_id, b_s)) = (
                                 resolve_val(
-                                    av,
+                                    a_vid,
                                     &mut vals,
                                     &mut b,
                                     &mut u32_consts,
@@ -3290,7 +3749,7 @@ fn emit_dxil_spirv(
                                     &mut f32_consts,
                                 )?,
                                 resolve_val(
-                                    bv,
+                                    b_vid,
                                     &mut vals,
                                     &mut b,
                                     &mut u32_consts,
@@ -3298,49 +3757,336 @@ fn emit_dxil_spirv(
                                     &mut f32_consts,
                                 )?,
                             ) else {
-                                return Err(ShaderBridgeError::Malformed("dot non-scalar"));
+                                return Err(ShaderBridgeError::Malformed(
+                                    "binary dx.op non-scalar",
+                                ));
                             };
-                            va.push(coerce_scalar(&mut b, ai, as_, SpirvScalarTy::F32)?);
-                            vb.push(coerce_scalar(&mut b, bi, bs, SpirvScalarTy::F32)?);
+                            let (target_s, ext_op) = match dxop {
+                                DXOP_FMAX => (SpirvScalarTy::F32, GLSL_FMAX),
+                                DXOP_FMIN => (SpirvScalarTy::F32, GLSL_FMIN),
+                                DXOP_IMAX => (SpirvScalarTy::I32, GLSL_SMAX),
+                                DXOP_IMIN => (SpirvScalarTy::I32, GLSL_SMIN),
+                                DXOP_UMAX => (SpirvScalarTy::U32, GLSL_UMAX),
+                                _ => (SpirvScalarTy::U32, GLSL_UMIN),
+                            };
+                            let ac = coerce_scalar(&mut b, a_id, a_s, target_s)?;
+                            let bc = coerce_scalar(&mut b, b_id, b_s, target_s)?;
+                            let spv_ty = spv_ty_for_scalar(target_s);
+                            let out = b.alloc();
+                            SpvBuilder::emit(
+                                &mut b.body,
+                                OP_EXT_INST,
+                                &[spv_ty, out, glsl_ext, ext_op, ac, bc],
+                            );
+                            vals.insert(*res_id, DxilVal::Scalar(out, target_s));
                         }
-                        let vec_ty = match n {
-                            2 => ty_v2f32,
-                            3 => ty_v3f32,
-                            _ => ty_v4f32,
-                        };
-                        let vec_a = b.alloc();
-                        let mut ops_a = vec![vec_ty, vec_a];
-                        ops_a.extend_from_slice(&va);
-                        SpvBuilder::emit(&mut b.body, OP_COMPOSITE_CONSTRUCT, &ops_a);
-                        let vec_b = b.alloc();
-                        let mut ops_b = vec![vec_ty, vec_b];
-                        ops_b.extend_from_slice(&vb);
-                        SpvBuilder::emit(&mut b.body, OP_COMPOSITE_CONSTRUCT, &ops_b);
-                        let out = b.alloc();
-                        SpvBuilder::emit(&mut b.body, OP_DOT, &[ty_f32, out, vec_a, vec_b]);
-                        vals.insert(*res_id, DxilVal::Scalar(out, SpirvScalarTy::F32));
-                    }
-                    _ => {
-                        return Err(ShaderBridgeError::UnsupportedDxil(
-                            "unsupported dx.op intrinsic in DXIL",
-                        ));
+                        DXOP_FMAD => {
+                            let a_vid = *args
+                                .get(1)
+                                .ok_or(ShaderBridgeError::Malformed("fmad missing a"))?;
+                            let b_vid = *args
+                                .get(2)
+                                .ok_or(ShaderBridgeError::Malformed("fmad missing b"))?;
+                            let c_vid = *args
+                                .get(3)
+                                .ok_or(ShaderBridgeError::Malformed("fmad missing c"))?;
+                            let (
+                                DxilVal::Scalar(a_id, a_s),
+                                DxilVal::Scalar(b_id, b_s),
+                                DxilVal::Scalar(c_id, c_s),
+                            ) = (
+                                resolve_val(
+                                    a_vid,
+                                    &mut vals,
+                                    &mut b,
+                                    &mut u32_consts,
+                                    &mut i32_consts,
+                                    &mut f32_consts,
+                                )?,
+                                resolve_val(
+                                    b_vid,
+                                    &mut vals,
+                                    &mut b,
+                                    &mut u32_consts,
+                                    &mut i32_consts,
+                                    &mut f32_consts,
+                                )?,
+                                resolve_val(
+                                    c_vid,
+                                    &mut vals,
+                                    &mut b,
+                                    &mut u32_consts,
+                                    &mut i32_consts,
+                                    &mut f32_consts,
+                                )?,
+                            )
+                            else {
+                                return Err(ShaderBridgeError::Malformed("fmad non-scalar"));
+                            };
+                            let af = coerce_scalar(&mut b, a_id, a_s, SpirvScalarTy::F32)?;
+                            let bf = coerce_scalar(&mut b, b_id, b_s, SpirvScalarTy::F32)?;
+                            let cf = coerce_scalar(&mut b, c_id, c_s, SpirvScalarTy::F32)?;
+                            let fma = b.alloc();
+                            SpvBuilder::emit(
+                                &mut b.body,
+                                OP_EXT_INST,
+                                &[ty_f32, fma, glsl_ext, GLSL_FMA, af, bf, cf],
+                            );
+                            vals.insert(*res_id, DxilVal::Scalar(fma, SpirvScalarTy::F32));
+                        }
+                        DXOP_DOT2 | DXOP_DOT3 | DXOP_DOT4 => {
+                            let n = match dxop {
+                                DXOP_DOT2 => 2usize,
+                                DXOP_DOT3 => 3usize,
+                                _ => 4usize,
+                            };
+                            let mut va = Vec::with_capacity(n);
+                            let mut vb = Vec::with_capacity(n);
+                            for i in 0..n {
+                                let av = *args
+                                    .get(1 + i)
+                                    .ok_or(ShaderBridgeError::Malformed("dot missing arg"))?;
+                                let bv = *args
+                                    .get(1 + n + i)
+                                    .ok_or(ShaderBridgeError::Malformed("dot missing arg"))?;
+                                let (DxilVal::Scalar(ai, as_), DxilVal::Scalar(bi, bs)) = (
+                                    resolve_val(
+                                        av,
+                                        &mut vals,
+                                        &mut b,
+                                        &mut u32_consts,
+                                        &mut i32_consts,
+                                        &mut f32_consts,
+                                    )?,
+                                    resolve_val(
+                                        bv,
+                                        &mut vals,
+                                        &mut b,
+                                        &mut u32_consts,
+                                        &mut i32_consts,
+                                        &mut f32_consts,
+                                    )?,
+                                ) else {
+                                    return Err(ShaderBridgeError::Malformed("dot non-scalar"));
+                                };
+                                va.push(coerce_scalar(&mut b, ai, as_, SpirvScalarTy::F32)?);
+                                vb.push(coerce_scalar(&mut b, bi, bs, SpirvScalarTy::F32)?);
+                            }
+                            let vec_ty = match n {
+                                2 => ty_v2f32,
+                                3 => ty_v3f32,
+                                _ => ty_v4f32,
+                            };
+                            let vec_a = b.alloc();
+                            let mut ops_a = vec![vec_ty, vec_a];
+                            ops_a.extend_from_slice(&va);
+                            SpvBuilder::emit(&mut b.body, OP_COMPOSITE_CONSTRUCT, &ops_a);
+                            let vec_b = b.alloc();
+                            let mut ops_b = vec![vec_ty, vec_b];
+                            ops_b.extend_from_slice(&vb);
+                            SpvBuilder::emit(&mut b.body, OP_COMPOSITE_CONSTRUCT, &ops_b);
+                            let out = b.alloc();
+                            SpvBuilder::emit(&mut b.body, OP_DOT, &[ty_f32, out, vec_a, vec_b]);
+                            vals.insert(*res_id, DxilVal::Scalar(out, SpirvScalarTy::F32));
+                        }
+                        _ => {
+                            return Err(ShaderBridgeError::UnsupportedDxil(
+                                "unsupported dx.op intrinsic in DXIL",
+                            ));
+                        }
                     }
                 }
+                LlvmInst::Phi { .. } => {}
+                LlvmInst::Br { dest } => {
+                    let target_lbl = if latch_redirect.contains_key(&(bb, *dest)) {
+                        synth_cont_lbl[dest]
+                    } else {
+                        bb_lbls[*dest]
+                    };
+                    if let Some(&merge_bb) = cfg.loop_merge.get(&bb) {
+                        let cont_lbl = if let Some(&cl) = synth_cont_lbl.get(&bb) {
+                            cl
+                        } else {
+                            bb_lbls[cfg.loop_latches[&bb][0]]
+                        };
+                        SpvBuilder::emit(
+                            &mut bb_term[bb],
+                            OP_LOOP_MERGE,
+                            &[bb_lbls[merge_bb], cont_lbl, 0],
+                        );
+                    }
+                    SpvBuilder::emit(&mut bb_term[bb], OP_BRANCH, &[target_lbl]);
+                    terminated = true;
+                }
+                LlvmInst::BrCond {
+                    cond,
+                    true_bb,
+                    false_bb,
+                } => {
+                    let cv = resolve_val(
+                        *cond,
+                        &mut vals,
+                        &mut b,
+                        &mut u32_consts,
+                        &mut i32_consts,
+                        &mut f32_consts,
+                    )?;
+                    let DxilVal::Scalar(c_id, c_s) = cv else {
+                        return Err(ShaderBridgeError::Malformed("non-scalar branch condition"));
+                    };
+                    let cond_bool = if c_s == SpirvScalarTy::Bool {
+                        c_id
+                    } else {
+                        let c_i = coerce_scalar(&mut b, c_id, c_s, SpirvScalarTy::I32)?;
+                        let b_id = b.alloc();
+                        SpvBuilder::emit(
+                            &mut b.body,
+                            OP_I_NOT_EQUAL,
+                            &[ty_bool, b_id, c_i, c_i32_0],
+                        );
+                        b_id
+                    };
+                    if *true_bb == *false_bb {
+                        let target_lbl = if latch_redirect.contains_key(&(bb, *true_bb)) {
+                            synth_cont_lbl[true_bb]
+                        } else {
+                            bb_lbls[*true_bb]
+                        };
+                        SpvBuilder::emit(&mut bb_term[bb], OP_BRANCH, &[target_lbl]);
+                    } else {
+                        if let Some(&merge_bb) = cfg.loop_merge.get(&bb) {
+                            let cont_lbl = if let Some(&cl) = synth_cont_lbl.get(&bb) {
+                                cl
+                            } else {
+                                bb_lbls[cfg.loop_latches[&bb][0]]
+                            };
+                            SpvBuilder::emit(
+                                &mut bb_term[bb],
+                                OP_LOOP_MERGE,
+                                &[bb_lbls[merge_bb], cont_lbl, 0],
+                            );
+                        } else if let Some(&merge_bb) = cfg.sel_merge.get(&bb) {
+                            SpvBuilder::emit(
+                                &mut bb_term[bb],
+                                OP_SELECTION_MERGE,
+                                &[bb_lbls[merge_bb], 0],
+                            );
+                        }
+                        let t_lbl = if latch_redirect.contains_key(&(bb, *true_bb)) {
+                            synth_cont_lbl[true_bb]
+                        } else {
+                            bb_lbls[*true_bb]
+                        };
+                        let f_lbl = if latch_redirect.contains_key(&(bb, *false_bb)) {
+                            synth_cont_lbl[false_bb]
+                        } else {
+                            bb_lbls[*false_bb]
+                        };
+                        SpvBuilder::emit(
+                            &mut bb_term[bb],
+                            OP_BRANCH_CONDITIONAL,
+                            &[cond_bool, t_lbl, f_lbl],
+                        );
+                    }
+                    terminated = true;
+                }
+                LlvmInst::Unreachable => {
+                    SpvBuilder::emit(&mut bb_term[bb], OP_UNREACHABLE, &[]);
+                    terminated = true;
+                }
+                LlvmInst::UnsupportedSwitch => {
+                    return Err(ShaderBridgeError::UnsupportedDxil(
+                        "switch control flow is not supported in DXIL",
+                    ));
+                }
+                LlvmInst::Ret => {
+                    SpvBuilder::emit(&mut bb_term[bb], OP_RETURN, &[]);
+                    terminated = true;
+                }
             }
-            LlvmInst::UnsupportedControlFlow => {
-                return Err(ShaderBridgeError::UnsupportedDxil(
-                    "conditional branch / PHI control flow is not supported in DXIL",
-                ));
-            }
-            LlvmInst::Ret => {
-                SpvBuilder::emit(&mut b.body, OP_RETURN, &[]);
-            }
+        }
+        bb_insts[bb] = std::mem::take(&mut b.body);
+        if !terminated {
+            SpvBuilder::emit(&mut bb_term[bb], OP_RETURN, &[]);
         }
     }
 
-    if !matches!(func.insts.last(), Some(LlvmInst::Ret)) {
-        SpvBuilder::emit(&mut b.body, OP_RETURN, &[]);
+    // Resolve OpPhi instructions now that all block SSA values (including loop back-edges)
+    // have been emitted.
+    let mut synth_cont_phis: HashMap<usize, Vec<u32>> = HashMap::new();
+    for (bb, phi_id, dst_s, incoming) in pending_phis {
+        let spv_ty = spv_ty_for_scalar(dst_s);
+        let mut phi_ops = vec![spv_ty, phi_id];
+        let mut latch_pairs: Vec<(u32, usize)> = Vec::new();
+        let mut seen_preds: std::collections::HashSet<usize> = std::collections::HashSet::new();
+
+        for &(val_id, pred_bb) in incoming {
+            if pred_bb >= func.blocks.len() || !cfg.reachable[pred_bb] {
+                continue;
+            }
+            let dv = resolve_val(
+                val_id,
+                &mut vals,
+                &mut b,
+                &mut u32_consts,
+                &mut i32_consts,
+                &mut f32_consts,
+            )?;
+            let DxilVal::Scalar(v_id, v_s) = dv else {
+                return Err(ShaderBridgeError::UnsupportedDxil("non-scalar PHI in DXIL"));
+            };
+            let coerced = if v_s == dst_s {
+                v_id
+            } else {
+                b.body = std::mem::take(&mut bb_insts[pred_bb]);
+                let c = coerce_scalar(&mut b, v_id, v_s, dst_s)?;
+                bb_insts[pred_bb] = std::mem::take(&mut b.body);
+                c
+            };
+            if latch_redirect.contains_key(&(pred_bb, bb)) {
+                latch_pairs.push((coerced, pred_bb));
+            } else if seen_preds.insert(pred_bb) {
+                phi_ops.push(coerced);
+                phi_ops.push(bb_lbls[pred_bb]);
+            }
+        }
+
+        if !latch_pairs.is_empty() {
+            let clbl = synth_cont_lbl[&bb];
+            if latch_pairs.len() == 1 {
+                phi_ops.push(latch_pairs[0].0);
+                phi_ops.push(clbl);
+            } else {
+                let tmp_id = b.alloc();
+                let mut c_ops = vec![spv_ty, tmp_id];
+                for (cid, pbb) in latch_pairs {
+                    c_ops.push(cid);
+                    c_ops.push(bb_lbls[pbb]);
+                }
+                SpvBuilder::emit(synth_cont_phis.entry(bb).or_default(), OP_PHI, &c_ops);
+                phi_ops.push(tmp_id);
+                phi_ops.push(clbl);
+            }
+        }
+
+        SpvBuilder::emit(&mut bb_phis[bb], OP_PHI, &phi_ops);
     }
+
+    b.body = fn_header;
+    for &bb in &cfg.rpo {
+        SpvBuilder::emit(&mut b.body, OP_LABEL, &[bb_lbls[bb]]);
+        b.body.extend_from_slice(&bb_phis[bb]);
+        b.body.extend_from_slice(&bb_insts[bb]);
+        b.body.extend_from_slice(&bb_term[bb]);
+        if let Some(&clbl) = synth_cont_lbl.get(&bb) {
+            SpvBuilder::emit(&mut b.body, OP_LABEL, &[clbl]);
+            if let Some(cphis) = synth_cont_phis.get(&bb) {
+                b.body.extend_from_slice(cphis);
+            }
+            SpvBuilder::emit(&mut b.body, OP_BRANCH, &[bb_lbls[bb]]);
+        }
+    }
+
     SpvBuilder::emit(&mut b.body, OP_FUNCTION_END, &[]);
     SpvBuilder::emit_str(
         &mut b.entry_points,

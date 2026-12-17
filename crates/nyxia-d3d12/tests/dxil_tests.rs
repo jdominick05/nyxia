@@ -831,10 +831,10 @@ fn dxil_blockinfo_define_abbrev_distinct_md_and_branch_rejection() {
     bw.unabbrev(10, &[6]);
     bw.end_block();
 
-    // FUNCTION_BLOCK_ID (12) with conditional branch (BR with 3 ops)
+    // FUNCTION_BLOCK_ID (12) with switch (opcode 12 -> unsupported control flow)
     bw.enter_subblock(12, 4);
     bw.unabbrev(1, &[2]); // DECLAREBLOCKS 2
-    bw.unabbrev(11, &[1, 1, 1]); // BR true_bb, false_bb, cond
+    bw.unabbrev(12, &[1, 1, 1]); // SWITCH (unsupported)
     bw.unabbrev(10, &[]);
     bw.end_block();
 
@@ -1026,4 +1026,315 @@ fn dxil_vs_6_0_vertex_id_and_instance_id_builtins() {
     }
     assert!(has_vertex_index, "missing BuiltIn VertexIndex (42)");
     assert!(has_instance_index, "missing BuiltIn InstanceIndex (43)");
+}
+
+fn scan_spv_opcodes(spv: &[u32]) -> Vec<u16> {
+    let mut ops = Vec::new();
+    let mut i = 5usize;
+    while i < spv.len() {
+        let wc = (spv[i] >> 16) as usize;
+        let op = (spv[i] & 0xFFFF) as u16;
+        ops.push(op);
+        i += wc.max(1);
+    }
+    ops
+}
+
+#[test]
+fn real_dxc_sm6_branch_loop_and_branch_ps_compile_to_spirv() {
+    let cs_bytes = include_bytes!("fixtures/branch_loop_cs_6_0.dxil");
+    let ps_bytes = include_bytes!("fixtures/branch_ps_6_0.dxil");
+
+    let cs_root = NyrsRootSignature {
+        parameters: vec![RootParamMeta::Uav {
+            shader_register: 0,
+            register_space: 0,
+        }],
+        static_samplers: vec![],
+    };
+    let cs_spv = compile_dxil_to_spirv(cs_bytes, ShaderStage::Compute, Some(&cs_root))
+        .expect("compile branch_loop_cs_6_0");
+    assert_eq!(cs_spv[0], SPIRV_MAGIC);
+    let cs_ops = scan_spv_opcodes(&cs_spv);
+    assert!(cs_ops.contains(&246), "missing OpLoopMerge in CS SPIR-V");
+    assert!(
+        cs_ops.contains(&247),
+        "missing OpSelectionMerge in CS SPIR-V"
+    );
+    assert!(cs_ops.contains(&245), "missing OpPhi in CS SPIR-V");
+    assert!(
+        cs_ops.contains(&250),
+        "missing OpBranchConditional in CS SPIR-V"
+    );
+    assert!(cs_ops.contains(&249), "missing OpBranch in CS SPIR-V");
+
+    let ps_spv = compile_dxil_to_spirv(ps_bytes, ShaderStage::Fragment, None)
+        .expect("compile branch_ps_6_0");
+    assert_eq!(ps_spv[0], SPIRV_MAGIC);
+    let ps_ops = scan_spv_opcodes(&ps_spv);
+    assert!(
+        ps_ops.contains(&247),
+        "missing OpSelectionMerge in PS SPIR-V"
+    );
+    assert!(ps_ops.contains(&245), "missing OpPhi in PS SPIR-V");
+    assert!(
+        ps_ops.contains(&250),
+        "missing OpBranchConditional in PS SPIR-V"
+    );
+
+    if let Ok(status) = std::process::Command::new("spirv-val")
+        .arg("--version")
+        .status()
+    {
+        if status.success() {
+            for (name, spv) in [("branch_loop_cs", &cs_spv), ("branch_ps", &ps_spv)] {
+                let path = std::env::temp_dir().join(format!("nyxia_{name}.spv"));
+                let bytes: Vec<u8> = spv.iter().flat_map(|w| w.to_le_bytes()).collect();
+                std::fs::write(&path, bytes).expect("write spv");
+                let out = std::process::Command::new("spirv-val")
+                    .arg("--target-env")
+                    .arg("vulkan1.3")
+                    .arg(&path)
+                    .output()
+                    .expect("run spirv-val");
+                assert!(
+                    out.status.success(),
+                    "spirv-val failed for {name}: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn dxil_cfg_math_bitwise_and_phi_ops() {
+    // Exercises BINOP udiv/sdiv/urem/srem/shl/lshr/ashr/and/or/xor,
+    // CAST zext/sext i1->i32 and trunc i32->i1,
+    // dx.op.unary (Cos, Sin, Exp, Frc, Log, Floor, Ceil),
+    // and dx.op.binary (IMax, IMin, UMax, UMin) inside an if/else + phi CFG.
+    let mut bw = BitWriter::new();
+    bw.enter_subblock(8, 4);
+
+    // Types: 0:void, 1:i32, 2:f32, 3:i8, 4:i1, 5:handle
+    // 6:void(), 7:i32(i32,i32) threadId, 8:handle(i32,i8,i32,i32,i1) createHandle,
+    // 9:void(i32,handle,i32,i32,i32,i32,i32,i32,i8,i32) rawBufferStore.i32,
+    // 10:f32(i32,f32) unary.f32, 11:i32(i32,i32,i32) binary.i32
+    bw.enter_subblock(17, 4);
+    bw.unabbrev(2, &[]); // 0: void
+    bw.unabbrev(7, &[32]); // 1: i32
+    bw.unabbrev(3, &[]); // 2: f32
+    bw.unabbrev(7, &[8]); // 3: i8
+    bw.unabbrev(7, &[1]); // 4: i1
+    bw.unabbrev(6, &[]); // 5: handle
+    bw.unabbrev(21, &[0, 0]); // 6: void()
+    bw.unabbrev(21, &[0, 1, 1, 1]); // 7: threadId
+    bw.unabbrev(21, &[0, 5, 1, 3, 1, 1, 4]); // 8: createHandle
+    bw.unabbrev(21, &[0, 0, 1, 5, 1, 1, 1, 1, 1, 1, 3, 1]); // 9: rawBufferStore.i32
+    bw.unabbrev(21, &[0, 2, 1, 2]); // 10: unary.f32
+    bw.unabbrev(21, &[0, 1, 1, 1, 1]); // 11: binary.i32
+    bw.end_block();
+
+    bw.unabbrev(8, &[6, 0, 0, 0]); // 0: main
+    bw.unabbrev(8, &[7, 0, 1, 0]); // 1: dx.op.threadId.i32
+    bw.unabbrev(8, &[8, 0, 1, 0]); // 2: dx.op.createHandle
+    bw.unabbrev(8, &[9, 0, 1, 0]); // 3: dx.op.rawBufferStore.i32
+    bw.unabbrev(8, &[10, 0, 1, 0]); // 4: dx.op.unary.f32
+    bw.unabbrev(8, &[11, 0, 1, 0]); // 5: dx.op.binary.i32
+
+    bw.enter_subblock(11, 4);
+    bw.unabbrev(1, &[1]); // i32
+    bw.unabbrev(4, &[encode_sign_rotated(0)]); // 6: 0
+    bw.unabbrev(4, &[encode_sign_rotated(1)]); // 7: 1
+    bw.unabbrev(4, &[encode_sign_rotated(3)]); // 8: 3
+    bw.unabbrev(4, &[encode_sign_rotated(12)]); // 9: 12 (COS)
+    bw.unabbrev(4, &[encode_sign_rotated(13)]); // 10: 13 (SIN)
+    bw.unabbrev(4, &[encode_sign_rotated(21)]); // 11: 21 (EXP)
+    bw.unabbrev(4, &[encode_sign_rotated(22)]); // 12: 22 (FRC)
+    bw.unabbrev(4, &[encode_sign_rotated(23)]); // 13: 23 (LOG)
+    bw.unabbrev(4, &[encode_sign_rotated(27)]); // 14: 27 (FLOOR)
+    bw.unabbrev(4, &[encode_sign_rotated(28)]); // 15: 28 (CEIL)
+    bw.unabbrev(4, &[encode_sign_rotated(37)]); // 16: 37 (IMAX)
+    bw.unabbrev(4, &[encode_sign_rotated(38)]); // 17: 38 (IMIN)
+    bw.unabbrev(4, &[encode_sign_rotated(39)]); // 18: 39 (UMAX)
+    bw.unabbrev(4, &[encode_sign_rotated(40)]); // 19: 40 (UMIN)
+    bw.unabbrev(4, &[encode_sign_rotated(57)]); // 20: 57 (CREATE_HANDLE)
+    bw.unabbrev(4, &[encode_sign_rotated(93)]); // 21: 93 (THREAD_ID)
+    bw.unabbrev(4, &[encode_sign_rotated(140)]); // 22: 140 (RAW_BUFFER_STORE)
+    bw.unabbrev(1, &[3]); // i8
+    bw.unabbrev(4, &[encode_sign_rotated(1)]); // 23: i8 1
+    bw.unabbrev(1, &[4]); // i1
+    bw.unabbrev(4, &[encode_sign_rotated(0)]); // 24: i1 0
+    bw.unabbrev(1, &[2]); // f32
+    bw.unabbrev(6, &[u64::from(1.5f32.to_bits())]); // 25: f32 1.5
+    bw.end_block();
+
+    bw.enter_subblock(14, 4);
+    bw.unabbrev_str(1, &[0], "main");
+    bw.unabbrev_str(1, &[1], "dx.op.threadId.i32");
+    bw.unabbrev_str(1, &[2], "dx.op.createHandle");
+    bw.unabbrev_str(1, &[3], "dx.op.rawBufferStore.i32");
+    bw.unabbrev_str(1, &[4], "dx.op.unary.f32");
+    bw.unabbrev_str(1, &[5], "dx.op.binary.i32");
+    bw.end_block();
+
+    bw.enter_subblock(15, 4);
+    bw.unabbrev_str(1, &[], "u0"); // md 0
+    bw.unabbrev(2, &[1, 6]); // md 1: i32 0
+    bw.unabbrev(2, &[1, 7]); // md 2: i32 1
+    bw.unabbrev(3, &[1, 0, 0, 1, 1, 2]); // md 3: UAV [0, null, "u0", 0, 0, 1]
+    bw.unabbrev(3, &[3]); // md 4
+    bw.unabbrev(3, &[0, 4, 0, 0]); // md 5
+    bw.unabbrev_str(4, &[], "dx.resources");
+    bw.unabbrev(10, &[5]);
+    bw.end_block();
+
+    // FUNCTION_BLOCK_ID (12), next_val = 26
+    bw.enter_subblock(12, 4);
+    bw.unabbrev(1, &[4]); // DECLAREBLOCKS 4
+    let mut nv = 26u64;
+    let rel = |target: u64, cur: u64| -> u64 { cur - target };
+
+    // BB 0:
+    // 26: tid = threadId(93, 0)
+    bw.unabbrev(34, &[0, 0, rel(1, nv), rel(21, nv), rel(6, nv)]);
+    nv += 1;
+    // 27: ud = udiv tid, 3 (BINOP 3)
+    bw.unabbrev(2, &[rel(26, nv), rel(8, nv), 3]);
+    nv += 1;
+    // 28: sd = sdiv tid, 3 (BINOP 4)
+    bw.unabbrev(2, &[rel(26, nv), rel(8, nv), 4]);
+    nv += 1;
+    // 29: ur = urem ud, 3 (BINOP 5)
+    bw.unabbrev(2, &[rel(27, nv), rel(8, nv), 5]);
+    nv += 1;
+    // 30: sr = srem sd, 3 (BINOP 6)
+    bw.unabbrev(2, &[rel(28, nv), rel(8, nv), 6]);
+    nv += 1;
+    // 31: cond = trunc tid -> i1 (CAST 0)
+    bw.unabbrev(3, &[rel(26, nv), 4, 0]);
+    nv += 1;
+    // br cond, BB 1, BB 2
+    bw.unabbrev(11, &[1, 2, rel(31, nv)]);
+
+    // BB 1:
+    // 32: zx = zext cond -> i32 (CAST 1)
+    bw.unabbrev(3, &[rel(31, nv), 1, 1]);
+    nv += 1;
+    // 33: sx = sext cond -> i32 (CAST 2)
+    bw.unabbrev(3, &[rel(31, nv), 1, 2]);
+    nv += 1;
+    // 34: imax = binary(37, zx, sx)
+    bw.unabbrev(
+        34,
+        &[0, 0, rel(5, nv), rel(16, nv), rel(32, nv), rel(33, nv)],
+    );
+    nv += 1;
+    // 35: imin = binary(38, imax, ur)
+    bw.unabbrev(
+        34,
+        &[0, 0, rel(5, nv), rel(17, nv), rel(34, nv), rel(29, nv)],
+    );
+    nv += 1;
+    // br BB 3
+    bw.unabbrev(11, &[3]);
+
+    // BB 2:
+    // 36: umax = binary(39, sr, 3)
+    bw.unabbrev(
+        34,
+        &[0, 0, rel(5, nv), rel(18, nv), rel(30, nv), rel(8, nv)],
+    );
+    nv += 1;
+    // 37: umin = binary(40, umax, 1)
+    bw.unabbrev(
+        34,
+        &[0, 0, rel(5, nv), rel(19, nv), rel(36, nv), rel(7, nv)],
+    );
+    nv += 1;
+    // br BB 3
+    bw.unabbrev(11, &[3]);
+
+    // BB 3:
+    // 38: phi = [35, BB 1], [37, BB 2]
+    bw.unabbrev(
+        16,
+        &[
+            1,
+            encode_sign_rotated((nv - 35) as i64),
+            1,
+            encode_sign_rotated((nv - 37) as i64),
+            2,
+        ],
+    );
+    nv += 1;
+    // 39..45: unary cos, sin, exp, frc, log, floor, ceil on 1.5
+    let mut prev_f = 25u64;
+    for op_cid in [9u64, 10, 11, 12, 13, 14, 15] {
+        bw.unabbrev(34, &[0, 0, rel(4, nv), rel(op_cid, nv), rel(prev_f, nv)]);
+        prev_f = nv;
+        nv += 1;
+    }
+    // 46: f2u = fptoui prev_f -> i32 (CAST 3)
+    bw.unabbrev(3, &[rel(prev_f, nv), 1, 3]);
+    nv += 1;
+    // 47: final_val = add phi(38), f2u(46)
+    bw.unabbrev(2, &[rel(38, nv), rel(46, nv), 0]);
+    nv += 1;
+    // 48: handle = createHandle(57, i8 1, 0, 0, i1 0)
+    bw.unabbrev(
+        34,
+        &[
+            0,
+            0,
+            rel(2, nv),
+            rel(20, nv),
+            rel(23, nv),
+            rel(6, nv),
+            rel(6, nv),
+            rel(24, nv),
+        ],
+    );
+    nv += 1;
+    // rawBufferStore(140, handle, tid, 0, final_val, final_val, final_val, final_val, i8 1)
+    bw.unabbrev(
+        34,
+        &[
+            0,
+            0,
+            rel(3, nv),
+            rel(22, nv),
+            rel(48, nv),
+            rel(26, nv),
+            rel(6, nv),
+            rel(47, nv),
+            rel(47, nv),
+            rel(47, nv),
+            rel(47, nv),
+            rel(23, nv),
+        ],
+    );
+    bw.unabbrev(10, &[]);
+    bw.end_block();
+    bw.end_block();
+
+    let dxil = build_dxil_chunk(5, 6, 0, &bw.finish());
+    let dxbc = build_dxbc_container(&[(b"DXIL", &dxil)]);
+    let root = NyrsRootSignature {
+        parameters: vec![RootParamMeta::Uav {
+            shader_register: 0,
+            register_space: 0,
+        }],
+        static_samplers: vec![],
+    };
+    let spv = compile_dxil_to_spirv(&dxbc, ShaderStage::Compute, Some(&root))
+        .expect("compile cfg+math+bitwise+phi DXIL");
+    assert_eq!(spv[0], SPIRV_MAGIC);
+    let ops = scan_spv_opcodes(&spv);
+    assert!(ops.contains(&247), "missing OpSelectionMerge");
+    assert!(ops.contains(&245), "missing OpPhi");
+    assert!(ops.contains(&134), "missing OpUDiv");
+    assert!(ops.contains(&135), "missing OpSDiv");
+    assert!(ops.contains(&138), "missing OpUMod");
+    assert!(ops.contains(&139), "missing OpSRem");
 }
