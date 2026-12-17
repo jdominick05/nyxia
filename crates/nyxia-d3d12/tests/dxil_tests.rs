@@ -1,0 +1,781 @@
+//! Clean-room unit tests for DXIL (SM 6.0+ LLVM 3.7 bitcode) parsing and SPIR-V 1.6 emission.
+
+use gantry_host_api::descriptor::DescriptorKind;
+use gantry_host_api::pipeline::{ShaderStage, TableRange};
+use nyxia_d3d12::dxbc::{DXBC_MAGIC, compile_dxbc_to_spirv_with_root};
+use nyxia_d3d12::dxil::{
+    DXIL_MAGIC, LLVM_BITCODE_MAGIC, compile_dxil_to_spirv, parse_dxil_bitcode,
+    parse_dxil_program_header,
+};
+use nyxia_d3d12::root_sig::{NyrsRootSignature, RootParamMeta};
+use nyxia_d3d12::shader::{SPIRV_MAGIC, ShaderBridgeError, ShaderCache};
+
+struct BitWriter {
+    bytes: Vec<u8>,
+    bit_pos: usize,
+    width_stack: Vec<(u32, usize)>,
+}
+
+impl BitWriter {
+    fn new() -> Self {
+        Self {
+            bytes: LLVM_BITCODE_MAGIC.to_vec(),
+            bit_pos: 32,
+            width_stack: vec![(2, 0)],
+        }
+    }
+
+    fn cur_width(&self) -> u32 {
+        self.width_stack.last().map_or(2, |w| w.0)
+    }
+
+    fn write_bits(&mut self, val: u64, width: u32) {
+        for i in 0..width as usize {
+            let bp = self.bit_pos + i;
+            if bp / 8 >= self.bytes.len() {
+                self.bytes.push(0);
+            }
+            if ((val >> i) & 1) != 0 {
+                self.bytes[bp / 8] |= 1 << (bp % 8);
+            }
+        }
+        self.bit_pos += width as usize;
+    }
+
+    fn write_vbr(&mut self, mut val: u64, width: u32) {
+        let mask = (1u64 << (width - 1)) - 1;
+        let cont = 1u64 << (width - 1);
+        loop {
+            let chunk = val & mask;
+            val >>= width - 1;
+            if val == 0 {
+                self.write_bits(chunk, width);
+                break;
+            } else {
+                self.write_bits(chunk | cont, width);
+            }
+        }
+    }
+
+    fn align_32(&mut self) {
+        let rem = self.bit_pos % 32;
+        if rem != 0 {
+            self.write_bits(0, (32 - rem) as u32);
+        }
+    }
+
+    fn enter_subblock(&mut self, block_id: u32, new_width: u32) {
+        let cw = self.cur_width();
+        self.write_bits(1, cw);
+        self.write_vbr(u64::from(block_id), 8);
+        self.write_vbr(u64::from(new_width), 4);
+        self.align_32();
+        let size_pos = self.bit_pos;
+        self.write_bits(0, 32);
+        self.width_stack.push((new_width, size_pos));
+    }
+
+    fn end_block(&mut self) {
+        let cw = self.cur_width();
+        self.write_bits(0, cw);
+        self.align_32();
+        let (_, size_pos) = self.width_stack.pop().expect("block stack");
+        let words = ((self.bit_pos - (size_pos + 32)) / 32) as u32;
+        let byte_idx = size_pos / 8;
+        self.bytes[byte_idx..byte_idx + 4].copy_from_slice(&words.to_le_bytes());
+    }
+
+    fn unabbrev(&mut self, code: u64, ops: &[u64]) {
+        let cw = self.cur_width();
+        self.write_bits(3, cw);
+        self.write_vbr(code, 6);
+        self.write_vbr(ops.len() as u64, 6);
+        for &op in ops {
+            self.write_vbr(op, 6);
+        }
+    }
+
+    fn unabbrev_str(&mut self, code: u64, prefix: &[u64], s: &str) {
+        let mut ops = prefix.to_vec();
+        for &b in s.as_bytes() {
+            ops.push(u64::from(b));
+        }
+        self.unabbrev(code, &ops);
+    }
+
+    fn finish(self) -> Vec<u8> {
+        self.bytes
+    }
+}
+
+fn encode_sign_rotated(v: i64) -> u64 {
+    if v >= 0 {
+        (v as u64) << 1
+    } else {
+        ((-v as u64) << 1) | 1
+    }
+}
+
+fn build_dxil_chunk(kind: u16, major: u8, minor: u8, bitcode: &[u8]) -> Vec<u8> {
+    let prog_ver = (u32::from(kind) << 16) | (u32::from(major) << 4) | u32::from(minor);
+    let total_bytes = 24 + bitcode.len();
+    let size_u32 = total_bytes.div_ceil(4) as u32;
+    let mut out = Vec::with_capacity(size_u32 as usize * 4);
+    out.extend_from_slice(&prog_ver.to_le_bytes());
+    out.extend_from_slice(&size_u32.to_le_bytes());
+    out.extend_from_slice(&DXIL_MAGIC.to_le_bytes());
+    out.extend_from_slice(&0x0001_0000u32.to_le_bytes());
+    out.extend_from_slice(&16u32.to_le_bytes()); // bitcode_offset relative to byte 8
+    out.extend_from_slice(&(bitcode.len() as u32).to_le_bytes());
+    out.extend_from_slice(bitcode);
+    while out.len() % 4 != 0 {
+        out.push(0);
+    }
+    out
+}
+
+fn build_sig_chunk(elements: &[(&str, u32, u32, u32, u32, u8)]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&(elements.len() as u32).to_le_bytes());
+    out.extend_from_slice(&8u32.to_le_bytes());
+    let str_base = 8 + elements.len() * 24;
+    let mut strings = Vec::new();
+    for &(name, sem_idx, sys_val, comp_ty, reg, mask) in elements {
+        let name_off = str_base + strings.len();
+        strings.extend_from_slice(name.as_bytes());
+        strings.push(0);
+        out.extend_from_slice(&(name_off as u32).to_le_bytes());
+        out.extend_from_slice(&sem_idx.to_le_bytes());
+        out.extend_from_slice(&sys_val.to_le_bytes());
+        out.extend_from_slice(&comp_ty.to_le_bytes());
+        out.extend_from_slice(&reg.to_le_bytes());
+        out.push(mask);
+        out.push(mask);
+        out.extend_from_slice(&0u16.to_le_bytes());
+    }
+    out.extend_from_slice(&strings);
+    out
+}
+
+fn build_dxbc_container(chunks: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
+    let header_size = 32 + chunks.len() * 4;
+    let mut offsets = Vec::with_capacity(chunks.len());
+    let mut cursor = header_size;
+    for (_, payload) in chunks {
+        offsets.push(cursor as u32);
+        cursor += 8 + payload.len();
+    }
+    let mut out = Vec::with_capacity(cursor);
+    out.extend_from_slice(&DXBC_MAGIC);
+    out.extend_from_slice(&[0u8; 16]);
+    out.extend_from_slice(&1u32.to_le_bytes());
+    out.extend_from_slice(&(cursor as u32).to_le_bytes());
+    out.extend_from_slice(&(chunks.len() as u32).to_le_bytes());
+    for off in offsets {
+        out.extend_from_slice(&off.to_le_bytes());
+    }
+    for (fourcc, payload) in chunks {
+        out.extend_from_slice(*fourcc);
+        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        out.extend_from_slice(payload);
+    }
+    out
+}
+
+fn build_vs_6_0_cbv_dxbc() -> Vec<u8> {
+    let mut bw = BitWriter::new();
+    bw.enter_subblock(8, 4); // MODULE_BLOCK_ID
+
+    // TYPE_BLOCK_ID_NEW (17)
+    // 0: void, 1: i32, 2: f32, 3: i8, 4: i1, 5: handle (opaque),
+    // 6: cbuf_ret {f32,f32,f32,f32}, 7: fn void(), 8: fn f32(i32,i32,i32,i8,i32),
+    // 9: fn void(i32,i32,i32,i8,f32), 10: fn handle(i32,i8,i32,i32,i1), 11: fn cbuf_ret(i32,handle,i32)
+    bw.enter_subblock(17, 4);
+    bw.unabbrev(2, &[]); // 0: void
+    bw.unabbrev(7, &[32]); // 1: i32
+    bw.unabbrev(3, &[]); // 2: f32
+    bw.unabbrev(7, &[8]); // 3: i8
+    bw.unabbrev(7, &[1]); // 4: i1
+    bw.unabbrev(6, &[]); // 5: opaque (handle)
+    bw.unabbrev(18, &[0, 2, 2, 2, 2]); // 6: {f32, f32, f32, f32}
+    bw.unabbrev(21, &[0, 0]); // 7: void()
+    bw.unabbrev(21, &[0, 2, 1, 1, 1, 3, 1]); // 8: loadInput
+    bw.unabbrev(21, &[0, 0, 1, 1, 1, 3, 2]); // 9: storeOutput
+    bw.unabbrev(21, &[0, 5, 1, 3, 1, 1, 4]); // 10: createHandle
+    bw.unabbrev(21, &[0, 6, 1, 1, 5, 1]); // 11: cbufferLoadLegacy
+    bw.end_block();
+
+    // Global functions (val_ids 0..=4)
+    bw.unabbrev(8, &[7, 0, 0, 0]); // 0: main (defined)
+    bw.unabbrev(8, &[8, 0, 1, 0]); // 1: dx.op.loadInput.f32
+    bw.unabbrev(8, &[9, 0, 1, 0]); // 2: dx.op.storeOutput.f32
+    bw.unabbrev(8, &[10, 0, 1, 0]); // 3: dx.op.createHandle
+    bw.unabbrev(8, &[11, 0, 1, 0]); // 4: dx.op.cbufferLoadLegacy.f32
+
+    // Global constants (val_ids 5..=14)
+    bw.enter_subblock(11, 4);
+    bw.unabbrev(1, &[1]); // SETTYPE i32
+    bw.unabbrev(4, &[encode_sign_rotated(0)]); // 5: i32 0
+    bw.unabbrev(4, &[encode_sign_rotated(1)]); // 6: i32 1
+    bw.unabbrev(4, &[encode_sign_rotated(2)]); // 7: i32 2
+    bw.unabbrev(4, &[encode_sign_rotated(3)]); // 8: i32 3
+    bw.unabbrev(4, &[encode_sign_rotated(4)]); // 9: i32 4 (LOAD_INPUT)
+    bw.unabbrev(4, &[encode_sign_rotated(5)]); // 10: i32 5 (STORE_OUTPUT)
+    bw.unabbrev(4, &[encode_sign_rotated(58)]); // 11: i32 58 (CREATE_HANDLE)
+    bw.unabbrev(4, &[encode_sign_rotated(59)]); // 12: i32 59 (CBUFFER_LOAD_LEGACY)
+    bw.unabbrev(1, &[3]); // SETTYPE i8
+    bw.unabbrev(4, &[encode_sign_rotated(2)]); // 13: i8 2 (CBV class)
+    bw.unabbrev(1, &[4]); // SETTYPE i1
+    bw.unabbrev(4, &[encode_sign_rotated(0)]); // 14: i1 0
+    bw.end_block();
+
+    // VALUE_SYMTAB_BLOCK_ID (14)
+    bw.enter_subblock(14, 4);
+    bw.unabbrev_str(1, &[0], "main");
+    bw.unabbrev_str(1, &[1], "dx.op.loadInput.f32");
+    bw.unabbrev_str(1, &[2], "dx.op.storeOutput.f32");
+    bw.unabbrev_str(1, &[3], "dx.op.createHandle");
+    bw.unabbrev_str(1, &[4], "dx.op.cbufferLoadLegacy.f32");
+    bw.end_block();
+
+    // METADATA_BLOCK_ID (15)
+    bw.enter_subblock(15, 4);
+    bw.unabbrev_str(1, &[], "cb0"); // md 0
+    bw.unabbrev(2, &[1, 5]); // md 1: i32 0
+    bw.unabbrev(2, &[1, 6]); // md 2: i32 1
+    // md 3: CBV resource entry [range_id=0, null, name="cb0", space=0, reg=0, count=1]
+    bw.unabbrev(3, &[2, 0, 1, 2, 2, 3]);
+    bw.unabbrev(3, &[4]); // md 4: cbv list [md 3]
+    bw.unabbrev(3, &[0, 0, 5, 0]); // md 5: dx.resources root [null, null, md 4, null]
+    bw.unabbrev_str(4, &[], "dx.resources");
+    bw.unabbrev(10, &[5]);
+    bw.end_block();
+
+    // FUNCTION_BLOCK_ID (12) for main (next_val = 15)
+    bw.enter_subblock(12, 4);
+    bw.unabbrev(1, &[1]); // DECLAREBLOCKS 1
+    let mut nv = 15u64;
+    let rel = |target: u64, cur: u64| -> u64 { cur - target };
+
+    // 15: handle = createHandle(58, i8 2, 0, 0, i1 0)
+    bw.unabbrev(
+        34,
+        &[
+            0,
+            0,
+            rel(3, nv),
+            rel(11, nv),
+            rel(13, nv),
+            rel(5, nv),
+            rel(5, nv),
+            rel(14, nv),
+        ],
+    );
+    nv += 1;
+    // 16: cb = cbufferLoadLegacy(59, handle, 0)
+    bw.unabbrev(
+        34,
+        &[0, 0, rel(4, nv), rel(12, nv), rel(15, nv), rel(5, nv)],
+    );
+    nv += 1;
+    // 17: dx_off = extractvalue cb, 0
+    bw.unabbrev(26, &[rel(16, nv), 0]);
+    nv += 1;
+    // 18..21: pos.xyzw = loadInput(4, 0, 0, 0..3, 0)
+    for col in [5u64, 6, 7, 8] {
+        bw.unabbrev(
+            34,
+            &[
+                0,
+                0,
+                rel(1, nv),
+                rel(9, nv),
+                rel(5, nv),
+                rel(5, nv),
+                rel(col, nv),
+                rel(5, nv),
+            ],
+        );
+        nv += 1;
+    }
+    // 22: pos_x_shifted = fadd pos.x (18), dx_off (17)
+    bw.unabbrev(2, &[rel(18, nv), rel(17, nv), 0]);
+    nv += 1;
+    // storeOutput(5, 0, 0, 0, pos_x_shifted)
+    bw.unabbrev(
+        34,
+        &[
+            0,
+            0,
+            rel(2, nv),
+            rel(10, nv),
+            rel(5, nv),
+            rel(5, nv),
+            rel(5, nv),
+            rel(22, nv),
+        ],
+    );
+    // storeOutput(5, 0, 0, 1..3, pos.yzw)
+    for (col, src) in [(6u64, 19u64), (7, 20), (8, 21)] {
+        bw.unabbrev(
+            34,
+            &[
+                0,
+                0,
+                rel(2, nv),
+                rel(10, nv),
+                rel(5, nv),
+                rel(5, nv),
+                rel(col, nv),
+                rel(src, nv),
+            ],
+        );
+    }
+    // 23..26: color.xyzw = loadInput(4, 1, 0, 0..3, 0)
+    for col in [5u64, 6, 7, 8] {
+        bw.unabbrev(
+            34,
+            &[
+                0,
+                0,
+                rel(1, nv),
+                rel(9, nv),
+                rel(6, nv),
+                rel(5, nv),
+                rel(col, nv),
+                rel(5, nv),
+            ],
+        );
+        nv += 1;
+    }
+    for (col, src) in [(5u64, 23u64), (6, 24), (7, 25), (8, 26)] {
+        bw.unabbrev(
+            34,
+            &[
+                0,
+                0,
+                rel(2, nv),
+                rel(10, nv),
+                rel(6, nv),
+                rel(5, nv),
+                rel(col, nv),
+                rel(src, nv),
+            ],
+        );
+    }
+    bw.unabbrev(10, &[]); // RET
+    bw.end_block();
+    bw.end_block(); // MODULE_BLOCK
+
+    let dxil = build_dxil_chunk(1, 6, 0, &bw.finish());
+    let isgn = build_sig_chunk(&[("POSITION", 0, 0, 3, 0, 0xF), ("COLOR", 0, 0, 3, 1, 0xF)]);
+    let osgn = build_sig_chunk(&[("SV_Position", 0, 1, 3, 0, 0xF), ("COLOR", 0, 0, 3, 1, 0xF)]);
+    build_dxbc_container(&[(b"ISGN", &isgn), (b"OSGN", &osgn), (b"DXIL", &dxil)])
+}
+
+fn build_ps_6_0_dxbc() -> Vec<u8> {
+    let mut bw = BitWriter::new();
+    bw.enter_subblock(8, 4);
+    bw.enter_subblock(17, 4);
+    bw.unabbrev(2, &[]); // 0: void
+    bw.unabbrev(7, &[32]); // 1: i32
+    bw.unabbrev(3, &[]); // 2: f32
+    bw.unabbrev(7, &[8]); // 3: i8
+    bw.unabbrev(21, &[0, 0]); // 4: void()
+    bw.unabbrev(21, &[0, 2, 1, 1, 1, 3, 1]); // 5: loadInput
+    bw.unabbrev(21, &[0, 0, 1, 1, 1, 3, 2]); // 6: storeOutput
+    bw.end_block();
+
+    bw.unabbrev(8, &[4, 0, 0, 0]); // 0: main
+    bw.unabbrev(8, &[5, 0, 1, 0]); // 1: dx.op.loadInput.f32
+    bw.unabbrev(8, &[6, 0, 1, 0]); // 2: dx.op.storeOutput.f32
+
+    bw.enter_subblock(11, 4);
+    bw.unabbrev(1, &[1]); // i32
+    bw.unabbrev(4, &[encode_sign_rotated(0)]); // 3: 0
+    bw.unabbrev(4, &[encode_sign_rotated(1)]); // 4: 1
+    bw.unabbrev(4, &[encode_sign_rotated(2)]); // 5: 2
+    bw.unabbrev(4, &[encode_sign_rotated(3)]); // 6: 3
+    bw.unabbrev(4, &[encode_sign_rotated(4)]); // 7: 4 (LOAD_INPUT)
+    bw.unabbrev(4, &[encode_sign_rotated(5)]); // 8: 5 (STORE_OUTPUT)
+    bw.end_block();
+
+    bw.enter_subblock(14, 4);
+    bw.unabbrev_str(1, &[0], "main");
+    bw.unabbrev_str(1, &[1], "dx.op.loadInput.f32");
+    bw.unabbrev_str(1, &[2], "dx.op.storeOutput.f32");
+    bw.end_block();
+
+    bw.enter_subblock(12, 4);
+    bw.unabbrev(1, &[1]);
+    let mut nv = 9u64;
+    let rel = |target: u64, cur: u64| -> u64 { cur - target };
+    for col in [3u64, 4, 5, 6] {
+        bw.unabbrev(
+            34,
+            &[
+                0,
+                0,
+                rel(1, nv),
+                rel(7, nv),
+                rel(4, nv),
+                rel(3, nv),
+                rel(col, nv),
+                rel(3, nv),
+            ],
+        );
+        nv += 1;
+    }
+    for (col, src) in [(3u64, 9u64), (4, 10), (5, 11), (6, 12)] {
+        bw.unabbrev(
+            34,
+            &[
+                0,
+                0,
+                rel(2, nv),
+                rel(8, nv),
+                rel(3, nv),
+                rel(3, nv),
+                rel(col, nv),
+                rel(src, nv),
+            ],
+        );
+    }
+    bw.unabbrev(10, &[]);
+    bw.end_block();
+    bw.end_block();
+
+    let dxil = build_dxil_chunk(0, 6, 0, &bw.finish());
+    let isgn = build_sig_chunk(&[("SV_Position", 0, 1, 3, 0, 0xF), ("COLOR", 0, 0, 3, 1, 0xF)]);
+    let osgn = build_sig_chunk(&[("SV_Target", 0, 0, 3, 0, 0xF)]);
+    build_dxbc_container(&[(b"ISGN", &isgn), (b"OSGN", &osgn), (b"DXIL", &dxil)])
+}
+
+fn build_cs_6_0_uav_dxbc() -> Vec<u8> {
+    let mut bw = BitWriter::new();
+    bw.enter_subblock(8, 4);
+
+    // Types: 0:void, 1:i32, 2:f32, 3:i8, 4:i1, 5:handle
+    // 6: void(), 7: i32(i32,i32) threadId, 8: handle(i32,i8,i32,i32,i1) createHandle,
+    // 9: void(i32,handle,i32,i32,i32,i32,i32,i32,i8,i32) rawBufferStore.i32,
+    // 10: f32(i32,f32) unary.f32, 11: f32(i32,f32,f32) binary.f32,
+    // 12: f32(i32,f32,f32,f32) tertiary.f32, 13: f32(i32,f32,f32,f32,f32) dot2.f32
+    bw.enter_subblock(17, 4);
+    bw.unabbrev(2, &[]); // 0: void
+    bw.unabbrev(7, &[32]); // 1: i32
+    bw.unabbrev(3, &[]); // 2: f32
+    bw.unabbrev(7, &[8]); // 3: i8
+    bw.unabbrev(7, &[1]); // 4: i1
+    bw.unabbrev(6, &[]); // 5: handle
+    bw.unabbrev(21, &[0, 0]); // 6: void()
+    bw.unabbrev(21, &[0, 1, 1, 1]); // 7: threadId
+    bw.unabbrev(21, &[0, 5, 1, 3, 1, 1, 4]); // 8: createHandle
+    bw.unabbrev(21, &[0, 0, 1, 5, 1, 1, 1, 1, 1, 1, 3, 1]); // 9: rawBufferStore.i32
+    bw.unabbrev(21, &[0, 2, 1, 2]); // 10: unary.f32
+    bw.unabbrev(21, &[0, 2, 1, 2, 2]); // 11: binary.f32
+    bw.unabbrev(21, &[0, 2, 1, 2, 2, 2]); // 12: tertiary.f32
+    bw.unabbrev(21, &[0, 2, 1, 2, 2, 2, 2]); // 13: dot2.f32
+    bw.end_block();
+
+    bw.unabbrev(8, &[6, 0, 0, 0]); // 0: main
+    bw.unabbrev(8, &[7, 0, 1, 0]); // 1: dx.op.threadId.i32
+    bw.unabbrev(8, &[8, 0, 1, 0]); // 2: dx.op.createHandle
+    bw.unabbrev(8, &[9, 0, 1, 0]); // 3: dx.op.rawBufferStore.i32
+    bw.unabbrev(8, &[10, 0, 1, 0]); // 4: dx.op.unary.f32
+    bw.unabbrev(8, &[11, 0, 1, 0]); // 5: dx.op.binary.f32
+    bw.unabbrev(8, &[12, 0, 1, 0]); // 6: dx.op.tertiary.f32
+    bw.unabbrev(8, &[13, 0, 1, 0]); // 7: dx.op.dot2.f32
+
+    bw.enter_subblock(11, 4);
+    bw.unabbrev(1, &[1]); // i32
+    bw.unabbrev(4, &[encode_sign_rotated(0)]); // 8: 0
+    bw.unabbrev(4, &[encode_sign_rotated(1)]); // 9: 1
+    bw.unabbrev(4, &[encode_sign_rotated(4)]); // 10: 4
+    bw.unabbrev(4, &[encode_sign_rotated(6)]); // 11: 6 (FAbs)
+    bw.unabbrev(4, &[encode_sign_rotated(35)]); // 12: 35 (FMax)
+    bw.unabbrev(4, &[encode_sign_rotated(46)]); // 13: 46 (FMad)
+    bw.unabbrev(4, &[encode_sign_rotated(54)]); // 14: 54 (Dot2)
+    bw.unabbrev(4, &[encode_sign_rotated(58)]); // 15: 58 (CREATE_HANDLE)
+    bw.unabbrev(4, &[encode_sign_rotated(93)]); // 16: 93 (THREAD_ID)
+    bw.unabbrev(4, &[encode_sign_rotated(140)]); // 17: 140 (RAW_BUFFER_STORE)
+    bw.unabbrev(4, &[encode_sign_rotated(64)]); // 18: 64 (threadgroup x)
+    bw.unabbrev(1, &[3]); // i8
+    bw.unabbrev(4, &[encode_sign_rotated(1)]); // 19: i8 1 (UAV class / mask=1)
+    bw.unabbrev(1, &[4]); // i1
+    bw.unabbrev(4, &[encode_sign_rotated(0)]); // 20: i1 0
+    bw.unabbrev(1, &[2]); // f32
+    bw.unabbrev(6, &[u64::from(2.0f32.to_bits())]); // 21: f32 2.0
+    bw.end_block();
+
+    bw.enter_subblock(14, 4);
+    bw.unabbrev_str(1, &[0], "main");
+    bw.unabbrev_str(1, &[1], "dx.op.threadId.i32");
+    bw.unabbrev_str(1, &[2], "dx.op.createHandle");
+    bw.unabbrev_str(1, &[3], "dx.op.rawBufferStore.i32");
+    bw.unabbrev_str(1, &[4], "dx.op.unary.f32");
+    bw.unabbrev_str(1, &[5], "dx.op.binary.f32");
+    bw.unabbrev_str(1, &[6], "dx.op.tertiary.f32");
+    bw.unabbrev_str(1, &[7], "dx.op.dot2.f32");
+    bw.end_block();
+
+    // METADATA_BLOCK_ID (15)
+    bw.enter_subblock(15, 4);
+    bw.unabbrev_str(1, &[], "out_buf"); // md 0
+    bw.unabbrev(2, &[1, 8]); // md 1: i32 0
+    bw.unabbrev(2, &[1, 9]); // md 2: i32 1
+    bw.unabbrev(2, &[1, 10]); // md 3: i32 4 (numThreads tag)
+    bw.unabbrev(2, &[1, 18]); // md 4: i32 64
+    // md 5: UAV entry [range_id=0, null, "out_buf", space=0, reg=0, count=1]
+    bw.unabbrev(3, &[2, 0, 1, 2, 2, 3]);
+    bw.unabbrev(3, &[6]); // md 6: uav list [md 5]
+    bw.unabbrev(3, &[0, 7, 0, 0]); // md 7: dx.resources [null, md 6, null, null]
+    bw.unabbrev(3, &[5, 3, 3]); // md 8: [64, 1, 1]
+    bw.unabbrev(3, &[4, 9]); // md 9: props [tag=4, md 8]
+    bw.unabbrev(3, &[0, 0, 0, 0, 10]); // md 10: entryPoint [null, null, null, null, md 9]
+    bw.unabbrev_str(4, &[], "dx.resources");
+    bw.unabbrev(10, &[7]);
+    bw.unabbrev_str(4, &[], "dx.entryPoints");
+    bw.unabbrev(10, &[10]);
+    bw.end_block();
+
+    // FUNCTION_BLOCK_ID (12), next_val = 22
+    bw.enter_subblock(12, 4);
+    bw.unabbrev(1, &[1]);
+    let mut nv = 22u64;
+    let rel = |target: u64, cur: u64| -> u64 { cur - target };
+
+    // 22: tid = threadId(93, 0)
+    bw.unabbrev(34, &[0, 0, rel(1, nv), rel(16, nv), rel(8, nv)]);
+    nv += 1;
+    // 23: byte_off = shl tid, 2 (using mul by 4: BINOP MUL=2)
+    bw.unabbrev(2, &[rel(22, nv), rel(10, nv), 2]);
+    nv += 1;
+    // 24: f_tid = uitofp tid -> f32 (CAST 5)
+    bw.unabbrev(3, &[rel(22, nv), 2, 5]);
+    nv += 1;
+    // 25: fabs = unary(6, f_tid)
+    bw.unabbrev(34, &[0, 0, rel(4, nv), rel(11, nv), rel(24, nv)]);
+    nv += 1;
+    // 26: fmax = binary(35, fabs, 2.0)
+    bw.unabbrev(
+        34,
+        &[0, 0, rel(5, nv), rel(12, nv), rel(25, nv), rel(21, nv)],
+    );
+    nv += 1;
+    // 27: fmad = tertiary(46, fmax, 2.0, 2.0)
+    bw.unabbrev(
+        34,
+        &[
+            0,
+            0,
+            rel(6, nv),
+            rel(13, nv),
+            rel(26, nv),
+            rel(21, nv),
+            rel(21, nv),
+        ],
+    );
+    nv += 1;
+    // 28: dot = dot2(54, fmad, 2.0, 2.0, 2.0)
+    bw.unabbrev(
+        34,
+        &[
+            0,
+            0,
+            rel(7, nv),
+            rel(14, nv),
+            rel(27, nv),
+            rel(21, nv),
+            rel(21, nv),
+            rel(21, nv),
+        ],
+    );
+    nv += 1;
+    // 29: u_val = fptoui dot -> i32 (CAST 3)
+    bw.unabbrev(3, &[rel(28, nv), 1, 3]);
+    nv += 1;
+    // 30: cond = icmp ugt tid, 0 (CMP2 pred=34)
+    bw.unabbrev(28, &[rel(22, nv), rel(8, nv), 34]);
+    nv += 1;
+    // 31: sel = select cond, u_val, 1 (VSELECT)
+    bw.unabbrev(29, &[rel(29, nv), rel(9, nv), rel(30, nv)]);
+    nv += 1;
+    // 32: handle = createHandle(58, i8 1, 0, 0, i1 0)
+    bw.unabbrev(
+        34,
+        &[
+            0,
+            0,
+            rel(2, nv),
+            rel(15, nv),
+            rel(19, nv),
+            rel(8, nv),
+            rel(8, nv),
+            rel(20, nv),
+        ],
+    );
+    nv += 1;
+    // rawBufferStore(140, handle, byte_off, 0, sel, 0, 0, 0, i8 1, 4)
+    bw.unabbrev(
+        34,
+        &[
+            0,
+            0,
+            rel(3, nv),
+            rel(17, nv),
+            rel(32, nv),
+            rel(23, nv),
+            rel(8, nv),
+            rel(31, nv),
+            rel(8, nv),
+            rel(8, nv),
+            rel(8, nv),
+            rel(19, nv),
+            rel(10, nv),
+        ],
+    );
+    bw.unabbrev(10, &[]);
+    bw.end_block();
+    bw.end_block();
+
+    let dxil = build_dxil_chunk(5, 6, 0, &bw.finish());
+    build_dxbc_container(&[(b"DXIL", &dxil)])
+}
+
+#[test]
+fn dxil_vs_6_0_and_ps_6_0_compile_to_spirv16() {
+    let vs_dxbc = build_vs_6_0_cbv_dxbc();
+    let ps_dxbc = build_ps_6_0_dxbc();
+
+    let root_sig = NyrsRootSignature {
+        parameters: vec![RootParamMeta::Table {
+            shader_register: 0,
+            register_space: 0,
+            ranges: vec![TableRange {
+                kind: DescriptorKind::ConstantBufferView,
+                count: 1,
+            }],
+        }],
+        static_samplers: Vec::new(),
+    };
+
+    let cache = ShaderCache::new();
+    let vs_spv = cache
+        .get_or_compile_with_root(&vs_dxbc, ShaderStage::Vertex, Some(&root_sig))
+        .expect("compile VS 6.0 DXIL");
+    assert_eq!(vs_spv[0], SPIRV_MAGIC);
+    assert_eq!(vs_spv[1], 0x0001_0600);
+
+    let vs_spv_2 = cache
+        .get_or_compile_with_root(&vs_dxbc, ShaderStage::Vertex, Some(&root_sig))
+        .expect("ShaderCache hit");
+    assert_eq!(cache.hits(), 1);
+    assert_eq!(vs_spv, vs_spv_2);
+
+    let ps_spv = cache
+        .get_or_compile(&ps_dxbc, ShaderStage::Fragment)
+        .expect("compile PS 6.0 DXIL");
+    assert_eq!(ps_spv[0], SPIRV_MAGIC);
+    assert_eq!(ps_spv[1], 0x0001_0600);
+}
+
+#[test]
+fn dxil_cs_6_0_compute_and_alu_compile_to_spirv16() {
+    let cs_dxbc = build_cs_6_0_uav_dxbc();
+    let root_sig = NyrsRootSignature {
+        parameters: vec![RootParamMeta::Uav {
+            shader_register: 0,
+            register_space: 0,
+        }],
+        static_samplers: Vec::new(),
+    };
+
+    let spv = compile_dxbc_to_spirv_with_root(&cs_dxbc, ShaderStage::Compute, Some(&root_sig))
+        .expect("compile CS 6.0 DXIL");
+    assert_eq!(spv[0], SPIRV_MAGIC);
+    assert_eq!(spv[1], 0x0001_0600);
+}
+
+#[test]
+fn dxil_resources_and_threadgroup_metadata_decoded() {
+    let cs_dxbc = build_cs_6_0_uav_dxbc();
+    let parsed = nyxia_d3d12::dxbc::parse_dxbc_container(&cs_dxbc).expect("parse DXBC");
+    let (hdr, bc) = parse_dxil_program_header(parsed.dxil_bytes.unwrap()).expect("DXIL hdr");
+    assert_eq!(hdr.stage, ShaderStage::Compute);
+    assert_eq!(hdr.major, 6);
+    assert_eq!(hdr.minor, 0);
+
+    let module = parse_dxil_bitcode(hdr, bc).expect("parse DXIL bitcode");
+    assert_eq!(module.thread_group, [64, 1, 1]);
+    assert_eq!(module.resources.len(), 1);
+    assert_eq!(module.resources[0].class, 1); // UAV
+    assert_eq!(module.resources[0].register, 0);
+    assert_eq!(module.resources[0].name, "out_buf");
+}
+
+#[test]
+fn dxil_unsupported_intrinsic_returns_unsupported_dxil() {
+    let mut bw = BitWriter::new();
+    bw.enter_subblock(8, 4);
+    bw.enter_subblock(17, 4);
+    bw.unabbrev(2, &[]); // 0: void
+    bw.unabbrev(7, &[32]); // 1: i32
+    bw.unabbrev(21, &[0, 0]); // 2: void()
+    bw.unabbrev(21, &[0, 0, 1]); // 3: void(i32)
+    bw.end_block();
+    bw.unabbrev(8, &[2, 0, 0, 0]); // 0: main
+    bw.unabbrev(8, &[3, 0, 1, 0]); // 1: dx.op.unknown
+    bw.enter_subblock(11, 4);
+    bw.unabbrev(1, &[1]);
+    bw.unabbrev(4, &[encode_sign_rotated(999)]); // 2: 999
+    bw.end_block();
+    bw.enter_subblock(14, 4);
+    bw.unabbrev_str(1, &[0], "main");
+    bw.unabbrev_str(1, &[1], "dx.op.unknown");
+    bw.end_block();
+    bw.enter_subblock(12, 4);
+    bw.unabbrev(1, &[1]);
+    bw.unabbrev(34, &[0, 0, 3 - 1, 3 - 2]);
+    bw.unabbrev(10, &[]);
+    bw.end_block();
+    bw.end_block();
+
+    let dxil = build_dxil_chunk(1, 6, 0, &bw.finish());
+    let dxbc = build_dxbc_container(&[(b"DXIL", &dxil)]);
+    let err = compile_dxil_to_spirv(&dxbc, ShaderStage::Vertex, None).unwrap_err();
+    assert!(
+        matches!(err, ShaderBridgeError::UnsupportedDxil(_)),
+        "expected UnsupportedDxil, got {err:?}"
+    );
+}
+
+#[test]
+fn dxil_malformed_and_truncated_inputs_never_panic() {
+    assert!(matches!(
+        parse_dxil_program_header(&[]),
+        Err(ShaderBridgeError::Malformed(_))
+    ));
+    assert!(matches!(
+        parse_dxil_program_header(&[0u8; 24]),
+        Err(ShaderBridgeError::Malformed(_))
+    ));
+
+    let bad_bc = build_dxil_chunk(1, 6, 0, &[0x42, 0x43, 0x00, 0x00]);
+    let (hdr, bc) = parse_dxil_program_header(&bad_bc).expect("hdr");
+    assert!(matches!(
+        parse_dxil_bitcode(hdr, bc),
+        Err(ShaderBridgeError::Malformed(_))
+    ));
+
+    // Truncated subblock
+    let trunc_bc = build_dxil_chunk(1, 6, 0, &[0x42, 0x43, 0xC0, 0xDE, 0x21, 0x08, 0xFF]);
+    let (hdr, bc) = parse_dxil_program_header(&trunc_bc).expect("hdr");
+    assert!(parse_dxil_bitcode(hdr, bc).is_err());
+
+    // Unclosed block
+    let mut bw = BitWriter::new();
+    bw.enter_subblock(8, 4);
+    let unclosed = build_dxil_chunk(1, 6, 0, &bw.finish());
+    let (hdr, bc) = parse_dxil_program_header(&unclosed).expect("hdr");
+    assert!(parse_dxil_bitcode(hdr, bc).is_err());
+}

@@ -112,10 +112,11 @@ fn dxbc_detects_dxil_container_cleanly() {
     let dxbc = build_dxbc_container(&[(b"DXIL", &[0x42, 0x43, 0xC0, 0xDE])]);
     let parsed = parse_dxbc_container(&dxbc).expect("parse DXBC");
     assert!(parsed.has_dxil);
+    assert!(parsed.dxil_bytes.is_some());
     assert!(parsed.shader_bytes.is_none());
 
     let err = compile_dxbc_to_spirv(&dxbc, ShaderStage::Vertex).unwrap_err();
-    assert!(matches!(err, ShaderBridgeError::UnsupportedDxil(_)));
+    assert!(matches!(err, ShaderBridgeError::Malformed(_)));
 }
 
 #[test]
