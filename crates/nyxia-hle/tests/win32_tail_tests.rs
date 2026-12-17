@@ -1,0 +1,670 @@
+use std::ffi::c_void;
+use std::fs;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use nyxia_hle::pe::ImportSymbol;
+use nyxia_hle::win32_extra::{
+    BY_HANDLE_FILE_INFORMATION, CONSOLE_SCREEN_BUFFER_INFO, SListEntry, SListHeader, SYSTEM_INFO,
+};
+use nyxia_hle::winrt::HstringHeader;
+use nyxia_hle::{ExportRegistry, KernelContext, register_kernel_exports};
+use nyxia_os::{default_clock, default_memory};
+use nyxia_vfs::LooseDirVfs;
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(prefix: &str) -> Self {
+        use std::sync::atomic::AtomicU64;
+        static COUNTER: AtomicU64 = AtomicU64::new(1);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "nyxia-hle-tail-{prefix}-{}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn make_registry() -> ExportRegistry {
+    let mut reg = ExportRegistry::new();
+    register_kernel_exports(&mut reg);
+    reg
+}
+
+fn resolve_fn(reg: &ExportRegistry, module: &str, name: &str) -> usize {
+    reg.resolve(
+        module,
+        &ImportSymbol::Name {
+            hint: 0,
+            name: name.to_string(),
+        },
+    )
+    .unwrap_or_else(|| panic!("missing export {module}!{name}"))
+}
+
+fn resolve_ord(reg: &ExportRegistry, module: &str, ord: u16) -> usize {
+    reg.resolve(module, &ImportSymbol::Ordinal(ord))
+        .unwrap_or_else(|| panic!("missing export {module}!Ordinal(#{ord})"))
+}
+
+fn utf16_nul(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+#[test]
+fn all_m6j_exports_resolve_via_dll_and_apiset() {
+    let reg = make_registry();
+
+    let kernel_exports = [
+        // Console / Debug / Exceptions (11)
+        "GetConsoleScreenBufferInfo",
+        "GetConsoleWindow",
+        "DebugBreak",
+        "RaiseException",
+        "AddVectoredExceptionHandler",
+        "RemoveVectoredExceptionHandler",
+        "RaiseFailFastException",
+        "RtlCaptureStackBackTrace",
+        "RtlPcToFileHeader",
+        "RtlUnwind",
+        "RtlUnwindEx",
+        // Files / Handles / Heap (11)
+        "FindFirstFileExW",
+        "GetFileInformationByHandle",
+        "CreateFile2",
+        "GetTempPathW",
+        "CopyFile2",
+        "CreateHardLinkW",
+        "CreateSymbolicLinkW",
+        "SetFilePointer",
+        "DuplicateHandle",
+        "LocalAlloc",
+        "GlobalFree",
+        // Interlocked SList (4)
+        "InterlockedPushEntrySList",
+        "InterlockedPopEntrySList",
+        "InterlockedFlushSList",
+        "QueryDepthSList",
+        // Loader / Resources / Locale / Strings (12)
+        "DisableThreadLibraryCalls",
+        "FindResourceExW",
+        "LoadResource",
+        "FormatMessageW",
+        "GetLocaleInfoEx",
+        "LCMapStringEx",
+        "GetUserDefaultUILanguage",
+        "CompareStringEx",
+        "GetStringTypeW",
+        "GetStringTypeExW",
+        "lstrcmpiW",
+        "lstrlenW",
+        // Process / Env / Sync / SysInfo (18)
+        "GetEnvironmentVariableA",
+        "GetEnvironmentVariableW",
+        "SetEnvironmentVariableA",
+        "CreateRemoteThreadEx",
+        "InitializeProcThreadAttributeList",
+        "UpdateProcThreadAttribute",
+        "DeleteProcThreadAttributeList",
+        "FlushProcessWriteBuffers",
+        "GetCurrentThread",
+        "SetThreadIdealProcessorEx",
+        "SetThreadAffinityMask",
+        "CreateEventExW",
+        "WaitForMultipleObjectsEx",
+        "InitOnceExecuteOnce",
+        "GetLogicalProcessorInformationEx",
+        "GetSystemTimeAdjustment",
+        "GetTickCount",
+        "GetNativeSystemInfo",
+        // Threadpool (16)
+        "CreateThreadpoolWork",
+        "SubmitThreadpoolWork",
+        "WaitForThreadpoolWorkCallbacks",
+        "CloseThreadpoolWork",
+        "CreateThreadpoolTimer",
+        "SetThreadpoolTimer",
+        "WaitForThreadpoolTimerCallbacks",
+        "CloseThreadpoolTimer",
+        "CreateThreadpoolWait",
+        "SetThreadpoolWait",
+        "WaitForThreadpoolWaitCallbacks",
+        "CloseThreadpoolWait",
+        "CallbackMayRunLong",
+        "DisassociateCurrentThreadFromCallback",
+        "FreeLibraryWhenCallbackReturns",
+        "QueueUserWorkItem",
+    ];
+    for name in kernel_exports {
+        resolve_fn(&reg, "kernel32.dll", name);
+        resolve_fn(&reg, "kernelbase.dll", name);
+    }
+
+    // Registry (4)
+    for name in [
+        "RegOpenKeyW",
+        "RegOpenKeyExW",
+        "RegQueryValueExW",
+        "RegCloseKey",
+    ] {
+        resolve_fn(&reg, "advapi32.dll", name);
+        resolve_fn(&reg, "kernelbase.dll", name);
+        resolve_fn(&reg, "api-ms-win-core-registry-l1-1-0.dll", name);
+    }
+
+    // WinRT & COM (30)
+    let winrt_only = [
+        "WindowsCreateString",
+        "WindowsCreateStringReference",
+        "WindowsDeleteString",
+        "WindowsDuplicateString",
+        "WindowsGetStringLen",
+        "WindowsGetStringRawBuffer",
+        "WindowsIsStringEmpty",
+        "WindowsStringHasEmbeddedNull",
+        "WindowsCompareStringOrdinal",
+        "RoInitialize",
+        "RoUninitialize",
+        "RoGetApartmentIdentifier",
+        "RoGetActivationFactory",
+        "RoRegisterActivationFactories",
+        "RoRevokeActivationFactories",
+        "RoRegisterForApartmentShutdown",
+        "RoUnregisterForApartmentShutdown",
+        "RoOriginateError",
+        "RoTransformError",
+        "GetRestrictedErrorInfo",
+        "SetRestrictedErrorInfo",
+    ];
+    for name in winrt_only {
+        resolve_fn(&reg, "combase.dll", name);
+        resolve_fn(&reg, "api-ms-win-core-winrt-l1-1-0.dll", name);
+        resolve_fn(&reg, "api-ms-win-core-winrt-string-l1-1-0.dll", name);
+        resolve_fn(&reg, "api-ms-win-core-winrt-error-l1-1-0.dll", name);
+    }
+
+    let com_fns = [
+        "CoAddRefServerProcess",
+        "CoReleaseServerProcess",
+        "CoCreateFreeThreadedMarshaler",
+        "CoGetApartmentType",
+        "CoGetContextToken",
+        "CoGetObjectContext",
+        "CoMarshalInterThreadInterfaceInStream",
+        "CoGetInterfaceAndReleaseStream",
+        "CoTaskMemAlloc",
+    ];
+    for name in com_fns {
+        resolve_fn(&reg, "ole32.dll", name);
+        resolve_fn(&reg, "combase.dll", name);
+        resolve_fn(&reg, "api-ms-win-core-com-l1-1-0.dll", name);
+    }
+
+    // oleaut32 named + ordinals
+    resolve_fn(&reg, "oleaut32.dll", "SysAllocStringLen");
+    resolve_fn(&reg, "oleaut32.dll", "SysFreeString");
+    assert_eq!(
+        resolve_ord(&reg, "oleaut32.dll", 4),
+        resolve_fn(&reg, "oleaut32.dll", "SysAllocStringLen")
+    );
+    assert_eq!(
+        resolve_ord(&reg, "oleaut32.dll", 6),
+        resolve_fn(&reg, "oleaut32.dll", "SysFreeString")
+    );
+
+    // ETW (10)
+    for name in [
+        "EventRegister",
+        "EventSetInformation",
+        "EventUnregister",
+        "EventWriteTransfer",
+        "RegisterTraceGuidsW",
+        "UnregisterTraceGuids",
+        "GetTraceLoggerHandle",
+        "GetTraceEnableLevel",
+        "GetTraceEnableFlags",
+        "TraceMessage",
+    ] {
+        resolve_fn(&reg, "advapi32.dll", name);
+        resolve_fn(&reg, "api-ms-win-eventing-provider-l1-1-0.dll", name);
+    }
+
+    // Crypt32 (8)
+    for name in [
+        "CertOpenStore",
+        "CertOpenSystemStoreW",
+        "CertCloseStore",
+        "CertFindCertificateInStore",
+        "CertFindChainInStore",
+        "CertFreeCertificateContext",
+        "CertFreeCertificateChain",
+        "CryptStringToBinaryW",
+    ] {
+        resolve_fn(&reg, "crypt32.dll", name);
+    }
+
+    // GameCore / WinHTTP / XAudio2 tail
+    resolve_fn(&reg, "xmem.dll", "XMemVirtualQuery");
+    resolve_fn(&reg, "winhttp.dll", "WinHttpQueryOption");
+    assert_eq!(
+        resolve_ord(&reg, "xaudio2_9.dll", 1),
+        resolve_fn(&reg, "xaudio2_9.dll", "XAudio2Create")
+    );
+}
+
+#[test]
+fn slist_push_pop_flush_depth() {
+    let reg = make_registry();
+    let push: unsafe extern "win64" fn(*mut SListHeader, *mut SListEntry) -> *mut SListEntry =
+        unsafe { std::mem::transmute(resolve_fn(&reg, "kernel32", "InterlockedPushEntrySList")) };
+    let pop: unsafe extern "win64" fn(*mut SListHeader) -> *mut SListEntry =
+        unsafe { std::mem::transmute(resolve_fn(&reg, "kernel32", "InterlockedPopEntrySList")) };
+    let flush: unsafe extern "win64" fn(*mut SListHeader) -> *mut SListEntry =
+        unsafe { std::mem::transmute(resolve_fn(&reg, "kernel32", "InterlockedFlushSList")) };
+    let depth: unsafe extern "win64" fn(*const SListHeader) -> u16 =
+        unsafe { std::mem::transmute(resolve_fn(&reg, "kernel32", "QueryDepthSList")) };
+
+    let mut head = SListHeader {
+        head: std::ptr::null_mut(),
+        depth: 0,
+        sequence: 0,
+        reserved: 0,
+    };
+    let mut e1 = SListEntry {
+        next: std::ptr::null_mut(),
+    };
+    let mut e2 = SListEntry {
+        next: std::ptr::null_mut(),
+    };
+
+    unsafe {
+        assert_eq!(depth(&head), 0);
+        assert!(push(&mut head, &mut e1).is_null());
+        assert_eq!(push(&mut head, &mut e2), &mut e1 as *mut SListEntry);
+        assert_eq!(depth(&head), 2);
+        assert_eq!(pop(&mut head), &mut e2 as *mut SListEntry);
+        assert_eq!(depth(&head), 1);
+        assert_eq!(flush(&mut head), &mut e1 as *mut SListEntry);
+        assert_eq!(depth(&head), 0);
+        assert!(pop(&mut head).is_null());
+    }
+}
+
+static INIT_ONCE_CALLS: AtomicU32 = AtomicU32::new(0);
+
+unsafe extern "win64" fn sample_init_once(
+    _init_once: *mut usize,
+    param: *mut c_void,
+    context: *mut *mut c_void,
+) -> i32 {
+    INIT_ONCE_CALLS.fetch_add(1, Ordering::SeqCst);
+    if !context.is_null() {
+        unsafe { *context = param };
+    }
+    1
+}
+
+#[test]
+fn init_once_executes_exactly_once() {
+    let reg = make_registry();
+    let init_once_fn: unsafe extern "win64" fn(
+        *mut usize,
+        usize,
+        *mut c_void,
+        *mut *mut c_void,
+    ) -> i32 = unsafe { std::mem::transmute(resolve_fn(&reg, "kernel32", "InitOnceExecuteOnce")) };
+
+    INIT_ONCE_CALLS.store(0, Ordering::SeqCst);
+    let mut once: usize = 0;
+    let mut ctx1: *mut c_void = std::ptr::null_mut();
+    let mut ctx2: *mut c_void = std::ptr::null_mut();
+    let sentinel = 0x1234_5670usize as *mut c_void;
+
+    unsafe {
+        assert_eq!(
+            init_once_fn(
+                &mut once,
+                sample_init_once as *const () as usize,
+                sentinel,
+                &mut ctx1
+            ),
+            1
+        );
+        assert_eq!(
+            init_once_fn(
+                &mut once,
+                sample_init_once as *const () as usize,
+                sentinel,
+                &mut ctx2
+            ),
+            1
+        );
+    }
+    assert_eq!(INIT_ONCE_CALLS.load(Ordering::SeqCst), 1);
+    assert_eq!(ctx1, sentinel);
+    assert_eq!(ctx2, sentinel);
+}
+
+static TP_WORK_COUNT: AtomicU32 = AtomicU32::new(0);
+
+unsafe extern "win64" fn sample_tp_work(_instance: usize, context: usize, _work: usize) {
+    TP_WORK_COUNT.fetch_add(context as u32, Ordering::SeqCst);
+}
+
+#[test]
+fn threadpool_work_submit_wait_close() {
+    let reg = make_registry();
+    let create_work: extern "win64" fn(usize, usize, *const c_void) -> usize =
+        unsafe { std::mem::transmute(resolve_fn(&reg, "kernel32", "CreateThreadpoolWork")) };
+    let submit_work: extern "win64" fn(usize) =
+        unsafe { std::mem::transmute(resolve_fn(&reg, "kernel32", "SubmitThreadpoolWork")) };
+    let wait_work: extern "win64" fn(usize, i32) = unsafe {
+        std::mem::transmute(resolve_fn(
+            &reg,
+            "kernel32",
+            "WaitForThreadpoolWorkCallbacks",
+        ))
+    };
+    let close_work: extern "win64" fn(usize) =
+        unsafe { std::mem::transmute(resolve_fn(&reg, "kernel32", "CloseThreadpoolWork")) };
+
+    TP_WORK_COUNT.store(0, Ordering::SeqCst);
+    let wk = create_work(sample_tp_work as *const () as usize, 7, std::ptr::null());
+    assert_ne!(wk, 0);
+    submit_work(wk);
+    submit_work(wk);
+    wait_work(wk, 0);
+    assert_eq!(TP_WORK_COUNT.load(Ordering::SeqCst), 14);
+    close_work(wk);
+}
+
+#[test]
+fn winrt_hstring_and_oleaut32_bstr_round_trip() {
+    let reg = make_registry();
+    let create_str: unsafe extern "win64" fn(*const u16, u32, *mut usize) -> i32 =
+        unsafe { std::mem::transmute(resolve_fn(&reg, "combase", "WindowsCreateString")) };
+    let create_ref: unsafe extern "win64" fn(
+        *const u16,
+        u32,
+        *mut HstringHeader,
+        *mut usize,
+    ) -> i32 =
+        unsafe { std::mem::transmute(resolve_fn(&reg, "combase", "WindowsCreateStringReference")) };
+    let dup_str: unsafe extern "win64" fn(usize, *mut usize) -> i32 =
+        unsafe { std::mem::transmute(resolve_fn(&reg, "combase", "WindowsDuplicateString")) };
+    let del_str: unsafe extern "win64" fn(usize) -> i32 =
+        unsafe { std::mem::transmute(resolve_fn(&reg, "combase", "WindowsDeleteString")) };
+    let get_len: extern "win64" fn(usize) -> u32 =
+        unsafe { std::mem::transmute(resolve_fn(&reg, "combase", "WindowsGetStringLen")) };
+    let get_buf: unsafe extern "win64" fn(usize, *mut u32) -> *const u16 =
+        unsafe { std::mem::transmute(resolve_fn(&reg, "combase", "WindowsGetStringRawBuffer")) };
+    let cmp_ord: unsafe extern "win64" fn(usize, usize, *mut i32) -> i32 =
+        unsafe { std::mem::transmute(resolve_fn(&reg, "combase", "WindowsCompareStringOrdinal")) };
+
+    let hello = utf16_nul("Nyxia");
+    let mut h1: usize = 0;
+    let mut h2: usize = 0;
+    let mut href: usize = 0;
+    let mut hdr = HstringHeader {
+        flags: 0,
+        length: 0,
+        reserved: 0,
+        ptr: std::ptr::null(),
+    };
+
+    unsafe {
+        assert_eq!(create_str(hello.as_ptr(), 5, &mut h1), 0);
+        assert_eq!(get_len(h1), 5);
+        assert_eq!(create_ref(hello.as_ptr(), 5, &mut hdr, &mut href), 0);
+        assert_eq!(dup_str(h1, &mut h2), 0);
+        let mut ord = -99;
+        assert_eq!(cmp_ord(h1, href, &mut ord), 0);
+        assert_eq!(ord, 0);
+        let mut raw_len = 0u32;
+        let ptr = get_buf(h2, &mut raw_len);
+        assert_eq!(raw_len, 5);
+        assert_eq!(*ptr, b'N' as u16);
+        assert_eq!(del_str(h1), 0);
+        assert_eq!(del_str(h2), 0);
+        assert_eq!(del_str(href), 0);
+    }
+
+    // oleaut32 BSTR via Ordinal(#4) and Ordinal(#6)
+    let sys_alloc: unsafe extern "win64" fn(*const u16, u32) -> *mut u16 =
+        unsafe { std::mem::transmute(resolve_ord(&reg, "oleaut32", 4)) };
+    let sys_free: unsafe extern "win64" fn(*mut u16) =
+        unsafe { std::mem::transmute(resolve_ord(&reg, "oleaut32", 6)) };
+    unsafe {
+        let bstr = sys_alloc(hello.as_ptr(), 5);
+        assert!(!bstr.is_null());
+        let byte_len = *(bstr.cast::<u8>().sub(4).cast::<u32>());
+        assert_eq!(byte_len, 10);
+        assert_eq!(*bstr.add(5), 0);
+        sys_free(bstr);
+        sys_free(std::ptr::null_mut());
+    }
+}
+
+#[test]
+fn crypt_string_to_binary_and_etw_and_tail_apis() {
+    let reg = make_registry();
+    let crypt_str_to_bin: unsafe extern "win64" fn(
+        *const u16,
+        u32,
+        u32,
+        *mut u8,
+        *mut u32,
+        *mut u32,
+        *mut u32,
+    ) -> i32 = unsafe { std::mem::transmute(resolve_fn(&reg, "crypt32", "CryptStringToBinaryW")) };
+
+    // Base64 "SGVsbG8=" -> b"Hello"
+    let b64 = utf16_nul("SGVsbG8=");
+    let mut len = 0u32;
+    unsafe {
+        assert_eq!(
+            crypt_str_to_bin(
+                b64.as_ptr(),
+                0,
+                1,
+                std::ptr::null_mut(),
+                &mut len,
+                std::ptr::null_mut(),
+                std::ptr::null_mut()
+            ),
+            1
+        );
+        assert_eq!(len, 5);
+        let mut buf = [0u8; 8];
+        assert_eq!(
+            crypt_str_to_bin(
+                b64.as_ptr(),
+                0,
+                1,
+                buf.as_mut_ptr(),
+                &mut len,
+                std::ptr::null_mut(),
+                std::ptr::null_mut()
+            ),
+            1
+        );
+        assert_eq!(&buf[..5], b"Hello");
+    }
+
+    // Hex "4e 79 78" -> b"Nyx"
+    let hex = utf16_nul("4e 79 78");
+    let mut hlen = 4u32;
+    let mut hbuf = [0u8; 4];
+    unsafe {
+        assert_eq!(
+            crypt_str_to_bin(
+                hex.as_ptr(),
+                0,
+                4,
+                hbuf.as_mut_ptr(),
+                &mut hlen,
+                std::ptr::null_mut(),
+                std::ptr::null_mut()
+            ),
+            1
+        );
+        assert_eq!(hlen, 3);
+        assert_eq!(&hbuf[..3], b"Nyx");
+    }
+
+    // ETW register / write / unregister
+    let etw_reg: unsafe extern "win64" fn(*const c_void, usize, *mut c_void, *mut u64) -> u32 =
+        unsafe { std::mem::transmute(resolve_fn(&reg, "advapi32", "EventRegister")) };
+    let etw_unreg: extern "win64" fn(u64) -> u32 =
+        unsafe { std::mem::transmute(resolve_fn(&reg, "advapi32", "EventUnregister")) };
+    let mut handle = 0u64;
+    unsafe {
+        assert_eq!(
+            etw_reg(std::ptr::null(), 0, std::ptr::null_mut(), &mut handle),
+            0
+        );
+    }
+    assert_ne!(handle, 0);
+    assert_eq!(etw_unreg(handle), 0);
+
+    // WinHTTP WinHttpQueryOption
+    let winhttp_open: unsafe extern "win64" fn(
+        *const u16,
+        u32,
+        *const u16,
+        *const u16,
+        u32,
+    ) -> usize = unsafe { std::mem::transmute(resolve_fn(&reg, "winhttp", "WinHttpOpen")) };
+    let winhttp_query_opt: unsafe extern "win64" fn(usize, u32, *mut c_void, *mut u32) -> i32 =
+        unsafe { std::mem::transmute(resolve_fn(&reg, "winhttp", "WinHttpQueryOption")) };
+    let winhttp_close: unsafe extern "win64" fn(usize) -> i32 =
+        unsafe { std::mem::transmute(resolve_fn(&reg, "winhttp", "WinHttpCloseHandle")) };
+    unsafe {
+        let sess = winhttp_open(std::ptr::null(), 0, std::ptr::null(), std::ptr::null(), 0);
+        assert_ne!(sess, 0);
+        let mut htype = 0u32;
+        let mut blen = 4u32;
+        assert_eq!(
+            winhttp_query_opt(
+                sess,
+                9, // WINHTTP_OPTION_HANDLE_TYPE
+                (&mut htype as *mut u32).cast(),
+                &mut blen
+            ),
+            1
+        );
+        assert_eq!(htype, 1);
+        assert_eq!(winhttp_close(sess), 1);
+    }
+}
+
+#[test]
+fn vfs_files_env_console_veh_and_locale_semantics() {
+    let dir = TempDir::new("vfs");
+    fs::write(dir.0.join("sample.txt"), b"0123456789").unwrap();
+    let vfs = Arc::new(LooseDirVfs::open(&dir.0).unwrap());
+    let ctx = KernelContext::new(vfs, Arc::from(default_memory()), Arc::from(default_clock()));
+    let _guard = KernelContext::enter(&ctx);
+
+    let reg = make_registry();
+
+    // Console + VEH + DebugBreak (must not crash)
+    let get_csbi: unsafe extern "win64" fn(usize, *mut CONSOLE_SCREEN_BUFFER_INFO) -> i32 =
+        unsafe { std::mem::transmute(resolve_fn(&reg, "kernel32", "GetConsoleScreenBufferInfo")) };
+    let debug_break: extern "win64" fn() =
+        unsafe { std::mem::transmute(resolve_fn(&reg, "kernel32", "DebugBreak")) };
+    let sys_info_fn: unsafe extern "win64" fn(*mut SYSTEM_INFO) =
+        unsafe { std::mem::transmute(resolve_fn(&reg, "kernel32", "GetNativeSystemInfo")) };
+    unsafe {
+        let mut csbi = CONSOLE_SCREEN_BUFFER_INFO::default();
+        assert_eq!(get_csbi(0, &mut csbi), 1);
+        assert_eq!(csbi.dw_size.x, 80);
+        debug_break();
+        let mut si = SYSTEM_INFO::default();
+        sys_info_fn(&mut si);
+        assert_eq!(si.w_processor_architecture, 9);
+    }
+
+    // CreateFile2 + SetFilePointer + GetFileInformationByHandle + DuplicateHandle
+    let create_file2: unsafe extern "win64" fn(*const u16, u32, u32, u32, *const c_void) -> u64 =
+        unsafe { std::mem::transmute(resolve_fn(&reg, "kernel32", "CreateFile2")) };
+    let set_fp: unsafe extern "win64" fn(u64, i32, *mut i32, u32) -> u32 =
+        unsafe { std::mem::transmute(resolve_fn(&reg, "kernel32", "SetFilePointer")) };
+    let get_finfo: unsafe extern "win64" fn(u64, *mut BY_HANDLE_FILE_INFORMATION) -> i32 =
+        unsafe { std::mem::transmute(resolve_fn(&reg, "kernel32", "GetFileInformationByHandle")) };
+    let dup_handle: unsafe extern "win64" fn(u64, u64, u64, *mut u64, u32, i32, u32) -> i32 =
+        unsafe { std::mem::transmute(resolve_fn(&reg, "kernel32", "DuplicateHandle")) };
+
+    let path = utf16_nul("sample.txt");
+    unsafe {
+        let fh = create_file2(path.as_ptr(), 0x8000_0000, 1, 3, std::ptr::null());
+        assert_ne!(fh, u64::MAX);
+        assert_eq!(set_fp(fh, 4, std::ptr::null_mut(), 0), 4);
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        assert_eq!(get_finfo(fh, &mut info), 1);
+        assert_eq!(info.n_file_size_low, 10);
+        let mut fh2 = 0u64;
+        assert_eq!(dup_handle(u64::MAX, fh, u64::MAX, &mut fh2, 0, 0, 0), 1);
+        assert_ne!(fh2, 0);
+        assert_ne!(fh2, fh);
+    }
+
+    // Virtual Env (must not mutate host env)
+    let set_env_a: unsafe extern "win64" fn(*const u8, *const u8) -> i32 =
+        unsafe { std::mem::transmute(resolve_fn(&reg, "kernel32", "SetEnvironmentVariableA")) };
+    let get_env_a: unsafe extern "win64" fn(*const u8, *mut u8, u32) -> u32 =
+        unsafe { std::mem::transmute(resolve_fn(&reg, "kernel32", "GetEnvironmentVariableA")) };
+    unsafe {
+        assert_eq!(
+            set_env_a(b"NYXIA_TEST_VAR\0".as_ptr(), b"hello\0".as_ptr()),
+            1
+        );
+        let mut buf = [0u8; 16];
+        let n = get_env_a(b"nyxia_test_var\0".as_ptr(), buf.as_mut_ptr(), 16);
+        assert_eq!(n, 5);
+        assert_eq!(&buf[..5], b"hello");
+    }
+    assert!(std::env::var_os("NYXIA_TEST_VAR").is_none());
+
+    // CompareStringEx
+    let cmp_str_ex: unsafe extern "win64" fn(
+        *const u16,
+        u32,
+        *const u16,
+        i32,
+        *const u16,
+        i32,
+        *mut c_void,
+        *mut c_void,
+        usize,
+    ) -> i32 = unsafe { std::mem::transmute(resolve_fn(&reg, "kernel32", "CompareStringEx")) };
+    let a = utf16_nul("Alpha");
+    let b = utf16_nul("alpha");
+    unsafe {
+        assert_eq!(
+            cmp_str_ex(
+                std::ptr::null(),
+                1, // NORM_IGNORECASE
+                a.as_ptr(),
+                -1,
+                b.as_ptr(),
+                -1,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                0
+            ),
+            2 // CSTR_EQUAL
+        );
+    }
+}

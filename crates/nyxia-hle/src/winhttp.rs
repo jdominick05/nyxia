@@ -352,6 +352,71 @@ pub unsafe extern "win64" fn win64_winhttp_set_option(
     1
 }
 
+/// `WinHttpQueryOption(hInternet, dwOption, lpBuffer, lpdwBufferLength)`.
+///
+/// # Safety
+/// `lpdw_buffer_length` must be a writable `*mut u32`, and `lp_buffer` (when non-null) must be
+/// writable for `*lpdw_buffer_length` bytes.
+pub unsafe extern "win64" fn win64_winhttp_query_option(
+    h_internet: usize,
+    dw_option: u32,
+    lp_buffer: *mut c_void,
+    lpdw_buffer_length: *mut u32,
+) -> i32 {
+    const WINHTTP_OPTION_RESOLVE_TIMEOUT: u32 = 2;
+    const WINHTTP_OPTION_CONNECT_TIMEOUT: u32 = 3;
+    const WINHTTP_OPTION_SEND_TIMEOUT: u32 = 5;
+    const WINHTTP_OPTION_RECEIVE_TIMEOUT: u32 = 6;
+    const WINHTTP_OPTION_HANDLE_TYPE: u32 = 9;
+    const WINHTTP_OPTION_SECURITY_FLAGS: u32 = 31;
+
+    if lpdw_buffer_length.is_null() {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let state = if h_internet == 0 {
+        None
+    } else {
+        let table = HANDLES.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(s) = table.get(&h_internet).cloned() else {
+            set_last_error(ERROR_INVALID_HANDLE);
+            return 0;
+        };
+        Some(s)
+    };
+
+    let val: u32 = match dw_option {
+        WINHTTP_OPTION_RESOLVE_TIMEOUT => state.map_or(0, |s| s.timeouts[0] as u32),
+        WINHTTP_OPTION_CONNECT_TIMEOUT => state.map_or(60_000, |s| s.timeouts[1] as u32),
+        WINHTTP_OPTION_SEND_TIMEOUT => state.map_or(30_000, |s| s.timeouts[2] as u32),
+        WINHTTP_OPTION_RECEIVE_TIMEOUT => state.map_or(30_000, |s| s.timeouts[3] as u32),
+        WINHTTP_OPTION_HANDLE_TYPE => match state.map(|s| s.kind) {
+            Some(WinHttpHandleKind::Session) => 1,
+            Some(WinHttpHandleKind::Connection) => 2,
+            Some(WinHttpHandleKind::Request) => 3,
+            None => 0,
+        },
+        WINHTTP_OPTION_SECURITY_FLAGS => 0,
+        _ => 0,
+    };
+
+    // SAFETY: Checked non-null above.
+    let provided = unsafe { *lpdw_buffer_length };
+    if lp_buffer.is_null() || provided < 4 {
+        // SAFETY: Checked non-null above.
+        unsafe { *lpdw_buffer_length = 4 };
+        set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        return 0;
+    }
+    // SAFETY: Caller guarantees `lp_buffer` has `provided >= 4` writable bytes.
+    unsafe {
+        std::ptr::write_unaligned(lp_buffer.cast::<u32>(), val);
+        *lpdw_buffer_length = 4;
+    }
+    set_last_error(ERROR_SUCCESS);
+    1
+}
+
 /// `WinHttpSetStatusCallback(hInternet, lpfnInternetCallback, dwNotificationFlags, dwReserved)`.
 pub unsafe extern "win64" fn win64_winhttp_set_status_callback(
     h_internet: usize,
@@ -647,7 +712,7 @@ pub unsafe extern "win64" fn win64_winhttp_write_data(
 
 /// Register all `winhttp.dll` exports.
 pub fn register_winhttp_exports(registry: &mut ExportRegistry) {
-    let fns: [(&str, usize); 15] = [
+    let fns: [(&str, usize); 16] = [
         ("WinHttpOpen", win64_winhttp_open as *const () as usize),
         (
             "WinHttpConnect",
@@ -688,6 +753,10 @@ pub fn register_winhttp_exports(registry: &mut ExportRegistry) {
         (
             "WinHttpSetOption",
             win64_winhttp_set_option as *const () as usize,
+        ),
+        (
+            "WinHttpQueryOption",
+            win64_winhttp_query_option as *const () as usize,
         ),
         (
             "WinHttpSetStatusCallback",

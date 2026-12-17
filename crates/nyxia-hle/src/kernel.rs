@@ -2386,6 +2386,9 @@ pub fn register_kernel_exports(registry: &mut ExportRegistry) {
 
     // Expanded Win32 kernelbase, advapi32, bcrypt, and ole32 exports
     crate::win32_extra::register_win32_extra_exports(registry);
+    crate::threadpool::register_threadpool_exports(registry);
+    crate::winrt::register_winrt_exports(registry);
+    crate::etw_crypt::register_etw_crypt_exports(registry);
 
     // Expanded UCRT / ISO C exports
     crate::ucrt::register_ucrt_exports(registry);

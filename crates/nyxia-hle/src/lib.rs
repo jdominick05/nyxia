@@ -4,6 +4,7 @@ pub mod audio_dsp;
 pub mod audit;
 pub mod dstorage;
 pub mod error;
+pub mod etw_crypt;
 pub mod exports;
 pub mod gamecore;
 pub mod gdk;
@@ -14,11 +15,13 @@ pub mod loader;
 pub mod media;
 pub mod modules;
 pub mod pe;
+pub mod threadpool;
 pub mod tls;
 pub mod ucrt;
 pub mod user32;
 pub mod win32_extra;
 pub mod winhttp;
+pub mod winrt;
 pub mod winsock;
 pub mod xaudio2;
 
@@ -28,6 +31,7 @@ pub use audit::{
     audit_pe_imports, audit_pe_imports_with_registry, audit_vfs_imports,
 };
 pub use error::{HleError, HleResult};
+pub use etw_crypt::register_etw_crypt_exports;
 pub use exports::{ExportKey, ExportRegistry, normalize_module_name};
 pub use gamecore::register_gamecore_exports;
 pub use gdk::register_gdk_exports;
@@ -51,6 +55,7 @@ pub use pe::{
     IMAGE_FILE_DLL, ImportDescriptor, ImportEntry, ImportModule, ImportSymbol, OptionalHeader64,
     PeImage, RelocEntry, RelocKind, RuntimeFunction, SectionHeader, TlsDirectory64,
 };
+pub use threadpool::register_threadpool_exports;
 pub use tls::{
     DEFAULT_TLS_CAPACITY, DLL_PROCESS_ATTACH, DLL_PROCESS_DETACH, DLL_THREAD_ATTACH,
     DLL_THREAD_DETACH, TLS_OUT_OF_INDEXES, TlsManager,
@@ -59,4 +64,5 @@ pub use ucrt::register_ucrt_exports;
 pub use user32::{MSG, POINT, RECT, VirtualWindowManager, WNDCLASSEXW, register_user32_exports};
 pub use win32_extra::register_win32_extra_exports;
 pub use winhttp::register_winhttp_exports;
+pub use winrt::register_winrt_exports;
 pub use winsock::register_winsock_exports;
