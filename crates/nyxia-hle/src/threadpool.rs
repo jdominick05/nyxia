@@ -242,10 +242,6 @@ pub unsafe extern "win64" fn win64_set_threadpool_timer(
     // SAFETY: Checked non-null above.
     let due_100ns = unsafe { *pft_due_time };
     let initial_delay = due_time_to_duration(due_100ns);
-    {
-        let mut count = state.in_flight.lock().unwrap_or_else(|e| e.into_inner());
-        *count += 1;
-    }
     let ctx = KernelContext::current();
     std::thread::spawn(move || {
         if sleep_interruptible(
@@ -261,11 +257,20 @@ pub unsafe extern "win64" fn win64_set_threadpool_timer(
                     break;
                 }
                 {
+                    let mut count = state.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+                    *count += 1;
+                }
+                {
                     let _guard = ctx.as_ref().map(KernelContext::enter);
                     // SAFETY: `state.callback` is a guest `PTP_TIMER_CALLBACK`.
                     let cb: unsafe extern "win64" fn(usize, usize, usize) =
                         unsafe { std::mem::transmute(state.callback) };
                     unsafe { cb(0, state.context, state.handle) };
+                }
+                {
+                    let mut count = state.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+                    *count = count.saturating_sub(1);
+                    state.cv.notify_all();
                 }
                 if ms_period == 0 {
                     break;
@@ -280,9 +285,6 @@ pub unsafe extern "win64" fn win64_set_threadpool_timer(
                 }
             }
         }
-        let mut count = state.in_flight.lock().unwrap_or_else(|e| e.into_inner());
-        *count = count.saturating_sub(1);
-        state.cv.notify_all();
     });
 }
 

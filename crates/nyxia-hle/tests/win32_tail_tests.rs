@@ -705,18 +705,22 @@ fn threadpool_periodic_timer_absolute_due_time_and_null_timeout_wait() {
     let close_timer: extern "win64" fn(usize) =
         unsafe { std::mem::transmute(resolve_fn(&reg, "kernel32", "CloseThreadpoolTimer")) };
 
-    // 1. Periodic timer fires multiple times.
+    // 1. Periodic timer fires multiple times, and WaitForThreadpoolTimerCallbacks(FALSE)
+    // returns between firings without cancelling the armed timer.
     TP_TIMER_COUNT.store(0, Ordering::SeqCst);
     let tm = create_timer(sample_tp_timer as *const () as usize, 0, std::ptr::null());
     assert_ne!(tm, 0);
-    let due_rel: i64 = -50_000; // -5 ms relative
-    unsafe { set_timer(tm, &due_rel, 15, 0) };
-    std::thread::sleep(Duration::from_millis(80));
+    let due_rel: i64 = -300_000; // -30 ms relative
+    unsafe { set_timer(tm, &due_rel, 40, 0) };
+    std::thread::sleep(Duration::from_millis(5));
+    wait_timer(tm, 0); // Must return immediately while timer is still armed!
+    let count_before = TP_TIMER_COUNT.load(Ordering::SeqCst);
+    std::thread::sleep(Duration::from_millis(120));
     unsafe { set_timer(tm, std::ptr::null(), 0, 0) };
     wait_timer(tm, 1);
     assert!(
-        TP_TIMER_COUNT.load(Ordering::SeqCst) >= 2,
-        "expected periodic timer to fire at least twice"
+        TP_TIMER_COUNT.load(Ordering::SeqCst) >= count_before + 2,
+        "expected periodic timer to keep firing after WaitForThreadpoolTimerCallbacks(FALSE)"
     );
 
     // 2. Absolute FILETIME due time (~80ms in the future) does not fire immediately.
@@ -734,6 +738,7 @@ fn threadpool_periodic_timer_absolute_due_time_and_null_timeout_wait() {
         0,
         "absolute due time should not fire immediately"
     );
+    std::thread::sleep(Duration::from_millis(95));
     wait_timer(tm, 0);
     assert_eq!(TP_TIMER_COUNT.load(Ordering::SeqCst), 1);
     close_timer(tm);
