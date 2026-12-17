@@ -3,7 +3,7 @@
 Nyxia follows a phased, clean-room bringup: prove storage, OS isolation, and Vulkan 1.3 shader execution first, then layer the portable `egui` shell, console HLE, and D3D12 graphics bridge on top.
 
 > [!NOTE]
-> Nyxia has reached **Milestone 5C (DXIL SM 6.0+, FidelityFX 2.x / FSR 4 / Frame Gen, and Xbox GDK / `XAudio2` / `DirectStorage` HLE)**. Clean-room Win64 PE32+ + D3D12 + GFX10.3/DXIL homebrew executables and the 9-page living `nyxia-bench.szvd` showcase boot live on Gantry `VkHost`; retail console titles remain unsupported while broader console kernel/shader coverage is expanded.
+> Nyxia has reached **Milestone 6G+ (API-Set/UCRT/Win32/GameCore/Winsock2/WinHTTP/MF/Audio DSP HLE, DXIL SM 6.0+/6.6 `ResourceDescriptorHeap[]`, GPU-Compute Vulkan 1.3 FSR 4/FG, and Recursive Import Audit / `LaunchPlan`)**. Clean-room Win64 PE32+ + D3D12 + GFX10.3/DXIL homebrew executables and the 10-page living `nyxia-bench.szvd` showcase boot live on Gantry `VkHost`; retail console titles remain unsupported while broader console kernel/shader coverage is expanded.
 
 ---
 
@@ -20,7 +20,12 @@ Nyxia follows a phased, clean-room bringup: prove storage, OS isolation, and Vul
 | **5A. Clean-Room DXIL SM 6.0+ → SPIR-V 1.6** | ✅ Complete | Pure-Rust LLVM 3.7 bitcode DXIL parser and SPIR-V 1.6 emitter (`dxil-sm6` live in `nyxia-bench.szvd`) supporting `cs_6_0`/`vs_6_0`/`ps_6_0` and `DxilResource`/RootSignature binding. |
 | **5B. FidelityFX SDK 2.x FFI + FSR 3.1.5 Frame Gen + FSR 4 INT8/FP8** | ✅ Complete | Dynamic FidelityFX SDK 2.x FFI seam, motion-compensated `t = 0.5` optical-flow `FrameGenSynthesizer`, and `Fsr4TemporalUpscaler` (`Fp8Rdna4` / `Int8Compute` Lanczos-2 + RCAS), showcased live on Page 8 (`fsr4-fg`) of `nyxia-bench.szvd`. |
 | **5C. Xbox GDK / `XAudio2` / `DirectStorage` HLE** | ✅ Complete | `xgameruntime.dll` (`XGameRuntimeInitialize`, `XTaskQueue`, `XAsync`, `XUser`, `XSystem`), `dstorage.dll` (`DStorageGetFactory`, async file readback from `.szvd`), and `xaudio2_9.dll` (`XAudio2Create`, mastering/source voices over `RingBufferAudio`), showcased live on Page 9 (`xbox-gdk`) of `nyxia-bench.szvd`. |
-| **6+. Retail Bringup & Compatibility** | 🔜 In Progress | Expanded Win32/console kernel APIs, broader DXIL/D3D12 coverage, living `nyxia-bench.szvd` capability pages (each new major capability adds a showcase page + hardware-report verification), and public compatibility tracker ([docs/compatibility.md](compatibility.md)). |
+| **6A. GPU-Compute Upscaling & 100-Frame Bench Timing** | ✅ Complete | Vulkan 1.3 compute-accelerated `gpu_upscale.rs` for temporal upscaling, FSR 4 Lanczos-2 + RCAS, and FSR 3.1.5 Frame Gen (15×–36× speedup), plus 10-warmup + 100-frame median/P95 timing in `nyxia-bench.szvd`. |
+| **6B–6E. Expanded Win32, API-Set, Winsock2, WinHTTP, MF & Audio DSP HLE** | ✅ Complete | API-Set schema resolution, UCRT/Win32/GameCore exports, `ws2_32.dll`, `winhttp.dll`, Media Foundation stubs, and Audio DSP HLE inside `nyxia-hle`. |
+| **6F. DXIL SM 6.0+/6.6 Structured CFG, Textures, Samplers & Bindless Heap** | ✅ Complete | Structured CFG/loops/phi nodes, texture/sampler/`RWTexture` bindings, and SM 6.6 `ResourceDescriptorHeap[]` bindless compute showcased live on Page 10 (`dxil-sm66`) of `nyxia-bench.szvd`. |
+| **6G. Delay-Load, `.pdata` Unwinding, Recursive Audit & `LaunchPlan`** | ✅ Complete | Delay-load import resolution, `.pdata` exception unwinding, recursive `.szvd` import auditing, and dry-run `LaunchPlan` diagnostics. |
+| **6H. CLI Audit / Dry-Run Boot Wiring & `alpha.4` Release Prep** | 🔜 In Progress | `--audit-imports` and `--dry-run-boot` CLI wiring in `nyxia-app`, 10-page `nyxia-bench.szvd` v3, and documentation sync. |
+| **6+. Retail Bringup & Compatibility** | 🔜 In Progress | Expanded Win32/console kernel APIs, broader DXIL/D3D12 coverage, living 10-page `nyxia-bench.szvd` capability showcase (each new major capability adds a showcase page + hardware-report verification), and public compatibility tracker ([docs/compatibility.md](compatibility.md)). |
 
 ---
 

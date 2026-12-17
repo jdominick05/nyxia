@@ -7,7 +7,7 @@ body:
     attributes:
       value: |
         Thanks for sharing your hardware compatibility results with Nyxia!
-        Click **"Run All 9 & Copy Hardware Report"** inside **Nyxia Capability Bench** (or run `nyxia-app --bench --page all --json-report report.json`) and paste the privacy-safe report below.
+        Click **"Run All 10 & Copy Hardware Report"** inside **Nyxia Capability Bench** (or run `nyxia-app --bench --page all --json-report report.json`) and paste the privacy-safe report below.
 
         **Clean-Room Rule:** Never attach or link to copyrighted game files, ROMs, firmware, keys, shader dumps, or GPU captures, and never name commercial game titles.
 
@@ -15,7 +15,7 @@ body:
     id: bench_report
     attributes:
       label: Nyxia Capability Bench Report
-      description: Paste the Markdown table copied by "Run All 9 & Copy Hardware Report" (contains zero usernames or local paths).
+      description: Paste the Markdown table copied by "Run All 10 & Copy Hardware Report" (contains zero usernames or local paths).
       placeholder: |
         ### Nyxia Capability Bench — Hardware Compatibility Report
         - **Overall:** `PASS`
@@ -48,7 +48,7 @@ body:
     id: observations
     attributes:
       label: Visual or Performance Observations (Optional)
-      description: Describe any visual artifacts, validation errors, or unexpected frame times on any of the 6 pages (Compute, 3D Raster, Textures, Temporal, I/O, BVH RT).
+      description: Describe any visual artifacts, validation errors, or unexpected frame times on any of the 10 pages (Compute, 3D Raster, Textures, Temporal, I/O, BVH RT, DXIL SM6, FSR 4 / FG, Xbox GDK, DXIL SM 6.6).
 
   - type: checkboxes
     id: cleanroom
