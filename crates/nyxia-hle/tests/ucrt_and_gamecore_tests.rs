@@ -937,6 +937,28 @@ fn ucrt_stdio_vfs_and_gamecore_xmem_gameinput_xcrdapi_d3d12_xg_work_end_to_end()
         assert_eq!(xg_create(&desc_bc1, &mut comp_bc1), 0);
         assert_eq!(get_res_size(comp_bc1), 65_536);
         assert_eq!(release_c(comp_bc1), 0);
+
+        // Verify BC1 tiled (8x8 texel = 2x2 block) texel offset addressing
+        let desc_bc1_tiled = XGResourceDesc {
+            format: 71,
+            tile_mode: 1,
+            ..desc
+        };
+        let mut comp_bc1_t: *mut c_void = std::ptr::null_mut();
+        assert_eq!(xg_create(&desc_bc1_tiled, &mut comp_bc1_t), 0);
+        let ct_vtbl = *(comp_bc1_t as *const *const usize);
+        let get_texel_off: unsafe extern "win64" fn(
+            *mut c_void,
+            u32,
+            u32,
+            u64,
+            u64,
+            u32,
+            u32,
+        ) -> u64 = std::mem::transmute(*ct_vtbl.add(7));
+        assert_eq!(get_texel_off(comp_bc1_t, 0, 0, 8, 0, 0, 0), 32);
+        assert_eq!(get_texel_off(comp_bc1_t, 0, 0, 32, 0, 0, 0), 128);
+        assert_eq!(release_c(comp_bc1_t), 0);
     }
 
     // bcrypt & ole32

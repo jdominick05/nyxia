@@ -1249,21 +1249,28 @@ unsafe extern "win64" fn xg_get_texel_element_offset_bytes(
     let mh = (u64::from(d.height.max(1)) >> mip).max(1);
     let elem_w = if is_bc { mw.div_ceil(4) } else { mw };
     let elem_h = if is_bc { mh.div_ceil(4) } else { mh };
-    let ex = if is_bc { x / 4 } else { x };
-    let ey = if is_bc { y / 4 } else { y };
     let pitch = align_up_u64(elem_w * bpe, 256);
     let slice = pitch * elem_h;
     if (d.tile_mode & 0xFF) == 0 {
+        let ex = if is_bc { x / 4 } else { x };
+        let ey = if is_bc { y / 4 } else { y };
         mip_base + u64::from(z) * slice + ey * pitch + ex * bpe
     } else {
-        let tile_x = ex / 8;
-        let tile_y = ey / 8;
-        let in_x = ex % 8;
-        let in_y = ey % 8;
-        let tiles_per_row = align_up_u64(elem_w, 8) / 8;
-        let tile_bytes = 64 * bpe;
+        let tile_x = x / 8;
+        let tile_y = y / 8;
+        let tiles_per_row = align_up_u64(mw, 8) / 8;
         let tile_idx = tile_y * tiles_per_row + tile_x;
-        mip_base + u64::from(z) * slice + tile_idx * tile_bytes + (in_y * 8 + in_x) * bpe
+        if is_bc {
+            let in_bx = (x / 4) % 2;
+            let in_by = (y / 4) % 2;
+            let tile_bytes = 4 * bpe;
+            mip_base + u64::from(z) * slice + tile_idx * tile_bytes + (in_by * 2 + in_bx) * bpe
+        } else {
+            let in_x = x % 8;
+            let in_y = y % 8;
+            let tile_bytes = 64 * bpe;
+            mip_base + u64::from(z) * slice + tile_idx * tile_bytes + (in_y * 8 + in_x) * bpe
+        }
     }
 }
 
