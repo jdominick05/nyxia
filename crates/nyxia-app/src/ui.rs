@@ -3306,7 +3306,9 @@ impl NyxiaApp {
                         }
                     }
                 } else {
-                    win.prev_gamepad_buttons = 0;
+                    // Sync with current hardware buttons so a held LB/RB doesn't trigger
+                    // a spurious rising edge when this window regains focus.
+                    win.prev_gamepad_buttons = hw_slots[0].buttons;
                     if let Some(input) = win.session.input() {
                         for slot_idx in 0..MAX_GAMEPAD_SLOTS {
                             let _ = input.set_gamepad_state(slot_idx as u8, GamepadState::default());
