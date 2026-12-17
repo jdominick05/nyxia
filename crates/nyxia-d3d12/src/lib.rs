@@ -38,6 +38,7 @@ pub use exports::{
     win64_d3d12_create_root_signature_deserializer,
     win64_d3d12_create_versioned_root_signature_deserializer, win64_d3d12_get_debug_interface,
     win64_d3d12_serialize_root_signature, win64_d3d12_serialize_versioned_root_signature,
+    win64_d3d12_xbox_create_device,
 };
 pub use shader::{
     NYXS_MAGIC, NYXS_VERSION, NyxsExport, NyxsExportTarget, NyxsInput, NyxsInputKind,

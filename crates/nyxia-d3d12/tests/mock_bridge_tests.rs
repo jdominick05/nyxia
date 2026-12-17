@@ -1681,3 +1681,131 @@ fn check_feature_support_queries_and_validation() {
         assert_eq!(o12.relaxed_format_casting_supported, 0);
     }
 }
+
+#[test]
+fn d3d12_xbox_create_device_probe_create_and_validation() {
+    use nyxia_d3d12::com::S_FALSE;
+    use nyxia_d3d12::types::{D3D12_FEATURE_D3D12_OPTIONS, D3D12_FEATURE_DATA_D3D12_OPTIONS};
+    use nyxia_d3d12::{D3D12RuntimeContext, FrameSink, win64_d3d12_xbox_create_device};
+
+    fn guid_bytes(guid: &GUID) -> [u8; 16] {
+        let d1 = guid.data1.to_le_bytes();
+        let d2 = guid.data2.to_le_bytes();
+        let d3 = guid.data3.to_le_bytes();
+        [
+            d1[0],
+            d1[1],
+            d1[2],
+            d1[3],
+            d2[0],
+            d2[1],
+            d3[0],
+            d3[1],
+            guid.data4[0],
+            guid.data4[1],
+            guid.data4[2],
+            guid.data4[3],
+            guid.data4[4],
+            guid.data4[5],
+            guid.data4[6],
+            guid.data4[7],
+        ]
+    }
+
+    let host: Arc<dyn HostGpu> = Arc::new(MockHost::new());
+    let sink = Arc::new(FrameSink::new());
+    let ctx = D3D12RuntimeContext::new(host, sink, None);
+    let _guard = ctx.enter();
+
+    let dev_iid = guid_bytes(&IID_ID3D12DEVICE);
+    let unk_iid = guid_bytes(&IID_IUNKNOWN);
+    let bogus_iid = [0xFFu8; 16];
+
+    unsafe {
+        // Null riid -> E_INVALIDARG and zeroes *ppv_device when non-null.
+        let mut dev_ptr: *mut c_void = 0x1234usize as *mut c_void;
+        assert_eq!(
+            win64_d3d12_xbox_create_device(
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+                &mut dev_ptr
+            ),
+            E_INVALIDARG
+        );
+        assert!(dev_ptr.is_null());
+
+        // Probe mode (ppv_device == null) -> S_FALSE for supported IIDs, E_NOINTERFACE otherwise.
+        assert_eq!(
+            win64_d3d12_xbox_create_device(
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                &dev_iid,
+                std::ptr::null_mut()
+            ),
+            S_FALSE
+        );
+        assert_eq!(
+            win64_d3d12_xbox_create_device(
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                &unk_iid,
+                std::ptr::null_mut()
+            ),
+            S_FALSE
+        );
+        assert_eq!(
+            win64_d3d12_xbox_create_device(
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                &bogus_iid,
+                std::ptr::null_mut()
+            ),
+            E_NOINTERFACE
+        );
+
+        // Live device creation with IID_ID3D12Device and non-null opaque params pointer.
+        let opaque_params = [0u64; 4];
+        let mut xbox_dev_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            win64_d3d12_xbox_create_device(
+                std::ptr::null_mut(),
+                opaque_params.as_ptr().cast(),
+                &dev_iid,
+                &mut xbox_dev_ptr
+            ),
+            S_OK
+        );
+        assert!(!xbox_dev_ptr.is_null());
+
+        let dev = &*(xbox_dev_ptr as *const ID3D12Device);
+        let dvt = &*dev.vtbl;
+        let mut opts = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
+        assert_eq!(
+            (dvt.check_feature_support)(
+                xbox_dev_ptr,
+                D3D12_FEATURE_D3D12_OPTIONS,
+                (&raw mut opts).cast(),
+                std::mem::size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS>() as u32,
+            ),
+            S_OK
+        );
+        assert_eq!(opts.resource_binding_tier, 3);
+        assert_eq!((dvt.unknown.release)(xbox_dev_ptr), 0);
+
+        // Also accepts IID_IUnknown.
+        let mut unk_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            win64_d3d12_xbox_create_device(
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                &unk_iid,
+                &mut unk_ptr
+            ),
+            S_OK
+        );
+        assert!(!unk_ptr.is_null());
+        let unk = &*(unk_ptr as *const ID3D12Device);
+        assert_eq!(((*unk.vtbl).unknown.release)(unk_ptr), 0);
+    }
+}
