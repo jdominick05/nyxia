@@ -12,7 +12,8 @@ use crate::com::{
     S_OK, unknown_vtbl,
 };
 use crate::types::{
-    D3D12_GPU_VIRTUAL_ADDRESS, D3D12_HEAP_PROPERTIES, D3D12_RANGE, D3D12_RESOURCE_DESC,
+    D3D12_GPU_VIRTUAL_ADDRESS, D3D12_HEAP_FLAGS, D3D12_HEAP_PROPERTIES, D3D12_RANGE,
+    D3D12_RESOURCE_DESC,
 };
 
 /// Underlying Gantry resource handle.
@@ -45,6 +46,8 @@ pub struct ResourceInner {
     pub desc: D3D12_RESOURCE_DESC,
     /// Heap properties.
     pub heap_props: D3D12_HEAP_PROPERTIES,
+    /// Heap flags reported by `ID3D12Resource::GetHeapProperties`.
+    pub heap_flags: D3D12_HEAP_FLAGS,
     /// Memory class (`Device`, `Upload`, or `Readback`).
     pub memory_class: MemoryClass,
     /// Cached GPU virtual address (`0` for textures).
@@ -261,6 +264,7 @@ pub fn new_resource(
     handle: ResourceHandle,
     desc: D3D12_RESOURCE_DESC,
     heap_props: D3D12_HEAP_PROPERTIES,
+    heap_flags: D3D12_HEAP_FLAGS,
     memory_class: MemoryClass,
     gpu_address: D3D12_GPU_VIRTUAL_ADDRESS,
     upload_tracker: &UploadTracker,
@@ -270,6 +274,7 @@ pub fn new_resource(
         handle,
         desc,
         heap_props,
+        heap_flags,
         memory_class,
         gpu_address,
         shadow: Mutex::new(None),
@@ -336,7 +341,7 @@ unsafe extern "win64" fn resource_get_heap_properties(
     }
     if !heap_flags.is_null() {
         // SAFETY: Checked non-null.
-        unsafe { *heap_flags = 0 };
+        unsafe { *heap_flags = obj.state.inner.heap_flags };
     }
     S_OK
 }

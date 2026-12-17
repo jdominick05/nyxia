@@ -26,7 +26,7 @@ use crate::com::{
 };
 use crate::dxgi::DXGI_ERROR_NOT_FOUND;
 use crate::exports::GuestVirtualAllocation;
-use crate::types::D3D12_HEAP_DESC;
+use crate::types::{D3D12_COMMAND_QUEUE_DESC, D3D12_HEAP_DESC};
 
 /// Number of public `ID3D12Device11` vtable slots (0..=79).
 const PUBLIC_DEVICE_SLOT_COUNT: u32 = 80;
@@ -285,6 +285,59 @@ pub fn trace_open_existing_heap_from_address(
     );
 }
 
+/// Format one Xbox-origin slot-48 `CreateCommandQueueX` trace line.
+///
+/// `this` is an opaque pointer; `desc` is the parsed public command-queue descriptor.
+#[must_use]
+pub fn format_xbox_create_command_queue_trace(
+    this: *mut c_void,
+    desc: Option<D3D12_COMMAND_QUEUE_DESC>,
+    riid: Option<GUID>,
+    hr: HRESULT,
+) -> String {
+    let desc_desc = match desc {
+        Some(d) => format!(
+            "desc={{type={}, priority={}, flags={:#x}, node_mask={:#x}}}",
+            d.ty, d.priority, d.flags, d.node_mask
+        ),
+        None => "desc=none".to_string(),
+    };
+    let riid_desc = match riid {
+        Some(guid) => format!(
+            "riid={} bytes={}",
+            format_iid(Some(&guid)),
+            format_iid_bytes(Some(guid_to_bytes(&guid)))
+        ),
+        None => "riid=null".to_string(),
+    };
+    format!(
+        "[nyxia-d3d12] CreateCommandQueueX(this={this:p}, {desc_desc}, {riid_desc}) -> hr={}",
+        format_hr(hr)
+    )
+}
+
+/// Emit one Xbox-origin slot-48 `CreateCommandQueueX` trace line (capped at 64 per process).
+///
+/// The disabled path returns before formatting, touching atomics, or allocating.
+pub fn trace_xbox_create_command_queue(
+    this: *mut c_void,
+    desc: Option<D3D12_COMMAND_QUEUE_DESC>,
+    riid: Option<GUID>,
+    hr: HRESULT,
+) {
+    if !d3d12_trace_enabled() {
+        return;
+    }
+    static EMITTED: AtomicU32 = AtomicU32::new(0);
+    if EMITTED.fetch_add(1, Ordering::Relaxed) >= 64 {
+        return;
+    }
+    eprintln!(
+        "{}",
+        format_xbox_create_command_queue_trace(this, desc, riid, hr)
+    );
+}
+
 /// Emit one `QueryInterface` trace line (capped at 128 per process).
 ///
 /// Successful `IID_IUnknown` queries are skipped to reduce noise.
@@ -460,6 +513,36 @@ mod tests {
         assert_eq!(
             none_line,
             "[nyxia-d3d12] OpenExistingHeapFromAddress(this=0x0, pAddress=0x0, riid=null, allocation=none, heap=none) -> hr=0x80070057 (E_INVALIDARG)"
+        );
+    }
+
+    #[test]
+    fn xbox_create_command_queue_trace_formats_parsed_desc_and_missing_paths() {
+        use crate::types::D3D12_COMMAND_QUEUE_DESC;
+
+        let this = 0x1000usize as *mut c_void;
+        let desc = D3D12_COMMAND_QUEUE_DESC {
+            ty: 3,
+            priority: 7,
+            flags: 0x1,
+            node_mask: 0x5,
+        };
+        let line = format_xbox_create_command_queue_trace(
+            this,
+            Some(desc),
+            Some(IID_ID3D12COMMAND_QUEUE),
+            S_OK,
+        );
+        assert_eq!(
+            line,
+            "[nyxia-d3d12] CreateCommandQueueX(this=0x1000, desc={type=3, priority=7, flags=0x1, node_mask=0x5}, riid=ID3D12CommandQueue {0ec870a6-5d7e-4c22-8cfc-5baae07616ed} bytes=a670c80e7e5d224c8cfc5baae07616ed) -> hr=0x00000000 (S_OK)"
+        );
+
+        let none_line =
+            format_xbox_create_command_queue_trace(std::ptr::null_mut(), None, None, E_INVALIDARG);
+        assert_eq!(
+            none_line,
+            "[nyxia-d3d12] CreateCommandQueueX(this=0x0, desc=none, riid=null) -> hr=0x80070057 (E_INVALIDARG)"
         );
     }
 

@@ -61,7 +61,9 @@ use crate::queue::new_command_queue;
 use crate::resource::{ID3D12Resource, ResourceHandle, UploadTracker, new_resource};
 use crate::root_sig::{ID3D12RootSignature, NyrsRootSignature, new_root_signature};
 use crate::shader::ShaderCache;
-use crate::trace::{trace_device_slot, trace_open_existing_heap_from_address};
+use crate::trace::{
+    trace_device_slot, trace_open_existing_heap_from_address, trace_xbox_create_command_queue,
+};
 use crate::types::{
     D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_12_2, D3D_ROOT_SIGNATURE_VERSION_1_1,
     D3D_SHADER_MODEL_6_6, D3D12_APPEND_ALIGNED_ELEMENT, D3D12_COMMAND_LIST_TYPE,
@@ -99,9 +101,9 @@ use crate::types::{
     D3D12_FORMAT_SUPPORT2_UAV_ATOMIC_EXCHANGE, D3D12_FORMAT_SUPPORT2_UAV_ATOMIC_SIGNED_MIN_OR_MAX,
     D3D12_FORMAT_SUPPORT2_UAV_ATOMIC_UNSIGNED_MIN_OR_MAX, D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD,
     D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE, D3D12_GRAPHICS_PIPELINE_STATE_DESC, D3D12_HEAP_DESC,
-    D3D12_HEAP_FLAG_SHARED, D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER, D3D12_HEAP_FLAGS,
-    D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE, D3D12_HEAP_TYPE_CUSTOM, D3D12_MEMORY_POOL_L0,
-    D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_RENDER_TARGET_VIEW_DESC,
+    D3D12_HEAP_FLAG_NONE, D3D12_HEAP_FLAG_SHARED, D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER,
+    D3D12_HEAP_FLAGS, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE, D3D12_HEAP_TYPE_CUSTOM,
+    D3D12_MEMORY_POOL_L0, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_RENDER_TARGET_VIEW_DESC,
     D3D12_RESOURCE_ALLOCATION_INFO, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER,
     D3D12_RESOURCE_DIMENSION_TEXTURE1D, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
     D3D12_RESOURCE_DIMENSION_TEXTURE3D, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
@@ -505,6 +507,15 @@ pub struct ID3D12DeviceVtbl {
     pub xbox_discovery: crate::xbox_device::ID3D12DeviceXboxDiscoveryVtbl,
 }
 
+/// Creation origin of an `ID3D12Device`, selecting Windows vs Xbox slot-48 semantics.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeviceOrigin {
+    /// Created through the Windows `D3D12CreateDevice` path (public 80-slot layout).
+    Windows,
+    /// Created through `D3D12XboxCreateDevice` (console slot-48 queue-creation extension).
+    Xbox,
+}
+
 /// Inner state of `ID3D12Device`.
 pub struct DeviceState {
     /// Backing Gantry `HostGpu`.
@@ -521,6 +532,8 @@ pub struct DeviceState {
     pub event_signaler: Option<FenceEventSignaler>,
     /// Optional guest virtual-allocation query for `ID3D12Device3::OpenExistingHeapFromAddress`.
     pub virtual_allocation_query: Option<crate::exports::VirtualAllocationQueryCallback>,
+    /// Origin of this device; selects Windows vs Xbox slot-48 semantics.
+    pub device_origin: DeviceOrigin,
     /// Exact heap address of this COM object as registered in the live-device registry.
     ///
     /// Kept private so registration cannot be bypassed by external literal construction.
@@ -557,89 +570,96 @@ impl ComImpl for DeviceState {
 /// `ID3D12Device` COM object type.
 pub type ID3D12Device = ComObject<ID3D12DeviceVtbl, DeviceState>;
 
-static DEVICE_VTBL: ID3D12DeviceVtbl = ID3D12DeviceVtbl {
-    unknown: unknown_vtbl::<ID3D12DeviceVtbl, DeviceState>(),
-    get_private_data: stub_get_private_data,
-    set_private_data: stub_set_private_data,
-    set_private_data_interface: stub_set_private_data_interface,
-    set_name: stub_set_name,
-    get_node_count: dev_get_node_count,
-    create_command_queue: dev_create_command_queue,
-    create_command_allocator: dev_create_command_allocator,
-    create_graphics_pipeline_state: dev_create_graphics_pipeline_state,
-    create_compute_pipeline_state: dev_create_compute_pipeline_state,
-    create_command_list: dev_create_command_list,
-    check_feature_support: dev_check_feature_support,
-    create_descriptor_heap: dev_create_descriptor_heap,
-    get_descriptor_handle_increment_size: dev_get_descriptor_handle_increment_size,
-    create_root_signature: dev_create_root_signature,
-    create_constant_buffer_view: dev_create_constant_buffer_view,
-    create_shader_resource_view: dev_create_shader_resource_view,
-    create_unordered_access_view: dev_create_unordered_access_view,
-    create_render_target_view: dev_create_render_target_view,
-    create_depth_stencil_view: dev_create_depth_stencil_view,
-    create_sampler: dev_create_sampler,
-    copy_descriptors: dev_copy_descriptors,
-    copy_descriptors_simple: dev_copy_descriptors_simple,
-    get_resource_allocation_info: dev_get_resource_allocation_info,
-    get_custom_heap_properties: dev_get_custom_heap_properties,
-    create_committed_resource: dev_create_committed_resource,
-    create_heap: dev_create_heap,
-    create_placed_resource: dev_create_placed_resource,
-    create_reserved_resource: dev_create_reserved_resource,
-    create_shared_handle: dev_create_shared_handle,
-    open_shared_handle: dev_open_shared_handle,
-    open_shared_handle_by_name: dev_open_shared_handle_by_name,
-    make_resident: dev_make_resident,
-    evict: dev_evict,
-    create_fence: dev_create_fence,
-    get_device_removed_reason: dev_get_device_removed_reason,
-    get_copyable_footprints: dev_get_copyable_footprints,
-    create_query_heap: dev_create_query_heap,
-    set_stable_power_state: dev_set_stable_power_state,
-    create_command_signature: dev_create_command_signature,
-    get_resource_tiling: dev_get_resource_tiling,
-    get_adapter_luid: dev_get_adapter_luid,
-    create_pipeline_library: dev_create_pipeline_library,
-    set_event_on_multiple_fence_completion: dev_set_event_on_multiple_fence_completion,
-    set_residency_priority: dev_set_residency_priority,
-    create_pipeline_state: dev_create_pipeline_state,
-    open_existing_heap_from_address: dev_open_existing_heap_from_address,
-    open_existing_heap_from_file_mapping: dev_open_existing_heap_from_file_mapping,
-    enqueue_make_resident: dev_enqueue_make_resident,
-    create_command_list1: dev_create_command_list1,
-    create_protected_resource_session: dev_create_protected_resource_session,
-    create_committed_resource1: dev_create_committed_resource1,
-    create_heap1: dev_create_heap1,
-    create_reserved_resource1: dev_create_reserved_resource1,
-    get_resource_allocation_info1: dev_get_resource_allocation_info1,
-    create_lifetime_tracker: dev_create_lifetime_tracker,
-    remove_device: dev_remove_device,
-    enumerate_meta_commands: dev_enumerate_meta_commands,
-    enumerate_meta_command_parameters: dev_enumerate_meta_command_parameters,
-    create_meta_command: dev_create_meta_command,
-    create_state_object: dev_create_state_object,
-    get_raytracing_acceleration_structure_prebuild_info:
-        dev_get_raytracing_acceleration_structure_prebuild_info,
-    check_driver_matching_identifier: dev_check_driver_matching_identifier,
-    set_background_processing_mode: dev_set_background_processing_mode,
-    add_to_state_object: dev_add_to_state_object,
-    create_protected_resource_session1: dev_create_protected_resource_session1,
-    get_resource_allocation_info2: dev_get_resource_allocation_info2,
-    create_committed_resource2: dev_create_committed_resource2,
-    create_placed_resource1: dev_create_placed_resource1,
-    create_sampler_feedback_unordered_access_view:
-        dev_create_sampler_feedback_unordered_access_view,
-    get_copyable_footprints1: dev_get_copyable_footprints1,
-    create_shader_cache_session: dev_create_shader_cache_session,
-    shader_cache_control: dev_shader_cache_control,
-    create_command_queue1: dev_create_command_queue1,
-    create_committed_resource3: dev_create_committed_resource3,
-    create_placed_resource2: dev_create_placed_resource2,
-    create_reserved_resource2: dev_create_reserved_resource2,
-    create_sampler2: dev_create_sampler2,
-    xbox_discovery: crate::xbox_device::discovery_vtbl(),
-};
+macro_rules! device_vtbl {
+    ($slot48:ident) => {
+        ID3D12DeviceVtbl {
+            unknown: unknown_vtbl::<ID3D12DeviceVtbl, DeviceState>(),
+            get_private_data: stub_get_private_data,
+            set_private_data: stub_set_private_data,
+            set_private_data_interface: stub_set_private_data_interface,
+            set_name: stub_set_name,
+            get_node_count: dev_get_node_count,
+            create_command_queue: dev_create_command_queue,
+            create_command_allocator: dev_create_command_allocator,
+            create_graphics_pipeline_state: dev_create_graphics_pipeline_state,
+            create_compute_pipeline_state: dev_create_compute_pipeline_state,
+            create_command_list: dev_create_command_list,
+            check_feature_support: dev_check_feature_support,
+            create_descriptor_heap: dev_create_descriptor_heap,
+            get_descriptor_handle_increment_size: dev_get_descriptor_handle_increment_size,
+            create_root_signature: dev_create_root_signature,
+            create_constant_buffer_view: dev_create_constant_buffer_view,
+            create_shader_resource_view: dev_create_shader_resource_view,
+            create_unordered_access_view: dev_create_unordered_access_view,
+            create_render_target_view: dev_create_render_target_view,
+            create_depth_stencil_view: dev_create_depth_stencil_view,
+            create_sampler: dev_create_sampler,
+            copy_descriptors: dev_copy_descriptors,
+            copy_descriptors_simple: dev_copy_descriptors_simple,
+            get_resource_allocation_info: dev_get_resource_allocation_info,
+            get_custom_heap_properties: dev_get_custom_heap_properties,
+            create_committed_resource: dev_create_committed_resource,
+            create_heap: dev_create_heap,
+            create_placed_resource: dev_create_placed_resource,
+            create_reserved_resource: dev_create_reserved_resource,
+            create_shared_handle: dev_create_shared_handle,
+            open_shared_handle: dev_open_shared_handle,
+            open_shared_handle_by_name: dev_open_shared_handle_by_name,
+            make_resident: dev_make_resident,
+            evict: dev_evict,
+            create_fence: dev_create_fence,
+            get_device_removed_reason: dev_get_device_removed_reason,
+            get_copyable_footprints: dev_get_copyable_footprints,
+            create_query_heap: dev_create_query_heap,
+            set_stable_power_state: dev_set_stable_power_state,
+            create_command_signature: dev_create_command_signature,
+            get_resource_tiling: dev_get_resource_tiling,
+            get_adapter_luid: dev_get_adapter_luid,
+            create_pipeline_library: dev_create_pipeline_library,
+            set_event_on_multiple_fence_completion: dev_set_event_on_multiple_fence_completion,
+            set_residency_priority: dev_set_residency_priority,
+            create_pipeline_state: dev_create_pipeline_state,
+            open_existing_heap_from_address: $slot48,
+            open_existing_heap_from_file_mapping: dev_open_existing_heap_from_file_mapping,
+            enqueue_make_resident: dev_enqueue_make_resident,
+            create_command_list1: dev_create_command_list1,
+            create_protected_resource_session: dev_create_protected_resource_session,
+            create_committed_resource1: dev_create_committed_resource1,
+            create_heap1: dev_create_heap1,
+            create_reserved_resource1: dev_create_reserved_resource1,
+            get_resource_allocation_info1: dev_get_resource_allocation_info1,
+            create_lifetime_tracker: dev_create_lifetime_tracker,
+            remove_device: dev_remove_device,
+            enumerate_meta_commands: dev_enumerate_meta_commands,
+            enumerate_meta_command_parameters: dev_enumerate_meta_command_parameters,
+            create_meta_command: dev_create_meta_command,
+            create_state_object: dev_create_state_object,
+            get_raytracing_acceleration_structure_prebuild_info:
+                dev_get_raytracing_acceleration_structure_prebuild_info,
+            check_driver_matching_identifier: dev_check_driver_matching_identifier,
+            set_background_processing_mode: dev_set_background_processing_mode,
+            add_to_state_object: dev_add_to_state_object,
+            create_protected_resource_session1: dev_create_protected_resource_session1,
+            get_resource_allocation_info2: dev_get_resource_allocation_info2,
+            create_committed_resource2: dev_create_committed_resource2,
+            create_placed_resource1: dev_create_placed_resource1,
+            create_sampler_feedback_unordered_access_view:
+                dev_create_sampler_feedback_unordered_access_view,
+            get_copyable_footprints1: dev_get_copyable_footprints1,
+            create_shader_cache_session: dev_create_shader_cache_session,
+            shader_cache_control: dev_shader_cache_control,
+            create_command_queue1: dev_create_command_queue1,
+            create_committed_resource3: dev_create_committed_resource3,
+            create_placed_resource2: dev_create_placed_resource2,
+            create_reserved_resource2: dev_create_reserved_resource2,
+            create_sampler2: dev_create_sampler2,
+            xbox_discovery: crate::xbox_device::discovery_vtbl(),
+        }
+    };
+}
+
+static DEVICE_VTBL: ID3D12DeviceVtbl = device_vtbl!(dev_open_existing_heap_from_address);
+static XBOX_DEVICE_VTBL: ID3D12DeviceVtbl = device_vtbl!(dev_xbox_create_command_queue_x);
 
 /// Create a new `ID3D12Device` COM object backed by `host`.
 pub fn create_device(host: Arc<dyn HostGpu>) -> ComPtr<ID3D12Device> {
@@ -663,8 +683,32 @@ pub fn create_device_with_callbacks(
     event_signaler: Option<FenceEventSignaler>,
     virtual_allocation_query: Option<crate::exports::VirtualAllocationQueryCallback>,
 ) -> ComPtr<ID3D12Device> {
+    create_device_with_callbacks_and_origin(
+        host,
+        event_signaler,
+        virtual_allocation_query,
+        DeviceOrigin::Windows,
+    )
+}
+
+/// Create a new `ID3D12Device` COM object for the requested creation origin.
+///
+/// Windows-origin devices use the public 80-slot vtable including
+/// `ID3D12Device3::OpenExistingHeapFromAddress` at slot 48. Xbox-origin devices use the
+/// console slot-48 queue-creation extension (`CreateCommandQueueX`) selected by
+/// `D3D12XboxCreateDevice`.
+pub(crate) fn create_device_with_callbacks_and_origin(
+    host: Arc<dyn HostGpu>,
+    event_signaler: Option<FenceEventSignaler>,
+    virtual_allocation_query: Option<crate::exports::VirtualAllocationQueryCallback>,
+    device_origin: DeviceOrigin,
+) -> ComPtr<ID3D12Device> {
+    let vtbl: &'static ID3D12DeviceVtbl = match device_origin {
+        DeviceOrigin::Windows => &DEVICE_VTBL,
+        DeviceOrigin::Xbox => &XBOX_DEVICE_VTBL,
+    };
     let dev = ComObject::new(
-        &DEVICE_VTBL,
+        vtbl,
         DeviceState {
             host,
             shader_cache: Arc::new(ShaderCache::new()),
@@ -673,6 +717,7 @@ pub fn create_device_with_callbacks(
             buffer_addrs: Arc::new(BufferAddressRegistry::default()),
             event_signaler,
             virtual_allocation_query,
+            device_origin,
             com_this: AtomicUsize::new(0),
         },
     );
@@ -1122,7 +1167,8 @@ unsafe extern "win64" fn dev_check_feature_support(
             let out =
                 unsafe { &mut *p_feature_support_data.cast::<D3D12_FEATURE_DATA_EXISTING_HEAPS>() };
             out.supported = i32::from(
-                dev.state.host.features().placed_resources
+                dev.state.device_origin == DeviceOrigin::Windows
+                    && dev.state.host.features().placed_resources
                     && dev.state.virtual_allocation_query.is_some(),
             );
             S_OK
@@ -1929,6 +1975,7 @@ unsafe extern "win64" fn dev_create_committed_resource(
         handle,
         rd,
         hp,
+        D3D12_HEAP_FLAG_NONE,
         memory_class,
         gpu_address,
         &dev.state.upload_tracker,
@@ -2078,6 +2125,7 @@ unsafe extern "win64" fn dev_create_placed_resource(
         handle,
         rd,
         heap.state.desc.properties,
+        heap.state.desc.flags,
         memory_class,
         gpu_address,
         &dev.state.upload_tracker,
@@ -2213,6 +2261,83 @@ unsafe fn open_existing_heap_inner(
         None => std::ptr::null(),
     };
     return_com_interface(heap, riid_ptr, ppv_heap)
+}
+
+struct XboxCommandQueueTrace {
+    desc: Option<D3D12_COMMAND_QUEUE_DESC>,
+    riid: Option<GUID>,
+}
+
+/// Console-origin `ID3D12Device` slot-48 command-queue creation extension (`CreateCommandQueueX`).
+///
+/// The live console descriptor maps directly to the public [`D3D12_COMMAND_QUEUE_DESC`] fields
+/// (`Type` at +0, `Priority` at +4, `Flags` at +8, `NodeMask` at +12); it is read unaligned and
+/// bounded to 16 bytes.
+unsafe extern "win64" fn dev_xbox_create_command_queue_x(
+    this: *mut c_void,
+    desc_ptr: *const c_void,
+    riid: *const GUID,
+    ppv_queue: *mut *mut c_void,
+) -> HRESULT {
+    let mut trace = XboxCommandQueueTrace {
+        desc: None,
+        riid: None,
+    };
+    // SAFETY: Same pointer contract as this thunk; validation happens inside.
+    let hr =
+        unsafe { xbox_create_command_queue_x_inner(this, desc_ptr, riid, ppv_queue, &mut trace) };
+    trace_xbox_create_command_queue(this, trace.desc, trace.riid, hr);
+    hr
+}
+
+unsafe fn xbox_create_command_queue_x_inner(
+    this: *mut c_void,
+    desc_ptr: *const c_void,
+    riid: *const GUID,
+    ppv_queue: *mut *mut c_void,
+    trace: &mut XboxCommandQueueTrace,
+) -> HRESULT {
+    trace_device_slot(48, "CreateCommandQueueX", this);
+    if ppv_queue.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: Checked non-null; the out pointer is zeroed once on every path below.
+    unsafe { *ppv_queue = std::ptr::null_mut() };
+    if desc_ptr.is_null() {
+        return E_INVALIDARG;
+    }
+    if !is_active_device(this) {
+        return E_INVALIDARG;
+    }
+    // SAFETY: `is_active_device(this)` confirmed a live registered `ID3D12Device` pointer.
+    let Some(dev) = (unsafe { ID3D12Device::from_raw(this) }) else {
+        return E_INVALIDARG;
+    };
+    if dev.state.device_origin != DeviceOrigin::Xbox {
+        return E_INVALIDARG;
+    }
+    // SAFETY: Caller passes a readable 16-byte console command-queue descriptor at `desc_ptr`;
+    // the first 16 bytes are the public `D3D12_COMMAND_QUEUE_DESC` field order.
+    let desc = unsafe { std::ptr::read_unaligned(desc_ptr.cast::<D3D12_COMMAND_QUEUE_DESC>()) };
+    trace.desc = Some(desc);
+    // Read the caller IID once, after pointer and device-origin validation has passed.
+    let riid_copy: Option<GUID> = if riid.is_null() {
+        None
+    } else {
+        // SAFETY: Caller passes a readable GUID when `riid` is non-null.
+        Some(unsafe { *riid })
+    };
+    trace.riid = riid_copy;
+    let riid_ptr: *const GUID = match riid_copy.as_ref() {
+        Some(guid) => guid as *const GUID,
+        None => std::ptr::null(),
+    };
+    let queue = new_command_queue(
+        Arc::clone(&dev.state.host),
+        Arc::clone(&dev.state.upload_tracker),
+        desc,
+    );
+    return_com_interface(queue, riid_ptr, ppv_queue)
 }
 
 /// `ID3D12Device::GetResourceAllocationInfo` (slot 25) with dual-convention sret support:

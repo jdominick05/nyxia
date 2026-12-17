@@ -649,3 +649,29 @@ sequence in the PR.
 11. **Privacy/Clean-room**: no probe logs, real addresses, title/archive names, machine paths, session IDs, or
     third-party/emulator content in code/plan/PR; only public docs/SDK constants and local MIT Gantry semantics
     are cited.
+
+## 10. Follow-up addendum: device origin discriminator and Xbox-origin slot 48
+
+- Live clean-room observation on a device created through `D3D12XboxCreateDevice`: slot 48 is called with
+  `(this, desc_ptr, IID_ID3D12CommandQueue, ppv_queue)`, and the first 16 bytes at `desc_ptr` follow the
+  standard `D3D12_COMMAND_QUEUE_DESC` field order (`Type`, `Priority`, `Flags`, `NodeMask`). The console
+  slot-48 method is the command-queue creation extension (`CreateCommandQueueX`, listed in the public Xbox
+  D3D12 API surface) and maps identity-wise onto the 16-byte public descriptor consumed by `new_command_queue`.
+- `DeviceState` carries `DeviceOrigin { Windows, Xbox }`. Existing constructors (`create_device`,
+  `create_device_with_event_signaler`, `create_device_with_callbacks`) and `D3D12CreateDevice` create
+  Windows-origin devices on the public 80-slot vtable; `D3D12XboxCreateDevice` creates Xbox-origin devices on
+  a vtable whose slot 48 is the console `CreateCommandQueueX` handler. All other public slots and the 64-slot
+  discovery region are shared.
+- Sections 2-6 of this plan (slot-48 `OpenExistingHeapFromAddress`, the `CheckFeatureSupport(EXISTING_HEAPS)`
+  result and the 14 synthetic slot-48 tests) remain Windows-origin only. `CheckFeatureSupport(EXISTING_HEAPS)`
+  reports `TRUE` only for Windows-origin devices with `placed_resources` and an installed allocation query.
+- Xbox slot 48 validation: null `ppv_queue` -> `E_POINTER`; non-null `*ppv_queue` zeroed once; null `desc_ptr`
+  -> `E_INVALIDARG`; live-device registry and Xbox-origin gate -> `E_INVALIDARG`; unaligned bounded 16-byte
+  `D3D12_COMMAND_QUEUE_DESC` read; `new_command_queue` + `return_com_interface` (null `riid` raw pointer,
+  unsupported `riid` `E_NOINTERFACE`, queue dropped on refusal, no heap handler). Trace is a gated, capped
+  `CreateCommandQueueX` line with the parsed descriptor summary and HRESULT.
+- `ResourceInner`/`new_resource` carry `heap_flags`; placed resources report the bound heap's `desc.flags`
+  through `ID3D12Resource::GetHeapProperties` (the diagnostic heap's `0x21`), while committed and swapchain
+  resources keep `0`.
+- Clean-room provenance for this addendum: public Microsoft docs/SDK metadata, repo code, and live guest
+  argument observation only; no raw observed values or addresses are committed.

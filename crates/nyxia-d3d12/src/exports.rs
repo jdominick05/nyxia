@@ -11,7 +11,9 @@ use crate::com::{
     ComImpl, ComPtr, E_FAIL, E_INVALIDARG, E_NOINTERFACE, E_POINTER, GUID, HRESULT, IID_IUNKNOWN,
     S_FALSE, S_OK,
 };
-use crate::device::{DeviceState, ID3D12Device, create_device_with_callbacks};
+use crate::device::{
+    DeviceOrigin, DeviceState, ID3D12Device, create_device_with_callbacks_and_origin,
+};
 use crate::dxgi::{FrameSink, create_dxgi_factory4};
 use crate::fence::FenceEventSignaler;
 use crate::root_sig::{
@@ -145,7 +147,10 @@ impl D3D12RuntimeContext {
     }
 }
 
-fn create_runtime_device(ctx: &D3D12RuntimeContext) -> ComPtr<ID3D12Device> {
+fn create_runtime_device(
+    ctx: &D3D12RuntimeContext,
+    device_origin: DeviceOrigin,
+) -> ComPtr<ID3D12Device> {
     let fence_signaler: Option<FenceEventSignaler> =
         ctx.event_signaler.as_ref().map(|cb| -> FenceEventSignaler {
             let cb = Arc::clone(cb);
@@ -156,10 +161,11 @@ fn create_runtime_device(ctx: &D3D12RuntimeContext) -> ComPtr<ID3D12Device> {
             })
         });
 
-    create_device_with_callbacks(
+    create_device_with_callbacks_and_origin(
         Arc::clone(&ctx.host),
         fence_signaler,
         ctx.virtual_allocation_query.clone(),
+        device_origin,
     )
 }
 
@@ -195,7 +201,7 @@ pub unsafe extern "win64" fn win64_d3d12_create_device(
         return E_FAIL;
     };
 
-    let dev = create_runtime_device(&ctx);
+    let dev = create_runtime_device(&ctx, DeviceOrigin::Windows);
     if !riid.is_null() {
         // SAFETY: Valid `ID3D12Device` COM pointer and caller-provided `riid`.
         let hr =
@@ -259,7 +265,7 @@ unsafe fn xbox_create_device_inner(
         };
     }
 
-    let dev = create_runtime_device(&ctx);
+    let dev = create_runtime_device(&ctx, DeviceOrigin::Xbox);
     // SAFETY: Valid `ID3D12Device` COM pointer, stack `iid`, and non-null `ppv_device`.
     let hr = unsafe { ((*dev.vtbl).unknown.query_interface)(dev.as_void_ptr(), &iid, ppv_device) };
     drop(dev);

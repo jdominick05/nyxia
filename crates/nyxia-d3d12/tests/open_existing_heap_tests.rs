@@ -30,24 +30,26 @@ use gantry_host_api::swapchain::{AcquiredImage, PresentResult, SwapchainDesc, Sw
 
 use nyxia_d3d12::com::{
     E_FAIL, E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, E_OUTOFMEMORY, E_POINTER, GUID, HRESULT,
-    IID_ID3D12DEVICE11, IID_ID3D12HEAP, IID_ID3D12RESOURCE, IID_IUNKNOWN, IUnknownVtbl, S_OK,
+    IID_ID3D12COMMAND_QUEUE, IID_ID3D12DEVICE11, IID_ID3D12HEAP, IID_ID3D12RESOURCE, IID_IUNKNOWN,
+    IUnknownVtbl, S_OK,
 };
 use nyxia_d3d12::device::{ID3D12Device, create_device};
 use nyxia_d3d12::heap::ID3D12Heap;
+use nyxia_d3d12::queue::ID3D12CommandQueue;
 use nyxia_d3d12::resource::ID3D12Resource;
 use nyxia_d3d12::trace::guid_to_bytes;
 use nyxia_d3d12::types::{
-    D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
-    D3D12_CPU_PAGE_PROPERTY_WRITE_BACK, D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE,
-    D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT, D3D12_FEATURE_DATA_EXISTING_HEAPS,
-    D3D12_FEATURE_EXISTING_HEAPS, D3D12_HEAP_DESC, D3D12_HEAP_FLAG_SHARED,
-    D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_CUSTOM,
-    D3D12_MEMORY_POOL_L0, D3D12_MEMORY_POOL_L1, D3D12_MEMORY_POOL_UNKNOWN, D3D12_RESOURCE_DESC,
-    D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ,
+    D3D12_COMMAND_LIST_TYPE_COPY, D3D12_COMMAND_QUEUE_DESC, D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE,
+    D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+    D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE, D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT,
+    D3D12_FEATURE_DATA_EXISTING_HEAPS, D3D12_FEATURE_EXISTING_HEAPS, D3D12_HEAP_DESC,
+    D3D12_HEAP_FLAG_SHARED, D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER, D3D12_HEAP_PROPERTIES,
+    D3D12_HEAP_TYPE_CUSTOM, D3D12_MEMORY_POOL_L0, D3D12_MEMORY_POOL_L1, D3D12_MEMORY_POOL_UNKNOWN,
+    D3D12_RESOURCE_DESC, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ,
 };
 use nyxia_d3d12::{
     D3D12RuntimeContext, FrameSink, GuestVirtualAllocation, VirtualAllocationQueryCallback,
-    win64_d3d12_xbox_create_device,
+    win64_d3d12_create_device, win64_d3d12_xbox_create_device,
 };
 
 const TEST_ADDRESS: usize = 0x2000_0000;
@@ -116,6 +118,33 @@ fn make_ctx(
 }
 
 fn create_runtime_device_ptr(ctx: &Arc<D3D12RuntimeContext>) -> *mut c_void {
+    // Windows-origin device (`D3D12CreateDevice`): public slot 48 is
+    // `ID3D12Device3::OpenExistingHeapFromAddress`.
+    assert_eq!(
+        D3D12RuntimeContext::current()
+            .map(|current| Arc::ptr_eq(&current, ctx))
+            .unwrap_or(false),
+        true,
+        "runtime context must be entered before creating its device"
+    );
+    let mut dev_ptr: *mut c_void = std::ptr::null_mut();
+    // SAFETY: `IID_ID3D12DEVICE11` is a static GUID and `dev_ptr` is a valid writable out pointer.
+    let hr = unsafe {
+        win64_d3d12_create_device(
+            std::ptr::null_mut(),
+            0xB000,
+            &IID_ID3D12DEVICE11,
+            &mut dev_ptr,
+        )
+    };
+    assert_eq!(hr, S_OK);
+    assert!(!dev_ptr.is_null());
+    dev_ptr
+}
+
+fn create_xbox_runtime_device_ptr(ctx: &Arc<D3D12RuntimeContext>) -> *mut c_void {
+    // Xbox-origin device (`D3D12XboxCreateDevice`): slot 48 is the console queue-creation
+    // extension (`CreateCommandQueueX`).
     assert_eq!(
         D3D12RuntimeContext::current()
             .map(|current| Arc::ptr_eq(&current, ctx))
@@ -150,6 +179,12 @@ fn heap_ref_count(ptr: *mut c_void) -> u32 {
     // SAFETY: `ptr` is a live `ID3D12Heap` COM pointer.
     let heap = unsafe { &*(ptr as *const ID3D12Heap) };
     heap.ref_count()
+}
+
+fn queue_desc(queue_ptr: *mut c_void) -> D3D12_COMMAND_QUEUE_DESC {
+    // SAFETY: `queue_ptr` is a live `ID3D12CommandQueue` COM pointer.
+    let queue = unsafe { &*(queue_ptr as *const ID3D12CommandQueue) };
+    unsafe { ((*queue.vtbl).get_desc)(queue_ptr) }
 }
 
 fn check_existing_heaps(
@@ -731,7 +766,12 @@ fn open_existing_heap_supports_placed_buffers() {
         S_OK
     );
     assert_eq!(props, expected_heap_desc().properties);
-    assert_eq!(heap_flags, 0);
+    // Placed resource reports the bound diagnostic heap's 0x21 flags, not an unknown zero.
+    assert_eq!(heap_flags, 0x21);
+    assert_eq!(
+        heap_flags,
+        D3D12_HEAP_FLAG_SHARED | D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER
+    );
 
     assert_eq!(unsafe { com_release(res_ptr) }, 0);
     assert_eq!(unsafe { com_release(heap_ptr) }, 0);
@@ -781,6 +821,267 @@ fn check_feature_support_reports_existing_heap_support() {
         let (hr, data) = check_existing_heaps(dev_ptr, size);
         assert_eq!(hr, S_OK);
         assert_eq!(data.supported, 0);
+        assert_eq!(unsafe { com_release(dev_ptr) }, 0);
+    }
+
+    // Xbox-origin device never exposes the Windows slot-48 heap handler, even with a
+    // capable host and an installed allocation query -> FALSE.
+    {
+        let host = Arc::new(HeapTestHost::new(true));
+        let ctx = make_ctx(
+            host_dyn(&host),
+            Some(query_for(TEST_ADDRESS, Some(full_geometry()))),
+        );
+        let _guard = ctx.enter();
+        let dev_ptr = create_xbox_runtime_device_ptr(&ctx);
+        let (hr, data) = check_existing_heaps(dev_ptr, size);
+        assert_eq!(hr, S_OK);
+        assert_eq!(data.supported, 0);
+        assert_eq!(unsafe { com_release(dev_ptr) }, 0);
+    }
+}
+
+#[test]
+fn xbox_slot48_create_command_queue_preserves_desc_and_skips_heap_handler() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_for = Arc::clone(&calls);
+    let geom = full_geometry();
+    let query: VirtualAllocationQueryCallback = Arc::new(move |addr| {
+        calls_for.fetch_add(1, Ordering::Relaxed);
+        (addr == TEST_ADDRESS).then_some(geom)
+    });
+    // placed_resources = false: a Windows heap handler would refuse with E_NOTIMPL and
+    // consult the query callback; the Xbox slot-48 queue path must do neither.
+    let host = Arc::new(HeapTestHost::new(false));
+    let ctx = make_ctx(host_dyn(&host), Some(query));
+    let _guard = ctx.enter();
+    let dev_ptr = create_xbox_runtime_device_ptr(&ctx);
+    let slot48 = open_existing_heap_fn(dev_ptr);
+
+    let desc = D3D12_COMMAND_QUEUE_DESC {
+        ty: D3D12_COMMAND_LIST_TYPE_COPY,
+        priority: 7,
+        flags: 0x1,
+        node_mask: 0x5,
+    };
+    let mut queue_ptr = 0x1234usize as *mut c_void;
+    assert_eq!(
+        unsafe {
+            slot48(
+                dev_ptr,
+                std::ptr::from_ref(&desc).cast(),
+                &IID_ID3D12COMMAND_QUEUE,
+                &mut queue_ptr,
+            )
+        },
+        S_OK
+    );
+    assert!(!queue_ptr.is_null());
+    assert_ne!(queue_ptr, 0x1234usize as *mut c_void);
+    assert_eq!(queue_desc(queue_ptr), desc);
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+    assert!(host.created.lock().unwrap().is_empty());
+    assert!(host.destroyed.lock().unwrap().is_empty());
+
+    // QI convention supports the queue IID and normal refcount release.
+    let mut qi_ptr: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        com_qi(queue_ptr, &IID_ID3D12COMMAND_QUEUE, &mut qi_ptr),
+        S_OK
+    );
+    assert_eq!(qi_ptr, queue_ptr);
+    let queue = unsafe { &*(queue_ptr as *const ID3D12CommandQueue) };
+    assert_eq!(queue.ref_count(), 2);
+    assert_eq!(unsafe { com_release(qi_ptr) }, 1);
+    assert_eq!(unsafe { com_release(queue_ptr) }, 0);
+
+    // Zeroed descriptor is accepted and round-trips through GetDesc.
+    let zero_desc = D3D12_COMMAND_QUEUE_DESC::default();
+    let mut zero_queue: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            slot48(
+                dev_ptr,
+                std::ptr::from_ref(&zero_desc).cast(),
+                &IID_ID3D12COMMAND_QUEUE,
+                &mut zero_queue,
+            )
+        },
+        S_OK
+    );
+    assert!(!zero_queue.is_null());
+    assert_eq!(queue_desc(zero_queue), zero_desc);
+    assert_eq!(unsafe { com_release(zero_queue) }, 0);
+
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+    assert!(host.created.lock().unwrap().is_empty());
+    assert!(host.destroyed.lock().unwrap().is_empty());
+    assert_eq!(unsafe { com_release(dev_ptr) }, 0);
+}
+
+#[test]
+fn xbox_slot48_validation_and_riid_conventions() {
+    let host = Arc::new(HeapTestHost::new(true));
+    let ctx = make_ctx(
+        host_dyn(&host),
+        Some(query_for(TEST_ADDRESS, Some(full_geometry()))),
+    );
+    let _guard = ctx.enter();
+    let dev_ptr = create_xbox_runtime_device_ptr(&ctx);
+    let slot48 = open_existing_heap_fn(dev_ptr);
+    let desc = D3D12_COMMAND_QUEUE_DESC {
+        ty: 1,
+        priority: 3,
+        flags: 0x1,
+        node_mask: 0x2,
+    };
+    let desc_ptr = std::ptr::from_ref(&desc).cast::<c_void>();
+
+    // Null ppv_queue -> E_POINTER without dereferencing desc or riid.
+    assert_eq!(
+        unsafe {
+            slot48(
+                dev_ptr,
+                desc_ptr,
+                &IID_ID3D12COMMAND_QUEUE,
+                std::ptr::null_mut(),
+            )
+        },
+        E_POINTER
+    );
+
+    // Null desc pointer with valid out -> E_INVALIDARG and out zeroed.
+    let mut out = 0x2222usize as *mut c_void;
+    assert_eq!(
+        unsafe {
+            slot48(
+                dev_ptr,
+                std::ptr::null(),
+                &IID_ID3D12COMMAND_QUEUE,
+                &mut out,
+            )
+        },
+        E_INVALIDARG
+    );
+    assert!(out.is_null());
+
+    // Null and non-device sentinel `this` fail at the registry gate before desc/riid reads.
+    let sentinel_desc = 0x1000usize as *const c_void;
+    out = 0x3333usize as *mut c_void;
+    assert_eq!(
+        unsafe {
+            slot48(
+                std::ptr::null_mut(),
+                sentinel_desc,
+                std::ptr::null(),
+                &mut out,
+            )
+        },
+        E_INVALIDARG
+    );
+    assert!(out.is_null());
+    out = 0x4444usize as *mut c_void;
+    assert_eq!(
+        unsafe {
+            slot48(
+                0x1000usize as *mut c_void,
+                sentinel_desc,
+                std::ptr::null(),
+                &mut out,
+            )
+        },
+        E_INVALIDARG
+    );
+    assert!(out.is_null());
+
+    // Null riid -> raw queue pointer S_OK (return_com_interface convention).
+    let mut raw_queue = 0x5555usize as *mut c_void;
+    assert_eq!(
+        unsafe { slot48(dev_ptr, desc_ptr, std::ptr::null(), &mut raw_queue) },
+        S_OK
+    );
+    assert!(!raw_queue.is_null());
+    assert_eq!(queue_desc(raw_queue), desc);
+    assert_eq!(unsafe { com_release(raw_queue) }, 0);
+
+    // Unsupported and non-queue riids -> E_NOINTERFACE, out zeroed, no queue leaked.
+    for iid in [bogus_guid(), IID_ID3D12HEAP] {
+        let mut queue_ptr = 0x6666usize as *mut c_void;
+        assert_eq!(
+            unsafe { slot48(dev_ptr, desc_ptr, &iid, &mut queue_ptr) },
+            E_NOINTERFACE
+        );
+        assert!(queue_ptr.is_null());
+    }
+    assert!(host.created.lock().unwrap().is_empty());
+    assert!(host.destroyed.lock().unwrap().is_empty());
+    assert_eq!(unsafe { com_release(dev_ptr) }, 0);
+}
+
+#[test]
+fn slot48_dispatch_is_selected_by_device_origin() {
+    let host = Arc::new(HeapTestHost::new(true));
+    let desc = D3D12_COMMAND_QUEUE_DESC {
+        ty: 1,
+        priority: 4,
+        flags: 0x1,
+        node_mask: 0x1,
+    };
+
+    // Windows-origin device: slot 48 is OpenExistingHeapFromAddress. A stack descriptor
+    // pointer is not a tracked guest allocation, so it is rejected and never creates a queue.
+    {
+        let ctx = make_ctx(
+            host_dyn(&host),
+            Some(query_for(TEST_ADDRESS, Some(full_geometry()))),
+        );
+        let _guard = ctx.enter();
+        let dev_ptr = create_runtime_device_ptr(&ctx);
+        let slot48 = open_existing_heap_fn(dev_ptr);
+        let mut out = 0x7777usize as *mut c_void;
+        assert_eq!(
+            unsafe {
+                slot48(
+                    dev_ptr,
+                    std::ptr::from_ref(&desc).cast(),
+                    &IID_ID3D12COMMAND_QUEUE,
+                    &mut out,
+                )
+            },
+            E_INVALIDARG
+        );
+        assert!(out.is_null());
+        assert!(host.created.lock().unwrap().is_empty());
+        assert!(host.destroyed.lock().unwrap().is_empty());
+        assert_eq!(unsafe { com_release(dev_ptr) }, 0);
+    }
+
+    // Xbox-origin device: the same descriptor pointer creates a queue.
+    {
+        let ctx = make_ctx(
+            host_dyn(&host),
+            Some(query_for(TEST_ADDRESS, Some(full_geometry()))),
+        );
+        let _guard = ctx.enter();
+        let dev_ptr = create_xbox_runtime_device_ptr(&ctx);
+        let slot48 = open_existing_heap_fn(dev_ptr);
+        let mut queue_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                slot48(
+                    dev_ptr,
+                    std::ptr::from_ref(&desc).cast(),
+                    &IID_ID3D12COMMAND_QUEUE,
+                    &mut queue_ptr,
+                )
+            },
+            S_OK
+        );
+        assert!(!queue_ptr.is_null());
+        assert_eq!(queue_desc(queue_ptr), desc);
+        assert_eq!(unsafe { com_release(queue_ptr) }, 0);
+        assert!(host.created.lock().unwrap().is_empty());
+        assert!(host.destroyed.lock().unwrap().is_empty());
         assert_eq!(unsafe { com_release(dev_ptr) }, 0);
     }
 }
