@@ -471,13 +471,16 @@ impl Drop for AlignedTlsBlock {
 /// RAII guard installing per-thread guest static TLS blocks into `gs:[0x58]`
 /// (`ThreadLocalStoragePointer`) while preserving all host TLS slots.
 ///
-/// Restores the previous `gs:[0x58]` pointer on [`Drop`]. Calling `mem::forget`
-/// on an active guard will leave `gs:[0x58]` pointing to the guest table for the
-/// remainder of that thread's lifetime. On non-Windows-x86_64 targets or when no
-/// guest modules have static TLS templates, this is an inert no-op guard.
+/// Restores the previous `gs:[0x58]` pointer on [`Drop`], safely unlinking even if
+/// nested guards are dropped out of LIFO order. Calling `mem::forget` on an active
+/// guard will leave `gs:[0x58]` pointing to the guest table for the remainder of that
+/// thread's lifetime. On non-Windows-x86_64 targets or when no guest modules have static
+/// TLS templates, this is an inert no-op guard.
 pub struct GuestStaticTlsGuard {
     #[cfg(all(windows, target_arch = "x86_64"))]
-    inner: Option<Box<win_tls::ActiveTlsTable>>,
+    id: u64,
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    _not_send: std::marker::PhantomData<std::rc::Rc<()>>,
 }
 
 impl std::fmt::Debug for GuestStaticTlsGuard {
@@ -485,11 +488,8 @@ impl std::fmt::Debug for GuestStaticTlsGuard {
         #[cfg(all(windows, target_arch = "x86_64"))]
         {
             f.debug_struct("GuestStaticTlsGuard")
-                .field("active", &self.inner.is_some())
-                .field(
-                    "block_count",
-                    &self.inner.as_ref().map_or(0, |t| t.blocks.len()),
-                )
+                .field("active", &(self.id != 0))
+                .field("id", &self.id)
                 .finish()
         }
         #[cfg(not(all(windows, target_arch = "x86_64")))]
@@ -507,7 +507,9 @@ impl GuestStaticTlsGuard {
     pub fn inert() -> Self {
         Self {
             #[cfg(all(windows, target_arch = "x86_64"))]
-            inner: None,
+            id: 0,
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            _not_send: std::marker::PhantomData,
         }
     }
 
@@ -545,12 +547,8 @@ impl GuestStaticTlsGuard {
 #[cfg(all(windows, target_arch = "x86_64"))]
 impl Drop for GuestStaticTlsGuard {
     fn drop(&mut self) {
-        if let Some(active) = self.inner.take() {
-            // SAFETY: Restores the exact `gs:[0x58]` pointer and outer guard pointer saved on
-            // `enter` before `active.table` and `active.blocks` are dropped.
-            unsafe { win_tls::write_gs_tls_pointer(active.old_ptr) };
-            win_tls::set_active_guest_tls_len(active.prev_len);
-            win_tls::set_active_guard_ptr(active.prev_guard);
+        if self.id != 0 {
+            win_tls::drop_guard_by_id(self.id);
         }
     }
 }
@@ -574,7 +572,8 @@ pub fn host_tls_slot_count() -> usize {
 mod win_tls {
     use core::ffi::c_void;
     use std::alloc::{Layout, alloc_zeroed};
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     use super::{
         AlignedTlsBlock, GUEST_STATIC_TLS_BASE_INDEX, GuestStaticTlsGuard,
@@ -582,21 +581,45 @@ mod win_tls {
     };
     use crate::error::{HleError, HleResult};
 
+    static NEXT_GUARD_ID: AtomicU64 = AtomicU64::new(1);
+
     thread_local! {
         static ACTIVE_GUEST_TLS_LEN: Cell<usize> = const { Cell::new(0) };
-        static ACTIVE_GUARD_PTR: Cell<*mut ActiveTlsTable> = const { Cell::new(std::ptr::null_mut()) };
+        static GUARD_STACK: RefCell<Vec<ActiveTlsTable>> = const { RefCell::new(Vec::new()) };
     }
 
     pub struct ActiveTlsTable {
+        pub id: u64,
         pub old_ptr: *mut *mut u8,
         pub prev_len: usize,
-        pub prev_guard: *mut ActiveTlsTable,
         pub table: Box<[*mut u8]>,
         pub blocks: Vec<AlignedTlsBlock>,
     }
 
-    pub fn set_active_guard_ptr(ptr: *mut ActiveTlsTable) {
-        ACTIVE_GUARD_PTR.with(|c| c.set(ptr));
+    pub fn drop_guard_by_id(id: u64) {
+        let removed = GUARD_STACK.with(|stack| {
+            let mut stack = stack.borrow_mut();
+            let Some(pos) = stack.iter().position(|entry| entry.id == id) else {
+                return None;
+            };
+            if pos + 1 == stack.len() {
+                let entry = stack.pop().unwrap();
+                // SAFETY: `entry` was the innermost guard; restoring `old_ptr` before
+                // `entry.table` and `entry.blocks` drop.
+                unsafe { write_gs_tls_pointer(entry.old_ptr) };
+                set_active_guest_tls_len(entry.prev_len);
+                Some(entry)
+            } else {
+                // Out-of-order drop: splice `old_ptr` / `prev_len` into the next inner guard
+                // so the innermost guard remains active on `gs:[0x58]` and restores the
+                // original pointer when it drops.
+                let entry = stack.remove(pos);
+                stack[pos].old_ptr = entry.old_ptr;
+                stack[pos].prev_len = entry.prev_len;
+                Some(entry)
+            }
+        });
+        drop(removed);
     }
 
     #[repr(C)]
@@ -737,82 +760,83 @@ mod win_tls {
         let mut blocks = Vec::with_capacity(templates.len());
         populate_missing_blocks(templates, &mut new_table, &mut blocks)?;
 
+        let id = NEXT_GUARD_ID.fetch_add(1, Ordering::Relaxed);
         let new_ptr = new_table.as_mut_ptr();
-        let prev_guard = ACTIVE_GUARD_PTR.with(Cell::get);
-        let mut active = Box::new(ActiveTlsTable {
-            old_ptr,
-            prev_len,
-            prev_guard,
-            table: new_table,
-            blocks,
+        GUARD_STACK.with(|stack| {
+            stack.borrow_mut().push(ActiveTlsTable {
+                id,
+                old_ptr,
+                prev_len,
+                table: new_table,
+                blocks,
+            });
         });
-        let active_ptr: *mut ActiveTlsTable = &mut *active;
-        // SAFETY: `new_ptr` points to `active.table` which remains pinned on heap until `Drop`.
+        // SAFETY: `new_ptr` points to the pushed `ActiveTlsTable.table` pinned in `GUARD_STACK`
+        // until `drop_guard_by_id(id)` restores `old_ptr`.
         unsafe { write_gs_tls_pointer(new_ptr) };
         set_active_guest_tls_len(table_len);
-        set_active_guard_ptr(active_ptr);
 
         Ok(GuestStaticTlsGuard {
-            inner: Some(active),
+            id,
+            _not_send: std::marker::PhantomData,
         })
     }
 
     pub fn refresh_active_guest_static_tls(
         templates: &[(u32, StaticTlsTemplate)],
     ) -> HleResult<bool> {
-        let active_ptr = ACTIVE_GUARD_PTR.with(Cell::get);
-        if active_ptr.is_null() {
-            return Ok(false);
-        }
-        if templates.is_empty() {
-            return Ok(true);
-        }
-        let Some(max_guest_index) = templates.iter().map(|(idx, _)| *idx as usize).max() else {
-            return Ok(true);
-        };
-        if let Some((bad_idx, _)) = templates
-            .iter()
-            .find(|(idx, _)| *idx < GUEST_STATIC_TLS_BASE_INDEX)
-        {
-            return Err(HleError::BoundsViolation(format!(
-                "guest static TLS index ({bad_idx}) is below GUEST_STATIC_TLS_BASE_INDEX ({GUEST_STATIC_TLS_BASE_INDEX})"
-            )));
-        }
+        GUARD_STACK.with(|stack| {
+            let mut stack = stack.borrow_mut();
+            let Some(active) = stack.last_mut() else {
+                return Ok(false);
+            };
+            if templates.is_empty() {
+                return Ok(true);
+            }
+            let Some(max_guest_index) = templates.iter().map(|(idx, _)| *idx as usize).max() else {
+                return Ok(true);
+            };
+            if let Some((bad_idx, _)) = templates
+                .iter()
+                .find(|(idx, _)| *idx < GUEST_STATIC_TLS_BASE_INDEX)
+            {
+                return Err(HleError::BoundsViolation(format!(
+                    "guest static TLS index ({bad_idx}) is below GUEST_STATIC_TLS_BASE_INDEX ({GUEST_STATIC_TLS_BASE_INDEX})"
+                )));
+            }
 
-        // SAFETY: `active_ptr` is non-null while the owning `GuestStaticTlsGuard` is alive on
-        // this thread and is cleared on `Drop`.
-        let active = unsafe { &mut *active_ptr };
-        let needs_new_slot = templates.iter().any(|(idx, _)| {
-            let slot = *idx as usize;
-            slot >= active.table.len() || active.table[slot].is_null()
-        });
-        if !needs_new_slot {
-            return Ok(true);
-        }
+            let needs_new_slot = templates.iter().any(|(idx, _)| {
+                let slot = *idx as usize;
+                slot >= active.table.len() || active.table[slot].is_null()
+            });
+            if !needs_new_slot {
+                return Ok(true);
+            }
 
-        let new_len = max_guest_index
-            .checked_add(1)
-            .ok_or_else(|| {
-                HleError::BoundsViolation("guest static TLS table length overflow".into())
-            })?
-            .max(active.table.len());
-        if new_len > MAX_STATIC_TLS_SLOTS {
-            return Err(HleError::BoundsViolation(format!(
-                "guest static TLS table length ({new_len}) exceeds maximum ({MAX_STATIC_TLS_SLOTS})"
-            )));
-        }
+            let new_len = max_guest_index
+                .checked_add(1)
+                .ok_or_else(|| {
+                    HleError::BoundsViolation("guest static TLS table length overflow".into())
+                })?
+                .max(active.table.len());
+            if new_len > MAX_STATIC_TLS_SLOTS {
+                return Err(HleError::BoundsViolation(format!(
+                    "guest static TLS table length ({new_len}) exceeds maximum ({MAX_STATIC_TLS_SLOTS})"
+                )));
+            }
 
-        let mut new_table = vec![std::ptr::null_mut::<u8>(); new_len].into_boxed_slice();
-        new_table[..active.table.len()].copy_from_slice(&active.table);
-        populate_missing_blocks(templates, &mut new_table, &mut active.blocks)?;
+            let mut new_table = vec![std::ptr::null_mut::<u8>(); new_len].into_boxed_slice();
+            new_table[..active.table.len()].copy_from_slice(&active.table);
+            populate_missing_blocks(templates, &mut new_table, &mut active.blocks)?;
 
-        let new_ptr = new_table.as_mut_ptr();
-        // SAFETY: `new_ptr` points to `new_table` which replaces `active.table` before old
-        // `active.table` is dropped.
-        unsafe { write_gs_tls_pointer(new_ptr) };
-        set_active_guest_tls_len(new_len);
-        active.table = new_table;
-        Ok(true)
+            let new_ptr = new_table.as_mut_ptr();
+            // SAFETY: `new_ptr` points to `new_table` which replaces `active.table` before old
+            // `active.table` is dropped.
+            unsafe { write_gs_tls_pointer(new_ptr) };
+            set_active_guest_tls_len(new_len);
+            active.table = new_table;
+            Ok(true)
+        })
     }
 
     fn populate_missing_blocks(

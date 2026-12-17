@@ -2,6 +2,7 @@
 //! export forwarder resolver, and `DllMain` / static TLS lifecycle manager.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use nyxia_os::HostMemory;
@@ -82,8 +83,12 @@ struct ModuleManagerState {
 /// Manages recursive guest DLL dependency loading out of [`TitleVfs`],
 /// export/forwarder resolution, `DllMain` and static TLS callback dispatch,
 /// and dynamic `LoadLibrary` / `GetModuleHandle` / `GetProcAddress` / `FreeLibrary`.
+static NEXT_MODULE_MANAGER_ID: AtomicU64 = AtomicU64::new(1);
+
 #[derive(Debug)]
 pub struct ModuleManager {
+    id: u64,
+    static_tls_epoch: AtomicU64,
     load_lock: Mutex<()>,
     state: Mutex<ModuleManagerState>,
 }
@@ -97,6 +102,8 @@ impl ModuleManager {
             .unwrap_or(u32::MAX)
             .max(GUEST_STATIC_TLS_BASE_INDEX);
         Self {
+            id: NEXT_MODULE_MANAGER_ID.fetch_add(1, Ordering::Relaxed),
+            static_tls_epoch: AtomicU64::new(0),
             load_lock: Mutex::new(()),
             state: Mutex::new(ModuleManagerState {
                 combined_exports: base_exports.clone(),
@@ -253,6 +260,22 @@ impl ModuleManager {
     pub fn enter_guest_static_tls(&self) -> HleResult<GuestStaticTlsGuard> {
         let templates = self.collect_static_tls_templates();
         GuestStaticTlsGuard::enter(&templates)
+    }
+
+    /// Synchronize the calling thread's active [`GuestStaticTlsGuard`] (if any) with
+    /// any static-TLS modules loaded on other threads since the guard was entered.
+    pub fn sync_active_guest_static_tls(&self) {
+        thread_local! {
+            static THREAD_SYNCED: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+        }
+        let current = self.static_tls_epoch.load(Ordering::Acquire);
+        if current == 0 || THREAD_SYNCED.with(std::cell::Cell::get) == (self.id, current) {
+            return;
+        }
+        let templates = self.collect_static_tls_templates();
+        if GuestStaticTlsGuard::refresh_active(&templates).unwrap_or(false) {
+            THREAD_SYNCED.with(|c| c.set((self.id, current)));
+        }
     }
 
     fn collect_static_tls_templates(&self) -> Vec<(u32, StaticTlsTemplate)> {
@@ -929,6 +952,9 @@ impl ModuleManager {
             );
             guard.load_order.push(canonical.clone());
             rebuild_combined_exports(&mut guard)?;
+        }
+        if static_tls_index.is_some() {
+            self.static_tls_epoch.fetch_add(1, Ordering::Release);
         }
 
         newly_loaded.push((canonical, Arc::clone(&image), is_dll));

@@ -1340,6 +1340,7 @@ impl KernelContext {
                     if let Some(gate) = &start_gate {
                         let _ = gate.wait();
                     }
+                    ctx_child.modules.sync_active_guest_static_tls();
                     // SAFETY: caller guarantees mapped TLS callbacks are valid Win64 code.
                     unsafe { ctx_child.modules.notify_thread_tls(true) };
                     // SAFETY: caller guarantees `start_address` is valid `extern "win64" fn(usize) -> u32`.
@@ -2423,7 +2424,9 @@ pub mod abi {
 
     fn active_ctx() -> Option<Arc<KernelContext>> {
         let ctx = KernelContext::current();
-        if ctx.is_none() {
+        if let Some(ref c) = ctx {
+            c.modules.sync_active_guest_static_tls();
+        } else {
             set_last_error(ERROR_INVALID_HANDLE);
         }
         ctx

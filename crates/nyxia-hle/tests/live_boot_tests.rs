@@ -1320,3 +1320,127 @@ fn windows_x64_runtime_load_library_refreshes_active_static_tls_table() {
     let val = unsafe { entry_img.call_entry_u64(0).unwrap() };
     assert_eq!(val, 0xCAFE_BABE);
 }
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[test]
+fn windows_x64_out_of_order_guard_drop_and_cross_thread_load_library_refresh() {
+    use nyxia_hle::kernel::abi;
+    use nyxia_hle::{GuestStaticTlsGuard, KernelContext, StaticTlsTemplate};
+
+    // 1. Out-of-order drop of nested guards must remain safe for subsequent refresh_active.
+    let tpl_a = StaticTlsTemplate {
+        raw_data: vec![0x11, 0x22, 0x33, 0x44],
+        size_of_zero_fill: 16,
+        alignment: 16,
+        address_of_index_rva: 0,
+    };
+    let tpl_b = StaticTlsTemplate {
+        raw_data: vec![0x55, 0x66, 0x77, 0x88],
+        size_of_zero_fill: 16,
+        alignment: 16,
+        address_of_index_rva: 0,
+    };
+    let g_outer = GuestStaticTlsGuard::enter(&[(40, tpl_a.clone())]).unwrap();
+    let g_inner = GuestStaticTlsGuard::enter(&[(40, tpl_a), (41, tpl_b.clone())]).unwrap();
+    drop(g_outer); // Out-of-order drop!
+    assert!(GuestStaticTlsGuard::refresh_active(&[(42, tpl_b)]).unwrap());
+    drop(g_inner);
+
+    // 2. Cross-thread runtime LoadLibraryA refreshes a pre-existing suspended worker thread.
+    let mut dll = PeBuilder::new(0x1_8000_0000, true);
+    let mut dll_tls_raw = [0u8; 4];
+    dll_tls_raw.copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+    let (dll_tls_idx_rva, _) = dll.add_static_tls(&dll_tls_raw, 16, 0x0050_0000);
+    let dll_fn_rva = 0x1000u32;
+    let mut dll_code = Vec::new();
+    let idx_disp_ip = dll_fn_rva + 6;
+    let idx_disp = (dll_tls_idx_rva as i32) - (idx_disp_ip as i32);
+    dll_code.extend_from_slice(&[0x8B, 0x05]);
+    dll_code.extend_from_slice(&idx_disp.to_le_bytes());
+    dll_code.extend_from_slice(&[0x65, 0x48, 0x8B, 0x0C, 0x25, 0x58, 0x00, 0x00, 0x00]); // mov rcx, gs:[0x58]
+    dll_code.extend_from_slice(&[0x48, 0x8B, 0x14, 0xC1]); // mov rdx, [rcx + rax*8]
+    dll_code.extend_from_slice(&[0x8B, 0x02]); // mov eax, [rdx]
+    dll_code.push(0xC3); // ret
+    dll.write_text_at(0, &dll_code);
+    dll.add_exports("late_dep.dll", &[("read_late_tls", dll_fn_rva)]);
+    let dll_bytes = dll.finish();
+
+    let mut exe = PeBuilder::new(0x1_4000_0000, false);
+    exe.add_static_tls(&0x1111_2222u32.to_le_bytes(), 16, 0x0050_0000);
+    let iat = exe.add_imports(&[("kernel32.dll", &["GetModuleHandleA", "GetProcAddress"])]);
+    let get_mod_iat_rva = iat[0][0];
+    let get_proc_iat_rva = iat[0][1];
+    let dll_name_rva = exe.write_cstr_rdata("late_dep.dll");
+    let proc_name_rva = exe.write_cstr_rdata("read_late_tls");
+
+    // Worker entry(param) -> u32:
+    //   sub rsp, 0x28
+    //   lea rcx, [rip + dll_name_rva]
+    //   call [rip + get_mod_iat_rva]
+    //   mov rcx, rax
+    //   lea rdx, [rip + proc_name_rva]
+    //   call [rip + get_proc_iat_rva]
+    //   call rax
+    //   add rsp, 0x28
+    //   ret
+    let entry_rva = 0x1000u32;
+    let mut code = Vec::new();
+    code.extend_from_slice(&[0x48, 0x83, 0xEC, 0x28]); // sub rsp, 0x28
+    let lea1_ip = entry_rva + code.len() as u32 + 7;
+    code.extend_from_slice(&[0x48, 0x8D, 0x0D]);
+    code.extend_from_slice(&((dll_name_rva as i32) - (lea1_ip as i32)).to_le_bytes());
+    let call1_ip = entry_rva + code.len() as u32 + 6;
+    code.extend_from_slice(&[0xFF, 0x15]);
+    code.extend_from_slice(&((get_mod_iat_rva as i32) - (call1_ip as i32)).to_le_bytes());
+    code.extend_from_slice(&[0x48, 0x89, 0xC1]); // mov rcx, rax
+    let lea2_ip = entry_rva + code.len() as u32 + 7;
+    code.extend_from_slice(&[0x48, 0x8D, 0x15]);
+    code.extend_from_slice(&((proc_name_rva as i32) - (lea2_ip as i32)).to_le_bytes());
+    let call2_ip = entry_rva + code.len() as u32 + 6;
+    code.extend_from_slice(&[0xFF, 0x15]);
+    code.extend_from_slice(&((get_proc_iat_rva as i32) - (call2_ip as i32)).to_le_bytes());
+    code.extend_from_slice(&[0xFF, 0xD0]); // call rax
+    code.extend_from_slice(&[0x48, 0x83, 0xC4, 0x28]); // add rsp, 0x28
+    code.push(0xC3); // ret
+    exe.write_text_at(0, &code);
+    exe.set_entry_point(entry_rva);
+    let exe_bytes = exe.finish();
+
+    let dir = TempDir::new("cross_thread_tls");
+    let src = dir.path().join("src");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(src.join("app.exe"), &exe_bytes).unwrap();
+    fs::write(src.join("late_dep.dll"), &dll_bytes).unwrap();
+    let vfs: Arc<dyn nyxia_vfs::TitleVfs> = Arc::new(LooseDirVfs::open(&src).unwrap());
+    let mem: Arc<dyn HostMemory> = Arc::from(default_memory());
+    let clock: Arc<dyn nyxia_os::HostClock> = Arc::from(nyxia_os::default_clock());
+    let ctx = KernelContext::new(vfs, mem, clock);
+    ctx.modules().register_export(
+        "kernel32",
+        "GetModuleHandleA",
+        abi::win64_get_module_handle_a as *const () as usize,
+    );
+    ctx.modules().register_export(
+        "kernel32",
+        "GetProcAddress",
+        abi::win64_get_proc_address as *const () as usize,
+    );
+
+    let _kernel_guard = KernelContext::enter(&ctx);
+    let entry_img = unsafe { ctx.load_module("app.exe", None).unwrap() };
+
+    // Spawn worker thread BEFORE `late_dep.dll` is loaded (CREATE_SUSPENDED = 4).
+    let (h_thread, _) = unsafe {
+        ctx.create_thread(0, entry_img.entry_point_ptr(), 0, 4)
+            .unwrap()
+    };
+
+    // Load `late_dep.dll` on the main thread AFTER the worker thread was spawned.
+    let _dll_img = unsafe { ctx.load_module("late_dep.dll", None).unwrap() };
+
+    // Resume worker thread; it must see `late_dep.dll`'s static TLS block!
+    assert_eq!(ctx.resume_thread(h_thread), 1);
+    assert_eq!(ctx.wait_for_single_object(h_thread, 5_000), 0);
+    assert_eq!(ctx.get_exit_code_thread(h_thread).unwrap(), 0xDEAD_BEEF);
+    ctx.close_handle(h_thread).unwrap();
+}
