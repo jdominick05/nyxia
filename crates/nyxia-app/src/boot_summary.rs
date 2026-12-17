@@ -1,0 +1,854 @@
+//! Boot-probe verbosity rendering, structured summary JSON writer, and D3D12 trace env setup.
+
+use std::ffi::{OsStr, OsString};
+use std::fs::{self, OpenOptions};
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+
+use crate::boot_cli::BootStage;
+
+/// Environment variable that enables bounded `nyxia-d3d12` stderr trace lines (presence-only).
+pub(crate) const D3D12_TRACE_ENV: &str = "NYXIA_TRACE_D3D12";
+/// Schema version emitted in `--probe-summary-json` files.
+pub(crate) const BOOT_SUMMARY_SCHEMA_VERSION: u32 = 1;
+/// Stable stdout tag for quiet and verbose boot-probe summary lines.
+const BOOT_SUMMARY_TAG: &str = "[nyxia-boot]";
+
+/// Presentation mode for `--boot-probe` stdout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BootVerbosity {
+    /// Existing full report, byte-for-byte unchanged.
+    Normal,
+    /// Single machine-parseable `[nyxia-boot]` status line.
+    Quiet,
+    /// Full report plus one appended `[nyxia-boot] diagnostic ...` footer line.
+    Verbose,
+}
+
+/// Stable terminal status identifier for boot-probe summaries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub(crate) enum BootProbeStatus {
+    /// `--stage map` completed after mapping modules and clean shutdown.
+    MapOk,
+    /// `--stage init` completed and cleanly detached modules.
+    InitOk,
+    /// `--stage entry` completed with a guest exit code.
+    Exited,
+    /// `--stage entry` timed out before the guest worker returned an exit code.
+    Timeout,
+    /// The probe returned an error before reaching a completed terminal state.
+    Error,
+}
+
+impl BootProbeStatus {
+    /// Return the exact status token used in JSON and `[nyxia-boot]` stdout lines.
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            BootProbeStatus::MapOk => "MAP_OK",
+            BootProbeStatus::InitOk => "INIT_OK",
+            BootProbeStatus::Exited => "EXITED",
+            BootProbeStatus::Timeout => "TIMEOUT",
+            BootProbeStatus::Error => "ERROR",
+        }
+    }
+}
+
+/// Privacy-safe classification of the GPU runtime outcome for a boot probe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum GpuRuntimeKind {
+    /// Vulkan 1.3 runtime was initialized successfully.
+    #[serde(rename = "vulkan_1_3")]
+    Vulkan13,
+    /// Vulkan was unavailable and the probe fell back to CPU-only HLE mode.
+    #[serde(rename = "cpu_only_hle")]
+    CpuOnlyHle,
+    /// `--stage map` skips GPU runtime initialization entirely.
+    #[serde(rename = "skipped_map_stage")]
+    SkippedMapStage,
+    /// GPU runtime outcome is unknown (for example, an error occurred before it was determined).
+    #[serde(rename = "unknown")]
+    Unknown,
+}
+
+impl GpuRuntimeKind {
+    /// Return the exact `snake_case` token used in JSON and `[nyxia-boot]` stdout lines.
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            GpuRuntimeKind::Vulkan13 => "vulkan_1_3",
+            GpuRuntimeKind::CpuOnlyHle => "cpu_only_hle",
+            GpuRuntimeKind::SkippedMapStage => "skipped_map_stage",
+            GpuRuntimeKind::Unknown => "unknown",
+        }
+    }
+}
+
+/// Fault counters captured from the diagnostic VEH for a boot probe.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct BootFaultSummary {
+    /// Host/external fatal guest-context faults claimed/logged by VEH (capped at 4).
+    pub(crate) host_fault_logs: u32,
+    /// Recognized VEH faults at guest module addresses.
+    pub(crate) guest_faults: u32,
+    /// Subset of `guest_faults` whose exception code is `EXCEPTION_BREAKPOINT`.
+    pub(crate) guest_breakpoints: u32,
+}
+
+/// HLE trace summary fields.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct BootHleSummary {
+    /// Whether `--trace-hle` was requested for the probe.
+    pub(crate) trace_requested: bool,
+    /// Number of entries retained in the bounded process-global HLE ring at probe completion.
+    pub(crate) recent_calls_retained: usize,
+}
+
+/// D3D12 trace summary fields.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct BootD3d12Summary {
+    /// Effective `NYXIA_TRACE_D3D12` presence after CLI env setup.
+    pub(crate) trace_enabled: bool,
+}
+
+/// Deterministic, privacy-safe summary written by `--probe-summary-json <PATH>` (schema v1).
+///
+/// Field declaration order is the JSON serialization order. The summary intentionally contains
+/// only fixed enum tokens, requested numeric inputs, the VFS-internal entry path, counters, and
+/// elapsed time; no host paths, error strings, adapter names, addresses, handles, or raw logs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct BootProbeSummary {
+    /// Summary schema version (`BOOT_SUMMARY_SCHEMA_VERSION`).
+    pub(crate) schema_version: u32,
+    /// Requested boot-probe stage (`map`, `init`, or `entry`).
+    pub(crate) stage: BootStage,
+    /// Completed terminal status or `ERROR` on the CLI error path.
+    pub(crate) status: BootProbeStatus,
+    /// Guest exit code, present only for completed `EXITED` entry runs.
+    pub(crate) exit_code: Option<i32>,
+    /// Requested timeout value passed to the probe.
+    pub(crate) timeout_ms: u64,
+    /// Elapsed probe execution milliseconds (saturating conversion, the only varying field).
+    pub(crate) elapsed_ms: u64,
+    /// Resolved normalized VFS-internal entry executable path (`null` on `ERROR`).
+    pub(crate) entry: Option<String>,
+    /// Privacy-safe GPU runtime classification.
+    pub(crate) gpu_runtime: GpuRuntimeKind,
+    /// VEH fault counters (zeros for map/ERROR/non-Windows/non-x86_64).
+    pub(crate) faults: BootFaultSummary,
+    /// HLE trace summary.
+    pub(crate) hle: BootHleSummary,
+    /// D3D12 trace summary.
+    pub(crate) d3d12: BootD3d12Summary,
+}
+
+impl BootProbeSummary {
+    /// Construct the `ERROR`-status summary used when the probe returns an error to the CLI.
+    pub(crate) fn error(
+        stage: BootStage,
+        timeout_ms: u64,
+        elapsed_ms: u64,
+        trace_hle_requested: bool,
+        d3d12_trace_enabled: bool,
+    ) -> Self {
+        Self {
+            schema_version: BOOT_SUMMARY_SCHEMA_VERSION,
+            stage,
+            status: BootProbeStatus::Error,
+            exit_code: None,
+            timeout_ms,
+            elapsed_ms,
+            entry: None,
+            gpu_runtime: GpuRuntimeKind::Unknown,
+            faults: BootFaultSummary::default(),
+            hle: BootHleSummary {
+                trace_requested: trace_hle_requested,
+                recent_calls_retained: 0,
+            },
+            d3d12: BootD3d12Summary {
+                trace_enabled: d3d12_trace_enabled,
+            },
+        }
+    }
+}
+
+/// Compute the environment assignment needed for `--trace-d3d12` without touching the process env.
+pub(crate) fn d3d12_trace_env_assignment(
+    trace_d3d12: bool,
+) -> Option<(&'static str, &'static str)> {
+    trace_d3d12.then_some((D3D12_TRACE_ENV, "1"))
+}
+
+/// Apply `--trace-d3d12` to the process environment and return effective trace presence.
+///
+/// Must be called once from `main` after CLI validation and before any runtime initialization or
+/// worker thread spawn. When `trace_d3d12` is true and `NYXIA_TRACE_D3D12` is absent, sets the
+/// variable to `"1"`. Returns whether `NYXIA_TRACE_D3D12` is present afterward (presence-only,
+/// matching `nyxia-d3d12` semantics).
+pub(crate) fn apply_d3d12_trace_env(trace_d3d12: bool) -> bool {
+    if let Some((key, value)) = d3d12_trace_env_assignment(trace_d3d12)
+        && std::env::var_os(key).is_none()
+    {
+        // SAFETY: This function is called exactly once from `main` immediately after CLI
+        // validation and before any runtime initialization or worker thread spawn, so the
+        // process is single-threaded here and no concurrent env access exists.
+        unsafe { std::env::set_var(key, value) };
+    }
+    std::env::var_os(D3D12_TRACE_ENV).is_some()
+}
+
+fn exit_code_suffix(summary: &BootProbeSummary) -> String {
+    match summary.exit_code {
+        Some(code) => format!(" exit_code={code}"),
+        None => String::new(),
+    }
+}
+
+/// Render the one-line quiet stdout summary.
+pub(crate) fn quiet_summary_line(summary: &BootProbeSummary) -> String {
+    format!(
+        "{BOOT_SUMMARY_TAG} stage={} status={}{} timeout_ms={} elapsed_ms={}\n",
+        summary.stage.as_str(),
+        summary.status.as_str(),
+        exit_code_suffix(summary),
+        summary.timeout_ms,
+        summary.elapsed_ms
+    )
+}
+
+/// Render the verbose diagnostic footer line.
+pub(crate) fn verbose_diagnostic_line(summary: &BootProbeSummary) -> String {
+    format!(
+        "{BOOT_SUMMARY_TAG} diagnostic stage={} status={}{} timeout_ms={} elapsed_ms={} gpu_runtime={} host_fault_logs={} guest_faults={} guest_breakpoints={} d3d12_trace_enabled={} hle_trace_requested={} hle_recent_calls_retained={}\n",
+        summary.stage.as_str(),
+        summary.status.as_str(),
+        exit_code_suffix(summary),
+        summary.timeout_ms,
+        summary.elapsed_ms,
+        summary.gpu_runtime.as_str(),
+        summary.faults.host_fault_logs,
+        summary.faults.guest_faults,
+        summary.faults.guest_breakpoints,
+        summary.d3d12.trace_enabled,
+        summary.hle.trace_requested,
+        summary.hle.recent_calls_retained
+    )
+}
+
+/// Render `--boot-probe` stdout according to the selected verbosity.
+pub(crate) fn render_boot_probe_stdout(
+    report: &str,
+    summary: &BootProbeSummary,
+    verbosity: BootVerbosity,
+) -> String {
+    match verbosity {
+        BootVerbosity::Normal => report.to_string(),
+        BootVerbosity::Quiet => quiet_summary_line(summary),
+        BootVerbosity::Verbose => {
+            let mut out = String::with_capacity(report.len() + 256);
+            out.push_str(report);
+            if !report.is_empty() && !report.ends_with('\n') {
+                out.push('\n');
+            }
+            out.push_str(&verbose_diagnostic_line(summary));
+            out
+        }
+    }
+}
+
+fn render_boot_summary_json(summary: &BootProbeSummary) -> Result<String> {
+    let mut json = serde_json::to_string_pretty(summary)?;
+    json.push('\n');
+    Ok(json)
+}
+
+/// Maximum number of same-directory temp sibling names tried before giving up on collisions.
+const MAX_SUMMARY_TEMP_ATTEMPTS: u32 = 32;
+
+fn summary_temp_sibling_path(path: &Path, file_name: &OsStr, attempt: u32) -> PathBuf {
+    let mut tmp_name = OsString::from(".");
+    tmp_name.push(file_name);
+    if attempt == 0 {
+        tmp_name.push(format!(".tmp-{}", std::process::id()));
+    } else {
+        tmp_name.push(format!(".tmp-{}-{}", std::process::id(), attempt));
+    }
+    path.with_file_name(tmp_name)
+}
+
+/// Exclusively create a fresh temp sibling without following or overwriting existing files/symlinks.
+fn open_unique_summary_temp(path: &Path, file_name: &OsStr) -> Result<(fs::File, PathBuf)> {
+    for attempt in 0..MAX_SUMMARY_TEMP_ATTEMPTS {
+        let tmp_path = summary_temp_sibling_path(path, file_name, attempt);
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+        {
+            Ok(file) => return Ok((file, tmp_path)),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!(
+                        "create --probe-summary-json temp file '{}'",
+                        tmp_path.display()
+                    )
+                });
+            }
+        }
+    }
+    bail!(
+        "could not create a unique --probe-summary-json temp file next to '{}' after {MAX_SUMMARY_TEMP_ATTEMPTS} attempts",
+        path.display()
+    )
+}
+
+/// Atomically write the summary JSON to `path` (creating non-empty parent directories).
+///
+/// Serializes pretty JSON with a trailing newline, exclusively creates a same-directory temp
+/// sibling (`create_new`, bounded collision suffixes) and renames it into place; on any failure
+/// the temp file is removed best-effort.
+pub(crate) fn write_summary_json(path: &Path, summary: &BootProbeSummary) -> Result<()> {
+    let json = render_boot_summary_json(summary)?;
+    let Some(file_name) = path.file_name().filter(|name| !name.is_empty()) else {
+        bail!("--probe-summary-json path must name a file");
+    };
+    let parent = path.parent();
+    if let Some(parent) = parent
+        && !parent.as_os_str().is_empty()
+        && !parent.exists()
+    {
+        fs::create_dir_all(parent).with_context(|| {
+            format!(
+                "create parent directory for --probe-summary-json '{}'",
+                path.display()
+            )
+        })?;
+    }
+    let (mut tmp_file, tmp_path) = open_unique_summary_temp(path, file_name)?;
+    if let Err(err) = tmp_file.write_all(json.as_bytes()) {
+        drop(tmp_file);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err).with_context(|| {
+            format!(
+                "write --probe-summary-json temp file '{}'",
+                tmp_path.display()
+            )
+        });
+    }
+    drop(tmp_file);
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err).with_context(|| {
+            format!(
+                "rename --probe-summary-json temp file '{}' to '{}'",
+                tmp_path.display(),
+                path.display()
+            )
+        });
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_summary(
+        stage: BootStage,
+        status: BootProbeStatus,
+        exit_code: Option<i32>,
+        entry: Option<&str>,
+    ) -> BootProbeSummary {
+        BootProbeSummary {
+            schema_version: BOOT_SUMMARY_SCHEMA_VERSION,
+            stage,
+            status,
+            exit_code,
+            timeout_ms: 5000,
+            elapsed_ms: 17,
+            entry: entry.map(str::to_string),
+            gpu_runtime: GpuRuntimeKind::CpuOnlyHle,
+            faults: BootFaultSummary {
+                host_fault_logs: 1,
+                guest_faults: 2,
+                guest_breakpoints: 3,
+            },
+            hle: BootHleSummary {
+                trace_requested: true,
+                recent_calls_retained: 5,
+            },
+            d3d12: BootD3d12Summary {
+                trace_enabled: true,
+            },
+        }
+    }
+
+    fn sorted_object_keys(value: &serde_json::Value) -> Vec<&str> {
+        let mut keys: Vec<&str> = value
+            .as_object()
+            .expect("JSON object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        keys
+    }
+
+    #[test]
+    fn summary_json_schema_statuses_and_key_order() {
+        let cases = [
+            (
+                BootStage::Map,
+                BootProbeStatus::MapOk,
+                None,
+                Some("app.exe"),
+                "map",
+                "MAP_OK",
+            ),
+            (
+                BootStage::Init,
+                BootProbeStatus::InitOk,
+                None,
+                Some("bin/app.exe"),
+                "init",
+                "INIT_OK",
+            ),
+            (
+                BootStage::Entry,
+                BootProbeStatus::Exited,
+                Some(42),
+                Some("app.exe"),
+                "entry",
+                "EXITED",
+            ),
+            (
+                BootStage::Entry,
+                BootProbeStatus::Timeout,
+                None,
+                Some("block_app.exe"),
+                "entry",
+                "TIMEOUT",
+            ),
+        ];
+        for (stage, status, exit_code, entry, expected_stage, expected_status) in cases {
+            let summary = sample_summary(stage, status, exit_code, entry);
+            let json = render_boot_summary_json(&summary).unwrap();
+            assert!(json.ends_with('\n'), "missing trailing newline: {json}");
+            let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+            assert_eq!(value["schema_version"], 1);
+            assert_eq!(value["stage"], expected_stage);
+            assert_eq!(value["status"], expected_status);
+            match exit_code {
+                Some(code) => assert_eq!(value["exit_code"], code),
+                None => assert!(value["exit_code"].is_null()),
+            }
+            assert_eq!(value["timeout_ms"], 5000);
+            assert_eq!(value["elapsed_ms"], 17);
+            assert_eq!(value["entry"], entry.unwrap());
+            assert_eq!(value["gpu_runtime"], "cpu_only_hle");
+            assert_eq!(value["faults"]["host_fault_logs"], 1);
+            assert_eq!(value["faults"]["guest_faults"], 2);
+            assert_eq!(value["faults"]["guest_breakpoints"], 3);
+            assert_eq!(value["hle"]["trace_requested"], true);
+            assert_eq!(value["hle"]["recent_calls_retained"], 5);
+            assert_eq!(value["d3d12"]["trace_enabled"], true);
+            assert_eq!(
+                sorted_object_keys(&value),
+                vec![
+                    "d3d12",
+                    "elapsed_ms",
+                    "entry",
+                    "exit_code",
+                    "faults",
+                    "gpu_runtime",
+                    "hle",
+                    "schema_version",
+                    "stage",
+                    "status",
+                    "timeout_ms",
+                ]
+            );
+            assert_eq!(
+                sorted_object_keys(&value["faults"]),
+                vec!["guest_breakpoints", "guest_faults", "host_fault_logs"]
+            );
+            assert_eq!(
+                sorted_object_keys(&value["hle"]),
+                vec!["recent_calls_retained", "trace_requested"]
+            );
+            assert_eq!(sorted_object_keys(&value["d3d12"]), vec!["trace_enabled"]);
+        }
+
+        // ERROR summary constructor fields.
+        let err = BootProbeSummary::error(BootStage::Entry, 300, 9, true, true);
+        let err_json = render_boot_summary_json(&err).unwrap();
+        let err_value: serde_json::Value = serde_json::from_str(&err_json).unwrap();
+        assert_eq!(err_value["schema_version"], 1);
+        assert_eq!(err_value["stage"], "entry");
+        assert_eq!(err_value["status"], "ERROR");
+        assert!(err_value["exit_code"].is_null());
+        assert!(err_value["entry"].is_null());
+        assert_eq!(err_value["timeout_ms"], 300);
+        assert_eq!(err_value["elapsed_ms"], 9);
+        assert_eq!(err_value["gpu_runtime"], "unknown");
+        assert_eq!(err_value["faults"]["host_fault_logs"], 0);
+        assert_eq!(err_value["faults"]["guest_faults"], 0);
+        assert_eq!(err_value["faults"]["guest_breakpoints"], 0);
+        assert_eq!(err_value["hle"]["trace_requested"], true);
+        assert_eq!(err_value["hle"]["recent_calls_retained"], 0);
+        assert_eq!(err_value["d3d12"]["trace_enabled"], true);
+
+        // All GPU runtime enum tokens serialize exactly.
+        for (kind, token) in [
+            (GpuRuntimeKind::Vulkan13, "vulkan_1_3"),
+            (GpuRuntimeKind::CpuOnlyHle, "cpu_only_hle"),
+            (GpuRuntimeKind::SkippedMapStage, "skipped_map_stage"),
+            (GpuRuntimeKind::Unknown, "unknown"),
+        ] {
+            assert_eq!(serde_json::to_value(kind).unwrap(), token);
+            assert_eq!(kind.as_str(), token);
+        }
+
+        // Deterministic top-level field order for a fixed summary.
+        let fixed = render_boot_summary_json(&sample_summary(
+            BootStage::Entry,
+            BootProbeStatus::Exited,
+            Some(42),
+            Some("app.exe"),
+        ))
+        .unwrap();
+        let positions: Vec<usize> = [
+            "schema_version",
+            "stage",
+            "status",
+            "exit_code",
+            "timeout_ms",
+            "elapsed_ms",
+            "entry",
+            "gpu_runtime",
+            "faults",
+            "hle",
+            "d3d12",
+        ]
+        .iter()
+        .map(|key| fixed.find(&format!("  \"{key}\":")).unwrap())
+        .collect();
+        assert!(positions.windows(2).all(|pair| pair[0] < pair[1]));
+    }
+
+    #[test]
+    fn summary_json_escapes_weird_entry_and_excludes_host_paths() {
+        let weird_entry = "dir/weird\"name\\sub\nfile.exe";
+        let summary = sample_summary(
+            BootStage::Entry,
+            BootProbeStatus::Exited,
+            Some(42),
+            Some(weird_entry),
+        );
+        let json = render_boot_summary_json(&summary).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed["entry"], weird_entry);
+        assert!(json.contains("\\\""), "quote not escaped: {json}");
+        assert!(json.contains("\\\\"), "backslash not escaped: {json}");
+        assert!(json.contains("\\n"), "newline not escaped: {json}");
+
+        // Host-side only test locals must never appear in summary JSON.
+        let host_temp_dir = std::env::temp_dir();
+        let host_archive_name = "synthetic-host-archive.szvd";
+        assert!(!json.contains(&host_temp_dir.to_string_lossy().to_string()));
+        assert!(!json.contains(host_archive_name));
+        assert!(!json.contains(".szvd"));
+        assert!(json.contains(weird_entry.split('"').next().unwrap()));
+    }
+
+    #[test]
+    fn rendering_normal_quiet_verbose_and_error() {
+        let exited = sample_summary(
+            BootStage::Entry,
+            BootProbeStatus::Exited,
+            Some(42),
+            Some("app.exe"),
+        );
+        let report_with_newline = "Boot Probe (Stage: entry):\nStatus: EXITED\n";
+        let report_without_newline = "Boot Probe (Stage: entry):\nStatus: EXITED";
+
+        assert_eq!(
+            render_boot_probe_stdout(report_with_newline, &exited, BootVerbosity::Normal),
+            report_with_newline
+        );
+        assert_eq!(
+            render_boot_probe_stdout(report_without_newline, &exited, BootVerbosity::Normal),
+            report_without_newline
+        );
+        assert_eq!(
+            render_boot_probe_stdout(report_with_newline, &exited, BootVerbosity::Quiet),
+            "[nyxia-boot] stage=entry status=EXITED exit_code=42 timeout_ms=5000 elapsed_ms=17\n"
+        );
+        let footer = "[nyxia-boot] diagnostic stage=entry status=EXITED exit_code=42 timeout_ms=5000 elapsed_ms=17 gpu_runtime=cpu_only_hle host_fault_logs=1 guest_faults=2 guest_breakpoints=3 d3d12_trace_enabled=true hle_trace_requested=true hle_recent_calls_retained=5\n";
+        assert_eq!(
+            render_boot_probe_stdout(report_with_newline, &exited, BootVerbosity::Verbose),
+            format!("{report_with_newline}{footer}")
+        );
+        assert_eq!(
+            render_boot_probe_stdout(report_without_newline, &exited, BootVerbosity::Verbose),
+            format!("{report_without_newline}\n{footer}")
+        );
+        assert_eq!(
+            render_boot_probe_stdout("", &exited, BootVerbosity::Verbose),
+            footer
+        );
+
+        // Timeout/Map omit exit_code and render exact field order.
+        let timeout = sample_summary(
+            BootStage::Entry,
+            BootProbeStatus::Timeout,
+            None,
+            Some("block_app.exe"),
+        );
+        assert_eq!(
+            render_boot_probe_stdout("body", &timeout, BootVerbosity::Quiet),
+            "[nyxia-boot] stage=entry status=TIMEOUT timeout_ms=5000 elapsed_ms=17\n"
+        );
+        let map_ok = sample_summary(
+            BootStage::Map,
+            BootProbeStatus::MapOk,
+            None,
+            Some("app.exe"),
+        );
+        assert_eq!(
+            render_boot_probe_stdout("body", &map_ok, BootVerbosity::Quiet),
+            "[nyxia-boot] stage=map status=MAP_OK timeout_ms=5000 elapsed_ms=17\n"
+        );
+
+        // ERROR summary via constructor renders the quiet line without exit_code.
+        let error = BootProbeSummary::error(BootStage::Map, 5000, 9, true, true);
+        assert_eq!(
+            render_boot_probe_stdout("body", &error, BootVerbosity::Quiet),
+            "[nyxia-boot] stage=map status=ERROR timeout_ms=5000 elapsed_ms=9\n"
+        );
+    }
+
+    #[test]
+    fn write_summary_json_creates_parents_replaces_and_cleans_up_on_failure() {
+        let tmp = std::env::temp_dir().join(format!(
+            "nyxia-boot-summary-write-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        // Nested parent dirs are created; output ends with newline and parses.
+        let target = tmp.join("nested").join("deeper").join("summary.json");
+        let first = sample_summary(
+            BootStage::Map,
+            BootProbeStatus::MapOk,
+            None,
+            Some("app.exe"),
+        );
+        write_summary_json(&target, &first).unwrap();
+        assert!(target.exists());
+        let first_raw = fs::read_to_string(&target).unwrap();
+        assert!(first_raw.ends_with('\n'));
+        let first_value: serde_json::Value = serde_json::from_str(&first_raw).unwrap();
+        assert_eq!(first_value["status"], "MAP_OK");
+
+        // Second write atomically replaces the existing destination.
+        let second = sample_summary(
+            BootStage::Entry,
+            BootProbeStatus::Exited,
+            Some(42),
+            Some("bin/app.exe"),
+        );
+        write_summary_json(&target, &second).unwrap();
+        let second_raw = fs::read_to_string(&target).unwrap();
+        let second_value: serde_json::Value = serde_json::from_str(&second_raw).unwrap();
+        assert_eq!(second_value["status"], "EXITED");
+        assert_eq!(second_value["exit_code"], 42);
+        assert_eq!(second_value["entry"], "bin/app.exe");
+        assert!(!second_raw.contains("\"MAP_OK\""));
+        // No temp sibling left behind on success.
+        let parent = target.parent().unwrap();
+        assert!(fs::read_dir(parent).unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".summary.json.tmp-")
+        }));
+
+        // Parent component that is a regular file fails cleanly without panicking.
+        let blocker = tmp.join("blocker");
+        fs::write(&blocker, b"not a directory").unwrap();
+        let blocked_target = blocker.join("out.json");
+        let err = write_summary_json(&blocked_target, &first).unwrap_err();
+        assert!(!err.to_string().is_empty());
+        assert!(!blocked_target.exists());
+
+        // Rename failure (destination is a directory) leaves no temp sibling.
+        let dir_target = tmp.join("target_dir");
+        fs::create_dir_all(&dir_target).unwrap();
+        let err = write_summary_json(&dir_target, &first).unwrap_err();
+        assert!(!err.to_string().is_empty());
+        assert!(dir_target.is_dir());
+        let leftover_tmp = fs::read_dir(&tmp)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .any(|name| name.starts_with(".target_dir.tmp-"));
+        assert!(
+            !leftover_tmp,
+            "temp sibling should be cleaned up on failure"
+        );
+
+        // Empty path and root/no-file-name paths are rejected with the exact message.
+        let err = write_summary_json(Path::new(""), &first).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("--probe-summary-json path must name a file"),
+            "{err}"
+        );
+        let err = write_summary_json(Path::new(std::path::MAIN_SEPARATOR_STR), &first).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("--probe-summary-json path must name a file"),
+            "{err}"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn write_summary_json_retries_on_temp_collision_without_touching_existing_files() {
+        let tmp = std::env::temp_dir().join(format!(
+            "nyxia-boot-summary-collision-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let target = tmp.join("out.json");
+        let file_name = target.file_name().unwrap();
+        let planted = summary_temp_sibling_path(&target, file_name, 0);
+        let planted_retry = summary_temp_sibling_path(&target, file_name, 1);
+        fs::write(&planted, b"pre-planted collision").unwrap();
+        fs::write(&planted_retry, b"pre-planted retry collision").unwrap();
+
+        let summary = sample_summary(
+            BootStage::Map,
+            BootProbeStatus::MapOk,
+            None,
+            Some("app.exe"),
+        );
+        write_summary_json(&target, &summary).unwrap();
+
+        assert_eq!(fs::read(&planted).unwrap(), b"pre-planted collision");
+        assert_eq!(
+            fs::read(&planted_retry).unwrap(),
+            b"pre-planted retry collision"
+        );
+        let written: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&target).unwrap()).unwrap();
+        assert_eq!(written["status"], "MAP_OK");
+        let planted_names: Vec<String> = [&planted, &planted_retry]
+            .iter()
+            .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        let remaining_temp_names: Vec<String> = fs::read_dir(&tmp)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(".out.json.tmp-"))
+            .collect();
+        assert_eq!(remaining_temp_names.len(), 2);
+        assert!(
+            remaining_temp_names
+                .iter()
+                .all(|name| planted_names.contains(name))
+        );
+
+        // Exhausting the bounded retry range fails closed without overwriting planted files.
+        let exhausted_target = tmp.join("exhaust.json");
+        let exhaust_name = exhausted_target.file_name().unwrap();
+        for attempt in 0..MAX_SUMMARY_TEMP_ATTEMPTS {
+            let path = summary_temp_sibling_path(&exhausted_target, exhaust_name, attempt);
+            fs::write(&path, format!("planted-{attempt}")).unwrap();
+        }
+        let err = write_summary_json(&exhausted_target, &summary).unwrap_err();
+        assert!(err.to_string().contains("after 32 attempts"), "{err}");
+        assert!(!exhausted_target.exists());
+        assert_eq!(
+            fs::read(summary_temp_sibling_path(
+                &exhausted_target,
+                exhaust_name,
+                0
+            ))
+            .unwrap(),
+            b"planted-0"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_summary_json_does_not_follow_planted_temp_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "nyxia-boot-summary-symlink-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let target = tmp.join("out.json");
+        let victim = tmp.join("victim.txt");
+        fs::write(&victim, b"victim original").unwrap();
+        let planted = summary_temp_sibling_path(&target, target.file_name().unwrap(), 0);
+        symlink(&victim, &planted).unwrap();
+
+        let summary = sample_summary(
+            BootStage::Map,
+            BootProbeStatus::MapOk,
+            None,
+            Some("app.exe"),
+        );
+        write_summary_json(&target, &summary).unwrap();
+
+        assert_eq!(fs::read(&victim).unwrap(), b"victim original");
+        assert!(
+            fs::symlink_metadata(&planted)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        let written: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&target).unwrap()).unwrap();
+        assert_eq!(written["status"], "MAP_OK");
+        let planted_name = planted.file_name().unwrap().to_string_lossy().into_owned();
+        let remaining_temp_names: Vec<String> = fs::read_dir(&tmp)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(".out.json.tmp-"))
+            .collect();
+        assert_eq!(remaining_temp_names, vec![planted_name]);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn d3d12_trace_env_assignment_is_pure() {
+        assert_eq!(d3d12_trace_env_assignment(false), None);
+        assert_eq!(
+            d3d12_trace_env_assignment(true),
+            Some(("NYXIA_TRACE_D3D12", "1"))
+        );
+        assert_eq!(D3D12_TRACE_ENV, "NYXIA_TRACE_D3D12");
+    }
+
+    #[test]
+    fn apply_d3d12_trace_env_false_only_reads_presence() {
+        let before = std::env::var_os(D3D12_TRACE_ENV).is_some();
+        assert_eq!(apply_d3d12_trace_env(false), before);
+        assert_eq!(std::env::var_os(D3D12_TRACE_ENV).is_some(), before);
+    }
+}
