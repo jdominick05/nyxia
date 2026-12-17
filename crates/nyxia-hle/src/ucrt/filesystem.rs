@@ -1,7 +1,7 @@
 //! Clean-room UCRT `api-ms-win-crt-environment-*` and `api-ms-win-crt-filesystem-*` tail HLE exports.
 
-use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::collections::BTreeMap;
+use std::sync::{Arc, LazyLock, Mutex, Weak};
 
 use nyxia_vfs::VfsNodeKind;
 
@@ -25,12 +25,40 @@ impl Default for VirtualProcessFs {
     }
 }
 
-/// Sandboxed per-`KernelContext` virtual environment and CWD (keyed by context pointer).
-static PROCESS_FS_STATES: LazyLock<Mutex<HashMap<usize, VirtualProcessFs>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+/// Sandboxed per-`KernelContext` virtual environment and CWD.
+/// Entries for dropped `KernelContext`s (`strong_count() == 0`) are pruned on access so
+/// reused allocator addresses never inherit stale state.
+static PROCESS_FS_STATES: LazyLock<Mutex<Vec<(Option<Weak<KernelContext>>, VirtualProcessFs)>>> =
+    LazyLock::new(|| Mutex::new(Vec::new()));
 
-fn current_ctx_key() -> usize {
-    KernelContext::current().map_or(0, |ctx| Arc::as_ptr(&ctx) as usize)
+fn with_process_fs<R>(f: impl FnOnce(&mut VirtualProcessFs) -> R) -> R {
+    let current = KernelContext::current();
+    let mut guard = PROCESS_FS_STATES.lock().unwrap_or_else(|e| e.into_inner());
+    guard.retain(|(weak, _)| weak.as_ref().is_none_or(|w| w.strong_count() > 0));
+
+    let idx = match current {
+        Some(ref ctx) => {
+            let ctx_weak = Arc::downgrade(ctx);
+            if let Some(pos) = guard.iter().position(|(w, _)| {
+                w.as_ref()
+                    .is_some_and(|existing| existing.ptr_eq(&ctx_weak))
+            }) {
+                pos
+            } else {
+                guard.push((Some(ctx_weak), VirtualProcessFs::default()));
+                guard.len() - 1
+            }
+        }
+        None => {
+            if let Some(pos) = guard.iter().position(|(w, _)| w.is_none()) {
+                pos
+            } else {
+                guard.push((None, VirtualProcessFs::default()));
+                guard.len() - 1
+            }
+        }
+    };
+    f(&mut guard[idx].1)
 }
 
 /// Resolve a potentially relative guest path against the active context's virtual CWD.
@@ -39,24 +67,11 @@ pub(crate) fn resolve_guest_path_with_cwd(raw: &str) -> String {
     if trimmed.is_empty() {
         return String::new();
     }
-    let has_drive = trimmed.len() >= 2
-        && trimmed.as_bytes()[0].is_ascii_alphabetic()
-        && trimmed.as_bytes()[1] == b':';
-    if has_drive
-        || trimmed.starts_with('\\')
-        || trimmed.starts_with('/')
-        || trimmed.starts_with(r"\\?\")
-        || trimmed.starts_with(r"\\.\")
-    {
-        return trimmed.to_string();
-    }
-    let key = current_ctx_key();
-    let guard = PROCESS_FS_STATES.lock().unwrap_or_else(|e| e.into_inner());
-    let cwd = guard.get(&key).map_or("C:\\", |s| s.cwd.as_str());
-    if cwd.ends_with('\\') || cwd.ends_with('/') {
-        format!("{cwd}{trimmed}")
-    } else {
-        format!("{cwd}\\{trimmed}")
+    let cwd = with_process_fs(|s| s.cwd.clone());
+    match resolve_virtual_path(&cwd, trimmed) {
+        Some(rel) if rel.is_empty() => String::from("C:\\"),
+        Some(rel) => format!("C:\\{}", rel.replace('/', "\\")),
+        None => trimmed.to_string(),
     }
 }
 
@@ -99,12 +114,11 @@ unsafe fn read_wstr_lossy(ptr: *const u16) -> String {
 /// Read a virtual environment variable (for testing/internal callers).
 #[allow(dead_code)]
 pub(crate) fn get_virtual_env(name: &str) -> Option<String> {
-    let key = current_ctx_key();
-    let guard = PROCESS_FS_STATES.lock().unwrap_or_else(|e| e.into_inner());
-    guard
-        .get(&key)
-        .and_then(|s| s.env.get(&name.to_ascii_uppercase()))
-        .map(|(_, val)| val.clone())
+    with_process_fs(|s| {
+        s.env
+            .get(&name.to_ascii_uppercase())
+            .map(|(_, val)| val.clone())
+    })
 }
 
 fn resolve_virtual_path(current_cwd: &str, raw: &str) -> Option<String> {
@@ -175,14 +189,13 @@ unsafe extern "win64" fn win64_putenv_s(varname: *const u8, value_string: *const
     // SAFETY: caller guarantees NUL-terminated `value_string`.
     let value = unsafe { read_cstr_lossy(value_string) };
     let env_key = name.to_ascii_uppercase();
-    let ctx_key = current_ctx_key();
-    let mut guard = PROCESS_FS_STATES.lock().unwrap_or_else(|e| e.into_inner());
-    let state = guard.entry(ctx_key).or_default();
-    if value.is_empty() {
-        state.env.remove(&env_key);
-    } else {
-        state.env.insert(env_key, (name, value));
-    }
+    with_process_fs(|state| {
+        if value.is_empty() {
+            state.env.remove(&env_key);
+        } else {
+            state.env.insert(env_key, (name, value));
+        }
+    });
     0
 }
 
@@ -191,13 +204,7 @@ unsafe extern "win64" fn win64_wgetcwd(buffer: *mut u16, maxlen: i32) -> *mut u1
         set_errno_val(EINVAL);
         return std::ptr::null_mut();
     }
-    let ctx_key = current_ctx_key();
-    let cwd = {
-        let guard = PROCESS_FS_STATES.lock().unwrap_or_else(|e| e.into_inner());
-        guard
-            .get(&ctx_key)
-            .map_or_else(|| String::from("C:\\"), |s| s.cwd.clone())
-    };
+    let cwd = with_process_fs(|s| s.cwd.clone());
     let mut wide: Vec<u16> = cwd.encode_utf16().collect();
     wide.push(0);
 
@@ -230,10 +237,8 @@ unsafe extern "win64" fn win64_wchdir(dirname: *const u16) -> i32 {
     }
     // SAFETY: caller guarantees NUL-terminated UTF-16 `dirname`.
     let raw = unsafe { read_wstr_lossy(dirname) };
-    let ctx_key = current_ctx_key();
-    let mut guard = PROCESS_FS_STATES.lock().unwrap_or_else(|e| e.into_inner());
-    let state = guard.entry(ctx_key).or_default();
-    let Some(vfs_rel) = resolve_virtual_path(&state.cwd, &raw) else {
+    let cwd = with_process_fs(|s| s.cwd.clone());
+    let Some(vfs_rel) = resolve_virtual_path(&cwd, &raw) else {
         set_errno_val(ENOENT);
         return -1;
     };
@@ -254,11 +259,12 @@ unsafe extern "win64" fn win64_wchdir(dirname: *const u16) -> i32 {
         }
     }
 
-    if vfs_rel.is_empty() {
-        state.cwd = String::from("C:\\");
+    let next_cwd = if vfs_rel.is_empty() {
+        String::from("C:\\")
     } else {
-        state.cwd = format!("C:\\{}", vfs_rel.replace('/', "\\"));
-    }
+        format!("C:\\{}", vfs_rel.replace('/', "\\"))
+    };
+    with_process_fs(|s| s.cwd = next_cwd);
     0
 }
 

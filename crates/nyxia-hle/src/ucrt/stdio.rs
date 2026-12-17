@@ -1331,7 +1331,8 @@ unsafe extern "win64" fn win64_wstat64(path: *const u16, buffer: *mut CrtStat64)
     };
     // SAFETY: caller guarantees NUL-terminated wide `path`.
     let guest_path = unsafe { read_wstr(path) };
-    let Ok(vfs_path) = translate_guest_path(&guest_path) else {
+    let resolved = super::filesystem::resolve_guest_path_with_cwd(&guest_path);
+    let Ok(vfs_path) = translate_guest_path(&resolved) else {
         set_errno_val(ENOENT);
         return -1;
     };

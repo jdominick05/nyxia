@@ -654,6 +654,12 @@ fn stdio_vsnprintf_s_fd_io_and_sandbox_fs() {
         assert_eq!(read_fn(rel_fd, rel_buf.as_mut_ptr(), 8), 6);
         assert_eq!(&rel_buf[..6], b"SubRel");
         assert_eq!(close_fn(rel_fd), 0);
+
+        // `..` relative path from `C:\sub` resolves to `C:\hello.txt`
+        let up_fd = open_fn(b"..\\hello.txt\0".as_ptr(), 0, 0);
+        assert!(up_fd >= 3);
+        assert_eq!(close_fn(up_fd), 0);
+
         assert_eq!(wchdir(to_wstr("C:\\").as_ptr()), 0);
         assert_eq!(wremove(to_wstr("C:\\hello.txt").as_ptr()), -1);
         assert!(dir.0.join("hello.txt").exists()); // host file untouched
