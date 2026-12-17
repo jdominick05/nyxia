@@ -133,12 +133,15 @@ fn handle_exists(handle: usize) -> bool {
     table.contains_key(&handle)
 }
 
-unsafe fn read_utf16_slice<'a>(ptr: *const u16, len: u32) -> Option<&'a [u16]> {
+unsafe fn read_utf16_url<'a>(ptr: *const u16, len: u32) -> Option<&'a [u16]> {
     if ptr.is_null() {
         return None;
     }
     if len != 0 {
-        let count = (len as usize).min(MAX_URL_LEN);
+        let count = len as usize;
+        if count > MAX_URL_LEN {
+            return None;
+        }
         return Some(unsafe { std::slice::from_raw_parts(ptr, count) });
     }
     let mut count = 0usize;
@@ -149,6 +152,30 @@ unsafe fn read_utf16_slice<'a>(ptr: *const u16, len: u32) -> Option<&'a [u16]> {
         count += 1;
     }
     None
+}
+
+unsafe fn read_utf16_headers<'a>(ptr: *const u16, len: u32) -> Option<&'a [u16]> {
+    if ptr.is_null() {
+        return None;
+    }
+    if len == u32::MAX {
+        let mut count = 0usize;
+        while count < MAX_URL_LEN {
+            if unsafe { *ptr.add(count) } == 0 {
+                return Some(unsafe { std::slice::from_raw_parts(ptr, count) });
+            }
+            count += 1;
+        }
+        return None;
+    }
+    if len == 0 {
+        return Some(&[]);
+    }
+    let count = len as usize;
+    if count > MAX_URL_LEN {
+        return None;
+    }
+    Some(unsafe { std::slice::from_raw_parts(ptr, count) })
 }
 
 unsafe fn write_url_component(
@@ -269,7 +296,7 @@ pub unsafe extern "win64" fn win64_winhttp_add_request_headers(
     dw_headers_length: u32,
     _dw_modifiers: u32,
 ) -> i32 {
-    let Some(hdr_slice) = (unsafe { read_utf16_slice(lpsz_headers, dw_headers_length) }) else {
+    let Some(hdr_slice) = (unsafe { read_utf16_headers(lpsz_headers, dw_headers_length) }) else {
         set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     };
@@ -372,7 +399,7 @@ pub unsafe extern "win64" fn win64_winhttp_crack_url(
         set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
-    let Some(url) = (unsafe { read_utf16_slice(pwsz_url, dw_url_length) }) else {
+    let Some(url) = (unsafe { read_utf16_url(pwsz_url, dw_url_length) }) else {
         set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     };
@@ -389,7 +416,8 @@ pub unsafe extern "win64" fn win64_winhttp_crack_url(
     } else if eq_ascii_ci(scheme_slice, b"https") {
         (INTERNET_SCHEME_HTTPS, 443u16)
     } else {
-        (0i32, 0u16)
+        set_last_error(ERROR_WINHTTP_UNRECOGNIZED_SCHEME);
+        return 0;
     };
 
     let after_scheme = scheme_end + 3;
@@ -453,11 +481,16 @@ pub unsafe extern "win64" fn win64_winhttp_crack_url(
         ((hostport_start, path_start), default_port)
     };
 
-    let extra_start = url[path_start..]
-        .iter()
-        .position(|&c| c == b'?' as u16 || c == b'#' as u16)
-        .map(|p| path_start + p)
-        .unwrap_or(url.len());
+    let extra_requested = !comp.lpsz_extra_info.is_null() || comp.dw_extra_info_length > 0;
+    let extra_start = if extra_requested {
+        url[path_start..]
+            .iter()
+            .position(|&c| c == b'?' as u16 || c == b'#' as u16)
+            .map(|p| path_start + p)
+            .unwrap_or(url.len())
+    } else {
+        url.len()
+    };
     let path_range = (path_start, extra_start);
     let extra_range = (extra_start, url.len());
 

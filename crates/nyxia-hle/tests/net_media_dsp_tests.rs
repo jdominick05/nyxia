@@ -23,19 +23,20 @@ use nyxia_hle::pe::{
     IMAGE_SCN_MEM_READ, IMAGE_SCN_MEM_WRITE,
 };
 use nyxia_hle::winhttp::{
-    ERROR_WINHTTP_CANNOT_CONNECT, INTERNET_SCHEME_HTTP, INTERNET_SCHEME_HTTPS, UrlComponentsW,
-    WINHTTP_INVALID_STATUS_CALLBACK, win64_winhttp_add_request_headers, win64_winhttp_close_handle,
-    win64_winhttp_connect, win64_winhttp_crack_url, win64_winhttp_open, win64_winhttp_open_request,
+    ERROR_WINHTTP_CANNOT_CONNECT, ERROR_WINHTTP_UNRECOGNIZED_SCHEME, INTERNET_SCHEME_HTTP,
+    INTERNET_SCHEME_HTTPS, UrlComponentsW, WINHTTP_INVALID_STATUS_CALLBACK,
+    win64_winhttp_add_request_headers, win64_winhttp_close_handle, win64_winhttp_connect,
+    win64_winhttp_crack_url, win64_winhttp_open, win64_winhttp_open_request,
     win64_winhttp_query_data_available, win64_winhttp_query_headers, win64_winhttp_read_data,
     win64_winhttp_receive_response, win64_winhttp_send_request, win64_winhttp_set_option,
     win64_winhttp_set_status_callback, win64_winhttp_set_timeouts, win64_winhttp_write_data,
 };
 use nyxia_hle::winsock::{
     FdSet, INADDR_NONE, INVALID_SOCKET, SOCKET_ERROR, WSAEFAULT, WSAENETUNREACH, WSAENOTSOCK,
-    WSAHOST_NOT_FOUND, WsaData, win64_accept, win64_closesocket, win64_connect, win64_getaddrinfo,
-    win64_gethostbyname, win64_gethostname, win64_htonl, win64_htons, win64_inet_addr, win64_ntohl,
-    win64_ntohs, win64_socket, win64_wsa_cleanup, win64_wsa_fd_is_set, win64_wsa_get_last_error,
-    win64_wsa_set_last_error, win64_wsa_startup,
+    WSAHOST_NOT_FOUND, WSAVERNOTSUPPORTED, WsaData, win64_accept, win64_closesocket, win64_connect,
+    win64_getaddrinfo, win64_gethostbyname, win64_gethostname, win64_htonl, win64_htons,
+    win64_inet_addr, win64_ntohl, win64_ntohs, win64_socket, win64_wsa_cleanup,
+    win64_wsa_fd_is_set, win64_wsa_get_last_error, win64_wsa_set_last_error, win64_wsa_startup,
 };
 use nyxia_hle::{
     ExportRegistry, LoadOptions, PeLoader, SymbolAuditStatus, audit_pe_imports,
@@ -298,6 +299,10 @@ fn winsock2_offline_safe_helpers_and_honest_failures() {
         assert_eq!(win64_wsa_startup(0x0202, ptr::null_mut()), WSAEFAULT);
 
         let mut data = WsaData::default();
+        assert_eq!(win64_wsa_startup(0x0000, &mut data), WSAVERNOTSUPPORTED);
+        assert_eq!(win64_wsa_startup(0x0909, &mut data), 0);
+        assert_eq!(data.w_version, 0x0202);
+        assert_eq!(win64_wsa_cleanup(), 0);
         assert_eq!(win64_wsa_startup(0x0202, &mut data), 0);
         assert_eq!(data.w_version, 0x0202);
         assert_eq!(data.w_high_version, 0x0202);
@@ -394,11 +399,15 @@ fn winhttp_lifecycle_crack_url_and_offline_failures() {
 
         assert_eq!(
             win64_winhttp_add_request_headers(h_req, hdr.as_ptr(), u32::MAX, 0),
-            0
+            1
         );
         assert_eq!(
             win64_winhttp_add_request_headers(h_req, hdr.as_ptr(), 0, 0),
             1
+        );
+        assert_eq!(
+            win64_winhttp_add_request_headers(h_req, hdr.as_ptr(), u32::MAX - 1, 0),
+            0
         );
         assert_eq!(win64_winhttp_set_timeouts(h_req, 1000, 2000, 3000, 4000), 1);
         assert_eq!(win64_winhttp_set_option(h_req, 1, ptr::null(), 0), 1);
@@ -507,6 +516,29 @@ fn winhttp_lifecycle_crack_url_and_offline_failures() {
         assert_eq!(String::from_utf16(zc_host).unwrap(), "localhost");
         let zc_path = std::slice::from_raw_parts(zc.lpsz_url_path, zc.dw_url_path_length as usize);
         assert_eq!(String::from_utf16(zc_path).unwrap(), "/health");
+
+        // WinHttpCrackUrl: path-only caller gets query folded into lpsz_url_path
+        let url_q = to_utf16_z("https://example.com/search?q=1");
+        let mut q_comps = UrlComponentsW {
+            dw_url_path_length: 1,
+            ..Default::default()
+        };
+        assert_eq!(
+            win64_winhttp_crack_url(url_q.as_ptr(), 0, 0, &mut q_comps),
+            1
+        );
+        let q_path =
+            std::slice::from_raw_parts(q_comps.lpsz_url_path, q_comps.dw_url_path_length as usize);
+        assert_eq!(String::from_utf16(q_path).unwrap(), "/search?q=1");
+
+        // WinHttpCrackUrl: unrecognized scheme fails with ERROR_WINHTTP_UNRECOGNIZED_SCHEME
+        let url_ftp = to_utf16_z("ftp://example.com/file");
+        let mut ftp_comps = UrlComponentsW::default();
+        assert_eq!(
+            win64_winhttp_crack_url(url_ftp.as_ptr(), 0, 0, &mut ftp_comps),
+            0
+        );
+        assert_eq!(get_last_error(), ERROR_WINHTTP_UNRECOGNIZED_SCHEME);
     }
 }
 

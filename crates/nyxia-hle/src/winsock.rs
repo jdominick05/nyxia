@@ -30,6 +30,8 @@ pub const WSAEINVAL: i32 = 10022;
 pub const WSAENOTSOCK: i32 = 10038;
 /// `WSAENETUNREACH` (`10051`).
 pub const WSAENETUNREACH: i32 = 10051;
+/// `WSAVERNOTSUPPORTED` (`10092`).
+pub const WSAVERNOTSUPPORTED: i32 = 10092;
 /// `WSANOTINITIALISED` (`10093`).
 pub const WSANOTINITIALISED: i32 = 10093;
 /// `WSAHOST_NOT_FOUND` (`11001`).
@@ -38,7 +40,6 @@ pub const WSAHOST_NOT_FOUND: i32 = 11001;
 const WSADESCRIPTION_LEN: usize = 256;
 const WSASYS_STATUS_LEN: usize = 128;
 const FD_SETSIZE: usize = 64;
-const MAX_FD_SET_SCAN: usize = 1024;
 const SYNTHETIC_HOSTNAME: &[u8] = b"nyxia-host\0";
 
 static WSA_INIT_COUNT: AtomicU32 = AtomicU32::new(0);
@@ -141,12 +142,20 @@ pub unsafe extern "win64" fn win64_wsa_startup(
     if lp_wsa_data.is_null() {
         return WSAEFAULT;
     }
-    let mut data = WsaData::default();
-    let negotiated = if w_version_requested == 0 {
-        0x0202
-    } else {
+    let major = w_version_requested & 0x00FF;
+    let minor = w_version_requested >> 8;
+    if major == 0 {
+        return WSAVERNOTSUPPORTED;
+    }
+    let negotiated = if major == 1 {
+        if minor >= 1 { 0x0101 } else { 0x0100 }
+    } else if major == 2 && minor < 2 {
         w_version_requested
+    } else {
+        0x0202
     };
+
+    let mut data = WsaData::default();
     data.w_version = negotiated;
     data.w_high_version = 0x0202;
     data.i_max_sockets = 0x7FFF;
@@ -245,8 +254,8 @@ pub unsafe extern "win64" fn win64_wsa_fd_is_set(fd: usize, set: *const FdSet) -
         return 0;
     }
     // SAFETY: `set` is non-null and points to a `FdSet` header.
-    let count = (unsafe { (*set).fd_count } as usize).min(MAX_FD_SET_SCAN);
-    // SAFETY: `fd_array` immediately follows `fd_count` (with Win64 4-byte alignment padding).
+    let count = (unsafe { (*set).fd_count } as usize).min(FD_SETSIZE);
+    // SAFETY: `fd_array` has `FD_SETSIZE` elements.
     let arr_ptr = unsafe { ptr::addr_of!((*set).fd_array).cast::<usize>() };
     for i in 0..count {
         if unsafe { *arr_ptr.add(i) } == fd {
