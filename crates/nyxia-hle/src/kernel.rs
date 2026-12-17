@@ -589,6 +589,23 @@ impl CondVarState {
     }
 }
 
+/// Full geometry of the tracked guest `VirtualAlloc` allocation containing an address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VirtualAllocationInfo {
+    /// Base address returned by the guest `VirtualAlloc` (64 KiB-aligned).
+    pub allocation_base: usize,
+    /// Full reserved size of that allocation in bytes (64 KiB-aligned).
+    pub allocation_size: usize,
+    /// Base address of the contiguous same-commit/same-protection run containing the queried address.
+    pub region_base: usize,
+    /// Size in bytes of that contiguous run.
+    pub region_size: usize,
+    /// Whether the page containing the queried address is committed.
+    pub committed: bool,
+    /// Win32 page protection bits of the page containing the queried address.
+    pub protection: u32,
+}
+
 /// Clean-room kernel HLE runtime context bridging [`TitleVfs`], [`HostMemory`],
 /// [`HostClock`], [`HostThread`], [`VirtualInput`], and `nyxia-os` sync primitives.
 pub struct KernelContext {
@@ -1271,6 +1288,43 @@ impl KernelContext {
         let region_base = base + start_idx * alloc.page_size;
         let region_size = (end_idx - start_idx) * alloc.page_size;
         Some((region_base, base, region_size, is_committed, win32_protect))
+    }
+
+    /// Query the full tracked `VirtualAlloc` allocation containing `addr`.
+    ///
+    /// Returns `None` when `addr` is outside every live guest allocation.
+    #[must_use]
+    pub fn query_virtual_allocation(&self, addr: usize) -> Option<VirtualAllocationInfo> {
+        let guard = self.allocations.lock().unwrap_or_else(|e| e.into_inner());
+        let alloc = guard.values().find(|a| a.contains(addr, 1))?;
+        let base = alloc.region.base();
+        let page_idx = (addr - base) / alloc.page_size;
+        let committed = alloc.is_page_committed(page_idx);
+        let protection = alloc.page_protections[page_idx];
+        let mut start_idx = page_idx;
+        while start_idx > 0
+            && alloc.is_page_committed(start_idx - 1) == committed
+            && alloc.page_protections[start_idx - 1] == protection
+        {
+            start_idx -= 1;
+        }
+        let mut end_idx = page_idx + 1;
+        while end_idx < alloc.page_count
+            && alloc.is_page_committed(end_idx) == committed
+            && alloc.page_protections[end_idx] == protection
+        {
+            end_idx += 1;
+        }
+        let region_base = base + start_idx * alloc.page_size;
+        let region_size = (end_idx - start_idx) * alloc.page_size;
+        Some(VirtualAllocationInfo {
+            allocation_base: base,
+            allocation_size: alloc.region.size(),
+            region_base,
+            region_size,
+            committed,
+            protection,
+        })
     }
 
     /// Guest `VirtualProtect` implementation returning the previous Win32 protection bits.

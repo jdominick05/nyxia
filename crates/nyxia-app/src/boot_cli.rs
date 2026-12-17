@@ -561,7 +561,8 @@ fn init_d3d12_runtime(
     let event_signaler = Arc::new(move |handle_val: u64| {
         let _ = kernel_for_events.set_event(handle_val);
     });
-    let d3d_ctx = D3D12RuntimeContext::new(host, Arc::new(FrameSink::new()), Some(event_signaler));
+    let d3d_ctx = D3D12RuntimeContext::new(host, Arc::new(FrameSink::new()), Some(event_signaler))
+        .with_virtual_allocation_query(crate::runtime::kernel_virtual_allocation_query(kernel));
     Ok((d3d_ctx, adapter_name))
 }
 

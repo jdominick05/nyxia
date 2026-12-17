@@ -11,7 +11,7 @@ use crate::com::{
     ComImpl, ComPtr, E_FAIL, E_INVALIDARG, E_NOINTERFACE, E_POINTER, GUID, HRESULT, IID_IUNKNOWN,
     S_FALSE, S_OK,
 };
-use crate::device::{DeviceState, ID3D12Device, create_device_with_event_signaler};
+use crate::device::{DeviceState, ID3D12Device, create_device_with_callbacks};
 use crate::dxgi::{FrameSink, create_dxgi_factory4};
 use crate::fence::FenceEventSignaler;
 use crate::root_sig::{
@@ -26,6 +26,27 @@ use crate::types::{
 /// Event signaler callback taking a Win32 `HANDLE` value (`u64`).
 pub type EventSignalerCallback = Arc<dyn Fn(u64) + Send + Sync>;
 
+/// Guest virtual-allocation geometry for `ID3D12Device3::OpenExistingHeapFromAddress`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GuestVirtualAllocation {
+    /// Base address returned by the guest `VirtualAlloc` (64 KiB-aligned).
+    pub allocation_base: usize,
+    /// Full reserved size of that guest allocation in bytes (64 KiB-aligned).
+    pub allocation_size: usize,
+    /// Base address of the contiguous same-commit/same-protection run containing the address.
+    pub region_base: usize,
+    /// Size in bytes of that contiguous run.
+    pub region_size: usize,
+    /// Whether the page containing the address is committed.
+    pub committed: bool,
+    /// Win32 page protection bits of the page containing the address.
+    pub protection: u32,
+}
+
+/// Optional query callback resolving a guest virtual address to its tracked allocation.
+pub type VirtualAllocationQueryCallback =
+    Arc<dyn Fn(usize) -> Option<GuestVirtualAllocation> + Send + Sync>;
+
 /// Active D3D12/DXGI runtime state bound during guest PE32+ execution.
 pub struct D3D12RuntimeContext {
     /// Host GPU backend (`VkHost` or `MockHost`).
@@ -34,6 +55,8 @@ pub struct D3D12RuntimeContext {
     pub frame_sink: Arc<FrameSink>,
     /// Optional Win32 event signaler invoked by `ID3D12Fence::SetEventOnCompletion`.
     pub event_signaler: Option<EventSignalerCallback>,
+    /// Optional guest virtual-allocation query used by `OpenExistingHeapFromAddress`.
+    pub virtual_allocation_query: Option<VirtualAllocationQueryCallback>,
 }
 
 thread_local! {
@@ -72,6 +95,22 @@ impl D3D12RuntimeContext {
             host,
             frame_sink,
             event_signaler,
+            virtual_allocation_query: None,
+        })
+    }
+
+    /// Return a new context sharing this context's host, frame sink, and event signaler
+    /// with `query` installed. Call before `enter()`.
+    #[must_use]
+    pub fn with_virtual_allocation_query(
+        self: Arc<Self>,
+        query: VirtualAllocationQueryCallback,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            host: Arc::clone(&self.host),
+            frame_sink: Arc::clone(&self.frame_sink),
+            event_signaler: self.event_signaler.clone(),
+            virtual_allocation_query: Some(query),
         })
     }
 
@@ -117,7 +156,11 @@ fn create_runtime_device(ctx: &D3D12RuntimeContext) -> ComPtr<ID3D12Device> {
             })
         });
 
-    create_device_with_event_signaler(Arc::clone(&ctx.host), fence_signaler)
+    create_device_with_callbacks(
+        Arc::clone(&ctx.host),
+        fence_signaler,
+        ctx.virtual_allocation_query.clone(),
+    )
 }
 
 /// Win64 ABI thunk for `d3d12.dll!D3D12CreateDevice`.

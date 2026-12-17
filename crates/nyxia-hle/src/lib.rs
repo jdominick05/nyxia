@@ -43,8 +43,8 @@ pub use handles::{
 };
 pub use heap::{HEAP_ALIGNMENT, HEAP_ZERO_MEMORY, HeapManager};
 pub use kernel::{
-    KernelContext, KernelGuard, XInputCapabilities, XInputGamepad, XInputState, XInputVibration,
-    register_kernel_exports, translate_guest_path,
+    KernelContext, KernelGuard, VirtualAllocationInfo, XInputCapabilities, XInputGamepad,
+    XInputState, XInputVibration, register_kernel_exports, translate_guest_path,
 };
 pub use loader::{LoadOptions, LoadedImage, PeLoader};
 pub use media::register_media_exports;

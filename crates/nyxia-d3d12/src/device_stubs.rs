@@ -152,11 +152,6 @@ hresult_notimpl_stub!(
 hresult_notimpl_stub!(dev_set_residency_priority, 46, "SetResidencyPriority");
 hresult_notimpl_stub!(dev_create_pipeline_state, 47, "CreatePipelineState");
 hresult_notimpl_stub!(
-    dev_open_existing_heap_from_address,
-    48,
-    "OpenExistingHeapFromAddress"
-);
-hresult_notimpl_stub!(
     dev_open_existing_heap_from_file_mapping,
     49,
     "OpenExistingHeapFromFileMapping"

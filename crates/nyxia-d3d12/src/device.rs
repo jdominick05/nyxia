@@ -22,10 +22,11 @@ use gantry_host_api::{GpuError, HostGpu, RootSignatureId};
 use crate::allocator::new_command_allocator;
 use crate::cmdlist::{BufferAddressRegistry, new_command_list};
 use crate::com::{
-    ComImpl, ComObject, ComPtr, E_FAIL, E_INVALIDARG, E_NOTIMPL, E_POINTER, GUID, HRESULT,
-    IID_ID3D12DEVICE, IID_ID3D12DEVICE1, IID_ID3D12DEVICE2, IID_ID3D12DEVICE3, IID_ID3D12DEVICE4,
-    IID_ID3D12DEVICE5, IID_ID3D12DEVICE6, IID_ID3D12DEVICE7, IID_ID3D12DEVICE8, IID_ID3D12DEVICE9,
-    IID_ID3D12DEVICE10, IID_ID3D12DEVICE11, IID_ID3D12OBJECT, IUnknownVtbl, S_OK, unknown_vtbl,
+    ComImpl, ComObject, ComPtr, E_FAIL, E_INVALIDARG, E_NOTIMPL, E_OUTOFMEMORY, E_POINTER, GUID,
+    HRESULT, IID_ID3D12DEVICE, IID_ID3D12DEVICE1, IID_ID3D12DEVICE2, IID_ID3D12DEVICE3,
+    IID_ID3D12DEVICE4, IID_ID3D12DEVICE5, IID_ID3D12DEVICE6, IID_ID3D12DEVICE7, IID_ID3D12DEVICE8,
+    IID_ID3D12DEVICE9, IID_ID3D12DEVICE10, IID_ID3D12DEVICE11, IID_ID3D12OBJECT, IUnknownVtbl,
+    S_OK, unknown_vtbl,
 };
 use crate::device_registry;
 use crate::device_stubs::{
@@ -44,10 +45,10 @@ use crate::device_stubs::{
     dev_get_custom_heap_properties, dev_get_device_removed_reason,
     dev_get_raytracing_acceleration_structure_prebuild_info, dev_get_resource_allocation_info1,
     dev_get_resource_allocation_info2, dev_get_resource_tiling, dev_make_resident,
-    dev_open_existing_heap_from_address, dev_open_existing_heap_from_file_mapping,
-    dev_open_shared_handle, dev_open_shared_handle_by_name, dev_remove_device,
-    dev_set_background_processing_mode, dev_set_event_on_multiple_fence_completion,
-    dev_set_residency_priority, dev_set_stable_power_state, dev_shader_cache_control,
+    dev_open_existing_heap_from_file_mapping, dev_open_shared_handle,
+    dev_open_shared_handle_by_name, dev_remove_device, dev_set_background_processing_mode,
+    dev_set_event_on_multiple_fence_completion, dev_set_residency_priority,
+    dev_set_stable_power_state, dev_shader_cache_control,
 };
 use crate::dxgi::LUID;
 use crate::fence::{FenceEventSignaler, new_fence};
@@ -60,25 +61,27 @@ use crate::queue::new_command_queue;
 use crate::resource::{ID3D12Resource, ResourceHandle, UploadTracker, new_resource};
 use crate::root_sig::{ID3D12RootSignature, NyrsRootSignature, new_root_signature};
 use crate::shader::ShaderCache;
-use crate::trace::trace_device_slot;
+use crate::trace::{trace_device_slot, trace_open_existing_heap_from_address};
 use crate::types::{
     D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_12_2, D3D_ROOT_SIGNATURE_VERSION_1_1,
     D3D_SHADER_MODEL_6_6, D3D12_APPEND_ALIGNED_ELEMENT, D3D12_COMMAND_LIST_TYPE,
     D3D12_COMMAND_QUEUE_DESC, D3D12_COMPUTE_PIPELINE_STATE_DESC, D3D12_CONSTANT_BUFFER_VIEW_DESC,
-    D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_DEPTH_STENCIL_VIEW_DESC, D3D12_DESCRIPTOR_HEAP_DESC,
-    D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, D3D12_DESCRIPTOR_HEAP_TYPE,
-    D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, D3D12_DESCRIPTOR_HEAP_TYPE_DSV,
-    D3D12_DESCRIPTOR_HEAP_TYPE_RTV, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, D3D12_FEATURE,
-    D3D12_FEATURE_ARCHITECTURE, D3D12_FEATURE_ARCHITECTURE1, D3D12_FEATURE_D3D12_OPTIONS,
-    D3D12_FEATURE_D3D12_OPTIONS1, D3D12_FEATURE_D3D12_OPTIONS5, D3D12_FEATURE_D3D12_OPTIONS7,
-    D3D12_FEATURE_D3D12_OPTIONS12, D3D12_FEATURE_DATA_ARCHITECTURE,
-    D3D12_FEATURE_DATA_ARCHITECTURE1, D3D12_FEATURE_DATA_D3D12_OPTIONS,
-    D3D12_FEATURE_DATA_D3D12_OPTIONS1, D3D12_FEATURE_DATA_D3D12_OPTIONS5,
-    D3D12_FEATURE_DATA_D3D12_OPTIONS7, D3D12_FEATURE_DATA_D3D12_OPTIONS12,
+    D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+    D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT, D3D12_DEPTH_STENCIL_VIEW_DESC,
+    D3D12_DESCRIPTOR_HEAP_DESC, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+    D3D12_DESCRIPTOR_HEAP_TYPE, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+    D3D12_DESCRIPTOR_HEAP_TYPE_DSV, D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+    D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, D3D12_FEATURE, D3D12_FEATURE_ARCHITECTURE,
+    D3D12_FEATURE_ARCHITECTURE1, D3D12_FEATURE_D3D12_OPTIONS, D3D12_FEATURE_D3D12_OPTIONS1,
+    D3D12_FEATURE_D3D12_OPTIONS5, D3D12_FEATURE_D3D12_OPTIONS7, D3D12_FEATURE_D3D12_OPTIONS12,
+    D3D12_FEATURE_DATA_ARCHITECTURE, D3D12_FEATURE_DATA_ARCHITECTURE1,
+    D3D12_FEATURE_DATA_D3D12_OPTIONS, D3D12_FEATURE_DATA_D3D12_OPTIONS1,
+    D3D12_FEATURE_DATA_D3D12_OPTIONS5, D3D12_FEATURE_DATA_D3D12_OPTIONS7,
+    D3D12_FEATURE_DATA_D3D12_OPTIONS12, D3D12_FEATURE_DATA_EXISTING_HEAPS,
     D3D12_FEATURE_DATA_FEATURE_LEVELS, D3D12_FEATURE_DATA_FORMAT_SUPPORT,
     D3D12_FEATURE_DATA_GPU_VIRTUAL_ADDRESS_SUPPORT, D3D12_FEATURE_DATA_MULTISAMPLE_QUALITY_LEVELS,
     D3D12_FEATURE_DATA_ROOT_SIGNATURE, D3D12_FEATURE_DATA_SHADER_MODEL,
-    D3D12_FEATURE_FEATURE_LEVELS, D3D12_FEATURE_FORMAT_SUPPORT,
+    D3D12_FEATURE_EXISTING_HEAPS, D3D12_FEATURE_FEATURE_LEVELS, D3D12_FEATURE_FORMAT_SUPPORT,
     D3D12_FEATURE_GPU_VIRTUAL_ADDRESS_SUPPORT, D3D12_FEATURE_MULTISAMPLE_QUALITY_LEVELS,
     D3D12_FEATURE_ROOT_SIGNATURE, D3D12_FEATURE_SHADER_MODEL, D3D12_FENCE_FLAGS,
     D3D12_FORMAT_SUPPORT1_BLENDABLE, D3D12_FORMAT_SUPPORT1_BUFFER,
@@ -96,26 +99,27 @@ use crate::types::{
     D3D12_FORMAT_SUPPORT2_UAV_ATOMIC_EXCHANGE, D3D12_FORMAT_SUPPORT2_UAV_ATOMIC_SIGNED_MIN_OR_MAX,
     D3D12_FORMAT_SUPPORT2_UAV_ATOMIC_UNSIGNED_MIN_OR_MAX, D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD,
     D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE, D3D12_GRAPHICS_PIPELINE_STATE_DESC, D3D12_HEAP_DESC,
-    D3D12_HEAP_FLAGS, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE, D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
-    D3D12_RENDER_TARGET_VIEW_DESC, D3D12_RESOURCE_ALLOCATION_INFO, D3D12_RESOURCE_DESC,
-    D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_DIMENSION_TEXTURE1D,
-    D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_DIMENSION_TEXTURE3D,
-    D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
-    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE,
-    D3D12_RESOURCE_STATES, D3D12_SAMPLER_DESC, D3D12_SHADER_RESOURCE_VIEW_DESC,
-    D3D12_TEXTURE_DATA_PITCH_ALIGNMENT, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT,
-    D3D12_UNORDERED_ACCESS_VIEW_DESC, DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM,
-    DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, DXGI_FORMAT_BC1_UNORM, DXGI_FORMAT_BC1_UNORM_SRGB,
-    DXGI_FORMAT_BC2_UNORM, DXGI_FORMAT_BC2_UNORM_SRGB, DXGI_FORMAT_BC3_UNORM,
-    DXGI_FORMAT_BC3_UNORM_SRGB, DXGI_FORMAT_BC4_SNORM, DXGI_FORMAT_BC4_UNORM,
-    DXGI_FORMAT_BC5_SNORM, DXGI_FORMAT_BC5_UNORM, DXGI_FORMAT_BC6H_SF16, DXGI_FORMAT_BC6H_UF16,
-    DXGI_FORMAT_BC7_UNORM, DXGI_FORMAT_BC7_UNORM_SRGB, DXGI_FORMAT_D24_UNORM_S8_UINT,
-    DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
-    DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_UINT,
-    DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_UNKNOWN, d3d12_depth_to_gantry,
-    d3d12_raster_to_gantry, d3d12_rt_blend_to_gantry, d3d12_sampler_to_gantry,
-    d3d12_state_to_gantry, d3d12_topology_type_to_gantry, dxgi_format_block_info, dxgi_to_format,
-    dxgi_to_vertex_format, vertex_format_byte_size,
+    D3D12_HEAP_FLAG_SHARED, D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER, D3D12_HEAP_FLAGS,
+    D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE, D3D12_HEAP_TYPE_CUSTOM, D3D12_MEMORY_POOL_L0,
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_RENDER_TARGET_VIEW_DESC,
+    D3D12_RESOURCE_ALLOCATION_INFO, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER,
+    D3D12_RESOURCE_DIMENSION_TEXTURE1D, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+    D3D12_RESOURCE_DIMENSION_TEXTURE3D, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+    D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE, D3D12_RESOURCE_STATES, D3D12_SAMPLER_DESC,
+    D3D12_SHADER_RESOURCE_VIEW_DESC, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT,
+    D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT, D3D12_UNORDERED_ACCESS_VIEW_DESC, DXGI_FORMAT,
+    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, DXGI_FORMAT_BC1_UNORM,
+    DXGI_FORMAT_BC1_UNORM_SRGB, DXGI_FORMAT_BC2_UNORM, DXGI_FORMAT_BC2_UNORM_SRGB,
+    DXGI_FORMAT_BC3_UNORM, DXGI_FORMAT_BC3_UNORM_SRGB, DXGI_FORMAT_BC4_SNORM,
+    DXGI_FORMAT_BC4_UNORM, DXGI_FORMAT_BC5_SNORM, DXGI_FORMAT_BC5_UNORM, DXGI_FORMAT_BC6H_SF16,
+    DXGI_FORMAT_BC6H_UF16, DXGI_FORMAT_BC7_UNORM, DXGI_FORMAT_BC7_UNORM_SRGB,
+    DXGI_FORMAT_D24_UNORM_S8_UINT, DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_R8G8B8A8_UNORM,
+    DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32_FLOAT,
+    DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_UNKNOWN,
+    d3d12_depth_to_gantry, d3d12_raster_to_gantry, d3d12_rt_blend_to_gantry,
+    d3d12_sampler_to_gantry, d3d12_state_to_gantry, d3d12_topology_type_to_gantry,
+    dxgi_format_block_info, dxgi_to_format, dxgi_to_vertex_format, vertex_format_byte_size,
 };
 
 /// `ID3D12Device` Win64 COM vtable: the canonical 80-slot public `ID3D12Device11` prefix
@@ -375,9 +379,13 @@ pub struct ID3D12DeviceVtbl {
     /// `ID3D12Device2::CreatePipelineState` (slot 47, `E_NOTIMPL` stub).
     pub create_pipeline_state:
         unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> HRESULT,
-    /// `ID3D12Device3::OpenExistingHeapFromAddress` (slot 48, `E_NOTIMPL` stub).
-    pub open_existing_heap_from_address:
-        unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> HRESULT,
+    /// `ID3D12Device3::OpenExistingHeapFromAddress` (slot 48).
+    pub open_existing_heap_from_address: unsafe extern "win64" fn(
+        *mut c_void,
+        *const c_void,
+        *const GUID,
+        *mut *mut c_void,
+    ) -> HRESULT,
     /// `ID3D12Device3::OpenExistingHeapFromFileMapping` (slot 49, `E_NOTIMPL` stub).
     pub open_existing_heap_from_file_mapping:
         unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> HRESULT,
@@ -511,6 +519,8 @@ pub struct DeviceState {
     pub buffer_addrs: Arc<BufferAddressRegistry>,
     /// Optional host event signaler for `ID3D12Fence::SetEventOnCompletion`.
     pub event_signaler: Option<FenceEventSignaler>,
+    /// Optional guest virtual-allocation query for `ID3D12Device3::OpenExistingHeapFromAddress`.
+    pub virtual_allocation_query: Option<crate::exports::VirtualAllocationQueryCallback>,
     /// Exact heap address of this COM object as registered in the live-device registry.
     ///
     /// Kept private so registration cannot be bypassed by external literal construction.
@@ -633,7 +643,7 @@ static DEVICE_VTBL: ID3D12DeviceVtbl = ID3D12DeviceVtbl {
 
 /// Create a new `ID3D12Device` COM object backed by `host`.
 pub fn create_device(host: Arc<dyn HostGpu>) -> ComPtr<ID3D12Device> {
-    create_device_with_event_signaler(host, None)
+    create_device_with_callbacks(host, None, None)
 }
 
 /// Create a new `ID3D12Device` COM object with an optional Win32 event signaler
@@ -641,6 +651,17 @@ pub fn create_device(host: Arc<dyn HostGpu>) -> ComPtr<ID3D12Device> {
 pub fn create_device_with_event_signaler(
     host: Arc<dyn HostGpu>,
     event_signaler: Option<FenceEventSignaler>,
+) -> ComPtr<ID3D12Device> {
+    create_device_with_callbacks(host, event_signaler, None)
+}
+
+/// Create a new `ID3D12Device` COM object with an optional Win32 event signaler
+/// callback and an optional guest virtual-allocation query for
+/// `ID3D12Device3::OpenExistingHeapFromAddress`.
+pub fn create_device_with_callbacks(
+    host: Arc<dyn HostGpu>,
+    event_signaler: Option<FenceEventSignaler>,
+    virtual_allocation_query: Option<crate::exports::VirtualAllocationQueryCallback>,
 ) -> ComPtr<ID3D12Device> {
     let dev = ComObject::new(
         &DEVICE_VTBL,
@@ -651,6 +672,7 @@ pub fn create_device_with_event_signaler(
             upload_tracker: Arc::new(UploadTracker::default()),
             buffer_addrs: Arc::new(BufferAddressRegistry::default()),
             event_signaler,
+            virtual_allocation_query,
             com_this: AtomicUsize::new(0),
         },
     );
@@ -896,7 +918,7 @@ unsafe extern "win64" fn dev_check_feature_support(
         return E_INVALIDARG;
     }
     // SAFETY: Valid `ID3D12Device`.
-    let Some(_dev) = (unsafe { ID3D12Device::from_raw(this) }) else {
+    let Some(dev) = (unsafe { ID3D12Device::from_raw(this) }) else {
         return E_INVALIDARG;
     };
 
@@ -1090,6 +1112,19 @@ unsafe extern "win64" fn dev_check_feature_support(
                 mesh_shader_tier: 0,
                 sampler_feedback_tier: 0,
             };
+            S_OK
+        }
+        D3D12_FEATURE_EXISTING_HEAPS => {
+            if size != std::mem::size_of::<D3D12_FEATURE_DATA_EXISTING_HEAPS>() {
+                return E_INVALIDARG;
+            }
+            // SAFETY: Size and non-null checked above.
+            let out =
+                unsafe { &mut *p_feature_support_data.cast::<D3D12_FEATURE_DATA_EXISTING_HEAPS>() };
+            out.supported = i32::from(
+                dev.state.host.features().placed_resources
+                    && dev.state.virtual_allocation_query.is_some(),
+            );
             S_OK
         }
         D3D12_FEATURE_D3D12_OPTIONS12 => {
@@ -2048,6 +2083,136 @@ unsafe extern "win64" fn dev_create_placed_resource(
         &dev.state.upload_tracker,
     );
     return_com_interface(res, riid, ppv_resource)
+}
+
+struct OpenExistingHeapTrace {
+    allocation: Option<crate::exports::GuestVirtualAllocation>,
+    desc: Option<D3D12_HEAP_DESC>,
+}
+
+/// `ID3D12Device3::OpenExistingHeapFromAddress` (slot 48).
+///
+/// Reads `riid` once into a local copy; `pAddress` is opaque and never dereferenced.
+unsafe extern "win64" fn dev_open_existing_heap_from_address(
+    this: *mut c_void,
+    p_address: *const c_void,
+    riid: *const GUID,
+    ppv_heap: *mut *mut c_void,
+) -> HRESULT {
+    // Read the guest IID exactly once into a local copy; never dereference `riid` again.
+    // SAFETY: `riid` is only dereferenced when non-null, per caller contract.
+    let riid_copy: Option<GUID> = if riid.is_null() {
+        None
+    } else {
+        Some(unsafe { *riid })
+    };
+    let mut trace = OpenExistingHeapTrace {
+        allocation: None,
+        desc: None,
+    };
+    // SAFETY: Same pointer contract as this thunk; opaque arguments are forwarded untouched.
+    let hr = unsafe {
+        open_existing_heap_inner(this, p_address, riid_copy.as_ref(), ppv_heap, &mut trace)
+    };
+    trace_open_existing_heap_from_address(
+        this,
+        p_address,
+        riid_copy,
+        trace.allocation,
+        trace.desc,
+        hr,
+    );
+    hr
+}
+
+unsafe fn open_existing_heap_inner(
+    this: *mut c_void,
+    p_address: *const c_void,
+    riid: Option<&GUID>,
+    ppv_heap: *mut *mut c_void,
+    trace: &mut OpenExistingHeapTrace,
+) -> HRESULT {
+    trace_device_slot(48, "OpenExistingHeapFromAddress", this);
+    if ppv_heap.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: Checked non-null.
+    unsafe { *ppv_heap = std::ptr::null_mut() };
+    if p_address.is_null() {
+        return E_INVALIDARG;
+    }
+    if !is_active_device(this) {
+        return E_INVALIDARG;
+    }
+    // SAFETY: `is_active_device(this)` confirmed a live registered `ID3D12Device` pointer.
+    let Some(dev) = (unsafe { ID3D12Device::from_raw(this) }) else {
+        return E_INVALIDARG;
+    };
+    let Some(query) = dev.state.virtual_allocation_query.as_ref().cloned() else {
+        return E_NOTIMPL;
+    };
+    let Some(geom) = query(p_address as usize) else {
+        return E_INVALIDARG;
+    };
+    trace.allocation = Some(geom);
+
+    let placement_alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT as usize;
+    if !geom.committed
+        || geom.allocation_base != p_address as usize
+        || geom.allocation_size == 0
+        || geom.allocation_size % placement_alignment != 0
+        || geom
+            .allocation_base
+            .checked_add(geom.allocation_size)
+            .is_none()
+    {
+        return E_INVALIDARG;
+    }
+    let features = dev.state.host.features();
+    let max_buffer_bytes = features.max_buffer_bytes;
+    let size = match u64::try_from(geom.allocation_size) {
+        Ok(size)
+            if size <= i64::MAX as u64 && (max_buffer_bytes == 0 || size <= max_buffer_bytes) =>
+        {
+            size
+        }
+        _ => return E_OUTOFMEMORY,
+    };
+    if !features.placed_resources {
+        return E_NOTIMPL;
+    }
+    let desc = D3D12_HEAP_DESC {
+        size_in_bytes: size,
+        properties: D3D12_HEAP_PROPERTIES {
+            ty: D3D12_HEAP_TYPE_CUSTOM,
+            cpu_page_property: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+            memory_pool_preference: D3D12_MEMORY_POOL_L0,
+            creation_node_mask: 1,
+            visible_node_mask: 1,
+        },
+        alignment: D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT,
+        flags: D3D12_HEAP_FLAG_SHARED | D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER,
+    };
+    trace.desc = Some(desc);
+    let heap_desc = MemoryHeapDesc::new(size, MemoryClass::Upload)
+        .with_alignment(D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT);
+    let heap_id = match dev.state.host.create_heap(&heap_desc) {
+        Ok(id) => id,
+        Err(GpuError::OutOfMemory) => return E_OUTOFMEMORY,
+        Err(GpuError::Unsupported(_)) => return E_NOTIMPL,
+        Err(_) => return E_FAIL,
+    };
+    let heap = new_memory_heap(
+        Arc::clone(&dev.state.host),
+        heap_id,
+        desc,
+        MemoryClass::Upload,
+    );
+    let riid_ptr: *const GUID = match riid {
+        Some(guid) => guid as *const GUID,
+        None => std::ptr::null(),
+    };
+    return_com_interface(heap, riid_ptr, ppv_heap)
 }
 
 /// `ID3D12Device::GetResourceAllocationInfo` (slot 25) with dual-convention sret support:
