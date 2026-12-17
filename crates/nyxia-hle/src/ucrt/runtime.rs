@@ -418,9 +418,19 @@ unsafe extern "win64" fn win64_beginthreadex(
                 // SAFETY: `thrdaddr` is non-null and writable per Win64 contract.
                 unsafe { *thrdaddr = tid };
             }
+            if crate::trace::hle_trace_stderr_enabled() {
+                crate::trace::record_hle_call(format!(
+                    "_beginthreadex(start={start_address:#x}, arg={arglist:#x}, initflag={initflag:#x}) -> handle={handle:#x}, tid={tid}"
+                ));
+            }
             handle as usize
         }
         Err(_) => {
+            if crate::trace::hle_trace_stderr_enabled() {
+                crate::trace::record_hle_call(format!(
+                    "_beginthreadex(start={start_address:#x}, arg={arglist:#x}, initflag={initflag:#x}) -> 0"
+                ));
+            }
             set_errno_val(EAGAIN);
             0
         }

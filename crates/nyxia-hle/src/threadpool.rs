@@ -8,9 +8,41 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::exports::ExportRegistry;
 use crate::kernel::{
-    ERROR_INVALID_PARAMETER, ERROR_SUCCESS, KernelContext, WAIT_OBJECT_0, WAIT_TIMEOUT,
-    set_last_error,
+    ERROR_INVALID_PARAMETER, ERROR_SUCCESS, KernelContext, KernelGuard, WAIT_OBJECT_0,
+    WAIT_TIMEOUT, set_last_error,
 };
+use crate::tls::GuestStaticTlsGuard;
+
+struct TlsExitNotifier(Arc<KernelContext>);
+
+impl Drop for TlsExitNotifier {
+    fn drop(&mut self) {
+        self.0.modules().sync_active_guest_static_tls();
+        // SAFETY: `notify_thread_tls(false)` runs while KernelContext and static TLS are active.
+        unsafe { self.0.modules().notify_thread_tls(false) };
+    }
+}
+
+struct WorkerContextGuard {
+    _tls_exit: TlsExitNotifier,
+    _tls_guard: Option<GuestStaticTlsGuard>,
+    _kernel_guard: KernelGuard,
+}
+
+impl WorkerContextGuard {
+    fn enter(ctx: &Arc<KernelContext>) -> Self {
+        let kernel_guard = KernelContext::enter(ctx);
+        let tls_guard = ctx.modules().enter_guest_static_tls().ok();
+        ctx.modules().sync_active_guest_static_tls();
+        // SAFETY: `notify_thread_tls(true)` runs after entering KernelContext and static TLS.
+        unsafe { ctx.modules().notify_thread_tls(true) };
+        Self {
+            _tls_exit: TlsExitNotifier(Arc::clone(ctx)),
+            _tls_guard: tls_guard,
+            _kernel_guard: kernel_guard,
+        }
+    }
+}
 
 const FILETIME_UNIX_DIFF_100NS: u64 = 116_444_736_000_000_000;
 
@@ -135,12 +167,18 @@ pub extern "win64" fn win64_submit_threadpool_work(pwk: usize) {
         let mut count = state.in_flight.lock().unwrap_or_else(|e| e.into_inner());
         *count += 1;
     }
-    let ctx = KernelContext::current();
+    if crate::trace::hle_trace_stderr_enabled() {
+        crate::trace::record_hle_call(format!(
+            "SubmitThreadpoolWork(pwk={pwk:#x}, cb={:#x}, ctx={:#x})",
+            state.callback, state.context
+        ));
+    }
+    let parent_ctx = KernelContext::current();
     std::thread::spawn(move || {
         if !state.cancelled.load(Ordering::Acquire)
             && state.generation.load(Ordering::Acquire) == generation
         {
-            let _guard = ctx.as_ref().map(KernelContext::enter);
+            let _worker_ctx = parent_ctx.as_ref().map(WorkerContextGuard::enter);
             // SAFETY: `state.callback` is a guest `PTP_WORK_CALLBACK`.
             let cb: unsafe extern "win64" fn(usize, usize, usize) =
                 unsafe { std::mem::transmute(state.callback) };
@@ -241,8 +279,13 @@ pub unsafe extern "win64" fn win64_set_threadpool_timer(
     state.cancelled.store(false, Ordering::Release);
     // SAFETY: Checked non-null above.
     let due_100ns = unsafe { *pft_due_time };
+    if crate::trace::hle_trace_stderr_enabled() {
+        crate::trace::record_hle_call(format!(
+            "SetThreadpoolTimer(pti={pti:#x}, due_100ns={due_100ns}, period_ms={ms_period})"
+        ));
+    }
     let initial_delay = due_time_to_duration(due_100ns);
-    let ctx = KernelContext::current();
+    let parent_ctx = KernelContext::current();
     std::thread::spawn(move || {
         if sleep_interruptible(
             initial_delay,
@@ -250,6 +293,7 @@ pub unsafe extern "win64" fn win64_set_threadpool_timer(
             &state.generation,
             generation,
         ) {
+            let _worker_ctx = parent_ctx.as_ref().map(WorkerContextGuard::enter);
             loop {
                 if state.cancelled.load(Ordering::Acquire)
                     || state.generation.load(Ordering::Acquire) != generation
@@ -261,7 +305,9 @@ pub unsafe extern "win64" fn win64_set_threadpool_timer(
                     *count += 1;
                 }
                 {
-                    let _guard = ctx.as_ref().map(KernelContext::enter);
+                    if let Some(ref c) = parent_ctx {
+                        c.modules().sync_active_guest_static_tls();
+                    }
                     // SAFETY: `state.callback` is a guest `PTP_TIMER_CALLBACK`.
                     let cb: unsafe extern "win64" fn(usize, usize, usize) =
                         unsafe { std::mem::transmute(state.callback) };
@@ -384,10 +430,10 @@ pub unsafe extern "win64" fn win64_set_threadpool_wait(
         let mut count = state.in_flight.lock().unwrap_or_else(|e| e.into_inner());
         *count += 1;
     }
-    let ctx = KernelContext::current();
+    let parent_ctx = KernelContext::current();
     std::thread::spawn(move || {
         let deadline = timeout.map(|d| Instant::now() + d);
-        let wait_result = if let Some(ref c) = ctx {
+        let wait_result = if let Some(ref c) = parent_ctx {
             loop {
                 if state.cancelled.load(Ordering::Acquire)
                     || state.generation.load(Ordering::Acquire) != generation
@@ -420,7 +466,7 @@ pub unsafe extern "win64" fn win64_set_threadpool_wait(
         if !state.cancelled.load(Ordering::Acquire)
             && state.generation.load(Ordering::Acquire) == generation
         {
-            let _guard = ctx.as_ref().map(KernelContext::enter);
+            let _worker_ctx = parent_ctx.as_ref().map(WorkerContextGuard::enter);
             // SAFETY: `state.callback` is a guest `PTP_WAIT_CALLBACK`.
             let cb: unsafe extern "win64" fn(usize, usize, usize, u32) =
                 unsafe { std::mem::transmute(state.callback) };
@@ -488,9 +534,14 @@ pub extern "win64" fn win64_queue_user_work_item(
         set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
-    let ctx = KernelContext::current();
+    if crate::trace::hle_trace_stderr_enabled() {
+        crate::trace::record_hle_call(format!(
+            "QueueUserWorkItem(fn={function:#x}, ctx={context:#x}) -> 1"
+        ));
+    }
+    let parent_ctx = KernelContext::current();
     std::thread::spawn(move || {
-        let _guard = ctx.as_ref().map(KernelContext::enter);
+        let _worker_ctx = parent_ctx.as_ref().map(WorkerContextGuard::enter);
         // SAFETY: `function` is a guest `LPTHREAD_START_ROUTINE`.
         let cb: unsafe extern "win64" fn(usize) -> u32 = unsafe { std::mem::transmute(function) };
         let _ = unsafe { cb(context) };
