@@ -1007,3 +1007,273 @@ fn threadpool_work_and_queue_user_work_item_propagate_kernel_context() {
     assert_eq!(quwi_state.seen.load(Ordering::SeqCst), 1);
     let _ = ctx.close_handle(done_event);
 }
+
+fn build_tls_callback_pe64() -> Vec<u8> {
+    use nyxia_hle::pe::{
+        IMAGE_DIRECTORY_ENTRY_BASERELOC, IMAGE_DIRECTORY_ENTRY_IMPORT, IMAGE_DIRECTORY_ENTRY_TLS,
+        IMAGE_FILE_MACHINE_AMD64, IMAGE_NT_OPTIONAL_HDR64_MAGIC, IMAGE_SCN_MEM_EXECUTE,
+        IMAGE_SCN_MEM_READ, IMAGE_SCN_MEM_WRITE,
+    };
+
+    const IMAGE_SCN_CNT_CODE: u32 = 0x0000_0020;
+    const IMAGE_SCN_CNT_INITIALIZED_DATA: u32 = 0x0000_0040;
+
+    const IMAGE_BASE: u64 = 0x1_C000_0000;
+    const TEXT_RVA: u32 = 0x1000;
+    const RDATA_RVA: u32 = 0x2000;
+    const RELOC_RVA: u32 = 0x3000;
+    const FILE_SIZE: usize = 0xA00; // headers 0x200, .text 0x200..0x400, .rdata 0x400..0x800, .reloc 0x800..0xA00
+
+    let mut img = vec![0u8; FILE_SIZE];
+    // DOS header
+    img[0..2].copy_from_slice(&0x5A4Du16.to_le_bytes());
+    img[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+    // PE signature + COFF header
+    img[0x80..0x84].copy_from_slice(b"PE\0\0");
+    let coff = 0x84;
+    img[coff..coff + 2].copy_from_slice(&IMAGE_FILE_MACHINE_AMD64.to_le_bytes());
+    img[coff + 2..coff + 4].copy_from_slice(&3u16.to_le_bytes()); // 3 sections
+    img[coff + 16..coff + 18].copy_from_slice(&240u16.to_le_bytes());
+    img[coff + 18..coff + 20].copy_from_slice(&0x0022u16.to_le_bytes());
+
+    // Optional header PE32+
+    let opt = 0x98;
+    img[opt..opt + 2].copy_from_slice(&IMAGE_NT_OPTIONAL_HDR64_MAGIC.to_le_bytes());
+    img[opt + 16..opt + 20].copy_from_slice(&(TEXT_RVA + 0x20).to_le_bytes()); // AddressOfEntryPoint (`ret`)
+    img[opt + 24..opt + 32].copy_from_slice(&IMAGE_BASE.to_le_bytes());
+    img[opt + 32..opt + 36].copy_from_slice(&0x1000u32.to_le_bytes()); // SectionAlignment
+    img[opt + 36..opt + 40].copy_from_slice(&0x0200u32.to_le_bytes()); // FileAlignment
+    img[opt + 56..opt + 60].copy_from_slice(&0x4000u32.to_le_bytes()); // SizeOfImage
+    img[opt + 60..opt + 64].copy_from_slice(&0x0200u32.to_le_bytes()); // SizeOfHeaders
+    img[opt + 68..opt + 70].copy_from_slice(&3u16.to_le_bytes());
+    img[opt + 108..opt + 112].copy_from_slice(&16u32.to_le_bytes());
+
+    // Data directories: IMPORT (1), BASERELOC (5), TLS (9)
+    let dd = opt + 112;
+    let import_desc_rva = RDATA_RVA + 0x40;
+    img[dd + IMAGE_DIRECTORY_ENTRY_IMPORT * 8..dd + IMAGE_DIRECTORY_ENTRY_IMPORT * 8 + 4]
+        .copy_from_slice(&import_desc_rva.to_le_bytes());
+    img[dd + IMAGE_DIRECTORY_ENTRY_IMPORT * 8 + 4..dd + IMAGE_DIRECTORY_ENTRY_IMPORT * 8 + 8]
+        .copy_from_slice(&40u32.to_le_bytes());
+
+    img[dd + IMAGE_DIRECTORY_ENTRY_BASERELOC * 8..dd + IMAGE_DIRECTORY_ENTRY_BASERELOC * 8 + 4]
+        .copy_from_slice(&RELOC_RVA.to_le_bytes());
+    img[dd + IMAGE_DIRECTORY_ENTRY_BASERELOC * 8 + 4..dd + IMAGE_DIRECTORY_ENTRY_BASERELOC * 8 + 8]
+        .copy_from_slice(&16u32.to_le_bytes());
+
+    img[dd + IMAGE_DIRECTORY_ENTRY_TLS * 8..dd + IMAGE_DIRECTORY_ENTRY_TLS * 8 + 4]
+        .copy_from_slice(&RDATA_RVA.to_le_bytes());
+    img[dd + IMAGE_DIRECTORY_ENTRY_TLS * 8 + 4..dd + IMAGE_DIRECTORY_ENTRY_TLS * 8 + 8]
+        .copy_from_slice(&40u32.to_le_bytes());
+
+    // Section headers
+    let write_sec = |buf: &mut [u8], idx: usize, name: &[u8; 8], va: u32, raw: u32, chars: u32| {
+        let off = opt + 240 + idx * 40;
+        buf[off..off + 8].copy_from_slice(name);
+        buf[off + 8..off + 12].copy_from_slice(&0x200u32.to_le_bytes());
+        buf[off + 12..off + 16].copy_from_slice(&va.to_le_bytes());
+        buf[off + 16..off + 20].copy_from_slice(&0x200u32.to_le_bytes());
+        buf[off + 20..off + 24].copy_from_slice(&raw.to_le_bytes());
+        buf[off + 36..off + 40].copy_from_slice(&chars.to_le_bytes());
+    };
+    write_sec(
+        &mut img,
+        0,
+        b".text\0\0\0",
+        TEXT_RVA,
+        0x200,
+        IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ,
+    );
+    write_sec(
+        &mut img,
+        1,
+        b".rdata\0\0",
+        RDATA_RVA,
+        0x400,
+        IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE,
+    );
+    write_sec(
+        &mut img,
+        2,
+        b".reloc\0\0",
+        RELOC_RVA,
+        0x800,
+        IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ,
+    );
+
+    // .rdata layout (file offset 0x400, RVA 0x2000):
+    // 0x00..0x28: IMAGE_TLS_DIRECTORY64
+    //   +16: AddressOfIndex (RVA 0x2028)
+    //   +24: AddressOfCallBacks (RVA 0x2030)
+    // 0x28..0x30: AddressOfIndex u32 + pad
+    // 0x30..0x40: Callback array [VA(TEXT_RVA), 0]
+    // 0x40..0x68: IMAGE_IMPORT_DESCRIPTOR (20 bytes + 20 bytes null)
+    // 0x70..0x80: INT [RVA 0x2090, 0]
+    // 0x80..0x90: IAT [RVA 0x2090, 0]
+    // 0x90..0xB0: Hint/Name "tp_tls_cb\0"
+    // 0xB0..0xC0: DLL Name "tp_tls_host.dll\0"
+    let rdata = 0x400;
+    let addr_of_index_va = IMAGE_BASE + u64::from(RDATA_RVA + 0x28);
+    let addr_of_cbs_va = IMAGE_BASE + u64::from(RDATA_RVA + 0x30);
+    let tls_cb_va = IMAGE_BASE + u64::from(TEXT_RVA);
+    img[rdata + 16..rdata + 24].copy_from_slice(&addr_of_index_va.to_le_bytes());
+    img[rdata + 24..rdata + 32].copy_from_slice(&addr_of_cbs_va.to_le_bytes());
+    img[rdata + 0x30..rdata + 0x38].copy_from_slice(&tls_cb_va.to_le_bytes());
+
+    let int_rva = RDATA_RVA + 0x70;
+    let iat_rva = RDATA_RVA + 0x80;
+    let hint_rva = RDATA_RVA + 0x90;
+    let dll_rva = RDATA_RVA + 0xB0;
+    img[rdata + 0x40..rdata + 0x44].copy_from_slice(&int_rva.to_le_bytes());
+    img[rdata + 0x4C..rdata + 0x50].copy_from_slice(&dll_rva.to_le_bytes());
+    img[rdata + 0x50..rdata + 0x54].copy_from_slice(&iat_rva.to_le_bytes());
+    img[rdata + 0x70..rdata + 0x78].copy_from_slice(&u64::from(hint_rva).to_le_bytes());
+    img[rdata + 0x80..rdata + 0x88].copy_from_slice(&u64::from(hint_rva).to_le_bytes());
+    img[rdata + 0x92..rdata + 0x9C].copy_from_slice(b"tp_tls_cb\0");
+    img[rdata + 0xB0..rdata + 0xC0].copy_from_slice(b"tp_tls_host.dll\0");
+
+    // .text (file 0x200, RVA 0x1000):
+    // 0x00: sub rsp, 0x28; call [rip + disp32 -> IAT]; add rsp, 0x28; ret
+    // 0x20: ret (entry point)
+    let text = 0x200;
+    let call_next_rip = TEXT_RVA + 4 + 6;
+    let disp = (iat_rva as i32) - (call_next_rip as i32);
+    img[text..text + 4].copy_from_slice(&[0x48, 0x83, 0xEC, 0x28]);
+    img[text + 4..text + 6].copy_from_slice(&[0xFF, 0x15]);
+    img[text + 6..text + 10].copy_from_slice(&disp.to_le_bytes());
+    img[text + 10..text + 15].copy_from_slice(&[0x48, 0x83, 0xC4, 0x28, 0xC3]);
+    img[text + 0x20] = 0xC3;
+
+    // .reloc (file 0x800, RVA 0x3000): single block for page RDATA_RVA (0x2000)
+    // Entries: 0x2010 (AddressOfIndex), 0x2018 (AddressOfCallBacks), 0x2030 (callback VA), 0x0000 (pad)
+    let reloc = 0x800;
+    img[reloc..reloc + 4].copy_from_slice(&RDATA_RVA.to_le_bytes());
+    img[reloc + 4..reloc + 8].copy_from_slice(&16u32.to_le_bytes());
+    img[reloc + 8..reloc + 10].copy_from_slice(&(0xA000u16 | 0x0010).to_le_bytes());
+    img[reloc + 10..reloc + 12].copy_from_slice(&(0xA000u16 | 0x0018).to_le_bytes());
+    img[reloc + 12..reloc + 14].copy_from_slice(&(0xA000u16 | 0x0030).to_le_bytes());
+    img[reloc + 14..reloc + 16].copy_from_slice(&0u16.to_le_bytes());
+
+    img
+}
+
+#[test]
+fn threadpool_work_and_queue_user_work_item_dispatch_static_tls_callbacks() {
+    use std::sync::Mutex;
+
+    static TLS_EVENTS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+    unsafe extern "win64" fn tp_tls_cb(_hinst: usize, reason: u32, _reserved: usize) {
+        TLS_EVENTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(reason);
+    }
+
+    TLS_EVENTS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+
+    let dir = TempDir::new("tp-tls");
+    let pe_bytes = build_tls_callback_pe64();
+    fs::write(dir.0.join("tp_tls.exe"), &pe_bytes).unwrap();
+
+    let vfs = Arc::new(LooseDirVfs::open(&dir.0).unwrap());
+    let ctx = KernelContext::new(vfs, Arc::from(default_memory()), Arc::from(default_clock()));
+    ctx.modules().register_export(
+        "tp_tls_host.dll",
+        "tp_tls_cb",
+        tp_tls_cb as *const () as usize,
+    );
+    let _guard = KernelContext::enter(&ctx);
+    unsafe { ctx.load_module("tp_tls.exe", None).unwrap() };
+
+    // Clear DLL_PROCESS_ATTACH (1).
+    {
+        let mut events = TLS_EVENTS.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(*events, vec![1]);
+        events.clear();
+    }
+
+    let reg = make_registry();
+    let create_work: extern "win64" fn(usize, usize, *const c_void) -> usize =
+        unsafe { std::mem::transmute(resolve_fn(&reg, "kernel32", "CreateThreadpoolWork")) };
+    let submit_work: extern "win64" fn(usize) =
+        unsafe { std::mem::transmute(resolve_fn(&reg, "kernel32", "SubmitThreadpoolWork")) };
+    let wait_work: extern "win64" fn(usize, i32) = unsafe {
+        std::mem::transmute(resolve_fn(
+            &reg,
+            "kernel32",
+            "WaitForThreadpoolWorkCallbacks",
+        ))
+    };
+    let close_work: extern "win64" fn(usize) =
+        unsafe { std::mem::transmute(resolve_fn(&reg, "kernel32", "CloseThreadpoolWork")) };
+    let queue_user_work_item: extern "win64" fn(usize, usize, u32) -> i32 =
+        unsafe { std::mem::transmute(resolve_fn(&reg, "kernel32", "QueueUserWorkItem")) };
+
+    // 1. SubmitThreadpoolWork must trigger DLL_THREAD_ATTACH (2) and DLL_THREAD_DETACH (3).
+    let tp_seen = AtomicU32::new(0);
+    let wk = create_work(
+        tp_work_check_ctx as *const () as usize,
+        (&raw const tp_seen) as usize,
+        std::ptr::null(),
+    );
+    assert_ne!(wk, 0);
+    submit_work(wk);
+    wait_work(wk, 0);
+    close_work(wk);
+    assert_eq!(tp_seen.load(Ordering::SeqCst), 1);
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        let len = TLS_EVENTS.lock().unwrap_or_else(|e| e.into_inner()).len();
+        if len >= 2 || std::time::Instant::now() >= deadline {
+            break;
+        }
+        std::thread::yield_now();
+    }
+    {
+        let mut events = TLS_EVENTS.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(
+            *events,
+            vec![2, 3],
+            "SubmitThreadpoolWork must dispatch DLL_THREAD_ATTACH (2) and DLL_THREAD_DETACH (3)"
+        );
+        events.clear();
+    }
+
+    // 2. QueueUserWorkItem must also trigger DLL_THREAD_ATTACH (2) and DLL_THREAD_DETACH (3).
+    let done_event = ctx.create_event(true, false);
+    let quwi_state = QuwiCheckState {
+        seen: AtomicU32::new(0),
+        done_event,
+    };
+    assert_ne!(
+        queue_user_work_item(
+            quwi_check_ctx as *const () as usize,
+            (&raw const quwi_state) as usize,
+            0,
+        ),
+        0
+    );
+    assert_eq!(ctx.wait_for_single_object(done_event, 5_000), 0);
+    assert_eq!(quwi_state.seen.load(Ordering::SeqCst), 1);
+    let _ = ctx.close_handle(done_event);
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        let len = TLS_EVENTS.lock().unwrap_or_else(|e| e.into_inner()).len();
+        if len >= 2 || std::time::Instant::now() >= deadline {
+            break;
+        }
+        std::thread::yield_now();
+    }
+    {
+        let events = TLS_EVENTS.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(
+            *events,
+            vec![2, 3],
+            "QueueUserWorkItem must dispatch DLL_THREAD_ATTACH (2) and DLL_THREAD_DETACH (3)"
+        );
+    }
+
+    unsafe { ctx.unload_modules() };
+}

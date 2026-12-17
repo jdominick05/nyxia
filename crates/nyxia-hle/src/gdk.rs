@@ -11,39 +11,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::exports::ExportRegistry;
-use crate::kernel::{KernelContext, KernelGuard};
-use crate::tls::GuestStaticTlsGuard;
-
-struct TlsExitNotifier(Arc<KernelContext>);
-
-impl Drop for TlsExitNotifier {
-    fn drop(&mut self) {
-        self.0.modules().sync_active_guest_static_tls();
-        // SAFETY: `notify_thread_tls(false)` runs while KernelContext and static TLS are active.
-        unsafe { self.0.modules().notify_thread_tls(false) };
-    }
-}
-
-struct WorkerContextGuard {
-    _tls_exit: TlsExitNotifier,
-    _tls_guard: Option<GuestStaticTlsGuard>,
-    _kernel_guard: KernelGuard,
-}
-
-impl WorkerContextGuard {
-    fn enter(ctx: &Arc<KernelContext>) -> Self {
-        let kernel_guard = KernelContext::enter(ctx);
-        let tls_guard = ctx.modules().enter_guest_static_tls().ok();
-        ctx.modules().sync_active_guest_static_tls();
-        // SAFETY: `notify_thread_tls(true)` runs after entering KernelContext and static TLS.
-        unsafe { ctx.modules().notify_thread_tls(true) };
-        Self {
-            _tls_exit: TlsExitNotifier(Arc::clone(ctx)),
-            _tls_guard: tls_guard,
-            _kernel_guard: kernel_guard,
-        }
-    }
-}
+use crate::kernel::{KernelContext, WorkerContextGuard};
 
 /// `S_OK` (`0`).
 pub const S_OK: i32 = 0;

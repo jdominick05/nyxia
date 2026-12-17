@@ -8,41 +8,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::exports::ExportRegistry;
 use crate::kernel::{
-    ERROR_INVALID_PARAMETER, ERROR_SUCCESS, KernelContext, KernelGuard, WAIT_OBJECT_0,
-    WAIT_TIMEOUT, set_last_error,
+    ERROR_INVALID_PARAMETER, ERROR_SUCCESS, KernelContext, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    WorkerContextGuard, set_last_error,
 };
-use crate::tls::GuestStaticTlsGuard;
-
-struct TlsExitNotifier(Arc<KernelContext>);
-
-impl Drop for TlsExitNotifier {
-    fn drop(&mut self) {
-        self.0.modules().sync_active_guest_static_tls();
-        // SAFETY: `notify_thread_tls(false)` runs while KernelContext and static TLS are active.
-        unsafe { self.0.modules().notify_thread_tls(false) };
-    }
-}
-
-struct WorkerContextGuard {
-    _tls_exit: TlsExitNotifier,
-    _tls_guard: Option<GuestStaticTlsGuard>,
-    _kernel_guard: KernelGuard,
-}
-
-impl WorkerContextGuard {
-    fn enter(ctx: &Arc<KernelContext>) -> Self {
-        let kernel_guard = KernelContext::enter(ctx);
-        let tls_guard = ctx.modules().enter_guest_static_tls().ok();
-        ctx.modules().sync_active_guest_static_tls();
-        // SAFETY: `notify_thread_tls(true)` runs after entering KernelContext and static TLS.
-        unsafe { ctx.modules().notify_thread_tls(true) };
-        Self {
-            _tls_exit: TlsExitNotifier(Arc::clone(ctx)),
-            _tls_guard: tls_guard,
-            _kernel_guard: kernel_guard,
-        }
-    }
-}
 
 const FILETIME_UNIX_DIFF_100NS: u64 = 116_444_736_000_000_000;
 

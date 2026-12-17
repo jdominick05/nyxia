@@ -1159,6 +1159,7 @@ fn xmem_virtual_alloc_normalizes_xbox_protection_flags_and_decommits_bitset() {
     const MEM_RESERVE: u32 = 0x2000;
     const MEM_DECOMMIT: u32 = 0x4000;
     const MEM_RELEASE: u32 = 0x8000;
+    const PAGE_NOACCESS: u32 = 0x01;
     const PAGE_READWRITE: u32 = 0x04;
     const PAGE_WRITECOPY: u32 = 0x08;
     const PAGE_EXECUTE_WRITECOPY: u32 = 0x80;
@@ -1250,6 +1251,108 @@ fn xmem_virtual_alloc_normalizes_xbox_protection_flags_and_decommits_bitset() {
         assert_eq!(decommit_mbi.state, MEM_RESERVE);
         assert_eq!(decommit_mbi.base_address, base as usize);
         assert!(decommit_mbi.region_size >= RESERVE_SIZE);
+
+        // Verify PAGE_NOACCESS with Win32 modifiers / Xbox upper bits stays PAGE_NOACCESS on commit.
+        let noaccess_page = base.cast::<u8>().add(30 * 4096);
+        let noaccess_ptr = xmem_valloc(
+            noaccess_page.cast(),
+            4096,
+            MEM_COMMIT,
+            PAGE_NOACCESS | PAGE_GUARD,
+        );
+        assert_eq!(noaccess_ptr, noaccess_page.cast());
+        let mut noaccess_mbi = TestMemoryBasicInformation::default();
+        assert_eq!(
+            xmem_vquery(
+                noaccess_page.cast_const().cast(),
+                &mut noaccess_mbi,
+                std::mem::size_of::<TestMemoryBasicInformation>(),
+            ),
+            std::mem::size_of::<TestMemoryBasicInformation>()
+        );
+        assert_eq!(noaccess_mbi.state, MEM_COMMIT);
+        assert_eq!(noaccess_mbi.protect, PAGE_NOACCESS);
+
+        let noaccess_xbox_page = base.cast::<u8>().add(32 * 4096);
+        let noaccess_xbox_ptr =
+            xmem_valloc(noaccess_xbox_page.cast(), 4096, MEM_COMMIT, 0x2040_0001);
+        assert_eq!(noaccess_xbox_ptr, noaccess_xbox_page.cast());
+        let mut noaccess_xbox_mbi = TestMemoryBasicInformation::default();
+        assert_eq!(
+            xmem_vquery(
+                noaccess_xbox_page.cast_const().cast(),
+                &mut noaccess_xbox_mbi,
+                std::mem::size_of::<TestMemoryBasicInformation>(),
+            ),
+            std::mem::size_of::<TestMemoryBasicInformation>()
+        );
+        assert_eq!(noaccess_xbox_mbi.state, MEM_COMMIT);
+        assert_eq!(noaccess_xbox_mbi.protect, PAGE_NOACCESS);
+
+        // Commit and decommit a range crossing a 64-page bitset word boundary (pages 60..130).
+        const PAGE_SIZE: usize = 4096;
+        let span_base = base.cast::<u8>().add(60 * PAGE_SIZE);
+        let span_size = 70 * PAGE_SIZE;
+        let span_committed = xmem_valloc(span_base.cast(), span_size, MEM_COMMIT, PAGE_READWRITE);
+        assert_eq!(span_committed, span_base.cast());
+
+        for (page, expected_state, expected_base, expected_size) in [
+            (
+                59,
+                MEM_RESERVE,
+                base as usize + 33 * PAGE_SIZE,
+                27 * PAGE_SIZE,
+            ),
+            (60, MEM_COMMIT, span_base as usize, span_size),
+            (64, MEM_COMMIT, span_base as usize, span_size),
+            (127, MEM_COMMIT, span_base as usize, span_size),
+            (129, MEM_COMMIT, span_base as usize, span_size),
+            (
+                130,
+                MEM_RESERVE,
+                base.cast::<u8>().add(130 * PAGE_SIZE) as usize,
+                RESERVE_SIZE - 130 * PAGE_SIZE,
+            ),
+        ] {
+            let mut q = TestMemoryBasicInformation::default();
+            assert_eq!(
+                xmem_vquery(
+                    base.cast::<u8>().add(page * PAGE_SIZE).cast_const().cast(),
+                    &mut q,
+                    std::mem::size_of::<TestMemoryBasicInformation>(),
+                ),
+                std::mem::size_of::<TestMemoryBasicInformation>()
+            );
+            assert_eq!(q.state, expected_state, "page {page} state after commit");
+            assert_eq!(
+                q.base_address, expected_base,
+                "page {page} base after commit"
+            );
+            assert!(
+                q.region_size >= expected_size,
+                "page {page} region_size {} < {expected_size}",
+                q.region_size
+            );
+        }
+
+        assert!(ctx.virtual_free(span_base as usize, span_size, MEM_DECOMMIT));
+        for page in [59, 60, 64, 127, 129, 130] {
+            let mut q = TestMemoryBasicInformation::default();
+            assert_eq!(
+                xmem_vquery(
+                    base.cast::<u8>().add(page * PAGE_SIZE).cast_const().cast(),
+                    &mut q,
+                    std::mem::size_of::<TestMemoryBasicInformation>(),
+                ),
+                std::mem::size_of::<TestMemoryBasicInformation>()
+            );
+            assert_eq!(q.state, MEM_RESERVE, "page {page} state after decommit");
+            assert_eq!(
+                q.base_address,
+                base as usize + 33 * PAGE_SIZE,
+                "page {page} base after decommit"
+            );
+        }
 
         assert!(ctx.virtual_free(base as usize, 0, MEM_RELEASE));
     }

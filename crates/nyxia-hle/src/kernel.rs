@@ -25,7 +25,7 @@ use crate::heap::HeapManager;
 use crate::loader::{LoadOptions, LoadedImage};
 use crate::modules::ModuleManager;
 use crate::pe::ImportSymbol;
-use crate::tls::{TLS_OUT_OF_INDEXES, TlsManager};
+use crate::tls::{GuestStaticTlsGuard, TLS_OUT_OF_INDEXES, TlsManager};
 
 /// Win32 `ERROR_SUCCESS`.
 pub const ERROR_SUCCESS: u32 = 0;
@@ -279,6 +279,40 @@ impl Drop for KernelGuard {
         ACTIVE_KERNEL.with(|stack| {
             let _ = stack.borrow_mut().pop();
         });
+    }
+}
+
+struct TlsExitNotifier(Arc<KernelContext>);
+
+impl Drop for TlsExitNotifier {
+    fn drop(&mut self) {
+        self.0.modules().sync_active_guest_static_tls();
+        // SAFETY: `notify_thread_tls(false)` runs while KernelContext and static TLS are active.
+        unsafe { self.0.modules().notify_thread_tls(false) };
+    }
+}
+
+/// Scoped worker-thread guard that enters [`KernelContext`], binds guest static TLS,
+/// dispatches `DLL_THREAD_ATTACH`, and dispatches `DLL_THREAD_DETACH` on drop before
+/// tearing down static TLS or the kernel context.
+pub(crate) struct WorkerContextGuard {
+    _tls_exit: TlsExitNotifier,
+    _tls_guard: Option<GuestStaticTlsGuard>,
+    _kernel_guard: KernelGuard,
+}
+
+impl WorkerContextGuard {
+    pub(crate) fn enter(ctx: &Arc<KernelContext>) -> Self {
+        let kernel_guard = KernelContext::enter(ctx);
+        let tls_guard = ctx.modules().enter_guest_static_tls().ok();
+        ctx.modules().sync_active_guest_static_tls();
+        // SAFETY: `notify_thread_tls(true)` runs after entering KernelContext and static TLS.
+        unsafe { ctx.modules().notify_thread_tls(true) };
+        Self {
+            _tls_exit: TlsExitNotifier(Arc::clone(ctx)),
+            _tls_guard: tls_guard,
+            _kernel_guard: kernel_guard,
+        }
     }
 }
 
@@ -3131,6 +3165,11 @@ pub mod abi {
         };
         if ctx.tls.set_value(dw_tls_index, lp_tls_value) {
             set_last_error(ERROR_SUCCESS);
+            if crate::trace::should_trace_capped_hle_call() {
+                crate::trace::record_hle_call(format!(
+                    "TlsSetValue(idx={dw_tls_index:#x}, val={lp_tls_value:#x}) -> 1"
+                ));
+            }
             1
         } else {
             set_last_error(ERROR_INVALID_PARAMETER);
@@ -3521,15 +3560,21 @@ pub mod abi {
 
     /// Win64 ABI thunk for `HeapCreate`.
     pub extern "win64" fn win64_heap_create(
-        _fl_options: u32,
-        _dw_initial_size: usize,
-        _dw_maximum_size: usize,
+        fl_options: u32,
+        dw_initial_size: usize,
+        dw_maximum_size: usize,
     ) -> usize {
         let Some(ctx) = active_ctx() else {
             return 0;
         };
         set_last_error(ERROR_SUCCESS);
-        ctx.heap.create_heap()
+        let heap = ctx.heap.create_heap();
+        if crate::trace::hle_trace_stderr_enabled() {
+            crate::trace::record_hle_call(format!(
+                "HeapCreate(flags={fl_options:#x}, init={dw_initial_size}, max={dw_maximum_size}) -> {heap:#x}"
+            ));
+        }
+        heap
     }
 
     /// Win64 ABI thunk for `HeapDestroy`.
@@ -3556,6 +3601,11 @@ pub mod abi {
             set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         } else {
             set_last_error(ERROR_SUCCESS);
+        }
+        if crate::trace::should_trace_capped_hle_call() {
+            crate::trace::record_hle_call(format!(
+                "HeapAlloc(heap={h_heap:#x}, flags={dw_flags:#x}, bytes={dw_bytes}) -> {ptr:#x}"
+            ));
         }
         ptr
     }
@@ -3949,6 +3999,12 @@ pub mod abi {
             std::ptr::write_bytes(lp_startup_info, 0, 104);
             *(lp_startup_info as *mut u32) = 104;
         }
+        if crate::trace::hle_trace_stderr_enabled() {
+            crate::trace::record_hle_call(format!(
+                "GetStartupInfoW(lp={:#x})",
+                lp_startup_info as usize
+            ));
+        }
     }
 
     /// Win64 ABI thunk for `kernel32!GetSystemTimeAsFileTime`.
@@ -3998,8 +4054,15 @@ pub mod abi {
         let Some(ctx) = active_ctx() else {
             return 0;
         };
-        ctx.unhandled_exception_filter
-            .swap(lp_top_level_exception_filter, Ordering::AcqRel)
+        let prev = ctx
+            .unhandled_exception_filter
+            .swap(lp_top_level_exception_filter, Ordering::AcqRel);
+        if crate::trace::hle_trace_stderr_enabled() {
+            crate::trace::record_hle_call(format!(
+                "SetUnhandledExceptionFilter(filter={lp_top_level_exception_filter:#x}) -> {prev:#x}"
+            ));
+        }
+        prev
     }
 
     /// Win64 ABI thunk for `kernel32!UnhandledExceptionFilter`.
@@ -4135,6 +4198,11 @@ pub mod abi {
             .unwrap_or_else(|e| e.into_inner())
             .insert((tid, dw_fls_index), lp_fls_data);
         set_last_error(ERROR_SUCCESS);
+        if crate::trace::should_trace_capped_hle_call() {
+            crate::trace::record_hle_call(format!(
+                "FlsSetValue(idx={dw_fls_index:#x}, val={lp_fls_data:#x}) -> 1"
+            ));
+        }
         1
     }
 
