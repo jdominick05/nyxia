@@ -1330,6 +1330,8 @@ impl KernelContext {
                 cfg,
                 Box::new(move || {
                     let _kernel_guard = KernelContext::enter(&ctx_child);
+                    // Snapshots static-TLS modules loaded at thread start; modules loaded later
+                    // require a nested `enter_guest_static_tls` guard on the accessing thread.
                     let _tls_guard = ctx_child.modules.enter_guest_static_tls().ok();
                     let _cleanup = ThreadCleanup {
                         ctx: Arc::clone(&ctx_child),

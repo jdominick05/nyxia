@@ -203,6 +203,13 @@ impl LoadedImage {
     /// Execute the mapped PE32+ entry point using the Win64 calling convention
     /// (`extern "win64" fn(u64) -> u64`).
     ///
+    /// Automatically installs a [`GuestStaticTlsGuard`](crate::GuestStaticTlsGuard) for the
+    /// active [`KernelContext`](crate::KernelContext)'s currently loaded static-TLS modules
+    /// (snapshotted at entry; modules loaded later via `LoadLibrary` require a fresh nested
+    /// `enter_guest_static_tls` guard). If called without an active `KernelContext` on an
+    /// image with a static TLS template, `AddressOfIndex` must already hold a valid assigned
+    /// guest slot index (`>= GUEST_STATIC_TLS_BASE_INDEX` and `< MAX_STATIC_TLS_SLOTS`).
+    ///
     /// # Safety
     ///
     /// The caller must ensure:
@@ -223,6 +230,13 @@ impl LoadedImage {
             let slot_idx = unsafe {
                 std::ptr::read_unaligned((self.base() + tpl.address_of_index_rva) as *const u32)
             };
+            if slot_idx < crate::tls::GUEST_STATIC_TLS_BASE_INDEX
+                || (slot_idx as usize) >= crate::tls::MAX_STATIC_TLS_SLOTS
+            {
+                return Err(HleError::BoundsViolation(format!(
+                    "unassigned or out-of-range static TLS index ({slot_idx}) without active KernelContext"
+                )));
+            }
             Some(crate::tls::GuestStaticTlsGuard::enter(&[(
                 slot_idx,
                 tpl.clone(),

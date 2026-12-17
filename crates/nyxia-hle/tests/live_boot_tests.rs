@@ -1200,3 +1200,31 @@ fn static_tls_rejects_oversized_zero_fill_with_bounds_violation() {
     .unwrap_err();
     assert!(matches!(err, HleError::BoundsViolation(_)));
 }
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[test]
+fn call_entry_without_kernel_context_rejects_unpatched_and_oversized_tls_index() {
+    let mut exe = PeBuilder::new(0x1_4000_0000, false);
+    exe.add_static_tls(&[1, 2, 3, 4], 16, 0x0050_0000);
+    let entry_rva = exe.write_text_at(0, &[0xC3]);
+    exe.set_entry_point(entry_rva);
+    let exe_bytes = exe.finish();
+
+    let mem: Arc<dyn HostMemory> = Arc::from(default_memory());
+    let img = nyxia_hle::PeLoader::load_bytes(
+        &exe_bytes,
+        mem,
+        &make_test_exports(),
+        LoadOptions::default(),
+    )
+    .unwrap();
+
+    // Unpatched slot (0) must fail closed without touching host slot 0.
+    let err_unpatched = unsafe { img.call_entry_u64(0) }.unwrap_err();
+    assert!(matches!(err_unpatched, HleError::BoundsViolation(_)));
+
+    // Oversized slot (0xFFFF_FFFF) must fail closed without aborting.
+    img.write_static_tls_index(0xFFFF_FFFF).unwrap();
+    let err_oversized = unsafe { img.call_entry_u64(0) }.unwrap_err();
+    assert!(matches!(err_oversized, HleError::BoundsViolation(_)));
+}

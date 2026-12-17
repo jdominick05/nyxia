@@ -320,6 +320,9 @@ pub const GUEST_STATIC_TLS_BASE_INDEX: u32 = 32;
 /// guest module's static TLS block (16 MiB).
 pub const MAX_STATIC_TLS_BLOCK_SIZE: usize = 16 * 1024 * 1024;
 
+/// Maximum permitted `gs:[0x58]` table length for guest static TLS guards.
+pub const MAX_STATIC_TLS_SLOTS: usize = 4096;
+
 /// Extracted PE32+ static TLS template from `IMAGE_TLS_DIRECTORY64`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StaticTlsTemplate {
@@ -571,7 +574,8 @@ mod win_tls {
     use std::cell::Cell;
 
     use super::{
-        AlignedTlsBlock, GuestStaticTlsGuard, MAX_STATIC_TLS_BLOCK_SIZE, StaticTlsTemplate,
+        AlignedTlsBlock, GUEST_STATIC_TLS_BASE_INDEX, GuestStaticTlsGuard,
+        MAX_STATIC_TLS_BLOCK_SIZE, MAX_STATIC_TLS_SLOTS, StaticTlsTemplate,
     };
     use crate::error::{HleError, HleResult};
 
@@ -676,6 +680,14 @@ mod win_tls {
         let Some(max_guest_index) = templates.iter().map(|(idx, _)| *idx as usize).max() else {
             return Ok(GuestStaticTlsGuard::inert());
         };
+        if let Some((bad_idx, _)) = templates
+            .iter()
+            .find(|(idx, _)| *idx < GUEST_STATIC_TLS_BASE_INDEX)
+        {
+            return Err(HleError::BoundsViolation(format!(
+                "guest static TLS index ({bad_idx}) is below GUEST_STATIC_TLS_BASE_INDEX ({GUEST_STATIC_TLS_BASE_INDEX})"
+            )));
+        }
 
         // SAFETY: Reads current thread's `gs:[0x58]` on Windows x86_64.
         let old_ptr = unsafe { read_gs_tls_pointer() };
@@ -686,7 +698,17 @@ mod win_tls {
             probe_host_tls_slot_count(old_ptr)
         };
 
-        let table_len = (max_guest_index + 1).max(copy_slots);
+        let table_len = max_guest_index
+            .checked_add(1)
+            .ok_or_else(|| {
+                HleError::BoundsViolation("guest static TLS table length overflow".into())
+            })?
+            .max(copy_slots);
+        if table_len > MAX_STATIC_TLS_SLOTS {
+            return Err(HleError::BoundsViolation(format!(
+                "guest static TLS table length ({table_len}) exceeds maximum ({MAX_STATIC_TLS_SLOTS})"
+            )));
+        }
         let mut new_table = vec![std::ptr::null_mut::<u8>(); table_len].into_boxed_slice();
         if copy_slots > 0 && !old_ptr.is_null() {
             // SAFETY: `copy_slots` was bounds-checked against `ACTIVE_GUEST_TLS_LEN` or

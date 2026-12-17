@@ -246,7 +246,10 @@ impl ModuleManager {
     /// Install per-thread guest static TLS blocks into `gs:[0x58]` for all currently
     /// loaded guest modules that declare an `IMAGE_TLS_DIRECTORY64` template.
     ///
-    /// Preserves all host TLS slots and restores the previous `gs:[0x58]` pointer on [`Drop`].
+    /// Snapshots the currently loaded modules at entry; modules loaded later via
+    /// `LoadLibrary` are visible to subsequent or nested `enter_guest_static_tls` guards
+    /// (which preserve already-populated outer guest TLS blocks). Preserves all host TLS
+    /// slots and restores the previous `gs:[0x58]` pointer on [`Drop`].
     pub fn enter_guest_static_tls(&self) -> HleResult<GuestStaticTlsGuard> {
         let templates: Vec<(u32, StaticTlsTemplate)> = {
             let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
