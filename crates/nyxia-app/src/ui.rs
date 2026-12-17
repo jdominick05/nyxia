@@ -21,14 +21,19 @@ use crate::config::{
     self, ConfigStorageStatus, LibraryViewMode, NyxiaConfig, default_thread_count,
     resolve_portable_config_path,
 };
+use crate::demo3d::Demo3dSettings;
 use crate::jobs::{ActiveJobState, JobCompletion, JobManager};
 use crate::library::{
     self, EntryKind, LibraryEntry, LibraryKindFilter, VerifyStatus, format_iec_bytes,
     synthetic_showcase_entries,
 };
-use crate::runtime::{LaunchSession, RuntimeState};
+use crate::runtime::{DEMO_HEIGHT, DEMO_WIDTH, LaunchSession, RuntimeState};
 use crate::smoke::{SmokeReport, VulkanDeviceSummary};
 use crate::theme::{self, AnimatedButton, ButtonVariant, ThemeId, ThemePalette};
+use crate::upscale::{
+    FidelityFxProbeStatus, FrameCapMode, Fsr4Tier, UpscalerBackend, UpscalerQuality,
+    probe_fidelityfx_sdk,
+};
 
 /// Primary navigation tabs in the Nyxia desktop shell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,6 +86,7 @@ pub struct NyxiaApp {
     pub viewport_fps_ema: f32,
     pub last_frame_instant: Option<Instant>,
     pub show_runtime_logs: bool,
+    pub ffx_probe: FidelityFxProbeStatus,
 
     // Cover artwork state
     pub art_cache_dir: PathBuf,
@@ -166,6 +172,7 @@ impl NyxiaApp {
             viewport_fps_ema: 0.0,
             last_frame_instant: None,
             show_runtime_logs: false,
+            ffx_probe: probe_fidelityfx_sdk(),
             art_cache_dir: artwork::resolve_art_cache_dir(),
             art_textures: HashMap::new(),
             art_feedback: None,
@@ -219,6 +226,7 @@ impl NyxiaApp {
             default_threads: 8,
             align_4k: false,
             selected_device: 0,
+            ..NyxiaConfig::default()
         };
 
         let devices = vec![VulkanDeviceSummary {
@@ -271,6 +279,9 @@ impl NyxiaApp {
             viewport_fps_ema: 0.0,
             last_frame_instant: None,
             show_runtime_logs: false,
+            ffx_probe: FidelityFxProbeStatus::MissingSdk {
+                searched_dirs: vec![PathBuf::from("./fidelityfx")],
+            },
             art_cache_dir: PathBuf::from("./art-cache"),
             art_textures: HashMap::new(),
             art_feedback: None,
@@ -850,6 +861,13 @@ impl NyxiaApp {
                 if ui.add(accent_button("Run D3D12 Demo", palette)).clicked() && !self.deterministic
                 {
                     self.start_homebrew_demo();
+                }
+                if ui
+                    .add(accent_button("Run 3D Temporal Demo", palette))
+                    .clicked()
+                    && !self.deterministic
+                {
+                    self.start_homebrew_3d_demo();
                 }
             });
         });
@@ -2545,6 +2563,160 @@ impl NyxiaApp {
                     }
                 }
             });
+
+            ui.add_space(5.0);
+
+            // Card 4: Upscaling & Frame Generation (FidelityFX SDK 2.x)
+            theme::card_frame(palette)
+                .inner_margin(Margin::symmetric(13, 8))
+                .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                let active_adapter = self
+                    .devices
+                    .get(self.config.selected_device)
+                    .or_else(|| self.devices.first())
+                    .map(|d| d.name.as_str())
+                    .unwrap_or("Vulkan 1.3 Adapter");
+                let (_, fsr4_badge) = Fsr4Tier::classify(active_adapter);
+
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new("Upscaling & Frame Generation (FidelityFX)")
+                            .size(15.0)
+                            .strong()
+                            .color(palette.text_primary),
+                    );
+                    theme::pill_badge(
+                        ui,
+                        &fsr4_badge,
+                        palette.accent_soft_bg,
+                        palette.accent_soft,
+                        palette.border,
+                    );
+                    let sdk_ok = self.ffx_probe.is_available();
+                    theme::pill_badge(
+                        ui,
+                        &self.ffx_probe.summary(),
+                        if sdk_ok {
+                            palette.badge_ok_bg
+                        } else {
+                            palette.badge_warn_bg
+                        },
+                        if sdk_ok {
+                            palette.badge_ok_fg
+                        } else {
+                            palette.badge_warn_fg
+                        },
+                        palette.border,
+                    );
+                });
+                ui.add_space(6.0);
+
+                // Backend selector
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new("Backend:")
+                            .size(12.5)
+                            .strong()
+                            .color(palette.text_secondary),
+                    );
+                    for backend in UpscalerBackend::ALL {
+                        let selected = self.config.upscaler_backend == backend;
+                        let btn = if selected {
+                            accent_button(backend.label(), palette)
+                        } else {
+                            theme::animated_button(backend.label(), palette)
+                        };
+                        if ui.add(btn).clicked() && !self.deterministic {
+                            self.config.upscaler_backend = backend;
+                            self.persist_config();
+                        }
+                    }
+                });
+
+                ui.add_space(4.0);
+
+                // Quality preset selector
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new("Quality:")
+                            .size(12.5)
+                            .strong()
+                            .color(palette.text_secondary),
+                    );
+                    for quality in UpscalerQuality::ALL {
+                        let selected = self.config.upscaler_quality == quality;
+                        let btn = if selected {
+                            accent_button(quality.label(), palette)
+                        } else {
+                            theme::animated_button(quality.label(), palette)
+                        };
+                        if ui.add(btn).clicked() && !self.deterministic {
+                            self.config.upscaler_quality = quality;
+                            self.persist_config();
+                        }
+                    }
+                });
+
+                ui.add_space(4.0);
+
+                // Sharpness + Frame Gen + Frame Cap Pacing
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new("Sharpness:")
+                            .size(12.5)
+                            .color(palette.text_secondary),
+                    );
+                    if ui
+                        .add(
+                            egui::Slider::new(&mut self.config.upscaler_sharpness, 0.0..=1.0)
+                                .fixed_decimals(2),
+                        )
+                        .changed()
+                        && !self.deterministic
+                    {
+                        self.persist_config();
+                    }
+                    ui.add_space(8.0);
+                    if ui
+                        .checkbox(
+                            &mut self.config.frame_gen_enabled,
+                            "FSR 3.1.5 Optical Flow / Frame Gen",
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .changed()
+                        && !self.deterministic
+                    {
+                        self.persist_config();
+                    }
+                });
+
+                ui.add_space(4.0);
+
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new("Frame Pacing:")
+                            .size(12.5)
+                            .strong()
+                            .color(palette.text_secondary),
+                    );
+                    for cap in FrameCapMode::ALL {
+                        let selected = self.config.frame_cap_mode == cap;
+                        let btn = if selected {
+                            accent_button(cap.label(), palette)
+                        } else {
+                            theme::animated_button(cap.label(), palette)
+                        };
+                        if ui.add(btn).clicked() && !self.deterministic {
+                            self.config.frame_cap_mode = cap;
+                            if let Some(session) = &self.launch_session {
+                                session.set_frame_cap(cap);
+                            }
+                            self.persist_config();
+                        }
+                    }
+                });
+            });
         });
     }
 
@@ -2788,6 +2960,28 @@ impl NyxiaApp {
         self.launch_session = Some(LaunchSession::start_homebrew_demo(
             Some(self.config.selected_device),
             true,
+            self.config.frame_cap_mode,
+        ));
+    }
+
+    fn start_homebrew_3d_demo(&mut self) {
+        if let Some(mut prev) = self.launch_session.take() {
+            prev.stop();
+        }
+        self.viewport_texture = None;
+        self.last_frame_index = None;
+        self.viewport_fps_ema = 0.0;
+        self.last_frame_instant = None;
+        let settings = Arc::new(std::sync::Mutex::new(Demo3dSettings {
+            backend: self.config.upscaler_backend,
+            quality: self.config.upscaler_quality,
+            sharpness: self.config.upscaler_sharpness,
+            frame_cap: self.config.frame_cap_mode,
+        }));
+        self.launch_session = Some(LaunchSession::start_homebrew_3d_demo(
+            Some(self.config.selected_device),
+            true,
+            settings,
         ));
     }
 
@@ -2804,6 +2998,7 @@ impl NyxiaApp {
             entry.path,
             Some(self.config.selected_device),
             true,
+            self.config.frame_cap_mode,
         ));
     }
 
@@ -2852,10 +3047,13 @@ impl NyxiaApp {
             && self.last_frame_index != Some(frame.frame_index)
         {
             let now = Instant::now();
-            if let Some(prev) = self.last_frame_instant {
-                let dt = now.duration_since(prev).as_secs_f32();
+            if let (Some(prev_time), Some(prev_idx)) =
+                (self.last_frame_instant, self.last_frame_index)
+            {
+                let dt = now.duration_since(prev_time).as_secs_f32();
+                let delta_frames = frame.frame_index.saturating_sub(prev_idx).max(1) as f32;
                 if dt > 0.0001 {
-                    let inst_fps = 1.0 / dt;
+                    let inst_fps = delta_frames / dt;
                     self.viewport_fps_ema = if self.viewport_fps_ema == 0.0 {
                         inst_fps
                     } else {
@@ -2892,6 +3090,7 @@ impl NyxiaApp {
             .unwrap_or_else(|p| p.into_inner())
             .clone();
         let title_name = session.title_name.clone();
+        let mut pending_frame_cap: Option<FrameCapMode> = None;
 
         Window::new(format!("Emulation Viewport — {title_name}"))
             .collapsible(false)
@@ -2913,6 +3112,20 @@ impl NyxiaApp {
                     if let Some(f) = &latest {
                         status_pill(ui, palette, &format!("{}x{}", f.width, f.height), false);
                     }
+                    if let Some(d3d_cfg) = &session.demo3d_settings {
+                        let cfg = d3d_cfg.lock().unwrap_or_else(|p| p.into_inner()).clone();
+                        let [rw, rh] = if cfg.backend == UpscalerBackend::Off {
+                            [DEMO_WIDTH, DEMO_HEIGHT]
+                        } else {
+                            cfg.quality.render_size([DEMO_WIDTH, DEMO_HEIGHT])
+                        };
+                        status_pill(
+                            ui,
+                            palette,
+                            &format!("{rw}x{rh} -> {DEMO_WIDTH}x{DEMO_HEIGHT} · {}", cfg.backend.label()),
+                            false,
+                        );
+                    }
                     status_pill(ui, palette, &format!("Frames: {frame_count}"), false);
                     status_pill(
                         ui,
@@ -2920,6 +3133,18 @@ impl NyxiaApp {
                         &format!("FPS: {:.1}", self.viewport_fps_ema),
                         false,
                     );
+                    for cap in FrameCapMode::ALL {
+                        let active = self.config.frame_cap_mode == cap;
+                        let btn = if active {
+                            accent_button(cap.label(), palette).small()
+                        } else {
+                            theme::animated_button(cap.label(), palette).small()
+                        };
+                        if ui.add(btn).clicked() {
+                            session.set_frame_cap(cap);
+                            pending_frame_cap = Some(cap);
+                        }
+                    }
                     status_pill(
                         ui,
                         palette,
@@ -3056,6 +3281,10 @@ impl NyxiaApp {
                 }
             });
 
+        if let Some(cap) = pending_frame_cap {
+            self.config.frame_cap_mode = cap;
+            self.persist_config();
+        }
         if stop_clicked {
             if let Some(mut s) = self.launch_session.take() {
                 s.stop();
