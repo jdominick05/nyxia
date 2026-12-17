@@ -41,6 +41,6 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_SystemInformation",
 ] }
 zstd = "0.13"
-gfx10-spv = { git = "https://github.com/jdominick05/gantry", rev = "067f3d94359f8482e7e55eda6fba28022728f99d" }
-gantry-host-api = { git = "https://github.com/jdominick05/gantry", rev = "067f3d94359f8482e7e55eda6fba28022728f99d" }
-gantry-host = { git = "https://github.com/jdominick05/gantry", rev = "067f3d94359f8482e7e55eda6fba28022728f99d" }
+gfx10-spv = { git = "https://github.com/jdominick05/gantry", rev = "d1a9ba545d0e4f442f37445f8a29a99755fa942f" }
+gantry-host-api = { git = "https://github.com/jdominick05/gantry", rev = "d1a9ba545d0e4f442f37445f8a29a99755fa942f" }
+gantry-host = { git = "https://github.com/jdominick05/gantry", rev = "d1a9ba545d0e4f442f37445f8a29a99755fa942f" }
