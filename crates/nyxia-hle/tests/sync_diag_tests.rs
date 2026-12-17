@@ -142,6 +142,32 @@ fn wait_diagnostics_gate_threshold_format_and_cap() {
             "{calls:?}"
         );
 
+        // Immediate zero-timeout polls that do not block produce no line.
+        clear_hle_trace();
+        assert_eq!(ctx.wait_for_single_object(unsignaled, 0), WAIT_TIMEOUT);
+        let two_poll = [unsignaled, unsignaled];
+        assert_eq!(
+            ctx.wait_for_multiple_objects(&two_poll, false, 0),
+            WAIT_TIMEOUT
+        );
+        assert!(!ctx.sleep_condition_variable_cs(cv_addr, cs_addr, 0));
+        assert!(!ctx.sleep_condition_variable_srw(cv_addr, srw_addr, 0, 0));
+        let value = AtomicU32::new(7u32);
+        let compare = 7u32;
+        assert!(!unsafe {
+            ctx.wait_on_address(
+                (&value as *const AtomicU32).cast::<u8>(),
+                (&compare as *const u32).cast::<u8>(),
+                4,
+                0,
+            )
+        });
+        let calls = recent_hle_calls(32);
+        assert!(
+            calls.is_empty(),
+            "immediate zero-timeout polls must not emit slow-wait trace lines: {calls:?}"
+        );
+
         // Slow timed-out wait logs waited_us >= 100ms.
         clear_hle_trace();
         assert_eq!(ctx.wait_for_single_object(unsignaled, 120), WAIT_TIMEOUT);

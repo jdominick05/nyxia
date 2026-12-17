@@ -176,9 +176,10 @@ fn log_slow_wait_trace(
     waited_us: u128,
     timed_out: bool,
     failed: bool,
+    timeout_ms: u32,
     render: impl FnOnce() -> String,
 ) {
-    if (waited_us >= SLOW_WAIT_THRESHOLD_US || timed_out || failed)
+    if (waited_us >= SLOW_WAIT_THRESHOLD_US || (timed_out && timeout_ms != 0) || failed)
         && crate::trace::should_trace_capped(crate::trace::HleTraceCategory::SlowWait)
     {
         crate::trace::record_hle_call(render());
@@ -1429,7 +1430,7 @@ impl KernelContext {
         let Ok(waitable) = self.handles.get_waitable(HleHandle::from_raw(handle)) else {
             set_last_error(ERROR_INVALID_HANDLE);
             if probe.finish().is_some() {
-                log_slow_wait_trace(0, false, true, || {
+                log_slow_wait_trace(0, false, true, timeout_ms, || {
                     format!(
                         "WaitForSingleObject(h={handle:#x}, timeout_ms={timeout_ms}) -> result={WAIT_FAILED:#x} (waited_us=0)"
                     )
@@ -1462,6 +1463,7 @@ impl KernelContext {
                 waited_us,
                 result == WAIT_TIMEOUT,
                 result == WAIT_FAILED,
+                timeout_ms,
                 || {
                     format!(
                         "WaitForSingleObject(h={handle:#x}, timeout_ms={timeout_ms}) -> result={result:#x} (waited_us={waited_us})"
@@ -1495,7 +1497,7 @@ impl KernelContext {
         if handles.is_empty() || handles.len() > MAXIMUM_WAIT_OBJECTS {
             set_last_error(ERROR_INVALID_PARAMETER);
             if probe.finish().is_some() {
-                log_slow_wait_trace(0, false, true, || render(WAIT_FAILED, 0));
+                log_slow_wait_trace(0, false, true, timeout_ms, || render(WAIT_FAILED, 0));
             }
             return WAIT_FAILED;
         }
@@ -1504,7 +1506,7 @@ impl KernelContext {
             let Ok(w) = self.handles.get_waitable(HleHandle::from_raw(raw)) else {
                 set_last_error(ERROR_INVALID_HANDLE);
                 if probe.finish().is_some() {
-                    log_slow_wait_trace(0, false, true, || render(WAIT_FAILED, 0));
+                    log_slow_wait_trace(0, false, true, timeout_ms, || render(WAIT_FAILED, 0));
                 }
                 return WAIT_FAILED;
             };
@@ -1535,6 +1537,7 @@ impl KernelContext {
                 waited_us,
                 result == WAIT_TIMEOUT,
                 result == WAIT_FAILED,
+                timeout_ms,
                 || render(result, waited_us),
             );
         }
@@ -1892,7 +1895,7 @@ impl KernelContext {
         if cv_addr == 0 || cs_addr == 0 {
             set_last_error(ERROR_INVALID_PARAMETER);
             if probe.finish().is_some() {
-                log_slow_wait_trace(0, false, true, || {
+                log_slow_wait_trace(0, false, true, timeout_ms, || {
                     format!(
                         "SleepConditionVariableCS(cv={cv_addr:#x}, cs={cs_addr:#x}, timeout_ms={timeout_ms}) -> result=0 (waited_us=0)"
                     )
@@ -1917,7 +1920,7 @@ impl KernelContext {
             set_last_error(ERROR_TIMEOUT);
         }
         if let Some(waited_us) = probe.finish() {
-            log_slow_wait_trace(waited_us, !woken, !woken, || {
+            log_slow_wait_trace(waited_us, !woken, false, timeout_ms, || {
                 format!(
                     "SleepConditionVariableCS(cv={cv_addr:#x}, cs={cs_addr:#x}, timeout_ms={timeout_ms}) -> result={} (waited_us={waited_us})",
                     i32::from(woken)
@@ -1939,7 +1942,7 @@ impl KernelContext {
         if cv_addr == 0 || srw_addr == 0 {
             set_last_error(ERROR_INVALID_PARAMETER);
             if probe.finish().is_some() {
-                log_slow_wait_trace(0, false, true, || {
+                log_slow_wait_trace(0, false, true, timeout_ms, || {
                     format!(
                         "SleepConditionVariableSRW(cv={cv_addr:#x}, srw={srw_addr:#x}, timeout_ms={timeout_ms}, flags={flags:#x}) -> result=0 (waited_us=0)"
                     )
@@ -1973,7 +1976,7 @@ impl KernelContext {
             set_last_error(ERROR_TIMEOUT);
         }
         if let Some(waited_us) = probe.finish() {
-            log_slow_wait_trace(waited_us, !woken, !woken, || {
+            log_slow_wait_trace(waited_us, !woken, false, timeout_ms, || {
                 format!(
                     "SleepConditionVariableSRW(cv={cv_addr:#x}, srw={srw_addr:#x}, timeout_ms={timeout_ms}, flags={flags:#x}) -> result={} (waited_us={waited_us})",
                     i32::from(woken)
@@ -1999,7 +2002,7 @@ impl KernelContext {
         {
             set_last_error(ERROR_INVALID_PARAMETER);
             if probe.finish().is_some() {
-                log_slow_wait_trace(0, false, true, || {
+                log_slow_wait_trace(0, false, true, timeout_ms, || {
                     format!(
                         "WaitOnAddress(addr={:#x}, size={address_size}, timeout_ms={timeout_ms}) -> result=0 (waited_us=0)",
                         address as usize
@@ -2013,25 +2016,25 @@ impl KernelContext {
         let timeout =
             (timeout_ms != INFINITE).then(|| Duration::from_millis(u64::from(timeout_ms)));
         // SAFETY: caller guarantees `address` is readable for `address_size` bytes.
-        let ok = match unsafe {
+        let (ok, timed_out, failed) = match unsafe {
             self.address_wait_table
                 .wait_on_address(address, cmp, timeout)
         } {
             Ok(WaitResult::Signaled) => {
                 set_last_error(ERROR_SUCCESS);
-                true
+                (true, false, false)
             }
             Ok(WaitResult::TimedOut) => {
                 set_last_error(ERROR_TIMEOUT);
-                false
+                (false, true, false)
             }
             Err(_) => {
                 set_last_error(ERROR_INVALID_PARAMETER);
-                false
+                (false, false, true)
             }
         };
         if let Some(waited_us) = probe.finish() {
-            log_slow_wait_trace(waited_us, !ok, !ok, || {
+            log_slow_wait_trace(waited_us, timed_out, failed, timeout_ms, || {
                 format!(
                     "WaitOnAddress(addr={:#x}, size={address_size}, timeout_ms={timeout_ms}) -> result={} (waited_us={waited_us})",
                     address as usize,
