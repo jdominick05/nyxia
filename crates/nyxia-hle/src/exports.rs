@@ -18,7 +18,7 @@ pub enum ExportKey {
 #[derive(Debug, Clone, Default)]
 pub struct ExportRegistry {
     entries: HashMap<(String, ExportKey), usize>,
-    aliases: HashMap<String, String>,
+    aliases: HashMap<String, Vec<String>>,
     prefix_aliases: Vec<(String, String)>,
 }
 
@@ -30,13 +30,23 @@ pub fn normalize_module_name(module: &str) -> String {
 }
 
 impl ExportRegistry {
-    /// Create an empty [`ExportRegistry`] with standard Win32 core module aliases
-    /// (`kernel32` and `api-ms-win-core-*` -> `kernelbase`).
+    /// Create an empty [`ExportRegistry`] with standard Win32/API-Set/CRT module aliases.
     #[must_use]
     pub fn new() -> Self {
         let mut reg = Self::default();
         reg.register_alias("kernel32", "kernelbase");
+        reg.register_alias("kernelbase", "kernel32");
         reg.register_prefix_alias("api-ms-win-core-", "kernelbase");
+        reg.register_prefix_alias("api-ms-win-core-", "kernel32");
+        reg.register_prefix_alias("api-ms-win-crt-", "ucrtbase");
+        reg.register_prefix_alias("api-ms-win-security-", "advapi32");
+        reg.register_prefix_alias("api-ms-win-security-", "kernelbase");
+        reg.register_prefix_alias("api-ms-win-security-", "kernel32");
+        reg.register_alias("vcruntime140_1", "vcruntime140");
+        reg.register_alias("vcruntime140_1", "ucrtbase");
+        reg.register_alias("msvcp140", "vcruntime140");
+        reg.register_alias("msvcp140", "ucrtbase");
+        reg.register_alias("vcruntime140", "ucrtbase");
         reg
     }
 
@@ -62,18 +72,25 @@ impl ExportRegistry {
 
     /// Map `alias_module` to forward unresolved lookups to `target_module`.
     pub fn register_alias(&mut self, alias_module: &str, target_module: &str) {
-        self.aliases.insert(
-            normalize_module_name(alias_module),
-            normalize_module_name(target_module),
-        );
+        let alias = normalize_module_name(alias_module);
+        let target = normalize_module_name(target_module);
+        let list = self.aliases.entry(alias).or_default();
+        if !list.contains(&target) {
+            list.push(target);
+        }
     }
 
     /// Map any module whose normalized name starts with `prefix` to `target_module`.
     pub fn register_prefix_alias(&mut self, prefix: &str, target_module: &str) {
-        self.prefix_aliases.push((
-            normalize_module_name(prefix),
-            normalize_module_name(target_module),
-        ));
+        let norm_prefix = normalize_module_name(prefix);
+        let norm_target = normalize_module_name(target_module);
+        if !self
+            .prefix_aliases
+            .iter()
+            .any(|(p, t)| p == &norm_prefix && t == &norm_target)
+        {
+            self.prefix_aliases.push((norm_prefix, norm_target));
+        }
     }
 
     fn key_from_symbol(symbol: &ImportSymbol) -> ExportKey {
@@ -86,10 +103,12 @@ impl ExportRegistry {
     fn resolve_module_candidates(&self, raw_module: &str) -> Vec<String> {
         let norm = normalize_module_name(raw_module);
         let mut candidates = vec![norm.clone()];
-        if let Some(target) = self.aliases.get(&norm)
-            && !candidates.contains(target)
-        {
-            candidates.push(target.clone());
+        if let Some(targets) = self.aliases.get(&norm) {
+            for target in targets {
+                if !candidates.contains(target) {
+                    candidates.push(target.clone());
+                }
+            }
         }
         for (prefix, target) in &self.prefix_aliases {
             if norm.starts_with(prefix) && !candidates.contains(target) {
@@ -97,6 +116,15 @@ impl ExportRegistry {
             }
         }
         candidates
+    }
+
+    /// Return the primary redirected target module name if `raw_module` matches an alias or API-Set rule.
+    #[must_use]
+    pub fn redirect_target_hint(&self, raw_module: &str) -> Option<String> {
+        let norm = normalize_module_name(raw_module);
+        self.resolve_module_candidates(raw_module)
+            .into_iter()
+            .find(|c| c != &norm)
     }
 
     /// Resolve `raw_module` (including aliases like `kernel32` or `api-ms-win-core-*`)
@@ -111,16 +139,27 @@ impl ExportRegistry {
         None
     }
 
-    /// Resolve a single imported symbol to its host function pointer address.
+    /// Resolve a single imported symbol to `(canonical_module, host_ptr)`.
     #[must_use]
-    pub fn resolve(&self, module: &str, symbol: &ImportSymbol) -> Option<usize> {
+    pub fn resolve_with_target(
+        &self,
+        module: &str,
+        symbol: &ImportSymbol,
+    ) -> Option<(String, usize)> {
         let key = Self::key_from_symbol(symbol);
         for candidate in self.resolve_module_candidates(module) {
-            if let Some(&addr) = self.entries.get(&(candidate, key.clone())) {
-                return Some(addr);
+            if let Some(&addr) = self.entries.get(&(candidate.clone(), key.clone())) {
+                return Some((candidate, addr));
             }
         }
         None
+    }
+
+    /// Resolve a single imported symbol to its host function pointer address.
+    #[must_use]
+    pub fn resolve(&self, module: &str, symbol: &ImportSymbol) -> Option<usize> {
+        self.resolve_with_target(module, symbol)
+            .map(|(_, addr)| addr)
     }
 
     /// Return every unresolved `(module, symbol)` pair across `imports`.

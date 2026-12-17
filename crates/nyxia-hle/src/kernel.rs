@@ -2248,6 +2248,132 @@ pub fn register_kernel_exports(registry: &mut ExportRegistry) {
         registry.register_fn(m, name, addr);
     }
 
+    // Additional Win64 kernel / exception-unwinding / CRT-startup exports
+    let extra_kernel_fns: [(&str, usize); 9] = [
+        (
+            "GetCurrentProcess",
+            abi::win64_get_current_process as *const () as usize,
+        ),
+        (
+            "GetModuleHandleExW",
+            abi::win64_get_module_handle_ex_w as *const () as usize,
+        ),
+        (
+            "InitializeCriticalSectionEx",
+            abi::win64_initialize_critical_section_ex as *const () as usize,
+        ),
+        (
+            "TerminateProcess",
+            abi::win64_terminate_process as *const () as usize,
+        ),
+        (
+            "RtlCaptureContext",
+            abi::win64_rtl_capture_context as *const () as usize,
+        ),
+        (
+            "RtlLookupFunctionEntry",
+            abi::win64_rtl_lookup_function_entry as *const () as usize,
+        ),
+        (
+            "RtlVirtualUnwind",
+            abi::win64_rtl_virtual_unwind as *const () as usize,
+        ),
+        (
+            "RtlAddFunctionTable",
+            abi::win64_rtl_add_function_table as *const () as usize,
+        ),
+        (
+            "RtlDeleteFunctionTable",
+            abi::win64_rtl_delete_function_table as *const () as usize,
+        ),
+    ];
+    for (name, addr) in extra_kernel_fns {
+        registry.register_fn(m, name, addr);
+        if name.starts_with("Rtl") {
+            registry.register_fn("ntdll", name, addr);
+        }
+    }
+
+    // Clean-room UCRT / VCRuntime exports (`ucrtbase`, `vcruntime140`, `vcruntime140_1`, `msvcp140`)
+    let ucrt_fns: [(&str, usize); 33] = [
+        ("_initterm", abi::win64_crt_initterm as *const () as usize),
+        (
+            "_initterm_e",
+            abi::win64_crt_initterm_e as *const () as usize,
+        ),
+        ("_crt_atexit", abi::win64_crt_atexit as *const () as usize),
+        (
+            "_configure_narrow_argv",
+            abi::win64_crt_configure_narrow_argv as *const () as usize,
+        ),
+        (
+            "_configure_wide_argv",
+            abi::win64_crt_configure_wide_argv as *const () as usize,
+        ),
+        (
+            "_initialize_narrow_environment",
+            abi::win64_crt_initialize_narrow_environment as *const () as usize,
+        ),
+        (
+            "_initialize_wide_environment",
+            abi::win64_crt_initialize_wide_environment as *const () as usize,
+        ),
+        ("__p___argc", abi::win64_crt_p_argc as *const () as usize),
+        ("__p___argv", abi::win64_crt_p_argv as *const () as usize),
+        ("__p___wargv", abi::win64_crt_p_wargv as *const () as usize),
+        (
+            "_set_app_type",
+            abi::win64_crt_set_app_type as *const () as usize,
+        ),
+        ("_set_fmode", abi::win64_crt_set_fmode as *const () as usize),
+        ("memcpy", abi::win64_crt_memcpy as *const () as usize),
+        ("memmove", abi::win64_crt_memmove as *const () as usize),
+        ("memset", abi::win64_crt_memset as *const () as usize),
+        ("memcmp", abi::win64_crt_memcmp as *const () as usize),
+        ("strlen", abi::win64_crt_strlen as *const () as usize),
+        ("malloc", abi::win64_crt_malloc as *const () as usize),
+        ("calloc", abi::win64_crt_calloc as *const () as usize),
+        ("realloc", abi::win64_crt_realloc as *const () as usize),
+        ("free", abi::win64_crt_free as *const () as usize),
+        (
+            "__C_specific_handler",
+            abi::win64_crt_c_specific_handler as *const () as usize,
+        ),
+        ("_cexit", abi::win64_crt_cexit as *const () as usize),
+        ("_exit", abi::win64_exit_process as *const () as usize),
+        ("exit", abi::win64_exit_process as *const () as usize),
+        (
+            "_register_onexit_function",
+            abi::win64_crt_register_onexit_function as *const () as usize,
+        ),
+        (
+            "_initialize_onexit_table",
+            abi::win64_crt_initialize_onexit_table as *const () as usize,
+        ),
+        (
+            "_seh_filter_exe",
+            abi::win64_crt_seh_filter as *const () as usize,
+        ),
+        (
+            "_seh_filter_dll",
+            abi::win64_crt_seh_filter as *const () as usize,
+        ),
+        (
+            "_get_initial_narrow_environment",
+            abi::win64_crt_get_initial_narrow_environment as *const () as usize,
+        ),
+        (
+            "_get_initial_wide_environment",
+            abi::win64_crt_get_initial_wide_environment as *const () as usize,
+        ),
+        ("abort", abi::win64_crt_abort as *const () as usize),
+        ("terminate", abi::win64_crt_abort as *const () as usize),
+    ];
+    for (name, addr) in ucrt_fns {
+        registry.register_fn("ucrtbase", name, addr);
+        registry.register_fn("vcruntime140", name, addr);
+    }
+
     // Virtual shell32.dll
     registry.register_fn(
         "shell32",
@@ -4105,5 +4231,419 @@ pub mod abi {
         }
         set_last_error(ERROR_SUCCESS);
         base as *mut *mut u16
+    }
+
+    /// Win64 ABI thunk for `kernel32!GetCurrentProcess`.
+    pub extern "win64" fn win64_get_current_process() -> isize {
+        -1
+    }
+
+    /// Win64 ABI thunk for `kernel32!GetModuleHandleExW`.
+    ///
+    /// Note: `GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS` (`0x4`) returns the primary
+    /// module base for happy-path CRT startup without per-image address lookup.
+    ///
+    /// # Safety
+    /// `ph_module` must be writable if non-null; `lp_module_name` must be null,
+    /// a valid UTF-16 string, or an image address when `dw_flags & 4 != 0`.
+    pub unsafe extern "win64" fn win64_get_module_handle_ex_w(
+        dw_flags: u32,
+        lp_module_name: *const u16,
+        ph_module: *mut usize,
+    ) -> i32 {
+        if ph_module.is_null() {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        const GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS: u32 = 0x0000_0004;
+        if (dw_flags & GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS) != 0 {
+            let Some(ctx) = active_ctx() else {
+                unsafe { *ph_module = 0 };
+                return 0;
+            };
+            let base = ctx.modules.primary_module_base().unwrap_or(0);
+            unsafe { *ph_module = base };
+            if base != 0 {
+                set_last_error(ERROR_SUCCESS);
+                return 1;
+            }
+            set_last_error(ERROR_MOD_NOT_FOUND);
+            return 0;
+        }
+        let h = unsafe { win64_get_module_handle_w(lp_module_name) };
+        unsafe { *ph_module = h };
+        i32::from(h != 0)
+    }
+
+    /// Win64 ABI thunk for `kernel32!InitializeCriticalSectionEx`.
+    pub extern "win64" fn win64_initialize_critical_section_ex(
+        cs: usize,
+        _dw_spin_count: u32,
+        _flags: u32,
+    ) -> i32 {
+        if let Some(ctx) = active_ctx() {
+            ctx.initialize_critical_section(cs);
+            1
+        } else {
+            0
+        }
+    }
+
+    /// Win64 ABI thunk for `kernel32!TerminateProcess`.
+    pub extern "win64" fn win64_terminate_process(_h_process: isize, u_exit_code: u32) -> i32 {
+        win64_exit_process(u_exit_code);
+        1
+    }
+
+    /// Win64 ABI thunk for `RtlCaptureContext` (happy-path CRT/SEH stub: zeroes `CONTEXT`
+    /// and sets `CONTEXT_AMD64 | CONTEXT_CONTROL` without capturing live host registers).
+    ///
+    /// # Safety
+    /// `context_record` (if non-null) must point to 1232 bytes of writable `CONTEXT` storage.
+    pub unsafe extern "win64" fn win64_rtl_capture_context(context_record: *mut u8) {
+        if !context_record.is_null() {
+            // SAFETY: Win64 `CONTEXT` is 1232 bytes.
+            unsafe {
+                std::ptr::write_bytes(context_record, 0, 1232);
+                // ContextFlags at offset 0x30 = CONTEXT_AMD64 (0x0010_0000) | CONTEXT_CONTROL (0x1)
+                *(context_record.add(0x30) as *mut u32) = 0x0010_0001;
+            }
+        }
+    }
+
+    /// Win64 ABI thunk for `RtlLookupFunctionEntry`.
+    ///
+    /// # Safety
+    /// `image_base` (if non-null) must be writable.
+    pub unsafe extern "win64" fn win64_rtl_lookup_function_entry(
+        _control_pc: u64,
+        image_base: *mut u64,
+        _history_table: *mut u8,
+    ) -> usize {
+        if !image_base.is_null() {
+            // SAFETY: Checked non-null.
+            unsafe { *image_base = 0 };
+        }
+        0
+    }
+
+    /// Win64 ABI thunk for `RtlVirtualUnwind`.
+    ///
+    /// # Safety
+    /// `handler_data` and `establisher_frame` (if non-null) must be writable.
+    pub unsafe extern "win64" fn win64_rtl_virtual_unwind(
+        _handler_type: u32,
+        _image_base: u64,
+        _control_pc: u64,
+        _function_entry: usize,
+        _context_record: *mut u8,
+        handler_data: *mut usize,
+        establisher_frame: *mut u64,
+        _context_pointers: *mut u8,
+    ) -> usize {
+        if !handler_data.is_null() {
+            unsafe { *handler_data = 0 };
+        }
+        if !establisher_frame.is_null() {
+            unsafe { *establisher_frame = 0 };
+        }
+        0
+    }
+
+    /// Win64 ABI thunk for `RtlAddFunctionTable` (happy-path CRT/SEH stub: returns `TRUE`
+    /// without registering dynamic unwind tables).
+    pub extern "win64" fn win64_rtl_add_function_table(
+        _function_table: usize,
+        _entry_count: u32,
+        _base_address: u64,
+    ) -> u8 {
+        1
+    }
+
+    /// Win64 ABI thunk for `RtlDeleteFunctionTable`.
+    pub extern "win64" fn win64_rtl_delete_function_table(_function_table: usize) -> u8 {
+        1
+    }
+
+    /// Win64 ABI thunk for `ucrtbase!_initterm`.
+    ///
+    /// # Safety
+    /// `pfbegin..pfend` must be a valid range of `usize` function pointers (`extern "win64" fn()`).
+    pub unsafe extern "win64" fn win64_crt_initterm(pfbegin: *const usize, pfend: *const usize) {
+        if pfbegin.is_null() || pfend.is_null() || pfbegin >= pfend {
+            return;
+        }
+        let mut cur = pfbegin;
+        while cur < pfend {
+            // SAFETY: Caller guarantees valid function pointer table range.
+            let addr = unsafe { *cur };
+            if addr != 0 {
+                // SAFETY: Non-null `_initterm` entry is `extern "win64" fn()`.
+                let f: unsafe extern "win64" fn() = unsafe { std::mem::transmute(addr) };
+                unsafe { f() };
+            }
+            cur = unsafe { cur.add(1) };
+        }
+    }
+
+    /// Win64 ABI thunk for `ucrtbase!_initterm_e`.
+    ///
+    /// # Safety
+    /// `pfbegin..pfend` must be a valid range of `usize` function pointers (`extern "win64" fn() -> i32`).
+    pub unsafe extern "win64" fn win64_crt_initterm_e(
+        pfbegin: *const usize,
+        pfend: *const usize,
+    ) -> i32 {
+        if pfbegin.is_null() || pfend.is_null() || pfbegin >= pfend {
+            return 0;
+        }
+        let mut cur = pfbegin;
+        while cur < pfend {
+            // SAFETY: Caller guarantees valid function pointer table range.
+            let addr = unsafe { *cur };
+            if addr != 0 {
+                // SAFETY: Non-null `_initterm_e` entry is `extern "win64" fn() -> i32`.
+                let f: unsafe extern "win64" fn() -> i32 = unsafe { std::mem::transmute(addr) };
+                let rc = unsafe { f() };
+                if rc != 0 {
+                    return rc;
+                }
+            }
+            cur = unsafe { cur.add(1) };
+        }
+        0
+    }
+
+    /// Win64 ABI thunk for `ucrtbase!_crt_atexit`.
+    pub extern "win64" fn win64_crt_atexit(_func: usize) -> i32 {
+        0
+    }
+
+    /// Win64 ABI thunk for `ucrtbase!_configure_narrow_argv`.
+    pub extern "win64" fn win64_crt_configure_narrow_argv(_mode: i32) -> i32 {
+        0
+    }
+
+    /// Win64 ABI thunk for `ucrtbase!_configure_wide_argv`.
+    pub extern "win64" fn win64_crt_configure_wide_argv(_mode: i32) -> i32 {
+        0
+    }
+
+    /// Win64 ABI thunk for `ucrtbase!_initialize_narrow_environment`.
+    pub extern "win64" fn win64_crt_initialize_narrow_environment() -> i32 {
+        0
+    }
+
+    /// Win64 ABI thunk for `ucrtbase!_initialize_wide_environment`.
+    pub extern "win64" fn win64_crt_initialize_wide_environment() -> i32 {
+        0
+    }
+
+    /// Win64 ABI thunk for `ucrtbase!__p___argc`.
+    pub extern "win64" fn win64_crt_p_argc() -> *mut i32 {
+        static mut GUEST_ARGC: i32 = 1;
+        std::ptr::addr_of_mut!(GUEST_ARGC)
+    }
+
+    /// Win64 ABI thunk for `ucrtbase!__p___argv`.
+    pub extern "win64" fn win64_crt_p_argv() -> *mut *mut *mut u8 {
+        static mut ARG0: [u8; 16] = *b"nyxia-guest.exe\0";
+        static mut ARGV_LIST: [*mut u8; 2] = [
+            std::ptr::addr_of_mut!(ARG0) as *mut u8,
+            std::ptr::null_mut(),
+        ];
+        static mut ARGV_PTR: *mut *mut u8 = std::ptr::addr_of_mut!(ARGV_LIST) as *mut *mut u8;
+        std::ptr::addr_of_mut!(ARGV_PTR)
+    }
+
+    /// Win64 ABI thunk for `ucrtbase!__p___wargv`.
+    pub extern "win64" fn win64_crt_p_wargv() -> *mut *mut *mut u16 {
+        static mut WARG0: [u16; 16] = [
+            b'n' as u16,
+            b'y' as u16,
+            b'x' as u16,
+            b'i' as u16,
+            b'a' as u16,
+            b'-' as u16,
+            b'g' as u16,
+            b'u' as u16,
+            b'e' as u16,
+            b's' as u16,
+            b't' as u16,
+            b'.' as u16,
+            b'e' as u16,
+            b'x' as u16,
+            b'e' as u16,
+            0,
+        ];
+        static mut WARGV_LIST: [*mut u16; 2] = [
+            std::ptr::addr_of_mut!(WARG0) as *mut u16,
+            std::ptr::null_mut(),
+        ];
+        static mut WARGV_PTR: *mut *mut u16 = std::ptr::addr_of_mut!(WARGV_LIST) as *mut *mut u16;
+        std::ptr::addr_of_mut!(WARGV_PTR)
+    }
+
+    /// Win64 ABI thunk for `ucrtbase!_set_app_type`.
+    pub extern "win64" fn win64_crt_set_app_type(_app_type: i32) {}
+
+    /// Win64 ABI thunk for `ucrtbase!_set_fmode`.
+    pub extern "win64" fn win64_crt_set_fmode(_mode: i32) -> i32 {
+        0
+    }
+
+    /// Win64 ABI thunk for `memcpy`.
+    ///
+    /// # Safety
+    /// `dst` and `src` must be valid for `count` bytes.
+    pub unsafe extern "win64" fn win64_crt_memcpy(
+        dst: *mut u8,
+        src: *const u8,
+        count: usize,
+    ) -> *mut u8 {
+        if count > 0 && !dst.is_null() && !src.is_null() {
+            unsafe { std::ptr::copy(src, dst, count) };
+        }
+        dst
+    }
+
+    /// Win64 ABI thunk for `memmove`.
+    ///
+    /// # Safety
+    /// `dst` and `src` must be valid for `count` bytes.
+    pub unsafe extern "win64" fn win64_crt_memmove(
+        dst: *mut u8,
+        src: *const u8,
+        count: usize,
+    ) -> *mut u8 {
+        if count > 0 && !dst.is_null() && !src.is_null() {
+            unsafe { std::ptr::copy(src, dst, count) };
+        }
+        dst
+    }
+
+    /// Win64 ABI thunk for `memset`.
+    ///
+    /// # Safety
+    /// `dst` must be writable for `count` bytes.
+    pub unsafe extern "win64" fn win64_crt_memset(dst: *mut u8, val: i32, count: usize) -> *mut u8 {
+        if count > 0 && !dst.is_null() {
+            unsafe { std::ptr::write_bytes(dst, val as u8, count) };
+        }
+        dst
+    }
+
+    /// Win64 ABI thunk for `memcmp`.
+    ///
+    /// # Safety
+    /// `a` and `b` must be readable for `count` bytes.
+    pub unsafe extern "win64" fn win64_crt_memcmp(a: *const u8, b: *const u8, count: usize) -> i32 {
+        if count == 0 || a.is_null() || b.is_null() {
+            return 0;
+        }
+        let sa = unsafe { std::slice::from_raw_parts(a, count) };
+        let sb = unsafe { std::slice::from_raw_parts(b, count) };
+        match sa.cmp(sb) {
+            std::cmp::Ordering::Less => -1,
+            std::cmp::Ordering::Equal => 0,
+            std::cmp::Ordering::Greater => 1,
+        }
+    }
+
+    /// Win64 ABI thunk for `strlen`.
+    ///
+    /// # Safety
+    /// `s` (if non-null) must be a NUL-terminated C string.
+    pub unsafe extern "win64" fn win64_crt_strlen(s: *const u8) -> usize {
+        if s.is_null() {
+            return 0;
+        }
+        unsafe { CStr::from_ptr(s.cast()).to_bytes().len() }
+    }
+
+    /// Win64 ABI thunk for `malloc`.
+    pub extern "win64" fn win64_crt_malloc(size: usize) -> usize {
+        let Some(ctx) = active_ctx() else {
+            return 0;
+        };
+        ctx.heap.alloc(ctx.heap.process_heap(), 0, size)
+    }
+
+    /// Win64 ABI thunk for `calloc`.
+    pub extern "win64" fn win64_crt_calloc(num: usize, size: usize) -> usize {
+        let Some(ctx) = active_ctx() else {
+            return 0;
+        };
+        let Some(total) = num.checked_mul(size) else {
+            return 0;
+        };
+        ctx.heap
+            .alloc(ctx.heap.process_heap(), crate::HEAP_ZERO_MEMORY, total)
+    }
+
+    /// Win64 ABI thunk for `realloc`.
+    pub extern "win64" fn win64_crt_realloc(ptr: usize, new_size: usize) -> usize {
+        let Some(ctx) = active_ctx() else {
+            return 0;
+        };
+        if ptr == 0 {
+            return ctx.heap.alloc(ctx.heap.process_heap(), 0, new_size);
+        }
+        ctx.heap.realloc(ctx.heap.process_heap(), 0, ptr, new_size)
+    }
+
+    /// Win64 ABI thunk for `free`.
+    pub extern "win64" fn win64_crt_free(ptr: usize) {
+        if ptr == 0 {
+            return;
+        }
+        if let Some(ctx) = active_ctx() {
+            ctx.heap.free(ctx.heap.process_heap(), ptr);
+        }
+    }
+
+    /// Win64 ABI thunk for `__C_specific_handler`.
+    pub extern "win64" fn win64_crt_c_specific_handler(
+        _exception_record: usize,
+        _establisher_frame: usize,
+        _context_record: usize,
+        _dispatcher_context: usize,
+    ) -> i32 {
+        1 // ExceptionContinueSearch
+    }
+
+    /// Win64 ABI thunk for `_cexit`.
+    pub extern "win64" fn win64_crt_cexit() {}
+
+    /// Win64 ABI thunk for `_register_onexit_function`.
+    pub extern "win64" fn win64_crt_register_onexit_function(_table: usize, _func: usize) -> i32 {
+        0
+    }
+
+    /// Win64 ABI thunk for `_initialize_onexit_table`.
+    pub extern "win64" fn win64_crt_initialize_onexit_table(_table: usize) -> i32 {
+        0
+    }
+
+    /// Win64 ABI thunk for `_seh_filter_exe` / `_seh_filter_dll`.
+    pub extern "win64" fn win64_crt_seh_filter(_xcpt_num: u32, _pxcpt_info: usize) -> i32 {
+        1 // EXCEPTION_EXECUTE_HANDLER
+    }
+
+    /// Win64 ABI thunk for `_get_initial_narrow_environment`.
+    pub extern "win64" fn win64_crt_get_initial_narrow_environment() -> *mut *mut u8 {
+        static mut EMPTY_ENV: [*mut u8; 1] = [std::ptr::null_mut()];
+        std::ptr::addr_of_mut!(EMPTY_ENV) as *mut *mut u8
+    }
+
+    /// Win64 ABI thunk for `_get_initial_wide_environment`.
+    pub extern "win64" fn win64_crt_get_initial_wide_environment() -> *mut *mut u16 {
+        static mut EMPTY_WENV: [*mut u16; 1] = [std::ptr::null_mut()];
+        std::ptr::addr_of_mut!(EMPTY_WENV) as *mut *mut u16
+    }
+
+    /// Win64 ABI thunk for `abort` / `terminate`.
+    pub extern "win64" fn win64_crt_abort() {
+        win64_exit_process(3);
     }
 }
