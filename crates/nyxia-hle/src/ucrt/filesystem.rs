@@ -1,7 +1,7 @@
 //! Clean-room UCRT `api-ms-win-crt-environment-*` and `api-ms-win-crt-filesystem-*` tail HLE exports.
 
-use std::collections::BTreeMap;
-use std::sync::{LazyLock, Mutex};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use nyxia_vfs::VfsNodeKind;
 
@@ -11,12 +11,54 @@ use crate::kernel::abi::win64_crt_malloc;
 
 use super::{EACCES, EINVAL, ENOENT, ENOMEM, ENOTDIR, ERANGE, EROFS, set_errno_val};
 
-/// Sandboxed per-process virtual environment: uppercase key -> (original key, value).
-static VIRTUAL_ENV: LazyLock<Mutex<BTreeMap<String, (String, String)>>> =
-    LazyLock::new(|| Mutex::new(BTreeMap::new()));
+struct VirtualProcessFs {
+    env: BTreeMap<String, (String, String)>,
+    cwd: String,
+}
 
-/// Sandboxed per-process virtual current working directory (Windows-style).
-static VIRTUAL_CWD: LazyLock<Mutex<String>> = LazyLock::new(|| Mutex::new(String::from("C:\\")));
+impl Default for VirtualProcessFs {
+    fn default() -> Self {
+        Self {
+            env: BTreeMap::new(),
+            cwd: String::from("C:\\"),
+        }
+    }
+}
+
+/// Sandboxed per-`KernelContext` virtual environment and CWD (keyed by context pointer).
+static PROCESS_FS_STATES: LazyLock<Mutex<HashMap<usize, VirtualProcessFs>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn current_ctx_key() -> usize {
+    KernelContext::current().map_or(0, |ctx| Arc::as_ptr(&ctx) as usize)
+}
+
+/// Resolve a potentially relative guest path against the active context's virtual CWD.
+pub(crate) fn resolve_guest_path_with_cwd(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let has_drive = trimmed.len() >= 2
+        && trimmed.as_bytes()[0].is_ascii_alphabetic()
+        && trimmed.as_bytes()[1] == b':';
+    if has_drive
+        || trimmed.starts_with('\\')
+        || trimmed.starts_with('/')
+        || trimmed.starts_with(r"\\?\")
+        || trimmed.starts_with(r"\\.\")
+    {
+        return trimmed.to_string();
+    }
+    let key = current_ctx_key();
+    let guard = PROCESS_FS_STATES.lock().unwrap_or_else(|e| e.into_inner());
+    let cwd = guard.get(&key).map_or("C:\\", |s| s.cwd.as_str());
+    if cwd.ends_with('\\') || cwd.ends_with('/') {
+        format!("{cwd}{trimmed}")
+    } else {
+        format!("{cwd}\\{trimmed}")
+    }
+}
 
 unsafe fn read_cstr_lossy(ptr: *const u8) -> String {
     if ptr.is_null() {
@@ -57,9 +99,11 @@ unsafe fn read_wstr_lossy(ptr: *const u16) -> String {
 /// Read a virtual environment variable (for testing/internal callers).
 #[allow(dead_code)]
 pub(crate) fn get_virtual_env(name: &str) -> Option<String> {
-    let guard = VIRTUAL_ENV.lock().unwrap_or_else(|e| e.into_inner());
+    let key = current_ctx_key();
+    let guard = PROCESS_FS_STATES.lock().unwrap_or_else(|e| e.into_inner());
     guard
-        .get(&name.to_ascii_uppercase())
+        .get(&key)
+        .and_then(|s| s.env.get(&name.to_ascii_uppercase()))
         .map(|(_, val)| val.clone())
 }
 
@@ -130,12 +174,14 @@ unsafe extern "win64" fn win64_putenv_s(varname: *const u8, value_string: *const
     }
     // SAFETY: caller guarantees NUL-terminated `value_string`.
     let value = unsafe { read_cstr_lossy(value_string) };
-    let key = name.to_ascii_uppercase();
-    let mut guard = VIRTUAL_ENV.lock().unwrap_or_else(|e| e.into_inner());
+    let env_key = name.to_ascii_uppercase();
+    let ctx_key = current_ctx_key();
+    let mut guard = PROCESS_FS_STATES.lock().unwrap_or_else(|e| e.into_inner());
+    let state = guard.entry(ctx_key).or_default();
     if value.is_empty() {
-        guard.remove(&key);
+        state.env.remove(&env_key);
     } else {
-        guard.insert(key, (name, value));
+        state.env.insert(env_key, (name, value));
     }
     0
 }
@@ -145,10 +191,13 @@ unsafe extern "win64" fn win64_wgetcwd(buffer: *mut u16, maxlen: i32) -> *mut u1
         set_errno_val(EINVAL);
         return std::ptr::null_mut();
     }
-    let cwd = VIRTUAL_CWD
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
+    let ctx_key = current_ctx_key();
+    let cwd = {
+        let guard = PROCESS_FS_STATES.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .get(&ctx_key)
+            .map_or_else(|| String::from("C:\\"), |s| s.cwd.clone())
+    };
     let mut wide: Vec<u16> = cwd.encode_utf16().collect();
     wide.push(0);
 
@@ -181,8 +230,10 @@ unsafe extern "win64" fn win64_wchdir(dirname: *const u16) -> i32 {
     }
     // SAFETY: caller guarantees NUL-terminated UTF-16 `dirname`.
     let raw = unsafe { read_wstr_lossy(dirname) };
-    let mut guard = VIRTUAL_CWD.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(vfs_rel) = resolve_virtual_path(&guard, &raw) else {
+    let ctx_key = current_ctx_key();
+    let mut guard = PROCESS_FS_STATES.lock().unwrap_or_else(|e| e.into_inner());
+    let state = guard.entry(ctx_key).or_default();
+    let Some(vfs_rel) = resolve_virtual_path(&state.cwd, &raw) else {
         set_errno_val(ENOENT);
         return -1;
     };
@@ -204,11 +255,23 @@ unsafe extern "win64" fn win64_wchdir(dirname: *const u16) -> i32 {
     }
 
     if vfs_rel.is_empty() {
-        *guard = String::from("C:\\");
+        state.cwd = String::from("C:\\");
     } else {
-        *guard = format!("C:\\{}", vfs_rel.replace('/', "\\"));
+        state.cwd = format!("C:\\{}", vfs_rel.replace('/', "\\"));
     }
     0
+}
+
+fn read_only_fs_errno(raw: &str, ro_err: i32) -> i32 {
+    if let Some(ctx) = KernelContext::current() {
+        let resolved = resolve_guest_path_with_cwd(raw);
+        if let Ok(vfs_path) = crate::kernel::translate_guest_path(&resolved)
+            && ctx.vfs().stat(&vfs_path).is_err()
+        {
+            return ENOENT;
+        }
+    }
+    ro_err
 }
 
 unsafe extern "win64" fn win64_wremove(path: *const u16) -> i32 {
@@ -222,7 +285,7 @@ unsafe extern "win64" fn win64_wremove(path: *const u16) -> i32 {
         set_errno_val(EINVAL);
         return -1;
     }
-    set_errno_val(EROFS);
+    set_errno_val(read_only_fs_errno(&raw, EROFS));
     -1
 }
 
@@ -239,7 +302,7 @@ unsafe extern "win64" fn win64_wrename(oldname: *const u16, newname: *const u16)
         set_errno_val(EINVAL);
         return -1;
     }
-    set_errno_val(EACCES);
+    set_errno_val(read_only_fs_errno(&old_s, EACCES));
     -1
 }
 
@@ -254,7 +317,7 @@ unsafe extern "win64" fn win64_wrmdir(dirname: *const u16) -> i32 {
         set_errno_val(EINVAL);
         return -1;
     }
-    set_errno_val(EROFS);
+    set_errno_val(read_only_fs_errno(&raw, EROFS));
     -1
 }
 

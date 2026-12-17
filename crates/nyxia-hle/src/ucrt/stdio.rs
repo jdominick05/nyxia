@@ -145,7 +145,8 @@ fn open_vfs_stream(guest_path: &str, mode: &str) -> *mut CrtFile {
         set_errno_val(ENOENT);
         return std::ptr::null_mut();
     };
-    let Ok(vfs_path) = translate_guest_path(guest_path) else {
+    let resolved = super::filesystem::resolve_guest_path_with_cwd(guest_path);
+    let Ok(vfs_path) = translate_guest_path(&resolved) else {
         set_errno_val(ENOENT);
         return std::ptr::null_mut();
     };
@@ -337,6 +338,7 @@ unsafe extern "win64" fn win64_fseeki64(stream: *mut CrtFile, offset: i64, origi
     s.pos = target as u64;
     s.eof = false;
     s.ungot = None;
+    s.ungot_w = None;
     0
 }
 
@@ -357,7 +359,9 @@ unsafe extern "win64" fn win64_ftell(stream: *mut CrtFile) -> i32 {
         set_errno_val(EBADF);
         return -1;
     };
-    let pos = s.pos.saturating_sub(u64::from(s.ungot.is_some()));
+    let pos = s
+        .pos
+        .saturating_sub(u64::from(s.ungot.is_some()) + u64::from(s.ungot_w.is_some()));
     i32::try_from(pos).unwrap_or(-1)
 }
 
@@ -1391,7 +1395,8 @@ unsafe extern "win64" fn win64_ftelli64(stream: *mut CrtFile) -> i64 {
         set_errno_val(EBADF);
         return -1;
     };
-    s.pos.saturating_sub(u64::from(s.ungot.is_some())) as i64
+    s.pos
+        .saturating_sub(u64::from(s.ungot.is_some()) + u64::from(s.ungot_w.is_some())) as i64
 }
 
 unsafe extern "win64" fn win64_ferror(stream: *mut CrtFile) -> i32 {
@@ -1438,14 +1443,10 @@ unsafe extern "win64" fn win64_fgetwc(stream: *mut CrtFile) -> u16 {
             return w;
         }
     }
-    let mut buf = [0u8; 2];
-    // SAFETY: `buf` has 2 writable bytes.
-    let n = unsafe { win64_fread(buf.as_mut_ptr(), 1, 2, stream) };
-    if n == 2 {
-        u16::from_le_bytes(buf)
-    } else {
-        0xFFFF
-    }
+    let mut byte = 0u8;
+    // SAFETY: `byte` is 1 writable byte; in `"C"` locale (`MB_CUR_MAX == 1`), `fgetwc` reads 1 byte.
+    let n = unsafe { win64_fread(&mut byte, 1, 1, stream) };
+    if n == 1 { byte as u16 } else { 0xFFFF }
 }
 
 unsafe extern "win64" fn win64_fputwc(c: u16, stream: *mut CrtFile) -> u16 {
@@ -1453,10 +1454,14 @@ unsafe extern "win64" fn win64_fputwc(c: u16, stream: *mut CrtFile) -> u16 {
         set_errno_val(EINVAL);
         return 0xFFFF;
     }
-    let bytes = c.to_le_bytes();
-    // SAFETY: `bytes` has 2 readable bytes.
-    let n = unsafe { win64_fwrite(bytes.as_ptr(), 1, 2, stream) };
-    if n == 2 { c } else { 0xFFFF }
+    if c > 0xFF {
+        set_errno_val(super::EILSEQ);
+        return 0xFFFF;
+    }
+    let byte = c as u8;
+    // SAFETY: `byte` is 1 readable byte.
+    let n = unsafe { win64_fwrite(&byte, 1, 1, stream) };
+    if n == 1 { c } else { 0xFFFF }
 }
 
 unsafe extern "win64" fn win64_ungetwc(c: u16, stream: *mut CrtFile) -> u16 {
@@ -1550,7 +1555,8 @@ fn open_vfs_fd(guest_path: &str, oflag: i32) -> i32 {
         set_errno_val(ENOENT);
         return -1;
     };
-    let Ok(vfs_path) = translate_guest_path(guest_path) else {
+    let resolved = super::filesystem::resolve_guest_path_with_cwd(guest_path);
+    let Ok(vfs_path) = translate_guest_path(&resolved) else {
         set_errno_val(ENOENT);
         return -1;
     };

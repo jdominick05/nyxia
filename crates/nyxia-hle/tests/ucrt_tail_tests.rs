@@ -344,6 +344,23 @@ fn convert_and_wide_safe_strings() {
         assert_eq!(ret_len, 6);
         assert_eq!(read_cstr(mb.as_ptr()), "Hello");
 
+        // _TRUNCATE when string fits in destination (must not panic)
+        let fit_w = to_wstr("Hi");
+        let mut fit_mb = [0u8; 64];
+        let mut fit_ret = 0usize;
+        assert_eq!(
+            wcstombs_s(
+                &mut fit_ret,
+                fit_mb.as_mut_ptr(),
+                fit_mb.len(),
+                fit_w.as_ptr(),
+                usize::MAX
+            ),
+            0
+        );
+        assert_eq!(fit_ret, 3);
+        assert_eq!(read_cstr(fit_mb.as_ptr()), "Hi");
+
         let mut dst = [0u16; 8];
         assert_eq!(
             wcscpy_s(dst.as_mut_ptr(), dst.len(), to_wstr("Hi").as_ptr()),
@@ -545,6 +562,7 @@ fn stdio_vsnprintf_s_fd_io_and_sandbox_fs() {
     let dir = TempDir::new("vfs");
     fs::create_dir_all(dir.0.join("sub")).unwrap();
     fs::write(dir.0.join("hello.txt"), b"HelloVFS!").unwrap();
+    fs::write(dir.0.join("sub").join("rel.txt"), b"SubRel").unwrap();
     let ctx = make_ctx(&dir);
     let _guard = KernelContext::enter(&ctx);
 
@@ -583,6 +601,10 @@ fn stdio_vsnprintf_s_fd_io_and_sandbox_fs() {
         unsafe { std::mem::transmute(resolve_sym(&reg, "ucrtbase", "fclose")) };
     let ftelli64_fn: unsafe extern "win64" fn(*mut CrtFile) -> i64 =
         unsafe { std::mem::transmute(resolve_sym(&reg, "ucrtbase", "_ftelli64")) };
+    let fgetwc_fn: unsafe extern "win64" fn(*mut CrtFile) -> u16 =
+        unsafe { std::mem::transmute(resolve_sym(&reg, "ucrtbase", "fgetwc")) };
+    let ungetwc_fn: unsafe extern "win64" fn(u16, *mut CrtFile) -> u16 =
+        unsafe { std::mem::transmute(resolve_sym(&reg, "ucrtbase", "ungetwc")) };
 
     unsafe {
         // __stdio_common_vsnprintf_s with _TRUNCATE
@@ -610,17 +632,28 @@ fn stdio_vsnprintf_s_fd_io_and_sandbox_fs() {
         assert_eq!(close_fn(fd), 0);
         assert_eq!(write_fn(1, b"ok".as_ptr(), 2), 2);
 
-        // _fsopen + _ftelli64
+        // _fsopen + _ftelli64 + fgetwc + ungetwc (C locale single-byte)
         let f = fsopen_fn(b"C:\\hello.txt\0".as_ptr(), b"rb\0".as_ptr(), 0);
         assert!(!f.is_null());
         assert_eq!(ftelli64_fn(f), 0);
+        assert_eq!(fgetwc_fn(f), b'H' as u16);
+        assert_eq!(ungetwc_fn(b'X' as u16, f), b'X' as u16);
+        assert_eq!(ftelli64_fn(f), 0);
+        assert_eq!(fgetwc_fn(f), b'X' as u16);
+        assert_eq!(fgetwc_fn(f), b'e' as u16);
         assert_eq!(fclose_fn(f), 0);
 
-        // Sandboxed _wchdir / _wgetcwd / _wremove / _putenv_s
+        // Sandboxed _wchdir / _wgetcwd + relative _open / _wremove / _putenv_s
         assert_eq!(wchdir(to_wstr("C:\\sub").as_ptr()), 0);
         let mut cwd_buf = [0u16; 64];
         assert!(!wgetcwd(cwd_buf.as_mut_ptr(), 64).is_null());
         assert_eq!(read_wstr(cwd_buf.as_ptr()), "C:\\sub");
+        let rel_fd = open_fn(b"rel.txt\0".as_ptr(), 0, 0);
+        assert!(rel_fd >= 3);
+        let mut rel_buf = [0u8; 8];
+        assert_eq!(read_fn(rel_fd, rel_buf.as_mut_ptr(), 8), 6);
+        assert_eq!(&rel_buf[..6], b"SubRel");
+        assert_eq!(close_fn(rel_fd), 0);
         assert_eq!(wchdir(to_wstr("C:\\").as_ptr()), 0);
         assert_eq!(wremove(to_wstr("C:\\hello.txt").as_ptr()), -1);
         assert!(dir.0.join("hello.txt").exists()); // host file untouched

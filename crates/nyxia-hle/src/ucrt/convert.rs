@@ -662,7 +662,7 @@ unsafe extern "win64" fn win64_wcstombs_s(
     const TRUNCATE: usize = usize::MAX;
     if count == TRUNCATE {
         let mut copy_len = utf8.len().min(size_in_bytes - 1);
-        while copy_len > 0 && (utf8[copy_len] & 0xC0) == 0x80 && copy_len < utf8.len() {
+        while copy_len > 0 && copy_len < utf8.len() && (utf8[copy_len] & 0xC0) == 0x80 {
             copy_len -= 1;
         }
         if copy_len > 0 {
