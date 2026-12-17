@@ -10,6 +10,7 @@ mod artwork;
 mod bench;
 mod config;
 mod demo3d;
+mod ffx_ffi;
 mod headless_png;
 mod jobs;
 mod library;

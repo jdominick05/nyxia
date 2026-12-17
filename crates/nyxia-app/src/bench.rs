@@ -1816,7 +1816,8 @@ pub fn run_bench_suite(
     let adapter = host.adapter_info();
     let dev = host.device_info();
     let features = host.features();
-    let (_, fsr4_label) = Fsr4Tier::classify(&adapter.name);
+    let (_, fsr4_label) =
+        Fsr4Tier::classify_with_pci(&adapter.name, adapter.vendor_id, adapter.device_id);
 
     let cache = ShaderCache::new();
     let max_pixels = (BENCH_WIDTH as u64) * (BENCH_HEIGHT as u64);

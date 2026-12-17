@@ -10,12 +10,16 @@ skips legacy spatial and early temporal tiers (FSR 1 / FSR 2) and targets:
   Halton(2, 3) sub-pixel jitter, 3x3 neighborhood color-clamping, and optional
   contrast-preserving sharpening. Works out-of-the-box with zero external DLLs.
 - **AMD FidelityFX FSR 3.1.5** (`UpscalerBackend::Fsr315`) — Temporal upscaling
-  plus optional Optical Flow / Frame Generation (`frame_gen_enabled`).
-- **AMD FidelityFX FSR 4 (ML)** (`UpscalerBackend::Fsr4`) — Automatically
-  classifies the active Vulkan 1.3 adapter into:
-  - **FP8 Tier** on AMD RDNA 4 (Radeon RX 9000 series)
-  - **INT8 Compute Tier** on AMD RDNA 3 (RX 7000), RDNA 2 (RX 6000), and
-    generic Vulkan 1.3 adapters
+  plus optional Optical Flow / Frame Generation (`frame_gen_enabled`) backed by
+  [`FrameGenSynthesizer`] (`t = 0.5` motion-compensated midpoint synthesis).
+- **AMD FidelityFX FSR 4 (ML)** (`UpscalerBackend::Fsr4`) — Clean-room
+  `Fsr4TemporalUpscaler` (Lanczos-2 spatial reconstruction, RCAS contrast-adaptive
+  sharpening, and tier-quantized temporal weighting) with PCI-aware adapter
+  classification (`Fsr4Tier::classify_with_pci`):
+  - **FP8 Tier** (`Fp8Rdna4`) on AMD RDNA 4 (e.g. Radeon RX 9070 XT, `0x1002:0x7550..=0x755F`)
+  - **INT8 Compute Tier** (`Int8Compute`) on AMD RDNA 3 (e.g. Radeon RX 7900 XTX,
+    `0x1002:0x7440..=0x748F`), RDNA 2 (`0x1002:0x73A0..=0x73FF`), and
+    NVIDIA (e.g. Turing/Blackwell) / Intel / generic Vulkan 1.3 adapters
 
 ## Quality Presets
 
@@ -40,17 +44,34 @@ Every frame rendered for temporal upscaling provides:
 - `reset`: Discontinuity / first-frame history reset flag
 - `sharpness`: Contrast-preserving sharpen strength (`0.0..=1.0`)
 
-## Drop-in Official MIT FidelityFX SDK 2.x Libraries
+## Drop-in Official MIT FidelityFX SDK 2.x Libraries & C ABI Loader
+
+`crates/nyxia-app/src/ffx_ffi.rs` implements a clean-room dynamic FFI loader
+(`FidelityFxLibrary` + `FfxLibraryProbe`) for the public MIT **AMD FidelityFX
+SDK 2.x** C ABI (`ffxCreateContext`, `ffxDestroyContext`, `ffxConfigure`,
+`ffxQuery`, `ffxDispatch`), using `LoadLibraryW`/`GetProcAddress`/`FreeLibrary`
+on Windows and `dlopen`/`dlsym`/`dlclose` on Unix.
 
 At startup, Nyxia probes beside `nyxia-app.exe` and in `fidelityfx/` for
 official MIT-licensed AMD FidelityFX SDK 2.x runtime libraries:
 
-- Windows: `amd_fidelityfx_vk_x64.dll` or `ffx_fsr3upscaler_x64.dll`
+- Windows: `amd_fidelityfx_vk_x64.dll`, `amd_fidelityfx_vk_loader_x64.dll`,
+  `amd_fidelityfx_upscaler_dx12.dll`, or `ffx_fsr3upscaler_x64.dll`
 - Linux: `libamd_fidelityfx_vk.so`
 
-If no external SDK library is present, Nyxia reports the probe status in
-**Settings -> Upscaling & Frame Generation (FidelityFX)** and gracefully falls
-back to `Built-in Temporal` without crashing.
+When a valid library is loaded, `FidelityFxLibrary::query_versions` queries
+available SDK versions via `ffxQuery` (`FFX_API_DESC_TYPE_GETVERSIONS`). If no
+external SDK library is present (or if a file fails validation), Nyxia reports
+the probe status in **Settings -> Upscaling & Frame Generation (FidelityFX)**
+(`SDK 2.x FFI ready` vs `Clean-room fallback`) and gracefully falls back to
+`BuiltInTemporalUpscaler` / `Fsr4TemporalUpscaler` without crashing.
+
+## FSR 3.1.5 Frame Generation (`FrameGenSynthesizer`)
+
+`FrameGenSynthesizer::synthesize_midpoint` implements a clean-room
+motion-compensated `t = 0.5` intermediate frame synthesizer taking
+`(prev_rgba8, curr_rgba8, motion_vectors_rg32f, size)` and producing an
+interpolated RGBA8 frame for **FSR 3.1.5 Frame Generation** mode.
 
 ## Interactive Frame Pacing
 
