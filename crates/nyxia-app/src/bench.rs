@@ -2160,6 +2160,76 @@ pub fn run_bench_cli(
     Ok(())
 }
 
+/// Pleasant stereo harmonic synthesizer for Page 5 (`5: I/O & Audio`).
+struct Page5AudioSynth {
+    phase_a: f32,
+    phase_b: f32,
+    env_phase: f32,
+    beep_phase: f32,
+    beep_frames_left: usize,
+    scratch: Vec<f32>,
+}
+
+impl Page5AudioSynth {
+    fn new() -> Self {
+        Self {
+            phase_a: 0.0,
+            phase_b: 0.0,
+            env_phase: 0.0,
+            beep_phase: 0.0,
+            beep_frames_left: 0,
+            scratch: Vec::with_capacity(4096),
+        }
+    }
+
+    fn trigger_beep(&mut self, sample_rate: u32) {
+        self.beep_frames_left = (sample_rate / 12) as usize;
+    }
+
+    fn pump(&mut self, ring: &RingBufferAudio) -> f32 {
+        const TARGET_BUFFERED_SAMPLES: usize = 3840; // ~40 ms stereo @ 48 kHz
+        let sr = ring.sample_rate_hz().max(1) as f32;
+        let buffered = ring.metrics().buffered_samples;
+        let needed_frames = TARGET_BUFFERED_SAMPLES.saturating_sub(buffered) / 2;
+        if needed_frames == 0 {
+            return 0.35;
+        }
+
+        let inc_a = std::f32::consts::TAU * 440.0 / sr;
+        let inc_b = std::f32::consts::TAU * 554.37 / sr;
+        let inc_env = std::f32::consts::TAU * 1.5 / sr;
+        let inc_beep = std::f32::consts::TAU * 660.0 / sr;
+
+        self.scratch.clear();
+        self.scratch.reserve(needed_frames * 2);
+        let mut peak = 0.0f32;
+
+        for _ in 0..needed_frames {
+            let env = 0.65 + 0.35 * self.env_phase.sin();
+            let chime = (self.phase_a.sin() * 0.65 + self.phase_b.sin() * 0.35) * 0.18 * env;
+            let beep = if self.beep_frames_left > 0 {
+                self.beep_frames_left -= 1;
+                self.beep_phase.sin() * 0.16
+            } else {
+                0.0
+            };
+            let left = (chime + beep).clamp(-0.9, 0.9);
+            let right = (chime * 0.95 + beep).clamp(-0.9, 0.9);
+            peak = peak.max(left.abs()).max(right.abs());
+            self.scratch.push(left);
+            self.scratch.push(right);
+
+            self.phase_a = (self.phase_a + inc_a) % std::f32::consts::TAU;
+            self.phase_b = (self.phase_b + inc_b) % std::f32::consts::TAU;
+            self.env_phase = (self.env_phase + inc_env) % std::f32::consts::TAU;
+            self.beep_phase = (self.beep_phase + inc_beep) % std::f32::consts::TAU;
+        }
+
+        let _ = ring.submit_pcm_f32(&self.scratch);
+        (peak * 3.0).clamp(0.15, 1.0)
+    }
+}
+
 /// Interactive background session thread for `Nyxia Capability Bench`.
 #[allow(clippy::too_many_arguments)]
 pub fn run_bench_session_thread(
@@ -2172,6 +2242,7 @@ pub fn run_bench_session_thread(
     val_errs: Arc<AtomicUsize>,
     settings: Arc<Mutex<BenchSessionSettings>>,
     pause_flag: Arc<AtomicBool>,
+    audio_ring: Option<Arc<RingBufferAudio>>,
 ) {
     let baseline = validation_errors();
     let res = run_bench_session_inner(
@@ -2183,6 +2254,7 @@ pub fn run_bench_session_thread(
         &state,
         &settings,
         &pause_flag,
+        audio_ring.as_deref(),
     );
     let errs = validation_errors().saturating_sub(baseline);
     val_errs.store(errs, Ordering::Release);
@@ -2207,6 +2279,7 @@ fn run_bench_session_inner(
     state: &Arc<Mutex<RuntimeState>>,
     settings: &Arc<Mutex<BenchSessionSettings>>,
     pause_flag: &Arc<AtomicBool>,
+    audio_ring: Option<&RingBufferAudio>,
 ) -> Result<()> {
     let push_log = |msg: String| {
         let mut g = logs.lock().unwrap_or_else(|p| p.into_inner());
@@ -2290,7 +2363,12 @@ fn run_bench_session_inner(
 
     let clock = default_clock();
     let started = Instant::now();
-    let audio_peak = exercise_io_diagnostics(vfs_ok);
+    let base_audio_peak = exercise_io_diagnostics(vfs_ok);
+    let mut audio_synth = Page5AudioSynth::new();
+    let mut prev_page = settings
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .active_page;
     let mut active_backend = settings.lock().unwrap_or_else(|p| p.into_inner()).backend;
     let mut upscaler = create_upscaler(active_backend);
     let mut frame_idx = 0u64;
@@ -2301,6 +2379,9 @@ fn run_bench_session_inner(
 
     while !frame_sink.is_stop_requested() {
         if pause_flag.load(Ordering::Acquire) {
+            if let Some(ring) = audio_ring {
+                ring.clear();
+            }
             std::thread::sleep(Duration::from_millis(25));
             continue;
         }
@@ -2336,6 +2417,22 @@ fn run_bench_session_inner(
         }
 
         let page = cfg.active_page;
+        let audio_peak = if let Some(ring) = audio_ring {
+            if page == BenchPage::Io {
+                if newly_pressed != 0 {
+                    audio_synth.trigger_beep(ring.sample_rate_hz());
+                }
+                audio_synth.pump(ring)
+            } else {
+                if prev_page == BenchPage::Io {
+                    ring.clear();
+                }
+                base_audio_peak
+            }
+        } else {
+            base_audio_peak
+        };
+        prev_page = page;
         let pipe = &pipelines
             .iter()
             .find(|(p, _)| *p == page)

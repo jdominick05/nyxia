@@ -1,7 +1,10 @@
 //! Clean-room bounded ring-buffer [`HostAudio`] backend.
 
 use std::collections::VecDeque;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use crate::error::{OsError, OsResult};
 use crate::stubs::HostAudio;
@@ -141,5 +144,205 @@ impl HostAudio for RingBufferAudio {
             guard.dropped_samples = guard.dropped_samples.saturating_add(dropped as u64);
         }
         Ok(accept)
+    }
+}
+
+/// Lightweight host audio playback stream draining [`RingBufferAudio`] to speakers.
+///
+/// On Windows, opens a `winmm` `waveOut` PCM device with a 4-buffer (~20 ms each) ring
+/// and degrades gracefully to a silent drain loop when no audio hardware is present
+/// (for example on headless CI runners). On non-Windows targets, drains the ring
+/// silently without requiring OS audio development libraries.
+#[derive(Debug)]
+pub struct AudioPlaybackStream {
+    stop: Arc<AtomicBool>,
+    join_handle: Option<JoinHandle<()>>,
+}
+
+impl AudioPlaybackStream {
+    /// Start a background playback thread draining `ring` until dropped or [`Self::stop`] is called.
+    #[must_use]
+    pub fn start(ring: Arc<RingBufferAudio>, muted: Arc<AtomicBool>) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let handle = thread::Builder::new()
+            .name("nyxia-audio-out".to_string())
+            .spawn(move || {
+                playback_thread_main(&ring, &muted, &stop_bg);
+            })
+            .ok();
+        Self {
+            stop,
+            join_handle: handle,
+        }
+    }
+
+    /// Signal the playback thread to stop and join it.
+    pub fn stop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(handle) = self.join_handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for AudioPlaybackStream {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn fill_i16_from_ring(
+    ring: &RingBufferAudio,
+    muted: &AtomicBool,
+    scratch: &mut [f32],
+    out: &mut [i16],
+) {
+    debug_assert_eq!(scratch.len(), out.len());
+    let read = ring.drain_pcm_f32(scratch);
+    if muted.load(Ordering::Acquire) || read == 0 {
+        out.fill(0);
+        return;
+    }
+    for (dst, &src) in out.iter_mut().zip(scratch.iter()) {
+        let clamped = src.clamp(-1.0, 1.0);
+        *dst = (clamped * 32767.0).round() as i16;
+    }
+}
+
+fn silent_drain_loop(ring: &RingBufferAudio, stop: &AtomicBool, samples_per_buf: usize) {
+    let mut scratch = vec![0.0f32; samples_per_buf];
+    while !stop.load(Ordering::Acquire) {
+        let _ = ring.drain_pcm_f32(&mut scratch);
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[cfg(windows)]
+fn playback_thread_main(ring: &RingBufferAudio, muted: &AtomicBool, stop: &AtomicBool) {
+    use windows_sys::Win32::Media::Audio::{
+        CALLBACK_NULL, HWAVEOUT, WAVE_FORMAT_PCM, WAVE_MAPPER, WAVEFORMATEX, WAVEHDR, WHDR_DONE,
+        waveOutClose, waveOutOpen, waveOutPrepareHeader, waveOutReset, waveOutUnprepareHeader,
+        waveOutWrite,
+    };
+
+    const MMSYSERR_NOERROR: u32 = 0;
+    const NUM_BUFFERS: usize = 4;
+
+    let sample_rate = ring.sample_rate_hz();
+    let channels = ring.channels();
+    if sample_rate == 0 || channels == 0 {
+        return;
+    }
+
+    let frames_per_buf = (sample_rate / 50).max(64) as usize;
+    let samples_per_buf = frames_per_buf * (channels as usize);
+    let bytes_per_buf = (samples_per_buf * std::mem::size_of::<i16>()) as u32;
+
+    let block_align = channels.saturating_mul(2);
+    let wfx = WAVEFORMATEX {
+        wFormatTag: WAVE_FORMAT_PCM as u16,
+        nChannels: channels,
+        nSamplesPerSec: sample_rate,
+        nAvgBytesPerSec: sample_rate.saturating_mul(u32::from(block_align)),
+        nBlockAlign: block_align,
+        wBitsPerSample: 16,
+        cbSize: 0,
+    };
+
+    let mut hwo: HWAVEOUT = std::ptr::null_mut();
+    // SAFETY: `hwo` and `wfx` are valid stack locals for the duration of `waveOutOpen`.
+    let open_res = unsafe { waveOutOpen(&mut hwo, WAVE_MAPPER, &wfx, 0, 0, CALLBACK_NULL) };
+    if open_res != MMSYSERR_NOERROR || hwo.is_null() {
+        // Headless CI or systems without an audio output device degrade to silent drain.
+        silent_drain_loop(ring, stop, samples_per_buf);
+        return;
+    }
+
+    let mut pcm_bufs: Vec<Box<[i16]>> = (0..NUM_BUFFERS)
+        .map(|_| vec![0i16; samples_per_buf].into_boxed_slice())
+        .collect();
+    let mut hdrs: Vec<WAVEHDR> = pcm_bufs
+        .iter_mut()
+        .map(|buf| WAVEHDR {
+            lpData: buf.as_mut_ptr().cast(),
+            dwBufferLength: bytes_per_buf,
+            dwBytesRecorded: 0,
+            dwUser: 0,
+            dwFlags: 0,
+            dwLoops: 0,
+            lpNext: std::ptr::null_mut(),
+            reserved: 0,
+        })
+        .collect();
+
+    let hdr_size = std::mem::size_of::<WAVEHDR>() as u32;
+    let mut prepared = [false; NUM_BUFFERS];
+    let mut scratch = vec![0.0f32; samples_per_buf];
+
+    for i in 0..NUM_BUFFERS {
+        // SAFETY: `hdrs[i]` points to `pcm_bufs[i]` which stays pinned on the heap for the loop.
+        let prep_res = unsafe { waveOutPrepareHeader(hwo, &mut hdrs[i], hdr_size) };
+        if prep_res == MMSYSERR_NOERROR {
+            prepared[i] = true;
+            fill_i16_from_ring(ring, muted, &mut scratch, &mut pcm_bufs[i]);
+            // SAFETY: Header is prepared and buffer remains valid until `waveOutUnprepareHeader`.
+            let _ = unsafe { waveOutWrite(hwo, &mut hdrs[i], hdr_size) };
+        }
+    }
+
+    while !stop.load(Ordering::Acquire) {
+        let mut any_submitted = false;
+        for i in 0..NUM_BUFFERS {
+            if prepared[i] && (hdrs[i].dwFlags & WHDR_DONE) != 0 {
+                fill_i16_from_ring(ring, muted, &mut scratch, &mut pcm_bufs[i]);
+                // SAFETY: Header was returned (`WHDR_DONE`) and remains prepared.
+                let _ = unsafe { waveOutWrite(hwo, &mut hdrs[i], hdr_size) };
+                any_submitted = true;
+            }
+        }
+        if !any_submitted {
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    // SAFETY: `hwo` is valid; reset marks all queued headers `WHDR_DONE` before unpreparing.
+    unsafe {
+        let _ = waveOutReset(hwo);
+        for i in 0..NUM_BUFFERS {
+            if prepared[i] {
+                let _ = waveOutUnprepareHeader(hwo, &mut hdrs[i], hdr_size);
+            }
+        }
+        let _ = waveOutClose(hwo);
+    }
+}
+
+#[cfg(not(windows))]
+fn playback_thread_main(ring: &RingBufferAudio, _muted: &AtomicBool, stop: &AtomicBool) {
+    let frames_per_buf = (ring.sample_rate_hz() / 50).max(64) as usize;
+    let samples_per_buf = frames_per_buf * (ring.channels().max(1) as usize);
+    silent_drain_loop(ring, stop, samples_per_buf);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn audio_playback_stream_starts_and_stops_cleanly() {
+        let ring = Arc::new(RingBufferAudio::new(48_000, 2, 8192).expect("valid ring"));
+        let muted = Arc::new(AtomicBool::new(true));
+        let samples = vec![0.25f32; 960];
+        let _ = ring.submit_pcm_f32(&samples);
+
+        let mut stream = AudioPlaybackStream::start(Arc::clone(&ring), Arc::clone(&muted));
+        thread::sleep(Duration::from_millis(40));
+        muted.store(false, Ordering::Release);
+        let _ = ring.submit_pcm_f32(&samples);
+        thread::sleep(Duration::from_millis(40));
+        stream.stop();
+        // Calling stop twice or dropping after stop must be idempotent.
+        stream.stop();
     }
 }
