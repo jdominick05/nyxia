@@ -1029,12 +1029,43 @@ fn crt_kernel32_and_virtual_user32_hle_work_end_to_end() {
     abi::win64_exit_process(42);
     assert_eq!(ctx.exit_code(), Some(42));
 
-    // Virtual headless user32.dll window & message loop
+    // ExitProcess inside run_guest_entry unwinds without executing following code
+    let exit_rc = nyxia_hle::kernel::run_guest_entry(|| {
+        abi::win64_exit_process(77);
+        unreachable!("ExitProcess must unwind before reaching sentinel");
+    });
+    assert_eq!(exit_rc, 77);
+    assert_eq!(ctx.exit_code(), Some(77));
+
+    // Virtual headless user32.dll window & message loop with counting WNDPROC
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+    static WM_CREATE_COUNT: AtomicUsize = AtomicUsize::new(0);
+    static WM_DESTROY_COUNT: AtomicUsize = AtomicUsize::new(0);
+    unsafe extern "win64" fn test_wnd_proc(
+        hwnd: isize,
+        msg: u32,
+        wparam: usize,
+        lparam: isize,
+    ) -> isize {
+        match msg {
+            nyxia_hle::user32::WM_CREATE => {
+                WM_CREATE_COUNT.fetch_add(1, AtomicOrdering::Relaxed);
+                0
+            }
+            nyxia_hle::user32::WM_DESTROY => {
+                WM_DESTROY_COUNT.fetch_add(1, AtomicOrdering::Relaxed);
+                win64_post_quit_message(99);
+                0
+            }
+            _ => win64_def_window_proc_w(hwnd, msg, wparam, lparam),
+        }
+    }
+
     let cls_name: Vec<u16> = "NyxiaTestWnd\0".encode_utf16().collect();
     let wcx = WNDCLASSEXW {
         cb_size: std::mem::size_of::<WNDCLASSEXW>() as u32,
         style: 0,
-        lpfn_wnd_proc: win64_def_window_proc_w as *const () as usize,
+        lpfn_wnd_proc: test_wnd_proc as *const () as usize,
         cb_cls_extra: 0,
         cb_wnd_extra: 0,
         h_instance: 0,
@@ -1077,6 +1108,7 @@ fn crt_kernel32_and_virtual_user32_hle_work_end_to_end() {
         )
     };
     assert_ne!(hwnd, 0);
+    assert_eq!(WM_CREATE_COUNT.load(AtomicOrdering::Relaxed), 1);
     assert_eq!(win64_show_window(hwnd, 1), 0);
     assert_eq!(win64_update_window(hwnd), 1);
 
@@ -1085,19 +1117,16 @@ fn crt_kernel32_and_virtual_user32_hle_work_end_to_end() {
     assert_eq!(client_rect.right, 800);
     assert_eq!(client_rect.bottom, 600);
 
-    win64_post_quit_message(7);
+    assert_eq!(win64_destroy_window(hwnd), 1);
+    assert_eq!(WM_DESTROY_COUNT.load(AtomicOrdering::Relaxed), 1);
     let mut msg = MSG::default();
     assert_eq!(
-        unsafe { win64_peek_message_w(&mut msg, hwnd, 0, 0, PM_REMOVE) },
+        unsafe { win64_peek_message_w(&mut msg, 0, 0, 0, PM_REMOVE) },
         1
     );
     assert_eq!(msg.message, WM_QUIT);
-    assert_eq!(msg.wparam, 7);
+    assert_eq!(msg.wparam, 99);
     assert_eq!(win64_translate_message(&msg), 1);
     unsafe { win64_dispatch_message_w(&msg) };
-
-    assert_eq!(win64_destroy_window(hwnd), 1);
-    let mut msg2 = MSG::default();
-    assert_eq!(unsafe { win64_get_message_w(&mut msg2, 0, 0, 0) }, 1); // WM_DESTROY
-    assert_eq!(unsafe { win64_get_message_w(&mut msg2, 0, 0, 0) }, 0); // WM_QUIT
+    assert_eq!(unsafe { win64_get_message_w(&mut msg, 0, 0, 0) }, 0); // WM_QUIT
 }

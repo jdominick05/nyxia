@@ -8,6 +8,8 @@ use std::sync::atomic::{AtomicIsize, AtomicU16, Ordering};
 use crate::exports::ExportRegistry;
 use crate::kernel::KernelContext;
 
+/// Win32 `WM_CREATE` message.
+pub const WM_CREATE: u32 = 0x0001;
 /// Win32 `WM_DESTROY` message.
 pub const WM_DESTROY: u32 = 0x0002;
 /// Win32 `WM_QUIT` message.
@@ -276,6 +278,12 @@ pub unsafe extern "win64" fn win64_create_window_ex_w(
                 visible: false,
             },
         );
+    if wnd_proc != 0 {
+        type WndProcFn = unsafe extern "win64" fn(isize, u32, usize, isize) -> isize;
+        // SAFETY: `wnd_proc` was registered via `RegisterClassExW`.
+        let proc: WndProcFn = unsafe { std::mem::transmute(wnd_proc) };
+        unsafe { proc(hwnd, WM_CREATE, 0, 0) };
+    }
     hwnd
 }
 
@@ -284,25 +292,28 @@ pub extern "win64" fn win64_destroy_window(hwnd: isize) -> i32 {
     let Some(ctx) = KernelContext::current() else {
         return 0;
     };
-    let removed = ctx
+    let wnd_proc = ctx
         .user32()
         .windows
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .remove(&hwnd);
-    if removed.is_some() {
-        ctx.user32().post_message(MSG {
-            hwnd,
-            message: WM_DESTROY,
-            wparam: 0,
-            lparam: 0,
-            time: 0,
-            pt: POINT::default(),
-        });
-        1
-    } else {
-        0
+        .get(&hwnd)
+        .map(|w| w.wnd_proc);
+    let Some(wnd_proc) = wnd_proc else {
+        return 0;
+    };
+    if wnd_proc != 0 {
+        type WndProcFn = unsafe extern "win64" fn(isize, u32, usize, isize) -> isize;
+        // SAFETY: `wnd_proc` was registered via `RegisterClassExW`.
+        let proc: WndProcFn = unsafe { std::mem::transmute(wnd_proc) };
+        unsafe { proc(hwnd, WM_DESTROY, 0, 0) };
     }
+    ctx.user32()
+        .windows
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&hwnd);
+    1
 }
 
 /// Win64 ABI thunk for `user32.dll!ShowWindow`.

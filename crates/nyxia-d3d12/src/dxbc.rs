@@ -384,10 +384,10 @@ fn decode_operand(words: &[u32], pos: &mut usize) -> Result<Operand, ShaderBridg
         6 => RegType::Sampler,
         7 => RegType::Resource,
         8 => RegType::ConstantBuffer,
-        12 => RegType::Null,
-        17 => RegType::ThreadId,
-        18 => RegType::ThreadGroupId,
-        19 => RegType::ThreadIdInGroup,
+        13 => RegType::Null,
+        32 => RegType::ThreadId,
+        33 => RegType::ThreadGroupId,
+        34 => RegType::ThreadIdInGroup,
         _ => {
             return Err(ShaderBridgeError::Unsupported(
                 "unsupported SM4/5 operand register type",
@@ -500,7 +500,12 @@ fn parse_sm_program(bytes: &[u8]) -> Result<SmProgram, ShaderBridgeError> {
         }
     };
     let declared_len = words[1] as usize;
-    let stream_end = declared_len.min(words.len());
+    if declared_len < 2 || declared_len > words.len() {
+        return Err(ShaderBridgeError::Malformed(
+            "DXBC SM4/5 declared length out of bounds",
+        ));
+    }
+    let stream_end = declared_len;
     let mut pos = 2usize;
     let mut insts = Vec::new();
 
@@ -514,12 +519,13 @@ fn parse_sm_program(bytes: &[u8]) -> Result<SmProgram, ShaderBridgeError> {
             ));
         }
         let next_inst = pos + len;
+        let inst_words = &words[..next_inst];
         pos += 1;
 
         if (op_tok & (1 << 31)) != 0 {
             let mut has_ext = true;
             while has_ext && pos < next_inst {
-                let ext = words[pos];
+                let ext = inst_words[pos];
                 pos += 1;
                 has_ext = (ext & (1 << 31)) != 0;
             }
@@ -533,19 +539,19 @@ fn parse_sm_program(bytes: &[u8]) -> Result<SmProgram, ShaderBridgeError> {
             // dcl_temps (0x68)
             0x68 => {
                 if pos < next_inst {
-                    insts.push(SmInst::DclTemps(words[pos]));
+                    insts.push(SmInst::DclTemps(inst_words[pos]));
                 }
             }
             // dcl_input (0x5F), dcl_input_siv (0x61), dcl_input_ps (0x62), dcl_input_ps_siv (0x64)
             0x5F | 0x61 | 0x62 | 0x64 => {
-                let op = decode_operand(&words, &mut pos)?;
+                let op = decode_operand(inst_words, &mut pos)?;
                 let interp = if opcode == 0x62 || opcode == 0x64 {
                     ((op_tok >> 11) & 0xF) as u8
                 } else {
                     2
                 };
                 let siv = if (opcode == 0x61 || opcode == 0x64) && pos < next_inst {
-                    words[pos]
+                    inst_words[pos]
                 } else {
                     0
                 };
@@ -560,9 +566,9 @@ fn parse_sm_program(bytes: &[u8]) -> Result<SmProgram, ShaderBridgeError> {
             }
             // dcl_output (0x65), dcl_output_siv (0x67)
             0x65 | 0x67 => {
-                let op = decode_operand(&words, &mut pos)?;
+                let op = decode_operand(inst_words, &mut pos)?;
                 let siv = if opcode == 0x67 && pos < next_inst {
-                    words[pos]
+                    inst_words[pos]
                 } else {
                     0
                 };
@@ -573,7 +579,7 @@ fn parse_sm_program(bytes: &[u8]) -> Result<SmProgram, ShaderBridgeError> {
             }
             // dcl_constantbuffer (0x59)
             0x59 => {
-                let op = decode_operand(&words, &mut pos)?;
+                let op = decode_operand(inst_words, &mut pos)?;
                 let slot = op.indices[0];
                 let vec4_count = if op.index_count >= 2 {
                     op.indices[1].max(1)
@@ -584,25 +590,25 @@ fn parse_sm_program(bytes: &[u8]) -> Result<SmProgram, ShaderBridgeError> {
             }
             // dcl_resource (0x58)
             0x58 => {
-                let op = decode_operand(&words, &mut pos)?;
+                let op = decode_operand(inst_words, &mut pos)?;
                 insts.push(SmInst::DclResource2D {
                     slot: op.indices[0],
                 });
             }
             // dcl_sampler (0x5A)
             0x5A => {
-                let op = decode_operand(&words, &mut pos)?;
+                let op = decode_operand(inst_words, &mut pos)?;
                 insts.push(SmInst::DclSampler {
                     slot: op.indices[0],
                 });
             }
-            // dcl_thread_group (0x6B)
-            0x6B => {
+            // dcl_thread_group (0x9B)
+            0x9B => {
                 if pos + 3 <= next_inst {
                     insts.push(SmInst::DclThreadGroup([
-                        words[pos],
-                        words[pos + 1],
-                        words[pos + 2],
+                        inst_words[pos],
+                        inst_words[pos + 1],
+                        inst_words[pos + 2],
                     ]));
                 }
             }
@@ -612,10 +618,10 @@ fn parse_sm_program(bytes: &[u8]) -> Result<SmProgram, ShaderBridgeError> {
             }
             // sample (0x45)
             0x45 => {
-                let dst = decode_operand(&words, &mut pos)?;
-                let coord = decode_operand(&words, &mut pos)?;
-                let resource = decode_operand(&words, &mut pos)?;
-                let sampler = decode_operand(&words, &mut pos)?;
+                let dst = decode_operand(inst_words, &mut pos)?;
+                let coord = decode_operand(inst_words, &mut pos)?;
+                let resource = decode_operand(inst_words, &mut pos)?;
+                let sampler = decode_operand(inst_words, &mut pos)?;
                 insts.push(SmInst::Sample {
                     dst,
                     coord,
@@ -623,10 +629,10 @@ fn parse_sm_program(bytes: &[u8]) -> Result<SmProgram, ShaderBridgeError> {
                     sampler,
                 });
             }
-            // Unary ALU: mov (0x36), rsq (0x44), sqrt (0x4B), ftou (0x20), ftoi (0x1B), itof (0x29), utof (0x56)
-            0x36 | 0x44 | 0x4B | 0x20 | 0x1B | 0x29 | 0x56 => {
-                let dst = decode_operand(&words, &mut pos)?;
-                let src0 = decode_operand(&words, &mut pos)?;
+            // Unary ALU: mov (0x36), rsq (0x44), sqrt (0x4B), ftoi (0x1B), ftou (0x1C), itof (0x2B), utof (0x56)
+            0x36 | 0x44 | 0x4B | 0x1B | 0x1C | 0x2B | 0x56 => {
+                let dst = decode_operand(inst_words, &mut pos)?;
+                let src0 = decode_operand(inst_words, &mut pos)?;
                 insts.push(SmInst::Alu {
                     op: opcode,
                     saturate,
@@ -634,12 +640,15 @@ fn parse_sm_program(bytes: &[u8]) -> Result<SmProgram, ShaderBridgeError> {
                     srcs: vec![src0],
                 });
             }
-            // Binary ALU: add, div, dp2, dp3, dp4, eq, ge, ieq, ige, ilt, imax, imin, imul, ishl, ishr, lt, max, min, mul, ne, ushr
-            0x00 | 0x0E | 0x10 | 0x11 | 0x12 | 0x17 | 0x1D | 0x27 | 0x28 | 0x2A | 0x2B | 0x2C
-            | 0x2D | 0x2F | 0x30 | 0x31 | 0x33 | 0x34 | 0x38 | 0x39 | 0x55 => {
-                let dst = decode_operand(&words, &mut pos)?;
-                let src0 = decode_operand(&words, &mut pos)?;
-                let src1 = decode_operand(&words, &mut pos)?;
+            // Binary ALU (D3D10_SB_OPCODE_TYPE):
+            // add(0x00), div(0x0E), dp2(0x0F), dp3(0x10), dp4(0x11), eq(0x18), ge(0x1D),
+            // ieq(0x20), ige(0x21), ilt(0x22), imax(0x24), imin(0x25), imul(0x26),
+            // ishl(0x29), ishr(0x2A), lt(0x31), min(0x33), max(0x34), mul(0x38), ne(0x39), ushr(0x55)
+            0x00 | 0x0E | 0x0F | 0x10 | 0x11 | 0x18 | 0x1D | 0x20 | 0x21 | 0x22 | 0x24 | 0x25
+            | 0x26 | 0x29 | 0x2A | 0x31 | 0x33 | 0x34 | 0x38 | 0x39 | 0x55 => {
+                let dst = decode_operand(inst_words, &mut pos)?;
+                let src0 = decode_operand(inst_words, &mut pos)?;
+                let src1 = decode_operand(inst_words, &mut pos)?;
                 insts.push(SmInst::Alu {
                     op: opcode,
                     saturate,
@@ -649,10 +658,10 @@ fn parse_sm_program(bytes: &[u8]) -> Result<SmProgram, ShaderBridgeError> {
             }
             // Ternary ALU: mad (0x32), movc (0x37)
             0x32 | 0x37 => {
-                let dst = decode_operand(&words, &mut pos)?;
-                let src0 = decode_operand(&words, &mut pos)?;
-                let src1 = decode_operand(&words, &mut pos)?;
-                let src2 = decode_operand(&words, &mut pos)?;
+                let dst = decode_operand(inst_words, &mut pos)?;
+                let src0 = decode_operand(inst_words, &mut pos)?;
+                let src1 = decode_operand(inst_words, &mut pos)?;
+                let src2 = decode_operand(inst_words, &mut pos)?;
                 insts.push(SmInst::Alu {
                     op: opcode,
                     saturate,
@@ -1042,7 +1051,11 @@ fn emit_spirv(
         );
     }
 
-    // Constant buffers (Uniform blocks at set 0, binding = slot)
+    if !cbuffers.is_empty() || !textures.is_empty() || !samplers.is_empty() {
+        return Err(ShaderBridgeError::Unsupported(
+            "DXBC descriptor declarations (CBV/SRV/sampler) are not yet mapped to Gantry RootBlock",
+        ));
+    }
     let mut cb_vars: HashMap<u32, (u32, u32)> = HashMap::new(); // slot -> (var_id, ptr_uniform_v4f32)
     let ptr_uniform_v4f32 = b.alloc();
     SpvBuilder::emit(
@@ -1509,6 +1522,7 @@ fn emit_spirv(
         Ok(())
     };
 
+    let mut saw_ret = false;
     for inst in &prog.insts {
         match inst {
             SmInst::Alu {
@@ -1571,11 +1585,11 @@ fn emit_spirv(
                         SpvBuilder::emit(&mut b.body, OP_F_ADD, &[ty_v4f32, out, prod, s_vals[2]]);
                         out
                     }
-                    // dp2, dp3, dp4
-                    0x10 | 0x11 | 0x12 => {
+                    // dp2 (0x0F), dp3 (0x10), dp4 (0x11)
+                    0x0F | 0x10 | 0x11 => {
                         let count = match *op {
-                            0x10 => 2u32,
-                            0x11 => 3,
+                            0x0F => 2u32,
+                            0x10 => 3,
                             _ => 4,
                         };
                         let ty_vn = b.alloc();
@@ -1603,9 +1617,9 @@ fn emit_spirv(
                         );
                         out
                     }
-                    // min / max
-                    0x34 | 0x33 => {
-                        let ext_op = if *op == 0x34 { GLSL_FMIN } else { GLSL_FMAX };
+                    // min (0x33) / max (0x34)
+                    0x33 | 0x34 => {
+                        let ext_op = if *op == 0x33 { GLSL_FMIN } else { GLSL_FMAX };
                         let out = b.alloc();
                         SpvBuilder::emit(
                             &mut b.body,
@@ -1629,10 +1643,10 @@ fn emit_spirv(
                         );
                         out
                     }
-                    // float comparisons: eq (0x17), ne (0x39), lt (0x31), ge (0x1D)
-                    0x17 | 0x39 | 0x31 | 0x1D => {
+                    // float comparisons: eq (0x18), ne (0x39), lt (0x31), ge (0x1D)
+                    0x18 | 0x39 | 0x31 | 0x1D => {
                         let cmp_op = match *op {
-                            0x17 => OP_F_ORD_EQUAL,
+                            0x18 => OP_F_ORD_EQUAL,
                             0x39 => OP_F_ORD_NOT_EQUAL,
                             0x31 => OP_F_ORD_LESS_THAN,
                             _ => OP_F_ORD_GREATER_THAN_EQUAL,
@@ -1671,17 +1685,17 @@ fn emit_spirv(
                         );
                         out
                     }
-                    // integer ops (ieq, ige, ilt, imax, imin, imul, ishl, ishr, ushr, ftou, ftoi, itof, utof)
-                    0x27 | 0x28 | 0x2A | 0x2B | 0x2C | 0x2D | 0x2F | 0x30 | 0x55 => {
+                    // integer ops: ieq(0x20), ige(0x21), ilt(0x22), imax(0x24), imin(0x25), imul(0x26), ishl(0x29), ishr(0x2A), ushr(0x55)
+                    0x20 | 0x21 | 0x22 | 0x24 | 0x25 | 0x26 | 0x29 | 0x2A | 0x55 => {
                         let u0 = b.alloc();
                         SpvBuilder::emit(&mut b.body, OP_BITCAST, &[ty_v4u32, u0, s_vals[0]]);
                         let u1 = b.alloc();
                         SpvBuilder::emit(&mut b.body, OP_BITCAST, &[ty_v4u32, u1, s_vals[1]]);
                         let ures = match *op {
-                            0x27 | 0x28 | 0x2A => {
+                            0x20 | 0x21 | 0x22 => {
                                 let cmp = match *op {
-                                    0x27 => OP_I_EQUAL,
-                                    0x28 => OP_S_GREATER_THAN_EQUAL,
+                                    0x20 => OP_I_EQUAL,
+                                    0x21 => OP_S_GREATER_THAN_EQUAL,
                                     _ => OP_S_LESS_THAN,
                                 };
                                 let bv = b.alloc();
@@ -1694,8 +1708,8 @@ fn emit_spirv(
                                 );
                                 uv
                             }
-                            0x2B | 0x2C => {
-                                let ext_op = if *op == 0x2B { GLSL_SMAX } else { GLSL_SMIN };
+                            0x24 | 0x25 => {
+                                let ext_op = if *op == 0x24 { GLSL_SMAX } else { GLSL_SMIN };
                                 let uv = b.alloc();
                                 SpvBuilder::emit(
                                     &mut b.body,
@@ -1706,9 +1720,9 @@ fn emit_spirv(
                             }
                             _ => {
                                 let iop = match *op {
-                                    0x2D => OP_I_MUL,
-                                    0x2F => OP_SHIFT_LEFT_LOGICAL,
-                                    0x30 => OP_SHIFT_RIGHT_ARITHMETIC,
+                                    0x26 => OP_I_MUL,
+                                    0x29 => OP_SHIFT_LEFT_LOGICAL,
+                                    0x2A => OP_SHIFT_RIGHT_ARITHMETIC,
                                     _ => OP_SHIFT_RIGHT_LOGICAL,
                                 };
                                 let uv = b.alloc();
@@ -1720,9 +1734,10 @@ fn emit_spirv(
                         SpvBuilder::emit(&mut b.body, OP_BITCAST, &[ty_v4f32, out, ures]);
                         out
                     }
-                    0x20 | 0x1B | 0x29 | 0x56 => {
+                    // ftou (0x1C), ftoi (0x1B), itof (0x2B), utof (0x56)
+                    0x1C | 0x1B | 0x2B | 0x56 => {
                         let out = match *op {
-                            0x20 => {
+                            0x1C => {
                                 let uv = b.alloc();
                                 SpvBuilder::emit(
                                     &mut b.body,
@@ -1750,7 +1765,7 @@ fn emit_spirv(
                                 SpvBuilder::emit(&mut b.body, OP_BITCAST, &[ty_v4f32, fv, iv]);
                                 fv
                             }
-                            0x29 => {
+                            0x2B => {
                                 let ty_v4i32 = b.alloc();
                                 SpvBuilder::emit(
                                     &mut b.types_consts,
@@ -1879,12 +1894,15 @@ fn emit_spirv(
                     }
                 }
                 SpvBuilder::emit(&mut b.body, OP_RETURN, &[]);
+                saw_ret = true;
             }
             _ => {}
         }
     }
 
-    // Ensure function ends cleanly even if Ret wasn't the last instruction
+    if !saw_ret {
+        SpvBuilder::emit(&mut b.body, OP_RETURN, &[]);
+    }
     SpvBuilder::emit(&mut b.body, OP_FUNCTION_END, &[]);
     Ok(b.finish())
 }

@@ -197,13 +197,13 @@ fn dxbc_sm5_vertex_and_pixel_shaders_compile_to_spirv16() {
 }
 
 #[test]
-fn dxbc_sm5_compute_alu_and_texture_ops_compile() {
-    // Compute shader exercising dcl_thread_group, dcl_temps, dcl_constantbuffer, ALU ops, modifiers
+fn dxbc_sm5_compute_alu_and_descriptor_rejection() {
+    // Compute shader exercising spec-accurate D3D10/11 opcodes:
+    // dcl_thread_group (0x9B), dcl_temps (0x68), mov, add, mul_sat, mad, dp3 (0x10), dp4 (0x11),
+    // min (0x33), max (0x34), rsq, sqrt, lt, ge, eq (0x18), ne, movc
     let mut cs_body = Vec::new();
-    cs_body.extend(sm_inst(0x6B, 0, &[8, 8, 1])); // dcl_thread_group 8, 8, 1
+    cs_body.extend(sm_inst(0x9B, 0, &[8, 8, 1])); // dcl_thread_group 8, 8, 1
     cs_body.extend(sm_inst(0x68, 0, &[3])); // dcl_temps 3
-    let cb_dcl_tok = 2 | (0xF << 4) | (8 << 12) | (2 << 20);
-    cs_body.extend(sm_inst(0x59, 0, &[cb_dcl_tok, 0, 2])); // dcl_constantbuffer cb0[2]
 
     let r0_dst = op_mask(0, 0xF, 0);
     let r1_dst = op_mask(0, 0xF, 1);
@@ -212,7 +212,6 @@ fn dxbc_sm5_compute_alu_and_texture_ops_compile() {
     let r1_src = op_swizzle(0, [0, 1, 2, 3], 1);
     let r2_src = op_swizzle(0, [0, 1, 2, 3], 2);
     let imm = op_imm4([1.0, 2.0, 3.0, 4.0]);
-    let cb_src = [2 | (1 << 2) | (0xE4 << 4) | (8 << 12) | (2 << 20), 0, 0];
 
     cs_body.extend(sm_inst(
         0x36,
@@ -223,9 +222,9 @@ fn dxbc_sm5_compute_alu_and_texture_ops_compile() {
         0x00,
         0,
         &[
-            r1_dst[0], r1_dst[1], r0_src[0], r0_src[1], cb_src[0], cb_src[1], cb_src[2],
+            r1_dst[0], r1_dst[1], r0_src[0], r0_src[1], imm[0], imm[1], imm[2], imm[3], imm[4],
         ],
-    )); // add r1, r0, cb0[0]
+    )); // add r1, r0, l(...)
     let r0_neg_abs = op_swizzle_mod(0, [0, 1, 2, 3], 0, true, true);
     cs_body.extend(sm_inst(
         0x38,
@@ -249,33 +248,33 @@ fn dxbc_sm5_compute_alu_and_texture_ops_compile() {
         ],
     )); // mad
     cs_body.extend(sm_inst(
+        0x10,
+        0,
+        &[
+            r1_dst[0], r1_dst[1], r0_src[0], r0_src[1], r2_src[0], r2_src[1],
+        ],
+    )); // dp3 (0x10)
+    cs_body.extend(sm_inst(
         0x11,
         0,
         &[
             r1_dst[0], r1_dst[1], r0_src[0], r0_src[1], r2_src[0], r2_src[1],
         ],
-    )); // dp3
-    cs_body.extend(sm_inst(
-        0x12,
-        0,
-        &[
-            r1_dst[0], r1_dst[1], r0_src[0], r0_src[1], r2_src[0], r2_src[1],
-        ],
-    )); // dp4
-    cs_body.extend(sm_inst(
-        0x34,
-        0,
-        &[
-            r1_dst[0], r1_dst[1], r0_src[0], r0_src[1], r2_src[0], r2_src[1],
-        ],
-    )); // min
+    )); // dp4 (0x11)
     cs_body.extend(sm_inst(
         0x33,
         0,
         &[
             r1_dst[0], r1_dst[1], r0_src[0], r0_src[1], r2_src[0], r2_src[1],
         ],
-    )); // max
+    )); // min (0x33)
+    cs_body.extend(sm_inst(
+        0x34,
+        0,
+        &[
+            r1_dst[0], r1_dst[1], r0_src[0], r0_src[1], r2_src[0], r2_src[1],
+        ],
+    )); // max (0x34)
     cs_body.extend(sm_inst(
         0x44,
         0,
@@ -301,12 +300,12 @@ fn dxbc_sm5_compute_alu_and_texture_ops_compile() {
         ],
     )); // ge
     cs_body.extend(sm_inst(
-        0x17,
+        0x18,
         0,
         &[
             r1_dst[0], r1_dst[1], r0_src[0], r0_src[1], r2_src[0], r2_src[1],
         ],
-    )); // eq
+    )); // eq (0x18)
     cs_body.extend(sm_inst(
         0x39,
         0,
@@ -329,4 +328,14 @@ fn dxbc_sm5_compute_alu_and_texture_ops_compile() {
     let cs_spv = compile_dxbc_to_spirv(&cs_dxbc, ShaderStage::Compute).expect("compile CS DXBC");
     assert_eq!(cs_spv[0], SPIRV_MAGIC);
     assert_eq!(cs_spv[1], 0x0001_0600);
+
+    // Shaders declaring constant buffers/textures/samplers are rejected cleanly as Unsupported
+    let mut cb_body = Vec::new();
+    cb_body.extend(sm_inst(0x9B, 0, &[1, 1, 1]));
+    let cb_dcl_tok = 2 | (0xF << 4) | (8 << 12) | (2 << 20);
+    cb_body.extend(sm_inst(0x59, 0, &[cb_dcl_tok, 0, 2])); // dcl_constantbuffer cb0[2]
+    cb_body.extend(sm_inst(0x3E, 0, &[]));
+    let cb_dxbc = build_dxbc_container(&[(b"SHEX", &build_shex(5, 5, 0, &cb_body))]);
+    let err = compile_dxbc_to_spirv(&cb_dxbc, ShaderStage::Compute).unwrap_err();
+    assert!(matches!(err, ShaderBridgeError::Unsupported(_)));
 }

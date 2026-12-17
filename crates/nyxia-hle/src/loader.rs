@@ -137,7 +137,7 @@ impl LoadedImage {
         let ptr = self.entry_point_ptr();
         // SAFETY: caller guarantees `entry_point_ptr()` points to valid executable Win64 code.
         let entry: unsafe extern "win64" fn(u64) -> u64 = unsafe { std::mem::transmute(ptr) };
-        Ok(unsafe { entry(arg) })
+        Ok(crate::kernel::run_guest_entry(|| unsafe { entry(arg) }))
     }
 
     /// Execute a mapped DLL's `DllMain(hinstDLL, fdwReason, lpvReserved)` entry point.

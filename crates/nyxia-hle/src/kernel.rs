@@ -456,8 +456,39 @@ pub struct KernelContext {
     command_line_a: Box<[u8]>,
     command_line_w: Box<[u16]>,
     env_strings_w: Box<[u16]>,
-    fls_slots: Mutex<Vec<Option<(usize, usize)>>>,
+    fls_callbacks: Mutex<Vec<Option<usize>>>,
+    fls_values: Mutex<HashMap<(std::thread::ThreadId, u32), usize>>,
     unhandled_exception_filter: std::sync::atomic::AtomicUsize,
+}
+
+/// Panic payload used by `ExitProcess` to unwind guest execution back to the entry boundary.
+#[derive(Clone, Copy, Debug)]
+pub struct GuestExitCode(pub u32);
+
+thread_local! {
+    static IN_GUEST_ENTRY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run a guest entry closure inside an `ExitProcess` unwind boundary.
+pub fn run_guest_entry<F: FnOnce() -> u64>(f: F) -> u64 {
+    struct ResetGuard(bool);
+    impl Drop for ResetGuard {
+        fn drop(&mut self) {
+            IN_GUEST_ENTRY.with(|c| c.set(self.0));
+        }
+    }
+    let prev = IN_GUEST_ENTRY.with(|c| c.replace(true));
+    let _guard = ResetGuard(prev);
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(val) => val,
+        Err(payload) => {
+            if let Some(code) = payload.downcast_ref::<GuestExitCode>() {
+                u64::from(code.0)
+            } else {
+                std::panic::resume_unwind(payload);
+            }
+        }
+    }
 }
 
 impl std::fmt::Debug for KernelContext {
@@ -517,7 +548,8 @@ impl KernelContext {
                 .encode_utf16()
                 .collect::<Vec<u16>>()
                 .into_boxed_slice(),
-            fls_slots: Mutex::new(Vec::new()),
+            fls_callbacks: Mutex::new(Vec::new()),
+            fls_values: Mutex::new(HashMap::new()),
             unhandled_exception_filter: std::sync::atomic::AtomicUsize::new(0),
         })
     }
@@ -3410,10 +3442,14 @@ pub mod abi {
         1
     }
 
-    /// Win64 ABI thunk for `kernel32!ExitProcess` (records exit code in [`KernelContext`]).
-    pub extern "win64" fn win64_exit_process(u_exit_code: u32) {
+    /// Win64 ABI thunk for `kernel32!ExitProcess` (records exit code in [`KernelContext`] and
+    /// unwinds guest execution when inside a [`run_guest_entry`] boundary).
+    pub extern "win64-unwind" fn win64_exit_process(u_exit_code: u32) {
         if let Some(ctx) = KernelContext::current() {
             *ctx.exit_code.lock().unwrap_or_else(|e| e.into_inner()) = Some(u_exit_code);
+        }
+        if IN_GUEST_ENTRY.with(|c| c.get()) {
+            std::panic::panic_any(GuestExitCode(u_exit_code));
         }
     }
 
@@ -3550,13 +3586,13 @@ pub mod abi {
         let Some(ctx) = active_ctx() else {
             return u32::MAX;
         };
-        let mut slots = ctx.fls_slots.lock().unwrap_or_else(|e| e.into_inner());
+        let mut slots = ctx.fls_callbacks.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((idx, slot)) = slots.iter_mut().enumerate().find(|(_, s)| s.is_none()) {
-            *slot = Some((lp_callback, 0));
+            *slot = Some(lp_callback);
             return idx as u32;
         }
         let idx = slots.len();
-        slots.push(Some((lp_callback, 0)));
+        slots.push(Some(lp_callback));
         idx as u32
     }
 
@@ -3565,16 +3601,42 @@ pub mod abi {
         let Some(ctx) = active_ctx() else {
             return 0;
         };
-        let mut slots = ctx.fls_slots.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(slot) = slots.get_mut(dw_fls_index as usize) else {
-            set_last_error(ERROR_INVALID_PARAMETER);
-            return 0;
+        let cb = {
+            let mut slots = ctx.fls_callbacks.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(slot) = slots.get_mut(dw_fls_index as usize) else {
+                set_last_error(ERROR_INVALID_PARAMETER);
+                return 0;
+            };
+            let Some(cb) = slot.take() else {
+                set_last_error(ERROR_INVALID_PARAMETER);
+                return 0;
+            };
+            cb
         };
-        if slot.is_none() {
-            set_last_error(ERROR_INVALID_PARAMETER);
-            return 0;
+        let mut vals_to_free = Vec::new();
+        {
+            let mut vals = ctx.fls_values.lock().unwrap_or_else(|e| e.into_inner());
+            let keys: Vec<_> = vals
+                .keys()
+                .filter(|&&(_, idx)| idx == dw_fls_index)
+                .copied()
+                .collect();
+            for k in keys {
+                if let Some(v) = vals.remove(&k)
+                    && v != 0
+                {
+                    vals_to_free.push(v);
+                }
+            }
         }
-        *slot = None;
+        if cb != 0 {
+            type FlsCallbackFn = unsafe extern "win64" fn(*mut c_void);
+            // SAFETY: `cb` was registered via `FlsAlloc`.
+            let func: FlsCallbackFn = unsafe { std::mem::transmute(cb) };
+            for v in vals_to_free {
+                unsafe { func(v as *mut c_void) };
+            }
+        }
         1
     }
 
@@ -3583,17 +3645,28 @@ pub mod abi {
         let Some(ctx) = active_ctx() else {
             return 0;
         };
-        let slots = ctx.fls_slots.lock().unwrap_or_else(|e| e.into_inner());
-        match slots.get(dw_fls_index as usize).copied().flatten() {
-            Some((_, val)) => {
-                set_last_error(ERROR_SUCCESS);
-                val
-            }
-            None => {
-                set_last_error(ERROR_INVALID_PARAMETER);
-                0
-            }
+        let valid = ctx
+            .fls_callbacks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(dw_fls_index as usize)
+            .copied()
+            .flatten()
+            .is_some();
+        if !valid {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
         }
+        let tid = std::thread::current().id();
+        let val = ctx
+            .fls_values
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&(tid, dw_fls_index))
+            .copied()
+            .unwrap_or(0);
+        set_last_error(ERROR_SUCCESS);
+        val
     }
 
     /// Win64 ABI thunk for `kernel32!FlsSetValue`.
@@ -3601,12 +3674,23 @@ pub mod abi {
         let Some(ctx) = active_ctx() else {
             return 0;
         };
-        let mut slots = ctx.fls_slots.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(Some((_, val))) = slots.get_mut(dw_fls_index as usize) else {
+        let valid = ctx
+            .fls_callbacks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(dw_fls_index as usize)
+            .copied()
+            .flatten()
+            .is_some();
+        if !valid {
             set_last_error(ERROR_INVALID_PARAMETER);
             return 0;
-        };
-        *val = lp_fls_data;
+        }
+        let tid = std::thread::current().id();
+        ctx.fls_values
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert((tid, dw_fls_index), lp_fls_data);
         set_last_error(ERROR_SUCCESS);
         1
     }
