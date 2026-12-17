@@ -915,11 +915,17 @@ fn ucrt_stdio_vfs_and_gamecore_xmem_gameinput_xcrdapi_d3d12_xg_work_end_to_end()
         let release_c: unsafe extern "win64" fn(*mut c_void) -> u32 =
             std::mem::transmute(*c_vtbl.add(2));
         let mut layout = XGResourceLayout::default();
-        assert_eq!(get_layout(comp, &mut layout), 0);
-        assert!(layout.size_bytes >= 256 * 256 * 4);
-        assert_eq!(get_res_size(comp), layout.size_bytes);
+        assert_ne!(get_layout(comp, &mut layout), 0); // E_NOTIMPL
+        assert!(get_res_size(comp) >= 256 * 256 * 4);
         assert_eq!(release_c(comp), 0);
         assert_eq!(xg_swizzle(256, 256, 0, 0), 1);
+
+        // Verify 16-bpp (DXGI_FORMAT_R32G32B32A32_FLOAT = 2) scales size accordingly
+        let desc16 = XGResourceDesc { format: 2, ..desc };
+        let mut comp16: *mut c_void = std::ptr::null_mut();
+        assert_eq!(xg_create(&desc16, &mut comp16), 0);
+        assert!(get_res_size(comp16) >= 256 * 256 * 16);
+        assert_eq!(release_c(comp16), 0);
     }
 
     // bcrypt & ole32

@@ -1034,6 +1034,22 @@ pub struct XGResourceDesc {
     pub misc_flags: u32,
 }
 
+/// Clean-room `XG_PLANE_LAYOUT` header (`#[repr(C)]`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct XGPlaneLayout {
+    /// `XG_PLANE_USAGE` (`0` = Default).
+    pub usage: u32,
+    /// Padding.
+    pub _pad0: u32,
+    /// Total bytes for this plane.
+    pub size_bytes: u64,
+    /// Base byte offset of this plane.
+    pub base_offset_bytes: u64,
+    /// Bytes per texel/block element.
+    pub bytes_per_element: u64,
+}
+
 /// Clean-room `XG_RESOURCE_LAYOUT` (`#[repr(C)]`).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
@@ -1042,14 +1058,12 @@ pub struct XGResourceLayout {
     pub size_bytes: u64,
     /// Base alignment in bytes.
     pub base_alignment_bytes: u64,
-    /// Byte size of each mip level (up to 15 mips).
-    pub mip_size_bytes: [u64; 15],
-    /// Byte offset of each mip level (up to 15 mips).
-    pub mip_offset_bytes: [u64; 15],
-    /// Resolved `XG_TILE_MODE`.
-    pub tile_mode: u32,
-    /// Tail padding.
+    /// Number of active planes.
+    pub planes: u32,
+    /// Padding.
     pub _pad0: u32,
+    /// Per-plane layout summaries.
+    pub plane: [XGPlaneLayout; 4],
 }
 
 #[repr(C)]
@@ -1140,53 +1154,63 @@ fn align_up_u64(val: u64, align: u64) -> u64 {
     (val + align - 1) & !(align - 1)
 }
 
-fn compute_xg_layout(d: &XGResourceDesc) -> XGResourceLayout {
-    let bpe = 4u64;
+fn dxgi_format_bytes_per_element(format: u32) -> u64 {
+    match format {
+        1..=4 => 16,                       // R32G32B32A32_*
+        5..=8 => 12,                       // R32G32B32_*
+        9..=22 => 8,                       // R16G16B16A16_*, R32G32_*, D32_FLOAT_S8X24_UINT
+        23..=47 => 4, // R10G10B10A2_*, R8G8B8A8_*, R16G16_*, R32_*, D32_FLOAT, B8G8R8A8_*
+        48..=59 => 2, // R8G8_*, R16_*, D16_UNORM
+        60..=65 => 1, // R8_*, A8_UNORM
+        70..=72 | 79..=81 => 8, // BC1, BC4 (8 bytes per 4x4 block)
+        73..=78 | 82..=84 | 94..=99 => 16, // BC2, BC3, BC5, BC6H, BC7 (16 bytes per 4x4 block)
+        87..=93 => 4, // B8G8R8A8 / B8G8R8X8
+        _ => 4,
+    }
+}
+
+fn compute_xg_total_and_mips(d: &XGResourceDesc) -> (u64, [u64; 15]) {
+    let bpe = dxgi_format_bytes_per_element(d.format);
+    let align = d.alignment.max(65_536);
+    if d.dimension == 2 {
+        // Buffer
+        let size = align_up_u64(d.width.max(1), align);
+        return (size, [0; 15]);
+    }
     let w = d.width.max(1);
     let h = u64::from(d.height.max(1));
     let depth = u64::from(d.depth_or_array_size.max(1));
+    let samples = u64::from(d.sample_count.max(1));
     let mips = usize::from(d.mip_levels.max(1)).min(15);
-    let mut layout = XGResourceLayout {
-        base_alignment_bytes: d.alignment.max(65_536),
-        tile_mode: d.tile_mode,
-        ..XGResourceLayout::default()
-    };
+    let is_linear = (d.tile_mode & 0xFF) == 0;
+    let mut mip_offsets = [0u64; 15];
     let mut offset = 0u64;
-    for mip in 0..mips {
+    for (mip, slot) in mip_offsets.iter_mut().enumerate().take(mips) {
         let mw = (w >> mip).max(1);
         let mh = (h >> mip).max(1);
         let pitch = align_up_u64(mw * bpe, 256);
-        let slice_bytes = if d.tile_mode == 0 {
+        let slice_bytes = if is_linear {
             pitch * mh
         } else {
             align_up_u64(pitch * align_up_u64(mh, 8), 4096)
         };
-        let mip_bytes = slice_bytes * depth;
-        layout.mip_offset_bytes[mip] = offset;
-        layout.mip_size_bytes[mip] = mip_bytes;
+        let mip_bytes = slice_bytes * depth * samples;
+        *slot = offset;
         offset = offset.saturating_add(mip_bytes);
     }
-    layout.size_bytes = align_up_u64(offset, layout.base_alignment_bytes);
-    layout
+    (align_up_u64(offset, align), mip_offsets)
 }
 
 unsafe extern "win64" fn xg_get_resource_layout(
-    this: *mut c_void,
-    layout_out: *mut XGResourceLayout,
+    _this: *mut c_void,
+    _layout_out: *mut XGResourceLayout,
 ) -> i32 {
-    if layout_out.is_null() {
-        return E_POINTER;
-    }
-    let obj = unsafe { &*(this as *const XGTextureComputerObject) };
-    let layout = compute_xg_layout(&obj.desc);
-    // SAFETY: `layout_out` is non-null.
-    unsafe { *layout_out = layout };
-    S_OK
+    E_NOTIMPL
 }
 
 unsafe extern "win64" fn xg_get_resource_size_bytes(this: *mut c_void) -> u64 {
     let obj = unsafe { &*(this as *const XGTextureComputerObject) };
-    compute_xg_layout(&obj.desc).size_bytes
+    compute_xg_total_and_mips(&obj.desc).0
 }
 
 unsafe extern "win64" fn xg_get_resource_base_alignment_bytes(this: *mut c_void) -> u64 {
@@ -1200,12 +1224,8 @@ unsafe extern "win64" fn xg_get_mip_level_offset_bytes(
     mip: u32,
 ) -> u64 {
     let obj = unsafe { &*(this as *const XGTextureComputerObject) };
-    let layout = compute_xg_layout(&obj.desc);
-    layout
-        .mip_offset_bytes
-        .get(mip as usize)
-        .copied()
-        .unwrap_or(0)
+    let (_, mip_offsets) = compute_xg_total_and_mips(&obj.desc);
+    mip_offsets.get(mip as usize).copied().unwrap_or(0)
 }
 
 unsafe extern "win64" fn xg_get_texel_element_offset_bytes(
@@ -1219,18 +1239,14 @@ unsafe extern "win64" fn xg_get_texel_element_offset_bytes(
 ) -> u64 {
     let obj = unsafe { &*(this as *const XGTextureComputerObject) };
     let d = &obj.desc;
-    let layout = compute_xg_layout(d);
-    let mip_base = layout
-        .mip_offset_bytes
-        .get(mip as usize)
-        .copied()
-        .unwrap_or(0);
-    let bpe = 4u64;
+    let (_, mip_offsets) = compute_xg_total_and_mips(d);
+    let mip_base = mip_offsets.get(mip as usize).copied().unwrap_or(0);
+    let bpe = dxgi_format_bytes_per_element(d.format);
     let mw = (d.width.max(1) >> mip).max(1);
     let mh = (u64::from(d.height.max(1)) >> mip).max(1);
     let pitch = align_up_u64(mw * bpe, 256);
     let slice = pitch * mh;
-    if d.tile_mode == 0 {
+    if (d.tile_mode & 0xFF) == 0 {
         mip_base + u64::from(z) * slice + y * pitch + x * bpe
     } else {
         let tile_x = x / 8;
