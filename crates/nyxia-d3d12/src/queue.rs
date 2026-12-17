@@ -8,10 +8,11 @@
 
 use std::ffi::c_void;
 use std::mem::align_of;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
+use gantry_host_api::GpuError;
 use gantry_host_api::HostGpu;
 use gantry_host_api::command::SubmitDesc;
 
@@ -284,7 +285,16 @@ unsafe extern "win64" fn queue_execute_command_lists(
         return;
     }
     // Flush any persistently-mapped Upload buffers before submitting GPU work.
-    if obj.state.upload_tracker.flush_all_mapped().is_err() {
+    if let Err(error) = obj.state.upload_tracker.flush_all_mapped() {
+        report_queue_diag_failure(
+            QueueDiagOperation::ExecuteCommandLists,
+            QueueDiagStage::FlushUploads,
+            obj.state.desc,
+            num_command_lists,
+            0,
+            None,
+            &error,
+        );
         return;
     }
     // SAFETY: Caller passes `num_command_lists` valid `ID3D12GraphicsCommandList` pointers.
@@ -301,7 +311,24 @@ unsafe extern "win64" fn queue_execute_command_lists(
         ids.extend(segs);
     }
     if !ids.is_empty() {
-        let _ = obj.state.host.submit(&SubmitDesc::new(&ids));
+        match obj.state.host.submit(&SubmitDesc::new(&ids)) {
+            Ok(()) => trace_queue_submit_ok(
+                QueueDiagOperation::ExecuteCommandLists,
+                obj.state.desc,
+                num_command_lists,
+                ids.len(),
+                None,
+            ),
+            Err(error) => report_queue_diag_failure(
+                QueueDiagOperation::ExecuteCommandLists,
+                QueueDiagStage::Submit,
+                obj.state.desc,
+                num_command_lists,
+                ids.len(),
+                None,
+                &error,
+            ),
+        }
     }
 }
 
@@ -320,24 +347,61 @@ unsafe extern "win64" fn queue_signal(
     };
     // Create an empty command list to signal the timeline fence on the GPU queue,
     // ensuring all prior submissions have completed before the fence advances.
-    let Ok(cmd) = obj
+    let cmd = match obj
         .state
         .host
         .create_command_list(gantry_host_api::command::CommandListKind::Copy)
-    else {
-        return E_FAIL;
+    {
+        Ok(cmd) => cmd,
+        Err(error) => {
+            report_queue_diag_failure(
+                QueueDiagOperation::Signal,
+                QueueDiagStage::CreateCommandList,
+                obj.state.desc,
+                0,
+                0,
+                Some(value),
+                &error,
+            );
+            return E_FAIL;
+        }
     };
     let res = (|| {
-        obj.state.host.begin_command_list(cmd)?;
-        obj.state.host.end_command_list(cmd)?;
+        obj.state
+            .host
+            .begin_command_list(cmd)
+            .map_err(|error| (QueueDiagStage::BeginCommandList, error))?;
+        obj.state
+            .host
+            .end_command_list(cmd)
+            .map_err(|error| (QueueDiagStage::EndCommandList, error))?;
         obj.state
             .host
             .submit(&SubmitDesc::new(&[cmd]).signalling(fence.state.id, value))
+            .map_err(|error| (QueueDiagStage::Submit, error))
     })();
     obj.state.host.destroy_command_list(cmd);
     match res {
-        Ok(()) => S_OK,
-        Err(_) => {
+        Ok(()) => {
+            trace_queue_submit_ok(
+                QueueDiagOperation::Signal,
+                obj.state.desc,
+                1,
+                1,
+                Some(value),
+            );
+            S_OK
+        }
+        Err((stage, error)) => {
+            report_queue_diag_failure(
+                QueueDiagOperation::Signal,
+                stage,
+                obj.state.desc,
+                1,
+                1,
+                Some(value),
+                &error,
+            );
             // Fallback: if value <= already scheduled, advance CPU mark only if needed.
             fence.state.cpu_value.fetch_max(value, Ordering::AcqRel);
             E_FAIL
@@ -358,22 +422,58 @@ unsafe extern "win64" fn queue_wait(
     let Some(fence) = (unsafe { ID3D12Fence::from_raw(fence_ptr) }) else {
         return E_INVALIDARG;
     };
-    let Ok(cmd) = obj
+    let cmd = match obj
         .state
         .host
         .create_command_list(gantry_host_api::command::CommandListKind::Copy)
-    else {
-        return E_FAIL;
+    {
+        Ok(cmd) => cmd,
+        Err(error) => {
+            report_queue_diag_failure(
+                QueueDiagOperation::Wait,
+                QueueDiagStage::CreateCommandList,
+                obj.state.desc,
+                0,
+                0,
+                Some(value),
+                &error,
+            );
+            return E_FAIL;
+        }
     };
     let res = (|| {
-        obj.state.host.begin_command_list(cmd)?;
-        obj.state.host.end_command_list(cmd)?;
+        obj.state
+            .host
+            .begin_command_list(cmd)
+            .map_err(|error| (QueueDiagStage::BeginCommandList, error))?;
+        obj.state
+            .host
+            .end_command_list(cmd)
+            .map_err(|error| (QueueDiagStage::EndCommandList, error))?;
         obj.state
             .host
             .submit(&SubmitDesc::new(&[cmd]).waiting_on(fence.state.id, value))
+            .map_err(|error| (QueueDiagStage::Submit, error))
     })();
     obj.state.host.destroy_command_list(cmd);
-    if res.is_ok() { S_OK } else { E_FAIL }
+    match res {
+        Ok(()) => {
+            trace_queue_submit_ok(QueueDiagOperation::Wait, obj.state.desc, 1, 1, Some(value));
+            S_OK
+        }
+        Err((stage, error)) => {
+            report_queue_diag_failure(
+                QueueDiagOperation::Wait,
+                stage,
+                obj.state.desc,
+                1,
+                1,
+                Some(value),
+                &error,
+            );
+            E_FAIL
+        }
+    }
 }
 
 unsafe extern "win64" fn queue_get_desc(this: *mut c_void) -> D3D12_COMMAND_QUEUE_DESC {
@@ -558,14 +658,285 @@ fn trace_queue_ext_slot(index: usize, this: *mut c_void, arg1: usize, arg2: usiz
     eprintln!("{}", format_ext_slot_trace(slot, this, arg1, arg2, arg3));
 }
 
+/// Process-wide cap on always-on queue failure warning lines.
+const QUEUE_SUBMIT_WARN_CAP: u32 = 8;
+
+/// Process-wide cap on `NYXIA_TRACE_D3D12`-gated successful-submit trace lines.
+const QUEUE_SUBMIT_TRACE_CAP: u32 = 64;
+
+/// Maximum characters kept for each of the debug and display error portions.
+const QUEUE_DIAG_ERROR_TEXT_MAX_CHARS: usize = 120;
+
+/// Fixed suppression notice emitted once after the failure warning cap is reached.
+const QUEUE_SUBMIT_SUPPRESSED_NOTICE: &str = "[nyxia-d3d12] ID3D12CommandQueue diagnostics: further submit failure warnings suppressed (cap=8 per process)";
+
+/// Queue operation named in a diagnostic line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QueueDiagOperation {
+    ExecuteCommandLists,
+    Signal,
+    Wait,
+}
+
+impl QueueDiagOperation {
+    fn label(self) -> &'static str {
+        match self {
+            QueueDiagOperation::ExecuteCommandLists => "ExecuteCommandLists",
+            QueueDiagOperation::Signal => "Signal",
+            QueueDiagOperation::Wait => "Wait",
+        }
+    }
+}
+
+/// Stage of a queue operation that failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QueueDiagStage {
+    FlushUploads,
+    CreateCommandList,
+    BeginCommandList,
+    EndCommandList,
+    Submit,
+}
+
+impl QueueDiagStage {
+    fn label(self) -> &'static str {
+        match self {
+            QueueDiagStage::FlushUploads => "flush_uploads",
+            QueueDiagStage::CreateCommandList => "create_command_list",
+            QueueDiagStage::BeginCommandList => "begin_command_list",
+            QueueDiagStage::EndCommandList => "end_command_list",
+            QueueDiagStage::Submit => "submit",
+        }
+    }
+}
+
+/// Outcome rendered by the pure queue diagnostic formatter.
+enum QueueDiagOutcome<'a> {
+    Ok,
+    Failed(&'a GpuError),
+}
+
+/// Pure single-line formatter shared by failure warnings and success traces.
+///
+/// Takes no pointers or guest memory and performs no environment read, atomic access,
+/// stderr write, or global-state mutation.
+fn format_queue_submit_diag(
+    operation: QueueDiagOperation,
+    stage: QueueDiagStage,
+    desc: D3D12_COMMAND_QUEUE_DESC,
+    command_lists: u32,
+    segments: usize,
+    fence_value: Option<u64>,
+    outcome: QueueDiagOutcome<'_>,
+) -> String {
+    let fence = match fence_value {
+        Some(value) => format!(", fence_value={value}"),
+        None => String::new(),
+    };
+    match outcome {
+        QueueDiagOutcome::Ok => format!(
+            "[nyxia-d3d12] ID3D12CommandQueue::{} {} ok: queue={{type={}, priority={}, flags={:#x}, node_mask={:#x}}}{fence}, command_lists={command_lists}, segments={segments}",
+            operation.label(),
+            stage.label(),
+            desc.ty,
+            desc.priority,
+            desc.flags,
+            desc.node_mask,
+        ),
+        QueueDiagOutcome::Failed(error) => format!(
+            "[nyxia-d3d12] ID3D12CommandQueue::{} {} failed: queue={{type={}, priority={}, flags={:#x}, node_mask={:#x}}}{fence}, command_lists={command_lists}, segments={segments}, error={}",
+            operation.label(),
+            stage.label(),
+            desc.ty,
+            desc.priority,
+            desc.flags,
+            desc.node_mask,
+            format_gpu_error(error),
+        ),
+    }
+}
+
+/// Render a `GpuError` as bounded single-line `<Debug> (<sanitized Display>)` text.
+///
+/// Formats through `Debug` and `Display` only, so the non-exhaustive Gantry enum can grow
+/// without changes here.
+fn format_gpu_error(error: &GpuError) -> String {
+    format!(
+        "{} ({})",
+        sanitize_diag_text(&format!("{error:?}"), QUEUE_DIAG_ERROR_TEXT_MAX_CHARS),
+        sanitize_diag_text(&format!("{error}"), QUEUE_DIAG_ERROR_TEXT_MAX_CHARS),
+    )
+}
+
+/// Sanitize arbitrary error text into one printable, character-bounded fragment.
+///
+/// Iterates by `char` so multi-byte UTF-8 is never split, escapes control characters so
+/// one error cannot inject extra log lines, and stops after `max_chars` input characters
+/// with a trailing `...` when truncated.
+fn sanitize_diag_text(text: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    let mut taken = 0usize;
+    let mut truncated = false;
+    for ch in text.chars() {
+        if taken >= max_chars {
+            truncated = true;
+            break;
+        }
+        match ch {
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{2028}' => out.push_str("\\u{2028}"),
+            '\u{2029}' => out.push_str("\\u{2029}"),
+            c if c.is_control() => {
+                out.push_str(&format!("\\u{{{:04x}}}", c as u32));
+            }
+            c => out.push(c),
+        }
+        taken += 1;
+    }
+    if truncated {
+        out.push_str("...");
+    }
+    out
+}
+
+/// Emit one queue diagnostic line to stderr, ignoring any write error.
+fn emit_queue_diag_line(line: &str) {
+    use std::io::Write as _;
+    let _ = writeln!(std::io::stderr().lock(), "{line}");
+}
+
+/// Process-wide failure warning counter; touched only on failure paths.
+static QUEUE_SUBMIT_WARN_STATE: AtomicU32 = AtomicU32::new(0);
+
+/// Process-wide successful-submit trace counter; touched only when trace is enabled.
+static QUEUE_SUBMIT_TRACE_STATE: AtomicU32 = AtomicU32::new(0);
+
+/// Decision returned by the pure bounded-claim gate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QueueDiagDecision {
+    Emit,
+    SuppressedNotice,
+    Drop,
+}
+
+/// Saturating increment returning the previous value.
+///
+/// Never wraps: at `u32::MAX` the counter stays put and `u32::MAX` is returned.
+fn increment_saturating(counter: &AtomicU32) -> u32 {
+    let mut current = counter.load(Ordering::Relaxed);
+    loop {
+        if current == u32::MAX {
+            return current;
+        }
+        match counter.compare_exchange_weak(
+            current,
+            current + 1,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => return current,
+            Err(actual) => current = actual,
+        }
+    }
+}
+
+/// Claim one bounded failure-diagnostic slot from `counter`.
+fn claim_queue_diag_slot(counter: &AtomicU32, cap: u32) -> QueueDiagDecision {
+    let prev = increment_saturating(counter);
+    if prev < cap {
+        QueueDiagDecision::Emit
+    } else if prev == cap {
+        QueueDiagDecision::SuppressedNotice
+    } else {
+        QueueDiagDecision::Drop
+    }
+}
+
+/// Claim one bounded successful-submit trace slot.
+///
+/// Returns `false` before touching `counter` when `enabled` is `false`.
+fn claim_queue_trace_slot(counter: &AtomicU32, enabled: bool, cap: u32) -> bool {
+    if !enabled {
+        return false;
+    }
+    increment_saturating(counter) < cap
+}
+
+/// Always-on bounded failure diagnostic, independent of `NYXIA_TRACE_D3D12`.
+fn report_queue_diag_failure(
+    operation: QueueDiagOperation,
+    stage: QueueDiagStage,
+    desc: D3D12_COMMAND_QUEUE_DESC,
+    command_lists: u32,
+    segments: usize,
+    fence_value: Option<u64>,
+    error: &GpuError,
+) {
+    match claim_queue_diag_slot(&QUEUE_SUBMIT_WARN_STATE, QUEUE_SUBMIT_WARN_CAP) {
+        QueueDiagDecision::Emit => {
+            let line = format_queue_submit_diag(
+                operation,
+                stage,
+                desc,
+                command_lists,
+                segments,
+                fence_value,
+                QueueDiagOutcome::Failed(error),
+            );
+            emit_queue_diag_line(&line);
+        }
+        QueueDiagDecision::SuppressedNotice => {
+            emit_queue_diag_line(QUEUE_SUBMIT_SUPPRESSED_NOTICE);
+        }
+        QueueDiagDecision::Drop => {}
+    }
+}
+
+/// Gated, bounded successful-submit trace; zero-cost when `NYXIA_TRACE_D3D12` is unset.
+fn trace_queue_submit_ok(
+    operation: QueueDiagOperation,
+    desc: D3D12_COMMAND_QUEUE_DESC,
+    command_lists: u32,
+    segments: usize,
+    fence_value: Option<u64>,
+) {
+    if !crate::trace::d3d12_trace_enabled() {
+        return;
+    }
+    if !claim_queue_trace_slot(
+        &QUEUE_SUBMIT_TRACE_STATE,
+        crate::trace::d3d12_trace_enabled(),
+        QUEUE_SUBMIT_TRACE_CAP,
+    ) {
+        return;
+    }
+    let line = format_queue_submit_diag(
+        operation,
+        QueueDiagStage::Submit,
+        desc,
+        command_lists,
+        segments,
+        fence_value,
+        QueueDiagOutcome::Ok,
+    );
+    emit_queue_diag_line(&line);
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        XBOX_QUEUE_EXT_BASE_SLOT, XBOX_QUEUE_EXT_SLOT_COUNT, ext_slot_index, format_ext_slot_trace,
-        mark_first_hit,
+        QUEUE_DIAG_ERROR_TEXT_MAX_CHARS, QUEUE_SUBMIT_TRACE_CAP, QUEUE_SUBMIT_WARN_CAP,
+        QueueDiagDecision, QueueDiagOperation, QueueDiagOutcome, QueueDiagStage,
+        XBOX_QUEUE_EXT_BASE_SLOT, XBOX_QUEUE_EXT_SLOT_COUNT, claim_queue_diag_slot,
+        claim_queue_trace_slot, ext_slot_index, format_ext_slot_trace, format_gpu_error,
+        format_queue_submit_diag, mark_first_hit, sanitize_diag_text,
     };
+    use crate::types::D3D12_COMMAND_QUEUE_DESC;
+    use gantry_host_api::GpuError;
     use std::ffi::c_void;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
     #[test]
     fn format_ext_slot_trace_renders_boundary_slots() {
@@ -609,5 +980,339 @@ mod tests {
         assert_eq!(ext_slot_index(50), Some(31));
         assert_eq!(ext_slot_index(51), None);
         assert_eq!(ext_slot_index(u32::MAX), None);
+    }
+
+    fn submit_diag_test_desc() -> D3D12_COMMAND_QUEUE_DESC {
+        D3D12_COMMAND_QUEUE_DESC {
+            ty: 2,
+            priority: 7,
+            flags: 0x40,
+            node_mask: 0x5,
+        }
+    }
+
+    #[test]
+    fn format_queue_submit_diag_renders_failures_and_successes() {
+        let desc = submit_diag_test_desc();
+
+        let execute = format_queue_submit_diag(
+            QueueDiagOperation::ExecuteCommandLists,
+            QueueDiagStage::Submit,
+            desc,
+            2,
+            3,
+            None,
+            QueueDiagOutcome::Failed(&GpuError::Unsupported("synthetic submit")),
+        );
+        assert_eq!(
+            execute,
+            "[nyxia-d3d12] ID3D12CommandQueue::ExecuteCommandLists submit failed: queue={type=2, priority=7, flags=0x40, node_mask=0x5}, command_lists=2, segments=3, error=Unsupported(\"synthetic submit\") (unsupported: synthetic submit)"
+        );
+        assert!(!execute.contains("fence_value"));
+        assert!(!execute.contains('\n'));
+
+        let flush = format_queue_submit_diag(
+            QueueDiagOperation::ExecuteCommandLists,
+            QueueDiagStage::FlushUploads,
+            desc,
+            2,
+            0,
+            None,
+            QueueDiagOutcome::Failed(&GpuError::DeviceLost),
+        );
+        assert_eq!(
+            flush,
+            "[nyxia-d3d12] ID3D12CommandQueue::ExecuteCommandLists flush_uploads failed: queue={type=2, priority=7, flags=0x40, node_mask=0x5}, command_lists=2, segments=0, error=DeviceLost (device lost)"
+        );
+
+        let signal = format_queue_submit_diag(
+            QueueDiagOperation::Signal,
+            QueueDiagStage::Submit,
+            desc,
+            1,
+            1,
+            Some(7),
+            QueueDiagOutcome::Failed(&GpuError::OutOfMemory),
+        );
+        assert_eq!(
+            signal,
+            "[nyxia-d3d12] ID3D12CommandQueue::Signal submit failed: queue={type=2, priority=7, flags=0x40, node_mask=0x5}, fence_value=7, command_lists=1, segments=1, error=OutOfMemory (out of memory)"
+        );
+
+        let wait = format_queue_submit_diag(
+            QueueDiagOperation::Wait,
+            QueueDiagStage::CreateCommandList,
+            desc,
+            0,
+            0,
+            Some(9),
+            QueueDiagOutcome::Failed(&GpuError::DeviceLost),
+        );
+        assert_eq!(
+            wait,
+            "[nyxia-d3d12] ID3D12CommandQueue::Wait create_command_list failed: queue={type=2, priority=7, flags=0x40, node_mask=0x5}, fence_value=9, command_lists=0, segments=0, error=DeviceLost (device lost)"
+        );
+
+        for (stage, label) in [
+            (QueueDiagStage::BeginCommandList, "begin_command_list"),
+            (QueueDiagStage::EndCommandList, "end_command_list"),
+            (QueueDiagStage::Submit, "submit"),
+        ] {
+            let line = format_queue_submit_diag(
+                QueueDiagOperation::Signal,
+                stage,
+                desc,
+                1,
+                1,
+                Some(7),
+                QueueDiagOutcome::Failed(&GpuError::OutOfMemory),
+            );
+            assert!(
+                line.contains(&format!(
+                    "ID3D12CommandQueue::Signal {label} failed: queue={{type=2, priority=7, flags=0x40, node_mask=0x5}}, fence_value=7, command_lists=1, segments=1, error=OutOfMemory (out of memory)"
+                )),
+                "unexpected signal stage line: {line}"
+            );
+            let line = format_queue_submit_diag(
+                QueueDiagOperation::Wait,
+                stage,
+                desc,
+                1,
+                1,
+                Some(9),
+                QueueDiagOutcome::Failed(&GpuError::DeviceLost),
+            );
+            assert!(
+                line.contains(&format!(
+                    "ID3D12CommandQueue::Wait {label} failed: queue={{type=2, priority=7, flags=0x40, node_mask=0x5}}, fence_value=9, command_lists=1, segments=1, error=DeviceLost (device lost)"
+                )),
+                "unexpected wait stage line: {line}"
+            );
+        }
+
+        let execute_ok = format_queue_submit_diag(
+            QueueDiagOperation::ExecuteCommandLists,
+            QueueDiagStage::Submit,
+            desc,
+            1,
+            1,
+            None,
+            QueueDiagOutcome::Ok,
+        );
+        assert_eq!(
+            execute_ok,
+            "[nyxia-d3d12] ID3D12CommandQueue::ExecuteCommandLists submit ok: queue={type=2, priority=7, flags=0x40, node_mask=0x5}, command_lists=1, segments=1"
+        );
+        assert!(!execute_ok.contains("error="));
+        assert!(!execute_ok.contains("fence_value"));
+
+        let signal_ok = format_queue_submit_diag(
+            QueueDiagOperation::Signal,
+            QueueDiagStage::Submit,
+            desc,
+            1,
+            1,
+            Some(7),
+            QueueDiagOutcome::Ok,
+        );
+        assert_eq!(
+            signal_ok,
+            "[nyxia-d3d12] ID3D12CommandQueue::Signal submit ok: queue={type=2, priority=7, flags=0x40, node_mask=0x5}, fence_value=7, command_lists=1, segments=1"
+        );
+        assert!(!signal_ok.contains("error="));
+    }
+
+    #[test]
+    fn sanitize_diag_text_escapes_controls_and_bounds_chars() {
+        let raw = "line1\nline2\r\t\u{0007}end";
+        let clean = sanitize_diag_text(raw, QUEUE_DIAG_ERROR_TEXT_MAX_CHARS);
+        assert_eq!(clean, "line1\\nline2\\r\\t\\u{0007}end");
+        assert!(!clean.contains('\n'));
+        assert!(!clean.contains('\r'));
+        assert_eq!(clean.lines().count(), 1);
+
+        let line = format_queue_submit_diag(
+            QueueDiagOperation::ExecuteCommandLists,
+            QueueDiagStage::Submit,
+            submit_diag_test_desc(),
+            1,
+            1,
+            None,
+            QueueDiagOutcome::Failed(&GpuError::Unsupported(raw)),
+        );
+        assert!(!line.contains('\n'));
+        assert!(!line.contains('\r'));
+        assert_eq!(line.lines().count(), 1);
+        assert!(line.contains("Unsupported(\"line1\\nline2\\r\\t\\u{7}end\")"));
+        assert!(line.contains("(unsupported: line1\\nline2\\r\\t\\u{0007}end)"));
+
+        let long_reason: &'static str = Box::leak(
+            "漢"
+                .repeat(QUEUE_DIAG_ERROR_TEXT_MAX_CHARS + 25)
+                .into_boxed_str(),
+        );
+        let bounded = sanitize_diag_text(long_reason, QUEUE_DIAG_ERROR_TEXT_MAX_CHARS);
+        assert_eq!(bounded.chars().count(), QUEUE_DIAG_ERROR_TEXT_MAX_CHARS + 3);
+        assert!(bounded.ends_with("..."));
+        assert!(
+            bounded
+                .strip_suffix("...")
+                .is_some_and(|body| body.chars().count() == QUEUE_DIAG_ERROR_TEXT_MAX_CHARS)
+        );
+
+        let exact = "a".repeat(QUEUE_DIAG_ERROR_TEXT_MAX_CHARS);
+        assert_eq!(
+            sanitize_diag_text(&exact, QUEUE_DIAG_ERROR_TEXT_MAX_CHARS),
+            exact
+        );
+        assert!(!sanitize_diag_text(&exact, QUEUE_DIAG_ERROR_TEXT_MAX_CHARS).ends_with("..."));
+
+        let long_line = format_queue_submit_diag(
+            QueueDiagOperation::Signal,
+            QueueDiagStage::Submit,
+            submit_diag_test_desc(),
+            1,
+            1,
+            Some(7),
+            QueueDiagOutcome::Failed(&GpuError::Unsupported(long_reason)),
+        );
+        assert_eq!(long_line.lines().count(), 1);
+        assert!(!long_line.contains('\n'));
+        assert_eq!(long_line.matches("...").count(), 2);
+        assert!(long_line.ends_with("...)"));
+
+        assert_eq!(
+            format_gpu_error(&GpuError::InvalidArgument("synthetic arg")),
+            "InvalidArgument(\"synthetic arg\") (invalid argument: synthetic arg)"
+        );
+    }
+
+    #[test]
+    fn claim_queue_diag_slot_is_bounded_and_saturating() {
+        let counter = AtomicU32::new(0);
+        for _ in 0..QUEUE_SUBMIT_WARN_CAP {
+            assert_eq!(
+                claim_queue_diag_slot(&counter, QUEUE_SUBMIT_WARN_CAP),
+                QueueDiagDecision::Emit
+            );
+        }
+        assert_eq!(
+            claim_queue_diag_slot(&counter, QUEUE_SUBMIT_WARN_CAP),
+            QueueDiagDecision::SuppressedNotice
+        );
+        for _ in 0..4 {
+            assert_eq!(
+                claim_queue_diag_slot(&counter, QUEUE_SUBMIT_WARN_CAP),
+                QueueDiagDecision::Drop
+            );
+        }
+        assert_eq!(counter.load(Ordering::Relaxed), QUEUE_SUBMIT_WARN_CAP + 5);
+
+        let saturated = AtomicU32::new(u32::MAX);
+        assert_eq!(
+            claim_queue_diag_slot(&saturated, QUEUE_SUBMIT_WARN_CAP),
+            QueueDiagDecision::Drop
+        );
+        assert_eq!(saturated.load(Ordering::Relaxed), u32::MAX);
+
+        let near_saturated = AtomicU32::new(u32::MAX - 1);
+        assert_eq!(
+            claim_queue_diag_slot(&near_saturated, QUEUE_SUBMIT_WARN_CAP),
+            QueueDiagDecision::Drop
+        );
+        assert_eq!(near_saturated.load(Ordering::Relaxed), u32::MAX);
+        assert_eq!(
+            claim_queue_diag_slot(&near_saturated, QUEUE_SUBMIT_WARN_CAP),
+            QueueDiagDecision::Drop
+        );
+        assert_eq!(near_saturated.load(Ordering::Relaxed), u32::MAX);
+
+        let zero_cap = AtomicU32::new(0);
+        assert_eq!(
+            claim_queue_diag_slot(&zero_cap, 0),
+            QueueDiagDecision::SuppressedNotice
+        );
+        assert_eq!(claim_queue_diag_slot(&zero_cap, 0), QueueDiagDecision::Drop);
+    }
+
+    #[test]
+    fn claim_queue_diag_slot_concurrent_claims_are_linearizable() {
+        let counter = AtomicU32::new(0);
+        let emits = AtomicUsize::new(0);
+        let notices = AtomicUsize::new(0);
+        let drops = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    for _ in 0..50 {
+                        match claim_queue_diag_slot(&counter, QUEUE_SUBMIT_WARN_CAP) {
+                            QueueDiagDecision::Emit => {
+                                emits.fetch_add(1, Ordering::Relaxed);
+                            }
+                            QueueDiagDecision::SuppressedNotice => {
+                                notices.fetch_add(1, Ordering::Relaxed);
+                            }
+                            QueueDiagDecision::Drop => {
+                                drops.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        assert_eq!(
+            emits.load(Ordering::Relaxed),
+            QUEUE_SUBMIT_WARN_CAP as usize
+        );
+        assert_eq!(notices.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            drops.load(Ordering::Relaxed),
+            8 * 50 - (QUEUE_SUBMIT_WARN_CAP as usize + 1)
+        );
+        assert_eq!(counter.load(Ordering::Relaxed), 8 * 50);
+    }
+
+    #[test]
+    fn claim_queue_trace_slot_respects_enabled_and_cap() {
+        let disabled = AtomicU32::new(0);
+        for _ in 0..5 {
+            assert!(!claim_queue_trace_slot(
+                &disabled,
+                false,
+                QUEUE_SUBMIT_TRACE_CAP
+            ));
+        }
+        assert_eq!(disabled.load(Ordering::Relaxed), 0);
+
+        let counter = AtomicU32::new(0);
+        for _ in 0..4 {
+            assert!(claim_queue_trace_slot(&counter, true, 4));
+        }
+        for _ in 0..3 {
+            assert!(!claim_queue_trace_slot(&counter, true, 4));
+        }
+        assert_eq!(counter.load(Ordering::Relaxed), 7);
+
+        let saturated = AtomicU32::new(u32::MAX);
+        assert!(!claim_queue_trace_slot(
+            &saturated,
+            true,
+            QUEUE_SUBMIT_TRACE_CAP
+        ));
+        assert_eq!(saturated.load(Ordering::Relaxed), u32::MAX);
+
+        let near_saturated = AtomicU32::new(u32::MAX - 1);
+        assert!(!claim_queue_trace_slot(
+            &near_saturated,
+            true,
+            QUEUE_SUBMIT_TRACE_CAP
+        ));
+        assert_eq!(near_saturated.load(Ordering::Relaxed), u32::MAX);
+        assert!(!claim_queue_trace_slot(
+            &near_saturated,
+            true,
+            QUEUE_SUBMIT_TRACE_CAP
+        ));
+        assert_eq!(near_saturated.load(Ordering::Relaxed), u32::MAX);
     }
 }
