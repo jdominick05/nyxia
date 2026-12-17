@@ -35,6 +35,16 @@ pub const NYRS_MAGIC: [u8; 4] = *b"NYRS";
 /// Current `NYRS` format version.
 pub const NYRS_VERSION: u32 = 1;
 
+#[derive(Clone, Debug)]
+struct NyrsDeserMeta {
+    origin_version: D3D_ROOT_SIGNATURE_VERSION,
+    flags: u32,
+    param_visibilities: Vec<u32>,
+    param_descriptor_flags: Vec<u32>,
+    table_range_flags: Vec<Vec<u32>>,
+    sampler_visibilities: Vec<u32>,
+}
+
 /// Owned root parameter metadata kept on [`RootSignatureState`] for command-list validation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RootParamMeta {
@@ -211,8 +221,39 @@ impl NyrsRootSignature {
         out
     }
 
+    fn encode_with_meta(&self, meta: &NyrsDeserMeta) -> Vec<u8> {
+        let mut out = self.encode();
+        out.extend_from_slice(b"NYRM");
+        out.extend_from_slice(&meta.origin_version.to_le_bytes());
+        out.extend_from_slice(&meta.flags.to_le_bytes());
+        out.extend_from_slice(&(meta.param_visibilities.len() as u32).to_le_bytes());
+        for &v in &meta.param_visibilities {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out.extend_from_slice(&(meta.param_descriptor_flags.len() as u32).to_le_bytes());
+        for &f in &meta.param_descriptor_flags {
+            out.extend_from_slice(&f.to_le_bytes());
+        }
+        out.extend_from_slice(&(meta.table_range_flags.len() as u32).to_le_bytes());
+        for rf in &meta.table_range_flags {
+            out.extend_from_slice(&(rf.len() as u32).to_le_bytes());
+            for &f in rf {
+                out.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+        out.extend_from_slice(&(meta.sampler_visibilities.len() as u32).to_le_bytes());
+        for &v in &meta.sampler_visibilities {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out
+    }
+
     /// Decode a `NYRS` byte blob.
     pub fn decode(bytes: &[u8]) -> Option<Self> {
+        Self::decode_with_meta(bytes).map(|(nyrs, _)| nyrs)
+    }
+
+    fn decode_with_meta(bytes: &[u8]) -> Option<(Self, NyrsDeserMeta)> {
         let mut pos = 0usize;
         let read_bytes = |pos: &mut usize, n: usize| -> Option<&[u8]> {
             let end = pos.checked_add(n)?;
@@ -349,10 +390,51 @@ impl NyrsRootSignature {
                 },
             });
         }
-        Some(Self {
-            parameters,
-            static_samplers,
-        })
+        let mut meta = NyrsDeserMeta {
+            origin_version: D3D_ROOT_SIGNATURE_VERSION_1_0,
+            flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
+            param_visibilities: Vec::new(),
+            param_descriptor_flags: Vec::new(),
+            table_range_flags: Vec::new(),
+            sampler_visibilities: Vec::new(),
+        };
+        if bytes.get(pos..pos + 4) == Some(b"NYRM") {
+            pos += 4;
+            meta.origin_version = read_u32(&mut pos)?;
+            meta.flags = read_u32(&mut pos)?;
+            let pv_len = read_u32(&mut pos)? as usize;
+            meta.param_visibilities.reserve(pv_len.min(64));
+            for _ in 0..pv_len {
+                meta.param_visibilities.push(read_u32(&mut pos)?);
+            }
+            let pdf_len = read_u32(&mut pos)? as usize;
+            meta.param_descriptor_flags.reserve(pdf_len.min(64));
+            for _ in 0..pdf_len {
+                meta.param_descriptor_flags.push(read_u32(&mut pos)?);
+            }
+            let trf_len = read_u32(&mut pos)? as usize;
+            meta.table_range_flags.reserve(trf_len.min(64));
+            for _ in 0..trf_len {
+                let inner_len = read_u32(&mut pos)? as usize;
+                let mut inner = Vec::with_capacity(inner_len.min(256));
+                for _ in 0..inner_len {
+                    inner.push(read_u32(&mut pos)?);
+                }
+                meta.table_range_flags.push(inner);
+            }
+            let sv_len = read_u32(&mut pos)? as usize;
+            meta.sampler_visibilities.reserve(sv_len.min(64));
+            for _ in 0..sv_len {
+                meta.sampler_visibilities.push(read_u32(&mut pos)?);
+            }
+        }
+        Some((
+            Self {
+                parameters,
+                static_samplers,
+            },
+            meta,
+        ))
     }
 
     /// Create a Gantry [`RootSignatureId`] from this description.
@@ -875,6 +957,7 @@ pub struct ID3D12VersionedRootSignatureDeserializerVtbl {
 
 /// Owned state for `ID3D12VersionedRootSignatureDeserializer`.
 pub struct VersionedRootSignatureDeserializerState {
+    origin_version: D3D_ROOT_SIGNATURE_VERSION,
     desc_1_0: D3D12_VERSIONED_ROOT_SIGNATURE_DESC,
     desc_1_1: D3D12_VERSIONED_ROOT_SIGNATURE_DESC,
     _params_1_0: Box<[D3D12_ROOT_PARAMETER]>,
@@ -948,7 +1031,11 @@ unsafe extern "win64" fn versioned_root_sig_deser_get_unconverted_desc(
     }
     // SAFETY: `this` is a valid `ID3D12VersionedRootSignatureDeserializer` COM object.
     let obj = unsafe { &*(this as *const ID3D12VersionedRootSignatureDeserializer) };
-    &raw const obj.state.desc_1_1
+    if obj.state.origin_version == D3D_ROOT_SIGNATURE_VERSION_1_0 {
+        &raw const obj.state.desc_1_0
+    } else {
+        &raw const obj.state.desc_1_1
+    }
 }
 
 /// Deserialize a `NYRS` root signature byte blob into an
@@ -957,14 +1044,21 @@ unsafe extern "win64" fn versioned_root_sig_deser_get_unconverted_desc(
 pub fn create_versioned_root_signature_deserializer(
     bytes: &[u8],
 ) -> Option<ComPtr<ID3D12VersionedRootSignatureDeserializer>> {
-    let nyrs = NyrsRootSignature::decode(bytes)?;
-    let mut flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
+    let (nyrs, meta) = NyrsRootSignature::decode_with_meta(bytes)?;
+    let mut flags = meta.flags;
     let mut ranges_1_0_storage: Vec<Box<[D3D12_DESCRIPTOR_RANGE]>> = Vec::new();
     let mut params_1_0: Vec<D3D12_ROOT_PARAMETER> = Vec::new();
     let mut ranges_1_1_storage: Vec<Box<[D3D12_DESCRIPTOR_RANGE1]>> = Vec::new();
     let mut params_1_1: Vec<D3D12_ROOT_PARAMETER1> = Vec::new();
+    let mut table_idx = 0usize;
 
-    for p in &nyrs.parameters {
+    for (p_idx, p) in nyrs.parameters.iter().enumerate() {
+        let vis = meta
+            .param_visibilities
+            .get(p_idx)
+            .copied()
+            .unwrap_or(D3D12_SHADER_VISIBILITY_ALL);
+        let desc_flags = meta.param_descriptor_flags.get(p_idx).copied().unwrap_or(0);
         match p {
             RootParamMeta::Constants {
                 shader_register,
@@ -979,12 +1073,12 @@ pub fn create_versioned_root_signature_deserializer(
                 params_1_0.push(D3D12_ROOT_PARAMETER {
                     parameter_type: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
                     u: D3D12_ROOT_PARAMETER_UNION { constants },
-                    shader_visibility: D3D12_SHADER_VISIBILITY_ALL,
+                    shader_visibility: vis,
                 });
                 params_1_1.push(D3D12_ROOT_PARAMETER1 {
                     parameter_type: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
                     u: D3D12_ROOT_PARAMETER1_UNION { constants },
-                    shader_visibility: D3D12_SHADER_VISIBILITY_ALL,
+                    shader_visibility: vis,
                 });
             }
             RootParamMeta::Cbv {
@@ -1012,7 +1106,7 @@ pub fn create_versioned_root_signature_deserializer(
                             register_space: *register_space,
                         },
                     },
-                    shader_visibility: D3D12_SHADER_VISIBILITY_ALL,
+                    shader_visibility: vis,
                 });
                 params_1_1.push(D3D12_ROOT_PARAMETER1 {
                     parameter_type: param_type,
@@ -1020,10 +1114,10 @@ pub fn create_versioned_root_signature_deserializer(
                         descriptor: D3D12_ROOT_DESCRIPTOR1 {
                             shader_register: *shader_register,
                             register_space: *register_space,
-                            flags: 0,
+                            flags: desc_flags,
                         },
                     },
-                    shader_visibility: D3D12_SHADER_VISIBILITY_ALL,
+                    shader_visibility: vis,
                 });
             }
             RootParamMeta::Table {
@@ -1031,12 +1125,15 @@ pub fn create_versioned_root_signature_deserializer(
                 register_space,
                 ranges,
             } => {
+                let r_flags = meta.table_range_flags.get(table_idx);
+                table_idx += 1;
                 let mut next_reg = *shader_register;
                 let mut offset = 0u32;
                 let mut r_1_0 = Vec::with_capacity(ranges.len());
                 let mut r_1_1 = Vec::with_capacity(ranges.len());
-                for r in ranges {
+                for (r_idx, r) in ranges.iter().enumerate() {
                     let range_type = descriptor_kind_to_d3d12(r.kind);
+                    let rf = r_flags.and_then(|v| v.get(r_idx).copied()).unwrap_or(0);
                     r_1_0.push(D3D12_DESCRIPTOR_RANGE {
                         range_type,
                         num_descriptors: r.count,
@@ -1049,7 +1146,7 @@ pub fn create_versioned_root_signature_deserializer(
                         num_descriptors: r.count,
                         base_shader_register: next_reg,
                         register_space: *register_space,
-                        flags: 0,
+                        flags: rf,
                         offset_in_descriptors_from_table_start: offset,
                     });
                     next_reg = next_reg.saturating_add(r.count);
@@ -1078,7 +1175,7 @@ pub fn create_versioned_root_signature_deserializer(
                             p_descriptor_ranges: ptr_1_0,
                         },
                     },
-                    shader_visibility: D3D12_SHADER_VISIBILITY_ALL,
+                    shader_visibility: vis,
                 });
                 params_1_1.push(D3D12_ROOT_PARAMETER1 {
                     parameter_type: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
@@ -1088,7 +1185,7 @@ pub fn create_versioned_root_signature_deserializer(
                             p_descriptor_ranges: ptr_1_1,
                         },
                     },
-                    shader_visibility: D3D12_SHADER_VISIBILITY_ALL,
+                    shader_visibility: vis,
                 });
             }
             RootParamMeta::ResourceHeap => {
@@ -1103,7 +1200,8 @@ pub fn create_versioned_root_signature_deserializer(
     let samplers: Box<[D3D12_STATIC_SAMPLER_DESC]> = nyrs
         .static_samplers
         .iter()
-        .map(|s| D3D12_STATIC_SAMPLER_DESC {
+        .enumerate()
+        .map(|(s_idx, s)| D3D12_STATIC_SAMPLER_DESC {
             filter: filter_to_d3d12(s.desc.filter, s.desc.mip_filter)
                 | if s.desc.compare.is_some() { 0x80 } else { 0 },
             address_u: address_mode_to_d3d12(s.desc.address_u),
@@ -1117,7 +1215,11 @@ pub fn create_versioned_root_signature_deserializer(
             max_lod: s.desc.max_lod,
             shader_register: s.shader_register,
             register_space: s.register_space,
-            shader_visibility: D3D12_SHADER_VISIBILITY_ALL,
+            shader_visibility: meta
+                .sampler_visibilities
+                .get(s_idx)
+                .copied()
+                .unwrap_or(D3D12_SHADER_VISIBILITY_ALL),
         })
         .collect::<Vec<_>>()
         .into_boxed_slice();
@@ -1158,6 +1260,7 @@ pub fn create_versioned_root_signature_deserializer(
     Some(ComObject::new(
         &VERSIONED_ROOT_SIG_DESER_VTBL,
         VersionedRootSignatureDeserializerState {
+            origin_version: meta.origin_version,
             desc_1_0: D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
                 version: D3D_ROOT_SIGNATURE_VERSION_1_0,
                 u: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_UNION { desc_1_0: d1_0 },
@@ -1240,6 +1343,8 @@ pub unsafe fn serialize_root_signature_desc(
     desc: &D3D12_ROOT_SIGNATURE_DESC,
 ) -> Result<Vec<u8>, (HRESULT, String)> {
     let mut parameters = Vec::with_capacity(desc.num_parameters as usize);
+    let mut param_visibilities = Vec::with_capacity(desc.num_parameters as usize);
+    let mut table_range_flags = Vec::new();
     if desc.num_parameters > 0 {
         if desc.p_parameters.is_null() {
             return Err((
@@ -1251,6 +1356,7 @@ pub unsafe fn serialize_root_signature_desc(
         let params =
             unsafe { std::slice::from_raw_parts(desc.p_parameters, desc.num_parameters as usize) };
         for p in params {
+            param_visibilities.push(p.shader_visibility);
             let meta = match p.parameter_type {
                 D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE => {
                     // SAFETY: `parameter_type == DESCRIPTOR_TABLE` selects `u.descriptor_table`.
@@ -1284,6 +1390,7 @@ pub unsafe fn serialize_root_signature_desc(
                             });
                         }
                     }
+                    table_range_flags.push(vec![0u32; ranges.len()]);
                     RootParamMeta::Table {
                         shader_register: base_reg,
                         register_space: reg_space,
@@ -1342,11 +1449,31 @@ pub unsafe fn serialize_root_signature_desc(
 
     let static_samplers =
         convert_static_samplers(desc.num_static_samplers, desc.p_static_samplers)?;
+    let sampler_visibilities = if desc.num_static_samplers > 0 && !desc.p_static_samplers.is_null()
+    {
+        // SAFETY: Validated inside `convert_static_samplers`.
+        unsafe {
+            std::slice::from_raw_parts(desc.p_static_samplers, desc.num_static_samplers as usize)
+        }
+        .iter()
+        .map(|s| s.shader_visibility)
+        .collect()
+    } else {
+        Vec::new()
+    };
     let nyrs = NyrsRootSignature {
         parameters,
         static_samplers,
     };
-    Ok(nyrs.encode())
+    let deser_meta = NyrsDeserMeta {
+        origin_version: D3D_ROOT_SIGNATURE_VERSION_1_0,
+        flags: desc.flags,
+        param_visibilities,
+        param_descriptor_flags: Vec::new(),
+        table_range_flags,
+        sampler_visibilities,
+    };
+    Ok(nyrs.encode_with_meta(&deser_meta))
 }
 
 /// Serialize a [`D3D12_VERSIONED_ROOT_SIGNATURE_DESC`] into Nyxia's `NYRS` binary format.
@@ -1366,6 +1493,9 @@ pub unsafe fn serialize_versioned_root_signature_desc(
             // SAFETY: `version == 1.1` selects `u.desc_1_1`.
             let d = unsafe { &desc.u.desc_1_1 };
             let mut parameters = Vec::with_capacity(d.num_parameters as usize);
+            let mut param_visibilities = Vec::with_capacity(d.num_parameters as usize);
+            let mut param_descriptor_flags = Vec::with_capacity(d.num_parameters as usize);
+            let mut table_range_flags = Vec::new();
             if d.num_parameters > 0 {
                 if d.p_parameters.is_null() {
                     return Err((
@@ -1378,11 +1508,15 @@ pub unsafe fn serialize_versioned_root_signature_desc(
                     std::slice::from_raw_parts(d.p_parameters, d.num_parameters as usize)
                 };
                 for p in params {
+                    param_visibilities.push(p.shader_visibility);
+                    let mut desc_flags = 0u32;
                     let meta = match p.parameter_type {
                         D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE => {
                             // SAFETY: `parameter_type == DESCRIPTOR_TABLE` selects `u.descriptor_table`.
                             let tbl = unsafe { p.u.descriptor_table };
                             let mut ranges = Vec::with_capacity(tbl.num_descriptor_ranges as usize);
+                            let mut r_flags =
+                                Vec::with_capacity(tbl.num_descriptor_ranges as usize);
                             let mut base_reg = 0u32;
                             let mut reg_space = 0u32;
                             if tbl.num_descriptor_ranges > 0 {
@@ -1405,12 +1539,14 @@ pub unsafe fn serialize_versioned_root_signature_desc(
                                     reg_space = first.register_space;
                                 }
                                 for r in raw_ranges {
+                                    r_flags.push(r.flags);
                                     ranges.push(TableRange {
                                         kind: range_type_to_kind(r.range_type)?,
                                         count: r.num_descriptors,
                                     });
                                 }
                             }
+                            table_range_flags.push(r_flags);
                             RootParamMeta::Table {
                                 shader_register: base_reg,
                                 register_space: reg_space,
@@ -1429,6 +1565,7 @@ pub unsafe fn serialize_versioned_root_signature_desc(
                         D3D12_ROOT_PARAMETER_TYPE_CBV => {
                             // SAFETY: `parameter_type == CBV` selects `u.descriptor`.
                             let rd = unsafe { p.u.descriptor };
+                            desc_flags = rd.flags;
                             RootParamMeta::Cbv {
                                 shader_register: rd.shader_register,
                                 register_space: rd.register_space,
@@ -1437,6 +1574,7 @@ pub unsafe fn serialize_versioned_root_signature_desc(
                         D3D12_ROOT_PARAMETER_TYPE_SRV => {
                             // SAFETY: `parameter_type == SRV` selects `u.descriptor`.
                             let rd = unsafe { p.u.descriptor };
+                            desc_flags = rd.flags;
                             RootParamMeta::Srv {
                                 shader_register: rd.shader_register,
                                 register_space: rd.register_space,
@@ -1445,6 +1583,7 @@ pub unsafe fn serialize_versioned_root_signature_desc(
                         D3D12_ROOT_PARAMETER_TYPE_UAV => {
                             // SAFETY: `parameter_type == UAV` selects `u.descriptor`.
                             let rd = unsafe { p.u.descriptor };
+                            desc_flags = rd.flags;
                             RootParamMeta::Uav {
                                 shader_register: rd.shader_register,
                                 register_space: rd.register_space,
@@ -1457,6 +1596,7 @@ pub unsafe fn serialize_versioned_root_signature_desc(
                             ));
                         }
                     };
+                    param_descriptor_flags.push(desc_flags);
                     parameters.push(meta);
                 }
             }
@@ -1468,11 +1608,32 @@ pub unsafe fn serialize_versioned_root_signature_desc(
             }
             let static_samplers =
                 convert_static_samplers(d.num_static_samplers, d.p_static_samplers)?;
+            let sampler_visibilities = if d.num_static_samplers > 0
+                && !d.p_static_samplers.is_null()
+            {
+                // SAFETY: Validated inside `convert_static_samplers`.
+                unsafe {
+                    std::slice::from_raw_parts(d.p_static_samplers, d.num_static_samplers as usize)
+                }
+                .iter()
+                .map(|s| s.shader_visibility)
+                .collect()
+            } else {
+                Vec::new()
+            };
+            let deser_meta = NyrsDeserMeta {
+                origin_version: D3D_ROOT_SIGNATURE_VERSION_1_1,
+                flags: d.flags,
+                param_visibilities,
+                param_descriptor_flags,
+                table_range_flags,
+                sampler_visibilities,
+            };
             Ok(NyrsRootSignature {
                 parameters,
                 static_samplers,
             }
-            .encode())
+            .encode_with_meta(&deser_meta))
         }
         other => Err((
             E_INVALIDARG,

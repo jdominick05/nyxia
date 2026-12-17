@@ -34,9 +34,9 @@ use crate::resource::{ID3D12Resource, ResourceHandle, UploadTracker, new_resourc
 use crate::root_sig::{ID3D12RootSignature, NyrsRootSignature, new_root_signature};
 use crate::shader::ShaderCache;
 use crate::types::{
-    D3D_FEATURE_LEVEL_12_2, D3D_ROOT_SIGNATURE_VERSION_1_1, D3D_SHADER_MODEL_6_6,
-    D3D12_APPEND_ALIGNED_ELEMENT, D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_QUEUE_DESC,
-    D3D12_COMPUTE_PIPELINE_STATE_DESC, D3D12_CONSTANT_BUFFER_VIEW_DESC,
+    D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_12_2, D3D_ROOT_SIGNATURE_VERSION_1_1,
+    D3D_SHADER_MODEL_6_6, D3D12_APPEND_ALIGNED_ELEMENT, D3D12_COMMAND_LIST_TYPE,
+    D3D12_COMMAND_QUEUE_DESC, D3D12_COMPUTE_PIPELINE_STATE_DESC, D3D12_CONSTANT_BUFFER_VIEW_DESC,
     D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_DEPTH_STENCIL_VIEW_DESC, D3D12_DESCRIPTOR_HEAP_DESC,
     D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, D3D12_DESCRIPTOR_HEAP_TYPE,
     D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, D3D12_DESCRIPTOR_HEAP_TYPE_DSV,
@@ -473,7 +473,6 @@ fn format_support_for_dxgi(format: DXGI_FORMAT) -> (u32, u32) {
         | D3D12_FORMAT_SUPPORT1_MULTISAMPLE_LOAD;
     let uav_rw_s2 = D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD | D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE;
     let bc_s1 = D3D12_FORMAT_SUPPORT1_TEXTURE2D
-        | D3D12_FORMAT_SUPPORT1_TEXTURE3D
         | D3D12_FORMAT_SUPPORT1_TEXTURECUBE
         | D3D12_FORMAT_SUPPORT1_SHADER_LOAD
         | D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE
@@ -586,12 +585,12 @@ unsafe extern "win64" fn dev_check_feature_support(
                 double_precision_float_shader_ops: 0,
                 output_merger_logic_op: 0,
                 min_precision_support: 0,
-                tiled_resources_tier: 3,
+                tiled_resources_tier: 0,
                 resource_binding_tier: 3,
                 ps_specified_stencil_ref_supported: 1,
                 typed_uav_load_additional_formats: 1,
                 rovs_supported: 0,
-                conservative_rasterization_tier: 3,
+                conservative_rasterization_tier: 0,
                 max_gpu_virtual_address_bits_per_resource: 40,
                 standard_swizzle_64kb_supported: 0,
                 cross_node_sharing_tier: 0,
@@ -646,7 +645,7 @@ unsafe extern "win64" fn dev_check_feature_support(
             let best = requested
                 .iter()
                 .copied()
-                .filter(|&lvl| lvl <= D3D_FEATURE_LEVEL_12_2)
+                .filter(|&lvl| (D3D_FEATURE_LEVEL_11_0..=D3D_FEATURE_LEVEL_12_2).contains(&lvl))
                 .max();
             match best {
                 Some(lvl) => {
@@ -682,7 +681,7 @@ unsafe extern "win64" fn dev_check_feature_support(
             let (s1, _) = format_support_for_dxgi(out.format);
             let supports_msaa = (s1 & D3D12_FORMAT_SUPPORT1_MULTISAMPLE_RENDERTARGET) != 0;
             out.num_quality_levels = match out.sample_count {
-                1 if out.format != DXGI_FORMAT_UNKNOWN => 1,
+                1 if s1 != 0 => 1,
                 2 | 4 | 8 if supports_msaa => 1,
                 _ => 0,
             };
@@ -719,12 +718,12 @@ unsafe extern "win64" fn dev_check_feature_support(
             let out =
                 unsafe { &mut *p_feature_support_data.cast::<D3D12_FEATURE_DATA_D3D12_OPTIONS1>() };
             *out = D3D12_FEATURE_DATA_D3D12_OPTIONS1 {
-                wave_ops: 1,
-                wave_lane_count_min: 32,
-                wave_lane_count_max: 64,
-                total_lane_count: 64,
+                wave_ops: 0,
+                wave_lane_count_min: 0,
+                wave_lane_count_max: 0,
+                total_lane_count: 0,
                 expanded_compute_resource_states: 1,
-                int64_shader_ops: 1,
+                int64_shader_ops: 0,
             };
             S_OK
         }
@@ -775,8 +774,8 @@ unsafe extern "win64" fn dev_check_feature_support(
             };
             *out = D3D12_FEATURE_DATA_D3D12_OPTIONS12 {
                 ms_primitives_pipeline_statistic_includes_culled_primitives: 0,
-                enhanced_barriers_supported: 1,
-                relaxed_format_casting_supported: 1,
+                enhanced_barriers_supported: 0,
+                relaxed_format_casting_supported: 0,
             };
             S_OK
         }

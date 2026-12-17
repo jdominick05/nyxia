@@ -644,8 +644,73 @@ mod tests {
         unsafe {
             assert_eq!((*desc_1_0_ptr).version, D3D_ROOT_SIGNATURE_VERSION_1_0);
             assert_eq!((*desc_1_0_ptr).u.desc_1_0.num_parameters, 1);
+            let tbl = (*unconverted.u.desc_1_1.p_parameters).u.descriptor_table;
+            assert_eq!((*tbl.p_descriptor_ranges).flags, 0x2);
             ((*(*deser).vtbl).unknown.release)(deser_ptr);
             ((*(*blob).vtbl).unknown.release)(blob_ptr);
+        }
+
+        // Also verify 1.0-origin blob preserves version == 1.0 and non-ALL visibility
+        const D3D12_SHADER_VISIBILITY_PIXEL: u32 = 5;
+        let p_1_0 = D3D12_ROOT_PARAMETER {
+            parameter_type: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+            u: D3D12_ROOT_PARAMETER_UNION {
+                constants: D3D12_ROOT_CONSTANTS {
+                    shader_register: 1,
+                    register_space: 0,
+                    num_32bit_values: 2,
+                },
+            },
+            shader_visibility: D3D12_SHADER_VISIBILITY_PIXEL,
+        };
+        let v_1_0 = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
+            version: D3D_ROOT_SIGNATURE_VERSION_1_0,
+            u: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_UNION {
+                desc_1_0: D3D12_ROOT_SIGNATURE_DESC {
+                    num_parameters: 1,
+                    p_parameters: &p_1_0,
+                    num_static_samplers: 0,
+                    p_static_samplers: std::ptr::null(),
+                    flags: 0x1, // ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT
+                },
+            },
+        };
+        let mut blob_1_0: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                win64_d3d12_serialize_versioned_root_signature(
+                    &v_1_0,
+                    &mut blob_1_0,
+                    std::ptr::null_mut(),
+                )
+            },
+            S_OK
+        );
+        let b10 = blob_1_0 as *mut ID3DBlob;
+        let mut deser_1_0: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                win64_d3d12_create_versioned_root_signature_deserializer(
+                    ((*(*b10).vtbl).get_buffer_pointer)(blob_1_0),
+                    ((*(*b10).vtbl).get_buffer_size)(blob_1_0),
+                    &IID_ID3D12VERSIONED_ROOT_SIGNATURE_DESERIALIZER,
+                    &mut deser_1_0,
+                )
+            },
+            S_OK
+        );
+        let d10 = deser_1_0 as *mut ID3D12VersionedRootSignatureDeserializer;
+        let unconv_1_0 =
+            unsafe { &*((*(*d10).vtbl).get_unconverted_root_signature_desc)(deser_1_0) };
+        assert_eq!(unconv_1_0.version, D3D_ROOT_SIGNATURE_VERSION_1_0);
+        unsafe {
+            assert_eq!(unconv_1_0.u.desc_1_0.flags, 0x1);
+            assert_eq!(
+                (*unconv_1_0.u.desc_1_0.p_parameters).shader_visibility,
+                D3D12_SHADER_VISIBILITY_PIXEL
+            );
+            ((*(*d10).vtbl).unknown.release)(deser_1_0);
+            ((*(*b10).vtbl).unknown.release)(blob_1_0);
         }
     }
 }

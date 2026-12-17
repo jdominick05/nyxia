@@ -6158,7 +6158,7 @@ fn real_dxc_sm6_wave_tgsm_atomic_rs11_e2e() {
             ),
             S_OK
         );
-        assert_eq!(o1.wave_ops, 1);
+        assert_eq!(o1.wave_ops, 0);
 
         let mut rs_feat = D3D12_FEATURE_DATA_ROOT_SIGNATURE {
             highest_version: D3D_ROOT_SIGNATURE_VERSION_1_1,
@@ -6198,7 +6198,7 @@ fn real_dxc_sm6_wave_tgsm_atomic_rs11_e2e() {
             ),
             S_OK
         );
-        assert_eq!(o12.enhanced_barriers_supported, 1);
+        assert_eq!(o12.enhanced_barriers_supported, 0);
 
         // 2. Serialize & Deserialize Root Signature 1.1 (root UAV u0)
         let param = D3D12_ROOT_PARAMETER1 {

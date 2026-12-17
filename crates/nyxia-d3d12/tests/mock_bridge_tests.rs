@@ -1506,9 +1506,9 @@ fn check_feature_support_queries_and_validation() {
             S_OK
         );
         assert_eq!(opts.resource_binding_tier, 3);
-        assert_eq!(opts.tiled_resources_tier, 3);
+        assert_eq!(opts.tiled_resources_tier, 0);
         assert_eq!(opts.resource_heap_tier, 2);
-        assert_eq!(opts.conservative_rasterization_tier, 3);
+        assert_eq!(opts.conservative_rasterization_tier, 0);
 
         // ARCHITECTURE / ARCHITECTURE1
         let mut arch = D3D12_FEATURE_DATA_ARCHITECTURE::default();
@@ -1626,10 +1626,10 @@ fn check_feature_support_queries_and_validation() {
             ),
             S_OK
         );
-        assert_eq!(o1.wave_ops, 1);
-        assert_eq!(o1.wave_lane_count_min, 32);
-        assert_eq!(o1.wave_lane_count_max, 64);
-        assert_eq!(o1.int64_shader_ops, 1);
+        assert_eq!(o1.wave_ops, 0);
+        assert_eq!(o1.wave_lane_count_min, 0);
+        assert_eq!(o1.wave_lane_count_max, 0);
+        assert_eq!(o1.int64_shader_ops, 0);
 
         // ROOT_SIGNATURE
         let mut rs = D3D12_FEATURE_DATA_ROOT_SIGNATURE {
@@ -1677,6 +1677,7 @@ fn check_feature_support_queries_and_validation() {
             ),
             S_OK
         );
-        assert_eq!(o12.enhanced_barriers_supported, 1);
+        assert_eq!(o12.enhanced_barriers_supported, 0);
+        assert_eq!(o12.relaxed_format_casting_supported, 0);
     }
 }
