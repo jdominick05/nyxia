@@ -117,6 +117,10 @@ struct Cli {
     /// Guest execution timeout in milliseconds for --boot-probe (defaults to 5000).
     #[arg(long = "timeout-ms", value_name = "N")]
     timeout_ms: Option<u64>,
+
+    /// Echo HLE API calls to stderr and append recent HLE calls to --boot-probe output.
+    #[arg(long = "trace-hle")]
+    trace_hle: bool,
 }
 
 fn main() -> Result<()> {
@@ -187,6 +191,7 @@ fn main() -> Result<()> {
             timeout_ms,
             cli.device,
             cli.validation,
+            cli.trace_hle,
         )?;
         print!("{report}");
         return Ok(());
@@ -246,6 +251,10 @@ fn validate_cli(cli: &Cli) -> Result<()> {
         if ms == 0 {
             bail!("--timeout-ms must be greater than 0");
         }
+    }
+
+    if cli.trace_hle && cli.boot_probe.is_none() {
+        bail!("--trace-hle requires --boot-probe");
     }
 
     Ok(())
@@ -374,6 +383,19 @@ mod tests {
         assert!(validate_cli(&cli).is_ok());
         assert_eq!(cli.stage, Some(boot_cli::BootStage::Entry));
         assert_eq!(cli.timeout_ms, Some(2500));
+    }
+
+    #[test]
+    fn cli_validates_trace_hle_flag() {
+        let cli = Cli::parse_from(["nyxia-app", "--trace-hle"]);
+        assert!(validate_cli(&cli).is_err());
+
+        let cli = Cli::parse_from(["nyxia-app", "--dry-run-boot", "title.szvd", "--trace-hle"]);
+        assert!(validate_cli(&cli).is_err());
+
+        let cli = Cli::parse_from(["nyxia-app", "--boot-probe", "title.szvd", "--trace-hle"]);
+        assert!(validate_cli(&cli).is_ok());
+        assert!(cli.trace_hle);
     }
 
     #[test]

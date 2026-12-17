@@ -95,6 +95,38 @@ pub(crate) fn run_dry_run_boot(path: &Path, entry_override: Option<&str>) -> Res
     Ok(format_launch_plan(&plan))
 }
 
+/// RAII guard that configures `nyxia_hle` stderr tracing for the scope of a boot probe
+/// and restores the prior setting on drop.
+struct HleTraceStderrGuard {
+    prev: bool,
+}
+
+impl HleTraceStderrGuard {
+    fn new(enabled: bool) -> Self {
+        let prev = nyxia_hle::hle_trace_stderr_enabled();
+        nyxia_hle::set_hle_trace_stderr(enabled);
+        Self { prev }
+    }
+}
+
+impl Drop for HleTraceStderrGuard {
+    fn drop(&mut self) {
+        nyxia_hle::set_hle_trace_stderr(self.prev);
+    }
+}
+
+fn append_recent_hle_calls(out: &mut String) {
+    let calls = nyxia_hle::recent_hle_calls(32);
+    out.push_str("Recent HLE Calls:\n");
+    if calls.is_empty() {
+        out.push_str("  (none)\n");
+    } else {
+        for call in calls {
+            let _ = writeln!(out, "  {call}");
+        }
+    }
+}
+
 /// Run a staged live multi-module Win64 boot probe on a `.szvd` virtual disk.
 pub(crate) fn run_boot_probe(
     path: &Path,
@@ -103,10 +135,13 @@ pub(crate) fn run_boot_probe(
     timeout_ms: u64,
     device: Option<usize>,
     validation: bool,
+    trace_hle: bool,
 ) -> Result<String> {
     if timeout_ms == 0 {
         bail!("--timeout-ms must be greater than 0");
     }
+    nyxia_hle::clear_hle_trace();
+    let _trace_guard = HleTraceStderrGuard::new(trace_hle);
 
     let vfs: Arc<dyn TitleVfs> = Arc::new(
         SzvdReader::open(path)
@@ -331,7 +366,7 @@ pub(crate) fn run_boot_probe(
                 let worker_ctx = Arc::clone(&ctx);
                 let worker_d3d = d3d_ctx.clone();
                 let entry_base = entry_image.base() as u64;
-                let handle = std::thread::Builder::new()
+                let handle = match std::thread::Builder::new()
                     .name("nyxia-guest-entry".to_string())
                     .spawn(move || {
                         let _kg = KernelContext::enter(&worker_ctx);
@@ -343,8 +378,14 @@ pub(crate) fn run_boot_probe(
                             .map(|code| code as i32)
                             .map_err(|e| e.to_string());
                         let _ = tx.send(res);
-                    })
-                    .map_err(|e| anyhow::anyhow!("spawn guest entry worker thread: {e}"))?;
+                    }) {
+                    Ok(handle) => handle,
+                    Err(e) => {
+                        // SAFETY: Worker thread failed to spawn; no guest entry thread is running.
+                        unsafe { ctx.unload_modules() };
+                        return Err(anyhow::anyhow!("spawn guest entry worker thread: {e}"));
+                    }
+                };
 
                 match rx.recv_timeout(Duration::from_millis(timeout_ms)) {
                     Ok(Ok(exit_code)) => {
@@ -378,6 +419,10 @@ pub(crate) fn run_boot_probe(
                 }
             }
         }
+    }
+
+    if trace_hle && matches!(stage, BootStage::Init | BootStage::Entry) {
+        append_recent_hle_calls(&mut out);
     }
 
     Ok(out)
@@ -907,6 +952,54 @@ mod veh {
         Some(unsafe { std::ptr::read_unaligned(addr as *const u64) })
     }
 
+    unsafe fn write_stderr(bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        // SAFETY: `GetStdHandle` and `WriteFile` write a caller-provided buffer to stderr without heap allocation.
+        unsafe {
+            let stderr_handle = GetStdHandle(STD_ERROR_HANDLE);
+            if !stderr_handle.is_null() && stderr_handle != (-1isize as *mut c_void) {
+                let mut written = 0u32;
+                let _ = WriteFile(
+                    stderr_handle,
+                    bytes.as_ptr(),
+                    bytes.len() as u32,
+                    &mut written,
+                    std::ptr::null_mut(),
+                );
+            }
+        }
+    }
+
+    #[inline(never)]
+    unsafe fn emit_stack_scan(rsp: usize) {
+        let mut scan_buf = [0u8; 1536];
+        let len = {
+            let mut cursor = Cursor::new(&mut scan_buf[..]);
+            for i in 0..STACK_SCAN_QWORDS {
+                let off = i * size_of::<u64>();
+                let Some(slot_addr) = rsp.checked_add(off) else {
+                    break;
+                };
+                // SAFETY: `try_read_u64_safe` validates each 8-byte read with `VirtualQuery`.
+                let Some(val) = (unsafe { try_read_u64_safe(slot_addr) }) else {
+                    break;
+                };
+                if let Some(mod_base) = lookup_module_base_for_pc(val as usize) {
+                    let mod_rva = (val as usize).saturating_sub(mod_base);
+                    let _ = writeln!(
+                        cursor,
+                        "  stack[+0x{off:02X}]=0x{val:016X} (base=0x{mod_base:016X} rva=0x{mod_rva:X})"
+                    );
+                }
+            }
+            cursor.position() as usize
+        };
+        // SAFETY: `scan_buf[..len]` is valid formatted output on the stack.
+        unsafe { write_stderr(&scan_buf[..len]) };
+    }
+
     unsafe extern "system" fn diagnostic_veh_handler(
         exception_info: *mut ExceptionPointers,
     ) -> i32 {
@@ -937,9 +1030,9 @@ mod veh {
         let num_params =
             (record.number_parameters as usize).min(record.exception_information.len());
 
-        let mut stack_buf = [0u8; 2048];
-        let len = {
-            let mut cursor = Cursor::new(&mut stack_buf[..]);
+        let mut header_buf = [0u8; 512];
+        let header_len = {
+            let mut cursor = Cursor::new(&mut header_buf[..]);
             let _ = write!(
                 cursor,
                 "[nyxia-veh] guest fault {name} (0x{code:08X}) rip=0x{:016X} base=0x{base:016X} rva=0x{rva:X}",
@@ -968,43 +1061,19 @@ mod veh {
                 "  rbp=0x{:016X} rsp=0x{:016X} r8=0x{:016X} r9=0x{:016X} r10=0x{:016X} r11=0x{:016X}",
                 ctx.rbp, ctx.rsp, ctx.r8, ctx.r9, ctx.r10, ctx.r11
             );
-
-            let rsp = ctx.rsp as usize;
-            for i in 0..STACK_SCAN_QWORDS {
-                let off = i * size_of::<u64>();
-                let Some(slot_addr) = rsp.checked_add(off) else {
-                    break;
-                };
-                // SAFETY: `try_read_u64_safe` validates each 8-byte read with `VirtualQuery`.
-                let Some(val) = (unsafe { try_read_u64_safe(slot_addr) }) else {
-                    break;
-                };
-                if let Some(mod_base) = lookup_module_base_for_pc(val as usize) {
-                    let mod_rva = (val as usize).saturating_sub(mod_base);
-                    let _ = writeln!(
-                        cursor,
-                        "  stack[+0x{off:02X}]=0x{val:016X} (base=0x{mod_base:016X} rva=0x{mod_rva:X})"
-                    );
-                }
-            }
-
             cursor.position() as usize
         };
 
-        // SAFETY: `GetStdHandle` and `WriteFile` write our stack-formatted buffer to stderr without heap allocation.
-        unsafe {
-            let stderr_handle = GetStdHandle(STD_ERROR_HANDLE);
-            if !stderr_handle.is_null() && stderr_handle != (-1isize as *mut c_void) {
-                let mut written = 0u32;
-                let _ = WriteFile(
-                    stderr_handle,
-                    stack_buf.as_ptr(),
-                    len as u32,
-                    &mut written,
-                    std::ptr::null_mut(),
-                );
-            }
+        // Flush header + GPRs immediately before scanning the stack so telemetry is preserved
+        // even if stack inspection faults. Skip stack scan on stack overflow to avoid a secondary guard hit.
+        // SAFETY: `header_buf[..header_len]` is valid formatted output on the stack.
+        unsafe { write_stderr(&header_buf[..header_len]) };
+        if code == EXCEPTION_STACK_OVERFLOW {
+            return EXCEPTION_CONTINUE_SEARCH;
         }
+
+        // SAFETY: Stack scan validates every qword address via `VirtualQuery` before reading.
+        unsafe { emit_stack_scan(ctx.rsp as usize) };
 
         EXCEPTION_CONTINUE_SEARCH
     }
@@ -1449,7 +1518,7 @@ mod tests {
 
         // Stage Map: maps modules, registers .pdata, passes RtlPcToFileHeader self-check.
         let map_report =
-            run_boot_probe(&szvd_path, None, BootStage::Map, 5000, None, false).unwrap();
+            run_boot_probe(&szvd_path, None, BootStage::Map, 5000, None, false, false).unwrap();
         assert!(
             map_report.contains("Boot Probe (Stage: map):"),
             "{map_report}"
@@ -1472,7 +1541,8 @@ mod tests {
         #[cfg(target_arch = "x86_64")]
         {
             let init_report =
-                run_boot_probe(&szvd_path, None, BootStage::Init, 5000, None, false).unwrap();
+                run_boot_probe(&szvd_path, None, BootStage::Init, 5000, None, false, false)
+                    .unwrap();
             assert!(
                 init_report.contains("Boot Probe (Stage: init):"),
                 "{init_report}"
@@ -1485,7 +1555,8 @@ mod tests {
 
             // Stage Entry: invokes app.exe entry -> sib.dll!SibGetCode -> exit code 42.
             let entry_report =
-                run_boot_probe(&szvd_path, None, BootStage::Entry, 5000, None, false).unwrap();
+                run_boot_probe(&szvd_path, None, BootStage::Entry, 5000, None, false, false)
+                    .unwrap();
             assert!(
                 entry_report.contains("Boot Probe (Stage: entry):"),
                 "{entry_report}"
@@ -1517,7 +1588,8 @@ mod tests {
             SzvdWriter::pack_dir(&exit_dir, &exit_szvd, SzvdOptions::default()).unwrap();
 
             let exit_report =
-                run_boot_probe(&exit_szvd, None, BootStage::Entry, 5000, None, false).unwrap();
+                run_boot_probe(&exit_szvd, None, BootStage::Entry, 5000, None, false, false)
+                    .unwrap();
             assert!(exit_report.contains("Entry Exit Code: 77"), "{exit_report}");
             assert!(exit_report.contains("Status: EXITED"), "{exit_report}");
         }
@@ -1562,12 +1634,58 @@ mod tests {
         let szvd_path = tmp.join("gmh_probe.szvd");
         SzvdWriter::pack_dir(&src_dir, &szvd_path, SzvdOptions::default()).unwrap();
 
-        let report = run_boot_probe(&szvd_path, None, BootStage::Entry, 5000, None, false).unwrap();
+        let report =
+            run_boot_probe(&szvd_path, None, BootStage::Entry, 5000, None, false, false).unwrap();
         assert!(
             report.contains("Entry Exit Code: 128"),
             "expected e_lfanew=0x80 (128), got:\n{report}"
         );
         assert!(report.contains("Status: EXITED"), "{report}");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn boot_probe_entry_trace_hle_captures_recent_calls() {
+        let tmp = std::env::temp_dir().join(format!(
+            "nyxia-boot-probe-trace-hle-test-{}",
+            std::process::id()
+        ));
+        let src_dir = tmp.join("src");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&src_dir).unwrap();
+
+        let mut exe = build_synthetic_pe(
+            false,
+            &[],
+            &[("KERNEL32.dll", &["GetModuleHandleW"])],
+            &[],
+            1,
+        );
+        let imp_dd_off = 0x98 + 112 + IMAGE_DIRECTORY_ENTRY_IMPORT * 8;
+        let desc_rva = u32::from_le_bytes(exe[imp_dd_off..imp_dd_off + 4].try_into().unwrap());
+        let desc_off = 0x400 + (desc_rva - 0x2000) as usize;
+        let iat_rva = u32::from_le_bytes(exe[desc_off + 16..desc_off + 20].try_into().unwrap());
+
+        let disp32 = (iat_rva as i32) - 0x100C;
+        exe[0x200..0x208].copy_from_slice(&[0x48, 0x83, 0xEC, 0x28, 0x31, 0xC9, 0xFF, 0x15]);
+        exe[0x208..0x20C].copy_from_slice(&disp32.to_le_bytes());
+        exe[0x20C..0x214].copy_from_slice(&[0x8B, 0x40, 0x3C, 0x48, 0x83, 0xC4, 0x28, 0xC3]);
+
+        std::fs::write(src_dir.join("gmh_trace_app.exe"), &exe).unwrap();
+        let szvd_path = tmp.join("gmh_trace_probe.szvd");
+        SzvdWriter::pack_dir(&src_dir, &szvd_path, SzvdOptions::default()).unwrap();
+
+        let report =
+            run_boot_probe(&szvd_path, None, BootStage::Entry, 5000, None, false, true).unwrap();
+        assert!(
+            report.contains("Entry Exit Code: 128"),
+            "expected e_lfanew=0x80 (128), got:\n{report}"
+        );
+        assert!(report.contains("Status: EXITED"), "{report}");
+        assert!(report.contains("Recent HLE Calls:"), "{report}");
+        assert!(report.contains("GetModuleHandleW"), "{report}");
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
