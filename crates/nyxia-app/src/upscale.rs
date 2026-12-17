@@ -424,15 +424,23 @@ pub fn probe_fidelityfx_sdk() -> FidelityFxProbeStatus {
 /// Probe a specific list of directories for FidelityFX SDK 2.x libraries.
 #[must_use]
 pub fn probe_fidelityfx_sdk_in(dirs: &[PathBuf]) -> FidelityFxProbeStatus {
-    let (_lib, probe) = ffx_ffi::probe_and_load_fidelityfx(dirs);
+    let (_lib, raw_probe) = ffx_ffi::probe_and_load_fidelityfx(dirs);
+    probe_status_from_raw(dirs, raw_probe)
+}
+
+fn probe_status_from_raw(
+    dirs: &[PathBuf],
+    probe: ffx_ffi::FfxLibraryProbe,
+) -> FidelityFxProbeStatus {
     if let Some(found) = probe.library_path {
         let name = found
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or_default()
             .to_ascii_lowercase();
-        let has_upscale_symbols = probe.api_2x_symbols_loaded || probe.legacy_fsr3_symbols_loaded;
-        let has_framegen_symbols = probe.api_2x_symbols_loaded;
+        let has_upscale_symbols = (probe.api_2x_symbols_loaded && probe.has_upscale_versions)
+            || probe.legacy_fsr3_symbols_loaded;
+        let has_framegen_symbols = probe.api_2x_symbols_loaded && probe.has_framegen_versions;
         let runtime_mode = if probe.api_2x_symbols_loaded {
             FfxRuntimeMode::NativeFidelityFx2x
         } else if probe.legacy_fsr3_symbols_loaded {
@@ -440,10 +448,13 @@ pub fn probe_fidelityfx_sdk_in(dirs: &[PathBuf]) -> FidelityFxProbeStatus {
         } else {
             FfxRuntimeMode::CleanRoomFallback
         };
-        let fsr4_ready = probe.api_2x_symbols_loaded || name.contains("amd_fidelityfx_vk");
+        let fsr315_ready = has_upscale_symbols;
+        let fsr4_ready = probe.api_2x_symbols_loaded
+            && probe.has_upscale_versions
+            && name.contains("amd_fidelityfx_vk");
         return FidelityFxProbeStatus::Available {
             sdk_path: found,
-            fsr315_ready: true,
+            fsr315_ready,
             fsr4_ready,
             api_2x_ready: probe.api_2x_symbols_loaded,
             has_upscale_symbols,
@@ -906,9 +917,18 @@ pub struct FidelityFxUpscaler {
 }
 
 impl FidelityFxUpscaler {
-    /// Create a FidelityFX seam upscaler for `Fsr315` or `Fsr4`.
+    /// Create a FidelityFX seam upscaler for `Fsr315` or `Fsr4` with the
+    /// default `Int8Compute` FSR 4 tier.
+    #[allow(dead_code)]
     #[must_use]
     pub fn new(requested: UpscalerBackend) -> Self {
+        Self::new_with_tier(requested, Fsr4Tier::Int8Compute)
+    }
+
+    /// Create a FidelityFX seam upscaler for `Fsr315` or `Fsr4` configured
+    /// for `fsr4_tier` (`Fp8Rdna4` vs `Int8Compute`).
+    #[must_use]
+    pub fn new_with_tier(requested: UpscalerBackend, fsr4_tier: Fsr4Tier) -> Self {
         let mut dirs = Vec::new();
         if let Ok(exe) = std::env::current_exe()
             && let Some(parent) = exe.parent()
@@ -925,14 +945,14 @@ impl FidelityFxUpscaler {
                 dirs.push(ffx);
             }
         }
-        let (lib, _raw_probe) = ffx_ffi::probe_and_load_fidelityfx(&dirs);
-        let probe = probe_fidelityfx_sdk_in(&dirs);
+        let (lib, raw_probe) = ffx_ffi::probe_and_load_fidelityfx(&dirs);
+        let probe = probe_status_from_raw(&dirs, raw_probe);
         Self {
             requested,
             probe,
             library: lib.map(Arc::new),
             fallback: BuiltInTemporalUpscaler::new(),
-            fsr4_fallback: Fsr4TemporalUpscaler::default(),
+            fsr4_fallback: Fsr4TemporalUpscaler::new(fsr4_tier),
         }
     }
 
@@ -969,12 +989,21 @@ impl TemporalUpscaler for FidelityFxUpscaler {
 /// Construct the boxed [`TemporalUpscaler`] for `backend`.
 #[must_use]
 pub fn create_upscaler(backend: UpscalerBackend) -> Box<dyn TemporalUpscaler + Send> {
+    create_upscaler_with_tier(backend, Fsr4Tier::Int8Compute)
+}
+
+/// Construct the boxed [`TemporalUpscaler`] for `backend` and hardware `fsr4_tier`.
+#[must_use]
+pub fn create_upscaler_with_tier(
+    backend: UpscalerBackend,
+    fsr4_tier: Fsr4Tier,
+) -> Box<dyn TemporalUpscaler + Send> {
     match backend {
         UpscalerBackend::Off | UpscalerBackend::BuiltInTemporal => {
             Box::new(BuiltInTemporalUpscaler::new())
         }
         UpscalerBackend::Fsr315 | UpscalerBackend::Fsr4 => {
-            Box::new(FidelityFxUpscaler::new(backend))
+            Box::new(FidelityFxUpscaler::new_with_tier(backend, fsr4_tier))
         }
     }
 }

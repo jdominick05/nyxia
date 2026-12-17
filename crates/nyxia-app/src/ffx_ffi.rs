@@ -14,26 +14,28 @@ use std::path::{Path, PathBuf};
 /// Opaque FidelityFX SDK 2.x context handle (`ffxContext`).
 pub type FfxContext = *mut c_void;
 
-/// FidelityFX SDK 2.x API return code (`ffxReturnCode_t`).
+/// FidelityFX SDK 2.x API return code (`ffxReturnCode_t`, `uint32_t`).
 #[repr(transparent)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct FfxApiReturnCode(pub i32);
+pub struct FfxApiReturnCode(pub u32);
 
 impl FfxApiReturnCode {
     /// Operation succeeded (`FFX_API_RETURN_OK`).
     pub const OK: Self = Self(0);
     /// Generic failure (`FFX_API_RETURN_ERROR`).
-    pub const ERROR: Self = Self(-1);
+    pub const ERROR: Self = Self(1);
     /// Unknown descriptor header type (`FFX_API_RETURN_ERROR_UNKNOWN_DESCTYPE`).
-    pub const ERROR_UNKNOWN_DESCTYPE: Self = Self(-2);
+    pub const ERROR_UNKNOWN_DESCTYPE: Self = Self(2);
     /// Runtime error inside backend (`FFX_API_RETURN_ERROR_RUNTIME_ERROR`).
-    pub const ERROR_RUNTIME_ERROR: Self = Self(-3);
+    pub const ERROR_RUNTIME_ERROR: Self = Self(3);
     /// No provider available for the requested descriptor (`FFX_API_RETURN_NO_PROVIDER`).
-    pub const NO_PROVIDER: Self = Self(-4);
+    pub const NO_PROVIDER: Self = Self(4);
     /// Out-of-memory error (`FFX_API_RETURN_ERROR_MEMORY`).
-    pub const ERROR_MEMORY: Self = Self(-5);
+    pub const ERROR_MEMORY: Self = Self(5);
     /// Invalid parameter (`FFX_API_RETURN_ERROR_PARAMETER`).
-    pub const ERROR_PARAMETER: Self = Self(-6);
+    pub const ERROR_PARAMETER: Self = Self(6);
+    /// Provider does not support the chained descriptor type (`FFX_API_RETURN_PROVIDER_NO_SUPPORT_NEW_DESCTYPE`).
+    pub const PROVIDER_NO_SUPPORT_NEW_DESCTYPE: Self = Self(7);
 }
 
 /// Effect ID for FidelityFX Super Resolution / Upscaling (`FFX_API_EFFECT_ID_UPSCALE`).
@@ -51,16 +53,20 @@ pub const FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE: u64 = FFX_API_EFFECT_ID_UPSC
 /// Dispatch descriptor type for Upscaling.
 pub const FFX_API_DISPATCH_DESC_TYPE_UPSCALE: u64 = FFX_API_EFFECT_ID_UPSCALE | 0x0001;
 
+/// Query descriptor type for `GetUpscaleRatioFromQualityMode`.
+pub const FFX_API_QUERY_DESC_TYPE_UPSCALE_GETUPSCALERATIOFROMQUALITYMODE: u64 =
+    FFX_API_EFFECT_ID_UPSCALE | 0x0002;
+
 /// Query descriptor type for `GetRenderResolutionFromQualityMode`.
 pub const FFX_API_QUERY_DESC_TYPE_UPSCALE_GETRENDERRESOLUTIONFROMQUALITYMODE: u64 =
-    FFX_API_EFFECT_ID_UPSCALE | 0x0004;
+    FFX_API_EFFECT_ID_UPSCALE | 0x0003;
 
 /// Query descriptor type for `GetJitterPhaseCount`.
 pub const FFX_API_QUERY_DESC_TYPE_UPSCALE_GETJITTERPHASECOUNT: u64 =
-    FFX_API_EFFECT_ID_UPSCALE | 0x0005;
+    FFX_API_EFFECT_ID_UPSCALE | 0x0004;
 
 /// Query descriptor type for `GetJitterOffset`.
-pub const FFX_API_QUERY_DESC_TYPE_UPSCALE_GETJITTEROFFSET: u64 = FFX_API_EFFECT_ID_UPSCALE | 0x0006;
+pub const FFX_API_QUERY_DESC_TYPE_UPSCALE_GETJITTEROFFSET: u64 = FFX_API_EFFECT_ID_UPSCALE | 0x0005;
 
 /// Create-context descriptor type for Frame Generation.
 pub const FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION: u64 =
@@ -215,6 +221,13 @@ pub struct FfxApiQueryDescUpscaleGetJitterOffset {
     pub p_out_y: *mut f32,
 }
 
+/// Platform `wchar_t` type (`u16` on Windows, `i32` on Unix ABIs).
+#[cfg(windows)]
+pub type FfxApiWchar = u16;
+/// Platform `wchar_t` type (`u16` on Windows, `i32` on Unix ABIs).
+#[cfg(not(windows))]
+pub type FfxApiWchar = i32;
+
 /// Create-context descriptor for FidelityFX Upscaling (`ffxCreateContextDescUpscale`).
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -227,8 +240,8 @@ pub struct FfxApiCreateContextDescUpscale {
     pub max_render_size: FfxApiDimensions2D,
     /// Maximum output display resolution.
     pub max_upscale_size: FfxApiDimensions2D,
-    /// Optional diagnostic message callback.
-    pub fp_message: Option<unsafe extern "C" fn(u32, *const u16)>,
+    /// Optional diagnostic message callback (`const wchar_t*`).
+    pub fp_message: Option<unsafe extern "C" fn(u32, *const FfxApiWchar)>,
 }
 
 /// Dispatch descriptor for FidelityFX Upscaling (`ffxDispatchDescUpscale`).
@@ -342,6 +355,10 @@ pub struct FfxLibraryProbe {
     pub api_2x_symbols_loaded: bool,
     /// True if legacy FSR 3.x C symbols (`ffxFsr3UpscalerContextCreate`) resolved.
     pub legacy_fsr3_symbols_loaded: bool,
+    /// True if `ffxQuery` reported at least one Upscale effect version.
+    pub has_upscale_versions: bool,
+    /// True if `ffxQuery` reported at least one Frame Generation effect version.
+    pub has_framegen_versions: bool,
     /// Live SDK version strings returned by `ffxQuery` (`FFX_API_DESC_TYPE_GETVERSIONS`).
     pub sdk_versions: Vec<String>,
     /// Human-readable load or symbol resolution error, if any.
@@ -487,17 +504,30 @@ impl FidelityFxLibrary {
 
 /// Probe `dirs` for a FidelityFX dynamic library, attempt to load it, resolve
 /// symbols, and query live SDK versions without ever panicking.
+///
+/// If an existing candidate file fails to load (e.g. a foreign-platform or
+/// corrupt stub), probing continues across remaining filenames and directories
+/// before falling back to the first recorded load diagnostic.
 #[must_use]
 pub fn probe_and_load_fidelityfx(dirs: &[PathBuf]) -> (Option<FidelityFxLibrary>, FfxLibraryProbe) {
+    let mut first_failure: Option<FfxLibraryProbe> = None;
     for dir in dirs {
         for filename in FIDELITYFX_LIBRARY_FILENAMES {
             let candidate = dir.join(filename);
             if candidate.is_file() {
-                return probe_library_file(&candidate);
+                let (lib, probe) = probe_library_file(&candidate);
+                if lib.is_some()
+                    && (probe.api_2x_symbols_loaded || probe.legacy_fsr3_symbols_loaded)
+                {
+                    return (lib, probe);
+                }
+                if first_failure.is_none() {
+                    first_failure = Some(probe);
+                }
             }
         }
     }
-    (None, FfxLibraryProbe::default())
+    (None, first_failure.unwrap_or_default())
 }
 
 /// Attempt to load a specific FidelityFX library path and inspect its exported
@@ -549,8 +579,12 @@ pub fn probe_library_file(path: &Path) -> (Option<FidelityFxLibrary>, FfxLibrary
     probe.legacy_fsr3_symbols_loaded = lib.has_legacy_fsr3;
 
     if probe.api_2x_symbols_loaded {
-        let mut versions = lib.query_versions(FFX_API_EFFECT_ID_UPSCALE);
-        for v in lib.query_versions(FFX_API_EFFECT_ID_FRAMEGENERATION) {
+        let upscale_vers = lib.query_versions(FFX_API_EFFECT_ID_UPSCALE);
+        let framegen_vers = lib.query_versions(FFX_API_EFFECT_ID_FRAMEGENERATION);
+        probe.has_upscale_versions = !upscale_vers.is_empty();
+        probe.has_framegen_versions = !framegen_vers.is_empty();
+        let mut versions = upscale_vers;
+        for v in framegen_vers {
             if !versions.contains(&v) {
                 versions.push(v);
             }
