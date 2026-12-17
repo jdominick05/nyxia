@@ -177,9 +177,14 @@ impl AudioPlaybackStream {
         }
     }
 
+    /// Signal the playback thread to stop without blocking.
+    pub fn request_stop(&self) {
+        self.stop.store(true, Ordering::Release);
+    }
+
     /// Signal the playback thread to stop and join it.
     pub fn stop(&mut self) {
-        self.stop.store(true, Ordering::Release);
+        self.request_stop();
         if let Some(handle) = self.join_handle.take() {
             let _ = handle.join();
         }
@@ -278,7 +283,9 @@ fn playback_thread_main(ring: &RingBufferAudio, muted: &AtomicBool, stop: &Atomi
 
     let hdr_size = std::mem::size_of::<WAVEHDR>() as u32;
     let mut prepared = [false; NUM_BUFFERS];
+    let mut in_queue = [false; NUM_BUFFERS];
     let mut scratch = vec![0.0f32; samples_per_buf];
+    let mut any_primed = false;
 
     for i in 0..NUM_BUFFERS {
         // SAFETY: `hdrs[i]` points to `pcm_bufs[i]` which stays pinned on the heap for the loop.
@@ -287,18 +294,40 @@ fn playback_thread_main(ring: &RingBufferAudio, muted: &AtomicBool, stop: &Atomi
             prepared[i] = true;
             fill_i16_from_ring(ring, muted, &mut scratch, &mut pcm_bufs[i]);
             // SAFETY: Header is prepared and buffer remains valid until `waveOutUnprepareHeader`.
-            let _ = unsafe { waveOutWrite(hwo, &mut hdrs[i], hdr_size) };
+            if unsafe { waveOutWrite(hwo, &mut hdrs[i], hdr_size) } == MMSYSERR_NOERROR {
+                in_queue[i] = true;
+                any_primed = true;
+            }
         }
+    }
+
+    if !any_primed {
+        // SAFETY: No buffers are queued; unprepare any prepared headers and close device.
+        unsafe {
+            for i in 0..NUM_BUFFERS {
+                if prepared[i] {
+                    let _ = waveOutUnprepareHeader(hwo, &mut hdrs[i], hdr_size);
+                }
+            }
+            let _ = waveOutClose(hwo);
+        }
+        silent_drain_loop(ring, stop, samples_per_buf);
+        return;
     }
 
     while !stop.load(Ordering::Acquire) {
         let mut any_submitted = false;
         for i in 0..NUM_BUFFERS {
-            if prepared[i] && (hdrs[i].dwFlags & WHDR_DONE) != 0 {
+            let ready = !in_queue[i] || (hdrs[i].dwFlags & WHDR_DONE) != 0;
+            if prepared[i] && ready {
                 fill_i16_from_ring(ring, muted, &mut scratch, &mut pcm_bufs[i]);
-                // SAFETY: Header was returned (`WHDR_DONE`) and remains prepared.
-                let _ = unsafe { waveOutWrite(hwo, &mut hdrs[i], hdr_size) };
-                any_submitted = true;
+                // SAFETY: Header was returned (`WHDR_DONE`) or never queued and remains prepared.
+                if unsafe { waveOutWrite(hwo, &mut hdrs[i], hdr_size) } == MMSYSERR_NOERROR {
+                    in_queue[i] = true;
+                    any_submitted = true;
+                } else {
+                    in_queue[i] = false;
+                }
             }
         }
         if !any_submitted {
@@ -306,11 +335,20 @@ fn playback_thread_main(ring: &RingBufferAudio, muted: &AtomicBool, stop: &Atomi
         }
     }
 
-    // SAFETY: `hwo` is valid; reset marks all queued headers `WHDR_DONE` before unpreparing.
+    // SAFETY: `hwo` is valid; reset marks queued headers `WHDR_DONE` before unpreparing.
     unsafe {
-        let _ = waveOutReset(hwo);
+        if waveOutReset(hwo) != MMSYSERR_NOERROR {
+            for _ in 0..40 {
+                let all_done =
+                    (0..NUM_BUFFERS).all(|i| !in_queue[i] || (hdrs[i].dwFlags & WHDR_DONE) != 0);
+                if all_done {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
         for i in 0..NUM_BUFFERS {
-            if prepared[i] {
+            if prepared[i] && (!in_queue[i] || (hdrs[i].dwFlags & WHDR_DONE) != 0) {
                 let _ = waveOutUnprepareHeader(hwo, &mut hdrs[i], hdr_size);
             }
         }

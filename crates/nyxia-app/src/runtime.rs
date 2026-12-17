@@ -344,6 +344,12 @@ impl LaunchSession {
         }
     }
 
+    /// Return whether this session has an active host audio playback stream.
+    #[must_use]
+    pub fn has_audio(&self) -> bool {
+        self.audio_stream.is_some()
+    }
+
     /// Return whether host audio output is currently muted for this session.
     #[must_use]
     pub fn is_audio_muted(&self) -> bool {
@@ -409,12 +415,20 @@ impl LaunchSession {
     /// `FrameSink::is_stop_requested()`.
     pub fn stop(&mut self) {
         self.frame_sink.request_stop();
-        self.audio_stream.take();
-        if let Some(handle) = self.join_handle.take() {
+        self.audio_muted.store(true, Ordering::Release);
+        if let Some(stream) = &self.audio_stream {
+            stream.request_stop();
+        }
+        let audio_stream = self.audio_stream.take();
+        let join_handle = self.join_handle.take();
+        if audio_stream.is_some() || join_handle.is_some() {
             let _ = std::thread::Builder::new()
                 .name("nyxia-guest-reaper".to_string())
                 .spawn(move || {
-                    let _ = handle.join();
+                    drop(audio_stream);
+                    if let Some(handle) = join_handle {
+                        let _ = handle.join();
+                    }
                 });
         }
         let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());

@@ -3053,6 +3053,14 @@ impl NyxiaApp {
     }
 
     fn start_homebrew_demo(&mut self) {
+        let title = "Nyxia D3D12 Homebrew Demo";
+        if self
+            .title_windows
+            .iter()
+            .any(|w| w.session.title_name == title)
+        {
+            return;
+        }
         let id = self.alloc_session_id();
         let session = LaunchSession::start_homebrew_demo(
             Some(self.config.selected_device),
@@ -3064,6 +3072,14 @@ impl NyxiaApp {
     }
 
     fn start_homebrew_3d_demo(&mut self) {
+        let title = "Nyxia 3D Temporal Demo";
+        if self
+            .title_windows
+            .iter()
+            .any(|w| w.session.title_name == title)
+        {
+            return;
+        }
         let id = self.alloc_session_id();
         let settings = Arc::new(std::sync::Mutex::new(Demo3dSettings {
             backend: self.config.upscaler_backend,
@@ -3081,6 +3097,13 @@ impl NyxiaApp {
     }
 
     fn start_bench(&mut self) {
+        if self
+            .title_windows
+            .iter()
+            .any(|w| w.session.title_name == crate::bench::BENCH_DISPLAY_TITLE)
+        {
+            return;
+        }
         let id = self.alloc_session_id();
         let settings = Arc::new(std::sync::Mutex::new(BenchSessionSettings {
             active_page: BenchPage::Compute,
@@ -3100,6 +3123,13 @@ impl NyxiaApp {
             || entry.display_name == crate::bench::BENCH_DISPLAY_TITLE
         {
             self.start_bench();
+            return;
+        }
+        if self
+            .title_windows
+            .iter()
+            .any(|w| w.session.title_name == entry.display_name)
+        {
             return;
         }
         let id = self.alloc_session_id();
@@ -3362,15 +3392,17 @@ impl NyxiaApp {
                                 }
                             }
 
-                            let muted = win.session.is_audio_muted();
-                            let audio_label = if muted { "Audio Muted" } else { "Audio On" };
-                            let audio_btn = if muted {
-                                theme::animated_button(audio_label, palette).small()
-                            } else {
-                                accent_button(audio_label, palette).small()
-                            };
-                            if ui.add(audio_btn).clicked() {
-                                win.session.set_audio_muted(!muted);
+                            if win.session.has_audio() {
+                                let muted = win.session.is_audio_muted();
+                                let audio_label = if muted { "Audio Muted" } else { "Audio On" };
+                                let audio_btn = if muted {
+                                    theme::animated_button(audio_label, palette).small()
+                                } else {
+                                    accent_button(audio_label, palette).small()
+                                };
+                                if ui.add(audio_btn).clicked() {
+                                    win.session.set_audio_muted(!muted);
+                                }
                             }
 
                             status_pill(
@@ -3707,6 +3739,9 @@ impl NyxiaApp {
 
         if let Some(cap) = pending_frame_cap {
             self.config.frame_cap_mode = cap;
+            for win in &self.title_windows {
+                win.session.set_frame_cap(cap);
+            }
             self.persist_config();
         }
     }
