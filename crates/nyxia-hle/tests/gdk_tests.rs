@@ -13,15 +13,21 @@ use nyxia_hle::dstorage::{
     IDStorageQueueVtbl, IDStorageStatusArrayVtbl,
 };
 use nyxia_hle::gdk::{
-    E_ABORT, E_INSUFFICIENT_BUFFER, E_PENDING, S_OK, SYNTHETIC_XBOX_TITLE_ID, SYNTHETIC_XUID,
-    XAsyncBlock, XSYSTEM_DEVICE_TYPE_XBOX_SERIES_X, XTaskQueueDispatchMode, XTaskQueueHandle,
-    XTaskQueuePort, XUSER_STATE_SIGNED_IN, XUserHandle, win64_xasync_cancel,
-    win64_xasync_get_result_size, win64_xasync_get_status, win64_xasync_wait,
-    win64_xgame_get_xbox_title_id, win64_xgame_runtime_initialize,
-    win64_xgame_runtime_uninitialize, win64_xsystem_get_app_specific_device_id,
-    win64_xsystem_get_console_id, win64_xsystem_get_device_type, win64_xtask_queue_close_handle,
+    E_ABORT, E_INSUFFICIENT_BUFFER, E_PENDING, GdkGuid, S_OK, SYNTHETIC_XBOX_TITLE_ID,
+    SYNTHETIC_XUID, XAsyncBlock, XGameRuntimeOptions, XSYSTEM_DEVICE_TYPE_XBOX_SERIES_X,
+    XTaskQueueDispatchMode, XTaskQueueHandle, XTaskQueuePort, XUSER_STATE_SIGNED_IN, XUserHandle,
+    win64_xasync_cancel, win64_xasync_get_result_size, win64_xasync_get_status, win64_xasync_wait,
+    win64_xerror_set_callback, win64_xerror_set_options, win64_xgame_get_xbox_title_id,
+    win64_xgame_runtime_initialize, win64_xgame_runtime_initialize_internal,
+    win64_xgame_runtime_initialize_with_options, win64_xgame_runtime_uninitialize,
+    win64_xsystem_get_analytics_info, win64_xsystem_get_app_specific_device_id,
+    win64_xsystem_get_console_id, win64_xsystem_get_device_type, win64_xsystem_get_installation_id,
+    win64_xsystem_get_xbox_live_sandbox_id, win64_xtask_queue_close_handle,
     win64_xtask_queue_create, win64_xtask_queue_dispatch, win64_xtask_queue_duplicate_handle,
-    win64_xtask_queue_submit_callback, win64_xuser_add_async, win64_xuser_add_result,
+    win64_xtask_queue_get_current_process_task_queue,
+    win64_xtask_queue_set_current_process_task_queue, win64_xtask_queue_submit_callback,
+    win64_xthread_assert_not_time_sensitive, win64_xthread_is_time_sensitive,
+    win64_xthread_set_time_sensitive, win64_xuser_add_async, win64_xuser_add_result,
     win64_xuser_close_handle, win64_xuser_duplicate_handle, win64_xuser_get_gamertag,
     win64_xuser_get_id, win64_xuser_get_state,
 };
@@ -727,4 +733,134 @@ fn dstorage_request_layout_matches_dstorage_h() {
     assert_eq!(std::mem::offset_of!(DStorageRequest, uncompressed_size), 80);
     assert_eq!(std::mem::offset_of!(DStorageRequest, cancellation_tag), 88);
     assert_eq!(std::mem::offset_of!(DStorageRequest, name), 96);
+}
+
+#[test]
+fn gdk_xgameruntime_expansion_system_process_queue_thread_and_error() {
+    let opts = XGameRuntimeOptions {
+        game_config_source: 0,
+        game_config: std::ptr::null(),
+    };
+    unsafe {
+        assert_eq!(win64_xgame_runtime_initialize_with_options(&opts), S_OK);
+        assert_eq!(win64_xgame_runtime_initialize_internal(1, &opts), S_OK);
+    }
+
+    // XSystemGetAnalyticsInfo
+    let analytics = win64_xsystem_get_analytics_info();
+    assert_eq!(analytics.os_version.major, 10);
+    assert_eq!(analytics.hosting_os_version.major, 10);
+    let family = std::ffi::CStr::from_bytes_until_nul(&analytics.family)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    let form = std::ffi::CStr::from_bytes_until_nul(&analytics.form)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert_eq!(family, "Xbox");
+    assert_eq!(form, "Xbox Series X");
+
+    // XSystemGetConsoleId & XSystemGetXboxLiveSandboxId
+    let mut buf = [0u8; 64];
+    let mut used = 0usize;
+    unsafe {
+        assert_eq!(
+            win64_xsystem_get_console_id(4, buf.as_mut_ptr(), &mut used),
+            E_INSUFFICIENT_BUFFER
+        );
+        assert_eq!(used, 39);
+        assert_eq!(
+            win64_xsystem_get_console_id(buf.len(), buf.as_mut_ptr(), &mut used),
+            S_OK
+        );
+        assert_eq!(&buf[..used], b"00000000.00000000.00000000.00000000.00\0");
+
+        assert_eq!(
+            win64_xsystem_get_xbox_live_sandbox_id(2, buf.as_mut_ptr(), &mut used),
+            E_INSUFFICIENT_BUFFER
+        );
+        assert_eq!(used, 7);
+        assert_eq!(
+            win64_xsystem_get_xbox_live_sandbox_id(buf.len(), buf.as_mut_ptr(), &mut used),
+            S_OK
+        );
+        assert_eq!(&buf[..used], b"RETAIL\0");
+    }
+
+    // XSystemGetInstallationId
+    let mut guid = GdkGuid {
+        data1: 0,
+        data2: 0,
+        data3: 0,
+        data4: [0; 8],
+    };
+    unsafe {
+        assert_eq!(win64_xsystem_get_installation_id(&mut guid), S_OK);
+    }
+    assert_ne!(guid.data1, 0);
+
+    // XTaskQueueGetCurrentProcessTaskQueue + XTaskQueueDuplicateHandle + XTaskQueueCloseHandle
+    let mut ptq: XTaskQueueHandle = std::ptr::null_mut();
+    let mut dup: XTaskQueueHandle = std::ptr::null_mut();
+    unsafe {
+        assert!(win64_xtask_queue_get_current_process_task_queue(&mut ptq));
+        assert!(!ptq.is_null());
+        assert_eq!(win64_xtask_queue_duplicate_handle(ptq, &mut dup), S_OK);
+        assert_eq!(dup, ptq);
+    }
+    win64_xtask_queue_close_handle(dup);
+    win64_xtask_queue_close_handle(ptq);
+
+    // Process default queue must still be alive after closing caller handles.
+    let mut ptq2: XTaskQueueHandle = std::ptr::null_mut();
+    unsafe {
+        assert!(win64_xtask_queue_get_current_process_task_queue(&mut ptq2));
+        assert_eq!(ptq2, ptq);
+    }
+    win64_xtask_queue_close_handle(ptq2);
+
+    // XTaskQueueSetCurrentProcessTaskQueue
+    let mut custom: XTaskQueueHandle = std::ptr::null_mut();
+    unsafe {
+        assert_eq!(
+            win64_xtask_queue_create(
+                XTaskQueueDispatchMode::Manual as u32,
+                XTaskQueueDispatchMode::Manual as u32,
+                &mut custom,
+            ),
+            S_OK
+        );
+        win64_xtask_queue_set_current_process_task_queue(custom);
+        let mut fetched: XTaskQueueHandle = std::ptr::null_mut();
+        assert!(win64_xtask_queue_get_current_process_task_queue(
+            &mut fetched
+        ));
+        assert_eq!(fetched, custom);
+        win64_xtask_queue_close_handle(fetched);
+        // Restore previous process queue and close custom handle
+        win64_xtask_queue_set_current_process_task_queue(ptq);
+        win64_xtask_queue_close_handle(custom);
+    }
+
+    // XThreadSetTimeSensitive / XThreadIsTimeSensitive / XThreadAssertNotTimeSensitive
+    assert!(!win64_xthread_is_time_sensitive());
+    assert_eq!(win64_xthread_set_time_sensitive(true), S_OK);
+    assert!(win64_xthread_is_time_sensitive());
+    assert_eq!(win64_xthread_set_time_sensitive(false), S_OK);
+    assert!(!win64_xthread_is_time_sensitive());
+    win64_xthread_assert_not_time_sensitive();
+
+    // XErrorSetOptions & XErrorSetCallback
+    unsafe extern "win64" fn err_cb(_hr: i32, _msg: *const u8, _ctx: *mut c_void) -> bool {
+        true
+    }
+    assert_eq!(win64_xerror_set_options(1, 2), S_OK);
+    assert_eq!(
+        win64_xerror_set_callback(Some(err_cb), std::ptr::null_mut()),
+        S_OK
+    );
+
+    win64_xgame_runtime_uninitialize();
+    win64_xgame_runtime_uninitialize();
 }

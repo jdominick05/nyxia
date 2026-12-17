@@ -290,6 +290,20 @@ impl ModuleManager {
             .collect()
     }
 
+    /// Return the canonical module name for a loaded guest `HMODULE` or synthetic host HLE handle.
+    #[must_use]
+    pub fn module_name_for_handle(&self, h_module: usize) -> Option<String> {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(rec) = guard.modules.values().find(|r| r.image.base() == h_module) {
+            return Some(rec.canonical_name.clone());
+        }
+        guard
+            .host_handles
+            .iter()
+            .find(|&(_, &h)| h == h_module)
+            .map(|(name, _)| name.clone())
+    }
+
     /// Resolve an exported symbol from the loaded guest or host HLE module at `hmodule`.
     #[must_use]
     pub fn get_proc_address(&self, hmodule: usize, symbol: &ImportSymbol) -> Option<usize> {
@@ -328,8 +342,22 @@ impl ModuleManager {
             }
         }
         // SAFETY: caller guarantees mapped guest init code is valid Win64 code.
-        let img = unsafe { self.load_module(vfs, memory, guest_path_or_name, options)? };
-        Ok(img.base())
+        match unsafe { self.load_module(vfs, memory, guest_path_or_name, options) } {
+            Ok(img) => Ok(img.base()),
+            Err(err @ HleError::Vfs(nyxia_vfs::VfsError::NotFound(_))) => {
+                let file_name = file_name_part(guest_path_or_name);
+                let key = normalize_module_name(file_name);
+                let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(rec) = guard.modules.get(&key) {
+                    return Ok(rec.image.base());
+                }
+                if let Some(host_hmodule) = Self::get_or_alloc_host_handle(&mut guard, file_name) {
+                    return Ok(host_hmodule);
+                }
+                Err(err)
+            }
+            Err(err) => Err(err),
+        }
     }
 
     /// Load a PE32+ executable or DLL from `vfs` (and recursively all dependent guest DLLs),
