@@ -483,9 +483,17 @@ unsafe extern "win64" fn win64_get_file_attributes_a(lp_file_name: *const u8) ->
     let path = unsafe { read_cstr(lp_file_name) };
     if let Some((attrs, _)) = vfs_attributes(&path) {
         set_last_error(ERROR_SUCCESS);
+        if crate::trace::hle_trace_stderr_enabled() {
+            crate::trace::record_hle_call(format!("GetFileAttributesA(\"{path}\") -> {attrs:#x}"));
+        }
         attrs
     } else {
         set_last_error(ERROR_FILE_NOT_FOUND);
+        if crate::trace::hle_trace_stderr_enabled() {
+            crate::trace::record_hle_call(format!(
+                "GetFileAttributesA(\"{path}\") -> INVALID_FILE_ATTRIBUTES"
+            ));
+        }
         INVALID_FILE_ATTRIBUTES
     }
 }
@@ -499,9 +507,17 @@ unsafe extern "win64" fn win64_get_file_attributes_w(lp_file_name: *const u16) -
     let path = unsafe { read_wstr(lp_file_name) };
     if let Some((attrs, _)) = vfs_attributes(&path) {
         set_last_error(ERROR_SUCCESS);
+        if crate::trace::hle_trace_stderr_enabled() {
+            crate::trace::record_hle_call(format!("GetFileAttributesW(\"{path}\") -> {attrs:#x}"));
+        }
         attrs
     } else {
         set_last_error(ERROR_FILE_NOT_FOUND);
+        if crate::trace::hle_trace_stderr_enabled() {
+            crate::trace::record_hle_call(format!(
+                "GetFileAttributesW(\"{path}\") -> INVALID_FILE_ATTRIBUTES"
+            ));
+        }
         INVALID_FILE_ATTRIBUTES
     }
 }
@@ -519,6 +535,11 @@ unsafe extern "win64" fn win64_get_file_attributes_ex_w(
     let path = unsafe { read_wstr(lp_file_name) };
     let Some((attrs, size)) = vfs_attributes(&path) else {
         set_last_error(ERROR_FILE_NOT_FOUND);
+        if crate::trace::hle_trace_stderr_enabled() {
+            crate::trace::record_hle_call(format!(
+                "GetFileAttributesExW(\"{path}\") -> 0 (not found)"
+            ));
+        }
         return 0;
     };
     let ft = u64_to_filetime(FILETIME_UNIX_DIFF_100NS);
@@ -534,6 +555,11 @@ unsafe extern "win64" fn win64_get_file_attributes_ex_w(
         };
     }
     set_last_error(ERROR_SUCCESS);
+    if crate::trace::hle_trace_stderr_enabled() {
+        crate::trace::record_hle_call(format!(
+            "GetFileAttributesExW(\"{path}\") -> 1 (attrs={attrs:#x}, size={size})"
+        ));
+    }
     1
 }
 
@@ -610,11 +636,15 @@ unsafe extern "win64" fn win64_find_first_file_w(
     }
     if matched.is_empty() {
         set_last_error(ERROR_FILE_NOT_FOUND);
+        if crate::trace::hle_trace_stderr_enabled() {
+            crate::trace::record_hle_call(format!("FindFirstFileW(\"{raw}\") -> -1 (no match)"));
+        }
         return -1;
     }
     // SAFETY: `lp_find_file_data` is non-null.
     unsafe { write_find_data(&mut *lp_find_file_data, &matched[0].0, &matched[0].1) };
     let handle = NEXT_FIND_HANDLE.fetch_add(1, Ordering::Relaxed);
+    let count = matched.len();
     FIND_HANDLES
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -626,6 +656,11 @@ unsafe extern "win64" fn win64_find_first_file_w(
             },
         );
     set_last_error(ERROR_SUCCESS);
+    if crate::trace::hle_trace_stderr_enabled() {
+        crate::trace::record_hle_call(format!(
+            "FindFirstFileW(\"{raw}\") -> {handle:#x} (matches={count})"
+        ));
+    }
     handle
 }
 
@@ -1546,10 +1581,20 @@ unsafe extern "win64" fn win64_get_file_information_by_handle(
                 };
             }
             set_last_error(ERROR_SUCCESS);
+            if crate::trace::hle_trace_stderr_enabled() {
+                crate::trace::record_hle_call(format!(
+                    "GetFileInformationByHandle(h={h_file:#x}) -> 1 (size={size})"
+                ));
+            }
             1
         }
         Err(_) => {
             set_last_error(ERROR_INVALID_HANDLE);
+            if crate::trace::hle_trace_stderr_enabled() {
+                crate::trace::record_hle_call(format!(
+                    "GetFileInformationByHandle(h={h_file:#x}) -> 0"
+                ));
+            }
             0
         }
     }
@@ -1647,9 +1692,21 @@ unsafe extern "win64" fn win64_set_file_pointer(
                 // SAFETY: Checked non-null above.
                 unsafe { *lp_distance_to_move_high = (pos >> 32) as i32 };
             }
+            if crate::trace::hle_trace_stderr_enabled() {
+                crate::trace::record_hle_call(format!(
+                    "SetFilePointer(h={h_file:#x}, dist={distance}, method={dw_move_method}) -> {pos}"
+                ));
+            }
             pos as u32
         }
-        Err(_) => INVALID_SET_FILE_POINTER,
+        Err(_) => {
+            if crate::trace::hle_trace_stderr_enabled() {
+                crate::trace::record_hle_call(format!(
+                    "SetFilePointer(h={h_file:#x}, dist={distance}, method={dw_move_method}) -> INVALID"
+                ));
+            }
+            INVALID_SET_FILE_POINTER
+        }
     }
 }
 

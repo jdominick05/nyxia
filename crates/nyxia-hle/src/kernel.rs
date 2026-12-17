@@ -39,6 +39,8 @@ pub const ERROR_INVALID_HANDLE: u32 = 6;
 pub const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
 /// Win32 `ERROR_INVALID_PARAMETER`.
 pub const ERROR_INVALID_PARAMETER: u32 = 87;
+/// Win32 `ERROR_HANDLE_EOF`.
+pub const ERROR_HANDLE_EOF: u32 = 38;
 /// Win32 `ERROR_NEGATIVE_SEEK`.
 pub const ERROR_NEGATIVE_SEEK: u32 = 131;
 /// Win32 `ERROR_ALREADY_EXISTS`.
@@ -53,6 +55,28 @@ pub const ERROR_PROC_NOT_FOUND: u32 = 127;
 pub const ERROR_DEVICE_NOT_CONNECTED: u32 = 1167;
 /// Win32 `ERROR_TIMEOUT`.
 pub const ERROR_TIMEOUT: u32 = 1460;
+
+/// NTSTATUS `STATUS_END_OF_FILE` (`0xC0000011`).
+pub const STATUS_END_OF_FILE: usize = 0xC000_0011;
+/// NTSTATUS `STATUS_INVALID_HANDLE` (`0xC0000008`).
+pub const STATUS_INVALID_HANDLE: usize = 0xC000_0008;
+
+/// Win32 `OVERLAPPED` structure for asynchronous/positioned file I/O.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Overlapped {
+    /// Status code for the I/O request (`STATUS_SUCCESS = 0`, `STATUS_END_OF_FILE = 0xC0000011`).
+    pub internal: usize,
+    /// Number of bytes transferred for the I/O request.
+    pub internal_high: usize,
+    /// Low-order 32 bits of the file offset at which to start the I/O transfer.
+    pub offset: u32,
+    /// High-order 32 bits of the file offset at which to start the I/O transfer.
+    pub offset_high: u32,
+    /// Handle to an event to be set to the signaled state when the operation completes.
+    /// The low-order bit (`h_event & 1`) is ignored when signaling.
+    pub h_event: u64,
+}
 
 /// Win32 `STILL_ACTIVE` thread exit code (`259`).
 pub const STILL_ACTIVE: u32 = 259;
@@ -965,6 +989,34 @@ impl KernelContext {
         });
         match &read {
             Ok(_) => set_last_error(ERROR_SUCCESS),
+            Err(HleError::InvalidHandle(_)) => set_last_error(ERROR_INVALID_HANDLE),
+            Err(_) => set_last_error(ERROR_INVALID_PARAMETER),
+        }
+        read
+    }
+
+    /// Read up to `buf.len()` bytes from file `handle` at explicit byte `offset`
+    /// without mutating the sequential read cursor.
+    ///
+    /// Returns `(bytes_read, is_eof)` where `is_eof` is `true` when `offset >= size`
+    /// and `!buf.is_empty()`.
+    pub fn read_file_at(&self, handle: u64, offset: u64, buf: &mut [u8]) -> HleResult<(u32, bool)> {
+        let h = HleHandle::from_raw(handle);
+        let read = self.handles.with_file_mut(h, |state| {
+            if buf.is_empty() {
+                return Ok((0u32, false));
+            }
+            if offset >= state.size {
+                return Ok((0u32, true));
+            }
+            let n = self.vfs.read_at(&state.vfs_handle, offset, buf)?;
+            let bytes_read = u32::try_from(n)
+                .map_err(|_| HleError::InvalidArgument("read size exceeds u32".into()))?;
+            Ok((bytes_read, false))
+        });
+        match &read {
+            Ok((_, true)) => set_last_error(ERROR_HANDLE_EOF),
+            Ok((_, false)) => set_last_error(ERROR_SUCCESS),
             Err(HleError::InvalidHandle(_)) => set_last_error(ERROR_INVALID_HANDLE),
             Err(_) => set_last_error(ERROR_INVALID_PARAMETER),
         }
@@ -1968,6 +2020,16 @@ pub fn register_kernel_exports(registry: &mut ExportRegistry) {
     );
     registry.register_fn(
         m,
+        "GetOverlappedResult",
+        abi::win64_get_overlapped_result as *const () as usize,
+    );
+    registry.register_fn(
+        m,
+        "GetOverlappedResultEx",
+        abi::win64_get_overlapped_result_ex as *const () as usize,
+    );
+    registry.register_fn(
+        m,
         "CloseHandle",
         abi::win64_close_handle as *const () as usize,
     );
@@ -2658,14 +2720,15 @@ pub mod abi {
     /// Win64 ABI thunk for `ReadFile`.
     ///
     /// # Safety
-    /// `lp_buffer` (when `n_number_of_bytes_to_read > 0`) and `lp_number_of_bytes_read`
-    /// (when non-null) must point to valid writable guest memory.
+    /// `lp_buffer` (when `n_number_of_bytes_to_read > 0`), `lp_number_of_bytes_read`
+    /// (when non-null), and `lp_overlapped` (when non-zero) must point to valid
+    /// writable guest memory.
     pub unsafe extern "win64" fn win64_read_file(
         h_file: u64,
         lp_buffer: *mut u8,
         n_number_of_bytes_to_read: u32,
         lp_number_of_bytes_read: *mut u32,
-        _lp_overlapped: usize,
+        lp_overlapped: usize,
     ) -> i32 {
         let Some(ctx) = active_ctx() else {
             return 0;
@@ -2681,15 +2744,198 @@ pub mod abi {
         } else {
             unsafe { std::slice::from_raw_parts_mut(lp_buffer, len) }
         };
-        match ctx.read_file(h_file, slice) {
-            Ok(bytes_read) => {
+        if lp_overlapped == 0 {
+            return match ctx.read_file(h_file, slice) {
+                Ok(bytes_read) => {
+                    if !lp_number_of_bytes_read.is_null() {
+                        // SAFETY: `lp_number_of_bytes_read` is non-null and writable per Win64 contract.
+                        unsafe { *lp_number_of_bytes_read = bytes_read };
+                    }
+                    if crate::trace::hle_trace_stderr_enabled() {
+                        crate::trace::record_hle_call(format!(
+                            "ReadFile(h={h_file:#x}, len={len}) -> 1 (read={bytes_read})"
+                        ));
+                    }
+                    1
+                }
+                Err(_) => {
+                    if crate::trace::hle_trace_stderr_enabled() {
+                        crate::trace::record_hle_call(format!(
+                            "ReadFile(h={h_file:#x}, len={len}) -> 0"
+                        ));
+                    }
+                    0
+                }
+            };
+        }
+
+        // SAFETY: `lp_overlapped` is non-zero and points to writable `Overlapped` storage.
+        let ov = unsafe { &mut *(lp_overlapped as *mut Overlapped) };
+        let event_handle = ov.h_event & !1;
+        let offset = (u64::from(ov.offset_high) << 32) | u64::from(ov.offset);
+        match ctx.read_file_at(h_file, offset, slice) {
+            Ok((_bytes_read, true)) => {
+                ov.internal = STATUS_END_OF_FILE;
+                ov.internal_high = 0;
+                if !lp_number_of_bytes_read.is_null() {
+                    // SAFETY: `lp_number_of_bytes_read` is non-null and writable per Win64 contract.
+                    unsafe { *lp_number_of_bytes_read = 0 };
+                }
+                if event_handle != 0 {
+                    let _ = ctx.set_event(event_handle);
+                }
+                set_last_error(ERROR_HANDLE_EOF);
+                if crate::trace::hle_trace_stderr_enabled() {
+                    crate::trace::record_hle_call(format!(
+                        "ReadFile(h={h_file:#x}, len={len}, ov_off={offset:#x}) -> 0 (EOF)"
+                    ));
+                }
+                0
+            }
+            Ok((bytes_read, false)) => {
+                ov.internal = 0;
+                ov.internal_high = bytes_read as usize;
                 if !lp_number_of_bytes_read.is_null() {
                     // SAFETY: `lp_number_of_bytes_read` is non-null and writable per Win64 contract.
                     unsafe { *lp_number_of_bytes_read = bytes_read };
                 }
+                if event_handle != 0 {
+                    let _ = ctx.set_event(event_handle);
+                }
+                set_last_error(ERROR_SUCCESS);
+                if crate::trace::hle_trace_stderr_enabled() {
+                    crate::trace::record_hle_call(format!(
+                        "ReadFile(h={h_file:#x}, len={len}, ov_off={offset:#x}) -> 1 (read={bytes_read})"
+                    ));
+                }
                 1
             }
-            Err(_) => 0,
+            Err(_) => {
+                ov.internal = STATUS_INVALID_HANDLE;
+                if crate::trace::hle_trace_stderr_enabled() {
+                    crate::trace::record_hle_call(format!(
+                        "ReadFile(h={h_file:#x}, len={len}, ov_off={offset:#x}) -> 0 (err)"
+                    ));
+                }
+                0
+            }
+        }
+    }
+
+    unsafe fn get_overlapped_result_impl(
+        h_file: u64,
+        lp_overlapped: *const Overlapped,
+        lp_number_of_bytes_transferred: *mut u32,
+        wait_timeout_ms: Option<u32>,
+        fn_name: &str,
+    ) -> i32 {
+        let Some(ctx) = active_ctx() else {
+            return 0;
+        };
+        if lp_overlapped.is_null() || lp_number_of_bytes_transferred.is_null() {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        if ctx
+            .handles()
+            .with_file_mut(HleHandle::from_raw(h_file), |_| Ok(()))
+            .is_err()
+        {
+            set_last_error(ERROR_INVALID_HANDLE);
+            if crate::trace::hle_trace_stderr_enabled() {
+                crate::trace::record_hle_call(format!(
+                    "{fn_name}(h={h_file:#x}) -> 0 (invalid handle)"
+                ));
+            }
+            return 0;
+        }
+        // SAFETY: `lp_overlapped` is validated non-null above.
+        let ov = unsafe { &*lp_overlapped };
+        if let Some(timeout_ms) = wait_timeout_ms {
+            let event_handle = ov.h_event & !1;
+            if event_handle != 0 {
+                let _ = ctx.wait_for_single_object(event_handle, timeout_ms);
+            }
+        }
+        let transferred = ov.internal_high.min(u32::MAX as usize) as u32;
+        // SAFETY: `lp_number_of_bytes_transferred` is validated non-null above.
+        unsafe { *lp_number_of_bytes_transferred = transferred };
+        if ov.internal == STATUS_END_OF_FILE {
+            set_last_error(ERROR_HANDLE_EOF);
+            if crate::trace::hle_trace_stderr_enabled() {
+                crate::trace::record_hle_call(format!(
+                    "{fn_name}(h={h_file:#x}) -> 0 (EOF, bytes={transferred})"
+                ));
+            }
+            return 0;
+        }
+        if ov.internal != 0 {
+            set_last_error(ERROR_INVALID_HANDLE);
+            if crate::trace::hle_trace_stderr_enabled() {
+                crate::trace::record_hle_call(format!(
+                    "{fn_name}(h={h_file:#x}) -> 0 (status={:#x})",
+                    ov.internal
+                ));
+            }
+            return 0;
+        }
+        set_last_error(ERROR_SUCCESS);
+        if crate::trace::hle_trace_stderr_enabled() {
+            crate::trace::record_hle_call(format!(
+                "{fn_name}(h={h_file:#x}) -> 1 (bytes={transferred})"
+            ));
+        }
+        1
+    }
+
+    /// Win64 ABI thunk for `GetOverlappedResult`.
+    ///
+    /// # Safety
+    /// `lp_overlapped` and `lp_number_of_bytes_transferred` must point to valid guest memory.
+    pub unsafe extern "win64" fn win64_get_overlapped_result(
+        h_file: u64,
+        lp_overlapped: *const Overlapped,
+        lp_number_of_bytes_transferred: *mut u32,
+        b_wait: i32,
+    ) -> i32 {
+        let wait_timeout = if b_wait != 0 { Some(INFINITE) } else { None };
+        // SAFETY: Caller guarantees pointer validity.
+        unsafe {
+            get_overlapped_result_impl(
+                h_file,
+                lp_overlapped,
+                lp_number_of_bytes_transferred,
+                wait_timeout,
+                "GetOverlappedResult",
+            )
+        }
+    }
+
+    /// Win64 ABI thunk for `GetOverlappedResultEx`.
+    ///
+    /// # Safety
+    /// `lp_overlapped` and `lp_number_of_bytes_transferred` must point to valid guest memory.
+    pub unsafe extern "win64" fn win64_get_overlapped_result_ex(
+        h_file: u64,
+        lp_overlapped: *const Overlapped,
+        lp_number_of_bytes_transferred: *mut u32,
+        dw_milliseconds: u32,
+        _b_alertable: i32,
+    ) -> i32 {
+        let wait_timeout = if dw_milliseconds != 0 {
+            Some(dw_milliseconds)
+        } else {
+            None
+        };
+        // SAFETY: Caller guarantees pointer validity.
+        unsafe {
+            get_overlapped_result_impl(
+                h_file,
+                lp_overlapped,
+                lp_number_of_bytes_transferred,
+                wait_timeout,
+                "GetOverlappedResultEx",
+            )
         }
     }
 
@@ -2712,9 +2958,21 @@ pub mod abi {
                     // SAFETY: `lp_new_file_pointer` is non-null and writable per caller contract.
                     unsafe { *lp_new_file_pointer = pos as i64 };
                 }
+                if crate::trace::hle_trace_stderr_enabled() {
+                    crate::trace::record_hle_call(format!(
+                        "SetFilePointerEx(h={h_file:#x}, dist={li_distance_to_move}, method={dw_move_method}) -> 1 (pos={pos})"
+                    ));
+                }
                 1
             }
-            Err(_) => 0,
+            Err(_) => {
+                if crate::trace::hle_trace_stderr_enabled() {
+                    crate::trace::record_hle_call(format!(
+                        "SetFilePointerEx(h={h_file:#x}, dist={li_distance_to_move}, method={dw_move_method}) -> 0"
+                    ));
+                }
+                0
+            }
         }
     }
 
@@ -2737,9 +2995,19 @@ pub mod abi {
             Ok(sz) => {
                 // SAFETY: `lp_file_size` is non-null and writable per caller contract.
                 unsafe { *lp_file_size = sz as i64 };
+                if crate::trace::hle_trace_stderr_enabled() {
+                    crate::trace::record_hle_call(format!(
+                        "GetFileSizeEx(h={h_file:#x}) -> 1 (size={sz})"
+                    ));
+                }
                 1
             }
-            Err(_) => 0,
+            Err(_) => {
+                if crate::trace::hle_trace_stderr_enabled() {
+                    crate::trace::record_hle_call(format!("GetFileSizeEx(h={h_file:#x}) -> 0"));
+                }
+                0
+            }
         }
     }
 
