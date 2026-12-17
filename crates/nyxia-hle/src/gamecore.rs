@@ -11,7 +11,7 @@ use std::time::Instant;
 
 use nyxia_os::GamepadState;
 
-use crate::dstorage::{E_NOTIMPL, win64_dstorage_get_factory};
+use crate::dstorage::E_NOTIMPL;
 use crate::exports::ExportRegistry;
 use crate::gdk::{E_INVALIDARG, E_POINTER, S_OK};
 use crate::kernel::{
@@ -1623,11 +1623,11 @@ unsafe extern "win64" fn win64_xg_suggest_swizzle_mode(
 
 /// Register all Xbox GameCore HLE exports (`xcrdapi`, `gameinput`, `xmem`, `d3d12_xs`, `xg_xs`).
 pub fn register_gamecore_exports(registry: &mut ExportRegistry) {
-    // xcrdapi.dll -> DirectStorage HLE
+    // xcrdapi.dll -> DirectStorage HLE (Xbox IDStorageFactoryX* default)
     registry.register_fn(
         "xcrdapi",
         "DStorageGetFactory",
-        win64_dstorage_get_factory as *const () as usize,
+        crate::dstorage::win64_xcrdapi_dstorage_get_factory as *const () as usize,
     );
 
     // gameinput.dll -> named + Ordinal(#1)

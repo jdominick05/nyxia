@@ -7,14 +7,15 @@ use std::sync::{Arc, Mutex};
 use nyxia_hle::dstorage::{
     ByHandleFileInformation, DSTORAGE_REQUEST_DESTINATION_MEMORY, DSTORAGE_REQUEST_SOURCE_MEMORY,
     DStorageDestination, DStorageDestinationMemory, DStorageErrorRecord, DStoragePriorityStats,
-    DStorageQueueDesc, DStorageQueueDesc1, DStorageQueueInfo, DStorageRequest,
-    DStorageRequestOptions, DStorageSource, DStorageSourceMemory, DStorageStats,
-    IDStorageFactoryVtbl, IDStorageFileVtbl, IDStorageQueueVtbl, IDStorageStatusArrayVtbl,
-    IID_IDSTORAGE_FACTORY, IID_IDSTORAGE_FACTORY_X, IID_IDSTORAGE_FACTORY_X1,
-    IID_IDSTORAGE_FACTORY_X2, IID_IUNKNOWN, win64_dstorage_get_factory,
+    DStorageQueueDesc, DStorageQueueDesc1, DStorageQueueDescXbox, DStorageQueueInfo,
+    DStorageRequest, DStorageRequestOptions, DStorageSource, DStorageSourceMemory, DStorageStats,
+    IDStorageFactoryVtbl, IDStorageFactoryX2Vtbl, IDStorageFileVtbl, IDStorageQueueVtbl,
+    IDStorageStatusArrayVtbl, IID_IDSTORAGE_FACTORY, IID_IDSTORAGE_FACTORY_X,
+    IID_IDSTORAGE_FACTORY_X1, IID_IDSTORAGE_FACTORY_X2, IID_IUNKNOWN, win64_dstorage_get_factory,
+    win64_xcrdapi_dstorage_get_factory,
 };
 use nyxia_hle::gamecore::win64_game_input_create;
-use nyxia_hle::gdk::{E_NOINTERFACE, E_POINTER, S_OK};
+use nyxia_hle::gdk::{E_NOINTERFACE, S_OK};
 use nyxia_hle::{
     KernelContext, clear_hle_trace, hle_trace_stderr_enabled, recent_hle_calls,
     set_hle_trace_stderr,
@@ -139,59 +140,180 @@ fn enter_temp_kernel(temp: &TempDir) -> (Arc<KernelContext>, nyxia_hle::KernelGu
 }
 
 #[test]
-fn dstorage_x_struct_layouts_match_gdk() {
+fn dstorage_x_struct_layouts_and_vtbl_slots_match_headers() {
+    // DStorageQueueDesc (Windows dstorage.h, 32 bytes)
+    assert_eq!(std::mem::size_of::<DStorageQueueDesc>(), 32);
+    assert_eq!(std::mem::offset_of!(DStorageQueueDesc, source_type), 0);
+    assert_eq!(std::mem::offset_of!(DStorageQueueDesc, capacity), 8);
+    assert_eq!(std::mem::offset_of!(DStorageQueueDesc, priority), 10);
+    assert_eq!(std::mem::offset_of!(DStorageQueueDesc, name), 16);
+    assert_eq!(std::mem::offset_of!(DStorageQueueDesc, device), 24);
+
+    // DStorageQueueDescXbox (dstorage_xs.h, 24 bytes)
+    assert_eq!(std::mem::size_of::<DStorageQueueDescXbox>(), 24);
+    assert_eq!(std::mem::offset_of!(DStorageQueueDescXbox, source_type), 0);
+    assert_eq!(std::mem::offset_of!(DStorageQueueDescXbox, capacity), 8);
+    assert_eq!(std::mem::offset_of!(DStorageQueueDescXbox, priority), 10);
+    assert_eq!(std::mem::offset_of!(DStorageQueueDescXbox, name), 16);
+
+    // DStorageQueueDesc1 (dstorage_xs.h, 32 bytes)
+    assert_eq!(std::mem::size_of::<DStorageQueueDesc1>(), 32);
+    assert_eq!(std::mem::offset_of!(DStorageQueueDesc1, source_type), 0);
+    assert_eq!(std::mem::offset_of!(DStorageQueueDesc1, capacity), 8);
+    assert_eq!(std::mem::offset_of!(DStorageQueueDesc1, priority), 10);
+    assert_eq!(std::mem::offset_of!(DStorageQueueDesc1, name), 16);
+    assert_eq!(std::mem::offset_of!(DStorageQueueDesc1, options), 24);
+
+    // DStoragePriorityStats (48 bytes)
     assert_eq!(std::mem::size_of::<DStoragePriorityStats>(), 48);
+    assert_eq!(
+        std::mem::offset_of!(DStoragePriorityStats, total_request_source_byte_count),
+        32
+    );
+    assert_eq!(
+        std::mem::offset_of!(DStoragePriorityStats, total_request_destination_byte_count),
+        40
+    );
+
+    // DStorageStats (256 bytes)
     assert_eq!(std::mem::size_of::<DStorageStats>(), 256);
     assert_eq!(
-        std::mem::offset_of!(DStorageQueueDesc1, source_type),
-        std::mem::offset_of!(DStorageQueueDesc, source_type)
+        std::mem::offset_of!(DStorageStats, current_open_virtual_disk_count),
+        192
     );
     assert_eq!(
-        std::mem::offset_of!(DStorageQueueDesc1, capacity),
-        std::mem::offset_of!(DStorageQueueDesc, capacity)
+        std::mem::offset_of!(DStorageStats, max_open_virtual_disk_count),
+        193
     );
     assert_eq!(
-        std::mem::offset_of!(DStorageQueueDesc1, priority),
-        std::mem::offset_of!(DStorageQueueDesc, priority)
+        std::mem::offset_of!(DStorageStats, cumulative_open_virtual_disk_count),
+        196
+    );
+    assert_eq!(std::mem::offset_of!(DStorageStats, error_count), 252);
+
+    // Windows IDStorageFactoryVtbl: 8 slots (64 bytes)
+    let ptr_sz = std::mem::size_of::<usize>();
+    assert_eq!(std::mem::size_of::<IDStorageFactoryVtbl>(), 8 * ptr_sz);
+    assert_eq!(
+        std::mem::offset_of!(IDStorageFactoryVtbl, set_debug_flags),
+        6 * ptr_sz
     );
     assert_eq!(
-        std::mem::offset_of!(DStorageQueueDesc1, name),
-        std::mem::offset_of!(DStorageQueueDesc, name)
+        std::mem::offset_of!(IDStorageFactoryVtbl, set_staging_buffer_size),
+        7 * ptr_sz
+    );
+
+    // Xbox IDStorageFactoryX2Vtbl: 11 slots (88 bytes)
+    assert_eq!(std::mem::size_of::<IDStorageFactoryX2Vtbl>(), 11 * ptr_sz);
+    assert_eq!(
+        std::mem::offset_of!(IDStorageFactoryX2Vtbl, set_cpu_affinity),
+        6 * ptr_sz
     );
     assert_eq!(
-        std::mem::offset_of!(DStorageQueueDesc1, device),
-        std::mem::offset_of!(DStorageQueueDesc, device)
+        std::mem::offset_of!(IDStorageFactoryX2Vtbl, set_debug_flags),
+        7 * ptr_sz
     );
-    assert!(std::mem::size_of::<DStorageQueueDesc1>() > std::mem::size_of::<DStorageQueueDesc>());
+    assert_eq!(
+        std::mem::offset_of!(IDStorageFactoryX2Vtbl, set_staging_buffer_size),
+        8 * ptr_sz
+    );
+    assert_eq!(
+        std::mem::offset_of!(IDStorageFactoryX2Vtbl, get_stats),
+        9 * ptr_sz
+    );
+    assert_eq!(
+        std::mem::offset_of!(IDStorageFactoryX2Vtbl, create_queue1),
+        10 * ptr_sz
+    );
 }
 
 #[test]
-fn dstorage_factory_x_x1_x2_methods_and_query_interface() {
+fn dstorage_factory_windows_vs_xbox_dispatch_and_methods() {
     let temp = TempDir::new("factory-x");
     let (_ctx, _guard) = enter_temp_kernel(&temp);
 
-    for iid in [
-        IID_IDSTORAGE_FACTORY,
-        IID_IDSTORAGE_FACTORY_X,
-        IID_IDSTORAGE_FACTORY_X1,
-        IID_IDSTORAGE_FACTORY_X2,
-    ] {
+    // 1. Windows factory via dstorage.dll (null or IID_IDSTORAGE_FACTORY)
+    for iid_ptr in [std::ptr::null(), IID_IDSTORAGE_FACTORY.as_ptr()] {
         let mut factory_ptr: *mut c_void = std::ptr::null_mut();
         unsafe {
-            assert_eq!(
-                win64_dstorage_get_factory(iid.as_ptr(), &mut factory_ptr),
-                S_OK
-            );
+            assert_eq!(win64_dstorage_get_factory(iid_ptr, &mut factory_ptr), S_OK);
         }
         assert!(!factory_ptr.is_null());
 
         let factory = unsafe { &*(factory_ptr as *const ComObject<IDStorageFactoryVtbl>) };
         let vtbl = unsafe { &*factory.lp_vtbl };
 
-        // QueryInterface for IUnknown and all Factory / X / X1 / X2 IIDs succeeds.
+        for ok_iid in [IID_IUNKNOWN, IID_IDSTORAGE_FACTORY] {
+            let mut qi_ptr: *mut c_void = std::ptr::null_mut();
+            unsafe {
+                assert_eq!(
+                    (vtbl.query_interface)(factory_ptr, ok_iid.as_ptr(), &mut qi_ptr),
+                    S_OK
+                );
+                assert_eq!(qi_ptr, factory_ptr);
+                (vtbl.release)(qi_ptr);
+            }
+        }
+        for bad_iid in [
+            IID_IDSTORAGE_FACTORY_X,
+            IID_IDSTORAGE_FACTORY_X1,
+            IID_IDSTORAGE_FACTORY_X2,
+        ] {
+            let mut bad_ptr: *mut c_void = factory_ptr;
+            unsafe {
+                assert_eq!(
+                    (vtbl.query_interface)(factory_ptr, bad_iid.as_ptr(), &mut bad_ptr),
+                    E_NOINTERFACE
+                );
+            }
+            assert!(bad_ptr.is_null());
+        }
+        unsafe {
+            (vtbl.release)(factory_ptr);
+        }
+    }
+
+    // 2. Xbox factory via dstorage.dll (X/X1/X2) and xcrdapi.dll (null/X/X1/X2)
+    let xbox_factories: [(
+        *const u8,
+        unsafe extern "win64" fn(*const u8, *mut *mut c_void) -> i32,
+    ); 7] = [
+        (IID_IDSTORAGE_FACTORY_X.as_ptr(), win64_dstorage_get_factory),
+        (
+            IID_IDSTORAGE_FACTORY_X1.as_ptr(),
+            win64_dstorage_get_factory,
+        ),
+        (
+            IID_IDSTORAGE_FACTORY_X2.as_ptr(),
+            win64_dstorage_get_factory,
+        ),
+        (std::ptr::null(), win64_xcrdapi_dstorage_get_factory),
+        (
+            IID_IDSTORAGE_FACTORY_X.as_ptr(),
+            win64_xcrdapi_dstorage_get_factory,
+        ),
+        (
+            IID_IDSTORAGE_FACTORY_X1.as_ptr(),
+            win64_xcrdapi_dstorage_get_factory,
+        ),
+        (
+            IID_IDSTORAGE_FACTORY_X2.as_ptr(),
+            win64_xcrdapi_dstorage_get_factory,
+        ),
+    ];
+
+    for (iid_ptr, get_fn) in xbox_factories {
+        let mut factory_ptr: *mut c_void = std::ptr::null_mut();
+        unsafe {
+            assert_eq!(get_fn(iid_ptr, &mut factory_ptr), S_OK);
+        }
+        assert!(!factory_ptr.is_null());
+
+        let factory = unsafe { &*(factory_ptr as *const ComObject<IDStorageFactoryX2Vtbl>) };
+        let vtbl = unsafe { &*factory.lp_vtbl };
+
         for q_iid in [
             IID_IUNKNOWN,
-            IID_IDSTORAGE_FACTORY,
             IID_IDSTORAGE_FACTORY_X,
             IID_IDSTORAGE_FACTORY_X1,
             IID_IDSTORAGE_FACTORY_X2,
@@ -207,42 +329,30 @@ fn dstorage_factory_x_x1_x2_methods_and_query_interface() {
             }
         }
 
-        // Unknown IID returns E_NOINTERFACE and clears ppv.
-        let unknown_iid = [0x11u8; 16];
-        let mut bad_ptr: *mut c_void = factory_ptr;
-        unsafe {
-            assert_eq!(
-                (vtbl.query_interface)(factory_ptr, unknown_iid.as_ptr(), &mut bad_ptr),
-                E_NOINTERFACE
-            );
-        }
-        assert!(bad_ptr.is_null());
-
-        // SetCpuAffinity returns S_OK.
-        unsafe {
-            assert_eq!((vtbl.set_cpu_affinity)(factory_ptr, 0xFF), S_OK);
+        // Cross-ABI Windows IID and unknown IID return E_NOINTERFACE and clear ppv.
+        for bad_iid in [IID_IDSTORAGE_FACTORY, [0x11u8; 16]] {
+            let mut bad_ptr: *mut c_void = factory_ptr;
+            unsafe {
+                assert_eq!(
+                    (vtbl.query_interface)(factory_ptr, bad_iid.as_ptr(), &mut bad_ptr),
+                    E_NOINTERFACE
+                );
+            }
+            assert!(bad_ptr.is_null());
         }
 
-        // GetStats null-checks stats and zeroes non-zero sentinel struct.
+        // SetCpuAffinity & GetStats (null-safe, zeroes non-zero sentinel struct).
         unsafe {
-            assert_eq!(
-                (vtbl.get_stats)(factory_ptr, std::ptr::null_mut()),
-                E_POINTER
-            );
+            (vtbl.set_cpu_affinity)(factory_ptr, 0xFF);
+            (vtbl.get_stats)(factory_ptr, std::ptr::null_mut());
         }
         let mut stats = DStorageStats {
-            priority_stats: [DStoragePriorityStats {
-                pending_count: 0xDEAD_BEEF,
-                in_flight_count: 42,
-                completed_count: 99,
-                canceled_count: 7,
-                total_bytes_read: 1234,
-                total_bytes_decompressed: 5678,
-            }; 4],
-            reserved: [0xCAFE_BABE; 8],
+            error_count: 0xDEAD_BEEF,
+            current_open_file_count: 42,
+            ..Default::default()
         };
         unsafe {
-            assert_eq!((vtbl.get_stats)(factory_ptr, &mut stats), S_OK);
+            (vtbl.get_stats)(factory_ptr, &mut stats);
         }
         assert_eq!(stats, DStorageStats::default());
 
@@ -251,7 +361,7 @@ fn dstorage_factory_x_x1_x2_methods_and_query_interface() {
             source_type: DSTORAGE_REQUEST_SOURCE_MEMORY,
             capacity: 64,
             priority: 1,
-            disable_auto_submit: 1,
+            options: 0x1,
             ..Default::default()
         };
         let mut queue_ptr: *mut c_void = std::ptr::null_mut();
@@ -309,7 +419,7 @@ fn com_hle_tracing_zero_overhead_when_disabled_and_emits_when_enabled() {
     fs::write(temp.path().join("sample.bin"), b"hello-dstorage").unwrap();
     let (_ctx, _guard) = enter_temp_kernel(&temp);
 
-    // 1. Verify zero COM method traces are emitted when stderr tracing is disabled.
+    // 1. Verify zero traces are emitted when stderr tracing is disabled.
     {
         let _tg = TraceGuard::new(false);
 
@@ -320,23 +430,14 @@ fn com_hle_tracing_zero_overhead_when_disabled_and_emits_when_enabled() {
                 S_OK
             );
         }
-        // DStorageGetFactory itself always records to the ring buffer; clear before COM calls.
-        let initial = recent_hle_calls(16);
-        assert!(
-            initial
-                .iter()
-                .any(|e| e.contains("{62959D11-D45F-4884-A0A3-F7862EA243AE}")),
-            "expected formatted IID_IDSTORAGE_FACTORY_X2 in {initial:?}"
-        );
-        clear_hle_trace();
 
-        let factory = unsafe { &*(factory_ptr as *const ComObject<IDStorageFactoryVtbl>) };
+        let factory = unsafe { &*(factory_ptr as *const ComObject<IDStorageFactoryX2Vtbl>) };
         let f_vtbl = unsafe { &*factory.lp_vtbl };
 
         let mut qi_ptr: *mut c_void = std::ptr::null_mut();
         let mut stats = DStorageStats::default();
         let mut queue_ptr: *mut c_void = std::ptr::null_mut();
-        let desc = DStorageQueueDesc::default();
+        let desc = DStorageQueueDescXbox::default();
         let mut gi_ptr: *mut c_void = std::ptr::null_mut();
 
         unsafe {
@@ -349,8 +450,8 @@ fn com_hle_tracing_zero_overhead_when_disabled_and_emits_when_enabled() {
                 S_OK
             );
             (f_vtbl.release)(qi_ptr);
-            assert_eq!((f_vtbl.set_cpu_affinity)(factory_ptr, 1), S_OK);
-            assert_eq!((f_vtbl.get_stats)(factory_ptr, &mut stats), S_OK);
+            (f_vtbl.set_cpu_affinity)(factory_ptr, 1);
+            (f_vtbl.get_stats)(factory_ptr, &mut stats);
             assert_eq!(
                 (f_vtbl.create_queue)(factory_ptr, &desc, std::ptr::null(), &mut queue_ptr),
                 S_OK
@@ -381,12 +482,12 @@ fn com_hle_tracing_zero_overhead_when_disabled_and_emits_when_enabled() {
         let mut factory_ptr: *mut c_void = std::ptr::null_mut();
         unsafe {
             assert_eq!(
-                win64_dstorage_get_factory(std::ptr::null(), &mut factory_ptr),
+                win64_dstorage_get_factory(IID_IDSTORAGE_FACTORY_X2.as_ptr(), &mut factory_ptr),
                 S_OK
             );
         }
 
-        let factory = unsafe { &*(factory_ptr as *const ComObject<IDStorageFactoryVtbl>) };
+        let factory = unsafe { &*(factory_ptr as *const ComObject<IDStorageFactoryX2Vtbl>) };
         let f_vtbl = unsafe { &*factory.lp_vtbl };
 
         let mut qi_ptr: *mut c_void = std::ptr::null_mut();
@@ -396,7 +497,7 @@ fn com_hle_tracing_zero_overhead_when_disabled_and_emits_when_enabled() {
         let mut status_ptr: *mut c_void = std::ptr::null_mut();
         let mut stats = DStorageStats::default();
 
-        let desc = DStorageQueueDesc::default();
+        let desc_x = DStorageQueueDescXbox::default();
         let desc1 = DStorageQueueDesc1::default();
         let path_w: Vec<u16> = "D:\\sample.bin\0".encode_utf16().collect();
 
@@ -411,7 +512,7 @@ fn com_hle_tracing_zero_overhead_when_disabled_and_emits_when_enabled() {
             );
             (f_vtbl.release)(qi_ptr);
             assert_eq!(
-                (f_vtbl.create_queue)(factory_ptr, &desc, std::ptr::null(), &mut queue_ptr),
+                (f_vtbl.create_queue)(factory_ptr, &desc_x, std::ptr::null(), &mut queue_ptr),
                 S_OK
             );
             assert_eq!(
@@ -439,8 +540,8 @@ fn com_hle_tracing_zero_overhead_when_disabled_and_emits_when_enabled() {
             );
             (f_vtbl.set_debug_flags)(factory_ptr, 0x3);
             assert_eq!((f_vtbl.set_staging_buffer_size)(factory_ptr, 1024), S_OK);
-            assert_eq!((f_vtbl.set_cpu_affinity)(factory_ptr, 0xF), S_OK);
-            assert_eq!((f_vtbl.get_stats)(factory_ptr, &mut stats), S_OK);
+            (f_vtbl.set_cpu_affinity)(factory_ptr, 0xF);
+            (f_vtbl.get_stats)(factory_ptr, &mut stats);
 
             // IDStorageFile methods
             let file = &*(file_ptr as *const ComObject<IDStorageFileVtbl>);
@@ -486,7 +587,7 @@ fn com_hle_tracing_zero_overhead_when_disabled_and_emits_when_enabled() {
             let mut err_rec = DStorageErrorRecord::default();
             ((*q.lp_vtbl).retrieve_error_record)(queue_ptr, &mut err_rec);
             let mut q_info = DStorageQueueInfo {
-                desc,
+                desc: DStorageQueueDesc::default(),
                 empty_slot_count: 0,
                 request_count_until_auto_submit: 0,
             };
@@ -560,16 +661,16 @@ fn com_hle_tracing_zero_overhead_when_disabled_and_emits_when_enabled() {
 
         let calls = recent_hle_calls(128);
         for expected in [
-            "DStorageGetFactory(riid=<null>",
+            "DStorageGetFactory(riid={62959D11-D45F-4884-A0A3-F7862EA243AE}",
             "IDStorageFactory::QueryInterface(riid={C74C2A5B-1E43-46A5-A224-9116358E1118})",
-            "IDStorageFactory::CreateQueue(",
-            "IDStorageFactoryX1::CreateQueue1(",
+            "IDStorageFactoryX::CreateQueue(",
+            "IDStorageFactoryX2::CreateQueue1(",
             "IDStorageFactory::OpenFile(path=\"sample.bin\"",
             "IDStorageFactory::CreateStatusArray(",
             "IDStorageFactory::SetDebugFlags(",
             "IDStorageFactory::SetStagingBufferSize(",
             "IDStorageFactoryX::SetCpuAffinity(",
-            "IDStorageFactoryX::GetStats(",
+            "IDStorageFactoryX1::GetStats(",
             "IDStorageFile::GetFileInformation(",
             "IDStorageFile::Close(",
             "IDStorageQueue::EnqueueRequest(",

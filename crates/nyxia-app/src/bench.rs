@@ -3131,7 +3131,6 @@ fn exercise_xbox_gdk_diagnostics(vfs: &Arc<LayeredVfs>) -> XboxGdkDiagResult {
                     source_type: DSTORAGE_REQUEST_SOURCE_FILE,
                     capacity: 16,
                     priority: 0,
-                    _pad: 0,
                     name: std::ptr::null(),
                     device: std::ptr::null_mut(),
                 };
