@@ -587,7 +587,11 @@ fn xmem_traces_are_gated_single_line_and_capped() {
 
     use nyxia_hle::ExportRegistry;
     use nyxia_hle::gamecore::XMemWorkingSetStatistics;
-    use nyxia_hle::kernel::{MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, register_kernel_exports};
+    use nyxia_hle::kernel::abi::win64_virtual_free;
+    use nyxia_hle::kernel::{
+        MEM_RELEASE, MEM_RESERVE, MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, PAGE_READWRITE,
+        register_kernel_exports,
+    };
     use nyxia_hle::pe::ImportSymbol;
 
     const RESERVE_SIZE: usize = 4 * 1024 * 1024;
@@ -610,7 +614,7 @@ fn xmem_traces_are_gated_single_line_and_capped() {
         .unwrap_or_else(|| panic!("missing xmem!{name}"))
     };
 
-    let xmem_valloc: unsafe extern "win64" fn(*mut c_void, usize, u32, u32) -> *mut c_void =
+    let xmem_valloc: unsafe extern "win64" fn(*mut c_void, usize, u32, u64, u32) -> *mut c_void =
         unsafe { std::mem::transmute(resolve("XMemVirtualAlloc")) };
     let xmem_alloc_phys: unsafe extern "win64" fn(u32, *mut u64, *mut u64) -> i32 =
         unsafe { std::mem::transmute(resolve("XMemAllocatePhysicalPages")) };
@@ -634,6 +638,7 @@ fn xmem_traces_are_gated_single_line_and_capped() {
                 std::ptr::null_mut(),
                 RESERVE_SIZE,
                 MEM_RESERVE,
+                0,
                 PAGE_READWRITE,
             )
         };
@@ -676,6 +681,7 @@ fn xmem_traces_are_gated_single_line_and_capped() {
                 std::ptr::null_mut(),
                 RESERVE_SIZE,
                 MEM_RESERVE,
+                0,
                 PAGE_READWRITE,
             )
         };
@@ -831,6 +837,67 @@ fn xmem_traces_are_gated_single_line_and_capped() {
                 .count(),
             HLE_XMEM_TRACE_LIMIT
         );
+
+        // Corrected XMemVirtualAlloc trace separates opaque XMemFlags from page protection,
+        // and VirtualFree placeholder splits are traced with numeric public fields only.
+        clear_hle_trace();
+        let placeholder = unsafe {
+            xmem_valloc(
+                std::ptr::null_mut(),
+                2 * PAGE_SIZE,
+                MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+                0x7,
+                PAGE_NOACCESS,
+            )
+        };
+        assert!(!placeholder.is_null());
+        let calls = recent_hle_calls(32);
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert!(
+            calls[0].contains(&format!(
+                "XMemVirtualAlloc(addr=0x0, size={:#x}, type=0x42000, flags=0x7, prot=0x1) -> {:#x}",
+                2 * PAGE_SIZE,
+                placeholder as usize
+            )),
+            "{:?}",
+            calls[0]
+        );
+
+        clear_hle_trace();
+        assert_eq!(
+            win64_virtual_free(
+                placeholder as usize,
+                PAGE_SIZE,
+                MEM_RELEASE | nyxia_hle::kernel::MEM_PRESERVE_PLACEHOLDER,
+            ),
+            1
+        );
+        let calls = recent_hle_calls(32);
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert!(
+            calls[0].contains(&format!(
+                "VirtualFree(addr={:#x}, size={PAGE_SIZE:#x}, type=0x8002) -> 1",
+                placeholder as usize
+            )),
+            "{:?}",
+            calls[0]
+        );
+        assert_eq!(win64_virtual_free(placeholder as usize, 0, MEM_RELEASE,), 1);
+        let calls = recent_hle_calls(32);
+        assert_eq!(calls.len(), 2, "{calls:?}");
+        assert!(
+            calls[1].contains(&format!(
+                "VirtualFree(addr={:#x}, size=0x0, type=0x8000) -> 1",
+                placeholder as usize
+            )),
+            "{:?}",
+            calls[1]
+        );
+        assert_eq!(
+            win64_virtual_free(placeholder as usize + PAGE_SIZE, 0, MEM_RELEASE,),
+            1
+        );
+        assert_eq!(ctx.allocation_count(), 1);
 
         assert!(ctx.virtual_free(base_addr, 0, MEM_RELEASE));
     }
