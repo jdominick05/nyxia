@@ -119,21 +119,16 @@ pub(crate) fn run_boot_probe(
     let memory: Arc<dyn HostMemory> = Arc::from(default_memory());
     let clock: Arc<dyn HostClock> = Arc::from(default_clock());
     let ctx = KernelContext::new(Arc::clone(&vfs), Arc::clone(&memory), clock);
+    let manager = ctx.modules();
     for &(module, symbol, addr) in d3d12_export_table() {
-        ctx.modules().register_export(module, symbol, addr);
+        manager.register_export(module, symbol, addr);
     }
-    if !entry_dir.is_empty() {
-        let _ = ctx.modules().add_search_dir(entry_dir);
-    }
-    let _kernel_guard = KernelContext::enter(&ctx);
-
-    let registry = build_full_hle_registry();
-    let manager = Arc::new(ModuleManager::new(registry, LoadOptions::default()));
     if !entry_dir.is_empty() {
         manager
             .add_search_dir(entry_dir)
             .map_err(|e| anyhow::anyhow!("add search dir '{entry_dir}': {e}"))?;
     }
+    let _kernel_guard = KernelContext::enter(&ctx);
 
     let mut gpu_note = String::new();
     let d3d_ctx: Option<Arc<D3D12RuntimeContext>> =
@@ -159,6 +154,17 @@ pub(crate) fn run_boot_probe(
     let mut out = String::new();
     match stage {
         BootStage::Map => {
+            // `BootStage::Map` never executes guest code (`invoke_tls_callbacks = false`,
+            // `invoke_dll_main = false`), and `boot_from_vfs` requires `&Arc<ModuleManager>`.
+            let map_manager = Arc::new(ModuleManager::new(
+                build_full_hle_registry(),
+                LoadOptions::default(),
+            ));
+            if !entry_dir.is_empty() {
+                map_manager
+                    .add_search_dir(entry_dir)
+                    .map_err(|e| anyhow::anyhow!("add search dir '{entry_dir}': {e}"))?;
+            }
             let boot_opts = BootOptions {
                 resolve_delay_imports: true,
                 invoke_tls_callbacks: false,
@@ -167,14 +173,13 @@ pub(crate) fn run_boot_probe(
             };
             // SAFETY: `invoke_tls_callbacks` and `invoke_dll_main` are false; no guest code runs in Map stage.
             let mut session =
-                unsafe { manager.boot_from_vfs(&*vfs, &memory, &entry_path, boot_opts) }.map_err(
-                    |e| {
+                unsafe { map_manager.boot_from_vfs(&*vfs, &memory, &entry_path, boot_opts) }
+                    .map_err(|e| {
                         anyhow::anyhow!(
                             "boot-probe map '{}' (entry '{entry_path}'): {e}",
                             path.display()
                         )
-                    },
-                )?;
+                    })?;
 
             let _ = writeln!(out, "Boot Probe (Stage: map):");
             if device.is_some() || validation {
@@ -198,9 +203,9 @@ pub(crate) fn run_boot_probe(
             let mut total_footprint = 0usize;
             out.push_str("Mapped Modules:\n");
             for name in session.loaded_module_names() {
-                if let Some(meta) = manager.module_metadata(name) {
+                if let Some(meta) = map_manager.module_metadata(name) {
                     total_footprint = total_footprint.saturating_add(meta.image_size);
-                    let probe_pc = manager
+                    let probe_pc = map_manager
                         .get_image(name)
                         .filter(|img| img.entry_point_rva() != 0)
                         .map_or(meta.base, |img| img.entry_point_ptr());
@@ -231,42 +236,39 @@ pub(crate) fn run_boot_probe(
             #[cfg(all(windows, target_arch = "x86_64"))]
             let _veh = DiagnosticVehGuard::install();
 
-            let boot_opts = BootOptions {
+            let load_opts = LoadOptions {
                 resolve_delay_imports: true,
-                invoke_tls_callbacks: true,
-                invoke_dll_main: true,
-                load_options: LoadOptions::default(),
+                ..LoadOptions::default()
             };
             // SAFETY: Guest PE32+ modules in Init stage are invoked under the active KernelContext and diagnostic VEH.
-            let mut session =
-                unsafe { manager.boot_from_vfs(&*vfs, &memory, &entry_path, boot_opts) }.map_err(
-                    |e| {
-                        anyhow::anyhow!(
-                            "boot-probe init '{}' (entry '{entry_path}'): {e}",
-                            path.display()
-                        )
-                    },
-                )?;
+            let entry_image =
+                unsafe { ctx.load_module(&entry_path, Some(load_opts)) }.map_err(|e| {
+                    anyhow::anyhow!(
+                        "boot-probe init '{}' (entry '{entry_path}'): {e}",
+                        path.display()
+                    )
+                })?;
 
             let _ = writeln!(out, "Boot Probe (Stage: init):");
             out.push_str(&gpu_note);
             let _ = writeln!(out, "Entry Executable: {entry_path}");
-            match session.entry_point_va() {
-                Some(va) => {
-                    let _ = writeln!(out, "Entry Point VA: 0x{va:016X}");
-                }
-                None => {
-                    let _ = writeln!(out, "Entry Point VA: (none)");
-                }
+            if entry_image.entry_point_rva() != 0 {
+                let _ = writeln!(
+                    out,
+                    "Entry Point VA: 0x{:016X}",
+                    entry_image.entry_point_ptr()
+                );
+            } else {
+                let _ = writeln!(out, "Entry Point VA: (none)");
             }
             let _ = writeln!(
                 out,
                 "Registered .pdata Entries: {}",
-                session.registered_pdata_entries()
+                manager.total_runtime_functions()
             );
             out.push_str("Attached Modules:\n");
-            for name in session.loaded_module_names() {
-                if let Some(meta) = manager.module_metadata(name) {
+            for name in manager.load_order() {
+                if let Some(meta) = manager.module_metadata(&name) {
                     let kind = if meta.is_dll { "dll" } else { "exe" };
                     let _ = writeln!(
                         out,
@@ -275,29 +277,26 @@ pub(crate) fn run_boot_probe(
                     );
                 }
             }
-            session.shutdown();
+            // SAFETY: Guest modules were loaded on `ctx` above and no guest entry thread is running.
+            unsafe { ctx.unload_modules() };
             let _ = writeln!(out, "Status: INIT_OK (clean detach)");
         }
         BootStage::Entry => {
             #[cfg(all(windows, target_arch = "x86_64"))]
             let _veh = DiagnosticVehGuard::install();
 
-            let boot_opts = BootOptions {
+            let load_opts = LoadOptions {
                 resolve_delay_imports: true,
-                invoke_tls_callbacks: true,
-                invoke_dll_main: true,
-                load_options: LoadOptions::default(),
+                ..LoadOptions::default()
             };
             // SAFETY: Guest PE32+ modules in Entry stage are invoked under the active KernelContext and diagnostic VEH.
-            let mut session =
-                unsafe { manager.boot_from_vfs(&*vfs, &memory, &entry_path, boot_opts) }.map_err(
-                    |e| {
-                        anyhow::anyhow!(
-                            "boot-probe entry '{}' (entry '{entry_path}'): {e}",
-                            path.display()
-                        )
-                    },
-                )?;
+            let entry_image =
+                unsafe { ctx.load_module(&entry_path, Some(load_opts)) }.map_err(|e| {
+                    anyhow::anyhow!(
+                        "boot-probe entry '{}' (entry '{entry_path}'): {e}",
+                        path.display()
+                    )
+                })?;
 
             let _ = writeln!(out, "Boot Probe (Stage: entry):");
             out.push_str(&gpu_note);
@@ -306,30 +305,32 @@ pub(crate) fn run_boot_probe(
             #[cfg(not(target_arch = "x86_64"))]
             {
                 let _ = timeout_ms;
-                session.shutdown();
+                // SAFETY: Guest modules were loaded on `ctx` above and no guest entry thread is running.
+                unsafe { ctx.unload_modules() };
                 bail!("native x86-64 guest execution (--stage entry) requires an x86-64 host");
             }
 
             #[cfg(target_arch = "x86_64")]
             {
-                let Some(entry_va) = session.entry_point_va() else {
-                    session.shutdown();
+                if entry_image.entry_point_rva() == 0 {
+                    // SAFETY: Guest modules were loaded on `ctx` above and no guest entry thread is running.
+                    unsafe { ctx.unload_modules() };
                     bail!(
                         "entry executable '{entry_path}' has no entry point (AddressOfEntryPoint == 0)"
                     );
-                };
+                }
+                let entry_va = entry_image.entry_point_ptr();
                 let _ = writeln!(out, "Entry Point VA: 0x{entry_va:016X}");
                 let _ = writeln!(
                     out,
                     "Registered .pdata Entries: {}",
-                    session.registered_pdata_entries()
+                    manager.total_runtime_functions()
                 );
 
                 let (tx, rx) = std::sync::mpsc::channel::<Result<i32, String>>();
                 let worker_ctx = Arc::clone(&ctx);
                 let worker_d3d = d3d_ctx.clone();
-                let entry_image = Arc::clone(session.entry_image());
-                let entry_base = session.entry_module_base() as u64;
+                let entry_base = entry_image.base() as u64;
                 let handle = std::thread::Builder::new()
                     .name("nyxia-guest-entry".to_string())
                     .spawn(move || {
@@ -349,22 +350,27 @@ pub(crate) fn run_boot_probe(
                     Ok(Ok(exit_code)) => {
                         let _ = handle.join();
                         let _ = writeln!(out, "Entry Exit Code: {exit_code}");
-                        session.shutdown();
+                        // SAFETY: Guest entry worker thread has joined; no guest code is running.
+                        unsafe { ctx.unload_modules() };
                         let _ = writeln!(out, "Status: EXITED");
                     }
                     Ok(Err(err)) => {
                         let _ = handle.join();
-                        session.shutdown();
+                        // SAFETY: Guest entry worker thread has joined; no guest code is running.
+                        unsafe { ctx.unload_modules() };
                         bail!("guest entry invocation failed: {err}");
                     }
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                         let _ = writeln!(out, "Status: TIMEOUT after {timeout_ms} ms");
-                        // Intentionally detach the runaway worker thread and leak `session`
+                        // Intentionally detach the runaway worker thread and leak `ctx`
                         // so mapped guest code and .pdata spans are not unmapped under it.
-                        std::mem::forget(session);
+                        drop(_d3d_guard);
+                        drop(_kernel_guard);
+                        std::mem::forget(ctx);
                     }
                     Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                        session.shutdown();
+                        // SAFETY: Guest entry worker thread terminated; no guest code is running.
+                        unsafe { ctx.unload_modules() };
                         bail!(
                             "guest entry worker thread terminated unexpectedly without returning an exit code"
                         );
@@ -739,7 +745,7 @@ fn collect_search_dirs(entry_path: &str) -> Vec<String> {
 mod veh {
     use std::ffi::c_void;
     use std::io::{Cursor, Write as _};
-    use std::mem::offset_of;
+    use std::mem::{offset_of, size_of};
 
     use nyxia_hle::lookup_module_base_for_pc;
 
@@ -752,6 +758,16 @@ mod veh {
     const EXCEPTION_PRIV_INSTRUCTION: u32 = 0xC000_0096;
     const EXCEPTION_STACK_OVERFLOW: u32 = 0xC000_00FD;
     const EXCEPTION_BREAKPOINT: u32 = 0x8000_0003;
+
+    const MEM_COMMIT: u32 = 0x1000;
+    const PAGE_READONLY: u32 = 0x02;
+    const PAGE_READWRITE: u32 = 0x04;
+    const PAGE_EXECUTE_READ: u32 = 0x20;
+    const PAGE_EXECUTE_READWRITE: u32 = 0x40;
+    const PAGE_GUARD: u32 = 0x100;
+    const READABLE_PROTECT_MASK: u32 =
+        PAGE_READONLY | PAGE_READWRITE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE;
+    const STACK_SCAN_QWORDS: usize = 16;
 
     #[repr(C)]
     struct ExceptionRecord {
@@ -766,25 +782,56 @@ mod veh {
 
     #[repr(C, align(16))]
     struct Win64Context {
-        _pad0: [u8; 0x80],
+        _pad0: [u8; 0x78],
+        rax: u64,
         rcx: u64,
         rdx: u64,
-        _rbx: u64,
+        rbx: u64,
         rsp: u64,
-        _pad1: [u64; 3],
+        rbp: u64,
+        rsi: u64,
+        rdi: u64,
         r8: u64,
         r9: u64,
-        _pad2: [u64; 6],
+        r10: u64,
+        r11: u64,
+        _r12_r15: [u64; 4],
         rip: u64,
     }
 
     const _: () = {
+        assert!(offset_of!(Win64Context, rax) == 0x78);
         assert!(offset_of!(Win64Context, rcx) == 0x80);
         assert!(offset_of!(Win64Context, rdx) == 0x88);
+        assert!(offset_of!(Win64Context, rbx) == 0x90);
         assert!(offset_of!(Win64Context, rsp) == 0x98);
+        assert!(offset_of!(Win64Context, rbp) == 0xA0);
+        assert!(offset_of!(Win64Context, rsi) == 0xA8);
+        assert!(offset_of!(Win64Context, rdi) == 0xB0);
         assert!(offset_of!(Win64Context, r8) == 0xB8);
         assert!(offset_of!(Win64Context, r9) == 0xC0);
+        assert!(offset_of!(Win64Context, r10) == 0xC8);
+        assert!(offset_of!(Win64Context, r11) == 0xD0);
         assert!(offset_of!(Win64Context, rip) == 0xF8);
+    };
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct MemoryBasicInformation {
+        base_address: usize,
+        allocation_base: usize,
+        allocation_protect: u32,
+        partition_id: u16,
+        _pad0: u16,
+        region_size: usize,
+        state: u32,
+        protect: u32,
+        mem_type: u32,
+        _pad1: u32,
+    }
+
+    const _: () = {
+        assert!(size_of::<MemoryBasicInformation>() == 48);
     };
 
     #[repr(C)]
@@ -804,6 +851,11 @@ mod veh {
         ) -> *mut c_void;
         fn RemoveVectoredExceptionHandler(handle: *mut c_void) -> u32;
         fn GetStdHandle(n_std_handle: u32) -> *mut c_void;
+        fn VirtualQuery(
+            lp_address: *const c_void,
+            lp_buffer: *mut MemoryBasicInformation,
+            dw_length: usize,
+        ) -> usize;
         fn WriteFile(
             h_file: *mut c_void,
             lp_buffer: *const u8,
@@ -823,6 +875,36 @@ mod veh {
             EXCEPTION_BREAKPOINT => Some("BREAKPOINT"),
             _ => None,
         }
+    }
+
+    /// Safely read a `u64` from `addr` after verifying via `VirtualQuery` that the
+    /// entire 8-byte span lies in committed, readable, non-guard memory.
+    unsafe fn try_read_u64_safe(addr: usize) -> Option<u64> {
+        let end = addr.checked_add(size_of::<u64>())?;
+        let mut mbi = MemoryBasicInformation::default();
+        // SAFETY: `mbi` is valid writable stack storage of `size_of::<MemoryBasicInformation>()` bytes.
+        let queried = unsafe {
+            VirtualQuery(
+                addr as *const c_void,
+                &mut mbi,
+                size_of::<MemoryBasicInformation>(),
+            )
+        };
+        if queried < size_of::<MemoryBasicInformation>() {
+            return None;
+        }
+        if mbi.state != MEM_COMMIT
+            || (mbi.protect & PAGE_GUARD) != 0
+            || (mbi.protect & READABLE_PROTECT_MASK) == 0
+        {
+            return None;
+        }
+        let region_end = mbi.base_address.saturating_add(mbi.region_size);
+        if addr < mbi.base_address || end > region_end {
+            return None;
+        }
+        // SAFETY: `VirtualQuery` confirmed `[addr, addr + 8)` is committed and readable.
+        Some(unsafe { std::ptr::read_unaligned(addr as *const u64) })
     }
 
     unsafe extern "system" fn diagnostic_veh_handler(
@@ -855,7 +937,7 @@ mod veh {
         let num_params =
             (record.number_parameters as usize).min(record.exception_information.len());
 
-        let mut stack_buf = [0u8; 320];
+        let mut stack_buf = [0u8; 2048];
         let len = {
             let mut cursor = Cursor::new(&mut stack_buf[..]);
             let _ = write!(
@@ -875,11 +957,37 @@ mod veh {
             } else if num_params >= 1 {
                 let _ = write!(cursor, " info0=0x{:X}", record.exception_information[0]);
             }
+            let _ = writeln!(cursor);
             let _ = writeln!(
                 cursor,
-                " rsp=0x{:016X} rcx=0x{:016X} rdx=0x{:016X} r8=0x{:016X} r9=0x{:016X}",
-                ctx.rsp, ctx.rcx, ctx.rdx, ctx.r8, ctx.r9
+                "  rax=0x{:016X} rbx=0x{:016X} rcx=0x{:016X} rdx=0x{:016X} rsi=0x{:016X} rdi=0x{:016X}",
+                ctx.rax, ctx.rbx, ctx.rcx, ctx.rdx, ctx.rsi, ctx.rdi
             );
+            let _ = writeln!(
+                cursor,
+                "  rbp=0x{:016X} rsp=0x{:016X} r8=0x{:016X} r9=0x{:016X} r10=0x{:016X} r11=0x{:016X}",
+                ctx.rbp, ctx.rsp, ctx.r8, ctx.r9, ctx.r10, ctx.r11
+            );
+
+            let rsp = ctx.rsp as usize;
+            for i in 0..STACK_SCAN_QWORDS {
+                let off = i * size_of::<u64>();
+                let Some(slot_addr) = rsp.checked_add(off) else {
+                    break;
+                };
+                // SAFETY: `try_read_u64_safe` validates each 8-byte read with `VirtualQuery`.
+                let Some(val) = (unsafe { try_read_u64_safe(slot_addr) }) else {
+                    break;
+                };
+                if let Some(mod_base) = lookup_module_base_for_pc(val as usize) {
+                    let mod_rva = (val as usize).saturating_sub(mod_base);
+                    let _ = writeln!(
+                        cursor,
+                        "  stack[+0x{off:02X}]=0x{val:016X} (base=0x{mod_base:016X} rva=0x{mod_rva:X})"
+                    );
+                }
+            }
+
             cursor.position() as usize
         };
 
@@ -1413,6 +1521,53 @@ mod tests {
             assert!(exit_report.contains("Entry Exit Code: 77"), "{exit_report}");
             assert!(exit_report.contains("Status: EXITED"), "{exit_report}");
         }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn boot_probe_entry_get_module_handle_null_returns_pe_lfanew() {
+        let tmp =
+            std::env::temp_dir().join(format!("nyxia-boot-probe-gmh-test-{}", std::process::id()));
+        let src_dir = tmp.join("src");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&src_dir).unwrap();
+
+        let mut exe = build_synthetic_pe(
+            false,
+            &[],
+            &[("KERNEL32.dll", &["GetModuleHandleW"])],
+            &[],
+            1,
+        );
+        let imp_dd_off = 0x98 + 112 + IMAGE_DIRECTORY_ENTRY_IMPORT * 8;
+        let desc_rva = u32::from_le_bytes(exe[imp_dd_off..imp_dd_off + 4].try_into().unwrap());
+        let desc_off = 0x400 + (desc_rva - 0x2000) as usize;
+        let iat_rva = u32::from_le_bytes(exe[desc_off + 16..desc_off + 20].try_into().unwrap());
+
+        // Entry at RVA 0x1000 (file 0x200):
+        //   48 83 EC 28        sub rsp, 0x28
+        //   31 C9              xor ecx, ecx
+        //   FF 15 <disp32>     call qword ptr [rip + disp32]  ; GetModuleHandleW(NULL)
+        //   8B 40 3C           mov eax, dword ptr [rax + 0x3C] ; IMAGE_DOS_HEADER.e_lfanew (0x80)
+        //   48 83 C4 28        add rsp, 0x28
+        //   C3                 ret
+        let disp32 = (iat_rva as i32) - 0x100C;
+        exe[0x200..0x208].copy_from_slice(&[0x48, 0x83, 0xEC, 0x28, 0x31, 0xC9, 0xFF, 0x15]);
+        exe[0x208..0x20C].copy_from_slice(&disp32.to_le_bytes());
+        exe[0x20C..0x214].copy_from_slice(&[0x8B, 0x40, 0x3C, 0x48, 0x83, 0xC4, 0x28, 0xC3]);
+
+        std::fs::write(src_dir.join("gmh_app.exe"), &exe).unwrap();
+        let szvd_path = tmp.join("gmh_probe.szvd");
+        SzvdWriter::pack_dir(&src_dir, &szvd_path, SzvdOptions::default()).unwrap();
+
+        let report = run_boot_probe(&szvd_path, None, BootStage::Entry, 5000, None, false).unwrap();
+        assert!(
+            report.contains("Entry Exit Code: 128"),
+            "expected e_lfanew=0x80 (128), got:\n{report}"
+        );
+        assert!(report.contains("Status: EXITED"), "{report}");
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
