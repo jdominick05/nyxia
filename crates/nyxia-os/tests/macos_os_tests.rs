@@ -251,6 +251,19 @@ mod macos_tests {
         default_thread,
     };
 
+    #[repr(C)]
+    struct MachTimebaseInfo {
+        numer: u32,
+        denom: u32,
+    }
+
+    // SAFETY: both functions are C ABI symbols provided by Darwin libSystem,
+    // which is linked by default on macOS targets.
+    unsafe extern "C" {
+        fn mach_absolute_time() -> u64;
+        fn mach_timebase_info(info: *mut MachTimebaseInfo) -> i32;
+    }
+
     fn assert_exec_result(prot: MemoryProtection, result: OsResult<()>) -> bool {
         match result {
             Ok(()) => true,
@@ -404,6 +417,65 @@ mod macos_tests {
     }
 
     #[test]
+    fn decommit_keeps_neighbors_and_allows_executable_recommit() {
+        let mem = DarwinMemory::new();
+        let page = mem.page_size();
+        let region = mem.reserve(ALLOCATION_GRANULARITY, 0).unwrap();
+        mem.commit(&region, 0, page * 2, MemoryProtection::ReadWrite)
+            .unwrap();
+
+        let neighbor = |i: usize| ((i % 250) + 1) as u8;
+        let stale = |i: usize| ((i % 248) + 7) as u8;
+        // SAFETY: the first two host pages are committed ReadWrite inside `region`.
+        unsafe {
+            let ptr = region.as_mut_ptr();
+            for i in 0..page {
+                *ptr.add(i) = neighbor(i);
+                *ptr.add(page + i) = stale(i);
+            }
+        }
+
+        // The second page may already be executable; decommit must replace it
+        // cleanly regardless of its previous protection.
+        let rx_before = mem.protect(&region, page, page, MemoryProtection::ExecuteRead);
+        let _ = assert_exec_result(MemoryProtection::ExecuteRead, rx_before);
+
+        mem.decommit(&region, page, page).unwrap();
+        assert_eq!(region.base() % ALLOCATION_GRANULARITY, 0);
+        assert_eq!(region.size(), ALLOCATION_GRANULARITY);
+
+        let rx_after = mem.commit(&region, page, page, MemoryProtection::ExecuteRead);
+        if assert_exec_result(MemoryProtection::ExecuteRead, rx_after) {
+            // SAFETY: page 2 was re-committed ExecuteRead after decommit.
+            unsafe {
+                let ptr = region.as_ptr().add(page);
+                for i in 0..page {
+                    assert_eq!(*ptr.add(i), 0);
+                }
+            }
+        } else {
+            mem.commit(&region, page, page, MemoryProtection::ReadWrite)
+                .unwrap();
+            // SAFETY: page 2 was re-committed ReadWrite after decommit.
+            unsafe {
+                let ptr = region.as_ptr().add(page);
+                for i in 0..page {
+                    assert_eq!(*ptr.add(i), 0);
+                }
+            }
+        }
+
+        // SAFETY: page 1 was never decommitted and remains ReadWrite.
+        unsafe {
+            let ptr = region.as_ptr();
+            for i in 0..page {
+                assert_eq!(*ptr.add(i), neighbor(i));
+            }
+        }
+        mem.free(region).unwrap();
+    }
+
+    #[test]
     fn reserve_at_hint_does_not_clobber_existing_mapping() {
         let mem = DarwinMemory::new();
         let page = mem.page_size();
@@ -503,11 +575,10 @@ mod macos_tests {
     }
 
     #[test]
-    #[allow(deprecated)]
     fn clock_matches_mach_timebase_and_is_monotonic() {
-        let mut info = libc::mach_timebase_info { numer: 0, denom: 0 };
+        let mut info = MachTimebaseInfo { numer: 0, denom: 0 };
         // SAFETY: `info` is valid writable stack storage for `mach_timebase_info`.
-        let rc = unsafe { libc::mach_timebase_info(&mut info) };
+        let rc = unsafe { mach_timebase_info(&mut info) };
         assert_eq!(rc, 0);
         assert!(info.numer > 0 && info.denom > 0);
 
@@ -524,10 +595,10 @@ mod macos_tests {
         assert!(clock.frequency_hz() > 0);
 
         // SAFETY: `mach_absolute_time` takes no arguments and cannot fail.
-        let ticks_before = unsafe { libc::mach_absolute_time() };
+        let ticks_before = unsafe { mach_absolute_time() };
         let nanos = clock.now_nanos();
         // SAFETY: `mach_absolute_time` takes no arguments and cannot fail.
-        let ticks_after = unsafe { libc::mach_absolute_time() };
+        let ticks_after = unsafe { mach_absolute_time() };
         let lower = to_nanos(ticks_before);
         let upper = to_nanos(ticks_after);
         assert!(

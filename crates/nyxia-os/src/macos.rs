@@ -32,10 +32,13 @@
 //!
 //! # Decommit on Darwin
 //!
-//! XNU implements `MADV_DONTNEED` as a deactivation advice that does not discard
-//! contents, whereas `MADV_FREE` kills resident pages of a private anonymous object so
-//! later accesses fault zero-filled. Decommit therefore uses `mprotect(PROT_NONE)`
-//! followed by `madvise(MADV_FREE)`, not `MADV_DONTNEED`.
+//! Decommit replaces the validated host-page-aligned subrange with a fresh
+//! anonymous `PROT_NONE` mapping via `mmap(..., MAP_FIXED, -1, 0)`, so a later
+//! commit faults in zero-filled pages. `madvise(MADV_FREE)` was evaluated, but on
+//! Apple Silicon macOS it is a lazy reclaim hint: after `mprotect(PROT_NONE)` +
+//! `MADV_FREE` and a later re-commit, previously written contents can remain
+//! observable. Replacing the subrange also resets its backing and protection
+//! state without disturbing neighboring mappings or the reservation's base/size.
 
 use std::ffi::c_void;
 use std::time::Duration;
@@ -126,7 +129,7 @@ fn trim_layout(
     Some((aligned, prefix, suffix_addr, suffix))
 }
 
-/// macOS `mmap` / `mprotect` / `madvise` / `munmap` [`HostMemory`] backend.
+/// macOS `mmap` / `mprotect` / `munmap` (plus `MAP_FIXED` decommit) [`HostMemory`] backend.
 ///
 /// `page_size` is queried from `sysconf(_SC_PAGESIZE)` (16 KiB on Apple Silicon,
 /// 4 KiB on other configurations). All subrange validation uses the host page size;
@@ -287,35 +290,54 @@ impl HostMemory for DarwinMemory {
         Ok(())
     }
 
-    /// Decommit maps to `mprotect(PROT_NONE)` followed by `madvise(MADV_FREE)`.
+    /// Decommit replaces the validated subrange with a fresh anonymous
+    /// `PROT_NONE` mapping via `mmap(addr, size, PROT_NONE, MAP_PRIVATE | MAP_ANON
+    /// | MAP_FIXED, -1, 0)`.
     ///
-    /// `MADV_FREE` discards resident pages of a private anonymous mapping so a later
-    /// commit faults zero-filled pages; `MADV_DONTNEED` only deactivates on XNU and
-    /// would leave stale contents visible. If `madvise` fails after `mprotect`
-    /// succeeds, the error is returned and the range remains inaccessible; callers
-    /// must not assume zero-fill succeeded. For a private anonymous mapping shared
-    /// across `fork()` copy-on-write, XNU limits page killing and may only deactivate;
-    /// zero-fill on re-commit is guaranteed for the normal unshared process mapping,
-    /// not across forked COW aliases.
+    /// `MADV_FREE` was evaluated first, but on Apple Silicon macOS it is a lazy
+    /// reclaim hint: after `mprotect(PROT_NONE)` + `madvise(MADV_FREE)` and a
+    /// later re-commit, previously written contents can remain observable.
+    /// Replacing the subrange with a fresh anonymous mapping gives deterministic
+    /// zero-filled pages on the next commit and drops this process's mapping of
+    /// the old backing pages (they are freed once no other mappings reference
+    /// them). Neighboring mappings and the reservation's base and size are
+    /// unchanged. `MAP_FIXED` is used only after `validate_subrange` proves
+    /// `[addr, addr + size)` lies entirely inside `region` on host-page
+    /// boundaries, so nothing outside the validated subrange is touched. The
+    /// replaced range is left `PROT_NONE`, so later `commit`/`protect` calls
+    /// (including executable protections and their W^X error mapping) behave
+    /// like a freshly reserved range. If `mmap` fails, the error is returned and
+    /// no partial decommit is reported.
     fn decommit(&self, region: &VirtualRegion, offset: usize, size: usize) -> OsResult<()> {
         if region.base() == 0 || region.size() == 0 {
             return Err(OsError::InvalidAddress);
         }
         let addr = validate_subrange(region, offset, size, self.page_size)?;
-        // SAFETY: `addr..addr+size` lies strictly inside the live reservation owned by
-        // `region`, and `size` is a non-zero host-page multiple.
-        let rc_prot = unsafe { libc::mprotect(addr as *mut c_void, size, libc::PROT_NONE) };
-        if rc_prot != 0 {
-            return Err(map_mprotect_error(
-                MemoryProtection::NoAccess,
-                std::io::Error::last_os_error(),
-            ));
-        }
-        // SAFETY: `addr..addr+size` is the validated subrange of our reservation;
-        // `MADV_FREE` discards private anonymous contents on Darwin.
-        let rc_adv = unsafe { libc::madvise(addr as *mut c_void, size, libc::MADV_FREE) };
-        if rc_adv != 0 {
+        // SAFETY: `addr..addr+size` is a validated host-page-aligned subrange
+        // strictly inside the live reservation owned by `region`. `MAP_FIXED`
+        // atomically replaces exactly those pages with a fresh private anonymous
+        // `PROT_NONE` mapping; nothing outside `addr..addr+size` is affected.
+        let raw = unsafe {
+            libc::mmap(
+                addr as *mut c_void,
+                size,
+                libc::PROT_NONE,
+                libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_FIXED,
+                -1,
+                0,
+            )
+        };
+        if raw == libc::MAP_FAILED {
             return Err(OsError::Io(std::io::Error::last_os_error()));
+        }
+        if raw as usize != addr {
+            // Defensive: MAP_FIXED must return the requested address; release any
+            // unexpected fresh mapping and report failure rather than fake success.
+            // SAFETY: `raw` is a fresh mapping of `size` bytes returned by `mmap`.
+            unsafe { libc::munmap(raw, size) };
+            return Err(OsError::Io(std::io::Error::other(
+                "MAP_FIXED mmap returned an unexpected address",
+            )));
         }
         Ok(())
     }
@@ -411,6 +433,25 @@ impl PageWatch for DarwinPageWatch {
     }
 }
 
+/// `mach_timebase_info_data_t` from Darwin `<mach/mach_time.h>`.
+///
+/// Declared locally because `libc` marks its equivalent struct and functions
+/// deprecated in favor of the external `mach2` crate; Nyxia keeps the existing
+/// `libc` dependency and links these symbols from Darwin's libSystem.
+#[repr(C)]
+struct MachTimebaseInfo {
+    numer: u32,
+    denom: u32,
+}
+
+// SAFETY: both functions are C ABI symbols provided by Darwin libSystem, which is
+// linked by default on macOS targets. `mach_timebase_info` writes two `u32`
+// fields through a valid pointer; `mach_absolute_time` takes no arguments.
+unsafe extern "C" {
+    fn mach_absolute_time() -> u64;
+    fn mach_timebase_info(info: *mut MachTimebaseInfo) -> i32;
+}
+
 /// macOS Mach monotonic clock [`HostClock`] backend.
 ///
 /// `now_ticks` returns `mach_absolute_time()` ticks and `frequency_hz` derives the
@@ -430,10 +471,9 @@ impl DarwinClock {
     /// Create a [`DarwinClock`] instance querying `mach_timebase_info`.
     #[must_use]
     pub fn new() -> Self {
-        let mut info = libc::mach_timebase_info { numer: 0, denom: 0 };
-        #[allow(deprecated)]
+        let mut info = MachTimebaseInfo { numer: 0, denom: 0 };
         // SAFETY: `info` is valid writable stack storage for `mach_timebase_info`.
-        let rc = unsafe { libc::mach_timebase_info(&mut info) };
+        let rc = unsafe { mach_timebase_info(&mut info) };
         let (numer, denom) = if rc == 0 && info.numer > 0 && info.denom > 0 {
             (info.numer, info.denom)
         } else {
@@ -457,10 +497,9 @@ impl Default for DarwinClock {
 }
 
 impl HostClock for DarwinClock {
-    #[allow(deprecated)]
     fn now_ticks(&self) -> u64 {
         // SAFETY: `mach_absolute_time` takes no arguments and cannot fail.
-        unsafe { libc::mach_absolute_time() }
+        unsafe { mach_absolute_time() }
     }
 
     fn frequency_hz(&self) -> u64 {

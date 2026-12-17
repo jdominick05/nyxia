@@ -316,3 +316,11 @@ All commands must pass on Windows without changing existing `nyxia-os` Linux/Win
 - `mach_absolute_time`/`mach_timebase_info`: Apple Mach kernel clock API documentation and `libc` crate declarations.
 - `pthread_setname_np`/`pthread_getname_np` current-thread naming and `MAXTHREADNAMESIZE = 64`: Apple libpthread source and man page.
 - All code and tests for this slice are original clean-room Rust using only the existing `libc` dependency.
+
+## 10. Post-validation revision (macOS guest run)
+
+After the initial implementation (`51e5390`) was validated on the Apple Silicon macOS guest, two corrections were made in a follow-up commit:
+
+- **Decommit semantics:** on the guest, `mprotect(PROT_NONE)` + `madvise(MADV_FREE)` left previously written contents observable after a later commit/read (lazy reclaim), violating the zero-fill contract in §2.2/§4.1/§5.2. Decommit now atomically replaces the validated host-page-aligned subrange with a fresh anonymous `PROT_NONE` mapping via `mmap(addr, size, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0)`. This deterministically zero-fills on the next commit, drops this process's old backing mapping (freed once unaliased), preserves neighboring mappings and the `VirtualRegion` base/size, and leaves the range `PROT_NONE` so later `commit`/`protect` calls (including executable W^X mapping) behave like a fresh reservation. `MAP_FIXED` is used only after `validate_subrange` proves the range lies on host-page boundaries strictly inside the owned reservation; failures return `OsError::Io`. This supersedes the `MADV_FREE` decommit design in §2.2, §4.1, §4.2, §6, and §9; `madvise` is no longer used.
+- **Clock FFI:** current `libc` deprecates `mach_timebase_info` (struct and fields) and `mach_absolute_time`, producing warnings. `macos.rs` now declares a private `#[repr(C)] struct MachTimebaseInfo { numer: u32, denom: u32 }` and `unsafe extern "C"` declarations for `mach_timebase_info` and `mach_absolute_time` (provided by Darwin libSystem, linked by default), removing all deprecated `libc` Mach API use with no new dependency. The macOS clock test uses the same local FFI declarations so it compiles warning-free.
+- **Tests:** added a macOS runtime test covering decommit with neighbors plus executable protection before and after decommit.
