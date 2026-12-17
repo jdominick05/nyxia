@@ -1671,7 +1671,7 @@ fn create_thread_invokes_thread_attach_and_detach_tls_callbacks() {
         .unwrap_or_else(|e| e.into_inner())
         .clear();
 
-    let mut exe = PeBuilder::new(0x1_4000_0000, false);
+    let mut exe = PeBuilder::new(0x1_B000_0000, false);
     let iats = exe.add_imports(&[("test_hle.dll", &["record_thread_tls_event"])]);
     let record_iat = iats[0][0];
 
@@ -1742,7 +1742,7 @@ fn create_thread_invokes_thread_attach_and_detach_tls_callbacks() {
 fn load_library_handle_fallback_increments_refcount_for_loaded_guest_module() {
     use nyxia_hle::KernelContext;
 
-    let mut dll = PeBuilder::new(0x1_8000_0000, true);
+    let mut dll = PeBuilder::new(0x1_A000_0000, true);
     let dll_fn_rva = dll.write_text_at(0x000, &encode_add_imm8_stub(1));
     dll.add_exports("sub.dll", &[("sub_fn", dll_fn_rva)]);
     let dll_bytes = dll.finish();
