@@ -3108,7 +3108,11 @@ pub fn run_bench_suite(
                     render_size: [rw, rh],
                     display_size: [BENCH_WIDTH, BENCH_HEIGHT],
                     delta_time_ms: 16.67,
-                    sharpness: 0.35,
+                    sharpness: if page == BenchPage::Fsr4Fg {
+                        0.15
+                    } else {
+                        0.35
+                    },
                     reset: f_idx == 0,
                 };
                 if page == BenchPage::Fsr4Fg {
