@@ -3,7 +3,7 @@
 //! Implemented strictly from public Microsoft DirectStorage documentation.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use nyxia_vfs::{TitleVfs, VfsFileHandle};
@@ -671,6 +671,12 @@ enum QueueFlavor {
     Xbox1,
 }
 
+#[derive(Default)]
+struct QueueErrorState {
+    record: DStorageErrorRecord,
+    error_events: Vec<u64>,
+}
+
 #[repr(C)]
 struct DStorageQueueObject {
     lp_vtbl: *const c_void,
@@ -678,10 +684,9 @@ struct DStorageQueueObject {
     flavor: QueueFlavor,
     desc: DStorageQueueDesc,
     options: u64,
-    error_event: AtomicUsize,
     closed: AtomicBool,
     pending: Mutex<Vec<QueuedOp>>,
-    error_record: Mutex<DStorageErrorRecord>,
+    error_state: Mutex<QueueErrorState>,
 }
 
 unsafe fn read_utf16_z(ptr: *const u16) -> Option<String> {
@@ -818,10 +823,9 @@ unsafe fn create_queue_impl(
         flavor,
         desc: q_desc,
         options,
-        error_event: AtomicUsize::new(0),
         closed: AtomicBool::new(false),
         pending: Mutex::new(Vec::new()),
-        error_record: Mutex::new(DStorageErrorRecord::default()),
+        error_state: Mutex::new(QueueErrorState::default()),
     });
     let ptr = Box::into_raw(queue) as *mut c_void;
     // SAFETY: `ppv` is non-null and writable.
@@ -1549,13 +1553,16 @@ unsafe extern "win64" fn queue_submit(this: *mut c_void) {
                     if batch_hr == S_OK {
                         batch_hr = hr;
                     }
-                    let mut err = obj.error_record.lock().unwrap_or_else(|e| e.into_inner());
-                    if err.failure_count == 0 {
-                        err.first_failure_hresult = hr;
-                        err.first_failure_command_type = 0;
-                        err.failed_request_tag = req.cancellation_tag;
+                    let mut state = obj.error_state.lock().unwrap_or_else(|e| e.into_inner());
+                    if state.record.failure_count == 0 {
+                        state.record.first_failure_hresult = hr;
+                        state.record.first_failure_command_type = 0;
+                        state.record.failed_request_tag = req.cancellation_tag;
                     }
-                    err.failure_count = err.failure_count.saturating_add(1);
+                    state.record.failure_count = state.record.failure_count.saturating_add(1);
+                    if let Some(ctx) = KernelContext::current() {
+                        state.error_events.retain(|&h| ctx.set_event(h).is_ok());
+                    }
                 }
             }
             QueuedOp::Status { array, index } => {
@@ -1614,18 +1621,21 @@ unsafe extern "win64" fn queue_retrieve_error_record(
         return;
     }
     let obj = unsafe { &*(this as *const DStorageQueueObject) };
-    let mut err = obj.error_record.lock().unwrap_or_else(|e| e.into_inner());
+    let mut state = obj.error_state.lock().unwrap_or_else(|e| e.into_inner());
     if crate::trace::hle_trace_stderr_enabled() {
         crate::trace::record_hle_call(format!(
             "IDStorageQueue::RetrieveErrorRecord(this={:#x}, failure_count={})",
-            this as usize, err.failure_count
+            this as usize, state.record.failure_count
         ));
     }
     // SAFETY: `record` is non-null and writable.
     unsafe {
-        *record = *err;
+        *record = state.record;
     }
-    *err = DStorageErrorRecord::default();
+    state.record = DStorageErrorRecord::default();
+    if let Some(ctx) = KernelContext::current() {
+        state.error_events.retain(|&h| ctx.reset_event(h).is_ok());
+    }
 }
 
 unsafe extern "win64" fn queue_get_error_event(this: *mut c_void) -> *mut c_void {
@@ -1633,18 +1643,12 @@ unsafe extern "win64" fn queue_get_error_event(this: *mut c_void) -> *mut c_void
         return std::ptr::null_mut();
     }
     let obj = unsafe { &*(this as *const DStorageQueueObject) };
-    let existing = obj.error_event.load(Ordering::Acquire);
-    let handle = if existing != 0 {
-        existing
-    } else if let Some(ctx) = KernelContext::current() {
-        let created = ctx.create_event(true, false) as usize;
-        match obj
-            .error_event
-            .compare_exchange(0, created, Ordering::AcqRel, Ordering::Acquire)
-        {
-            Ok(_) => created,
-            Err(prev) => prev,
-        }
+    let mut state = obj.error_state.lock().unwrap_or_else(|e| e.into_inner());
+    let handle = if let Some(ctx) = KernelContext::current() {
+        let signalled = state.record.failure_count > 0;
+        let h = ctx.create_event(true, signalled);
+        state.error_events.push(h);
+        h as usize
     } else {
         0
     };

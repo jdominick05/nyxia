@@ -16,6 +16,7 @@ use nyxia_hle::dstorage::{
 };
 use nyxia_hle::gamecore::win64_game_input_create;
 use nyxia_hle::gdk::{E_NOINTERFACE, S_OK};
+use nyxia_hle::kernel::{WAIT_OBJECT_0, WAIT_TIMEOUT};
 use nyxia_hle::{
     KernelContext, clear_hle_trace, hle_trace_stderr_enabled, recent_hle_calls,
     set_hle_trace_stderr,
@@ -427,7 +428,8 @@ fn dstorage_factory_windows_vs_xbox_dispatch_and_methods() {
             let ev1 = (qx_vtbl.get_error_event)(queue_x_ptr);
             let ev2 = (qx_vtbl.get_error_event)(queue_x_ptr);
             assert!(!ev1.is_null());
-            assert_eq!(ev1, ev2);
+            assert!(!ev2.is_null());
+            assert_ne!(ev1, ev2);
             (qx_vtbl.enqueue_set_event)(queue_x_ptr, ev1);
             (qx_vtbl.submit)(queue_x_ptr);
             (qx_vtbl.close)(queue_x_ptr);
@@ -844,5 +846,172 @@ fn com_hle_tracing_zero_overhead_when_disabled_and_emits_when_enabled() {
                 "missing expected trace substring `{expected}` in {calls:#?}"
             );
         }
+    }
+}
+
+#[test]
+fn dstorage_xbox_get_error_event_signals_on_failure_and_resets_on_retrieve() {
+    let temp = TempDir::new("error-event-1");
+    let (ctx, _guard) = enter_temp_kernel(&temp);
+
+    let mut factory_ptr: *mut c_void = std::ptr::null_mut();
+    unsafe {
+        assert_eq!(
+            win64_xcrdapi_dstorage_get_factory(std::ptr::null(), &mut factory_ptr),
+            S_OK
+        );
+    }
+    let factory = unsafe { &*(factory_ptr as *const ComObject<IDStorageFactoryX2Vtbl>) };
+    let f_vtbl = unsafe { &*factory.lp_vtbl };
+
+    let desc_x = DStorageQueueDescXbox::default();
+    let mut queue_ptr: *mut c_void = std::ptr::null_mut();
+    unsafe {
+        assert_eq!(
+            (f_vtbl.create_queue)(factory_ptr, &desc_x, std::ptr::null(), &mut queue_ptr),
+            S_OK
+        );
+    }
+    let queue = unsafe { &*(queue_ptr as *const ComObject<IDStorageQueueX2Vtbl>) };
+    let q_vtbl = unsafe { &*queue.lp_vtbl };
+
+    // Call GetErrorEvent() before any failure -> starts nonsignalled (WAIT_TIMEOUT).
+    let ev = unsafe { (q_vtbl.get_error_event)(queue_ptr) };
+    assert!(!ev.is_null());
+    assert_eq!(ctx.wait_for_single_object(ev as u64, 0), WAIT_TIMEOUT);
+
+    // Submit a failing request (unsupported compression format -> E_NOTIMPL).
+    let mut dst_buf = [0u8; 16];
+    let bad_req = DStorageRequest {
+        options: DStorageRequestOptions::new(
+            DSTORAGE_REQUEST_SOURCE_MEMORY,
+            DSTORAGE_REQUEST_DESTINATION_MEMORY,
+            1,
+        ),
+        source: DStorageSource {
+            memory: DStorageSourceMemory {
+                source: std::ptr::null(),
+                size: 16,
+            },
+        },
+        destination: DStorageDestination {
+            memory: DStorageDestinationMemory {
+                buffer: dst_buf.as_mut_ptr() as *mut c_void,
+                size: 16,
+            },
+        },
+        uncompressed_size: 16,
+        cancellation_tag: 0xBAD1,
+        name: std::ptr::null(),
+    };
+    unsafe {
+        (q_vtbl.enqueue_request)(queue_ptr, &bad_req);
+        (q_vtbl.submit)(queue_ptr);
+    }
+
+    // Event is now signalled (WAIT_OBJECT_0).
+    assert_eq!(ctx.wait_for_single_object(ev as u64, 0), WAIT_OBJECT_0);
+
+    // RetrieveErrorRecord reports the failure and resets the error event.
+    let mut err_rec = DStorageErrorRecord::default();
+    unsafe {
+        (q_vtbl.retrieve_error_record)(queue_ptr, &mut err_rec);
+    }
+    assert!(err_rec.failure_count >= 1);
+    assert_eq!(err_rec.failed_request_tag, 0xBAD1);
+    assert_eq!(ctx.wait_for_single_object(ev as u64, 0), WAIT_TIMEOUT);
+
+    assert!(ctx.close_handle(ev as u64).is_ok());
+    unsafe {
+        (q_vtbl.close)(queue_ptr);
+        (q_vtbl.release)(queue_ptr);
+        (f_vtbl.release)(factory_ptr);
+    }
+}
+
+#[test]
+fn dstorage_xbox_get_error_event_presignals_pending_error_and_handles_close() {
+    let temp = TempDir::new("error-event-2");
+    let (ctx, _guard) = enter_temp_kernel(&temp);
+
+    let mut factory_ptr: *mut c_void = std::ptr::null_mut();
+    unsafe {
+        assert_eq!(
+            win64_xcrdapi_dstorage_get_factory(std::ptr::null(), &mut factory_ptr),
+            S_OK
+        );
+    }
+    let factory = unsafe { &*(factory_ptr as *const ComObject<IDStorageFactoryX2Vtbl>) };
+    let f_vtbl = unsafe { &*factory.lp_vtbl };
+
+    let desc_x = DStorageQueueDescXbox::default();
+    let mut queue_ptr: *mut c_void = std::ptr::null_mut();
+    unsafe {
+        assert_eq!(
+            (f_vtbl.create_queue)(factory_ptr, &desc_x, std::ptr::null(), &mut queue_ptr),
+            S_OK
+        );
+    }
+    let queue = unsafe { &*(queue_ptr as *const ComObject<IDStorageQueueX2Vtbl>) };
+    let q_vtbl = unsafe { &*queue.lp_vtbl };
+
+    // Submit a failing request BEFORE calling GetErrorEvent().
+    let mut dst_buf = [0u8; 8];
+    let bad_req = DStorageRequest {
+        options: DStorageRequestOptions::new(
+            DSTORAGE_REQUEST_SOURCE_MEMORY,
+            DSTORAGE_REQUEST_DESTINATION_MEMORY,
+            1,
+        ),
+        source: DStorageSource {
+            memory: DStorageSourceMemory {
+                source: std::ptr::null(),
+                size: 8,
+            },
+        },
+        destination: DStorageDestination {
+            memory: DStorageDestinationMemory {
+                buffer: dst_buf.as_mut_ptr() as *mut c_void,
+                size: 8,
+            },
+        },
+        uncompressed_size: 8,
+        cancellation_tag: 0xBAD2,
+        name: std::ptr::null(),
+    };
+    unsafe {
+        (q_vtbl.enqueue_request)(queue_ptr, &bad_req);
+        (q_vtbl.submit)(queue_ptr);
+    }
+
+    // Returned event must ALREADY be signalled (WAIT_OBJECT_0).
+    let ev1 = unsafe { (q_vtbl.get_error_event)(queue_ptr) };
+    assert!(!ev1.is_null());
+    assert_eq!(ctx.wait_for_single_object(ev1 as u64, 0), WAIT_OBJECT_0);
+
+    // Clear error record and close ev1.
+    let mut err_rec = DStorageErrorRecord::default();
+    unsafe {
+        (q_vtbl.retrieve_error_record)(queue_ptr, &mut err_rec);
+    }
+    assert_eq!(err_rec.failure_count, 1);
+    assert!(ctx.close_handle(ev1 as u64).is_ok());
+
+    // Subsequent GetErrorEvent() + failing Submit() must still signal cleanly.
+    let ev2 = unsafe { (q_vtbl.get_error_event)(queue_ptr) };
+    assert!(!ev2.is_null());
+    assert_eq!(ctx.wait_for_single_object(ev2 as u64, 0), WAIT_TIMEOUT);
+
+    unsafe {
+        (q_vtbl.enqueue_request)(queue_ptr, &bad_req);
+        (q_vtbl.submit)(queue_ptr);
+    }
+    assert_eq!(ctx.wait_for_single_object(ev2 as u64, 0), WAIT_OBJECT_0);
+
+    assert!(ctx.close_handle(ev2 as u64).is_ok());
+    unsafe {
+        (q_vtbl.close)(queue_ptr);
+        (q_vtbl.release)(queue_ptr);
+        (f_vtbl.release)(factory_ptr);
     }
 }
