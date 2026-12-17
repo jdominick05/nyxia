@@ -3,10 +3,12 @@
 //! - Default (no args): launches the portable `eframe` desktop GUI window.
 //! - `--smoke [--device N] [--validation]`: runs the headless Slice 1 Vulkan 1.3 proof.
 //! - `--homebrew-demo [--device N] [--validation] [--dump-png <path>]`: runs the clean-room D3D12 homebrew demo.
+//! - `--homebrew-3d-demo [--device N] [--validation] [--dump-png <path>]`: runs the 3D rotating-geometry temporal homebrew demo.
 //! - `--dump-ui-png <dir>`: renders deterministic showcase UI PNGs for visual regression.
 
 mod artwork;
 mod config;
+mod demo3d;
 mod headless_png;
 mod jobs;
 mod library;
@@ -14,6 +16,7 @@ mod runtime;
 mod smoke;
 mod theme;
 mod ui;
+mod upscale;
 
 use std::path::PathBuf;
 
@@ -35,7 +38,11 @@ struct Cli {
     #[arg(long = "homebrew-demo")]
     homebrew_demo: bool,
 
-    /// Vulkan physical device index to select for --smoke or --homebrew-demo.
+    /// Run the built-in 3D rotating-geometry GFX10.3 temporal homebrew demo headlessly.
+    #[arg(long = "homebrew-3d-demo")]
+    homebrew_3d_demo: bool,
+
+    /// Vulkan physical device index to select for --smoke, --homebrew-demo, or --homebrew-3d-demo.
     #[arg(long)]
     device: Option<usize>,
 
@@ -43,7 +50,7 @@ struct Cli {
     #[arg(long)]
     validation: bool,
 
-    /// Save frame 0 of --homebrew-demo as an RGBA8 PNG.
+    /// Save the final frame of --homebrew-demo or --homebrew-3d-demo as an RGBA8 PNG.
     #[arg(long = "dump-png", value_name = "PATH")]
     dump_png: Option<PathBuf>,
 
@@ -64,6 +71,14 @@ fn main() -> Result<()> {
         return runtime::run_homebrew_demo_cli(cli.device, cli.validation, cli.dump_png.as_deref());
     }
 
+    if cli.homebrew_3d_demo {
+        return demo3d::run_homebrew_3d_demo_cli(
+            cli.device,
+            cli.validation,
+            cli.dump_png.as_deref(),
+        );
+    }
+
     if let Some(dir) = cli.dump_ui_png {
         return headless_png::dump_showcase_pngs(&dir);
     }
@@ -72,18 +87,26 @@ fn main() -> Result<()> {
 }
 
 fn validate_cli(cli: &Cli) -> Result<()> {
-    let modes =
-        u8::from(cli.smoke) + u8::from(cli.homebrew_demo) + u8::from(cli.dump_ui_png.is_some());
+    let modes = u8::from(cli.smoke)
+        + u8::from(cli.homebrew_demo)
+        + u8::from(cli.homebrew_3d_demo)
+        + u8::from(cli.dump_ui_png.is_some());
     if modes > 1 {
-        bail!("--smoke, --homebrew-demo, and --dump-ui-png are mutually exclusive");
+        bail!(
+            "--smoke, --homebrew-demo, --homebrew-3d-demo, and --dump-ui-png are mutually exclusive"
+        );
     }
 
-    if !cli.smoke && !cli.homebrew_demo && (cli.device.is_some() || cli.validation) {
-        bail!("--device and --validation require --smoke or --homebrew-demo");
+    if !cli.smoke
+        && !cli.homebrew_demo
+        && !cli.homebrew_3d_demo
+        && (cli.device.is_some() || cli.validation)
+    {
+        bail!("--device and --validation require --smoke, --homebrew-demo, or --homebrew-3d-demo");
     }
 
-    if cli.dump_png.is_some() && !cli.homebrew_demo {
-        bail!("--dump-png requires --homebrew-demo");
+    if cli.dump_png.is_some() && !cli.homebrew_demo && !cli.homebrew_3d_demo {
+        bail!("--dump-png requires --homebrew-demo or --homebrew-3d-demo");
     }
 
     Ok(())

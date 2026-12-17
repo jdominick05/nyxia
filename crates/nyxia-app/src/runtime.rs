@@ -1,10 +1,11 @@
 //! Clean-room guest PE32+ runtime launcher, retail import diagnostics,
 //! and built-in D3D12 + GFX10.3 homebrew demo.
 
+use std::cell::RefCell;
 use std::fs;
 use std::mem::offset_of;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -52,6 +53,57 @@ use nyxia_hle::{ExportRegistry, KernelContext, register_kernel_exports};
 use nyxia_os::{GamepadState, HostClock, HostMemory, VirtualInput, default_clock, default_memory};
 use nyxia_vfs::{LayeredVfs, LooseDirVfs, SzvdOptions, SzvdReader, SzvdWriter, TitleVfs};
 
+use crate::demo3d::{Demo3dSettings, run_3d_session_thread};
+use crate::upscale::FrameCapMode;
+
+const fn frame_cap_to_u8(mode: FrameCapMode) -> u8 {
+    match mode {
+        FrameCapMode::Uncapped => 0,
+        FrameCapMode::Fps60 => 1,
+        FrameCapMode::Fps120 => 2,
+    }
+}
+
+const fn frame_cap_from_u8(v: u8) -> FrameCapMode {
+    match v {
+        0 => FrameCapMode::Uncapped,
+        2 => FrameCapMode::Fps120,
+        _ => FrameCapMode::Fps60,
+    }
+}
+
+thread_local! {
+    static PACED_CLOCK: RefCell<Option<(Arc<dyn HostClock>, Arc<AtomicU8>, u64)>> =
+        const { RefCell::new(None) };
+}
+
+extern "win64" fn guest_paced_sleep(_ms: u32) {
+    PACED_CLOCK.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let Some((clock, cap_atomic, next_deadline)) = guard.as_mut() else {
+            return;
+        };
+        let mode = frame_cap_from_u8(cap_atomic.load(Ordering::Acquire));
+        let interval = mode.target_interval_ns();
+        if interval == 0 {
+            return;
+        }
+        *next_deadline += interval;
+        let now = clock.now_nanos();
+        if now < *next_deadline {
+            let rem = *next_deadline - now;
+            if rem > 2_000_000 {
+                std::thread::sleep(Duration::from_nanos(rem - 2_000_000));
+            }
+            while clock.now_nanos() < *next_deadline {
+                std::hint::spin_loop();
+            }
+        } else {
+            *next_deadline = now;
+        }
+    });
+}
+
 pub const DEMO_WIDTH: u32 = 256;
 pub const DEMO_HEIGHT: u32 = 256;
 const DEMO_UAV_BYTES: u64 = (DEMO_WIDTH as u64) * (DEMO_HEIGHT as u64) * 4;
@@ -92,19 +144,78 @@ pub struct LaunchSession {
     pub logs: Arc<Mutex<Vec<String>>>,
     pub state: Arc<Mutex<RuntimeState>>,
     pub validation_errors: Arc<AtomicUsize>,
+    pub frame_cap: Arc<AtomicU8>,
+    pub demo3d_settings: Option<Arc<Mutex<Demo3dSettings>>>,
     join_handle: Option<JoinHandle<()>>,
 }
 
 impl LaunchSession {
     /// Launch the built-in clean-room D3D12 + GFX10.3 homebrew demo on a background thread.
     #[must_use]
-    pub fn start_homebrew_demo(device: Option<usize>, validation: bool) -> Self {
+    pub fn start_homebrew_demo(
+        device: Option<usize>,
+        validation: bool,
+        frame_cap_mode: FrameCapMode,
+    ) -> Self {
         Self::spawn_session(
             "Nyxia D3D12 Homebrew Demo".to_string(),
             None,
             device,
             validation,
+            frame_cap_mode,
         )
+    }
+
+    /// Launch the built-in 3D rotating-geometry GFX10.3 temporal homebrew demo.
+    #[must_use]
+    pub fn start_homebrew_3d_demo(
+        device: Option<usize>,
+        validation: bool,
+        settings: Arc<Mutex<Demo3dSettings>>,
+    ) -> Self {
+        let frame_sink = Arc::new(FrameSink::new());
+        let input_target = Arc::new(Mutex::new(None));
+        let logs = Arc::new(Mutex::new(Vec::new()));
+        let state = Arc::new(Mutex::new(RuntimeState::Starting));
+        let val_errs = Arc::new(AtomicUsize::new(0));
+        let initial_cap = settings.lock().unwrap_or_else(|p| p.into_inner()).frame_cap;
+        let frame_cap = Arc::new(AtomicU8::new(frame_cap_to_u8(initial_cap)));
+
+        let sink_bg = Arc::clone(&frame_sink);
+        let input_bg = Arc::clone(&input_target);
+        let logs_bg = Arc::clone(&logs);
+        let state_bg = Arc::clone(&state);
+        let val_bg = Arc::clone(&val_errs);
+        let settings_bg = Arc::clone(&settings);
+
+        let handle = std::thread::Builder::new()
+            .name("nyxia-3d-runtime".to_string())
+            .spawn(move || {
+                run_3d_session_thread(
+                    device,
+                    validation,
+                    None,
+                    sink_bg,
+                    input_bg,
+                    logs_bg,
+                    state_bg,
+                    val_bg,
+                    settings_bg,
+                );
+            })
+            .expect("spawn 3d temporal runtime thread");
+
+        Self {
+            title_name: "Nyxia 3D Temporal Demo".to_string(),
+            frame_sink,
+            input_target,
+            logs,
+            state,
+            validation_errors: val_errs,
+            frame_cap,
+            demo3d_settings: Some(settings),
+            join_handle: Some(handle),
+        }
     }
 
     /// Launch a library title (`.szvd` archive or loose directory) on a background thread.
@@ -114,8 +225,18 @@ impl LaunchSession {
         path: PathBuf,
         device: Option<usize>,
         validation: bool,
+        frame_cap_mode: FrameCapMode,
     ) -> Self {
-        Self::spawn_session(title_name, Some(path), device, validation)
+        Self::spawn_session(title_name, Some(path), device, validation, frame_cap_mode)
+    }
+
+    /// Update the live frame pacing mode for this running session.
+    pub fn set_frame_cap(&self, mode: FrameCapMode) {
+        self.frame_cap
+            .store(frame_cap_to_u8(mode), Ordering::Release);
+        if let Some(settings) = &self.demo3d_settings {
+            settings.lock().unwrap_or_else(|p| p.into_inner()).frame_cap = mode;
+        }
     }
 
     /// Forward a virtual gamepad state snapshot to the running guest's `VirtualInput`.
@@ -135,24 +256,28 @@ impl LaunchSession {
         title_path: Option<PathBuf>,
         device: Option<usize>,
         validation: bool,
+        frame_cap_mode: FrameCapMode,
     ) -> Self {
         let frame_sink = Arc::new(FrameSink::new());
         let input_target = Arc::new(Mutex::new(None));
         let logs = Arc::new(Mutex::new(Vec::new()));
         let state = Arc::new(Mutex::new(RuntimeState::Starting));
         let val_errs = Arc::new(AtomicUsize::new(0));
+        let frame_cap = Arc::new(AtomicU8::new(frame_cap_to_u8(frame_cap_mode)));
 
         let sink_bg = Arc::clone(&frame_sink);
         let input_bg = Arc::clone(&input_target);
         let logs_bg = Arc::clone(&logs);
         let state_bg = Arc::clone(&state);
         let val_bg = Arc::clone(&val_errs);
+        let cap_bg = Arc::clone(&frame_cap);
 
         let handle = std::thread::Builder::new()
             .name("nyxia-guest-runtime".to_string())
             .spawn(move || {
                 run_session_thread(
                     title_path, device, validation, sink_bg, input_bg, logs_bg, state_bg, val_bg,
+                    cap_bg,
                 );
             })
             .expect("spawn guest runtime thread");
@@ -164,6 +289,8 @@ impl LaunchSession {
             logs,
             state,
             validation_errors: val_errs,
+            frame_cap,
+            demo3d_settings: None,
             join_handle: Some(handle),
         }
     }
@@ -252,11 +379,12 @@ pub fn run_homebrew_demo_cli(
     let state_bg = Arc::clone(&state);
     let val_bg = Arc::clone(&val_errs);
 
+    let cap = Arc::new(AtomicU8::new(frame_cap_to_u8(FrameCapMode::Uncapped)));
     let handle = std::thread::Builder::new()
         .name("nyxia-homebrew-cli".to_string())
         .spawn(move || {
             run_session_thread(
-                None, device, validation, sink_bg, input_bg, logs_bg, state_bg, val_bg,
+                None, device, validation, sink_bg, input_bg, logs_bg, state_bg, val_bg, cap,
             );
         })
         .context("spawn headless homebrew thread")?;
@@ -327,6 +455,7 @@ fn run_session_thread(
     logs: Arc<Mutex<Vec<String>>>,
     state: Arc<Mutex<RuntimeState>>,
     val_errs: Arc<AtomicUsize>,
+    frame_cap: Arc<AtomicU8>,
 ) {
     let baseline = validation_errors();
     let res = run_session_inner(
@@ -337,6 +466,7 @@ fn run_session_thread(
         &input_target,
         &logs,
         &state,
+        &frame_cap,
     );
     let errs = validation_errors().saturating_sub(baseline);
     val_errs.store(errs, Ordering::Release);
@@ -359,6 +489,7 @@ fn run_session_thread(
     frame_sink.request_stop();
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_session_inner(
     title_path: Option<PathBuf>,
     device: Option<usize>,
@@ -367,6 +498,7 @@ fn run_session_inner(
     input_target: &Mutex<Option<Arc<VirtualInput>>>,
     logs: &Arc<Mutex<Vec<String>>>,
     state: &Arc<Mutex<RuntimeState>>,
+    frame_cap: &Arc<AtomicU8>,
 ) -> Result<()> {
     let _temp_guard: Option<TempDir>;
     let vfs: Arc<LayeredVfs> = if let Some(path) = title_path {
@@ -431,10 +563,29 @@ fn run_session_inner(
 
     let memory: Arc<dyn HostMemory> = Arc::from(default_memory());
     let clock: Arc<dyn HostClock> = Arc::from(default_clock());
-    let kernel = KernelContext::new(Arc::clone(&vfs) as Arc<dyn TitleVfs>, memory, clock);
+    let kernel = KernelContext::new(
+        Arc::clone(&vfs) as Arc<dyn TitleVfs>,
+        memory,
+        Arc::clone(&clock),
+    );
     for &(module, symbol, addr) in d3d12_export_table() {
         kernel.modules().register_export(module, symbol, addr);
     }
+    kernel.modules().register_export(
+        "kernelbase.dll",
+        "Sleep",
+        guest_paced_sleep as *const () as usize,
+    );
+    PACED_CLOCK.with(|slot| {
+        *slot.borrow_mut() = Some((Arc::clone(&clock), Arc::clone(frame_cap), clock.now_nanos()));
+    });
+    struct PacedReset;
+    impl Drop for PacedReset {
+        fn drop(&mut self) {
+            PACED_CLOCK.with(|slot| *slot.borrow_mut() = None);
+        }
+    }
+    let _paced_reset = PacedReset;
     *input_target.lock().unwrap_or_else(|p| p.into_inner()) = Some(Arc::clone(kernel.input()));
 
     let kernel_for_events = Arc::clone(&kernel);

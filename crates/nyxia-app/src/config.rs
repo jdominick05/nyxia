@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::theme::ThemeId;
+use crate::upscale::{FrameCapMode, UpscalerBackend, UpscalerQuality};
 
 /// Current portable configuration schema version.
 pub const CONFIG_VERSION: u32 = 1;
@@ -17,6 +18,10 @@ pub const CONFIG_FILENAME: &str = "nyxia-config.json";
 
 const fn default_true() -> bool {
     true
+}
+
+const fn default_sharpness() -> f32 {
+    0.35
 }
 
 /// Library display layout mode (`List` or `Grid`).
@@ -28,7 +33,7 @@ pub enum LibraryViewMode {
 }
 
 /// Persistent portable configuration for `nyxia-app`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct NyxiaConfig {
     /// Configuration schema version.
@@ -57,6 +62,21 @@ pub struct NyxiaConfig {
     pub align_4k: bool,
     /// Preferred Vulkan physical device index.
     pub selected_device: usize,
+    /// Active temporal upscaling backend.
+    #[serde(default)]
+    pub upscaler_backend: UpscalerBackend,
+    /// Active temporal upscaling quality preset.
+    #[serde(default)]
+    pub upscaler_quality: UpscalerQuality,
+    /// Contrast-preserving sharpness (`0.0..=1.0`).
+    #[serde(default = "default_sharpness")]
+    pub upscaler_sharpness: f32,
+    /// Enable FSR 3.1.5 Frame Generation when available.
+    #[serde(default)]
+    pub frame_gen_enabled: bool,
+    /// Interactive viewport frame-pacing mode.
+    #[serde(default)]
+    pub frame_cap_mode: FrameCapMode,
 }
 
 impl Default for NyxiaConfig {
@@ -74,6 +94,11 @@ impl Default for NyxiaConfig {
             default_threads: default_thread_count(),
             align_4k: false,
             selected_device: 0,
+            upscaler_backend: UpscalerBackend::default(),
+            upscaler_quality: UpscalerQuality::default(),
+            upscaler_sharpness: default_sharpness(),
+            frame_gen_enabled: false,
+            frame_cap_mode: FrameCapMode::default(),
         }
     }
 }
@@ -89,6 +114,11 @@ impl NyxiaConfig {
         }
         self.default_zstd_level = self.default_zstd_level.clamp(1, 19);
         self.default_threads = self.default_threads.clamp(1, nyxia_vfs::MAX_THREADS);
+        if !self.upscaler_sharpness.is_finite() {
+            self.upscaler_sharpness = default_sharpness();
+        } else {
+            self.upscaler_sharpness = self.upscaler_sharpness.clamp(0.0, 1.0);
+        }
     }
 }
 
@@ -235,6 +265,11 @@ mod tests {
             default_threads: 8,
             align_4k: true,
             selected_device: 1,
+            upscaler_backend: UpscalerBackend::Fsr315,
+            upscaler_quality: UpscalerQuality::Balanced,
+            upscaler_sharpness: 0.5,
+            frame_gen_enabled: true,
+            frame_cap_mode: FrameCapMode::Fps120,
         };
         save_config(&path, &cfg).expect("save config");
         let (loaded, status) = load_config(&path);
