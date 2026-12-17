@@ -1320,6 +1320,7 @@ fn windows_x64_runtime_load_library_refreshes_active_static_tls_table() {
     let entry_img = unsafe { ctx.load_module("app.exe", None).unwrap() };
     let val = unsafe { entry_img.call_entry_u64(0).unwrap() };
     assert_eq!(val, 0xCAFE_BABE);
+    unsafe { ctx.unload_modules() };
 }
 
 #[cfg(all(windows, target_arch = "x86_64"))]
@@ -1475,4 +1476,5 @@ fn windows_x64_out_of_order_guard_drop_and_cross_thread_load_library_refresh() {
     assert_eq!(ctx.wait_for_single_object(h_thread, 5_000), 0);
     assert_eq!(ctx.get_exit_code_thread(h_thread).unwrap(), 0xDEAD_BEEF);
     ctx.close_handle(h_thread).unwrap();
+    unsafe { ctx.unload_modules() };
 }

@@ -792,9 +792,12 @@ mod win_tls {
         let mut new_table = vec![std::ptr::null_mut::<u8>(); table_len].into_boxed_slice();
         if copy_slots > 0 && !old_ptr.is_null() {
             // SAFETY: `copy_slots` was bounds-checked against `ACTIVE_GUEST_TLS_LEN` or
-            // `VirtualQuery` committed region size.
+            // `VirtualQuery` committed region size; `read_unaligned` avoids UB if host
+            // `gs:[0x58]` is less than 8-byte aligned.
             unsafe {
-                std::ptr::copy_nonoverlapping(old_ptr, new_table.as_mut_ptr(), copy_slots);
+                for (i, dst) in new_table[..copy_slots].iter_mut().enumerate() {
+                    *dst = std::ptr::read_unaligned(old_ptr.add(i));
+                }
             }
         }
 
@@ -888,13 +891,12 @@ mod win_tls {
                 new_table[..active.table.len()].copy_from_slice(&active.table);
             } else if copy_slots > 0 && !old_ptr_for_copy.is_null() {
                 // SAFETY: `copy_slots` was bounds-checked against `ACTIVE_GUEST_TLS_LEN` or
-                // `VirtualQuery` committed region size.
+                // `VirtualQuery` committed region size; `read_unaligned` avoids UB if host
+                // `gs:[0x58]` is less than 8-byte aligned.
                 unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        old_ptr_for_copy,
-                        new_table.as_mut_ptr(),
-                        copy_slots,
-                    );
+                    for (i, dst) in new_table[..copy_slots].iter_mut().enumerate() {
+                        *dst = std::ptr::read_unaligned(old_ptr_for_copy.add(i));
+                    }
                 }
             }
             populate_missing_blocks(templates, &mut new_table, &mut active.blocks)?;
