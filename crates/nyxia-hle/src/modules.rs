@@ -348,7 +348,10 @@ impl ModuleManager {
                 let file_name = file_name_part(guest_path_or_name);
                 let key = normalize_module_name(file_name);
                 let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(rec) = guard.modules.get(&key) {
+                if let Some(rec) = guard.modules.get_mut(&key)
+                    && !rec.detaching
+                {
+                    rec.ref_count = rec.ref_count.saturating_add(1);
                     return Ok(rec.image.base());
                 }
                 if let Some(host_hmodule) = Self::get_or_alloc_host_handle(&mut guard, file_name) {

@@ -822,6 +822,9 @@ unsafe extern "win64" fn win64_global_memory_status_ex(lp_buffer: *mut MEMORYSTA
             ull_avail_extended_virtual: 0,
         };
     }
+    if crate::trace::hle_trace_stderr_enabled() {
+        crate::trace::record_hle_call("GlobalMemoryStatusEx() -> 1".to_string());
+    }
     1
 }
 
@@ -2628,6 +2631,9 @@ unsafe extern "win64" fn win64_get_native_system_info(lp_system_info: *mut SYSTE
             w_processor_level: 6,
             w_processor_revision: 0,
         };
+    }
+    if crate::trace::hle_trace_stderr_enabled() {
+        crate::trace::record_hle_call(format!("GetNativeSystemInfo(cpus={cpus})"));
     }
 }
 

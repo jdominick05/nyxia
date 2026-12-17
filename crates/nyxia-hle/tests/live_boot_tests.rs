@@ -1650,3 +1650,139 @@ fn system_and_windows_directory_w_exports_work() {
     let win_len = unsafe { get_win_dir(buf.as_mut_ptr(), buf.len() as u32) } as usize;
     assert_eq!(String::from_utf16_lossy(&buf[..win_len]), "C:\\Windows");
 }
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn create_thread_invokes_thread_attach_and_detach_tls_callbacks() {
+    use nyxia_hle::KernelContext;
+    use std::sync::Mutex;
+
+    static THREAD_TLS_EVENTS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+    unsafe extern "win64" fn record_thread_tls_event(code: u32) -> u64 {
+        THREAD_TLS_EVENTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(code);
+        1
+    }
+
+    THREAD_TLS_EVENTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+
+    let mut exe = PeBuilder::new(0x1_B000_0000, false);
+    let iats = exe.add_imports(&[("test_hle.dll", &["record_thread_tls_event"])]);
+    let record_iat = iats[0][0];
+
+    // TLS callback at 0x1000: logs 0x3000 | (reason & 0xFF).
+    let tls_code = encode_event_callback_stub(0x1000, record_iat, 0x3000, 1);
+    let tls_rva = exe.write_text_at(0x000, &tls_code);
+    exe.add_tls_callbacks(&[tls_rva]);
+
+    // Thread start routine at 0x1040: logs 0x4000 and returns 0x42.
+    let thread_start_rva = 0x1040u32;
+    let mut thread_code = Vec::new();
+    thread_code.extend_from_slice(&[0x48, 0x83, 0xEC, 0x28]); // sub rsp, 0x28
+    thread_code.push(0xB9); // mov ecx, 0x4000
+    thread_code.extend_from_slice(&0x4000u32.to_le_bytes());
+    let call_ip = thread_start_rva + thread_code.len() as u32 + 6;
+    thread_code.extend_from_slice(&[0xFF, 0x15]); // call [rip + disp32]
+    thread_code.extend_from_slice(&((record_iat as i32) - (call_ip as i32)).to_le_bytes());
+    thread_code.push(0xB8); // mov eax, 0x42
+    thread_code.extend_from_slice(&0x42u32.to_le_bytes());
+    thread_code.extend_from_slice(&[0x48, 0x83, 0xC4, 0x28]); // add rsp, 0x28
+    thread_code.push(0xC3); // ret
+    let start_rva = exe.write_text_at(0x040, &thread_code);
+    exe.set_entry_point(start_rva);
+    let exe_bytes = exe.finish();
+
+    let dir = TempDir::new("thread_tls_attach_detach");
+    let src = dir.path().join("src");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(src.join("app.exe"), &exe_bytes).unwrap();
+    let vfs: Arc<dyn nyxia_vfs::TitleVfs> = Arc::new(LooseDirVfs::open(&src).unwrap());
+    let mem: Arc<dyn HostMemory> = Arc::from(default_memory());
+    let clock: Arc<dyn nyxia_os::HostClock> = Arc::from(nyxia_os::default_clock());
+    let ctx = KernelContext::new(vfs, mem, clock);
+    ctx.modules().register_export(
+        "test_hle.dll",
+        "record_thread_tls_event",
+        record_thread_tls_event as *const () as usize,
+    );
+
+    let _kernel_guard = KernelContext::enter(&ctx);
+    let entry_img = unsafe { ctx.load_module("app.exe", None).unwrap() };
+    let thread_entry = entry_img.base() + start_rva as usize;
+
+    // Clear DLL_PROCESS_ATTACH event (0x3001) so we isolate the spawned thread's events.
+    {
+        let mut events = THREAD_TLS_EVENTS.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(*events, vec![0x3001]);
+        events.clear();
+    }
+
+    let (h_thread, _) = unsafe { ctx.create_thread(0, thread_entry, 0, 0).unwrap() };
+    assert_eq!(ctx.wait_for_single_object(h_thread, 5_000), 0);
+    assert_eq!(ctx.get_exit_code_thread(h_thread).unwrap(), 0x42);
+    ctx.close_handle(h_thread).unwrap();
+
+    let events = THREAD_TLS_EVENTS.lock().unwrap_or_else(|e| e.into_inner());
+    assert_eq!(
+        *events,
+        vec![0x3002, 0x4000, 0x3003],
+        "expected DLL_THREAD_ATTACH (0x3002), thread start (0x4000), DLL_THREAD_DETACH (0x3003)"
+    );
+    drop(events);
+
+    unsafe { ctx.unload_modules() };
+}
+
+#[test]
+fn load_library_handle_fallback_increments_refcount_for_loaded_guest_module() {
+    use nyxia_hle::KernelContext;
+
+    let mut dll = PeBuilder::new(0x1_A000_0000, true);
+    let dll_fn_rva = dll.write_text_at(0x000, &encode_add_imm8_stub(1));
+    dll.add_exports("sub.dll", &[("sub_fn", dll_fn_rva)]);
+    let dll_bytes = dll.finish();
+
+    let dir = TempDir::new("load_lib_fallback_refcount");
+    let src = dir.path().join("src");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(src.join("sub.dll"), &dll_bytes).unwrap();
+    let vfs: Arc<dyn nyxia_vfs::TitleVfs> = Arc::new(LooseDirVfs::open(&src).unwrap());
+    let mem: Arc<dyn HostMemory> = Arc::from(default_memory());
+    let clock: Arc<dyn nyxia_os::HostClock> = Arc::from(nyxia_os::default_clock());
+    let ctx = KernelContext::new(vfs.clone(), mem.clone(), clock);
+    let _kernel_guard = KernelContext::enter(&ctx);
+
+    let sub_img = unsafe { ctx.load_module("sub.dll", None).unwrap() };
+    assert_eq!(
+        ctx.modules().module_metadata("sub.dll").unwrap().ref_count,
+        1
+    );
+
+    // A non-existent path with the same filename hits the NotFound fallback branch.
+    let h_fallback = unsafe {
+        ctx.modules()
+            .load_library_handle(&*vfs, &mem, "C:\\Missing\\Dir\\sub.dll", None)
+            .unwrap()
+    };
+    assert_eq!(h_fallback, sub_img.base());
+    assert_eq!(
+        ctx.modules().module_metadata("sub.dll").unwrap().ref_count,
+        2
+    );
+
+    // First FreeLibrary must decrement refcount without unloading the module.
+    assert!(unsafe { ctx.modules().free_library(sub_img.base()).unwrap() });
+    assert_eq!(
+        ctx.modules().module_metadata("sub.dll").unwrap().ref_count,
+        1
+    );
+
+    // Second FreeLibrary unloads it cleanly.
+    assert!(unsafe { ctx.modules().free_library(sub_img.base()).unwrap() });
+    assert!(ctx.modules().module_metadata("sub.dll").is_none());
+}

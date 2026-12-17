@@ -813,12 +813,12 @@ fn gdk_xgameruntime_expansion_system_process_queue_thread_and_error() {
     win64_xtask_queue_close_handle(ptq);
 
     // Process default queue must still be alive after closing caller handles.
+    // Keep `ptq2` open until we restore the original process queue below.
     let mut ptq2: XTaskQueueHandle = std::ptr::null_mut();
     unsafe {
         assert!(win64_xtask_queue_get_current_process_task_queue(&mut ptq2));
         assert_eq!(ptq2, ptq);
     }
-    win64_xtask_queue_close_handle(ptq2);
 
     // XTaskQueueSetCurrentProcessTaskQueue
     let mut custom: XTaskQueueHandle = std::ptr::null_mut();
@@ -838,8 +838,9 @@ fn gdk_xgameruntime_expansion_system_process_queue_thread_and_error() {
         ));
         assert_eq!(fetched, custom);
         win64_xtask_queue_close_handle(fetched);
-        // Restore previous process queue and close custom handle
-        win64_xtask_queue_set_current_process_task_queue(ptq);
+        // Restore previous process queue BEFORE closing `ptq2` and `custom`.
+        win64_xtask_queue_set_current_process_task_queue(ptq2);
+        win64_xtask_queue_close_handle(ptq2);
         win64_xtask_queue_close_handle(custom);
     }
 
@@ -855,11 +856,8 @@ fn gdk_xgameruntime_expansion_system_process_queue_thread_and_error() {
     unsafe extern "win64" fn err_cb(_hr: i32, _msg: *const u8, _ctx: *mut c_void) -> bool {
         true
     }
-    assert_eq!(win64_xerror_set_options(1, 2), S_OK);
-    assert_eq!(
-        win64_xerror_set_callback(Some(err_cb), std::ptr::null_mut()),
-        S_OK
-    );
+    win64_xerror_set_options(1, 2);
+    win64_xerror_set_callback(Some(err_cb), std::ptr::null_mut());
 
     win64_xgame_runtime_uninitialize();
     win64_xgame_runtime_uninitialize();

@@ -2982,6 +2982,9 @@ pub mod abi {
         } else {
             set_last_error(ERROR_SUCCESS);
         }
+        if crate::trace::hle_trace_stderr_enabled() {
+            crate::trace::record_hle_call(format!("TlsAlloc() -> {idx:#x}"));
+        }
         idx
     }
 
@@ -3583,6 +3586,9 @@ pub mod abi {
         let Some(ctx) = active_ctx() else {
             return b"\0".as_ptr();
         };
+        if crate::trace::hle_trace_stderr_enabled() {
+            crate::trace::record_hle_call("GetCommandLineA()".to_string());
+        }
         ctx.command_line_a.as_ptr()
     }
 
@@ -3592,6 +3598,9 @@ pub mod abi {
         let Some(ctx) = active_ctx() else {
             return EMPTY.as_ptr();
         };
+        if crate::trace::hle_trace_stderr_enabled() {
+            crate::trace::record_hle_call("GetCommandLineW()".to_string());
+        }
         ctx.command_line_w.as_ptr()
     }
 
@@ -3909,13 +3918,20 @@ pub mod abi {
             return u32::MAX;
         };
         let mut slots = ctx.fls_callbacks.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((idx, slot)) = slots.iter_mut().enumerate().find(|(_, s)| s.is_none()) {
+        let idx = if let Some((idx, slot)) = slots.iter_mut().enumerate().find(|(_, s)| s.is_none())
+        {
             *slot = Some(lp_callback);
-            return idx as u32;
+            idx as u32
+        } else {
+            let idx = slots.len();
+            slots.push(Some(lp_callback));
+            idx as u32
+        };
+        drop(slots);
+        if crate::trace::hle_trace_stderr_enabled() {
+            crate::trace::record_hle_call(format!("FlsAlloc(cb={lp_callback:#x}) -> {idx:#x}"));
         }
-        let idx = slots.len();
-        slots.push(Some(lp_callback));
-        idx as u32
+        idx
     }
 
     /// Win64 ABI thunk for `kernel32!FlsFree`.
@@ -4350,9 +4366,11 @@ pub mod abi {
             let addr = lp_module_name as usize;
             // SAFETY: `ph_module` is non-null and writable.
             let (ok, base) = unsafe { get_module_handle_from_address(addr, ph_module) };
-            crate::trace::record_hle_call(format!(
-                "GetModuleHandleExA(flags={dw_flags:#x}, addr={addr:#x}) -> {ok} (base={base:#x})"
-            ));
+            if crate::trace::hle_trace_stderr_enabled() {
+                crate::trace::record_hle_call(format!(
+                    "GetModuleHandleExA(flags={dw_flags:#x}, addr={addr:#x}) -> {ok} (base={base:#x})"
+                ));
+            }
             return ok;
         }
         // SAFETY: caller guarantees `lp_module_name` is null or valid ASCII C string.
@@ -4360,9 +4378,11 @@ pub mod abi {
         // SAFETY: `ph_module` is non-null and writable.
         unsafe { *ph_module = h };
         let ok = i32::from(h != 0);
-        crate::trace::record_hle_call(format!(
-            "GetModuleHandleExA(flags={dw_flags:#x}) -> {ok} (base={h:#x})"
-        ));
+        if crate::trace::hle_trace_stderr_enabled() {
+            crate::trace::record_hle_call(format!(
+                "GetModuleHandleExA(flags={dw_flags:#x}) -> {ok} (base={h:#x})"
+            ));
+        }
         ok
     }
 
@@ -4384,9 +4404,11 @@ pub mod abi {
             let addr = lp_module_name as usize;
             // SAFETY: `ph_module` is non-null and writable.
             let (ok, base) = unsafe { get_module_handle_from_address(addr, ph_module) };
-            crate::trace::record_hle_call(format!(
-                "GetModuleHandleExW(flags={dw_flags:#x}, addr={addr:#x}) -> {ok} (base={base:#x})"
-            ));
+            if crate::trace::hle_trace_stderr_enabled() {
+                crate::trace::record_hle_call(format!(
+                    "GetModuleHandleExW(flags={dw_flags:#x}, addr={addr:#x}) -> {ok} (base={base:#x})"
+                ));
+            }
             return ok;
         }
         // SAFETY: caller guarantees `lp_module_name` is null or valid UTF-16 string.
@@ -4394,9 +4416,11 @@ pub mod abi {
         // SAFETY: `ph_module` is non-null and writable.
         unsafe { *ph_module = h };
         let ok = i32::from(h != 0);
-        crate::trace::record_hle_call(format!(
-            "GetModuleHandleExW(flags={dw_flags:#x}) -> {ok} (base={h:#x})"
-        ));
+        if crate::trace::hle_trace_stderr_enabled() {
+            crate::trace::record_hle_call(format!(
+                "GetModuleHandleExW(flags={dw_flags:#x}) -> {ok} (base={h:#x})"
+            ));
+        }
         ok
     }
 

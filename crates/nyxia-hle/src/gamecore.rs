@@ -694,7 +694,7 @@ static XMEM_STATE: LazyLock<Mutex<XMemState>> = LazyLock::new(|| {
     })
 });
 
-unsafe extern "win64" fn win64_xmem_alloc(size: usize, _attributes: u64) -> *mut c_void {
+fn xmem_alloc_inner(size: usize) -> *mut c_void {
     let actual = size.max(1);
     let Ok(layout) = Layout::from_size_align(actual, XMEM_ALIGNMENT) else {
         return std::ptr::null_mut();
@@ -709,6 +709,14 @@ unsafe extern "win64" fn win64_xmem_alloc(size: usize, _attributes: u64) -> *mut
     guard.allocated_virtual_bytes = guard.allocated_virtual_bytes.saturating_add(actual as u64);
     guard.update_peak();
     ptr as *mut c_void
+}
+
+unsafe extern "win64" fn win64_xmem_alloc(size: usize, _attributes: u64) -> *mut c_void {
+    let ptr = xmem_alloc_inner(size);
+    if !ptr.is_null() && crate::trace::hle_trace_stderr_enabled() {
+        crate::trace::record_hle_call(format!("XMemAlloc(size={size}) -> {:#x}", ptr as usize));
+    }
+    ptr
 }
 
 unsafe extern "win64" fn win64_xmem_free(address: *mut c_void, _attributes: u64) {
@@ -794,8 +802,8 @@ unsafe extern "win64" fn win64_xmem_map_physical_pages(
     } else if let Some(ctx) = KernelContext::current() {
         ctx.virtual_alloc(0, total_size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) as *mut c_void
     } else {
-        // SAFETY: fallback aligned allocation when no KernelContext is active.
-        unsafe { win64_xmem_alloc(total_size, 0) }
+        // Fallback aligned allocation without `XMemAlloc` trace double-logging.
+        xmem_alloc_inner(total_size)
     };
     if !mapped.is_null() {
         let mut guard = XMEM_STATE.lock().unwrap_or_else(|e| e.into_inner());
@@ -847,11 +855,23 @@ unsafe extern "win64" fn win64_xmem_virtual_alloc(
         };
         let ptr = ctx.virtual_alloc(preferred, dw_size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
         if ptr != 0 {
+            if crate::trace::hle_trace_stderr_enabled() {
+                crate::trace::record_hle_call(format!(
+                    "XMemVirtualAlloc(size={dw_size}) -> {ptr:#x}"
+                ));
+            }
             return ptr as *mut c_void;
         }
     }
-    // SAFETY: fallback to tracked XMem allocation.
-    unsafe { win64_xmem_alloc(dw_size, 0) }
+    // Fallback to tracked XMem allocation without `XMemAlloc` trace double-logging.
+    let ptr = xmem_alloc_inner(dw_size);
+    if crate::trace::hle_trace_stderr_enabled() {
+        crate::trace::record_hle_call(format!(
+            "XMemVirtualAlloc(size={dw_size}) -> {:#x}",
+            ptr as usize
+        ));
+    }
+    ptr
 }
 
 /// Win64 `MEMORY_BASIC_INFORMATION` (`#[repr(C)]`, 48 bytes).
@@ -941,6 +961,10 @@ unsafe extern "win64" fn win64_xmem_get_working_set_statistics(
             active_physical_pages: guard.physical_pages.len() as u64,
             active_mappings: guard.mappings.len() as u64,
         };
+    }
+    drop(guard);
+    if crate::trace::hle_trace_stderr_enabled() {
+        crate::trace::record_hle_call("XMemGetWorkingSetStatistics() -> S_OK".to_string());
     }
     S_OK
 }
