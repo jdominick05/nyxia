@@ -28,7 +28,8 @@ use crate::com::{
 use crate::dxgi::DXGI_ERROR_NOT_FOUND;
 use crate::exports::GuestVirtualAllocation;
 use crate::types::{
-    D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_QUEUE_DESC, D3D12_HEAP_DESC,
+    D3D12_BARRIER_LAYOUT, D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_QUEUE_DESC,
+    D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_HEAP_DESC, D3D12_RESOURCE_DESC, D3D12_SAMPLER_DESC2,
     D3D12_SHADER_CACHE_SESSION_DESC,
 };
 
@@ -455,6 +456,245 @@ pub fn trace_xbox_create_command_queue(
     );
 }
 
+/// Format one `CreateReservedResource2` (slot 78) trace line.
+///
+/// `this` is opaque; `desc`, `riid`, and the presence flags are copied scalar values.
+#[must_use]
+pub fn format_create_reserved_resource2_trace(
+    this: *mut c_void,
+    desc: Option<D3D12_RESOURCE_DESC>,
+    layout: D3D12_BARRIER_LAYOUT,
+    clear_present: bool,
+    protected_present: bool,
+    num_castable_formats: u32,
+    riid: Option<GUID>,
+    capability_probe: bool,
+    backing: &'static str,
+    hr: HRESULT,
+) -> String {
+    let desc_desc = match desc {
+        Some(d) => format!(
+            "desc={{dimension={}, width={}, height={}, depthOrArraySize={}, mipLevels={}, format={}, layout={}, flags={:#x}}}",
+            d.dimension,
+            d.width,
+            d.height,
+            d.depth_or_array_size,
+            d.mip_levels,
+            d.format,
+            d.layout,
+            d.flags
+        ),
+        None => "desc=none".to_string(),
+    };
+    let riid_desc = match riid {
+        Some(guid) => format!(
+            "riid={} bytes={}",
+            format_iid(Some(&guid)),
+            format_iid_bytes(Some(guid_to_bytes(&guid)))
+        ),
+        None => "riid=null".to_string(),
+    };
+    format!(
+        "[nyxia-d3d12] CreateReservedResource2(this={this:p}, {desc_desc}, layout={layout}, clear={}, protected={}, castableFormats={num_castable_formats}, {riid_desc}, probe={capability_probe}, backing={backing}) -> hr={}",
+        if clear_present { "present" } else { "null" },
+        if protected_present { "present" } else { "null" },
+        format_hr(hr)
+    )
+}
+
+/// Emit one `CreateReservedResource2` trace line (capped at 64 per process).
+///
+/// The disabled path returns before formatting, touching atomics, or allocating.
+pub fn trace_create_reserved_resource2(
+    this: *mut c_void,
+    desc: Option<D3D12_RESOURCE_DESC>,
+    layout: D3D12_BARRIER_LAYOUT,
+    clear_present: bool,
+    protected_present: bool,
+    num_castable_formats: u32,
+    riid: Option<GUID>,
+    capability_probe: bool,
+    backing: &'static str,
+    hr: HRESULT,
+) {
+    if !d3d12_trace_enabled() {
+        return;
+    }
+    static EMITTED: AtomicU32 = AtomicU32::new(0);
+    if EMITTED.fetch_add(1, Ordering::Relaxed) >= 64 {
+        return;
+    }
+    eprintln!(
+        "{}",
+        format_create_reserved_resource2_trace(
+            this,
+            desc,
+            layout,
+            clear_present,
+            protected_present,
+            num_castable_formats,
+            riid,
+            capability_probe,
+            backing,
+            hr
+        )
+    );
+}
+
+/// Format one `CreateSampler2` (slot 79) trace line.
+///
+/// `desc` is the copied `D3D12_SAMPLER_DESC2` value (floats rendered as bit patterns for
+/// deterministic output); `dest` is the raw destination CPU handle value.
+#[must_use]
+pub fn format_create_sampler2_trace(
+    this: *mut c_void,
+    desc: Option<D3D12_SAMPLER_DESC2>,
+    dest: D3D12_CPU_DESCRIPTOR_HANDLE,
+    status: &'static str,
+) -> String {
+    let desc_desc = match desc {
+        Some(d) => {
+            let bits = d.border_color.bit_patterns();
+            format!(
+                "desc={{filter={:#x}, u={}, v={}, w={}, biasBits={:#x}, maxAniso={}, compare={}, borderBits=[{:#x},{:#x},{:#x},{:#x}], minLodBits={:#x}, maxLodBits={:#x}, flags={:#x}}}",
+                d.filter,
+                d.address_u,
+                d.address_v,
+                d.address_w,
+                d.mip_lod_bias.to_bits(),
+                d.max_anisotropy,
+                d.comparison_func,
+                bits[0],
+                bits[1],
+                bits[2],
+                bits[3],
+                d.min_lod.to_bits(),
+                d.max_lod.to_bits(),
+                d.flags
+            )
+        }
+        None => "desc=none".to_string(),
+    };
+    format!(
+        "[nyxia-d3d12] CreateSampler2(this={this:p}, {desc_desc}, dest={:#x}, status={status})",
+        dest.ptr
+    )
+}
+
+/// Emit one `CreateSampler2` trace line (capped at 64 per process).
+///
+/// The disabled path returns before formatting, touching atomics, or allocating.
+pub fn trace_create_sampler2(
+    this: *mut c_void,
+    desc: Option<D3D12_SAMPLER_DESC2>,
+    dest: D3D12_CPU_DESCRIPTOR_HANDLE,
+    status: &'static str,
+) {
+    if !d3d12_trace_enabled() {
+        return;
+    }
+    static EMITTED: AtomicU32 = AtomicU32::new(0);
+    if EMITTED.fetch_add(1, Ordering::Relaxed) >= 64 {
+        return;
+    }
+    eprintln!("{}", format_create_sampler2_trace(this, desc, dest, status));
+}
+
+/// Format one Xbox-origin slot-78 `SetFrameIntervalX` trace line.
+///
+/// The observed console call shape is `(pOutput, PeriodMicroseconds, MaxFrameLatency, Flags)`;
+/// `output_present` records whether the opaque output pointer is non-null.
+#[must_use]
+pub fn format_xbox_set_frame_interval_x_trace(
+    this: *mut c_void,
+    output_present: bool,
+    period_us: u32,
+    max_frame_latency: u32,
+    flags: u32,
+    hr: HRESULT,
+) -> String {
+    format!(
+        "[nyxia-d3d12] SetFrameIntervalX(this={this:p}, output={}, periodUs={period_us}, maxFrameLatency={max_frame_latency}, flags={flags:#x}) -> hr={}",
+        if output_present { "present" } else { "null" },
+        format_hr(hr)
+    )
+}
+
+/// Emit one Xbox-origin slot-78 `SetFrameIntervalX` trace line (capped at 64 per process).
+///
+/// The disabled path returns before formatting, touching atomics, or allocating.
+pub fn trace_xbox_set_frame_interval_x(
+    this: *mut c_void,
+    output_present: bool,
+    period_us: u32,
+    max_frame_latency: u32,
+    flags: u32,
+    hr: HRESULT,
+) {
+    if !d3d12_trace_enabled() {
+        return;
+    }
+    static EMITTED: AtomicU32 = AtomicU32::new(0);
+    if EMITTED.fetch_add(1, Ordering::Relaxed) >= 64 {
+        return;
+    }
+    eprintln!(
+        "{}",
+        format_xbox_set_frame_interval_x_trace(
+            this,
+            output_present,
+            period_us,
+            max_frame_latency,
+            flags,
+            hr
+        )
+    );
+}
+
+/// Format one Xbox-origin slot-79 `ScheduleFrameEventX` trace line.
+///
+/// The observed console call shape is `(Event, DelayMicroseconds, hEvent, Flags)`;
+/// `handle_present` records whether the opaque event handle pointer is non-null.
+#[must_use]
+pub fn format_xbox_schedule_frame_event_x_trace(
+    this: *mut c_void,
+    event: u32,
+    delay_us: u32,
+    handle_present: bool,
+    flags: u32,
+    hr: HRESULT,
+) -> String {
+    format!(
+        "[nyxia-d3d12] ScheduleFrameEventX(this={this:p}, event={event}, delayUs={delay_us}, handle={}, flags={flags:#x}) -> hr={}",
+        if handle_present { "present" } else { "null" },
+        format_hr(hr)
+    )
+}
+
+/// Emit one Xbox-origin slot-79 `ScheduleFrameEventX` trace line (capped at 64 per process).
+///
+/// The disabled path returns before formatting, touching atomics, or allocating.
+pub fn trace_xbox_schedule_frame_event_x(
+    this: *mut c_void,
+    event: u32,
+    delay_us: u32,
+    handle_present: bool,
+    flags: u32,
+    hr: HRESULT,
+) {
+    if !d3d12_trace_enabled() {
+        return;
+    }
+    static EMITTED: AtomicU32 = AtomicU32::new(0);
+    if EMITTED.fetch_add(1, Ordering::Relaxed) >= 64 {
+        return;
+    }
+    eprintln!(
+        "{}",
+        format_xbox_schedule_frame_event_x_trace(this, event, delay_us, handle_present, flags, hr)
+    );
+}
+
 /// Emit one `QueryInterface` trace line (capped at 128 per process).
 ///
 /// Successful `IID_IUnknown` queries are skipped to reduce noise.
@@ -759,5 +999,203 @@ mod tests {
         for (iid, name) in cases {
             assert_eq!(iid_name(&iid), Some(name));
         }
+    }
+
+    #[test]
+    fn create_reserved_resource2_trace_formats_all_field_categories() {
+        use crate::types::{
+            D3D12_BARRIER_LAYOUT_RENDER_TARGET, D3D12_BARRIER_LAYOUT_UNDEFINED,
+            D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE,
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+        };
+
+        let this = 0x1000usize as *mut c_void;
+        let desc = D3D12_RESOURCE_DESC {
+            dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            alignment: 0,
+            width: 256,
+            height: 128,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            sample_desc: crate::types::DXGI_SAMPLE_DESC {
+                count: 1,
+                quality: 0,
+            },
+            layout: D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE,
+            flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        };
+        let line = format_create_reserved_resource2_trace(
+            this,
+            Some(desc),
+            D3D12_BARRIER_LAYOUT_RENDER_TARGET,
+            true,
+            false,
+            0,
+            Some(IID_ID3D12RESOURCE),
+            false,
+            "sparse",
+            S_OK,
+        );
+        assert_eq!(
+            line,
+            "[nyxia-d3d12] CreateReservedResource2(this=0x1000, desc={dimension=3, width=256, height=128, depthOrArraySize=1, mipLevels=1, format=28, layout=2, flags=0x1}, layout=2, clear=present, protected=null, castableFormats=0, riid=ID3D12Resource {696442be-a72e-4059-bc79-5b5c98040fad} bytes=be4264692ea75940bc795b5c98040fad, probe=false, backing=sparse) -> hr=0x00000000 (S_OK)"
+        );
+
+        let none_line = format_create_reserved_resource2_trace(
+            std::ptr::null_mut(),
+            None,
+            D3D12_BARRIER_LAYOUT_UNDEFINED,
+            false,
+            true,
+            3,
+            None,
+            true,
+            "none",
+            E_NOTIMPL,
+        );
+        assert_eq!(
+            none_line,
+            "[nyxia-d3d12] CreateReservedResource2(this=0x0, desc=none, layout=4294967295, clear=null, protected=present, castableFormats=3, riid=null, probe=true, backing=none) -> hr=0x80004001 (E_NOTIMPL)"
+        );
+
+        let bogus = GUID::new(0x0123_4567, 0x89ab, 0xcdef, [1, 2, 3, 4, 5, 6, 7, 8]);
+        let unknown_line = format_create_reserved_resource2_trace(
+            this,
+            None,
+            D3D12_BARRIER_LAYOUT_UNDEFINED,
+            false,
+            false,
+            0,
+            Some(bogus),
+            false,
+            "dense-fallback",
+            E_INVALIDARG,
+        );
+        assert_eq!(
+            unknown_line,
+            "[nyxia-d3d12] CreateReservedResource2(this=0x1000, desc=none, layout=4294967295, clear=null, protected=null, castableFormats=0, riid=unknown {01234567-89ab-cdef-0102-030405060708} bytes=67452301ab89efcd0102030405060708, probe=false, backing=dense-fallback) -> hr=0x80070057 (E_INVALIDARG)"
+        );
+
+        for (backing, hr, hr_text) in [
+            ("sparse", E_OUTOFMEMORY, "0x8007000e (E_OUTOFMEMORY)"),
+            ("none", E_NOINTERFACE, "0x80004002 (E_NOINTERFACE)"),
+            ("dense-fallback", E_FAIL, "0x80004005 (E_FAIL)"),
+        ] {
+            let line = format_create_reserved_resource2_trace(
+                this,
+                None,
+                D3D12_BARRIER_LAYOUT_UNDEFINED,
+                false,
+                false,
+                0,
+                None,
+                false,
+                backing,
+                hr,
+            );
+            assert!(line.contains(&format!("backing={backing})")));
+            assert!(line.ends_with(&format!("-> hr={hr_text}")));
+        }
+    }
+
+    #[test]
+    fn create_sampler2_trace_formats_all_statuses_and_missing_desc() {
+        use crate::types::{
+            D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_SAMPLER_BORDER_COLOR, D3D12_SAMPLER_DESC2,
+        };
+
+        let this = 0x1000usize as *mut c_void;
+        let dest = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: 0x1_0000_0020 };
+        let desc = D3D12_SAMPLER_DESC2 {
+            border_color: D3D12_SAMPLER_BORDER_COLOR::from_floats([0.0, 0.0, 0.0, 0.0]),
+            ..D3D12_SAMPLER_DESC2::default()
+        };
+        let line = format_create_sampler2_trace(this, Some(desc), dest, "written");
+        assert_eq!(
+            line,
+            "[nyxia-d3d12] CreateSampler2(this=0x1000, desc={filter=0x15, u=1, v=1, w=1, biasBits=0x0, maxAniso=1, compare=8, borderBits=[0x0,0x0,0x0,0x0], minLodBits=0x0, maxLodBits=0x7f7fffff, flags=0x0}, dest=0x100000020, status=written)"
+        );
+
+        let none_line =
+            format_create_sampler2_trace(std::ptr::null_mut(), None, dest, "skipped-null-desc");
+        assert_eq!(
+            none_line,
+            "[nyxia-d3d12] CreateSampler2(this=0x0, desc=none, dest=0x100000020, status=skipped-null-desc)"
+        );
+
+        for status in [
+            "written",
+            "skipped-invalid-device",
+            "skipped-invalid-handle",
+            "skipped-null-desc",
+            "skipped-unsupported-desc",
+            "skipped-unsupported-feature",
+            "skipped-invalid",
+            "skipped-unsupported",
+            "skipped-out-of-range",
+            "skipped-host-error",
+        ] {
+            let line = format_create_sampler2_trace(this, None, dest, status);
+            assert!(line.ends_with(&format!("status={status})")));
+        }
+    }
+
+    #[test]
+    fn xbox_frame_pacing_trace_formats_synthetic_values() {
+        let this = 0x1000usize as *mut c_void;
+        assert_eq!(
+            format_xbox_set_frame_interval_x_trace(this, false, 16667, 2, 0, S_OK),
+            "[nyxia-d3d12] SetFrameIntervalX(this=0x1000, output=null, periodUs=16667, maxFrameLatency=2, flags=0x0) -> hr=0x00000000 (S_OK)"
+        );
+        assert_eq!(
+            format_xbox_set_frame_interval_x_trace(
+                std::ptr::null_mut(),
+                true,
+                0,
+                0,
+                1,
+                E_INVALIDARG
+            ),
+            "[nyxia-d3d12] SetFrameIntervalX(this=0x0, output=present, periodUs=0, maxFrameLatency=0, flags=0x1) -> hr=0x80070057 (E_INVALIDARG)"
+        );
+        assert_eq!(
+            format_xbox_schedule_frame_event_x_trace(this, 0, 0, false, 0, S_OK),
+            "[nyxia-d3d12] ScheduleFrameEventX(this=0x1000, event=0, delayUs=0, handle=null, flags=0x0) -> hr=0x00000000 (S_OK)"
+        );
+        assert_eq!(
+            format_xbox_schedule_frame_event_x_trace(
+                std::ptr::null_mut(),
+                2,
+                5,
+                true,
+                3,
+                E_NOTIMPL
+            ),
+            "[nyxia-d3d12] ScheduleFrameEventX(this=0x0, event=2, delayUs=5, handle=present, flags=0x3) -> hr=0x80004001 (E_NOTIMPL)"
+        );
+
+        // Disabled (or capped) trace entry points must be safe no-ops with synthetic values.
+        trace_create_reserved_resource2(
+            this,
+            None,
+            crate::types::D3D12_BARRIER_LAYOUT_UNDEFINED,
+            false,
+            false,
+            0,
+            None,
+            false,
+            "none",
+            S_OK,
+        );
+        trace_create_sampler2(
+            this,
+            None,
+            crate::types::D3D12_CPU_DESCRIPTOR_HANDLE { ptr: 0 },
+            "skipped-invalid-device",
+        );
+        trace_xbox_set_frame_interval_x(this, false, 16667, 2, 0, S_OK);
+        trace_xbox_schedule_frame_event_x(this, 0, 0, false, 0, S_OK);
     }
 }
