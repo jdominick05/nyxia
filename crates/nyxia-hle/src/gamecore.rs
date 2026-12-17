@@ -1,0 +1,1433 @@
+//! Clean-room Xbox GDK / GameCore HLE (`xcrdapi`, `gameinput`, `xmem`, `d3d12_xs`, `xg_xs`).
+//!
+//! Implemented strictly from public Microsoft GDK / Direct3D12 / GameInput documentation.
+
+use std::alloc::{Layout, alloc_zeroed, dealloc};
+use std::collections::{HashMap, HashSet};
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{LazyLock, Mutex};
+use std::time::Instant;
+
+use nyxia_os::GamepadState;
+
+use crate::dstorage::{E_NOTIMPL, win64_dstorage_get_factory};
+use crate::exports::ExportRegistry;
+use crate::gdk::{E_INVALIDARG, E_POINTER, S_OK};
+use crate::kernel::{KernelContext, MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE};
+
+const GAMEINPUT_E_READING_NOT_FOUND: i32 = 0x838A_0001u32 as i32;
+const GAMEINPUT_E_DEVICE_NOT_FOUND: i32 = 0x838A_0002u32 as i32;
+
+const XMEM_PAGE_SIZE_DEFAULT: usize = 65_536; // 64 KiB
+const XMEM_ALIGNMENT: usize = 64;
+
+static PROCESS_START: LazyLock<Instant> = LazyLock::new(Instant::now);
+
+// ============================================================================
+// GameInput (`gameinput.dll` — `GameInputCreate` + `Ordinal(#1)`)
+// ============================================================================
+
+/// Clean-room `GameInputGamepadState` (`#[repr(C)]`, 28 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct GameInputGamepadState {
+    /// Bitmask of `GameInputGamepadButtons`.
+    pub buttons: u32,
+    /// Left trigger `[0.0, 1.0]`.
+    pub left_trigger: f32,
+    /// Right trigger `[0.0, 1.0]`.
+    pub right_trigger: f32,
+    /// Left thumbstick X `[-1.0, 1.0]`.
+    pub left_thumbstick_x: f32,
+    /// Left thumbstick Y `[-1.0, 1.0]`.
+    pub left_thumbstick_y: f32,
+    /// Right thumbstick X `[-1.0, 1.0]`.
+    pub right_thumbstick_x: f32,
+    /// Right thumbstick Y `[-1.0, 1.0]`.
+    pub right_thumbstick_y: f32,
+}
+
+#[repr(C)]
+struct IGameInputVtbl {
+    query_interface: unsafe extern "win64" fn(*mut c_void, *const u8, *mut *mut c_void) -> i32,
+    add_ref: unsafe extern "win64" fn(*mut c_void) -> u32,
+    release: unsafe extern "win64" fn(*mut c_void) -> u32,
+    get_current_timestamp: unsafe extern "win64" fn(*mut c_void) -> u64,
+    get_current_reading:
+        unsafe extern "win64" fn(*mut c_void, u32, *mut c_void, *mut *mut c_void) -> i32,
+    get_next_reading: unsafe extern "win64" fn(
+        *mut c_void,
+        *mut c_void,
+        u32,
+        *mut c_void,
+        *mut *mut c_void,
+    ) -> i32,
+    get_previous_reading: unsafe extern "win64" fn(
+        *mut c_void,
+        *mut c_void,
+        u32,
+        *mut c_void,
+        *mut *mut c_void,
+    ) -> i32,
+    get_temporal_reading:
+        unsafe extern "win64" fn(*mut c_void, u64, *mut c_void, *mut *mut c_void) -> i32,
+    register_reading_callback: unsafe extern "win64" fn(
+        *mut c_void,
+        *mut c_void,
+        u32,
+        f32,
+        *mut c_void,
+        usize,
+        *mut u64,
+    ) -> i32,
+    register_device_callback: unsafe extern "win64" fn(
+        *mut c_void,
+        *mut c_void,
+        u32,
+        u32,
+        u32,
+        *mut c_void,
+        usize,
+        *mut u64,
+    ) -> i32,
+    register_system_button_callback: unsafe extern "win64" fn(
+        *mut c_void,
+        *mut c_void,
+        u32,
+        *mut c_void,
+        usize,
+        *mut u64,
+    ) -> i32,
+    register_keyboard_layout_callback:
+        unsafe extern "win64" fn(*mut c_void, *mut c_void, *mut c_void, usize, *mut u64) -> i32,
+    stop_callback: unsafe extern "win64" fn(*mut c_void, u64),
+    unregister_callback: unsafe extern "win64" fn(*mut c_void, u64, u64) -> bool,
+    create_dispatcher: unsafe extern "win64" fn(*mut c_void, *mut *mut c_void) -> i32,
+    create_aggregate_device: unsafe extern "win64" fn(*mut c_void, u32, *mut *mut c_void) -> i32,
+    find_device_from_id: unsafe extern "win64" fn(*mut c_void, *const u8, *mut *mut c_void) -> i32,
+    find_device_from_object:
+        unsafe extern "win64" fn(*mut c_void, *mut c_void, *mut *mut c_void) -> i32,
+    find_device_from_platform_handle:
+        unsafe extern "win64" fn(*mut c_void, usize, *mut *mut c_void) -> i32,
+    find_device_from_platform_string:
+        unsafe extern "win64" fn(*mut c_void, *const u16, *mut *mut c_void) -> i32,
+    enable_oem_device_support: unsafe extern "win64" fn(*mut c_void, u16, u16, u16, u16) -> i32,
+    set_focus_policy: unsafe extern "win64" fn(*mut c_void, u32),
+}
+
+#[repr(C)]
+struct GameInputObject {
+    lp_vtbl: *const IGameInputVtbl,
+    refcount: AtomicU32,
+    focus_policy: AtomicU32,
+    registered_tokens: Mutex<HashSet<u64>>,
+}
+
+#[repr(C)]
+struct IGameInputReadingVtbl {
+    query_interface: unsafe extern "win64" fn(*mut c_void, *const u8, *mut *mut c_void) -> i32,
+    add_ref: unsafe extern "win64" fn(*mut c_void) -> u32,
+    release: unsafe extern "win64" fn(*mut c_void) -> u32,
+    get_input_kind: unsafe extern "win64" fn(*mut c_void) -> u32,
+    get_sequence_number: unsafe extern "win64" fn(*mut c_void, u32) -> u64,
+    get_timestamp: unsafe extern "win64" fn(*mut c_void) -> u64,
+    get_device: unsafe extern "win64" fn(*mut c_void, *mut *mut c_void),
+    get_raw_report: unsafe extern "win64" fn(*mut c_void, *mut *mut c_void) -> bool,
+    get_controller_axis_count: unsafe extern "win64" fn(*mut c_void) -> u32,
+    get_controller_axis_state: unsafe extern "win64" fn(*mut c_void, u32, *mut f32) -> u32,
+    get_controller_button_count: unsafe extern "win64" fn(*mut c_void) -> u32,
+    get_controller_button_state: unsafe extern "win64" fn(*mut c_void, u32, *mut bool) -> u32,
+    get_controller_switch_count: unsafe extern "win64" fn(*mut c_void) -> u32,
+    get_controller_switch_state: unsafe extern "win64" fn(*mut c_void, u32, *mut u32) -> u32,
+    get_key_count: unsafe extern "win64" fn(*mut c_void) -> u32,
+    get_key_state: unsafe extern "win64" fn(*mut c_void, u32, *mut u8) -> u32,
+    get_mouse_state: unsafe extern "win64" fn(*mut c_void, *mut u8) -> bool,
+    get_touch_count: unsafe extern "win64" fn(*mut c_void) -> u32,
+    get_touch_state: unsafe extern "win64" fn(*mut c_void, u32, *mut u8) -> u32,
+    get_motion_state: unsafe extern "win64" fn(*mut c_void, *mut u8) -> bool,
+    get_arcade_stick_state: unsafe extern "win64" fn(*mut c_void, *mut u8) -> bool,
+    get_flight_stick_state: unsafe extern "win64" fn(*mut c_void, *mut u8) -> bool,
+    get_gamepad_state: unsafe extern "win64" fn(*mut c_void, *mut GameInputGamepadState) -> bool,
+    get_racing_wheel_state: unsafe extern "win64" fn(*mut c_void, *mut u8) -> bool,
+    get_ui_navigation_state: unsafe extern "win64" fn(*mut c_void, *mut u8) -> bool,
+}
+
+#[repr(C)]
+struct GameInputReadingObject {
+    lp_vtbl: *const IGameInputReadingVtbl,
+    refcount: AtomicU32,
+    timestamp_us: u64,
+    gamepad: GamepadState,
+}
+
+fn translate_xinput_to_gameinput_buttons(buttons: u32) -> u32 {
+    // Map XInput button bits to GameInputGamepadButtons bits
+    let mut out = 0u32;
+    if (buttons & 0x0010) != 0 {
+        out |= 0x0000_0001; // Menu (Start)
+    }
+    if (buttons & 0x0020) != 0 {
+        out |= 0x0000_0002; // View (Back)
+    }
+    if (buttons & 0x1000) != 0 {
+        out |= 0x0000_0004; // A
+    }
+    if (buttons & 0x2000) != 0 {
+        out |= 0x0000_0008; // B
+    }
+    if (buttons & 0x4000) != 0 {
+        out |= 0x0000_0010; // X
+    }
+    if (buttons & 0x8000) != 0 {
+        out |= 0x0000_0020; // Y
+    }
+    if (buttons & 0x0001) != 0 {
+        out |= 0x0000_0040; // DPadUp
+    }
+    if (buttons & 0x0002) != 0 {
+        out |= 0x0000_0080; // DPadDown
+    }
+    if (buttons & 0x0004) != 0 {
+        out |= 0x0000_0100; // DPadLeft
+    }
+    if (buttons & 0x0008) != 0 {
+        out |= 0x0000_0200; // DPadRight
+    }
+    if (buttons & 0x0100) != 0 {
+        out |= 0x0000_0400; // LeftShoulder
+    }
+    if (buttons & 0x0200) != 0 {
+        out |= 0x0000_0800; // RightShoulder
+    }
+    if (buttons & 0x0040) != 0 {
+        out |= 0x0000_1000; // LeftThumbstick
+    }
+    if (buttons & 0x0080) != 0 {
+        out |= 0x0000_2000; // RightThumbstick
+    }
+    out
+}
+
+unsafe extern "win64" fn gi_query_interface(
+    this: *mut c_void,
+    _riid: *const u8,
+    ppv: *mut *mut c_void,
+) -> i32 {
+    if ppv.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: `this` is a valid `GameInputObject`.
+    unsafe {
+        gi_add_ref(this);
+        *ppv = this;
+    }
+    S_OK
+}
+
+unsafe extern "win64" fn gi_add_ref(this: *mut c_void) -> u32 {
+    let obj = unsafe { &*(this as *const GameInputObject) };
+    obj.refcount.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+unsafe extern "win64" fn gi_release(this: *mut c_void) -> u32 {
+    let obj = unsafe { &*(this as *const GameInputObject) };
+    let prev = obj.refcount.fetch_sub(1, Ordering::Release);
+    if prev == 1 {
+        std::sync::atomic::fence(Ordering::Acquire);
+        // SAFETY: `this` was allocated via `Box::into_raw`.
+        unsafe { drop(Box::from_raw(this as *mut GameInputObject)) };
+        return 0;
+    }
+    prev - 1
+}
+
+unsafe extern "win64" fn gi_get_current_timestamp(_this: *mut c_void) -> u64 {
+    PROCESS_START.elapsed().as_micros() as u64
+}
+
+unsafe extern "win64" fn gi_get_current_reading(
+    _this: *mut c_void,
+    _input_kind: u32,
+    _device: *mut c_void,
+    reading: *mut *mut c_void,
+) -> i32 {
+    if reading.is_null() {
+        return E_POINTER;
+    }
+    let gamepad = KernelContext::current()
+        .and_then(|ctx| ctx.input().gamepad_state(0).ok())
+        .unwrap_or_default();
+    let obj = Box::new(GameInputReadingObject {
+        lp_vtbl: &GAME_INPUT_READING_VTBL,
+        refcount: AtomicU32::new(1),
+        timestamp_us: PROCESS_START.elapsed().as_micros() as u64,
+        gamepad,
+    });
+    // SAFETY: `reading` is non-null.
+    unsafe { *reading = Box::into_raw(obj) as *mut c_void };
+    S_OK
+}
+
+unsafe extern "win64" fn gi_reading_not_found_4(
+    _this: *mut c_void,
+    _a: *mut c_void,
+    _b: u32,
+    _c: *mut c_void,
+    out: *mut *mut c_void,
+) -> i32 {
+    if !out.is_null() {
+        // SAFETY: non-null.
+        unsafe { *out = std::ptr::null_mut() };
+    }
+    GAMEINPUT_E_READING_NOT_FOUND
+}
+
+unsafe extern "win64" fn gi_get_temporal_reading(
+    _this: *mut c_void,
+    _ts: u64,
+    _dev: *mut c_void,
+    out: *mut *mut c_void,
+) -> i32 {
+    if !out.is_null() {
+        // SAFETY: non-null.
+        unsafe { *out = std::ptr::null_mut() };
+    }
+    GAMEINPUT_E_READING_NOT_FOUND
+}
+
+unsafe extern "win64" fn gi_register_reading_cb(
+    _this: *mut c_void,
+    _dev: *mut c_void,
+    _kind: u32,
+    _threshold: f32,
+    _ctx: *mut c_void,
+    _cb: usize,
+    token: *mut u64,
+) -> i32 {
+    if !token.is_null() {
+        // SAFETY: non-null.
+        unsafe { *token = 0 };
+    }
+    E_NOTIMPL
+}
+
+unsafe extern "win64" fn gi_register_device_cb(
+    _this: *mut c_void,
+    _dev: *mut c_void,
+    _kind: u32,
+    _status: u32,
+    _enum_kind: u32,
+    _ctx: *mut c_void,
+    _cb: usize,
+    token: *mut u64,
+) -> i32 {
+    if !token.is_null() {
+        // SAFETY: non-null.
+        unsafe { *token = 0 };
+    }
+    E_NOTIMPL
+}
+
+unsafe extern "win64" fn gi_register_sysbtn_cb(
+    _this: *mut c_void,
+    _dev: *mut c_void,
+    _mask: u32,
+    _ctx: *mut c_void,
+    _cb: usize,
+    token: *mut u64,
+) -> i32 {
+    if !token.is_null() {
+        // SAFETY: non-null.
+        unsafe { *token = 0 };
+    }
+    E_NOTIMPL
+}
+
+unsafe extern "win64" fn gi_register_kbd_cb(
+    _this: *mut c_void,
+    _dev: *mut c_void,
+    _ctx: *mut c_void,
+    _cb: usize,
+    token: *mut u64,
+) -> i32 {
+    if !token.is_null() {
+        // SAFETY: non-null.
+        unsafe { *token = 0 };
+    }
+    E_NOTIMPL
+}
+
+unsafe extern "win64" fn gi_stop_callback(_this: *mut c_void, _token: u64) {}
+
+unsafe extern "win64" fn gi_unregister_callback(
+    this: *mut c_void,
+    token: u64,
+    _timeout: u64,
+) -> bool {
+    if this.is_null() || token == 0 {
+        return false;
+    }
+    let obj = unsafe { &*(this as *const GameInputObject) };
+    obj.registered_tokens
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&token)
+}
+
+unsafe extern "win64" fn gi_create_dispatcher(_this: *mut c_void, out: *mut *mut c_void) -> i32 {
+    if !out.is_null() {
+        // SAFETY: non-null.
+        unsafe { *out = std::ptr::null_mut() };
+    }
+    E_NOTIMPL
+}
+
+unsafe extern "win64" fn gi_create_aggregate_device(
+    _this: *mut c_void,
+    _kind: u32,
+    out: *mut *mut c_void,
+) -> i32 {
+    if !out.is_null() {
+        // SAFETY: non-null.
+        unsafe { *out = std::ptr::null_mut() };
+    }
+    E_NOTIMPL
+}
+
+unsafe extern "win64" fn gi_find_device(
+    _this: *mut c_void,
+    _arg: *const u8,
+    out: *mut *mut c_void,
+) -> i32 {
+    if !out.is_null() {
+        // SAFETY: non-null.
+        unsafe { *out = std::ptr::null_mut() };
+    }
+    GAMEINPUT_E_DEVICE_NOT_FOUND
+}
+
+unsafe extern "win64" fn gi_find_device_handle(
+    _this: *mut c_void,
+    _arg: usize,
+    out: *mut *mut c_void,
+) -> i32 {
+    if !out.is_null() {
+        // SAFETY: non-null.
+        unsafe { *out = std::ptr::null_mut() };
+    }
+    GAMEINPUT_E_DEVICE_NOT_FOUND
+}
+
+unsafe extern "win64" fn gi_find_device_wstr(
+    _this: *mut c_void,
+    _arg: *const u16,
+    out: *mut *mut c_void,
+) -> i32 {
+    if !out.is_null() {
+        // SAFETY: non-null.
+        unsafe { *out = std::ptr::null_mut() };
+    }
+    GAMEINPUT_E_DEVICE_NOT_FOUND
+}
+
+unsafe extern "win64" fn gi_enable_oem_device_support(
+    _this: *mut c_void,
+    _vendor_id: u16,
+    _product_id: u16,
+    _interface_number: u16,
+    _collection_number: u16,
+) -> i32 {
+    E_NOTIMPL
+}
+
+unsafe extern "win64" fn gi_set_focus_policy(this: *mut c_void, policy: u32) {
+    let obj = unsafe { &*(this as *const GameInputObject) };
+    obj.focus_policy.store(policy, Ordering::Relaxed);
+}
+
+static GAME_INPUT_VTBL: IGameInputVtbl = IGameInputVtbl {
+    query_interface: gi_query_interface,
+    add_ref: gi_add_ref,
+    release: gi_release,
+    get_current_timestamp: gi_get_current_timestamp,
+    get_current_reading: gi_get_current_reading,
+    get_next_reading: gi_reading_not_found_4,
+    get_previous_reading: gi_reading_not_found_4,
+    get_temporal_reading: gi_get_temporal_reading,
+    register_reading_callback: gi_register_reading_cb,
+    register_device_callback: gi_register_device_cb,
+    register_system_button_callback: gi_register_sysbtn_cb,
+    register_keyboard_layout_callback: gi_register_kbd_cb,
+    stop_callback: gi_stop_callback,
+    unregister_callback: gi_unregister_callback,
+    create_dispatcher: gi_create_dispatcher,
+    create_aggregate_device: gi_create_aggregate_device,
+    find_device_from_id: gi_find_device,
+    find_device_from_object: gi_find_device_handle_wrap,
+    find_device_from_platform_handle: gi_find_device_handle,
+    find_device_from_platform_string: gi_find_device_wstr,
+    enable_oem_device_support: gi_enable_oem_device_support,
+    set_focus_policy: gi_set_focus_policy,
+};
+
+unsafe extern "win64" fn gi_find_device_handle_wrap(
+    this: *mut c_void,
+    arg: *mut c_void,
+    out: *mut *mut c_void,
+) -> i32 {
+    // SAFETY: delegates to `gi_find_device_handle`.
+    unsafe { gi_find_device_handle(this, arg as usize, out) }
+}
+
+unsafe extern "win64" fn gir_query_interface(
+    this: *mut c_void,
+    _riid: *const u8,
+    ppv: *mut *mut c_void,
+) -> i32 {
+    if ppv.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: `this` is valid `GameInputReadingObject`.
+    unsafe {
+        gir_add_ref(this);
+        *ppv = this;
+    }
+    S_OK
+}
+
+unsafe extern "win64" fn gir_add_ref(this: *mut c_void) -> u32 {
+    let obj = unsafe { &*(this as *const GameInputReadingObject) };
+    obj.refcount.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+unsafe extern "win64" fn gir_release(this: *mut c_void) -> u32 {
+    let obj = unsafe { &*(this as *const GameInputReadingObject) };
+    let prev = obj.refcount.fetch_sub(1, Ordering::Release);
+    if prev == 1 {
+        std::sync::atomic::fence(Ordering::Acquire);
+        // SAFETY: `this` was allocated via `Box::into_raw`.
+        unsafe { drop(Box::from_raw(this as *mut GameInputReadingObject)) };
+        return 0;
+    }
+    prev - 1
+}
+
+unsafe extern "win64" fn gir_get_input_kind(_this: *mut c_void) -> u32 {
+    0x0008_0000 // GameInputKindGamepad
+}
+
+unsafe extern "win64" fn gir_get_sequence_number(_this: *mut c_void, _kind: u32) -> u64 {
+    1
+}
+
+unsafe extern "win64" fn gir_get_timestamp(this: *mut c_void) -> u64 {
+    let obj = unsafe { &*(this as *const GameInputReadingObject) };
+    obj.timestamp_us
+}
+
+unsafe extern "win64" fn gir_get_device(_this: *mut c_void, device: *mut *mut c_void) {
+    if !device.is_null() {
+        // SAFETY: non-null.
+        unsafe { *device = std::ptr::null_mut() };
+    }
+}
+
+unsafe extern "win64" fn gir_get_raw_report(_this: *mut c_void, report: *mut *mut c_void) -> bool {
+    if !report.is_null() {
+        // SAFETY: non-null.
+        unsafe { *report = std::ptr::null_mut() };
+    }
+    false
+}
+
+unsafe extern "win64" fn gir_ret_zero_u32(_this: *mut c_void) -> u32 {
+    0
+}
+
+unsafe extern "win64" fn gir_ret_zero_state(_this: *mut c_void, _c: u32, _p: *mut f32) -> u32 {
+    0
+}
+
+unsafe extern "win64" fn gir_ret_zero_btn(_this: *mut c_void, _c: u32, _p: *mut bool) -> u32 {
+    0
+}
+
+unsafe extern "win64" fn gir_ret_zero_sw(_this: *mut c_void, _c: u32, _p: *mut u32) -> u32 {
+    0
+}
+
+unsafe extern "win64" fn gir_ret_zero_u8(_this: *mut c_void, _c: u32, _p: *mut u8) -> u32 {
+    0
+}
+
+unsafe extern "win64" fn gir_ret_false(_this: *mut c_void, _p: *mut u8) -> bool {
+    false
+}
+
+unsafe extern "win64" fn gir_get_gamepad_state(
+    this: *mut c_void,
+    state: *mut GameInputGamepadState,
+) -> bool {
+    if state.is_null() {
+        return false;
+    }
+    let obj = unsafe { &*(this as *const GameInputReadingObject) };
+    let gp = obj.gamepad;
+    // SAFETY: `state` is non-null.
+    unsafe {
+        *state = GameInputGamepadState {
+            buttons: translate_xinput_to_gameinput_buttons(gp.buttons),
+            left_trigger: f32::from(gp.left_trigger) / 255.0,
+            right_trigger: f32::from(gp.right_trigger) / 255.0,
+            left_thumbstick_x: f32::from(gp.thumb_lx) / 32767.0,
+            left_thumbstick_y: f32::from(gp.thumb_ly) / 32767.0,
+            right_thumbstick_x: f32::from(gp.thumb_rx) / 32767.0,
+            right_thumbstick_y: f32::from(gp.thumb_ry) / 32767.0,
+        };
+    }
+    true
+}
+
+static GAME_INPUT_READING_VTBL: IGameInputReadingVtbl = IGameInputReadingVtbl {
+    query_interface: gir_query_interface,
+    add_ref: gir_add_ref,
+    release: gir_release,
+    get_input_kind: gir_get_input_kind,
+    get_sequence_number: gir_get_sequence_number,
+    get_timestamp: gir_get_timestamp,
+    get_device: gir_get_device,
+    get_raw_report: gir_get_raw_report,
+    get_controller_axis_count: gir_ret_zero_u32,
+    get_controller_axis_state: gir_ret_zero_state,
+    get_controller_button_count: gir_ret_zero_u32,
+    get_controller_button_state: gir_ret_zero_btn,
+    get_controller_switch_count: gir_ret_zero_u32,
+    get_controller_switch_state: gir_ret_zero_sw,
+    get_key_count: gir_ret_zero_u32,
+    get_key_state: gir_ret_zero_u8,
+    get_mouse_state: gir_ret_false,
+    get_touch_count: gir_ret_zero_u32,
+    get_touch_state: gir_ret_zero_u8,
+    get_motion_state: gir_ret_false,
+    get_arcade_stick_state: gir_ret_false,
+    get_flight_stick_state: gir_ret_false,
+    get_gamepad_state: gir_get_gamepad_state,
+    get_racing_wheel_state: gir_ret_false,
+    get_ui_navigation_state: gir_ret_false,
+};
+
+/// Win64 ABI thunk for `gameinput.dll!GameInputCreate` (also exported as `Ordinal(#1)`).
+///
+/// # Safety
+/// `game_input` must be a valid writable pointer to receive `IGameInput*`.
+pub unsafe extern "win64" fn win64_game_input_create(game_input: *mut *mut c_void) -> i32 {
+    if game_input.is_null() {
+        return E_POINTER;
+    }
+    let obj = Box::new(GameInputObject {
+        lp_vtbl: &GAME_INPUT_VTBL,
+        refcount: AtomicU32::new(1),
+        focus_policy: AtomicU32::new(0),
+        registered_tokens: Mutex::new(HashSet::new()),
+    });
+    // SAFETY: `game_input` is non-null.
+    unsafe { *game_input = Box::into_raw(obj) as *mut c_void };
+    S_OK
+}
+
+// ============================================================================
+// `xmem.dll` — GameCore Physical / Virtual Memory HLE
+// ============================================================================
+
+/// Clean-room `XMEM_WORKING_SET_STATISTICS` (`#[repr(C)]`, 48 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct XMemWorkingSetStatistics {
+    /// Total physical memory available to the title (bytes).
+    pub total_physical_bytes: u64,
+    /// Currently allocated physical pages (bytes).
+    pub allocated_physical_bytes: u64,
+    /// Currently allocated virtual/heap memory via XMem (bytes).
+    pub allocated_virtual_bytes: u64,
+    /// Peak allocated bytes.
+    pub peak_allocated_bytes: u64,
+    /// Number of active physical pages.
+    pub active_physical_pages: u64,
+    /// Number of active mappings.
+    pub active_mappings: u64,
+}
+
+#[derive(Default)]
+struct XMemState {
+    allocs: HashMap<usize, usize>,
+    physical_pages: HashMap<usize, usize>,
+    mappings: HashMap<usize, usize>,
+    next_page_id: usize,
+    allocated_virtual_bytes: u64,
+    allocated_physical_bytes: u64,
+    peak_allocated_bytes: u64,
+}
+
+impl XMemState {
+    fn update_peak(&mut self) {
+        let total = self.allocated_virtual_bytes + self.allocated_physical_bytes;
+        if total > self.peak_allocated_bytes {
+            self.peak_allocated_bytes = total;
+        }
+    }
+}
+
+static XMEM_STATE: LazyLock<Mutex<XMemState>> = LazyLock::new(|| {
+    Mutex::new(XMemState {
+        next_page_id: 1,
+        ..XMemState::default()
+    })
+});
+
+unsafe extern "win64" fn win64_xmem_alloc(size: usize, _attributes: u64) -> *mut c_void {
+    let actual = size.max(1);
+    let Ok(layout) = Layout::from_size_align(actual, XMEM_ALIGNMENT) else {
+        return std::ptr::null_mut();
+    };
+    // SAFETY: `actual >= 1` and `XMEM_ALIGNMENT` is a power of two.
+    let ptr = unsafe { alloc_zeroed(layout) };
+    if ptr.is_null() {
+        return std::ptr::null_mut();
+    }
+    let mut guard = XMEM_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    guard.allocs.insert(ptr as usize, actual);
+    guard.allocated_virtual_bytes = guard.allocated_virtual_bytes.saturating_add(actual as u64);
+    guard.update_peak();
+    ptr as *mut c_void
+}
+
+unsafe extern "win64" fn win64_xmem_free(address: *mut c_void, _attributes: u64) {
+    if address.is_null() {
+        return;
+    }
+    let mut guard = XMEM_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(actual) = guard.allocs.remove(&(address as usize)) {
+        guard.allocated_virtual_bytes = guard.allocated_virtual_bytes.saturating_sub(actual as u64);
+        drop(guard);
+        if let Ok(layout) = Layout::from_size_align(actual, XMEM_ALIGNMENT) {
+            // SAFETY: `address` was allocated with `layout` in `win64_xmem_alloc`.
+            unsafe { dealloc(address as *mut u8, layout) };
+        }
+    }
+}
+
+unsafe extern "win64" fn win64_xmem_allocate_physical_pages(
+    _flags: u64,
+    num_pages: usize,
+    page_size: usize,
+    page_numbers: *mut usize,
+) -> i32 {
+    if page_numbers.is_null() || num_pages == 0 {
+        return E_INVALIDARG;
+    }
+    let psize = if page_size == 0 {
+        XMEM_PAGE_SIZE_DEFAULT
+    } else {
+        page_size
+    };
+    let mut guard = XMEM_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    for i in 0..num_pages {
+        let id = guard.next_page_id;
+        guard.next_page_id = guard.next_page_id.wrapping_add(1).max(1);
+        guard.physical_pages.insert(id, psize);
+        guard.allocated_physical_bytes =
+            guard.allocated_physical_bytes.saturating_add(psize as u64);
+        // SAFETY: caller guarantees `page_numbers` has `num_pages` writable elements.
+        unsafe { *page_numbers.add(i) = id };
+    }
+    guard.update_peak();
+    S_OK
+}
+
+unsafe extern "win64" fn win64_xmem_free_physical_pages(
+    num_pages: usize,
+    page_numbers: *const usize,
+) -> i32 {
+    if page_numbers.is_null() && num_pages > 0 {
+        return E_INVALIDARG;
+    }
+    let mut guard = XMEM_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    for i in 0..num_pages {
+        // SAFETY: caller guarantees `page_numbers` has `num_pages` readable elements.
+        let id = unsafe { *page_numbers.add(i) };
+        if let Some(psize) = guard.physical_pages.remove(&id) {
+            guard.allocated_physical_bytes =
+                guard.allocated_physical_bytes.saturating_sub(psize as u64);
+        }
+    }
+    S_OK
+}
+
+unsafe extern "win64" fn win64_xmem_map_physical_pages(
+    virtual_address: *mut c_void,
+    num_pages: usize,
+    page_size: usize,
+    _flags: u64,
+    page_numbers: *const usize,
+) -> *mut c_void {
+    if num_pages == 0 || page_numbers.is_null() {
+        return std::ptr::null_mut();
+    }
+    let psize = if page_size == 0 {
+        XMEM_PAGE_SIZE_DEFAULT
+    } else {
+        page_size
+    };
+    let total_size = num_pages.saturating_mul(psize);
+    let mapped = if !virtual_address.is_null() {
+        virtual_address
+    } else if let Some(ctx) = KernelContext::current() {
+        ctx.virtual_alloc(0, total_size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) as *mut c_void
+    } else {
+        // SAFETY: fallback aligned allocation when no KernelContext is active.
+        unsafe { win64_xmem_alloc(total_size, 0) }
+    };
+    if !mapped.is_null() {
+        let mut guard = XMEM_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        guard.mappings.insert(mapped as usize, total_size);
+    }
+    mapped
+}
+
+unsafe extern "win64" fn win64_xmem_map_physical_pages_scatter(
+    virtual_addresses: *const *mut c_void,
+    num_pages: usize,
+    page_size: usize,
+    _flags: u64,
+    page_numbers: *const usize,
+) -> i32 {
+    if virtual_addresses.is_null() || page_numbers.is_null() || num_pages == 0 {
+        return E_INVALIDARG;
+    }
+    let psize = if page_size == 0 {
+        XMEM_PAGE_SIZE_DEFAULT
+    } else {
+        page_size
+    };
+    let mut guard = XMEM_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    for i in 0..num_pages {
+        // SAFETY: caller guarantees `num_pages` elements.
+        let va = unsafe { *virtual_addresses.add(i) };
+        if !va.is_null() {
+            guard.mappings.insert(va as usize, psize);
+        }
+    }
+    S_OK
+}
+
+unsafe extern "win64" fn win64_xmem_virtual_alloc(
+    lp_address: *mut c_void,
+    dw_size: usize,
+    _fl_allocation_type: u32,
+    _fl_protect: u32,
+) -> *mut c_void {
+    if dw_size == 0 {
+        return std::ptr::null_mut();
+    }
+    if let Some(ctx) = KernelContext::current() {
+        let preferred = if lp_address.is_null() {
+            0
+        } else {
+            lp_address as usize
+        };
+        let ptr = ctx.virtual_alloc(preferred, dw_size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        if ptr != 0 {
+            return ptr as *mut c_void;
+        }
+    }
+    // SAFETY: fallback to tracked XMem allocation.
+    unsafe { win64_xmem_alloc(dw_size, 0) }
+}
+
+unsafe extern "win64" fn win64_xmem_transfer_memory(
+    dst: *mut c_void,
+    src: *const c_void,
+    size: usize,
+) -> i32 {
+    if size == 0 {
+        return S_OK;
+    }
+    if dst.is_null() || src.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: caller guarantees `dst` and `src` are valid for `size` bytes.
+    unsafe { std::ptr::copy(src.cast::<u8>(), dst.cast::<u8>(), size) };
+    S_OK
+}
+
+unsafe extern "win64" fn win64_xmem_get_working_set_statistics(
+    stats: *mut XMemWorkingSetStatistics,
+) -> i32 {
+    if stats.is_null() {
+        return E_POINTER;
+    }
+    let guard = XMEM_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: `stats` is non-null.
+    unsafe {
+        *stats = XMemWorkingSetStatistics {
+            total_physical_bytes: 16 * 1024 * 1024 * 1024,
+            allocated_physical_bytes: guard.allocated_physical_bytes,
+            allocated_virtual_bytes: guard.allocated_virtual_bytes,
+            peak_allocated_bytes: guard.peak_allocated_bytes,
+            active_physical_pages: guard.physical_pages.len() as u64,
+            active_mappings: guard.mappings.len() as u64,
+        };
+    }
+    S_OK
+}
+
+unsafe extern "win64" fn win64_xmem_is_tools_mem_available() -> i32 {
+    0
+}
+
+// ============================================================================
+// `d3d12_xs.dll` — GameCore Direct3D 12 Entrypoints
+// ============================================================================
+
+#[repr(C)]
+struct ID3DBlobVtbl {
+    query_interface: unsafe extern "win64" fn(*mut c_void, *const u8, *mut *mut c_void) -> i32,
+    add_ref: unsafe extern "win64" fn(*mut c_void) -> u32,
+    release: unsafe extern "win64" fn(*mut c_void) -> u32,
+    get_buffer_pointer: unsafe extern "win64" fn(*mut c_void) -> *mut c_void,
+    get_buffer_size: unsafe extern "win64" fn(*mut c_void) -> usize,
+}
+
+#[repr(C)]
+struct D3DBlobObject {
+    lp_vtbl: *const ID3DBlobVtbl,
+    refcount: AtomicU32,
+    data: Vec<u8>,
+}
+
+unsafe extern "win64" fn blob_query_interface(
+    this: *mut c_void,
+    _riid: *const u8,
+    ppv: *mut *mut c_void,
+) -> i32 {
+    if ppv.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: `this` is valid `D3DBlobObject`.
+    unsafe {
+        blob_add_ref(this);
+        *ppv = this;
+    }
+    S_OK
+}
+
+unsafe extern "win64" fn blob_add_ref(this: *mut c_void) -> u32 {
+    let obj = unsafe { &*(this as *const D3DBlobObject) };
+    obj.refcount.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+unsafe extern "win64" fn blob_release(this: *mut c_void) -> u32 {
+    let obj = unsafe { &*(this as *const D3DBlobObject) };
+    let prev = obj.refcount.fetch_sub(1, Ordering::Release);
+    if prev == 1 {
+        std::sync::atomic::fence(Ordering::Acquire);
+        // SAFETY: `this` was allocated via `Box::into_raw`.
+        unsafe { drop(Box::from_raw(this as *mut D3DBlobObject)) };
+        return 0;
+    }
+    prev - 1
+}
+
+unsafe extern "win64" fn blob_get_buffer_pointer(this: *mut c_void) -> *mut c_void {
+    let obj = unsafe { &mut *(this as *mut D3DBlobObject) };
+    obj.data.as_mut_ptr() as *mut c_void
+}
+
+unsafe extern "win64" fn blob_get_buffer_size(this: *mut c_void) -> usize {
+    let obj = unsafe { &*(this as *const D3DBlobObject) };
+    obj.data.len()
+}
+
+static D3D_BLOB_VTBL: ID3DBlobVtbl = ID3DBlobVtbl {
+    query_interface: blob_query_interface,
+    add_ref: blob_add_ref,
+    release: blob_release,
+    get_buffer_pointer: blob_get_buffer_pointer,
+    get_buffer_size: blob_get_buffer_size,
+};
+
+unsafe extern "win64" fn win64_d3d12_xbox_create_device(
+    _adapter: *mut c_void,
+    _params: *const c_void,
+    _riid: *const u8,
+    ppv_device: *mut *mut c_void,
+) -> i32 {
+    if !ppv_device.is_null() {
+        // SAFETY: non-null.
+        unsafe { *ppv_device = std::ptr::null_mut() };
+    }
+    E_NOTIMPL
+}
+
+unsafe extern "win64" fn win64_d3d12_configure_virtual_memory_x(_config: *const c_void) -> i32 {
+    S_OK
+}
+
+unsafe extern "win64" fn win64_d3d12_serialize_versioned_root_signature(
+    root_signature: *const c_void,
+    blob: *mut *mut c_void,
+    error_blob: *mut *mut c_void,
+) -> i32 {
+    if !error_blob.is_null() {
+        // SAFETY: non-null.
+        unsafe { *error_blob = std::ptr::null_mut() };
+    }
+    if root_signature.is_null() || blob.is_null() {
+        return E_INVALIDARG;
+    }
+    // Minimal clean-room DXBC RDEF/RTS0 container header (32 bytes)
+    let mut bytes = vec![0u8; 32];
+    bytes[0..4].copy_from_slice(b"DXBC");
+    bytes[24..28].copy_from_slice(&32u32.to_le_bytes());
+    let obj = Box::new(D3DBlobObject {
+        lp_vtbl: &D3D_BLOB_VTBL,
+        refcount: AtomicU32::new(1),
+        data: bytes,
+    });
+    // SAFETY: `blob` is non-null.
+    unsafe { *blob = Box::into_raw(obj) as *mut c_void };
+    S_OK
+}
+
+// ============================================================================
+// `xg_xs.dll` — Clean-Room Texture Layout / Swizzle Helper
+// ============================================================================
+
+/// Public `XG_RESOURCE_DESC` (`#[repr(C)]`, matching `xg.h`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct XGResourceDesc {
+    /// `XG_RESOURCE_DIMENSION` (`2` = Buffer, `3` = Texture1D, `4` = Texture2D, `5` = Texture3D).
+    pub dimension: u32,
+    /// Alignment padding for `u64` `alignment`.
+    pub _pad0: u32,
+    /// Alignment in bytes (`0` = default 64 KiB).
+    pub alignment: u64,
+    /// Width in texels or buffer bytes.
+    pub width: u64,
+    /// Height in texels.
+    pub height: u32,
+    /// Depth or array size.
+    pub depth_or_array_size: u16,
+    /// Mip levels.
+    pub mip_levels: u16,
+    /// `XG_FORMAT` (DXGI_FORMAT).
+    pub format: u32,
+    /// `DXGI_SAMPLE_DESC.Count`.
+    pub sample_count: u32,
+    /// `DXGI_SAMPLE_DESC.Quality`.
+    pub sample_quality: u32,
+    /// `XG_TILE_MODE` (`0` = Linear, `1` = MicroTile / Swizzled).
+    pub tile_mode: u32,
+    /// `XG_RESOURCE_MISC_FLAG` bitmask.
+    pub misc_flags: u32,
+}
+
+/// Clean-room `XG_PLANE_LAYOUT` header (`#[repr(C)]`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct XGPlaneLayout {
+    /// `XG_PLANE_USAGE` (`0` = Default).
+    pub usage: u32,
+    /// Padding.
+    pub _pad0: u32,
+    /// Total bytes for this plane.
+    pub size_bytes: u64,
+    /// Base byte offset of this plane.
+    pub base_offset_bytes: u64,
+    /// Bytes per texel/block element.
+    pub bytes_per_element: u64,
+}
+
+/// Clean-room `XG_RESOURCE_LAYOUT` (`#[repr(C)]`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct XGResourceLayout {
+    /// Total resource size in bytes.
+    pub size_bytes: u64,
+    /// Base alignment in bytes.
+    pub base_alignment_bytes: u64,
+    /// Number of active planes.
+    pub planes: u32,
+    /// Padding.
+    pub _pad0: u32,
+    /// Per-plane layout summaries.
+    pub plane: [XGPlaneLayout; 4],
+}
+
+#[repr(C)]
+struct IXGTextureAddressComputerVtbl {
+    query_interface: unsafe extern "win64" fn(*mut c_void, *const u8, *mut *mut c_void) -> i32,
+    add_ref: unsafe extern "win64" fn(*mut c_void) -> u32,
+    release: unsafe extern "win64" fn(*mut c_void) -> u32,
+    get_resource_layout: unsafe extern "win64" fn(*mut c_void, *mut XGResourceLayout) -> i32,
+    get_resource_size_bytes: unsafe extern "win64" fn(*mut c_void) -> u64,
+    get_resource_base_alignment_bytes: unsafe extern "win64" fn(*mut c_void) -> u64,
+    get_mip_level_offset_bytes: unsafe extern "win64" fn(*mut c_void, u32, u32) -> u64,
+    get_texel_element_offset_bytes:
+        unsafe extern "win64" fn(*mut c_void, u32, u32, u64, u64, u32, u32) -> u64,
+    get_texel_coordinate: unsafe extern "win64" fn(
+        *mut c_void,
+        u64,
+        *mut u32,
+        *mut u32,
+        *mut u64,
+        *mut u64,
+        *mut u32,
+        *mut u32,
+    ) -> i32,
+    copy_into_subresource: unsafe extern "win64" fn(
+        *mut c_void,
+        *mut c_void,
+        u32,
+        u32,
+        *const c_void,
+        u32,
+        u32,
+    ) -> i32,
+    copy_from_subresource: unsafe extern "win64" fn(
+        *mut c_void,
+        *mut c_void,
+        u32,
+        u32,
+        *const c_void,
+        u32,
+        u32,
+    ) -> i32,
+}
+
+#[repr(C)]
+struct XGTextureComputerObject {
+    lp_vtbl: *const IXGTextureAddressComputerVtbl,
+    refcount: AtomicU32,
+    desc: XGResourceDesc,
+}
+
+unsafe extern "win64" fn xg_query_interface(
+    this: *mut c_void,
+    _riid: *const u8,
+    ppv: *mut *mut c_void,
+) -> i32 {
+    if ppv.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: `this` is valid `XGTextureComputerObject`.
+    unsafe {
+        xg_add_ref(this);
+        *ppv = this;
+    }
+    S_OK
+}
+
+unsafe extern "win64" fn xg_add_ref(this: *mut c_void) -> u32 {
+    let obj = unsafe { &*(this as *const XGTextureComputerObject) };
+    obj.refcount.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+unsafe extern "win64" fn xg_release(this: *mut c_void) -> u32 {
+    let obj = unsafe { &*(this as *const XGTextureComputerObject) };
+    let prev = obj.refcount.fetch_sub(1, Ordering::Release);
+    if prev == 1 {
+        std::sync::atomic::fence(Ordering::Acquire);
+        // SAFETY: `this` was allocated via `Box::into_raw`.
+        unsafe { drop(Box::from_raw(this as *mut XGTextureComputerObject)) };
+        return 0;
+    }
+    prev - 1
+}
+
+fn align_up_u64(val: u64, align: u64) -> u64 {
+    if align <= 1 {
+        return val;
+    }
+    (val + align - 1) & !(align - 1)
+}
+
+/// Returns `(bytes_per_element, is_4x4_block_compressed)`.
+fn dxgi_format_element_layout(format: u32) -> (u64, bool) {
+    match format {
+        1..=4 => (16, false),
+        5..=8 => (12, false),
+        9..=22 => (8, false),
+        23..=47 => (4, false),
+        48..=59 => (2, false),
+        60..=65 => (1, false),
+        70..=72 | 79..=81 => (8, true),
+        73..=78 | 82..=84 | 94..=99 => (16, true),
+        87..=93 => (4, false),
+        _ => (4, false),
+    }
+}
+
+fn compute_xg_total_and_mips(d: &XGResourceDesc) -> (u64, [u64; 15]) {
+    let (bpe, is_bc) = dxgi_format_element_layout(d.format);
+    let align = d.alignment.max(65_536);
+    if d.dimension == 2 {
+        // Buffer
+        let size = align_up_u64(d.width.max(1), align);
+        return (size, [0; 15]);
+    }
+    let w = d.width.max(1);
+    let h = u64::from(d.height.max(1));
+    let depth = u64::from(d.depth_or_array_size.max(1));
+    let samples = u64::from(d.sample_count.max(1));
+    let mips = usize::from(d.mip_levels.max(1)).min(15);
+    let is_linear = (d.tile_mode & 0xFF) == 0;
+    let mut mip_offsets = [0u64; 15];
+    let mut offset = 0u64;
+    for (mip, slot) in mip_offsets.iter_mut().enumerate().take(mips) {
+        let mw = (w >> mip).max(1);
+        let mh = (h >> mip).max(1);
+        let elem_w = if is_bc { mw.div_ceil(4) } else { mw };
+        let elem_h = if is_bc { mh.div_ceil(4) } else { mh };
+        let pitch = align_up_u64(elem_w * bpe, 256);
+        let slice_bytes = if is_linear {
+            pitch * elem_h
+        } else {
+            align_up_u64(pitch * align_up_u64(elem_h, 8), 4096)
+        };
+        let mip_bytes = slice_bytes * depth * samples;
+        *slot = offset;
+        offset = offset.saturating_add(mip_bytes);
+    }
+    (align_up_u64(offset, align), mip_offsets)
+}
+
+unsafe extern "win64" fn xg_get_resource_layout(
+    _this: *mut c_void,
+    _layout_out: *mut XGResourceLayout,
+) -> i32 {
+    E_NOTIMPL
+}
+
+unsafe extern "win64" fn xg_get_resource_size_bytes(this: *mut c_void) -> u64 {
+    let obj = unsafe { &*(this as *const XGTextureComputerObject) };
+    compute_xg_total_and_mips(&obj.desc).0
+}
+
+unsafe extern "win64" fn xg_get_resource_base_alignment_bytes(this: *mut c_void) -> u64 {
+    let obj = unsafe { &*(this as *const XGTextureComputerObject) };
+    obj.desc.alignment.max(65_536)
+}
+
+unsafe extern "win64" fn xg_get_mip_level_offset_bytes(
+    this: *mut c_void,
+    _plane: u32,
+    mip: u32,
+) -> u64 {
+    let obj = unsafe { &*(this as *const XGTextureComputerObject) };
+    let (_, mip_offsets) = compute_xg_total_and_mips(&obj.desc);
+    mip_offsets.get(mip as usize).copied().unwrap_or(0)
+}
+
+unsafe extern "win64" fn xg_get_texel_element_offset_bytes(
+    this: *mut c_void,
+    _plane: u32,
+    mip: u32,
+    x: u64,
+    y: u64,
+    z: u32,
+    _sample: u32,
+) -> u64 {
+    let obj = unsafe { &*(this as *const XGTextureComputerObject) };
+    let d = &obj.desc;
+    let (_, mip_offsets) = compute_xg_total_and_mips(d);
+    let mip_base = mip_offsets.get(mip as usize).copied().unwrap_or(0);
+    let (bpe, is_bc) = dxgi_format_element_layout(d.format);
+    let mw = (d.width.max(1) >> mip).max(1);
+    let mh = (u64::from(d.height.max(1)) >> mip).max(1);
+    let elem_w = if is_bc { mw.div_ceil(4) } else { mw };
+    let elem_h = if is_bc { mh.div_ceil(4) } else { mh };
+    let pitch = align_up_u64(elem_w * bpe, 256);
+    let slice = pitch * elem_h;
+    if (d.tile_mode & 0xFF) == 0 {
+        let ex = if is_bc { x / 4 } else { x };
+        let ey = if is_bc { y / 4 } else { y };
+        mip_base + u64::from(z) * slice + ey * pitch + ex * bpe
+    } else {
+        let tile_x = x / 8;
+        let tile_y = y / 8;
+        let tiles_per_row = align_up_u64(mw, 8) / 8;
+        let tile_idx = tile_y * tiles_per_row + tile_x;
+        if is_bc {
+            let in_bx = (x / 4) % 2;
+            let in_by = (y / 4) % 2;
+            let tile_bytes = 4 * bpe;
+            mip_base + u64::from(z) * slice + tile_idx * tile_bytes + (in_by * 2 + in_bx) * bpe
+        } else {
+            let in_x = x % 8;
+            let in_y = y % 8;
+            let tile_bytes = 64 * bpe;
+            mip_base + u64::from(z) * slice + tile_idx * tile_bytes + (in_y * 8 + in_x) * bpe
+        }
+    }
+}
+
+unsafe extern "win64" fn xg_get_texel_coordinate(
+    _this: *mut c_void,
+    _offset: u64,
+    _plane: *mut u32,
+    _mip: *mut u32,
+    _x: *mut u64,
+    _y: *mut u64,
+    _z: *mut u32,
+    _sample: *mut u32,
+) -> i32 {
+    E_NOTIMPL
+}
+
+unsafe extern "win64" fn xg_copy_subresource(
+    _this: *mut c_void,
+    _dst: *mut c_void,
+    _subresource: u32,
+    _row_pitch: u32,
+    _src: *const c_void,
+    _src_row_pitch: u32,
+    _src_slice_pitch: u32,
+) -> i32 {
+    E_NOTIMPL
+}
+
+static XG_COMPUTER_VTBL: IXGTextureAddressComputerVtbl = IXGTextureAddressComputerVtbl {
+    query_interface: xg_query_interface,
+    add_ref: xg_add_ref,
+    release: xg_release,
+    get_resource_layout: xg_get_resource_layout,
+    get_resource_size_bytes: xg_get_resource_size_bytes,
+    get_resource_base_alignment_bytes: xg_get_resource_base_alignment_bytes,
+    get_mip_level_offset_bytes: xg_get_mip_level_offset_bytes,
+    get_texel_element_offset_bytes: xg_get_texel_element_offset_bytes,
+    get_texel_coordinate: xg_get_texel_coordinate,
+    copy_into_subresource: xg_copy_subresource,
+    copy_from_subresource: xg_copy_subresource,
+};
+
+unsafe extern "win64" fn win64_xg_create_texture_computer(
+    desc: *const XGResourceDesc,
+    computer: *mut *mut c_void,
+) -> i32 {
+    if desc.is_null() || computer.is_null() {
+        return E_INVALIDARG;
+    }
+    // SAFETY: `desc` is non-null.
+    let d = unsafe { *desc };
+    let obj = Box::new(XGTextureComputerObject {
+        lp_vtbl: &XG_COMPUTER_VTBL,
+        refcount: AtomicU32::new(1),
+        desc: d,
+    });
+    // SAFETY: `computer` is non-null.
+    unsafe { *computer = Box::into_raw(obj) as *mut c_void };
+    S_OK
+}
+
+unsafe extern "win64" fn win64_xg_suggest_swizzle_mode(
+    width: u32,
+    height: u32,
+    _format: u32,
+    flags: u32,
+) -> u32 {
+    if (flags & 1) != 0 || width <= 1 || height <= 1 {
+        0 // Linear
+    } else {
+        1 // Micro-tile
+    }
+}
+
+/// Register all Xbox GameCore HLE exports (`xcrdapi`, `gameinput`, `xmem`, `d3d12_xs`, `xg_xs`).
+pub fn register_gamecore_exports(registry: &mut ExportRegistry) {
+    // xcrdapi.dll -> DirectStorage HLE
+    registry.register_fn(
+        "xcrdapi",
+        "DStorageGetFactory",
+        win64_dstorage_get_factory as *const () as usize,
+    );
+
+    // gameinput.dll -> named + Ordinal(#1)
+    let gi_addr = win64_game_input_create as *const () as usize;
+    registry.register_fn("gameinput", "GameInputCreate", gi_addr);
+    registry.register_ordinal("gameinput", 1, gi_addr);
+
+    // xmem.dll
+    let xmem_fns: [(&str, usize); 12] = [
+        ("XMemAlloc", win64_xmem_alloc as *const () as usize),
+        ("XMemAllocDefault", win64_xmem_alloc as *const () as usize),
+        ("XMemFree", win64_xmem_free as *const () as usize),
+        ("XMemFreeDefault", win64_xmem_free as *const () as usize),
+        (
+            "XMemAllocatePhysicalPages",
+            win64_xmem_allocate_physical_pages as *const () as usize,
+        ),
+        (
+            "XMemFreePhysicalPages",
+            win64_xmem_free_physical_pages as *const () as usize,
+        ),
+        (
+            "XMemMapPhysicalPages",
+            win64_xmem_map_physical_pages as *const () as usize,
+        ),
+        (
+            "XMemMapPhysicalPagesScatter",
+            win64_xmem_map_physical_pages_scatter as *const () as usize,
+        ),
+        (
+            "XMemVirtualAlloc",
+            win64_xmem_virtual_alloc as *const () as usize,
+        ),
+        (
+            "XMemTransferMemory",
+            win64_xmem_transfer_memory as *const () as usize,
+        ),
+        (
+            "XMemGetWorkingSetStatistics",
+            win64_xmem_get_working_set_statistics as *const () as usize,
+        ),
+        (
+            "XMemIsToolsMemAvailable",
+            win64_xmem_is_tools_mem_available as *const () as usize,
+        ),
+    ];
+    for (name, addr) in xmem_fns {
+        registry.register_fn("xmem", name, addr);
+    }
+
+    // d3d12_xs.dll
+    registry.register_fn(
+        "d3d12_xs",
+        "D3D12XboxCreateDevice",
+        win64_d3d12_xbox_create_device as *const () as usize,
+    );
+    registry.register_fn(
+        "d3d12_xs",
+        "D3D12ConfigureVirtualMemoryX",
+        win64_d3d12_configure_virtual_memory_x as *const () as usize,
+    );
+    registry.register_fn(
+        "d3d12_xs",
+        "D3D12SerializeVersionedRootSignature",
+        win64_d3d12_serialize_versioned_root_signature as *const () as usize,
+    );
+
+    // xg_xs.dll
+    registry.register_fn(
+        "xg_xs",
+        "XGCreateTextureComputer",
+        win64_xg_create_texture_computer as *const () as usize,
+    );
+    registry.register_fn(
+        "xg_xs",
+        "XGSuggestSwizzleMode",
+        win64_xg_suggest_swizzle_mode as *const () as usize,
+    );
+}

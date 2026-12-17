@@ -42,6 +42,7 @@ impl ExportRegistry {
         reg.register_prefix_alias("api-ms-win-security-", "advapi32");
         reg.register_prefix_alias("api-ms-win-security-", "kernelbase");
         reg.register_prefix_alias("api-ms-win-security-", "kernel32");
+        reg.register_prefix_alias("ext-ms-win-rtcore-ntuser-", "user32");
         reg.register_alias("vcruntime140_1", "vcruntime140");
         reg.register_alias("vcruntime140_1", "ucrtbase");
         reg.register_alias("msvcp140", "vcruntime140");
