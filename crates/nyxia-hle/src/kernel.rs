@@ -2384,8 +2384,15 @@ pub fn register_kernel_exports(registry: &mut ExportRegistry) {
     // Virtual headless user32.dll
     crate::user32::register_user32_exports(registry);
 
-    // Xbox GDK / XAudio2 / DirectStorage
+    // Expanded Win32 kernelbase, advapi32, bcrypt, and ole32 exports
+    crate::win32_extra::register_win32_extra_exports(registry);
+
+    // Expanded UCRT / ISO C exports
+    crate::ucrt::register_ucrt_exports(registry);
+
+    // Xbox GDK / XAudio2 / DirectStorage / GameCore
     crate::gdk::register_gdk_exports(registry);
+    crate::gamecore::register_gamecore_exports(registry);
 }
 
 /// Guest-callable `extern "win64"` HLE ABI thunks dispatching to the active [`KernelContext`].

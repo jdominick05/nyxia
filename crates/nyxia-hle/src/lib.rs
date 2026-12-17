@@ -4,6 +4,7 @@ pub mod audit;
 pub mod dstorage;
 pub mod error;
 pub mod exports;
+pub mod gamecore;
 pub mod gdk;
 pub mod handles;
 pub mod heap;
@@ -12,7 +13,9 @@ pub mod loader;
 pub mod modules;
 pub mod pe;
 pub mod tls;
+pub mod ucrt;
 pub mod user32;
+pub mod win32_extra;
 pub mod xaudio2;
 
 pub use audit::{
@@ -21,6 +24,7 @@ pub use audit::{
 };
 pub use error::{HleError, HleResult};
 pub use exports::{ExportKey, ExportRegistry, normalize_module_name};
+pub use gamecore::register_gamecore_exports;
 pub use gdk::register_gdk_exports;
 pub use handles::{
     FileHandleState, HandleObject, HandleTable, HleHandle, INVALID_HANDLE_VALUE, ThreadHandleState,
@@ -42,4 +46,6 @@ pub use tls::{
     DEFAULT_TLS_CAPACITY, DLL_PROCESS_ATTACH, DLL_PROCESS_DETACH, DLL_THREAD_ATTACH,
     DLL_THREAD_DETACH, TLS_OUT_OF_INDEXES, TlsManager,
 };
+pub use ucrt::register_ucrt_exports;
 pub use user32::{MSG, POINT, RECT, VirtualWindowManager, WNDCLASSEXW, register_user32_exports};
+pub use win32_extra::register_win32_extra_exports;

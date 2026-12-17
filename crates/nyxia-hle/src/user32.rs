@@ -99,6 +99,36 @@ pub struct WNDCLASSEXW {
     pub h_icon_sm: isize,
 }
 
+/// Win64 `WNDCLASSEXA` (`#[repr(C)]`, 80 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct WNDCLASSEXA {
+    /// Size of this structure in bytes.
+    pub cb_size: u32,
+    /// Class styles.
+    pub style: u32,
+    /// Window procedure (`WNDPROC`).
+    pub lpfn_wnd_proc: usize,
+    /// Extra class bytes.
+    pub cb_cls_extra: i32,
+    /// Extra window bytes.
+    pub cb_wnd_extra: i32,
+    /// Module instance (`HINSTANCE`).
+    pub h_instance: isize,
+    /// Icon handle.
+    pub h_icon: isize,
+    /// Cursor handle.
+    pub h_cursor: isize,
+    /// Background brush handle.
+    pub hbr_background: isize,
+    /// Menu resource name (ANSI).
+    pub lpsz_menu_name: *const u8,
+    /// Class name (ANSI).
+    pub lpsz_class_name: *const u8,
+    /// Small icon handle.
+    pub h_icon_sm: isize,
+}
+
 /// Win64 `CREATESTRUCTW` (`#[repr(C)]`, 80 bytes).
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -336,6 +366,148 @@ pub unsafe extern "win64" fn win64_create_window_ex_w(
         };
         type WndProcFn = unsafe extern "win64" fn(isize, u32, usize, isize) -> isize;
         // SAFETY: `wnd_proc` was registered via `RegisterClassExW`.
+        let proc: WndProcFn = unsafe { std::mem::transmute(wnd_proc) };
+        let res = unsafe { proc(hwnd, WM_CREATE, 0, (&raw const create_struct) as isize) };
+        if res == -1 {
+            ctx.user32()
+                .windows
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&hwnd);
+            return 0;
+        }
+    }
+    hwnd
+}
+
+unsafe fn read_ansi_str(ptr: *const u8) -> Option<String> {
+    if ptr.is_null() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    let mut i = 0usize;
+    loop {
+        // SAFETY: caller guarantees NUL-terminated ANSI string.
+        let b = unsafe { *ptr.add(i) };
+        if b == 0 {
+            break;
+        }
+        bytes.push(b);
+        i += 1;
+    }
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Win64 ABI thunk for `user32.dll!RegisterClassExA`.
+///
+/// # Safety
+/// `lpwcx` must point to a valid [`WNDCLASSEXA`].
+pub unsafe extern "win64" fn win64_register_class_ex_a(lpwcx: *const WNDCLASSEXA) -> u16 {
+    let Some(ctx) = KernelContext::current() else {
+        return 0;
+    };
+    if lpwcx.is_null() {
+        return 0;
+    }
+    // SAFETY: `lpwcx` is non-null and valid per caller contract.
+    let wc = unsafe { &*lpwcx };
+    let name = unsafe { read_ansi_str(wc.lpsz_class_name) }.unwrap_or_default();
+    let atom = ctx.user32().next_atom.fetch_add(1, Ordering::Relaxed);
+    let cls = WindowClass {
+        wnd_proc: wc.lpfn_wnd_proc,
+    };
+    ctx.user32()
+        .classes_by_name
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(name, (atom, cls.clone()));
+    ctx.user32()
+        .classes_by_atom
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(atom, cls);
+    atom
+}
+
+/// Win64 ABI thunk for `user32.dll!CreateWindowExA`.
+///
+/// # Safety
+/// `lp_class_name` must be a valid atom or NUL-terminated ANSI string.
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "win64" fn win64_create_window_ex_a(
+    dw_ex_style: u32,
+    lp_class_name: *const u8,
+    lp_window_name: *const u8,
+    dw_style: u32,
+    x: i32,
+    y: i32,
+    n_width: i32,
+    n_height: i32,
+    hwnd_parent: isize,
+    h_menu: isize,
+    h_instance: isize,
+    lp_param: *mut c_void,
+) -> isize {
+    let Some(ctx) = KernelContext::current() else {
+        return 0;
+    };
+    let wnd_proc = if let Some(atom) = is_atom(lp_class_name.cast::<u16>()) {
+        ctx.user32()
+            .classes_by_atom
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&atom)
+            .map(|c| c.wnd_proc)
+            .unwrap_or(0)
+    } else if let Some(name) = unsafe { read_ansi_str(lp_class_name) } {
+        ctx.user32()
+            .classes_by_name
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&name)
+            .map(|(_, c)| c.wnd_proc)
+            .unwrap_or(0)
+    } else {
+        0
+    };
+
+    let width = if n_width <= 0 { 1280 } else { n_width };
+    let height = if n_height <= 0 { 720 } else { n_height };
+    let title = unsafe { read_ansi_str(lp_window_name) }.unwrap_or_default();
+    let hwnd = ctx.user32().next_hwnd.fetch_add(16, Ordering::Relaxed);
+    ctx.user32()
+        .windows
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(
+            hwnd,
+            VirtualWindow {
+                width,
+                height,
+                wnd_proc,
+                user_data: 0,
+                title,
+                needs_paint: false,
+                visible: false,
+            },
+        );
+    if wnd_proc != 0 {
+        let create_struct = CREATESTRUCTW {
+            lp_create_params: lp_param,
+            h_instance,
+            h_menu,
+            hwnd_parent,
+            cy: height,
+            cx: width,
+            y,
+            x,
+            style: dw_style as i32,
+            lpsz_name: lp_window_name.cast::<u16>(),
+            lpsz_class: lp_class_name.cast::<u16>(),
+            dw_ex_style,
+        };
+        type WndProcFn = unsafe extern "win64" fn(isize, u32, usize, isize) -> isize;
+        // SAFETY: `wnd_proc` was registered via `RegisterClassExA`.
         let proc: WndProcFn = unsafe { std::mem::transmute(wnd_proc) };
         let res = unsafe { proc(hwnd, WM_CREATE, 0, (&raw const create_struct) as isize) };
         if res == -1 {
@@ -823,8 +995,18 @@ pub fn register_user32_exports(registry: &mut ExportRegistry) {
     );
     registry.register_fn(
         m,
+        "RegisterClassExA",
+        win64_register_class_ex_a as *const () as usize,
+    );
+    registry.register_fn(
+        m,
         "CreateWindowExW",
         win64_create_window_ex_w as *const () as usize,
+    );
+    registry.register_fn(
+        m,
+        "CreateWindowExA",
+        win64_create_window_ex_a as *const () as usize,
     );
     registry.register_fn(
         m,
@@ -869,6 +1051,11 @@ pub fn register_user32_exports(registry: &mut ExportRegistry) {
         "PeekMessageW",
         win64_peek_message_w as *const () as usize,
     );
+    registry.register_fn(
+        m,
+        "PeekMessageA",
+        win64_peek_message_w as *const () as usize,
+    );
     registry.register_fn(m, "GetMessageW", win64_get_message_w as *const () as usize);
     registry.register_fn(
         m,
@@ -882,7 +1069,17 @@ pub fn register_user32_exports(registry: &mut ExportRegistry) {
     );
     registry.register_fn(
         m,
+        "DispatchMessageA",
+        win64_dispatch_message_w as *const () as usize,
+    );
+    registry.register_fn(
+        m,
         "DefWindowProcW",
+        win64_def_window_proc_w as *const () as usize,
+    );
+    registry.register_fn(
+        m,
+        "DefWindowProcA",
         win64_def_window_proc_w as *const () as usize,
     );
     registry.register_fn(

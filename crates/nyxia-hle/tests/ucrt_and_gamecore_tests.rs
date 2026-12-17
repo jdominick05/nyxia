@@ -1,0 +1,857 @@
+use std::ffi::c_void;
+use std::fs;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use nyxia_hle::gamecore::{GameInputGamepadState, XGTextureAddressDesc, XMemWorkingSetStatistics};
+use nyxia_hle::pe::{
+    IMAGE_DIRECTORY_ENTRY_IMPORT, IMAGE_FILE_MACHINE_AMD64, IMAGE_NT_OPTIONAL_HDR64_MAGIC,
+    IMAGE_SCN_MEM_READ, IMAGE_SCN_MEM_WRITE, ImportSymbol,
+};
+use nyxia_hle::ucrt::stdio::CrtStat64;
+use nyxia_hle::ucrt::time::CrtTm;
+use nyxia_hle::win32_extra::GUID;
+use nyxia_hle::{
+    ExportRegistry, KernelContext, SymbolAuditStatus, audit_pe_imports, register_kernel_exports,
+};
+use nyxia_os::{GamepadState, default_clock, default_memory};
+use nyxia_vfs::LooseDirVfs;
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(prefix: &str) -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(1);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "nyxia-hle-ucrt-gc-{prefix}-{}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[derive(Clone)]
+enum TestImport<'a> {
+    Name(&'a str),
+    Ordinal(u16),
+}
+
+fn build_pe32_plus_with_imports(imports: &[(&str, &[TestImport<'_>])]) -> Vec<u8> {
+    let sec_rva: u32 = 0x1000;
+    let sec_file_off: usize = 0x200;
+    let mut sec = Vec::<u8>::new();
+
+    let write_u16 = |buf: &mut Vec<u8>, off: usize, v: u16| {
+        buf[off..off + 2].copy_from_slice(&v.to_le_bytes());
+    };
+    let write_u32 = |buf: &mut Vec<u8>, off: usize, v: u32| {
+        buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+    };
+    let write_u64 = |buf: &mut Vec<u8>, off: usize, v: u64| {
+        buf[off..off + 8].copy_from_slice(&v.to_le_bytes());
+    };
+
+    let mut import_dir_rva = 0u32;
+    let mut import_dir_size = 0u32;
+    if !imports.is_empty() {
+        import_dir_rva = sec_rva;
+        let desc_count = imports.len() + 1;
+        let desc_bytes = desc_count * 20;
+        sec.resize(desc_bytes, 0);
+        import_dir_size = desc_bytes as u32;
+
+        for (idx, (dll_name, syms)) in imports.iter().enumerate() {
+            let dll_name_rva = sec_rva + sec.len() as u32;
+            sec.extend_from_slice(dll_name.as_bytes());
+            sec.push(0);
+            while !sec.len().is_multiple_of(8) {
+                sec.push(0);
+            }
+
+            let int_off = sec.len();
+            let int_rva = sec_rva + int_off as u32;
+            sec.resize(int_off + (syms.len() + 1) * 8, 0);
+
+            let iat_off = sec.len();
+            let iat_rva = sec_rva + iat_off as u32;
+            sec.resize(iat_off + (syms.len() + 1) * 8, 0);
+
+            for (s_idx, sym) in syms.iter().enumerate() {
+                let thunk_val: u64 = match sym {
+                    TestImport::Ordinal(ord) => (1u64 << 63) | u64::from(*ord),
+                    TestImport::Name(name) => {
+                        let hint_rva = sec_rva + sec.len() as u32;
+                        sec.extend_from_slice(&0u16.to_le_bytes());
+                        sec.extend_from_slice(name.as_bytes());
+                        sec.push(0);
+                        if !sec.len().is_multiple_of(2) {
+                            sec.push(0);
+                        }
+                        u64::from(hint_rva)
+                    }
+                };
+                write_u64(&mut sec, int_off + s_idx * 8, thunk_val);
+                write_u64(&mut sec, iat_off + s_idx * 8, thunk_val);
+            }
+
+            let desc_off = idx * 20;
+            write_u32(&mut sec, desc_off, int_rva);
+            write_u32(&mut sec, desc_off + 12, dll_name_rva);
+            write_u32(&mut sec, desc_off + 16, iat_rva);
+        }
+    }
+
+    let sec_file_size = sec.len().max(0x200).next_multiple_of(0x200);
+    sec.resize(sec_file_size, 0);
+
+    let total_size = sec_file_off + sec_file_size;
+    let mut pe = vec![0u8; total_size];
+    pe[0..2].copy_from_slice(b"MZ");
+    let pe_off: usize = 0x80;
+    write_u32(&mut pe, 0x3C, pe_off as u32);
+    pe[pe_off..pe_off + 4].copy_from_slice(b"PE\0\0");
+
+    let coff = pe_off + 4;
+    write_u16(&mut pe, coff, IMAGE_FILE_MACHINE_AMD64);
+    write_u16(&mut pe, coff + 2, 1);
+    write_u16(&mut pe, coff + 16, 0xF0);
+    write_u16(&mut pe, coff + 18, 0x0022);
+
+    let opt = coff + 20;
+    write_u16(&mut pe, opt, IMAGE_NT_OPTIONAL_HDR64_MAGIC);
+    write_u64(&mut pe, opt + 24, 0x0001_4000_0000);
+    write_u32(&mut pe, opt + 32, 0x1000);
+    write_u32(&mut pe, opt + 36, 0x200);
+    write_u32(
+        &mut pe,
+        opt + 56,
+        sec_rva + sec_file_size.next_multiple_of(0x1000) as u32,
+    );
+    write_u32(&mut pe, opt + 60, sec_file_off as u32);
+    write_u32(&mut pe, opt + 108, 16);
+
+    let dd = opt + 112;
+    if import_dir_rva != 0 {
+        write_u32(
+            &mut pe,
+            dd + IMAGE_DIRECTORY_ENTRY_IMPORT * 8,
+            import_dir_rva,
+        );
+        write_u32(
+            &mut pe,
+            dd + IMAGE_DIRECTORY_ENTRY_IMPORT * 8 + 4,
+            import_dir_size,
+        );
+    }
+
+    let sec_hdr = opt + 0xF0;
+    pe[sec_hdr..sec_hdr + 8].copy_from_slice(b".rdata\0\0");
+    write_u32(&mut pe, sec_hdr + 8, sec_file_size as u32);
+    write_u32(&mut pe, sec_hdr + 12, sec_rva);
+    write_u32(&mut pe, sec_hdr + 16, sec_file_size as u32);
+    write_u32(&mut pe, sec_hdr + 20, sec_file_off as u32);
+    write_u32(
+        &mut pe,
+        sec_hdr + 36,
+        IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE,
+    );
+
+    pe[sec_file_off..sec_file_off + sec_file_size].copy_from_slice(&sec);
+    pe
+}
+
+fn make_registry() -> ExportRegistry {
+    let mut reg = ExportRegistry::new();
+    register_kernel_exports(&mut reg);
+    reg
+}
+
+fn test_ctx(dir: &TempDir) -> Arc<KernelContext> {
+    let vfs = Arc::new(LooseDirVfs::open(&dir.0).unwrap());
+    KernelContext::new(vfs, Arc::from(default_memory()), Arc::from(default_clock()))
+}
+
+#[test]
+fn pe32_plus_audit_resolves_all_ucrt_win32_and_gamecore_exports() {
+    let crt_math = [
+        "sin",
+        "sinf",
+        "cos",
+        "cosf",
+        "tan",
+        "tanf",
+        "asin",
+        "asinf",
+        "acos",
+        "acosf",
+        "atan",
+        "atanf",
+        "atan2",
+        "atan2f",
+        "exp",
+        "expf",
+        "exp2",
+        "exp2f",
+        "log",
+        "logf",
+        "log2",
+        "log2f",
+        "log10f",
+        "pow",
+        "powf",
+        "fmod",
+        "fmodf",
+        "ceilf",
+        "cbrtf",
+        "erff",
+        "sinhf",
+        "lroundf",
+        "modf",
+        "modff",
+        "nextafterf",
+        "nexttowardf",
+        "remainderf",
+        "_dtest",
+        "_fdtest",
+        "_fdsign",
+        "__setusermatherr",
+    ]
+    .map(TestImport::Name);
+
+    let crt_string = [
+        "strcmp",
+        "strcpy",
+        "strcpy_s",
+        "strcat",
+        "strcat_s",
+        "strncpy",
+        "strncpy_s",
+        "strncmp",
+        "strncat",
+        "_stricmp",
+        "_strnicmp",
+        "strcspn",
+        "strpbrk",
+        "strtok",
+        "strtok_s",
+        "wcslen",
+        "wcscmp",
+        "wcscoll",
+        "_wcsicoll",
+        "_wcsnicmp",
+        "wcscat_s",
+        "wcsncpy",
+        "isalnum",
+        "isalpha",
+        "isdigit",
+        "islower",
+        "isspace",
+        "isxdigit",
+        "tolower",
+        "toupper",
+    ]
+    .map(TestImport::Name);
+
+    let crt_convert = [
+        "atoi",
+        "atof",
+        "atoll",
+        "_itoa",
+        "strtol",
+        "strtoll",
+        "strtoul",
+        "strtoull",
+        "_strtoi64",
+        "_strtoui64",
+        "strtod",
+        "strtof",
+    ]
+    .map(TestImport::Name);
+
+    let crt_utility = ["qsort", "bsearch", "rand", "srand"].map(TestImport::Name);
+    let crt_time = [
+        "_time64",
+        "_ftime64",
+        "_gmtime64",
+        "_gmtime64_s",
+        "_localtime64_s",
+        "_mktime64",
+        "_mkgmtime64",
+        "_difftime64",
+        "strftime",
+    ]
+    .map(TestImport::Name);
+    let crt_locale = ["_configthreadlocale", "localeconv"].map(TestImport::Name);
+    let crt_heap = ["_set_new_mode"].map(TestImport::Name);
+    let crt_runtime = [
+        "_errno",
+        "_get_errno",
+        "_set_errno",
+        "_c_exit",
+        "_get_narrow_winmain_command_line",
+        "_invalid_parameter_noinfo",
+        "_invalid_parameter_noinfo_noreturn",
+        "_register_thread_local_exe_atexit_callback",
+        "_set_invalid_parameter_handler",
+    ]
+    .map(TestImport::Name);
+    let crt_fs = ["_wstat64", "remove", "_lock_file", "_unlock_file"].map(TestImport::Name);
+    let crt_stdio = [
+        "fopen",
+        "_wfopen",
+        "fclose",
+        "fread",
+        "fwrite",
+        "fseek",
+        "_fseeki64",
+        "ftell",
+        "fgetpos",
+        "fsetpos",
+        "fflush",
+        "fgetc",
+        "fputc",
+        "ungetc",
+        "rewind",
+        "setvbuf",
+        "__acrt_iob_func",
+        "__p__commode",
+        "_get_stream_buffer_pointers",
+        "__stdio_common_vfprintf",
+        "__stdio_common_vfwprintf",
+        "__stdio_common_vsprintf",
+        "__stdio_common_vsprintf_s",
+        "__stdio_common_vsnwprintf_s",
+        "__stdio_common_vswprintf",
+        "__stdio_common_vswprintf_s",
+        "__stdio_common_vsscanf",
+        "__stdio_common_vswscanf",
+    ]
+    .map(TestImport::Name);
+
+    let ntuser = [
+        "CreateWindowExA",
+        "DefWindowProcA",
+        "RegisterClassExA",
+        "ShowWindow",
+        "DispatchMessageA",
+        "PeekMessageA",
+        "TranslateMessage",
+    ]
+    .map(TestImport::Name);
+
+    let kernel_extra = [
+        "SetProcessPriorityBoost",
+        "GetProcessId",
+        "GetThreadPriority",
+        "OpenThread",
+        "SetThreadPriority",
+        "SuspendThread",
+        "LoadLibraryExA",
+        "LoadLibraryExW",
+        "CreateDirectoryW",
+        "DeleteFileW",
+        "FileTimeToLocalFileTime",
+        "FindClose",
+        "FindFirstFileW",
+        "FindNextFileW",
+        "FlushFileBuffers",
+        "GetDiskFreeSpaceExW",
+        "GetFileAttributesA",
+        "GetFileAttributesExW",
+        "GetFileAttributesW",
+        "GetFileTime",
+        "LocalFileTimeToFileTime",
+        "RemoveDirectoryW",
+        "SetEndOfFile",
+        "SetFileAttributesW",
+        "SetFileTime",
+        "MoveFileExW",
+        "GetUserDefaultGeoName",
+        "VirtualQueryEx",
+        "FormatMessageA",
+        "GetUserDefaultLocaleName",
+        "LocaleNameToLCID",
+        "CreateEventW",
+        "CreateSemaphoreExW",
+        "WaitForSingleObjectEx",
+        "RegisterAppStateChangeNotification",
+        "UnregisterAppStateChangeNotification",
+        "RegisterAppConstrainedChangeNotification",
+        "UnregisterAppConstrainedChangeNotification",
+        "GetCurrentThreadStackLimits",
+        "GetThreadGroupAffinity",
+        "SetThreadGroupAffinity",
+        "GetLocalTime",
+        "GetLogicalProcessorInformation",
+        "GetSystemTime",
+        "GlobalMemoryStatusEx",
+        "WerRegisterFile",
+        "FileTimeToSystemTime",
+        "SystemTimeToFileTime",
+        "GetSystemTimePreciseAsFileTime",
+        "CoCreateGuid",
+        "CoCreateInstance",
+        "CoInitializeEx",
+        "CoTaskMemFree",
+        "CoUninitialize",
+        "PropVariantClear",
+        "StringFromGUID2",
+        "lstrcmpW",
+        "SetNamedPipeHandleState",
+        "WaitNamedPipeW",
+        "GetDateFormatEx",
+        "GetTimeFormatEx",
+    ]
+    .map(TestImport::Name);
+
+    let advapi = ["RegOpenKeyW", "RegQueryValueExW", "RegCloseKey"].map(TestImport::Name);
+    let bcrypt = [
+        "BCryptOpenAlgorithmProvider",
+        "BCryptGenRandom",
+        "BCryptCloseAlgorithmProvider",
+    ]
+    .map(TestImport::Name);
+    let xcrdapi = [TestImport::Name("DStorageGetFactory")];
+    let gameinput = [TestImport::Ordinal(1), TestImport::Name("GameInputCreate")];
+    let xmem = [
+        "XMemAlloc",
+        "XMemAllocDefault",
+        "XMemFree",
+        "XMemFreeDefault",
+        "XMemAllocatePhysicalPages",
+        "XMemFreePhysicalPages",
+        "XMemMapPhysicalPages",
+        "XMemMapPhysicalPagesScatter",
+        "XMemVirtualAlloc",
+        "XMemTransferMemory",
+        "XMemGetWorkingSetStatistics",
+        "XMemIsToolsMemAvailable",
+    ]
+    .map(TestImport::Name);
+    let d3d12_xs = [
+        "D3D12XboxCreateDevice",
+        "D3D12ConfigureVirtualMemoryX",
+        "D3D12SerializeVersionedRootSignature",
+    ]
+    .map(TestImport::Name);
+    let xg_xs = ["XGCreateTextureComputer", "XGSuggestSwizzleMode"].map(TestImport::Name);
+
+    let pe_bytes = build_pe32_plus_with_imports(&[
+        ("api-ms-win-crt-math-l1-1-0.dll", &crt_math),
+        ("api-ms-win-crt-string-l1-1-0.dll", &crt_string),
+        ("api-ms-win-crt-convert-l1-1-0.dll", &crt_convert),
+        ("api-ms-win-crt-utility-l1-1-0.dll", &crt_utility),
+        ("api-ms-win-crt-time-l1-1-0.dll", &crt_time),
+        ("api-ms-win-crt-locale-l1-1-0.dll", &crt_locale),
+        ("api-ms-win-crt-heap-l1-1-0.dll", &crt_heap),
+        ("api-ms-win-crt-runtime-l1-1-0.dll", &crt_runtime),
+        ("api-ms-win-crt-filesystem-l1-1-0.dll", &crt_fs),
+        ("api-ms-win-crt-stdio-l1-1-0.dll", &crt_stdio),
+        ("ext-ms-win-rtcore-ntuser-window-l1-1-0.dll", &ntuser),
+        ("KERNEL32.dll", &kernel_extra),
+        ("ADVAPI32.dll", &advapi),
+        ("bcrypt.dll", &bcrypt),
+        ("xcrdapi.dll", &xcrdapi),
+        ("gameinput.dll", &gameinput),
+        ("xmem.dll", &xmem),
+        ("d3d12_xs.dll", &d3d12_xs),
+        ("xg_xs.dll", &xg_xs),
+    ]);
+
+    let audit = audit_pe_imports(&pe_bytes).unwrap();
+    assert_eq!(
+        audit.missing_count,
+        0,
+        "unexpected missing imports:\n{}",
+        audit.format_report()
+    );
+    assert_eq!(audit.resolved_count, audit.total_imports);
+
+    let ntuser_audit = audit
+        .dlls
+        .iter()
+        .find(|d| d.dll_name.starts_with("ext-ms-win-rtcore-ntuser-"))
+        .unwrap();
+    assert_eq!(ntuser_audit.redirected_to.as_deref(), Some("user32"));
+    assert!(matches!(
+        ntuser_audit.symbols[0].status,
+        SymbolAuditStatus::ResolvedHle { ref target_module } if target_module == "user32"
+    ));
+
+    let gi_audit = audit
+        .dlls
+        .iter()
+        .find(|d| d.normalized_name == "gameinput")
+        .unwrap();
+    assert!(gi_audit.symbols[0].is_ordinal);
+    assert_eq!(gi_audit.symbols[0].symbol, "Ordinal(#1)");
+    assert!(gi_audit.symbols[0].is_resolved());
+}
+
+#[test]
+fn ucrt_math_string_convert_qsort_and_time_thunks_execute_cleanly() {
+    let reg = make_registry();
+    let resolve = |module: &str, name: &str| -> usize {
+        reg.resolve(
+            module,
+            &ImportSymbol::Name {
+                hint: 0,
+                name: name.to_string(),
+            },
+        )
+        .unwrap_or_else(|| panic!("missing {module}!{name}"))
+    };
+
+    // Math
+    let erff_fn: unsafe extern "win64" fn(f32) -> f32 =
+        unsafe { std::mem::transmute(resolve("ucrtbase", "erff")) };
+    let lroundf_fn: unsafe extern "win64" fn(f32) -> i32 =
+        unsafe { std::mem::transmute(resolve("ucrtbase", "lroundf")) };
+    let modff_fn: unsafe extern "win64" fn(f32, *mut f32) -> f32 =
+        unsafe { std::mem::transmute(resolve("ucrtbase", "modff")) };
+    let fdtest_fn: unsafe extern "win64" fn(*const f32) -> i16 =
+        unsafe { std::mem::transmute(resolve("ucrtbase", "_fdtest")) };
+    unsafe {
+        assert!((erff_fn(1.0) - 0.842_700_8).abs() < 1e-5);
+        assert_eq!(lroundf_fn(2.5), 3);
+        let mut int_part = 0.0_f32;
+        let frac = modff_fn(3.25, &mut int_part);
+        assert_eq!(int_part, 3.0);
+        assert!((frac - 0.25).abs() < 1e-6);
+        let z = 0.0_f32;
+        assert_eq!(fdtest_fn(&z), 0);
+    }
+
+    // String & convert
+    let strcpy_s_fn: unsafe extern "win64" fn(*mut u8, usize, *const u8) -> i32 =
+        unsafe { std::mem::transmute(resolve("ucrtbase", "strcpy_s")) };
+    let strtok_s_fn: unsafe extern "win64" fn(*mut u8, *const u8, *mut *mut u8) -> *mut u8 =
+        unsafe { std::mem::transmute(resolve("ucrtbase", "strtok_s")) };
+    let strtoll_fn: unsafe extern "win64" fn(*const u8, *mut *mut u8, i32) -> i64 =
+        unsafe { std::mem::transmute(resolve("ucrtbase", "strtoll")) };
+    unsafe {
+        let mut buf = [0u8; 32];
+        assert_eq!(
+            strcpy_s_fn(buf.as_mut_ptr(), buf.len(), b"a,b,c\0".as_ptr()),
+            0
+        );
+        let mut ctx = std::ptr::null_mut();
+        let t1 = strtok_s_fn(buf.as_mut_ptr(), b",\0".as_ptr(), &mut ctx);
+        let t2 = strtok_s_fn(std::ptr::null_mut(), b",\0".as_ptr(), &mut ctx);
+        assert_eq!(*t1, b'a');
+        assert_eq!(*t2, b'b');
+
+        let mut end = std::ptr::null_mut();
+        assert_eq!(strtoll_fn(b"  -0x2A!\0".as_ptr(), &mut end, 0), -42);
+        assert_eq!(*end, b'!');
+    }
+
+    // qsort & bsearch
+    unsafe extern "win64" fn cmp_i32(a: *const u8, b: *const u8) -> i32 {
+        let va = unsafe { *(a as *const i32) };
+        let vb = unsafe { *(b as *const i32) };
+        va.cmp(&vb) as i32
+    }
+    let qsort_fn: unsafe extern "win64" fn(
+        *mut u8,
+        usize,
+        usize,
+        unsafe extern "win64" fn(*const u8, *const u8) -> i32,
+    ) = unsafe { std::mem::transmute(resolve("ucrtbase", "qsort")) };
+    let bsearch_fn: unsafe extern "win64" fn(
+        *const u8,
+        *const u8,
+        usize,
+        usize,
+        unsafe extern "win64" fn(*const u8, *const u8) -> i32,
+    ) -> *const u8 = unsafe { std::mem::transmute(resolve("ucrtbase", "bsearch")) };
+    let mut nums = [42i32, -5, 17, 0, 99, 3];
+    unsafe {
+        qsort_fn(
+            nums.as_mut_ptr().cast(),
+            nums.len(),
+            std::mem::size_of::<i32>(),
+            cmp_i32,
+        );
+        assert_eq!(nums, [-5, 0, 3, 17, 42, 99]);
+        let key = 17i32;
+        let found = bsearch_fn(
+            (&raw const key).cast(),
+            nums.as_ptr().cast(),
+            nums.len(),
+            std::mem::size_of::<i32>(),
+            cmp_i32,
+        );
+        assert!(!found.is_null());
+        assert_eq!(*(found as *const i32), 17);
+    }
+
+    // Time
+    let gmtime_s: unsafe extern "win64" fn(*mut CrtTm, *const i64) -> i32 =
+        unsafe { std::mem::transmute(resolve("ucrtbase", "_gmtime64_s")) };
+    let strftime_fn: unsafe extern "win64" fn(*mut u8, usize, *const u8, *const CrtTm) -> usize =
+        unsafe { std::mem::transmute(resolve("ucrtbase", "strftime")) };
+    unsafe {
+        let ts = 1_700_000_000i64; // 2023-11-14 22:13:20 UTC
+        let mut tm = CrtTm::default();
+        assert_eq!(gmtime_s(&mut tm, &ts), 0);
+        assert_eq!(tm.tm_year + 1900, 2023);
+        assert_eq!(tm.tm_mon + 1, 11);
+        assert_eq!(tm.tm_mday, 14);
+        let mut out = [0u8; 32];
+        let len = strftime_fn(
+            out.as_mut_ptr(),
+            out.len(),
+            b"%Y-%m-%d %H:%M:%S\0".as_ptr(),
+            &tm,
+        );
+        assert_eq!(&out[..len], b"2023-11-14 22:13:20");
+    }
+}
+
+#[test]
+fn ucrt_stdio_vfs_and_gamecore_xmem_gameinput_xcrdapi_d3d12_xg_work_end_to_end() {
+    let dir = TempDir::new("e2e");
+    fs::write(dir.0.join("hello.txt"), b"NyxiaVfsData").unwrap();
+    let ctx = test_ctx(&dir);
+    ctx.input()
+        .set_gamepad_state(
+            0,
+            GamepadState {
+                connected: true,
+                packet_number: 1,
+                buttons: 0x1000, // A
+                left_trigger: 255,
+                right_trigger: 0,
+                thumb_lx: 16383,
+                thumb_ly: -16383,
+                thumb_rx: 0,
+                thumb_ry: 0,
+            },
+        )
+        .unwrap();
+    let _guard = KernelContext::enter(&ctx);
+
+    let reg = make_registry();
+    let resolve = |module: &str, name: &str| -> usize {
+        reg.resolve(
+            module,
+            &ImportSymbol::Name {
+                hint: 0,
+                name: name.to_string(),
+            },
+        )
+        .unwrap_or_else(|| panic!("missing {module}!{name}"))
+    };
+
+    // stdio fopen / fread / fseek / ftell / fclose + _wstat64 + vsprintf
+    let fopen_fn: unsafe extern "win64" fn(*const u8, *const u8) -> *mut c_void =
+        unsafe { std::mem::transmute(resolve("ucrtbase", "fopen")) };
+    let fread_fn: unsafe extern "win64" fn(*mut u8, usize, usize, *mut c_void) -> usize =
+        unsafe { std::mem::transmute(resolve("ucrtbase", "fread")) };
+    let fseek_fn: unsafe extern "win64" fn(*mut c_void, i32, i32) -> i32 =
+        unsafe { std::mem::transmute(resolve("ucrtbase", "fseek")) };
+    let ftell_fn: unsafe extern "win64" fn(*mut c_void) -> i32 =
+        unsafe { std::mem::transmute(resolve("ucrtbase", "ftell")) };
+    let fclose_fn: unsafe extern "win64" fn(*mut c_void) -> i32 =
+        unsafe { std::mem::transmute(resolve("ucrtbase", "fclose")) };
+    let wstat64_fn: unsafe extern "win64" fn(*const u16, *mut CrtStat64) -> i32 =
+        unsafe { std::mem::transmute(resolve("ucrtbase", "_wstat64")) };
+    let vsprintf_fn: unsafe extern "win64" fn(
+        u64,
+        *mut u8,
+        usize,
+        *const u8,
+        usize,
+        *const usize,
+    ) -> i32 = unsafe { std::mem::transmute(resolve("ucrtbase", "__stdio_common_vsprintf")) };
+
+    unsafe {
+        let f = fopen_fn(b"hello.txt\0".as_ptr(), b"rb\0".as_ptr());
+        assert!(!f.is_null());
+        assert_eq!(fseek_fn(f, 5, 0), 0);
+        assert_eq!(ftell_fn(f), 5);
+        let mut rbuf = [0u8; 7];
+        assert_eq!(fread_fn(rbuf.as_mut_ptr(), 1, 7, f), 7);
+        assert_eq!(&rbuf, b"VfsData");
+        assert_eq!(fclose_fn(f), 0);
+
+        let wpath: Vec<u16> = "hello.txt\0".encode_utf16().collect();
+        let mut st = CrtStat64::default();
+        assert_eq!(wstat64_fn(wpath.as_ptr(), &mut st), 0);
+        assert_eq!(st.st_size, 12);
+
+        let mut pbuf = [0u8; 64];
+        let label = b"Nyxia\0";
+        let args = [label.as_ptr() as usize, 57usize];
+        let n = vsprintf_fn(
+            0,
+            pbuf.as_mut_ptr(),
+            pbuf.len(),
+            b"%s #%d\0".as_ptr(),
+            0,
+            args.as_ptr(),
+        );
+        assert_eq!(n, 9);
+        assert_eq!(&pbuf[..9], b"Nyxia #57");
+    }
+
+    // gameinput.dll Ordinal(#1) -> IGameInput -> GetCurrentReading -> GetGamepadState
+    let gi_create_addr = reg.resolve("gameinput", &ImportSymbol::Ordinal(1)).unwrap();
+    let gi_create: unsafe extern "win64" fn(*mut *mut c_void) -> i32 =
+        unsafe { std::mem::transmute(gi_create_addr) };
+    unsafe {
+        let mut gi_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(gi_create(&mut gi_ptr), 0);
+        assert!(!gi_ptr.is_null());
+        let vtbl = *(gi_ptr as *const *const usize);
+        let get_reading: unsafe extern "win64" fn(
+            *mut c_void,
+            u32,
+            *mut c_void,
+            *mut *mut c_void,
+        ) -> i32 = std::mem::transmute(*vtbl.add(4));
+        let release_gi: unsafe extern "win64" fn(*mut c_void) -> u32 =
+            std::mem::transmute(*vtbl.add(2));
+
+        let mut reading_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            get_reading(gi_ptr, 0x0008_0000, std::ptr::null_mut(), &mut reading_ptr),
+            0
+        );
+        assert!(!reading_ptr.is_null());
+        let r_vtbl = *(reading_ptr as *const *const usize);
+        let get_gp: unsafe extern "win64" fn(*mut c_void, *mut GameInputGamepadState) -> bool =
+            std::mem::transmute(*r_vtbl.add(22));
+        let release_r: unsafe extern "win64" fn(*mut c_void) -> u32 =
+            std::mem::transmute(*r_vtbl.add(2));
+        let mut gp = GameInputGamepadState::default();
+        assert!(get_gp(reading_ptr, &mut gp));
+        assert_eq!(gp.buttons, 0x0000_0004); // GameInputGamepadA
+        assert!((gp.left_trigger - 1.0).abs() < 1e-3);
+        assert_eq!(release_r(reading_ptr), 0);
+        assert_eq!(release_gi(gi_ptr), 0);
+    }
+
+    // xcrdapi!DStorageGetFactory
+    let ds_factory_fn: unsafe extern "win64" fn(*const u8, *mut *mut c_void) -> i32 =
+        unsafe { std::mem::transmute(resolve("xcrdapi", "DStorageGetFactory")) };
+    unsafe {
+        let mut factory: *mut c_void = std::ptr::null_mut();
+        assert_eq!(ds_factory_fn(std::ptr::null(), &mut factory), 0);
+        assert!(!factory.is_null());
+        let vtbl = *(factory as *const *const usize);
+        let release: unsafe extern "win64" fn(*mut c_void) -> u32 =
+            std::mem::transmute(*vtbl.add(2));
+        assert_eq!(release(factory), 0);
+    }
+
+    // xmem
+    let xmem_alloc: unsafe extern "win64" fn(usize, u64) -> *mut c_void =
+        unsafe { std::mem::transmute(resolve("xmem", "XMemAlloc")) };
+    let xmem_free: unsafe extern "win64" fn(*mut c_void, u64) =
+        unsafe { std::mem::transmute(resolve("xmem", "XMemFree")) };
+    let xmem_alloc_phys: unsafe extern "win64" fn(u64, usize, usize, *mut usize) -> i32 =
+        unsafe { std::mem::transmute(resolve("xmem", "XMemAllocatePhysicalPages")) };
+    let xmem_free_phys: unsafe extern "win64" fn(usize, *const usize) -> i32 =
+        unsafe { std::mem::transmute(resolve("xmem", "XMemFreePhysicalPages")) };
+    let xmem_stats: unsafe extern "win64" fn(*mut XMemWorkingSetStatistics) -> i32 =
+        unsafe { std::mem::transmute(resolve("xmem", "XMemGetWorkingSetStatistics")) };
+    let xmem_tools: unsafe extern "win64" fn() -> i32 =
+        unsafe { std::mem::transmute(resolve("xmem", "XMemIsToolsMemAvailable")) };
+    unsafe {
+        let p = xmem_alloc(1024, 0);
+        assert!(!p.is_null());
+        let mut pages = [0usize; 2];
+        assert_eq!(xmem_alloc_phys(0, 2, 65_536, pages.as_mut_ptr()), 0);
+        let mut stats = XMemWorkingSetStatistics::default();
+        assert_eq!(xmem_stats(&mut stats), 0);
+        assert!(stats.allocated_virtual_bytes >= 1024);
+        assert!(stats.allocated_physical_bytes >= 2 * 65_536);
+        assert_eq!(xmem_free_phys(2, pages.as_ptr()), 0);
+        xmem_free(p, 0);
+        assert_eq!(xmem_tools(), 0);
+    }
+
+    // d3d12_xs & xg_xs
+    let ser_rs: unsafe extern "win64" fn(*const c_void, *mut *mut c_void, *mut *mut c_void) -> i32 =
+        unsafe { std::mem::transmute(resolve("d3d12_xs", "D3D12SerializeVersionedRootSignature")) };
+    let xg_create: unsafe extern "win64" fn(*const XGTextureAddressDesc, *mut *mut c_void) -> i32 =
+        unsafe { std::mem::transmute(resolve("xg_xs", "XGCreateTextureComputer")) };
+    let xg_swizzle: unsafe extern "win64" fn(u32, u32, u32, u32) -> u32 =
+        unsafe { std::mem::transmute(resolve("xg_xs", "XGSuggestSwizzleMode")) };
+    unsafe {
+        let dummy_desc = 1usize;
+        let mut blob: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            ser_rs(
+                (&raw const dummy_desc).cast(),
+                &mut blob,
+                std::ptr::null_mut()
+            ),
+            0
+        );
+        assert!(!blob.is_null());
+        let b_vtbl = *(blob as *const *const usize);
+        let get_size: unsafe extern "win64" fn(*mut c_void) -> usize =
+            std::mem::transmute(*b_vtbl.add(4));
+        let release_b: unsafe extern "win64" fn(*mut c_void) -> u32 =
+            std::mem::transmute(*b_vtbl.add(2));
+        assert_eq!(get_size(blob), 32);
+        assert_eq!(release_b(blob), 0);
+
+        let desc = XGTextureAddressDesc {
+            width: 256,
+            height: 256,
+            depth: 1,
+            mip_levels: 1,
+            bytes_per_element: 4,
+            tile_mode: 1,
+        };
+        let mut comp: *mut c_void = std::ptr::null_mut();
+        assert_eq!(xg_create(&desc, &mut comp), 0);
+        let c_vtbl = *(comp as *const *const usize);
+        let get_res_size: unsafe extern "win64" fn(*mut c_void) -> u64 =
+            std::mem::transmute(*c_vtbl.add(3));
+        let release_c: unsafe extern "win64" fn(*mut c_void) -> u32 =
+            std::mem::transmute(*c_vtbl.add(2));
+        assert!(get_res_size(comp) >= 256 * 256 * 4);
+        assert_eq!(release_c(comp), 0);
+        assert_eq!(xg_swizzle(256, 256, 0, 0), 1);
+    }
+
+    // bcrypt & ole32
+    let bc_open: unsafe extern "win64" fn(*mut isize, *const u16, *const u16, u32) -> i32 =
+        unsafe { std::mem::transmute(resolve("bcrypt", "BCryptOpenAlgorithmProvider")) };
+    let bc_rand: unsafe extern "win64" fn(isize, *mut u8, u32, u32) -> i32 =
+        unsafe { std::mem::transmute(resolve("bcrypt", "BCryptGenRandom")) };
+    let bc_close: unsafe extern "win64" fn(isize, u32) -> i32 =
+        unsafe { std::mem::transmute(resolve("bcrypt", "BCryptCloseAlgorithmProvider")) };
+    let co_guid: unsafe extern "win64" fn(*mut GUID) -> i32 =
+        unsafe { std::mem::transmute(resolve("ole32", "CoCreateGuid")) };
+    let str_guid: unsafe extern "win64" fn(*const GUID, *mut u16, i32) -> i32 =
+        unsafe { std::mem::transmute(resolve("ole32", "StringFromGUID2")) };
+    unsafe {
+        let mut alg = 0isize;
+        assert_eq!(bc_open(&mut alg, std::ptr::null(), std::ptr::null(), 0), 0);
+        let mut rnd = [0u8; 16];
+        assert_eq!(bc_rand(alg, rnd.as_mut_ptr(), 16, 0), 0);
+        assert_ne!(rnd, [0u8; 16]);
+        assert_eq!(bc_close(alg, 0), 0);
+
+        let mut g = GUID::default();
+        assert_eq!(co_guid(&mut g), 0);
+        let mut gbuf = [0u16; 40];
+        assert_eq!(str_guid(&g, gbuf.as_mut_ptr(), 40), 39);
+    }
+}
