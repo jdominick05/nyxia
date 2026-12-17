@@ -9,6 +9,7 @@ use crate::error::{HleError, HleResult};
 use crate::exports::ExportRegistry;
 use crate::pe::{
     IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ, IMAGE_SCN_MEM_WRITE, PeImage, RelocKind,
+    RuntimeFunction,
 };
 use crate::tls;
 
@@ -108,6 +109,18 @@ impl LoadedImage {
     #[must_use]
     pub const fn pe(&self) -> &PeImage {
         &self.pe
+    }
+
+    /// Parsed `.pdata` `RUNTIME_FUNCTION` entries for this mapped image.
+    #[must_use]
+    pub fn runtime_functions(&self) -> &[RuntimeFunction] {
+        &self.pe.runtime_functions
+    }
+
+    /// Number of `.pdata` `RUNTIME_FUNCTION` entries in this mapped image.
+    #[must_use]
+    pub fn runtime_function_count(&self) -> usize {
+        self.pe.runtime_functions.len()
     }
 
     /// Query the applied [`MemoryProtection`] on the first page of section `name`.

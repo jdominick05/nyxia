@@ -38,6 +38,8 @@ pub const IMAGE_DIRECTORY_ENTRY_BASERELOC: usize = 5;
 pub const IMAGE_DIRECTORY_ENTRY_TLS: usize = 9;
 /// Data directory index for Import Address Table (IAT).
 pub const IMAGE_DIRECTORY_ENTRY_IAT: usize = 12;
+/// Data directory index for Delay-Load Import Table.
+pub const IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT: usize = 13;
 
 /// Base relocation type: padding / no-op.
 pub const IMAGE_REL_BASED_ABSOLUTE: u8 = 0;
@@ -217,6 +219,20 @@ pub struct ImportModule {
     pub entries: Vec<ImportEntry>,
 }
 
+/// Alias for an imported or delay-loaded DLL descriptor.
+pub type ImportDescriptor = ImportModule;
+
+/// One `RUNTIME_FUNCTION` entry from the PE32+ `.pdata` Exception Directory (`DataDirectory[3]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RuntimeFunction {
+    /// RVA of the start of the function.
+    pub begin_address: u32,
+    /// RVA of the end of the function.
+    pub end_address: u32,
+    /// RVA of the `UNWIND_INFO` structure.
+    pub unwind_info_address: u32,
+}
+
 /// Decoded base relocation entry kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RelocKind {
@@ -271,12 +287,16 @@ pub struct PeImage {
     pub exports: Option<ExportDirectory>,
     /// Imported modules and IAT slots.
     pub imports: Vec<ImportModule>,
+    /// Delay-load imported modules and INT/IAT slots (`DataDirectory[13]`).
+    pub delay_imports: Vec<ImportDescriptor>,
     /// Parsed base relocation entries.
     pub relocations: Vec<RelocEntry>,
     /// Parsed 64-bit TLS directory if present.
     pub tls: Option<TlsDirectory64>,
     /// Exception (`.pdata`) directory location if present.
     pub exception_directory: Option<DataDirectory>,
+    /// Parsed `.pdata` `RUNTIME_FUNCTION` entries (`DataDirectory[3]`).
+    pub runtime_functions: Vec<RuntimeFunction>,
 }
 
 impl PeImage {
@@ -525,15 +545,18 @@ impl PeImage {
             sections,
             exports: None,
             imports: Vec::new(),
+            delay_imports: Vec::new(),
             relocations: Vec::new(),
             tls: None,
             exception_directory: None,
+            runtime_functions: Vec::new(),
         };
 
         if let Some(dir) = pe.data_directory(IMAGE_DIRECTORY_ENTRY_EXCEPTION)
             && dir.is_present()
         {
             pe.exception_directory = Some(dir);
+            pe.runtime_functions = pe.parse_exception_directory(bytes, dir)?;
         }
 
         if let Some(dir) = pe.data_directory(IMAGE_DIRECTORY_ENTRY_EXPORT)
@@ -546,6 +569,12 @@ impl PeImage {
             && dir.is_present()
         {
             pe.imports = pe.parse_imports(bytes, dir)?;
+        }
+
+        if let Some(dir) = pe.data_directory(IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT)
+            && dir.is_present()
+        {
+            pe.delay_imports = pe.parse_delay_imports(bytes, dir)?;
         }
 
         if let Some(dir) = pe.data_directory(IMAGE_DIRECTORY_ENTRY_BASERELOC)
@@ -580,6 +609,18 @@ impl PeImage {
     pub fn has_reloc_directory(&self) -> bool {
         self.data_directory(IMAGE_DIRECTORY_ENTRY_BASERELOC)
             .is_some_and(DataDirectory::is_present)
+    }
+
+    /// Return `true` if any delay-load import descriptors were parsed.
+    #[must_use]
+    pub fn has_delay_imports(&self) -> bool {
+        !self.delay_imports.is_empty()
+    }
+
+    /// Return the parsed `.pdata` `RUNTIME_FUNCTION` entries.
+    #[must_use]
+    pub fn runtime_functions(&self) -> &[RuntimeFunction] {
+        &self.runtime_functions
     }
 
     /// Translate an RVA into an initialized file byte offset, verifying at least `len` bytes remain.
@@ -763,50 +804,7 @@ impl PeImage {
             } else {
                 first_thunk
             };
-
-            let mut entries = Vec::new();
-            for thunk_idx in 0..MAX_IMPORT_THUNKS {
-                let slot_offset_bytes = u32::try_from(thunk_idx * 8).map_err(|_| {
-                    HleError::BoundsViolation("import thunk offset overflow".into())
-                })?;
-                let int_slot_rva = lookup_rva.checked_add(slot_offset_bytes).ok_or_else(|| {
-                    HleError::BoundsViolation("import lookup RVA overflow".into())
-                })?;
-                let iat_slot_rva = first_thunk
-                    .checked_add(slot_offset_bytes)
-                    .ok_or_else(|| HleError::BoundsViolation("IAT slot RVA overflow".into()))?;
-
-                let thunk_file_off = self.rva_to_file_offset(bytes, int_slot_rva, 8)?;
-                let thunk_val = read_u64(bytes, thunk_file_off)?;
-                if thunk_val == 0 {
-                    break;
-                }
-
-                validate_rva_range(iat_slot_rva, 8, self.optional.size_of_image, "IAT slot")?;
-
-                let symbol = if (thunk_val & (1u64 << 63)) != 0 {
-                    ImportSymbol::Ordinal((thunk_val & 0xFFFF) as u16)
-                } else {
-                    if (thunk_val >> 32) != 0 {
-                        return Err(HleError::BoundsViolation(format!(
-                            "import Hint/Name RVA exceeds 32-bit range: {thunk_val:#x}"
-                        )));
-                    }
-                    let hint_name_rva = thunk_val as u32;
-                    let hint_off = self.rva_to_file_offset(bytes, hint_name_rva, 3)?;
-                    let hint = read_u16(bytes, hint_off)?;
-                    let name_rva = hint_name_rva.checked_add(2).ok_or_else(|| {
-                        HleError::BoundsViolation("import name RVA overflow".into())
-                    })?;
-                    let name = self.read_cstr_at_rva(bytes, name_rva)?;
-                    ImportSymbol::Name { hint, name }
-                };
-
-                entries.push(ImportEntry {
-                    iat_rva: iat_slot_rva,
-                    symbol,
-                });
-            }
+            let entries = self.parse_import_thunks(bytes, lookup_rva, first_thunk)?;
 
             modules.push(ImportModule {
                 name: module_name,
@@ -816,6 +814,195 @@ impl PeImage {
         }
 
         Ok(modules)
+    }
+
+    fn parse_delay_imports(
+        &self,
+        bytes: &[u8],
+        dir: DataDirectory,
+    ) -> HleResult<Vec<ImportDescriptor>> {
+        const DELAY_DESC_SIZE: usize = 32;
+        let max_descs = (dir.size as usize) / DELAY_DESC_SIZE;
+        if max_descs == 0 {
+            return Err(HleError::BoundsViolation(
+                "delay import directory smaller than one 32-byte descriptor".into(),
+            ));
+        }
+        let base_off =
+            self.rva_to_file_offset(bytes, dir.virtual_address, max_descs * DELAY_DESC_SIZE)?;
+
+        let mut modules = Vec::new();
+        for desc_idx in 0..max_descs {
+            let off = base_off + desc_idx * DELAY_DESC_SIZE;
+            let gr_attrs = read_u32(bytes, off)?;
+            let raw_dll_name = read_u32(bytes, off + 4)?;
+            let raw_hmod = read_u32(bytes, off + 8)?;
+            let raw_iat = read_u32(bytes, off + 12)?;
+            let raw_int = read_u32(bytes, off + 16)?;
+            let raw_bound_iat = read_u32(bytes, off + 20)?;
+            let raw_unload_iat = read_u32(bytes, off + 24)?;
+            let dw_time_stamp = read_u32(bytes, off + 28)?;
+
+            if gr_attrs == 0
+                && raw_dll_name == 0
+                && raw_hmod == 0
+                && raw_iat == 0
+                && raw_int == 0
+                && raw_bound_iat == 0
+                && raw_unload_iat == 0
+                && dw_time_stamp == 0
+            {
+                break;
+            }
+            if raw_dll_name == 0 || raw_iat == 0 || raw_int == 0 {
+                return Err(HleError::InvalidPe(
+                    "delay import descriptor missing DLL name, rvaIAT, or rvaINT".into(),
+                ));
+            }
+
+            let is_rva_based = (gr_attrs & 1) != 0;
+            let dll_name_rva = self.delay_field_to_rva(raw_dll_name, is_rva_based, "rvaDLLName")?;
+            let iat_rva = self.delay_field_to_rva(raw_iat, is_rva_based, "rvaIAT")?;
+            let int_rva = self.delay_field_to_rva(raw_int, is_rva_based, "rvaINT")?;
+
+            let module_name = self.read_cstr_at_rva(bytes, dll_name_rva)?;
+            let entries = self.parse_import_thunks(bytes, int_rva, iat_rva)?;
+
+            modules.push(ImportDescriptor {
+                name: module_name,
+                first_thunk_rva: iat_rva,
+                entries,
+            });
+        }
+
+        Ok(modules)
+    }
+
+    fn delay_field_to_rva(&self, raw: u32, is_rva_based: bool, field: &str) -> HleResult<u32> {
+        let rva = if is_rva_based {
+            raw
+        } else {
+            let delta = u64::from(raw)
+                .checked_sub(self.optional.image_base)
+                .ok_or_else(|| {
+                    HleError::BoundsViolation(format!(
+                        "delay import {field} VA {raw:#x} is below ImageBase {:#x}",
+                        self.optional.image_base
+                    ))
+                })?;
+            u32::try_from(delta).map_err(|_| {
+                HleError::BoundsViolation(format!(
+                    "delay import {field} RVA {delta:#x} overflows u32"
+                ))
+            })?
+        };
+        if rva >= self.optional.size_of_image {
+            return Err(HleError::BoundsViolation(format!(
+                "delay import {field} RVA {rva:#x} >= SizeOfImage ({:#x})",
+                self.optional.size_of_image
+            )));
+        }
+        Ok(rva)
+    }
+
+    fn parse_import_thunks(
+        &self,
+        bytes: &[u8],
+        lookup_rva: u32,
+        first_thunk_rva: u32,
+    ) -> HleResult<Vec<ImportEntry>> {
+        let mut entries = Vec::new();
+        for thunk_idx in 0..MAX_IMPORT_THUNKS {
+            let slot_offset_bytes = u32::try_from(thunk_idx * 8)
+                .map_err(|_| HleError::BoundsViolation("import thunk offset overflow".into()))?;
+            let int_slot_rva = lookup_rva
+                .checked_add(slot_offset_bytes)
+                .ok_or_else(|| HleError::BoundsViolation("import lookup RVA overflow".into()))?;
+            let iat_slot_rva = first_thunk_rva
+                .checked_add(slot_offset_bytes)
+                .ok_or_else(|| HleError::BoundsViolation("IAT slot RVA overflow".into()))?;
+
+            let thunk_file_off = self.rva_to_file_offset(bytes, int_slot_rva, 8)?;
+            let thunk_val = read_u64(bytes, thunk_file_off)?;
+            if thunk_val == 0 {
+                break;
+            }
+
+            validate_rva_range(iat_slot_rva, 8, self.optional.size_of_image, "IAT slot")?;
+
+            let symbol = if (thunk_val & (1u64 << 63)) != 0 {
+                ImportSymbol::Ordinal((thunk_val & 0xFFFF) as u16)
+            } else {
+                if (thunk_val >> 32) != 0 {
+                    return Err(HleError::BoundsViolation(format!(
+                        "import Hint/Name RVA exceeds 32-bit range: {thunk_val:#x}"
+                    )));
+                }
+                let hint_name_rva = thunk_val as u32;
+                let hint_off = self.rva_to_file_offset(bytes, hint_name_rva, 3)?;
+                let hint = read_u16(bytes, hint_off)?;
+                let name_rva = hint_name_rva
+                    .checked_add(2)
+                    .ok_or_else(|| HleError::BoundsViolation("import name RVA overflow".into()))?;
+                let name = self.read_cstr_at_rva(bytes, name_rva)?;
+                ImportSymbol::Name { hint, name }
+            };
+
+            entries.push(ImportEntry {
+                iat_rva: iat_slot_rva,
+                symbol,
+            });
+        }
+        Ok(entries)
+    }
+
+    fn parse_exception_directory(
+        &self,
+        bytes: &[u8],
+        dir: DataDirectory,
+    ) -> HleResult<Vec<RuntimeFunction>> {
+        const RUNTIME_FN_SIZE: usize = 12;
+        let dir_size = dir.size as usize;
+        if !dir_size.is_multiple_of(RUNTIME_FN_SIZE) {
+            return Err(HleError::BoundsViolation(format!(
+                "exception directory size {dir_size} is not a multiple of {RUNTIME_FN_SIZE} bytes"
+            )));
+        }
+        let base_off = self.rva_to_file_offset(bytes, dir.virtual_address, dir_size)?;
+        let count = dir_size / RUNTIME_FN_SIZE;
+        let mut funcs = Vec::with_capacity(count);
+        for idx in 0..count {
+            let off = base_off + idx * RUNTIME_FN_SIZE;
+            let begin_address = read_u32(bytes, off)?;
+            let end_address = read_u32(bytes, off + 4)?;
+            let unwind_info_address = read_u32(bytes, off + 8)?;
+            if begin_address == 0 && end_address == 0 && unwind_info_address == 0 {
+                continue;
+            }
+            if begin_address >= end_address {
+                return Err(HleError::BoundsViolation(format!(
+                    ".pdata RUNTIME_FUNCTION[{idx}] has begin_address ({begin_address:#x}) >= end_address ({end_address:#x})"
+                )));
+            }
+            if end_address > self.optional.size_of_image {
+                return Err(HleError::BoundsViolation(format!(
+                    ".pdata RUNTIME_FUNCTION[{idx}] end_address ({end_address:#x}) > SizeOfImage ({:#x})",
+                    self.optional.size_of_image
+                )));
+            }
+            if unwind_info_address != 0 && unwind_info_address >= self.optional.size_of_image {
+                return Err(HleError::BoundsViolation(format!(
+                    ".pdata RUNTIME_FUNCTION[{idx}] unwind_info_address ({unwind_info_address:#x}) >= SizeOfImage ({:#x})",
+                    self.optional.size_of_image
+                )));
+            }
+            funcs.push(RuntimeFunction {
+                begin_address,
+                end_address,
+                unwind_info_address,
+            });
+        }
+        Ok(funcs)
     }
 
     fn parse_relocations(&self, bytes: &[u8], dir: DataDirectory) -> HleResult<Vec<RelocEntry>> {

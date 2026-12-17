@@ -1,7 +1,7 @@
 //! Clean-room multi-module PE32+ loader, recursive DLL dependency resolver,
 //! export forwarder resolver, and `DllMain` / static TLS lifecycle manager.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use nyxia_os::HostMemory;
@@ -11,8 +11,11 @@ use crate::error::{HleError, HleResult};
 use crate::exports::{ExportKey, ExportRegistry, normalize_module_name};
 use crate::kernel::translate_guest_path;
 use crate::loader::{LoadOptions, LoadedImage, PeLoader};
-use crate::pe::{ExportSymbol, ImportSymbol, PeImage};
-use crate::tls::{DLL_PROCESS_ATTACH, DLL_PROCESS_DETACH, DLL_THREAD_ATTACH, DLL_THREAD_DETACH};
+use crate::pe::{ExportSymbol, ImportModule, ImportSymbol, PeImage};
+use crate::tls::{
+    DLL_PROCESS_ATTACH, DLL_PROCESS_DETACH, DLL_THREAD_ATTACH, DLL_THREAD_DETACH,
+    count_tls_callbacks_in_pe,
+};
 
 const MAX_FORWARDER_DEPTH: usize = 16;
 const HOST_MODULE_BASE: usize = 0x7FFE_0000_0000;
@@ -25,9 +28,31 @@ struct LoadedModuleRecord {
     dependencies: Vec<String>,
     ref_count: usize,
     is_dll: bool,
+    runtime_function_count: usize,
     attached: bool,
     attaching: bool,
     detaching: bool,
+}
+
+/// Runtime metadata snapshot for a loaded guest module.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModuleMetadata {
+    /// Canonical normalized module name.
+    pub canonical_name: String,
+    /// Mapped base address (`HMODULE`).
+    pub base: usize,
+    /// Declared `SizeOfImage` in bytes.
+    pub image_size: usize,
+    /// Whether COFF flags mark this module as a DLL.
+    pub is_dll: bool,
+    /// Direct guest DLL dependencies (canonical names).
+    pub dependencies: Vec<String>,
+    /// Current reference count.
+    pub ref_count: usize,
+    /// Number of `.pdata` `RUNTIME_FUNCTION` entries registered for this module.
+    pub runtime_function_count: usize,
+    /// Whether `DLL_PROCESS_ATTACH` has completed.
+    pub attached: bool,
 }
 
 #[derive(Debug)]
@@ -155,6 +180,34 @@ impl ModuleManager {
             .unwrap_or_else(|e| e.into_inner())
             .load_order
             .clone()
+    }
+
+    /// Return runtime metadata (including `.pdata` function count) for a loaded module.
+    #[must_use]
+    pub fn module_metadata(&self, module_name: &str) -> Option<ModuleMetadata> {
+        let key = normalize_module_name(file_name_part(module_name));
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.modules.get(&key).map(|rec| ModuleMetadata {
+            canonical_name: rec.canonical_name.clone(),
+            base: rec.image.base(),
+            image_size: rec.image.image_size(),
+            is_dll: rec.is_dll,
+            dependencies: rec.dependencies.clone(),
+            ref_count: rec.ref_count,
+            runtime_function_count: rec.runtime_function_count,
+            attached: rec.attached,
+        })
+    }
+
+    /// Total number of `.pdata` `RUNTIME_FUNCTION` entries across all loaded guest modules.
+    #[must_use]
+    pub fn total_runtime_functions(&self) -> usize {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .modules
+            .values()
+            .map(|rec| rec.runtime_function_count)
+            .sum()
     }
 
     /// Snapshot the combined host + guest [`ExportRegistry`].
@@ -480,6 +533,7 @@ impl ModuleManager {
             options,
         )?);
         let is_dll = image.pe().is_dll();
+        let runtime_function_count = image.runtime_function_count();
 
         {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -494,6 +548,7 @@ impl ModuleManager {
                     dependencies: loaded_deps,
                     ref_count: 1,
                     is_dll,
+                    runtime_function_count,
                     attached: false,
                     attaching: false,
                     detaching: false,
@@ -854,4 +909,398 @@ fn resolve_export_key(
 #[allow(dead_code)]
 fn _export_symbol_check(s: &ExportSymbol) -> u32 {
     s.rva
+}
+
+/// Result of cycle-safe topological `DllMain` initialization ordering.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DllInitOrder {
+    /// Canonical module names in `DllMain(DLL_PROCESS_ATTACH)` order
+    /// (dependencies before dependents).
+    pub order: Vec<String>,
+    /// Cycle edges `(dependent, dependency)` broken deterministically by DFS post-order.
+    pub broken_cycles: Vec<(String, String)>,
+}
+
+/// Compute a cycle-safe topological `DllMain` initialization order (`dependencies`
+/// before `dependents`) starting from `roots`.
+///
+/// Cycles are broken deterministically via DFS post-order: a node on the active
+/// recursion stack is not re-entered, and each cycle edge encountered is recorded
+/// in [`DllInitOrder::broken_cycles`].
+#[must_use]
+pub fn compute_dll_main_init_order(
+    roots: &[String],
+    adjacency: &HashMap<String, Vec<String>>,
+) -> DllInitOrder {
+    fn dfs(
+        node: &str,
+        adjacency: &HashMap<String, Vec<String>>,
+        visiting: &mut HashSet<String>,
+        visited: &mut HashSet<String>,
+        order: &mut Vec<String>,
+        broken_cycles: &mut Vec<(String, String)>,
+    ) {
+        if visited.contains(node) {
+            return;
+        }
+        visiting.insert(node.to_string());
+        if let Some(deps) = adjacency.get(node) {
+            for dep in deps {
+                if visiting.contains(dep) {
+                    broken_cycles.push((node.to_string(), dep.clone()));
+                } else if !visited.contains(dep) {
+                    dfs(dep, adjacency, visiting, visited, order, broken_cycles);
+                }
+            }
+        }
+        visiting.remove(node);
+        visited.insert(node.to_string());
+        order.push(node.to_string());
+    }
+
+    let mut visiting = HashSet::new();
+    let mut visited = HashSet::new();
+    let mut order = Vec::new();
+    let mut broken_cycles = Vec::new();
+
+    for root in roots {
+        dfs(
+            root,
+            adjacency,
+            &mut visiting,
+            &mut visited,
+            &mut order,
+            &mut broken_cycles,
+        );
+    }
+
+    DllInitOrder {
+        order,
+        broken_cycles,
+    }
+}
+
+/// Per-module readiness summary inside a [`LaunchPlan`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlannedModule {
+    /// Canonical normalized module name.
+    pub canonical_name: String,
+    /// Resolved VFS path.
+    pub vfs_path: String,
+    /// Whether COFF flags mark this module as a DLL.
+    pub is_dll: bool,
+    /// Declared `SizeOfImage` in bytes.
+    pub image_size: usize,
+    /// Number of `.reloc` base relocation fixups.
+    pub relocation_count: usize,
+    /// Number of static TLS callbacks.
+    pub tls_callback_count: usize,
+    /// Number of `.pdata` `RUNTIME_FUNCTION` entries.
+    pub runtime_function_count: usize,
+    /// Count of resolved eager imports in this module.
+    pub eager_resolved: usize,
+    /// Count of missing eager imports in this module.
+    pub eager_missing: usize,
+    /// Count of resolved delay-load imports in this module.
+    pub delay_resolved: usize,
+    /// Count of missing delay-load imports in this module.
+    pub delay_missing: usize,
+}
+
+/// Structured dry-run bootstrap plan produced by [`dry_run_load_plan_from_vfs`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaunchPlan {
+    /// Normalized VFS path of the entry executable.
+    pub entry_executable: String,
+    /// Canonical module name of the entry executable.
+    pub entry_module_name: String,
+    /// Ordered `DllMain(DLL_PROCESS_ATTACH)` initialization list (dependencies before dependents).
+    pub dll_main_init_order: Vec<String>,
+    /// Full topological module order (including the entry executable).
+    pub module_load_order: Vec<String>,
+    /// Any dependency cycle edges `(dependent, dependency)` broken deterministically.
+    pub broken_cycles: Vec<(String, String)>,
+    /// Per-module planned load metadata, ordered by `module_load_order`.
+    pub modules: Vec<PlannedModule>,
+    /// Sum of declared `SizeOfImage` across all modules in the eager closure.
+    pub total_image_footprint: usize,
+    /// Total `.reloc` fixup count across all modules in the eager closure.
+    pub total_relocation_count: usize,
+    /// Total static TLS callback count across all modules in the eager closure.
+    pub total_tls_callback_count: usize,
+    /// Total `.pdata` `RUNTIME_FUNCTION` count across all modules in the eager closure.
+    pub total_runtime_function_count: usize,
+    /// Total resolved eager imports across the closure.
+    pub eager_resolved_count: usize,
+    /// Total missing eager imports across the closure.
+    pub eager_missing_count: usize,
+    /// Total resolved delay-load imports across the closure.
+    pub delay_resolved_count: usize,
+    /// Total missing delay-load imports across the closure.
+    pub delay_missing_count: usize,
+    /// Missing eager imports as `(importer_module, dll_name, symbol)`.
+    pub missing_eager_imports: Vec<(String, String, String)>,
+    /// Missing delay-load imports as `(importer_module, dll_name, symbol)`.
+    pub missing_delay_imports: Vec<(String, String, String)>,
+}
+
+impl LaunchPlan {
+    /// Returns `true` when all eager imports across the entire closure are resolved.
+    #[must_use]
+    pub const fn is_ready(&self) -> bool {
+        self.eager_missing_count == 0
+    }
+
+    /// Returns `true` when both eager and delay-load imports across the closure are resolved.
+    #[must_use]
+    pub const fn is_fully_resolved(&self) -> bool {
+        self.eager_missing_count == 0 && self.delay_missing_count == 0
+    }
+}
+
+struct DiscoveredPe {
+    canonical_name: String,
+    vfs_path: String,
+    pe: PeImage,
+    tls_callback_count: usize,
+    deps: Vec<String>,
+}
+
+/// Validate multi-module PE32+ loader readiness from `vfs` without mapping memory
+/// or executing any guest code.
+///
+/// Recursively discovers all guest DLL dependencies of `entry_path`, computes a
+/// cycle-safe topological `DllMain` initialization order, validates `.pdata`,
+/// `.reloc`, and static TLS tables, and summarizes eager + delay-load import
+/// resolution against `base_exports` and bundled VFS DLLs.
+pub fn dry_run_load_plan_from_vfs(
+    vfs: &dyn TitleVfs,
+    entry_path: &str,
+    base_exports: &ExportRegistry,
+    search_dirs: &[String],
+) -> HleResult<LaunchPlan> {
+    let mut norm_search_dirs = Vec::with_capacity(search_dirs.len());
+    for dir in search_dirs {
+        let norm = normalize_path(dir)?;
+        if !norm.is_empty() && !norm_search_dirs.contains(&norm) {
+            norm_search_dirs.push(norm);
+        }
+    }
+
+    let entry_vfs_path = resolve_vfs_module_path(vfs, entry_path, None, &norm_search_dirs)?;
+    let entry_canon = normalize_module_name(file_name_part(&entry_vfs_path));
+
+    let mut discovered: HashMap<String, DiscoveredPe> = HashMap::new();
+    let mut guest_exports: HashMap<String, HashSet<ExportKey>> = HashMap::new();
+    let mut adjacency: HashMap<String, Vec<String>> = HashMap::new();
+    let mut queue: VecDeque<(String, String)> = VecDeque::new();
+    let mut queued: HashSet<String> = HashSet::new();
+
+    queued.insert(entry_canon.clone());
+    queue.push_back((entry_canon.clone(), entry_vfs_path.clone()));
+
+    while let Some((canon, vfs_path)) = queue.pop_front() {
+        let bytes = read_all_vfs_bytes(vfs, &vfs_path)?;
+        let pe = PeImage::parse(&bytes)?;
+        let tls_callback_count = count_tls_callbacks_in_pe(&pe, &bytes)?;
+        let this_dir = parent_dir(&vfs_path);
+
+        record_pe_exports(&canon, &pe, &mut guest_exports);
+
+        let mut deps = Vec::new();
+        for imp in &pe.imports {
+            let needs_guest = imp
+                .entries
+                .iter()
+                .any(|e| base_exports.resolve(&imp.name, &e.symbol).is_none());
+            if !needs_guest {
+                continue;
+            }
+            if let Ok(dep_vfs_path) =
+                resolve_vfs_module_path(vfs, &imp.name, this_dir, &norm_search_dirs)
+            {
+                let dep_canon = normalize_module_name(file_name_part(&dep_vfs_path));
+                if !deps.contains(&dep_canon) {
+                    deps.push(dep_canon.clone());
+                }
+                if queued.insert(dep_canon.clone()) {
+                    queue.push_back((dep_canon, dep_vfs_path));
+                }
+            }
+        }
+
+        // Also index bundled VFS DLLs referenced only via delay-load imports.
+        for dimp in &pe.delay_imports {
+            let needs_guest = dimp
+                .entries
+                .iter()
+                .any(|e| base_exports.resolve(&dimp.name, &e.symbol).is_none());
+            if !needs_guest {
+                continue;
+            }
+            if let Ok(dep_vfs_path) =
+                resolve_vfs_module_path(vfs, &dimp.name, this_dir, &norm_search_dirs)
+            {
+                let dep_canon = normalize_module_name(file_name_part(&dep_vfs_path));
+                if !guest_exports.contains_key(&dep_canon)
+                    && let Ok(dep_bytes) = read_all_vfs_bytes(vfs, &dep_vfs_path)
+                    && let Ok(dep_pe) = PeImage::parse(&dep_bytes)
+                {
+                    record_pe_exports(&dep_canon, &dep_pe, &mut guest_exports);
+                }
+            }
+        }
+
+        adjacency.insert(canon.clone(), deps.clone());
+        discovered.insert(
+            canon.clone(),
+            DiscoveredPe {
+                canonical_name: canon,
+                vfs_path,
+                pe,
+                tls_callback_count,
+                deps,
+            },
+        );
+    }
+
+    let init_order = compute_dll_main_init_order(std::slice::from_ref(&entry_canon), &adjacency);
+    let module_load_order = init_order.order;
+    let dll_main_init_order: Vec<String> = module_load_order
+        .iter()
+        .filter(|name| discovered.get(*name).is_some_and(|d| d.pe.is_dll()))
+        .cloned()
+        .collect();
+
+    let mut modules = Vec::with_capacity(module_load_order.len());
+    let mut total_image_footprint = 0usize;
+    let mut total_relocation_count = 0usize;
+    let mut total_tls_callback_count = 0usize;
+    let mut total_runtime_function_count = 0usize;
+    let mut eager_resolved_count = 0usize;
+    let mut eager_missing_count = 0usize;
+    let mut delay_resolved_count = 0usize;
+    let mut delay_missing_count = 0usize;
+    let mut missing_eager_imports = Vec::new();
+    let mut missing_delay_imports = Vec::new();
+
+    for mod_name in &module_load_order {
+        let Some(rec) = discovered.get(mod_name) else {
+            continue;
+        };
+        let _ = &rec.deps;
+        let image_size = rec.pe.optional.size_of_image as usize;
+        let relocation_count = rec.pe.relocations.len();
+        let runtime_function_count = rec.pe.runtime_functions.len();
+
+        let (eager_resolved, eager_missing) = tally_import_slice(
+            &rec.canonical_name,
+            &rec.pe.imports,
+            base_exports,
+            &guest_exports,
+            &mut missing_eager_imports,
+        );
+        let (delay_resolved, delay_missing) = tally_import_slice(
+            &rec.canonical_name,
+            &rec.pe.delay_imports,
+            base_exports,
+            &guest_exports,
+            &mut missing_delay_imports,
+        );
+
+        total_image_footprint = total_image_footprint.saturating_add(image_size);
+        total_relocation_count = total_relocation_count.saturating_add(relocation_count);
+        total_tls_callback_count = total_tls_callback_count.saturating_add(rec.tls_callback_count);
+        total_runtime_function_count =
+            total_runtime_function_count.saturating_add(runtime_function_count);
+        eager_resolved_count += eager_resolved;
+        eager_missing_count += eager_missing;
+        delay_resolved_count += delay_resolved;
+        delay_missing_count += delay_missing;
+
+        modules.push(PlannedModule {
+            canonical_name: rec.canonical_name.clone(),
+            vfs_path: rec.vfs_path.clone(),
+            is_dll: rec.pe.is_dll(),
+            image_size,
+            relocation_count,
+            tls_callback_count: rec.tls_callback_count,
+            runtime_function_count,
+            eager_resolved,
+            eager_missing,
+            delay_resolved,
+            delay_missing,
+        });
+    }
+
+    Ok(LaunchPlan {
+        entry_executable: entry_vfs_path,
+        entry_module_name: entry_canon,
+        dll_main_init_order,
+        module_load_order,
+        broken_cycles: init_order.broken_cycles,
+        modules,
+        total_image_footprint,
+        total_relocation_count,
+        total_tls_callback_count,
+        total_runtime_function_count,
+        eager_resolved_count,
+        eager_missing_count,
+        delay_resolved_count,
+        delay_missing_count,
+        missing_eager_imports,
+        missing_delay_imports,
+    })
+}
+
+fn record_pe_exports(
+    canon: &str,
+    pe: &PeImage,
+    guest_exports: &mut HashMap<String, HashSet<ExportKey>>,
+) {
+    let entry = guest_exports.entry(canon.to_string()).or_default();
+    if let Some(exp) = &pe.exports {
+        for sym in &exp.symbols {
+            if let Some(name) = &sym.name {
+                entry.insert(ExportKey::Name(name.clone()));
+            }
+            if let Ok(ord) = u16::try_from(sym.ordinal) {
+                entry.insert(ExportKey::Ordinal(ord));
+            }
+        }
+    }
+}
+
+fn tally_import_slice(
+    importer: &str,
+    modules: &[ImportModule],
+    base_exports: &ExportRegistry,
+    guest_exports: &HashMap<String, HashSet<ExportKey>>,
+    missing_out: &mut Vec<(String, String, String)>,
+) -> (usize, usize) {
+    let mut resolved = 0usize;
+    let mut missing = 0usize;
+    for imp in modules {
+        let dep_canon = normalize_module_name(file_name_part(&imp.name));
+        let guest_set = guest_exports.get(&dep_canon);
+        for entry in &imp.entries {
+            let key = match &entry.symbol {
+                ImportSymbol::Name { name, .. } => ExportKey::Name(name.clone()),
+                ImportSymbol::Ordinal(ord) => ExportKey::Ordinal(*ord),
+            };
+            if base_exports.resolve(&imp.name, &entry.symbol).is_some()
+                || guest_set.is_some_and(|set| set.contains(&key))
+            {
+                resolved += 1;
+            } else {
+                missing += 1;
+                missing_out.push((
+                    importer.to_string(),
+                    imp.name.clone(),
+                    entry.symbol.display_name(),
+                ));
+            }
+        }
+    }
+    (resolved, missing)
 }

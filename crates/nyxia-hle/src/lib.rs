@@ -42,11 +42,14 @@ pub use kernel::{
 };
 pub use loader::{LoadOptions, LoadedImage, PeLoader};
 pub use media::register_media_exports;
-pub use modules::ModuleManager;
+pub use modules::{
+    DllInitOrder, LaunchPlan, ModuleManager, ModuleMetadata, PlannedModule,
+    compute_dll_main_init_order, dry_run_load_plan_from_vfs,
+};
 pub use pe::{
-    CoffHeader, DataDirectory, ExportDirectory, ExportSymbol, IMAGE_FILE_DLL, ImportEntry,
-    ImportModule, ImportSymbol, OptionalHeader64, PeImage, RelocEntry, RelocKind, SectionHeader,
-    TlsDirectory64,
+    CoffHeader, DataDirectory, ExportDirectory, ExportSymbol, IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT,
+    IMAGE_FILE_DLL, ImportDescriptor, ImportEntry, ImportModule, ImportSymbol, OptionalHeader64,
+    PeImage, RelocEntry, RelocKind, RuntimeFunction, SectionHeader, TlsDirectory64,
 };
 pub use tls::{
     DEFAULT_TLS_CAPACITY, DLL_PROCESS_ATTACH, DLL_PROCESS_DETACH, DLL_THREAD_ATTACH,
