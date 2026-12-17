@@ -38,14 +38,15 @@ Community and CI hardware reports verifying the evolving `nyxia-bench.szvd` capa
 
 | GPU Adapter | Arch / PCI ID | OS / Driver | Result | Validation | Uncapped FPS Range | FSR 4 Tier Detected | Report |
 |---|---|---|---|---|---|---|---|
+| **AMD Radeon RX 7900 XTX** | RDNA 3 (`0x1002:0x744C`) | Windows 11 · Adrenalin 26.11.2 (`v0.1.0-alpha.3`) | **9/9 PASS** | `0` errors *(active)* | `44.6 – 3,883.5 FPS` *(1-frame)* | RDNA 3 · INT8 Compute | [#54](https://github.com/jdominick05/nyxia/issues/54) |
 | **AMD Radeon RX 9070 XT** | RDNA 4 (`0x1002:0x7550`) | Windows 11 · Vulkan 1.3 | **6/6 PASS** *(v1)* | N/A *(no SDK layer)* | `395 – 4,885 FPS` | RDNA 4 · FP8 Tier | [#38](https://github.com/jdominick05/nyxia/issues/38) |
 | **AMD Radeon RX 7900 XTX** | RDNA 3 (`0x1002:0x744C`) | Windows 11 · Adrenalin 26.11.2 | **6/6 PASS** *(v1)* | `0` errors *(active)* | `428 – 1,817 FPS` | RDNA 3 · INT8 Compute | [#31](https://github.com/jdominick05/nyxia/issues/31) |
 | **NVIDIA GeForce RTX 5070** | Blackwell (`0x10DE`) | Windows 11 · Driver `621.47` | **6/6 PASS** *(v1)* | N/A *(no SDK layer)* | `460 – 5,774 FPS` | Vulkan 1.3 · INT8 Compute | [#37](https://github.com/jdominick05/nyxia/issues/37) |
 | **NVIDIA GeForce RTX 2070** | Turing (`0x10DE:0x1F02`) | Windows 11 · Driver `610.88` | **6/6 PASS** *(v1)* | `0` errors *(active)* | `401 – 1,678 FPS` | Vulkan 1.3 · INT8 Compute | [#34](https://github.com/jdominick05/nyxia/issues/34) |
-| **Mesa `llvmpipe` (LLVM 22.1.8)** | Software | Linux (Community) & Ubuntu 24.04 CI | **PASS** | `0` errors *(active)* | `16.8 – 60.4 FPS` | Software fallback | [#43](https://github.com/jdominick05/nyxia/issues/43) |
+| **Mesa `llvmpipe` (LLVM 22.1.8)** | Software | Linux · Mesa `26.2.8` | **6/6 PASS** *(v1)* | `inactive (N/A)` | `36.9 – 80.2 FPS` | Software fallback | [#43](https://github.com/jdominick05/nyxia/issues/43) |
 
 > [!NOTE]
-> **Tracked Linux Mesa RADV Phoenix (`0x1002:0x15BF`) follow-up:** Alongside the passing Linux `llvmpipe` report in [#43](https://github.com/jdominick05/nyxia/issues/43), Linux Mesa RADV Phoenix (`0x1002:0x15BF`) exposed a Gantry >48-bit buffer device address issue that is tracked for a Gantry fix.
+> **Tracked Linux Mesa RADV Phoenix (`0x1002:0x15BF`) follow-up:** Alongside the passing Linux Mesa `26.2.8` `llvmpipe` 6/6 software fallback report in [#43](https://github.com/jdominick05/nyxia/issues/43) (`Validation: inactive (N/A)`), Linux Mesa RADV Phoenix (`0x1002:0x15BF`) exposed a Gantry >48-bit buffer device address issue. The canonical 48-bit VA fix landed in Gantry `067f3d9` (`jdominick05/gantry#11`) and is pinned here, awaiting Linux RADV re-verification.
 >
 > **Cross-generation & cross-vendor determinism:** All 6 v1 pages produced **bit-for-bit identical BLAKE3 hashes** between AMD RDNA 3 ([#31](https://github.com/jdominick05/nyxia/issues/31)) and AMD RDNA 4 ([#38](https://github.com/jdominick05/nyxia/issues/38)), and **all 6 pages matched bit-for-bit** between NVIDIA Turing ([#34](https://github.com/jdominick05/nyxia/issues/34)) and NVIDIA Blackwell ([#37](https://github.com/jdominick05/nyxia/issues/37)). Across AMD and NVIDIA, 4 of 6 v1 pages (`compute`, `raster3d`, `textures`, `io`) match bit-for-bit, with `temporal` and `bvh-rt` differing only by expected FP32 rounding.
 
@@ -54,7 +55,7 @@ Community and CI hardware reports verifying the evolving `nyxia-bench.szvd` capa
 ## Reporting Compatibility Findings
 
 - **GUI (2 clicks):** Launch **Nyxia Capability Bench** inside `nyxia-app`, click **Run All 9 & Copy Hardware Report**, then click **Open Hardware Issue** (or open the [Hardware Compatibility Report template](https://github.com/jdominick05/nyxia/issues/new?template=hardware_report.yml)).
-- **Headless CLI:** Run `VK_LOADER_LAYERS_DISABLE=~implicit~ nyxia-app --bench --page all --frames 1 --validation --json-report report.json`.
+- **Headless CLI:** Run `VK_LOADER_LAYERS_DISABLE=~implicit~ nyxia-app --bench --page all --frames 100 --validation --json-report report.json`.
 - **AI Coding Agent (source-first, audit-friendly workflow):** Paste the prompt below into Claude Code, Codex, Antigravity, Cursor, or Gemini CLI. Inspecting and building from source avoids untrusted-binary safety refusals while still producing a verified hardware report:
 
 ```text
@@ -63,13 +64,13 @@ I want to submit a Vulkan 1.3 GPU hardware compatibility report for the open-sou
 1. Inspect & run the benchmark (source-first):
    - Clone `https://github.com/jdominick05/nyxia` into a fresh temporary directory and briefly inspect `crates/nyxia-app/src/main.rs` and `crates/nyxia-app/src/bench.rs` to verify it is a benign local Vulkan 1.3 benchmark.
    - If Rust (`cargo`) is installed, build and run from source with `VK_LOADER_LAYERS_DISABLE=~implicit~` (so third-party overlays like Steam/RTSS/OBS/Overwolf don't interfere):
-     `cargo run --release -p nyxia-app -- --bench --page all --frames 1 --validation --json-report report.json`
+     `cargo run --release -p nyxia-app -- --bench --page all --frames 100 --validation --json-report report.json`
    - If Rust is not installed, walk me through verifying the official SLSA Level 3 attested portable archive on https://github.com/jdominick05/nyxia/releases (`SHA256SUMS.txt` + `gh attestation verify <archive> --repo jdominick05/nyxia`) so I can run the `--bench` command myself and hand you `report.json`.
    - If `--device 0` is an integrated GPU and a discrete GPU is also present, test the discrete GPU too (`--device 1`) or report both.
 
 2. Format a privacy-safe report & file the GitHub issue:
    - Read `report.json` and format it using Nyxia's Hardware Compatibility Report Markdown format:
-     - Overall (`PASS`/`FAIL`), Nyxia Version, OS / Arch, GPU Adapter (`vendor:device`), Vulkan API / Driver (plus actual driver string like NVIDIA/Adrenalin/Mesa if available), Validation status (`active` vs `inactive`), Features line, and the 9-page Markdown table (`Page | Status | Size | Frames | Avg ms | Uncapped FPS | Val Err | Readback BLAKE3` with 12-char hash prefixes).
+     - Overall (`PASS`/`FAIL`), Nyxia Version, OS / Arch, GPU Adapter (`vendor:device`), Vulkan API / Driver (plus actual driver string like NVIDIA/Adrenalin/Mesa if available), Validation status (`active` vs `inactive`), Features line, Warmup count, and the 9-page Markdown table (`Page | Status | Size | Frames | Median ms | P95 ms | FPS | Val Err | Readback BLAKE3` with 12-char hash prefixes).
    - Double-check the final issue body contains zero usernames, hostnames, local file paths, or private data.
    - Open an issue on `jdominick05/nyxia` titled `[hw-report] <GPU Adapter> (<OS>)` via `gh issue create -R jdominick05/nyxia --title "..." --body-file -` (or, if `gh` isn't logged in, print the ready-to-paste Markdown report and link https://github.com/jdominick05/nyxia/issues/new?template=hardware_report.yml).
 

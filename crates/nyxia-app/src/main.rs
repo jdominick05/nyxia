@@ -56,9 +56,13 @@ struct Cli {
     #[arg(long, default_value = "all", value_name = "PAGE")]
     page: String,
 
-    /// Frames to render per page for `--bench`.
-    #[arg(long, default_value_t = 1, value_name = "N")]
+    /// Measured frames to render per page for `--bench`.
+    #[arg(long, default_value_t = 100, value_name = "N")]
     frames: u64,
+
+    /// Untimed warmup frames per page for `--bench` (defaults to 10 when `--frames > 1`, or 0 when `--frames 1`).
+    #[arg(long, value_name = "N")]
+    warmup: Option<u64>,
 
     /// Export a clean `nyxia-bench.szvd` archive to PATH and exit.
     #[arg(long = "export-bench", value_name = "PATH")]
@@ -118,6 +122,7 @@ fn main() -> Result<()> {
         return bench::run_bench_cli(
             &cli.page,
             cli.frames,
+            cli.warmup,
             cli.device,
             cli.validation,
             cli.dump_dir.as_deref(),
