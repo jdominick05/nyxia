@@ -1,3 +1,4 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
 //! Nyxia portable desktop application and headless CLI entry point.
 //!
 //! - Default (no args): launches the portable `eframe` desktop GUI window.
@@ -89,6 +90,7 @@ struct Cli {
 }
 
 fn main() -> Result<()> {
+    attach_parent_console_if_cli();
     let cli = Cli::parse();
     validate_cli(&cli)?;
 
@@ -201,6 +203,7 @@ mod tests {
 }
 
 fn run_gui() -> Result<()> {
+    updater::cleanup_previous_update_artifacts();
     let config_path = config::resolve_portable_config_path();
     let (initial_cfg, _) = config::load_config(&config_path);
     let initial_icon = artwork::build_nx_window_icon(&initial_cfg.theme.palette());
@@ -223,3 +226,29 @@ fn run_gui() -> Result<()> {
     )
     .map_err(|e| anyhow::anyhow!("eframe desktop UI failed: {e}"))
 }
+
+#[cfg(windows)]
+fn attach_parent_console_if_cli() {
+    if std::env::args_os().len() <= 1 {
+        return;
+    }
+    // Only attach to the parent console when stdout is not already redirected
+    // (e.g. interactive PowerShell/cmd without pipes). Redirected/piped CLI
+    // invocations already have a valid stdout handle that AttachConsole must
+    // not clobber.
+    // SAFETY: Win32 GetStdHandle and AttachConsole take only integer constants
+    // and return handles/BOOL without dereferencing Rust pointers.
+    unsafe {
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        use windows_sys::Win32::System::Console::{
+            ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_OUTPUT_HANDLE,
+        };
+        let stdout = GetStdHandle(STD_OUTPUT_HANDLE);
+        if stdout.is_null() || stdout == INVALID_HANDLE_VALUE {
+            let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn attach_parent_console_if_cli() {}

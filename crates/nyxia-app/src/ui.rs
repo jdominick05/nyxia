@@ -495,6 +495,22 @@ impl NyxiaApp {
             self.update_status = Some(res);
             self.update_action_err = None;
         }
+        if let Some(res) = poll.update_installed {
+            match res {
+                Ok(new_exe) => match std::process::Command::new(&new_exe).spawn() {
+                    Ok(_) => {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                    Err(e) => {
+                        self.update_action_err =
+                            Some(format!("Update installed, but relaunch failed: {e}"));
+                    }
+                },
+                Err(err) => {
+                    self.update_action_err = Some(err);
+                }
+            }
+        }
         if let Some((Some(verified_path), completion)) = poll.verify_done
             && let Some(entry) = self
                 .library_entries
@@ -512,6 +528,7 @@ impl NyxiaApp {
 
         if self.jobs.is_job_running()
             || self.jobs.is_art_fetching()
+            || self.jobs.is_update_installing()
             || self.smoke_running
             || self.devices_probing
             || self.library_scanning
@@ -2905,6 +2922,10 @@ impl NyxiaApp {
             return;
         }
 
+        let installing = self.jobs.active_update_install.clone();
+        let can_install =
+            info.asset_download_url.is_some() && info.checksums_download_url.is_some();
+
         egui::Frame::NONE
             .fill(palette.accent_soft_bg)
             .stroke(Stroke::new(1.0, palette.border))
@@ -2933,25 +2954,57 @@ impl NyxiaApp {
                         );
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.add(theme::animated_button("Dismiss", palette)).clicked() {
+                        if ui
+                            .add_enabled(
+                                installing.is_none(),
+                                theme::animated_button("Dismiss", palette),
+                            )
+                            .clicked()
+                        {
                             self.config.dismissed_update_tag = Some(info.tag_name.clone());
                             self.persist_config();
                         }
-                        if let Some(download_url) = info.asset_download_url.as_deref()
+                        if can_install
                             && ui
-                                .add(theme::animated_button("Direct Download", palette))
+                                .add_enabled(
+                                    installing.is_none(),
+                                    accent_button(
+                                        if installing.is_some() {
+                                            "Updating..."
+                                        } else {
+                                            "Update & Relaunch"
+                                        },
+                                        palette,
+                                    ),
+                                )
                                 .clicked()
                         {
-                            self.update_action_err = open_external_https_url(download_url).err();
+                            self.update_action_err = None;
+                            self.jobs.install_update_async(info.clone());
                         }
                         if ui
-                            .add(accent_button("View Release & Download", palette))
+                            .add(theme::animated_button("View Release & Changelog", palette))
                             .clicked()
                         {
                             self.update_action_err = open_external_https_url(&info.html_url).err();
                         }
                     });
                 });
+                if let Some(active) = &installing {
+                    ui.add_space(5.0);
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            ProgressBar::new(active.progress.fraction())
+                                .desired_width(220.0)
+                                .desired_height(6.0),
+                        );
+                        ui.label(
+                            RichText::new(&active.progress.status_text)
+                                .size(11.5)
+                                .color(palette.text_secondary),
+                        );
+                    });
+                }
                 if let Some(err) = &self.update_action_err {
                     ui.add_space(3.0);
                     ui.label(RichText::new(err).size(11.5).color(palette.danger));
@@ -3035,9 +3088,10 @@ impl NyxiaApp {
                     Some(Ok(UpdateCheckOutcome::UpdateAvailable(info))) => Some(info.clone()),
                     _ => None,
                 };
+                let installing = self.jobs.active_update_install.clone();
                 ui.horizontal_wrapped(|ui| {
                     let check_btn = ui.add_enabled(
-                        !self.update_checking,
+                        !self.update_checking && installing.is_none(),
                         accent_button(
                             if self.update_checking {
                                 "Checking for Updates..."
@@ -3047,7 +3101,11 @@ impl NyxiaApp {
                             palette,
                         ),
                     );
-                    if check_btn.clicked() && !self.deterministic && !self.update_checking {
+                    if check_btn.clicked()
+                        && !self.deterministic
+                        && !self.update_checking
+                        && installing.is_none()
+                    {
                         self.update_checking = true;
                         self.update_action_err = None;
                         self.jobs.check_updates_async(self.config.include_prereleases);
@@ -3074,19 +3132,44 @@ impl NyxiaApp {
                             self.update_action_err =
                                 open_external_https_url(&info.html_url).err();
                         }
-                        if let Some(download_url) = info.asset_download_url.as_deref()
+                        if info.asset_download_url.is_some()
+                            && info.checksums_download_url.is_some()
                             && ui
-                                .add(theme::animated_button("Direct Download", palette))
+                                .add_enabled(
+                                    installing.is_none(),
+                                    accent_button(
+                                        if installing.is_some() {
+                                            "Updating..."
+                                        } else {
+                                            "Update & Relaunch"
+                                        },
+                                        palette,
+                                    ),
+                                )
                                 .clicked()
                             && !self.deterministic
                         {
-                            self.update_action_err =
-                                open_external_https_url(download_url).err();
+                            self.update_action_err = None;
+                            self.jobs.install_update_async(info.clone());
                         }
                     }
                 });
 
-                if self.update_checking {
+                if let Some(active) = &installing {
+                    ui.add_space(5.0);
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            ProgressBar::new(active.progress.fraction())
+                                .desired_width(240.0)
+                                .desired_height(6.0),
+                        );
+                        ui.label(
+                            RichText::new(&active.progress.status_text)
+                                .size(11.5)
+                                .color(palette.text_secondary),
+                        );
+                    });
+                } else if self.update_checking {
                     ui.add_space(4.0);
                     let t = ui.ctx().input(|i| i.time) as f32;
                     let pulse = 0.25 + 0.55 * (0.5 + 0.5 * (t * 3.0).sin());
