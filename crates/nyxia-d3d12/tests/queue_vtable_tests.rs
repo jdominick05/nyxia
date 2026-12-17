@@ -1,7 +1,6 @@
 //! Clean-room synthetic tests for M8K: canonical 19-slot public `ID3D12CommandQueue` vtable,
 //! relocated existing handlers, safe public stubs, and the bounded Xbox discovery tail.
 
-use std::collections::HashSet;
 use std::ffi::c_void;
 use std::mem::{align_of, offset_of, size_of};
 use std::process::Command;
@@ -173,28 +172,17 @@ fn queue_vtable_layout_offsets_and_non_null_handlers() {
     assert_eq!(unsafe { *raw.add(17) }, q_vt.get_clock_calibration as usize);
     assert_eq!(unsafe { *raw.add(18) }, q_vt.get_desc as usize);
 
-    let public: HashSet<usize> = (0..PUBLIC_QUEUE_SLOT_COUNT as usize)
-        .map(|slot| unsafe { *raw.add(slot) })
-        .collect();
-    assert_eq!(public.len(), PUBLIC_QUEUE_SLOT_COUNT as usize);
-    assert!(!public.contains(&0));
-
+    // Linker ICF may legitimately merge identical stub bodies in optimized builds, so
+    // address distinctness is not guaranteed; assert non-null raw slots and exact mapping
+    // to the expected struct fields instead.
     let built_discovery = discovery_vtbl();
-    let mut discovery = HashSet::new();
     for index in 0..XBOX_QUEUE_EXT_SLOT_COUNT {
         let slot = XBOX_QUEUE_EXT_BASE_SLOT as usize + index;
         let ptr = unsafe { *raw.add(slot) };
         assert_ne!(ptr, 0, "discovery slot {slot} is null");
         assert_eq!(ptr, q_vt.xbox_discovery.slots[index] as usize);
         assert_eq!(ptr, built_discovery.slots[index] as usize);
-        assert!(
-            discovery.insert(ptr),
-            "discovery slot {slot} must be distinct"
-        );
     }
-    assert_eq!(discovery.len(), XBOX_QUEUE_EXT_SLOT_COUNT);
-    assert!(!discovery.contains(&0));
-    assert!(discovery.is_disjoint(&public));
 }
 
 #[test]
@@ -849,8 +837,10 @@ fn queue_discovery_tail_is_safe_e_notimpl() {
     let qp = queue.as_void_ptr();
     let raw = unsafe { *(qp as *const *const usize) };
 
+    let q_obj = unsafe { &*(qp as *const ID3D12CommandQueue) };
+    let q_vt = unsafe { &*q_obj.vtbl };
+
     type TailFn = unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> i32;
-    let mut seen = HashSet::new();
     let mut guard = [0xA5u8; 32];
     let guard_before = guard;
     let guard_ptr = guard.as_mut_ptr();
@@ -860,8 +850,8 @@ fn queue_discovery_tail_is_safe_e_notimpl() {
     for index in 0..XBOX_QUEUE_EXT_SLOT_COUNT {
         let slot = XBOX_QUEUE_EXT_BASE_SLOT as usize + index;
         let ptr = unsafe { *raw.add(slot) };
-        assert_ne!(ptr, 0);
-        assert!(seen.insert(ptr), "discovery slot {slot} must be distinct");
+        assert_ne!(ptr, 0, "discovery slot {slot} is null");
+        assert_eq!(ptr, q_vt.xbox_discovery.slots[index] as usize);
         let tail = slot_fn!(raw, slot, TailFn);
 
         assert_eq!(unsafe { tail(std::ptr::null_mut(), 0, 0, 0) }, E_NOTIMPL);
@@ -882,7 +872,6 @@ fn queue_discovery_tail_is_safe_e_notimpl() {
             E_NOTIMPL
         );
     }
-    assert_eq!(seen.len(), XBOX_QUEUE_EXT_SLOT_COUNT);
     assert_eq!(guard, guard_before);
 }
 
@@ -896,15 +885,19 @@ fn queue_trace_child_mode() {
     let qp = queue.as_void_ptr();
     let raw = unsafe { *(qp as *const *const usize) };
     type TailFn = unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> i32;
-    let slot19 = slot_fn!(raw, 19usize, TailFn);
-    let slot20 = slot_fn!(raw, 20usize, TailFn);
-    let slot50 = slot_fn!(raw, 50usize, TailFn);
 
-    unsafe {
-        assert_eq!(slot19(qp, 0x11, 0x22, 0x33), E_NOTIMPL);
-        assert_eq!(slot19(qp, 0x44, 0x55, 0x66), E_NOTIMPL);
-        assert_eq!(slot20(qp, 0x77, 0x88, 0x99), E_NOTIMPL);
-        assert_eq!(slot50(qp, 0xaa, 0xbb, 0xcc), E_NOTIMPL);
+    // Invoke every discovery slot once with deterministic arguments; repeat slot 19 to
+    // verify first-hit suppression. Each slot must trace its own absolute slot index.
+    for index in 0..XBOX_QUEUE_EXT_SLOT_COUNT {
+        let slot = XBOX_QUEUE_EXT_BASE_SLOT as usize + index;
+        let tail = slot_fn!(raw, slot, TailFn);
+        let a1 = slot * 3;
+        let a2 = slot * 5;
+        let a3 = slot * 7;
+        assert_eq!(unsafe { tail(qp, a1, a2, a3) }, E_NOTIMPL);
+        if index == 0 {
+            assert_eq!(unsafe { tail(qp, 0xDEAD, 0xBEEF, 0xCAFE) }, E_NOTIMPL);
+        }
     }
     println!("QUEUE_TRACE_CHILD_RAN");
 }
@@ -932,31 +925,39 @@ fn queue_discovery_trace_child_process_first_hit_and_disabled() {
     assert!(enabled_text.contains("QUEUE_TRACE_CHILD_RAN"));
     assert_eq!(
         enabled_text.matches("ID3D12CommandQueue.ext_slot[").count(),
-        3
+        XBOX_QUEUE_EXT_SLOT_COUNT
     );
-    assert_eq!(
-        enabled_text
-            .matches("ID3D12CommandQueue.ext_slot[19]")
-            .count(),
-        1
+    for slot in (XBOX_QUEUE_EXT_BASE_SLOT as usize)
+        ..(XBOX_QUEUE_EXT_BASE_SLOT as usize + XBOX_QUEUE_EXT_SLOT_COUNT)
+    {
+        let marker = format!("ID3D12CommandQueue.ext_slot[{slot}]");
+        assert_eq!(
+            enabled_text.matches(&marker).count(),
+            1,
+            "expected exactly one first-hit trace line for slot {slot}"
+        );
+        let line = enabled_text
+            .lines()
+            .find(|line| line.contains(&marker))
+            .expect("slot trace line present");
+        let expected_args = format!("a1={:#x}, a2={:#x}, a3={:#x}", slot * 3, slot * 5, slot * 7);
+        assert!(
+            line.contains(&format!("{marker} (this=0x")),
+            "slot {slot} trace line missing pointer prefix: {line}"
+        );
+        assert!(
+            line.contains(&expected_args),
+            "slot {slot} trace line missing arguments: {line}"
+        );
+        assert!(
+            line.contains("-> hr=0x80004001 (E_NOTIMPL)"),
+            "slot {slot} trace line missing HRESULT: {line}"
+        );
+    }
+    assert!(
+        !enabled_text.contains("a1=0xdead"),
+        "repeated discovery hit must not emit a second trace line"
     );
-    assert_eq!(
-        enabled_text
-            .matches("ID3D12CommandQueue.ext_slot[20]")
-            .count(),
-        1
-    );
-    assert_eq!(
-        enabled_text
-            .matches("ID3D12CommandQueue.ext_slot[50]")
-            .count(),
-        1
-    );
-    assert!(enabled_text.contains("this=0x"));
-    assert!(enabled_text.contains("a1=0x"));
-    assert!(enabled_text.contains("a2=0x"));
-    assert!(enabled_text.contains("a3=0x"));
-    assert!(enabled_text.contains("-> hr=0x80004001 (E_NOTIMPL)"));
 
     let disabled = Command::new(&exe)
         .args(["--exact", child_test, "--nocapture", "--test-threads=1"])
