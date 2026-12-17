@@ -202,24 +202,36 @@ pub(crate) mod win64 {
         }
     }
 
-    /// SEH exception/unwind handler for `nyxia_guest_to_host_bridge` so that both
-    /// search-phase guest SEH filters/handlers and unwind-phase landing pads
-    /// execute with `gs:[0x58] == guest_tls_ptr` and `in_guest == 1`.
+    /// SEH unwind handler for `nyxia_guest_to_host_bridge` so that when an
+    /// exception unwinds past the bridge into a guest landing pad, `gs:[0x58]`
+    /// is restored to `guest_tls_ptr` and `in_guest` to `1`.
+    ///
+    /// Only acts during the unwind phase (`EXCEPTION_UNWINDING | EXCEPTION_EXIT_UNWIND`)
+    /// so that search-phase `ExceptionContinueSearch` and `ExceptionContinueExecution`
+    /// dispositions preserve `host_tls_ptr` (`in_guest == 0`) for host frames.
     #[unsafe(no_mangle)]
     unsafe extern "system" fn nyxia_bridge_seh_handler(
-        _exception_record: *mut c_void,
+        exception_record: *mut c_void,
         _establisher_frame: *mut c_void,
         _context_record: *mut c_void,
         _dispatcher_context: *mut c_void,
     ) -> i32 {
-        let frame = current_thread_swap_frame();
-        if !frame.is_null() {
-            // SAFETY: `frame` is valid on the current thread and `guest_tls_ptr` is
-            // non-null while a guest TLS guard is active.
-            unsafe {
-                if !(*frame).guest_tls_ptr.is_null() {
-                    (*frame).in_guest = 1;
-                    crate::tls::write_gs_tls_pointer((*frame).guest_tls_ptr);
+        const EXCEPTION_UNWINDING: u32 = 0x02;
+        const EXCEPTION_EXIT_UNWIND: u32 = 0x04;
+        if !exception_record.is_null() {
+            // SAFETY: `EXCEPTION_RECORD.ExceptionFlags` is the `u32` at offset `0x04`.
+            let flags = unsafe { *(exception_record.cast::<u8>().add(4).cast::<u32>()) };
+            if (flags & (EXCEPTION_UNWINDING | EXCEPTION_EXIT_UNWIND)) != 0 {
+                let frame = current_thread_swap_frame();
+                if !frame.is_null() {
+                    // SAFETY: `frame` is valid on the current thread and `guest_tls_ptr` is
+                    // non-null while a guest TLS guard is active.
+                    unsafe {
+                        if !(*frame).guest_tls_ptr.is_null() {
+                            (*frame).in_guest = 1;
+                            crate::tls::write_gs_tls_pointer((*frame).guest_tls_ptr);
+                        }
+                    }
                 }
             }
         }
@@ -230,7 +242,7 @@ pub(crate) mod win64 {
     core::arch::global_asm!(
         ".globl nyxia_guest_to_host_bridge",
         ".seh_proc nyxia_guest_to_host_bridge",
-        ".seh_handler nyxia_bridge_seh_handler, @except, @unwind",
+        ".seh_handler nyxia_bridge_seh_handler, @unwind",
         "nyxia_guest_to_host_bridge:",
         "    sub rsp, 0x58",
         "    .seh_stackalloc 0x58",

@@ -2034,21 +2034,21 @@ fn windows_x64_slot0_seh_unwinds_through_bridge_to_guest_handler() {
         code.push(0xCC);
     }
     // Guest SEH handler (rcx=ExceptionRecord, rdx=EstablisherFrame, r8=ContextRecord, r9=DispatcherContext):
-    //   if *(u32*)rcx == 0xE000_5E40 && gs:[0x58][0][0] == 0x5E40_0001 {
+    //   if *(u32*)rcx == 0xE000_5E40 {
     //       RtlUnwind(EstablisherFrame, ImageBase + landing_rva, ExceptionRecord, 0x5E40_C0DE);
     //   }
+    //   if *(u32*)rcx == 0xE000_5E41 {
+    //       return 0; // ExceptionContinueExecution (resumes host thunk)
+    //   }
     //   return 1; // ExceptionContinueSearch
-    code.extend_from_slice(&[0x81, 0x39]); // cmp dword ptr [rcx], imm32
+    code.extend_from_slice(&[0x81, 0x39]); // cmp dword ptr [rcx], 0xE000_5E40
     code.extend_from_slice(&0xE000_5E40u32.to_le_bytes());
-    code.extend_from_slice(&[0x74, 0x06]); // je +6
-    code.extend_from_slice(&[0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3]); // mov eax, 1; ret
-    // Verify gs:[0x58][0][0] == 0x5E40_0001 during search phase:
-    code.extend_from_slice(&[0x65, 0x4C, 0x8B, 0x14, 0x25, 0x58, 0x00, 0x00, 0x00]); // mov r10, gs:[0x58]
-    code.extend_from_slice(&[0x4D, 0x8B, 0x12]); // mov r10, [r10]
-    code.extend_from_slice(&[0x41, 0x81, 0x3A]); // cmp dword ptr [r10], imm32
-    code.extend_from_slice(&0x5E40_0001u32.to_le_bytes());
-    code.extend_from_slice(&[0x74, 0x06]); // je +6
-    code.extend_from_slice(&[0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3]); // mov eax, 1; ret
+    code.extend_from_slice(&[0x74, 0x11]); // je +17 (to RtlUnwind path)
+    code.extend_from_slice(&[0x81, 0x39]); // cmp dword ptr [rcx], 0xE000_5E41
+    code.extend_from_slice(&0xE000_5E41u32.to_le_bytes());
+    code.extend_from_slice(&[0x75, 0x03]); // jne +3
+    code.extend_from_slice(&[0x31, 0xC0, 0xC3]); // xor eax, eax; ret (ExceptionContinueExecution)
+    code.extend_from_slice(&[0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3]); // mov eax, 1; ret (ExceptionContinueSearch)
     code.extend_from_slice(&[0x48, 0x83, 0xEC, 0x28]); // sub rsp, 0x28
     code.extend_from_slice(&[0x49, 0x89, 0xC8]); // mov r8, rcx (ExceptionRecord)
     code.extend_from_slice(&[0x48, 0x89, 0xD1]); // mov rcx, rdx (EstablisherFrame)
@@ -2105,6 +2105,35 @@ fn windows_x64_slot0_seh_unwinds_through_bridge_to_guest_handler() {
     let entry_img = unsafe { ctx.load_module("seh_app.exe", None).unwrap() };
     let val = unsafe { entry_img.call_entry_u64(0).unwrap() };
     assert_eq!(val, 0x5E40_C0DEu64 + 0x5E40_0001u64);
+
+    // Also verify ExceptionContinueExecution (0xE000_5E41) preserves host TLS in the resumed
+    // host thunk, and ExceptionContinueSearch preserves host TLS for outer host handlers.
+    unsafe extern "win64" fn host_continue_exec_thunk() -> u64 {
+        std::thread_local! {
+            static HOST_RESUME_TLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0xBEEF_4242) };
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn RaiseException(
+                dw_exception_code: u32,
+                dw_exception_flags: u32,
+                n_number_of_arguments: u32,
+                lp_arguments: *const usize,
+            );
+        }
+        unsafe { RaiseException(0xE000_5E41, 0, 0, std::ptr::null()) };
+        assert_eq!(HOST_RESUME_TLS.with(std::cell::Cell::get), 0xBEEF_4242);
+        0xBEEF_4242
+    }
+    ctx.modules().register_export(
+        "test_hle",
+        "raise_seh",
+        host_continue_exec_thunk as *const () as usize,
+    );
+    unsafe { ctx.unload_modules() };
+    let entry_img2 = unsafe { ctx.load_module("seh_app.exe", None).unwrap() };
+    let val2 = unsafe { entry_img2.call_entry_u64(0).unwrap() };
+    assert_eq!(val2, 0);
 
     unsafe { ctx.unload_modules() };
 }
