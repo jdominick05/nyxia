@@ -656,59 +656,73 @@ struct GuestJumpBuf {
 }
 
 #[cfg(target_arch = "x86_64")]
-std::arch::global_asm!(
-    ".global nyxia_hle_setjmp",
-    "nyxia_hle_setjmp:",
-    "mov [rcx + 0], rbx",
-    "mov [rcx + 8], rbp",
-    "mov [rcx + 16], rdi",
-    "mov [rcx + 24], rsi",
-    "mov [rcx + 32], r12",
-    "mov [rcx + 40], r13",
-    "mov [rcx + 48], r14",
-    "mov [rcx + 56], r15",
-    "lea rax, [rsp + 8]",
-    "mov [rcx + 64], rax",
-    "mov rax, [rsp]",
-    "mov [rcx + 72], rax",
-    "movups [rcx + 80], xmm6",
-    "movups [rcx + 96], xmm7",
-    "movups [rcx + 112], xmm8",
-    "movups [rcx + 128], xmm9",
-    "movups [rcx + 144], xmm10",
-    "movups [rcx + 160], xmm11",
-    "movups [rcx + 176], xmm12",
-    "movups [rcx + 192], xmm13",
-    "movups [rcx + 208], xmm14",
-    "movups [rcx + 224], xmm15",
-    "stmxcsr [rcx + 240]",
-    "xor eax, eax",
-    "ret",
-    ".global nyxia_hle_longjmp",
-    "nyxia_hle_longjmp:",
-    "mov rbx, [rcx + 0]",
-    "mov rbp, [rcx + 8]",
-    "mov rdi, [rcx + 16]",
-    "mov rsi, [rcx + 24]",
-    "mov r12, [rcx + 32]",
-    "mov r13, [rcx + 40]",
-    "mov r14, [rcx + 48]",
-    "mov r15, [rcx + 56]",
-    "movups xmm6, [rcx + 80]",
-    "movups xmm7, [rcx + 96]",
-    "movups xmm8, [rcx + 112]",
-    "movups xmm9, [rcx + 128]",
-    "movups xmm10, [rcx + 144]",
-    "movups xmm11, [rcx + 160]",
-    "movups xmm12, [rcx + 176]",
-    "movups xmm13, [rcx + 192]",
-    "movups xmm14, [rcx + 208]",
-    "movups xmm15, [rcx + 224]",
-    "ldmxcsr [rcx + 240]",
-    "mov rsp, [rcx + 64]",
-    "mov eax, 1",
-    "jmp qword ptr [rcx + 72]",
-);
+macro_rules! define_guest_jump_asm {
+    ($setjmp:literal, $longjmp:literal) => {
+        std::arch::global_asm!(
+            concat!(".global ", $setjmp),
+            concat!($setjmp, ":"),
+            "mov [rcx + 0], rbx",
+            "mov [rcx + 8], rbp",
+            "mov [rcx + 16], rdi",
+            "mov [rcx + 24], rsi",
+            "mov [rcx + 32], r12",
+            "mov [rcx + 40], r13",
+            "mov [rcx + 48], r14",
+            "mov [rcx + 56], r15",
+            "lea rax, [rsp + 8]",
+            "mov [rcx + 64], rax",
+            "mov rax, [rsp]",
+            "mov [rcx + 72], rax",
+            "movups [rcx + 80], xmm6",
+            "movups [rcx + 96], xmm7",
+            "movups [rcx + 112], xmm8",
+            "movups [rcx + 128], xmm9",
+            "movups [rcx + 144], xmm10",
+            "movups [rcx + 160], xmm11",
+            "movups [rcx + 176], xmm12",
+            "movups [rcx + 192], xmm13",
+            "movups [rcx + 208], xmm14",
+            "movups [rcx + 224], xmm15",
+            "stmxcsr [rcx + 240]",
+            "xor eax, eax",
+            "ret",
+            concat!(".global ", $longjmp),
+            concat!($longjmp, ":"),
+            "mov rbx, [rcx + 0]",
+            "mov rbp, [rcx + 8]",
+            "mov rdi, [rcx + 16]",
+            "mov rsi, [rcx + 24]",
+            "mov r12, [rcx + 32]",
+            "mov r13, [rcx + 40]",
+            "mov r14, [rcx + 48]",
+            "mov r15, [rcx + 56]",
+            "movups xmm6, [rcx + 80]",
+            "movups xmm7, [rcx + 96]",
+            "movups xmm8, [rcx + 112]",
+            "movups xmm9, [rcx + 128]",
+            "movups xmm10, [rcx + 144]",
+            "movups xmm11, [rcx + 160]",
+            "movups xmm12, [rcx + 176]",
+            "movups xmm13, [rcx + 192]",
+            "movups xmm14, [rcx + 208]",
+            "movups xmm15, [rcx + 224]",
+            "ldmxcsr [rcx + 240]",
+            "mov rsp, [rcx + 64]",
+            "mov eax, 1",
+            "jmp qword ptr [rcx + 72]",
+        );
+    };
+}
+
+// Mach-O object symbols for C/asm entry points carry a leading underscore, and
+// rustc emits `_nyxia_hle_*` references for the `extern "win64"` declarations
+// below on x86_64 macOS. The assembler uses these label strings literally, so
+// only the Mach-O expansion gets the prefix; ELF and COFF stay unprefixed.
+#[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+define_guest_jump_asm!("_nyxia_hle_setjmp", "_nyxia_hle_longjmp");
+
+#[cfg(all(target_arch = "x86_64", not(target_os = "macos")))]
+define_guest_jump_asm!("nyxia_hle_setjmp", "nyxia_hle_longjmp");
 
 #[cfg(target_arch = "x86_64")]
 unsafe extern "win64" {
