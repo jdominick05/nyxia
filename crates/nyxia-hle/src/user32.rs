@@ -12,8 +12,12 @@ use crate::kernel::KernelContext;
 pub const WM_CREATE: u32 = 0x0001;
 /// Win32 `WM_DESTROY` message.
 pub const WM_DESTROY: u32 = 0x0002;
+/// Win32 `WM_PAINT` message.
+pub const WM_PAINT: u32 = 0x000F;
 /// Win32 `WM_QUIT` message.
 pub const WM_QUIT: u32 = 0x0012;
+/// Win32 `GWLP_USERDATA` index for `GetWindowLongPtrW`/`SetWindowLongPtrW`.
+pub const GWLP_USERDATA: i32 = -21;
 /// `PM_REMOVE` flag for `PeekMessageW`.
 pub const PM_REMOVE: u32 = 0x0001;
 /// `WS_OVERLAPPEDWINDOW` style mask.
@@ -95,6 +99,36 @@ pub struct WNDCLASSEXW {
     pub h_icon_sm: isize,
 }
 
+/// Win64 `CREATESTRUCTW` (`#[repr(C)]`, 80 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct CREATESTRUCTW {
+    /// Application-defined creation parameter (`lpParam` from `CreateWindowExW`).
+    pub lp_create_params: *mut c_void,
+    /// Module instance (`HINSTANCE`).
+    pub h_instance: isize,
+    /// Menu handle (`HMENU`).
+    pub h_menu: isize,
+    /// Parent window handle (`HWND`).
+    pub hwnd_parent: isize,
+    /// Window height.
+    pub cy: i32,
+    /// Window width.
+    pub cx: i32,
+    /// Window Y position.
+    pub y: i32,
+    /// Window X position.
+    pub x: i32,
+    /// Window style.
+    pub style: i32,
+    /// Window title.
+    pub lpsz_name: *const u16,
+    /// Window class name.
+    pub lpsz_class: *const u16,
+    /// Extended window style.
+    pub dw_ex_style: u32,
+}
+
 #[derive(Clone, Debug)]
 struct WindowClass {
     wnd_proc: usize,
@@ -105,6 +139,9 @@ struct VirtualWindow {
     width: i32,
     height: i32,
     wnd_proc: usize,
+    user_data: isize,
+    title: String,
+    needs_paint: bool,
     visible: bool,
 }
 
@@ -226,18 +263,18 @@ pub unsafe extern "win64" fn win64_register_class_ex_w(lpwcx: *const WNDCLASSEXW
 /// # Safety
 /// `lp_class_name` must be a valid atom or NUL-terminated UTF-16 string.
 pub unsafe extern "win64" fn win64_create_window_ex_w(
-    _dw_ex_style: u32,
+    dw_ex_style: u32,
     lp_class_name: *const u16,
-    _lp_window_name: *const u16,
-    _dw_style: u32,
-    _x: i32,
-    _y: i32,
+    lp_window_name: *const u16,
+    dw_style: u32,
+    x: i32,
+    y: i32,
     n_width: i32,
     n_height: i32,
-    _hwnd_parent: isize,
-    _h_menu: isize,
-    _h_instance: isize,
-    _lp_param: *mut c_void,
+    hwnd_parent: isize,
+    h_menu: isize,
+    h_instance: isize,
+    lp_param: *mut c_void,
 ) -> isize {
     let Some(ctx) = KernelContext::current() else {
         return 0;
@@ -264,6 +301,7 @@ pub unsafe extern "win64" fn win64_create_window_ex_w(
 
     let width = if n_width <= 0 { 1280 } else { n_width };
     let height = if n_height <= 0 { 720 } else { n_height };
+    let title = unsafe { read_wide_str(lp_window_name) }.unwrap_or_default();
     let hwnd = ctx.user32().next_hwnd.fetch_add(16, Ordering::Relaxed);
     ctx.user32()
         .windows
@@ -275,14 +313,39 @@ pub unsafe extern "win64" fn win64_create_window_ex_w(
                 width,
                 height,
                 wnd_proc,
+                user_data: 0,
+                title,
+                needs_paint: false,
                 visible: false,
             },
         );
     if wnd_proc != 0 {
+        let create_struct = CREATESTRUCTW {
+            lp_create_params: lp_param,
+            h_instance,
+            h_menu,
+            hwnd_parent,
+            cy: height,
+            cx: width,
+            y,
+            x,
+            style: dw_style as i32,
+            lpsz_name: lp_window_name,
+            lpsz_class: lp_class_name,
+            dw_ex_style,
+        };
         type WndProcFn = unsafe extern "win64" fn(isize, u32, usize, isize) -> isize;
         // SAFETY: `wnd_proc` was registered via `RegisterClassExW`.
         let proc: WndProcFn = unsafe { std::mem::transmute(wnd_proc) };
-        unsafe { proc(hwnd, WM_CREATE, 0, 0) };
+        let res = unsafe { proc(hwnd, WM_CREATE, 0, (&raw const create_struct) as isize) };
+        if res == -1 {
+            ctx.user32()
+                .windows
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&hwnd);
+            return 0;
+        }
     }
     hwnd
 }
@@ -331,7 +394,127 @@ pub extern "win64" fn win64_show_window(hwnd: isize, n_cmd_show: i32) -> i32 {
     };
     let was_visible = win.visible;
     win.visible = n_cmd_show != 0;
+    if win.visible {
+        win.needs_paint = true;
+    }
     i32::from(was_visible)
+}
+
+/// Win64 ABI thunk for `user32.dll!SetWindowLongPtrW` (and `SetWindowLongPtrA`).
+pub extern "win64" fn win64_set_window_long_ptr_w(
+    hwnd: isize,
+    n_index: i32,
+    dw_new_long: isize,
+) -> isize {
+    let Some(ctx) = KernelContext::current() else {
+        return 0;
+    };
+    let mut guard = ctx
+        .user32()
+        .windows
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let Some(win) = guard.get_mut(&hwnd) else {
+        return 0;
+    };
+    if n_index == GWLP_USERDATA {
+        let prev = win.user_data;
+        win.user_data = dw_new_long;
+        prev
+    } else {
+        0
+    }
+}
+
+/// Win64 ABI thunk for `user32.dll!GetWindowLongPtrW` (and `GetWindowLongPtrA`).
+pub extern "win64" fn win64_get_window_long_ptr_w(hwnd: isize, n_index: i32) -> isize {
+    let Some(ctx) = KernelContext::current() else {
+        return 0;
+    };
+    let guard = ctx
+        .user32()
+        .windows
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let Some(win) = guard.get(&hwnd) else {
+        return 0;
+    };
+    if n_index == GWLP_USERDATA {
+        win.user_data
+    } else {
+        0
+    }
+}
+
+/// Win64 ABI thunk for `user32.dll!SetWindowTextW`.
+///
+/// # Safety
+/// `lp_string` (if non-null) must be a NUL-terminated UTF-16 string.
+pub unsafe extern "win64" fn win64_set_window_text_w(hwnd: isize, lp_string: *const u16) -> i32 {
+    let Some(ctx) = KernelContext::current() else {
+        return 0;
+    };
+    let title = unsafe { read_wide_str(lp_string) }.unwrap_or_default();
+    let mut guard = ctx
+        .user32()
+        .windows
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let Some(win) = guard.get_mut(&hwnd) else {
+        return 0;
+    };
+    win.title = title;
+    1
+}
+
+/// Win64 ABI thunk for `user32.dll!ValidateRect`.
+pub extern "win64" fn win64_validate_rect(hwnd: isize, _lp_rect: *const RECT) -> i32 {
+    let Some(ctx) = KernelContext::current() else {
+        return 0;
+    };
+    let mut guard = ctx
+        .user32()
+        .windows
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if hwnd == 0 {
+        for win in guard.values_mut() {
+            win.needs_paint = false;
+        }
+        return 1;
+    }
+    let Some(win) = guard.get_mut(&hwnd) else {
+        return 0;
+    };
+    win.needs_paint = false;
+    1
+}
+
+/// Win64 ABI thunk for `user32.dll!InvalidateRect`.
+pub extern "win64" fn win64_invalidate_rect(
+    hwnd: isize,
+    _lp_rect: *const RECT,
+    _b_erase: i32,
+) -> i32 {
+    let Some(ctx) = KernelContext::current() else {
+        return 0;
+    };
+    let mut guard = ctx
+        .user32()
+        .windows
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if hwnd == 0 {
+        for win in guard.values_mut() {
+            win.needs_paint = true;
+        }
+        return 1;
+    }
+    let Some(win) = guard.get_mut(&hwnd) else {
+        return 0;
+    };
+    win.needs_paint = true;
+    1
 }
 
 /// Win64 ABI thunk for `user32.dll!UpdateWindow`.
@@ -367,6 +550,48 @@ fn pop_matching_message(
     }
 }
 
+fn pending_paint_msg(
+    ctx: &KernelContext,
+    hwnd: isize,
+    min_filter: u32,
+    max_filter: u32,
+) -> Option<MSG> {
+    if ctx.user32().quit_code().is_some() {
+        return None;
+    }
+    let filter_allows_paint =
+        (min_filter == 0 && max_filter == 0) || (WM_PAINT >= min_filter && WM_PAINT <= max_filter);
+    if !filter_allows_paint {
+        return None;
+    }
+    let guard = ctx
+        .user32()
+        .windows
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let target_hwnd = if hwnd == 0 {
+        guard
+            .iter()
+            .find(|(_, w)| w.visible && w.needs_paint)
+            .map(|(&h, _)| h)?
+    } else {
+        let win = guard.get(&hwnd)?;
+        if win.visible && win.needs_paint {
+            hwnd
+        } else {
+            return None;
+        }
+    };
+    Some(MSG {
+        hwnd: target_hwnd,
+        message: WM_PAINT,
+        wparam: 0,
+        lparam: 0,
+        time: 0,
+        pt: POINT::default(),
+    })
+}
+
 /// Win64 ABI thunk for `user32.dll!PeekMessageW`.
 ///
 /// # Safety
@@ -397,7 +622,14 @@ pub unsafe extern "win64" fn win64_peek_message_w(
         unsafe { *lp_msg = msg };
         1
     } else {
-        0
+        drop(queue);
+        if let Some(msg) = pending_paint_msg(&ctx, hwnd, w_msg_filter_min, w_msg_filter_max) {
+            // SAFETY: Checked non-null.
+            unsafe { *lp_msg = msg };
+            1
+        } else {
+            0
+        }
     }
 }
 
@@ -429,21 +661,28 @@ pub unsafe extern "win64" fn win64_get_message_w(
         unsafe { *lp_msg = msg };
         if msg.message == WM_QUIT { 0 } else { 1 }
     } else {
-        // Headless virtual loop: synthesize `WM_QUIT` when queue is drained so `GetMessageW`
-        // never deadlocks on a headless runner.
-        let code = ctx.user32().quit_code().unwrap_or(0);
-        // SAFETY: Checked non-null.
-        unsafe {
-            *lp_msg = MSG {
-                hwnd,
-                message: WM_QUIT,
-                wparam: code as usize,
-                lparam: 0,
-                time: 0,
-                pt: POINT::default(),
-            };
+        drop(queue);
+        if let Some(msg) = pending_paint_msg(&ctx, hwnd, w_msg_filter_min, w_msg_filter_max) {
+            // SAFETY: Checked non-null.
+            unsafe { *lp_msg = msg };
+            1
+        } else {
+            // Headless virtual loop: synthesize `WM_QUIT` when queue is drained so `GetMessageW`
+            // never deadlocks on a headless runner.
+            let code = ctx.user32().quit_code().unwrap_or(0);
+            // SAFETY: Checked non-null.
+            unsafe {
+                *lp_msg = MSG {
+                    hwnd,
+                    message: WM_QUIT,
+                    wparam: code as usize,
+                    lparam: 0,
+                    time: 0,
+                    pt: POINT::default(),
+                };
+            }
+            0
         }
-        0
     }
 }
 
@@ -594,6 +833,37 @@ pub fn register_user32_exports(registry: &mut ExportRegistry) {
     );
     registry.register_fn(m, "ShowWindow", win64_show_window as *const () as usize);
     registry.register_fn(m, "UpdateWindow", win64_update_window as *const () as usize);
+    registry.register_fn(
+        m,
+        "SetWindowLongPtrW",
+        win64_set_window_long_ptr_w as *const () as usize,
+    );
+    registry.register_fn(
+        m,
+        "GetWindowLongPtrW",
+        win64_get_window_long_ptr_w as *const () as usize,
+    );
+    registry.register_fn(
+        m,
+        "SetWindowLongPtrA",
+        win64_set_window_long_ptr_w as *const () as usize,
+    );
+    registry.register_fn(
+        m,
+        "GetWindowLongPtrA",
+        win64_get_window_long_ptr_w as *const () as usize,
+    );
+    registry.register_fn(
+        m,
+        "SetWindowTextW",
+        win64_set_window_text_w as *const () as usize,
+    );
+    registry.register_fn(m, "ValidateRect", win64_validate_rect as *const () as usize);
+    registry.register_fn(
+        m,
+        "InvalidateRect",
+        win64_invalidate_rect as *const () as usize,
+    );
     registry.register_fn(
         m,
         "PeekMessageW",

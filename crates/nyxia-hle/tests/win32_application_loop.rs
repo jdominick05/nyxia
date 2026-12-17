@@ -1,0 +1,204 @@
+//! Integration test for the Microsoft `Win32Application` window & message loop
+//! lifecycle on `nyxia-hle`.
+
+use std::ffi::c_void;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use nyxia_hle::exports::ExportRegistry;
+use nyxia_hle::kernel::abi::{
+    win64_command_line_to_argv_w, win64_get_tick_count64, win64_local_free,
+};
+use nyxia_hle::kernel::{KernelContext, register_kernel_exports};
+use nyxia_hle::pe::ImportSymbol;
+use nyxia_hle::user32::{
+    CREATESTRUCTW, GWLP_USERDATA, MSG, PM_REMOVE, WM_CREATE, WM_PAINT, WM_QUIT, WNDCLASSEXW,
+    WS_OVERLAPPEDWINDOW, win64_create_window_ex_w, win64_def_window_proc_w, win64_destroy_window,
+    win64_dispatch_message_w, win64_get_window_long_ptr_w, win64_invalidate_rect,
+    win64_peek_message_w, win64_post_quit_message, win64_register_class_ex_w,
+    win64_set_window_long_ptr_w, win64_set_window_text_w, win64_show_window,
+    win64_translate_message, win64_validate_rect,
+};
+use nyxia_os::{default_clock, default_memory};
+use nyxia_vfs::LooseDirVfs;
+
+struct SampleState {
+    magic: u64,
+    paint_count: AtomicUsize,
+}
+
+unsafe extern "win64" fn sample_wnd_proc(
+    hwnd: isize,
+    msg: u32,
+    wparam: usize,
+    lparam: isize,
+) -> isize {
+    match msg {
+        WM_CREATE => {
+            // SAFETY: `CreateWindowExW` passes a valid `CREATESTRUCTW` pointer as `lParam`.
+            let cs = unsafe { &*(lparam as *const CREATESTRUCTW) };
+            win64_set_window_long_ptr_w(hwnd, GWLP_USERDATA, cs.lp_create_params as isize);
+            0
+        }
+        WM_PAINT => {
+            let ptr = win64_get_window_long_ptr_w(hwnd, GWLP_USERDATA) as *const SampleState;
+            assert!(!ptr.is_null());
+            // SAFETY: `ptr` points to our live `SampleState`.
+            let state = unsafe { &*ptr };
+            assert_eq!(state.magic, 0xCAFE_BABE_4C00_1234);
+            let count = state.paint_count.fetch_add(1, Ordering::Relaxed) + 1;
+            if count >= 2 {
+                win64_validate_rect(hwnd, std::ptr::null());
+            }
+            0
+        }
+        _ => win64_def_window_proc_w(hwnd, msg, wparam, lparam),
+    }
+}
+
+fn utf16z(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+#[test]
+fn win32_application_lifecycle_and_shell32_argv() {
+    let dir = std::env::temp_dir().join(format!("nyxia-win32-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let vfs = Arc::new(LooseDirVfs::open(&dir).unwrap());
+    let ctx = KernelContext::new(vfs, default_memory().into(), default_clock().into());
+    let _scope = KernelContext::enter(&ctx);
+
+    let mut reg = ExportRegistry::new();
+    register_kernel_exports(&mut reg);
+    let has = |dll: &str, name: &str| {
+        reg.resolve(
+            dll,
+            &ImportSymbol::Name {
+                hint: 0,
+                name: name.into(),
+            },
+        )
+        .is_some()
+    };
+    assert!(has("user32", "SetWindowLongPtrW"));
+    assert!(has("user32", "GetWindowLongPtrW"));
+    assert!(has("user32", "SetWindowLongPtrA"));
+    assert!(has("user32", "GetWindowLongPtrA"));
+    assert!(has("user32", "SetWindowTextW"));
+    assert!(has("user32", "ValidateRect"));
+    assert!(has("user32", "InvalidateRect"));
+    assert!(has("kernel32", "GetTickCount64"));
+    assert!(has("kernel32", "LocalFree"));
+    assert!(has("shell32", "CommandLineToArgvW"));
+
+    // Test CommandLineToArgvW + LocalFree + GetTickCount64
+    let cmd = utf16z(r#"hello_triangle.exe --width "1280" --validation"#);
+    let mut argc: i32 = 0;
+    let argv = unsafe { win64_command_line_to_argv_w(cmd.as_ptr(), &mut argc) };
+    assert!(!argv.is_null());
+    assert_eq!(argc, 4);
+    assert_eq!(win64_local_free(argv as usize), 0);
+    assert_eq!(win64_local_free(0), 0);
+    let _t0 = win64_get_tick_count64();
+
+    // Test Win32Application window & message loop
+    let class_name = utf16z("DXSampleClass");
+    let title = utf16z("D3D12 Hello Triangle");
+    let wcx = WNDCLASSEXW {
+        cb_size: std::mem::size_of::<WNDCLASSEXW>() as u32,
+        style: 0x0003,
+        lpfn_wnd_proc: sample_wnd_proc as *const () as usize,
+        cb_cls_extra: 0,
+        cb_wnd_extra: 0,
+        h_instance: 0x14000_0000,
+        h_icon: 0,
+        h_cursor: 0,
+        hbr_background: 0,
+        lpsz_menu_name: std::ptr::null(),
+        lpsz_class_name: class_name.as_ptr(),
+        h_icon_sm: 0,
+    };
+    let atom = unsafe { win64_register_class_ex_w(&wcx) };
+    assert_ne!(atom, 0);
+
+    let state = Box::new(SampleState {
+        magic: 0xCAFE_BABE_4C00_1234,
+        paint_count: AtomicUsize::new(0),
+    });
+    let state_ptr = (&*state as *const SampleState) as *mut c_void;
+
+    let hwnd = unsafe {
+        win64_create_window_ex_w(
+            0,
+            class_name.as_ptr(),
+            title.as_ptr(),
+            WS_OVERLAPPEDWINDOW,
+            0,
+            0,
+            1280,
+            720,
+            0,
+            0,
+            0x14000_0000,
+            state_ptr,
+        )
+    };
+    assert_ne!(hwnd, 0);
+    assert_eq!(
+        win64_get_window_long_ptr_w(hwnd, GWLP_USERDATA),
+        state_ptr as isize
+    );
+
+    let new_title = utf16z("D3D12 Hello Triangle: 60 fps");
+    assert_eq!(
+        unsafe { win64_set_window_text_w(hwnd, new_title.as_ptr()) },
+        1
+    );
+
+    win64_show_window(hwnd, 1);
+
+    let mut msg = MSG::default();
+    // 1st PeekMessageW: delivers WM_PAINT (handler doesn't call ValidateRect on count==1)
+    assert_eq!(
+        unsafe { win64_peek_message_w(&mut msg, 0, 0, 0, PM_REMOVE) },
+        1
+    );
+    assert_eq!(msg.message, WM_PAINT);
+    win64_translate_message(&msg);
+    unsafe { win64_dispatch_message_w(&msg) };
+    assert_eq!(state.paint_count.load(Ordering::Relaxed), 1);
+
+    // 2nd PeekMessageW: delivers WM_PAINT again because ValidateRect wasn't called yet;
+    // handler calls ValidateRect on count==2.
+    assert_eq!(
+        unsafe { win64_peek_message_w(&mut msg, 0, 0, 0, PM_REMOVE) },
+        1
+    );
+    assert_eq!(msg.message, WM_PAINT);
+    unsafe { win64_dispatch_message_w(&msg) };
+    assert_eq!(state.paint_count.load(Ordering::Relaxed), 2);
+
+    // 3rd PeekMessageW: ValidateRect cleared needs_paint, so queue is idle (returns 0).
+    assert_eq!(
+        unsafe { win64_peek_message_w(&mut msg, 0, 0, 0, PM_REMOVE) },
+        0
+    );
+
+    // InvalidateRect re-arms WM_PAINT.
+    assert_eq!(win64_invalidate_rect(hwnd, std::ptr::null(), 0), 1);
+    assert_eq!(
+        unsafe { win64_peek_message_w(&mut msg, 0, 0, 0, PM_REMOVE) },
+        1
+    );
+    assert_eq!(msg.message, WM_PAINT);
+    assert_eq!(win64_validate_rect(hwnd, std::ptr::null()), 1);
+
+    // PostQuitMessage(0) delivers WM_QUIT cleanly.
+    win64_post_quit_message(0);
+    assert_eq!(
+        unsafe { win64_peek_message_w(&mut msg, 0, 0, 0, PM_REMOVE) },
+        1
+    );
+    assert_eq!(msg.message, WM_QUIT);
+    assert_eq!(win64_destroy_window(hwnd), 1);
+}

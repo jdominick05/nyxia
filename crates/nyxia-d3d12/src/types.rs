@@ -332,6 +332,107 @@ pub const fn dxgi_to_vertex_format(fmt: DXGI_FORMAT) -> Option<VertexFormat> {
     })
 }
 
+/// Sentinel for `D3D12_INPUT_ELEMENT_DESC::aligned_byte_offset` that packs an element immediately
+/// after the previous element in the same input slot.
+pub const D3D12_APPEND_ALIGNED_ELEMENT: u32 = 0xFFFF_FFFF;
+
+/// Required row-pitch alignment in bytes for texture copy footprints (`256`).
+pub const D3D12_TEXTURE_DATA_PITCH_ALIGNMENT: u32 = 256;
+
+/// Required subresource placement alignment in bytes for texture copy footprints (`512`).
+pub const D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT: u64 = 512;
+
+/// Byte size of a [`VertexFormat`].
+pub const fn vertex_format_byte_size(fmt: VertexFormat) -> u32 {
+    match fmt {
+        VertexFormat::Float32 | VertexFormat::Uint32 | VertexFormat::Sint32 => 4,
+        VertexFormat::Float32x2
+        | VertexFormat::Uint32x2
+        | VertexFormat::Sint32x2
+        | VertexFormat::Float16x4
+        | VertexFormat::Unorm16x4
+        | VertexFormat::Snorm16x4
+        | VertexFormat::Uint16x4
+        | VertexFormat::Sint16x4 => 8,
+        VertexFormat::Float32x3 => 12,
+        VertexFormat::Float32x4 | VertexFormat::Uint32x4 | VertexFormat::Sint32x4 => 16,
+        VertexFormat::Float16x2
+        | VertexFormat::Unorm16x2
+        | VertexFormat::Snorm16x2
+        | VertexFormat::Uint16x2
+        | VertexFormat::Sint16x2
+        | VertexFormat::Unorm10_10_10_2 => 4,
+        _ => 4,
+    }
+}
+
+/// Block dimension (`1` for uncompressed, `4` for BCn) and bytes per block/texel for a `DXGI_FORMAT`.
+pub const fn dxgi_format_block_info(fmt: DXGI_FORMAT) -> Option<(u32, u32)> {
+    Some(match fmt {
+        DXGI_FORMAT_R32G32B32A32_FLOAT
+        | DXGI_FORMAT_R32G32B32A32_UINT
+        | DXGI_FORMAT_R32G32B32A32_SINT => (1, 16),
+        DXGI_FORMAT_R32G32B32_FLOAT => (1, 12),
+        DXGI_FORMAT_R16G16B16A16_FLOAT
+        | DXGI_FORMAT_R16G16B16A16_UNORM
+        | DXGI_FORMAT_R16G16B16A16_UINT
+        | DXGI_FORMAT_R16G16B16A16_SNORM
+        | DXGI_FORMAT_R16G16B16A16_SINT
+        | DXGI_FORMAT_R32G32_FLOAT
+        | DXGI_FORMAT_R32G32_UINT
+        | DXGI_FORMAT_R32G32_SINT
+        | DXGI_FORMAT_D32_FLOAT_S8X24_UINT => (1, 8),
+        DXGI_FORMAT_R10G10B10A2_UNORM
+        | DXGI_FORMAT_R10G10B10A2_UINT
+        | DXGI_FORMAT_R11G11B10_FLOAT
+        | DXGI_FORMAT_R8G8B8A8_UNORM
+        | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+        | DXGI_FORMAT_R8G8B8A8_UINT
+        | DXGI_FORMAT_R8G8B8A8_SNORM
+        | DXGI_FORMAT_R8G8B8A8_SINT
+        | DXGI_FORMAT_B8G8R8A8_UNORM
+        | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
+        | DXGI_FORMAT_R16G16_FLOAT
+        | DXGI_FORMAT_R16G16_UNORM
+        | DXGI_FORMAT_R16G16_UINT
+        | DXGI_FORMAT_R16G16_SNORM
+        | DXGI_FORMAT_R16G16_SINT
+        | DXGI_FORMAT_D32_FLOAT
+        | DXGI_FORMAT_R32_FLOAT
+        | DXGI_FORMAT_R32_UINT
+        | DXGI_FORMAT_R32_SINT
+        | DXGI_FORMAT_D24_UNORM_S8_UINT => (1, 4),
+        DXGI_FORMAT_R8G8_UNORM
+        | DXGI_FORMAT_R8G8_UINT
+        | DXGI_FORMAT_R8G8_SNORM
+        | DXGI_FORMAT_R8G8_SINT
+        | DXGI_FORMAT_R16_FLOAT
+        | DXGI_FORMAT_D16_UNORM
+        | DXGI_FORMAT_R16_UNORM
+        | DXGI_FORMAT_R16_UINT
+        | DXGI_FORMAT_R16_SNORM
+        | DXGI_FORMAT_R16_SINT => (1, 2),
+        DXGI_FORMAT_R8_UNORM | DXGI_FORMAT_R8_UINT | DXGI_FORMAT_R8_SNORM | DXGI_FORMAT_R8_SINT => {
+            (1, 1)
+        }
+        DXGI_FORMAT_BC1_UNORM
+        | DXGI_FORMAT_BC1_UNORM_SRGB
+        | DXGI_FORMAT_BC4_UNORM
+        | DXGI_FORMAT_BC4_SNORM => (4, 8),
+        DXGI_FORMAT_BC2_UNORM
+        | DXGI_FORMAT_BC2_UNORM_SRGB
+        | DXGI_FORMAT_BC3_UNORM
+        | DXGI_FORMAT_BC3_UNORM_SRGB
+        | DXGI_FORMAT_BC5_UNORM
+        | DXGI_FORMAT_BC5_SNORM
+        | DXGI_FORMAT_BC6H_UF16
+        | DXGI_FORMAT_BC6H_SF16
+        | DXGI_FORMAT_BC7_UNORM
+        | DXGI_FORMAT_BC7_UNORM_SRGB => (4, 16),
+        _ => return None,
+    })
+}
+
 /// Convert a `DXGI_FORMAT` into an [`IndexFormat`].
 pub const fn dxgi_to_index_format(fmt: DXGI_FORMAT) -> Option<IndexFormat> {
     match fmt {

@@ -1315,3 +1315,72 @@ fn d3d12_blob_serialize_root_sig_and_placed_fallback_on_mock() {
         assert!(alloc_info.alignment >= 64 * 1024);
     }
 }
+
+#[test]
+fn get_copyable_footprints_computes_buffer_2d_and_3d_mips() {
+    let host: Arc<dyn HostGpu> = Arc::new(MockHost::new());
+    let dev = create_device(host);
+    unsafe {
+        let dvt = &*dev.vtbl;
+        let dp = dev.as_void_ptr();
+
+        // 1) 2D texture 100x50 RGBA8 with 2 mip levels
+        let mut tex2d = D3D12_RESOURCE_DESC::texture_2d(DXGI_FORMAT_R8G8B8A8_UNORM, 100, 50, 0);
+        tex2d.mip_levels = 2;
+        let mut layouts = [D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); 2];
+        let mut num_rows = [0u32; 2];
+        let mut row_sizes = [0u64; 2];
+        let mut total_bytes = 0u64;
+        (dvt.get_copyable_footprints)(
+            dp,
+            &tex2d,
+            0,
+            2,
+            0,
+            layouts.as_mut_ptr(),
+            num_rows.as_mut_ptr(),
+            row_sizes.as_mut_ptr(),
+            &mut total_bytes,
+        );
+        // Mip 0: 100*4 = 400 bytes -> row_pitch = 512, 50 rows
+        assert_eq!(layouts[0].offset, 0);
+        assert_eq!(layouts[0].width, 100);
+        assert_eq!(layouts[0].height, 50);
+        assert_eq!(layouts[0].depth, 1);
+        assert_eq!(layouts[0].row_pitch, 512);
+        assert_eq!(num_rows[0], 50);
+        assert_eq!(row_sizes[0], 400);
+        // Mip 1: offset aligned to 512 -> 512*50 = 25600 (already 512-aligned); 50*4 = 200 -> row_pitch = 256, 25 rows
+        assert_eq!(layouts[1].offset, 25600);
+        assert_eq!(layouts[1].width, 50);
+        assert_eq!(layouts[1].height, 25);
+        assert_eq!(layouts[1].row_pitch, 256);
+        assert_eq!(num_rows[1], 25);
+        assert_eq!(row_sizes[1], 200);
+        assert_eq!(total_bytes, 25600 + 24 * 256 + 200);
+
+        // 2) Buffer 300 bytes
+        let buf = D3D12_RESOURCE_DESC::buffer(300, 0);
+        let mut buf_layout = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+        let mut buf_rows = 0u32;
+        let mut buf_row_size = 0u64;
+        let mut buf_total = 0u64;
+        (dvt.get_copyable_footprints)(
+            dp,
+            &buf,
+            0,
+            1,
+            64,
+            &mut buf_layout,
+            &mut buf_rows,
+            &mut buf_row_size,
+            &mut buf_total,
+        );
+        assert_eq!(buf_layout.offset, 64);
+        assert_eq!(buf_layout.width, 300);
+        assert_eq!(buf_layout.row_pitch, 512);
+        assert_eq!(buf_rows, 1);
+        assert_eq!(buf_row_size, 300);
+        assert_eq!(buf_total, 300);
+    }
+}

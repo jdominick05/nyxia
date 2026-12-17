@@ -1227,3 +1227,1206 @@ fn vk_bridge_dxbc_triangle_placed_resources_e2e_zero_validation_errors() {
     );
     assert_eq!(errs, 0, "expected 0 Vulkan validation errors, got {errs}");
 }
+
+fn sm_op_cb(slot: u32, vec4_idx: u32) -> [u32; 3] {
+    // Operand: 2D immediateIndexed ConstantBuffer (reg_type=8), 4-component swizzle xyzw (sel_mode=1)
+    let tok = 2 | (1 << 2) | (0xE4 << 4) | (8 << 12) | (2 << 20);
+    [tok, slot, vec4_idx]
+}
+
+fn sm_op_res_or_samp(reg_type: u32, slot: u32) -> [u32; 2] {
+    // 1D immediateIndexed Resource (7) or Sampler (6), 4-component swizzle xyzw
+    let tok = 2 | (2 << 2) | (0xE4 << 4) | (reg_type << 12) | (1 << 20);
+    [tok, slot]
+}
+
+#[test]
+#[ignore = "requires Vulkan 1.3 ICD (run via ci linux-lavapipe or local GPU with --ignored)"]
+fn d3d12_hello_const_buffers_e2e() {
+    use nyxia_d3d12::blob::ID3DBlob;
+    use nyxia_d3d12::com::{IID_IDXGI_FACTORY4, IID_IDXGI_SWAP_CHAIN3};
+    use nyxia_d3d12::dxgi::{
+        DXGI_ALPHA_MODE_UNSPECIFIED, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
+        DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT, FrameSink, IDXGIFactory4,
+        IDXGISwapChain3, create_dxgi_factory4,
+    };
+    use nyxia_d3d12::types::{
+        D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, D3D_ROOT_SIGNATURE_VERSION_1_0,
+        D3D12_APPEND_ALIGNED_ELEMENT, D3D12_CONSTANT_BUFFER_VIEW_DESC,
+        D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        D3D12_DESCRIPTOR_RANGE, D3D12_DESCRIPTOR_RANGE_TYPE_CBV,
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC, D3D12_INPUT_ELEMENT_DESC, D3D12_INPUT_LAYOUT_DESC,
+        D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, D3D12_RECT, D3D12_RESOURCE_STATE_PRESENT,
+        D3D12_ROOT_DESCRIPTOR_TABLE, D3D12_ROOT_PARAMETER,
+        D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE, D3D12_ROOT_SIGNATURE_DESC,
+        D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT, D3D12_SHADER_VISIBILITY_ALL,
+        D3D12_VERTEX_BUFFER_VIEW, D3D12_VIEWPORT, DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_SAMPLE_DESC,
+    };
+    use nyxia_d3d12::win64_d3d12_serialize_root_signature;
+
+    let baseline = validation_errors();
+    let ctx = Context::new(true, None, None).expect("Vulkan context with validation");
+    let host: Arc<dyn HostGpu> = Arc::new(VkHost::new(ctx).expect("VkHost"));
+    let adapter_name = host.adapter_info().name.clone();
+    let dev = create_device(Arc::clone(&host));
+
+    // VS: o0 = v0 + cb0[0], o1 = v1
+    let vs_isgn = build_dxbc_sig(&[("POSITION", 0, 0, 3, 0, 0xF), ("COLOR", 0, 0, 3, 1, 0xF)]);
+    let vs_osgn = build_dxbc_sig(&[("SV_Position", 0, 1, 3, 0, 0xF), ("COLOR", 0, 0, 3, 1, 0xF)]);
+    let mut vs_body = Vec::new();
+    let cb_dcl_tok = 2 | (0xF << 4) | (8 << 12) | (2 << 20);
+    vs_body.extend(sm_inst_words(0x59, 0, &[cb_dcl_tok, 0, 1])); // dcl_constantbuffer cb0[1]
+    vs_body.extend(sm_inst_words(0x5F, 0, &sm_op_mask(1, 0xF, 0))); // dcl_input v0
+    vs_body.extend(sm_inst_words(0x5F, 0, &sm_op_mask(1, 0xF, 1))); // dcl_input v1
+    vs_body.extend(sm_inst_words(
+        0x67,
+        0,
+        &[sm_op_mask(2, 0xF, 0)[0], sm_op_mask(2, 0xF, 0)[1], 1],
+    )); // dcl_output_siv o0, position
+    vs_body.extend(sm_inst_words(0x65, 0, &sm_op_mask(2, 0xF, 1))); // dcl_output o1
+    vs_body.extend(sm_inst_words(
+        0x00,
+        0,
+        &[
+            sm_op_mask(2, 0xF, 0)[0],
+            sm_op_mask(2, 0xF, 0)[1],
+            sm_op_swiz(1, 0)[0],
+            sm_op_swiz(1, 0)[1],
+            sm_op_cb(0, 0)[0],
+            sm_op_cb(0, 0)[1],
+            sm_op_cb(0, 0)[2],
+        ],
+    )); // add o0, v0, cb0[0]
+    vs_body.extend(sm_inst_words(
+        0x36,
+        0,
+        &[
+            sm_op_mask(2, 0xF, 1)[0],
+            sm_op_mask(2, 0xF, 1)[1],
+            sm_op_swiz(1, 1)[0],
+            sm_op_swiz(1, 1)[1],
+        ],
+    )); // mov o1, v1
+    vs_body.extend(sm_inst_words(0x3E, 0, &[])); // ret
+    let vs_dxbc = build_dxbc_blob(&[
+        (b"ISGN", &vs_isgn),
+        (b"OSGN", &vs_osgn),
+        (b"SHEX", &build_shex_stream(1, &vs_body)),
+    ]);
+
+    let ps_isgn = build_dxbc_sig(&[("SV_Position", 0, 1, 3, 0, 0xF), ("COLOR", 0, 0, 3, 1, 0xF)]);
+    let ps_osgn = build_dxbc_sig(&[("SV_Target", 0, 0, 3, 0, 0xF)]);
+    let mut ps_body = Vec::new();
+    ps_body.extend(sm_inst_words(0x62, 2 << 11, &sm_op_mask(1, 0xF, 1)));
+    ps_body.extend(sm_inst_words(0x65, 0, &sm_op_mask(2, 0xF, 0)));
+    ps_body.extend(sm_inst_words(
+        0x36,
+        0,
+        &[
+            sm_op_mask(2, 0xF, 0)[0],
+            sm_op_mask(2, 0xF, 0)[1],
+            sm_op_swiz(1, 1)[0],
+            sm_op_swiz(1, 1)[1],
+        ],
+    ));
+    ps_body.extend(sm_inst_words(0x3E, 0, &[]));
+    let ps_dxbc = build_dxbc_blob(&[
+        (b"ISGN", &ps_isgn),
+        (b"OSGN", &ps_osgn),
+        (b"SHEX", &build_shex_stream(0, &ps_body)),
+    ]);
+
+    const W: u32 = 64;
+    const H: u32 = 64;
+
+    unsafe {
+        let dvt = &*dev.vtbl;
+        let dp = dev.as_void_ptr();
+
+        let mut queue_ptr: *mut c_void = std::ptr::null_mut();
+        let qdesc = D3D12_COMMAND_QUEUE_DESC {
+            ty: D3D12_COMMAND_LIST_TYPE_DIRECT,
+            ..Default::default()
+        };
+        assert_eq!(
+            (dvt.create_command_queue)(dp, &qdesc, &IID_ID3D12COMMAND_QUEUE, &mut queue_ptr),
+            S_OK
+        );
+
+        let sink = Arc::new(FrameSink::new());
+        let mut factory_ptr: *mut c_void = std::ptr::null_mut();
+        let factory = create_dxgi_factory4(Arc::clone(&host), Arc::clone(&sink), 0);
+        assert_eq!(
+            ((*factory.vtbl).unknown.query_interface)(
+                factory.as_void_ptr(),
+                &IID_IDXGI_FACTORY4,
+                &mut factory_ptr,
+            ),
+            S_OK
+        );
+        drop(factory);
+        let f_vt = &*(*(factory_ptr as *const IDXGIFactory4)).vtbl;
+
+        let sc_desc = DXGI_SWAP_CHAIN_DESC1 {
+            width: W,
+            height: H,
+            format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            stereo: 0,
+            sample_desc: DXGI_SAMPLE_DESC::default(),
+            buffer_usage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+            buffer_count: 2,
+            scaling: DXGI_SCALING_STRETCH,
+            swap_effect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+            alpha_mode: DXGI_ALPHA_MODE_UNSPECIFIED,
+            flags: 0,
+        };
+        let mut sc_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (f_vt.create_swap_chain_for_hwnd)(
+                factory_ptr,
+                queue_ptr,
+                std::ptr::null_mut(),
+                &sc_desc,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                &mut sc_ptr,
+            ),
+            S_OK
+        );
+        let mut sc3_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            ((*(*(sc_ptr as *const IDXGISwapChain3)).vtbl)
+                .unknown
+                .query_interface)(sc_ptr, &IID_IDXGI_SWAP_CHAIN3, &mut sc3_ptr),
+            S_OK
+        );
+        com_release(sc_ptr);
+        com_release(factory_ptr);
+        let sc_vt = &*(*(sc3_ptr as *const IDXGISwapChain3)).vtbl;
+
+        let mut bb0: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (sc_vt.get_buffer)(sc3_ptr, 0, &IID_ID3D12RESOURCE, &mut bb0),
+            S_OK
+        );
+
+        // Root signature with 1 DescriptorTable (CBV b0)
+        let cbv_range = D3D12_DESCRIPTOR_RANGE {
+            range_type: D3D12_DESCRIPTOR_RANGE_TYPE_CBV,
+            num_descriptors: 1,
+            base_shader_register: 0,
+            register_space: 0,
+            offset_in_descriptors_from_table_start: 0,
+        };
+        let root_param = D3D12_ROOT_PARAMETER {
+            parameter_type: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+            u: nyxia_d3d12::types::D3D12_ROOT_PARAMETER_UNION {
+                descriptor_table: D3D12_ROOT_DESCRIPTOR_TABLE {
+                    num_descriptor_ranges: 1,
+                    p_descriptor_ranges: &cbv_range,
+                },
+            },
+            shader_visibility: D3D12_SHADER_VISIBILITY_ALL,
+        };
+        let rs_desc = D3D12_ROOT_SIGNATURE_DESC {
+            num_parameters: 1,
+            p_parameters: &root_param,
+            num_static_samplers: 0,
+            p_static_samplers: std::ptr::null(),
+            flags: D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT,
+        };
+        let mut rs_blob: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            win64_d3d12_serialize_root_signature(
+                &rs_desc,
+                D3D_ROOT_SIGNATURE_VERSION_1_0,
+                &mut rs_blob,
+                std::ptr::null_mut(),
+            ),
+            S_OK
+        );
+        let rs_b = &*(rs_blob as *const ID3DBlob);
+        let mut rs_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_root_signature)(
+                dp,
+                0,
+                ((*rs_b.vtbl).get_buffer_pointer)(rs_blob),
+                ((*rs_b.vtbl).get_buffer_size)(rs_blob),
+                &IID_ID3D12ROOT_SIGNATURE,
+                &mut rs_ptr,
+            ),
+            S_OK
+        );
+        com_release(rs_blob);
+
+        let sem_pos = b"POSITION\0";
+        let sem_col = b"COLOR\0";
+        let input_elems = [
+            D3D12_INPUT_ELEMENT_DESC {
+                semantic_name: sem_pos.as_ptr(),
+                semantic_index: 0,
+                format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+                input_slot: 0,
+                aligned_byte_offset: 0,
+                input_slot_class: 0,
+                instance_data_step_rate: 0,
+            },
+            D3D12_INPUT_ELEMENT_DESC {
+                semantic_name: sem_col.as_ptr(),
+                semantic_index: 0,
+                format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+                input_slot: 0,
+                aligned_byte_offset: D3D12_APPEND_ALIGNED_ELEMENT,
+                input_slot_class: 0,
+                instance_data_step_rate: 0,
+            },
+        ];
+        let mut pso_desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+            root_signature: rs_ptr,
+            vs: D3D12_SHADER_BYTECODE {
+                shader_bytecode: vs_dxbc.as_ptr() as *const c_void,
+                byte_length: vs_dxbc.len(),
+            },
+            ps: D3D12_SHADER_BYTECODE {
+                shader_bytecode: ps_dxbc.as_ptr() as *const c_void,
+                byte_length: ps_dxbc.len(),
+            },
+            blend_state: Default::default(),
+            sample_mask: u32::MAX,
+            rasterizer_state: Default::default(),
+            depth_stencil_state: Default::default(),
+            input_layout: D3D12_INPUT_LAYOUT_DESC {
+                input_element_descs: input_elems.as_ptr(),
+                num_elements: 2,
+            },
+            primitive_topology_type: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+            num_render_targets: 1,
+            rtv_formats: [DXGI_FORMAT_R8G8B8A8_UNORM, 0, 0, 0, 0, 0, 0, 0],
+            dsv_format: 0,
+            sample_desc: nyxia_d3d12::types::DXGI_SAMPLE_DESC {
+                count: 1,
+                quality: 0,
+            },
+            node_mask: 0,
+            flags: 0,
+        };
+        pso_desc.rasterizer_state.cull_mode = 1; // D3D12_CULL_MODE_NONE
+
+        let mut pso_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_graphics_pipeline_state)(
+                dp,
+                &pso_desc,
+                &IID_ID3D12PIPELINE_STATE,
+                &mut pso_ptr,
+            ),
+            S_OK
+        );
+
+        // Descriptor heaps: RTV + shader-visible CBV_SRV_UAV
+        let mut rtv_heap: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_descriptor_heap)(
+                dp,
+                &D3D12_DESCRIPTOR_HEAP_DESC {
+                    ty: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+                    num_descriptors: 1,
+                    flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+                    node_mask: 0,
+                },
+                &IID_ID3D12DESCRIPTOR_HEAP,
+                &mut rtv_heap,
+            ),
+            S_OK
+        );
+        let rtv_hvt = &*(*(rtv_heap as *const nyxia_d3d12::heap::ID3D12DescriptorHeap)).vtbl;
+        let rtv_cpu = (rtv_hvt.get_cpu_handle)(rtv_heap);
+        (dvt.create_render_target_view)(dp, bb0, std::ptr::null(), rtv_cpu);
+
+        let mut cbv_heap: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_descriptor_heap)(
+                dp,
+                &D3D12_DESCRIPTOR_HEAP_DESC {
+                    ty: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    num_descriptors: 1,
+                    flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    node_mask: 0,
+                },
+                &IID_ID3D12DESCRIPTOR_HEAP,
+                &mut cbv_heap,
+            ),
+            S_OK
+        );
+        let cbv_hvt = &*(*(cbv_heap as *const nyxia_d3d12::heap::ID3D12DescriptorHeap)).vtbl;
+        let cbv_cpu = (cbv_hvt.get_cpu_handle)(cbv_heap);
+        let cbv_gpu = (cbv_hvt.get_gpu_handle)(cbv_heap);
+
+        // Constant buffer (256 bytes): offset = [+0.5, 0, 0, 0]
+        let mut cb_res: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_committed_resource)(
+                dp,
+                &D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_UPLOAD),
+                D3D12_HEAP_FLAG_NONE,
+                &D3D12_RESOURCE_DESC::buffer(256, 0),
+                D3D12_RESOURCE_STATE_GENERIC_READ,
+                std::ptr::null(),
+                &IID_ID3D12RESOURCE,
+                &mut cb_res,
+            ),
+            S_OK
+        );
+        let cb_vt = &*(*(cb_res as *const nyxia_d3d12::resource::ID3D12Resource)).vtbl;
+        let mut cb_map: *mut c_void = std::ptr::null_mut();
+        assert_eq!((cb_vt.map)(cb_res, 0, std::ptr::null(), &mut cb_map), S_OK);
+        let cb_data = [0.5f32, 0.0, 0.0, 0.0];
+        std::ptr::copy_nonoverlapping(cb_data.as_ptr() as *const u8, cb_map as *mut u8, 16);
+        (cb_vt.unmap)(cb_res, 0, std::ptr::null());
+        let cb_va = (cb_vt.get_gpu_virtual_address)(cb_res);
+        (dvt.create_constant_buffer_view)(
+            dp,
+            &D3D12_CONSTANT_BUFFER_VIEW_DESC {
+                buffer_location: cb_va,
+                size_in_bytes: 256,
+            },
+            cbv_cpu,
+        );
+
+        // Vertex buffer: triangle at X in [-0.75, -0.25]; CBV shifts it by +0.5 -> [-0.25, +0.25] (center x=32, y=32)
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct Vertex {
+            pos: [f32; 4],
+            col: [f32; 4],
+        }
+        let verts = [
+            Vertex {
+                pos: [-0.5, 0.5, 0.0, 1.0],
+                col: [0.0, 1.0, 0.0, 1.0],
+            },
+            Vertex {
+                pos: [-0.25, -0.5, 0.0, 1.0],
+                col: [0.0, 1.0, 0.0, 1.0],
+            },
+            Vertex {
+                pos: [-0.75, -0.5, 0.0, 1.0],
+                col: [0.0, 1.0, 0.0, 1.0],
+            },
+        ];
+        let vb_bytes = std::mem::size_of_val(&verts) as u64;
+        let mut vb_res: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_committed_resource)(
+                dp,
+                &D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_UPLOAD),
+                D3D12_HEAP_FLAG_NONE,
+                &D3D12_RESOURCE_DESC::buffer(vb_bytes, 0),
+                D3D12_RESOURCE_STATE_GENERIC_READ,
+                std::ptr::null(),
+                &IID_ID3D12RESOURCE,
+                &mut vb_res,
+            ),
+            S_OK
+        );
+        let vb_vt = &*(*(vb_res as *const nyxia_d3d12::resource::ID3D12Resource)).vtbl;
+        let mut vb_map: *mut c_void = std::ptr::null_mut();
+        assert_eq!((vb_vt.map)(vb_res, 0, std::ptr::null(), &mut vb_map), S_OK);
+        std::ptr::copy_nonoverlapping(
+            verts.as_ptr() as *const u8,
+            vb_map as *mut u8,
+            vb_bytes as usize,
+        );
+        (vb_vt.unmap)(vb_res, 0, std::ptr::null());
+        let vb_va = (vb_vt.get_gpu_virtual_address)(vb_res);
+
+        let mut alloc_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_command_allocator)(
+                dp,
+                D3D12_COMMAND_LIST_TYPE_DIRECT,
+                &IID_ID3D12COMMAND_ALLOCATOR,
+                &mut alloc_ptr,
+            ),
+            S_OK
+        );
+        let mut cl_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_command_list)(
+                dp,
+                0,
+                D3D12_COMMAND_LIST_TYPE_DIRECT,
+                alloc_ptr,
+                pso_ptr,
+                &IID_ID3D12GRAPHICS_COMMAND_LIST,
+                &mut cl_ptr,
+            ),
+            S_OK
+        );
+        let mut fence_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_fence)(
+                dp,
+                0,
+                D3D12_FENCE_FLAG_NONE,
+                &IID_ID3D12FENCE,
+                &mut fence_ptr
+            ),
+            S_OK
+        );
+
+        let cl_vt = &*(*(cl_ptr as *const nyxia_d3d12::cmdlist::ID3D12GraphicsCommandList)).vtbl;
+        let to_rt = D3D12_RESOURCE_BARRIER::transition(
+            bb0,
+            D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+            D3D12_RESOURCE_STATE_PRESENT,
+            D3D12_RESOURCE_STATE_RENDER_TARGET,
+        );
+        (cl_vt.resource_barrier)(cl_ptr, 1, &to_rt);
+
+        let vp = D3D12_VIEWPORT {
+            top_left_x: 0.0,
+            top_left_y: 0.0,
+            width: W as f32,
+            height: H as f32,
+            min_depth: 0.0,
+            max_depth: 1.0,
+        };
+        let sc = D3D12_RECT {
+            left: 0,
+            top: 0,
+            right: W as i32,
+            bottom: H as i32,
+        };
+        (cl_vt.rs_set_viewports)(cl_ptr, 1, &vp);
+        (cl_vt.rs_set_scissor_rects)(cl_ptr, 1, &sc);
+        (cl_vt.om_set_render_targets)(cl_ptr, 1, &rtv_cpu, 1, std::ptr::null());
+        let clear = [0.0f32, 0.0, 0.5, 1.0];
+        (cl_vt.clear_render_target_view)(cl_ptr, rtv_cpu, &clear, 0, std::ptr::null());
+
+        (cl_vt.set_graphics_root_signature)(cl_ptr, rs_ptr);
+        let heaps = [cbv_heap];
+        (cl_vt.set_descriptor_heaps)(cl_ptr, 1, heaps.as_ptr());
+        (cl_vt.set_graphics_root_descriptor_table)(cl_ptr, 0, cbv_gpu);
+        (cl_vt.ia_set_primitive_topology)(cl_ptr, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        let vbv = D3D12_VERTEX_BUFFER_VIEW {
+            buffer_location: vb_va,
+            size_in_bytes: vb_bytes as u32,
+            stride_in_bytes: std::mem::size_of::<Vertex>() as u32,
+        };
+        (cl_vt.ia_set_vertex_buffers)(cl_ptr, 0, 1, &vbv);
+        (cl_vt.draw_instanced)(cl_ptr, 3, 1, 0, 0);
+
+        let to_present = D3D12_RESOURCE_BARRIER::transition(
+            bb0,
+            D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+            D3D12_RESOURCE_STATE_RENDER_TARGET,
+            D3D12_RESOURCE_STATE_PRESENT,
+        );
+        (cl_vt.resource_barrier)(cl_ptr, 1, &to_present);
+        assert_eq!((cl_vt.close)(cl_ptr), S_OK);
+
+        let q_vt = &*(*(queue_ptr as *const nyxia_d3d12::queue::ID3D12CommandQueue)).vtbl;
+        let lists = [cl_ptr];
+        (q_vt.execute_command_lists)(queue_ptr, 1, lists.as_ptr());
+        assert_eq!((q_vt.signal)(queue_ptr, fence_ptr, 1), S_OK);
+        let f_vt = &*(*(fence_ptr as *const nyxia_d3d12::fence::ID3D12Fence)).vtbl;
+        assert_eq!(
+            (f_vt.set_event_on_completion)(fence_ptr, 1, std::ptr::null_mut()),
+            S_OK
+        );
+
+        assert_eq!((sc_vt.present)(sc3_ptr, 0, 0), S_OK);
+        let frame = sink.latest_frame().expect("frame published");
+        let px_at = |x: usize, y: usize| -> [u8; 4] {
+            let off = (y * (W as usize) + x) * 4;
+            [
+                frame.rgba8[off],
+                frame.rgba8[off + 1],
+                frame.rgba8[off + 2],
+                frame.rgba8[off + 3],
+            ]
+        };
+        let shifted_center = px_at(32, 32);
+        let unshifted_left = px_at(16, 32);
+        assert!(
+            shifted_center[0] <= 2
+                && shifted_center[1] >= 253
+                && shifted_center[2] <= 2
+                && shifted_center[3] >= 253,
+            "expected green shifted triangle at (32,32), got {shifted_center:?}"
+        );
+        assert!(
+            unshifted_left[0] <= 2
+                && unshifted_left[1] <= 2
+                && unshifted_left[2].abs_diff(128) <= 2
+                && unshifted_left[3] >= 253,
+            "expected blue background at (16,32), got {unshifted_left:?}"
+        );
+
+        com_release(bb0);
+        com_release(sc3_ptr);
+        com_release(vb_res);
+        com_release(cb_res);
+        com_release(cbv_heap);
+        com_release(rtv_heap);
+        com_release(fence_ptr);
+        com_release(cl_ptr);
+        com_release(alloc_ptr);
+        com_release(queue_ptr);
+        com_release(pso_ptr);
+        com_release(rs_ptr);
+    }
+
+    drop(dev);
+    drop(host);
+    let errs = validation_errors().saturating_sub(baseline);
+    println!(
+        "d3d12_hello_const_buffers_e2e PASS: adapter={adapter_name} | validation_errors={errs}"
+    );
+    assert_eq!(errs, 0, "expected 0 Vulkan validation errors, got {errs}");
+}
+
+#[test]
+#[ignore = "requires Vulkan 1.3 ICD (run via ci linux-lavapipe or local GPU with --ignored)"]
+fn d3d12_hello_texture_e2e() {
+    use nyxia_d3d12::blob::ID3DBlob;
+    use nyxia_d3d12::com::{IID_IDXGI_FACTORY4, IID_IDXGI_SWAP_CHAIN3};
+    use nyxia_d3d12::dxgi::{
+        DXGI_ALPHA_MODE_UNSPECIFIED, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
+        DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT, FrameSink, IDXGIFactory4,
+        IDXGISwapChain3, create_dxgi_factory4,
+    };
+    use nyxia_d3d12::types::{
+        D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, D3D_ROOT_SIGNATURE_VERSION_1_0,
+        D3D12_APPEND_ALIGNED_ELEMENT, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, D3D12_DESCRIPTOR_RANGE,
+        D3D12_DESCRIPTOR_RANGE_TYPE_SRV, D3D12_GRAPHICS_PIPELINE_STATE_DESC,
+        D3D12_INPUT_ELEMENT_DESC, D3D12_INPUT_LAYOUT_DESC, D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+        D3D12_RECT, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_PRESENT,
+        D3D12_ROOT_DESCRIPTOR_TABLE, D3D12_ROOT_PARAMETER,
+        D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE, D3D12_ROOT_SIGNATURE_DESC,
+        D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT, D3D12_SHADER_VISIBILITY_ALL,
+        D3D12_STATIC_SAMPLER_DESC, D3D12_VERTEX_BUFFER_VIEW, D3D12_VIEWPORT,
+        DXGI_FORMAT_R32G32_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_SAMPLE_DESC,
+    };
+    use nyxia_d3d12::win64_d3d12_serialize_root_signature;
+
+    let baseline = validation_errors();
+    let ctx = Context::new(true, None, None).expect("Vulkan context with validation");
+    let host: Arc<dyn HostGpu> = Arc::new(VkHost::new(ctx).expect("VkHost"));
+    let adapter_name = host.adapter_info().name.clone();
+    let dev = create_device(Arc::clone(&host));
+
+    // VS: POSITION + TEXCOORD -> SV_Position + TEXCOORD
+    let vs_isgn = build_dxbc_sig(&[("POSITION", 0, 0, 3, 0, 0xF), ("TEXCOORD", 0, 0, 3, 1, 0x3)]);
+    let vs_osgn = build_dxbc_sig(&[
+        ("SV_Position", 0, 1, 3, 0, 0xF),
+        ("TEXCOORD", 0, 0, 3, 1, 0x3),
+    ]);
+    let mut vs_body = Vec::new();
+    vs_body.extend(sm_inst_words(0x5F, 0, &sm_op_mask(1, 0xF, 0))); // dcl_input v0
+    vs_body.extend(sm_inst_words(0x5F, 0, &sm_op_mask(1, 0x3, 1))); // dcl_input v1.xy
+    vs_body.extend(sm_inst_words(
+        0x67,
+        0,
+        &[sm_op_mask(2, 0xF, 0)[0], sm_op_mask(2, 0xF, 0)[1], 1],
+    )); // dcl_output_siv o0, position
+    vs_body.extend(sm_inst_words(0x65, 0, &sm_op_mask(2, 0x3, 1))); // dcl_output o1.xy
+    vs_body.extend(sm_inst_words(
+        0x36,
+        0,
+        &[
+            sm_op_mask(2, 0xF, 0)[0],
+            sm_op_mask(2, 0xF, 0)[1],
+            sm_op_swiz(1, 0)[0],
+            sm_op_swiz(1, 0)[1],
+        ],
+    )); // mov o0, v0
+    vs_body.extend(sm_inst_words(
+        0x36,
+        0,
+        &[
+            sm_op_mask(2, 0x3, 1)[0],
+            sm_op_mask(2, 0x3, 1)[1],
+            sm_op_swiz(1, 1)[0],
+            sm_op_swiz(1, 1)[1],
+        ],
+    )); // mov o1.xy, v1
+    vs_body.extend(sm_inst_words(0x3E, 0, &[]));
+    let vs_dxbc = build_dxbc_blob(&[
+        (b"ISGN", &vs_isgn),
+        (b"OSGN", &vs_osgn),
+        (b"SHEX", &build_shex_stream(1, &vs_body)),
+    ]);
+
+    // PS: sample o0, v1.xyxx, t0, s0
+    let ps_isgn = build_dxbc_sig(&[
+        ("SV_Position", 0, 1, 3, 0, 0xF),
+        ("TEXCOORD", 0, 0, 3, 1, 0x3),
+    ]);
+    let ps_osgn = build_dxbc_sig(&[("SV_Target", 0, 0, 3, 0, 0xF)]);
+    let mut ps_body = Vec::new();
+    // dcl_sampler s0 (0x5A, mode=0 default)
+    ps_body.extend(sm_inst_words(0x5A, 0, &sm_op_res_or_samp(6, 0)));
+    // dcl_resource_texture2d t0 (0x58, dim=2 (Texture2D) in bits 15:11, return_type=5,5,5,5 float)
+    ps_body.extend(sm_inst_words(
+        0x58,
+        2 << 11,
+        &[
+            sm_op_res_or_samp(7, 0)[0],
+            sm_op_res_or_samp(7, 0)[1],
+            0x5555,
+        ],
+    ));
+    ps_body.extend(sm_inst_words(0x62, 2 << 11, &sm_op_mask(1, 0x3, 1))); // dcl_input_ps linear v1.xy
+    ps_body.extend(sm_inst_words(0x65, 0, &sm_op_mask(2, 0xF, 0))); // dcl_output o0
+    // sample (0x45) o0, v1, t0, s0
+    ps_body.extend(sm_inst_words(
+        0x45,
+        0,
+        &[
+            sm_op_mask(2, 0xF, 0)[0],
+            sm_op_mask(2, 0xF, 0)[1],
+            sm_op_swiz(1, 1)[0],
+            sm_op_swiz(1, 1)[1],
+            sm_op_res_or_samp(7, 0)[0],
+            sm_op_res_or_samp(7, 0)[1],
+            sm_op_res_or_samp(6, 0)[0],
+            sm_op_res_or_samp(6, 0)[1],
+        ],
+    ));
+    ps_body.extend(sm_inst_words(0x3E, 0, &[]));
+    let ps_dxbc = build_dxbc_blob(&[
+        (b"ISGN", &ps_isgn),
+        (b"OSGN", &ps_osgn),
+        (b"SHEX", &build_shex_stream(0, &ps_body)),
+    ]);
+
+    const W: u32 = 64;
+    const H: u32 = 64;
+
+    unsafe {
+        let dvt = &*dev.vtbl;
+        let dp = dev.as_void_ptr();
+
+        let mut queue_ptr: *mut c_void = std::ptr::null_mut();
+        let qdesc = D3D12_COMMAND_QUEUE_DESC {
+            ty: D3D12_COMMAND_LIST_TYPE_DIRECT,
+            ..Default::default()
+        };
+        assert_eq!(
+            (dvt.create_command_queue)(dp, &qdesc, &IID_ID3D12COMMAND_QUEUE, &mut queue_ptr),
+            S_OK
+        );
+
+        let sink = Arc::new(FrameSink::new());
+        let mut factory_ptr: *mut c_void = std::ptr::null_mut();
+        let factory = create_dxgi_factory4(Arc::clone(&host), Arc::clone(&sink), 0);
+        assert_eq!(
+            ((*factory.vtbl).unknown.query_interface)(
+                factory.as_void_ptr(),
+                &IID_IDXGI_FACTORY4,
+                &mut factory_ptr,
+            ),
+            S_OK
+        );
+        drop(factory);
+        let f_vt = &*(*(factory_ptr as *const IDXGIFactory4)).vtbl;
+
+        let sc_desc = DXGI_SWAP_CHAIN_DESC1 {
+            width: W,
+            height: H,
+            format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            stereo: 0,
+            sample_desc: DXGI_SAMPLE_DESC::default(),
+            buffer_usage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+            buffer_count: 2,
+            scaling: DXGI_SCALING_STRETCH,
+            swap_effect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+            alpha_mode: DXGI_ALPHA_MODE_UNSPECIFIED,
+            flags: 0,
+        };
+        let mut sc_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (f_vt.create_swap_chain_for_hwnd)(
+                factory_ptr,
+                queue_ptr,
+                std::ptr::null_mut(),
+                &sc_desc,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                &mut sc_ptr,
+            ),
+            S_OK
+        );
+        let mut sc3_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            ((*(*(sc_ptr as *const IDXGISwapChain3)).vtbl)
+                .unknown
+                .query_interface)(sc_ptr, &IID_IDXGI_SWAP_CHAIN3, &mut sc3_ptr),
+            S_OK
+        );
+        com_release(sc_ptr);
+        com_release(factory_ptr);
+        let sc_vt = &*(*(sc3_ptr as *const IDXGISwapChain3)).vtbl;
+
+        let mut bb0: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (sc_vt.get_buffer)(sc3_ptr, 0, &IID_ID3D12RESOURCE, &mut bb0),
+            S_OK
+        );
+
+        // Root signature: DescriptorTable(SRV t0) + StaticSampler(s0, Point/Clamp)
+        let srv_range = D3D12_DESCRIPTOR_RANGE {
+            range_type: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+            num_descriptors: 1,
+            base_shader_register: 0,
+            register_space: 0,
+            offset_in_descriptors_from_table_start: 0,
+        };
+        let root_param = D3D12_ROOT_PARAMETER {
+            parameter_type: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+            u: nyxia_d3d12::types::D3D12_ROOT_PARAMETER_UNION {
+                descriptor_table: D3D12_ROOT_DESCRIPTOR_TABLE {
+                    num_descriptor_ranges: 1,
+                    p_descriptor_ranges: &srv_range,
+                },
+            },
+            shader_visibility: D3D12_SHADER_VISIBILITY_ALL,
+        };
+        let static_sampler = D3D12_STATIC_SAMPLER_DESC {
+            filter: 0,    // D3D12_FILTER_MIN_MAG_MIP_POINT
+            address_u: 3, // D3D12_TEXTURE_ADDRESS_MODE_CLAMP
+            address_v: 3,
+            address_w: 3,
+            mip_lod_bias: 0.0,
+            max_anisotropy: 1,
+            comparison_func: 1,
+            border_color: 0,
+            min_lod: 0.0,
+            max_lod: 0.0,
+            shader_register: 0,
+            register_space: 0,
+            shader_visibility: D3D12_SHADER_VISIBILITY_ALL,
+        };
+        let rs_desc = D3D12_ROOT_SIGNATURE_DESC {
+            num_parameters: 1,
+            p_parameters: &root_param,
+            num_static_samplers: 1,
+            p_static_samplers: &static_sampler,
+            flags: D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT,
+        };
+        let mut rs_blob: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            win64_d3d12_serialize_root_signature(
+                &rs_desc,
+                D3D_ROOT_SIGNATURE_VERSION_1_0,
+                &mut rs_blob,
+                std::ptr::null_mut(),
+            ),
+            S_OK
+        );
+        let rs_b = &*(rs_blob as *const ID3DBlob);
+        let mut rs_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_root_signature)(
+                dp,
+                0,
+                ((*rs_b.vtbl).get_buffer_pointer)(rs_blob),
+                ((*rs_b.vtbl).get_buffer_size)(rs_blob),
+                &IID_ID3D12ROOT_SIGNATURE,
+                &mut rs_ptr,
+            ),
+            S_OK
+        );
+        com_release(rs_blob);
+
+        let sem_pos = b"POSITION\0";
+        let sem_uv = b"TEXCOORD\0";
+        let input_elems = [
+            D3D12_INPUT_ELEMENT_DESC {
+                semantic_name: sem_pos.as_ptr(),
+                semantic_index: 0,
+                format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+                input_slot: 0,
+                aligned_byte_offset: 0,
+                input_slot_class: 0,
+                instance_data_step_rate: 0,
+            },
+            D3D12_INPUT_ELEMENT_DESC {
+                semantic_name: sem_uv.as_ptr(),
+                semantic_index: 0,
+                format: DXGI_FORMAT_R32G32_FLOAT,
+                input_slot: 0,
+                aligned_byte_offset: D3D12_APPEND_ALIGNED_ELEMENT,
+                input_slot_class: 0,
+                instance_data_step_rate: 0,
+            },
+        ];
+        let mut pso_desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+            root_signature: rs_ptr,
+            vs: D3D12_SHADER_BYTECODE {
+                shader_bytecode: vs_dxbc.as_ptr() as *const c_void,
+                byte_length: vs_dxbc.len(),
+            },
+            ps: D3D12_SHADER_BYTECODE {
+                shader_bytecode: ps_dxbc.as_ptr() as *const c_void,
+                byte_length: ps_dxbc.len(),
+            },
+            blend_state: Default::default(),
+            sample_mask: u32::MAX,
+            rasterizer_state: Default::default(),
+            depth_stencil_state: Default::default(),
+            input_layout: D3D12_INPUT_LAYOUT_DESC {
+                input_element_descs: input_elems.as_ptr(),
+                num_elements: 2,
+            },
+            primitive_topology_type: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+            num_render_targets: 1,
+            rtv_formats: [DXGI_FORMAT_R8G8B8A8_UNORM, 0, 0, 0, 0, 0, 0, 0],
+            dsv_format: 0,
+            sample_desc: nyxia_d3d12::types::DXGI_SAMPLE_DESC {
+                count: 1,
+                quality: 0,
+            },
+            node_mask: 0,
+            flags: 0,
+        };
+        pso_desc.rasterizer_state.cull_mode = 1; // D3D12_CULL_MODE_NONE
+
+        let mut pso_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_graphics_pipeline_state)(
+                dp,
+                &pso_desc,
+                &IID_ID3D12PIPELINE_STATE,
+                &mut pso_ptr,
+            ),
+            S_OK
+        );
+
+        // Checkerboard 2D texture + GetCopyableFootprints + UPLOAD staging buffer
+        let tex_desc =
+            D3D12_RESOURCE_DESC::texture_2d(DXGI_FORMAT_R8G8B8A8_UNORM, u64::from(W), H, 0);
+        let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+        let mut num_rows = 0u32;
+        let mut row_size = 0u64;
+        let mut upload_bytes = 0u64;
+        (dvt.get_copyable_footprints)(
+            dp,
+            &tex_desc,
+            0,
+            1,
+            0,
+            &mut footprint,
+            &mut num_rows,
+            &mut row_size,
+            &mut upload_bytes,
+        );
+        assert_eq!(footprint.row_pitch, 256);
+        assert_eq!(num_rows, H);
+
+        let mut tex_res: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_committed_resource)(
+                dp,
+                &D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT),
+                D3D12_HEAP_FLAG_NONE,
+                &tex_desc,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                std::ptr::null(),
+                &IID_ID3D12RESOURCE,
+                &mut tex_res,
+            ),
+            S_OK
+        );
+        let mut upload_res: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_committed_resource)(
+                dp,
+                &D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_UPLOAD),
+                D3D12_HEAP_FLAG_NONE,
+                &D3D12_RESOURCE_DESC::buffer(upload_bytes, 0),
+                D3D12_RESOURCE_STATE_GENERIC_READ,
+                std::ptr::null(),
+                &IID_ID3D12RESOURCE,
+                &mut upload_res,
+            ),
+            S_OK
+        );
+        let up_vt = &*(*(upload_res as *const nyxia_d3d12::resource::ID3D12Resource)).vtbl;
+        let mut up_map: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (up_vt.map)(upload_res, 0, std::ptr::null(), &mut up_map),
+            S_OK
+        );
+        let up_slice = std::slice::from_raw_parts_mut(up_map as *mut u8, upload_bytes as usize);
+        for y in 0..H {
+            for x in 0..W {
+                let is_light = ((x < W / 2) ^ (y < H / 2)) == false;
+                let px: [u8; 4] = if is_light {
+                    [255, 255, 255, 255]
+                } else {
+                    [32, 32, 32, 255]
+                };
+                let off = (y * footprint.row_pitch + x * 4) as usize;
+                up_slice[off..off + 4].copy_from_slice(&px);
+            }
+        }
+        (up_vt.unmap)(upload_res, 0, std::ptr::null());
+
+        let mut rtv_heap: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_descriptor_heap)(
+                dp,
+                &D3D12_DESCRIPTOR_HEAP_DESC {
+                    ty: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+                    num_descriptors: 1,
+                    flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+                    node_mask: 0,
+                },
+                &IID_ID3D12DESCRIPTOR_HEAP,
+                &mut rtv_heap,
+            ),
+            S_OK
+        );
+        let rtv_hvt = &*(*(rtv_heap as *const nyxia_d3d12::heap::ID3D12DescriptorHeap)).vtbl;
+        let rtv_cpu = (rtv_hvt.get_cpu_handle)(rtv_heap);
+        (dvt.create_render_target_view)(dp, bb0, std::ptr::null(), rtv_cpu);
+
+        let mut srv_heap: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_descriptor_heap)(
+                dp,
+                &D3D12_DESCRIPTOR_HEAP_DESC {
+                    ty: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    num_descriptors: 1,
+                    flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    node_mask: 0,
+                },
+                &IID_ID3D12DESCRIPTOR_HEAP,
+                &mut srv_heap,
+            ),
+            S_OK
+        );
+        let srv_hvt = &*(*(srv_heap as *const nyxia_d3d12::heap::ID3D12DescriptorHeap)).vtbl;
+        let srv_cpu = (srv_hvt.get_cpu_handle)(srv_heap);
+        let srv_gpu = (srv_hvt.get_gpu_handle)(srv_heap);
+        (dvt.create_shader_resource_view)(dp, tex_res, std::ptr::null(), srv_cpu);
+
+        // Fullscreen quad vertex buffer (6 vertices, POSITION + TEXCOORD)
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct TexVertex {
+            pos: [f32; 4],
+            uv: [f32; 2],
+        }
+        let quad = [
+            TexVertex {
+                pos: [-1.0, 1.0, 0.0, 1.0],
+                uv: [0.0, 0.0],
+            },
+            TexVertex {
+                pos: [1.0, 1.0, 0.0, 1.0],
+                uv: [1.0, 0.0],
+            },
+            TexVertex {
+                pos: [-1.0, -1.0, 0.0, 1.0],
+                uv: [0.0, 1.0],
+            },
+            TexVertex {
+                pos: [1.0, 1.0, 0.0, 1.0],
+                uv: [1.0, 0.0],
+            },
+            TexVertex {
+                pos: [1.0, -1.0, 0.0, 1.0],
+                uv: [1.0, 1.0],
+            },
+            TexVertex {
+                pos: [-1.0, -1.0, 0.0, 1.0],
+                uv: [0.0, 1.0],
+            },
+        ];
+        let vb_bytes = std::mem::size_of_val(&quad) as u64;
+        let mut vb_res: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_committed_resource)(
+                dp,
+                &D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_UPLOAD),
+                D3D12_HEAP_FLAG_NONE,
+                &D3D12_RESOURCE_DESC::buffer(vb_bytes, 0),
+                D3D12_RESOURCE_STATE_GENERIC_READ,
+                std::ptr::null(),
+                &IID_ID3D12RESOURCE,
+                &mut vb_res,
+            ),
+            S_OK
+        );
+        let vb_vt = &*(*(vb_res as *const nyxia_d3d12::resource::ID3D12Resource)).vtbl;
+        let mut vb_map: *mut c_void = std::ptr::null_mut();
+        assert_eq!((vb_vt.map)(vb_res, 0, std::ptr::null(), &mut vb_map), S_OK);
+        std::ptr::copy_nonoverlapping(
+            quad.as_ptr() as *const u8,
+            vb_map as *mut u8,
+            vb_bytes as usize,
+        );
+        (vb_vt.unmap)(vb_res, 0, std::ptr::null());
+        let vb_va = (vb_vt.get_gpu_virtual_address)(vb_res);
+
+        let mut alloc_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_command_allocator)(
+                dp,
+                D3D12_COMMAND_LIST_TYPE_DIRECT,
+                &IID_ID3D12COMMAND_ALLOCATOR,
+                &mut alloc_ptr,
+            ),
+            S_OK
+        );
+        let mut cl_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_command_list)(
+                dp,
+                0,
+                D3D12_COMMAND_LIST_TYPE_DIRECT,
+                alloc_ptr,
+                pso_ptr,
+                &IID_ID3D12GRAPHICS_COMMAND_LIST,
+                &mut cl_ptr,
+            ),
+            S_OK
+        );
+        let mut fence_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_fence)(
+                dp,
+                0,
+                D3D12_FENCE_FLAG_NONE,
+                &IID_ID3D12FENCE,
+                &mut fence_ptr
+            ),
+            S_OK
+        );
+
+        let cl_vt = &*(*(cl_ptr as *const nyxia_d3d12::cmdlist::ID3D12GraphicsCommandList)).vtbl;
+        // Upload texture via CopyTextureRegion + transition to PIXEL_SHADER_RESOURCE
+        let dst_loc = D3D12_TEXTURE_COPY_LOCATION::subresource(tex_res, 0);
+        let src_loc = D3D12_TEXTURE_COPY_LOCATION::placed_footprint(upload_res, footprint);
+        (cl_vt.copy_texture_region)(cl_ptr, &dst_loc, 0, 0, 0, &src_loc, std::ptr::null());
+        let tex_barrier = D3D12_RESOURCE_BARRIER::transition(
+            tex_res,
+            D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+        );
+        (cl_vt.resource_barrier)(cl_ptr, 1, &tex_barrier);
+
+        let to_rt = D3D12_RESOURCE_BARRIER::transition(
+            bb0,
+            D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+            D3D12_RESOURCE_STATE_PRESENT,
+            D3D12_RESOURCE_STATE_RENDER_TARGET,
+        );
+        (cl_vt.resource_barrier)(cl_ptr, 1, &to_rt);
+
+        let vp = D3D12_VIEWPORT {
+            top_left_x: 0.0,
+            top_left_y: 0.0,
+            width: W as f32,
+            height: H as f32,
+            min_depth: 0.0,
+            max_depth: 1.0,
+        };
+        let sc = D3D12_RECT {
+            left: 0,
+            top: 0,
+            right: W as i32,
+            bottom: H as i32,
+        };
+        (cl_vt.rs_set_viewports)(cl_ptr, 1, &vp);
+        (cl_vt.rs_set_scissor_rects)(cl_ptr, 1, &sc);
+        (cl_vt.om_set_render_targets)(cl_ptr, 1, &rtv_cpu, 1, std::ptr::null());
+        let clear = [0.0f32, 0.0, 0.0, 1.0];
+        (cl_vt.clear_render_target_view)(cl_ptr, rtv_cpu, &clear, 0, std::ptr::null());
+
+        (cl_vt.set_graphics_root_signature)(cl_ptr, rs_ptr);
+        let heaps = [srv_heap];
+        (cl_vt.set_descriptor_heaps)(cl_ptr, 1, heaps.as_ptr());
+        (cl_vt.set_graphics_root_descriptor_table)(cl_ptr, 0, srv_gpu);
+        (cl_vt.ia_set_primitive_topology)(cl_ptr, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        let vbv = D3D12_VERTEX_BUFFER_VIEW {
+            buffer_location: vb_va,
+            size_in_bytes: vb_bytes as u32,
+            stride_in_bytes: std::mem::size_of::<TexVertex>() as u32,
+        };
+        (cl_vt.ia_set_vertex_buffers)(cl_ptr, 0, 1, &vbv);
+        (cl_vt.draw_instanced)(cl_ptr, 6, 1, 0, 0);
+
+        let to_present = D3D12_RESOURCE_BARRIER::transition(
+            bb0,
+            D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+            D3D12_RESOURCE_STATE_RENDER_TARGET,
+            D3D12_RESOURCE_STATE_PRESENT,
+        );
+        (cl_vt.resource_barrier)(cl_ptr, 1, &to_present);
+        assert_eq!((cl_vt.close)(cl_ptr), S_OK);
+
+        let q_vt = &*(*(queue_ptr as *const nyxia_d3d12::queue::ID3D12CommandQueue)).vtbl;
+        let lists = [cl_ptr];
+        (q_vt.execute_command_lists)(queue_ptr, 1, lists.as_ptr());
+        assert_eq!((q_vt.signal)(queue_ptr, fence_ptr, 1), S_OK);
+        let f_vt = &*(*(fence_ptr as *const nyxia_d3d12::fence::ID3D12Fence)).vtbl;
+        assert_eq!(
+            (f_vt.set_event_on_completion)(fence_ptr, 1, std::ptr::null_mut()),
+            S_OK
+        );
+
+        assert_eq!((sc_vt.present)(sc3_ptr, 0, 0), S_OK);
+        let frame = sink.latest_frame().expect("frame published");
+        let px_at = |x: usize, y: usize| -> [u8; 4] {
+            let off = (y * (W as usize) + x) * 4;
+            [
+                frame.rgba8[off],
+                frame.rgba8[off + 1],
+                frame.rgba8[off + 2],
+                frame.rgba8[off + 3],
+            ]
+        };
+        let tl = px_at(16, 16);
+        let tr = px_at(48, 16);
+        let bl = px_at(16, 48);
+        let br = px_at(48, 48);
+        assert!(tl[0] >= 250 && tl[1] >= 250 && tl[2] >= 250, "tl={tl:?}");
+        assert!(
+            tr[0].abs_diff(32) <= 2 && tr[1].abs_diff(32) <= 2 && tr[2].abs_diff(32) <= 2,
+            "tr={tr:?}"
+        );
+        assert!(
+            bl[0].abs_diff(32) <= 2 && bl[1].abs_diff(32) <= 2 && bl[2].abs_diff(32) <= 2,
+            "bl={bl:?}"
+        );
+        assert!(br[0] >= 250 && br[1] >= 250 && br[2] >= 250, "br={br:?}");
+
+        com_release(bb0);
+        com_release(sc3_ptr);
+        com_release(vb_res);
+        com_release(upload_res);
+        com_release(tex_res);
+        com_release(srv_heap);
+        com_release(rtv_heap);
+        com_release(fence_ptr);
+        com_release(cl_ptr);
+        com_release(alloc_ptr);
+        com_release(queue_ptr);
+        com_release(pso_ptr);
+        com_release(rs_ptr);
+    }
+
+    drop(dev);
+    drop(host);
+    let errs = validation_errors().saturating_sub(baseline);
+    println!("d3d12_hello_texture_e2e PASS: adapter={adapter_name} | validation_errors={errs}");
+    assert_eq!(errs, 0, "expected 0 Vulkan validation errors, got {errs}");
+}

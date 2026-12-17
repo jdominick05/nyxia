@@ -2,8 +2,10 @@
 
 use std::collections::HashMap;
 
+use gantry_host_api::descriptor::DescriptorKind;
 use gantry_host_api::pipeline::ShaderStage;
 
+use crate::root_sig::{NyrsRootSignature, RootParamMeta};
 use crate::shader::ShaderBridgeError;
 
 /// DXBC container magic (`b"DXBC"`).
@@ -13,6 +15,7 @@ const SPIRV_MAGIC: u32 = 0x0723_0203;
 const SPIRV_VERSION_1_6: u32 = 0x0001_0600;
 
 // SPIR-V opcodes
+const OP_EXTENSION: u16 = 10;
 const OP_CAPABILITY: u16 = 17;
 const OP_EXT_INST_IMPORT: u16 = 11;
 const OP_EXT_INST: u16 = 12;
@@ -27,7 +30,7 @@ const OP_TYPE_VECTOR: u16 = 23;
 const OP_TYPE_IMAGE: u16 = 25;
 const OP_TYPE_SAMPLER: u16 = 26;
 const OP_TYPE_SAMPLED_IMAGE: u16 = 27;
-const OP_TYPE_ARRAY: u16 = 28;
+const OP_TYPE_RUNTIME_ARRAY: u16 = 29;
 const OP_TYPE_STRUCT: u16 = 30;
 const OP_TYPE_POINTER: u16 = 32;
 const OP_TYPE_FUNCTION: u16 = 33;
@@ -52,12 +55,14 @@ const OP_CONVERT_S_TO_F: u16 = 111;
 const OP_CONVERT_U_TO_F: u16 = 112;
 const OP_BITCAST: u16 = 124;
 const OP_F_NEGATE: u16 = 127;
+const OP_I_ADD: u16 = 128;
 const OP_F_ADD: u16 = 129;
 #[allow(dead_code)]
 const OP_F_SUB: u16 = 131;
 const OP_F_MUL: u16 = 133;
 const OP_F_DIV: u16 = 136;
 const OP_DOT: u16 = 148;
+const OP_I_ADD_CARRY: u16 = 149;
 const OP_SELECT: u16 = 169;
 const OP_I_EQUAL: u16 = 170;
 const OP_I_NOT_EQUAL: u16 = 171;
@@ -70,6 +75,7 @@ const OP_S_LESS_THAN: u16 = 177;
 const OP_SHIFT_RIGHT_LOGICAL: u16 = 194;
 const OP_SHIFT_RIGHT_ARITHMETIC: u16 = 195;
 const OP_SHIFT_LEFT_LOGICAL: u16 = 196;
+const OP_BITWISE_AND: u16 = 199;
 const OP_I_MUL: u16 = 132;
 const OP_LABEL: u16 = 248;
 const OP_RETURN: u16 = 253;
@@ -86,8 +92,14 @@ const GLSL_SMAX: u32 = 42;
 
 // SPIR-V constants
 const CAP_SHADER: u32 = 1;
+const CAP_SHADER_NON_UNIFORM: u32 = 5301;
+const CAP_RUNTIME_DESCRIPTOR_ARRAY: u32 = 5302;
+const CAP_SAMPLED_IMAGE_ARRAY_NON_UNIFORM: u32 = 5307;
+const CAP_PHYSICAL_STORAGE_BUFFER_ADDRESSES: u32 = 5347;
 const ADDR_LOGICAL: u32 = 0;
+const ADDR_PHYSICAL_STORAGE_BUFFER64: u32 = 5348;
 const MEM_GLSL450: u32 = 1;
+const MEM_ACCESS_ALIGNED: u32 = 0x02;
 const EXEC_MODEL_VERTEX: u32 = 0;
 const EXEC_MODEL_FRAGMENT: u32 = 4;
 const EXEC_MODEL_GLCOMPUTE: u32 = 5;
@@ -96,13 +108,12 @@ const EXEC_MODE_LOCAL_SIZE: u32 = 17;
 
 const SC_UNIFORM_CONSTANT: u32 = 0;
 const SC_INPUT: u32 = 1;
-const SC_UNIFORM: u32 = 2;
 const SC_OUTPUT: u32 = 3;
 const SC_FUNCTION: u32 = 7;
 const SC_PUSH_CONSTANT: u32 = 9;
+const SC_PHYSICAL_STORAGE_BUFFER: u32 = 5349;
 
 const DEC_BLOCK: u32 = 2;
-const DEC_ARRAY_STRIDE: u32 = 6;
 const DEC_BUILTIN: u32 = 11;
 const DEC_FLAT: u32 = 14;
 const DEC_NO_PERSPECTIVE: u32 = 13;
@@ -110,6 +121,7 @@ const DEC_LOCATION: u32 = 30;
 const DEC_BINDING: u32 = 33;
 const DEC_DESCRIPTOR_SET: u32 = 34;
 const DEC_OFFSET: u32 = 35;
+const DEC_NON_UNIFORM: u32 = 5300;
 
 const BUILTIN_POSITION: u32 = 0;
 const BUILTIN_WORKGROUP_ID: u32 = 26;
@@ -685,6 +697,7 @@ fn parse_sm_program(bytes: &[u8]) -> Result<SmProgram, ShaderBridgeError> {
 struct SpvBuilder {
     next_id: u32,
     caps: Vec<u32>,
+    exts: Vec<u32>,
     ext_imports: Vec<u32>,
     entry_points: Vec<u32>,
     exec_modes: Vec<u32>,
@@ -698,6 +711,7 @@ impl SpvBuilder {
         Self {
             next_id: 1,
             caps: Vec::new(),
+            exts: Vec::new(),
             ext_imports: Vec::new(),
             entry_points: Vec::new(),
             exec_modes: Vec::new(),
@@ -733,9 +747,10 @@ impl SpvBuilder {
         buf.extend_from_slice(suffix);
     }
 
-    fn finish(self) -> Vec<u32> {
+    fn finish(self, use_psb64: bool) -> Vec<u32> {
         let mut words = Vec::with_capacity(
             5 + self.caps.len()
+                + self.exts.len()
                 + self.ext_imports.len()
                 + 3
                 + self.entry_points.len()
@@ -750,8 +765,14 @@ impl SpvBuilder {
         words.push(self.next_id);
         words.push(0);
         words.extend_from_slice(&self.caps);
+        words.extend_from_slice(&self.exts);
         words.extend_from_slice(&self.ext_imports);
-        Self::emit(&mut words, OP_MEMORY_MODEL, &[ADDR_LOGICAL, MEM_GLSL450]);
+        let addr_model = if use_psb64 {
+            ADDR_PHYSICAL_STORAGE_BUFFER64
+        } else {
+            ADDR_LOGICAL
+        };
+        Self::emit(&mut words, OP_MEMORY_MODEL, &[addr_model, MEM_GLSL450]);
         words.extend_from_slice(&self.entry_points);
         words.extend_from_slice(&self.exec_modes);
         words.extend_from_slice(&self.decorations);
@@ -765,6 +786,16 @@ impl SpvBuilder {
 pub fn compile_dxbc_to_spirv(
     bytes: &[u8],
     expected_stage: ShaderStage,
+) -> Result<Vec<u32>, ShaderBridgeError> {
+    compile_dxbc_to_spirv_with_root(bytes, expected_stage, None)
+}
+
+/// Compile a DXBC (`b"DXBC"`) shader container into Vulkan 1.3 SPIR-V 1.6 words
+/// using an explicit [`NyrsRootSignature`] for Gantry `RootBlock` layout.
+pub fn compile_dxbc_to_spirv_with_root(
+    bytes: &[u8],
+    expected_stage: ShaderStage,
+    root_sig: Option<&NyrsRootSignature>,
 ) -> Result<Vec<u32>, ShaderBridgeError> {
     let container = parse_dxbc_container(bytes)?;
     if container.has_dxil && container.shader_bytes.is_none() {
@@ -782,12 +813,31 @@ pub fn compile_dxbc_to_spirv(
         ));
     }
 
-    emit_spirv(&container, &prog)
+    emit_spirv(&container, &prog, root_sig)
+}
+
+#[derive(Clone, Copy)]
+enum CbvSource {
+    RootDescriptor { member_idx: usize },
+    TableSlot { member_idx: usize, byte_offset: u32 },
+}
+
+#[derive(Clone, Copy)]
+struct TableSlot {
+    member_idx: usize,
+    byte_offset: u32,
+}
+
+#[derive(Clone, Copy)]
+enum SamplerSource {
+    StaticSampler { member_idx: usize, byte_offset: u32 },
+    TableSlot { member_idx: usize, byte_offset: u32 },
 }
 
 fn emit_spirv(
     container: &DxbcContainer<'_>,
     prog: &SmProgram,
+    root_sig: Option<&NyrsRootSignature>,
 ) -> Result<Vec<u32>, ShaderBridgeError> {
     let mut b = SpvBuilder::new();
     SpvBuilder::emit(&mut b.caps, OP_CAPABILITY, &[CAP_SHADER]);
@@ -817,6 +867,8 @@ fn emit_spirv(
     SpvBuilder::emit(&mut b.types_consts, OP_TYPE_VECTOR, &[ty_v2f32, ty_f32, 2]);
     let ty_v4f32 = b.alloc();
     SpvBuilder::emit(&mut b.types_consts, OP_TYPE_VECTOR, &[ty_v4f32, ty_f32, 4]);
+    let ty_v2u32 = b.alloc();
+    SpvBuilder::emit(&mut b.types_consts, OP_TYPE_VECTOR, &[ty_v2u32, ty_u32, 2]);
     let ty_v4u32 = b.alloc();
     SpvBuilder::emit(&mut b.types_consts, OP_TYPE_VECTOR, &[ty_v4u32, ty_u32, 4]);
     let ty_v3u32 = b.alloc();
@@ -1051,92 +1103,59 @@ fn emit_spirv(
         );
     }
 
-    if !cbuffers.is_empty() || !textures.is_empty() || !samplers.is_empty() {
+    if root_sig.is_none() && (!cbuffers.is_empty() || !textures.is_empty() || !samplers.is_empty())
+    {
         return Err(ShaderBridgeError::Unsupported(
             "DXBC descriptor declarations (CBV/SRV/sampler) are not yet mapped to Gantry RootBlock",
         ));
     }
-    let mut cb_vars: HashMap<u32, (u32, u32)> = HashMap::new(); // slot -> (var_id, ptr_uniform_v4f32)
-    let ptr_uniform_v4f32 = b.alloc();
-    SpvBuilder::emit(
-        &mut b.types_consts,
-        OP_TYPE_POINTER,
-        &[ptr_uniform_v4f32, SC_UNIFORM, ty_v4f32],
-    );
 
-    for &(slot, vec4_count) in &cbuffers {
-        let c_len = b.alloc();
+    let use_psb64 = root_sig.is_some();
+    if use_psb64 {
         SpvBuilder::emit(
-            &mut b.types_consts,
-            OP_CONSTANT,
-            &[ty_u32, c_len, vec4_count.max(1)],
+            &mut b.caps,
+            OP_CAPABILITY,
+            &[CAP_PHYSICAL_STORAGE_BUFFER_ADDRESSES],
         );
-        let ty_arr = b.alloc();
-        SpvBuilder::emit(
-            &mut b.types_consts,
-            OP_TYPE_ARRAY,
-            &[ty_arr, ty_v4f32, c_len],
+        SpvBuilder::emit_str(
+            &mut b.exts,
+            OP_EXTENSION,
+            &[],
+            "SPV_KHR_physical_storage_buffer",
+            &[],
         );
-        SpvBuilder::emit(
-            &mut b.decorations,
-            OP_DECORATE,
-            &[ty_arr, DEC_ARRAY_STRIDE, 16],
-        );
-        let ty_struct = b.alloc();
-        SpvBuilder::emit(&mut b.types_consts, OP_TYPE_STRUCT, &[ty_struct, ty_arr]);
-        SpvBuilder::emit(&mut b.decorations, OP_DECORATE, &[ty_struct, DEC_BLOCK]);
-        SpvBuilder::emit(
-            &mut b.decorations,
-            OP_MEMBER_DECORATE,
-            &[ty_struct, 0, DEC_OFFSET, 0],
-        );
-        let ptr_cb = b.alloc();
+    }
+
+    let ptr_psb_v4u32 = b.alloc();
+    let ptr_psb_v4f32 = b.alloc();
+    let ty_carry_struct = b.alloc();
+    if use_psb64 {
         SpvBuilder::emit(
             &mut b.types_consts,
             OP_TYPE_POINTER,
-            &[ptr_cb, SC_UNIFORM, ty_struct],
+            &[ptr_psb_v4u32, SC_PHYSICAL_STORAGE_BUFFER, ty_v4u32],
         );
-        let var_cb = b.alloc();
         SpvBuilder::emit(
             &mut b.types_consts,
-            OP_VARIABLE,
-            &[ptr_cb, var_cb, SC_UNIFORM],
+            OP_TYPE_POINTER,
+            &[ptr_psb_v4f32, SC_PHYSICAL_STORAGE_BUFFER, ty_v4f32],
         );
         SpvBuilder::emit(
-            &mut b.decorations,
-            OP_DECORATE,
-            &[var_cb, DEC_DESCRIPTOR_SET, 0],
+            &mut b.types_consts,
+            OP_TYPE_STRUCT,
+            &[ty_carry_struct, ty_u32, ty_u32],
         );
-        SpvBuilder::emit(
-            &mut b.decorations,
-            OP_DECORATE,
-            &[var_cb, DEC_BINDING, slot],
-        );
-        iface_vars.push(var_cb);
-        cb_vars.insert(slot, (var_cb, ptr_uniform_v4f32));
     }
 
-    // Textures & samplers
+    // Textures & samplers (Gantry RFC 0005 fixed set 0: binding 0 = sampled images, binding 1 = samplers)
     let ty_img2d = b.alloc();
     SpvBuilder::emit(
         &mut b.types_consts,
         OP_TYPE_IMAGE,
         &[ty_img2d, ty_f32, 1, 0, 0, 0, 1, 0],
     );
-    let ptr_img2d = b.alloc();
-    SpvBuilder::emit(
-        &mut b.types_consts,
-        OP_TYPE_POINTER,
-        &[ptr_img2d, SC_UNIFORM_CONSTANT, ty_img2d],
-    );
     let ty_sampler = b.alloc();
     SpvBuilder::emit(&mut b.types_consts, OP_TYPE_SAMPLER, &[ty_sampler]);
-    let ptr_sampler = b.alloc();
-    SpvBuilder::emit(
-        &mut b.types_consts,
-        OP_TYPE_POINTER,
-        &[ptr_sampler, SC_UNIFORM_CONSTANT, ty_sampler],
-    );
     let ty_sampled_img = b.alloc();
     SpvBuilder::emit(
         &mut b.types_consts,
@@ -1144,66 +1163,240 @@ fn emit_spirv(
         &[ty_sampled_img, ty_img2d],
     );
 
-    let mut tex_vars: HashMap<u32, u32> = HashMap::new();
-    for &slot in &textures {
+    let has_images = !textures.is_empty();
+    let has_samplers = !samplers.is_empty();
+    if has_images || has_samplers {
+        SpvBuilder::emit(&mut b.caps, OP_CAPABILITY, &[CAP_SHADER_NON_UNIFORM]);
+        SpvBuilder::emit(&mut b.caps, OP_CAPABILITY, &[CAP_RUNTIME_DESCRIPTOR_ARRAY]);
+    }
+    if has_images {
+        SpvBuilder::emit(
+            &mut b.caps,
+            OP_CAPABILITY,
+            &[CAP_SAMPLED_IMAGE_ARRAY_NON_UNIFORM],
+        );
+    }
+
+    let mut images_arr_var = None;
+    let mut ptr_uc_img2d = 0;
+    if has_images {
+        let ty_img_arr = b.alloc();
+        SpvBuilder::emit(
+            &mut b.types_consts,
+            OP_TYPE_RUNTIME_ARRAY,
+            &[ty_img_arr, ty_img2d],
+        );
+        let ptr_uc_img_arr = b.alloc();
+        SpvBuilder::emit(
+            &mut b.types_consts,
+            OP_TYPE_POINTER,
+            &[ptr_uc_img_arr, SC_UNIFORM_CONSTANT, ty_img_arr],
+        );
+        ptr_uc_img2d = b.alloc();
+        SpvBuilder::emit(
+            &mut b.types_consts,
+            OP_TYPE_POINTER,
+            &[ptr_uc_img2d, SC_UNIFORM_CONSTANT, ty_img2d],
+        );
         let var_t = b.alloc();
         SpvBuilder::emit(
             &mut b.types_consts,
             OP_VARIABLE,
-            &[ptr_img2d, var_t, SC_UNIFORM_CONSTANT],
+            &[ptr_uc_img_arr, var_t, SC_UNIFORM_CONSTANT],
         );
         SpvBuilder::emit(
             &mut b.decorations,
             OP_DECORATE,
             &[var_t, DEC_DESCRIPTOR_SET, 0],
         );
-        SpvBuilder::emit(
-            &mut b.decorations,
-            OP_DECORATE,
-            &[var_t, DEC_BINDING, 16 + slot],
-        );
+        SpvBuilder::emit(&mut b.decorations, OP_DECORATE, &[var_t, DEC_BINDING, 0]);
         iface_vars.push(var_t);
-        tex_vars.insert(slot, var_t);
+        images_arr_var = Some(var_t);
     }
 
-    let mut samp_vars: HashMap<u32, u32> = HashMap::new();
-    for &slot in &samplers {
+    let mut samplers_arr_var = None;
+    let mut ptr_uc_sampler = 0;
+    if has_samplers {
+        let ty_samp_arr = b.alloc();
+        SpvBuilder::emit(
+            &mut b.types_consts,
+            OP_TYPE_RUNTIME_ARRAY,
+            &[ty_samp_arr, ty_sampler],
+        );
+        let ptr_uc_samp_arr = b.alloc();
+        SpvBuilder::emit(
+            &mut b.types_consts,
+            OP_TYPE_POINTER,
+            &[ptr_uc_samp_arr, SC_UNIFORM_CONSTANT, ty_samp_arr],
+        );
+        ptr_uc_sampler = b.alloc();
+        SpvBuilder::emit(
+            &mut b.types_consts,
+            OP_TYPE_POINTER,
+            &[ptr_uc_sampler, SC_UNIFORM_CONSTANT, ty_sampler],
+        );
         let var_s = b.alloc();
         SpvBuilder::emit(
             &mut b.types_consts,
             OP_VARIABLE,
-            &[ptr_sampler, var_s, SC_UNIFORM_CONSTANT],
+            &[ptr_uc_samp_arr, var_s, SC_UNIFORM_CONSTANT],
         );
         SpvBuilder::emit(
             &mut b.decorations,
             OP_DECORATE,
             &[var_s, DEC_DESCRIPTOR_SET, 0],
         );
-        SpvBuilder::emit(
-            &mut b.decorations,
-            OP_DECORATE,
-            &[var_s, DEC_BINDING, 32 + slot],
-        );
+        SpvBuilder::emit(&mut b.decorations, OP_DECORATE, &[var_s, DEC_BINDING, 1]);
         iface_vars.push(var_s);
-        samp_vars.insert(slot, var_s);
+        samplers_arr_var = Some(var_s);
     }
 
-    // Gantry VkHost requires a PushConstant root block variable in every shader's interface
-    // (an empty root layout is one `u32` member at offset 0).
+    // Gantry VkHost PushConstant RootBlock matching RootSignature layout.
+    let mut pc_member_types: Vec<u32> = Vec::new();
+    let mut pc_member_offsets: Vec<u32> = Vec::new();
+    let mut cbv_sources: HashMap<u32, CbvSource> = HashMap::new();
+    let mut srv_sources: HashMap<u32, TableSlot> = HashMap::new();
+    let mut sampler_sources: HashMap<u32, SamplerSource> = HashMap::new();
+
+    if let Some(rs) = root_sig {
+        let mut at_dwords = 0u32;
+        for param in &rs.parameters {
+            match param {
+                RootParamMeta::Constants { dword_count, .. } => {
+                    for _ in 0..*dword_count {
+                        pc_member_types.push(ty_u32);
+                        pc_member_offsets.push(at_dwords * 4);
+                        at_dwords += 1;
+                    }
+                }
+                RootParamMeta::Cbv {
+                    shader_register, ..
+                } => {
+                    at_dwords = at_dwords.next_multiple_of(4);
+                    let member_idx = pc_member_types.len();
+                    pc_member_types.push(ty_v4u32);
+                    pc_member_offsets.push(at_dwords * 4);
+                    at_dwords += 4;
+                    cbv_sources.insert(*shader_register, CbvSource::RootDescriptor { member_idx });
+                }
+                RootParamMeta::Srv { .. } | RootParamMeta::Uav { .. } => {
+                    at_dwords = at_dwords.next_multiple_of(4);
+                    pc_member_types.push(ty_v4u32);
+                    pc_member_offsets.push(at_dwords * 4);
+                    at_dwords += 4;
+                }
+                RootParamMeta::Table {
+                    shader_register,
+                    ranges,
+                    ..
+                } => {
+                    at_dwords = at_dwords.next_multiple_of(2);
+                    let mut next_reg = [0u32; 4];
+                    for r in ranges {
+                        let member_idx = pc_member_types.len();
+                        pc_member_types.push(ty_v2u32);
+                        pc_member_offsets.push(at_dwords * 4);
+                        at_dwords += 2;
+                        let kind_idx = match r.kind {
+                            DescriptorKind::ConstantBufferView => 0,
+                            DescriptorKind::ShaderResourceView => 1,
+                            DescriptorKind::UnorderedAccessView => 2,
+                            DescriptorKind::Sampler => 3,
+                            _ => 1,
+                        };
+                        let base_reg = shader_register + next_reg[kind_idx];
+                        next_reg[kind_idx] += r.count;
+                        for k in 0..r.count {
+                            let byte_offset = k * 32;
+                            match r.kind {
+                                DescriptorKind::ConstantBufferView => {
+                                    cbv_sources.insert(
+                                        base_reg + k,
+                                        CbvSource::TableSlot {
+                                            member_idx,
+                                            byte_offset,
+                                        },
+                                    );
+                                }
+                                DescriptorKind::ShaderResourceView => {
+                                    srv_sources.insert(
+                                        base_reg + k,
+                                        TableSlot {
+                                            member_idx,
+                                            byte_offset,
+                                        },
+                                    );
+                                }
+                                DescriptorKind::Sampler => {
+                                    sampler_sources.insert(
+                                        base_reg + k,
+                                        SamplerSource::TableSlot {
+                                            member_idx,
+                                            byte_offset,
+                                        },
+                                    );
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !rs.static_samplers.is_empty() {
+            at_dwords = at_dwords.next_multiple_of(2);
+            let member_idx = pc_member_types.len();
+            pc_member_types.push(ty_v2u32);
+            pc_member_offsets.push(at_dwords * 4);
+            for (i, ss) in rs.static_samplers.iter().enumerate() {
+                sampler_sources.insert(
+                    ss.shader_register,
+                    SamplerSource::StaticSampler {
+                        member_idx,
+                        byte_offset: (i as u32) * 16,
+                    },
+                );
+            }
+        }
+    }
+    if pc_member_types.is_empty() {
+        pc_member_types.push(ty_u32);
+        pc_member_offsets.push(0);
+    }
+
     let ty_pc_struct = b.alloc();
-    SpvBuilder::emit(&mut b.types_consts, OP_TYPE_STRUCT, &[ty_pc_struct, ty_u32]);
+    let mut pc_struct_ops = Vec::with_capacity(1 + pc_member_types.len());
+    pc_struct_ops.push(ty_pc_struct);
+    pc_struct_ops.extend_from_slice(&pc_member_types);
+    SpvBuilder::emit(&mut b.types_consts, OP_TYPE_STRUCT, &pc_struct_ops);
     SpvBuilder::emit(&mut b.decorations, OP_DECORATE, &[ty_pc_struct, DEC_BLOCK]);
-    SpvBuilder::emit(
-        &mut b.decorations,
-        OP_MEMBER_DECORATE,
-        &[ty_pc_struct, 0, DEC_OFFSET, 0],
-    );
+    for (idx, &offset) in pc_member_offsets.iter().enumerate() {
+        SpvBuilder::emit(
+            &mut b.decorations,
+            OP_MEMBER_DECORATE,
+            &[ty_pc_struct, idx as u32, DEC_OFFSET, offset],
+        );
+    }
     let ptr_pc = b.alloc();
     SpvBuilder::emit(
         &mut b.types_consts,
         OP_TYPE_POINTER,
         &[ptr_pc, SC_PUSH_CONSTANT, ty_pc_struct],
     );
+    let ptr_pc_v2u32 = b.alloc();
+    let ptr_pc_v4u32 = b.alloc();
+    if use_psb64 {
+        SpvBuilder::emit(
+            &mut b.types_consts,
+            OP_TYPE_POINTER,
+            &[ptr_pc_v2u32, SC_PUSH_CONSTANT, ty_v2u32],
+        );
+        SpvBuilder::emit(
+            &mut b.types_consts,
+            OP_TYPE_POINTER,
+            &[ptr_pc_v4u32, SC_PUSH_CONSTANT, ty_v4u32],
+        );
+    }
     let var_pc = b.alloc();
     SpvBuilder::emit(
         &mut b.types_consts,
@@ -1338,29 +1531,150 @@ fn emit_spirv(
                 }
             }
             RegType::ConstantBuffer => {
-                let &(cb_var, ptr_ty) = cb_vars
-                    .get(&op.indices[0])
-                    .ok_or(ShaderBridgeError::Malformed("undeclared constant buffer"))?;
-                let idx_const = if let Some(&id) = u32_consts.get(&op.indices[1]) {
-                    id
-                } else {
-                    let id = b.alloc();
+                let cb_src = cbv_sources.get(&op.indices[0]).copied().ok_or(
+                    ShaderBridgeError::Unsupported(
+                        "constant buffer slot not mapped in root signature",
+                    ),
+                )?;
+                fn get_u32_const(
+                    b: &mut SpvBuilder,
+                    u32_consts: &mut HashMap<u32, u32>,
+                    ty_u32: u32,
+                    val: u32,
+                ) -> u32 {
+                    if let Some(&id) = u32_consts.get(&val) {
+                        id
+                    } else {
+                        let id = b.alloc();
+                        SpvBuilder::emit(&mut b.types_consts, OP_CONSTANT, &[ty_u32, id, val]);
+                        u32_consts.insert(val, id);
+                        id
+                    }
+                }
+                let add_u64_offset = |b: &mut SpvBuilder,
+                                      base_uvec2: u32,
+                                      offset: u32,
+                                      off_const: u32|
+                 -> u32 {
+                    if offset == 0 {
+                        return base_uvec2;
+                    }
+                    let lo = b.alloc();
                     SpvBuilder::emit(
-                        &mut b.types_consts,
-                        OP_CONSTANT,
-                        &[ty_u32, id, op.indices[1]],
+                        &mut b.body,
+                        OP_COMPOSITE_EXTRACT,
+                        &[ty_u32, lo, base_uvec2, 0],
                     );
-                    u32_consts.insert(op.indices[1], id);
-                    id
+                    let hi = b.alloc();
+                    SpvBuilder::emit(
+                        &mut b.body,
+                        OP_COMPOSITE_EXTRACT,
+                        &[ty_u32, hi, base_uvec2, 1],
+                    );
+                    let sum = b.alloc();
+                    SpvBuilder::emit(
+                        &mut b.body,
+                        OP_I_ADD_CARRY,
+                        &[ty_carry_struct, sum, lo, off_const],
+                    );
+                    let new_lo = b.alloc();
+                    SpvBuilder::emit(&mut b.body, OP_COMPOSITE_EXTRACT, &[ty_u32, new_lo, sum, 0]);
+                    let carry = b.alloc();
+                    SpvBuilder::emit(&mut b.body, OP_COMPOSITE_EXTRACT, &[ty_u32, carry, sum, 1]);
+                    let new_hi = b.alloc();
+                    SpvBuilder::emit(&mut b.body, OP_I_ADD, &[ty_u32, new_hi, hi, carry]);
+                    let out = b.alloc();
+                    SpvBuilder::emit(
+                        &mut b.body,
+                        OP_COMPOSITE_CONSTRUCT,
+                        &[ty_v2u32, out, new_lo, new_hi],
+                    );
+                    out
                 };
-                let ptr = b.alloc();
+
+                let vsharp = match cb_src {
+                    CbvSource::RootDescriptor { member_idx } => {
+                        let m_const = get_u32_const(b, u32_consts, ty_u32, member_idx as u32);
+                        let ptr = b.alloc();
+                        SpvBuilder::emit(
+                            &mut b.body,
+                            OP_ACCESS_CHAIN,
+                            &[ptr_pc_v4u32, ptr, var_pc, m_const],
+                        );
+                        let v = b.alloc();
+                        SpvBuilder::emit(&mut b.body, OP_LOAD, &[ty_v4u32, v, ptr]);
+                        v
+                    }
+                    CbvSource::TableSlot {
+                        member_idx,
+                        byte_offset,
+                    } => {
+                        let m_const = get_u32_const(b, u32_consts, ty_u32, member_idx as u32);
+                        let off_const = get_u32_const(b, u32_consts, ty_u32, byte_offset);
+                        let ptr = b.alloc();
+                        SpvBuilder::emit(
+                            &mut b.body,
+                            OP_ACCESS_CHAIN,
+                            &[ptr_pc_v2u32, ptr, var_pc, m_const],
+                        );
+                        let base = b.alloc();
+                        SpvBuilder::emit(&mut b.body, OP_LOAD, &[ty_v2u32, base, ptr]);
+                        let slot_addr = add_u64_offset(b, base, byte_offset, off_const);
+                        let psb_ptr = b.alloc();
+                        SpvBuilder::emit(
+                            &mut b.body,
+                            OP_BITCAST,
+                            &[ptr_psb_v4u32, psb_ptr, slot_addr],
+                        );
+                        let v = b.alloc();
+                        SpvBuilder::emit(
+                            &mut b.body,
+                            OP_LOAD,
+                            &[ty_v4u32, v, psb_ptr, MEM_ACCESS_ALIGNED, 16],
+                        );
+                        v
+                    }
+                };
+                let cb_lo = b.alloc();
                 SpvBuilder::emit(
                     &mut b.body,
-                    OP_ACCESS_CHAIN,
-                    &[ptr_ty, ptr, cb_var, c_u32_0, idx_const],
+                    OP_COMPOSITE_EXTRACT,
+                    &[ty_u32, cb_lo, vsharp, 0],
+                );
+                let cb_hi_raw = b.alloc();
+                SpvBuilder::emit(
+                    &mut b.body,
+                    OP_COMPOSITE_EXTRACT,
+                    &[ty_u32, cb_hi_raw, vsharp, 1],
+                );
+                let mask_const = get_u32_const(b, u32_consts, ty_u32, 0xFFFF);
+                let cb_hi = b.alloc();
+                SpvBuilder::emit(
+                    &mut b.body,
+                    OP_BITWISE_AND,
+                    &[ty_u32, cb_hi, cb_hi_raw, mask_const],
+                );
+                let cb_base = b.alloc();
+                SpvBuilder::emit(
+                    &mut b.body,
+                    OP_COMPOSITE_CONSTRUCT,
+                    &[ty_v2u32, cb_base, cb_lo, cb_hi],
+                );
+                let elem_byte_offset = op.indices[1].saturating_mul(16);
+                let elem_off_const = get_u32_const(b, u32_consts, ty_u32, elem_byte_offset);
+                let elem_addr = add_u64_offset(b, cb_base, elem_byte_offset, elem_off_const);
+                let elem_ptr = b.alloc();
+                SpvBuilder::emit(
+                    &mut b.body,
+                    OP_BITCAST,
+                    &[ptr_psb_v4f32, elem_ptr, elem_addr],
                 );
                 let v = b.alloc();
-                SpvBuilder::emit(&mut b.body, OP_LOAD, &[ty_v4f32, v, ptr]);
+                SpvBuilder::emit(
+                    &mut b.body,
+                    OP_LOAD,
+                    &[ty_v4f32, v, elem_ptr, MEM_ACCESS_ALIGNED, 16],
+                );
                 v
             }
             RegType::ThreadId | RegType::ThreadGroupId | RegType::ThreadIdInGroup => {
@@ -1823,22 +2137,143 @@ fn emit_spirv(
                     OP_VECTOR_SHUFFLE,
                     &[ty_v2f32, coord_v2, coord_v4, coord_v4, 0, 1],
                 );
-                let t_var = *tex_vars
-                    .get(&resource.indices[0])
+                let images_var = images_arr_var
                     .ok_or(ShaderBridgeError::Malformed("undeclared texture in sample"))?;
-                let s_var = *samp_vars
-                    .get(&sampler.indices[0])
+                let samplers_var = samplers_arr_var
                     .ok_or(ShaderBridgeError::Malformed("undeclared sampler in sample"))?;
+                let srv_slot = srv_sources.get(&resource.indices[0]).copied().ok_or(
+                    ShaderBridgeError::Unsupported("SRV slot not mapped in root signature"),
+                )?;
+                let samp_src = sampler_sources.get(&sampler.indices[0]).copied().ok_or(
+                    ShaderBridgeError::Unsupported("sampler slot not mapped in root signature"),
+                )?;
+
+                fn get_u32(
+                    b: &mut SpvBuilder,
+                    u32_const_cache: &mut HashMap<u32, u32>,
+                    ty_u32: u32,
+                    val: u32,
+                ) -> u32 {
+                    if let Some(&id) = u32_const_cache.get(&val) {
+                        id
+                    } else {
+                        let id = b.alloc();
+                        SpvBuilder::emit(&mut b.types_consts, OP_CONSTANT, &[ty_u32, id, val]);
+                        u32_const_cache.insert(val, id);
+                        id
+                    }
+                }
+                let load_slot_from_table = |b: &mut SpvBuilder,
+                                            byte_offset: u32,
+                                            m_const: u32,
+                                            off_const: u32|
+                 -> u32 {
+                    let pc_ptr = b.alloc();
+                    SpvBuilder::emit(
+                        &mut b.body,
+                        OP_ACCESS_CHAIN,
+                        &[ptr_pc_v2u32, pc_ptr, var_pc, m_const],
+                    );
+                    let base = b.alloc();
+                    SpvBuilder::emit(&mut b.body, OP_LOAD, &[ty_v2u32, base, pc_ptr]);
+                    let addr = if byte_offset == 0 {
+                        base
+                    } else {
+                        let lo = b.alloc();
+                        SpvBuilder::emit(&mut b.body, OP_COMPOSITE_EXTRACT, &[ty_u32, lo, base, 0]);
+                        let hi = b.alloc();
+                        SpvBuilder::emit(&mut b.body, OP_COMPOSITE_EXTRACT, &[ty_u32, hi, base, 1]);
+                        let sum = b.alloc();
+                        SpvBuilder::emit(
+                            &mut b.body,
+                            OP_I_ADD_CARRY,
+                            &[ty_carry_struct, sum, lo, off_const],
+                        );
+                        let new_lo = b.alloc();
+                        SpvBuilder::emit(
+                            &mut b.body,
+                            OP_COMPOSITE_EXTRACT,
+                            &[ty_u32, new_lo, sum, 0],
+                        );
+                        let carry = b.alloc();
+                        SpvBuilder::emit(
+                            &mut b.body,
+                            OP_COMPOSITE_EXTRACT,
+                            &[ty_u32, carry, sum, 1],
+                        );
+                        let new_hi = b.alloc();
+                        SpvBuilder::emit(&mut b.body, OP_I_ADD, &[ty_u32, new_hi, hi, carry]);
+                        let out = b.alloc();
+                        SpvBuilder::emit(
+                            &mut b.body,
+                            OP_COMPOSITE_CONSTRUCT,
+                            &[ty_v2u32, out, new_lo, new_hi],
+                        );
+                        out
+                    };
+                    let psb_ptr = b.alloc();
+                    SpvBuilder::emit(&mut b.body, OP_BITCAST, &[ptr_psb_v4u32, psb_ptr, addr]);
+                    let desc = b.alloc();
+                    SpvBuilder::emit(
+                        &mut b.body,
+                        OP_LOAD,
+                        &[ty_v4u32, desc, psb_ptr, MEM_ACCESS_ALIGNED, 16],
+                    );
+                    let slot = b.alloc();
+                    SpvBuilder::emit(&mut b.body, OP_COMPOSITE_EXTRACT, &[ty_u32, slot, desc, 0]);
+                    SpvBuilder::emit(&mut b.decorations, OP_DECORATE, &[slot, DEC_NON_UNIFORM]);
+                    slot
+                };
+
+                let t_m = get_u32(
+                    &mut b,
+                    &mut u32_const_cache,
+                    ty_u32,
+                    srv_slot.member_idx as u32,
+                );
+                let t_off = get_u32(&mut b, &mut u32_const_cache, ty_u32, srv_slot.byte_offset);
+                let t_slot = load_slot_from_table(&mut b, srv_slot.byte_offset, t_m, t_off);
+                let (s_m_idx, s_off_val) = match samp_src {
+                    SamplerSource::StaticSampler {
+                        member_idx,
+                        byte_offset,
+                    }
+                    | SamplerSource::TableSlot {
+                        member_idx,
+                        byte_offset,
+                    } => (member_idx, byte_offset),
+                };
+                let s_m = get_u32(&mut b, &mut u32_const_cache, ty_u32, s_m_idx as u32);
+                let s_off = get_u32(&mut b, &mut u32_const_cache, ty_u32, s_off_val);
+                let s_slot = load_slot_from_table(&mut b, s_off_val, s_m, s_off);
+
+                let img_ptr = b.alloc();
+                SpvBuilder::emit(
+                    &mut b.body,
+                    OP_ACCESS_CHAIN,
+                    &[ptr_uc_img2d, img_ptr, images_var, t_slot],
+                );
                 let img = b.alloc();
-                SpvBuilder::emit(&mut b.body, OP_LOAD, &[ty_img2d, img, t_var]);
+                SpvBuilder::emit(&mut b.body, OP_LOAD, &[ty_img2d, img, img_ptr]);
+                SpvBuilder::emit(&mut b.decorations, OP_DECORATE, &[img, DEC_NON_UNIFORM]);
+
+                let samp_ptr = b.alloc();
+                SpvBuilder::emit(
+                    &mut b.body,
+                    OP_ACCESS_CHAIN,
+                    &[ptr_uc_sampler, samp_ptr, samplers_var, s_slot],
+                );
                 let samp = b.alloc();
-                SpvBuilder::emit(&mut b.body, OP_LOAD, &[ty_sampler, samp, s_var]);
+                SpvBuilder::emit(&mut b.body, OP_LOAD, &[ty_sampler, samp, samp_ptr]);
+                SpvBuilder::emit(&mut b.decorations, OP_DECORATE, &[samp, DEC_NON_UNIFORM]);
+
                 let sampled = b.alloc();
                 SpvBuilder::emit(
                     &mut b.body,
                     OP_SAMPLED_IMAGE,
                     &[ty_sampled_img, sampled, img, samp],
                 );
+                SpvBuilder::emit(&mut b.decorations, OP_DECORATE, &[sampled, DEC_NON_UNIFORM]);
                 let res = b.alloc();
                 SpvBuilder::emit(
                     &mut b.body,
@@ -1904,5 +2339,5 @@ fn emit_spirv(
         SpvBuilder::emit(&mut b.body, OP_RETURN, &[]);
     }
     SpvBuilder::emit(&mut b.body, OP_FUNCTION_END, &[]);
-    Ok(b.finish())
+    Ok(b.finish(use_psb64))
 }

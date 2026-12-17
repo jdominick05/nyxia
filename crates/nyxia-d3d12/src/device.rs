@@ -34,22 +34,24 @@ use crate::resource::{ID3D12Resource, ResourceHandle, UploadTracker, new_resourc
 use crate::root_sig::{ID3D12RootSignature, NyrsRootSignature, new_root_signature};
 use crate::shader::ShaderCache;
 use crate::types::{
-    D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_QUEUE_DESC, D3D12_COMPUTE_PIPELINE_STATE_DESC,
-    D3D12_CONSTANT_BUFFER_VIEW_DESC, D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_DEPTH_STENCIL_VIEW_DESC,
-    D3D12_DESCRIPTOR_HEAP_DESC, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
-    D3D12_DESCRIPTOR_HEAP_TYPE, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-    D3D12_DESCRIPTOR_HEAP_TYPE_DSV, D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
-    D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, D3D12_FENCE_FLAGS, D3D12_GRAPHICS_PIPELINE_STATE_DESC,
-    D3D12_HEAP_DESC, D3D12_HEAP_FLAGS, D3D12_HEAP_PROPERTIES, D3D12_RENDER_TARGET_VIEW_DESC,
+    D3D12_APPEND_ALIGNED_ELEMENT, D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_QUEUE_DESC,
+    D3D12_COMPUTE_PIPELINE_STATE_DESC, D3D12_CONSTANT_BUFFER_VIEW_DESC,
+    D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_DEPTH_STENCIL_VIEW_DESC, D3D12_DESCRIPTOR_HEAP_DESC,
+    D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, D3D12_DESCRIPTOR_HEAP_TYPE,
+    D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, D3D12_DESCRIPTOR_HEAP_TYPE_DSV,
+    D3D12_DESCRIPTOR_HEAP_TYPE_RTV, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, D3D12_FENCE_FLAGS,
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC, D3D12_HEAP_DESC, D3D12_HEAP_FLAGS, D3D12_HEAP_PROPERTIES,
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_RENDER_TARGET_VIEW_DESC,
     D3D12_RESOURCE_ALLOCATION_INFO, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER,
     D3D12_RESOURCE_DIMENSION_TEXTURE1D, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
     D3D12_RESOURCE_DIMENSION_TEXTURE3D, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
     D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
     D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE, D3D12_RESOURCE_STATES, D3D12_SAMPLER_DESC,
-    D3D12_SHADER_RESOURCE_VIEW_DESC, D3D12_UNORDERED_ACCESS_VIEW_DESC, DXGI_FORMAT_UNKNOWN,
+    D3D12_SHADER_RESOURCE_VIEW_DESC, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT,
+    D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT, D3D12_UNORDERED_ACCESS_VIEW_DESC, DXGI_FORMAT_UNKNOWN,
     d3d12_depth_to_gantry, d3d12_raster_to_gantry, d3d12_rt_blend_to_gantry,
-    d3d12_sampler_to_gantry, d3d12_state_to_gantry, d3d12_topology_type_to_gantry, dxgi_to_format,
-    dxgi_to_vertex_format,
+    d3d12_sampler_to_gantry, d3d12_state_to_gantry, d3d12_topology_type_to_gantry,
+    dxgi_format_block_info, dxgi_to_format, dxgi_to_vertex_format, vertex_format_byte_size,
 };
 
 /// `ID3D12Device` Win64 COM vtable.
@@ -213,6 +215,18 @@ pub struct ID3D12DeviceVtbl {
         *const D3D12_RESOURCE_DESC,
     )
         -> D3D12_RESOURCE_ALLOCATION_INFO,
+    /// `ID3D12Device::GetCopyableFootprints`.
+    pub get_copyable_footprints: unsafe extern "win64" fn(
+        *mut c_void,
+        *const D3D12_RESOURCE_DESC,
+        u32,
+        u32,
+        u64,
+        *mut D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+        *mut u32,
+        *mut u64,
+        *mut u64,
+    ),
 }
 
 /// Inner state of `ID3D12Device`.
@@ -264,6 +278,7 @@ static DEVICE_VTBL: ID3D12DeviceVtbl = ID3D12DeviceVtbl {
     create_heap: dev_create_heap,
     create_placed_resource: dev_create_placed_resource,
     get_resource_allocation_info: dev_get_resource_allocation_info,
+    get_copyable_footprints: dev_get_copyable_footprints,
 };
 
 /// Create a new `ID3D12Device` COM object backed by `host`.
@@ -493,7 +508,12 @@ unsafe extern "win64" fn dev_create_root_signature(
     let Ok(id) = nyrs.create_on_host(&*dev.state.host) else {
         return E_FAIL;
     };
-    let rs = new_root_signature(Arc::clone(&dev.state.host), id, nyrs.parameters);
+    let rs = new_root_signature(
+        Arc::clone(&dev.state.host),
+        id,
+        nyrs.parameters,
+        nyrs.static_samplers,
+    );
     return_com_interface(rs, riid, pp_root_signature)
 }
 
@@ -528,11 +548,15 @@ unsafe extern "win64" fn dev_create_compute_pipeline_state(
     // SAFETY: Caller passes valid shader bytecode slice.
     let cs_bytes =
         unsafe { std::slice::from_raw_parts(d.cs.shader_bytecode as *const u8, d.cs.byte_length) };
-    let Ok(words) = dev
-        .state
-        .shader_cache
-        .get_or_compile(cs_bytes, ShaderStage::Compute)
-    else {
+    let rs_meta = NyrsRootSignature {
+        parameters: rs.state.parameters.clone(),
+        static_samplers: rs.state.static_samplers.clone(),
+    };
+    let Ok(words) = dev.state.shader_cache.get_or_compile_with_root(
+        cs_bytes,
+        ShaderStage::Compute,
+        Some(&rs_meta),
+    ) else {
         return E_FAIL;
     };
     let pipe_desc = ComputePipelineDesc::new(
@@ -583,18 +607,22 @@ unsafe extern "win64" fn dev_create_graphics_pipeline_state(
     // SAFETY: Caller passes valid PS bytecode slice.
     let ps_bytes =
         unsafe { std::slice::from_raw_parts(d.ps.shader_bytecode as *const u8, d.ps.byte_length) };
-    let Ok(vs_words) = dev
-        .state
-        .shader_cache
-        .get_or_compile(vs_bytes, ShaderStage::Vertex)
-    else {
+    let rs_meta = NyrsRootSignature {
+        parameters: rs.state.parameters.clone(),
+        static_samplers: rs.state.static_samplers.clone(),
+    };
+    let Ok(vs_words) = dev.state.shader_cache.get_or_compile_with_root(
+        vs_bytes,
+        ShaderStage::Vertex,
+        Some(&rs_meta),
+    ) else {
         return E_FAIL;
     };
-    let Ok(ps_words) = dev
-        .state
-        .shader_cache
-        .get_or_compile(ps_bytes, ShaderStage::Fragment)
-    else {
+    let Ok(ps_words) = dev.state.shader_cache.get_or_compile_with_root(
+        ps_bytes,
+        ShaderStage::Fragment,
+        Some(&rs_meta),
+    ) else {
         return E_FAIL;
     };
 
@@ -607,14 +635,21 @@ unsafe extern "win64" fn dev_create_graphics_pipeline_state(
                 d.input_layout.num_elements as usize,
             )
         };
+        let mut slot_offsets: HashMap<u32, u32> = HashMap::new();
         for (idx, elem) in elems.iter().enumerate() {
             let Some(vfmt) = dxgi_to_vertex_format(elem.format) else {
                 return E_INVALIDARG;
             };
+            let offset = if elem.aligned_byte_offset == D3D12_APPEND_ALIGNED_ELEMENT {
+                *slot_offsets.get(&elem.input_slot).unwrap_or(&0)
+            } else {
+                elem.aligned_byte_offset
+            };
+            slot_offsets.insert(elem.input_slot, offset + vertex_format_byte_size(vfmt));
             vertices.push(VertexElement::new(
                 idx as u32,
                 elem.input_slot,
-                elem.aligned_byte_offset,
+                offset,
                 vfmt,
             ));
         }
@@ -1360,6 +1395,135 @@ unsafe extern "win64" fn dev_get_resource_allocation_info(
     D3D12_RESOURCE_ALLOCATION_INFO {
         size_in_bytes: total_size,
         alignment: max_align,
+    }
+}
+
+unsafe extern "win64" fn dev_get_copyable_footprints(
+    _this: *mut c_void,
+    resource_desc: *const D3D12_RESOURCE_DESC,
+    first_subresource: u32,
+    num_subresources: u32,
+    base_offset: u64,
+    layouts: *mut D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    num_rows: *mut u32,
+    row_size_in_bytes: *mut u64,
+    total_bytes: *mut u64,
+) {
+    if resource_desc.is_null() {
+        if !total_bytes.is_null() {
+            // SAFETY: Checked non-null.
+            unsafe { *total_bytes = 0 };
+        }
+        return;
+    }
+    // SAFETY: Checked non-null.
+    let rd = unsafe { &*resource_desc };
+    let align_up_u32 = |v: u32, align: u32| -> u32 { (v + align - 1) & !(align - 1) };
+    let align_up_u64 = |v: u64, align: u64| -> u64 { (v + align - 1) & !(align - 1) };
+
+    if rd.dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
+        if first_subresource == 0 && num_subresources > 0 {
+            let width = rd.width as u32;
+            let row_pitch = align_up_u32(width, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
+            if !layouts.is_null() {
+                // SAFETY: Caller provides at least `num_subresources` entries.
+                unsafe {
+                    *layouts = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        offset: base_offset,
+                        format: rd.format,
+                        width,
+                        height: 1,
+                        depth: 1,
+                        row_pitch,
+                    };
+                }
+            }
+            if !num_rows.is_null() {
+                // SAFETY: Checked non-null.
+                unsafe { *num_rows = 1 };
+            }
+            if !row_size_in_bytes.is_null() {
+                // SAFETY: Checked non-null.
+                unsafe { *row_size_in_bytes = rd.width };
+            }
+        }
+        if !total_bytes.is_null() {
+            // SAFETY: Checked non-null.
+            unsafe { *total_bytes = rd.width };
+        }
+        return;
+    }
+
+    let Some((block_dim, block_bytes)) = dxgi_format_block_info(rd.format) else {
+        if !total_bytes.is_null() {
+            // SAFETY: Checked non-null.
+            unsafe { *total_bytes = 0 };
+        }
+        return;
+    };
+
+    let mip_levels = u32::from(rd.mip_levels.max(1));
+    let mut cur_offset = base_offset;
+    let mut computed_total = 0u64;
+
+    for i in 0..num_subresources {
+        let sub = first_subresource + i;
+        let mip = sub % mip_levels;
+        let w = ((rd.width as u32) >> mip).max(1);
+        let h = if rd.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D {
+            1
+        } else {
+            (rd.height >> mip).max(1)
+        };
+        let d = if rd.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+            (u32::from(rd.depth_or_array_size) >> mip).max(1)
+        } else {
+            1
+        };
+
+        let blocks_w = w.div_ceil(block_dim);
+        let rows = h.div_ceil(block_dim);
+        let row_size = blocks_w.saturating_mul(block_bytes);
+        let row_pitch = align_up_u32(row_size, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
+
+        if i > 0 {
+            cur_offset = align_up_u64(cur_offset, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT);
+        }
+
+        if !layouts.is_null() {
+            // SAFETY: Caller provides at least `num_subresources` entries.
+            unsafe {
+                *layouts.add(i as usize) = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                    offset: cur_offset,
+                    format: rd.format,
+                    width: w,
+                    height: h,
+                    depth: d,
+                    row_pitch,
+                };
+            }
+        }
+        if !num_rows.is_null() {
+            // SAFETY: Caller provides at least `num_subresources` entries.
+            unsafe { *num_rows.add(i as usize) = rows };
+        }
+        if !row_size_in_bytes.is_null() {
+            // SAFETY: Caller provides at least `num_subresources` entries.
+            unsafe { *row_size_in_bytes.add(i as usize) = u64::from(row_size) };
+        }
+
+        let total_rows = u64::from(rows).saturating_mul(u64::from(d));
+        let sub_tight_bytes = total_rows
+            .saturating_sub(1)
+            .saturating_mul(u64::from(row_pitch))
+            .saturating_add(u64::from(row_size));
+        computed_total = (cur_offset - base_offset).saturating_add(sub_tight_bytes);
+        cur_offset = cur_offset.saturating_add(total_rows.saturating_mul(u64::from(row_pitch)));
+    }
+
+    if !total_bytes.is_null() {
+        // SAFETY: Checked non-null.
+        unsafe { *total_bytes = computed_total };
     }
 }
 

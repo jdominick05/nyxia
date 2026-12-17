@@ -1,6 +1,6 @@
 # Nyxia Compatibility Status
 
-Nyxia is in **early active bringup** (**Milestone 4B+**). Clean-room Win64 PE32+ + D3D12 + GFX10.3 homebrew executables boot and render live on [Gantry](https://github.com/jdominick05/gantry) `VkHost` with zero Vulkan validation errors, while retail Xbox Series X|S titles are **not yet supported**.
+Nyxia is in **early active bringup** (**Milestone 4C**). Clean-room Win64 PE32+ + D3D12 + GFX10.3 homebrew executables and Microsoft `DirectX-Graphics-Samples` patterns (`D3D12HelloTriangle`, `D3D12HelloConstBuffers`, `D3D12HelloTexture`) run live on [Gantry](https://github.com/jdominick05/gantry) `VkHost` with zero Vulkan validation errors, while retail Xbox Series X|S titles are **not yet supported**.
 
 See [docs/roadmap.md](roadmap.md) for the milestone plan and [docs/upscaling.md](upscaling.md) for temporal upscaling and frame pacing details.
 
@@ -27,8 +27,8 @@ See [docs/roadmap.md](roadmap.md) for the milestone plan and [docs/upscaling.md]
 | **Built-in D3D12 Homebrew Demo** (`nyxia-app --homebrew-demo`) | Clean-Room Homebrew | **Playable** | AMD RDNA3 (Windows) · Mesa `llvmpipe` (Ubuntu 24.04 CI) | Exercises `nyxia-hle` PE32+ + `nyxia-d3d12` (`ID3D12Device`, `IDXGISwapChain3`, `FrameSink`, `XInput`) with `0` Vulkan validation errors. |
 | **Built-in 3D Temporal GFX10.3 Demo** (`nyxia-app --homebrew-3d-demo`) | Clean-Room Homebrew | **Playable** | AMD RDNA3 (Windows) · Mesa `llvmpipe` (Ubuntu 24.04 CI) | Rotating 3D geometry with `GFX10.3 -> SPIR-V 1.6`, depth + motion vectors, and FidelityFX 2.x temporal upscaler seam (`0` Vulkan validation errors). |
 | **Gantry GPU Smoke Proof** (`nyxia-app --smoke`) | Diagnostics | **Diagnostics Only** | AMD RDNA3 (Windows) · Mesa `llvmpipe` (Ubuntu 24.04 CI) | Mounts `.szvd` via `LayeredVfs`, verifies BLAKE3 integrity, compiles GFX10.3 compute shader, and verifies exact buffer readback. |
-| **Open-Source D3D12 / GDK Bringup (DXBC SM5)** | Open-Source Bringup | **Boots** | Windows x86-64 · Linux `llvmpipe` | Pure-Rust DXBC SM5 → SPIR-V 1.6 triangle path and `D3D12SerializeRootSignature` verified; broader Win32/CRT/D3D12 coverage in active bringup. |
-| **DXIL Shaders & Retail Xbox Series X|S Titles** | Retail / DXIL | **Nothing** | — | DXIL container detection is implemented; full DXIL translation and broader console kernel/DLL APIs are tracked under Milestone 4C+. |
+| **Open-Source D3D12 / GDK Bringup (DXBC SM5)** | Open-Source Bringup | **In-Game** | AMD RDNA3 (Windows) · Mesa `llvmpipe` (Ubuntu 24.04 CI) | `DirectX-Graphics-Samples` patterns (`D3D12HelloTriangle`, `D3D12HelloConstBuffers`, `D3D12HelloTexture` — DXBC SM5 CBV/SRV/static sampler, `GetCopyableFootprints`, `D3D12_APPEND_ALIGNED_ELEMENT`, and `Win32Application` message loop) verified end-to-end with `0` Vulkan validation errors. |
+| **DXIL Shaders & Retail Xbox Series X|S Titles** | Retail / DXIL | **Nothing** | — | DXIL container detection is implemented; full DXIL translation and broader console kernel/DLL APIs are tracked under Milestone 4D+. |
 
 ---
 
