@@ -238,6 +238,18 @@ pub const IID_ID3D12GRAPHICS_COMMAND_LIST: GUID = GUID::new(
     [0x8b, 0xa8, 0xb3, 0xae, 0x42, 0xa5, 0xa4, 0x55],
 );
 
+/// Console command-list interface IID observed in live slot-73 `CreateCommandListX` requests.
+///
+/// The public Windows SDK `d3d12.h` does not define this interface IID; the observed value shares
+/// its `data1` prefix with public `IID_ID3D12GraphicsCommandList6` but is distinct. Objects that
+/// implement `IID_ID3D12GraphicsCommandList` answer this console alias in `QueryInterface`.
+pub const IID_ID3D12_XBOX_GRAPHICS_COMMAND_LIST: GUID = GUID::new(
+    0xc382_7890,
+    0x4024,
+    0x474c,
+    [0x98, 0xcf, 0x64, 0x5b, 0x51, 0xdc, 0x48, 0x74],
+);
+
 /// `IID_ID3D12CommandQueue` (`{0ec870a6-5d7e-4c22-8cfc-5baae07616ed}`).
 pub const IID_ID3D12COMMAND_QUEUE: GUID = GUID::new(
     0x0ec8_70a6,
@@ -641,7 +653,9 @@ impl<V: 'static, S: ComImpl> ComObject<V, S> {
         }
         // SAFETY: `riid` was checked non-null.
         let iid = unsafe { *riid };
-        let hr = if iid == IID_IUNKNOWN || S::IIDS.contains(&iid) {
+        let console_command_list_alias = iid == IID_ID3D12_XBOX_GRAPHICS_COMMAND_LIST
+            && S::IIDS.contains(&IID_ID3D12GRAPHICS_COMMAND_LIST);
+        let hr = if iid == IID_IUNKNOWN || S::IIDS.contains(&iid) || console_command_list_alias {
             // SAFETY: `this` is valid and live.
             unsafe { Self::add_ref(this) };
             // SAFETY: `ppv_object` is valid.

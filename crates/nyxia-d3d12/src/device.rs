@@ -23,10 +23,11 @@ use crate::allocator::new_command_allocator;
 use crate::cmdlist::{BufferAddressRegistry, new_command_list};
 use crate::com::{
     ComImpl, ComObject, ComPtr, E_FAIL, E_INVALIDARG, E_NOTIMPL, E_OUTOFMEMORY, E_POINTER, GUID,
-    HRESULT, IID_ID3D12DEVICE, IID_ID3D12DEVICE1, IID_ID3D12DEVICE2, IID_ID3D12DEVICE3,
-    IID_ID3D12DEVICE4, IID_ID3D12DEVICE5, IID_ID3D12DEVICE6, IID_ID3D12DEVICE7, IID_ID3D12DEVICE8,
-    IID_ID3D12DEVICE9, IID_ID3D12DEVICE10, IID_ID3D12DEVICE11, IID_ID3D12OBJECT, IUnknownVtbl,
-    S_OK, unknown_vtbl,
+    HRESULT, IID_ID3D12_XBOX_GRAPHICS_COMMAND_LIST, IID_ID3D12DEVICE, IID_ID3D12DEVICE1,
+    IID_ID3D12DEVICE2, IID_ID3D12DEVICE3, IID_ID3D12DEVICE4, IID_ID3D12DEVICE5, IID_ID3D12DEVICE6,
+    IID_ID3D12DEVICE7, IID_ID3D12DEVICE8, IID_ID3D12DEVICE9, IID_ID3D12DEVICE10,
+    IID_ID3D12DEVICE11, IID_ID3D12GRAPHICS_COMMAND_LIST, IID_ID3D12OBJECT, IUnknownVtbl, S_OK,
+    unknown_vtbl,
 };
 use crate::device_registry;
 use crate::device_stubs::{
@@ -63,7 +64,7 @@ use crate::shader::ShaderCache;
 use crate::shader_cache::new_shader_cache_session;
 use crate::trace::{
     trace_create_shader_cache_session, trace_device_slot, trace_open_existing_heap_from_address,
-    trace_xbox_create_command_queue,
+    trace_xbox_create_command_list, trace_xbox_create_command_queue,
 };
 use crate::types::{
     D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_12_2, D3D_ROOT_SIGNATURE_VERSION_1_1,
@@ -128,6 +129,21 @@ use crate::types::{
     d3d12_state_to_gantry, d3d12_topology_type_to_gantry, dxgi_format_block_info, dxgi_to_format,
     dxgi_to_vertex_format, vertex_format_byte_size,
 };
+
+/// Slot-73 `ID3D12Device` vtable entry for both device origins.
+///
+/// Windows-origin devices use the public 4-register `ID3D12Device9::CreateShaderCacheSession`
+/// ABI (`this`, `pDesc`, `riid`, `ppvSession`); the trailing two stack parameters are unread.
+/// Xbox-origin devices use the observed console command-list extension call shape with two
+/// stack arguments (`riid`, `ppCommandList`).
+pub type ID3D12DeviceSlot73Fn = unsafe extern "win64" fn(
+    *mut c_void,
+    *const c_void,
+    *const c_void,
+    *mut c_void,
+    *const GUID,
+    *mut *mut c_void,
+) -> HRESULT;
 
 /// `ID3D12Device` Win64 COM vtable: the canonical 80-slot public `ID3D12Device11` prefix
 /// (slots 0..=79) followed by the nyxia-owned 64-slot Xbox discovery region (slots 80..=143).
@@ -488,13 +504,9 @@ pub struct ID3D12DeviceVtbl {
         *mut u64,
         *mut u64,
     ),
-    /// `ID3D12Device9::CreateShaderCacheSession` (slot 73, both device origins).
-    pub create_shader_cache_session: unsafe extern "win64" fn(
-        *mut c_void,
-        *const D3D12_SHADER_CACHE_SESSION_DESC,
-        *const GUID,
-        *mut *mut c_void,
-    ) -> HRESULT,
+    /// `ID3D12Device9::CreateShaderCacheSession` (slot 73, Windows origin) /
+    /// observed console command-list extension (slot 73, Xbox origin).
+    pub create_shader_cache_session: ID3D12DeviceSlot73Fn,
     /// `ID3D12Device9::ShaderCacheControl` (slot 74, `E_NOTIMPL` stub).
     pub shader_cache_control: unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> HRESULT,
     /// `ID3D12Device9::CreateCommandQueue1` (slot 75, `E_NOTIMPL` stub).
@@ -580,7 +592,7 @@ impl ComImpl for DeviceState {
 pub type ID3D12Device = ComObject<ID3D12DeviceVtbl, DeviceState>;
 
 macro_rules! device_vtbl {
-    ($slot48:ident) => {
+    ($slot48:ident, $slot73:ident) => {
         ID3D12DeviceVtbl {
             unknown: unknown_vtbl::<ID3D12DeviceVtbl, DeviceState>(),
             get_private_data: stub_get_private_data,
@@ -655,7 +667,7 @@ macro_rules! device_vtbl {
             create_sampler_feedback_unordered_access_view:
                 dev_create_sampler_feedback_unordered_access_view,
             get_copyable_footprints1: dev_get_copyable_footprints1,
-            create_shader_cache_session: dev_create_shader_cache_session,
+            create_shader_cache_session: $slot73,
             shader_cache_control: dev_shader_cache_control,
             create_command_queue1: dev_create_command_queue1,
             create_committed_resource3: dev_create_committed_resource3,
@@ -667,8 +679,14 @@ macro_rules! device_vtbl {
     };
 }
 
-static DEVICE_VTBL: ID3D12DeviceVtbl = device_vtbl!(dev_open_existing_heap_from_address);
-static XBOX_DEVICE_VTBL: ID3D12DeviceVtbl = device_vtbl!(dev_xbox_create_command_queue_x);
+static DEVICE_VTBL: ID3D12DeviceVtbl = device_vtbl!(
+    dev_open_existing_heap_from_address,
+    dev_create_shader_cache_session
+);
+static XBOX_DEVICE_VTBL: ID3D12DeviceVtbl = device_vtbl!(
+    dev_xbox_create_command_queue_x,
+    dev_xbox_create_command_list_x
+);
 
 /// Create a new `ID3D12Device` COM object backed by `host`.
 pub fn create_device(host: Arc<dyn HostGpu>) -> ComPtr<ID3D12Device> {
@@ -1183,6 +1201,9 @@ unsafe extern "win64" fn dev_check_feature_support(
             S_OK
         }
         D3D12_FEATURE_SHADER_CACHE => {
+            if dev.state.device_origin != DeviceOrigin::Windows {
+                return E_INVALIDARG;
+            }
             if size != std::mem::size_of::<D3D12_FEATURE_DATA_SHADER_CACHE>() {
                 return E_INVALIDARG;
             }
@@ -2287,25 +2308,136 @@ struct CreateShaderCacheSessionTrace {
     riid: Option<GUID>,
 }
 
-/// `ID3D12Device9::CreateShaderCacheSession` (slot 73, both device origins).
+/// `ID3D12Device9::CreateShaderCacheSession` (slot 73, Windows-origin public Windows ABI).
 ///
+/// The public Windows call supplies only the first four registers (`this`, `pDesc`, `riid`,
+/// `ppvSession`); the trailing console-extension stack parameters are unused on this path.
 /// Reads `pDesc` and `riid` at most once each after pointer/device validation and never
 /// dereferences `this` unless it is a live registered device.
 unsafe extern "win64" fn dev_create_shader_cache_session(
     this: *mut c_void,
-    desc: *const D3D12_SHADER_CACHE_SESSION_DESC,
-    riid: *const GUID,
-    ppv_session: *mut *mut c_void,
+    desc: *const c_void,
+    riid: *const c_void,
+    ppv_session: *mut c_void,
+    _console_riid: *const GUID,
+    _console_out: *mut *mut c_void,
 ) -> HRESULT {
     let mut trace = CreateShaderCacheSessionTrace {
         desc: None,
         riid: None,
     };
-    // SAFETY: Same pointer contract as this thunk; validation happens inside.
-    let hr =
-        unsafe { create_shader_cache_session_inner(this, desc, riid, ppv_session, &mut trace) };
+    // SAFETY: Windows-origin slot 73 passes the public four-register argument layout.
+    let hr = unsafe {
+        create_shader_cache_session_inner(
+            this,
+            desc.cast::<D3D12_SHADER_CACHE_SESSION_DESC>(),
+            riid.cast::<GUID>(),
+            ppv_session.cast::<*mut c_void>(),
+            &mut trace,
+        )
+    };
     trace_create_shader_cache_session(this, trace.desc, trace.riid, hr);
     hr
+}
+
+struct XboxCreateCommandListTrace {
+    ty: Option<D3D12_COMMAND_LIST_TYPE>,
+    riid: Option<GUID>,
+}
+
+/// Console-origin `ID3D12Device` slot-73 command-list creation extension (`CreateCommandListX`).
+///
+/// Observed live slot-73 Win64 layout: `rcx = this`, `rdx = console descriptor pointer whose
+/// first little-endian `u32` is the [`D3D12_COMMAND_LIST_TYPE`]`, `r8 = ID3D12CommandAllocator`,
+/// `r9 = optional initial ID3D12PipelineState`, stack arg 5 = `REFIID riid`, stack arg 6 =
+/// `void **ppCommandList`. Only the first four bytes of the descriptor are read (unaligned);
+/// `allocator` and `initial_state` are passed through without dereferencing by this handler.
+unsafe extern "win64" fn dev_xbox_create_command_list_x(
+    this: *mut c_void,
+    desc: *const c_void,
+    allocator: *const c_void,
+    initial_state: *mut c_void,
+    riid: *const GUID,
+    pp_command_list: *mut *mut c_void,
+) -> HRESULT {
+    let mut trace = XboxCreateCommandListTrace {
+        ty: None,
+        riid: None,
+    };
+    // SAFETY: Same pointer contract as this thunk; validation happens inside.
+    let hr = unsafe {
+        xbox_create_command_list_x_inner(
+            this,
+            desc,
+            allocator,
+            initial_state,
+            riid,
+            pp_command_list,
+            &mut trace,
+        )
+    };
+    trace_xbox_create_command_list(this, trace.ty, trace.riid, hr);
+    hr
+}
+
+unsafe fn xbox_create_command_list_x_inner(
+    this: *mut c_void,
+    desc: *const c_void,
+    allocator: *const c_void,
+    initial_state: *mut c_void,
+    riid: *const GUID,
+    pp_command_list: *mut *mut c_void,
+    trace: &mut XboxCreateCommandListTrace,
+) -> HRESULT {
+    trace_device_slot(73, "CreateCommandListX", this);
+    if pp_command_list.is_null() {
+        return E_POINTER;
+    }
+    if (pp_command_list as usize) % align_of::<*mut c_void>() != 0 {
+        return E_INVALIDARG;
+    }
+    // SAFETY: `pp_command_list` is non-null and aligned; zero the out pointer once on every path.
+    unsafe { *pp_command_list = std::ptr::null_mut() };
+    if desc.is_null() || allocator.is_null() {
+        return E_INVALIDARG;
+    }
+    if !is_active_device(this) {
+        return E_INVALIDARG;
+    }
+    // SAFETY: `is_active_device(this)` confirmed a live registered `ID3D12Device` pointer.
+    let Some(dev) = (unsafe { ID3D12Device::from_raw(this) }) else {
+        return E_INVALIDARG;
+    };
+    // SAFETY: Caller passes a readable console descriptor; only the first word is read unaligned.
+    let ty = unsafe { std::ptr::read_unaligned(desc.cast::<D3D12_COMMAND_LIST_TYPE>()) };
+    trace.ty = Some(ty);
+    let riid_copy: Option<GUID> = if riid.is_null() {
+        None
+    } else {
+        // SAFETY: Caller passes a readable GUID when `riid` is non-null.
+        Some(unsafe { std::ptr::read_unaligned(riid) })
+    };
+    trace.riid = riid_copy;
+    let Ok(command_list) = new_command_list(
+        Arc::clone(&dev.state.host),
+        Arc::clone(&dev.state.descriptors),
+        Arc::clone(&dev.state.buffer_addrs),
+        ty,
+        initial_state,
+    ) else {
+        return E_FAIL;
+    };
+    let mapped_riid: Option<GUID> = match riid_copy {
+        Some(guid) if guid == IID_ID3D12_XBOX_GRAPHICS_COMMAND_LIST => {
+            Some(IID_ID3D12GRAPHICS_COMMAND_LIST)
+        }
+        other => other,
+    };
+    let riid_ptr: *const GUID = match mapped_riid.as_ref() {
+        Some(guid) => guid as *const GUID,
+        None => std::ptr::null(),
+    };
+    return_com_interface(command_list, riid_ptr, pp_command_list)
 }
 
 unsafe fn create_shader_cache_session_inner(

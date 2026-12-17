@@ -12,21 +12,25 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use crate::com::{
     DXGI_ERROR_DEVICE_REMOVED, E_FAIL, E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, E_OUTOFMEMORY,
-    E_POINTER, GUID, HRESULT, IID_ID3D12COMMAND_ALLOCATOR, IID_ID3D12COMMAND_LIST,
-    IID_ID3D12COMMAND_QUEUE, IID_ID3D12DESCRIPTOR_HEAP, IID_ID3D12DEVICE, IID_ID3D12DEVICE_CHILD,
-    IID_ID3D12DEVICE1, IID_ID3D12DEVICE2, IID_ID3D12DEVICE3, IID_ID3D12DEVICE4, IID_ID3D12DEVICE5,
-    IID_ID3D12DEVICE6, IID_ID3D12DEVICE7, IID_ID3D12DEVICE8, IID_ID3D12DEVICE9, IID_ID3D12DEVICE10,
-    IID_ID3D12DEVICE11, IID_ID3D12FENCE, IID_ID3D12GRAPHICS_COMMAND_LIST, IID_ID3D12HEAP,
-    IID_ID3D12OBJECT, IID_ID3D12PAGEABLE, IID_ID3D12PIPELINE_STATE, IID_ID3D12RESOURCE,
-    IID_ID3D12ROOT_SIGNATURE, IID_ID3D12SHADER_CACHE_SESSION, IID_ID3DBLOB, IID_IDXGI_ADAPTER,
-    IID_IDXGI_ADAPTER1, IID_IDXGI_DEVICE_SUB_OBJECT, IID_IDXGI_FACTORY, IID_IDXGI_FACTORY1,
-    IID_IDXGI_FACTORY2, IID_IDXGI_FACTORY3, IID_IDXGI_FACTORY4, IID_IDXGI_OBJECT,
-    IID_IDXGI_SWAP_CHAIN, IID_IDXGI_SWAP_CHAIN1, IID_IDXGI_SWAP_CHAIN2, IID_IDXGI_SWAP_CHAIN3,
-    IID_IUNKNOWN, S_FALSE, S_OK,
+    E_POINTER, GUID, HRESULT, IID_ID3D12_XBOX_GRAPHICS_COMMAND_LIST, IID_ID3D12COMMAND_ALLOCATOR,
+    IID_ID3D12COMMAND_LIST, IID_ID3D12COMMAND_QUEUE, IID_ID3D12DESCRIPTOR_HEAP, IID_ID3D12DEVICE,
+    IID_ID3D12DEVICE_CHILD, IID_ID3D12DEVICE1, IID_ID3D12DEVICE2, IID_ID3D12DEVICE3,
+    IID_ID3D12DEVICE4, IID_ID3D12DEVICE5, IID_ID3D12DEVICE6, IID_ID3D12DEVICE7, IID_ID3D12DEVICE8,
+    IID_ID3D12DEVICE9, IID_ID3D12DEVICE10, IID_ID3D12DEVICE11, IID_ID3D12FENCE,
+    IID_ID3D12GRAPHICS_COMMAND_LIST, IID_ID3D12HEAP, IID_ID3D12OBJECT, IID_ID3D12PAGEABLE,
+    IID_ID3D12PIPELINE_STATE, IID_ID3D12RESOURCE, IID_ID3D12ROOT_SIGNATURE,
+    IID_ID3D12SHADER_CACHE_SESSION, IID_ID3DBLOB, IID_IDXGI_ADAPTER, IID_IDXGI_ADAPTER1,
+    IID_IDXGI_DEVICE_SUB_OBJECT, IID_IDXGI_FACTORY, IID_IDXGI_FACTORY1, IID_IDXGI_FACTORY2,
+    IID_IDXGI_FACTORY3, IID_IDXGI_FACTORY4, IID_IDXGI_OBJECT, IID_IDXGI_SWAP_CHAIN,
+    IID_IDXGI_SWAP_CHAIN1, IID_IDXGI_SWAP_CHAIN2, IID_IDXGI_SWAP_CHAIN3, IID_IUNKNOWN, S_FALSE,
+    S_OK,
 };
 use crate::dxgi::DXGI_ERROR_NOT_FOUND;
 use crate::exports::GuestVirtualAllocation;
-use crate::types::{D3D12_COMMAND_QUEUE_DESC, D3D12_HEAP_DESC, D3D12_SHADER_CACHE_SESSION_DESC};
+use crate::types::{
+    D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_QUEUE_DESC, D3D12_HEAP_DESC,
+    D3D12_SHADER_CACHE_SESSION_DESC,
+};
 
 /// Number of public `ID3D12Device11` vtable slots (0..=79).
 const PUBLIC_DEVICE_SLOT_COUNT: u32 = 80;
@@ -120,6 +124,7 @@ pub fn iid_name(iid: &GUID) -> Option<&'static str> {
         IID_ID3D12PIPELINE_STATE => "ID3D12PipelineState",
         IID_ID3D12HEAP => "ID3D12Heap",
         IID_ID3D12SHADER_CACHE_SESSION => "ID3D12ShaderCacheSession",
+        IID_ID3D12_XBOX_GRAPHICS_COMMAND_LIST => "ID3D12GraphicsCommandListX",
         IID_ID3DBLOB => "ID3DBlob",
         IID_IDXGI_OBJECT => "IDXGIObject",
         IID_IDXGI_DEVICE_SUB_OBJECT => "IDXGIDeviceSubObject",
@@ -319,6 +324,57 @@ pub fn trace_create_shader_cache_session(
     eprintln!(
         "{}",
         format_create_shader_cache_session_trace(this, desc, riid, hr)
+    );
+}
+
+/// Format one Xbox-origin `CreateCommandListX` trace line.
+///
+/// `this` is an opaque pointer; `list_type` is the first `D3D12_COMMAND_LIST_TYPE` word parsed
+/// from the observed console descriptor, and `riid` is the already-copied interface IID.
+#[must_use]
+pub fn format_xbox_create_command_list_trace(
+    this: *mut c_void,
+    list_type: Option<D3D12_COMMAND_LIST_TYPE>,
+    riid: Option<GUID>,
+    hr: HRESULT,
+) -> String {
+    let type_desc = match list_type {
+        Some(ty) => format!("type={ty}"),
+        None => "type=none".to_string(),
+    };
+    let riid_desc = match riid {
+        Some(guid) => format!(
+            "riid={} bytes={}",
+            format_iid(Some(&guid)),
+            format_iid_bytes(Some(guid_to_bytes(&guid)))
+        ),
+        None => "riid=null".to_string(),
+    };
+    format!(
+        "[nyxia-d3d12] CreateCommandListX(this={this:p}, {type_desc}, {riid_desc}) -> hr={}",
+        format_hr(hr)
+    )
+}
+
+/// Emit one Xbox-origin `CreateCommandListX` trace line (capped at 64 per process).
+///
+/// The disabled path returns before formatting, touching atomics, or allocating.
+pub fn trace_xbox_create_command_list(
+    this: *mut c_void,
+    list_type: Option<D3D12_COMMAND_LIST_TYPE>,
+    riid: Option<GUID>,
+    hr: HRESULT,
+) {
+    if !d3d12_trace_enabled() {
+        return;
+    }
+    static EMITTED: AtomicU32 = AtomicU32::new(0);
+    if EMITTED.fetch_add(1, Ordering::Relaxed) >= 64 {
+        return;
+    }
+    eprintln!(
+        "{}",
+        format_xbox_create_command_list_trace(this, list_type, riid, hr)
     );
 }
 
@@ -654,6 +710,31 @@ mod tests {
         assert_eq!(
             iid_name(&IID_ID3D12SHADER_CACHE_SESSION),
             Some("ID3D12ShaderCacheSession")
+        );
+    }
+
+    #[test]
+    fn xbox_create_command_list_trace_formats_type_riid_and_missing_paths() {
+        let this = 0x2000usize as *mut c_void;
+        let line = format_xbox_create_command_list_trace(
+            this,
+            Some(2),
+            Some(IID_ID3D12GRAPHICS_COMMAND_LIST),
+            S_OK,
+        );
+        assert_eq!(
+            line,
+            "[nyxia-d3d12] CreateCommandListX(this=0x2000, type=2, riid=ID3D12GraphicsCommandList {5b160d0f-ac1b-4185-8ba8-b3ae42a5a455} bytes=0f0d165b1bac85418ba8b3ae42a5a455) -> hr=0x00000000 (S_OK)"
+        );
+        let none_line =
+            format_xbox_create_command_list_trace(std::ptr::null_mut(), None, None, E_INVALIDARG);
+        assert_eq!(
+            none_line,
+            "[nyxia-d3d12] CreateCommandListX(this=0x0, type=none, riid=null) -> hr=0x80070057 (E_INVALIDARG)"
+        );
+        assert_eq!(
+            iid_name(&IID_ID3D12_XBOX_GRAPHICS_COMMAND_LIST),
+            Some("ID3D12GraphicsCommandListX")
         );
     }
 

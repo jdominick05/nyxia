@@ -1,5 +1,7 @@
-//! Clean-room synthetic tests for M8K: `ID3D12Device9::CreateShaderCacheSession` (slot 73),
-//! the minimal `ID3D12ShaderCacheSession` COM object, shader-cache feature support, and tracing.
+//! Clean-room synthetic tests for M8K: `ID3D12Device9::CreateShaderCacheSession` (slot 73,
+//! Windows-origin public ABI), the minimal `ID3D12ShaderCacheSession` COM object, the
+//! Xbox-origin slot-73 console `CreateCommandListX` extension, shader-cache feature support,
+//! and tracing.
 //!
 //! All descriptors, GUIDs, and buffers are synthetic; no third-party or title data is used.
 
@@ -11,10 +13,13 @@ use std::sync::atomic::Ordering;
 use gantry_host_api::HostGpu;
 use gantry_host_api::mock::MockHost;
 
+use nyxia_d3d12::cmdlist::ID3D12GraphicsCommandList;
 use nyxia_d3d12::com::{
-    E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, E_POINTER, GUID, HRESULT, IID_ID3D12DEVICE_CHILD,
-    IID_ID3D12DEVICE11, IID_ID3D12HEAP, IID_ID3D12OBJECT, IID_ID3D12PAGEABLE,
-    IID_ID3D12SHADER_CACHE_SESSION, IID_IUNKNOWN, IUnknownVtbl, S_OK,
+    E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, E_POINTER, GUID, HRESULT,
+    IID_ID3D12_XBOX_GRAPHICS_COMMAND_LIST, IID_ID3D12COMMAND_ALLOCATOR, IID_ID3D12COMMAND_LIST,
+    IID_ID3D12DEVICE_CHILD, IID_ID3D12DEVICE11, IID_ID3D12GRAPHICS_COMMAND_LIST, IID_ID3D12HEAP,
+    IID_ID3D12OBJECT, IID_ID3D12PAGEABLE, IID_ID3D12SHADER_CACHE_SESSION, IID_IUNKNOWN,
+    IUnknownVtbl, S_OK,
 };
 use nyxia_d3d12::device::ID3D12Device;
 use nyxia_d3d12::dxgi::DXGI_ERROR_NOT_FOUND;
@@ -24,10 +29,12 @@ use nyxia_d3d12::shader_cache::{
 };
 use nyxia_d3d12::trace::{
     format_create_shader_cache_session_trace, format_guid, format_iid, format_iid_bytes,
-    guid_to_bytes, iid_name, trace_create_shader_cache_session,
+    format_xbox_create_command_list_trace, guid_to_bytes, iid_name,
+    trace_create_shader_cache_session, trace_xbox_create_command_list,
 };
 use nyxia_d3d12::types::{
-    D3D12_FEATURE, D3D12_FEATURE_DATA_SHADER_CACHE, D3D12_FEATURE_SHADER_CACHE,
+    D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_FEATURE,
+    D3D12_FEATURE_DATA_SHADER_CACHE, D3D12_FEATURE_SHADER_CACHE,
     D3D12_SHADER_CACHE_FLAG_DRIVER_VERSIONED, D3D12_SHADER_CACHE_FLAG_NONE,
     D3D12_SHADER_CACHE_FLAG_USE_WORKING_DIR, D3D12_SHADER_CACHE_MODE_DISK,
     D3D12_SHADER_CACHE_MODE_MEMORY, D3D12_SHADER_CACHE_SESSION_DESC,
@@ -96,11 +103,24 @@ type StoreValueFn =
     unsafe extern "win64" fn(*mut c_void, *const c_void, u32, *const c_void, u32) -> HRESULT;
 type GetDescFn =
     unsafe extern "win64" fn(*mut c_void, *mut c_void) -> *mut D3D12_SHADER_CACHE_SESSION_DESC;
+type XboxCreateCommandListXFn = unsafe extern "win64" fn(
+    *mut c_void,
+    *const c_void,
+    *const c_void,
+    *mut c_void,
+    *const GUID,
+    *mut *mut c_void,
+) -> HRESULT;
 
 #[repr(C, align(8))]
 struct GuardedDesc {
     value: D3D12_SHADER_CACHE_SESSION_DESC,
     trailing: [u8; 16],
+}
+
+#[repr(C, align(8))]
+struct XboxCommandListDesc {
+    words: [u32; 4],
 }
 
 #[repr(C, align(8))]
@@ -138,9 +158,48 @@ fn create_device_ptr(origin: TestOrigin) -> *mut c_void {
 }
 
 fn create_session_fn(dev_ptr: *mut c_void) -> CreateShaderCacheSessionFn {
-    // SAFETY: `dev_ptr` is a live `ID3D12Device` COM pointer.
+    // SAFETY: `dev_ptr` is a live `ID3D12Device` COM pointer whose slot 73 is the public
+    // Windows-origin `CreateShaderCacheSession` four-register ABI.
     let dev = unsafe { &*(dev_ptr as *const ID3D12Device) };
-    unsafe { (*dev.vtbl).create_shader_cache_session }
+    let slot = unsafe { (*dev.vtbl).create_shader_cache_session };
+    unsafe { transmute(slot) }
+}
+
+fn xbox_create_command_list_fn(dev_ptr: *mut c_void) -> XboxCreateCommandListXFn {
+    // SAFETY: `dev_ptr` is a live Xbox-origin `ID3D12Device` COM pointer whose slot 73 is the
+    // observed console `CreateCommandListX` six-argument ABI.
+    let dev = unsafe { &*(dev_ptr as *const ID3D12Device) };
+    let slot = unsafe { (*dev.vtbl).create_shader_cache_session };
+    unsafe { transmute(slot) }
+}
+
+fn create_allocator_ptr(dev_ptr: *mut c_void, ty: u32) -> *mut c_void {
+    // SAFETY: `dev_ptr` is a live `ID3D12Device` COM pointer and `alloc` is writable storage.
+    let dev = unsafe { &*(dev_ptr as *const ID3D12Device) };
+    let mut alloc: *mut c_void = std::ptr::null_mut();
+    let hr = unsafe {
+        ((*dev.vtbl).create_command_allocator)(
+            dev_ptr,
+            ty,
+            &IID_ID3D12COMMAND_ALLOCATOR,
+            &mut alloc,
+        )
+    };
+    assert_eq!(hr, S_OK);
+    assert!(!alloc.is_null());
+    alloc
+}
+
+fn command_list_ref_count(ptr: *mut c_void) -> u32 {
+    // SAFETY: `ptr` is a live `ID3D12GraphicsCommandList` COM pointer.
+    let list = unsafe { &*(ptr as *const ID3D12GraphicsCommandList) };
+    list.ref_count()
+}
+
+fn command_list_type(ptr: *mut c_void) -> u32 {
+    // SAFETY: `ptr` is a live `ID3D12GraphicsCommandList` COM pointer.
+    let list = unsafe { &*(ptr as *const ID3D12GraphicsCommandList) };
+    unsafe { ((*list.vtbl).get_type)(ptr) }
 }
 
 fn raw_dev_vtbl(dev_ptr: *mut c_void) -> *const usize {
@@ -402,8 +461,8 @@ fn constants_layout_and_iid_match_public_sdk() {
 }
 
 #[test]
-fn create_session_succeeds_on_windows_and_xbox_origins() {
-    for origin in [TestOrigin::Windows, TestOrigin::Xbox] {
+fn create_session_succeeds_on_windows_origin() {
+    for origin in [TestOrigin::Windows] {
         let dev_ptr = create_device_ptr(origin);
         let create = create_session_fn(dev_ptr);
         let desc = desc_memory();
@@ -491,7 +550,7 @@ fn create_session_succeeds_on_windows_and_xbox_origins() {
 
 #[test]
 fn create_session_validation_output_zeroing_and_riid_conventions() {
-    for origin in [TestOrigin::Windows, TestOrigin::Xbox] {
+    for origin in [TestOrigin::Windows] {
         let dev_ptr = create_device_ptr(origin);
         let create = create_session_fn(dev_ptr);
         let desc = desc_memory();
@@ -681,7 +740,7 @@ fn create_session_validation_output_zeroing_and_riid_conventions() {
 
 #[test]
 fn session_get_desc_roundtrips_both_sret_orders_and_refuses_unsafe_targets() {
-    for origin in [TestOrigin::Windows, TestOrigin::Xbox] {
+    for origin in [TestOrigin::Windows] {
         let dev_ptr = create_device_ptr(origin);
         let create = create_session_fn(dev_ptr);
         let desc = desc_disk();
@@ -796,7 +855,7 @@ fn session_get_desc_roundtrips_both_sret_orders_and_refuses_unsafe_targets() {
 
 #[test]
 fn session_find_store_two_call_pattern_and_error_codes() {
-    for origin in [TestOrigin::Windows, TestOrigin::Xbox] {
+    for origin in [TestOrigin::Windows] {
         let dev_ptr = create_device_ptr(origin);
         let create = create_session_fn(dev_ptr);
         let mut desc = desc_memory();
@@ -1149,7 +1208,7 @@ fn session_find_store_two_call_pattern_and_error_codes() {
 
 #[test]
 fn session_store_value_cache_full_defaults_and_huge_size_guards() {
-    for origin in [TestOrigin::Windows, TestOrigin::Xbox] {
+    for origin in [TestOrigin::Windows] {
         let dev_ptr = create_device_ptr(origin);
         let create = create_session_fn(dev_ptr);
 
@@ -1300,7 +1359,7 @@ fn session_store_value_cache_full_defaults_and_huge_size_guards() {
 
 #[test]
 fn session_set_delete_on_destroy_and_stub_methods_are_safe() {
-    for origin in [TestOrigin::Windows, TestOrigin::Xbox] {
+    for origin in [TestOrigin::Windows] {
         let dev_ptr = create_device_ptr(origin);
         let create = create_session_fn(dev_ptr);
         let desc = desc_memory();
@@ -1426,7 +1485,8 @@ fn session_set_delete_on_destroy_and_stub_methods_are_safe() {
 
 #[test]
 fn check_feature_support_shader_cache_and_remaining_slot74_stub() {
-    for origin in [TestOrigin::Windows, TestOrigin::Xbox] {
+    // Windows-origin devices keep the public shader-cache feature arm.
+    for origin in [TestOrigin::Windows] {
         let dev_ptr = create_device_ptr(origin);
         let mut data = D3D12_FEATURE_DATA_SHADER_CACHE {
             support_flags: 0xFFFF_FFFF,
@@ -1490,7 +1550,7 @@ fn check_feature_support_shader_cache_and_remaining_slot74_stub() {
             E_NOTIMPL
         );
 
-        // Slot 73 raw pointer equals the public field pointer and is non-null on both origins.
+        // Slot 73 raw pointer equals the public field pointer and is non-null.
         let slot73 = unsafe { *raw_vtbl.add(73) };
         let field_73 = {
             // SAFETY: `dev_ptr` is a live `ID3D12Device` COM pointer.
@@ -1502,6 +1562,318 @@ fn check_feature_support_shader_cache_and_remaining_slot74_stub() {
 
         assert_eq!(unsafe { com_release(dev_ptr) }, 0);
     }
+
+    // Xbox-origin devices route slot 73 to the console handler; the public Windows
+    // shader-cache feature arm is not advertised there.
+    let dev_ptr = create_device_ptr(TestOrigin::Xbox);
+    let mut data = D3D12_FEATURE_DATA_SHADER_CACHE {
+        support_flags: 0xFFFF_FFFF,
+    };
+    assert_eq!(
+        check_feature_support(
+            dev_ptr,
+            D3D12_FEATURE_SHADER_CACHE,
+            std::ptr::from_mut(&mut data).cast(),
+            size_of::<D3D12_FEATURE_DATA_SHADER_CACHE>() as u32,
+        ),
+        E_INVALIDARG
+    );
+    assert_eq!(data.support_flags, 0xFFFF_FFFF);
+    assert_eq!(
+        check_feature_support(dev_ptr, D3D12_FEATURE_SHADER_CACHE, std::ptr::null_mut(), 4,),
+        E_INVALIDARG
+    );
+    let mut unknown = D3D12_FEATURE_DATA_SHADER_CACHE {
+        support_flags: 0xABCD,
+    };
+    assert_eq!(
+        check_feature_support(dev_ptr, 9999, std::ptr::from_mut(&mut unknown).cast(), 4,),
+        E_INVALIDARG
+    );
+    assert_eq!(unknown.support_flags, 0xABCD);
+    let raw_vtbl = raw_dev_vtbl(dev_ptr);
+    type HrSlotFn = unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> HRESULT;
+    let slot74: HrSlotFn = unsafe { transmute(*raw_vtbl.add(74)) };
+    assert_eq!(
+        unsafe { slot74(dev_ptr, usize::MAX, usize::MAX - 1, 0x7FFF_FFFF_FFFF_FFFF) },
+        E_NOTIMPL
+    );
+    assert_eq!(unsafe { slot74(std::ptr::null_mut(), 0, 0, 0) }, E_NOTIMPL);
+    assert_eq!(unsafe { com_release(dev_ptr) }, 0);
+}
+
+#[test]
+fn xbox_slot73_create_command_list_x_returns_queryable_list() {
+    let dev_ptr = create_device_ptr(TestOrigin::Xbox);
+    let create = xbox_create_command_list_fn(dev_ptr);
+    let allocator = create_allocator_ptr(dev_ptr, D3D12_COMMAND_LIST_TYPE_COMPUTE);
+    let desc = XboxCommandListDesc {
+        words: [D3D12_COMMAND_LIST_TYPE_COMPUTE, 0x11, 0x22, 0x33],
+    };
+    let mut list_ptr = 0x1234usize as *mut c_void;
+    let hr = unsafe {
+        create(
+            dev_ptr,
+            std::ptr::from_ref(&desc).cast::<c_void>(),
+            allocator as *const c_void,
+            std::ptr::null_mut(),
+            &IID_ID3D12_XBOX_GRAPHICS_COMMAND_LIST,
+            &mut list_ptr,
+        )
+    };
+    assert_eq!(hr, S_OK);
+    assert!(!list_ptr.is_null());
+    assert_ne!(list_ptr, 0x1234usize as *mut c_void);
+    assert_eq!(command_list_ref_count(list_ptr), 1);
+    assert_eq!(command_list_type(list_ptr), D3D12_COMMAND_LIST_TYPE_COMPUTE);
+
+    for iid in [
+        IID_ID3D12_XBOX_GRAPHICS_COMMAND_LIST,
+        IID_ID3D12GRAPHICS_COMMAND_LIST,
+        IID_ID3D12COMMAND_LIST,
+        IID_ID3D12OBJECT,
+        IID_ID3D12DEVICE_CHILD,
+        IID_IUNKNOWN,
+    ] {
+        let mut qi_out = 0x9999usize as *mut c_void;
+        assert_eq!(com_qi(list_ptr, &iid, &mut qi_out), S_OK);
+        assert_eq!(qi_out, list_ptr);
+        assert_eq!(command_list_ref_count(list_ptr), 2);
+        assert_eq!(unsafe { com_release(qi_out) }, 1);
+        assert_eq!(command_list_ref_count(list_ptr), 1);
+    }
+    for iid in [bogus_guid(), IID_ID3D12HEAP, IID_ID3D12SHADER_CACHE_SESSION] {
+        let mut qi_out = 0x9999usize as *mut c_void;
+        assert_eq!(com_qi(list_ptr, &iid, &mut qi_out), E_NOINTERFACE);
+        assert!(qi_out.is_null());
+        assert_eq!(command_list_ref_count(list_ptr), 1);
+    }
+
+    // Raw vtable slot 73 typed dispatch with DIRECT type and null riid -> raw pointer convention.
+    let raw_vtbl = raw_dev_vtbl(dev_ptr);
+    let raw_create: XboxCreateCommandListXFn = unsafe { transmute(*raw_vtbl.add(73)) };
+    let desc_direct = XboxCommandListDesc {
+        words: [D3D12_COMMAND_LIST_TYPE_DIRECT, 0, 0, 0],
+    };
+    let mut raw_list = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            raw_create(
+                dev_ptr,
+                std::ptr::from_ref(&desc_direct).cast::<c_void>(),
+                allocator as *const c_void,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                &mut raw_list,
+            )
+        },
+        S_OK
+    );
+    assert!(!raw_list.is_null());
+    assert_eq!(command_list_ref_count(raw_list), 1);
+    assert_eq!(command_list_type(raw_list), D3D12_COMMAND_LIST_TYPE_DIRECT);
+    assert_eq!(unsafe { com_release(raw_list) }, 0);
+
+    // Unsupported riid -> E_NOINTERFACE, zeroed output, local list dropped; next create succeeds.
+    let mut failed = 0x5555usize as *mut c_void;
+    assert_eq!(
+        unsafe {
+            create(
+                dev_ptr,
+                std::ptr::from_ref(&desc).cast::<c_void>(),
+                allocator as *const c_void,
+                std::ptr::null_mut(),
+                &bogus_guid(),
+                &mut failed,
+            )
+        },
+        E_NOINTERFACE
+    );
+    assert!(failed.is_null());
+    let mut ok_list = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            create(
+                dev_ptr,
+                std::ptr::from_ref(&desc).cast::<c_void>(),
+                allocator as *const c_void,
+                std::ptr::null_mut(),
+                &IID_ID3D12GRAPHICS_COMMAND_LIST,
+                &mut ok_list,
+            )
+        },
+        S_OK
+    );
+    assert!(!ok_list.is_null());
+    assert_eq!(unsafe { com_release(ok_list) }, 0);
+
+    assert_eq!(unsafe { com_release(list_ptr) }, 0);
+    assert_eq!(unsafe { com_release(allocator) }, 0);
+    assert_eq!(unsafe { com_release(dev_ptr) }, 0);
+}
+
+#[test]
+fn xbox_slot73_create_command_list_x_validation_and_origin_dispatch() {
+    let xbox_dev = create_device_ptr(TestOrigin::Xbox);
+    let xbox_create = xbox_create_command_list_fn(xbox_dev);
+    let allocator = create_allocator_ptr(xbox_dev, D3D12_COMMAND_LIST_TYPE_DIRECT);
+    let desc = XboxCommandListDesc {
+        words: [D3D12_COMMAND_LIST_TYPE_DIRECT, 0, 0, 0],
+    };
+
+    // Null ppCommandList -> E_POINTER before any other argument is read.
+    assert_eq!(
+        unsafe {
+            xbox_create(
+                xbox_dev,
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null_mut(),
+            )
+        },
+        E_POINTER
+    );
+
+    // Misaligned ppCommandList -> E_INVALIDARG and no write.
+    let mut guard = GuardedBytes([0xA5u8; 32]);
+    let misaligned = unsafe { guard.0.as_mut_ptr().add(1).cast::<*mut c_void>() };
+    assert_eq!(
+        unsafe {
+            xbox_create(
+                xbox_dev,
+                std::ptr::from_ref(&desc).cast::<c_void>(),
+                allocator as *const c_void,
+                std::ptr::null_mut(),
+                &IID_ID3D12GRAPHICS_COMMAND_LIST,
+                misaligned,
+            )
+        },
+        E_INVALIDARG
+    );
+    assert!(guard.0.iter().all(|&b| b == 0xA5));
+
+    // Null descriptor or null allocator -> E_INVALIDARG and zeroed output.
+    let mut out = 0x7777usize as *mut c_void;
+    assert_eq!(
+        unsafe {
+            xbox_create(
+                xbox_dev,
+                std::ptr::null(),
+                allocator as *const c_void,
+                std::ptr::null_mut(),
+                &IID_ID3D12GRAPHICS_COMMAND_LIST,
+                &mut out,
+            )
+        },
+        E_INVALIDARG
+    );
+    assert!(out.is_null());
+    let mut out = 0x7777usize as *mut c_void;
+    assert_eq!(
+        unsafe {
+            xbox_create(
+                xbox_dev,
+                std::ptr::from_ref(&desc).cast::<c_void>(),
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                &IID_ID3D12GRAPHICS_COMMAND_LIST,
+                &mut out,
+            )
+        },
+        E_INVALIDARG
+    );
+    assert!(out.is_null());
+
+    // Null/fabricated this with sentinel pointer arguments: never dereferenced.
+    let sentinel_desc = 0x1001usize as *const c_void;
+    let sentinel_alloc = 0x2002usize as *const c_void;
+    let sentinel_riid = 0x3003usize as *const GUID;
+    let mut out = 0x7777usize as *mut c_void;
+    assert_eq!(
+        unsafe {
+            xbox_create(
+                std::ptr::null_mut(),
+                sentinel_desc,
+                sentinel_alloc,
+                std::ptr::null_mut(),
+                sentinel_riid,
+                &mut out,
+            )
+        },
+        E_INVALIDARG
+    );
+    assert!(out.is_null());
+    let mut out = 0x7777usize as *mut c_void;
+    assert_eq!(
+        unsafe {
+            xbox_create(
+                0x1001_0000usize as *mut c_void,
+                sentinel_desc,
+                sentinel_alloc,
+                std::ptr::null_mut(),
+                sentinel_riid,
+                &mut out,
+            )
+        },
+        E_INVALIDARG
+    );
+    assert!(out.is_null());
+
+    // Misaligned descriptor pointer is read unaligned (only the first type word).
+    let mut desc_buf = GuardedBytes([0xA5u8; 64]);
+    unsafe {
+        std::ptr::write_unaligned(
+            desc_buf.0.as_mut_ptr().add(1).cast::<u32>(),
+            D3D12_COMMAND_LIST_TYPE_COMPUTE,
+        );
+    }
+    let misaligned_desc = unsafe { desc_buf.0.as_ptr().add(1).cast::<c_void>() };
+    let mut list = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            xbox_create(
+                xbox_dev,
+                misaligned_desc,
+                allocator as *const c_void,
+                std::ptr::null_mut(),
+                &IID_ID3D12GRAPHICS_COMMAND_LIST,
+                &mut list,
+            )
+        },
+        S_OK
+    );
+    assert!(!list.is_null());
+    assert_eq!(command_list_type(list), D3D12_COMMAND_LIST_TYPE_COMPUTE);
+    assert_eq!(unsafe { com_release(list) }, 0);
+    assert_eq!(desc_buf.0[0], 0xA5);
+    assert!(desc_buf.0[5..].iter().all(|&b| b == 0xA5));
+
+    // Wrong-origin dispatch: a Windows-origin device slot 73 is the public
+    // CreateShaderCacheSession handler, not the console six-argument handler. Calling it with
+    // the console register layout hits null ppvSession (R9) -> E_POINTER without side effects.
+    let win_dev = create_device_ptr(TestOrigin::Windows);
+    let win_console_abi = xbox_create_command_list_fn(win_dev);
+    let mut win_out = 0x7777usize as *mut c_void;
+    assert_eq!(
+        unsafe {
+            win_console_abi(
+                win_dev,
+                std::ptr::from_ref(&desc).cast::<c_void>(),
+                allocator as *const c_void,
+                std::ptr::null_mut(),
+                &IID_ID3D12GRAPHICS_COMMAND_LIST,
+                &mut win_out,
+            )
+        },
+        E_POINTER
+    );
+    assert_eq!(win_out, 0x7777usize as *mut c_void);
+    assert_eq!(unsafe { com_release(win_dev) }, 0);
+
+    assert_eq!(unsafe { com_release(allocator) }, 0);
+    assert_eq!(unsafe { com_release(xbox_dev) }, 0);
 }
 
 #[test]
@@ -1546,4 +1918,27 @@ fn trace_formatter_integration() {
         iid_name(&IID_ID3D12SHADER_CACHE_SESSION),
         Some("ID3D12ShaderCacheSession")
     );
+    assert_eq!(
+        iid_name(&IID_ID3D12_XBOX_GRAPHICS_COMMAND_LIST),
+        Some("ID3D12GraphicsCommandListX")
+    );
+
+    let xbox_this = 0x2000usize as *mut c_void;
+    let xbox_line = format_xbox_create_command_list_trace(
+        xbox_this,
+        Some(D3D12_COMMAND_LIST_TYPE_COMPUTE),
+        Some(IID_ID3D12_XBOX_GRAPHICS_COMMAND_LIST),
+        S_OK,
+    );
+    assert_eq!(
+        xbox_line,
+        "[nyxia-d3d12] CreateCommandListX(this=0x2000, type=2, riid=ID3D12GraphicsCommandListX {c3827890-4024-474c-98cf-645b51dc4874} bytes=907882c324404c4798cf645b51dc4874) -> hr=0x00000000 (S_OK)"
+    );
+    let xbox_none =
+        format_xbox_create_command_list_trace(std::ptr::null_mut(), None, None, E_INVALIDARG);
+    assert_eq!(
+        xbox_none,
+        "[nyxia-d3d12] CreateCommandListX(this=0x0, type=none, riid=null) -> hr=0x80070057 (E_INVALIDARG)"
+    );
+    trace_xbox_create_command_list(std::ptr::null_mut(), None, None, E_INVALIDARG);
 }
