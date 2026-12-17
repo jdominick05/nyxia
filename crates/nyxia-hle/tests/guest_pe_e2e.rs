@@ -404,6 +404,7 @@ fn szvd_layered_vfs_pe32_plus_rebased_wx_and_native_x86_64_e2e() {
         LoadOptions {
             force_rebase: true,
             allow_stub_missing: false,
+            ..LoadOptions::default()
         },
     )
     .unwrap();
@@ -1151,6 +1152,7 @@ fn multi_module_szvd_dll_tls_threads_sync_heap_xinput_e2e() {
                 Some(LoadOptions {
                     force_rebase: true,
                     allow_stub_missing: false,
+                    ..LoadOptions::default()
                 }),
             )
         }

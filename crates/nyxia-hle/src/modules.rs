@@ -12,6 +12,7 @@ use crate::exports::{ExportKey, ExportRegistry, normalize_module_name};
 use crate::kernel::translate_guest_path;
 use crate::loader::{LoadOptions, LoadedImage, PeLoader};
 use crate::pe::{ExportSymbol, ImportModule, ImportSymbol, PeImage};
+use crate::seh::{self, SehRegistrationGuard};
 use crate::tls::{
     DLL_PROCESS_ATTACH, DLL_PROCESS_DETACH, DLL_THREAD_ATTACH, DLL_THREAD_DETACH,
     count_tls_callbacks_in_pe,
@@ -24,12 +25,17 @@ const HOST_MODULE_STRIDE: usize = 0x0001_0000;
 #[derive(Debug)]
 struct LoadedModuleRecord {
     canonical_name: String,
+    // Drop `seh_guard` before `image` so `RtlDeleteFunctionTable` runs before `VirtualFree`.
+    _seh_guard: Option<SehRegistrationGuard>,
     image: Arc<LoadedImage>,
     dependencies: Vec<String>,
+    vfs_dir: Option<String>,
     ref_count: usize,
     is_dll: bool,
     runtime_function_count: usize,
     attached: bool,
+    run_tls_on_detach: bool,
+    run_dll_main_on_detach: bool,
     attaching: bool,
     detaching: bool,
 }
@@ -277,23 +283,202 @@ impl ModuleManager {
         guest_path_or_name: &str,
         options: Option<LoadOptions>,
     ) -> HleResult<Arc<LoadedImage>> {
+        // SAFETY: caller guarantees mapped guest init code is valid Win64 code.
+        unsafe { self.load_module_with_flags(vfs, memory, guest_path_or_name, options, true, true) }
+    }
+
+    /// Boot an executable and its eager guest DLL dependencies from `vfs` into a
+    /// managed [`LiveBootSession`] with RAII `.pdata` registration and clean teardown.
+    ///
+    /// # Safety
+    ///
+    /// If `options.invoke_tls_callbacks` or `options.invoke_dll_main` is `true`,
+    /// loaded guest `DllMain` and TLS callback code must be valid `extern "win64"`
+    /// machine code for the active [`KernelContext`](crate::KernelContext) on the calling thread.
+    pub unsafe fn boot_from_vfs(
+        self: &Arc<Self>,
+        vfs: &dyn TitleVfs,
+        memory: &Arc<dyn HostMemory>,
+        entry_path: &str,
+        options: BootOptions,
+    ) -> HleResult<LiveBootSession> {
+        let mut load_opts = options.load_options;
+        load_opts.resolve_delay_imports =
+            options.resolve_delay_imports || options.load_options.resolve_delay_imports;
+
+        // SAFETY: caller guarantees mapped guest init code is valid Win64 code when enabled.
+        let entry_image = unsafe {
+            self.load_module_with_flags(
+                vfs,
+                memory,
+                entry_path,
+                Some(load_opts),
+                options.invoke_tls_callbacks,
+                options.invoke_dll_main,
+            )?
+        };
+        let loaded_module_names = self.load_order();
+        Ok(LiveBootSession {
+            module_manager: Arc::clone(self),
+            entry_image,
+            loaded_module_names,
+            shutdown_done: false,
+        })
+    }
+
+    /// Resolve PE32+ delay-load imports (`DataDirectory[13]`) for an already-loaded guest
+    /// module, recursively loading any missing VFS sibling DLLs and patching the delay IAT.
+    ///
+    /// # Safety
+    ///
+    /// Any newly loaded delay-load sibling DLLs must have valid Win64 `DllMain` and
+    /// static TLS callback code for the active [`KernelContext`](crate::KernelContext).
+    pub unsafe fn resolve_delay_imports_for_module(
+        &self,
+        vfs: &dyn TitleVfs,
+        memory: &Arc<dyn HostMemory>,
+        module_name_or_path: &str,
+        options: Option<LoadOptions>,
+    ) -> HleResult<usize> {
+        // SAFETY: caller guarantees mapped guest init code is valid Win64 code.
+        unsafe {
+            self.resolve_delay_imports_for_module_with_flags(
+                vfs,
+                memory,
+                module_name_or_path,
+                options,
+                true,
+                true,
+            )
+        }
+    }
+
+    unsafe fn resolve_delay_imports_for_module_with_flags(
+        &self,
+        vfs: &dyn TitleVfs,
+        memory: &Arc<dyn HostMemory>,
+        module_name_or_path: &str,
+        options: Option<LoadOptions>,
+        invoke_tls: bool,
+        invoke_dll_main: bool,
+    ) -> HleResult<usize> {
+        let canonical = normalize_module_name(file_name_part(module_name_or_path));
+        let (image, vfs_dir, default_opts) = {
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let rec = guard.modules.get(&canonical).ok_or_else(|| {
+                HleError::InvalidArgument(format!(
+                    "module '{module_name_or_path}' is not currently loaded"
+                ))
+            })?;
+            (
+                Arc::clone(&rec.image),
+                rec.vfs_dir.clone(),
+                guard.default_options,
+            )
+        };
+        let opts = options.unwrap_or(default_opts);
+        if image.pe().delay_imports.is_empty() {
+            return Ok(0);
+        }
+
+        let inner_opts = LoadOptions {
+            resolve_delay_imports: false,
+            ..opts
+        };
+        for dimp in &image.pe().delay_imports {
+            let needs_load = {
+                let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                dimp.entries.iter().any(|e| {
+                    guard
+                        .combined_exports
+                        .resolve(&dimp.name, &e.symbol)
+                        .is_none()
+                })
+            };
+            if needs_load {
+                // SAFETY: caller guarantees mapped guest init code is valid Win64 code when enabled.
+                match unsafe {
+                    self.load_module_with_caller_dir(
+                        vfs,
+                        memory,
+                        &dimp.name,
+                        vfs_dir.as_deref(),
+                        Some(inner_opts),
+                        invoke_tls,
+                        invoke_dll_main,
+                    )
+                } {
+                    Ok(_) => {}
+                    Err(HleError::Vfs(VfsError::NotFound(_))) if opts.allow_stub_missing => {}
+                    Err(err) => return Err(err),
+                }
+            }
+        }
+
+        let exports_snapshot = self.combined_exports();
+        image.patch_delay_imports(&exports_snapshot, opts.allow_stub_missing)
+    }
+
+    unsafe fn load_module_with_flags(
+        &self,
+        vfs: &dyn TitleVfs,
+        memory: &Arc<dyn HostMemory>,
+        guest_path_or_name: &str,
+        options: Option<LoadOptions>,
+        invoke_tls: bool,
+        invoke_dll_main: bool,
+    ) -> HleResult<Arc<LoadedImage>> {
+        // SAFETY: caller guarantees mapped guest init code is valid Win64 code when enabled.
+        unsafe {
+            self.load_module_with_caller_dir(
+                vfs,
+                memory,
+                guest_path_or_name,
+                None,
+                options,
+                invoke_tls,
+                invoke_dll_main,
+            )
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn load_module_with_caller_dir(
+        &self,
+        vfs: &dyn TitleVfs,
+        memory: &Arc<dyn HostMemory>,
+        guest_path_or_name: &str,
+        caller_dir: Option<&str>,
+        options: Option<LoadOptions>,
+        invoke_tls: bool,
+        invoke_dll_main: bool,
+    ) -> HleResult<Arc<LoadedImage>> {
         let mut newly_loaded = Vec::new();
         let mut incremented_existing = Vec::new();
+        let opts = options.unwrap_or_else(|| {
+            self.state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .default_options
+        });
+        let eager_opts = LoadOptions {
+            resolve_delay_imports: false,
+            ..opts
+        };
         let root_image = {
             let _load_guard = self.load_lock.lock().unwrap_or_else(|e| e.into_inner());
-            let (search_dirs, default_opts) = {
+            let search_dirs = {
                 let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                (guard.search_dirs.clone(), guard.default_options)
+                guard.search_dirs.clone()
             };
-            let opts = options.unwrap_or(default_opts);
             let mut stack = Vec::new();
             match self.load_recursive(
                 vfs,
                 memory,
                 guest_path_or_name,
-                None,
+                caller_dir,
                 &search_dirs,
-                opts,
+                eager_opts,
                 true,
                 &mut stack,
                 &mut newly_loaded,
@@ -323,11 +508,16 @@ impl ModuleManager {
                 rec.attaching = true;
             }
 
-            // SAFETY: caller guarantees mapped TLS callbacks and DllMain are valid Win64 code.
+            // SAFETY: caller guarantees mapped TLS callbacks and DllMain are valid Win64 code when enabled.
             let attach_res = unsafe {
-                match image.run_tls_callbacks(DLL_PROCESS_ATTACH) {
-                    Ok(_) => {
-                        if is_dll {
+                let tls_res = if invoke_tls {
+                    image.run_tls_callbacks(DLL_PROCESS_ATTACH).map(|_| ())
+                } else {
+                    Ok(())
+                };
+                match tls_res {
+                    Ok(()) => {
+                        if invoke_dll_main && is_dll {
                             image.call_dll_main(DLL_PROCESS_ATTACH, 0)
                         } else {
                             Ok(true)
@@ -343,6 +533,8 @@ impl ModuleManager {
                     if let Some(rec) = guard.modules.get_mut(canonical) {
                         rec.attaching = false;
                         rec.attached = true;
+                        rec.run_tls_on_detach = invoke_tls;
+                        rec.run_dll_main_on_detach = invoke_dll_main && is_dll;
                     }
                 }
                 Ok(false) | Err(_) => {
@@ -361,6 +553,26 @@ impl ModuleManager {
             }
         }
 
+        if opts.resolve_delay_imports {
+            for (canonical, _, _) in &newly_loaded {
+                // SAFETY: caller guarantees mapped guest init code is valid Win64 code when enabled.
+                if let Err(err) = unsafe {
+                    self.resolve_delay_imports_for_module_with_flags(
+                        vfs,
+                        memory,
+                        canonical,
+                        Some(opts),
+                        invoke_tls,
+                        invoke_dll_main,
+                    )
+                } {
+                    // SAFETY: caller guarantees mapped teardown callbacks are valid Win64 code.
+                    unsafe { self.rollback_batch(&newly_loaded, &incremented_existing) };
+                    return Err(err);
+                }
+            }
+        }
+
         Ok(root_image)
     }
 
@@ -371,26 +583,30 @@ impl ModuleManager {
         newly_loaded: &[(String, Arc<LoadedImage>, bool)],
         incremented_existing: &[String],
     ) {
-        let to_detach: Vec<(Arc<LoadedImage>, bool)> = {
+        let to_detach: Vec<(Arc<LoadedImage>, bool, bool)> = {
             let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             newly_loaded
                 .iter()
                 .rev()
-                .filter_map(|(name, img, is_dll)| {
-                    guard
-                        .modules
-                        .get(name)
-                        .filter(|r| r.attached)
-                        .map(|_| (Arc::clone(img), *is_dll))
+                .filter_map(|(name, img, _)| {
+                    guard.modules.get(name).filter(|r| r.attached).map(|r| {
+                        (
+                            Arc::clone(img),
+                            r.run_tls_on_detach,
+                            r.run_dll_main_on_detach,
+                        )
+                    })
                 })
                 .collect()
         };
 
-        for (image, is_dll) in to_detach {
+        for (image, run_tls, run_dll_main) in to_detach {
             // SAFETY: caller guarantees mapped teardown callbacks are valid Win64 code.
             unsafe {
-                let _ = image.run_tls_callbacks(DLL_PROCESS_DETACH);
-                if is_dll {
+                if run_tls {
+                    let _ = image.run_tls_callbacks(DLL_PROCESS_DETACH);
+                }
+                if run_dll_main {
                     let _ = image.call_dll_main(DLL_PROCESS_DETACH, 0);
                 }
             }
@@ -534,6 +750,7 @@ impl ModuleManager {
         )?);
         let is_dll = image.pe().is_dll();
         let runtime_function_count = image.runtime_function_count();
+        let seh_guard = seh::register_loaded_image(&image);
 
         {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -544,12 +761,16 @@ impl ModuleManager {
                 canonical.clone(),
                 LoadedModuleRecord {
                     canonical_name: canonical.clone(),
+                    _seh_guard: Some(seh_guard),
                     image: Arc::clone(&image),
                     dependencies: loaded_deps,
+                    vfs_dir: this_dir.map(str::to_string),
                     ref_count: 1,
                     is_dll,
                     runtime_function_count,
                     attached: false,
+                    run_tls_on_detach: false,
+                    run_dll_main_on_detach: false,
                     attaching: false,
                     detaching: false,
                 },
@@ -588,7 +809,7 @@ impl ModuleManager {
 
         // Collect modules reaching ref_count == 0 (in parent-before-child detach order)
         // while keeping them registered (and marked `detaching`) during DLL_PROCESS_DETACH.
-        let to_detach: Vec<(String, Arc<LoadedImage>, bool, bool)> = {
+        let to_detach: Vec<(String, Arc<LoadedImage>, bool, bool, bool)> = {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let mut pending = vec![key];
             let mut detaching = Vec::new();
@@ -603,7 +824,13 @@ impl ModuleManager {
                 if rec.ref_count == 0 {
                     rec.detaching = true;
                     let deps = rec.dependencies.clone();
-                    detaching.push((cur_key, Arc::clone(&rec.image), rec.is_dll, rec.attached));
+                    detaching.push((
+                        cur_key,
+                        Arc::clone(&rec.image),
+                        rec.attached,
+                        rec.run_tls_on_detach,
+                        rec.run_dll_main_on_detach,
+                    ));
                     for dep in deps {
                         pending.push(dep);
                     }
@@ -612,12 +839,14 @@ impl ModuleManager {
             detaching
         };
 
-        for (_, image, is_dll, attached) in &to_detach {
+        for (_, image, attached, run_tls, run_dll_main) in &to_detach {
             if *attached {
                 // SAFETY: caller guarantees mapped TLS callbacks and DllMain are valid Win64 code.
                 unsafe {
-                    let _ = image.run_tls_callbacks(DLL_PROCESS_DETACH);
-                    if *is_dll {
+                    if *run_tls {
+                        let _ = image.run_tls_callbacks(DLL_PROCESS_DETACH);
+                    }
+                    if *run_dll_main {
                         let _ = image.call_dll_main(DLL_PROCESS_DETACH, 0);
                     }
                 }
@@ -626,7 +855,7 @@ impl ModuleManager {
 
         if !to_detach.is_empty() {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            for (name, _, _, _) in &to_detach {
+            for (name, _, _, _, _) in &to_detach {
                 guard.modules.remove(name);
                 guard.load_order.retain(|n| n != name);
                 if guard.primary_module.as_deref() == Some(name.as_str()) {
@@ -671,27 +900,33 @@ impl ModuleManager {
     ///
     /// Mapped `DllMain` and static TLS callbacks must be valid Win64 machine code.
     pub unsafe fn detach_all(&self) {
-        let records: Vec<(Arc<LoadedImage>, bool, bool)> = {
+        let records: Vec<(Arc<LoadedImage>, bool, bool, bool)> = {
             let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             guard
                 .load_order
                 .iter()
                 .rev()
                 .filter_map(|name| {
-                    guard
-                        .modules
-                        .get(name)
-                        .map(|rec| (Arc::clone(&rec.image), rec.is_dll, rec.attached))
+                    guard.modules.get(name).map(|rec| {
+                        (
+                            Arc::clone(&rec.image),
+                            rec.attached,
+                            rec.run_tls_on_detach,
+                            rec.run_dll_main_on_detach,
+                        )
+                    })
                 })
                 .collect()
         };
 
-        for (image, is_dll, attached) in records {
+        for (image, attached, run_tls, run_dll_main) in records {
             if attached {
                 // SAFETY: caller guarantees mapped TLS callbacks and DllMain are valid Win64 code.
                 unsafe {
-                    let _ = image.run_tls_callbacks(DLL_PROCESS_DETACH);
-                    if is_dll {
+                    if run_tls {
+                        let _ = image.run_tls_callbacks(DLL_PROCESS_DETACH);
+                    }
+                    if run_dll_main {
                         let _ = image.call_dll_main(DLL_PROCESS_DETACH, 0);
                     }
                 }
@@ -703,6 +938,109 @@ impl ModuleManager {
         guard.modules.clear();
         guard.primary_module = None;
         guard.combined_exports = guard.base_exports.clone();
+    }
+}
+
+/// Options controlling [`ModuleManager::boot_from_vfs`] and [`LiveBootSession`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BootOptions {
+    /// Resolve PE32+ delay-load imports (`DataDirectory[13]`) after eager loading.
+    pub resolve_delay_imports: bool,
+    /// Invoke static PE TLS callbacks (`DLL_PROCESS_ATTACH` / `DLL_PROCESS_DETACH`).
+    pub invoke_tls_callbacks: bool,
+    /// Invoke `DllMain(DLL_PROCESS_ATTACH)` / `DllMain(DLL_PROCESS_DETACH)` for loaded DLLs.
+    pub invoke_dll_main: bool,
+    /// Underlying [`LoadOptions`] passed to [`PeLoader`].
+    pub load_options: LoadOptions,
+}
+
+impl Default for BootOptions {
+    fn default() -> Self {
+        Self {
+            resolve_delay_imports: false,
+            invoke_tls_callbacks: true,
+            invoke_dll_main: true,
+            load_options: LoadOptions::default(),
+        }
+    }
+}
+
+/// RAII live multi-module Win64 boot session produced by [`ModuleManager::boot_from_vfs`].
+///
+/// Keeps all mapped guest images, `.pdata` / span registrations, and `DllMain`
+/// attachments alive until [`LiveBootSession::shutdown`] or [`Drop`], at which
+/// point `DLL_PROCESS_DETACH` runs in reverse topological order and all `.pdata`
+/// registrations are cleanly released without double-detach.
+#[derive(Debug)]
+pub struct LiveBootSession {
+    module_manager: Arc<ModuleManager>,
+    entry_image: Arc<LoadedImage>,
+    loaded_module_names: Vec<String>,
+    shutdown_done: bool,
+}
+
+impl LiveBootSession {
+    /// Runtime entry point virtual address (`base + AddressOfEntryPoint`) if non-zero.
+    #[must_use]
+    pub fn entry_point_va(&self) -> Option<usize> {
+        if self.entry_image.entry_point_rva() == 0 {
+            None
+        } else {
+            Some(self.entry_image.entry_point_ptr())
+        }
+    }
+
+    /// Mapped base address (`HMODULE`) of the entry executable.
+    #[must_use]
+    pub fn entry_module_base(&self) -> usize {
+        self.entry_image.base()
+    }
+
+    /// Mapped [`LoadedImage`] of the entry executable.
+    #[must_use]
+    pub const fn entry_image(&self) -> &Arc<LoadedImage> {
+        &self.entry_image
+    }
+
+    /// Canonical names of guest modules loaded at boot in topological order.
+    #[must_use]
+    pub fn loaded_module_names(&self) -> &[String] {
+        &self.loaded_module_names
+    }
+
+    /// Total number of `.pdata` `RUNTIME_FUNCTION` entries registered by this session.
+    #[must_use]
+    pub fn registered_pdata_entries(&self) -> usize {
+        if self.shutdown_done {
+            0
+        } else {
+            self.module_manager.total_runtime_functions()
+        }
+    }
+
+    /// Underlying [`ModuleManager`] managing this live boot session.
+    #[must_use]
+    pub const fn module_manager(&self) -> &Arc<ModuleManager> {
+        &self.module_manager
+    }
+
+    /// Detach all modules in reverse topological order and release `.pdata` spans.
+    ///
+    /// Idempotent: calling `shutdown()` multiple times or dropping afterward will
+    /// not double-detach.
+    pub fn shutdown(&mut self) {
+        if !self.shutdown_done {
+            self.shutdown_done = true;
+            // SAFETY: `boot_from_vfs` caller guaranteed guest init/detach code is valid Win64
+            // whenever `invoke_tls_callbacks` or `invoke_dll_main` was enabled.
+            unsafe { self.module_manager.detach_all() };
+        }
+    }
+}
+
+impl Drop for LiveBootSession {
+    fn drop(&mut self) {
+        self.shutdown();
     }
 }
 

@@ -22,6 +22,8 @@ pub struct LoadOptions {
     /// Allow unresolved IAT entries to be zero-stubbed instead of returning
     /// [`HleError::UnresolvedImport`]. Intended for diagnostics only.
     pub allow_stub_missing: bool,
+    /// Resolve PE32+ delay-load imports (`DataDirectory[13]`) at load time.
+    pub resolve_delay_imports: bool,
 }
 
 /// Owned mapped PE32+ image in [`HostMemory`].
@@ -192,6 +194,92 @@ impl LoadedImage {
         // SAFETY: caller guarantees TLS callbacks are valid executable Win64 functions.
         unsafe { tls::run_tls_callbacks(&self.pe, self.base(), reason) }
     }
+
+    /// Resolve and patch PE32+ delay-load IAT (`DataDirectory[13]`) slots in this mapped
+    /// image against `exports`.
+    ///
+    /// Temporarily transitions non-writable pages containing delay IAT slots to
+    /// [`MemoryProtection::ReadWrite`] and restores their original W^X protections afterward.
+    pub fn patch_delay_imports(
+        &self,
+        exports: &ExportRegistry,
+        allow_stub_missing: bool,
+    ) -> HleResult<usize> {
+        if self.pe.delay_imports.is_empty() {
+            return Ok(0);
+        }
+        if !allow_stub_missing {
+            let unresolved = exports.find_unresolved(&self.pe.delay_imports);
+            if let Some((module, symbol)) = unresolved.into_iter().next() {
+                return Err(HleError::UnresolvedImport { module, symbol });
+            }
+        }
+        let region_ref = self.region.as_ref().ok_or_else(|| {
+            HleError::BoundsViolation("cannot patch delay imports on unmapped image".into())
+        })?;
+        let base = self.base();
+        let image_size = self.image_size();
+        let mut resolved = 0usize;
+
+        for module in &self.pe.delay_imports {
+            for entry in &module.entries {
+                let iat_rva = entry.iat_rva as usize;
+                if iat_rva.checked_add(8).is_none_or(|end| end > image_size) {
+                    return Err(HleError::BoundsViolation(format!(
+                        "delay IAT RVA {iat_rva:#x} exceeds SizeOfImage {image_size:#x}"
+                    )));
+                }
+                let value = match exports.resolve(&module.name, &entry.symbol) {
+                    Some(addr) => {
+                        resolved += 1;
+                        addr as u64
+                    }
+                    None => 0u64,
+                };
+
+                let start_page = iat_rva / self.page_size;
+                let end_page = (iat_rva + 7) / self.page_size;
+                let needs_protect = (start_page..=end_page).any(|p| {
+                    !matches!(
+                        self.page_protections.get(p).copied(),
+                        Some(MemoryProtection::ReadWrite | MemoryProtection::ExecuteReadWrite)
+                    )
+                });
+
+                if needs_protect {
+                    self.memory.protect(
+                        region_ref,
+                        start_page * self.page_size,
+                        (end_page - start_page + 1) * self.page_size,
+                        MemoryProtection::ReadWrite,
+                    )?;
+                }
+
+                // SAFETY: `iat_rva + 8 <= image_size` and affected pages are writable.
+                unsafe {
+                    std::ptr::write_unaligned((base + iat_rva) as *mut u64, value);
+                }
+
+                if needs_protect {
+                    for page_idx in start_page..=end_page {
+                        let orig_prot = self
+                            .page_protections
+                            .get(page_idx)
+                            .copied()
+                            .unwrap_or(MemoryProtection::ReadOnly);
+                        self.memory.protect(
+                            region_ref,
+                            page_idx * self.page_size,
+                            self.page_size,
+                            orig_prot,
+                        )?;
+                    }
+                }
+            }
+        }
+
+        Ok(resolved)
+    }
 }
 
 impl Drop for LoadedImage {
@@ -247,6 +335,13 @@ impl PeLoader {
         if !unresolved.is_empty() && !options.allow_stub_missing {
             let (module, symbol) = unresolved.into_iter().next().unwrap();
             return Err(HleError::UnresolvedImport { module, symbol });
+        }
+        if options.resolve_delay_imports && !options.allow_stub_missing {
+            let unresolved_delay = exports.find_unresolved(&pe.delay_imports);
+            if !unresolved_delay.is_empty() {
+                let (module, symbol) = unresolved_delay.into_iter().next().unwrap();
+                return Err(HleError::UnresolvedImport { module, symbol });
+            }
         }
 
         let page_size = memory.page_size();
@@ -387,6 +482,21 @@ impl PeLoader {
         }
         loaded.resolved_imports = resolved;
         loaded.stubbed_imports = stubbed;
+
+        if options.resolve_delay_imports {
+            for module in &loaded.pe.delay_imports {
+                for entry in &module.entries {
+                    let slot_addr = base + entry.iat_rva as usize;
+                    let value = exports
+                        .resolve(&module.name, &entry.symbol)
+                        .map_or(0u64, |addr| addr as u64);
+                    // SAFETY: `PeImage::parse` validated `entry.iat_rva + 8 <= SizeOfImage`.
+                    unsafe {
+                        std::ptr::write_unaligned(slot_addr as *mut u64, value);
+                    }
+                }
+            }
+        }
 
         // 5. Apply per-page W^X protections across headers and sections.
         let page_prots = compute_page_protections(&loaded.pe, commit_size, page_size);
