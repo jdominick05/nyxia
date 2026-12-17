@@ -9,6 +9,7 @@
 
 mod artwork;
 mod bench;
+mod boot_cli;
 mod config;
 mod demo3d;
 mod ffx_ffi;
@@ -49,11 +50,11 @@ struct Cli {
     #[arg(long = "homebrew-3d-demo")]
     homebrew_3d_demo: bool,
 
-    /// Run the bundled 9-page `nyxia-bench.szvd` GPU capability benchmark headlessly.
+    /// Run the bundled `nyxia-bench.szvd` GPU capability benchmark headlessly.
     #[arg(long)]
     bench: bool,
 
-    /// Benchmark page for `--bench` (`compute|raster3d|textures|temporal|io|bvh-rt|dxil-sm6|fsr4-fg|xbox-gdk|all`).
+    /// Benchmark page slug for `--bench` (or `all`).
     #[arg(long, default_value = "all", value_name = "PAGE")]
     page: String,
 
@@ -96,6 +97,14 @@ struct Cli {
     /// Audit PE32+ imports for a raw .exe/.dll file or a .szvd virtual disk and exit.
     #[arg(long = "audit-imports", value_name = "PATH")]
     audit_imports: Option<PathBuf>,
+
+    /// Validate multi-module PE32+ loader readiness (LaunchPlan) for a .szvd virtual disk without executing guest code.
+    #[arg(long = "dry-run-boot", value_name = "PATH")]
+    dry_run_boot: Option<PathBuf>,
+
+    /// Override entry executable VFS path for --dry-run-boot.
+    #[arg(long, value_name = "VFS_PATH")]
+    entry: Option<String>,
 }
 
 fn main() -> Result<()> {
@@ -145,53 +154,18 @@ fn main() -> Result<()> {
     }
 
     if let Some(path) = cli.audit_imports {
-        let report = run_audit_imports(&path)?;
+        let report = boot_cli::run_audit_imports(&path)?;
+        print!("{report}");
+        return Ok(());
+    }
+
+    if let Some(path) = cli.dry_run_boot {
+        let report = boot_cli::run_dry_run_boot(&path, cli.entry.as_deref())?;
         print!("{report}");
         return Ok(());
     }
 
     run_gui()
-}
-
-fn build_full_hle_registry() -> nyxia_hle::ExportRegistry {
-    let mut registry = nyxia_hle::ExportRegistry::new();
-    nyxia_hle::register_kernel_exports(&mut registry);
-    for &(module, symbol, addr) in nyxia_d3d12::d3d12_export_table() {
-        registry.register_fn(module, symbol, addr);
-    }
-    registry
-}
-
-fn run_audit_imports(path: &std::path::Path) -> Result<String> {
-    let registry = build_full_hle_registry();
-    let is_szvd = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("szvd"));
-    if is_szvd {
-        let vfs = nyxia_vfs::SzvdReader::open(path)
-            .map_err(|e| anyhow::anyhow!("open .szvd '{}': {e}", path.display()))?;
-        let audit = nyxia_hle::audit_vfs_imports(&vfs, &registry)
-            .map_err(|e| anyhow::anyhow!("audit .szvd '{}': {e}", path.display()))?;
-        let mut out = String::new();
-        out.push_str(&format!(
-            "SZVD Import Audit: {} ({} executable(s), {} bundled sibling DLL(s))\n",
-            path.display(),
-            audit.executables.len(),
-            audit.sibling_dlls.len()
-        ));
-        for exe in &audit.executables {
-            out.push_str(&exe.format_report());
-        }
-        Ok(out)
-    } else {
-        let bytes = std::fs::read(path)
-            .map_err(|e| anyhow::anyhow!("read PE '{}': {e}", path.display()))?;
-        let label = path.display().to_string();
-        let audit = nyxia_hle::audit_pe_imports_with_registry(&bytes, &registry, Some(&label))
-            .map_err(|e| anyhow::anyhow!("audit PE '{}': {e}", path.display()))?;
-        Ok(audit.format_report())
-    }
 }
 
 fn validate_cli(cli: &Cli) -> Result<()> {
@@ -201,10 +175,11 @@ fn validate_cli(cli: &Cli) -> Result<()> {
         + u8::from(cli.bench)
         + u8::from(cli.export_bench.is_some())
         + u8::from(cli.dump_ui_png.is_some())
-        + u8::from(cli.audit_imports.is_some());
+        + u8::from(cli.audit_imports.is_some())
+        + u8::from(cli.dry_run_boot.is_some());
     if modes > 1 {
         bail!(
-            "--smoke, --homebrew-demo, --homebrew-3d-demo, --bench, --export-bench, --dump-ui-png, and --audit-imports are mutually exclusive"
+            "--smoke, --homebrew-demo, --homebrew-3d-demo, --bench, --export-bench, --dump-ui-png, --audit-imports, and --dry-run-boot are mutually exclusive"
         );
     }
 
@@ -227,6 +202,10 @@ fn validate_cli(cli: &Cli) -> Result<()> {
         bail!("--dump-dir and --json-report require --bench");
     }
 
+    if cli.entry.is_some() && cli.dry_run_boot.is_none() {
+        bail!("--entry requires --dry-run-boot");
+    }
+
     Ok(())
 }
 
@@ -247,6 +226,42 @@ mod tests {
     fn cli_rejects_mutually_exclusive_modes() {
         let cli = Cli::parse_from(["nyxia-app", "--smoke", "--dump-ui-png", "out"]);
         assert!(validate_cli(&cli).is_err());
+
+        let cli = Cli::parse_from([
+            "nyxia-app",
+            "--dry-run-boot",
+            "title.szvd",
+            "--audit-imports",
+            "title.szvd",
+        ]);
+        assert!(validate_cli(&cli).is_err());
+
+        let cli = Cli::parse_from(["nyxia-app", "--dry-run-boot", "title.szvd", "--smoke"]);
+        assert!(validate_cli(&cli).is_err());
+    }
+
+    #[test]
+    fn cli_rejects_entry_without_dry_run_boot() {
+        let cli = Cli::parse_from(["nyxia-app", "--entry", "game.exe"]);
+        assert!(validate_cli(&cli).is_err());
+
+        let cli = Cli::parse_from([
+            "nyxia-app",
+            "--audit-imports",
+            "title.szvd",
+            "--entry",
+            "game.exe",
+        ]);
+        assert!(validate_cli(&cli).is_err());
+
+        let cli = Cli::parse_from([
+            "nyxia-app",
+            "--dry-run-boot",
+            "title.szvd",
+            "--entry",
+            "game.exe",
+        ]);
+        assert!(validate_cli(&cli).is_ok());
     }
 
     #[test]
@@ -303,16 +318,17 @@ mod tests {
 
         let raw_exe = src_dir.join("sample.exe");
         std::fs::write(&raw_exe, &pe).unwrap();
-        let raw_report = run_audit_imports(&raw_exe).unwrap();
+        let raw_report = boot_cli::run_audit_imports(&raw_exe).unwrap();
         assert!(raw_report.contains("PE32+ Import Audit:"));
         assert!(raw_report.contains("0 DLL(s), 0 total import(s)"));
 
         let szvd_path = tmp.join("sample.szvd");
         SzvdWriter::pack_dir(&src_dir, &szvd_path, SzvdOptions::default()).unwrap();
 
-        let szvd_report = run_audit_imports(&szvd_path).unwrap();
+        let szvd_report = boot_cli::run_audit_imports(&szvd_path).unwrap();
         assert!(szvd_report.contains("SZVD Import Audit:"));
         assert!(szvd_report.contains("1 executable(s), 0 bundled sibling DLL(s)"));
+        assert!(szvd_report.contains("None (0 missing)"));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
