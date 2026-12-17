@@ -12,6 +12,7 @@ mod bench;
 mod config;
 mod demo3d;
 mod ffx_ffi;
+mod gpu_upscale;
 mod headless_png;
 mod jobs;
 mod library;
