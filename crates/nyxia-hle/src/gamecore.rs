@@ -626,6 +626,7 @@ static GAME_INPUT_READING_VTBL: IGameInputReadingVtbl = IGameInputReadingVtbl {
 /// `game_input` must be a valid writable pointer to receive `IGameInput*`.
 pub unsafe extern "win64" fn win64_game_input_create(game_input: *mut *mut c_void) -> i32 {
     if game_input.is_null() {
+        crate::trace::record_hle_call(format!("GameInputCreate(gameInput=0x0) -> {E_POINTER:#x}"));
         return E_POINTER;
     }
     let obj = Box::new(GameInputObject {
@@ -634,8 +635,13 @@ pub unsafe extern "win64" fn win64_game_input_create(game_input: *mut *mut c_voi
         focus_policy: AtomicU32::new(0),
         registered_tokens: Mutex::new(HashSet::new()),
     });
+    let ptr = Box::into_raw(obj) as *mut c_void;
     // SAFETY: `game_input` is non-null.
-    unsafe { *game_input = Box::into_raw(obj) as *mut c_void };
+    unsafe { *game_input = ptr };
+    crate::trace::record_hle_call(format!(
+        "GameInputCreate(gameInput={:#x}) -> S_OK ({:#x})",
+        game_input as usize, ptr as usize
+    ));
     S_OK
 }
 

@@ -2,6 +2,7 @@
 //! export forwarder resolver, and `DllMain` / static TLS lifecycle manager.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use nyxia_os::HostMemory;
@@ -15,7 +16,8 @@ use crate::pe::{ExportSymbol, ImportModule, ImportSymbol, PeImage};
 use crate::seh::{self, SehRegistrationGuard};
 use crate::tls::{
     DLL_PROCESS_ATTACH, DLL_PROCESS_DETACH, DLL_THREAD_ATTACH, DLL_THREAD_DETACH,
-    count_tls_callbacks_in_pe,
+    GUEST_STATIC_TLS_BASE_INDEX, GuestStaticTlsGuard, StaticTlsTemplate, count_tls_callbacks_in_pe,
+    host_tls_slot_count,
 };
 
 const MAX_FORWARDER_DEPTH: usize = 16;
@@ -38,6 +40,7 @@ struct LoadedModuleRecord {
     run_dll_main_on_detach: bool,
     attaching: bool,
     detaching: bool,
+    static_tls_index: Option<u32>,
 }
 
 /// Runtime metadata snapshot for a loaded guest module.
@@ -72,6 +75,7 @@ struct ModuleManagerState {
     primary_module: Option<String>,
     search_dirs: Vec<String>,
     default_options: LoadOptions,
+    next_static_tls_index: u32,
 }
 
 /// Thread-safe multi-module PE32+ loader and runtime module registry.
@@ -79,8 +83,12 @@ struct ModuleManagerState {
 /// Manages recursive guest DLL dependency loading out of [`TitleVfs`],
 /// export/forwarder resolution, `DllMain` and static TLS callback dispatch,
 /// and dynamic `LoadLibrary` / `GetModuleHandle` / `GetProcAddress` / `FreeLibrary`.
+static NEXT_MODULE_MANAGER_ID: AtomicU64 = AtomicU64::new(1);
+
 #[derive(Debug)]
 pub struct ModuleManager {
+    id: u64,
+    static_tls_epoch: AtomicU64,
     load_lock: Mutex<()>,
     state: Mutex<ModuleManagerState>,
 }
@@ -89,7 +97,13 @@ impl ModuleManager {
     /// Create a new [`ModuleManager`] seeded with host HLE `base_exports`.
     #[must_use]
     pub fn new(base_exports: ExportRegistry, default_options: LoadOptions) -> Self {
+        let host_slots = host_tls_slot_count();
+        let base_static_tls_index = u32::try_from(host_slots.saturating_add(8))
+            .unwrap_or(u32::MAX)
+            .max(GUEST_STATIC_TLS_BASE_INDEX);
         Self {
+            id: NEXT_MODULE_MANAGER_ID.fetch_add(1, Ordering::Relaxed),
+            static_tls_epoch: AtomicU64::new(0),
             load_lock: Mutex::new(()),
             state: Mutex::new(ModuleManagerState {
                 combined_exports: base_exports.clone(),
@@ -101,6 +115,7 @@ impl ModuleManager {
                 primary_module: None,
                 search_dirs: Vec::new(),
                 default_options,
+                next_static_tls_index: base_static_tls_index,
             }),
         }
     }
@@ -224,6 +239,55 @@ impl ModuleManager {
             .unwrap_or_else(|e| e.into_inner())
             .combined_exports
             .clone()
+    }
+
+    /// Return the assigned guest static TLS slot index for a loaded module, if it has
+    /// an `IMAGE_TLS_DIRECTORY64` template.
+    #[must_use]
+    pub fn static_tls_index(&self, module_name: &str) -> Option<u32> {
+        let key = normalize_module_name(file_name_part(module_name));
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.modules.get(&key).and_then(|rec| rec.static_tls_index)
+    }
+
+    /// Install per-thread guest static TLS blocks into `gs:[0x58]` for all currently
+    /// loaded guest modules that declare an `IMAGE_TLS_DIRECTORY64` template.
+    ///
+    /// Preserves all host TLS slots and restores the previous `gs:[0x58]` pointer on [`Drop`].
+    /// Runtime `LoadLibrary` calls on a thread with an active guard refresh the active
+    /// table in place via [`GuestStaticTlsGuard::refresh_active`] while preserving existing
+    /// guest TLS blocks.
+    pub fn enter_guest_static_tls(&self) -> HleResult<GuestStaticTlsGuard> {
+        let templates = self.collect_static_tls_templates();
+        GuestStaticTlsGuard::enter_upgradeable(&templates)
+    }
+
+    /// Synchronize the calling thread's active [`GuestStaticTlsGuard`] (if any) with
+    /// any static-TLS modules loaded on other threads since the guard was entered.
+    pub fn sync_active_guest_static_tls(&self) {
+        thread_local! {
+            static THREAD_SYNCED: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+        }
+        let current = self.static_tls_epoch.load(Ordering::Acquire);
+        if current == 0 || THREAD_SYNCED.with(std::cell::Cell::get) == (self.id, current) {
+            return;
+        }
+        let templates = self.collect_static_tls_templates();
+        let _ = GuestStaticTlsGuard::refresh_active(&templates);
+        THREAD_SYNCED.with(|c| c.set((self.id, current)));
+    }
+
+    fn collect_static_tls_templates(&self) -> Vec<(u32, StaticTlsTemplate)> {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .modules
+            .values()
+            .filter_map(|rec| {
+                let idx = rec.static_tls_index?;
+                let tpl = rec.image.static_tls_template()?.clone();
+                Some((idx, tpl))
+            })
+            .collect()
     }
 
     /// Resolve an exported symbol from the loaded guest or host HLE module at `hmodule`.
@@ -585,6 +649,14 @@ impl ModuleManager {
 
         // Run static TLS callbacks and DllMain(DLL_PROCESS_ATTACH) in topological order
         // outside the module locks so callbacks may call LoadLibrary/GetModuleHandle/TlsAlloc.
+        // If an outer guard is already active on this thread (e.g. `call_entry_u64`), refresh
+        // its table in place so attach-time writes persist after `LoadLibrary` returns.
+        let templates = self.collect_static_tls_templates();
+        let _tls_guard = if GuestStaticTlsGuard::refresh_active(&templates)? {
+            GuestStaticTlsGuard::inert()
+        } else {
+            GuestStaticTlsGuard::enter(&templates)?
+        };
         for idx in batch_start..newly_loaded.len() {
             let (ref canonical, ref image, is_dll) = newly_loaded[idx];
             {
@@ -686,6 +758,7 @@ impl ModuleManager {
                 .collect()
         };
 
+        let _tls_guard = self.enter_guest_static_tls().ok();
         for (image, run_tls, run_dll_main) in to_detach {
             // SAFETY: caller guarantees mapped teardown callbacks are valid Win64 code.
             unsafe {
@@ -837,6 +910,20 @@ impl ModuleManager {
         let is_dll = image.pe().is_dll();
         let runtime_function_count = image.runtime_function_count();
         let seh_guard = seh::register_loaded_image(&image);
+        let static_tls_index = if image.static_tls_template().is_some() {
+            let tls_idx = {
+                let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                let idx = guard.next_static_tls_index;
+                guard.next_static_tls_index = idx.checked_add(1).ok_or_else(|| {
+                    HleError::BoundsViolation("guest static TLS index space exhausted".into())
+                })?;
+                idx
+            };
+            image.write_static_tls_index(tls_idx)?;
+            Some(tls_idx)
+        } else {
+            None
+        };
 
         {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -859,10 +946,14 @@ impl ModuleManager {
                     run_dll_main_on_detach: false,
                     attaching: false,
                     detaching: false,
+                    static_tls_index,
                 },
             );
             guard.load_order.push(canonical.clone());
             rebuild_combined_exports(&mut guard)?;
+        }
+        if static_tls_index.is_some() {
+            self.static_tls_epoch.fetch_add(1, Ordering::Release);
         }
 
         newly_loaded.push((canonical, Arc::clone(&image), is_dll));
@@ -925,6 +1016,7 @@ impl ModuleManager {
             detaching
         };
 
+        let _tls_guard = self.enter_guest_static_tls()?;
         for (_, image, attached, run_tls, run_dll_main) in &to_detach {
             if *attached {
                 // SAFETY: caller guarantees mapped TLS callbacks and DllMain are valid Win64 code.
@@ -1005,6 +1097,7 @@ impl ModuleManager {
                 .collect()
         };
 
+        let _tls_guard = self.enter_guest_static_tls().ok();
         for (image, attached, run_tls, run_dll_main) in records {
             if attached {
                 // SAFETY: caller guarantees mapped TLS callbacks and DllMain are valid Win64 code.

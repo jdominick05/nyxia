@@ -289,19 +289,23 @@ unsafe extern "win64" fn win64_suspend_thread(_h_thread: usize) -> u32 {
 unsafe extern "win64" fn win64_load_library_ex_a(
     lp_lib_file_name: *const u8,
     _h_file: usize,
-    _dw_flags: u32,
+    dw_flags: u32,
 ) -> usize {
     // SAFETY: forwards to `LoadLibraryA`.
-    unsafe { abi::win64_load_library_a(lp_lib_file_name) }
+    let res = unsafe { abi::win64_load_library_a(lp_lib_file_name) };
+    crate::trace::record_hle_call(format!("LoadLibraryExA(flags={dw_flags:#x}) -> {res:#x}"));
+    res
 }
 
 unsafe extern "win64" fn win64_load_library_ex_w(
     lp_lib_file_name: *const u16,
     _h_file: usize,
-    _dw_flags: u32,
+    dw_flags: u32,
 ) -> usize {
     // SAFETY: forwards to `LoadLibraryW`.
-    unsafe { abi::win64_load_library_w(lp_lib_file_name) }
+    let res = unsafe { abi::win64_load_library_w(lp_lib_file_name) };
+    crate::trace::record_hle_call(format!("LoadLibraryExW(flags={dw_flags:#x}) -> {res:#x}"));
+    res
 }
 
 unsafe extern "win64" fn win64_get_current_thread_stack_limits(
@@ -1336,6 +1340,9 @@ unsafe extern "win64" fn win64_raise_exception(
     n_number_of_arguments: u32,
     lp_arguments: *const usize,
 ) {
+    crate::trace::record_hle_call(format!(
+        "RaiseException(code={dw_exception_code:#x}, flags={dw_exception_flags:#x}, argc={n_number_of_arguments})"
+    ));
     let handlers: Vec<usize> = VEH_HANDLERS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -1522,7 +1529,7 @@ unsafe extern "win64" fn win64_create_file2(
     dw_creation_disposition: u32,
     _p_create_ex_params: *const c_void,
 ) -> u64 {
-    unsafe {
+    let handle = unsafe {
         abi::win64_create_file_w(
             lp_file_name,
             dw_desired_access,
@@ -1532,7 +1539,11 @@ unsafe extern "win64" fn win64_create_file2(
             0,
             0,
         )
-    }
+    };
+    crate::trace::record_hle_call(format!(
+        "CreateFile2(access={dw_desired_access:#x}, share={dw_share_mode:#x}, disp={dw_creation_disposition}) -> {handle:#x}"
+    ));
+    handle
 }
 
 unsafe extern "win64" fn win64_get_temp_path_w(n_buffer_length: u32, lp_buffer: *mut u16) -> u32 {

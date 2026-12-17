@@ -205,6 +205,10 @@ pub unsafe extern "win64" fn win64_acp_hal_create(pp_acp_hal: *mut *mut c_void) 
     if !pp_acp_hal.is_null() {
         unsafe { *pp_acp_hal = ptr::null_mut() };
     }
+    crate::trace::record_hle_call(format!(
+        "AcpHalCreate(ppAcpHal={:#x}) -> {E_NOTIMPL:#x}",
+        pp_acp_hal as usize
+    ));
     E_NOTIMPL
 }
 
