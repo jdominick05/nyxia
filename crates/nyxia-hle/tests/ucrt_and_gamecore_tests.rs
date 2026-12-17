@@ -926,6 +926,17 @@ fn ucrt_stdio_vfs_and_gamecore_xmem_gameinput_xcrdapi_d3d12_xg_work_end_to_end()
         assert_eq!(xg_create(&desc16, &mut comp16), 0);
         assert!(get_res_size(comp16) >= 256 * 256 * 16);
         assert_eq!(release_c(comp16), 0);
+
+        // Verify BC1 (DXGI_FORMAT_BC1_UNORM = 71) 256x256 linear uses 4x4 block addressing (32 KiB -> 64 KiB aligned, not 512 KiB)
+        let desc_bc1 = XGResourceDesc {
+            format: 71,
+            tile_mode: 0,
+            ..desc
+        };
+        let mut comp_bc1: *mut c_void = std::ptr::null_mut();
+        assert_eq!(xg_create(&desc_bc1, &mut comp_bc1), 0);
+        assert_eq!(get_res_size(comp_bc1), 65_536);
+        assert_eq!(release_c(comp_bc1), 0);
     }
 
     // bcrypt & ole32

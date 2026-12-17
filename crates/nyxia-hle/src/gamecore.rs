@@ -1154,23 +1154,24 @@ fn align_up_u64(val: u64, align: u64) -> u64 {
     (val + align - 1) & !(align - 1)
 }
 
-fn dxgi_format_bytes_per_element(format: u32) -> u64 {
+/// Returns `(bytes_per_element, is_4x4_block_compressed)`.
+fn dxgi_format_element_layout(format: u32) -> (u64, bool) {
     match format {
-        1..=4 => 16,                       // R32G32B32A32_*
-        5..=8 => 12,                       // R32G32B32_*
-        9..=22 => 8,                       // R16G16B16A16_*, R32G32_*, D32_FLOAT_S8X24_UINT
-        23..=47 => 4, // R10G10B10A2_*, R8G8B8A8_*, R16G16_*, R32_*, D32_FLOAT, B8G8R8A8_*
-        48..=59 => 2, // R8G8_*, R16_*, D16_UNORM
-        60..=65 => 1, // R8_*, A8_UNORM
-        70..=72 | 79..=81 => 8, // BC1, BC4 (8 bytes per 4x4 block)
-        73..=78 | 82..=84 | 94..=99 => 16, // BC2, BC3, BC5, BC6H, BC7 (16 bytes per 4x4 block)
-        87..=93 => 4, // B8G8R8A8 / B8G8R8X8
-        _ => 4,
+        1..=4 => (16, false),
+        5..=8 => (12, false),
+        9..=22 => (8, false),
+        23..=47 => (4, false),
+        48..=59 => (2, false),
+        60..=65 => (1, false),
+        70..=72 | 79..=81 => (8, true),
+        73..=78 | 82..=84 | 94..=99 => (16, true),
+        87..=93 => (4, false),
+        _ => (4, false),
     }
 }
 
 fn compute_xg_total_and_mips(d: &XGResourceDesc) -> (u64, [u64; 15]) {
-    let bpe = dxgi_format_bytes_per_element(d.format);
+    let (bpe, is_bc) = dxgi_format_element_layout(d.format);
     let align = d.alignment.max(65_536);
     if d.dimension == 2 {
         // Buffer
@@ -1188,11 +1189,13 @@ fn compute_xg_total_and_mips(d: &XGResourceDesc) -> (u64, [u64; 15]) {
     for (mip, slot) in mip_offsets.iter_mut().enumerate().take(mips) {
         let mw = (w >> mip).max(1);
         let mh = (h >> mip).max(1);
-        let pitch = align_up_u64(mw * bpe, 256);
+        let elem_w = if is_bc { mw.div_ceil(4) } else { mw };
+        let elem_h = if is_bc { mh.div_ceil(4) } else { mh };
+        let pitch = align_up_u64(elem_w * bpe, 256);
         let slice_bytes = if is_linear {
-            pitch * mh
+            pitch * elem_h
         } else {
-            align_up_u64(pitch * align_up_u64(mh, 8), 4096)
+            align_up_u64(pitch * align_up_u64(elem_h, 8), 4096)
         };
         let mip_bytes = slice_bytes * depth * samples;
         *slot = offset;
@@ -1241,19 +1244,23 @@ unsafe extern "win64" fn xg_get_texel_element_offset_bytes(
     let d = &obj.desc;
     let (_, mip_offsets) = compute_xg_total_and_mips(d);
     let mip_base = mip_offsets.get(mip as usize).copied().unwrap_or(0);
-    let bpe = dxgi_format_bytes_per_element(d.format);
+    let (bpe, is_bc) = dxgi_format_element_layout(d.format);
     let mw = (d.width.max(1) >> mip).max(1);
     let mh = (u64::from(d.height.max(1)) >> mip).max(1);
-    let pitch = align_up_u64(mw * bpe, 256);
-    let slice = pitch * mh;
+    let elem_w = if is_bc { mw.div_ceil(4) } else { mw };
+    let elem_h = if is_bc { mh.div_ceil(4) } else { mh };
+    let ex = if is_bc { x / 4 } else { x };
+    let ey = if is_bc { y / 4 } else { y };
+    let pitch = align_up_u64(elem_w * bpe, 256);
+    let slice = pitch * elem_h;
     if (d.tile_mode & 0xFF) == 0 {
-        mip_base + u64::from(z) * slice + y * pitch + x * bpe
+        mip_base + u64::from(z) * slice + ey * pitch + ex * bpe
     } else {
-        let tile_x = x / 8;
-        let tile_y = y / 8;
-        let in_x = x % 8;
-        let in_y = y % 8;
-        let tiles_per_row = align_up_u64(mw, 8) / 8;
+        let tile_x = ex / 8;
+        let tile_y = ey / 8;
+        let in_x = ex % 8;
+        let in_y = ey % 8;
+        let tiles_per_row = align_up_u64(elem_w, 8) / 8;
         let tile_bytes = 64 * bpe;
         let tile_idx = tile_y * tiles_per_row + tile_x;
         mip_base + u64::from(z) * slice + tile_idx * tile_bytes + (in_y * 8 + in_x) * bpe
