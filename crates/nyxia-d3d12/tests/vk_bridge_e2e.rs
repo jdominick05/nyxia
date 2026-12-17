@@ -950,7 +950,13 @@ fn vk_bridge_dxbc_triangle_placed_resources_e2e_zero_validation_errors() {
             D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
         );
         let mut rt_alloc = D3D12_RESOURCE_ALLOCATION_INFO::default();
-        let rt_alloc_ret = (dvt.get_resource_allocation_info)(dp, &mut rt_alloc, 0, 1, &rt_desc);
+        let rt_alloc_ret = (dvt.get_resource_allocation_info)(
+            dp,
+            std::ptr::from_mut(&mut rt_alloc).cast(),
+            0,
+            1,
+            &rt_desc,
+        );
         assert_eq!(rt_alloc_ret, &raw mut rt_alloc);
         let dev_heap_desc = D3D12_HEAP_DESC {
             size_in_bytes: rt_alloc.size_in_bytes.max(256 * 1024),

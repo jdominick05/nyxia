@@ -16,24 +16,24 @@ use nyxia_d3d12::com::{
     IID_ID3D12DEVICE11, IID_ID3D12FENCE, IID_ID3D12OBJECT, IID_ID3D12RESOURCE, IID_IUNKNOWN,
     IUnknownVtbl, S_FALSE, S_OK,
 };
-use nyxia_d3d12::device::{DeviceState, ID3D12Device, ID3D12DeviceVtbl};
+use nyxia_d3d12::device::{DeviceState, ID3D12Device, ID3D12DeviceVtbl, is_active_device};
 use nyxia_d3d12::dxgi::LUID;
 use nyxia_d3d12::trace::{
     format_guid, format_hr, format_iid, format_iid_bytes, guid_from_bytes, guid_to_bytes, iid_name,
 };
 use nyxia_d3d12::types::{
     D3D12_FEATURE_D3D12_OPTIONS, D3D12_FEATURE_DATA_D3D12_OPTIONS, D3D12_FENCE_FLAG_NONE,
-    D3D12_FENCE_FLAGS, D3D12_HEAP_FLAGS, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT,
-    D3D12_HEAP_TYPE_READBACK, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_ALLOCATION_INFO,
-    D3D12_RESOURCE_DESC, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ,
-    D3D12_RESOURCE_STATES,
+    D3D12_FENCE_FLAGS, D3D12_HEAP_FLAGS, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_CUSTOM,
+    D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_TYPE_READBACK, D3D12_HEAP_TYPE_UPLOAD,
+    D3D12_RESOURCE_ALLOCATION_INFO, D3D12_RESOURCE_DESC, D3D12_RESOURCE_FLAG_NONE,
+    D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_STATES,
 };
 use nyxia_d3d12::xbox_device::{
     ID3D12DeviceXboxDiscoveryVtbl, XBOX_DEVICE_EXT_BASE_SLOT, XBOX_DEVICE_EXT_SLOT_COUNT,
 };
 use nyxia_d3d12::{
-    D3D12RuntimeContext, FrameSink, create_device, d3d12_create_device, win64_d3d12_create_device,
-    win64_d3d12_xbox_create_device,
+    D3D12RuntimeContext, FrameSink, create_device, create_device_with_event_signaler,
+    d3d12_create_device, win64_d3d12_create_device, win64_d3d12_xbox_create_device,
 };
 
 fn le_bytes(guid: &GUID) -> [u8; 16] {
@@ -71,6 +71,48 @@ macro_rules! slot_fn {
         // SAFETY: Every public slot of `ID3D12DeviceVtbl` holds a non-zero `extern "win64"` fn pointer.
         unsafe { std::mem::transmute::<usize, $ty>(*$vtbl.add($slot)) }
     };
+}
+
+type Slot25Fn = unsafe extern "win64" fn(
+    *mut c_void,
+    *mut c_void,
+    u32,
+    u32,
+    *const D3D12_RESOURCE_DESC,
+) -> *mut D3D12_RESOURCE_ALLOCATION_INFO;
+type Slot26Fn =
+    unsafe extern "win64" fn(*mut c_void, *mut c_void, u32, u32) -> *mut D3D12_HEAP_PROPERTIES;
+type Slot56Fn = unsafe extern "win64" fn(
+    *mut c_void,
+    *mut c_void,
+    u32,
+    u32,
+    *const D3D12_RESOURCE_DESC,
+    *mut c_void,
+) -> *mut D3D12_RESOURCE_ALLOCATION_INFO;
+type Slot68Fn = unsafe extern "win64" fn(
+    *mut c_void,
+    *mut c_void,
+    u32,
+    u32,
+    *const c_void,
+    *mut c_void,
+) -> *mut D3D12_RESOURCE_ALLOCATION_INFO;
+
+fn mut_ptr<T>(value: &mut T) -> *mut c_void {
+    std::ptr::from_mut(value).cast()
+}
+
+#[repr(C, align(8))]
+struct GuardedAllocInfo {
+    value: D3D12_RESOURCE_ALLOCATION_INFO,
+    trailing: [u8; 16],
+}
+
+#[repr(C, align(8))]
+struct GuardedHeapProps {
+    value: D3D12_HEAP_PROPERTIES,
+    trailing: [u8; 16],
 }
 
 #[test]
@@ -702,22 +744,26 @@ fn device_vtable_raw_slot_dispatch() {
         assert_eq!(com_release(res_ptr), 0);
     }
 
-    // Slot 25: GetResourceAllocationInfo uses MSVC instance-method sret (rcx=this, rdx=result)
-    // and matches the field call.
-    type AllocationInfoFn = unsafe extern "win64" fn(
-        *mut c_void,
-        *mut D3D12_RESOURCE_ALLOCATION_INFO,
-        u32,
-        u32,
-        *const D3D12_RESOURCE_DESC,
-    ) -> *mut D3D12_RESOURCE_ALLOCATION_INFO;
-    let get_info = slot_fn!(vtbl, 25usize, AllocationInfoFn);
+    // Slot 25: GetResourceAllocationInfo accepts both MSVC this-first (dp, out) and guest
+    // sret-first (out, dp) placement and matches the direct field call.
+    let get_info = slot_fn!(vtbl, 25usize, Slot25Fn);
     let mut info = D3D12_RESOURCE_ALLOCATION_INFO::default();
-    let info_ret = unsafe { get_info(dp, &mut info, 1, 1, &desc) };
+    let info_ret = unsafe { get_info(dp, mut_ptr(&mut info), 1, 1, &desc) };
     assert_eq!(info_ret, &raw mut info);
+    let mut sret_info = D3D12_RESOURCE_ALLOCATION_INFO::default();
+    let sret_ret = unsafe { get_info(mut_ptr(&mut sret_info), dp, 1, 1, &desc) };
+    assert_eq!(sret_ret, &raw mut sret_info);
+    assert_eq!(sret_info, info);
     let mut field_info = D3D12_RESOURCE_ALLOCATION_INFO::default();
-    let field_ret =
-        unsafe { ((*dev.vtbl).get_resource_allocation_info)(dp, &mut field_info, 1, 1, &desc) };
+    let field_ret = unsafe {
+        ((*dev.vtbl).get_resource_allocation_info)(
+            dp,
+            std::ptr::from_mut(&mut field_info).cast(),
+            1,
+            1,
+            &desc,
+        )
+    };
     assert_eq!(field_ret, &raw mut field_info);
     assert_eq!(info, field_info);
     assert!(info.size_in_bytes >= 256);
@@ -798,34 +844,37 @@ fn new_public_stubs_dispatch_and_values() {
     let dp = dev.as_void_ptr();
     let vtbl = unsafe { *(dp as *const *const usize) };
 
-    // Slot 26: GetCustomHeapProperties mapping and node masks via instance sret
-    // (rcx=this, rdx=result, r8d=node_mask, r9d=heap_type).
-    type GetCustomHeapPropertiesFn = unsafe extern "win64" fn(
-        *mut c_void,
-        *mut D3D12_HEAP_PROPERTIES,
-        u32,
-        u32,
-    ) -> *mut D3D12_HEAP_PROPERTIES;
-    let get_props = slot_fn!(vtbl, 26usize, GetCustomHeapPropertiesFn);
+    // Slot 26: GetCustomHeapProperties mapping and node masks under both conventions:
+    // MSVC (dp, out, r8d=node_mask, r9d=heap_type) and guest sret-first (out, dp, ...).
+    let get_props = slot_fn!(vtbl, 26usize, Slot26Fn);
     let cases: [(u32, u32); 6] = [
         (0, D3D12_HEAP_TYPE_DEFAULT),
         (D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_TYPE_DEFAULT),
         (D3D12_HEAP_TYPE_UPLOAD, D3D12_HEAP_TYPE_UPLOAD),
         (D3D12_HEAP_TYPE_READBACK, D3D12_HEAP_TYPE_READBACK),
-        (4, D3D12_HEAP_TYPE_DEFAULT),
+        (D3D12_HEAP_TYPE_CUSTOM, D3D12_HEAP_TYPE_DEFAULT),
         (0xFFFF_FFFF, D3D12_HEAP_TYPE_DEFAULT),
     ];
     for (input, expected) in cases {
-        let mut props = D3D12_HEAP_PROPERTIES::default();
-        let props_ret = unsafe { get_props(dp, &mut props, 0x5A, input) };
-        assert_eq!(props_ret, &raw mut props);
-        assert_eq!(props.ty, expected, "heap type {input} mapping");
-        assert_eq!(props.cpu_page_property, 0);
-        assert_eq!(props.memory_pool_preference, 0);
-        assert_eq!(props.creation_node_mask, 0x5A);
-        assert_eq!(props.visible_node_mask, 0x5A);
+        for (node_mask, sret_first) in [(0x5A, false), (0xA5, true)] {
+            let mut props = D3D12_HEAP_PROPERTIES::default();
+            let props_ret = unsafe {
+                if sret_first {
+                    get_props(mut_ptr(&mut props), dp, node_mask, input)
+                } else {
+                    get_props(dp, mut_ptr(&mut props), node_mask, input)
+                }
+            };
+            assert_eq!(props_ret, &raw mut props);
+            assert_eq!(props.ty, expected, "heap type {input} mapping");
+            assert_eq!(props.cpu_page_property, 0);
+            assert_eq!(props.memory_pool_preference, 0);
+            assert_eq!(props.creation_node_mask, node_mask);
+            assert_eq!(props.visible_node_mask, node_mask);
+        }
     }
     assert!(unsafe { get_props(dp, std::ptr::null_mut(), 0x5A, D3D12_HEAP_TYPE_UPLOAD) }.is_null());
+    assert!(unsafe { get_props(std::ptr::null_mut(), dp, 0x5A, D3D12_HEAP_TYPE_UPLOAD) }.is_null());
 
     // Slot 37: GetDeviceRemovedReason -> S_OK.
     type GetDeviceRemovedReasonFn = unsafe extern "win64" fn(*mut c_void) -> HRESULT;
@@ -848,47 +897,44 @@ fn new_public_stubs_dispatch_and_values() {
         std::ptr::null_mut()
     );
 
-    // Slots 56 and 68: sentinel allocation info via instance sret (rcx=this, rdx=result) without
-    // touching pResourceAllocationInfo1.
-    type GetAllocInfo1Fn = unsafe extern "win64" fn(
-        *mut c_void,
-        *mut D3D12_RESOURCE_ALLOCATION_INFO,
-        u32,
-        u32,
-        *const D3D12_RESOURCE_DESC,
-        *mut c_void,
-    ) -> *mut D3D12_RESOURCE_ALLOCATION_INFO;
-    type GetAllocInfo2Fn = unsafe extern "win64" fn(
-        *mut c_void,
-        *mut D3D12_RESOURCE_ALLOCATION_INFO,
-        u32,
-        u32,
-        *const c_void,
-        *mut c_void,
-    ) -> *mut D3D12_RESOURCE_ALLOCATION_INFO;
+    // Slots 56 and 68: sentinel allocation info under both conventions without touching
+    // pResourceAllocationInfo1.
     let sentinel_info = D3D12_RESOURCE_ALLOCATION_INFO {
         size_in_bytes: u64::MAX,
         alignment: 0,
     };
-    let f56 = slot_fn!(vtbl, 56usize, GetAllocInfo1Fn);
-    let mut sentinel1 = [0xA5u8; 64];
-    let mut out56 = D3D12_RESOURCE_ALLOCATION_INFO {
-        size_in_bytes: 7,
-        alignment: 9,
-    };
-    let ret56 = unsafe {
-        f56(
-            dp,
-            &mut out56,
-            0,
-            0,
-            std::ptr::null(),
-            sentinel1.as_mut_ptr().cast(),
-        )
-    };
-    assert_eq!(ret56, &raw mut out56);
-    assert_eq!(out56, sentinel_info);
-    assert!(sentinel1.iter().all(|&b| b == 0xA5));
+    let f56 = slot_fn!(vtbl, 56usize, Slot56Fn);
+    for sret_first in [false, true] {
+        let mut sentinel1 = [0xA5u8; 64];
+        let mut out56 = D3D12_RESOURCE_ALLOCATION_INFO {
+            size_in_bytes: 7,
+            alignment: 9,
+        };
+        let ret56 = unsafe {
+            if sret_first {
+                f56(
+                    mut_ptr(&mut out56),
+                    dp,
+                    0,
+                    1,
+                    std::ptr::null(),
+                    sentinel1.as_mut_ptr().cast(),
+                )
+            } else {
+                f56(
+                    dp,
+                    mut_ptr(&mut out56),
+                    0,
+                    1,
+                    std::ptr::null(),
+                    sentinel1.as_mut_ptr().cast(),
+                )
+            }
+        };
+        assert_eq!(ret56, &raw mut out56);
+        assert_eq!(out56, sentinel_info);
+        assert!(sentinel1.iter().all(|&b| b == 0xA5));
+    }
     assert!(
         unsafe {
             f56(
@@ -902,31 +948,70 @@ fn new_public_stubs_dispatch_and_values() {
         }
         .is_null()
     );
+    assert!(
+        unsafe {
+            f56(
+                std::ptr::null_mut(),
+                dp,
+                0,
+                0,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+            )
+        }
+        .is_null()
+    );
 
-    let f68 = slot_fn!(vtbl, 68usize, GetAllocInfo2Fn);
-    let mut sentinel2 = [0x5Au8; 64];
-    let mut out68 = D3D12_RESOURCE_ALLOCATION_INFO {
-        size_in_bytes: 11,
-        alignment: 13,
-    };
-    let ret68 = unsafe {
-        f68(
-            dp,
-            &mut out68,
-            0,
-            0,
-            std::ptr::null(),
-            sentinel2.as_mut_ptr().cast(),
-        )
-    };
-    assert_eq!(ret68, &raw mut out68);
-    assert_eq!(out68, sentinel_info);
-    assert!(sentinel2.iter().all(|&b| b == 0x5A));
+    let f68 = slot_fn!(vtbl, 68usize, Slot68Fn);
+    for sret_first in [false, true] {
+        let mut sentinel2 = [0x5Au8; 64];
+        let mut out68 = D3D12_RESOURCE_ALLOCATION_INFO {
+            size_in_bytes: 11,
+            alignment: 13,
+        };
+        let ret68 = unsafe {
+            if sret_first {
+                f68(
+                    mut_ptr(&mut out68),
+                    dp,
+                    0,
+                    1,
+                    std::ptr::null(),
+                    sentinel2.as_mut_ptr().cast(),
+                )
+            } else {
+                f68(
+                    dp,
+                    mut_ptr(&mut out68),
+                    0,
+                    1,
+                    std::ptr::null(),
+                    sentinel2.as_mut_ptr().cast(),
+                )
+            }
+        };
+        assert_eq!(ret68, &raw mut out68);
+        assert_eq!(out68, sentinel_info);
+        assert!(sentinel2.iter().all(|&b| b == 0x5A));
+    }
+    assert!(
+        unsafe {
+            f68(
+                dp,
+                std::ptr::null_mut(),
+                0,
+                0,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+            )
+        }
+        .is_null()
+    );
     assert!(
         unsafe {
             f68(
                 std::ptr::null_mut(),
-                std::ptr::null_mut(),
+                dp,
                 0,
                 0,
                 std::ptr::null(),
@@ -1145,7 +1230,7 @@ fn xbox_discovery_region_is_safe_e_notimpl() {
 }
 
 #[test]
-fn struct_returning_slots_use_instance_sret_and_preserve_device_header() {
+fn struct_returning_slots_dual_convention_and_preserve_device_header() {
     let host: Arc<dyn HostGpu> = Arc::new(MockHost::new());
     let dev = create_device(host);
     let dp = dev.as_void_ptr();
@@ -1153,6 +1238,15 @@ fn struct_returning_slots_use_instance_sret_and_preserve_device_header() {
     let header_before = unsafe { std::ptr::read_unaligned(dp as *const usize) };
     assert_eq!(header_before, dev.vtbl as usize);
     assert_eq!(dev.ref_count(), 1);
+    assert!(is_active_device(dp));
+
+    let dev_b = create_device(Arc::new(MockHost::new()));
+    let dp_b = dev_b.as_void_ptr();
+    assert_ne!(dp, dp_b);
+    assert!(is_active_device(dp_b));
+    let header_b_before = unsafe { std::ptr::read_unaligned(dp_b as *const usize) };
+    assert_eq!(header_b_before, dev_b.vtbl as usize);
+    assert_eq!(dev_b.ref_count(), 1);
 
     // AddRef/Release works before any struct-returning slot call.
     let iunknown = unsafe { *(dp as *const *const IUnknownVtbl) };
@@ -1162,170 +1256,458 @@ fn struct_returning_slots_use_instance_sret_and_preserve_device_header() {
     }
     assert_eq!(dev.ref_count(), 1);
 
-    // Raw guest-convention function-pointer types: rcx = this, rdx = explicit result buffer.
-    type Slot25Fn = unsafe extern "win64" fn(
-        *mut c_void,
-        *mut D3D12_RESOURCE_ALLOCATION_INFO,
-        u32,
-        u32,
-        *const D3D12_RESOURCE_DESC,
-    ) -> *mut D3D12_RESOURCE_ALLOCATION_INFO;
-    type Slot26Fn = unsafe extern "win64" fn(
-        *mut c_void,
-        *mut D3D12_HEAP_PROPERTIES,
-        u32,
-        u32,
-    ) -> *mut D3D12_HEAP_PROPERTIES;
-    type Slot56Fn = unsafe extern "win64" fn(
-        *mut c_void,
-        *mut D3D12_RESOURCE_ALLOCATION_INFO,
-        u32,
-        u32,
-        *const D3D12_RESOURCE_DESC,
-        *mut c_void,
-    ) -> *mut D3D12_RESOURCE_ALLOCATION_INFO;
-    type Slot68Fn = unsafe extern "win64" fn(
-        *mut c_void,
-        *mut D3D12_RESOURCE_ALLOCATION_INFO,
-        u32,
-        u32,
-        *const c_void,
-        *mut c_void,
-    ) -> *mut D3D12_RESOURCE_ALLOCATION_INFO;
-
-    // Slot 25: computed allocation info and invalid-desc sentinel go through result, not this.
     let desc = D3D12_RESOURCE_DESC::buffer(256, D3D12_RESOURCE_FLAG_NONE);
-    let slot25 = slot_fn!(vtbl, 25usize, Slot25Fn);
-    let mut out25 = D3D12_RESOURCE_ALLOCATION_INFO::default();
-    let ret25 = unsafe { slot25(dp, &mut out25, 1, 1, &desc) };
-    assert_eq!(ret25, &raw mut out25);
-    assert!(out25.size_in_bytes >= 256);
-    assert_ne!(out25.size_in_bytes, u64::MAX);
-    assert!(out25.alignment >= 1);
-
     let invalid_desc = D3D12_RESOURCE_DESC::buffer(0, D3D12_RESOURCE_FLAG_NONE);
-    let mut out25_err = D3D12_RESOURCE_ALLOCATION_INFO::default();
-    let ret25_err = unsafe { slot25(dp, &mut out25_err, 1, 1, &invalid_desc) };
-    assert_eq!(ret25_err, &raw mut out25_err);
-    assert_eq!(
-        out25_err,
-        D3D12_RESOURCE_ALLOCATION_INFO {
-            size_in_bytes: u64::MAX,
-            alignment: 0,
-        }
-    );
-    assert!(unsafe { slot25(dp, std::ptr::null_mut(), 1, 1, &desc) }.is_null());
-
-    // Null `this` returns the default aggregate through a non-null result without writing to `this`.
-    let mut out25_null_this = D3D12_RESOURCE_ALLOCATION_INFO {
-        size_in_bytes: 5,
-        alignment: 6,
-    };
-    let ret25_null_this =
-        unsafe { slot25(std::ptr::null_mut(), &mut out25_null_this, 1, 1, &desc) };
-    assert_eq!(ret25_null_this, &raw mut out25_null_this);
-    assert_eq!(out25_null_this, D3D12_RESOURCE_ALLOCATION_INFO::default());
-
-    // Slot 26: heap properties go through result and are returned.
-    let slot26 = slot_fn!(vtbl, 26usize, Slot26Fn);
-    let mut out26 = D3D12_HEAP_PROPERTIES::default();
-    let ret26 = unsafe { slot26(dp, &mut out26, 0x5A, D3D12_HEAP_TYPE_UPLOAD) };
-    assert_eq!(ret26, &raw mut out26);
-    assert_eq!(
-        out26,
-        D3D12_HEAP_PROPERTIES {
-            ty: D3D12_HEAP_TYPE_UPLOAD,
-            cpu_page_property: 0,
-            memory_pool_preference: 0,
-            creation_node_mask: 0x5A,
-            visible_node_mask: 0x5A,
-        }
-    );
-    assert!(unsafe { slot26(dp, std::ptr::null_mut(), 0x5A, D3D12_HEAP_TYPE_UPLOAD) }.is_null());
-
-    // Slots 56 and 68: sentinels go through result; pResourceAllocationInfo1 is untouched.
+    let default_info = D3D12_RESOURCE_ALLOCATION_INFO::default();
     let sentinel = D3D12_RESOURCE_ALLOCATION_INFO {
         size_in_bytes: u64::MAX,
         alignment: 0,
     };
-    let slot56 = slot_fn!(vtbl, 56usize, Slot56Fn);
-    let mut out56 = D3D12_RESOURCE_ALLOCATION_INFO {
-        size_in_bytes: 1,
-        alignment: 2,
-    };
-    let mut info1_sentinel = [0xA5u8; 64];
-    let ret56 = unsafe {
-        slot56(
-            dp,
-            &mut out56,
-            1,
-            1,
-            &desc,
-            info1_sentinel.as_mut_ptr().cast(),
-        )
-    };
-    assert_eq!(ret56, &raw mut out56);
-    assert_eq!(out56, sentinel);
-    assert!(info1_sentinel.iter().all(|&b| b == 0xA5));
-    assert!(
-        unsafe {
-            slot56(
-                dp,
-                std::ptr::null_mut(),
-                1,
-                1,
-                &desc,
-                info1_sentinel.as_mut_ptr().cast(),
-            )
+    let misaligned = 0xDEAD_BEEFusize as *mut c_void;
+    let fake_this = 0xDEAD_BEEFusize as *mut c_void;
+    let null_result: *mut c_void = std::ptr::null_mut();
+
+    // Slot 25: both conventions, computed allocation info, invalid-desc sentinel, zero count /
+    // null descs default, and trailing guard bytes outside the 16-byte aggregate untouched.
+    let slot25 = slot_fn!(vtbl, 25usize, Slot25Fn);
+    for sret_first in [false, true] {
+        let mut out = GuardedAllocInfo {
+            value: D3D12_RESOURCE_ALLOCATION_INFO {
+                size_in_bytes: 7,
+                alignment: 9,
+            },
+            trailing: [0xCC; 16],
+        };
+        let ret = unsafe {
+            if sret_first {
+                slot25(mut_ptr(&mut out.value), dp, 1, 1, &desc)
+            } else {
+                slot25(dp, mut_ptr(&mut out.value), 1, 1, &desc)
+            }
+        };
+        assert_eq!(ret, &raw mut out.value);
+        assert!(out.value.size_in_bytes >= 256);
+        assert_ne!(out.value.size_in_bytes, u64::MAX);
+        assert!(out.value.alignment >= 1);
+        assert_eq!(out.trailing, [0xCC; 16]);
+
+        let mut err_out = GuardedAllocInfo {
+            value: D3D12_RESOURCE_ALLOCATION_INFO {
+                size_in_bytes: 3,
+                alignment: 4,
+            },
+            trailing: [0xDD; 16],
+        };
+        let ret = unsafe {
+            if sret_first {
+                slot25(mut_ptr(&mut err_out.value), dp, 1, 1, &invalid_desc)
+            } else {
+                slot25(dp, mut_ptr(&mut err_out.value), 1, 1, &invalid_desc)
+            }
+        };
+        assert_eq!(ret, &raw mut err_out.value);
+        assert_eq!(err_out.value, sentinel);
+        assert_eq!(err_out.trailing, [0xDD; 16]);
+
+        for (count, desc_ptr) in [
+            (0u32, &desc as *const D3D12_RESOURCE_DESC),
+            (1u32, std::ptr::null()),
+        ] {
+            let mut def_out = GuardedAllocInfo {
+                value: D3D12_RESOURCE_ALLOCATION_INFO {
+                    size_in_bytes: 5,
+                    alignment: 6,
+                },
+                trailing: [0xEE; 16],
+            };
+            let ret = unsafe {
+                if sret_first {
+                    slot25(mut_ptr(&mut def_out.value), dp, 1, count, desc_ptr)
+                } else {
+                    slot25(dp, mut_ptr(&mut def_out.value), 1, count, desc_ptr)
+                }
+            };
+            assert_eq!(ret, &raw mut def_out.value);
+            assert_eq!(def_out.value, default_info);
+            assert_eq!(def_out.trailing, [0xEE; 16]);
         }
-        .is_null()
-    );
+    }
+
+    // Slot 25: unregistered/null `this` in sret-first position writes the default aggregate to
+    // `out` without ever dereferencing the fabricated `this`.
+    for fake in [fake_this, std::ptr::null_mut()] {
+        let mut out = GuardedAllocInfo {
+            value: D3D12_RESOURCE_ALLOCATION_INFO {
+                size_in_bytes: 5,
+                alignment: 6,
+            },
+            trailing: [0xAB; 16],
+        };
+        let ret = unsafe { slot25(mut_ptr(&mut out.value), fake, 1, 1, &desc) };
+        assert_eq!(ret, &raw mut out.value);
+        assert_eq!(out.value, default_info);
+        assert_eq!(out.trailing, [0xAB; 16]);
+    }
+
+    // Slot 25: null result in either order and misaligned result -> null, no write.
+    for (a1, a2) in [
+        (dp, null_result),
+        (null_result, dp),
+        (dp, misaligned),
+        (misaligned, dp),
+    ] {
+        assert!(unsafe { slot25(a1, a2, 1, 1, &desc) }.is_null());
+    }
+
+    // Slot 26: both conventions, all heap mapping cases, node mask passthrough, guard bytes,
+    // null result both orders, and misaligned result.
+    let slot26 = slot_fn!(vtbl, 26usize, Slot26Fn);
+    let cases: [(u32, u32); 6] = [
+        (0, D3D12_HEAP_TYPE_DEFAULT),
+        (D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_TYPE_DEFAULT),
+        (D3D12_HEAP_TYPE_UPLOAD, D3D12_HEAP_TYPE_UPLOAD),
+        (D3D12_HEAP_TYPE_READBACK, D3D12_HEAP_TYPE_READBACK),
+        (D3D12_HEAP_TYPE_CUSTOM, D3D12_HEAP_TYPE_DEFAULT),
+        (0xFFFF_FFFF, D3D12_HEAP_TYPE_DEFAULT),
+    ];
+    for sret_first in [false, true] {
+        for (input, expected) in cases {
+            let node_mask = if sret_first { 0xA5 } else { 0x5A };
+            let mut out = GuardedHeapProps {
+                value: D3D12_HEAP_PROPERTIES::default(),
+                trailing: [0xCD; 16],
+            };
+            let ret = unsafe {
+                if sret_first {
+                    slot26(mut_ptr(&mut out.value), dp, node_mask, input)
+                } else {
+                    slot26(dp, mut_ptr(&mut out.value), node_mask, input)
+                }
+            };
+            assert_eq!(ret, &raw mut out.value);
+            assert_eq!(out.value.ty, expected, "heap type {input} mapping");
+            assert_eq!(out.value.cpu_page_property, 0);
+            assert_eq!(out.value.memory_pool_preference, 0);
+            assert_eq!(out.value.creation_node_mask, node_mask);
+            assert_eq!(out.value.visible_node_mask, node_mask);
+            assert_eq!(out.trailing, [0xCD; 16]);
+        }
+    }
+    for (a1, a2) in [
+        (dp, null_result),
+        (null_result, dp),
+        (dp, misaligned),
+        (misaligned, dp),
+    ] {
+        assert!(unsafe { slot26(a1, a2, 0x5A, D3D12_HEAP_TYPE_UPLOAD) }.is_null());
+    }
+
+    // Slots 56 and 68: both conventions write the sentinel, preserve trailing guard bytes, never
+    // read resource_descs, and leave pResourceAllocationInfo1 byte-identical.
+    let slot56 = slot_fn!(vtbl, 56usize, Slot56Fn);
+    for sret_first in [false, true] {
+        let mut out = GuardedAllocInfo {
+            value: D3D12_RESOURCE_ALLOCATION_INFO {
+                size_in_bytes: 1,
+                alignment: 2,
+            },
+            trailing: [0xBC; 16],
+        };
+        let mut info1 = [0xA5u8; 64];
+        let unreadable_desc = 0xDEAD_BEEFusize as *const D3D12_RESOURCE_DESC;
+        let ret = unsafe {
+            if sret_first {
+                slot56(
+                    mut_ptr(&mut out.value),
+                    dp,
+                    1,
+                    1,
+                    unreadable_desc,
+                    info1.as_mut_ptr().cast(),
+                )
+            } else {
+                slot56(
+                    dp,
+                    mut_ptr(&mut out.value),
+                    1,
+                    1,
+                    unreadable_desc,
+                    info1.as_mut_ptr().cast(),
+                )
+            }
+        };
+        assert_eq!(ret, &raw mut out.value);
+        assert_eq!(out.value, sentinel);
+        assert_eq!(out.trailing, [0xBC; 16]);
+        assert!(info1.iter().all(|&b| b == 0xA5));
+    }
+    for (a1, a2) in [
+        (dp, null_result),
+        (null_result, dp),
+        (dp, misaligned),
+        (misaligned, dp),
+    ] {
+        assert!(unsafe { slot56(a1, a2, 1, 1, &desc, std::ptr::null_mut()) }.is_null());
+    }
 
     let slot68 = slot_fn!(vtbl, 68usize, Slot68Fn);
-    let mut out68 = D3D12_RESOURCE_ALLOCATION_INFO {
-        size_in_bytes: 3,
-        alignment: 4,
-    };
-    let mut info1_sentinel2 = [0x5Au8; 64];
-    let ret68 = unsafe {
-        slot68(
-            dp,
-            &mut out68,
-            1,
-            1,
-            std::ptr::null(),
-            info1_sentinel2.as_mut_ptr().cast(),
-        )
-    };
-    assert_eq!(ret68, &raw mut out68);
-    assert_eq!(out68, sentinel);
-    assert!(info1_sentinel2.iter().all(|&b| b == 0x5A));
-    assert!(
-        unsafe {
-            slot68(
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                1,
-                1,
-                std::ptr::null(),
-                info1_sentinel2.as_mut_ptr().cast(),
-            )
-        }
-        .is_null()
-    );
+    for sret_first in [false, true] {
+        let mut out = GuardedAllocInfo {
+            value: D3D12_RESOURCE_ALLOCATION_INFO {
+                size_in_bytes: 3,
+                alignment: 4,
+            },
+            trailing: [0xDE; 16],
+        };
+        let mut info1 = [0x5Au8; 64];
+        let unreadable_desc = 0xDEAD_BEEFusize as *const c_void;
+        let ret = unsafe {
+            if sret_first {
+                slot68(
+                    mut_ptr(&mut out.value),
+                    dp,
+                    1,
+                    1,
+                    unreadable_desc,
+                    info1.as_mut_ptr().cast(),
+                )
+            } else {
+                slot68(
+                    dp,
+                    mut_ptr(&mut out.value),
+                    1,
+                    1,
+                    unreadable_desc,
+                    info1.as_mut_ptr().cast(),
+                )
+            }
+        };
+        assert_eq!(ret, &raw mut out.value);
+        assert_eq!(out.value, sentinel);
+        assert_eq!(out.trailing, [0xDE; 16]);
+        assert!(info1.iter().all(|&b| b == 0x5A));
+    }
+    for (a1, a2) in [
+        (dp, null_result),
+        (null_result, dp),
+        (dp, misaligned),
+        (misaligned, dp),
+    ] {
+        assert!(unsafe { slot68(a1, a2, 1, 1, std::ptr::null(), std::ptr::null_mut()) }.is_null());
+    }
 
-    // Device COM object header (vtable pointer/refcount) is unchanged and still usable.
+    // Adversarial same-device and two-device calls refuse the write on all four slots.
+    assert!(unsafe { slot25(dp, dp, 1, 1, &desc) }.is_null());
+    assert!(unsafe { slot25(dp, dp_b, 1, 1, &desc) }.is_null());
+    assert!(unsafe { slot25(dp_b, dp, 1, 1, &desc) }.is_null());
+    assert!(unsafe { slot26(dp, dp, 0x5A, D3D12_HEAP_TYPE_UPLOAD) }.is_null());
+    assert!(unsafe { slot26(dp, dp_b, 0x5A, D3D12_HEAP_TYPE_UPLOAD) }.is_null());
+    assert!(unsafe { slot26(dp_b, dp, 0x5A, D3D12_HEAP_TYPE_UPLOAD) }.is_null());
+    assert!(unsafe { slot56(dp, dp, 1, 1, &desc, std::ptr::null_mut()) }.is_null());
+    assert!(unsafe { slot56(dp, dp_b, 1, 1, &desc, std::ptr::null_mut()) }.is_null());
+    assert!(unsafe { slot56(dp_b, dp, 1, 1, &desc, std::ptr::null_mut()) }.is_null());
+    assert!(unsafe { slot68(dp, dp, 1, 1, std::ptr::null(), std::ptr::null_mut()) }.is_null());
+    assert!(unsafe { slot68(dp, dp_b, 1, 1, std::ptr::null(), std::ptr::null_mut()) }.is_null());
+    assert!(unsafe { slot68(dp_b, dp, 1, 1, std::ptr::null(), std::ptr::null_mut()) }.is_null());
+
+    // Device COM object headers (vtable pointer/refcount) are unchanged and still usable.
     let header_after = unsafe { std::ptr::read_unaligned(dp as *const usize) };
     assert_eq!(header_after, header_before);
     assert_eq!(header_after, dev.vtbl as usize);
     assert_eq!(dev.ref_count(), 1);
+    let header_b_after = unsafe { std::ptr::read_unaligned(dp_b as *const usize) };
+    assert_eq!(header_b_after, header_b_before);
+    assert_eq!(header_b_after, dev_b.vtbl as usize);
+    assert_eq!(dev_b.ref_count(), 1);
     unsafe {
         assert_eq!(((*iunknown).add_ref)(dp), 2);
         assert_eq!(dev.ref_count(), 2);
         assert_eq!(((*iunknown).release)(dp), 1);
+        let iunknown_b = *(dp_b as *const *const IUnknownVtbl);
+        assert_eq!(((*iunknown_b).add_ref)(dp_b), 2);
+        assert_eq!(dev_b.ref_count(), 2);
+        assert_eq!(((*iunknown_b).release)(dp_b), 1);
     }
     assert_eq!(dev.ref_count(), 1);
+    assert_eq!(dev_b.ref_count(), 1);
     drop(dev);
+    assert!(!is_active_device(dp));
+    assert!(is_active_device(dp_b));
+    drop(dev_b);
+    assert!(!is_active_device(dp_b));
+}
+
+#[test]
+fn device_registry_lifecycle_tracks_create_qi_release_and_drop() {
+    let host: Arc<dyn HostGpu> = Arc::new(MockHost::new());
+    assert!(!is_active_device(std::ptr::null()));
+    assert!(!is_active_device(0xDEAD_BEEFusize as *const c_void));
+    assert!(!is_active_device(0x1234usize as *const c_void));
+
+    // Owned `ComPtr` creation registers on construction and unregisters on drop.
+    let dev = create_device(Arc::clone(&host));
+    let dp = dev.as_void_ptr();
+    assert!(is_active_device(dp));
+    let dvt = unsafe { &*dev.vtbl };
+    let supported = [
+        IID_IUNKNOWN,
+        IID_ID3D12OBJECT,
+        IID_ID3D12DEVICE,
+        IID_ID3D12DEVICE1,
+        IID_ID3D12DEVICE2,
+        IID_ID3D12DEVICE3,
+        IID_ID3D12DEVICE4,
+        IID_ID3D12DEVICE5,
+        IID_ID3D12DEVICE6,
+        IID_ID3D12DEVICE7,
+        IID_ID3D12DEVICE8,
+        IID_ID3D12DEVICE9,
+        IID_ID3D12DEVICE10,
+        IID_ID3D12DEVICE11,
+    ];
+    for iid in supported {
+        let mut out: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { (dvt.unknown.query_interface)(dp, &iid, &mut out) },
+            S_OK
+        );
+        assert_eq!(out, dp);
+        assert!(is_active_device(dp));
+        assert_eq!(dev.ref_count(), 2);
+        assert_eq!(unsafe { (dvt.unknown.release)(out) }, 1);
+        assert_eq!(dev.ref_count(), 1);
+        assert!(is_active_device(dp));
+    }
+    let bogus = GUID::new(
+        0x0123_4567,
+        0x89ab,
+        0xcdef,
+        [0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef],
+    );
+    let mut bad_out: *mut c_void = 0x1234usize as *mut c_void;
+    assert_eq!(
+        unsafe { (dvt.unknown.query_interface)(dp, &bogus, &mut bad_out) },
+        E_NOINTERFACE
+    );
+    assert!(bad_out.is_null());
+    assert!(is_active_device(dp));
+    assert_eq!(dev.ref_count(), 1);
+    drop(dev);
+    assert!(!is_active_device(dp));
+
+    // Raw-owned device from `win64_d3d12_xbox_create_device`: active until final guest Release.
+    let ctx = D3D12RuntimeContext::new(Arc::clone(&host), Arc::new(FrameSink::new()), None);
+    let _guard = ctx.enter();
+    let riid_bytes = guid_to_bytes(&IID_ID3D12DEVICE11);
+    let mut raw_ptr: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            win64_d3d12_xbox_create_device(
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                &riid_bytes,
+                &mut raw_ptr,
+            )
+        },
+        S_OK
+    );
+    assert!(!raw_ptr.is_null());
+    assert!(is_active_device(raw_ptr));
+    let raw_vtbl = unsafe { *(raw_ptr as *const *const IUnknownVtbl) };
+    let mut qi_ptr: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe { ((*raw_vtbl).query_interface)(raw_ptr, &IID_ID3D12DEVICE11, &mut qi_ptr) },
+        S_OK
+    );
+    assert_eq!(qi_ptr, raw_ptr);
+    assert!(is_active_device(raw_ptr));
+    assert_eq!(unsafe { ((*raw_vtbl).release)(qi_ptr) }, 1);
+    assert!(is_active_device(raw_ptr));
+    assert_eq!(unsafe { com_release(raw_ptr) }, 0);
+    assert!(!is_active_device(raw_ptr));
+
+    // Raw-owned device from `create_device_with_event_signaler` via `into_raw`.
+    let signaled = create_device_with_event_signaler(Arc::clone(&host), None);
+    let signaled_ptr = signaled.into_raw() as *mut c_void;
+    assert!(is_active_device(signaled_ptr));
+    assert_eq!(unsafe { com_release(signaled_ptr) }, 0);
+    assert!(!is_active_device(signaled_ptr));
+}
+
+#[test]
+fn device_registry_multiple_live_devices_and_sret_calls_on_remaining_device() {
+    let dev_a = create_device(Arc::new(MockHost::new()));
+    let dev_b = create_device(Arc::new(MockHost::new()));
+    let dp_a = dev_a.as_void_ptr();
+    let dp_b = dev_b.as_void_ptr();
+    assert_ne!(dp_a, dp_b);
+    assert!(is_active_device(dp_a));
+    assert!(is_active_device(dp_b));
+
+    drop(dev_a);
+    assert!(!is_active_device(dp_a));
+    assert!(is_active_device(dp_b));
+
+    // All four struct-returning slots still work sret-first on B after A is dropped.
+    let vtbl_b = unsafe { *(dp_b as *const *const usize) };
+    let desc = D3D12_RESOURCE_DESC::buffer(256, D3D12_RESOURCE_FLAG_NONE);
+    let slot25 = slot_fn!(vtbl_b, 25usize, Slot25Fn);
+    let mut out25 = D3D12_RESOURCE_ALLOCATION_INFO::default();
+    assert_eq!(
+        unsafe { slot25(mut_ptr(&mut out25), dp_b, 1, 1, &desc) },
+        &raw mut out25
+    );
+    assert!(out25.size_in_bytes >= 256);
+    assert!(out25.alignment >= 1);
+
+    let slot26 = slot_fn!(vtbl_b, 26usize, Slot26Fn);
+    let mut out26 = D3D12_HEAP_PROPERTIES::default();
+    assert_eq!(
+        unsafe { slot26(mut_ptr(&mut out26), dp_b, 0x3C, D3D12_HEAP_TYPE_UPLOAD) },
+        &raw mut out26
+    );
+    assert_eq!(out26.ty, D3D12_HEAP_TYPE_UPLOAD);
+    assert_eq!(out26.creation_node_mask, 0x3C);
+    assert_eq!(out26.visible_node_mask, 0x3C);
+
+    let sentinel = D3D12_RESOURCE_ALLOCATION_INFO {
+        size_in_bytes: u64::MAX,
+        alignment: 0,
+    };
+    let slot56 = slot_fn!(vtbl_b, 56usize, Slot56Fn);
+    let mut out56 = D3D12_RESOURCE_ALLOCATION_INFO {
+        size_in_bytes: 1,
+        alignment: 2,
+    };
+    assert_eq!(
+        unsafe { slot56(mut_ptr(&mut out56), dp_b, 1, 1, &desc, std::ptr::null_mut()) },
+        &raw mut out56
+    );
+    assert_eq!(out56, sentinel);
+
+    let slot68 = slot_fn!(vtbl_b, 68usize, Slot68Fn);
+    let mut out68 = D3D12_RESOURCE_ALLOCATION_INFO {
+        size_in_bytes: 3,
+        alignment: 4,
+    };
+    assert_eq!(
+        unsafe {
+            slot68(
+                mut_ptr(&mut out68),
+                dp_b,
+                1,
+                1,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+            )
+        },
+        &raw mut out68
+    );
+    assert_eq!(out68, sentinel);
+
+    assert!(is_active_device(dp_b));
+    drop(dev_b);
+    assert!(!is_active_device(dp_b));
 }
 
 #[test]

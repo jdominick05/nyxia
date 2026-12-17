@@ -14,6 +14,7 @@ pub mod blob;
 pub mod cmdlist;
 pub mod com;
 pub mod device;
+mod device_registry;
 mod device_stubs;
 pub mod dxbc;
 pub mod dxgi;

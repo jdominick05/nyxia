@@ -531,3 +531,38 @@ pointers and assert the out buffer receives the expected value, the returned poi
 out buffer, and the device COM object header (vtable pointer and refcount) is unchanged with
 AddRef/Release still working before and after. Slot names, offsets, vtable size, and all other
 slot behavior are unchanged.
+
+---
+
+## 11. Revision (issue #125): restore live guest sret-first placement with dual-convention detection
+
+Live scratch-probe observations (kept outside the repository) showed that the guest uses the
+Win64 sret-first convention for the struct-returning device slots 25 (`GetResourceAllocationInfo`),
+26 (`GetCustomHeapProperties`), 56 (`GetResourceAllocationInfo1`), and 68
+(`GetResourceAllocationInfo2`): `rcx` is the hidden writable result buffer, `rdx` is the device
+COM `this`, and normal arguments follow in `r8`/`r9`/stack. Under the section 10 model the slot
+read `rdx` as the result buffer and wrote the aggregate over the live device object's header,
+breaking subsequent guest virtual dispatch.
+
+The four slots now use two leading `*mut c_void` parameters returning the aggregate pointer
+(`*mut Aggregate` in `rax`) with unchanged field names, offsets, downstream argument registers,
+and vtable size (`1152`). A process-wide, poison-tolerant live-device pointer registry
+(`crates/nyxia-d3d12/src/device_registry.rs`, populated on device creation and cleared from
+`DeviceState::drop`) disambiguates the convention by pointer value only:
+
+- if `arg1` is a registered live device pointer, it is the MSVC member order (`this = arg1`,
+  `result = arg2`); if `arg2` is also a registered device the write is refused (null result);
+- otherwise it is the live guest sret-first order (`result = arg1`, `this = arg2`).
+
+Resolution never dereferences, traces, or allocates while holding the registry lock; it returns
+a plain `Copy` resolution before any slot work. All four slots trace the resolved `this`, reject
+null or misaligned results without writing, and write the aggregate only through the checked
+non-device result pointer. Slot 25 uses `ID3D12Device::from_raw` only when the resolved `this` is
+a registered device and otherwise writes the default aggregate; slots 26, 56, and 68 never
+dereference `this`, and slots 56/68 never read `pResourceDescs` or touch
+`pResourceAllocationInfo1`. This accepts both the live guest sret-first placement and the standard
+MSVC member order, with synthetic dual-convention, refusal, header-preservation, and registry
+lifecycle tests. See `designs/m8i-sret-fix-plan.md` for the full file-touch matrix, invariants,
+and test plan. Clean-room provenance is unchanged: only repository code, public Win64/MSVC ABI
+rules, and pointer-role-only live placement observations were used; no raw logs, addresses,
+title/archive names, or machine paths are recorded here.
