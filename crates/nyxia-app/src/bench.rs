@@ -1842,7 +1842,110 @@ pub fn build_bench_dxil_sm6() -> Vec<u8> {
 /// depth, and 2D motion vectors for `Fsr4TemporalUpscaler` + `FrameGenSynthesizer`.
 #[must_use]
 pub fn build_bench_fsr4_fg_nyxs() -> Vec<u8> {
-    build_bench_temporal_nyxs()
+    let mut w: Vec<u32> = Vec::new();
+    emit_compute_coords(&mut w);
+    w.push(vop2(0x1A, 5, 4, inline_u32(1))); // v5 = byte_offset_8
+
+    // Load jitter_x (v6), jitter_y (v7), phase (v8), prev_phase (v9) from SRV0 (s[20:23])
+    w.extend(mubuf_off(0x0C, 6, 0, 20, 0));
+    w.extend(mubuf_off(0x0C, 7, 0, 20, 4));
+    w.extend(mubuf_off(0x0C, 8, 0, 20, 8));
+    w.extend(mubuf_off(0x0C, 9, 0, 20, 12));
+    w.push(S_WAITCNT_ZERO);
+
+    // ndc_x, ndc_y in v10, v11 with jitter
+    w.push(vop1(0x06, 38, 0));
+    w.push(vop1(0x2A, 38, vgpr(38)));
+    w.push(vop1(0x06, 39, 1));
+    w.push(vop1(0x2A, 39, vgpr(39)));
+    w.push(vop1(0x06, 10, vgpr(2)));
+    w.push(vop2(0x03, 10, 10, F_HALF));
+    w.push(vop2(0x03, 10, 10, vgpr(6)));
+    w.push(vop2(0x08, 10, 10, vgpr(38)));
+    w.push(vop2(0x08, 10, 10, F_TWO));
+    w.push(vop2(0x03, 10, 10, F_NEG_ONE));
+
+    w.push(vop1(0x06, 11, vgpr(3)));
+    w.push(vop2(0x03, 11, 11, F_HALF));
+    w.push(vop2(0x03, 11, 11, vgpr(7)));
+    w.push(vop2(0x08, 11, 11, vgpr(39)));
+    w.push(vop2(0x08, 11, 11, F_TWO));
+    w.push(vop2(0x03, 11, 11, F_NEG_ONE));
+
+    // Smooth high-contrast diagonal sine wave (avoids v_fract_f32 1-ULP step flips)
+    w.push(vop1(0x01, 40, LITERAL));
+    w.push(4.0f32.to_bits());
+    w.push(vop2(0x08, 12, 10, vgpr(40)));
+    w.push(vop2(0x08, 13, 11, vgpr(40)));
+    w.push(vop2(0x03, 12, 12, vgpr(13)));
+    w.push(vop2(0x03, 12, 12, vgpr(8)));
+    w.push(vop1(0x35, 12, vgpr(12))); // sin in [-1, 1]
+    w.push(vop2(0x08, 12, 12, F_HALF));
+    w.push(vop2(0x03, 12, 12, F_HALF)); // wave in [0, 1]
+
+    // Emerald/cyan diagonal bands
+    w.push(vop1(0x01, 40, LITERAL));
+    w.push(0.16f32.to_bits());
+    w.push(vop2(0x08, 20, 12, vgpr(40)));
+    w.push(vop1(0x01, 40, LITERAL));
+    w.push(0.08f32.to_bits());
+    w.push(vop2(0x03, 20, 20, vgpr(40)));
+
+    w.push(vop1(0x01, 40, LITERAL));
+    w.push(0.68f32.to_bits());
+    w.push(vop2(0x08, 21, 12, vgpr(40)));
+    w.push(vop1(0x01, 40, LITERAL));
+    w.push(0.14f32.to_bits());
+    w.push(vop2(0x03, 21, 21, vgpr(40)));
+
+    w.push(vop1(0x01, 40, LITERAL));
+    w.push(0.48f32.to_bits());
+    w.push(vop2(0x08, 22, 12, vgpr(40)));
+    w.push(vop1(0x01, 40, LITERAL));
+    w.push(0.18f32.to_bits());
+    w.push(vop2(0x03, 22, 22, vgpr(40)));
+
+    // Depth = 0.85 for background, 0.25 for foreground diamond
+    w.push(vop1(0x01, 30, LITERAL));
+    w.push(0.85f32.to_bits());
+    w.push(vop1(0x01, 40, LITERAL));
+    w.push(0.25f32.to_bits());
+    w.push(vop2(0x08, 14, 8, vgpr(40))); // cx = phase * 0.25
+    w.push(vop2(0x04, 15, 14, vgpr(10))); // ndc_x - cx
+    w.push(vop2(0x08, 15, 15, vgpr(15)));
+    w.push(vop1(0x33, 15, vgpr(15))); // |dx|
+    w.push(vop2(0x08, 16, 11, vgpr(11)));
+    w.push(vop1(0x33, 16, vgpr(16))); // |dy|
+    w.push(vop2(0x03, 15, 15, vgpr(16)));
+    w.push(vop1(0x01, 42, F_HALF)); // 0.5 exact threshold
+    w.push(vopc(0x01, 42, vgpr(15))); // diamond hit
+    w.push(vop1(0x01, 40, LITERAL));
+    w.push(0.95f32.to_bits());
+    w.push(vop2(0x01, 20, 40, vgpr(20)));
+    w.push(vop1(0x01, 40, LITERAL));
+    w.push(0.40f32.to_bits());
+    w.push(vop2(0x01, 21, 40, vgpr(21)));
+    w.push(vop1(0x01, 40, LITERAL));
+    w.push(0.15f32.to_bits());
+    w.push(vop2(0x01, 22, 40, vgpr(22)));
+    w.push(vop1(0x01, 40, LITERAL));
+    w.push(0.25f32.to_bits());
+    w.push(vop2(0x01, 30, 40, vgpr(30)));
+
+    // Write Depth (v30) to u1 (s[12:15]) at byte_offset v4
+    w.extend(mubuf(0x1C, 30, 4, 12, true));
+    // Write 2D Motion Vector (mv_x = (prev_phase - phase)*0.125*w, mv_y = 0) to u2 (s[16:19])
+    w.push(vop2(0x04, 32, 8, vgpr(9))); // prev_phase - phase
+    w.push(vop1(0x06, 40, 0));
+    w.push(vop2(0x08, 32, 32, vgpr(40)));
+    w.push(vop1(0x01, 40, LITERAL));
+    w.push(0.125f32.to_bits());
+    w.push(vop2(0x08, 32, 32, vgpr(40)));
+    w.push(vop1(0x01, 33, F_ZERO));
+    w.extend(mubuf(0x1D, 32, 5, 16, true));
+
+    emit_pack_and_store_rgba8(&mut w);
+    standard_bench_nyxs(&w, 0, 2, true)
 }
 
 /// Deterministic 64 KiB payload embedded as `assets/gdk_stream.bin` in `nyxia-bench.szvd`.
@@ -2862,7 +2965,7 @@ pub fn run_bench_suite(
         let page_baseline_errs = validation_errors();
         let pipe = create_page_pipeline(&host, &cache, &vfs, page)?;
         let mut upscaler = create_upscaler_with_tier(upscaler_backend, fsr4_tier);
-        let mut fsr4_upscaler = Fsr4TemporalUpscaler::new(Fsr4Tier::Int8Compute);
+        let mut fsr4_upscaler = Fsr4TemporalUpscaler::new(fsr4_tier);
         let mut prev_fsr4_rgba: Option<Vec<u8>> = None;
         let [rw, rh] = if (page == BenchPage::Temporal && upscaler_backend != UpscalerBackend::Off)
             || page == BenchPage::Fsr4Fg
