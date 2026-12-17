@@ -1,10 +1,13 @@
 //! Clean-room Win64 COM vtable ABI, GUIDs, HRESULTs, and refcounted object wrapper.
 
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::marker::PhantomData;
+use std::mem::{align_of, size_of};
 use std::ops::Deref;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU32, Ordering, fence};
+use std::sync::{Mutex, OnceLock};
 
 /// Win32 / COM `HRESULT` status code.
 pub type HRESULT = i32;
@@ -319,6 +322,54 @@ pub trait ComImpl: Sized {
     const IIDS: &'static [GUID];
 }
 
+/// Wrapper callback applied to each non-zero function-pointer slot of a COM vtable.
+pub type ComVtableSlotWrapper = fn(usize) -> usize;
+
+static VTABLE_SLOT_WRAPPER: OnceLock<ComVtableSlotWrapper> = OnceLock::new();
+static WRAPPED_VTBL_CACHE: OnceLock<Mutex<HashMap<(usize, usize), usize>>> = OnceLock::new();
+
+/// Register the process-wide COM vtable slot wrapper used by [`ComObject::new`].
+///
+/// First registration wins; subsequent calls are no-ops.
+pub fn set_com_vtable_slot_wrapper(wrapper: ComVtableSlotWrapper) {
+    let _ = VTABLE_SLOT_WRAPPER.set(wrapper);
+}
+
+fn wrap_vtbl_with<V: 'static>(vtbl: &'static V, wrapper: ComVtableSlotWrapper) -> *const V {
+    assert!(
+        size_of::<V>() > 0
+            && size_of::<V>().is_multiple_of(size_of::<usize>())
+            && align_of::<V>() <= align_of::<usize>(),
+        "COM vtable type must be a non-empty #[repr(C)] struct of usize-aligned fn pointers"
+    );
+
+    let key = (vtbl as *const V as usize, wrapper as usize);
+    let cache = WRAPPED_VTBL_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&cached) = guard.get(&key) {
+        return cached as *const V;
+    }
+
+    let count = size_of::<V>() / size_of::<usize>();
+    // SAFETY: `V` is a static `#[repr(C)]` vtable of `count` `usize`-sized fn pointers,
+    // verified above for non-zero size, `usize` multiple size, and `<= align_of::<usize>()`.
+    let src = unsafe { std::slice::from_raw_parts((vtbl as *const V).cast::<usize>(), count) };
+    let mut slots = Vec::with_capacity(count);
+    for &raw_slot in src {
+        let wrapped = if raw_slot == 0 {
+            0
+        } else {
+            let candidate = wrapper(raw_slot);
+            if candidate == 0 { raw_slot } else { candidate }
+        };
+        slots.push(wrapped);
+    }
+
+    let ptr = Box::into_raw(slots.into_boxed_slice()) as *const usize as usize;
+    guard.insert(key, ptr);
+    ptr as *const V
+}
+
 /// Layout-compatible COM object header + vtable pointer + state.
 ///
 /// The first field is always `*const V`, matching the Win64 COM ABI where an
@@ -335,8 +386,12 @@ pub struct ComObject<V: 'static, S: ComImpl> {
 impl<V: 'static, S: ComImpl> ComObject<V, S> {
     /// Allocate a new COM object on the heap with initial refcount `1`.
     pub fn new(vtbl: &'static V, state: S) -> ComPtr<Self> {
+        let vtbl_ptr = match VTABLE_SLOT_WRAPPER.get() {
+            Some(&w) => wrap_vtbl_with(vtbl, w),
+            None => vtbl as *const V,
+        };
         let boxed = Box::new(Self {
-            vtbl: vtbl as *const V,
+            vtbl: vtbl_ptr,
             refcount: AtomicU32::new(1),
             state,
         });
@@ -527,5 +582,78 @@ pub const fn unknown_vtbl<V: 'static, S: ComImpl>() -> IUnknownVtbl {
         query_interface: ComObject::<V, S>::query_interface,
         add_ref: ComObject::<V, S>::add_ref,
         release: ComObject::<V, S>::release,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct DummyState;
+
+    impl ComImpl for DummyState {
+        const IIDS: &'static [GUID] = &[];
+    }
+
+    static TEST_UNKNOWN_VTBL: IUnknownVtbl = unknown_vtbl::<IUnknownVtbl, DummyState>();
+
+    fn wrapper_add_one(slot: usize) -> usize {
+        slot.wrapping_add(1)
+    }
+
+    fn wrapper_xor_tag(slot: usize) -> usize {
+        slot ^ 0x1000
+    }
+
+    fn wrapper_returns_zero(_slot: usize) -> usize {
+        0
+    }
+
+    #[test]
+    fn wrap_vtbl_with_transforms_all_slots_and_caches_per_wrapper() {
+        let first = wrap_vtbl_with(&TEST_UNKNOWN_VTBL, wrapper_add_one);
+        let second = wrap_vtbl_with(&TEST_UNKNOWN_VTBL, wrapper_add_one);
+        assert_eq!(
+            first, second,
+            "repeated calls with the same (vtbl, wrapper) must hit cache"
+        );
+        assert_ne!(
+            first as usize, &TEST_UNKNOWN_VTBL as *const IUnknownVtbl as usize,
+            "wrapped vtable must be distinct from the static original"
+        );
+
+        let distinct = wrap_vtbl_with(&TEST_UNKNOWN_VTBL, wrapper_xor_tag);
+        assert_ne!(
+            first, distinct,
+            "distinct wrappers must not alias the same cached vtable"
+        );
+
+        // SAFETY: `first` and `distinct` point to valid boxed `IUnknownVtbl`-sized slot arrays.
+        unsafe {
+            let orig_slots = std::slice::from_raw_parts(
+                (&TEST_UNKNOWN_VTBL as *const IUnknownVtbl).cast::<usize>(),
+                3,
+            );
+            let first_slots = std::slice::from_raw_parts(first.cast::<usize>(), 3);
+            let distinct_slots = std::slice::from_raw_parts(distinct.cast::<usize>(), 3);
+            for i in 0..3 {
+                assert_eq!(first_slots[i], wrapper_add_one(orig_slots[i]));
+                assert_eq!(distinct_slots[i], wrapper_xor_tag(orig_slots[i]));
+            }
+        }
+
+        let fallback = wrap_vtbl_with(&TEST_UNKNOWN_VTBL, wrapper_returns_zero);
+        // SAFETY: `fallback` points to a valid boxed `IUnknownVtbl`-sized slot array.
+        unsafe {
+            let orig_slots = std::slice::from_raw_parts(
+                (&TEST_UNKNOWN_VTBL as *const IUnknownVtbl).cast::<usize>(),
+                3,
+            );
+            let fallback_slots = std::slice::from_raw_parts(fallback.cast::<usize>(), 3);
+            assert_eq!(
+                fallback_slots, orig_slots,
+                "zero return from wrapper must preserve original non-zero slot"
+            );
+        }
     }
 }
