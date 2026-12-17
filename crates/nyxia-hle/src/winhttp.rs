@@ -369,6 +369,7 @@ pub unsafe extern "win64" fn win64_winhttp_query_option(
     const WINHTTP_OPTION_RECEIVE_TIMEOUT: u32 = 6;
     const WINHTTP_OPTION_HANDLE_TYPE: u32 = 9;
     const WINHTTP_OPTION_SECURITY_FLAGS: u32 = 31;
+    const ERROR_WINHTTP_INVALID_OPTION: u32 = 12009;
 
     if lpdw_buffer_length.is_null() {
         set_last_error(ERROR_INVALID_PARAMETER);
@@ -397,7 +398,10 @@ pub unsafe extern "win64" fn win64_winhttp_query_option(
             None => 0,
         },
         WINHTTP_OPTION_SECURITY_FLAGS => 0,
-        _ => 0,
+        _ => {
+            set_last_error(ERROR_WINHTTP_INVALID_OPTION);
+            return 0;
+        }
     };
 
     // SAFETY: Checked non-null above.

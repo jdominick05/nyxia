@@ -1081,7 +1081,11 @@ unsafe extern "win64" fn win64_co_initialize_ex(
 
 unsafe extern "win64" fn win64_co_uninitialize() {}
 
-unsafe extern "win64" fn win64_co_task_mem_free(_pv: *mut c_void) {}
+unsafe extern "win64" fn win64_co_task_mem_free(pv: *mut c_void) {
+    if !pv.is_null() {
+        abi::win64_heap_free(abi::win64_get_process_heap(), 0, pv as usize);
+    }
+}
 
 unsafe extern "win64" fn win64_co_create_guid(pguid: *mut GUID) -> i32 {
     if pguid.is_null() {
@@ -1247,17 +1251,19 @@ pub struct CONSOLE_SCREEN_BUFFER_INFO {
 }
 
 #[repr(C)]
-struct ExceptionRecordHeader {
+struct ExceptionRecord {
     exception_code: u32,
     exception_flags: u32,
     exception_record: usize,
     exception_address: usize,
     number_parameters: u32,
+    _pad: u32,
+    exception_information: [usize; 15],
 }
 
 #[repr(C)]
 struct ExceptionPointers {
-    exception_record: *mut ExceptionRecordHeader,
+    exception_record: *mut ExceptionRecord,
     context_record: *mut c_void,
 }
 
@@ -1328,7 +1334,7 @@ unsafe extern "win64" fn win64_raise_exception(
     dw_exception_code: u32,
     dw_exception_flags: u32,
     n_number_of_arguments: u32,
-    _lp_arguments: *const usize,
+    lp_arguments: *const usize,
 ) {
     let handlers: Vec<usize> = VEH_HANDLERS
         .lock()
@@ -1339,12 +1345,24 @@ unsafe extern "win64" fn win64_raise_exception(
     if handlers.is_empty() {
         return;
     }
-    let mut record = ExceptionRecordHeader {
+    let mut info = [0usize; 15];
+    let num_params = if lp_arguments.is_null() {
+        0
+    } else {
+        let n = (n_number_of_arguments as usize).min(15);
+        // SAFETY: Caller guarantees `lp_arguments` is readable for `n` `usize` elements.
+        let src = unsafe { std::slice::from_raw_parts(lp_arguments, n) };
+        info[..n].copy_from_slice(src);
+        n as u32
+    };
+    let mut record = ExceptionRecord {
         exception_code: dw_exception_code,
         exception_flags: dw_exception_flags,
         exception_record: 0,
         exception_address: 0,
-        number_parameters: n_number_of_arguments.min(15),
+        number_parameters: num_params,
+        _pad: 0,
+        exception_information: info,
     };
     let mut ptrs = ExceptionPointers {
         exception_record: &mut record,
@@ -1355,8 +1373,8 @@ unsafe extern "win64" fn win64_raise_exception(
         let handler: unsafe extern "win64" fn(*mut ExceptionPointers) -> i32 =
             unsafe { std::mem::transmute(addr) };
         let disposition = unsafe { handler(&mut ptrs) };
-        if disposition == -1 {
-            // EXCEPTION_CONTINUE_EXECUTION
+        if disposition == -1 || disposition == 1 {
+            // EXCEPTION_CONTINUE_EXECUTION (-1) or EXCEPTION_EXECUTE_HANDLER (1)
             break;
         }
     }

@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
+use nyxia_hle::kernel::abi;
 use nyxia_hle::pe::ImportSymbol;
 use nyxia_hle::win32_extra::{
     BY_HANDLE_FILE_INFORMATION, CONSOLE_SCREEN_BUFFER_INFO, SListEntry, SListHeader, SYSTEM_INFO,
@@ -667,4 +668,206 @@ fn vfs_files_env_console_veh_and_locale_semantics() {
             2 // CSTR_EQUAL
         );
     }
+}
+
+static TP_TIMER_COUNT: AtomicU32 = AtomicU32::new(0);
+static TP_WAIT_RESULT: AtomicU32 = AtomicU32::new(u32::MAX);
+
+unsafe extern "win64" fn sample_tp_timer(_instance: usize, _context: usize, _timer: usize) {
+    TP_TIMER_COUNT.fetch_add(1, Ordering::SeqCst);
+}
+
+unsafe extern "win64" fn sample_tp_wait(
+    _instance: usize,
+    _context: usize,
+    _wait: usize,
+    wait_result: u32,
+) {
+    TP_WAIT_RESULT.store(wait_result, Ordering::SeqCst);
+}
+
+#[test]
+fn threadpool_periodic_timer_absolute_due_time_and_null_timeout_wait() {
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    let reg = make_registry();
+    let create_timer: extern "win64" fn(usize, usize, *const c_void) -> usize =
+        unsafe { std::mem::transmute(resolve_fn(&reg, "kernel32", "CreateThreadpoolTimer")) };
+    let set_timer: unsafe extern "win64" fn(usize, *const i64, u32, u32) =
+        unsafe { std::mem::transmute(resolve_fn(&reg, "kernel32", "SetThreadpoolTimer")) };
+    let wait_timer: extern "win64" fn(usize, i32) = unsafe {
+        std::mem::transmute(resolve_fn(
+            &reg,
+            "kernel32",
+            "WaitForThreadpoolTimerCallbacks",
+        ))
+    };
+    let close_timer: extern "win64" fn(usize) =
+        unsafe { std::mem::transmute(resolve_fn(&reg, "kernel32", "CloseThreadpoolTimer")) };
+
+    // 1. Periodic timer fires multiple times.
+    TP_TIMER_COUNT.store(0, Ordering::SeqCst);
+    let tm = create_timer(sample_tp_timer as *const () as usize, 0, std::ptr::null());
+    assert_ne!(tm, 0);
+    let due_rel: i64 = -50_000; // -5 ms relative
+    unsafe { set_timer(tm, &due_rel, 15, 0) };
+    std::thread::sleep(Duration::from_millis(80));
+    unsafe { set_timer(tm, std::ptr::null(), 0, 0) };
+    wait_timer(tm, 1);
+    assert!(
+        TP_TIMER_COUNT.load(Ordering::SeqCst) >= 2,
+        "expected periodic timer to fire at least twice"
+    );
+
+    // 2. Absolute FILETIME due time (~80ms in the future) does not fire immediately.
+    TP_TIMER_COUNT.store(0, Ordering::SeqCst);
+    let now_unix_100ns = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos() as u64
+        / 100;
+    let abs_filetime = (now_unix_100ns + 116_444_736_000_000_000 + 800_000) as i64; // +80ms
+    unsafe { set_timer(tm, &abs_filetime, 0, 0) };
+    std::thread::sleep(Duration::from_millis(15));
+    assert_eq!(
+        TP_TIMER_COUNT.load(Ordering::SeqCst),
+        0,
+        "absolute due time should not fire immediately"
+    );
+    wait_timer(tm, 0);
+    assert_eq!(TP_TIMER_COUNT.load(Ordering::SeqCst), 1);
+    close_timer(tm);
+
+    // 3. SetThreadpoolWait with null timeout waits until event is signaled.
+    let dir = TempDir::new("tp-wait");
+    let vfs = Arc::new(LooseDirVfs::open(&dir.0).unwrap());
+    let ctx = KernelContext::new(vfs, Arc::from(default_memory()), Arc::from(default_clock()));
+    let _guard = KernelContext::enter(&ctx);
+
+    let ev = ctx.create_event(true, false);
+    let create_wait: extern "win64" fn(usize, usize, *const c_void) -> usize =
+        unsafe { std::mem::transmute(resolve_fn(&reg, "kernel32", "CreateThreadpoolWait")) };
+    let set_wait: unsafe extern "win64" fn(usize, u64, *const i64) =
+        unsafe { std::mem::transmute(resolve_fn(&reg, "kernel32", "SetThreadpoolWait")) };
+    let wait_wait: extern "win64" fn(usize, i32) = unsafe {
+        std::mem::transmute(resolve_fn(
+            &reg,
+            "kernel32",
+            "WaitForThreadpoolWaitCallbacks",
+        ))
+    };
+    let close_wait: extern "win64" fn(usize) =
+        unsafe { std::mem::transmute(resolve_fn(&reg, "kernel32", "CloseThreadpoolWait")) };
+
+    TP_WAIT_RESULT.store(u32::MAX, Ordering::SeqCst);
+    let pw = create_wait(sample_tp_wait as *const () as usize, 0, std::ptr::null());
+    assert_ne!(pw, 0);
+    unsafe { set_wait(pw, ev, std::ptr::null()) };
+    std::thread::sleep(Duration::from_millis(25));
+    assert_eq!(TP_WAIT_RESULT.load(Ordering::SeqCst), u32::MAX);
+    ctx.set_event(ev).unwrap();
+    wait_wait(pw, 0);
+    assert_eq!(TP_WAIT_RESULT.load(Ordering::SeqCst), 0); // WAIT_OBJECT_0
+    close_wait(pw);
+}
+
+#[test]
+fn duplicate_handle_shares_file_cursor() {
+    let dir = TempDir::new("dup-cursor");
+    fs::write(dir.0.join("data.bin"), b"ABCDEFGHIJ").unwrap();
+    let vfs = Arc::new(LooseDirVfs::open(&dir.0).unwrap());
+    let ctx = KernelContext::new(vfs, Arc::from(default_memory()), Arc::from(default_clock()));
+    let _guard = KernelContext::enter(&ctx);
+
+    let reg = make_registry();
+    let create_file2: unsafe extern "win64" fn(*const u16, u32, u32, u32, *const c_void) -> u64 =
+        unsafe { std::mem::transmute(resolve_fn(&reg, "kernel32", "CreateFile2")) };
+    let set_fp: unsafe extern "win64" fn(u64, i32, *mut i32, u32) -> u32 =
+        unsafe { std::mem::transmute(resolve_fn(&reg, "kernel32", "SetFilePointer")) };
+    let dup_handle: unsafe extern "win64" fn(u64, u64, u64, *mut u64, u32, i32, u32) -> i32 =
+        unsafe { std::mem::transmute(resolve_fn(&reg, "kernel32", "DuplicateHandle")) };
+
+    let path = utf16_nul("data.bin");
+    unsafe {
+        let h1 = create_file2(path.as_ptr(), 0x8000_0000, 1, 3, std::ptr::null());
+        assert_ne!(h1, u64::MAX);
+        let mut h2 = 0u64;
+        assert_eq!(dup_handle(u64::MAX, h1, u64::MAX, &mut h2, 0, 0, 0), 1);
+
+        // Seek on h1 -> read from h2 sees the shared offset.
+        assert_eq!(set_fp(h1, 3, std::ptr::null_mut(), 0), 3);
+        let mut buf = [0u8; 3];
+        let mut read = 0u32;
+        assert_eq!(
+            abi::win64_read_file(h2, buf.as_mut_ptr(), 3, &mut read, 0),
+            1
+        );
+        assert_eq!(read, 3);
+        assert_eq!(&buf, b"DEF");
+
+        // Reading on h2 also advanced h1's cursor (now at 6 -> "GHI").
+        let mut buf2 = [0u8; 3];
+        assert_eq!(
+            abi::win64_read_file(h1, buf2.as_mut_ptr(), 3, &mut read, 0),
+            1
+        );
+        assert_eq!(read, 3);
+        assert_eq!(&buf2, b"GHI");
+    }
+}
+
+static VEH_SEEN_ARG0: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[repr(C)]
+struct TestExceptionRecord {
+    exception_code: u32,
+    exception_flags: u32,
+    exception_record: usize,
+    exception_address: usize,
+    number_parameters: u32,
+    _pad: u32,
+    exception_information: [usize; 15],
+}
+
+#[repr(C)]
+struct TestExceptionPointers {
+    exception_record: *const TestExceptionRecord,
+    context_record: *mut c_void,
+}
+
+unsafe extern "win64" fn sample_veh_handler(ptrs: *mut TestExceptionPointers) -> i32 {
+    unsafe {
+        let rec = &*(*ptrs).exception_record;
+        if rec.number_parameters > 0 {
+            VEH_SEEN_ARG0.store(rec.exception_information[0], Ordering::SeqCst);
+        }
+    }
+    -1 // EXCEPTION_CONTINUE_EXECUTION
+}
+
+#[test]
+fn raise_exception_passes_arguments_to_veh() {
+    let reg = make_registry();
+    let add_veh: extern "win64" fn(u32, usize) -> usize =
+        unsafe { std::mem::transmute(resolve_fn(&reg, "kernel32", "AddVectoredExceptionHandler")) };
+    let rem_veh: extern "win64" fn(usize) -> u32 = unsafe {
+        std::mem::transmute(resolve_fn(
+            &reg,
+            "kernel32",
+            "RemoveVectoredExceptionHandler",
+        ))
+    };
+    let raise_exc: unsafe extern "win64" fn(u32, u32, u32, *const usize) =
+        unsafe { std::mem::transmute(resolve_fn(&reg, "kernel32", "RaiseException")) };
+
+    VEH_SEEN_ARG0.store(0, Ordering::SeqCst);
+    let h = add_veh(1, sample_veh_handler as *const () as usize);
+    assert_ne!(h, 0);
+    let args = [0xDEAD_BEEF_CAFE_BABEusize, 42];
+    unsafe { raise_exc(0xE000_0001, 0, 2, args.as_ptr()) };
+    assert_eq!(
+        VEH_SEEN_ARG0.load(Ordering::SeqCst),
+        0xDEAD_BEEF_CAFE_BABEusize
+    );
+    assert_eq!(rem_veh(h), 1);
 }

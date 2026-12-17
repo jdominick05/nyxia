@@ -4,15 +4,22 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::exports::ExportRegistry;
-use crate::kernel::{ERROR_INVALID_PARAMETER, ERROR_SUCCESS, KernelContext, set_last_error};
+use crate::kernel::{
+    ERROR_INVALID_PARAMETER, ERROR_SUCCESS, KernelContext, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    set_last_error,
+};
+
+const FILETIME_UNIX_DIFF_100NS: u64 = 116_444_736_000_000_000;
 
 struct WorkState {
     handle: usize,
     callback: usize,
     context: usize,
+    generation: AtomicU64,
+    cancelled: AtomicBool,
     in_flight: Mutex<usize>,
     cv: Condvar,
 }
@@ -49,6 +56,41 @@ fn alloc_tp_handle() -> usize {
     NEXT_TP_HANDLE.fetch_add(1, Ordering::Relaxed)
 }
 
+fn due_time_to_duration(due_100ns: i64) -> Duration {
+    if due_100ns < 0 {
+        let ticks = due_100ns.unsigned_abs();
+        Duration::from_nanos(ticks.saturating_mul(100))
+    } else if due_100ns == 0 {
+        Duration::ZERO
+    } else {
+        let unix_100ns = (due_100ns as u64).saturating_sub(FILETIME_UNIX_DIFF_100NS);
+        let target = UNIX_EPOCH + Duration::from_nanos(unix_100ns.saturating_mul(100));
+        target
+            .duration_since(SystemTime::now())
+            .unwrap_or(Duration::ZERO)
+    }
+}
+
+fn sleep_interruptible(
+    total: Duration,
+    cancelled: &AtomicBool,
+    generation: &AtomicU64,
+    expected_gen: u64,
+) -> bool {
+    let deadline = Instant::now() + total;
+    loop {
+        if cancelled.load(Ordering::Acquire) || generation.load(Ordering::Acquire) != expected_gen {
+            return false;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return true;
+        }
+        let rem = deadline.saturating_duration_since(now);
+        std::thread::sleep(rem.min(Duration::from_millis(10)));
+    }
+}
+
 /// `CreateThreadpoolWork(pfnwk, pv, pcbe)`.
 pub extern "win64" fn win64_create_threadpool_work(
     pfnwk: usize,
@@ -64,6 +106,8 @@ pub extern "win64" fn win64_create_threadpool_work(
         handle,
         callback: pfnwk,
         context: pv,
+        generation: AtomicU64::new(0),
+        cancelled: AtomicBool::new(false),
         in_flight: Mutex::new(0),
         cv: Condvar::new(),
     });
@@ -85,17 +129,23 @@ pub extern "win64" fn win64_submit_threadpool_work(pwk: usize) {
     let Some(state) = state else {
         return;
     };
+    state.cancelled.store(false, Ordering::Release);
+    let generation = state.generation.load(Ordering::Acquire);
     {
         let mut count = state.in_flight.lock().unwrap_or_else(|e| e.into_inner());
         *count += 1;
     }
     let ctx = KernelContext::current();
     std::thread::spawn(move || {
-        let _guard = ctx.as_ref().map(KernelContext::enter);
-        // SAFETY: `state.callback` is a guest `PTP_WORK_CALLBACK`.
-        let cb: unsafe extern "win64" fn(usize, usize, usize) =
-            unsafe { std::mem::transmute(state.callback) };
-        unsafe { cb(0, state.context, state.handle) };
+        if !state.cancelled.load(Ordering::Acquire)
+            && state.generation.load(Ordering::Acquire) == generation
+        {
+            let _guard = ctx.as_ref().map(KernelContext::enter);
+            // SAFETY: `state.callback` is a guest `PTP_WORK_CALLBACK`.
+            let cb: unsafe extern "win64" fn(usize, usize, usize) =
+                unsafe { std::mem::transmute(state.callback) };
+            unsafe { cb(0, state.context, state.handle) };
+        }
         let mut count = state.in_flight.lock().unwrap_or_else(|e| e.into_inner());
         *count = count.saturating_sub(1);
         state.cv.notify_all();
@@ -105,7 +155,7 @@ pub extern "win64" fn win64_submit_threadpool_work(pwk: usize) {
 /// `WaitForThreadpoolWorkCallbacks(pwk, fCancelPendingCallbacks)`.
 pub extern "win64" fn win64_wait_for_threadpool_work_callbacks(
     pwk: usize,
-    _f_cancel_pending_callbacks: i32,
+    f_cancel_pending_callbacks: i32,
 ) {
     let state = WORK_TABLE
         .lock()
@@ -115,6 +165,10 @@ pub extern "win64" fn win64_wait_for_threadpool_work_callbacks(
     let Some(state) = state else {
         return;
     };
+    if f_cancel_pending_callbacks != 0 {
+        state.cancelled.store(true, Ordering::Release);
+        state.generation.fetch_add(1, Ordering::AcqRel);
+    }
     let mut count = state.in_flight.lock().unwrap_or_else(|e| e.into_inner());
     while *count > 0 {
         count = state.cv.wait(count).unwrap_or_else(|e| e.into_inner());
@@ -123,10 +177,14 @@ pub extern "win64" fn win64_wait_for_threadpool_work_callbacks(
 
 /// `CloseThreadpoolWork(pwk)`.
 pub extern "win64" fn win64_close_threadpool_work(pwk: usize) {
-    WORK_TABLE
+    if let Some(state) = WORK_TABLE
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .remove(&pwk);
+        .remove(&pwk)
+    {
+        state.cancelled.store(true, Ordering::Release);
+        state.generation.fetch_add(1, Ordering::AcqRel);
+    }
 }
 
 /// `CreateThreadpoolTimer(pfnti, pv, pcbe)`.
@@ -183,35 +241,49 @@ pub unsafe extern "win64" fn win64_set_threadpool_timer(
     state.cancelled.store(false, Ordering::Release);
     // SAFETY: Checked non-null above.
     let due_100ns = unsafe { *pft_due_time };
-    let delay_ms = if due_100ns < 0 {
-        ((-due_100ns) / 10_000).min(50) as u64
-    } else {
-        0
-    };
-    if ms_period == 0 || due_100ns <= 0 {
-        {
-            let mut count = state.in_flight.lock().unwrap_or_else(|e| e.into_inner());
-            *count += 1;
-        }
-        let ctx = KernelContext::current();
-        std::thread::spawn(move || {
-            if delay_ms > 0 {
-                std::thread::sleep(Duration::from_millis(delay_ms));
-            }
-            if !state.cancelled.load(Ordering::Acquire)
-                && state.generation.load(Ordering::Acquire) == generation
-            {
-                let _guard = ctx.as_ref().map(KernelContext::enter);
-                // SAFETY: `state.callback` is a guest `PTP_TIMER_CALLBACK`.
-                let cb: unsafe extern "win64" fn(usize, usize, usize) =
-                    unsafe { std::mem::transmute(state.callback) };
-                unsafe { cb(0, state.context, state.handle) };
-            }
-            let mut count = state.in_flight.lock().unwrap_or_else(|e| e.into_inner());
-            *count = count.saturating_sub(1);
-            state.cv.notify_all();
-        });
+    let initial_delay = due_time_to_duration(due_100ns);
+    {
+        let mut count = state.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+        *count += 1;
     }
+    let ctx = KernelContext::current();
+    std::thread::spawn(move || {
+        if sleep_interruptible(
+            initial_delay,
+            &state.cancelled,
+            &state.generation,
+            generation,
+        ) {
+            loop {
+                if state.cancelled.load(Ordering::Acquire)
+                    || state.generation.load(Ordering::Acquire) != generation
+                {
+                    break;
+                }
+                {
+                    let _guard = ctx.as_ref().map(KernelContext::enter);
+                    // SAFETY: `state.callback` is a guest `PTP_TIMER_CALLBACK`.
+                    let cb: unsafe extern "win64" fn(usize, usize, usize) =
+                        unsafe { std::mem::transmute(state.callback) };
+                    unsafe { cb(0, state.context, state.handle) };
+                }
+                if ms_period == 0 {
+                    break;
+                }
+                if !sleep_interruptible(
+                    Duration::from_millis(u64::from(ms_period)),
+                    &state.cancelled,
+                    &state.generation,
+                    generation,
+                ) {
+                    break;
+                }
+            }
+        }
+        let mut count = state.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+        *count = count.saturating_sub(1);
+        state.cv.notify_all();
+    });
 }
 
 /// `WaitForThreadpoolTimerCallbacks(pti, fCancelPendingCallbacks)`.
@@ -229,6 +301,7 @@ pub extern "win64" fn win64_wait_for_threadpool_timer_callbacks(
     };
     if f_cancel_pending_callbacks != 0 {
         state.cancelled.store(true, Ordering::Release);
+        state.generation.fetch_add(1, Ordering::AcqRel);
     }
     let mut count = state.in_flight.lock().unwrap_or_else(|e| e.into_inner());
     while *count > 0 {
@@ -244,6 +317,7 @@ pub extern "win64" fn win64_close_threadpool_timer(pti: usize) {
         .remove(&pti)
     {
         state.cancelled.store(true, Ordering::Release);
+        state.generation.fetch_add(1, Ordering::AcqRel);
     }
 }
 
@@ -298,16 +372,11 @@ pub unsafe extern "win64" fn win64_set_threadpool_wait(
         return;
     }
     state.cancelled.store(false, Ordering::Release);
-    let timeout_ms = if pft_timeout.is_null() {
-        100u32
+    let timeout: Option<Duration> = if pft_timeout.is_null() {
+        None
     } else {
         // SAFETY: Checked non-null above.
-        let val = unsafe { *pft_timeout };
-        if val < 0 {
-            ((-val) / 10_000).min(100) as u32
-        } else {
-            0
-        }
+        Some(due_time_to_duration(unsafe { *pft_timeout }))
     };
     {
         let mut count = state.in_flight.lock().unwrap_or_else(|e| e.into_inner());
@@ -315,10 +384,36 @@ pub unsafe extern "win64" fn win64_set_threadpool_wait(
     }
     let ctx = KernelContext::current();
     std::thread::spawn(move || {
+        let deadline = timeout.map(|d| Instant::now() + d);
         let wait_result = if let Some(ref c) = ctx {
-            c.wait_for_single_object(h, timeout_ms)
+            loop {
+                if state.cancelled.load(Ordering::Acquire)
+                    || state.generation.load(Ordering::Acquire) != generation
+                {
+                    break WAIT_TIMEOUT;
+                }
+                let slice_ms = match deadline {
+                    None => 20,
+                    Some(dl) => {
+                        let now = Instant::now();
+                        if now >= dl {
+                            break c.wait_for_single_object(h, 0);
+                        }
+                        dl.saturating_duration_since(now).as_millis().min(20) as u32
+                    }
+                };
+                let res = c.wait_for_single_object(h, slice_ms);
+                if res != WAIT_TIMEOUT {
+                    break res;
+                }
+                if let Some(dl) = deadline
+                    && Instant::now() >= dl
+                {
+                    break WAIT_TIMEOUT;
+                }
+            }
         } else {
-            0
+            WAIT_OBJECT_0
         };
         if !state.cancelled.load(Ordering::Acquire)
             && state.generation.load(Ordering::Acquire) == generation
@@ -350,6 +445,7 @@ pub extern "win64" fn win64_wait_for_threadpool_wait_callbacks(
     };
     if f_cancel_pending_callbacks != 0 {
         state.cancelled.store(true, Ordering::Release);
+        state.generation.fetch_add(1, Ordering::AcqRel);
     }
     let mut count = state.in_flight.lock().unwrap_or_else(|e| e.into_inner());
     while *count > 0 {
@@ -365,6 +461,7 @@ pub extern "win64" fn win64_close_threadpool_wait(pwa: usize) {
         .remove(&pwa)
     {
         state.cancelled.store(true, Ordering::Release);
+        state.generation.fetch_add(1, Ordering::AcqRel);
     }
 }
 
@@ -400,7 +497,7 @@ pub extern "win64" fn win64_queue_user_work_item(
     1
 }
 
-/// Register all Win32 Threadpool exports on `"kernel32"` and `"kernelbase"`.
+/// Register all Win32 Threadpool exports on `"kernelbase"` (aliased to `"kernel32"`).
 pub fn register_threadpool_exports(registry: &mut ExportRegistry) {
     let fns: [(&str, usize); 16] = [
         (
