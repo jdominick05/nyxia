@@ -401,6 +401,11 @@ impl NyrsRootSignature {
         if bytes.get(pos..pos + 4) == Some(b"NYRM") {
             pos += 4;
             meta.origin_version = read_u32(&mut pos)?;
+            if meta.origin_version != D3D_ROOT_SIGNATURE_VERSION_1_0
+                && meta.origin_version != D3D_ROOT_SIGNATURE_VERSION_1_1
+            {
+                return None;
+            }
             meta.flags = read_u32(&mut pos)?;
             let pv_len = read_u32(&mut pos)? as usize;
             meta.param_visibilities.reserve(pv_len.min(64));
@@ -755,12 +760,17 @@ fn border_color_to_d3d12(color: BorderColor) -> u32 {
 pub fn create_root_signature_deserializer(
     bytes: &[u8],
 ) -> Option<ComPtr<ID3D12RootSignatureDeserializer>> {
-    let nyrs = NyrsRootSignature::decode(bytes)?;
-    let mut flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
+    let (nyrs, meta) = NyrsRootSignature::decode_with_meta(bytes)?;
+    let mut flags = meta.flags;
     let mut ranges_storage: Vec<Box<[D3D12_DESCRIPTOR_RANGE]>> = Vec::new();
     let mut params: Vec<D3D12_ROOT_PARAMETER> = Vec::new();
 
-    for p in &nyrs.parameters {
+    for (p_idx, p) in nyrs.parameters.iter().enumerate() {
+        let vis = meta
+            .param_visibilities
+            .get(p_idx)
+            .copied()
+            .unwrap_or(D3D12_SHADER_VISIBILITY_ALL);
         match p {
             RootParamMeta::Constants {
                 shader_register,
@@ -776,7 +786,7 @@ pub fn create_root_signature_deserializer(
                             num_32bit_values: *dword_count,
                         },
                     },
-                    shader_visibility: D3D12_SHADER_VISIBILITY_ALL,
+                    shader_visibility: vis,
                 });
             }
             RootParamMeta::Cbv {
@@ -791,7 +801,7 @@ pub fn create_root_signature_deserializer(
                             register_space: *register_space,
                         },
                     },
-                    shader_visibility: D3D12_SHADER_VISIBILITY_ALL,
+                    shader_visibility: vis,
                 });
             }
             RootParamMeta::Srv {
@@ -806,7 +816,7 @@ pub fn create_root_signature_deserializer(
                             register_space: *register_space,
                         },
                     },
-                    shader_visibility: D3D12_SHADER_VISIBILITY_ALL,
+                    shader_visibility: vis,
                 });
             }
             RootParamMeta::Uav {
@@ -821,7 +831,7 @@ pub fn create_root_signature_deserializer(
                             register_space: *register_space,
                         },
                     },
-                    shader_visibility: D3D12_SHADER_VISIBILITY_ALL,
+                    shader_visibility: vis,
                 });
             }
             RootParamMeta::Table {
@@ -862,7 +872,7 @@ pub fn create_root_signature_deserializer(
                             p_descriptor_ranges: ptr,
                         },
                     },
-                    shader_visibility: D3D12_SHADER_VISIBILITY_ALL,
+                    shader_visibility: vis,
                 });
             }
             RootParamMeta::ResourceHeap => {
@@ -877,7 +887,8 @@ pub fn create_root_signature_deserializer(
     let samplers: Box<[D3D12_STATIC_SAMPLER_DESC]> = nyrs
         .static_samplers
         .iter()
-        .map(|s| D3D12_STATIC_SAMPLER_DESC {
+        .enumerate()
+        .map(|(s_idx, s)| D3D12_STATIC_SAMPLER_DESC {
             filter: filter_to_d3d12(s.desc.filter, s.desc.mip_filter)
                 | if s.desc.compare.is_some() { 0x80 } else { 0 },
             address_u: address_mode_to_d3d12(s.desc.address_u),
@@ -891,7 +902,11 @@ pub fn create_root_signature_deserializer(
             max_lod: s.desc.max_lod,
             shader_register: s.shader_register,
             register_space: s.register_space,
-            shader_visibility: D3D12_SHADER_VISIBILITY_ALL,
+            shader_visibility: meta
+                .sampler_visibilities
+                .get(s_idx)
+                .copied()
+                .unwrap_or(D3D12_SHADER_VISIBILITY_ALL),
         })
         .collect::<Vec<_>>()
         .into_boxed_slice();

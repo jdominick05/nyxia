@@ -470,6 +470,7 @@ mod tests {
             m == "d3d12_xs.dll" && s == "D3D12CreateRootSignatureDeserializer"
         }));
 
+        const D3D12_SHADER_VISIBILITY_VERTEX: u32 = 1;
         let param = D3D12_ROOT_PARAMETER {
             parameter_type: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
             u: D3D12_ROOT_PARAMETER_UNION {
@@ -479,14 +480,14 @@ mod tests {
                     num_32bit_values: 4,
                 },
             },
-            shader_visibility: D3D12_SHADER_VISIBILITY_ALL,
+            shader_visibility: D3D12_SHADER_VISIBILITY_VERTEX,
         };
         let desc = D3D12_ROOT_SIGNATURE_DESC {
             num_parameters: 1,
             p_parameters: &param,
             num_static_samplers: 0,
             p_static_samplers: std::ptr::null(),
-            flags: 0,
+            flags: 0x1, // ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT
         };
 
         let mut blob_ptr: *mut c_void = std::ptr::null_mut();
@@ -521,7 +522,9 @@ mod tests {
         let deser = deser_ptr as *mut ID3D12RootSignatureDeserializer;
         let out_desc = unsafe { &*((*(*deser).vtbl).get_root_signature_desc)(deser_ptr) };
         assert_eq!(out_desc.num_parameters, 1);
+        assert_eq!(out_desc.flags, 0x1);
         let out_param = unsafe { &*out_desc.p_parameters };
+        assert_eq!(out_param.shader_visibility, D3D12_SHADER_VISIBILITY_VERTEX);
         assert_eq!(
             out_param.parameter_type,
             D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS
