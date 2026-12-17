@@ -904,6 +904,11 @@ fn xbox_discovery_region_is_safe_bounded_e_notimpl() {
             !public.contains(&raw),
             "discovery slot {slot} must be disjoint from public slots"
         );
+        if slot == 131 || slot == 132 {
+            // Slots 131/132 are observed console-origin handlers exercised by
+            // cmdlist_ext_slots_tests.rs; remaining discovery slots stay generic E_NOTIMPL.
+            continue;
+        }
         let f = slot_fn!(vtbl, slot, XboxSlotFn);
         assert_eq!(
             unsafe {
