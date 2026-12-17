@@ -10,6 +10,7 @@
 mod artwork;
 mod bench;
 mod boot_cli;
+mod boot_summary;
 mod config;
 mod demo3d;
 mod ffx_ffi;
@@ -121,12 +122,29 @@ struct Cli {
     /// Echo HLE API calls to stderr and append recent HLE calls to --boot-probe output.
     #[arg(long = "trace-hle")]
     trace_hle: bool,
+
+    /// Enable D3D12 stderr tracing for --boot-probe (equivalent to NYXIA_TRACE_D3D12=1).
+    #[arg(long = "trace-d3d12")]
+    trace_d3d12: bool,
+
+    /// Append a `[nyxia-boot] diagnostic ...` footer line to the full --boot-probe report.
+    #[arg(short = 'v', long = "verbose")]
+    verbose: bool,
+
+    /// Print only one `[nyxia-boot] stage=... status=...` summary line for --boot-probe.
+    #[arg(short = 'q', long = "quiet")]
+    quiet: bool,
+
+    /// Write a deterministic privacy-safe boot-probe summary JSON to PATH.
+    #[arg(long = "probe-summary-json", value_name = "PATH")]
+    probe_summary_json: Option<PathBuf>,
 }
 
 fn main() -> Result<()> {
     attach_parent_console_if_cli();
     let cli = Cli::parse();
     validate_cli(&cli)?;
+    let d3d12_trace_enabled = boot_summary::apply_d3d12_trace_env(cli.trace_d3d12);
 
     if cli.smoke {
         return smoke::run_smoke(cli.device, cli.validation);
@@ -184,25 +202,37 @@ fn main() -> Result<()> {
     if let Some(path) = cli.boot_probe {
         let stage = cli.stage.unwrap_or(boot_cli::BootStage::Map);
         let timeout_ms = cli.timeout_ms.unwrap_or(5000);
-        let report = boot_cli::run_boot_probe(
-            &path,
-            cli.entry.as_deref(),
+        let verbosity = if cli.quiet {
+            boot_summary::BootVerbosity::Quiet
+        } else if cli.verbose {
+            boot_summary::BootVerbosity::Verbose
+        } else {
+            boot_summary::BootVerbosity::Normal
+        };
+        let opts = boot_cli::BootProbeCliOptions {
+            path: &path,
+            entry: cli.entry.as_deref(),
             stage,
             timeout_ms,
-            cli.device,
-            cli.validation,
-            cli.trace_hle,
-        )?;
+            device: cli.device,
+            validation: cli.validation,
+            trace_hle: cli.trace_hle,
+            verbosity,
+            summary_json: cli.probe_summary_json.as_deref(),
+            d3d12_trace_enabled,
+        };
         let stdout = std::io::stdout();
         let mut lock = stdout.lock();
-        write_report_and_flush(&mut lock, &report)?;
-        return Ok(());
+        return boot_cli::run_boot_probe_cli(&opts, &mut lock);
     }
 
     run_gui()
 }
 
-fn write_report_and_flush<W: std::io::Write>(mut out: W, report: &str) -> std::io::Result<()> {
+pub(crate) fn write_report_and_flush<W: std::io::Write>(
+    mut out: W,
+    report: &str,
+) -> std::io::Result<()> {
     out.write_all(report.as_bytes())?;
     out.flush()
 }
@@ -262,6 +292,22 @@ fn validate_cli(cli: &Cli) -> Result<()> {
 
     if cli.trace_hle && cli.boot_probe.is_none() {
         bail!("--trace-hle requires --boot-probe");
+    }
+
+    if cli.verbose && cli.quiet {
+        bail!("--verbose and --quiet are mutually exclusive");
+    }
+
+    if (cli.verbose || cli.quiet) && cli.boot_probe.is_none() {
+        bail!("--verbose and --quiet require --boot-probe");
+    }
+
+    if cli.trace_d3d12 && cli.boot_probe.is_none() {
+        bail!("--trace-d3d12 requires --boot-probe");
+    }
+
+    if cli.probe_summary_json.is_some() && cli.boot_probe.is_none() {
+        bail!("--probe-summary-json requires --boot-probe");
     }
 
     Ok(())
@@ -403,6 +449,147 @@ mod tests {
         let cli = Cli::parse_from(["nyxia-app", "--boot-probe", "title.szvd", "--trace-hle"]);
         assert!(validate_cli(&cli).is_ok());
         assert!(cli.trace_hle);
+    }
+
+    #[test]
+    fn cli_validates_trace_d3d12_flag() {
+        let cli = Cli::parse_from(["nyxia-app", "--trace-d3d12"]);
+        assert_eq!(
+            validate_cli(&cli).unwrap_err().to_string(),
+            "--trace-d3d12 requires --boot-probe"
+        );
+
+        let cli = Cli::parse_from(["nyxia-app", "--dry-run-boot", "title.szvd", "--trace-d3d12"]);
+        assert_eq!(
+            validate_cli(&cli).unwrap_err().to_string(),
+            "--trace-d3d12 requires --boot-probe"
+        );
+
+        let cli = Cli::parse_from(["nyxia-app", "--smoke", "--trace-d3d12"]);
+        assert_eq!(
+            validate_cli(&cli).unwrap_err().to_string(),
+            "--trace-d3d12 requires --boot-probe"
+        );
+
+        let cli = Cli::parse_from(["nyxia-app", "--bench", "--trace-d3d12"]);
+        assert_eq!(
+            validate_cli(&cli).unwrap_err().to_string(),
+            "--trace-d3d12 requires --boot-probe"
+        );
+
+        // Value-less flag: `--trace-d3d12=1` is a clap error.
+        assert!(
+            Cli::try_parse_from(["nyxia-app", "--boot-probe", "title.szvd", "--trace-d3d12=1"])
+                .is_err()
+        );
+
+        let cli = Cli::parse_from(["nyxia-app", "--boot-probe", "title.szvd", "--trace-d3d12"]);
+        assert!(validate_cli(&cli).is_ok());
+        assert!(cli.trace_d3d12);
+
+        let cli = Cli::parse_from([
+            "nyxia-app",
+            "--boot-probe",
+            "title.szvd",
+            "--stage",
+            "map",
+            "--trace-d3d12",
+        ]);
+        assert!(validate_cli(&cli).is_ok());
+        assert!(cli.trace_d3d12);
+    }
+
+    #[test]
+    fn cli_validates_verbosity_and_summary_flags() {
+        let cli = Cli::parse_from([
+            "nyxia-app",
+            "--boot-probe",
+            "title.szvd",
+            "--verbose",
+            "--quiet",
+        ]);
+        assert_eq!(
+            validate_cli(&cli).unwrap_err().to_string(),
+            "--verbose and --quiet are mutually exclusive"
+        );
+
+        let cli = Cli::parse_from(["nyxia-app", "--verbose"]);
+        assert_eq!(
+            validate_cli(&cli).unwrap_err().to_string(),
+            "--verbose and --quiet require --boot-probe"
+        );
+
+        let cli = Cli::parse_from(["nyxia-app", "--quiet"]);
+        assert_eq!(
+            validate_cli(&cli).unwrap_err().to_string(),
+            "--verbose and --quiet require --boot-probe"
+        );
+
+        let cli = Cli::parse_from(["nyxia-app", "--boot-probe", "title.szvd", "-v"]);
+        assert!(validate_cli(&cli).is_ok());
+        assert!(cli.verbose);
+        assert!(!cli.quiet);
+
+        let cli = Cli::parse_from(["nyxia-app", "--boot-probe", "title.szvd", "-q"]);
+        assert!(validate_cli(&cli).is_ok());
+        assert!(cli.quiet);
+        assert!(!cli.verbose);
+
+        let cli = Cli::parse_from([
+            "nyxia-app",
+            "--boot-probe",
+            "title.szvd",
+            "--probe-summary-json",
+            "out.json",
+        ]);
+        assert!(validate_cli(&cli).is_ok());
+        assert_eq!(cli.probe_summary_json, Some(PathBuf::from("out.json")));
+
+        let cli = Cli::parse_from([
+            "nyxia-app",
+            "--dry-run-boot",
+            "title.szvd",
+            "--probe-summary-json",
+            "out.json",
+        ]);
+        assert_eq!(
+            validate_cli(&cli).unwrap_err().to_string(),
+            "--probe-summary-json requires --boot-probe"
+        );
+
+        let cli = Cli::parse_from(["nyxia-app", "--bench", "--probe-summary-json", "out.json"]);
+        assert_eq!(
+            validate_cli(&cli).unwrap_err().to_string(),
+            "--probe-summary-json requires --boot-probe"
+        );
+
+        let cli = Cli::parse_from([
+            "nyxia-app",
+            "--boot-probe",
+            "title.szvd",
+            "--quiet",
+            "--trace-d3d12",
+            "--probe-summary-json",
+            "out.json",
+            "--trace-hle",
+        ]);
+        assert!(validate_cli(&cli).is_ok());
+        assert!(cli.quiet);
+        assert!(cli.trace_d3d12);
+        assert!(cli.trace_hle);
+        assert_eq!(cli.probe_summary_json, Some(PathBuf::from("out.json")));
+    }
+
+    #[test]
+    fn cli_help_documents_new_flags() {
+        let err = Cli::try_parse_from(["nyxia-app", "--help"])
+            .expect_err("--help exits via clap DisplayHelp");
+        assert_eq!(err.kind(), clap::error::ErrorKind::DisplayHelp);
+        let text = err.to_string();
+        assert!(text.contains("--trace-d3d12"), "{text}");
+        assert!(text.contains("--verbose"), "{text}");
+        assert!(text.contains("--quiet"), "{text}");
+        assert!(text.contains("--probe-summary-json"), "{text}");
     }
 
     #[test]

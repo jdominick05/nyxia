@@ -6,6 +6,11 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::boot_summary::{
+    BOOT_SUMMARY_SCHEMA_VERSION, BootD3d12Summary, BootFaultSummary, BootHleSummary,
+    BootProbeStatus, BootProbeSummary, BootVerbosity, GpuRuntimeKind, render_boot_probe_stdout,
+    write_summary_json,
+};
 use anyhow::{Result, bail};
 use gantry_host::context::Context as GantryContext;
 use gantry_host::vkhost::VkHost;
@@ -28,7 +33,10 @@ static LAST_TIMEOUT_PHASE_MS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(u64::MAX);
 
 /// Execution stage for `--boot-probe`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
 pub(crate) enum BootStage {
     /// Map all modules, apply relocations and eager/delay IATs, and verify `.pdata` spans without running guest code.
     Map,
@@ -36,6 +44,17 @@ pub(crate) enum BootStage {
     Init,
     /// Run `Init` and invoke the guest entry point on a timeout-bounded worker thread.
     Entry,
+}
+
+impl BootStage {
+    /// Return the exact lowercase stage token used in JSON and `[nyxia-boot]` stdout lines.
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            BootStage::Map => "map",
+            BootStage::Init => "init",
+            BootStage::Entry => "entry",
+        }
+    }
 }
 
 /// Build the full HLE [`ExportRegistry`] covering kernel/CRT and D3D12 exports.
@@ -169,7 +188,35 @@ fn append_thread_summary(out: &mut String, summary: &nyxia_hle::handles::ThreadS
     }
 }
 
+/// Structured facts collected alongside the human-readable boot-probe report.
+pub(crate) struct BootProbeFacts {
+    status: BootProbeStatus,
+    exit_code: Option<i32>,
+    entry: String,
+    gpu_runtime: GpuRuntimeKind,
+    faults: BootFaultSummary,
+    hle_recent_calls_retained: usize,
+}
+
+/// CLI options for [`run_boot_probe_cli`].
+pub(crate) struct BootProbeCliOptions<'a> {
+    pub(crate) path: &'a Path,
+    pub(crate) entry: Option<&'a str>,
+    pub(crate) stage: BootStage,
+    pub(crate) timeout_ms: u64,
+    pub(crate) device: Option<usize>,
+    pub(crate) validation: bool,
+    pub(crate) trace_hle: bool,
+    pub(crate) verbosity: BootVerbosity,
+    pub(crate) summary_json: Option<&'a Path>,
+    pub(crate) d3d12_trace_enabled: bool,
+}
+
 /// Run a staged live multi-module Win64 boot probe on a `.szvd` virtual disk.
+///
+/// Compatibility wrapper preserving the legacy report-only signature for existing callers/tests;
+/// the CLI path uses [`run_boot_probe_cli`].
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn run_boot_probe(
     path: &Path,
     entry_override: Option<&str>,
@@ -179,6 +226,27 @@ pub(crate) fn run_boot_probe(
     validation: bool,
     trace_hle: bool,
 ) -> Result<String> {
+    run_boot_probe_with_facts(
+        path,
+        entry_override,
+        stage,
+        timeout_ms,
+        device,
+        validation,
+        trace_hle,
+    )
+    .map(|(report, _facts)| report)
+}
+
+pub(crate) fn run_boot_probe_with_facts(
+    path: &Path,
+    entry_override: Option<&str>,
+    stage: BootStage,
+    timeout_ms: u64,
+    device: Option<usize>,
+    validation: bool,
+    trace_hle: bool,
+) -> Result<(String, BootProbeFacts)> {
     if timeout_ms == 0 {
         bail!("--timeout-ms must be greater than 0");
     }
@@ -186,6 +254,13 @@ pub(crate) fn run_boot_probe(
         nyxia_hle::clear_hle_trace();
     }
     let _trace_guard = HleTraceStderrGuard::new(trace_hle);
+    let status: BootProbeStatus;
+    let mut exit_code: Option<i32> = None;
+    let mut gpu_runtime = if matches!(stage, BootStage::Map) {
+        GpuRuntimeKind::SkippedMapStage
+    } else {
+        GpuRuntimeKind::Unknown
+    };
 
     let vfs: Arc<dyn TitleVfs> = Arc::new(
         SzvdReader::open(path)
@@ -217,12 +292,14 @@ pub(crate) fn run_boot_probe(
             match init_d3d12_runtime(&ctx, device, validation) {
                 Ok((runtime_ctx, adapter_name)) => {
                     gpu_note = format!("GPU Runtime: Vulkan 1.3 ({adapter_name})\n");
+                    gpu_runtime = GpuRuntimeKind::Vulkan13;
                     Some(runtime_ctx)
                 }
                 Err(err) if explicit_gpu => return Err(err),
                 Err(err) => {
                     gpu_note =
                         format!("GPU Runtime: CPU-only HLE mode (Vulkan unavailable: {err})\n");
+                    gpu_runtime = GpuRuntimeKind::CpuOnlyHle;
                     None
                 }
             }
@@ -322,6 +399,7 @@ pub(crate) fn run_boot_probe(
                 "Total Mapped Footprint: {total_footprint} bytes ({footprint_mib:.2} MiB)"
             );
             session.shutdown();
+            status = BootProbeStatus::MapOk;
         }
         BootStage::Init => {
             #[cfg(all(windows, target_arch = "x86_64"))]
@@ -371,6 +449,7 @@ pub(crate) fn run_boot_probe(
             // SAFETY: Guest modules were loaded on `ctx` above and no guest entry thread is running.
             unsafe { ctx.unload_modules() };
             let _ = writeln!(out, "Status: INIT_OK (clean detach)");
+            status = BootProbeStatus::InitOk;
         }
         BootStage::Entry => {
             #[cfg(not(target_arch = "x86_64"))]
@@ -496,6 +575,8 @@ pub(crate) fn run_boot_probe(
                         let _ = writeln!(out, "Registered .pdata Entries: {}", res.pdata_count);
                         let _ = writeln!(out, "Entry Exit Code: {}", res.exit_code);
                         let _ = writeln!(out, "Status: EXITED");
+                        status = BootProbeStatus::Exited;
+                        exit_code = Some(res.exit_code);
                     }
                     Ok(Err(err)) => {
                         let _ = handle.join();
@@ -510,6 +591,7 @@ pub(crate) fn run_boot_probe(
                         append_thread_summary(&mut out, &ctx.handles().try_thread_summary());
                         append_recent_hle_calls(&mut out);
                         recent_calls_appended = true;
+                        status = BootProbeStatus::Timeout;
                         // Intentionally detach the runaway worker thread, leak `ctx`, and
                         // forget the D3D12 runtime guard so mapped guest code and .pdata spans
                         // are not unmapped under the worker and teardown never blocks on
@@ -543,7 +625,100 @@ pub(crate) fn run_boot_probe(
         append_recent_hle_calls(&mut out);
     }
 
-    Ok(out)
+    let faults = if matches!(stage, BootStage::Map) {
+        BootFaultSummary::default()
+    } else {
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        {
+            let (host_fault_logs, guest_faults, guest_breakpoints) = veh::snapshot_fault_counts();
+            BootFaultSummary {
+                host_fault_logs,
+                guest_faults,
+                guest_breakpoints,
+            }
+        }
+        #[cfg(not(all(windows, target_arch = "x86_64")))]
+        {
+            BootFaultSummary::default()
+        }
+    };
+    let facts = BootProbeFacts {
+        status,
+        exit_code,
+        entry: entry_path,
+        gpu_runtime,
+        faults,
+        hle_recent_calls_retained: nyxia_hle::recent_hle_calls(usize::MAX).len(),
+    };
+    Ok((out, facts))
+}
+
+/// Run `--boot-probe` with verbosity rendering, optional atomic summary JSON, and error-path output.
+pub(crate) fn run_boot_probe_cli<W: std::io::Write>(
+    opts: &BootProbeCliOptions<'_>,
+    out: &mut W,
+) -> Result<()> {
+    let started = std::time::Instant::now();
+    match run_boot_probe_with_facts(
+        opts.path,
+        opts.entry,
+        opts.stage,
+        opts.timeout_ms,
+        opts.device,
+        opts.validation,
+        opts.trace_hle,
+    ) {
+        Ok((report, facts)) => {
+            let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let summary = BootProbeSummary {
+                schema_version: BOOT_SUMMARY_SCHEMA_VERSION,
+                stage: opts.stage,
+                status: facts.status,
+                exit_code: facts.exit_code,
+                timeout_ms: opts.timeout_ms,
+                elapsed_ms,
+                entry: Some(facts.entry),
+                gpu_runtime: facts.gpu_runtime,
+                faults: facts.faults,
+                hle: BootHleSummary {
+                    trace_requested: opts.trace_hle,
+                    recent_calls_retained: facts.hle_recent_calls_retained,
+                },
+                d3d12: BootD3d12Summary {
+                    trace_enabled: opts.d3d12_trace_enabled,
+                },
+            };
+            if let Some(path) = opts.summary_json {
+                write_summary_json(path, &summary)?;
+            }
+            let rendered = render_boot_probe_stdout(&report, &summary, opts.verbosity);
+            crate::write_report_and_flush(&mut *out, &rendered)?;
+            Ok(())
+        }
+        Err(err) => {
+            let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let summary = BootProbeSummary::error(
+                opts.stage,
+                opts.timeout_ms,
+                elapsed_ms,
+                opts.trace_hle,
+                opts.d3d12_trace_enabled,
+            );
+            if let Some(path) = opts.summary_json
+                && let Err(write_err) = write_summary_json(path, &summary)
+            {
+                return Err(err.context(format!(
+                    "also failed to write --probe-summary-json '{}': {write_err:#}",
+                    path.display()
+                )));
+            }
+            if matches!(opts.verbosity, BootVerbosity::Quiet) {
+                let rendered = render_boot_probe_stdout("", &summary, opts.verbosity);
+                crate::write_report_and_flush(&mut *out, &rendered)?;
+            }
+            Err(err)
+        }
+    }
 }
 
 fn init_d3d12_runtime(
@@ -929,6 +1104,8 @@ mod veh {
     static VEH_HOST_IMAGE_BASE: AtomicUsize = AtomicUsize::new(0);
     static VEH_HOST_IMAGE_SIZE: AtomicUsize = AtomicUsize::new(0);
     static HOST_FAULT_LOG_COUNT: AtomicU32 = AtomicU32::new(0);
+    static GUEST_FAULT_COUNT: AtomicU32 = AtomicU32::new(0);
+    static GUEST_BREAKPOINT_COUNT: AtomicU32 = AtomicU32::new(0);
 
     const MAX_HOST_FAULT_LOGS: u32 = 4;
 
@@ -1063,6 +1240,8 @@ mod veh {
 
     pub(super) fn reset_host_fault_log_count() {
         HOST_FAULT_LOG_COUNT.store(0, Ordering::Release);
+        GUEST_FAULT_COUNT.store(0, Ordering::Release);
+        GUEST_BREAKPOINT_COUNT.store(0, Ordering::Release);
     }
 
     pub(super) fn try_claim_host_fault_log_slot() -> bool {
@@ -1071,6 +1250,21 @@ mod veh {
                 (count < MAX_HOST_FAULT_LOGS).then_some(count + 1)
             })
             .is_ok()
+    }
+
+    pub(super) fn snapshot_fault_counts() -> (u32, u32, u32) {
+        (
+            HOST_FAULT_LOG_COUNT.load(Ordering::Acquire),
+            GUEST_FAULT_COUNT.load(Ordering::Acquire),
+            GUEST_BREAKPOINT_COUNT.load(Ordering::Acquire),
+        )
+    }
+
+    /// Lock-free saturating increment for handler-time counters (no allocation, no panics).
+    fn bump_guest_counter(counter: &AtomicU32) {
+        let _ = counter.try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+            Some(count.saturating_add(1))
+        });
     }
 
     fn fault_name(code: u32) -> Option<&'static str> {
@@ -1197,6 +1391,12 @@ mod veh {
         if module_base.is_none() && (!is_fatal_host_fault(code) || !try_claim_host_fault_log_slot())
         {
             return EXCEPTION_CONTINUE_SEARCH;
+        }
+        if module_base.is_some() {
+            bump_guest_counter(&GUEST_FAULT_COUNT);
+            if code == EXCEPTION_BREAKPOINT {
+                bump_guest_counter(&GUEST_BREAKPOINT_COUNT);
+            }
         }
         let num_params =
             (record.number_parameters as usize).min(record.exception_information.len());
@@ -1992,6 +2192,354 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
+    fn map_probe_cli_options<'a>(
+        archive: &'a Path,
+        verbosity: BootVerbosity,
+        trace_hle: bool,
+        summary_json: Option<&'a Path>,
+        d3d12_trace_enabled: bool,
+    ) -> BootProbeCliOptions<'a> {
+        BootProbeCliOptions {
+            path: archive,
+            entry: None,
+            stage: BootStage::Map,
+            timeout_ms: 5000,
+            device: None,
+            validation: false,
+            trace_hle,
+            verbosity,
+            summary_json,
+            d3d12_trace_enabled,
+        }
+    }
+
+    #[test]
+    fn boot_probe_cli_map_summary_and_verbosity() {
+        let tmp = std::env::temp_dir().join(format!(
+            "nyxia-boot-probe-cli-map-test-{}",
+            std::process::id()
+        ));
+        let src_dir = tmp.join("src");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&src_dir).unwrap();
+
+        let mut pe = build_synthetic_pe(false, &[], &[], &[], 2);
+        // Use a unique 64 KiB-aligned high ImageBase so concurrent synthetic-entry tests
+        // mapping images at the default 0x0000_0001_4000_0000 base cannot force relocation and
+        // make the two map reports differ only in mapped base addresses.
+        pe[0x98 + 24..0x98 + 32].copy_from_slice(&0x0000_0003_0000_0000u64.to_le_bytes());
+        std::fs::write(src_dir.join("app.exe"), &pe).unwrap();
+        let szvd_path = tmp.join("map_cli.szvd");
+        SzvdWriter::pack_dir(&src_dir, &szvd_path, SzvdOptions::default()).unwrap();
+
+        // 1. Normal + summary path: stdout equals the legacy run_boot_probe report byte-for-byte.
+        let normal_json_path = tmp.join("out").join("normal.json");
+        let normal_opts = map_probe_cli_options(
+            &szvd_path,
+            BootVerbosity::Normal,
+            false,
+            Some(&normal_json_path),
+            false,
+        );
+        let mut normal_out = Vec::<u8>::new();
+        run_boot_probe_cli(&normal_opts, &mut normal_out).unwrap();
+        let normal_text = String::from_utf8(normal_out).unwrap();
+        let legacy =
+            run_boot_probe(&szvd_path, None, BootStage::Map, 5000, None, false, false).unwrap();
+        assert_eq!(normal_text, legacy);
+        assert!(normal_text.contains("Boot Probe (Stage: map):"));
+
+        let raw_json = std::fs::read_to_string(&normal_json_path).unwrap();
+        assert!(raw_json.ends_with('\n'));
+        let value: serde_json::Value = serde_json::from_str(&raw_json).unwrap();
+        assert_eq!(value["schema_version"], 1);
+        assert_eq!(value["stage"], "map");
+        assert_eq!(value["status"], "MAP_OK");
+        assert!(value["exit_code"].is_null());
+        assert_eq!(value["timeout_ms"], 5000);
+        assert!(value["elapsed_ms"].is_u64());
+        assert_eq!(value["entry"], "app.exe");
+        assert_eq!(value["gpu_runtime"], "skipped_map_stage");
+        assert_eq!(value["faults"]["host_fault_logs"], 0);
+        assert_eq!(value["faults"]["guest_faults"], 0);
+        assert_eq!(value["faults"]["guest_breakpoints"], 0);
+        assert_eq!(value["hle"]["trace_requested"], false);
+        assert!(value["hle"]["recent_calls_retained"].is_u64());
+        assert!(value["hle"]["recent_calls_retained"].as_u64().unwrap() <= 256);
+        assert_eq!(value["d3d12"]["trace_enabled"], false);
+        let tmp_str = tmp.to_string_lossy();
+        assert!(!raw_json.contains(tmp_str.as_ref()));
+        assert!(!raw_json.contains("map_cli.szvd"));
+        assert!(!raw_json.contains(".szvd"));
+
+        // 2. Quiet: exactly one [nyxia-boot] line with no report body.
+        let quiet_opts =
+            map_probe_cli_options(&szvd_path, BootVerbosity::Quiet, false, None, false);
+        let mut quiet_out = Vec::<u8>::new();
+        run_boot_probe_cli(&quiet_opts, &mut quiet_out).unwrap();
+        let quiet_text = String::from_utf8(quiet_out).unwrap();
+        let quiet_prefix = "[nyxia-boot] stage=map status=MAP_OK timeout_ms=5000 elapsed_ms=";
+        assert!(quiet_text.starts_with(quiet_prefix), "{quiet_text}");
+        assert!(quiet_text.ends_with('\n'), "{quiet_text}");
+        assert_eq!(quiet_text.lines().count(), 1);
+        assert!(!quiet_text.contains("Boot Probe"), "{quiet_text}");
+        let elapsed_token = quiet_text
+            .trim_end_matches('\n')
+            .rsplit(' ')
+            .next()
+            .unwrap();
+        let elapsed_value = elapsed_token.strip_prefix("elapsed_ms=").unwrap();
+        assert!(elapsed_value.parse::<u64>().is_ok(), "{quiet_text}");
+
+        // 3. Verbose: full report verbatim plus one appended diagnostic footer line.
+        let verbose_opts =
+            map_probe_cli_options(&szvd_path, BootVerbosity::Verbose, false, None, false);
+        let mut verbose_out = Vec::<u8>::new();
+        run_boot_probe_cli(&verbose_opts, &mut verbose_out).unwrap();
+        let verbose_text = String::from_utf8(verbose_out).unwrap();
+        assert!(verbose_text.starts_with(&legacy), "{verbose_text}");
+        assert!(verbose_text.ends_with('\n'), "{verbose_text}");
+        assert_eq!(verbose_text.matches("[nyxia-boot] diagnostic").count(), 1);
+        let diagnostic_line = verbose_text.lines().last().unwrap();
+        assert!(
+            diagnostic_line.starts_with(
+                "[nyxia-boot] diagnostic stage=map status=MAP_OK timeout_ms=5000 elapsed_ms="
+            ),
+            "{diagnostic_line}"
+        );
+        assert!(
+            diagnostic_line.contains(
+                "gpu_runtime=skipped_map_stage host_fault_logs=0 guest_faults=0 guest_breakpoints=0 d3d12_trace_enabled=false hle_trace_requested=false hle_recent_calls_retained="
+            ),
+            "{diagnostic_line}"
+        );
+        assert!(
+            !verbose_text.contains("Recent HLE Calls:"),
+            "{verbose_text}"
+        );
+
+        // 4. Pure bools flow into JSON without mutating process env.
+        let flags_json_path = tmp.join("flags.json");
+        let flags_opts = map_probe_cli_options(
+            &szvd_path,
+            BootVerbosity::Normal,
+            true,
+            Some(&flags_json_path),
+            true,
+        );
+        let mut flags_out = Vec::<u8>::new();
+        run_boot_probe_cli(&flags_opts, &mut flags_out).unwrap();
+        let flags_raw = std::fs::read_to_string(&flags_json_path).unwrap();
+        let flags_value: serde_json::Value = serde_json::from_str(&flags_raw).unwrap();
+        assert_eq!(flags_value["d3d12"]["trace_enabled"], true);
+        assert_eq!(flags_value["hle"]["trace_requested"], true);
+        let retained = flags_value["hle"]["recent_calls_retained"]
+            .as_u64()
+            .unwrap();
+        assert!(retained <= 256, "retained out of range: {retained}");
+
+        // 5. Bad summary path (parent is a regular file): error, no stdout, no target file.
+        let blocker = tmp.join("blocker");
+        std::fs::write(&blocker, b"not a directory").unwrap();
+        let bad_summary_path = blocker.join("out.json");
+        let bad_opts = map_probe_cli_options(
+            &szvd_path,
+            BootVerbosity::Normal,
+            false,
+            Some(&bad_summary_path),
+            false,
+        );
+        let mut bad_out = Vec::<u8>::new();
+        let err = run_boot_probe_cli(&bad_opts, &mut bad_out).unwrap_err();
+        assert!(bad_out.is_empty());
+        assert!(!bad_summary_path.exists());
+        assert!(!err.to_string().is_empty());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn boot_probe_cli_entry_exited_summary_json() {
+        let _trace_lock = TRACE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = std::env::temp_dir().join(format!(
+            "nyxia-boot-probe-cli-entry-test-{}",
+            std::process::id()
+        ));
+        let src_dir = tmp.join("src");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&src_dir).unwrap();
+
+        // Synthetic app.exe imports kernel32!GetModuleHandleW, calls it, then returns exit code 42.
+        // Entry at RVA 0x1000 (file 0x200):
+        //   48 83 EC 28        sub rsp, 0x28
+        //   31 C9              xor ecx, ecx
+        //   FF 15 <disp32>     call qword ptr [rip + disp32] ; GetModuleHandleW(NULL)
+        //   48 83 C4 28        add rsp, 0x28
+        //   B8 2A 00 00 00     mov eax, 42
+        //   C3                 ret
+        let mut exe = build_synthetic_pe(
+            false,
+            &[],
+            &[("KERNEL32.dll", &["GetModuleHandleW"])],
+            &[],
+            1,
+        );
+        let imp_dd_off = 0x98 + 112 + IMAGE_DIRECTORY_ENTRY_IMPORT * 8;
+        let desc_rva = u32::from_le_bytes(exe[imp_dd_off..imp_dd_off + 4].try_into().unwrap());
+        let desc_off = 0x400 + (desc_rva - 0x2000) as usize;
+        let iat_rva = u32::from_le_bytes(exe[desc_off + 16..desc_off + 20].try_into().unwrap());
+        let disp32 = (iat_rva as i32) - 0x100C;
+        exe[0x200..0x208].copy_from_slice(&[0x48, 0x83, 0xEC, 0x28, 0x31, 0xC9, 0xFF, 0x15]);
+        exe[0x208..0x20C].copy_from_slice(&disp32.to_le_bytes());
+        exe[0x20C..0x215].copy_from_slice(&[0x48, 0x83, 0xC4, 0x28, 0xB8, 0x2A, 0x00, 0x00, 0x00]);
+        exe[0x215] = 0xC3;
+
+        std::fs::write(src_dir.join("app.exe"), &exe).unwrap();
+        let szvd_path = tmp.join("entry_cli.szvd");
+        SzvdWriter::pack_dir(&src_dir, &szvd_path, SzvdOptions::default()).unwrap();
+
+        let summary_path = tmp.join("entry_summary.json");
+        let opts = BootProbeCliOptions {
+            path: &szvd_path,
+            entry: None,
+            stage: BootStage::Entry,
+            timeout_ms: 5000,
+            device: None,
+            validation: false,
+            trace_hle: true,
+            verbosity: BootVerbosity::Quiet,
+            summary_json: Some(&summary_path),
+            d3d12_trace_enabled: false,
+        };
+        let mut out = Vec::<u8>::new();
+        run_boot_probe_cli(&opts, &mut out).unwrap();
+        let quiet_text = String::from_utf8(out).unwrap();
+        assert!(
+            quiet_text.starts_with(
+                "[nyxia-boot] stage=entry status=EXITED exit_code=42 timeout_ms=5000 elapsed_ms="
+            ),
+            "{quiet_text}"
+        );
+        assert!(quiet_text.ends_with('\n'), "{quiet_text}");
+        assert_eq!(quiet_text.lines().count(), 1);
+        let elapsed_token = quiet_text
+            .trim_end_matches('\n')
+            .rsplit(' ')
+            .next()
+            .unwrap();
+        assert!(
+            elapsed_token
+                .strip_prefix("elapsed_ms=")
+                .unwrap()
+                .parse::<u64>()
+                .is_ok(),
+            "{quiet_text}"
+        );
+
+        let raw_json = std::fs::read_to_string(&summary_path).unwrap();
+        assert!(raw_json.ends_with('\n'));
+        let value: serde_json::Value = serde_json::from_str(&raw_json).unwrap();
+        assert_eq!(value["schema_version"], 1);
+        assert_eq!(value["stage"], "entry");
+        assert_eq!(value["status"], "EXITED");
+        assert_eq!(value["exit_code"], 42);
+        assert_eq!(value["timeout_ms"], 5000);
+        assert_eq!(value["entry"], "app.exe");
+        let gpu = value["gpu_runtime"].as_str().unwrap();
+        assert!(gpu == "vulkan_1_3" || gpu == "cpu_only_hle", "{gpu}");
+        assert_eq!(value["hle"]["trace_requested"], true);
+        assert!(value["hle"]["recent_calls_retained"].as_u64().unwrap() >= 1);
+        assert_eq!(value["faults"]["host_fault_logs"], 0);
+        assert_eq!(value["faults"]["guest_faults"], 0);
+        assert_eq!(value["faults"]["guest_breakpoints"], 0);
+        assert_eq!(value["d3d12"]["trace_enabled"], false);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn boot_probe_summary_status_mapping_renders_all_terminal_states() {
+        // Cross-platform status/stage/serde checks (no GPU).
+        for (stage, stage_str) in [
+            (BootStage::Map, "map"),
+            (BootStage::Init, "init"),
+            (BootStage::Entry, "entry"),
+        ] {
+            assert_eq!(stage.as_str(), stage_str);
+            assert_eq!(serde_json::to_value(stage).unwrap(), stage_str);
+        }
+
+        let build = |stage, status, exit_code, gpu_runtime| BootProbeSummary {
+            schema_version: BOOT_SUMMARY_SCHEMA_VERSION,
+            stage,
+            status,
+            exit_code,
+            timeout_ms: 5000,
+            elapsed_ms: 17,
+            entry: Some("app.exe".to_string()),
+            gpu_runtime,
+            faults: BootFaultSummary::default(),
+            hle: BootHleSummary {
+                trace_requested: false,
+                recent_calls_retained: 0,
+            },
+            d3d12: BootD3d12Summary {
+                trace_enabled: false,
+            },
+        };
+
+        let init = build(
+            BootStage::Init,
+            BootProbeStatus::InitOk,
+            None,
+            GpuRuntimeKind::Vulkan13,
+        );
+        assert_eq!(
+            render_boot_probe_stdout("report", &init, BootVerbosity::Quiet),
+            "[nyxia-boot] stage=init status=INIT_OK timeout_ms=5000 elapsed_ms=17\n"
+        );
+        assert_eq!(serde_json::to_value(&init).unwrap()["status"], "INIT_OK");
+
+        let exited = build(
+            BootStage::Entry,
+            BootProbeStatus::Exited,
+            Some(7),
+            GpuRuntimeKind::CpuOnlyHle,
+        );
+        assert_eq!(
+            render_boot_probe_stdout("report", &exited, BootVerbosity::Quiet),
+            "[nyxia-boot] stage=entry status=EXITED exit_code=7 timeout_ms=5000 elapsed_ms=17\n"
+        );
+        let exited_json = serde_json::to_value(&exited).unwrap();
+        assert_eq!(exited_json["status"], "EXITED");
+        assert_eq!(exited_json["exit_code"], 7);
+
+        let timeout = build(
+            BootStage::Entry,
+            BootProbeStatus::Timeout,
+            None,
+            GpuRuntimeKind::CpuOnlyHle,
+        );
+        assert!(serde_json::to_value(&timeout).unwrap()["exit_code"].is_null());
+        assert_eq!(
+            render_boot_probe_stdout("report", &timeout, BootVerbosity::Verbose),
+            "report\n[nyxia-boot] diagnostic stage=entry status=TIMEOUT timeout_ms=5000 elapsed_ms=17 gpu_runtime=cpu_only_hle host_fault_logs=0 guest_faults=0 guest_breakpoints=0 d3d12_trace_enabled=false hle_trace_requested=false hle_recent_calls_retained=0\n"
+        );
+
+        let error = BootProbeSummary::error(BootStage::Entry, 5000, 17, false, true);
+        let error_json = serde_json::to_value(&error).unwrap();
+        assert_eq!(error_json["status"], "ERROR");
+        assert_eq!(error_json["gpu_runtime"], "unknown");
+        assert!(error_json["exit_code"].is_null());
+        assert!(error_json["entry"].is_null());
+        assert_eq!(error_json["d3d12"]["trace_enabled"], true);
+        assert_eq!(
+            render_boot_probe_stdout("report", &error, BootVerbosity::Quiet),
+            "[nyxia-boot] stage=entry status=ERROR timeout_ms=5000 elapsed_ms=17\n"
+        );
+    }
+
     fn build_synthetic_tls_pe(size_of_zero_fill: u32) -> Vec<u8> {
         // Build a synthetic PE32+ .exe with:
         // - .text @ RVA 0x1000 (file 0x200..0x400)
@@ -2355,11 +2903,25 @@ mod tests {
         let szvd_path = tmp.join("block_probe.szvd");
         SzvdWriter::pack_dir(&src_dir, &szvd_path, SzvdOptions::default()).unwrap();
 
+        let summary_path = tmp.join("timeout_summary.json");
+        let opts = BootProbeCliOptions {
+            path: &szvd_path,
+            entry: None,
+            stage: BootStage::Entry,
+            timeout_ms: 300,
+            device: None,
+            validation: false,
+            trace_hle: true,
+            verbosity: BootVerbosity::Normal,
+            summary_json: Some(&summary_path),
+            d3d12_trace_enabled: false,
+        };
         LAST_TIMEOUT_PHASE_MS.store(u64::MAX, std::sync::atomic::Ordering::Relaxed);
         let started = std::time::Instant::now();
-        let report =
-            run_boot_probe(&szvd_path, None, BootStage::Entry, 300, None, false, true).unwrap();
+        let mut captured = Vec::<u8>::new();
+        run_boot_probe_cli(&opts, &mut captured).unwrap();
         let elapsed = started.elapsed();
+        let report = String::from_utf8(captured).unwrap();
         let timeout_phase_ms = LAST_TIMEOUT_PHASE_MS.load(std::sync::atomic::Ordering::Relaxed);
         // The outer bound is dominated by software Vulkan (lavapipe) initialization inside
         // run_boot_probe, which can take several seconds on CI. The separate timeout-phase
@@ -2405,6 +2967,21 @@ mod tests {
             1,
             "duplicate Recent HLE Calls section:\n{report}"
         );
+
+        let raw_json = std::fs::read_to_string(&summary_path).unwrap();
+        assert!(raw_json.ends_with('\n'));
+        let summary: serde_json::Value = serde_json::from_str(&raw_json).unwrap();
+        assert_eq!(summary["schema_version"], 1);
+        assert_eq!(summary["stage"], "entry");
+        assert_eq!(summary["status"], "TIMEOUT");
+        assert!(summary["exit_code"].is_null());
+        assert_eq!(summary["timeout_ms"], 300);
+        assert_eq!(summary["entry"], "block_app.exe");
+        assert_eq!(summary["hle"]["trace_requested"], true);
+        assert!(summary["hle"]["recent_calls_retained"].as_u64().unwrap() >= 1);
+        let gpu = summary["gpu_runtime"].as_str().unwrap();
+        assert!(gpu == "vulkan_1_3" || gpu == "cpu_only_hle", "{gpu}");
+        assert_eq!(summary["d3d12"]["trace_enabled"], false);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
