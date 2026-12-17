@@ -704,17 +704,22 @@ pub(crate) fn run_boot_probe_cli<W: std::io::Write>(
                 opts.trace_hle,
                 opts.d3d12_trace_enabled,
             );
+            let mut err = err;
             if let Some(path) = opts.summary_json
                 && let Err(write_err) = write_summary_json(path, &summary)
             {
-                return Err(err.context(format!(
+                err = err.context(format!(
                     "also failed to write --probe-summary-json '{}': {write_err:#}",
                     path.display()
-                )));
+                ));
             }
             if matches!(opts.verbosity, BootVerbosity::Quiet) {
                 let rendered = render_boot_probe_stdout("", &summary, opts.verbosity);
-                crate::write_report_and_flush(&mut *out, &rendered)?;
+                if let Err(out_err) = crate::write_report_and_flush(&mut *out, &rendered) {
+                    err = err.context(format!(
+                        "also failed to write quiet --boot-probe summary line to stdout: {out_err}"
+                    ));
+                }
             }
             Err(err)
         }
@@ -2354,6 +2359,102 @@ mod tests {
         assert!(bad_out.is_empty());
         assert!(!bad_summary_path.exists());
         assert!(!err.to_string().is_empty());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn boot_probe_cli_error_path_quiet_emits_line_even_when_json_write_fails() {
+        let tmp = std::env::temp_dir().join(format!(
+            "nyxia-boot-probe-cli-error-json-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let missing_archive = tmp.join("missing.szvd");
+        let blocker = tmp.join("blocker");
+        std::fs::write(&blocker, b"not a directory").unwrap();
+        let bad_json_path = blocker.join("summary.json");
+        let opts = BootProbeCliOptions {
+            path: &missing_archive,
+            entry: None,
+            stage: BootStage::Map,
+            timeout_ms: 5000,
+            device: None,
+            validation: false,
+            trace_hle: false,
+            verbosity: BootVerbosity::Quiet,
+            summary_json: Some(&bad_json_path),
+            d3d12_trace_enabled: false,
+        };
+        let mut out = Vec::<u8>::new();
+        let err = run_boot_probe_cli(&opts, &mut out).unwrap_err();
+        let stdout = String::from_utf8(out).unwrap();
+        assert!(
+            stdout.starts_with("[nyxia-boot] stage=map status=ERROR timeout_ms=5000 elapsed_ms="),
+            "{stdout}"
+        );
+        assert!(stdout.ends_with('\n'), "{stdout}");
+        assert_eq!(stdout.lines().count(), 1, "{stdout}");
+        let elapsed = stdout
+            .trim_end_matches('\n')
+            .rsplit(' ')
+            .next()
+            .unwrap()
+            .strip_prefix("elapsed_ms=")
+            .unwrap();
+        assert!(elapsed.parse::<u64>().is_ok(), "{stdout}");
+        assert!(!bad_json_path.exists());
+        let debug = format!("{err:?}");
+        assert!(debug.contains("open .szvd"), "probe cause lost: {debug}");
+        assert!(
+            debug.contains("also failed to write --probe-summary-json"),
+            "json write failure context missing: {debug}"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn boot_probe_cli_error_path_preserves_probe_cause_when_quiet_stdout_write_fails() {
+        struct FailingWriter;
+        impl std::io::Write for FailingWriter {
+            fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("simulated stdout write failure"))
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let tmp = std::env::temp_dir().join(format!(
+            "nyxia-boot-probe-cli-error-stdout-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let missing_archive = tmp.join("missing.szvd");
+        let opts = BootProbeCliOptions {
+            path: &missing_archive,
+            entry: None,
+            stage: BootStage::Map,
+            timeout_ms: 5000,
+            device: None,
+            validation: false,
+            trace_hle: false,
+            verbosity: BootVerbosity::Quiet,
+            summary_json: None,
+            d3d12_trace_enabled: false,
+        };
+        let mut writer = FailingWriter;
+        let err = run_boot_probe_cli(&opts, &mut writer).unwrap_err();
+        let debug = format!("{err:?}");
+        assert!(debug.contains("open .szvd"), "probe cause lost: {debug}");
+        assert!(
+            debug.contains("quiet --boot-probe summary line"),
+            "stdout write failure context missing: {debug}"
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

@@ -1,8 +1,9 @@
 //! Boot-probe verbosity rendering, structured summary JSON writer, and D3D12 trace env setup.
 
-use std::ffi::OsString;
-use std::fs;
-use std::path::Path;
+use std::ffi::{OsStr, OsString};
+use std::fs::{self, OpenOptions};
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -263,10 +264,52 @@ fn render_boot_summary_json(summary: &BootProbeSummary) -> Result<String> {
     Ok(json)
 }
 
+/// Maximum number of same-directory temp sibling names tried before giving up on collisions.
+const MAX_SUMMARY_TEMP_ATTEMPTS: u32 = 32;
+
+fn summary_temp_sibling_path(path: &Path, file_name: &OsStr, attempt: u32) -> PathBuf {
+    let mut tmp_name = OsString::from(".");
+    tmp_name.push(file_name);
+    if attempt == 0 {
+        tmp_name.push(format!(".tmp-{}", std::process::id()));
+    } else {
+        tmp_name.push(format!(".tmp-{}-{}", std::process::id(), attempt));
+    }
+    path.with_file_name(tmp_name)
+}
+
+/// Exclusively create a fresh temp sibling without following or overwriting existing files/symlinks.
+fn open_unique_summary_temp(path: &Path, file_name: &OsStr) -> Result<(fs::File, PathBuf)> {
+    for attempt in 0..MAX_SUMMARY_TEMP_ATTEMPTS {
+        let tmp_path = summary_temp_sibling_path(path, file_name, attempt);
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+        {
+            Ok(file) => return Ok((file, tmp_path)),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!(
+                        "create --probe-summary-json temp file '{}'",
+                        tmp_path.display()
+                    )
+                });
+            }
+        }
+    }
+    bail!(
+        "could not create a unique --probe-summary-json temp file next to '{}' after {MAX_SUMMARY_TEMP_ATTEMPTS} attempts",
+        path.display()
+    )
+}
+
 /// Atomically write the summary JSON to `path` (creating non-empty parent directories).
 ///
-/// Serializes pretty JSON with a trailing newline, writes a same-directory temp sibling, and
-/// renames it into place; on any failure the temp file is removed best-effort.
+/// Serializes pretty JSON with a trailing newline, exclusively creates a same-directory temp
+/// sibling (`create_new`, bounded collision suffixes) and renames it into place; on any failure
+/// the temp file is removed best-effort.
 pub(crate) fn write_summary_json(path: &Path, summary: &BootProbeSummary) -> Result<()> {
     let json = render_boot_summary_json(summary)?;
     let Some(file_name) = path.file_name().filter(|name| !name.is_empty()) else {
@@ -284,11 +327,9 @@ pub(crate) fn write_summary_json(path: &Path, summary: &BootProbeSummary) -> Res
             )
         })?;
     }
-    let mut tmp_name = OsString::from(".");
-    tmp_name.push(file_name);
-    tmp_name.push(format!(".tmp-{}", std::process::id()));
-    let tmp_path = path.with_file_name(&tmp_name);
-    if let Err(err) = fs::write(&tmp_path, json.as_bytes()) {
+    let (mut tmp_file, tmp_path) = open_unique_summary_temp(path, file_name)?;
+    if let Err(err) = tmp_file.write_all(json.as_bytes()) {
+        drop(tmp_file);
         let _ = fs::remove_file(&tmp_path);
         return Err(err).with_context(|| {
             format!(
@@ -297,6 +338,7 @@ pub(crate) fn write_summary_json(path: &Path, summary: &BootProbeSummary) -> Res
             )
         });
     }
+    drop(tmp_file);
     if let Err(err) = fs::rename(&tmp_path, path) {
         let _ = fs::remove_file(&tmp_path);
         return Err(err).with_context(|| {
@@ -660,13 +702,135 @@ mod tests {
             "temp sibling should be cleaned up on failure"
         );
 
-        // Empty path has no file name and is rejected with the exact message.
+        // Empty path and root/no-file-name paths are rejected with the exact message.
         let err = write_summary_json(Path::new(""), &first).unwrap_err();
         assert!(
             err.to_string()
                 .contains("--probe-summary-json path must name a file"),
             "{err}"
         );
+        let err = write_summary_json(Path::new(std::path::MAIN_SEPARATOR_STR), &first).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("--probe-summary-json path must name a file"),
+            "{err}"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn write_summary_json_retries_on_temp_collision_without_touching_existing_files() {
+        let tmp = std::env::temp_dir().join(format!(
+            "nyxia-boot-summary-collision-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let target = tmp.join("out.json");
+        let file_name = target.file_name().unwrap();
+        let planted = summary_temp_sibling_path(&target, file_name, 0);
+        let planted_retry = summary_temp_sibling_path(&target, file_name, 1);
+        fs::write(&planted, b"pre-planted collision").unwrap();
+        fs::write(&planted_retry, b"pre-planted retry collision").unwrap();
+
+        let summary = sample_summary(
+            BootStage::Map,
+            BootProbeStatus::MapOk,
+            None,
+            Some("app.exe"),
+        );
+        write_summary_json(&target, &summary).unwrap();
+
+        assert_eq!(fs::read(&planted).unwrap(), b"pre-planted collision");
+        assert_eq!(
+            fs::read(&planted_retry).unwrap(),
+            b"pre-planted retry collision"
+        );
+        let written: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&target).unwrap()).unwrap();
+        assert_eq!(written["status"], "MAP_OK");
+        let planted_names: Vec<String> = [&planted, &planted_retry]
+            .iter()
+            .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        let remaining_temp_names: Vec<String> = fs::read_dir(&tmp)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(".out.json.tmp-"))
+            .collect();
+        assert_eq!(remaining_temp_names.len(), 2);
+        assert!(
+            remaining_temp_names
+                .iter()
+                .all(|name| planted_names.contains(name))
+        );
+
+        // Exhausting the bounded retry range fails closed without overwriting planted files.
+        let exhausted_target = tmp.join("exhaust.json");
+        let exhaust_name = exhausted_target.file_name().unwrap();
+        for attempt in 0..MAX_SUMMARY_TEMP_ATTEMPTS {
+            let path = summary_temp_sibling_path(&exhausted_target, exhaust_name, attempt);
+            fs::write(&path, format!("planted-{attempt}")).unwrap();
+        }
+        let err = write_summary_json(&exhausted_target, &summary).unwrap_err();
+        assert!(err.to_string().contains("after 32 attempts"), "{err}");
+        assert!(!exhausted_target.exists());
+        assert_eq!(
+            fs::read(summary_temp_sibling_path(
+                &exhausted_target,
+                exhaust_name,
+                0
+            ))
+            .unwrap(),
+            b"planted-0"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_summary_json_does_not_follow_planted_temp_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "nyxia-boot-summary-symlink-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let target = tmp.join("out.json");
+        let victim = tmp.join("victim.txt");
+        fs::write(&victim, b"victim original").unwrap();
+        let planted = summary_temp_sibling_path(&target, target.file_name().unwrap(), 0);
+        symlink(&victim, &planted).unwrap();
+
+        let summary = sample_summary(
+            BootStage::Map,
+            BootProbeStatus::MapOk,
+            None,
+            Some("app.exe"),
+        );
+        write_summary_json(&target, &summary).unwrap();
+
+        assert_eq!(fs::read(&victim).unwrap(), b"victim original");
+        assert!(
+            fs::symlink_metadata(&planted)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        let written: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&target).unwrap()).unwrap();
+        assert_eq!(written["status"], "MAP_OK");
+        let planted_name = planted.file_name().unwrap().to_string_lossy().into_owned();
+        let remaining_temp_names: Vec<String> = fs::read_dir(&tmp)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(".out.json.tmp-"))
+            .collect();
+        assert_eq!(remaining_temp_names, vec![planted_name]);
 
         let _ = fs::remove_dir_all(&tmp);
     }

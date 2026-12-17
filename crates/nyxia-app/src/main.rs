@@ -310,6 +310,14 @@ fn validate_cli(cli: &Cli) -> Result<()> {
         bail!("--probe-summary-json requires --boot-probe");
     }
 
+    if let Some(path) = &cli.probe_summary_json
+        && path
+            .file_name()
+            .is_none_or(|file_name| file_name.is_empty())
+    {
+        bail!("--probe-summary-json path must name a file");
+    }
+
     Ok(())
 }
 
@@ -578,6 +586,52 @@ mod tests {
         assert!(cli.trace_d3d12);
         assert!(cli.trace_hle);
         assert_eq!(cli.probe_summary_json, Some(PathBuf::from("out.json")));
+    }
+
+    #[test]
+    fn cli_rejects_probe_summary_json_paths_without_file_name() {
+        let root = std::path::MAIN_SEPARATOR.to_string();
+        let cli = Cli::parse_from([
+            "nyxia-app",
+            "--boot-probe",
+            "title.szvd",
+            "--probe-summary-json",
+            root.as_str(),
+        ]);
+        assert!(validate_cli(&cli).is_err());
+        assert_eq!(
+            validate_cli(&cli).unwrap_err().to_string(),
+            "--probe-summary-json path must name a file"
+        );
+
+        // Empty path (also rejected by clap in some CLI paths) fails fast in validate_cli too.
+        let mut cli = Cli::parse_from(["nyxia-app", "--boot-probe", "title.szvd"]);
+        cli.probe_summary_json = Some(PathBuf::from(""));
+        assert_eq!(
+            validate_cli(&cli).unwrap_err().to_string(),
+            "--probe-summary-json path must name a file"
+        );
+
+        // A root path from direct construction fails fast as well.
+        let mut cli = Cli::parse_from(["nyxia-app", "--boot-probe", "title.szvd"]);
+        cli.probe_summary_json = Some(PathBuf::from(&root));
+        assert_eq!(
+            validate_cli(&cli).unwrap_err().to_string(),
+            "--probe-summary-json path must name a file"
+        );
+
+        // Non-probe modes still report the --boot-probe requirement before path shape.
+        let cli = Cli::parse_from([
+            "nyxia-app",
+            "--dry-run-boot",
+            "title.szvd",
+            "--probe-summary-json",
+            root.as_str(),
+        ]);
+        assert_eq!(
+            validate_cli(&cli).unwrap_err().to_string(),
+            "--probe-summary-json requires --boot-probe"
+        );
     }
 
     #[test]
