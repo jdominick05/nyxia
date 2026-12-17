@@ -313,8 +313,9 @@ pub unsafe fn run_tls_callbacks(pe: &PeImage, base: usize, reason: u32) -> HleRe
     Ok(count)
 }
 
-/// Default minimum static TLS slot index reserved for guest PE32+ modules.
-pub const GUEST_STATIC_TLS_BASE_INDEX: u32 = 32;
+/// Default minimum static TLS slot index reserved for guest PE32+ modules
+/// (above the 1,088-slot standard Windows TLS range and the 256-slot host copy window).
+pub const GUEST_STATIC_TLS_BASE_INDEX: u32 = 1088;
 
 /// Maximum permitted total size (`raw_data.len() + size_of_zero_fill`) of a single
 /// guest module's static TLS block (16 MiB).
