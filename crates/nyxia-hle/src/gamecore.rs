@@ -759,6 +759,11 @@ unsafe extern "win64" fn win64_xmem_allocate_physical_pages(
         unsafe { *page_numbers.add(i) = id };
     }
     guard.update_peak();
+    if crate::trace::hle_trace_stderr_enabled() {
+        crate::trace::record_hle_call(format!(
+            "XMemAllocatePhysicalPages(flags={_flags:#x}, pages={num_pages}, page_size={psize:#x}) -> S_OK"
+        ));
+    }
     S_OK
 }
 
@@ -798,7 +803,21 @@ unsafe extern "win64" fn win64_xmem_map_physical_pages(
     };
     let total_size = num_pages.saturating_mul(psize);
     let mapped = if !virtual_address.is_null() {
-        virtual_address
+        if let Some(ctx) = KernelContext::current() {
+            let committed = ctx.virtual_alloc(
+                virtual_address as usize,
+                total_size,
+                MEM_COMMIT,
+                PAGE_READWRITE,
+            );
+            if committed != 0 {
+                committed as *mut c_void
+            } else {
+                virtual_address
+            }
+        } else {
+            virtual_address
+        }
     } else if let Some(ctx) = KernelContext::current() {
         ctx.virtual_alloc(0, total_size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) as *mut c_void
     } else {
@@ -808,6 +827,12 @@ unsafe extern "win64" fn win64_xmem_map_physical_pages(
     if !mapped.is_null() {
         let mut guard = XMEM_STATE.lock().unwrap_or_else(|e| e.into_inner());
         guard.mappings.insert(mapped as usize, total_size);
+    }
+    if crate::trace::hle_trace_stderr_enabled() {
+        crate::trace::record_hle_call(format!(
+            "XMemMapPhysicalPages(va={:#x}, pages={num_pages}, page_size={psize:#x}, flags={_flags:#x}) -> {:#x}",
+            virtual_address as usize, mapped as usize
+        ));
     }
     mapped
 }
@@ -841,33 +866,61 @@ unsafe extern "win64" fn win64_xmem_map_physical_pages_scatter(
 unsafe extern "win64" fn win64_xmem_virtual_alloc(
     lp_address: *mut c_void,
     dw_size: usize,
-    _fl_allocation_type: u32,
-    _fl_protect: u32,
+    fl_allocation_type: u32,
+    fl_protect: u32,
 ) -> *mut c_void {
+    // Xbox console-specific VirtualAlloc flags; host backing uses standard Win32 reserve/commit bits.
+    const MEM_GRAPHICS: u32 = 0x1000_0000;
+    const MEM_LARGE_PAGES: u32 = 0x2000_0000;
+    const MEM_TITLE: u32 = 0x4000_0000;
+    const MEM_4MB_PAGES: u32 = 0x8000_0000;
+
     if dw_size == 0 {
         return std::ptr::null_mut();
     }
+    let _console_flags =
+        fl_allocation_type & (MEM_GRAPHICS | MEM_LARGE_PAGES | MEM_TITLE | MEM_4MB_PAGES);
+    let raw_alloc_bits = fl_allocation_type & (MEM_RESERVE | MEM_COMMIT);
+    let alloc_bits = if raw_alloc_bits == 0 {
+        MEM_RESERVE | MEM_COMMIT
+    } else {
+        raw_alloc_bits
+    };
+    let prot = if fl_protect == 0 {
+        PAGE_READWRITE
+    } else {
+        fl_protect
+    };
+    let preferred = if lp_address.is_null() {
+        0
+    } else {
+        lp_address as usize
+    };
+
     if let Some(ctx) = KernelContext::current() {
-        let preferred = if lp_address.is_null() {
-            0
-        } else {
-            lp_address as usize
-        };
-        let ptr = ctx.virtual_alloc(preferred, dw_size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        let ptr = ctx.virtual_alloc(preferred, dw_size, alloc_bits, prot);
         if ptr != 0 {
             if crate::trace::hle_trace_stderr_enabled() {
                 crate::trace::record_hle_call(format!(
-                    "XMemVirtualAlloc(size={dw_size}) -> {ptr:#x}"
+                    "XMemVirtualAlloc(addr={preferred:#x}, size={dw_size:#x}, type={fl_allocation_type:#x}, prot={fl_protect:#x}) -> {ptr:#x}"
                 ));
             }
             return ptr as *mut c_void;
+        }
+        if (alloc_bits & MEM_COMMIT) == 0 {
+            if crate::trace::hle_trace_stderr_enabled() {
+                crate::trace::record_hle_call(format!(
+                    "XMemVirtualAlloc(addr={preferred:#x}, size={dw_size:#x}, type={fl_allocation_type:#x}, prot={fl_protect:#x}) -> 0x0"
+                ));
+            }
+            return std::ptr::null_mut();
         }
     }
     // Fallback to tracked XMem allocation without `XMemAlloc` trace double-logging.
     let ptr = xmem_alloc_inner(dw_size);
     if crate::trace::hle_trace_stderr_enabled() {
         crate::trace::record_hle_call(format!(
-            "XMemVirtualAlloc(size={dw_size}) -> {:#x}",
+            "XMemVirtualAlloc(addr={preferred:#x}, size={dw_size:#x}, type={fl_allocation_type:#x}, prot={fl_protect:#x}) -> {:#x}",
             ptr as usize
         ));
     }
@@ -901,28 +954,58 @@ unsafe extern "win64" fn win64_xmem_virtual_query(
         return 0;
     }
     let addr = lp_address as usize;
-    let (base, size) = {
+    let xmem_hit = {
         let guard = XMEM_STATE.lock().unwrap_or_else(|e| e.into_inner());
         guard
             .allocs
             .iter()
             .find(|&(&b, &s)| addr >= b && addr < b.saturating_add(s))
-            .map(|(&b, &s)| (b, s))
-            .unwrap_or_else(|| (addr & !0xFFF, XMEM_PAGE_SIZE_DEFAULT))
+            .map(|(&b, &s)| (b, b, s, MEM_COMMIT, PAGE_READWRITE))
+    };
+    let (base, alloc_base, size, state, protect) = if let Some(hit) = xmem_hit {
+        hit
+    } else if let Some((region_base, allocation_base, region_size, is_committed, win32_protect)) =
+        KernelContext::current().and_then(|ctx| ctx.query_virtual_region(addr))
+    {
+        (
+            region_base,
+            allocation_base,
+            region_size,
+            if is_committed {
+                MEM_COMMIT
+            } else {
+                MEM_RESERVE
+            },
+            if is_committed { win32_protect } else { 0 },
+        )
+    } else {
+        let fallback_base = addr & !0xFFF;
+        (
+            fallback_base,
+            fallback_base,
+            XMEM_PAGE_SIZE_DEFAULT,
+            MEM_COMMIT,
+            PAGE_READWRITE,
+        )
     };
     // SAFETY: Caller guarantees `lp_buffer` has `dw_length >= needed` writable bytes.
     unsafe {
         *lp_buffer = XMemBasicInformation {
             base_address: base,
-            allocation_base: base,
+            allocation_base: alloc_base,
             allocation_protect: PAGE_READWRITE,
             partition_id: 0,
             _pad: 0,
             region_size: size,
-            state: MEM_COMMIT,
-            protect: PAGE_READWRITE,
+            state,
+            protect,
             memory_type: MEM_PRIVATE,
         };
+    }
+    if crate::trace::hle_trace_stderr_enabled() {
+        crate::trace::record_hle_call(format!(
+            "XMemVirtualQuery(addr={addr:#x}, len={dw_length:#x}) -> base={base:#x}, size={size:#x}, state={state:#x}"
+        ));
     }
     set_last_error(ERROR_SUCCESS);
     needed
@@ -1054,10 +1137,16 @@ unsafe extern "win64" fn win64_d3d12_xbox_create_device(
         // SAFETY: non-null.
         unsafe { *ppv_device = std::ptr::null_mut() };
     }
+    if crate::trace::hle_trace_stderr_enabled() {
+        crate::trace::record_hle_call("D3D12XboxCreateDevice(...) -> E_NOTIMPL".to_string());
+    }
     E_NOTIMPL
 }
 
 unsafe extern "win64" fn win64_d3d12_configure_virtual_memory_x(_config: *const c_void) -> i32 {
+    if crate::trace::hle_trace_stderr_enabled() {
+        crate::trace::record_hle_call("D3D12ConfigureVirtualMemoryX(...) -> S_OK".to_string());
+    }
     S_OK
 }
 

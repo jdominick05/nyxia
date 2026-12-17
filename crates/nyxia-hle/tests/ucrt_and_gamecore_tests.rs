@@ -986,3 +986,119 @@ fn ucrt_stdio_vfs_and_gamecore_xmem_gameinput_xcrdapi_d3d12_xg_work_end_to_end()
         assert_eq!(str_guid(&g, gbuf.as_mut_ptr(), 40), 39);
     }
 }
+
+#[test]
+fn xmem_virtual_alloc_reserve_commit_subrange_and_map_physical_pages() {
+    #[repr(C)]
+    #[derive(Default)]
+    struct TestMemoryBasicInformation {
+        base_address: usize,
+        allocation_base: usize,
+        allocation_protect: u32,
+        partition_id: u16,
+        _pad: u16,
+        region_size: usize,
+        state: u32,
+        protect: u32,
+        memory_type: u32,
+    }
+
+    const MEM_COMMIT: u32 = 0x1000;
+    const MEM_RESERVE: u32 = 0x2000;
+    const MEM_RELEASE: u32 = 0x8000;
+    const PAGE_READWRITE: u32 = 0x04;
+    const RESERVE_SIZE: usize = 256 * 1024 * 1024;
+    const SUBRANGE_SIZE: usize = 65_536;
+
+    let dir = TempDir::new("xmem-vm");
+    let ctx = test_ctx(&dir);
+    let _guard = KernelContext::enter(&ctx);
+    let reg = make_registry();
+    let resolve = |name: &str| -> usize {
+        reg.resolve(
+            "xmem",
+            &ImportSymbol::Name {
+                hint: 0,
+                name: name.to_string(),
+            },
+        )
+        .unwrap_or_else(|| panic!("missing xmem!{name}"))
+    };
+
+    let xmem_valloc: unsafe extern "win64" fn(*mut c_void, usize, u32, u32) -> *mut c_void =
+        unsafe { std::mem::transmute(resolve("XMemVirtualAlloc")) };
+    let xmem_vquery: unsafe extern "win64" fn(
+        *const c_void,
+        *mut TestMemoryBasicInformation,
+        usize,
+    ) -> usize = unsafe { std::mem::transmute(resolve("XMemVirtualQuery")) };
+    let xmem_alloc_phys: unsafe extern "win64" fn(u64, usize, usize, *mut usize) -> i32 =
+        unsafe { std::mem::transmute(resolve("XMemAllocatePhysicalPages")) };
+    let xmem_free_phys: unsafe extern "win64" fn(usize, *const usize) -> i32 =
+        unsafe { std::mem::transmute(resolve("XMemFreePhysicalPages")) };
+    let xmem_map_phys: unsafe extern "win64" fn(
+        *mut c_void,
+        usize,
+        usize,
+        u64,
+        *const usize,
+    ) -> *mut c_void = unsafe { std::mem::transmute(resolve("XMemMapPhysicalPages")) };
+
+    unsafe {
+        let base = xmem_valloc(
+            std::ptr::null_mut(),
+            RESERVE_SIZE,
+            MEM_RESERVE,
+            PAGE_READWRITE,
+        );
+        assert!(!base.is_null(), "256 MiB MEM_RESERVE must succeed");
+
+        let mut mbi = TestMemoryBasicInformation::default();
+        let queried = xmem_vquery(
+            base.cast_const(),
+            &mut mbi,
+            std::mem::size_of::<TestMemoryBasicInformation>(),
+        );
+        assert_eq!(queried, std::mem::size_of::<TestMemoryBasicInformation>());
+        assert_eq!(mbi.base_address, base as usize);
+        assert_eq!(mbi.allocation_base, base as usize);
+        assert_eq!(mbi.state, MEM_RESERVE);
+        assert!(mbi.region_size >= RESERVE_SIZE);
+
+        let sub_commit = base.cast::<u8>().add(SUBRANGE_SIZE);
+        let committed = xmem_valloc(sub_commit.cast(), SUBRANGE_SIZE, MEM_COMMIT, PAGE_READWRITE);
+        assert_eq!(committed, sub_commit.cast());
+
+        let mut commit_mbi = TestMemoryBasicInformation::default();
+        assert_eq!(
+            xmem_vquery(
+                sub_commit.cast_const().cast(),
+                &mut commit_mbi,
+                std::mem::size_of::<TestMemoryBasicInformation>(),
+            ),
+            std::mem::size_of::<TestMemoryBasicInformation>()
+        );
+        assert_eq!(commit_mbi.state, MEM_COMMIT);
+        assert_eq!(commit_mbi.allocation_base, base as usize);
+        assert_eq!(commit_mbi.region_size, SUBRANGE_SIZE);
+
+        sub_commit.write_volatile(0x5A);
+        sub_commit.add(SUBRANGE_SIZE - 1).write_volatile(0xA5);
+        assert_eq!(sub_commit.read_volatile(), 0x5A);
+        assert_eq!(sub_commit.add(SUBRANGE_SIZE - 1).read_volatile(), 0xA5);
+
+        let mut page_id = 0usize;
+        assert_eq!(xmem_alloc_phys(0, 1, SUBRANGE_SIZE, &mut page_id), 0);
+        let phys_target = base.cast::<u8>().add(2 * SUBRANGE_SIZE);
+        let mapped = xmem_map_phys(phys_target.cast(), 1, SUBRANGE_SIZE, 0, &page_id);
+        assert_eq!(mapped, phys_target.cast());
+
+        phys_target.write_volatile(0x3C);
+        phys_target.add(SUBRANGE_SIZE - 1).write_volatile(0xC3);
+        assert_eq!(phys_target.read_volatile(), 0x3C);
+        assert_eq!(phys_target.add(SUBRANGE_SIZE - 1).read_volatile(), 0xC3);
+
+        assert_eq!(xmem_free_phys(1, &page_id), 0);
+        assert!(ctx.virtual_free(base as usize, 0, MEM_RELEASE));
+    }
+}

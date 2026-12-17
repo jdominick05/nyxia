@@ -188,6 +188,7 @@ fn strip_drive_prefix(path: &str) -> Option<&str> {
 #[derive(Debug)]
 struct GuestAllocation {
     region: VirtualRegion,
+    committed: Vec<bool>,
     page_protections: Vec<u32>,
     page_size: usize,
 }
@@ -978,6 +979,7 @@ impl KernelContext {
                 }
             };
             let page_count = region.size() / page_size;
+            let mut committed = vec![false; page_count];
             let mut page_protections = vec![PAGE_NOACCESS; page_count];
 
             if wants_commit {
@@ -995,6 +997,9 @@ impl KernelContext {
                     return 0;
                 }
                 let committed_pages = commit_size / page_size;
+                for flag in &mut committed[..committed_pages] {
+                    *flag = true;
+                }
                 for slot in &mut page_protections[..committed_pages] {
                     *slot = win32_protect;
                 }
@@ -1006,6 +1011,7 @@ impl KernelContext {
                 base,
                 GuestAllocation {
                     region,
+                    committed,
                     page_protections,
                     page_size,
                 },
@@ -1040,11 +1046,38 @@ impl KernelContext {
         }
         let first_idx = page_start / alloc.page_size;
         let last_idx = page_end / alloc.page_size;
+        for flag in &mut alloc.committed[first_idx..last_idx] {
+            *flag = true;
+        }
         for slot in &mut alloc.page_protections[first_idx..last_idx] {
             *slot = win32_protect;
         }
         set_last_error(ERROR_SUCCESS);
         base + page_start
+    }
+
+    /// Query the tracked virtual memory region containing `addr`.
+    ///
+    /// Returns `(region_base, allocation_base, region_size, is_committed, win32_protect)`
+    /// for the contiguous sub-range of pages sharing the same commit state and protection.
+    #[must_use]
+    pub fn query_virtual_region(&self, addr: usize) -> Option<(usize, usize, usize, bool, u32)> {
+        let guard = self.allocations.lock().unwrap_or_else(|e| e.into_inner());
+        let alloc = guard.values().find(|a| a.contains(addr, 1))?;
+        let base = alloc.region.base();
+        let page_idx = (addr - base) / alloc.page_size;
+        let is_committed = alloc.committed[page_idx];
+        let win32_protect = alloc.page_protections[page_idx];
+        let mut end_idx = page_idx + 1;
+        while end_idx < alloc.committed.len()
+            && alloc.committed[end_idx] == is_committed
+            && alloc.page_protections[end_idx] == win32_protect
+        {
+            end_idx += 1;
+        }
+        let region_base = base + page_idx * alloc.page_size;
+        let region_size = (end_idx - page_idx) * alloc.page_size;
+        Some((region_base, base, region_size, is_committed, win32_protect))
     }
 
     /// Guest `VirtualProtect` implementation returning the previous Win32 protection bits.
@@ -1138,6 +1171,9 @@ impl KernelContext {
             }
             let first_idx = page_start / alloc.page_size;
             let last_idx = page_end / alloc.page_size;
+            for flag in &mut alloc.committed[first_idx..last_idx] {
+                *flag = false;
+            }
             for slot in &mut alloc.page_protections[first_idx..last_idx] {
                 *slot = PAGE_NOACCESS;
             }
@@ -2621,9 +2657,11 @@ pub mod abi {
             return 0;
         };
         let addr = ctx.virtual_alloc(lp_address, dw_size, fl_allocation_type, fl_protect);
-        crate::trace::record_hle_call(format!(
-            "VirtualAlloc(addr={lp_address:#x}, size={dw_size:#x}, type={fl_allocation_type:#x}, prot={fl_protect:#x}) -> {addr:#x}"
-        ));
+        if crate::trace::hle_trace_stderr_enabled() {
+            crate::trace::record_hle_call(format!(
+                "VirtualAlloc(addr={lp_address:#x}, size={dw_size:#x}, type={fl_allocation_type:#x}, prot={fl_protect:#x}) -> {addr:#x}"
+            ));
+        }
         addr
     }
 
