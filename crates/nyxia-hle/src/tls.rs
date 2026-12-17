@@ -316,6 +316,10 @@ pub unsafe fn run_tls_callbacks(pe: &PeImage, base: usize, reason: u32) -> HleRe
 /// Default minimum static TLS slot index reserved for guest PE32+ modules.
 pub const GUEST_STATIC_TLS_BASE_INDEX: u32 = 32;
 
+/// Maximum permitted total size (`raw_data.len() + size_of_zero_fill`) of a single
+/// guest module's static TLS block (16 MiB).
+pub const MAX_STATIC_TLS_BLOCK_SIZE: usize = 16 * 1024 * 1024;
+
 /// Extracted PE32+ static TLS template from `IMAGE_TLS_DIRECTORY64`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StaticTlsTemplate {
@@ -428,9 +432,20 @@ pub unsafe fn extract_static_tls_template(
         16
     };
 
+    let size_of_zero_fill = tls.size_of_zero_fill as usize;
+    let total_size = raw_data
+        .len()
+        .checked_add(size_of_zero_fill)
+        .ok_or_else(|| HleError::BoundsViolation("TLS static block size overflows usize".into()))?;
+    if total_size > MAX_STATIC_TLS_BLOCK_SIZE {
+        return Err(HleError::BoundsViolation(format!(
+            "TLS static block size ({total_size:#x}) exceeds maximum ({MAX_STATIC_TLS_BLOCK_SIZE:#x})"
+        )));
+    }
+
     Ok(Some(StaticTlsTemplate {
         raw_data,
-        size_of_zero_fill: tls.size_of_zero_fill as usize,
+        size_of_zero_fill,
         alignment,
         address_of_index_rva,
     }))
@@ -453,9 +468,10 @@ impl Drop for AlignedTlsBlock {
 /// RAII guard installing per-thread guest static TLS blocks into `gs:[0x58]`
 /// (`ThreadLocalStoragePointer`) while preserving all host TLS slots.
 ///
-/// Restores the previous `gs:[0x58]` pointer on [`Drop`]. On non-Windows-x86_64
-/// targets or when no guest modules have static TLS templates, this is an inert
-/// no-op guard.
+/// Restores the previous `gs:[0x58]` pointer on [`Drop`]. Calling `mem::forget`
+/// on an active guard will leave `gs:[0x58]` pointing to the guest table for the
+/// remainder of that thread's lifetime. On non-Windows-x86_64 targets or when no
+/// guest modules have static TLS templates, this is an inert no-op guard.
 pub struct GuestStaticTlsGuard {
     #[cfg(all(windows, target_arch = "x86_64"))]
     active: bool,
@@ -506,10 +522,9 @@ impl GuestStaticTlsGuard {
     }
 
     /// Install per-thread guest static TLS blocks for `(static_tls_index, template)` pairs.
-    #[must_use]
-    pub fn enter(templates: &[(u32, StaticTlsTemplate)]) -> Self {
+    pub fn enter(templates: &[(u32, StaticTlsTemplate)]) -> HleResult<Self> {
         if templates.is_empty() {
-            return Self::inert();
+            return Ok(Self::inert());
         }
         #[cfg(all(windows, target_arch = "x86_64"))]
         {
@@ -517,7 +532,7 @@ impl GuestStaticTlsGuard {
         }
         #[cfg(not(all(windows, target_arch = "x86_64")))]
         {
-            Self::inert()
+            Ok(Self::inert())
         }
     }
 }
@@ -555,7 +570,10 @@ mod win_tls {
     use std::alloc::{Layout, alloc_zeroed};
     use std::cell::Cell;
 
-    use super::{AlignedTlsBlock, GuestStaticTlsGuard, StaticTlsTemplate};
+    use super::{
+        AlignedTlsBlock, GuestStaticTlsGuard, MAX_STATIC_TLS_BLOCK_SIZE, StaticTlsTemplate,
+    };
+    use crate::error::{HleError, HleResult};
 
     thread_local! {
         static ACTIVE_GUEST_TLS_LEN: Cell<usize> = const { Cell::new(0) };
@@ -647,14 +665,16 @@ mod win_tls {
         {
             let region_end = (mbi.base_address as usize).saturating_add(mbi.region_size);
             let avail_bytes = region_end.saturating_sub(old_ptr as usize);
-            return (avail_bytes / 8).min(16);
+            return (avail_bytes / 8).min(256);
         }
         0
     }
 
-    pub fn enter_guest_static_tls(templates: &[(u32, StaticTlsTemplate)]) -> GuestStaticTlsGuard {
+    pub fn enter_guest_static_tls(
+        templates: &[(u32, StaticTlsTemplate)],
+    ) -> HleResult<GuestStaticTlsGuard> {
         let Some(max_guest_index) = templates.iter().map(|(idx, _)| *idx as usize).max() else {
-            return GuestStaticTlsGuard::inert();
+            return Ok(GuestStaticTlsGuard::inert());
         };
 
         // SAFETY: Reads current thread's `gs:[0x58]` on Windows x86_64.
@@ -670,7 +690,7 @@ mod win_tls {
         let mut new_table = vec![std::ptr::null_mut::<u8>(); table_len].into_boxed_slice();
         if copy_slots > 0 && !old_ptr.is_null() {
             // SAFETY: `copy_slots` was bounds-checked against `ACTIVE_GUEST_TLS_LEN` or
-            // `HeapSize`/`VirtualQuery`.
+            // `VirtualQuery` committed region size.
             unsafe {
                 std::ptr::copy_nonoverlapping(old_ptr, new_table.as_mut_ptr(), copy_slots);
             }
@@ -683,18 +703,29 @@ mod win_tls {
             if !new_table[slot].is_null() {
                 continue;
             }
-            let total_size = tpl
+            let raw_plus_zero = tpl
                 .raw_data
                 .len()
-                .saturating_add(tpl.size_of_zero_fill)
-                .max(16);
+                .checked_add(tpl.size_of_zero_fill)
+                .ok_or_else(|| {
+                    HleError::BoundsViolation("guest static TLS block size overflow".into())
+                })?;
+            if raw_plus_zero > MAX_STATIC_TLS_BLOCK_SIZE {
+                return Err(HleError::BoundsViolation(format!(
+                    "guest static TLS block size ({raw_plus_zero:#x}) exceeds maximum ({MAX_STATIC_TLS_BLOCK_SIZE:#x})"
+                )));
+            }
+            let total_size = raw_plus_zero.max(16);
             let align = tpl.alignment.max(16).next_power_of_two();
-            let layout =
-                Layout::from_size_align(total_size, align).expect("valid static TLS block layout");
+            let layout = Layout::from_size_align(total_size, align).map_err(|e| {
+                HleError::BoundsViolation(format!("invalid guest static TLS layout: {e}"))
+            })?;
             // SAFETY: `layout.size() >= 16` and `layout.align()` is a power of two.
             let block_ptr = unsafe { alloc_zeroed(layout) };
             if block_ptr.is_null() {
-                std::alloc::handle_alloc_error(layout);
+                return Err(HleError::BoundsViolation(format!(
+                    "failed to allocate guest static TLS block ({total_size} bytes)"
+                )));
             }
             if !tpl.raw_data.is_empty() {
                 // SAFETY: `block_ptr` has `total_size >= tpl.raw_data.len()` writable bytes.
@@ -718,12 +749,12 @@ mod win_tls {
         unsafe { write_gs_tls_pointer(new_ptr) };
         set_active_guest_tls_len(table_len);
 
-        GuestStaticTlsGuard {
+        Ok(GuestStaticTlsGuard {
             active: true,
             old_ptr,
             prev_len,
             _table: Some(new_table),
             _blocks: blocks,
-        }
+        })
     }
 }

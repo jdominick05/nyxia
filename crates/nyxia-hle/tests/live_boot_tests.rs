@@ -1162,7 +1162,7 @@ fn windows_x64_static_tls_gs_58_execution_and_host_tls_preservation() {
     };
 
     {
-        let _tls_guard = modules.enter_guest_static_tls();
+        let _tls_guard = modules.enter_guest_static_tls().unwrap();
         let val = unsafe { session.entry_image().call_entry_u64(0).unwrap() };
         assert_eq!(val, 0x5566_7788);
         assert_eq!(HOST_TLS_COUNTER.with(Cell::get), 2);
@@ -1173,5 +1173,30 @@ fn windows_x64_static_tls_gs_58_execution_and_host_tls_preservation() {
     HOST_TLS_COUNTER.with(|c| c.set(c.get() + 1));
     assert_eq!(HOST_TLS_COUNTER.with(Cell::get), 3);
 
+    // Also verify `call_entry_u64` automatically enters guest static TLS without a manual guard
+    // (the production `boot_cli` / `runtime` execution path).
+    let val_auto = unsafe { session.entry_image().call_entry_u64(0).unwrap() };
+    assert_eq!(val_auto, 0x5566_7788);
+    assert_eq!(HOST_TLS_COUNTER.with(Cell::get), 4);
+
     session.shutdown();
+}
+
+#[test]
+fn static_tls_rejects_oversized_zero_fill_with_bounds_violation() {
+    let mut exe = PeBuilder::new(0x1_4000_0000, false);
+    exe.add_static_tls(&[1, 2, 3, 4], 0xFFFF_FFFF, 0x0050_0000);
+    let entry_rva = exe.write_text_at(0, &[0xC3]);
+    exe.set_entry_point(entry_rva);
+    let exe_bytes = exe.finish();
+
+    let mem: Arc<dyn HostMemory> = Arc::from(default_memory());
+    let err = nyxia_hle::PeLoader::load_bytes(
+        &exe_bytes,
+        mem,
+        &make_test_exports(),
+        LoadOptions::default(),
+    )
+    .unwrap_err();
+    assert!(matches!(err, HleError::BoundsViolation(_)));
 }

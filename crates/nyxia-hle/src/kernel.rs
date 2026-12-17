@@ -1330,7 +1330,7 @@ impl KernelContext {
                 cfg,
                 Box::new(move || {
                     let _kernel_guard = KernelContext::enter(&ctx_child);
-                    let _tls_guard = ctx_child.modules.enter_guest_static_tls();
+                    let _tls_guard = ctx_child.modules.enter_guest_static_tls().ok();
                     let _cleanup = ThreadCleanup {
                         ctx: Arc::clone(&ctx_child),
                         state: Arc::clone(&state_child),

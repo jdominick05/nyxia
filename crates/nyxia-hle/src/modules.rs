@@ -247,8 +247,7 @@ impl ModuleManager {
     /// loaded guest modules that declare an `IMAGE_TLS_DIRECTORY64` template.
     ///
     /// Preserves all host TLS slots and restores the previous `gs:[0x58]` pointer on [`Drop`].
-    #[must_use]
-    pub fn enter_guest_static_tls(&self) -> GuestStaticTlsGuard {
+    pub fn enter_guest_static_tls(&self) -> HleResult<GuestStaticTlsGuard> {
         let templates: Vec<(u32, StaticTlsTemplate)> = {
             let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             guard
@@ -623,7 +622,7 @@ impl ModuleManager {
 
         // Run static TLS callbacks and DllMain(DLL_PROCESS_ATTACH) in topological order
         // outside the module locks so callbacks may call LoadLibrary/GetModuleHandle/TlsAlloc.
-        let _tls_guard = self.enter_guest_static_tls();
+        let _tls_guard = self.enter_guest_static_tls()?;
         for idx in batch_start..newly_loaded.len() {
             let (ref canonical, ref image, is_dll) = newly_loaded[idx];
             {
@@ -725,6 +724,7 @@ impl ModuleManager {
                 .collect()
         };
 
+        let _tls_guard = self.enter_guest_static_tls().ok();
         for (image, run_tls, run_dll_main) in to_detach {
             // SAFETY: caller guarantees mapped teardown callbacks are valid Win64 code.
             unsafe {
@@ -979,6 +979,7 @@ impl ModuleManager {
             detaching
         };
 
+        let _tls_guard = self.enter_guest_static_tls()?;
         for (_, image, attached, run_tls, run_dll_main) in &to_detach {
             if *attached {
                 // SAFETY: caller guarantees mapped TLS callbacks and DllMain are valid Win64 code.
@@ -1059,6 +1060,7 @@ impl ModuleManager {
                 .collect()
         };
 
+        let _tls_guard = self.enter_guest_static_tls().ok();
         for (image, attached, run_tls, run_dll_main) in records {
             if attached {
                 // SAFETY: caller guarantees mapped TLS callbacks and DllMain are valid Win64 code.

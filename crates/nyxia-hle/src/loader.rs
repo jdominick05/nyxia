@@ -217,6 +217,19 @@ impl LoadedImage {
             ));
         }
         let ptr = self.entry_point_ptr();
+        let _tls_guard = if let Some(ctx) = crate::kernel::KernelContext::current() {
+            Some(ctx.modules().enter_guest_static_tls()?)
+        } else if let Some(tpl) = &self.static_tls_template {
+            let slot_idx = unsafe {
+                std::ptr::read_unaligned((self.base() + tpl.address_of_index_rva) as *const u32)
+            };
+            Some(crate::tls::GuestStaticTlsGuard::enter(&[(
+                slot_idx,
+                tpl.clone(),
+            )])?)
+        } else {
+            None
+        };
         // SAFETY: caller guarantees `entry_point_ptr()` points to valid executable Win64 code.
         let entry: unsafe extern "win64" fn(u64) -> u64 = unsafe { std::mem::transmute(ptr) };
         Ok(crate::kernel::run_guest_entry(|| unsafe { entry(arg) }))
