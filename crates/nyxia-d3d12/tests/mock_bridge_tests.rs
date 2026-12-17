@@ -1311,7 +1311,13 @@ fn d3d12_blob_serialize_root_sig_and_placed_fallback_on_mock() {
             D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
         );
         let mut alloc_info = D3D12_RESOURCE_ALLOCATION_INFO::default();
-        let alloc_ret = (dvt.get_resource_allocation_info)(dp, &mut alloc_info, 0, 1, &rt_desc);
+        let alloc_ret = (dvt.get_resource_allocation_info)(
+            dp,
+            std::ptr::from_mut(&mut alloc_info).cast(),
+            0,
+            1,
+            &rt_desc,
+        );
         assert_eq!(alloc_ret, &raw mut alloc_info);
         assert!(alloc_info.size_in_bytes >= 64 * 64 * 4);
         assert!(alloc_info.alignment >= 64 * 1024);

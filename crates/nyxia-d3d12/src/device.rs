@@ -2,6 +2,8 @@
 
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::mem::align_of;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use gantry_host_api::descriptor::{
@@ -25,6 +27,7 @@ use crate::com::{
     IID_ID3D12DEVICE5, IID_ID3D12DEVICE6, IID_ID3D12DEVICE7, IID_ID3D12DEVICE8, IID_ID3D12DEVICE9,
     IID_ID3D12DEVICE10, IID_ID3D12DEVICE11, IID_ID3D12OBJECT, IUnknownVtbl, S_OK, unknown_vtbl,
 };
+use crate::device_registry;
 use crate::device_stubs::{
     dev_add_to_state_object, dev_check_driver_matching_identifier, dev_copy_descriptors,
     dev_copy_descriptors_simple, dev_create_command_list1, dev_create_command_queue1,
@@ -254,19 +257,23 @@ pub struct ID3D12DeviceVtbl {
         D3D12_CPU_DESCRIPTOR_HANDLE,
         u32,
     ),
-    /// `ID3D12Device::GetResourceAllocationInfo` (slot 25, MSVC instance sret: `this`, `result`, ...).
+    /// `ID3D12Device::GetResourceAllocationInfo` (slot 25, dual-convention sret: `arg1` is either
+    /// the registered device `this` with `result` in `arg2`, or the guest result buffer with
+    /// `this` in `arg2`).
     pub get_resource_allocation_info:
         unsafe extern "win64" fn(
             *mut c_void,
-            *mut D3D12_RESOURCE_ALLOCATION_INFO,
+            *mut c_void,
             u32,
             u32,
             *const D3D12_RESOURCE_DESC,
         ) -> *mut D3D12_RESOURCE_ALLOCATION_INFO,
-    /// `ID3D12Device::GetCustomHeapProperties` (slot 26, MSVC instance sret: `this`, `result`, ...).
+    /// `ID3D12Device::GetCustomHeapProperties` (slot 26, dual-convention sret: `arg1` is either
+    /// the registered device `this` with `result` in `arg2`, or the guest result buffer with
+    /// `this` in `arg2`).
     pub get_custom_heap_properties: unsafe extern "win64" fn(
         *mut c_void,
-        *mut D3D12_HEAP_PROPERTIES,
+        *mut c_void,
         u32,
         D3D12_HEAP_TYPE,
     ) -> *mut D3D12_HEAP_PROPERTIES,
@@ -390,11 +397,12 @@ pub struct ID3D12DeviceVtbl {
     /// `ID3D12Device4::CreateReservedResource1` (slot 55, `E_NOTIMPL` stub).
     pub create_reserved_resource1:
         unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> HRESULT,
-    /// `ID3D12Device4::GetResourceAllocationInfo1` (slot 56, MSVC instance sret sentinel `{u64::MAX, 0}`).
+    /// `ID3D12Device4::GetResourceAllocationInfo1` (slot 56, dual-convention sret sentinel
+    /// `{u64::MAX, 0}`).
     pub get_resource_allocation_info1:
         unsafe extern "win64" fn(
             *mut c_void,
-            *mut D3D12_RESOURCE_ALLOCATION_INFO,
+            *mut c_void,
             u32,
             u32,
             *const D3D12_RESOURCE_DESC,
@@ -429,11 +437,12 @@ pub struct ID3D12DeviceVtbl {
     /// `ID3D12Device7::CreateProtectedResourceSession1` (slot 67, `E_NOTIMPL` stub).
     pub create_protected_resource_session1:
         unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> HRESULT,
-    /// `ID3D12Device8::GetResourceAllocationInfo2` (slot 68, MSVC instance sret sentinel `{u64::MAX, 0}`).
+    /// `ID3D12Device8::GetResourceAllocationInfo2` (slot 68, dual-convention sret sentinel
+    /// `{u64::MAX, 0}`).
     pub get_resource_allocation_info2:
         unsafe extern "win64" fn(
             *mut c_void,
-            *mut D3D12_RESOURCE_ALLOCATION_INFO,
+            *mut c_void,
             u32,
             u32,
             *const c_void,
@@ -502,6 +511,19 @@ pub struct DeviceState {
     pub buffer_addrs: Arc<BufferAddressRegistry>,
     /// Optional host event signaler for `ID3D12Fence::SetEventOnCompletion`.
     pub event_signaler: Option<FenceEventSignaler>,
+    /// Exact heap address of this COM object as registered in the live-device registry.
+    ///
+    /// Kept private so registration cannot be bypassed by external literal construction.
+    com_this: AtomicUsize,
+}
+
+impl Drop for DeviceState {
+    fn drop(&mut self) {
+        let this = self.com_this.load(Ordering::Acquire);
+        if this != 0 {
+            device_registry::unregister_device(this as *mut c_void);
+        }
+    }
 }
 
 impl ComImpl for DeviceState {
@@ -620,7 +642,7 @@ pub fn create_device_with_event_signaler(
     host: Arc<dyn HostGpu>,
     event_signaler: Option<FenceEventSignaler>,
 ) -> ComPtr<ID3D12Device> {
-    ComObject::new(
+    let dev = ComObject::new(
         &DEVICE_VTBL,
         DeviceState {
             host,
@@ -629,8 +651,21 @@ pub fn create_device_with_event_signaler(
             upload_tracker: Arc::new(UploadTracker::default()),
             buffer_addrs: Arc::new(BufferAddressRegistry::default()),
             event_signaler,
+            com_this: AtomicUsize::new(0),
         },
-    )
+    );
+    let this = dev.as_void_ptr() as usize;
+    dev.state.com_this.store(this, Ordering::Release);
+    device_registry::register_device(this as *mut c_void);
+    dev
+}
+
+/// Return whether `this` is a currently live `ID3D12Device` COM pointer.
+///
+/// Pointer-value-only diagnostic/test hook: the argument is cast to `usize` for live-device
+/// registry membership and is never dereferenced.
+pub fn is_active_device(this: *const c_void) -> bool {
+    device_registry::is_active_device(this)
 }
 
 /// `extern "win64"` ABI helper for `D3D12CreateDevice`-style HLE dispatch.
@@ -2015,22 +2050,36 @@ unsafe extern "win64" fn dev_create_placed_resource(
     return_com_interface(res, riid, ppv_resource)
 }
 
-/// `ID3D12Device::GetResourceAllocationInfo` (slot 25) with MSVC x64 instance-method sret:
-/// `rcx = this`, `rdx = result`, `r8d = visible_mask`, `r9d = num_resource_descs`, and
-/// `resource_descs` on the stack. The aggregate is written only through a non-null `result`, which
-/// is returned in `rax`; `result` is never confused with `this`.
+/// `ID3D12Device::GetResourceAllocationInfo` (slot 25) with dual-convention sret support:
+/// `rcx = arg1`, `rdx = arg2`, `r8d = visible_mask`, `r9d = num_resource_descs`, and
+/// `resource_descs` on the stack. If `arg1` is a registered live device pointer this is the MSVC
+/// member form (`this = arg1`, `result = arg2`); otherwise it is the guest sret-first form
+/// (`result = arg1`, `this = arg2`). When both are registered devices the write is refused. The
+/// aggregate is written only through a non-null, aligned, non-device `result`, which is returned
+/// in `rax`; an unregistered `this` never dereferences device state.
 unsafe extern "win64" fn dev_get_resource_allocation_info(
-    this: *mut c_void,
-    result: *mut D3D12_RESOURCE_ALLOCATION_INFO,
+    arg1: *mut c_void,
+    arg2: *mut c_void,
     _visible_mask: u32,
     num_resource_descs: u32,
     resource_descs: *const D3D12_RESOURCE_DESC,
 ) -> *mut D3D12_RESOURCE_ALLOCATION_INFO {
-    trace_device_slot(25, "GetResourceAllocationInfo", this);
-    if result.is_null() {
+    let call = device_registry::resolve_sret_call(arg1, arg2);
+    trace_device_slot(25, "GetResourceAllocationInfo", call.this);
+    if call.result.is_null()
+        || call.result_refused_device
+        || (call.result as usize) % align_of::<D3D12_RESOURCE_ALLOCATION_INFO>() != 0
+    {
         return std::ptr::null_mut();
     }
-    let Some(dev) = (unsafe { ID3D12Device::from_raw(this) }) else {
+    let result = call.result as *mut D3D12_RESOURCE_ALLOCATION_INFO;
+    if !call.this_is_device {
+        // SAFETY: `result` was resolved as non-device, checked non-null and aligned, and is
+        // caller-provided writable out storage; `this` is never dereferenced.
+        unsafe { *result = D3D12_RESOURCE_ALLOCATION_INFO::default() };
+        return result;
+    }
+    let Some(dev) = (unsafe { ID3D12Device::from_raw(call.this) }) else {
         // SAFETY: `result` was checked non-null and is caller-provided writable out storage.
         unsafe { *result = D3D12_RESOURCE_ALLOCATION_INFO::default() };
         return result;
