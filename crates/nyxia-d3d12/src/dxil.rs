@@ -61,8 +61,8 @@ const METADATA_STRING: u64 = 1;
 const METADATA_VALUE: u64 = 2;
 const METADATA_NODE: u64 = 3;
 const METADATA_NAME: u64 = 4;
+const METADATA_DISTINCT_NODE: u64 = 5;
 const METADATA_NAMED_NODE: u64 = 10;
-const METADATA_DISTINCT_NODE: u64 = 13;
 
 // Function records
 const FUNC_CODE_DECLAREBLOCKS: u64 = 1;
@@ -70,6 +70,7 @@ const FUNC_CODE_INST_BINOP: u64 = 2;
 const FUNC_CODE_INST_CAST: u64 = 3;
 const FUNC_CODE_INST_RET: u64 = 10;
 const FUNC_CODE_INST_BR: u64 = 11;
+const FUNC_CODE_INST_SWITCH: u64 = 12;
 const FUNC_CODE_INST_PHI: u64 = 16;
 const FUNC_CODE_INST_EXTRACTVAL: u64 = 26;
 const FUNC_CODE_INST_CMP2: u64 = 28;
@@ -1103,14 +1104,7 @@ pub fn parse_dxil_bitcode(
                                     f.insts.push(LlvmInst::Ret);
                                 }
                             }
-                            FUNC_CODE_INST_BR => {
-                                if ops.len() >= 3 {
-                                    if let Some(f) = active_func.as_mut() {
-                                        f.insts.push(LlvmInst::UnsupportedControlFlow);
-                                    }
-                                }
-                            }
-                            FUNC_CODE_INST_PHI => {
+                            FUNC_CODE_INST_BR | FUNC_CODE_INST_SWITCH | FUNC_CODE_INST_PHI => {
                                 if let Some(f) = active_func.as_mut() {
                                     f.insts.push(LlvmInst::UnsupportedControlFlow);
                                 }
@@ -1382,6 +1376,8 @@ fn emit_dxil_spirv(
 
     let c_u32_0 = b.alloc();
     SpvBuilder::emit(&mut b.types_consts, OP_CONSTANT, &[ty_u32, c_u32_0, 0]);
+    let c_i32_0 = b.alloc();
+    SpvBuilder::emit(&mut b.types_consts, OP_CONSTANT, &[ty_i32, c_i32_0, 0]);
     let c_f32_0 = b.alloc();
     SpvBuilder::emit(&mut b.types_consts, OP_CONSTANT, &[ty_f32, c_f32_0, 0]);
     let c_f32_1 = b.alloc();
@@ -1888,6 +1884,7 @@ fn emit_dxil_spirv(
     let mut u32_consts: HashMap<u32, u32> = HashMap::new();
     u32_consts.insert(0, c_u32_0);
     let mut i32_consts: HashMap<i32, u32> = HashMap::new();
+    i32_consts.insert(0, c_i32_0);
     let mut f32_consts: HashMap<u32, u32> = HashMap::new();
     f32_consts.insert(0, c_f32_0);
     f32_consts.insert(1.0f32.to_bits(), c_f32_1);
@@ -2703,7 +2700,7 @@ fn emit_dxil_spirv(
                             );
                             fields.push((c, SpirvScalarTy::F32));
                         }
-                        fields.push((c_u32_0, SpirvScalarTy::I32));
+                        fields.push((c_i32_0, SpirvScalarTy::I32));
                         vals.insert(*res_id, DxilVal::Aggregate(fields));
                     }
                     DXOP_RAW_BUFFER_LOAD | DXOP_BUFFER_LOAD => {
@@ -2764,10 +2761,11 @@ fn emit_dxil_spirv(
                             OP_LOAD,
                             &[ty_u32, loaded, elem_ptr, MEM_ACCESS_ALIGNED, 4],
                         );
-                        let mut fields = Vec::with_capacity(4);
+                        let mut fields = Vec::with_capacity(5);
                         for _ in 0..4 {
                             fields.push((loaded, SpirvScalarTy::U32));
                         }
+                        fields.push((c_i32_0, SpirvScalarTy::I32));
                         vals.insert(*res_id, DxilVal::Aggregate(fields));
                     }
                     DXOP_RAW_BUFFER_STORE | DXOP_BUFFER_STORE => {

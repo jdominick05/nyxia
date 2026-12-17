@@ -785,15 +785,15 @@ fn dxil_blockinfo_define_abbrev_distinct_md_and_branch_rejection() {
     let mut bw = BitWriter::new();
     bw.enter_subblock(8, 4);
 
-    // BLOCKINFO_BLOCK (0): SETBID=15 (METADATA_BLOCK), DEFINE_ABBREV for METADATA_DISTINCT_NODE (13)
+    // BLOCKINFO_BLOCK (0): SETBID=15 (METADATA_BLOCK), DEFINE_ABBREV for METADATA_DISTINCT_NODE (5)
     bw.enter_subblock(0, 4);
     bw.unabbrev(1, &[15]); // SETBID 15
-    // DEFINE_ABBREV: 2 ops -> Literal(13), VBR(6)
+    // DEFINE_ABBREV: 2 ops -> Literal(5), VBR(6)
     let cw = bw.cur_width();
     bw.write_bits(2, cw); // DEFINE_ABBREV
     bw.write_vbr(2, 5); // num_ops = 2
     bw.write_bits(1, 1); // is_literal = 1
-    bw.write_vbr(13, 8); // literal 13 (METADATA_DISTINCT_NODE)
+    bw.write_vbr(5, 8); // literal 5 (METADATA_DISTINCT_NODE)
     bw.write_bits(0, 1); // is_literal = 0
     bw.write_bits(2, 3); // encoding = VBR
     bw.write_vbr(6, 5); // width = 6
@@ -801,23 +801,34 @@ fn dxil_blockinfo_define_abbrev_distinct_md_and_branch_rejection() {
 
     bw.enter_subblock(17, 4);
     bw.unabbrev(2, &[]); // 0: void
-    bw.unabbrev(7, &[1]); // 1: i1
+    bw.unabbrev(7, &[32]); // 1: i32
     bw.unabbrev(21, &[0, 0]); // 2: void()
     bw.end_block();
 
     bw.unabbrev(8, &[2, 0, 0, 0]); // 0: main
 
     bw.enter_subblock(11, 4);
-    bw.unabbrev(1, &[1]); // i1
-    bw.unabbrev(4, &[encode_sign_rotated(1)]); // 1: i1 true
+    bw.unabbrev(1, &[1]); // i32
+    bw.unabbrev(4, &[encode_sign_rotated(0)]); // 1: i32 0
+    bw.unabbrev(4, &[encode_sign_rotated(3)]); // 2: i32 3 (reg 3)
+    bw.unabbrev(4, &[encode_sign_rotated(1)]); // 3: i32 1
     bw.end_block();
 
-    // METADATA_BLOCK_ID (15) using inherited abbrev #4 (METADATA_DISTINCT_NODE)
+    // METADATA_BLOCK_ID (15) using inherited abbrev #4 (METADATA_DISTINCT_NODE = 5)
     bw.enter_subblock(15, 4);
-    bw.unabbrev(2, &[1, 1]); // md 0
+    bw.unabbrev_str(1, &[], "cb_distinct"); // md 0
+    bw.unabbrev(2, &[1, 1]); // md 1: i32 0
+    bw.unabbrev(2, &[1, 2]); // md 2: i32 3
+    bw.unabbrev(2, &[1, 3]); // md 3: i32 1
+    // md 4: CBV entry [range_id=0, null, "cb_distinct", space=0, reg=3, count=1]
+    bw.unabbrev(3, &[2, 0, 1, 2, 3, 4]);
+    // md 5: distinct node [md 4] encoded via BLOCKINFO abbrev #4 (code 5)
     let md_cw = bw.cur_width();
-    bw.write_bits(4, md_cw); // abbrev ID 4 from BLOCKINFO
-    bw.write_vbr(1, 6); // md ref 1 (md 0)
+    bw.write_bits(4, md_cw);
+    bw.write_vbr(5, 6); // md ref 5 (md 4)
+    bw.unabbrev(3, &[0, 0, 6, 0]); // md 6: dx.resources [null, null, md 5, null]
+    bw.unabbrev_str(4, &[], "dx.resources");
+    bw.unabbrev(10, &[6]);
     bw.end_block();
 
     // FUNCTION_BLOCK_ID (12) with conditional branch (BR with 3 ops)
@@ -830,6 +841,13 @@ fn dxil_blockinfo_define_abbrev_distinct_md_and_branch_rejection() {
     bw.end_block();
 
     let dxil = build_dxil_chunk(1, 6, 0, &bw.finish());
+    let (hdr, bc) = parse_dxil_program_header(&dxil).expect("hdr");
+    let module = parse_dxil_bitcode(hdr, bc).expect("parse distinct metadata");
+    assert_eq!(module.resources.len(), 1);
+    assert_eq!(module.resources[0].class, 2); // CBV
+    assert_eq!(module.resources[0].register, 3);
+    assert_eq!(module.resources[0].name, "cb_distinct");
+
     let dxbc = build_dxbc_container(&[(b"DXIL", &dxil)]);
     let err = compile_dxil_to_spirv(&dxbc, ShaderStage::Vertex, None).unwrap_err();
     assert!(matches!(err, ShaderBridgeError::UnsupportedDxil(_)));
