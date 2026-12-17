@@ -50,7 +50,10 @@ use nyxia_hle::pe::{
     ImportSymbol, PeImage,
 };
 use nyxia_hle::{ExportRegistry, KernelContext, register_kernel_exports};
-use nyxia_os::{GamepadState, HostClock, HostMemory, VirtualInput, default_clock, default_memory};
+use nyxia_os::{
+    AudioPlaybackStream, GamepadState, HostClock, HostMemory, RingBufferAudio, VirtualInput,
+    default_clock, default_memory,
+};
 use nyxia_vfs::{LayeredVfs, LooseDirVfs, SzvdOptions, SzvdReader, SzvdWriter, TitleVfs};
 
 use crate::bench::{BENCH_DISPLAY_TITLE, BenchSessionSettings, run_bench_session_thread};
@@ -159,6 +162,8 @@ pub struct LaunchSession {
     pub demo3d_settings: Option<Arc<Mutex<Demo3dSettings>>>,
     pub bench_settings: Option<Arc<Mutex<BenchSessionSettings>>>,
     pub bench_paused: Option<Arc<AtomicBool>>,
+    pub audio_muted: Arc<AtomicBool>,
+    audio_stream: Option<AudioPlaybackStream>,
     join_handle: Option<JoinHandle<()>>,
 }
 
@@ -229,6 +234,8 @@ impl LaunchSession {
             demo3d_settings: Some(settings),
             bench_settings: None,
             bench_paused: None,
+            audio_muted: Arc::new(AtomicBool::new(false)),
+            audio_stream: None,
             join_handle: Some(handle),
         }
     }
@@ -248,6 +255,14 @@ impl LaunchSession {
         let initial_cap = settings.lock().unwrap_or_else(|p| p.into_inner()).frame_cap;
         let frame_cap = Arc::new(AtomicU8::new(frame_cap_to_u8(initial_cap)));
         let pause_flag = Arc::new(AtomicBool::new(false));
+        let audio_ring = Arc::new(
+            RingBufferAudio::new(48_000, 2, 16_384).expect("valid 48kHz stereo ring buffer"),
+        );
+        let audio_muted = Arc::new(AtomicBool::new(false));
+        let audio_stream = Some(AudioPlaybackStream::start(
+            Arc::clone(&audio_ring),
+            Arc::clone(&audio_muted),
+        ));
 
         let sink_bg = Arc::clone(&frame_sink);
         let input_bg = Arc::clone(&input_target);
@@ -256,6 +271,7 @@ impl LaunchSession {
         let val_bg = Arc::clone(&val_errs);
         let settings_bg = Arc::clone(&settings);
         let pause_bg = Arc::clone(&pause_flag);
+        let audio_bg = Some(Arc::clone(&audio_ring));
 
         let handle = std::thread::Builder::new()
             .name("nyxia-bench-runtime".to_string())
@@ -270,6 +286,7 @@ impl LaunchSession {
                     val_bg,
                     settings_bg,
                     pause_bg,
+                    audio_bg,
                 );
             })
             .expect("spawn bench runtime thread");
@@ -285,6 +302,8 @@ impl LaunchSession {
             demo3d_settings: None,
             bench_settings: Some(settings),
             bench_paused: Some(pause_flag),
+            audio_muted,
+            audio_stream,
             join_handle: Some(handle),
         }
     }
@@ -323,6 +342,23 @@ impl LaunchSession {
         {
             let _ = input.set_gamepad_state(0, gp);
         }
+    }
+
+    /// Return whether this session has an active host audio playback stream.
+    #[must_use]
+    pub fn has_audio(&self) -> bool {
+        self.audio_stream.is_some()
+    }
+
+    /// Return whether host audio output is currently muted for this session.
+    #[must_use]
+    pub fn is_audio_muted(&self) -> bool {
+        self.audio_muted.load(Ordering::Acquire)
+    }
+
+    /// Set whether host audio output is muted for this session.
+    pub fn set_audio_muted(&self, muted: bool) {
+        self.audio_muted.store(muted, Ordering::Release);
     }
 
     fn spawn_session(
@@ -367,6 +403,8 @@ impl LaunchSession {
             demo3d_settings: None,
             bench_settings: None,
             bench_paused: None,
+            audio_muted: Arc::new(AtomicBool::new(false)),
+            audio_stream: None,
             join_handle: Some(handle),
         }
     }
@@ -377,11 +415,20 @@ impl LaunchSession {
     /// `FrameSink::is_stop_requested()`.
     pub fn stop(&mut self) {
         self.frame_sink.request_stop();
-        if let Some(handle) = self.join_handle.take() {
+        self.audio_muted.store(true, Ordering::Release);
+        if let Some(stream) = &self.audio_stream {
+            stream.request_stop();
+        }
+        let audio_stream = self.audio_stream.take();
+        let join_handle = self.join_handle.take();
+        if audio_stream.is_some() || join_handle.is_some() {
             let _ = std::thread::Builder::new()
                 .name("nyxia-guest-reaper".to_string())
                 .spawn(move || {
-                    let _ = handle.join();
+                    drop(audio_stream);
+                    if let Some(handle) = join_handle {
+                        let _ = handle.join();
+                    }
                 });
         }
         let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());

@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use egui::{
     Align2, Color32, ColorImage, CornerRadius, Image, Margin, ProgressBar, RichText, ScrollArea,
-    Stroke, TextEdit, TextureHandle, TextureOptions, Ui, Vec2, Window,
+    Stroke, TextEdit, TextureHandle, TextureOptions, Ui, Vec2, ViewportBuilder, ViewportId, Window,
 };
 use nyxia_os::GamepadState;
 use nyxia_vfs::{SzvdOptions, TitleVfs, VfsDirEntry, VfsNodeKind};
@@ -63,6 +63,91 @@ impl PackerMode {
     }
 }
 
+/// State for a dedicated popped-out native OS window hosting one launched title session.
+pub struct TitleWindowSession {
+    pub session_id: u64,
+    pub viewport_id: ViewportId,
+    pub session: LaunchSession,
+    pub texture: Option<TextureHandle>,
+    pub last_frame_index: Option<u64>,
+    pub fps_ema: f32,
+    pub last_frame_instant: Option<Instant>,
+    pub show_runtime_logs: bool,
+    pub bench_report: Option<BenchSuiteReport>,
+    pub bench_report_status: Option<Result<String, String>>,
+    pub bench_report_running: bool,
+    bench_report_rx: Option<std::sync::mpsc::Receiver<Result<BenchSuiteReport, String>>>,
+    pub open_issue_status: Option<Result<String, String>>,
+}
+
+impl TitleWindowSession {
+    fn new(session_id: u64, session: LaunchSession) -> Self {
+        Self {
+            session_id,
+            viewport_id: ViewportId::from_hash_of(("nyxia_title_viewport", session_id)),
+            session,
+            texture: None,
+            last_frame_index: None,
+            fps_ema: 0.0,
+            last_frame_instant: None,
+            show_runtime_logs: false,
+            bench_report: None,
+            bench_report_status: None,
+            bench_report_running: false,
+            bench_report_rx: None,
+            open_issue_status: None,
+        }
+    }
+}
+
+/// Validate that `url` is a clean `https://` URL without shell/control characters.
+pub fn validate_https_url(url: &str) -> Result<&str, String> {
+    let rest = url
+        .strip_prefix("https://")
+        .ok_or_else(|| "Only https:// URLs are permitted".to_string())?;
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if host.is_empty() {
+        return Err("URL host must not be empty".to_string());
+    }
+    for ch in url.chars() {
+        if ch.is_ascii_control() || ch.is_whitespace() {
+            return Err("URL contains invalid control or whitespace characters".to_string());
+        }
+        if matches!(ch, '"' | '\'' | '`' | '\\') {
+            return Err(format!("URL contains disallowed character '{ch}'"));
+        }
+    }
+    Ok(url)
+}
+
+/// Open an external `https://` URL in the user's default browser without invoking a shell.
+pub fn open_external_https_url(url: &str) -> Result<(), String> {
+    let validated = validate_https_url(url)?;
+
+    #[cfg(target_os = "windows")]
+    let spawn_res = std::process::Command::new("rundll32.exe")
+        .args(["url.dll,FileProtocolHandler", validated])
+        .spawn();
+
+    #[cfg(target_os = "linux")]
+    let spawn_res = std::process::Command::new("xdg-open")
+        .arg(validated)
+        .spawn();
+
+    #[cfg(target_os = "macos")]
+    let spawn_res = std::process::Command::new("open").arg(validated).spawn();
+
+    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
+    let spawn_res: std::io::Result<std::process::Child> = Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "unsupported platform for external URL launch",
+    ));
+
+    spawn_res
+        .map(|_| ())
+        .map_err(|e| format!("Failed to launch browser: {e}"))
+}
+
 /// Main Nyxia application state shared between live `eframe` and headless PNG dumps.
 pub struct NyxiaApp {
     pub active_tab: Tab,
@@ -81,12 +166,8 @@ pub struct NyxiaApp {
     pub inspect_vfs_path: String,
     pub inspect_vfs_entries: Vec<VfsDirEntry>,
     pub inspect_vfs_err: Option<String>,
-    pub launch_session: Option<LaunchSession>,
-    pub viewport_texture: Option<TextureHandle>,
-    pub last_frame_index: Option<u64>,
-    pub viewport_fps_ema: f32,
-    pub last_frame_instant: Option<Instant>,
-    pub show_runtime_logs: bool,
+    pub title_windows: Vec<TitleWindowSession>,
+    next_session_id: u64,
     pub ffx_probe: FidelityFxProbeStatus,
 
     // Cover artwork state
@@ -118,10 +199,6 @@ pub struct NyxiaApp {
     pub smoke_running: bool,
     pub smoke_status: Option<Result<SmokeReport, String>>,
     pub bundled_bench_path: Option<PathBuf>,
-    pub bench_report: Option<BenchSuiteReport>,
-    pub bench_report_status: Option<Result<String, String>>,
-    pub bench_report_running: bool,
-    bench_report_rx: Option<std::sync::mpsc::Receiver<Result<BenchSuiteReport, String>>>,
 
     // Deterministic capture mode disables background probing/timers for golden PNGs.
     deterministic: bool,
@@ -179,12 +256,8 @@ impl NyxiaApp {
             inspect_vfs_path: String::new(),
             inspect_vfs_entries: Vec::new(),
             inspect_vfs_err: None,
-            launch_session: None,
-            viewport_texture: None,
-            last_frame_index: None,
-            viewport_fps_ema: 0.0,
-            last_frame_instant: None,
-            show_runtime_logs: false,
+            title_windows: Vec::new(),
+            next_session_id: 1,
             ffx_probe: probe_fidelityfx_sdk(),
             art_cache_dir: artwork::resolve_art_cache_dir(),
             art_textures: HashMap::new(),
@@ -206,10 +279,6 @@ impl NyxiaApp {
             smoke_running: false,
             smoke_status: None,
             bundled_bench_path,
-            bench_report: None,
-            bench_report_status: None,
-            bench_report_running: false,
-            bench_report_rx: None,
             deterministic: false,
         }
     }
@@ -291,12 +360,8 @@ impl NyxiaApp {
             inspect_vfs_path: String::new(),
             inspect_vfs_entries: Vec::new(),
             inspect_vfs_err: None,
-            launch_session: None,
-            viewport_texture: None,
-            last_frame_index: None,
-            viewport_fps_ema: 0.0,
-            last_frame_instant: None,
-            show_runtime_logs: false,
+            title_windows: Vec::new(),
+            next_session_id: 1,
             ffx_probe: FidelityFxProbeStatus::MissingSdk {
                 searched_dirs: vec![PathBuf::from("./fidelityfx")],
             },
@@ -320,10 +385,6 @@ impl NyxiaApp {
             smoke_running: false,
             smoke_status,
             bundled_bench_path: None,
-            bench_report: None,
-            bench_report_status: None,
-            bench_report_running: false,
-            bench_report_rx: None,
             deterministic: true,
             applied_theme: None,
         }
@@ -895,6 +956,15 @@ impl NyxiaApp {
                     && !self.deterministic
                 {
                     self.start_homebrew_3d_demo();
+                }
+                if !self.title_windows.is_empty() {
+                    let count = self.title_windows.len();
+                    let label = if count == 1 {
+                        "Running in window".to_string()
+                    } else {
+                        format!("Running in {count} windows")
+                    };
+                    status_pill(ui, palette, &label, false);
                 }
             });
         });
@@ -2736,8 +2806,8 @@ impl NyxiaApp {
                         };
                         if ui.add(btn).clicked() && !self.deterministic {
                             self.config.frame_cap_mode = cap;
-                            if let Some(session) = &self.launch_session {
-                                session.set_frame_cap(cap);
+                            for win in &self.title_windows {
+                                win.session.set_frame_cap(cap);
                             }
                             self.persist_config();
                         }
@@ -2976,50 +3046,65 @@ impl NyxiaApp {
         self.show_launch_viewport(ctx, palette);
     }
 
+    fn alloc_session_id(&mut self) -> u64 {
+        let id = self.next_session_id;
+        self.next_session_id = self.next_session_id.saturating_add(1);
+        id
+    }
+
     fn start_homebrew_demo(&mut self) {
-        if let Some(mut prev) = self.launch_session.take() {
-            prev.stop();
+        let title = "Nyxia D3D12 Homebrew Demo";
+        if self
+            .title_windows
+            .iter()
+            .any(|w| w.session.title_name == title)
+        {
+            return;
         }
-        self.viewport_texture = None;
-        self.last_frame_index = None;
-        self.viewport_fps_ema = 0.0;
-        self.last_frame_instant = None;
-        self.launch_session = Some(LaunchSession::start_homebrew_demo(
+        let id = self.alloc_session_id();
+        let session = LaunchSession::start_homebrew_demo(
             Some(self.config.selected_device),
             true,
             self.config.frame_cap_mode,
-        ));
+        );
+        self.title_windows
+            .push(TitleWindowSession::new(id, session));
     }
 
     fn start_homebrew_3d_demo(&mut self) {
-        if let Some(mut prev) = self.launch_session.take() {
-            prev.stop();
+        let title = "Nyxia 3D Temporal Demo";
+        if self
+            .title_windows
+            .iter()
+            .any(|w| w.session.title_name == title)
+        {
+            return;
         }
-        self.viewport_texture = None;
-        self.last_frame_index = None;
-        self.viewport_fps_ema = 0.0;
-        self.last_frame_instant = None;
+        let id = self.alloc_session_id();
         let settings = Arc::new(std::sync::Mutex::new(Demo3dSettings {
             backend: self.config.upscaler_backend,
             quality: self.config.upscaler_quality,
             sharpness: self.config.upscaler_sharpness,
             frame_cap: self.config.frame_cap_mode,
         }));
-        self.launch_session = Some(LaunchSession::start_homebrew_3d_demo(
+        let session = LaunchSession::start_homebrew_3d_demo(
             Some(self.config.selected_device),
             true,
             settings,
-        ));
+        );
+        self.title_windows
+            .push(TitleWindowSession::new(id, session));
     }
 
     fn start_bench(&mut self) {
-        if let Some(mut prev) = self.launch_session.take() {
-            prev.stop();
+        if self
+            .title_windows
+            .iter()
+            .any(|w| w.session.title_name == crate::bench::BENCH_DISPLAY_TITLE)
+        {
+            return;
         }
-        self.viewport_texture = None;
-        self.last_frame_index = None;
-        self.viewport_fps_ema = 0.0;
-        self.last_frame_instant = None;
+        let id = self.alloc_session_id();
         let settings = Arc::new(std::sync::Mutex::new(BenchSessionSettings {
             active_page: BenchPage::Compute,
             workload_level: 4,
@@ -3028,11 +3113,9 @@ impl NyxiaApp {
             sharpness: self.config.upscaler_sharpness,
             frame_cap: self.config.frame_cap_mode,
         }));
-        self.launch_session = Some(LaunchSession::start_bench(
-            Some(self.config.selected_device),
-            true,
-            settings,
-        ));
+        let session = LaunchSession::start_bench(Some(self.config.selected_device), true, settings);
+        self.title_windows
+            .push(TitleWindowSession::new(id, session));
     }
 
     fn start_title_launch(&mut self, entry: LibraryEntry) {
@@ -3042,520 +3125,624 @@ impl NyxiaApp {
             self.start_bench();
             return;
         }
-        if let Some(mut prev) = self.launch_session.take() {
-            prev.stop();
+        if self
+            .title_windows
+            .iter()
+            .any(|w| w.session.title_name == entry.display_name)
+        {
+            return;
         }
-        self.viewport_texture = None;
-        self.last_frame_index = None;
-        self.viewport_fps_ema = 0.0;
-        self.last_frame_instant = None;
-        self.launch_session = Some(LaunchSession::start_title(
+        let id = self.alloc_session_id();
+        let session = LaunchSession::start_title(
             entry.display_name,
             entry.path,
             Some(self.config.selected_device),
             true,
             self.config.frame_cap_mode,
-        ));
+        );
+        self.title_windows
+            .push(TitleWindowSession::new(id, session));
     }
 
     fn show_launch_viewport(&mut self, ctx: &egui::Context, palette: &ThemePalette) {
-        let Some(session) = self.launch_session.as_mut() else {
+        if self.title_windows.is_empty() {
             return;
-        };
-
-        ctx.request_repaint_after(Duration::from_millis(16));
-
-        // Poll background Hardware Report runner if active
-        if let Some(rx) = &self.bench_report_rx
-            && let Ok(res) = rx.try_recv()
-        {
-            self.bench_report_running = false;
-            self.bench_report_rx = None;
-            if let Some(paused) = &session.bench_paused {
-                paused.store(false, Ordering::Release);
-            }
-            match res {
-                Ok(report) => {
-                    let md = report.to_markdown();
-                    let copied = arboard::Clipboard::new()
-                        .and_then(|mut cb| cb.set_text(md.clone()))
-                        .is_ok();
-                    ctx.copy_text(md);
-                    self.bench_report = Some(report);
-                    self.bench_report_status = Some(Ok(if copied {
-                        "Hardware report copied to clipboard!".to_string()
-                    } else {
-                        "Hardware report generated (click Copy if clipboard blocked)".to_string()
-                    }));
-                }
-                Err(err) => {
-                    self.bench_report_status = Some(Err(err));
-                }
-            }
         }
 
-        // Keyboard -> VirtualInput gamepad forwarding & Esc to stop
-        let mut stop_clicked = false;
-        let mut buttons: u32 = 0;
-        let mut direct_page: Option<BenchPage> = None;
-        ctx.input(|i| {
-            if i.key_pressed(egui::Key::Escape) {
-                stop_clicked = true;
-            }
-            if i.key_pressed(egui::Key::Q) {
-                buttons |= 0x0100; // LB
-            }
-            if i.key_pressed(egui::Key::E) {
-                buttons |= 0x0200; // RB
-            }
-            if i.key_pressed(egui::Key::Num1) {
-                direct_page = Some(BenchPage::Compute);
-            } else if i.key_pressed(egui::Key::Num2) {
-                direct_page = Some(BenchPage::Raster3d);
-            } else if i.key_pressed(egui::Key::Num3) {
-                direct_page = Some(BenchPage::Textures);
-            } else if i.key_pressed(egui::Key::Num4) {
-                direct_page = Some(BenchPage::Temporal);
-            } else if i.key_pressed(egui::Key::Num5) {
-                direct_page = Some(BenchPage::Io);
-            } else if i.key_pressed(egui::Key::Num6) {
-                direct_page = Some(BenchPage::BvhRt);
-            }
-            if i.key_down(egui::Key::ArrowUp) || i.key_down(egui::Key::W) {
-                buttons |= 0x0001;
-            }
-            if i.key_down(egui::Key::ArrowDown) || i.key_down(egui::Key::S) {
-                buttons |= 0x0002;
-            }
-            if i.key_down(egui::Key::ArrowLeft) || i.key_down(egui::Key::A) {
-                buttons |= 0x0004;
-            }
-            if i.key_down(egui::Key::ArrowRight) || i.key_down(egui::Key::D) {
-                buttons |= 0x0008;
-            }
-            if i.key_down(egui::Key::Space) {
-                buttons |= 0x1000; // A
-            }
-            if i.key_down(egui::Key::Enter) {
-                buttons |= 0x0010; // Start
-            }
-        });
-        if let Some(p) = direct_page
-            && let Some(bench_cfg) = &session.bench_settings
-        {
-            bench_cfg
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .active_page = p;
-        }
-        session.set_gamepad_state(GamepadState {
-            connected: true,
-            buttons,
-            ..Default::default()
-        });
-
-        // Upload newest PresentedFrame into egui TextureHandle
-        let latest = session.frame_sink.latest_frame();
-        if let Some(frame) = &latest
-            && self.last_frame_index != Some(frame.frame_index)
-        {
-            let now = Instant::now();
-            if let (Some(prev_time), Some(prev_idx)) =
-                (self.last_frame_instant, self.last_frame_index)
-            {
-                let dt = now.duration_since(prev_time).as_secs_f32();
-                let delta_frames = frame.frame_index.saturating_sub(prev_idx).max(1) as f32;
-                if dt > 0.0001 {
-                    let inst_fps = delta_frames / dt;
-                    self.viewport_fps_ema = if self.viewport_fps_ema == 0.0 {
-                        inst_fps
-                    } else {
-                        self.viewport_fps_ema * 0.85 + inst_fps * 0.15
-                    };
-                }
-            }
-            self.last_frame_instant = Some(now);
-            self.last_frame_index = Some(frame.frame_index);
-
-            let img = ColorImage::from_rgba_unmultiplied(
-                [frame.width as usize, frame.height as usize],
-                &frame.rgba8,
-            );
-            match &mut self.viewport_texture {
-                Some(tex) => tex.set(img, TextureOptions::NEAREST),
-                None => {
-                    self.viewport_texture =
-                        Some(ctx.load_texture("nyxia-live-viewport", img, TextureOptions::NEAREST));
-                }
-            }
-        }
-
-        let runtime_state = session
-            .state
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone();
-        let frame_count = session.frame_sink.frame_count();
-        let val_errs = session.validation_errors.load(Ordering::Acquire);
-        let logs_snapshot = session
-            .logs
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone();
-        let title_name = session.title_name.clone();
+        let icon = Arc::new(artwork::build_nx_window_icon(palette));
+        let selected_device = self.config.selected_device;
+        let upscaler_backend = self.config.upscaler_backend;
+        let upscaler_quality = self.config.upscaler_quality;
+        let mut frame_cap_mode = self.config.frame_cap_mode;
         let mut pending_frame_cap: Option<FrameCapMode> = None;
+        let mut to_remove: Vec<usize> = Vec::new();
 
-        Window::new(format!("Emulation Viewport — {title_name}"))
-            .collapsible(false)
-            .resizable(true)
-            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-            .default_size(Vec2::new(620.0, 520.0))
-            .show(ctx, |ui| {
-                // Status pills bar
-                ui.horizontal_wrapped(|ui| {
-                    let adapter_label = match &runtime_state {
-                        RuntimeState::Running { adapter_name } => adapter_name.as_str(),
-                        RuntimeState::Starting => "Starting...",
-                        RuntimeState::Diagnostics(_) => "PE32+ Diagnostics",
-                        RuntimeState::Failed(_) => "Failed",
-                        RuntimeState::Stopped => "Stopped",
-                    };
-                    status_pill(ui, palette, adapter_label, false);
+        for (idx, win) in self.title_windows.iter_mut().enumerate() {
+            let mut close_requested = false;
+            let mut stop_clicked = false;
+            let vp_title = format!("Nyxia — {}", win.session.title_name);
+            let builder = ViewportBuilder::default()
+                .with_title(vp_title)
+                .with_inner_size([860.0, 760.0])
+                .with_min_inner_size([560.0, 480.0])
+                .with_icon(Arc::clone(&icon));
 
-                    if let Some(f) = &latest {
-                        status_pill(ui, palette, &format!("{}x{}", f.width, f.height), false);
+            ctx.show_viewport_immediate(win.viewport_id, builder, |vp_ctx, _class| {
+                theme::apply_nyxia_theme(vp_ctx, palette, false);
+                if frame_cap_mode == FrameCapMode::Uncapped {
+                    vp_ctx.request_repaint();
+                } else {
+                    vp_ctx.request_repaint_after(Duration::from_millis(8));
+                }
+
+                if vp_ctx.input(|i| i.viewport().close_requested()) {
+                    close_requested = true;
+                }
+
+                // Poll background Hardware Report runner if active
+                if let Some(rx) = &win.bench_report_rx
+                    && let Ok(res) = rx.try_recv()
+                {
+                    win.bench_report_running = false;
+                    win.bench_report_rx = None;
+                    if let Some(paused) = &win.session.bench_paused {
+                        paused.store(false, Ordering::Release);
                     }
-                    if let Some(d3d_cfg) = &session.demo3d_settings {
-                        let cfg = d3d_cfg.lock().unwrap_or_else(|p| p.into_inner()).clone();
-                        let [rw, rh] = if cfg.backend == UpscalerBackend::Off {
-                            [DEMO_WIDTH, DEMO_HEIGHT]
-                        } else {
-                            cfg.quality.render_size([DEMO_WIDTH, DEMO_HEIGHT])
-                        };
-                        status_pill(
-                            ui,
-                            palette,
-                            &format!("{rw}x{rh} -> {DEMO_WIDTH}x{DEMO_HEIGHT} · {}", cfg.backend.label()),
-                            false,
-                        );
-                    }
-                    if let Some(bench_cfg) = &session.bench_settings {
-                        let cfg = bench_cfg.lock().unwrap_or_else(|p| p.into_inner()).clone();
-                        status_pill(
-                            ui,
-                            palette,
-                            &format!("{} · Workload {}", cfg.active_page.title(), cfg.workload_level),
-                            false,
-                        );
-                    }
-                    status_pill(ui, palette, &format!("Frames: {frame_count}"), false);
-                    status_pill(
-                        ui,
-                        palette,
-                        &format!("FPS: {:.1}", self.viewport_fps_ema),
-                        false,
-                    );
-                    for cap in FrameCapMode::ALL {
-                        let active = self.config.frame_cap_mode == cap;
-                        let btn = if active {
-                            accent_button(cap.label(), palette).small()
-                        } else {
-                            theme::animated_button(cap.label(), palette).small()
-                        };
-                        if ui.add(btn).clicked() {
-                            session.set_frame_cap(cap);
-                            pending_frame_cap = Some(cap);
+                    match res {
+                        Ok(report) => {
+                            let md = report.to_markdown();
+                            let copied = arboard::Clipboard::new()
+                                .and_then(|mut cb| cb.set_text(md.clone()))
+                                .is_ok();
+                            vp_ctx.copy_text(md);
+                            win.bench_report = Some(report);
+                            win.bench_report_status = Some(Ok(if copied {
+                                "Hardware report copied to clipboard!".to_string()
+                            } else {
+                                "Hardware report generated (click Copy if clipboard blocked)"
+                                    .to_string()
+                            }));
+                        }
+                        Err(err) => {
+                            win.bench_report_status = Some(Err(err));
                         }
                     }
-                    status_pill(
-                        ui,
-                        palette,
-                        &format!("{val_errs} validation errors"),
-                        val_errs > 0,
-                    );
+                }
+
+                // Keyboard -> VirtualInput gamepad forwarding & Esc to stop
+                let mut buttons: u32 = 0;
+                let mut direct_page: Option<BenchPage> = None;
+                vp_ctx.input(|i| {
+                    if i.key_pressed(egui::Key::Escape) {
+                        stop_clicked = true;
+                    }
+                    if i.key_pressed(egui::Key::Q) {
+                        buttons |= 0x0100; // LB
+                    }
+                    if i.key_pressed(egui::Key::E) {
+                        buttons |= 0x0200; // RB
+                    }
+                    if i.key_pressed(egui::Key::Num1) {
+                        direct_page = Some(BenchPage::Compute);
+                    } else if i.key_pressed(egui::Key::Num2) {
+                        direct_page = Some(BenchPage::Raster3d);
+                    } else if i.key_pressed(egui::Key::Num3) {
+                        direct_page = Some(BenchPage::Textures);
+                    } else if i.key_pressed(egui::Key::Num4) {
+                        direct_page = Some(BenchPage::Temporal);
+                    } else if i.key_pressed(egui::Key::Num5) {
+                        direct_page = Some(BenchPage::Io);
+                    } else if i.key_pressed(egui::Key::Num6) {
+                        direct_page = Some(BenchPage::BvhRt);
+                    }
+                    if i.key_down(egui::Key::ArrowUp) || i.key_down(egui::Key::W) {
+                        buttons |= 0x0001;
+                    }
+                    if i.key_down(egui::Key::ArrowDown) || i.key_down(egui::Key::S) {
+                        buttons |= 0x0002;
+                    }
+                    if i.key_down(egui::Key::ArrowLeft) || i.key_down(egui::Key::A) {
+                        buttons |= 0x0004;
+                    }
+                    if i.key_down(egui::Key::ArrowRight) || i.key_down(egui::Key::D) {
+                        buttons |= 0x0008;
+                    }
+                    if i.key_down(egui::Key::Space) {
+                        buttons |= 0x1000; // A
+                    }
+                    if i.key_down(egui::Key::Enter) {
+                        buttons |= 0x0010; // Start
+                    }
+                });
+                if let Some(p) = direct_page
+                    && let Some(bench_cfg) = &win.session.bench_settings
+                {
+                    bench_cfg
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .active_page = p;
+                }
+                win.session.set_gamepad_state(GamepadState {
+                    connected: true,
+                    buttons,
+                    ..Default::default()
                 });
 
-                if let Some(bench_cfg) = &session.bench_settings {
-                    ui.add_space(6.0);
-                    let mut active_page = bench_cfg
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .active_page;
-                    let mut run_all_clicked = false;
-                    ui.horizontal_wrapped(|ui| {
-                        for page in BenchPage::ALL {
-                            let active = active_page == page;
-                            let btn = if active {
-                                accent_button(page.short_label(), palette).small()
+                // Upload newest PresentedFrame into this window's TextureHandle
+                let latest = win.session.frame_sink.latest_frame();
+                if let Some(frame) = &latest
+                    && win.last_frame_index != Some(frame.frame_index)
+                {
+                    let now = Instant::now();
+                    if let (Some(prev_time), Some(prev_idx)) =
+                        (win.last_frame_instant, win.last_frame_index)
+                    {
+                        let dt = now.duration_since(prev_time).as_secs_f32();
+                        let delta_frames = frame.frame_index.saturating_sub(prev_idx).max(1) as f32;
+                        if dt > 0.0001 {
+                            let inst_fps = delta_frames / dt;
+                            win.fps_ema = if win.fps_ema == 0.0 {
+                                inst_fps
                             } else {
-                                theme::animated_button(page.short_label(), palette).small()
+                                win.fps_ema * 0.85 + inst_fps * 0.15
                             };
-                            if ui.add(btn).clicked() {
-                                active_page = page;
-                                bench_cfg
-                                    .lock()
-                                    .unwrap_or_else(|p| p.into_inner())
-                                    .active_page = page;
-                            }
                         }
-                        let run_label = if self.bench_report_running {
-                            "Running All 6..."
-                        } else {
-                            "Run All 6 & Copy Hardware Report"
-                        };
-                        if ui
-                            .add_enabled(
-                                !self.bench_report_running,
-                                accent_button(run_label, palette).small(),
-                            )
-                            .clicked()
-                        {
-                            run_all_clicked = true;
+                    }
+                    win.last_frame_instant = Some(now);
+                    win.last_frame_index = Some(frame.frame_index);
+
+                    let img = ColorImage::from_rgba_unmultiplied(
+                        [frame.width as usize, frame.height as usize],
+                        &frame.rgba8,
+                    );
+                    match &mut win.texture {
+                        Some(tex) => tex.set(img, TextureOptions::NEAREST),
+                        None => {
+                            win.texture = Some(vp_ctx.load_texture(
+                                format!("nyxia-title-viewport-{}", win.session_id),
+                                img,
+                                TextureOptions::NEAREST,
+                            ));
                         }
-                    });
-                    if run_all_clicked {
-                        self.bench_report_running = true;
-                        self.bench_report_status = None;
-                        if let Some(paused) = &session.bench_paused {
-                            paused.store(true, Ordering::Release);
-                        }
-                        let (tx, rx) = std::sync::mpsc::channel();
-                        self.bench_report_rx = Some(rx);
-                        let dev = Some(self.config.selected_device);
-                        let backend = self.config.upscaler_backend;
-                        let quality = self.config.upscaler_quality;
-                        let workload = bench_cfg
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .workload_level;
-                        std::thread::spawn(move || {
-                            let res = crate::bench::run_bench_suite(
-                                &BenchPage::ALL,
-                                1,
-                                dev,
-                                true,
-                                None,
-                                backend,
-                                quality,
-                                workload,
-                            )
-                            .map_err(|e| format!("{e:#}"));
-                            let _ = tx.send(res);
-                        });
                     }
                 }
 
-                ui.add_space(8.0);
+                let runtime_state = win
+                    .session
+                    .state
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone();
+                let frame_count = win.session.frame_sink.frame_count();
+                let val_errs = win.session.validation_errors.load(Ordering::Acquire);
+                let logs_snapshot = win
+                    .session
+                    .logs
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone();
 
-                // Main viewport or diagnostics area
-                match &runtime_state {
-                    RuntimeState::Diagnostics(diag) => {
-                        theme::card_frame(palette).show(ui, |ui| {
-                            ui.label(
-                                RichText::new("Unsupported / Unresolved Guest Imports")
-                                    .size(14.0)
-                                    .strong()
-                                    .color(palette.badge_warn_fg),
+                egui::Panel::top(format!("nyxia_vp_top_{}", win.session_id))
+                    .frame(
+                        egui::Frame::NONE
+                            .fill(palette.bg_sidebar)
+                            .inner_margin(Margin::symmetric(12, 8))
+                            .stroke(Stroke::new(1.0, palette.border_subtle)),
+                    )
+                    .show(vp_ctx, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            let adapter_label = match &runtime_state {
+                                RuntimeState::Running { adapter_name } => adapter_name.as_str(),
+                                RuntimeState::Starting => "Starting...",
+                                RuntimeState::Diagnostics(_) => "PE32+ Diagnostics",
+                                RuntimeState::Failed(_) => "Failed",
+                                RuntimeState::Stopped => "Stopped",
+                            };
+                            status_pill(ui, palette, adapter_label, false);
+
+                            if let Some(f) = &latest {
+                                status_pill(ui, palette, &format!("{}x{}", f.width, f.height), false);
+                            }
+                            if let Some(d3d_cfg) = &win.session.demo3d_settings {
+                                let cfg =
+                                    d3d_cfg.lock().unwrap_or_else(|p| p.into_inner()).clone();
+                                let [rw, rh] = if cfg.backend == UpscalerBackend::Off {
+                                    [DEMO_WIDTH, DEMO_HEIGHT]
+                                } else {
+                                    cfg.quality.render_size([DEMO_WIDTH, DEMO_HEIGHT])
+                                };
+                                status_pill(
+                                    ui,
+                                    palette,
+                                    &format!(
+                                        "{rw}x{rh} -> {DEMO_WIDTH}x{DEMO_HEIGHT} · {}",
+                                        cfg.backend.label()
+                                    ),
+                                    false,
+                                );
+                            }
+                            if let Some(bench_cfg) = &win.session.bench_settings {
+                                let cfg =
+                                    bench_cfg.lock().unwrap_or_else(|p| p.into_inner()).clone();
+                                status_pill(
+                                    ui,
+                                    palette,
+                                    &format!(
+                                        "{} · Workload {}",
+                                        cfg.active_page.title(),
+                                        cfg.workload_level
+                                    ),
+                                    false,
+                                );
+                            }
+                            status_pill(ui, palette, &format!("Frames: {frame_count}"), false);
+                            status_pill(ui, palette, &format!("FPS: {:.1}", win.fps_ema), false);
+
+                            for cap in FrameCapMode::ALL {
+                                let active = frame_cap_mode == cap;
+                                let btn = if active {
+                                    accent_button(cap.label(), palette).small()
+                                } else {
+                                    theme::animated_button(cap.label(), palette).small()
+                                };
+                                if ui.add(btn).clicked() {
+                                    win.session.set_frame_cap(cap);
+                                    frame_cap_mode = cap;
+                                    pending_frame_cap = Some(cap);
+                                }
+                            }
+
+                            if win.session.has_audio() {
+                                let muted = win.session.is_audio_muted();
+                                let audio_label = if muted { "Audio Muted" } else { "Audio On" };
+                                let audio_btn = if muted {
+                                    theme::animated_button(audio_label, palette).small()
+                                } else {
+                                    accent_button(audio_label, palette).small()
+                                };
+                                if ui.add(audio_btn).clicked() {
+                                    win.session.set_audio_muted(!muted);
+                                }
+                            }
+
+                            status_pill(
+                                ui,
+                                palette,
+                                &format!("{val_errs} val err"),
+                                val_errs > 0,
                             );
-                            ui.add_space(4.0);
-                            ui.label(
-                                RichText::new(format!(
-                                    "Executable: {} | Entry RVA: 0x{:08X} | ImageBase: 0x{:016X}",
-                                    diag.executable_path, diag.entry_point_rva, diag.image_base
-                                ))
-                                .size(11.5)
-                                .color(palette.text_secondary),
-                            );
-                            ui.label(
-                                RichText::new(format!(
-                                    "Sections: {} | Imported DLLs: {} | Unresolved APIs: {}",
-                                    diag.sections.len(),
-                                    diag.imported_dlls.len(),
-                                    diag.unresolved.len()
-                                ))
-                                .size(11.5)
-                                .color(palette.text_secondary),
-                            );
+
+                            if ui.add(danger_button("Stop", palette).small()).clicked() {
+                                stop_clicked = true;
+                            }
+                            let log_label = if win.show_runtime_logs {
+                                "Hide Logs"
+                            } else {
+                                "HLE Logs"
+                            };
+                            if ui
+                                .add(theme::animated_button(log_label, palette).small())
+                                .clicked()
+                            {
+                                win.show_runtime_logs = !win.show_runtime_logs;
+                            }
+                        });
+
+                        if let Some(bench_cfg) = &win.session.bench_settings {
                             ui.add_space(6.0);
-                            ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
-                                for (dll, sym) in &diag.unresolved {
-                                    ui.label(
-                                        RichText::new(format!("• {dll} ! {sym}"))
-                                            .size(11.5)
-                                            .color(palette.text_primary),
+                            let mut active_page = bench_cfg
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .active_page;
+                            let mut run_all_clicked = false;
+                            ui.horizontal_wrapped(|ui| {
+                                for page in BenchPage::ALL {
+                                    let active = active_page == page;
+                                    let btn = if active {
+                                        accent_button(page.short_label(), palette).small()
+                                    } else {
+                                        theme::animated_button(page.short_label(), palette).small()
+                                    };
+                                    if ui.add(btn).clicked() {
+                                        active_page = page;
+                                        bench_cfg
+                                            .lock()
+                                            .unwrap_or_else(|p| p.into_inner())
+                                            .active_page = page;
+                                    }
+                                }
+                                let run_label = if win.bench_report_running {
+                                    "Running All 6..."
+                                } else {
+                                    "Run All 6 & Copy Hardware Report"
+                                };
+                                if ui
+                                    .add_enabled(
+                                        !win.bench_report_running,
+                                        accent_button(run_label, palette).small(),
+                                    )
+                                    .clicked()
+                                {
+                                    run_all_clicked = true;
+                                }
+                                if ui
+                                    .add(
+                                        AnimatedButton::new(
+                                            "Open Hardware Issue",
+                                            ButtonVariant::Standard,
+                                            palette,
+                                        )
+                                        .small(),
+                                    )
+                                    .clicked()
+                                {
+                                    let url = "https://github.com/jdominick05/nyxia/issues/new?template=hardware_report.yml";
+                                    win.open_issue_status = Some(
+                                        open_external_https_url(url)
+                                            .map(|()| "Opened hardware issue form in browser.".to_string()),
                                     );
                                 }
                             });
-                        });
-                    }
-                    RuntimeState::Failed(err) => {
-                        theme::card_frame(palette).show(ui, |ui| {
-                            ui.label(
-                                RichText::new("Guest Runtime Error")
-                                    .size(14.0)
-                                    .strong()
-                                    .color(palette.badge_warn_fg),
-                            );
-                            ui.add_space(4.0);
-                            ui.label(
-                                RichText::new(err)
-                                    .size(12.0)
-                                    .color(palette.text_secondary),
-                            );
-                        });
-                    }
-                    _ => {
+                            if run_all_clicked {
+                                win.bench_report_running = true;
+                                win.bench_report_status = None;
+                                if let Some(paused) = &win.session.bench_paused {
+                                    paused.store(true, Ordering::Release);
+                                }
+                                let (tx, rx) = std::sync::mpsc::channel();
+                                win.bench_report_rx = Some(rx);
+                                let dev = Some(selected_device);
+                                let workload = bench_cfg
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .workload_level;
+                                std::thread::spawn(move || {
+                                    let res = crate::bench::run_bench_suite(
+                                        &BenchPage::ALL,
+                                        1,
+                                        dev,
+                                        true,
+                                        None,
+                                        upscaler_backend,
+                                        upscaler_quality,
+                                        workload,
+                                    )
+                                    .map_err(|e| format!("{e:#}"));
+                                    let _ = tx.send(res);
+                                });
+                            }
+                        }
+                    });
+
+                egui::Panel::bottom(format!("nyxia_vp_bottom_{}", win.session_id))
+                    .frame(
+                        egui::Frame::NONE
+                            .fill(palette.bg_sidebar)
+                            .inner_margin(Margin::symmetric(12, 8))
+                            .stroke(Stroke::new(1.0, palette.border_subtle)),
+                    )
+                    .show(vp_ctx, |ui| {
+                        ui.label(
+                            RichText::new(
+                                "Controls: Arrow Keys / WASD = D-Pad · Space = A · Enter = Start · 1-6 / Q / E = Bench Page · Esc = Stop",
+                            )
+                            .size(11.0)
+                            .color(palette.text_muted),
+                        );
+
+                        let has_extra = win.bench_report_status.is_some()
+                            || win.open_issue_status.is_some()
+                            || win.bench_report.is_some()
+                            || win.show_runtime_logs;
+                        if has_extra {
+                            ui.add_space(6.0);
+                            ScrollArea::vertical()
+                                .id_salt(("nyxia_vp_bottom_scroll", win.session_id))
+                                .max_height(210.0)
+                                .show(ui, |ui| {
+                                    if let Some(status) = &win.bench_report_status {
+                                        let (msg, color) = match status {
+                                            Ok(m) => (m.as_str(), palette.badge_ok_fg),
+                                            Err(e) => (e.as_str(), palette.badge_warn_fg),
+                                        };
+                                        ui.label(RichText::new(msg).size(11.5).color(color));
+                                    }
+                                    if let Some(issue_status) = &win.open_issue_status {
+                                        let (msg, color) = match issue_status {
+                                            Ok(m) => (m.as_str(), palette.badge_ok_fg),
+                                            Err(e) => (e.as_str(), palette.badge_warn_fg),
+                                        };
+                                        ui.label(RichText::new(msg).size(11.5).color(color));
+                                    }
+                                    if let Some(report) = &win.bench_report {
+                                        ui.add_space(4.0);
+                                        theme::card_frame(palette).show(ui, |ui| {
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "Hardware Report — {} ({} / {})",
+                                                    report.adapter_name, report.os, report.arch
+                                                ))
+                                                .size(12.0)
+                                                .strong()
+                                                .color(palette.text_primary),
+                                            );
+                                            ui.add_space(4.0);
+                                            egui::Grid::new((
+                                                "bench_report_grid",
+                                                win.session_id,
+                                            ))
+                                            .striped(true)
+                                            .spacing([12.0, 3.0])
+                                            .show(ui, |ui| {
+                                                for hdr in [
+                                                    "Page", "Status", "Avg ms", "FPS", "Val Err",
+                                                    "BLAKE3",
+                                                ] {
+                                                    ui.label(
+                                                        RichText::new(hdr)
+                                                            .size(11.0)
+                                                            .strong()
+                                                            .color(palette.text_muted),
+                                                    );
+                                                }
+                                                ui.end_row();
+                                                for p in &report.pages {
+                                                    ui.label(RichText::new(&p.page).size(11.0));
+                                                    ui.label(
+                                                        RichText::new(&p.status).size(11.0).color(
+                                                            if p.status == "PASS" {
+                                                                palette.badge_ok_fg
+                                                            } else {
+                                                                palette.badge_warn_fg
+                                                            },
+                                                        ),
+                                                    );
+                                                    ui.label(
+                                                        RichText::new(format!(
+                                                            "{:.2}",
+                                                            p.avg_frame_ms
+                                                        ))
+                                                        .size(11.0),
+                                                    );
+                                                    ui.label(
+                                                        RichText::new(format!(
+                                                            "{:.1}",
+                                                            p.uncapped_fps
+                                                        ))
+                                                        .size(11.0),
+                                                    );
+                                                    ui.label(
+                                                        RichText::new(format!(
+                                                            "{}",
+                                                            p.validation_errors
+                                                        ))
+                                                        .size(11.0),
+                                                    );
+                                                    let short_h = &p.readback_blake3
+                                                        [..p.readback_blake3.len().min(12)];
+                                                    ui.label(RichText::new(short_h).size(11.0));
+                                                    ui.end_row();
+                                                }
+                                            });
+                                        });
+                                    }
+                                    if win.show_runtime_logs {
+                                        ui.add_space(4.0);
+                                        theme::card_frame(palette).show(ui, |ui| {
+                                            for line in &logs_snapshot {
+                                                ui.label(
+                                                    RichText::new(line)
+                                                        .size(11.0)
+                                                        .color(palette.text_secondary),
+                                                );
+                                            }
+                                        });
+                                    }
+                                });
+                        }
+                    });
+
+                egui::CentralPanel::default()
+                    .frame(
                         egui::Frame::NONE
                             .fill(Color32::from_rgb(8, 11, 15))
-                            .stroke(Stroke::new(1.0, palette.border))
-                            .corner_radius(CornerRadius::same(8))
-                            .inner_margin(Margin::same(10))
-                            .show(ui, |ui| {
-                                ui.set_min_width(ui.available_width());
-                                ui.vertical_centered(|ui| {
-                                    if let Some(tex) = &self.viewport_texture {
-                                        let size = tex.resolution_vec2();
-                                        let max_dim = 320.0f32;
-                                        let scale = (max_dim / size.x.max(size.y).max(1.0))
-                                            .clamp(1.0, 2.0);
-                                        ui.add(Image::new((tex.id(), size * scale)));
-                                    } else {
-                                        ui.add_space(96.0);
+                            .inner_margin(Margin::same(10)),
+                    )
+                    .show(vp_ctx, |ui| match &runtime_state {
+                        RuntimeState::Diagnostics(diag) => {
+                            theme::card_frame(palette).show(ui, |ui| {
+                                ui.label(
+                                    RichText::new("Unsupported / Unresolved Guest Imports")
+                                        .size(14.0)
+                                        .strong()
+                                        .color(palette.badge_warn_fg),
+                                );
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Executable: {} | Entry RVA: 0x{:08X} | ImageBase: 0x{:016X}",
+                                        diag.executable_path,
+                                        diag.entry_point_rva,
+                                        diag.image_base
+                                    ))
+                                    .size(11.5)
+                                    .color(palette.text_secondary),
+                                );
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Sections: {} | Imported DLLs: {} | Unresolved APIs: {}",
+                                        diag.sections.len(),
+                                        diag.imported_dlls.len(),
+                                        diag.unresolved.len()
+                                    ))
+                                    .size(11.5)
+                                    .color(palette.text_secondary),
+                                );
+                                ui.add_space(6.0);
+                                ScrollArea::vertical().show(ui, |ui| {
+                                    for (dll, sym) in &diag.unresolved {
                                         ui.label(
-                                            RichText::new("Booting PE32+ guest & Gantry VkHost...")
-                                                .size(13.0)
-                                                .color(palette.text_secondary),
+                                            RichText::new(format!("• {dll} ! {sym}"))
+                                                .size(11.5)
+                                                .color(palette.text_primary),
                                         );
-                                        ui.add_space(96.0);
                                     }
                                 });
                             });
-                    }
-                }
-
-                ui.add_space(6.0);
-                ui.label(
-                    RichText::new(
-                        "Controls: Arrow Keys / WASD = D-Pad · Space = A · Enter = Start · Esc = Stop",
-                    )
-                    .size(11.0)
-                    .color(palette.text_muted),
-                );
-                ui.add_space(6.0);
-
-                ui.horizontal(|ui| {
-                    if ui.add(danger_button("Stop", palette)).clicked() {
-                        stop_clicked = true;
-                    }
-                    let log_label = if self.show_runtime_logs {
-                        "Hide HLE Logs"
-                    } else {
-                        "Show HLE Logs"
-                    };
-                    if ui.add(theme::animated_button(log_label, palette)).clicked() {
-                        self.show_runtime_logs = !self.show_runtime_logs;
-                    }
-                });
-
-                if let Some(status) = &self.bench_report_status {
-                    ui.add_space(6.0);
-                    ui.horizontal_wrapped(|ui| {
-                        let (msg, color) = match status {
-                            Ok(m) => (m.as_str(), palette.badge_ok_fg),
-                            Err(e) => (e.as_str(), palette.badge_warn_fg),
-                        };
-                        ui.label(RichText::new(msg).size(11.5).color(color));
-                        ui.hyperlink_to(
-                            "Open Hardware Issue",
-                            "https://github.com/jdominick05/nyxia/issues/new?template=hardware_report.yml",
-                        );
-                    });
-                }
-
-                if let Some(report) = &self.bench_report {
-                    ui.add_space(6.0);
-                    theme::card_frame(palette).show(ui, |ui| {
-                        ui.label(
-                            RichText::new(format!(
-                                "Hardware Report — {} ({} / {})",
-                                report.adapter_name, report.os, report.arch
-                            ))
-                            .size(12.0)
-                            .strong()
-                            .color(palette.text_primary),
-                        );
-                        ui.add_space(4.0);
-                        egui::Grid::new("bench_report_grid")
-                            .striped(true)
-                            .spacing([12.0, 3.0])
-                            .show(ui, |ui| {
-                                for hdr in ["Page", "Status", "Avg ms", "FPS", "Val Err", "BLAKE3"] {
-                                    ui.label(
-                                        RichText::new(hdr)
-                                            .size(11.0)
-                                            .strong()
-                                            .color(palette.text_muted),
-                                    );
-                                }
-                                ui.end_row();
-                                for p in &report.pages {
-                                    ui.label(RichText::new(&p.page).size(11.0));
-                                    ui.label(
-                                        RichText::new(&p.status).size(11.0).color(
-                                            if p.status == "PASS" {
-                                                palette.badge_ok_fg
-                                            } else {
-                                                palette.badge_warn_fg
-                                            },
-                                        ),
-                                    );
-                                    ui.label(
-                                        RichText::new(format!("{:.2}", p.avg_frame_ms)).size(11.0),
-                                    );
-                                    ui.label(
-                                        RichText::new(format!("{:.1}", p.uncapped_fps)).size(11.0),
-                                    );
-                                    ui.label(
-                                        RichText::new(format!("{}", p.validation_errors))
-                                            .size(11.0),
-                                    );
-                                    let short_h =
-                                        &p.readback_blake3[..p.readback_blake3.len().min(12)];
-                                    ui.label(RichText::new(short_h).size(11.0));
-                                    ui.end_row();
-                                }
-                            });
-                    });
-                }
-
-                if self.show_runtime_logs {
-                    ui.add_space(6.0);
-                    theme::card_frame(palette).show(ui, |ui| {
-                        ScrollArea::vertical().max_height(120.0).show(ui, |ui| {
-                            for line in &logs_snapshot {
+                        }
+                        RuntimeState::Failed(err) => {
+                            theme::card_frame(palette).show(ui, |ui| {
                                 ui.label(
-                                    RichText::new(line)
-                                        .size(11.0)
+                                    RichText::new("Guest Runtime Error")
+                                        .size(14.0)
+                                        .strong()
+                                        .color(palette.badge_warn_fg),
+                                );
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new(err)
+                                        .size(12.0)
                                         .color(palette.text_secondary),
                                 );
-                            }
-                        });
+                            });
+                        }
+                        _ => {
+                            let avail = ui.available_size();
+                            ui.centered_and_justified(|ui| {
+                                if let Some(tex) = &win.texture {
+                                    let size = tex.resolution_vec2();
+                                    let scale = (avail.x / size.x.max(1.0))
+                                        .min(avail.y / size.y.max(1.0))
+                                        .max(0.1);
+                                    ui.add(Image::new((tex.id(), size * scale)));
+                                } else {
+                                    ui.label(
+                                        RichText::new("Booting PE32+ guest & Gantry VkHost...")
+                                            .size(14.0)
+                                            .color(palette.text_secondary),
+                                    );
+                                }
+                            });
+                        }
                     });
-                }
             });
+
+            if stop_clicked || close_requested {
+                win.session.stop();
+                to_remove.push(idx);
+            }
+        }
+
+        for idx in to_remove.into_iter().rev() {
+            self.title_windows.remove(idx);
+        }
 
         if let Some(cap) = pending_frame_cap {
             self.config.frame_cap_mode = cap;
-            self.persist_config();
-        }
-        if stop_clicked {
-            if let Some(mut s) = self.launch_session.take() {
-                s.stop();
+            for win in &self.title_windows {
+                win.session.set_frame_cap(cap);
             }
-            self.viewport_texture = None;
-            self.last_frame_index = None;
-            self.viewport_fps_ema = 0.0;
-            self.last_frame_instant = None;
+            self.persist_config();
         }
     }
 }
@@ -4000,4 +4187,28 @@ fn render_job_progress_card(ui: &mut Ui, palette: &ThemePalette, job: &ActiveJob
                 .color(palette.text_secondary),
         );
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_https_url;
+
+    #[test]
+    fn validate_https_url_accepts_github_issue_url() {
+        let url = "https://github.com/jdominick05/nyxia/issues/new?template=hardware_report.yml";
+        assert_eq!(validate_https_url(url), Ok(url));
+    }
+
+    #[test]
+    fn validate_https_url_rejects_unsafe_or_malformed_urls() {
+        assert!(validate_https_url("http://github.com/jdominick05/nyxia").is_err());
+        assert!(validate_https_url("file:///C:/Windows/System32/calc.exe").is_err());
+        assert!(validate_https_url("https://").is_err());
+        assert!(validate_https_url("https://github.com/foo bar").is_err());
+        assert!(validate_https_url("https://github.com/foo\"bar").is_err());
+        assert!(validate_https_url("https://github.com/foo'bar").is_err());
+        assert!(validate_https_url("https://github.com/foo`bar").is_err());
+        assert!(validate_https_url("https://github.com/foo\\bar").is_err());
+        assert!(validate_https_url("https://github.com/foo\nbar").is_err());
+    }
 }

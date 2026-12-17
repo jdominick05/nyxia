@@ -19,7 +19,7 @@ pub mod linux;
 #[cfg(windows)]
 pub mod windows;
 
-pub use audio::{AudioMetrics, RingBufferAudio};
+pub use audio::{AudioMetrics, AudioPlaybackStream, RingBufferAudio};
 pub use clock::HostClock;
 pub use error::{OsError, OsResult};
 pub use input::{GamepadState, MAX_GAMEPAD_SLOTS, VirtualInput};
