@@ -14,7 +14,10 @@ use nyxia_os::GamepadState;
 use crate::dstorage::{E_NOTIMPL, win64_dstorage_get_factory};
 use crate::exports::ExportRegistry;
 use crate::gdk::{E_INVALIDARG, E_POINTER, S_OK};
-use crate::kernel::{KernelContext, MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE};
+use crate::kernel::{
+    ERROR_INVALID_PARAMETER, ERROR_SUCCESS, KernelContext, MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE,
+    set_last_error,
+};
 
 const GAMEINPUT_E_READING_NOT_FOUND: i32 = 0x838A_0001u32 as i32;
 const GAMEINPUT_E_DEVICE_NOT_FOUND: i32 = 0x838A_0002u32 as i32;
@@ -845,6 +848,60 @@ unsafe extern "win64" fn win64_xmem_virtual_alloc(
     unsafe { win64_xmem_alloc(dw_size, 0) }
 }
 
+/// Win64 `MEMORY_BASIC_INFORMATION` (`#[repr(C)]`, 48 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct XMemBasicInformation {
+    base_address: usize,
+    allocation_base: usize,
+    allocation_protect: u32,
+    partition_id: u16,
+    _pad: u16,
+    region_size: usize,
+    state: u32,
+    protect: u32,
+    memory_type: u32,
+}
+
+unsafe extern "win64" fn win64_xmem_virtual_query(
+    lp_address: *const c_void,
+    lp_buffer: *mut XMemBasicInformation,
+    dw_length: usize,
+) -> usize {
+    const MEM_PRIVATE: u32 = 0x0002_0000;
+    let needed = std::mem::size_of::<XMemBasicInformation>();
+    if lp_buffer.is_null() || dw_length < needed {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let addr = lp_address as usize;
+    let (base, size) = {
+        let guard = XMEM_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .allocs
+            .iter()
+            .find(|&(&b, &s)| addr >= b && addr < b.saturating_add(s))
+            .map(|(&b, &s)| (b, s))
+            .unwrap_or_else(|| (addr & !0xFFF, XMEM_PAGE_SIZE_DEFAULT))
+    };
+    // SAFETY: Caller guarantees `lp_buffer` has `dw_length >= needed` writable bytes.
+    unsafe {
+        *lp_buffer = XMemBasicInformation {
+            base_address: base,
+            allocation_base: base,
+            allocation_protect: PAGE_READWRITE,
+            partition_id: 0,
+            _pad: 0,
+            region_size: size,
+            state: MEM_COMMIT,
+            protect: PAGE_READWRITE,
+            memory_type: MEM_PRIVATE,
+        };
+    }
+    set_last_error(ERROR_SUCCESS);
+    needed
+}
+
 unsafe extern "win64" fn win64_xmem_transfer_memory(
     dst: *mut c_void,
     src: *const c_void,
@@ -1360,7 +1417,7 @@ pub fn register_gamecore_exports(registry: &mut ExportRegistry) {
     registry.register_ordinal("gameinput", 1, gi_addr);
 
     // xmem.dll
-    let xmem_fns: [(&str, usize); 12] = [
+    let xmem_fns: [(&str, usize); 13] = [
         ("XMemAlloc", win64_xmem_alloc as *const () as usize),
         ("XMemAllocDefault", win64_xmem_alloc as *const () as usize),
         ("XMemFree", win64_xmem_free as *const () as usize),
@@ -1384,6 +1441,10 @@ pub fn register_gamecore_exports(registry: &mut ExportRegistry) {
         (
             "XMemVirtualAlloc",
             win64_xmem_virtual_alloc as *const () as usize,
+        ),
+        (
+            "XMemVirtualQuery",
+            win64_xmem_virtual_query as *const () as usize,
         ),
         (
             "XMemTransferMemory",

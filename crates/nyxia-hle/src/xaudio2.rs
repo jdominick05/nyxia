@@ -1237,10 +1237,8 @@ pub unsafe extern "win64" fn win64_xaudio2_create(
 
 /// Register `xaudio2_9.dll` and `xaudio2_9redist.dll` exports.
 pub fn register_xaudio2_exports(registry: &mut ExportRegistry) {
-    registry.register_fn(
-        "xaudio2_9",
-        "XAudio2Create",
-        win64_xaudio2_create as *const () as usize,
-    );
+    let create_addr = win64_xaudio2_create as *const () as usize;
+    registry.register_fn("xaudio2_9", "XAudio2Create", create_addr);
+    registry.register_ordinal("xaudio2_9", 1, create_addr);
     registry.register_alias("xaudio2_9redist", "xaudio2_9");
 }

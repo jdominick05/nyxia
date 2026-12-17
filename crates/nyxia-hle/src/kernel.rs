@@ -823,7 +823,7 @@ impl KernelContext {
                 let handle = self.handles.insert_file(FileHandleState {
                     vfs_handle,
                     path: norm,
-                    cursor: 0,
+                    cursor: Arc::new(std::sync::atomic::AtomicU64::new(0)),
                     size,
                 });
                 let err = if creation_disposition == OPEN_ALWAYS {
@@ -849,11 +849,15 @@ impl KernelContext {
     pub fn read_file(&self, handle: u64, buf: &mut [u8]) -> HleResult<u32> {
         let h = HleHandle::from_raw(handle);
         let read = self.handles.with_file_mut(h, |state| {
-            if buf.is_empty() || state.cursor >= state.size {
+            let cur = state.cursor.load(std::sync::atomic::Ordering::Acquire);
+            if buf.is_empty() || cur >= state.size {
                 return Ok(0u32);
             }
-            let n = self.vfs.read_at(&state.vfs_handle, state.cursor, buf)?;
-            state.cursor = state.cursor.saturating_add(n as u64);
+            let n = self.vfs.read_at(&state.vfs_handle, cur, buf)?;
+            state.cursor.store(
+                cur.saturating_add(n as u64),
+                std::sync::atomic::Ordering::Release,
+            );
             u32::try_from(n).map_err(|_| HleError::InvalidArgument("read size exceeds u32".into()))
         });
         match &read {
@@ -875,7 +879,7 @@ impl KernelContext {
         let res = self.handles.with_file_mut(h, |state| {
             let anchor = match move_method {
                 FILE_BEGIN => 0i128,
-                FILE_CURRENT => i128::from(state.cursor),
+                FILE_CURRENT => i128::from(state.cursor.load(std::sync::atomic::Ordering::Acquire)),
                 FILE_END => i128::from(state.size),
                 _ => {
                     return Err(HleError::InvalidArgument(format!(
@@ -889,7 +893,9 @@ impl KernelContext {
             }
             let next = u64::try_from(target)
                 .map_err(|_| HleError::InvalidArgument("file seek offset overflow".into()))?;
-            state.cursor = next;
+            state
+                .cursor
+                .store(next, std::sync::atomic::Ordering::Release);
             Ok(next)
         });
         match &res {
@@ -2386,6 +2392,9 @@ pub fn register_kernel_exports(registry: &mut ExportRegistry) {
 
     // Expanded Win32 kernelbase, advapi32, bcrypt, and ole32 exports
     crate::win32_extra::register_win32_extra_exports(registry);
+    crate::threadpool::register_threadpool_exports(registry);
+    crate::winrt::register_winrt_exports(registry);
+    crate::etw_crypt::register_etw_crypt_exports(registry);
 
     // Expanded UCRT / ISO C exports
     crate::ucrt::register_ucrt_exports(registry);

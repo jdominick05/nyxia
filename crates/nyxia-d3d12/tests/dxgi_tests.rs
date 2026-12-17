@@ -77,7 +77,7 @@ fn dxgi_factory_adapter_swapchain_and_export_table_on_mock_host() {
 
     // Verify export table entries match the Win64 thunks.
     let table = d3d12_export_table();
-    assert_eq!(table.len(), 6);
+    assert_eq!(table.len(), 8);
     assert!(table.contains(&(
         "d3d12.dll",
         "D3D12CreateDevice",

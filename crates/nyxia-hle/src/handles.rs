@@ -37,8 +37,8 @@ pub struct FileHandleState {
     pub vfs_handle: VfsFileHandle,
     /// Normalized VFS path used to open the file.
     pub path: String,
-    /// Current sequential read cursor in bytes.
-    pub cursor: u64,
+    /// Shared sequential read cursor in bytes (shared across `DuplicateHandle`).
+    pub cursor: Arc<AtomicU64>,
     /// Uncompressed byte length of the file.
     pub size: u64,
 }

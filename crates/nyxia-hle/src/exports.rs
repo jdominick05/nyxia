@@ -36,9 +36,14 @@ impl ExportRegistry {
         let mut reg = Self::default();
         reg.register_alias("kernel32", "kernelbase");
         reg.register_alias("kernelbase", "kernel32");
+        reg.register_prefix_alias("api-ms-win-core-com-", "ole32");
+        reg.register_prefix_alias("api-ms-win-core-com-", "combase");
+        reg.register_prefix_alias("api-ms-win-core-winrt-", "combase");
+        reg.register_prefix_alias("api-ms-win-core-registry-", "advapi32");
         reg.register_prefix_alias("api-ms-win-core-", "kernelbase");
         reg.register_prefix_alias("api-ms-win-core-", "kernel32");
         reg.register_prefix_alias("api-ms-win-crt-", "ucrtbase");
+        reg.register_prefix_alias("api-ms-win-eventing-", "advapi32");
         reg.register_prefix_alias("api-ms-win-security-", "advapi32");
         reg.register_prefix_alias("api-ms-win-security-", "kernelbase");
         reg.register_prefix_alias("api-ms-win-security-", "kernel32");
