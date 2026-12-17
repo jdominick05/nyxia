@@ -668,6 +668,13 @@ mod win_tls {
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
+        fn GetCurrentProcess() -> *mut c_void;
+        fn K32EnumProcessModules(
+            h_process: *mut c_void,
+            lph_module: *mut *mut c_void,
+            cb: u32,
+            lpcb_needed: *mut u32,
+        ) -> i32;
         fn VirtualQuery(
             lp_address: *const c_void,
             lp_buffer: *mut MemoryBasicInformation,
@@ -705,6 +712,119 @@ mod win_tls {
         ACTIVE_GUEST_TLS_LEN.with(|c| c.set(len));
     }
 
+    fn is_readable_range(addr: usize, len: usize) -> bool {
+        if addr == 0 || len == 0 {
+            return false;
+        }
+        let mut mbi = MemoryBasicInformation {
+            base_address: std::ptr::null_mut(),
+            allocation_base: std::ptr::null_mut(),
+            allocation_protect: 0,
+            partition_id: 0,
+            _pad: 0,
+            region_size: 0,
+            state: 0,
+            protect: 0,
+            type_: 0,
+        };
+        // SAFETY: `mbi` is valid writable stack storage of `size_of::<MemoryBasicInformation>()`.
+        let queried = unsafe {
+            VirtualQuery(
+                addr as *const c_void,
+                &mut mbi,
+                std::mem::size_of::<MemoryBasicInformation>(),
+            )
+        };
+        if queried == 0
+            || mbi.state != MEM_COMMIT
+            || (mbi.protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0
+        {
+            return false;
+        }
+        let region_end = (mbi.base_address as usize).saturating_add(mbi.region_size);
+        addr.checked_add(len).is_some_and(|end| end <= region_end)
+    }
+
+    fn host_module_static_tls_slot_count() -> Option<usize> {
+        let mut mods = [std::ptr::null_mut::<c_void>(); 512];
+        let mut needed: u32 = 0;
+        // SAFETY: `mods` is a valid writable buffer of `size_of_val(&mods)` bytes.
+        let ok = unsafe {
+            K32EnumProcessModules(
+                GetCurrentProcess(),
+                mods.as_mut_ptr(),
+                std::mem::size_of_val(&mods) as u32,
+                &mut needed,
+            )
+        };
+        if ok == 0 {
+            return None;
+        }
+        let count = ((needed as usize) / std::mem::size_of::<*mut c_void>()).min(mods.len());
+        let mut max_index: Option<u32> = None;
+
+        for &hmod in &mods[..count] {
+            let base = hmod as usize;
+            if base == 0 || (base & 0x3) != 0 || !is_readable_range(base, 0x40) {
+                continue;
+            }
+            // SAFETY: `base..base+0x40` was verified readable via `VirtualQuery`.
+            let dos_magic = unsafe { std::ptr::read_unaligned(base as *const u16) };
+            if dos_magic != 0x5A4D {
+                continue;
+            }
+            // SAFETY: `e_lfanew` at offset `0x3C` is within the verified 0x40-byte DOS header.
+            let e_lfanew =
+                unsafe { std::ptr::read_unaligned((base + 0x3C) as *const u32) } as usize;
+            if !(0x40..0x1000).contains(&e_lfanew)
+                || !is_readable_range(base + e_lfanew, 24 + 112 + 10 * 8)
+            {
+                continue;
+            }
+            let nt = base + e_lfanew;
+            // SAFETY: `nt..nt+24+112+80` was verified readable via `VirtualQuery`.
+            let pe_sig = unsafe { std::ptr::read_unaligned(nt as *const u32) };
+            let opt = nt + 24;
+            let opt_magic = unsafe { std::ptr::read_unaligned(opt as *const u16) };
+            if pe_sig != 0x0000_4550 || opt_magic != 0x020B {
+                continue;
+            }
+            // SAFETY: `SizeOfImage` (offset 56) and `NumberOfRvaAndSizes` (offset 108) in PE32+ optional header.
+            let size_of_image =
+                unsafe { std::ptr::read_unaligned((opt + 56) as *const u32) } as usize;
+            let num_dirs = unsafe { std::ptr::read_unaligned((opt + 108) as *const u32) };
+            if num_dirs <= 9 {
+                continue;
+            }
+            // `DataDirectory[9]` = `IMAGE_DIRECTORY_ENTRY_TLS` at `opt + 112 + 9 * 8`.
+            let tls_dd = opt + 112 + 9 * 8;
+            let tls_rva = unsafe { std::ptr::read_unaligned(tls_dd as *const u32) } as usize;
+            let tls_size = unsafe { std::ptr::read_unaligned((tls_dd + 4) as *const u32) };
+            if tls_rva == 0 || tls_size < 40 || tls_rva.saturating_add(40) > size_of_image {
+                continue;
+            }
+            let tls_dir = base + tls_rva;
+            if !is_readable_range(tls_dir, 40) {
+                continue;
+            }
+            // `AddressOfIndex` is at offset 16 in `IMAGE_TLS_DIRECTORY64`.
+            let addr_of_index =
+                unsafe { std::ptr::read_unaligned((tls_dir + 16) as *const u64) } as usize;
+            if addr_of_index < base
+                || addr_of_index.saturating_add(4) > base.saturating_add(size_of_image)
+                || !is_readable_range(addr_of_index, 4)
+            {
+                continue;
+            }
+            let tls_index = unsafe { std::ptr::read_unaligned(addr_of_index as *const u32) };
+            if tls_index < 1024 {
+                max_index = Some(max_index.map_or(tls_index, |m| m.max(tls_index)));
+            }
+        }
+
+        Some(max_index.map_or(0, |m| (m as usize) + 1))
+    }
+
     pub fn probe_host_tls_slot_count(old_ptr: *mut *mut u8) -> usize {
         if old_ptr.is_null() {
             return 0;
@@ -729,18 +849,21 @@ mod win_tls {
                 std::mem::size_of::<MemoryBasicInformation>(),
             )
         };
-        if queried != 0
-            && mbi.state == MEM_COMMIT
-            && (mbi.protect & (PAGE_NOACCESS | PAGE_GUARD)) == 0
+        if queried == 0
+            || mbi.state != MEM_COMMIT
+            || (mbi.protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0
         {
-            let region_end = (mbi.base_address as usize).saturating_add(mbi.region_size);
-            let avail_bytes = region_end.saturating_sub(old_ptr as usize);
-            // Windows does not expose a public size query for `gs:[0x58]` (`HeapSize` faults on
-            // interior `TLS_VECTOR` pointers), so cap at 32 host static-TLS slots within the
-            // `VirtualQuery`-verified `MEM_COMMIT` readable region.
-            return (avail_bytes / 8).min(32);
+            return 0;
         }
-        0
+        let region_end = (mbi.base_address as usize).saturating_add(mbi.region_size);
+        let region_slots = region_end.saturating_sub(old_ptr as usize) / 8;
+
+        // Derive the true host `gs:[0x58]` array length (`LdrpNumberOfTlsEntries`) from
+        // loaded host modules' `IMAGE_TLS_DIRECTORY64::AddressOfIndex` slots, clamped to
+        // the `VirtualQuery`-verified committed region.
+        host_module_static_tls_slot_count()
+            .unwrap_or(0)
+            .min(region_slots)
     }
 
     /// Copy `count` pointer slots from `src` (`gs:[0x58]`) into `dst` without requiring 8-byte
@@ -810,8 +933,9 @@ mod win_tls {
         let mut new_table = vec![std::ptr::null_mut::<u8>(); table_len].into_boxed_slice();
         if copy_slots > 0 && !old_ptr.is_null() {
             // SAFETY: `copy_slots` is bounded by `ACTIVE_GUEST_TLS_LEN` (for an outer Rust
-            // `ActiveTlsTable.table`) or by `probe_host_tls_slot_count`'s `VirtualQuery`
-            // `MEM_COMMIT` region bound (capped at 32 slots).
+            // `ActiveTlsTable.table`) or by `probe_host_tls_slot_count` (derived from loaded
+            // host modules' `IMAGE_DIRECTORY_ENTRY_TLS::AddressOfIndex` slots, clamped to the
+            // `VirtualQuery` `MEM_COMMIT` region).
             unsafe { copy_host_tls_slots(old_ptr, &mut new_table, copy_slots) };
         }
 
@@ -905,8 +1029,9 @@ mod win_tls {
                 new_table[..active.table.len()].copy_from_slice(&active.table);
             } else if copy_slots > 0 && !old_ptr_for_copy.is_null() {
                 // SAFETY: `copy_slots` is bounded by `ACTIVE_GUEST_TLS_LEN` (for an outer Rust
-                // `ActiveTlsTable.table`) or by `probe_host_tls_slot_count`'s `VirtualQuery`
-                // `MEM_COMMIT` region bound (capped at 32 slots).
+                // `ActiveTlsTable.table`) or by `probe_host_tls_slot_count` (derived from loaded
+                // host modules' `IMAGE_DIRECTORY_ENTRY_TLS::AddressOfIndex` slots, clamped to the
+                // `VirtualQuery` `MEM_COMMIT` region).
                 unsafe { copy_host_tls_slots(old_ptr_for_copy, &mut new_table, copy_slots) };
             }
             populate_missing_blocks(templates, &mut new_table, &mut active.blocks)?;
