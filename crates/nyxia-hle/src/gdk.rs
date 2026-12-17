@@ -234,6 +234,7 @@ impl PortQueue {
                                 ctx.modules().sync_active_guest_static_tls();
                             }
                             // SAFETY: guest callback and context were registered via XTaskQueueSubmitCallback.
+                            let _exec_scope = crate::tls_bridge::GuestTlsExecScope::enter();
                             unsafe {
                                 (item.callback)(item.context as *mut c_void, item.canceled);
                             }
@@ -446,6 +447,7 @@ unsafe extern "win64" fn async_completion_trampoline(context: *mut c_void, _canc
     // SAFETY: `block` is the guest `XAsyncBlock` pointer passed to `complete_async_block`.
     if let Some(cb) = unsafe { (*block).callback } {
         // SAFETY: guest completion routine matches `XAsyncCompletionRoutine`.
+        let _exec_scope = crate::tls_bridge::GuestTlsExecScope::enter();
         unsafe {
             cb(block);
         }
@@ -489,6 +491,7 @@ pub unsafe fn complete_async_block(block: *mut XAsyncBlock, result: i32, payload
             }
         }
         // SAFETY: no queue (or invalid queue) -> invoke directly per GDK contract.
+        let _exec_scope = crate::tls_bridge::GuestTlsExecScope::enter();
         unsafe {
             cb(block);
         }
@@ -852,6 +855,7 @@ pub unsafe extern "win64" fn win64_xtask_queue_submit_delayed_callback(
             if target_port.mode == XTaskQueueDispatchMode::Immediate {
                 let _worker_ctx = parent_ctx.as_ref().map(WorkerContextGuard::enter);
                 // SAFETY: caller guaranteed `cb` and `context` remain valid.
+                let _exec_scope = crate::tls_bridge::GuestTlsExecScope::enter();
                 unsafe {
                     (item.callback)(item.context as *mut c_void, item.canceled);
                 }
@@ -864,6 +868,7 @@ pub unsafe extern "win64" fn win64_xtask_queue_submit_delayed_callback(
 
     if target_port.mode == XTaskQueueDispatchMode::Immediate {
         // SAFETY: caller guaranteed `cb` and `context` remain valid.
+        let _exec_scope = crate::tls_bridge::GuestTlsExecScope::enter();
         unsafe {
             (item.callback)(item.context as *mut c_void, item.canceled);
         }
@@ -888,6 +893,7 @@ pub extern "win64" fn win64_xtask_queue_dispatch(
     let target_port = state.port(port_kind);
     if let Some(item) = target_port.pop_wait(timeout_ms) {
         // SAFETY: callback and context were registered via `XTaskQueueSubmitCallback`.
+        let _exec_scope = crate::tls_bridge::GuestTlsExecScope::enter();
         unsafe {
             (item.callback)(item.context as *mut c_void, item.canceled);
         }
@@ -1042,6 +1048,7 @@ pub unsafe extern "win64" fn win64_xasync_cancel(async_block: *mut XAsyncBlock) 
                 }
             }
             // SAFETY: invoke directly when no queue is attached.
+            let _exec_scope = crate::tls_bridge::GuestTlsExecScope::enter();
             unsafe {
                 cb(async_block);
             }

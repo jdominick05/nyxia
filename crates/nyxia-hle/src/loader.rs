@@ -40,6 +40,7 @@ pub struct LoadedImage {
     page_protections: Vec<MemoryProtection>,
     page_size: usize,
     static_tls_template: Option<StaticTlsTemplate>,
+    has_assigned_static_tls_index: std::sync::atomic::AtomicBool,
 }
 
 impl std::fmt::Debug for LoadedImage {
@@ -189,6 +190,8 @@ impl LoadedImage {
                 )?;
             }
         }
+        self.has_assigned_static_tls_index
+            .store(true, std::sync::atomic::Ordering::Release);
         Ok(())
     }
 
@@ -230,9 +233,15 @@ impl LoadedImage {
             let slot_idx = unsafe {
                 std::ptr::read_unaligned((self.base() + tpl.address_of_index_rva) as *const u32)
             };
-            if slot_idx < crate::tls::GUEST_STATIC_TLS_BASE_INDEX
-                || (slot_idx as usize) >= crate::tls::MAX_STATIC_TLS_SLOTS
-            {
+            let assigned = self
+                .has_assigned_static_tls_index
+                .load(std::sync::atomic::Ordering::Acquire);
+            let min_idx = if assigned && crate::tls_bridge::slot0_bridge_available() {
+                0
+            } else {
+                crate::tls::GUEST_STATIC_TLS_BASE_INDEX
+            };
+            if slot_idx < min_idx || (slot_idx as usize) >= crate::tls::MAX_STATIC_TLS_SLOTS {
                 return Err(HleError::BoundsViolation(format!(
                     "unassigned or out-of-range static TLS index ({slot_idx}) without active KernelContext"
                 )));
@@ -457,6 +466,7 @@ impl PeLoader {
             page_protections: Vec::new(),
             page_size,
             static_tls_template: None,
+            has_assigned_static_tls_index: std::sync::atomic::AtomicBool::new(false),
         };
 
         let base = loaded.base();

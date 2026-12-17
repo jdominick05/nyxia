@@ -304,11 +304,14 @@ pub unsafe fn run_tls_callbacks(pe: &PeImage, base: usize, reason: u32) -> HleRe
     // SAFETY: caller guarantees mapped image memory is valid and callbacks are executable Win64 code.
     let callbacks = unsafe { collect_tls_callbacks(pe, base)? };
     let count = callbacks.len();
-    for cb_addr in callbacks {
-        // SAFETY: `cb_addr` is a validated in-image Win64 TLS callback pointer.
-        let func: unsafe extern "win64" fn(usize, u32, usize) =
-            unsafe { std::mem::transmute(cb_addr) };
-        unsafe { func(base, reason, 0) };
+    if count > 0 {
+        let _exec_scope = crate::tls_bridge::GuestTlsExecScope::enter();
+        for cb_addr in callbacks {
+            // SAFETY: `cb_addr` is a validated in-image Win64 TLS callback pointer.
+            let func: unsafe extern "win64" fn(usize, u32, usize) =
+                unsafe { std::mem::transmute(cb_addr) };
+            unsafe { func(base, reason, 0) };
+        }
     }
     Ok(count)
 }
@@ -585,6 +588,12 @@ pub fn host_tls_slot_count() -> usize {
 }
 
 #[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) unsafe fn write_gs_tls_pointer(ptr: *mut *mut u8) {
+    // SAFETY: Caller ensures `ptr` is a valid Win64 `ThreadLocalStoragePointer`.
+    unsafe { win_tls::write_gs_tls_pointer(ptr) };
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
 mod win_tls {
     use core::ffi::c_void;
     use std::alloc::{Layout, alloc_zeroed};
@@ -611,9 +620,12 @@ mod win_tls {
         pub prev_len: usize,
         pub table: Box<[*mut u8]>,
         pub blocks: Vec<AlignedTlsBlock>,
+        pub swap_frame: Option<Box<crate::tls_bridge::win64::ThreadTlsSwapFrame>>,
+        pub prev_swap_frame: *mut crate::tls_bridge::win64::ThreadTlsSwapFrame,
     }
 
     pub fn drop_guard_by_id(id: u64) {
+        let use_bridge = crate::tls_bridge::slot0_bridge_available();
         let removed = GUARD_STACK.with(|stack| {
             let mut stack = stack.borrow_mut();
             let Some(pos) = stack.iter().position(|entry| entry.id == id) else {
@@ -621,7 +633,11 @@ mod win_tls {
             };
             if pos + 1 == stack.len() {
                 let entry = stack.pop().unwrap();
-                if entry.swapped {
+                if use_bridge {
+                    if entry.swap_frame.is_some() {
+                        crate::tls_bridge::win64::set_thread_swap_frame(entry.prev_swap_frame);
+                    }
+                } else if entry.swapped {
                     // SAFETY: `entry` was the innermost swapped guard; restoring `old_ptr`
                     // before `entry.table` and `entry.blocks` drop.
                     unsafe { write_gs_tls_pointer(entry.old_ptr) };
@@ -633,6 +649,12 @@ mod win_tls {
                 // block ownership into the next inner guard so surviving tables stay valid
                 // and the innermost guard restores the original `gs:[0x58]` when it drops.
                 let mut entry = stack.remove(pos);
+                if entry.swap_frame.is_some() && stack[pos].swap_frame.is_none() {
+                    stack[pos].prev_swap_frame = entry.prev_swap_frame;
+                    stack[pos].swap_frame = entry.swap_frame.take();
+                } else if entry.swap_frame.is_some() {
+                    stack[pos].prev_swap_frame = entry.prev_swap_frame;
+                }
                 if entry.swapped && !stack[pos].swapped {
                     stack[pos].swapped = true;
                     stack[pos].old_ptr = entry.old_ptr;
@@ -885,7 +907,25 @@ mod win_tls {
         templates: &[(u32, StaticTlsTemplate)],
     ) -> HleResult<GuestStaticTlsGuard> {
         let id = NEXT_GUARD_ID.fetch_add(1, Ordering::Relaxed);
+        let use_bridge = crate::tls_bridge::slot0_bridge_available();
         let Some(max_guest_index) = templates.iter().map(|(idx, _)| *idx as usize).max() else {
+            let (swap_frame, prev_swap_frame) =
+                if use_bridge && crate::tls_bridge::win64::current_thread_swap_frame().is_null() {
+                    // Install a pass-through swap frame (`guest_tls_ptr = host_tls_ptr`) so
+                    // `GuestTlsExecScope` tracks `in_guest == 1` across `LoadLibrary` calls that
+                    // upgrade this placeholder via `refresh_active_guest_static_tls`.
+                    // SAFETY: Reads current thread's `gs:[0x58]` (host pointer).
+                    let host_tls_ptr = unsafe { read_gs_tls_pointer() };
+                    let mut frame = Box::new(crate::tls_bridge::win64::ThreadTlsSwapFrame::new(
+                        host_tls_ptr,
+                        host_tls_ptr,
+                    ));
+                    let frame_ptr: *mut crate::tls_bridge::win64::ThreadTlsSwapFrame = &mut *frame;
+                    crate::tls_bridge::win64::set_thread_swap_frame(frame_ptr);
+                    (Some(frame), std::ptr::null_mut())
+                } else {
+                    (None, std::ptr::null_mut())
+                };
             GUARD_STACK.with(|stack| {
                 stack.borrow_mut().push(ActiveTlsTable {
                     id,
@@ -894,6 +934,8 @@ mod win_tls {
                     prev_len: 0,
                     table: Box::new([]),
                     blocks: Vec::new(),
+                    swap_frame,
+                    prev_swap_frame,
                 });
             });
             return Ok(GuestStaticTlsGuard {
@@ -901,13 +943,80 @@ mod win_tls {
                 _not_send: std::marker::PhantomData,
             });
         };
-        if let Some((bad_idx, _)) = templates
-            .iter()
-            .find(|(idx, _)| *idx < GUEST_STATIC_TLS_BASE_INDEX)
+
+        if !use_bridge
+            && let Some((bad_idx, _)) = templates
+                .iter()
+                .find(|(idx, _)| *idx < GUEST_STATIC_TLS_BASE_INDEX)
         {
             return Err(HleError::BoundsViolation(format!(
                 "guest static TLS index ({bad_idx}) is below GUEST_STATIC_TLS_BASE_INDEX ({GUEST_STATIC_TLS_BASE_INDEX})"
             )));
+        }
+
+        if use_bridge {
+            let outer_len = GUARD_STACK.with(|stack| {
+                stack
+                    .borrow()
+                    .iter()
+                    .rev()
+                    .find(|e| e.swapped)
+                    .map_or(0, |e| e.table.len())
+            });
+            let table_len = max_guest_index
+                .checked_add(1)
+                .ok_or_else(|| {
+                    HleError::BoundsViolation("guest static TLS table length overflow".into())
+                })?
+                .max(outer_len);
+            if table_len > MAX_STATIC_TLS_SLOTS {
+                return Err(HleError::BoundsViolation(format!(
+                    "guest static TLS table length ({table_len}) exceeds maximum ({MAX_STATIC_TLS_SLOTS})"
+                )));
+            }
+            let mut new_table = vec![std::ptr::null_mut::<u8>(); table_len].into_boxed_slice();
+            if outer_len > 0 {
+                GUARD_STACK.with(|stack| {
+                    if let Some(outer) = stack.borrow().iter().rev().find(|e| e.swapped) {
+                        new_table[..outer.table.len()].copy_from_slice(&outer.table);
+                    }
+                });
+            }
+            let mut blocks = Vec::with_capacity(templates.len());
+            populate_missing_blocks(templates, &mut new_table, &mut blocks)?;
+
+            let prev_swap_frame = crate::tls_bridge::win64::current_thread_swap_frame();
+            // SAFETY: If `prev_swap_frame` is non-null, it holds the true `host_tls_ptr`;
+            // otherwise `gs:[0x58]` is the untouched Windows `host_tls_ptr`.
+            let host_tls_ptr = if !prev_swap_frame.is_null() {
+                unsafe { (*prev_swap_frame).host_tls_ptr }
+            } else {
+                unsafe { read_gs_tls_pointer() }
+            };
+            let mut swap_frame = Box::new(crate::tls_bridge::win64::ThreadTlsSwapFrame::new(
+                host_tls_ptr,
+                new_table.as_mut_ptr(),
+            ));
+            let frame_ptr: *mut crate::tls_bridge::win64::ThreadTlsSwapFrame = &mut *swap_frame;
+            crate::tls_bridge::win64::set_thread_swap_frame(frame_ptr);
+
+            GUARD_STACK.with(|stack| {
+                stack.borrow_mut().push(ActiveTlsTable {
+                    id,
+                    swapped: true,
+                    old_ptr: std::ptr::null_mut(),
+                    prev_len: 0,
+                    table: new_table,
+                    blocks,
+                    swap_frame: Some(swap_frame),
+                    prev_swap_frame,
+                });
+            });
+
+            return Ok(GuestStaticTlsGuard {
+                id,
+                _not_send: std::marker::PhantomData,
+            });
         }
 
         // SAFETY: Reads current thread's `gs:[0x58]` on Windows x86_64.
@@ -951,6 +1060,8 @@ mod win_tls {
                 prev_len,
                 table: new_table,
                 blocks,
+                swap_frame: None,
+                prev_swap_frame: std::ptr::null_mut(),
             });
         });
         // SAFETY: `new_ptr` points to the pushed `ActiveTlsTable.table` pinned in `GUARD_STACK`
@@ -967,9 +1078,10 @@ mod win_tls {
     pub fn refresh_active_guest_static_tls(
         templates: &[(u32, StaticTlsTemplate)],
     ) -> HleResult<bool> {
+        let use_bridge = crate::tls_bridge::slot0_bridge_available();
         GUARD_STACK.with(|stack| {
             let mut stack = stack.borrow_mut();
-            let Some(active) = stack.last_mut() else {
+            let Some(stack_len) = stack.len().checked_sub(1) else {
                 return Ok(false);
             };
             if templates.is_empty() {
@@ -978,23 +1090,87 @@ mod win_tls {
             let Some(max_guest_index) = templates.iter().map(|(idx, _)| *idx as usize).max() else {
                 return Ok(true);
             };
-            if let Some((bad_idx, _)) = templates
-                .iter()
-                .find(|(idx, _)| *idx < GUEST_STATIC_TLS_BASE_INDEX)
+            if !use_bridge
+                && let Some((bad_idx, _)) = templates
+                    .iter()
+                    .find(|(idx, _)| *idx < GUEST_STATIC_TLS_BASE_INDEX)
             {
                 return Err(HleError::BoundsViolation(format!(
                     "guest static TLS index ({bad_idx}) is below GUEST_STATIC_TLS_BASE_INDEX ({GUEST_STATIC_TLS_BASE_INDEX})"
                 )));
             }
 
-            let needs_new_slot = templates.iter().any(|(idx, _)| {
-                let slot = *idx as usize;
-                slot >= active.table.len() || active.table[slot].is_null()
-            });
+            let needs_new_slot = {
+                let active = &stack[stack_len];
+                templates.iter().any(|(idx, _)| {
+                    let slot = *idx as usize;
+                    slot >= active.table.len() || active.table[slot].is_null()
+                })
+            };
             if !needs_new_slot {
                 return Ok(true);
             }
 
+            if use_bridge {
+                let outer_len = if stack[stack_len].swapped {
+                    stack[stack_len].table.len()
+                } else {
+                    stack[..stack_len]
+                        .iter()
+                        .rev()
+                        .find(|e| e.swapped)
+                        .map_or(0, |e| e.table.len())
+                };
+                let new_len = max_guest_index
+                    .checked_add(1)
+                    .ok_or_else(|| {
+                        HleError::BoundsViolation("guest static TLS table length overflow".into())
+                    })?
+                    .max(outer_len);
+                if new_len > MAX_STATIC_TLS_SLOTS {
+                    return Err(HleError::BoundsViolation(format!(
+                        "guest static TLS table length ({new_len}) exceeds maximum ({MAX_STATIC_TLS_SLOTS})"
+                    )));
+                }
+                let mut new_table = vec![std::ptr::null_mut::<u8>(); new_len].into_boxed_slice();
+                if stack[stack_len].swapped {
+                    let len = stack[stack_len].table.len();
+                    new_table[..len].copy_from_slice(&stack[stack_len].table);
+                } else if outer_len > 0 {
+                    if let Some(outer) = stack[..stack_len].iter().rev().find(|e| e.swapped) {
+                        new_table[..outer.table.len()].copy_from_slice(&outer.table);
+                    }
+                }
+                let active = &mut stack[stack_len];
+                populate_missing_blocks(templates, &mut new_table, &mut active.blocks)?;
+                let new_ptr = new_table.as_mut_ptr();
+                if let Some(ref mut frame) = active.swap_frame {
+                    frame.guest_tls_ptr = new_ptr;
+                    active.swapped = true;
+                } else {
+                    let prev_swap_frame = crate::tls_bridge::win64::current_thread_swap_frame();
+                    let host_tls_ptr = if !prev_swap_frame.is_null() {
+                        // SAFETY: `prev_swap_frame` is valid on the calling thread.
+                        unsafe { (*prev_swap_frame).host_tls_ptr }
+                    } else {
+                        // SAFETY: `gs:[0x58]` is the untouched host pointer.
+                        unsafe { read_gs_tls_pointer() }
+                    };
+                    let mut frame = Box::new(crate::tls_bridge::win64::ThreadTlsSwapFrame::new(
+                        host_tls_ptr,
+                        new_ptr,
+                    ));
+                    let frame_ptr: *mut crate::tls_bridge::win64::ThreadTlsSwapFrame = &mut *frame;
+                    crate::tls_bridge::win64::set_thread_swap_frame(frame_ptr);
+                    active.prev_swap_frame = prev_swap_frame;
+                    active.swap_frame = Some(frame);
+                    active.swapped = true;
+                }
+                active.table = new_table;
+                return Ok(true);
+            }
+
+            let active = &mut stack[stack_len];
             let (copy_slots, old_ptr_for_copy) = if active.swapped {
                 (active.table.len(), std::ptr::null_mut())
             } else {

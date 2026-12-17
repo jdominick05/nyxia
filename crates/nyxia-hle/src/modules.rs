@@ -96,11 +96,16 @@ pub struct ModuleManager {
 impl ModuleManager {
     /// Create a new [`ModuleManager`] seeded with host HLE `base_exports`.
     #[must_use]
-    pub fn new(base_exports: ExportRegistry, default_options: LoadOptions) -> Self {
-        let host_slots = host_tls_slot_count();
-        let base_static_tls_index = u32::try_from(host_slots.saturating_add(8))
-            .unwrap_or(u32::MAX)
-            .max(GUEST_STATIC_TLS_BASE_INDEX);
+    pub fn new(mut base_exports: ExportRegistry, default_options: LoadOptions) -> Self {
+        crate::tls_bridge::wrap_host_thunks(base_exports.addresses_mut());
+        let base_static_tls_index = if crate::tls_bridge::slot0_bridge_available() {
+            1
+        } else {
+            let host_slots = host_tls_slot_count();
+            u32::try_from(host_slots.saturating_add(8))
+                .unwrap_or(u32::MAX)
+                .max(GUEST_STATIC_TLS_BASE_INDEX)
+        };
         Self {
             id: NEXT_MODULE_MANAGER_ID.fetch_add(1, Ordering::Relaxed),
             static_tls_epoch: AtomicU64::new(0),
@@ -122,9 +127,10 @@ impl ModuleManager {
 
     /// Register an additional host HLE export into both base and combined export tables.
     pub fn register_export(&self, module: &str, symbol: &str, addr: usize) {
+        let wrapped = crate::tls_bridge::wrap_host_thunk(addr);
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        guard.base_exports.register_fn(module, symbol, addr);
-        guard.combined_exports.register_fn(module, symbol, addr);
+        guard.base_exports.register_fn(module, symbol, wrapped);
+        guard.combined_exports.register_fn(module, symbol, wrapped);
     }
 
     /// Add a normalized VFS directory to the DLL search order.
@@ -944,11 +950,19 @@ impl ModuleManager {
         let static_tls_index = if image.static_tls_template().is_some() {
             let tls_idx = {
                 let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                let idx = guard.next_static_tls_index;
-                guard.next_static_tls_index = idx.checked_add(1).ok_or_else(|| {
-                    HleError::BoundsViolation("guest static TLS index space exhausted".into())
-                })?;
-                idx
+                if crate::tls_bridge::slot0_bridge_available()
+                    && is_root_request
+                    && !is_dll
+                    && guard.primary_module.is_none()
+                {
+                    0
+                } else {
+                    let idx = guard.next_static_tls_index;
+                    guard.next_static_tls_index = idx.checked_add(1).ok_or_else(|| {
+                        HleError::BoundsViolation("guest static TLS index space exhausted".into())
+                    })?;
+                    idx
+                }
             };
             image.write_static_tls_index(tls_idx)?;
             Some(tls_idx)

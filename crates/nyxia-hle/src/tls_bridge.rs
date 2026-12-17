@@ -1,0 +1,588 @@
+//! Win64 `.seh_proc` Slot-0 static TLS trampoline bridge.
+//!
+//! Xbox Series X|S / Win64 primary executables compiled with Local-Exec static TLS
+//! read `gs:[0x58][0]` directly (`mov rax, gs:[0x58]; mov rax, [rax]`) without
+//! consulting `_tls_index`. To give the primary guest executable true slot 0 while
+//! keeping host Rust `thread_local!` / `std` TLS intact on `host_tls_ptr`:
+//!
+//! - Host Rust code always runs with `gs:[0x58] == host_tls_ptr` (`in_guest == 0`).
+//! - Entering guest code via [`GuestTlsExecScope`] switches `gs:[0x58]` to
+//!   `guest_tls_ptr` (`in_guest == 1`), where `guest_tls_ptr[0]` is the primary
+//!   executable's static TLS block and `guest_tls_ptr[1..]` are guest DLLs.
+//! - Every host HLE export address (and `nyxia-hle` COM vtable slot) handed to
+//!   guest code is wrapped in a 24-byte `RX` stub that tail-jumps to
+//!   `nyxia_guest_to_host_bridge`, a `.seh_proc` Win64 frame that preserves the
+//!   real guest return address on the stack, copies up to 6 stack arguments
+//!   (supporting up to 10-argument Win64 calls), switches `gs:[0x58]` to
+//!   `host_tls_ptr`, calls the target, and restores `guest_tls_ptr` on return
+//!   (or during SEH unwinding via `nyxia_bridge_seh_handler`).
+
+/// Returns `true` if the Win64 Slot-0 TLS trampoline bridge is available on this
+/// target and successfully reserved an inline TEB TLS slot (`slot < 64`).
+#[must_use]
+pub fn slot0_bridge_available() -> bool {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    {
+        win64::slot0_bridge_available()
+    }
+    #[cfg(not(all(windows, target_arch = "x86_64")))]
+    {
+        false
+    }
+}
+
+/// Wrap a host HLE `extern "win64"` thunk address in a cached 24-byte `RX`
+/// TLS-switch trampoline on Windows x86_64 when the Slot-0 bridge is active.
+///
+/// Returns `real_addr` unchanged on non-Windows-x86_64 targets or if the
+/// bridge is unavailable.
+#[must_use]
+pub fn wrap_host_thunk(real_addr: usize) -> usize {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    {
+        win64::wrap_host_thunk(real_addr)
+    }
+    #[cfg(not(all(windows, target_arch = "x86_64")))]
+    {
+        real_addr
+    }
+}
+
+/// Wrap a batch of host HLE thunk addresses in-place.
+pub fn wrap_host_thunks<'a>(addrs: impl IntoIterator<Item = &'a mut usize>) {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    {
+        win64::wrap_host_thunks(addrs);
+    }
+    #[cfg(not(all(windows, target_arch = "x86_64")))]
+    {
+        let _ = addrs;
+    }
+}
+
+/// Wrap all non-null `usize`-sized function pointer slots in a `#[repr(C)]` COM vtable.
+///
+/// # Safety
+///
+/// `T` must be a `#[repr(C)]` struct whose fields are exclusively function pointers
+/// (`usize`-sized).
+pub(crate) unsafe fn wrap_vtbl_slots<T>(vtbl: &mut T) {
+    debug_assert_eq!(std::mem::size_of::<T>() % std::mem::size_of::<usize>(), 0);
+    let count = std::mem::size_of::<T>() / std::mem::size_of::<usize>();
+    // SAFETY: Caller guarantees `T` is a `#[repr(C)]` struct of `usize`-sized fn pointers.
+    let slots = unsafe { std::slice::from_raw_parts_mut((vtbl as *mut T).cast::<usize>(), count) };
+    wrap_host_thunks(slots.iter_mut());
+}
+
+/// RAII scope that activates the calling thread's guest `gs:[0x58]` table
+/// (`guest_tls_ptr`) immediately before jumping from host Rust into guest
+/// x86-64 code, and restores `host_tls_ptr` on drop — including when
+/// `ExitProcess` unwinds via `longjmp`.
+pub struct GuestTlsExecScope {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    frame: *mut win64::ThreadTlsSwapFrame,
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    prev_in_guest: usize,
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    active: bool,
+}
+
+impl GuestTlsExecScope {
+    /// Enter guest TLS execution mode for the current thread if a
+    /// `ThreadTlsSwapFrame` with a non-null `guest_tls_ptr` is installed.
+    #[must_use]
+    pub fn enter() -> Self {
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        {
+            win64::enter_guest_exec_scope()
+        }
+        #[cfg(not(all(windows, target_arch = "x86_64")))]
+        {
+            Self {}
+        }
+    }
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+impl Drop for GuestTlsExecScope {
+    fn drop(&mut self) {
+        if self.active {
+            // SAFETY: `self.frame` was read from `gs:[NYXIA_SWAP_TEB_OFFSET]` on this
+            // thread and remains pinned in `GUARD_STACK` for the lifetime of the guard.
+            unsafe {
+                (*self.frame).in_guest = self.prev_in_guest;
+                let ptr = if self.prev_in_guest != 0 {
+                    (*self.frame).guest_tls_ptr
+                } else {
+                    (*self.frame).host_tls_ptr
+                };
+                crate::tls::write_gs_tls_pointer(ptr);
+            }
+        }
+    }
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) mod win64 {
+    use core::ffi::c_void;
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::{Mutex, OnceLock};
+
+    use super::GuestTlsExecScope;
+
+    const TEB_TLS_SLOTS_OFFSET: u32 = 0x1480;
+    const INLINE_TEB_TLS_LIMIT: u32 = 64;
+    const TLS_OUT_OF_INDEXES: u32 = 0xFFFF_FFFF;
+
+    const PAGE_SIZE: usize = 4096;
+    const STUB_SIZE: usize = 24;
+    const MEM_COMMIT: u32 = 0x1000;
+    const MEM_RESERVE: u32 = 0x2000;
+    const PAGE_READWRITE: u32 = 0x04;
+    const PAGE_EXECUTE_READ: u32 = 0x20;
+
+    /// Byte offset in `gs:` of our inline TEB TLS slot (`0x1480 + slot * 8`), or `0` if
+    /// unavailable. Read directly by `nyxia_guest_to_host_bridge` and
+    /// `nyxia_host_to_guest_return`.
+    #[unsafe(no_mangle)]
+    pub static NYXIA_SWAP_TEB_OFFSET: AtomicU32 = AtomicU32::new(0);
+
+    static SWAP_TLS_SLOT: OnceLock<Option<u32>> = OnceLock::new();
+    static TRAMPOLINE_POOL: OnceLock<Mutex<TrampolinePool>> = OnceLock::new();
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn TlsAlloc() -> u32;
+        fn TlsFree(dw_tls_index: u32) -> i32;
+        fn TlsSetValue(dw_tls_index: u32, lp_tls_value: *mut c_void) -> i32;
+        fn VirtualAlloc(
+            lp_address: *mut c_void,
+            dw_size: usize,
+            fl_allocation_type: u32,
+            fl_protect: u32,
+        ) -> *mut c_void;
+        fn VirtualProtect(
+            lp_address: *mut c_void,
+            dw_size: usize,
+            fl_new_protect: u32,
+            lpfl_old_protect: *mut u32,
+        ) -> i32;
+        fn GetCurrentProcess() -> *mut c_void;
+        fn FlushInstructionCache(
+            h_process: *mut c_void,
+            lp_base_address: *const c_void,
+            dw_size: usize,
+        ) -> i32;
+    }
+
+    /// Per-thread state pinned in `Box<ThreadTlsSwapFrame>` and stored in
+    /// `gs:[NYXIA_SWAP_TEB_OFFSET]`.
+    #[repr(C)]
+    pub struct ThreadTlsSwapFrame {
+        pub host_tls_ptr: *mut *mut u8,
+        pub guest_tls_ptr: *mut *mut u8,
+        pub in_guest: usize,
+    }
+
+    const _: () = {
+        assert!(core::mem::offset_of!(ThreadTlsSwapFrame, host_tls_ptr) == 0x00);
+        assert!(core::mem::offset_of!(ThreadTlsSwapFrame, guest_tls_ptr) == 0x08);
+        assert!(core::mem::offset_of!(ThreadTlsSwapFrame, in_guest) == 0x10);
+    };
+
+    impl ThreadTlsSwapFrame {
+        #[must_use]
+        pub fn new(host_tls_ptr: *mut *mut u8, guest_tls_ptr: *mut *mut u8) -> Self {
+            Self {
+                host_tls_ptr,
+                guest_tls_ptr,
+                in_guest: 0,
+            }
+        }
+    }
+
+    /// SEH unwind handler for `nyxia_guest_to_host_bridge` so that when an
+    /// exception unwinds past the bridge into a guest landing pad, `gs:[0x58]`
+    /// is restored to `guest_tls_ptr` and `in_guest` to `1`.
+    ///
+    /// Only acts during the unwind phase (`EXCEPTION_UNWINDING | EXCEPTION_EXIT_UNWIND`)
+    /// so that search-phase `ExceptionContinueSearch` and `ExceptionContinueExecution`
+    /// dispositions preserve `host_tls_ptr` (`in_guest == 0`) for host frames.
+    #[unsafe(no_mangle)]
+    unsafe extern "system" fn nyxia_bridge_seh_handler(
+        exception_record: *mut c_void,
+        _establisher_frame: *mut c_void,
+        _context_record: *mut c_void,
+        _dispatcher_context: *mut c_void,
+    ) -> i32 {
+        const EXCEPTION_UNWINDING: u32 = 0x02;
+        const EXCEPTION_EXIT_UNWIND: u32 = 0x04;
+        if !exception_record.is_null() {
+            // SAFETY: `EXCEPTION_RECORD.ExceptionFlags` is the `u32` at offset `0x04`.
+            let flags = unsafe { *(exception_record.cast::<u8>().add(4).cast::<u32>()) };
+            if (flags & (EXCEPTION_UNWINDING | EXCEPTION_EXIT_UNWIND)) != 0 {
+                let frame = current_thread_swap_frame();
+                if !frame.is_null() {
+                    // SAFETY: `frame` is valid on the current thread and `guest_tls_ptr` is
+                    // non-null while a guest TLS guard is active.
+                    unsafe {
+                        if !(*frame).guest_tls_ptr.is_null() {
+                            (*frame).in_guest = 1;
+                            crate::tls::write_gs_tls_pointer((*frame).guest_tls_ptr);
+                        }
+                    }
+                }
+            }
+        }
+        // ExceptionContinueSearch (1)
+        1
+    }
+
+    core::arch::global_asm!(
+        ".globl nyxia_guest_to_host_bridge",
+        ".seh_proc nyxia_guest_to_host_bridge",
+        ".seh_handler nyxia_bridge_seh_handler, @unwind",
+        "nyxia_guest_to_host_bridge:",
+        "    sub rsp, 0x58",
+        "    .seh_stackalloc 0x58",
+        "    .seh_endprologue",
+        "    mov eax, dword ptr [rip + NYXIA_SWAP_TEB_OFFSET]",
+        "    test eax, eax",
+        "    jz 2f",
+        "    mov r11, qword ptr gs:[rax]",
+        "    test r11, r11",
+        "    jz 2f",
+        "    cmp qword ptr [r11 + 0x10], 0",
+        "    je 2f",
+        "    mov rax, qword ptr [rsp + 0x80]",
+        "    mov qword ptr [rsp + 0x20], rax",
+        "    mov rax, qword ptr [rsp + 0x88]",
+        "    mov qword ptr [rsp + 0x28], rax",
+        "    mov rax, qword ptr [rsp + 0x90]",
+        "    mov qword ptr [rsp + 0x30], rax",
+        "    mov rax, qword ptr [rsp + 0x98]",
+        "    mov qword ptr [rsp + 0x38], rax",
+        "    mov rax, qword ptr [rsp + 0xA0]",
+        "    mov qword ptr [rsp + 0x40], rax",
+        "    mov rax, qword ptr [rsp + 0xA8]",
+        "    mov qword ptr [rsp + 0x48], rax",
+        "    mov qword ptr [r11 + 0x10], 0",
+        "    mov rax, qword ptr [r11 + 0x00]",
+        "    mov qword ptr gs:[0x58], rax",
+        "    call r10",
+        "    mov r10d, dword ptr [rip + NYXIA_SWAP_TEB_OFFSET]",
+        "    mov r11, qword ptr gs:[r10]",
+        "    mov r10, qword ptr [r11 + 0x08]",
+        "    mov qword ptr [r11 + 0x10], 1",
+        "    mov qword ptr gs:[0x58], r10",
+        "    add rsp, 0x58",
+        "    ret",
+        "2:",
+        "    add rsp, 0x58",
+        "    jmp r10",
+        ".seh_endproc",
+    );
+
+    unsafe extern "C" {
+        fn nyxia_guest_to_host_bridge();
+    }
+
+    pub fn slot0_bridge_available() -> bool {
+        SWAP_TLS_SLOT
+            .get_or_init(|| {
+                // SAFETY: `TlsAlloc` is thread-safe and returns a process-wide TLS slot.
+                let slot = unsafe { TlsAlloc() };
+                if slot < INLINE_TEB_TLS_LIMIT {
+                    let offset = TEB_TLS_SLOTS_OFFSET + slot * 8;
+                    NYXIA_SWAP_TEB_OFFSET.store(offset, Ordering::Release);
+                    Some(slot)
+                } else {
+                    if slot != TLS_OUT_OF_INDEXES {
+                        // SAFETY: `slot` was just allocated by `TlsAlloc`.
+                        unsafe {
+                            TlsFree(slot);
+                        }
+                    }
+                    None
+                }
+            })
+            .is_some()
+    }
+
+    /// Install `frame_ptr` (or `null_mut()` to clear) into the calling thread's
+    /// inline TEB slot.
+    pub fn set_thread_swap_frame(frame_ptr: *mut ThreadTlsSwapFrame) {
+        if let Some(&Some(slot)) = SWAP_TLS_SLOT.get() {
+            // SAFETY: `slot` is a valid TLS index allocated by `TlsAlloc`.
+            unsafe {
+                TlsSetValue(slot, frame_ptr.cast::<c_void>());
+            }
+        }
+    }
+
+    /// Read the calling thread's `ThreadTlsSwapFrame` pointer from `gs:[NYXIA_SWAP_TEB_OFFSET]`.
+    #[inline]
+    pub fn current_thread_swap_frame() -> *mut ThreadTlsSwapFrame {
+        let offset = NYXIA_SWAP_TEB_OFFSET.load(Ordering::Acquire);
+        if offset == 0 {
+            return std::ptr::null_mut();
+        }
+        let ptr: *mut ThreadTlsSwapFrame;
+        // SAFETY: `offset` is `0x1480 + slot * 8` within the Win64 TEB `TlsSlots` array.
+        unsafe {
+            core::arch::asm!(
+                "mov {}, gs:[{:e}]",
+                out(reg) ptr,
+                in(reg) offset,
+                options(nostack, readonly, preserves_flags)
+            );
+        }
+        ptr
+    }
+
+    pub fn enter_guest_exec_scope() -> GuestTlsExecScope {
+        let frame = current_thread_swap_frame();
+        if frame.is_null() {
+            return GuestTlsExecScope {
+                frame: std::ptr::null_mut(),
+                prev_in_guest: 0,
+                active: false,
+            };
+        }
+        // SAFETY: `frame` is non-null and pinned in `GUARD_STACK` on the current thread.
+        unsafe {
+            if (*frame).guest_tls_ptr.is_null() {
+                return GuestTlsExecScope {
+                    frame: std::ptr::null_mut(),
+                    prev_in_guest: 0,
+                    active: false,
+                };
+            }
+            let prev_in_guest = (*frame).in_guest;
+            (*frame).in_guest = 1;
+            crate::tls::write_gs_tls_pointer((*frame).guest_tls_ptr);
+            GuestTlsExecScope {
+                frame,
+                prev_in_guest,
+                active: true,
+            }
+        }
+    }
+
+    struct Slab {
+        base: *mut u8,
+        used: usize,
+        is_rx: bool,
+    }
+
+    // SAFETY: Slabs are only accessed under `TRAMPOLINE_POOL`'s `Mutex`, and
+    // emitted RX stubs are immutable once sealed.
+    unsafe impl Send for Slab {}
+
+    struct TrampolinePool {
+        map: HashMap<usize, usize>,
+        slabs: Vec<Slab>,
+    }
+
+    impl TrampolinePool {
+        fn new() -> Self {
+            Self {
+                map: HashMap::new(),
+                slabs: Vec::new(),
+            }
+        }
+
+        fn get_or_alloc_stub(&mut self, real_addr: usize, seal_immediately: bool) -> usize {
+            if real_addr == 0 {
+                return 0;
+            }
+            if let Some(&stub) = self.map.get(&real_addr) {
+                return stub;
+            }
+
+            let need_new_slab = self
+                .slabs
+                .last()
+                .is_none_or(|s| s.is_rx || s.used + STUB_SIZE > PAGE_SIZE);
+            if need_new_slab {
+                if !self.seal_active_slab() {
+                    return real_addr;
+                }
+                // SAFETY: Allocates one committed RW page for W^X trampoline emission.
+                // Never downgrade an already-sealed RX slab to RW because another thread
+                // may be concurrently executing a stub on that page.
+                let page = unsafe {
+                    VirtualAlloc(
+                        std::ptr::null_mut(),
+                        PAGE_SIZE,
+                        MEM_COMMIT | MEM_RESERVE,
+                        PAGE_READWRITE,
+                    )
+                };
+                if page.is_null() {
+                    return real_addr;
+                }
+                self.slabs.push(Slab {
+                    base: page.cast::<u8>(),
+                    used: 0,
+                    is_rx: false,
+                });
+            }
+
+            let slab = self.slabs.last_mut().unwrap();
+
+            let stub_ptr = unsafe { slab.base.add(slab.used) };
+            let bridge_addr = nyxia_guest_to_host_bridge as *const () as usize;
+
+            let mut code = [0u8; STUB_SIZE];
+            // mov r10, real_addr (49 BA <u64>)
+            code[0] = 0x49;
+            code[1] = 0xBA;
+            code[2..10].copy_from_slice(&(real_addr as u64).to_le_bytes());
+            // mov r11, bridge_addr (49 BB <u64>)
+            code[10] = 0x49;
+            code[11] = 0xBB;
+            code[12..20].copy_from_slice(&(bridge_addr as u64).to_le_bytes());
+            // jmp r11 (41 FF E3)
+            code[20] = 0x41;
+            code[21] = 0xFF;
+            code[22] = 0xE3;
+            // int3 (CC)
+            code[23] = 0xCC;
+
+            // SAFETY: `stub_ptr` has `STUB_SIZE` writable bytes inside `slab.base`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(code.as_ptr(), stub_ptr, STUB_SIZE);
+            }
+            slab.used += STUB_SIZE;
+
+            let stub_addr = stub_ptr as usize;
+            if seal_immediately && !self.seal_active_slab() {
+                return real_addr;
+            }
+            self.map.insert(real_addr, stub_addr);
+            stub_addr
+        }
+
+        fn seal_active_slab(&mut self) -> bool {
+            let Some(slab) = self.slabs.last_mut() else {
+                return true;
+            };
+            if slab.is_rx {
+                return true;
+            }
+            let mut old_prot = 0u32;
+            // SAFETY: `slab.base` is a 4 KiB committed page owned by `TrampolinePool`.
+            let ok = unsafe {
+                VirtualProtect(
+                    slab.base.cast::<c_void>(),
+                    PAGE_SIZE,
+                    PAGE_EXECUTE_READ,
+                    &mut old_prot,
+                )
+            };
+            if ok == 0 {
+                return false;
+            }
+            // SAFETY: Flush instruction cache for the newly written trampoline page.
+            unsafe {
+                FlushInstructionCache(GetCurrentProcess(), slab.base.cast::<c_void>(), slab.used);
+            }
+            slab.is_rx = true;
+            true
+        }
+    }
+
+    pub fn wrap_host_thunk(real_addr: usize) -> usize {
+        if real_addr == 0 || !slot0_bridge_available() {
+            return real_addr;
+        }
+        let pool = TRAMPOLINE_POOL.get_or_init(|| Mutex::new(TrampolinePool::new()));
+        let mut guard = pool.lock().unwrap_or_else(|e| e.into_inner());
+        guard.get_or_alloc_stub(real_addr, true)
+    }
+
+    pub fn wrap_host_thunks<'a>(addrs: impl IntoIterator<Item = &'a mut usize>) {
+        if !slot0_bridge_available() {
+            return;
+        }
+        let pool = TRAMPOLINE_POOL.get_or_init(|| Mutex::new(TrampolinePool::new()));
+        let mut guard = pool.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pending: Vec<(&mut usize, usize)> = Vec::new();
+        for addr in addrs {
+            if *addr != 0 {
+                let real = *addr;
+                let stub = guard.get_or_alloc_stub(real, false);
+                if stub != real {
+                    *addr = stub;
+                    pending.push((addr, real));
+                }
+            }
+        }
+        if !guard.seal_active_slab() {
+            // Roll back map entries and caller slots for stubs on the unsealed RW slab.
+            for (addr, real) in pending {
+                guard.map.remove(&real);
+                *addr = real;
+            }
+        }
+    }
+}
+
+#[cfg(all(test, windows, target_arch = "x86_64"))]
+mod tests {
+    use super::*;
+
+    extern "win64" fn sample_host_fn(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64 {
+        a + b * 2 + c * 3 + d * 4 + e * 5 + f * 6
+    }
+
+    #[test]
+    fn trampoline_passthrough_works_when_no_frame() {
+        assert!(slot0_bridge_available());
+        let stub = wrap_host_thunk(sample_host_fn as *const () as usize);
+        assert_ne!(stub, 0);
+        assert_ne!(stub, sample_host_fn as *const () as usize);
+        let f: extern "win64" fn(u64, u64, u64, u64, u64, u64) -> u64 =
+            unsafe { std::mem::transmute(stub) };
+        assert_eq!(f(1, 2, 3, 4, 5, 6), 1 + 4 + 9 + 16 + 25 + 36);
+    }
+
+    #[test]
+    fn trampoline_swaps_gs_58_with_active_swap_frame() {
+        assert!(slot0_bridge_available());
+        let mut guest_slot0 = 0x1122_3344_5566_7788u64;
+        let mut guest_table = [(&raw mut guest_slot0).cast::<u8>()];
+        let host_ptr = unsafe {
+            let p: *mut *mut u8;
+            core::arch::asm!("mov {}, gs:[0x58]", out(reg) p, options(nostack, readonly, preserves_flags));
+            p
+        };
+        let mut frame = Box::new(win64::ThreadTlsSwapFrame::new(
+            host_ptr,
+            guest_table.as_mut_ptr(),
+        ));
+        win64::set_thread_swap_frame(&mut *frame);
+        let stub = wrap_host_thunk(sample_host_fn as *const () as usize);
+        let f: extern "win64" fn(u64, u64, u64, u64, u64, u64) -> u64 =
+            unsafe { std::mem::transmute(stub) };
+        {
+            let _exec = GuestTlsExecScope::enter();
+            assert_eq!(f(1, 2, 3, 4, 5, 6), 1 + 4 + 9 + 16 + 25 + 36);
+            let cur_gs = unsafe {
+                let p: *mut *mut u8;
+                core::arch::asm!("mov {}, gs:[0x58]", out(reg) p, options(nostack, readonly, preserves_flags));
+                p
+            };
+            assert_eq!(cur_gs, guest_table.as_mut_ptr());
+        }
+        let after_gs = unsafe {
+            let p: *mut *mut u8;
+            core::arch::asm!("mov {}, gs:[0x58]", out(reg) p, options(nostack, readonly, preserves_flags));
+            p
+        };
+        assert_eq!(after_gs, host_ptr);
+        win64::set_thread_swap_frame(std::ptr::null_mut());
+    }
+}

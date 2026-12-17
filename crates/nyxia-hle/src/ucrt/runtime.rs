@@ -55,6 +55,7 @@ unsafe extern "win64" fn win64_qsort(
         return;
     }
 
+    let _exec_scope = crate::tls_bridge::GuestTlsExecScope::enter();
     // Build max-heap
     let mut start = num / 2;
     while start > 0 {
@@ -112,6 +113,7 @@ unsafe extern "win64" fn win64_bsearch(
     if key.is_null() || base.is_null() || num == 0 || size == 0 {
         return std::ptr::null();
     }
+    let _exec_scope = crate::tls_bridge::GuestTlsExecScope::enter();
     let mut lo = 0usize;
     let mut hi = num;
     while lo < hi {
@@ -319,6 +321,7 @@ unsafe extern "win64" fn win64_execute_onexit_table(table: *mut CrtOnexitTable) 
                 let func: unsafe extern "win64" fn() -> i32 =
                     unsafe { std::mem::transmute(fn_ptr) };
                 // SAFETY: invoking registered onexit function in LIFO order.
+                let _exec_scope = crate::tls_bridge::GuestTlsExecScope::enter();
                 let _ = unsafe { func() };
             }
         }

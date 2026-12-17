@@ -472,7 +472,7 @@ unsafe extern "win64" fn factory_create_queue(
     // SAFETY: `desc` is non-null and readable.
     let q_desc = unsafe { *desc };
     let queue = Box::new(DStorageQueueObject {
-        lp_vtbl: &DSTORAGE_QUEUE_VTBL,
+        lp_vtbl: dstorage_queue_vtbl(),
         refcount: AtomicU32::new(1),
         desc: q_desc,
         closed: AtomicBool::new(false),
@@ -513,7 +513,7 @@ unsafe extern "win64" fn factory_open_file(
         .unwrap_or_else(|_| handle.size());
 
     let file = Box::new(DStorageFileObject {
-        lp_vtbl: &DSTORAGE_FILE_VTBL,
+        lp_vtbl: dstorage_file_vtbl(),
         refcount: AtomicU32::new(1),
         vfs: Arc::clone(&factory.vfs),
         handle,
@@ -541,7 +541,7 @@ unsafe extern "win64" fn factory_create_status_array(
         return E_INVALIDARG;
     }
     let arr = Box::new(DStorageStatusArrayObject {
-        lp_vtbl: &DSTORAGE_STATUS_ARRAY_VTBL,
+        lp_vtbl: dstorage_status_array_vtbl(),
         refcount: AtomicU32::new(1),
         entries: Mutex::new(vec![
             StatusEntry {
@@ -564,16 +564,24 @@ unsafe extern "win64" fn factory_set_staging_buffer_size(_this: *mut c_void, _si
     S_OK
 }
 
-static DSTORAGE_FACTORY_VTBL: IDStorageFactoryVtbl = IDStorageFactoryVtbl {
-    query_interface: factory_query_interface,
-    add_ref: factory_add_ref,
-    release: factory_release,
-    create_queue: factory_create_queue,
-    open_file: factory_open_file,
-    create_status_array: factory_create_status_array,
-    set_debug_flags: factory_set_debug_flags,
-    set_staging_buffer_size: factory_set_staging_buffer_size,
-};
+fn dstorage_factory_vtbl() -> &'static IDStorageFactoryVtbl {
+    static VTBL: std::sync::OnceLock<IDStorageFactoryVtbl> = std::sync::OnceLock::new();
+    VTBL.get_or_init(|| {
+        let mut v = IDStorageFactoryVtbl {
+            query_interface: factory_query_interface,
+            add_ref: factory_add_ref,
+            release: factory_release,
+            create_queue: factory_create_queue,
+            open_file: factory_open_file,
+            create_status_array: factory_create_status_array,
+            set_debug_flags: factory_set_debug_flags,
+            set_staging_buffer_size: factory_set_staging_buffer_size,
+        };
+        // SAFETY: `IDStorageFactoryVtbl` is a `#[repr(C)]` struct of fn pointers.
+        unsafe { crate::tls_bridge::wrap_vtbl_slots(&mut v) };
+        v
+    })
+}
 
 // ============================================================================
 // IDStorageFile
@@ -654,13 +662,21 @@ unsafe extern "win64" fn file_get_file_information(
     S_OK
 }
 
-static DSTORAGE_FILE_VTBL: IDStorageFileVtbl = IDStorageFileVtbl {
-    query_interface: file_query_interface,
-    add_ref: file_add_ref,
-    release: file_release,
-    close: file_close,
-    get_file_information: file_get_file_information,
-};
+fn dstorage_file_vtbl() -> &'static IDStorageFileVtbl {
+    static VTBL: std::sync::OnceLock<IDStorageFileVtbl> = std::sync::OnceLock::new();
+    VTBL.get_or_init(|| {
+        let mut v = IDStorageFileVtbl {
+            query_interface: file_query_interface,
+            add_ref: file_add_ref,
+            release: file_release,
+            close: file_close,
+            get_file_information: file_get_file_information,
+        };
+        // SAFETY: `IDStorageFileVtbl` is a `#[repr(C)]` struct of fn pointers.
+        unsafe { crate::tls_bridge::wrap_vtbl_slots(&mut v) };
+        v
+    })
+}
 
 // ============================================================================
 // IDStorageStatusArray
@@ -728,13 +744,21 @@ unsafe extern "win64" fn status_get_hresult(this: *mut c_void, index: u32) -> i3
         .map_or(E_INVALIDARG, |e| e.hresult)
 }
 
-static DSTORAGE_STATUS_ARRAY_VTBL: IDStorageStatusArrayVtbl = IDStorageStatusArrayVtbl {
-    query_interface: status_query_interface,
-    add_ref: status_add_ref,
-    release: status_release,
-    is_complete: status_is_complete,
-    get_hresult: status_get_hresult,
-};
+fn dstorage_status_array_vtbl() -> &'static IDStorageStatusArrayVtbl {
+    static VTBL: std::sync::OnceLock<IDStorageStatusArrayVtbl> = std::sync::OnceLock::new();
+    VTBL.get_or_init(|| {
+        let mut v = IDStorageStatusArrayVtbl {
+            query_interface: status_query_interface,
+            add_ref: status_add_ref,
+            release: status_release,
+            is_complete: status_is_complete,
+            get_hresult: status_get_hresult,
+        };
+        // SAFETY: `IDStorageStatusArrayVtbl` is a `#[repr(C)]` struct of fn pointers.
+        unsafe { crate::tls_bridge::wrap_vtbl_slots(&mut v) };
+        v
+    })
+}
 
 // ============================================================================
 // IDStorageQueue
@@ -1014,20 +1038,28 @@ unsafe extern "win64" fn queue_query(this: *mut c_void, info: *mut DStorageQueue
     }
 }
 
-static DSTORAGE_QUEUE_VTBL: IDStorageQueueVtbl = IDStorageQueueVtbl {
-    query_interface: queue_query_interface,
-    add_ref: queue_add_ref,
-    release: queue_release,
-    enqueue_request: queue_enqueue_request,
-    enqueue_status: queue_enqueue_status,
-    enqueue_signal: queue_enqueue_signal,
-    enqueue_set_event: queue_enqueue_set_event,
-    submit: queue_submit,
-    cancel_requests_with_tag: queue_cancel_requests_with_tag,
-    close: queue_close,
-    retrieve_error_record: queue_retrieve_error_record,
-    query: queue_query,
-};
+fn dstorage_queue_vtbl() -> &'static IDStorageQueueVtbl {
+    static VTBL: std::sync::OnceLock<IDStorageQueueVtbl> = std::sync::OnceLock::new();
+    VTBL.get_or_init(|| {
+        let mut v = IDStorageQueueVtbl {
+            query_interface: queue_query_interface,
+            add_ref: queue_add_ref,
+            release: queue_release,
+            enqueue_request: queue_enqueue_request,
+            enqueue_status: queue_enqueue_status,
+            enqueue_signal: queue_enqueue_signal,
+            enqueue_set_event: queue_enqueue_set_event,
+            submit: queue_submit,
+            cancel_requests_with_tag: queue_cancel_requests_with_tag,
+            close: queue_close,
+            retrieve_error_record: queue_retrieve_error_record,
+            query: queue_query,
+        };
+        // SAFETY: `IDStorageQueueVtbl` is a `#[repr(C)]` struct of fn pointers.
+        unsafe { crate::tls_bridge::wrap_vtbl_slots(&mut v) };
+        v
+    })
+}
 
 // ============================================================================
 // DLL Exports
@@ -1061,7 +1093,7 @@ pub unsafe extern "win64" fn win64_dstorage_get_factory(
         return E_FAIL;
     };
     let factory = Box::new(DStorageFactoryObject {
-        lp_vtbl: &DSTORAGE_FACTORY_VTBL,
+        lp_vtbl: dstorage_factory_vtbl(),
         refcount: AtomicU32::new(1),
         vfs: Arc::clone(ctx.vfs()),
     });

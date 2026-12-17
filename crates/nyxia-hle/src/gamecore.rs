@@ -263,7 +263,7 @@ unsafe extern "win64" fn gi_get_current_reading(
         .and_then(|ctx| ctx.input().gamepad_state(0).ok())
         .unwrap_or_default();
     let obj = Box::new(GameInputReadingObject {
-        lp_vtbl: &GAME_INPUT_READING_VTBL,
+        lp_vtbl: game_input_reading_vtbl(),
         refcount: AtomicU32::new(1),
         timestamp_us: PROCESS_START.elapsed().as_micros() as u64,
         gamepad,
@@ -450,30 +450,38 @@ unsafe extern "win64" fn gi_set_focus_policy(this: *mut c_void, policy: u32) {
     obj.focus_policy.store(policy, Ordering::Relaxed);
 }
 
-static GAME_INPUT_VTBL: IGameInputVtbl = IGameInputVtbl {
-    query_interface: gi_query_interface,
-    add_ref: gi_add_ref,
-    release: gi_release,
-    get_current_timestamp: gi_get_current_timestamp,
-    get_current_reading: gi_get_current_reading,
-    get_next_reading: gi_reading_not_found_4,
-    get_previous_reading: gi_reading_not_found_4,
-    get_temporal_reading: gi_get_temporal_reading,
-    register_reading_callback: gi_register_reading_cb,
-    register_device_callback: gi_register_device_cb,
-    register_system_button_callback: gi_register_sysbtn_cb,
-    register_keyboard_layout_callback: gi_register_kbd_cb,
-    stop_callback: gi_stop_callback,
-    unregister_callback: gi_unregister_callback,
-    create_dispatcher: gi_create_dispatcher,
-    create_aggregate_device: gi_create_aggregate_device,
-    find_device_from_id: gi_find_device,
-    find_device_from_object: gi_find_device_handle_wrap,
-    find_device_from_platform_handle: gi_find_device_handle,
-    find_device_from_platform_string: gi_find_device_wstr,
-    enable_oem_device_support: gi_enable_oem_device_support,
-    set_focus_policy: gi_set_focus_policy,
-};
+fn game_input_vtbl() -> &'static IGameInputVtbl {
+    static VTBL: std::sync::OnceLock<IGameInputVtbl> = std::sync::OnceLock::new();
+    VTBL.get_or_init(|| {
+        let mut v = IGameInputVtbl {
+            query_interface: gi_query_interface,
+            add_ref: gi_add_ref,
+            release: gi_release,
+            get_current_timestamp: gi_get_current_timestamp,
+            get_current_reading: gi_get_current_reading,
+            get_next_reading: gi_reading_not_found_4,
+            get_previous_reading: gi_reading_not_found_4,
+            get_temporal_reading: gi_get_temporal_reading,
+            register_reading_callback: gi_register_reading_cb,
+            register_device_callback: gi_register_device_cb,
+            register_system_button_callback: gi_register_sysbtn_cb,
+            register_keyboard_layout_callback: gi_register_kbd_cb,
+            stop_callback: gi_stop_callback,
+            unregister_callback: gi_unregister_callback,
+            create_dispatcher: gi_create_dispatcher,
+            create_aggregate_device: gi_create_aggregate_device,
+            find_device_from_id: gi_find_device,
+            find_device_from_object: gi_find_device_handle_wrap,
+            find_device_from_platform_handle: gi_find_device_handle,
+            find_device_from_platform_string: gi_find_device_wstr,
+            enable_oem_device_support: gi_enable_oem_device_support,
+            set_focus_policy: gi_set_focus_policy,
+        };
+        // SAFETY: `IGameInputVtbl` is a `#[repr(C)]` struct of fn pointers.
+        unsafe { crate::tls_bridge::wrap_vtbl_slots(&mut v) };
+        v
+    })
+}
 
 unsafe extern "win64" fn gi_find_device_handle_wrap(
     this: *mut c_void,
@@ -593,33 +601,41 @@ unsafe extern "win64" fn gir_get_gamepad_state(
     true
 }
 
-static GAME_INPUT_READING_VTBL: IGameInputReadingVtbl = IGameInputReadingVtbl {
-    query_interface: gir_query_interface,
-    add_ref: gir_add_ref,
-    release: gir_release,
-    get_input_kind: gir_get_input_kind,
-    get_sequence_number: gir_get_sequence_number,
-    get_timestamp: gir_get_timestamp,
-    get_device: gir_get_device,
-    get_raw_report: gir_get_raw_report,
-    get_controller_axis_count: gir_ret_zero_u32,
-    get_controller_axis_state: gir_ret_zero_state,
-    get_controller_button_count: gir_ret_zero_u32,
-    get_controller_button_state: gir_ret_zero_btn,
-    get_controller_switch_count: gir_ret_zero_u32,
-    get_controller_switch_state: gir_ret_zero_sw,
-    get_key_count: gir_ret_zero_u32,
-    get_key_state: gir_ret_zero_u8,
-    get_mouse_state: gir_ret_false,
-    get_touch_count: gir_ret_zero_u32,
-    get_touch_state: gir_ret_zero_u8,
-    get_motion_state: gir_ret_false,
-    get_arcade_stick_state: gir_ret_false,
-    get_flight_stick_state: gir_ret_false,
-    get_gamepad_state: gir_get_gamepad_state,
-    get_racing_wheel_state: gir_ret_false,
-    get_ui_navigation_state: gir_ret_false,
-};
+fn game_input_reading_vtbl() -> &'static IGameInputReadingVtbl {
+    static VTBL: std::sync::OnceLock<IGameInputReadingVtbl> = std::sync::OnceLock::new();
+    VTBL.get_or_init(|| {
+        let mut v = IGameInputReadingVtbl {
+            query_interface: gir_query_interface,
+            add_ref: gir_add_ref,
+            release: gir_release,
+            get_input_kind: gir_get_input_kind,
+            get_sequence_number: gir_get_sequence_number,
+            get_timestamp: gir_get_timestamp,
+            get_device: gir_get_device,
+            get_raw_report: gir_get_raw_report,
+            get_controller_axis_count: gir_ret_zero_u32,
+            get_controller_axis_state: gir_ret_zero_state,
+            get_controller_button_count: gir_ret_zero_u32,
+            get_controller_button_state: gir_ret_zero_btn,
+            get_controller_switch_count: gir_ret_zero_u32,
+            get_controller_switch_state: gir_ret_zero_sw,
+            get_key_count: gir_ret_zero_u32,
+            get_key_state: gir_ret_zero_u8,
+            get_mouse_state: gir_ret_false,
+            get_touch_count: gir_ret_zero_u32,
+            get_touch_state: gir_ret_zero_u8,
+            get_motion_state: gir_ret_false,
+            get_arcade_stick_state: gir_ret_false,
+            get_flight_stick_state: gir_ret_false,
+            get_gamepad_state: gir_get_gamepad_state,
+            get_racing_wheel_state: gir_ret_false,
+            get_ui_navigation_state: gir_ret_false,
+        };
+        // SAFETY: `IGameInputReadingVtbl` is a `#[repr(C)]` struct of fn pointers.
+        unsafe { crate::tls_bridge::wrap_vtbl_slots(&mut v) };
+        v
+    })
+}
 
 /// Win64 ABI thunk for `gameinput.dll!GameInputCreate` (also exported as `Ordinal(#1)`).
 ///
@@ -631,7 +647,7 @@ pub unsafe extern "win64" fn win64_game_input_create(game_input: *mut *mut c_voi
         return E_POINTER;
     }
     let obj = Box::new(GameInputObject {
-        lp_vtbl: &GAME_INPUT_VTBL,
+        lp_vtbl: game_input_vtbl(),
         refcount: AtomicU32::new(1),
         focus_policy: AtomicU32::new(0),
         registered_tokens: Mutex::new(HashSet::new()),
@@ -1138,13 +1154,21 @@ unsafe extern "win64" fn blob_get_buffer_size(this: *mut c_void) -> usize {
     obj.data.len()
 }
 
-static D3D_BLOB_VTBL: ID3DBlobVtbl = ID3DBlobVtbl {
-    query_interface: blob_query_interface,
-    add_ref: blob_add_ref,
-    release: blob_release,
-    get_buffer_pointer: blob_get_buffer_pointer,
-    get_buffer_size: blob_get_buffer_size,
-};
+fn d3d_blob_vtbl() -> &'static ID3DBlobVtbl {
+    static VTBL: std::sync::OnceLock<ID3DBlobVtbl> = std::sync::OnceLock::new();
+    VTBL.get_or_init(|| {
+        let mut v = ID3DBlobVtbl {
+            query_interface: blob_query_interface,
+            add_ref: blob_add_ref,
+            release: blob_release,
+            get_buffer_pointer: blob_get_buffer_pointer,
+            get_buffer_size: blob_get_buffer_size,
+        };
+        // SAFETY: `ID3DBlobVtbl` is a `#[repr(C)]` struct of fn pointers.
+        unsafe { crate::tls_bridge::wrap_vtbl_slots(&mut v) };
+        v
+    })
+}
 
 unsafe extern "win64" fn win64_d3d12_xbox_create_device(
     _adapter: *mut c_void,
@@ -1186,7 +1210,7 @@ unsafe extern "win64" fn win64_d3d12_serialize_versioned_root_signature(
     bytes[0..4].copy_from_slice(b"DXBC");
     bytes[24..28].copy_from_slice(&32u32.to_le_bytes());
     let obj = Box::new(D3DBlobObject {
-        lp_vtbl: &D3D_BLOB_VTBL,
+        lp_vtbl: d3d_blob_vtbl(),
         refcount: AtomicU32::new(1),
         data: bytes,
     });
@@ -1494,19 +1518,27 @@ unsafe extern "win64" fn xg_copy_subresource(
     E_NOTIMPL
 }
 
-static XG_COMPUTER_VTBL: IXGTextureAddressComputerVtbl = IXGTextureAddressComputerVtbl {
-    query_interface: xg_query_interface,
-    add_ref: xg_add_ref,
-    release: xg_release,
-    get_resource_layout: xg_get_resource_layout,
-    get_resource_size_bytes: xg_get_resource_size_bytes,
-    get_resource_base_alignment_bytes: xg_get_resource_base_alignment_bytes,
-    get_mip_level_offset_bytes: xg_get_mip_level_offset_bytes,
-    get_texel_element_offset_bytes: xg_get_texel_element_offset_bytes,
-    get_texel_coordinate: xg_get_texel_coordinate,
-    copy_into_subresource: xg_copy_subresource,
-    copy_from_subresource: xg_copy_subresource,
-};
+fn xg_computer_vtbl() -> &'static IXGTextureAddressComputerVtbl {
+    static VTBL: std::sync::OnceLock<IXGTextureAddressComputerVtbl> = std::sync::OnceLock::new();
+    VTBL.get_or_init(|| {
+        let mut v = IXGTextureAddressComputerVtbl {
+            query_interface: xg_query_interface,
+            add_ref: xg_add_ref,
+            release: xg_release,
+            get_resource_layout: xg_get_resource_layout,
+            get_resource_size_bytes: xg_get_resource_size_bytes,
+            get_resource_base_alignment_bytes: xg_get_resource_base_alignment_bytes,
+            get_mip_level_offset_bytes: xg_get_mip_level_offset_bytes,
+            get_texel_element_offset_bytes: xg_get_texel_element_offset_bytes,
+            get_texel_coordinate: xg_get_texel_coordinate,
+            copy_into_subresource: xg_copy_subresource,
+            copy_from_subresource: xg_copy_subresource,
+        };
+        // SAFETY: `IXGTextureAddressComputerVtbl` is a `#[repr(C)]` struct of fn pointers.
+        unsafe { crate::tls_bridge::wrap_vtbl_slots(&mut v) };
+        v
+    })
+}
 
 unsafe extern "win64" fn win64_xg_create_texture_computer(
     desc: *const XGResourceDesc,
@@ -1518,7 +1550,7 @@ unsafe extern "win64" fn win64_xg_create_texture_computer(
     // SAFETY: `desc` is non-null.
     let d = unsafe { *desc };
     let obj = Box::new(XGTextureComputerObject {
-        lp_vtbl: &XG_COMPUTER_VTBL,
+        lp_vtbl: xg_computer_vtbl(),
         refcount: AtomicU32::new(1),
         desc: d,
     });

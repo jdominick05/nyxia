@@ -1411,6 +1411,7 @@ unsafe extern "win64" fn win64_raise_exception(
         // SAFETY: Registered VEH handler follows `LONG NTAPI (*PVECTORED_EXCEPTION_HANDLER)(PEXCEPTION_POINTERS)`.
         let handler: unsafe extern "win64" fn(*mut ExceptionPointers) -> i32 =
             unsafe { std::mem::transmute(addr) };
+        let _exec_scope = crate::tls_bridge::GuestTlsExecScope::enter();
         let disposition = unsafe { handler(&mut ptrs) };
         if disposition == -1 || disposition == 1 {
             // EXCEPTION_CONTINUE_EXECUTION (-1) or EXCEPTION_EXECUTE_HANDLER (1)
@@ -2490,6 +2491,7 @@ unsafe extern "win64" fn win64_init_once_execute_once(
                         *mut c_void,
                         *mut *mut c_void,
                     ) -> i32 = unsafe { std::mem::transmute(init_fn) };
+                    let _exec_scope = crate::tls_bridge::GuestTlsExecScope::enter();
                     unsafe { f(init_once, parameter, &mut out_ctx) }
                 } else {
                     1

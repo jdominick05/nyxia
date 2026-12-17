@@ -150,6 +150,7 @@ pub extern "win64" fn win64_submit_threadpool_work(pwk: usize) {
             // SAFETY: `state.callback` is a guest `PTP_WORK_CALLBACK`.
             let cb: unsafe extern "win64" fn(usize, usize, usize) =
                 unsafe { std::mem::transmute(state.callback) };
+            let _exec_scope = crate::tls_bridge::GuestTlsExecScope::enter();
             unsafe { cb(0, state.context, state.handle) };
         }
         let mut count = state.in_flight.lock().unwrap_or_else(|e| e.into_inner());
@@ -279,6 +280,7 @@ pub unsafe extern "win64" fn win64_set_threadpool_timer(
                     // SAFETY: `state.callback` is a guest `PTP_TIMER_CALLBACK`.
                     let cb: unsafe extern "win64" fn(usize, usize, usize) =
                         unsafe { std::mem::transmute(state.callback) };
+                    let _exec_scope = crate::tls_bridge::GuestTlsExecScope::enter();
                     unsafe { cb(0, state.context, state.handle) };
                 }
                 {
@@ -438,6 +440,7 @@ pub unsafe extern "win64" fn win64_set_threadpool_wait(
             // SAFETY: `state.callback` is a guest `PTP_WAIT_CALLBACK`.
             let cb: unsafe extern "win64" fn(usize, usize, usize, u32) =
                 unsafe { std::mem::transmute(state.callback) };
+            let _exec_scope = crate::tls_bridge::GuestTlsExecScope::enter();
             unsafe { cb(0, state.context, state.handle, wait_result) };
         }
         let mut count = state.in_flight.lock().unwrap_or_else(|e| e.into_inner());
@@ -512,6 +515,7 @@ pub extern "win64" fn win64_queue_user_work_item(
         let _worker_ctx = parent_ctx.as_ref().map(WorkerContextGuard::enter);
         // SAFETY: `function` is a guest `LPTHREAD_START_ROUTINE`.
         let cb: unsafe extern "win64" fn(usize) -> u32 = unsafe { std::mem::transmute(function) };
+        let _exec_scope = crate::tls_bridge::GuestTlsExecScope::enter();
         let _ = unsafe { cb(context) };
     });
     set_last_error(ERROR_SUCCESS);
