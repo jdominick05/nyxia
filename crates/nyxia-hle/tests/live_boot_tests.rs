@@ -2012,11 +2012,10 @@ fn windows_x64_slot0_seh_unwinds_through_bridge_to_guest_handler() {
     //   0x100A: xor eax, eax           (2B)  -- not reached if SEH unwinds
     //   0x100C: add rsp, 0x28          (4B)
     //   0x1010: ret                    (1B)
-    //   0x1011: add rsp, 0x28          (4B)  -- landing_pad (rax already set by RtlUnwind)
-    //   0x1015: ret                    (1B)
+    //   0x1011: landing_pad (reads gs:[0x58][0][0], adds to rax, add rsp 0x28, ret)
     let entry_rva = 0x1000u32;
     let landing_rva = 0x1011u32;
-    let handler_rva = 0x1020u32;
+    let handler_rva = 0x1030u32;
 
     let mut code = Vec::new();
     code.extend_from_slice(&[0x48, 0x83, 0xEC, 0x28]); // sub rsp, 0x28
@@ -2024,19 +2023,30 @@ fn windows_x64_slot0_seh_unwinds_through_bridge_to_guest_handler() {
     code.extend_from_slice(&[0xFF, 0x15]);
     code.extend_from_slice(&((raise_iat_rva as i32) - (call_next_ip as i32)).to_le_bytes());
     code.extend_from_slice(&[0x31, 0xC0, 0x48, 0x83, 0xC4, 0x28, 0xC3]);
-    // landing_pad (0x1011):
+    // landing_pad (0x1011): verify gs:[0x58] is guest_tls_ptr during unwind-phase landing!
+    code.extend_from_slice(&[0x65, 0x4C, 0x8B, 0x14, 0x25, 0x58, 0x00, 0x00, 0x00]); // mov r10, gs:[0x58]
+    code.extend_from_slice(&[0x4D, 0x8B, 0x12]); // mov r10, [r10]
+    code.extend_from_slice(&[0x41, 0x8B, 0x0A]); // mov ecx, [r10]
+    code.extend_from_slice(&[0x48, 0x01, 0xC8]); // add rax, rcx
     code.extend_from_slice(&[0x48, 0x83, 0xC4, 0x28, 0xC3]);
-    // Pad to 0x1020:
+    // Pad to 0x1030:
     while code.len() < (handler_rva - entry_rva) as usize {
         code.push(0xCC);
     }
     // Guest SEH handler (rcx=ExceptionRecord, rdx=EstablisherFrame, r8=ContextRecord, r9=DispatcherContext):
-    //   if *(u32*)rcx == 0xE000_5E40 {
+    //   if *(u32*)rcx == 0xE000_5E40 && gs:[0x58][0][0] == 0x5E40_0001 {
     //       RtlUnwind(EstablisherFrame, ImageBase + landing_rva, ExceptionRecord, 0x5E40_C0DE);
     //   }
     //   return 1; // ExceptionContinueSearch
     code.extend_from_slice(&[0x81, 0x39]); // cmp dword ptr [rcx], imm32
     code.extend_from_slice(&0xE000_5E40u32.to_le_bytes());
+    code.extend_from_slice(&[0x74, 0x06]); // je +6
+    code.extend_from_slice(&[0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3]); // mov eax, 1; ret
+    // Verify gs:[0x58][0][0] == 0x5E40_0001 during search phase:
+    code.extend_from_slice(&[0x65, 0x4C, 0x8B, 0x14, 0x25, 0x58, 0x00, 0x00, 0x00]); // mov r10, gs:[0x58]
+    code.extend_from_slice(&[0x4D, 0x8B, 0x12]); // mov r10, [r10]
+    code.extend_from_slice(&[0x41, 0x81, 0x3A]); // cmp dword ptr [r10], imm32
+    code.extend_from_slice(&0x5E40_0001u32.to_le_bytes());
     code.extend_from_slice(&[0x74, 0x06]); // je +6
     code.extend_from_slice(&[0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3]); // mov eax, 1; ret
     code.extend_from_slice(&[0x48, 0x83, 0xEC, 0x28]); // sub rsp, 0x28
@@ -2094,7 +2104,7 @@ fn windows_x64_slot0_seh_unwinds_through_bridge_to_guest_handler() {
     let _kernel_guard = KernelContext::enter(&ctx);
     let entry_img = unsafe { ctx.load_module("seh_app.exe", None).unwrap() };
     let val = unsafe { entry_img.call_entry_u64(0).unwrap() };
-    assert_eq!(val, 0x5E40_C0DE);
+    assert_eq!(val, 0x5E40_C0DEu64 + 0x5E40_0001u64);
 
     unsafe { ctx.unload_modules() };
 }

@@ -1,4 +1,4 @@
-//! Win64 zero-stack-shift Slot-0 static TLS trampoline bridge.
+//! Win64 `.seh_proc` Slot-0 static TLS trampoline bridge.
 //!
 //! Xbox Series X|S / Win64 primary executables compiled with Local-Exec static TLS
 //! read `gs:[0x58][0]` directly (`mov rax, gs:[0x58]; mov rax, [rax]`) without
@@ -9,13 +9,13 @@
 //! - Entering guest code via [`GuestTlsExecScope`] switches `gs:[0x58]` to
 //!   `guest_tls_ptr` (`in_guest == 1`), where `guest_tls_ptr[0]` is the primary
 //!   executable's static TLS block and `guest_tls_ptr[1..]` are guest DLLs.
-//! - Every host HLE export address handed to guest code (via IAT, delay-IAT, or
-//!   `GetProcAddress`) is wrapped in a 24-byte `RX` stub that tail-calls
-//!   `nyxia_guest_to_host_bridge` with zero stack shift, preserving all Win64
-//!   register and stack arguments (`[rsp + 0x28]`, etc.), swapping `gs:[0x58]`
-//!   back to `host_tls_ptr`, and rewriting `[rsp]` to `nyxia_host_to_guest_return`
-//!   so returning to the guest restores `guest_tls_ptr` without touching `rax` or
-//!   `xmm0`.
+//! - Every host HLE export address (and `nyxia-hle` COM vtable slot) handed to
+//!   guest code is wrapped in a 24-byte `RX` stub that tail-jumps to
+//!   `nyxia_guest_to_host_bridge`, a `.seh_proc` Win64 frame that preserves the
+//!   real guest return address on the stack, copies up to 6 stack arguments
+//!   (supporting up to 10-argument Win64 calls), switches `gs:[0x58]` to
+//!   `host_tls_ptr`, calls the target, and restores `guest_tls_ptr` on return
+//!   (or during SEH unwinding via `nyxia_bridge_seh_handler`).
 
 /// Returns `true` if the Win64 Slot-0 TLS trampoline bridge is available on this
 /// target and successfully reserved an inline TEB TLS slot (`slot < 64`).
@@ -76,8 +76,8 @@ pub(crate) unsafe fn wrap_vtbl_slots<T>(vtbl: &mut T) {
 
 /// RAII scope that activates the calling thread's guest `gs:[0x58]` table
 /// (`guest_tls_ptr`) immediately before jumping from host Rust into guest
-/// x86-64 code, and restores `host_tls_ptr` (plus `ret_sp`) on drop — including
-/// when `ExitProcess` unwinds via `longjmp`.
+/// x86-64 code, and restores `host_tls_ptr` on drop — including when
+/// `ExitProcess` unwinds via `longjmp`.
 pub struct GuestTlsExecScope {
     #[cfg(all(windows, target_arch = "x86_64"))]
     frame: *mut win64::ThreadTlsSwapFrame,
@@ -202,9 +202,35 @@ pub(crate) mod win64 {
         }
     }
 
+    /// SEH exception/unwind handler for `nyxia_guest_to_host_bridge` so that both
+    /// search-phase guest SEH filters/handlers and unwind-phase landing pads
+    /// execute with `gs:[0x58] == guest_tls_ptr` and `in_guest == 1`.
+    #[unsafe(no_mangle)]
+    unsafe extern "system" fn nyxia_bridge_seh_handler(
+        _exception_record: *mut c_void,
+        _establisher_frame: *mut c_void,
+        _context_record: *mut c_void,
+        _dispatcher_context: *mut c_void,
+    ) -> i32 {
+        let frame = current_thread_swap_frame();
+        if !frame.is_null() {
+            // SAFETY: `frame` is valid on the current thread and `guest_tls_ptr` is
+            // non-null while a guest TLS guard is active.
+            unsafe {
+                if !(*frame).guest_tls_ptr.is_null() {
+                    (*frame).in_guest = 1;
+                    crate::tls::write_gs_tls_pointer((*frame).guest_tls_ptr);
+                }
+            }
+        }
+        // ExceptionContinueSearch (1)
+        1
+    }
+
     core::arch::global_asm!(
         ".globl nyxia_guest_to_host_bridge",
         ".seh_proc nyxia_guest_to_host_bridge",
+        ".seh_handler nyxia_bridge_seh_handler, @except, @unwind",
         "nyxia_guest_to_host_bridge:",
         "    sub rsp, 0x58",
         "    .seh_stackalloc 0x58",
@@ -420,11 +446,10 @@ pub(crate) mod win64 {
             slab.used += STUB_SIZE;
 
             let stub_addr = stub_ptr as usize;
-            self.map.insert(real_addr, stub_addr);
-
-            if seal_immediately {
-                self.seal_active_slab();
+            if seal_immediately && !self.seal_active_slab() {
+                return real_addr;
             }
+            self.map.insert(real_addr, stub_addr);
             stub_addr
         }
 
@@ -472,12 +497,24 @@ pub(crate) mod win64 {
         }
         let pool = TRAMPOLINE_POOL.get_or_init(|| Mutex::new(TrampolinePool::new()));
         let mut guard = pool.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pending: Vec<(&mut usize, usize)> = Vec::new();
         for addr in addrs {
             if *addr != 0 {
-                *addr = guard.get_or_alloc_stub(*addr, false);
+                let real = *addr;
+                let stub = guard.get_or_alloc_stub(real, false);
+                if stub != real {
+                    *addr = stub;
+                    pending.push((addr, real));
+                }
             }
         }
-        guard.seal_active_slab();
+        if !guard.seal_active_slab() {
+            // Roll back map entries and caller slots for stubs on the unsealed RW slab.
+            for (addr, real) in pending {
+                guard.map.remove(&real);
+                *addr = real;
+            }
+        }
     }
 }
 
