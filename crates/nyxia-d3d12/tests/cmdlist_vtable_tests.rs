@@ -171,8 +171,9 @@ fn vtable_layout_matches_public_graphics_command_list_prefix() {
         );
     }
 
+    // Optimized/release links may fold identical void no-op public stubs (ICF), so public
+    // slots are validated by layout, field mapping, and behavior rather than unique addresses.
     let public: HashSet<usize> = (0..60).map(|slot| unsafe { *vtbl.add(slot) }).collect();
-    assert_eq!(public.len(), 60);
     let discovery: HashSet<usize> = (0..XBOX_CMDLIST_EXT_SLOT_COUNT)
         .map(|i| unsafe { *vtbl.add(XBOX_CMDLIST_EXT_BASE_SLOT as usize + i) })
         .collect();
@@ -884,8 +885,9 @@ fn xbox_discovery_region_is_safe_bounded_e_notimpl() {
     let cl = new_direct_list();
     let dvt = unsafe { &*cl.vtbl };
     let vtbl = unsafe { *(cl.as_void_ptr() as *const *const usize) };
+    // Identical public no-op stubs may be ICF-folded in release; do not require 60 unique
+    // public addresses. Every public slot is still checked non-null and field-mapped above.
     let public: HashSet<usize> = (0..60).map(|slot| unsafe { *vtbl.add(slot) }).collect();
-    assert_eq!(public.len(), 60);
 
     type XboxSlotFn = unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> i32;
     let mut seen = HashSet::new();
