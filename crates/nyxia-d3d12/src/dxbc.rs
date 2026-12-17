@@ -1299,7 +1299,10 @@ fn emit_spirv(
                     at_dwords += 4;
                     cbv_sources.insert(*shader_register, CbvSource::RootDescriptor { member_idx });
                 }
-                RootParamMeta::Srv { .. } | RootParamMeta::Uav { .. } => {
+                RootParamMeta::Srv { .. }
+                | RootParamMeta::Uav { .. }
+                | RootParamMeta::ResourceHeap
+                | RootParamMeta::SamplerHeap => {
                     at_dwords = at_dwords.next_multiple_of(4);
                     pc_member_types.push(ty_v4u32);
                     pc_member_offsets.push(at_dwords * 4);
