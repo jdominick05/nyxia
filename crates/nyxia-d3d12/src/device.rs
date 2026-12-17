@@ -254,17 +254,22 @@ pub struct ID3D12DeviceVtbl {
         D3D12_CPU_DESCRIPTOR_HANDLE,
         u32,
     ),
-    /// `ID3D12Device::GetResourceAllocationInfo` (slot 25).
-    pub get_resource_allocation_info: unsafe extern "win64" fn(
+    /// `ID3D12Device::GetResourceAllocationInfo` (slot 25, MSVC instance sret: `this`, `result`, ...).
+    pub get_resource_allocation_info:
+        unsafe extern "win64" fn(
+            *mut c_void,
+            *mut D3D12_RESOURCE_ALLOCATION_INFO,
+            u32,
+            u32,
+            *const D3D12_RESOURCE_DESC,
+        ) -> *mut D3D12_RESOURCE_ALLOCATION_INFO,
+    /// `ID3D12Device::GetCustomHeapProperties` (slot 26, MSVC instance sret: `this`, `result`, ...).
+    pub get_custom_heap_properties: unsafe extern "win64" fn(
         *mut c_void,
+        *mut D3D12_HEAP_PROPERTIES,
         u32,
-        u32,
-        *const D3D12_RESOURCE_DESC,
-    )
-        -> D3D12_RESOURCE_ALLOCATION_INFO,
-    /// `ID3D12Device::GetCustomHeapProperties` (slot 26).
-    pub get_custom_heap_properties:
-        unsafe extern "win64" fn(*mut c_void, u32, D3D12_HEAP_TYPE) -> D3D12_HEAP_PROPERTIES,
+        D3D12_HEAP_TYPE,
+    ) -> *mut D3D12_HEAP_PROPERTIES,
     /// `ID3D12Device::CreateCommittedResource` (slot 27).
     pub create_committed_resource: unsafe extern "win64" fn(
         *mut c_void,
@@ -385,15 +390,16 @@ pub struct ID3D12DeviceVtbl {
     /// `ID3D12Device4::CreateReservedResource1` (slot 55, `E_NOTIMPL` stub).
     pub create_reserved_resource1:
         unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> HRESULT,
-    /// `ID3D12Device4::GetResourceAllocationInfo1` (slot 56, sentinel `{u64::MAX, 0}`).
-    pub get_resource_allocation_info1: unsafe extern "win64" fn(
-        *mut c_void,
-        u32,
-        u32,
-        *const c_void,
-        *mut c_void,
-    )
-        -> D3D12_RESOURCE_ALLOCATION_INFO,
+    /// `ID3D12Device4::GetResourceAllocationInfo1` (slot 56, MSVC instance sret sentinel `{u64::MAX, 0}`).
+    pub get_resource_allocation_info1:
+        unsafe extern "win64" fn(
+            *mut c_void,
+            *mut D3D12_RESOURCE_ALLOCATION_INFO,
+            u32,
+            u32,
+            *const D3D12_RESOURCE_DESC,
+            *mut c_void,
+        ) -> *mut D3D12_RESOURCE_ALLOCATION_INFO,
     /// `ID3D12Device5::CreateLifetimeTracker` (slot 57, `E_NOTIMPL` stub).
     pub create_lifetime_tracker:
         unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> HRESULT,
@@ -423,15 +429,16 @@ pub struct ID3D12DeviceVtbl {
     /// `ID3D12Device7::CreateProtectedResourceSession1` (slot 67, `E_NOTIMPL` stub).
     pub create_protected_resource_session1:
         unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> HRESULT,
-    /// `ID3D12Device8::GetResourceAllocationInfo2` (slot 68, sentinel `{u64::MAX, 0}`).
-    pub get_resource_allocation_info2: unsafe extern "win64" fn(
-        *mut c_void,
-        u32,
-        u32,
-        *const c_void,
-        *mut c_void,
-    )
-        -> D3D12_RESOURCE_ALLOCATION_INFO,
+    /// `ID3D12Device8::GetResourceAllocationInfo2` (slot 68, MSVC instance sret sentinel `{u64::MAX, 0}`).
+    pub get_resource_allocation_info2:
+        unsafe extern "win64" fn(
+            *mut c_void,
+            *mut D3D12_RESOURCE_ALLOCATION_INFO,
+            u32,
+            u32,
+            *const c_void,
+            *mut c_void,
+        ) -> *mut D3D12_RESOURCE_ALLOCATION_INFO,
     /// `ID3D12Device8::CreateCommittedResource2` (slot 69, `E_NOTIMPL` stub).
     pub create_committed_resource2:
         unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> HRESULT,
@@ -2008,18 +2015,30 @@ unsafe extern "win64" fn dev_create_placed_resource(
     return_com_interface(res, riid, ppv_resource)
 }
 
+/// `ID3D12Device::GetResourceAllocationInfo` (slot 25) with MSVC x64 instance-method sret:
+/// `rcx = this`, `rdx = result`, `r8d = visible_mask`, `r9d = num_resource_descs`, and
+/// `resource_descs` on the stack. The aggregate is written only through a non-null `result`, which
+/// is returned in `rax`; `result` is never confused with `this`.
 unsafe extern "win64" fn dev_get_resource_allocation_info(
     this: *mut c_void,
+    result: *mut D3D12_RESOURCE_ALLOCATION_INFO,
     _visible_mask: u32,
     num_resource_descs: u32,
     resource_descs: *const D3D12_RESOURCE_DESC,
-) -> D3D12_RESOURCE_ALLOCATION_INFO {
+) -> *mut D3D12_RESOURCE_ALLOCATION_INFO {
     trace_device_slot(25, "GetResourceAllocationInfo", this);
+    if result.is_null() {
+        return std::ptr::null_mut();
+    }
     let Some(dev) = (unsafe { ID3D12Device::from_raw(this) }) else {
-        return D3D12_RESOURCE_ALLOCATION_INFO::default();
+        // SAFETY: `result` was checked non-null and is caller-provided writable out storage.
+        unsafe { *result = D3D12_RESOURCE_ALLOCATION_INFO::default() };
+        return result;
     };
     if num_resource_descs == 0 || resource_descs.is_null() {
-        return D3D12_RESOURCE_ALLOCATION_INFO::default();
+        // SAFETY: `result` was checked non-null and is caller-provided writable out storage.
+        unsafe { *result = D3D12_RESOURCE_ALLOCATION_INFO::default() };
+        return result;
     }
     // SAFETY: Caller guarantees `num_resource_descs` valid elements at `resource_descs`.
     let descs = unsafe { std::slice::from_raw_parts(resource_descs, num_resource_descs as usize) };
@@ -2049,10 +2068,14 @@ unsafe extern "win64" fn dev_get_resource_allocation_info(
                     alignment: rd.alignment.max(MemoryHeapDesc::DEFAULT_ALIGNMENT),
                 }),
             Err(_) => {
-                return D3D12_RESOURCE_ALLOCATION_INFO {
-                    size_in_bytes: u64::MAX,
-                    alignment: 0,
-                };
+                // SAFETY: `result` was checked non-null and is caller-provided writable out storage.
+                unsafe {
+                    *result = D3D12_RESOURCE_ALLOCATION_INFO {
+                        size_in_bytes: u64::MAX,
+                        alignment: 0,
+                    };
+                }
+                return result;
             }
         };
         let align = req.alignment.max(1);
@@ -2060,10 +2083,14 @@ unsafe extern "win64" fn dev_get_resource_allocation_info(
         let aligned_offset = (total_size + align - 1) & !(align - 1);
         total_size = aligned_offset.saturating_add(req.size);
     }
-    D3D12_RESOURCE_ALLOCATION_INFO {
-        size_in_bytes: total_size,
-        alignment: max_align,
+    // SAFETY: `result` was checked non-null and is caller-provided writable out storage.
+    unsafe {
+        *result = D3D12_RESOURCE_ALLOCATION_INFO {
+            size_in_bytes: total_size,
+            alignment: max_align,
+        };
     }
+    result
 }
 
 unsafe extern "win64" fn dev_get_copyable_footprints(

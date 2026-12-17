@@ -1,8 +1,10 @@
 //! New public `ID3D12Device`..`ID3D12Device11` vtable stubs (slots 23..=79).
 //!
 //! Every function here is a clean-room, argument-safe refusal or minimal value stub for a public
-//! Windows SDK `um/d3d12.h` method that was absent from the compressed 29-slot table. None of
-//! these functions dereference a pointer argument; each emits a first-hit slot trace on entry.
+//! Windows SDK `um/d3d12.h` method that was absent from the compressed 29-slot table. No function
+//! reads through an unvalidated pointer argument; each emits a first-hit slot trace on entry.
+//! Struct-returning slots write only through their explicit, non-null-checked MSVC instance-method
+//! sret `result` pointer (`rcx = this`, `rdx = result`) and return that pointer in `rax`.
 
 use std::ffi::c_void;
 
@@ -12,6 +14,7 @@ use crate::trace::trace_device_slot;
 use crate::types::{
     D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE, D3D12_HEAP_TYPE_DEFAULT,
     D3D12_HEAP_TYPE_READBACK, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_ALLOCATION_INFO,
+    D3D12_RESOURCE_DESC,
 };
 
 macro_rules! hresult_notimpl_stub {
@@ -53,24 +56,36 @@ pub(crate) unsafe extern "win64" fn dev_copy_descriptors_simple(
 }
 
 /// `ID3D12Device::GetCustomHeapProperties` (slot 26): map UPLOAD/READBACK through, default others.
+///
+/// MSVC x64 instance-method sret: `rcx = this`, `rdx = result`, `r8d = node_mask`,
+/// `r9d = heap_type`; the aggregate is written only through a non-null `result`, which is also
+/// returned in `rax`.
 pub(crate) unsafe extern "win64" fn dev_get_custom_heap_properties(
     this: *mut c_void,
+    result: *mut D3D12_HEAP_PROPERTIES,
     node_mask: u32,
     heap_type: D3D12_HEAP_TYPE,
-) -> D3D12_HEAP_PROPERTIES {
+) -> *mut D3D12_HEAP_PROPERTIES {
     trace_device_slot(26, "GetCustomHeapProperties", this);
+    if result.is_null() {
+        return std::ptr::null_mut();
+    }
     let ty = match heap_type {
         D3D12_HEAP_TYPE_UPLOAD => D3D12_HEAP_TYPE_UPLOAD,
         D3D12_HEAP_TYPE_READBACK => D3D12_HEAP_TYPE_READBACK,
         _ => D3D12_HEAP_TYPE_DEFAULT,
     };
-    D3D12_HEAP_PROPERTIES {
-        ty,
-        cpu_page_property: 0,
-        memory_pool_preference: 0,
-        creation_node_mask: node_mask,
-        visible_node_mask: node_mask,
+    // SAFETY: `result` was checked non-null and is caller-provided writable out storage.
+    unsafe {
+        *result = D3D12_HEAP_PROPERTIES {
+            ty,
+            cpu_page_property: 0,
+            memory_pool_preference: 0,
+            creation_node_mask: node_mask,
+            visible_node_mask: node_mask,
+        };
     }
+    result
 }
 
 hresult_notimpl_stub!(dev_create_reserved_resource, 30, "CreateReservedResource");
@@ -151,18 +166,30 @@ hresult_notimpl_stub!(dev_create_heap1, 54, "CreateHeap1");
 hresult_notimpl_stub!(dev_create_reserved_resource1, 55, "CreateReservedResource1");
 
 /// `ID3D12Device4::GetResourceAllocationInfo1` (slot 56): invalid-desc sentinel, no out writes.
+///
+/// MSVC x64 instance-method sret: `rcx = this`, `rdx = result`, `r8d = visible_mask`,
+/// `r9d = num_resource_descs`, then stack `resource_descs` and `resource_allocation_info1`; the
+/// sentinel is written only through a non-null `result`, which is also returned in `rax`.
 pub(crate) unsafe extern "win64" fn dev_get_resource_allocation_info1(
     this: *mut c_void,
+    result: *mut D3D12_RESOURCE_ALLOCATION_INFO,
     _visible_mask: u32,
     _num_resource_descs: u32,
-    _resource_descs: *const c_void,
+    _resource_descs: *const D3D12_RESOURCE_DESC,
     _resource_allocation_info1: *mut c_void,
-) -> D3D12_RESOURCE_ALLOCATION_INFO {
+) -> *mut D3D12_RESOURCE_ALLOCATION_INFO {
     trace_device_slot(56, "GetResourceAllocationInfo1", this);
-    D3D12_RESOURCE_ALLOCATION_INFO {
-        size_in_bytes: u64::MAX,
-        alignment: 0,
+    if result.is_null() {
+        return std::ptr::null_mut();
     }
+    // SAFETY: `result` was checked non-null and is caller-provided writable out storage.
+    unsafe {
+        *result = D3D12_RESOURCE_ALLOCATION_INFO {
+            size_in_bytes: u64::MAX,
+            alignment: 0,
+        };
+    }
+    result
 }
 
 hresult_notimpl_stub!(dev_create_lifetime_tracker, 57, "CreateLifetimeTracker");
@@ -211,18 +238,30 @@ hresult_notimpl_stub!(
 );
 
 /// `ID3D12Device8::GetResourceAllocationInfo2` (slot 68): invalid-desc sentinel, no out writes.
+///
+/// MSVC x64 instance-method sret: `rcx = this`, `rdx = result`, `r8d = visible_mask`,
+/// `r9d = num_resource_descs`, then stack `resource_descs` and `resource_allocation_info1`; the
+/// sentinel is written only through a non-null `result`, which is also returned in `rax`.
 pub(crate) unsafe extern "win64" fn dev_get_resource_allocation_info2(
     this: *mut c_void,
+    result: *mut D3D12_RESOURCE_ALLOCATION_INFO,
     _visible_mask: u32,
     _num_resource_descs: u32,
     _resource_descs: *const c_void,
     _resource_allocation_info1: *mut c_void,
-) -> D3D12_RESOURCE_ALLOCATION_INFO {
+) -> *mut D3D12_RESOURCE_ALLOCATION_INFO {
     trace_device_slot(68, "GetResourceAllocationInfo2", this);
-    D3D12_RESOURCE_ALLOCATION_INFO {
-        size_in_bytes: u64::MAX,
-        alignment: 0,
+    if result.is_null() {
+        return std::ptr::null_mut();
     }
+    // SAFETY: `result` was checked non-null and is caller-provided writable out storage.
+    unsafe {
+        *result = D3D12_RESOURCE_ALLOCATION_INFO {
+            size_in_bytes: u64::MAX,
+            alignment: 0,
+        };
+    }
+    result
 }
 
 hresult_notimpl_stub!(

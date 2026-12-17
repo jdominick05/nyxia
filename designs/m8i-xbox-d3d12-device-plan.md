@@ -513,3 +513,21 @@ Expected outputs:
    - Next device boundary: either a `[nyxia-d3d12] ID3D12Device.slot[<n>] <MethodName>(this=0x...)` line for a public method/stub (e.g. `CheckFeatureSupport`, `CreateCommandQueue`, `CreateCommandQueue1`, `CreateShaderCacheSession`, `CreateSampler2`, etc.), or `[nyxia-d3d12] ID3D12DeviceX.ext_slot[<n>] (this=0x..., a1=0x..., a2=0x..., a3=0x...) -> hr=0x80004001 (E_NOTIMPL)` if the guest invokes an Xbox X extension method through the discovery region. A guest breakpoint/abort after `E_NOTIMPL` is still an observable boundary; what matters is the trace naming the slot/method and zero host/external faults.
    - Zero `[nyxia-veh] host/external fault` lines. Either guest exits or a flushed timeout report (`Status: TIMEOUT after ...`, thread summary/recent HLE calls) is produced without hanging.
 4. Report only a privacy-safe summary in the PR/issue comment (e.g., "Probe at `<head>`: `D3D12XboxCreateDevice -> S_OK` for `IID_ID3D12Device11`; `QueryInterface -> S_OK`; next traced device slot `<n>` returned `E_NOTIMPL`; zero host/external faults"). Do not paste raw logs, title/archive names, or machine paths. If an unknown Xbox IID or slot outside 80..143 is revealed, record only the public GUID/slot index in scratch notes for the next slice design.
+
+---
+
+## 10. Follow-up revision (PR #124 review): MSVC instance-method sret placement
+
+Pullfrog review found that the first implementation modeled slots 25, 26, 56, and 68 with
+Rust free-function aggregate returns (`fn(this, ...) -> Aggregate`). Under Rust's free-function
+`extern "win64"` ABI a hidden sret pointer is passed in `rcx` (shifting `this` to `rdx`), while
+an MSVC x64 C++ instance method returning a struct/union passes `rcx = this` and `rdx = hidden
+result pointer`, then normal arguments in `r8`/`r9`/stack. This revision models those four slots
+as `unsafe extern "win64" fn(this: *mut c_void, result: *mut Aggregate, args...) -> *mut Aggregate`:
+each implementation writes the computed aggregate or sentinel only through a non-null `result`
+pointer, never writes through `this`, returns `result` in `rax`, and returns null when `result`
+is null. Raw-slot tests dispatch slots 25, 26, 56, and 68 through guest-convention function
+pointers and assert the out buffer receives the expected value, the returned pointer equals the
+out buffer, and the device COM object header (vtable pointer and refcount) is unchanged with
+AddRef/Release still working before and after. Slot names, offsets, vtable size, and all other
+slot behavior are unchanged.
