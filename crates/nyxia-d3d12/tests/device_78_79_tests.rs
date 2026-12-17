@@ -1053,9 +1053,69 @@ fn sampler_desc2_layout_flags_and_conversion() {
     assert_eq!(ex.mip_filter, Filter::Linear);
     assert_eq!(ex.reduction, SamplerReduction::WeightedAverage);
     assert_eq!(ex.address_u, AddressMode::Wrap);
-    assert_eq!(ex.max_anisotropy, 4);
+    // Non-anisotropic filters normalize MaxAnisotropy to 1 in both conversions.
+    assert_eq!(ex.max_anisotropy, 1);
+    assert_eq!(d3d12_sampler_to_gantry(&legacy).max_anisotropy, 1);
     assert_eq!(ex.mip_lod_bias, -0.5);
     assert_eq!(ex.border, SamplerBorder::TransparentBlack);
+
+    // Public D3D12 semantics: MaxAnisotropy only applies to anisotropic filters.
+    // Every non-anisotropic family normalizes the guest field to 1.
+    for filter in [0x15u32, 0x80, 0x95, 0x100, 0x115, 0x180, 0x195] {
+        let non_aniso = D3D12_SAMPLER_DESC2 {
+            filter,
+            max_anisotropy: 16,
+            ..D3D12_SAMPLER_DESC2::default()
+        };
+        let ex = d3d12_sampler_desc2_to_gantry(&non_aniso)
+            .unwrap_or_else(|| panic!("non-anisotropic filter {filter:#x} must convert"));
+        assert_eq!(ex.max_anisotropy, 1, "filter {filter:#x}");
+        assert!(ex.to_legacy().is_none() || ex.to_legacy().unwrap().max_anisotropy == 1);
+        let legacy = D3D12_SAMPLER_DESC {
+            filter,
+            max_anisotropy: 16,
+            ..D3D12_SAMPLER_DESC::default()
+        };
+        assert_eq!(
+            d3d12_sampler_to_gantry(&legacy).max_anisotropy,
+            1,
+            "legacy filter {filter:#x}"
+        );
+    }
+    // "Regardless of the guest field": out-of-range values on non-anisotropic filters are ignored.
+    for max_anisotropy in [0u32, 17, 255] {
+        let non_aniso = D3D12_SAMPLER_DESC2 {
+            filter: 0x15,
+            max_anisotropy,
+            ..D3D12_SAMPLER_DESC2::default()
+        };
+        let ex = d3d12_sampler_desc2_to_gantry(&non_aniso)
+            .expect("non-anisotropic filter ignores MaxAnisotropy");
+        assert_eq!(ex.max_anisotropy, 1);
+    }
+    // Anisotropic filters preserve the guest value and agree with the legacy slot-22 helper.
+    for (filter, max_aniso, comparison_func, expected_compare) in [
+        (0x55u32, 8u32, 8u32, None),
+        (0xd5, 16, 4, Some(CompareOp::LessEqual)),
+    ] {
+        let aniso = D3D12_SAMPLER_DESC2 {
+            filter,
+            max_anisotropy: max_aniso,
+            comparison_func,
+            ..D3D12_SAMPLER_DESC2::default()
+        };
+        let ex = d3d12_sampler_desc2_to_gantry(&aniso).expect("valid anisotropic sampler");
+        assert_eq!(ex.max_anisotropy, max_aniso);
+        assert_eq!(ex.compare, expected_compare);
+        let legacy = D3D12_SAMPLER_DESC {
+            filter,
+            max_anisotropy: max_aniso,
+            comparison_func,
+            ..D3D12_SAMPLER_DESC::default()
+        };
+        assert_eq!(d3d12_sampler_to_gantry(&legacy).max_anisotropy, max_aniso);
+        assert_eq!(ex.to_legacy(), Some(d3d12_sampler_to_gantry(&legacy)));
+    }
 
     // Comparison filter 0x80 + comparison func 4 -> LessEqual.
     let comparison = D3D12_SAMPLER_DESC2 {
@@ -1080,10 +1140,12 @@ fn sampler_desc2_layout_flags_and_conversion() {
     assert_eq!(ex.compare, None);
     let max_filter = D3D12_SAMPLER_DESC2 {
         filter: 0x1d5,
+        max_anisotropy: 12,
         ..D3D12_SAMPLER_DESC2::default()
     };
     let ex = d3d12_sampler_desc2_to_gantry(&max_filter).expect("maximum aniso sampler");
     assert_eq!(ex.reduction, SamplerReduction::Max);
+    assert_eq!(ex.max_anisotropy, 12);
     assert_eq!(ex.min_filter, Filter::Linear);
     assert_eq!(ex.mag_filter, Filter::Linear);
     assert_eq!(ex.mip_filter, Filter::Linear);
@@ -1195,10 +1257,12 @@ fn sampler_desc2_layout_flags_and_conversion() {
             ..D3D12_SAMPLER_DESC2::default()
         },
         D3D12_SAMPLER_DESC2 {
+            filter: 0x55,
             max_anisotropy: 0,
             ..D3D12_SAMPLER_DESC2::default()
         },
         D3D12_SAMPLER_DESC2 {
+            filter: 0x55,
             max_anisotropy: 17,
             ..D3D12_SAMPLER_DESC2::default()
         },
@@ -2213,6 +2277,7 @@ fn create_sampler2_windows_success_descriptor_write() {
             max_lod: 8.0,
         };
         let expected = d3d12_sampler_to_gantry(&expected_legacy);
+        assert_eq!(expected.max_anisotropy, 1);
         {
             let slots = heap_entry.slots.read().unwrap();
             assert!(matches!(slots[0], CpuDescriptorSlot::Empty));
@@ -2734,10 +2799,12 @@ fn create_sampler2_validation_void_safety() {
                 ..desc2
             },
             D3D12_SAMPLER_DESC2 {
+                filter: 0x55,
                 max_anisotropy: 0,
                 ..desc2
             },
             D3D12_SAMPLER_DESC2 {
+                filter: 0x55,
                 max_anisotropy: 17,
                 ..desc2
             },

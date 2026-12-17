@@ -1687,6 +1687,12 @@ pub const fn d3d12_address_mode(v: u32) -> AddressMode {
 }
 
 /// Convert [`D3D12_SAMPLER_DESC`] to Gantry [`SamplerDesc`].
+///
+/// Public D3D12 semantics use `MaxAnisotropy` only for anisotropic filters (the `0x40`
+/// filter bit, covering anisotropic/comparison-anisotropic/min/max-anisotropic encodings).
+/// Non-anisotropic filters normalize to `max_anisotropy = 1` so Gantry/Vulkan does not enable
+/// anisotropy the guest did not request; anisotropic filters keep the guest value clamped to
+/// at least 1 (existing slot-22 behavior).
 pub fn d3d12_sampler_to_gantry(desc: &D3D12_SAMPLER_DESC) -> SamplerDesc {
     // D3D12_FILTER encodes min/mag/mip bits and comparison bit (0x80).
     let is_comparison = (desc.filter & 0x80) != 0;
@@ -1711,6 +1717,11 @@ pub fn d3d12_sampler_to_gantry(desc: &D3D12_SAMPLER_DESC) -> SamplerDesc {
     } else {
         BorderColor::TransparentBlack
     };
+    let max_anisotropy = if is_aniso {
+        desc.max_anisotropy.max(1)
+    } else {
+        1
+    };
     SamplerDesc {
         filter,
         mip_filter,
@@ -1718,7 +1729,7 @@ pub fn d3d12_sampler_to_gantry(desc: &D3D12_SAMPLER_DESC) -> SamplerDesc {
         address_v: d3d12_address_mode(desc.address_v),
         address_w: d3d12_address_mode(desc.address_w),
         mip_lod_bias: desc.mip_lod_bias,
-        max_anisotropy: desc.max_anisotropy.max(1),
+        max_anisotropy,
         compare: is_comparison.then(|| d3d12_compare_op(desc.comparison_func)),
         min_lod: desc.min_lod,
         max_lod: desc.max_lod,
@@ -1839,9 +1850,11 @@ impl Default for D3D12_SAMPLER_DESC2 {
 /// Convert a [`D3D12_SAMPLER_DESC2`] to Gantry [`SamplerDescEx`], or `None` if unrepresentable.
 ///
 /// Rejects non-zero sampler flags (`UINT_BORDER_COLOR`, `NON_NORMALIZED_COORDINATES`, and
-/// unknown bits), malformed filter type bits, out-of-range address modes / anisotropy /
-/// comparison functions, non-finite floats, inverted LOD ranges, and anisotropic filters
-/// whose min/mag/mip type bits are not all linear.
+/// unknown bits), malformed filter type bits, out-of-range address modes, out-of-range
+/// anisotropy for anisotropic filters, out-of-range comparison functions, non-finite floats,
+/// inverted LOD ranges, and anisotropic filters whose min/mag/mip type bits are not all
+/// linear. Non-anisotropic filters ignore `max_anisotropy` and normalize it to `1`, matching
+/// public D3D12 semantics and the legacy slot-22 conversion.
 pub fn d3d12_sampler_desc2_to_gantry(desc: &D3D12_SAMPLER_DESC2) -> Option<SamplerDescEx> {
     if desc.flags != D3D12_SAMPLER_FLAG_NONE {
         return None;
@@ -1903,9 +1916,14 @@ pub fn d3d12_sampler_desc2_to_gantry(desc: &D3D12_SAMPLER_DESC2) -> Option<Sampl
     let address_u = map_address(desc.address_u)?;
     let address_v = map_address(desc.address_v)?;
     let address_w = map_address(desc.address_w)?;
-    if !(1..=16).contains(&desc.max_anisotropy) {
-        return None;
-    }
+    let max_anisotropy = if anisotropic {
+        if !(1..=16).contains(&desc.max_anisotropy) {
+            return None;
+        }
+        desc.max_anisotropy
+    } else {
+        1
+    };
     if !desc.mip_lod_bias.is_finite()
         || !desc.min_lod.is_finite()
         || !desc.max_lod.is_finite()
@@ -1925,7 +1943,7 @@ pub fn d3d12_sampler_desc2_to_gantry(desc: &D3D12_SAMPLER_DESC2) -> Option<Sampl
         address_v,
         address_w,
         mip_lod_bias: desc.mip_lod_bias,
-        max_anisotropy: desc.max_anisotropy,
+        max_anisotropy,
         compare,
         min_lod: desc.min_lod,
         max_lod: desc.max_lod,
@@ -1940,7 +1958,7 @@ pub fn d3d12_sampler_desc2_to_gantry(desc: &D3D12_SAMPLER_DESC2) -> Option<Sampl
     ex.address_v = address_v;
     ex.address_w = address_w;
     ex.mip_lod_bias = desc.mip_lod_bias;
-    ex.max_anisotropy = desc.max_anisotropy;
+    ex.max_anisotropy = max_anisotropy;
     ex.compare = compare;
     ex.min_lod = desc.min_lod;
     ex.max_lod = desc.max_lod;
