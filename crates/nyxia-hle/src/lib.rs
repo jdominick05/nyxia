@@ -1,7 +1,9 @@
 //! Clean-room PE32+ (AMD64) loader and Win64/kernel HLE over `nyxia-os` and `nyxia-vfs`.
 
+pub mod dstorage;
 pub mod error;
 pub mod exports;
+pub mod gdk;
 pub mod handles;
 pub mod heap;
 pub mod kernel;
@@ -10,9 +12,11 @@ pub mod modules;
 pub mod pe;
 pub mod tls;
 pub mod user32;
+pub mod xaudio2;
 
 pub use error::{HleError, HleResult};
 pub use exports::{ExportKey, ExportRegistry, normalize_module_name};
+pub use gdk::register_gdk_exports;
 pub use handles::{
     FileHandleState, HandleObject, HandleTable, HleHandle, INVALID_HANDLE_VALUE, ThreadHandleState,
     WaitableHandle,
