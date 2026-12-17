@@ -723,6 +723,8 @@ pub struct DxilResourceBinding {
     pub count: u32,
     /// DXIL `ResourceKind` (`2`=Texture2D, `10`=TypedBuffer, `11`=RawBuffer, `12`=StructuredBuffer, `13`=CBuffer, `14`=Sampler).
     pub kind: u32,
+    /// Element/struct stride in bytes for structured buffers (0 otherwise).
+    pub stride: u32,
     /// Optional resource name.
     pub name: String,
 }
@@ -1411,6 +1413,25 @@ pub fn parse_dxil_bitcode(
                                         get_md_int(fields.get(5).copied().flatten()).unwrap_or(1);
                                     let kind =
                                         get_md_int(fields.get(6).copied().flatten()).unwrap_or(0);
+                                    let mut stride = 0u32;
+                                    if kind == 12 {
+                                        let tv_idx = if class_idx == 1 { 10 } else { 8 };
+                                        if let Some(Some(tv_md)) = fields.get(tv_idx) {
+                                            if let Some(MetadataItem::Node(tv)) =
+                                                metadata_items.get(*tv_md)
+                                            {
+                                                let mut ti = 0;
+                                                while ti + 1 < tv.len() {
+                                                    if get_md_int(tv[ti]) == Some(1) {
+                                                        stride =
+                                                            get_md_int(tv[ti + 1]).unwrap_or(0);
+                                                        break;
+                                                    }
+                                                    ti += 2;
+                                                }
+                                            }
+                                        }
+                                    }
                                     resources.push(DxilResourceBinding {
                                         class: class_idx as u8,
                                         range_id,
@@ -1418,6 +1439,7 @@ pub fn parse_dxil_bitcode(
                                         register,
                                         count,
                                         kind,
+                                        stride,
                                         name,
                                     });
                                 }
@@ -1540,11 +1562,13 @@ enum DxilVal {
     Handle {
         class: u8,
         register: u32,
+        stride: u32,
     },
     HeapHandle {
         index_id: u32,
         is_sampler: bool,
         class: u8,
+        stride: u32,
     },
 }
 
@@ -2016,6 +2040,21 @@ fn emit_dxil_spirv(
                     }
                     DXOP_TEXTURE_STORE => {
                         uses_uav_tex = true;
+                    }
+                    DXOP_ANNOTATE_HANDLE => {
+                        if let Some(&props_vid) = args.get(2) {
+                            if let Some(LlvmConst::Aggregate(elems)) = func
+                                .consts
+                                .get(&props_vid)
+                                .or_else(|| module.global_consts.get(&props_vid))
+                            {
+                                let word0 =
+                                    elems.first().and_then(|&a| get_const_u32(a)).unwrap_or(0);
+                                if (word0 & 0xFF) == 2 && (word0 & 0x1000) != 0 {
+                                    uses_uav_tex = true;
+                                }
+                            }
+                        }
                     }
                     _ => {}
                 }
@@ -2891,7 +2930,9 @@ fn emit_dxil_spirv(
                                u32_consts: &mut HashMap<u32, u32>|
      -> Result<u32, ShaderBridgeError> {
         match *handle {
-            DxilVal::Handle { class, register } => {
+            DxilVal::Handle {
+                class, register, ..
+            } => {
                 let src = if is_uav || class == 1 {
                     uav_sources.get(&register).copied()
                 } else {
@@ -2940,7 +2981,9 @@ fn emit_dxil_spirv(
                                  u32_consts: &mut HashMap<u32, u32>|
      -> Result<u32, ShaderBridgeError> {
         match *handle {
-            DxilVal::Handle { class, register } => {
+            DxilVal::Handle {
+                class, register, ..
+            } => {
                 let src = match class {
                     3 => match sampler_sources.get(&register).copied().ok_or(
                         ShaderBridgeError::Unsupported("sampler slot not mapped in root signature"),
@@ -3585,38 +3628,69 @@ fn emit_dxil_spirv(
                             let class =
                                 args.get(1).and_then(|&a| get_const_u32(a)).unwrap_or(0) as u8;
                             let range_id = args.get(2).and_then(|&a| get_const_u32(a)).unwrap_or(0);
-                            let reg = module
+                            let (reg, stride) = module
                                 .resources
                                 .iter()
                                 .find(|r| r.class == class && r.range_id == range_id)
-                                .map_or(range_id, |r| r.register);
+                                .map_or((range_id, 0), |r| (r.register, r.stride));
                             vals.insert(
                                 *res_id,
                                 DxilVal::Handle {
                                     class,
                                     register: reg,
+                                    stride,
                                 },
                             );
                         }
                         DXOP_CREATE_HANDLE_FROM_BINDING => {
                             let bind_vid = args.get(1).copied().unwrap_or(0);
-                            let idx = args.get(2).and_then(|&a| get_const_u32(a)).unwrap_or(0);
-                            let (mut lower_bound, mut class) = (0u32, 0u8);
+                            let idx_vid = *args.get(2).ok_or(ShaderBridgeError::Malformed(
+                                "createHandleFromBinding missing index",
+                            ))?;
+                            let idx = get_const_u32(idx_vid).ok_or(
+                                ShaderBridgeError::UnsupportedDxil(
+                                    "dynamic index in createHandleFromBinding",
+                                ),
+                            )?;
+                            let (mut lower_bound, mut upper_bound, mut space, mut class) =
+                                (0u32, u32::MAX, 0u32, 0u8);
                             if let Some(LlvmConst::Aggregate(elems)) = func
                                 .consts
                                 .get(&bind_vid)
                                 .or_else(|| module.global_consts.get(&bind_vid))
                             {
                                 lower_bound =
-                                    elems.get(1).and_then(|&a| get_const_u32(a)).unwrap_or(0);
+                                    elems.first().and_then(|&a| get_const_u32(a)).unwrap_or(0);
+                                upper_bound = elems
+                                    .get(1)
+                                    .and_then(|&a| get_const_u32(a))
+                                    .unwrap_or(u32::MAX);
+                                space = elems.get(2).and_then(|&a| get_const_u32(a)).unwrap_or(0);
                                 class =
                                     elems.get(3).and_then(|&a| get_const_u32(a)).unwrap_or(0) as u8;
                             }
+                            let register = lower_bound.saturating_add(idx);
+                            if upper_bound != u32::MAX && register > upper_bound {
+                                return Err(ShaderBridgeError::Malformed(
+                                    "createHandleFromBinding index out of range",
+                                ));
+                            }
+                            let stride = module
+                                .resources
+                                .iter()
+                                .find(|r| {
+                                    r.class == class
+                                        && r.space == space
+                                        && register >= r.register
+                                        && register < r.register.saturating_add(r.count)
+                                })
+                                .map_or(0, |r| r.stride);
                             vals.insert(
                                 *res_id,
                                 DxilVal::Handle {
                                     class,
-                                    register: lower_bound + idx,
+                                    register,
+                                    stride,
                                 },
                             );
                         }
@@ -3647,6 +3721,7 @@ fn emit_dxil_spirv(
                                     index_id,
                                     is_sampler,
                                     class: if is_sampler { 3 } else { 0 },
+                                    stride: 0,
                                 },
                             );
                         }
@@ -3666,10 +3741,28 @@ fn emit_dxil_spirv(
                                 {
                                     let word0 =
                                         elems.first().and_then(|&a| get_const_u32(a)).unwrap_or(0);
-                                    if (word0 & 0x1000) != 0 {
-                                        if let DxilVal::HeapHandle { ref mut class, .. } = h {
-                                            *class = 1;
+                                    let word1 =
+                                        elems.get(1).and_then(|&a| get_const_u32(a)).unwrap_or(0);
+                                    let res_kind = word0 & 0xFF;
+                                    match h {
+                                        DxilVal::HeapHandle {
+                                            ref mut class,
+                                            ref mut stride,
+                                            ..
+                                        } => {
+                                            if (word0 & 0x1000) != 0 {
+                                                *class = 1;
+                                            }
+                                            if res_kind == 12 && word1 > 0 {
+                                                *stride = word1;
+                                            }
                                         }
+                                        DxilVal::Handle { ref mut stride, .. } => {
+                                            if res_kind == 12 && word1 > 0 {
+                                                *stride = word1;
+                                            }
+                                        }
+                                        _ => {}
                                     }
                                 }
                             }
@@ -4104,13 +4197,62 @@ fn emit_dxil_spirv(
                                 ));
                             };
                             let idx_u = coerce_scalar(&mut b, idx_id, idx_s, SpirvScalarTy::U32)?;
-                            let byte_off = if dxop == DXOP_RAW_BUFFER_LOAD {
-                                idx_u
+                            let handle_stride = match h {
+                                DxilVal::Handle { stride, .. }
+                                | DxilVal::HeapHandle { stride, .. } => stride,
+                                _ => 0,
+                            };
+                            let byte_off = if dxop == DXOP_RAW_BUFFER_LOAD || handle_stride > 0 {
+                                let elem_off_vid = args.get(3).copied();
+                                let elem_is_undef = elem_off_vid.is_none_or(|ev| {
+                                    matches!(
+                                        func.consts
+                                            .get(&ev)
+                                            .or_else(|| module.global_consts.get(&ev)),
+                                        Some(LlvmConst::Undef(_))
+                                    )
+                                });
+                                let scaled = if handle_stride > 0 {
+                                    let sc = get_u32_const(&mut b, &mut u32_consts, handle_stride);
+                                    let o = b.alloc();
+                                    SpvBuilder::emit(
+                                        &mut b.body,
+                                        OP_I_MUL,
+                                        &[ty_u32, o, idx_u, sc],
+                                    );
+                                    o
+                                } else {
+                                    idx_u
+                                };
+                                if elem_is_undef {
+                                    scaled
+                                } else {
+                                    let DxilVal::Scalar(e_id, e_s) = resolve_val(
+                                        elem_off_vid.unwrap(),
+                                        &mut vals,
+                                        &mut b,
+                                        &mut u32_consts,
+                                        &mut i32_consts,
+                                        &mut f32_consts,
+                                    )?
+                                    else {
+                                        return Err(ShaderBridgeError::Malformed(
+                                            "rawBufferLoad non-scalar elementOffset",
+                                        ));
+                                    };
+                                    let e_u = coerce_scalar(&mut b, e_id, e_s, SpirvScalarTy::U32)?;
+                                    let total = b.alloc();
+                                    SpvBuilder::emit(
+                                        &mut b.body,
+                                        OP_I_ADD,
+                                        &[ty_u32, total, scaled, e_u],
+                                    );
+                                    total
+                                }
                             } else {
-                                let four = get_u32_const(&mut b, &mut u32_consts, 4);
-                                let o = b.alloc();
-                                SpvBuilder::emit(&mut b.body, OP_I_MUL, &[ty_u32, o, idx_u, four]);
-                                o
+                                return Err(ShaderBridgeError::UnsupportedDxil(
+                                    "typed bufferLoad requires known element stride",
+                                ));
                             };
                             let is_f32 = cname.ends_with(".f32");
                             let mask = if dxop == DXOP_RAW_BUFFER_LOAD {
@@ -4184,13 +4326,64 @@ fn emit_dxil_spirv(
                                 ));
                             };
                             let idx_u = coerce_scalar(&mut b, idx_id, idx_s, SpirvScalarTy::U32)?;
-                            let base_byte_off = if dxop == DXOP_RAW_BUFFER_STORE {
-                                idx_u
+                            let handle_stride = match h {
+                                DxilVal::Handle { stride, .. }
+                                | DxilVal::HeapHandle { stride, .. } => stride,
+                                _ => 0,
+                            };
+                            let base_byte_off = if dxop == DXOP_RAW_BUFFER_STORE
+                                || handle_stride > 0
+                            {
+                                let elem_off_vid = args.get(3).copied();
+                                let elem_is_undef = elem_off_vid.is_none_or(|ev| {
+                                    matches!(
+                                        func.consts
+                                            .get(&ev)
+                                            .or_else(|| module.global_consts.get(&ev)),
+                                        Some(LlvmConst::Undef(_))
+                                    )
+                                });
+                                let scaled = if handle_stride > 0 {
+                                    let sc = get_u32_const(&mut b, &mut u32_consts, handle_stride);
+                                    let o = b.alloc();
+                                    SpvBuilder::emit(
+                                        &mut b.body,
+                                        OP_I_MUL,
+                                        &[ty_u32, o, idx_u, sc],
+                                    );
+                                    o
+                                } else {
+                                    idx_u
+                                };
+                                if elem_is_undef {
+                                    scaled
+                                } else {
+                                    let DxilVal::Scalar(e_id, e_s) = resolve_val(
+                                        elem_off_vid.unwrap(),
+                                        &mut vals,
+                                        &mut b,
+                                        &mut u32_consts,
+                                        &mut i32_consts,
+                                        &mut f32_consts,
+                                    )?
+                                    else {
+                                        return Err(ShaderBridgeError::Malformed(
+                                            "rawBufferStore non-scalar elementOffset",
+                                        ));
+                                    };
+                                    let e_u = coerce_scalar(&mut b, e_id, e_s, SpirvScalarTy::U32)?;
+                                    let total = b.alloc();
+                                    SpvBuilder::emit(
+                                        &mut b.body,
+                                        OP_I_ADD,
+                                        &[ty_u32, total, scaled, e_u],
+                                    );
+                                    total
+                                }
                             } else {
-                                let four = get_u32_const(&mut b, &mut u32_consts, 4);
-                                let o = b.alloc();
-                                SpvBuilder::emit(&mut b.body, OP_I_MUL, &[ty_u32, o, idx_u, four]);
-                                o
+                                return Err(ShaderBridgeError::UnsupportedDxil(
+                                    "typed bufferStore requires known element stride",
+                                ));
                             };
                             let mask = args.get(8).and_then(|&a| get_const_u32(a)).unwrap_or(1);
                             for ch in 0..4u32 {
