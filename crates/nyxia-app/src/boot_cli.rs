@@ -1,12 +1,36 @@
-//! Headless PE32+ import audit and dry-run `LaunchPlan` CLI helpers.
+//! Headless PE32+ import audit, dry-run `LaunchPlan`, and staged live `--boot-probe` CLI helpers.
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Result, bail};
-use nyxia_hle::{ExportRegistry, LaunchPlan};
+use gantry_host::context::Context as GantryContext;
+use gantry_host::vkhost::VkHost;
+use gantry_host_api::HostGpu;
+use nyxia_d3d12::{D3D12RuntimeContext, FrameSink, d3d12_export_table};
+use nyxia_hle::{
+    BootOptions, ExportRegistry, KernelContext, LaunchPlan, LoadOptions, ModuleManager,
+    lookup_module_base_for_pc,
+};
+use nyxia_os::{HostClock, HostMemory, default_clock, default_memory};
 use nyxia_vfs::{SzvdReader, TitleVfs, VfsNodeKind, normalize_path};
+
+/// Maximum size in bytes for `MicrosoftGame.config` reads to prevent OOM on malformed archives.
+const MAX_CONFIG_BYTES: usize = 512 * 1024;
+
+/// Execution stage for `--boot-probe`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub(crate) enum BootStage {
+    /// Map all modules, apply relocations and eager/delay IATs, and verify `.pdata` spans without running guest code.
+    Map,
+    /// Map modules and execute static TLS callbacks and `DllMain(DLL_PROCESS_ATTACH)` / `DLL_PROCESS_DETACH`.
+    Init,
+    /// Run `Init` and invoke the guest entry point on a timeout-bounded worker thread.
+    Entry,
+}
 
 /// Build the full HLE [`ExportRegistry`] covering kernel/CRT and D3D12 exports.
 pub(crate) fn build_full_hle_registry() -> ExportRegistry {
@@ -59,7 +83,7 @@ pub(crate) fn run_dry_run_boot(path: &Path, entry_override: Option<&str>) -> Res
         .map_err(|e| anyhow::anyhow!("open .szvd '{}': {e}", path.display()))?;
     let all_files = collect_vfs_files_sorted(&vfs)?;
     let entry_path = resolve_entry_executable(&vfs, &all_files, entry_override)?;
-    let search_dirs = collect_search_dirs(&entry_path, &all_files);
+    let search_dirs = collect_search_dirs(&entry_path);
     let registry = build_full_hle_registry();
     let plan = nyxia_hle::dry_run_load_plan_from_vfs(&vfs, &entry_path, &registry, &search_dirs)
         .map_err(|e| {
@@ -69,6 +93,307 @@ pub(crate) fn run_dry_run_boot(path: &Path, entry_override: Option<&str>) -> Res
             )
         })?;
     Ok(format_launch_plan(&plan))
+}
+
+/// Run a staged live multi-module Win64 boot probe on a `.szvd` virtual disk.
+pub(crate) fn run_boot_probe(
+    path: &Path,
+    entry_override: Option<&str>,
+    stage: BootStage,
+    timeout_ms: u64,
+    device: Option<usize>,
+    validation: bool,
+) -> Result<String> {
+    if timeout_ms == 0 {
+        bail!("--timeout-ms must be greater than 0");
+    }
+
+    let vfs: Arc<dyn TitleVfs> = Arc::new(
+        SzvdReader::open(path)
+            .map_err(|e| anyhow::anyhow!("open .szvd '{}': {e}", path.display()))?,
+    );
+    let all_files = collect_vfs_files_sorted(&*vfs)?;
+    let entry_path = resolve_entry_executable(&*vfs, &all_files, entry_override)?;
+    let entry_dir = parent_dir(&entry_path);
+
+    let memory: Arc<dyn HostMemory> = Arc::from(default_memory());
+    let clock: Arc<dyn HostClock> = Arc::from(default_clock());
+    let ctx = KernelContext::new(Arc::clone(&vfs), Arc::clone(&memory), clock);
+    for &(module, symbol, addr) in d3d12_export_table() {
+        ctx.modules().register_export(module, symbol, addr);
+    }
+    if !entry_dir.is_empty() {
+        let _ = ctx.modules().add_search_dir(entry_dir);
+    }
+    let _kernel_guard = KernelContext::enter(&ctx);
+
+    let registry = build_full_hle_registry();
+    let manager = Arc::new(ModuleManager::new(registry, LoadOptions::default()));
+    if !entry_dir.is_empty() {
+        manager
+            .add_search_dir(entry_dir)
+            .map_err(|e| anyhow::anyhow!("add search dir '{entry_dir}': {e}"))?;
+    }
+
+    let mut gpu_note = String::new();
+    let d3d_ctx: Option<Arc<D3D12RuntimeContext>> =
+        if matches!(stage, BootStage::Init | BootStage::Entry) {
+            let explicit_gpu = device.is_some() || validation;
+            match init_d3d12_runtime(&ctx, device, validation) {
+                Ok((runtime_ctx, adapter_name)) => {
+                    gpu_note = format!("GPU Runtime: Vulkan 1.3 ({adapter_name})\n");
+                    Some(runtime_ctx)
+                }
+                Err(err) if explicit_gpu => return Err(err),
+                Err(err) => {
+                    gpu_note =
+                        format!("GPU Runtime: CPU-only HLE mode (Vulkan unavailable: {err})\n");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+    let _d3d_guard = d3d_ctx.as_ref().map(|c| c.enter());
+
+    let mut out = String::new();
+    match stage {
+        BootStage::Map => {
+            let boot_opts = BootOptions {
+                resolve_delay_imports: true,
+                invoke_tls_callbacks: false,
+                invoke_dll_main: false,
+                load_options: LoadOptions::default(),
+            };
+            // SAFETY: `invoke_tls_callbacks` and `invoke_dll_main` are false; no guest code runs in Map stage.
+            let mut session =
+                unsafe { manager.boot_from_vfs(&*vfs, &memory, &entry_path, boot_opts) }.map_err(
+                    |e| {
+                        anyhow::anyhow!(
+                            "boot-probe map '{}' (entry '{entry_path}'): {e}",
+                            path.display()
+                        )
+                    },
+                )?;
+
+            let _ = writeln!(out, "Boot Probe (Stage: map):");
+            if device.is_some() || validation {
+                out.push_str("GPU Runtime: skipped in map stage (--device/--validation ignored)\n");
+            }
+            let _ = writeln!(out, "Entry Executable: {entry_path}");
+            match session.entry_point_va() {
+                Some(va) => {
+                    let _ = writeln!(out, "Entry Point VA: 0x{va:016X}");
+                }
+                None => {
+                    let _ = writeln!(out, "Entry Point VA: (none)");
+                }
+            }
+            let _ = writeln!(
+                out,
+                "Entry Module Base: 0x{:016X}",
+                session.entry_module_base()
+            );
+
+            let mut total_footprint = 0usize;
+            out.push_str("Mapped Modules:\n");
+            for name in session.loaded_module_names() {
+                if let Some(meta) = manager.module_metadata(name) {
+                    total_footprint = total_footprint.saturating_add(meta.image_size);
+                    let probe_pc = manager
+                        .get_image(name)
+                        .filter(|img| img.entry_point_rva() != 0)
+                        .map_or(meta.base, |img| img.entry_point_ptr());
+                    let self_check = if lookup_module_base_for_pc(probe_pc) == Some(meta.base) {
+                        "PASS"
+                    } else {
+                        "FAIL"
+                    };
+                    let kind = if meta.is_dll { "dll" } else { "exe" };
+                    let _ = writeln!(
+                        out,
+                        "  {} [{kind}] base=0x{:016X} size={} B pdata={} RtlPcToFileHeader={self_check}",
+                        meta.canonical_name,
+                        meta.base,
+                        meta.image_size,
+                        meta.runtime_function_count
+                    );
+                }
+            }
+            let footprint_mib = total_footprint as f64 / (1024.0 * 1024.0);
+            let _ = writeln!(
+                out,
+                "Total Mapped Footprint: {total_footprint} bytes ({footprint_mib:.2} MiB)"
+            );
+            session.shutdown();
+        }
+        BootStage::Init => {
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            let _veh = DiagnosticVehGuard::install();
+
+            let boot_opts = BootOptions {
+                resolve_delay_imports: true,
+                invoke_tls_callbacks: true,
+                invoke_dll_main: true,
+                load_options: LoadOptions::default(),
+            };
+            // SAFETY: Guest PE32+ modules in Init stage are invoked under the active KernelContext and diagnostic VEH.
+            let mut session =
+                unsafe { manager.boot_from_vfs(&*vfs, &memory, &entry_path, boot_opts) }.map_err(
+                    |e| {
+                        anyhow::anyhow!(
+                            "boot-probe init '{}' (entry '{entry_path}'): {e}",
+                            path.display()
+                        )
+                    },
+                )?;
+
+            let _ = writeln!(out, "Boot Probe (Stage: init):");
+            out.push_str(&gpu_note);
+            let _ = writeln!(out, "Entry Executable: {entry_path}");
+            match session.entry_point_va() {
+                Some(va) => {
+                    let _ = writeln!(out, "Entry Point VA: 0x{va:016X}");
+                }
+                None => {
+                    let _ = writeln!(out, "Entry Point VA: (none)");
+                }
+            }
+            let _ = writeln!(
+                out,
+                "Registered .pdata Entries: {}",
+                session.registered_pdata_entries()
+            );
+            out.push_str("Attached Modules:\n");
+            for name in session.loaded_module_names() {
+                if let Some(meta) = manager.module_metadata(name) {
+                    let kind = if meta.is_dll { "dll" } else { "exe" };
+                    let _ = writeln!(
+                        out,
+                        "  {} [{kind}] base=0x{:016X} attached={} pdata={}",
+                        meta.canonical_name, meta.base, meta.attached, meta.runtime_function_count
+                    );
+                }
+            }
+            session.shutdown();
+            let _ = writeln!(out, "Status: INIT_OK (clean detach)");
+        }
+        BootStage::Entry => {
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            let _veh = DiagnosticVehGuard::install();
+
+            let boot_opts = BootOptions {
+                resolve_delay_imports: true,
+                invoke_tls_callbacks: true,
+                invoke_dll_main: true,
+                load_options: LoadOptions::default(),
+            };
+            // SAFETY: Guest PE32+ modules in Entry stage are invoked under the active KernelContext and diagnostic VEH.
+            let mut session =
+                unsafe { manager.boot_from_vfs(&*vfs, &memory, &entry_path, boot_opts) }.map_err(
+                    |e| {
+                        anyhow::anyhow!(
+                            "boot-probe entry '{}' (entry '{entry_path}'): {e}",
+                            path.display()
+                        )
+                    },
+                )?;
+
+            let _ = writeln!(out, "Boot Probe (Stage: entry):");
+            out.push_str(&gpu_note);
+            let _ = writeln!(out, "Entry Executable: {entry_path}");
+
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                let _ = timeout_ms;
+                session.shutdown();
+                bail!("native x86-64 guest execution (--stage entry) requires an x86-64 host");
+            }
+
+            #[cfg(target_arch = "x86_64")]
+            {
+                let Some(entry_va) = session.entry_point_va() else {
+                    session.shutdown();
+                    bail!(
+                        "entry executable '{entry_path}' has no entry point (AddressOfEntryPoint == 0)"
+                    );
+                };
+                let _ = writeln!(out, "Entry Point VA: 0x{entry_va:016X}");
+                let _ = writeln!(
+                    out,
+                    "Registered .pdata Entries: {}",
+                    session.registered_pdata_entries()
+                );
+
+                let (tx, rx) = std::sync::mpsc::channel::<Result<i32, String>>();
+                let worker_ctx = Arc::clone(&ctx);
+                let worker_d3d = d3d_ctx.clone();
+                let entry_image = Arc::clone(session.entry_image());
+                let entry_base = session.entry_module_base() as u64;
+                let handle = std::thread::Builder::new()
+                    .name("nyxia-guest-entry".to_string())
+                    .spawn(move || {
+                        let _kg = KernelContext::enter(&worker_ctx);
+                        let _dg = worker_d3d.as_ref().map(|c| c.enter());
+                        // SAFETY: `entry_image` is mapped and its `AddressOfEntryPoint` is valid Win64 code.
+                        // `call_entry_u64` installs the `run_guest_entry` landing pad for `ExitProcess`
+                        // and passes `entry_base` in RCX per Win64 entry convention.
+                        let res = unsafe { entry_image.call_entry_u64(entry_base) }
+                            .map(|code| code as i32)
+                            .map_err(|e| e.to_string());
+                        let _ = tx.send(res);
+                    })
+                    .map_err(|e| anyhow::anyhow!("spawn guest entry worker thread: {e}"))?;
+
+                match rx.recv_timeout(Duration::from_millis(timeout_ms)) {
+                    Ok(Ok(exit_code)) => {
+                        let _ = handle.join();
+                        let _ = writeln!(out, "Entry Exit Code: {exit_code}");
+                        session.shutdown();
+                        let _ = writeln!(out, "Status: EXITED");
+                    }
+                    Ok(Err(err)) => {
+                        let _ = handle.join();
+                        session.shutdown();
+                        bail!("guest entry invocation failed: {err}");
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        let _ = writeln!(out, "Status: TIMEOUT after {timeout_ms} ms");
+                        // Intentionally detach the runaway worker thread and leak `session`
+                        // so mapped guest code and .pdata spans are not unmapped under it.
+                        std::mem::forget(session);
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                        session.shutdown();
+                        bail!(
+                            "guest entry worker thread terminated unexpectedly without returning an exit code"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(out)
+}
+
+fn init_d3d12_runtime(
+    kernel: &Arc<KernelContext>,
+    device: Option<usize>,
+    validation: bool,
+) -> Result<(Arc<D3D12RuntimeContext>, String)> {
+    let vk_ctx = GantryContext::new(validation, device, None)
+        .map_err(|e| anyhow::anyhow!("Vulkan 1.3 initialization failed: {e}"))?;
+    let host: Arc<dyn HostGpu> = Arc::new(
+        VkHost::new(vk_ctx).map_err(|e| anyhow::anyhow!("Gantry VkHost creation failed: {e}"))?,
+    );
+    let adapter_name = host.adapter_info().name.clone();
+    let kernel_for_events = Arc::clone(kernel);
+    let event_signaler = Arc::new(move |handle_val: u64| {
+        let _ = kernel_for_events.set_event(handle_val);
+    });
+    let d3d_ctx = D3D12RuntimeContext::new(host, Arc::new(FrameSink::new()), Some(event_signaler));
+    Ok((d3d_ctx, adapter_name))
 }
 
 /// Format a [`LaunchPlan`] into a structured human-readable report.
@@ -204,8 +529,13 @@ fn read_vfs_text(vfs: &dyn TitleVfs, path: &str) -> Result<String> {
     let handle = vfs
         .open(path)
         .map_err(|e| anyhow::anyhow!("open VFS file '{path}': {e}"))?;
-    let total = usize::try_from(handle.size())
-        .map_err(|_| anyhow::anyhow!("VFS file '{path}' too large"))?;
+    if handle.size() > MAX_CONFIG_BYTES as u64 {
+        bail!(
+            "VFS text file '{path}' exceeds maximum size of {MAX_CONFIG_BYTES} bytes ({} bytes)",
+            handle.size()
+        );
+    }
+    let total = handle.size() as usize;
     let mut buf = vec![0u8; total];
     let mut offset = 0usize;
     while offset < total {
@@ -246,9 +576,8 @@ fn resolve_entry_executable(
     config_paths.sort_by_key(|p| (p.matches('/').count(), p.as_str()));
 
     for cfg_path in config_paths {
-        if let Ok(xml) = read_vfs_text(vfs, cfg_path)
-            && let Some(exe_rel) = parse_microsoft_game_config_executable(&xml)
-        {
+        let xml = read_vfs_text(vfs, cfg_path)?;
+        for exe_rel in parse_microsoft_game_config_executables(&xml) {
             let candidate = join_relative_vfs_path(parent_dir(cfg_path), &exe_rel);
             if let Ok(norm) = normalize_path(&candidate)
                 && vfs.stat(&norm).is_ok()
@@ -269,29 +598,58 @@ fn resolve_entry_executable(
     bail!("no .exe executable found in .szvd archive (pass --entry <VFS_PATH> explicitly)")
 }
 
-/// Parse `<Executable ... Name="..."/>` from `MicrosoftGame.config` without external XML crates.
-fn parse_microsoft_game_config_executable(xml: &str) -> Option<String> {
-    let lower = xml.to_ascii_lowercase();
+fn strip_xml_comments(xml: &str) -> String {
+    let mut out = String::with_capacity(xml.len());
+    let mut rest = xml;
+    while let Some(start) = rest.find("<!--") {
+        out.push_str(&rest[..start]);
+        let after_open = &rest[start + 4..];
+        if let Some(end) = after_open.find("-->") {
+            rest = &after_open[end + 3..];
+        } else {
+            // Unclosed XML comment: ignore trailing content.
+            return out;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Parse all `<Executable ... Name="..."/>` entries from `MicrosoftGame.config` without external XML crates.
+fn parse_microsoft_game_config_executables(xml: &str) -> Vec<String> {
+    let stripped = strip_xml_comments(xml);
+    let lower = stripped.to_ascii_lowercase();
+    let mut results = Vec::new();
     let mut search_from = 0usize;
     while let Some(rel_idx) = lower[search_from..].find("<executable") {
         let tag_start = search_from + rel_idx;
         let after_tag = tag_start + "<executable".len();
-        let next_ch = xml.as_bytes().get(after_tag).copied();
+        let next_ch = stripped.as_bytes().get(after_tag).copied();
         if !matches!(next_ch, Some(b' ' | b'\t' | b'\r' | b'\n' | b'/' | b'>')) {
             search_from = after_tag;
             continue;
         }
-        let tag_end = xml[after_tag..].find('>')? + after_tag;
-        let tag_body = &xml[after_tag..tag_end];
+        let Some(rel_end) = stripped[after_tag..].find('>') else {
+            break;
+        };
+        let tag_end = after_tag + rel_end;
+        let tag_body = &stripped[after_tag..tag_end];
         if let Some(name_val) = extract_xml_attr(tag_body, "Name") {
             let cleaned = name_val.trim();
             if !cleaned.is_empty() {
-                return Some(cleaned.to_string());
+                results.push(cleaned.to_string());
             }
         }
         search_from = tag_end + 1;
     }
-    None
+    results
+}
+
+#[cfg(test)]
+fn parse_microsoft_game_config_executable(xml: &str) -> Option<String> {
+    parse_microsoft_game_config_executables(xml)
+        .into_iter()
+        .next()
 }
 
 fn extract_xml_attr(attrs: &str, target_name: &str) -> Option<String> {
@@ -368,31 +726,217 @@ fn join_relative_vfs_path(base_dir: &str, rel: &str) -> String {
     }
 }
 
-fn collect_search_dirs(entry_path: &str, all_files: &[String]) -> Vec<String> {
-    let mut dirs = Vec::new();
+fn collect_search_dirs(entry_path: &str) -> Vec<String> {
     let entry_dir = parent_dir(entry_path);
-    if !entry_dir.is_empty() {
-        dirs.push(entry_dir.to_string());
+    if entry_dir.is_empty() {
+        Vec::new()
+    } else {
+        vec![entry_dir.to_string()]
     }
-    for file in all_files {
-        if file.to_ascii_lowercase().ends_with(".dll") {
-            let dir = parent_dir(file);
-            if !dir.is_empty() && !dirs.iter().any(|d| d == dir) {
-                dirs.push(dir.to_string());
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod veh {
+    use std::ffi::c_void;
+    use std::io::{Cursor, Write as _};
+    use std::mem::offset_of;
+
+    use nyxia_hle::lookup_module_base_for_pc;
+
+    const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
+    const STD_ERROR_HANDLE: u32 = 0xFFFF_FFF4; // (DWORD)-12
+
+    const EXCEPTION_ACCESS_VIOLATION: u32 = 0xC000_0005;
+    const EXCEPTION_ILLEGAL_INSTRUCTION: u32 = 0xC000_001D;
+    const EXCEPTION_INT_DIVIDE_BY_ZERO: u32 = 0xC000_0094;
+    const EXCEPTION_PRIV_INSTRUCTION: u32 = 0xC000_0096;
+    const EXCEPTION_STACK_OVERFLOW: u32 = 0xC000_00FD;
+    const EXCEPTION_BREAKPOINT: u32 = 0x8000_0003;
+
+    #[repr(C)]
+    struct ExceptionRecord {
+        exception_code: u32,
+        exception_flags: u32,
+        exception_record: *const ExceptionRecord,
+        exception_address: *const c_void,
+        number_parameters: u32,
+        _pad: u32,
+        exception_information: [usize; 15],
+    }
+
+    #[repr(C, align(16))]
+    struct Win64Context {
+        _pad0: [u8; 0x80],
+        rcx: u64,
+        rdx: u64,
+        _rbx: u64,
+        rsp: u64,
+        _pad1: [u64; 3],
+        r8: u64,
+        r9: u64,
+        _pad2: [u64; 6],
+        rip: u64,
+    }
+
+    const _: () = {
+        assert!(offset_of!(Win64Context, rcx) == 0x80);
+        assert!(offset_of!(Win64Context, rdx) == 0x88);
+        assert!(offset_of!(Win64Context, rsp) == 0x98);
+        assert!(offset_of!(Win64Context, r8) == 0xB8);
+        assert!(offset_of!(Win64Context, r9) == 0xC0);
+        assert!(offset_of!(Win64Context, rip) == 0xF8);
+    };
+
+    #[repr(C)]
+    struct ExceptionPointers {
+        exception_record: *mut ExceptionRecord,
+        context_record: *mut Win64Context,
+    }
+
+    type VectoredExceptionHandler =
+        unsafe extern "system" fn(exception_info: *mut ExceptionPointers) -> i32;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn AddVectoredExceptionHandler(
+            first: u32,
+            handler: VectoredExceptionHandler,
+        ) -> *mut c_void;
+        fn RemoveVectoredExceptionHandler(handle: *mut c_void) -> u32;
+        fn GetStdHandle(n_std_handle: u32) -> *mut c_void;
+        fn WriteFile(
+            h_file: *mut c_void,
+            lp_buffer: *const u8,
+            n_number_of_bytes_to_write: u32,
+            lp_number_of_bytes_written: *mut u32,
+            lp_overlapped: *mut c_void,
+        ) -> i32;
+    }
+
+    fn fault_name(code: u32) -> Option<&'static str> {
+        match code {
+            EXCEPTION_ACCESS_VIOLATION => Some("ACCESS_VIOLATION"),
+            EXCEPTION_ILLEGAL_INSTRUCTION => Some("ILLEGAL_INSTRUCTION"),
+            EXCEPTION_INT_DIVIDE_BY_ZERO => Some("INT_DIVIDE_BY_ZERO"),
+            EXCEPTION_PRIV_INSTRUCTION => Some("PRIV_INSTRUCTION"),
+            EXCEPTION_STACK_OVERFLOW => Some("STACK_OVERFLOW"),
+            EXCEPTION_BREAKPOINT => Some("BREAKPOINT"),
+            _ => None,
+        }
+    }
+
+    unsafe extern "system" fn diagnostic_veh_handler(
+        exception_info: *mut ExceptionPointers,
+    ) -> i32 {
+        if exception_info.is_null() {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+        // SAFETY: Windows passes a valid `EXCEPTION_POINTERS` pointer to VEH callbacks.
+        let (record_ptr, ctx_ptr) = unsafe {
+            (
+                (*exception_info).exception_record,
+                (*exception_info).context_record,
+            )
+        };
+        if record_ptr.is_null() || ctx_ptr.is_null() {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+        // SAFETY: Both pointers were verified non-null above.
+        let (record, ctx) = unsafe { (&*record_ptr, &*ctx_ptr) };
+        let code = record.exception_code;
+        let Some(name) = fault_name(code) else {
+            return EXCEPTION_CONTINUE_SEARCH;
+        };
+        let rip = ctx.rip as usize;
+        let Some(base) = lookup_module_base_for_pc(rip) else {
+            return EXCEPTION_CONTINUE_SEARCH;
+        };
+        let rva = rip.saturating_sub(base);
+        let num_params =
+            (record.number_parameters as usize).min(record.exception_information.len());
+
+        let mut stack_buf = [0u8; 320];
+        let len = {
+            let mut cursor = Cursor::new(&mut stack_buf[..]);
+            let _ = write!(
+                cursor,
+                "[nyxia-veh] guest fault {name} (0x{code:08X}) rip=0x{:016X} base=0x{base:016X} rva=0x{rva:X}",
+                ctx.rip
+            );
+            if code == EXCEPTION_ACCESS_VIOLATION && num_params >= 2 {
+                let op = match record.exception_information[0] {
+                    0 => "read",
+                    1 => "write",
+                    8 => "exec",
+                    _ => "unknown",
+                };
+                let fault_addr = record.exception_information[1];
+                let _ = write!(cursor, " av={op} fault_addr=0x{fault_addr:016X}");
+            } else if num_params >= 1 {
+                let _ = write!(cursor, " info0=0x{:X}", record.exception_information[0]);
+            }
+            let _ = writeln!(
+                cursor,
+                " rsp=0x{:016X} rcx=0x{:016X} rdx=0x{:016X} r8=0x{:016X} r9=0x{:016X}",
+                ctx.rsp, ctx.rcx, ctx.rdx, ctx.r8, ctx.r9
+            );
+            cursor.position() as usize
+        };
+
+        // SAFETY: `GetStdHandle` and `WriteFile` write our stack-formatted buffer to stderr without heap allocation.
+        unsafe {
+            let stderr_handle = GetStdHandle(STD_ERROR_HANDLE);
+            if !stderr_handle.is_null() && stderr_handle != (-1isize as *mut c_void) {
+                let mut written = 0u32;
+                let _ = WriteFile(
+                    stderr_handle,
+                    stack_buf.as_ptr(),
+                    len as u32,
+                    &mut written,
+                    std::ptr::null_mut(),
+                );
+            }
+        }
+
+        EXCEPTION_CONTINUE_SEARCH
+    }
+
+    pub(super) struct DiagnosticVehGuard {
+        handle: *mut c_void,
+    }
+
+    impl DiagnosticVehGuard {
+        pub(super) fn install() -> Self {
+            // SAFETY: `diagnostic_veh_handler` has `extern "system"` ABI and never unwinds.
+            let handle = unsafe { AddVectoredExceptionHandler(1, diagnostic_veh_handler) };
+            Self { handle }
+        }
+    }
+
+    impl Drop for DiagnosticVehGuard {
+        fn drop(&mut self) {
+            if !self.handle.is_null() {
+                // SAFETY: `self.handle` was returned by `AddVectoredExceptionHandler`.
+                unsafe {
+                    let _ = RemoveVectoredExceptionHandler(self.handle);
+                }
             }
         }
     }
-    dirs
 }
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+use veh::DiagnosticVehGuard;
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use nyxia_hle::pe::{
-        IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT, IMAGE_DIRECTORY_ENTRY_EXCEPTION,
-        IMAGE_DIRECTORY_ENTRY_EXPORT, IMAGE_DIRECTORY_ENTRY_IMPORT, IMAGE_FILE_DLL,
-        IMAGE_FILE_MACHINE_AMD64, IMAGE_NT_OPTIONAL_HDR64_MAGIC, IMAGE_SCN_MEM_EXECUTE,
-        IMAGE_SCN_MEM_READ, IMAGE_SCN_MEM_WRITE,
+        IMAGE_DIRECTORY_ENTRY_BASERELOC, IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT,
+        IMAGE_DIRECTORY_ENTRY_EXCEPTION, IMAGE_DIRECTORY_ENTRY_EXPORT,
+        IMAGE_DIRECTORY_ENTRY_IMPORT, IMAGE_FILE_DLL, IMAGE_FILE_MACHINE_AMD64,
+        IMAGE_NT_OPTIONAL_HDR64_MAGIC, IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ,
+        IMAGE_SCN_MEM_WRITE,
     };
     use nyxia_vfs::{SzvdOptions, SzvdWriter};
 
@@ -582,6 +1126,12 @@ mod tests {
             );
         }
 
+        // 5. Minimal .reloc block (0 entries) so PeLoader allows relocation away from ImageBase.
+        let (reloc_off, reloc_rva) = alloc(&mut cursor, 8);
+        pe[reloc_off..reloc_off + 4].copy_from_slice(&0x1000u32.to_le_bytes());
+        pe[reloc_off + 4..reloc_off + 8].copy_from_slice(&8u32.to_le_bytes());
+        set_dd(&mut pe, IMAGE_DIRECTORY_ENTRY_BASERELOC, reloc_rva, 8);
+
         pe
     }
 
@@ -692,6 +1242,177 @@ mod tests {
         assert!(plan_override.contains("Entry Executable: app.exe (app.exe)"));
         assert!(plan_override.contains("Status: READY (all eager imports resolved)"));
         assert!(plan_override.contains("DllMain Init Order: sib"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn pr73_fixes_cap_config_skip_comments_try_all_exes_and_scope_search_dirs() {
+        let tmp = std::env::temp_dir().join(format!("nyxia-pr73-fix-test-{}", std::process::id()));
+        let src_dir = tmp.join("src");
+        let bin_dir = src_dir.join("bin");
+        let nested_dir = src_dir.join("nested").join("shadow");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&nested_dir).unwrap();
+
+        let exe_bytes = build_synthetic_pe(false, &[], &[], &[], 1);
+        std::fs::write(bin_dir.join("second.exe"), &exe_bytes).unwrap();
+        std::fs::write(src_dir.join("root_app.exe"), &exe_bytes).unwrap();
+
+        // 1. XML comments are skipped and missing first <Executable> falls back to second <Executable>.
+        let config_xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<Game>
+  <!-- <Executable Name="bin\commented_out.exe"/> -->
+  <ExecutableList>
+    <Executable Name="bin\missing_first.exe"/>
+    <Executable Name="bin\second.exe"/>
+  </ExecutableList>
+</Game>"#;
+        std::fs::write(src_dir.join("MicrosoftGame.config"), config_xml).unwrap();
+
+        let szvd_path = tmp.join("pr73.szvd");
+        SzvdWriter::pack_dir(&src_dir, &szvd_path, SzvdOptions::default()).unwrap();
+        let vfs = SzvdReader::open(&szvd_path).unwrap();
+        let all_files = collect_vfs_files_sorted(&vfs).unwrap();
+        let resolved = resolve_entry_executable(&vfs, &all_files, None).unwrap();
+        assert_eq!(resolved, "bin/second.exe");
+
+        // 2. collect_search_dirs only includes entry_dir (empty for root, "bin" for bin/second.exe).
+        assert!(collect_search_dirs("root_app.exe").is_empty());
+        assert_eq!(
+            collect_search_dirs("bin/second.exe"),
+            vec!["bin".to_string()]
+        );
+
+        // 3. Oversized MicrosoftGame.config (> 512 KiB) is rejected cleanly without OOM.
+        let big_dir = tmp.join("big");
+        std::fs::create_dir_all(&big_dir).unwrap();
+        std::fs::write(
+            big_dir.join("MicrosoftGame.config"),
+            vec![b' '; MAX_CONFIG_BYTES + 1],
+        )
+        .unwrap();
+        std::fs::write(big_dir.join("fallback.exe"), &exe_bytes).unwrap();
+        let big_szvd = tmp.join("big.szvd");
+        SzvdWriter::pack_dir(&big_dir, &big_szvd, SzvdOptions::default()).unwrap();
+        let big_vfs = SzvdReader::open(&big_szvd).unwrap();
+        assert!(read_vfs_text(&big_vfs, "MicrosoftGame.config").is_err());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn boot_probe_map_init_and_entry_stages_work_on_synthetic_szvd() {
+        let tmp =
+            std::env::temp_dir().join(format!("nyxia-boot-probe-test-{}", std::process::id()));
+        let src_dir = tmp.join("src");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&src_dir).unwrap();
+
+        // Build sib.dll:
+        // - DllMain at RVA 0x1000 (file 0x200): `mov eax, 1; ret` (returns TRUE)
+        // - Export 1 (`SibGetCode`) at RVA 0x1010 (file 0x210): `mov eax, 42; ret`
+        let mut sib_dll = build_synthetic_pe(
+            true,
+            &["SibStub", "SibGetCode"],
+            &[("kernel32.dll", &["GetCurrentThreadId"])],
+            &[],
+            1,
+        );
+        sib_dll[0x200..0x206].copy_from_slice(&[0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3]);
+        sib_dll[0x210..0x216].copy_from_slice(&[0xB8, 0x2A, 0x00, 0x00, 0x00, 0xC3]);
+        std::fs::write(src_dir.join("sib.dll"), &sib_dll).unwrap();
+
+        // Build app.exe importing `sib.dll!SibGetCode`, with entry at RVA 0x1000 (file 0x200)
+        // executing `jmp qword ptr [rip + disp32]` -> IAT slot for `SibGetCode`.
+        let mut app_exe = build_synthetic_pe(false, &[], &[("sib.dll", &["SibGetCode"])], &[], 2);
+        let imp_dd_off = 0x98 + 112 + IMAGE_DIRECTORY_ENTRY_IMPORT * 8;
+        let desc_rva = u32::from_le_bytes(app_exe[imp_dd_off..imp_dd_off + 4].try_into().unwrap());
+        let desc_off = 0x400 + (desc_rva - 0x2000) as usize;
+        let iat_rva = u32::from_le_bytes(app_exe[desc_off + 16..desc_off + 20].try_into().unwrap());
+        let disp32 = (iat_rva as i32) - 0x1006;
+        app_exe[0x200..0x202].copy_from_slice(&[0xFF, 0x25]);
+        app_exe[0x202..0x206].copy_from_slice(&disp32.to_le_bytes());
+        std::fs::write(src_dir.join("app.exe"), &app_exe).unwrap();
+
+        let szvd_path = tmp.join("probe.szvd");
+        SzvdWriter::pack_dir(&src_dir, &szvd_path, SzvdOptions::default()).unwrap();
+
+        // Stage Map: maps modules, registers .pdata, passes RtlPcToFileHeader self-check.
+        let map_report =
+            run_boot_probe(&szvd_path, None, BootStage::Map, 5000, None, false).unwrap();
+        assert!(
+            map_report.contains("Boot Probe (Stage: map):"),
+            "{map_report}"
+        );
+        assert!(
+            map_report.contains("Entry Executable: app.exe"),
+            "{map_report}"
+        );
+        assert!(
+            map_report.contains("RtlPcToFileHeader=PASS"),
+            "{map_report}"
+        );
+        assert!(map_report.contains("pdata=2"), "{map_report}");
+        assert!(
+            map_report.contains("Total Mapped Footprint:"),
+            "{map_report}"
+        );
+
+        // Stage Init: executes real Win64 DllMain(DLL_PROCESS_ATTACH) & clean detach.
+        #[cfg(target_arch = "x86_64")]
+        {
+            let init_report =
+                run_boot_probe(&szvd_path, None, BootStage::Init, 5000, None, false).unwrap();
+            assert!(
+                init_report.contains("Boot Probe (Stage: init):"),
+                "{init_report}"
+            );
+            assert!(init_report.contains("attached=true"), "{init_report}");
+            assert!(
+                init_report.contains("Status: INIT_OK (clean detach)"),
+                "{init_report}"
+            );
+
+            // Stage Entry: invokes app.exe entry -> sib.dll!SibGetCode -> exit code 42.
+            let entry_report =
+                run_boot_probe(&szvd_path, None, BootStage::Entry, 5000, None, false).unwrap();
+            assert!(
+                entry_report.contains("Boot Probe (Stage: entry):"),
+                "{entry_report}"
+            );
+            assert!(
+                entry_report.contains("Entry Exit Code: 42"),
+                "{entry_report}"
+            );
+            assert!(entry_report.contains("Status: EXITED"), "{entry_report}");
+
+            // Stage Entry with ExitProcess landing pad: `mov ecx, 77; jmp qword ptr [rip + disp32]` -> ExitProcess(77).
+            let mut exit_exe =
+                build_synthetic_pe(false, &[], &[("kernel32.dll", &["ExitProcess"])], &[], 1);
+            let imp_dd_off = 0x98 + 112 + IMAGE_DIRECTORY_ENTRY_IMPORT * 8;
+            let desc_rva =
+                u32::from_le_bytes(exit_exe[imp_dd_off..imp_dd_off + 4].try_into().unwrap());
+            let desc_off = 0x400 + (desc_rva - 0x2000) as usize;
+            let iat_rva =
+                u32::from_le_bytes(exit_exe[desc_off + 16..desc_off + 20].try_into().unwrap());
+            // mov ecx, 77 (5 bytes: B9 4D 00 00 00) + jmp [rip + disp32] (6 bytes: FF 25 disp32)
+            let disp32 = (iat_rva as i32) - 0x100B;
+            exit_exe[0x200..0x207].copy_from_slice(&[0xB9, 0x4D, 0x00, 0x00, 0x00, 0xFF, 0x25]);
+            exit_exe[0x207..0x20B].copy_from_slice(&disp32.to_le_bytes());
+
+            let exit_dir = tmp.join("exit_proc");
+            std::fs::create_dir_all(&exit_dir).unwrap();
+            std::fs::write(exit_dir.join("exit_app.exe"), &exit_exe).unwrap();
+            let exit_szvd = tmp.join("exit_proc.szvd");
+            SzvdWriter::pack_dir(&exit_dir, &exit_szvd, SzvdOptions::default()).unwrap();
+
+            let exit_report =
+                run_boot_probe(&exit_szvd, None, BootStage::Entry, 5000, None, false).unwrap();
+            assert!(exit_report.contains("Entry Exit Code: 77"), "{exit_report}");
+            assert!(exit_report.contains("Status: EXITED"), "{exit_report}");
+        }
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

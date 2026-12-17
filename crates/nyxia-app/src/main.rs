@@ -102,9 +102,21 @@ struct Cli {
     #[arg(long = "dry-run-boot", value_name = "PATH")]
     dry_run_boot: Option<PathBuf>,
 
-    /// Override entry executable VFS path for --dry-run-boot.
+    /// Override entry executable VFS path for --dry-run-boot or --boot-probe.
     #[arg(long, value_name = "VFS_PATH")]
     entry: Option<String>,
+
+    /// Run a staged live multi-module boot probe on a .szvd virtual disk and exit.
+    #[arg(long = "boot-probe", value_name = "PATH")]
+    boot_probe: Option<PathBuf>,
+
+    /// Boot probe stage for --boot-probe (defaults to map).
+    #[arg(long, value_enum, value_name = "STAGE")]
+    stage: Option<boot_cli::BootStage>,
+
+    /// Guest execution timeout in milliseconds for --boot-probe (defaults to 5000).
+    #[arg(long = "timeout-ms", value_name = "N")]
+    timeout_ms: Option<u64>,
 }
 
 fn main() -> Result<()> {
@@ -165,6 +177,21 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
+    if let Some(path) = cli.boot_probe {
+        let stage = cli.stage.unwrap_or(boot_cli::BootStage::Map);
+        let timeout_ms = cli.timeout_ms.unwrap_or(5000);
+        let report = boot_cli::run_boot_probe(
+            &path,
+            cli.entry.as_deref(),
+            stage,
+            timeout_ms,
+            cli.device,
+            cli.validation,
+        )?;
+        print!("{report}");
+        return Ok(());
+    }
+
     run_gui()
 }
 
@@ -176,10 +203,11 @@ fn validate_cli(cli: &Cli) -> Result<()> {
         + u8::from(cli.export_bench.is_some())
         + u8::from(cli.dump_ui_png.is_some())
         + u8::from(cli.audit_imports.is_some())
-        + u8::from(cli.dry_run_boot.is_some());
+        + u8::from(cli.dry_run_boot.is_some())
+        + u8::from(cli.boot_probe.is_some());
     if modes > 1 {
         bail!(
-            "--smoke, --homebrew-demo, --homebrew-3d-demo, --bench, --export-bench, --dump-ui-png, --audit-imports, and --dry-run-boot are mutually exclusive"
+            "--smoke, --homebrew-demo, --homebrew-3d-demo, --bench, --export-bench, --dump-ui-png, --audit-imports, --dry-run-boot, and --boot-probe are mutually exclusive"
         );
     }
 
@@ -187,10 +215,11 @@ fn validate_cli(cli: &Cli) -> Result<()> {
         && !cli.homebrew_demo
         && !cli.homebrew_3d_demo
         && !cli.bench
+        && cli.boot_probe.is_none()
         && (cli.device.is_some() || cli.validation)
     {
         bail!(
-            "--device and --validation require --smoke, --homebrew-demo, --homebrew-3d-demo, or --bench"
+            "--device and --validation require --smoke, --homebrew-demo, --homebrew-3d-demo, --bench, or --boot-probe"
         );
     }
 
@@ -202,8 +231,21 @@ fn validate_cli(cli: &Cli) -> Result<()> {
         bail!("--dump-dir and --json-report require --bench");
     }
 
-    if cli.entry.is_some() && cli.dry_run_boot.is_none() {
-        bail!("--entry requires --dry-run-boot");
+    if cli.entry.is_some() && cli.dry_run_boot.is_none() && cli.boot_probe.is_none() {
+        bail!("--entry requires --dry-run-boot or --boot-probe");
+    }
+
+    if cli.stage.is_some() && cli.boot_probe.is_none() {
+        bail!("--stage requires --boot-probe");
+    }
+
+    if let Some(ms) = cli.timeout_ms {
+        if cli.boot_probe.is_none() {
+            bail!("--timeout-ms requires --boot-probe");
+        }
+        if ms == 0 {
+            bail!("--timeout-ms must be greater than 0");
+        }
     }
 
     Ok(())
@@ -262,6 +304,76 @@ mod tests {
             "game.exe",
         ]);
         assert!(validate_cli(&cli).is_ok());
+
+        let cli = Cli::parse_from([
+            "nyxia-app",
+            "--boot-probe",
+            "title.szvd",
+            "--entry",
+            "game.exe",
+        ]);
+        assert!(validate_cli(&cli).is_ok());
+    }
+
+    #[test]
+    fn cli_validates_boot_probe_flags_and_mutual_exclusion() {
+        // --stage and --timeout-ms rejected without --boot-probe
+        let cli = Cli::parse_from(["nyxia-app", "--stage", "init"]);
+        assert!(validate_cli(&cli).is_err());
+
+        let cli = Cli::parse_from(["nyxia-app", "--timeout-ms", "1000"]);
+        assert!(validate_cli(&cli).is_err());
+
+        // --timeout-ms 0 rejected even with --boot-probe
+        let cli = Cli::parse_from([
+            "nyxia-app",
+            "--boot-probe",
+            "title.szvd",
+            "--timeout-ms",
+            "0",
+        ]);
+        assert!(validate_cli(&cli).is_err());
+
+        // Mutually exclusive with --dry-run-boot, --audit-imports, --smoke
+        let cli = Cli::parse_from([
+            "nyxia-app",
+            "--boot-probe",
+            "title.szvd",
+            "--dry-run-boot",
+            "title.szvd",
+        ]);
+        assert!(validate_cli(&cli).is_err());
+
+        let cli = Cli::parse_from([
+            "nyxia-app",
+            "--boot-probe",
+            "title.szvd",
+            "--audit-imports",
+            "title.szvd",
+        ]);
+        assert!(validate_cli(&cli).is_err());
+
+        let cli = Cli::parse_from(["nyxia-app", "--boot-probe", "title.szvd", "--smoke"]);
+        assert!(validate_cli(&cli).is_err());
+
+        // Valid combinations with --stage, --timeout-ms, --device, --validation, --entry
+        let cli = Cli::parse_from([
+            "nyxia-app",
+            "--boot-probe",
+            "title.szvd",
+            "--stage",
+            "entry",
+            "--timeout-ms",
+            "2500",
+            "--device",
+            "0",
+            "--validation",
+            "--entry",
+            "bin/game.exe",
+        ]);
+        assert!(validate_cli(&cli).is_ok());
+        assert_eq!(cli.stage, Some(boot_cli::BootStage::Entry));
+        assert_eq!(cli.timeout_ms, Some(2500));
     }
 
     #[test]
