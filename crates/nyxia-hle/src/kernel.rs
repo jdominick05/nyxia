@@ -101,12 +101,22 @@ pub const PAGE_NOACCESS: u32 = 0x01;
 pub const PAGE_READONLY: u32 = 0x02;
 /// Win32 `PAGE_READWRITE`.
 pub const PAGE_READWRITE: u32 = 0x04;
+/// Win32 `PAGE_WRITECOPY`.
+pub const PAGE_WRITECOPY: u32 = 0x08;
 /// Win32 `PAGE_EXECUTE`.
 pub const PAGE_EXECUTE: u32 = 0x10;
 /// Win32 `PAGE_EXECUTE_READ`.
 pub const PAGE_EXECUTE_READ: u32 = 0x20;
 /// Win32 `PAGE_EXECUTE_READWRITE`.
 pub const PAGE_EXECUTE_READWRITE: u32 = 0x40;
+/// Win32 `PAGE_EXECUTE_WRITECOPY`.
+pub const PAGE_EXECUTE_WRITECOPY: u32 = 0x80;
+/// Win32 `PAGE_GUARD` protection modifier.
+pub const PAGE_GUARD: u32 = 0x100;
+/// Win32 `PAGE_NOCACHE` protection modifier.
+pub const PAGE_NOCACHE: u32 = 0x200;
+/// Win32 `PAGE_WRITECOMBINE` protection modifier.
+pub const PAGE_WRITECOMBINE: u32 = 0x400;
 
 /// Win32 `WAIT_OBJECT_0`.
 pub const WAIT_OBJECT_0: u32 = 0x0000_0000;
@@ -188,18 +198,72 @@ fn strip_drive_prefix(path: &str) -> Option<&str> {
 #[derive(Debug)]
 struct GuestAllocation {
     region: VirtualRegion,
-    committed: Vec<bool>,
+    page_count: usize,
+    committed_bits: Vec<u64>,
     page_protections: Vec<u32>,
     page_size: usize,
 }
 
 impl GuestAllocation {
+    fn new_committed_bits(page_count: usize) -> Vec<u64> {
+        vec![0u64; page_count.div_ceil(64)]
+    }
+
     fn contains(&self, addr: usize, size: usize) -> bool {
         let base = self.region.base();
         let Some(end) = addr.checked_add(size) else {
             return false;
         };
         addr >= base && end <= base + self.region.size()
+    }
+
+    fn is_page_committed(&self, idx: usize) -> bool {
+        debug_assert!(idx < self.page_count);
+        (self.committed_bits[idx / 64] & (1u64 << (idx % 64))) != 0
+    }
+
+    fn set_range_committed(&mut self, range: std::ops::Range<usize>, val: bool) {
+        if range.start >= range.end {
+            return;
+        }
+        debug_assert!(range.end <= self.page_count);
+        let start_word = range.start / 64;
+        let end_word = (range.end - 1) / 64;
+        if start_word == end_word {
+            let start_bit = range.start % 64;
+            let count = range.end - range.start;
+            let mask = if count == 64 {
+                u64::MAX
+            } else {
+                ((1u64 << count) - 1) << start_bit
+            };
+            if val {
+                self.committed_bits[start_word] |= mask;
+            } else {
+                self.committed_bits[start_word] &= !mask;
+            }
+            return;
+        }
+        let start_bit = range.start % 64;
+        let head_mask = u64::MAX << start_bit;
+        if val {
+            self.committed_bits[start_word] |= head_mask;
+        } else {
+            self.committed_bits[start_word] &= !head_mask;
+        }
+        let fill = if val { u64::MAX } else { 0 };
+        self.committed_bits[start_word + 1..end_word].fill(fill);
+        let tail_bits = range.end - end_word * 64;
+        let tail_mask = if tail_bits == 64 {
+            u64::MAX
+        } else {
+            (1u64 << tail_bits) - 1
+        };
+        if val {
+            self.committed_bits[end_word] |= tail_mask;
+        } else {
+            self.committed_bits[end_word] &= !tail_mask;
+        }
     }
 }
 
@@ -979,43 +1043,42 @@ impl KernelContext {
                 }
             };
             let page_count = region.size() / page_size;
-            let mut committed = vec![false; page_count];
-            let mut page_protections = vec![PAGE_NOACCESS; page_count];
+            let mut alloc = GuestAllocation {
+                region,
+                page_count,
+                committed_bits: GuestAllocation::new_committed_bits(page_count),
+                page_protections: vec![PAGE_NOACCESS; page_count],
+                page_size,
+            };
 
             if wants_commit {
                 let commit_size = match align_up_usize(size, page_size) {
-                    Some(s) => s.min(region.size()),
+                    Some(s) => s.min(alloc.region.size()),
                     None => {
-                        let _ = self.memory.free(region);
+                        let _ = self.memory.free(alloc.region);
                         set_last_error(ERROR_NOT_ENOUGH_MEMORY);
                         return 0;
                     }
                 };
-                if self.memory.commit(&region, 0, commit_size, prot).is_err() {
-                    let _ = self.memory.free(region);
+                if self
+                    .memory
+                    .commit(&alloc.region, 0, commit_size, prot)
+                    .is_err()
+                {
+                    let _ = self.memory.free(alloc.region);
                     set_last_error(ERROR_NOT_ENOUGH_MEMORY);
                     return 0;
                 }
                 let committed_pages = commit_size / page_size;
-                for flag in &mut committed[..committed_pages] {
-                    *flag = true;
-                }
-                for slot in &mut page_protections[..committed_pages] {
+                alloc.set_range_committed(0..committed_pages, true);
+                for slot in &mut alloc.page_protections[..committed_pages] {
                     *slot = win32_protect;
                 }
             }
 
-            let base = region.base();
+            let base = alloc.region.base();
             let mut guard = self.allocations.lock().unwrap_or_else(|e| e.into_inner());
-            guard.insert(
-                base,
-                GuestAllocation {
-                    region,
-                    committed,
-                    page_protections,
-                    page_size,
-                },
-            );
+            guard.insert(base, alloc);
             set_last_error(ERROR_SUCCESS);
             return base;
         }
@@ -1046,9 +1109,7 @@ impl KernelContext {
         }
         let first_idx = page_start / alloc.page_size;
         let last_idx = page_end / alloc.page_size;
-        for flag in &mut alloc.committed[first_idx..last_idx] {
-            *flag = true;
-        }
+        alloc.set_range_committed(first_idx..last_idx, true);
         for slot in &mut alloc.page_protections[first_idx..last_idx] {
             *slot = win32_protect;
         }
@@ -1066,18 +1127,18 @@ impl KernelContext {
         let alloc = guard.values().find(|a| a.contains(addr, 1))?;
         let base = alloc.region.base();
         let page_idx = (addr - base) / alloc.page_size;
-        let is_committed = alloc.committed[page_idx];
+        let is_committed = alloc.is_page_committed(page_idx);
         let win32_protect = alloc.page_protections[page_idx];
         let mut start_idx = page_idx;
         while start_idx > 0
-            && alloc.committed[start_idx - 1] == is_committed
+            && alloc.is_page_committed(start_idx - 1) == is_committed
             && alloc.page_protections[start_idx - 1] == win32_protect
         {
             start_idx -= 1;
         }
         let mut end_idx = page_idx + 1;
-        while end_idx < alloc.committed.len()
-            && alloc.committed[end_idx] == is_committed
+        while end_idx < alloc.page_count
+            && alloc.is_page_committed(end_idx) == is_committed
             && alloc.page_protections[end_idx] == win32_protect
         {
             end_idx += 1;
@@ -1178,9 +1239,7 @@ impl KernelContext {
             }
             let first_idx = page_start / alloc.page_size;
             let last_idx = page_end / alloc.page_size;
-            for flag in &mut alloc.committed[first_idx..last_idx] {
-                *flag = false;
-            }
+            alloc.set_range_committed(first_idx..last_idx, false);
             for slot in &mut alloc.page_protections[first_idx..last_idx] {
                 *slot = PAGE_NOACCESS;
             }
@@ -1824,13 +1883,14 @@ impl Drop for KernelContext {
 }
 
 fn win32_to_memory_protection(prot: u32) -> Option<MemoryProtection> {
-    match prot {
+    let base = prot & !(PAGE_GUARD | PAGE_NOCACHE | PAGE_WRITECOMBINE);
+    match base {
         PAGE_NOACCESS => Some(MemoryProtection::NoAccess),
         PAGE_READONLY => Some(MemoryProtection::ReadOnly),
-        PAGE_READWRITE => Some(MemoryProtection::ReadWrite),
+        PAGE_READWRITE | PAGE_WRITECOPY => Some(MemoryProtection::ReadWrite),
         PAGE_EXECUTE => Some(MemoryProtection::Execute),
         PAGE_EXECUTE_READ => Some(MemoryProtection::ExecuteRead),
-        PAGE_EXECUTE_READWRITE => Some(MemoryProtection::ExecuteReadWrite),
+        PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY => Some(MemoryProtection::ExecuteReadWrite),
         _ => None,
     }
 }

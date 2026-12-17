@@ -15,7 +15,8 @@ use crate::dstorage::{E_NOTIMPL, win64_dstorage_get_factory};
 use crate::exports::ExportRegistry;
 use crate::gdk::{E_INVALIDARG, E_POINTER, S_OK};
 use crate::kernel::{
-    ERROR_INVALID_PARAMETER, ERROR_SUCCESS, KernelContext, MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE,
+    ERROR_INVALID_PARAMETER, ERROR_SUCCESS, KernelContext, MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE,
+    PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE,
     set_last_error,
 };
 
@@ -863,6 +864,28 @@ unsafe extern "win64" fn win64_xmem_map_physical_pages_scatter(
     S_OK
 }
 
+fn normalize_xmem_protect(alloc_bits: u32, fl_protect: u32) -> u32 {
+    if (alloc_bits & MEM_COMMIT) == 0 {
+        return PAGE_NOACCESS;
+    }
+    let lower = fl_protect & 0xFF;
+    if (lower & (0x40 | 0x80)) != 0 {
+        PAGE_EXECUTE_READWRITE
+    } else if (lower & 0x20) != 0 && (lower & 0x01) == 0 {
+        PAGE_EXECUTE_READ
+    } else if (lower & 0x10) != 0 {
+        PAGE_EXECUTE
+    } else if (lower & (0x04 | 0x08)) != 0 {
+        PAGE_READWRITE
+    } else if (lower & 0x02) != 0 {
+        PAGE_READONLY
+    } else if lower == 0x01 && fl_protect == 0x01 {
+        PAGE_NOACCESS
+    } else {
+        PAGE_READWRITE
+    }
+}
+
 unsafe extern "win64" fn win64_xmem_virtual_alloc(
     lp_address: *mut c_void,
     dw_size: usize,
@@ -886,11 +909,7 @@ unsafe extern "win64" fn win64_xmem_virtual_alloc(
     } else {
         raw_alloc_bits
     };
-    let prot = if fl_protect == 0 {
-        PAGE_READWRITE
-    } else {
-        fl_protect
-    };
+    let prot = normalize_xmem_protect(alloc_bits, fl_protect);
     let preferred = if lp_address.is_null() {
         0
     } else {
