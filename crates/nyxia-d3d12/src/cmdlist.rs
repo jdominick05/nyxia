@@ -77,8 +77,8 @@ impl BufferAddressRegistry {
 /// `ID3D12GraphicsCommandList` prefix from public Windows SDK 10.0.26100.0 `um/d3d12.h`.
 pub const XBOX_CMDLIST_EXT_BASE_SLOT: u32 = 60;
 
-/// Number of distinct traced discovery slots (slots `60..=123`) in the nyxia-owned tail.
-pub const XBOX_CMDLIST_EXT_SLOT_COUNT: usize = 64;
+/// Number of distinct traced discovery slots (slots `60..=139`) in the nyxia-owned tail.
+pub const XBOX_CMDLIST_EXT_SLOT_COUNT: usize = 80;
 
 /// Win64 ABI signature shared by every Xbox graphics-command-list discovery slot stub.
 ///
@@ -92,8 +92,8 @@ pub type XboxGraphicsCommandListExtensionFn =
 /// Slots `0..=59` are the canonical public `ID3D12GraphicsCommandList` prefix from public
 /// Windows SDK 10.0.26100.0 `um/d3d12.h`: `IUnknown` (`0..=2`), `ID3D12Object` (`3..=6`),
 /// `ID3D12DeviceChild` (`7`), `ID3D12CommandList` (`8`), and
-/// `ID3D12GraphicsCommandList` (`9..=59`, `Close` through `ExecuteIndirect`). Slots `60..=123`
-/// are a bounded nyxia-owned discovery tail (not a Microsoft/Xbox ABI claim): 64 distinct
+/// `ID3D12GraphicsCommandList` (`9..=59`, `Close` through `ExecuteIndirect`). Slots `60..=139`
+/// are a bounded nyxia-owned discovery tail (not a Microsoft/Xbox ABI claim): 80 distinct
 /// non-dereferencing `E_NOTIMPL` stubs traced once per slot under `NYXIA_TRACE_D3D12`.
 #[repr(C)]
 pub struct ID3D12GraphicsCommandListVtbl {
@@ -316,10 +316,10 @@ pub struct ID3D12GraphicsCommandListVtbl {
     /// ID3D12Resource*, UINT64)`.
     pub execute_indirect:
         unsafe extern "win64" fn(*mut c_void, *mut c_void, u32, *mut c_void, u64, *mut c_void, u64),
-    /// Nyxia-owned bounded discovery tail for slots `60..=123` (offset 480, 512 bytes).
+    /// Nyxia-owned bounded discovery tail for slots `60..=139` (offset 480, 640 bytes).
     ///
-    /// 64 distinct traced `E_NOTIMPL` stubs for raw slot discovery; no slot is attributed to
-    /// a real Xbox method name or IID.
+    /// 80 distinct traced `E_NOTIMPL` stubs for raw slot discovery; no slot is attributed to a
+    /// real Xbox method name or IID.
     pub xbox_discovery: [XboxGraphicsCommandListExtensionFn; XBOX_CMDLIST_EXT_SLOT_COUNT],
 }
 
@@ -2364,8 +2364,24 @@ xbox_cmdlist_discovery_stub!(xbox_ext_slot_60, 60);
 xbox_cmdlist_discovery_stub!(xbox_ext_slot_61, 61);
 xbox_cmdlist_discovery_stub!(xbox_ext_slot_62, 62);
 xbox_cmdlist_discovery_stub!(xbox_ext_slot_63, 63);
+xbox_cmdlist_discovery_stub!(xbox_ext_slot_64, 64);
+xbox_cmdlist_discovery_stub!(xbox_ext_slot_65, 65);
+xbox_cmdlist_discovery_stub!(xbox_ext_slot_66, 66);
+xbox_cmdlist_discovery_stub!(xbox_ext_slot_67, 67);
+xbox_cmdlist_discovery_stub!(xbox_ext_slot_68, 68);
+xbox_cmdlist_discovery_stub!(xbox_ext_slot_69, 69);
+xbox_cmdlist_discovery_stub!(xbox_ext_slot_70, 70);
+xbox_cmdlist_discovery_stub!(xbox_ext_slot_71, 71);
+xbox_cmdlist_discovery_stub!(xbox_ext_slot_72, 72);
+xbox_cmdlist_discovery_stub!(xbox_ext_slot_73, 73);
+xbox_cmdlist_discovery_stub!(xbox_ext_slot_74, 74);
+xbox_cmdlist_discovery_stub!(xbox_ext_slot_75, 75);
+xbox_cmdlist_discovery_stub!(xbox_ext_slot_76, 76);
+xbox_cmdlist_discovery_stub!(xbox_ext_slot_77, 77);
+xbox_cmdlist_discovery_stub!(xbox_ext_slot_78, 78);
+xbox_cmdlist_discovery_stub!(xbox_ext_slot_79, 79);
 
-/// Build the nyxia-owned discovery tail for slots `60..=123`.
+/// Build the nyxia-owned discovery tail for slots `60..=139`.
 ///
 /// Every slot points at a distinct traced `E_NOTIMPL` stub; the value initializes the
 /// trailing `xbox_discovery` field of the static `CMDLIST_VTBL`.
@@ -2436,6 +2452,22 @@ const fn xbox_discovery_slots() -> [XboxGraphicsCommandListExtensionFn; XBOX_CMD
         xbox_ext_slot_61,
         xbox_ext_slot_62,
         xbox_ext_slot_63,
+        xbox_ext_slot_64,
+        xbox_ext_slot_65,
+        xbox_ext_slot_66,
+        xbox_ext_slot_67,
+        xbox_ext_slot_68,
+        xbox_ext_slot_69,
+        xbox_ext_slot_70,
+        xbox_ext_slot_71,
+        xbox_ext_slot_72,
+        xbox_ext_slot_73,
+        xbox_ext_slot_74,
+        xbox_ext_slot_75,
+        xbox_ext_slot_76,
+        xbox_ext_slot_77,
+        xbox_ext_slot_78,
+        xbox_ext_slot_79,
     ]
 }
 
@@ -2443,7 +2475,7 @@ const fn xbox_discovery_slots() -> [XboxGraphicsCommandListExtensionFn; XBOX_CMD
 ///
 /// Pure and allocation-bounded to the returned `String`: performs no environment read, no
 /// atomic access, no stderr write, and no pointer dereference. Returns `None` when `slot` is
-/// outside the bounded region `60..=123`. Emitted labels use only the nyxia-owned
+/// outside the bounded region `60..=139`. Emitted labels use only the nyxia-owned
 /// `ID3D12GraphicsCommandList.ext_slot[<slot>]` form and never claim a real method name.
 #[must_use]
 pub fn format_xbox_cmdlist_ext_slot_trace(
@@ -2465,17 +2497,19 @@ pub fn format_xbox_cmdlist_ext_slot_trace(
 
 /// Claim the per-slot first-hit bit in `mask`, bounds-checked before shifting.
 ///
-/// Returns `true` only for an in-range discovery slot (`60..=123`) whose bit was previously
-/// clear; returns `false` for out-of-range slots without touching `mask`.
-fn claim_xbox_cmdlist_ext_slot_once(mask: &AtomicU64, slot: u32) -> bool {
+/// Returns `true` only for an in-range discovery slot (`60..=139`) whose bit was previously
+/// clear; returns `false` for out-of-range slots without touching `mask`. `mask` holds two
+/// 64-bit words, covering all 80 tail slots.
+fn claim_xbox_cmdlist_ext_slot_once(mask: &[AtomicU64; 2], slot: u32) -> bool {
     let Some(index) = slot.checked_sub(XBOX_CMDLIST_EXT_BASE_SLOT) else {
         return false;
     };
-    if index as usize >= XBOX_CMDLIST_EXT_SLOT_COUNT || index >= u64::BITS {
+    if index as usize >= XBOX_CMDLIST_EXT_SLOT_COUNT || index >= u128::BITS {
         return false;
     }
-    let bit = 1u64 << index;
-    mask.fetch_or(bit, Ordering::Relaxed) & bit == 0
+    let word = (index / u64::BITS) as usize;
+    let bit = 1u64 << (index % u64::BITS);
+    mask[word].fetch_or(bit, Ordering::Relaxed) & bit == 0
 }
 
 /// Dependency-injected first-hit trace helper used by the stubs and by unit tests.
@@ -2490,7 +2524,7 @@ fn trace_xbox_cmdlist_ext_slot_with(
     arg2: usize,
     arg3: usize,
     enabled: bool,
-    mask: &AtomicU64,
+    mask: &[AtomicU64; 2],
 ) -> Option<String> {
     if !enabled {
         return None;
@@ -2504,7 +2538,7 @@ fn trace_xbox_cmdlist_ext_slot_with(
 /// Emit a first-hit trace line for a bounded graphics-command-list discovery slot.
 ///
 /// The disabled fast path returns after one cached gate check with no formatting, atomic RMW,
-/// or stderr write. At most 64 lines can be emitted per process (one bit per slot).
+/// or stderr write. At most 80 lines can be emitted per process (one bit per slot).
 fn trace_xbox_cmdlist_ext_slot(
     slot: u32,
     this: *mut c_void,
@@ -2512,7 +2546,7 @@ fn trace_xbox_cmdlist_ext_slot(
     arg2: usize,
     arg3: usize,
 ) {
-    static HIT_MASK: AtomicU64 = AtomicU64::new(0);
+    static HIT_MASK: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
     if let Some(line) = trace_xbox_cmdlist_ext_slot_with(
         slot,
         this,
@@ -2532,7 +2566,7 @@ mod tests {
 
     #[test]
     fn xbox_cmdlist_discovery_trace_disabled_path_is_pure() {
-        let mask = AtomicU64::new(0);
+        let mask = [AtomicU64::new(0), AtomicU64::new(0)];
         let out = trace_xbox_cmdlist_ext_slot_with(
             60,
             0xDEAD_BEEFusize as *mut c_void,
@@ -2543,55 +2577,56 @@ mod tests {
             &mask,
         );
         assert!(out.is_none());
-        assert_eq!(mask.load(Ordering::Relaxed), 0);
+        assert_eq!(mask[0].load(Ordering::Relaxed), 0);
+        assert_eq!(mask[1].load(Ordering::Relaxed), 0);
     }
 
     #[test]
     fn xbox_cmdlist_discovery_trace_claims_first_hit_per_slot() {
-        let mask = AtomicU64::new(0);
+        let mask = [AtomicU64::new(0), AtomicU64::new(0)];
         let this = 0xDEAD_BEEFusize as *mut c_void;
         let first =
             trace_xbox_cmdlist_ext_slot_with(60, this, 1, 2, 3, true, &mask).expect("first hit");
         assert!(first.contains("ID3D12GraphicsCommandList.ext_slot[60]"));
         assert!(first.contains("(this=0xdeadbeef, a1=0x1, a2=0x2, a3=0x3)"));
         assert!(first.contains("hr=0x80004001 (E_NOTIMPL)"));
-        assert_eq!(mask.load(Ordering::Relaxed), 1u64 << 0);
+        assert_eq!(mask[0].load(Ordering::Relaxed), 1u64 << 0);
         assert!(trace_xbox_cmdlist_ext_slot_with(60, this, 1, 2, 3, true, &mask).is_none());
-        assert_eq!(mask.load(Ordering::Relaxed), 1);
+        assert_eq!(mask[0].load(Ordering::Relaxed), 1);
 
         let other =
             trace_xbox_cmdlist_ext_slot_with(61, this, 9, 8, 7, true, &mask).expect("next slot");
         assert!(other.contains("ID3D12GraphicsCommandList.ext_slot[61]"));
-        assert_eq!(mask.load(Ordering::Relaxed), (1u64 << 0) | (1u64 << 1));
+        assert_eq!(mask[0].load(Ordering::Relaxed), (1u64 << 0) | (1u64 << 1));
 
         let last =
-            trace_xbox_cmdlist_ext_slot_with(123, this, 0, 0, 0, true, &mask).expect("slot 123");
-        assert!(last.contains("ID3D12GraphicsCommandList.ext_slot[123]"));
-        assert_eq!(
-            mask.load(Ordering::Relaxed),
-            (1u64 << 0) | (1u64 << 1) | (1u64 << 63)
-        );
-        assert!(trace_xbox_cmdlist_ext_slot_with(123, this, 0, 0, 0, true, &mask).is_none());
+            trace_xbox_cmdlist_ext_slot_with(139, this, 0, 0, 0, true, &mask).expect("slot 139");
+        assert!(last.contains("ID3D12GraphicsCommandList.ext_slot[139]"));
+        assert_eq!(mask[0].load(Ordering::Relaxed), (1u64 << 0) | (1u64 << 1));
+        assert_eq!(mask[1].load(Ordering::Relaxed), 1u64 << 15);
+        assert!(trace_xbox_cmdlist_ext_slot_with(139, this, 0, 0, 0, true, &mask).is_none());
     }
 
     #[test]
     fn xbox_cmdlist_discovery_trace_rejects_out_of_range_slots() {
-        let mask = AtomicU64::new(0);
+        let mask = [AtomicU64::new(0), AtomicU64::new(0)];
         let this = 0x1000usize as *mut c_void;
-        for slot in [0u32, 59, 124, u32::MAX] {
+        for slot in [0u32, 59, 140, u32::MAX] {
             assert!(trace_xbox_cmdlist_ext_slot_with(slot, this, 1, 2, 3, true, &mask).is_none());
             assert!(!claim_xbox_cmdlist_ext_slot_once(&mask, slot));
             assert!(format_xbox_cmdlist_ext_slot_trace(slot, this, 1, 2, 3).is_none());
         }
-        assert_eq!(mask.load(Ordering::Relaxed), 0);
-        for slot in 60..124u32 {
+        assert_eq!(mask[0].load(Ordering::Relaxed), 0);
+        assert_eq!(mask[1].load(Ordering::Relaxed), 0);
+        for slot in 60..140u32 {
             assert!(
                 claim_xbox_cmdlist_ext_slot_once(&mask, slot),
                 "slot {slot} must claim once"
             );
         }
-        assert_eq!(mask.load(Ordering::Relaxed), u64::MAX);
-        for slot in 60..124u32 {
+        assert_eq!(mask[0].load(Ordering::Relaxed), u64::MAX);
+        assert_eq!(mask[1].load(Ordering::Relaxed), 0xFFFF);
+        for slot in 60..140u32 {
             assert!(
                 !claim_xbox_cmdlist_ext_slot_once(&mask, slot),
                 "slot {slot} must stay claimed"
@@ -2599,14 +2634,15 @@ mod tests {
             assert!(trace_xbox_cmdlist_ext_slot_with(slot, this, 0, 0, 0, true, &mask).is_none());
         }
         assert!(!claim_xbox_cmdlist_ext_slot_once(&mask, 59));
-        assert!(!claim_xbox_cmdlist_ext_slot_once(&mask, 124));
-        assert_eq!(mask.load(Ordering::Relaxed), u64::MAX);
+        assert!(!claim_xbox_cmdlist_ext_slot_once(&mask, 140));
+        assert_eq!(mask[0].load(Ordering::Relaxed), u64::MAX);
+        assert_eq!(mask[1].load(Ordering::Relaxed), 0xFFFF);
     }
 
     #[test]
     fn xbox_cmdlist_ext_slot_formatter_is_bounded_and_pure() {
         let this = 0xDEAD_BEEFusize as *mut c_void;
-        for slot in 60..124u32 {
+        for slot in 60..140u32 {
             let first = format_xbox_cmdlist_ext_slot_trace(slot, this, 1, 2, 3)
                 .unwrap_or_else(|| panic!("slot {slot} must format"));
             let second = format_xbox_cmdlist_ext_slot_trace(slot, this, 1, 2, 3)

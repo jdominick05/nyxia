@@ -1,6 +1,6 @@
 //! Clean-room synthetic tests for M8K: canonical public 60-slot
 //! `ID3D12GraphicsCommandList` vtable prefix plus bounded nyxia-owned Xbox discovery tail
-//! (slots 60..=123).
+//! (slots 60..=139).
 
 use std::collections::HashSet;
 use std::ffi::c_void;
@@ -53,17 +53,17 @@ macro_rules! slot_fn {
 
 #[test]
 fn vtable_layout_matches_public_graphics_command_list_prefix() {
-    assert_eq!(size_of::<ID3D12GraphicsCommandListVtbl>(), 992);
+    assert_eq!(size_of::<ID3D12GraphicsCommandListVtbl>(), 1120);
     assert_eq!(align_of::<ID3D12GraphicsCommandListVtbl>(), 8);
     assert_eq!(
         offset_of!(ID3D12GraphicsCommandListVtbl, xbox_discovery),
         480
     );
     assert_eq!(XBOX_CMDLIST_EXT_BASE_SLOT, 60);
-    assert_eq!(XBOX_CMDLIST_EXT_SLOT_COUNT, 64);
+    assert_eq!(XBOX_CMDLIST_EXT_SLOT_COUNT, 80);
     assert_eq!(
         size_of::<[XboxGraphicsCommandListExtensionFn; XBOX_CMDLIST_EXT_SLOT_COUNT]>(),
-        512
+        640
     );
 
     assert_eq!(offset_of!(ID3D12GraphicsCommandListVtbl, unknown), 0);
@@ -163,7 +163,7 @@ fn vtable_layout_matches_public_graphics_command_list_prefix() {
     assert_public_field!(58, end_event);
     assert_public_field!(59, execute_indirect);
 
-    for slot in 0..124 {
+    for slot in 0..140 {
         assert_ne!(
             unsafe { *vtbl.add(slot) },
             0,
@@ -177,7 +177,7 @@ fn vtable_layout_matches_public_graphics_command_list_prefix() {
     let discovery: HashSet<usize> = (0..XBOX_CMDLIST_EXT_SLOT_COUNT)
         .map(|i| unsafe { *vtbl.add(XBOX_CMDLIST_EXT_BASE_SLOT as usize + i) })
         .collect();
-    assert_eq!(discovery.len(), 64);
+    assert_eq!(discovery.len(), 80);
     assert!(!discovery.contains(&0));
     assert!(discovery.is_disjoint(&public));
 
@@ -872,14 +872,14 @@ fn query_interface_supports_command_list_iids_and_rejects_unknown() {
 #[test]
 fn xbox_discovery_region_is_safe_bounded_e_notimpl() {
     assert_eq!(XBOX_CMDLIST_EXT_BASE_SLOT, 60);
-    assert_eq!(XBOX_CMDLIST_EXT_SLOT_COUNT, 64);
+    assert_eq!(XBOX_CMDLIST_EXT_SLOT_COUNT, 80);
     assert_eq!(
         offset_of!(ID3D12GraphicsCommandListVtbl, xbox_discovery),
         480
     );
     assert_eq!(
         size_of::<[XboxGraphicsCommandListExtensionFn; XBOX_CMDLIST_EXT_SLOT_COUNT]>(),
-        512
+        640
     );
 
     let cl = new_direct_list();
@@ -922,7 +922,7 @@ fn xbox_discovery_region_is_safe_bounded_e_notimpl() {
             E_NOTIMPL
         );
     }
-    assert_eq!(seen.len(), 64);
+    assert_eq!(seen.len(), 80);
 
     // Repeated calls through slot 60 always return E_NOTIMPL; first-hit trace state never
     // changes stub return values.
@@ -946,10 +946,10 @@ fn xbox_discovery_region_is_safe_bounded_e_notimpl() {
 #[test]
 fn xbox_discovery_trace_formatter_is_bounded_and_pure() {
     let this = 0xDEAD_BEEFusize as *mut c_void;
-    for slot in [59u32, 124, u32::MAX] {
+    for slot in [59u32, 140, u32::MAX] {
         assert!(format_xbox_cmdlist_ext_slot_trace(slot, this, 0, 0, 0).is_none());
     }
-    for slot in [60u32, 123] {
+    for slot in [60u32, 123, 139] {
         let first = format_xbox_cmdlist_ext_slot_trace(slot, this, 0x1234, 0x5678, 0x9abc)
             .unwrap_or_else(|| panic!("slot {slot} must format"));
         let second = format_xbox_cmdlist_ext_slot_trace(slot, this, 0x1234, 0x5678, 0x9abc)

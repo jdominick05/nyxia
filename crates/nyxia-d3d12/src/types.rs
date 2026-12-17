@@ -10,6 +10,8 @@ use gantry_host_api::pipeline::{
 };
 use gantry_host_api::resource::{Format, MemoryClass, ResourceState};
 
+use crate::com::GUID;
+
 /// GPU virtual address (64-bit).
 pub type D3D12_GPU_VIRTUAL_ADDRESS = u64;
 
@@ -1902,6 +1904,60 @@ pub struct D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
 }
 
 // ============================================================================
+// Shader cache types & constants
+// ============================================================================
+
+/// `D3D12_SHADER_CACHE_MODE`.
+pub type D3D12_SHADER_CACHE_MODE = u32;
+/// `D3D12_SHADER_CACHE_MODE_MEMORY` (`0`): volatile in-memory cache.
+pub const D3D12_SHADER_CACHE_MODE_MEMORY: D3D12_SHADER_CACHE_MODE = 0;
+/// `D3D12_SHADER_CACHE_MODE_DISK` (`1`): disk-backed cache mode.
+pub const D3D12_SHADER_CACHE_MODE_DISK: D3D12_SHADER_CACHE_MODE = 1;
+
+/// `D3D12_SHADER_CACHE_FLAGS` bitmask.
+pub type D3D12_SHADER_CACHE_FLAGS = u32;
+/// No shader cache flags.
+pub const D3D12_SHADER_CACHE_FLAG_NONE: D3D12_SHADER_CACHE_FLAGS = 0;
+/// Cache implicitly versioned by the driver (`0x1`).
+pub const D3D12_SHADER_CACHE_FLAG_DRIVER_VERSIONED: D3D12_SHADER_CACHE_FLAGS = 0x1;
+/// Store cache in the working directory (`0x2`).
+pub const D3D12_SHADER_CACHE_FLAG_USE_WORKING_DIR: D3D12_SHADER_CACHE_FLAGS = 0x2;
+
+/// `D3D12_SHADER_CACHE_SESSION_DESC` (48 bytes on x64, align 8).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct D3D12_SHADER_CACHE_SESSION_DESC {
+    /// Unique cache identifier (`GUID`).
+    pub identifier: GUID,
+    /// Cache mode (`D3D12_SHADER_CACHE_MODE`).
+    pub mode: D3D12_SHADER_CACHE_MODE,
+    /// Cache flags (`D3D12_SHADER_CACHE_FLAGS`).
+    pub flags: D3D12_SHADER_CACHE_FLAGS,
+    /// Maximum in-memory cache size in bytes (0 -> documented default 1 KB).
+    pub maximum_in_memory_cache_size_bytes: u32,
+    /// Maximum in-memory cache entries (0 -> documented default 128).
+    pub maximum_in_memory_cache_entries: u32,
+    /// Maximum value file size for disk mode (0 -> documented default 128 MB).
+    pub maximum_value_file_size_bytes: u32,
+    /// Application/driver cache version (`UINT64`; any value accepted).
+    pub version: u64,
+}
+
+impl Default for D3D12_SHADER_CACHE_SESSION_DESC {
+    fn default() -> Self {
+        Self {
+            identifier: GUID::new(0, 0, 0, [0; 8]),
+            mode: 0,
+            flags: 0,
+            maximum_in_memory_cache_size_bytes: 0,
+            maximum_in_memory_cache_entries: 0,
+            maximum_value_file_size_bytes: 0,
+            version: 0,
+        }
+    }
+}
+
+// ============================================================================
 // CheckFeatureSupport types & constants
 // ============================================================================
 
@@ -1927,6 +1983,8 @@ pub const D3D12_FEATURE_D3D12_OPTIONS1: D3D12_FEATURE = 8;
 pub const D3D12_FEATURE_ROOT_SIGNATURE: D3D12_FEATURE = 12;
 /// Query `D3D12_FEATURE_DATA_ARCHITECTURE1`.
 pub const D3D12_FEATURE_ARCHITECTURE1: D3D12_FEATURE = 16;
+/// Query `D3D12_FEATURE_DATA_SHADER_CACHE` (`19`).
+pub const D3D12_FEATURE_SHADER_CACHE: D3D12_FEATURE = 19;
 /// Query `D3D12_FEATURE_DATA_EXISTING_HEAPS`.
 pub const D3D12_FEATURE_EXISTING_HEAPS: D3D12_FEATURE = 22;
 /// Query `D3D12_FEATURE_DATA_D3D12_OPTIONS5`.
@@ -2202,4 +2260,31 @@ pub struct D3D12_FEATURE_DATA_D3D12_OPTIONS12 {
     pub enhanced_barriers_supported: i32,
     /// Relaxed format casting supported.
     pub relaxed_format_casting_supported: i32,
+}
+
+/// `D3D12_SHADER_CACHE_SUPPORT_FLAGS` bitmask.
+pub type D3D12_SHADER_CACHE_SUPPORT_FLAGS = u32;
+/// No shader caching support.
+pub const D3D12_SHADER_CACHE_SUPPORT_NONE: D3D12_SHADER_CACHE_SUPPORT_FLAGS = 0;
+/// CachedPSO pipeline-state member support (`0x1`).
+pub const D3D12_SHADER_CACHE_SUPPORT_SINGLE_PSO: D3D12_SHADER_CACHE_SUPPORT_FLAGS = 0x1;
+/// Pipeline library support (`0x2`).
+pub const D3D12_SHADER_CACHE_SUPPORT_LIBRARY: D3D12_SHADER_CACHE_SUPPORT_FLAGS = 0x2;
+/// Automatic in-process cache (`0x4`).
+pub const D3D12_SHADER_CACHE_SUPPORT_AUTOMATIC_INPROC_CACHE: D3D12_SHADER_CACHE_SUPPORT_FLAGS = 0x4;
+/// Automatic disk cache (`0x8`).
+pub const D3D12_SHADER_CACHE_SUPPORT_AUTOMATIC_DISK_CACHE: D3D12_SHADER_CACHE_SUPPORT_FLAGS = 0x8;
+/// Driver-managed cache (`0x10`).
+pub const D3D12_SHADER_CACHE_SUPPORT_DRIVER_MANAGED_CACHE: D3D12_SHADER_CACHE_SUPPORT_FLAGS = 0x10;
+/// Explicit shader-cache clear control (`0x20`).
+pub const D3D12_SHADER_CACHE_SUPPORT_SHADER_CONTROL_CLEAR: D3D12_SHADER_CACHE_SUPPORT_FLAGS = 0x20;
+/// Shader cache session deletion support (`0x40`).
+pub const D3D12_SHADER_CACHE_SUPPORT_SHADER_SESSION_DELETE: D3D12_SHADER_CACHE_SUPPORT_FLAGS = 0x40;
+
+/// `D3D12_FEATURE_DATA_SHADER_CACHE`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct D3D12_FEATURE_DATA_SHADER_CACHE {
+    /// Supported shader-caching feature bits.
+    pub support_flags: D3D12_SHADER_CACHE_SUPPORT_FLAGS,
 }

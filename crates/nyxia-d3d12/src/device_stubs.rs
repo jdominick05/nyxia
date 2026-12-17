@@ -316,11 +316,6 @@ pub(crate) unsafe extern "win64" fn dev_get_copyable_footprints1(
     trace_device_slot(72, "GetCopyableFootprints1", this);
 }
 
-hresult_notimpl_stub!(
-    dev_create_shader_cache_session,
-    73,
-    "CreateShaderCacheSession"
-);
 hresult_notimpl_stub!(dev_shader_cache_control, 74, "ShaderCacheControl");
 hresult_notimpl_stub!(dev_create_command_queue1, 75, "CreateCommandQueue1");
 hresult_notimpl_stub!(
