@@ -685,7 +685,7 @@ pub fn build_bench_raster3d_nyxs() -> Vec<u8> {
     // z_a = 2.0 + 0.5*sin_a - sqrt(max(0, R^2 - r2))
     w.push(vop2(0x04, 43, 16, vgpr(42))); // R^2 - r2
     w.push(vop2(0x10, 43, 43, F_ZERO));
-    w.push(vop1(0x27, 17, vgpr(43))); // nz = sqrt(...)
+    w.push(vop1(0x33, 17, vgpr(43))); // nz = sqrt(...)
     w.push(vop2(0x08, 40, 6, F_HALF));
     w.push(vop2(0x03, 40, 40, F_TWO));
     w.push(vop2(0x04, 18, 17, vgpr(40))); // z_a
@@ -726,9 +726,9 @@ pub fn build_bench_raster3d_nyxs() -> Vec<u8> {
     w.push(vop2(0x04, 15, 13, vgpr(11)));
     // Box test: max(|dx|, |dy|) < 0.34
     w.push(vop2(0x08, 40, 14, vgpr(14)));
-    w.push(vop1(0x27, 40, vgpr(40))); // |dx|
+    w.push(vop1(0x33, 40, vgpr(40))); // |dx|
     w.push(vop2(0x08, 41, 15, vgpr(15)));
-    w.push(vop1(0x27, 41, vgpr(41))); // |dy|
+    w.push(vop1(0x33, 41, vgpr(41))); // |dy|
     w.push(vop2(0x10, 16, 40, vgpr(41))); // max(|dx|, |dy|)
     w.push(vop1(0x01, 42, LITERAL));
     w.push(0.34f32.to_bits());
@@ -857,7 +857,7 @@ pub fn build_bench_textures_nyxs() -> Vec<u8> {
     // Center crosshair lines (|u - 0.5| < 0.008 || |v - 0.5| < 0.008)
     w.push(vop2(0x04, 40, 10, F_HALF));
     w.push(vop2(0x08, 40, 40, vgpr(40)));
-    w.push(vop1(0x27, 40, vgpr(40)));
+    w.push(vop1(0x33, 40, vgpr(40)));
     w.push(vop1(0x01, 41, LITERAL));
     w.push(0.006f32.to_bits());
     w.push(vopc(0x01, 41, vgpr(40))); // |u-0.5| < 0.006
@@ -938,9 +938,9 @@ pub fn build_bench_temporal_nyxs() -> Vec<u8> {
     w.push(vop2(0x08, 14, 8, vgpr(40))); // cx
     w.push(vop2(0x04, 15, 14, vgpr(10))); // ndc_x - cx
     w.push(vop2(0x08, 15, 15, vgpr(15)));
-    w.push(vop1(0x27, 15, vgpr(15))); // |dx|
+    w.push(vop1(0x33, 15, vgpr(15))); // |dx|
     w.push(vop2(0x08, 16, 11, vgpr(11)));
-    w.push(vop1(0x27, 16, vgpr(16))); // |dy|
+    w.push(vop1(0x33, 16, vgpr(16))); // |dy|
     w.push(vop2(0x03, 15, 15, vgpr(16)));
     w.push(vop1(0x01, 42, LITERAL));
     w.push(0.48f32.to_bits());
@@ -1050,7 +1050,7 @@ pub fn build_bench_io_nyxs() -> Vec<u8> {
     w.push(vop1(0x20, 17, vgpr(17))); // [0, 1)
     w.push(vop2(0x04, 17, 17, F_HALF)); // [-0.5, 0.5)
     w.push(vop2(0x08, 17, 17, vgpr(17)));
-    w.push(vop1(0x27, 17, vgpr(17))); // [0, 0.5]
+    w.push(vop1(0x33, 17, vgpr(17))); // [0, 0.5]
     w.push(vop2(0x08, 17, 17, F_TWO));
     w.push(vop2(0x03, 17, 17, F_NEG_ONE)); // [-1, 1] triangle
     w.push(vop1(0x01, 40, LITERAL));
@@ -1062,7 +1062,7 @@ pub fn build_bench_io_nyxs() -> Vec<u8> {
     w.push(vop2(0x03, 17, 17, vgpr(40)));
     w.push(vop2(0x04, 17, 17, vgpr(13)));
     w.push(vop2(0x08, 17, 17, vgpr(17)));
-    w.push(vop1(0x27, 17, vgpr(17)));
+    w.push(vop1(0x33, 17, vgpr(17)));
     w.push(vop1(0x01, 42, LITERAL));
     w.push(0.015f32.to_bits());
     w.push(vopc(0x01, 42, vgpr(17)));
@@ -1130,7 +1130,7 @@ fn emit_bvh_sphere_test(w: &mut Vec<u32>, srv_offset: u32, albedo: [f32; 3]) {
 
     // t_hit = -b - sqrt(max(0.0, disc)) -> v41
     w.push(vop2(0x10, 40, 29, F_ZERO));
-    w.push(vop1(0x27, 40, vgpr(40)));
+    w.push(vop1(0x33, 40, vgpr(40)));
     w.push(vop2(0x08, 41, 27, F_NEG_ONE));
     w.push(vop2(0x04, 41, 40, vgpr(41)));
 
