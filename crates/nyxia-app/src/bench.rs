@@ -904,30 +904,39 @@ pub fn build_bench_temporal_nyxs() -> Vec<u8> {
     w.push(vop2(0x08, 11, 11, F_TWO));
     w.push(vop2(0x03, 11, 11, F_NEG_ONE));
 
-    // High-frequency diagonal bars: t = fract((ndc_x * 6.0 + ndc_y * 6.0 + phase))
+    // High-frequency diagonal bars: continuous triangle wave (avoids 1-ULP step flips across GPUs)
     w.push(vop1(0x01, 40, LITERAL));
     w.push(6.0f32.to_bits());
     w.push(vop2(0x08, 12, 10, vgpr(40)));
     w.push(vop2(0x08, 13, 11, vgpr(40)));
     w.push(vop2(0x03, 12, 12, vgpr(13)));
     w.push(vop2(0x03, 12, 12, vgpr(8)));
-    w.push(vop1(0x20, 12, vgpr(12))); // fract
-    w.push(vopc(0x03, 12, F_HALF)); // 0.5 <= fract
+    w.push(vop1(0x20, 12, vgpr(12))); // fract in [0, 1)
+    w.push(vop2(0x04, 12, 12, F_HALF)); // fract - 0.5 in [-0.5, 0.5)
+    w.push(vop2(0x08, 12, 12, vgpr(12)));
+    w.push(vop1(0x33, 12, vgpr(12))); // |fract - 0.5| in [0, 0.5]
+    w.push(vop2(0x08, 12, 12, F_TWO)); // wave in [0, 1]
+    // r = 0.08 + 0.16 * wave, g = 0.14 + 0.68 * wave, b = 0.18 + 0.42 * wave
     w.push(vop1(0x01, 40, LITERAL));
-    w.push(0.10f32.to_bits());
-    w.push(vop1(0x01, 41, LITERAL));
-    w.push(0.24f32.to_bits());
-    w.push(vop2(0x01, 20, 41, vgpr(40)));
+    w.push(0.16f32.to_bits());
+    w.push(vop2(0x08, 20, 12, vgpr(40)));
+    w.push(vop1(0x01, 40, LITERAL));
+    w.push(0.08f32.to_bits());
+    w.push(vop2(0x03, 20, 20, vgpr(40)));
+
+    w.push(vop1(0x01, 40, LITERAL));
+    w.push(0.68f32.to_bits());
+    w.push(vop2(0x08, 21, 12, vgpr(40)));
+    w.push(vop1(0x01, 40, LITERAL));
+    w.push(0.14f32.to_bits());
+    w.push(vop2(0x03, 21, 21, vgpr(40)));
+
+    w.push(vop1(0x01, 40, LITERAL));
+    w.push(0.42f32.to_bits());
+    w.push(vop2(0x08, 22, 12, vgpr(40)));
     w.push(vop1(0x01, 40, LITERAL));
     w.push(0.18f32.to_bits());
-    w.push(vop1(0x01, 41, LITERAL));
-    w.push(0.76f32.to_bits());
-    w.push(vop2(0x01, 21, 41, vgpr(40)));
-    w.push(vop1(0x01, 40, LITERAL));
-    w.push(0.20f32.to_bits());
-    w.push(vop1(0x01, 41, LITERAL));
-    w.push(0.58f32.to_bits());
-    w.push(vop2(0x01, 22, 41, vgpr(40)));
+    w.push(vop2(0x03, 22, 22, vgpr(40)));
 
     // Depth = 0.85 for background, 0.25 for foreground disocclusion diamond
     w.push(vop1(0x01, 30, LITERAL));
