@@ -3669,8 +3669,10 @@ fn emit_dxil_spirv(
                                 class =
                                     elems.get(3).and_then(|&a| get_const_u32(a)).unwrap_or(0) as u8;
                             }
-                            let register = lower_bound.saturating_add(idx);
-                            if upper_bound != u32::MAX && register > upper_bound {
+                            let register = idx;
+                            if register < lower_bound
+                                || (upper_bound != u32::MAX && register > upper_bound)
+                            {
                                 return Err(ShaderBridgeError::Malformed(
                                     "createHandleFromBinding index out of range",
                                 ));
