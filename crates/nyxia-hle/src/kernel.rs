@@ -659,13 +659,17 @@ pub fn run_guest_entry<F: FnOnce() -> u64>(f: F) -> u64 {
         let mut buf = GuestJumpBuf::default();
         let prev = GUEST_EXIT_ENV.with(|c| c.replace(&mut buf as *mut GuestJumpBuf));
         let _guard = ResetGuard(prev);
-        // SAFETY: `buf` is stack-pinned for the duration of `run_guest_entry` and
-        // `nyxia_hle_setjmp` returns 0 on initial setup and 1 when jumped to by `ExitProcess`.
-        if unsafe { nyxia_hle_setjmp(&mut buf) } == 0 {
-            f()
-        } else {
-            u64::from(GUEST_EXIT_CODE.with(|c| c.get()))
-        }
+        let res = {
+            let _exec_scope = crate::tls_bridge::GuestTlsExecScope::enter();
+            // SAFETY: `buf` is stack-pinned for the duration of `run_guest_entry` and
+            // `nyxia_hle_setjmp` returns 0 on initial setup and 1 when jumped to by `ExitProcess`.
+            if unsafe { nyxia_hle_setjmp(&mut buf) } == 0 {
+                Some(f())
+            } else {
+                None
+            }
+        };
+        res.unwrap_or_else(|| u64::from(GUEST_EXIT_CODE.with(|c| c.get())))
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
@@ -4139,6 +4143,7 @@ pub mod abi {
             type FlsCallbackFn = unsafe extern "win64" fn(*mut c_void);
             // SAFETY: `cb` was registered via `FlsAlloc`.
             let func: FlsCallbackFn = unsafe { std::mem::transmute(cb) };
+            let _exec_scope = crate::tls_bridge::GuestTlsExecScope::enter();
             for v in vals_to_free {
                 unsafe { func(v as *mut c_void) };
             }
@@ -4702,6 +4707,7 @@ pub mod abi {
             if addr != 0 {
                 // SAFETY: Non-null `_initterm` entry is `extern "win64" fn()`.
                 let f: unsafe extern "win64" fn() = unsafe { std::mem::transmute(addr) };
+                let _exec_scope = crate::tls_bridge::GuestTlsExecScope::enter();
                 unsafe { f() };
             }
             cur = unsafe { cur.add(1) };
@@ -4726,6 +4732,7 @@ pub mod abi {
             if addr != 0 {
                 // SAFETY: Non-null `_initterm_e` entry is `extern "win64" fn() -> i32`.
                 let f: unsafe extern "win64" fn() -> i32 = unsafe { std::mem::transmute(addr) };
+                let _exec_scope = crate::tls_bridge::GuestTlsExecScope::enter();
                 let rc = unsafe { f() };
                 if rc != 0 {
                     return rc;

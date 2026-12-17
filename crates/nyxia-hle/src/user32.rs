@@ -367,6 +367,7 @@ pub unsafe extern "win64" fn win64_create_window_ex_w(
         type WndProcFn = unsafe extern "win64" fn(isize, u32, usize, isize) -> isize;
         // SAFETY: `wnd_proc` was registered via `RegisterClassExW`.
         let proc: WndProcFn = unsafe { std::mem::transmute(wnd_proc) };
+        let _exec_scope = crate::tls_bridge::GuestTlsExecScope::enter();
         let res = unsafe { proc(hwnd, WM_CREATE, 0, (&raw const create_struct) as isize) };
         if res == -1 {
             ctx.user32()
@@ -509,6 +510,7 @@ pub unsafe extern "win64" fn win64_create_window_ex_a(
         type WndProcFn = unsafe extern "win64" fn(isize, u32, usize, isize) -> isize;
         // SAFETY: `wnd_proc` was registered via `RegisterClassExA`.
         let proc: WndProcFn = unsafe { std::mem::transmute(wnd_proc) };
+        let _exec_scope = crate::tls_bridge::GuestTlsExecScope::enter();
         let res = unsafe { proc(hwnd, WM_CREATE, 0, (&raw const create_struct) as isize) };
         if res == -1 {
             ctx.user32()
@@ -541,6 +543,7 @@ pub extern "win64" fn win64_destroy_window(hwnd: isize) -> i32 {
         type WndProcFn = unsafe extern "win64" fn(isize, u32, usize, isize) -> isize;
         // SAFETY: `wnd_proc` was registered via `RegisterClassExW`.
         let proc: WndProcFn = unsafe { std::mem::transmute(wnd_proc) };
+        let _exec_scope = crate::tls_bridge::GuestTlsExecScope::enter();
         unsafe { proc(hwnd, WM_DESTROY, 0, 0) };
     }
     ctx.user32()
@@ -889,6 +892,7 @@ pub unsafe extern "win64" fn win64_dispatch_message_w(lp_msg: *const MSG) -> isi
         type WndProcFn = unsafe extern "win64" fn(isize, u32, usize, isize) -> isize;
         // SAFETY: `wnd_proc` was registered via `RegisterClassExW`.
         let proc: WndProcFn = unsafe { std::mem::transmute(wnd_proc) };
+        let _exec_scope = crate::tls_bridge::GuestTlsExecScope::enter();
         unsafe { proc(msg.hwnd, msg.message, msg.wparam, msg.lparam) }
     } else {
         0

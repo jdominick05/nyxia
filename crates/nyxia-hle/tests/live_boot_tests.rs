@@ -1033,8 +1033,13 @@ fn static_tls_address_of_index_patching_and_unique_multi_module_indices() {
         .static_tls_index("app.exe")
         .expect("app.exe static TLS index");
     assert_ne!(dep_idx, exe_idx);
-    assert!(dep_idx >= nyxia_hle::GUEST_STATIC_TLS_BASE_INDEX);
-    assert!(exe_idx >= nyxia_hle::GUEST_STATIC_TLS_BASE_INDEX);
+    if nyxia_hle::tls_bridge::slot0_bridge_available() {
+        assert_eq!(exe_idx, 0);
+        assert!(dep_idx >= 1);
+    } else {
+        assert!(dep_idx >= nyxia_hle::GUEST_STATIC_TLS_BASE_INDEX);
+        assert!(exe_idx >= nyxia_hle::GUEST_STATIC_TLS_BASE_INDEX);
+    }
 
     let dep_img = modules.get_image("dep.dll").unwrap();
     let dep_tpl = dep_img.static_tls_template().unwrap();
@@ -1349,10 +1354,13 @@ fn windows_x64_out_of_order_guard_drop_and_cross_thread_load_library_refresh() {
             .unwrap();
     drop(g_outer); // Out-of-order drop!
     // `base_idx`'s block must remain valid and retain its initialized bytes through `g_inner`.
-    let slot_val = unsafe {
-        let tls_table: *const *const u32;
-        core::arch::asm!("mov {}, gs:[0x58]", out(reg) tls_table, options(nostack, readonly, preserves_flags));
-        *(*tls_table.add(base_idx as usize))
+    let slot_val = {
+        let _exec = nyxia_hle::tls_bridge::GuestTlsExecScope::enter();
+        unsafe {
+            let tls_table: *const *const u32;
+            core::arch::asm!("mov {}, gs:[0x58]", out(reg) tls_table, options(nostack, readonly, preserves_flags));
+            *(*tls_table.add(base_idx as usize))
+        }
     };
     assert_eq!(slot_val, 0x4433_2211);
     assert!(GuestStaticTlsGuard::refresh_active(&[(base_idx + 2, tpl_b.clone())]).unwrap());
@@ -1368,10 +1376,13 @@ fn windows_x64_out_of_order_guard_drop_and_cross_thread_load_library_refresh() {
     let g_top = GuestStaticTlsGuard::enter(&[(base_idx + 1, tpl_b.clone())]).unwrap();
     drop(g_bot);
     drop(g_top);
-    let mid_guest_val = unsafe {
-        let tls_table: *const *const u32;
-        core::arch::asm!("mov {}, gs:[0x58]", out(reg) tls_table, options(nostack, readonly, preserves_flags));
-        *(*tls_table.add(base_idx as usize))
+    let mid_guest_val = {
+        let _exec = nyxia_hle::tls_bridge::GuestTlsExecScope::enter();
+        unsafe {
+            let tls_table: *const *const u32;
+            core::arch::asm!("mov {}, gs:[0x58]", out(reg) tls_table, options(nostack, readonly, preserves_flags));
+            *(*tls_table.add(base_idx as usize))
+        }
     };
     assert_eq!(mid_guest_val, 0x4433_2211);
     assert_eq!(HOST_INTERLEAVE_TLS.with(std::cell::Cell::get), 0x7777_8888);
@@ -1785,4 +1796,172 @@ fn load_library_handle_fallback_increments_refcount_for_loaded_guest_module() {
     // Second FreeLibrary unloads it cleanly.
     assert!(unsafe { ctx.modules().free_library(sub_img.base()).unwrap() });
     assert!(ctx.modules().module_metadata("sub.dll").is_none());
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[test]
+fn windows_x64_slot0_local_exec_and_6arg_trampoline_roundtrip() {
+    use nyxia_hle::KernelContext;
+
+    std::thread_local! {
+        static HOST_SLOT0_COUNTER: std::cell::Cell<u64> = const { std::cell::Cell::new(100) };
+    }
+
+    unsafe extern "win64" fn six_arg_host_tls_thunk(
+        a1: u64,
+        a2: u64,
+        a3: u64,
+        a4: u64,
+        a5: u64,
+        a6: u64,
+    ) -> u64 {
+        let prev = HOST_SLOT0_COUNTER.with(|c| {
+            let v = c.get();
+            c.set(v + 1);
+            v
+        });
+        a1 + a2 * 2 + a3 * 3 + a4 * 4 + a5 * 5 + a6 * 6 + prev
+    }
+
+    assert!(nyxia_hle::tls_bridge::slot0_bridge_available());
+
+    let mut exe = PeBuilder::new(0x1_4000_0000, false);
+    let mut tls_raw = Vec::with_capacity(8);
+    tls_raw.extend_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+    tls_raw.extend_from_slice(&0x1337_C0DEu32.to_le_bytes());
+    let (_tls_idx_rva, _) = exe.add_static_tls(&tls_raw, 16, 0x0050_0000);
+    let iat = exe.add_imports(&[("test_hle.dll", &["six_arg_host_tls"])]);
+    let thunk_iat_rva = iat[0][0];
+
+    let entry_rva = 0x1000u32;
+    let mut code = Vec::new();
+    // push rbx; push rbp; sub rsp, 0x38
+    code.extend_from_slice(&[0x53, 0x55, 0x48, 0x83, 0xEC, 0x38]);
+    // Local-Exec Slot 0 read BEFORE host call: mov rax, gs:[0x58]; mov rax, [rax]; mov ebx, [rax+4]
+    code.extend_from_slice(&[0x65, 0x48, 0x8B, 0x04, 0x25, 0x58, 0x00, 0x00, 0x00]);
+    code.extend_from_slice(&[0x48, 0x8B, 0x00]);
+    code.extend_from_slice(&[0x8B, 0x58, 0x04]);
+    // 6-arg call to imported host thunk(1, 2, 3, 4, 5, 6)
+    code.extend_from_slice(&[0xB9, 0x01, 0x00, 0x00, 0x00]);
+    code.extend_from_slice(&[0xBA, 0x02, 0x00, 0x00, 0x00]);
+    code.extend_from_slice(&[0x41, 0xB8, 0x03, 0x00, 0x00, 0x00]);
+    code.extend_from_slice(&[0x41, 0xB9, 0x04, 0x00, 0x00, 0x00]);
+    code.extend_from_slice(&[0x48, 0xC7, 0x44, 0x24, 0x20, 0x05, 0x00, 0x00, 0x00]);
+    code.extend_from_slice(&[0x48, 0xC7, 0x44, 0x24, 0x28, 0x06, 0x00, 0x00, 0x00]);
+    let call_next_ip = entry_rva + code.len() as u32 + 6;
+    code.extend_from_slice(&[0xFF, 0x15]);
+    code.extend_from_slice(&((thunk_iat_rva as i32) - (call_next_ip as i32)).to_le_bytes());
+    code.extend_from_slice(&[0x48, 0x89, 0xC5]); // mov rbp, rax
+    // Local-Exec Slot 0 read AFTER host call: mov rax, gs:[0x58]; mov rax, [rax]; mov eax, [rax]
+    code.extend_from_slice(&[0x65, 0x48, 0x8B, 0x04, 0x25, 0x58, 0x00, 0x00, 0x00]);
+    code.extend_from_slice(&[0x48, 0x8B, 0x00]);
+    code.extend_from_slice(&[0x8B, 0x00]);
+    // rax = slot0[0] + slot0[1] + thunk_ret
+    code.extend_from_slice(&[0x48, 0x01, 0xD8]); // add rax, rbx
+    code.extend_from_slice(&[0x48, 0x01, 0xE8]); // add rax, rbp
+    code.extend_from_slice(&[0x48, 0x83, 0xC4, 0x38, 0x5D, 0x5B, 0xC3]);
+
+    exe.write_text_at(0, &code);
+    exe.set_entry_point(entry_rva);
+    let exe_bytes = exe.finish();
+
+    let dir = TempDir::new("slot0_local_exec");
+    let src = dir.path().join("src");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(src.join("slot0_app.exe"), &exe_bytes).unwrap();
+    let vfs: Arc<dyn nyxia_vfs::TitleVfs> = Arc::new(LooseDirVfs::open(&src).unwrap());
+    let mem: Arc<dyn HostMemory> = Arc::from(default_memory());
+    let clock: Arc<dyn nyxia_os::HostClock> = Arc::from(nyxia_os::default_clock());
+    let ctx = KernelContext::new(vfs, mem, clock);
+    ctx.modules().register_export(
+        "test_hle",
+        "six_arg_host_tls",
+        six_arg_host_tls_thunk as *const () as usize,
+    );
+
+    let _kernel_guard = KernelContext::enter(&ctx);
+    let entry_img = unsafe { ctx.load_module("slot0_app.exe", None).unwrap() };
+    assert_eq!(ctx.modules().static_tls_index("slot0_app.exe"), Some(0));
+
+    let val = unsafe { entry_img.call_entry_u64(0).unwrap() };
+    let expected = 0xDEAD_BEEFu64 + 0x1337_C0DEu64 + (1 + 4 + 9 + 16 + 25 + 36 + 100);
+    assert_eq!(val, expected);
+    assert_eq!(HOST_SLOT0_COUNTER.with(std::cell::Cell::get), 101);
+
+    unsafe { ctx.unload_modules() };
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[test]
+fn windows_x64_slot0_exit_process_restores_host_tls_and_ret_sp() {
+    use nyxia_hle::KernelContext;
+    use nyxia_hle::kernel::abi;
+
+    std::thread_local! {
+        static HOST_EXIT_CHECK: std::cell::Cell<u64> = const { std::cell::Cell::new(0xABCD_1234) };
+    }
+
+    assert!(nyxia_hle::tls_bridge::slot0_bridge_available());
+    let host_ptr_before = unsafe {
+        let p: *mut *mut u8;
+        core::arch::asm!("mov {}, gs:[0x58]", out(reg) p, options(nostack, readonly, preserves_flags));
+        p
+    };
+
+    let mut exe = PeBuilder::new(0x1_4000_0000, false);
+    let mut tls_raw = Vec::with_capacity(4);
+    tls_raw.extend_from_slice(&0x0000_0077u32.to_le_bytes());
+    let (_tls_idx_rva, _) = exe.add_static_tls(&tls_raw, 16, 0x0050_0000);
+    let iat = exe.add_imports(&[("kernel32.dll", &["ExitProcess"])]);
+    let exit_iat_rva = iat[0][0];
+
+    let entry_rva = 0x1000u32;
+    let mut code = Vec::new();
+    code.extend_from_slice(&[0x48, 0x83, 0xEC, 0x28]); // sub rsp, 0x28
+    // Read slot 0 directly into ecx: mov rax, gs:[0x58]; mov rax, [rax]; mov ecx, [rax]
+    code.extend_from_slice(&[0x65, 0x48, 0x8B, 0x04, 0x25, 0x58, 0x00, 0x00, 0x00]);
+    code.extend_from_slice(&[0x48, 0x8B, 0x00]);
+    code.extend_from_slice(&[0x8B, 0x08]);
+    let call_next_ip = entry_rva + code.len() as u32 + 6;
+    code.extend_from_slice(&[0xFF, 0x15]);
+    code.extend_from_slice(&((exit_iat_rva as i32) - (call_next_ip as i32)).to_le_bytes());
+    code.extend_from_slice(&[0x48, 0x83, 0xC4, 0x28, 0xC3]);
+
+    exe.write_text_at(0, &code);
+    exe.set_entry_point(entry_rva);
+    let exe_bytes = exe.finish();
+
+    let dir = TempDir::new("slot0_exit_process");
+    let src = dir.path().join("src");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(src.join("exit_app.exe"), &exe_bytes).unwrap();
+    let vfs: Arc<dyn nyxia_vfs::TitleVfs> = Arc::new(LooseDirVfs::open(&src).unwrap());
+    let mem: Arc<dyn HostMemory> = Arc::from(default_memory());
+    let clock: Arc<dyn nyxia_os::HostClock> = Arc::from(nyxia_os::default_clock());
+    let ctx = KernelContext::new(vfs, mem, clock);
+    ctx.modules().register_export(
+        "kernel32",
+        "ExitProcess",
+        abi::win64_exit_process as *const () as usize,
+    );
+
+    let _kernel_guard = KernelContext::enter(&ctx);
+    let entry_img = unsafe { ctx.load_module("exit_app.exe", None).unwrap() };
+    assert_eq!(ctx.modules().static_tls_index("exit_app.exe"), Some(0));
+
+    let code1 = unsafe { entry_img.call_entry_u64(0).unwrap() };
+    assert_eq!(code1, 0x77);
+    let host_ptr_after = unsafe {
+        let p: *mut *mut u8;
+        core::arch::asm!("mov {}, gs:[0x58]", out(reg) p, options(nostack, readonly, preserves_flags));
+        p
+    };
+    assert_eq!(host_ptr_after, host_ptr_before);
+    assert_eq!(HOST_EXIT_CHECK.with(std::cell::Cell::get), 0xABCD_1234);
+
+    // Re-entering on the same thread confirms `ret_sp` was unwound cleanly.
+    let code2 = unsafe { entry_img.call_entry_u64(0).unwrap() };
+    assert_eq!(code2, 0x77);
+
+    unsafe { ctx.unload_modules() };
 }

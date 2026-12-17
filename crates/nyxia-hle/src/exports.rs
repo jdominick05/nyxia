@@ -76,6 +76,11 @@ impl ExportRegistry {
             .insert((norm_mod, ExportKey::Ordinal(ordinal)), addr);
     }
 
+    /// Iterate mutably over all registered thunk addresses in this registry.
+    pub fn addresses_mut(&mut self) -> impl Iterator<Item = &mut usize> {
+        self.entries.values_mut()
+    }
+
     /// Map `alias_module` to forward unresolved lookups to `target_module`.
     pub fn register_alias(&mut self, alias_module: &str, target_module: &str) {
         let alias = normalize_module_name(alias_module);

@@ -319,6 +319,7 @@ unsafe extern "win64" fn win64_execute_onexit_table(table: *mut CrtOnexitTable) 
                 let func: unsafe extern "win64" fn() -> i32 =
                     unsafe { std::mem::transmute(fn_ptr) };
                 // SAFETY: invoking registered onexit function in LIFO order.
+                let _exec_scope = crate::tls_bridge::GuestTlsExecScope::enter();
                 let _ = unsafe { func() };
             }
         }

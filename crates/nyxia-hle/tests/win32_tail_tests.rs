@@ -980,7 +980,7 @@ fn threadpool_work_and_queue_user_work_item_propagate_kernel_context() {
 
     let tp_seen = AtomicU32::new(0);
     let wk = create_work(
-        tp_work_check_ctx as *const () as usize,
+        nyxia_hle::tls_bridge::wrap_host_thunk(tp_work_check_ctx as *const () as usize),
         (&raw const tp_seen) as usize,
         std::ptr::null(),
     );
@@ -997,7 +997,7 @@ fn threadpool_work_and_queue_user_work_item_propagate_kernel_context() {
     };
     assert_ne!(
         queue_user_work_item(
-            quwi_check_ctx as *const () as usize,
+            nyxia_hle::tls_bridge::wrap_host_thunk(quwi_check_ctx as *const () as usize),
             (&raw const quwi_state) as usize,
             0,
         ),
@@ -1212,7 +1212,7 @@ fn threadpool_work_and_queue_user_work_item_dispatch_static_tls_callbacks() {
     // 1. SubmitThreadpoolWork must trigger DLL_THREAD_ATTACH (2) and DLL_THREAD_DETACH (3).
     let tp_seen = AtomicU32::new(0);
     let wk = create_work(
-        tp_work_check_ctx as *const () as usize,
+        nyxia_hle::tls_bridge::wrap_host_thunk(tp_work_check_ctx as *const () as usize),
         (&raw const tp_seen) as usize,
         std::ptr::null(),
     );
@@ -1248,7 +1248,7 @@ fn threadpool_work_and_queue_user_work_item_dispatch_static_tls_callbacks() {
     };
     assert_ne!(
         queue_user_work_item(
-            quwi_check_ctx as *const () as usize,
+            nyxia_hle::tls_bridge::wrap_host_thunk(quwi_check_ctx as *const () as usize),
             (&raw const quwi_state) as usize,
             0,
         ),

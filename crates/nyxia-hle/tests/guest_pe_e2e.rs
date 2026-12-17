@@ -1402,12 +1402,12 @@ fn multi_module_cycle_detection_dedup_and_forwarders() {
         unsafe { abi::win64_get_proc_address(k32, c"CreateThread".as_ptr().cast()) };
     assert_eq!(
         create_thread_addr,
-        abi::win64_create_thread as *const () as usize
+        nyxia_hle::tls_bridge::wrap_host_thunk(abi::win64_create_thread as *const () as usize)
     );
     let xinput_addr = unsafe { abi::win64_get_proc_address(xi, c"XInputGetState".as_ptr().cast()) };
     assert_eq!(
         xinput_addr,
-        abi::win64_xinput_get_state as *const () as usize
+        nyxia_hle::tls_bridge::wrap_host_thunk(abi::win64_xinput_get_state as *const () as usize)
     );
 
     // 5. DllMain returning FALSE rolls back registration so it is not handed out unattached.

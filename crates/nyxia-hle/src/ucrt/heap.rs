@@ -75,6 +75,7 @@ unsafe extern "win64" fn win64_callnewh(size: usize) -> i32 {
     // SAFETY: caller registered a valid Win64 `_PNH` (`int (*)(size_t)`) via `_set_new_handler`.
     let func: unsafe extern "win64" fn(usize) -> i32 = unsafe { std::mem::transmute(handler) };
     // SAFETY: invoking registered Win64 new-handler callback.
+    let _exec_scope = crate::tls_bridge::GuestTlsExecScope::enter();
     unsafe { func(size) }
 }
 

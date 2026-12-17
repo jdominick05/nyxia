@@ -18,6 +18,7 @@ pub mod pe;
 pub mod seh;
 pub mod threadpool;
 pub mod tls;
+pub mod tls_bridge;
 pub mod ucrt;
 pub mod user32;
 pub mod win32_extra;
