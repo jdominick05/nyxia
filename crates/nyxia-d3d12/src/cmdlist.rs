@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use gantry_host_api::command::{
@@ -35,8 +36,8 @@ use crate::types::{
     D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
     D3D12_RESOURCE_BARRIER_TYPE_UAV, D3D12_TEXTURE_COPY_LOCATION,
     D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-    D3D12_VERTEX_BUFFER_VIEW, D3D12_VIEWPORT, d3d_topology_to_gantry, d3d12_state_to_gantry,
-    dxgi_to_format, dxgi_to_index_format,
+    D3D12_VERTEX_BUFFER_VIEW, D3D12_VIEWPORT, DXGI_FORMAT, d3d_topology_to_gantry,
+    d3d12_state_to_gantry, dxgi_to_format, dxgi_to_index_format,
 };
 
 /// Registry of live buffer GPU virtual address ranges for `IASetVertexBuffers`,
@@ -70,42 +71,65 @@ impl BufferAddressRegistry {
     }
 }
 
+/// First vtable slot index of the nyxia-owned Xbox graphics-command-list discovery region.
+///
+/// Immediately follows the 60-slot (slots `0..=59`) canonical public
+/// `ID3D12GraphicsCommandList` prefix from public Windows SDK 10.0.26100.0 `um/d3d12.h`.
+pub const XBOX_CMDLIST_EXT_BASE_SLOT: u32 = 60;
+
+/// Number of distinct traced discovery slots (slots `60..=123`) in the nyxia-owned tail.
+pub const XBOX_CMDLIST_EXT_SLOT_COUNT: usize = 64;
+
+/// Win64 ABI signature shared by every Xbox graphics-command-list discovery slot stub.
+///
+/// Only raw register values `this`, `arg1`, `arg2`, and `arg3` are observed; they are never
+/// dereferenced.
+pub type XboxGraphicsCommandListExtensionFn =
+    unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> i32;
+
 /// `ID3D12GraphicsCommandList` Win64 COM vtable.
+///
+/// Slots `0..=59` are the canonical public `ID3D12GraphicsCommandList` prefix from public
+/// Windows SDK 10.0.26100.0 `um/d3d12.h`: `IUnknown` (`0..=2`), `ID3D12Object` (`3..=6`),
+/// `ID3D12DeviceChild` (`7`), `ID3D12CommandList` (`8`), and
+/// `ID3D12GraphicsCommandList` (`9..=59`, `Close` through `ExecuteIndirect`). Slots `60..=123`
+/// are a bounded nyxia-owned discovery tail (not a Microsoft/Xbox ABI claim): 64 distinct
+/// non-dereferencing `E_NOTIMPL` stubs traced once per slot under `NYXIA_TRACE_D3D12`.
 #[repr(C)]
 pub struct ID3D12GraphicsCommandListVtbl {
-    /// `IUnknown` base.
+    /// `IUnknown` base (slots `0..=2`).
     pub unknown: IUnknownVtbl,
-    /// `ID3D12Object::GetPrivateData`.
+    /// `ID3D12Object::GetPrivateData` (public slot 3).
     pub get_private_data:
         unsafe extern "win64" fn(*mut c_void, *const GUID, *mut u32, *mut c_void) -> HRESULT,
-    /// `ID3D12Object::SetPrivateData`.
+    /// `ID3D12Object::SetPrivateData` (public slot 4).
     pub set_private_data:
         unsafe extern "win64" fn(*mut c_void, *const GUID, u32, *const c_void) -> HRESULT,
-    /// `ID3D12Object::SetPrivateDataInterface`.
+    /// `ID3D12Object::SetPrivateDataInterface` (public slot 5).
     pub set_private_data_interface:
         unsafe extern "win64" fn(*mut c_void, *const GUID, *const c_void) -> HRESULT,
-    /// `ID3D12Object::SetName`.
+    /// `ID3D12Object::SetName` (public slot 6).
     pub set_name: unsafe extern "win64" fn(*mut c_void, *const u16) -> HRESULT,
-    /// `ID3D12DeviceChild::GetDevice`.
+    /// `ID3D12DeviceChild::GetDevice` (public slot 7).
     pub get_device: unsafe extern "win64" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
-    /// `ID3D12CommandList::GetType`.
+    /// `ID3D12CommandList::GetType` (public slot 8).
     pub get_type: unsafe extern "win64" fn(*mut c_void) -> D3D12_COMMAND_LIST_TYPE,
-    /// `ID3D12GraphicsCommandList::Close`.
+    /// `ID3D12GraphicsCommandList::Close` (public slot 9).
     pub close: unsafe extern "win64" fn(*mut c_void) -> HRESULT,
-    /// `ID3D12GraphicsCommandList::Reset`.
+    /// `ID3D12GraphicsCommandList::Reset` (public slot 10).
     pub reset: unsafe extern "win64" fn(*mut c_void, *mut c_void, *mut c_void) -> HRESULT,
-    /// `ID3D12GraphicsCommandList::ClearState`.
+    /// `ID3D12GraphicsCommandList::ClearState` (public slot 11).
     pub clear_state: unsafe extern "win64" fn(*mut c_void, *mut c_void),
-    /// `ID3D12GraphicsCommandList::DrawInstanced`.
+    /// `ID3D12GraphicsCommandList::DrawInstanced` (public slot 12).
     pub draw_instanced: unsafe extern "win64" fn(*mut c_void, u32, u32, u32, u32),
-    /// `ID3D12GraphicsCommandList::DrawIndexedInstanced`.
+    /// `ID3D12GraphicsCommandList::DrawIndexedInstanced` (public slot 13).
     pub draw_indexed_instanced: unsafe extern "win64" fn(*mut c_void, u32, u32, u32, i32, u32),
-    /// `ID3D12GraphicsCommandList::Dispatch`.
+    /// `ID3D12GraphicsCommandList::Dispatch` (public slot 14).
     pub dispatch: unsafe extern "win64" fn(*mut c_void, u32, u32, u32),
-    /// `ID3D12GraphicsCommandList::CopyBufferRegion`.
+    /// `ID3D12GraphicsCommandList::CopyBufferRegion` (public slot 15).
     pub copy_buffer_region:
         unsafe extern "win64" fn(*mut c_void, *mut c_void, u64, *mut c_void, u64, u64),
-    /// `ID3D12GraphicsCommandList::CopyTextureRegion`.
+    /// `ID3D12GraphicsCommandList::CopyTextureRegion` (public slot 16).
     pub copy_texture_region: unsafe extern "win64" fn(
         *mut c_void,
         *const D3D12_TEXTURE_COPY_LOCATION,
@@ -115,68 +139,94 @@ pub struct ID3D12GraphicsCommandListVtbl {
         *const D3D12_TEXTURE_COPY_LOCATION,
         *const D3D12_BOX,
     ),
-    /// `ID3D12GraphicsCommandList::CopyResource`.
+    /// `ID3D12GraphicsCommandList::CopyResource` (public slot 17).
     pub copy_resource: unsafe extern "win64" fn(*mut c_void, *mut c_void, *mut c_void),
-    /// `ID3D12GraphicsCommandList::IASetPrimitiveTopology`.
+    /// `ID3D12GraphicsCommandList::CopyTiles` (public slot 18).
+    ///
+    /// Exact C signature: `void (ID3D12Resource*, const D3D12_TILED_RESOURCE_COORDINATE*,
+    /// const D3D12_TILE_REGION_SIZE*, ID3D12Resource*, UINT64, D3D12_TILE_COPY_FLAGS)`.
+    pub copy_tiles: unsafe extern "win64" fn(
+        *mut c_void,
+        *mut c_void,
+        *const c_void,
+        *const c_void,
+        *mut c_void,
+        u64,
+        u32,
+    ),
+    /// `ID3D12GraphicsCommandList::ResolveSubresource` (public slot 19).
+    ///
+    /// Exact C signature: `void (ID3D12Resource*, UINT, ID3D12Resource*, UINT, DXGI_FORMAT)`.
+    pub resolve_subresource:
+        unsafe extern "win64" fn(*mut c_void, *mut c_void, u32, *mut c_void, u32, DXGI_FORMAT),
+    /// `ID3D12GraphicsCommandList::IASetPrimitiveTopology` (public slot 20).
     pub ia_set_primitive_topology: unsafe extern "win64" fn(*mut c_void, D3D_PRIMITIVE_TOPOLOGY),
-    /// `ID3D12GraphicsCommandList::RSSetViewports`.
+    /// `ID3D12GraphicsCommandList::RSSetViewports` (public slot 21).
     pub rs_set_viewports: unsafe extern "win64" fn(*mut c_void, u32, *const D3D12_VIEWPORT),
-    /// `ID3D12GraphicsCommandList::RSSetScissorRects`.
+    /// `ID3D12GraphicsCommandList::RSSetScissorRects` (public slot 22).
     pub rs_set_scissor_rects: unsafe extern "win64" fn(*mut c_void, u32, *const D3D12_RECT),
-    /// `ID3D12GraphicsCommandList::OMSetBlendFactor`.
+    /// `ID3D12GraphicsCommandList::OMSetBlendFactor` (public slot 23).
     pub om_set_blend_factor: unsafe extern "win64" fn(*mut c_void, *const [f32; 4]),
-    /// `ID3D12GraphicsCommandList::OMSetStencilRef`.
+    /// `ID3D12GraphicsCommandList::OMSetStencilRef` (public slot 24).
     pub om_set_stencil_ref: unsafe extern "win64" fn(*mut c_void, u32),
-    /// `ID3D12GraphicsCommandList::SetPipelineState`.
+    /// `ID3D12GraphicsCommandList::SetPipelineState` (public slot 25).
     pub set_pipeline_state: unsafe extern "win64" fn(*mut c_void, *mut c_void),
-    /// `ID3D12GraphicsCommandList::ResourceBarrier`.
+    /// `ID3D12GraphicsCommandList::ResourceBarrier` (public slot 26).
     pub resource_barrier: unsafe extern "win64" fn(*mut c_void, u32, *const D3D12_RESOURCE_BARRIER),
-    /// `ID3D12GraphicsCommandList::SetDescriptorHeaps`.
+    /// `ID3D12GraphicsCommandList::ExecuteBundle` (public slot 27).
+    ///
+    /// Exact C signature: `void (ID3D12GraphicsCommandList*)`.
+    pub execute_bundle: unsafe extern "win64" fn(*mut c_void, *mut c_void),
+    /// `ID3D12GraphicsCommandList::SetDescriptorHeaps` (public slot 28).
     pub set_descriptor_heaps: unsafe extern "win64" fn(*mut c_void, u32, *const *mut c_void),
-    /// `ID3D12GraphicsCommandList::SetComputeRootSignature`.
+    /// `ID3D12GraphicsCommandList::SetComputeRootSignature` (public slot 29).
     pub set_compute_root_signature: unsafe extern "win64" fn(*mut c_void, *mut c_void),
-    /// `ID3D12GraphicsCommandList::SetGraphicsRootSignature`.
+    /// `ID3D12GraphicsCommandList::SetGraphicsRootSignature` (public slot 30).
     pub set_graphics_root_signature: unsafe extern "win64" fn(*mut c_void, *mut c_void),
-    /// `ID3D12GraphicsCommandList::SetComputeRootDescriptorTable`.
+    /// `ID3D12GraphicsCommandList::SetComputeRootDescriptorTable` (public slot 31).
     pub set_compute_root_descriptor_table:
         unsafe extern "win64" fn(*mut c_void, u32, D3D12_GPU_DESCRIPTOR_HANDLE),
-    /// `ID3D12GraphicsCommandList::SetGraphicsRootDescriptorTable`.
+    /// `ID3D12GraphicsCommandList::SetGraphicsRootDescriptorTable` (public slot 32).
     pub set_graphics_root_descriptor_table:
         unsafe extern "win64" fn(*mut c_void, u32, D3D12_GPU_DESCRIPTOR_HANDLE),
-    /// `ID3D12GraphicsCommandList::SetComputeRoot32BitConstant`.
+    /// `ID3D12GraphicsCommandList::SetComputeRoot32BitConstant` (public slot 33).
     pub set_compute_root_32bit_constant: unsafe extern "win64" fn(*mut c_void, u32, u32, u32),
-    /// `ID3D12GraphicsCommandList::SetGraphicsRoot32BitConstant`.
+    /// `ID3D12GraphicsCommandList::SetGraphicsRoot32BitConstant` (public slot 34).
     pub set_graphics_root_32bit_constant: unsafe extern "win64" fn(*mut c_void, u32, u32, u32),
-    /// `ID3D12GraphicsCommandList::SetComputeRoot32BitConstants`.
+    /// `ID3D12GraphicsCommandList::SetComputeRoot32BitConstants` (public slot 35).
     pub set_compute_root_32bit_constants:
         unsafe extern "win64" fn(*mut c_void, u32, u32, *const c_void, u32),
-    /// `ID3D12GraphicsCommandList::SetGraphicsRoot32BitConstants`.
+    /// `ID3D12GraphicsCommandList::SetGraphicsRoot32BitConstants` (public slot 36).
     pub set_graphics_root_32bit_constants:
         unsafe extern "win64" fn(*mut c_void, u32, u32, *const c_void, u32),
-    /// `ID3D12GraphicsCommandList::SetComputeRootConstantBufferView`.
+    /// `ID3D12GraphicsCommandList::SetComputeRootConstantBufferView` (public slot 37).
     pub set_compute_root_constant_buffer_view:
         unsafe extern "win64" fn(*mut c_void, u32, D3D12_GPU_VIRTUAL_ADDRESS),
-    /// `ID3D12GraphicsCommandList::SetGraphicsRootConstantBufferView`.
+    /// `ID3D12GraphicsCommandList::SetGraphicsRootConstantBufferView` (public slot 38).
     pub set_graphics_root_constant_buffer_view:
         unsafe extern "win64" fn(*mut c_void, u32, D3D12_GPU_VIRTUAL_ADDRESS),
-    /// `ID3D12GraphicsCommandList::SetComputeRootShaderResourceView`.
+    /// `ID3D12GraphicsCommandList::SetComputeRootShaderResourceView` (public slot 39).
     pub set_compute_root_shader_resource_view:
         unsafe extern "win64" fn(*mut c_void, u32, D3D12_GPU_VIRTUAL_ADDRESS),
-    /// `ID3D12GraphicsCommandList::SetGraphicsRootShaderResourceView`.
+    /// `ID3D12GraphicsCommandList::SetGraphicsRootShaderResourceView` (public slot 40).
     pub set_graphics_root_shader_resource_view:
         unsafe extern "win64" fn(*mut c_void, u32, D3D12_GPU_VIRTUAL_ADDRESS),
-    /// `ID3D12GraphicsCommandList::SetComputeRootUnorderedAccessView`.
+    /// `ID3D12GraphicsCommandList::SetComputeRootUnorderedAccessView` (public slot 41).
     pub set_compute_root_unordered_access_view:
         unsafe extern "win64" fn(*mut c_void, u32, D3D12_GPU_VIRTUAL_ADDRESS),
-    /// `ID3D12GraphicsCommandList::SetGraphicsRootUnorderedAccessView`.
+    /// `ID3D12GraphicsCommandList::SetGraphicsRootUnorderedAccessView` (public slot 42).
     pub set_graphics_root_unordered_access_view:
         unsafe extern "win64" fn(*mut c_void, u32, D3D12_GPU_VIRTUAL_ADDRESS),
-    /// `ID3D12GraphicsCommandList::IASetIndexBuffer`.
+    /// `ID3D12GraphicsCommandList::IASetIndexBuffer` (public slot 43).
     pub ia_set_index_buffer: unsafe extern "win64" fn(*mut c_void, *const D3D12_INDEX_BUFFER_VIEW),
-    /// `ID3D12GraphicsCommandList::IASetVertexBuffers`.
+    /// `ID3D12GraphicsCommandList::IASetVertexBuffers` (public slot 44).
     pub ia_set_vertex_buffers:
         unsafe extern "win64" fn(*mut c_void, u32, u32, *const D3D12_VERTEX_BUFFER_VIEW),
-    /// `ID3D12GraphicsCommandList::OMSetRenderTargets`.
+    /// `ID3D12GraphicsCommandList::SOSetTargets` (public slot 45).
+    ///
+    /// Exact C signature: `void (UINT, UINT, const D3D12_STREAM_OUTPUT_BUFFER_VIEW*)`.
+    pub so_set_targets: unsafe extern "win64" fn(*mut c_void, u32, u32, *const c_void),
+    /// `ID3D12GraphicsCommandList::OMSetRenderTargets` (public slot 46).
     pub om_set_render_targets: unsafe extern "win64" fn(
         *mut c_void,
         u32,
@@ -184,7 +234,7 @@ pub struct ID3D12GraphicsCommandListVtbl {
         i32,
         *const D3D12_CPU_DESCRIPTOR_HANDLE,
     ),
-    /// `ID3D12GraphicsCommandList::ClearDepthStencilView`.
+    /// `ID3D12GraphicsCommandList::ClearDepthStencilView` (public slot 47).
     pub clear_depth_stencil_view: unsafe extern "win64" fn(
         *mut c_void,
         D3D12_CPU_DESCRIPTOR_HANDLE,
@@ -194,7 +244,7 @@ pub struct ID3D12GraphicsCommandListVtbl {
         u32,
         *const D3D12_RECT,
     ),
-    /// `ID3D12GraphicsCommandList::ClearRenderTargetView`.
+    /// `ID3D12GraphicsCommandList::ClearRenderTargetView` (public slot 48).
     pub clear_render_target_view: unsafe extern "win64" fn(
         *mut c_void,
         D3D12_CPU_DESCRIPTOR_HANDLE,
@@ -202,6 +252,75 @@ pub struct ID3D12GraphicsCommandListVtbl {
         u32,
         *const D3D12_RECT,
     ),
+    /// `ID3D12GraphicsCommandList::ClearUnorderedAccessViewUint` (public slot 49).
+    ///
+    /// Exact C signature: `void (D3D12_GPU_DESCRIPTOR_HANDLE, D3D12_CPU_DESCRIPTOR_HANDLE,
+    /// ID3D12Resource*, const UINT[4], UINT, const D3D12_RECT*)`.
+    pub clear_unordered_access_view_uint: unsafe extern "win64" fn(
+        *mut c_void,
+        D3D12_GPU_DESCRIPTOR_HANDLE,
+        D3D12_CPU_DESCRIPTOR_HANDLE,
+        *mut c_void,
+        *const [u32; 4],
+        u32,
+        *const D3D12_RECT,
+    ),
+    /// `ID3D12GraphicsCommandList::ClearUnorderedAccessViewFloat` (public slot 50).
+    ///
+    /// Exact C signature: `void (D3D12_GPU_DESCRIPTOR_HANDLE, D3D12_CPU_DESCRIPTOR_HANDLE,
+    /// ID3D12Resource*, const FLOAT[4], UINT, const D3D12_RECT*)`.
+    pub clear_unordered_access_view_float: unsafe extern "win64" fn(
+        *mut c_void,
+        D3D12_GPU_DESCRIPTOR_HANDLE,
+        D3D12_CPU_DESCRIPTOR_HANDLE,
+        *mut c_void,
+        *const [f32; 4],
+        u32,
+        *const D3D12_RECT,
+    ),
+    /// `ID3D12GraphicsCommandList::DiscardResource` (public slot 51).
+    ///
+    /// Exact C signature: `void (ID3D12Resource*, const D3D12_DISCARD_REGION*)`.
+    pub discard_resource: unsafe extern "win64" fn(*mut c_void, *mut c_void, *const c_void),
+    /// `ID3D12GraphicsCommandList::BeginQuery` (public slot 52).
+    ///
+    /// Exact C signature: `void (ID3D12QueryHeap*, D3D12_QUERY_TYPE, UINT)`.
+    pub begin_query: unsafe extern "win64" fn(*mut c_void, *mut c_void, u32, u32),
+    /// `ID3D12GraphicsCommandList::EndQuery` (public slot 53).
+    ///
+    /// Exact C signature: `void (ID3D12QueryHeap*, D3D12_QUERY_TYPE, UINT)`.
+    pub end_query: unsafe extern "win64" fn(*mut c_void, *mut c_void, u32, u32),
+    /// `ID3D12GraphicsCommandList::ResolveQueryData` (public slot 54).
+    ///
+    /// Exact C signature: `void (ID3D12QueryHeap*, D3D12_QUERY_TYPE, UINT, UINT,
+    /// ID3D12Resource*, UINT64)`.
+    pub resolve_query_data:
+        unsafe extern "win64" fn(*mut c_void, *mut c_void, u32, u32, u32, *mut c_void, u64),
+    /// `ID3D12GraphicsCommandList::SetPredication` (public slot 55).
+    ///
+    /// Exact C signature: `void (ID3D12Resource*, UINT64, D3D12_PREDICATION_OP)`.
+    pub set_predication: unsafe extern "win64" fn(*mut c_void, *mut c_void, u64, u32),
+    /// `ID3D12GraphicsCommandList::SetMarker` (public slot 56).
+    ///
+    /// Exact C signature: `void (UINT, const void*, UINT)`.
+    pub set_marker: unsafe extern "win64" fn(*mut c_void, u32, *const c_void, u32),
+    /// `ID3D12GraphicsCommandList::BeginEvent` (public slot 57).
+    ///
+    /// Exact C signature: `void (UINT, const void*, UINT)`.
+    pub begin_event: unsafe extern "win64" fn(*mut c_void, u32, *const c_void, u32),
+    /// `ID3D12GraphicsCommandList::EndEvent` (public slot 58).
+    pub end_event: unsafe extern "win64" fn(*mut c_void),
+    /// `ID3D12GraphicsCommandList::ExecuteIndirect` (public slot 59).
+    ///
+    /// Exact C signature: `void (ID3D12CommandSignature*, UINT, ID3D12Resource*, UINT64,
+    /// ID3D12Resource*, UINT64)`.
+    pub execute_indirect:
+        unsafe extern "win64" fn(*mut c_void, *mut c_void, u32, *mut c_void, u64, *mut c_void, u64),
+    /// Nyxia-owned bounded discovery tail for slots `60..=123` (offset 480, 512 bytes).
+    ///
+    /// 64 distinct traced `E_NOTIMPL` stubs for raw slot discovery; no slot is attributed to
+    /// a real Xbox method name or IID.
+    pub xbox_discovery: [XboxGraphicsCommandListExtensionFn; XBOX_CMDLIST_EXT_SLOT_COUNT],
 }
 
 struct Segment {
@@ -508,6 +627,8 @@ static CMDLIST_VTBL: ID3D12GraphicsCommandListVtbl = ID3D12GraphicsCommandListVt
     copy_buffer_region: cmd_copy_buffer_region,
     copy_texture_region: cmd_copy_texture_region,
     copy_resource: cmd_copy_resource,
+    copy_tiles: stub_copy_tiles,
+    resolve_subresource: stub_resolve_subresource,
     ia_set_primitive_topology: cmd_ia_set_primitive_topology,
     rs_set_viewports: cmd_rs_set_viewports,
     rs_set_scissor_rects: cmd_rs_set_scissor_rects,
@@ -515,6 +636,7 @@ static CMDLIST_VTBL: ID3D12GraphicsCommandListVtbl = ID3D12GraphicsCommandListVt
     om_set_stencil_ref: cmd_om_set_stencil_ref,
     set_pipeline_state: cmd_set_pipeline_state,
     resource_barrier: cmd_resource_barrier,
+    execute_bundle: stub_execute_bundle,
     set_descriptor_heaps: cmd_set_descriptor_heaps,
     set_compute_root_signature: cmd_set_compute_root_signature,
     set_graphics_root_signature: cmd_set_graphics_root_signature,
@@ -532,9 +654,22 @@ static CMDLIST_VTBL: ID3D12GraphicsCommandListVtbl = ID3D12GraphicsCommandListVt
     set_graphics_root_unordered_access_view: cmd_set_graphics_root_unordered_access_view,
     ia_set_index_buffer: cmd_ia_set_index_buffer,
     ia_set_vertex_buffers: cmd_ia_set_vertex_buffers,
+    so_set_targets: stub_so_set_targets,
     om_set_render_targets: cmd_om_set_render_targets,
     clear_depth_stencil_view: cmd_clear_depth_stencil_view,
     clear_render_target_view: cmd_clear_render_target_view,
+    clear_unordered_access_view_uint: stub_clear_unordered_access_view_uint,
+    clear_unordered_access_view_float: stub_clear_unordered_access_view_float,
+    discard_resource: stub_discard_resource,
+    begin_query: stub_begin_query,
+    end_query: stub_end_query,
+    resolve_query_data: stub_resolve_query_data,
+    set_predication: stub_set_predication,
+    set_marker: stub_set_marker,
+    begin_event: stub_begin_event,
+    end_event: stub_end_event,
+    execute_indirect: stub_execute_indirect,
+    xbox_discovery: xbox_discovery_slots(),
 };
 
 fn default_kind_for_type(ty: D3D12_COMMAND_LIST_TYPE) -> CommandListKind {
@@ -2019,3 +2154,467 @@ unsafe extern "win64" fn stub_get_device(
 
 // Keep `dxgi_to_format` imported/used for future placed footprint overrides.
 const _: fn(u32) -> Option<gantry_host_api::resource::Format> = dxgi_to_format;
+
+unsafe extern "win64" fn stub_copy_tiles(
+    _this: *mut c_void,
+    _tiled_resource: *mut c_void,
+    _tile_region_start_coordinate: *const c_void,
+    _tile_region_size: *const c_void,
+    _buffer: *mut c_void,
+    _buffer_start_offset_in_bytes: u64,
+    _flags: u32,
+) {
+}
+
+unsafe extern "win64" fn stub_resolve_subresource(
+    _this: *mut c_void,
+    _dst_resource: *mut c_void,
+    _dst_subresource: u32,
+    _src_resource: *mut c_void,
+    _src_subresource: u32,
+    _format: DXGI_FORMAT,
+) {
+}
+
+unsafe extern "win64" fn stub_execute_bundle(_this: *mut c_void, _command_list: *mut c_void) {}
+
+unsafe extern "win64" fn stub_so_set_targets(
+    _this: *mut c_void,
+    _start_slot: u32,
+    _num_views: u32,
+    _views: *const c_void,
+) {
+}
+
+unsafe extern "win64" fn stub_clear_unordered_access_view_uint(
+    _this: *mut c_void,
+    _view_gpu_handle: D3D12_GPU_DESCRIPTOR_HANDLE,
+    _view_cpu_handle: D3D12_CPU_DESCRIPTOR_HANDLE,
+    _resource: *mut c_void,
+    _values: *const [u32; 4],
+    _num_rects: u32,
+    _rects: *const D3D12_RECT,
+) {
+}
+
+unsafe extern "win64" fn stub_clear_unordered_access_view_float(
+    _this: *mut c_void,
+    _view_gpu_handle: D3D12_GPU_DESCRIPTOR_HANDLE,
+    _view_cpu_handle: D3D12_CPU_DESCRIPTOR_HANDLE,
+    _resource: *mut c_void,
+    _values: *const [f32; 4],
+    _num_rects: u32,
+    _rects: *const D3D12_RECT,
+) {
+}
+
+unsafe extern "win64" fn stub_discard_resource(
+    _this: *mut c_void,
+    _resource: *mut c_void,
+    _region: *const c_void,
+) {
+}
+
+unsafe extern "win64" fn stub_begin_query(
+    _this: *mut c_void,
+    _query_heap: *mut c_void,
+    _ty: u32,
+    _index: u32,
+) {
+}
+
+unsafe extern "win64" fn stub_end_query(
+    _this: *mut c_void,
+    _query_heap: *mut c_void,
+    _ty: u32,
+    _index: u32,
+) {
+}
+
+unsafe extern "win64" fn stub_resolve_query_data(
+    _this: *mut c_void,
+    _query_heap: *mut c_void,
+    _ty: u32,
+    _start_index: u32,
+    _num_queries: u32,
+    _destination_buffer: *mut c_void,
+    _aligned_destination_buffer_offset: u64,
+) {
+}
+
+unsafe extern "win64" fn stub_set_predication(
+    _this: *mut c_void,
+    _buffer: *mut c_void,
+    _aligned_buffer_offset: u64,
+    _operation: u32,
+) {
+}
+
+unsafe extern "win64" fn stub_set_marker(
+    _this: *mut c_void,
+    _metadata: u32,
+    _data: *const c_void,
+    _size: u32,
+) {
+}
+
+unsafe extern "win64" fn stub_begin_event(
+    _this: *mut c_void,
+    _metadata: u32,
+    _data: *const c_void,
+    _size: u32,
+) {
+}
+
+unsafe extern "win64" fn stub_end_event(_this: *mut c_void) {}
+
+unsafe extern "win64" fn stub_execute_indirect(
+    _this: *mut c_void,
+    _command_signature: *mut c_void,
+    _max_command_count: u32,
+    _argument_buffer: *mut c_void,
+    _argument_buffer_offset: u64,
+    _count_buffer: *mut c_void,
+    _count_buffer_offset: u64,
+) {
+}
+
+macro_rules! xbox_cmdlist_discovery_stub {
+    ($name:ident, $index:expr) => {
+        /// Traced `E_NOTIMPL` discovery stub that never dereferences its arguments.
+        unsafe extern "win64" fn $name(
+            this: *mut c_void,
+            arg1: usize,
+            arg2: usize,
+            arg3: usize,
+        ) -> i32 {
+            trace_xbox_cmdlist_ext_slot(
+                XBOX_CMDLIST_EXT_BASE_SLOT + $index,
+                this,
+                arg1,
+                arg2,
+                arg3,
+            );
+            E_NOTIMPL
+        }
+    };
+}
+
+xbox_cmdlist_discovery_stub!(xbox_ext_slot_00, 0);
+xbox_cmdlist_discovery_stub!(xbox_ext_slot_01, 1);
+xbox_cmdlist_discovery_stub!(xbox_ext_slot_02, 2);
+xbox_cmdlist_discovery_stub!(xbox_ext_slot_03, 3);
+xbox_cmdlist_discovery_stub!(xbox_ext_slot_04, 4);
+xbox_cmdlist_discovery_stub!(xbox_ext_slot_05, 5);
+xbox_cmdlist_discovery_stub!(xbox_ext_slot_06, 6);
+xbox_cmdlist_discovery_stub!(xbox_ext_slot_07, 7);
+xbox_cmdlist_discovery_stub!(xbox_ext_slot_08, 8);
+xbox_cmdlist_discovery_stub!(xbox_ext_slot_09, 9);
+xbox_cmdlist_discovery_stub!(xbox_ext_slot_10, 10);
+xbox_cmdlist_discovery_stub!(xbox_ext_slot_11, 11);
+xbox_cmdlist_discovery_stub!(xbox_ext_slot_12, 12);
+xbox_cmdlist_discovery_stub!(xbox_ext_slot_13, 13);
+xbox_cmdlist_discovery_stub!(xbox_ext_slot_14, 14);
+xbox_cmdlist_discovery_stub!(xbox_ext_slot_15, 15);
+xbox_cmdlist_discovery_stub!(xbox_ext_slot_16, 16);
+xbox_cmdlist_discovery_stub!(xbox_ext_slot_17, 17);
+xbox_cmdlist_discovery_stub!(xbox_ext_slot_18, 18);
+xbox_cmdlist_discovery_stub!(xbox_ext_slot_19, 19);
+xbox_cmdlist_discovery_stub!(xbox_ext_slot_20, 20);
+xbox_cmdlist_discovery_stub!(xbox_ext_slot_21, 21);
+xbox_cmdlist_discovery_stub!(xbox_ext_slot_22, 22);
+xbox_cmdlist_discovery_stub!(xbox_ext_slot_23, 23);
+xbox_cmdlist_discovery_stub!(xbox_ext_slot_24, 24);
+xbox_cmdlist_discovery_stub!(xbox_ext_slot_25, 25);
+xbox_cmdlist_discovery_stub!(xbox_ext_slot_26, 26);
+xbox_cmdlist_discovery_stub!(xbox_ext_slot_27, 27);
+xbox_cmdlist_discovery_stub!(xbox_ext_slot_28, 28);
+xbox_cmdlist_discovery_stub!(xbox_ext_slot_29, 29);
+xbox_cmdlist_discovery_stub!(xbox_ext_slot_30, 30);
+xbox_cmdlist_discovery_stub!(xbox_ext_slot_31, 31);
+xbox_cmdlist_discovery_stub!(xbox_ext_slot_32, 32);
+xbox_cmdlist_discovery_stub!(xbox_ext_slot_33, 33);
+xbox_cmdlist_discovery_stub!(xbox_ext_slot_34, 34);
+xbox_cmdlist_discovery_stub!(xbox_ext_slot_35, 35);
+xbox_cmdlist_discovery_stub!(xbox_ext_slot_36, 36);
+xbox_cmdlist_discovery_stub!(xbox_ext_slot_37, 37);
+xbox_cmdlist_discovery_stub!(xbox_ext_slot_38, 38);
+xbox_cmdlist_discovery_stub!(xbox_ext_slot_39, 39);
+xbox_cmdlist_discovery_stub!(xbox_ext_slot_40, 40);
+xbox_cmdlist_discovery_stub!(xbox_ext_slot_41, 41);
+xbox_cmdlist_discovery_stub!(xbox_ext_slot_42, 42);
+xbox_cmdlist_discovery_stub!(xbox_ext_slot_43, 43);
+xbox_cmdlist_discovery_stub!(xbox_ext_slot_44, 44);
+xbox_cmdlist_discovery_stub!(xbox_ext_slot_45, 45);
+xbox_cmdlist_discovery_stub!(xbox_ext_slot_46, 46);
+xbox_cmdlist_discovery_stub!(xbox_ext_slot_47, 47);
+xbox_cmdlist_discovery_stub!(xbox_ext_slot_48, 48);
+xbox_cmdlist_discovery_stub!(xbox_ext_slot_49, 49);
+xbox_cmdlist_discovery_stub!(xbox_ext_slot_50, 50);
+xbox_cmdlist_discovery_stub!(xbox_ext_slot_51, 51);
+xbox_cmdlist_discovery_stub!(xbox_ext_slot_52, 52);
+xbox_cmdlist_discovery_stub!(xbox_ext_slot_53, 53);
+xbox_cmdlist_discovery_stub!(xbox_ext_slot_54, 54);
+xbox_cmdlist_discovery_stub!(xbox_ext_slot_55, 55);
+xbox_cmdlist_discovery_stub!(xbox_ext_slot_56, 56);
+xbox_cmdlist_discovery_stub!(xbox_ext_slot_57, 57);
+xbox_cmdlist_discovery_stub!(xbox_ext_slot_58, 58);
+xbox_cmdlist_discovery_stub!(xbox_ext_slot_59, 59);
+xbox_cmdlist_discovery_stub!(xbox_ext_slot_60, 60);
+xbox_cmdlist_discovery_stub!(xbox_ext_slot_61, 61);
+xbox_cmdlist_discovery_stub!(xbox_ext_slot_62, 62);
+xbox_cmdlist_discovery_stub!(xbox_ext_slot_63, 63);
+
+/// Build the nyxia-owned discovery tail for slots `60..=123`.
+///
+/// Every slot points at a distinct traced `E_NOTIMPL` stub; the value initializes the
+/// trailing `xbox_discovery` field of the static `CMDLIST_VTBL`.
+const fn xbox_discovery_slots() -> [XboxGraphicsCommandListExtensionFn; XBOX_CMDLIST_EXT_SLOT_COUNT]
+{
+    [
+        xbox_ext_slot_00,
+        xbox_ext_slot_01,
+        xbox_ext_slot_02,
+        xbox_ext_slot_03,
+        xbox_ext_slot_04,
+        xbox_ext_slot_05,
+        xbox_ext_slot_06,
+        xbox_ext_slot_07,
+        xbox_ext_slot_08,
+        xbox_ext_slot_09,
+        xbox_ext_slot_10,
+        xbox_ext_slot_11,
+        xbox_ext_slot_12,
+        xbox_ext_slot_13,
+        xbox_ext_slot_14,
+        xbox_ext_slot_15,
+        xbox_ext_slot_16,
+        xbox_ext_slot_17,
+        xbox_ext_slot_18,
+        xbox_ext_slot_19,
+        xbox_ext_slot_20,
+        xbox_ext_slot_21,
+        xbox_ext_slot_22,
+        xbox_ext_slot_23,
+        xbox_ext_slot_24,
+        xbox_ext_slot_25,
+        xbox_ext_slot_26,
+        xbox_ext_slot_27,
+        xbox_ext_slot_28,
+        xbox_ext_slot_29,
+        xbox_ext_slot_30,
+        xbox_ext_slot_31,
+        xbox_ext_slot_32,
+        xbox_ext_slot_33,
+        xbox_ext_slot_34,
+        xbox_ext_slot_35,
+        xbox_ext_slot_36,
+        xbox_ext_slot_37,
+        xbox_ext_slot_38,
+        xbox_ext_slot_39,
+        xbox_ext_slot_40,
+        xbox_ext_slot_41,
+        xbox_ext_slot_42,
+        xbox_ext_slot_43,
+        xbox_ext_slot_44,
+        xbox_ext_slot_45,
+        xbox_ext_slot_46,
+        xbox_ext_slot_47,
+        xbox_ext_slot_48,
+        xbox_ext_slot_49,
+        xbox_ext_slot_50,
+        xbox_ext_slot_51,
+        xbox_ext_slot_52,
+        xbox_ext_slot_53,
+        xbox_ext_slot_54,
+        xbox_ext_slot_55,
+        xbox_ext_slot_56,
+        xbox_ext_slot_57,
+        xbox_ext_slot_58,
+        xbox_ext_slot_59,
+        xbox_ext_slot_60,
+        xbox_ext_slot_61,
+        xbox_ext_slot_62,
+        xbox_ext_slot_63,
+    ]
+}
+
+/// Format one bounded graphics-command-list discovery slot trace line.
+///
+/// Pure and allocation-bounded to the returned `String`: performs no environment read, no
+/// atomic access, no stderr write, and no pointer dereference. Returns `None` when `slot` is
+/// outside the bounded region `60..=123`. Emitted labels use only the nyxia-owned
+/// `ID3D12GraphicsCommandList.ext_slot[<slot>]` form and never claim a real method name.
+#[must_use]
+pub fn format_xbox_cmdlist_ext_slot_trace(
+    slot: u32,
+    this: *mut c_void,
+    arg1: usize,
+    arg2: usize,
+    arg3: usize,
+) -> Option<String> {
+    let index = slot.checked_sub(XBOX_CMDLIST_EXT_BASE_SLOT)?;
+    if index as usize >= XBOX_CMDLIST_EXT_SLOT_COUNT {
+        return None;
+    }
+    Some(format!(
+        "[nyxia-d3d12] ID3D12GraphicsCommandList.ext_slot[{slot}] (this={this:p}, a1={arg1:#x}, a2={arg2:#x}, a3={arg3:#x}) -> hr={}",
+        crate::trace::format_hr(E_NOTIMPL)
+    ))
+}
+
+/// Claim the per-slot first-hit bit in `mask`, bounds-checked before shifting.
+///
+/// Returns `true` only for an in-range discovery slot (`60..=123`) whose bit was previously
+/// clear; returns `false` for out-of-range slots without touching `mask`.
+fn claim_xbox_cmdlist_ext_slot_once(mask: &AtomicU64, slot: u32) -> bool {
+    let Some(index) = slot.checked_sub(XBOX_CMDLIST_EXT_BASE_SLOT) else {
+        return false;
+    };
+    if index as usize >= XBOX_CMDLIST_EXT_SLOT_COUNT || index >= u64::BITS {
+        return false;
+    }
+    let bit = 1u64 << index;
+    mask.fetch_or(bit, Ordering::Relaxed) & bit == 0
+}
+
+/// Dependency-injected first-hit trace helper used by the stubs and by unit tests.
+///
+/// When `enabled` is `false`, returns `None` before any atomic RMW or formatting. When
+/// enabled, returns the formatted line only on the first hit for an in-range slot (claiming
+/// its bit in `mask`), and `None` for out-of-range slots or repeated hits.
+fn trace_xbox_cmdlist_ext_slot_with(
+    slot: u32,
+    this: *mut c_void,
+    arg1: usize,
+    arg2: usize,
+    arg3: usize,
+    enabled: bool,
+    mask: &AtomicU64,
+) -> Option<String> {
+    if !enabled {
+        return None;
+    }
+    if !claim_xbox_cmdlist_ext_slot_once(mask, slot) {
+        return None;
+    }
+    format_xbox_cmdlist_ext_slot_trace(slot, this, arg1, arg2, arg3)
+}
+
+/// Emit a first-hit trace line for a bounded graphics-command-list discovery slot.
+///
+/// The disabled fast path returns after one cached gate check with no formatting, atomic RMW,
+/// or stderr write. At most 64 lines can be emitted per process (one bit per slot).
+fn trace_xbox_cmdlist_ext_slot(
+    slot: u32,
+    this: *mut c_void,
+    arg1: usize,
+    arg2: usize,
+    arg3: usize,
+) {
+    static HIT_MASK: AtomicU64 = AtomicU64::new(0);
+    if let Some(line) = trace_xbox_cmdlist_ext_slot_with(
+        slot,
+        this,
+        arg1,
+        arg2,
+        arg3,
+        crate::trace::d3d12_trace_enabled(),
+        &HIT_MASK,
+    ) {
+        eprintln!("{line}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn xbox_cmdlist_discovery_trace_disabled_path_is_pure() {
+        let mask = AtomicU64::new(0);
+        let out = trace_xbox_cmdlist_ext_slot_with(
+            60,
+            0xDEAD_BEEFusize as *mut c_void,
+            0x11,
+            0x22,
+            0x33,
+            false,
+            &mask,
+        );
+        assert!(out.is_none());
+        assert_eq!(mask.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn xbox_cmdlist_discovery_trace_claims_first_hit_per_slot() {
+        let mask = AtomicU64::new(0);
+        let this = 0xDEAD_BEEFusize as *mut c_void;
+        let first =
+            trace_xbox_cmdlist_ext_slot_with(60, this, 1, 2, 3, true, &mask).expect("first hit");
+        assert!(first.contains("ID3D12GraphicsCommandList.ext_slot[60]"));
+        assert!(first.contains("(this=0xdeadbeef, a1=0x1, a2=0x2, a3=0x3)"));
+        assert!(first.contains("hr=0x80004001 (E_NOTIMPL)"));
+        assert_eq!(mask.load(Ordering::Relaxed), 1u64 << 0);
+        assert!(trace_xbox_cmdlist_ext_slot_with(60, this, 1, 2, 3, true, &mask).is_none());
+        assert_eq!(mask.load(Ordering::Relaxed), 1);
+
+        let other =
+            trace_xbox_cmdlist_ext_slot_with(61, this, 9, 8, 7, true, &mask).expect("next slot");
+        assert!(other.contains("ID3D12GraphicsCommandList.ext_slot[61]"));
+        assert_eq!(mask.load(Ordering::Relaxed), (1u64 << 0) | (1u64 << 1));
+
+        let last =
+            trace_xbox_cmdlist_ext_slot_with(123, this, 0, 0, 0, true, &mask).expect("slot 123");
+        assert!(last.contains("ID3D12GraphicsCommandList.ext_slot[123]"));
+        assert_eq!(
+            mask.load(Ordering::Relaxed),
+            (1u64 << 0) | (1u64 << 1) | (1u64 << 63)
+        );
+        assert!(trace_xbox_cmdlist_ext_slot_with(123, this, 0, 0, 0, true, &mask).is_none());
+    }
+
+    #[test]
+    fn xbox_cmdlist_discovery_trace_rejects_out_of_range_slots() {
+        let mask = AtomicU64::new(0);
+        let this = 0x1000usize as *mut c_void;
+        for slot in [0u32, 59, 124, u32::MAX] {
+            assert!(trace_xbox_cmdlist_ext_slot_with(slot, this, 1, 2, 3, true, &mask).is_none());
+            assert!(!claim_xbox_cmdlist_ext_slot_once(&mask, slot));
+            assert!(format_xbox_cmdlist_ext_slot_trace(slot, this, 1, 2, 3).is_none());
+        }
+        assert_eq!(mask.load(Ordering::Relaxed), 0);
+        for slot in 60..124u32 {
+            assert!(
+                claim_xbox_cmdlist_ext_slot_once(&mask, slot),
+                "slot {slot} must claim once"
+            );
+        }
+        assert_eq!(mask.load(Ordering::Relaxed), u64::MAX);
+        for slot in 60..124u32 {
+            assert!(
+                !claim_xbox_cmdlist_ext_slot_once(&mask, slot),
+                "slot {slot} must stay claimed"
+            );
+            assert!(trace_xbox_cmdlist_ext_slot_with(slot, this, 0, 0, 0, true, &mask).is_none());
+        }
+        assert!(!claim_xbox_cmdlist_ext_slot_once(&mask, 59));
+        assert!(!claim_xbox_cmdlist_ext_slot_once(&mask, 124));
+        assert_eq!(mask.load(Ordering::Relaxed), u64::MAX);
+    }
+
+    #[test]
+    fn xbox_cmdlist_ext_slot_formatter_is_bounded_and_pure() {
+        let this = 0xDEAD_BEEFusize as *mut c_void;
+        for slot in 60..124u32 {
+            let first = format_xbox_cmdlist_ext_slot_trace(slot, this, 1, 2, 3)
+                .unwrap_or_else(|| panic!("slot {slot} must format"));
+            let second = format_xbox_cmdlist_ext_slot_trace(slot, this, 1, 2, 3)
+                .unwrap_or_else(|| panic!("slot {slot} must format"));
+            assert_eq!(first, second);
+            assert!(first.contains(&format!("ID3D12GraphicsCommandList.ext_slot[{slot}]")));
+            assert!(first.contains("(this=0xdeadbeef, a1=0x1, a2=0x2, a3=0x3)"));
+            assert!(first.contains("hr=0x80004001 (E_NOTIMPL)"));
+        }
+    }
+}
