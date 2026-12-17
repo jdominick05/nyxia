@@ -1068,6 +1068,13 @@ impl KernelContext {
         let page_idx = (addr - base) / alloc.page_size;
         let is_committed = alloc.committed[page_idx];
         let win32_protect = alloc.page_protections[page_idx];
+        let mut start_idx = page_idx;
+        while start_idx > 0
+            && alloc.committed[start_idx - 1] == is_committed
+            && alloc.page_protections[start_idx - 1] == win32_protect
+        {
+            start_idx -= 1;
+        }
         let mut end_idx = page_idx + 1;
         while end_idx < alloc.committed.len()
             && alloc.committed[end_idx] == is_committed
@@ -1075,8 +1082,8 @@ impl KernelContext {
         {
             end_idx += 1;
         }
-        let region_base = base + page_idx * alloc.page_size;
-        let region_size = (end_idx - page_idx) * alloc.page_size;
+        let region_base = base + start_idx * alloc.page_size;
+        let region_size = (end_idx - start_idx) * alloc.page_size;
         Some((region_base, base, region_size, is_committed, win32_protect))
     }
 

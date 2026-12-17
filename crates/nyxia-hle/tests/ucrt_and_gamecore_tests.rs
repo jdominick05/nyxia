@@ -1082,6 +1082,42 @@ fn xmem_virtual_alloc_reserve_commit_subrange_and_map_physical_pages() {
         assert_eq!(commit_mbi.allocation_base, base as usize);
         assert_eq!(commit_mbi.region_size, SUBRANGE_SIZE);
 
+        // Interior address inside the committed run must report the run's full base and size.
+        let mut interior_mbi = TestMemoryBasicInformation::default();
+        assert_eq!(
+            xmem_vquery(
+                sub_commit.add(4096).cast_const().cast(),
+                &mut interior_mbi,
+                std::mem::size_of::<TestMemoryBasicInformation>(),
+            ),
+            std::mem::size_of::<TestMemoryBasicInformation>()
+        );
+        assert_eq!(interior_mbi.base_address, sub_commit as usize);
+        assert_eq!(interior_mbi.allocation_base, base as usize);
+        assert_eq!(interior_mbi.state, MEM_COMMIT);
+        assert_eq!(interior_mbi.region_size, SUBRANGE_SIZE);
+
+        // Interior address inside the reserved tail must report the tail run start and full size.
+        let mut tail_mbi = TestMemoryBasicInformation::default();
+        assert_eq!(
+            xmem_vquery(
+                base.cast::<u8>()
+                    .add(2 * SUBRANGE_SIZE + 4096)
+                    .cast_const()
+                    .cast(),
+                &mut tail_mbi,
+                std::mem::size_of::<TestMemoryBasicInformation>(),
+            ),
+            std::mem::size_of::<TestMemoryBasicInformation>()
+        );
+        assert_eq!(
+            tail_mbi.base_address,
+            base.cast::<u8>().add(2 * SUBRANGE_SIZE) as usize
+        );
+        assert_eq!(tail_mbi.allocation_base, base as usize);
+        assert_eq!(tail_mbi.state, MEM_RESERVE);
+        assert!(tail_mbi.region_size >= RESERVE_SIZE - 2 * SUBRANGE_SIZE);
+
         sub_commit.write_volatile(0x5A);
         sub_commit.add(SUBRANGE_SIZE - 1).write_volatile(0xA5);
         assert_eq!(sub_commit.read_volatile(), 0x5A);
