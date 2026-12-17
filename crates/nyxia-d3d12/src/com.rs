@@ -1,6 +1,7 @@
 //! Clean-room Win64 COM vtable ABI, GUIDs, HRESULTs, and refcounted object wrapper.
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::ffi::c_void;
 use std::marker::PhantomData;
 use std::mem::{align_of, size_of};
@@ -322,11 +323,56 @@ pub trait ComImpl: Sized {
     const IIDS: &'static [GUID];
 }
 
+mod sealed {
+    pub trait Sealed {}
+}
+
+/// Marker trait for `#[repr(C)]` COM vtable structs composed exclusively of
+/// `usize`-sized function pointers.
+///
+/// # Safety
+///
+/// Implementors must be `#[repr(C)]` structs with `align_of::<Self>() == align_of::<usize>()`,
+/// non-zero `size_of::<Self>()` that is a multiple of `size_of::<usize>()`, and contain
+/// exclusively function-pointer slots (or nested `ComVtable` structs).
+pub unsafe trait ComVtable: sealed::Sealed + 'static {}
+
+macro_rules! impl_com_vtable {
+    ($($vtbl:ty),* $(,)?) => {
+        $(
+            impl sealed::Sealed for $vtbl {}
+            // SAFETY: Every listed vtable is a `#[repr(C)]` struct of `extern "win64"` fn pointers
+            // (and nested `IUnknownVtbl`).
+            unsafe impl ComVtable for $vtbl {}
+        )*
+    };
+}
+
+impl_com_vtable!(
+    IUnknownVtbl,
+    crate::allocator::ID3D12CommandAllocatorVtbl,
+    crate::blob::ID3DBlobVtbl,
+    crate::cmdlist::ID3D12GraphicsCommandListVtbl,
+    crate::device::ID3D12DeviceVtbl,
+    crate::dxgi::IDXGIAdapter1Vtbl,
+    crate::dxgi::IDXGIFactory4Vtbl,
+    crate::dxgi::IDXGISwapChain3Vtbl,
+    crate::fence::ID3D12FenceVtbl,
+    crate::heap::ID3D12DescriptorHeapVtbl,
+    crate::heap::ID3D12HeapVtbl,
+    crate::pipeline::ID3D12PipelineStateVtbl,
+    crate::queue::ID3D12CommandQueueVtbl,
+    crate::resource::ID3D12ResourceVtbl,
+    crate::root_sig::ID3D12RootSignatureVtbl,
+    crate::root_sig::ID3D12RootSignatureDeserializerVtbl,
+    crate::root_sig::ID3D12VersionedRootSignatureDeserializerVtbl,
+);
+
 /// Wrapper callback applied to each non-zero function-pointer slot of a COM vtable.
 pub type ComVtableSlotWrapper = fn(usize) -> usize;
 
 static VTABLE_SLOT_WRAPPER: OnceLock<ComVtableSlotWrapper> = OnceLock::new();
-static WRAPPED_VTBL_CACHE: OnceLock<Mutex<HashMap<(usize, usize), usize>>> = OnceLock::new();
+static WRAPPED_VTBL_CACHE: OnceLock<Mutex<HashMap<(usize, usize, usize), usize>>> = OnceLock::new();
 
 /// Register the process-wide COM vtable slot wrapper used by [`ComObject::new`].
 ///
@@ -335,24 +381,35 @@ pub fn set_com_vtable_slot_wrapper(wrapper: ComVtableSlotWrapper) {
     let _ = VTABLE_SLOT_WRAPPER.set(wrapper);
 }
 
-fn wrap_vtbl_with<V: 'static>(vtbl: &'static V, wrapper: ComVtableSlotWrapper) -> *const V {
+fn wrap_vtbl_with<V: ComVtable>(vtbl: &'static V, wrapper: ComVtableSlotWrapper) -> *const V {
+    let vtbl_addr = vtbl as *const V as usize;
     assert!(
-        size_of::<V>() > 0
-            && size_of::<V>().is_multiple_of(size_of::<usize>())
-            && align_of::<V>() <= align_of::<usize>(),
-        "COM vtable type must be a non-empty #[repr(C)] struct of usize-aligned fn pointers"
+        size_of::<V>() > 0 && size_of::<V>().is_multiple_of(size_of::<usize>()),
+        "COM vtable type must have non-zero size that is a multiple of size_of::<usize>()"
+    );
+    assert_eq!(
+        align_of::<V>(),
+        align_of::<usize>(),
+        "COM vtable type alignment must match usize"
+    );
+    assert_eq!(
+        vtbl_addr % align_of::<usize>(),
+        0,
+        "COM vtable pointer must be usize-aligned"
     );
 
-    let key = (vtbl as *const V as usize, wrapper as usize);
+    let key = (vtbl_addr, size_of::<V>(), wrapper as usize);
     let cache = WRAPPED_VTBL_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(&cached) = guard.get(&key) {
-        return cached as *const V;
+    {
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(&cached) = guard.get(&key) {
+            return cached as *const V;
+        }
     }
 
     let count = size_of::<V>() / size_of::<usize>();
-    // SAFETY: `V` is a static `#[repr(C)]` vtable of `count` `usize`-sized fn pointers,
-    // verified above for non-zero size, `usize` multiple size, and `<= align_of::<usize>()`.
+    // SAFETY: `V: ComVtable` is a static `#[repr(C)]` vtable of `count` `usize`-sized fn pointers,
+    // verified above for non-zero `usize`-multiple size and `usize` alignment.
     let src = unsafe { std::slice::from_raw_parts((vtbl as *const V).cast::<usize>(), count) };
     let mut slots = Vec::with_capacity(count);
     for &raw_slot in src {
@@ -365,8 +422,15 @@ fn wrap_vtbl_with<V: 'static>(vtbl: &'static V, wrapper: ComVtableSlotWrapper) -
         slots.push(wrapped);
     }
 
-    let ptr = Box::into_raw(slots.into_boxed_slice()) as *const usize as usize;
-    guard.insert(key, ptr);
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    let ptr = match guard.entry(key) {
+        Entry::Occupied(entry) => *entry.get(),
+        Entry::Vacant(entry) => {
+            let leaked = Box::into_raw(slots.into_boxed_slice()) as *const usize as usize;
+            entry.insert(leaked);
+            leaked
+        }
+    };
     ptr as *const V
 }
 
@@ -385,7 +449,10 @@ pub struct ComObject<V: 'static, S: ComImpl> {
 
 impl<V: 'static, S: ComImpl> ComObject<V, S> {
     /// Allocate a new COM object on the heap with initial refcount `1`.
-    pub fn new(vtbl: &'static V, state: S) -> ComPtr<Self> {
+    pub fn new(vtbl: &'static V, state: S) -> ComPtr<Self>
+    where
+        V: ComVtable,
+    {
         let vtbl_ptr = match VTABLE_SLOT_WRAPPER.get() {
             Some(&w) => wrap_vtbl_with(vtbl, w),
             None => vtbl as *const V,
@@ -595,6 +662,25 @@ mod tests {
         const IIDS: &'static [GUID] = &[];
     }
 
+    #[repr(C)]
+    struct TestFourSlotVtbl {
+        unknown: IUnknownVtbl,
+        extra: unsafe extern "win64" fn(*mut c_void) -> u32,
+    }
+
+    impl super::sealed::Sealed for TestFourSlotVtbl {}
+    // SAFETY: `TestFourSlotVtbl` is a `#[repr(C)]` struct of 4 `extern "win64"` fn pointers.
+    unsafe impl ComVtable for TestFourSlotVtbl {}
+
+    unsafe extern "win64" fn dummy_extra(_this: *mut c_void) -> u32 {
+        42
+    }
+
+    static TEST_FOUR_SLOT_VTBL: TestFourSlotVtbl = TestFourSlotVtbl {
+        unknown: unknown_vtbl::<TestFourSlotVtbl, DummyState>(),
+        extra: dummy_extra,
+    };
+
     static TEST_UNKNOWN_VTBL: IUnknownVtbl = unknown_vtbl::<IUnknownVtbl, DummyState>();
 
     fn wrapper_add_one(slot: usize) -> usize {
@@ -654,6 +740,37 @@ mod tests {
                 fallback_slots, orig_slots,
                 "zero return from wrapper must preserve original non-zero slot"
             );
+        }
+    }
+
+    #[test]
+    fn wrap_vtbl_with_does_not_alias_prefix_at_same_address() {
+        assert_eq!(
+            (&TEST_FOUR_SLOT_VTBL as *const TestFourSlotVtbl as usize),
+            (&TEST_FOUR_SLOT_VTBL.unknown as *const IUnknownVtbl as usize),
+        );
+
+        let full_wrapped = wrap_vtbl_with(&TEST_FOUR_SLOT_VTBL, wrapper_add_one);
+        let prefix_wrapped = wrap_vtbl_with(&TEST_FOUR_SLOT_VTBL.unknown, wrapper_add_one);
+        assert_ne!(
+            full_wrapped as usize, prefix_wrapped as usize,
+            "full vtable and its IUnknownVtbl prefix at the same address must not alias in cache"
+        );
+
+        // SAFETY: `full_wrapped` has 4 slots and `prefix_wrapped` has 3 slots.
+        unsafe {
+            let orig_full = std::slice::from_raw_parts(
+                (&TEST_FOUR_SLOT_VTBL as *const TestFourSlotVtbl).cast::<usize>(),
+                4,
+            );
+            let wrapped_full = std::slice::from_raw_parts(full_wrapped.cast::<usize>(), 4);
+            let wrapped_prefix = std::slice::from_raw_parts(prefix_wrapped.cast::<usize>(), 3);
+            for i in 0..4 {
+                assert_eq!(wrapped_full[i], wrapper_add_one(orig_full[i]));
+            }
+            for i in 0..3 {
+                assert_eq!(wrapped_prefix[i], wrapper_add_one(orig_full[i]));
+            }
         }
     }
 }
