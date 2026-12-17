@@ -215,16 +215,29 @@ fn translate_xinput_to_gameinput_buttons(buttons: u32) -> u32 {
 
 unsafe extern "win64" fn gi_query_interface(
     this: *mut c_void,
-    _riid: *const u8,
+    riid: *const u8,
     ppv: *mut *mut c_void,
 ) -> i32 {
     if ppv.is_null() {
+        if crate::trace::hle_trace_stderr_enabled() {
+            let riid_str = unsafe { crate::dstorage::format_riid(riid) };
+            crate::trace::record_hle_call(format!(
+                "IGameInput::QueryInterface(riid={riid_str}, ppv=0x0) -> {E_POINTER:#x}"
+            ));
+        }
         return E_POINTER;
     }
     // SAFETY: `this` is a valid `GameInputObject`.
     unsafe {
         gi_add_ref(this);
         *ppv = this;
+    }
+    if crate::trace::hle_trace_stderr_enabled() {
+        let riid_str = unsafe { crate::dstorage::format_riid(riid) };
+        crate::trace::record_hle_call(format!(
+            "IGameInput::QueryInterface(riid={riid_str}, ppv={:#x}) -> S_OK",
+            ppv as usize
+        ));
     }
     S_OK
 }
@@ -252,11 +265,16 @@ unsafe extern "win64" fn gi_get_current_timestamp(_this: *mut c_void) -> u64 {
 
 unsafe extern "win64" fn gi_get_current_reading(
     _this: *mut c_void,
-    _input_kind: u32,
+    input_kind: u32,
     _device: *mut c_void,
     reading: *mut *mut c_void,
 ) -> i32 {
     if reading.is_null() {
+        if crate::trace::hle_trace_stderr_enabled() {
+            crate::trace::record_hle_call(format!(
+                "IGameInput::GetCurrentReading(kind={input_kind:#x}, reading=0x0) -> {E_POINTER:#x}"
+            ));
+        }
         return E_POINTER;
     }
     let gamepad = KernelContext::current()
@@ -268,8 +286,15 @@ unsafe extern "win64" fn gi_get_current_reading(
         timestamp_us: PROCESS_START.elapsed().as_micros() as u64,
         gamepad,
     });
+    let ptr = Box::into_raw(obj) as *mut c_void;
     // SAFETY: `reading` is non-null.
-    unsafe { *reading = Box::into_raw(obj) as *mut c_void };
+    unsafe { *reading = ptr };
+    if crate::trace::hle_trace_stderr_enabled() {
+        crate::trace::record_hle_call(format!(
+            "IGameInput::GetCurrentReading(kind={input_kind:#x}) -> S_OK ({:#x})",
+            ptr as usize
+        ));
+    }
     S_OK
 }
 
@@ -303,7 +328,7 @@ unsafe extern "win64" fn gi_get_temporal_reading(
 unsafe extern "win64" fn gi_register_reading_cb(
     _this: *mut c_void,
     _dev: *mut c_void,
-    _kind: u32,
+    kind: u32,
     _threshold: f32,
     _ctx: *mut c_void,
     _cb: usize,
@@ -313,14 +338,19 @@ unsafe extern "win64" fn gi_register_reading_cb(
         // SAFETY: non-null.
         unsafe { *token = 0 };
     }
+    if crate::trace::hle_trace_stderr_enabled() {
+        crate::trace::record_hle_call(format!(
+            "IGameInput::RegisterReadingCallback(kind={kind:#x}) -> E_NOTIMPL"
+        ));
+    }
     E_NOTIMPL
 }
 
 unsafe extern "win64" fn gi_register_device_cb(
     _this: *mut c_void,
     _dev: *mut c_void,
-    _kind: u32,
-    _status: u32,
+    kind: u32,
+    status: u32,
     _enum_kind: u32,
     _ctx: *mut c_void,
     _cb: usize,
@@ -330,13 +360,18 @@ unsafe extern "win64" fn gi_register_device_cb(
         // SAFETY: non-null.
         unsafe { *token = 0 };
     }
+    if crate::trace::hle_trace_stderr_enabled() {
+        crate::trace::record_hle_call(format!(
+            "IGameInput::RegisterDeviceCallback(kind={kind:#x}, status={status:#x}) -> E_NOTIMPL"
+        ));
+    }
     E_NOTIMPL
 }
 
 unsafe extern "win64" fn gi_register_sysbtn_cb(
     _this: *mut c_void,
     _dev: *mut c_void,
-    _mask: u32,
+    mask: u32,
     _ctx: *mut c_void,
     _cb: usize,
     token: *mut u64,
@@ -344,6 +379,11 @@ unsafe extern "win64" fn gi_register_sysbtn_cb(
     if !token.is_null() {
         // SAFETY: non-null.
         unsafe { *token = 0 };
+    }
+    if crate::trace::hle_trace_stderr_enabled() {
+        crate::trace::record_hle_call(format!(
+            "IGameInput::RegisterSystemButtonCallback(mask={mask:#x}) -> E_NOTIMPL"
+        ));
     }
     E_NOTIMPL
 }
@@ -383,6 +423,12 @@ unsafe extern "win64" fn gi_create_dispatcher(_this: *mut c_void, out: *mut *mut
     if !out.is_null() {
         // SAFETY: non-null.
         unsafe { *out = std::ptr::null_mut() };
+    }
+    if crate::trace::hle_trace_stderr_enabled() {
+        crate::trace::record_hle_call(format!(
+            "IGameInput::CreateDispatcher(out={:#x}) -> E_NOTIMPL",
+            out as usize
+        ));
     }
     E_NOTIMPL
 }
@@ -448,6 +494,9 @@ unsafe extern "win64" fn gi_enable_oem_device_support(
 unsafe extern "win64" fn gi_set_focus_policy(this: *mut c_void, policy: u32) {
     let obj = unsafe { &*(this as *const GameInputObject) };
     obj.focus_policy.store(policy, Ordering::Relaxed);
+    if crate::trace::hle_trace_stderr_enabled() {
+        crate::trace::record_hle_call(format!("IGameInput::SetFocusPolicy(policy={policy:#x})"));
+    }
 }
 
 fn game_input_vtbl() -> &'static IGameInputVtbl {
