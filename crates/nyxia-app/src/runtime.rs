@@ -42,7 +42,10 @@ use nyxia_d3d12::types::{
     D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_SHADER_BYTECODE, D3D12_TEXTURE_COPY_LOCATION,
     DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC,
 };
-use nyxia_d3d12::{D3D12RuntimeContext, FrameSink, d3d12_export_table};
+use nyxia_d3d12::{
+    D3D12RuntimeContext, FrameSink, GuestVirtualAllocation, VirtualAllocationQueryCallback,
+    d3d12_export_table,
+};
 use nyxia_d3d12::{allocator::ID3D12CommandAllocatorVtbl, cmdlist::ID3D12GraphicsCommandListVtbl};
 use nyxia_hle::pe::{
     IMAGE_DIRECTORY_ENTRY_IAT, IMAGE_DIRECTORY_ENTRY_IMPORT, IMAGE_FILE_MACHINE_AMD64,
@@ -455,6 +458,25 @@ fn push_log(logs: &Mutex<Vec<String>>, msg: impl Into<String>) {
     }
 }
 
+/// Adapt `KernelContext`'s tracked guest virtual allocations to the `nyxia-d3d12` query callback.
+pub(crate) fn kernel_virtual_allocation_query(
+    kernel: &Arc<KernelContext>,
+) -> VirtualAllocationQueryCallback {
+    let kernel = Arc::clone(kernel);
+    Arc::new(move |addr: usize| {
+        kernel
+            .query_virtual_allocation(addr)
+            .map(|info| GuestVirtualAllocation {
+                allocation_base: info.allocation_base,
+                allocation_size: info.allocation_size,
+                region_base: info.region_base,
+                region_size: info.region_size,
+                committed: info.committed,
+                protection: info.protection,
+            })
+    })
+}
+
 struct TempDir(PathBuf);
 
 impl TempDir {
@@ -721,7 +743,8 @@ fn run_session_inner(
         Arc::clone(&host),
         Arc::clone(frame_sink),
         Some(event_signaler),
-    );
+    )
+    .with_virtual_allocation_query(kernel_virtual_allocation_query(&kernel));
 
     let _kernel_guard = KernelContext::enter(&kernel);
     let _d3d_guard = d3d_ctx.enter();
@@ -1982,6 +2005,59 @@ mod tests {
             parse_executable_from_config(xml).as_deref(),
             Some("Game/MyTitle.exe")
         );
+    }
+
+    #[test]
+    fn kernel_virtual_allocation_query_reports_full_allocation_geometry() {
+        use gantry_host_api::mock::MockHost;
+        use nyxia_hle::kernel::{MEM_COMMIT, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE};
+
+        let tmp = TempDir::new("heap-query").unwrap();
+        let vfs: Arc<dyn TitleVfs> = Arc::new(LooseDirVfs::open(tmp.path()).unwrap());
+        let mem: Arc<dyn HostMemory> = Arc::from(default_memory());
+        let clock: Arc<dyn HostClock> = Arc::from(default_clock());
+        let kernel = KernelContext::new(vfs, mem, clock);
+
+        let addr = kernel.virtual_alloc(0, 8192, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        assert_ne!(addr, 0);
+
+        let query = kernel_virtual_allocation_query(&kernel);
+        let info = query(addr).expect("tracked allocation must be reported");
+        assert_eq!(info.allocation_base, addr);
+        assert_eq!(info.allocation_size, 65536);
+        assert_eq!(info.region_base, addr);
+        assert_eq!(info.region_size, 8192);
+        assert!(info.committed);
+        assert_eq!(info.protection, PAGE_READWRITE);
+
+        // Interior offsets keep the full allocation base/size so the bridge can reject them.
+        let interior = query(addr + 4096).expect("interior page is inside the allocation");
+        assert_eq!(interior.allocation_base, addr);
+        assert_eq!(interior.allocation_size, 65536);
+        assert_eq!(interior.region_base, addr);
+        assert_eq!(interior.region_size, 8192);
+        assert!(interior.committed);
+        assert_eq!(interior.protection, PAGE_READWRITE);
+
+        assert!(query(0).is_none());
+        assert!(query(usize::MAX).is_none());
+
+        // Reserved-only regions are reported as uncommitted through the real kernel tracker.
+        let reserved = kernel.virtual_alloc(0, 8192, MEM_RESERVE, PAGE_READWRITE);
+        assert_ne!(reserved, 0);
+        let reserved_info = query(reserved).expect("reserved allocation must be tracked");
+        assert_eq!(reserved_info.allocation_base, reserved);
+        assert_eq!(reserved_info.allocation_size, 65536);
+        assert_eq!(reserved_info.region_base, reserved);
+        assert_eq!(reserved_info.region_size, 65536);
+        assert!(!reserved_info.committed);
+        assert_eq!(reserved_info.protection, PAGE_NOACCESS);
+
+        let host: Arc<dyn HostGpu> = Arc::new(MockHost::new());
+        let ctx = D3D12RuntimeContext::new(host, Arc::new(FrameSink::new()), None)
+            .with_virtual_allocation_query(Arc::clone(&query));
+        assert!(ctx.virtual_allocation_query.is_some());
+        assert!(query(reserved).is_some());
     }
 
     #[test]

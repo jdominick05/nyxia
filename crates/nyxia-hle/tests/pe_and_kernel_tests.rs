@@ -5,8 +5,8 @@ use std::sync::Arc;
 use nyxia_hle::kernel::{
     ERROR_ALREADY_EXISTS, ERROR_SUCCESS, FILE_BEGIN, FILE_CURRENT, FILE_END, GENERIC_READ,
     GENERIC_WRITE, MEM_COMMIT, MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE, OPEN_ALWAYS, OPEN_EXISTING,
-    PAGE_EXECUTE_READ, PAGE_READONLY, PAGE_READWRITE, TRUNCATE_EXISTING, WAIT_FAILED,
-    WAIT_OBJECT_0, WAIT_TIMEOUT, get_last_error,
+    PAGE_EXECUTE_READ, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, TRUNCATE_EXISTING,
+    WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT, get_last_error,
 };
 use nyxia_hle::pe::{
     IMAGE_DIRECTORY_ENTRY_BASERELOC, IMAGE_DIRECTORY_ENTRY_EXCEPTION, IMAGE_DIRECTORY_ENTRY_EXPORT,
@@ -421,6 +421,75 @@ fn guest_path_translation_and_kernel_vfs_memory_sync_hle() {
     t.join().unwrap();
     assert_eq!(ctx.wait_for_single_object(ev, 0), WAIT_TIMEOUT);
     ctx.close_handle(ev).unwrap();
+}
+
+#[test]
+fn virtual_allocation_query_reports_full_geometry() {
+    let tmp = TempDir::new("alloc-query");
+    let vfs: Arc<dyn nyxia_vfs::TitleVfs> = Arc::new(LooseDirVfs::open(tmp.path()).unwrap());
+    let mem: Arc<dyn nyxia_os::HostMemory> = Arc::from(default_memory());
+    let clock: Arc<dyn nyxia_os::HostClock> = Arc::from(default_clock());
+    let ctx = KernelContext::new(vfs, mem, clock);
+
+    let addr = ctx.virtual_alloc(0, 8192, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    assert_ne!(addr, 0);
+
+    let info = ctx
+        .query_virtual_allocation(addr)
+        .expect("committed allocation base must be tracked");
+    assert_eq!(info.allocation_base, addr);
+    assert_eq!(info.allocation_size, 64 * 1024);
+    assert_eq!(info.region_base, addr);
+    assert_eq!(info.region_size, 8192);
+    assert!(info.committed);
+    assert_eq!(info.protection, PAGE_READWRITE);
+
+    let interior = ctx
+        .query_virtual_allocation(addr + 4096)
+        .expect("interior page belongs to the same allocation");
+    assert_eq!(interior.allocation_base, addr);
+    assert_eq!(interior.allocation_size, 64 * 1024);
+    assert_eq!(interior.region_base, addr);
+    assert_eq!(interior.region_size, 8192);
+    assert!(interior.committed);
+    assert_eq!(interior.protection, PAGE_READWRITE);
+
+    let reserved_tail = ctx
+        .query_virtual_allocation(addr + 8192)
+        .expect("reserved tail page is tracked");
+    assert_eq!(reserved_tail.allocation_base, addr);
+    assert_eq!(reserved_tail.allocation_size, 64 * 1024);
+    assert_eq!(reserved_tail.region_base, addr + 8192);
+    assert_eq!(reserved_tail.region_size, 64 * 1024 - 8192);
+    assert!(!reserved_tail.committed);
+    assert_eq!(reserved_tail.protection, PAGE_NOACCESS);
+
+    assert!(ctx.query_virtual_allocation(0).is_none());
+    assert!(ctx.query_virtual_allocation(usize::MAX).is_none());
+
+    // `query_virtual_region` still reports only the contiguous committed run.
+    assert_eq!(
+        ctx.query_virtual_region(addr),
+        Some((addr, addr, 8192, true, PAGE_READWRITE))
+    );
+
+    assert!(ctx.virtual_free(addr, 0, MEM_RELEASE));
+    assert!(ctx.query_virtual_allocation(addr).is_none());
+    assert!(ctx.query_virtual_region(addr).is_none());
+
+    // A fully committed 64 KiB allocation reports its whole region as one run.
+    let full = ctx.virtual_alloc(0, 64 * 1024, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    assert_ne!(full, 0);
+    let full_info = ctx
+        .query_virtual_allocation(full)
+        .expect("full allocation must be tracked");
+    assert_eq!(full_info.allocation_base, full);
+    assert_eq!(full_info.allocation_size, 64 * 1024);
+    assert_eq!(full_info.region_base, full);
+    assert_eq!(full_info.region_size, 64 * 1024);
+    assert!(full_info.committed);
+    assert_eq!(full_info.protection, PAGE_READWRITE);
+    assert!(ctx.virtual_free(full, 0, MEM_RELEASE));
 }
 
 #[test]

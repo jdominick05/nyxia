@@ -24,7 +24,7 @@ use crate::com::{
 };
 use crate::resource::{ResourceHandle, UploadTracker, new_resource};
 use crate::types::{
-    D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC,
+    D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC,
     D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, DXGI_FORMAT, DXGI_FORMAT_R8G8B8A8_UNORM,
     DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC, dxgi_to_format,
 };
@@ -1113,6 +1113,7 @@ fn allocate_back_buffers(
             ResourceHandle::Texture { id: tex_id, format },
             d3d_desc,
             D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT),
+            D3D12_HEAP_FLAG_NONE,
             MemoryClass::Device,
             0,
             upload_tracker,

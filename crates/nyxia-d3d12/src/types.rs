@@ -504,6 +504,25 @@ pub const D3D12_HEAP_TYPE_READBACK: D3D12_HEAP_TYPE = 3;
 /// Custom heap.
 pub const D3D12_HEAP_TYPE_CUSTOM: D3D12_HEAP_TYPE = 4;
 
+/// `D3D12_CPU_PAGE_PROPERTY_UNKNOWN`: CPU page property not specified.
+pub const D3D12_CPU_PAGE_PROPERTY_UNKNOWN: u32 = 0;
+/// `D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE`: CPU cannot access the heap.
+pub const D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE: u32 = 1;
+/// `D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE`: CPU-accessible write-combined memory.
+pub const D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE: u32 = 2;
+/// `D3D12_CPU_PAGE_PROPERTY_WRITE_BACK`: CPU-accessible write-back cached memory.
+pub const D3D12_CPU_PAGE_PROPERTY_WRITE_BACK: u32 = 3;
+
+/// `D3D12_MEMORY_POOL_UNKNOWN`: memory pool preference not specified.
+pub const D3D12_MEMORY_POOL_UNKNOWN: u32 = 0;
+/// `D3D12_MEMORY_POOL_L0`: system memory pool.
+pub const D3D12_MEMORY_POOL_L0: u32 = 1;
+/// `D3D12_MEMORY_POOL_L1`: device-local memory pool.
+pub const D3D12_MEMORY_POOL_L1: u32 = 2;
+
+/// `D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT` (`65536` bytes / 64 KiB).
+pub const D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT: u64 = 64 * 1024;
+
 /// `D3D12_HEAP_PROPERTIES`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -547,6 +566,10 @@ impl D3D12_HEAP_PROPERTIES {
 pub type D3D12_HEAP_FLAGS = u32;
 /// No heap flags.
 pub const D3D12_HEAP_FLAG_NONE: D3D12_HEAP_FLAGS = 0;
+/// Heap is shared across adapters/processes.
+pub const D3D12_HEAP_FLAG_SHARED: D3D12_HEAP_FLAGS = 0x1;
+/// Heap is shared across adapters (cross-adapter system-memory heap).
+pub const D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER: D3D12_HEAP_FLAGS = 0x20;
 
 /// `D3D12_HEAP_DESC`.
 #[repr(C)]
@@ -1904,6 +1927,8 @@ pub const D3D12_FEATURE_D3D12_OPTIONS1: D3D12_FEATURE = 8;
 pub const D3D12_FEATURE_ROOT_SIGNATURE: D3D12_FEATURE = 12;
 /// Query `D3D12_FEATURE_DATA_ARCHITECTURE1`.
 pub const D3D12_FEATURE_ARCHITECTURE1: D3D12_FEATURE = 16;
+/// Query `D3D12_FEATURE_DATA_EXISTING_HEAPS`.
+pub const D3D12_FEATURE_EXISTING_HEAPS: D3D12_FEATURE = 22;
 /// Query `D3D12_FEATURE_DATA_D3D12_OPTIONS5`.
 pub const D3D12_FEATURE_D3D12_OPTIONS5: D3D12_FEATURE = 27;
 /// Query `D3D12_FEATURE_DATA_D3D12_OPTIONS7`.
@@ -2053,6 +2078,14 @@ pub struct D3D12_FEATURE_DATA_ARCHITECTURE1 {
     pub cache_coherent_uma: i32,
     /// Isolated MMU.
     pub isolated_mmu: i32,
+}
+
+/// `D3D12_FEATURE_DATA_EXISTING_HEAPS`: whether heaps from an existing address are supported.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct D3D12_FEATURE_DATA_EXISTING_HEAPS {
+    /// Non-zero (`TRUE`) when `ID3D12Device3::OpenExistingHeapFromAddress` is supported.
+    pub supported: i32,
 }
 
 /// `D3D12_FEATURE_DATA_FEATURE_LEVELS`.

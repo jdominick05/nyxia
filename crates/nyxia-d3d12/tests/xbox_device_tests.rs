@@ -816,8 +816,8 @@ fn device_vtable_raw_slot_dispatch() {
     // All HRESULT E_NOTIMPL slots return E_NOTIMPL with sentinel and null args.
     type HrSlotFn = unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> HRESULT;
     let notimpl_slots = [
-        30usize, 31, 32, 33, 34, 35, 39, 40, 41, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55,
-        57, 59, 60, 61, 62, 65, 66, 67, 69, 70, 73, 74, 75, 76, 77, 78,
+        30usize, 31, 32, 33, 34, 35, 39, 40, 41, 44, 45, 46, 47, 49, 50, 51, 52, 53, 54, 55, 57,
+        59, 60, 61, 62, 65, 66, 67, 69, 70, 73, 74, 75, 76, 77, 78,
     ];
     for slot in notimpl_slots {
         let f = slot_fn!(vtbl, slot, HrSlotFn);
