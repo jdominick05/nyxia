@@ -242,8 +242,9 @@ pub(crate) fn run_boot_probe(
             for name in session.loaded_module_names() {
                 if let Some(meta) = map_manager.module_metadata(name) {
                     total_footprint = total_footprint.saturating_add(meta.image_size);
-                    let probe_pc = map_manager
-                        .get_image(name)
+                    let img = map_manager.get_image(name);
+                    let probe_pc = img
+                        .as_ref()
                         .filter(|img| img.entry_point_rva() != 0)
                         .map_or(meta.base, |img| img.entry_point_ptr());
                     let self_check = if lookup_module_base_for_pc(probe_pc) == Some(meta.base) {
@@ -252,7 +253,7 @@ pub(crate) fn run_boot_probe(
                         "FAIL"
                     };
                     let kind = if meta.is_dll { "dll" } else { "exe" };
-                    let _ = writeln!(
+                    let _ = write!(
                         out,
                         "  {} [{kind}] base=0x{:016X} size={} B pdata={} RtlPcToFileHeader={self_check}",
                         meta.canonical_name,
@@ -260,6 +261,15 @@ pub(crate) fn run_boot_probe(
                         meta.image_size,
                         meta.runtime_function_count
                     );
+                    if let Some(tpl) = img.as_ref().and_then(|img| img.static_tls_template()) {
+                        let _ = write!(
+                            out,
+                            " tls_raw={}B tls_zero={}B",
+                            tpl.raw_data.len(),
+                            tpl.size_of_zero_fill
+                        );
+                    }
+                    let _ = writeln!(out);
                 }
             }
             let footprint_mib = total_footprint as f64 / (1024.0 * 1024.0);
@@ -406,6 +416,9 @@ pub(crate) fn run_boot_probe(
                         let entry_va = entry_image.entry_point_ptr();
                         let pdata_count = worker_ctx.modules().total_runtime_functions();
                         let _ = meta_tx.send((entry_va, pdata_count));
+
+                        #[cfg(all(windows, target_arch = "x86_64"))]
+                        DiagnosticVehGuard::snapshot_thread_tls(&entry_image);
 
                         let entry_base = entry_image.base() as u64;
                         // SAFETY: `entry_image` is mapped and its `AddressOfEntryPoint` is valid Win64 code.
@@ -839,8 +852,13 @@ mod veh {
     use std::ffi::c_void;
     use std::io::{Cursor, Write as _};
     use std::mem::{offset_of, size_of};
+    use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
-    use nyxia_hle::lookup_module_base_for_pc;
+    use nyxia_hle::{LoadedImage, lookup_module_base_for_pc};
+
+    static VEH_HOST_TLS_SLOT0: AtomicUsize = AtomicUsize::new(0);
+    static VEH_GUEST_TLS_BLOCK: AtomicUsize = AtomicUsize::new(0);
+    static VEH_GUEST_TLS_INDEX: AtomicU32 = AtomicU32::new(0);
 
     const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
     const STD_ERROR_HANDLE: u32 = 0xFFFF_FFF4; // (DWORD)-12
@@ -971,10 +989,11 @@ mod veh {
         }
     }
 
-    /// Safely read a `u64` from `addr` after verifying via `VirtualQuery` that the
-    /// entire 8-byte span lies in committed, readable, non-guard memory.
-    unsafe fn try_read_u64_safe(addr: usize) -> Option<u64> {
-        let end = addr.checked_add(size_of::<u64>())?;
+    /// Verify via `VirtualQuery` that `[addr, addr + len)` lies in committed, readable, non-guard memory.
+    fn is_readable_range(addr: usize, len: usize) -> bool {
+        let Some(end) = addr.checked_add(len) else {
+            return false;
+        };
         let mut mbi = MemoryBasicInformation::default();
         // SAFETY: `mbi` is valid writable stack storage of `size_of::<MemoryBasicInformation>()` bytes.
         let queried = unsafe {
@@ -985,19 +1004,25 @@ mod veh {
             )
         };
         if queried < size_of::<MemoryBasicInformation>() {
-            return None;
+            return false;
         }
         if mbi.state != MEM_COMMIT
             || (mbi.protect & PAGE_GUARD) != 0
             || (mbi.protect & READABLE_PROTECT_MASK) == 0
         {
-            return None;
+            return false;
         }
         let region_end = mbi.base_address.saturating_add(mbi.region_size);
-        if addr < mbi.base_address || end > region_end {
+        addr >= mbi.base_address && end <= region_end
+    }
+
+    /// Safely read a `u64` from `addr` after verifying via `VirtualQuery` that the
+    /// entire 8-byte span lies in committed, readable, non-guard memory.
+    unsafe fn try_read_u64_safe(addr: usize) -> Option<u64> {
+        if !is_readable_range(addr, size_of::<u64>()) {
             return None;
         }
-        // SAFETY: `VirtualQuery` confirmed `[addr, addr + 8)` is committed and readable.
+        // SAFETY: `is_readable_range` confirmed `[addr, addr + 8)` is committed and readable.
         Some(unsafe { std::ptr::read_unaligned(addr as *const u64) })
     }
 
@@ -1079,7 +1104,7 @@ mod veh {
         let num_params =
             (record.number_parameters as usize).min(record.exception_information.len());
 
-        let mut header_buf = [0u8; 512];
+        let mut header_buf = [0u8; 768];
         let header_len = {
             let mut cursor = Cursor::new(&mut header_buf[..]);
             let _ = write!(
@@ -1110,6 +1135,15 @@ mod veh {
                 "  rbp=0x{:016X} rsp=0x{:016X} r8=0x{:016X} r9=0x{:016X} r10=0x{:016X} r11=0x{:016X}",
                 ctx.rbp, ctx.rsp, ctx.r8, ctx.r9, ctx.r10, ctx.r11
             );
+            let host_slot0 = VEH_HOST_TLS_SLOT0.load(Ordering::Acquire);
+            let guest_block = VEH_GUEST_TLS_BLOCK.load(Ordering::Acquire);
+            if host_slot0 != 0 || guest_block != 0 {
+                let guest_idx = VEH_GUEST_TLS_INDEX.load(Ordering::Acquire);
+                let _ = writeln!(
+                    cursor,
+                    "  tls host_slot0=0x{host_slot0:016X} guest_idx={guest_idx} guest_block=0x{guest_block:016X}"
+                );
+            }
             cursor.position() as usize
         };
 
@@ -1137,10 +1171,65 @@ mod veh {
             let handle = unsafe { AddVectoredExceptionHandler(1, diagnostic_veh_handler) };
             Self { handle }
         }
+
+        /// Snapshot the active guest entry thread's host TLS slot 0 and guest static TLS block
+        /// into lock-free atomics for zero-allocation VEH fault reporting.
+        pub(super) fn snapshot_thread_tls(entry_image: &LoadedImage) {
+            let tls_table_raw: usize;
+            // SAFETY: Reading the Win64 TEB `ThreadLocalStoragePointer` (`gs:[0x58]`) is valid on x86_64 Windows.
+            unsafe {
+                std::arch::asm!(
+                    "mov {}, gs:[0x58]",
+                    out(reg) tls_table_raw,
+                    options(nostack, readonly, preserves_flags)
+                );
+            }
+            let tls_table_ptr = tls_table_raw as *const usize;
+            let host_slot0 = if !tls_table_ptr.is_null()
+                && is_readable_range(tls_table_ptr as usize, size_of::<usize>())
+            {
+                // SAFETY: `is_readable_range` confirmed `[tls_table_ptr, tls_table_ptr + 8)` is readable.
+                unsafe { std::ptr::read_unaligned(tls_table_ptr) }
+            } else {
+                0
+            };
+            VEH_HOST_TLS_SLOT0.store(host_slot0, Ordering::Release);
+
+            if let Some(tpl) = entry_image.static_tls_template() {
+                let idx_addr = entry_image.base().saturating_add(tpl.address_of_index_rva);
+                if is_readable_range(idx_addr, size_of::<u32>()) {
+                    // SAFETY: `is_readable_range` confirmed `[idx_addr, idx_addr + 4)` is readable.
+                    let idx = unsafe { std::ptr::read_unaligned(idx_addr as *const u32) };
+                    VEH_GUEST_TLS_INDEX.store(idx, Ordering::Release);
+                    let guest_block = if !tls_table_ptr.is_null() {
+                        (idx as usize)
+                            .checked_mul(size_of::<usize>())
+                            .and_then(|off| (tls_table_ptr as usize).checked_add(off))
+                            .filter(|&slot_addr| is_readable_range(slot_addr, size_of::<usize>()))
+                            .map_or(0, |slot_addr| {
+                                // SAFETY: `is_readable_range` confirmed `[slot_addr, slot_addr + 8)` is readable.
+                                unsafe { std::ptr::read_unaligned(slot_addr as *const usize) }
+                            })
+                    } else {
+                        0
+                    };
+                    VEH_GUEST_TLS_BLOCK.store(guest_block, Ordering::Release);
+                } else {
+                    VEH_GUEST_TLS_INDEX.store(0, Ordering::Release);
+                    VEH_GUEST_TLS_BLOCK.store(0, Ordering::Release);
+                }
+            } else {
+                VEH_GUEST_TLS_INDEX.store(0, Ordering::Release);
+                VEH_GUEST_TLS_BLOCK.store(0, Ordering::Release);
+            }
+        }
     }
 
     impl Drop for DiagnosticVehGuard {
         fn drop(&mut self) {
+            VEH_HOST_TLS_SLOT0.store(0, Ordering::Release);
+            VEH_GUEST_TLS_BLOCK.store(0, Ordering::Release);
+            VEH_GUEST_TLS_INDEX.store(0, Ordering::Release);
             if !self.handle.is_null() {
                 // SAFETY: `self.handle` was returned by `AddVectoredExceptionHandler`.
                 unsafe {
@@ -1743,17 +1832,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
-    #[cfg(all(windows, target_arch = "x86_64"))]
-    #[test]
-    fn boot_probe_entry_preserves_static_tls_callback_slot_on_same_thread() {
-        let tmp = std::env::temp_dir().join(format!(
-            "nyxia-boot-probe-static-tls-test-{}",
-            std::process::id()
-        ));
-        let src_dir = tmp.join("src");
-        let _ = std::fs::remove_dir_all(&tmp);
-        std::fs::create_dir_all(&src_dir).unwrap();
-
+    fn build_synthetic_tls_pe(size_of_zero_fill: u32) -> Vec<u8> {
         // Build a synthetic PE32+ .exe with:
         // - .text @ RVA 0x1000 (file 0x200..0x400)
         // - .rdata @ RVA 0x2000 (file 0x400..0x600) holding .reloc
@@ -1829,6 +1908,7 @@ mod tests {
         pe[0x628..0x630].copy_from_slice(&(image_base + 0x300C).to_le_bytes()); // EndAddressOfRawData
         pe[0x630..0x638].copy_from_slice(&(image_base + 0x3000).to_le_bytes()); // AddressOfIndex
         pe[0x638..0x640].copy_from_slice(&(image_base + 0x3010).to_le_bytes()); // AddressOfCallBacks
+        pe[0x640..0x644].copy_from_slice(&size_of_zero_fill.to_le_bytes()); // SizeOfZeroFill
         set_dd(&mut pe, IMAGE_DIRECTORY_ENTRY_TLS, 0x3020, 40);
 
         // .reloc in .rdata (RVA 0x2000, file offset 0x400): DIR64 relocs for page 0x3000
@@ -1881,6 +1961,46 @@ mod tests {
             0xC3, // ret
         ]);
 
+        pe
+    }
+
+    #[test]
+    fn boot_probe_map_reports_static_tls_metadata() {
+        let tmp = std::env::temp_dir().join(format!(
+            "nyxia-boot-probe-map-tls-test-{}",
+            std::process::id()
+        ));
+        let src_dir = tmp.join("src");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&src_dir).unwrap();
+
+        let pe = build_synthetic_tls_pe(16);
+        std::fs::write(src_dir.join("tls_map_app.exe"), &pe).unwrap();
+        let szvd_path = tmp.join("tls_map_probe.szvd");
+        SzvdWriter::pack_dir(&src_dir, &szvd_path, SzvdOptions::default()).unwrap();
+
+        let report =
+            run_boot_probe(&szvd_path, None, BootStage::Map, 5000, None, false, false).unwrap();
+        assert!(
+            report.contains("tls_raw=4B tls_zero=16B"),
+            "expected static TLS metadata in Map report, got:\n{report}"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    fn boot_probe_entry_preserves_static_tls_callback_slot_on_same_thread() {
+        let tmp = std::env::temp_dir().join(format!(
+            "nyxia-boot-probe-static-tls-test-{}",
+            std::process::id()
+        ));
+        let src_dir = tmp.join("src");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&src_dir).unwrap();
+
+        let pe = build_synthetic_tls_pe(0);
         std::fs::write(src_dir.join("tls_app.exe"), &pe).unwrap();
         let szvd_path = tmp.join("tls_probe.szvd");
         SzvdWriter::pack_dir(&src_dir, &szvd_path, SzvdOptions::default()).unwrap();
