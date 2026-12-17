@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, TryLockError};
 
 use nyxia_os::{HostEvent, HostMutex, HostSemaphore, HostThreadHandle};
 use nyxia_vfs::VfsFileHandle;
@@ -120,10 +120,36 @@ struct HandleTableInner {
     entries: HashMap<u64, HandleObject>,
 }
 
+/// Maximum number of pending thread handle values included in a [`ThreadSummary`].
+pub const THREAD_SUMMARY_PENDING_HANDLE_LIMIT: usize = 16;
+
+/// Non-blocking snapshot of guest thread handles in a [`HandleTable`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ThreadSummary {
+    /// Total guest threads registered via `CreateThread` (monotonic atomic counter).
+    pub created: u64,
+    /// Open handle entries whose object is `HandleObject::Thread`.
+    pub open_thread_handles: usize,
+    /// Open, not finished, suspend count == 0.
+    pub running: usize,
+    /// Open, not finished, suspend count > 0.
+    pub suspended: usize,
+    /// Open and finished (`finished == true`).
+    pub exited: usize,
+    /// Open, not finished, suspend-count mutex contended (state not read).
+    pub unknown: usize,
+    /// True when `HandleTable`'s own mutex `try_lock` failed; all counts except
+    /// `created` are then placeholders (zero) and `pending_handles` is empty.
+    pub table_contended: bool,
+    /// Up to `THREAD_SUMMARY_PENDING_HANDLE_LIMIT` open thread handle raw ids, sorted ascending.
+    pub pending_handles: Vec<u64>,
+}
+
 /// Thread-safe handle table mapping [`HleHandle`] IDs to [`HandleObject`] instances.
 #[derive(Debug)]
 pub struct HandleTable {
     inner: Mutex<HandleTableInner>,
+    threads_created: AtomicU64,
 }
 
 impl Default for HandleTable {
@@ -141,6 +167,7 @@ impl HandleTable {
                 next_id: 0x100,
                 entries: HashMap::new(),
             }),
+            threads_created: AtomicU64::new(0),
         }
     }
 
@@ -197,6 +224,7 @@ impl HandleTable {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let id = Self::alloc_id(&mut guard);
         guard.entries.insert(id, HandleObject::Thread(thread));
+        self.threads_created.fetch_add(1, Ordering::Relaxed);
         HleHandle(id)
     }
 
@@ -306,5 +334,100 @@ impl HandleTable {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    /// Take a non-blocking snapshot of guest thread handles in this table.
+    ///
+    /// Uses only `try_lock` and atomics so it never blocks on a guest-held handle table,
+    /// a thread's `suspend_count`, or a thread join handle.
+    #[must_use]
+    pub fn try_thread_summary(&self) -> ThreadSummary {
+        let created = self.threads_created.load(Ordering::Relaxed);
+        let guard = match self.inner.try_lock() {
+            Ok(guard) => guard,
+            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(TryLockError::WouldBlock) => {
+                return ThreadSummary {
+                    created,
+                    table_contended: true,
+                    ..ThreadSummary::default()
+                };
+            }
+        };
+        let mut summary = ThreadSummary {
+            created,
+            ..ThreadSummary::default()
+        };
+        for (&raw, object) in &guard.entries {
+            let HandleObject::Thread(thread) = object else {
+                continue;
+            };
+            summary.open_thread_handles += 1;
+            if summary.pending_handles.len() < THREAD_SUMMARY_PENDING_HANDLE_LIMIT {
+                summary.pending_handles.push(raw);
+            }
+            if thread.is_finished() {
+                summary.exited += 1;
+                continue;
+            }
+            let suspend_count = match thread.suspend_count.try_lock() {
+                Ok(count) => *count,
+                Err(TryLockError::Poisoned(poisoned)) => *poisoned.into_inner(),
+                Err(TryLockError::WouldBlock) => {
+                    summary.unknown += 1;
+                    continue;
+                }
+            };
+            if suspend_count > 0 {
+                summary.suspended += 1;
+            } else {
+                summary.running += 1;
+            }
+        }
+        summary.pending_handles.sort_unstable();
+        summary
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nyxia_os::{EventResetMode, HostEvent};
+
+    #[test]
+    fn try_thread_summary_reports_contended_table_without_blocking() {
+        let table = HandleTable::new();
+        let thread = Arc::new(ThreadHandleState {
+            thread_id: AtomicU64::new(7),
+            exit_code: AtomicU32::new(0),
+            finished: AtomicBool::new(false),
+            done_event: Arc::new(HostEvent::new(EventResetMode::Manual, false)),
+            start_gate: None,
+            suspend_count: Mutex::new(1),
+            join_handle: Mutex::new(None),
+        });
+        let handle = table.insert_thread(thread);
+
+        let guard = table.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let contended = table.try_thread_summary();
+        assert!(contended.table_contended);
+        assert_eq!(contended.created, 1);
+        assert_eq!(contended.open_thread_handles, 0);
+        assert_eq!(contended.running, 0);
+        assert_eq!(contended.suspended, 0);
+        assert_eq!(contended.exited, 0);
+        assert_eq!(contended.unknown, 0);
+        assert!(contended.pending_handles.is_empty());
+        drop(guard);
+
+        let summary = table.try_thread_summary();
+        assert!(!summary.table_contended);
+        assert_eq!(summary.created, 1);
+        assert_eq!(summary.open_thread_handles, 1);
+        assert_eq!(summary.suspended, 1);
+        assert_eq!(summary.running, 0);
+        assert_eq!(summary.exited, 0);
+        assert_eq!(summary.unknown, 0);
+        assert_eq!(summary.pending_handles, vec![handle.raw()]);
     }
 }

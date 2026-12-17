@@ -151,6 +151,41 @@ pub const WAIT_FAILED: u32 = 0xFFFF_FFFF;
 /// Win32 `INFINITE` wait timeout.
 pub const INFINITE: u32 = 0xFFFF_FFFF;
 
+const SLOW_WAIT_THRESHOLD_US: u128 = 100_000; // 100 ms
+
+/// Zero-overhead probe for instrumenting blocking synchronization waits.
+///
+/// When `stderr` tracing is disabled `start()` stores `None` and never calls `Instant::now()`.
+struct WaitTraceProbe {
+    started: Option<Instant>,
+}
+
+impl WaitTraceProbe {
+    fn start() -> Self {
+        Self {
+            started: crate::trace::hle_trace_stderr_enabled().then(Instant::now),
+        }
+    }
+
+    fn finish(&self) -> Option<u128> {
+        self.started.map(|started| started.elapsed().as_micros())
+    }
+}
+
+fn log_slow_wait_trace(
+    waited_us: u128,
+    timed_out: bool,
+    failed: bool,
+    timeout_ms: u32,
+    render: impl FnOnce() -> String,
+) {
+    if (waited_us >= SLOW_WAIT_THRESHOLD_US || (timed_out && timeout_ms != 0) || failed)
+        && crate::trace::should_trace_capped(crate::trace::HleTraceCategory::SlowWait)
+    {
+        crate::trace::record_hle_call(render());
+    }
+}
+
 thread_local! {
     static LAST_ERROR: Cell<u32> = const { Cell::new(ERROR_SUCCESS) };
     static ACTIVE_KERNEL: RefCell<Vec<Arc<KernelContext>>> = const { RefCell::new(Vec::new()) };
@@ -1391,8 +1426,16 @@ impl KernelContext {
     ///
     /// Supports Event, Thread, Semaphore, and Mutex handles.
     pub fn wait_for_single_object(&self, handle: u64, timeout_ms: u32) -> u32 {
+        let probe = WaitTraceProbe::start();
         let Ok(waitable) = self.handles.get_waitable(HleHandle::from_raw(handle)) else {
             set_last_error(ERROR_INVALID_HANDLE);
+            if probe.finish().is_some() {
+                log_slow_wait_trace(0, false, true, timeout_ms, || {
+                    format!(
+                        "WaitForSingleObject(h={handle:#x}, timeout_ms={timeout_ms}) -> result={WAIT_FAILED:#x} (waited_us=0)"
+                    )
+                });
+            }
             return WAIT_FAILED;
         };
         let timeout = if timeout_ms == INFINITE {
@@ -1401,7 +1444,7 @@ impl KernelContext {
             Some(Duration::from_millis(u64::from(timeout_ms)))
         };
         let w = as_os_waitable(&waitable);
-        match wait_multiple(&[w], false, timeout) {
+        let result = match wait_multiple(&[w], false, timeout) {
             Ok(MultiWaitResult::Signaled(_)) => {
                 set_last_error(ERROR_SUCCESS);
                 WAIT_OBJECT_0
@@ -1414,7 +1457,21 @@ impl KernelContext {
                 set_last_error(ERROR_INVALID_PARAMETER);
                 WAIT_FAILED
             }
+        };
+        if let Some(waited_us) = probe.finish() {
+            log_slow_wait_trace(
+                waited_us,
+                result == WAIT_TIMEOUT,
+                result == WAIT_FAILED,
+                timeout_ms,
+                || {
+                    format!(
+                        "WaitForSingleObject(h={handle:#x}, timeout_ms={timeout_ms}) -> result={result:#x} (waited_us={waited_us})"
+                    )
+                },
+            );
         }
+        result
     }
 
     /// Guest `WaitForMultipleObjects` across Event, Thread, Semaphore, and Mutex handles.
@@ -1424,14 +1481,33 @@ impl KernelContext {
         wait_all: bool,
         timeout_ms: u32,
     ) -> u32 {
+        let probe = WaitTraceProbe::start();
+        let count = handles.len();
+        let h0 = handles.first().copied();
+        let render = |result: u32, waited_us: u128| -> String {
+            match h0 {
+                Some(h0) => format!(
+                    "WaitForMultipleObjects(count={count}, wait_all={wait_all}, h0={h0:#x}, timeout_ms={timeout_ms}) -> result={result:#x} (waited_us={waited_us})"
+                ),
+                None => format!(
+                    "WaitForMultipleObjects(count={count}, wait_all={wait_all}, timeout_ms={timeout_ms}) -> result={result:#x} (waited_us={waited_us})"
+                ),
+            }
+        };
         if handles.is_empty() || handles.len() > MAXIMUM_WAIT_OBJECTS {
             set_last_error(ERROR_INVALID_PARAMETER);
+            if probe.finish().is_some() {
+                log_slow_wait_trace(0, false, true, timeout_ms, || render(WAIT_FAILED, 0));
+            }
             return WAIT_FAILED;
         }
         let mut owned = Vec::with_capacity(handles.len());
         for &raw in handles {
             let Ok(w) = self.handles.get_waitable(HleHandle::from_raw(raw)) else {
                 set_last_error(ERROR_INVALID_HANDLE);
+                if probe.finish().is_some() {
+                    log_slow_wait_trace(0, false, true, timeout_ms, || render(WAIT_FAILED, 0));
+                }
                 return WAIT_FAILED;
             };
             owned.push(w);
@@ -1442,7 +1518,7 @@ impl KernelContext {
         } else {
             Some(Duration::from_millis(u64::from(timeout_ms)))
         };
-        match wait_multiple(&waitables, wait_all, timeout) {
+        let result = match wait_multiple(&waitables, wait_all, timeout) {
             Ok(MultiWaitResult::Signaled(idx)) => {
                 set_last_error(ERROR_SUCCESS);
                 WAIT_OBJECT_0.saturating_add(idx as u32)
@@ -1455,7 +1531,17 @@ impl KernelContext {
                 set_last_error(ERROR_INVALID_PARAMETER);
                 WAIT_FAILED
             }
+        };
+        if let Some(waited_us) = probe.finish() {
+            log_slow_wait_trace(
+                waited_us,
+                result == WAIT_TIMEOUT,
+                result == WAIT_FAILED,
+                timeout_ms,
+                || render(result, waited_us),
+            );
         }
+        result
     }
 
     /// Guest `CreateThread` over [`HostThread`], propagating this [`KernelContext`]
@@ -1558,6 +1644,11 @@ impl KernelContext {
     pub fn resume_thread(&self, handle: u64) -> u32 {
         let Ok(th) = self.handles.get_thread(HleHandle::from_raw(handle)) else {
             set_last_error(ERROR_INVALID_HANDLE);
+            if crate::trace::should_trace_capped(crate::trace::HleTraceCategory::ThreadResume) {
+                crate::trace::record_hle_call(format!(
+                    "ResumeThread(h={handle:#x}) -> FAILED (prev_suspend=0xffffffff)"
+                ));
+            }
             return u32::MAX;
         };
         let prev = {
@@ -1574,6 +1665,11 @@ impl KernelContext {
             prev
         };
         set_last_error(ERROR_SUCCESS);
+        if crate::trace::should_trace_capped(crate::trace::HleTraceCategory::ThreadResume) {
+            crate::trace::record_hle_call(format!(
+                "ResumeThread(h={handle:#x}) -> prev_suspend={prev}"
+            ));
+        }
         prev
     }
 
@@ -1795,8 +1891,16 @@ impl KernelContext {
         cs_addr: usize,
         timeout_ms: u32,
     ) -> bool {
+        let probe = WaitTraceProbe::start();
         if cv_addr == 0 || cs_addr == 0 {
             set_last_error(ERROR_INVALID_PARAMETER);
+            if probe.finish().is_some() {
+                log_slow_wait_trace(0, false, true, timeout_ms, || {
+                    format!(
+                        "SleepConditionVariableCS(cv={cv_addr:#x}, cs={cs_addr:#x}, timeout_ms={timeout_ms}) -> result=0 (waited_us=0)"
+                    )
+                });
+            }
             return false;
         }
         let cv = self.get_or_insert_cv(cv_addr);
@@ -1815,6 +1919,14 @@ impl KernelContext {
         } else {
             set_last_error(ERROR_TIMEOUT);
         }
+        if let Some(waited_us) = probe.finish() {
+            log_slow_wait_trace(waited_us, !woken, false, timeout_ms, || {
+                format!(
+                    "SleepConditionVariableCS(cv={cv_addr:#x}, cs={cs_addr:#x}, timeout_ms={timeout_ms}) -> result={} (waited_us={waited_us})",
+                    i32::from(woken)
+                )
+            });
+        }
         woken
     }
 
@@ -1826,8 +1938,16 @@ impl KernelContext {
         timeout_ms: u32,
         flags: u32,
     ) -> bool {
+        let probe = WaitTraceProbe::start();
         if cv_addr == 0 || srw_addr == 0 {
             set_last_error(ERROR_INVALID_PARAMETER);
+            if probe.finish().is_some() {
+                log_slow_wait_trace(0, false, true, timeout_ms, || {
+                    format!(
+                        "SleepConditionVariableSRW(cv={cv_addr:#x}, srw={srw_addr:#x}, timeout_ms={timeout_ms}, flags={flags:#x}) -> result=0 (waited_us=0)"
+                    )
+                });
+            }
             return false;
         }
         let cv = self.get_or_insert_cv(cv_addr);
@@ -1855,6 +1975,14 @@ impl KernelContext {
         } else {
             set_last_error(ERROR_TIMEOUT);
         }
+        if let Some(waited_us) = probe.finish() {
+            log_slow_wait_trace(waited_us, !woken, false, timeout_ms, || {
+                format!(
+                    "SleepConditionVariableSRW(cv={cv_addr:#x}, srw={srw_addr:#x}, timeout_ms={timeout_ms}, flags={flags:#x}) -> result={} (waited_us={waited_us})",
+                    i32::from(woken)
+                )
+            });
+        }
         woken
     }
 
@@ -1869,9 +1997,18 @@ impl KernelContext {
         address_size: usize,
         timeout_ms: u32,
     ) -> bool {
+        let probe = WaitTraceProbe::start();
         if address.is_null() || compare_address.is_null() || !matches!(address_size, 1 | 2 | 4 | 8)
         {
             set_last_error(ERROR_INVALID_PARAMETER);
+            if probe.finish().is_some() {
+                log_slow_wait_trace(0, false, true, timeout_ms, || {
+                    format!(
+                        "WaitOnAddress(addr={:#x}, size={address_size}, timeout_ms={timeout_ms}) -> result=0 (waited_us=0)",
+                        address as usize
+                    )
+                });
+            }
             return false;
         }
         // SAFETY: caller guarantees `compare_address` is readable for `address_size` bytes.
@@ -1879,23 +2016,33 @@ impl KernelContext {
         let timeout =
             (timeout_ms != INFINITE).then(|| Duration::from_millis(u64::from(timeout_ms)));
         // SAFETY: caller guarantees `address` is readable for `address_size` bytes.
-        match unsafe {
+        let (ok, timed_out, failed) = match unsafe {
             self.address_wait_table
                 .wait_on_address(address, cmp, timeout)
         } {
             Ok(WaitResult::Signaled) => {
                 set_last_error(ERROR_SUCCESS);
-                true
+                (true, false, false)
             }
             Ok(WaitResult::TimedOut) => {
                 set_last_error(ERROR_TIMEOUT);
-                false
+                (false, true, false)
             }
             Err(_) => {
                 set_last_error(ERROR_INVALID_PARAMETER);
-                false
+                (false, false, true)
             }
+        };
+        if let Some(waited_us) = probe.finish() {
+            log_slow_wait_trace(waited_us, timed_out, failed, timeout_ms, || {
+                format!(
+                    "WaitOnAddress(addr={:#x}, size={address_size}, timeout_ms={timeout_ms}) -> result={} (waited_us={waited_us})",
+                    address as usize,
+                    i32::from(ok)
+                )
+            });
         }
+        ok
     }
 
     /// Guest `WakeByAddressSingle`.
@@ -4193,10 +4340,10 @@ pub mod abi {
         1
     }
 
-    /// Win64 ABI thunk for `kernel32!ExitProcess` (records exit code in [`KernelContext`] and
-    /// transfers control back to the active [`run_guest_entry`] landing pad).
-    pub extern "win64" fn win64_exit_process(u_exit_code: u32) {
-        crate::trace::record_hle_call(format!("ExitProcess(code={u_exit_code})"));
+    fn exit_process_impl(u_exit_code: u32, trace_label: &str) {
+        if crate::trace::should_trace_capped(crate::trace::HleTraceCategory::ProcessExit) {
+            crate::trace::record_hle_call(format!("{trace_label}(code={u_exit_code})"));
+        }
         if let Some(ctx) = KernelContext::current() {
             *ctx.exit_code.lock().unwrap_or_else(|e| e.into_inner()) = Some(u_exit_code);
         }
@@ -4209,6 +4356,12 @@ pub mod abi {
                 unsafe { nyxia_hle_longjmp(env) };
             }
         }
+    }
+
+    /// Win64 ABI thunk for `kernel32!ExitProcess` (records exit code in [`KernelContext`] and
+    /// transfers control back to the active [`run_guest_entry`] landing pad).
+    pub extern "win64" fn win64_exit_process(u_exit_code: u32) {
+        exit_process_impl(u_exit_code, "ExitProcess");
     }
 
     /// Win64 ABI thunk for `kernel32!GetModuleFileNameA`.
@@ -4886,7 +5039,7 @@ pub mod abi {
 
     /// Win64 ABI thunk for `kernel32!TerminateProcess`.
     pub extern "win64" fn win64_terminate_process(_h_process: isize, u_exit_code: u32) -> i32 {
-        win64_exit_process(u_exit_code);
+        exit_process_impl(u_exit_code, "TerminateProcess");
         1
     }
 

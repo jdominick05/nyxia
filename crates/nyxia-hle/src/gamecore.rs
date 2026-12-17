@@ -15,9 +15,9 @@ use crate::dstorage::E_NOTIMPL;
 use crate::exports::ExportRegistry;
 use crate::gdk::{E_INVALIDARG, E_POINTER, S_OK};
 use crate::kernel::{
-    ERROR_INVALID_PARAMETER, ERROR_SUCCESS, KernelContext, MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE,
-    PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE,
-    set_last_error,
+    ERROR_INVALID_PARAMETER, ERROR_SUCCESS, KernelContext, MEM_COMMIT, MEM_DECOMMIT, MEM_RESERVE,
+    PAGE_EXECUTE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_NOACCESS, PAGE_READONLY,
+    PAGE_READWRITE, set_last_error,
 };
 
 const GAMEINPUT_E_READING_NOT_FOUND: i32 = 0x838A_0001u32 as i32;
@@ -25,6 +25,7 @@ const GAMEINPUT_E_DEVICE_NOT_FOUND: i32 = 0x838A_0002u32 as i32;
 
 const XMEM_PAGE_SIZE_DEFAULT: usize = 65_536; // 64 KiB
 const XMEM_ALIGNMENT: usize = 64;
+const XMEM_MAX_PAGES_PER_CALL: u64 = 262_144; // 16 GiB physical / 64 KiB page
 
 static PROCESS_START: LazyLock<Instant> = LazyLock::new(Instant::now);
 
@@ -715,7 +716,7 @@ pub unsafe extern "win64" fn win64_game_input_create(game_input: *mut *mut c_voi
 // `xmem.dll` — GameCore Physical / Virtual Memory HLE
 // ============================================================================
 
-/// Clean-room `XMEM_WORKING_SET_STATISTICS` (`#[repr(C)]`, 48 bytes).
+/// Clean-room `XMEM_WORKING_SET_STATISTICS` (`#[repr(C)]`, 0x78 bytes).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct XMemWorkingSetStatistics {
@@ -731,14 +732,22 @@ pub struct XMemWorkingSetStatistics {
     pub active_physical_pages: u64,
     /// Number of active mappings.
     pub active_mappings: u64,
+    /// Reserved words at offsets `0x30..0x48` (always zero).
+    pub reserved_30: [u64; 3],
+    /// Reserved word at offset `0x48` (always zero).
+    pub reserved_48: u32,
+    /// Reserved word at offset `0x4C` (always zero).
+    pub reserved_4c: u32,
+    /// Reserved words at offsets `0x50..0x78` (always zero).
+    pub reserved_50: [u64; 5],
 }
 
 #[derive(Default)]
 struct XMemState {
     allocs: HashMap<usize, usize>,
-    physical_pages: HashMap<usize, usize>,
+    physical_pages: HashMap<u64, usize>,
     mappings: HashMap<usize, usize>,
-    next_page_id: usize,
+    next_page_id: u64,
     allocated_virtual_bytes: u64,
     allocated_physical_bytes: u64,
     peak_allocated_bytes: u64,
@@ -746,7 +755,9 @@ struct XMemState {
 
 impl XMemState {
     fn update_peak(&mut self) {
-        let total = self.allocated_virtual_bytes + self.allocated_physical_bytes;
+        let total = self
+            .allocated_virtual_bytes
+            .saturating_add(self.allocated_physical_bytes);
         if total > self.peak_allocated_bytes {
             self.peak_allocated_bytes = total;
         }
@@ -759,6 +770,56 @@ static XMEM_STATE: LazyLock<Mutex<XMemState>> = LazyLock::new(|| {
         ..XMemState::default()
     })
 });
+
+fn xmem_trace(render: impl FnOnce() -> String) {
+    if crate::trace::should_trace_capped(crate::trace::HleTraceCategory::Xmem) {
+        crate::trace::record_hle_call(render());
+    }
+}
+
+enum XMemMappingOp {
+    Map { start: usize, len: usize },
+    Unmap { start: usize, end: usize },
+}
+
+fn xmem_remove_mappings_in_range(mappings: &mut HashMap<usize, usize>, start: usize, end: usize) {
+    if start >= end {
+        return;
+    }
+    let existing: Vec<(usize, usize)> = mappings.drain().collect();
+    for (base, len) in existing {
+        let map_end = base.saturating_add(len);
+        if map_end <= start || base >= end {
+            mappings.insert(base, len);
+        } else {
+            if base < start {
+                mappings.insert(base, start - base);
+            }
+            if map_end > end {
+                mappings.insert(end, map_end - end);
+            }
+        }
+    }
+}
+
+fn xmem_apply_mapping_ops(ops: &[XMemMappingOp]) {
+    if ops.is_empty() {
+        return;
+    }
+    let mut guard = XMEM_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    for op in ops {
+        match *op {
+            XMemMappingOp::Unmap { start, end } => {
+                xmem_remove_mappings_in_range(&mut guard.mappings, start, end);
+            }
+            XMemMappingOp::Map { start, len } => {
+                let end = start.saturating_add(len);
+                xmem_remove_mappings_in_range(&mut guard.mappings, start, end);
+                guard.mappings.insert(start, len);
+            }
+        }
+    }
+}
 
 fn xmem_alloc_inner(size: usize) -> *mut c_void {
     let actual = size.max(1);
@@ -801,132 +862,274 @@ unsafe extern "win64" fn win64_xmem_free(address: *mut c_void, _attributes: u64)
 }
 
 unsafe extern "win64" fn win64_xmem_allocate_physical_pages(
-    _flags: u64,
-    num_pages: usize,
-    page_size: usize,
-    page_numbers: *mut usize,
+    flags: u32,
+    num_pages: *mut u64,
+    page_numbers: *mut u64,
 ) -> i32 {
-    if page_numbers.is_null() || num_pages == 0 {
-        return E_INVALIDARG;
+    let num_pages_ptr = num_pages as usize;
+    let page_numbers_ptr = page_numbers as usize;
+    if num_pages.is_null() || page_numbers.is_null() {
+        let reason = if num_pages.is_null() {
+            "null_num_pages"
+        } else {
+            "null_page_numbers"
+        };
+        xmem_trace(|| {
+            format!(
+                "XMemAllocatePhysicalPages(flags={flags:#x}, num_pages_ptr={num_pages_ptr:#x}, page_numbers={page_numbers_ptr:#x}) -> 0 ({reason})"
+            )
+        });
+        return 0;
     }
-    let psize = if page_size == 0 {
-        XMEM_PAGE_SIZE_DEFAULT
-    } else {
-        page_size
+    // SAFETY: `num_pages` is non-null and guest guarantees a readable `u64` count.
+    let count = unsafe { *num_pages };
+    let Some(total_bytes) = count.checked_mul(XMEM_PAGE_SIZE_DEFAULT as u64) else {
+        xmem_trace(|| {
+            format!(
+                "XMemAllocatePhysicalPages(flags={flags:#x}, num_pages_ptr={num_pages_ptr:#x}, page_numbers={page_numbers_ptr:#x}, count={count}) -> 0 (size_overflow)"
+            )
+        });
+        return 0;
     };
-    let mut guard = XMEM_STATE.lock().unwrap_or_else(|e| e.into_inner());
-    for i in 0..num_pages {
-        let id = guard.next_page_id;
-        guard.next_page_id = guard.next_page_id.wrapping_add(1).max(1);
-        guard.physical_pages.insert(id, psize);
-        guard.allocated_physical_bytes =
-            guard.allocated_physical_bytes.saturating_add(psize as u64);
-        // SAFETY: caller guarantees `page_numbers` has `num_pages` writable elements.
-        unsafe { *page_numbers.add(i) = id };
+    if count == 0 || count > XMEM_MAX_PAGES_PER_CALL {
+        xmem_trace(|| {
+            format!(
+                "XMemAllocatePhysicalPages(flags={flags:#x}, num_pages_ptr={num_pages_ptr:#x}, page_numbers={page_numbers_ptr:#x}, count={count}) -> 0 (invalid_count)"
+            )
+        });
+        return 0;
     }
-    guard.update_peak();
-    if crate::trace::hle_trace_stderr_enabled() {
-        crate::trace::record_hle_call(format!(
-            "XMemAllocatePhysicalPages(flags={_flags:#x}, pages={num_pages}, page_size={psize:#x}) -> S_OK"
-        ));
+    let page_size = XMEM_PAGE_SIZE_DEFAULT;
+    let ids: Vec<u64> = {
+        let mut guard = XMEM_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(end_id) = guard.next_page_id.checked_add(count) else {
+            drop(guard);
+            xmem_trace(|| {
+                format!(
+                    "XMemAllocatePhysicalPages(flags={flags:#x}, num_pages_ptr={num_pages_ptr:#x}, page_numbers={page_numbers_ptr:#x}, count={count}) -> 0 (page_id_overflow)"
+                )
+            });
+            return 0;
+        };
+        let start_id = guard.next_page_id;
+        guard.next_page_id = end_id;
+        let ids: Vec<u64> = (0..count).map(|offset| start_id + offset).collect();
+        for &id in &ids {
+            guard.physical_pages.insert(id, page_size);
+        }
+        guard.allocated_physical_bytes = guard.allocated_physical_bytes.saturating_add(total_bytes);
+        guard.update_peak();
+        ids
+    };
+    for (index, id) in ids.iter().enumerate() {
+        // SAFETY: caller guarantees `page_numbers` holds `count` writable `u64` elements.
+        unsafe { *page_numbers.add(index) = *id };
     }
-    S_OK
+    // SAFETY: `num_pages` is non-null and writable per the in/out count guest contract.
+    unsafe { *num_pages = count };
+    xmem_trace(|| {
+        format!(
+            "XMemAllocatePhysicalPages(flags={flags:#x}, num_pages_ptr={num_pages_ptr:#x}, page_numbers={page_numbers_ptr:#x}, count={count}) -> 1"
+        )
+    });
+    1
 }
 
 unsafe extern "win64" fn win64_xmem_free_physical_pages(
     num_pages: usize,
-    page_numbers: *const usize,
+    page_numbers: *const u64,
 ) -> i32 {
-    if page_numbers.is_null() && num_pages > 0 {
-        return E_INVALIDARG;
+    let page_numbers_ptr = page_numbers as usize;
+    if num_pages == 0 {
+        xmem_trace(|| {
+            format!(
+                "XMemFreePhysicalPages(num_pages={num_pages}, page_numbers={page_numbers_ptr:#x}) -> 1"
+            )
+        });
+        return 1;
     }
-    let mut guard = XMEM_STATE.lock().unwrap_or_else(|e| e.into_inner());
-    for i in 0..num_pages {
-        // SAFETY: caller guarantees `page_numbers` has `num_pages` readable elements.
-        let id = unsafe { *page_numbers.add(i) };
-        if let Some(psize) = guard.physical_pages.remove(&id) {
-            guard.allocated_physical_bytes =
-                guard.allocated_physical_bytes.saturating_sub(psize as u64);
+    if page_numbers.is_null() || num_pages > XMEM_MAX_PAGES_PER_CALL as usize {
+        xmem_trace(|| {
+            format!(
+                "XMemFreePhysicalPages(num_pages={num_pages}, page_numbers={page_numbers_ptr:#x}) -> 0"
+            )
+        });
+        return 0;
+    }
+    let ids: Vec<u64> = (0..num_pages)
+        // SAFETY: caller guarantees `page_numbers` has `num_pages` readable `u64` elements.
+        .map(|index| unsafe { *page_numbers.add(index) })
+        .collect();
+    let mut freed_count = 0usize;
+    {
+        let mut guard = XMEM_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut freed_bytes = 0u64;
+        for id in ids {
+            if let Some(page_size) = guard.physical_pages.remove(&id) {
+                freed_count += 1;
+                freed_bytes = freed_bytes.saturating_add(page_size as u64);
+            }
         }
+        guard.allocated_physical_bytes = guard.allocated_physical_bytes.saturating_sub(freed_bytes);
     }
-    S_OK
+    let ok = i32::from(freed_count == num_pages);
+    xmem_trace(|| {
+        format!(
+            "XMemFreePhysicalPages(num_pages={num_pages}, page_numbers={page_numbers_ptr:#x}) -> {ok}"
+        )
+    });
+    ok
 }
 
 unsafe extern "win64" fn win64_xmem_map_physical_pages(
     virtual_address: *mut c_void,
     num_pages: usize,
-    page_size: usize,
-    _flags: u64,
-    page_numbers: *const usize,
+    page_numbers: *const u64,
 ) -> *mut c_void {
-    if num_pages == 0 || page_numbers.is_null() {
+    let va = virtual_address as usize;
+    let page_numbers_ptr = page_numbers as usize;
+    let trace_result = |mapped: usize| {
+        xmem_trace(|| {
+            format!(
+                "XMemMapPhysicalPages(va={va:#x}, num_pages={num_pages}, page_numbers={page_numbers_ptr:#x}) -> {mapped:#x}"
+            )
+        });
+    };
+    if virtual_address.is_null() || num_pages == 0 || num_pages > XMEM_MAX_PAGES_PER_CALL as usize {
+        trace_result(0);
         return std::ptr::null_mut();
     }
-    let psize = if page_size == 0 {
-        XMEM_PAGE_SIZE_DEFAULT
-    } else {
-        page_size
+    let Some(total_size) = num_pages.checked_mul(XMEM_PAGE_SIZE_DEFAULT) else {
+        trace_result(0);
+        return std::ptr::null_mut();
     };
-    let total_size = num_pages.saturating_mul(psize);
-    let mapped = if !virtual_address.is_null() {
-        if let Some(ctx) = KernelContext::current() {
-            let committed = ctx.virtual_alloc(
-                virtual_address as usize,
-                total_size,
-                MEM_COMMIT,
-                PAGE_READWRITE,
-            );
-            if committed != 0 {
-                committed as *mut c_void
-            } else {
-                virtual_address
-            }
-        } else {
-            virtual_address
+    let Some(end) = va.checked_add(total_size) else {
+        trace_result(0);
+        return std::ptr::null_mut();
+    };
+    let Some(ctx) = KernelContext::current() else {
+        trace_result(0);
+        return std::ptr::null_mut();
+    };
+    if page_numbers.is_null() {
+        // Public contract: a NULL PageArray unmaps/decommits the range while
+        // preserving the underlying reservation.
+        if !ctx.virtual_free(va, total_size, MEM_DECOMMIT) {
+            trace_result(0);
+            return std::ptr::null_mut();
         }
-    } else if let Some(ctx) = KernelContext::current() {
-        ctx.virtual_alloc(0, total_size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) as *mut c_void
-    } else {
-        // Fallback aligned allocation without `XMemAlloc` trace double-logging.
-        xmem_alloc_inner(total_size)
-    };
-    if !mapped.is_null() {
-        let mut guard = XMEM_STATE.lock().unwrap_or_else(|e| e.into_inner());
-        guard.mappings.insert(mapped as usize, total_size);
+        xmem_apply_mapping_ops(&[XMemMappingOp::Unmap { start: va, end }]);
+        trace_result(va);
+        return va as *mut c_void;
     }
-    if crate::trace::hle_trace_stderr_enabled() {
-        crate::trace::record_hle_call(format!(
-            "XMemMapPhysicalPages(va={:#x}, pages={num_pages}, page_size={psize:#x}, flags={_flags:#x}) -> {:#x}",
-            virtual_address as usize, mapped as usize
-        ));
+    // Non-NULL PageArray: unmap existing pages first, then commit the range.
+    if !ctx.virtual_free(va, total_size, MEM_DECOMMIT) {
+        trace_result(0);
+        return std::ptr::null_mut();
     }
-    mapped
+    let mapped = ctx.virtual_alloc(va, total_size, MEM_COMMIT, PAGE_READWRITE);
+    if mapped == 0 {
+        xmem_apply_mapping_ops(&[XMemMappingOp::Unmap { start: va, end }]);
+        trace_result(0);
+        return std::ptr::null_mut();
+    }
+    xmem_apply_mapping_ops(&[
+        XMemMappingOp::Unmap { start: va, end },
+        XMemMappingOp::Map {
+            start: mapped,
+            len: total_size,
+        },
+    ]);
+    trace_result(mapped);
+    mapped as *mut c_void
 }
 
 unsafe extern "win64" fn win64_xmem_map_physical_pages_scatter(
     virtual_addresses: *const *mut c_void,
     num_pages: usize,
-    page_size: usize,
-    _flags: u64,
-    page_numbers: *const usize,
+    page_numbers: *const u64,
 ) -> i32 {
-    if virtual_addresses.is_null() || page_numbers.is_null() || num_pages == 0 {
-        return E_INVALIDARG;
-    }
-    let psize = if page_size == 0 {
-        XMEM_PAGE_SIZE_DEFAULT
-    } else {
-        page_size
+    let vas_ptr = virtual_addresses as usize;
+    let page_numbers_ptr = page_numbers as usize;
+    let trace_result = |ok: i32| {
+        xmem_trace(|| {
+            format!(
+                "XMemMapPhysicalPagesScatter(vas={vas_ptr:#x}, num_pages={num_pages}, page_numbers={page_numbers_ptr:#x}) -> {ok}"
+            )
+        });
     };
-    let mut guard = XMEM_STATE.lock().unwrap_or_else(|e| e.into_inner());
-    for i in 0..num_pages {
-        // SAFETY: caller guarantees `num_pages` elements.
-        let va = unsafe { *virtual_addresses.add(i) };
-        if !va.is_null() {
-            guard.mappings.insert(va as usize, psize);
+    if virtual_addresses.is_null() || num_pages == 0 || num_pages > XMEM_MAX_PAGES_PER_CALL as usize
+    {
+        trace_result(0);
+        return 0;
+    }
+    let Some(ctx) = KernelContext::current() else {
+        trace_result(0);
+        return 0;
+    };
+    let vas: Vec<usize> = (0..num_pages)
+        // SAFETY: caller guarantees `virtual_addresses` has `num_pages` readable elements.
+        .map(|index| unsafe { *virtual_addresses.add(index) } as usize)
+        .collect();
+    let pfns: Option<Vec<u64>> = if page_numbers.is_null() {
+        None
+    } else {
+        Some(
+            (0..num_pages)
+                // SAFETY: non-null `page_numbers` has `num_pages` readable elements.
+                .map(|index| unsafe { *page_numbers.add(index) })
+                .collect(),
+        )
+    };
+    let mut ops: Vec<XMemMappingOp> = Vec::with_capacity(num_pages.saturating_mul(2));
+    let mut failed = false;
+    for (index, va) in vas.into_iter().enumerate() {
+        if va == 0 {
+            failed = true;
+            break;
+        }
+        let Some(end) = va.checked_add(XMEM_PAGE_SIZE_DEFAULT) else {
+            failed = true;
+            break;
+        };
+        let unmap_only = match &pfns {
+            None => true,
+            Some(entries) => entries[index] == 0,
+        };
+        if unmap_only {
+            if !ctx.virtual_free(va, XMEM_PAGE_SIZE_DEFAULT, MEM_DECOMMIT) {
+                failed = true;
+                break;
+            }
+            ops.push(XMemMappingOp::Unmap { start: va, end });
+        } else {
+            // Non-zero PFN: unmap any existing page first, then commit the new mapping.
+            if !ctx.virtual_free(va, XMEM_PAGE_SIZE_DEFAULT, MEM_DECOMMIT) {
+                failed = true;
+                break;
+            }
+            ops.push(XMemMappingOp::Unmap { start: va, end });
+            let mapped = ctx.virtual_alloc(va, XMEM_PAGE_SIZE_DEFAULT, MEM_COMMIT, PAGE_READWRITE);
+            if mapped == 0 {
+                failed = true;
+                break;
+            }
+            ops.push(XMemMappingOp::Map {
+                start: mapped,
+                len: XMEM_PAGE_SIZE_DEFAULT,
+            });
         }
     }
-    S_OK
+    // Apply operations recorded for every entry that succeeded before any failure so
+    // tracked mappings stay consistent with the committed/decommitted kernel state.
+    xmem_apply_mapping_ops(&ops);
+    if failed {
+        trace_result(0);
+        0
+    } else {
+        trace_result(1);
+        1
+    }
 }
 
 fn normalize_xmem_protect(alloc_bits: u32, fl_protect: u32) -> u32 {
@@ -1095,49 +1298,56 @@ unsafe extern "win64" fn win64_xmem_virtual_query(
     needed
 }
 
-unsafe extern "win64" fn win64_xmem_transfer_memory(
-    dst: *mut c_void,
-    src: *const c_void,
-    size: usize,
-) -> i32 {
-    if size == 0 {
-        return S_OK;
-    }
-    if dst.is_null() || src.is_null() {
-        return E_POINTER;
-    }
-    // SAFETY: caller guarantees `dst` and `src` are valid for `size` bytes.
-    unsafe { std::ptr::copy(src.cast::<u8>(), dst.cast::<u8>(), size) };
-    S_OK
+unsafe extern "win64" fn win64_xmem_transfer_memory(flags: u32, size: usize) -> i32 {
+    xmem_trace(|| format!("XMemTransferMemory(flags={flags:#x}, size={size}) -> 1"));
+    1
 }
 
 unsafe extern "win64" fn win64_xmem_get_working_set_statistics(
+    flags: u32,
     stats: *mut XMemWorkingSetStatistics,
 ) -> i32 {
+    let stats_ptr = stats as usize;
     if stats.is_null() {
-        return E_POINTER;
+        xmem_trace(|| {
+            format!("XMemGetWorkingSetStatistics(flags={flags:#x}, stats={stats_ptr:#x}) -> 0")
+        });
+        return 0;
     }
-    let guard = XMEM_STATE.lock().unwrap_or_else(|e| e.into_inner());
-    // SAFETY: `stats` is non-null.
+    let snapshot = {
+        let guard = XMEM_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            guard.allocated_physical_bytes,
+            guard.allocated_virtual_bytes,
+            guard.peak_allocated_bytes,
+            guard.physical_pages.len() as u64,
+            guard.mappings.len() as u64,
+        )
+    };
+    // SAFETY: `stats` is non-null and guest guarantees a writable 0x78-byte buffer.
     unsafe {
         *stats = XMemWorkingSetStatistics {
-            total_physical_bytes: 16 * 1024 * 1024 * 1024,
-            allocated_physical_bytes: guard.allocated_physical_bytes,
-            allocated_virtual_bytes: guard.allocated_virtual_bytes,
-            peak_allocated_bytes: guard.peak_allocated_bytes,
-            active_physical_pages: guard.physical_pages.len() as u64,
-            active_mappings: guard.mappings.len() as u64,
+            total_physical_bytes: 16u64 * 1024 * 1024 * 1024,
+            allocated_physical_bytes: snapshot.0,
+            allocated_virtual_bytes: snapshot.1,
+            peak_allocated_bytes: snapshot.2,
+            active_physical_pages: snapshot.3,
+            active_mappings: snapshot.4,
+            reserved_30: [0; 3],
+            reserved_48: 0,
+            reserved_4c: 0,
+            reserved_50: [0; 5],
         };
     }
-    drop(guard);
-    if crate::trace::hle_trace_stderr_enabled() {
-        crate::trace::record_hle_call("XMemGetWorkingSetStatistics() -> S_OK".to_string());
-    }
-    S_OK
+    xmem_trace(|| {
+        format!("XMemGetWorkingSetStatistics(flags={flags:#x}, stats={stats_ptr:#x}) -> 1")
+    });
+    1
 }
 
 unsafe extern "win64" fn win64_xmem_is_tools_mem_available() -> i32 {
-    0
+    xmem_trace(|| "XMemIsToolsMemAvailable() -> 1".to_string());
+    1
 }
 
 // ============================================================================

@@ -193,11 +193,18 @@ fn main() -> Result<()> {
             cli.validation,
             cli.trace_hle,
         )?;
-        print!("{report}");
+        let stdout = std::io::stdout();
+        let mut lock = stdout.lock();
+        write_report_and_flush(&mut lock, &report)?;
         return Ok(());
     }
 
     run_gui()
+}
+
+fn write_report_and_flush<W: std::io::Write>(mut out: W, report: &str) -> std::io::Result<()> {
+    out.write_all(report.as_bytes())?;
+    out.flush()
 }
 
 fn validate_cli(cli: &Cli) -> Result<()> {
@@ -465,6 +472,62 @@ mod tests {
         assert!(szvd_report.contains("None (0 missing)"));
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn write_report_and_flush_writes_then_flushes() {
+        use std::cell::RefCell;
+        use std::io::{self, Write};
+        use std::rc::Rc;
+
+        struct RecordingWriter {
+            events: Rc<RefCell<Vec<String>>>,
+            fail_flush: bool,
+        }
+
+        impl Write for RecordingWriter {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.events
+                    .borrow_mut()
+                    .push(format!("write:{}", String::from_utf8_lossy(buf)));
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                self.events.borrow_mut().push("flush".to_string());
+                if self.fail_flush {
+                    Err(io::Error::other("flush failed"))
+                } else {
+                    Ok(())
+                }
+            }
+        }
+
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let mut writer = RecordingWriter {
+            events: Rc::clone(&events),
+            fail_flush: false,
+        };
+        write_report_and_flush(&mut writer, "Status: TIMEOUT after 300 ms\n").unwrap();
+        assert_eq!(
+            &*events.borrow(),
+            &[
+                "write:Status: TIMEOUT after 300 ms\n".to_string(),
+                "flush".to_string()
+            ]
+        );
+
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let mut writer = RecordingWriter {
+            events: Rc::clone(&events),
+            fail_flush: true,
+        };
+        let err = write_report_and_flush(&mut writer, "report").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Other);
+        assert_eq!(
+            &*events.borrow(),
+            &["write:report".to_string(), "flush".to_string()]
+        );
     }
 }
 

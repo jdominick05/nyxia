@@ -1407,9 +1407,11 @@ unsafe extern "win64" fn win64_raise_exception(
     n_number_of_arguments: u32,
     lp_arguments: *const usize,
 ) {
-    crate::trace::record_hle_call(format!(
-        "RaiseException(code={dw_exception_code:#x}, flags={dw_exception_flags:#x}, argc={n_number_of_arguments})"
-    ));
+    if crate::trace::should_trace_capped(crate::trace::HleTraceCategory::Exception) {
+        crate::trace::record_hle_call(format!(
+            "RaiseException(code={dw_exception_code:#x}, flags={dw_exception_flags:#x}, argc={n_number_of_arguments})"
+        ));
+    }
     let handlers: Vec<usize> = VEH_HANDLERS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -1458,8 +1460,11 @@ unsafe extern "win64" fn win64_raise_exception(
 unsafe extern "win64" fn win64_raise_fail_fast_exception(
     _p_exception_record: *const c_void,
     _p_context_record: *const c_void,
-    _dw_flags: u32,
+    dw_flags: u32,
 ) {
+    if crate::trace::should_trace_capped(crate::trace::HleTraceCategory::Exception) {
+        crate::trace::record_hle_call(format!("RaiseFailFastException(flags={dw_flags:#x})"));
+    }
     // Offline/test-safe: never abort the host process.
 }
 
