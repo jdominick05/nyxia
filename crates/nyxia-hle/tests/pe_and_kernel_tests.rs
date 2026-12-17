@@ -303,6 +303,7 @@ fn export_registry_normalizes_and_aliases_modules_and_loader_refuses_missing() {
         LoadOptions {
             force_rebase: true,
             allow_stub_missing: true,
+            ..LoadOptions::default()
         },
     )
     .unwrap_err();

@@ -15,6 +15,7 @@ pub mod loader;
 pub mod media;
 pub mod modules;
 pub mod pe;
+pub mod seh;
 pub mod threadpool;
 pub mod tls;
 pub mod ucrt;
@@ -47,14 +48,15 @@ pub use kernel::{
 pub use loader::{LoadOptions, LoadedImage, PeLoader};
 pub use media::register_media_exports;
 pub use modules::{
-    DllInitOrder, LaunchPlan, ModuleManager, ModuleMetadata, PlannedModule,
-    compute_dll_main_init_order, dry_run_load_plan_from_vfs,
+    BootOptions, DllInitOrder, LaunchPlan, LiveBootSession, ModuleManager, ModuleMetadata,
+    PlannedModule, compute_dll_main_init_order, dry_run_load_plan_from_vfs,
 };
 pub use pe::{
     CoffHeader, DataDirectory, ExportDirectory, ExportSymbol, IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT,
     IMAGE_FILE_DLL, ImportDescriptor, ImportEntry, ImportModule, ImportSymbol, OptionalHeader64,
     PeImage, RelocEntry, RelocKind, RuntimeFunction, SectionHeader, TlsDirectory64,
 };
+pub use seh::{RegisteredModuleSpan, SehRegistrationGuard, lookup_module_base_for_pc};
 pub use threadpool::register_threadpool_exports;
 pub use tls::{
     DEFAULT_TLS_CAPACITY, DLL_PROCESS_ATTACH, DLL_PROCESS_DETACH, DLL_THREAD_ATTACH,

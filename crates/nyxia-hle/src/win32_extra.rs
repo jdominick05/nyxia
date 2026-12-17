@@ -1402,14 +1402,15 @@ unsafe extern "win64" fn win64_rtl_capture_stack_back_trace(
 }
 
 unsafe extern "win64" fn win64_rtl_pc_to_file_header(
-    _pc_value: usize,
+    pc_value: usize,
     base_of_image: *mut usize,
 ) -> usize {
+    let base = crate::seh::lookup_module_base_for_pc(pc_value).unwrap_or(0);
     if !base_of_image.is_null() {
         // SAFETY: Caller guarantees `base_of_image` is writable.
-        unsafe { *base_of_image = 0 };
+        unsafe { *base_of_image = base };
     }
-    0
+    base
 }
 
 unsafe extern "win64" fn win64_rtl_unwind(

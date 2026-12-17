@@ -1,0 +1,903 @@
+//! Clean-room Milestone 7A tests:
+//! - Live multi-module Win64 boot session (`BootOptions`, `LiveBootSession`, `ModuleManager::boot_from_vfs`)
+//! - Cross-platform `.pdata` & mapped-module span registry (`seh.rs`) and `RtlPcToFileHeader`
+//! - Delay-load import resolution (`DataDirectory[13]`) with W^X page protection transitions
+//! - Topological `DllMain` / static TLS `DLL_PROCESS_ATTACH` & reverse `DLL_PROCESS_DETACH`
+//! - Rollback on `DllMain` returning `FALSE` with zero leaked `.pdata` registrations
+
+use std::cell::RefCell;
+use std::fs;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use nyxia_hle::pe::{
+    IMAGE_DIRECTORY_ENTRY_BASERELOC, IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT,
+    IMAGE_DIRECTORY_ENTRY_EXCEPTION, IMAGE_DIRECTORY_ENTRY_EXPORT, IMAGE_DIRECTORY_ENTRY_IMPORT,
+    IMAGE_DIRECTORY_ENTRY_TLS, IMAGE_FILE_DLL, IMAGE_FILE_MACHINE_AMD64,
+    IMAGE_NT_OPTIONAL_HDR64_MAGIC, IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ, RuntimeFunction,
+};
+use nyxia_hle::{
+    BootOptions, ExportRegistry, HleError, LoadOptions, ModuleManager, lookup_module_base_for_pc,
+    register_kernel_exports, register_win32_extra_exports,
+};
+use nyxia_os::{HostMemory, MemoryProtection, default_memory};
+use nyxia_vfs::{LooseDirVfs, SzvdOptions, SzvdReader, SzvdWriter};
+
+thread_local! {
+    static EVENT_LOG: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
+}
+
+unsafe extern "win64" fn host_record_event(code: u32) -> u64 {
+    EVENT_LOG.with(|log| log.borrow_mut().push(code));
+    1
+}
+
+fn clear_events() {
+    EVENT_LOG.with(|log| log.borrow_mut().clear());
+}
+
+fn take_events() -> Vec<u32> {
+    EVENT_LOG.with(|log| std::mem::take(&mut *log.borrow_mut()))
+}
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(prefix: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "nyxia-m7a-{prefix}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+struct PeBuilder {
+    buf: Vec<u8>,
+    cursor: usize,
+    image_base: u64,
+    is_dll: bool,
+    entry_rva: u32,
+    reloc_rvas: Vec<u32>,
+}
+
+impl PeBuilder {
+    fn new(image_base: u64, is_dll: bool) -> Self {
+        // Layout:
+        // - Headers: 0x000..0x200
+        // - .text (RX): RVA 0x1000..0x2000, file 0x200..0x1200
+        // - .rdata (R): RVA 0x2000..0x4000, file 0x1200..0x3200
+        // - .reloc (R): RVA 0x4000..0x5000, file 0x3200..0x4200
+        let total_file_size = 0x4200usize;
+        let size_of_image = 0x5000u32;
+        let mut buf = vec![0u8; total_file_size];
+
+        buf[0..2].copy_from_slice(&0x5A4Du16.to_le_bytes());
+        buf[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+
+        buf[0x80..0x84].copy_from_slice(&0x0000_4550u32.to_le_bytes());
+        let coff = 0x84;
+        buf[coff..coff + 2].copy_from_slice(&IMAGE_FILE_MACHINE_AMD64.to_le_bytes());
+        buf[coff + 2..coff + 4].copy_from_slice(&3u16.to_le_bytes()); // 3 sections
+        buf[coff + 16..coff + 18].copy_from_slice(&0x00F0u16.to_le_bytes());
+        let chars: u16 = if is_dll {
+            0x0022 | IMAGE_FILE_DLL
+        } else {
+            0x0022
+        };
+        buf[coff + 18..coff + 20].copy_from_slice(&chars.to_le_bytes());
+
+        let opt = 0x98;
+        buf[opt..opt + 2].copy_from_slice(&IMAGE_NT_OPTIONAL_HDR64_MAGIC.to_le_bytes());
+        buf[opt + 24..opt + 32].copy_from_slice(&image_base.to_le_bytes());
+        buf[opt + 32..opt + 36].copy_from_slice(&0x1000u32.to_le_bytes());
+        buf[opt + 36..opt + 40].copy_from_slice(&0x200u32.to_le_bytes());
+        buf[opt + 56..opt + 60].copy_from_slice(&size_of_image.to_le_bytes());
+        buf[opt + 60..opt + 64].copy_from_slice(&0x200u32.to_le_bytes());
+        buf[opt + 68..opt + 70].copy_from_slice(&3u16.to_le_bytes());
+        buf[opt + 108..opt + 112].copy_from_slice(&16u32.to_le_bytes());
+
+        // Section 0: .text (RVA 0x1000, size 0x1000, file 0x200, RX)
+        let sec0 = opt + 0xF0;
+        buf[sec0..sec0 + 5].copy_from_slice(b".text");
+        buf[sec0 + 8..sec0 + 12].copy_from_slice(&0x1000u32.to_le_bytes());
+        buf[sec0 + 12..sec0 + 16].copy_from_slice(&0x1000u32.to_le_bytes());
+        buf[sec0 + 16..sec0 + 20].copy_from_slice(&0x1000u32.to_le_bytes());
+        buf[sec0 + 20..sec0 + 24].copy_from_slice(&0x200u32.to_le_bytes());
+        buf[sec0 + 36..sec0 + 40]
+            .copy_from_slice(&(IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_EXECUTE).to_le_bytes());
+
+        // Section 1: .rdata (RVA 0x2000, size 0x2000, file 0x1200, R)
+        let sec1 = sec0 + 40;
+        buf[sec1..sec1 + 6].copy_from_slice(b".rdata");
+        buf[sec1 + 8..sec1 + 12].copy_from_slice(&0x2000u32.to_le_bytes());
+        buf[sec1 + 12..sec1 + 16].copy_from_slice(&0x2000u32.to_le_bytes());
+        buf[sec1 + 16..sec1 + 20].copy_from_slice(&0x2000u32.to_le_bytes());
+        buf[sec1 + 20..sec1 + 24].copy_from_slice(&0x1200u32.to_le_bytes());
+        buf[sec1 + 36..sec1 + 40].copy_from_slice(&IMAGE_SCN_MEM_READ.to_le_bytes());
+
+        // Section 2: .reloc (RVA 0x4000, size 0x1000, file 0x3200, R)
+        let sec2 = sec1 + 40;
+        buf[sec2..sec2 + 6].copy_from_slice(b".reloc");
+        buf[sec2 + 8..sec2 + 12].copy_from_slice(&0x1000u32.to_le_bytes());
+        buf[sec2 + 12..sec2 + 16].copy_from_slice(&0x4000u32.to_le_bytes());
+        buf[sec2 + 16..sec2 + 20].copy_from_slice(&0x1000u32.to_le_bytes());
+        buf[sec2 + 20..sec2 + 24].copy_from_slice(&0x3200u32.to_le_bytes());
+        buf[sec2 + 36..sec2 + 40].copy_from_slice(&IMAGE_SCN_MEM_READ.to_le_bytes());
+
+        Self {
+            buf,
+            cursor: 0x1200,
+            image_base,
+            is_dll,
+            entry_rva: 0,
+            reloc_rvas: Vec::new(),
+        }
+    }
+
+    fn set_data_dir(&mut self, index: usize, rva: u32, size: u32) {
+        let off = 0x98 + 112 + index * 8;
+        self.buf[off..off + 4].copy_from_slice(&rva.to_le_bytes());
+        self.buf[off + 4..off + 8].copy_from_slice(&size.to_le_bytes());
+    }
+
+    fn alloc_rdata(&mut self, size: usize, align: usize) -> (usize, u32) {
+        let aligned = (self.cursor + align - 1) & !(align - 1);
+        assert!(aligned + size <= 0x3200, ".rdata overflow");
+        self.cursor = aligned + size;
+        let rva = (aligned - 0x1200 + 0x2000) as u32;
+        (aligned, rva)
+    }
+
+    fn write_text_at(&mut self, text_offset: usize, bytes: &[u8]) -> u32 {
+        assert!(text_offset + bytes.len() <= 0x1000, ".text overflow");
+        let file_off = 0x200 + text_offset;
+        self.buf[file_off..file_off + bytes.len()].copy_from_slice(bytes);
+        0x1000 + text_offset as u32
+    }
+
+    fn set_entry_point(&mut self, rva: u32) {
+        self.entry_rva = rva;
+        let off = 0x98 + 16;
+        self.buf[off..off + 4].copy_from_slice(&rva.to_le_bytes());
+    }
+
+    fn write_cstr_rdata(&mut self, s: &str) -> u32 {
+        let (off, rva) = self.alloc_rdata(s.len() + 1, 1);
+        self.buf[off..off + s.len()].copy_from_slice(s.as_bytes());
+        self.buf[off + s.len()] = 0;
+        rva
+    }
+
+    fn add_imports(&mut self, modules: &[(&str, &[&str])]) -> Vec<Vec<u32>> {
+        if modules.is_empty() {
+            return Vec::new();
+        }
+        let desc_count = modules.len() + 1;
+        let (desc_off, desc_rva) = self.alloc_rdata(desc_count * 20, 4);
+        let mut iat_rvas_per_mod = Vec::with_capacity(modules.len());
+
+        for (idx, (mod_name, syms)) in modules.iter().enumerate() {
+            let name_rva = self.write_cstr_rdata(mod_name);
+            let thunk_slots = syms.len() + 1;
+            let (int_off, int_rva) = self.alloc_rdata(thunk_slots * 8, 8);
+            let (iat_off, iat_rva) = self.alloc_rdata(thunk_slots * 8, 8);
+            let mut sym_iat_rvas = Vec::with_capacity(syms.len());
+
+            for (s_idx, sym) in syms.iter().enumerate() {
+                let (hn_off, hn_rva) = self.alloc_rdata(2 + sym.len() + 1, 2);
+                self.buf[hn_off..hn_off + 2].copy_from_slice(&0u16.to_le_bytes());
+                self.buf[hn_off + 2..hn_off + 2 + sym.len()].copy_from_slice(sym.as_bytes());
+                self.buf[hn_off + 2 + sym.len()] = 0;
+                let thunk = u64::from(hn_rva);
+                self.buf[int_off + s_idx * 8..int_off + (s_idx + 1) * 8]
+                    .copy_from_slice(&thunk.to_le_bytes());
+                self.buf[iat_off + s_idx * 8..iat_off + (s_idx + 1) * 8]
+                    .copy_from_slice(&thunk.to_le_bytes());
+                sym_iat_rvas.push(iat_rva + (s_idx * 8) as u32);
+            }
+
+            let d = desc_off + idx * 20;
+            self.buf[d..d + 4].copy_from_slice(&int_rva.to_le_bytes());
+            self.buf[d + 12..d + 16].copy_from_slice(&name_rva.to_le_bytes());
+            self.buf[d + 16..d + 20].copy_from_slice(&iat_rva.to_le_bytes());
+            iat_rvas_per_mod.push(sym_iat_rvas);
+        }
+
+        self.set_data_dir(
+            IMAGE_DIRECTORY_ENTRY_IMPORT,
+            desc_rva,
+            (desc_count * 20) as u32,
+        );
+        iat_rvas_per_mod
+    }
+
+    fn add_delay_imports(&mut self, modules: &[(&str, &[&str])]) -> Vec<Vec<u32>> {
+        if modules.is_empty() {
+            return Vec::new();
+        }
+        let desc_count = modules.len() + 1;
+        let (desc_off, desc_rva) = self.alloc_rdata(desc_count * 32, 4);
+        let mut iat_rvas_per_mod = Vec::with_capacity(modules.len());
+
+        for (idx, (mod_name, syms)) in modules.iter().enumerate() {
+            let name_rva = self.write_cstr_rdata(mod_name);
+            let thunk_slots = syms.len() + 1;
+            let (int_off, int_rva) = self.alloc_rdata(thunk_slots * 8, 8);
+            let (iat_off, iat_rva) = self.alloc_rdata(thunk_slots * 8, 8);
+            let (_hmod_off, hmod_rva) = self.alloc_rdata(8, 8);
+            let mut sym_iat_rvas = Vec::with_capacity(syms.len());
+
+            for (s_idx, sym) in syms.iter().enumerate() {
+                let (hn_off, hn_rva) = self.alloc_rdata(2 + sym.len() + 1, 2);
+                self.buf[hn_off..hn_off + 2].copy_from_slice(&0u16.to_le_bytes());
+                self.buf[hn_off + 2..hn_off + 2 + sym.len()].copy_from_slice(sym.as_bytes());
+                self.buf[hn_off + 2 + sym.len()] = 0;
+                let thunk = u64::from(hn_rva);
+                self.buf[int_off + s_idx * 8..int_off + (s_idx + 1) * 8]
+                    .copy_from_slice(&thunk.to_le_bytes());
+                self.buf[iat_off + s_idx * 8..iat_off + (s_idx + 1) * 8]
+                    .copy_from_slice(&thunk.to_le_bytes());
+                sym_iat_rvas.push(iat_rva + (s_idx * 8) as u32);
+            }
+
+            let d = desc_off + idx * 32;
+            self.buf[d..d + 4].copy_from_slice(&1u32.to_le_bytes()); // grAttrs = 1 (RVA-based)
+            self.buf[d + 4..d + 8].copy_from_slice(&name_rva.to_le_bytes());
+            self.buf[d + 8..d + 12].copy_from_slice(&hmod_rva.to_le_bytes());
+            self.buf[d + 12..d + 16].copy_from_slice(&iat_rva.to_le_bytes());
+            self.buf[d + 16..d + 20].copy_from_slice(&int_rva.to_le_bytes());
+            iat_rvas_per_mod.push(sym_iat_rvas);
+        }
+
+        self.set_data_dir(
+            IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT,
+            desc_rva,
+            (desc_count * 32) as u32,
+        );
+        iat_rvas_per_mod
+    }
+
+    fn add_exports(&mut self, dll_name: &str, exports: &[(&str, u32)]) {
+        if exports.is_empty() {
+            return;
+        }
+        let n = exports.len();
+        let dll_name_rva = self.write_cstr_rdata(dll_name);
+        let (exp_off, exp_rva) = self.alloc_rdata(40, 4);
+        let (funcs_off, funcs_rva) = self.alloc_rdata(n * 4, 4);
+        let (names_off, names_rva) = self.alloc_rdata(n * 4, 4);
+        let (ords_off, ords_rva) = self.alloc_rdata(n * 2, 2);
+
+        for (i, (sym, fn_rva)) in exports.iter().enumerate() {
+            let s_rva = self.write_cstr_rdata(sym);
+            self.buf[funcs_off + i * 4..funcs_off + (i + 1) * 4]
+                .copy_from_slice(&fn_rva.to_le_bytes());
+            self.buf[names_off + i * 4..names_off + (i + 1) * 4]
+                .copy_from_slice(&s_rva.to_le_bytes());
+            self.buf[ords_off + i * 2..ords_off + (i + 1) * 2]
+                .copy_from_slice(&(i as u16).to_le_bytes());
+        }
+
+        self.buf[exp_off + 12..exp_off + 16].copy_from_slice(&dll_name_rva.to_le_bytes());
+        self.buf[exp_off + 16..exp_off + 20].copy_from_slice(&1u32.to_le_bytes()); // Base = 1
+        self.buf[exp_off + 20..exp_off + 24].copy_from_slice(&(n as u32).to_le_bytes());
+        self.buf[exp_off + 24..exp_off + 28].copy_from_slice(&(n as u32).to_le_bytes());
+        self.buf[exp_off + 28..exp_off + 32].copy_from_slice(&funcs_rva.to_le_bytes());
+        self.buf[exp_off + 32..exp_off + 36].copy_from_slice(&names_rva.to_le_bytes());
+        self.buf[exp_off + 36..exp_off + 40].copy_from_slice(&ords_rva.to_le_bytes());
+
+        self.set_data_dir(IMAGE_DIRECTORY_ENTRY_EXPORT, exp_rva, 40);
+    }
+
+    fn add_pdata(&mut self, funcs: &[RuntimeFunction]) {
+        if funcs.is_empty() {
+            return;
+        }
+        let byte_len = funcs.len() * 12;
+        let (off, rva) = self.alloc_rdata(byte_len, 4);
+        for (i, f) in funcs.iter().enumerate() {
+            let p = off + i * 12;
+            self.buf[p..p + 4].copy_from_slice(&f.begin_address.to_le_bytes());
+            self.buf[p + 4..p + 8].copy_from_slice(&f.end_address.to_le_bytes());
+            self.buf[p + 8..p + 12].copy_from_slice(&f.unwind_info_address.to_le_bytes());
+        }
+        self.set_data_dir(IMAGE_DIRECTORY_ENTRY_EXCEPTION, rva, byte_len as u32);
+    }
+
+    fn add_tls_callbacks(&mut self, callback_rvas: &[u32]) {
+        if callback_rvas.is_empty() {
+            return;
+        }
+        let (cb_off, cb_rva) = self.alloc_rdata((callback_rvas.len() + 1) * 8, 8);
+        for (i, &rva) in callback_rvas.iter().enumerate() {
+            let va = self.image_base + u64::from(rva);
+            self.buf[cb_off + i * 8..cb_off + (i + 1) * 8].copy_from_slice(&va.to_le_bytes());
+            self.reloc_rvas.push(cb_rva + (i * 8) as u32);
+        }
+
+        let (idx_off, idx_rva) = self.alloc_rdata(4, 4);
+        let _ = idx_off;
+        let (tls_off, tls_rva) = self.alloc_rdata(40, 8);
+        let idx_va = self.image_base + u64::from(idx_rva);
+        let cb_va = self.image_base + u64::from(cb_rva);
+        self.buf[tls_off + 16..tls_off + 24].copy_from_slice(&idx_va.to_le_bytes());
+        self.buf[tls_off + 24..tls_off + 32].copy_from_slice(&cb_va.to_le_bytes());
+        self.reloc_rvas.push(tls_rva + 16);
+        self.reloc_rvas.push(tls_rva + 24);
+        self.set_data_dir(IMAGE_DIRECTORY_ENTRY_TLS, tls_rva, 40);
+    }
+
+    fn finish(mut self) -> Vec<u8> {
+        let _ = self.is_dll;
+        if !self.reloc_rvas.is_empty() {
+            let mut by_page: std::collections::BTreeMap<u32, Vec<u16>> =
+                std::collections::BTreeMap::new();
+            for &rva in &self.reloc_rvas {
+                let page = rva & !0xFFF;
+                let off = (rva & 0xFFF) as u16;
+                by_page.entry(page).or_default().push((10u16 << 12) | off);
+            }
+            let mut reloc_off = 0x3200usize;
+            let mut total_size = 0usize;
+            for (page, mut entries) in by_page {
+                if !entries.len().is_multiple_of(2) {
+                    entries.push(0);
+                }
+                let block_size = (8 + entries.len() * 2) as u32;
+                self.buf[reloc_off..reloc_off + 4].copy_from_slice(&page.to_le_bytes());
+                self.buf[reloc_off + 4..reloc_off + 8].copy_from_slice(&block_size.to_le_bytes());
+                for (i, entry) in entries.iter().enumerate() {
+                    let p = reloc_off + 8 + i * 2;
+                    self.buf[p..p + 2].copy_from_slice(&entry.to_le_bytes());
+                }
+                reloc_off += block_size as usize;
+                total_size += block_size as usize;
+            }
+            self.set_data_dir(IMAGE_DIRECTORY_ENTRY_BASERELOC, 0x4000, total_size as u32);
+        } else {
+            // Emit a minimal 12-byte `.reloc` block with padding `ABSOLUTE` entries so
+            // images remain relocatable if the OS rebases away from `ImageBase`.
+            let reloc_off = 0x3200usize;
+            self.buf[reloc_off..reloc_off + 4].copy_from_slice(&0x1000u32.to_le_bytes());
+            self.buf[reloc_off + 4..reloc_off + 8].copy_from_slice(&12u32.to_le_bytes());
+            self.set_data_dir(IMAGE_DIRECTORY_ENTRY_BASERELOC, 0x4000, 12);
+        }
+        self.buf
+    }
+}
+
+/// Encode `extern "win64" fn(hinst: usize, reason: u32, reserved: usize) -> i32`:
+/// calls `iat_record_event((tag_prefix | (reason & 0xFF)) as u32)` and returns `ret_val`.
+fn encode_event_callback_stub(
+    code_rva: u32,
+    iat_record_event_rva: u32,
+    tag_prefix: u32,
+    ret_val: u32,
+) -> Vec<u8> {
+    let mut code = Vec::new();
+    // sub rsp, 0x28
+    code.extend_from_slice(&[0x48, 0x83, 0xEC, 0x28]);
+    // movzx eax, dl
+    code.extend_from_slice(&[0x0F, 0xB6, 0xC2]);
+    // or eax, tag_prefix
+    code.push(0x0D);
+    code.extend_from_slice(&tag_prefix.to_le_bytes());
+    // mov ecx, eax
+    code.extend_from_slice(&[0x89, 0xC1]);
+    // mov rax, [rip + disp32]
+    let next_ip = code_rva + code.len() as u32 + 7;
+    let disp = (iat_record_event_rva as i64 - next_ip as i64) as i32;
+    code.extend_from_slice(&[0x48, 0x8B, 0x05]);
+    code.extend_from_slice(&disp.to_le_bytes());
+    // call rax
+    code.extend_from_slice(&[0xFF, 0xD0]);
+    // mov eax, ret_val
+    code.push(0xB8);
+    code.extend_from_slice(&ret_val.to_le_bytes());
+    // add rsp, 0x28
+    code.extend_from_slice(&[0x48, 0x83, 0xC4, 0x28]);
+    // ret
+    code.push(0xC3);
+    code
+}
+
+/// Encode `extern "win64" fn(arg: u64) -> u64`:
+/// calls `dep_transform(arg)`, passes result to `delay_add(...)`, logs `0x9001` via
+/// `record_event`, and returns the transformed value.
+fn encode_exe_entry_stub(
+    code_rva: u32,
+    iat_dep_transform_rva: u32,
+    iat_delay_add_rva: u32,
+    iat_record_event_rva: u32,
+) -> Vec<u8> {
+    let mut code = Vec::new();
+    // push rbx
+    code.push(0x53);
+    // sub rsp, 0x20
+    code.extend_from_slice(&[0x48, 0x83, 0xEC, 0x20]);
+    // mov rax, [rip + disp_dep]
+    let disp_dep =
+        (iat_dep_transform_rva as i64 - (code_rva + code.len() as u32 + 7) as i64) as i32;
+    code.extend_from_slice(&[0x48, 0x8B, 0x05]);
+    code.extend_from_slice(&disp_dep.to_le_bytes());
+    // call rax
+    code.extend_from_slice(&[0xFF, 0xD0]);
+    // mov rcx, rax
+    code.extend_from_slice(&[0x48, 0x89, 0xC1]);
+    // mov rax, [rip + disp_delay]
+    let disp_delay = (iat_delay_add_rva as i64 - (code_rva + code.len() as u32 + 7) as i64) as i32;
+    code.extend_from_slice(&[0x48, 0x8B, 0x05]);
+    code.extend_from_slice(&disp_delay.to_le_bytes());
+    // call rax
+    code.extend_from_slice(&[0xFF, 0xD0]);
+    // mov rbx, rax
+    code.extend_from_slice(&[0x48, 0x89, 0xC3]);
+    // mov ecx, 0x9001
+    code.push(0xB9);
+    code.extend_from_slice(&0x9001u32.to_le_bytes());
+    // mov rax, [rip + disp_log]
+    let disp_log = (iat_record_event_rva as i64 - (code_rva + code.len() as u32 + 7) as i64) as i32;
+    code.extend_from_slice(&[0x48, 0x8B, 0x05]);
+    code.extend_from_slice(&disp_log.to_le_bytes());
+    // call rax
+    code.extend_from_slice(&[0xFF, 0xD0]);
+    // mov rax, rbx
+    code.extend_from_slice(&[0x48, 0x89, 0xD8]);
+    // add rsp, 0x20
+    code.extend_from_slice(&[0x48, 0x83, 0xC4, 0x20]);
+    // pop rbx
+    code.push(0x5B);
+    // ret
+    code.push(0xC3);
+    code
+}
+
+/// Encode `extern "win64" fn(x: u64) -> u64 { x + imm8 }`.
+fn encode_add_imm8_stub(imm: u8) -> Vec<u8> {
+    vec![0x48, 0x89, 0xC8, 0x48, 0x83, 0xC0, imm, 0xC3]
+}
+
+fn make_test_exports() -> ExportRegistry {
+    let mut exports = ExportRegistry::new();
+    register_kernel_exports(&mut exports);
+    register_win32_extra_exports(&mut exports);
+    exports.register_fn(
+        "test_hle.dll",
+        "record_event",
+        host_record_event as *const () as usize,
+    );
+    exports
+}
+
+fn build_multi_module_images() -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+    // 1. dep.dll: TLS callback (0x1000) -> DllMain (0x2000) -> dep_transform (+10)
+    let mut dep = PeBuilder::new(0x1_8000_0000, true);
+    let dep_iats = dep.add_imports(&[("test_hle.dll", &["record_event"])]);
+    let dep_record_iat = dep_iats[0][0];
+
+    let dep_tls_code = encode_event_callback_stub(0x1000, dep_record_iat, 0x1000, 1);
+    let dep_tls_rva = dep.write_text_at(0x000, &dep_tls_code);
+
+    let dep_dllmain_code = encode_event_callback_stub(0x1040, dep_record_iat, 0x2000, 1);
+    let dep_dllmain_rva = dep.write_text_at(0x040, &dep_dllmain_code);
+    dep.set_entry_point(dep_dllmain_rva);
+
+    let dep_fn_code = encode_add_imm8_stub(10);
+    let dep_fn_rva = dep.write_text_at(0x080, &dep_fn_code);
+
+    dep.add_exports("dep.dll", &[("dep_transform", dep_fn_rva)]);
+    dep.add_tls_callbacks(&[dep_tls_rva]);
+    dep.add_pdata(&[
+        RuntimeFunction {
+            begin_address: dep_tls_rva,
+            end_address: dep_tls_rva + dep_tls_code.len() as u32,
+            unwind_info_address: 0x2000,
+        },
+        RuntimeFunction {
+            begin_address: dep_dllmain_rva,
+            end_address: dep_dllmain_rva + dep_dllmain_code.len() as u32,
+            unwind_info_address: 0x2000,
+        },
+        RuntimeFunction {
+            begin_address: dep_fn_rva,
+            end_address: dep_fn_rva + dep_fn_code.len() as u32,
+            unwind_info_address: 0x2000,
+        },
+    ]);
+
+    // 2. delay_dep.dll: DllMain (0x3000) -> delay_add (+100)
+    let mut delay = PeBuilder::new(0x1_9000_0000, true);
+    let delay_iats = delay.add_imports(&[("test_hle.dll", &["record_event"])]);
+    let delay_record_iat = delay_iats[0][0];
+
+    let delay_dllmain_code = encode_event_callback_stub(0x1000, delay_record_iat, 0x3000, 1);
+    let delay_dllmain_rva = delay.write_text_at(0x000, &delay_dllmain_code);
+    delay.set_entry_point(delay_dllmain_rva);
+
+    let delay_fn_code = encode_add_imm8_stub(100);
+    let delay_fn_rva = delay.write_text_at(0x040, &delay_fn_code);
+
+    delay.add_exports("delay_dep.dll", &[("delay_add", delay_fn_rva)]);
+    delay.add_pdata(&[RuntimeFunction {
+        begin_address: delay_dllmain_rva,
+        end_address: delay_dllmain_rva + delay_dllmain_code.len() as u32,
+        unwind_info_address: 0x2000,
+    }]);
+
+    // 3. app.exe: TLS callback (0x4000), eager import dep.dll!dep_transform + test_hle.dll!record_event,
+    //             delay-load import delay_dep.dll!delay_add
+    let mut exe = PeBuilder::new(0x1_4000_0000, false);
+    let exe_iats = exe.add_imports(&[
+        ("dep.dll", &["dep_transform"]),
+        ("test_hle.dll", &["record_event"]),
+    ]);
+    let exe_delay_iats = exe.add_delay_imports(&[("delay_dep.dll", &["delay_add"])]);
+
+    let exe_tls_code = encode_event_callback_stub(0x1000, exe_iats[1][0], 0x4000, 1);
+    let exe_tls_rva = exe.write_text_at(0x000, &exe_tls_code);
+
+    let exe_entry_code =
+        encode_exe_entry_stub(0x1040, exe_iats[0][0], exe_delay_iats[0][0], exe_iats[1][0]);
+    let exe_entry_rva = exe.write_text_at(0x040, &exe_entry_code);
+    exe.set_entry_point(exe_entry_rva);
+    exe.add_tls_callbacks(&[exe_tls_rva]);
+    exe.add_pdata(&[
+        RuntimeFunction {
+            begin_address: exe_tls_rva,
+            end_address: exe_tls_rva + exe_tls_code.len() as u32,
+            unwind_info_address: 0x2000,
+        },
+        RuntimeFunction {
+            begin_address: exe_entry_rva,
+            end_address: exe_entry_rva + exe_entry_code.len() as u32,
+            unwind_info_address: 0x2000,
+        },
+    ]);
+
+    (exe.finish(), dep.finish(), delay.finish())
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn live_boot_session_multi_dll_pdata_delay_load_and_reverse_detach_e2e() {
+    clear_events();
+
+    let (exe_bytes, dep_bytes, delay_bytes) = build_multi_module_images();
+    let dir = TempDir::new("live-boot");
+    let src_dir = dir.path().join("src");
+    fs::create_dir_all(src_dir.join("bin")).unwrap();
+    fs::write(src_dir.join("bin/app.exe"), &exe_bytes).unwrap();
+    fs::write(src_dir.join("bin/dep.dll"), &dep_bytes).unwrap();
+    fs::write(src_dir.join("bin/delay_dep.dll"), &delay_bytes).unwrap();
+    let szvd_path = dir.path().join("game.szvd");
+    SzvdWriter::pack_dir(&src_dir, &szvd_path, SzvdOptions::default()).unwrap();
+
+    let vfs = SzvdReader::open(&szvd_path).unwrap();
+    let mem: Arc<dyn HostMemory> = Arc::from(default_memory());
+    let modules = Arc::new(ModuleManager::new(
+        make_test_exports(),
+        LoadOptions::default(),
+    ));
+
+    let mut session = unsafe {
+        modules
+            .boot_from_vfs(
+                &vfs,
+                &mem,
+                "bin/app.exe",
+                BootOptions {
+                    resolve_delay_imports: true,
+                    invoke_tls_callbacks: true,
+                    invoke_dll_main: true,
+                    load_options: LoadOptions {
+                        force_rebase: true,
+                        allow_stub_missing: false,
+                        resolve_delay_imports: false,
+                    },
+                },
+            )
+            .unwrap()
+    };
+
+    // Topological order: dep before app.exe, then delay_dep resolved afterward.
+    assert_eq!(
+        take_events(),
+        vec![
+            0x1001, // dep.dll TLS attach
+            0x2001, // dep.dll DllMain attach
+            0x4001, // app.exe TLS attach
+            0x3001, // delay_dep.dll DllMain attach (during delay-load resolution)
+        ]
+    );
+    assert_eq!(
+        session.loaded_module_names(),
+        &["dep", "app.exe", "delay_dep"]
+    );
+    assert_eq!(modules.load_order(), vec!["dep", "app.exe", "delay_dep"]);
+    assert_eq!(session.registered_pdata_entries(), 6);
+
+    // Verify delay-load IAT in .rdata stayed ReadOnly after patching.
+    assert_eq!(
+        session.entry_image().section_protection(".rdata"),
+        Some(MemoryProtection::ReadOnly)
+    );
+
+    let exe_base = session.entry_module_base();
+    let dep_base = modules.get_module_handle(Some("dep.dll")).unwrap();
+    let delay_base = modules.get_module_handle(Some("delay_dep.dll")).unwrap();
+    let exe_pc = session.entry_point_va().unwrap();
+    let dep_pc = dep_base + 0x1080;
+
+    // Verify RtlPcToFileHeader via HLE export and direct lookup_module_base_for_pc.
+    assert_eq!(lookup_module_base_for_pc(exe_pc), Some(exe_base));
+    assert_eq!(lookup_module_base_for_pc(dep_pc), Some(dep_base));
+    assert_eq!(
+        lookup_module_base_for_pc(delay_base + 0x1000),
+        Some(delay_base)
+    );
+
+    let k32 = modules.get_module_handle(Some("kernel32.dll")).unwrap();
+    let rtl_pc_fn_addr = modules
+        .get_proc_address(
+            k32,
+            &nyxia_hle::pe::ImportSymbol::Name {
+                hint: 0,
+                name: "RtlPcToFileHeader".into(),
+            },
+        )
+        .unwrap();
+    let rtl_pc_to_file_header: unsafe extern "win64" fn(usize, *mut usize) -> usize =
+        unsafe { std::mem::transmute(rtl_pc_fn_addr) };
+
+    let mut out_base = 0usize;
+    assert_eq!(
+        unsafe { rtl_pc_to_file_header(exe_pc, &mut out_base) },
+        exe_base
+    );
+    assert_eq!(out_base, exe_base);
+
+    assert_eq!(
+        unsafe { rtl_pc_to_file_header(dep_pc, &mut out_base) },
+        dep_base
+    );
+    assert_eq!(out_base, dep_base);
+
+    // Null base_of_image is handled safely.
+    assert_eq!(
+        unsafe { rtl_pc_to_file_header(exe_pc, std::ptr::null_mut()) },
+        exe_base
+    );
+
+    // Unknown PC returns 0 and writes 0.
+    out_base = 0xDEAD_BEEF;
+    assert_eq!(unsafe { rtl_pc_to_file_header(0x1234, &mut out_base) }, 0);
+    assert_eq!(out_base, 0);
+
+    // Execute app.exe entry point: 7 -> dep_transform(7)=17 -> delay_add(17)=117 + logs 0x9001.
+    let result = unsafe { session.entry_image().call_entry_u64(7).unwrap() };
+    assert_eq!(result, 117);
+    assert_eq!(take_events(), vec![0x9001]);
+
+    // Explicit shutdown + subsequent Drop must not double-detach.
+    session.shutdown();
+    assert_eq!(session.registered_pdata_entries(), 0);
+    assert_eq!(modules.loaded_count(), 0);
+    assert_eq!(
+        take_events(),
+        vec![
+            0x3000, // delay_dep.dll DllMain detach
+            0x4000, // app.exe TLS detach
+            0x1000, // dep.dll TLS detach
+            0x2000, // dep.dll DllMain detach
+        ]
+    );
+    assert_eq!(lookup_module_base_for_pc(exe_pc), None);
+    assert_eq!(lookup_module_base_for_pc(dep_pc), None);
+    assert_eq!(unsafe { rtl_pc_to_file_header(exe_pc, &mut out_base) }, 0);
+    assert_eq!(out_base, 0);
+
+    drop(session);
+    assert!(take_events().is_empty());
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn live_boot_explicit_delay_load_and_dllmain_false_rollback() {
+    clear_events();
+
+    let (exe_bytes, dep_bytes, delay_bytes) = build_multi_module_images();
+    let dir = TempDir::new("explicit-delay");
+    let src1 = dir.path().join("case1");
+    fs::create_dir_all(&src1).unwrap();
+    fs::write(src1.join("app.exe"), &exe_bytes).unwrap();
+    fs::write(src1.join("dep.dll"), &dep_bytes).unwrap();
+    fs::write(src1.join("delay_dep.dll"), &delay_bytes).unwrap();
+    let vfs = LooseDirVfs::open(&src1).unwrap();
+
+    let mem: Arc<dyn HostMemory> = Arc::from(default_memory());
+    let modules = Arc::new(ModuleManager::new(
+        make_test_exports(),
+        LoadOptions::default(),
+    ));
+
+    // 1. Boot with resolve_delay_imports = false: delay_dep.dll is NOT loaded eagerly.
+    let session = unsafe {
+        modules
+            .boot_from_vfs(&vfs, &mem, "app.exe", BootOptions::default())
+            .unwrap()
+    };
+    assert_eq!(modules.load_order(), vec!["dep", "app.exe"]);
+    assert_eq!(take_events(), vec![0x1001, 0x2001, 0x4001]);
+
+    // Explicitly resolve delay imports afterward.
+    let patched = unsafe {
+        modules
+            .resolve_delay_imports_for_module(&vfs, &mem, "app.exe", None)
+            .unwrap()
+    };
+    assert_eq!(patched, 1);
+    assert_eq!(modules.load_order(), vec!["dep", "app.exe", "delay_dep"]);
+    assert_eq!(take_events(), vec![0x3001]);
+
+    let result = unsafe { session.entry_image().call_entry_u64(5).unwrap() };
+    assert_eq!(result, 115);
+    assert_eq!(take_events(), vec![0x9001]);
+
+    drop(session);
+    assert_eq!(take_events(), vec![0x3000, 0x4000, 0x1000, 0x2000]);
+
+    // 2. Rollback test: fail.dll imports dep.dll, and fail.dll's DllMain returns FALSE (0).
+    let mut fail_dll = PeBuilder::new(0x1_A000_0000, true);
+    let fail_iats = fail_dll.add_imports(&[
+        ("dep.dll", &["dep_transform"]),
+        ("test_hle.dll", &["record_event"]),
+    ]);
+    let fail_dllmain = encode_event_callback_stub(0x1000, fail_iats[1][0], 0x5000, 0);
+    let fail_rva = fail_dll.write_text_at(0x000, &fail_dllmain);
+    fail_dll.set_entry_point(fail_rva);
+    fail_dll.add_exports("fail.dll", &[("fail_fn", fail_rva)]);
+    fail_dll.add_pdata(&[RuntimeFunction {
+        begin_address: fail_rva,
+        end_address: fail_rva + fail_dllmain.len() as u32,
+        unwind_info_address: 0x2000,
+    }]);
+
+    let mut bad_exe = PeBuilder::new(0x1_4000_0000, false);
+    bad_exe.add_imports(&[("fail.dll", &["fail_fn"])]);
+
+    let src2 = dir.path().join("case2");
+    fs::create_dir_all(&src2).unwrap();
+    fs::write(src2.join("bad.exe"), bad_exe.finish()).unwrap();
+    fs::write(src2.join("fail.dll"), fail_dll.finish()).unwrap();
+    fs::write(src2.join("dep.dll"), build_multi_module_images().1).unwrap();
+    let vfs2 = LooseDirVfs::open(&src2).unwrap();
+
+    let err = unsafe {
+        modules
+            .boot_from_vfs(&vfs2, &mem, "bad.exe", BootOptions::default())
+            .unwrap_err()
+    };
+    assert!(matches!(err, HleError::InvalidPe(msg) if msg.contains("returned FALSE")));
+    assert_eq!(modules.loaded_count(), 0);
+    assert_eq!(modules.total_runtime_functions(), 0);
+    // dep.dll attached (TLS + DllMain), fail.dll returned FALSE, dep.dll rolled back (TLS + DllMain detach).
+    assert_eq!(take_events(), vec![0x1001, 0x2001, 0x5001, 0x1000, 0x2000]);
+
+    // 3. Delay-phase rollback test: delay_dep.dll attaches first, then patching a missing
+    //    delay-load symbol fails -> all eager + delay modules must detach and unregister.
+    let (exe_base_bytes, dep_base_bytes, delay_base_bytes) = build_multi_module_images();
+    let _ = exe_base_bytes;
+    let mut exe_bad_delay = PeBuilder::new(0x1_4000_0000, false);
+    let iats = exe_bad_delay.add_imports(&[
+        ("dep.dll", &["dep_transform"]),
+        ("test_hle.dll", &["record_event"]),
+    ]);
+    let _ = exe_bad_delay.add_delay_imports(&[
+        ("delay_dep.dll", &["delay_add"]),
+        ("delay_dep.dll", &["missing_delay_symbol"]),
+    ]);
+    let tls_code = encode_event_callback_stub(0x1000, iats[1][0], 0x4000, 1);
+    let tls_rva = exe_bad_delay.write_text_at(0x000, &tls_code);
+    exe_bad_delay.add_tls_callbacks(&[tls_rva]);
+
+    let src3 = dir.path().join("case3");
+    fs::create_dir_all(&src3).unwrap();
+    fs::write(src3.join("app.exe"), exe_bad_delay.finish()).unwrap();
+    fs::write(src3.join("dep.dll"), dep_base_bytes).unwrap();
+    fs::write(src3.join("delay_dep.dll"), delay_base_bytes).unwrap();
+    let vfs3 = LooseDirVfs::open(&src3).unwrap();
+
+    let err = unsafe {
+        modules
+            .boot_from_vfs(
+                &vfs3,
+                &mem,
+                "app.exe",
+                BootOptions {
+                    resolve_delay_imports: true,
+                    invoke_tls_callbacks: true,
+                    invoke_dll_main: true,
+                    load_options: LoadOptions::default(),
+                },
+            )
+            .unwrap_err()
+    };
+    assert!(matches!(err, HleError::UnresolvedImport { .. }));
+    assert_eq!(modules.loaded_count(), 0);
+    assert_eq!(modules.total_runtime_functions(), 0);
+    assert_eq!(
+        take_events(),
+        vec![
+            0x1001, 0x2001, 0x4001, 0x3001, // attach dep, app TLS, delay_dep
+            0x3000, 0x4000, 0x1000, 0x2000, // reverse detach delay_dep, app TLS, dep
+        ]
+    );
+}
+
+#[test]
+fn live_boot_metadata_and_span_lookup_cross_platform() {
+    let (exe_bytes, dep_bytes, delay_bytes) = build_multi_module_images();
+    let dir = TempDir::new("metadata");
+    let src = dir.path().join("src");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(src.join("app.exe"), &exe_bytes).unwrap();
+    fs::write(src.join("dep.dll"), &dep_bytes).unwrap();
+    fs::write(src.join("delay_dep.dll"), &delay_bytes).unwrap();
+    let vfs = LooseDirVfs::open(&src).unwrap();
+
+    let mem: Arc<dyn HostMemory> = Arc::from(default_memory());
+    let modules = Arc::new(ModuleManager::new(
+        make_test_exports(),
+        LoadOptions::default(),
+    ));
+
+    let mut session = unsafe {
+        modules
+            .boot_from_vfs(
+                &vfs,
+                &mem,
+                "app.exe",
+                BootOptions {
+                    resolve_delay_imports: true,
+                    invoke_tls_callbacks: false,
+                    invoke_dll_main: false,
+                    load_options: LoadOptions::default(),
+                },
+            )
+            .unwrap()
+    };
+
+    assert!(session.entry_point_va().is_some());
+    assert_eq!(
+        session.loaded_module_names(),
+        &["dep", "app.exe", "delay_dep"]
+    );
+    assert_eq!(session.registered_pdata_entries(), 6);
+
+    let exe_base = session.entry_module_base();
+    let dep_base = modules.get_module_handle(Some("dep.dll")).unwrap();
+    assert_eq!(lookup_module_base_for_pc(exe_base + 0x1040), Some(exe_base));
+    assert_eq!(lookup_module_base_for_pc(dep_base + 0x1000), Some(dep_base));
+
+    session.shutdown();
+    assert_eq!(session.registered_pdata_entries(), 0);
+    assert_eq!(lookup_module_base_for_pc(exe_base + 0x1040), None);
+    assert_eq!(lookup_module_base_for_pc(dep_base + 0x1000), None);
+}
