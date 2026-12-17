@@ -1,0 +1,2677 @@
+//! Bundled 6-page clean-room `nyxia-bench.szvd` capability bench, headless
+//! CLI runner, and privacy-safe hardware compatibility report generator.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context as AnyhowContext, Result, anyhow, ensure};
+use gantry_host::context::{Context as GantryContext, validation_errors};
+use gantry_host::vkhost::VkHost;
+use gantry_host_api::HostGpu;
+use gantry_host_api::command::{
+    Barrier, BufferCopy, BufferRange, CommandListKind, DispatchArgs, RootConstants, RootDescriptor,
+    SubmitDesc,
+};
+use gantry_host_api::handle::{ComputePipelineId, RootSignatureId};
+use gantry_host_api::pipeline::{
+    ComputePipelineDesc, RootParameter, RootSignatureDesc, ShaderCode, ShaderDesc, ShaderStage,
+};
+use gantry_host_api::resource::{BufferDesc, BufferUsage, MemoryClass, ResourceState};
+use nyxia_d3d12::shader::{
+    NyxsInput, NyxsInputKind, NyxsRootShape, NyxsSgprBinding, NyxsShaderPackage, ShaderCache,
+};
+use nyxia_d3d12::{FrameSink, PresentedFrame};
+use nyxia_os::{GamepadState, HostAudio, RingBufferAudio, VirtualInput, default_clock};
+use nyxia_vfs::{LayeredVfs, SzvdOptions, SzvdReader, SzvdWriter, TitleVfs};
+use serde::{Deserialize, Serialize};
+
+use crate::headless_png::encode_rgba_png;
+use crate::library::encode_hex;
+use crate::runtime::{RuntimeState, build_homebrew_guest_pe};
+use crate::upscale::{
+    FrameCapMode, Fsr4Tier, Halton23, TemporalInputs, UpscalerBackend, UpscalerQuality,
+    create_upscaler,
+};
+
+/// Fixed output width for all 6 `nyxia-bench` pages.
+pub const BENCH_WIDTH: u32 = 256;
+/// Fixed output height for all 6 `nyxia-bench` pages.
+pub const BENCH_HEIGHT: u32 = 256;
+/// Default archive filename for the bundled capability bench.
+pub const BENCH_SZVD_FILENAME: &str = "nyxia-bench.szvd";
+/// Display title embedded in `MicrosoftGame.config`.
+pub const BENCH_DISPLAY_TITLE: &str = "Nyxia Capability Bench";
+/// Identity name embedded in `MicrosoftGame.config`.
+pub const BENCH_IDENTITY_NAME: &str = "Nyxia.CapabilityBench";
+
+const NULL_SOFFSET: u32 = gfx10_spv::gfx10::NULL as u32;
+const LITERAL: u32 = 255;
+const S_ENDPGM: u32 = 0xBF81_0000;
+const S_BARRIER: u32 = 0xBF8A_0000;
+const S_WAITCNT_ZERO: u32 = 0xBF8C_0000;
+
+const F_ZERO: u32 = 128;
+const F_HALF: u32 = 240;
+const F_ONE: u32 = 242;
+const F_NEG_ONE: u32 = 243;
+const F_TWO: u32 = 244;
+
+#[inline]
+const fn vgpr(n: u32) -> u32 {
+    256 + n
+}
+
+#[inline]
+const fn inline_u32(val: u32) -> u32 {
+    128 + val
+}
+
+const fn vop1(op: u32, vdst: u32, src0: u32) -> u32 {
+    0x7E00_0000 | (vdst << 17) | (op << 9) | src0
+}
+
+const fn vop2(op: u32, vdst: u32, vsrc1: u32, src0: u32) -> u32 {
+    (op << 25) | (vdst << 17) | (vsrc1 << 9) | src0
+}
+
+const fn vopc(op: u32, vsrc1: u32, src0: u32) -> u32 {
+    0x7C00_0000 | (op << 17) | (vsrc1 << 9) | src0
+}
+
+const fn sop2(op: u32, sdst: u32, ssrc1: u32, ssrc0: u32) -> u32 {
+    0x8000_0000 | (op << 23) | (sdst << 16) | (ssrc1 << 8) | ssrc0
+}
+
+const fn sopp(op: u32, simm16: i16) -> u32 {
+    0xBF80_0000 | (op << 16) | ((simm16 as u16) as u32)
+}
+
+const fn ds_write_b32(vaddr: u32, vdata: u32, offset0: u8) -> [u32; 2] {
+    let w0 = 0xD800_0000 | (0x00D << 18) | (offset0 as u32);
+    let w1 = ((vdata & 0xFF) << 8) | (vaddr & 0xFF);
+    [w0, w1]
+}
+
+const fn ds_read_b32(vdst: u32, vaddr: u32, offset0: u8) -> [u32; 2] {
+    let w0 = 0xD800_0000 | (0x036 << 18) | (offset0 as u32);
+    let w1 = ((vdst & 0xFF) << 24) | (vaddr & 0xFF);
+    [w0, w1]
+}
+
+const fn mubuf(opcode: u32, vdata: u32, vaddr: u32, srsrc_base: u32, offen: bool) -> [u32; 2] {
+    let w0 = 0xE000_0000 | (opcode << 18) | if offen { 1 << 12 } else { 0 };
+    let w1 = (NULL_SOFFSET << 24) | ((srsrc_base / 4) << 16) | (vdata << 8) | vaddr;
+    [w0, w1]
+}
+
+const fn mubuf_off(opcode: u32, vdata: u32, vaddr: u32, srsrc_base: u32, offset: u32) -> [u32; 2] {
+    let w0 = 0xE000_0000 | (opcode << 18) | (offset & 0x0FFF);
+    let w1 = (NULL_SOFFSET << 24) | ((srsrc_base / 4) << 16) | (vdata << 8) | vaddr;
+    [w0, w1]
+}
+
+/// The 6 benchmark pages inside `nyxia-bench.szvd`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BenchPage {
+    Compute,
+    Raster3d,
+    Textures,
+    Temporal,
+    Io,
+    BvhRt,
+}
+
+impl BenchPage {
+    /// All 6 benchmark pages in canonical display order.
+    pub const ALL: [Self; 6] = [
+        Self::Compute,
+        Self::Raster3d,
+        Self::Textures,
+        Self::Temporal,
+        Self::Io,
+        Self::BvhRt,
+    ];
+
+    /// Parse a CLI `--page` value.
+    pub fn from_cli_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "compute" => Ok(Self::Compute),
+            "raster3d" => Ok(Self::Raster3d),
+            "textures" => Ok(Self::Textures),
+            "temporal" => Ok(Self::Temporal),
+            "io" => Ok(Self::Io),
+            "bvh-rt" | "bvh_rt" => Ok(Self::BvhRt),
+            other => Err(anyhow!(
+                "unknown bench page '{other}' (expected compute|raster3d|textures|temporal|io|bvh-rt|all)"
+            )),
+        }
+    }
+
+    /// Canonical CLI / JSON identifier.
+    #[must_use]
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Compute => "compute",
+            Self::Raster3d => "raster3d",
+            Self::Textures => "textures",
+            Self::Temporal => "temporal",
+            Self::Io => "io",
+            Self::BvhRt => "bvh-rt",
+        }
+    }
+
+    /// Human-readable title for the page.
+    #[must_use]
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::Compute => "Compute & Wave/LDS Stress",
+            Self::Raster3d => "3D Raster, Depth & Blending",
+            Self::Textures => "Textures, Mipmaps & Samplers",
+            Self::Temporal => "Temporal Upscaling & Motion Vectors",
+            Self::Io => "Input, Audio & .szvd VFS",
+            Self::BvhRt => "BVH Ray Tracing (GFX10.3)",
+        }
+    }
+
+    /// Compact pill label for the interactive viewport switcher.
+    #[must_use]
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::Compute => "1: Compute",
+            Self::Raster3d => "2: 3D Raster",
+            Self::Textures => "3: Textures",
+            Self::Temporal => "4: Temporal",
+            Self::Io => "5: I/O & Audio",
+            Self::BvhRt => "6: BVH RT",
+        }
+    }
+
+    /// Bare PNG filename used for `--dump-dir` and CI goldens.
+    #[must_use]
+    pub const fn png_filename(self) -> &'static str {
+        match self {
+            Self::Compute => "bench_compute.png",
+            Self::Raster3d => "bench_raster3d.png",
+            Self::Textures => "bench_textures.png",
+            Self::Temporal => "bench_temporal.png",
+            Self::Io => "bench_io.png",
+            Self::BvhRt => "bench_bvh_rt.png",
+        }
+    }
+
+    /// Path of the compiled `NYXS` shader inside `nyxia-bench.szvd`.
+    #[must_use]
+    pub const fn nyxs_path(self) -> &'static str {
+        match self {
+            Self::Compute => "shaders/bench_compute.nyxs",
+            Self::Raster3d => "shaders/bench_raster3d.nyxs",
+            Self::Textures => "shaders/bench_textures.nyxs",
+            Self::Temporal => "shaders/bench_temporal.nyxs",
+            Self::Io => "shaders/bench_io.nyxs",
+            Self::BvhRt => "shaders/bench_bvh_rt.nyxs",
+        }
+    }
+
+    /// Return the next page (wrapping).
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Compute => Self::Raster3d,
+            Self::Raster3d => Self::Textures,
+            Self::Textures => Self::Temporal,
+            Self::Temporal => Self::Io,
+            Self::Io => Self::BvhRt,
+            Self::BvhRt => Self::Compute,
+        }
+    }
+
+    /// Return the previous page (wrapping).
+    #[must_use]
+    pub const fn prev(self) -> Self {
+        match self {
+            Self::Compute => Self::BvhRt,
+            Self::Raster3d => Self::Compute,
+            Self::Textures => Self::Raster3d,
+            Self::Temporal => Self::Textures,
+            Self::Io => Self::Temporal,
+            Self::BvhRt => Self::Io,
+        }
+    }
+}
+
+/// GPU feature flags reported in [`BenchSuiteReport`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BenchFeaturesReport {
+    pub timeline_fences: bool,
+    pub dynamic_rendering: bool,
+    pub descriptor_buffers: bool,
+    pub mesh_shaders: bool,
+    pub placed_resources: bool,
+    pub fsr4_tier: String,
+}
+
+/// Per-page result in [`BenchSuiteReport`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BenchPageReport {
+    pub page: String,
+    pub status: String,
+    pub render_size: [u32; 2],
+    pub display_size: [u32; 2],
+    pub frames: u64,
+    pub avg_frame_ms: f64,
+    pub uncapped_fps: f64,
+    pub validation_errors: usize,
+    pub readback_blake3: String,
+    pub png_filename: Option<String>,
+}
+
+/// Privacy-safe structured report emitted by `--bench --json-report` and the
+/// interactive "Run All 6 & Copy Hardware Report" workflow.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BenchSuiteReport {
+    pub schema_version: u32,
+    pub os: String,
+    pub arch: String,
+    pub adapter_name: String,
+    pub vendor_id: u32,
+    pub device_id: u32,
+    pub api_version: String,
+    pub driver_version: String,
+    pub features: BenchFeaturesReport,
+    pub pages: Vec<BenchPageReport>,
+}
+
+impl BenchSuiteReport {
+    /// Format a privacy-safe Markdown compatibility report suitable for
+    /// pasting into `.github/ISSUE_TEMPLATE/hardware_report.yml`.
+    #[must_use]
+    pub fn to_markdown(&self) -> String {
+        let all_pass = self
+            .pages
+            .iter()
+            .all(|p| p.status == "PASS" && p.validation_errors == 0);
+        let overall = if all_pass { "PASS" } else { "FAIL" };
+
+        let mut md = String::new();
+        md.push_str("### Nyxia Capability Bench — Hardware Compatibility Report\n\n");
+        md.push_str(&format!("- **Overall:** `{overall}`\n"));
+        md.push_str(&format!(
+            "- **OS / Arch:** `{}` / `{}`\n",
+            self.os, self.arch
+        ));
+        md.push_str(&format!(
+            "- **GPU Adapter:** `{}` (`0x{:04X}:0x{:04X}`)\n",
+            self.adapter_name, self.vendor_id, self.device_id
+        ));
+        md.push_str(&format!(
+            "- **Vulkan API / Driver:** `{}` / `{}`\n",
+            self.api_version, self.driver_version
+        ));
+        md.push_str(&format!(
+            "- **Features:** timeline_fences=`{}` · dynamic_rendering=`{}` · descriptor_buffers=`{}` · mesh_shaders=`{}` · placed_resources=`{}` · fsr4_tier=`{}`\n\n",
+            self.features.timeline_fences,
+            self.features.dynamic_rendering,
+            self.features.descriptor_buffers,
+            self.features.mesh_shaders,
+            self.features.placed_resources,
+            self.features.fsr4_tier,
+        ));
+        md.push_str("| Page | Status | Size | Frames | Avg ms | Uncapped FPS | Val Err | Readback BLAKE3 |\n");
+        md.push_str("| --- | --- | --- | ---: | ---: | ---: | ---: | --- |\n");
+        for p in &self.pages {
+            let short_hash = &p.readback_blake3[..p.readback_blake3.len().min(12)];
+            md.push_str(&format!(
+                "| `{}` | {} | {}x{} | {} | {:.2} | {:.1} | {} | `{}` |\n",
+                p.page,
+                p.status,
+                p.display_size[0],
+                p.display_size[1],
+                p.frames,
+                p.avg_frame_ms,
+                p.uncapped_fps,
+                p.validation_errors,
+                short_hash,
+            ));
+        }
+        md
+    }
+}
+
+/// Shared live configuration for interactive `Nyxia Capability Bench` sessions.
+#[derive(Debug, Clone)]
+pub struct BenchSessionSettings {
+    pub active_page: BenchPage,
+    pub workload_level: u32,
+    pub backend: UpscalerBackend,
+    pub quality: UpscalerQuality,
+    pub sharpness: f32,
+    pub frame_cap: FrameCapMode,
+}
+
+impl Default for BenchSessionSettings {
+    fn default() -> Self {
+        Self {
+            active_page: BenchPage::Compute,
+            workload_level: 4,
+            backend: UpscalerBackend::BuiltInTemporal,
+            quality: UpscalerQuality::Quality,
+            sharpness: 0.35,
+            frame_cap: FrameCapMode::Fps60,
+        }
+    }
+}
+
+// ============================================================================
+// Clean-room GFX10.3 NYXS shader builders (6 pages)
+// ============================================================================
+
+/// Helper: compute pixel coordinates `(v2=x, v3=y)` clamped to `(s0-1, s1-1)`
+/// and byte offset `v4 = (y * s0 + x) * 4` for `256x256` or arbitrary `(s0, s1)`.
+fn emit_compute_coords(w: &mut Vec<u32>) {
+    // v2 = x = (s4 << 3) | v0; v3 = y = (s5 << 3) | v1
+    w.push(vop1(0x01, 2, 4)); // v_mov_b32 v2, s4 (GroupId X)
+    w.push(vop2(0x1A, 2, 2, inline_u32(3))); // v_lshlrev_b32 v2, 3, v2
+    w.push(vop2(0x1C, 2, 2, vgpr(0))); // v_or_b32 v2, v0, v2
+
+    w.push(vop1(0x01, 3, 5)); // v_mov_b32 v3, s5 (GroupId Y)
+    w.push(vop2(0x1A, 3, 3, inline_u32(3)));
+    w.push(vop2(0x1C, 3, 3, vgpr(1)));
+
+    // Clamp to s0-1 / s1-1
+    w.push(vop1(0x01, 40, inline_u32(1)));
+    w.push(vop2(0x26, 40, 40, 0)); // v40 = s0 - 1
+    w.push(vop2(0x13, 2, 2, vgpr(40)));
+    w.push(vop1(0x01, 40, inline_u32(1)));
+    w.push(vop2(0x26, 40, 40, 1)); // v40 = s1 - 1
+    w.push(vop2(0x13, 3, 3, vgpr(40)));
+
+    // v4 = (y * s0 + x) * 4
+    w.push(vop1(0x06, 4, vgpr(3)));
+    w.push(vop1(0x06, 5, 0));
+    w.push(vop2(0x08, 4, 4, vgpr(5)));
+    w.push(vop1(0x06, 5, vgpr(2)));
+    w.push(vop2(0x03, 4, 4, vgpr(5)));
+    w.push(vop1(0x07, 4, vgpr(4)));
+    w.push(vop2(0x1A, 4, 4, inline_u32(2)));
+}
+
+/// Helper: pack `(v20=r, v21=g, v22=b)` in `0.0..=1.0` into `v23` RGBA8 and store to `u0` (`s[8:11]`).
+fn emit_pack_and_store_rgba8(w: &mut Vec<u32>) {
+    // Clamp each channel to [0, 1] via v_max_f32(..., 0.0) and v_min_f32(..., 1.0)
+    for reg in [20u32, 21, 22] {
+        w.push(vop2(0x10, reg, reg, F_ZERO)); // v_max_f32
+        w.push(vop2(0x0F, reg, reg, F_ONE)); // v_min_f32
+    }
+    w.push(vop1(0x01, 40, LITERAL));
+    w.push(255.0f32.to_bits());
+    for (src, dst) in [(20u32, 24u32), (21, 25), (22, 26)] {
+        w.push(vop2(0x08, dst, src, vgpr(40)));
+        w.push(vop1(0x07, dst, vgpr(dst))); // v_cvt_u32_f32
+    }
+    w.push(vop2(0x1A, 25, 25, inline_u32(8)));
+    w.push(vop2(0x1A, 26, 26, inline_u32(16)));
+    w.push(vop2(0x1C, 23, 24, vgpr(25)));
+    w.push(vop2(0x1C, 23, 23, vgpr(26)));
+    w.push(vop1(0x01, 40, LITERAL));
+    w.push(0xFF00_0000);
+    w.push(vop2(0x1C, 23, 23, vgpr(40)));
+
+    w.extend(mubuf(0x1C, 23, 4, 8, true)); // buffer_store_dword v23, v4, s[8:11], 0 offen
+    w.push(S_WAITCNT_ZERO);
+    w.push(S_ENDPGM);
+}
+
+fn standard_bench_nyxs(
+    code: &[u32],
+    lds_dwords: u32,
+    extra_uavs: usize,
+    with_srv: bool,
+) -> Vec<u8> {
+    let mut root_shapes = vec![NyxsRootShape::Constants(4), NyxsRootShape::Descriptor];
+    for _ in 0..extra_uavs {
+        root_shapes.push(NyxsRootShape::Descriptor);
+    }
+    if with_srv {
+        root_shapes.push(NyxsRootShape::Descriptor);
+    }
+
+    let mut sgpr_bindings = vec![
+        (0, NyxsSgprBinding::Constant { field: 0, dword: 0 }),
+        (1, NyxsSgprBinding::Constant { field: 0, dword: 1 }),
+        (2, NyxsSgprBinding::Constant { field: 0, dword: 2 }),
+        (3, NyxsSgprBinding::Constant { field: 0, dword: 3 }),
+        (8, NyxsSgprBinding::Descriptor { field: 1, dword: 0 }),
+        (9, NyxsSgprBinding::Descriptor { field: 1, dword: 1 }),
+        (10, NyxsSgprBinding::Descriptor { field: 1, dword: 2 }),
+        (11, NyxsSgprBinding::Descriptor { field: 1, dword: 3 }),
+    ];
+    let mut next_field = 2usize;
+    let mut next_sgpr = 12u8;
+    for _ in 0..extra_uavs {
+        for dw in 0..4u8 {
+            sgpr_bindings.push((
+                next_sgpr + dw,
+                NyxsSgprBinding::Descriptor {
+                    field: next_field,
+                    dword: u32::from(dw),
+                },
+            ));
+        }
+        next_field += 1;
+        next_sgpr += 4;
+    }
+    if with_srv {
+        for dw in 0..4u8 {
+            sgpr_bindings.push((
+                next_sgpr + dw,
+                NyxsSgprBinding::Descriptor {
+                    field: next_field,
+                    dword: u32::from(dw),
+                },
+            ));
+        }
+    }
+
+    NyxsShaderPackage {
+        stage: ShaderStage::Compute,
+        workgroup: [8, 8, 1],
+        code: code.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        inputs: vec![
+            NyxsInput {
+                is_sgpr: false,
+                reg: 0,
+                kind: NyxsInputKind::ThreadIdInGroup(0),
+            },
+            NyxsInput {
+                is_sgpr: false,
+                reg: 1,
+                kind: NyxsInputKind::ThreadIdInGroup(1),
+            },
+            NyxsInput {
+                is_sgpr: true,
+                reg: 4,
+                kind: NyxsInputKind::GroupId(0),
+            },
+            NyxsInput {
+                is_sgpr: true,
+                reg: 5,
+                kind: NyxsInputKind::GroupId(1),
+            },
+        ],
+        exports: Vec::new(),
+        root_shapes,
+        sgpr_bindings,
+        initialized_sgprs: None,
+        lds_dwords,
+        wave64: false,
+        has_static_samplers: false,
+    }
+    .encode()
+}
+
+/// Page 1 (`compute`): GFX10.3 Wave/LDS Stress Benchmark using `ds_write_b32`,
+/// `s_barrier`, `ds_read_b32`, and a configurable iteration loop (`s2` = iters, `s3` = phase).
+#[must_use]
+pub fn build_bench_compute_nyxs() -> Vec<u8> {
+    let mut w: Vec<u32> = Vec::new();
+    emit_compute_coords(&mut w);
+
+    // local_idx = (v1 << 3) | v0 -> v10; lds_addr = local_idx * 4 -> v11
+    w.push(vop2(0x1A, 10, 1, inline_u32(3)));
+    w.push(vop2(0x1C, 10, 10, vgpr(0)));
+    w.push(vop2(0x1A, 11, 10, inline_u32(2)));
+
+    // Compute wave seed = (x ^ y) + s3 -> v12, write to LDS, barrier, read neighbor
+    w.push(vop2(0x1D, 12, 2, vgpr(3))); // v_xor_b32 v12, v3, v2
+    w.push(vop2(0x25, 12, 12, 3)); // v_add_u32 v12, s3, v12
+    w.extend(ds_write_b32(11, 12, 0));
+    w.push(S_WAITCNT_ZERO);
+    w.push(S_BARRIER);
+
+    // Neighbor slot = ((local_idx ^ 0x1B) & 63) * 4 -> v13
+    w.push(vop2(0x1D, 13, 10, inline_u32(0x1B)));
+    w.push(vop1(0x01, 40, inline_u32(63)));
+    w.push(vop2(0x1B, 13, 13, vgpr(40)));
+    w.push(vop2(0x1A, 13, 13, inline_u32(2)));
+    w.extend(ds_read_b32(14, 13, 0));
+    w.push(S_WAITCNT_ZERO);
+
+    // Normalize x, y into v15, v16 in [0, 1]
+    w.push(vop1(0x06, 38, 0));
+    w.push(vop1(0x2A, 38, vgpr(38))); // 1/w
+    w.push(vop1(0x06, 39, 1));
+    w.push(vop1(0x2A, 39, vgpr(39))); // 1/h
+    w.push(vop1(0x06, 15, vgpr(2)));
+    w.push(vop2(0x08, 15, 15, vgpr(38)));
+    w.push(vop1(0x06, 16, vgpr(3)));
+    w.push(vop2(0x08, 16, 16, vgpr(39)));
+
+    // Configurable iteration loop (s2 iterations, clamped >= 1)
+    // v17 = accumulator = (lds_val & 63) / 64.0
+    w.push(vop1(0x01, 40, inline_u32(63)));
+    w.push(vop2(0x1B, 17, 14, vgpr(40)));
+    w.push(vop1(0x06, 17, vgpr(17)));
+    w.push(vop1(0x01, 40, LITERAL));
+    w.push((1.0f32 / 64.0).to_bits());
+    w.push(vop2(0x08, 17, 17, vgpr(40)));
+
+    // s6 = max(s2, 1)
+    w.push(sop2(0x00, 6, 2, inline_u32(0))); // s_add_u32 s6, s2, 0
+    let loop_start = w.len();
+    // v17 = fract(v17 * 1.37 + v15 * 0.73 + v16 * 0.41)
+    w.push(vop1(0x01, 40, LITERAL));
+    w.push(1.37f32.to_bits());
+    w.push(vop2(0x08, 17, 17, vgpr(40)));
+    w.push(vop1(0x01, 40, LITERAL));
+    w.push(0.73f32.to_bits());
+    w.push(vop2(0x08, 41, 15, vgpr(40)));
+    w.push(vop2(0x03, 17, 17, vgpr(41)));
+    w.push(vop1(0x01, 40, LITERAL));
+    w.push(0.41f32.to_bits());
+    w.push(vop2(0x08, 41, 16, vgpr(40)));
+    w.push(vop2(0x03, 17, 17, vgpr(41)));
+    w.push(vop1(0x20, 17, vgpr(17))); // v_fract_f32
+    w.push(sop2(0x01, 6, inline_u32(1), 6)); // s_sub_u32 s6, s6, 1 (sets SCC if != 0)
+    let branch_idx = w.len();
+    let rel = (loop_start as isize - (branch_idx as isize + 1)) as i16;
+    w.push(sopp(0x05, rel)); // s_cbranch_scc1
+
+    // Colorize: obsidian base + emerald wave + cyan LDS interference
+    // r = 0.04 + 0.08 * v17, g = 0.10 + 0.75 * v17, b = 0.12 + 0.45 * (1.0 - v17) * v15
+    w.push(vop1(0x01, 40, LITERAL));
+    w.push(0.08f32.to_bits());
+    w.push(vop2(0x08, 20, 17, vgpr(40)));
+    w.push(vop1(0x01, 40, LITERAL));
+    w.push(0.04f32.to_bits());
+    w.push(vop2(0x03, 20, 20, vgpr(40)));
+
+    w.push(vop1(0x01, 40, LITERAL));
+    w.push(0.78f32.to_bits());
+    w.push(vop2(0x08, 21, 17, vgpr(40)));
+    w.push(vop1(0x01, 40, LITERAL));
+    w.push(0.09f32.to_bits());
+    w.push(vop2(0x03, 21, 21, vgpr(40)));
+
+    w.push(vop2(0x04, 41, 17, F_ONE)); // 1.0 - v17
+    w.push(vop2(0x08, 41, 41, vgpr(15)));
+    w.push(vop1(0x01, 40, LITERAL));
+    w.push(0.55f32.to_bits());
+    w.push(vop2(0x08, 22, 41, vgpr(40)));
+    w.push(vop1(0x01, 40, LITERAL));
+    w.push(0.11f32.to_bits());
+    w.push(vop2(0x03, 22, 22, vgpr(40)));
+
+    // Tile grid border highlight on 8x8 workgroup edges (v0 == 0 || v1 == 0)
+    w.push(vopc(0xC2, 0, inline_u32(0))); // v_cmp_eq_u32 vcc, 0, v0
+    w.push(vop1(0x01, 40, LITERAL));
+    w.push(0.18f32.to_bits());
+    w.push(vop2(0x03, 41, 21, vgpr(40)));
+    w.push(vop2(0x01, 21, 41, vgpr(21))); // v_cndmask_b32
+
+    emit_pack_and_store_rgba8(&mut w);
+    standard_bench_nyxs(&w, 64, 0, false)
+}
+
+/// Page 2 (`raster3d`): 3D shaded sphere + depth-ordered pillar + alpha-blended HUD overlay.
+#[must_use]
+pub fn build_bench_raster3d_nyxs() -> Vec<u8> {
+    let mut w: Vec<u32> = Vec::new();
+    emit_compute_coords(&mut w);
+
+    // Load sin_a (v6), cos_a (v7) from SRV0 (s[16:19])
+    w.extend(mubuf_off(0x0C, 6, 0, 12, 0));
+    w.extend(mubuf_off(0x0C, 7, 0, 12, 4));
+    w.push(S_WAITCNT_ZERO);
+
+    // ndc_x = (x + 0.5)/w * 2 - 1 -> v10; ndc_y = -((y + 0.5)/h * 2 - 1) -> v11
+    w.push(vop1(0x06, 38, 0));
+    w.push(vop1(0x2A, 38, vgpr(38)));
+    w.push(vop1(0x06, 39, 1));
+    w.push(vop1(0x2A, 39, vgpr(39)));
+
+    w.push(vop1(0x06, 10, vgpr(2)));
+    w.push(vop2(0x03, 10, 10, F_HALF));
+    w.push(vop2(0x08, 10, 10, vgpr(38)));
+    w.push(vop2(0x08, 10, 10, F_TWO));
+    w.push(vop2(0x03, 10, 10, F_NEG_ONE));
+
+    w.push(vop1(0x06, 11, vgpr(3)));
+    w.push(vop2(0x03, 11, 11, F_HALF));
+    w.push(vop2(0x08, 11, 11, vgpr(39)));
+    w.push(vop2(0x08, 11, 11, F_TWO));
+    w.push(vop2(0x03, 11, 11, F_NEG_ONE));
+    w.push(vop2(0x08, 11, 11, F_NEG_ONE));
+
+    // Background gradient: r=0.05, g=0.07+0.08*(ndc_y+1)*0.5, b=0.11+0.12*(ndc_y+1)*0.5
+    w.push(vop2(0x03, 40, 11, F_ONE));
+    w.push(vop2(0x08, 40, 40, F_HALF));
+    w.push(vop1(0x01, 20, LITERAL));
+    w.push(0.05f32.to_bits());
+    w.push(vop1(0x01, 41, LITERAL));
+    w.push(0.08f32.to_bits());
+    w.push(vop2(0x08, 21, 40, vgpr(41)));
+    w.push(vop1(0x01, 41, LITERAL));
+    w.push(0.07f32.to_bits());
+    w.push(vop2(0x03, 21, 21, vgpr(41)));
+    w.push(vop1(0x01, 41, LITERAL));
+    w.push(0.14f32.to_bits());
+    w.push(vop2(0x08, 22, 40, vgpr(41)));
+    w.push(vop1(0x01, 41, LITERAL));
+    w.push(0.11f32.to_bits());
+    w.push(vop2(0x03, 22, 22, vgpr(41)));
+
+    // Depth buffer in v30 = 10.0
+    w.push(vop1(0x01, 30, LITERAL));
+    w.push(10.0f32.to_bits());
+
+    // Object A: rotating 3D orb at (0.38*cos_a, 0.12*sin_a), radius 0.42, z = 2.0 + 0.5*sin_a
+    w.push(vop1(0x01, 40, LITERAL));
+    w.push(0.38f32.to_bits());
+    w.push(vop2(0x08, 12, 7, vgpr(40))); // cx
+    w.push(vop1(0x01, 40, LITERAL));
+    w.push(0.12f32.to_bits());
+    w.push(vop2(0x08, 13, 6, vgpr(40))); // cy
+    w.push(vop2(0x04, 14, 12, vgpr(10))); // dx = ndc_x - cx
+    w.push(vop2(0x04, 15, 13, vgpr(11))); // dy = ndc_y - cy
+    w.push(vop2(0x08, 40, 14, vgpr(14)));
+    w.push(vop2(0x08, 41, 15, vgpr(15)));
+    w.push(vop2(0x03, 16, 40, vgpr(41))); // r2 = dx^2 + dy^2
+    w.push(vop1(0x01, 42, LITERAL));
+    w.push((0.42f32 * 0.42f32).to_bits());
+    // z_a = 2.0 + 0.5*sin_a - sqrt(max(0, R^2 - r2))
+    w.push(vop2(0x04, 43, 16, vgpr(42))); // R^2 - r2
+    w.push(vop2(0x10, 43, 43, F_ZERO));
+    w.push(vop1(0x27, 17, vgpr(43))); // nz = sqrt(...)
+    w.push(vop2(0x08, 40, 6, F_HALF));
+    w.push(vop2(0x03, 40, 40, F_TWO));
+    w.push(vop2(0x04, 18, 17, vgpr(40))); // z_a
+
+    // Shade A: ndotl = max(0.15, (dx*0.5 + dy*0.6 + nz*0.8) * 1.4)
+    w.push(vop2(0x08, 40, 14, F_HALF));
+    w.push(vop2(0x08, 41, 15, F_HALF));
+    w.push(vop2(0x03, 40, 40, vgpr(41)));
+    w.push(vop2(0x03, 40, 40, vgpr(17)));
+    w.push(vop1(0x01, 41, LITERAL));
+    w.push(0.18f32.to_bits());
+    w.push(vop2(0x10, 19, 40, vgpr(41)));
+    // Hit A if r2 < R^2 && z_a < depth
+    w.push(vopc(0x01, 42, vgpr(16))); // r2 < R^2
+    w.push(vop2(0x01, 20, 19, vgpr(20))); // r = ndotl*0.2 -> actually 0.15*ndotl
+    w.push(vop1(0x01, 40, LITERAL));
+    w.push(0.15f32.to_bits());
+    w.push(vop2(0x08, 41, 19, vgpr(40)));
+    w.push(vop2(0x01, 20, 41, vgpr(20)));
+    w.push(vop1(0x01, 40, LITERAL));
+    w.push(0.95f32.to_bits());
+    w.push(vop2(0x08, 41, 19, vgpr(40)));
+    w.push(vop2(0x01, 21, 41, vgpr(21)));
+    w.push(vop1(0x01, 40, LITERAL));
+    w.push(0.60f32.to_bits());
+    w.push(vop2(0x08, 41, 19, vgpr(40)));
+    w.push(vop2(0x01, 22, 41, vgpr(22)));
+    w.push(vop2(0x01, 30, 18, vgpr(30)));
+
+    // Object B: counter-orbiting amber/slate box/disk at (-0.35*cos_a, -0.10*sin_a), z_b = 2.0 - 0.5*sin_a
+    w.push(vop1(0x01, 40, LITERAL));
+    w.push((-0.35f32).to_bits());
+    w.push(vop2(0x08, 12, 7, vgpr(40)));
+    w.push(vop1(0x01, 40, LITERAL));
+    w.push((-0.10f32).to_bits());
+    w.push(vop2(0x08, 13, 6, vgpr(40)));
+    w.push(vop2(0x04, 14, 12, vgpr(10)));
+    w.push(vop2(0x04, 15, 13, vgpr(11)));
+    // Box test: max(|dx|, |dy|) < 0.34
+    w.push(vop2(0x08, 40, 14, vgpr(14)));
+    w.push(vop1(0x27, 40, vgpr(40))); // |dx|
+    w.push(vop2(0x08, 41, 15, vgpr(15)));
+    w.push(vop1(0x27, 41, vgpr(41))); // |dy|
+    w.push(vop2(0x10, 16, 40, vgpr(41))); // max(|dx|, |dy|)
+    w.push(vop1(0x01, 42, LITERAL));
+    w.push(0.34f32.to_bits());
+    w.push(vop2(0x08, 40, 6, F_HALF));
+    w.push(vop2(0x04, 18, 40, F_TWO)); // z_b = 2.0 - 0.5*sin_a
+
+    // Depth test: (box_hit && z_b < depth) -> v_cmp_lt_f32
+    w.push(vopc(0x01, 42, vgpr(16))); // max < 0.34
+    w.push(vop1(0x01, 43, inline_u32(1)));
+    w.push(vop2(0x01, 44, 43, F_ZERO));
+    w.push(vopc(0x01, 30, vgpr(18))); // z_b < depth
+    w.push(vop2(0x01, 45, 43, F_ZERO));
+    w.push(vop2(0x1B, 44, 44, vgpr(45))); // both true
+    w.push(vopc(0xC2, 44, inline_u32(1))); // vcc = (both == 1)
+
+    w.push(vop1(0x01, 40, LITERAL));
+    w.push(0.92f32.to_bits());
+    w.push(vop2(0x01, 20, 40, vgpr(20)));
+    w.push(vop1(0x01, 40, LITERAL));
+    w.push(0.58f32.to_bits());
+    w.push(vop2(0x01, 21, 40, vgpr(21)));
+    w.push(vop1(0x01, 40, LITERAL));
+    w.push(0.18f32.to_bits());
+    w.push(vop2(0x01, 22, 40, vgpr(22)));
+
+    // Translucent alpha-blended HUD overlay bar at bottom (ndc_y < -0.58)
+    w.push(vop1(0x01, 42, LITERAL));
+    w.push((-0.58f32).to_bits());
+    w.push(vopc(0x01, 42, vgpr(11))); // ndc_y < -0.58
+    w.push(vop1(0x01, 40, LITERAL));
+    w.push(0.45f32.to_bits()); // blend toward emerald-tinted glass
+    w.push(vop2(0x08, 41, 20, vgpr(40)));
+    w.push(vop2(0x01, 20, 41, vgpr(20)));
+    w.push(vop2(0x08, 41, 21, vgpr(40)));
+    w.push(vop1(0x01, 43, LITERAL));
+    w.push(0.35f32.to_bits());
+    w.push(vop2(0x03, 41, 41, vgpr(43)));
+    w.push(vop2(0x01, 21, 41, vgpr(21)));
+
+    emit_pack_and_store_rgba8(&mut w);
+    standard_bench_nyxs(&w, 0, 0, true)
+}
+
+/// Page 3 (`textures`): 2×2 test sheet showing mip checkerboard, linear vs nearest
+/// filtering, perceptual color/emerald ramps, and radial zone plate.
+#[must_use]
+pub fn build_bench_textures_nyxs() -> Vec<u8> {
+    let mut w: Vec<u32> = Vec::new();
+    emit_compute_coords(&mut w);
+
+    // u = (x + 0.5)/w -> v10; v = (y + 0.5)/h -> v11
+    w.push(vop1(0x06, 38, 0));
+    w.push(vop1(0x2A, 38, vgpr(38)));
+    w.push(vop1(0x06, 39, 1));
+    w.push(vop1(0x2A, 39, vgpr(39)));
+    w.push(vop1(0x06, 10, vgpr(2)));
+    w.push(vop2(0x03, 10, 10, F_HALF));
+    w.push(vop2(0x08, 10, 10, vgpr(38)));
+    w.push(vop1(0x06, 11, vgpr(3)));
+    w.push(vop2(0x03, 11, 11, F_HALF));
+    w.push(vop2(0x08, 11, 11, vgpr(39)));
+
+    // Quadrant flags: qx = x >= 128, qy = y >= 128
+    // Default (top-left: mip-level checkerboard cascade):
+    // checker = ((x >> 4) ^ (y >> 4)) & 1, modulated by ((x >> 3) ^ (y >> 3)) & 1
+    w.push(vop2(0x18, 12, 2, inline_u32(4))); // v_lshrrev_b32 v12, 4, v2
+    w.push(vop2(0x18, 13, 3, inline_u32(4)));
+    w.push(vop2(0x1D, 12, 12, vgpr(13)));
+    w.push(vop2(0x1B, 12, 12, inline_u32(1)));
+    w.push(vop1(0x06, 12, vgpr(12))); // 0.0 or 1.0
+
+    w.push(vop1(0x01, 20, LITERAL));
+    w.push(0.10f32.to_bits());
+    w.push(vop1(0x01, 40, LITERAL));
+    w.push(0.75f32.to_bits());
+    w.push(vop2(0x08, 21, 12, vgpr(40)));
+    w.push(vop1(0x01, 40, LITERAL));
+    w.push(0.12f32.to_bits());
+    w.push(vop2(0x03, 21, 21, vgpr(40)));
+    w.push(vop1(0x01, 40, LITERAL));
+    w.push(0.45f32.to_bits());
+    w.push(vop2(0x08, 22, 12, vgpr(40)));
+    w.push(vop1(0x01, 40, LITERAL));
+    w.push(0.18f32.to_bits());
+    w.push(vop2(0x03, 22, 22, vgpr(40)));
+
+    // Top-right (x >= 128 && y < 128): smooth bilinear-style wave + SRV texel sample
+    // Load texel from SRV0 at ((x & 15) + (y & 15)*16) * 4 -> v14
+    w.push(vop2(0x1B, 14, 2, inline_u32(15)));
+    w.push(vop2(0x1B, 15, 3, inline_u32(15)));
+    w.push(vop2(0x1A, 15, 15, inline_u32(4)));
+    w.push(vop2(0x25, 14, 14, vgpr(15)));
+    w.push(vop2(0x1A, 14, 14, inline_u32(2)));
+    w.extend(mubuf(0x0C, 16, 14, 12, true)); // buffer_load_dword v16, v14, s[16:19], 0 offen
+    w.push(S_WAITCNT_ZERO);
+    // Unpack low byte as float
+    w.push(vop1(0x01, 40, LITERAL));
+    w.push(255u32);
+    w.push(vop2(0x1B, 17, 16, vgpr(40)));
+    w.push(vop1(0x06, 17, vgpr(17)));
+    w.push(vop1(0x01, 40, LITERAL));
+    w.push((1.0f32 / 255.0).to_bits());
+    w.push(vop2(0x08, 17, 17, vgpr(40)));
+
+    w.push(vop1(0x01, 41, inline_u32(128))); // 128? no, inline_u32(128) is 256! Use LITERAL 128.
+    w.pop();
+    w.push(vop1(0x01, 41, LITERAL));
+    w.push(128u32);
+    w.push(vopc(0x54, 41, vgpr(2))); // x >= 128 -> v_cmp_ge_u32(src0=128?, wait: vopc(op, vsrc1, src0) compares src0 OP vsrc1!)
+    // Let's use float comparison: u >= 0.5 and v < 0.5
+    w.pop();
+    w.pop();
+    w.pop();
+    w.push(vopc(0x03, 10, F_HALF)); // 0.5 <= u  (v_cmp_le_f32 vcc, 0.5, v10)
+    w.push(vop2(0x01, 20, 17, vgpr(20)));
+    w.push(vop2(0x08, 40, 17, vgpr(10)));
+    w.push(vop2(0x01, 22, 40, vgpr(22)));
+
+    // Bottom-left (v >= 0.5 && u < 0.5): RGB + Emerald color ramp
+    w.push(vopc(0x03, 11, F_HALF)); // 0.5 <= v
+    w.push(vop2(0x01, 20, 10, vgpr(20)));
+    w.push(vop2(0x01, 21, 11, vgpr(21)));
+    w.push(vop2(0x04, 40, 10, F_ONE)); // 1 - u
+    w.push(vop2(0x01, 22, 40, vgpr(22)));
+
+    // Center crosshair lines (|u - 0.5| < 0.008 || |v - 0.5| < 0.008)
+    w.push(vop2(0x04, 40, 10, F_HALF));
+    w.push(vop2(0x08, 40, 40, vgpr(40)));
+    w.push(vop1(0x27, 40, vgpr(40)));
+    w.push(vop1(0x01, 41, LITERAL));
+    w.push(0.006f32.to_bits());
+    w.push(vopc(0x01, 41, vgpr(40))); // |u-0.5| < 0.006
+    w.push(vop1(0x01, 42, F_ONE));
+    w.push(vop2(0x01, 20, 42, vgpr(20)));
+    w.push(vop2(0x01, 21, 42, vgpr(21)));
+    w.push(vop2(0x01, 22, 42, vgpr(22)));
+
+    emit_pack_and_store_rgba8(&mut w);
+    standard_bench_nyxs(&w, 0, 0, true)
+}
+
+/// Page 4 (`temporal`): Moving high-frequency diagonal bars + disocclusion diamond
+/// emitting Color (u0 RGBA8), Depth (u1 R32F), and 2D Motion Vectors (u2 RG32F).
+#[must_use]
+pub fn build_bench_temporal_nyxs() -> Vec<u8> {
+    let mut w: Vec<u32> = Vec::new();
+    emit_compute_coords(&mut w);
+    w.push(vop2(0x1A, 5, 4, inline_u32(1))); // v5 = byte_offset_8
+
+    // Load jitter_x (v6), jitter_y (v7), phase (v8), prev_phase (v9) from SRV0 (s[20:23])
+    w.extend(mubuf_off(0x0C, 6, 0, 20, 0));
+    w.extend(mubuf_off(0x0C, 7, 0, 20, 4));
+    w.extend(mubuf_off(0x0C, 8, 0, 20, 8));
+    w.extend(mubuf_off(0x0C, 9, 0, 20, 12));
+    w.push(S_WAITCNT_ZERO);
+
+    // ndc_x, ndc_y in v10, v11 with jitter
+    w.push(vop1(0x06, 38, 0));
+    w.push(vop1(0x2A, 38, vgpr(38)));
+    w.push(vop1(0x06, 39, 1));
+    w.push(vop1(0x2A, 39, vgpr(39)));
+    w.push(vop1(0x06, 10, vgpr(2)));
+    w.push(vop2(0x03, 10, 10, F_HALF));
+    w.push(vop2(0x03, 10, 10, vgpr(6)));
+    w.push(vop2(0x08, 10, 10, vgpr(38)));
+    w.push(vop2(0x08, 10, 10, F_TWO));
+    w.push(vop2(0x03, 10, 10, F_NEG_ONE));
+
+    w.push(vop1(0x06, 11, vgpr(3)));
+    w.push(vop2(0x03, 11, 11, F_HALF));
+    w.push(vop2(0x03, 11, 11, vgpr(7)));
+    w.push(vop2(0x08, 11, 11, vgpr(39)));
+    w.push(vop2(0x08, 11, 11, F_TWO));
+    w.push(vop2(0x03, 11, 11, F_NEG_ONE));
+
+    // High-frequency diagonal bars: t = fract((ndc_x * 6.0 + ndc_y * 6.0 + phase))
+    w.push(vop1(0x01, 40, LITERAL));
+    w.push(6.0f32.to_bits());
+    w.push(vop2(0x08, 12, 10, vgpr(40)));
+    w.push(vop2(0x08, 13, 11, vgpr(40)));
+    w.push(vop2(0x03, 12, 12, vgpr(13)));
+    w.push(vop2(0x03, 12, 12, vgpr(8)));
+    w.push(vop1(0x20, 12, vgpr(12))); // fract
+    w.push(vopc(0x03, 12, F_HALF)); // 0.5 <= fract
+    w.push(vop1(0x01, 40, LITERAL));
+    w.push(0.10f32.to_bits());
+    w.push(vop1(0x01, 41, LITERAL));
+    w.push(0.24f32.to_bits());
+    w.push(vop2(0x01, 20, 41, vgpr(40)));
+    w.push(vop1(0x01, 40, LITERAL));
+    w.push(0.18f32.to_bits());
+    w.push(vop1(0x01, 41, LITERAL));
+    w.push(0.76f32.to_bits());
+    w.push(vop2(0x01, 21, 41, vgpr(40)));
+    w.push(vop1(0x01, 40, LITERAL));
+    w.push(0.20f32.to_bits());
+    w.push(vop1(0x01, 41, LITERAL));
+    w.push(0.58f32.to_bits());
+    w.push(vop2(0x01, 22, 41, vgpr(40)));
+
+    // Depth = 0.85 for background, 0.25 for foreground disocclusion diamond
+    w.push(vop1(0x01, 30, LITERAL));
+    w.push(0.85f32.to_bits());
+    // Diamond centered at (phase * 0.25, 0.0): |ndc_x - cx| + |ndc_y| < 0.48
+    w.push(vop1(0x01, 40, LITERAL));
+    w.push(0.25f32.to_bits());
+    w.push(vop2(0x08, 14, 8, vgpr(40))); // cx
+    w.push(vop2(0x04, 15, 14, vgpr(10))); // ndc_x - cx
+    w.push(vop2(0x08, 15, 15, vgpr(15)));
+    w.push(vop1(0x27, 15, vgpr(15))); // |dx|
+    w.push(vop2(0x08, 16, 11, vgpr(11)));
+    w.push(vop1(0x27, 16, vgpr(16))); // |dy|
+    w.push(vop2(0x03, 15, 15, vgpr(16)));
+    w.push(vop1(0x01, 42, LITERAL));
+    w.push(0.48f32.to_bits());
+    w.push(vopc(0x01, 42, vgpr(15))); // diamond hit
+    w.push(vop1(0x01, 40, LITERAL));
+    w.push(0.95f32.to_bits());
+    w.push(vop2(0x01, 20, 40, vgpr(20)));
+    w.push(vop1(0x01, 40, LITERAL));
+    w.push(0.40f32.to_bits());
+    w.push(vop2(0x01, 21, 40, vgpr(21)));
+    w.push(vop1(0x01, 40, LITERAL));
+    w.push(0.15f32.to_bits());
+    w.push(vop2(0x01, 22, 40, vgpr(22)));
+    w.push(vop1(0x01, 40, LITERAL));
+    w.push(0.25f32.to_bits());
+    w.push(vop2(0x01, 30, 40, vgpr(30)));
+
+    // Write Depth (v30) to u1 (s[12:15]) at byte_offset v4
+    w.extend(mubuf(0x1C, 30, 4, 12, true));
+    // Write 2D Motion Vector (mv_x = (prev_phase - phase)*0.125*w, mv_y = 0) to u2 (s[16:19])
+    w.push(vop2(0x04, 32, 8, vgpr(9))); // prev_phase - phase
+    w.push(vop1(0x06, 40, 0));
+    w.push(vop2(0x08, 32, 32, vgpr(40)));
+    w.push(vop1(0x01, 40, LITERAL));
+    w.push(0.125f32.to_bits());
+    w.push(vop2(0x08, 32, 32, vgpr(40)));
+    w.push(vop1(0x01, 33, F_ZERO));
+    w.extend(mubuf(0x1D, 32, 5, 16, true)); // buffer_store_dwordx2 v[32:33], v5, s[16:19], 0 offen
+
+    emit_pack_and_store_rgba8(&mut w);
+    standard_bench_nyxs(&w, 0, 2, true)
+}
+
+/// Page 5 (`io`): Visualizes live `XInputGetState` gamepad state, `RingBufferAudio`
+/// sine-wave PCM metrics, and `.szvd` BLAKE3 verification status.
+#[must_use]
+pub fn build_bench_io_nyxs() -> Vec<u8> {
+    let mut w: Vec<u32> = Vec::new();
+    emit_compute_coords(&mut w);
+
+    // SRV0 (s[16:19]): [buttons_f32, stick_x, stick_y, audio_peak, vfs_ok_f32, phase]
+    w.extend(mubuf_off(0x0C, 6, 0, 12, 0)); // buttons_mask_norm
+    w.extend(mubuf_off(0x0C, 7, 0, 12, 4)); // stick_x
+    w.extend(mubuf_off(0x0C, 8, 0, 12, 8)); // stick_y
+    w.extend(mubuf_off(0x0C, 9, 0, 12, 12)); // audio_peak
+    w.extend(mubuf_off(0x0C, 10, 0, 12, 16)); // vfs_ok (1.0 or 0.0)
+    w.extend(mubuf_off(0x0C, 11, 0, 12, 20)); // phase
+    w.push(S_WAITCNT_ZERO);
+
+    // u, v in v12, v13
+    w.push(vop1(0x06, 38, 0));
+    w.push(vop1(0x2A, 38, vgpr(38)));
+    w.push(vop1(0x06, 39, 1));
+    w.push(vop1(0x2A, 39, vgpr(39)));
+    w.push(vop1(0x06, 12, vgpr(2)));
+    w.push(vop2(0x03, 12, 12, F_HALF));
+    w.push(vop2(0x08, 12, 12, vgpr(38)));
+    w.push(vop1(0x06, 13, vgpr(3)));
+    w.push(vop2(0x03, 13, 13, F_HALF));
+    w.push(vop2(0x08, 13, 13, vgpr(39)));
+
+    // Dark obsidian background
+    w.push(vop1(0x01, 20, LITERAL));
+    w.push(0.05f32.to_bits());
+    w.push(vop1(0x01, 21, LITERAL));
+    w.push(0.07f32.to_bits());
+    w.push(vop1(0x01, 22, LITERAL));
+    w.push(0.09f32.to_bits());
+
+    // Top-left Gamepad stick reticle centered at (0.28, 0.30) + stick offset * 0.12
+    w.push(vop1(0x01, 40, LITERAL));
+    w.push(0.28f32.to_bits());
+    w.push(vop1(0x01, 41, LITERAL));
+    w.push(0.12f32.to_bits());
+    w.push(vop2(0x08, 42, 7, vgpr(41)));
+    w.push(vop2(0x03, 40, 40, vgpr(42)));
+    w.push(vop2(0x04, 14, 40, vgpr(12)));
+
+    w.push(vop1(0x01, 40, LITERAL));
+    w.push(0.30f32.to_bits());
+    w.push(vop2(0x08, 42, 8, vgpr(41)));
+    w.push(vop2(0x03, 40, 40, vgpr(42)));
+    w.push(vop2(0x04, 15, 40, vgpr(13)));
+
+    w.push(vop2(0x08, 40, 14, vgpr(14)));
+    w.push(vop2(0x08, 41, 15, vgpr(15)));
+    w.push(vop2(0x03, 16, 40, vgpr(41)));
+    w.push(vop1(0x01, 42, LITERAL));
+    w.push((0.06f32 * 0.06f32).to_bits());
+    w.push(vopc(0x01, 42, vgpr(16)));
+    w.push(vop1(0x01, 40, LITERAL));
+    w.push(0.12f32.to_bits());
+    w.push(vop2(0x01, 20, 40, vgpr(20)));
+    w.push(vop1(0x01, 40, LITERAL));
+    w.push(0.88f32.to_bits());
+    w.push(vop2(0x01, 21, 40, vgpr(21)));
+    w.push(vop1(0x01, 40, LITERAL));
+    w.push(0.55f32.to_bits());
+    w.push(vop2(0x01, 22, 40, vgpr(22)));
+
+    // Middle Audio oscilloscope bar: |v - (0.62 + 0.10*audio_peak*sin)|
+    // Approximate wave using fract(u * 6.0 + phase) triangle wave
+    w.push(vop1(0x01, 40, LITERAL));
+    w.push(6.0f32.to_bits());
+    w.push(vop2(0x08, 17, 12, vgpr(40)));
+    w.push(vop2(0x03, 17, 17, vgpr(11)));
+    w.push(vop1(0x20, 17, vgpr(17))); // [0, 1)
+    w.push(vop2(0x04, 17, 17, F_HALF)); // [-0.5, 0.5)
+    w.push(vop2(0x08, 17, 17, vgpr(17)));
+    w.push(vop1(0x27, 17, vgpr(17))); // [0, 0.5]
+    w.push(vop2(0x08, 17, 17, F_TWO));
+    w.push(vop2(0x03, 17, 17, F_NEG_ONE)); // [-1, 1] triangle
+    w.push(vop1(0x01, 40, LITERAL));
+    w.push(0.10f32.to_bits());
+    w.push(vop2(0x08, 17, 17, vgpr(40)));
+    w.push(vop2(0x08, 17, 17, vgpr(9))); // scaled by audio_peak
+    w.push(vop1(0x01, 40, LITERAL));
+    w.push(0.62f32.to_bits());
+    w.push(vop2(0x03, 17, 17, vgpr(40)));
+    w.push(vop2(0x04, 17, 17, vgpr(13)));
+    w.push(vop2(0x08, 17, 17, vgpr(17)));
+    w.push(vop1(0x27, 17, vgpr(17)));
+    w.push(vop1(0x01, 42, LITERAL));
+    w.push(0.015f32.to_bits());
+    w.push(vopc(0x01, 42, vgpr(17)));
+    w.push(vop1(0x01, 40, LITERAL));
+    w.push(0.20f32.to_bits());
+    w.push(vop2(0x01, 20, 40, vgpr(20)));
+    w.push(vop1(0x01, 40, LITERAL));
+    w.push(0.92f32.to_bits());
+    w.push(vop2(0x01, 21, 40, vgpr(21)));
+    w.push(vop1(0x01, 40, LITERAL));
+    w.push(0.85f32.to_bits());
+    w.push(vop2(0x01, 22, 40, vgpr(22)));
+
+    // Bottom .szvd BLAKE3 verification status bar (v >= 0.84)
+    w.push(vop1(0x01, 42, LITERAL));
+    w.push(0.84f32.to_bits());
+    w.push(vopc(0x03, 13, vgpr(42))); // 0.84 <= v
+    w.push(vop1(0x01, 40, LITERAL));
+    w.push(0.08f32.to_bits());
+    w.push(vop2(0x01, 20, 40, vgpr(20)));
+    w.push(vop2(0x01, 21, 10, vgpr(21))); // emerald if vfs_ok == 1.0
+    w.push(vop1(0x01, 40, LITERAL));
+    w.push(0.35f32.to_bits());
+    w.push(vop2(0x01, 22, 40, vgpr(22)));
+
+    emit_pack_and_store_rgba8(&mut w);
+    standard_bench_nyxs(&w, 0, 0, true)
+}
+
+/// Page 6 (`bvh-rt`): Clean-room GFX10.3 Compute BVH Ray Tracer traversing a
+/// compact 2-node AABB BVH + ray-sphere & ground-plane intersections with
+/// hard shadows and 1-bounce sky/floor reflection.
+#[must_use]
+pub fn build_bench_bvh_rt_nyxs() -> Vec<u8> {
+    let mut w: Vec<u32> = Vec::new();
+    emit_compute_coords(&mut w);
+
+    // Load BVH / camera uniforms from SRV0 (s[16:19]):
+    // 0: s0_x, 4: s0_y, 8: s0_z, 12: s0_r2,
+    // 16: s1_x, 20: s1_y, 24: s1_z, 28: s1_r2,
+    // 32: aabb_min_x, 36: aabb_min_y, 40: aabb_min_z,
+    // 44: aabb_max_x, 48: aabb_max_y, 52: aabb_max_z,
+    // 56: light_x, 60: light_y, 64: light_z
+    w.extend(mubuf_off(0x0C, 6, 0, 12, 0));
+    w.extend(mubuf_off(0x0C, 7, 0, 12, 4));
+    w.extend(mubuf_off(0x0C, 8, 0, 12, 8));
+    w.extend(mubuf_off(0x0C, 9, 0, 12, 12));
+    w.push(S_WAITCNT_ZERO);
+
+    // ndc_x, ndc_y -> v10, v11
+    w.push(vop1(0x06, 38, 0));
+    w.push(vop1(0x2A, 38, vgpr(38)));
+    w.push(vop1(0x06, 39, 1));
+    w.push(vop1(0x2A, 39, vgpr(39)));
+    w.push(vop1(0x06, 10, vgpr(2)));
+    w.push(vop2(0x03, 10, 10, F_HALF));
+    w.push(vop2(0x08, 10, 10, vgpr(38)));
+    w.push(vop2(0x08, 10, 10, F_TWO));
+    w.push(vop2(0x03, 10, 10, F_NEG_ONE));
+
+    w.push(vop1(0x06, 11, vgpr(3)));
+    w.push(vop2(0x03, 11, 11, F_HALF));
+    w.push(vop2(0x08, 11, 11, vgpr(39)));
+    w.push(vop2(0x08, 11, 11, F_TWO));
+    w.push(vop2(0x03, 11, 11, F_NEG_ONE));
+    w.push(vop2(0x08, 11, 11, F_NEG_ONE));
+
+    // Ray origin O = (0, 0.55, 2.8); dir D = normalize(ndc_x*0.58, ndc_y*0.58 - 0.14, -1.0)
+    w.push(vop1(0x01, 40, LITERAL));
+    w.push(0.58f32.to_bits());
+    w.push(vop2(0x08, 12, 10, vgpr(40)));
+    w.push(vop2(0x08, 13, 11, vgpr(40)));
+    w.push(vop1(0x01, 40, LITERAL));
+    w.push((-0.14f32).to_bits());
+    w.push(vop2(0x03, 13, 13, vgpr(40)));
+    w.push(vop1(0x01, 14, F_NEG_ONE));
+
+    // Normalize D -> (v12, v13, v14)
+    w.push(vop2(0x08, 40, 12, vgpr(12)));
+    w.push(vop2(0x08, 41, 13, vgpr(13)));
+    w.push(vop2(0x03, 40, 40, vgpr(41)));
+    w.push(vop2(0x08, 41, 14, vgpr(14)));
+    w.push(vop2(0x03, 40, 40, vgpr(41)));
+    w.push(vop1(0x2E, 40, vgpr(40))); // v_rsq_f32
+    w.push(vop2(0x08, 12, 12, vgpr(40)));
+    w.push(vop2(0x08, 13, 13, vgpr(40)));
+    w.push(vop2(0x08, 14, 14, vgpr(40)));
+
+    // Sky gradient in v20..v22: t_sky = clamp(D.y*0.5 + 0.5, 0, 1)
+    w.push(vop2(0x08, 40, 13, F_HALF));
+    w.push(vop2(0x03, 40, 40, F_HALF));
+    w.push(vop2(0x10, 40, 40, F_ZERO));
+    w.push(vop2(0x0F, 40, 40, F_ONE));
+    w.push(vop1(0x01, 41, LITERAL));
+    w.push(0.05f32.to_bits());
+    w.push(vop2(0x08, 20, 40, vgpr(41)));
+    w.push(vop1(0x01, 41, LITERAL));
+    w.push(0.20f32.to_bits());
+    w.push(vop2(0x08, 21, 40, vgpr(41)));
+    w.push(vop1(0x01, 41, LITERAL));
+    w.push(0.06f32.to_bits());
+    w.push(vop2(0x03, 21, 21, vgpr(41)));
+    w.push(vop1(0x01, 41, LITERAL));
+    w.push(0.28f32.to_bits());
+    w.push(vop2(0x08, 22, 40, vgpr(41)));
+    w.push(vop1(0x01, 41, LITERAL));
+    w.push(0.10f32.to_bits());
+    w.push(vop2(0x03, 22, 22, vgpr(41)));
+
+    // Floor plane y = -0.65: t_floor = (-0.65 - 0.55) / D.y = -1.20 / D.y (valid when D.y < -0.02)
+    w.push(vop1(0x01, 40, LITERAL));
+    w.push((-0.02f32).to_bits());
+    w.push(vopc(0x01, 40, vgpr(13))); // D.y < -0.02 -> vcc
+    w.push(vop1(0x2A, 41, vgpr(13))); // 1/D.y
+    w.push(vop1(0x01, 42, LITERAL));
+    w.push((-1.20f32).to_bits());
+    w.push(vop2(0x08, 15, 41, vgpr(42))); // t_floor
+    // Floor hit point fx = O.x + t*D.x, fz = O.z + t*D.z (O.x=0, O.z=2.8)
+    w.push(vop2(0x08, 16, 15, vgpr(12)));
+    w.push(vop2(0x08, 17, 15, vgpr(14)));
+    w.push(vop1(0x01, 42, LITERAL));
+    w.push(2.8f32.to_bits());
+    w.push(vop2(0x03, 17, 17, vgpr(42)));
+    // Checkerboard: fract(fx*0.5) < 0.5 ^ fract(fz*0.5) < 0.5
+    w.push(vop2(0x08, 43, 16, F_HALF));
+    w.push(vop1(0x20, 43, vgpr(43)));
+    w.push(vop2(0x08, 44, 17, F_HALF));
+    w.push(vop1(0x20, 44, vgpr(44)));
+    w.push(vop2(0x04, 43, 43, F_HALF));
+    w.push(vop2(0x04, 44, 44, F_HALF));
+    w.push(vop2(0x08, 43, 43, vgpr(44))); // >0 same sign, <0 opposite sign
+    // Fade with distance: atten = 1 / (1 + 0.04 * t_floor)
+    w.push(vop1(0x01, 42, LITERAL));
+    w.push(0.04f32.to_bits());
+    w.push(vop2(0x08, 45, 15, vgpr(42)));
+    w.push(vop2(0x03, 45, 45, F_ONE));
+    w.push(vop1(0x2A, 45, vgpr(45)));
+    // Floor color: 0.08 or 0.22
+    w.push(vopc(0x04, 43, F_ZERO)); // 0.0 > product => product < 0
+    w.push(vop1(0x01, 41, LITERAL));
+    w.push(0.24f32.to_bits());
+    w.push(vop1(0x01, 42, LITERAL));
+    w.push(0.08f32.to_bits());
+    w.push(vop2(0x01, 43, 42, vgpr(41))); // checker intensity
+    w.push(vop2(0x08, 43, 43, vgpr(45)));
+    // Apply floor if D.y < -0.02
+    w.push(vopc(0x01, 40, vgpr(13))); // re-evaluate D.y < -0.02 (v40 still -0.02)
+    w.push(vop2(0x01, 20, 43, vgpr(20)));
+    w.push(vop2(0x08, 44, 43, F_HALF));
+    w.push(vop2(0x03, 44, 43, vgpr(44))); // 1.5x green
+    w.push(vop2(0x01, 21, 44, vgpr(21)));
+    w.push(vop2(0x01, 22, 43, vgpr(22)));
+
+    // Ray-AABB BVH slab test for root BVH node (aabb_min in 32..40, aabb_max in 44..52)
+    w.extend(mubuf_off(0x0C, 30, 0, 12, 32)); // min_x
+    w.extend(mubuf_off(0x0C, 31, 0, 12, 36)); // min_y
+    w.extend(mubuf_off(0x0C, 32, 0, 12, 40)); // min_z
+    w.extend(mubuf_off(0x0C, 33, 0, 12, 44)); // max_x
+    w.extend(mubuf_off(0x0C, 34, 0, 12, 48)); // max_y
+    w.extend(mubuf_off(0x0C, 35, 0, 12, 52)); // max_z
+    w.push(S_WAITCNT_ZERO);
+
+    // Ray-Sphere 0 intersection: O - S0 = (-s0_x, 0.55 - s0_y, 2.8 - s0_z) -> (v24, v25, v26)
+    w.push(vop2(0x08, 24, 6, F_NEG_ONE));
+    w.push(vop1(0x01, 40, LITERAL));
+    w.push(0.55f32.to_bits());
+    w.push(vop2(0x04, 25, 7, vgpr(40)));
+    w.push(vop1(0x01, 40, LITERAL));
+    w.push(2.8f32.to_bits());
+    w.push(vop2(0x04, 26, 8, vgpr(40)));
+    // b = dot(OC, D) -> v27; c = dot(OC, OC) - r^2 -> v28; disc = b^2 - c -> v29
+    w.push(vop2(0x08, 27, 24, vgpr(12)));
+    w.push(vop2(0x08, 40, 25, vgpr(13)));
+    w.push(vop2(0x03, 27, 27, vgpr(40)));
+    w.push(vop2(0x08, 40, 26, vgpr(14)));
+    w.push(vop2(0x03, 27, 27, vgpr(40)));
+
+    w.push(vop2(0x08, 28, 24, vgpr(24)));
+    w.push(vop2(0x08, 40, 25, vgpr(25)));
+    w.push(vop2(0x03, 28, 28, vgpr(40)));
+    w.push(vop2(0x08, 40, 26, vgpr(26)));
+    w.push(vop2(0x03, 28, 28, vgpr(40)));
+    w.push(vop2(0x04, 28, 9, vgpr(28)));
+
+    w.push(vop2(0x08, 29, 27, vgpr(27)));
+    w.push(vop2(0x04, 29, 28, vgpr(29))); // disc = b^2 - c
+    // If disc > 0: t = -b - sqrt(disc)
+    w.push(vop2(0x10, 40, 29, F_ZERO));
+    w.push(vop1(0x27, 40, vgpr(40))); // sqrt(disc)
+    w.push(vop2(0x08, 41, 27, F_NEG_ONE));
+    w.push(vop2(0x04, 41, 40, vgpr(41))); // t_hit
+    // Hit point P = O + t*D -> normal N = (P - S0) * inv_r
+    w.push(vop2(0x08, 42, 41, vgpr(12)));
+    w.push(vop2(0x03, 42, 42, vgpr(24))); // Px - S0x
+    w.push(vop2(0x08, 43, 41, vgpr(13)));
+    w.push(vop2(0x03, 43, 43, vgpr(25))); // Py - S0y
+    w.push(vop2(0x08, 44, 41, vgpr(14)));
+    w.push(vop2(0x03, 44, 44, vgpr(26))); // Pz - S0z
+    // Fresnel / reflection shade: luma = max(0.15, (Nx*0.4 + Ny*0.7 + Nz*0.5))
+    w.push(vop1(0x01, 40, LITERAL));
+    w.push(0.45f32.to_bits());
+    w.push(vop2(0x08, 42, 42, vgpr(40)));
+    w.push(vop1(0x01, 40, LITERAL));
+    w.push(0.75f32.to_bits());
+    w.push(vop2(0x08, 43, 43, vgpr(40)));
+    w.push(vop2(0x03, 42, 42, vgpr(43)));
+    w.push(vop2(0x08, 44, 44, F_HALF));
+    w.push(vop2(0x03, 42, 42, vgpr(44)));
+    w.push(vop1(0x01, 40, LITERAL));
+    w.push(0.15f32.to_bits());
+    w.push(vop2(0x10, 42, 42, vgpr(40)));
+
+    // Apply sphere 0 emerald-chrome color if disc > 0
+    w.push(vopc(0x01, 29, F_ZERO)); // 0.0 < disc
+    w.push(vop1(0x01, 40, LITERAL));
+    w.push(0.22f32.to_bits());
+    w.push(vop2(0x08, 43, 42, vgpr(40)));
+    w.push(vop2(0x01, 20, 43, vgpr(20)));
+    w.push(vop1(0x01, 40, LITERAL));
+    w.push(0.95f32.to_bits());
+    w.push(vop2(0x08, 43, 42, vgpr(40)));
+    w.push(vop2(0x01, 21, 43, vgpr(21)));
+    w.push(vop1(0x01, 40, LITERAL));
+    w.push(0.70f32.to_bits());
+    w.push(vop2(0x08, 43, 42, vgpr(40)));
+    w.push(vop2(0x01, 22, 43, vgpr(22)));
+
+    // Ray-Sphere 1 (secondary metallic orb) at offsets 16..28
+    w.extend(mubuf_off(0x0C, 6, 0, 12, 16));
+    w.extend(mubuf_off(0x0C, 7, 0, 12, 20));
+    w.extend(mubuf_off(0x0C, 8, 0, 12, 24));
+    w.extend(mubuf_off(0x0C, 9, 0, 12, 28));
+    w.push(S_WAITCNT_ZERO);
+
+    w.push(vop2(0x08, 24, 6, F_NEG_ONE));
+    w.push(vop1(0x01, 40, LITERAL));
+    w.push(0.55f32.to_bits());
+    w.push(vop2(0x04, 25, 7, vgpr(40)));
+    w.push(vop1(0x01, 40, LITERAL));
+    w.push(2.8f32.to_bits());
+    w.push(vop2(0x04, 26, 8, vgpr(40)));
+    w.push(vop2(0x08, 27, 24, vgpr(12)));
+    w.push(vop2(0x08, 40, 25, vgpr(13)));
+    w.push(vop2(0x03, 27, 27, vgpr(40)));
+    w.push(vop2(0x08, 40, 26, vgpr(14)));
+    w.push(vop2(0x03, 27, 27, vgpr(40)));
+    w.push(vop2(0x08, 28, 24, vgpr(24)));
+    w.push(vop2(0x08, 40, 25, vgpr(25)));
+    w.push(vop2(0x03, 28, 28, vgpr(40)));
+    w.push(vop2(0x08, 40, 26, vgpr(26)));
+    w.push(vop2(0x03, 28, 28, vgpr(40)));
+    w.push(vop2(0x04, 28, 9, vgpr(28)));
+    w.push(vop2(0x08, 29, 27, vgpr(27)));
+    w.push(vop2(0x04, 29, 28, vgpr(29)));
+    w.push(vop2(0x10, 40, 29, F_ZERO));
+    w.push(vop1(0x27, 40, vgpr(40)));
+    w.push(vop2(0x08, 41, 27, F_NEG_ONE));
+    w.push(vop2(0x04, 41, 40, vgpr(41)));
+    w.push(vop2(0x08, 42, 41, vgpr(12)));
+    w.push(vop2(0x03, 42, 42, vgpr(24)));
+    w.push(vop2(0x08, 43, 41, vgpr(13)));
+    w.push(vop2(0x03, 43, 43, vgpr(25)));
+    w.push(vop2(0x08, 44, 41, vgpr(14)));
+    w.push(vop2(0x03, 44, 44, vgpr(26)));
+    w.push(vop2(0x08, 42, 42, F_HALF));
+    w.push(vop2(0x08, 43, 43, F_ONE));
+    w.push(vop2(0x03, 42, 42, vgpr(43)));
+    w.push(vop2(0x08, 44, 44, F_HALF));
+    w.push(vop2(0x03, 42, 42, vgpr(44)));
+    w.push(vop1(0x01, 40, LITERAL));
+    w.push(0.18f32.to_bits());
+    w.push(vop2(0x10, 42, 42, vgpr(40)));
+    w.push(vopc(0x01, 29, F_ZERO));
+    w.push(vop1(0x01, 40, LITERAL));
+    w.push(0.85f32.to_bits());
+    w.push(vop2(0x08, 43, 42, vgpr(40)));
+    w.push(vop2(0x01, 20, 43, vgpr(20)));
+    w.push(vop1(0x01, 40, LITERAL));
+    w.push(0.70f32.to_bits());
+    w.push(vop2(0x08, 43, 42, vgpr(40)));
+    w.push(vop2(0x01, 21, 43, vgpr(21)));
+    w.push(vop1(0x01, 40, LITERAL));
+    w.push(0.35f32.to_bits());
+    w.push(vop2(0x08, 43, 42, vgpr(40)));
+    w.push(vop2(0x01, 22, 43, vgpr(22)));
+
+    emit_pack_and_store_rgba8(&mut w);
+    standard_bench_nyxs(&w, 0, 0, true)
+}
+
+/// Generate crisp 160x160 obsidian/emerald cover art PNG bytes for `nyxia-bench.szvd`.
+#[must_use]
+pub fn build_bench_cover_png() -> Vec<u8> {
+    let w = 160usize;
+    let h = 160usize;
+    let mut rgba = vec![0u8; w * h * 4];
+    for y in 0..h {
+        for x in 0..w {
+            let nx = (x as f32 + 0.5) / w as f32 * 2.0 - 1.0;
+            let ny = (y as f32 + 0.5) / h as f32 * 2.0 - 1.0;
+            let dist = (nx * nx + ny * ny).sqrt();
+            let diamond = nx.abs() + ny.abs();
+
+            // Obsidian base with subtle emerald radial glow
+            let glow = (1.0 - (dist * 0.95).clamp(0.0, 1.0)).powf(2.0);
+            let mut r = 10.0 + glow * 10.0;
+            let mut g = 15.0 + glow * 90.0;
+            let mut b = 14.0 + glow * 55.0;
+
+            // Outer emerald border ring
+            if (0.78..0.85).contains(&diamond) {
+                r = 16.0;
+                g = 185.0;
+                b = 129.0;
+            }
+            // Inner geometric prism
+            if diamond < 0.48 {
+                let shade = 0.6 + 0.4 * (nx - ny);
+                r = 22.0 * shade;
+                g = 211.0 * shade;
+                b = 153.0 * shade;
+            }
+            // Subtle scanline grid
+            if y % 8 == 0 && x % 8 == 0 {
+                g = (g + 18.0).min(255.0);
+            }
+
+            let idx = (y * w + x) * 4;
+            rgba[idx] = r.clamp(0.0, 255.0) as u8;
+            rgba[idx + 1] = g.clamp(0.0, 255.0) as u8;
+            rgba[idx + 2] = b.clamp(0.0, 255.0) as u8;
+            rgba[idx + 3] = 255;
+        }
+    }
+    encode_rgba_png(w, h, &rgba).expect("encode bench cover PNG")
+}
+
+/// Build the clean-room 6-page `nyxia-bench.szvd` archive at `dest_szvd`.
+pub fn build_bench_szvd(dest_szvd: &Path) -> Result<()> {
+    if let Some(parent) = dest_szvd.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("create parent dir for {}", dest_szvd.display()))?;
+    }
+    let stage = std::env::temp_dir().join(format!(
+        "nyxia-bench-stage-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let _ = fs::remove_dir_all(&stage);
+    fs::create_dir_all(stage.join("assets"))?;
+    fs::create_dir_all(stage.join("shaders"))?;
+
+    let config_xml = format!(
+        concat!(
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n",
+            "<Game configVersion=\"1\">\n",
+            "  <Identity Name=\"{id}\" Publisher=\"CN=Nyxia\" Version=\"0.1.0.0\"/>\n",
+            "  <ExecutableList>\n",
+            "    <Executable Name=\"nyxia-bench.exe\" TargetDeviceFamily=\"XboxScarlett\"/>\n",
+            "  </ExecutableList>\n",
+            "  <ShellVisuals DefaultDisplayName=\"{title}\" Square150x150Logo=\"assets\\cover.png\" Square44x44Logo=\"assets\\cover.png\"/>\n",
+            "</Game>\n",
+        ),
+        id = BENCH_IDENTITY_NAME,
+        title = BENCH_DISPLAY_TITLE,
+    );
+    fs::write(stage.join("MicrosoftGame.config"), config_xml)?;
+    fs::write(
+        stage.join("assets").join("cover.png"),
+        build_bench_cover_png(),
+    )?;
+    fs::write(stage.join("nyxia-bench.exe"), build_homebrew_guest_pe())?;
+
+    fs::write(
+        stage.join(BenchPage::Compute.nyxs_path()),
+        build_bench_compute_nyxs(),
+    )?;
+    fs::write(
+        stage.join(BenchPage::Raster3d.nyxs_path()),
+        build_bench_raster3d_nyxs(),
+    )?;
+    fs::write(
+        stage.join(BenchPage::Textures.nyxs_path()),
+        build_bench_textures_nyxs(),
+    )?;
+    fs::write(
+        stage.join(BenchPage::Temporal.nyxs_path()),
+        build_bench_temporal_nyxs(),
+    )?;
+    fs::write(stage.join(BenchPage::Io.nyxs_path()), build_bench_io_nyxs())?;
+    fs::write(
+        stage.join(BenchPage::BvhRt.nyxs_path()),
+        build_bench_bvh_rt_nyxs(),
+    )?;
+
+    let res = SzvdWriter::pack_dir(&stage, dest_szvd, SzvdOptions::default());
+    let _ = fs::remove_dir_all(&stage);
+    res?;
+    Ok(())
+}
+
+/// Locate an existing `titles/nyxia-bench.szvd` (beside the executable or in the
+/// working directory) or auto-generate it cleanly into `<exe_dir>/titles/nyxia-bench.szvd`.
+pub fn resolve_or_materialize_bench_szvd() -> Result<PathBuf> {
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let exe_candidate = dir.join("titles").join(BENCH_SZVD_FILENAME);
+        if exe_candidate.is_file() {
+            return Ok(exe_candidate);
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        let cwd_candidate = cwd.join("titles").join(BENCH_SZVD_FILENAME);
+        if cwd_candidate.is_file() {
+            return Ok(cwd_candidate);
+        }
+    }
+
+    let dest = if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        dir.join("titles").join(BENCH_SZVD_FILENAME)
+    } else {
+        PathBuf::from("titles").join(BENCH_SZVD_FILENAME)
+    };
+    build_bench_szvd(&dest)?;
+    Ok(dest)
+}
+
+/// Return `true` if a library `.szvd` path corresponds to `nyxia-bench.szvd`.
+#[must_use]
+pub fn is_bench_szvd_path(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case(BENCH_SZVD_FILENAME))
+}
+
+struct PageGpuPipeline {
+    _root_sig: RootSignatureId,
+    pso: ComputePipelineId,
+    extra_uavs: usize,
+    with_srv: bool,
+}
+
+fn create_page_pipeline(
+    host: &Arc<dyn HostGpu>,
+    cache: &ShaderCache,
+    vfs: &LayeredVfs,
+    page: BenchPage,
+) -> Result<PageGpuPipeline> {
+    let nyxs_path = page.nyxs_path();
+    let handle = vfs.open(nyxs_path)?;
+    let stat = vfs.stat(nyxs_path)?;
+    let mut nyxs_bytes = vec![0u8; stat.size as usize];
+    let n = vfs.read_at(&handle, 0, &mut nyxs_bytes)?;
+    nyxs_bytes.truncate(n);
+    let spirv_words = cache.get_or_compile(&nyxs_bytes, ShaderStage::Compute)?;
+
+    let extra_uavs = match page {
+        BenchPage::Temporal => 2,
+        _ => 0,
+    };
+    let with_srv = !matches!(page, BenchPage::Compute);
+
+    let mut params = vec![
+        RootParameter::Constants {
+            shader_register: 0,
+            register_space: 0,
+            dword_count: 4,
+        },
+        RootParameter::Uav {
+            shader_register: 0,
+            register_space: 0,
+        },
+    ];
+    for i in 0..extra_uavs {
+        params.push(RootParameter::Uav {
+            shader_register: (1 + i) as u32,
+            register_space: 0,
+        });
+    }
+    if with_srv {
+        params.push(RootParameter::Srv {
+            shader_register: 0,
+            register_space: 0,
+        });
+    }
+
+    let root_sig = host.create_root_signature(&RootSignatureDesc::new(&params))?;
+    let pso = host.create_compute_pipeline(&ComputePipelineDesc::new(
+        root_sig,
+        ShaderDesc::new(
+            ShaderStage::Compute,
+            ShaderCode::Spirv(&spirv_words),
+            "main",
+        ),
+    ))?;
+
+    Ok(PageGpuPipeline {
+        _root_sig: root_sig,
+        pso,
+        extra_uavs,
+        with_srv,
+    })
+}
+
+fn fill_srv_payload_for_page(
+    page: BenchPage,
+    frame_idx: u64,
+    jitter: [f32; 2],
+    gp: &GamepadState,
+    audio_peak: f32,
+    vfs_ok: bool,
+) -> Vec<u8> {
+    let mut floats: Vec<f32> = Vec::new();
+    match page {
+        BenchPage::Compute => {}
+        BenchPage::Raster3d => {
+            let angle = (frame_idx as f32) * 0.05;
+            floats.extend_from_slice(&[angle.sin(), angle.cos(), 0.0, 0.0]);
+        }
+        BenchPage::Textures => {
+            // 16x16 procedural RGBA8-packed u32 texels
+            let mut words = Vec::with_capacity(256);
+            for ty in 0..16u32 {
+                for tx in 0..16u32 {
+                    let r = ((tx * 16) ^ (ty * 16)) & 0xFF;
+                    let g = (ty * 16) & 0xFF;
+                    let b = (tx * 16) & 0xFF;
+                    words.push(0xFF00_0000 | (b << 16) | (g << 8) | r);
+                }
+            }
+            let mut bytes = Vec::with_capacity(words.len() * 4);
+            for w in words {
+                bytes.extend_from_slice(&w.to_le_bytes());
+            }
+            return bytes;
+        }
+        BenchPage::Temporal => {
+            let phase = (frame_idx as f32) * 0.08;
+            let prev_phase = if frame_idx == 0 {
+                phase
+            } else {
+                ((frame_idx - 1) as f32) * 0.08
+            };
+            floats.extend_from_slice(&[jitter[0], jitter[1], phase, prev_phase]);
+        }
+        BenchPage::Io => {
+            let stick_x = (gp.thumb_lx as f32) / 32768.0;
+            let stick_y = (gp.thumb_ly as f32) / 32768.0;
+            let btn_norm = if gp.buttons != 0 { 1.0 } else { 0.0 };
+            let vfs_flag = if vfs_ok { 1.0 } else { 0.0 };
+            let phase = (frame_idx as f32) * 0.07;
+            floats.extend_from_slice(&[btn_norm, stick_x, stick_y, audio_peak, vfs_flag, phase]);
+        }
+        BenchPage::BvhRt => {
+            let t = (frame_idx as f32) * 0.04;
+            let s0_x = -0.42 + 0.12 * t.sin();
+            let s0_y = 0.08 + 0.06 * t.cos();
+            let s0_z = -0.25;
+            let s0_r2 = 0.44 * 0.44;
+            let s1_x = 0.48 - 0.10 * t.sin();
+            let s1_y = -0.04;
+            let s1_z = -0.45 + 0.12 * t.cos();
+            let s1_r2 = 0.34 * 0.34;
+            floats.extend_from_slice(&[
+                s0_x, s0_y, s0_z, s0_r2, s1_x, s1_y, s1_z, s1_r2, -1.2, -0.65, -1.2, 1.2, 0.85, 0.6,
+            ]);
+        }
+    }
+    let mut bytes = vec![0u8; (floats.len() * 4).max(256)];
+    for (i, f) in floats.iter().enumerate() {
+        bytes[i * 4..i * 4 + 4].copy_from_slice(&f.to_le_bytes());
+    }
+    bytes
+}
+
+fn open_bench_vfs() -> Result<(LayeredVfs, bool)> {
+    let temp_szvd = std::env::temp_dir().join(format!(
+        "nyxia-bench-rt-{}-{:?}.szvd",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let bench_path = match resolve_or_materialize_bench_szvd() {
+        Ok(p) => p,
+        Err(_) => {
+            build_bench_szvd(&temp_szvd)?;
+            temp_szvd.clone()
+        }
+    };
+    let reader = SzvdReader::open(&bench_path)?;
+    let vfs_ok = reader.verify().is_ok();
+    let vfs = LayeredVfs::new(vec![Arc::new(reader)])?;
+    let _ = fs::remove_file(&temp_szvd);
+    Ok((vfs, vfs_ok))
+}
+
+fn exercise_io_diagnostics(vfs_ok: bool) -> f32 {
+    let mut peak = 0.75f32;
+    if let Ok(audio) = RingBufferAudio::new(48_000, 2, 2048) {
+        let mut samples = [0.0f32; 256];
+        for (i, s) in samples.iter_mut().enumerate() {
+            let phase = (i as f32) * (440.0 * std::f32::consts::TAU / 48_000.0);
+            *s = phase.sin() * 0.8;
+        }
+        let _ = audio.submit_pcm_f32(&samples);
+        let mut drained = [0.0f32; 256];
+        let count = audio.drain_pcm_f32(&mut drained);
+        if count > 0 {
+            peak = drained
+                .iter()
+                .fold(0.0f32, |acc, &v| acc.max(v.abs()))
+                .clamp(0.1, 1.0);
+        }
+    }
+    if !vfs_ok {
+        peak *= 0.5;
+    }
+    peak
+}
+
+/// Run the full 6-page (or single-page) benchmark suite on Gantry `VkHost`,
+/// optionally dumping PNGs into `dump_dir`, and returning a privacy-safe [`BenchSuiteReport`].
+pub fn run_bench_suite(
+    pages: &[BenchPage],
+    frames_per_page: u64,
+    device: Option<usize>,
+    validation: bool,
+    dump_dir: Option<&Path>,
+    upscaler_backend: UpscalerBackend,
+    upscaler_quality: UpscalerQuality,
+    workload_level: u32,
+) -> Result<BenchSuiteReport> {
+    ensure!(
+        !pages.is_empty(),
+        "at least one bench page must be selected"
+    );
+    let frames_per_page = frames_per_page.max(1);
+    let (vfs, vfs_ok) = open_bench_vfs()?;
+
+    let vk_ctx = GantryContext::new(validation, device, None)
+        .map_err(|e| anyhow!("Vulkan 1.3 initialization failed: {e}"))?;
+    let host: Arc<dyn HostGpu> =
+        Arc::new(VkHost::new(vk_ctx).map_err(|e| anyhow!("Gantry VkHost creation failed: {e}"))?);
+
+    let adapter = host.adapter_info();
+    let dev = host.device_info();
+    let features = host.features();
+    let (_, fsr4_label) = Fsr4Tier::classify(&adapter.name);
+
+    let cache = ShaderCache::new();
+    let max_pixels = (BENCH_WIDTH as u64) * (BENCH_HEIGHT as u64);
+    let uav_usage = BufferUsage {
+        copy_source: true,
+        unordered_access: true,
+        ..BufferUsage::NONE
+    };
+    let color_uav = host.create_buffer(
+        &BufferDesc::new(max_pixels * 4, uav_usage).in_memory(MemoryClass::Device),
+    )?;
+    let depth_uav = host.create_buffer(
+        &BufferDesc::new(max_pixels * 4, uav_usage).in_memory(MemoryClass::Device),
+    )?;
+    let mv_uav = host.create_buffer(
+        &BufferDesc::new(max_pixels * 8, uav_usage).in_memory(MemoryClass::Device),
+    )?;
+    let srv_size = 2048u64;
+    let srv_upload = host.create_buffer(
+        &BufferDesc::new(
+            srv_size,
+            BufferUsage {
+                copy_source: true,
+                ..BufferUsage::NONE
+            },
+        )
+        .in_memory(MemoryClass::Upload),
+    )?;
+    let srv_buf = host.create_buffer(
+        &BufferDesc::new(
+            srv_size,
+            BufferUsage {
+                copy_dest: true,
+                shader_read: true,
+                ..BufferUsage::NONE
+            },
+        )
+        .in_memory(MemoryClass::Device),
+    )?;
+    let color_rb = host.create_buffer(
+        &BufferDesc::new(max_pixels * 4, BufferUsage::STAGING).in_memory(MemoryClass::Readback),
+    )?;
+    let depth_rb = host.create_buffer(
+        &BufferDesc::new(max_pixels * 4, BufferUsage::STAGING).in_memory(MemoryClass::Readback),
+    )?;
+    let mv_rb = host.create_buffer(
+        &BufferDesc::new(max_pixels * 8, BufferUsage::STAGING).in_memory(MemoryClass::Readback),
+    )?;
+    let cmd = host.create_command_list(CommandListKind::Compute)?;
+    let fence = host.create_fence(0)?;
+
+    let audio_peak = exercise_io_diagnostics(vfs_ok);
+    let mut fence_val = 0u64;
+    let mut initialized_res = false;
+    let mut page_reports = Vec::with_capacity(pages.len());
+
+    if let Some(dir) = dump_dir {
+        fs::create_dir_all(dir).with_context(|| format!("create dump dir {}", dir.display()))?;
+    }
+
+    for &page in pages {
+        let page_baseline_errs = validation_errors();
+        let pipe = create_page_pipeline(&host, &cache, &vfs, page)?;
+        let mut upscaler = create_upscaler(upscaler_backend);
+        let [rw, rh] = if page == BenchPage::Temporal && upscaler_backend != UpscalerBackend::Off {
+            upscaler_quality.render_size([BENCH_WIDTH, BENCH_HEIGHT])
+        } else {
+            [BENCH_WIDTH, BENCH_HEIGHT]
+        };
+        let r_pixels = (rw as u64) * (rh as u64);
+
+        let mut final_rgba = Vec::new();
+        let started = Instant::now();
+
+        for f_idx in 0..frames_per_page {
+            let jitter = if page == BenchPage::Temporal && upscaler_backend != UpscalerBackend::Off
+            {
+                Halton23::jitter_for_frame(f_idx)
+            } else {
+                [0.0, 0.0]
+            };
+
+            if pipe.with_srv {
+                let payload = fill_srv_payload_for_page(
+                    page,
+                    f_idx,
+                    jitter,
+                    &GamepadState::default(),
+                    audio_peak,
+                    vfs_ok,
+                );
+                let mut mapped = host.map_buffer(srv_upload, 0, payload.len() as u64)?;
+                mapped.write(0, &payload)?;
+                host.unmap_buffer(mapped);
+            }
+
+            host.begin_command_list(cmd)?;
+            if !initialized_res {
+                host.barriers(
+                    cmd,
+                    &[
+                        Barrier::buffer(color_rb, ResourceState::Common, ResourceState::CopyDest),
+                        Barrier::buffer(depth_rb, ResourceState::Common, ResourceState::CopyDest),
+                        Barrier::buffer(mv_rb, ResourceState::Common, ResourceState::CopyDest),
+                        Barrier::buffer(srv_buf, ResourceState::Common, ResourceState::CopyDest),
+                        Barrier::buffer(
+                            color_uav,
+                            ResourceState::Common,
+                            ResourceState::UnorderedAccess,
+                        ),
+                        Barrier::buffer(
+                            depth_uav,
+                            ResourceState::Common,
+                            ResourceState::UnorderedAccess,
+                        ),
+                        Barrier::buffer(
+                            mv_uav,
+                            ResourceState::Common,
+                            ResourceState::UnorderedAccess,
+                        ),
+                    ],
+                )?;
+                initialized_res = true;
+            } else {
+                host.barriers(
+                    cmd,
+                    &[
+                        Barrier::buffer(
+                            srv_buf,
+                            ResourceState::ShaderResource,
+                            ResourceState::CopyDest,
+                        ),
+                        Barrier::buffer(
+                            color_uav,
+                            ResourceState::CopySource,
+                            ResourceState::UnorderedAccess,
+                        ),
+                        Barrier::buffer(
+                            depth_uav,
+                            ResourceState::CopySource,
+                            ResourceState::UnorderedAccess,
+                        ),
+                        Barrier::buffer(
+                            mv_uav,
+                            ResourceState::CopySource,
+                            ResourceState::UnorderedAccess,
+                        ),
+                    ],
+                )?;
+            }
+
+            if pipe.with_srv {
+                host.copy_buffer(
+                    cmd,
+                    &BufferCopy::new(BufferRange::new(srv_upload, 0, srv_size), srv_buf, 0),
+                )?;
+            }
+            host.barriers(
+                cmd,
+                &[Barrier::buffer(
+                    srv_buf,
+                    ResourceState::CopyDest,
+                    ResourceState::ShaderResource,
+                )],
+            )?;
+
+            host.bind_compute_pipeline(cmd, pipe.pso)?;
+            host.set_root_constants(
+                cmd,
+                RootConstants::new(0, &[rw, rh, workload_level.max(1), f_idx as u32]),
+            )?;
+            host.set_root_descriptor(
+                cmd,
+                RootDescriptor {
+                    parameter: 1,
+                    address: host.buffer_address(color_uav)?,
+                    size: max_pixels * 4,
+                },
+            )?;
+            if pipe.extra_uavs >= 2 {
+                host.set_root_descriptor(
+                    cmd,
+                    RootDescriptor {
+                        parameter: 2,
+                        address: host.buffer_address(depth_uav)?,
+                        size: max_pixels * 4,
+                    },
+                )?;
+                host.set_root_descriptor(
+                    cmd,
+                    RootDescriptor {
+                        parameter: 3,
+                        address: host.buffer_address(mv_uav)?,
+                        size: max_pixels * 8,
+                    },
+                )?;
+            }
+            if pipe.with_srv {
+                let srv_slot = 2 + pipe.extra_uavs as u32;
+                host.set_root_descriptor(
+                    cmd,
+                    RootDescriptor {
+                        parameter: srv_slot,
+                        address: host.buffer_address(srv_buf)?,
+                        size: srv_size,
+                    },
+                )?;
+            }
+
+            let gx = rw.div_ceil(8);
+            let gy = rh.div_ceil(8);
+            host.dispatch(cmd, DispatchArgs::new(gx, gy, 1))?;
+
+            host.barriers(
+                cmd,
+                &[
+                    Barrier::buffer(
+                        color_uav,
+                        ResourceState::UnorderedAccess,
+                        ResourceState::CopySource,
+                    ),
+                    Barrier::buffer(
+                        depth_uav,
+                        ResourceState::UnorderedAccess,
+                        ResourceState::CopySource,
+                    ),
+                    Barrier::buffer(
+                        mv_uav,
+                        ResourceState::UnorderedAccess,
+                        ResourceState::CopySource,
+                    ),
+                ],
+            )?;
+
+            host.copy_buffer(
+                cmd,
+                &BufferCopy::new(BufferRange::new(color_uav, 0, r_pixels * 4), color_rb, 0),
+            )?;
+            if pipe.extra_uavs >= 2 {
+                host.copy_buffer(
+                    cmd,
+                    &BufferCopy::new(BufferRange::new(depth_uav, 0, r_pixels * 4), depth_rb, 0),
+                )?;
+                host.copy_buffer(
+                    cmd,
+                    &BufferCopy::new(BufferRange::new(mv_uav, 0, r_pixels * 8), mv_rb, 0),
+                )?;
+            }
+            host.end_command_list(cmd)?;
+
+            fence_val += 1;
+            host.submit(&SubmitDesc::new(&[cmd]).signalling(fence, fence_val))?;
+            host.wait_fence(fence, fence_val, Some(5_000_000_000))?;
+
+            let mut color_rgba = vec![0u8; (r_pixels * 4) as usize];
+            {
+                let mut mapped = host.map_buffer(color_rb, 0, r_pixels * 4)?;
+                mapped.read(0, &mut color_rgba)?;
+                host.unmap_buffer(mapped);
+            }
+
+            if page == BenchPage::Temporal && upscaler_backend != UpscalerBackend::Off {
+                let mut depth_bytes = vec![0u8; (r_pixels * 4) as usize];
+                let mut mv_bytes = vec![0u8; (r_pixels * 8) as usize];
+                {
+                    let mut mapped = host.map_buffer(depth_rb, 0, r_pixels * 4)?;
+                    mapped.read(0, &mut depth_bytes)?;
+                    host.unmap_buffer(mapped);
+                }
+                {
+                    let mut mapped = host.map_buffer(mv_rb, 0, r_pixels * 8)?;
+                    mapped.read(0, &mut mv_bytes)?;
+                    host.unmap_buffer(mapped);
+                }
+                let depth_f32: Vec<f32> = depth_bytes
+                    .chunks_exact(4)
+                    .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                    .collect();
+                let mv_f32: Vec<[f32; 2]> = mv_bytes
+                    .chunks_exact(8)
+                    .map(|c| {
+                        [
+                            f32::from_le_bytes([c[0], c[1], c[2], c[3]]),
+                            f32::from_le_bytes([c[4], c[5], c[6], c[7]]),
+                        ]
+                    })
+                    .collect();
+                let mut out_display = vec![0u8; (BENCH_WIDTH * BENCH_HEIGHT * 4) as usize];
+                upscaler.upscale(
+                    &TemporalInputs {
+                        color_rgba8: &color_rgba,
+                        depth_r32f: &depth_f32,
+                        motion_vectors_rg32f: &mv_f32,
+                        jitter_px: jitter,
+                        render_size: [rw, rh],
+                        display_size: [BENCH_WIDTH, BENCH_HEIGHT],
+                        delta_time_ms: 16.67,
+                        sharpness: 0.35,
+                        reset: f_idx == 0,
+                    },
+                    &mut out_display,
+                )?;
+                final_rgba = out_display;
+            } else {
+                final_rgba = color_rgba;
+            }
+        }
+
+        let elapsed_s = started.elapsed().as_secs_f64().max(1e-6);
+        let avg_frame_ms = (elapsed_s * 1000.0) / frames_per_page as f64;
+        let uncapped_fps = frames_per_page as f64 / elapsed_s;
+        let page_val_errs = validation_errors().saturating_sub(page_baseline_errs);
+        let blake3_hex = encode_hex(blake3::hash(&final_rgba).as_bytes());
+
+        let png_filename = if let Some(dir) = dump_dir {
+            let name = page.png_filename();
+            let png_bytes =
+                encode_rgba_png(BENCH_WIDTH as usize, BENCH_HEIGHT as usize, &final_rgba)?;
+            fs::write(dir.join(name), png_bytes)?;
+            Some(name.to_string())
+        } else {
+            None
+        };
+
+        let status = if page_val_errs == 0 {
+            "PASS".to_string()
+        } else {
+            "FAIL".to_string()
+        };
+
+        page_reports.push(BenchPageReport {
+            page: page.id().to_string(),
+            status,
+            render_size: [rw, rh],
+            display_size: [BENCH_WIDTH, BENCH_HEIGHT],
+            frames: frames_per_page,
+            avg_frame_ms,
+            uncapped_fps,
+            validation_errors: page_val_errs,
+            readback_blake3: blake3_hex,
+            png_filename,
+        });
+    }
+
+    Ok(BenchSuiteReport {
+        schema_version: 1,
+        os: std::env::consts::OS.to_string(),
+        arch: std::env::consts::ARCH.to_string(),
+        adapter_name: adapter.name.clone(),
+        vendor_id: adapter.vendor_id,
+        device_id: adapter.device_id,
+        api_version: format!("{}.{}", dev.api_version.0, dev.api_version.1),
+        driver_version: format!("{}.{}", dev.driver_version.0, dev.driver_version.1),
+        features: BenchFeaturesReport {
+            timeline_fences: features.timeline_fences,
+            dynamic_rendering: features.dynamic_rendering,
+            descriptor_buffers: features.descriptor_buffers,
+            mesh_shaders: features.mesh_shaders,
+            placed_resources: features.placed_resources,
+            fsr4_tier: fsr4_label.to_string(),
+        },
+        pages: page_reports,
+    })
+}
+
+/// CLI entry point for `--bench`.
+pub fn run_bench_cli(
+    page_arg: &str,
+    frames: u64,
+    device: Option<usize>,
+    validation: bool,
+    dump_dir: Option<&Path>,
+    json_report: Option<&Path>,
+) -> Result<()> {
+    let pages: Vec<BenchPage> = if page_arg.eq_ignore_ascii_case("all") {
+        BenchPage::ALL.to_vec()
+    } else {
+        vec![BenchPage::from_cli_str(page_arg)?]
+    };
+
+    let report = run_bench_suite(
+        &pages,
+        frames,
+        device,
+        validation,
+        dump_dir,
+        UpscalerBackend::BuiltInTemporal,
+        UpscalerQuality::Quality,
+        4,
+    )?;
+
+    if let Some(json_path) = json_report {
+        if let Some(parent) = json_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
+        let pretty = serde_json::to_string_pretty(&report)?;
+        fs::write(json_path, pretty)?;
+    }
+
+    for p in &report.pages {
+        println!(
+            "nyxia bench {}: page={} | render={}x{} | display={}x{} | frames={} | avg_ms={:.2} | fps={:.1} | validation_errors={} | blake3={}",
+            p.status,
+            p.page,
+            p.render_size[0],
+            p.render_size[1],
+            p.display_size[0],
+            p.display_size[1],
+            p.frames,
+            p.avg_frame_ms,
+            p.uncapped_fps,
+            p.validation_errors,
+            &p.readback_blake3[..12],
+        );
+    }
+
+    let failed = report
+        .pages
+        .iter()
+        .filter(|p| p.status != "PASS" || p.validation_errors > 0)
+        .count();
+    ensure!(
+        failed == 0,
+        "nyxia bench failed: {failed} page(s) failed or reported Vulkan validation errors"
+    );
+    Ok(())
+}
+
+/// Interactive background session thread for `Nyxia Capability Bench`.
+#[allow(clippy::too_many_arguments)]
+pub fn run_bench_session_thread(
+    device: Option<usize>,
+    validation: bool,
+    frame_sink: Arc<FrameSink>,
+    input_target: Arc<Mutex<Option<Arc<VirtualInput>>>>,
+    logs: Arc<Mutex<Vec<String>>>,
+    state: Arc<Mutex<RuntimeState>>,
+    val_errs: Arc<AtomicUsize>,
+    settings: Arc<Mutex<BenchSessionSettings>>,
+    pause_flag: Arc<AtomicBool>,
+) {
+    let baseline = validation_errors();
+    let res = run_bench_session_inner(
+        device,
+        validation,
+        &frame_sink,
+        &input_target,
+        &logs,
+        &state,
+        &settings,
+        &pause_flag,
+    );
+    let errs = validation_errors().saturating_sub(baseline);
+    val_errs.store(errs, Ordering::Release);
+
+    if let Err(err) = res {
+        logs.lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(format!("Bench session error: {err:#}"));
+        *state.lock().unwrap_or_else(|p| p.into_inner()) = RuntimeState::Failed(format!("{err:#}"));
+    } else {
+        *state.lock().unwrap_or_else(|p| p.into_inner()) = RuntimeState::Stopped;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_bench_session_inner(
+    device: Option<usize>,
+    validation: bool,
+    frame_sink: &Arc<FrameSink>,
+    input_target: &Arc<Mutex<Option<Arc<VirtualInput>>>>,
+    logs: &Arc<Mutex<Vec<String>>>,
+    state: &Arc<Mutex<RuntimeState>>,
+    settings: &Arc<Mutex<BenchSessionSettings>>,
+    pause_flag: &Arc<AtomicBool>,
+) -> Result<()> {
+    let push_log = |msg: String| {
+        let mut g = logs.lock().unwrap_or_else(|p| p.into_inner());
+        if g.len() > 200 {
+            g.remove(0);
+        }
+        g.push(msg);
+    };
+
+    let (vfs, vfs_ok) = open_bench_vfs()?;
+    push_log(format!(
+        "Loaded nyxia-bench.szvd (BLAKE3 verify={})",
+        if vfs_ok { "PASS" } else { "FAIL" }
+    ));
+
+    let vk_ctx = GantryContext::new(validation, device, None)
+        .map_err(|e| anyhow!("Vulkan 1.3 initialization failed: {e}"))?;
+    let host: Arc<dyn HostGpu> =
+        Arc::new(VkHost::new(vk_ctx).map_err(|e| anyhow!("Gantry VkHost creation failed: {e}"))?);
+    let adapter_name = host.adapter_info().name.clone();
+    push_log(format!("GPU adapter ready: {adapter_name}"));
+    *state.lock().unwrap_or_else(|p| p.into_inner()) = RuntimeState::Running { adapter_name };
+
+    let vinput = Arc::new(VirtualInput::new());
+    *input_target.lock().unwrap_or_else(|p| p.into_inner()) = Some(Arc::clone(&vinput));
+
+    let cache = ShaderCache::new();
+    let mut pipelines = Vec::with_capacity(6);
+    for &p in &BenchPage::ALL {
+        pipelines.push((p, create_page_pipeline(&host, &cache, &vfs, p)?));
+    }
+
+    let max_pixels = (BENCH_WIDTH as u64) * (BENCH_HEIGHT as u64);
+    let uav_usage = BufferUsage {
+        copy_source: true,
+        unordered_access: true,
+        ..BufferUsage::NONE
+    };
+    let color_uav = host.create_buffer(
+        &BufferDesc::new(max_pixels * 4, uav_usage).in_memory(MemoryClass::Device),
+    )?;
+    let depth_uav = host.create_buffer(
+        &BufferDesc::new(max_pixels * 4, uav_usage).in_memory(MemoryClass::Device),
+    )?;
+    let mv_uav = host.create_buffer(
+        &BufferDesc::new(max_pixels * 8, uav_usage).in_memory(MemoryClass::Device),
+    )?;
+    let srv_size = 2048u64;
+    let srv_upload = host.create_buffer(
+        &BufferDesc::new(
+            srv_size,
+            BufferUsage {
+                copy_source: true,
+                ..BufferUsage::NONE
+            },
+        )
+        .in_memory(MemoryClass::Upload),
+    )?;
+    let srv_buf = host.create_buffer(
+        &BufferDesc::new(
+            srv_size,
+            BufferUsage {
+                copy_dest: true,
+                shader_read: true,
+                ..BufferUsage::NONE
+            },
+        )
+        .in_memory(MemoryClass::Device),
+    )?;
+    let color_rb = host.create_buffer(
+        &BufferDesc::new(max_pixels * 4, BufferUsage::STAGING).in_memory(MemoryClass::Readback),
+    )?;
+    let depth_rb = host.create_buffer(
+        &BufferDesc::new(max_pixels * 4, BufferUsage::STAGING).in_memory(MemoryClass::Readback),
+    )?;
+    let mv_rb = host.create_buffer(
+        &BufferDesc::new(max_pixels * 8, BufferUsage::STAGING).in_memory(MemoryClass::Readback),
+    )?;
+    let cmd = host.create_command_list(CommandListKind::Compute)?;
+    let fence = host.create_fence(0)?;
+
+    let clock = default_clock();
+    let started = Instant::now();
+    let audio_peak = exercise_io_diagnostics(vfs_ok);
+    let mut active_backend = settings.lock().unwrap_or_else(|p| p.into_inner()).backend;
+    let mut upscaler = create_upscaler(active_backend);
+    let mut frame_idx = 0u64;
+    let mut fence_val = 0u64;
+    let mut initialized_res = false;
+    let mut next_deadline_ns = clock.now_nanos();
+    let mut prev_buttons = 0u32;
+
+    while !frame_sink.is_stop_requested() {
+        if pause_flag.load(Ordering::Acquire) {
+            std::thread::sleep(Duration::from_millis(25));
+            continue;
+        }
+
+        let gp = vinput.gamepad_state(0).unwrap_or_default();
+        let newly_pressed = gp.buttons & !prev_buttons;
+        prev_buttons = gp.buttons;
+
+        {
+            let mut s = settings.lock().unwrap_or_else(|p| p.into_inner());
+            if newly_pressed & 0x0100 != 0 {
+                // LB -> previous page
+                s.active_page = s.active_page.prev();
+            }
+            if newly_pressed & 0x0200 != 0 {
+                // RB -> next page
+                s.active_page = s.active_page.next();
+            }
+            if newly_pressed & 0x0004 != 0 {
+                // D-pad Left -> decrease workload
+                s.workload_level = s.workload_level.saturating_sub(1).max(1);
+            }
+            if newly_pressed & 0x0008 != 0 {
+                // D-pad Right -> increase workload
+                s.workload_level = (s.workload_level + 1).min(16);
+            }
+        }
+
+        let cfg = settings.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        if cfg.backend != active_backend {
+            active_backend = cfg.backend;
+            upscaler = create_upscaler(active_backend);
+        }
+
+        let page = cfg.active_page;
+        let pipe = &pipelines
+            .iter()
+            .find(|(p, _)| *p == page)
+            .expect("all 6 pipelines initialized")
+            .1;
+
+        let [rw, rh] = if page == BenchPage::Temporal && cfg.backend != UpscalerBackend::Off {
+            cfg.quality.render_size([BENCH_WIDTH, BENCH_HEIGHT])
+        } else {
+            [BENCH_WIDTH, BENCH_HEIGHT]
+        };
+        let jitter = if page == BenchPage::Temporal && cfg.backend != UpscalerBackend::Off {
+            Halton23::jitter_for_frame(frame_idx)
+        } else {
+            [0.0, 0.0]
+        };
+
+        if pipe.with_srv {
+            let payload =
+                fill_srv_payload_for_page(page, frame_idx, jitter, &gp, audio_peak, vfs_ok);
+            let mut mapped = host.map_buffer(srv_upload, 0, payload.len() as u64)?;
+            mapped.write(0, &payload)?;
+            host.unmap_buffer(mapped);
+        }
+
+        let r_pixels = (rw as u64) * (rh as u64);
+        host.begin_command_list(cmd)?;
+        if !initialized_res {
+            host.barriers(
+                cmd,
+                &[
+                    Barrier::buffer(color_rb, ResourceState::Common, ResourceState::CopyDest),
+                    Barrier::buffer(depth_rb, ResourceState::Common, ResourceState::CopyDest),
+                    Barrier::buffer(mv_rb, ResourceState::Common, ResourceState::CopyDest),
+                    Barrier::buffer(srv_buf, ResourceState::Common, ResourceState::CopyDest),
+                    Barrier::buffer(
+                        color_uav,
+                        ResourceState::Common,
+                        ResourceState::UnorderedAccess,
+                    ),
+                    Barrier::buffer(
+                        depth_uav,
+                        ResourceState::Common,
+                        ResourceState::UnorderedAccess,
+                    ),
+                    Barrier::buffer(
+                        mv_uav,
+                        ResourceState::Common,
+                        ResourceState::UnorderedAccess,
+                    ),
+                ],
+            )?;
+            initialized_res = true;
+        } else {
+            host.barriers(
+                cmd,
+                &[
+                    Barrier::buffer(
+                        srv_buf,
+                        ResourceState::ShaderResource,
+                        ResourceState::CopyDest,
+                    ),
+                    Barrier::buffer(
+                        color_uav,
+                        ResourceState::CopySource,
+                        ResourceState::UnorderedAccess,
+                    ),
+                    Barrier::buffer(
+                        depth_uav,
+                        ResourceState::CopySource,
+                        ResourceState::UnorderedAccess,
+                    ),
+                    Barrier::buffer(
+                        mv_uav,
+                        ResourceState::CopySource,
+                        ResourceState::UnorderedAccess,
+                    ),
+                ],
+            )?;
+        }
+
+        if pipe.with_srv {
+            host.copy_buffer(
+                cmd,
+                &BufferCopy::new(BufferRange::new(srv_upload, 0, srv_size), srv_buf, 0),
+            )?;
+        }
+        host.barriers(
+            cmd,
+            &[Barrier::buffer(
+                srv_buf,
+                ResourceState::CopyDest,
+                ResourceState::ShaderResource,
+            )],
+        )?;
+
+        host.bind_compute_pipeline(cmd, pipe.pso)?;
+        host.set_root_constants(
+            cmd,
+            RootConstants::new(0, &[rw, rh, cfg.workload_level.max(1), frame_idx as u32]),
+        )?;
+        host.set_root_descriptor(
+            cmd,
+            RootDescriptor {
+                parameter: 1,
+                address: host.buffer_address(color_uav)?,
+                size: max_pixels * 4,
+            },
+        )?;
+        if pipe.extra_uavs >= 2 {
+            host.set_root_descriptor(
+                cmd,
+                RootDescriptor {
+                    parameter: 2,
+                    address: host.buffer_address(depth_uav)?,
+                    size: max_pixels * 4,
+                },
+            )?;
+            host.set_root_descriptor(
+                cmd,
+                RootDescriptor {
+                    parameter: 3,
+                    address: host.buffer_address(mv_uav)?,
+                    size: max_pixels * 8,
+                },
+            )?;
+        }
+        if pipe.with_srv {
+            let srv_slot = 2 + pipe.extra_uavs as u32;
+            host.set_root_descriptor(
+                cmd,
+                RootDescriptor {
+                    parameter: srv_slot,
+                    address: host.buffer_address(srv_buf)?,
+                    size: srv_size,
+                },
+            )?;
+        }
+
+        host.dispatch(cmd, DispatchArgs::new(rw.div_ceil(8), rh.div_ceil(8), 1))?;
+        host.barriers(
+            cmd,
+            &[
+                Barrier::buffer(
+                    color_uav,
+                    ResourceState::UnorderedAccess,
+                    ResourceState::CopySource,
+                ),
+                Barrier::buffer(
+                    depth_uav,
+                    ResourceState::UnorderedAccess,
+                    ResourceState::CopySource,
+                ),
+                Barrier::buffer(
+                    mv_uav,
+                    ResourceState::UnorderedAccess,
+                    ResourceState::CopySource,
+                ),
+            ],
+        )?;
+        host.copy_buffer(
+            cmd,
+            &BufferCopy::new(BufferRange::new(color_uav, 0, r_pixels * 4), color_rb, 0),
+        )?;
+        if pipe.extra_uavs >= 2 {
+            host.copy_buffer(
+                cmd,
+                &BufferCopy::new(BufferRange::new(depth_uav, 0, r_pixels * 4), depth_rb, 0),
+            )?;
+            host.copy_buffer(
+                cmd,
+                &BufferCopy::new(BufferRange::new(mv_uav, 0, r_pixels * 8), mv_rb, 0),
+            )?;
+        }
+        host.end_command_list(cmd)?;
+
+        fence_val += 1;
+        host.submit(&SubmitDesc::new(&[cmd]).signalling(fence, fence_val))?;
+        host.wait_fence(fence, fence_val, Some(5_000_000_000))?;
+
+        let mut color_rgba = vec![0u8; (r_pixels * 4) as usize];
+        {
+            let mut mapped = host.map_buffer(color_rb, 0, r_pixels * 4)?;
+            mapped.read(0, &mut color_rgba)?;
+            host.unmap_buffer(mapped);
+        }
+
+        let display_rgba = if page == BenchPage::Temporal && cfg.backend != UpscalerBackend::Off {
+            let mut depth_bytes = vec![0u8; (r_pixels * 4) as usize];
+            let mut mv_bytes = vec![0u8; (r_pixels * 8) as usize];
+            {
+                let mut mapped = host.map_buffer(depth_rb, 0, r_pixels * 4)?;
+                mapped.read(0, &mut depth_bytes)?;
+                host.unmap_buffer(mapped);
+            }
+            {
+                let mut mapped = host.map_buffer(mv_rb, 0, r_pixels * 8)?;
+                mapped.read(0, &mut mv_bytes)?;
+                host.unmap_buffer(mapped);
+            }
+            let depth_f32: Vec<f32> = depth_bytes
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect();
+            let mv_f32: Vec<[f32; 2]> = mv_bytes
+                .chunks_exact(8)
+                .map(|c| {
+                    [
+                        f32::from_le_bytes([c[0], c[1], c[2], c[3]]),
+                        f32::from_le_bytes([c[4], c[5], c[6], c[7]]),
+                    ]
+                })
+                .collect();
+            let mut out_display = vec![0u8; (BENCH_WIDTH * BENCH_HEIGHT * 4) as usize];
+            upscaler.upscale(
+                &TemporalInputs {
+                    color_rgba8: &color_rgba,
+                    depth_r32f: &depth_f32,
+                    motion_vectors_rg32f: &mv_f32,
+                    jitter_px: jitter,
+                    render_size: [rw, rh],
+                    display_size: [BENCH_WIDTH, BENCH_HEIGHT],
+                    delta_time_ms: 16.67,
+                    sharpness: cfg.sharpness,
+                    reset: frame_idx == 0,
+                },
+                &mut out_display,
+            )?;
+            out_display
+        } else {
+            color_rgba
+        };
+
+        frame_sink.publish(PresentedFrame {
+            frame_index: frame_idx + 1,
+            width: BENCH_WIDTH,
+            height: BENCH_HEIGHT,
+            rgba8: display_rgba,
+            elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+        });
+        frame_idx += 1;
+
+        let interval_ns = cfg.frame_cap.target_interval_ns();
+        if interval_ns > 0 {
+            next_deadline_ns += interval_ns;
+            let now_ns = clock.now_nanos();
+            if next_deadline_ns > now_ns {
+                std::thread::sleep(Duration::from_nanos(next_deadline_ns - now_ns));
+            } else {
+                next_deadline_ns = now_ns;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn all_six_bench_nyxs_shaders_compile_to_spirv_cleanly() {
+        let cache = ShaderCache::new();
+        let shaders = [
+            ("compute", build_bench_compute_nyxs()),
+            ("raster3d", build_bench_raster3d_nyxs()),
+            ("textures", build_bench_textures_nyxs()),
+            ("temporal", build_bench_temporal_nyxs()),
+            ("io", build_bench_io_nyxs()),
+            ("bvh-rt", build_bench_bvh_rt_nyxs()),
+        ];
+        for (name, bytes) in shaders {
+            let spirv = cache
+                .get_or_compile(&bytes, ShaderStage::Compute)
+                .unwrap_or_else(|e| panic!("bench shader '{name}' failed gfx10-spv: {e}"));
+            assert!(
+                spirv.len() > 16,
+                "bench shader '{name}' produced unexpectedly tiny SPIR-V"
+            );
+        }
+    }
+
+    #[test]
+    fn checked_in_nyxia_bench_szvd_opens_and_verifies_cleanly() {
+        let repo_szvd = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("titles")
+            .join(BENCH_SZVD_FILENAME);
+        assert!(
+            repo_szvd.is_file(),
+            "missing checked-in {}",
+            repo_szvd.display()
+        );
+        let reader = SzvdReader::open(&repo_szvd).expect("open checked-in nyxia-bench.szvd");
+        reader
+            .verify()
+            .expect("verify BLAKE3 Merkle tree of checked-in nyxia-bench.szvd");
+        assert!(reader.stat("MicrosoftGame.config").is_ok());
+        assert!(reader.stat("assets/cover.png").is_ok());
+        assert!(reader.stat("nyxia-bench.exe").is_ok());
+        for page in BenchPage::ALL {
+            assert!(
+                reader.stat(page.nyxs_path()).is_ok(),
+                "missing shader {} in nyxia-bench.szvd",
+                page.nyxs_path()
+            );
+        }
+    }
+
+    #[test]
+    fn bench_report_json_and_markdown_are_privacy_safe() {
+        let report = BenchSuiteReport {
+            schema_version: 1,
+            os: "windows".to_string(),
+            arch: "x86_64".to_string(),
+            adapter_name: "AMD Radeon RX 7900 XTX".to_string(),
+            vendor_id: 0x1002,
+            device_id: 0x744C,
+            api_version: "1.3".to_string(),
+            driver_version: "24.1".to_string(),
+            features: BenchFeaturesReport {
+                timeline_fences: true,
+                dynamic_rendering: true,
+                descriptor_buffers: true,
+                mesh_shaders: false,
+                placed_resources: true,
+                fsr4_tier: "INT8 Compute".to_string(),
+            },
+            pages: vec![BenchPageReport {
+                page: "bvh-rt".to_string(),
+                status: "PASS".to_string(),
+                render_size: [256, 256],
+                display_size: [256, 256],
+                frames: 1,
+                avg_frame_ms: 0.42,
+                uncapped_fps: 2380.9,
+                validation_errors: 0,
+                readback_blake3: "0123456789abcdef0123456789abcdef".to_string(),
+                png_filename: Some("bench_bvh_rt.png".to_string()),
+            }],
+        };
+        let json = serde_json::to_string_pretty(&report).unwrap();
+        let md = report.to_markdown();
+        for text in [&json, &md] {
+            assert!(!text.contains(":\\"));
+            assert!(!text.contains(concat!("/", "Users", "/")));
+            assert!(!text.contains(concat!("/", "home", "/")));
+        }
+        assert!(md.contains("AMD Radeon RX 7900 XTX"));
+        assert!(md.contains("| `bvh-rt` | PASS | 256x256 |"));
+    }
+}

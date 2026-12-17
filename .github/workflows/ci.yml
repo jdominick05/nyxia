@@ -99,6 +99,7 @@ jobs:
           mkdir -p target/homebrew-actual
           cargo run --release -p nyxia-app -- --homebrew-demo --validation --dump-png target/homebrew-actual/homebrew_d3d12.png
           cargo run --release -p nyxia-app -- --homebrew-3d-demo --validation --dump-png target/homebrew-actual/homebrew_3d_temporal.png
+          cargo run --release -p nyxia-app -- --bench --page all --frames 1 --validation --dump-dir target/homebrew-actual --json-report target/homebrew-actual/bench_report.json
           python3 -I tools/visual_check.py --golden-dir tests/golden-gpu --actual-dir target/homebrew-actual --diff-dir target/visual-diffs --max-delta 2 --max-mean-delta 0.25
       - name: Run headless UI visual PNG regression gate
         run: |

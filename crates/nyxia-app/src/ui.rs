@@ -17,6 +17,7 @@ use nyxia_os::GamepadState;
 use nyxia_vfs::{SzvdOptions, TitleVfs, VfsDirEntry, VfsNodeKind};
 
 use crate::artwork::{self, DecodedArt};
+use crate::bench::{BenchPage, BenchSessionSettings, BenchSuiteReport};
 use crate::config::{
     self, ConfigStorageStatus, LibraryViewMode, NyxiaConfig, default_thread_count,
     resolve_portable_config_path,
@@ -116,6 +117,11 @@ pub struct NyxiaApp {
     pub library_scanning: bool,
     pub smoke_running: bool,
     pub smoke_status: Option<Result<SmokeReport, String>>,
+    pub bundled_bench_path: Option<PathBuf>,
+    pub bench_report: Option<BenchSuiteReport>,
+    pub bench_report_status: Option<Result<String, String>>,
+    pub bench_report_running: bool,
+    bench_report_rx: Option<std::sync::mpsc::Receiver<Result<BenchSuiteReport, String>>>,
 
     // Deterministic capture mode disables background probing/timers for golden PNGs.
     deterministic: bool,
@@ -141,9 +147,16 @@ impl NyxiaApp {
 
         let mut jobs = JobManager::new();
         jobs.probe_devices_async();
-        let library_scanning = !config.library_dirs.is_empty() || !config.library_files.is_empty();
+        let bundled_bench_path = crate::bench::resolve_or_materialize_bench_szvd().ok();
+        let mut scan_files = config.library_files.clone();
+        if let Some(bench_path) = &bundled_bench_path
+            && !scan_files.iter().any(|p| p == bench_path)
+        {
+            scan_files.push(bench_path.clone());
+        }
+        let library_scanning = !config.library_dirs.is_empty() || !scan_files.is_empty();
         if library_scanning {
-            jobs.scan_library_async(config.library_dirs.clone(), config.library_files.clone());
+            jobs.scan_library_async(config.library_dirs.clone(), scan_files);
         }
 
         Self {
@@ -192,6 +205,11 @@ impl NyxiaApp {
             library_scanning,
             smoke_running: false,
             smoke_status: None,
+            bundled_bench_path,
+            bench_report: None,
+            bench_report_status: None,
+            bench_report_running: false,
+            bench_report_rx: None,
             deterministic: false,
         }
     }
@@ -301,6 +319,11 @@ impl NyxiaApp {
             library_scanning: false,
             smoke_running: false,
             smoke_status,
+            bundled_bench_path: None,
+            bench_report: None,
+            bench_report_status: None,
+            bench_report_running: false,
+            bench_report_rx: None,
             deterministic: true,
             applied_theme: None,
         }
@@ -487,10 +510,14 @@ impl NyxiaApp {
             return;
         }
         self.library_scanning = true;
-        self.jobs.scan_library_async(
-            self.config.library_dirs.clone(),
-            self.config.library_files.clone(),
-        );
+        let mut scan_files = self.config.library_files.clone();
+        if let Some(bench_path) = &self.bundled_bench_path
+            && !scan_files.iter().any(|p| p == bench_path)
+        {
+            scan_files.push(bench_path.clone());
+        }
+        self.jobs
+            .scan_library_async(self.config.library_dirs.clone(), scan_files);
     }
 
     fn persist_config(&mut self) {
@@ -2985,7 +3012,36 @@ impl NyxiaApp {
         ));
     }
 
+    fn start_bench(&mut self) {
+        if let Some(mut prev) = self.launch_session.take() {
+            prev.stop();
+        }
+        self.viewport_texture = None;
+        self.last_frame_index = None;
+        self.viewport_fps_ema = 0.0;
+        self.last_frame_instant = None;
+        let settings = Arc::new(std::sync::Mutex::new(BenchSessionSettings {
+            active_page: BenchPage::Compute,
+            workload_level: 4,
+            backend: self.config.upscaler_backend,
+            quality: self.config.upscaler_quality,
+            sharpness: self.config.upscaler_sharpness,
+            frame_cap: self.config.frame_cap_mode,
+        }));
+        self.launch_session = Some(LaunchSession::start_bench(
+            Some(self.config.selected_device),
+            true,
+            settings,
+        ));
+    }
+
     fn start_title_launch(&mut self, entry: LibraryEntry) {
+        if crate::bench::is_bench_szvd_path(&entry.path)
+            || entry.display_name == crate::bench::BENCH_DISPLAY_TITLE
+        {
+            self.start_bench();
+            return;
+        }
         if let Some(mut prev) = self.launch_session.take() {
             prev.stop();
         }
@@ -3009,12 +3065,61 @@ impl NyxiaApp {
 
         ctx.request_repaint_after(Duration::from_millis(16));
 
+        // Poll background Hardware Report runner if active
+        if let Some(rx) = &self.bench_report_rx
+            && let Ok(res) = rx.try_recv()
+        {
+            self.bench_report_running = false;
+            self.bench_report_rx = None;
+            if let Some(paused) = &session.bench_paused {
+                paused.store(false, Ordering::Release);
+            }
+            match res {
+                Ok(report) => {
+                    let md = report.to_markdown();
+                    let copied = arboard::Clipboard::new()
+                        .and_then(|mut cb| cb.set_text(md.clone()))
+                        .is_ok();
+                    ctx.copy_text(md);
+                    self.bench_report = Some(report);
+                    self.bench_report_status = Some(Ok(if copied {
+                        "Hardware report copied to clipboard!".to_string()
+                    } else {
+                        "Hardware report generated (click Copy if clipboard blocked)".to_string()
+                    }));
+                }
+                Err(err) => {
+                    self.bench_report_status = Some(Err(err));
+                }
+            }
+        }
+
         // Keyboard -> VirtualInput gamepad forwarding & Esc to stop
         let mut stop_clicked = false;
         let mut buttons: u32 = 0;
+        let mut direct_page: Option<BenchPage> = None;
         ctx.input(|i| {
             if i.key_pressed(egui::Key::Escape) {
                 stop_clicked = true;
+            }
+            if i.key_pressed(egui::Key::Q) {
+                buttons |= 0x0100; // LB
+            }
+            if i.key_pressed(egui::Key::E) {
+                buttons |= 0x0200; // RB
+            }
+            if i.key_pressed(egui::Key::Num1) {
+                direct_page = Some(BenchPage::Compute);
+            } else if i.key_pressed(egui::Key::Num2) {
+                direct_page = Some(BenchPage::Raster3d);
+            } else if i.key_pressed(egui::Key::Num3) {
+                direct_page = Some(BenchPage::Textures);
+            } else if i.key_pressed(egui::Key::Num4) {
+                direct_page = Some(BenchPage::Temporal);
+            } else if i.key_pressed(egui::Key::Num5) {
+                direct_page = Some(BenchPage::Io);
+            } else if i.key_pressed(egui::Key::Num6) {
+                direct_page = Some(BenchPage::BvhRt);
             }
             if i.key_down(egui::Key::ArrowUp) || i.key_down(egui::Key::W) {
                 buttons |= 0x0001;
@@ -3035,6 +3140,14 @@ impl NyxiaApp {
                 buttons |= 0x0010; // Start
             }
         });
+        if let Some(p) = direct_page
+            && let Some(bench_cfg) = &session.bench_settings
+        {
+            bench_cfg
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .active_page = p;
+        }
         session.set_gamepad_state(GamepadState {
             connected: true,
             buttons,
@@ -3126,6 +3239,15 @@ impl NyxiaApp {
                             false,
                         );
                     }
+                    if let Some(bench_cfg) = &session.bench_settings {
+                        let cfg = bench_cfg.lock().unwrap_or_else(|p| p.into_inner()).clone();
+                        status_pill(
+                            ui,
+                            palette,
+                            &format!("{} · Workload {}", cfg.active_page.title(), cfg.workload_level),
+                            false,
+                        );
+                    }
                     status_pill(ui, palette, &format!("Frames: {frame_count}"), false);
                     status_pill(
                         ui,
@@ -3152,6 +3274,76 @@ impl NyxiaApp {
                         val_errs > 0,
                     );
                 });
+
+                if let Some(bench_cfg) = &session.bench_settings {
+                    ui.add_space(6.0);
+                    let mut active_page = bench_cfg
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .active_page;
+                    let mut run_all_clicked = false;
+                    ui.horizontal_wrapped(|ui| {
+                        for page in BenchPage::ALL {
+                            let active = active_page == page;
+                            let btn = if active {
+                                accent_button(page.short_label(), palette).small()
+                            } else {
+                                theme::animated_button(page.short_label(), palette).small()
+                            };
+                            if ui.add(btn).clicked() {
+                                active_page = page;
+                                bench_cfg
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .active_page = page;
+                            }
+                        }
+                        let run_label = if self.bench_report_running {
+                            "Running All 6..."
+                        } else {
+                            "Run All 6 & Copy Hardware Report"
+                        };
+                        if ui
+                            .add_enabled(
+                                !self.bench_report_running,
+                                accent_button(run_label, palette).small(),
+                            )
+                            .clicked()
+                        {
+                            run_all_clicked = true;
+                        }
+                    });
+                    if run_all_clicked {
+                        self.bench_report_running = true;
+                        self.bench_report_status = None;
+                        if let Some(paused) = &session.bench_paused {
+                            paused.store(true, Ordering::Release);
+                        }
+                        let (tx, rx) = std::sync::mpsc::channel();
+                        self.bench_report_rx = Some(rx);
+                        let dev = Some(self.config.selected_device);
+                        let backend = self.config.upscaler_backend;
+                        let quality = self.config.upscaler_quality;
+                        let workload = bench_cfg
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .workload_level;
+                        std::thread::spawn(move || {
+                            let res = crate::bench::run_bench_suite(
+                                &BenchPage::ALL,
+                                1,
+                                dev,
+                                true,
+                                None,
+                                backend,
+                                quality,
+                                workload,
+                            )
+                            .map_err(|e| format!("{e:#}"));
+                            let _ = tx.send(res);
+                        });
+                    }
+                }
 
                 ui.add_space(8.0);
 
@@ -3264,6 +3456,77 @@ impl NyxiaApp {
                         self.show_runtime_logs = !self.show_runtime_logs;
                     }
                 });
+
+                if let Some(status) = &self.bench_report_status {
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        let (msg, color) = match status {
+                            Ok(m) => (m.as_str(), palette.badge_ok_fg),
+                            Err(e) => (e.as_str(), palette.badge_warn_fg),
+                        };
+                        ui.label(RichText::new(msg).size(11.5).color(color));
+                        ui.hyperlink_to(
+                            "Open Hardware Issue",
+                            "https://github.com/jdominick05/nyxia/issues/new?template=hardware_report.yml",
+                        );
+                    });
+                }
+
+                if let Some(report) = &self.bench_report {
+                    ui.add_space(6.0);
+                    theme::card_frame(palette).show(ui, |ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "Hardware Report — {} ({} / {})",
+                                report.adapter_name, report.os, report.arch
+                            ))
+                            .size(12.0)
+                            .strong()
+                            .color(palette.text_primary),
+                        );
+                        ui.add_space(4.0);
+                        egui::Grid::new("bench_report_grid")
+                            .striped(true)
+                            .spacing([12.0, 3.0])
+                            .show(ui, |ui| {
+                                for hdr in ["Page", "Status", "Avg ms", "FPS", "Val Err", "BLAKE3"] {
+                                    ui.label(
+                                        RichText::new(hdr)
+                                            .size(11.0)
+                                            .strong()
+                                            .color(palette.text_muted),
+                                    );
+                                }
+                                ui.end_row();
+                                for p in &report.pages {
+                                    ui.label(RichText::new(&p.page).size(11.0));
+                                    ui.label(
+                                        RichText::new(&p.status).size(11.0).color(
+                                            if p.status == "PASS" {
+                                                palette.badge_ok_fg
+                                            } else {
+                                                palette.badge_warn_fg
+                                            },
+                                        ),
+                                    );
+                                    ui.label(
+                                        RichText::new(format!("{:.2}", p.avg_frame_ms)).size(11.0),
+                                    );
+                                    ui.label(
+                                        RichText::new(format!("{:.1}", p.uncapped_fps)).size(11.0),
+                                    );
+                                    ui.label(
+                                        RichText::new(format!("{}", p.validation_errors))
+                                            .size(11.0),
+                                    );
+                                    let short_h =
+                                        &p.readback_blake3[..p.readback_blake3.len().min(12)];
+                                    ui.label(RichText::new(short_h).size(11.0));
+                                    ui.end_row();
+                                }
+                            });
+                    });
+                }
 
                 if self.show_runtime_logs {
                     ui.add_space(6.0);
