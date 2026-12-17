@@ -13,6 +13,15 @@ use crate::com::{
     ComImpl, ComObject, ComPtr, E_INVALIDARG, E_NOTIMPL, GUID, HRESULT, IID_ID3D12DEVICE_CHILD,
     IID_ID3D12OBJECT, IID_ID3D12ROOT_SIGNATURE, IUnknownVtbl, S_OK, unknown_vtbl,
 };
+use crate::types::{
+    D3D_ROOT_SIGNATURE_VERSION_1_0, D3D_ROOT_SIGNATURE_VERSION_1_1,
+    D3D12_DESCRIPTOR_RANGE_TYPE_CBV, D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER,
+    D3D12_DESCRIPTOR_RANGE_TYPE_SRV, D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
+    D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS, D3D12_ROOT_PARAMETER_TYPE_CBV,
+    D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE, D3D12_ROOT_PARAMETER_TYPE_SRV,
+    D3D12_ROOT_PARAMETER_TYPE_UAV, D3D12_ROOT_SIGNATURE_DESC, D3D12_SAMPLER_DESC,
+    D3D12_STATIC_SAMPLER_DESC, D3D12_VERSIONED_ROOT_SIGNATURE_DESC, d3d12_sampler_to_gantry,
+};
 
 /// Magic bytes for clean-room serialized root signature blobs (`"NYRS"`).
 pub const NYRS_MAGIC: [u8; 4] = *b"NYRS";
@@ -490,4 +499,298 @@ unsafe extern "win64" fn stub_get_device(
         unsafe { *ppv = std::ptr::null_mut() };
     }
     E_INVALIDARG
+}
+
+fn range_type_to_kind(range_type: u32) -> Result<DescriptorKind, (HRESULT, String)> {
+    match range_type {
+        D3D12_DESCRIPTOR_RANGE_TYPE_SRV => Ok(DescriptorKind::ShaderResourceView),
+        D3D12_DESCRIPTOR_RANGE_TYPE_UAV => Ok(DescriptorKind::UnorderedAccessView),
+        D3D12_DESCRIPTOR_RANGE_TYPE_CBV => Ok(DescriptorKind::ConstantBufferView),
+        D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER => Ok(DescriptorKind::Sampler),
+        other => Err((
+            E_INVALIDARG,
+            format!("unsupported descriptor range type: {other}"),
+        )),
+    }
+}
+
+fn convert_static_samplers(
+    num: u32,
+    ptr: *const D3D12_STATIC_SAMPLER_DESC,
+) -> Result<Vec<StaticSampler>, (HRESULT, String)> {
+    if num == 0 {
+        return Ok(Vec::new());
+    }
+    if ptr.is_null() {
+        return Err((
+            E_INVALIDARG,
+            "num_static_samplers > 0 with null p_static_samplers".to_owned(),
+        ));
+    }
+    // SAFETY: Caller guarantees `num` valid `D3D12_STATIC_SAMPLER_DESC` elements at `ptr`.
+    let slice = unsafe { std::slice::from_raw_parts(ptr, num as usize) };
+    let mut out = Vec::with_capacity(slice.len());
+    for s in slice {
+        let border_color = match s.border_color {
+            1 => [0.0, 0.0, 0.0, 1.0],
+            2 => [1.0, 1.0, 1.0, 1.0],
+            _ => [0.0, 0.0, 0.0, 0.0],
+        };
+        let sampler_desc = D3D12_SAMPLER_DESC {
+            filter: s.filter,
+            address_u: s.address_u,
+            address_v: s.address_v,
+            address_w: s.address_w,
+            mip_lod_bias: s.mip_lod_bias,
+            max_anisotropy: s.max_anisotropy,
+            comparison_func: s.comparison_func,
+            border_color,
+            min_lod: s.min_lod,
+            max_lod: s.max_lod,
+        };
+        out.push(StaticSampler {
+            shader_register: s.shader_register,
+            register_space: s.register_space,
+            desc: d3d12_sampler_to_gantry(&sampler_desc),
+        });
+    }
+    Ok(out)
+}
+
+/// Serialize a [`D3D12_ROOT_SIGNATURE_DESC`] into Nyxia's `NYRS` binary format.
+///
+/// # Safety
+/// Pointer fields in `desc` (`p_parameters`, `p_static_samplers`, and nested
+/// `p_descriptor_ranges`) must be valid for their declared counts when non-zero.
+pub unsafe fn serialize_root_signature_desc(
+    desc: &D3D12_ROOT_SIGNATURE_DESC,
+) -> Result<Vec<u8>, (HRESULT, String)> {
+    let mut parameters = Vec::with_capacity(desc.num_parameters as usize);
+    if desc.num_parameters > 0 {
+        if desc.p_parameters.is_null() {
+            return Err((
+                E_INVALIDARG,
+                "num_parameters > 0 with null p_parameters".to_owned(),
+            ));
+        }
+        // SAFETY: Checked non-null; caller guarantees `num_parameters` elements.
+        let params =
+            unsafe { std::slice::from_raw_parts(desc.p_parameters, desc.num_parameters as usize) };
+        for p in params {
+            let meta = match p.parameter_type {
+                D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE => {
+                    // SAFETY: `parameter_type == DESCRIPTOR_TABLE` selects `u.descriptor_table`.
+                    let tbl = unsafe { p.u.descriptor_table };
+                    let mut ranges = Vec::with_capacity(tbl.num_descriptor_ranges as usize);
+                    let mut base_reg = 0u32;
+                    let mut reg_space = 0u32;
+                    if tbl.num_descriptor_ranges > 0 {
+                        if tbl.p_descriptor_ranges.is_null() {
+                            return Err((
+                                E_INVALIDARG,
+                                "num_descriptor_ranges > 0 with null p_descriptor_ranges"
+                                    .to_owned(),
+                            ));
+                        }
+                        // SAFETY: Checked non-null; caller guarantees `num_descriptor_ranges` elements.
+                        let raw_ranges = unsafe {
+                            std::slice::from_raw_parts(
+                                tbl.p_descriptor_ranges,
+                                tbl.num_descriptor_ranges as usize,
+                            )
+                        };
+                        if let Some(first) = raw_ranges.first() {
+                            base_reg = first.base_shader_register;
+                            reg_space = first.register_space;
+                        }
+                        for r in raw_ranges {
+                            ranges.push(TableRange {
+                                kind: range_type_to_kind(r.range_type)?,
+                                count: r.num_descriptors,
+                            });
+                        }
+                    }
+                    RootParamMeta::Table {
+                        shader_register: base_reg,
+                        register_space: reg_space,
+                        ranges,
+                    }
+                }
+                D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS => {
+                    // SAFETY: `parameter_type == 32BIT_CONSTANTS` selects `u.constants`.
+                    let c = unsafe { p.u.constants };
+                    RootParamMeta::Constants {
+                        shader_register: c.shader_register,
+                        register_space: c.register_space,
+                        dword_count: c.num_32bit_values,
+                    }
+                }
+                D3D12_ROOT_PARAMETER_TYPE_CBV => {
+                    // SAFETY: `parameter_type == CBV` selects `u.descriptor`.
+                    let d = unsafe { p.u.descriptor };
+                    RootParamMeta::Cbv {
+                        shader_register: d.shader_register,
+                        register_space: d.register_space,
+                    }
+                }
+                D3D12_ROOT_PARAMETER_TYPE_SRV => {
+                    // SAFETY: `parameter_type == SRV` selects `u.descriptor`.
+                    let d = unsafe { p.u.descriptor };
+                    RootParamMeta::Srv {
+                        shader_register: d.shader_register,
+                        register_space: d.register_space,
+                    }
+                }
+                D3D12_ROOT_PARAMETER_TYPE_UAV => {
+                    // SAFETY: `parameter_type == UAV` selects `u.descriptor`.
+                    let d = unsafe { p.u.descriptor };
+                    RootParamMeta::Uav {
+                        shader_register: d.shader_register,
+                        register_space: d.register_space,
+                    }
+                }
+                other => {
+                    return Err((
+                        E_INVALIDARG,
+                        format!("unsupported root parameter type: {other}"),
+                    ));
+                }
+            };
+            parameters.push(meta);
+        }
+    }
+
+    let static_samplers =
+        convert_static_samplers(desc.num_static_samplers, desc.p_static_samplers)?;
+    let nyrs = NyrsRootSignature {
+        parameters,
+        static_samplers,
+    };
+    Ok(nyrs.encode())
+}
+
+/// Serialize a [`D3D12_VERSIONED_ROOT_SIGNATURE_DESC`] into Nyxia's `NYRS` binary format.
+///
+/// # Safety
+/// Pointer fields in `desc` must be valid for their declared counts when non-zero.
+pub unsafe fn serialize_versioned_root_signature_desc(
+    desc: &D3D12_VERSIONED_ROOT_SIGNATURE_DESC,
+) -> Result<Vec<u8>, (HRESULT, String)> {
+    match desc.version {
+        D3D_ROOT_SIGNATURE_VERSION_1_0 => {
+            // SAFETY: `version == 1.0` selects `u.desc_1_0`.
+            let d = unsafe { &desc.u.desc_1_0 };
+            unsafe { serialize_root_signature_desc(d) }
+        }
+        D3D_ROOT_SIGNATURE_VERSION_1_1 => {
+            // SAFETY: `version == 1.1` selects `u.desc_1_1`.
+            let d = unsafe { &desc.u.desc_1_1 };
+            let mut parameters = Vec::with_capacity(d.num_parameters as usize);
+            if d.num_parameters > 0 {
+                if d.p_parameters.is_null() {
+                    return Err((
+                        E_INVALIDARG,
+                        "num_parameters > 0 with null p_parameters".to_owned(),
+                    ));
+                }
+                // SAFETY: Checked non-null; caller guarantees `num_parameters` elements.
+                let params = unsafe {
+                    std::slice::from_raw_parts(d.p_parameters, d.num_parameters as usize)
+                };
+                for p in params {
+                    let meta = match p.parameter_type {
+                        D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE => {
+                            // SAFETY: `parameter_type == DESCRIPTOR_TABLE` selects `u.descriptor_table`.
+                            let tbl = unsafe { p.u.descriptor_table };
+                            let mut ranges = Vec::with_capacity(tbl.num_descriptor_ranges as usize);
+                            let mut base_reg = 0u32;
+                            let mut reg_space = 0u32;
+                            if tbl.num_descriptor_ranges > 0 {
+                                if tbl.p_descriptor_ranges.is_null() {
+                                    return Err((
+                                        E_INVALIDARG,
+                                        "num_descriptor_ranges > 0 with null p_descriptor_ranges"
+                                            .to_owned(),
+                                    ));
+                                }
+                                // SAFETY: Checked non-null.
+                                let raw_ranges = unsafe {
+                                    std::slice::from_raw_parts(
+                                        tbl.p_descriptor_ranges,
+                                        tbl.num_descriptor_ranges as usize,
+                                    )
+                                };
+                                if let Some(first) = raw_ranges.first() {
+                                    base_reg = first.base_shader_register;
+                                    reg_space = first.register_space;
+                                }
+                                for r in raw_ranges {
+                                    ranges.push(TableRange {
+                                        kind: range_type_to_kind(r.range_type)?,
+                                        count: r.num_descriptors,
+                                    });
+                                }
+                            }
+                            RootParamMeta::Table {
+                                shader_register: base_reg,
+                                register_space: reg_space,
+                                ranges,
+                            }
+                        }
+                        D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS => {
+                            // SAFETY: `parameter_type == 32BIT_CONSTANTS` selects `u.constants`.
+                            let c = unsafe { p.u.constants };
+                            RootParamMeta::Constants {
+                                shader_register: c.shader_register,
+                                register_space: c.register_space,
+                                dword_count: c.num_32bit_values,
+                            }
+                        }
+                        D3D12_ROOT_PARAMETER_TYPE_CBV => {
+                            // SAFETY: `parameter_type == CBV` selects `u.descriptor`.
+                            let rd = unsafe { p.u.descriptor };
+                            RootParamMeta::Cbv {
+                                shader_register: rd.shader_register,
+                                register_space: rd.register_space,
+                            }
+                        }
+                        D3D12_ROOT_PARAMETER_TYPE_SRV => {
+                            // SAFETY: `parameter_type == SRV` selects `u.descriptor`.
+                            let rd = unsafe { p.u.descriptor };
+                            RootParamMeta::Srv {
+                                shader_register: rd.shader_register,
+                                register_space: rd.register_space,
+                            }
+                        }
+                        D3D12_ROOT_PARAMETER_TYPE_UAV => {
+                            // SAFETY: `parameter_type == UAV` selects `u.descriptor`.
+                            let rd = unsafe { p.u.descriptor };
+                            RootParamMeta::Uav {
+                                shader_register: rd.shader_register,
+                                register_space: rd.register_space,
+                            }
+                        }
+                        other => {
+                            return Err((
+                                E_INVALIDARG,
+                                format!("unsupported root parameter type: {other}"),
+                            ));
+                        }
+                    };
+                    parameters.push(meta);
+                }
+            }
+            let static_samplers =
+                convert_static_samplers(d.num_static_samplers, d.p_static_samplers)?;
+            Ok(NyrsRootSignature {
+                parameters,
+                static_samplers,
+            }
+            .encode())
+        }
+        other => Err((
+            E_INVALIDARG,
+            format!("unsupported root signature version: {other}"),
+        )),
+    }
 }

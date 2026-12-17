@@ -137,7 +137,7 @@ impl LoadedImage {
         let ptr = self.entry_point_ptr();
         // SAFETY: caller guarantees `entry_point_ptr()` points to valid executable Win64 code.
         let entry: unsafe extern "win64" fn(u64) -> u64 = unsafe { std::mem::transmute(ptr) };
-        Ok(unsafe { entry(arg) })
+        Ok(crate::kernel::run_guest_entry(|| unsafe { entry(arg) }))
     }
 
     /// Execute a mapped DLL's `DllMain(hinstDLL, fdwReason, lpvReserved)` entry point.
@@ -157,7 +157,10 @@ impl LoadedImage {
         // SAFETY: caller guarantees `entry_point_ptr()` points to valid executable Win64 DllMain code.
         let dll_main: unsafe extern "win64" fn(usize, u32, usize) -> i32 =
             unsafe { std::mem::transmute(ptr) };
-        Ok(unsafe { dll_main(self.base(), reason, reserved) } != 0)
+        let rc = crate::kernel::run_guest_entry(|| {
+            u64::from(unsafe { dll_main(self.base(), reason, reserved) } != 0)
+        });
+        Ok(rc != 0)
     }
 
     /// Collect validated static PE TLS callback addresses from `IMAGE_TLS_DIRECTORY64`.

@@ -77,31 +77,22 @@ fn dxgi_factory_adapter_swapchain_and_export_table_on_mock_host() {
 
     // Verify export table entries match the Win64 thunks.
     let table = d3d12_export_table();
-    assert_eq!(table.len(), 3);
-    assert_eq!(
-        table[0],
-        (
-            "d3d12.dll",
-            "D3D12CreateDevice",
-            win64_d3d12_create_device as *const () as usize
-        )
-    );
-    assert_eq!(
-        table[1],
-        (
-            "dxgi.dll",
-            "CreateDXGIFactory1",
-            win64_create_dxgi_factory1 as *const () as usize
-        )
-    );
-    assert_eq!(
-        table[2],
-        (
-            "dxgi.dll",
-            "CreateDXGIFactory2",
-            win64_create_dxgi_factory2 as *const () as usize
-        )
-    );
+    assert_eq!(table.len(), 6);
+    assert!(table.contains(&(
+        "d3d12.dll",
+        "D3D12CreateDevice",
+        win64_d3d12_create_device as *const () as usize
+    )));
+    assert!(table.contains(&(
+        "dxgi.dll",
+        "CreateDXGIFactory1",
+        win64_create_dxgi_factory1 as *const () as usize
+    )));
+    assert!(table.contains(&(
+        "dxgi.dll",
+        "CreateDXGIFactory2",
+        win64_create_dxgi_factory2 as *const () as usize
+    )));
 
     unsafe {
         let mut dev_ptr: *mut c_void = std::ptr::null_mut();

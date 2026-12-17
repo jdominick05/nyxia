@@ -1117,3 +1117,201 @@ fn direct_list_preserves_root_state_across_segment_switches_and_topology() {
         com_release(rs_ptr);
     }
 }
+
+#[test]
+fn d3d12_blob_serialize_root_sig_and_placed_fallback_on_mock() {
+    use nyxia_d3d12::blob::ID3DBlob;
+    use nyxia_d3d12::com::{E_NOTIMPL, IID_ID3DBLOB};
+    use nyxia_d3d12::types::{
+        D3D_ROOT_SIGNATURE_VERSION_1_0, D3D_ROOT_SIGNATURE_VERSION_1_1, D3D12_DESCRIPTOR_RANGE,
+        D3D12_DESCRIPTOR_RANGE_TYPE_SRV, D3D12_HEAP_DESC, D3D12_ROOT_CONSTANTS,
+        D3D12_ROOT_DESCRIPTOR, D3D12_ROOT_DESCRIPTOR_TABLE, D3D12_ROOT_PARAMETER,
+        D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS, D3D12_ROOT_PARAMETER_TYPE_CBV,
+        D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE, D3D12_ROOT_PARAMETER_UNION,
+        D3D12_ROOT_SIGNATURE_DESC, D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT,
+        D3D12_SHADER_VISIBILITY_ALL, D3D12_STATIC_SAMPLER_DESC,
+        D3D12_VERSIONED_ROOT_SIGNATURE_DESC, D3D12_VERSIONED_ROOT_SIGNATURE_DESC_UNION,
+    };
+    use nyxia_d3d12::{
+        win64_d3d12_get_debug_interface, win64_d3d12_serialize_root_signature,
+        win64_d3d12_serialize_versioned_root_signature,
+    };
+
+    let host: Arc<dyn HostGpu> = Arc::new(MockHost::new());
+    let dev = create_device(Arc::clone(&host));
+
+    unsafe {
+        // 1. D3D12GetDebugInterface returns E_NOINTERFACE cleanly
+        let mut dbg_ptr: *mut c_void = 1usize as *mut c_void;
+        assert_eq!(
+            win64_d3d12_get_debug_interface(&IID_ID3D12DEVICE, &mut dbg_ptr),
+            E_NOINTERFACE
+        );
+        assert!(dbg_ptr.is_null());
+
+        // 2. D3D12SerializeRootSignature + ID3DBlob + CreateRootSignature
+        let range = D3D12_DESCRIPTOR_RANGE {
+            range_type: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+            num_descriptors: 1,
+            base_shader_register: 0,
+            register_space: 0,
+            offset_in_descriptors_from_table_start: 0,
+        };
+        let params = [
+            D3D12_ROOT_PARAMETER {
+                parameter_type: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+                u: D3D12_ROOT_PARAMETER_UNION {
+                    constants: D3D12_ROOT_CONSTANTS {
+                        shader_register: 0,
+                        register_space: 0,
+                        num_32bit_values: 4,
+                    },
+                },
+                shader_visibility: D3D12_SHADER_VISIBILITY_ALL,
+            },
+            D3D12_ROOT_PARAMETER {
+                parameter_type: D3D12_ROOT_PARAMETER_TYPE_CBV,
+                u: D3D12_ROOT_PARAMETER_UNION {
+                    descriptor: D3D12_ROOT_DESCRIPTOR {
+                        shader_register: 1,
+                        register_space: 0,
+                    },
+                },
+                shader_visibility: D3D12_SHADER_VISIBILITY_ALL,
+            },
+            D3D12_ROOT_PARAMETER {
+                parameter_type: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                u: D3D12_ROOT_PARAMETER_UNION {
+                    descriptor_table: D3D12_ROOT_DESCRIPTOR_TABLE {
+                        num_descriptor_ranges: 1,
+                        p_descriptor_ranges: &range,
+                    },
+                },
+                shader_visibility: D3D12_SHADER_VISIBILITY_ALL,
+            },
+        ];
+        let static_sampler = D3D12_STATIC_SAMPLER_DESC {
+            shader_register: 0,
+            max_lod: f32::MAX,
+            ..Default::default()
+        };
+        let rs_desc = D3D12_ROOT_SIGNATURE_DESC {
+            num_parameters: params.len() as u32,
+            p_parameters: params.as_ptr(),
+            num_static_samplers: 1,
+            p_static_samplers: &static_sampler,
+            flags: D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT,
+        };
+        let mut blob_ptr: *mut c_void = std::ptr::null_mut();
+        let mut err_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            win64_d3d12_serialize_root_signature(
+                &rs_desc,
+                D3D_ROOT_SIGNATURE_VERSION_1_0,
+                &mut blob_ptr,
+                &mut err_ptr
+            ),
+            S_OK
+        );
+        assert!(err_ptr.is_null());
+        assert!(!blob_ptr.is_null());
+
+        let blob_vt = &*(*(blob_ptr as *const ID3DBlob)).vtbl;
+        let mut qi_blob: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (blob_vt.unknown.query_interface)(blob_ptr, &IID_ID3DBLOB, &mut qi_blob),
+            S_OK
+        );
+        com_release(qi_blob);
+
+        let data_ptr = (blob_vt.get_buffer_pointer)(blob_ptr);
+        let data_len = (blob_vt.get_buffer_size)(blob_ptr);
+        assert!(data_len > 8);
+
+        let dvt = &*dev.vtbl;
+        let dp = dev.as_void_ptr();
+        let mut rs_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_root_signature)(
+                dp,
+                0,
+                data_ptr,
+                data_len,
+                &IID_ID3D12ROOT_SIGNATURE,
+                &mut rs_ptr
+            ),
+            S_OK
+        );
+        com_release(rs_ptr);
+        com_release(blob_ptr);
+
+        // 3. Versioned root signature (V1_0 and V1_1)
+        let v_desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
+            version: D3D_ROOT_SIGNATURE_VERSION_1_0,
+            u: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_UNION { desc_1_0: rs_desc },
+        };
+        let mut v_blob: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            win64_d3d12_serialize_versioned_root_signature(
+                &v_desc,
+                &mut v_blob,
+                std::ptr::null_mut()
+            ),
+            S_OK
+        );
+        com_release(v_blob);
+
+        let v11_desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
+            version: D3D_ROOT_SIGNATURE_VERSION_1_1,
+            u: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_UNION {
+                desc_1_1: nyxia_d3d12::types::D3D12_ROOT_SIGNATURE_DESC1 {
+                    num_parameters: 0,
+                    p_parameters: std::ptr::null(),
+                    num_static_samplers: 0,
+                    p_static_samplers: std::ptr::null(),
+                    flags: 0,
+                },
+            },
+        };
+        let mut v11_blob: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            win64_d3d12_serialize_versioned_root_signature(
+                &v11_desc,
+                &mut v11_blob,
+                std::ptr::null_mut()
+            ),
+            S_OK
+        );
+        com_release(v11_blob);
+
+        // 4. Placed resources on MockHost (placed_resources == false): CreateHeap -> E_NOTIMPL,
+        // GetResourceAllocationInfo -> sensible fallback
+        let heap_desc = D3D12_HEAP_DESC {
+            size_in_bytes: 64 * 1024,
+            properties: D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT),
+            alignment: 0,
+            flags: D3D12_HEAP_FLAG_NONE,
+        };
+        let mut heap_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_heap)(
+                dp,
+                &heap_desc,
+                &nyxia_d3d12::com::IID_ID3D12HEAP,
+                &mut heap_ptr
+            ),
+            E_NOTIMPL
+        );
+        assert!(heap_ptr.is_null());
+
+        let rt_desc = D3D12_RESOURCE_DESC::texture_2d(
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            64,
+            64,
+            D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        );
+        let alloc_info = (dvt.get_resource_allocation_info)(dp, 0, 1, &rt_desc);
+        assert!(alloc_info.size_in_bytes >= 64 * 64 * 4);
+        assert!(alloc_info.alignment >= 64 * 1024);
+    }
+}

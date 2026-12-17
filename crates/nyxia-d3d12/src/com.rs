@@ -178,6 +178,25 @@ pub const IID_ID3D12PIPELINE_STATE: GUID = GUID::new(
     [0xa8, 0x28, 0xac, 0xe9, 0x48, 0x62, 0x24, 0x45],
 );
 
+/// `IID_ID3D12Heap` (`{6b3b2502-6e51-45b3-90ee-9884265e8df3}`).
+pub const IID_ID3D12HEAP: GUID = GUID::new(
+    0x6b3b_2502,
+    0x6e51,
+    0x45b3,
+    [0x90, 0xee, 0x98, 0x84, 0x26, 0x5e, 0x8d, 0xf3],
+);
+
+/// `IID_ID3DBlob` / `IID_ID3D10Blob` (`{8ba5fb08-5195-40e2-ac58-0d989c3a0102}`).
+pub const IID_ID3DBLOB: GUID = GUID::new(
+    0x8ba5_fb08,
+    0x5195,
+    0x40e2,
+    [0xac, 0x58, 0x0d, 0x98, 0x9c, 0x3a, 0x01, 0x02],
+);
+
+/// Alias for [`IID_ID3DBLOB`].
+pub const IID_ID3D10BLOB: GUID = IID_ID3DBLOB;
+
 /// `IID_IDXGIObject` (`{aec22fb8-76f3-4639-9be0-28eb43a67a2e}`).
 pub const IID_IDXGI_OBJECT: GUID = GUID::new(
     0xaec2_2fb8,

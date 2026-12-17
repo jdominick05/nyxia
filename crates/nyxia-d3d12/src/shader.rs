@@ -32,6 +32,9 @@ pub enum ShaderBridgeError {
     /// Unsupported shader stage or format version.
     #[error("unsupported shader format or stage: {0}")]
     Unsupported(&'static str),
+    /// DXBC container contains DXIL (SM 6.x LLVM bitcode), which is unsupported.
+    #[error("unsupported DXIL shader: {0}")]
+    UnsupportedDxil(&'static str),
     /// `gfx10-spv` IR or SPIR-V emission error.
     #[error("gfx10-spv compilation failed: {0}")]
     Gfx10Spv(#[from] gfx10_spv::ShaderError),
@@ -770,7 +773,10 @@ pub fn compile_shader_blob(
         }
         return pkg.compile_to_spirv();
     }
+    if bytes[..4] == crate::dxbc::DXBC_MAGIC {
+        return crate::dxbc::compile_dxbc_to_spirv(bytes, expected_stage);
+    }
     Err(ShaderBridgeError::Unsupported(
-        "unrecognized shader blob (expected SPIR-V magic or NYXS container)",
+        "unrecognized shader blob (expected SPIR-V magic, NYXS container, or DXBC container)",
     ))
 }

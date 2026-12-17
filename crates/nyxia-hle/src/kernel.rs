@@ -448,6 +448,129 @@ pub struct KernelContext {
     srw_locks: Mutex<HashMap<usize, Arc<SrwLockState>>>,
     cond_vars: Mutex<HashMap<usize, Arc<CondVarState>>>,
     address_wait_table: AddressWaitTable,
+    user32: crate::user32::VirtualWindowManager,
+    exit_code: Mutex<Option<u32>>,
+    stdout_log: Mutex<Vec<u8>>,
+    stderr_log: Mutex<Vec<u8>>,
+    debug_strings: Mutex<Vec<String>>,
+    command_line_a: Box<[u8]>,
+    command_line_w: Box<[u16]>,
+    env_strings_w: Box<[u16]>,
+    fls_callbacks: Mutex<Vec<Option<usize>>>,
+    fls_values: Mutex<HashMap<(std::thread::ThreadId, u32), usize>>,
+    unhandled_exception_filter: std::sync::atomic::AtomicUsize,
+}
+
+/// Saved register state for non-unwinding `ExitProcess` transfer back to [`run_guest_entry`].
+#[repr(C)]
+#[derive(Default)]
+struct GuestJumpBuf {
+    rbx: u64,
+    rbp: u64,
+    rdi: u64,
+    rsi: u64,
+    r12: u64,
+    r13: u64,
+    r14: u64,
+    r15: u64,
+    rsp: u64,
+    rip: u64,
+    xmm: [[u8; 16]; 10], // xmm6..xmm15 (nonvolatile in Win64 ABI)
+    mxcsr: u32,
+}
+
+#[cfg(target_arch = "x86_64")]
+std::arch::global_asm!(
+    ".global nyxia_hle_setjmp",
+    "nyxia_hle_setjmp:",
+    "mov [rcx + 0], rbx",
+    "mov [rcx + 8], rbp",
+    "mov [rcx + 16], rdi",
+    "mov [rcx + 24], rsi",
+    "mov [rcx + 32], r12",
+    "mov [rcx + 40], r13",
+    "mov [rcx + 48], r14",
+    "mov [rcx + 56], r15",
+    "lea rax, [rsp + 8]",
+    "mov [rcx + 64], rax",
+    "mov rax, [rsp]",
+    "mov [rcx + 72], rax",
+    "movups [rcx + 80], xmm6",
+    "movups [rcx + 96], xmm7",
+    "movups [rcx + 112], xmm8",
+    "movups [rcx + 128], xmm9",
+    "movups [rcx + 144], xmm10",
+    "movups [rcx + 160], xmm11",
+    "movups [rcx + 176], xmm12",
+    "movups [rcx + 192], xmm13",
+    "movups [rcx + 208], xmm14",
+    "movups [rcx + 224], xmm15",
+    "stmxcsr [rcx + 240]",
+    "xor eax, eax",
+    "ret",
+    ".global nyxia_hle_longjmp",
+    "nyxia_hle_longjmp:",
+    "mov rbx, [rcx + 0]",
+    "mov rbp, [rcx + 8]",
+    "mov rdi, [rcx + 16]",
+    "mov rsi, [rcx + 24]",
+    "mov r12, [rcx + 32]",
+    "mov r13, [rcx + 40]",
+    "mov r14, [rcx + 48]",
+    "mov r15, [rcx + 56]",
+    "movups xmm6, [rcx + 80]",
+    "movups xmm7, [rcx + 96]",
+    "movups xmm8, [rcx + 112]",
+    "movups xmm9, [rcx + 128]",
+    "movups xmm10, [rcx + 144]",
+    "movups xmm11, [rcx + 160]",
+    "movups xmm12, [rcx + 176]",
+    "movups xmm13, [rcx + 192]",
+    "movups xmm14, [rcx + 208]",
+    "movups xmm15, [rcx + 224]",
+    "ldmxcsr [rcx + 240]",
+    "mov rsp, [rcx + 64]",
+    "mov eax, 1",
+    "jmp qword ptr [rcx + 72]",
+);
+
+#[cfg(target_arch = "x86_64")]
+unsafe extern "win64" {
+    fn nyxia_hle_setjmp(buf: *mut GuestJumpBuf) -> u32;
+    fn nyxia_hle_longjmp(buf: *const GuestJumpBuf) -> !;
+}
+
+thread_local! {
+    static GUEST_EXIT_ENV: std::cell::Cell<*mut GuestJumpBuf> =
+        const { std::cell::Cell::new(std::ptr::null_mut()) };
+    static GUEST_EXIT_CODE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Run a guest entry closure inside an `ExitProcess` non-unwinding landing pad.
+pub fn run_guest_entry<F: FnOnce() -> u64>(f: F) -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        struct ResetGuard(*mut GuestJumpBuf);
+        impl Drop for ResetGuard {
+            fn drop(&mut self) {
+                GUEST_EXIT_ENV.with(|c| c.set(self.0));
+            }
+        }
+        let mut buf = GuestJumpBuf::default();
+        let prev = GUEST_EXIT_ENV.with(|c| c.replace(&mut buf as *mut GuestJumpBuf));
+        let _guard = ResetGuard(prev);
+        // SAFETY: `buf` is stack-pinned for the duration of `run_guest_entry` and
+        // `nyxia_hle_setjmp` returns 0 on initial setup and 1 when jumped to by `ExitProcess`.
+        if unsafe { nyxia_hle_setjmp(&mut buf) } == 0 {
+            f()
+        } else {
+            u64::from(GUEST_EXIT_CODE.with(|c| c.get()))
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        f()
+    }
 }
 
 impl std::fmt::Debug for KernelContext {
@@ -493,7 +616,63 @@ impl KernelContext {
             srw_locks: Mutex::new(HashMap::new()),
             cond_vars: Mutex::new(HashMap::new()),
             address_wait_table: AddressWaitTable::new(),
+            user32: crate::user32::VirtualWindowManager::new(),
+            exit_code: Mutex::new(None),
+            stdout_log: Mutex::new(Vec::new()),
+            stderr_log: Mutex::new(Vec::new()),
+            debug_strings: Mutex::new(Vec::new()),
+            command_line_a: b"nyxia-guest.exe\0".to_vec().into_boxed_slice(),
+            command_line_w: "nyxia-guest.exe\0"
+                .encode_utf16()
+                .collect::<Vec<u16>>()
+                .into_boxed_slice(),
+            env_strings_w: "NYXIA=1\0\0"
+                .encode_utf16()
+                .collect::<Vec<u16>>()
+                .into_boxed_slice(),
+            fls_callbacks: Mutex::new(Vec::new()),
+            fls_values: Mutex::new(HashMap::new()),
+            unhandled_exception_filter: std::sync::atomic::AtomicUsize::new(0),
         })
+    }
+
+    /// Access the virtual headless `user32.dll` window & message loop manager.
+    #[must_use]
+    pub const fn user32(&self) -> &crate::user32::VirtualWindowManager {
+        &self.user32
+    }
+
+    /// Recorded guest exit code from `ExitProcess`, if called.
+    #[must_use]
+    pub fn exit_code(&self) -> Option<u32> {
+        *self.exit_code.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Captured guest stdout bytes written via `WriteFile`/`WriteConsoleA`/`WriteConsoleW`.
+    #[must_use]
+    pub fn stdout_bytes(&self) -> Vec<u8> {
+        self.stdout_log
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Captured guest stderr bytes written via `WriteFile`/`WriteConsoleA`/`WriteConsoleW`.
+    #[must_use]
+    pub fn stderr_bytes(&self) -> Vec<u8> {
+        self.stderr_log
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Captured guest debug strings from `OutputDebugStringA`/`OutputDebugStringW`.
+    #[must_use]
+    pub fn debug_strings(&self) -> Vec<String> {
+        self.debug_strings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Access the virtual gamepad/keyboard input backend.
@@ -1140,7 +1319,7 @@ impl KernelContext {
                     // SAFETY: caller guarantees `start_address` is valid `extern "win64" fn(usize) -> u32`.
                     let entry: unsafe extern "win64" fn(usize) -> u32 =
                         unsafe { std::mem::transmute(start_address) };
-                    let code = unsafe { entry(parameter) };
+                    let code = run_guest_entry(|| u64::from(unsafe { entry(parameter) })) as u32;
                     state_child.exit_code.store(code, Ordering::Release);
                 }),
             )
@@ -1933,11 +2112,131 @@ pub fn register_kernel_exports(registry: &mut ExportRegistry) {
         "XInputGetCapabilities",
         abi::win64_xinput_get_capabilities as *const () as usize,
     );
+
+    // CRT / Process / Console / String / Exception HLE
+    let crt_fns: [(&str, usize); 31] = [
+        (
+            "GetCommandLineA",
+            abi::win64_get_command_line_a as *const () as usize,
+        ),
+        (
+            "GetCommandLineW",
+            abi::win64_get_command_line_w as *const () as usize,
+        ),
+        (
+            "GetEnvironmentStringsW",
+            abi::win64_get_environment_strings_w as *const () as usize,
+        ),
+        (
+            "FreeEnvironmentStringsW",
+            abi::win64_free_environment_strings_w as *const () as usize,
+        ),
+        (
+            "GetStdHandle",
+            abi::win64_get_std_handle as *const () as usize,
+        ),
+        (
+            "GetFileType",
+            abi::win64_get_file_type as *const () as usize,
+        ),
+        ("WriteFile", abi::win64_write_file as *const () as usize),
+        (
+            "WriteConsoleA",
+            abi::win64_write_console_a as *const () as usize,
+        ),
+        (
+            "WriteConsoleW",
+            abi::win64_write_console_w as *const () as usize,
+        ),
+        ("ExitProcess", abi::win64_exit_process as *const () as usize),
+        (
+            "GetModuleFileNameA",
+            abi::win64_get_module_file_name_a as *const () as usize,
+        ),
+        (
+            "GetModuleFileNameW",
+            abi::win64_get_module_file_name_w as *const () as usize,
+        ),
+        (
+            "GetStartupInfoW",
+            abi::win64_get_startup_info_w as *const () as usize,
+        ),
+        (
+            "GetSystemTimeAsFileTime",
+            abi::win64_get_system_time_as_file_time as *const () as usize,
+        ),
+        (
+            "IsProcessorFeaturePresent",
+            abi::win64_is_processor_feature_present as *const () as usize,
+        ),
+        (
+            "IsDebuggerPresent",
+            abi::win64_is_debugger_present as *const () as usize,
+        ),
+        (
+            "SetUnhandledExceptionFilter",
+            abi::win64_set_unhandled_exception_filter as *const () as usize,
+        ),
+        (
+            "UnhandledExceptionFilter",
+            abi::win64_unhandled_exception_filter as *const () as usize,
+        ),
+        (
+            "EncodePointer",
+            abi::win64_encode_pointer as *const () as usize,
+        ),
+        (
+            "DecodePointer",
+            abi::win64_decode_pointer as *const () as usize,
+        ),
+        ("FlsAlloc", abi::win64_fls_alloc as *const () as usize),
+        ("FlsFree", abi::win64_fls_free as *const () as usize),
+        (
+            "FlsGetValue",
+            abi::win64_fls_get_value as *const () as usize,
+        ),
+        (
+            "FlsSetValue",
+            abi::win64_fls_set_value as *const () as usize,
+        ),
+        (
+            "InitializeSListHead",
+            abi::win64_initialize_slist_head as *const () as usize,
+        ),
+        ("GetACP", abi::win64_get_acp as *const () as usize),
+        ("GetCPInfo", abi::win64_get_cp_info as *const () as usize),
+        (
+            "MultiByteToWideChar",
+            abi::win64_multi_byte_to_wide_char as *const () as usize,
+        ),
+        (
+            "WideCharToMultiByte",
+            abi::win64_wide_char_to_multi_byte as *const () as usize,
+        ),
+        (
+            "OutputDebugStringA",
+            abi::win64_output_debug_string_a as *const () as usize,
+        ),
+        (
+            "OutputDebugStringW",
+            abi::win64_output_debug_string_w as *const () as usize,
+        ),
+    ];
+    for (name, addr) in crt_fns {
+        registry.register_fn(m, name, addr);
+    }
+
+    // Virtual headless user32.dll
+    crate::user32::register_user32_exports(registry);
 }
 
 /// Guest-callable `extern "win64"` HLE ABI thunks dispatching to the active [`KernelContext`].
 pub mod abi {
+    use std::ffi::c_void;
+
     use super::*;
+
+    const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 
     fn active_ctx() -> Option<Arc<KernelContext>> {
         let ctx = KernelContext::current();
@@ -3016,6 +3315,648 @@ pub mod abi {
                 ERROR_SUCCESS
             }
             Err(code) => code,
+        }
+    }
+
+    const STD_INPUT_VAL: isize = 0x1_0000_0001;
+    const STD_OUTPUT_VAL: isize = 0x1_0000_0002;
+    const STD_ERROR_VAL: isize = 0x1_0000_0003;
+    const POINTER_COOKIE: usize = 0x5A5A_5A5A_A5A5_A5A5;
+
+    /// Win32 `FILETIME` (`#[repr(C)]`, 8 bytes).
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, Default)]
+    pub struct FILETIME {
+        /// Low 32 bits.
+        pub dw_low_date_time: u32,
+        /// High 32 bits.
+        pub dw_high_date_time: u32,
+    }
+
+    /// Win32 `CPINFO` (`#[repr(C)]`).
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, Default)]
+    pub struct CPINFO {
+        /// Max bytes per character.
+        pub max_char_size: u32,
+        /// Default character.
+        pub default_char: [u8; 2],
+        /// Lead byte ranges.
+        pub lead_byte: [u8; 12],
+    }
+
+    /// Win64 ABI thunk for `kernel32!GetCommandLineA`.
+    pub extern "win64" fn win64_get_command_line_a() -> *const u8 {
+        let Some(ctx) = active_ctx() else {
+            return b"\0".as_ptr();
+        };
+        ctx.command_line_a.as_ptr()
+    }
+
+    /// Win64 ABI thunk for `kernel32!GetCommandLineW`.
+    pub extern "win64" fn win64_get_command_line_w() -> *const u16 {
+        static EMPTY: [u16; 1] = [0];
+        let Some(ctx) = active_ctx() else {
+            return EMPTY.as_ptr();
+        };
+        ctx.command_line_w.as_ptr()
+    }
+
+    /// Win64 ABI thunk for `kernel32!GetEnvironmentStringsW`.
+    pub extern "win64" fn win64_get_environment_strings_w() -> *mut u16 {
+        static EMPTY: [u16; 2] = [0, 0];
+        let Some(ctx) = active_ctx() else {
+            return EMPTY.as_ptr() as *mut u16;
+        };
+        ctx.env_strings_w.as_ptr() as *mut u16
+    }
+
+    /// Win64 ABI thunk for `kernel32!FreeEnvironmentStringsW`.
+    pub extern "win64" fn win64_free_environment_strings_w(_penv: *mut u16) -> i32 {
+        1
+    }
+
+    /// Win64 ABI thunk for `kernel32!GetStdHandle`.
+    pub extern "win64" fn win64_get_std_handle(n_std_handle: u32) -> isize {
+        match n_std_handle as i32 {
+            -10 => STD_INPUT_VAL,
+            -11 => STD_OUTPUT_VAL,
+            -12 => STD_ERROR_VAL,
+            _ => {
+                set_last_error(ERROR_INVALID_PARAMETER);
+                INVALID_HANDLE_VALUE as isize
+            }
+        }
+    }
+
+    /// Win64 ABI thunk for `kernel32!GetFileType`.
+    pub extern "win64" fn win64_get_file_type(h_file: isize) -> u32 {
+        if matches!(h_file, STD_INPUT_VAL | STD_OUTPUT_VAL | STD_ERROR_VAL) {
+            return 2; // FILE_TYPE_CHAR
+        }
+        let Some(ctx) = active_ctx() else {
+            return 0;
+        };
+        if ctx
+            .handles
+            .with_file_mut(HleHandle::from_raw(h_file as u64), |_| Ok(()))
+            .is_ok()
+        {
+            return 1; // FILE_TYPE_DISK
+        }
+        set_last_error(ERROR_INVALID_HANDLE);
+        0
+    }
+
+    /// Win64 ABI thunk for `kernel32!WriteFile`.
+    ///
+    /// # Safety
+    /// `lp_buffer` must be readable for `n_number_of_bytes_to_write` bytes, and
+    /// `lp_number_of_bytes_written` (if non-null) must be writable.
+    pub unsafe extern "win64" fn win64_write_file(
+        h_file: isize,
+        lp_buffer: *const u8,
+        n_number_of_bytes_to_write: u32,
+        lp_number_of_bytes_written: *mut u32,
+        _lp_overlapped: *mut c_void,
+    ) -> i32 {
+        let Some(ctx) = active_ctx() else {
+            return 0;
+        };
+        if lp_buffer.is_null() && n_number_of_bytes_to_write > 0 {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        // SAFETY: Caller guarantees `n_number_of_bytes_to_write` readable bytes.
+        let bytes = if n_number_of_bytes_to_write == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(lp_buffer, n_number_of_bytes_to_write as usize) }
+        };
+        if h_file == STD_OUTPUT_VAL {
+            ctx.stdout_log
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .extend_from_slice(bytes);
+        } else if h_file == STD_ERROR_VAL {
+            ctx.stderr_log
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .extend_from_slice(bytes);
+        } else {
+            set_last_error(ERROR_INVALID_HANDLE);
+            return 0;
+        }
+        if !lp_number_of_bytes_written.is_null() {
+            // SAFETY: Checked non-null.
+            unsafe { *lp_number_of_bytes_written = n_number_of_bytes_to_write };
+        }
+        set_last_error(ERROR_SUCCESS);
+        1
+    }
+
+    /// Win64 ABI thunk for `kernel32!WriteConsoleA`.
+    ///
+    /// # Safety
+    /// `lp_buffer` must be readable for `n_number_of_chars_to_write` bytes.
+    pub unsafe extern "win64" fn win64_write_console_a(
+        h_console_output: isize,
+        lp_buffer: *const u8,
+        n_number_of_chars_to_write: u32,
+        lp_number_of_chars_written: *mut u32,
+        _lp_reserved: *mut c_void,
+    ) -> i32 {
+        unsafe {
+            win64_write_file(
+                h_console_output,
+                lp_buffer,
+                n_number_of_chars_to_write,
+                lp_number_of_chars_written,
+                std::ptr::null_mut(),
+            )
+        }
+    }
+
+    /// Win64 ABI thunk for `kernel32!WriteConsoleW`.
+    ///
+    /// # Safety
+    /// `lp_buffer` must be readable for `n_number_of_chars_to_write` `u16` units.
+    pub unsafe extern "win64" fn win64_write_console_w(
+        h_console_output: isize,
+        lp_buffer: *const u16,
+        n_number_of_chars_to_write: u32,
+        lp_number_of_chars_written: *mut u32,
+        _lp_reserved: *mut c_void,
+    ) -> i32 {
+        let Some(ctx) = active_ctx() else {
+            return 0;
+        };
+        if lp_buffer.is_null() && n_number_of_chars_to_write > 0 {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        // SAFETY: Caller guarantees `n_number_of_chars_to_write` valid `u16` units.
+        let units = if n_number_of_chars_to_write == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(lp_buffer, n_number_of_chars_to_write as usize) }
+        };
+        let text = String::from_utf16_lossy(units);
+        if h_console_output == STD_OUTPUT_VAL {
+            ctx.stdout_log
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .extend_from_slice(text.as_bytes());
+        } else if h_console_output == STD_ERROR_VAL {
+            ctx.stderr_log
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .extend_from_slice(text.as_bytes());
+        } else {
+            set_last_error(ERROR_INVALID_HANDLE);
+            return 0;
+        }
+        if !lp_number_of_chars_written.is_null() {
+            // SAFETY: Checked non-null.
+            unsafe { *lp_number_of_chars_written = n_number_of_chars_to_write };
+        }
+        set_last_error(ERROR_SUCCESS);
+        1
+    }
+
+    /// Win64 ABI thunk for `kernel32!ExitProcess` (records exit code in [`KernelContext`] and
+    /// transfers control back to the active [`run_guest_entry`] landing pad).
+    pub extern "win64" fn win64_exit_process(u_exit_code: u32) {
+        if let Some(ctx) = KernelContext::current() {
+            *ctx.exit_code.lock().unwrap_or_else(|e| e.into_inner()) = Some(u_exit_code);
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            let env = GUEST_EXIT_ENV.with(|c| c.get());
+            if !env.is_null() {
+                GUEST_EXIT_CODE.with(|c| c.set(u_exit_code));
+                // SAFETY: `env` points to a live stack-pinned `GuestJumpBuf` in `run_guest_entry`.
+                unsafe { nyxia_hle_longjmp(env) };
+            }
+        }
+    }
+
+    /// Win64 ABI thunk for `kernel32!GetModuleFileNameA`.
+    ///
+    /// # Safety
+    /// `lp_filename` must be writable for `n_size` bytes.
+    pub unsafe extern "win64" fn win64_get_module_file_name_a(
+        _h_module: isize,
+        lp_filename: *mut u8,
+        n_size: u32,
+    ) -> u32 {
+        if lp_filename.is_null() || n_size == 0 {
+            return 0;
+        }
+        let path = b"C:\\nyxia-guest.exe";
+        let max_copy = (n_size as usize).saturating_sub(1);
+        let copy_len = path.len().min(max_copy);
+        // SAFETY: `lp_filename` is writable for `n_size` bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(path.as_ptr(), lp_filename, copy_len);
+            *lp_filename.add(copy_len) = 0;
+        }
+        copy_len as u32
+    }
+
+    /// Win64 ABI thunk for `kernel32!GetModuleFileNameW`.
+    ///
+    /// # Safety
+    /// `lp_filename` must be writable for `n_size` `u16` units.
+    pub unsafe extern "win64" fn win64_get_module_file_name_w(
+        _h_module: isize,
+        lp_filename: *mut u16,
+        n_size: u32,
+    ) -> u32 {
+        if lp_filename.is_null() || n_size == 0 {
+            return 0;
+        }
+        let units: Vec<u16> = "C:\\nyxia-guest.exe".encode_utf16().collect();
+        let max_copy = (n_size as usize).saturating_sub(1);
+        let copy_len = units.len().min(max_copy);
+        // SAFETY: `lp_filename` is writable for `n_size` `u16` units.
+        unsafe {
+            std::ptr::copy_nonoverlapping(units.as_ptr(), lp_filename, copy_len);
+            *lp_filename.add(copy_len) = 0;
+        }
+        copy_len as u32
+    }
+
+    /// Win64 ABI thunk for `kernel32!GetStartupInfoW`.
+    ///
+    /// # Safety
+    /// `lp_startup_info` must point to at least 104 bytes of writable `STARTUPINFOW` storage.
+    pub unsafe extern "win64" fn win64_get_startup_info_w(lp_startup_info: *mut u8) {
+        if lp_startup_info.is_null() {
+            return;
+        }
+        // Win64 `STARTUPINFOW` is 104 bytes; `cb` is the first `u32`.
+        // SAFETY: Caller guarantees valid `STARTUPINFOW` buffer.
+        unsafe {
+            std::ptr::write_bytes(lp_startup_info, 0, 104);
+            *(lp_startup_info as *mut u32) = 104;
+        }
+    }
+
+    /// Win64 ABI thunk for `kernel32!GetSystemTimeAsFileTime`.
+    ///
+    /// # Safety
+    /// `lp_system_time_as_file_time` must point to writable [`FILETIME`] storage.
+    pub unsafe extern "win64" fn win64_get_system_time_as_file_time(
+        lp_system_time_as_file_time: *mut FILETIME,
+    ) {
+        if lp_system_time_as_file_time.is_null() {
+            return;
+        }
+        // 100ns intervals between 1601-01-01 and 1970-01-01.
+        const EPOCH_DIFF_100NS: u64 = 116_444_736_000_000_000;
+        let unix_100ns = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| (d.as_nanos() / 100) as u64)
+            .unwrap_or(0);
+        let ft = EPOCH_DIFF_100NS.saturating_add(unix_100ns);
+        // SAFETY: Checked non-null.
+        unsafe {
+            *lp_system_time_as_file_time = FILETIME {
+                dw_low_date_time: ft as u32,
+                dw_high_date_time: (ft >> 32) as u32,
+            };
+        }
+    }
+
+    /// Win64 ABI thunk for `kernel32!IsProcessorFeaturePresent`.
+    pub extern "win64" fn win64_is_processor_feature_present(processor_feature: u32) -> i32 {
+        // Report standard x86-64 baseline features (FP, MMX, SSE, SSE2, SSE3, CMPXCHG16B, RDTSC, NX).
+        match processor_feature {
+            0 | 3 | 6 | 10 | 12 | 13 | 14 | 17 | 20 => 1,
+            _ => 0,
+        }
+    }
+
+    /// Win64 ABI thunk for `kernel32!IsDebuggerPresent`.
+    pub extern "win64" fn win64_is_debugger_present() -> i32 {
+        0
+    }
+
+    /// Win64 ABI thunk for `kernel32!SetUnhandledExceptionFilter`.
+    pub extern "win64" fn win64_set_unhandled_exception_filter(
+        lp_top_level_exception_filter: usize,
+    ) -> usize {
+        let Some(ctx) = active_ctx() else {
+            return 0;
+        };
+        ctx.unhandled_exception_filter
+            .swap(lp_top_level_exception_filter, Ordering::AcqRel)
+    }
+
+    /// Win64 ABI thunk for `kernel32!UnhandledExceptionFilter`.
+    pub extern "win64" fn win64_unhandled_exception_filter(_exception_info: *const c_void) -> i32 {
+        1 // EXCEPTION_EXECUTE_HANDLER
+    }
+
+    /// Win64 ABI thunk for `kernel32!EncodePointer`.
+    pub extern "win64" fn win64_encode_pointer(ptr: usize) -> usize {
+        ptr ^ POINTER_COOKIE
+    }
+
+    /// Win64 ABI thunk for `kernel32!DecodePointer`.
+    pub extern "win64" fn win64_decode_pointer(ptr: usize) -> usize {
+        ptr ^ POINTER_COOKIE
+    }
+
+    /// Win64 ABI thunk for `kernel32!FlsAlloc`.
+    pub extern "win64" fn win64_fls_alloc(lp_callback: usize) -> u32 {
+        let Some(ctx) = active_ctx() else {
+            return u32::MAX;
+        };
+        let mut slots = ctx.fls_callbacks.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((idx, slot)) = slots.iter_mut().enumerate().find(|(_, s)| s.is_none()) {
+            *slot = Some(lp_callback);
+            return idx as u32;
+        }
+        let idx = slots.len();
+        slots.push(Some(lp_callback));
+        idx as u32
+    }
+
+    /// Win64 ABI thunk for `kernel32!FlsFree`.
+    pub extern "win64" fn win64_fls_free(dw_fls_index: u32) -> i32 {
+        let Some(ctx) = active_ctx() else {
+            return 0;
+        };
+        let cb = {
+            let mut slots = ctx.fls_callbacks.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(slot) = slots.get_mut(dw_fls_index as usize) else {
+                set_last_error(ERROR_INVALID_PARAMETER);
+                return 0;
+            };
+            let Some(cb) = slot.take() else {
+                set_last_error(ERROR_INVALID_PARAMETER);
+                return 0;
+            };
+            cb
+        };
+        let mut vals_to_free = Vec::new();
+        {
+            let mut vals = ctx.fls_values.lock().unwrap_or_else(|e| e.into_inner());
+            let keys: Vec<_> = vals
+                .keys()
+                .filter(|&&(_, idx)| idx == dw_fls_index)
+                .copied()
+                .collect();
+            for k in keys {
+                if let Some(v) = vals.remove(&k)
+                    && v != 0
+                {
+                    vals_to_free.push(v);
+                }
+            }
+        }
+        if cb != 0 {
+            type FlsCallbackFn = unsafe extern "win64" fn(*mut c_void);
+            // SAFETY: `cb` was registered via `FlsAlloc`.
+            let func: FlsCallbackFn = unsafe { std::mem::transmute(cb) };
+            for v in vals_to_free {
+                unsafe { func(v as *mut c_void) };
+            }
+        }
+        1
+    }
+
+    /// Win64 ABI thunk for `kernel32!FlsGetValue`.
+    pub extern "win64" fn win64_fls_get_value(dw_fls_index: u32) -> usize {
+        let Some(ctx) = active_ctx() else {
+            return 0;
+        };
+        let valid = ctx
+            .fls_callbacks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(dw_fls_index as usize)
+            .copied()
+            .flatten()
+            .is_some();
+        if !valid {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        let tid = std::thread::current().id();
+        let val = ctx
+            .fls_values
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&(tid, dw_fls_index))
+            .copied()
+            .unwrap_or(0);
+        set_last_error(ERROR_SUCCESS);
+        val
+    }
+
+    /// Win64 ABI thunk for `kernel32!FlsSetValue`.
+    pub extern "win64" fn win64_fls_set_value(dw_fls_index: u32, lp_fls_data: usize) -> i32 {
+        let Some(ctx) = active_ctx() else {
+            return 0;
+        };
+        let valid = ctx
+            .fls_callbacks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(dw_fls_index as usize)
+            .copied()
+            .flatten()
+            .is_some();
+        if !valid {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        let tid = std::thread::current().id();
+        ctx.fls_values
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert((tid, dw_fls_index), lp_fls_data);
+        set_last_error(ERROR_SUCCESS);
+        1
+    }
+
+    /// Win64 ABI thunk for `kernel32!InitializeSListHead`.
+    ///
+    /// # Safety
+    /// `list_head` must point to 16 bytes of writable `SLIST_HEADER` storage.
+    pub unsafe extern "win64" fn win64_initialize_slist_head(list_head: *mut [u64; 2]) {
+        if !list_head.is_null() {
+            // SAFETY: Checked non-null.
+            unsafe { *list_head = [0, 0] };
+        }
+    }
+
+    /// Win64 ABI thunk for `kernel32!GetACP`.
+    pub extern "win64" fn win64_get_acp() -> u32 {
+        65001 // CP_UTF8
+    }
+
+    /// Win64 ABI thunk for `kernel32!GetCPInfo`.
+    ///
+    /// # Safety
+    /// `lp_cp_info` must point to writable [`CPINFO`] storage.
+    pub unsafe extern "win64" fn win64_get_cp_info(code_page: u32, lp_cp_info: *mut CPINFO) -> i32 {
+        if lp_cp_info.is_null() {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        let max_char = if code_page == 65001 { 4 } else { 1 };
+        // SAFETY: Checked non-null.
+        unsafe {
+            *lp_cp_info = CPINFO {
+                max_char_size: max_char,
+                default_char: [b'?', 0],
+                lead_byte: [0; 12],
+            };
+        }
+        1
+    }
+
+    /// Win64 ABI thunk for `kernel32!MultiByteToWideChar`.
+    ///
+    /// # Safety
+    /// `src` and `dst` must be valid for their respective lengths.
+    pub unsafe extern "win64" fn win64_multi_byte_to_wide_char(
+        _code_page: u32,
+        _dw_flags: u32,
+        lp_multi_byte_str: *const u8,
+        cb_multi_byte: i32,
+        lp_wide_char_str: *mut u16,
+        cch_wide_char: i32,
+    ) -> i32 {
+        if lp_multi_byte_str.is_null() {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        let src_bytes: &[u8] = if cb_multi_byte < 0 {
+            let mut len = 0usize;
+            while len < 65536 {
+                // SAFETY: Caller guarantees NUL-terminated string when `cb_multi_byte == -1`.
+                if unsafe { *lp_multi_byte_str.add(len) } == 0 {
+                    len += 1;
+                    break;
+                }
+                len += 1;
+            }
+            // SAFETY: `len` bytes are valid.
+            unsafe { std::slice::from_raw_parts(lp_multi_byte_str, len) }
+        } else {
+            // SAFETY: `cb_multi_byte` bytes are valid.
+            unsafe { std::slice::from_raw_parts(lp_multi_byte_str, cb_multi_byte as usize) }
+        };
+        let utf16: Vec<u16> = String::from_utf8_lossy(src_bytes).encode_utf16().collect();
+        if cch_wide_char == 0 {
+            return utf16.len() as i32;
+        }
+        if lp_wide_char_str.is_null() || (cch_wide_char as usize) < utf16.len() {
+            set_last_error(ERROR_INSUFFICIENT_BUFFER);
+            return 0;
+        }
+        // SAFETY: `lp_wide_char_str` has capacity >= `utf16.len()`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(utf16.as_ptr(), lp_wide_char_str, utf16.len());
+        }
+        utf16.len() as i32
+    }
+
+    /// Win64 ABI thunk for `kernel32!WideCharToMultiByte`.
+    ///
+    /// # Safety
+    /// `src` and `dst` must be valid for their respective lengths.
+    pub unsafe extern "win64" fn win64_wide_char_to_multi_byte(
+        _code_page: u32,
+        _dw_flags: u32,
+        lp_wide_char_str: *const u16,
+        cch_wide_char: i32,
+        lp_multi_byte_str: *mut u8,
+        cb_multi_byte: i32,
+        _lp_default_char: *const u8,
+        _lp_used_default_char: *mut i32,
+    ) -> i32 {
+        if lp_wide_char_str.is_null() {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        let src_units: &[u16] = if cch_wide_char < 0 {
+            let mut len = 0usize;
+            while len < 65536 {
+                // SAFETY: Caller guarantees NUL-terminated UTF-16 string.
+                if unsafe { *lp_wide_char_str.add(len) } == 0 {
+                    len += 1;
+                    break;
+                }
+                len += 1;
+            }
+            // SAFETY: `len` units are valid.
+            unsafe { std::slice::from_raw_parts(lp_wide_char_str, len) }
+        } else {
+            // SAFETY: `cch_wide_char` units are valid.
+            unsafe { std::slice::from_raw_parts(lp_wide_char_str, cch_wide_char as usize) }
+        };
+        let utf8 = String::from_utf16_lossy(src_units);
+        let bytes = utf8.as_bytes();
+        if cb_multi_byte == 0 {
+            return bytes.len() as i32;
+        }
+        if lp_multi_byte_str.is_null() || (cb_multi_byte as usize) < bytes.len() {
+            set_last_error(ERROR_INSUFFICIENT_BUFFER);
+            return 0;
+        }
+        // SAFETY: `lp_multi_byte_str` has capacity >= `bytes.len()`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), lp_multi_byte_str, bytes.len());
+        }
+        bytes.len() as i32
+    }
+
+    /// Win64 ABI thunk for `kernel32!OutputDebugStringA`.
+    ///
+    /// # Safety
+    /// `lp_output_string` (if non-null) must be a NUL-terminated ASCII/UTF-8 string.
+    pub unsafe extern "win64" fn win64_output_debug_string_a(lp_output_string: *const u8) {
+        let Some(ctx) = KernelContext::current() else {
+            return;
+        };
+        if lp_output_string.is_null() {
+            return;
+        }
+        let mut len = 0usize;
+        while len < 4096 {
+            // SAFETY: Caller guarantees NUL-terminated string.
+            if unsafe { *lp_output_string.add(len) } == 0 {
+                break;
+            }
+            len += 1;
+        }
+        // SAFETY: `len` bytes are valid.
+        let slice = unsafe { std::slice::from_raw_parts(lp_output_string, len) };
+        ctx.debug_strings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(String::from_utf8_lossy(slice).into_owned());
+    }
+
+    /// Win64 ABI thunk for `kernel32!OutputDebugStringW`.
+    ///
+    /// # Safety
+    /// `lp_output_string` (if non-null) must be a NUL-terminated UTF-16 string.
+    pub unsafe extern "win64" fn win64_output_debug_string_w(lp_output_string: *const u16) {
+        let Some(ctx) = KernelContext::current() else {
+            return;
+        };
+        if let Some(s) = unsafe { read_utf16_z(lp_output_string) } {
+            ctx.debug_strings
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(s);
         }
     }
 }
