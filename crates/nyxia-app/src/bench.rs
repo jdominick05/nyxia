@@ -316,6 +316,12 @@ pub struct BenchPageReport {
     pub render_size: [u32; 2],
     pub display_size: [u32; 2],
     pub frames: u64,
+    #[serde(default)]
+    pub warmup_frames: u64,
+    #[serde(default)]
+    pub median_frame_ms: f64,
+    #[serde(default)]
+    pub p95_frame_ms: f64,
     pub avg_frame_ms: f64,
     pub uncapped_fps: f64,
     pub validation_errors: usize,
@@ -392,7 +398,7 @@ impl BenchSuiteReport {
             self.validation_status_label()
         ));
         md.push_str(&format!(
-            "- **Features:** timeline_fences=`{}` · dynamic_rendering=`{}` · descriptor_buffers=`{}` · mesh_shaders=`{}` · placed_resources=`{}` · fsr4_tier=`{}`\n\n",
+            "- **Features:** timeline_fences=`{}` · dynamic_rendering=`{}` · descriptor_buffers=`{}` · mesh_shaders=`{}` · placed_resources=`{}` · fsr4_tier=`{}`\n",
             self.features.timeline_fences,
             self.features.dynamic_rendering,
             self.features.descriptor_buffers,
@@ -400,8 +406,22 @@ impl BenchSuiteReport {
             self.features.placed_resources,
             self.features.fsr4_tier,
         ));
-        md.push_str("| Page | Status | Size | Frames | Avg ms | Uncapped FPS | Val Err | Readback BLAKE3 |\n");
-        md.push_str("| --- | --- | --- | ---: | ---: | ---: | ---: | --- |\n");
+        let warmup_frames = self
+            .pages
+            .iter()
+            .map(|p| p.warmup_frames)
+            .min()
+            .unwrap_or(0);
+        let is_smoke_one_frame = !self.pages.is_empty() && self.pages.iter().all(|p| p.frames == 1);
+        if is_smoke_one_frame {
+            md.push_str(&format!(
+                "- **Warmup:** `{warmup_frames}` frame(s) *(1-frame run is a functional/determinism smoke check; use `--frames 100` for steady-state perf)*\n\n"
+            ));
+        } else {
+            md.push_str(&format!("- **Warmup:** `{warmup_frames}` frame(s)\n\n"));
+        }
+        md.push_str("| Page | Status | Size | Frames | Median ms | P95 ms | FPS | Val Err | Readback BLAKE3 |\n");
+        md.push_str("| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | --- |\n");
         for p in &self.pages {
             let short_hash = &p.readback_blake3[..p.readback_blake3.len().min(12)];
             let val_err_cell = if self.validation_active {
@@ -410,13 +430,14 @@ impl BenchSuiteReport {
                 "N/A".to_string()
             };
             md.push_str(&format!(
-                "| `{}` | {} | {}x{} | {} | {:.2} | {:.1} | {} | `{}` |\n",
+                "| `{}` | {} | {}x{} | {} | {:.2} | {:.2} | {:.1} | {} | `{}` |\n",
                 p.page,
                 p.status,
                 p.display_size[0],
                 p.display_size[1],
                 p.frames,
-                p.avg_frame_ms,
+                p.median_frame_ms,
+                p.p95_frame_ms,
                 p.uncapped_fps,
                 val_err_cell,
                 short_hash,
@@ -2393,7 +2414,7 @@ fn fill_srv_payload_for_page(
         }
         BenchPage::Io => {
             let stick_x = (gp.thumb_lx as f32) / 32768.0;
-            let stick_y = (gp.thumb_ly as f32) / 32768.0;
+            let stick_y = normalize_stick_y(gp.thumb_ly);
             let lt_norm = f32::from(gp.left_trigger) / 255.0;
             let rt_norm = f32::from(gp.right_trigger) / 255.0;
             let btn_norm = if gp.buttons != 0 { 1.0f32 } else { 0.0 };
@@ -2872,9 +2893,40 @@ fn is_validation_layer_active(vk_ctx: &GantryContext, validation_requested: bool
 
 /// Run the full 9-page (or single-page) benchmark suite on Gantry `VkHost`,
 /// optionally dumping PNGs into `dump_dir`, and returning a privacy-safe [`BenchSuiteReport`].
+fn normalize_stick_y(thumb_ly: i16) -> f32 {
+    let y = -(thumb_ly as f32) / 32768.0;
+    if y == 0.0 { 0.0 } else { y }
+}
+
+fn compute_frame_timing_stats(frame_times_ms: &[f64]) -> (f64, f64, f64, f64) {
+    if frame_times_ms.is_empty() {
+        return (0.0, 0.0, 0.0, 0.0);
+    }
+    let mut sorted: Vec<f64> = frame_times_ms
+        .iter()
+        .copied()
+        .map(|v| v.max(1e-6))
+        .collect();
+    sorted.sort_by(f64::total_cmp);
+    let n = sorted.len();
+    let median_ms = if n % 2 == 1 {
+        sorted[n / 2]
+    } else {
+        0.5 * (sorted[n / 2 - 1] + sorted[n / 2])
+    };
+    let p95_idx = ((0.95 * n as f64).ceil() as usize)
+        .saturating_sub(1)
+        .min(n - 1);
+    let p95_ms = sorted[p95_idx];
+    let avg_ms = sorted.iter().sum::<f64>() / n as f64;
+    let uncapped_fps = 1000.0 / median_ms.max(1e-6);
+    (median_ms, p95_ms, avg_ms, uncapped_fps)
+}
+
 pub fn run_bench_suite(
     pages: &[BenchPage],
     frames_per_page: u64,
+    warmup_frames: Option<u64>,
     device: Option<usize>,
     validation: bool,
     dump_dir: Option<&Path>,
@@ -2887,6 +2939,7 @@ pub fn run_bench_suite(
         "at least one bench page must be selected"
     );
     let frames_per_page = frames_per_page.max(1);
+    let requested_warmup = warmup_frames.unwrap_or(if frames_per_page > 1 { 10 } else { 0 });
     let (vfs, vfs_ok) = open_bench_vfs()?;
 
     let vk_ctx = GantryContext::new(validation, device, None)
@@ -2977,14 +3030,18 @@ pub fn run_bench_suite(
         let r_pixels = (rw as u64) * (rh as u64);
 
         let mut final_rgba = Vec::new();
-        let started = Instant::now();
-        let dispatch_frames = if page == BenchPage::Fsr4Fg && frames_per_page == 1 {
-            2
+        // `fsr4-fg` needs at least 1 priming frame (`f_idx = 0`) so Frame Gen has a
+        // previous frame before the first measured frame (`f_idx = 1`).
+        let page_warmup = if page == BenchPage::Fsr4Fg && requested_warmup == 0 {
+            1
         } else {
-            frames_per_page
+            requested_warmup
         };
+        let dispatch_frames = page_warmup + frames_per_page;
+        let mut frame_times_ms = Vec::with_capacity(frames_per_page as usize);
 
         for f_idx in 0..dispatch_frames {
+            let frame_started = (f_idx >= page_warmup).then(Instant::now);
             let jitter = if (page == BenchPage::Temporal
                 && upscaler_backend != UpscalerBackend::Off)
                 || page == BenchPage::Fsr4Fg
@@ -3248,11 +3305,13 @@ pub fn run_bench_suite(
             } else {
                 final_rgba = color_rgba;
             }
+            if let Some(t0) = frame_started {
+                frame_times_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+            }
         }
 
-        let elapsed_s = started.elapsed().as_secs_f64().max(1e-6);
-        let avg_frame_ms = (elapsed_s * 1000.0) / frames_per_page as f64;
-        let uncapped_fps = frames_per_page as f64 / elapsed_s;
+        let (median_frame_ms, p95_frame_ms, avg_frame_ms, uncapped_fps) =
+            compute_frame_timing_stats(&frame_times_ms);
         let page_val_errs = validation_errors().saturating_sub(page_baseline_errs);
         let blake3_hex = encode_hex(blake3::hash(&final_rgba).as_bytes());
 
@@ -3278,6 +3337,9 @@ pub fn run_bench_suite(
             render_size: [rw, rh],
             display_size: [BENCH_WIDTH, BENCH_HEIGHT],
             frames: frames_per_page,
+            warmup_frames: page_warmup,
+            median_frame_ms,
+            p95_frame_ms,
             avg_frame_ms,
             uncapped_fps,
             validation_errors: page_val_errs,
@@ -3314,6 +3376,7 @@ pub fn run_bench_suite(
 pub fn run_bench_cli(
     page_arg: &str,
     frames: u64,
+    warmup: Option<u64>,
     device: Option<usize>,
     validation: bool,
     dump_dir: Option<&Path>,
@@ -3328,6 +3391,7 @@ pub fn run_bench_cli(
     let report = run_bench_suite(
         &pages,
         frames,
+        warmup,
         device,
         validation,
         dump_dir,
@@ -3348,14 +3412,17 @@ pub fn run_bench_cli(
 
     for p in &report.pages {
         println!(
-            "nyxia bench {}: page={} | render={}x{} | display={}x{} | frames={} | avg_ms={:.2} | fps={:.1} | validation_active={} | validation_errors={} | blake3={}",
+            "nyxia bench {}: page={} | render={}x{} | display={}x{} | warmup={} | frames={} | median_ms={:.2} | p95_ms={:.2} | avg_ms={:.2} | fps={:.1} | validation_active={} | validation_errors={} | blake3={}",
             p.status,
             p.page,
             p.render_size[0],
             p.render_size[1],
             p.display_size[0],
             p.display_size[1],
+            p.warmup_frames,
             p.frames,
+            p.median_frame_ms,
+            p.p95_frame_ms,
             p.avg_frame_ms,
             p.uncapped_fps,
             report.validation_active,
@@ -4050,6 +4117,9 @@ mod tests {
                 render_size: [256, 256],
                 display_size: [256, 256],
                 frames: 1,
+                warmup_frames: 0,
+                median_frame_ms: 0.42,
+                p95_frame_ms: 0.42,
                 avg_frame_ms: 0.42,
                 uncapped_fps: 2380.9,
                 validation_errors: 0,
@@ -4067,9 +4137,10 @@ mod tests {
         assert!(md.contains("v0.1.0-alpha.1 (abc1234)"));
         assert!(md.contains("AMD Radeon RX 7900 XTX"));
         assert!(md.contains("- **Validation:** `active (0 error(s))`"));
-        assert!(
-            md.contains("| `bvh-rt` | PASS | 256x256 | 1 | 0.42 | 2380.9 | 0 | `0123456789ab` |")
-        );
+        assert!(md.contains("1-frame run is a functional/determinism smoke check"));
+        assert!(md.contains(
+            "| `bvh-rt` | PASS | 256x256 | 1 | 0.42 | 0.42 | 2380.9 | 0 | `0123456789ab` |"
+        ));
 
         // When validation was requested but the layer isn't installed, report N/A instead of 0.
         let mut inactive = report.clone();
@@ -4080,11 +4151,9 @@ mod tests {
                 "- **Validation:** `inactive (VK_LAYER_KHRONOS_validation not installed)`"
             )
         );
-        assert!(
-            inactive_md.contains(
-                "| `bvh-rt` | PASS | 256x256 | 1 | 0.42 | 2380.9 | N/A | `0123456789ab` |"
-            )
-        );
+        assert!(inactive_md.contains(
+            "| `bvh-rt` | PASS | 256x256 | 1 | 0.42 | 0.42 | 2380.9 | N/A | `0123456789ab` |"
+        ));
 
         // When validation was disabled, report disabled and N/A.
         let mut disabled = report;
@@ -4093,5 +4162,29 @@ mod tests {
         let disabled_md = disabled.to_markdown();
         assert!(disabled_md.contains("- **Validation:** `disabled`"));
         assert!(disabled_md.contains("| N/A |"));
+    }
+
+    #[test]
+    fn frame_timing_stats_median_and_p95_ignore_outliers() {
+        let mut samples = vec![0.50; 94];
+        samples.extend([1.20, 1.40, 1.60, 1.80, 2.00, 25.0]);
+        let (median, p95, avg, fps) = compute_frame_timing_stats(&samples);
+        assert!((median - 0.50).abs() < 1e-6);
+        assert!((p95 - 1.20).abs() < 1e-6);
+        assert!(avg > median);
+        assert!((fps - 2000.0).abs() < 1e-3);
+
+        let (m_even, p95_even, _, _) = compute_frame_timing_stats(&[1.0, 3.0, 2.0, 4.0]);
+        assert!((m_even - 2.5).abs() < 1e-6);
+        assert!((p95_even - 4.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn stick_y_axis_maps_up_to_negative_screen_space_and_zero_is_positive() {
+        assert!(normalize_stick_y(16384) < 0.0);
+        assert!((normalize_stick_y(16384) + 0.5).abs() < 1e-6);
+        assert!(normalize_stick_y(-32768) > 0.0);
+        assert!((normalize_stick_y(-32768) - 1.0).abs() < 1e-6);
+        assert_eq!(normalize_stick_y(0).to_bits(), 0.0f32.to_bits());
     }
 }

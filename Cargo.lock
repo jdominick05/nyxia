@@ -137,7 +137,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "parking_lot",
  "percent-encoding",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
  "wl-clipboard-rs",
  "x11rb",
 ]
@@ -1055,7 +1055,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -1280,7 +1280,7 @@ dependencies = [
 [[package]]
 name = "gantry-host"
 version = "0.1.0-alpha.1"
-source = "git+https://github.com/jdominick05/gantry?rev=bf89983#bf899836ab0008554cd206febdaab67d85f97108"
+source = "git+https://github.com/jdominick05/gantry?rev=067f3d94359f8482e7e55eda6fba28022728f99d#067f3d94359f8482e7e55eda6fba28022728f99d"
 dependencies = [
  "anyhow",
  "ash",
@@ -1292,7 +1292,7 @@ dependencies = [
 [[package]]
 name = "gantry-host-api"
 version = "0.1.0-alpha.1"
-source = "git+https://github.com/jdominick05/gantry?rev=bf89983#bf899836ab0008554cd206febdaab67d85f97108"
+source = "git+https://github.com/jdominick05/gantry?rev=067f3d94359f8482e7e55eda6fba28022728f99d#067f3d94359f8482e7e55eda6fba28022728f99d"
 
 [[package]]
 name = "gethostname"
@@ -1343,7 +1343,7 @@ dependencies = [
 [[package]]
 name = "gfx10-spv"
 version = "0.1.0-alpha.1"
-source = "git+https://github.com/jdominick05/gantry?rev=bf89983#bf899836ab0008554cd206febdaab67d85f97108"
+source = "git+https://github.com/jdominick05/gantry?rev=067f3d94359f8482e7e55eda6fba28022728f99d#067f3d94359f8482e7e55eda6fba28022728f99d"
 dependencies = [
  "thiserror 2.0.21",
 ]
@@ -2869,7 +2869,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -3208,7 +3208,7 @@ dependencies = [
  "getrandom 0.4.4",
  "once_cell",
  "rustix 1.1.6",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]

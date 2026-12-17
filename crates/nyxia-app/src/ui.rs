@@ -3988,7 +3988,8 @@ impl NyxiaApp {
                                 std::thread::spawn(move || {
                                     let res = crate::bench::run_bench_suite(
                                         &BenchPage::ALL,
-                                        1,
+                                        100,
+                                        None,
                                         dev,
                                         true,
                                         None,
@@ -4079,7 +4080,13 @@ impl NyxiaApp {
                                             .spacing([12.0, 3.0])
                                             .show(ui, |ui| {
                                                 for hdr in [
-                                                    "Page", "Status", "Avg ms", "FPS", "Val Err",
+                                                    "Page",
+                                                    "Status",
+                                                    "Frames",
+                                                    "Median ms",
+                                                    "P95 ms",
+                                                    "FPS",
+                                                    "Val Err",
                                                     "BLAKE3",
                                                 ] {
                                                     ui.label(
@@ -4102,9 +4109,20 @@ impl NyxiaApp {
                                                         ),
                                                     );
                                                     ui.label(
+                                                        RichText::new(p.frames.to_string())
+                                                            .size(11.0),
+                                                    );
+                                                    ui.label(
                                                         RichText::new(format!(
                                                             "{:.2}",
-                                                            p.avg_frame_ms
+                                                            p.median_frame_ms
+                                                        ))
+                                                        .size(11.0),
+                                                    );
+                                                    ui.label(
+                                                        RichText::new(format!(
+                                                            "{:.2}",
+                                                            p.p95_frame_ms
                                                         ))
                                                         .size(11.0),
                                                     );
