@@ -1344,7 +1344,8 @@ fn windows_x64_out_of_order_guard_drop_and_cross_thread_load_library_refresh() {
     let base_idx = nyxia_hle::GUEST_STATIC_TLS_BASE_INDEX;
     let g_outer = GuestStaticTlsGuard::enter(&[(base_idx, tpl_a.clone())]).unwrap();
     let g_inner =
-        GuestStaticTlsGuard::enter(&[(base_idx, tpl_a), (base_idx + 1, tpl_b.clone())]).unwrap();
+        GuestStaticTlsGuard::enter(&[(base_idx, tpl_a.clone()), (base_idx + 1, tpl_b.clone())])
+            .unwrap();
     drop(g_outer); // Out-of-order drop!
     // `base_idx`'s block must remain valid and retain its initialized bytes through `g_inner`.
     let slot_val = unsafe {
@@ -1353,8 +1354,28 @@ fn windows_x64_out_of_order_guard_drop_and_cross_thread_load_library_refresh() {
         *(*tls_table.add(base_idx as usize))
     };
     assert_eq!(slot_val, 0x4433_2211);
-    assert!(GuestStaticTlsGuard::refresh_active(&[(base_idx + 2, tpl_b)]).unwrap());
+    assert!(GuestStaticTlsGuard::refresh_active(&[(base_idx + 2, tpl_b.clone())]).unwrap());
     drop(g_inner);
+
+    // 1b. Swapped -> placeholder -> swapped interleaving: drop bottom first, then top, then
+    // verify guest slot, host thread_local!, and refresh_active through the surviving placeholder.
+    std::thread_local! {
+        static HOST_INTERLEAVE_TLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0x7777_8888) };
+    }
+    let g_bot = GuestStaticTlsGuard::enter(&[(base_idx, tpl_a)]).unwrap();
+    let g_mid = GuestStaticTlsGuard::enter_upgradeable(&[]).unwrap();
+    let g_top = GuestStaticTlsGuard::enter(&[(base_idx + 1, tpl_b.clone())]).unwrap();
+    drop(g_bot);
+    drop(g_top);
+    let mid_guest_val = unsafe {
+        let tls_table: *const *const u32;
+        core::arch::asm!("mov {}, gs:[0x58]", out(reg) tls_table, options(nostack, readonly, preserves_flags));
+        *(*tls_table.add(base_idx as usize))
+    };
+    assert_eq!(mid_guest_val, 0x4433_2211);
+    assert_eq!(HOST_INTERLEAVE_TLS.with(std::cell::Cell::get), 0x7777_8888);
+    assert!(GuestStaticTlsGuard::refresh_active(&[(base_idx + 2, tpl_b)]).unwrap());
+    drop(g_mid);
 
     // 2. Cross-thread runtime LoadLibraryA refreshes a pre-existing suspended worker thread.
     let mut dll = PeBuilder::new(0x1_8000_0000, true);
