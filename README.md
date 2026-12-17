@@ -28,9 +28,9 @@
 ---
 
 > [!NOTE]
-> **Early Development Status:** Nyxia is in active bringup (**Milestone 5C+**) and **cannot boot retail Xbox Series X|S games yet**.
+> **Early Development Status:** Nyxia is in active bringup (**Milestone 6G+**) and **cannot boot retail Xbox Series X|S games yet**.
 >
-> **What works today:** The bundled 9-page **`Nyxia Capability Bench`** (`titles/nyxia-bench.szvd` — compute, 3D raster, textures, temporal upscaling, I/O & audio, BVH ray tracing, DXIL SM 6.0+, FSR 4 / Frame Gen, and Xbox GDK / `DirectStorage` / `XAudio2`), clean-room Win64 PE32+ + D3D12 + GFX10.3 homebrew demos (`--homebrew-demo`, `--homebrew-3d-demo`), and the Vulkan 1.3 compute proof (`--smoke`) run end-to-end on [Gantry](https://github.com/jdominick05/gantry) with zero Vulkan validation errors, alongside the `.szvd` v1 game archive toolkit (`nyxia-pack`) and portable `egui` desktop shell (`nyxia-app`). Every future major capability adds a living showcase page to `nyxia-bench.szvd` and hardware-report verification. Follow the [Roadmap](docs/roadmap.md) and [Compatibility Matrix](docs/compatibility.md) as we expand Win32/console HLE and shader coverage.
+> **What works today:** The bundled 10-page **`Nyxia Capability Bench`** (`titles/nyxia-bench.szvd` — compute, 3D raster, textures, temporal upscaling, I/O & audio, BVH ray tracing, DXIL SM 6.0+, FSR 4 / Frame Gen, Xbox GDK / `DirectStorage` / `XAudio2`, and DXIL SM 6.6 `ResourceDescriptorHeap[]` bindless + structured loops/branching), clean-room Win64 PE32+ + D3D12 + GFX10.3/DXIL homebrew demos (`--homebrew-demo`, `--homebrew-3d-demo`), and the Vulkan 1.3 compute proof (`--smoke`) run end-to-end on [Gantry](https://github.com/jdominick05/gantry) with zero Vulkan validation errors, alongside the `.szvd` v1 game archive toolkit (`nyxia-pack`), `--audit-imports` / `--dry-run-boot` diagnostics, and portable `egui` desktop shell (`nyxia-app`). Every future major capability adds a living showcase page to `nyxia-bench.szvd` and hardware-report verification. Follow the [Roadmap](docs/roadmap.md) and [Compatibility Matrix](docs/compatibility.md) as we expand Win32/console HLE and shader coverage.
 
 ## Why Nyxia?
 
@@ -49,9 +49,9 @@
 |---|---|---|
 | Core `.szvd` storage & CLI (`nyxia-vfs`, `nyxia-pack`) | ✅ Working | `.szvd` v1 streaming multi-threaded packer, delta overlays & whiteouts, CRC-32C + BLAKE3 Merkle integrity |
 | Cross-platform OS layer (`nyxia-os`) | ✅ Working | `HostMemory`, `PageWatch`, `HostClock`, `HostThread`, `HostEvent`/`HostSemaphore`/`HostMutex`/`AddressWaitTable`, `RingBufferAudio` + Windows `winmm` playback, `VirtualInput` + 4-slot Windows XInput polling |
-| Console Kernel / OS HLE (`nyxia-hle`) | ✅ Working (5C) | PE32+ loader, recursive `.szvd` DLL loading, export forwarders, `DllMain` & PE static/dynamic TLS, Win64 threads/sync/heap/XInput, MSVC CRT + `Win32Application` `user32.dll`, Xbox GDK (`XGameRuntime`/`XTaskQueue`/`XUser`/`XSystem`), `DirectStorage` over `.szvd`, and `XAudio2` over `RingBufferAudio` |
-| D3D12 & Shader Bridge (`nyxia-d3d12`) | ✅ Working (5A) | Win64 COM D3D12 + DXGI swapchain (`FrameSink`), Gantry RFC 0021 placed resources (`CreateHeap`/`CreatePlacedResource`), `D3D12SerializeRootSignature`, pure-Rust DXBC SM5 → SPIR-V 1.6 (incl. CBV/Texture), clean-room DXIL SM 6.0+ (LLVM 3.7 bitcode) → SPIR-V 1.6, `NYXS` GFX10.3 → `gfx10-spv` shader cache |
-| Portable `egui` UI & Runtime (`nyxia-app`) | ✅ Working (5B) | 8 Dark/Light themes, List/Grid cover art, `.szvd` browser & packer, pop-out native OS title windows, bundled 9-page `nyxia-bench.szvd` (living showcase + hardware report copy), `Uncapped/60/120` pacing, FidelityFX SDK 2.x FFI + `FSR 3.1.5` Frame Gen (`t=0.5`) + `FSR 4 INT8/FP8`, no-blank-console Windows GUI, and one-click SHA-256-verified in-place updater |
+| Console Kernel / OS HLE (`nyxia-hle`) | ✅ Working (6G) | PE32+ loader, recursive `.szvd` DLL loading, delay-load & `.pdata` unwinding, API-Set/UCRT/Win32/GameCore/Winsock2/WinHTTP/MF/Audio DSP HLE, export forwarders, `DllMain` & PE static/dynamic TLS, Win64 threads/sync/heap/XInput, Xbox GDK, `DirectStorage` over `.szvd`, `XAudio2`, recursive import audit & `LaunchPlan` |
+| D3D12 & Shader Bridge (`nyxia-d3d12`) | ✅ Working (6F) | Win64 COM D3D12 + DXGI swapchain (`FrameSink`), Gantry RFC 0021 placed resources (`CreateHeap`/`CreatePlacedResource`), `D3D12SerializeRootSignature`, pure-Rust DXBC SM5 → SPIR-V 1.6, clean-room DXIL SM 6.0+/6.6 (structured CFG, loops, phi, textures, samplers, `ResourceDescriptorHeap[]`) → SPIR-V 1.6, `NYXS` GFX10.3 → `gfx10-spv` shader cache |
+| Portable `egui` UI & Runtime (`nyxia-app`) | ✅ Working (6G+) | 8 Dark/Light themes, List/Grid cover art, `.szvd` browser & packer, pop-out native OS title windows, bundled 10-page `nyxia-bench.szvd` (100-frame warmed-up median/P95 timing + hardware report copy), `Uncapped/60/120` pacing, GPU-compute Vulkan 1.3 FSR 4 / Frame Gen (15×–36× speedup), `--audit-imports` & `--dry-run-boot`, no-blank-console Windows GUI, and one-click SHA-256-verified in-place updater |
 
 See [docs/roadmap.md](docs/roadmap.md) for the milestone plan and [docs/compatibility.md](docs/compatibility.md) for current compatibility status.
 
@@ -76,9 +76,9 @@ See [docs/roadmap.md](docs/roadmap.md) for the milestone plan and [docs/compatib
 
 ## Test Your Hardware (Help Build the GPU Matrix)
 
-Every portable release on the [Releases page](https://github.com/jdominick05/nyxia/releases) ships with the bundled 9-page **`Nyxia Capability Bench`** (`titles/nyxia-bench.szvd`) to test Vulkan 1.3 driver behavior across AMD, NVIDIA, Intel, and Linux GPUs (see the [Verified GPU Matrix](docs/compatibility.md#verified-gpu-hardware-matrix-nyxia-benchszvd)).
+Every portable release on the [Releases page](https://github.com/jdominick05/nyxia/releases) ships with the bundled 10-page **`Nyxia Capability Bench`** (`titles/nyxia-bench.szvd`) to test Vulkan 1.3 driver behavior across AMD, NVIDIA, Intel, and Linux GPUs (see the [Verified GPU Matrix](docs/compatibility.md#verified-gpu-hardware-matrix-nyxia-benchszvd)).
 
-- **In the desktop app (2 clicks):** Download and extract the portable archive, run `nyxia-app`, launch **Nyxia Capability Bench**, then click **Run All 9 & Copy Hardware Report** → **Open Hardware Issue**.
+- **In the desktop app (2 clicks):** Download and extract the portable archive, run `nyxia-app`, launch **Nyxia Capability Bench**, then click **Run All 10 & Copy Hardware Report** → **Open Hardware Issue**.
 - **Using an AI coding agent (source-first, audit-friendly prompt):** Paste the prompt below into Claude Code, Codex, Antigravity, Cursor, or Gemini CLI. It tells the agent to inspect the open-source Rust code and build from source first (or guide you through verifying the SLSA Level 3 portable release yourself if Rust isn't installed):
 
 ```text
@@ -87,13 +87,13 @@ I want to submit a Vulkan 1.3 GPU hardware compatibility report for the open-sou
 1. Inspect & run the benchmark (source-first):
    - Clone `https://github.com/jdominick05/nyxia` into a fresh temporary directory and briefly inspect `crates/nyxia-app/src/main.rs` and `crates/nyxia-app/src/bench.rs` to verify it is a benign local Vulkan 1.3 benchmark.
    - If Rust (`cargo`) is installed, build and run from source with `VK_LOADER_LAYERS_DISABLE=~implicit~` (so third-party overlays like Steam/RTSS/OBS/Overwolf don't interfere):
-     `cargo run --release -p nyxia-app -- --bench --page all --frames 1 --validation --json-report report.json`
+     `cargo run --release -p nyxia-app -- --bench --page all --validation --json-report report.json`
    - If Rust is not installed, walk me through verifying the official SLSA Level 3 attested portable archive on https://github.com/jdominick05/nyxia/releases (`SHA256SUMS.txt` + `gh attestation verify <archive> --repo jdominick05/nyxia`) so I can run the `--bench` command myself and hand you `report.json`.
    - If `--device 0` is an integrated GPU and a discrete GPU is also present, test the discrete GPU too (`--device 1`) or report both.
 
 2. Format a privacy-safe report & file the GitHub issue:
    - Read `report.json` and format it using Nyxia's Hardware Compatibility Report Markdown format:
-     - Overall (`PASS`/`FAIL`), Nyxia Version, OS / Arch, GPU Adapter (`vendor:device`), Vulkan API / Driver (plus actual driver string like NVIDIA/Adrenalin/Mesa if available), Validation status (`active` vs `inactive`), Features line, and the 9-page Markdown table (`Page | Status | Size | Frames | Avg ms | Uncapped FPS | Val Err | Readback BLAKE3` with 12-char hash prefixes).
+     - Overall (`PASS`/`FAIL`), Nyxia Version, OS / Arch, GPU Adapter (`vendor:device`), Vulkan API / Driver (plus actual driver string like NVIDIA/Adrenalin/Mesa if available), Validation status (`active` vs `inactive`), Features line, Warmup count, and the 10-page Markdown table (`Page | Status | Size | Frames | Median ms | P95 ms | Median FPS | Val Err | Readback BLAKE3` with 12-char hash prefixes).
    - Double-check the final issue body contains zero usernames, hostnames, local file paths, or private data.
    - Open an issue on `jdominick05/nyxia` titled `[hw-report] <GPU Adapter> (<OS>)` via `gh issue create -R jdominick05/nyxia --title "..." --body-file -` (or, if `gh` isn't logged in, print the ready-to-paste Markdown report and link https://github.com/jdominick05/nyxia/issues/new?template=hardware_report.yml).
 

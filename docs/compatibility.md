@@ -1,6 +1,6 @@
 # Nyxia Compatibility Status
 
-Nyxia is in **early active bringup** (**Milestone 5C+**). Clean-room Win64 PE32+ + D3D12 + GFX10.3/DXIL homebrew executables, Microsoft `DirectX-Graphics-Samples` patterns (`D3D12HelloTriangle`, `D3D12HelloConstBuffers`, `D3D12HelloTexture`), and Xbox GDK / `DirectStorage` / `XAudio2` HLE workloads run live on [Gantry](https://github.com/jdominick05/gantry) `VkHost` with zero Vulkan validation errors, while retail Xbox Series X|S titles are **not yet supported**.
+Nyxia is in **early active bringup** (**Milestone 6G+**). Clean-room Win64 PE32+ + D3D12 + GFX10.3/DXIL homebrew executables, Microsoft `DirectX-Graphics-Samples` patterns (`D3D12HelloTriangle`, `D3D12HelloConstBuffers`, `D3D12HelloTexture`), and Xbox GDK / `DirectStorage` / `XAudio2` HLE workloads run live on [Gantry](https://github.com/jdominick05/gantry) `VkHost` with zero Vulkan validation errors, while retail Xbox Series X|S titles are **not yet supported**.
 
 See [docs/roadmap.md](roadmap.md) for the milestone plan and [docs/upscaling.md](upscaling.md) for temporal upscaling and frame pacing details.
 
@@ -23,7 +23,7 @@ See [docs/roadmap.md](roadmap.md) for the milestone plan and [docs/upscaling.md]
 
 | Target / Workload | Category | Status | Verified Environments | Notes |
 |---|---|---|---|---|
-| **Bundled `Nyxia Capability Bench`** (`titles/nyxia-bench.szvd`, `--bench`) | Clean-Room Homebrew | **Playable** | AMD RDNA 3/4 (Windows) · NVIDIA Turing/Blackwell (Windows) · Mesa `llvmpipe` (Ubuntu 24.04 CI / Linux) | 9-page living capability showcase (`compute`, `raster3d`, `textures`, `temporal`, `io`, `bvh-rt`, `dxil-sm6`, `fsr4-fg`, `xbox-gdk`) with pop-out window, XInput/audio feedback, and `0` validation errors. Every future major capability adds a living showcase page + hardware-report verification. |
+| **Bundled `Nyxia Capability Bench`** (`titles/nyxia-bench.szvd`, `--bench`) | Clean-Room Homebrew | **Playable** | AMD RDNA 3/4 (Windows) · NVIDIA Turing/Blackwell (Windows) · Mesa `llvmpipe` (Ubuntu 24.04 CI / Linux) | 10-page living capability showcase (`compute`, `raster3d`, `textures`, `temporal`, `io`, `bvh-rt`, `dxil-sm6`, `fsr4-fg`, `xbox-gdk`, `dxil-sm66`) with pop-out window, GPU-compute FSR 4/FG, 100-frame warmed-up median/P95 timing, XInput/audio feedback, and `0` validation errors. Every future major capability adds a living showcase page + hardware-report verification. |
 | **Built-in D3D12 Homebrew Demo** (`nyxia-app --homebrew-demo`) | Clean-Room Homebrew | **Playable** | AMD RDNA3 (Windows) · Mesa `llvmpipe` (Ubuntu 24.04 CI) | Exercises `nyxia-hle` PE32+ + `nyxia-d3d12` (`ID3D12Device`, `IDXGISwapChain3`, `FrameSink`, `XInput`) with `0` Vulkan validation errors. |
 | **Built-in 3D Temporal GFX10.3 Demo** (`nyxia-app --homebrew-3d-demo`) | Clean-Room Homebrew | **Playable** | AMD RDNA3 (Windows) · Mesa `llvmpipe` (Ubuntu 24.04 CI) | Rotating 3D geometry with `GFX10.3 -> SPIR-V 1.6`, depth + motion vectors, and FidelityFX 2.x temporal upscaler seam (`0` Vulkan validation errors). |
 | **Gantry GPU Smoke Proof** (`nyxia-app --smoke`) | Diagnostics | **Diagnostics Only** | AMD RDNA3 (Windows) · Mesa `llvmpipe` (Ubuntu 24.04 CI) | Mounts `.szvd` via `LayeredVfs`, verifies BLAKE3 integrity, compiles GFX10.3 compute shader, and verifies exact buffer readback. |
@@ -34,7 +34,7 @@ See [docs/roadmap.md](roadmap.md) for the milestone plan and [docs/upscaling.md]
 
 ## Verified GPU Hardware Matrix (`nyxia-bench.szvd`)
 
-Community and CI hardware reports verifying the evolving `nyxia-bench.szvd` capability suite (earlier 6-page reports noted; 9-page reports now active):
+Community and CI hardware reports verifying the evolving `nyxia-bench.szvd` capability suite (earlier 6-page v1 and 9-page v2 reports noted; 10-page v3 reports now active):
 
 | GPU Adapter | Arch / PCI ID | OS / Driver | Result | Validation | Uncapped FPS Range | FSR 4 Tier Detected | Report |
 |---|---|---|---|---|---|---|---|
@@ -54,7 +54,7 @@ Community and CI hardware reports verifying the evolving `nyxia-bench.szvd` capa
 
 ## Reporting Compatibility Findings
 
-- **GUI (2 clicks):** Launch **Nyxia Capability Bench** inside `nyxia-app`, click **Run All 9 & Copy Hardware Report**, then click **Open Hardware Issue** (or open the [Hardware Compatibility Report template](https://github.com/jdominick05/nyxia/issues/new?template=hardware_report.yml)).
+- **GUI (2 clicks):** Launch **Nyxia Capability Bench** inside `nyxia-app`, click **Run All 10 & Copy Hardware Report**, then click **Open Hardware Issue** (or open the [Hardware Compatibility Report template](https://github.com/jdominick05/nyxia/issues/new?template=hardware_report.yml)).
 - **Headless CLI:** Run `VK_LOADER_LAYERS_DISABLE=~implicit~ nyxia-app --bench --page all --frames 100 --validation --json-report report.json`.
 - **AI Coding Agent (source-first, audit-friendly workflow):** Paste the prompt below into Claude Code, Codex, Antigravity, Cursor, or Gemini CLI. Inspecting and building from source avoids untrusted-binary safety refusals while still producing a verified hardware report:
 
@@ -70,7 +70,7 @@ I want to submit a Vulkan 1.3 GPU hardware compatibility report for the open-sou
 
 2. Format a privacy-safe report & file the GitHub issue:
    - Read `report.json` and format it using Nyxia's Hardware Compatibility Report Markdown format:
-     - Overall (`PASS`/`FAIL`), Nyxia Version, OS / Arch, GPU Adapter (`vendor:device`), Vulkan API / Driver (plus actual driver string like NVIDIA/Adrenalin/Mesa if available), Validation status (`active` vs `inactive`), Features line, Warmup count, and the 9-page Markdown table (`Page | Status | Size | Frames | Median ms | P95 ms | FPS | Val Err | Readback BLAKE3` with 12-char hash prefixes).
+     - Overall (`PASS`/`FAIL`), Nyxia Version, OS / Arch, GPU Adapter (`vendor:device`), Vulkan API / Driver (plus actual driver string like NVIDIA/Adrenalin/Mesa if available), Validation status (`active` vs `inactive`), Features line, Warmup count, and the 10-page Markdown table (`Page | Status | Size | Frames | Median ms | P95 ms | Median FPS | Val Err | Readback BLAKE3` with 12-char hash prefixes).
    - Double-check the final issue body contains zero usernames, hostnames, local file paths, or private data.
    - Open an issue on `jdominick05/nyxia` titled `[hw-report] <GPU Adapter> (<OS>)` via `gh issue create -R jdominick05/nyxia --title "..." --body-file -` (or, if `gh` isn't logged in, print the ready-to-paste Markdown report and link https://github.com/jdominick05/nyxia/issues/new?template=hardware_report.yml).
 

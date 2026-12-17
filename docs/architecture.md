@@ -1,6 +1,6 @@
 # Nyxia Architecture
 
-Nyxia is a clean-room `AGPL-3.0-or-later` Xbox Series X|S (Gen9) emulator workspace built in Rust on top of the MIT-licensed [Gantry](https://github.com/jdominick05/gantry) GPU core (`rev = "bf89983"`).
+Nyxia is a clean-room `AGPL-3.0-or-later` Xbox Series X|S (Gen9) emulator workspace built in Rust on top of the MIT-licensed [Gantry](https://github.com/jdominick05/gantry) GPU core (`rev = "067f3d9"`, including the Linux Mesa RADV canonical 48-bit VA fix).
 
 See [README.md](../README.md) for the player-facing overview, [docs/compatibility.md](compatibility.md) for compatibility status, and [docs/roadmap.md](roadmap.md) for upcoming milestones.
 
@@ -63,9 +63,9 @@ flowchart TD
 | `crates/nyxia-vfs` | Implemented | `TitleVfs` trait (`read_at` via lock-free positional OS I/O), `.szvd` v1 streaming multi-threaded reader/writer, `LooseDirVfs`, `LayeredVfs` with delta overlays and whiteouts, BLAKE3 Merkle integrity, and raw image adapter traits (`RawImageAdapter`, `XvdAdapter`). |
 | `crates/nyxia-pack` | Implemented | Standalone CLI tool for creating, patching (`delta`), verifying, inspecting (`info`), and extracting `.szvd` v1 virtual disk containers. |
 | `crates/nyxia-os` | Implemented | Cross-platform neutral OS trait seam: `HostMemory`, `PageWatch`, `HostClock`, `HostThread` (`StdHostThread`), sync primitives (`HostEvent`, `HostSemaphore`, `HostMutex`, `AddressWaitTable`), `RingBufferAudio`, and `VirtualInput` (Linux `PageWatch` currently stubbed). |
-| `crates/nyxia-hle` | Implemented | Clean-room PE32+ (AMD64) loader, recursive `.szvd` DLL loading, export forwarders, `DllMain` & PE static/dynamic TLS, Win64 threads/sync/heap/XInput, MSVC CRT stubs, `Win32Application` `user32.dll`, Xbox GDK (`xgameruntime`), `DirectStorage` over `.szvd`, and `XAudio2` over `RingBufferAudio`. |
-| `crates/nyxia-d3d12` | Implemented | Clean-room Win64 `extern "win64"` COM D3D12 + DXGI swapchain (`FrameSink`), Gantry RFC 0021 placed resources (`CreateHeap`/`CreatePlacedResource`), `D3D12SerializeRootSignature`, pure-Rust DXBC SM5 → SPIR-V 1.6, clean-room DXIL SM 6.0+ (LLVM 3.7 bitcode) → SPIR-V 1.6, and `NYXS` GFX10.3 → `gfx10-spv` BLAKE3 shader cache. |
-| `crates/nyxia-app` | Implemented | Portable `egui`/`eframe` desktop shell (8 Dark/Light themes, List/Grid cover art, `.szvd` browser & packer, no-blank-console Windows GUI, one-click SHA-256-verified in-place updater), live Launch emulation viewport (`Uncapped`/`60`/`120` pacing), 9-page living `nyxia-bench.szvd` showcase, FidelityFX SDK 2.x FFI + `FSR 3.1.5` Frame Gen + `FSR 4 INT8/FP8` upscaler seam, deterministic `--dump-ui-png`, and `--smoke` / `--homebrew-demo` / `--homebrew-3d-demo` / `--bench` runners. |
+| `crates/nyxia-hle` | Implemented | Clean-room PE32+ (AMD64) loader, recursive `.szvd` DLL loading, delay-load & `.pdata` unwinding, API-Set/UCRT/Win32/GameCore/Winsock2/WinHTTP/MF/Audio DSP HLE, export forwarders, `DllMain` & PE static/dynamic TLS, Win64 threads/sync/heap/XInput, Xbox GDK (`xgameruntime`), `DirectStorage` over `.szvd`, `XAudio2` over `RingBufferAudio`, recursive import audit, and `LaunchPlan`. |
+| `crates/nyxia-d3d12` | Implemented | Clean-room Win64 `extern "win64"` COM D3D12 + DXGI swapchain (`FrameSink`), Gantry RFC 0021 placed resources (`CreateHeap`/`CreatePlacedResource`), `D3D12SerializeRootSignature`, pure-Rust DXBC SM5 → SPIR-V 1.6, clean-room DXIL SM 6.0+/6.6 (structured CFG, loops, phi, textures, samplers, `ResourceDescriptorHeap[]`) → SPIR-V 1.6, and `NYXS` GFX10.3 → `gfx10-spv` BLAKE3 shader cache. |
+| `crates/nyxia-app` | Implemented | Portable `egui`/`eframe` desktop shell (8 Dark/Light themes, List/Grid cover art, `.szvd` browser & packer, no-blank-console Windows GUI, one-click SHA-256-verified in-place updater), live Launch emulation viewport (`Uncapped`/`60`/`120` pacing), 10-page living `nyxia-bench.szvd` v3 showcase, GPU-compute Vulkan 1.3 `gpu_upscale.rs` FSR 4/FG + FidelityFX SDK 2.x FFI, deterministic `--dump-ui-png`, and `--smoke` / `--homebrew-demo` / `--homebrew-3d-demo` / `--bench` / `--audit-imports` / `--dry-run-boot` runners. |
 
 ---
 
@@ -79,7 +79,7 @@ flowchart TD
 
 ## Strict Dependency & Clean-Room Rules
 
-- **Versioned MIT Gantry boundary:** `nyxia-d3d12` and `nyxia-app` depend only on pinned MIT Gantry crates (`gfx10-spv`, `gantry-host-api`, `gantry-host` at `rev = "bf89983"` in `Cargo.toml`). Emulator-specific logic never leaks back into Gantry.
+- **Versioned MIT Gantry boundary:** `nyxia-d3d12` and `nyxia-app` depend only on pinned MIT Gantry crates (`gfx10-spv`, `gantry-host-api`, `gantry-host` at `rev = "067f3d9"` in `Cargo.toml`). Emulator-specific logic never leaks back into Gantry.
 - **OS trait isolation:** `nyxia-os` exposes pure Rust traits and typed errors so Windows, Linux, and future platforms share identical upper-layer contracts.
 - **Clean-room provenance:** All crates and specifications (including [docs/szvd-format.md](szvd-format.md)) are original clean-room implementations; third-party dependencies are tracked in [THIRD_PARTY.md](../THIRD_PARTY.md).
 

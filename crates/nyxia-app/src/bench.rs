@@ -1,4 +1,4 @@
-//! Bundled 9-page clean-room `nyxia-bench.szvd` capability bench, headless
+//! Bundled 10-page clean-room `nyxia-bench.szvd` capability bench, headless
 //! CLI runner, and privacy-safe hardware compatibility report generator.
 
 use std::fs;
@@ -58,9 +58,9 @@ use crate::library::encode_hex;
 use crate::runtime::{RuntimeState, build_homebrew_guest_pe};
 use crate::upscale::{FrameCapMode, Fsr4Tier, Halton23, UpscalerBackend, UpscalerQuality};
 
-/// Fixed output width for all 9 `nyxia-bench` pages.
+/// Fixed output width for all 10 `nyxia-bench` pages.
 pub const BENCH_WIDTH: u32 = 256;
-/// Fixed output height for all 9 `nyxia-bench` pages.
+/// Fixed output height for all 10 `nyxia-bench` pages.
 pub const BENCH_HEIGHT: u32 = 256;
 /// Default archive filename for the bundled capability bench.
 pub const BENCH_SZVD_FILENAME: &str = "nyxia-bench.szvd";
@@ -135,7 +135,7 @@ const fn mubuf_off(opcode: u32, vdata: u32, vaddr: u32, srsrc_base: u32, offset:
     [w0, w1]
 }
 
-/// The 9 benchmark pages inside `nyxia-bench.szvd`.
+/// The 10 benchmark pages inside `nyxia-bench.szvd`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum BenchPage {
@@ -148,11 +148,12 @@ pub enum BenchPage {
     DxilSm6,
     Fsr4Fg,
     XboxGdk,
+    DxilSm66,
 }
 
 impl BenchPage {
-    /// All 9 benchmark pages in canonical display order.
-    pub const ALL: [Self; 9] = [
+    /// All 10 benchmark pages in canonical display order.
+    pub const ALL: [Self; 10] = [
         Self::Compute,
         Self::Raster3d,
         Self::Textures,
@@ -162,6 +163,7 @@ impl BenchPage {
         Self::DxilSm6,
         Self::Fsr4Fg,
         Self::XboxGdk,
+        Self::DxilSm66,
     ];
 
     /// Parse a CLI `--page` value.
@@ -176,8 +178,9 @@ impl BenchPage {
             "dxil-sm6" | "dxil_sm6" => Ok(Self::DxilSm6),
             "fsr4-fg" | "fsr4_fg" => Ok(Self::Fsr4Fg),
             "xbox-gdk" | "xbox_gdk" => Ok(Self::XboxGdk),
+            "dxil-sm66" | "dxil_sm66" => Ok(Self::DxilSm66),
             other => Err(anyhow!(
-                "unknown bench page '{other}' (expected compute|raster3d|textures|temporal|io|bvh-rt|dxil-sm6|fsr4-fg|xbox-gdk|all)"
+                "unknown bench page '{other}' (expected compute|raster3d|textures|temporal|io|bvh-rt|dxil-sm6|fsr4-fg|xbox-gdk|dxil-sm66|all)"
             )),
         }
     }
@@ -195,6 +198,7 @@ impl BenchPage {
             Self::DxilSm6 => "dxil-sm6",
             Self::Fsr4Fg => "fsr4-fg",
             Self::XboxGdk => "xbox-gdk",
+            Self::DxilSm66 => "dxil-sm66",
         }
     }
 
@@ -211,6 +215,7 @@ impl BenchPage {
             Self::DxilSm6 => "DXIL SM 6.0+ -> SPIR-V 1.6",
             Self::Fsr4Fg => "FSR 4 Lanczos+RCAS & Frame Gen",
             Self::XboxGdk => "Xbox GDK, DirectStorage & XAudio2",
+            Self::DxilSm66 => "DXIL SM 6.6 Bindless Heap & Loops",
         }
     }
 
@@ -227,6 +232,7 @@ impl BenchPage {
             Self::DxilSm6 => "7: DXIL SM6",
             Self::Fsr4Fg => "8: FSR 4 / FG",
             Self::XboxGdk => "9: Xbox GDK",
+            Self::DxilSm66 => "10: SM 6.6",
         }
     }
 
@@ -243,6 +249,7 @@ impl BenchPage {
             Self::DxilSm6 => "bench_dxil_sm6.png",
             Self::Fsr4Fg => "bench_fsr4_fg.png",
             Self::XboxGdk => "bench_xbox_gdk.png",
+            Self::DxilSm66 => "bench_dxil_sm66.png",
         }
     }
 
@@ -259,6 +266,7 @@ impl BenchPage {
             Self::DxilSm6 => "shaders/bench_dxil_sm6.dxil",
             Self::Fsr4Fg => "shaders/bench_fsr4_fg.nyxs",
             Self::XboxGdk => "shaders/bench_xbox_gdk.nyxs",
+            Self::DxilSm66 => "shaders/dxil_sm66.dxil",
         }
     }
 
@@ -274,7 +282,8 @@ impl BenchPage {
             Self::BvhRt => Self::DxilSm6,
             Self::DxilSm6 => Self::Fsr4Fg,
             Self::Fsr4Fg => Self::XboxGdk,
-            Self::XboxGdk => Self::Compute,
+            Self::XboxGdk => Self::DxilSm66,
+            Self::DxilSm66 => Self::Compute,
         }
     }
 
@@ -282,7 +291,7 @@ impl BenchPage {
     #[must_use]
     pub const fn prev(self) -> Self {
         match self {
-            Self::Compute => Self::XboxGdk,
+            Self::Compute => Self::DxilSm66,
             Self::Raster3d => Self::Compute,
             Self::Textures => Self::Raster3d,
             Self::Temporal => Self::Textures,
@@ -291,6 +300,7 @@ impl BenchPage {
             Self::DxilSm6 => Self::BvhRt,
             Self::Fsr4Fg => Self::DxilSm6,
             Self::XboxGdk => Self::Fsr4Fg,
+            Self::DxilSm66 => Self::XboxGdk,
         }
     }
 }
@@ -2141,7 +2151,14 @@ pub fn build_bench_cover_png() -> Vec<u8> {
     encode_rgba_png(w, h, &rgba).expect("encode bench cover PNG")
 }
 
-/// Build the clean-room 9-page `nyxia-bench.szvd` archive at `dest_szvd`.
+/// Page 10 (`dxil-sm66`): Clean-room DXIL SM 6.6 (`cs_6_6`) shader with
+/// `ResourceDescriptorHeap[]` bindless indexing, structured `for` loop, and `if`/`else` branching.
+#[must_use]
+pub fn build_bench_dxil_sm66() -> Vec<u8> {
+    include_bytes!("../shaders/dxil_sm66_bench.dxil").to_vec()
+}
+
+/// Build the clean-room 10-page `nyxia-bench.szvd` archive at `dest_szvd`.
 pub fn build_bench_szvd(dest_szvd: &Path) -> Result<()> {
     if let Some(parent) = dest_szvd.parent()
         && !parent.as_os_str().is_empty()
@@ -2216,6 +2233,10 @@ pub fn build_bench_szvd(dest_szvd: &Path) -> Result<()> {
         stage.join(BenchPage::XboxGdk.nyxs_path()),
         build_bench_xbox_gdk_nyxs(),
     )?;
+    fs::write(
+        stage.join(BenchPage::DxilSm66.nyxs_path()),
+        build_bench_dxil_sm66(),
+    )?;
 
     let res = SzvdWriter::pack_dir(&stage, dest_szvd, SzvdOptions::default());
     let _ = fs::remove_dir_all(&stage);
@@ -2265,6 +2286,519 @@ struct PageGpuPipeline {
     pso: ComputePipelineId,
     extra_uavs: usize,
     with_srv: bool,
+}
+
+unsafe fn com_release_ptr(ptr: *mut std::ffi::c_void) {
+    if !ptr.is_null() {
+        unsafe {
+            let vtbl = *(ptr as *const *const nyxia_d3d12::com::IUnknownVtbl);
+            ((*vtbl).release)(ptr);
+        }
+    }
+}
+
+/// Reusable D3D12 SM 6.6 bindless (`ResourceDescriptorHeap[]`) compute runner
+/// for Page 10 (`dxil-sm66`). Keeps PSO, descriptor heap, and buffers alive across
+/// warmup and measured frames so repeated dispatches have zero per-frame setup cost.
+struct DxilSm66Runner {
+    _dev: nyxia_d3d12::com::ComPtr<nyxia_d3d12::ID3D12Device>,
+    rs_ptr: *mut std::ffi::c_void,
+    pso_ptr: *mut std::ffi::c_void,
+    queue_ptr: *mut std::ffi::c_void,
+    alloc_ptr: *mut std::ffi::c_void,
+    cl_ptr: *mut std::ffi::c_void,
+    fence_ptr: *mut std::ffi::c_void,
+    cb_buf: *mut std::ffi::c_void,
+    srv_buf: *mut std::ffi::c_void,
+    uav_buf: *mut std::ffi::c_void,
+    rb_buf: *mut std::ffi::c_void,
+    heap: *mut std::ffi::c_void,
+    cb_va: u64,
+    fence_val: u64,
+}
+
+impl DxilSm66Runner {
+    fn new(host: &Arc<dyn HostGpu>, vfs: &LayeredVfs) -> Result<Self> {
+        use nyxia_d3d12::blob::ID3DBlob;
+        use nyxia_d3d12::cmdlist::ID3D12GraphicsCommandList;
+        use nyxia_d3d12::com::{
+            IID_ID3D12COMMAND_ALLOCATOR, IID_ID3D12COMMAND_QUEUE, IID_ID3D12DESCRIPTOR_HEAP,
+            IID_ID3D12FENCE, IID_ID3D12GRAPHICS_COMMAND_LIST, IID_ID3D12PIPELINE_STATE,
+            IID_ID3D12RESOURCE, IID_ID3D12ROOT_SIGNATURE, S_OK,
+        };
+        use nyxia_d3d12::fence::ID3D12Fence;
+        use nyxia_d3d12::heap::ID3D12DescriptorHeap;
+        use nyxia_d3d12::queue::ID3D12CommandQueue;
+        use nyxia_d3d12::resource::ID3D12Resource;
+        use nyxia_d3d12::types::{
+            D3D_ROOT_SIGNATURE_VERSION_1_0, D3D12_COMMAND_LIST_TYPE_DIRECT,
+            D3D12_COMMAND_QUEUE_DESC, D3D12_COMPUTE_PIPELINE_STATE_DESC,
+            D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_DESCRIPTOR_HEAP_DESC,
+            D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT,
+            D3D12_HEAP_TYPE_READBACK, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_BARRIER,
+            D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_DESC,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST,
+            D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_ROOT_DESCRIPTOR, D3D12_ROOT_PARAMETER,
+            D3D12_ROOT_PARAMETER_TYPE_CBV, D3D12_ROOT_PARAMETER_UNION, D3D12_ROOT_SIGNATURE_DESC,
+            D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED, D3D12_SHADER_BYTECODE,
+            D3D12_SHADER_RESOURCE_VIEW_DESC, D3D12_SHADER_VISIBILITY_ALL,
+            D3D12_UNORDERED_ACCESS_VIEW_DESC,
+        };
+        use nyxia_d3d12::win64_d3d12_serialize_root_signature;
+        use std::ffi::c_void;
+
+        let shader_path = BenchPage::DxilSm66.nyxs_path();
+        let handle = vfs.open(shader_path)?;
+        let stat = vfs.stat(shader_path)?;
+        let mut dxil_bytes = vec![0u8; stat.size as usize];
+        let n = vfs.read_at(&handle, 0, &mut dxil_bytes)?;
+        dxil_bytes.truncate(n);
+
+        let dev = nyxia_d3d12::create_device(Arc::clone(host));
+        let mut rs_ptr: *mut c_void = std::ptr::null_mut();
+        let mut pso_ptr: *mut c_void = std::ptr::null_mut();
+        let mut queue_ptr: *mut c_void = std::ptr::null_mut();
+        let mut alloc_ptr: *mut c_void = std::ptr::null_mut();
+        let mut cl_ptr: *mut c_void = std::ptr::null_mut();
+        let mut fence_ptr: *mut c_void = std::ptr::null_mut();
+        let mut cb_buf: *mut c_void = std::ptr::null_mut();
+        let mut srv_up: *mut c_void = std::ptr::null_mut();
+        let mut srv_buf: *mut c_void = std::ptr::null_mut();
+        let mut uav_buf: *mut c_void = std::ptr::null_mut();
+        let mut rb_buf: *mut c_void = std::ptr::null_mut();
+        let mut heap: *mut c_void = std::ptr::null_mut();
+
+        // SAFETY: All COM pointers and descriptors are created and validated through nyxia-d3d12.
+        let cb_va = unsafe {
+            let dvt = &*dev.vtbl;
+            let dp = dev.as_void_ptr();
+
+            let root_param = D3D12_ROOT_PARAMETER {
+                parameter_type: D3D12_ROOT_PARAMETER_TYPE_CBV,
+                u: D3D12_ROOT_PARAMETER_UNION {
+                    descriptor: D3D12_ROOT_DESCRIPTOR {
+                        shader_register: 0,
+                        register_space: 0,
+                    },
+                },
+                shader_visibility: D3D12_SHADER_VISIBILITY_ALL,
+            };
+            let rs_desc = D3D12_ROOT_SIGNATURE_DESC {
+                num_parameters: 1,
+                p_parameters: &root_param,
+                num_static_samplers: 0,
+                p_static_samplers: std::ptr::null(),
+                flags: D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED,
+            };
+            let mut rs_blob: *mut c_void = std::ptr::null_mut();
+            ensure!(
+                win64_d3d12_serialize_root_signature(
+                    &rs_desc,
+                    D3D_ROOT_SIGNATURE_VERSION_1_0,
+                    &mut rs_blob,
+                    std::ptr::null_mut(),
+                ) == S_OK,
+                "D3D12SerializeRootSignature failed for dxil-sm66"
+            );
+            let rs_b = &*(rs_blob as *const ID3DBlob);
+            let rs_hr = (dvt.create_root_signature)(
+                dp,
+                0,
+                ((*rs_b.vtbl).get_buffer_pointer)(rs_blob),
+                ((*rs_b.vtbl).get_buffer_size)(rs_blob),
+                &IID_ID3D12ROOT_SIGNATURE,
+                &mut rs_ptr,
+            );
+            com_release_ptr(rs_blob);
+            ensure!(rs_hr == S_OK, "CreateRootSignature failed: 0x{rs_hr:08X}");
+
+            let pso_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                root_signature: rs_ptr,
+                cs: D3D12_SHADER_BYTECODE {
+                    shader_bytecode: dxil_bytes.as_ptr() as *const c_void,
+                    byte_length: dxil_bytes.len(),
+                },
+                cached_pso: std::ptr::null(),
+                cached_pso_size: 0,
+                node_mask: 0,
+                flags: 0,
+            };
+            ensure!(
+                (dvt.create_compute_pipeline_state)(
+                    dp,
+                    &pso_desc,
+                    &IID_ID3D12PIPELINE_STATE,
+                    &mut pso_ptr,
+                ) == S_OK,
+                "CreateComputePipelineState failed for dxil-sm66"
+            );
+
+            let q_desc = D3D12_COMMAND_QUEUE_DESC {
+                ty: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                priority: 0,
+                flags: 0,
+                node_mask: 0,
+            };
+            ensure!(
+                (dvt.create_command_queue)(dp, &q_desc, &IID_ID3D12COMMAND_QUEUE, &mut queue_ptr)
+                    == S_OK,
+                "CreateCommandQueue failed"
+            );
+            ensure!(
+                (dvt.create_command_allocator)(
+                    dp,
+                    D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    &IID_ID3D12COMMAND_ALLOCATOR,
+                    &mut alloc_ptr,
+                ) == S_OK,
+                "CreateCommandAllocator failed"
+            );
+            ensure!(
+                (dvt.create_command_list)(
+                    dp,
+                    0,
+                    D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    alloc_ptr,
+                    pso_ptr,
+                    &IID_ID3D12GRAPHICS_COMMAND_LIST,
+                    &mut cl_ptr,
+                ) == S_OK,
+                "CreateCommandList failed"
+            );
+            ensure!(
+                (dvt.create_fence)(dp, 0, 0, &IID_ID3D12FENCE, &mut fence_ptr) == S_OK,
+                "CreateFence failed"
+            );
+
+            const PALETTE_ENTRIES: usize = 256;
+            const LUT_BYTES: u64 = (PALETTE_ENTRIES * 4) as u64;
+            let pixel_bytes = (BENCH_WIDTH as u64) * (BENCH_HEIGHT as u64) * 4;
+            let default_hp = D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT);
+            let upload_hp = D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_UPLOAD);
+            let readback_hp = D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_READBACK);
+
+            ensure!(
+                (dvt.create_committed_resource)(
+                    dp,
+                    &upload_hp,
+                    D3D12_HEAP_FLAG_NONE,
+                    &D3D12_RESOURCE_DESC::buffer(256, 0),
+                    D3D12_RESOURCE_STATE_GENERIC_READ,
+                    std::ptr::null(),
+                    &IID_ID3D12RESOURCE,
+                    &mut cb_buf,
+                ) == S_OK,
+                "CreateCommittedResource cb_buf failed"
+            );
+            ensure!(
+                (dvt.create_committed_resource)(
+                    dp,
+                    &upload_hp,
+                    D3D12_HEAP_FLAG_NONE,
+                    &D3D12_RESOURCE_DESC::buffer(LUT_BYTES, 0),
+                    D3D12_RESOURCE_STATE_GENERIC_READ,
+                    std::ptr::null(),
+                    &IID_ID3D12RESOURCE,
+                    &mut srv_up,
+                ) == S_OK,
+                "CreateCommittedResource srv_up failed"
+            );
+            ensure!(
+                (dvt.create_committed_resource)(
+                    dp,
+                    &default_hp,
+                    D3D12_HEAP_FLAG_NONE,
+                    &D3D12_RESOURCE_DESC::buffer(LUT_BYTES, 0),
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    std::ptr::null(),
+                    &IID_ID3D12RESOURCE,
+                    &mut srv_buf,
+                ) == S_OK,
+                "CreateCommittedResource srv_buf failed"
+            );
+            ensure!(
+                (dvt.create_committed_resource)(
+                    dp,
+                    &default_hp,
+                    D3D12_HEAP_FLAG_NONE,
+                    &D3D12_RESOURCE_DESC::buffer(
+                        pixel_bytes,
+                        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                    ),
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    std::ptr::null(),
+                    &IID_ID3D12RESOURCE,
+                    &mut uav_buf,
+                ) == S_OK,
+                "CreateCommittedResource uav_buf failed"
+            );
+            ensure!(
+                (dvt.create_committed_resource)(
+                    dp,
+                    &readback_hp,
+                    D3D12_HEAP_FLAG_NONE,
+                    &D3D12_RESOURCE_DESC::buffer(pixel_bytes, 0),
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    std::ptr::null(),
+                    &IID_ID3D12RESOURCE,
+                    &mut rb_buf,
+                ) == S_OK,
+                "CreateCommittedResource rb_buf failed"
+            );
+
+            // Populate 256-entry RGBA8 palette LUT once.
+            let sup_vt = &*(*(srv_up as *const ID3D12Resource)).vtbl;
+            let mut sup_map: *mut c_void = std::ptr::null_mut();
+            ensure!(
+                (sup_vt.map)(srv_up, 0, std::ptr::null(), &mut sup_map) == S_OK,
+                "Map srv_up failed"
+            );
+            let mut palette = [0u32; PALETTE_ENTRIES];
+            for (i, slot) in palette.iter_mut().enumerate() {
+                let t = (i as f32) / 255.0;
+                let r = (20.0 + 180.0 * (0.5 + 0.5 * (t * 6.283_185 + 0.2).sin())) as u32;
+                let g = (40.0 + 200.0 * t.powf(0.75)) as u32;
+                let b = (70.0 + 175.0 * (0.5 + 0.5 * (t * 4.5 + 1.8).cos())) as u32;
+                *slot = 0xFF00_0000 | ((b & 0xFF) << 16) | ((g & 0xFF) << 8) | (r & 0xFF);
+            }
+            std::ptr::copy_nonoverlapping(
+                palette.as_ptr() as *const u8,
+                sup_map as *mut u8,
+                LUT_BYTES as usize,
+            );
+            (sup_vt.unmap)(srv_up, 0, std::ptr::null());
+
+            ensure!(
+                (dvt.create_descriptor_heap)(
+                    dp,
+                    &D3D12_DESCRIPTOR_HEAP_DESC {
+                        ty: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                        num_descriptors: 2,
+                        flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                        node_mask: 0,
+                    },
+                    &IID_ID3D12DESCRIPTOR_HEAP,
+                    &mut heap,
+                ) == S_OK,
+                "CreateDescriptorHeap failed"
+            );
+            let hvt = &*(*(heap as *const ID3D12DescriptorHeap)).vtbl;
+            let cpu0 = (hvt.get_cpu_handle)(heap);
+            let cpu1 = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu0.ptr + 32 };
+            (dvt.create_shader_resource_view)(
+                dp,
+                srv_buf,
+                &D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    format: 0,
+                    view_dimension: 1, // BUFFER
+                    shader_4_component_mapping: 0x1688,
+                    first_element_or_mip: 0,
+                    num_elements_or_mips: PALETTE_ENTRIES as u32,
+                    structure_byte_stride: 0,
+                },
+                cpu0,
+            );
+            (dvt.create_unordered_access_view)(
+                dp,
+                uav_buf,
+                std::ptr::null_mut(),
+                &D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                    format: 0,
+                    view_dimension: 1, // BUFFER
+                    first_element_or_mip: 0,
+                    num_elements_or_plane: BENCH_WIDTH * BENCH_HEIGHT,
+                    structure_byte_stride: 0,
+                },
+                cpu1,
+            );
+
+            // Upload palette LUT once and transition srv_buf to NON_PIXEL_SHADER_RESOURCE.
+            let cl_vt = &*(*(cl_ptr as *const ID3D12GraphicsCommandList)).vtbl;
+            (cl_vt.copy_buffer_region)(cl_ptr, srv_buf, 0, srv_up, 0, LUT_BYTES);
+            let to_srv = D3D12_RESOURCE_BARRIER::transition(
+                srv_buf,
+                D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            );
+            (cl_vt.resource_barrier)(cl_ptr, 1, &to_srv);
+            ensure!((cl_vt.close)(cl_ptr) == S_OK, "CommandList Close failed");
+
+            let q_vt = &*(*(queue_ptr as *const ID3D12CommandQueue)).vtbl;
+            let lists = [cl_ptr];
+            (q_vt.execute_command_lists)(queue_ptr, 1, lists.as_ptr());
+            ensure!(
+                (q_vt.signal)(queue_ptr, fence_ptr, 1) == S_OK,
+                "Queue Signal failed"
+            );
+            let f_vt = &*(*(fence_ptr as *const ID3D12Fence)).vtbl;
+            ensure!(
+                (f_vt.set_event_on_completion)(fence_ptr, 1, std::ptr::null_mut()) == S_OK,
+                "Fence SetEventOnCompletion failed"
+            );
+            com_release_ptr(srv_up);
+
+            let cb_vt = &*(*(cb_buf as *const ID3D12Resource)).vtbl;
+            (cb_vt.get_gpu_virtual_address)(cb_buf)
+        };
+
+        Ok(Self {
+            _dev: dev,
+            rs_ptr,
+            pso_ptr,
+            queue_ptr,
+            alloc_ptr,
+            cl_ptr,
+            fence_ptr,
+            cb_buf,
+            srv_buf,
+            uav_buf,
+            rb_buf,
+            heap,
+            cb_va,
+            fence_val: 1,
+        })
+    }
+
+    fn render_frame(
+        &mut self,
+        width: u32,
+        height: u32,
+        workload: u32,
+        frame_idx: u64,
+        out_rgba: &mut Vec<u8>,
+    ) -> Result<()> {
+        use nyxia_d3d12::allocator::ID3D12CommandAllocator;
+        use nyxia_d3d12::cmdlist::ID3D12GraphicsCommandList;
+        use nyxia_d3d12::com::S_OK;
+        use nyxia_d3d12::fence::ID3D12Fence;
+        use nyxia_d3d12::queue::ID3D12CommandQueue;
+        use nyxia_d3d12::resource::ID3D12Resource;
+        use nyxia_d3d12::types::{
+            D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+            D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        };
+        use std::ffi::c_void;
+
+        let buf_bytes = (width as u64) * (height as u64) * 4;
+        // SAFETY: All COM pointers are owned by `self` and valid until `Drop`.
+        unsafe {
+            let cb_vt = &*(*(self.cb_buf as *const ID3D12Resource)).vtbl;
+            let mut cb_map: *mut c_void = std::ptr::null_mut();
+            ensure!(
+                (cb_vt.map)(self.cb_buf, 0, std::ptr::null(), &mut cb_map) == S_OK,
+                "Map cb_buf failed"
+            );
+            let cb_words: [u32; 8] = [
+                width,
+                height,
+                frame_idx as u32,
+                workload,
+                0, // srv_idx
+                1, // uav_idx
+                0,
+                0,
+            ];
+            std::ptr::copy_nonoverlapping(
+                cb_words.as_ptr() as *const u8,
+                cb_map as *mut u8,
+                std::mem::size_of_val(&cb_words),
+            );
+            (cb_vt.unmap)(self.cb_buf, 0, std::ptr::null());
+
+            let alloc_vt = &*(*(self.alloc_ptr as *const ID3D12CommandAllocator)).vtbl;
+            ensure!(
+                (alloc_vt.reset)(self.alloc_ptr) == S_OK,
+                "CommandAllocator Reset failed"
+            );
+            let cl_vt = &*(*(self.cl_ptr as *const ID3D12GraphicsCommandList)).vtbl;
+            ensure!(
+                (cl_vt.reset)(self.cl_ptr, self.alloc_ptr, self.pso_ptr) == S_OK,
+                "CommandList Reset failed"
+            );
+
+            (cl_vt.set_pipeline_state)(self.cl_ptr, self.pso_ptr);
+            (cl_vt.set_compute_root_signature)(self.cl_ptr, self.rs_ptr);
+            let heaps = [self.heap];
+            (cl_vt.set_descriptor_heaps)(self.cl_ptr, 1, heaps.as_ptr());
+            (cl_vt.set_compute_root_constant_buffer_view)(self.cl_ptr, 0, self.cb_va);
+            (cl_vt.dispatch)(self.cl_ptr, width.div_ceil(8), height.div_ceil(8), 1);
+
+            let to_src = D3D12_RESOURCE_BARRIER::transition(
+                self.uav_buf,
+                D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            );
+            (cl_vt.resource_barrier)(self.cl_ptr, 1, &to_src);
+            (cl_vt.copy_buffer_region)(self.cl_ptr, self.rb_buf, 0, self.uav_buf, 0, buf_bytes);
+            let to_uav = D3D12_RESOURCE_BARRIER::transition(
+                self.uav_buf,
+                D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            );
+            (cl_vt.resource_barrier)(self.cl_ptr, 1, &to_uav);
+            ensure!(
+                (cl_vt.close)(self.cl_ptr) == S_OK,
+                "CommandList Close failed"
+            );
+
+            let q_vt = &*(*(self.queue_ptr as *const ID3D12CommandQueue)).vtbl;
+            let lists = [self.cl_ptr];
+            (q_vt.execute_command_lists)(self.queue_ptr, 1, lists.as_ptr());
+            self.fence_val += 1;
+            ensure!(
+                (q_vt.signal)(self.queue_ptr, self.fence_ptr, self.fence_val) == S_OK,
+                "Queue Signal failed"
+            );
+            let f_vt = &*(*(self.fence_ptr as *const ID3D12Fence)).vtbl;
+            ensure!(
+                (f_vt.set_event_on_completion)(
+                    self.fence_ptr,
+                    self.fence_val,
+                    std::ptr::null_mut()
+                ) == S_OK,
+                "Fence SetEventOnCompletion failed"
+            );
+
+            let rb_vt = &*(*(self.rb_buf as *const ID3D12Resource)).vtbl;
+            let mut rb_map: *mut c_void = std::ptr::null_mut();
+            ensure!(
+                (rb_vt.map)(self.rb_buf, 0, std::ptr::null(), &mut rb_map) == S_OK,
+                "Map rb_buf failed"
+            );
+            out_rgba.resize(buf_bytes as usize, 0);
+            std::ptr::copy_nonoverlapping(
+                rb_map as *const u8,
+                out_rgba.as_mut_ptr(),
+                buf_bytes as usize,
+            );
+            (rb_vt.unmap)(self.rb_buf, 0, std::ptr::null());
+        }
+        Ok(())
+    }
+}
+
+impl Drop for DxilSm66Runner {
+    fn drop(&mut self) {
+        // SAFETY: Releases all D3D12 COM objects created in `new` in reverse creation order.
+        unsafe {
+            com_release_ptr(self.rb_buf);
+            com_release_ptr(self.uav_buf);
+            com_release_ptr(self.srv_buf);
+            com_release_ptr(self.cb_buf);
+            com_release_ptr(self.heap);
+            com_release_ptr(self.fence_ptr);
+            com_release_ptr(self.cl_ptr);
+            com_release_ptr(self.alloc_ptr);
+            com_release_ptr(self.queue_ptr);
+            com_release_ptr(self.pso_ptr);
+            com_release_ptr(self.rs_ptr);
+        }
+    }
 }
 
 fn create_page_pipeline(
@@ -2370,7 +2904,7 @@ fn fill_srv_payload_for_page(
 ) -> Vec<u8> {
     let mut floats: Vec<f32> = Vec::new();
     match page {
-        BenchPage::Compute | BenchPage::DxilSm6 => {}
+        BenchPage::Compute | BenchPage::DxilSm6 | BenchPage::DxilSm66 => {}
         BenchPage::Raster3d => {
             let angle = (frame_idx as f32) * 0.05;
             floats.extend_from_slice(&[angle.sin(), angle.cos(), 0.0, 0.0]);
@@ -2960,21 +3494,7 @@ pub fn run_bench_suite(
 
     for &page in pages {
         let page_baseline_errs = validation_errors();
-        let pipe = create_page_pipeline(&host, &cache, &vfs, page)?;
-        gpu_upscale.reset();
-        let use_gpu_upscale = (page == BenchPage::Temporal
-            && upscaler_backend != UpscalerBackend::Off)
-            || page == BenchPage::Fsr4Fg;
-        let [rw, rh] = if use_gpu_upscale {
-            upscaler_quality.render_size([BENCH_WIDTH, BENCH_HEIGHT])
-        } else {
-            [BENCH_WIDTH, BENCH_HEIGHT]
-        };
-        let r_pixels = (rw as u64) * (rh as u64);
-
         let mut final_rgba = Vec::new();
-        // `fsr4-fg` needs at least 1 priming frame (`f_idx = 0`) so Frame Gen has a
-        // previous frame before the first measured frame (`f_idx = 1`).
         let page_warmup = if page == BenchPage::Fsr4Fg && requested_warmup == 0 {
             1
         } else {
@@ -2982,217 +3502,248 @@ pub fn run_bench_suite(
         };
         let dispatch_frames = page_warmup + frames_per_page;
         let mut frame_times_ms = Vec::with_capacity(frames_per_page as usize);
-
-        for f_idx in 0..dispatch_frames {
-            let frame_started = (f_idx >= page_warmup).then(Instant::now);
-            let jitter = if use_gpu_upscale {
-                Halton23::jitter_for_frame(f_idx)
-            } else {
-                [0.0, 0.0]
-            };
-
-            if pipe.with_srv {
-                let payload = fill_srv_payload_for_page(
-                    page,
+        let (rw, rh) = if page == BenchPage::DxilSm66 {
+            let mut sm66 = DxilSm66Runner::new(&host, &vfs)?;
+            for f_idx in 0..dispatch_frames {
+                let frame_started = (f_idx >= page_warmup).then(Instant::now);
+                sm66.render_frame(
+                    BENCH_WIDTH,
+                    BENCH_HEIGHT,
+                    workload_level.max(1),
                     f_idx,
-                    jitter,
-                    &GamepadState::default(),
-                    audio_peak,
-                    vfs_ok,
-                    &gdk_diag,
-                );
-                let mut mapped = host.map_buffer(srv_upload, 0, payload.len() as u64)?;
-                mapped.write(0, &payload)?;
-                host.unmap_buffer(mapped);
-            }
-
-            host.begin_command_list(cmd)?;
-            let mut pre_barriers = Vec::with_capacity(5);
-            if !initialized_res {
-                pre_barriers.push(Barrier::buffer(
-                    color_rb,
-                    ResourceState::Common,
-                    ResourceState::CopyDest,
-                ));
-                pre_barriers.push(Barrier::buffer(
-                    srv_buf,
-                    ResourceState::Common,
-                    ResourceState::CopyDest,
-                ));
-                initialized_res = true;
-            } else {
-                pre_barriers.push(Barrier::buffer(
-                    srv_buf,
-                    ResourceState::ShaderResource,
-                    ResourceState::CopyDest,
-                ));
-            }
-            if color_state != ResourceState::UnorderedAccess {
-                pre_barriers.push(Barrier::buffer(
-                    color_uav,
-                    color_state,
-                    ResourceState::UnorderedAccess,
-                ));
-            }
-            if depth_state != ResourceState::UnorderedAccess {
-                pre_barriers.push(Barrier::buffer(
-                    depth_uav,
-                    depth_state,
-                    ResourceState::UnorderedAccess,
-                ));
-                depth_state = ResourceState::UnorderedAccess;
-            }
-            if mv_state != ResourceState::UnorderedAccess {
-                pre_barriers.push(Barrier::buffer(
-                    mv_uav,
-                    mv_state,
-                    ResourceState::UnorderedAccess,
-                ));
-                mv_state = ResourceState::UnorderedAccess;
-            }
-            host.barriers(cmd, &pre_barriers)?;
-
-            if pipe.with_srv {
-                host.copy_buffer(
-                    cmd,
-                    &BufferCopy::new(BufferRange::new(srv_upload, 0, srv_size), srv_buf, 0),
+                    &mut final_rgba,
                 )?;
-            }
-            host.barriers(
-                cmd,
-                &[Barrier::buffer(
-                    srv_buf,
-                    ResourceState::CopyDest,
-                    ResourceState::ShaderResource,
-                )],
-            )?;
-
-            host.bind_compute_pipeline(cmd, pipe.pso)?;
-            host.set_root_constants(
-                cmd,
-                RootConstants::new(0, &[rw, rh, workload_level.max(1), f_idx as u32]),
-            )?;
-            host.set_root_descriptor(
-                cmd,
-                RootDescriptor {
-                    parameter: 1,
-                    address: host.buffer_address(color_uav)?,
-                    size: max_pixels * 4,
-                },
-            )?;
-            if pipe.extra_uavs >= 2 {
-                host.set_root_descriptor(
-                    cmd,
-                    RootDescriptor {
-                        parameter: 2,
-                        address: host.buffer_address(depth_uav)?,
-                        size: max_pixels * 4,
-                    },
-                )?;
-                host.set_root_descriptor(
-                    cmd,
-                    RootDescriptor {
-                        parameter: 3,
-                        address: host.buffer_address(mv_uav)?,
-                        size: max_pixels * 8,
-                    },
-                )?;
-            }
-            if pipe.with_srv {
-                let srv_slot = 2 + pipe.extra_uavs as u32;
-                host.set_root_descriptor(
-                    cmd,
-                    RootDescriptor {
-                        parameter: srv_slot,
-                        address: host.buffer_address(srv_buf)?,
-                        size: srv_size,
-                    },
-                )?;
-            }
-
-            let gx = rw.div_ceil(8);
-            let gy = rh.div_ceil(8);
-            host.dispatch(cmd, DispatchArgs::new(gx, gy, 1))?;
-
-            let out_bytes = if use_gpu_upscale {
-                host.barriers(
-                    cmd,
-                    &[
-                        Barrier::buffer(
-                            color_uav,
-                            ResourceState::UnorderedAccess,
-                            ResourceState::ShaderResource,
-                        ),
-                        Barrier::buffer(
-                            mv_uav,
-                            ResourceState::UnorderedAccess,
-                            ResourceState::ShaderResource,
-                        ),
-                    ],
-                )?;
-                color_state = ResourceState::ShaderResource;
-                mv_state = ResourceState::ShaderResource;
-
-                let params = GpuUpscaleParams {
-                    render_size: [rw, rh],
-                    display_size: [BENCH_WIDTH, BENCH_HEIGHT],
-                    jitter_px: jitter,
-                    sharpness: if page == BenchPage::Fsr4Fg {
-                        0.15
-                    } else {
-                        0.35
-                    },
-                    reset: f_idx == 0,
-                    use_fsr4: page == BenchPage::Fsr4Fg
-                        || upscaler_backend == UpscalerBackend::Fsr4,
-                    fsr4_tier,
-                };
-                if page == BenchPage::Fsr4Fg {
-                    gpu_upscale.record_fsr4_fg_split(&host, cmd, color_uav, mv_uav, &params)?;
-                } else {
-                    gpu_upscale.record_temporal_upscale(&host, cmd, color_uav, mv_uav, &params)?;
+                if let Some(t0) = frame_started {
+                    frame_times_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
                 }
-                host.copy_buffer(
-                    cmd,
-                    &BufferCopy::new(
-                        BufferRange::new(gpu_upscale.final_display_uav, 0, max_pixels * 4),
-                        color_rb,
-                        0,
-                    ),
-                )?;
-                max_pixels * 4
+            }
+            (BENCH_WIDTH, BENCH_HEIGHT)
+        } else {
+            let pipe = create_page_pipeline(&host, &cache, &vfs, page)?;
+            gpu_upscale.reset();
+            let use_gpu_upscale = (page == BenchPage::Temporal
+                && upscaler_backend != UpscalerBackend::Off)
+                || page == BenchPage::Fsr4Fg;
+            let [rw, rh] = if use_gpu_upscale {
+                upscaler_quality.render_size([BENCH_WIDTH, BENCH_HEIGHT])
             } else {
+                [BENCH_WIDTH, BENCH_HEIGHT]
+            };
+            let r_pixels = (rw as u64) * (rh as u64);
+
+            for f_idx in 0..dispatch_frames {
+                let frame_started = (f_idx >= page_warmup).then(Instant::now);
+                let jitter = if use_gpu_upscale {
+                    Halton23::jitter_for_frame(f_idx)
+                } else {
+                    [0.0, 0.0]
+                };
+
+                if pipe.with_srv {
+                    let payload = fill_srv_payload_for_page(
+                        page,
+                        f_idx,
+                        jitter,
+                        &GamepadState::default(),
+                        audio_peak,
+                        vfs_ok,
+                        &gdk_diag,
+                    );
+                    let mut mapped = host.map_buffer(srv_upload, 0, payload.len() as u64)?;
+                    mapped.write(0, &payload)?;
+                    host.unmap_buffer(mapped);
+                }
+
+                host.begin_command_list(cmd)?;
+                let mut pre_barriers = Vec::with_capacity(5);
+                if !initialized_res {
+                    pre_barriers.push(Barrier::buffer(
+                        color_rb,
+                        ResourceState::Common,
+                        ResourceState::CopyDest,
+                    ));
+                    pre_barriers.push(Barrier::buffer(
+                        srv_buf,
+                        ResourceState::Common,
+                        ResourceState::CopyDest,
+                    ));
+                    initialized_res = true;
+                } else {
+                    pre_barriers.push(Barrier::buffer(
+                        srv_buf,
+                        ResourceState::ShaderResource,
+                        ResourceState::CopyDest,
+                    ));
+                }
+                if color_state != ResourceState::UnorderedAccess {
+                    pre_barriers.push(Barrier::buffer(
+                        color_uav,
+                        color_state,
+                        ResourceState::UnorderedAccess,
+                    ));
+                }
+                if depth_state != ResourceState::UnorderedAccess {
+                    pre_barriers.push(Barrier::buffer(
+                        depth_uav,
+                        depth_state,
+                        ResourceState::UnorderedAccess,
+                    ));
+                    depth_state = ResourceState::UnorderedAccess;
+                }
+                if mv_state != ResourceState::UnorderedAccess {
+                    pre_barriers.push(Barrier::buffer(
+                        mv_uav,
+                        mv_state,
+                        ResourceState::UnorderedAccess,
+                    ));
+                    mv_state = ResourceState::UnorderedAccess;
+                }
+                host.barriers(cmd, &pre_barriers)?;
+
+                if pipe.with_srv {
+                    host.copy_buffer(
+                        cmd,
+                        &BufferCopy::new(BufferRange::new(srv_upload, 0, srv_size), srv_buf, 0),
+                    )?;
+                }
                 host.barriers(
                     cmd,
                     &[Barrier::buffer(
-                        color_uav,
-                        ResourceState::UnorderedAccess,
-                        ResourceState::CopySource,
+                        srv_buf,
+                        ResourceState::CopyDest,
+                        ResourceState::ShaderResource,
                     )],
                 )?;
-                color_state = ResourceState::CopySource;
-                host.copy_buffer(
+
+                host.bind_compute_pipeline(cmd, pipe.pso)?;
+                host.set_root_constants(
                     cmd,
-                    &BufferCopy::new(BufferRange::new(color_uav, 0, r_pixels * 4), color_rb, 0),
+                    RootConstants::new(0, &[rw, rh, workload_level.max(1), f_idx as u32]),
                 )?;
-                r_pixels * 4
-            };
-            host.end_command_list(cmd)?;
+                host.set_root_descriptor(
+                    cmd,
+                    RootDescriptor {
+                        parameter: 1,
+                        address: host.buffer_address(color_uav)?,
+                        size: max_pixels * 4,
+                    },
+                )?;
+                if pipe.extra_uavs >= 2 {
+                    host.set_root_descriptor(
+                        cmd,
+                        RootDescriptor {
+                            parameter: 2,
+                            address: host.buffer_address(depth_uav)?,
+                            size: max_pixels * 4,
+                        },
+                    )?;
+                    host.set_root_descriptor(
+                        cmd,
+                        RootDescriptor {
+                            parameter: 3,
+                            address: host.buffer_address(mv_uav)?,
+                            size: max_pixels * 8,
+                        },
+                    )?;
+                }
+                if pipe.with_srv {
+                    let srv_slot = 2 + pipe.extra_uavs as u32;
+                    host.set_root_descriptor(
+                        cmd,
+                        RootDescriptor {
+                            parameter: srv_slot,
+                            address: host.buffer_address(srv_buf)?,
+                            size: srv_size,
+                        },
+                    )?;
+                }
 
-            fence_val += 1;
-            host.submit(&SubmitDesc::new(&[cmd]).signalling(fence, fence_val))?;
-            host.wait_fence(fence, fence_val, Some(5_000_000_000))?;
+                let gx = rw.div_ceil(8);
+                let gy = rh.div_ceil(8);
+                host.dispatch(cmd, DispatchArgs::new(gx, gy, 1))?;
 
-            final_rgba.resize(out_bytes as usize, 0);
-            {
-                let mut mapped = host.map_buffer(color_rb, 0, out_bytes)?;
-                mapped.read(0, &mut final_rgba)?;
-                host.unmap_buffer(mapped);
+                let out_bytes = if use_gpu_upscale {
+                    host.barriers(
+                        cmd,
+                        &[
+                            Barrier::buffer(
+                                color_uav,
+                                ResourceState::UnorderedAccess,
+                                ResourceState::ShaderResource,
+                            ),
+                            Barrier::buffer(
+                                mv_uav,
+                                ResourceState::UnorderedAccess,
+                                ResourceState::ShaderResource,
+                            ),
+                        ],
+                    )?;
+                    color_state = ResourceState::ShaderResource;
+                    mv_state = ResourceState::ShaderResource;
+
+                    let params = GpuUpscaleParams {
+                        render_size: [rw, rh],
+                        display_size: [BENCH_WIDTH, BENCH_HEIGHT],
+                        jitter_px: jitter,
+                        sharpness: if page == BenchPage::Fsr4Fg {
+                            0.15
+                        } else {
+                            0.35
+                        },
+                        reset: f_idx == 0,
+                        use_fsr4: page == BenchPage::Fsr4Fg
+                            || upscaler_backend == UpscalerBackend::Fsr4,
+                        fsr4_tier,
+                    };
+                    if page == BenchPage::Fsr4Fg {
+                        gpu_upscale.record_fsr4_fg_split(&host, cmd, color_uav, mv_uav, &params)?;
+                    } else {
+                        gpu_upscale
+                            .record_temporal_upscale(&host, cmd, color_uav, mv_uav, &params)?;
+                    }
+                    host.copy_buffer(
+                        cmd,
+                        &BufferCopy::new(
+                            BufferRange::new(gpu_upscale.final_display_uav, 0, max_pixels * 4),
+                            color_rb,
+                            0,
+                        ),
+                    )?;
+                    max_pixels * 4
+                } else {
+                    host.barriers(
+                        cmd,
+                        &[Barrier::buffer(
+                            color_uav,
+                            ResourceState::UnorderedAccess,
+                            ResourceState::CopySource,
+                        )],
+                    )?;
+                    color_state = ResourceState::CopySource;
+                    host.copy_buffer(
+                        cmd,
+                        &BufferCopy::new(BufferRange::new(color_uav, 0, r_pixels * 4), color_rb, 0),
+                    )?;
+                    r_pixels * 4
+                };
+                host.end_command_list(cmd)?;
+
+                fence_val += 1;
+                host.submit(&SubmitDesc::new(&[cmd]).signalling(fence, fence_val))?;
+                host.wait_fence(fence, fence_val, Some(5_000_000_000))?;
+
+                final_rgba.resize(out_bytes as usize, 0);
+                {
+                    let mut mapped = host.map_buffer(color_rb, 0, out_bytes)?;
+                    mapped.read(0, &mut final_rgba)?;
+                    host.unmap_buffer(mapped);
+                }
+                if let Some(t0) = frame_started {
+                    frame_times_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+                }
             }
-            if let Some(t0) = frame_started {
-                frame_times_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
-            }
-        }
+            (rw, rh)
+        };
 
         let (median_frame_ms, p95_frame_ms, avg_frame_ms, uncapped_fps) =
             compute_frame_timing_stats(&frame_times_ms);
@@ -3484,8 +4035,11 @@ fn run_bench_session_inner(
     let cache = ShaderCache::new();
     let mut pipelines = Vec::with_capacity(BenchPage::ALL.len());
     for &p in &BenchPage::ALL {
-        pipelines.push((p, create_page_pipeline(&host, &cache, &vfs, p)?));
+        if p != BenchPage::DxilSm66 {
+            pipelines.push((p, create_page_pipeline(&host, &cache, &vfs, p)?));
+        }
     }
+    let mut sm66_runner = DxilSm66Runner::new(&host, &vfs)?;
     let fsr4_tier = {
         let adapter = host.adapter_info();
         Fsr4Tier::classify_with_pci(&adapter.name, adapter.vendor_id, adapter.device_id).0
@@ -3618,210 +4172,224 @@ fn run_bench_session_inner(
             base_audio_peak
         };
         prev_page = page;
-        let pipe = &pipelines
-            .iter()
-            .find(|(p, _)| *p == page)
-            .expect("all 9 pipelines initialized")
-            .1;
-
-        let use_gpu_upscale = (page == BenchPage::Temporal && cfg.backend != UpscalerBackend::Off)
-            || page == BenchPage::Fsr4Fg;
-        let [rw, rh] = if use_gpu_upscale {
-            cfg.quality.render_size([BENCH_WIDTH, BENCH_HEIGHT])
+        let display_rgba = if page == BenchPage::DxilSm66 {
+            let mut out = Vec::new();
+            sm66_runner.render_frame(
+                BENCH_WIDTH,
+                BENCH_HEIGHT,
+                cfg.workload_level.max(1),
+                frame_idx,
+                &mut out,
+            )?;
+            out
         } else {
-            [BENCH_WIDTH, BENCH_HEIGHT]
-        };
-        let jitter = if use_gpu_upscale {
-            Halton23::jitter_for_frame(frame_idx)
-        } else {
-            [0.0, 0.0]
-        };
+            let pipe = &pipelines
+                .iter()
+                .find(|(p, _)| *p == page)
+                .expect("all non-SM66 pipelines initialized")
+                .1;
 
-        if pipe.with_srv {
-            let payload = fill_srv_payload_for_page(
-                page, frame_idx, jitter, &gp, audio_peak, vfs_ok, &gdk_diag,
-            );
-            let mut mapped = host.map_buffer(srv_upload, 0, payload.len() as u64)?;
-            mapped.write(0, &payload)?;
-            host.unmap_buffer(mapped);
-        }
-
-        let r_pixels = (rw as u64) * (rh as u64);
-        host.begin_command_list(cmd)?;
-        let mut pre_barriers = Vec::with_capacity(5);
-        if !initialized_res {
-            pre_barriers.push(Barrier::buffer(
-                color_rb,
-                ResourceState::Common,
-                ResourceState::CopyDest,
-            ));
-            pre_barriers.push(Barrier::buffer(
-                srv_buf,
-                ResourceState::Common,
-                ResourceState::CopyDest,
-            ));
-            initialized_res = true;
-        } else {
-            pre_barriers.push(Barrier::buffer(
-                srv_buf,
-                ResourceState::ShaderResource,
-                ResourceState::CopyDest,
-            ));
-        }
-        if color_state != ResourceState::UnorderedAccess {
-            pre_barriers.push(Barrier::buffer(
-                color_uav,
-                color_state,
-                ResourceState::UnorderedAccess,
-            ));
-        }
-        if depth_state != ResourceState::UnorderedAccess {
-            pre_barriers.push(Barrier::buffer(
-                depth_uav,
-                depth_state,
-                ResourceState::UnorderedAccess,
-            ));
-            depth_state = ResourceState::UnorderedAccess;
-        }
-        if mv_state != ResourceState::UnorderedAccess {
-            pre_barriers.push(Barrier::buffer(
-                mv_uav,
-                mv_state,
-                ResourceState::UnorderedAccess,
-            ));
-            mv_state = ResourceState::UnorderedAccess;
-        }
-        host.barriers(cmd, &pre_barriers)?;
-
-        if pipe.with_srv {
-            host.copy_buffer(
-                cmd,
-                &BufferCopy::new(BufferRange::new(srv_upload, 0, srv_size), srv_buf, 0),
-            )?;
-        }
-        host.barriers(
-            cmd,
-            &[Barrier::buffer(
-                srv_buf,
-                ResourceState::CopyDest,
-                ResourceState::ShaderResource,
-            )],
-        )?;
-
-        host.bind_compute_pipeline(cmd, pipe.pso)?;
-        host.set_root_constants(
-            cmd,
-            RootConstants::new(0, &[rw, rh, cfg.workload_level.max(1), frame_idx as u32]),
-        )?;
-        host.set_root_descriptor(
-            cmd,
-            RootDescriptor {
-                parameter: 1,
-                address: host.buffer_address(color_uav)?,
-                size: max_pixels * 4,
-            },
-        )?;
-        if pipe.extra_uavs >= 2 {
-            host.set_root_descriptor(
-                cmd,
-                RootDescriptor {
-                    parameter: 2,
-                    address: host.buffer_address(depth_uav)?,
-                    size: max_pixels * 4,
-                },
-            )?;
-            host.set_root_descriptor(
-                cmd,
-                RootDescriptor {
-                    parameter: 3,
-                    address: host.buffer_address(mv_uav)?,
-                    size: max_pixels * 8,
-                },
-            )?;
-        }
-        if pipe.with_srv {
-            let srv_slot = 2 + pipe.extra_uavs as u32;
-            host.set_root_descriptor(
-                cmd,
-                RootDescriptor {
-                    parameter: srv_slot,
-                    address: host.buffer_address(srv_buf)?,
-                    size: srv_size,
-                },
-            )?;
-        }
-
-        host.dispatch(cmd, DispatchArgs::new(rw.div_ceil(8), rh.div_ceil(8), 1))?;
-        let out_bytes = if use_gpu_upscale {
-            host.barriers(
-                cmd,
-                &[
-                    Barrier::buffer(
-                        color_uav,
-                        ResourceState::UnorderedAccess,
-                        ResourceState::ShaderResource,
-                    ),
-                    Barrier::buffer(
-                        mv_uav,
-                        ResourceState::UnorderedAccess,
-                        ResourceState::ShaderResource,
-                    ),
-                ],
-            )?;
-            color_state = ResourceState::ShaderResource;
-            mv_state = ResourceState::ShaderResource;
-
-            let params = GpuUpscaleParams {
-                render_size: [rw, rh],
-                display_size: [BENCH_WIDTH, BENCH_HEIGHT],
-                jitter_px: jitter,
-                sharpness: cfg.sharpness,
-                reset: need_reset,
-                use_fsr4: page == BenchPage::Fsr4Fg || cfg.backend == UpscalerBackend::Fsr4,
-                fsr4_tier,
-            };
-            if page == BenchPage::Fsr4Fg {
-                gpu_upscale.record_fsr4_fg_split(&host, cmd, color_uav, mv_uav, &params)?;
+            let use_gpu_upscale = (page == BenchPage::Temporal
+                && cfg.backend != UpscalerBackend::Off)
+                || page == BenchPage::Fsr4Fg;
+            let [rw, rh] = if use_gpu_upscale {
+                cfg.quality.render_size([BENCH_WIDTH, BENCH_HEIGHT])
             } else {
-                gpu_upscale.record_temporal_upscale(&host, cmd, color_uav, mv_uav, &params)?;
+                [BENCH_WIDTH, BENCH_HEIGHT]
+            };
+            let jitter = if use_gpu_upscale {
+                Halton23::jitter_for_frame(frame_idx)
+            } else {
+                [0.0, 0.0]
+            };
+
+            if pipe.with_srv {
+                let payload = fill_srv_payload_for_page(
+                    page, frame_idx, jitter, &gp, audio_peak, vfs_ok, &gdk_diag,
+                );
+                let mut mapped = host.map_buffer(srv_upload, 0, payload.len() as u64)?;
+                mapped.write(0, &payload)?;
+                host.unmap_buffer(mapped);
             }
-            host.copy_buffer(
-                cmd,
-                &BufferCopy::new(
-                    BufferRange::new(gpu_upscale.final_display_uav, 0, max_pixels * 4),
+
+            let r_pixels = (rw as u64) * (rh as u64);
+            host.begin_command_list(cmd)?;
+            let mut pre_barriers = Vec::with_capacity(5);
+            if !initialized_res {
+                pre_barriers.push(Barrier::buffer(
                     color_rb,
-                    0,
-                ),
-            )?;
-            max_pixels * 4
-        } else {
+                    ResourceState::Common,
+                    ResourceState::CopyDest,
+                ));
+                pre_barriers.push(Barrier::buffer(
+                    srv_buf,
+                    ResourceState::Common,
+                    ResourceState::CopyDest,
+                ));
+                initialized_res = true;
+            } else {
+                pre_barriers.push(Barrier::buffer(
+                    srv_buf,
+                    ResourceState::ShaderResource,
+                    ResourceState::CopyDest,
+                ));
+            }
+            if color_state != ResourceState::UnorderedAccess {
+                pre_barriers.push(Barrier::buffer(
+                    color_uav,
+                    color_state,
+                    ResourceState::UnorderedAccess,
+                ));
+            }
+            if depth_state != ResourceState::UnorderedAccess {
+                pre_barriers.push(Barrier::buffer(
+                    depth_uav,
+                    depth_state,
+                    ResourceState::UnorderedAccess,
+                ));
+                depth_state = ResourceState::UnorderedAccess;
+            }
+            if mv_state != ResourceState::UnorderedAccess {
+                pre_barriers.push(Barrier::buffer(
+                    mv_uav,
+                    mv_state,
+                    ResourceState::UnorderedAccess,
+                ));
+                mv_state = ResourceState::UnorderedAccess;
+            }
+            host.barriers(cmd, &pre_barriers)?;
+
+            if pipe.with_srv {
+                host.copy_buffer(
+                    cmd,
+                    &BufferCopy::new(BufferRange::new(srv_upload, 0, srv_size), srv_buf, 0),
+                )?;
+            }
             host.barriers(
                 cmd,
                 &[Barrier::buffer(
-                    color_uav,
-                    ResourceState::UnorderedAccess,
-                    ResourceState::CopySource,
+                    srv_buf,
+                    ResourceState::CopyDest,
+                    ResourceState::ShaderResource,
                 )],
             )?;
-            color_state = ResourceState::CopySource;
-            host.copy_buffer(
+
+            host.bind_compute_pipeline(cmd, pipe.pso)?;
+            host.set_root_constants(
                 cmd,
-                &BufferCopy::new(BufferRange::new(color_uav, 0, r_pixels * 4), color_rb, 0),
+                RootConstants::new(0, &[rw, rh, cfg.workload_level.max(1), frame_idx as u32]),
             )?;
-            r_pixels * 4
+            host.set_root_descriptor(
+                cmd,
+                RootDescriptor {
+                    parameter: 1,
+                    address: host.buffer_address(color_uav)?,
+                    size: max_pixels * 4,
+                },
+            )?;
+            if pipe.extra_uavs >= 2 {
+                host.set_root_descriptor(
+                    cmd,
+                    RootDescriptor {
+                        parameter: 2,
+                        address: host.buffer_address(depth_uav)?,
+                        size: max_pixels * 4,
+                    },
+                )?;
+                host.set_root_descriptor(
+                    cmd,
+                    RootDescriptor {
+                        parameter: 3,
+                        address: host.buffer_address(mv_uav)?,
+                        size: max_pixels * 8,
+                    },
+                )?;
+            }
+            if pipe.with_srv {
+                let srv_slot = 2 + pipe.extra_uavs as u32;
+                host.set_root_descriptor(
+                    cmd,
+                    RootDescriptor {
+                        parameter: srv_slot,
+                        address: host.buffer_address(srv_buf)?,
+                        size: srv_size,
+                    },
+                )?;
+            }
+
+            host.dispatch(cmd, DispatchArgs::new(rw.div_ceil(8), rh.div_ceil(8), 1))?;
+            let out_bytes = if use_gpu_upscale {
+                host.barriers(
+                    cmd,
+                    &[
+                        Barrier::buffer(
+                            color_uav,
+                            ResourceState::UnorderedAccess,
+                            ResourceState::ShaderResource,
+                        ),
+                        Barrier::buffer(
+                            mv_uav,
+                            ResourceState::UnorderedAccess,
+                            ResourceState::ShaderResource,
+                        ),
+                    ],
+                )?;
+                color_state = ResourceState::ShaderResource;
+                mv_state = ResourceState::ShaderResource;
+
+                let params = GpuUpscaleParams {
+                    render_size: [rw, rh],
+                    display_size: [BENCH_WIDTH, BENCH_HEIGHT],
+                    jitter_px: jitter,
+                    sharpness: cfg.sharpness,
+                    reset: need_reset,
+                    use_fsr4: page == BenchPage::Fsr4Fg || cfg.backend == UpscalerBackend::Fsr4,
+                    fsr4_tier,
+                };
+                if page == BenchPage::Fsr4Fg {
+                    gpu_upscale.record_fsr4_fg_split(&host, cmd, color_uav, mv_uav, &params)?;
+                } else {
+                    gpu_upscale.record_temporal_upscale(&host, cmd, color_uav, mv_uav, &params)?;
+                }
+                host.copy_buffer(
+                    cmd,
+                    &BufferCopy::new(
+                        BufferRange::new(gpu_upscale.final_display_uav, 0, max_pixels * 4),
+                        color_rb,
+                        0,
+                    ),
+                )?;
+                max_pixels * 4
+            } else {
+                host.barriers(
+                    cmd,
+                    &[Barrier::buffer(
+                        color_uav,
+                        ResourceState::UnorderedAccess,
+                        ResourceState::CopySource,
+                    )],
+                )?;
+                color_state = ResourceState::CopySource;
+                host.copy_buffer(
+                    cmd,
+                    &BufferCopy::new(BufferRange::new(color_uav, 0, r_pixels * 4), color_rb, 0),
+                )?;
+                r_pixels * 4
+            };
+            host.end_command_list(cmd)?;
+
+            fence_val += 1;
+            host.submit(&SubmitDesc::new(&[cmd]).signalling(fence, fence_val))?;
+            host.wait_fence(fence, fence_val, Some(5_000_000_000))?;
+
+            let mut display_rgba = vec![0u8; out_bytes as usize];
+            {
+                let mut mapped = host.map_buffer(color_rb, 0, out_bytes)?;
+                mapped.read(0, &mut display_rgba)?;
+                host.unmap_buffer(mapped);
+            }
+            display_rgba
         };
-        host.end_command_list(cmd)?;
-
-        fence_val += 1;
-        host.submit(&SubmitDesc::new(&[cmd]).signalling(fence, fence_val))?;
-        host.wait_fence(fence, fence_val, Some(5_000_000_000))?;
-
-        let mut display_rgba = vec![0u8; out_bytes as usize];
-        {
-            let mut mapped = host.map_buffer(color_rb, 0, out_bytes)?;
-            mapped.read(0, &mut display_rgba)?;
-            host.unmap_buffer(mapped);
-        }
 
         frame_sink.publish(PresentedFrame {
             frame_index: frame_idx + 1,
@@ -3852,7 +4420,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn all_nine_bench_shaders_compile_to_spirv_cleanly() {
+    fn all_ten_bench_shaders_compile_to_spirv_cleanly() {
         let cache = ShaderCache::new();
         let nyxs_shaders = [
             ("compute", build_bench_compute_nyxs()),
@@ -3893,6 +4461,21 @@ mod tests {
             compile_dxil_to_spirv(&dxil_bytes, ShaderStage::Compute, Some(&nyrs_root_sig))
                 .expect("bench DXIL SM 6.0 shader compiles cleanly to SPIR-V 1.6");
         assert!(dxil_spirv.len() > 16);
+
+        let sm66_bytes = build_bench_dxil_sm66();
+        let sm66_rs = NyrsRootSignature {
+            parameters: vec![
+                RootParamMeta::Cbv {
+                    shader_register: 0,
+                    register_space: 0,
+                },
+                RootParamMeta::ResourceHeap,
+            ],
+            static_samplers: Vec::new(),
+        };
+        let sm66_spirv = compile_dxil_to_spirv(&sm66_bytes, ShaderStage::Compute, Some(&sm66_rs))
+            .expect("bench DXIL SM 6.6 bindless shader compiles cleanly to SPIR-V 1.6");
+        assert!(sm66_spirv.len() > 16);
     }
 
     #[test]
