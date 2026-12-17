@@ -9,11 +9,52 @@ use std::time::Instant;
 pub const HLE_TRACE_CAPACITY: usize = 256;
 /// Maximum number of high-frequency HLE calls traced when `stderr` tracing is enabled.
 pub const HLE_CAPPED_TRACE_LIMIT: usize = 32;
+/// Maximum number of slow-wait diagnostics traced per [`clear_hle_trace`] epoch.
+pub const HLE_SLOW_WAIT_TRACE_LIMIT: usize = 32;
+/// Maximum number of `ResumeThread` diagnostics traced per [`clear_hle_trace`] epoch.
+pub const HLE_THREAD_RESUME_TRACE_LIMIT: usize = 32;
+/// Maximum number of process-exit diagnostics traced per [`clear_hle_trace`] epoch.
+pub const HLE_PROCESS_EXIT_TRACE_LIMIT: usize = 16;
+/// Maximum number of exception diagnostics traced per [`clear_hle_trace`] epoch.
+pub const HLE_EXCEPTION_TRACE_LIMIT: usize = 16;
+/// Maximum number of GameCore `XMem` call traces recorded per [`clear_hle_trace`] epoch.
+pub const HLE_XMEM_TRACE_LIMIT: usize = 32;
+
+/// Independent capped-trace category.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HleTraceCategory {
+    /// Existing high-frequency capped trace (`TlsSetValue`, etc.).
+    HighFrequency,
+    /// Slow, timed-out, or failed synchronization waits.
+    SlowWait,
+    /// `ResumeThread` diagnostics.
+    ThreadResume,
+    /// `ExitProcess` / `TerminateProcess` diagnostics.
+    ProcessExit,
+    /// `RaiseException` / `RaiseFailFastException` diagnostics.
+    Exception,
+    /// GameCore `XMem` physical/virtual memory calls.
+    Xmem,
+}
+
+const HLE_TRACE_CATEGORY_COUNT: usize = 6;
 
 static HLE_TRACE_STDERR: AtomicBool = AtomicBool::new(false);
-static HLE_CAPPED_TRACE_COUNT: AtomicUsize = AtomicUsize::new(0);
+static HLE_CAPPED_TRACE_COUNTS: [AtomicUsize; HLE_TRACE_CATEGORY_COUNT] =
+    [const { AtomicUsize::new(0) }; HLE_TRACE_CATEGORY_COUNT];
 static HLE_TRACE_START: OnceLock<Instant> = OnceLock::new();
 static HLE_TRACE_RING: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
+
+const fn trace_category_limit(category: HleTraceCategory) -> usize {
+    match category {
+        HleTraceCategory::HighFrequency => HLE_CAPPED_TRACE_LIMIT,
+        HleTraceCategory::SlowWait => HLE_SLOW_WAIT_TRACE_LIMIT,
+        HleTraceCategory::ThreadResume => HLE_THREAD_RESUME_TRACE_LIMIT,
+        HleTraceCategory::ProcessExit => HLE_PROCESS_EXIT_TRACE_LIMIT,
+        HleTraceCategory::Exception => HLE_EXCEPTION_TRACE_LIMIT,
+        HleTraceCategory::Xmem => HLE_XMEM_TRACE_LIMIT,
+    }
+}
 
 fn trace_elapsed_us() -> u128 {
     HLE_TRACE_START
@@ -33,28 +74,35 @@ pub fn hle_trace_stderr_enabled() -> bool {
     HLE_TRACE_STDERR.load(Ordering::Relaxed)
 }
 
-/// Return `true` if `stderr` tracing is enabled and the capped high-frequency
-/// trace budget ([`HLE_CAPPED_TRACE_LIMIT`]) has not yet been exhausted.
+/// Return `true` if `stderr` tracing is enabled and the capped trace budget for `category`
+/// has not yet been exhausted.
+///
+/// When `stderr` tracing is disabled this returns `false` immediately without consuming
+/// any category budget.
 #[must_use]
-pub fn should_trace_capped_hle_call() -> bool {
+pub fn should_trace_capped(category: HleTraceCategory) -> bool {
     if !hle_trace_stderr_enabled() {
         return false;
     }
-    let mut cur = HLE_CAPPED_TRACE_COUNT.load(Ordering::Relaxed);
+    let limit = trace_category_limit(category);
+    let counter = &HLE_CAPPED_TRACE_COUNTS[category as usize];
+    let mut cur = counter.load(Ordering::Relaxed);
     loop {
-        if cur >= HLE_CAPPED_TRACE_LIMIT {
+        if cur >= limit {
             return false;
         }
-        match HLE_CAPPED_TRACE_COUNT.compare_exchange_weak(
-            cur,
-            cur + 1,
-            Ordering::Relaxed,
-            Ordering::Relaxed,
-        ) {
+        match counter.compare_exchange_weak(cur, cur + 1, Ordering::Relaxed, Ordering::Relaxed) {
             Ok(_) => return true,
             Err(next) => cur = next,
         }
     }
+}
+
+/// Return `true` if `stderr` tracing is enabled and the capped high-frequency
+/// trace budget ([`HLE_CAPPED_TRACE_LIMIT`]) has not yet been exhausted.
+#[must_use]
+pub fn should_trace_capped_hle_call() -> bool {
+    should_trace_capped(HleTraceCategory::HighFrequency)
 }
 
 /// Record a formatted HLE call entry into the bounded ring buffer.
@@ -89,9 +137,11 @@ pub fn recent_hle_calls(limit: usize) -> Vec<String> {
     ring.iter().skip(skip).cloned().collect()
 }
 
-/// Clear all entries from the HLE call-trace ring buffer and reset the capped trace counter.
+/// Clear all entries from the HLE call-trace ring buffer and reset every capped trace counter.
 pub fn clear_hle_trace() {
-    HLE_CAPPED_TRACE_COUNT.store(0, Ordering::Relaxed);
+    for counter in &HLE_CAPPED_TRACE_COUNTS {
+        counter.store(0, Ordering::Relaxed);
+    }
     let mut ring = HLE_TRACE_RING.lock().unwrap_or_else(|e| e.into_inner());
     ring.clear();
 }
@@ -99,9 +149,13 @@ pub fn clear_hle_trace() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn capped_hle_trace_stops_at_limit_and_resets_on_clear() {
+        let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let prev = hle_trace_stderr_enabled();
         clear_hle_trace();
 
@@ -125,6 +179,79 @@ mod tests {
             should_trace_capped_hle_call(),
             "expected clear_hle_trace() to reset capped trace counter"
         );
+
+        clear_hle_trace();
+        set_hle_trace_stderr(prev);
+    }
+
+    #[test]
+    fn per_category_caps_are_gated_independent_and_reset() {
+        let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = hle_trace_stderr_enabled();
+        clear_hle_trace();
+
+        let cases = [
+            (HleTraceCategory::HighFrequency, HLE_CAPPED_TRACE_LIMIT),
+            (HleTraceCategory::SlowWait, HLE_SLOW_WAIT_TRACE_LIMIT),
+            (
+                HleTraceCategory::ThreadResume,
+                HLE_THREAD_RESUME_TRACE_LIMIT,
+            ),
+            (HleTraceCategory::ProcessExit, HLE_PROCESS_EXIT_TRACE_LIMIT),
+            (HleTraceCategory::Exception, HLE_EXCEPTION_TRACE_LIMIT),
+            (HleTraceCategory::Xmem, HLE_XMEM_TRACE_LIMIT),
+        ];
+
+        // Disabled tracing never grants a slot and never consumes budget.
+        set_hle_trace_stderr(false);
+        for &(category, _) in &cases {
+            assert!(!should_trace_capped(category));
+        }
+
+        // Enabling must still expose the full per-category budget.
+        set_hle_trace_stderr(true);
+        for &(category, limit) in &cases {
+            for i in 0..limit {
+                assert!(
+                    should_trace_capped(category),
+                    "expected {category:?} budget available at call {i}"
+                );
+            }
+            assert!(
+                !should_trace_capped(category),
+                "expected {category:?} budget exhausted after {limit} calls"
+            );
+        }
+
+        // Exhausting one category is independent of every other category.
+        clear_hle_trace();
+        for _ in 0..HLE_SLOW_WAIT_TRACE_LIMIT {
+            assert!(should_trace_capped(HleTraceCategory::SlowWait));
+        }
+        assert!(!should_trace_capped(HleTraceCategory::SlowWait));
+        assert!(should_trace_capped(HleTraceCategory::ThreadResume));
+        assert!(should_trace_capped(HleTraceCategory::HighFrequency));
+        assert!(should_trace_capped(HleTraceCategory::ProcessExit));
+        assert!(should_trace_capped(HleTraceCategory::Exception));
+        assert!(should_trace_capped(HleTraceCategory::Xmem));
+
+        // Exhausting high-frequency does not affect the others.
+        clear_hle_trace();
+        for _ in 0..HLE_CAPPED_TRACE_LIMIT {
+            assert!(should_trace_capped(HleTraceCategory::HighFrequency));
+        }
+        assert!(!should_trace_capped(HleTraceCategory::HighFrequency));
+        assert!(should_trace_capped(HleTraceCategory::Xmem));
+        assert!(should_trace_capped(HleTraceCategory::SlowWait));
+
+        // clear_hle_trace resets every category's counter.
+        clear_hle_trace();
+        for &(category, _) in &cases {
+            assert!(
+                should_trace_capped(category),
+                "expected clear_hle_trace() to reset {category:?}"
+            );
+        }
 
         clear_hle_trace();
         set_hle_trace_stderr(prev);

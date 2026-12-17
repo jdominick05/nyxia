@@ -127,6 +127,42 @@ fn append_recent_hle_calls(out: &mut String) {
     }
 }
 
+fn append_thread_summary(out: &mut String, summary: &nyxia_hle::handles::ThreadSummary) {
+    let _ = writeln!(
+        out,
+        "Thread Summary: created={} running={} suspended={} exited={} open_thread_handles={} unknown={} table_contended={}",
+        summary.created,
+        summary.running,
+        summary.suspended,
+        summary.exited,
+        summary.open_thread_handles,
+        summary.unknown,
+        summary.table_contended
+    );
+    if summary.table_contended {
+        out.push_str("Pending Thread Handles: (unavailable)\n");
+        return;
+    }
+    if summary.open_thread_handles == 0 {
+        out.push_str("Pending Thread Handles: (none)\n");
+        return;
+    }
+    let shown = summary
+        .pending_handles
+        .iter()
+        .map(|handle| format!("{handle:#x}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let extra = summary
+        .open_thread_handles
+        .saturating_sub(summary.pending_handles.len());
+    if extra > 0 {
+        let _ = writeln!(out, "Pending Thread Handles: {shown} (+{extra} more)");
+    } else {
+        let _ = writeln!(out, "Pending Thread Handles: {shown}");
+    }
+}
+
 /// Run a staged live multi-module Win64 boot probe on a `.szvd` virtual disk.
 pub(crate) fn run_boot_probe(
     path: &Path,
@@ -190,6 +226,7 @@ pub(crate) fn run_boot_probe(
     let _d3d_guard = d3d_ctx.as_ref().map(|c| c.enter());
 
     let mut out = String::new();
+    let mut recent_calls_appended = false;
     match stage {
         BootStage::Map => {
             // `BootStage::Map` never executes guest code (`invoke_tls_callbacks = false`,
@@ -462,10 +499,15 @@ pub(crate) fn run_boot_probe(
                             let _ = writeln!(out, "Registered .pdata Entries: {pdata_count}");
                         }
                         let _ = writeln!(out, "Status: TIMEOUT after {timeout_ms} ms");
-                        // Intentionally detach the runaway worker thread and leak `ctx`
-                        // so mapped guest code and .pdata spans are not unmapped under it.
+                        append_thread_summary(&mut out, &ctx.handles().try_thread_summary());
+                        append_recent_hle_calls(&mut out);
+                        recent_calls_appended = true;
+                        // Intentionally detach the runaway worker thread, leak `ctx`, and
+                        // forget the D3D12 runtime guard so mapped guest code and .pdata spans
+                        // are not unmapped under the worker and teardown never blocks on
+                        // process-global runtime locks.
                         // Do NOT call `ctx.unload_modules()` here: the live worker thread owns it.
-                        drop(_d3d_guard);
+                        std::mem::forget(_d3d_guard);
                         drop(_kernel_guard);
                         std::mem::forget(ctx);
                     }
@@ -483,7 +525,7 @@ pub(crate) fn run_boot_probe(
         }
     }
 
-    if trace_hle && matches!(stage, BootStage::Init | BootStage::Entry) {
+    if trace_hle && !recent_calls_appended && matches!(stage, BootStage::Init | BootStage::Entry) {
         append_recent_hle_calls(&mut out);
     }
 
@@ -2195,5 +2237,139 @@ mod tests {
             "test function address 0x{fn_addr:X} should fall inside host image [0x{base:X}, 0x{:X})",
             base.saturating_add(size)
         );
+    }
+
+    #[test]
+    fn append_thread_summary_formats_contended_and_capped_handles() {
+        let summary = nyxia_hle::handles::ThreadSummary {
+            created: 3,
+            open_thread_handles: 2,
+            running: 1,
+            suspended: 1,
+            exited: 0,
+            unknown: 0,
+            table_contended: false,
+            pending_handles: vec![0x100, 0x104],
+        };
+        let mut out = String::new();
+        append_thread_summary(&mut out, &summary);
+        assert_eq!(
+            out,
+            "Thread Summary: created=3 running=1 suspended=1 exited=0 open_thread_handles=2 unknown=0 table_contended=false\nPending Thread Handles: 0x100, 0x104\n"
+        );
+
+        let capped = nyxia_hle::handles::ThreadSummary {
+            created: 20,
+            open_thread_handles: 20,
+            running: 20,
+            suspended: 0,
+            exited: 0,
+            unknown: 0,
+            table_contended: false,
+            pending_handles: (0..16u64).map(|i| 0x200 + i * 4).collect(),
+        };
+        let mut out = String::new();
+        append_thread_summary(&mut out, &capped);
+        assert!(out.contains("open_thread_handles=20"), "{out}");
+        assert!(
+            out.contains("Pending Thread Handles: 0x200, 0x204, 0x208,"),
+            "{out}"
+        );
+        assert!(out.ends_with(" (+4 more)\n"), "{out}");
+        assert_eq!(capped.pending_handles.len(), 16);
+
+        let contended = nyxia_hle::handles::ThreadSummary {
+            created: 7,
+            table_contended: true,
+            ..Default::default()
+        };
+        let mut out = String::new();
+        append_thread_summary(&mut out, &contended);
+        assert_eq!(
+            out,
+            "Thread Summary: created=7 running=0 suspended=0 exited=0 open_thread_handles=0 unknown=0 table_contended=true\nPending Thread Handles: (unavailable)\n"
+        );
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn boot_probe_entry_timeout_reports_bounded_status_thread_summary_and_recent_calls() {
+        let _trace_lock = TRACE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = std::env::temp_dir().join(format!(
+            "nyxia-boot-probe-timeout-test-{}",
+            std::process::id()
+        ));
+        let src_dir = tmp.join("src");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&src_dir).unwrap();
+
+        let mut exe = build_synthetic_pe(
+            false,
+            &[],
+            &[("KERNEL32.dll", &["GetModuleHandleW", "Sleep"])],
+            &[],
+            1,
+        );
+        let imp_dd_off = 0x98 + 112 + IMAGE_DIRECTORY_ENTRY_IMPORT * 8;
+        let desc_rva = u32::from_le_bytes(exe[imp_dd_off..imp_dd_off + 4].try_into().unwrap());
+        let desc_off = 0x400 + (desc_rva - 0x2000) as usize;
+        let iat_rva = u32::from_le_bytes(exe[desc_off + 16..desc_off + 20].try_into().unwrap());
+
+        // Entry at RVA 0x1000 (file 0x200):
+        //   48 83 EC 28          sub rsp, 0x28
+        //   31 C9                xor ecx, ecx
+        //   FF 15 <disp1>        call qword ptr [rip + disp1] ; GetModuleHandleW(NULL)
+        //   B9 FF FF FF FF       mov ecx, 0xFFFFFFFF          ; INFINITE
+        //   FF 15 <disp2>        call qword ptr [rip + disp2] ; Sleep(INFINITE) blocks host thread
+        let disp1 = (iat_rva as i32) - 0x100C;
+        let disp2 = ((iat_rva + 8) as i32) - 0x1017;
+        exe[0x200..0x208].copy_from_slice(&[0x48, 0x83, 0xEC, 0x28, 0x31, 0xC9, 0xFF, 0x15]);
+        exe[0x208..0x20C].copy_from_slice(&disp1.to_le_bytes());
+        exe[0x20C..0x211].copy_from_slice(&[0xB9, 0xFF, 0xFF, 0xFF, 0xFF]);
+        exe[0x211..0x213].copy_from_slice(&[0xFF, 0x15]);
+        exe[0x213..0x217].copy_from_slice(&disp2.to_le_bytes());
+
+        std::fs::write(src_dir.join("block_app.exe"), &exe).unwrap();
+        let szvd_path = tmp.join("block_probe.szvd");
+        SzvdWriter::pack_dir(&src_dir, &szvd_path, SzvdOptions::default()).unwrap();
+
+        let started = std::time::Instant::now();
+        let report =
+            run_boot_probe(&szvd_path, None, BootStage::Entry, 300, None, false, true).unwrap();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "boot probe timeout must return promptly, took {elapsed:?}"
+        );
+        assert!(report.contains("Boot Probe (Stage: entry):"), "{report}");
+        assert!(
+            report.contains("Status: TIMEOUT after 300 ms"),
+            "missing TIMEOUT status:\n{report}"
+        );
+        assert!(
+            report.contains(
+                "Thread Summary: created=0 running=0 suspended=0 exited=0 open_thread_handles=0 unknown=0 table_contended=false"
+            ),
+            "missing deterministic thread summary:\n{report}"
+        );
+        assert!(
+            report.contains("Pending Thread Handles: (none)"),
+            "missing pending handles line:\n{report}"
+        );
+        let recent_pos = report
+            .find("Recent HLE Calls:")
+            .unwrap_or_else(|| panic!("missing Recent HLE Calls section:\n{report}"));
+        let recent_section = &report[recent_pos..];
+        assert!(
+            recent_section.contains("GetModuleHandleW("),
+            "recent calls missing GetModuleHandleW:\n{report}"
+        );
+        assert_eq!(
+            report.matches("Recent HLE Calls:").count(),
+            1,
+            "duplicate Recent HLE Calls section:\n{report}"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
