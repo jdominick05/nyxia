@@ -22,7 +22,8 @@ use nyxia_d3d12::types::{
 };
 use nyxia_d3d12::{
     D3D12RuntimeContext, FrameSink, ID3D12Device, d3d12_export_table, win64_create_dxgi_factory1,
-    win64_create_dxgi_factory2, win64_d3d12_create_device,
+    win64_create_dxgi_factory2, win64_d3d12_create_device, win64_d3d12_serialize_root_signature,
+    win64_d3d12_xbox_create_device,
 };
 
 unsafe fn com_release(ptr: *mut c_void) {
@@ -77,11 +78,26 @@ fn dxgi_factory_adapter_swapchain_and_export_table_on_mock_host() {
 
     // Verify export table entries match the Win64 thunks.
     let table = d3d12_export_table();
-    assert_eq!(table.len(), 11);
+    assert_eq!(table.len(), 14);
     assert!(table.contains(&(
         "d3d12.dll",
         "D3D12CreateDevice",
         win64_d3d12_create_device as *const () as usize
+    )));
+    assert!(table.contains(&(
+        "d3d12_xs",
+        "D3D12XboxCreateDevice",
+        win64_d3d12_xbox_create_device as *const () as usize
+    )));
+    assert!(table.contains(&(
+        "d3d12_xs",
+        "D3D12CreateDevice",
+        win64_d3d12_create_device as *const () as usize
+    )));
+    assert!(table.contains(&(
+        "d3d12_xs",
+        "D3D12SerializeRootSignature",
+        win64_d3d12_serialize_root_signature as *const () as usize
     )));
     assert!(table.contains(&(
         "dxgi.dll",

@@ -2,13 +2,17 @@
 
 use std::cell::RefCell;
 use std::ffi::c_void;
-use std::sync::{Arc, Mutex};
+use std::fmt::Write as _;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use gantry_host_api::HostGpu;
 
 use crate::blob::create_blob;
-use crate::com::{E_FAIL, E_INVALIDARG, E_NOINTERFACE, E_POINTER, GUID, HRESULT, S_OK};
-use crate::device::create_device_with_event_signaler;
+use crate::com::{
+    ComImpl, ComPtr, E_FAIL, E_INVALIDARG, E_NOINTERFACE, E_POINTER, GUID, HRESULT, IID_IUNKNOWN,
+    S_FALSE, S_OK,
+};
+use crate::device::{DeviceState, ID3D12Device, create_device_with_event_signaler};
 use crate::dxgi::{FrameSink, create_dxgi_factory4};
 use crate::fence::FenceEventSignaler;
 use crate::root_sig::{
@@ -102,6 +106,71 @@ impl D3D12RuntimeContext {
     }
 }
 
+fn d3d12_trace_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("NYXIA_TRACE_D3D12").is_some())
+}
+
+fn guid_from_bytes(bytes: [u8; 16]) -> GUID {
+    GUID::new(
+        u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
+        u16::from_le_bytes([bytes[4], bytes[5]]),
+        u16::from_le_bytes([bytes[6], bytes[7]]),
+        [
+            bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15],
+        ],
+    )
+}
+
+fn guid_to_bytes(guid: &GUID) -> [u8; 16] {
+    let d1 = guid.data1.to_le_bytes();
+    let d2 = guid.data2.to_le_bytes();
+    let d3 = guid.data3.to_le_bytes();
+    [
+        d1[0],
+        d1[1],
+        d1[2],
+        d1[3],
+        d2[0],
+        d2[1],
+        d3[0],
+        d3[1],
+        guid.data4[0],
+        guid.data4[1],
+        guid.data4[2],
+        guid.data4[3],
+        guid.data4[4],
+        guid.data4[5],
+        guid.data4[6],
+        guid.data4[7],
+    ]
+}
+
+fn format_riid_bytes(bytes: Option<[u8; 16]>) -> String {
+    let Some(bytes) = bytes else {
+        return "null".to_string();
+    };
+    let mut out = String::with_capacity(32);
+    for b in bytes {
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn create_runtime_device(ctx: &D3D12RuntimeContext) -> ComPtr<ID3D12Device> {
+    let fence_signaler: Option<FenceEventSignaler> =
+        ctx.event_signaler.as_ref().map(|cb| -> FenceEventSignaler {
+            let cb = Arc::clone(cb);
+            Arc::new(move |h_event: *mut c_void| {
+                if !h_event.is_null() {
+                    cb(h_event as u64);
+                }
+            })
+        });
+
+    create_device_with_event_signaler(Arc::clone(&ctx.host), fence_signaler)
+}
+
 /// Win64 ABI thunk for `d3d12.dll!D3D12CreateDevice`.
 ///
 /// # Safety
@@ -113,6 +182,18 @@ pub unsafe extern "win64" fn win64_d3d12_create_device(
     riid: *const GUID,
     pp_device: *mut *mut c_void,
 ) -> HRESULT {
+    if d3d12_trace_enabled() {
+        // SAFETY: `riid` is only dereferenced when non-null, per caller contract.
+        let riid_bytes = if riid.is_null() {
+            None
+        } else {
+            Some(guid_to_bytes(unsafe { &*riid }))
+        };
+        eprintln!(
+            "[nyxia-d3d12] D3D12CreateDevice(min_feature_level=0x{_minimum_feature_level:x}, riid={}, pp_device={pp_device:p})",
+            format_riid_bytes(riid_bytes)
+        );
+    }
     if pp_device.is_null() {
         return E_POINTER;
     }
@@ -122,17 +203,7 @@ pub unsafe extern "win64" fn win64_d3d12_create_device(
         return E_FAIL;
     };
 
-    let fence_signaler: Option<FenceEventSignaler> =
-        ctx.event_signaler.as_ref().map(|cb| -> FenceEventSignaler {
-            let cb = Arc::clone(cb);
-            Arc::new(move |h_event: *mut c_void| {
-                if !h_event.is_null() {
-                    cb(h_event as u64);
-                }
-            })
-        });
-
-    let dev = create_device_with_event_signaler(Arc::clone(&ctx.host), fence_signaler);
+    let dev = create_runtime_device(&ctx);
     if !riid.is_null() {
         // SAFETY: Valid `ID3D12Device` COM pointer and caller-provided `riid`.
         let hr =
@@ -145,6 +216,56 @@ pub unsafe extern "win64" fn win64_d3d12_create_device(
     S_OK
 }
 
+/// Win64 ABI thunk for `d3d12_xs!D3D12XboxCreateDevice`.
+///
+/// # Safety
+/// `riid` (when non-null) must point to a readable 16-byte COM `GUID`, and `ppv_device`
+/// (when non-null) must point to a writable `*mut c_void`. `params` is not dereferenced.
+pub unsafe extern "win64" fn win64_d3d12_xbox_create_device(
+    adapter: *mut c_void,
+    params: *const c_void,
+    riid: *const [u8; 16],
+    ppv_device: *mut *mut c_void,
+) -> i32 {
+    if d3d12_trace_enabled() {
+        // SAFETY: `riid` is only dereferenced when non-null, per caller contract.
+        let riid_bytes = if riid.is_null() {
+            None
+        } else {
+            Some(unsafe { *riid })
+        };
+        eprintln!(
+            "[nyxia-d3d12] D3D12XboxCreateDevice(adapter={adapter:p}, params={params:p}, riid={}, ppv_device={ppv_device:p})",
+            format_riid_bytes(riid_bytes)
+        );
+    }
+    if !ppv_device.is_null() {
+        // SAFETY: Checked non-null.
+        unsafe { *ppv_device = std::ptr::null_mut() };
+    }
+    if riid.is_null() {
+        return E_INVALIDARG;
+    }
+    // SAFETY: Checked non-null.
+    let iid = guid_from_bytes(unsafe { *riid });
+    let Some(ctx) = D3D12RuntimeContext::current() else {
+        return E_FAIL;
+    };
+    if ppv_device.is_null() {
+        return if iid == IID_IUNKNOWN || DeviceState::IIDS.contains(&iid) {
+            S_FALSE
+        } else {
+            E_NOINTERFACE
+        };
+    }
+
+    let dev = create_runtime_device(&ctx);
+    // SAFETY: Valid `ID3D12Device` COM pointer, stack `iid`, and non-null `ppv_device`.
+    let hr = unsafe { ((*dev.vtbl).unknown.query_interface)(dev.as_void_ptr(), &iid, ppv_device) };
+    drop(dev);
+    hr
+}
+
 /// Win64 ABI thunk for `dxgi.dll!CreateDXGIFactory1`.
 ///
 /// # Safety
@@ -154,6 +275,18 @@ pub unsafe extern "win64" fn win64_create_dxgi_factory1(
     riid: *const GUID,
     pp_factory: *mut *mut c_void,
 ) -> HRESULT {
+    if d3d12_trace_enabled() {
+        // SAFETY: `riid` is only dereferenced when non-null, per caller contract.
+        let riid_bytes = if riid.is_null() {
+            None
+        } else {
+            Some(guid_to_bytes(unsafe { &*riid }))
+        };
+        eprintln!(
+            "[nyxia-d3d12] CreateDXGIFactory1(riid={}, pp_factory={pp_factory:p})",
+            format_riid_bytes(riid_bytes)
+        );
+    }
     unsafe { win64_create_dxgi_factory2(0, riid, pp_factory) }
 }
 
@@ -167,6 +300,18 @@ pub unsafe extern "win64" fn win64_create_dxgi_factory2(
     riid: *const GUID,
     pp_factory: *mut *mut c_void,
 ) -> HRESULT {
+    if d3d12_trace_enabled() {
+        // SAFETY: `riid` is only dereferenced when non-null, per caller contract.
+        let riid_bytes = if riid.is_null() {
+            None
+        } else {
+            Some(guid_to_bytes(unsafe { &*riid }))
+        };
+        eprintln!(
+            "[nyxia-d3d12] CreateDXGIFactory2(flags=0x{flags:x}, riid={}, pp_factory={pp_factory:p})",
+            format_riid_bytes(riid_bytes)
+        );
+    }
     if pp_factory.is_null() {
         return E_POINTER;
     }
@@ -201,6 +346,11 @@ pub unsafe extern "win64" fn win64_d3d12_serialize_root_signature(
     pp_blob: *mut *mut c_void,
     pp_error_blob: *mut *mut c_void,
 ) -> HRESULT {
+    if d3d12_trace_enabled() {
+        eprintln!(
+            "[nyxia-d3d12] D3D12SerializeRootSignature(version={version}, pp_blob={pp_blob:p})"
+        );
+    }
     if !pp_error_blob.is_null() {
         // SAFETY: Checked non-null.
         unsafe { *pp_error_blob = std::ptr::null_mut() };
@@ -245,6 +395,11 @@ pub unsafe extern "win64" fn win64_d3d12_serialize_versioned_root_signature(
     pp_blob: *mut *mut c_void,
     pp_error_blob: *mut *mut c_void,
 ) -> HRESULT {
+    if d3d12_trace_enabled() {
+        eprintln!(
+            "[nyxia-d3d12] D3D12SerializeVersionedRootSignature(p_root_signature={p_root_signature:p}, pp_blob={pp_blob:p})"
+        );
+    }
     if !pp_error_blob.is_null() {
         // SAFETY: Checked non-null.
         unsafe { *pp_error_blob = std::ptr::null_mut() };
@@ -305,6 +460,18 @@ pub unsafe extern "win64" fn win64_d3d12_create_root_signature_deserializer(
     riid: *const GUID,
     pp_root_signature_deserializer: *mut *mut c_void,
 ) -> HRESULT {
+    if d3d12_trace_enabled() {
+        // SAFETY: `riid` is only dereferenced when non-null, per caller contract.
+        let riid_bytes = if riid.is_null() {
+            None
+        } else {
+            Some(guid_to_bytes(unsafe { &*riid }))
+        };
+        eprintln!(
+            "[nyxia-d3d12] D3D12CreateRootSignatureDeserializer(size={src_data_size_in_bytes}, riid={}, pp_deser={pp_root_signature_deserializer:p})",
+            format_riid_bytes(riid_bytes)
+        );
+    }
     if pp_root_signature_deserializer.is_null() {
         return E_POINTER;
     }
@@ -347,6 +514,18 @@ pub unsafe extern "win64" fn win64_d3d12_create_versioned_root_signature_deseria
     riid: *const GUID,
     pp_root_signature_deserializer: *mut *mut c_void,
 ) -> HRESULT {
+    if d3d12_trace_enabled() {
+        // SAFETY: `riid` is only dereferenced when non-null, per caller contract.
+        let riid_bytes = if riid.is_null() {
+            None
+        } else {
+            Some(guid_to_bytes(unsafe { &*riid }))
+        };
+        eprintln!(
+            "[nyxia-d3d12] D3D12CreateVersionedRootSignatureDeserializer(size={src_data_size_in_bytes}, riid={}, pp_deser={pp_root_signature_deserializer:p})",
+            format_riid_bytes(riid_bytes)
+        );
+    }
     if pp_root_signature_deserializer.is_null() {
         return E_POINTER;
     }
@@ -384,14 +563,28 @@ pub fn d3d12_export_table() -> &'static [(&'static str, &'static str, usize)] {
     // Cache function addresses in a static slice via `OnceLock`? No, function pointers cast to
     // `usize` are not `const` in all Rust versions, so we store in a `OnceLock` or return a
     // `LazyLock`.
-    use std::sync::OnceLock;
-    static TABLE: OnceLock<[(&'static str, &'static str, usize); 11]> = OnceLock::new();
+    static TABLE: OnceLock<[(&'static str, &'static str, usize); 14]> = OnceLock::new();
     TABLE.get_or_init(|| {
         [
             (
                 "d3d12.dll",
                 "D3D12CreateDevice",
                 win64_d3d12_create_device as *const () as usize,
+            ),
+            (
+                "d3d12_xs",
+                "D3D12XboxCreateDevice",
+                win64_d3d12_xbox_create_device as *const () as usize,
+            ),
+            (
+                "d3d12_xs",
+                "D3D12CreateDevice",
+                win64_d3d12_create_device as *const () as usize,
+            ),
+            (
+                "d3d12_xs",
+                "D3D12SerializeRootSignature",
+                win64_d3d12_serialize_root_signature as *const () as usize,
             ),
             (
                 "d3d12.dll",
