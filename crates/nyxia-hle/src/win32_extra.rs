@@ -1348,6 +1348,11 @@ unsafe extern "win64" fn win64_add_vectored_exception_handler(first: u32, handle
     } else {
         table.push((handle, handler));
     }
+    if crate::trace::hle_trace_stderr_enabled() {
+        crate::trace::record_hle_call(format!(
+            "AddVectoredExceptionHandler(first={first}, handler={handler:#x}) -> {handle:#x}"
+        ));
+    }
     handle
 }
 
@@ -2565,6 +2570,11 @@ unsafe extern "win64" fn win64_get_logical_processor_information_ex(
         *returned_length = needed;
     }
     set_last_error(ERROR_SUCCESS);
+    if crate::trace::hle_trace_stderr_enabled() {
+        crate::trace::record_hle_call(format!(
+            "GetLogicalProcessorInformationEx(rel={relationship_type:#x}, len={needed}) -> 1"
+        ));
+    }
     1
 }
 

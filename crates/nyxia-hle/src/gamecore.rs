@@ -879,7 +879,7 @@ fn normalize_xmem_protect(alloc_bits: u32, fl_protect: u32) -> u32 {
         PAGE_READWRITE
     } else if (lower & 0x02) != 0 {
         PAGE_READONLY
-    } else if lower == 0x01 && fl_protect == 0x01 {
+    } else if lower == PAGE_NOACCESS {
         PAGE_NOACCESS
     } else {
         PAGE_READWRITE
