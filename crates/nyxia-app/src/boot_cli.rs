@@ -140,7 +140,9 @@ pub(crate) fn run_boot_probe(
     if timeout_ms == 0 {
         bail!("--timeout-ms must be greater than 0");
     }
-    nyxia_hle::clear_hle_trace();
+    if trace_hle {
+        nyxia_hle::clear_hle_trace();
+    }
     let _trace_guard = HleTraceStderrGuard::new(trace_hle);
 
     let vfs: Arc<dyn TitleVfs> = Arc::new(
@@ -317,101 +319,147 @@ pub(crate) fn run_boot_probe(
             let _ = writeln!(out, "Status: INIT_OK (clean detach)");
         }
         BootStage::Entry => {
-            #[cfg(all(windows, target_arch = "x86_64"))]
-            let _veh = DiagnosticVehGuard::install();
-
-            let load_opts = LoadOptions {
-                resolve_delay_imports: true,
-                ..LoadOptions::default()
-            };
-            // SAFETY: Guest PE32+ modules in Entry stage are invoked under the active KernelContext and diagnostic VEH.
-            let entry_image =
-                unsafe { ctx.load_module(&entry_path, Some(load_opts)) }.map_err(|e| {
-                    anyhow::anyhow!(
-                        "boot-probe entry '{}' (entry '{entry_path}'): {e}",
-                        path.display()
-                    )
-                })?;
-
-            let _ = writeln!(out, "Boot Probe (Stage: entry):");
-            out.push_str(&gpu_note);
-            let _ = writeln!(out, "Entry Executable: {entry_path}");
-
             #[cfg(not(target_arch = "x86_64"))]
             {
-                let _ = timeout_ms;
-                // SAFETY: Guest modules were loaded on `ctx` above and no guest entry thread is running.
-                unsafe { ctx.unload_modules() };
+                let _ = (timeout_ms, path, &entry_path, &gpu_note);
                 bail!("native x86-64 guest execution (--stage entry) requires an x86-64 host");
             }
 
             #[cfg(target_arch = "x86_64")]
             {
-                if entry_image.entry_point_rva() == 0 {
-                    // SAFETY: Guest modules were loaded on `ctx` above and no guest entry thread is running.
-                    unsafe { ctx.unload_modules() };
-                    bail!(
-                        "entry executable '{entry_path}' has no entry point (AddressOfEntryPoint == 0)"
-                    );
-                }
-                let entry_va = entry_image.entry_point_ptr();
-                let _ = writeln!(out, "Entry Point VA: 0x{entry_va:016X}");
-                let _ = writeln!(
-                    out,
-                    "Registered .pdata Entries: {}",
-                    manager.total_runtime_functions()
-                );
+                #[cfg(all(windows, target_arch = "x86_64"))]
+                let _veh = DiagnosticVehGuard::install();
 
-                let (tx, rx) = std::sync::mpsc::channel::<Result<i32, String>>();
+                let _ = writeln!(out, "Boot Probe (Stage: entry):");
+                out.push_str(&gpu_note);
+                let _ = writeln!(out, "Entry Executable: {entry_path}");
+
+                struct EntryWorkerResult {
+                    entry_va: usize,
+                    pdata_count: usize,
+                    exit_code: i32,
+                }
+
+                let (meta_tx, meta_rx) = std::sync::mpsc::channel::<(usize, usize)>();
+                let (tx, rx) =
+                    std::sync::mpsc::channel::<Result<EntryWorkerResult, anyhow::Error>>();
                 let worker_ctx = Arc::clone(&ctx);
                 let worker_d3d = d3d_ctx.clone();
-                let entry_base = entry_image.base() as u64;
+                let worker_entry_path = entry_path.clone();
+                let worker_szvd_display = path.display().to_string();
                 let handle = match std::thread::Builder::new()
                     .name("nyxia-guest-entry".to_string())
+                    .stack_size(8 * 1024 * 1024)
                     .spawn(move || {
+                        #[cfg(all(windows, target_arch = "x86_64"))]
+                        {
+                            let mut guarantee: u32 = 20_480;
+                            // SAFETY: `guarantee` is a valid mutable `u32` (`PULONG`) out-parameter
+                            // for `SetThreadStackGuarantee`, reserving 20 KiB for `DiagnosticVehGuard`.
+                            unsafe {
+                                let _ = veh::SetThreadStackGuarantee(&mut guarantee);
+                            }
+                        }
+
                         let _kg = KernelContext::enter(&worker_ctx);
                         let _dg = worker_d3d.as_ref().map(|c| c.enter());
+                        let _tls_guard = match worker_ctx.modules().enter_guest_static_tls() {
+                            Ok(guard) => guard,
+                            Err(e) => {
+                                let _ = tx.send(Err(anyhow::anyhow!(
+                                    "enter guest static TLS for '{worker_entry_path}': {e}"
+                                )));
+                                return;
+                            }
+                        };
+
+                        let load_opts = LoadOptions {
+                            resolve_delay_imports: true,
+                            ..LoadOptions::default()
+                        };
+                        // SAFETY: Guest PE32+ modules in Entry stage are loaded, invoked, and
+                        // detached continuously on this single thread under active `KernelContext`,
+                        // `GuestStaticTlsGuard`, and diagnostic VEH.
+                        let entry_image = match unsafe {
+                            worker_ctx.load_module(&worker_entry_path, Some(load_opts))
+                        } {
+                            Ok(img) => img,
+                            Err(e) => {
+                                // SAFETY: Worker thread owns module lifecycle; clean up any loaded modules.
+                                unsafe { worker_ctx.unload_modules() };
+                                let _ = tx.send(Err(anyhow::anyhow!(
+                                    "boot-probe entry '{worker_szvd_display}' (entry '{worker_entry_path}'): {e}"
+                                )));
+                                return;
+                            }
+                        };
+
+                        if entry_image.entry_point_rva() == 0 {
+                            // SAFETY: Worker thread owns module lifecycle; no guest entry point will run.
+                            unsafe { worker_ctx.unload_modules() };
+                            let _ = tx.send(Err(anyhow::anyhow!(
+                                "entry executable '{worker_entry_path}' has no entry point (AddressOfEntryPoint == 0)"
+                            )));
+                            return;
+                        }
+
+                        let entry_va = entry_image.entry_point_ptr();
+                        let pdata_count = worker_ctx.modules().total_runtime_functions();
+                        let _ = meta_tx.send((entry_va, pdata_count));
+
+                        let entry_base = entry_image.base() as u64;
                         // SAFETY: `entry_image` is mapped and its `AddressOfEntryPoint` is valid Win64 code.
                         // `call_entry_u64` installs the `run_guest_entry` landing pad for `ExitProcess`
                         // and passes `entry_base` in RCX per Win64 entry convention.
                         let res = unsafe { entry_image.call_entry_u64(entry_base) }
-                            .map(|code| code as i32)
-                            .map_err(|e| e.to_string());
+                            .map(|code| EntryWorkerResult {
+                                entry_va,
+                                pdata_count,
+                                exit_code: code as i32,
+                            })
+                            .map_err(|e| anyhow::anyhow!("guest entry invocation failed: {e}"));
+
+                        // SAFETY: `call_entry_u64` has returned on this thread; detach and unload all
+                        // modules on this same thread before `_tls_guard` drops.
+                        unsafe { worker_ctx.unload_modules() };
                         let _ = tx.send(res);
                     }) {
                     Ok(handle) => handle,
                     Err(e) => {
-                        // SAFETY: Worker thread failed to spawn; no guest entry thread is running.
-                        unsafe { ctx.unload_modules() };
                         return Err(anyhow::anyhow!("spawn guest entry worker thread: {e}"));
                     }
                 };
 
                 match rx.recv_timeout(Duration::from_millis(timeout_ms)) {
-                    Ok(Ok(exit_code)) => {
+                    Ok(Ok(res)) => {
                         let _ = handle.join();
-                        let _ = writeln!(out, "Entry Exit Code: {exit_code}");
-                        // SAFETY: Guest entry worker thread has joined; no guest code is running.
-                        unsafe { ctx.unload_modules() };
+                        let _ = writeln!(out, "Entry Point VA: 0x{:016X}", res.entry_va);
+                        let _ = writeln!(out, "Registered .pdata Entries: {}", res.pdata_count);
+                        let _ = writeln!(out, "Entry Exit Code: {}", res.exit_code);
                         let _ = writeln!(out, "Status: EXITED");
                     }
                     Ok(Err(err)) => {
                         let _ = handle.join();
-                        // SAFETY: Guest entry worker thread has joined; no guest code is running.
-                        unsafe { ctx.unload_modules() };
-                        bail!("guest entry invocation failed: {err}");
+                        return Err(err);
                     }
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        if let Ok((entry_va, pdata_count)) = meta_rx.try_recv() {
+                            let _ = writeln!(out, "Entry Point VA: 0x{entry_va:016X}");
+                            let _ = writeln!(out, "Registered .pdata Entries: {pdata_count}");
+                        }
                         let _ = writeln!(out, "Status: TIMEOUT after {timeout_ms} ms");
                         // Intentionally detach the runaway worker thread and leak `ctx`
                         // so mapped guest code and .pdata spans are not unmapped under it.
+                        // Do NOT call `ctx.unload_modules()` here: the live worker thread owns it.
                         drop(_d3d_guard);
                         drop(_kernel_guard);
                         std::mem::forget(ctx);
                     }
                     Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                        // SAFETY: Guest entry worker thread terminated; no guest code is running.
-                        unsafe { ctx.unload_modules() };
+                        if let Ok((entry_va, pdata_count)) = meta_rx.try_recv() {
+                            let _ = writeln!(out, "Entry Point VA: 0x{entry_va:016X}");
+                            let _ = writeln!(out, "Registered .pdata Entries: {pdata_count}");
+                        }
                         bail!(
                             "guest entry worker thread terminated unexpectedly without returning an exit code"
                         );
@@ -908,6 +956,7 @@ mod veh {
             lp_number_of_bytes_written: *mut u32,
             lp_overlapped: *mut c_void,
         ) -> i32;
+        pub(super) fn SetThreadStackGuarantee(stack_size_in_bytes: *mut u32) -> i32;
     }
 
     fn fault_name(code: u32) -> Option<&'static str> {
@@ -1111,11 +1160,14 @@ mod tests {
     use nyxia_hle::pe::{
         IMAGE_DIRECTORY_ENTRY_BASERELOC, IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT,
         IMAGE_DIRECTORY_ENTRY_EXCEPTION, IMAGE_DIRECTORY_ENTRY_EXPORT,
-        IMAGE_DIRECTORY_ENTRY_IMPORT, IMAGE_FILE_DLL, IMAGE_FILE_MACHINE_AMD64,
-        IMAGE_NT_OPTIONAL_HDR64_MAGIC, IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ,
-        IMAGE_SCN_MEM_WRITE,
+        IMAGE_DIRECTORY_ENTRY_IMPORT, IMAGE_DIRECTORY_ENTRY_TLS, IMAGE_FILE_DLL,
+        IMAGE_FILE_MACHINE_AMD64, IMAGE_NT_OPTIONAL_HDR64_MAGIC, IMAGE_SCN_MEM_EXECUTE,
+        IMAGE_SCN_MEM_READ, IMAGE_SCN_MEM_WRITE,
     };
     use nyxia_vfs::{SzvdOptions, SzvdWriter};
+
+    #[cfg(target_arch = "x86_64")]
+    static TRACE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     /// Build a clean-room synthetic PE32+ image with optional exports, eager imports,
     /// delay-load imports, and `.pdata` `RUNTIME_FUNCTION` entries.
@@ -1648,6 +1700,7 @@ mod tests {
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn boot_probe_entry_trace_hle_captures_recent_calls() {
+        let _trace_lock = TRACE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let tmp = std::env::temp_dir().join(format!(
             "nyxia-boot-probe-trace-hle-test-{}",
             std::process::id()
@@ -1686,6 +1739,160 @@ mod tests {
         assert!(report.contains("Status: EXITED"), "{report}");
         assert!(report.contains("Recent HLE Calls:"), "{report}");
         assert!(report.contains("GetModuleHandleW"), "{report}");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    fn boot_probe_entry_preserves_static_tls_callback_slot_on_same_thread() {
+        let tmp = std::env::temp_dir().join(format!(
+            "nyxia-boot-probe-static-tls-test-{}",
+            std::process::id()
+        ));
+        let src_dir = tmp.join("src");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&src_dir).unwrap();
+
+        // Build a synthetic PE32+ .exe with:
+        // - .text @ RVA 0x1000 (file 0x200..0x400)
+        // - .rdata @ RVA 0x2000 (file 0x400..0x600) holding .reloc
+        // - .tls @ RVA 0x3000 (file 0x600..0x800) holding AddressOfIndex, template, callbacks, IMAGE_TLS_DIRECTORY64
+        let image_base: u64 = 0x0000_0001_4000_0000;
+        let mut pe = vec![0u8; 0x800];
+        pe[0..2].copy_from_slice(&0x5A4Du16.to_le_bytes()); // MZ
+        pe[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+
+        let coff = 0x84;
+        pe[coff..coff + 2].copy_from_slice(&IMAGE_FILE_MACHINE_AMD64.to_le_bytes());
+        pe[coff + 2..coff + 4].copy_from_slice(&3u16.to_le_bytes()); // 3 sections
+        pe[coff + 16..coff + 18].copy_from_slice(&240u16.to_le_bytes());
+        pe[coff + 18..coff + 20].copy_from_slice(&0x0022u16.to_le_bytes());
+
+        let opt = 0x98;
+        pe[opt..opt + 2].copy_from_slice(&IMAGE_NT_OPTIONAL_HDR64_MAGIC.to_le_bytes());
+        pe[opt + 16..opt + 20].copy_from_slice(&0x1000u32.to_le_bytes()); // AddressOfEntryPoint
+        pe[opt + 24..opt + 32].copy_from_slice(&image_base.to_le_bytes());
+        pe[opt + 32..opt + 36].copy_from_slice(&0x1000u32.to_le_bytes()); // SectionAlignment
+        pe[opt + 36..opt + 40].copy_from_slice(&0x0200u32.to_le_bytes()); // FileAlignment
+        pe[opt + 56..opt + 60].copy_from_slice(&0x4000u32.to_le_bytes()); // SizeOfImage
+        pe[opt + 60..opt + 64].copy_from_slice(&0x0200u32.to_le_bytes()); // SizeOfHeaders
+        pe[opt + 68..opt + 70].copy_from_slice(&3u16.to_le_bytes()); // Subsystem
+        pe[opt + 108..opt + 112].copy_from_slice(&16u32.to_le_bytes()); // NumberOfRvaAndSizes
+
+        let dd_base = opt + 112;
+        let set_dd = |buf: &mut [u8], idx: usize, rva: u32, size: u32| {
+            let off = dd_base + idx * 8;
+            buf[off..off + 4].copy_from_slice(&rva.to_le_bytes());
+            buf[off + 4..off + 8].copy_from_slice(&size.to_le_bytes());
+        };
+
+        // Section 0: .text
+        let sec0 = opt + 240;
+        pe[sec0..sec0 + 5].copy_from_slice(b".text");
+        pe[sec0 + 8..sec0 + 12].copy_from_slice(&0x200u32.to_le_bytes());
+        pe[sec0 + 12..sec0 + 16].copy_from_slice(&0x1000u32.to_le_bytes());
+        pe[sec0 + 16..sec0 + 20].copy_from_slice(&0x200u32.to_le_bytes());
+        pe[sec0 + 20..sec0 + 24].copy_from_slice(&0x200u32.to_le_bytes());
+        pe[sec0 + 36..sec0 + 40].copy_from_slice(
+            &(0x0000_0020u32 | IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ).to_le_bytes(),
+        );
+
+        // Section 1: .rdata
+        let sec1 = sec0 + 40;
+        pe[sec1..sec1 + 6].copy_from_slice(b".rdata");
+        pe[sec1 + 8..sec1 + 12].copy_from_slice(&0x200u32.to_le_bytes());
+        pe[sec1 + 12..sec1 + 16].copy_from_slice(&0x2000u32.to_le_bytes());
+        pe[sec1 + 16..sec1 + 20].copy_from_slice(&0x200u32.to_le_bytes());
+        pe[sec1 + 20..sec1 + 24].copy_from_slice(&0x400u32.to_le_bytes());
+        pe[sec1 + 36..sec1 + 40].copy_from_slice(&IMAGE_SCN_MEM_READ.to_le_bytes());
+
+        // Section 2: .tls
+        let sec2 = sec1 + 40;
+        pe[sec2..sec2 + 4].copy_from_slice(b".tls");
+        pe[sec2 + 8..sec2 + 12].copy_from_slice(&0x200u32.to_le_bytes());
+        pe[sec2 + 12..sec2 + 16].copy_from_slice(&0x3000u32.to_le_bytes());
+        pe[sec2 + 16..sec2 + 20].copy_from_slice(&0x200u32.to_le_bytes());
+        pe[sec2 + 20..sec2 + 24].copy_from_slice(&0x600u32.to_le_bytes());
+        pe[sec2 + 36..sec2 + 40]
+            .copy_from_slice(&(IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE).to_le_bytes());
+
+        // .tls layout (RVA 0x3000, file offset 0x600):
+        // +0x00 (RVA 0x3000): AddressOfIndex target (u32)
+        // +0x08 (RVA 0x3008): 4-byte raw TLS template (zeros)
+        // +0x10 (RVA 0x3010): Callbacks array [image_base + 0x1020, 0]
+        // +0x20 (RVA 0x3020): IMAGE_TLS_DIRECTORY64 (40 bytes)
+        let tls_index_rva: i32 = 0x3000;
+        pe[0x610..0x618].copy_from_slice(&(image_base + 0x1020).to_le_bytes());
+        pe[0x620..0x628].copy_from_slice(&(image_base + 0x3008).to_le_bytes()); // StartAddressOfRawData
+        pe[0x628..0x630].copy_from_slice(&(image_base + 0x300C).to_le_bytes()); // EndAddressOfRawData
+        pe[0x630..0x638].copy_from_slice(&(image_base + 0x3000).to_le_bytes()); // AddressOfIndex
+        pe[0x638..0x640].copy_from_slice(&(image_base + 0x3010).to_le_bytes()); // AddressOfCallBacks
+        set_dd(&mut pe, IMAGE_DIRECTORY_ENTRY_TLS, 0x3020, 40);
+
+        // .reloc in .rdata (RVA 0x2000, file offset 0x400): DIR64 relocs for page 0x3000
+        pe[0x400..0x404].copy_from_slice(&0x3000u32.to_le_bytes()); // VirtualAddress
+        pe[0x404..0x408].copy_from_slice(&20u32.to_le_bytes()); // SizeOfBlock (8 + 6*2)
+        let reloc_entries: [u16; 6] = [
+            0xA010, // callbacks[0]
+            0xA020, // StartAddressOfRawData
+            0xA028, // EndAddressOfRawData
+            0xA030, // AddressOfIndex
+            0xA038, // AddressOfCallBacks
+            0x0000, // padding
+        ];
+        for (i, entry) in reloc_entries.iter().enumerate() {
+            pe[0x408 + i * 2..0x40A + i * 2].copy_from_slice(&entry.to_le_bytes());
+        }
+        set_dd(&mut pe, IMAGE_DIRECTORY_ENTRY_BASERELOC, 0x2000, 20);
+
+        // Entry point @ RVA 0x1000 (file 0x200):
+        //   8B 05 <disp32>              mov eax, dword ptr [rip + disp32]  ; *AddressOfIndex
+        //   65 48 8B 0C 25 58 00 00 00  mov rcx, qword ptr gs:[0x58]
+        //   48 8B 0C C1                 mov rcx, qword ptr [rcx + rax*8]
+        //   8B 01                       mov eax, dword ptr [rcx]
+        //   C3                          ret
+        let entry_disp = tls_index_rva - 0x1006;
+        pe[0x200..0x202].copy_from_slice(&[0x8B, 0x05]);
+        pe[0x202..0x206].copy_from_slice(&entry_disp.to_le_bytes());
+        pe[0x206..0x216].copy_from_slice(&[
+            0x65, 0x48, 0x8B, 0x0C, 0x25, 0x58, 0x00, 0x00, 0x00, // mov rcx, gs:[0x58]
+            0x48, 0x8B, 0x0C, 0xC1, // mov rcx, [rcx + rax*8]
+            0x8B, 0x01, // mov eax, [rcx]
+            0xC3, // ret
+        ]);
+
+        // TLS callback @ RVA 0x1020 (file 0x220):
+        //   83 FA 01                    cmp edx, 1                         ; DLL_PROCESS_ATTACH
+        //   75 19                       jne +0x19
+        //   8B 05 <disp32>              mov eax, dword ptr [rip + disp32]  ; *AddressOfIndex
+        //   65 48 8B 0C 25 58 00 00 00  mov rcx, qword ptr gs:[0x58]
+        //   48 8B 0C C1                 mov rcx, qword ptr [rcx + rax*8]
+        //   C7 01 BE BA FE CA           mov dword ptr [rcx], 0xCAFEBABE
+        //   C3                          ret
+        let cb_disp = tls_index_rva - 0x102B;
+        pe[0x220..0x227].copy_from_slice(&[0x83, 0xFA, 0x01, 0x75, 0x19, 0x8B, 0x05]);
+        pe[0x227..0x22B].copy_from_slice(&cb_disp.to_le_bytes());
+        pe[0x22B..0x23F].copy_from_slice(&[
+            0x65, 0x48, 0x8B, 0x0C, 0x25, 0x58, 0x00, 0x00, 0x00, // mov rcx, gs:[0x58]
+            0x48, 0x8B, 0x0C, 0xC1, // mov rcx, [rcx + rax*8]
+            0xC7, 0x01, 0xBE, 0xBA, 0xFE, 0xCA, // mov dword ptr [rcx], 0xCAFEBABE
+            0xC3, // ret
+        ]);
+
+        std::fs::write(src_dir.join("tls_app.exe"), &pe).unwrap();
+        let szvd_path = tmp.join("tls_probe.szvd");
+        SzvdWriter::pack_dir(&src_dir, &szvd_path, SzvdOptions::default()).unwrap();
+
+        let report =
+            run_boot_probe(&szvd_path, None, BootStage::Entry, 5000, None, false, false).unwrap();
+        let expected_exit = format!("Entry Exit Code: {}", 0xCAFE_BABEu32 as i32);
+        assert!(
+            report.contains(&expected_exit),
+            "expected static TLS callback value ({expected_exit}), got:\n{report}"
+        );
+        assert!(report.contains("Status: EXITED"), "{report}");
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
