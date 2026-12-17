@@ -1562,14 +1562,46 @@ fn xmem_working_set_statistics_layout_and_abi_refusals() {
             assert_eq!(xmem_free_phys(2, small_ids.as_ptr()), 1);
         }
 
-        // Free refusals and unknown-ID tolerance.
+        // Free refusals, unknown-ID tolerance/false return, and partial-free state consistency.
         assert_eq!(xmem_free_phys(2, std::ptr::null()), 0);
         assert_eq!(xmem_free_phys(0, std::ptr::null()), 1);
         let unknown = [u64::MAX, 0u64];
-        assert_eq!(xmem_free_phys(2, unknown.as_ptr()), 1);
+        assert_eq!(xmem_free_phys(2, unknown.as_ptr()), 0);
         let dummy = [0u64];
         assert_eq!(xmem_free_phys(MAX_PAGES_PER_CALL + 1, dummy.as_ptr()), 0);
         assert_eq!(xmem_free_phys(MAX_PAGES_PER_CALL + 1, std::ptr::null()), 0);
+
+        let mut partial_count = 3u64;
+        let mut partial_ids = [0u64; 3];
+        assert_eq!(
+            xmem_alloc_phys(0, &mut partial_count, partial_ids.as_mut_ptr()),
+            1
+        );
+        let mut before_partial = XMemWorkingSetStatistics::default();
+        assert_eq!(xmem_stats(0x2000_000A, &mut before_partial), 1);
+        let mixed = [partial_ids[0], u64::MAX, 0u64];
+        assert_eq!(xmem_free_phys(3, mixed.as_ptr()), 0);
+        let mut after_partial = XMemWorkingSetStatistics::default();
+        assert_eq!(xmem_stats(0x2000_000A, &mut after_partial), 1);
+        assert_eq!(
+            after_partial.allocated_physical_bytes,
+            before_partial.allocated_physical_bytes - PAGE_SIZE as u64
+        );
+        assert_eq!(
+            after_partial.active_physical_pages,
+            before_partial.active_physical_pages - 1
+        );
+        assert_eq!(xmem_free_phys(2, partial_ids[1..].as_ptr()), 1);
+        let mut after_partial_rest = XMemWorkingSetStatistics::default();
+        assert_eq!(xmem_stats(0x2000_000A, &mut after_partial_rest), 1);
+        assert_eq!(
+            after_partial_rest.allocated_physical_bytes,
+            before_partial.allocated_physical_bytes - 3 * PAGE_SIZE as u64
+        );
+        assert_eq!(
+            after_partial_rest.active_physical_pages,
+            before_partial.active_physical_pages - 3
+        );
 
         // Map refusals outside any tracked reservation must not echo the input VA.
         let mut scratch = [0u8; 64];
@@ -1580,7 +1612,7 @@ fn xmem_working_set_statistics_layout_and_abi_refusals() {
         assert!(xmem_map_phys(scratch_ptr, usize::MAX, std::ptr::null()).is_null());
         assert!(xmem_map_phys(scratch_ptr, 1, std::ptr::null()).is_null());
 
-        // Tracked reservation: map with NULL and non-NULL page_numbers, query commit state.
+        // Tracked reservation for map/scatter commit, decommit, and PFN-zero unmap tests.
         let base = xmem_valloc(
             std::ptr::null_mut(),
             RESERVE_SIZE,
@@ -1588,8 +1620,22 @@ fn xmem_working_set_statistics_layout_and_abi_refusals() {
             PAGE_READWRITE,
         );
         assert!(!base.is_null(), "reservation must succeed");
+
+        // Clear any stale tracked mapping entries overlapping this freshly reserved VA
+        // range (XMEM_STATE is process-global across the tests in this binary).
+        let reserve_pages = RESERVE_SIZE / PAGE_SIZE;
+        assert_eq!(xmem_map_phys(base, reserve_pages, std::ptr::null()), base);
+        let mut stats_before_maps = XMemWorkingSetStatistics::default();
+        assert_eq!(xmem_stats(0x2000_000A, &mut stats_before_maps), 1);
+        let base_mappings = stats_before_maps.active_mappings;
+
+        let mut one_count = 1u64;
+        let mut one_id = 0u64;
+        assert_eq!(xmem_alloc_phys(0, &mut one_count, &mut one_id), 1);
+
+        // Map with a non-NULL PageArray commits the range and tracks one mapping.
         let target = base.cast::<u8>().add(2 * PAGE_SIZE);
-        let mapped = xmem_map_phys(target.cast(), 1, std::ptr::null());
+        let mapped = xmem_map_phys(target.cast(), 1, &one_id);
         assert_eq!(mapped, target.cast());
         target.write_volatile(0x5A);
         assert_eq!(target.read_volatile(), 0x5A);
@@ -1604,16 +1650,100 @@ fn xmem_working_set_statistics_layout_and_abi_refusals() {
         );
         assert_eq!(mbi.state, MEM_COMMIT);
         assert_eq!(mbi.base_address, target as usize);
-        assert!(xmem_map_phys(std::ptr::null_mut(), 1, std::ptr::null()).is_null());
-
-        let mut one_count = 1u64;
-        let mut one_id = 0u64;
-        assert_eq!(xmem_alloc_phys(0, &mut one_count, &mut one_id), 1);
-        let target2 = base.cast::<u8>().add(3 * PAGE_SIZE);
-        assert_eq!(xmem_map_phys(target2.cast(), 1, &one_id), target2.cast());
+        let mut stats_mapped = XMemWorkingSetStatistics::default();
+        assert_eq!(xmem_stats(0x2000_000A, &mut stats_mapped), 1);
+        assert_eq!(stats_mapped.active_mappings, base_mappings + 1);
+        assert!(xmem_map_phys(std::ptr::null_mut(), 1, &one_id).is_null());
         assert!(xmem_map_phys(scratch_ptr, 1, &one_id).is_null());
 
-        // Scatter refusals and valid commits (NULL / non-NULL page_numbers).
+        // Map with a NULL PageArray decommits/unmaps the range while keeping the reservation.
+        assert_eq!(
+            xmem_map_phys(target.cast(), 1, std::ptr::null()),
+            target.cast()
+        );
+        let mut unmap_mbi = TestMemoryBasicInformation::default();
+        assert_eq!(
+            xmem_vquery(
+                target.cast_const().cast(),
+                &mut unmap_mbi,
+                size_of::<TestMemoryBasicInformation>(),
+            ),
+            size_of::<TestMemoryBasicInformation>()
+        );
+        assert_eq!(unmap_mbi.state, MEM_RESERVE);
+        assert_eq!(unmap_mbi.allocation_base, base as usize);
+        let mut stats_unmapped = XMemWorkingSetStatistics::default();
+        assert_eq!(xmem_stats(0x2000_000A, &mut stats_unmapped), 1);
+        assert_eq!(stats_unmapped.active_mappings, base_mappings);
+        // Unmapping an already decommitted range is idempotent and succeeds.
+        assert_eq!(
+            xmem_map_phys(target.cast(), 1, std::ptr::null()),
+            target.cast()
+        );
+
+        // Remapping with a non-NULL PageArray commits again and restores tracking.
+        assert_eq!(xmem_map_phys(target.cast(), 1, &one_id), target.cast());
+        target.write_volatile(0x5B);
+        assert_eq!(target.read_volatile(), 0x5B);
+        let mut remap_mbi = TestMemoryBasicInformation::default();
+        assert_eq!(
+            xmem_vquery(
+                target.cast_const().cast(),
+                &mut remap_mbi,
+                size_of::<TestMemoryBasicInformation>(),
+            ),
+            size_of::<TestMemoryBasicInformation>()
+        );
+        assert_eq!(remap_mbi.state, MEM_COMMIT);
+        let mut stats_remapped = XMemWorkingSetStatistics::default();
+        assert_eq!(xmem_stats(0x2000_000A, &mut stats_remapped), 1);
+        assert_eq!(stats_remapped.active_mappings, base_mappings + 1);
+        assert_eq!(
+            xmem_map_phys(target.cast(), 1, std::ptr::null()),
+            target.cast()
+        );
+
+        // Multi-page map, partial unmap tracking split, then full unmap.
+        let partial = base.cast::<u8>().add(8 * PAGE_SIZE);
+        assert_eq!(xmem_map_phys(partial.cast(), 2, &one_id), partial.cast());
+        let mut stats_two = XMemWorkingSetStatistics::default();
+        assert_eq!(xmem_stats(0x2000_000A, &mut stats_two), 1);
+        assert_eq!(stats_two.active_mappings, base_mappings + 1);
+        assert_eq!(
+            xmem_map_phys(partial.cast(), 1, std::ptr::null()),
+            partial.cast()
+        );
+        let mut lowered_mbi = TestMemoryBasicInformation::default();
+        assert_eq!(
+            xmem_vquery(
+                partial.cast_const().cast(),
+                &mut lowered_mbi,
+                size_of::<TestMemoryBasicInformation>(),
+            ),
+            size_of::<TestMemoryBasicInformation>()
+        );
+        assert_eq!(lowered_mbi.state, MEM_RESERVE);
+        let second_page = partial.add(PAGE_SIZE);
+        let mut kept_mbi = TestMemoryBasicInformation::default();
+        assert_eq!(
+            xmem_vquery(
+                second_page.cast_const().cast(),
+                &mut kept_mbi,
+                size_of::<TestMemoryBasicInformation>(),
+            ),
+            size_of::<TestMemoryBasicInformation>()
+        );
+        assert_eq!(kept_mbi.state, MEM_COMMIT);
+        assert_eq!(kept_mbi.base_address, second_page as usize);
+        assert_eq!(
+            xmem_map_phys(second_page.cast(), 1, std::ptr::null()),
+            second_page.cast()
+        );
+        let mut stats_after_partial = XMemWorkingSetStatistics::default();
+        assert_eq!(xmem_stats(0x2000_000A, &mut stats_after_partial), 1);
+        assert_eq!(stats_after_partial.active_mappings, base_mappings);
+
+        // Scatter refusals.
         assert_eq!(xmem_map_scatter(std::ptr::null(), 1, std::ptr::null()), 0);
         let null_entry = [std::ptr::null_mut::<c_void>()];
         assert_eq!(
@@ -1632,15 +1762,32 @@ fn xmem_working_set_statistics_layout_and_abi_refusals() {
             xmem_map_scatter(null_entry.as_ptr(), 1, std::ptr::null()),
             0
         );
+        let outside_arr = [scratch_ptr];
+        assert_eq!(
+            xmem_map_scatter(outside_arr.as_ptr(), 1, std::ptr::null()),
+            0
+        );
+        assert_eq!(xmem_map_scatter(outside_arr.as_ptr(), 1, &one_id), 0);
 
+        // Scatter with non-NULL PageArray: nonzero PFNs commit, zero PFN unmaps.
         let s1 = base.cast::<u8>().add(4 * PAGE_SIZE);
         let s2 = base.cast::<u8>().add(5 * PAGE_SIZE);
-        let scatter_arr = [s1.cast::<c_void>(), s2.cast::<c_void>()];
+        let s3 = base.cast::<u8>().add(6 * PAGE_SIZE);
+        assert_eq!(xmem_map_phys(s2.cast(), 1, &one_id), s2.cast());
+        let mut stats_before_scatter = XMemWorkingSetStatistics::default();
+        assert_eq!(xmem_stats(0x2000_000A, &mut stats_before_scatter), 1);
+        assert_eq!(stats_before_scatter.active_mappings, base_mappings + 1);
+        let scatter_arr = [
+            s1.cast::<c_void>(),
+            s2.cast::<c_void>(),
+            s3.cast::<c_void>(),
+        ];
+        let scatter_ids = [one_id, 0u64, one_id];
         assert_eq!(
-            xmem_map_scatter(scatter_arr.as_ptr(), 2, std::ptr::null()),
+            xmem_map_scatter(scatter_arr.as_ptr(), 3, scatter_ids.as_ptr()),
             1
         );
-        for target in [s1, s2] {
+        for target in [s1, s3] {
             target.write_volatile(0x6B);
             assert_eq!(target.read_volatile(), 0x6B);
             let mut q = TestMemoryBasicInformation::default();
@@ -1652,7 +1799,7 @@ fn xmem_working_set_statistics_layout_and_abi_refusals() {
                 ),
                 size_of::<TestMemoryBasicInformation>()
             );
-            assert_eq!(q.state, MEM_COMMIT, "scatter target must be committed");
+            assert_eq!(q.state, MEM_COMMIT);
             let target_addr = target as usize;
             assert!(
                 target_addr >= q.base_address
@@ -1662,22 +1809,119 @@ fn xmem_working_set_statistics_layout_and_abi_refusals() {
                 q.base_address + q.region_size
             );
         }
-
-        let mut two_count = 2u64;
-        let mut two_ids = [0u64; 2];
-        assert_eq!(xmem_alloc_phys(0, &mut two_count, two_ids.as_mut_ptr()), 1);
-        let s3 = base.cast::<u8>().add(6 * PAGE_SIZE);
-        let s4 = base.cast::<u8>().add(7 * PAGE_SIZE);
-        let scatter_arr_ids = [s3.cast::<c_void>(), s4.cast::<c_void>()];
+        let mut s2_mbi = TestMemoryBasicInformation::default();
         assert_eq!(
-            xmem_map_scatter(scatter_arr_ids.as_ptr(), 2, two_ids.as_ptr()),
+            xmem_vquery(
+                s2.cast_const().cast(),
+                &mut s2_mbi,
+                size_of::<TestMemoryBasicInformation>(),
+            ),
+            size_of::<TestMemoryBasicInformation>()
+        );
+        assert_eq!(s2_mbi.state, MEM_RESERVE);
+        let mut stats_after_scatter = XMemWorkingSetStatistics::default();
+        assert_eq!(xmem_stats(0x2000_000A, &mut stats_after_scatter), 1);
+        assert_eq!(stats_after_scatter.active_mappings, base_mappings + 2);
+
+        // Scatter with NULL PageArray unmaps every listed VA (idempotent on reserved pages).
+        let unmap_arr = [s1.cast::<c_void>(), s3.cast::<c_void>()];
+        assert_eq!(xmem_map_scatter(unmap_arr.as_ptr(), 2, std::ptr::null()), 1);
+        for target in [s1, s3] {
+            let mut q = TestMemoryBasicInformation::default();
+            assert_eq!(
+                xmem_vquery(
+                    target.cast_const().cast(),
+                    &mut q,
+                    size_of::<TestMemoryBasicInformation>(),
+                ),
+                size_of::<TestMemoryBasicInformation>()
+            );
+            assert_eq!(q.state, MEM_RESERVE);
+        }
+        assert_eq!(xmem_map_scatter(unmap_arr.as_ptr(), 2, std::ptr::null()), 1);
+        let mut stats_after_scatter_unmap = XMemWorkingSetStatistics::default();
+        assert_eq!(xmem_stats(0x2000_000A, &mut stats_after_scatter_unmap), 1);
+        assert_eq!(stats_after_scatter_unmap.active_mappings, base_mappings);
+
+        // Scatter with all nonzero PFNs remaps, then NULL PageArray unmaps again.
+        let remap_ids = [one_id, one_id];
+        assert_eq!(
+            xmem_map_scatter(unmap_arr.as_ptr(), 2, remap_ids.as_ptr()),
             1
         );
-        for target in [s3, s4] {
-            target.write_volatile(0x7C);
-            assert_eq!(target.read_volatile(), 0x7C);
+        for target in [s1, s3] {
+            let mut q = TestMemoryBasicInformation::default();
+            assert_eq!(
+                xmem_vquery(
+                    target.cast_const().cast(),
+                    &mut q,
+                    size_of::<TestMemoryBasicInformation>(),
+                ),
+                size_of::<TestMemoryBasicInformation>()
+            );
+            assert_eq!(q.state, MEM_COMMIT);
         }
-        assert_eq!(xmem_free_phys(2, two_ids.as_ptr()), 1);
+        assert_eq!(xmem_map_scatter(unmap_arr.as_ptr(), 2, std::ptr::null()), 1);
+
+        // Partial scatter failure: earlier successful commit stays tracked/consistent.
+        let pf_va = base.cast::<u8>().add(20 * PAGE_SIZE);
+        let partial_commit_arr = [pf_va.cast::<c_void>(), scratch_ptr];
+        let partial_commit_ids = [one_id, one_id];
+        assert_eq!(
+            xmem_map_scatter(partial_commit_arr.as_ptr(), 2, partial_commit_ids.as_ptr()),
+            0
+        );
+        let mut pf_mbi = TestMemoryBasicInformation::default();
+        assert_eq!(
+            xmem_vquery(
+                pf_va.cast_const().cast(),
+                &mut pf_mbi,
+                size_of::<TestMemoryBasicInformation>(),
+            ),
+            size_of::<TestMemoryBasicInformation>()
+        );
+        assert_eq!(pf_mbi.state, MEM_COMMIT);
+        let mut stats_partial_commit = XMemWorkingSetStatistics::default();
+        assert_eq!(xmem_stats(0x2000_000A, &mut stats_partial_commit), 1);
+        assert_eq!(stats_partial_commit.active_mappings, base_mappings + 1);
+
+        // Partial scatter unmap failure: earlier successful unmap removes its tracked mapping.
+        let pf_va2 = base.cast::<u8>().add(21 * PAGE_SIZE);
+        assert_eq!(xmem_map_phys(pf_va2.cast(), 1, &one_id), pf_va2.cast());
+        let partial_unmap_arr = [pf_va.cast::<c_void>(), scratch_ptr];
+        assert_eq!(
+            xmem_map_scatter(partial_unmap_arr.as_ptr(), 2, std::ptr::null()),
+            0
+        );
+        let mut pf_mbi2 = TestMemoryBasicInformation::default();
+        assert_eq!(
+            xmem_vquery(
+                pf_va.cast_const().cast(),
+                &mut pf_mbi2,
+                size_of::<TestMemoryBasicInformation>(),
+            ),
+            size_of::<TestMemoryBasicInformation>()
+        );
+        assert_eq!(pf_mbi2.state, MEM_RESERVE);
+        let mut pf_mbi3 = TestMemoryBasicInformation::default();
+        assert_eq!(
+            xmem_vquery(
+                pf_va2.cast_const().cast(),
+                &mut pf_mbi3,
+                size_of::<TestMemoryBasicInformation>(),
+            ),
+            size_of::<TestMemoryBasicInformation>()
+        );
+        assert_eq!(pf_mbi3.state, MEM_COMMIT);
+        let mut stats_partial_unmap = XMemWorkingSetStatistics::default();
+        assert_eq!(xmem_stats(0x2000_000A, &mut stats_partial_unmap), 1);
+        assert_eq!(stats_partial_unmap.active_mappings, base_mappings + 1);
+
+        // Cleanup: unmap remaining tracked mapping and release the reservation.
+        assert_eq!(
+            xmem_map_phys(pf_va2.cast(), 1, std::ptr::null()),
+            pf_va2.cast()
+        );
         assert_eq!(xmem_free_phys(1, &one_id), 1);
         assert!(ctx.virtual_free(base as usize, 0, MEM_RELEASE));
 

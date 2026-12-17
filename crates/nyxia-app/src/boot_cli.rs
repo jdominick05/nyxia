@@ -2310,6 +2310,13 @@ mod tests {
             &[],
             1,
         );
+        // The timeout path intentionally leaks this guest image mapped while the
+        // detached worker blocks forever. Give the blocking PE a unique 64 KiB-aligned
+        // high ImageBase (OptionalHeader offset 24) instead of the default
+        // 0x0000_0001_4000_0000 so the leaked mapping never occupies the default base
+        // used by unrelated tests in this binary (for example the mock-host homebrew
+        // PE test, which would then have to relocate away from its ImageBase).
+        exe[0x98 + 24..0x98 + 32].copy_from_slice(&0x0000_0002_0000_0000u64.to_le_bytes());
         let imp_dd_off = 0x98 + 112 + IMAGE_DIRECTORY_ENTRY_IMPORT * 8;
         let desc_rva = u32::from_le_bytes(exe[imp_dd_off..imp_dd_off + 4].try_into().unwrap());
         let desc_off = 0x400 + (desc_rva - 0x2000) as usize;
@@ -2342,6 +2349,10 @@ mod tests {
             "boot probe timeout must return promptly, took {elapsed:?}"
         );
         assert!(report.contains("Boot Probe (Stage: entry):"), "{report}");
+        assert!(
+            report.contains("Entry Point VA: 0x0000000200001000"),
+            "blocking test PE must map at its unique ImageBase:\n{report}"
+        );
         assert!(
             report.contains("Status: TIMEOUT after 300 ms"),
             "missing TIMEOUT status:\n{report}"

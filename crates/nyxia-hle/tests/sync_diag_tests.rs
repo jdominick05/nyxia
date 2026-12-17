@@ -621,12 +621,18 @@ fn xmem_traces_are_gated_single_line_and_capped() {
             assert_eq!(xmem_tools(), 1);
             assert_eq!(xmem_transfer(1, 4096), 1);
             let target = base.cast::<u8>().add(2 * PAGE_SIZE);
+            assert_eq!(xmem_map_phys(target.cast(), 1, &pages[0]), target.cast());
             assert_eq!(
                 xmem_map_phys(target.cast(), 1, std::ptr::null()),
                 target.cast()
             );
-            let targets = [base.cast::<u8>().add(3 * PAGE_SIZE).cast::<c_void>()];
-            assert_eq!(xmem_map_scatter(targets.as_ptr(), 1, std::ptr::null()), 1);
+            let targets = [
+                base.cast::<u8>().add(3 * PAGE_SIZE).cast::<c_void>(),
+                base.cast::<u8>().add(4 * PAGE_SIZE).cast::<c_void>(),
+            ];
+            let ids = [pages[1], 0u64];
+            assert_eq!(xmem_map_scatter(targets.as_ptr(), 2, ids.as_ptr()), 1);
+            assert_eq!(xmem_map_scatter(targets.as_ptr(), 2, std::ptr::null()), 1);
             assert_eq!(xmem_free_phys(4, pages.as_ptr()), 1);
         }
         assert!(ctx.virtual_free(base as usize, 0, MEM_RELEASE));
@@ -665,6 +671,75 @@ fn xmem_traces_are_gated_single_line_and_capped() {
                 "XMemAllocatePhysicalPages(flags=0x180, num_pages_ptr={:#x}, page_numbers={:#x}, count=4) -> 1",
                 &mut count as *mut u64 as usize,
                 pages.as_mut_ptr() as usize
+            )),
+            "{:?}",
+            calls[0]
+        );
+
+        clear_hle_trace();
+        let target = unsafe { base.cast::<u8>().add(2 * PAGE_SIZE) };
+        let mapped = unsafe { xmem_map_phys(target.cast(), 1, pages.as_ptr()) };
+        assert_eq!(mapped, target.cast());
+        let calls = recent_hle_calls(32);
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert!(
+            calls[0].contains(&format!(
+                "XMemMapPhysicalPages(va={:#x}, num_pages=1, page_numbers={:#x}) -> {:#x}",
+                target as usize,
+                pages.as_ptr() as usize,
+                target as usize
+            )),
+            "{:?}",
+            calls[0]
+        );
+
+        clear_hle_trace();
+        let unmapped = unsafe { xmem_map_phys(target.cast(), 1, std::ptr::null()) };
+        assert_eq!(unmapped, target.cast());
+        let calls = recent_hle_calls(32);
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert!(
+            calls[0].contains(&format!(
+                "XMemMapPhysicalPages(va={:#x}, num_pages=1, page_numbers=0x0) -> {:#x}",
+                target as usize, target as usize
+            )),
+            "{:?}",
+            calls[0]
+        );
+
+        clear_hle_trace();
+        let scatter_targets = [
+            unsafe { base.cast::<u8>().add(3 * PAGE_SIZE) }.cast::<c_void>(),
+            unsafe { base.cast::<u8>().add(4 * PAGE_SIZE) }.cast::<c_void>(),
+        ];
+        let scatter_ids = [pages[1], 0u64];
+        let ok = unsafe { xmem_map_scatter(scatter_targets.as_ptr(), 2, scatter_ids.as_ptr()) };
+        assert_eq!(ok, 1);
+        let calls = recent_hle_calls(32);
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert!(
+            calls[0].contains(&format!(
+                "XMemMapPhysicalPagesScatter(vas={:#x}, num_pages=2, page_numbers={:#x}) -> 1",
+                scatter_targets.as_ptr() as usize,
+                scatter_ids.as_ptr() as usize
+            )),
+            "{:?}",
+            calls[0]
+        );
+
+        clear_hle_trace();
+        let scatter_unmap_targets = [
+            unsafe { base.cast::<u8>().add(3 * PAGE_SIZE) }.cast::<c_void>(),
+            unsafe { base.cast::<u8>().add(4 * PAGE_SIZE) }.cast::<c_void>(),
+        ];
+        let ok = unsafe { xmem_map_scatter(scatter_unmap_targets.as_ptr(), 2, std::ptr::null()) };
+        assert_eq!(ok, 1);
+        let calls = recent_hle_calls(32);
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert!(
+            calls[0].contains(&format!(
+                "XMemMapPhysicalPagesScatter(vas={:#x}, num_pages=2, page_numbers=0x0) -> 1",
+                scatter_unmap_targets.as_ptr() as usize
             )),
             "{:?}",
             calls[0]
@@ -713,37 +788,6 @@ fn xmem_traces_are_gated_single_line_and_capped() {
         assert_eq!(calls.len(), 1, "{calls:?}");
         assert!(
             calls[0].contains("XMemTransferMemory(flags=0x1, size=4096) -> 1"),
-            "{:?}",
-            calls[0]
-        );
-
-        clear_hle_trace();
-        let target = unsafe { base.cast::<u8>().add(2 * PAGE_SIZE) };
-        let mapped = unsafe { xmem_map_phys(target.cast(), 1, std::ptr::null()) };
-        assert_eq!(mapped, target.cast());
-        let calls = recent_hle_calls(32);
-        assert_eq!(calls.len(), 1, "{calls:?}");
-        assert!(
-            calls[0].contains(&format!(
-                "XMemMapPhysicalPages(va={:#x}, num_pages=1, page_numbers=0x0) -> {:#x}",
-                target as usize, target as usize
-            )),
-            "{:?}",
-            calls[0]
-        );
-
-        clear_hle_trace();
-        let scatter_target = unsafe { base.cast::<u8>().add(3 * PAGE_SIZE) };
-        let scatter_arr = [scatter_target.cast::<c_void>()];
-        let ok = unsafe { xmem_map_scatter(scatter_arr.as_ptr(), 1, std::ptr::null()) };
-        assert_eq!(ok, 1);
-        let calls = recent_hle_calls(32);
-        assert_eq!(calls.len(), 1, "{calls:?}");
-        assert!(
-            calls[0].contains(&format!(
-                "XMemMapPhysicalPagesScatter(vas={:#x}, num_pages=1, page_numbers=0x0) -> 1",
-                scatter_arr.as_ptr() as usize
-            )),
             "{:?}",
             calls[0]
         );

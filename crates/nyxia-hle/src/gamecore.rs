@@ -15,9 +15,9 @@ use crate::dstorage::E_NOTIMPL;
 use crate::exports::ExportRegistry;
 use crate::gdk::{E_INVALIDARG, E_POINTER, S_OK};
 use crate::kernel::{
-    ERROR_INVALID_PARAMETER, ERROR_SUCCESS, KernelContext, MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE,
-    PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE,
-    set_last_error,
+    ERROR_INVALID_PARAMETER, ERROR_SUCCESS, KernelContext, MEM_COMMIT, MEM_DECOMMIT, MEM_RESERVE,
+    PAGE_EXECUTE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_NOACCESS, PAGE_READONLY,
+    PAGE_READWRITE, set_last_error,
 };
 
 const GAMEINPUT_E_READING_NOT_FOUND: i32 = 0x838A_0001u32 as i32;
@@ -777,6 +777,50 @@ fn xmem_trace(render: impl FnOnce() -> String) {
     }
 }
 
+enum XMemMappingOp {
+    Map { start: usize, len: usize },
+    Unmap { start: usize, end: usize },
+}
+
+fn xmem_remove_mappings_in_range(mappings: &mut HashMap<usize, usize>, start: usize, end: usize) {
+    if start >= end {
+        return;
+    }
+    let existing: Vec<(usize, usize)> = mappings.drain().collect();
+    for (base, len) in existing {
+        let map_end = base.saturating_add(len);
+        if map_end <= start || base >= end {
+            mappings.insert(base, len);
+        } else {
+            if base < start {
+                mappings.insert(base, start - base);
+            }
+            if map_end > end {
+                mappings.insert(end, map_end - end);
+            }
+        }
+    }
+}
+
+fn xmem_apply_mapping_ops(ops: &[XMemMappingOp]) {
+    if ops.is_empty() {
+        return;
+    }
+    let mut guard = XMEM_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    for op in ops {
+        match *op {
+            XMemMappingOp::Unmap { start, end } => {
+                xmem_remove_mappings_in_range(&mut guard.mappings, start, end);
+            }
+            XMemMappingOp::Map { start, len } => {
+                let end = start.saturating_add(len);
+                xmem_remove_mappings_in_range(&mut guard.mappings, start, end);
+                guard.mappings.insert(start, len);
+            }
+        }
+    }
+}
+
 fn xmem_alloc_inner(size: usize) -> *mut c_void {
     let actual = size.max(1);
     let Ok(layout) = Layout::from_size_align(actual, XMEM_ALIGNMENT) else {
@@ -916,22 +960,25 @@ unsafe extern "win64" fn win64_xmem_free_physical_pages(
         // SAFETY: caller guarantees `page_numbers` has `num_pages` readable `u64` elements.
         .map(|index| unsafe { *page_numbers.add(index) })
         .collect();
+    let mut freed_count = 0usize;
     {
         let mut guard = XMEM_STATE.lock().unwrap_or_else(|e| e.into_inner());
         let mut freed_bytes = 0u64;
         for id in ids {
             if let Some(page_size) = guard.physical_pages.remove(&id) {
+                freed_count += 1;
                 freed_bytes = freed_bytes.saturating_add(page_size as u64);
             }
         }
         guard.allocated_physical_bytes = guard.allocated_physical_bytes.saturating_sub(freed_bytes);
     }
+    let ok = i32::from(freed_count == num_pages);
     xmem_trace(|| {
         format!(
-            "XMemFreePhysicalPages(num_pages={num_pages}, page_numbers={page_numbers_ptr:#x}) -> 1"
+            "XMemFreePhysicalPages(num_pages={num_pages}, page_numbers={page_numbers_ptr:#x}) -> {ok}"
         )
     });
-    1
+    ok
 }
 
 unsafe extern "win64" fn win64_xmem_map_physical_pages(
@@ -956,19 +1003,43 @@ unsafe extern "win64" fn win64_xmem_map_physical_pages(
         trace_result(0);
         return std::ptr::null_mut();
     };
+    let Some(end) = va.checked_add(total_size) else {
+        trace_result(0);
+        return std::ptr::null_mut();
+    };
     let Some(ctx) = KernelContext::current() else {
         trace_result(0);
         return std::ptr::null_mut();
     };
-    let mapped = ctx.virtual_alloc(va, total_size, MEM_COMMIT, PAGE_READWRITE);
-    if mapped == 0 {
+    if page_numbers.is_null() {
+        // Public contract: a NULL PageArray unmaps/decommits the range while
+        // preserving the underlying reservation.
+        if !ctx.virtual_free(va, total_size, MEM_DECOMMIT) {
+            trace_result(0);
+            return std::ptr::null_mut();
+        }
+        xmem_apply_mapping_ops(&[XMemMappingOp::Unmap { start: va, end }]);
+        trace_result(va);
+        return va as *mut c_void;
+    }
+    // Non-NULL PageArray: unmap existing pages first, then commit the range.
+    if !ctx.virtual_free(va, total_size, MEM_DECOMMIT) {
         trace_result(0);
         return std::ptr::null_mut();
     }
-    {
-        let mut guard = XMEM_STATE.lock().unwrap_or_else(|e| e.into_inner());
-        guard.mappings.insert(mapped, total_size);
+    let mapped = ctx.virtual_alloc(va, total_size, MEM_COMMIT, PAGE_READWRITE);
+    if mapped == 0 {
+        xmem_apply_mapping_ops(&[XMemMappingOp::Unmap { start: va, end }]);
+        trace_result(0);
+        return std::ptr::null_mut();
     }
+    xmem_apply_mapping_ops(&[
+        XMemMappingOp::Unmap { start: va, end },
+        XMemMappingOp::Map {
+            start: mapped,
+            len: total_size,
+        },
+    ]);
     trace_result(mapped);
     mapped as *mut c_void
 }
@@ -1000,27 +1071,65 @@ unsafe extern "win64" fn win64_xmem_map_physical_pages_scatter(
         // SAFETY: caller guarantees `virtual_addresses` has `num_pages` readable elements.
         .map(|index| unsafe { *virtual_addresses.add(index) } as usize)
         .collect();
-    let mut committed = Vec::with_capacity(num_pages);
-    for va in vas {
+    let pfns: Option<Vec<u64>> = if page_numbers.is_null() {
+        None
+    } else {
+        Some(
+            (0..num_pages)
+                // SAFETY: non-null `page_numbers` has `num_pages` readable elements.
+                .map(|index| unsafe { *page_numbers.add(index) })
+                .collect(),
+        )
+    };
+    let mut ops: Vec<XMemMappingOp> = Vec::with_capacity(num_pages.saturating_mul(2));
+    let mut failed = false;
+    for (index, va) in vas.into_iter().enumerate() {
         if va == 0 {
-            trace_result(0);
-            return 0;
+            failed = true;
+            break;
         }
-        let mapped = ctx.virtual_alloc(va, XMEM_PAGE_SIZE_DEFAULT, MEM_COMMIT, PAGE_READWRITE);
-        if mapped == 0 {
-            trace_result(0);
-            return 0;
+        let Some(end) = va.checked_add(XMEM_PAGE_SIZE_DEFAULT) else {
+            failed = true;
+            break;
+        };
+        let unmap_only = match &pfns {
+            None => true,
+            Some(entries) => entries[index] == 0,
+        };
+        if unmap_only {
+            if !ctx.virtual_free(va, XMEM_PAGE_SIZE_DEFAULT, MEM_DECOMMIT) {
+                failed = true;
+                break;
+            }
+            ops.push(XMemMappingOp::Unmap { start: va, end });
+        } else {
+            // Non-zero PFN: unmap any existing page first, then commit the new mapping.
+            if !ctx.virtual_free(va, XMEM_PAGE_SIZE_DEFAULT, MEM_DECOMMIT) {
+                failed = true;
+                break;
+            }
+            ops.push(XMemMappingOp::Unmap { start: va, end });
+            let mapped = ctx.virtual_alloc(va, XMEM_PAGE_SIZE_DEFAULT, MEM_COMMIT, PAGE_READWRITE);
+            if mapped == 0 {
+                failed = true;
+                break;
+            }
+            ops.push(XMemMappingOp::Map {
+                start: mapped,
+                len: XMEM_PAGE_SIZE_DEFAULT,
+            });
         }
-        committed.push(mapped);
     }
-    {
-        let mut guard = XMEM_STATE.lock().unwrap_or_else(|e| e.into_inner());
-        for mapped in committed {
-            guard.mappings.insert(mapped, XMEM_PAGE_SIZE_DEFAULT);
-        }
+    // Apply operations recorded for every entry that succeeded before any failure so
+    // tracked mappings stay consistent with the committed/decommitted kernel state.
+    xmem_apply_mapping_ops(&ops);
+    if failed {
+        trace_result(0);
+        0
+    } else {
+        trace_result(1);
+        1
     }
-    trace_result(1);
-    1
 }
 
 fn normalize_xmem_protect(alloc_bits: u32, fl_protect: u32) -> u32 {
