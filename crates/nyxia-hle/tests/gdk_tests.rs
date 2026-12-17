@@ -9,18 +9,18 @@ use nyxia_hle::dstorage::{
     ByHandleFileInformation, DSTORAGE_REQUEST_DESTINATION_MEMORY, DSTORAGE_REQUEST_SOURCE_FILE,
     DStorageConfiguration, DStorageDestination, DStorageDestinationMemory, DStorageErrorRecord,
     DStorageQueueDesc, DStorageRequest, DStorageRequestOptions, DStorageSource, DStorageSourceFile,
-    E_FILE_NOT_FOUND, E_HANDLE_EOF, IDStorageFactoryVtbl, IDStorageFileVtbl, IDStorageQueueVtbl,
-    IDStorageStatusArrayVtbl,
+    E_FILE_NOT_FOUND, E_HANDLE_EOF, E_NOTIMPL, IDStorageFactoryVtbl, IDStorageFileVtbl,
+    IDStorageQueueVtbl, IDStorageStatusArrayVtbl,
 };
 use nyxia_hle::gdk::{
     E_ABORT, E_INSUFFICIENT_BUFFER, E_PENDING, S_OK, SYNTHETIC_XBOX_TITLE_ID, SYNTHETIC_XUID,
     XAsyncBlock, XSYSTEM_DEVICE_TYPE_XBOX_SERIES_X, XTaskQueueDispatchMode, XTaskQueueHandle,
     XTaskQueuePort, XUSER_STATE_SIGNED_IN, XUserHandle, win64_xasync_cancel,
-    win64_xasync_get_result_size, win64_xasync_get_status, win64_xgame_get_xbox_title_id,
-    win64_xgame_runtime_initialize, win64_xgame_runtime_uninitialize,
-    win64_xsystem_get_app_specific_device_id, win64_xsystem_get_console_id,
-    win64_xsystem_get_device_type, win64_xtask_queue_close_handle, win64_xtask_queue_create,
-    win64_xtask_queue_dispatch, win64_xtask_queue_duplicate_handle,
+    win64_xasync_get_result_size, win64_xasync_get_status, win64_xasync_wait,
+    win64_xgame_get_xbox_title_id, win64_xgame_runtime_initialize,
+    win64_xgame_runtime_uninitialize, win64_xsystem_get_app_specific_device_id,
+    win64_xsystem_get_console_id, win64_xsystem_get_device_type, win64_xtask_queue_close_handle,
+    win64_xtask_queue_create, win64_xtask_queue_dispatch, win64_xtask_queue_duplicate_handle,
     win64_xtask_queue_submit_callback, win64_xuser_add_async, win64_xuser_add_result,
     win64_xuser_close_handle, win64_xuser_duplicate_handle, win64_xuser_get_gamertag,
     win64_xuser_get_id, win64_xuser_get_state,
@@ -85,6 +85,16 @@ fn gdk_runtime_task_queue_async_user_and_system_info() {
     );
     assert!(
         reg.resolve(
+            "xgameruntime.dll",
+            &ImportSymbol::Name {
+                name: "XAsyncWait".into(),
+                hint: 0,
+            }
+        )
+        .is_some()
+    );
+    assert!(
+        reg.resolve(
             "xaudio2_9redist.dll",
             &ImportSymbol::Name {
                 name: "XAudio2Create".into(),
@@ -135,6 +145,7 @@ fn gdk_runtime_task_queue_async_user_and_system_info() {
 
     unsafe {
         assert_eq!(win64_xuser_add_async(0, &mut async_block), S_OK);
+        assert_eq!(win64_xasync_wait(&mut async_block, 1_000), S_OK);
         assert_eq!(win64_xasync_get_status(&mut async_block, false), S_OK);
         let mut res_size = 0usize;
         assert_eq!(
@@ -663,6 +674,40 @@ fn dstorage_szvd_archive_read_status_and_error_record() {
         (queue_vtbl.retrieve_error_record)(queue_ptr, &mut err_rec);
         assert_eq!(err_rec.failure_count, 0);
 
+        // Non-zero compression format fails cleanly with E_NOTIMPL instead of copying raw bytes
+        let compressed_req = DStorageRequest {
+            options: DStorageRequestOptions::new(
+                DSTORAGE_REQUEST_SOURCE_FILE,
+                DSTORAGE_REQUEST_DESTINATION_MEMORY,
+                1,
+            ),
+            source: DStorageSource {
+                file: DStorageSourceFile {
+                    source: file_ptr,
+                    offset: 0,
+                    size: 64,
+                },
+            },
+            destination: DStorageDestination {
+                memory: DStorageDestinationMemory {
+                    buffer: guest_buf.as_mut_ptr() as *mut c_void,
+                    size: 128,
+                },
+            },
+            uncompressed_size: 128,
+            cancellation_tag: 0xCAFE_BABE,
+            name: std::ptr::null(),
+        };
+        (queue_vtbl.enqueue_request)(queue_ptr, &compressed_req);
+        (queue_vtbl.enqueue_status)(queue_ptr, status_ptr, 2);
+        (queue_vtbl.submit)(queue_ptr);
+        assert!((status_vtbl.is_complete)(status_ptr, 2));
+        assert_eq!((status_vtbl.get_hresult)(status_ptr, 2), E_NOTIMPL);
+        (queue_vtbl.retrieve_error_record)(queue_ptr, &mut err_rec);
+        assert_eq!(err_rec.failure_count, 1);
+        assert_eq!(err_rec.first_failure_hresult, E_NOTIMPL);
+        assert_eq!(err_rec.failed_request_tag, 0xCAFE_BABE);
+
         (queue_vtbl.close)(queue_ptr);
         (queue_vtbl.release)(queue_ptr);
         (status_vtbl.release)(status_ptr);
@@ -670,4 +715,16 @@ fn dstorage_szvd_archive_read_status_and_error_record() {
         (file_vtbl.release)(file_ptr);
         (factory_vtbl.release)(factory_ptr);
     }
+}
+
+#[test]
+fn dstorage_request_layout_matches_dstorage_h() {
+    assert_eq!(std::mem::size_of::<DStorageRequestOptions>(), 16);
+    assert_eq!(std::mem::size_of::<DStorageRequest>(), 104);
+    assert_eq!(std::mem::offset_of!(DStorageRequest, options), 0);
+    assert_eq!(std::mem::offset_of!(DStorageRequest, source), 16);
+    assert_eq!(std::mem::offset_of!(DStorageRequest, destination), 40);
+    assert_eq!(std::mem::offset_of!(DStorageRequest, uncompressed_size), 80);
+    assert_eq!(std::mem::offset_of!(DStorageRequest, cancellation_tag), 88);
+    assert_eq!(std::mem::offset_of!(DStorageRequest, name), 96);
 }

@@ -12,6 +12,8 @@ use crate::exports::ExportRegistry;
 use crate::gdk::{E_FAIL, E_INVALIDARG, E_POINTER, S_OK};
 use crate::kernel::{KernelContext, translate_guest_path};
 
+/// `E_NOTIMPL` (`0x80004001`).
+pub const E_NOTIMPL: i32 = 0x8000_4001u32 as i32;
 /// `HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND)` (`0x80070002`).
 pub const E_FILE_NOT_FOUND: i32 = 0x8007_0002u32 as i32;
 /// `HRESULT_FROM_WIN32(ERROR_HANDLE_EOF)` (`0x80070026`).
@@ -74,31 +76,46 @@ impl Default for DStorageQueueDesc {
     }
 }
 
-/// Public `DSTORAGE_REQUEST_OPTIONS` 64-bit bitfield (`#[repr(C)]`).
+/// Public `DSTORAGE_REQUEST_OPTIONS` 128-bit bitfield (`#[repr(C)]`, 16 bytes).
+///
+/// Matches `dstorage.h`:
+/// - `words[0]` bits `0..8`: `CompressionFormat` (`0` = None)
+/// - `words[0]` bits `8..64`: `GaclTransformType` / `Reserved1`
+/// - `words[1]` bit `0`: `SourceType` (`0` = File, `1` = Memory)
+/// - `words[1]` bits `1..8`: `DestinationType` (`0` = Memory)
+/// - `words[1]` bits `8..64`: `Reserved`
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct DStorageRequestOptions(pub u64);
+pub struct DStorageRequestOptions {
+    /// Raw 128-bit options storage (`[lo, hi]`).
+    pub words: [u64; 2],
+}
 
 impl DStorageRequestOptions {
     /// Construct request options from `source_type`, `destination_type`, and `compression_format`.
     #[must_use]
     pub const fn new(source_type: u32, destination_type: u32, compression_format: u32) -> Self {
-        let bits = ((compression_format as u64) & 0xFF)
-            | (((source_type as u64) & 0x1) << 8)
-            | (((destination_type as u64) & 0x7F) << 9);
-        Self(bits)
+        let lo = (compression_format as u64) & 0xFF;
+        let hi = ((source_type as u64) & 0x1) | (((destination_type as u64) & 0x7F) << 1);
+        Self { words: [lo, hi] }
+    }
+
+    /// Extract `CompressionFormat` (`0` = None).
+    #[must_use]
+    pub const fn compression_format(self) -> u32 {
+        (self.words[0] & 0xFF) as u32
     }
 
     /// Extract `SourceType` bit (`0` = File, `1` = Memory).
     #[must_use]
     pub const fn source_type(self) -> u32 {
-        ((self.0 >> 8) & 0x1) as u32
+        (self.words[1] & 0x1) as u32
     }
 
     /// Extract `DestinationType` bits (`0` = Memory).
     #[must_use]
     pub const fn destination_type(self) -> u32 {
-        ((self.0 >> 9) & 0x7F) as u32
+        ((self.words[1] >> 1) & 0x7F) as u32
     }
 }
 
@@ -824,6 +841,9 @@ unsafe extern "win64" fn queue_enqueue_set_event(this: *mut c_void, handle: *mut
 }
 
 fn execute_request(req: &DStorageRequest) -> i32 {
+    if req.options.compression_format() != 0 {
+        return E_NOTIMPL;
+    }
     if req.options.destination_type() != DSTORAGE_REQUEST_DESTINATION_MEMORY {
         return E_INVALIDARG;
     }

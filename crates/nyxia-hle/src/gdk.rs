@@ -706,6 +706,55 @@ pub unsafe extern "win64" fn win64_xasync_get_status(
     }
 }
 
+/// `XAsyncWait(async_block, timeout_ms) -> HRESULT`.
+///
+/// Waits up to `timeout_ms` milliseconds (`0xFFFF_FFFF` for infinite) for the
+/// async operation to complete. Returns `E_PENDING` if the timeout expires
+/// before completion, `E_ABORT` if canceled, or the completion `HRESULT`.
+///
+/// # Safety
+///
+/// `async_block` must point to a valid [`XAsyncBlock`].
+pub unsafe extern "win64" fn win64_xasync_wait(
+    async_block: *mut XAsyncBlock,
+    timeout_ms: u32,
+) -> i32 {
+    // SAFETY: caller guarantees `async_block` is valid if non-null.
+    let Some(state) = (unsafe { lookup_async_block(async_block) }) else {
+        return E_INVALIDARG;
+    };
+    let mut guard = state.status.lock().unwrap_or_else(|e| e.into_inner());
+    let deadline = if timeout_ms == INFINITE_TIMEOUT {
+        None
+    } else {
+        Some(Instant::now() + Duration::from_millis(u64::from(timeout_ms)))
+    };
+    loop {
+        match &*guard {
+            AsyncStatus::Pending => {
+                let Some(dl) = deadline else {
+                    guard = state.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+                    continue;
+                };
+                let now = Instant::now();
+                if now >= dl {
+                    return E_PENDING;
+                }
+                let (next_guard, wait_res) = state
+                    .cv
+                    .wait_timeout(guard, dl - now)
+                    .unwrap_or_else(|e| e.into_inner());
+                guard = next_guard;
+                if wait_res.timed_out() && matches!(*guard, AsyncStatus::Pending) {
+                    return E_PENDING;
+                }
+            }
+            AsyncStatus::Completed { result, .. } => return *result,
+            AsyncStatus::Canceled => return E_ABORT,
+        }
+    }
+}
+
 /// `XAsyncGetResultSize(async_block, buffer_size) -> HRESULT`.
 ///
 /// # Safety
@@ -1068,6 +1117,7 @@ pub fn register_gdk_exports(registry: &mut ExportRegistry) {
         "XAsyncCancel",
         win64_xasync_cancel as *const () as usize,
     );
+    registry.register_fn(gdk, "XAsyncWait", win64_xasync_wait as *const () as usize);
     registry.register_fn(
         gdk,
         "XUserAddAsync",
