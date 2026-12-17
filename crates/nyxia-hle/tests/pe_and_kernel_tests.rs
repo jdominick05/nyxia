@@ -1041,6 +1041,7 @@ fn crt_kernel32_and_virtual_user32_hle_work_end_to_end() {
         let exit_fn = abi::win64_exit_process as *const () as u64;
         let mut code = Vec::new();
         code.extend_from_slice(&[0x48, 0x83, 0xEC, 0x28]); // sub rsp, 0x28
+        code.extend_from_slice(&[0x0F, 0x57, 0xF6]); // xorps xmm6, xmm6 (dirty Win64 nonvolatile xmm6)
         code.extend_from_slice(&[0xB9]); // mov ecx, 77
         code.extend_from_slice(&77u32.to_le_bytes());
         code.extend_from_slice(&[0x48, 0xB8]); // mov rax, imm64
