@@ -14,6 +14,7 @@ pub mod blob;
 pub mod cmdlist;
 pub mod com;
 pub mod device;
+mod device_stubs;
 pub mod dxbc;
 pub mod dxgi;
 pub mod dxil;
@@ -25,7 +26,9 @@ pub mod queue;
 pub mod resource;
 pub mod root_sig;
 pub mod shader;
+pub mod trace;
 pub mod types;
+pub mod xbox_device;
 
 pub use blob::{ID3DBlob, create_blob};
 pub use com::{ComVtable, ComVtableSlotWrapper, set_com_vtable_slot_wrapper};

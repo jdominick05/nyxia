@@ -1,0 +1,358 @@
+//! Zero-overhead-when-disabled `NYXIA_TRACE_D3D12` diagnostics and pure ABI formatters.
+//!
+//! Every trace helper checks [`d3d12_trace_enabled`] before formatting, touching atomics, or
+//! writing a line, so the disabled path does nothing. Emitted lines are prefixed
+//! `[nyxia-d3d12]` on stderr and contain only pointers, GUIDs, HRESULTs, and slot indices;
+//! guest memory is never read through opaque arguments.
+
+use std::ffi::c_void;
+use std::fmt::Write as _;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+
+use crate::com::{
+    DXGI_ERROR_DEVICE_REMOVED, E_FAIL, E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, E_OUTOFMEMORY,
+    E_POINTER, GUID, HRESULT, IID_ID3D12COMMAND_ALLOCATOR, IID_ID3D12COMMAND_LIST,
+    IID_ID3D12COMMAND_QUEUE, IID_ID3D12DESCRIPTOR_HEAP, IID_ID3D12DEVICE, IID_ID3D12DEVICE_CHILD,
+    IID_ID3D12DEVICE1, IID_ID3D12DEVICE2, IID_ID3D12DEVICE3, IID_ID3D12DEVICE4, IID_ID3D12DEVICE5,
+    IID_ID3D12DEVICE6, IID_ID3D12DEVICE7, IID_ID3D12DEVICE8, IID_ID3D12DEVICE9, IID_ID3D12DEVICE10,
+    IID_ID3D12DEVICE11, IID_ID3D12FENCE, IID_ID3D12GRAPHICS_COMMAND_LIST, IID_ID3D12HEAP,
+    IID_ID3D12OBJECT, IID_ID3D12PAGEABLE, IID_ID3D12PIPELINE_STATE, IID_ID3D12RESOURCE,
+    IID_ID3D12ROOT_SIGNATURE, IID_ID3DBLOB, IID_IDXGI_ADAPTER, IID_IDXGI_ADAPTER1,
+    IID_IDXGI_DEVICE_SUB_OBJECT, IID_IDXGI_FACTORY, IID_IDXGI_FACTORY1, IID_IDXGI_FACTORY2,
+    IID_IDXGI_FACTORY3, IID_IDXGI_FACTORY4, IID_IDXGI_OBJECT, IID_IDXGI_SWAP_CHAIN,
+    IID_IDXGI_SWAP_CHAIN1, IID_IDXGI_SWAP_CHAIN2, IID_IDXGI_SWAP_CHAIN3, IID_IUNKNOWN, S_FALSE,
+    S_OK,
+};
+use crate::dxgi::DXGI_ERROR_NOT_FOUND;
+
+/// Number of public `ID3D12Device11` vtable slots (0..=79).
+const PUBLIC_DEVICE_SLOT_COUNT: u32 = 80;
+
+/// Returns `true` when `NYXIA_TRACE_D3D12` is present in the environment.
+///
+/// The check is cached once per process; the variable's value is not interpreted.
+#[must_use]
+pub fn d3d12_trace_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("NYXIA_TRACE_D3D12").is_some())
+}
+
+/// Decode 16 little-endian GUID bytes into a [`GUID`].
+#[must_use]
+pub fn guid_from_bytes(bytes: [u8; 16]) -> GUID {
+    GUID::new(
+        u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
+        u16::from_le_bytes([bytes[4], bytes[5]]),
+        u16::from_le_bytes([bytes[6], bytes[7]]),
+        [
+            bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15],
+        ],
+    )
+}
+
+/// Encode a [`GUID`] into its 16 little-endian bytes.
+#[must_use]
+pub fn guid_to_bytes(guid: &GUID) -> [u8; 16] {
+    let d1 = guid.data1.to_le_bytes();
+    let d2 = guid.data2.to_le_bytes();
+    let d3 = guid.data3.to_le_bytes();
+    [
+        d1[0],
+        d1[1],
+        d1[2],
+        d1[3],
+        d2[0],
+        d2[1],
+        d3[0],
+        d3[1],
+        guid.data4[0],
+        guid.data4[1],
+        guid.data4[2],
+        guid.data4[3],
+        guid.data4[4],
+        guid.data4[5],
+        guid.data4[6],
+        guid.data4[7],
+    ]
+}
+
+/// Format a [`GUID`] as lowercase canonical `xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`.
+#[must_use]
+pub fn format_guid(guid: &GUID) -> String {
+    let d = guid.data4;
+    format!(
+        "{:08x}-{:04x}-{:04x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        guid.data1, guid.data2, guid.data3, d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]
+    )
+}
+
+/// Return the known public COM interface name for `iid`, if recognized.
+#[must_use]
+pub fn iid_name(iid: &GUID) -> Option<&'static str> {
+    let name = match *iid {
+        IID_IUNKNOWN => "IUnknown",
+        IID_ID3D12OBJECT => "ID3D12Object",
+        IID_ID3D12DEVICE_CHILD => "ID3D12DeviceChild",
+        IID_ID3D12PAGEABLE => "ID3D12Pageable",
+        IID_ID3D12DEVICE => "ID3D12Device",
+        IID_ID3D12DEVICE1 => "ID3D12Device1",
+        IID_ID3D12DEVICE2 => "ID3D12Device2",
+        IID_ID3D12DEVICE3 => "ID3D12Device3",
+        IID_ID3D12DEVICE4 => "ID3D12Device4",
+        IID_ID3D12DEVICE5 => "ID3D12Device5",
+        IID_ID3D12DEVICE6 => "ID3D12Device6",
+        IID_ID3D12DEVICE7 => "ID3D12Device7",
+        IID_ID3D12DEVICE8 => "ID3D12Device8",
+        IID_ID3D12DEVICE9 => "ID3D12Device9",
+        IID_ID3D12DEVICE10 => "ID3D12Device10",
+        IID_ID3D12DEVICE11 => "ID3D12Device11",
+        IID_ID3D12RESOURCE => "ID3D12Resource",
+        IID_ID3D12DESCRIPTOR_HEAP => "ID3D12DescriptorHeap",
+        IID_ID3D12COMMAND_ALLOCATOR => "ID3D12CommandAllocator",
+        IID_ID3D12COMMAND_LIST => "ID3D12CommandList",
+        IID_ID3D12GRAPHICS_COMMAND_LIST => "ID3D12GraphicsCommandList",
+        IID_ID3D12COMMAND_QUEUE => "ID3D12CommandQueue",
+        IID_ID3D12FENCE => "ID3D12Fence",
+        IID_ID3D12ROOT_SIGNATURE => "ID3D12RootSignature",
+        IID_ID3D12PIPELINE_STATE => "ID3D12PipelineState",
+        IID_ID3D12HEAP => "ID3D12Heap",
+        IID_ID3DBLOB => "ID3DBlob",
+        IID_IDXGI_OBJECT => "IDXGIObject",
+        IID_IDXGI_DEVICE_SUB_OBJECT => "IDXGIDeviceSubObject",
+        IID_IDXGI_ADAPTER => "IDXGIAdapter",
+        IID_IDXGI_ADAPTER1 => "IDXGIAdapter1",
+        IID_IDXGI_FACTORY => "IDXGIFactory",
+        IID_IDXGI_FACTORY1 => "IDXGIFactory1",
+        IID_IDXGI_FACTORY2 => "IDXGIFactory2",
+        IID_IDXGI_FACTORY3 => "IDXGIFactory3",
+        IID_IDXGI_FACTORY4 => "IDXGIFactory4",
+        IID_IDXGI_SWAP_CHAIN => "IDXGISwapChain",
+        IID_IDXGI_SWAP_CHAIN1 => "IDXGISwapChain1",
+        IID_IDXGI_SWAP_CHAIN2 => "IDXGISwapChain2",
+        IID_IDXGI_SWAP_CHAIN3 => "IDXGISwapChain3",
+        _ => return None,
+    };
+    Some(name)
+}
+
+/// Format an optional IID as `null`, `<Name> {<uuid>}`, or `unknown {<uuid>}`.
+#[must_use]
+pub fn format_iid(iid: Option<&GUID>) -> String {
+    match iid {
+        None => "null".to_string(),
+        Some(guid) => match iid_name(guid) {
+            Some(name) => format!("{name} {{{}}}", format_guid(guid)),
+            None => format!("unknown {{{}}}", format_guid(guid)),
+        },
+    }
+}
+
+/// Format raw little-endian IID bytes as 32 lowercase hex characters, or `null`.
+#[must_use]
+pub fn format_iid_bytes(bytes: Option<[u8; 16]>) -> String {
+    let Some(bytes) = bytes else {
+        return "null".to_string();
+    };
+    let mut out = String::with_capacity(32);
+    for b in bytes {
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+/// Format an `HRESULT` as `0x<8 lowercase hex> (<NAME>)` when known, else `0x<8 hex>`.
+#[must_use]
+pub fn format_hr(hr: HRESULT) -> String {
+    let name = match hr {
+        S_OK => "S_OK",
+        S_FALSE => "S_FALSE",
+        E_NOTIMPL => "E_NOTIMPL",
+        E_NOINTERFACE => "E_NOINTERFACE",
+        E_POINTER => "E_POINTER",
+        E_FAIL => "E_FAIL",
+        E_INVALIDARG => "E_INVALIDARG",
+        E_OUTOFMEMORY => "E_OUTOFMEMORY",
+        DXGI_ERROR_DEVICE_REMOVED => "DXGI_ERROR_DEVICE_REMOVED",
+        DXGI_ERROR_NOT_FOUND => "DXGI_ERROR_NOT_FOUND",
+        _ => return format!("0x{:08x}", hr as u32),
+    };
+    format!("0x{:08x} ({name})", hr as u32)
+}
+
+/// Emit one `D3D12XboxCreateDevice` trace line (capped at 64 per process).
+///
+/// `adapter` and `params` are formatted as opaque pointers and never dereferenced.
+/// `riid_bytes` is the already-copied 16-byte guest IID, or `None` for a null `riid`.
+pub fn trace_xbox_create_device(
+    adapter: *mut c_void,
+    params: *const c_void,
+    riid_bytes: Option<[u8; 16]>,
+    ppv_device: *mut *mut c_void,
+    hr: HRESULT,
+) {
+    if !d3d12_trace_enabled() {
+        return;
+    }
+    static EMITTED: AtomicU32 = AtomicU32::new(0);
+    if EMITTED.fetch_add(1, Ordering::Relaxed) >= 64 {
+        return;
+    }
+    let (riid_desc, bytes_desc) = match riid_bytes {
+        Some(bytes) => {
+            let iid = guid_from_bytes(bytes);
+            (
+                format_iid(Some(&iid)),
+                format!(" bytes={}", format_iid_bytes(Some(bytes))),
+            )
+        }
+        None => ("null".to_string(), String::new()),
+    };
+    eprintln!(
+        "[nyxia-d3d12] D3D12XboxCreateDevice(adapter={adapter:p}, params={params:p}, riid={riid_desc}{bytes_desc}, ppv_device={ppv_device:p}) -> hr={}",
+        format_hr(hr)
+    );
+}
+
+/// Emit one `QueryInterface` trace line (capped at 128 per process).
+///
+/// Successful `IID_IUnknown` queries are skipped to reduce noise.
+pub fn trace_query_interface(this: *mut c_void, iid: &GUID, hr: HRESULT) {
+    if !d3d12_trace_enabled() {
+        return;
+    }
+    if hr == S_OK && *iid == IID_IUNKNOWN {
+        return;
+    }
+    static EMITTED: AtomicU32 = AtomicU32::new(0);
+    if EMITTED.fetch_add(1, Ordering::Relaxed) >= 128 {
+        return;
+    }
+    let bytes = guid_to_bytes(iid);
+    eprintln!(
+        "[nyxia-d3d12] QueryInterface(this={this:p}, riid={} bytes={}) -> hr={}",
+        format_iid(Some(iid)),
+        format_iid_bytes(Some(bytes)),
+        format_hr(hr)
+    );
+}
+
+/// Emit the first-hit trace line for a public device vtable slot (`0..=79`).
+///
+/// Each public slot is logged at most once per process via a two-word atomic bitmask.
+/// Out-of-range slots are ignored without shifting.
+pub fn trace_device_slot(slot: u32, method: &'static str, this: *mut c_void) {
+    if !d3d12_trace_enabled() {
+        return;
+    }
+    if slot >= PUBLIC_DEVICE_SLOT_COUNT {
+        return;
+    }
+    static HIT_MASK: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+    let word = (slot / u64::BITS) as usize;
+    let bit = 1u64 << (slot % u64::BITS);
+    if HIT_MASK[word].fetch_or(bit, Ordering::Relaxed) & bit != 0 {
+        return;
+    }
+    eprintln!("[nyxia-d3d12] ID3D12Device.slot[{slot}] {method}(this={this:p})");
+}
+
+/// Emit the first-hit trace line for a nyxia-owned discovery slot (`80..=143`).
+///
+/// Each discovery slot is logged at most once per process; the bitmask has exactly one bit per
+/// slot so at most 64 lines can ever be emitted. Out-of-range indices are ignored before shifting.
+pub fn trace_xbox_ext_slot(slot: u32, this: *mut c_void, arg1: usize, arg2: usize, arg3: usize) {
+    if !d3d12_trace_enabled() {
+        return;
+    }
+    const BASE: u32 = crate::xbox_device::XBOX_DEVICE_EXT_BASE_SLOT;
+    const COUNT: u32 = crate::xbox_device::XBOX_DEVICE_EXT_SLOT_COUNT as u32;
+    let Some(index) = slot.checked_sub(BASE) else {
+        return;
+    };
+    if index >= COUNT || index >= u64::BITS {
+        return;
+    }
+    static HIT_MASK: AtomicU64 = AtomicU64::new(0);
+    let bit = 1u64 << index;
+    if HIT_MASK.fetch_or(bit, Ordering::Relaxed) & bit != 0 {
+        return;
+    }
+    eprintln!(
+        "[nyxia-d3d12] ID3D12DeviceX.ext_slot[{slot}] (this={this:p}, a1={arg1:#x}, a2={arg2:#x}, a3={arg3:#x}) -> hr={}",
+        format_hr(E_NOTIMPL)
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formatters_cover_known_and_unknown_values() {
+        assert_eq!(
+            format_iid(Some(&IID_ID3D12DEVICE11)),
+            "ID3D12Device11 {5405c344-d457-444e-b4dd-2366e45aee39}"
+        );
+        assert_eq!(format_iid(None), "null");
+        assert_eq!(format_iid_bytes(None), "null");
+        assert_eq!(
+            format_iid_bytes(Some(guid_to_bytes(&IID_ID3D12DEVICE11))),
+            "44c3055457d44e44b4dd2366e45aee39"
+        );
+        let bogus = GUID::new(
+            0x0123_4567,
+            0x89ab,
+            0xcdef,
+            [0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef],
+        );
+        assert_eq!(format_guid(&bogus), "01234567-89ab-cdef-0123-456789abcdef");
+        assert_eq!(
+            format_iid(Some(&bogus)),
+            "unknown {01234567-89ab-cdef-0123-456789abcdef}"
+        );
+        assert_eq!(iid_name(&bogus), None);
+
+        let bytes = [
+            0x44u8, 0xc3, 0x05, 0x54, 0x57, 0xd4, 0x4e, 0x44, 0xb4, 0xdd, 0x23, 0x66, 0xe4, 0x5a,
+            0xee, 0x39,
+        ];
+        assert_eq!(guid_from_bytes(bytes), IID_ID3D12DEVICE11);
+        assert_eq!(guid_to_bytes(&guid_from_bytes(bytes)), bytes);
+    }
+
+    #[test]
+    fn format_hr_names_known_codes() {
+        assert_eq!(format_hr(S_OK), "0x00000000 (S_OK)");
+        assert_eq!(format_hr(S_FALSE), "0x00000001 (S_FALSE)");
+        assert_eq!(format_hr(E_NOINTERFACE), "0x80004002 (E_NOINTERFACE)");
+        assert_eq!(format_hr(E_NOTIMPL), "0x80004001 (E_NOTIMPL)");
+        assert_eq!(format_hr(E_INVALIDARG), "0x80070057 (E_INVALIDARG)");
+        assert_eq!(format_hr(E_POINTER), "0x80004003 (E_POINTER)");
+        assert_eq!(format_hr(E_FAIL), "0x80004005 (E_FAIL)");
+        assert_eq!(format_hr(0x8000_4004_u32 as i32), "0x80004004");
+    }
+
+    #[test]
+    fn iid_names_cover_device_family() {
+        let cases = [
+            (IID_IUNKNOWN, "IUnknown"),
+            (IID_ID3D12OBJECT, "ID3D12Object"),
+            (IID_ID3D12DEVICE, "ID3D12Device"),
+            (IID_ID3D12DEVICE1, "ID3D12Device1"),
+            (IID_ID3D12DEVICE2, "ID3D12Device2"),
+            (IID_ID3D12DEVICE3, "ID3D12Device3"),
+            (IID_ID3D12DEVICE4, "ID3D12Device4"),
+            (IID_ID3D12DEVICE5, "ID3D12Device5"),
+            (IID_ID3D12DEVICE6, "ID3D12Device6"),
+            (IID_ID3D12DEVICE7, "ID3D12Device7"),
+            (IID_ID3D12DEVICE8, "ID3D12Device8"),
+            (IID_ID3D12DEVICE9, "ID3D12Device9"),
+            (IID_ID3D12DEVICE10, "ID3D12Device10"),
+            (IID_ID3D12DEVICE11, "ID3D12Device11"),
+        ];
+        for (iid, name) in cases {
+            assert_eq!(iid_name(&iid), Some(name));
+        }
+    }
+}

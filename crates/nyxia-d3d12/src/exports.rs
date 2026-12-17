@@ -2,7 +2,6 @@
 
 use std::cell::RefCell;
 use std::ffi::c_void;
-use std::fmt::Write as _;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use gantry_host_api::HostGpu;
@@ -19,6 +18,7 @@ use crate::root_sig::{
     create_root_signature_deserializer, create_versioned_root_signature_deserializer,
     serialize_root_signature_desc, serialize_versioned_root_signature_desc,
 };
+use crate::trace::{d3d12_trace_enabled, format_iid_bytes, guid_to_bytes};
 use crate::types::{
     D3D_ROOT_SIGNATURE_VERSION_1_0, D3D12_ROOT_SIGNATURE_DESC, D3D12_VERSIONED_ROOT_SIGNATURE_DESC,
 };
@@ -106,57 +106,6 @@ impl D3D12RuntimeContext {
     }
 }
 
-fn d3d12_trace_enabled() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var_os("NYXIA_TRACE_D3D12").is_some())
-}
-
-fn guid_from_bytes(bytes: [u8; 16]) -> GUID {
-    GUID::new(
-        u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
-        u16::from_le_bytes([bytes[4], bytes[5]]),
-        u16::from_le_bytes([bytes[6], bytes[7]]),
-        [
-            bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15],
-        ],
-    )
-}
-
-fn guid_to_bytes(guid: &GUID) -> [u8; 16] {
-    let d1 = guid.data1.to_le_bytes();
-    let d2 = guid.data2.to_le_bytes();
-    let d3 = guid.data3.to_le_bytes();
-    [
-        d1[0],
-        d1[1],
-        d1[2],
-        d1[3],
-        d2[0],
-        d2[1],
-        d3[0],
-        d3[1],
-        guid.data4[0],
-        guid.data4[1],
-        guid.data4[2],
-        guid.data4[3],
-        guid.data4[4],
-        guid.data4[5],
-        guid.data4[6],
-        guid.data4[7],
-    ]
-}
-
-fn format_riid_bytes(bytes: Option<[u8; 16]>) -> String {
-    let Some(bytes) = bytes else {
-        return "null".to_string();
-    };
-    let mut out = String::with_capacity(32);
-    for b in bytes {
-        let _ = write!(&mut out, "{b:02x}");
-    }
-    out
-}
-
 fn create_runtime_device(ctx: &D3D12RuntimeContext) -> ComPtr<ID3D12Device> {
     let fence_signaler: Option<FenceEventSignaler> =
         ctx.event_signaler.as_ref().map(|cb| -> FenceEventSignaler {
@@ -191,7 +140,7 @@ pub unsafe extern "win64" fn win64_d3d12_create_device(
         };
         eprintln!(
             "[nyxia-d3d12] D3D12CreateDevice(min_feature_level=0x{_minimum_feature_level:x}, riid={}, pp_device={pp_device:p})",
-            format_riid_bytes(riid_bytes)
+            format_iid_bytes(riid_bytes)
         );
     }
     if pp_device.is_null() {
@@ -218,36 +167,44 @@ pub unsafe extern "win64" fn win64_d3d12_create_device(
 
 /// Win64 ABI thunk for `d3d12_xs!D3D12XboxCreateDevice`.
 ///
+/// `adapter` and `params` are opaque and never dereferenced (`params` may be null or any pointer).
+/// `riid` is read exactly once into a local copy when non-null. Emits one trace line with the
+/// actual result when `NYXIA_TRACE_D3D12` is enabled.
+///
 /// # Safety
 /// `riid` (when non-null) must point to a readable 16-byte COM `GUID`, and `ppv_device`
-/// (when non-null) must point to a writable `*mut c_void`. `params` is not dereferenced.
+/// (when non-null) must point to a writable `*mut c_void`.
 pub unsafe extern "win64" fn win64_d3d12_xbox_create_device(
     adapter: *mut c_void,
     params: *const c_void,
     riid: *const [u8; 16],
     ppv_device: *mut *mut c_void,
 ) -> i32 {
-    if d3d12_trace_enabled() {
-        // SAFETY: `riid` is only dereferenced when non-null, per caller contract.
-        let riid_bytes = if riid.is_null() {
-            None
-        } else {
-            Some(unsafe { *riid })
-        };
-        eprintln!(
-            "[nyxia-d3d12] D3D12XboxCreateDevice(adapter={adapter:p}, params={params:p}, riid={}, ppv_device={ppv_device:p})",
-            format_riid_bytes(riid_bytes)
-        );
-    }
+    // Read the guest IID exactly once into a local copy; never dereference `riid` again.
+    // SAFETY: `riid` is only dereferenced when non-null, per caller contract.
+    let riid_bytes: Option<[u8; 16]> = if riid.is_null() {
+        None
+    } else {
+        Some(unsafe { std::ptr::read(riid) })
+    };
+    // SAFETY: Same pointer contract as this thunk; opaque arguments are forwarded untouched.
+    let hr = unsafe { xbox_create_device_inner(riid_bytes, ppv_device) };
+    crate::trace::trace_xbox_create_device(adapter, params, riid_bytes, ppv_device, hr);
+    hr
+}
+
+unsafe fn xbox_create_device_inner(
+    riid_bytes: Option<[u8; 16]>,
+    ppv_device: *mut *mut c_void,
+) -> i32 {
     if !ppv_device.is_null() {
         // SAFETY: Checked non-null.
         unsafe { *ppv_device = std::ptr::null_mut() };
     }
-    if riid.is_null() {
+    let Some(riid_bytes) = riid_bytes else {
         return E_INVALIDARG;
-    }
-    // SAFETY: Checked non-null.
-    let iid = guid_from_bytes(unsafe { *riid });
+    };
+    let iid = crate::trace::guid_from_bytes(riid_bytes);
     let Some(ctx) = D3D12RuntimeContext::current() else {
         return E_FAIL;
     };
@@ -284,7 +241,7 @@ pub unsafe extern "win64" fn win64_create_dxgi_factory1(
         };
         eprintln!(
             "[nyxia-d3d12] CreateDXGIFactory1(riid={}, pp_factory={pp_factory:p})",
-            format_riid_bytes(riid_bytes)
+            format_iid_bytes(riid_bytes)
         );
     }
     unsafe { win64_create_dxgi_factory2(0, riid, pp_factory) }
@@ -309,7 +266,7 @@ pub unsafe extern "win64" fn win64_create_dxgi_factory2(
         };
         eprintln!(
             "[nyxia-d3d12] CreateDXGIFactory2(flags=0x{flags:x}, riid={}, pp_factory={pp_factory:p})",
-            format_riid_bytes(riid_bytes)
+            format_iid_bytes(riid_bytes)
         );
     }
     if pp_factory.is_null() {
@@ -469,7 +426,7 @@ pub unsafe extern "win64" fn win64_d3d12_create_root_signature_deserializer(
         };
         eprintln!(
             "[nyxia-d3d12] D3D12CreateRootSignatureDeserializer(size={src_data_size_in_bytes}, riid={}, pp_deser={pp_root_signature_deserializer:p})",
-            format_riid_bytes(riid_bytes)
+            format_iid_bytes(riid_bytes)
         );
     }
     if pp_root_signature_deserializer.is_null() {
@@ -523,7 +480,7 @@ pub unsafe extern "win64" fn win64_d3d12_create_versioned_root_signature_deseria
         };
         eprintln!(
             "[nyxia-d3d12] D3D12CreateVersionedRootSignatureDeserializer(size={src_data_size_in_bytes}, riid={}, pp_deser={pp_root_signature_deserializer:p})",
-            format_riid_bytes(riid_bytes)
+            format_iid_bytes(riid_bytes)
         );
     }
     if pp_root_signature_deserializer.is_null() {
