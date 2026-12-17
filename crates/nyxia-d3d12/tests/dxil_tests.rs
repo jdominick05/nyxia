@@ -221,7 +221,7 @@ fn build_vs_6_0_cbv_dxbc() -> Vec<u8> {
     bw.unabbrev(4, &[encode_sign_rotated(3)]); // 8: i32 3
     bw.unabbrev(4, &[encode_sign_rotated(4)]); // 9: i32 4 (LOAD_INPUT)
     bw.unabbrev(4, &[encode_sign_rotated(5)]); // 10: i32 5 (STORE_OUTPUT)
-    bw.unabbrev(4, &[encode_sign_rotated(58)]); // 11: i32 58 (CREATE_HANDLE)
+    bw.unabbrev(4, &[encode_sign_rotated(57)]); // 11: i32 57 (CREATE_HANDLE)
     bw.unabbrev(4, &[encode_sign_rotated(59)]); // 12: i32 59 (CBUFFER_LOAD_LEGACY)
     bw.unabbrev(1, &[3]); // SETTYPE i8
     bw.unabbrev(4, &[encode_sign_rotated(2)]); // 13: i8 2 (CBV class)
@@ -495,7 +495,7 @@ fn build_cs_6_0_uav_dxbc() -> Vec<u8> {
     bw.unabbrev(4, &[encode_sign_rotated(35)]); // 12: 35 (FMax)
     bw.unabbrev(4, &[encode_sign_rotated(46)]); // 13: 46 (FMad)
     bw.unabbrev(4, &[encode_sign_rotated(54)]); // 14: 54 (Dot2)
-    bw.unabbrev(4, &[encode_sign_rotated(58)]); // 15: 58 (CREATE_HANDLE)
+    bw.unabbrev(4, &[encode_sign_rotated(57)]); // 15: 57 (CREATE_HANDLE)
     bw.unabbrev(4, &[encode_sign_rotated(93)]); // 16: 93 (THREAD_ID)
     bw.unabbrev(4, &[encode_sign_rotated(140)]); // 17: 140 (RAW_BUFFER_STORE)
     bw.unabbrev(4, &[encode_sign_rotated(64)]); // 18: 64 (threadgroup x)
@@ -778,4 +778,59 @@ fn dxil_malformed_and_truncated_inputs_never_panic() {
     let unclosed = build_dxil_chunk(1, 6, 0, &bw.finish());
     let (hdr, bc) = parse_dxil_program_header(&unclosed).expect("hdr");
     assert!(parse_dxil_bitcode(hdr, bc).is_err());
+}
+
+#[test]
+fn dxil_blockinfo_define_abbrev_distinct_md_and_branch_rejection() {
+    let mut bw = BitWriter::new();
+    bw.enter_subblock(8, 4);
+
+    // BLOCKINFO_BLOCK (0): SETBID=15 (METADATA_BLOCK), DEFINE_ABBREV for METADATA_DISTINCT_NODE (13)
+    bw.enter_subblock(0, 4);
+    bw.unabbrev(1, &[15]); // SETBID 15
+    // DEFINE_ABBREV: 2 ops -> Literal(13), VBR(6)
+    let cw = bw.cur_width();
+    bw.write_bits(2, cw); // DEFINE_ABBREV
+    bw.write_vbr(2, 5); // num_ops = 2
+    bw.write_bits(1, 1); // is_literal = 1
+    bw.write_vbr(13, 8); // literal 13 (METADATA_DISTINCT_NODE)
+    bw.write_bits(0, 1); // is_literal = 0
+    bw.write_bits(2, 3); // encoding = VBR
+    bw.write_vbr(6, 5); // width = 6
+    bw.end_block();
+
+    bw.enter_subblock(17, 4);
+    bw.unabbrev(2, &[]); // 0: void
+    bw.unabbrev(7, &[1]); // 1: i1
+    bw.unabbrev(21, &[0, 0]); // 2: void()
+    bw.end_block();
+
+    bw.unabbrev(8, &[2, 0, 0, 0]); // 0: main
+
+    bw.enter_subblock(11, 4);
+    bw.unabbrev(1, &[1]); // i1
+    bw.unabbrev(4, &[encode_sign_rotated(1)]); // 1: i1 true
+    bw.end_block();
+
+    // METADATA_BLOCK_ID (15) using inherited abbrev #4 (METADATA_DISTINCT_NODE)
+    bw.enter_subblock(15, 4);
+    bw.unabbrev(2, &[1, 1]); // md 0
+    let md_cw = bw.cur_width();
+    bw.write_bits(4, md_cw); // abbrev ID 4 from BLOCKINFO
+    bw.write_vbr(1, 6); // md ref 1 (md 0)
+    bw.end_block();
+
+    // FUNCTION_BLOCK_ID (12) with conditional branch (BR with 3 ops)
+    bw.enter_subblock(12, 4);
+    bw.unabbrev(1, &[2]); // DECLAREBLOCKS 2
+    bw.unabbrev(11, &[1, 1, 1]); // BR true_bb, false_bb, cond
+    bw.unabbrev(10, &[]);
+    bw.end_block();
+
+    bw.end_block();
+
+    let dxil = build_dxil_chunk(1, 6, 0, &bw.finish());
+    let dxbc = build_dxbc_container(&[(b"DXIL", &dxil)]);
+    let err = compile_dxil_to_spirv(&dxbc, ShaderStage::Vertex, None).unwrap_err();
+    assert!(matches!(err, ShaderBridgeError::UnsupportedDxil(_)));
 }

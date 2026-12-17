@@ -70,6 +70,7 @@ const FUNC_CODE_INST_BINOP: u64 = 2;
 const FUNC_CODE_INST_CAST: u64 = 3;
 const FUNC_CODE_INST_RET: u64 = 10;
 const FUNC_CODE_INST_BR: u64 = 11;
+const FUNC_CODE_INST_PHI: u64 = 16;
 const FUNC_CODE_INST_EXTRACTVAL: u64 = 26;
 const FUNC_CODE_INST_CMP2: u64 = 28;
 const FUNC_CODE_INST_VSELECT: u64 = 29;
@@ -88,7 +89,7 @@ const DXOP_FMAD: u32 = 46;
 const DXOP_DOT2: u32 = 54;
 const DXOP_DOT3: u32 = 55;
 const DXOP_DOT4: u32 = 56;
-const DXOP_CREATE_HANDLE: u32 = 58;
+const DXOP_CREATE_HANDLE: u32 = 57;
 const DXOP_CBUFFER_LOAD_LEGACY: u32 = 59;
 const DXOP_SAMPLE: u32 = 60;
 const DXOP_BUFFER_LOAD: u32 = 68;
@@ -158,11 +159,17 @@ const OP_S_LESS_THAN: u16 = 177;
 const OP_U_LESS_THAN_EQUAL: u16 = 178;
 const OP_S_LESS_THAN_EQUAL: u16 = 179;
 const OP_F_ORD_EQUAL: u16 = 180;
+const OP_F_UNORD_EQUAL: u16 = 181;
 const OP_F_ORD_NOT_EQUAL: u16 = 182;
+const OP_F_UNORD_NOT_EQUAL: u16 = 183;
 const OP_F_ORD_LESS_THAN: u16 = 184;
+const OP_F_UNORD_LESS_THAN: u16 = 185;
 const OP_F_ORD_GREATER_THAN: u16 = 186;
+const OP_F_UNORD_GREATER_THAN: u16 = 187;
 const OP_F_ORD_LESS_THAN_EQUAL: u16 = 188;
+const OP_F_UNORD_LESS_THAN_EQUAL: u16 = 189;
 const OP_F_ORD_GREATER_THAN_EQUAL: u16 = 190;
+const OP_F_UNORD_GREATER_THAN_EQUAL: u16 = 191;
 const OP_SHIFT_RIGHT_LOGICAL: u16 = 194;
 const OP_SHIFT_RIGHT_ARITHMETIC: u16 = 195;
 const OP_SHIFT_LEFT_LOGICAL: u16 = 196;
@@ -178,6 +185,7 @@ const GLSL_INVERSE_SQRT: u32 = 32;
 const GLSL_FMIN: u32 = 37;
 const GLSL_FMAX: u32 = 40;
 const GLSL_FCLAMP: u32 = 43;
+const GLSL_FMA: u32 = 50;
 
 const CAP_SHADER: u32 = 1;
 const CAP_SHADER_NON_UNIFORM: u32 = 5301;
@@ -586,6 +594,7 @@ enum LlvmInst {
         callee: usize,
         args: Vec<usize>,
     },
+    UnsupportedControlFlow,
     Ret,
 }
 
@@ -1094,7 +1103,18 @@ pub fn parse_dxil_bitcode(
                                     f.insts.push(LlvmInst::Ret);
                                 }
                             }
-                            FUNC_CODE_INST_BR => {}
+                            FUNC_CODE_INST_BR => {
+                                if ops.len() >= 3 {
+                                    if let Some(f) = active_func.as_mut() {
+                                        f.insts.push(LlvmInst::UnsupportedControlFlow);
+                                    }
+                                }
+                            }
+                            FUNC_CODE_INST_PHI => {
+                                if let Some(f) = active_func.as_mut() {
+                                    f.insts.push(LlvmInst::UnsupportedControlFlow);
+                                }
+                            }
                             _ => {}
                         }
                     }
@@ -2264,12 +2284,18 @@ fn emit_dxil_spirv(
                     return Err(ShaderBridgeError::UnsupportedDxil("non-scalar CMP in DXIL"));
                 };
                 let (op, target_s) = match *pred {
-                    1 | 9 => (OP_F_ORD_EQUAL, SpirvScalarTy::F32),
-                    2 | 10 => (OP_F_ORD_GREATER_THAN, SpirvScalarTy::F32),
-                    3 | 11 => (OP_F_ORD_GREATER_THAN_EQUAL, SpirvScalarTy::F32),
-                    4 | 12 => (OP_F_ORD_LESS_THAN, SpirvScalarTy::F32),
-                    5 | 13 => (OP_F_ORD_LESS_THAN_EQUAL, SpirvScalarTy::F32),
-                    6 | 14 => (OP_F_ORD_NOT_EQUAL, SpirvScalarTy::F32),
+                    1 => (OP_F_ORD_EQUAL, SpirvScalarTy::F32),
+                    2 => (OP_F_ORD_GREATER_THAN, SpirvScalarTy::F32),
+                    3 => (OP_F_ORD_GREATER_THAN_EQUAL, SpirvScalarTy::F32),
+                    4 => (OP_F_ORD_LESS_THAN, SpirvScalarTy::F32),
+                    5 => (OP_F_ORD_LESS_THAN_EQUAL, SpirvScalarTy::F32),
+                    6 => (OP_F_ORD_NOT_EQUAL, SpirvScalarTy::F32),
+                    9 => (OP_F_UNORD_EQUAL, SpirvScalarTy::F32),
+                    10 => (OP_F_UNORD_GREATER_THAN, SpirvScalarTy::F32),
+                    11 => (OP_F_UNORD_GREATER_THAN_EQUAL, SpirvScalarTy::F32),
+                    12 => (OP_F_UNORD_LESS_THAN, SpirvScalarTy::F32),
+                    13 => (OP_F_UNORD_LESS_THAN_EQUAL, SpirvScalarTy::F32),
+                    14 => (OP_F_UNORD_NOT_EQUAL, SpirvScalarTy::F32),
                     32 => (OP_I_EQUAL, SpirvScalarTy::U32),
                     33 => (OP_I_NOT_EQUAL, SpirvScalarTy::U32),
                     34 => (OP_U_GREATER_THAN, SpirvScalarTy::U32),
@@ -2667,7 +2693,7 @@ fn emit_dxil_spirv(
                             OP_IMAGE_SAMPLE_IMPLICIT_LOD,
                             &[ty_v4f32, texel, sampled, uv],
                         );
-                        let mut fields = Vec::with_capacity(4);
+                        let mut fields = Vec::with_capacity(5);
                         for ch in 0..4 {
                             let c = b.alloc();
                             SpvBuilder::emit(
@@ -2677,6 +2703,7 @@ fn emit_dxil_spirv(
                             );
                             fields.push((c, SpirvScalarTy::F32));
                         }
+                        fields.push((c_u32_0, SpirvScalarTy::I32));
                         vals.insert(*res_id, DxilVal::Aggregate(fields));
                     }
                     DXOP_RAW_BUFFER_LOAD | DXOP_BUFFER_LOAD => {
@@ -2975,11 +3002,13 @@ fn emit_dxil_spirv(
                         let af = coerce_scalar(&mut b, a_id, a_s, SpirvScalarTy::F32)?;
                         let bf = coerce_scalar(&mut b, b_id, b_s, SpirvScalarTy::F32)?;
                         let cf = coerce_scalar(&mut b, c_id, c_s, SpirvScalarTy::F32)?;
-                        let mul = b.alloc();
-                        SpvBuilder::emit(&mut b.body, OP_F_MUL, &[ty_f32, mul, af, bf]);
-                        let add = b.alloc();
-                        SpvBuilder::emit(&mut b.body, OP_F_ADD, &[ty_f32, add, mul, cf]);
-                        vals.insert(*res_id, DxilVal::Scalar(add, SpirvScalarTy::F32));
+                        let fma = b.alloc();
+                        SpvBuilder::emit(
+                            &mut b.body,
+                            OP_EXT_INST,
+                            &[ty_f32, fma, glsl_ext, GLSL_FMA, af, bf, cf],
+                        );
+                        vals.insert(*res_id, DxilVal::Scalar(fma, SpirvScalarTy::F32));
                     }
                     DXOP_DOT2 | DXOP_DOT3 | DXOP_DOT4 => {
                         let n = match dxop {
@@ -3042,6 +3071,11 @@ fn emit_dxil_spirv(
                         ));
                     }
                 }
+            }
+            LlvmInst::UnsupportedControlFlow => {
+                return Err(ShaderBridgeError::UnsupportedDxil(
+                    "conditional branch / PHI control flow is not supported in DXIL",
+                ));
             }
             LlvmInst::Ret => {
                 SpvBuilder::emit(&mut b.body, OP_RETURN, &[]);

@@ -2587,7 +2587,7 @@ fn build_e2e_dxil_vs_cbv() -> Vec<u8> {
     bw.unabbrev(4, &[dxil_sign_rot(3)]); // 8
     bw.unabbrev(4, &[dxil_sign_rot(4)]); // 9
     bw.unabbrev(4, &[dxil_sign_rot(5)]); // 10
-    bw.unabbrev(4, &[dxil_sign_rot(58)]); // 11
+    bw.unabbrev(4, &[dxil_sign_rot(57)]); // 11: CREATE_HANDLE
     bw.unabbrev(4, &[dxil_sign_rot(59)]); // 12
     bw.unabbrev(1, &[3]); // i8
     bw.unabbrev(4, &[dxil_sign_rot(2)]); // 13: CBV class
@@ -2830,7 +2830,7 @@ fn build_e2e_dxil_cs_uav() -> Vec<u8> {
     bw.unabbrev(4, &[dxil_sign_rot(0)]); // 4: 0
     bw.unabbrev(4, &[dxil_sign_rot(1)]); // 5: 1
     bw.unabbrev(4, &[dxil_sign_rot(4)]); // 6: 4
-    bw.unabbrev(4, &[dxil_sign_rot(58)]); // 7: CREATE_HANDLE
+    bw.unabbrev(4, &[dxil_sign_rot(57)]); // 7: CREATE_HANDLE
     bw.unabbrev(4, &[dxil_sign_rot(93)]); // 8: THREAD_ID
     bw.unabbrev(4, &[dxil_sign_rot(140)]); // 9: RAW_BUFFER_STORE
     bw.unabbrev(4, &[dxil_sign_rot(64)]); // 10: 64
