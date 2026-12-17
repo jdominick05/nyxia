@@ -3,7 +3,7 @@
 //! Implemented strictly from public Microsoft GDK / Direct3D12 / GameInput documentation.
 
 use std::alloc::{Layout, alloc_zeroed, dealloc};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{LazyLock, Mutex};
@@ -103,6 +103,7 @@ struct IGameInputVtbl {
         unsafe extern "win64" fn(*mut c_void, *mut c_void, *mut c_void, usize, *mut u64) -> i32,
     stop_callback: unsafe extern "win64" fn(*mut c_void, u64),
     unregister_callback: unsafe extern "win64" fn(*mut c_void, u64, u64) -> bool,
+    create_dispatcher: unsafe extern "win64" fn(*mut c_void, *mut *mut c_void) -> i32,
     create_aggregate_device: unsafe extern "win64" fn(*mut c_void, u32, *mut *mut c_void) -> i32,
     find_device_from_id: unsafe extern "win64" fn(*mut c_void, *const u8, *mut *mut c_void) -> i32,
     find_device_from_object:
@@ -111,7 +112,7 @@ struct IGameInputVtbl {
         unsafe extern "win64" fn(*mut c_void, usize, *mut *mut c_void) -> i32,
     find_device_from_platform_string:
         unsafe extern "win64" fn(*mut c_void, *const u16, *mut *mut c_void) -> i32,
-    get_focus_policy: unsafe extern "win64" fn(*mut c_void) -> u32,
+    enable_oem_device_support: unsafe extern "win64" fn(*mut c_void, u16, u16, u16, u16) -> i32,
     set_focus_policy: unsafe extern "win64" fn(*mut c_void, u32),
 }
 
@@ -120,6 +121,7 @@ struct GameInputObject {
     lp_vtbl: *const IGameInputVtbl,
     refcount: AtomicU32,
     focus_policy: AtomicU32,
+    registered_tokens: Mutex<HashSet<u64>>,
 }
 
 #[repr(C)]
@@ -147,6 +149,8 @@ struct IGameInputReadingVtbl {
     get_arcade_stick_state: unsafe extern "win64" fn(*mut c_void, *mut u8) -> bool,
     get_flight_stick_state: unsafe extern "win64" fn(*mut c_void, *mut u8) -> bool,
     get_gamepad_state: unsafe extern "win64" fn(*mut c_void, *mut GameInputGamepadState) -> bool,
+    get_racing_wheel_state: unsafe extern "win64" fn(*mut c_void, *mut u8) -> bool,
+    get_ui_navigation_state: unsafe extern "win64" fn(*mut c_void, *mut u8) -> bool,
 }
 
 #[repr(C)]
@@ -303,9 +307,9 @@ unsafe extern "win64" fn gi_register_reading_cb(
 ) -> i32 {
     if !token.is_null() {
         // SAFETY: non-null.
-        unsafe { *token = 1 };
+        unsafe { *token = 0 };
     }
-    S_OK
+    E_NOTIMPL
 }
 
 unsafe extern "win64" fn gi_register_device_cb(
@@ -320,9 +324,9 @@ unsafe extern "win64" fn gi_register_device_cb(
 ) -> i32 {
     if !token.is_null() {
         // SAFETY: non-null.
-        unsafe { *token = 2 };
+        unsafe { *token = 0 };
     }
-    S_OK
+    E_NOTIMPL
 }
 
 unsafe extern "win64" fn gi_register_sysbtn_cb(
@@ -335,9 +339,9 @@ unsafe extern "win64" fn gi_register_sysbtn_cb(
 ) -> i32 {
     if !token.is_null() {
         // SAFETY: non-null.
-        unsafe { *token = 3 };
+        unsafe { *token = 0 };
     }
-    S_OK
+    E_NOTIMPL
 }
 
 unsafe extern "win64" fn gi_register_kbd_cb(
@@ -349,19 +353,34 @@ unsafe extern "win64" fn gi_register_kbd_cb(
 ) -> i32 {
     if !token.is_null() {
         // SAFETY: non-null.
-        unsafe { *token = 4 };
+        unsafe { *token = 0 };
     }
-    S_OK
+    E_NOTIMPL
 }
 
 unsafe extern "win64" fn gi_stop_callback(_this: *mut c_void, _token: u64) {}
 
 unsafe extern "win64" fn gi_unregister_callback(
-    _this: *mut c_void,
-    _token: u64,
+    this: *mut c_void,
+    token: u64,
     _timeout: u64,
 ) -> bool {
-    true
+    if this.is_null() || token == 0 {
+        return false;
+    }
+    let obj = unsafe { &*(this as *const GameInputObject) };
+    obj.registered_tokens
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&token)
+}
+
+unsafe extern "win64" fn gi_create_dispatcher(_this: *mut c_void, out: *mut *mut c_void) -> i32 {
+    if !out.is_null() {
+        // SAFETY: non-null.
+        unsafe { *out = std::ptr::null_mut() };
+    }
+    E_NOTIMPL
 }
 
 unsafe extern "win64" fn gi_create_aggregate_device(
@@ -412,9 +431,14 @@ unsafe extern "win64" fn gi_find_device_wstr(
     GAMEINPUT_E_DEVICE_NOT_FOUND
 }
 
-unsafe extern "win64" fn gi_get_focus_policy(this: *mut c_void) -> u32 {
-    let obj = unsafe { &*(this as *const GameInputObject) };
-    obj.focus_policy.load(Ordering::Relaxed)
+unsafe extern "win64" fn gi_enable_oem_device_support(
+    _this: *mut c_void,
+    _vendor_id: u16,
+    _product_id: u16,
+    _interface_number: u16,
+    _collection_number: u16,
+) -> i32 {
+    E_NOTIMPL
 }
 
 unsafe extern "win64" fn gi_set_focus_policy(this: *mut c_void, policy: u32) {
@@ -437,12 +461,13 @@ static GAME_INPUT_VTBL: IGameInputVtbl = IGameInputVtbl {
     register_keyboard_layout_callback: gi_register_kbd_cb,
     stop_callback: gi_stop_callback,
     unregister_callback: gi_unregister_callback,
+    create_dispatcher: gi_create_dispatcher,
     create_aggregate_device: gi_create_aggregate_device,
     find_device_from_id: gi_find_device,
     find_device_from_object: gi_find_device_handle_wrap,
     find_device_from_platform_handle: gi_find_device_handle,
     find_device_from_platform_string: gi_find_device_wstr,
-    get_focus_policy: gi_get_focus_policy,
+    enable_oem_device_support: gi_enable_oem_device_support,
     set_focus_policy: gi_set_focus_policy,
 };
 
@@ -588,6 +613,8 @@ static GAME_INPUT_READING_VTBL: IGameInputReadingVtbl = IGameInputReadingVtbl {
     get_arcade_stick_state: gir_ret_false,
     get_flight_stick_state: gir_ret_false,
     get_gamepad_state: gir_get_gamepad_state,
+    get_racing_wheel_state: gir_ret_false,
+    get_ui_navigation_state: gir_ret_false,
 };
 
 /// Win64 ABI thunk for `gameinput.dll!GameInputCreate` (also exported as `Ordinal(#1)`).
@@ -602,6 +629,7 @@ pub unsafe extern "win64" fn win64_game_input_create(game_input: *mut *mut c_voi
         lp_vtbl: &GAME_INPUT_VTBL,
         refcount: AtomicU32::new(1),
         focus_policy: AtomicU32::new(0),
+        registered_tokens: Mutex::new(HashSet::new()),
     });
     // SAFETY: `game_input` is non-null.
     unsafe { *game_input = Box::into_raw(obj) as *mut c_void };
@@ -976,40 +1004,100 @@ unsafe extern "win64" fn win64_d3d12_serialize_versioned_root_signature(
 // `xg_xs.dll` — Clean-Room Texture Layout / Swizzle Helper
 // ============================================================================
 
-/// Clean-room `XG_TEXTURE_ADDRESS_DESC` (`#[repr(C)]`).
+/// Public `XG_RESOURCE_DESC` (`#[repr(C)]`, matching `xg.h`).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
-pub struct XGTextureAddressDesc {
-    /// Width in texels.
-    pub width: u32,
+pub struct XGResourceDesc {
+    /// `XG_RESOURCE_DIMENSION` (`2` = Buffer, `3` = Texture1D, `4` = Texture2D, `5` = Texture3D).
+    pub dimension: u32,
+    /// Alignment padding for `u64` `alignment`.
+    pub _pad0: u32,
+    /// Alignment in bytes (`0` = default 64 KiB).
+    pub alignment: u64,
+    /// Width in texels or buffer bytes.
+    pub width: u64,
     /// Height in texels.
     pub height: u32,
     /// Depth or array size.
-    pub depth: u32,
+    pub depth_or_array_size: u16,
     /// Mip levels.
-    pub mip_levels: u32,
-    /// Bytes per pixel / block.
-    pub bytes_per_element: u32,
-    /// Tile/swizzle mode (`0` = linear, `1` = micro-tile).
+    pub mip_levels: u16,
+    /// `XG_FORMAT` (DXGI_FORMAT).
+    pub format: u32,
+    /// `DXGI_SAMPLE_DESC.Count`.
+    pub sample_count: u32,
+    /// `DXGI_SAMPLE_DESC.Quality`.
+    pub sample_quality: u32,
+    /// `XG_TILE_MODE` (`0` = Linear, `1` = MicroTile / Swizzled).
     pub tile_mode: u32,
+    /// `XG_RESOURCE_MISC_FLAG` bitmask.
+    pub misc_flags: u32,
+}
+
+/// Clean-room `XG_RESOURCE_LAYOUT` (`#[repr(C)]`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct XGResourceLayout {
+    /// Total resource size in bytes.
+    pub size_bytes: u64,
+    /// Base alignment in bytes.
+    pub base_alignment_bytes: u64,
+    /// Byte size of each mip level (up to 15 mips).
+    pub mip_size_bytes: [u64; 15],
+    /// Byte offset of each mip level (up to 15 mips).
+    pub mip_offset_bytes: [u64; 15],
+    /// Resolved `XG_TILE_MODE`.
+    pub tile_mode: u32,
+    /// Tail padding.
+    pub _pad0: u32,
 }
 
 #[repr(C)]
-struct IXGTextureComputerVtbl {
+struct IXGTextureAddressComputerVtbl {
     query_interface: unsafe extern "win64" fn(*mut c_void, *const u8, *mut *mut c_void) -> i32,
     add_ref: unsafe extern "win64" fn(*mut c_void) -> u32,
     release: unsafe extern "win64" fn(*mut c_void) -> u32,
+    get_resource_layout: unsafe extern "win64" fn(*mut c_void, *mut XGResourceLayout) -> i32,
     get_resource_size_bytes: unsafe extern "win64" fn(*mut c_void) -> u64,
     get_resource_base_alignment_bytes: unsafe extern "win64" fn(*mut c_void) -> u64,
+    get_mip_level_offset_bytes: unsafe extern "win64" fn(*mut c_void, u32, u32) -> u64,
     get_texel_element_offset_bytes:
         unsafe extern "win64" fn(*mut c_void, u32, u32, u64, u64, u32, u32) -> u64,
+    get_texel_coordinate: unsafe extern "win64" fn(
+        *mut c_void,
+        u64,
+        *mut u32,
+        *mut u32,
+        *mut u64,
+        *mut u64,
+        *mut u32,
+        *mut u32,
+    ) -> i32,
+    copy_into_subresource: unsafe extern "win64" fn(
+        *mut c_void,
+        *mut c_void,
+        u32,
+        u32,
+        *const c_void,
+        u32,
+        u32,
+    ) -> i32,
+    copy_from_subresource: unsafe extern "win64" fn(
+        *mut c_void,
+        *mut c_void,
+        u32,
+        u32,
+        *const c_void,
+        u32,
+        u32,
+    ) -> i32,
 }
 
 #[repr(C)]
 struct XGTextureComputerObject {
-    lp_vtbl: *const IXGTextureComputerVtbl,
+    lp_vtbl: *const IXGTextureAddressComputerVtbl,
     refcount: AtomicU32,
-    desc: XGTextureAddressDesc,
+    desc: XGResourceDesc,
 }
 
 unsafe extern "win64" fn xg_query_interface(
@@ -1052,15 +1140,18 @@ fn align_up_u64(val: u64, align: u64) -> u64 {
     (val + align - 1) & !(align - 1)
 }
 
-unsafe extern "win64" fn xg_get_resource_size_bytes(this: *mut c_void) -> u64 {
-    let obj = unsafe { &*(this as *const XGTextureComputerObject) };
-    let d = &obj.desc;
-    let bpe = u64::from(d.bytes_per_element.max(4));
-    let w = u64::from(d.width.max(1));
+fn compute_xg_layout(d: &XGResourceDesc) -> XGResourceLayout {
+    let bpe = 4u64;
+    let w = d.width.max(1);
     let h = u64::from(d.height.max(1));
-    let depth = u64::from(d.depth.max(1));
-    let mips = d.mip_levels.max(1);
-    let mut total = 0u64;
+    let depth = u64::from(d.depth_or_array_size.max(1));
+    let mips = usize::from(d.mip_levels.max(1)).min(15);
+    let mut layout = XGResourceLayout {
+        base_alignment_bytes: d.alignment.max(65_536),
+        tile_mode: d.tile_mode,
+        ..XGResourceLayout::default()
+    };
+    let mut offset = 0u64;
     for mip in 0..mips {
         let mw = (w >> mip).max(1);
         let mh = (h >> mip).max(1);
@@ -1070,19 +1161,57 @@ unsafe extern "win64" fn xg_get_resource_size_bytes(this: *mut c_void) -> u64 {
         } else {
             align_up_u64(pitch * align_up_u64(mh, 8), 4096)
         };
-        total = total.saturating_add(slice_bytes * depth);
+        let mip_bytes = slice_bytes * depth;
+        layout.mip_offset_bytes[mip] = offset;
+        layout.mip_size_bytes[mip] = mip_bytes;
+        offset = offset.saturating_add(mip_bytes);
     }
-    align_up_u64(total, 65_536)
+    layout.size_bytes = align_up_u64(offset, layout.base_alignment_bytes);
+    layout
 }
 
-unsafe extern "win64" fn xg_get_resource_base_alignment_bytes(_this: *mut c_void) -> u64 {
-    65_536
+unsafe extern "win64" fn xg_get_resource_layout(
+    this: *mut c_void,
+    layout_out: *mut XGResourceLayout,
+) -> i32 {
+    if layout_out.is_null() {
+        return E_POINTER;
+    }
+    let obj = unsafe { &*(this as *const XGTextureComputerObject) };
+    let layout = compute_xg_layout(&obj.desc);
+    // SAFETY: `layout_out` is non-null.
+    unsafe { *layout_out = layout };
+    S_OK
+}
+
+unsafe extern "win64" fn xg_get_resource_size_bytes(this: *mut c_void) -> u64 {
+    let obj = unsafe { &*(this as *const XGTextureComputerObject) };
+    compute_xg_layout(&obj.desc).size_bytes
+}
+
+unsafe extern "win64" fn xg_get_resource_base_alignment_bytes(this: *mut c_void) -> u64 {
+    let obj = unsafe { &*(this as *const XGTextureComputerObject) };
+    obj.desc.alignment.max(65_536)
+}
+
+unsafe extern "win64" fn xg_get_mip_level_offset_bytes(
+    this: *mut c_void,
+    _plane: u32,
+    mip: u32,
+) -> u64 {
+    let obj = unsafe { &*(this as *const XGTextureComputerObject) };
+    let layout = compute_xg_layout(&obj.desc);
+    layout
+        .mip_offset_bytes
+        .get(mip as usize)
+        .copied()
+        .unwrap_or(0)
 }
 
 unsafe extern "win64" fn xg_get_texel_element_offset_bytes(
     this: *mut c_void,
     _plane: u32,
-    _mip: u32,
+    mip: u32,
     x: u64,
     y: u64,
     z: u32,
@@ -1090,35 +1219,72 @@ unsafe extern "win64" fn xg_get_texel_element_offset_bytes(
 ) -> u64 {
     let obj = unsafe { &*(this as *const XGTextureComputerObject) };
     let d = &obj.desc;
-    let bpe = u64::from(d.bytes_per_element.max(4));
-    let pitch = align_up_u64(u64::from(d.width.max(1)) * bpe, 256);
-    let slice = pitch * u64::from(d.height.max(1));
+    let layout = compute_xg_layout(d);
+    let mip_base = layout
+        .mip_offset_bytes
+        .get(mip as usize)
+        .copied()
+        .unwrap_or(0);
+    let bpe = 4u64;
+    let mw = (d.width.max(1) >> mip).max(1);
+    let mh = (u64::from(d.height.max(1)) >> mip).max(1);
+    let pitch = align_up_u64(mw * bpe, 256);
+    let slice = pitch * mh;
     if d.tile_mode == 0 {
-        u64::from(z) * slice + y * pitch + x * bpe
+        mip_base + u64::from(z) * slice + y * pitch + x * bpe
     } else {
-        // Clean-room 8x8 micro-tile offset
         let tile_x = x / 8;
         let tile_y = y / 8;
         let in_x = x % 8;
         let in_y = y % 8;
-        let tiles_per_row = align_up_u64(u64::from(d.width.max(1)), 8) / 8;
+        let tiles_per_row = align_up_u64(mw, 8) / 8;
         let tile_bytes = 64 * bpe;
         let tile_idx = tile_y * tiles_per_row + tile_x;
-        u64::from(z) * slice + tile_idx * tile_bytes + (in_y * 8 + in_x) * bpe
+        mip_base + u64::from(z) * slice + tile_idx * tile_bytes + (in_y * 8 + in_x) * bpe
     }
 }
 
-static XG_COMPUTER_VTBL: IXGTextureComputerVtbl = IXGTextureComputerVtbl {
+unsafe extern "win64" fn xg_get_texel_coordinate(
+    _this: *mut c_void,
+    _offset: u64,
+    _plane: *mut u32,
+    _mip: *mut u32,
+    _x: *mut u64,
+    _y: *mut u64,
+    _z: *mut u32,
+    _sample: *mut u32,
+) -> i32 {
+    E_NOTIMPL
+}
+
+unsafe extern "win64" fn xg_copy_subresource(
+    _this: *mut c_void,
+    _dst: *mut c_void,
+    _subresource: u32,
+    _row_pitch: u32,
+    _src: *const c_void,
+    _src_row_pitch: u32,
+    _src_slice_pitch: u32,
+) -> i32 {
+    E_NOTIMPL
+}
+
+static XG_COMPUTER_VTBL: IXGTextureAddressComputerVtbl = IXGTextureAddressComputerVtbl {
     query_interface: xg_query_interface,
     add_ref: xg_add_ref,
     release: xg_release,
+    get_resource_layout: xg_get_resource_layout,
     get_resource_size_bytes: xg_get_resource_size_bytes,
     get_resource_base_alignment_bytes: xg_get_resource_base_alignment_bytes,
+    get_mip_level_offset_bytes: xg_get_mip_level_offset_bytes,
     get_texel_element_offset_bytes: xg_get_texel_element_offset_bytes,
+    get_texel_coordinate: xg_get_texel_coordinate,
+    copy_into_subresource: xg_copy_subresource,
+    copy_from_subresource: xg_copy_subresource,
 };
 
 unsafe extern "win64" fn win64_xg_create_texture_computer(
-    desc: *const XGTextureAddressDesc,
+    desc: *const XGResourceDesc,
     computer: *mut *mut c_void,
 ) -> i32 {
     if desc.is_null() || computer.is_null() {

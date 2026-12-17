@@ -467,6 +467,124 @@ unsafe extern "win64" fn win64_get_stream_buffer_pointers(
 
 // --- Clean-room Win64 `va_list` printf / wprintf / sscanf / swscanf ---
 
+fn truncate_utf8_safe(s: &str, max_bytes: usize) -> String {
+    if max_bytes >= s.len() {
+        return s.to_string();
+    }
+    let mut end = 0usize;
+    for (idx, ch) in s.char_indices() {
+        let next = idx + ch.len_utf8();
+        if next > max_bytes {
+            break;
+        }
+        end = next;
+    }
+    s[..end].to_string()
+}
+
+fn format_exp_2digit(val: f64, prec: usize, upper: bool, alt_form: bool) -> String {
+    let raw = if upper {
+        format!("{val:.prec$E}")
+    } else {
+        format!("{val:.prec$e}")
+    };
+    let e_ch = if upper { 'E' } else { 'e' };
+    if let Some((mant, exp_str)) = raw.split_once(e_ch) {
+        let exp: i32 = exp_str.parse().unwrap_or(0);
+        let mut mant_s = mant.to_string();
+        if alt_form && !mant_s.contains('.') {
+            mant_s.push('.');
+        }
+        if exp < 0 {
+            format!("{mant_s}{e_ch}-{:02}", exp.unsigned_abs())
+        } else {
+            format!("{mant_s}{e_ch}+{exp:02}")
+        }
+    } else {
+        raw
+    }
+}
+
+fn strip_trailing_zeros_decimal(s: &mut String, keep_dot: bool) {
+    if let Some(dot_idx) = s.find('.') {
+        while s.ends_with('0') {
+            s.pop();
+        }
+        if !keep_dot && s.len() == dot_idx + 1 {
+            s.pop();
+        }
+    }
+}
+
+fn format_float_c(abs_val: f64, spec: u8, prec: usize, alt_form: bool) -> String {
+    match spec {
+        b'f' | b'F' => {
+            let mut s = format!("{abs_val:.prec$}");
+            if alt_form && !s.contains('.') {
+                s.push('.');
+            }
+            s
+        }
+        b'e' | b'E' => format_exp_2digit(abs_val, prec, spec == b'E', alt_form),
+        b'g' | b'G' => {
+            let p = prec.max(1);
+            let exp = if abs_val == 0.0 {
+                0
+            } else {
+                abs_val.log10().floor() as i32
+            };
+            if exp < -4 || exp >= p as i32 {
+                let mut s = format_exp_2digit(abs_val, p - 1, spec == b'G', alt_form);
+                if !alt_form {
+                    let e_ch = if spec == b'G' { 'E' } else { 'e' };
+                    if let Some((mant, exp_part)) = s.split_once(e_ch) {
+                        let mut m = mant.to_string();
+                        strip_trailing_zeros_decimal(&mut m, false);
+                        s = format!("{m}{e_ch}{exp_part}");
+                    }
+                }
+                s
+            } else {
+                let frac_prec = ((p as i32) - 1 - exp).max(0) as usize;
+                let mut s = format!("{abs_val:.frac_prec$}");
+                if alt_form && !s.contains('.') {
+                    s.push('.');
+                }
+                if !alt_form {
+                    strip_trailing_zeros_decimal(&mut s, false);
+                }
+                s
+            }
+        }
+        b'a' | b'A' => {
+            let bits = abs_val.to_bits();
+            let mant = bits & ((1u64 << 52) - 1);
+            let exp_bits = ((bits >> 52) & 0x7FF) as i32;
+            let (lead, exp) = if exp_bits == 0 {
+                if mant == 0 { (0, 0) } else { (0, -1022) }
+            } else {
+                (1, exp_bits - 1023)
+            };
+            let upper = spec == b'A';
+            let mut hex_frac = format!("{mant:013x}");
+            while hex_frac.ends_with('0') && hex_frac.len() > 1 {
+                hex_frac.pop();
+            }
+            if upper {
+                hex_frac = hex_frac.to_ascii_uppercase();
+            }
+            let p_ch = if upper { 'P' } else { 'p' };
+            let x_prefix = if upper { "0X" } else { "0x" };
+            let sign_c = if exp < 0 { '-' } else { '+' };
+            format!(
+                "{x_prefix}{lead}.{hex_frac}{p_ch}{sign_c}{}",
+                exp.unsigned_abs()
+            )
+        }
+        _ => format!("{abs_val:.prec$}"),
+    }
+}
+
 unsafe fn format_printf_args(fmt: &str, mut args: *const usize) -> String {
     let bytes = fmt.as_bytes();
     let mut out = String::new();
@@ -504,13 +622,14 @@ unsafe fn format_printf_args(fmt: &str, mut args: *const usize) -> String {
         let mut zero_pad = false;
         let mut plus_sign = false;
         let mut space_sign = false;
+        let mut alt_form = false;
         while i < bytes.len() {
             match bytes[i] {
                 b'-' => left_align = true,
                 b'0' => zero_pad = true,
                 b'+' => plus_sign = true,
                 b' ' => space_sign = true,
-                b'#' => {}
+                b'#' => alt_form = true,
                 _ => break,
             }
             i += 1;
@@ -594,7 +713,8 @@ unsafe fn format_printf_args(fmt: &str, mut args: *const usize) -> String {
         let spec = bytes[i];
         i += 1;
 
-        let formatted = match spec {
+        let mut prefix = String::new();
+        let body = match spec {
             b'd' | b'i' => {
                 let raw = next_arg();
                 let val: i64 = if is_long_long {
@@ -603,13 +723,22 @@ unsafe fn format_printf_args(fmt: &str, mut args: *const usize) -> String {
                     (raw as i32) as i64
                 };
                 if val < 0 {
-                    format!("-{}", val.unsigned_abs())
+                    prefix.push('-');
                 } else if plus_sign {
-                    format!("+{val}")
+                    prefix.push('+');
                 } else if space_sign {
-                    format!(" {val}")
+                    prefix.push(' ');
+                }
+                if val == 0 && precision == Some(0) {
+                    String::new()
                 } else {
-                    format!("{val}")
+                    let mut s = format!("{}", val.unsigned_abs());
+                    if let Some(p) = precision
+                        && p > s.len()
+                    {
+                        s = format!("{}{s}", "0".repeat(p - s.len()));
+                    }
+                    s
                 }
             }
             b'u' => {
@@ -619,25 +748,43 @@ unsafe fn format_printf_args(fmt: &str, mut args: *const usize) -> String {
                 } else {
                     (raw as u32) as u64
                 };
-                format!("{val}")
+                if val == 0 && precision == Some(0) {
+                    String::new()
+                } else {
+                    let mut s = format!("{val}");
+                    if let Some(p) = precision
+                        && p > s.len()
+                    {
+                        s = format!("{}{s}", "0".repeat(p - s.len()));
+                    }
+                    s
+                }
             }
-            b'x' => {
+            b'x' | b'X' => {
                 let raw = next_arg();
                 let val: u64 = if is_long_long {
                     raw as u64
                 } else {
                     (raw as u32) as u64
                 };
-                format!("{val:x}")
-            }
-            b'X' => {
-                let raw = next_arg();
-                let val: u64 = if is_long_long {
-                    raw as u64
+                if alt_form && val != 0 {
+                    prefix.push_str(if spec == b'X' { "0X" } else { "0x" });
+                }
+                if val == 0 && precision == Some(0) {
+                    String::new()
                 } else {
-                    (raw as u32) as u64
-                };
-                format!("{val:X}")
+                    let mut s = if spec == b'X' {
+                        format!("{val:X}")
+                    } else {
+                        format!("{val:x}")
+                    };
+                    if let Some(p) = precision
+                        && p > s.len()
+                    {
+                        s = format!("{}{s}", "0".repeat(p - s.len()));
+                    }
+                    s
+                }
             }
             b'o' => {
                 let raw = next_arg();
@@ -646,7 +793,24 @@ unsafe fn format_printf_args(fmt: &str, mut args: *const usize) -> String {
                 } else {
                     (raw as u32) as u64
                 };
-                format!("{val:o}")
+                if val == 0 && precision == Some(0) {
+                    if alt_form {
+                        "0".to_string()
+                    } else {
+                        String::new()
+                    }
+                } else {
+                    let mut s = format!("{val:o}");
+                    if alt_form && !s.starts_with('0') {
+                        s.insert(0, '0');
+                    }
+                    if let Some(p) = precision
+                        && p > s.len()
+                    {
+                        s = format!("{}{s}", "0".repeat(p - s.len()));
+                    }
+                    s
+                }
             }
             b'p' => {
                 let raw = next_arg();
@@ -660,28 +824,56 @@ unsafe fn format_printf_args(fmt: &str, mut args: *const usize) -> String {
             b's' | b'S' => {
                 let ptr = next_arg();
                 if ptr == 0 {
-                    "(null)".to_string()
+                    let mut s = "(null)".to_string();
+                    if let Some(p) = precision {
+                        s = truncate_utf8_safe(&s, p);
+                    }
+                    s
                 } else if (spec == b's' && is_wide_mod) || (spec == b'S' && !is_wide_mod) {
                     // SAFETY: caller guarantees valid wide string pointer.
-                    let mut s = unsafe { read_wstr(ptr as *const u16) };
+                    let s = unsafe { read_wstr(ptr as *const u16) };
                     if let Some(p) = precision {
-                        s.truncate(p);
+                        truncate_utf8_safe(&s, p)
+                    } else {
+                        s
                     }
-                    s
                 } else {
                     // SAFETY: caller guarantees valid C string pointer.
-                    let mut s = unsafe { read_cstr(ptr as *const u8) };
+                    let s = unsafe { read_cstr(ptr as *const u8) };
                     if let Some(p) = precision {
-                        s.truncate(p);
+                        truncate_utf8_safe(&s, p)
+                    } else {
+                        s
                     }
-                    s
                 }
             }
-            b'f' | b'F' | b'g' | b'G' | b'e' | b'E' => {
+            b'f' | b'F' | b'e' | b'E' | b'g' | b'G' | b'a' | b'A' => {
                 let raw = next_arg() as u64;
                 let val = f64::from_bits(raw);
+                if val.is_sign_negative() && !val.is_nan() {
+                    prefix.push('-');
+                } else if plus_sign && !val.is_nan() {
+                    prefix.push('+');
+                } else if space_sign && !val.is_nan() {
+                    prefix.push(' ');
+                }
+                let abs_val = val.abs();
                 let prec = precision.unwrap_or(6);
-                format!("{val:.prec$}")
+                if abs_val.is_nan() {
+                    if spec.is_ascii_uppercase() {
+                        "NAN".to_string()
+                    } else {
+                        "nan".to_string()
+                    }
+                } else if abs_val.is_infinite() {
+                    if spec.is_ascii_uppercase() {
+                        "INF".to_string()
+                    } else {
+                        "inf".to_string()
+                    }
+                } else {
+                    format_float_c(abs_val, spec, prec, alt_form)
+                }
             }
             b'n' => {
                 let ptr = next_arg() as *mut i32;
@@ -694,22 +886,31 @@ unsafe fn format_printf_args(fmt: &str, mut args: *const usize) -> String {
             other => format!("%{}", other as char),
         };
 
-        if width > formatted.len() {
-            let pad = width - formatted.len();
-            let pad_char = if zero_pad && !left_align { '0' } else { ' ' };
+        let total_len = prefix.len() + body.len();
+        if width > total_len {
+            let pad = width - total_len;
             if left_align {
-                out.push_str(&formatted);
+                out.push_str(&prefix);
+                out.push_str(&body);
                 for _ in 0..pad {
                     out.push(' ');
                 }
+            } else if zero_pad && precision.is_none() {
+                out.push_str(&prefix);
+                for _ in 0..pad {
+                    out.push('0');
+                }
+                out.push_str(&body);
             } else {
                 for _ in 0..pad {
-                    out.push(pad_char);
+                    out.push(' ');
                 }
-                out.push_str(&formatted);
+                out.push_str(&prefix);
+                out.push_str(&body);
             }
         } else {
-            out.push_str(&formatted);
+            out.push_str(&prefix);
+            out.push_str(&body);
         }
     }
 
@@ -952,7 +1153,9 @@ unsafe fn scan_inputs(input: &str, fmt: &str, mut args: *const usize) -> i32 {
         match spec {
             b'd' | b'i' | b'u' | b'x' | b'X' => {
                 let start = ii;
+                let mut neg = false;
                 if ii < in_bytes.len() && (in_bytes[ii] == b'-' || in_bytes[ii] == b'+') {
+                    neg = in_bytes[ii] == b'-';
                     ii += 1;
                 }
                 let radix = if spec == b'x' || spec == b'X' {
@@ -963,6 +1166,18 @@ unsafe fn scan_inputs(input: &str, fmt: &str, mut args: *const usize) -> i32 {
                         ii += 2;
                     }
                     16
+                } else if spec == b'i' {
+                    if ii + 1 < in_bytes.len()
+                        && in_bytes[ii] == b'0'
+                        && (in_bytes[ii + 1] == b'x' || in_bytes[ii + 1] == b'X')
+                    {
+                        ii += 2;
+                        16
+                    } else if ii < in_bytes.len() && in_bytes[ii] == b'0' {
+                        8
+                    } else {
+                        10
+                    }
                 } else {
                     10
                 };
@@ -974,35 +1189,33 @@ unsafe fn scan_inputs(input: &str, fmt: &str, mut args: *const usize) -> i32 {
                     break;
                 }
                 if !suppress {
-                    let s = std::str::from_utf8(&in_bytes[start..ii]).unwrap_or("0");
+                    let digits = std::str::from_utf8(&in_bytes[digit_start..ii]).unwrap_or("0");
                     let ptr = next_arg();
                     if ptr != 0 {
+                        let mag = u64::from_str_radix(digits, radix).unwrap_or(0);
+                        let val_u64 = if neg { mag.wrapping_neg() } else { mag };
                         if spec == b'u' || spec == b'x' || spec == b'X' {
-                            let val = u64::from_str_radix(
-                                s.trim_start_matches("0x").trim_start_matches("0X"),
-                                radix,
-                            )
-                            .unwrap_or(0);
                             if is_long_long {
                                 // SAFETY: caller guarantees writable `u64*`.
-                                unsafe { *(ptr as *mut u64) = val };
+                                unsafe { *(ptr as *mut u64) = val_u64 };
                             } else {
                                 // SAFETY: caller guarantees writable `u32*`.
-                                unsafe { *(ptr as *mut u32) = val as u32 };
+                                unsafe { *(ptr as *mut u32) = val_u64 as u32 };
                             }
                         } else {
-                            let val = s.parse::<i64>().unwrap_or(0);
+                            let val_i64 = val_u64 as i64;
                             if is_long_long {
                                 // SAFETY: caller guarantees writable `i64*`.
-                                unsafe { *(ptr as *mut i64) = val };
+                                unsafe { *(ptr as *mut i64) = val_i64 };
                             } else {
                                 // SAFETY: caller guarantees writable `i32*`.
-                                unsafe { *(ptr as *mut i32) = val as i32 };
+                                unsafe { *(ptr as *mut i32) = val_i64 as i32 };
                             }
                         }
                         assigned += 1;
                     }
                 }
+                let _ = start;
             }
             b's' => {
                 let start = ii;

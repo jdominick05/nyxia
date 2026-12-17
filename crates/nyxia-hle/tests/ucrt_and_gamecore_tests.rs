@@ -3,7 +3,9 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use nyxia_hle::gamecore::{GameInputGamepadState, XGTextureAddressDesc, XMemWorkingSetStatistics};
+use nyxia_hle::gamecore::{
+    GameInputGamepadState, XGResourceDesc, XGResourceLayout, XMemWorkingSetStatistics,
+};
 use nyxia_hle::pe::{
     IMAGE_DIRECTORY_ENTRY_IMPORT, IMAGE_FILE_MACHINE_AMD64, IMAGE_NT_OPTIONAL_HDR64_MAGIC,
     IMAGE_SCN_MEM_READ, IMAGE_SCN_MEM_WRITE, ImportSymbol,
@@ -704,6 +706,68 @@ fn ucrt_stdio_vfs_and_gamecore_xmem_gameinput_xcrdapi_d3d12_xg_work_end_to_end()
         );
         assert_eq!(n, 9);
         assert_eq!(&pbuf[..9], b"Nyxia #57");
+
+        // Verify %e, %g, %05d negative, %#x, and multibyte %.1s without panic
+        let utf8_mb = "éabc\0".as_ptr() as usize;
+        let f_args = [
+            1234.5_f64.to_bits() as usize,
+            0.005_f64.to_bits() as usize,
+            (-42i32) as usize,
+            0xABusize,
+            utf8_mb,
+        ];
+        let mut fbuf = [0u8; 128];
+        let fn_len = vsprintf_fn(
+            0,
+            fbuf.as_mut_ptr(),
+            fbuf.len(),
+            b"%.2e %g %05d %#x %.1s\0".as_ptr(),
+            0,
+            f_args.as_ptr(),
+        );
+        let rendered = std::str::from_utf8(&fbuf[..fn_len as usize]).unwrap();
+        assert_eq!(rendered, "1.23e+03 0.005 -0042 0xab ");
+
+        // Verify %i base detection in vsscanf
+        let vsscanf_fn: unsafe extern "win64" fn(
+            u64,
+            *const u8,
+            usize,
+            *const u8,
+            usize,
+            *const usize,
+        ) -> i32 = std::mem::transmute(resolve("ucrtbase", "__stdio_common_vsscanf"));
+        let mut out_hex = 0i32;
+        let mut out_oct = 0i32;
+        let scan_args = [(&raw mut out_hex) as usize, (&raw mut out_oct) as usize];
+        let scanned = vsscanf_fn(
+            0,
+            b"0x2A 012\0".as_ptr(),
+            usize::MAX,
+            b"%i %i\0".as_ptr(),
+            0,
+            scan_args.as_ptr(),
+        );
+        assert_eq!(scanned, 2);
+        assert_eq!(out_hex, 42);
+        assert_eq!(out_oct, 10);
+    }
+
+    // VirtualQueryEx & GetLogicalProcessorInformation
+    let vqe_fn: unsafe extern "win64" fn(usize, usize, *mut usize, usize) -> usize =
+        unsafe { std::mem::transmute(resolve("kernelbase", "VirtualQueryEx")) };
+    let glpi_fn: unsafe extern "win64" fn(*mut u8, *mut u32) -> i32 =
+        unsafe { std::mem::transmute(resolve("kernelbase", "GetLogicalProcessorInformation")) };
+    unsafe {
+        let mut mbi = [0usize; 6];
+        assert_eq!(vqe_fn(usize::MAX, 0x1234, mbi.as_mut_ptr(), 48), 48);
+        assert_eq!(mbi[4], 0x1000 | (0x04 << 32));
+
+        let mut req_len = 0u32;
+        assert_eq!(glpi_fn(std::ptr::null_mut(), &mut req_len), 0);
+        assert!(req_len >= 32);
+        let mut lpi_buf = vec![0u8; req_len as usize];
+        assert_eq!(glpi_fn(lpi_buf.as_mut_ptr(), &mut req_len), 1);
     }
 
     // gameinput.dll Ordinal(#1) -> IGameInput -> GetCurrentReading -> GetGamepadState
@@ -724,6 +788,17 @@ fn ucrt_stdio_vfs_and_gamecore_xmem_gameinput_xcrdapi_d3d12_xg_work_end_to_end()
         let release_gi: unsafe extern "win64" fn(*mut c_void) -> u32 =
             std::mem::transmute(*vtbl.add(2));
 
+        let unregister_cb: unsafe extern "win64" fn(*mut c_void, u64, u64) -> bool =
+            std::mem::transmute(*vtbl.add(13));
+        let create_disp: unsafe extern "win64" fn(*mut c_void, *mut *mut c_void) -> i32 =
+            std::mem::transmute(*vtbl.add(14));
+        let set_focus: unsafe extern "win64" fn(*mut c_void, u32) =
+            std::mem::transmute(*vtbl.add(21));
+        assert!(!unregister_cb(gi_ptr, 999, 0));
+        let mut disp_ptr: *mut c_void = std::ptr::null_mut();
+        assert_ne!(create_disp(gi_ptr, &mut disp_ptr), 0);
+        set_focus(gi_ptr, 1);
+
         let mut reading_ptr: *mut c_void = std::ptr::null_mut();
         assert_eq!(
             get_reading(gi_ptr, 0x0008_0000, std::ptr::null_mut(), &mut reading_ptr),
@@ -733,10 +808,16 @@ fn ucrt_stdio_vfs_and_gamecore_xmem_gameinput_xcrdapi_d3d12_xg_work_end_to_end()
         let r_vtbl = *(reading_ptr as *const *const usize);
         let get_gp: unsafe extern "win64" fn(*mut c_void, *mut GameInputGamepadState) -> bool =
             std::mem::transmute(*r_vtbl.add(22));
+        let get_wheel: unsafe extern "win64" fn(*mut c_void, *mut u8) -> bool =
+            std::mem::transmute(*r_vtbl.add(23));
+        let get_ui: unsafe extern "win64" fn(*mut c_void, *mut u8) -> bool =
+            std::mem::transmute(*r_vtbl.add(24));
         let release_r: unsafe extern "win64" fn(*mut c_void) -> u32 =
             std::mem::transmute(*r_vtbl.add(2));
         let mut gp = GameInputGamepadState::default();
         assert!(get_gp(reading_ptr, &mut gp));
+        assert!(!get_wheel(reading_ptr, std::ptr::null_mut()));
+        assert!(!get_ui(reading_ptr, std::ptr::null_mut()));
         assert_eq!(gp.buttons, 0x0000_0004); // GameInputGamepadA
         assert!((gp.left_trigger - 1.0).abs() < 1e-3);
         assert_eq!(release_r(reading_ptr), 0);
@@ -786,7 +867,7 @@ fn ucrt_stdio_vfs_and_gamecore_xmem_gameinput_xcrdapi_d3d12_xg_work_end_to_end()
     // d3d12_xs & xg_xs
     let ser_rs: unsafe extern "win64" fn(*const c_void, *mut *mut c_void, *mut *mut c_void) -> i32 =
         unsafe { std::mem::transmute(resolve("d3d12_xs", "D3D12SerializeVersionedRootSignature")) };
-    let xg_create: unsafe extern "win64" fn(*const XGTextureAddressDesc, *mut *mut c_void) -> i32 =
+    let xg_create: unsafe extern "win64" fn(*const XGResourceDesc, *mut *mut c_void) -> i32 =
         unsafe { std::mem::transmute(resolve("xg_xs", "XGCreateTextureComputer")) };
     let xg_swizzle: unsafe extern "win64" fn(u32, u32, u32, u32) -> u32 =
         unsafe { std::mem::transmute(resolve("xg_xs", "XGSuggestSwizzleMode")) };
@@ -810,22 +891,33 @@ fn ucrt_stdio_vfs_and_gamecore_xmem_gameinput_xcrdapi_d3d12_xg_work_end_to_end()
         assert_eq!(get_size(blob), 32);
         assert_eq!(release_b(blob), 0);
 
-        let desc = XGTextureAddressDesc {
+        let desc = XGResourceDesc {
+            dimension: 4,
+            _pad0: 0,
+            alignment: 65_536,
             width: 256,
             height: 256,
-            depth: 1,
+            depth_or_array_size: 1,
             mip_levels: 1,
-            bytes_per_element: 4,
+            format: 28,
+            sample_count: 1,
+            sample_quality: 0,
             tile_mode: 1,
+            misc_flags: 0,
         };
         let mut comp: *mut c_void = std::ptr::null_mut();
         assert_eq!(xg_create(&desc, &mut comp), 0);
         let c_vtbl = *(comp as *const *const usize);
-        let get_res_size: unsafe extern "win64" fn(*mut c_void) -> u64 =
+        let get_layout: unsafe extern "win64" fn(*mut c_void, *mut XGResourceLayout) -> i32 =
             std::mem::transmute(*c_vtbl.add(3));
+        let get_res_size: unsafe extern "win64" fn(*mut c_void) -> u64 =
+            std::mem::transmute(*c_vtbl.add(4));
         let release_c: unsafe extern "win64" fn(*mut c_void) -> u32 =
             std::mem::transmute(*c_vtbl.add(2));
-        assert!(get_res_size(comp) >= 256 * 256 * 4);
+        let mut layout = XGResourceLayout::default();
+        assert_eq!(get_layout(comp, &mut layout), 0);
+        assert!(layout.size_bytes >= 256 * 256 * 4);
+        assert_eq!(get_res_size(comp), layout.size_bytes);
         assert_eq!(release_c(comp), 0);
         assert_eq!(xg_swizzle(256, 256, 0, 0), 1);
     }

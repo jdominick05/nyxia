@@ -767,7 +767,7 @@ unsafe extern "win64" fn win64_virtual_query_ex(
         *lp_buffer.add(1) = page_base; // AllocationBase
         *lp_buffer.add(2) = 0x04; // AllocationProtect = PAGE_READWRITE (u32) + pad
         *lp_buffer.add(3) = 0x1000; // RegionSize
-        *lp_buffer.add(4) = 0x1000; // State = MEM_COMMIT | Protect = PAGE_READWRITE
+        *lp_buffer.add(4) = 0x1000 | (0x04 << 32); // State = MEM_COMMIT, Protect = PAGE_READWRITE
         *lp_buffer.add(5) = 0x0002_0000; // Type = MEM_PRIVATE
     }
     MBI_SIZE
@@ -795,16 +795,45 @@ unsafe extern "win64" fn win64_global_memory_status_ex(lp_buffer: *mut MEMORYSTA
     1
 }
 
+/// Win64 `SYSTEM_LOGICAL_PROCESSOR_INFORMATION` (`#[repr(C)]`, 32 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct SystemLogicalProcessorInformation {
+    processor_mask: usize,
+    relationship: u32,
+    _pad: u32,
+    data: [u64; 2],
+}
+
 unsafe extern "win64" fn win64_get_logical_processor_information(
-    _buffer: *mut u8,
+    buffer: *mut u8,
     returned_length: *mut u32,
 ) -> i32 {
-    if !returned_length.is_null() {
-        // SAFETY: `returned_length` is non-null.
-        unsafe { *returned_length = 0 };
+    if returned_length.is_null() {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
     }
-    set_last_error(ERROR_INSUFFICIENT_BUFFER);
-    0
+    let required = std::mem::size_of::<SystemLogicalProcessorInformation>() as u32;
+    // SAFETY: `returned_length` is non-null.
+    let provided = unsafe { *returned_length };
+    // SAFETY: `returned_length` is non-null.
+    unsafe { *returned_length = required };
+    if buffer.is_null() || provided < required {
+        set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        return 0;
+    }
+    let info = SystemLogicalProcessorInformation {
+        processor_mask: 0xFF,
+        relationship: 0, // RelationProcessorCore
+        _pad: 0,
+        data: [1, 0], // Flags = LTP_PC_SMT
+    };
+    // SAFETY: `buffer` is non-null and `provided >= required`.
+    unsafe {
+        std::ptr::write_unaligned(buffer.cast::<SystemLogicalProcessorInformation>(), info);
+    }
+    set_last_error(ERROR_SUCCESS);
+    1
 }
 
 // --- Sync ---
