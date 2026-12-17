@@ -2052,7 +2052,7 @@ dependencies = [
 
 [[package]]
 name = "nyxia-app"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "anyhow",
  "arboard",
@@ -2076,7 +2076,7 @@ dependencies = [
 
 [[package]]
 name = "nyxia-d3d12"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "blake3",
  "gantry-host",
@@ -2087,7 +2087,7 @@ dependencies = [
 
 [[package]]
 name = "nyxia-hle"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "nyxia-os",
  "nyxia-vfs",
@@ -2096,7 +2096,7 @@ dependencies = [
 
 [[package]]
 name = "nyxia-os"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "libc",
  "thiserror 2.0.21",
@@ -2105,7 +2105,7 @@ dependencies = [
 
 [[package]]
 name = "nyxia-pack"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -2114,7 +2114,7 @@ dependencies = [
 
 [[package]]
 name = "nyxia-vfs"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "blake3",
  "thiserror 2.0.21",

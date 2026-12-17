@@ -77,6 +77,15 @@ pub struct NyxiaConfig {
     /// Interactive viewport frame-pacing mode.
     #[serde(default)]
     pub frame_cap_mode: FrameCapMode,
+    /// Automatically check GitHub Releases for updates on GUI startup.
+    #[serde(default = "default_true")]
+    pub check_updates_on_startup: bool,
+    /// Include pre-release builds (alpha/beta) when checking for updates.
+    #[serde(default = "default_true")]
+    pub include_prereleases: bool,
+    /// Release tag dismissed from the top update reminder banner.
+    #[serde(default)]
+    pub dismissed_update_tag: Option<String>,
 }
 
 impl Default for NyxiaConfig {
@@ -99,6 +108,9 @@ impl Default for NyxiaConfig {
             upscaler_sharpness: default_sharpness(),
             frame_gen_enabled: false,
             frame_cap_mode: FrameCapMode::default(),
+            check_updates_on_startup: true,
+            include_prereleases: true,
+            dismissed_update_tag: None,
         }
     }
 }
@@ -119,6 +131,11 @@ impl NyxiaConfig {
         } else {
             self.upscaler_sharpness = self.upscaler_sharpness.clamp(0.0, 1.0);
         }
+        self.dismissed_update_tag = self
+            .dismissed_update_tag
+            .take()
+            .map(|tag| tag.trim().to_string())
+            .filter(|tag| !tag.is_empty());
     }
 }
 
@@ -270,6 +287,9 @@ mod tests {
             upscaler_sharpness: 0.5,
             frame_gen_enabled: true,
             frame_cap_mode: FrameCapMode::Fps120,
+            check_updates_on_startup: false,
+            include_prereleases: false,
+            dismissed_update_tag: Some("v0.2.0-alpha.1".to_string()),
         };
         save_config(&path, &cfg).expect("save config");
         let (loaded, status) = load_config(&path);
@@ -283,7 +303,8 @@ mod tests {
         let raw = r#"{
             "unknown_future_key": 42,
             "default_chunk_kib": 999,
-            "default_zstd_level": 99
+            "default_zstd_level": 99,
+            "dismissed_update_tag": "   "
         }"#;
         let mut cfg: NyxiaConfig = serde_json::from_str(raw).expect("parse partial json");
         cfg.normalize();
@@ -291,6 +312,9 @@ mod tests {
         assert_eq!(cfg.theme, ThemeId::EmeraldDark);
         assert!(cfg.library_files.is_empty());
         assert!(cfg.allow_online_art);
+        assert!(cfg.check_updates_on_startup);
+        assert!(cfg.include_prereleases);
+        assert_eq!(cfg.dismissed_update_tag, None);
         assert_eq!(cfg.default_chunk_kib, 128);
         assert_eq!(cfg.default_zstd_level, 19);
         assert!(cfg.default_threads >= 1);

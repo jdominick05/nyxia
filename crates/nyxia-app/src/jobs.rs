@@ -16,6 +16,7 @@ use crate::library::{
     scan_library_sources_with_progress,
 };
 use crate::smoke::{self, SmokeReport, VulkanDeviceSummary};
+use crate::updater::{UpdateCheckOutcome, check_for_updates_blocking};
 
 /// Kind of background `.szvd` job.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -145,6 +146,7 @@ enum AuxEvent {
     ArtBatchFinished {
         summary: String,
     },
+    UpdateChecked(Result<UpdateCheckOutcome, String>),
 }
 
 /// Returned updates from polling background workers.
@@ -156,6 +158,7 @@ pub struct PollResults {
     pub library_scanned: Option<ScanResult>,
     pub art_ready: Vec<(PathBuf, DecodedArt)>,
     pub art_batch_done: Option<String>,
+    pub update_checked: Option<Result<UpdateCheckOutcome, String>>,
 }
 
 /// Owns background `.szvd` jobs and non-blocking GPU/library/artwork workers.
@@ -198,6 +201,16 @@ impl JobManager {
     #[must_use]
     pub fn is_art_fetching(&self) -> bool {
         self.active_art_fetch.is_some()
+    }
+
+    /// Spawn a background thread to check GitHub Releases for a newer version.
+    pub fn check_updates_async(&mut self, include_prereleases: bool) {
+        let (tx, rx) = mpsc::channel();
+        self.aux_rx.push(rx);
+        thread::spawn(move || {
+            let result = check_for_updates_blocking(include_prereleases);
+            let _ = tx.send(AuxEvent::UpdateChecked(result));
+        });
     }
 
     /// Request cancellation of the active `.szvd` job, if any.
@@ -559,6 +572,10 @@ impl JobManager {
                     AuxEvent::ArtBatchFinished { summary } => {
                         results.art_batch_done = Some(summary);
                         self.active_art_fetch = None;
+                        keep = false;
+                    }
+                    AuxEvent::UpdateChecked(result) => {
+                        results.update_checked = Some(result);
                         keep = false;
                     }
                 }
