@@ -7,13 +7,12 @@ use std::sync::{Arc, Mutex};
 use nyxia_hle::dstorage::{
     ByHandleFileInformation, DSTORAGE_REQUEST_DESTINATION_MEMORY, DSTORAGE_REQUEST_SOURCE_MEMORY,
     DStorageDestination, DStorageDestinationMemory, DStorageErrorRecord, DStoragePriorityStats,
-    DStorageQueueDesc, DStorageQueueDesc1, DStorageQueueDescXbox, DStorageQueueInfo,
-    DStorageQueueInfo1, DStorageQueueInfoXbox, DStorageRequest, DStorageRequestOptions,
-    DStorageSource, DStorageSourceMemory, DStorageStats, IDStorageFactoryVtbl,
-    IDStorageFactoryX2Vtbl, IDStorageFileVtbl, IDStorageQueueVtbl, IDStorageStatusArrayVtbl,
-    IID_IDSTORAGE_FACTORY, IID_IDSTORAGE_FACTORY_X, IID_IDSTORAGE_FACTORY_X1,
-    IID_IDSTORAGE_FACTORY_X2, IID_IUNKNOWN, win64_dstorage_get_factory,
-    win64_xcrdapi_dstorage_get_factory,
+    DStorageQueueDesc, DStorageQueueDesc1, DStorageQueueDescXbox, DStorageQueueInfo1,
+    DStorageQueueInfoXbox, DStorageRequest, DStorageRequestOptions, DStorageSource,
+    DStorageSourceMemory, DStorageStats, IDStorageFactoryVtbl, IDStorageFactoryX2Vtbl,
+    IDStorageFileVtbl, IDStorageQueueX2Vtbl, IDStorageStatusArrayVtbl, IID_IDSTORAGE_FACTORY,
+    IID_IDSTORAGE_FACTORY_X, IID_IDSTORAGE_FACTORY_X1, IID_IDSTORAGE_FACTORY_X2, IID_IUNKNOWN,
+    win64_dstorage_get_factory, win64_xcrdapi_dstorage_get_factory,
 };
 use nyxia_hle::gamecore::win64_game_input_create;
 use nyxia_hle::gdk::{E_NOINTERFACE, S_OK};
@@ -248,6 +247,29 @@ fn dstorage_x_struct_layouts_and_vtbl_slots_match_headers() {
         std::mem::offset_of!(IDStorageFactoryX2Vtbl, create_queue1),
         10 * ptr_sz
     );
+
+    // Xbox IDStorageQueueX2Vtbl: 14 slots (112 bytes)
+    assert_eq!(std::mem::size_of::<IDStorageQueueX2Vtbl>(), 14 * ptr_sz);
+    assert_eq!(
+        std::mem::offset_of!(IDStorageQueueX2Vtbl, submit),
+        6 * ptr_sz
+    );
+    assert_eq!(
+        std::mem::offset_of!(IDStorageQueueX2Vtbl, get_error_event),
+        9 * ptr_sz
+    );
+    assert_eq!(
+        std::mem::offset_of!(IDStorageQueueX2Vtbl, query),
+        11 * ptr_sz
+    );
+    assert_eq!(
+        std::mem::offset_of!(IDStorageQueueX2Vtbl, enqueue_set_event),
+        12 * ptr_sz
+    );
+    assert_eq!(
+        std::mem::offset_of!(IDStorageQueueX2Vtbl, query1),
+        13 * ptr_sz
+    );
 }
 
 #[test]
@@ -394,11 +416,20 @@ fn dstorage_factory_windows_vs_xbox_dispatch_and_methods() {
             );
         }
         assert!(!queue_x_ptr.is_null());
-        let queue_x = unsafe { &*(queue_x_ptr as *const ComObject<IDStorageQueueVtbl>) };
+        let queue_x = unsafe { &*(queue_x_ptr as *const ComObject<IDStorageQueueX2Vtbl>) };
         let qx_vtbl = unsafe { &*queue_x.lp_vtbl };
         let mut info_buf = [0xAAu8; 40];
         unsafe {
-            (qx_vtbl.query)(queue_x_ptr, info_buf.as_mut_ptr() as *mut DStorageQueueInfo);
+            (qx_vtbl.query)(
+                queue_x_ptr,
+                info_buf.as_mut_ptr() as *mut DStorageQueueInfoXbox,
+            );
+            let ev1 = (qx_vtbl.get_error_event)(queue_x_ptr);
+            let ev2 = (qx_vtbl.get_error_event)(queue_x_ptr);
+            assert!(!ev1.is_null());
+            assert_eq!(ev1, ev2);
+            (qx_vtbl.enqueue_set_event)(queue_x_ptr, ev1);
+            (qx_vtbl.submit)(queue_x_ptr);
             (qx_vtbl.close)(queue_x_ptr);
             (qx_vtbl.release)(queue_x_ptr);
         }
@@ -418,7 +449,7 @@ fn dstorage_factory_windows_vs_xbox_dispatch_and_methods() {
             "Xbox Query must not write past byte 32"
         );
 
-        // CreateQueue1 creates a working queue and echoes options at +24 and counts at +32/+34.
+        // CreateQueue1: inherited Query still writes 32B DStorageQueueInfoXbox; Query1 writes 40B DStorageQueueInfo1.
         let desc1 = DStorageQueueDesc1 {
             source_type: DSTORAGE_REQUEST_SOURCE_MEMORY,
             capacity: 64,
@@ -435,27 +466,55 @@ fn dstorage_factory_windows_vs_xbox_dispatch_and_methods() {
         }
         assert!(!queue_ptr.is_null());
 
-        let queue = unsafe { &*(queue_ptr as *const ComObject<IDStorageQueueVtbl>) };
+        let queue = unsafe { &*(queue_ptr as *const ComObject<IDStorageQueueX2Vtbl>) };
         let q_vtbl = unsafe { &*queue.lp_vtbl };
 
-        let mut info1_buf = [0u8; 40];
+        let mut info1_inherited_buf = [0xBBu8; 40];
         unsafe {
-            (q_vtbl.query)(queue_ptr, info1_buf.as_mut_ptr() as *mut DStorageQueueInfo);
+            (q_vtbl.query)(
+                queue_ptr,
+                info1_inherited_buf.as_mut_ptr() as *mut DStorageQueueInfoXbox,
+            );
+        }
+        assert_eq!(
+            u16::from_le_bytes([info1_inherited_buf[24], info1_inherited_buf[25]]),
+            64,
+            "Xbox1 inherited Query empty_slot_count at +24"
+        );
+        assert_eq!(
+            u16::from_le_bytes([info1_inherited_buf[26], info1_inherited_buf[27]]),
+            64,
+            "Xbox1 inherited Query request_count_until_auto_submit at +26"
+        );
+        assert_eq!(
+            &info1_inherited_buf[32..40],
+            &[0xBBu8; 8],
+            "Xbox1 inherited Query must not write past byte 32"
+        );
+
+        let mut info1_buf = [0xCCu8; 48];
+        unsafe {
+            (q_vtbl.query1)(queue_ptr, info1_buf.as_mut_ptr() as *mut DStorageQueueInfo1);
         }
         assert_eq!(
             u64::from_le_bytes(info1_buf[24..32].try_into().unwrap()),
             0x1234_5678_9ABC_DEF0,
-            "Xbox1 Query must echo desc.options at +24"
+            "Xbox1 Query1 must echo desc.options at +24"
         );
         assert_eq!(
             u16::from_le_bytes([info1_buf[32], info1_buf[33]]),
             64,
-            "Xbox1 Query empty_slot_count at +32"
+            "Xbox1 Query1 empty_slot_count at +32"
         );
         assert_eq!(
             u16::from_le_bytes([info1_buf[34], info1_buf[35]]),
             64,
-            "Xbox1 Query request_count_until_auto_submit at +34"
+            "Xbox1 Query1 request_count_until_auto_submit at +34"
+        );
+        assert_eq!(
+            &info1_buf[40..48],
+            &[0xCCu8; 8],
+            "Xbox1 Query1 must not write past byte 40"
         );
 
         let src_buf = [0x5Au8; 16];
@@ -538,7 +597,7 @@ fn com_hle_tracing_zero_overhead_when_disabled_and_emits_when_enabled() {
                 (f_vtbl.create_queue)(factory_ptr, &desc, std::ptr::null(), &mut queue_ptr),
                 S_OK
             );
-            let q = &*(queue_ptr as *const ComObject<IDStorageQueueVtbl>);
+            let q = &*(queue_ptr as *const ComObject<IDStorageQueueX2Vtbl>);
             ((*q.lp_vtbl).submit)(queue_ptr);
             ((*q.lp_vtbl).close)(queue_ptr);
             ((*q.lp_vtbl).release)(queue_ptr);
@@ -635,8 +694,8 @@ fn com_hle_tracing_zero_overhead_when_disabled_and_emits_when_enabled() {
             ((*file.lp_vtbl).close)(file_ptr);
             ((*file.lp_vtbl).release)(file_ptr);
 
-            // IDStorageQueue methods
-            let q = &*(queue_ptr as *const ComObject<IDStorageQueueVtbl>);
+            // IDStorageQueueX / X1 / X2 methods
+            let q = &*(queue_ptr as *const ComObject<IDStorageQueueX2Vtbl>);
             let src_buf = [1u8; 4];
             let mut dst_buf = [0u8; 4];
             let req = DStorageRequest {
@@ -666,18 +725,25 @@ fn com_hle_tracing_zero_overhead_when_disabled_and_emits_when_enabled() {
             ((*q.lp_vtbl).enqueue_signal)(queue_ptr, std::ptr::null_mut(), 7);
             ((*q.lp_vtbl).enqueue_set_event)(queue_ptr, 0x100usize as *mut c_void);
             ((*q.lp_vtbl).submit)(queue_ptr);
+            let _ = ((*q.lp_vtbl).get_error_event)(queue_ptr);
             let mut err_rec = DStorageErrorRecord::default();
             ((*q.lp_vtbl).retrieve_error_record)(queue_ptr, &mut err_rec);
-            let mut q_info = DStorageQueueInfo {
-                desc: DStorageQueueDesc::default(),
+            let mut q_info_x = DStorageQueueInfoXbox {
+                desc: desc_x,
                 empty_slot_count: 0,
                 request_count_until_auto_submit: 0,
             };
-            ((*q.lp_vtbl).query)(queue_ptr, &mut q_info);
+            ((*q.lp_vtbl).query)(queue_ptr, &mut q_info_x);
             ((*q.lp_vtbl).close)(queue_ptr);
             ((*q.lp_vtbl).release)(queue_ptr);
 
-            let q1 = &*(queue1_ptr as *const ComObject<IDStorageQueueVtbl>);
+            let q1 = &*(queue1_ptr as *const ComObject<IDStorageQueueX2Vtbl>);
+            let mut q_info1 = DStorageQueueInfo1 {
+                desc: desc1,
+                empty_slot_count: 0,
+                request_count_until_auto_submit: 0,
+            };
+            ((*q1.lp_vtbl).query1)(queue1_ptr, &mut q_info1);
             ((*q1.lp_vtbl).release)(queue1_ptr);
             let st = &*(status_ptr as *const ComObject<IDStorageStatusArrayVtbl>);
             ((*st.lp_vtbl).release)(status_ptr);
@@ -760,8 +826,10 @@ fn com_hle_tracing_zero_overhead_when_disabled_and_emits_when_enabled() {
             "IDStorageQueue::EnqueueSignal(",
             "IDStorageQueue::EnqueueSetEvent(",
             "IDStorageQueue::Submit(",
+            "IDStorageQueueX::GetErrorEvent(",
             "IDStorageQueue::RetrieveErrorRecord(",
-            "IDStorageQueue::Query(",
+            "IDStorageQueueX::Query(",
+            "IDStorageQueueX2::Query1(",
             "IDStorageQueue::Close(",
             "IGameInput::QueryInterface(riid={00000000-0000-0000-C000-000000000046}",
             "IGameInput::GetCurrentReading(",

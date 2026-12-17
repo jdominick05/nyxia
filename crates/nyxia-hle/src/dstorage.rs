@@ -3,7 +3,7 @@
 //! Implemented strictly from public Microsoft DirectStorage documentation.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use nyxia_vfs::{TitleVfs, VfsFileHandle};
@@ -566,6 +566,44 @@ pub struct IDStorageQueueVtbl {
     pub query: unsafe extern "win64" fn(this: *mut c_void, info: *mut DStorageQueueInfo),
 }
 
+/// COM vtable for Xbox GDK `IDStorageQueueX` / `X1` / `X2` (`dstorage_xs.h`, 14 slots).
+#[repr(C)]
+pub struct IDStorageQueueX2Vtbl {
+    /// `IUnknown::QueryInterface` (slot 0).
+    pub query_interface:
+        unsafe extern "win64" fn(this: *mut c_void, riid: *const u8, ppv: *mut *mut c_void) -> i32,
+    /// `IUnknown::AddRef` (slot 1).
+    pub add_ref: unsafe extern "win64" fn(this: *mut c_void) -> u32,
+    /// `IUnknown::Release` (slot 2).
+    pub release: unsafe extern "win64" fn(this: *mut c_void) -> u32,
+    /// `IDStorageQueueX::EnqueueRequest` (slot 3).
+    pub enqueue_request:
+        unsafe extern "win64" fn(this: *mut c_void, request: *const DStorageRequest),
+    /// `IDStorageQueueX::EnqueueStatus` (slot 4).
+    pub enqueue_status:
+        unsafe extern "win64" fn(this: *mut c_void, status_array: *mut c_void, index: u32),
+    /// `IDStorageQueueX::EnqueueSignal` (slot 5).
+    pub enqueue_signal: unsafe extern "win64" fn(this: *mut c_void, fence: *mut c_void, value: u64),
+    /// `IDStorageQueueX::Submit` (slot 6).
+    pub submit: unsafe extern "win64" fn(this: *mut c_void),
+    /// `IDStorageQueueX::CancelRequestsWithTag` (slot 7).
+    pub cancel_requests_with_tag:
+        unsafe extern "win64" fn(this: *mut c_void, mask: u64, value: u64),
+    /// `IDStorageQueueX::Close` (slot 8).
+    pub close: unsafe extern "win64" fn(this: *mut c_void),
+    /// `IDStorageQueueX::GetErrorEvent` (slot 9).
+    pub get_error_event: unsafe extern "win64" fn(this: *mut c_void) -> *mut c_void,
+    /// `IDStorageQueueX::RetrieveErrorRecord` (slot 10).
+    pub retrieve_error_record:
+        unsafe extern "win64" fn(this: *mut c_void, record: *mut DStorageErrorRecord),
+    /// `IDStorageQueueX::Query` (slot 11).
+    pub query: unsafe extern "win64" fn(this: *mut c_void, info: *mut DStorageQueueInfoXbox),
+    /// `IDStorageQueueX1::EnqueueSetEvent` (slot 12).
+    pub enqueue_set_event: unsafe extern "win64" fn(this: *mut c_void, handle: *mut c_void),
+    /// `IDStorageQueueX2::Query1` (slot 13).
+    pub query1: unsafe extern "win64" fn(this: *mut c_void, info: *mut DStorageQueueInfo1),
+}
+
 /// COM vtable for `IDStorageStatusArray`.
 #[repr(C)]
 pub struct IDStorageStatusArrayVtbl {
@@ -635,11 +673,12 @@ enum QueueFlavor {
 
 #[repr(C)]
 struct DStorageQueueObject {
-    lp_vtbl: *const IDStorageQueueVtbl,
+    lp_vtbl: *const c_void,
     refcount: AtomicU32,
     flavor: QueueFlavor,
     desc: DStorageQueueDesc,
     options: u64,
+    error_event: AtomicUsize,
     closed: AtomicBool,
     pending: Mutex<Vec<QueuedOp>>,
     error_record: Mutex<DStorageErrorRecord>,
@@ -767,12 +806,19 @@ unsafe fn create_queue_impl(
     options: u64,
     ppv: *mut *mut c_void,
 ) -> *mut c_void {
+    let lp_vtbl = match flavor {
+        QueueFlavor::Windows => dstorage_queue_vtbl() as *const IDStorageQueueVtbl as *const c_void,
+        QueueFlavor::Xbox | QueueFlavor::Xbox1 => {
+            dstorage_queue_x2_vtbl() as *const IDStorageQueueX2Vtbl as *const c_void
+        }
+    };
     let queue = Box::new(DStorageQueueObject {
-        lp_vtbl: dstorage_queue_vtbl(),
+        lp_vtbl,
         refcount: AtomicU32::new(1),
         flavor,
         desc: q_desc,
         options,
+        error_event: AtomicUsize::new(0),
         closed: AtomicBool::new(false),
         pending: Mutex::new(Vec::new()),
         error_record: Mutex::new(DStorageErrorRecord::default()),
@@ -1582,6 +1628,35 @@ unsafe extern "win64" fn queue_retrieve_error_record(
     *err = DStorageErrorRecord::default();
 }
 
+unsafe extern "win64" fn queue_get_error_event(this: *mut c_void) -> *mut c_void {
+    if this.is_null() {
+        return std::ptr::null_mut();
+    }
+    let obj = unsafe { &*(this as *const DStorageQueueObject) };
+    let existing = obj.error_event.load(Ordering::Acquire);
+    let handle = if existing != 0 {
+        existing
+    } else if let Some(ctx) = KernelContext::current() {
+        let created = ctx.create_event(true, false) as usize;
+        match obj
+            .error_event
+            .compare_exchange(0, created, Ordering::AcqRel, Ordering::Acquire)
+        {
+            Ok(_) => created,
+            Err(prev) => prev,
+        }
+    } else {
+        0
+    };
+    if crate::trace::hle_trace_stderr_enabled() {
+        crate::trace::record_hle_call(format!(
+            "IDStorageQueueX::GetErrorEvent(this={:#x}) -> {handle:#x}",
+            this as usize
+        ));
+    }
+    handle as *mut c_void
+}
+
 unsafe extern "win64" fn queue_query(this: *mut c_void, info: *mut DStorageQueueInfo) {
     if this.is_null() || info.is_null() {
         return;
@@ -1595,51 +1670,73 @@ unsafe extern "win64" fn queue_query(this: *mut c_void, info: *mut DStorageQueue
             this as usize
         ));
     }
-    match obj.flavor {
-        QueueFlavor::Windows => {
-            let out = DStorageQueueInfo {
-                desc: obj.desc,
-                empty_slot_count: empty,
-                request_count_until_auto_submit: obj.desc.capacity,
-            };
-            // SAFETY: `info` is non-null and writable for `DStorageQueueInfo` (40 bytes).
-            unsafe {
-                *info = out;
-            }
-        }
-        QueueFlavor::Xbox => {
-            let out = DStorageQueueInfoXbox {
-                desc: DStorageQueueDescXbox {
-                    source_type: obj.desc.source_type,
-                    capacity: obj.desc.capacity,
-                    priority: obj.desc.priority,
-                    name: obj.desc.name,
-                },
-                empty_slot_count: empty,
-                request_count_until_auto_submit: obj.desc.capacity,
-            };
-            // SAFETY: `info` is non-null and writable for `DStorageQueueInfoXbox` (32 bytes).
-            unsafe {
-                *(info as *mut DStorageQueueInfoXbox) = out;
-            }
-        }
-        QueueFlavor::Xbox1 => {
-            let out = DStorageQueueInfo1 {
-                desc: DStorageQueueDesc1 {
-                    source_type: obj.desc.source_type,
-                    capacity: obj.desc.capacity,
-                    priority: obj.desc.priority,
-                    name: obj.desc.name,
-                    options: obj.options,
-                },
-                empty_slot_count: empty,
-                request_count_until_auto_submit: obj.desc.capacity,
-            };
-            // SAFETY: `info` is non-null and writable for `DStorageQueueInfo1` (40 bytes).
-            unsafe {
-                *(info as *mut DStorageQueueInfo1) = out;
-            }
-        }
+    let out = DStorageQueueInfo {
+        desc: obj.desc,
+        empty_slot_count: empty,
+        request_count_until_auto_submit: obj.desc.capacity,
+    };
+    // SAFETY: `info` is non-null and writable for `DStorageQueueInfo` (40 bytes).
+    unsafe {
+        *info = out;
+    }
+}
+
+unsafe extern "win64" fn queue_query_xbox(this: *mut c_void, info: *mut DStorageQueueInfoXbox) {
+    if this.is_null() || info.is_null() {
+        return;
+    }
+    let obj = unsafe { &*(this as *const DStorageQueueObject) };
+    let pending_len = obj.pending.lock().unwrap_or_else(|e| e.into_inner()).len();
+    let empty = obj.desc.capacity.saturating_sub(pending_len as u16);
+    if crate::trace::hle_trace_stderr_enabled() {
+        crate::trace::record_hle_call(format!(
+            "IDStorageQueueX::Query(this={:#x}, empty_slots={empty})",
+            this as usize
+        ));
+    }
+    let out = DStorageQueueInfoXbox {
+        desc: DStorageQueueDescXbox {
+            source_type: obj.desc.source_type,
+            capacity: obj.desc.capacity,
+            priority: obj.desc.priority,
+            name: obj.desc.name,
+        },
+        empty_slot_count: empty,
+        request_count_until_auto_submit: obj.desc.capacity,
+    };
+    // SAFETY: `info` is non-null and writable for `DStorageQueueInfoXbox` (32 bytes).
+    unsafe {
+        *info = out;
+    }
+}
+
+unsafe extern "win64" fn queue_query1(this: *mut c_void, info: *mut DStorageQueueInfo1) {
+    if this.is_null() || info.is_null() {
+        return;
+    }
+    let obj = unsafe { &*(this as *const DStorageQueueObject) };
+    let pending_len = obj.pending.lock().unwrap_or_else(|e| e.into_inner()).len();
+    let empty = obj.desc.capacity.saturating_sub(pending_len as u16);
+    if crate::trace::hle_trace_stderr_enabled() {
+        crate::trace::record_hle_call(format!(
+            "IDStorageQueueX2::Query1(this={:#x}, empty_slots={empty}, options={:#x})",
+            this as usize, obj.options
+        ));
+    }
+    let out = DStorageQueueInfo1 {
+        desc: DStorageQueueDesc1 {
+            source_type: obj.desc.source_type,
+            capacity: obj.desc.capacity,
+            priority: obj.desc.priority,
+            name: obj.desc.name,
+            options: obj.options,
+        },
+        empty_slot_count: empty,
+        request_count_until_auto_submit: obj.desc.capacity,
+    };
+    // SAFETY: `info` is non-null and writable for `DStorageQueueInfo1` (40 bytes).
+    unsafe {
+        *info = out;
     }
 }
 
@@ -1661,6 +1758,31 @@ fn dstorage_queue_vtbl() -> &'static IDStorageQueueVtbl {
             query: queue_query,
         };
         // SAFETY: `IDStorageQueueVtbl` is a `#[repr(C)]` struct of fn pointers.
+        unsafe { crate::tls_bridge::wrap_vtbl_slots(&mut v) };
+        v
+    })
+}
+
+fn dstorage_queue_x2_vtbl() -> &'static IDStorageQueueX2Vtbl {
+    static VTBL: std::sync::OnceLock<IDStorageQueueX2Vtbl> = std::sync::OnceLock::new();
+    VTBL.get_or_init(|| {
+        let mut v = IDStorageQueueX2Vtbl {
+            query_interface: queue_query_interface,
+            add_ref: queue_add_ref,
+            release: queue_release,
+            enqueue_request: queue_enqueue_request,
+            enqueue_status: queue_enqueue_status,
+            enqueue_signal: queue_enqueue_signal,
+            submit: queue_submit,
+            cancel_requests_with_tag: queue_cancel_requests_with_tag,
+            close: queue_close,
+            get_error_event: queue_get_error_event,
+            retrieve_error_record: queue_retrieve_error_record,
+            query: queue_query_xbox,
+            enqueue_set_event: queue_enqueue_set_event,
+            query1: queue_query1,
+        };
+        // SAFETY: `IDStorageQueueX2Vtbl` is a `#[repr(C)]` struct of fn pointers.
         unsafe { crate::tls_bridge::wrap_vtbl_slots(&mut v) };
         v
     })
