@@ -9,9 +9,9 @@ use std::time::{Duration, Instant};
 
 use nyxia_os::{
     ALLOCATION_GRANULARITY, AddressWaitTable, EventResetMode, HostClock, HostEvent, HostMemory,
-    HostMutex, HostSemaphore, HostThread, MemoryProtection, MultiWaitResult, ThreadConfig,
-    VirtualInput, VirtualRegion, WaitResult, Waitable, current_thread_id, default_thread,
-    wait_multiple,
+    HostMutex, HostSemaphore, HostThread, MemoryProtection, MultiWaitResult, RingBufferAudio,
+    ThreadConfig, VirtualInput, VirtualRegion, WaitResult, Waitable, current_thread_id,
+    default_thread, wait_multiple,
 };
 use nyxia_vfs::{TitleVfs, VfsError, normalize_path};
 
@@ -439,6 +439,7 @@ pub struct KernelContext {
     clock: Arc<dyn HostClock>,
     threads: Arc<dyn HostThread>,
     input: Arc<VirtualInput>,
+    audio: Arc<RingBufferAudio>,
     handles: HandleTable,
     allocations: Mutex<HashMap<usize, GuestAllocation>>,
     modules: ModuleManager,
@@ -600,6 +601,9 @@ impl KernelContext {
         clock: Arc<dyn HostClock>,
     ) -> Arc<Self> {
         let threads: Arc<dyn HostThread> = Arc::from(default_thread());
+        let audio = Arc::new(
+            RingBufferAudio::new(48_000, 2, 32_768).expect("valid 48kHz stereo ring buffer"),
+        );
         let modules = ModuleManager::new(Self::default_exports(), LoadOptions::default());
         Arc::new(Self {
             vfs,
@@ -607,6 +611,7 @@ impl KernelContext {
             clock,
             threads,
             input: Arc::new(VirtualInput::new()),
+            audio,
             handles: HandleTable::new(),
             allocations: Mutex::new(HashMap::new()),
             modules,
@@ -679,6 +684,18 @@ impl KernelContext {
     #[must_use]
     pub const fn input(&self) -> &Arc<VirtualInput> {
         &self.input
+    }
+
+    /// Access the shared host PCM audio ring buffer (`48 kHz`, stereo `f32`).
+    #[must_use]
+    pub const fn audio(&self) -> &Arc<RingBufferAudio> {
+        &self.audio
+    }
+
+    /// Access the mounted [`TitleVfs`].
+    #[must_use]
+    pub const fn vfs(&self) -> &Arc<dyn TitleVfs> {
+        &self.vfs
     }
 
     /// Access the multi-module PE32+ loader and runtime module registry.
@@ -2240,6 +2257,9 @@ pub fn register_kernel_exports(registry: &mut ExportRegistry) {
 
     // Virtual headless user32.dll
     crate::user32::register_user32_exports(registry);
+
+    // Xbox GDK / XAudio2 / DirectStorage
+    crate::gdk::register_gdk_exports(registry);
 }
 
 /// Guest-callable `extern "win64"` HLE ABI thunks dispatching to the active [`KernelContext`].

@@ -1,0 +1,1125 @@
+//! Clean-room Xbox GDK / GameCore runtime HLE (`XGameRuntime`, `XTaskQueue`,
+//! `XAsync`, `XUser`, `XSystem`).
+//!
+//! Implemented strictly from public Microsoft GDK documentation.
+
+use std::collections::{HashMap, VecDeque};
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, LazyLock, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use crate::exports::ExportRegistry;
+
+/// `S_OK` (`0`).
+pub const S_OK: i32 = 0;
+/// `E_PENDING` (`0x8000000A`).
+pub const E_PENDING: i32 = 0x8000_000Au32 as i32;
+/// `E_POINTER` (`0x80004003`).
+pub const E_POINTER: i32 = 0x8000_4003u32 as i32;
+/// `E_ABORT` (`0x80004004`).
+pub const E_ABORT: i32 = 0x8000_4004u32 as i32;
+/// `E_FAIL` (`0x80004005`).
+pub const E_FAIL: i32 = 0x8000_4005u32 as i32;
+/// `E_HANDLE` (`0x80070006`).
+pub const E_HANDLE: i32 = 0x8007_0006u32 as i32;
+/// `E_INVALIDARG` (`0x80070057`).
+pub const E_INVALIDARG: i32 = 0x8007_0057u32 as i32;
+/// `HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER)` (`0x8007007A`).
+pub const E_INSUFFICIENT_BUFFER: i32 = 0x8007_007Au32 as i32;
+
+/// `XSystemDeviceType::XboxSeriesX` (`6`).
+pub const XSYSTEM_DEVICE_TYPE_XBOX_SERIES_X: u32 = 6;
+/// `XUserState::SignedIn` (`0`).
+pub const XUSER_STATE_SIGNED_IN: u32 = 0;
+/// Synthetic offline Xbox Title ID (`"NYX1"`).
+pub const SYNTHETIC_XBOX_TITLE_ID: u32 = 0x4E59_5831;
+/// Synthetic offline XUID.
+pub const SYNTHETIC_XUID: u64 = 0x0009_0000_0000_0001;
+
+const SYNTHETIC_GAMERTAG: &[u8] = b"NyxiaPlayer\0";
+const SYNTHETIC_CONSOLE_ID: &[u8] = b"NYXIA-CONSOLE-0001\0";
+const SYNTHETIC_APP_DEVICE_ID: &[u8] = b"NYXIA-DEVICE-0001\0";
+const ASYNC_MAGIC: u64 = 0x4E59_5841_5359_4E43; // "NYXASYNC"
+const INFINITE_TIMEOUT: u32 = 0xFFFF_FFFF;
+
+/// Opaque handle to an `XTaskQueue`.
+pub type XTaskQueueHandle = *mut c_void;
+/// Opaque handle to an `XUser`.
+pub type XUserHandle = *mut c_void;
+
+/// `XTaskQueueCallback` signature (`extern "win64"`).
+pub type XTaskQueueCallback = unsafe extern "win64" fn(context: *mut c_void, canceled: bool);
+
+/// `XAsyncCompletionRoutine` signature (`extern "win64"`).
+pub type XAsyncCompletionRoutine = unsafe extern "win64" fn(async_block: *mut XAsyncBlock);
+
+/// `XTaskQueueDispatchMode` values from public GDK documentation.
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum XTaskQueueDispatchMode {
+    /// Callbacks are queued and dispatched manually via `XTaskQueueDispatch`.
+    Manual = 0,
+    /// Callbacks are dispatched concurrently on a background thread pool.
+    ThreadPool = 1,
+    /// Callbacks are dispatched sequentially on a background thread pool.
+    SerializedThreadPool = 2,
+    /// Callbacks execute immediately on the submitting thread.
+    Immediate = 3,
+}
+
+impl XTaskQueueDispatchMode {
+    fn from_u32(value: u32) -> Option<Self> {
+        match value {
+            0 => Some(Self::Manual),
+            1 => Some(Self::ThreadPool),
+            2 => Some(Self::SerializedThreadPool),
+            3 => Some(Self::Immediate),
+            _ => None,
+        }
+    }
+}
+
+/// `XTaskQueuePort` values from public GDK documentation.
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum XTaskQueuePort {
+    /// Work port.
+    Work = 0,
+    /// Completion port.
+    Completion = 1,
+}
+
+impl XTaskQueuePort {
+    fn from_u32(value: u32) -> Option<Self> {
+        match value {
+            0 => Some(Self::Work),
+            1 => Some(Self::Completion),
+            _ => None,
+        }
+    }
+}
+
+/// Clean-room `XAsyncBlock` matching the public Win64 GDK ABI layout (56 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct XAsyncBlock {
+    /// Task queue used to invoke `callback` (may be null).
+    pub queue: XTaskQueueHandle,
+    /// User-supplied context pointer passed to `callback`.
+    pub context: *mut c_void,
+    /// Optional completion callback invoked when the async operation finishes.
+    pub callback: Option<XAsyncCompletionRoutine>,
+    /// Internal runtime-reserved storage.
+    pub internal: [u8; 32],
+}
+
+impl Default for XAsyncBlock {
+    fn default() -> Self {
+        Self {
+            queue: std::ptr::null_mut(),
+            context: std::ptr::null_mut(),
+            callback: None,
+            internal: [0u8; 32],
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct QueuedCallback {
+    callback: XTaskQueueCallback,
+    context: usize,
+    canceled: bool,
+}
+
+struct PortQueue {
+    mode: XTaskQueueDispatchMode,
+    items: Mutex<VecDeque<QueuedCallback>>,
+    cv: Condvar,
+    closed: AtomicBool,
+    worker: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl PortQueue {
+    fn new(mode: XTaskQueueDispatchMode) -> Arc<Self> {
+        let port = Arc::new(Self {
+            mode,
+            items: Mutex::new(VecDeque::new()),
+            cv: Condvar::new(),
+            closed: AtomicBool::new(false),
+            worker: Mutex::new(None),
+        });
+        if matches!(
+            mode,
+            XTaskQueueDispatchMode::ThreadPool | XTaskQueueDispatchMode::SerializedThreadPool
+        ) {
+            let weak = Arc::downgrade(&port);
+            let handle = thread::spawn(move || {
+                while let Some(p) = weak.upgrade() {
+                    let task = {
+                        let mut guard = p.items.lock().unwrap_or_else(|e| e.into_inner());
+                        loop {
+                            if let Some(item) = guard.pop_front() {
+                                break Some(item);
+                            }
+                            if p.closed.load(Ordering::Acquire) {
+                                break None;
+                            }
+                            guard = p.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+                        }
+                    };
+                    match task {
+                        Some(item) => {
+                            // SAFETY: guest callback and context were registered via XTaskQueueSubmitCallback.
+                            unsafe {
+                                (item.callback)(item.context as *mut c_void, item.canceled);
+                            }
+                        }
+                        None => break,
+                    }
+                }
+            });
+            *port.worker.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
+        }
+        port
+    }
+
+    fn push(&self, item: QueuedCallback) {
+        let mut guard = self.items.lock().unwrap_or_else(|e| e.into_inner());
+        guard.push_back(item);
+        self.cv.notify_one();
+    }
+
+    fn pop_wait(&self, timeout_ms: u32) -> Option<QueuedCallback> {
+        let mut guard = self.items.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(item) = guard.pop_front() {
+            return Some(item);
+        }
+        if timeout_ms == 0 {
+            return None;
+        }
+        if timeout_ms == INFINITE_TIMEOUT {
+            loop {
+                if let Some(item) = guard.pop_front() {
+                    return Some(item);
+                }
+                if self.closed.load(Ordering::Acquire) {
+                    return None;
+                }
+                guard = self.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+            }
+        } else {
+            let deadline = Instant::now() + Duration::from_millis(u64::from(timeout_ms));
+            loop {
+                if let Some(item) = guard.pop_front() {
+                    return Some(item);
+                }
+                if self.closed.load(Ordering::Acquire) {
+                    return None;
+                }
+                let now = Instant::now();
+                if now >= deadline {
+                    return None;
+                }
+                let (next_guard, wait_res) = self
+                    .cv
+                    .wait_timeout(guard, deadline - now)
+                    .unwrap_or_else(|e| e.into_inner());
+                guard = next_guard;
+                if wait_res.timed_out() {
+                    return guard.pop_front();
+                }
+            }
+        }
+    }
+
+    fn shutdown(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.cv.notify_all();
+        if let Some(handle) = self.worker.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+struct TaskQueueState {
+    work: Arc<PortQueue>,
+    completion: Arc<PortQueue>,
+}
+
+impl TaskQueueState {
+    fn port(&self, port: XTaskQueuePort) -> &Arc<PortQueue> {
+        match port {
+            XTaskQueuePort::Work => &self.work,
+            XTaskQueuePort::Completion => &self.completion,
+        }
+    }
+}
+
+struct TaskQueueEntry {
+    refcount: usize,
+    state: Arc<TaskQueueState>,
+}
+
+struct TaskQueueTable {
+    next_id: usize,
+    entries: HashMap<usize, TaskQueueEntry>,
+}
+
+impl TaskQueueTable {
+    fn new() -> Self {
+        Self {
+            next_id: 0x4744_0001,
+            entries: HashMap::new(),
+        }
+    }
+}
+
+static RUNTIME_INIT_REFS: AtomicUsize = AtomicUsize::new(0);
+static TASK_QUEUES: LazyLock<Mutex<TaskQueueTable>> =
+    LazyLock::new(|| Mutex::new(TaskQueueTable::new()));
+
+fn lookup_queue(handle: XTaskQueueHandle) -> Option<Arc<TaskQueueState>> {
+    if handle.is_null() {
+        return None;
+    }
+    let key = handle as usize;
+    let guard = TASK_QUEUES.lock().unwrap_or_else(|e| e.into_inner());
+    guard.entries.get(&key).map(|e| Arc::clone(&e.state))
+}
+
+#[derive(Debug, Clone)]
+enum AsyncStatus {
+    Pending,
+    Completed { result: i32, payload: Vec<u8> },
+    Canceled,
+}
+
+struct AsyncOpState {
+    status: Mutex<AsyncStatus>,
+    cv: Condvar,
+}
+
+impl AsyncOpState {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            status: Mutex::new(AsyncStatus::Pending),
+            cv: Condvar::new(),
+        })
+    }
+}
+
+static NEXT_ASYNC_ID: AtomicU64 = AtomicU64::new(1);
+static ASYNC_OPS: LazyLock<Mutex<HashMap<u64, Arc<AsyncOpState>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+unsafe fn init_async_block(block: *mut XAsyncBlock) -> Option<Arc<AsyncOpState>> {
+    if block.is_null() {
+        return None;
+    }
+    let id = NEXT_ASYNC_ID.fetch_add(1, Ordering::Relaxed);
+    let state = AsyncOpState::new();
+    ASYNC_OPS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(id, Arc::clone(&state));
+    // SAFETY: caller verified `block` is non-null and writable.
+    unsafe {
+        let internal = &mut (*block).internal;
+        internal[0..8].copy_from_slice(&id.to_le_bytes());
+        internal[8..16].copy_from_slice(&ASYNC_MAGIC.to_le_bytes());
+    }
+    Some(state)
+}
+
+unsafe fn lookup_async_block(block: *const XAsyncBlock) -> Option<Arc<AsyncOpState>> {
+    if block.is_null() {
+        return None;
+    }
+    // SAFETY: caller verified `block` is non-null and readable.
+    let internal = unsafe { &(*block).internal };
+    let magic = u64::from_le_bytes(internal[8..16].try_into().ok()?);
+    if magic != ASYNC_MAGIC {
+        return None;
+    }
+    let id = u64::from_le_bytes(internal[0..8].try_into().ok()?);
+    ASYNC_OPS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&id)
+        .cloned()
+}
+
+unsafe extern "win64" fn async_completion_trampoline(context: *mut c_void, _canceled: bool) {
+    let block = context as *mut XAsyncBlock;
+    if block.is_null() {
+        return;
+    }
+    // SAFETY: `block` is the guest `XAsyncBlock` pointer passed to `complete_async_block`.
+    if let Some(cb) = unsafe { (*block).callback } {
+        // SAFETY: guest completion routine matches `XAsyncCompletionRoutine`.
+        unsafe {
+            cb(block);
+        }
+    }
+}
+
+/// Complete an `XAsyncBlock` operation with `result` and optional result `payload`,
+/// waking any waiters and dispatching its completion callback on its `XTaskQueue`.
+///
+/// # Safety
+///
+/// `block` must point to a valid, writable [`XAsyncBlock`] initialized by an async HLE call.
+pub unsafe fn complete_async_block(block: *mut XAsyncBlock, result: i32, payload: Vec<u8>) {
+    // SAFETY: caller guarantees `block` is valid.
+    let Some(state) = (unsafe { lookup_async_block(block) }) else {
+        return;
+    };
+    {
+        let mut guard = state.status.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(*guard, AsyncStatus::Canceled) {
+            return;
+        }
+        *guard = AsyncStatus::Completed { result, payload };
+        state.cv.notify_all();
+    }
+
+    // SAFETY: `block` is valid and readable.
+    let (queue, callback) = unsafe { ((*block).queue, (*block).callback) };
+    if let Some(cb) = callback {
+        if !queue.is_null() {
+            let hr = unsafe {
+                win64_xtask_queue_submit_callback(
+                    queue,
+                    XTaskQueuePort::Completion as u32,
+                    block as *mut c_void,
+                    Some(async_completion_trampoline),
+                )
+            };
+            if hr == S_OK {
+                return;
+            }
+        }
+        // SAFETY: no queue (or invalid queue) -> invoke directly per GDK contract.
+        unsafe {
+            cb(block);
+        }
+    }
+}
+
+struct UserRecord {
+    xuid: u64,
+    refcount: usize,
+}
+
+struct UserTable {
+    next_id: usize,
+    entries: HashMap<usize, UserRecord>,
+}
+
+impl UserTable {
+    fn new() -> Self {
+        Self {
+            next_id: 0x5553_0001,
+            entries: HashMap::new(),
+        }
+    }
+}
+
+static USERS: LazyLock<Mutex<UserTable>> = LazyLock::new(|| Mutex::new(UserTable::new()));
+
+fn alloc_user(xuid: u64) -> XUserHandle {
+    let mut guard = USERS.lock().unwrap_or_else(|e| e.into_inner());
+    let id = guard.next_id;
+    guard.next_id = guard.next_id.wrapping_add(1).max(0x5553_0001);
+    guard.entries.insert(id, UserRecord { xuid, refcount: 1 });
+    id as XUserHandle
+}
+
+fn lookup_user_xuid(handle: XUserHandle) -> Option<u64> {
+    if handle.is_null() {
+        return None;
+    }
+    let key = handle as usize;
+    USERS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entries
+        .get(&key)
+        .map(|u| u.xuid)
+}
+
+unsafe fn write_utf8_z_field(src: &[u8], dst_size: usize, dst: *mut u8, used: *mut usize) -> i32 {
+    if !used.is_null() {
+        // SAFETY: caller/guest provided writable `used` pointer.
+        unsafe {
+            *used = src.len();
+        }
+    }
+    if dst.is_null() || dst_size < src.len() {
+        return E_INSUFFICIENT_BUFFER;
+    }
+    // SAFETY: `dst` is non-null and has capacity for at least `src.len()` bytes.
+    unsafe {
+        std::ptr::copy_nonoverlapping(src.as_ptr(), dst, src.len());
+    }
+    S_OK
+}
+
+// ============================================================================
+// Guest-callable `extern "win64"` GDK thunks
+// ============================================================================
+
+/// `XGameRuntimeInitialize() -> HRESULT`.
+pub extern "win64" fn win64_xgame_runtime_initialize() -> i32 {
+    RUNTIME_INIT_REFS.fetch_add(1, Ordering::AcqRel);
+    S_OK
+}
+
+/// `XGameRuntimeUninitialize()`.
+pub extern "win64" fn win64_xgame_runtime_uninitialize() {
+    let mut cur = RUNTIME_INIT_REFS.load(Ordering::Acquire);
+    while cur > 0 {
+        match RUNTIME_INIT_REFS.compare_exchange_weak(
+            cur,
+            cur - 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => break,
+            Err(next) => cur = next,
+        }
+    }
+}
+
+/// `XTaskQueueCreate(work_mode, completion_mode, queue) -> HRESULT`.
+///
+/// # Safety
+///
+/// `queue` must be a valid writable pointer to [`XTaskQueueHandle`].
+pub unsafe extern "win64" fn win64_xtask_queue_create(
+    work_mode: u32,
+    completion_mode: u32,
+    queue: *mut XTaskQueueHandle,
+) -> i32 {
+    if queue.is_null() {
+        return E_POINTER;
+    }
+    let Some(work) = XTaskQueueDispatchMode::from_u32(work_mode) else {
+        return E_INVALIDARG;
+    };
+    let Some(completion) = XTaskQueueDispatchMode::from_u32(completion_mode) else {
+        return E_INVALIDARG;
+    };
+
+    let state = Arc::new(TaskQueueState {
+        work: PortQueue::new(work),
+        completion: PortQueue::new(completion),
+    });
+
+    let mut guard = TASK_QUEUES.lock().unwrap_or_else(|e| e.into_inner());
+    let id = guard.next_id;
+    guard.next_id = guard.next_id.wrapping_add(1).max(0x4744_0001);
+    guard
+        .entries
+        .insert(id, TaskQueueEntry { refcount: 1, state });
+    // SAFETY: `queue` is non-null and writable.
+    unsafe {
+        *queue = id as XTaskQueueHandle;
+    }
+    S_OK
+}
+
+/// `XTaskQueueCloseHandle(queue)`.
+pub extern "win64" fn win64_xtask_queue_close_handle(queue: XTaskQueueHandle) {
+    if queue.is_null() {
+        return;
+    }
+    let key = queue as usize;
+    let removed = {
+        let mut guard = TASK_QUEUES.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = guard.entries.get_mut(&key) {
+            entry.refcount = entry.refcount.saturating_sub(1);
+            if entry.refcount == 0 {
+                guard.entries.remove(&key).map(|e| e.state)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
+    if let Some(state) = removed {
+        state.work.shutdown();
+        state.completion.shutdown();
+    }
+}
+
+/// `XTaskQueueDuplicateHandle(queue, duplicated_queue) -> HRESULT`.
+///
+/// # Safety
+///
+/// `duplicated_queue` must be a valid writable pointer to [`XTaskQueueHandle`].
+pub unsafe extern "win64" fn win64_xtask_queue_duplicate_handle(
+    queue: XTaskQueueHandle,
+    duplicated_queue: *mut XTaskQueueHandle,
+) -> i32 {
+    if duplicated_queue.is_null() {
+        return E_POINTER;
+    }
+    if queue.is_null() {
+        return E_HANDLE;
+    }
+    let key = queue as usize;
+    let mut guard = TASK_QUEUES.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(entry) = guard.entries.get_mut(&key) else {
+        return E_HANDLE;
+    };
+    entry.refcount = entry.refcount.saturating_add(1);
+    // SAFETY: `duplicated_queue` is non-null and writable.
+    unsafe {
+        *duplicated_queue = queue;
+    }
+    S_OK
+}
+
+/// `XTaskQueueSubmitCallback(queue, port, context, callback) -> HRESULT`.
+///
+/// # Safety
+///
+/// `callback` must be a valid `extern "win64"` function pointer for `context`.
+pub unsafe extern "win64" fn win64_xtask_queue_submit_callback(
+    queue: XTaskQueueHandle,
+    port: u32,
+    context: *mut c_void,
+    callback: Option<XTaskQueueCallback>,
+) -> i32 {
+    // SAFETY: delegates to delayed submission with `delay_ms = 0`.
+    unsafe { win64_xtask_queue_submit_delayed_callback(queue, port, 0, context, callback) }
+}
+
+/// `XTaskQueueSubmitDelayedCallback(queue, port, delay_ms, context, callback) -> HRESULT`.
+///
+/// # Safety
+///
+/// `callback` must be a valid `extern "win64"` function pointer for `context`.
+pub unsafe extern "win64" fn win64_xtask_queue_submit_delayed_callback(
+    queue: XTaskQueueHandle,
+    port: u32,
+    delay_ms: u32,
+    context: *mut c_void,
+    callback: Option<XTaskQueueCallback>,
+) -> i32 {
+    let Some(state) = lookup_queue(queue) else {
+        return E_HANDLE;
+    };
+    let Some(port_kind) = XTaskQueuePort::from_u32(port) else {
+        return E_INVALIDARG;
+    };
+    let Some(cb) = callback else {
+        return E_POINTER;
+    };
+
+    let item = QueuedCallback {
+        callback: cb,
+        context: context as usize,
+        canceled: false,
+    };
+    let target_port = Arc::clone(state.port(port_kind));
+
+    if delay_ms > 0 {
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(u64::from(delay_ms)));
+            if target_port.mode == XTaskQueueDispatchMode::Immediate {
+                // SAFETY: caller guaranteed `cb` and `context` remain valid.
+                unsafe {
+                    (item.callback)(item.context as *mut c_void, item.canceled);
+                }
+            } else {
+                target_port.push(item);
+            }
+        });
+        return S_OK;
+    }
+
+    if target_port.mode == XTaskQueueDispatchMode::Immediate {
+        // SAFETY: caller guaranteed `cb` and `context` remain valid.
+        unsafe {
+            (item.callback)(item.context as *mut c_void, item.canceled);
+        }
+    } else {
+        target_port.push(item);
+    }
+    S_OK
+}
+
+/// `XTaskQueueDispatch(queue, port, timeout_ms) -> bool`.
+pub extern "win64" fn win64_xtask_queue_dispatch(
+    queue: XTaskQueueHandle,
+    port: u32,
+    timeout_ms: u32,
+) -> bool {
+    let Some(state) = lookup_queue(queue) else {
+        return false;
+    };
+    let Some(port_kind) = XTaskQueuePort::from_u32(port) else {
+        return false;
+    };
+    let target_port = state.port(port_kind);
+    if let Some(item) = target_port.pop_wait(timeout_ms) {
+        // SAFETY: callback and context were registered via `XTaskQueueSubmitCallback`.
+        unsafe {
+            (item.callback)(item.context as *mut c_void, item.canceled);
+        }
+        true
+    } else {
+        false
+    }
+}
+
+/// `XAsyncGetStatus(async_block, wait) -> HRESULT`.
+///
+/// # Safety
+///
+/// `async_block` must point to a valid [`XAsyncBlock`].
+pub unsafe extern "win64" fn win64_xasync_get_status(
+    async_block: *mut XAsyncBlock,
+    wait: bool,
+) -> i32 {
+    // SAFETY: caller guarantees `async_block` is valid if non-null.
+    let Some(state) = (unsafe { lookup_async_block(async_block) }) else {
+        return E_INVALIDARG;
+    };
+    let mut guard = state.status.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        match &*guard {
+            AsyncStatus::Pending => {
+                if !wait {
+                    return E_PENDING;
+                }
+                guard = state.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+            }
+            AsyncStatus::Completed { result, .. } => return *result,
+            AsyncStatus::Canceled => return E_ABORT,
+        }
+    }
+}
+
+/// `XAsyncGetResultSize(async_block, buffer_size) -> HRESULT`.
+///
+/// # Safety
+///
+/// `async_block` and `buffer_size` must be valid pointers.
+pub unsafe extern "win64" fn win64_xasync_get_result_size(
+    async_block: *mut XAsyncBlock,
+    buffer_size: *mut usize,
+) -> i32 {
+    if async_block.is_null() || buffer_size.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: caller guarantees `async_block` is valid.
+    let Some(state) = (unsafe { lookup_async_block(async_block) }) else {
+        return E_INVALIDARG;
+    };
+    let guard = state.status.lock().unwrap_or_else(|e| e.into_inner());
+    match &*guard {
+        AsyncStatus::Pending => E_PENDING,
+        AsyncStatus::Canceled => E_ABORT,
+        AsyncStatus::Completed { payload, .. } => {
+            // SAFETY: `buffer_size` is non-null and writable.
+            unsafe {
+                *buffer_size = payload.len();
+            }
+            S_OK
+        }
+    }
+}
+
+/// `XAsyncCancel(async_block)`.
+///
+/// # Safety
+///
+/// `async_block` must point to a valid [`XAsyncBlock`].
+pub unsafe extern "win64" fn win64_xasync_cancel(async_block: *mut XAsyncBlock) {
+    // SAFETY: caller guarantees `async_block` is valid if non-null.
+    let Some(state) = (unsafe { lookup_async_block(async_block) }) else {
+        return;
+    };
+    let transitioned = {
+        let mut guard = state.status.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(*guard, AsyncStatus::Pending) {
+            *guard = AsyncStatus::Canceled;
+            state.cv.notify_all();
+            true
+        } else {
+            false
+        }
+    };
+    if transitioned {
+        // SAFETY: `async_block` is valid and readable.
+        let (queue, callback) = unsafe { ((*async_block).queue, (*async_block).callback) };
+        if let Some(cb) = callback {
+            if !queue.is_null() {
+                let hr = unsafe {
+                    win64_xtask_queue_submit_callback(
+                        queue,
+                        XTaskQueuePort::Completion as u32,
+                        async_block as *mut c_void,
+                        Some(async_completion_trampoline),
+                    )
+                };
+                if hr == S_OK {
+                    return;
+                }
+            }
+            // SAFETY: invoke directly when no queue is attached.
+            unsafe {
+                cb(async_block);
+            }
+        }
+    }
+}
+
+/// `XUserAddAsync(options, async_block) -> HRESULT`.
+///
+/// # Safety
+///
+/// `async_block` must point to a valid, writable [`XAsyncBlock`].
+pub unsafe extern "win64" fn win64_xuser_add_async(
+    _options: u32,
+    async_block: *mut XAsyncBlock,
+) -> i32 {
+    if async_block.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: `async_block` is non-null and writable.
+    if unsafe { init_async_block(async_block) }.is_none() {
+        return E_FAIL;
+    }
+    let handle = alloc_user(SYNTHETIC_XUID) as usize as u64;
+    // SAFETY: `async_block` was initialized above.
+    unsafe {
+        complete_async_block(async_block, S_OK, handle.to_le_bytes().to_vec());
+    }
+    S_OK
+}
+
+/// `XUserAddResult(async_block, new_user) -> HRESULT`.
+///
+/// # Safety
+///
+/// `async_block` and `new_user` must be valid pointers.
+pub unsafe extern "win64" fn win64_xuser_add_result(
+    async_block: *mut XAsyncBlock,
+    new_user: *mut XUserHandle,
+) -> i32 {
+    if async_block.is_null() || new_user.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: caller guarantees `async_block` is valid.
+    let Some(state) = (unsafe { lookup_async_block(async_block) }) else {
+        return E_INVALIDARG;
+    };
+    let guard = state.status.lock().unwrap_or_else(|e| e.into_inner());
+    match &*guard {
+        AsyncStatus::Pending => E_PENDING,
+        AsyncStatus::Canceled => E_ABORT,
+        AsyncStatus::Completed { result, payload } => {
+            if *result != S_OK {
+                return *result;
+            }
+            if payload.len() < 8 {
+                return E_FAIL;
+            }
+            let raw = u64::from_le_bytes(payload[0..8].try_into().unwrap_or([0; 8]));
+            // SAFETY: `new_user` is non-null and writable.
+            unsafe {
+                *new_user = raw as usize as XUserHandle;
+            }
+            S_OK
+        }
+    }
+}
+
+/// `XUserCloseHandle(user)`.
+pub extern "win64" fn win64_xuser_close_handle(user: XUserHandle) {
+    if user.is_null() {
+        return;
+    }
+    let key = user as usize;
+    let mut guard = USERS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(entry) = guard.entries.get_mut(&key) {
+        entry.refcount = entry.refcount.saturating_sub(1);
+        if entry.refcount == 0 {
+            guard.entries.remove(&key);
+        }
+    }
+}
+
+/// `XUserDuplicateHandle(user, duplicated_user) -> HRESULT`.
+///
+/// # Safety
+///
+/// `duplicated_user` must be a valid writable pointer.
+pub unsafe extern "win64" fn win64_xuser_duplicate_handle(
+    user: XUserHandle,
+    duplicated_user: *mut XUserHandle,
+) -> i32 {
+    if duplicated_user.is_null() {
+        return E_POINTER;
+    }
+    if user.is_null() {
+        return E_HANDLE;
+    }
+    let key = user as usize;
+    let mut guard = USERS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(entry) = guard.entries.get_mut(&key) else {
+        return E_HANDLE;
+    };
+    entry.refcount = entry.refcount.saturating_add(1);
+    // SAFETY: `duplicated_user` is non-null and writable.
+    unsafe {
+        *duplicated_user = user;
+    }
+    S_OK
+}
+
+/// `XUserGetId(user, user_id) -> HRESULT`.
+///
+/// # Safety
+///
+/// `user_id` must be a valid writable pointer.
+pub unsafe extern "win64" fn win64_xuser_get_id(user: XUserHandle, user_id: *mut u64) -> i32 {
+    if user_id.is_null() {
+        return E_POINTER;
+    }
+    let Some(xuid) = lookup_user_xuid(user) else {
+        return E_HANDLE;
+    };
+    // SAFETY: `user_id` is non-null and writable.
+    unsafe {
+        *user_id = xuid;
+    }
+    S_OK
+}
+
+/// `XUserGetGamertag(user, component, gamertag_size, gamertag, gamertag_used) -> HRESULT`.
+///
+/// # Safety
+///
+/// `gamertag` (if non-null) must be writable for `gamertag_size` bytes, and
+/// `gamertag_used` (if non-null) must be writable.
+pub unsafe extern "win64" fn win64_xuser_get_gamertag(
+    user: XUserHandle,
+    _component: u32,
+    gamertag_size: usize,
+    gamertag: *mut u8,
+    gamertag_used: *mut usize,
+) -> i32 {
+    if lookup_user_xuid(user).is_none() {
+        return E_HANDLE;
+    }
+    // SAFETY: caller guarantees `gamertag` and `gamertag_used` validity per contract.
+    unsafe { write_utf8_z_field(SYNTHETIC_GAMERTAG, gamertag_size, gamertag, gamertag_used) }
+}
+
+/// `XUserGetState(user, state) -> HRESULT`.
+///
+/// # Safety
+///
+/// `state` must be a valid writable pointer.
+pub unsafe extern "win64" fn win64_xuser_get_state(user: XUserHandle, state: *mut u32) -> i32 {
+    if state.is_null() {
+        return E_POINTER;
+    }
+    if lookup_user_xuid(user).is_none() {
+        return E_HANDLE;
+    }
+    // SAFETY: `state` is non-null and writable.
+    unsafe {
+        *state = XUSER_STATE_SIGNED_IN;
+    }
+    S_OK
+}
+
+/// `XSystemGetDeviceType() -> u32`.
+pub extern "win64" fn win64_xsystem_get_device_type() -> u32 {
+    XSYSTEM_DEVICE_TYPE_XBOX_SERIES_X
+}
+
+/// `XSystemGetConsoleId(console_id_size, console_id, console_id_used) -> HRESULT`.
+///
+/// # Safety
+///
+/// `console_id` (if non-null) must be writable for `console_id_size` bytes, and
+/// `console_id_used` (if non-null) must be writable.
+pub unsafe extern "win64" fn win64_xsystem_get_console_id(
+    console_id_size: usize,
+    console_id: *mut u8,
+    console_id_used: *mut usize,
+) -> i32 {
+    // SAFETY: caller guarantees `console_id` and `console_id_used` validity per contract.
+    unsafe {
+        write_utf8_z_field(
+            SYNTHETIC_CONSOLE_ID,
+            console_id_size,
+            console_id,
+            console_id_used,
+        )
+    }
+}
+
+/// `XSystemGetAppSpecificDeviceId(size, id, used) -> HRESULT`.
+///
+/// # Safety
+///
+/// `id` (if non-null) must be writable for `size` bytes, and `used` (if non-null)
+/// must be writable.
+pub unsafe extern "win64" fn win64_xsystem_get_app_specific_device_id(
+    app_specific_device_id_size: usize,
+    app_specific_device_id: *mut u8,
+    app_specific_device_id_used: *mut usize,
+) -> i32 {
+    // SAFETY: caller guarantees `app_specific_device_id` and `used` validity per contract.
+    unsafe {
+        write_utf8_z_field(
+            SYNTHETIC_APP_DEVICE_ID,
+            app_specific_device_id_size,
+            app_specific_device_id,
+            app_specific_device_id_used,
+        )
+    }
+}
+
+/// `XGameGetXboxTitleId(title_id) -> HRESULT`.
+///
+/// # Safety
+///
+/// `title_id` must be a valid writable pointer.
+pub unsafe extern "win64" fn win64_xgame_get_xbox_title_id(title_id: *mut u32) -> i32 {
+    if title_id.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: `title_id` is non-null and writable.
+    unsafe {
+        *title_id = SYNTHETIC_XBOX_TITLE_ID;
+    }
+    S_OK
+}
+
+/// Register all Xbox GDK, XAudio2, and DirectStorage HLE exports in `registry`.
+pub fn register_gdk_exports(registry: &mut ExportRegistry) {
+    let gdk = "xgameruntime";
+    registry.register_alias("xgameplatform", gdk);
+
+    registry.register_fn(
+        gdk,
+        "XGameRuntimeInitialize",
+        win64_xgame_runtime_initialize as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XGameRuntimeUninitialize",
+        win64_xgame_runtime_uninitialize as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XTaskQueueCreate",
+        win64_xtask_queue_create as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XTaskQueueCloseHandle",
+        win64_xtask_queue_close_handle as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XTaskQueueDuplicateHandle",
+        win64_xtask_queue_duplicate_handle as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XTaskQueueSubmitCallback",
+        win64_xtask_queue_submit_callback as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XTaskQueueSubmitDelayedCallback",
+        win64_xtask_queue_submit_delayed_callback as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XTaskQueueDispatch",
+        win64_xtask_queue_dispatch as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XAsyncGetStatus",
+        win64_xasync_get_status as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XAsyncGetResultSize",
+        win64_xasync_get_result_size as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XAsyncCancel",
+        win64_xasync_cancel as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XUserAddAsync",
+        win64_xuser_add_async as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XUserAddResult",
+        win64_xuser_add_result as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XUserCloseHandle",
+        win64_xuser_close_handle as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XUserDuplicateHandle",
+        win64_xuser_duplicate_handle as *const () as usize,
+    );
+    registry.register_fn(gdk, "XUserGetId", win64_xuser_get_id as *const () as usize);
+    registry.register_fn(
+        gdk,
+        "XUserGetGamertag",
+        win64_xuser_get_gamertag as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XUserGetState",
+        win64_xuser_get_state as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XSystemGetDeviceType",
+        win64_xsystem_get_device_type as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XSystemGetConsoleId",
+        win64_xsystem_get_console_id as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XSystemGetAppSpecificDeviceId",
+        win64_xsystem_get_app_specific_device_id as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XGameGetXboxTitleId",
+        win64_xgame_get_xbox_title_id as *const () as usize,
+    );
+
+    crate::xaudio2::register_xaudio2_exports(registry);
+    crate::dstorage::register_dstorage_exports(registry);
+}
