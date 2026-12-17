@@ -17,6 +17,8 @@ use crate::kernel::{KernelContext, WorkerContextGuard};
 pub const S_OK: i32 = 0;
 /// `E_PENDING` (`0x8000000A`).
 pub const E_PENDING: i32 = 0x8000_000Au32 as i32;
+/// `E_NOINTERFACE` (`0x80004002`).
+pub const E_NOINTERFACE: i32 = 0x8000_4002u32 as i32;
 /// `E_POINTER` (`0x80004003`).
 pub const E_POINTER: i32 = 0x8000_4003u32 as i32;
 /// `E_ABORT` (`0x80004004`).
@@ -611,8 +613,7 @@ pub unsafe extern "win64" fn win64_xgame_runtime_initialize_internal(
     S_OK
 }
 
-/// `XGameRuntimeUninitialize()`.
-pub extern "win64" fn win64_xgame_runtime_uninitialize() {
+fn decrement_runtime_init_refs() -> usize {
     let mut cur = RUNTIME_INIT_REFS.load(Ordering::Acquire);
     let mut next_val = cur;
     while cur > 0 {
@@ -632,7 +633,113 @@ pub extern "win64" fn win64_xgame_runtime_uninitialize() {
             }
         }
     }
+    next_val
+}
+
+fn format_mixed_endian_guid(bytes: &[u8; 16]) -> String {
+    let d1 = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    let d2 = u16::from_le_bytes([bytes[4], bytes[5]]);
+    let d3 = u16::from_le_bytes([bytes[6], bytes[7]]);
+    format!(
+        "{{{d1:08X}-{d2:04X}-{d3:04X}-{:02X}{:02X}-{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}}}",
+        bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]
+    )
+}
+
+/// `XGameRuntimeUninitialize()`.
+pub extern "win64" fn win64_xgame_runtime_uninitialize() {
+    let next_val = decrement_runtime_init_refs();
     crate::trace::record_hle_call(format!("XGameRuntimeUninitialize() (refs={next_val})"));
+}
+
+/// `InitializeApiImpl(version, build) -> HRESULT`.
+///
+/// # Safety
+///
+/// Caller must invoke using the Win64 ABI.
+pub unsafe extern "win64" fn win64_initialize_api_impl(version: u64, build: u64) -> i32 {
+    RUNTIME_INIT_REFS.fetch_add(1, Ordering::AcqRel);
+    crate::trace::record_hle_call(format!(
+        "InitializeApiImpl(version={version:#x}, build={build:#x}) -> S_OK"
+    ));
+    S_OK
+}
+
+/// `InitializeApiImplEx(version, build, flags) -> HRESULT`.
+///
+/// # Safety
+///
+/// Caller must invoke using the Win64 ABI.
+pub unsafe extern "win64" fn win64_initialize_api_impl_ex(
+    version: u64,
+    build: u64,
+    flags: u32,
+) -> i32 {
+    RUNTIME_INIT_REFS.fetch_add(1, Ordering::AcqRel);
+    crate::trace::record_hle_call(format!(
+        "InitializeApiImplEx(version={version:#x}, build={build:#x}, flags={flags:#x}) -> S_OK"
+    ));
+    S_OK
+}
+
+/// `InitializeApiImplEx2(version, build, options) -> HRESULT`.
+///
+/// # Safety
+///
+/// `options` is logged as an opaque address and is never dereferenced.
+pub unsafe extern "win64" fn win64_initialize_api_impl_ex2(
+    version: u64,
+    build: u64,
+    options: *const c_void,
+) -> i32 {
+    RUNTIME_INIT_REFS.fetch_add(1, Ordering::AcqRel);
+    crate::trace::record_hle_call(format!(
+        "InitializeApiImplEx2(version={version:#x}, build={build:#x}, options={:#x}) -> S_OK",
+        options as usize
+    ));
+    S_OK
+}
+
+/// `UninitializeApiImpl()`.
+///
+/// # Safety
+///
+/// Caller must invoke using the Win64 ABI.
+pub unsafe extern "win64" fn win64_uninitialize_api_impl() {
+    let next_val = decrement_runtime_init_refs();
+    crate::trace::record_hle_call(format!("UninitializeApiImpl() (refs={next_val})"));
+}
+
+/// `QueryApiImpl(provider_id, interface_id, ppv_object) -> HRESULT`.
+///
+/// # Safety
+///
+/// Non-null `provider_id` and `interface_id` must point to 16-byte GUIDs, and
+/// non-null `ppv_object` must be writable.
+pub unsafe extern "win64" fn win64_query_api_impl(
+    provider_id: *const [u8; 16],
+    interface_id: *const [u8; 16],
+    ppv_object: *mut *mut c_void,
+) -> i32 {
+    if !ppv_object.is_null() {
+        // SAFETY: caller guarantees `ppv_object` is writable when non-null.
+        unsafe {
+            *ppv_object = std::ptr::null_mut();
+        }
+    } else {
+        return E_POINTER;
+    }
+    if provider_id.is_null() || interface_id.is_null() {
+        return E_INVALIDARG;
+    }
+    // SAFETY: caller guarantees non-null `provider_id` and `interface_id` point to 16-byte GUIDs.
+    let provider_guid = format_mixed_endian_guid(unsafe { &*provider_id });
+    // SAFETY: caller guarantees non-null `interface_id` points to a 16-byte GUID.
+    let iid_guid = format_mixed_endian_guid(unsafe { &*interface_id });
+    crate::trace::record_hle_call(format!(
+        "QueryApiImpl(provider={provider_guid}, iid={iid_guid}) -> E_NOINTERFACE"
+    ));
+    E_NOINTERFACE
 }
 
 /// `XTaskQueueCreate(work_mode, completion_mode, queue) -> HRESULT`.
@@ -1386,6 +1493,33 @@ pub extern "win64" fn win64_xerror_set_options(
     guard.options_debugger_not_present = options_debugger_not_present;
 }
 
+/// `XErrorReport(hr, msg) -> bool`.
+///
+/// # Safety
+///
+/// `msg` may be null or point to a NUL-terminated string (at most 512 bytes are scanned).
+pub unsafe extern "win64" fn win64_xerror_report(hr: i32, msg: *const u8) -> u8 {
+    let msg_str = if msg.is_null() {
+        String::new()
+    } else {
+        let mut len = 0usize;
+        while len < 512 {
+            // SAFETY: caller guarantees `msg` is readable up to the NUL terminator (bounded at 512 bytes).
+            if unsafe { *msg.add(len) } == 0 {
+                break;
+            }
+            len += 1;
+        }
+        // SAFETY: `msg` is non-null and `len <= 512` bytes were verified readable.
+        let bytes = unsafe { std::slice::from_raw_parts(msg, len) };
+        String::from_utf8_lossy(bytes).into_owned()
+    };
+    crate::trace::record_hle_call(format!(
+        "XErrorReport(hr={hr:#010x}, msg=\"{msg_str}\") -> false"
+    ));
+    0
+}
+
 /// `XThreadIsTimeSensitive() -> bool`.
 pub extern "win64" fn win64_xthread_is_time_sensitive() -> bool {
     THREAD_TIME_SENSITIVE.with(std::cell::Cell::get)
@@ -1430,6 +1564,31 @@ pub fn register_gdk_exports(registry: &mut ExportRegistry) {
         gdk,
         "XGameRuntimeUninitialize",
         win64_xgame_runtime_uninitialize as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "InitializeApiImpl",
+        win64_initialize_api_impl as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "InitializeApiImplEx",
+        win64_initialize_api_impl_ex as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "InitializeApiImplEx2",
+        win64_initialize_api_impl_ex2 as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "UninitializeApiImpl",
+        win64_uninitialize_api_impl as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "QueryApiImpl",
+        win64_query_api_impl as *const () as usize,
     );
     registry.register_fn(
         gdk,
@@ -1562,6 +1721,11 @@ pub fn register_gdk_exports(registry: &mut ExportRegistry) {
         gdk,
         "XErrorSetOptions",
         win64_xerror_set_options as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XErrorReport",
+        win64_xerror_report as *const () as usize,
     );
     registry.register_fn(
         gdk,
