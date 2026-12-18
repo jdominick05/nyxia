@@ -1834,6 +1834,49 @@ fn create_reserved_resource2_validation_errors_and_output_contract() {
         );
         assert!(out.is_null());
 
+        // Observed Xbox console-only resource flags are not accepted by the Windows slot-78
+        // reserved-resource validator, which keeps its public-only mask.
+        for flags in [0x0030_0000u32, 0x0030_0005] {
+            let mut console_flags = desc;
+            console_flags.flags = flags;
+            out = 0x888Cusize as *mut c_void;
+            assert_eq!(
+                call_windows_reserved2(
+                    dev_ptr,
+                    &console_flags,
+                    D3D12_BARRIER_LAYOUT_UNDEFINED,
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null(),
+                    &IID_ID3D12RESOURCE,
+                    &mut out,
+                ),
+                E_INVALIDARG
+            );
+            assert!(out.is_null());
+        }
+        let mut console_tex = tex;
+        console_tex.flags = 0x0030_0000;
+        out = 0x888Dusize as *mut c_void;
+        assert_eq!(
+            call_windows_reserved2(
+                dev_ptr,
+                &console_tex,
+                D3D12_BARRIER_LAYOUT_COMMON,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null(),
+                &IID_ID3D12RESOURCE,
+                &mut out,
+            ),
+            E_INVALIDARG
+        );
+        assert!(out.is_null());
+        assert!(host.created_reserved_buffers.lock().unwrap().is_empty());
+        assert!(host.created_reserved_textures.lock().unwrap().is_empty());
+
         // Texture validation errors and layout classes.
         for mutated in [
             {

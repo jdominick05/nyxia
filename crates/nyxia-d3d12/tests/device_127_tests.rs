@@ -62,15 +62,18 @@ use nyxia_d3d12::types::{
     D3D12_HEAP_FLAGS_DOCUMENTED_MASK, D3D12_HEAP_FLAGS_REFUSED_MASK, D3D12_HEAP_PROPERTIES,
     D3D12_HEAP_TYPE_CUSTOM, D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_TYPE_READBACK,
     D3D12_HEAP_TYPE_UPLOAD, D3D12_MIP_REGION, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DESC1,
-    D3D12_RESOURCE_DIMENSION_TEXTURE1D, D3D12_RESOURCE_DIMENSION_TEXTURE3D,
-    D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
-    D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS,
-    D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE,
+    D3D12_RESOURCE_DIMENSION_TEXTURE1D, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+    D3D12_RESOURCE_DIMENSION_TEXTURE3D, D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER,
+    D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+    D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE, D3D12_RESOURCE_FLAG_NONE,
+    D3D12_RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE,
     D3D12_RESOURCE_FLAG_VIDEO_DECODE_REFERENCE_ONLY,
     D3D12_RESOURCE_FLAG_VIDEO_ENCODE_REFERENCE_ONLY, D3D12_TEXTURE_LAYOUT_64KB_STANDARD_SWIZZLE,
     D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
     D3D12_TEXTURE_LAYOUT_UNKNOWN, DXGI_FORMAT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R32_UINT,
-    DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC, dxgi_to_format,
+    DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC, XBOX_CONSOLE_RESOURCE_FLAGS_MASK,
+    d3d12_barrier_layout_to_gantry, dxgi_to_format,
 };
 use nyxia_d3d12::xbox_device::{
     ID3D12DeviceXboxDiscoveryVtbl, XBOX_DEVICE_EXT_BASE_SLOT, XBOX_DEVICE_EXT_SLOT_COUNT,
@@ -380,6 +383,52 @@ fn expected_upload_buffer(size: u64, initial_state: ResourceState) -> BufferDesc
     )
     .in_memory(MemoryClass::Upload)
     .starting_in(initial_state)
+}
+
+fn texture_usage(sampled: bool, render_target: bool, unordered_access: bool) -> TextureUsage {
+    TextureUsage {
+        sampled,
+        render_target,
+        depth_stencil: false,
+        unordered_access,
+        copy_source: true,
+        copy_dest: true,
+    }
+}
+
+fn expected_texture(
+    width: u32,
+    height: u32,
+    usage: TextureUsage,
+    initial_state: ResourceState,
+) -> TextureDesc {
+    let mut desc = TextureDesc::texture_2d(
+        width,
+        height,
+        dxgi_to_format(DXGI_FORMAT_R8G8B8A8_UNORM).unwrap(),
+        usage,
+    )
+    .with_layers(1)
+    .with_mips(1)
+    .in_memory(MemoryClass::Device)
+    .starting_in(initial_state);
+    desc.sample_count = 1;
+    desc
+}
+
+fn observed_console_desc() -> D3D12_RESOURCE_DESC {
+    D3D12_RESOURCE_DESC::texture_2d(
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        3840,
+        2160,
+        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET
+            | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
+            | XBOX_CONSOLE_RESOURCE_FLAGS_MASK,
+    )
+}
+
+fn expected_console_texture(initial_state: ResourceState) -> TextureDesc {
+    expected_texture(3840, 2160, texture_usage(true, true, true), initial_state)
 }
 
 // ---------------------------------------------------------------------------
@@ -1547,6 +1596,912 @@ fn slot127_texture_initial_layout_mapping_and_no_state_bleed() {
             assert_eq!(host.destroyed_textures.lock().unwrap().len(), index + 1);
         }
         assert_eq!(host.address_calls.load(Ordering::Relaxed), 0);
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Observed Xbox console-only resource flags for slot 127 (M8V issue #177)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn slot127_console_resource_flag_constants_and_disjoint_masks() {
+    assert_eq!(D3D12_RESOURCE_FLAG_NONE, 0);
+    assert_eq!(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, 0x1);
+    assert_eq!(D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, 0x2);
+    assert_eq!(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, 0x4);
+    assert_eq!(D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE, 0x8);
+    assert_eq!(D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER, 0x10);
+    assert_eq!(D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS, 0x20);
+    assert_eq!(D3D12_RESOURCE_FLAG_VIDEO_DECODE_REFERENCE_ONLY, 0x40);
+    assert_eq!(D3D12_RESOURCE_FLAG_VIDEO_ENCODE_REFERENCE_ONLY, 0x80);
+    assert_eq!(D3D12_RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE, 0x100);
+    assert_eq!(XBOX_CONSOLE_RESOURCE_FLAGS_MASK, 0x0030_0000);
+    assert_eq!(XBOX_CONSOLE_RESOURCE_FLAGS_MASK, 0x0010_0000 | 0x0020_0000);
+
+    let public_mask = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET
+        | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL
+        | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
+        | D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE
+        | D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER
+        | D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS
+        | D3D12_RESOURCE_FLAG_VIDEO_DECODE_REFERENCE_ONLY
+        | D3D12_RESOURCE_FLAG_VIDEO_ENCODE_REFERENCE_ONLY
+        | D3D12_RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE;
+    assert_eq!(public_mask, 0x1ff);
+    let unsupported_mask = D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER
+        | D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS
+        | D3D12_RESOURCE_FLAG_VIDEO_DECODE_REFERENCE_ONLY
+        | D3D12_RESOURCE_FLAG_VIDEO_ENCODE_REFERENCE_ONLY
+        | D3D12_RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE;
+    assert_eq!(unsupported_mask, 0x1f0);
+    assert_eq!(XBOX_CONSOLE_RESOURCE_FLAGS_MASK & public_mask, 0);
+    assert_eq!(XBOX_CONSOLE_RESOURCE_FLAGS_MASK & unsupported_mask, 0);
+    assert_eq!(
+        XBOX_CONSOLE_RESOURCE_FLAGS_MASK & !public_mask,
+        XBOX_CONSOLE_RESOURCE_FLAGS_MASK
+    );
+    assert_eq!(
+        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET
+            | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
+            | XBOX_CONSOLE_RESOURCE_FLAGS_MASK,
+        0x300005
+    );
+
+    assert_eq!(D3D12_BARRIER_LAYOUT_RENDER_TARGET, 2);
+    assert_eq!(D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS, 3);
+    assert_eq!(
+        d3d12_barrier_layout_to_gantry(D3D12_BARRIER_LAYOUT_RENDER_TARGET),
+        Some(ResourceState::RenderTarget)
+    );
+    assert_eq!(
+        d3d12_barrier_layout_to_gantry(D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS),
+        Some(ResourceState::UnorderedAccess)
+    );
+}
+
+#[test]
+fn slot127_observed_console_flags_acceptance_preserves_desc_and_host_usage() {
+    let (host, dyn_host) = recording_host();
+    with_xbox_device(dyn_host, |dev_ptr, _, _| {
+        let dev = unsafe { &*(dev_ptr as *const ID3D12Device) };
+        let hp = default_heap_props();
+        let observed = observed_console_desc();
+        assert_eq!(observed.dimension, D3D12_RESOURCE_DIMENSION_TEXTURE2D);
+        assert_eq!(observed.width, 3840);
+        assert_eq!(observed.height, 2160);
+        assert_eq!(observed.depth_or_array_size, 1);
+        assert_eq!(observed.mip_levels, 1);
+        assert_eq!(observed.format, DXGI_FORMAT_R8G8B8A8_UNORM);
+        assert_eq!(observed.layout, D3D12_TEXTURE_LAYOUT_UNKNOWN);
+        assert_eq!(observed.flags, 0x300005);
+        assert_eq!(observed.alignment, 0);
+
+        let clear = 0x3usize as *const c_void;
+        let mut out: *mut c_void = 0xDEAD_BEEFusize as *mut c_void;
+        let hr = call_slot127(
+            dev_ptr,
+            &hp,
+            D3D12_HEAP_FLAG_ALLOW_DISPLAY,
+            &observed,
+            D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
+            clear,
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null(),
+            &IID_ID3D12RESOURCE,
+            &mut out,
+        );
+        assert_eq!(hr, S_OK);
+        assert!(!out.is_null());
+        let created = host.created_textures.lock().unwrap().clone();
+        assert_eq!(created.len(), 1);
+        assert_eq!(
+            created[0],
+            expected_console_texture(ResourceState::UnorderedAccess)
+        );
+        assert_eq!(created[0].usage, texture_usage(true, true, true));
+        assert_eq!(created[0].sample_count, 1);
+        assert_eq!(created[0].memory, MemoryClass::Device);
+        assert!(host.created_buffers.lock().unwrap().is_empty());
+        assert_eq!(host.address_calls.load(Ordering::Relaxed), 0);
+        let got_desc = resource_desc(out);
+        assert_eq!(got_desc, observed);
+        assert_eq!(got_desc.flags, 0x300005);
+        assert_eq!(resource_gpu_va(out), 0);
+        let mut got_hp = D3D12_HEAP_PROPERTIES::default();
+        let mut got_flags = 0xFFFF_FFFFu32;
+        assert_eq!(
+            resource_heap_properties(out, &mut got_hp, &mut got_flags),
+            S_OK
+        );
+        assert_eq!(got_hp, hp);
+        assert_eq!(got_flags, D3D12_HEAP_FLAG_ALLOW_DISPLAY);
+        assert_eq!(got_flags, 0x8);
+        assert!(dev.state.buffer_addrs.resolve(0x1000_0000).is_none());
+
+        for iid in [
+            IID_ID3D12RESOURCE,
+            IID_ID3D12PAGEABLE,
+            IID_ID3D12DEVICE_CHILD,
+            IID_ID3D12OBJECT,
+            IID_IUNKNOWN,
+        ] {
+            let mut obj: *mut c_void = std::ptr::null_mut();
+            assert_eq!(com_qi(out, &iid, &mut obj), S_OK);
+            assert!(!obj.is_null());
+            assert_eq!(resource_ref_count(out), 2);
+            assert_eq!(unsafe { com_release(obj) }, 1);
+            assert_eq!(resource_ref_count(out), 1);
+        }
+        for iid in [bogus_guid(), IID_ID3D12HEAP] {
+            let mut obj: *mut c_void = 0xBAD0usize as *mut c_void;
+            assert_eq!(com_qi(out, &iid, &mut obj), E_NOINTERFACE);
+            assert!(obj.is_null());
+            assert_eq!(resource_ref_count(out), 1);
+        }
+        assert_eq!(unsafe { com_release(out) }, 0);
+        assert_eq!(host.destroyed_textures.lock().unwrap().len(), 1);
+        assert!(host.destroyed_buffers.lock().unwrap().is_empty());
+
+        // Capability probe: null out returns S_FALSE without reading riid/castable sentinels.
+        let before_probe = (
+            host.created_textures.lock().unwrap().len(),
+            host.destroyed_textures.lock().unwrap().len(),
+            host.address_calls.load(Ordering::Relaxed),
+        );
+        let probe_hr = call_slot127(
+            dev_ptr,
+            &hp,
+            D3D12_HEAP_FLAG_ALLOW_DISPLAY,
+            &observed,
+            D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
+            clear,
+            std::ptr::null_mut(),
+            0,
+            0x2usize as *const DXGI_FORMAT,
+            0x1usize as *const GUID,
+            std::ptr::null_mut(),
+        );
+        assert_eq!(probe_hr, S_FALSE);
+        assert_eq!(host.created_textures.lock().unwrap().len(), before_probe.0);
+        assert_eq!(
+            host.destroyed_textures.lock().unwrap().len(),
+            before_probe.1
+        );
+        assert_eq!(host.address_calls.load(Ordering::Relaxed), before_probe.2);
+
+        // Alternate supported public layout 2 (RENDER_TARGET) for the same observed desc.
+        let mut out_rt: *mut c_void = 0xDEAD_BEEFusize as *mut c_void;
+        let hr = call_slot127(
+            dev_ptr,
+            &hp,
+            D3D12_HEAP_FLAG_ALLOW_DISPLAY,
+            &observed,
+            D3D12_BARRIER_LAYOUT_RENDER_TARGET,
+            clear,
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null(),
+            &IID_ID3D12RESOURCE,
+            &mut out_rt,
+        );
+        assert_eq!(hr, S_OK);
+        assert!(!out_rt.is_null());
+        let created = host.created_textures.lock().unwrap().clone();
+        assert_eq!(created.len(), 2);
+        assert_eq!(
+            created[1],
+            expected_console_texture(ResourceState::RenderTarget)
+        );
+        assert_eq!(resource_desc(out_rt), observed);
+        assert_eq!(unsafe { com_release(out_rt) }, 0);
+        assert_eq!(host.destroyed_textures.lock().unwrap().len(), 2);
+
+        // Public-only flags 0x5 yield an identical host TextureDesc and verbatim GetDesc flags.
+        let mut public_only = observed;
+        public_only.flags =
+            D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        assert_eq!(public_only.flags, 0x5);
+        let mut out_pub: *mut c_void = 0xDEAD_BEEFusize as *mut c_void;
+        let hr = call_slot127(
+            dev_ptr,
+            &hp,
+            D3D12_HEAP_FLAG_ALLOW_DISPLAY,
+            &public_only,
+            D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
+            clear,
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null(),
+            &IID_ID3D12RESOURCE,
+            &mut out_pub,
+        );
+        assert_eq!(hr, S_OK);
+        assert!(!out_pub.is_null());
+        let created = host.created_textures.lock().unwrap().clone();
+        assert_eq!(created.len(), 3);
+        assert_eq!(
+            created[2], created[0],
+            "console bits must not alter the host TextureDesc"
+        );
+        assert_eq!(resource_desc(out_pub).flags, 0x5);
+        assert_eq!(unsafe { com_release(out_pub) }, 0);
+        assert_eq!(host.destroyed_textures.lock().unwrap().len(), 3);
+        assert_eq!(host.address_calls.load(Ordering::Relaxed), 0);
+    });
+}
+
+#[test]
+fn slot127_console_flag_subsets_map_only_public_bits_into_host_usage() {
+    let (host, dyn_host) = recording_host();
+    with_xbox_device(dyn_host, |dev_ptr, _, _| {
+        let dev = unsafe { &*(dev_ptr as *const ID3D12Device) };
+        let hp = default_heap_props();
+        let plain = plain_texture_desc();
+
+        let texture_cases = [
+            (
+                XBOX_CONSOLE_RESOURCE_FLAGS_MASK,
+                texture_usage(true, false, false),
+                "console-only 0x300000",
+            ),
+            (
+                0x0010_0000,
+                texture_usage(true, false, false),
+                "lower console bit alone",
+            ),
+            (
+                0x0020_0000,
+                texture_usage(true, false, false),
+                "upper console bit alone",
+            ),
+            (
+                0x0030_0001,
+                texture_usage(true, true, false),
+                "console bits plus render target",
+            ),
+            (
+                0x0030_0004,
+                texture_usage(true, false, true),
+                "console bits plus unordered access",
+            ),
+            (
+                0x0030_0005,
+                texture_usage(true, true, true),
+                "console bits plus render target and unordered access",
+            ),
+        ];
+        for (index, (flags, usage, label)) in texture_cases.iter().enumerate() {
+            let mut desc = plain;
+            desc.flags = *flags;
+            let mut out: *mut c_void = 0xDEAD_BEEFusize as *mut c_void;
+            let hr = call_slot127(
+                dev_ptr,
+                &hp,
+                D3D12_HEAP_FLAG_NONE,
+                &desc,
+                D3D12_BARRIER_LAYOUT_COMMON,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null(),
+                &IID_ID3D12RESOURCE,
+                &mut out,
+            );
+            assert_eq!(hr, S_OK, "case {label}");
+            assert!(!out.is_null(), "case {label}");
+            let created = host.created_textures.lock().unwrap().clone();
+            assert_eq!(created.len(), index + 1, "case {label}");
+            assert_eq!(
+                created[index],
+                expected_texture(64, 64, *usage, ResourceState::Common),
+                "case {label}"
+            );
+            let got_desc = resource_desc(out);
+            assert_eq!(got_desc, desc, "case {label}");
+            assert_eq!(got_desc.flags, *flags, "case {label}");
+            assert_eq!(resource_gpu_va(out), 0, "case {label}");
+            let mut got_hp = D3D12_HEAP_PROPERTIES::default();
+            let mut got_flags = 0xFFFF_FFFFu32;
+            assert_eq!(
+                resource_heap_properties(out, &mut got_hp, &mut got_flags),
+                S_OK,
+                "case {label}"
+            );
+            assert_eq!(got_hp, hp, "case {label}");
+            assert_eq!(got_flags, D3D12_HEAP_FLAG_NONE, "case {label}");
+            assert_eq!(unsafe { com_release(out) }, 0, "case {label}");
+            assert_eq!(
+                host.destroyed_textures.lock().unwrap().len(),
+                index + 1,
+                "case {label}"
+            );
+            assert!(host.created_buffers.lock().unwrap().is_empty());
+            assert_eq!(host.address_calls.load(Ordering::Relaxed), 0);
+            assert!(dev.state.buffer_addrs.resolve(0x1000_0000).is_none());
+        }
+
+        // Console bits plus public UAV on a buffer map only the public bit into BufferDesc.
+        let mut buf_desc = valid_buffer_desc();
+        buf_desc.flags = 0x0030_0004;
+        let mut out_buf: *mut c_void = 0xDEAD_BEEFusize as *mut c_void;
+        let hr = call_slot127(
+            dev_ptr,
+            &hp,
+            D3D12_HEAP_FLAG_NONE,
+            &buf_desc,
+            D3D12_BARRIER_LAYOUT_UNDEFINED,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null(),
+            &IID_ID3D12RESOURCE,
+            &mut out_buf,
+        );
+        assert_eq!(hr, S_OK);
+        assert!(!out_buf.is_null());
+        let created_buffers = host.created_buffers.lock().unwrap().clone();
+        assert_eq!(created_buffers.len(), 1);
+        assert_eq!(
+            created_buffers[0],
+            expected_device_buffer(0x4000, true, ResourceState::Common)
+        );
+        assert_eq!(resource_desc(out_buf), buf_desc);
+        assert_eq!(resource_desc(out_buf).flags, 0x0030_0004);
+        let addr = resource_gpu_va(out_buf);
+        assert_eq!(addr, RecordingHost::buffer_address_for_index(0));
+        assert!(dev.state.buffer_addrs.resolve(addr).is_some());
+        let mut got_hp = D3D12_HEAP_PROPERTIES::default();
+        let mut got_flags = 0xFFFF_FFFFu32;
+        assert_eq!(
+            resource_heap_properties(out_buf, &mut got_hp, &mut got_flags),
+            S_OK
+        );
+        assert_eq!(got_hp, hp);
+        assert_eq!(got_flags, D3D12_HEAP_FLAG_NONE);
+        assert_eq!(unsafe { com_release(out_buf) }, 0);
+        assert_eq!(host.destroyed_buffers.lock().unwrap().len(), 1);
+        assert_eq!(host.address_calls.load(Ordering::Relaxed), 1);
+    });
+}
+
+#[test]
+fn slot127_console_flags_validation_rejections_preserve_state() {
+    let (host, dyn_host) = recording_host();
+    with_xbox_device(dyn_host, |dev_ptr, _, _| {
+        let dev = unsafe { &*(dev_ptr as *const ID3D12Device) };
+        let hp = default_heap_props();
+        let observed = observed_console_desc();
+        let plain = plain_texture_desc();
+        let buffer = valid_buffer_desc();
+
+        let expect = |test_hp: &D3D12_HEAP_PROPERTIES,
+                      heap_flags: u32,
+                      desc: &D3D12_RESOURCE_DESC,
+                      layout: D3D12_BARRIER_LAYOUT,
+                      expected: HRESULT,
+                      label: &str| {
+            let (hr, out) = call_default(
+                dev_ptr,
+                test_hp,
+                heap_flags,
+                desc,
+                layout,
+                Some(&IID_ID3D12RESOURCE),
+            );
+            assert_eq!(hr, expected, "case {label}");
+            assert!(out.is_null(), "case {label} must leave out null");
+        };
+
+        // Unknown bits outside the public-plus-console mask -> E_INVALIDARG.
+        for flags in [
+            0x300005 | 0x400000,
+            0x400000,
+            0x0010_0000 | 0x400000,
+            0x80000,
+            0x2000,
+            0x4000,
+        ] {
+            let mut display_desc = observed;
+            display_desc.flags = flags;
+            expect(
+                &hp,
+                D3D12_HEAP_FLAG_ALLOW_DISPLAY,
+                &display_desc,
+                D3D12_BARRIER_LAYOUT_COMMON,
+                E_INVALIDARG,
+                "unknown bit on observed display texture",
+            );
+            let mut tex = plain;
+            tex.flags = flags;
+            expect(
+                &hp,
+                D3D12_HEAP_FLAG_NONE,
+                &tex,
+                D3D12_BARRIER_LAYOUT_COMMON,
+                E_INVALIDARG,
+                "unknown bit on plain texture",
+            );
+            let mut buf = buffer;
+            buf.flags = flags;
+            expect(
+                &hp,
+                D3D12_HEAP_FLAG_NONE,
+                &buf,
+                D3D12_BARRIER_LAYOUT_UNDEFINED,
+                E_INVALIDARG,
+                "unknown bit on buffer",
+            );
+        }
+
+        // Each unsupported public flag combined with console bits remains E_NOTIMPL.
+        for bit in [
+            D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER,
+            D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS,
+            D3D12_RESOURCE_FLAG_VIDEO_DECODE_REFERENCE_ONLY,
+            D3D12_RESOURCE_FLAG_VIDEO_ENCODE_REFERENCE_ONLY,
+            D3D12_RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE,
+        ] {
+            for base in [XBOX_CONSOLE_RESOURCE_FLAGS_MASK, 0x300005] {
+                let flags = base | bit;
+                let mut tex = plain;
+                tex.flags = flags;
+                expect(
+                    &hp,
+                    D3D12_HEAP_FLAG_NONE,
+                    &tex,
+                    D3D12_BARRIER_LAYOUT_COMMON,
+                    E_NOTIMPL,
+                    "unsupported public bit with console texture",
+                );
+                let mut buf = buffer;
+                buf.flags = flags;
+                expect(
+                    &hp,
+                    D3D12_HEAP_FLAG_NONE,
+                    &buf,
+                    D3D12_BARRIER_LAYOUT_UNDEFINED,
+                    E_NOTIMPL,
+                    "unsupported public bit with console buffer",
+                );
+            }
+        }
+
+        // ALLOW_DISPLAY incompatibility keeps precedence over unsupported public flags.
+        for conflict in [
+            D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+            D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER,
+            D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL | D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER,
+        ] {
+            let mut desc = observed;
+            desc.flags |= conflict;
+            expect(
+                &hp,
+                D3D12_HEAP_FLAG_ALLOW_DISPLAY,
+                &desc,
+                D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
+                E_INVALIDARG,
+                "display incompatibility precedence",
+            );
+        }
+
+        // Console bits do not relax ALLOW_DISPLAY shape/field restrictions.
+        for heap_ty in [D3D12_HEAP_TYPE_UPLOAD, D3D12_HEAP_TYPE_READBACK] {
+            let bad_hp = D3D12_HEAP_PROPERTIES::new(heap_ty);
+            expect(
+                &bad_hp,
+                D3D12_HEAP_FLAG_ALLOW_DISPLAY,
+                &observed,
+                D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
+                E_INVALIDARG,
+                "display console bits on non-default heap",
+            );
+        }
+        expect(
+            &hp,
+            D3D12_HEAP_FLAG_ALLOW_DISPLAY,
+            &{
+                let mut d = observed;
+                d.dimension = D3D12_RESOURCE_DIMENSION_TEXTURE1D;
+                d.height = 1;
+                d
+            },
+            D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
+            E_INVALIDARG,
+            "display console texture1d",
+        );
+        expect(
+            &hp,
+            D3D12_HEAP_FLAG_ALLOW_DISPLAY,
+            &{
+                let mut d = observed;
+                d.dimension = D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+                d
+            },
+            D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
+            E_INVALIDARG,
+            "display console texture3d",
+        );
+        expect(
+            &hp,
+            D3D12_HEAP_FLAG_ALLOW_DISPLAY,
+            &{
+                let mut d = buffer;
+                d.flags = 0x300005;
+                d
+            },
+            D3D12_BARRIER_LAYOUT_UNDEFINED,
+            E_INVALIDARG,
+            "display console buffer",
+        );
+        for dimension in [0u32, 5] {
+            expect(
+                &hp,
+                D3D12_HEAP_FLAG_ALLOW_DISPLAY,
+                &{
+                    let mut d = observed;
+                    d.dimension = dimension;
+                    d
+                },
+                D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
+                E_INVALIDARG,
+                "display console unknown dimension",
+            );
+        }
+        for alignment in [D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT, 4096] {
+            expect(
+                &hp,
+                D3D12_HEAP_FLAG_ALLOW_DISPLAY,
+                &{
+                    let mut d = observed;
+                    d.alignment = alignment;
+                    d
+                },
+                D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
+                E_INVALIDARG,
+                "display console alignment",
+            );
+        }
+        expect(
+            &hp,
+            D3D12_HEAP_FLAG_ALLOW_DISPLAY,
+            &{
+                let mut d = observed;
+                d.depth_or_array_size = 3;
+                d
+            },
+            D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
+            E_INVALIDARG,
+            "display console array size 3",
+        );
+        expect(
+            &hp,
+            D3D12_HEAP_FLAG_ALLOW_DISPLAY,
+            &{
+                let mut d = observed;
+                d.mip_levels = 2;
+                d
+            },
+            D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
+            E_INVALIDARG,
+            "display console mips 2",
+        );
+        expect(
+            &hp,
+            D3D12_HEAP_FLAG_ALLOW_DISPLAY,
+            &{
+                let mut d = observed;
+                d.sample_desc = DXGI_SAMPLE_DESC {
+                    count: 2,
+                    quality: 0,
+                };
+                d
+            },
+            D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
+            E_INVALIDARG,
+            "display console sample count 2",
+        );
+        expect(
+            &hp,
+            D3D12_HEAP_FLAG_ALLOW_DISPLAY,
+            &{
+                let mut d = observed;
+                d.sample_desc = DXGI_SAMPLE_DESC {
+                    count: 1,
+                    quality: 1,
+                };
+                d
+            },
+            D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
+            E_INVALIDARG,
+            "display console sample quality 1",
+        );
+        for layout in [
+            D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE,
+            D3D12_TEXTURE_LAYOUT_64KB_STANDARD_SWIZZLE,
+            4u32,
+        ] {
+            expect(
+                &hp,
+                D3D12_HEAP_FLAG_ALLOW_DISPLAY,
+                &{
+                    let mut d = observed;
+                    d.layout = layout;
+                    d
+                },
+                D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
+                E_INVALIDARG,
+                "display console non-unknown descriptor layout",
+            );
+        }
+        expect(
+            &hp,
+            D3D12_HEAP_FLAG_ALLOW_DISPLAY,
+            &{
+                let mut d = observed;
+                d.format = DXGI_FORMAT_R32_UINT;
+                d
+            },
+            D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
+            E_INVALIDARG,
+            "display console format without DISPLAY support",
+        );
+        expect(
+            &hp,
+            D3D12_HEAP_FLAG_ALLOW_DISPLAY,
+            &{
+                let mut d = observed;
+                d.width = 0;
+                d
+            },
+            D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
+            E_INVALIDARG,
+            "display console width 0",
+        );
+        expect(
+            &hp,
+            D3D12_HEAP_FLAG_ALLOW_DISPLAY,
+            &{
+                let mut d = observed;
+                d.height = 0;
+                d
+            },
+            D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
+            E_INVALIDARG,
+            "display console height 0",
+        );
+        expect(
+            &hp,
+            D3D12_HEAP_FLAG_ALLOW_DISPLAY,
+            &{
+                let mut d = observed;
+                d.depth_or_array_size = 0;
+                d
+            },
+            D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
+            E_INVALIDARG,
+            "display console array size 0",
+        );
+        expect(
+            &hp,
+            D3D12_HEAP_FLAG_ALLOW_DISPLAY,
+            &{
+                let mut d = observed;
+                d.format = 0x1234;
+                d
+            },
+            D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
+            E_INVALIDARG,
+            "display console unknown numeric format",
+        );
+
+        // DENY_* heap-flag incompatibilities with console bits remain E_INVALIDARG.
+        expect(
+            &hp,
+            D3D12_HEAP_FLAG_DENY_RT_DS_TEXTURES,
+            &observed,
+            D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
+            E_INVALIDARG,
+            "deny rt/ds with observed console texture",
+        );
+        expect(
+            &hp,
+            D3D12_HEAP_FLAG_ALLOW_DISPLAY | D3D12_HEAP_FLAG_DENY_RT_DS_TEXTURES,
+            &observed,
+            D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
+            E_INVALIDARG,
+            "display deny rt/ds with observed console texture",
+        );
+        let mut plain_console = plain;
+        plain_console.flags = XBOX_CONSOLE_RESOURCE_FLAGS_MASK;
+        expect(
+            &hp,
+            D3D12_HEAP_FLAG_DENY_NON_RT_DS_TEXTURES,
+            &plain_console,
+            D3D12_BARRIER_LAYOUT_COMMON,
+            E_INVALIDARG,
+            "deny non-rt/ds with console-only texture",
+        );
+        let mut buffer_console = buffer;
+        buffer_console.flags = 0x300005;
+        expect(
+            &hp,
+            D3D12_HEAP_FLAG_DENY_BUFFERS,
+            &buffer_console,
+            D3D12_BARRIER_LAYOUT_UNDEFINED,
+            E_INVALIDARG,
+            "deny buffers with console-flagged buffer",
+        );
+
+        assert!(host.created_buffers.lock().unwrap().is_empty());
+        assert!(host.created_textures.lock().unwrap().is_empty());
+        assert!(host.destroyed_buffers.lock().unwrap().is_empty());
+        assert!(host.destroyed_textures.lock().unwrap().is_empty());
+        assert_eq!(host.address_calls.load(Ordering::Relaxed), 0);
+        assert!(dev.state.buffer_addrs.resolve(0x1000_0000).is_none());
+    });
+}
+
+#[test]
+fn slot127_console_flags_origin_and_public_slot_boundaries_unchanged() {
+    let (win_host, win_dyn) = recording_host();
+    with_windows_device(win_dyn, |window_dev_ptr, _| {
+        let dev = unsafe { &*(window_dev_ptr as *const ID3D12Device) };
+        assert_eq!(dev.state.device_origin, DeviceOrigin::Windows);
+        let hp = default_heap_props();
+        let observed = observed_console_desc();
+        let f127 = slot127_fn(window_dev_ptr);
+        let mut out: *mut c_void = 0xDEAD_BEEFusize as *mut c_void;
+        let hr = unsafe {
+            f127(
+                window_dev_ptr,
+                (&hp as *const D3D12_HEAP_PROPERTIES) as usize,
+                D3D12_HEAP_FLAG_ALLOW_DISPLAY as usize,
+                (&observed as *const D3D12_RESOURCE_DESC) as usize,
+                D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS as usize,
+                0x3usize,
+                0,
+                0,
+                0,
+                (&IID_ID3D12RESOURCE as *const GUID) as usize,
+                (&mut out as *mut *mut c_void) as usize,
+            )
+        };
+        assert_eq!(hr, E_NOTIMPL);
+        assert_eq!(out as usize, 0xDEAD_BEEF);
+        assert!(win_host.created_textures.lock().unwrap().is_empty());
+        assert!(win_host.created_buffers.lock().unwrap().is_empty());
+        assert_eq!(win_host.address_calls.load(Ordering::Relaxed), 0);
+        assert!(dev.state.buffer_addrs.resolve(0x1000_0000).is_none());
+
+        let handler = xbox_slot127_handler();
+        let mut direct_out: *mut c_void = 0xDEAD_BEEFusize as *mut c_void;
+        let hr = unsafe {
+            handler(
+                window_dev_ptr,
+                (&hp as *const D3D12_HEAP_PROPERTIES) as usize,
+                D3D12_HEAP_FLAG_ALLOW_DISPLAY as usize,
+                (&observed as *const D3D12_RESOURCE_DESC) as usize,
+                D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS as usize,
+                0x3usize,
+                0,
+                0,
+                0,
+                (&IID_ID3D12RESOURCE as *const GUID) as usize,
+                (&mut direct_out as *mut *mut c_void) as usize,
+            )
+        };
+        assert_eq!(hr, E_INVALIDARG);
+        assert!(direct_out.is_null());
+        assert!(win_host.created_textures.lock().unwrap().is_empty());
+        assert!(win_host.created_buffers.lock().unwrap().is_empty());
+        assert_eq!(win_host.address_calls.load(Ordering::Relaxed), 0);
+
+        let slot76 = unsafe { (*dev.vtbl).create_committed_resource3 };
+        assert_eq!(
+            unsafe { slot76(0xDEAD_BEEFusize as *mut c_void, 1, 2, 3) },
+            E_NOTIMPL
+        );
+    });
+
+    let (xbox_host, xbox_dyn) = recording_host();
+    with_xbox_device(xbox_dyn, |xbox_dev_ptr, _, _| {
+        let dev = unsafe { &*(xbox_dev_ptr as *const ID3D12Device) };
+        assert_eq!(dev.state.device_origin, DeviceOrigin::Xbox);
+        let slot76 = unsafe { (*dev.vtbl).create_committed_resource3 };
+        assert_eq!(
+            unsafe { slot76(0xDEAD_BEEFusize as *mut c_void, 1, 2, 3) },
+            E_NOTIMPL
+        );
+        assert!(xbox_host.created_textures.lock().unwrap().is_empty());
+        assert!(xbox_host.created_buffers.lock().unwrap().is_empty());
+    });
+}
+
+#[test]
+fn slot127_console_flags_host_error_mapping_and_qi_cleanup() {
+    let (host, dyn_host) = recording_host();
+    with_xbox_device(dyn_host, |dev_ptr, _, _| {
+        let dev = unsafe { &*(dev_ptr as *const ID3D12Device) };
+        let hp = default_heap_props();
+        let observed = observed_console_desc();
+        let clear = 0x3usize as *const c_void;
+        let cases = [
+            (GpuError::OutOfMemory, E_OUTOFMEMORY, "out of memory"),
+            (
+                GpuError::Unsupported("synthetic console flags"),
+                E_NOTIMPL,
+                "unsupported",
+            ),
+            (
+                GpuError::InvalidArgument("synthetic console flags"),
+                E_INVALIDARG,
+                "invalid argument",
+            ),
+            (GpuError::OutOfRange, E_INVALIDARG, "out of range"),
+            (GpuError::DeviceLost, E_FAIL, "device lost"),
+            (GpuError::InvalidHandle, E_FAIL, "invalid handle"),
+        ];
+        let mut attempts = 0usize;
+        for (error, expected, label) in cases {
+            host.set_fail_create_texture(Some(error));
+            let mut out: *mut c_void = 0xDEAD_BEEFusize as *mut c_void;
+            let hr = call_slot127(
+                dev_ptr,
+                &hp,
+                D3D12_HEAP_FLAG_ALLOW_DISPLAY,
+                &observed,
+                D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
+                clear,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null(),
+                &IID_ID3D12RESOURCE,
+                &mut out,
+            );
+            assert_eq!(hr, expected, "host failure {label}");
+            assert!(out.is_null(), "host failure {label}");
+            attempts += 1;
+            assert_eq!(host.created_textures.lock().unwrap().len(), attempts);
+            assert!(host.destroyed_textures.lock().unwrap().is_empty());
+            assert!(host.destroyed_buffers.lock().unwrap().is_empty());
+            assert_eq!(host.created_buffers.lock().unwrap().len(), 0);
+            assert_eq!(host.next_texture.load(Ordering::Relaxed), 0);
+            assert_eq!(host.next_buffer.load(Ordering::Relaxed), 0);
+            assert_eq!(host.address_calls.load(Ordering::Relaxed), 0);
+            assert!(dev.state.buffer_addrs.resolve(0x1000_0000).is_none());
+            host.set_fail_create_texture(None);
+        }
+
+        // Successful observed create followed by QI failure destroys exactly once.
+        let mut out: *mut c_void = 0xDEAD_BEEFusize as *mut c_void;
+        let hr = call_slot127(
+            dev_ptr,
+            &hp,
+            D3D12_HEAP_FLAG_ALLOW_DISPLAY,
+            &observed,
+            D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
+            clear,
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null(),
+            &IID_ID3D12HEAP,
+            &mut out,
+        );
+        assert_eq!(hr, E_NOINTERFACE);
+        assert!(out.is_null());
+        let created = host.created_textures.lock().unwrap().clone();
+        assert_eq!(created.len(), attempts + 1);
+        assert_eq!(
+            created[attempts],
+            expected_console_texture(ResourceState::UnorderedAccess)
+        );
+        assert_eq!(host.destroyed_textures.lock().unwrap().len(), 1);
+        assert_eq!(host.next_texture.load(Ordering::Relaxed), 1);
+        assert!(host.destroyed_buffers.lock().unwrap().is_empty());
+        assert_eq!(host.address_calls.load(Ordering::Relaxed), 0);
+        assert!(dev.state.buffer_addrs.resolve(0x1000_0000).is_none());
     });
 }
 
@@ -3358,6 +4313,54 @@ fn slot127_scalar_words_truncate_to_low_32_bits() {
 // ---------------------------------------------------------------------------
 // Trace formatter and gated capped emitter
 // ---------------------------------------------------------------------------
+
+#[test]
+fn slot127_trace_observed_console_flags_line_is_privacy_safe() {
+    let heap = default_heap_props();
+    let observed = observed_console_desc();
+    let line = format_xbox_create_committed_resource3_trace(
+        0x6000usize as *mut c_void,
+        Some(heap),
+        D3D12_HEAP_FLAG_ALLOW_DISPLAY,
+        Some(observed),
+        D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
+        true,
+        false,
+        0,
+        Some(&IID_ID3D12RESOURCE),
+        false,
+        "texture",
+        S_OK,
+    );
+    let expected = "[nyxia-d3d12] CreateCommittedResource3(slot=127, this=0x6000, heap={type=1, cpuPage=0, pool=0, creationMask=0x1, visibleMask=0x1}, heapFlags=0x8, desc={dim=3, width=3840, height=2160, depthOrArray=1, mips=1, format=28, layout=0, flags=0x300005, align=0x0}, layout=3, clear=present, protected=null, castableFormats=0, riid=ID3D12Resource {696442be-a72e-4059-bc79-5b5c98040fad}, probe=false, backing=texture) -> hr=0x00000000 (S_OK)";
+    assert_eq!(line, expected);
+    assert_eq!(
+        line,
+        format_xbox_create_committed_resource3_trace(
+            0x6000usize as *mut c_void,
+            Some(heap),
+            D3D12_HEAP_FLAG_ALLOW_DISPLAY,
+            Some(observed),
+            D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
+            true,
+            false,
+            0,
+            Some(&IID_ID3D12RESOURCE),
+            false,
+            "texture",
+            S_OK,
+        ),
+        "observed console-flags trace line must be deterministic"
+    );
+    assert!(line.contains("heapFlags=0x8"));
+    assert!(line.contains("flags=0x300005"));
+    assert!(line.contains("layout=0, flags=0x300005"));
+    assert!(line.contains("layout=3"));
+    assert!(line.contains("backing=texture"));
+    assert!(line.contains("hr=0x00000000 (S_OK)"));
+    assert!(!line.contains("mipRegion"));
+    assert!(!line.contains("tail"));
+}
 
 #[test]
 fn slot127_trace_formatter_matrix() {

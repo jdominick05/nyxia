@@ -147,10 +147,11 @@ use crate::types::{
     DXGI_FORMAT_BC7_UNORM_SRGB, DXGI_FORMAT_D24_UNORM_S8_UINT, DXGI_FORMAT_D32_FLOAT,
     DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_FORMAT_R16G16B16A16_FLOAT,
     DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32G32B32A32_FLOAT,
-    DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC, d3d12_barrier_layout_to_gantry, d3d12_depth_to_gantry,
-    d3d12_raster_to_gantry, d3d12_rt_blend_to_gantry, d3d12_sampler_desc2_to_gantry,
-    d3d12_sampler_to_gantry, d3d12_state_to_gantry, d3d12_topology_type_to_gantry,
-    dxgi_format_block_info, dxgi_to_format, dxgi_to_vertex_format, vertex_format_byte_size,
+    DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC, XBOX_CONSOLE_RESOURCE_FLAGS_MASK,
+    d3d12_barrier_layout_to_gantry, d3d12_depth_to_gantry, d3d12_raster_to_gantry,
+    d3d12_rt_blend_to_gantry, d3d12_sampler_desc2_to_gantry, d3d12_sampler_to_gantry,
+    d3d12_state_to_gantry, d3d12_topology_type_to_gantry, dxgi_format_block_info, dxgi_to_format,
+    dxgi_to_vertex_format, vertex_format_byte_size,
 };
 
 /// Slot-73 `ID3D12Device` vtable entry for both device origins.
@@ -3139,12 +3140,21 @@ fn classify_committed_heap_flags(heap_flags: D3D12_HEAP_FLAGS) -> Result<(), HRE
     Ok(())
 }
 
+/// Validate the committed-resource descriptor shape for Xbox-origin slot 127.
+///
+/// `allowed_console_resource_flags` is origin-gated by its sole caller: the Xbox-origin slot-127
+/// handler passes [`XBOX_CONSOLE_RESOURCE_FLAGS_MASK`] for opaque observed console bits
+/// (accept/store/ignore, never mapped into host usage), while all public flag checks remain
+/// strict and unknown bits outside the public-plus-allowed union are rejected with
+/// `E_INVALIDARG`.
 fn validate_committed_resource_shape(
     rd: &D3D12_RESOURCE_DESC,
     heap_flags: D3D12_HEAP_FLAGS,
     memory_class: MemoryClass,
+    allowed_console_resource_flags: D3D12_RESOURCE_FLAGS,
 ) -> Result<(), HRESULT> {
-    if rd.flags & !PUBLIC_RESOURCE_FLAGS_MASK != 0 {
+    let known_resource_flags = PUBLIC_RESOURCE_FLAGS_MASK | allowed_console_resource_flags;
+    if rd.flags & !known_resource_flags != 0 {
         return Err(E_INVALIDARG);
     }
     let allow_display = heap_flags & D3D12_HEAP_FLAG_ALLOW_DISPLAY != 0;
@@ -4492,7 +4502,17 @@ unsafe fn xbox_create_committed_resource3_inner(
     if let Err(hr) = classify_committed_heap_flags(heap_flags) {
         return hr;
     }
-    if let Err(hr) = validate_committed_resource_shape(&rd, heap_flags, memory_class) {
+    let allowed_console_resource_flags = if dev.state.device_origin == DeviceOrigin::Xbox {
+        XBOX_CONSOLE_RESOURCE_FLAGS_MASK
+    } else {
+        D3D12_RESOURCE_FLAG_NONE
+    };
+    if let Err(hr) = validate_committed_resource_shape(
+        &rd,
+        heap_flags,
+        memory_class,
+        allowed_console_resource_flags,
+    ) {
         return hr;
     }
     let initial_state = match validate_resource_barrier_layout(&rd, initial_layout) {
