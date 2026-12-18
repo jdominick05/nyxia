@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
-use std::mem::align_of;
+use std::mem::{align_of, size_of};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
@@ -1337,11 +1337,14 @@ unsafe extern "win64" fn cmd_rs_set_viewports(
     let Some(obj) = (unsafe { ID3D12GraphicsCommandList::from_raw(this) }) else {
         return;
     };
-    if num_viewports == 0 || viewports.is_null() {
+    // Zero counts are no-ops that ignore the pointer. Positive counts require a non-null,
+    // aligned pointer within the public per-pipeline viewport bound and a slice-safe layout;
+    // any violation is a whole-call no-op before any typed read, mutation, or host call.
+    // SAFETY: Caller passes `num_viewports` valid `D3D12_VIEWPORT` structs when accepted.
+    let Some(slice) = (unsafe { ffi_array(viewports, num_viewports, MAX_VIEWPORTS_PER_PIPELINE) })
+    else {
         return;
-    }
-    // SAFETY: Caller passes `num_viewports` valid `D3D12_VIEWPORT` structs.
-    let slice = unsafe { std::slice::from_raw_parts(viewports, num_viewports as usize) };
+    };
     let mapped: Vec<Viewport> = slice
         .iter()
         .map(|v| Viewport {
@@ -1377,11 +1380,13 @@ unsafe extern "win64" fn cmd_rs_set_scissor_rects(
     let Some(obj) = (unsafe { ID3D12GraphicsCommandList::from_raw(this) }) else {
         return;
     };
-    if num_rects == 0 || rects.is_null() {
+    // Zero counts are no-ops that ignore the pointer. Positive counts require a non-null,
+    // aligned pointer within the public per-pipeline scissor bound and a slice-safe layout;
+    // any violation is a whole-call no-op before any typed read, mutation, or host call.
+    // SAFETY: Caller passes `num_rects` valid `D3D12_RECT` structs when accepted.
+    let Some(slice) = (unsafe { ffi_array(rects, num_rects, MAX_VIEWPORTS_PER_PIPELINE) }) else {
         return;
-    }
-    // SAFETY: Caller passes `num_rects` valid `D3D12_RECT` structs.
-    let slice = unsafe { std::slice::from_raw_parts(rects, num_rects as usize) };
+    };
     let mapped: Vec<ScissorRect> = slice
         .iter()
         .map(|r| ScissorRect {
@@ -1488,12 +1493,15 @@ unsafe extern "win64" fn cmd_resource_barrier(
     let Some(obj) = (unsafe { ID3D12GraphicsCommandList::from_raw(this) }) else {
         return;
     };
-    if num_barriers == 0 || barriers.is_null() {
+    // Zero counts are no-ops that ignore the pointer. Positive counts require a non-null,
+    // aligned pointer and a slice-safe layout. D3D12 publishes no smaller barrier-count maximum,
+    // so the validated slice layout plus the readable-array caller contract is the boundary.
+    // SAFETY: Caller passes `num_barriers` valid `D3D12_RESOURCE_BARRIER` structs when accepted.
+    let Some(slice) = (unsafe { ffi_array(barriers, num_barriers, u32::MAX) }) else {
         return;
-    }
-    // SAFETY: Caller passes `num_barriers` valid `D3D12_RESOURCE_BARRIER` structs.
-    let slice = unsafe { std::slice::from_raw_parts(barriers, num_barriers as usize) };
-    let mut translated = Vec::with_capacity(slice.len());
+    };
+    // Grow only as barriers translate; never pre-size from an unvalidated guest count.
+    let mut translated = Vec::new();
 
     for b in slice {
         match b.ty {
@@ -1829,6 +1837,54 @@ unsafe extern "win64" fn cmd_set_graphics_root_descriptor_table(
 /// Public D3D12 per-parameter maximum for inline 32-bit root constants.
 const MAX_ROOT_CONSTANTS_DWORDS: u32 = 64;
 
+/// Public D3D12 maximum viewport/scissor entry count per pipeline
+/// (`D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE`).
+const MAX_VIEWPORTS_PER_PIPELINE: u32 = 16;
+
+/// Public D3D12 maximum input-assembler vertex-buffer slot count
+/// (`D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT`).
+const MAX_VERTEX_BUFFER_SLOTS: u32 = 32;
+
+/// Validate the byte layout of a counted FFI array of `T`.
+///
+/// Returns `None` for a zero count, a `count * size_of::<T>()` overflow, or a total byte
+/// length above `isize::MAX`. Performs no memory access.
+fn checked_ffi_slice_len<T>(count: usize) -> Option<usize> {
+    if count == 0 {
+        return None;
+    }
+    let bytes = count.checked_mul(size_of::<T>())?;
+    if bytes > isize::MAX as usize {
+        return None;
+    }
+    Some(count)
+}
+
+/// Validate a counted guest pointer array without dereferencing it.
+///
+/// Returns `None` when `count` is zero or exceeds `max_count`, `ptr` is null or not aligned
+/// for `T`, or the array byte layout overflows or exceeds `isize::MAX`.
+///
+/// # Safety
+///
+/// When this returns `Some`, the caller must guarantee that `ptr` points to `count`
+/// initialized, readable `T` values for the lifetime of the returned slice.
+unsafe fn ffi_array<'a, T>(ptr: *const T, count: u32, max_count: u32) -> Option<&'a [T]> {
+    if count == 0 || count > max_count {
+        return None;
+    }
+    if ptr.is_null() {
+        return None;
+    }
+    if !(ptr as usize).is_multiple_of(align_of::<T>()) {
+        return None;
+    }
+    let len = checked_ffi_slice_len::<T>(count as usize)?;
+    // SAFETY: Caller guarantees `ptr` is readable for `count` initialized `T` values; the
+    // count bound, non-null check, alignment check, and layout check all passed above.
+    Some(unsafe { std::slice::from_raw_parts(ptr, len) })
+}
+
 /// Source of validated 32-bit root-constant words passed to [`record_root_constants`].
 enum RootConstantSource<'a> {
     /// One or more owned words (singular setters).
@@ -2039,11 +2095,40 @@ unsafe extern "win64" fn cmd_set_graphics_root_32bit_constants(
     );
 }
 
+/// Root-descriptor setter family, matched against the active root parameter metadata.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RootDescriptorKind {
+    /// `Set*RootConstantBufferView`.
+    Cbv,
+    /// `Set*RootShaderResourceView`.
+    Srv,
+    /// `Set*RootUnorderedAccessView`.
+    Uav,
+}
+
+impl RootDescriptorKind {
+    /// Whether `meta` declares the exact root parameter type required by this setter family.
+    fn matches(self, meta: &RootParamMeta) -> bool {
+        matches!(
+            (self, meta),
+            (RootDescriptorKind::Cbv, RootParamMeta::Cbv { .. })
+                | (RootDescriptorKind::Srv, RootParamMeta::Srv { .. })
+                | (RootDescriptorKind::Uav, RootParamMeta::Uav { .. })
+        )
+    }
+}
+
+/// Validate and record a root-descriptor GPU virtual address binding.
+///
+/// Missing/out-of-range parameters, non-descriptor roots (`Constants`/`Table`/heap roots), and
+/// cross-kind descriptor setters return before any recording-state mutation or host call
+/// (whole-call no-op). Matching calls keep the existing size mapping and replay semantics.
 fn record_root_descriptor(
     obj: &ID3D12GraphicsCommandList,
     is_compute: bool,
     param_index: u32,
     gpu_va: D3D12_GPU_VIRTUAL_ADDRESS,
+    kind: RootDescriptorKind,
 ) {
     let size = obj
         .state
@@ -2061,6 +2146,12 @@ fn record_root_descriptor(
     } else {
         &mut rec.graphics_root
     };
+    let Some(meta) = phase.params.get(param_index as usize) else {
+        return;
+    };
+    if !kind.matches(meta) {
+        return;
+    }
     phase.descriptors.insert(param_index, (gpu_va, size));
     let wanted_kind = if is_compute {
         CommandListKind::Compute
@@ -2092,7 +2183,7 @@ unsafe extern "win64" fn cmd_set_compute_root_constant_buffer_view(
     let Some(obj) = (unsafe { ID3D12GraphicsCommandList::from_raw(this) }) else {
         return;
     };
-    record_root_descriptor(obj, true, param_index, gpu_va);
+    record_root_descriptor(obj, true, param_index, gpu_va, RootDescriptorKind::Cbv);
 }
 
 unsafe extern "win64" fn cmd_set_graphics_root_constant_buffer_view(
@@ -2104,7 +2195,7 @@ unsafe extern "win64" fn cmd_set_graphics_root_constant_buffer_view(
     let Some(obj) = (unsafe { ID3D12GraphicsCommandList::from_raw(this) }) else {
         return;
     };
-    record_root_descriptor(obj, false, param_index, gpu_va);
+    record_root_descriptor(obj, false, param_index, gpu_va, RootDescriptorKind::Cbv);
 }
 
 unsafe extern "win64" fn cmd_set_compute_root_shader_resource_view(
@@ -2116,7 +2207,7 @@ unsafe extern "win64" fn cmd_set_compute_root_shader_resource_view(
     let Some(obj) = (unsafe { ID3D12GraphicsCommandList::from_raw(this) }) else {
         return;
     };
-    record_root_descriptor(obj, true, param_index, gpu_va);
+    record_root_descriptor(obj, true, param_index, gpu_va, RootDescriptorKind::Srv);
 }
 
 unsafe extern "win64" fn cmd_set_graphics_root_shader_resource_view(
@@ -2128,7 +2219,7 @@ unsafe extern "win64" fn cmd_set_graphics_root_shader_resource_view(
     let Some(obj) = (unsafe { ID3D12GraphicsCommandList::from_raw(this) }) else {
         return;
     };
-    record_root_descriptor(obj, false, param_index, gpu_va);
+    record_root_descriptor(obj, false, param_index, gpu_va, RootDescriptorKind::Srv);
 }
 
 unsafe extern "win64" fn cmd_set_compute_root_unordered_access_view(
@@ -2140,7 +2231,7 @@ unsafe extern "win64" fn cmd_set_compute_root_unordered_access_view(
     let Some(obj) = (unsafe { ID3D12GraphicsCommandList::from_raw(this) }) else {
         return;
     };
-    record_root_descriptor(obj, true, param_index, gpu_va);
+    record_root_descriptor(obj, true, param_index, gpu_va, RootDescriptorKind::Uav);
 }
 
 unsafe extern "win64" fn cmd_set_graphics_root_unordered_access_view(
@@ -2152,7 +2243,7 @@ unsafe extern "win64" fn cmd_set_graphics_root_unordered_access_view(
     let Some(obj) = (unsafe { ID3D12GraphicsCommandList::from_raw(this) }) else {
         return;
     };
-    record_root_descriptor(obj, false, param_index, gpu_va);
+    record_root_descriptor(obj, false, param_index, gpu_va, RootDescriptorKind::Uav);
 }
 
 unsafe extern "win64" fn cmd_ia_set_index_buffer(
@@ -2205,11 +2296,26 @@ unsafe extern "win64" fn cmd_ia_set_vertex_buffers(
     let Some(obj) = (unsafe { ID3D12GraphicsCommandList::from_raw(this) }) else {
         return;
     };
-    if num_views == 0 || views.is_null() {
+    if num_views == 0 {
+        // Zero views is a no-op that does not clear bindings and ignores the pointer.
         return;
     }
-    // SAFETY: Caller passes `num_views` valid `D3D12_VERTEX_BUFFER_VIEW` structs.
-    let slice = unsafe { std::slice::from_raw_parts(views, num_views as usize) };
+    let Some(end_slot) = start_slot.checked_add(num_views) else {
+        return;
+    };
+    if end_slot > MAX_VERTEX_BUFFER_SLOTS {
+        return;
+    }
+    // Local validity uses the public D3D12 bound (32 slots): positive counts require a non-null,
+    // aligned pointer, checked slot-end arithmetic within the public bound, and a slice-safe
+    // layout; otherwise the call is a whole-call no-op before any typed read, address resolution,
+    // mutation, or host call. A D3D12-valid-shaped request above the host's smaller
+    // `features().max_vertex_buffers` is still forwarded so the host's existing OutOfRange error
+    // is recorded exactly as before.
+    // SAFETY: Caller passes `num_views` valid `D3D12_VERTEX_BUFFER_VIEW` structs when accepted.
+    let Some(slice) = (unsafe { ffi_array(views, num_views, MAX_VERTEX_BUFFER_SLOTS) }) else {
+        return;
+    };
     let mut mapped = Vec::with_capacity(slice.len());
     for v in slice {
         let Some((buffer, offset, _)) = obj.state.buffer_addrs.resolve(v.buffer_location) else {
@@ -2419,8 +2525,6 @@ unsafe extern "win64" fn cmd_clear_render_target_view(
     if color_rgba.is_null() {
         return;
     }
-    // SAFETY: Checked non-null.
-    let color = unsafe { *color_rgba };
     let Some(resolved) = obj.state.descriptors.resolve_cpu_handle(rtv) else {
         return;
     };
@@ -2438,6 +2542,9 @@ unsafe extern "win64" fn cmd_clear_render_target_view(
             _ => return,
         }
     };
+    // SAFETY: Checked non-null; the fixed four-float scalar color is read once with an unaligned
+    // read after the RTV handle/type/slot is validated, so no alignment precondition applies.
+    let color = unsafe { std::ptr::read_unaligned(color_rgba) };
     let mut rec = obj
         .state
         .recording
@@ -3562,5 +3669,153 @@ mod tests {
         );
         assert_eq!(fresh_counts[1].load(Ordering::Relaxed), 1);
         assert_eq!(fresh_counts[0].load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn ffi_array_validates_pointer_count_and_layout_without_dereference() {
+        let viewports = [
+            D3D12_VIEWPORT {
+                top_left_x: 1.0,
+                top_left_y: 2.0,
+                width: 3.0,
+                height: 4.0,
+                min_depth: 0.0,
+                max_depth: 1.0,
+            },
+            D3D12_VIEWPORT {
+                top_left_x: 5.0,
+                top_left_y: 6.0,
+                width: 7.0,
+                height: 8.0,
+                min_depth: 0.25,
+                max_depth: 0.75,
+            },
+        ];
+        // SAFETY: `viewports` is a live aligned array of two initialized elements.
+        let slice = unsafe { ffi_array(viewports.as_ptr(), 2, MAX_VIEWPORTS_PER_PIPELINE) }
+            .expect("aligned in-bound array accepted");
+        assert_eq!(slice.len(), 2);
+        assert_eq!(slice[0].top_left_x, 1.0);
+        assert_eq!(slice[1].height, 8.0);
+
+        // Zero count rejects even with a valid aligned non-null pointer.
+        // SAFETY: The pointer is valid; the helper must reject without reading.
+        assert!(unsafe { ffi_array(viewports.as_ptr(), 0, MAX_VIEWPORTS_PER_PIPELINE) }.is_none());
+        // Null positive-count pointer rejects before any read.
+        // SAFETY: The null pointer is never read by the helper.
+        assert!(
+            unsafe {
+                ffi_array(
+                    std::ptr::null::<D3D12_VIEWPORT>(),
+                    1,
+                    MAX_VIEWPORTS_PER_PIPELINE,
+                )
+            }
+            .is_none()
+        );
+        // Counts above the public bound reject before reading the small valid-pointer buffer.
+        // SAFETY: The helper validates the count before constructing a slice.
+        assert!(
+            unsafe {
+                ffi_array(
+                    viewports.as_ptr(),
+                    MAX_VIEWPORTS_PER_PIPELINE + 1,
+                    MAX_VIEWPORTS_PER_PIPELINE,
+                )
+            }
+            .is_none()
+        );
+        // SAFETY: The helper validates the count before constructing a slice.
+        assert!(
+            unsafe { ffi_array(viewports.as_ptr(), u32::MAX, MAX_VIEWPORTS_PER_PIPELINE) }
+                .is_none()
+        );
+
+        // Misaligned non-null pointer at byte offset 1 holding valid-looking viewport bytes
+        // rejects without dereferencing the typed pointer.
+        let mut guard = [0u64; 8];
+        let misaligned = unsafe { (guard.as_mut_ptr() as *mut u8).add(1) } as *const D3D12_VIEWPORT;
+        // SAFETY: The unaligned destination has enough bytes for one viewport.
+        unsafe { std::ptr::write_unaligned(misaligned as *mut D3D12_VIEWPORT, viewports[0]) };
+        assert_ne!((misaligned as usize) % align_of::<D3D12_VIEWPORT>(), 0);
+        // SAFETY: The helper must reject on alignment before constructing a slice.
+        assert!(
+            unsafe { ffi_array(misaligned, 1, MAX_VIEWPORTS_PER_PIPELINE) }.is_none(),
+            "misaligned pointer must reject"
+        );
+        // SAFETY: The helper must reject on alignment before constructing a slice.
+        assert!(
+            unsafe { ffi_array(misaligned, 16, MAX_VIEWPORTS_PER_PIPELINE) }.is_none(),
+            "misaligned pointer must reject before count/layout validation"
+        );
+
+        // Checked layout arithmetic rejects zero, multiplication overflow, and byte lengths
+        // above `isize::MAX`, while accepting representative normal counts.
+        assert!(checked_ffi_slice_len::<D3D12_VIEWPORT>(0).is_none());
+        assert_eq!(
+            checked_ffi_slice_len::<D3D12_VIEWPORT>(MAX_VIEWPORTS_PER_PIPELINE as usize),
+            Some(MAX_VIEWPORTS_PER_PIPELINE as usize)
+        );
+        assert_eq!(checked_ffi_slice_len::<D3D12_RESOURCE_BARRIER>(1), Some(1));
+        assert!(checked_ffi_slice_len::<D3D12_RESOURCE_BARRIER>(usize::MAX).is_none());
+        let over_isize = (isize::MAX as usize) / size_of::<D3D12_RESOURCE_BARRIER>() + 1;
+        assert!(checked_ffi_slice_len::<D3D12_RESOURCE_BARRIER>(over_isize).is_none());
+    }
+
+    #[test]
+    fn root_descriptor_kind_matches_only_matching_root_parameter_variants() {
+        let constants = RootParamMeta::Constants {
+            shader_register: 0,
+            register_space: 0,
+            dword_count: 4,
+        };
+        let table = RootParamMeta::Table {
+            shader_register: 0,
+            register_space: 0,
+            ranges: Vec::new(),
+        };
+        let cbv = RootParamMeta::Cbv {
+            shader_register: 0,
+            register_space: 0,
+        };
+        let srv = RootParamMeta::Srv {
+            shader_register: 0,
+            register_space: 0,
+        };
+        let uav = RootParamMeta::Uav {
+            shader_register: 0,
+            register_space: 0,
+        };
+        let resource_heap = RootParamMeta::ResourceHeap;
+        let sampler_heap = RootParamMeta::SamplerHeap;
+
+        assert!(RootDescriptorKind::Cbv.matches(&cbv));
+        assert!(RootDescriptorKind::Srv.matches(&srv));
+        assert!(RootDescriptorKind::Uav.matches(&uav));
+
+        let kinds = [
+            RootDescriptorKind::Cbv,
+            RootDescriptorKind::Srv,
+            RootDescriptorKind::Uav,
+        ];
+        for kind in kinds {
+            for meta in [
+                &constants,
+                &table,
+                &resource_heap,
+                &sampler_heap,
+                &cbv,
+                &srv,
+                &uav,
+            ] {
+                let expected = matches!(
+                    (kind, meta),
+                    (RootDescriptorKind::Cbv, RootParamMeta::Cbv { .. })
+                        | (RootDescriptorKind::Srv, RootParamMeta::Srv { .. })
+                        | (RootDescriptorKind::Uav, RootParamMeta::Uav { .. })
+                );
+                assert_eq!(kind.matches(meta), expected);
+            }
+        }
     }
 }

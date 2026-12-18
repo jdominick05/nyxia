@@ -28,7 +28,8 @@ use gantry_host_api::pipeline::{
     ComputePipelineDesc, GraphicsPipelineDesc, RootSignatureDesc, TableRange,
 };
 use gantry_host_api::resource::{
-    BufferDesc, GpuAddress, MappedRange, MemoryHeapDesc, TextureDesc, TextureViewDesc,
+    BufferDesc, GpuAddress, MappedRange, MemoryHeapDesc, ResourceState, TextureDesc,
+    TextureViewDesc,
 };
 use gantry_host_api::swapchain::{AcquiredImage, PresentResult, SwapchainDesc, SwapchainInfo};
 
@@ -44,7 +45,7 @@ use nyxia_d3d12::heap::{
     CpuDescriptorSlot, DESCRIPTOR_HANDLE_INCREMENT, ID3D12DescriptorHeap,
     MAX_DESCRIPTOR_HEAP_DESCRIPTORS, decode_gpu_handle, encode_gpu_handle,
 };
-use nyxia_d3d12::resource::ID3D12Resource;
+use nyxia_d3d12::resource::{ID3D12Resource, ResourceHandle};
 use nyxia_d3d12::root_sig::{NyrsRootSignature, RootParamMeta};
 use nyxia_d3d12::types::{
     D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_CONSTANT_BUFFER_VIEW_DESC, D3D12_CPU_DESCRIPTOR_HANDLE,
@@ -53,12 +54,14 @@ use nyxia_d3d12::types::{
     D3D12_DESCRIPTOR_HEAP_TYPE_DSV, D3D12_DESCRIPTOR_HEAP_TYPE_NUM_TYPES,
     D3D12_DESCRIPTOR_HEAP_TYPE_RTV, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
     D3D12_GPU_DESCRIPTOR_HANDLE, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES,
-    D3D12_HEAP_TYPE_DEFAULT, D3D12_RENDER_TARGET_VIEW_DESC, D3D12_RESOURCE_DESC,
+    D3D12_HEAP_TYPE_DEFAULT, D3D12_RECT, D3D12_RENDER_TARGET_VIEW_DESC, D3D12_RESOURCE_BARRIER,
+    D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_DESC,
     D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
     D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON,
-    D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_SAMPLER_DESC, D3D12_SAMPLER_DESC2,
-    D3D12_SHADER_RESOURCE_VIEW_DESC, D3D12_UNORDERED_ACCESS_VIEW_DESC, DXGI_FORMAT_D32_FLOAT,
-    DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_UNKNOWN,
+    D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_SAMPLER_DESC,
+    D3D12_SAMPLER_DESC2, D3D12_SHADER_RESOURCE_VIEW_DESC, D3D12_UNORDERED_ACCESS_VIEW_DESC,
+    D3D12_VERTEX_BUFFER_VIEW, D3D12_VIEWPORT, DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_R8G8B8A8_UNORM,
+    DXGI_FORMAT_UNKNOWN,
 };
 
 // ---------------------------------------------------------------------------
@@ -97,9 +100,16 @@ struct RecordingHost {
     flush_calls: Mutex<Vec<DescriptorRange>>,
     table_calls: Mutex<Vec<(u32, Vec<DescriptorRange>)>>,
     root_constants_calls: Mutex<Vec<(u32, Vec<u32>)>>,
+    root_descriptor_calls: Mutex<Vec<RootDescriptor>>,
+    viewport_calls: Mutex<Vec<Vec<Viewport>>>,
+    scissor_calls: Mutex<Vec<Vec<ScissorRect>>>,
+    vertex_buffer_calls: Mutex<Vec<(u32, Vec<VertexBufferView>)>>,
+    barrier_calls: Mutex<Vec<Vec<Barrier>>>,
     descriptor_heap_bind_calls: Mutex<Vec<Vec<DescriptorHeapId>>>,
     clears: Mutex<Vec<(u8, TextureViewId)>>,
+    clear_color_calls: Mutex<Vec<(TextureViewId, [f32; 4])>>,
     render_passes: Mutex<Vec<(Vec<TextureViewId>, Option<TextureViewId>)>>,
+    render_pass_end_calls: Mutex<Vec<CommandListId>>,
     fail_create_heap: Mutex<Option<GpuError>>,
     fail_write: Mutex<Option<GpuError>>,
     fail_copy: Mutex<Option<GpuError>>,
@@ -126,9 +136,16 @@ impl RecordingHost {
             flush_calls: Mutex::new(Vec::new()),
             table_calls: Mutex::new(Vec::new()),
             root_constants_calls: Mutex::new(Vec::new()),
+            root_descriptor_calls: Mutex::new(Vec::new()),
+            viewport_calls: Mutex::new(Vec::new()),
+            scissor_calls: Mutex::new(Vec::new()),
+            vertex_buffer_calls: Mutex::new(Vec::new()),
+            barrier_calls: Mutex::new(Vec::new()),
             descriptor_heap_bind_calls: Mutex::new(Vec::new()),
             clears: Mutex::new(Vec::new()),
+            clear_color_calls: Mutex::new(Vec::new()),
             render_passes: Mutex::new(Vec::new()),
+            render_pass_end_calls: Mutex::new(Vec::new()),
             fail_create_heap: Mutex::new(None),
             fail_write: Mutex::new(None),
             fail_copy: Mutex::new(None),
@@ -208,6 +225,26 @@ impl RecordingHost {
         self.root_constants_calls.lock().unwrap().clone()
     }
 
+    fn root_descriptor_calls(&self) -> Vec<RootDescriptor> {
+        self.root_descriptor_calls.lock().unwrap().clone()
+    }
+
+    fn viewport_calls(&self) -> Vec<Vec<Viewport>> {
+        self.viewport_calls.lock().unwrap().clone()
+    }
+
+    fn scissor_calls(&self) -> Vec<Vec<ScissorRect>> {
+        self.scissor_calls.lock().unwrap().clone()
+    }
+
+    fn vertex_buffer_calls(&self) -> Vec<(u32, Vec<VertexBufferView>)> {
+        self.vertex_buffer_calls.lock().unwrap().clone()
+    }
+
+    fn barrier_calls(&self) -> Vec<Vec<Barrier>> {
+        self.barrier_calls.lock().unwrap().clone()
+    }
+
     fn descriptor_heap_bind_calls(&self) -> Vec<Vec<DescriptorHeapId>> {
         self.descriptor_heap_bind_calls.lock().unwrap().clone()
     }
@@ -216,8 +253,16 @@ impl RecordingHost {
         self.clears.lock().unwrap().clone()
     }
 
+    fn clear_color_calls(&self) -> Vec<(TextureViewId, [f32; 4])> {
+        self.clear_color_calls.lock().unwrap().clone()
+    }
+
     fn render_passes(&self) -> Vec<(Vec<TextureViewId>, Option<TextureViewId>)> {
         self.render_passes.lock().unwrap().clone()
+    }
+
+    fn render_pass_end_calls(&self) -> Vec<CommandListId> {
+        self.render_pass_end_calls.lock().unwrap().clone()
     }
 
     fn view_create_calls(&self) -> Vec<TextureViewDesc> {
@@ -333,10 +378,6 @@ macro_rules! forward_hostgpu_rest {
             self.inner.reset_command_list(list)
         }
 
-        fn barriers(&self, list: CommandListId, barriers: &[Barrier]) -> GpuResult<()> {
-            self.inner.barriers(list, barriers)
-        }
-
         fn copy_buffer(&self, list: CommandListId, copy: &BufferCopy) -> GpuResult<()> {
             self.inner.copy_buffer(list, copy)
         }
@@ -361,14 +402,6 @@ macro_rules! forward_hostgpu_rest {
             self.inner.copy_texture_to_buffer(list, copy)
         }
 
-        fn set_viewports(&self, list: CommandListId, viewports: &[Viewport]) -> GpuResult<()> {
-            self.inner.set_viewports(list, viewports)
-        }
-
-        fn set_scissors(&self, list: CommandListId, scissors: &[ScissorRect]) -> GpuResult<()> {
-            self.inner.set_scissors(list, scissors)
-        }
-
         fn bind_graphics_pipeline(
             &self,
             list: CommandListId,
@@ -383,23 +416,6 @@ macro_rules! forward_hostgpu_rest {
             pipeline: ComputePipelineId,
         ) -> GpuResult<()> {
             self.inner.bind_compute_pipeline(list, pipeline)
-        }
-
-        fn set_root_descriptor(
-            &self,
-            list: CommandListId,
-            descriptor: RootDescriptor,
-        ) -> GpuResult<()> {
-            self.inner.set_root_descriptor(list, descriptor)
-        }
-
-        fn set_vertex_buffers(
-            &self,
-            list: CommandListId,
-            first_slot: u32,
-            views: &[VertexBufferView],
-        ) -> GpuResult<()> {
-            self.inner.set_vertex_buffers(list, first_slot, views)
         }
 
         fn set_index_buffer(&self, list: CommandListId, view: IndexBufferView) -> GpuResult<()> {
@@ -685,13 +701,51 @@ impl HostGpu for RecordingHost {
         }
     }
 
+    fn barriers(&self, list: CommandListId, barriers: &[Barrier]) -> GpuResult<()> {
+        self.barrier_calls.lock().unwrap().push(barriers.to_vec());
+        self.inner.barriers(list, barriers)
+    }
+
+    fn set_viewports(&self, list: CommandListId, viewports: &[Viewport]) -> GpuResult<()> {
+        self.viewport_calls.lock().unwrap().push(viewports.to_vec());
+        self.inner.set_viewports(list, viewports)
+    }
+
+    fn set_scissors(&self, list: CommandListId, scissors: &[ScissorRect]) -> GpuResult<()> {
+        self.scissor_calls.lock().unwrap().push(scissors.to_vec());
+        self.inner.set_scissors(list, scissors)
+    }
+
+    fn set_root_descriptor(
+        &self,
+        list: CommandListId,
+        descriptor: RootDescriptor,
+    ) -> GpuResult<()> {
+        self.root_descriptor_calls.lock().unwrap().push(descriptor);
+        self.inner.set_root_descriptor(list, descriptor)
+    }
+
+    fn set_vertex_buffers(
+        &self,
+        list: CommandListId,
+        first_slot: u32,
+        views: &[VertexBufferView],
+    ) -> GpuResult<()> {
+        self.vertex_buffer_calls
+            .lock()
+            .unwrap()
+            .push((first_slot, views.to_vec()));
+        self.inner.set_vertex_buffers(list, first_slot, views)
+    }
+
     fn clear_render_target(
         &self,
         _list: CommandListId,
         view: TextureViewId,
-        _color: [f32; 4],
+        color: [f32; 4],
     ) -> GpuResult<()> {
         self.clears.lock().unwrap().push((0, view));
+        self.clear_color_calls.lock().unwrap().push((view, color));
         Ok(())
     }
 
@@ -713,7 +767,8 @@ impl HostGpu for RecordingHost {
         Ok(())
     }
 
-    fn end_render_pass(&self, _list: CommandListId) -> GpuResult<()> {
+    fn end_render_pass(&self, list: CommandListId) -> GpuResult<()> {
+        self.render_pass_end_calls.lock().unwrap().push(list);
         Ok(())
     }
 
@@ -1157,6 +1212,36 @@ fn dsv_view_at(dev: &ComPtr<ID3D12Device>, handle: D3D12_CPU_DESCRIPTOR_HANDLE) 
         Some(CpuDescriptorSlot::Dsv { view, .. }) => *view,
         other => panic!("expected live DSV slot, got {other:?}"),
     }
+}
+
+fn create_rtv_fixture(
+    dev: &ComPtr<ID3D12Device>,
+) -> (*mut c_void, *mut c_void, D3D12_CPU_DESCRIPTOR_HANDLE) {
+    let rtv_heap = create_heap_ok(
+        dev,
+        D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+        1,
+        D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+        0,
+    );
+    let rt_tex = create_texture_resource(
+        dev,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        D3D12_RESOURCE_STATE_COMMON,
+    );
+    let rtv_cpu = heap_cpu_handle(rtv_heap);
+    let rtv_desc = D3D12_RENDER_TARGET_VIEW_DESC {
+        format: DXGI_FORMAT_UNKNOWN,
+        view_dimension: 4,
+        mip_slice: 0,
+        plane_slice: 0,
+    };
+    // SAFETY: `rt_tex` is a live render-target texture and `rtv_cpu` is the heap's first slot.
+    unsafe {
+        ((*dev.vtbl).create_render_target_view)(dev.as_void_ptr(), rt_tex, &rtv_desc, rtv_cpu);
+    }
+    (rtv_heap, rt_tex, rtv_cpu)
 }
 
 // ---------------------------------------------------------------------------
@@ -4247,4 +4332,820 @@ fn descriptor_heap_trace_enabled_emitters_are_bounded_and_disabled_is_silent() {
     let disabled_text = run_child(false);
     assert!(disabled_text.contains("DESCRIPTOR_HEAP_TRACE_CHILD_RAN"));
     assert!(!disabled_text.contains("[nyxia-d3d12]"));
+}
+
+#[test]
+fn root_descriptor_invalid_inputs_are_whole_call_noops_preserving_state() {
+    let host = Arc::new(RecordingHost::new());
+    let dev = make_device(&host);
+    let rs = create_root_signature_from_params(
+        &dev,
+        vec![
+            RootParamMeta::Constants {
+                shader_register: 0,
+                register_space: 0,
+                dword_count: 4,
+            },
+            RootParamMeta::Table {
+                shader_register: 0,
+                register_space: 0,
+                ranges: vec![TableRange::new(DescriptorKind::ShaderResourceView, 2)],
+            },
+            RootParamMeta::Cbv {
+                shader_register: 1,
+                register_space: 0,
+            },
+            RootParamMeta::Srv {
+                shader_register: 2,
+                register_space: 0,
+            },
+            RootParamMeta::Uav {
+                shader_register: 3,
+                register_space: 0,
+            },
+        ],
+    );
+    let buf = create_buffer_resource(&dev, 512, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    let buf_va = resource_gpu_va(buf);
+    let (allocator, list) = create_command_list(&dev);
+    let vt = cmdlist_vtbl(list);
+
+    // Before any phase root signature is set, all six setters are whole-call no-ops.
+    unsafe {
+        (vt.set_graphics_root_constant_buffer_view)(list, 2, 0x2000_0000);
+        (vt.set_graphics_root_shader_resource_view)(list, 3, 0x2000_0000);
+        (vt.set_graphics_root_unordered_access_view)(list, 4, 0x2000_0000);
+        (vt.set_compute_root_constant_buffer_view)(list, 2, 0x2000_0000);
+        (vt.set_compute_root_shader_resource_view)(list, 3, 0x2000_0000);
+        (vt.set_compute_root_unordered_access_view)(list, 4, 0x2000_0000);
+    }
+    assert!(host.root_descriptor_calls().is_empty());
+
+    unsafe {
+        (vt.set_graphics_root_signature)(list, rs);
+        (vt.set_compute_root_signature)(list, rs);
+    }
+
+    // Valid graphics calls: registered buffer uses remaining size, unregistered VA uses the
+    // preserved fallback size, and an interior VA resolves to the remaining registered bytes.
+    let registered = RootDescriptor {
+        parameter: 2,
+        address: buf_va,
+        size: 512,
+    };
+    let fallback = RootDescriptor {
+        parameter: 3,
+        address: 0x2000_0000,
+        size: 256,
+    };
+    let remaining = RootDescriptor {
+        parameter: 4,
+        address: buf_va + 64,
+        size: 448,
+    };
+    unsafe {
+        (vt.set_graphics_root_constant_buffer_view)(list, 2, buf_va);
+        (vt.set_graphics_root_shader_resource_view)(list, 3, 0x2000_0000);
+        (vt.set_graphics_root_unordered_access_view)(list, 4, buf_va + 64);
+    }
+    let graphics_valid = vec![registered, fallback, remaining];
+    assert_eq!(host.root_descriptor_calls(), graphics_valid);
+
+    // Invalid graphics calls on the active Graphics segment: Constants/Table parameters,
+    // missing/out-of-range indices, and every cross-kind descriptor setter combination.
+    unsafe {
+        for param in [0u32, 1] {
+            (vt.set_graphics_root_constant_buffer_view)(list, param, 0xDEAD_0001);
+            (vt.set_graphics_root_shader_resource_view)(list, param, 0xDEAD_0002);
+            (vt.set_graphics_root_unordered_access_view)(list, param, 0xDEAD_0003);
+        }
+        for param in [99u32, u32::MAX] {
+            (vt.set_graphics_root_constant_buffer_view)(list, param, 0xDEAD_0004);
+            (vt.set_graphics_root_shader_resource_view)(list, param, 0xDEAD_0005);
+            (vt.set_graphics_root_unordered_access_view)(list, param, 0xDEAD_0006);
+        }
+        (vt.set_graphics_root_constant_buffer_view)(list, 3, 0xDEAD_0007);
+        (vt.set_graphics_root_constant_buffer_view)(list, 4, 0xDEAD_0008);
+        (vt.set_graphics_root_shader_resource_view)(list, 2, 0xDEAD_0009);
+        (vt.set_graphics_root_shader_resource_view)(list, 4, 0xDEAD_000A);
+        (vt.set_graphics_root_unordered_access_view)(list, 2, 0xDEAD_000B);
+        (vt.set_graphics_root_unordered_access_view)(list, 3, 0xDEAD_000C);
+    }
+    assert_eq!(host.root_descriptor_calls(), graphics_valid);
+
+    // Valid compute descriptor while the active segment is Graphics is recorded without an
+    // immediate host call; invalid compute calls must not insert hidden compute entries.
+    let compute_expected = RootDescriptor {
+        parameter: 2,
+        address: 0x3000_0000,
+        size: 256,
+    };
+    unsafe {
+        (vt.set_compute_root_constant_buffer_view)(list, 2, 0x3000_0000);
+        (vt.set_compute_root_constant_buffer_view)(list, 0, 0xDEAD_0010);
+        (vt.set_compute_root_shader_resource_view)(list, 1, 0xDEAD_0011);
+        (vt.set_compute_root_unordered_access_view)(list, 2, 0xDEAD_0012);
+        (vt.set_compute_root_constant_buffer_view)(list, 3, 0xDEAD_0013);
+        (vt.set_compute_root_shader_resource_view)(list, 99, 0xDEAD_0014);
+        (vt.set_compute_root_unordered_access_view)(list, u32::MAX, 0xDEAD_0015);
+    }
+    assert_eq!(host.root_descriptor_calls(), graphics_valid);
+
+    // Switch to Compute via dispatch: replays only the genuinely recorded compute descriptor.
+    unsafe {
+        (vt.dispatch)(list, 1, 1, 1);
+    }
+    let after_dispatch = host.root_descriptor_calls();
+    assert_eq!(after_dispatch.len(), 4);
+    assert_eq!(after_dispatch[3], compute_expected);
+
+    // While Compute is active, invalid graphics calls must not corrupt retained graphics state
+    // and invalid compute calls must not overwrite the retained compute descriptor.
+    unsafe {
+        (vt.set_graphics_root_shader_resource_view)(list, 2, 0xDEAD_0016);
+        (vt.set_graphics_root_constant_buffer_view)(list, 3, 0xDEAD_0017);
+        (vt.set_graphics_root_unordered_access_view)(list, 0, 0xDEAD_0018);
+        (vt.set_graphics_root_constant_buffer_view)(list, 99, 0xDEAD_0019);
+        (vt.set_compute_root_shader_resource_view)(list, 2, 0xDEAD_001A);
+        (vt.set_compute_root_constant_buffer_view)(list, 3, 0xDEAD_001B);
+        (vt.set_compute_root_unordered_access_view)(list, 1, 0xDEAD_001C);
+    }
+    assert_eq!(host.root_descriptor_calls(), after_dispatch);
+
+    // Switch back to Graphics via draw: replays exactly the retained valid graphics bindings.
+    unsafe {
+        (vt.draw_instanced)(list, 1, 1, 0, 0);
+    }
+    let after_draw = host.root_descriptor_calls();
+    assert_eq!(after_draw.len(), 7);
+    let mut replayed = after_draw[4..7].to_vec();
+    replayed.sort_by_key(|descriptor| descriptor.parameter);
+    let mut expected = graphics_valid.clone();
+    expected.sort_by_key(|descriptor| descriptor.parameter);
+    assert_eq!(replayed, expected);
+
+    // Switch to Compute via dispatch again: only the retained compute descriptor replays.
+    unsafe {
+        (vt.dispatch)(list, 1, 1, 1);
+    }
+    let after_second_dispatch = host.root_descriptor_calls();
+    assert_eq!(after_second_dispatch.len(), 8);
+    assert_eq!(after_second_dispatch[7], compute_expected);
+
+    // A fresh list with valid and invalid root-descriptor calls records no host error, so Close
+    // still returns S_OK.
+    let (allocator2, list2) = create_command_list(&dev);
+    let vt2 = cmdlist_vtbl(list2);
+    let calls_before_clean = host.root_descriptor_calls().len();
+    unsafe {
+        (vt2.set_graphics_root_signature)(list2, rs);
+        (vt2.set_graphics_root_constant_buffer_view)(list2, 2, buf_va);
+        (vt2.set_graphics_root_shader_resource_view)(list2, 1, 0xDEAD_0020);
+        (vt2.set_graphics_root_unordered_access_view)(list2, 3, 0xDEAD_0021);
+        (vt2.set_graphics_root_constant_buffer_view)(list2, 99, 0xDEAD_0022);
+        (vt2.set_graphics_root_shader_resource_view)(list2, 0, 0xDEAD_0023);
+    }
+    let after_clean = host.root_descriptor_calls();
+    assert_eq!(after_clean.len(), calls_before_clean + 1);
+    assert_eq!(after_clean[calls_before_clean], registered);
+    assert_eq!(unsafe { (vt2.close)(list2) }, S_OK);
+
+    for ptr in [list2, allocator2, list, allocator, buf, rs] {
+        assert_eq!(unsafe { com_release(ptr) }, 0);
+    }
+}
+
+#[test]
+fn rs_set_viewports_invalid_arrays_preserve_state_replay_and_pass_reapplication() {
+    let host = Arc::new(RecordingHost::new());
+    let dev = make_device(&host);
+    let (rtv_heap, rt_tex, rtv_cpu) = create_rtv_fixture(&dev);
+    let (allocator, list) = create_command_list(&dev);
+    let vt = cmdlist_vtbl(list);
+    let vp = D3D12_VIEWPORT {
+        top_left_x: 1.5,
+        top_left_y: 2.5,
+        width: 64.0,
+        height: 32.0,
+        min_depth: 0.25,
+        max_depth: 0.75,
+    };
+    let expected = Viewport {
+        x: 1.5,
+        y: 2.5,
+        width: 64.0,
+        height: 32.0,
+        min_depth: 0.25,
+        max_depth: 0.75,
+    };
+
+    unsafe {
+        (vt.om_set_render_targets)(list, 1, &rtv_cpu, 0, std::ptr::null());
+        (vt.rs_set_viewports)(list, 1, &vp);
+    }
+    assert_eq!(host.viewport_calls(), vec![vec![expected]]);
+
+    let mut guard = [0u64; 32];
+    let misaligned = unsafe { (guard.as_mut_ptr() as *mut u8).add(1) } as *mut D3D12_VIEWPORT;
+    let second_vp = D3D12_VIEWPORT {
+        top_left_x: 9.0,
+        top_left_y: 9.0,
+        width: 128.0,
+        height: 64.0,
+        min_depth: 0.0,
+        max_depth: 1.0,
+    };
+    unsafe {
+        std::ptr::write_unaligned(misaligned, vp);
+        std::ptr::write_unaligned(misaligned.add(1), second_vp);
+    }
+    assert_ne!((misaligned as usize) % align_of::<D3D12_VIEWPORT>(), 0);
+    let too_many = [vp; 17];
+    unsafe {
+        (vt.rs_set_viewports)(list, 1, std::ptr::null());
+        (vt.rs_set_viewports)(list, 2, std::ptr::null());
+        (vt.rs_set_viewports)(list, u32::MAX, std::ptr::null());
+        (vt.rs_set_viewports)(list, 1, misaligned);
+        (vt.rs_set_viewports)(list, 2, misaligned);
+        (vt.rs_set_viewports)(list, 17, too_many.as_ptr());
+        (vt.rs_set_viewports)(list, u32::MAX, &vp);
+        (vt.rs_set_viewports)(list, 0, std::ptr::null());
+        (vt.rs_set_viewports)(list, 0, &vp);
+        (vt.rs_set_viewports)(list, 0, misaligned);
+    }
+    assert_eq!(host.viewport_calls(), vec![vec![expected]]);
+
+    // Switch to Compute, issue invalid viewport calls, then return to Graphics via draw with a
+    // bound RTV so replay and render-pass re-application both observe only the prior valid state.
+    unsafe {
+        (vt.dispatch)(list, 1, 1, 1);
+        (vt.rs_set_viewports)(list, 1, std::ptr::null());
+        (vt.rs_set_viewports)(list, 2, misaligned);
+        (vt.rs_set_viewports)(list, 17, too_many.as_ptr());
+        (vt.draw_instanced)(list, 1, 1, 0, 0);
+    }
+    let calls = host.viewport_calls();
+    assert_eq!(calls.len(), 3);
+    assert!(
+        calls
+            .iter()
+            .all(|batch| batch.len() == 1 && batch[0] == expected)
+    );
+    assert_eq!(host.render_passes().len(), 1);
+
+    // The 16-entry public boundary array maps every field unchanged.
+    let sixteen: Vec<D3D12_VIEWPORT> = (0..16)
+        .map(|i| D3D12_VIEWPORT {
+            top_left_x: i as f32,
+            top_left_y: i as f32 + 0.5,
+            width: 100.0 + i as f32,
+            height: 200.0 + i as f32,
+            min_depth: 0.1,
+            max_depth: 0.9,
+        })
+        .collect();
+    let expected_sixteen: Vec<Viewport> = (0..16)
+        .map(|i| Viewport {
+            x: i as f32,
+            y: i as f32 + 0.5,
+            width: 100.0 + i as f32,
+            height: 200.0 + i as f32,
+            min_depth: 0.1,
+            max_depth: 0.9,
+        })
+        .collect();
+    unsafe {
+        (vt.rs_set_viewports)(list, 16, sixteen.as_ptr());
+    }
+    let calls = host.viewport_calls();
+    assert_eq!(calls.len(), 4);
+    assert_eq!(calls[3], expected_sixteen);
+
+    for ptr in [rt_tex, rtv_heap, list, allocator] {
+        assert_eq!(unsafe { com_release(ptr) }, 0);
+    }
+}
+
+#[test]
+fn rs_set_scissor_rects_invalid_arrays_preserve_state_replay_and_pass_reapplication() {
+    let host = Arc::new(RecordingHost::new());
+    let dev = make_device(&host);
+    let (rtv_heap, rt_tex, rtv_cpu) = create_rtv_fixture(&dev);
+    let (allocator, list) = create_command_list(&dev);
+    let vt = cmdlist_vtbl(list);
+    let rect = D3D12_RECT {
+        left: 4,
+        top: 5,
+        right: 72,
+        bottom: 45,
+    };
+    let expected = ScissorRect {
+        x: 4,
+        y: 5,
+        width: 68,
+        height: 40,
+    };
+
+    unsafe {
+        (vt.om_set_render_targets)(list, 1, &rtv_cpu, 0, std::ptr::null());
+        (vt.rs_set_scissor_rects)(list, 1, &rect);
+    }
+    assert_eq!(host.scissor_calls(), vec![vec![expected]]);
+
+    let mut guard = [0u64; 16];
+    let misaligned = unsafe { (guard.as_mut_ptr() as *mut u8).add(1) } as *mut D3D12_RECT;
+    let second_rect = D3D12_RECT {
+        left: 10,
+        top: 20,
+        right: 10,
+        bottom: 30,
+    };
+    unsafe {
+        std::ptr::write_unaligned(misaligned, rect);
+        std::ptr::write_unaligned(misaligned.add(1), second_rect);
+    }
+    assert_ne!((misaligned as usize) % align_of::<D3D12_RECT>(), 0);
+    let too_many = [rect; 17];
+    unsafe {
+        (vt.rs_set_scissor_rects)(list, 1, std::ptr::null());
+        (vt.rs_set_scissor_rects)(list, 2, std::ptr::null());
+        (vt.rs_set_scissor_rects)(list, u32::MAX, std::ptr::null());
+        (vt.rs_set_scissor_rects)(list, 1, misaligned);
+        (vt.rs_set_scissor_rects)(list, 2, misaligned);
+        (vt.rs_set_scissor_rects)(list, 17, too_many.as_ptr());
+        (vt.rs_set_scissor_rects)(list, u32::MAX, &rect);
+        (vt.rs_set_scissor_rects)(list, 0, std::ptr::null());
+        (vt.rs_set_scissor_rects)(list, 0, &rect);
+        (vt.rs_set_scissor_rects)(list, 0, misaligned);
+    }
+    assert_eq!(host.scissor_calls(), vec![vec![expected]]);
+
+    unsafe {
+        (vt.dispatch)(list, 1, 1, 1);
+        (vt.rs_set_scissor_rects)(list, 1, std::ptr::null());
+        (vt.rs_set_scissor_rects)(list, 2, misaligned);
+        (vt.rs_set_scissor_rects)(list, 17, too_many.as_ptr());
+        (vt.draw_instanced)(list, 1, 1, 0, 0);
+    }
+    let calls = host.scissor_calls();
+    assert_eq!(calls.len(), 3);
+    assert!(
+        calls
+            .iter()
+            .all(|batch| batch.len() == 1 && batch[0] == expected)
+    );
+    assert_eq!(host.render_passes().len(), 1);
+
+    let sixteen: Vec<D3D12_RECT> = (0..16)
+        .map(|i| D3D12_RECT {
+            left: i,
+            top: i + 1,
+            right: i + 10,
+            bottom: i + 21,
+        })
+        .collect();
+    let expected_sixteen: Vec<ScissorRect> = (0..16)
+        .map(|i| ScissorRect {
+            x: i,
+            y: i + 1,
+            width: 10,
+            height: 20,
+        })
+        .collect();
+    unsafe {
+        (vt.rs_set_scissor_rects)(list, 16, sixteen.as_ptr());
+    }
+    let calls = host.scissor_calls();
+    assert_eq!(calls.len(), 4);
+    assert_eq!(calls[3], expected_sixteen);
+
+    for ptr in [rt_tex, rtv_heap, list, allocator] {
+        assert_eq!(unsafe { com_release(ptr) }, 0);
+    }
+}
+
+#[test]
+fn resource_barrier_invalid_pointers_preserve_pass_and_state() {
+    let host = Arc::new(RecordingHost::new());
+    let dev = make_device(&host);
+    let (rtv_heap, rt_tex, rtv_cpu) = create_rtv_fixture(&dev);
+    let buf = create_buffer_resource(&dev, 256, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    let buf_id = match unsafe { &*(buf as *const ID3D12Resource) }
+        .state
+        .inner
+        .handle
+    {
+        ResourceHandle::Buffer(id) => id,
+        _ => panic!("expected buffer resource"),
+    };
+    let (allocator, list) = create_command_list(&dev);
+    let vt = cmdlist_vtbl(list);
+
+    unsafe {
+        (vt.om_set_render_targets)(list, 1, &rtv_cpu, 0, std::ptr::null());
+        (vt.draw_instanced)(list, 1, 1, 0, 0);
+    }
+    assert_eq!(host.render_passes().len(), 1);
+    assert_eq!(host.render_pass_end_calls().len(), 0);
+
+    let transition = D3D12_RESOURCE_BARRIER::transition(
+        buf,
+        D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+        D3D12_RESOURCE_STATE_COMMON,
+        D3D12_RESOURCE_STATE_COPY_DEST,
+    );
+    let mut guard = [0u64; 16];
+    let misaligned =
+        unsafe { (guard.as_mut_ptr() as *mut u8).add(1) } as *mut D3D12_RESOURCE_BARRIER;
+    unsafe {
+        std::ptr::write_unaligned(misaligned, transition);
+    }
+    assert_ne!(
+        (misaligned as usize) % align_of::<D3D12_RESOURCE_BARRIER>(),
+        0
+    );
+    unsafe {
+        (vt.resource_barrier)(list, 1, std::ptr::null());
+        (vt.resource_barrier)(list, 2, std::ptr::null());
+        (vt.resource_barrier)(list, u32::MAX, std::ptr::null());
+        (vt.resource_barrier)(list, 1, misaligned);
+        (vt.resource_barrier)(list, u32::MAX, misaligned);
+        (vt.resource_barrier)(list, 0, std::ptr::null());
+        (vt.resource_barrier)(list, 0, misaligned);
+    }
+    assert!(host.barrier_calls().is_empty());
+    assert_eq!(host.render_pass_end_calls().len(), 0);
+    assert_eq!(host.render_passes().len(), 1);
+    // Invalid barrier calls leave the active render pass open.
+    unsafe {
+        (vt.draw_instanced)(list, 1, 1, 0, 0);
+    }
+    assert_eq!(host.render_passes().len(), 1);
+    assert!(host.barrier_calls().is_empty());
+
+    let expected_transition =
+        Barrier::buffer(buf_id, ResourceState::Common, ResourceState::CopyDest);
+    let single = [transition];
+    unsafe {
+        (vt.resource_barrier)(list, 1, single.as_ptr());
+    }
+    assert_eq!(host.barrier_calls(), vec![vec![expected_transition]]);
+    assert_eq!(host.render_pass_end_calls().len(), 1);
+
+    // Multi-element barrier batches retain translation order and end a newly opened pass.
+    unsafe {
+        (vt.draw_instanced)(list, 1, 1, 0, 0);
+    }
+    assert_eq!(host.render_passes().len(), 2);
+    let batch = [transition, D3D12_RESOURCE_BARRIER::uav(buf)];
+    unsafe {
+        (vt.resource_barrier)(list, 2, batch.as_ptr());
+    }
+    let calls = host.barrier_calls();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(
+        calls[1],
+        vec![
+            expected_transition,
+            Barrier::buffer(
+                buf_id,
+                ResourceState::UnorderedAccess,
+                ResourceState::UnorderedAccess
+            ),
+        ]
+    );
+    assert_eq!(host.render_pass_end_calls().len(), 2);
+
+    // Equal before/after transitions translate to an empty batch and return before pass end.
+    unsafe {
+        (vt.draw_instanced)(list, 1, 1, 0, 0);
+    }
+    assert_eq!(host.render_passes().len(), 3);
+    let equal = [D3D12_RESOURCE_BARRIER::transition(
+        buf,
+        D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+        D3D12_RESOURCE_STATE_COMMON,
+        D3D12_RESOURCE_STATE_COMMON,
+    )];
+    unsafe {
+        (vt.resource_barrier)(list, 1, equal.as_ptr());
+    }
+    assert_eq!(host.barrier_calls().len(), 2);
+    assert_eq!(host.render_pass_end_calls().len(), 2);
+    unsafe {
+        (vt.draw_instanced)(list, 1, 1, 0, 0);
+    }
+    assert_eq!(host.render_passes().len(), 3);
+
+    for ptr in [buf, rt_tex, rtv_heap, list, allocator] {
+        assert_eq!(unsafe { com_release(ptr) }, 0);
+    }
+}
+
+#[test]
+fn ia_set_vertex_buffers_invalid_pointer_count_and_state_validation() {
+    let host = Arc::new(RecordingHost::new());
+    let dev = make_device(&host);
+    let buf = create_buffer_resource(&dev, 512, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    let buf_va = resource_gpu_va(buf);
+    let buf_id = match unsafe { &*(buf as *const ID3D12Resource) }
+        .state
+        .inner
+        .handle
+    {
+        ResourceHandle::Buffer(id) => id,
+        _ => panic!("expected buffer resource"),
+    };
+    let (allocator, list) = create_command_list(&dev);
+    let vt = cmdlist_vtbl(list);
+    let view = D3D12_VERTEX_BUFFER_VIEW {
+        buffer_location: buf_va,
+        size_in_bytes: 128,
+        stride_in_bytes: 16,
+    };
+    let mapped = VertexBufferView {
+        buffer: buf_id,
+        offset: 0,
+        stride: 16,
+        size: 128,
+    };
+    let host_cap = host.features().max_vertex_buffers;
+    assert!(host_cap >= 1);
+    assert!(host_cap < 32);
+    const PUBLIC_SLOT_BOUND: u32 = 32;
+
+    unsafe {
+        (vt.ia_set_vertex_buffers)(list, 0, 1, &view);
+    }
+    let valid_calls = vec![(0u32, vec![mapped])];
+    assert_eq!(host.vertex_buffer_calls(), valid_calls);
+
+    let mut guard = [0u64; 12];
+    let misaligned =
+        unsafe { (guard.as_mut_ptr() as *mut u8).add(1) } as *mut D3D12_VERTEX_BUFFER_VIEW;
+    let replacement_view = D3D12_VERTEX_BUFFER_VIEW {
+        buffer_location: buf_va,
+        size_in_bytes: 64,
+        stride_in_bytes: 8,
+    };
+    let other_view = D3D12_VERTEX_BUFFER_VIEW {
+        buffer_location: buf_va + 64,
+        size_in_bytes: 64,
+        stride_in_bytes: 8,
+    };
+    unsafe {
+        std::ptr::write_unaligned(misaligned, view);
+        std::ptr::write_unaligned(misaligned.add(1), other_view);
+    }
+    assert_ne!(
+        (misaligned as usize) % align_of::<D3D12_VERTEX_BUFFER_VIEW>(),
+        0
+    );
+    let above_bound = vec![view; PUBLIC_SLOT_BOUND as usize + 1];
+    unsafe {
+        // Null/misaligned positive pointers and huge counts reject before reads.
+        (vt.ia_set_vertex_buffers)(list, 0, 1, std::ptr::null());
+        (vt.ia_set_vertex_buffers)(list, 0, 2, std::ptr::null());
+        (vt.ia_set_vertex_buffers)(list, 0, u32::MAX, std::ptr::null());
+        (vt.ia_set_vertex_buffers)(list, 0, 1, misaligned);
+        (vt.ia_set_vertex_buffers)(list, 0, 2, misaligned);
+        (vt.ia_set_vertex_buffers)(list, 0, u32::MAX, &view);
+        // Public 32-slot bound and slot arithmetic overflow are whole-call no-ops.
+        (vt.ia_set_vertex_buffers)(list, u32::MAX, 1, &view);
+        (vt.ia_set_vertex_buffers)(list, PUBLIC_SLOT_BOUND, 1, &view);
+        (vt.ia_set_vertex_buffers)(list, PUBLIC_SLOT_BOUND - 1, 2, &view);
+        (vt.ia_set_vertex_buffers)(list, 0, PUBLIC_SLOT_BOUND + 1, above_bound.as_ptr());
+        // Zero views is a no-op ignoring pointer and start slot.
+        (vt.ia_set_vertex_buffers)(list, 0, 0, std::ptr::null());
+        (vt.ia_set_vertex_buffers)(list, 0, 0, &replacement_view);
+        (vt.ia_set_vertex_buffers)(list, u32::MAX, 0, std::ptr::null());
+    }
+    assert_eq!(host.vertex_buffer_calls(), valid_calls);
+
+    // A two-element array whose second view has an unregistered synthetic GPU VA is an
+    // all-or-nothing no-op before lock/mutation/host call.
+    let unresolved = D3D12_VERTEX_BUFFER_VIEW {
+        buffer_location: 0x2000_0000,
+        size_in_bytes: 64,
+        stride_in_bytes: 8,
+    };
+    let partial_batch = [replacement_view, unresolved];
+    unsafe {
+        (vt.ia_set_vertex_buffers)(list, 1, 2, partial_batch.as_ptr());
+    }
+    assert_eq!(host.vertex_buffer_calls(), valid_calls);
+
+    // Switch Graphics -> Compute -> Graphics; invalid calls while Compute is active must not
+    // alter the retained slot-0 binding, so replay contains only the prior valid payload.
+    unsafe {
+        (vt.dispatch)(list, 1, 1, 1);
+        (vt.ia_set_vertex_buffers)(list, 0, 1, std::ptr::null());
+        (vt.ia_set_vertex_buffers)(list, 0, 2, misaligned);
+        (vt.ia_set_vertex_buffers)(list, PUBLIC_SLOT_BOUND, 1, &replacement_view);
+        (vt.ia_set_vertex_buffers)(list, PUBLIC_SLOT_BOUND - 1, 2, &replacement_view);
+        (vt.ia_set_vertex_buffers)(list, 0, PUBLIC_SLOT_BOUND + 1, above_bound.as_ptr());
+        (vt.draw_instanced)(list, 1, 1, 0, 0);
+    }
+    let after_replay = host.vertex_buffer_calls();
+    assert_eq!(after_replay.len(), 2);
+    assert_eq!(after_replay[1], valid_calls[0]);
+
+    // A valid replacement at the same start slot replaces the retained entry.
+    let replacement_mapped = VertexBufferView {
+        buffer: buf_id,
+        offset: 0,
+        stride: 8,
+        size: 64,
+    };
+    unsafe {
+        (vt.ia_set_vertex_buffers)(list, 0, 1, &replacement_view);
+    }
+    let after_replace = host.vertex_buffer_calls();
+    assert_eq!(after_replace.len(), 3);
+    assert_eq!(after_replace[2], (0, vec![replacement_mapped]));
+    unsafe {
+        (vt.dispatch)(list, 1, 1, 1);
+        (vt.draw_instanced)(list, 1, 1, 0, 0);
+    }
+    let after_replace_replay = host.vertex_buffer_calls();
+    assert_eq!(after_replace_replay.len(), 4);
+    assert_eq!(after_replace_replay[3], (0, vec![replacement_mapped]));
+
+    // Host content validation (zero stride) still reaches the host and records its error.
+    let (allocator2, list2) = create_command_list(&dev);
+    let vt2 = cmdlist_vtbl(list2);
+    let bad_stride = D3D12_VERTEX_BUFFER_VIEW {
+        buffer_location: buf_va,
+        size_in_bytes: 64,
+        stride_in_bytes: 0,
+    };
+    let before_error = host.vertex_buffer_calls().len();
+    unsafe {
+        (vt2.ia_set_vertex_buffers)(list2, 0, 1, &bad_stride);
+    }
+    let after_error = host.vertex_buffer_calls();
+    assert_eq!(after_error.len(), before_error + 1);
+    assert_eq!(
+        after_error[before_error],
+        (
+            0,
+            vec![VertexBufferView {
+                buffer: buf_id,
+                offset: 0,
+                stride: 0,
+                size: 64,
+            }],
+        )
+    );
+    assert_eq!(unsafe { (vt2.close)(list2) }, E_FAIL);
+
+    // Above the smaller host cap but within the public 32-slot bound: D3D12-valid-shaped calls
+    // still resolve, record, and reach the host, preserving the host's OutOfRange error path and
+    // Close failure exactly as before local validation was added.
+    let (allocator3, list3) = create_command_list(&dev);
+    let vt3 = cmdlist_vtbl(list3);
+    let above_host_cap = vec![view; host_cap as usize + 1];
+    let before_cap = host.vertex_buffer_calls().len();
+    unsafe {
+        // end_slot == 32 (public boundary) is also local-valid and must reach the host.
+        (vt3.ia_set_vertex_buffers)(list3, PUBLIC_SLOT_BOUND - 1, 1, &view);
+        (vt3.ia_set_vertex_buffers)(list3, host_cap, 1, &view);
+        (vt3.ia_set_vertex_buffers)(list3, 0, host_cap + 1, above_host_cap.as_ptr());
+    }
+    let after_cap = host.vertex_buffer_calls();
+    assert_eq!(after_cap.len(), before_cap + 3);
+    assert_eq!(after_cap[before_cap], (PUBLIC_SLOT_BOUND - 1, vec![mapped]));
+    assert_eq!(after_cap[before_cap + 1], (host_cap, vec![mapped]));
+    assert_eq!(
+        after_cap[before_cap + 2],
+        (0, vec![mapped; host_cap as usize + 1])
+    );
+    assert_eq!(unsafe { (vt3.close)(list3) }, E_FAIL);
+
+    for ptr in [list3, allocator3, list2, allocator2, list, allocator, buf] {
+        assert_eq!(unsafe { com_release(ptr) }, 0);
+    }
+}
+
+#[test]
+fn clear_render_target_view_validates_color_and_handle_state() {
+    let host = Arc::new(RecordingHost::new());
+    let dev = make_device(&host);
+    let (rtv_heap, rt_tex, rtv_cpu) = create_rtv_fixture(&dev);
+    let dsv_heap = create_heap_ok(
+        &dev,
+        D3D12_DESCRIPTOR_HEAP_TYPE_DSV,
+        1,
+        D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+        0,
+    );
+    let ds_tex = create_texture_resource(
+        &dev,
+        DXGI_FORMAT_D32_FLOAT,
+        D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+        D3D12_RESOURCE_STATE_DEPTH_WRITE,
+    );
+    let dsv_cpu = heap_cpu_handle(dsv_heap);
+    let dsv_desc = D3D12_DEPTH_STENCIL_VIEW_DESC {
+        format: DXGI_FORMAT_UNKNOWN,
+        view_dimension: 4,
+        flags: 0,
+        mip_slice: 0,
+    };
+    unsafe {
+        ((*dev.vtbl).create_depth_stencil_view)(dev.as_void_ptr(), ds_tex, &dsv_desc, dsv_cpu);
+    }
+    let rtv_view = rtv_view_at(&dev, rtv_cpu);
+    let (allocator, list) = create_command_list(&dev);
+    let vt = cmdlist_vtbl(list);
+
+    let color = [0.125f32, 0.25, 0.5, 0.875];
+    unsafe {
+        (vt.om_set_render_targets)(list, 1, &rtv_cpu, 0, std::ptr::null());
+        (vt.draw_instanced)(list, 1, 1, 0, 0);
+    }
+    assert_eq!(host.render_passes().len(), 1);
+    assert_eq!(host.render_pass_end_calls().len(), 0);
+
+    unsafe {
+        (vt.clear_render_target_view)(list, rtv_cpu, &color, 0, std::ptr::null());
+    }
+    assert_eq!(host.clear_calls(), vec![(0, rtv_view)]);
+    assert_eq!(host.clear_color_calls(), vec![(rtv_view, color)]);
+    assert_eq!(host.render_pass_end_calls().len(), 1);
+
+    // Reopen a pass; a null color pointer with a valid RTV is a whole-call no-op preserving it.
+    unsafe {
+        (vt.draw_instanced)(list, 1, 1, 0, 0);
+    }
+    assert_eq!(host.render_passes().len(), 2);
+    unsafe {
+        (vt.clear_render_target_view)(list, rtv_cpu, std::ptr::null(), 0, std::ptr::null());
+    }
+    assert_eq!(host.clear_calls().len(), 1);
+    assert_eq!(host.clear_color_calls().len(), 1);
+    assert_eq!(host.render_pass_end_calls().len(), 1);
+    unsafe {
+        (vt.draw_instanced)(list, 1, 1, 0, 0);
+    }
+    assert_eq!(host.render_passes().len(), 2);
+
+    // A misaligned readable four-float color pointer is read with an unaligned read and applies
+    // the exact values without panicking.
+    let mut guard = [0u64; 4];
+    let misaligned_color = unsafe { (guard.as_mut_ptr() as *mut u8).add(1) } as *mut [f32; 4];
+    let misaligned_values = [1.5f32, -2.25, 3.75, 0.5];
+    unsafe {
+        std::ptr::write_unaligned(misaligned_color, misaligned_values);
+    }
+    assert_ne!((misaligned_color as usize) % align_of::<f32>(), 0);
+    unsafe {
+        (vt.clear_render_target_view)(list, rtv_cpu, misaligned_color, 0, std::ptr::null());
+    }
+    assert_eq!(host.clear_calls().len(), 2);
+    assert_eq!(
+        host.clear_color_calls().last().copied(),
+        Some((rtv_view, misaligned_values))
+    );
+    assert_eq!(host.render_pass_end_calls().len(), 2);
+
+    // Open another pass; stale, wrong-type, and wrong-heap handles with valid or misaligned color
+    // pointers are whole-call no-ops preserving the active pass and host log.
+    unsafe {
+        (vt.draw_instanced)(list, 1, 1, 0, 0);
+    }
+    assert_eq!(host.render_passes().len(), 3);
+    let stale = D3D12_CPU_DESCRIPTOR_HANDLE {
+        ptr: 0x1234_0000_0000,
+    };
+    unsafe {
+        (vt.clear_render_target_view)(list, stale, &color, 0, std::ptr::null());
+        (vt.clear_render_target_view)(list, dsv_cpu, &color, 0, std::ptr::null());
+        (vt.clear_render_target_view)(list, stale, misaligned_color, 0, std::ptr::null());
+        (vt.clear_render_target_view)(list, dsv_cpu, misaligned_color, 0, std::ptr::null());
+        (vt.clear_render_target_view)(list, stale, std::ptr::null(), 0, std::ptr::null());
+    }
+    assert_eq!(host.clear_calls().len(), 2);
+    assert_eq!(host.clear_color_calls().len(), 2);
+    assert_eq!(host.render_pass_end_calls().len(), 2);
+    unsafe {
+        (vt.draw_instanced)(list, 1, 1, 0, 0);
+    }
+    assert_eq!(host.render_passes().len(), 3);
+
+    // A later valid clear still clears the expected view/color and ends the preserved pass.
+    let later = [1.0f32, 0.0, 0.5, 1.0];
+    unsafe {
+        (vt.clear_render_target_view)(list, rtv_cpu, &later, 0, std::ptr::null());
+    }
+    assert_eq!(host.clear_calls().len(), 3);
+    assert_eq!(
+        host.clear_color_calls().last().copied(),
+        Some((rtv_view, later))
+    );
+    assert_eq!(host.render_pass_end_calls().len(), 3);
+
+    for ptr in [ds_tex, dsv_heap, rt_tex, rtv_heap, list, allocator] {
+        assert_eq!(unsafe { com_release(ptr) }, 0);
+    }
 }
