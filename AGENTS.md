@@ -11,6 +11,12 @@ Nyxia is strictly **clean-room `AGPL-3.0-or-later`**. It consumes the public MIT
 - **Never** commit machine-specific paths, credentials, or session IDs (`python3 -I tools/privacy_scan.py .` must report `0 hit(s)`).
 - Keep all dependencies and provenance documented in `THIRD_PARTY.md`.
 
+## Development Principles
+
+- **Implement behavior, not title-specific workarounds.** Each retail blocker should produce a reusable, documented implementation of the underlying contract rather than a special case for one title. Never key behavior to title names, hashes, or game assets.
+- **Expand synthetic homebrew tests.** Exercise instruction combinations, resource layouts, and API paths beyond what any single title encounters, using only clean-room synthetic fixtures and public specifications.
+- **Enable community compatibility testing.** Let users test their own legally obtained titles locally and submit sanitized diagnostic/compatibility reports (public API/slot/HRESULT/fault categories only) without sharing game assets, keys, firmware, title names, paths, addresses, or raw logs.
+
 ## Crate Boundaries & Portability
 
 - `nyxia-vfs`: Title virtual filesystem (`TitleVfs`), `.szvd` v1 container reader/writer, `LooseDirVfs`, `LayeredVfs` (stackable overlays + whiteouts), and raw image adapter traits.
