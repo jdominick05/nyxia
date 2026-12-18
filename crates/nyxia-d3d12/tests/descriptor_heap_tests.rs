@@ -62,6 +62,13 @@ use nyxia_d3d12::types::{
 };
 
 // ---------------------------------------------------------------------------
+// Synthetic test constants/fixtures (no guest/title data)
+// ---------------------------------------------------------------------------
+
+/// Synthetic observed large shader-visible heap slot count recorded for M8O/#160.
+const OBSERVED_LARGE_HEAP_DESCRIPTORS: u32 = 1_245_184;
+
+// ---------------------------------------------------------------------------
 // Host test double: MockHost for non-descriptor objects, deterministic
 // descriptor-heap storage/recording and failure injection.
 // ---------------------------------------------------------------------------
@@ -81,6 +88,7 @@ struct DescriptorHostState {
 struct RecordingHost {
     inner: MockHost,
     features: Features,
+    descriptor_slot_storage: bool,
     descriptors: Mutex<DescriptorHostState>,
     created_heaps: Mutex<Vec<DescriptorHeapDesc>>,
     destroyed_heaps: Mutex<Vec<DescriptorHeapId>>,
@@ -109,6 +117,7 @@ impl RecordingHost {
         Self {
             inner,
             features,
+            descriptor_slot_storage: true,
             descriptors: Mutex::new(DescriptorHostState::default()),
             created_heaps: Mutex::new(Vec::new()),
             destroyed_heaps: Mutex::new(Vec::new()),
@@ -132,6 +141,14 @@ impl RecordingHost {
     fn with_max_descriptor_heap_size(max: u32) -> Self {
         let mut host = Self::new();
         host.features.max_descriptor_heap_size = max;
+        host
+    }
+
+    /// Record heap creation/destruction and descriptor metadata without allocating a per-slot
+    /// host-side descriptor vector (for memory-bounded large-count tests).
+    fn without_descriptor_slot_storage() -> Self {
+        let mut host = Self::new();
+        host.descriptor_slot_storage = false;
         host
     }
 
@@ -536,11 +553,16 @@ impl HostGpu for RecordingHost {
         let mut state = self.descriptors.lock().unwrap();
         let id = DescriptorHeapId::new(state.next_id, 1);
         state.next_id = state.next_id.wrapping_add(1);
+        let slots = if self.descriptor_slot_storage {
+            vec![None; desc.count as usize]
+        } else {
+            Vec::new()
+        };
         state.heaps.insert(
             id,
             HostHeap {
                 desc: *desc,
-                slots: vec![None; desc.count as usize],
+                slots,
                 flushes: 0,
             },
         );
@@ -569,6 +591,11 @@ impl HostGpu for RecordingHost {
         let Some(host_heap) = state.heaps.get_mut(&heap) else {
             return Err(GpuError::InvalidHandle);
         };
+        if host_heap.slots.len() != host_heap.desc.count as usize {
+            return Err(GpuError::Unsupported(
+                "synthetic host heap has no per-slot storage",
+            ));
+        }
         let end = first
             .checked_add(descriptors.len() as u32)
             .ok_or(GpuError::OutOfRange)?;
@@ -631,9 +658,19 @@ impl HostGpu for RecordingHost {
         for copy in copies {
             let values: Vec<Option<Descriptor>> = {
                 let src = state.heaps.get(&copy.src.heap).unwrap();
+                if src.slots.len() != src.desc.count as usize {
+                    return Err(GpuError::Unsupported(
+                        "synthetic host heap has no per-slot storage",
+                    ));
+                }
                 src.slots[copy.src.first as usize..copy.src.end() as usize].to_vec()
             };
             let dst = state.heaps.get_mut(&copy.dst.heap).unwrap();
+            if dst.slots.len() != dst.desc.count as usize {
+                return Err(GpuError::Unsupported(
+                    "synthetic host heap has no per-slot storage",
+                ));
+            }
             for (offset, value) in values.into_iter().enumerate() {
                 dst.slots[copy.dst.first as usize + offset] = value;
             }
@@ -987,6 +1024,139 @@ fn create_test_constants_root_signature(
     assert_eq!(hr, S_OK);
     assert!(!rs.is_null());
     rs
+}
+
+fn create_root_signature_from_params(
+    dev: &ComPtr<ID3D12Device>,
+    parameters: Vec<RootParamMeta>,
+) -> *mut c_void {
+    let nyrs = NyrsRootSignature {
+        parameters,
+        static_samplers: Vec::new(),
+    }
+    .encode();
+    let mut rs: *mut c_void = std::ptr::null_mut();
+    let hr = unsafe {
+        ((*dev.vtbl).create_root_signature)(
+            dev.as_void_ptr(),
+            0,
+            nyrs.as_ptr() as *const c_void,
+            nyrs.len(),
+            &IID_ID3D12ROOT_SIGNATURE,
+            &mut rs,
+        )
+    };
+    assert_eq!(hr, S_OK);
+    assert!(!rs.is_null());
+    rs
+}
+
+fn create_test_mixed_root_signature(dev: &ComPtr<ID3D12Device>) -> *mut c_void {
+    create_root_signature_from_params(
+        dev,
+        vec![
+            RootParamMeta::Constants {
+                shader_register: 0,
+                register_space: 0,
+                dword_count: 4,
+            },
+            RootParamMeta::Table {
+                shader_register: 0,
+                register_space: 0,
+                ranges: vec![TableRange::new(DescriptorKind::ShaderResourceView, 2)],
+            },
+            RootParamMeta::Cbv {
+                shader_register: 1,
+                register_space: 0,
+            },
+            RootParamMeta::Constants {
+                shader_register: 0,
+                register_space: 1,
+                dword_count: 2,
+            },
+        ],
+    )
+}
+
+fn create_test_table_parameter_root_signature(dev: &ComPtr<ID3D12Device>) -> *mut c_void {
+    create_root_signature_from_params(
+        dev,
+        vec![
+            RootParamMeta::Table {
+                shader_register: 0,
+                register_space: 0,
+                ranges: vec![TableRange::new(DescriptorKind::ShaderResourceView, 2)],
+            },
+            RootParamMeta::Constants {
+                shader_register: 0,
+                register_space: 0,
+                dword_count: 2,
+            },
+            RootParamMeta::Cbv {
+                shader_register: 1,
+                register_space: 0,
+            },
+        ],
+    )
+}
+
+fn create_test_sampler_root_signature(dev: &ComPtr<ID3D12Device>) -> *mut c_void {
+    create_root_signature_from_params(
+        dev,
+        vec![RootParamMeta::Table {
+            shader_register: 0,
+            register_space: 0,
+            ranges: vec![TableRange::new(DescriptorKind::Sampler, 2)],
+        }],
+    )
+}
+
+fn create_test_mixed_range_root_signature(dev: &ComPtr<ID3D12Device>) -> *mut c_void {
+    create_root_signature_from_params(
+        dev,
+        vec![RootParamMeta::Table {
+            shader_register: 0,
+            register_space: 0,
+            ranges: vec![
+                TableRange::new(DescriptorKind::Sampler, 1),
+                TableRange::new(DescriptorKind::ShaderResourceView, 1),
+            ],
+        }],
+    )
+}
+
+fn host_heap_id(heap: *mut c_void) -> DescriptorHeapId {
+    unsafe { &*(heap as *const ID3D12DescriptorHeap) }
+        .state
+        .entry
+        .host_heap
+        .expect("shader-visible heap has a host heap")
+}
+
+fn rtv_view_at(dev: &ComPtr<ID3D12Device>, handle: D3D12_CPU_DESCRIPTOR_HANDLE) -> TextureViewId {
+    let resolved = dev
+        .state
+        .descriptors
+        .resolve_cpu_handle(handle)
+        .expect("live RTV handle");
+    let slots = resolved.entry.slots.read().unwrap();
+    match slots.get(resolved.slot as usize) {
+        Some(CpuDescriptorSlot::Rtv { view, .. }) => *view,
+        other => panic!("expected live RTV slot, got {other:?}"),
+    }
+}
+
+fn dsv_view_at(dev: &ComPtr<ID3D12Device>, handle: D3D12_CPU_DESCRIPTOR_HANDLE) -> TextureViewId {
+    let resolved = dev
+        .state
+        .descriptors
+        .resolve_cpu_handle(handle)
+        .expect("live DSV handle");
+    let slots = resolved.entry.slots.read().unwrap();
+    match slots.get(resolved.slot as usize) {
+        Some(CpuDescriptorSlot::Dsv { view, .. }) => *view,
+        other => panic!("expected live DSV slot, got {other:?}"),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1534,8 +1704,9 @@ fn large_heap_arithmetic_and_count_bounds() {
         None
     );
 
-    // Counts above the documented safety cap reject with E_OUTOFMEMORY before allocation or
-    // host calls, without attempting multi-GiB eager allocations.
+    // Counts above the safety cap reject with E_OUTOFMEMORY before host creation or storage
+    // allocation, without attempting multi-GiB eager allocations (at the cap, CPU slot storage
+    // alone is 64 MiB and the CPU mirror adds count * size_of::<CpuDescriptorSlot>() on top).
     let before = host.created_heaps().len();
     for count in [MAX_DESCRIPTOR_HEAP_DESCRIPTORS + 1, u32::MAX] {
         let desc = D3D12_DESCRIPTOR_HEAP_DESC {
@@ -1571,6 +1742,109 @@ fn large_heap_arithmetic_and_count_bounds() {
     assert!(out.is_null());
     assert_eq!(small_host.created_heaps().len(), 1);
     assert!(small_host.destroyed_heaps().is_empty());
+}
+
+#[test]
+fn observed_large_heap_count_and_exact_cap_probe() {
+    let host = Arc::new(RecordingHost::without_descriptor_slot_storage());
+    let dev = make_device(&host);
+
+    // Exact-cap public capability probe (ppvHeap == NULL) validates without host creation or
+    // local storage allocation.
+    let cap_desc = D3D12_DESCRIPTOR_HEAP_DESC {
+        ty: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        num_descriptors: MAX_DESCRIPTOR_HEAP_DESCRIPTORS,
+        flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+        node_mask: 0,
+    };
+    let hr = unsafe {
+        ((*dev.vtbl).create_descriptor_heap)(
+            dev.as_void_ptr(),
+            &cap_desc,
+            &IID_ID3D12DESCRIPTOR_HEAP,
+            std::ptr::null_mut(),
+        )
+    };
+    assert_eq!(hr, S_FALSE);
+    assert!(host.created_heaps().is_empty());
+    assert!(host.destroyed_heaps().is_empty());
+
+    // Synthetic observed large count: succeeds with CPU/GPU handle arithmetic and single host
+    // cleanup, without a host-side per-slot vector.
+    let desc = D3D12_DESCRIPTOR_HEAP_DESC {
+        ty: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        num_descriptors: OBSERVED_LARGE_HEAP_DESCRIPTORS,
+        flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+        node_mask: 1,
+    };
+    let (hr, heap) = create_heap_raw(&dev, &desc, &IID_ID3D12DESCRIPTOR_HEAP);
+    assert_eq!(hr, S_OK);
+    assert!(!heap.is_null());
+    assert_eq!(heap_desc(heap), desc);
+
+    let created = host.created_heaps();
+    assert_eq!(created.len(), 1);
+    assert_eq!(created[0].kind, DescriptorKind::ShaderResourceView);
+    assert_eq!(created[0].count, OBSERVED_LARGE_HEAP_DESCRIPTORS);
+    assert!(created[0].shader_visible);
+
+    let cpu = heap_cpu_handle(heap);
+    let gpu = heap_gpu_handle(heap);
+    assert_ne!(cpu.ptr, 0);
+    assert_eq!(cpu.ptr % DESCRIPTOR_HANDLE_INCREMENT, 0);
+    let dev_ref = &*dev;
+    let base = dev_ref
+        .state
+        .descriptors
+        .resolve_cpu_handle(cpu)
+        .expect("base slot resolves");
+    assert_eq!(base.slot, 0);
+    let last_cpu = cpu_at(cpu, (OBSERVED_LARGE_HEAP_DESCRIPTORS - 1) as usize);
+    let last = dev_ref
+        .state
+        .descriptors
+        .resolve_cpu_handle(last_cpu)
+        .expect("last slot resolves");
+    assert_eq!(last.heap_id, base.heap_id);
+    assert_eq!(last.slot, OBSERVED_LARGE_HEAP_DESCRIPTORS - 1);
+    assert!(
+        dev_ref
+            .state
+            .descriptors
+            .resolve_cpu_handle(cpu_at(cpu, OBSERVED_LARGE_HEAP_DESCRIPTORS as usize))
+            .is_none()
+    );
+    assert!(
+        dev_ref
+            .state
+            .descriptors
+            .resolve_cpu_handle(D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + 1 })
+            .is_none()
+    );
+
+    assert_ne!(gpu.ptr, 0);
+    assert_eq!(decode_gpu_handle(gpu), Some((base.heap_id, 0)));
+    let last_gpu = gpu_at(gpu, (OBSERVED_LARGE_HEAP_DESCRIPTORS - 1) as usize);
+    assert_eq!(
+        decode_gpu_handle(last_gpu),
+        Some((base.heap_id, OBSERVED_LARGE_HEAP_DESCRIPTORS - 1))
+    );
+    assert_eq!(
+        decode_gpu_handle(D3D12_GPU_DESCRIPTOR_HANDLE { ptr: gpu.ptr + 1 }),
+        None
+    );
+
+    assert!(host.destroyed_heaps().is_empty());
+    assert_eq!(unsafe { com_release(heap) }, 0);
+    assert!(dev_ref.state.descriptors.resolve_cpu_handle(cpu).is_none());
+    assert!(
+        dev_ref
+            .state
+            .descriptors
+            .resolve_cpu_handle(last_cpu)
+            .is_none()
+    );
+    assert_eq!(host.destroyed_heaps().len(), 1);
 }
 
 #[test]
@@ -1636,7 +1910,9 @@ fn gpu_handles_and_root_descriptor_table_validation() {
     assert_eq!(calls[0].1[0].first, 1);
     assert_eq!(calls[0].1[0].count, 2);
 
-    // Misaligned handle, non-shader-visible heap, wrong heap type, and out-of-range start/count.
+    // Misaligned handle, non-shader-visible heap, RTV heap without host heap (early rejection),
+    // shader-visible SAMPLER heap against an SRV table (heap-type/range-kind rejection), and
+    // out-of-range start/count.
     let dev_ref = &*dev;
     let staging_cpu = heap_cpu_handle(staging);
     let staging_id = dev_ref
@@ -1652,8 +1928,16 @@ fn gpu_handles_and_root_descriptor_table_validation() {
         .resolve_cpu_handle(rtv_cpu)
         .unwrap()
         .heap_id;
+    let sampler_cpu = heap_cpu_handle(sampler_heap);
+    let sampler_id = dev_ref
+        .state
+        .descriptors
+        .resolve_cpu_handle(sampler_cpu)
+        .unwrap()
+        .heap_id;
     let non_shader_visible_gpu = encode_gpu_handle(staging_id, 0);
-    let wrong_type_gpu = encode_gpu_handle(rtv_id, 0);
+    let rtv_encoded_gpu = encode_gpu_handle(rtv_id, 0);
+    let wrong_type_gpu = encode_gpu_handle(sampler_id, 0);
     let before = host.table_calls().len();
     unsafe {
         (vt.set_graphics_root_descriptor_table)(
@@ -1672,7 +1956,9 @@ fn gpu_handles_and_root_descriptor_table_validation() {
             },
         );
         (vt.set_graphics_root_descriptor_table)(list, 0, non_shader_visible_gpu);
+        (vt.set_graphics_root_descriptor_table)(list, 0, rtv_encoded_gpu);
         (vt.set_graphics_root_descriptor_table)(list, 0, wrong_type_gpu);
+        (vt.set_graphics_root_descriptor_table)(list, 1, gpu_at(srv_gpu, 0));
     }
     assert_eq!(host.table_calls().len(), before);
 
@@ -1683,6 +1969,212 @@ fn gpu_handles_and_root_descriptor_table_validation() {
     assert_eq!(unsafe { com_release(rs) }, 0);
     assert_eq!(unsafe { com_release(list) }, 0);
     assert_eq!(unsafe { com_release(allocator) }, 0);
+}
+
+#[test]
+fn root_table_heap_type_parameter_and_replay_validation() {
+    let host = Arc::new(RecordingHost::new());
+    let dev = make_device(&host);
+    let srv_heap = create_heap_ok(
+        &dev,
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        4,
+        D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+        0,
+    );
+    let sampler_heap = create_heap_ok(
+        &dev,
+        D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
+        4,
+        D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+        0,
+    );
+    let staging = create_heap_ok(
+        &dev,
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        4,
+        D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+        0,
+    );
+    let rtv_heap = create_heap_ok(
+        &dev,
+        D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+        2,
+        D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+        0,
+    );
+    let srv_cpu = heap_cpu_handle(srv_heap);
+    let sampler_cpu = heap_cpu_handle(sampler_heap);
+    let staging_cpu = heap_cpu_handle(staging);
+    let rtv_cpu = heap_cpu_handle(rtv_heap);
+    let dev_ref = &*dev;
+    let srv_id = dev_ref
+        .state
+        .descriptors
+        .resolve_cpu_handle(srv_cpu)
+        .unwrap()
+        .heap_id;
+    let sampler_id = dev_ref
+        .state
+        .descriptors
+        .resolve_cpu_handle(sampler_cpu)
+        .unwrap()
+        .heap_id;
+    let staging_id = dev_ref
+        .state
+        .descriptors
+        .resolve_cpu_handle(staging_cpu)
+        .unwrap()
+        .heap_id;
+    let rtv_id = dev_ref
+        .state
+        .descriptors
+        .resolve_cpu_handle(rtv_cpu)
+        .unwrap()
+        .heap_id;
+    let srv_gpu = heap_gpu_handle(srv_heap);
+    assert_ne!(srv_gpu.ptr, 0);
+    let srv_host = host_heap_id(srv_heap);
+
+    let rs = create_test_table_parameter_root_signature(&dev);
+    let (allocator, list) = create_command_list(&dev);
+    let vt = cmdlist_vtbl(list);
+    unsafe {
+        (vt.set_graphics_root_signature)(list, rs);
+        (vt.set_graphics_root_descriptor_table)(list, 0, gpu_at(srv_gpu, 1));
+    }
+    let expected = vec![(0u32, vec![DescriptorRange::new(srv_host, 1, 2)])];
+    let calls = host.table_calls();
+    assert_eq!(calls, expected);
+
+    // Misaligned/out-of-range/unknown/non-visible/wrong-type heaps and wrong/missing parameters
+    // are whole-call no-ops preserving the valid table and host call log.
+    unsafe {
+        (vt.set_graphics_root_descriptor_table)(
+            list,
+            0,
+            D3D12_GPU_DESCRIPTOR_HANDLE {
+                ptr: srv_gpu.ptr + 1,
+            },
+        );
+        (vt.set_graphics_root_descriptor_table)(list, 0, gpu_at(srv_gpu, 3));
+        (vt.set_graphics_root_descriptor_table)(
+            list,
+            0,
+            encode_gpu_handle(srv_id.wrapping_add(1000), 0),
+        );
+        (vt.set_graphics_root_descriptor_table)(list, 0, encode_gpu_handle(staging_id, 0));
+        (vt.set_graphics_root_descriptor_table)(list, 0, encode_gpu_handle(rtv_id, 0));
+        (vt.set_graphics_root_descriptor_table)(list, 0, encode_gpu_handle(sampler_id, 0));
+        (vt.set_graphics_root_descriptor_table)(list, 1, gpu_at(srv_gpu, 0));
+        (vt.set_graphics_root_descriptor_table)(list, 2, gpu_at(srv_gpu, 0));
+        (vt.set_graphics_root_descriptor_table)(list, 99, gpu_at(srv_gpu, 0));
+    }
+    assert_eq!(host.table_calls(), calls);
+
+    // Graphics -> Compute -> Graphics replay keeps only the prior valid table for param 0.
+    unsafe {
+        (vt.dispatch)(list, 1, 1, 1);
+        (vt.draw_instanced)(list, 1, 1, 0, 0);
+    }
+    let replayed = host.table_calls();
+    assert_eq!(replayed.len(), 2);
+    assert_eq!(replayed[0], expected[0]);
+    assert_eq!(replayed[1], expected[0]);
+
+    for ptr in [
+        staging,
+        rtv_heap,
+        srv_heap,
+        sampler_heap,
+        rs,
+        list,
+        allocator,
+    ] {
+        assert_eq!(unsafe { com_release(ptr) }, 0);
+    }
+}
+
+#[test]
+fn sampler_table_and_mixed_range_validation() {
+    let host = Arc::new(RecordingHost::new());
+    let dev = make_device(&host);
+    let srv_heap = create_heap_ok(
+        &dev,
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        4,
+        D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+        0,
+    );
+    let sampler_heap = create_heap_ok(
+        &dev,
+        D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
+        4,
+        D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+        0,
+    );
+    let srv_gpu = heap_gpu_handle(srv_heap);
+    let sampler_gpu = heap_gpu_handle(sampler_heap);
+    assert_ne!(srv_gpu.ptr, 0);
+    assert_ne!(sampler_gpu.ptr, 0);
+    let sampler_host = host_heap_id(sampler_heap);
+
+    let sampler_rs = create_test_sampler_root_signature(&dev);
+    let (allocator, list) = create_command_list(&dev);
+    let vt = cmdlist_vtbl(list);
+    unsafe {
+        (vt.set_graphics_root_signature)(list, sampler_rs);
+        // CBV/SRV/UAV heap against a sampler table, and an out-of-range sampler start slot.
+        (vt.set_graphics_root_descriptor_table)(list, 0, gpu_at(srv_gpu, 0));
+        (vt.set_graphics_root_descriptor_table)(list, 0, gpu_at(sampler_gpu, 3));
+    }
+    assert!(host.table_calls().is_empty());
+    unsafe {
+        (vt.set_graphics_root_descriptor_table)(list, 0, gpu_at(sampler_gpu, 1));
+    }
+    let expected = vec![(0u32, vec![DescriptorRange::new(sampler_host, 1, 2)])];
+    let calls = host.table_calls();
+    assert_eq!(calls, expected);
+
+    // Invalid calls after a valid sampler binding preserve it, including across replay.
+    unsafe {
+        (vt.set_graphics_root_descriptor_table)(list, 0, gpu_at(srv_gpu, 0));
+        (vt.set_graphics_root_descriptor_table)(list, 1, gpu_at(sampler_gpu, 0));
+    }
+    assert_eq!(host.table_calls(), calls);
+    unsafe {
+        (vt.dispatch)(list, 1, 1, 1);
+        (vt.draw_instanced)(list, 1, 1, 0, 0);
+    }
+    let replayed = host.table_calls();
+    assert_eq!(replayed.len(), 2);
+    assert_eq!(replayed[1], expected[0]);
+
+    // A table mixing sampler and view ranges matches no D3D12 heap type and is rejected for
+    // both shader-visible CBV/SRV/UAV and SAMPLER heaps without host calls.
+    let mixed_rs = create_test_mixed_range_root_signature(&dev);
+    let (mixed_allocator, mixed_list) = create_command_list(&dev);
+    let mixed_vt = cmdlist_vtbl(mixed_list);
+    let before = host.table_calls().len();
+    unsafe {
+        (mixed_vt.set_graphics_root_signature)(mixed_list, mixed_rs);
+        (mixed_vt.set_graphics_root_descriptor_table)(mixed_list, 0, gpu_at(srv_gpu, 0));
+        (mixed_vt.set_graphics_root_descriptor_table)(mixed_list, 0, gpu_at(sampler_gpu, 0));
+    }
+    assert_eq!(host.table_calls().len(), before);
+
+    for ptr in [
+        srv_heap,
+        sampler_heap,
+        sampler_rs,
+        list,
+        allocator,
+        mixed_rs,
+        mixed_list,
+        mixed_allocator,
+    ] {
+        assert_eq!(unsafe { com_release(ptr) }, 0);
+    }
 }
 
 #[test]
@@ -2888,6 +3380,285 @@ fn command_list_cpu_consumers_and_descriptor_heap_binding() {
 }
 
 #[test]
+fn set_descriptor_heaps_null_misaligned_and_replay_validation() {
+    let host = Arc::new(RecordingHost::new());
+    let dev = make_device(&host);
+    let srv_heap = create_heap_ok(
+        &dev,
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        2,
+        D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+        0,
+    );
+    let sampler_heap = create_heap_ok(
+        &dev,
+        D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
+        1,
+        D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+        0,
+    );
+    let non_visible = create_heap_ok(
+        &dev,
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        1,
+        D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+        0,
+    );
+    let srv_host = host_heap_id(srv_heap);
+    let sampler_host = host_heap_id(sampler_heap);
+    let (allocator, list) = create_command_list(&dev);
+    let vt = cmdlist_vtbl(list);
+
+    let mut valid = [srv_heap, sampler_heap];
+    unsafe {
+        (vt.set_descriptor_heaps)(list, 2, valid.as_mut_ptr());
+    }
+    let valid_bind = vec![srv_host, sampler_host];
+    assert_eq!(host.descriptor_heap_bind_calls(), vec![valid_bind.clone()]);
+
+    // Misaligned non-null array whose bytes decode to valid heap pointers at byte offset 1.
+    let mut raw_words = [0usize; 4];
+    let misaligned_array =
+        unsafe { (raw_words.as_mut_ptr() as *mut u8).add(1) as *const *mut c_void };
+    unsafe {
+        std::ptr::write_unaligned(misaligned_array as *mut *mut c_void, srv_heap);
+        std::ptr::write_unaligned((misaligned_array as *mut *mut c_void).add(1), sampler_heap);
+    }
+    assert_ne!((misaligned_array as usize) % align_of::<*mut c_void>(), 0);
+    let stale_list = [0x1000usize as *mut c_void, sampler_heap];
+    let mut invalid_entries = [
+        [srv_heap, non_visible],
+        [srv_heap, srv_heap],
+        [std::ptr::null_mut(), sampler_heap],
+        stale_list,
+    ];
+    let mut extra = [srv_heap, sampler_heap, sampler_heap];
+    unsafe {
+        // Null arrays with positive counts (including 3 and u32::MAX) never clear bindings.
+        (vt.set_descriptor_heaps)(list, 1, std::ptr::null());
+        (vt.set_descriptor_heaps)(list, 2, std::ptr::null());
+        (vt.set_descriptor_heaps)(list, 3, std::ptr::null());
+        (vt.set_descriptor_heaps)(list, u32::MAX, std::ptr::null());
+        // Counts above two and misaligned arrays are rejected before typed reads.
+        (vt.set_descriptor_heaps)(list, 3, extra.as_mut_ptr());
+        (vt.set_descriptor_heaps)(list, 1, misaligned_array);
+        (vt.set_descriptor_heaps)(list, 2, misaligned_array);
+        for heaps in invalid_entries.iter_mut() {
+            (vt.set_descriptor_heaps)(list, 2, heaps.as_mut_ptr());
+        }
+    }
+    assert_eq!(host.descriptor_heap_bind_calls(), vec![valid_bind.clone()]);
+
+    // Switching Graphics -> Compute -> Graphics replays the prior valid binding unchanged.
+    unsafe {
+        (vt.dispatch)(list, 1, 1, 1);
+        (vt.draw_instanced)(list, 1, 1, 0, 0);
+    }
+    let binds = host.descriptor_heap_bind_calls();
+    assert_eq!(binds.len(), 3);
+    assert_eq!(binds[1], valid_bind);
+    assert_eq!(binds[2], valid_bind);
+
+    // Zero count clears with either a null or an ignored (misaligned) pointer argument.
+    unsafe {
+        (vt.set_descriptor_heaps)(list, 0, std::ptr::null());
+        (vt.set_descriptor_heaps)(list, 0, misaligned_array);
+    }
+    let binds = host.descriptor_heap_bind_calls();
+    assert_eq!(binds.len(), 5);
+    assert!(binds[3].is_empty());
+    assert!(binds[4].is_empty());
+
+    // The clear replaced prior bindings: switching segments does not replay old heaps.
+    unsafe {
+        (vt.dispatch)(list, 1, 1, 1);
+        (vt.draw_instanced)(list, 1, 1, 0, 0);
+    }
+    assert_eq!(host.descriptor_heap_bind_calls().len(), 5);
+
+    // Valid mixed heap order binds and notifies the host in the supplied order.
+    let mut reversed = [sampler_heap, srv_heap];
+    unsafe {
+        (vt.set_descriptor_heaps)(list, 2, reversed.as_mut_ptr());
+    }
+    let binds = host.descriptor_heap_bind_calls();
+    assert_eq!(binds.len(), 6);
+    assert_eq!(binds[5], vec![sampler_host, srv_host]);
+
+    for ptr in [srv_heap, sampler_heap, non_visible, list, allocator] {
+        assert_eq!(unsafe { com_release(ptr) }, 0);
+    }
+}
+
+#[test]
+fn om_set_render_targets_misaligned_array_and_scalar_validation() {
+    let host = Arc::new(RecordingHost::new());
+    let dev = make_device(&host);
+    let rtv_heap = create_heap_ok(
+        &dev,
+        D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+        2,
+        D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+        0,
+    );
+    let dsv_heap = create_heap_ok(
+        &dev,
+        D3D12_DESCRIPTOR_HEAP_TYPE_DSV,
+        1,
+        D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+        0,
+    );
+    let rt_tex = create_texture_resource(
+        &dev,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        D3D12_RESOURCE_STATE_COMMON,
+    );
+    let ds_tex = create_texture_resource(
+        &dev,
+        DXGI_FORMAT_D32_FLOAT,
+        D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+        D3D12_RESOURCE_STATE_DEPTH_WRITE,
+    );
+    let rtv0_cpu = heap_cpu_handle(rtv_heap);
+    let rtv1_cpu = cpu_at(rtv0_cpu, 1);
+    let dsv_cpu = heap_cpu_handle(dsv_heap);
+    let rtv_desc = D3D12_RENDER_TARGET_VIEW_DESC {
+        format: DXGI_FORMAT_UNKNOWN,
+        view_dimension: 4,
+        mip_slice: 0,
+        plane_slice: 0,
+    };
+    let dsv_desc = D3D12_DEPTH_STENCIL_VIEW_DESC {
+        format: DXGI_FORMAT_UNKNOWN,
+        view_dimension: 4,
+        flags: 0,
+        mip_slice: 0,
+    };
+    unsafe {
+        ((*dev.vtbl).create_render_target_view)(dev.as_void_ptr(), rt_tex, &rtv_desc, rtv0_cpu);
+        ((*dev.vtbl).create_render_target_view)(dev.as_void_ptr(), rt_tex, &rtv_desc, rtv1_cpu);
+        ((*dev.vtbl).create_depth_stencil_view)(dev.as_void_ptr(), ds_tex, &dsv_desc, dsv_cpu);
+    }
+    let rtv0_view = rtv_view_at(&dev, rtv0_cpu);
+    let rtv1_view = rtv_view_at(&dev, rtv1_cpu);
+    let dsv_view = dsv_view_at(&dev, dsv_cpu);
+    let (allocator, list) = create_command_list(&dev);
+    let vt = cmdlist_vtbl(list);
+    let color = [0.25f32, 0.5, 0.75, 1.0];
+
+    // Valid single-range binding opens a render pass on the next draw.
+    unsafe {
+        (vt.om_set_render_targets)(list, 1, &rtv0_cpu, 1, &dsv_cpu);
+        (vt.draw_instanced)(list, 1, 1, 0, 0);
+    }
+    let passes = host.render_passes();
+    assert_eq!(passes.len(), 1);
+    assert_eq!(passes[0], (vec![rtv0_view], Some(dsv_view)));
+
+    // End the pass while retaining bound RTV/DSV state, then issue invalid OMSetRenderTargets
+    // calls: misaligned arrays containing valid handles, null arrays for positive counts, >8,
+    // stale/partial/wrong-type handles, and a wrong-type DSV.
+    unsafe {
+        (vt.clear_render_target_view)(list, rtv0_cpu, &color, 0, std::ptr::null());
+    }
+    assert_eq!(host.clear_calls().len(), 1);
+
+    let mut misaligned_words = [0usize; 4];
+    let misaligned_handles = unsafe {
+        (misaligned_words.as_mut_ptr() as *mut u8).add(1) as *mut D3D12_CPU_DESCRIPTOR_HANDLE
+    };
+    unsafe {
+        std::ptr::write_unaligned(misaligned_handles, rtv0_cpu);
+        std::ptr::write_unaligned(misaligned_handles.add(1), rtv1_cpu);
+    }
+    assert_ne!(
+        (misaligned_handles as usize) % align_of::<D3D12_CPU_DESCRIPTOR_HANDLE>(),
+        0
+    );
+    let stale = D3D12_CPU_DESCRIPTOR_HANDLE {
+        ptr: 0x1234_0000_0000,
+    };
+    let wrong_rtv = [dsv_cpu];
+    let partial = [rtv0_cpu, stale];
+    let too_many = [rtv0_cpu; 9];
+    unsafe {
+        (vt.om_set_render_targets)(list, 2, misaligned_handles, 0, std::ptr::null());
+        (vt.om_set_render_targets)(list, 1, misaligned_handles, 0, std::ptr::null());
+        (vt.om_set_render_targets)(list, 1, std::ptr::null(), 1, &dsv_cpu);
+        (vt.om_set_render_targets)(list, 2, std::ptr::null(), 0, std::ptr::null());
+        (vt.om_set_render_targets)(list, 9, &rtv0_cpu, 1, std::ptr::null());
+        (vt.om_set_render_targets)(list, 9, too_many.as_ptr(), 0, std::ptr::null());
+        (vt.om_set_render_targets)(list, 1, wrong_rtv.as_ptr(), 0, std::ptr::null());
+        (vt.om_set_render_targets)(list, 2, partial.as_ptr(), 0, std::ptr::null());
+        (vt.om_set_render_targets)(list, 1, &rtv0_cpu, 1, &rtv0_cpu);
+    }
+    assert_eq!(host.render_passes().len(), 1);
+    assert_eq!(host.clear_calls().len(), 1);
+
+    // Prior bindings survive: the next draw observes the same render-pass payload.
+    unsafe {
+        (vt.draw_instanced)(list, 1, 1, 0, 0);
+    }
+    let passes = host.render_passes();
+    assert_eq!(passes.len(), 2);
+    assert_eq!(passes[1], passes[0]);
+    assert_eq!(passes[1], (vec![rtv0_view], Some(dsv_view)));
+
+    // Misaligned scalar handle pointers are read safely with unaligned reads in single-range
+    // and DSV modes.
+    unsafe {
+        (vt.clear_render_target_view)(list, rtv0_cpu, &color, 0, std::ptr::null());
+    }
+    let mut scalar_words = [0usize; 4];
+    let misaligned_rtv = unsafe {
+        (scalar_words.as_mut_ptr() as *mut u8).add(1) as *const D3D12_CPU_DESCRIPTOR_HANDLE
+    };
+    let misaligned_dsv = unsafe {
+        (scalar_words.as_mut_ptr() as *mut u8).add(17) as *const D3D12_CPU_DESCRIPTOR_HANDLE
+    };
+    assert_ne!(
+        (misaligned_rtv as usize) % align_of::<D3D12_CPU_DESCRIPTOR_HANDLE>(),
+        0
+    );
+    assert_ne!(
+        (misaligned_dsv as usize) % align_of::<D3D12_CPU_DESCRIPTOR_HANDLE>(),
+        0
+    );
+    unsafe {
+        std::ptr::write_unaligned(misaligned_rtv as *mut D3D12_CPU_DESCRIPTOR_HANDLE, rtv1_cpu);
+        std::ptr::write_unaligned(misaligned_dsv as *mut D3D12_CPU_DESCRIPTOR_HANDLE, dsv_cpu);
+        (vt.om_set_render_targets)(list, 1, misaligned_rtv, 1, misaligned_dsv);
+        (vt.draw_instanced)(list, 1, 1, 0, 0);
+    }
+    let passes = host.render_passes();
+    assert_eq!(passes.len(), 3);
+    assert_eq!(passes[2], (vec![rtv1_view], Some(dsv_view)));
+
+    // Zero RTVs ignores the RTV pointer, clears RTV bindings, and resolves/sets a non-null DSV.
+    // A zero-DSV call then clears the depth binding and no new pass opens.
+    unsafe {
+        (vt.clear_render_target_view)(list, rtv0_cpu, &color, 0, std::ptr::null());
+        (vt.om_set_render_targets)(list, 0, misaligned_rtv, 0, misaligned_dsv);
+        (vt.draw_instanced)(list, 1, 1, 0, 0);
+    }
+    let passes = host.render_passes();
+    assert_eq!(passes.len(), 4);
+    assert_eq!(passes[3], (Vec::new(), Some(dsv_view)));
+
+    unsafe {
+        (vt.clear_depth_stencil_view)(list, dsv_cpu, 0, 0.0, 0, 0, std::ptr::null());
+        (vt.om_set_render_targets)(list, 0, std::ptr::null(), 0, std::ptr::null());
+        (vt.draw_instanced)(list, 1, 1, 0, 0);
+    }
+    assert_eq!(host.render_passes().len(), 4);
+
+    for ptr in [rt_tex, ds_tex, rtv_heap, dsv_heap, list, allocator] {
+        assert_eq!(unsafe { com_release(ptr) }, 0);
+    }
+}
+
+#[test]
 fn slot_lock_poison_recovery_and_concurrent_heap_lifecycle() {
     let host = Arc::new(RecordingHost::new());
     let dev = make_device(&host);
@@ -2984,7 +3755,8 @@ fn cpu_handle_aba_address_reuse_is_a_documented_lifetime_limitation() {
     let host = Arc::new(RecordingHost::new());
     let dev = make_device(&host);
     let dev_ref = &*dev;
-    let mut saw_reuse = false;
+    // Debug/ASAN/quarantine allocators may never reuse a freed backing address, so this test
+    // accepts either allocator behavior and checks the per-iteration lifetime invariants.
     for _ in 0..64 {
         let first = create_heap_ok(
             &dev,
@@ -3025,7 +3797,6 @@ fn cpu_handle_aba_address_reuse_is_a_documented_lifetime_limitation() {
             .heap_id;
         assert_ne!(first_id, second_id);
         if first_cpu.ptr == second_cpu.ptr {
-            saw_reuse = true;
             let aliased = dev_ref
                 .state
                 .descriptors
@@ -3051,10 +3822,181 @@ fn cpu_handle_aba_address_reuse_is_a_documented_lifetime_limitation() {
                 .is_none()
         );
     }
-    assert!(
-        saw_reuse,
-        "equal-sized backing allocations should exercise allocator address reuse"
+}
+
+#[test]
+fn root_constant_invalid_inputs_are_whole_call_noops_preserving_state() {
+    let host = Arc::new(RecordingHost::new());
+    let dev = make_device(&host);
+    let rs = create_test_mixed_root_signature(&dev);
+    let (allocator, list) = create_command_list(&dev);
+    let vt = cmdlist_vtbl(list);
+    let values = [0xA1A1_A1A1u32, 0xB2B2_B2B2u32];
+    let compute_values = [0x0C0C_0C0Cu32, 0x0D0D_0D0Du32];
+    let aligned_words = [
+        0xC3C3_C3C3u32,
+        0xD4D4_D4D4u32,
+        0xE5E5_E5E5u32,
+        0xF6F6_F6F6u32,
+    ];
+    let misaligned = unsafe { (aligned_words.as_ptr() as *const u8).add(1) as *const c_void };
+    assert_ne!((misaligned as usize) % align_of::<u32>(), 0);
+
+    // Valid partial graphics write (offset 1, 2 words in a 4-dword parameter) sends the full
+    // metadata-sized block.
+    unsafe {
+        (vt.set_graphics_root_signature)(list, rs);
+        (vt.set_graphics_root_32bit_constants)(list, 0, 2, values.as_ptr() as *const c_void, 1);
+    }
+    let graphics_block = vec![0u32, values[0], values[1], 0u32];
+    let graphics_valid = vec![(0u32, graphics_block.clone())];
+    assert_eq!(host.root_constants_calls(), graphics_valid);
+
+    // Graphics invalid calls with a matching active Graphics segment: wrong parameter type,
+    // missing/out-of-range parameter, huge dest_offset (including u32::MAX), offset/count
+    // overrun, null/zero/misaligned/huge plural sources. None may allocate, mutate, or call host.
+    unsafe {
+        (vt.set_graphics_root_32bit_constants)(list, 1, 2, values.as_ptr() as *const c_void, 0);
+        (vt.set_graphics_root_32bit_constant)(list, 1, 0x1111_1111, u32::MAX);
+        (vt.set_graphics_root_32bit_constants)(
+            list,
+            1,
+            2,
+            values.as_ptr() as *const c_void,
+            u32::MAX,
+        );
+        (vt.set_graphics_root_32bit_constants)(
+            list,
+            1,
+            u32::MAX,
+            aligned_words.as_ptr() as *const c_void,
+            0,
+        );
+        (vt.set_graphics_root_32bit_constant)(list, 2, 0x2222_2222, 0);
+        (vt.set_graphics_root_32bit_constant)(list, 99, 0x3333_3333, 0);
+        (vt.set_graphics_root_32bit_constants)(
+            list,
+            99,
+            2,
+            values.as_ptr() as *const c_void,
+            u32::MAX,
+        );
+        (vt.set_graphics_root_32bit_constants)(list, 0, 2, values.as_ptr() as *const c_void, 3);
+        (vt.set_graphics_root_32bit_constant)(list, 0, 0x4444_4444, 4);
+        (vt.set_graphics_root_32bit_constants)(
+            list,
+            0,
+            2,
+            values.as_ptr() as *const c_void,
+            u32::MAX,
+        );
+        (vt.set_graphics_root_32bit_constant)(list, 0, 0x5555_5555, u32::MAX);
+        (vt.set_graphics_root_32bit_constants)(list, 0, 2, std::ptr::null(), 0);
+        (vt.set_graphics_root_32bit_constants)(list, 0, 0, values.as_ptr() as *const c_void, 0);
+        (vt.set_graphics_root_32bit_constants)(list, 0, 2, misaligned, 0);
+        (vt.set_graphics_root_32bit_constants)(
+            list,
+            0,
+            u32::MAX,
+            aligned_words.as_ptr() as *const c_void,
+            0,
+        );
+    }
+    assert_eq!(host.root_constants_calls(), graphics_valid);
+
+    // Valid compute constants while the active segment is still Graphics are recorded without
+    // an immediate host call; invalid compute calls (wrong type, huge offset, overrun,
+    // misaligned/huge sources) must not leave hidden compute-root constants for replay.
+    unsafe {
+        (vt.set_compute_root_signature)(list, rs);
+        (vt.set_compute_root_32bit_constants)(
+            list,
+            0,
+            2,
+            compute_values.as_ptr() as *const c_void,
+            2,
+        );
+        (vt.set_compute_root_32bit_constants)(
+            list,
+            1,
+            2,
+            compute_values.as_ptr() as *const c_void,
+            u32::MAX,
+        );
+        (vt.set_compute_root_32bit_constant)(list, 1, 0x7777_7777, u32::MAX);
+        (vt.set_compute_root_32bit_constant)(list, 2, 0x8888_8888, 0);
+        (vt.set_compute_root_32bit_constants)(
+            list,
+            99,
+            2,
+            compute_values.as_ptr() as *const c_void,
+            u32::MAX,
+        );
+        (vt.set_compute_root_32bit_constants)(
+            list,
+            0,
+            2,
+            compute_values.as_ptr() as *const c_void,
+            3,
+        );
+        (vt.set_compute_root_32bit_constants)(list, 0, 2, misaligned, 0);
+        (vt.set_compute_root_32bit_constants)(
+            list,
+            0,
+            u32::MAX,
+            aligned_words.as_ptr() as *const c_void,
+            0,
+        );
+        (vt.set_compute_root_32bit_constants)(list, 0, 2, std::ptr::null(), 0);
+    }
+    assert_eq!(host.root_constants_calls(), graphics_valid);
+
+    // Switching to Compute replays only the genuinely recorded compute constants.
+    unsafe {
+        (vt.dispatch)(list, 1, 1, 1);
+    }
+    let compute_block = vec![0u32, 0u32, compute_values[0], compute_values[1]];
+    let after_dispatch = host.root_constants_calls();
+    assert_eq!(after_dispatch.len(), 2);
+    assert_eq!(after_dispatch[0], graphics_valid[0]);
+    assert_eq!(after_dispatch[1], (0u32, compute_block.clone()));
+
+    // While the active segment is Compute, invalid graphics calls with large wrong-type offsets
+    // and missing parameters must not mutate retained graphics-root state. Switching back to
+    // Graphics replays only the prior valid graphics block.
+    unsafe {
+        (vt.set_graphics_root_32bit_constants)(
+            list,
+            1,
+            2,
+            values.as_ptr() as *const c_void,
+            u32::MAX,
+        );
+        (vt.set_graphics_root_32bit_constant)(list, 2, 0x9999_9999, 0);
+        (vt.set_graphics_root_32bit_constant)(list, 99, 0xAAAA_AAAA, u32::MAX);
+        (vt.draw_instanced)(list, 1, 1, 0, 0);
+    }
+    let after_draw = host.root_constants_calls();
+    assert_eq!(after_draw.len(), 3);
+    assert_eq!(after_draw[0], graphics_valid[0]);
+    assert_eq!(after_draw[1], (0u32, compute_block));
+    assert_eq!(after_draw[2], graphics_valid[0]);
+
+    // A valid later partial write preserves earlier dwords and still sends the full block.
+    unsafe {
+        (vt.set_graphics_root_32bit_constant)(list, 0, 0x5A5A_5A5A, 3);
+    }
+    let final_calls = host.root_constants_calls();
+    assert_eq!(final_calls.len(), 4);
+    assert_eq!(final_calls[0], graphics_valid[0]);
+    assert_eq!(
+        final_calls[3],
+        (0u32, vec![0u32, values[0], values[1], 0x5A5A_5A5A])
     );
+
+    assert_eq!(unsafe { com_release(rs) }, 0);
+    assert_eq!(unsafe { com_release(list) }, 0);
+    assert_eq!(unsafe { com_release(allocator) }, 0);
 }
 
 #[test]

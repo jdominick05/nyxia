@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
+use std::mem::align_of;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
@@ -11,7 +12,7 @@ use gantry_host_api::command::{
     IndexBufferView, LoadOp, Offset3, RenderPassDesc, RootConstants, RootDescriptor, ScissorRect,
     StoreOp, TextureCopy, TextureSubresource, VertexBufferView, Viewport,
 };
-use gantry_host_api::descriptor::DescriptorRange;
+use gantry_host_api::descriptor::{DescriptorKind, DescriptorRange};
 use gantry_host_api::pipeline::PrimitiveTopology;
 use gantry_host_api::resource::{ResourceState, SubresourceRange};
 use gantry_host_api::{
@@ -1594,7 +1595,9 @@ unsafe extern "win64" fn cmd_set_descriptor_heaps(
     if !obj.state.host.features().descriptor_heap_roots {
         return;
     }
-    if num_heaps == 0 || heaps.is_null() {
+    if num_heaps == 0 {
+        // A zero count is the only clear form; the pointer argument is ignored and never
+        // dereferenced.
         let mut rec = obj
             .state
             .recording
@@ -1606,15 +1609,21 @@ unsafe extern "win64" fn cmd_set_descriptor_heaps(
         }
         return;
     }
-    if num_heaps > 2 {
+    // Positive counts require a non-null, aligned pointer array of at most one CBV/SRV/UAV
+    // heap and one sampler heap. Any violation is a whole-call no-op preserving prior bindings.
+    if num_heaps > 2 || heaps.is_null() {
         return;
     }
-    // SAFETY: Caller passes up to two `ID3D12DescriptorHeap` pointer words.
-    let slice = unsafe { std::slice::from_raw_parts(heaps, num_heaps as usize) };
-    let mut ids = Vec::with_capacity(slice.len());
+    if !(heaps as usize).is_multiple_of(align_of::<*mut c_void>()) {
+        return;
+    }
+    let mut ids = Vec::with_capacity(num_heaps as usize);
     let mut saw_cbv_srv_uav = false;
     let mut saw_sampler = false;
-    for &ptr in slice {
+    for index in 0..num_heaps as usize {
+        // SAFETY: `heaps` was checked non-null, pointer-aligned, and `num_heaps` is 1 or 2,
+        // so `num_heaps` live `*mut c_void` words are readable by the caller contract.
+        let ptr = unsafe { *heaps.add(index) };
         let Some(entry) = obj.state.descriptors.resolve_heap_object(ptr) else {
             return;
         };
@@ -1689,6 +1698,27 @@ unsafe extern "win64" fn cmd_set_graphics_root_signature(this: *mut c_void, root
     rec.graphics_root.params = rs.state.parameters.clone();
 }
 
+/// Whether a public descriptor range kind is compatible with a D3D12 descriptor heap type.
+///
+/// A CBV/SRV/UAV heap serves view ranges only and a sampler heap serves sampler ranges only;
+/// mixed ranges, RTV/DSV/unknown heap types, and future unknown descriptor kinds are rejected.
+fn table_range_compatible(heap_ty: u32, kind: DescriptorKind) -> bool {
+    match heap_ty {
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV => matches!(
+            kind,
+            DescriptorKind::ConstantBufferView
+                | DescriptorKind::ShaderResourceView
+                | DescriptorKind::UnorderedAccessView
+        ),
+        D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER => matches!(kind, DescriptorKind::Sampler),
+        _ => false,
+    }
+}
+
+/// Validate and record a descriptor table binding.
+///
+/// Invalid handles, heaps, parameter metadata, range kinds, or bounds return before any
+/// recording-state mutation or host call (whole-call no-op).
 fn record_root_table(
     obj: &ID3D12GraphicsCommandList,
     is_compute: bool,
@@ -1726,8 +1756,14 @@ fn record_root_table(
     let Some(RootParamMeta::Table { ranges, .. }) = phase.params.get(param_index as usize) else {
         return;
     };
+    if ranges.is_empty() {
+        return;
+    }
     let mut total = 0u32;
     for r in ranges {
+        if r.count == 0 || !table_range_compatible(heap.desc.ty, r.kind) {
+            return;
+        }
         let Some(next) = total.checked_add(r.count) else {
             return;
         };
@@ -1742,10 +1778,10 @@ fn record_root_table(
     let mut cursor = start_slot;
     let mut desc_ranges: Vec<DescriptorRange> = Vec::with_capacity(ranges.len());
     for r in ranges {
-        desc_ranges.push(DescriptorRange::new(host_heap, cursor, r.count));
         let Some(next) = cursor.checked_add(r.count) else {
             return;
         };
+        desc_ranges.push(DescriptorRange::new(host_heap, cursor, r.count));
         cursor = next;
     }
     phase.tables.insert(param_index, desc_ranges.clone());
@@ -1790,11 +1826,59 @@ unsafe extern "win64" fn cmd_set_graphics_root_descriptor_table(
     record_root_table(obj, false, param_index, base_descriptor);
 }
 
+/// Public D3D12 per-parameter maximum for inline 32-bit root constants.
+const MAX_ROOT_CONSTANTS_DWORDS: u32 = 64;
+
+/// Source of validated 32-bit root-constant words passed to [`record_root_constants`].
+enum RootConstantSource<'a> {
+    /// One or more owned words (singular setters).
+    Words(&'a [u32]),
+    /// Guest pointer to `count` readable 32-bit words (plural setters).
+    ///
+    /// The pointer is never dereferenced until the root parameter metadata and the
+    /// destination range have been validated.
+    GuestArray { ptr: *const u32, count: u32 },
+}
+
+impl RootConstantSource<'_> {
+    fn word_count(&self) -> usize {
+        match self {
+            RootConstantSource::Words(words) => words.len(),
+            RootConstantSource::GuestArray { count, .. } => *count as usize,
+        }
+    }
+
+    /// Copy the source words only after the caller has validated the root parameter and bounds.
+    fn read_words(&self) -> Option<Vec<u32>> {
+        match self {
+            RootConstantSource::Words(words) => Some(words.to_vec()),
+            RootConstantSource::GuestArray { ptr, count } => {
+                if ptr.is_null() || !(*ptr as usize).is_multiple_of(align_of::<u32>()) {
+                    return None;
+                }
+                let count = *count as usize;
+                let mut words = Vec::with_capacity(count);
+                for index in 0..count {
+                    // SAFETY: Wrappers reject null/misaligned pointers/counts, and the caller
+                    // bounds `count` by the validated root-parameter dword count before reading.
+                    words.push(unsafe { ptr.add(index).read_unaligned() });
+                }
+                Some(words)
+            }
+        }
+    }
+}
+
+/// Validate and record inline 32-bit root constants.
+///
+/// Missing/wrong-type/out-of-range parameters, overflows, out-of-bounds offsets/counts, and
+/// invalid guest source arrays return before any shadow allocation/mutation or host call
+/// (whole-call no-op). The shadow is sized only from validated root-parameter metadata.
 fn record_root_constants(
     obj: &ID3D12GraphicsCommandList,
     is_compute: bool,
     param_index: u32,
-    words: &[u32],
+    source: RootConstantSource<'_>,
     dest_offset: u32,
 ) {
     let mut rec = obj
@@ -1807,27 +1891,40 @@ fn record_root_constants(
     } else {
         &mut rec.graphics_root
     };
-    let Some(needed) = (dest_offset as usize).checked_add(words.len()) else {
+    let Some(RootParamMeta::Constants { dword_count, .. }) = phase.params.get(param_index as usize)
+    else {
         return;
     };
-    let expected_len = match phase.params.get(param_index as usize) {
-        Some(RootParamMeta::Constants { dword_count, .. }) => {
-            let expected = *dword_count as usize;
-            if needed > expected {
-                return;
-            }
-            expected
-        }
-        _ => needed,
+    let expected = *dword_count as usize;
+    let max_dwords = obj.state.host.features().max_root_constants_dwords as usize;
+    if expected == 0 || expected > max_dwords || expected > MAX_ROOT_CONSTANTS_DWORDS as usize {
+        return;
+    }
+    let count = source.word_count();
+    if count == 0 {
+        return;
+    }
+    let Some(needed) = (dest_offset as usize).checked_add(count) else {
+        return;
+    };
+    if needed > expected {
+        return;
+    }
+    let Some(words) = source.read_words() else {
+        return;
     };
     let shadow = phase
         .constants
         .entry(param_index)
-        .or_insert_with(|| vec![0u32; expected_len]);
-    if shadow.len() < needed {
-        shadow.resize(needed, 0);
+        .or_insert_with(|| vec![0u32; expected]);
+    // The shadow is always sized from validated metadata, never from the guest offset/count.
+    if shadow.len() != expected {
+        shadow.resize(expected, 0);
     }
-    shadow[dest_offset as usize..needed].copy_from_slice(words);
+    let Some(target) = shadow.get_mut(dest_offset as usize..needed) else {
+        return;
+    };
+    target.copy_from_slice(&words);
     let data = shadow.clone();
     let wanted_kind = if is_compute {
         CommandListKind::Compute
@@ -1856,7 +1953,13 @@ unsafe extern "win64" fn cmd_set_compute_root_32bit_constant(
     let Some(obj) = (unsafe { ID3D12GraphicsCommandList::from_raw(this) }) else {
         return;
     };
-    record_root_constants(obj, true, param_index, &[src_data], dest_offset);
+    record_root_constants(
+        obj,
+        true,
+        param_index,
+        RootConstantSource::Words(&[src_data]),
+        dest_offset,
+    );
 }
 
 unsafe extern "win64" fn cmd_set_graphics_root_32bit_constant(
@@ -1869,7 +1972,13 @@ unsafe extern "win64" fn cmd_set_graphics_root_32bit_constant(
     let Some(obj) = (unsafe { ID3D12GraphicsCommandList::from_raw(this) }) else {
         return;
     };
-    record_root_constants(obj, false, param_index, &[src_data], dest_offset);
+    record_root_constants(
+        obj,
+        false,
+        param_index,
+        RootConstantSource::Words(&[src_data]),
+        dest_offset,
+    );
 }
 
 unsafe extern "win64" fn cmd_set_compute_root_32bit_constants(
@@ -1886,10 +1995,19 @@ unsafe extern "win64" fn cmd_set_compute_root_32bit_constants(
     if num_32bit_values == 0 || src_data.is_null() {
         return;
     }
-    // SAFETY: Caller passes `num_32bit_values` `u32` words.
-    let words =
-        unsafe { std::slice::from_raw_parts(src_data as *const u32, num_32bit_values as usize) };
-    record_root_constants(obj, true, param_index, words, dest_offset);
+    if !(src_data as usize).is_multiple_of(align_of::<u32>()) {
+        return;
+    }
+    record_root_constants(
+        obj,
+        true,
+        param_index,
+        RootConstantSource::GuestArray {
+            ptr: src_data as *const u32,
+            count: num_32bit_values,
+        },
+        dest_offset,
+    );
 }
 
 unsafe extern "win64" fn cmd_set_graphics_root_32bit_constants(
@@ -1906,10 +2024,19 @@ unsafe extern "win64" fn cmd_set_graphics_root_32bit_constants(
     if num_32bit_values == 0 || src_data.is_null() {
         return;
     }
-    // SAFETY: Caller passes `num_32bit_values` `u32` words.
-    let words =
-        unsafe { std::slice::from_raw_parts(src_data as *const u32, num_32bit_values as usize) };
-    record_root_constants(obj, false, param_index, words, dest_offset);
+    if !(src_data as usize).is_multiple_of(align_of::<u32>()) {
+        return;
+    }
+    record_root_constants(
+        obj,
+        false,
+        param_index,
+        RootConstantSource::GuestArray {
+            ptr: src_data as *const u32,
+            count: num_32bit_values,
+        },
+        dest_offset,
+    );
 }
 
 fn record_root_descriptor(
@@ -2122,6 +2249,8 @@ unsafe extern "win64" fn cmd_om_set_render_targets(
     let Some(obj) = (unsafe { ID3D12GraphicsCommandList::from_raw(this) }) else {
         return;
     };
+    // Validate every RTV/DSV handle and the aggregate RTV array pointer before taking the
+    // recording lock, so invalid calls are whole-call no-ops preserving prior bindings.
     if num_rtvs > 8 {
         return;
     }
@@ -2157,9 +2286,15 @@ unsafe extern "win64" fn cmd_om_set_render_targets(
                 }
             }
         } else {
-            // SAFETY: Array of `num_rtvs` handles (bounded by the public maximum of 8).
-            let slice = unsafe { std::slice::from_raw_parts(rtv_descriptors, num_rtvs as usize) };
-            for &h in slice {
+            // Reject a misaligned non-null array pointer before reading any typed handle.
+            if !(rtv_descriptors as usize).is_multiple_of(align_of::<D3D12_CPU_DESCRIPTOR_HANDLE>())
+            {
+                return;
+            }
+            for index in 0..num_rtvs as usize {
+                // SAFETY: `rtv_descriptors` was checked non-null and aligned, and
+                // `num_rtvs` is bounded by the public maximum of 8 handles.
+                let h = unsafe { *rtv_descriptors.add(index) };
                 let Some(resolved) = obj.state.descriptors.resolve_cpu_handle(h) else {
                     return;
                 };

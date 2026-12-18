@@ -55,7 +55,7 @@ use crate::fence::{FenceEventSignaler, new_fence};
 use crate::heap::{
     CpuDescriptorSlot, DESCRIPTOR_HANDLE_INCREMENT, DescriptorRegistry, HeapEntry, ID3D12Heap,
     MAX_DESCRIPTOR_HEAP_DESCRIPTORS, ResolvedCpuDescriptor, new_descriptor_heap, new_memory_heap,
-    try_alloc_descriptor_heap_storage,
+    try_alloc_descriptor_heap_storage, try_alloc_descriptor_heap_storage_or_release,
 };
 use crate::pipeline::{GraphicsPipelineTemplate, new_compute_pipeline, new_graphics_pipeline};
 use crate::queue::new_command_queue;
@@ -1455,14 +1455,14 @@ fn create_descriptor_heap_inner(
         }
         _ => return (E_INVALIDARG, DESCRIPTOR_HEAP_BACKING_NONE),
     };
-    let (cpu_storage, slots) = match try_alloc_descriptor_heap_storage(d.num_descriptors) {
+    let (cpu_storage, slots) = match try_alloc_descriptor_heap_storage_or_release(
+        d.num_descriptors,
+        host_heap,
+        try_alloc_descriptor_heap_storage,
+        |id| dev.state.host.destroy_descriptor_heap(id),
+    ) {
         Ok(allocated) => allocated,
-        Err(hr) => {
-            if let Some(id) = host_heap {
-                dev.state.host.destroy_descriptor_heap(id);
-            }
-            return (hr, DESCRIPTOR_HEAP_BACKING_NONE);
-        }
+        Err(hr) => return (hr, DESCRIPTOR_HEAP_BACKING_NONE),
     };
 
     let Some(heap) = new_descriptor_heap(
@@ -4376,4 +4376,32 @@ unsafe extern "win64" fn stub_set_private_data_interface(
 unsafe extern "win64" fn stub_set_name(this: *mut c_void, _name: *const u16) -> HRESULT {
     trace_device_slot(6, "SetName", this);
     S_OK
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_descriptor_heap_desc_boundaries() {
+        let at_cap = D3D12_DESCRIPTOR_HEAP_DESC {
+            ty: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            num_descriptors: MAX_DESCRIPTOR_HEAP_DESCRIPTORS,
+            flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+            node_mask: 0,
+        };
+        assert_eq!(validate_descriptor_heap_desc(&at_cap), S_OK);
+        for count in [MAX_DESCRIPTOR_HEAP_DESCRIPTORS + 1, u32::MAX] {
+            let desc = D3D12_DESCRIPTOR_HEAP_DESC {
+                num_descriptors: count,
+                ..at_cap
+            };
+            assert_eq!(validate_descriptor_heap_desc(&desc), E_OUTOFMEMORY);
+        }
+        let zero = D3D12_DESCRIPTOR_HEAP_DESC {
+            num_descriptors: 0,
+            ..at_cap
+        };
+        assert_eq!(validate_descriptor_heap_desc(&zero), E_INVALIDARG);
+    }
 }
