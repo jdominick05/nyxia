@@ -4869,9 +4869,10 @@ fn ia_set_vertex_buffers_invalid_pointer_count_and_state_validation() {
         stride: 16,
         size: 128,
     };
-    let max_slots = host.features().max_vertex_buffers.min(32);
-    assert!(max_slots >= 1);
-    assert!(max_slots <= 32);
+    let host_cap = host.features().max_vertex_buffers;
+    assert!(host_cap >= 1);
+    assert!(host_cap < 32);
+    const PUBLIC_SLOT_BOUND: u32 = 32;
 
     unsafe {
         (vt.ia_set_vertex_buffers)(list, 0, 1, &view);
@@ -4900,17 +4901,21 @@ fn ia_set_vertex_buffers_invalid_pointer_count_and_state_validation() {
         (misaligned as usize) % align_of::<D3D12_VERTEX_BUFFER_VIEW>(),
         0
     );
-    let above_bound = vec![view; max_slots as usize + 1];
+    let above_bound = vec![view; PUBLIC_SLOT_BOUND as usize + 1];
     unsafe {
+        // Null/misaligned positive pointers and huge counts reject before reads.
         (vt.ia_set_vertex_buffers)(list, 0, 1, std::ptr::null());
         (vt.ia_set_vertex_buffers)(list, 0, 2, std::ptr::null());
         (vt.ia_set_vertex_buffers)(list, 0, u32::MAX, std::ptr::null());
         (vt.ia_set_vertex_buffers)(list, 0, 1, misaligned);
         (vt.ia_set_vertex_buffers)(list, 0, 2, misaligned);
         (vt.ia_set_vertex_buffers)(list, 0, u32::MAX, &view);
+        // Public 32-slot bound and slot arithmetic overflow are whole-call no-ops.
         (vt.ia_set_vertex_buffers)(list, u32::MAX, 1, &view);
-        (vt.ia_set_vertex_buffers)(list, max_slots, 1, &view);
-        (vt.ia_set_vertex_buffers)(list, 0, max_slots + 1, above_bound.as_ptr());
+        (vt.ia_set_vertex_buffers)(list, PUBLIC_SLOT_BOUND, 1, &view);
+        (vt.ia_set_vertex_buffers)(list, PUBLIC_SLOT_BOUND - 1, 2, &view);
+        (vt.ia_set_vertex_buffers)(list, 0, PUBLIC_SLOT_BOUND + 1, above_bound.as_ptr());
+        // Zero views is a no-op ignoring pointer and start slot.
         (vt.ia_set_vertex_buffers)(list, 0, 0, std::ptr::null());
         (vt.ia_set_vertex_buffers)(list, 0, 0, &replacement_view);
         (vt.ia_set_vertex_buffers)(list, u32::MAX, 0, std::ptr::null());
@@ -4936,8 +4941,9 @@ fn ia_set_vertex_buffers_invalid_pointer_count_and_state_validation() {
         (vt.dispatch)(list, 1, 1, 1);
         (vt.ia_set_vertex_buffers)(list, 0, 1, std::ptr::null());
         (vt.ia_set_vertex_buffers)(list, 0, 2, misaligned);
-        (vt.ia_set_vertex_buffers)(list, max_slots, 1, &replacement_view);
-        (vt.ia_set_vertex_buffers)(list, 0, max_slots + 1, above_bound.as_ptr());
+        (vt.ia_set_vertex_buffers)(list, PUBLIC_SLOT_BOUND, 1, &replacement_view);
+        (vt.ia_set_vertex_buffers)(list, PUBLIC_SLOT_BOUND - 1, 2, &replacement_view);
+        (vt.ia_set_vertex_buffers)(list, 0, PUBLIC_SLOT_BOUND + 1, above_bound.as_ptr());
         (vt.draw_instanced)(list, 1, 1, 0, 0);
     }
     let after_replay = host.vertex_buffer_calls();
@@ -4993,7 +4999,30 @@ fn ia_set_vertex_buffers_invalid_pointer_count_and_state_validation() {
     );
     assert_eq!(unsafe { (vt2.close)(list2) }, E_FAIL);
 
-    for ptr in [list2, allocator2, list, allocator, buf] {
+    // Above the smaller host cap but within the public 32-slot bound: D3D12-valid-shaped calls
+    // still resolve, record, and reach the host, preserving the host's OutOfRange error path and
+    // Close failure exactly as before local validation was added.
+    let (allocator3, list3) = create_command_list(&dev);
+    let vt3 = cmdlist_vtbl(list3);
+    let above_host_cap = vec![view; host_cap as usize + 1];
+    let before_cap = host.vertex_buffer_calls().len();
+    unsafe {
+        // end_slot == 32 (public boundary) is also local-valid and must reach the host.
+        (vt3.ia_set_vertex_buffers)(list3, PUBLIC_SLOT_BOUND - 1, 1, &view);
+        (vt3.ia_set_vertex_buffers)(list3, host_cap, 1, &view);
+        (vt3.ia_set_vertex_buffers)(list3, 0, host_cap + 1, above_host_cap.as_ptr());
+    }
+    let after_cap = host.vertex_buffer_calls();
+    assert_eq!(after_cap.len(), before_cap + 3);
+    assert_eq!(after_cap[before_cap], (PUBLIC_SLOT_BOUND - 1, vec![mapped]));
+    assert_eq!(after_cap[before_cap + 1], (host_cap, vec![mapped]));
+    assert_eq!(
+        after_cap[before_cap + 2],
+        (0, vec![mapped; host_cap as usize + 1])
+    );
+    assert_eq!(unsafe { (vt3.close)(list3) }, E_FAIL);
+
+    for ptr in [list3, allocator3, list2, allocator2, list, allocator, buf] {
         assert_eq!(unsafe { com_release(ptr) }, 0);
     }
 }

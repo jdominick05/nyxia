@@ -2300,23 +2300,20 @@ unsafe extern "win64" fn cmd_ia_set_vertex_buffers(
         // Zero views is a no-op that does not clear bindings and ignores the pointer.
         return;
     }
-    let max_slots = obj
-        .state
-        .host
-        .features()
-        .max_vertex_buffers
-        .min(MAX_VERTEX_BUFFER_SLOTS);
     let Some(end_slot) = start_slot.checked_add(num_views) else {
         return;
     };
-    if end_slot > max_slots {
+    if end_slot > MAX_VERTEX_BUFFER_SLOTS {
         return;
     }
-    // Positive counts require a non-null, aligned pointer for `num_views` slots within
-    // `min(host max_vertex_buffers, 32)`. Any violation is a whole-call no-op before any typed
-    // read, address resolution, mutation, or host call.
+    // Local validity uses the public D3D12 bound (32 slots): positive counts require a non-null,
+    // aligned pointer, checked slot-end arithmetic within the public bound, and a slice-safe
+    // layout; otherwise the call is a whole-call no-op before any typed read, address resolution,
+    // mutation, or host call. A D3D12-valid-shaped request above the host's smaller
+    // `features().max_vertex_buffers` is still forwarded so the host's existing OutOfRange error
+    // is recorded exactly as before.
     // SAFETY: Caller passes `num_views` valid `D3D12_VERTEX_BUFFER_VIEW` structs when accepted.
-    let Some(slice) = (unsafe { ffi_array(views, num_views, max_slots) }) else {
+    let Some(slice) = (unsafe { ffi_array(views, num_views, MAX_VERTEX_BUFFER_SLOTS) }) else {
         return;
     };
     let mut mapped = Vec::with_capacity(slice.len());

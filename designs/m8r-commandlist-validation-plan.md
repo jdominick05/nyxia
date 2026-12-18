@@ -166,13 +166,16 @@ contents are used. All test values and handles are synthetic.
 - Public contract: `StartSlot` is a zero-based slot index; `NumViews` is the count of
   `D3D12_VERTEX_BUFFER_VIEW` elements at optional `pViews`. Public slot count is
   `D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT = 32`, and the host reports its supported cap in
-  `features().max_vertex_buffers`. Positive `NumViews` therefore requires:
+  `features().max_vertex_buffers`. Local D3D12 structural validity uses the public 32-slot bound:
+  positive `NumViews` requires:
   - non-null `pViews` aligned for `D3D12_VERTEX_BUFFER_VIEW`,
-  - checked `start_slot + num_views` without overflow and ending at or before
-    `min(features().max_vertex_buffers, 32)`,
+  - checked `start_slot + num_views` without overflow and ending at or before `32`,
   - array byte length representable and `<= isize::MAX`.
   Any failure is a whole-call no-op before any typed read, address resolution, lock, recording
-  mutation, or host call.
+  mutation, or host call. A D3D12-valid-shaped request (`end_slot <= 32`) above a smaller host
+  `features().max_vertex_buffers` is not dropped locally: resolved/mapped views still follow the
+  existing recording and active-graphics host call path so the host's existing `OutOfRange` error
+  is recorded through `record_err` and `Close` observes it exactly as before.
 - Zero views remains an early no-op (it does not clear vertex-buffer bindings) and ignores the
   pointer as today. Unresolved `buffer_location` handling remains all-or-nothing before the lock:
   if any view cannot resolve to a registered buffer, the call returns without mutation/host call
@@ -180,7 +183,8 @@ contents are used. All test values and handles are synthetic.
 - Valid behavior: mapped `VertexBufferView`s, `rec.vertex_buffers.retain(|(s, _)| *s != start_slot)`
   plus push of `(start_slot, mapped)`, active-graphics `host.set_vertex_buffers` call, replay in
   `ensure_segment_kind` (`cmdlist.rs:548-557`), and `record_err` remain byte-for-byte equivalent for
-  valid inputs. Content validation (stride 0, range, buffer usage) stays with the host/error path.
+  valid inputs. Content validation (stride 0, range, buffer usage, host slot cap) stays with the
+  host/error path.
 
 ### 3.6 `ClearRenderTargetView`
 
@@ -268,16 +272,17 @@ lock, mutation, or host call:
   allocation failure); preserve the exact loop over the validated slice, skip conditions,
   `translated.is_empty()` early return, lock/end-pass/host call, and `record_err`.
 - `cmd_ia_set_vertex_buffers` (`cmdlist.rs:2198-2239`): keep an explicit `if num_views == 0 {
-  return; }` so zero views remains a no-op that ignores the pointer. Compute
-  `let max_slots = obj.state.host.features().max_vertex_buffers.min(MAX_VERTEX_BUFFER_SLOTS);`
-  then require `start_slot.checked_add(num_views)` to be `Some(end_slot)` with
-  `end_slot <= max_slots`; otherwise return. Then obtain the validated slice with
-  `ffi_array(views, num_views, max_slots)` (passthrough `ffi_array(views, num_views,
-  MAX_VERTEX_BUFFER_SLOTS)` is also safe after the end check; use one consistent max to avoid
-  confusion). Map views using the existing `buffer_addrs.resolve` loop with all-or-nothing early
-  return on unresolved location, then take the recording lock, retain/push `rec.vertex_buffers`,
-  call host on active graphics segment, and `record_err` exactly as today. Validation and mapping
-  stay before the lock; no content validation is added.
+  return; }` so zero views remains a no-op that ignores the pointer. Require
+  `start_slot.checked_add(num_views)` to be `Some(end_slot)` with
+  `end_slot <= MAX_VERTEX_BUFFER_SLOTS` (the public 32-slot bound; do not cap local validity by
+  `features().max_vertex_buffers`); otherwise return. Then obtain the validated slice with
+  `ffi_array(views, num_views, MAX_VERTEX_BUFFER_SLOTS)`. Map views using the existing
+  `buffer_addrs.resolve` loop with all-or-nothing early return on unresolved location, then take the
+  recording lock, retain/push `rec.vertex_buffers`, call host on active graphics segment, and
+  `record_err` exactly as today. A D3D12-valid-shaped request whose end exceeds a smaller host
+  `features().max_vertex_buffers` therefore still reaches the host and records its existing
+  `OutOfRange` error (observed by `Close`) instead of becoming a silent local no-op. Validation and
+  mapping stay before the lock; no content validation is added.
 
 ### 4.2 `record_root_descriptor` whole-call validation (`cmdlist.rs:2042-2084`, wrappers `2086-2156`)
 
@@ -400,7 +405,7 @@ double without changing production behavior:
 
 | File | Changes |
 |---|---|
-| `crates/nyxia-d3d12/src/cmdlist.rs` | Add private `RootDescriptorKind` enum and `record_root_descriptor` metadata validation before `phase.descriptors.insert`/host call; pass exact kind from all six root-descriptor wrappers and document whole-call no-op. Add private FFI validation helper/constants (`checked_ffi_slice_len`, `ffi_array`, 16/32 public bounds) and apply to `RSSetViewports`, `RSSetScissorRects`, `ResourceBarrier`, `IASetVertexBuffers` before reads/lock/mutation/host calls, including checked slot-count arithmetic and avoiding guest-count-sized preallocation for barriers. Update `ClearRenderTargetView` to validate RTV handle before reading fixed scalar color with `read_unaligned` after null check. Add unit tests for helper layout/null/alignment/count/overflow behavior in existing `#[cfg(test)] mod tests`. |
+| `crates/nyxia-d3d12/src/cmdlist.rs` | Add private `RootDescriptorKind` enum and `record_root_descriptor` metadata validation before `phase.descriptors.insert`/host call; pass exact kind from all six root-descriptor wrappers and document whole-call no-op. Add private FFI validation helper/constants (`checked_ffi_slice_len`, `ffi_array`, 16/32 public bounds) and apply to `RSSetViewports`, `RSSetScissorRects`, `ResourceBarrier`, `IASetVertexBuffers` before reads/lock/mutation/host calls, including checked public 32-slot arithmetic that keeps above-host-cap valid-shaped vertex-buffer calls on the host error path and avoiding guest-count-sized preallocation for barriers. Update `ClearRenderTargetView` to validate RTV handle before reading fixed scalar color with `read_unaligned` after null check. Add unit tests for helper layout/null/alignment/count/overflow behavior in existing `#[cfg(test)] mod tests`. |
 | `crates/nyxia-d3d12/tests/descriptor_heap_tests.rs` | Extend `RecordingHost` with forwarding call logs/accessors (root descriptors, viewports, scissors, vertex buffers, barriers, RT clear colors, render-pass end observation), preserving all existing logs/assertions; add synthetic tests for root descriptor invalid parameters/state preservation/replay, viewport/scissor null/misaligned/over-bound/state/replay/pass re-application, barrier invalid pointers/state/pass preservation, vertex buffer invalid pointer/count/overflow/state/replay, and clear-render-target null/misaligned color/state preservation plus valid call regressions. |
 | `designs/m8r-commandlist-validation-plan.md` | This plan, plus Author's privacy-safe post-implementation addendum (resolved findings, gate/privacy results; no live boundary claim). |
 
@@ -449,15 +454,17 @@ implement or test them:
 - **I3 - Counted pointer arrays:** `RSSetViewports` and `RSSetScissorRects` reject zero-read
   violations (null/misaligned positive pointers), counts above the public 16 bound, and slice-layout
   overflow before `from_raw_parts`; `IASetVertexBuffers` rejects null/misaligned positive pointers,
-  checked slot-end overflow, end above `min(features().max_vertex_buffers, 32)`, and layout overflow;
+  checked slot-end overflow, end above the public 32-slot bound, and layout overflow;
   `ResourceBarrier` rejects null/misaligned positive pointers and checked slice-layout overflow
   without inventing an undocumented count ceiling. Zero-count calls remain no-ops that ignore the
-  pointer.
+  pointer. A D3D12-valid-shaped vertex-buffer call above a smaller host
+  `features().max_vertex_buffers` is not rejected locally; it reaches the host so its existing
+  `OutOfRange` error is recorded.
 - **I4 - Valid behavior preservation:** Valid root descriptor, viewport, scissor, barrier,
   vertex-buffer, and clear paths keep the same recorded payloads, replay/render-pass ordering,
   host call payloads, and `record_err` behavior; host content errors (for example viewport/scissor
-  geometry, vertex buffer range/usage, barrier target checks) still reach the host and record
-  errors through the existing lifecycle instead of being converted to local no-ops.
+  geometry, vertex buffer range/usage/host slot cap, barrier target checks) still reach the host
+  and record errors through the existing lifecycle instead of being converted to local no-ops.
 - **I5 - Clear scalar color:** Null `color_rgba` is a whole-call no-op before handle resolution,
   pass end, or host call. Non-null color is read once with `read_unaligned` only after the RTV
   handle/type/slot is valid and before the lock, so misaligned readable pointers are UB-free and
@@ -503,10 +510,13 @@ implement or test them:
       unchanged; invalid calls preserve active pass state and host log.
       Verified by the synthetic barrier test and helper layout-overflow unit test.
 - [x] `IASetVertexBuffers`: zero views no-op ignores pointer; null/misaligned positive pointers,
-      `start_slot + num_views` overflow, end above host/public slot cap, and layout overflow are
-      whole-call no-ops before typed reads; unresolved view remains all-or-nothing; valid
-      retain/push, host call, replay, and error path unchanged.
-      Verified by the synthetic vertex-buffer test (host cap derived from features) and helper unit
+      `start_slot + num_views` overflow, end above the public 32-slot bound, and layout overflow
+      are whole-call no-ops before typed reads; unresolved view remains all-or-nothing; valid
+      retain/push, host call, replay, and error path unchanged. D3D12-valid-shaped calls above a
+      smaller host `features().max_vertex_buffers` still reach the host and record its existing
+      `OutOfRange` error (observed by `Close`) rather than becoming silent local no-ops.
+      Verified by the synthetic vertex-buffer test (public 32-slot boundary, default smaller host
+      cap, above-host-cap host error forwarding, and unchanged state preservation) and helper unit
       test.
 - [x] `ClearRenderTargetView`: null color returns before handle resolve/lock/pass end/host; valid
       RTV handle validation precedes `read_unaligned` color read; misaligned readable color applies
@@ -574,21 +584,28 @@ implement or test them:
    and the active render pass stays open so the next draw does not begin a new pass; add a
    regression check that a valid barrier with equal before/after states still returns early before
    pass end/host call as before.
-6. **`IASetVertexBuffers` invalid pointers/counts and state preservation:** create a synthetic
-   vertex-capable buffer resource and valid view; valid slot-0 call maps to exact
-   `VertexBufferView` payload and host call; repeating a valid baselines state. Derive
-   `max_slots = host.features().max_vertex_buffers.min(32)` (do not assume a literal beyond the
-   public bound). Invalid calls: null pointer counts 1/2/`u32::MAX`; misaligned non-null pointer at
-   byte offset 1 containing valid view bytes (counts 1 and 2); aligned pointer with `num_views =
-   u32::MAX`; `start_slot = u32::MAX, num_views = 1` checked-add overflow;
-   `start_slot = max_slots, num_views = 1`; and `start_slot = 0, num_views = max_slots + 1`
-   exceeding the slot bound. Each returns with no host call, no panic, no mutation of prior slot-0
-   binding. Zero views with null and non-null pointers is a no-op. A two-element array whose
-   second view has an unregistered synthetic GPU VA remains an all-or-nothing no-op before
-   lock/host. Switch Graphics -> Compute -> Graphics and assert replay contains only the prior
-   valid vertex-buffer entry/payload (invalid calls made while Compute active did not add or
-   overwrite entries), and invalid calls made while Graphics active before replay likewise do not
-   alter replayed state.
+6. **`IASetVertexBuffers` invalid pointers/counts, state preservation, and host-cap error
+   forwarding:** create a synthetic vertex-capable buffer resource and valid view; valid slot-0
+   call maps to exact `VertexBufferView` payload and host call; repeating a valid baselines state.
+   Derive the smaller synthetic `host_cap = host.features().max_vertex_buffers` (the default test
+   host reports a cap below the public 32-slot bound) and use the public 32-slot bound for local
+   validity. D3D12-invalid local calls: null pointer counts 1/2/`u32::MAX`; misaligned non-null
+   pointer at byte offset 1 containing valid view bytes (counts 1 and 2); aligned pointer with
+   `num_views = u32::MAX`; `start_slot = u32::MAX, num_views = 1` checked-add overflow;
+   `start_slot = 32, num_views = 1`; `start_slot = 31, num_views = 2`; and `start_slot = 0,
+   num_views = 33` exceeding the public bound. Each returns with no host call, no panic, no
+   mutation of prior slot-0 binding. Zero views with null and non-null pointers is a no-op. A
+   two-element array whose second view has an unregistered synthetic GPU VA remains an
+   all-or-nothing no-op before lock/host. Switch Graphics -> Compute -> Graphics and assert replay
+   contains only the prior valid vertex-buffer entry/payload (invalid calls made while Compute
+   active did not add or overwrite entries), and invalid calls made while Graphics active before
+   replay likewise do not alter replayed state. Separately verify a valid replacement at the same
+   slot replaces the retained entry, and host content validation (zero stride) still reaches the
+   host and records its error. Finally, on a clean list, issue D3D12-valid-shaped calls above the
+   smaller host cap but within the public 32-slot bound (`start_slot = 31, num_views = 1`,
+   `start_slot = host_cap, num_views = 1`, and `start_slot = 0, num_views = host_cap + 1`): each
+   resolves and reaches `host.set_vertex_buffers` with the mapped payload, records the host's
+   existing `OutOfRange` error, and makes `Close` fail as before #170.
 7. **`ClearRenderTargetView` color and state validation:** with a valid RTV slot/view, a valid clear
    with distinct synthetic float components applies the exact `[f32; 4]` to the host clear log and
    (when a draw opened a pass) ends the pass; null `color_rgba` with valid RTV and with an open
@@ -604,7 +621,7 @@ implement or test them:
    `cmdlist_vtable_tests.rs:807-813`, vtbl field layout), `mock_bridge_tests` (valid compute root
    SRV/UAV, barriers, viewports/scissors, vertex buffers, clear color), `cmdlist_ext_slots_tests`,
    and workspace-app build paths remain green; no valid caller is rejected by exact root-kind
-   matching, public/host slot bounds, or scalar color handling.
+   matching, public slot bounds, host-cap error forwarding, or scalar color handling.
 9. **Formatting/doc/privacy fixtures:** new private helpers/constants have doc comments; no
    machine-specific test paths/raw logs/live addresses/title names are introduced; privacy scan
    self-test and repository scan pass with 0 hits.
@@ -676,10 +693,10 @@ expanding scope) if any of the following occurs:
 - Any existing valid caller or test turns out to rely on accepting a mismatched root descriptor
   setter kind, missing parameter, or wrong-parameter insertion; do not drop exact-kind validation
   without an explicit scope decision.
-- A legitimate caller relies on `IASetVertexBuffers` counts/slots that exceed
-  `min(features().max_vertex_buffers, 32)` and expects a host error rather than a whole-call no-op,
-  or a host reports a `max_vertex_buffers` value that conflicts with the public 32-slot D3D12
-  contract.
+- A legitimate caller relies on `IASetVertexBuffers` slot ends above the public 32-slot D3D12
+  bound and expects a host error rather than a local no-op, or a host reports a
+  `max_vertex_buffers` value that conflicts with the public 32-slot D3D12 contract (above-host-cap
+  but public-valid-shaped calls are forwarded to the host error path per section 3.5).
 - A request arrives to impose a hard `ResourceBarrier` per-call count ceiling beyond slice-layout
   validation and null/alignment checks: no public D3D12 maximum is documented, so choosing a
   cap is a policy decision outside this plan's public-anchor scope.
@@ -710,8 +727,12 @@ Resolved findings:
   a public count cap, and no longer pre-sizes its translation vector from the guest count; ordered
   translation, skipped/empty batches, pass ending, host calls, and error recording are unchanged.
 - `IASetVertexBuffers` rejects null/misaligned pointers, `start_slot + num_views` overflow, slot ends
-  above `min(features().max_vertex_buffers, 32)`, and layout overflow before reads, plus preserves
-  zero-view no-op, all-or-nothing resolution, valid retain/push/host/replay, and host error paths.
+  above the public 32-slot bound, and layout overflow before reads, plus preserves zero-view no-op,
+  all-or-nothing resolution, valid retain/push/host/replay, and host error paths. Review follow-up:
+  local validity uses only the public 32-slot bound, so D3D12-valid-shaped calls above a smaller
+  host `features().max_vertex_buffers` still reach the host and record its existing `OutOfRange`
+  error (observed by `Close`) instead of becoming silent local no-ops; the synthetic test covers
+  both above-host-cap forwarding and public-bound rejection.
 - `ClearRenderTargetView` rejects null color before handle resolution, validates the RTV
   handle/type/slot before reading the fixed scalar color once with `read_unaligned`, and preserves
   active render passes and host logs on invalid handles while keeping valid clear behavior.
