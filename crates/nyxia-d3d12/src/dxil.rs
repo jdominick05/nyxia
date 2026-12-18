@@ -27,6 +27,8 @@ const TYPE_BLOCK_ID_NEW: u32 = 17;
 // Module records
 const MODULE_CODE_GLOBALVAR: u64 = 7;
 const MODULE_CODE_FUNCTION: u64 = 8;
+const MODULE_CODE_ALIAS: u64 = 9;
+const MODULE_CODE_PURGEVALS: u64 = 10;
 
 // Type records
 const TYPE_CODE_NUMENTRY: u64 = 1;
@@ -59,6 +61,7 @@ const CST_CODE_DATA: u64 = 22;
 
 // Value symtab records
 const VST_CODE_ENTRY: u64 = 1;
+const VST_CODE_BBENTRY: u64 = 2;
 
 // Metadata records
 const METADATA_STRING: u64 = 1;
@@ -72,19 +75,43 @@ const METADATA_NAMED_NODE: u64 = 10;
 const FUNC_CODE_DECLAREBLOCKS: u64 = 1;
 const FUNC_CODE_INST_BINOP: u64 = 2;
 const FUNC_CODE_INST_CAST: u64 = 3;
+const FUNC_CODE_INST_GEP_OLD: u64 = 4;
+const FUNC_CODE_INST_SELECT: u64 = 5;
+const FUNC_CODE_INST_EXTRACTELT: u64 = 6;
+const FUNC_CODE_INST_INSERTELT: u64 = 7;
+const FUNC_CODE_INST_SHUFFLEVEC: u64 = 8;
+const FUNC_CODE_INST_CMP: u64 = 9;
 const FUNC_CODE_INST_RET: u64 = 10;
 const FUNC_CODE_INST_BR: u64 = 11;
 const FUNC_CODE_INST_SWITCH: u64 = 12;
+const FUNC_CODE_INST_INVOKE: u64 = 13;
 const FUNC_CODE_INST_UNREACHABLE: u64 = 15;
 const FUNC_CODE_INST_PHI: u64 = 16;
+const FUNC_CODE_INST_ALLOCA: u64 = 19;
 const FUNC_CODE_INST_LOAD: u64 = 20;
+const FUNC_CODE_INST_VAARG: u64 = 23;
 const FUNC_CODE_INST_STORE_OLD: u64 = 24;
 const FUNC_CODE_INST_EXTRACTVAL: u64 = 26;
+const FUNC_CODE_INST_INSERTVAL: u64 = 27;
 const FUNC_CODE_INST_CMP2: u64 = 28;
 const FUNC_CODE_INST_VSELECT: u64 = 29;
+const FUNC_CODE_INST_INBOUNDS_GEP_OLD: u64 = 30;
+const FUNC_CODE_INST_INDIRECTBR: u64 = 31;
+const FUNC_CODE_DEBUG_LOC_AGAIN: u64 = 33;
 const FUNC_CODE_INST_CALL: u64 = 34;
+const FUNC_CODE_DEBUG_LOC: u64 = 35;
+const FUNC_CODE_INST_FENCE: u64 = 36;
+const FUNC_CODE_INST_CMPXCHG_OLD: u64 = 37;
+const FUNC_CODE_INST_ATOMICRMW: u64 = 38;
+const FUNC_CODE_INST_RESUME: u64 = 39;
+const FUNC_CODE_INST_LANDINGPAD_OLD: u64 = 40;
+const FUNC_CODE_INST_LOADATOMIC: u64 = 41;
+const FUNC_CODE_INST_STOREATOMIC_OLD: u64 = 42;
 const FUNC_CODE_INST_GEP: u64 = 43;
 const FUNC_CODE_INST_STORE: u64 = 44;
+const FUNC_CODE_INST_STOREATOMIC: u64 = 45;
+const FUNC_CODE_INST_CMPXCHG: u64 = 46;
+const FUNC_CODE_INST_LANDINGPAD: u64 = 47;
 
 // DXIL opcodes
 const DXOP_LOAD_INPUT: u32 = 4;
@@ -646,10 +673,14 @@ enum LlvmType {
     Array(usize, u64),
     Vector(usize),
     Struct(Vec<usize>),
-    Function(usize, Vec<usize>),
+    Function {
+        ret: usize,
+        params: Vec<usize>,
+        vararg: bool,
+    },
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 enum LlvmConst {
     Null(usize),
     Undef(usize),
@@ -719,6 +750,7 @@ enum LlvmInst {
         ty: usize,
         callee: usize,
         args: Vec<usize>,
+        fnty: Option<usize>,
     },
     Phi {
         res_id: usize,
@@ -735,16 +767,18 @@ enum LlvmInst {
     },
     Unreachable,
     UnsupportedSwitch,
-    Ret,
+    Ret(Option<usize>),
 }
 
 #[derive(Clone, Debug)]
 struct LlvmFunction {
+    name: Option<String>,
     ty_id: usize,
     is_proto: bool,
     val_id: usize,
     blocks: Vec<Vec<LlvmInst>>,
     cur_bb: usize,
+    val_types: Vec<usize>,
     consts: HashMap<usize, LlvmConst>,
 }
 
@@ -804,8 +838,31 @@ pub struct DxilModule {
     global_consts: HashMap<usize, LlvmConst>,
     global_vars: HashMap<usize, usize>,
     global_var_metas: HashMap<usize, GlobalVarMeta>,
-    func_names: HashMap<usize, String>,
-    entry_func: Option<LlvmFunction>,
+    aliases: HashMap<usize, usize>,
+    value_names: HashMap<usize, String>,
+    global_value_count: usize,
+    functions: Vec<LlvmFunction>,
+    function_by_val: HashMap<usize, usize>,
+    entry_val: Option<usize>,
+}
+
+impl DxilModule {
+    fn function_index(&self, val_id: usize) -> Option<usize> {
+        self.function_by_val.get(&val_id).copied()
+    }
+
+    fn function_by_val(&self, val_id: usize) -> Option<&LlvmFunction> {
+        self.function_index(val_id)
+            .and_then(|idx| self.functions.get(idx))
+    }
+
+    fn function_name(&self, val_id: usize) -> Option<&str> {
+        self.function_by_val(val_id).and_then(|f| f.name.as_deref())
+    }
+
+    fn entry_function(&self) -> Option<&LlvmFunction> {
+        self.entry_val.and_then(|v| self.function_by_val(v))
+    }
 }
 
 struct BlockFrame {
@@ -836,16 +893,19 @@ pub fn parse_dxil_bitcode(
     let mut global_consts: HashMap<usize, LlvmConst> = HashMap::new();
     let mut global_vars: HashMap<usize, usize> = HashMap::new();
     let mut global_var_metas: HashMap<usize, GlobalVarMeta> = HashMap::new();
+    let mut aliases: HashMap<usize, usize> = HashMap::new();
     let mut global_val_types: Vec<usize> = Vec::new();
-    let mut global_funcs: Vec<LlvmFunction> = Vec::new();
-    let mut func_names: HashMap<usize, String> = HashMap::new();
+    let mut value_names: HashMap<usize, String> = HashMap::new();
+    let mut functions: Vec<LlvmFunction> = Vec::new();
+    let mut func_bodies_parsed: Vec<bool> = Vec::new();
+    let mut module_values_frozen = false;
     let mut metadata_items: Vec<MetadataItem> = Vec::new();
     let mut named_metadata: HashMap<String, Vec<usize>> = HashMap::new();
     let mut pending_md_name: Option<String> = None;
 
     let mut cur_const_ty = 0usize;
     let mut active_func: Option<LlvmFunction> = None;
-    let mut func_val_types: Vec<usize> = Vec::new();
+    let mut active_func_idx: Option<usize> = None;
     let mut func_next_val = 0usize;
 
     while r.bit_pos < r.total_bits {
@@ -863,8 +923,18 @@ pub fn parse_dxil_bitcode(
                     .pop()
                     .ok_or(ShaderBridgeError::Malformed("END_BLOCK at root"))?;
                 if frame.block_id == FUNCTION_BLOCK_ID {
-                    if let Some(f) = active_func.take() {
-                        global_funcs.push(f);
+                    let f = active_func.take().ok_or(ShaderBridgeError::Malformed(
+                        "DXIL function block without body",
+                    ))?;
+                    let idx = active_func_idx.take().ok_or(ShaderBridgeError::Malformed(
+                        "DXIL function block without body",
+                    ))?;
+                    if let Some(slot) = functions.get_mut(idx) {
+                        *slot = f;
+                    } else {
+                        return Err(ShaderBridgeError::Malformed(
+                            "DXIL function block without declaration",
+                        ));
                     }
                 }
                 abbrev_width = frame.abbrev_width;
@@ -895,31 +965,35 @@ pub fn parse_dxil_bitcode(
                     .cloned()
                     .unwrap_or_default();
                 if block_id == FUNCTION_BLOCK_ID {
-                    if let Some(f) = global_funcs
-                        .iter()
-                        .position(|gf| !gf.is_proto && gf.blocks.is_empty())
-                    {
-                        let func = global_funcs.remove(f);
-                        func_val_types = global_val_types.clone();
-                        if let Some(LlvmType::Function(_, params)) = types.get(func.ty_id) {
-                            for &p in params {
-                                func_val_types.push(p);
-                            }
-                        }
-                        func_next_val = func_val_types.len();
-                        active_func = Some(func);
-                    } else {
-                        func_val_types = global_val_types.clone();
-                        func_next_val = func_val_types.len();
-                        active_func = Some(LlvmFunction {
-                            ty_id: 0,
-                            is_proto: false,
-                            val_id: 0,
-                            blocks: Vec::new(),
-                            cur_bb: 0,
-                            consts: HashMap::new(),
-                        });
+                    module_values_frozen = true;
+                    if active_func.is_some() {
+                        return Err(ShaderBridgeError::Malformed("nested DXIL function block"));
                     }
+                    let idx = (0..functions.len())
+                        .find(|&i| !functions[i].is_proto && !func_bodies_parsed[i])
+                        .ok_or(ShaderBridgeError::Malformed(
+                            "DXIL function block has no matching function declaration",
+                        ))?;
+                    let params = match types.get(functions[idx].ty_id) {
+                        Some(LlvmType::Function { params, .. }) => params.clone(),
+                        _ => {
+                            return Err(ShaderBridgeError::Malformed(
+                                "DXIL function type is invalid",
+                            ));
+                        }
+                    };
+                    let mut f = functions[idx].clone();
+                    f.blocks.clear();
+                    f.consts.clear();
+                    f.cur_bb = 0;
+                    f.val_types = global_val_types.clone();
+                    for &p in &params {
+                        f.val_types.push(p);
+                    }
+                    func_next_val = f.val_types.len();
+                    func_bodies_parsed[idx] = true;
+                    active_func = Some(f);
+                    active_func_idx = Some(idx);
                 }
                 stack.push(BlockFrame {
                     block_id,
@@ -995,8 +1069,18 @@ pub fn parse_dxil_bitcode(
                             }
                         }
                     }
-                    MODULE_BLOCK_ID => {
-                        if code == MODULE_CODE_GLOBALVAR && !ops.is_empty() {
+                    MODULE_BLOCK_ID => match code {
+                        MODULE_CODE_GLOBALVAR => {
+                            if module_values_frozen {
+                                return Err(ShaderBridgeError::Malformed(
+                                    "module-level value after function block",
+                                ));
+                            }
+                            if ops.is_empty() {
+                                return Err(ShaderBridgeError::Malformed(
+                                    "truncated module global record",
+                                ));
+                            }
                             let raw_ty = ops[0] as usize;
                             let flags = ops.get(1).copied().unwrap_or(0);
                             let is_explicit_ty = (flags & 2) != 0;
@@ -1028,25 +1112,67 @@ pub fn parse_dxil_bitcode(
                             {
                                 global_vars.insert(val_id, (init_enc - 1) as usize);
                             }
-                        } else if code == MODULE_CODE_FUNCTION && !ops.is_empty() {
+                        }
+                        MODULE_CODE_FUNCTION => {
+                            if module_values_frozen {
+                                return Err(ShaderBridgeError::Malformed(
+                                    "module-level value after function block",
+                                ));
+                            }
+                            if ops.len() < 3 {
+                                return Err(ShaderBridgeError::Malformed(
+                                    "truncated module function record",
+                                ));
+                            }
                             let raw_ty = ops[0] as usize;
                             let fn_ty = match types.get(raw_ty) {
                                 Some(LlvmType::Pointer(inner)) => *inner,
                                 _ => raw_ty,
                             };
-                            let is_proto = ops.get(2).copied().unwrap_or(0) != 0;
+                            if !matches!(types.get(fn_ty), Some(LlvmType::Function { .. })) {
+                                return Err(ShaderBridgeError::Malformed(
+                                    "DXIL function type is invalid",
+                                ));
+                            }
+                            let is_proto = ops[2] != 0;
                             let val_id = global_val_types.len();
                             global_val_types.push(raw_ty);
-                            global_funcs.push(LlvmFunction {
+                            func_bodies_parsed.push(false);
+                            functions.push(LlvmFunction {
+                                name: None,
                                 ty_id: fn_ty,
                                 is_proto,
                                 val_id,
                                 blocks: Vec::new(),
                                 cur_bb: 0,
+                                val_types: Vec::new(),
                                 consts: HashMap::new(),
                             });
                         }
-                    }
+                        MODULE_CODE_ALIAS => {
+                            if module_values_frozen {
+                                return Err(ShaderBridgeError::Malformed(
+                                    "module-level value after function block",
+                                ));
+                            }
+                            if ops.len() < 2 {
+                                return Err(ShaderBridgeError::Malformed(
+                                    "truncated module alias record",
+                                ));
+                            }
+                            let alias_ty = ops[0] as usize;
+                            let aliasee = ops[1] as usize;
+                            let val_id = global_val_types.len();
+                            global_val_types.push(alias_ty);
+                            aliases.insert(val_id, aliasee);
+                        }
+                        MODULE_CODE_PURGEVALS => {
+                            return Err(ShaderBridgeError::UnsupportedDxil(
+                                "module value purge record is not supported in DXIL",
+                            ));
+                        }
+                        _ => {}
+                    },
                     TYPE_BLOCK_ID_NEW => match code {
                         TYPE_CODE_NUMENTRY => {
                             if let Some(&n) = ops.first() {
@@ -1088,9 +1214,19 @@ pub fn parse_dxil_bitcode(
                             types.push(LlvmType::Struct(fields));
                         }
                         TYPE_CODE_FUNCTION => {
-                            let ret = ops.get(1).copied().unwrap_or(0) as usize;
+                            if ops.len() < 2 {
+                                return Err(ShaderBridgeError::Malformed(
+                                    "truncated function type record",
+                                ));
+                            }
+                            let vararg = ops[0] != 0;
+                            let ret = ops[1] as usize;
                             let params = ops.iter().skip(2).map(|&v| v as usize).collect();
-                            types.push(LlvmType::Function(ret, params));
+                            types.push(LlvmType::Function {
+                                ret,
+                                params,
+                                vararg,
+                            });
                         }
                         _ => types.push(LlvmType::Opaque),
                     },
@@ -1128,14 +1264,17 @@ pub fn parse_dxil_bitcode(
                                 }
                                 _ => LlvmConst::Undef(cur_const_ty),
                             };
-                            if active_func.is_some() {
+                            if let Some(f) = active_func.as_mut() {
                                 let vid = func_next_val;
                                 func_next_val += 1;
-                                func_val_types.push(cur_const_ty);
-                                if let Some(f) = active_func.as_mut() {
-                                    f.consts.insert(vid, c);
-                                }
+                                f.val_types.push(cur_const_ty);
+                                f.consts.insert(vid, c);
                             } else {
+                                if module_values_frozen {
+                                    return Err(ShaderBridgeError::Malformed(
+                                        "module-level value after function block",
+                                    ));
+                                }
                                 let vid = global_val_types.len();
                                 global_val_types.push(cur_const_ty);
                                 global_consts.insert(vid, c);
@@ -1143,11 +1282,25 @@ pub fn parse_dxil_bitcode(
                         }
                     }
                     VALUE_SYMTAB_BLOCK_ID => {
-                        if code == VST_CODE_ENTRY && ops.len() >= 2 {
-                            let vid = ops[0] as usize;
-                            let bytes: Vec<u8> = ops[1..].iter().map(|&b| b as u8).collect();
-                            let name = String::from_utf8_lossy(&bytes).into_owned();
-                            func_names.insert(vid, name);
+                        let module_scope =
+                            stack.len() >= 2 && stack[stack.len() - 2].block_id == MODULE_BLOCK_ID;
+                        match code {
+                            VST_CODE_ENTRY => {
+                                if ops.len() < 2 {
+                                    return Err(ShaderBridgeError::Malformed(
+                                        "truncated VALUE_SYMTAB entry",
+                                    ));
+                                }
+                                if module_scope {
+                                    let vid = ops[0] as usize;
+                                    let bytes: Vec<u8> =
+                                        ops[1..].iter().map(|&b| b as u8).collect();
+                                    let name = String::from_utf8_lossy(&bytes).into_owned();
+                                    value_names.insert(vid, name);
+                                }
+                            }
+                            VST_CODE_BBENTRY => {}
+                            _ => {}
                         }
                     }
                     METADATA_BLOCK_ID => match code {
@@ -1188,100 +1341,157 @@ pub fn parse_dxil_bitcode(
                                 next_id.saturating_add(e)
                             }
                         };
+                        let require_func =
+                            |active: &mut Option<LlvmFunction>| -> Result<(), ShaderBridgeError> {
+                                if active.is_none() {
+                                    return Err(ShaderBridgeError::Malformed(
+                                        "DXIL instruction outside function block",
+                                    ));
+                                }
+                                Ok(())
+                            };
                         match code {
-                            FUNC_CODE_DECLAREBLOCKS if !ops.is_empty() => {
+                            FUNC_CODE_DECLAREBLOCKS => {
+                                require_func(&mut active_func)?;
+                                if ops.is_empty() {
+                                    return Err(ShaderBridgeError::Malformed(
+                                        "truncated DECLAREBLOCKS record",
+                                    ));
+                                }
                                 let n = (ops[0] as usize).min(65536);
-                                if let Some(f) = active_func.as_mut() {
-                                    if f.blocks.len() < n {
-                                        f.blocks.resize_with(n, Vec::new);
-                                    }
+                                if let Some(f) = active_func.as_mut()
+                                    && f.blocks.len() < n
+                                {
+                                    f.blocks.resize_with(n, Vec::new);
                                 }
                             }
-                            FUNC_CODE_INST_BINOP if ops.len() >= 3 => {
+                            FUNC_CODE_INST_BINOP => {
+                                require_func(&mut active_func)?;
+                                if ops.len() < 3 {
+                                    return Err(ShaderBridgeError::Malformed(
+                                        "truncated DXIL BINOP record",
+                                    ));
+                                }
                                 let lhs = decode_rel(ops[0], func_next_val);
                                 let rhs = decode_rel(ops[1], func_next_val);
-                                let ty = func_val_types.get(lhs).copied().unwrap_or(0);
+                                let f =
+                                    active_func.as_mut().ok_or(ShaderBridgeError::Malformed(
+                                        "DXIL instruction outside function block",
+                                    ))?;
+                                let ty = f.val_types.get(lhs).copied().unwrap_or(0);
                                 let res_id = func_next_val;
                                 func_next_val += 1;
-                                func_val_types.push(ty);
-                                if let Some(f) = active_func.as_mut() {
-                                    f.push_inst(
-                                        LlvmInst::BinOp {
-                                            res_id,
-                                            ty,
-                                            lhs,
-                                            rhs,
-                                            opcode: ops[2],
-                                        },
-                                        false,
-                                    );
-                                }
+                                f.val_types.push(ty);
+                                f.push_inst(
+                                    LlvmInst::BinOp {
+                                        res_id,
+                                        ty,
+                                        lhs,
+                                        rhs,
+                                        opcode: ops[2],
+                                    },
+                                    false,
+                                );
                             }
-                            FUNC_CODE_INST_CAST if ops.len() >= 3 => {
+                            FUNC_CODE_INST_CAST => {
+                                require_func(&mut active_func)?;
+                                if ops.len() < 3 {
+                                    return Err(ShaderBridgeError::Malformed(
+                                        "truncated DXIL CAST record",
+                                    ));
+                                }
                                 let val = decode_rel(ops[0], func_next_val);
                                 let ty = ops[1] as usize;
+                                let f =
+                                    active_func.as_mut().ok_or(ShaderBridgeError::Malformed(
+                                        "DXIL instruction outside function block",
+                                    ))?;
                                 let res_id = func_next_val;
                                 func_next_val += 1;
-                                func_val_types.push(ty);
-                                if let Some(f) = active_func.as_mut() {
-                                    f.push_inst(
-                                        LlvmInst::Cast {
-                                            res_id,
-                                            ty,
-                                            val,
-                                            opcode: ops[2],
-                                        },
-                                        false,
-                                    );
-                                }
+                                f.val_types.push(ty);
+                                f.push_inst(
+                                    LlvmInst::Cast {
+                                        res_id,
+                                        ty,
+                                        val,
+                                        opcode: ops[2],
+                                    },
+                                    false,
+                                );
                             }
-                            FUNC_CODE_INST_CMP2 if ops.len() >= 3 => {
+                            FUNC_CODE_INST_CMP2 => {
+                                require_func(&mut active_func)?;
+                                if ops.len() < 3 {
+                                    return Err(ShaderBridgeError::Malformed(
+                                        "truncated DXIL CMP record",
+                                    ));
+                                }
                                 let lhs = decode_rel(ops[0], func_next_val);
                                 let rhs = decode_rel(ops[1], func_next_val);
                                 let ty_i1 = types
                                     .iter()
                                     .position(|t| matches!(t, LlvmType::Integer(1)))
                                     .unwrap_or(0);
+                                let f =
+                                    active_func.as_mut().ok_or(ShaderBridgeError::Malformed(
+                                        "DXIL instruction outside function block",
+                                    ))?;
                                 let res_id = func_next_val;
                                 func_next_val += 1;
-                                func_val_types.push(ty_i1);
-                                if let Some(f) = active_func.as_mut() {
-                                    f.push_inst(
-                                        LlvmInst::Cmp {
-                                            res_id,
-                                            lhs,
-                                            rhs,
-                                            pred: ops[2],
-                                        },
-                                        false,
-                                    );
-                                }
+                                f.val_types.push(ty_i1);
+                                f.push_inst(
+                                    LlvmInst::Cmp {
+                                        res_id,
+                                        lhs,
+                                        rhs,
+                                        pred: ops[2],
+                                    },
+                                    false,
+                                );
                             }
-                            FUNC_CODE_INST_VSELECT if ops.len() >= 3 => {
+                            FUNC_CODE_INST_VSELECT => {
+                                require_func(&mut active_func)?;
+                                if ops.len() < 3 {
+                                    return Err(ShaderBridgeError::Malformed(
+                                        "truncated DXIL SELECT record",
+                                    ));
+                                }
                                 let t_val = decode_rel(ops[0], func_next_val);
                                 let f_val = decode_rel(ops[1], func_next_val);
                                 let cond = decode_rel(ops[2], func_next_val);
-                                let ty = func_val_types.get(t_val).copied().unwrap_or(0);
+                                let f =
+                                    active_func.as_mut().ok_or(ShaderBridgeError::Malformed(
+                                        "DXIL instruction outside function block",
+                                    ))?;
+                                let ty = f.val_types.get(t_val).copied().unwrap_or(0);
                                 let res_id = func_next_val;
                                 func_next_val += 1;
-                                func_val_types.push(ty);
-                                if let Some(f) = active_func.as_mut() {
-                                    f.push_inst(
-                                        LlvmInst::Select {
-                                            res_id,
-                                            ty,
-                                            cond,
-                                            t_val,
-                                            f_val,
-                                        },
-                                        false,
-                                    );
-                                }
+                                f.val_types.push(ty);
+                                f.push_inst(
+                                    LlvmInst::Select {
+                                        res_id,
+                                        ty,
+                                        cond,
+                                        t_val,
+                                        f_val,
+                                    },
+                                    false,
+                                );
                             }
-                            FUNC_CODE_INST_EXTRACTVAL if ops.len() >= 2 => {
+                            FUNC_CODE_INST_EXTRACTVAL => {
+                                require_func(&mut active_func)?;
+                                if ops.len() < 2 {
+                                    return Err(ShaderBridgeError::Malformed(
+                                        "truncated DXIL EXTRACTVAL record",
+                                    ));
+                                }
                                 let agg = decode_rel(ops[0], func_next_val);
                                 let idx = ops[1] as usize;
-                                let agg_ty = func_val_types.get(agg).copied().unwrap_or(0);
+                                let f =
+                                    active_func.as_mut().ok_or(ShaderBridgeError::Malformed(
+                                        "DXIL instruction outside function block",
+                                    ))?;
+                                let agg_ty = f.val_types.get(agg).copied().unwrap_or(0);
                                 let elem_ty = match types.get(agg_ty) {
                                     Some(LlvmType::Struct(fields)) => {
                                         fields.get(idx).copied().unwrap_or(0)
@@ -1293,12 +1503,16 @@ pub fn parse_dxil_bitcode(
                                 };
                                 let res_id = func_next_val;
                                 func_next_val += 1;
-                                func_val_types.push(elem_ty);
-                                if let Some(f) = active_func.as_mut() {
-                                    f.push_inst(LlvmInst::ExtractVal { res_id, agg, idx }, false);
-                                }
+                                f.val_types.push(elem_ty);
+                                f.push_inst(LlvmInst::ExtractVal { res_id, agg, idx }, false);
                             }
-                            FUNC_CODE_INST_GEP if ops.len() >= 4 => {
+                            FUNC_CODE_INST_GEP => {
+                                require_func(&mut active_func)?;
+                                if ops.len() < 4 {
+                                    return Err(ShaderBridgeError::Malformed(
+                                        "truncated DXIL GEP record",
+                                    ));
+                                }
                                 let pointee_ty = ops[1] as usize;
                                 let ptr = decode_rel(ops[2], func_next_val);
                                 let indices: Vec<usize> = ops[3..]
@@ -1315,26 +1529,38 @@ pub fn parse_dxil_bitcode(
                                     .iter()
                                     .position(|t| matches!(t, LlvmType::Pointer(inner) if *inner == elem_ty))
                                     .unwrap_or(0);
+                                let f =
+                                    active_func.as_mut().ok_or(ShaderBridgeError::Malformed(
+                                        "DXIL instruction outside function block",
+                                    ))?;
                                 let res_id = func_next_val;
                                 func_next_val += 1;
-                                func_val_types.push(ptr_ty);
-                                if let Some(f) = active_func.as_mut() {
-                                    f.push_inst(
-                                        LlvmInst::Gep {
-                                            res_id,
-                                            ptr,
-                                            indices,
-                                        },
-                                        false,
-                                    );
-                                }
+                                f.val_types.push(ptr_ty);
+                                f.push_inst(
+                                    LlvmInst::Gep {
+                                        res_id,
+                                        ptr,
+                                        indices,
+                                    },
+                                    false,
+                                );
                             }
-                            FUNC_CODE_INST_LOAD if ops.len() >= 3 => {
+                            FUNC_CODE_INST_LOAD => {
+                                require_func(&mut active_func)?;
+                                if ops.len() < 3 {
+                                    return Err(ShaderBridgeError::Malformed(
+                                        "truncated DXIL LOAD record",
+                                    ));
+                                }
                                 let ptr = decode_rel(ops[0], func_next_val);
+                                let f =
+                                    active_func.as_mut().ok_or(ShaderBridgeError::Malformed(
+                                        "DXIL instruction outside function block",
+                                    ))?;
                                 let ty = if ops.len() >= 4 {
                                     ops[1] as usize
                                 } else {
-                                    let ptr_ty = func_val_types.get(ptr).copied().unwrap_or(0);
+                                    let ptr_ty = f.val_types.get(ptr).copied().unwrap_or(0);
                                     match types.get(ptr_ty) {
                                         Some(LlvmType::Pointer(inner)) => *inner,
                                         _ => 0,
@@ -1342,90 +1568,140 @@ pub fn parse_dxil_bitcode(
                                 };
                                 let res_id = func_next_val;
                                 func_next_val += 1;
-                                func_val_types.push(ty);
-                                if let Some(f) = active_func.as_mut() {
-                                    f.push_inst(LlvmInst::Load { res_id, ty, ptr }, false);
-                                }
+                                f.val_types.push(ty);
+                                f.push_inst(LlvmInst::Load { res_id, ty, ptr }, false);
                             }
-                            FUNC_CODE_INST_STORE | FUNC_CODE_INST_STORE_OLD if ops.len() >= 2 => {
+                            FUNC_CODE_INST_STORE | FUNC_CODE_INST_STORE_OLD => {
+                                require_func(&mut active_func)?;
+                                if ops.len() < 2 {
+                                    return Err(ShaderBridgeError::Malformed(
+                                        "truncated DXIL STORE record",
+                                    ));
+                                }
                                 let ptr = decode_rel(ops[0], func_next_val);
                                 let val = decode_rel(ops[1], func_next_val);
-                                if let Some(f) = active_func.as_mut() {
-                                    f.push_inst(LlvmInst::Store { ptr, val }, false);
-                                }
+                                let f =
+                                    active_func.as_mut().ok_or(ShaderBridgeError::Malformed(
+                                        "DXIL instruction outside function block",
+                                    ))?;
+                                f.push_inst(LlvmInst::Store { ptr, val }, false);
                             }
-                            FUNC_CODE_INST_CALL if ops.len() >= 3 => {
+                            FUNC_CODE_INST_CALL => {
+                                require_func(&mut active_func)?;
+                                if ops.len() < 2 {
+                                    return Err(ShaderBridgeError::Malformed(
+                                        "truncated DXIL call record",
+                                    ));
+                                }
                                 let ccinfo = ops[1];
                                 let has_fnty = ((ccinfo >> 15) & 1) != 0;
                                 let callee_pos = if has_fnty { 3 } else { 2 };
-                                if ops.len() > callee_pos {
-                                    let callee = decode_rel(ops[callee_pos], func_next_val);
-                                    let fn_ty_id = if has_fnty {
-                                        ops[2] as usize
-                                    } else {
-                                        let ptr_ty =
-                                            func_val_types.get(callee).copied().unwrap_or(0);
-                                        match types.get(ptr_ty) {
-                                            Some(LlvmType::Pointer(inner)) => *inner,
-                                            _ => ptr_ty,
-                                        }
-                                    };
-                                    let ret_ty = match types.get(fn_ty_id) {
-                                        Some(LlvmType::Function(r, _)) => *r,
-                                        _ => 0,
-                                    };
-                                    let args: Vec<usize> = ops[callee_pos + 1..]
-                                        .iter()
-                                        .map(|&a| decode_rel(a, func_next_val))
-                                        .collect();
-                                    let is_void = matches!(types.get(ret_ty), Some(LlvmType::Void));
-                                    let res_id = if is_void {
-                                        usize::MAX
-                                    } else {
-                                        let id = func_next_val;
-                                        func_next_val += 1;
-                                        func_val_types.push(ret_ty);
-                                        id
-                                    };
-                                    if let Some(f) = active_func.as_mut() {
-                                        f.push_inst(
-                                            LlvmInst::Call {
-                                                res_id,
-                                                ty: ret_ty,
-                                                callee,
-                                                args,
-                                            },
-                                            false,
-                                        );
-                                    }
+                                if ops.len() <= callee_pos {
+                                    return Err(ShaderBridgeError::Malformed(
+                                        "truncated DXIL call record",
+                                    ));
                                 }
+                                let fnty = if has_fnty {
+                                    let id = ops[2] as usize;
+                                    match types.get(id) {
+                                        Some(LlvmType::Function { .. }) => Some(id),
+                                        _ => {
+                                            return Err(ShaderBridgeError::Malformed(
+                                                "invalid call function type in DXIL",
+                                            ));
+                                        }
+                                    }
+                                } else {
+                                    None
+                                };
+                                let callee = decode_rel(ops[callee_pos], func_next_val);
+                                let f =
+                                    active_func.as_mut().ok_or(ShaderBridgeError::Malformed(
+                                        "DXIL instruction outside function block",
+                                    ))?;
+                                let fn_ty_id = if let Some(id) = fnty {
+                                    id
+                                } else {
+                                    let ptr_ty = f.val_types.get(callee).copied().unwrap_or(0);
+                                    match types.get(ptr_ty) {
+                                        Some(LlvmType::Pointer(inner)) => *inner,
+                                        _ => ptr_ty,
+                                    }
+                                };
+                                let ret_ty = match types.get(fn_ty_id) {
+                                    Some(LlvmType::Function { ret, .. }) => *ret,
+                                    _ => 0,
+                                };
+                                let args: Vec<usize> = ops[callee_pos + 1..]
+                                    .iter()
+                                    .map(|&a| decode_rel(a, func_next_val))
+                                    .collect();
+                                let is_void = matches!(types.get(ret_ty), Some(LlvmType::Void));
+                                let res_id = if is_void {
+                                    usize::MAX
+                                } else {
+                                    let id = func_next_val;
+                                    func_next_val += 1;
+                                    f.val_types.push(ret_ty);
+                                    id
+                                };
+                                f.push_inst(
+                                    LlvmInst::Call {
+                                        res_id,
+                                        ty: ret_ty,
+                                        callee,
+                                        args,
+                                        fnty,
+                                    },
+                                    false,
+                                );
                             }
-                            FUNC_CODE_INST_PHI if !ops.is_empty() => {
+                            FUNC_CODE_INST_PHI => {
+                                require_func(&mut active_func)?;
+                                if ops.is_empty() {
+                                    return Err(ShaderBridgeError::Malformed(
+                                        "truncated DXIL PHI record",
+                                    ));
+                                }
                                 let ty = ops[0] as usize;
                                 let res_id = func_next_val;
                                 let mut incoming = Vec::new();
                                 let mut i = 1;
                                 while i + 1 < ops.len() {
                                     let rel = decode_sign_rotated(ops[i]);
-                                    let val_id = (func_next_val as isize - rel as isize) as usize;
+                                    let val_signed = (func_next_val as i128) - (rel as i128);
+                                    if val_signed < 0 || val_signed > usize::MAX as i128 {
+                                        return Err(ShaderBridgeError::Malformed(
+                                            "invalid DXIL PHI value",
+                                        ));
+                                    }
+                                    let val_id = val_signed as usize;
                                     let pred_bb = ops[i + 1] as usize;
                                     incoming.push((val_id, pred_bb));
                                     i += 2;
                                 }
+                                let f =
+                                    active_func.as_mut().ok_or(ShaderBridgeError::Malformed(
+                                        "DXIL instruction outside function block",
+                                    ))?;
                                 func_next_val += 1;
-                                func_val_types.push(ty);
-                                if let Some(f) = active_func.as_mut() {
-                                    f.push_inst(
-                                        LlvmInst::Phi {
-                                            res_id,
-                                            ty,
-                                            incoming,
-                                        },
-                                        false,
-                                    );
-                                }
+                                f.val_types.push(ty);
+                                f.push_inst(
+                                    LlvmInst::Phi {
+                                        res_id,
+                                        ty,
+                                        incoming,
+                                    },
+                                    false,
+                                );
                             }
-                            FUNC_CODE_INST_BR if !ops.is_empty() => {
+                            FUNC_CODE_INST_BR => {
+                                require_func(&mut active_func)?;
+                                if ops.is_empty() {
+                                    return Err(ShaderBridgeError::Malformed(
+                                        "truncated DXIL branch record",
+                                    ));
+                                }
                                 if ops.len() == 1 {
                                     let dest = ops[0] as usize;
                                     if let Some(f) = active_func.as_mut() {
@@ -1445,24 +1721,118 @@ pub fn parse_dxil_bitcode(
                                             true,
                                         );
                                     }
+                                } else {
+                                    return Err(ShaderBridgeError::Malformed(
+                                        "truncated DXIL conditional branch record",
+                                    ));
                                 }
                             }
                             FUNC_CODE_INST_RET => {
+                                require_func(&mut active_func)?;
+                                if ops.len() == 1 {
+                                    return Err(ShaderBridgeError::Malformed(
+                                        "truncated DXIL return record",
+                                    ));
+                                }
+                                let ret_val = if ops.is_empty() {
+                                    None
+                                } else {
+                                    Some(decode_rel(ops[1], func_next_val))
+                                };
                                 if let Some(f) = active_func.as_mut() {
-                                    f.push_inst(LlvmInst::Ret, true);
+                                    f.push_inst(LlvmInst::Ret(ret_val), true);
                                 }
                             }
                             FUNC_CODE_INST_UNREACHABLE => {
+                                require_func(&mut active_func)?;
                                 if let Some(f) = active_func.as_mut() {
                                     f.push_inst(LlvmInst::Unreachable, true);
                                 }
                             }
                             FUNC_CODE_INST_SWITCH => {
+                                require_func(&mut active_func)?;
                                 if let Some(f) = active_func.as_mut() {
                                     f.push_inst(LlvmInst::UnsupportedSwitch, true);
                                 }
                             }
-                            _ => {}
+                            FUNC_CODE_DEBUG_LOC | FUNC_CODE_DEBUG_LOC_AGAIN => {}
+                            FUNC_CODE_INST_GEP_OLD | FUNC_CODE_INST_INBOUNDS_GEP_OLD => {
+                                return Err(ShaderBridgeError::UnsupportedDxil(
+                                    "unsupported GEP record in DXIL",
+                                ));
+                            }
+                            FUNC_CODE_INST_SELECT => {
+                                return Err(ShaderBridgeError::UnsupportedDxil(
+                                    "unsupported SELECT record in DXIL",
+                                ));
+                            }
+                            FUNC_CODE_INST_EXTRACTELT | FUNC_CODE_INST_INSERTELT => {
+                                return Err(ShaderBridgeError::UnsupportedDxil(
+                                    "unsupported vector element record in DXIL",
+                                ));
+                            }
+                            FUNC_CODE_INST_SHUFFLEVEC => {
+                                return Err(ShaderBridgeError::UnsupportedDxil(
+                                    "unsupported vector shuffle record in DXIL",
+                                ));
+                            }
+                            FUNC_CODE_INST_CMP => {
+                                return Err(ShaderBridgeError::UnsupportedDxil(
+                                    "unsupported CMP record in DXIL",
+                                ));
+                            }
+                            FUNC_CODE_INST_INVOKE => {
+                                return Err(ShaderBridgeError::UnsupportedDxil(
+                                    "unsupported INVOKE record in DXIL",
+                                ));
+                            }
+                            FUNC_CODE_INST_ALLOCA => {
+                                return Err(ShaderBridgeError::UnsupportedDxil(
+                                    "unsupported ALLOCA record in DXIL",
+                                ));
+                            }
+                            FUNC_CODE_INST_VAARG => {
+                                return Err(ShaderBridgeError::UnsupportedDxil(
+                                    "unsupported VAARG record in DXIL",
+                                ));
+                            }
+                            FUNC_CODE_INST_INSERTVAL => {
+                                return Err(ShaderBridgeError::UnsupportedDxil(
+                                    "unsupported INSERTVAL record in DXIL",
+                                ));
+                            }
+                            FUNC_CODE_INST_INDIRECTBR => {
+                                return Err(ShaderBridgeError::UnsupportedDxil(
+                                    "unsupported INDIRECTBR record in DXIL",
+                                ));
+                            }
+                            FUNC_CODE_INST_FENCE => {
+                                return Err(ShaderBridgeError::UnsupportedDxil(
+                                    "unsupported FENCE record in DXIL",
+                                ));
+                            }
+                            FUNC_CODE_INST_CMPXCHG_OLD
+                            | FUNC_CODE_INST_ATOMICRMW
+                            | FUNC_CODE_INST_LOADATOMIC
+                            | FUNC_CODE_INST_STOREATOMIC_OLD
+                            | FUNC_CODE_INST_STOREATOMIC
+                            | FUNC_CODE_INST_CMPXCHG => {
+                                return Err(ShaderBridgeError::UnsupportedDxil(
+                                    "unsupported atomic record in DXIL",
+                                ));
+                            }
+                            FUNC_CODE_INST_RESUME
+                            | FUNC_CODE_INST_LANDINGPAD_OLD
+                            | FUNC_CODE_INST_LANDINGPAD => {
+                                return Err(ShaderBridgeError::UnsupportedDxil(
+                                    "unsupported exception record in DXIL",
+                                ));
+                            }
+                            _ => {
+                                return Err(ShaderBridgeError::UnsupportedDxil(
+                                    "unsupported DXIL function record",
+                                ));
+                            }
                         }
                     }
                     _ => {}
@@ -1590,10 +1960,39 @@ pub fn parse_dxil_bitcode(
         }
     }
 
-    let entry_func = if let Some(ev) = entry_func_val {
-        global_funcs.into_iter().find(|f| f.val_id == ev)
-    } else {
-        global_funcs.into_iter().find(|f| !f.is_proto)
+    let global_value_count = global_val_types.len();
+    for (idx, f) in functions.iter_mut().enumerate() {
+        if f.name.is_none() {
+            f.name = value_names.get(&f.val_id).cloned();
+        }
+        if !f.is_proto {
+            if !func_bodies_parsed.get(idx).copied().unwrap_or(false) || f.blocks.is_empty() {
+                return Err(ShaderBridgeError::Malformed(
+                    "DXIL defined function missing body block",
+                ));
+            }
+        } else if f.val_types.is_empty() {
+            let params = match types.get(f.ty_id) {
+                Some(LlvmType::Function { params, .. }) => params.as_slice(),
+                _ => {
+                    return Err(ShaderBridgeError::Malformed(
+                        "DXIL function type is invalid",
+                    ));
+                }
+            };
+            f.val_types = global_val_types.clone();
+            for &p in params {
+                f.val_types.push(p);
+            }
+        }
+    }
+    let mut function_by_val: HashMap<usize, usize> = HashMap::new();
+    for (idx, f) in functions.iter().enumerate() {
+        function_by_val.insert(f.val_id, idx);
+    }
+    let entry_val = match entry_func_val {
+        Some(ev) => function_by_val.contains_key(&ev).then_some(ev),
+        None => functions.iter().find(|f| !f.is_proto).map(|f| f.val_id),
     };
 
     Ok(DxilModule {
@@ -1604,9 +2003,1086 @@ pub fn parse_dxil_bitcode(
         global_consts,
         global_vars,
         global_var_metas,
-        func_names,
-        entry_func,
+        aliases,
+        value_names,
+        global_value_count,
+        functions,
+        function_by_val,
+        entry_val,
     })
+}
+
+// ---------------------------------------------------------------------------
+// Clean-room DXIL internal call classification, validation, and IR inlining
+// ---------------------------------------------------------------------------
+
+/// Static expansion budget for LLVM-IR helper inlining. Bounds code growth from
+/// repeated/nested call sites on untrusted modules.
+const MAX_INLINED_INSTRUCTIONS: usize = 1_000_000;
+const MAX_INLINED_BLOCKS: usize = 1_000_000;
+
+fn inline_budget_check(
+    total_insts: usize,
+    added_insts: usize,
+    current_blocks: usize,
+    added_blocks: usize,
+) -> Result<(), ShaderBridgeError> {
+    if total_insts.saturating_add(added_insts) > MAX_INLINED_INSTRUCTIONS
+        || current_blocks.saturating_add(added_blocks) > MAX_INLINED_BLOCKS
+    {
+        return Err(ShaderBridgeError::UnsupportedDxil(
+            "DXIL inlining expansion limit exceeded",
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CalleeClass {
+    Intrinsic,
+    Helper(usize),
+}
+
+fn llvm_function_type(
+    module: &DxilModule,
+    ty_id: usize,
+) -> Result<(usize, Vec<usize>, bool), ShaderBridgeError> {
+    match module.types.get(ty_id) {
+        Some(LlvmType::Function {
+            ret,
+            params,
+            vararg,
+        }) => Ok((*ret, params.clone(), *vararg)),
+        _ => Err(ShaderBridgeError::Malformed(
+            "DXIL function type is invalid",
+        )),
+    }
+}
+
+fn types_compatible(module: &DxilModule, a: usize, b: usize) -> bool {
+    let mut stack = vec![(a, b)];
+    let mut visited: std::collections::HashSet<(usize, usize)> = std::collections::HashSet::new();
+    while let Some((x, y)) = stack.pop() {
+        let (Some(tx), Some(ty)) = (module.types.get(x), module.types.get(y)) else {
+            return false;
+        };
+        if x == y {
+            continue;
+        }
+        if !visited.insert((x, y)) {
+            continue;
+        }
+        if visited.len() > 1_000_000 {
+            return false;
+        }
+        match (tx, ty) {
+            (LlvmType::Void, LlvmType::Void)
+            | (LlvmType::Half, LlvmType::Half)
+            | (LlvmType::Float, LlvmType::Float)
+            | (LlvmType::Double, LlvmType::Double)
+            | (LlvmType::Label, LlvmType::Label)
+            | (LlvmType::Opaque, LlvmType::Opaque)
+            | (LlvmType::Metadata, LlvmType::Metadata) => {}
+            (LlvmType::Integer(ax), LlvmType::Integer(ay)) if ax == ay => {}
+            (LlvmType::Pointer(ax), LlvmType::Pointer(ay)) => stack.push((*ax, *ay)),
+            (LlvmType::Array(ax, an), LlvmType::Array(ay, bn)) if an == bn => {
+                stack.push((*ax, *ay));
+            }
+            (LlvmType::Vector(ax), LlvmType::Vector(ay)) => stack.push((*ax, *ay)),
+            (LlvmType::Struct(fa), LlvmType::Struct(fb)) if fa.len() == fb.len() => {
+                for (&ax, &ay) in fa.iter().zip(fb.iter()) {
+                    stack.push((ax, ay));
+                }
+            }
+            (
+                LlvmType::Function {
+                    ret: ra,
+                    params: pa,
+                    vararg: va,
+                },
+                LlvmType::Function {
+                    ret: rb,
+                    params: pb,
+                    vararg: vb,
+                },
+            ) if va == vb && pa.len() == pb.len() => {
+                stack.push((*ra, *rb));
+                for (&ax, &ay) in pa.iter().zip(pb.iter()) {
+                    stack.push((ax, ay));
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn pointer_targets_function(module: &DxilModule, ty_id: usize) -> Result<bool, ShaderBridgeError> {
+    let mut cur = ty_id;
+    for _ in 0..64 {
+        match module.types.get(cur) {
+            Some(LlvmType::Function { .. }) => return Ok(true),
+            Some(LlvmType::Pointer(inner)) => cur = *inner,
+            Some(_) => return Ok(false),
+            None => {
+                return Err(ShaderBridgeError::Malformed(
+                    "missing DXIL type in callable signature",
+                ));
+            }
+        }
+    }
+    Ok(true)
+}
+
+fn callable_type_supported(
+    module: &DxilModule,
+    ty_id: usize,
+    is_return: bool,
+) -> Result<bool, ShaderBridgeError> {
+    let mut stack = vec![(ty_id, 0u32)];
+    while let Some((id, depth)) = stack.pop() {
+        if depth > 64 {
+            return Ok(false);
+        }
+        let Some(ty) = module.types.get(id) else {
+            return Err(ShaderBridgeError::Malformed(
+                "missing DXIL type in callable signature",
+            ));
+        };
+        match ty {
+            LlvmType::Void => {
+                if !is_return || id != ty_id {
+                    return Ok(false);
+                }
+            }
+            LlvmType::Float
+            | LlvmType::Half
+            | LlvmType::Double
+            | LlvmType::Integer(_)
+            | LlvmType::Opaque => {}
+            LlvmType::Pointer(_) => {
+                if pointer_targets_function(module, id)? {
+                    return Ok(false);
+                }
+            }
+            LlvmType::Struct(fields) => {
+                for &field in fields {
+                    stack.push((field, depth + 1));
+                }
+            }
+            LlvmType::Vector(_)
+            | LlvmType::Array(_, _)
+            | LlvmType::Label
+            | LlvmType::Metadata
+            | LlvmType::Function { .. } => return Ok(false),
+        }
+    }
+    Ok(true)
+}
+
+fn classify_callee(
+    module: &DxilModule,
+    caller: &LlvmFunction,
+    callee: usize,
+) -> Result<CalleeClass, ShaderBridgeError> {
+    if module.aliases.contains_key(&callee) {
+        return Err(ShaderBridgeError::UnsupportedDxil(
+            "aliased function call in DXIL",
+        ));
+    }
+    if let Some(idx) = module.function_index(callee) {
+        let f = &module.functions[idx];
+        let name = f.name.as_deref().unwrap_or("");
+        if name.starts_with("dx.op.") {
+            if f.is_proto {
+                return Ok(CalleeClass::Intrinsic);
+            }
+            return Err(ShaderBridgeError::UnsupportedDxil(
+                "defined dx.op intrinsic in DXIL",
+            ));
+        }
+        if f.is_proto || f.blocks.is_empty() {
+            return Err(ShaderBridgeError::UnsupportedDxil(
+                "call to function without a body in DXIL",
+            ));
+        }
+        return Ok(CalleeClass::Helper(idx));
+    }
+    if callee < module.global_value_count {
+        if module.global_consts.contains_key(&callee)
+            || module.global_vars.contains_key(&callee)
+            || module.global_var_metas.contains_key(&callee)
+            || module.value_names.contains_key(&callee)
+        {
+            return Err(ShaderBridgeError::UnsupportedDxil(
+                "indirect or non-function call in DXIL",
+            ));
+        }
+        return Err(ShaderBridgeError::Malformed("unresolved DXIL callee"));
+    }
+    if caller.val_types.get(callee).is_some() {
+        return Err(ShaderBridgeError::UnsupportedDxil(
+            "indirect or non-function call in DXIL",
+        ));
+    }
+    Err(ShaderBridgeError::Malformed(
+        "callee value is not a function",
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_helper_call(
+    module: &DxilModule,
+    caller: &LlvmFunction,
+    res_id: usize,
+    call_ty: usize,
+    fnty: Option<usize>,
+    args: &[usize],
+    helper_idx: usize,
+) -> Result<(), ShaderBridgeError> {
+    let helper = module
+        .functions
+        .get(helper_idx)
+        .ok_or(ShaderBridgeError::Malformed("DXIL unresolved callee"))?;
+    let (helper_ret, helper_params, helper_vararg) = llvm_function_type(module, helper.ty_id)?;
+    if helper_vararg {
+        return Err(ShaderBridgeError::UnsupportedDxil(
+            "varargs function call in DXIL",
+        ));
+    }
+    if let Some(fid) = fnty {
+        let (fret, fparams, fvararg) = llvm_function_type(module, fid)?;
+        if module.types.get(fret).is_none()
+            || fparams.iter().any(|&p| module.types.get(p).is_none())
+        {
+            return Err(ShaderBridgeError::Malformed(
+                "missing DXIL type in callable signature",
+            ));
+        }
+        if fvararg {
+            return Err(ShaderBridgeError::UnsupportedDxil(
+                "varargs function call in DXIL",
+            ));
+        }
+        if !types_compatible(module, fret, helper_ret)
+            || fparams.len() != helper_params.len()
+            || fparams
+                .iter()
+                .zip(helper_params.iter())
+                .any(|(&a, &b)| !types_compatible(module, a, b))
+        {
+            return Err(ShaderBridgeError::UnsupportedDxil(
+                "mismatched function call signature in DXIL",
+            ));
+        }
+    }
+    if module.types.get(helper_ret).is_none() {
+        return Err(ShaderBridgeError::Malformed(
+            "missing DXIL type in callable signature",
+        ));
+    }
+    if helper_params.iter().any(|&p| module.types.get(p).is_none()) {
+        return Err(ShaderBridgeError::Malformed(
+            "missing DXIL type in callable signature",
+        ));
+    }
+    let helper_ret_void = matches!(module.types.get(helper_ret), Some(LlvmType::Void));
+    if helper_ret_void {
+        if res_id != usize::MAX || !matches!(module.types.get(call_ty), Some(LlvmType::Void)) {
+            return Err(ShaderBridgeError::UnsupportedDxil(
+                "mismatched function call signature in DXIL",
+            ));
+        }
+    } else if res_id == usize::MAX || !types_compatible(module, call_ty, helper_ret) {
+        return Err(ShaderBridgeError::UnsupportedDxil(
+            "mismatched function call signature in DXIL",
+        ));
+    }
+    if args.len() != helper_params.len() {
+        return Err(ShaderBridgeError::UnsupportedDxil(
+            "mismatched function call signature in DXIL",
+        ));
+    }
+    for (&arg, &param) in args.iter().zip(helper_params.iter()) {
+        let Some(&arg_ty) = caller.val_types.get(arg) else {
+            return Err(ShaderBridgeError::Malformed(
+                "missing call argument type in DXIL",
+            ));
+        };
+        if module.types.get(arg_ty).is_none() {
+            return Err(ShaderBridgeError::Malformed(
+                "missing DXIL type in callable signature",
+            ));
+        }
+        if !types_compatible(module, arg_ty, param) {
+            return Err(ShaderBridgeError::UnsupportedDxil(
+                "mismatched function call signature in DXIL",
+            ));
+        }
+    }
+    if !callable_type_supported(module, helper_ret, true)? {
+        return Err(ShaderBridgeError::UnsupportedDxil(
+            "unsupported function signature type in DXIL",
+        ));
+    }
+    for &param in &helper_params {
+        if !callable_type_supported(module, param, false)? {
+            return Err(ShaderBridgeError::UnsupportedDxil(
+                "unsupported function signature type in DXIL",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_function(module: &DxilModule, idx: usize) -> Result<Vec<usize>, ShaderBridgeError> {
+    let f = module
+        .functions
+        .get(idx)
+        .ok_or(ShaderBridgeError::Malformed("DXIL unresolved callee"))?;
+    let (ret_ty, params, vararg) = llvm_function_type(module, f.ty_id)?;
+    if vararg {
+        return Err(ShaderBridgeError::UnsupportedDxil(
+            "varargs function in DXIL",
+        ));
+    }
+    if f.blocks.is_empty() {
+        return Err(ShaderBridgeError::Malformed(
+            "DXIL defined function missing body block",
+        ));
+    }
+    let param_end =
+        module
+            .global_value_count
+            .checked_add(params.len())
+            .ok_or(ShaderBridgeError::Malformed(
+                "DXIL function value types missing",
+            ))?;
+    if f.val_types.len() < param_end {
+        return Err(ShaderBridgeError::Malformed(
+            "DXIL function value types missing",
+        ));
+    }
+    if module.types.get(ret_ty).is_none() {
+        return Err(ShaderBridgeError::Malformed(
+            "DXIL function type is invalid",
+        ));
+    }
+    let is_void = matches!(module.types.get(ret_ty), Some(LlvmType::Void));
+    let mut helper_targets = Vec::new();
+    for block in &f.blocks {
+        for inst in block {
+            match inst {
+                LlvmInst::Ret(opt) => {
+                    if is_void {
+                        if opt.is_some() {
+                            return Err(ShaderBridgeError::Malformed(
+                                "void DXIL function returns a value",
+                            ));
+                        }
+                    } else {
+                        let Some(v) = opt else {
+                            return Err(ShaderBridgeError::Malformed(
+                                "non-void DXIL function missing return value",
+                            ));
+                        };
+                        let Some(&vty) = f.val_types.get(*v) else {
+                            return Err(ShaderBridgeError::Malformed(
+                                "invalid DXIL return value type",
+                            ));
+                        };
+                        if !types_compatible(module, vty, ret_ty) {
+                            return Err(ShaderBridgeError::Malformed(
+                                "mismatched DXIL return value type",
+                            ));
+                        }
+                    }
+                }
+                LlvmInst::Call {
+                    res_id,
+                    ty,
+                    callee,
+                    args,
+                    fnty,
+                } => match classify_callee(module, f, *callee)? {
+                    CalleeClass::Intrinsic => {}
+                    CalleeClass::Helper(hidx) => {
+                        validate_helper_call(module, f, *res_id, *ty, *fnty, args, hidx)?;
+                        helper_targets.push(hidx);
+                    }
+                },
+                _ => {}
+            }
+        }
+    }
+    Ok(helper_targets)
+}
+
+fn validate_reachable_functions(
+    module: &DxilModule,
+    entry_idx: usize,
+) -> Result<(), ShaderBridgeError> {
+    let n = module.functions.len();
+    if entry_idx >= n {
+        return Err(ShaderBridgeError::Malformed(
+            "DXIL module missing entry function",
+        ));
+    }
+    let mut state = vec![0u8; n];
+    state[entry_idx] = 1;
+    let targets = validate_function(module, entry_idx)?;
+    let mut frames: Vec<(usize, Vec<usize>, usize)> = vec![(entry_idx, targets, 0)];
+    while !frames.is_empty() {
+        let Some(frame) = frames.last_mut() else {
+            break;
+        };
+        let (idx, next) = if frame.2 < frame.1.len() {
+            let target = frame.1[frame.2];
+            frame.2 += 1;
+            (frame.0, Some(target))
+        } else {
+            (frame.0, None)
+        };
+        match next {
+            Some(target) => {
+                if target >= n {
+                    return Err(ShaderBridgeError::Malformed("DXIL unresolved callee"));
+                }
+                match state[target] {
+                    0 => {
+                        let child_targets = validate_function(module, target)?;
+                        state[target] = 1;
+                        frames.push((target, child_targets, 0));
+                    }
+                    1 => {
+                        return Err(ShaderBridgeError::UnsupportedDxil(
+                            "recursive or cyclic function call graph in DXIL",
+                        ));
+                    }
+                    2 => {}
+                    _ => {
+                        return Err(ShaderBridgeError::Malformed(
+                            "invalid DXIL call graph state",
+                        ));
+                    }
+                }
+            }
+            None => {
+                state[idx] = 2;
+                frames.pop();
+            }
+        }
+    }
+    Ok(())
+}
+
+fn remap_helper_value(
+    v: usize,
+    global_value_count: usize,
+    value_map: &HashMap<usize, usize>,
+) -> Result<usize, ShaderBridgeError> {
+    if v < global_value_count {
+        Ok(v)
+    } else {
+        value_map
+            .get(&v)
+            .copied()
+            .ok_or(ShaderBridgeError::Malformed(
+                "unresolved helper value in DXIL",
+            ))
+    }
+}
+
+fn remap_helper_result(
+    res_id: usize,
+    value_map: &HashMap<usize, usize>,
+) -> Result<usize, ShaderBridgeError> {
+    value_map
+        .get(&res_id)
+        .copied()
+        .ok_or(ShaderBridgeError::Malformed(
+            "unresolved helper value in DXIL",
+        ))
+}
+
+fn remap_helper_const(
+    c: &LlvmConst,
+    global_value_count: usize,
+    value_map: &HashMap<usize, usize>,
+) -> Result<LlvmConst, ShaderBridgeError> {
+    let map_val = |v: usize| -> Result<usize, ShaderBridgeError> {
+        if v < global_value_count {
+            Ok(v)
+        } else {
+            value_map
+                .get(&v)
+                .copied()
+                .ok_or(ShaderBridgeError::Malformed(
+                    "unresolved helper constant reference",
+                ))
+        }
+    };
+    Ok(match c {
+        LlvmConst::Null(ty) => LlvmConst::Null(*ty),
+        LlvmConst::Undef(ty) => LlvmConst::Undef(*ty),
+        LlvmConst::Int(ty, v) => LlvmConst::Int(*ty, *v),
+        LlvmConst::Float(bits) => LlvmConst::Float(*bits),
+        LlvmConst::Data(words) => LlvmConst::Data(words.clone()),
+        LlvmConst::Aggregate(elems) => {
+            let mut mapped = Vec::with_capacity(elems.len());
+            for &v in elems {
+                mapped.push(map_val(v)?);
+            }
+            LlvmConst::Aggregate(mapped)
+        }
+        LlvmConst::CeGep { ptr, indices } => {
+            let mut mapped = Vec::with_capacity(indices.len());
+            for &v in indices {
+                mapped.push(map_val(v)?);
+            }
+            LlvmConst::CeGep {
+                ptr: map_val(*ptr)?,
+                indices: mapped,
+            }
+        }
+    })
+}
+
+fn instruction_result_id(inst: &LlvmInst) -> Option<usize> {
+    match inst {
+        LlvmInst::BinOp { res_id, .. }
+        | LlvmInst::Cast { res_id, .. }
+        | LlvmInst::Cmp { res_id, .. }
+        | LlvmInst::Select { res_id, .. }
+        | LlvmInst::ExtractVal { res_id, .. }
+        | LlvmInst::Gep { res_id, .. }
+        | LlvmInst::Load { res_id, .. }
+        | LlvmInst::Phi { res_id, .. } => Some(*res_id),
+        LlvmInst::Call { res_id, .. } if *res_id != usize::MAX => Some(*res_id),
+        _ => None,
+    }
+}
+
+fn substitute_value_in_inst(inst: &mut LlvmInst, from: usize, to: usize) {
+    let replace = |v: &mut usize| {
+        if *v == from {
+            *v = to;
+        }
+    };
+    match inst {
+        LlvmInst::BinOp { lhs, rhs, .. } => {
+            replace(lhs);
+            replace(rhs);
+        }
+        LlvmInst::Cast { val, .. } => replace(val),
+        LlvmInst::Cmp { lhs, rhs, .. } => {
+            replace(lhs);
+            replace(rhs);
+        }
+        LlvmInst::Select {
+            cond, t_val, f_val, ..
+        } => {
+            replace(cond);
+            replace(t_val);
+            replace(f_val);
+        }
+        LlvmInst::ExtractVal { agg, .. } => replace(agg),
+        LlvmInst::Gep { ptr, indices, .. } => {
+            replace(ptr);
+            for idx in indices {
+                replace(idx);
+            }
+        }
+        LlvmInst::Load { ptr, .. } => replace(ptr),
+        LlvmInst::Store { ptr, val } => {
+            replace(ptr);
+            replace(val);
+        }
+        LlvmInst::Call { callee, args, .. } => {
+            replace(callee);
+            for arg in args {
+                replace(arg);
+            }
+        }
+        LlvmInst::Phi { incoming, .. } => {
+            for (v, _) in incoming {
+                replace(v);
+            }
+        }
+        LlvmInst::Br { .. } | LlvmInst::Unreachable | LlvmInst::UnsupportedSwitch => {}
+        LlvmInst::BrCond { cond, .. } => replace(cond),
+        LlvmInst::Ret(opt) => {
+            if let Some(v) = opt {
+                replace(v);
+            }
+        }
+    }
+}
+
+fn substitute_value(func: &mut LlvmFunction, from: usize, to: usize) {
+    for block in &mut func.blocks {
+        for inst in block {
+            substitute_value_in_inst(inst, from, to);
+        }
+    }
+}
+
+fn check_return_value_type(
+    module: &DxilModule,
+    func: &LlvmFunction,
+    ret_val: usize,
+    call_ty: usize,
+) -> Result<(), ShaderBridgeError> {
+    let Some(&ret_ty) = func.val_types.get(ret_val) else {
+        return Err(ShaderBridgeError::Malformed(
+            "unresolved helper value in DXIL",
+        ));
+    };
+    if !types_compatible(module, ret_ty, call_ty) {
+        return Err(ShaderBridgeError::UnsupportedDxil(
+            "mismatched function call signature in DXIL",
+        ));
+    }
+    Ok(())
+}
+
+fn inline_entry_calls(module: &DxilModule) -> Result<LlvmFunction, ShaderBridgeError> {
+    let entry = module.entry_function().ok_or(ShaderBridgeError::Malformed(
+        "DXIL module missing entry function",
+    ))?;
+    if entry.is_proto || entry.blocks.is_empty() {
+        return Err(ShaderBridgeError::Malformed(
+            "DXIL entry function has no body",
+        ));
+    }
+    let (entry_ret, entry_params, entry_vararg) = llvm_function_type(module, entry.ty_id)?;
+    if entry_vararg {
+        return Err(ShaderBridgeError::UnsupportedDxil(
+            "varargs function in DXIL",
+        ));
+    }
+    if !matches!(module.types.get(entry_ret), Some(LlvmType::Void)) {
+        return Err(ShaderBridgeError::UnsupportedDxil(
+            "non-void entry return in DXIL",
+        ));
+    }
+    if !entry_params.is_empty() {
+        return Err(ShaderBridgeError::UnsupportedDxil(
+            "entry function parameters are not supported in DXIL",
+        ));
+    }
+    let entry_idx = module
+        .function_index(entry.val_id)
+        .ok_or(ShaderBridgeError::Malformed(
+            "DXIL module missing entry function",
+        ))?;
+    validate_reachable_functions(module, entry_idx)?;
+
+    let mut func = entry.clone();
+    let global_count = module.global_value_count;
+    let mut total_insts: usize = func.blocks.iter().map(Vec::len).sum();
+    let mut scan_bb = 0usize;
+
+    loop {
+        let mut found: Option<(usize, usize, usize)> = None;
+        'search: for b in scan_bb..func.blocks.len() {
+            for (i, inst) in func.blocks[b].iter().enumerate() {
+                if let LlvmInst::Call { callee, .. } = inst
+                    && let CalleeClass::Helper(h) = classify_callee(module, &func, *callee)?
+                {
+                    found = Some((b, i, h));
+                    break 'search;
+                }
+            }
+        }
+        let Some((bb, ii, helper_idx)) = found else {
+            break;
+        };
+        scan_bb = bb;
+        let (res_id, call_ty, args) = match &func.blocks[bb][ii] {
+            LlvmInst::Call {
+                res_id, ty, args, ..
+            } => (*res_id, *ty, args.clone()),
+            _ => {
+                return Err(ShaderBridgeError::Malformed("DXIL inlining call missing"));
+            }
+        };
+        let helper = &module.functions[helper_idx];
+        let (helper_ret, helper_params, helper_vararg) = llvm_function_type(module, helper.ty_id)?;
+        if helper_vararg {
+            return Err(ShaderBridgeError::UnsupportedDxil(
+                "varargs function call in DXIL",
+            ));
+        }
+        if args.len() != helper_params.len() {
+            return Err(ShaderBridgeError::UnsupportedDxil(
+                "mismatched function call signature in DXIL",
+            ));
+        }
+        if helper.blocks.is_empty() {
+            return Err(ShaderBridgeError::Malformed(
+                "DXIL defined function missing body block",
+            ));
+        }
+        if helper.blocks.iter().any(|b| {
+            !matches!(
+                b.last(),
+                Some(
+                    LlvmInst::Br { .. }
+                        | LlvmInst::BrCond { .. }
+                        | LlvmInst::Ret(_)
+                        | LlvmInst::Unreachable
+                        | LlvmInst::UnsupportedSwitch
+                )
+            )
+        }) {
+            return Err(ShaderBridgeError::Malformed(
+                "DXIL helper block missing terminator",
+            ));
+        }
+        if !types_compatible(module, call_ty, helper_ret) {
+            return Err(ShaderBridgeError::UnsupportedDxil(
+                "mismatched function call signature in DXIL",
+            ));
+        }
+        let helper_insts: usize = helper.blocks.iter().map(Vec::len).sum();
+        let helper_ret_blocks = helper
+            .blocks
+            .iter()
+            .filter(|b| matches!(b.last(), Some(LlvmInst::Ret(_))))
+            .count();
+        let added_phi = usize::from(res_id != usize::MAX && helper_ret_blocks >= 2);
+        let added_insts = helper_insts.saturating_add(added_phi);
+        inline_budget_check(
+            total_insts,
+            added_insts,
+            func.blocks.len(),
+            1usize.saturating_add(helper.blocks.len()),
+        )?;
+
+        let old_block_count = func.blocks.len();
+        let cont_bb = old_block_count;
+        let helper_entry = old_block_count + 1;
+        let suffix = func.blocks[bb].split_off(ii + 1);
+        let removed = func.blocks[bb]
+            .pop()
+            .ok_or(ShaderBridgeError::Malformed("DXIL inlining call missing"))?;
+        if !matches!(removed, LlvmInst::Call { .. }) {
+            return Err(ShaderBridgeError::Malformed("DXIL inlining call missing"));
+        }
+        func.blocks.push(suffix);
+        func.blocks[bb].push(LlvmInst::Br { dest: helper_entry });
+        for block in func.blocks.iter_mut() {
+            for inst in block.iter_mut() {
+                if let LlvmInst::Phi { incoming, .. } = inst {
+                    for (_, pred) in incoming.iter_mut() {
+                        if *pred == bb {
+                            *pred = cont_bb;
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut value_map: HashMap<usize, usize> = HashMap::new();
+        let param_end =
+            global_count
+                .checked_add(helper_params.len())
+                .ok_or(ShaderBridgeError::Malformed(
+                    "DXIL helper value types missing",
+                ))?;
+        if helper.val_types.len() < param_end {
+            return Err(ShaderBridgeError::Malformed(
+                "DXIL helper value types missing",
+            ));
+        }
+        for (pi, &arg) in args.iter().enumerate() {
+            value_map.insert(global_count + pi, arg);
+        }
+        let mut const_ids: Vec<usize> = helper.consts.keys().copied().collect();
+        const_ids.sort_unstable();
+        for &old_id in &const_ids {
+            if old_id < param_end {
+                return Err(ShaderBridgeError::Malformed(
+                    "invalid helper constant value ID in DXIL",
+                ));
+            }
+            let Some(&old_ty) = helper.val_types.get(old_id) else {
+                return Err(ShaderBridgeError::Malformed(
+                    "DXIL helper value types missing",
+                ));
+            };
+            let new_id = func.val_types.len();
+            func.val_types.push(old_ty);
+            if value_map.insert(old_id, new_id).is_some() {
+                return Err(ShaderBridgeError::Malformed(
+                    "duplicate helper value mapping in DXIL",
+                ));
+            }
+        }
+        for old_block in &helper.blocks {
+            for inst in old_block {
+                let Some(old_res) = instruction_result_id(inst) else {
+                    continue;
+                };
+                if old_res < param_end {
+                    return Err(ShaderBridgeError::Malformed(
+                        "invalid helper result value ID in DXIL",
+                    ));
+                }
+                let Some(&old_ty) = helper.val_types.get(old_res) else {
+                    return Err(ShaderBridgeError::Malformed(
+                        "DXIL helper value types missing",
+                    ));
+                };
+                let new_id = func.val_types.len();
+                func.val_types.push(old_ty);
+                if value_map.insert(old_res, new_id).is_some() {
+                    return Err(ShaderBridgeError::Malformed(
+                        "duplicate helper value mapping in DXIL",
+                    ));
+                }
+            }
+        }
+        for &old_id in &const_ids {
+            let new_id = *value_map.get(&old_id).ok_or(ShaderBridgeError::Malformed(
+                "unresolved helper value in DXIL",
+            ))?;
+            let old_c = helper
+                .consts
+                .get(&old_id)
+                .ok_or(ShaderBridgeError::Malformed(
+                    "unresolved helper constant in DXIL",
+                ))?;
+            let new_c = remap_helper_const(old_c, global_count, &value_map)?;
+            func.consts.insert(new_id, new_c);
+        }
+
+        let block_map: Vec<usize> = (0..helper.blocks.len()).map(|j| helper_entry + j).collect();
+        func.blocks
+            .resize_with(helper_entry + helper.blocks.len(), Vec::new);
+        let mut return_blocks: Vec<(usize, usize)> = Vec::new();
+        for (j, old_block) in helper.blocks.iter().enumerate() {
+            let new_bb = helper_entry + j;
+            let mut cloned = Vec::with_capacity(old_block.len());
+            for (inst_idx, inst) in old_block.iter().enumerate() {
+                let remap_v = |v: usize| -> Result<usize, ShaderBridgeError> {
+                    remap_helper_value(v, global_count, &value_map)
+                };
+                let remap_b = |b: usize| -> Result<usize, ShaderBridgeError> {
+                    block_map
+                        .get(b)
+                        .copied()
+                        .ok_or(ShaderBridgeError::Malformed(
+                            "invalid helper block target in DXIL",
+                        ))
+                };
+                match inst {
+                    LlvmInst::Ret(opt) => {
+                        if inst_idx + 1 != old_block.len() {
+                            return Err(ShaderBridgeError::Malformed(
+                                "instruction after terminator in DXIL block",
+                            ));
+                        }
+                        if let Some(v) = opt {
+                            return_blocks.push((new_bb, remap_v(*v)?));
+                        }
+                        cloned.push(LlvmInst::Br { dest: cont_bb });
+                    }
+                    LlvmInst::BinOp {
+                        res_id,
+                        ty,
+                        lhs,
+                        rhs,
+                        opcode,
+                    } => cloned.push(LlvmInst::BinOp {
+                        res_id: remap_helper_result(*res_id, &value_map)?,
+                        ty: *ty,
+                        lhs: remap_v(*lhs)?,
+                        rhs: remap_v(*rhs)?,
+                        opcode: *opcode,
+                    }),
+                    LlvmInst::Cast {
+                        res_id,
+                        ty,
+                        val,
+                        opcode,
+                    } => cloned.push(LlvmInst::Cast {
+                        res_id: remap_helper_result(*res_id, &value_map)?,
+                        ty: *ty,
+                        val: remap_v(*val)?,
+                        opcode: *opcode,
+                    }),
+                    LlvmInst::Cmp {
+                        res_id,
+                        lhs,
+                        rhs,
+                        pred,
+                    } => cloned.push(LlvmInst::Cmp {
+                        res_id: remap_helper_result(*res_id, &value_map)?,
+                        lhs: remap_v(*lhs)?,
+                        rhs: remap_v(*rhs)?,
+                        pred: *pred,
+                    }),
+                    LlvmInst::Select {
+                        res_id,
+                        ty,
+                        cond,
+                        t_val,
+                        f_val,
+                    } => cloned.push(LlvmInst::Select {
+                        res_id: remap_helper_result(*res_id, &value_map)?,
+                        ty: *ty,
+                        cond: remap_v(*cond)?,
+                        t_val: remap_v(*t_val)?,
+                        f_val: remap_v(*f_val)?,
+                    }),
+                    LlvmInst::ExtractVal { res_id, agg, idx } => {
+                        cloned.push(LlvmInst::ExtractVal {
+                            res_id: remap_helper_result(*res_id, &value_map)?,
+                            agg: remap_v(*agg)?,
+                            idx: *idx,
+                        });
+                    }
+                    LlvmInst::Gep {
+                        res_id,
+                        ptr,
+                        indices,
+                    } => {
+                        let mut new_indices = Vec::with_capacity(indices.len());
+                        for &idx in indices {
+                            new_indices.push(remap_v(idx)?);
+                        }
+                        cloned.push(LlvmInst::Gep {
+                            res_id: remap_helper_result(*res_id, &value_map)?,
+                            ptr: remap_v(*ptr)?,
+                            indices: new_indices,
+                        });
+                    }
+                    LlvmInst::Load { res_id, ty, ptr } => cloned.push(LlvmInst::Load {
+                        res_id: remap_helper_result(*res_id, &value_map)?,
+                        ty: *ty,
+                        ptr: remap_v(*ptr)?,
+                    }),
+                    LlvmInst::Store { ptr, val } => cloned.push(LlvmInst::Store {
+                        ptr: remap_v(*ptr)?,
+                        val: remap_v(*val)?,
+                    }),
+                    LlvmInst::Call {
+                        res_id,
+                        ty,
+                        callee,
+                        args,
+                        fnty,
+                    } => {
+                        let new_res = if *res_id == usize::MAX {
+                            usize::MAX
+                        } else {
+                            remap_helper_result(*res_id, &value_map)?
+                        };
+                        let mut new_args = Vec::with_capacity(args.len());
+                        for &arg in args {
+                            new_args.push(remap_v(arg)?);
+                        }
+                        cloned.push(LlvmInst::Call {
+                            res_id: new_res,
+                            ty: *ty,
+                            callee: remap_v(*callee)?,
+                            args: new_args,
+                            fnty: *fnty,
+                        });
+                    }
+                    LlvmInst::Phi {
+                        res_id,
+                        ty,
+                        incoming,
+                    } => {
+                        let mut new_incoming = Vec::with_capacity(incoming.len());
+                        for &(v, pred) in incoming {
+                            new_incoming.push((remap_v(v)?, remap_b(pred)?));
+                        }
+                        cloned.push(LlvmInst::Phi {
+                            res_id: remap_helper_result(*res_id, &value_map)?,
+                            ty: *ty,
+                            incoming: new_incoming,
+                        });
+                    }
+                    LlvmInst::Br { dest } => {
+                        cloned.push(LlvmInst::Br {
+                            dest: remap_b(*dest)?,
+                        });
+                    }
+                    LlvmInst::BrCond {
+                        cond,
+                        true_bb,
+                        false_bb,
+                    } => cloned.push(LlvmInst::BrCond {
+                        cond: remap_v(*cond)?,
+                        true_bb: remap_b(*true_bb)?,
+                        false_bb: remap_b(*false_bb)?,
+                    }),
+                    LlvmInst::Unreachable => cloned.push(LlvmInst::Unreachable),
+                    LlvmInst::UnsupportedSwitch => cloned.push(LlvmInst::UnsupportedSwitch),
+                }
+            }
+            func.blocks[new_bb] = cloned;
+        }
+
+        if res_id != usize::MAX {
+            if return_blocks.len() == 1 {
+                let (_, ret_val) = return_blocks[0];
+                if ret_val == res_id {
+                    return Err(ShaderBridgeError::Malformed(
+                        "unresolved helper value in DXIL",
+                    ));
+                }
+                check_return_value_type(module, &func, ret_val, call_ty)?;
+                substitute_value(&mut func, res_id, ret_val);
+            } else if return_blocks.len() >= 2 {
+                let scalar = matches!(
+                    module.types.get(call_ty),
+                    Some(LlvmType::Float)
+                        | Some(LlvmType::Half)
+                        | Some(LlvmType::Double)
+                        | Some(LlvmType::Integer(_))
+                );
+                if !scalar {
+                    return Err(ShaderBridgeError::UnsupportedDxil(
+                        "multi-return non-scalar helper call in DXIL",
+                    ));
+                }
+                let mut incoming = Vec::with_capacity(return_blocks.len());
+                let mut seen_blocks = std::collections::HashSet::new();
+                for &(ret_bb, ret_val) in &return_blocks {
+                    if !seen_blocks.insert(ret_bb) {
+                        continue;
+                    }
+                    check_return_value_type(module, &func, ret_val, call_ty)?;
+                    incoming.push((ret_val, ret_bb));
+                }
+                func.blocks[cont_bb].insert(
+                    0,
+                    LlvmInst::Phi {
+                        res_id,
+                        ty: call_ty,
+                        incoming,
+                    },
+                );
+            }
+        }
+        total_insts = total_insts.saturating_add(added_insts);
+    }
+
+    for inst in func.all_insts() {
+        if let LlvmInst::Call { callee, .. } = inst
+            && let CalleeClass::Helper(_) = classify_callee(module, &func, *callee)?
+        {
+            return Err(ShaderBridgeError::Malformed(
+                "unresolved non-dx.op call after inlining",
+            ));
+        }
+    }
+    Ok(func)
 }
 
 /// Compile a raw DXBC container containing a `DXIL` chunk into SPIR-V 1.6 words.
@@ -1635,7 +3111,8 @@ pub(crate) fn compile_dxil_to_spirv_with_container(
         ));
     }
     let module = parse_dxil_bitcode(header, bitcode)?;
-    emit_dxil_spirv(container, &module, root_sig)
+    let inlined = inline_entry_calls(&module)?;
+    emit_dxil_spirv(container, &module, &inlined, root_sig)
 }
 
 #[derive(Clone, Copy)]
@@ -1989,15 +3466,9 @@ impl DxilCfg {
 fn emit_dxil_spirv(
     container: &DxbcContainer<'_>,
     module: &DxilModule,
+    func: &LlvmFunction,
     root_sig: Option<&NyrsRootSignature>,
 ) -> Result<Vec<u32>, ShaderBridgeError> {
-    let func = module
-        .entry_func
-        .as_ref()
-        .ok_or(ShaderBridgeError::Malformed(
-            "DXIL module missing entry function",
-        ))?;
-
     let mut b = SpvBuilder::new();
     let mut emitted_caps: std::collections::HashSet<u32> = std::collections::HashSet::new();
     let mut ensure_cap = |b: &mut SpvBuilder, cap: u32| {
@@ -2126,11 +3597,7 @@ fn emit_dxil_spirv(
 
     for inst in func.all_insts() {
         if let LlvmInst::Call { callee, args, .. } = inst {
-            let cname = module
-                .func_names
-                .get(callee)
-                .map(String::as_str)
-                .unwrap_or("");
+            let cname = module.function_name(*callee).unwrap_or("");
             if cname.starts_with("dx.op.") {
                 let dxop = args
                     .first()
@@ -3893,15 +5360,12 @@ fn emit_dxil_spirv(
                     ty,
                     callee,
                     args,
+                    ..
                 } => {
-                    let cname = module
-                        .func_names
-                        .get(callee)
-                        .map(String::as_str)
-                        .unwrap_or("");
+                    let cname = module.function_name(*callee).unwrap_or("");
                     if !cname.starts_with("dx.op.") {
-                        return Err(ShaderBridgeError::UnsupportedDxil(
-                            "non-dx.op function call in DXIL",
+                        return Err(ShaderBridgeError::Malformed(
+                            "unresolved non-dx.op call after inlining",
                         ));
                     }
                     let dxop = args
@@ -5660,7 +7124,12 @@ fn emit_dxil_spirv(
                         "switch control flow is not supported in DXIL",
                     ));
                 }
-                LlvmInst::Ret => {
+                LlvmInst::Ret(ret_val) => {
+                    if ret_val.is_some() {
+                        return Err(ShaderBridgeError::UnsupportedDxil(
+                            "non-void entry return in DXIL",
+                        ));
+                    }
                     SpvBuilder::emit(&mut bb_term[bb], OP_RETURN, &[]);
                     terminated = true;
                 }
@@ -5789,4 +7258,537 @@ fn emit_dxil_spirv(
 
     let _ = (OP_F_NEGATE, ptr_in_f32);
     Ok(b.finish(use_psb64))
+}
+
+#[cfg(test)]
+mod dxil_unit_tests {
+    use super::*;
+
+    fn dummy_header() -> DxilProgramHeader {
+        DxilProgramHeader {
+            stage: ShaderStage::Compute,
+            major: 6,
+            minor: 0,
+            size_in_uint32: 0,
+            dxil_magic: DXIL_MAGIC,
+            dxil_version: 0,
+            bitcode_offset: 0,
+            bitcode_size: 0,
+        }
+    }
+
+    fn func(
+        val_id: usize,
+        ty_id: usize,
+        blocks: Vec<Vec<LlvmInst>>,
+        val_types: Vec<usize>,
+        consts: HashMap<usize, LlvmConst>,
+        name: &str,
+    ) -> LlvmFunction {
+        LlvmFunction {
+            name: Some(name.to_string()),
+            ty_id,
+            is_proto: false,
+            val_id,
+            blocks,
+            cur_bb: 0,
+            val_types,
+            consts,
+        }
+    }
+
+    fn module(
+        types: Vec<LlvmType>,
+        functions: Vec<LlvmFunction>,
+        global_value_count: usize,
+        global_consts: HashMap<usize, LlvmConst>,
+        entry_val: Option<usize>,
+    ) -> DxilModule {
+        let mut function_by_val = HashMap::new();
+        for (idx, f) in functions.iter().enumerate() {
+            function_by_val.insert(f.val_id, idx);
+        }
+        DxilModule {
+            header: dummy_header(),
+            thread_group: [1, 1, 1],
+            resources: Vec::new(),
+            types,
+            global_consts,
+            global_vars: HashMap::new(),
+            global_var_metas: HashMap::new(),
+            aliases: HashMap::new(),
+            value_names: HashMap::new(),
+            global_value_count,
+            functions,
+            function_by_val,
+            entry_val,
+        }
+    }
+
+    fn fn_type(ret: usize, params: &[usize]) -> LlvmType {
+        LlvmType::Function {
+            ret,
+            params: params.to_vec(),
+            vararg: false,
+        }
+    }
+
+    #[test]
+    fn inliner_remaps_helper_values_constants_and_dense_val_types() {
+        let types = vec![
+            LlvmType::Void,
+            LlvmType::Integer(32),
+            fn_type(1, &[1]),
+            fn_type(0, &[]),
+        ];
+        let mut global_consts = HashMap::new();
+        global_consts.insert(2, LlvmConst::Int(1, 0));
+        global_consts.insert(3, LlvmConst::Int(1, 1));
+
+        let entry = func(
+            0,
+            3,
+            vec![vec![
+                LlvmInst::Call {
+                    res_id: 4,
+                    ty: 1,
+                    callee: 1,
+                    args: vec![3],
+                    fnty: None,
+                },
+                LlvmInst::Call {
+                    res_id: 5,
+                    ty: 1,
+                    callee: 1,
+                    args: vec![4],
+                    fnty: None,
+                },
+                LlvmInst::Ret(None),
+            ]],
+            vec![3, 2, 1, 1, 1, 1],
+            HashMap::new(),
+            "main",
+        );
+        let mut helper_consts = HashMap::new();
+        helper_consts.insert(5, LlvmConst::Aggregate(vec![2, 7, 4]));
+        helper_consts.insert(
+            6,
+            LlvmConst::CeGep {
+                ptr: 2,
+                indices: vec![3, 7],
+            },
+        );
+        helper_consts.insert(7, LlvmConst::Int(1, 1));
+        let helper = func(
+            1,
+            2,
+            vec![vec![
+                LlvmInst::BinOp {
+                    res_id: 8,
+                    ty: 1,
+                    lhs: 4,
+                    rhs: 7,
+                    opcode: 0,
+                },
+                LlvmInst::Ret(Some(8)),
+            ]],
+            vec![3, 2, 1, 1, 1, 1, 1, 1, 1],
+            helper_consts,
+            "helper_sum",
+        );
+        let m = module(types, vec![entry, helper], 4, global_consts, Some(0));
+        let inlined = inline_entry_calls(&m).expect("inline helper calls");
+
+        // Dense val_types length: 6 original entry IDs + two clones x (3 consts + 1 result).
+        assert_eq!(inlined.val_types.len(), 14);
+        assert!(inlined.val_types.iter().all(|&ty| ty < m.types.len()));
+        assert_eq!(inlined.consts.len(), 6);
+        assert_eq!(
+            inlined.consts.get(&6),
+            Some(&LlvmConst::Aggregate(vec![2, 8, 3]))
+        );
+        assert_eq!(
+            inlined.consts.get(&7),
+            Some(&LlvmConst::CeGep {
+                ptr: 2,
+                indices: vec![3, 8],
+            })
+        );
+        assert_eq!(inlined.consts.get(&8), Some(&LlvmConst::Int(1, 1)));
+        assert_eq!(
+            inlined.consts.get(&10),
+            Some(&LlvmConst::Aggregate(vec![2, 12, 9]))
+        );
+        assert_eq!(
+            inlined.consts.get(&11),
+            Some(&LlvmConst::CeGep {
+                ptr: 2,
+                indices: vec![3, 12],
+            })
+        );
+        assert_eq!(inlined.consts.get(&12), Some(&LlvmConst::Int(1, 1)));
+
+        let mut binops = Vec::new();
+        let mut has_call = false;
+        for inst in inlined.all_insts() {
+            match inst {
+                LlvmInst::BinOp {
+                    res_id,
+                    lhs,
+                    rhs,
+                    opcode,
+                    ..
+                } => binops.push((*res_id, *lhs, *rhs, *opcode)),
+                LlvmInst::Call { .. } => has_call = true,
+                _ => {}
+            }
+        }
+        assert!(!has_call, "all helper calls must be removed");
+        assert_eq!(binops, vec![(9, 3, 8, 0), (13, 9, 12, 0)]);
+        // Module-level globals and constants stay untouched below global_value_count.
+        assert_eq!(m.global_consts.len(), 2);
+        assert!(m.global_consts.contains_key(&2));
+        assert!(m.global_consts.contains_key(&3));
+    }
+
+    #[test]
+    fn helper_remap_rejects_unresolved_local_values() {
+        let mut map = HashMap::new();
+        map.insert(6usize, 10usize);
+        assert_eq!(
+            remap_helper_value(2, 4, &map).unwrap(),
+            2,
+            "module-global id must remain unchanged"
+        );
+        assert_eq!(remap_helper_value(6, 4, &map).unwrap(), 10);
+        match remap_helper_value(7, 4, &map).unwrap_err() {
+            ShaderBridgeError::Malformed(msg) => {
+                assert_eq!(msg, "unresolved helper value in DXIL");
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+        match remap_helper_result(9, &map).unwrap_err() {
+            ShaderBridgeError::Malformed(msg) => {
+                assert_eq!(msg, "unresolved helper value in DXIL");
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+        let bad_agg = LlvmConst::Aggregate(vec![2, 7]);
+        match remap_helper_const(&bad_agg, 4, &map).unwrap_err() {
+            ShaderBridgeError::Malformed(msg) => {
+                assert_eq!(msg, "unresolved helper constant reference");
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+        let bad_gep = LlvmConst::CeGep {
+            ptr: 7,
+            indices: vec![6],
+        };
+        assert!(matches!(
+            remap_helper_const(&bad_gep, 4, &map),
+            Err(ShaderBridgeError::Malformed(
+                "unresolved helper constant reference"
+            ))
+        ));
+        let good_gep = LlvmConst::CeGep {
+            ptr: 2,
+            indices: vec![3, 6],
+        };
+        assert_eq!(
+            remap_helper_const(&good_gep, 4, &map).unwrap(),
+            LlvmConst::CeGep {
+                ptr: 2,
+                indices: vec![3, 10],
+            }
+        );
+    }
+
+    #[test]
+    fn inliner_rewrites_split_block_phi_predecessors_and_substitutes_single_return() {
+        let types = vec![
+            LlvmType::Void,
+            LlvmType::Integer(32),
+            fn_type(1, &[]),
+            fn_type(0, &[]),
+        ];
+        let mut global_consts = HashMap::new();
+        global_consts.insert(2, LlvmConst::Int(1, 0));
+        let entry = func(
+            0,
+            3,
+            vec![
+                vec![
+                    LlvmInst::Phi {
+                        res_id: 3,
+                        ty: 1,
+                        incoming: vec![(2, 0)],
+                    },
+                    LlvmInst::Call {
+                        res_id: 4,
+                        ty: 1,
+                        callee: 1,
+                        args: Vec::new(),
+                        fnty: None,
+                    },
+                    LlvmInst::Ret(None),
+                ],
+                vec![
+                    LlvmInst::Phi {
+                        res_id: 5,
+                        ty: 1,
+                        incoming: vec![(4, 0)],
+                    },
+                    LlvmInst::Ret(None),
+                ],
+            ],
+            vec![3, 2, 1, 1, 1, 1],
+            HashMap::new(),
+            "main",
+        );
+        let helper = func(
+            1,
+            2,
+            vec![vec![LlvmInst::Ret(Some(2))]],
+            vec![3, 2, 1],
+            HashMap::new(),
+            "helper_const",
+        );
+        let m = module(types, vec![entry, helper], 3, global_consts, Some(0));
+        let inlined = inline_entry_calls(&m).expect("inline single-return helper");
+        // Original blocks: 0 (split), 1 (successor). New: cont_bb=2, helper_entry=3.
+        assert_eq!(inlined.blocks.len(), 4);
+        assert!(matches!(
+            inlined.blocks[0].last(),
+            Some(LlvmInst::Br { dest: 3 })
+        ));
+        match &inlined.blocks[0][0] {
+            LlvmInst::Phi { incoming, .. } => assert_eq!(incoming, &vec![(2, 2)]),
+            other => panic!("expected phi in split block, got {other:?}"),
+        }
+        match &inlined.blocks[1][0] {
+            LlvmInst::Phi { incoming, .. } => {
+                assert_eq!(incoming, &vec![(2, 2)], "successor phi value/pred remapped")
+            }
+            other => panic!("expected phi in successor block, got {other:?}"),
+        }
+        assert!(matches!(
+            inlined.blocks[2].as_slice(),
+            [LlvmInst::Ret(None)]
+        ));
+        assert!(matches!(
+            inlined.blocks[3].as_slice(),
+            [LlvmInst::Br { dest: 2 }]
+        ));
+    }
+
+    #[test]
+    fn inliner_binds_multi_return_scalar_with_continuation_phi_edges() {
+        let types = vec![
+            LlvmType::Void,
+            LlvmType::Integer(32),
+            fn_type(1, &[]),
+            fn_type(0, &[]),
+        ];
+        let mut global_consts = HashMap::new();
+        global_consts.insert(2, LlvmConst::Int(1, 0));
+        let entry = func(
+            0,
+            3,
+            vec![vec![
+                LlvmInst::Call {
+                    res_id: 3,
+                    ty: 1,
+                    callee: 1,
+                    args: Vec::new(),
+                    fnty: None,
+                },
+                LlvmInst::Ret(None),
+            ]],
+            vec![3, 2, 1, 1],
+            HashMap::new(),
+            "main",
+        );
+        let helper = func(
+            1,
+            2,
+            vec![vec![LlvmInst::Ret(Some(2))], vec![LlvmInst::Ret(Some(2))]],
+            vec![3, 2, 1],
+            HashMap::new(),
+            "helper_branch",
+        );
+        let m = module(types, vec![entry, helper], 3, global_consts, Some(0));
+        let inlined = inline_entry_calls(&m).expect("inline multi-return scalar helper");
+        // Blocks: 0 split entry (Br helper_entry=2), 1 cont_bb, 2/3 cloned return blocks.
+        assert_eq!(inlined.blocks.len(), 4);
+        assert!(matches!(
+            inlined.blocks[0].as_slice(),
+            [LlvmInst::Br { dest: 2 }]
+        ));
+        match inlined.blocks[1].as_slice() {
+            [
+                LlvmInst::Phi {
+                    res_id,
+                    ty,
+                    incoming,
+                },
+                LlvmInst::Ret(None),
+            ] => {
+                assert_eq!(*res_id, 3);
+                assert_eq!(*ty, 1);
+                assert_eq!(incoming, &vec![(2, 2), (2, 3)]);
+            }
+            other => panic!("expected continuation phi, got {other:?}"),
+        }
+        assert!(matches!(
+            inlined.blocks[2].as_slice(),
+            [LlvmInst::Br { dest: 1 }]
+        ));
+        assert!(matches!(
+            inlined.blocks[3].as_slice(),
+            [LlvmInst::Br { dest: 1 }]
+        ));
+    }
+
+    #[test]
+    fn inline_budget_check_enforces_static_limits() {
+        assert!(inline_budget_check(0, 0, 0, 0).is_ok());
+        assert!(inline_budget_check(MAX_INLINED_INSTRUCTIONS - 1, 1, 0, 0).is_ok());
+        assert!(matches!(
+            inline_budget_check(MAX_INLINED_INSTRUCTIONS, 1, 0, 0),
+            Err(ShaderBridgeError::UnsupportedDxil(
+                "DXIL inlining expansion limit exceeded"
+            ))
+        ));
+        assert!(matches!(
+            inline_budget_check(0, 0, MAX_INLINED_BLOCKS, 1),
+            Err(ShaderBridgeError::UnsupportedDxil(
+                "DXIL inlining expansion limit exceeded"
+            ))
+        ));
+        assert!(matches!(
+            inline_budget_check(usize::MAX, usize::MAX, usize::MAX, 1),
+            Err(ShaderBridgeError::UnsupportedDxil(
+                "DXIL inlining expansion limit exceeded"
+            ))
+        ));
+    }
+
+    #[test]
+    fn type_compatibility_is_bounded_on_cyclic_types() {
+        let types = vec![
+            LlvmType::Struct(vec![1]),
+            LlvmType::Struct(vec![0]),
+            LlvmType::Struct(vec![3]),
+            LlvmType::Struct(vec![2]),
+            LlvmType::Struct(vec![5, 6]),
+            LlvmType::Integer(32),
+            LlvmType::Integer(32),
+            LlvmType::Struct(vec![8, 9]),
+            LlvmType::Integer(32),
+            LlvmType::Float,
+        ];
+        let m = module(types, Vec::new(), 0, HashMap::new(), None);
+        assert!(types_compatible(&m, 0, 2), "isomorphic cyclic structs");
+        assert!(!types_compatible(&m, 0, 4), "cyclic vs non-cyclic structs");
+        assert!(!types_compatible(&m, 4, 7), "field type mismatch");
+        assert!(!types_compatible(&m, 0, 99), "missing type id");
+        assert!(types_compatible(&m, 0, 0), "identical type ids");
+        assert!(types_compatible(&m, 4, 4));
+    }
+
+    #[test]
+    fn reachable_function_validation_is_iterative_for_deep_chains_and_cycles() {
+        let depth = 12_000usize;
+        let types = vec![
+            LlvmType::Void,
+            LlvmType::Function {
+                ret: 0,
+                params: Vec::new(),
+                vararg: false,
+            },
+        ];
+        let mut functions = Vec::with_capacity(depth);
+        for i in 0..depth {
+            let mut insts = Vec::new();
+            if i + 1 < depth {
+                insts.push(LlvmInst::Call {
+                    res_id: usize::MAX,
+                    ty: 0,
+                    callee: i + 1,
+                    args: Vec::new(),
+                    fnty: None,
+                });
+            }
+            insts.push(LlvmInst::Ret(None));
+            functions.push(LlvmFunction {
+                name: Some(format!("f{i}")),
+                ty_id: 1,
+                is_proto: false,
+                val_id: i,
+                blocks: vec![insts],
+                cur_bb: 0,
+                val_types: vec![0; depth],
+                consts: HashMap::new(),
+            });
+        }
+        let m = module(types.clone(), functions, depth, HashMap::new(), Some(0));
+        validate_reachable_functions(&m, 0).expect("deep acyclic chain validates iteratively");
+
+        // Close the deep chain into a cycle: last helper calls entry again.
+        let mut cyclic = m.clone();
+        let last = cyclic.functions.last_mut().expect("last function");
+        last.blocks[0].insert(
+            0,
+            LlvmInst::Call {
+                res_id: usize::MAX,
+                ty: 0,
+                callee: 0,
+                args: Vec::new(),
+                fnty: None,
+            },
+        );
+        assert!(matches!(
+            validate_reachable_functions(&cyclic, 0),
+            Err(ShaderBridgeError::UnsupportedDxil(
+                "recursive or cyclic function call graph in DXIL"
+            ))
+        ));
+    }
+
+    #[test]
+    fn inliner_enforces_expansion_budget_on_actual_path() {
+        let types = vec![
+            LlvmType::Void,
+            LlvmType::Integer(32),
+            fn_type(1, &[]),
+            fn_type(0, &[]),
+        ];
+        let mut global_consts = HashMap::new();
+        global_consts.insert(2, LlvmConst::Int(1, 0));
+        let mut insts = Vec::with_capacity(MAX_INLINED_INSTRUCTIONS + 2);
+        insts.push(LlvmInst::Call {
+            res_id: 3,
+            ty: 1,
+            callee: 1,
+            args: Vec::new(),
+            fnty: None,
+        });
+        insts.resize(MAX_INLINED_INSTRUCTIONS + 2, LlvmInst::Unreachable);
+        let entry = func(0, 3, vec![insts], vec![3, 2, 1, 1], HashMap::new(), "main");
+        let helper = func(
+            1,
+            2,
+            vec![vec![LlvmInst::Ret(Some(2))]],
+            vec![3, 2, 1],
+            HashMap::new(),
+            "helper_const",
+        );
+        let m = module(types, vec![entry, helper], 3, global_consts, Some(0));
+        assert!(matches!(
+            inline_entry_calls(&m),
+            Err(ShaderBridgeError::UnsupportedDxil(
+                "DXIL inlining expansion limit exceeded"
+            ))
+        ));
+    }
 }
