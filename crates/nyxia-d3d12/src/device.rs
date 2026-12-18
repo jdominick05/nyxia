@@ -68,8 +68,8 @@ use crate::shader_cache::new_shader_cache_session;
 use crate::trace::{
     trace_create_reserved_resource2, trace_create_sampler2, trace_create_shader_cache_session,
     trace_device_slot, trace_open_existing_heap_from_address, trace_xbox_create_command_list,
-    trace_xbox_create_command_queue, trace_xbox_schedule_frame_event_x,
-    trace_xbox_set_frame_interval_x,
+    trace_xbox_create_command_queue, trace_xbox_create_placed_resource_x,
+    trace_xbox_schedule_frame_event_x, trace_xbox_set_frame_interval_x,
 };
 use crate::types::{
     D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_12_2, D3D_ROOT_SIGNATURE_VERSION_1_1,
@@ -649,7 +649,7 @@ impl ComImpl for DeviceState {
 pub type ID3D12Device = ComObject<ID3D12DeviceVtbl, DeviceState>;
 
 macro_rules! device_vtbl {
-    ($slot48:ident, $slot73:ident, $slot78:ident, $slot79:ident) => {
+    ($slot48:ident, $slot73:ident, $slot78:ident, $slot79:ident, $discovery:expr) => {
         ID3D12DeviceVtbl {
             unknown: unknown_vtbl::<ID3D12DeviceVtbl, DeviceState>(),
             get_private_data: stub_get_private_data,
@@ -731,7 +731,7 @@ macro_rules! device_vtbl {
             create_placed_resource2: dev_create_placed_resource2,
             create_reserved_resource2: $slot78,
             create_sampler2: $slot79,
-            xbox_discovery: crate::xbox_device::discovery_vtbl(),
+            xbox_discovery: $discovery,
         }
     };
 }
@@ -740,13 +740,15 @@ static DEVICE_VTBL: ID3D12DeviceVtbl = device_vtbl!(
     dev_open_existing_heap_from_address,
     dev_create_shader_cache_session,
     dev_create_reserved_resource2,
-    dev_create_sampler2
+    dev_create_sampler2,
+    crate::xbox_device::discovery_vtbl()
 );
 static XBOX_DEVICE_VTBL: ID3D12DeviceVtbl = device_vtbl!(
     dev_xbox_create_command_queue_x,
     dev_xbox_create_command_list_x,
     dev_xbox_set_frame_interval_x,
-    dev_xbox_schedule_frame_event_x
+    dev_xbox_schedule_frame_event_x,
+    crate::xbox_device::discovery_vtbl_xbox()
 );
 
 /// Create a new `ID3D12Device` COM object backed by `host`.
@@ -3179,6 +3181,163 @@ unsafe fn xbox_schedule_frame_event_x_inner(
         .xbox_frame_event_count
         .fetch_add(1, Ordering::Relaxed);
     S_OK
+}
+
+struct XboxCreatePlacedResourceXTrace {
+    desc: Option<D3D12_RESOURCE_DESC>,
+    riid: Option<GUID>,
+    capability_probe: bool,
+    backing: &'static str,
+}
+
+/// Console-origin device discovery slot 133 (`CreatePlacedResourceX`).
+///
+/// Public console call shape: `(this, D3D12_GPU_VIRTUAL_ADDRESS ResourceLocation,
+/// const D3D12_RESOURCE_DESC* pDesc, D3D12_RESOURCE_STATES InitialState,
+/// const D3D12_CLEAR_VALUE* pOptimizedClearValue, REFIID riid, void** ppvResource)`.
+/// Stack words are consumed through the widened [`crate::xbox_device::XboxDeviceExtensionFn`]
+/// signature; `pOptimizedClearValue` is observed only for presence.
+pub(crate) unsafe extern "win64" fn dev_xbox_create_placed_resource_x(
+    this: *mut c_void,
+    resource_location: usize,
+    p_desc: usize,
+    initial_state: usize,
+    p_optimized_clear_value: usize,
+    riid: usize,
+    ppv_resource: usize,
+) -> i32 {
+    let mut trace = XboxCreatePlacedResourceXTrace {
+        desc: None,
+        riid: None,
+        capability_probe: false,
+        backing: "none",
+    };
+    // SAFETY: Same pointer contract as this thunk; validation happens inside the inner helper.
+    let hr = unsafe {
+        xbox_create_placed_resource_x_inner(
+            this,
+            resource_location as u64,
+            p_desc as *const D3D12_RESOURCE_DESC,
+            initial_state as D3D12_RESOURCE_STATES,
+            p_optimized_clear_value as *const c_void,
+            riid as *const GUID,
+            ppv_resource as *mut *mut c_void,
+            &mut trace,
+        )
+    };
+    trace_xbox_create_placed_resource_x(
+        this,
+        resource_location as u64,
+        trace.desc,
+        initial_state as u32,
+        p_optimized_clear_value != 0,
+        trace.riid.as_ref(),
+        trace.capability_probe,
+        trace.backing,
+        hr,
+    );
+    hr
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn xbox_create_placed_resource_x_inner(
+    this: *mut c_void,
+    resource_location: u64,
+    p_desc: *const D3D12_RESOURCE_DESC,
+    initial_state: D3D12_RESOURCE_STATES,
+    _p_optimized_clear_value: *const c_void,
+    riid: *const GUID,
+    ppv_resource: *mut *mut c_void,
+    trace: &mut XboxCreatePlacedResourceXTrace,
+) -> HRESULT {
+    if !ppv_resource.is_null() {
+        if (ppv_resource as usize) % align_of::<*mut c_void>() != 0 {
+            return E_INVALIDARG;
+        }
+        // SAFETY: Non-null, aligned out pointer; zeroed once before validation.
+        unsafe { *ppv_resource = std::ptr::null_mut() };
+    }
+    if !is_active_device(this) {
+        return E_INVALIDARG;
+    }
+    // SAFETY: `is_active_device(this)` confirmed a live registered `ID3D12Device` pointer.
+    let Some(dev) = (unsafe { ID3D12Device::from_raw(this) }) else {
+        return E_INVALIDARG;
+    };
+    if dev.state.device_origin != DeviceOrigin::Xbox {
+        return E_INVALIDARG;
+    }
+    if resource_location == 0 || p_desc.is_null() {
+        return E_INVALIDARG;
+    }
+    // SAFETY: Non-null guest descriptor pointer; copied once with an unaligned read.
+    let rd = unsafe { std::ptr::read_unaligned(p_desc) };
+    trace.desc = Some(rd);
+    let gantry_desc = match d3d12_resource_desc_to_gantry(&rd, MemoryClass::Device, initial_state) {
+        Ok(desc) => desc,
+        Err(hr) => return hr,
+    };
+    if ppv_resource.is_null() {
+        trace.capability_probe = true;
+        return S_FALSE;
+    }
+    let riid_copy: Option<GUID> = if riid.is_null() {
+        None
+    } else {
+        // SAFETY: Caller passes a readable GUID when `riid` is non-null.
+        Some(unsafe { std::ptr::read_unaligned(riid) })
+    };
+    trace.riid = riid_copy;
+    let riid_ptr: *const GUID = match riid_copy.as_ref() {
+        Some(guid) => guid as *const GUID,
+        None => std::ptr::null(),
+    };
+    let (handle, gpu_address) = match gantry_desc {
+        GantryResourceDesc::Buffer(buf_desc) => {
+            let buf_id = match dev.state.host.create_buffer(&buf_desc) {
+                Ok(id) => id,
+                Err(GpuError::Unsupported(_)) => {
+                    trace.backing = "none";
+                    return E_NOTIMPL;
+                }
+                Err(_) => {
+                    trace.backing = "none";
+                    return E_FAIL;
+                }
+            };
+            dev.state
+                .buffer_addrs
+                .insert(resource_location, rd.width, buf_id);
+            trace.backing = "buffer";
+            (ResourceHandle::Buffer(buf_id), resource_location)
+        }
+        GantryResourceDesc::Texture(tex_desc, format) => {
+            let tex_id = match dev.state.host.create_texture(&tex_desc) {
+                Ok(id) => id,
+                Err(GpuError::Unsupported(_)) => {
+                    trace.backing = "none";
+                    return E_NOTIMPL;
+                }
+                Err(_) => {
+                    trace.backing = "none";
+                    return E_FAIL;
+                }
+            };
+            trace.backing = "texture";
+            (ResourceHandle::Texture { id: tex_id, format }, 0)
+        }
+    };
+    let res = new_resource(
+        Arc::clone(&dev.state.host),
+        handle,
+        rd,
+        D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT),
+        D3D12_HEAP_FLAG_NONE,
+        MemoryClass::Device,
+        gpu_address,
+        &dev.state.upload_tracker,
+    );
+    return_com_interface(res, riid_ptr, ppv_resource)
 }
 
 /// `ID3D12Device::GetResourceAllocationInfo` (slot 25) with dual-convention sret support:

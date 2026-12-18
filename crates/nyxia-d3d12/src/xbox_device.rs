@@ -25,11 +25,13 @@ pub const XBOX_DEVICE_EXT_BASE_SLOT: u32 = 80;
 /// Number of distinct traced discovery slots (slots `80..=143`).
 pub const XBOX_DEVICE_EXT_SLOT_COUNT: usize = 64;
 
-/// Win64 ABI signature shared by every Xbox discovery slot stub.
+/// Win64 ABI signature shared by every Xbox discovery slot stub and real handler.
 ///
-/// Only the raw register values `this`, `arg1`, `arg2`, and `arg3` are observed; they are never
-/// dereferenced.
-pub type XboxDeviceExtensionFn = unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> i32;
+/// Discovery calls provide up to three argument registers (`arg1..arg3`) plus up to three
+/// stack words (`arg4..arg6`) after `this`; generic stubs trace only the first three and ignore
+/// trailing words. Values are never dereferenced.
+pub type XboxDeviceExtensionFn =
+    unsafe extern "win64" fn(*mut c_void, usize, usize, usize, usize, usize, usize) -> i32;
 
 /// Trailing nyxia-owned Xbox device discovery vtable region (64 distinct function pointers).
 ///
@@ -50,6 +52,9 @@ macro_rules! xbox_discovery_stub {
             arg1: usize,
             arg2: usize,
             arg3: usize,
+            _arg4: usize,
+            _arg5: usize,
+            _arg6: usize,
         ) -> i32 {
             trace_xbox_ext_slot(XBOX_DEVICE_EXT_BASE_SLOT + $index, this, arg1, arg2, arg3);
             E_NOTIMPL
@@ -121,6 +126,18 @@ xbox_discovery_stub!(xbox_ext_slot_60, 60);
 xbox_discovery_stub!(xbox_ext_slot_61, 61);
 xbox_discovery_stub!(xbox_ext_slot_62, 62);
 xbox_discovery_stub!(xbox_ext_slot_63, 63);
+
+/// Build the Xbox-origin discovery vtable for slots `80..=143`.
+///
+/// Slot 133 (discovery index 53) is bound to the observed `CreatePlacedResourceX`
+/// handler; all other discovery slots remain distinct traced `E_NOTIMPL` stubs.
+#[must_use]
+pub const fn discovery_vtbl_xbox() -> ID3D12DeviceXboxDiscoveryVtbl {
+    let mut vtbl = discovery_vtbl();
+    vtbl.slots[(133 - XBOX_DEVICE_EXT_BASE_SLOT as usize) as usize] =
+        crate::device::dev_xbox_create_placed_resource_x;
+    vtbl
+}
 
 /// Build the nyxia-owned discovery vtable for slots `80..=143`.
 ///

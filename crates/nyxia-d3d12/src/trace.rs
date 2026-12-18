@@ -738,6 +738,80 @@ pub fn trace_device_slot(slot: u32, method: &'static str, this: *mut c_void) {
     eprintln!("[nyxia-d3d12] ID3D12Device.slot[{slot}] {method}(this={this:p})");
 }
 
+/// Format one Xbox-origin slot-133 `CreatePlacedResourceX` trace line.
+#[must_use]
+pub fn format_xbox_create_placed_resource_x_trace(
+    this: *mut c_void,
+    resource_location: u64,
+    desc: Option<D3D12_RESOURCE_DESC>,
+    initial_state: u32,
+    clear_present: bool,
+    riid: Option<&GUID>,
+    capability_probe: bool,
+    backing: &'static str,
+    hr: HRESULT,
+) -> String {
+    let desc_text = match desc {
+        Some(rd) => format!(
+            "dim={} width={} height={} depthOrArray={} mips={} format={} layout={} flags={:#x} align={:#x}",
+            rd.dimension,
+            rd.width,
+            rd.height,
+            rd.depth_or_array_size,
+            rd.mip_levels,
+            rd.format,
+            rd.layout,
+            rd.flags,
+            rd.alignment
+        ),
+        None => "null".to_string(),
+    };
+    format!(
+        "[nyxia-d3d12] CreatePlacedResourceX(slot=133, this={this:p}, va={resource_location:#x}, desc={desc_text}, state={initial_state:#x}, clear={}, riid={}, probe={capability_probe}, backing={backing}) -> hr={}",
+        if clear_present { "present" } else { "null" },
+        format_iid(riid),
+        format_hr(hr)
+    )
+}
+
+/// Emit one Xbox-origin slot-133 `CreatePlacedResourceX` trace line (capped at 64 per process).
+///
+/// The disabled path returns before formatting, touching atomics, or allocating.
+#[allow(clippy::too_many_arguments)]
+pub fn trace_xbox_create_placed_resource_x(
+    this: *mut c_void,
+    resource_location: u64,
+    desc: Option<D3D12_RESOURCE_DESC>,
+    initial_state: u32,
+    clear_present: bool,
+    riid: Option<&GUID>,
+    capability_probe: bool,
+    backing: &'static str,
+    hr: HRESULT,
+) {
+    if !d3d12_trace_enabled() {
+        return;
+    }
+    static EMITTED: AtomicU32 = AtomicU32::new(0);
+    if EMITTED.fetch_add(1, Ordering::Relaxed) >= 64 {
+        return;
+    }
+    eprintln!(
+        "{}",
+        format_xbox_create_placed_resource_x_trace(
+            this,
+            resource_location,
+            desc,
+            initial_state,
+            clear_present,
+            riid,
+            capability_probe,
+            backing,
+            hr
+        )
+    );
+}
+
 /// Emit the first-hit trace line for a nyxia-owned discovery slot (`80..=143`).
 ///
 /// Each discovery slot is logged at most once per process; the bitmask has exactly one bit per
@@ -1176,6 +1250,35 @@ mod tests {
             "[nyxia-d3d12] ScheduleFrameEventX(this=0x0, event=2, delayUs=5, handle=present, flags=0x3) -> hr=0x80004001 (E_NOTIMPL)"
         );
 
+        assert_eq!(
+            format_xbox_create_placed_resource_x_trace(
+                this,
+                0x1_0000,
+                Some(D3D12_RESOURCE_DESC::buffer(256, 0)),
+                0,
+                false,
+                Some(&IID_ID3D12RESOURCE),
+                false,
+                "buffer",
+                S_OK
+            ),
+            "[nyxia-d3d12] CreatePlacedResourceX(slot=133, this=0x1000, va=0x10000, desc=dim=1 width=256 height=1 depthOrArray=1 mips=1 format=0 layout=1 flags=0x0 align=0x0, state=0x0, clear=null, riid=ID3D12Resource {696442be-a72e-4059-bc79-5b5c98040fad}, probe=false, backing=buffer) -> hr=0x00000000 (S_OK)"
+        );
+        assert_eq!(
+            format_xbox_create_placed_resource_x_trace(
+                std::ptr::null_mut(),
+                0x2_0000,
+                None,
+                0xFFFF_FFFF,
+                true,
+                None,
+                true,
+                "none",
+                S_FALSE
+            ),
+            "[nyxia-d3d12] CreatePlacedResourceX(slot=133, this=0x0, va=0x20000, desc=null, state=0xffffffff, clear=present, riid=null, probe=true, backing=none) -> hr=0x00000001 (S_FALSE)"
+        );
+
         // Disabled (or capped) trace entry points must be safe no-ops with synthetic values.
         trace_create_reserved_resource2(
             this,
@@ -1197,5 +1300,16 @@ mod tests {
         );
         trace_xbox_set_frame_interval_x(this, false, 16667, 2, 0, S_OK);
         trace_xbox_schedule_frame_event_x(this, 0, 0, false, 0, S_OK);
+        trace_xbox_create_placed_resource_x(
+            this,
+            0x1_0000,
+            Some(D3D12_RESOURCE_DESC::buffer(256, 0)),
+            0,
+            false,
+            Some(&IID_ID3D12RESOURCE),
+            false,
+            "buffer",
+            S_OK,
+        );
     }
 }
