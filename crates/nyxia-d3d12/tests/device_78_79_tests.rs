@@ -4,6 +4,7 @@
 //!
 //! All descriptors, GUIDs, handles, and host values are synthetic; no live data is used.
 
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::mem::{align_of, offset_of, size_of, transmute};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -16,8 +17,8 @@ use gantry_host_api::command::{
     ScissorRect, SubmitDesc, TextureCopy, VertexBufferView, Viewport,
 };
 use gantry_host_api::descriptor::{
-    AddressMode, CompareOp, Descriptor, DescriptorCopy, DescriptorHeapDesc, DescriptorRange,
-    Filter, SamplerBorder, SamplerReduction,
+    AddressMode, CompareOp, Descriptor, DescriptorCopy, DescriptorHeapDesc, DescriptorKind,
+    DescriptorRange, Filter, SamplerBorder, SamplerReduction,
 };
 use gantry_host_api::device::{AdapterInfo, DeviceInfo, Features};
 use gantry_host_api::error::{GpuError, GpuResult};
@@ -439,14 +440,6 @@ macro_rules! forward_hostgpu_rest {
             self.inner.destroy_texture_view(view);
         }
 
-        fn create_descriptor_heap(&self, desc: &DescriptorHeapDesc) -> GpuResult<DescriptorHeapId> {
-            self.inner.create_descriptor_heap(desc)
-        }
-
-        fn destroy_descriptor_heap(&self, heap: DescriptorHeapId) {
-            self.inner.destroy_descriptor_heap(heap);
-        }
-
         fn copy_descriptors(&self, copies: &[DescriptorCopy]) -> GpuResult<()> {
             self.inner.copy_descriptors(copies)
         }
@@ -792,6 +785,14 @@ impl HostGpu for ResourceTestHost {
         &self.features
     }
 
+    fn create_descriptor_heap(&self, desc: &DescriptorHeapDesc) -> GpuResult<DescriptorHeapId> {
+        self.inner.create_descriptor_heap(desc)
+    }
+
+    fn destroy_descriptor_heap(&self, heap: DescriptorHeapId) {
+        self.inner.destroy_descriptor_heap(heap);
+    }
+
     fn create_buffer(&self, desc: &BufferDesc) -> GpuResult<BufferId> {
         self.created_buffers.lock().unwrap().push(*desc);
         if let Some(error) = *self.fail_create_buffer.lock().unwrap() {
@@ -854,6 +855,7 @@ impl HostGpu for ResourceTestHost {
 struct SamplerTestHost {
     inner: MockHost,
     features: Features,
+    heap_kinds: Mutex<HashMap<DescriptorHeapId, DescriptorKind>>,
     writes: Mutex<Vec<(DescriptorHeapId, u32, Descriptor)>>,
     flushes: Mutex<Vec<DescriptorRange>>,
     fail_write: Mutex<Option<GpuError>>,
@@ -874,6 +876,7 @@ impl SamplerTestHost {
         Self {
             inner,
             features,
+            heap_kinds: Mutex::new(HashMap::new()),
             writes: Mutex::new(Vec::new()),
             flushes: Mutex::new(Vec::new()),
             fail_write: Mutex::new(None),
@@ -916,12 +919,25 @@ impl HostGpu for SamplerTestHost {
         self.inner.destroy_texture(texture);
     }
 
+    fn create_descriptor_heap(&self, desc: &DescriptorHeapDesc) -> GpuResult<DescriptorHeapId> {
+        let id = self.inner.create_descriptor_heap(desc)?;
+        self.heap_kinds.lock().unwrap().insert(id, desc.kind);
+        Ok(id)
+    }
+
+    fn destroy_descriptor_heap(&self, heap: DescriptorHeapId) {
+        self.heap_kinds.lock().unwrap().remove(&heap);
+        self.inner.destroy_descriptor_heap(heap);
+    }
+
     fn write_descriptors(
         &self,
         heap: DescriptorHeapId,
         first: u32,
         descriptors: &[Descriptor],
     ) -> GpuResult<()> {
+        let is_sampler_heap =
+            self.heap_kinds.lock().unwrap().get(&heap).copied() == Some(DescriptorKind::Sampler);
         for (index, descriptor) in descriptors.iter().enumerate() {
             let slot = first
                 .checked_add(index as u32)
@@ -930,8 +946,15 @@ impl HostGpu for SamplerTestHost {
         }
         for descriptor in descriptors {
             match descriptor {
-                Descriptor::Sampler(_) => {}
+                Descriptor::Sampler(_) => {
+                    if !is_sampler_heap {
+                        return Err(GpuError::InvalidArgument("descriptor kind mismatch"));
+                    }
+                }
                 Descriptor::SamplerEx(ex) => {
+                    if !is_sampler_heap {
+                        return Err(GpuError::InvalidArgument("descriptor kind mismatch"));
+                    }
                     if !self.features.extended_samplers {
                         return Err(GpuError::Unsupported("extended samplers"));
                     }
@@ -946,8 +969,16 @@ impl HostGpu for SamplerTestHost {
                         return Err(GpuError::Unsupported("custom border colors"));
                     }
                 }
-                Descriptor::Buffer(_) | Descriptor::Texture(_) | Descriptor::StorageTexture(_) => {}
-                _ => {}
+                Descriptor::Buffer(_) | Descriptor::Texture(_) | Descriptor::StorageTexture(_) => {
+                    if is_sampler_heap {
+                        return Err(GpuError::InvalidArgument("descriptor kind mismatch"));
+                    }
+                }
+                _ => {
+                    if is_sampler_heap {
+                        return Err(GpuError::InvalidArgument("descriptor kind mismatch"));
+                    }
+                }
             }
         }
         if let Some(error) = *self.fail_write.lock().unwrap() {

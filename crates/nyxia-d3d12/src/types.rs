@@ -23,7 +23,9 @@ pub type D3D12_GPU_VIRTUAL_ADDRESS = u64;
 /// For a live descriptor heap, `ptr` is the address of the first 32-byte descriptor slot in
 /// CPU-addressable heap backing storage. The bytes at that address are opaque host storage;
 /// applications offset and pass handles through D3D12 APIs rather than interpreting descriptor
-/// contents directly.
+/// contents directly. Handles are not refcounted or generational and are invalid after their
+/// heap is destroyed (public D3D12 contract); an address-like handle value must not be used as
+/// a post-destruction identity token.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct D3D12_CPU_DESCRIPTOR_HANDLE {

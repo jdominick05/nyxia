@@ -18,7 +18,7 @@ use gantry_host_api::resource::{
     BufferDesc, BufferUsage, Format, MemoryClass, MemoryHeapDesc, MemoryRequirements,
     ResourceState, TextureDesc, TextureUsage, TextureViewDesc,
 };
-use gantry_host_api::{GpuError, HostGpu, RootSignatureId, TextureViewId};
+use gantry_host_api::{DescriptorHeapId, GpuError, HostGpu, RootSignatureId, TextureViewId};
 
 use crate::allocator::new_command_allocator;
 use crate::cmdlist::{BufferAddressRegistry, new_command_list};
@@ -861,9 +861,12 @@ pub unsafe extern "win64" fn d3d12_create_device(
     S_OK
 }
 
+/// Number of adapter nodes exposed by the synthetic device (`GetNodeCount`).
+const DEVICE_NODE_COUNT: u32 = 1;
+
 unsafe extern "win64" fn dev_get_node_count(this: *mut c_void) -> u32 {
     trace_device_slot(7, "GetNodeCount", this);
-    1
+    DEVICE_NODE_COUNT
 }
 
 unsafe extern "win64" fn dev_create_command_queue(
@@ -1304,11 +1307,31 @@ const DESCRIPTOR_HEAP_BACKING_CBV_SRV_UAV: &str = "host-cbv-srv-uav";
 const DESCRIPTOR_HEAP_BACKING_SAMPLER: &str = "host-sampler";
 const DESCRIPTOR_HEAP_BACKING_CPU_ONLY: &str = "cpu-only";
 
+fn is_valid_node_mask(node_mask: u32, node_count: u32) -> bool {
+    if node_mask == 0 {
+        return true;
+    }
+    if node_mask.count_ones() != 1 {
+        return false;
+    }
+    if node_count >= 32 {
+        return true;
+    }
+    let valid_bits = (1u32 << node_count) - 1;
+    node_mask & !valid_bits == 0
+}
+
 fn validate_descriptor_heap_desc(desc: &D3D12_DESCRIPTOR_HEAP_DESC) -> HRESULT {
-    if desc.num_descriptors == 0 || desc.num_descriptors > MAX_DESCRIPTOR_HEAP_DESCRIPTORS {
+    if desc.num_descriptors == 0 {
         return E_INVALIDARG;
     }
+    if desc.num_descriptors > MAX_DESCRIPTOR_HEAP_DESCRIPTORS {
+        return E_OUTOFMEMORY;
+    }
     if desc.flags & !D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE != 0 {
+        return E_INVALIDARG;
+    }
+    if !is_valid_node_mask(desc.node_mask, DEVICE_NODE_COUNT) {
         return E_INVALIDARG;
     }
     match desc.ty {
@@ -1321,6 +1344,13 @@ fn validate_descriptor_heap_desc(desc: &D3D12_DESCRIPTOR_HEAP_DESC) -> HRESULT {
             }
         }
         _ => E_INVALIDARG,
+    }
+}
+
+fn map_descriptor_heap_host_error(error: GpuError) -> HRESULT {
+    match error {
+        GpuError::OutOfMemory => E_OUTOFMEMORY,
+        _ => E_FAIL,
     }
 }
 
@@ -1382,33 +1412,57 @@ fn create_descriptor_heap_inner(
         *riid_out = Some(guid);
         Some(guid)
     };
-    let (cpu_storage, slots) = match try_alloc_descriptor_heap_storage(d.num_descriptors) {
-        Ok(allocated) => allocated,
-        Err(hr) => return (hr, DESCRIPTOR_HEAP_BACKING_NONE),
-    };
     let shader_visible = d.flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE != 0;
-    let (host_heap, backing) = match d.ty {
+    // Create the host heap before allocating CPU storage/mirror so a host size/memory refusal
+    // cannot trigger an eager multi-MiB local allocation first.
+    let mut host_heap: Option<DescriptorHeapId> = None;
+    let backing = match d.ty {
         D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV => {
             let mut hd =
                 DescriptorHeapDesc::new(DescriptorKind::ShaderResourceView, d.num_descriptors);
             hd.shader_visible = shader_visible;
             match dev.state.host.create_descriptor_heap(&hd) {
-                Ok(id) => (Some(id), DESCRIPTOR_HEAP_BACKING_CBV_SRV_UAV),
-                Err(_) => return (E_FAIL, DESCRIPTOR_HEAP_BACKING_NONE),
+                Ok(id) => {
+                    host_heap = Some(id);
+                    DESCRIPTOR_HEAP_BACKING_CBV_SRV_UAV
+                }
+                Err(error) => {
+                    return (
+                        map_descriptor_heap_host_error(error),
+                        DESCRIPTOR_HEAP_BACKING_NONE,
+                    );
+                }
             }
         }
         D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER => {
             let mut hd = DescriptorHeapDesc::new(DescriptorKind::Sampler, d.num_descriptors);
             hd.shader_visible = shader_visible;
             match dev.state.host.create_descriptor_heap(&hd) {
-                Ok(id) => (Some(id), DESCRIPTOR_HEAP_BACKING_SAMPLER),
-                Err(_) => return (E_FAIL, DESCRIPTOR_HEAP_BACKING_NONE),
+                Ok(id) => {
+                    host_heap = Some(id);
+                    DESCRIPTOR_HEAP_BACKING_SAMPLER
+                }
+                Err(error) => {
+                    return (
+                        map_descriptor_heap_host_error(error),
+                        DESCRIPTOR_HEAP_BACKING_NONE,
+                    );
+                }
             }
         }
         D3D12_DESCRIPTOR_HEAP_TYPE_RTV | D3D12_DESCRIPTOR_HEAP_TYPE_DSV => {
-            (None, DESCRIPTOR_HEAP_BACKING_CPU_ONLY)
+            DESCRIPTOR_HEAP_BACKING_CPU_ONLY
         }
         _ => return (E_INVALIDARG, DESCRIPTOR_HEAP_BACKING_NONE),
+    };
+    let (cpu_storage, slots) = match try_alloc_descriptor_heap_storage(d.num_descriptors) {
+        Ok(allocated) => allocated,
+        Err(hr) => {
+            if let Some(id) = host_heap {
+                dev.state.host.destroy_descriptor_heap(id);
+            }
+            return (hr, DESCRIPTOR_HEAP_BACKING_NONE);
+        }
     };
 
     let Some(heap) = new_descriptor_heap(
@@ -2100,8 +2154,19 @@ fn write_shader_descriptor(
     }
 }
 
-const MAX_DESCRIPTOR_COPY_RANGES: u32 = 65_536;
-const MAX_DESCRIPTOR_COPY_TOTAL: u64 = 1 << 24;
+/// Maximum descriptor-copy ranges accepted per call.
+///
+/// Aligned with the per-heap descriptor safety cap so copies covering a maximum-size heap
+/// (including one single-descriptor range per slot) are not rejected. Larger range arrays are
+/// refused safely before dereferencing guest arrays.
+const MAX_DESCRIPTOR_COPY_RANGES: u32 = MAX_DESCRIPTOR_HEAP_DESCRIPTORS;
+
+/// Maximum total descriptors copied in one call (bounded snapshot/copy memory).
+///
+/// This is eight times the per-heap safety cap; a copy spanning more total descriptors across
+/// many heaps hits this documented bounded implementation cap rather than allocating unbounded
+/// memory.
+const MAX_DESCRIPTOR_COPY_TOTAL: u64 = (MAX_DESCRIPTOR_HEAP_DESCRIPTORS as u64) * 8;
 
 #[derive(Clone)]
 struct DescriptorCopyRange {
