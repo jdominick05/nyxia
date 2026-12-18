@@ -31,10 +31,13 @@ pub const MAX_DESCRIPTOR_GPU_HANDLE_SLOTS: u32 = 1 << 27;
 
 /// Implementation safety cap for one descriptor heap allocation.
 ///
-/// Chosen above the bounded live shader-visible heap size (~1.25M slots) and below the GPU-handle
-/// encoding limit. At 32 bytes of CPU slot storage plus the CPU mirror per slot, this bounds one
-/// heap's backing to tens of MiB instead of permitting multi-GiB eager allocations. Counts above
-/// this cap fail closed with `E_OUTOFMEMORY` before host creation or storage allocation.
+/// Chosen above the observed large shader-visible heap size (~1.25M slots) and below the GPU
+/// handle encoding limit. CPU slot storage is exactly 32 bytes per slot (64 MiB for the
+/// 2,097,152-slot cap), and the CPU mirror adds `count * size_of::<CpuDescriptorSlot>()` bytes,
+/// so the combined eager local backing is `count * (32 + size_of::<CpuDescriptorSlot>())` bytes
+/// — above 64 MiB at the cap but bounded far below multi-GiB eager allocations for `u32` counts.
+/// Counts above this cap fail closed with `E_OUTOFMEMORY` before host creation or storage
+/// allocation.
 pub const MAX_DESCRIPTOR_HEAP_DESCRIPTORS: u32 = 1 << 21;
 
 const _: () = assert!(MAX_DESCRIPTOR_HEAP_DESCRIPTORS <= MAX_DESCRIPTOR_GPU_HANDLE_SLOTS);
@@ -74,6 +77,33 @@ pub(crate) fn try_alloc_descriptor_heap_storage(
     mirror.try_reserve_exact(count).map_err(|_| E_OUTOFMEMORY)?;
     mirror.resize(count, CpuDescriptorSlot::Empty);
     Ok((storage.into_boxed_slice(), mirror))
+}
+
+/// Allocate local descriptor heap storage while cleaning up a created host heap on failure.
+///
+/// `allocate` performs the fallible local storage/mirror allocation. If it returns `Err(hr)`,
+/// `release_host_heap` is called exactly once for a `Some(host_heap)` ID and never for `None`,
+/// then `Err(hr)` is returned unchanged. On success the host heap is left live and no release
+/// callback runs.
+pub(crate) fn try_alloc_descriptor_heap_storage_or_release<A, R>(
+    count: u32,
+    host_heap: Option<DescriptorHeapId>,
+    allocate: A,
+    release_host_heap: R,
+) -> Result<(Box<[CpuDescriptorSlotStorage]>, Vec<CpuDescriptorSlot>), HRESULT>
+where
+    A: FnOnce(u32) -> Result<(Box<[CpuDescriptorSlotStorage]>, Vec<CpuDescriptorSlot>), HRESULT>,
+    R: FnOnce(DescriptorHeapId),
+{
+    match allocate(count) {
+        Ok(allocated) => Ok(allocated),
+        Err(hr) => {
+            if let Some(id) = host_heap {
+                release_host_heap(id);
+            }
+            Err(hr)
+        }
+    }
 }
 
 /// Encode `(heap_id, slot)` into a `D3D12_GPU_DESCRIPTOR_HANDLE`.
@@ -752,6 +782,95 @@ mod tests {
                 .resolve_cpu_handle(D3D12_CPU_DESCRIPTOR_HANDLE { ptr: base })
                 .is_none()
         );
+    }
+
+    #[test]
+    fn storage_allocation_rejects_over_cap_counts_before_allocating() {
+        for count in [MAX_DESCRIPTOR_HEAP_DESCRIPTORS + 1, u32::MAX] {
+            assert!(matches!(
+                try_alloc_descriptor_heap_storage(count),
+                Err(hr) if hr == E_OUTOFMEMORY
+            ));
+        }
+    }
+
+    #[test]
+    fn storage_cleanup_helper_releases_host_heap_only_on_failure() {
+        let host_id = DescriptorHeapId::new(7, 1);
+        let mut released = Vec::new();
+        let result = try_alloc_descriptor_heap_storage_or_release(
+            4,
+            Some(host_id),
+            |_| Err(E_OUTOFMEMORY),
+            |id| released.push(id),
+        );
+        assert!(matches!(result, Err(hr) if hr == E_OUTOFMEMORY));
+        assert_eq!(released, vec![host_id]);
+
+        let mut released = 0usize;
+        let result = try_alloc_descriptor_heap_storage_or_release(
+            4,
+            None,
+            |_| Err(E_INVALIDARG),
+            |_| released += 1,
+        );
+        assert!(matches!(result, Err(hr) if hr == E_INVALIDARG));
+        assert_eq!(released, 0);
+
+        let mut released = 0usize;
+        let (storage, slots) = try_alloc_descriptor_heap_storage_or_release(
+            3,
+            Some(host_id),
+            try_alloc_descriptor_heap_storage,
+            |_| released += 1,
+        )
+        .expect("small allocation succeeds");
+        assert_eq!(storage.len(), 3);
+        assert_eq!(slots.len(), 3);
+        assert_eq!(released, 0);
+    }
+
+    #[test]
+    fn cap_storage_and_mirror_arithmetic_matches_documentation() {
+        let cap = MAX_DESCRIPTOR_HEAP_DESCRIPTORS as usize;
+        assert_eq!(
+            size_of::<CpuDescriptorSlotStorage>(),
+            DESCRIPTOR_HANDLE_INCREMENT
+        );
+        assert_eq!(
+            cap * size_of::<CpuDescriptorSlotStorage>(),
+            64 * 1024 * 1024
+        );
+        let combined = cap * (DESCRIPTOR_HANDLE_INCREMENT + size_of::<CpuDescriptorSlot>());
+        assert!(combined > 64 * 1024 * 1024);
+        assert!(combined < 1024 * 1024 * 1024);
+    }
+
+    #[test]
+    fn registry_pointer_value_alias_on_reused_address_is_deterministic() {
+        let registry = DescriptorRegistry::new();
+        let entry = test_entry(2);
+        let first_id = registry.insert(Arc::clone(&entry)).expect("first heap id");
+        let base = entry.cpu_base();
+        let handle = D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: base + DESCRIPTOR_HANDLE_INCREMENT,
+        };
+        let resolved = registry
+            .resolve_cpu_handle(handle)
+            .expect("live handle resolves");
+        assert_eq!((resolved.heap_id, resolved.slot), (first_id, 1));
+        registry.remove(first_id);
+        assert!(registry.resolve_cpu_handle(handle).is_none());
+        let second_id = registry.insert(Arc::clone(&entry)).expect("second heap id");
+        assert_ne!(first_id, second_id);
+        let aliased = registry
+            .resolve_cpu_handle(handle)
+            .expect("reused backing address aliases the new live heap");
+        assert_eq!(aliased.heap_id, second_id);
+        assert_eq!(aliased.slot, 1);
+        assert!(Arc::ptr_eq(&aliased.entry, &entry));
+        registry.remove(second_id);
+        assert!(registry.resolve_cpu_handle(handle).is_none());
     }
 
     #[test]
