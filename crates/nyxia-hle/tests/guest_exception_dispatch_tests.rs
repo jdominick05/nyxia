@@ -83,6 +83,7 @@ thread_local! {
     static FILTER_LAST_PTRS: Cell<usize> = const { Cell::new(0) };
     static NESTED_FILTER_PREVIOUS: Cell<usize> = const { Cell::new(0) };
     static NESTED_FILTER_RESULT: Cell<i32> = const { Cell::new(i32::MIN) };
+    static NESTED_PREVIOUS_FILTER_RESULT: Cell<i32> = const { Cell::new(i32::MIN) };
     static VEH_CALLS: Cell<u32> = const { Cell::new(0) };
     static VEH_LAST_PTRS: Cell<usize> = const { Cell::new(0) };
     static VEH_LAST_NONNULL: Cell<bool> = const { Cell::new(false) };
@@ -359,6 +360,17 @@ unsafe extern "win64" fn previous_filter_execute_handler(_ptrs: *mut ExceptionPo
 unsafe extern "win64" fn previous_filter_continue_execution(_ptrs: *mut ExceptionPointers) -> i32 {
     PREVIOUS_CALLS.fetch_add(1, Ordering::AcqRel);
     EXCEPTION_CONTINUE_EXECUTION
+}
+
+unsafe extern "win64" fn previous_filter_reentrant(ptrs: *mut ExceptionPointers) -> i32 {
+    PREVIOUS_CALLS.fetch_add(1, Ordering::AcqRel);
+    // Re-enter the top-level dispatch from inside the previous host filter with itself as
+    // the previous filter; the reentrancy guard must skip recursive invocation.
+    let nested = unsafe {
+        dispatch_unhandled_exception_filter(ptrs, previous_filter_reentrant as *const () as usize)
+    };
+    NESTED_PREVIOUS_FILTER_RESULT.with(|cell| cell.set(nested));
+    EXCEPTION_EXECUTE_HANDLER
 }
 
 unsafe extern "win64" fn cross_thread_filter(_ptrs: *mut ExceptionPointers) -> i32 {
@@ -1118,6 +1130,37 @@ fn filter_state_and_unhandled_filter_dispatch_mapping() {
             unsafe { dispatch_unhandled_exception_filter(&raw mut ptrs, 0) },
             EXCEPTION_CONTINUE_SEARCH
         );
+
+        // A faulting previous host filter cannot recursively re-enter itself.
+        PREVIOUS_CALLS.store(0, Ordering::SeqCst);
+        NESTED_PREVIOUS_FILTER_RESULT.with(|cell| cell.set(i32::MIN));
+        let result = unsafe {
+            dispatch_unhandled_exception_filter(
+                &raw mut ptrs,
+                previous_filter_reentrant as *const () as usize,
+            )
+        };
+        assert_eq!(result, EXCEPTION_EXECUTE_HANDLER);
+        assert_eq!(PREVIOUS_CALLS.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            NESTED_PREVIOUS_FILTER_RESULT.with(Cell::get),
+            EXCEPTION_CONTINUE_SEARCH
+        );
+
+        // Host/non-guest stack overflow fails safe without chaining the previous filter.
+        record.exception_code = EXCEPTION_STACK_OVERFLOW;
+        PREVIOUS_CALLS.store(0, Ordering::SeqCst);
+        FILTER_CALLS.with(|cell| cell.set(0));
+        let result = unsafe {
+            dispatch_unhandled_exception_filter(
+                &raw mut ptrs,
+                previous_filter_execute_handler as *const () as usize,
+            )
+        };
+        assert_eq!(result, EXCEPTION_CONTINUE_SEARCH);
+        assert_eq!(PREVIOUS_CALLS.load(Ordering::SeqCst), 0);
+        assert_eq!(FILTER_CALLS.with(Cell::get), 0);
+        record.exception_code = EXCEPTION_BREAKPOINT;
         context.rip = guest_rip as u64;
         record.exception_address = guest_rip as *mut c_void;
 

@@ -696,17 +696,23 @@ tested changes, open/escalate owner decision, make no #158 advancement promise.
       oldest-first), handle/removal/capacity/NULL behavior, snapshot semantics,
       bounded seqlock retry, and torn-slot fail-safe covered by tests.
 - [x] Lock-free module span lookup covers insert/remove/drop/overflow/concurrent
-      lookup, preserves existing public lookup behavior/test outcomes, and never
-      takes a lock on the exception path.
+      lookup, closes concurrent removal with a table-generation check, preserves
+      existing public lookup behavior/test outcomes, and never takes a lock on
+      the exception path.
 - [x] VEH shim guest-RIP gating, stack-overflow/null fail-safe, disposition
       mapping, reentrancy guard, and no-filter-from-VEH rule verified by tests.
 - [x] Unhandled-filter shim guest-RIP/host-RIP, configured/cleared/unconfigured,
-      absent active context, previous host filter chain/restore, disposition
+      absent active context, previous host filter chain/restore, lifecycle
+      install/restore ordering without observing an unpublished/cleared previous
+      filter, previous-filter reentrancy/stack-overflow guard, disposition
       mapping, and real OS post-SEH interception verified by tests; no HLE
       termination/dialog behavior added.
-- [x] TLS entry guard restores exact `gs:[0x58]`/`in_guest`; guest handler runs
-      with guest TLS and host Rust TLS remains valid; nested synthetic/real
-      dispatch restores TLS; non-Windows no-op guard tested.
+- [x] TLS entry guard restores `gs:[0x58]`/`in_guest` through the current swap
+      frame and refreshed `guest_tls_ptr` (in-place table replacement and new
+      swap-frame installation), fails closed for null host pointer or
+      bridge-unavailable no-frame fallback without TLS initialization on the
+      fault path, preserves host Rust TLS, and is tested for synthetic/real
+      refresh + SEH paths and non-Windows no-op guard.
 - [x] Synthetic `RaiseException` shares helper without heap/mutex clone; bounded
       readable arguments; documented null-context/no-resume limitation tested;
       trace format/gating/caps unchanged.
@@ -1025,3 +1031,58 @@ IDs/pinned test counts entered the repo and that #158/#166 were untouched.
 - No new dependencies; no Gantry, `nyxia-d3d12`, `nyxia-vfs`, `nyxia-os`,
   descriptor-heap, or issue #166 changes. Issue #158's boundary is unchanged
   and no advancement is claimed.
+
+### 12.2 Round-2 read-only review fixes
+
+Applied as a focused follow-up commit on the same branch with owner decisions
+D1-D8 unchanged:
+
+- **P1 stale TLS pointers across guest callbacks:** `HostTlsEntryGuard` and
+  `GuestTlsExecScope` now restore through the current TEB swap frame and its
+  current `guest_tls_ptr`/`host_tls_ptr` instead of pointers captured before
+  guest callbacks run. This handles in-place static-TLS table replacement that
+  frees the old table buffer and refresh paths that install a new swap frame;
+  the guard also avoids writing `in_guest` to a superseded frame and retains a
+  host-pointer fallback if no frame remains. Restore logic performs no
+  allocation, locking, or panics. Tests cover in-place table replacement with
+  old-buffer drop, new swap-frame installation, and an isolated real-OS
+  synthetic-PE child process where a guest VEH handler invokes HLE
+  `LoadLibraryA` for a synthetic DLL with static TLS, returns
+  `EXCEPTION_CONTINUE_SEARCH`, and the guest frame SEH handler and unwind
+  landing both probe the refreshed guest TLS table (preserved old slot and new
+  DLL slot) while host TLS remains valid.
+- **P2 unhandled-filter lifecycle race:** the host top-level shim now uses an
+  explicit INACTIVE/INSTALLING/ACTIVE phase plus installer thread id. The phase
+  is marked installing before the OS filter is installed; the captured previous
+  filter is published before ACTIVE with release/acquire ordering; a concurrent
+  fault on another thread waits during the install window, while a same-thread
+  recursive fault during install fails safe to continue-search. The published
+  previous filter is intentionally retained after restore (not cleared) so an
+  in-flight shim entered just before OS restore still chains the real previous
+  filter; the next installation overwrites it. Unit tests cover the state
+  resolution and the isolated child guard-refcount test covers repeated
+  overlapping/sequential install/drop ordering and previous-filter restore.
+- **P2 D8 fail-closed paths:** added tests for a swap frame with null
+  `host_tls_ptr` (no `gs:[0x58]`/`in_guest` mutation, `host_tls_usable()`
+  false, both host shims return `EXCEPTION_CONTINUE_SEARCH` fail-closed) and
+  for the no-frame/bridge-unavailable decision helper (guard unusable, no
+  mutation, no TLS initialization on the exception path).
+- **Pullfrog follow-ups:** added a module-span table generation counter checked
+  around lock-free lookups to close concurrent removal races; applied the
+  per-thread reentrancy guard and stack-overflow fail-safe consistently to
+  previous-host-filter chaining; switched no-frame exception-path bridge
+  availability to a non-initializing `OnceLock::get()` check; added
+  cfg-matched dead-code allowances for the non-Windows no-op guard.
+- **Round-2 verification:** full local gate passed (formatting, rustdoc with
+  warnings denied, workspace check, workspace tests at bounded local threads
+  with zero failures, release build from a cleaned release cache), release
+  smoke exited 0 with `validation_errors=0`, privacy self-test passed and the
+  staged repository scan reported 0 hits. Exact live test counts and the new
+  commit head are recorded in PR #169 only. The shared target cache was cleaned
+  for a workspace crate whose cached test binaries reflected a newer unrelated
+  branch state before the final test run.
+- **Privacy/scope confirmation:** no title/private data, raw logs, observed
+  addresses, module names/RVAs, machine paths, session IDs, or pinned test
+  counts entered the repository, tests, plan, or addendum; no new dependencies;
+  D1-D8 scope and limitations preserved; #158/#166 untouched with no #158
+  boundary advancement claim.

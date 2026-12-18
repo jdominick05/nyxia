@@ -2183,8 +2183,17 @@ mod dispatch164_tests {
         0
     }
 
+    #[derive(Clone, Copy)]
+    struct GuestTlsProbe {
+        tag: u32,
+        gs: usize,
+        slot0: u32,
+        slot1: u32,
+    }
+
     struct ObservationState {
         events: Vec<u32>,
+        probes: Vec<GuestTlsProbe>,
         veh_observe_count: u32,
         filter_observe_count: u32,
         synthetic_observe_count: u32,
@@ -2228,6 +2237,7 @@ mod dispatch164_tests {
         let mut guard = OBSERVATIONS.lock().unwrap_or_else(|e| e.into_inner());
         *guard = Some(ObservationState {
             events: Vec::new(),
+            probes: Vec::new(),
             veh_observe_count: 0,
             filter_observe_count: 0,
             synthetic_observe_count: 0,
@@ -2385,6 +2395,26 @@ mod dispatch164_tests {
         if let Some(state) = guard.as_mut() {
             state.unexpected_filter_calls = state.unexpected_filter_calls.saturating_add(1);
             state.events.push(0xBAD);
+        }
+        1
+    }
+
+    unsafe extern "win64" fn host_observe_guest_tls(
+        tag: u32,
+        gs_ptr: u64,
+        slot0: u32,
+        slot1: u32,
+    ) -> u64 {
+        let mut guard = OBSERVATIONS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(state) = guard.as_mut() {
+            state.host_tls_ok &= host_tls_checks_pass(state);
+            state.probes.push(GuestTlsProbe {
+                tag,
+                gs: gs_ptr as usize,
+                slot0,
+                slot1,
+            });
+            state.events.push(tag);
         }
         1
     }
@@ -2557,6 +2587,11 @@ mod dispatch164_tests {
             self.emit(&[0x65, 0x48, 0x8B, 0x04, 0x25, 0x58, 0x00, 0x00, 0x00]);
             self.emit(&[0x48, 0x8B, 0x00]);
             self.emit(&[0x8B, 0x10]);
+        }
+
+        fn mov_rdx_gs_tls_ptr(&mut self) {
+            // mov rdx, gs:[0x58]
+            self.emit(&[0x65, 0x48, 0x8B, 0x14, 0x25, 0x58, 0x00, 0x00, 0x00]);
         }
     }
 
@@ -3172,6 +3207,176 @@ mod dispatch164_tests {
     }
 
     #[test]
+    fn dispatch164_child_veh_loadlibrary_tls_refresh_seh() {
+        if !is_child() {
+            return;
+        }
+        const ENTRY_RVA: u32 = 0x1000;
+        const LANDING_RVA: u32 = 0x1040;
+        const SEH_HANDLER_RVA: u32 = 0x1080;
+        const VEH_HANDLER_RVA: u32 = 0x1140;
+        const UNWIND_RVA: u32 = 0x1200;
+        const FUNCTION_END_RVA: u32 = 0x1080;
+        const DLL_TLS_VALUE: u32 = 0x1640_0002;
+
+        let mut dll = PeBuilder::new(0x1_8000_0000, true);
+        let _ = dll.add_static_tls(&DLL_TLS_VALUE.to_le_bytes(), 16, 0x0050_0000);
+        dll.write_text_at(0, &[0xC3]);
+        dll.add_exports("refresh_tls.dll", &[("dummy", 0x1000)]);
+        let dll_bytes = dll.finish();
+
+        let mut exe = PeBuilder::new(0x1_4000_0000, false);
+        write_guest_tls(&mut exe);
+        let dll_name_rva = exe.write_cstr_rdata("refresh_tls.dll");
+        let iat = exe.add_imports(&[
+            (
+                "kernel32.dll",
+                &["AddVectoredExceptionHandler", "LoadLibraryA"],
+            ),
+            ("test_hle.dll", &["observe_tls", "rtl_unwind"]),
+        ]);
+        let add_veh_iat = iat[0][0];
+        let load_lib_iat = iat[0][1];
+        let observe_iat = iat[1][0];
+        let unwind_iat = iat[1][1];
+
+        let mut entry = GuestCode::new(ENTRY_RVA);
+        entry.sub_rsp(0x28);
+        entry.mov_ecx_imm32(1);
+        entry.lea_rip(0x48, 0x15, VEH_HANDLER_RVA);
+        entry.call_iat(add_veh_iat);
+        entry.mov_rdx_gs_tls_ptr();
+        entry.emit(&[0x48, 0x8B, 0x02]); // mov rax, [rdx] (slot 0 block)
+        entry.emit(&[0x44, 0x8B, 0x00]); // mov r8d, [rax]
+        entry.emit(&[0x45, 0x31, 0xC9]); // xor r9d, r9d
+        entry.mov_ecx_imm32(0x100);
+        entry.call_iat(observe_iat);
+        entry.int3();
+        assert!(entry.current_rva() <= LANDING_RVA);
+        write_text_block(&mut exe, ENTRY_RVA, &entry.bytes);
+        exe.set_entry_point(ENTRY_RVA);
+
+        let mut landing = GuestCode::new(LANDING_RVA);
+        landing.mov_rdx_gs_tls_ptr();
+        landing.emit(&[0x48, 0x8B, 0x02]); // mov rax, [rdx] (slot 0 block)
+        landing.emit(&[0x44, 0x8B, 0x00]); // mov r8d, [rax]
+        landing.emit(&[0x48, 0x8B, 0x42, 0x08]); // mov rax, [rdx + 8] (slot 1 block)
+        landing.emit(&[0x44, 0x8B, 0x08]); // mov r9d, [rax]
+        landing.mov_ecx_imm32(0x200);
+        landing.call_iat(observe_iat);
+        landing.mov_eax_imm32(SENTINEL);
+        landing.add_rsp(0x28);
+        landing.ret();
+        assert!(landing.current_rva() <= SEH_HANDLER_RVA);
+        write_text_block(&mut exe, LANDING_RVA, &landing.bytes);
+
+        let mut seh_handler = GuestCode::new(SEH_HANDLER_RVA);
+        seh_handler.sub_rsp(0x48);
+        seh_handler.emit(&[0x48, 0x89, 0x4C, 0x24, 0x20]); // mov [rsp+0x20], rcx
+        seh_handler.emit(&[0x48, 0x89, 0x54, 0x24, 0x28]); // mov [rsp+0x28], rdx
+        seh_handler.emit(&[0x4C, 0x89, 0x4C, 0x24, 0x30]); // mov [rsp+0x30], r9
+        // Probe guest TLS from inside the frame SEH handler before RtlUnwind.
+        seh_handler.mov_rdx_gs_tls_ptr();
+        seh_handler.emit(&[0x48, 0x8B, 0x02]); // mov rax, [rdx]
+        seh_handler.emit(&[0x44, 0x8B, 0x00]); // mov r8d, [rax]
+        seh_handler.emit(&[0x48, 0x8B, 0x42, 0x08]); // mov rax, [rdx + 8]
+        seh_handler.emit(&[0x44, 0x8B, 0x08]); // mov r9d, [rax]
+        seh_handler.mov_ecx_imm32(0x180);
+        seh_handler.call_iat(observe_iat);
+        seh_handler.emit(&[0x48, 0x8B, 0x4C, 0x24, 0x20]); // mov rcx, [rsp+0x20]
+        seh_handler.emit(&[0x48, 0x8B, 0x54, 0x24, 0x28]); // mov rdx, [rsp+0x28]
+        seh_handler.emit(&[0x4C, 0x8B, 0x4C, 0x24, 0x30]); // mov r9, [rsp+0x30]
+        seh_handler.mov_r8_rcx();
+        seh_handler.mov_rcx_rdx();
+        seh_handler.mov_rdx_r9_plus8();
+        seh_handler.add_rdx_imm32(LANDING_RVA);
+        seh_handler.mov_r9d_imm32(SENTINEL);
+        seh_handler.call_iat(unwind_iat);
+        seh_handler.add_rsp(0x48);
+        seh_handler.mov_eax_imm32(1);
+        seh_handler.ret();
+        assert!(seh_handler.current_rva() <= VEH_HANDLER_RVA);
+        write_text_block(&mut exe, SEH_HANDLER_RVA, &seh_handler.bytes);
+
+        let mut veh_handler = GuestCode::new(VEH_HANDLER_RVA);
+        veh_handler.sub_rsp(0x28);
+        veh_handler.lea_rip(0x48, 0x0D, dll_name_rva);
+        veh_handler.call_iat(load_lib_iat);
+        veh_handler.emit(&[0x31, 0xC0]); // xor eax, eax (EXCEPTION_CONTINUE_SEARCH)
+        veh_handler.add_rsp(0x28);
+        veh_handler.ret();
+        assert!(veh_handler.current_rva() <= UNWIND_RVA);
+        write_text_block(&mut exe, VEH_HANDLER_RVA, &veh_handler.bytes);
+
+        write_unwind_info(&mut exe, UNWIND_RVA, Some(SEH_HANDLER_RVA));
+        exe.add_pdata(&[RuntimeFunction {
+            begin_address: ENTRY_RVA,
+            end_address: FUNCTION_END_RVA,
+            unwind_info_address: UNWIND_RVA,
+        }]);
+        let exe_bytes = exe.finish();
+
+        let dir = TempDir::new("dispatch164-refresh-tls");
+        let src_dir = dir.path().join("src");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::write(src_dir.join("dispatch_app.exe"), &exe_bytes).unwrap();
+        fs::write(src_dir.join("refresh_tls.dll"), &dll_bytes).unwrap();
+        let vfs: Arc<dyn nyxia_vfs::TitleVfs> = Arc::new(LooseDirVfs::open(&src_dir).unwrap());
+        let mem: Arc<dyn HostMemory> = Arc::from(default_memory());
+        let clock: Arc<dyn nyxia_os::HostClock> = Arc::from(default_clock());
+        let ctx = KernelContext::new(vfs, mem, clock);
+        ctx.modules().register_export(
+            "kernel32",
+            "LoadLibraryA",
+            nyxia_hle::kernel::abi::win64_load_library_a as *const () as usize,
+        );
+        ctx.modules().register_export(
+            "test_hle",
+            "observe_tls",
+            host_observe_guest_tls as *const () as usize,
+        );
+        ctx.modules()
+            .register_export("test_hle", "rtl_unwind", RtlUnwind as *const () as usize);
+        let _kernel_guard = KernelContext::enter(&ctx);
+        let entry_img = unsafe { ctx.load_module("dispatch_app.exe", None).unwrap() };
+        reset_observations(entry_img.base());
+        let host_gs_before = read_gs_tls_raw();
+        let dispatch_guard = HostExceptionDispatchGuard::install();
+        let value = unsafe { entry_img.call_entry_u64(0).unwrap() };
+        assert_eq!(value, u64::from(SENTINEL));
+        assert_eq!(read_gs_tls_raw(), host_gs_before);
+        assert_eq!(HOST_TLS_PROBE.with(Cell::get), 0x1640_BEEF);
+        drop(dispatch_guard);
+
+        assert_eq!(ctx.modules().static_tls_index("refresh_tls.dll"), Some(1));
+        let obs = take_observations();
+        assert!(obs.host_tls_ok, "host TLS check failed across refresh");
+        assert_eq!(obs.events, vec![0x100, 0x180, 0x200]);
+        assert_eq!(obs.probes.len(), 3);
+        assert_eq!(obs.probes[0].tag, 0x100);
+        assert_eq!(obs.probes[0].slot0, TLS_VALUE);
+        assert_eq!(obs.probes[0].slot1, 0);
+        assert_ne!(obs.probes[0].gs, 0);
+        assert_eq!(obs.probes[1].tag, 0x180);
+        assert_eq!(obs.probes[1].slot0, TLS_VALUE);
+        assert_eq!(obs.probes[1].slot1, DLL_TLS_VALUE);
+        assert_eq!(obs.probes[2].tag, 0x200);
+        assert_eq!(obs.probes[2].slot0, TLS_VALUE);
+        assert_eq!(obs.probes[2].slot1, DLL_TLS_VALUE);
+        assert_ne!(
+            obs.probes[1].gs, obs.probes[0].gs,
+            "SEH handler must observe the refreshed guest TLS table buffer"
+        );
+        assert_eq!(
+            obs.probes[2].gs, obs.probes[1].gs,
+            "landing pad must observe the same refreshed guest TLS table buffer"
+        );
+
+        unsafe { ctx.unload_modules() };
+        println!("DISPATCH164_REFRESH_TLS_OK");
+    }
+
+    #[test]
     fn dispatch164_child_guard_refcount_restore() {
         if !is_child() {
             return;
@@ -3193,6 +3398,17 @@ mod dispatch164_tests {
             restored.map_or(0, |f| f as usize),
             host_filter_zero as *const () as usize,
             "last guard drop must restore the saved previous host filter"
+        );
+
+        // Repeated install/drop lifecycle must restore the same previous host filter.
+        let _ = unsafe { SetUnhandledExceptionFilter(Some(host_filter_zero)) };
+        let guard3 = HostExceptionDispatchGuard::install();
+        drop(guard3);
+        let restored_again = unsafe { SetUnhandledExceptionFilter(Some(host_filter_probe)) };
+        assert_eq!(
+            restored_again.map_or(0, |f| f as usize),
+            host_filter_zero as *const () as usize,
+            "repeated guard drop must restore the saved previous host filter"
         );
         let _ = unsafe { SetUnhandledExceptionFilter(previous) };
         println!("DISPATCH164_GUARD_REFCOUNT_OK");
@@ -3235,6 +3451,14 @@ mod dispatch164_tests {
         let _ = run_child_test(
             "dispatch164_tests::dispatch164_child_guard_refcount_restore",
             "DISPATCH164_GUARD_REFCOUNT_OK",
+        );
+    }
+
+    #[test]
+    fn windows_x64_dispatch164_veh_loadlibrary_tls_refresh_child_process() {
+        let _ = run_child_test(
+            "dispatch164_tests::dispatch164_child_veh_loadlibrary_tls_refresh_seh",
+            "DISPATCH164_REFRESH_TLS_OK",
         );
     }
 }

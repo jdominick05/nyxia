@@ -41,6 +41,7 @@ impl AtomicSpanSlot {
 static SPAN_SLOTS: [AtomicSpanSlot; MAX_LOCK_FREE_MODULE_SPANS] =
     [const { AtomicSpanSlot::new() }; MAX_LOCK_FREE_MODULE_SPANS];
 static SPAN_TABLE_OVERFLOW: AtomicBool = AtomicBool::new(false);
+static SPAN_TABLE_GENERATION: AtomicU64 = AtomicU64::new(0);
 
 enum SpanSlotRead {
     StableInactive,
@@ -62,6 +63,7 @@ fn publish_span_slot(slot: &AtomicSpanSlot, id: u64, base: usize, image_size: us
     slot.image_size.store(image_size, Ordering::SeqCst);
     slot.active.store(true, Ordering::SeqCst);
     slot.seq.store(even, Ordering::SeqCst);
+    SPAN_TABLE_GENERATION.fetch_add(1, Ordering::SeqCst);
 }
 
 fn clear_span_slot(slot: &AtomicSpanSlot) {
@@ -78,6 +80,7 @@ fn clear_span_slot(slot: &AtomicSpanSlot) {
     slot.base.store(0, Ordering::SeqCst);
     slot.image_size.store(0, Ordering::SeqCst);
     slot.seq.store(even, Ordering::SeqCst);
+    SPAN_TABLE_GENERATION.fetch_add(1, Ordering::SeqCst);
 }
 
 fn read_span_slot(slot: &AtomicSpanSlot) -> SpanSlotRead {
@@ -157,33 +160,55 @@ fn remove_span_from_lock_free_table(state: &SpanRegistryState, id: u64) {
     }
 }
 
+const SPAN_TABLE_LOOKUP_RETRIES: usize = 4;
+
 /// Lock-free, allocation-free module span lookup for the exception-dispatch path.
 ///
-/// Returns `Some(base)` only for a coherent active span covering `pc`. Returns `None` for
-/// `pc == 0`, not found, unstable/torn slot retry exhaustion, or table overflow (fail closed).
-/// Never takes a mutex.
+/// Returns `Some(base)` only for a coherent active span covering `pc` whose table
+/// generation did not change across the scan. Returns `None` for `pc == 0`, not found,
+/// table generation churn beyond the bounded retry count, unstable/torn slot retry
+/// exhaustion, or table overflow (fail closed). Never takes a mutex.
 pub(crate) fn lookup_module_base_for_pc_for_exception(pc: usize) -> Option<usize> {
-    if pc == 0 || SPAN_TABLE_OVERFLOW.load(Ordering::Acquire) {
+    if pc == 0 {
         return None;
     }
-    for slot in &SPAN_SLOTS {
-        match read_span_slot(slot) {
-            SpanSlotRead::Stable { base, image_size } => {
-                if base != 0
-                    && image_size != 0
-                    && pc
-                        .checked_sub(base)
-                        .is_some_and(|offset| offset < image_size)
-                {
-                    if SPAN_TABLE_OVERFLOW.load(Ordering::Acquire) {
-                        return None;
+    for _ in 0..SPAN_TABLE_LOOKUP_RETRIES {
+        let generation_before = SPAN_TABLE_GENERATION.load(Ordering::SeqCst);
+        if SPAN_TABLE_OVERFLOW.load(Ordering::Acquire) {
+            return None;
+        }
+        let mut matched = None;
+        let mut unstable = false;
+        for slot in &SPAN_SLOTS {
+            match read_span_slot(slot) {
+                SpanSlotRead::Stable { base, image_size } => {
+                    if base != 0
+                        && image_size != 0
+                        && pc
+                            .checked_sub(base)
+                            .is_some_and(|offset| offset < image_size)
+                    {
+                        matched = Some(base);
+                        break;
                     }
-                    return Some(base);
+                }
+                SpanSlotRead::StableInactive => {}
+                SpanSlotRead::Unstable => {
+                    unstable = true;
+                    break;
                 }
             }
-            SpanSlotRead::StableInactive => {}
-            SpanSlotRead::Unstable => return None,
         }
+        if unstable {
+            return None;
+        }
+        if SPAN_TABLE_GENERATION.load(Ordering::SeqCst) != generation_before {
+            continue;
+        }
+        if SPAN_TABLE_OVERFLOW.load(Ordering::Acquire) {
+            return None;
+        }
+        return matched;
     }
     None
 }

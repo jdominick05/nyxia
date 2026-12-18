@@ -107,33 +107,61 @@ impl GuestTlsExecScope {
 impl Drop for GuestTlsExecScope {
     fn drop(&mut self) {
         if self.active {
-            // SAFETY: `self.frame` was read from `gs:[NYXIA_SWAP_TEB_OFFSET]` on this
-            // thread and remains pinned in `GUARD_STACK` for the lifetime of the guard.
-            unsafe {
-                (*self.frame).in_guest = self.prev_in_guest;
-                let ptr = if self.prev_in_guest != 0 {
-                    (*self.frame).guest_tls_ptr
-                } else {
-                    (*self.frame).host_tls_ptr
-                };
-                crate::tls::write_gs_tls_pointer(ptr);
+            // Guest callbacks can refresh static TLS and replace either the active table
+            // buffer or the thread's swap frame; restore through the current frame.
+            let current = win64::current_thread_swap_frame();
+            let frame = if current.is_null() {
+                self.frame
+            } else {
+                current
+            };
+            if !frame.is_null() {
+                // SAFETY: `frame` is the current thread's pinned swap frame (or the frame
+                // captured on entry if no current frame is installed).
+                unsafe {
+                    (*frame).in_guest = self.prev_in_guest;
+                    let ptr = if self.prev_in_guest != 0 {
+                        let guest = (*frame).guest_tls_ptr;
+                        if guest.is_null() {
+                            (*frame).host_tls_ptr
+                        } else {
+                            guest
+                        }
+                    } else {
+                        (*frame).host_tls_ptr
+                    };
+                    if !ptr.is_null() {
+                        crate::tls::write_gs_tls_pointer(ptr);
+                    }
+                }
             }
         }
     }
 }
 
+/// Decide whether host TLS can be assumed active when no swap frame exists.
+///
+/// The Windows x64 exception path fails closed unless the Slot-0 bridge was already
+/// initialized successfully before the fault; no TLS initialization occurs on the fault path.
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) const fn no_frame_host_tls_usable(bridge_ready: bool) -> bool {
+    bridge_ready
+}
+
 /// RAII guard that switches the calling thread from guest TLS back to host TLS
 /// before host exception-dispatch shims touch Rust thread-local state, and restores
-/// the exact saved `gs:[0x58]` pointer and `in_guest` flag on drop.
+/// guest/host TLS state on drop.
 ///
 /// The swap frame is read through the inline TEB slot (independent of `gs:[0x58]`),
-/// so entry works while guest TLS is active. On non-Windows-x86_64 targets this is
-/// a no-op guard reporting host TLS usable.
+/// so entry works while guest TLS is active. On drop the guard re-resolves the current
+/// swap frame and its `guest_tls_ptr`/`host_tls_ptr` because guest callbacks may invoke
+/// HLE `LoadLibrary`/static-TLS refresh, which replaces the active TLS table buffer
+/// (possibly freeing the old one) or installs a new swap frame. On non-Windows-x86_64
+/// targets this is a no-op guard reporting host TLS usable.
+#[cfg_attr(not(all(windows, target_arch = "x86_64")), allow(dead_code))]
 pub(crate) struct HostTlsEntryGuard {
     #[cfg(all(windows, target_arch = "x86_64"))]
-    frame: *mut win64::ThreadTlsSwapFrame,
-    #[cfg(all(windows, target_arch = "x86_64"))]
-    saved_gs: *mut *mut u8,
+    host_tls_ptr: *mut *mut u8,
     #[cfg(all(windows, target_arch = "x86_64"))]
     prev_in_guest: usize,
     #[cfg(all(windows, target_arch = "x86_64"))]
@@ -142,6 +170,7 @@ pub(crate) struct HostTlsEntryGuard {
     usable: bool,
 }
 
+#[cfg_attr(not(all(windows, target_arch = "x86_64")), allow(dead_code))]
 impl HostTlsEntryGuard {
     /// Enter host TLS context for exception-shim dispatch on the calling thread.
     #[must_use]
@@ -159,7 +188,8 @@ impl HostTlsEntryGuard {
     /// Return whether host Rust thread-local state can be safely accessed.
     ///
     /// No swap frame is normal on a host thread only when the Windows x64 Slot-0
-    /// bridge is available; without the bridge or a swap frame the guard fails closed.
+    /// bridge is already available; without the bridge or a swap frame the guard
+    /// fails closed without initializing TLS state on the exception path.
     #[must_use]
     pub(crate) fn host_tls_usable(&self) -> bool {
         #[cfg(all(windows, target_arch = "x86_64"))]
@@ -173,15 +203,41 @@ impl HostTlsEntryGuard {
     }
 }
 
+#[cfg_attr(not(all(windows, target_arch = "x86_64")), allow(dead_code))]
 impl Drop for HostTlsEntryGuard {
     fn drop(&mut self) {
         #[cfg(all(windows, target_arch = "x86_64"))]
-        if self.swapped && !self.frame.is_null() {
-            // SAFETY: `self.frame` was read from the current thread's pinned swap frame
-            // on entry and remains valid while the thread's guest TLS guard is alive.
-            unsafe {
-                (*self.frame).in_guest = self.prev_in_guest;
-                crate::tls::write_gs_tls_pointer(self.saved_gs);
+        if self.swapped {
+            // Re-resolve the current swap frame on exit: guest callbacks may have refreshed
+            // static TLS in place (replacing `guest_tls_ptr` and freeing the old table) or
+            // installed a new swap frame (moving the TEB slot away from the entry frame).
+            let current = win64::current_thread_swap_frame();
+            if !current.is_null() {
+                // SAFETY: `current` is this thread's live pinned swap frame.
+                unsafe {
+                    (*current).in_guest = self.prev_in_guest;
+                    let ptr = if self.prev_in_guest != 0 {
+                        let guest = (*current).guest_tls_ptr;
+                        if guest.is_null() {
+                            (*current).host_tls_ptr
+                        } else {
+                            guest
+                        }
+                    } else {
+                        (*current).host_tls_ptr
+                    };
+                    if !ptr.is_null() {
+                        crate::tls::write_gs_tls_pointer(ptr);
+                    }
+                }
+            } else if !self.host_tls_ptr.is_null() {
+                // No swap frame remains (the guest TLS guard unwound during the callback):
+                // restore host TLS through the captured host pointer rather than a possibly
+                // freed guest table.
+                // SAFETY: `host_tls_ptr` was read from the live swap frame on entry.
+                unsafe {
+                    crate::tls::write_gs_tls_pointer(self.host_tls_ptr);
+                }
             }
         }
     }
@@ -435,7 +491,19 @@ pub(crate) mod win64 {
         }
     }
 
-    pub fn enter_host_tls_guard() -> super::HostTlsEntryGuard {
+    /// Non-initializing check for the exception path: true only if the Slot-0 bridge
+    /// TLS slot was already allocated successfully. Never calls `TlsAlloc`/`get_or_init`.
+    pub(crate) fn bridge_ready_for_exception_path() -> bool {
+        SWAP_TLS_SLOT.get().is_some_and(|slot| slot.is_some())
+    }
+
+    pub(crate) fn enter_host_tls_guard() -> super::HostTlsEntryGuard {
+        enter_host_tls_guard_with_bridge_ready(bridge_ready_for_exception_path())
+    }
+
+    pub(crate) fn enter_host_tls_guard_with_bridge_ready(
+        bridge_ready: bool,
+    ) -> super::HostTlsEntryGuard {
         let frame = current_thread_swap_frame();
         if !frame.is_null() {
             // SAFETY: `frame` is non-null and pinned for the lifetime of the active guard.
@@ -448,7 +516,7 @@ pub(crate) mod win64 {
                 let needs_switch = saved_gs != host_tls_ptr || prev_in_guest != 0;
                 if needs_switch {
                     // SAFETY: Writes `gs:[0x58]` on the current thread and records the
-                    // prior `in_guest` value for exact restoration on drop.
+                    // prior `in_guest` value for restoration on drop.
                     unsafe {
                         (*frame).in_guest = 0;
                         if saved_gs != host_tls_ptr {
@@ -456,40 +524,31 @@ pub(crate) mod win64 {
                         }
                     }
                     return super::HostTlsEntryGuard {
-                        frame,
-                        saved_gs,
+                        host_tls_ptr,
                         prev_in_guest,
                         swapped: true,
                         usable: true,
                     };
                 }
                 return super::HostTlsEntryGuard {
-                    frame,
-                    saved_gs,
+                    host_tls_ptr,
                     prev_in_guest,
                     swapped: false,
                     usable: true,
                 };
             }
             return super::HostTlsEntryGuard {
-                frame,
-                saved_gs: std::ptr::null_mut(),
+                host_tls_ptr: std::ptr::null_mut(),
                 prev_in_guest: 0,
                 swapped: false,
                 usable: false,
             };
         }
-        // No swap frame: host TLS is already active when the Slot-0 bridge is available.
-        let usable = slot0_bridge_available();
-        let saved_gs = if usable {
-            // SAFETY: Reads the documented Win64 `gs:[0x58]` TLS pointer on this thread.
-            unsafe { crate::tls::read_gs_tls_pointer() }
-        } else {
-            std::ptr::null_mut()
-        };
+        // No swap frame: host TLS is already active only when the Slot-0 bridge was
+        // initialized successfully before this exception-path entry. Fail closed otherwise.
+        let usable = super::no_frame_host_tls_usable(bridge_ready);
         super::HostTlsEntryGuard {
-            frame: std::ptr::null_mut(),
-            saved_gs,
+            host_tls_ptr: std::ptr::null_mut(),
             prev_in_guest: 0,
             swapped: false,
             usable,
@@ -792,5 +851,139 @@ mod tests {
             assert_eq!(unsafe { crate::tls::read_gs_tls_pointer() }, before);
         }
         assert_eq!(unsafe { crate::tls::read_gs_tls_pointer() }, before);
+    }
+
+    #[test]
+    fn host_tls_entry_guard_null_host_ptr_fails_closed_without_mutation() {
+        assert!(slot0_bridge_available());
+        let before_gs = unsafe { crate::tls::read_gs_tls_pointer() };
+        let mut guest_slot0 = 0x1122_3344_5566_7788u64;
+        let mut guest_table = [(&raw mut guest_slot0).cast::<u8>()];
+        let mut frame = Box::new(win64::ThreadTlsSwapFrame::new(
+            std::ptr::null_mut(),
+            guest_table.as_mut_ptr(),
+        ));
+        frame.in_guest = 1;
+        win64::set_thread_swap_frame(&mut *frame);
+        {
+            let guard = HostTlsEntryGuard::enter_for_host();
+            assert!(!guard.host_tls_usable());
+            assert_eq!(unsafe { crate::tls::read_gs_tls_pointer() }, before_gs);
+            assert_eq!(frame.in_guest, 1);
+        }
+        assert_eq!(unsafe { crate::tls::read_gs_tls_pointer() }, before_gs);
+        assert_eq!(frame.in_guest, 1);
+        win64::set_thread_swap_frame(std::ptr::null_mut());
+    }
+
+    #[test]
+    fn host_tls_entry_guard_no_frame_bridge_unavailable_fails_closed() {
+        assert!(slot0_bridge_available());
+        assert!(win64::current_thread_swap_frame().is_null());
+        assert!(!no_frame_host_tls_usable(false));
+        assert!(no_frame_host_tls_usable(true));
+        let before = unsafe { crate::tls::read_gs_tls_pointer() };
+        {
+            let guard = win64::enter_host_tls_guard_with_bridge_ready(false);
+            assert!(!guard.host_tls_usable());
+            assert_eq!(unsafe { crate::tls::read_gs_tls_pointer() }, before);
+        }
+        assert_eq!(unsafe { crate::tls::read_gs_tls_pointer() }, before);
+        {
+            let guard = win64::enter_host_tls_guard_with_bridge_ready(true);
+            assert!(guard.host_tls_usable());
+        }
+        assert_eq!(unsafe { crate::tls::read_gs_tls_pointer() }, before);
+    }
+
+    #[test]
+    fn host_tls_entry_guard_uses_refreshed_table_pointer_on_drop() {
+        assert!(slot0_bridge_available());
+        let host_ptr = unsafe { crate::tls::read_gs_tls_pointer() };
+        let mut block0 = 0x1122_3344_5566_7788u64;
+        let mut block1 = 0x99AA_BBCC_DDEE_FF00u64;
+        let mut old_table = Box::new([(&raw mut block0).cast::<u8>()]);
+        let old_table_ptr = old_table.as_mut_ptr();
+        let mut new_table = Box::new([
+            (&raw mut block0).cast::<u8>(),
+            (&raw mut block1).cast::<u8>(),
+        ]);
+        let new_table_ptr = new_table.as_mut_ptr();
+        let mut frame = Box::new(win64::ThreadTlsSwapFrame::new(host_ptr, old_table_ptr));
+        win64::set_thread_swap_frame(&mut *frame);
+        {
+            let exec = GuestTlsExecScope::enter();
+            assert_eq!(unsafe { crate::tls::read_gs_tls_pointer() }, old_table_ptr);
+            {
+                let guard = HostTlsEntryGuard::enter_for_host();
+                assert!(guard.host_tls_usable());
+                assert_eq!(unsafe { crate::tls::read_gs_tls_pointer() }, host_ptr);
+                // Simulate `GuestStaticTlsGuard::refresh_active` replacing and freeing the
+                // active table buffer while the exception-dispatch guard is active.
+                frame.guest_tls_ptr = new_table_ptr;
+                drop(old_table);
+                assert_eq!(frame.in_guest, 0);
+            }
+            assert_eq!(
+                unsafe { crate::tls::read_gs_tls_pointer() },
+                new_table_ptr,
+                "guard drop must restore the refreshed guest TLS table"
+            );
+            assert_eq!(frame.in_guest, 1);
+            drop(exec);
+        }
+        assert_eq!(unsafe { crate::tls::read_gs_tls_pointer() }, host_ptr);
+        assert_eq!(frame.in_guest, 0);
+        win64::set_thread_swap_frame(std::ptr::null_mut());
+        drop(new_table);
+    }
+
+    #[test]
+    fn host_tls_entry_guard_restores_new_swap_frame_after_refresh() {
+        assert!(slot0_bridge_available());
+        let host_ptr = unsafe { crate::tls::read_gs_tls_pointer() };
+        let mut block0 = 0x1111_2222_3333_4444u64;
+        let mut block1 = 0x5555_6666_7777_8888u64;
+        let mut old_table = Box::new([(&raw mut block0).cast::<u8>()]);
+        let old_table_ptr = old_table.as_mut_ptr();
+        let mut new_table = Box::new([
+            (&raw mut block0).cast::<u8>(),
+            (&raw mut block1).cast::<u8>(),
+        ]);
+        let new_table_ptr = new_table.as_mut_ptr();
+        let mut old_frame = Box::new(win64::ThreadTlsSwapFrame::new(host_ptr, old_table_ptr));
+        win64::set_thread_swap_frame(&mut *old_frame);
+        {
+            let exec = GuestTlsExecScope::enter();
+            assert_eq!(unsafe { crate::tls::read_gs_tls_pointer() }, old_table_ptr);
+            {
+                let guard = HostTlsEntryGuard::enter_for_host();
+                assert!(guard.host_tls_usable());
+                assert_eq!(unsafe { crate::tls::read_gs_tls_pointer() }, host_ptr);
+                assert_eq!(old_frame.in_guest, 0);
+                // Simulate refresh upgrading a placeholder guard by installing a new swap frame.
+                let mut new_frame =
+                    Box::new(win64::ThreadTlsSwapFrame::new(host_ptr, new_table_ptr));
+                win64::set_thread_swap_frame(&mut *new_frame);
+                assert_eq!(new_frame.in_guest, 0);
+                drop(guard);
+                assert_eq!(
+                    unsafe { crate::tls::read_gs_tls_pointer() },
+                    new_table_ptr,
+                    "guard drop must restore through the current swap frame"
+                );
+                assert_eq!(new_frame.in_guest, 1);
+                assert_eq!(
+                    old_frame.in_guest, 0,
+                    "guard drop must not write in_guest to the superseded frame"
+                );
+                drop(exec);
+                assert_eq!(unsafe { crate::tls::read_gs_tls_pointer() }, host_ptr);
+                assert_eq!(new_frame.in_guest, 0);
+                win64::set_thread_swap_frame(std::ptr::null_mut());
+            }
+        }
+        drop(new_table);
+        drop(old_table);
     }
 }

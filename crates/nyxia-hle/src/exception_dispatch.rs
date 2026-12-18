@@ -508,6 +508,20 @@ unsafe fn call_previous_host_filter(
     unsafe { filter(exception_info) }
 }
 
+unsafe fn call_previous_host_filter_guarded(
+    previous_filter: usize,
+    exception_info: *mut ExceptionPointers,
+) -> i32 {
+    if previous_filter == 0 {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    let Some(_reentrancy) = GuestDispatchGuard::try_enter() else {
+        return EXCEPTION_CONTINUE_SEARCH;
+    };
+    // SAFETY: `previous_filter` contract is documented on `dispatch_unhandled_exception_filter`.
+    unsafe { call_previous_host_filter(previous_filter, exception_info) }
+}
+
 /// Dispatch an `EXCEPTION_POINTERS` through the guest VEH handler chain when the exception
 /// `ContextRecord.Rip` lies inside a registered guest module span.
 ///
@@ -545,6 +559,8 @@ pub unsafe fn dispatch_vectored_exception(exception_info: *mut ExceptionPointers
 /// - Guest RIP with a configured non-zero filter invokes the guest filter with the original
 ///   `EXCEPTION_POINTERS*` and maps `-1`/`0`/`1` to themselves; unknown values fail safe to
 ///   `0`. Stack overflow, reentrancy, or invalid pointers return `0` without dispatch.
+/// - Previous-host-filter chaining also uses the per-thread reentrancy guard and stack-overflow
+///   fail-safe, so a faulting previous filter cannot recursively re-enter the shim.
 ///
 /// # Safety
 ///
@@ -558,23 +574,23 @@ pub unsafe fn dispatch_unhandled_exception_filter(
     let Some(view) = (unsafe { read_exception_view(exception_info) }) else {
         return EXCEPTION_CONTINUE_SEARCH;
     };
+    if view.code == EXCEPTION_STACK_OVERFLOW {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
     let guest_rip = crate::seh::lookup_module_base_for_pc_for_exception(view.rip).is_some();
     if !guest_rip {
         // SAFETY: `previous_filter` contract documented above; pointer passes through.
-        return unsafe { call_previous_host_filter(previous_filter, exception_info) };
+        return unsafe { call_previous_host_filter_guarded(previous_filter, exception_info) };
     }
     let Some(state) = crate::kernel::active_unhandled_exception_filter_state() else {
         // SAFETY: No active guest context on this thread; chain the previous host filter.
-        return unsafe { call_previous_host_filter(previous_filter, exception_info) };
+        return unsafe { call_previous_host_filter_guarded(previous_filter, exception_info) };
     };
     if !state.configured {
         // SAFETY: Guest never replaced the top-level filter; chain the previous host filter.
-        return unsafe { call_previous_host_filter(previous_filter, exception_info) };
+        return unsafe { call_previous_host_filter_guarded(previous_filter, exception_info) };
     }
     if state.filter == 0 {
-        return EXCEPTION_CONTINUE_SEARCH;
-    }
-    if view.code == EXCEPTION_STACK_OVERFLOW {
         return EXCEPTION_CONTINUE_SEARCH;
     }
     let Some(_reentrancy) = GuestDispatchGuard::try_enter() else {
@@ -729,6 +745,7 @@ unsafe extern "system" {
     fn SetUnhandledExceptionFilter(
         filter: Option<HostUnhandledFilterCallback>,
     ) -> Option<HostUnhandledFilterCallback>;
+    fn GetCurrentThreadId() -> u32;
 }
 
 #[cfg(all(windows, target_arch = "x86_64"))]
@@ -740,9 +757,70 @@ struct InstalledHostShims {
 }
 
 #[cfg(all(windows, target_arch = "x86_64"))]
+const UEF_PHASE_INACTIVE: u8 = 0;
+#[cfg(all(windows, target_arch = "x86_64"))]
+const UEF_PHASE_INSTALLING: u8 = 1;
+#[cfg(all(windows, target_arch = "x86_64"))]
+const UEF_PHASE_ACTIVE: u8 = 2;
+
+#[cfg(all(windows, target_arch = "x86_64"))]
 static UEF_PREVIOUS_FILTER: AtomicUsize = AtomicUsize::new(0);
 #[cfg(all(windows, target_arch = "x86_64"))]
+static UEF_PHASE: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(UEF_PHASE_INACTIVE);
+#[cfg(all(windows, target_arch = "x86_64"))]
+static UEF_INSTALLER_THREAD_ID: AtomicU32 = AtomicU32::new(0);
+#[cfg(all(windows, target_arch = "x86_64"))]
 static HOST_SHIM_STATE: Mutex<Option<InstalledHostShims>> = Mutex::new(None);
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PreviousFilterResolution {
+    Ready,
+    Wait,
+    FailSafe,
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn resolve_previous_filter_state(
+    phase: u8,
+    installer_thread_id: u32,
+    current_thread_id: u32,
+) -> PreviousFilterResolution {
+    if phase == UEF_PHASE_INSTALLING {
+        if installer_thread_id == current_thread_id {
+            // Same-thread recursive fault during installation: previous filter is not known
+            // yet; fail safe to continue-search instead of spinning on ourselves.
+            PreviousFilterResolution::FailSafe
+        } else {
+            PreviousFilterResolution::Wait
+        }
+    } else {
+        // Active or Inactive (late in-flight call after restore); previous remains published.
+        PreviousFilterResolution::Ready
+    }
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn published_previous_filter_for_shim() -> usize {
+    loop {
+        let phase = UEF_PHASE.load(Ordering::Acquire);
+        let installer_thread_id = UEF_INSTALLER_THREAD_ID.load(Ordering::Acquire);
+        let current_thread_id = if phase == UEF_PHASE_INSTALLING {
+            // SAFETY: `GetCurrentThreadId` has no preconditions and cannot fail.
+            unsafe { GetCurrentThreadId() }
+        } else {
+            0
+        };
+        match resolve_previous_filter_state(phase, installer_thread_id, current_thread_id) {
+            PreviousFilterResolution::Ready => {
+                return UEF_PREVIOUS_FILTER.load(Ordering::Acquire);
+            }
+            PreviousFilterResolution::FailSafe => return 0,
+            PreviousFilterResolution::Wait => std::hint::spin_loop(),
+        }
+    }
+}
 
 #[cfg(all(windows, target_arch = "x86_64"))]
 unsafe extern "system" fn host_vectored_exception_shim(
@@ -766,7 +844,7 @@ unsafe extern "system" fn host_unhandled_exception_filter_shim(
     if !guard.host_tls_usable() {
         return EXCEPTION_CONTINUE_SEARCH;
     }
-    let previous_filter = UEF_PREVIOUS_FILTER.load(Ordering::Acquire);
+    let previous_filter = published_previous_filter_for_shim();
     // SAFETY: OS supplies the `EXCEPTION_POINTERS*`; host TLS has been activated above.
     let disposition =
         unsafe { dispatch_unhandled_exception_filter(exception_info, previous_filter) };
@@ -781,6 +859,13 @@ fn install_host_shims() {
         installed.refs = installed.refs.saturating_add(1);
         return;
     }
+    // Publish the pending phase and installer identity before making the OS filter active.
+    // A concurrent fault on another thread spins briefly until the previous filter is
+    // published; a same-thread recursive fault during installation fails safe to search.
+    // SAFETY: `GetCurrentThreadId` has no preconditions and cannot fail.
+    let installer_thread_id = unsafe { GetCurrentThreadId() };
+    UEF_INSTALLER_THREAD_ID.store(installer_thread_id, Ordering::Release);
+    UEF_PHASE.store(UEF_PHASE_INSTALLING, Ordering::Release);
     // SAFETY: `host_vectored_exception_shim` has `extern "system"` ABI and never unwinds.
     let veh_handle =
         unsafe { AddVectoredExceptionHandler(0, host_vectored_exception_shim) } as usize;
@@ -789,6 +874,7 @@ fn install_host_shims() {
         unsafe { SetUnhandledExceptionFilter(Some(host_unhandled_exception_filter_shim)) }
             .map_or(0, |filter| filter as usize);
     UEF_PREVIOUS_FILTER.store(previous_filter, Ordering::Release);
+    UEF_PHASE.store(UEF_PHASE_ACTIVE, Ordering::Release);
     *state = Some(InstalledHostShims {
         refs: 1,
         veh_handle,
@@ -830,7 +916,10 @@ fn uninstall_host_shims() {
             let _ = SetUnhandledExceptionFilter(previous_filter);
         }
     }
-    UEF_PREVIOUS_FILTER.store(0, Ordering::Release);
+    // Keep `UEF_PREVIOUS_FILTER` published after restore so an in-flight shim that was
+    // entered just before the OS filter swap still chains the real previous host filter.
+    // The next installation overwrites it with the newly captured previous filter.
+    UEF_PHASE.store(UEF_PHASE_INACTIVE, Ordering::Release);
 }
 
 /// Reference-counted process-wide guard installing the Windows x64 host VEH and top-level
@@ -840,8 +929,12 @@ fn uninstall_host_shims() {
 /// `AddVectoredExceptionHandler(0, ...)` (so an app diagnostic `First` VEH remains ahead of it)
 /// and installs the host unhandled-exception filter shim with `SetUnhandledExceptionFilter`,
 /// saving the previous host filter. Overlapping guards share one OS installation; only the
-/// last drop removes the VEH handle and restores the previous host filter. On all other targets
-/// installation and drop are no-ops with no OS FFI reference.
+/// last drop removes the VEH handle and restores the previous host filter. During the 0->1
+/// installation window the shim state is published as installing (other threads wait briefly
+/// for the previous filter publication; a same-thread recursive fault fails safe to search),
+/// and the published previous filter is retained across restore so an in-flight shim still
+/// chains the real previous host filter until the next installation overwrites it. On all
+/// other targets installation and drop are no-ops with no OS FFI reference.
 pub struct HostExceptionDispatchGuard {
     _private: (),
 }
@@ -880,5 +973,50 @@ mod tests {
         let handle = register_vectored_exception_handler(false, 0x1000);
         assert_ne!(handle, 0);
         assert!(unregister_vectored_exception_handler(handle));
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    fn uef_lifecycle_state_chains_published_previous_after_restore() {
+        assert_eq!(
+            resolve_previous_filter_state(UEF_PHASE_ACTIVE, 10, 20),
+            PreviousFilterResolution::Ready
+        );
+        assert_eq!(
+            resolve_previous_filter_state(UEF_PHASE_INACTIVE, 10, 20),
+            PreviousFilterResolution::Ready
+        );
+        assert_eq!(
+            resolve_previous_filter_state(UEF_PHASE_INSTALLING, 10, 20),
+            PreviousFilterResolution::Wait
+        );
+        assert_eq!(
+            resolve_previous_filter_state(UEF_PHASE_INSTALLING, 10, 10),
+            PreviousFilterResolution::FailSafe
+        );
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    fn host_shims_fail_closed_when_swap_frame_host_tls_is_null() {
+        assert!(crate::tls_bridge::slot0_bridge_available());
+        let before_gs = unsafe { crate::tls::read_gs_tls_pointer() };
+        let mut guest_slot0 = 0x1234_5678_9ABC_DEF0u64;
+        let mut guest_table = [(&raw mut guest_slot0).cast::<u8>()];
+        let mut frame = Box::new(crate::tls_bridge::win64::ThreadTlsSwapFrame::new(
+            std::ptr::null_mut(),
+            guest_table.as_mut_ptr(),
+        ));
+        frame.in_guest = 1;
+        crate::tls_bridge::win64::set_thread_swap_frame(&mut *frame);
+
+        let veh_disposition = unsafe { host_vectored_exception_shim(std::ptr::null_mut()) };
+        assert_eq!(veh_disposition, EXCEPTION_CONTINUE_SEARCH);
+        let uef_disposition = unsafe { host_unhandled_exception_filter_shim(std::ptr::null_mut()) };
+        assert_eq!(uef_disposition, EXCEPTION_CONTINUE_SEARCH);
+        assert_eq!(unsafe { crate::tls::read_gs_tls_pointer() }, before_gs);
+        assert_eq!(frame.in_guest, 1);
+
+        crate::tls_bridge::win64::set_thread_swap_frame(std::ptr::null_mut());
     }
 }
