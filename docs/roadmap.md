@@ -25,7 +25,16 @@ Nyxia follows a phased, clean-room bringup: prove storage, OS isolation, and Vul
 | **6F. DXIL SM 6.0+/6.6 Structured CFG, Textures, Samplers & Bindless Heap** | ✅ Complete | Structured CFG/loops/phi nodes, texture/sampler/`RWTexture` bindings, and SM 6.6 `ResourceDescriptorHeap[]` bindless compute showcased live on Page 10 (`dxil-sm66`) of `nyxia-bench.szvd`. |
 | **6G. Delay-Load, `.pdata` Unwinding, Recursive Audit & `LaunchPlan`** | ✅ Complete | Delay-load import resolution, `.pdata` exception unwinding, recursive `.szvd` import auditing, and dry-run `LaunchPlan` diagnostics. |
 | **6H. CLI Audit / Dry-Run Boot Wiring & `alpha.4` Release Prep** | 🔜 In Progress | `--audit-imports` and `--dry-run-boot` CLI wiring in `nyxia-app`, 10-page `nyxia-bench.szvd` v3, and documentation sync. |
-| **6+. Retail Bringup & Compatibility** | 🔜 In Progress | Expanded Win32/console kernel APIs, broader DXIL/D3D12 coverage, living 10-page `nyxia-bench.szvd` capability showcase (each new major capability adds a showcase page + hardware-report verification), and public compatibility tracker ([docs/compatibility.md](compatibility.md)). |
+| **7. Retail Executable Loading & Initialization** | 🔜 In Progress | Retail executable loading and initialization. |
+| **8. Xbox Kernel & D3D12X Bring-Up** | 🔜 In Progress | Xbox kernel and D3D12X bring-up. |
+| **9. Platform Portability** | 🔜 Planned | Platform portability. |
+| **10. First Retail GPU Submission** | 🔜 Planned | First retail GPU submission. |
+| **11. First Visible Retail Frame** | 🔜 Planned | First visible retail frame. |
+| **12. Main Menu & Interactive Input** | 🔜 Planned | Main menu and interactive input. |
+| **13. In-Game Rendering** | 🔜 Planned | In-game rendering. |
+| **14. Rendering Correctness & Stability** | 🔜 Planned | Rendering correctness and stability. |
+| **15. Performance Optimization** | 🔜 Planned | Performance optimization. |
+| **16. Multi-Title Compatibility** | 🔜 Planned | Multi-title compatibility. |
 
 ---
 

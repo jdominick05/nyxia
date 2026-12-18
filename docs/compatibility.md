@@ -28,7 +28,7 @@ See [docs/roadmap.md](roadmap.md) for the milestone plan and [docs/upscaling.md]
 | **Built-in 3D Temporal GFX10.3 Demo** (`nyxia-app --homebrew-3d-demo`) | Clean-Room Homebrew | **Playable** | AMD RDNA3 (Windows) · Mesa `llvmpipe` (Ubuntu 24.04 CI) | Rotating 3D geometry with `GFX10.3 -> SPIR-V 1.6`, depth + motion vectors, and FidelityFX 2.x temporal upscaler seam (`0` Vulkan validation errors). |
 | **Gantry GPU Smoke Proof** (`nyxia-app --smoke`) | Diagnostics | **Diagnostics Only** | AMD RDNA3 (Windows) · Mesa `llvmpipe` (Ubuntu 24.04 CI) | Mounts `.szvd` via `LayeredVfs`, verifies BLAKE3 integrity, compiles GFX10.3 compute shader, and verifies exact buffer readback. |
 | **Open-Source D3D12 / GDK Bringup (DXBC SM5, DXIL SM 6.0+, Xbox GDK)** | Open-Source Bringup | **In-Game** | AMD RDNA3 (Windows) · Mesa `llvmpipe` (Ubuntu 24.04 CI) | `DirectX-Graphics-Samples` patterns (`D3D12HelloTriangle`, `D3D12HelloConstBuffers`, `D3D12HelloTexture` — DXBC SM5 CBV/SRV/static sampler, `GetCopyableFootprints`, `D3D12_APPEND_ALIGNED_ELEMENT`, `Win32Application`), clean-room DXIL SM 6.0+ → SPIR-V 1.6, and Xbox GDK / `DirectStorage` / `XAudio2` HLE verified end-to-end with `0` Vulkan validation errors. |
-| **Retail Xbox Series X|S Titles** | Retail | **Nothing** | — | Broader console kernel/DLL APIs and full retail shader coverage are tracked under Milestone 6+. |
+| **Retail Xbox Series X|S Titles** | Retail | **Nothing** | — | Broader console kernel/DLL APIs and full retail shader coverage are tracked under milestones 7–16 in [roadmap.md](roadmap.md). |
 
 ---
 
