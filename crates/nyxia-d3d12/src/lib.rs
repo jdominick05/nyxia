@@ -23,6 +23,7 @@ pub mod exports;
 pub mod fence;
 pub mod heap;
 pub mod pipeline;
+mod placement;
 pub mod queue;
 pub mod resource;
 pub mod root_sig;

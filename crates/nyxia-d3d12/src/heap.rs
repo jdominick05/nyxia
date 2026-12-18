@@ -15,6 +15,7 @@ use crate::com::{
     IID_ID3D12DESCRIPTOR_HEAP, IID_ID3D12DEVICE_CHILD, IID_ID3D12HEAP, IID_ID3D12OBJECT,
     IID_ID3D12PAGEABLE, IUnknownVtbl, S_OK, unknown_vtbl,
 };
+use crate::placement::PlacementBacking;
 use crate::types::{
     D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_DESCRIPTOR_HEAP_DESC,
     D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
@@ -32,12 +33,13 @@ pub const MAX_DESCRIPTOR_GPU_HANDLE_SLOTS: u32 = 1 << 27;
 /// Implementation safety cap for one descriptor heap allocation.
 ///
 /// Chosen above the observed large shader-visible heap size (~1.25M slots) and below the GPU
-/// handle encoding limit. CPU slot storage is exactly 32 bytes per slot (64 MiB for the
-/// 2,097,152-slot cap), and the CPU mirror adds `count * size_of::<CpuDescriptorSlot>()` bytes,
-/// so the combined eager local backing is `count * (32 + size_of::<CpuDescriptorSlot>())` bytes
-/// — above 64 MiB at the cap but bounded far below multi-GiB eager allocations for `u32` counts.
-/// Counts above this cap fail closed with `E_OUTOFMEMORY` before host creation or storage
-/// allocation.
+/// handle encoding limit. For an unplaced host-owned heap, CPU slot storage is exactly 32
+/// bytes per slot and the CPU mirror adds `count * size_of::<CpuDescriptorSlot>()` bytes, so
+/// eager local backing is `count * (32 + size_of::<CpuDescriptorSlot>())` bytes (storage alone
+/// is 64 MiB at the 2,097,152-slot cap). For a placed heap, guest memory owns the
+/// `count * 32` descriptor bytes and Nyxia allocates only the local mirror,
+/// `count * size_of::<CpuDescriptorSlot>()` bytes. Counts above this cap fail closed with
+/// `E_OUTOFMEMORY` before host creation or local allocation.
 pub const MAX_DESCRIPTOR_HEAP_DESCRIPTORS: u32 = 1 << 21;
 
 const _: () = assert!(MAX_DESCRIPTOR_HEAP_DESCRIPTORS <= MAX_DESCRIPTOR_GPU_HANDLE_SLOTS);
@@ -56,6 +58,41 @@ const _: () = assert!(
         && align_of::<CpuDescriptorSlotStorage>() == DESCRIPTOR_HANDLE_INCREMENT
 );
 
+#[cfg(test)]
+thread_local! {
+    static TEST_ALLOC_EVENTS: std::cell::RefCell<Vec<&'static str>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+pub(crate) fn record_test_alloc_event(event: &'static str) {
+    TEST_ALLOC_EVENTS.with(|events| events.borrow_mut().push(event));
+}
+
+#[cfg(test)]
+pub(crate) fn take_test_alloc_events() -> Vec<&'static str> {
+    TEST_ALLOC_EVENTS.with(|events| events.borrow_mut().split_off(0))
+}
+
+/// Fallibly allocate only the local CPU-side descriptor mirror (`Vec<CpuDescriptorSlot>`).
+///
+/// Used for placed heaps, where guest memory owns the 32-byte CPU descriptor range and Nyxia
+/// allocates no [`CpuDescriptorSlotStorage`]. Capacity failure maps to `E_OUTOFMEMORY`.
+pub(crate) fn try_alloc_descriptor_heap_mirror(
+    count: u32,
+) -> Result<Vec<CpuDescriptorSlot>, HRESULT> {
+    if count > MAX_DESCRIPTOR_HEAP_DESCRIPTORS {
+        return Err(E_OUTOFMEMORY);
+    }
+    #[cfg(test)]
+    record_test_alloc_event("mirror-alloc");
+    let count = count as usize;
+    let mut mirror = Vec::new();
+    mirror.try_reserve_exact(count).map_err(|_| E_OUTOFMEMORY)?;
+    mirror.resize(count, CpuDescriptorSlot::Empty);
+    Ok(mirror)
+}
+
 /// Fallibly allocate CPU-addressable descriptor backing and its CPU-side mirror.
 ///
 /// Both allocations use `try_reserve_exact`; capacity failure maps to `E_OUTOFMEMORY`.
@@ -65,26 +102,50 @@ pub(crate) fn try_alloc_descriptor_heap_storage(
     if count > MAX_DESCRIPTOR_HEAP_DESCRIPTORS {
         return Err(E_OUTOFMEMORY);
     }
-    let count = count as usize;
+    #[cfg(test)]
+    record_test_alloc_event("storage-alloc");
+    let count_usize = count as usize;
     let mut storage = Vec::new();
     storage
-        .try_reserve_exact(count)
+        .try_reserve_exact(count_usize)
         .map_err(|_| E_OUTOFMEMORY)?;
-    storage.resize_with(count, || CpuDescriptorSlotStorage {
+    storage.resize_with(count_usize, || CpuDescriptorSlotStorage {
         bytes: [0u8; DESCRIPTOR_HANDLE_INCREMENT],
     });
-    let mut mirror = Vec::new();
-    mirror.try_reserve_exact(count).map_err(|_| E_OUTOFMEMORY)?;
-    mirror.resize(count, CpuDescriptorSlot::Empty);
+    let mirror = try_alloc_descriptor_heap_mirror(count)?;
     Ok((storage.into_boxed_slice(), mirror))
 }
 
-/// Allocate local descriptor heap storage while cleaning up a created host heap on failure.
+/// Allocate a local descriptor-heap backing while cleaning up a created host heap on failure.
 ///
 /// `allocate` performs the fallible local storage/mirror allocation. If it returns `Err(hr)`,
 /// `release_host_heap` is called exactly once for a `Some(host_heap)` ID and never for `None`,
 /// then `Err(hr)` is returned unchanged. On success the host heap is left live and no release
 /// callback runs.
+pub(crate) fn try_alloc_descriptor_heap_backing_or_release<B, A, R>(
+    host_heap: Option<DescriptorHeapId>,
+    allocate: A,
+    release_host_heap: R,
+) -> Result<B, HRESULT>
+where
+    A: FnOnce() -> Result<B, HRESULT>,
+    R: FnOnce(DescriptorHeapId),
+{
+    match allocate() {
+        Ok(allocated) => Ok(allocated),
+        Err(hr) => {
+            if let Some(id) = host_heap {
+                release_host_heap(id);
+            }
+            Err(hr)
+        }
+    }
+}
+
+/// Allocate local descriptor heap storage while cleaning up a created host heap on failure.
+///
+/// Compatibility wrapper over [`try_alloc_descriptor_heap_backing_or_release`] retained for
+/// existing callers and tests.
 pub(crate) fn try_alloc_descriptor_heap_storage_or_release<A, R>(
     count: u32,
     host_heap: Option<DescriptorHeapId>,
@@ -95,15 +156,7 @@ where
     A: FnOnce(u32) -> Result<(Box<[CpuDescriptorSlotStorage]>, Vec<CpuDescriptorSlot>), HRESULT>,
     R: FnOnce(DescriptorHeapId),
 {
-    match allocate(count) {
-        Ok(allocated) => Ok(allocated),
-        Err(hr) => {
-            if let Some(id) = host_heap {
-                release_host_heap(id);
-            }
-            Err(hr)
-        }
-    }
+    try_alloc_descriptor_heap_backing_or_release(host_heap, || allocate(count), release_host_heap)
 }
 
 /// Encode `(heap_id, slot)` into a `D3D12_GPU_DESCRIPTOR_HANDLE`.
@@ -167,6 +220,14 @@ pub enum CpuDescriptorSlot {
     Shader(Descriptor),
 }
 
+/// Mutually exclusive CPU backing for one descriptor heap entry.
+pub(crate) enum HeapCpuBacking {
+    /// Host-owned, zero-initialized 32-byte descriptor slots allocated by Nyxia.
+    Owned(Box<[CpuDescriptorSlotStorage]>),
+    /// Guest-owned placement address/range registered by value; never read/written/freed.
+    Placed(PlacementBacking),
+}
+
 /// Per-heap backing entry stored in [`DescriptorRegistry`].
 pub struct HeapEntry {
     /// Heap description.
@@ -175,16 +236,75 @@ pub struct HeapEntry {
     pub host_heap: Option<DescriptorHeapId>,
     /// CPU-side slot mirror (used for RTV/DSV and descriptor validation).
     pub slots: RwLock<Vec<CpuDescriptorSlot>>,
-    cpu_storage: Box<[CpuDescriptorSlotStorage]>,
+    cpu_backing: HeapCpuBacking,
     com_ptr: AtomicUsize,
 }
 
 impl HeapEntry {
     /// Address of the first CPU descriptor slot in this heap's backing storage.
+    ///
+    /// For an owned heap this is the host-allocated 32-byte-aligned slot storage pointer; for
+    /// a placed heap it is the guest-owned placement address registered by value.
     #[must_use]
     pub fn cpu_base(&self) -> usize {
-        self.cpu_storage.as_ptr() as usize
+        match &self.cpu_backing {
+            HeapCpuBacking::Owned(storage) => storage.as_ptr() as usize,
+            HeapCpuBacking::Placed(backing) => backing.address,
+        }
     }
+
+    /// Validated `(base, byte_len)` CPU range of this heap, or `None` if an invariant is broken.
+    ///
+    /// Fails closed without panicking so registry lookups and overlap checks never accept a
+    /// malformed range.
+    #[must_use]
+    pub(crate) fn cpu_range(&self) -> Option<(usize, usize)> {
+        let expected_len = usize::try_from(self.desc.num_descriptors)
+            .ok()?
+            .checked_mul(DESCRIPTOR_HANDLE_INCREMENT)?;
+        if expected_len == 0 {
+            return None;
+        }
+        let (base, byte_len) = match &self.cpu_backing {
+            HeapCpuBacking::Owned(storage) => (
+                storage.as_ptr() as usize,
+                storage.len().checked_mul(DESCRIPTOR_HANDLE_INCREMENT)?,
+            ),
+            HeapCpuBacking::Placed(backing) => (backing.address, backing.byte_len),
+        };
+        if base == 0
+            || byte_len != expected_len
+            || byte_len % DESCRIPTOR_HANDLE_INCREMENT != 0
+            || base % DESCRIPTOR_HANDLE_INCREMENT != 0
+        {
+            return None;
+        }
+        base.checked_add(byte_len)?;
+        Some((base, byte_len))
+    }
+
+    /// Whether this entry uses guest-owned placement backing.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn is_placed(&self) -> bool {
+        matches!(self.cpu_backing, HeapCpuBacking::Placed(_))
+    }
+}
+
+/// Authoritative insertion failure for [`DescriptorRegistry::try_insert`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RegistryInsertError {
+    /// Candidate CPU range is invalid or overlaps/duplicates a live heap range.
+    RangeConflict,
+    /// Numeric heap ID space is exhausted (`0` or `u32::MAX`).
+    IdExhausted,
+}
+
+fn ranges_overlap(a_base: usize, a_len: usize, b_base: usize, b_len: usize) -> bool {
+    let (Some(a_end), Some(b_end)) = (a_base.checked_add(a_len), b_base.checked_add(b_len)) else {
+        return true;
+    };
+    a_base < b_end && b_base < a_end
 }
 
 /// A resolved CPU descriptor handle pointing at a live heap slot.
@@ -219,15 +339,56 @@ impl DescriptorRegistry {
         }
     }
 
-    /// Register a new heap and return its numeric ID.
+    /// Return whether `[base, base + byte_len)` is non-empty and disjoint from every live
+    /// heap's CPU range (owned or placed).
     ///
-    /// IDs are allocated without wraparound; a zero id is never issued and exhaustion
-    /// returns `None`.
-    pub fn insert(&self, entry: Arc<HeapEntry>) -> Option<u32> {
+    /// This is an advisory preflight for creation; [`Self::try_insert`] rechecks under the
+    /// registry write lock so concurrent duplicate/overlapping placements cannot both succeed.
+    #[must_use]
+    pub(crate) fn cpu_range_available(&self, base: usize, byte_len: usize) -> bool {
+        if base == 0 || byte_len == 0 {
+            return false;
+        }
+        if base.checked_add(byte_len).is_none() {
+            return false;
+        }
+        let heaps = self.heaps.read().unwrap_or_else(|p| p.into_inner());
+        for entry in heaps.values() {
+            let Some((entry_base, entry_len)) = entry.cpu_range() else {
+                return false;
+            };
+            if ranges_overlap(base, byte_len, entry_base, entry_len) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Authoritatively register a new heap and return its numeric ID.
+    ///
+    /// Validates the candidate CPU range and rejects any overlap/duplicate against live
+    /// entries while holding the registry write lock, then allocates a wrap-safe non-zero ID
+    /// (`0`/`u32::MAX` exhaustion returns `IdExhausted`). No host call runs under the lock.
+    pub(crate) fn try_insert(&self, entry: Arc<HeapEntry>) -> Result<u32, RegistryInsertError> {
+        let Some((base, byte_len)) = entry.cpu_range() else {
+            return Err(RegistryInsertError::RangeConflict);
+        };
+        if base.checked_add(byte_len).is_none() {
+            return Err(RegistryInsertError::RangeConflict);
+        }
+        let mut heaps = self.heaps.write().unwrap_or_else(|p| p.into_inner());
+        for existing in heaps.values() {
+            let Some((existing_base, existing_len)) = existing.cpu_range() else {
+                return Err(RegistryInsertError::RangeConflict);
+            };
+            if ranges_overlap(base, byte_len, existing_base, existing_len) {
+                return Err(RegistryInsertError::RangeConflict);
+            }
+        }
         let mut cur = self.next_id.load(Ordering::Relaxed);
         let id = loop {
             if cur == 0 || cur == u32::MAX {
-                return None;
+                return Err(RegistryInsertError::IdExhausted);
             }
             match self.next_id.compare_exchange_weak(
                 cur,
@@ -239,11 +400,22 @@ impl DescriptorRegistry {
                 Err(next) => cur = next,
             }
         };
-        self.heaps
-            .write()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(id, entry);
-        Some(id)
+        heaps.insert(id, entry);
+        Ok(id)
+    }
+
+    /// Register a new heap and return its numeric ID.
+    ///
+    /// IDs are allocated without wraparound; a zero id is never issued and exhaustion or a
+    /// CPU-range conflict returns `None`. Existing callers keep this compatibility surface;
+    /// heap creation uses the internal range-aware insert path to distinguish those errors.
+    pub fn insert(&self, entry: Arc<HeapEntry>) -> Option<u32> {
+        self.try_insert(entry).ok()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_next_id_for_test(&self, next: u32) {
+        self.next_id.store(next, Ordering::Relaxed);
     }
 
     /// Look up a heap by numeric ID.
@@ -275,10 +447,13 @@ impl DescriptorRegistry {
         }
         let heaps = self.heaps.read().unwrap_or_else(|p| p.into_inner());
         for (&heap_id, entry) in heaps.iter() {
-            let Some(offset) = ptr.checked_sub(entry.cpu_base()) else {
+            let Some((base, byte_len)) = entry.cpu_range() else {
                 continue;
             };
-            if !offset.is_multiple_of(DESCRIPTOR_HANDLE_INCREMENT) {
+            let Some(offset) = ptr.checked_sub(base) else {
+                continue;
+            };
+            if offset >= byte_len || !offset.is_multiple_of(DESCRIPTOR_HANDLE_INCREMENT) {
                 continue;
             }
             let slot = offset / DESCRIPTOR_HANDLE_INCREMENT;
@@ -510,26 +685,33 @@ unsafe extern "win64" fn heap_release(this: *mut c_void) -> u32 {
 }
 
 /// Create a new `ID3D12DescriptorHeap` COM object from prepared backing storage.
+///
+/// On authoritative registry insertion failure the created host heap (if any) is destroyed
+/// exactly once outside the registry lock and the local entry/backing is dropped; guest
+/// placement memory is never touched or freed.
 pub(crate) fn new_descriptor_heap(
     host: Arc<dyn HostGpu>,
     registry: Arc<DescriptorRegistry>,
     desc: D3D12_DESCRIPTOR_HEAP_DESC,
     host_heap: Option<DescriptorHeapId>,
-    cpu_storage: Box<[CpuDescriptorSlotStorage]>,
+    cpu_backing: HeapCpuBacking,
     slots: Vec<CpuDescriptorSlot>,
-) -> Option<ComPtr<ID3D12DescriptorHeap>> {
+) -> Result<ComPtr<ID3D12DescriptorHeap>, RegistryInsertError> {
     let entry = Arc::new(HeapEntry {
         desc,
         host_heap,
         slots: RwLock::new(slots),
-        cpu_storage,
+        cpu_backing,
         com_ptr: AtomicUsize::new(0),
     });
-    let Some(heap_id) = registry.insert(Arc::clone(&entry)) else {
-        if let Some(host_heap) = host_heap {
-            host.destroy_descriptor_heap(host_heap);
+    let heap_id = match registry.try_insert(Arc::clone(&entry)) {
+        Ok(id) => id,
+        Err(error) => {
+            if let Some(host_heap) = host_heap {
+                host.destroy_descriptor_heap(host_heap);
+            }
+            return Err(error);
         }
-        return None;
     };
     let heap = ComObject::new(
         &HEAP_VTBL,
@@ -545,7 +727,7 @@ pub(crate) fn new_descriptor_heap(
     entry.com_ptr.store(this, Ordering::Release);
     heap.state.com_this.store(this, Ordering::Release);
     register_live_heap(this, heap_id, entry);
-    Some(heap)
+    Ok(heap)
 }
 
 unsafe extern "win64" fn heap_get_desc(this: *mut c_void) -> D3D12_DESCRIPTOR_HEAP_DESC {
@@ -733,7 +915,26 @@ mod tests {
             },
             host_heap: None,
             slots: RwLock::new(slots),
-            cpu_storage: storage,
+            cpu_backing: HeapCpuBacking::Owned(storage),
+            com_ptr: AtomicUsize::new(0),
+        })
+    }
+
+    fn placed_entry(count: u32, address: usize) -> Arc<HeapEntry> {
+        let slots = try_alloc_descriptor_heap_mirror(count).expect("mirror");
+        Arc::new(HeapEntry {
+            desc: D3D12_DESCRIPTOR_HEAP_DESC {
+                ty: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                num_descriptors: count,
+                flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                node_mask: 0,
+            },
+            host_heap: None,
+            slots: RwLock::new(slots),
+            cpu_backing: HeapCpuBacking::Placed(PlacementBacking {
+                address,
+                byte_len: count as usize * DESCRIPTOR_HANDLE_INCREMENT,
+            }),
             com_ptr: AtomicUsize::new(0),
         })
     }
@@ -841,9 +1042,17 @@ mod tests {
             cap * size_of::<CpuDescriptorSlotStorage>(),
             64 * 1024 * 1024
         );
+        let mirror_bytes = cap * size_of::<CpuDescriptorSlot>();
         let combined = cap * (DESCRIPTOR_HANDLE_INCREMENT + size_of::<CpuDescriptorSlot>());
+        assert_eq!(combined, 64 * 1024 * 1024 + mirror_bytes);
         assert!(combined > 64 * 1024 * 1024);
         assert!(combined < 1024 * 1024 * 1024);
+        // Placed backing allocates only the mirror locally.
+        assert_eq!(
+            try_alloc_descriptor_heap_mirror(8).expect("mirror").len()
+                * size_of::<CpuDescriptorSlot>(),
+            8 * size_of::<CpuDescriptorSlot>()
+        );
     }
 
     #[test]
@@ -926,5 +1135,382 @@ mod tests {
         assert!(is_live_heap(0x2000usize as *const c_void));
         unregister_live_heap(0x2000);
         assert!(!is_live_heap(0x2000usize as *const c_void));
+    }
+
+    #[test]
+    fn placed_backing_uses_guest_address_and_only_a_local_mirror() {
+        let registry = DescriptorRegistry::new();
+        let address = 0x2000_0400usize;
+        let entry = placed_entry(4, address);
+        assert!(entry.is_placed());
+        assert_eq!(entry.cpu_base(), address);
+        assert_eq!(
+            entry.cpu_range(),
+            Some((address, 4 * DESCRIPTOR_HANDLE_INCREMENT))
+        );
+        {
+            let slots = entry.slots.read().unwrap();
+            assert_eq!(slots.len(), 4);
+            assert!(
+                slots
+                    .iter()
+                    .all(|slot| matches!(slot, CpuDescriptorSlot::Empty))
+            );
+        }
+        let id = registry.try_insert(Arc::clone(&entry)).expect("placed id");
+        let base = registry
+            .resolve_cpu_handle(D3D12_CPU_DESCRIPTOR_HANDLE { ptr: address })
+            .expect("placed base resolves");
+        assert_eq!((base.heap_id, base.slot), (id, 0));
+        assert!(Arc::ptr_eq(&base.entry, &entry));
+        let last = registry
+            .resolve_cpu_handle(D3D12_CPU_DESCRIPTOR_HANDLE {
+                ptr: address + 3 * DESCRIPTOR_HANDLE_INCREMENT,
+            })
+            .expect("placed last resolves");
+        assert_eq!((last.heap_id, last.slot), (id, 3));
+        for ptr in [
+            0,
+            address + 1,
+            address + 4 * DESCRIPTOR_HANDLE_INCREMENT,
+            address + 4 * DESCRIPTOR_HANDLE_INCREMENT + 32,
+            address - DESCRIPTOR_HANDLE_INCREMENT,
+            0x9999_0000,
+        ] {
+            assert!(
+                registry
+                    .resolve_cpu_handle(D3D12_CPU_DESCRIPTOR_HANDLE { ptr })
+                    .is_none(),
+                "ptr={ptr:#x} must not resolve"
+            );
+        }
+        registry.remove(id);
+        assert!(
+            registry
+                .resolve_cpu_handle(D3D12_CPU_DESCRIPTOR_HANDLE { ptr: address })
+                .is_none()
+        );
+
+        let owned = test_entry(4);
+        assert!(!owned.is_placed());
+        assert_eq!(owned.cpu_base() % DESCRIPTOR_HANDLE_INCREMENT, 0);
+        assert_eq!(
+            owned.cpu_range(),
+            Some((owned.cpu_base(), 4 * DESCRIPTOR_HANDLE_INCREMENT))
+        );
+    }
+
+    #[test]
+    fn mirror_allocation_rejects_over_cap_counts_before_allocating() {
+        for count in [MAX_DESCRIPTOR_HEAP_DESCRIPTORS + 1, u32::MAX] {
+            assert!(matches!(
+                try_alloc_descriptor_heap_mirror(count),
+                Err(hr) if hr == E_OUTOFMEMORY
+            ));
+        }
+        assert_eq!(
+            try_alloc_descriptor_heap_mirror(2)
+                .expect("small mirror")
+                .len(),
+            2
+        );
+    }
+
+    #[test]
+    fn generic_backing_cleanup_helper_releases_host_heap_only_on_failure() {
+        let host_id = DescriptorHeapId::new(9, 1);
+        let mut released = Vec::new();
+        let result: Result<(HeapCpuBacking, Vec<CpuDescriptorSlot>), HRESULT> =
+            try_alloc_descriptor_heap_backing_or_release(
+                Some(host_id),
+                || {
+                    let mirror = try_alloc_descriptor_heap_mirror(3)?;
+                    Ok((
+                        HeapCpuBacking::Placed(PlacementBacking {
+                            address: 0x4000_0000,
+                            byte_len: 3 * DESCRIPTOR_HANDLE_INCREMENT,
+                        }),
+                        mirror,
+                    ))
+                },
+                |id| released.push(id),
+            );
+        let (backing, mirror) = result.expect("placed allocation succeeds");
+        assert!(matches!(backing, HeapCpuBacking::Placed(_)));
+        assert_eq!(mirror.len(), 3);
+        assert!(released.is_empty());
+
+        let mut released = Vec::new();
+        let result: Result<Vec<CpuDescriptorSlot>, HRESULT> =
+            try_alloc_descriptor_heap_backing_or_release(
+                Some(host_id),
+                || Err(E_OUTOFMEMORY),
+                |id| released.push(id),
+            );
+        assert!(matches!(result, Err(hr) if hr == E_OUTOFMEMORY));
+        assert_eq!(released, vec![host_id]);
+
+        let mut released = 0usize;
+        let result: Result<Vec<CpuDescriptorSlot>, HRESULT> =
+            try_alloc_descriptor_heap_backing_or_release(
+                None,
+                || Err(E_INVALIDARG),
+                |_| released += 1,
+            );
+        assert!(matches!(result, Err(hr) if hr == E_INVALIDARG));
+        assert_eq!(released, 0);
+
+        // A real placed mirror cap rejection flows through the same single host-heap cleanup.
+        let mut released = Vec::new();
+        let result: Result<(HeapCpuBacking, Vec<CpuDescriptorSlot>), HRESULT> =
+            try_alloc_descriptor_heap_backing_or_release(
+                Some(host_id),
+                || {
+                    let mirror =
+                        try_alloc_descriptor_heap_mirror(MAX_DESCRIPTOR_HEAP_DESCRIPTORS + 1)?;
+                    Ok((
+                        HeapCpuBacking::Placed(PlacementBacking {
+                            address: 0x4000_0000,
+                            byte_len: 32,
+                        }),
+                        mirror,
+                    ))
+                },
+                |id| released.push(id),
+            );
+        assert!(matches!(result, Err(hr) if hr == E_OUTOFMEMORY));
+        assert_eq!(released, vec![host_id]);
+    }
+
+    #[test]
+    fn registry_rejects_duplicate_partial_and_owned_overlaps_and_allows_adjacent() {
+        let registry = DescriptorRegistry::new();
+        let base = 0x2000_0400usize;
+        let first = placed_entry(4, base); // [base, base + 128)
+        let first_id = registry.try_insert(Arc::clone(&first)).expect("first");
+        assert_eq!(first_id, 1);
+        assert!(!registry.cpu_range_available(base, 4 * DESCRIPTOR_HANDLE_INCREMENT));
+        assert!(!registry.cpu_range_available(base + 32, 4 * DESCRIPTOR_HANDLE_INCREMENT));
+        assert!(!registry.cpu_range_available(base - 32, 4 * DESCRIPTOR_HANDLE_INCREMENT));
+        assert!(!registry.cpu_range_available(0, 32));
+        assert!(!registry.cpu_range_available(base, 0));
+        assert!(!registry.cpu_range_available(usize::MAX, 2));
+
+        for overlapping in [
+            placed_entry(4, base),
+            placed_entry(4, base + 32),
+            placed_entry(4, base - 32),
+            placed_entry(2, base + 64),
+            placed_entry(1, base),
+            placed_entry(8, base - 64),
+        ] {
+            assert_eq!(
+                registry.try_insert(overlapping).err(),
+                Some(RegistryInsertError::RangeConflict)
+            );
+        }
+        // Conflict rejections did not consume IDs.
+        assert!(registry.cpu_range_available(base - 64, 64));
+        assert!(registry.cpu_range_available(base + 128, 64));
+        let lower = placed_entry(2, base - 64); // adjacent below
+        let upper = placed_entry(2, base + 128); // adjacent above
+        assert_eq!(registry.try_insert(lower).expect("lower adjacent"), 2);
+        assert_eq!(registry.try_insert(upper).expect("upper adjacent"), 3);
+
+        // Overlap with a live host-owned heap's boxed storage is rejected too.
+        let owned_registry = DescriptorRegistry::new();
+        let owned = test_entry(4);
+        let owned_base = owned.cpu_base();
+        let owned_id = owned_registry
+            .try_insert(Arc::clone(&owned))
+            .expect("owned");
+        assert!(!owned_registry.cpu_range_available(owned_base, 4 * DESCRIPTOR_HANDLE_INCREMENT));
+        assert_eq!(
+            owned_registry.try_insert(placed_entry(4, owned_base)).err(),
+            Some(RegistryInsertError::RangeConflict)
+        );
+        assert_eq!(
+            owned_registry
+                .try_insert(placed_entry(2, owned_base + 32))
+                .err(),
+            Some(RegistryInsertError::RangeConflict)
+        );
+        owned_registry.remove(owned_id);
+
+        // Removal unregisters the range; reusing it succeeds with a new ID.
+        registry.remove(first_id);
+        assert!(registry.cpu_range_available(base, 4 * DESCRIPTOR_HANDLE_INCREMENT));
+        let reused_id = registry
+            .try_insert(placed_entry(4, base))
+            .expect("reused range");
+        assert_ne!(reused_id, first_id);
+        assert_eq!(registry.get(reused_id).unwrap().cpu_base(), base);
+    }
+
+    #[test]
+    fn malformed_backing_ranges_fail_closed() {
+        let make = |address: usize, byte_len: usize| {
+            Arc::new(HeapEntry {
+                desc: D3D12_DESCRIPTOR_HEAP_DESC {
+                    ty: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    num_descriptors: 4,
+                    flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    node_mask: 0,
+                },
+                host_heap: None,
+                slots: RwLock::new(vec![CpuDescriptorSlot::Empty; 4]),
+                cpu_backing: HeapCpuBacking::Placed(PlacementBacking { address, byte_len }),
+                com_ptr: AtomicUsize::new(0),
+            })
+        };
+        let registry = DescriptorRegistry::new();
+        for (address, byte_len) in [
+            (0usize, 4 * DESCRIPTOR_HANDLE_INCREMENT),
+            (0x2000_0000 + 16, 4 * DESCRIPTOR_HANDLE_INCREMENT),
+            (0x2000_0000, 0),
+            (0x2000_0000, 3 * DESCRIPTOR_HANDLE_INCREMENT),
+            (0x2000_0000, 5 * DESCRIPTOR_HANDLE_INCREMENT),
+            (usize::MAX - 31, 4 * DESCRIPTOR_HANDLE_INCREMENT),
+        ] {
+            let entry = make(address, byte_len);
+            assert!(entry.cpu_range().is_none(), "{address:#x}/{byte_len}");
+            assert_eq!(
+                registry.try_insert(Arc::clone(&entry)).err(),
+                Some(RegistryInsertError::RangeConflict)
+            );
+            assert!(
+                registry
+                    .resolve_cpu_handle(D3D12_CPU_DESCRIPTOR_HANDLE { ptr: address })
+                    .is_none()
+            );
+            if address == 0 || byte_len == 0 || address.checked_add(byte_len).is_none() {
+                assert!(!registry.cpu_range_available(address, byte_len));
+            }
+            assert!(registry.get(1).is_none());
+        }
+    }
+
+    #[test]
+    fn placed_registry_range_checks_recover_from_poisoned_lock() {
+        let registry = DescriptorRegistry::new();
+        let result = std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    let _guard = registry.heaps.write().unwrap();
+                    panic!("poison registry lock intentionally");
+                })
+                .join()
+        });
+        assert!(result.is_err());
+        assert!(registry.heaps.is_poisoned());
+        let base = 0x2800_0000usize;
+        assert!(registry.cpu_range_available(base, 4 * DESCRIPTOR_HANDLE_INCREMENT));
+        let id = registry
+            .try_insert(placed_entry(4, base))
+            .expect("placed insert recovers");
+        assert!(!registry.cpu_range_available(base, 4 * DESCRIPTOR_HANDLE_INCREMENT));
+        assert_eq!(
+            registry.try_insert(placed_entry(4, base)).err(),
+            Some(RegistryInsertError::RangeConflict)
+        );
+        let resolved = registry
+            .resolve_cpu_handle(D3D12_CPU_DESCRIPTOR_HANDLE {
+                ptr: base + 2 * DESCRIPTOR_HANDLE_INCREMENT,
+            })
+            .expect("resolve recovers");
+        assert_eq!((resolved.heap_id, resolved.slot), (id, 2));
+        registry.remove(id);
+        assert!(registry.cpu_range_available(base, 4 * DESCRIPTOR_HANDLE_INCREMENT));
+        assert!(
+            registry
+                .resolve_cpu_handle(D3D12_CPU_DESCRIPTOR_HANDLE { ptr: base })
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn try_insert_reports_id_exhaustion_and_range_conflict_precedence() {
+        let registry = DescriptorRegistry::new();
+        let entry = placed_entry(2, 0x3000_0000);
+        registry.set_next_id_for_test(u32::MAX);
+        assert_eq!(
+            registry.try_insert(Arc::clone(&entry)).err(),
+            Some(RegistryInsertError::IdExhausted)
+        );
+        registry.set_next_id_for_test(0);
+        assert_eq!(
+            registry.try_insert(Arc::clone(&entry)).err(),
+            Some(RegistryInsertError::IdExhausted)
+        );
+        registry.set_next_id_for_test(1);
+        let first_id = registry.try_insert(Arc::clone(&entry)).expect("first");
+        registry.set_next_id_for_test(u32::MAX);
+        assert_eq!(
+            registry.try_insert(placed_entry(2, 0x3000_0000)).err(),
+            Some(RegistryInsertError::RangeConflict)
+        );
+        registry.remove(first_id);
+    }
+
+    #[test]
+    fn placed_address_reuse_alias_is_deterministic() {
+        let registry = DescriptorRegistry::new();
+        let base = 0x7000_0400usize;
+        let first = placed_entry(2, base);
+        let first_id = registry.try_insert(Arc::clone(&first)).expect("first");
+        let handle = D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: base + DESCRIPTOR_HANDLE_INCREMENT,
+        };
+        let resolved = registry.resolve_cpu_handle(handle).expect("live handle");
+        assert_eq!((resolved.heap_id, resolved.slot), (first_id, 1));
+        assert!(Arc::ptr_eq(&resolved.entry, &first));
+        registry.remove(first_id);
+        assert!(registry.resolve_cpu_handle(handle).is_none());
+        let second = placed_entry(2, base);
+        let second_id = registry.try_insert(Arc::clone(&second)).expect("second");
+        assert_ne!(first_id, second_id);
+        let aliased = registry
+            .resolve_cpu_handle(handle)
+            .expect("reused placement address aliases the new live heap");
+        assert_eq!((aliased.heap_id, aliased.slot), (second_id, 1));
+        assert!(Arc::ptr_eq(&aliased.entry, &second));
+        registry.remove(second_id);
+        assert!(registry.resolve_cpu_handle(handle).is_none());
+    }
+
+    #[test]
+    fn concurrent_duplicate_placement_inserts_are_atomically_unique() {
+        let registry = Arc::new(DescriptorRegistry::new());
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let results = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..8)
+                .map(|_| {
+                    let registry = Arc::clone(&registry);
+                    let barrier = Arc::clone(&barrier);
+                    scope.spawn(move || {
+                        let entry = placed_entry(2, 0x5000_0000);
+                        barrier.wait();
+                        registry.try_insert(entry)
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().expect("thread completed"))
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
+        assert!(
+            results
+                .iter()
+                .all(|result| matches!(result, Ok(_) | Err(RegistryInsertError::RangeConflict)))
+        );
+        let resolved = registry
+            .resolve_cpu_handle(D3D12_CPU_DESCRIPTOR_HANDLE {
+                ptr: 0x5000_0000 + DESCRIPTOR_HANDLE_INCREMENT,
+            })
+            .expect("winning placed range resolves");
+        assert_eq!(resolved.slot, 1);
+        assert!(registry.get(resolved.heap_id).is_some());
     }
 }

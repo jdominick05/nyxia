@@ -1505,6 +1505,22 @@ mod tests {
             line,
             "[nyxia-d3d12] CreateDescriptorHeap(this=0x1000, desc={type=0, count=4, flags=0x1, nodeMask=0x1}, ppHeap=present, riid=ID3D12DescriptorHeap {8efb471d-616c-4f49-90f7-127bb763fa51}, backing=host-cbv-srv-uav) -> hr=0x00000000 (S_OK)"
         );
+        for label in ["placed-cbv-srv-uav", "placed-sampler", "placed-cpu-only"] {
+            let placed = format_create_descriptor_heap_trace(
+                this,
+                Some(desc),
+                false,
+                Some(IID_ID3D12DESCRIPTOR_HEAP),
+                label,
+                S_OK,
+            );
+            assert_eq!(
+                placed,
+                format!(
+                    "[nyxia-d3d12] CreateDescriptorHeap(this=0x1000, desc={{type=0, count=4, flags=0x1, nodeMask=0x1}}, ppHeap=present, riid=ID3D12DescriptorHeap {{8efb471d-616c-4f49-90f7-127bb763fa51}}, backing={label}) -> hr=0x00000000 (S_OK)"
+                )
+            );
+        }
 
         let probe = format_create_descriptor_heap_trace(
             std::ptr::null_mut(),

@@ -5149,3 +5149,1967 @@ fn clear_render_target_view_validates_color_and_handle_state() {
         assert_eq!(unsafe { com_release(ptr) }, 0);
     }
 }
+
+// ---------------------------------------------------------------------------
+// M8T (#172): extended descriptor-heap placement tests (synthetic values only)
+// ---------------------------------------------------------------------------
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DescWithPlacement {
+    desc: D3D12_DESCRIPTOR_HEAP_DESC,
+    address: u64,
+    size: u64,
+}
+
+#[repr(C, align(32))]
+struct AlignedPlacementScratch([u8; 256]);
+
+fn desc_with_placement(
+    ty: u32,
+    count: u32,
+    flags: u32,
+    node_mask: u32,
+    address: u64,
+    size: u64,
+) -> DescWithPlacement {
+    DescWithPlacement {
+        desc: D3D12_DESCRIPTOR_HEAP_DESC {
+            ty,
+            num_descriptors: count,
+            flags,
+            node_mask,
+        },
+        address,
+        size,
+    }
+}
+
+fn create_heap_with_placement(
+    dev: &ComPtr<ID3D12Device>,
+    desc: &DescWithPlacement,
+    riid: &GUID,
+) -> (HRESULT, *mut c_void) {
+    let mut out: *mut c_void = std::ptr::null_mut();
+    let hr = unsafe {
+        ((*dev.vtbl).create_descriptor_heap)(
+            dev.as_void_ptr(),
+            &desc.desc as *const D3D12_DESCRIPTOR_HEAP_DESC,
+            riid,
+            &mut out,
+        )
+    };
+    (hr, out)
+}
+
+#[test]
+fn plain_extension_zero_gap_mismatch_remain_host_owned_and_capability_never_probes() {
+    assert_eq!(std::mem::size_of::<DescWithPlacement>(), 32);
+    assert_eq!(std::mem::offset_of!(DescWithPlacement, desc), 0);
+    assert_eq!(std::mem::offset_of!(DescWithPlacement, address), 16);
+    assert_eq!(std::mem::offset_of!(DescWithPlacement, size), 24);
+
+    let host = Arc::new(RecordingHost::new());
+    let dev = make_device(&host);
+    let mut scratch = Box::new(AlignedPlacementScratch([0x5Au8; 256]));
+    let address = scratch.0.as_mut_ptr() as u64;
+    assert_eq!(address % DESCRIPTOR_HANDLE_INCREMENT as u64, 0);
+    let count = 4u32;
+    let required = u64::from(count) * DESCRIPTOR_HANDLE_INCREMENT as u64;
+    let extensions = [
+        (0u64, 0u64),
+        (address, 0u64),
+        (0u64, required),
+        (address, required - 32),
+        (address, required + 32),
+        (address, 1),
+    ];
+    for (ext_address, ext_size) in extensions {
+        let desc = desc_with_placement(
+            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            count,
+            D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+            1,
+            ext_address,
+            ext_size,
+        );
+        let (hr, heap) = create_heap_with_placement(&dev, &desc, &IID_ID3D12DESCRIPTOR_HEAP);
+        assert_eq!(hr, S_OK, "ext=({ext_address:#x}, {ext_size:#x})");
+        assert!(!heap.is_null());
+        assert_eq!(heap_desc(heap), desc.desc);
+        let cpu = heap_cpu_handle(heap);
+        assert_ne!(cpu.ptr, 0);
+        assert_eq!(cpu.ptr % DESCRIPTOR_HANDLE_INCREMENT, 0);
+        assert_ne!(cpu.ptr as u64, address);
+        let resolved = dev
+            .state
+            .descriptors
+            .resolve_cpu_handle(cpu)
+            .expect("unplaced base resolves");
+        assert_eq!(resolved.slot, 0);
+        assert_eq!(resolved.entry.cpu_base(), cpu.ptr);
+        assert_ne!(resolved.entry.cpu_base(), address as usize);
+        assert_eq!(unsafe { com_release(heap) }, 0);
+        assert!(dev.state.descriptors.resolve_cpu_handle(cpu).is_none());
+    }
+    assert_eq!(host.created_heaps().len(), extensions.len());
+    assert_eq!(host.destroyed_heaps().len(), extensions.len());
+    assert!(scratch.0.iter().all(|&byte| byte == 0x5A));
+
+    // Capability probe with a valid-looking extension never probes, creates, or registers.
+    let created_before = host.created_heaps().len();
+    let destroyed_before = host.destroyed_heaps().len();
+    let capability = desc_with_placement(
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        count,
+        D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+        1,
+        address,
+        required,
+    );
+    let hr = unsafe {
+        ((*dev.vtbl).create_descriptor_heap)(
+            dev.as_void_ptr(),
+            &capability.desc as *const D3D12_DESCRIPTOR_HEAP_DESC,
+            &IID_ID3D12DESCRIPTOR_HEAP,
+            std::ptr::null_mut(),
+        )
+    };
+    assert_eq!(hr, S_FALSE);
+    assert_eq!(host.created_heaps().len(), created_before);
+    assert_eq!(host.destroyed_heaps().len(), destroyed_before);
+    assert!(
+        dev.state
+            .descriptors
+            .resolve_cpu_handle(D3D12_CPU_DESCRIPTOR_HANDLE {
+                ptr: address as usize
+            })
+            .is_none()
+    );
+
+    // Invalid descriptor capability probe with a valid-looking extension returns validation
+    // error before probing and makes no host call.
+    let bad = desc_with_placement(
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        0,
+        D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+        1,
+        address,
+        0,
+    );
+    let hr = unsafe {
+        ((*dev.vtbl).create_descriptor_heap)(
+            dev.as_void_ptr(),
+            &bad.desc as *const D3D12_DESCRIPTOR_HEAP_DESC,
+            &IID_ID3D12DESCRIPTOR_HEAP,
+            std::ptr::null_mut(),
+        )
+    };
+    assert_eq!(hr, E_INVALIDARG);
+    assert_eq!(host.created_heaps().len(), created_before);
+    assert_eq!(host.destroyed_heaps().len(), destroyed_before);
+    assert!(scratch.0.iter().all(|&byte| byte == 0x5A));
+}
+
+#[cfg(not(all(windows, target_arch = "x86_64")))]
+#[test]
+fn non_windows_valid_looking_extension_is_ignored_unplaced() {
+    let host = Arc::new(RecordingHost::new());
+    let dev = make_device(&host);
+    let mut scratch = Box::new(AlignedPlacementScratch([0xA5u8; 256]));
+    let address = scratch.0.as_mut_ptr() as u64;
+    assert_eq!(address % DESCRIPTOR_HANDLE_INCREMENT as u64, 0);
+    let count = 4u32;
+    let required = u64::from(count) * DESCRIPTOR_HANDLE_INCREMENT as u64;
+    let desc = desc_with_placement(
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        count,
+        D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+        1,
+        address,
+        required,
+    );
+    let (hr, heap) = create_heap_with_placement(&dev, &desc, &IID_ID3D12DESCRIPTOR_HEAP);
+    assert_eq!(hr, S_OK);
+    assert!(!heap.is_null());
+    let cpu = heap_cpu_handle(heap);
+    assert_ne!(cpu.ptr, 0);
+    assert_eq!(cpu.ptr % DESCRIPTOR_HANDLE_INCREMENT, 0);
+    assert_ne!(cpu.ptr as u64, address);
+    let resolved = dev
+        .state
+        .descriptors
+        .resolve_cpu_handle(cpu)
+        .expect("unplaced base resolves");
+    assert_eq!(resolved.entry.cpu_base(), cpu.ptr);
+    assert_eq!(host.created_heaps().len(), 1);
+    assert!(host.destroyed_heaps().is_empty());
+    assert_eq!(unsafe { com_release(heap) }, 0);
+    assert_eq!(host.destroyed_heaps().len(), 1);
+    assert!(scratch.0.iter().all(|&byte| byte == 0xA5));
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod windows_placed_tests {
+    use super::*;
+
+    const MEM_COMMIT_RESERVE: u32 = 0x3000;
+    const MEM_RELEASE: u32 = 0x8000;
+    const PAGE_NOACCESS: u32 = 0x01;
+    const PAGE_READONLY: u32 = 0x02;
+    const PAGE_READWRITE: u32 = 0x04;
+    const PAGE_EXECUTE_READ: u32 = 0x20;
+    const PAGE_GUARD: u32 = 0x100;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn VirtualAlloc(
+            address: *mut c_void,
+            size: usize,
+            allocation_type: u32,
+            protect: u32,
+        ) -> *mut c_void;
+        fn VirtualProtect(
+            address: *mut c_void,
+            size: usize,
+            new_protect: u32,
+            old_protect: *mut u32,
+        ) -> i32;
+        fn VirtualFree(address: *mut c_void, size: usize, free_type: u32) -> i32;
+    }
+
+    struct VirtualPages {
+        ptr: *mut c_void,
+        size: usize,
+    }
+
+    impl VirtualPages {
+        fn new(size: usize) -> Self {
+            let size = (size.max(1) + 4095) & !4095;
+            // SAFETY: Public VirtualAlloc creates private committed RW pages.
+            let ptr = unsafe {
+                VirtualAlloc(
+                    std::ptr::null_mut(),
+                    size,
+                    MEM_COMMIT_RESERVE,
+                    PAGE_READWRITE,
+                )
+            };
+            assert!(!ptr.is_null(), "VirtualAlloc failed");
+            Self { ptr, size }
+        }
+
+        fn base(&self) -> usize {
+            self.ptr as usize
+        }
+
+        fn byte_len(&self) -> usize {
+            self.size
+        }
+
+        fn protect(&self, protect: u32) {
+            self.protect_range(0, self.size, protect);
+        }
+
+        fn protect_range(&self, offset: usize, len: usize, protect: u32) {
+            let mut old = 0u32;
+            // SAFETY: Range lies inside this live allocation.
+            let ok = unsafe {
+                VirtualProtect(
+                    (self.base() + offset) as *mut c_void,
+                    len,
+                    protect,
+                    &mut old,
+                )
+            };
+            assert_ne!(ok, 0, "VirtualProtect({protect:#x}) failed");
+        }
+    }
+
+    impl Drop for VirtualPages {
+        fn drop(&mut self) {
+            let mut old = 0u32;
+            // SAFETY: Restore protection then release the live allocation.
+            unsafe {
+                VirtualProtect(self.ptr, self.size, PAGE_READWRITE, &mut old);
+                VirtualFree(self.ptr, 0, MEM_RELEASE);
+            }
+        }
+    }
+
+    const PATTERN_XOR: u64 = 0xA5A5_5A5A_1234_5678;
+
+    fn pattern_word(index: usize) -> u64 {
+        (index as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ PATTERN_XOR
+    }
+
+    fn fill_pattern(pages: &VirtualPages, len: usize) {
+        assert_eq!(len % 8, 0);
+        assert!(len <= pages.byte_len());
+        // SAFETY: `pages` is a live committed RW allocation of at least `len` bytes.
+        let words = unsafe { std::slice::from_raw_parts_mut(pages.ptr as *mut u64, len / 8) };
+        for (index, word) in words.iter_mut().enumerate() {
+            *word = pattern_word(index);
+        }
+    }
+
+    fn assert_pattern(pages: &VirtualPages, len: usize) {
+        assert_eq!(len % 8, 0);
+        assert!(len <= pages.byte_len());
+        // SAFETY: Test owns the live committed pages and only reads synthetic bytes.
+        let words = unsafe { std::slice::from_raw_parts(pages.ptr as *const u64, len / 8) };
+        for (index, word) in words.iter().enumerate() {
+            assert_eq!(*word, pattern_word(index), "pattern word {index}");
+        }
+    }
+
+    fn placed_desc(
+        ty: u32,
+        count: u32,
+        flags: u32,
+        node_mask: u32,
+        pages: &VirtualPages,
+    ) -> DescWithPlacement {
+        let required = count as usize * DESCRIPTOR_HANDLE_INCREMENT;
+        assert!(required <= pages.byte_len());
+        desc_with_placement(
+            ty,
+            count,
+            flags,
+            node_mask,
+            pages.base() as u64,
+            required as u64,
+        )
+    }
+
+    fn create_placed_heap_ok(
+        dev: &ComPtr<ID3D12Device>,
+        pages: &VirtualPages,
+        ty: u32,
+        count: u32,
+        flags: u32,
+        node_mask: u32,
+    ) -> *mut c_void {
+        let desc = placed_desc(ty, count, flags, node_mask, pages);
+        let (hr, heap) = create_heap_with_placement(dev, &desc, &IID_ID3D12DESCRIPTOR_HEAP);
+        assert_eq!(hr, S_OK, "placed create failed for type {ty}");
+        assert!(!heap.is_null());
+        assert_eq!(heap_cpu_handle(heap).ptr, pages.base());
+        assert_eq!(heap_desc(heap), desc.desc);
+        heap
+    }
+
+    #[test]
+    fn page_protection_boundaries_and_placement_rejection() {
+        let host = Arc::new(RecordingHost::new());
+        let dev = make_device(&host);
+
+        // Descriptor in the final 16 bytes of a committed page with an unreadable/guard
+        // following page remains unplaced through both capability probe and real creation.
+        for protect in [PAGE_NOACCESS, PAGE_READWRITE | PAGE_GUARD] {
+            let pages = VirtualPages::new(2 * 4096);
+            let desc_addr = pages.base() + 4096 - 16;
+            let desc = D3D12_DESCRIPTOR_HEAP_DESC {
+                ty: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                num_descriptors: 4,
+                flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                node_mask: 0,
+            };
+            // SAFETY: First page is RW and the descriptor fits in its final 16 bytes.
+            unsafe {
+                std::ptr::write(desc_addr as *mut D3D12_DESCRIPTOR_HEAP_DESC, desc);
+            }
+            pages.protect_range(4096, 4096, protect);
+            let before_created = host.created_heaps().len();
+            let before_destroyed = host.destroyed_heaps().len();
+            let hr = unsafe {
+                ((*dev.vtbl).create_descriptor_heap)(
+                    dev.as_void_ptr(),
+                    desc_addr as *const D3D12_DESCRIPTOR_HEAP_DESC,
+                    &IID_ID3D12DESCRIPTOR_HEAP,
+                    std::ptr::null_mut(),
+                )
+            };
+            assert_eq!(hr, S_FALSE);
+            assert_eq!(host.created_heaps().len(), before_created);
+            let mut out: *mut c_void = std::ptr::null_mut();
+            let hr = unsafe {
+                ((*dev.vtbl).create_descriptor_heap)(
+                    dev.as_void_ptr(),
+                    desc_addr as *const D3D12_DESCRIPTOR_HEAP_DESC,
+                    &IID_ID3D12DESCRIPTOR_HEAP,
+                    &mut out,
+                )
+            };
+            assert_eq!(hr, S_OK);
+            assert!(!out.is_null());
+            assert_eq!(host.created_heaps().len(), before_created + 1);
+            assert_eq!(host.destroyed_heaps().len(), before_destroyed);
+            assert_eq!(heap_desc(out), desc);
+            let cpu = heap_cpu_handle(out);
+            assert_ne!(cpu.ptr, 0);
+            assert_eq!(cpu.ptr % DESCRIPTOR_HANDLE_INCREMENT, 0);
+            let resolved = dev
+                .state
+                .descriptors
+                .resolve_cpu_handle(cpu)
+                .expect("unplaced base resolves");
+            assert_eq!(resolved.entry.cpu_base(), cpu.ptr);
+            assert_eq!(unsafe { com_release(out) }, 0);
+            assert_eq!(host.destroyed_heaps().len(), before_destroyed + 1);
+            assert!(dev.state.descriptors.resolve_cpu_handle(cpu).is_none());
+        }
+
+        // Explicit placement ranges on non-writable/guard/unreadable pages reject before host.
+        let before_created = host.created_heaps().len();
+        let before_destroyed = host.destroyed_heaps().len();
+        let count = 4u32;
+        for protect in [
+            PAGE_NOACCESS,
+            PAGE_READONLY,
+            PAGE_READWRITE | PAGE_GUARD,
+            PAGE_EXECUTE_READ,
+        ] {
+            let pages = VirtualPages::new(4096);
+            fill_pattern(&pages, 128);
+            pages.protect(protect);
+            let desc = placed_desc(
+                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                count,
+                D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                0,
+                &pages,
+            );
+            let (hr, out) = create_heap_with_placement(&dev, &desc, &IID_ID3D12DESCRIPTOR_HEAP);
+            assert_eq!(hr, E_INVALIDARG, "protect={protect:#x}");
+            assert!(out.is_null());
+            assert_eq!(host.created_heaps().len(), before_created);
+            assert_eq!(host.destroyed_heaps().len(), before_destroyed);
+            assert!(
+                dev.state
+                    .descriptors
+                    .resolve_cpu_handle(D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pages.base() })
+                    .is_none()
+            );
+        }
+
+        // Misaligned writable placement address rejects with E_INVALIDARG and untouched bytes.
+        let pages = VirtualPages::new(4096);
+        fill_pattern(&pages, 256);
+        let required = u64::from(count) * DESCRIPTOR_HANDLE_INCREMENT as u64;
+        let misaligned = desc_with_placement(
+            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            count,
+            D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+            0,
+            (pages.base() + 16) as u64,
+            required,
+        );
+        let (hr, out) = create_heap_with_placement(&dev, &misaligned, &IID_ID3D12DESCRIPTOR_HEAP);
+        assert_eq!(hr, E_INVALIDARG);
+        assert!(out.is_null());
+        assert_eq!(host.created_heaps().len(), before_created);
+        assert_pattern(&pages, 256);
+    }
+
+    #[test]
+    fn placed_observed_large_heap_handle_geometry_gpu_arithmetic_and_cleanup() {
+        let host = Arc::new(RecordingHost::without_descriptor_slot_storage());
+        let dev = make_device(&host);
+        let count = OBSERVED_LARGE_HEAP_DESCRIPTORS;
+        let required = count as usize * DESCRIPTOR_HANDLE_INCREMENT;
+        assert_eq!(required, 0x260_0000);
+        let pages = VirtualPages::new(required);
+        let address = pages.base() as u64;
+        assert_eq!(address % DESCRIPTOR_HANDLE_INCREMENT as u64, 0);
+        fill_pattern(&pages, required);
+        let desc = desc_with_placement(
+            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            count,
+            D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+            1,
+            address,
+            required as u64,
+        );
+        let (hr, heap) = create_heap_with_placement(&dev, &desc, &IID_ID3D12DESCRIPTOR_HEAP);
+        assert_eq!(hr, S_OK);
+        assert!(!heap.is_null());
+        assert_eq!(heap_desc(heap), desc.desc);
+
+        let created = host.created_heaps();
+        assert_eq!(created.len(), 1);
+        assert_eq!(created[0].kind, DescriptorKind::ShaderResourceView);
+        assert_eq!(created[0].count, count);
+        assert!(created[0].shader_visible);
+
+        let cpu = heap_cpu_handle(heap);
+        assert_eq!(cpu.ptr as u64, address);
+        assert_eq!(cpu.ptr % DESCRIPTOR_HANDLE_INCREMENT, 0);
+        let gpu = heap_gpu_handle(heap);
+        assert_ne!(gpu.ptr, 0);
+
+        let dev_ref = &*dev;
+        let base = dev_ref
+            .state
+            .descriptors
+            .resolve_cpu_handle(cpu)
+            .expect("placed base resolves");
+        assert_eq!(base.slot, 0);
+        let last_slot = (count - 1) as usize;
+        let last_cpu = cpu_at(cpu, last_slot);
+        let last = dev_ref
+            .state
+            .descriptors
+            .resolve_cpu_handle(last_cpu)
+            .expect("placed last slot resolves");
+        assert_eq!(last.heap_id, base.heap_id);
+        assert_eq!(last.slot, count - 1);
+        assert!(
+            dev_ref
+                .state
+                .descriptors
+                .resolve_cpu_handle(cpu_at(cpu, count as usize))
+                .is_none()
+        );
+        assert!(
+            dev_ref
+                .state
+                .descriptors
+                .resolve_cpu_handle(D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + 1 })
+                .is_none()
+        );
+        assert!(
+            dev_ref
+                .state
+                .descriptors
+                .resolve_cpu_handle(D3D12_CPU_DESCRIPTOR_HANDLE {
+                    ptr: cpu.ptr - DESCRIPTOR_HANDLE_INCREMENT
+                })
+                .is_none()
+        );
+        assert!(
+            dev_ref
+                .state
+                .descriptors
+                .resolve_cpu_handle(D3D12_CPU_DESCRIPTOR_HANDLE {
+                    ptr: 0x2222_0000_0000
+                })
+                .is_none()
+        );
+
+        assert_eq!(decode_gpu_handle(gpu), Some((base.heap_id, 0)));
+        let last_gpu = gpu_at(gpu, last_slot);
+        assert_eq!(decode_gpu_handle(last_gpu), Some((base.heap_id, count - 1)));
+        assert_eq!(decode_gpu_handle(gpu_at(gpu, 3)), Some((base.heap_id, 3)));
+        let delta = last_cpu.ptr - cpu.ptr;
+        let gpu_from_delta = D3D12_GPU_DESCRIPTOR_HANDLE {
+            ptr: gpu.ptr + delta as u64,
+        };
+        assert_eq!(
+            decode_gpu_handle(gpu_from_delta),
+            Some((base.heap_id, count - 1))
+        );
+        assert_eq!(
+            decode_gpu_handle(D3D12_GPU_DESCRIPTOR_HANDLE { ptr: gpu.ptr + 1 }),
+            None
+        );
+        assert_pattern(&pages, required);
+
+        assert_eq!(unsafe { com_release(heap) }, 0);
+        assert_eq!(host.destroyed_heaps().len(), 1);
+        assert!(dev_ref.state.descriptors.resolve_cpu_handle(cpu).is_none());
+        assert!(
+            dev_ref
+                .state
+                .descriptors
+                .resolve_cpu_handle(last_cpu)
+                .is_none()
+        );
+        assert_pattern(&pages, required);
+    }
+
+    #[test]
+    fn placed_heaps_view_writes_all_types_and_invalid_handles_noop() {
+        let host = Arc::new(RecordingHost::new());
+        let dev = make_device(&host);
+        let cbv_pages = VirtualPages::new(4 * DESCRIPTOR_HANDLE_INCREMENT);
+        let sampler_pages = VirtualPages::new(2 * DESCRIPTOR_HANDLE_INCREMENT);
+        let rtv_pages = VirtualPages::new(2 * DESCRIPTOR_HANDLE_INCREMENT);
+        let dsv_pages = VirtualPages::new(2 * DESCRIPTOR_HANDLE_INCREMENT);
+        let staging_pages = VirtualPages::new(4 * DESCRIPTOR_HANDLE_INCREMENT);
+        for (pages, len) in [
+            (&cbv_pages, 4 * DESCRIPTOR_HANDLE_INCREMENT),
+            (&sampler_pages, 2 * DESCRIPTOR_HANDLE_INCREMENT),
+            (&rtv_pages, 2 * DESCRIPTOR_HANDLE_INCREMENT),
+            (&dsv_pages, 2 * DESCRIPTOR_HANDLE_INCREMENT),
+            (&staging_pages, 4 * DESCRIPTOR_HANDLE_INCREMENT),
+        ] {
+            fill_pattern(pages, len);
+        }
+
+        let cbv_heap = create_placed_heap_ok(
+            &dev,
+            &cbv_pages,
+            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            4,
+            D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+            1,
+        );
+        let sampler_heap = create_placed_heap_ok(
+            &dev,
+            &sampler_pages,
+            D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
+            2,
+            D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+            0,
+        );
+        let rtv_heap = create_placed_heap_ok(
+            &dev,
+            &rtv_pages,
+            D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+            2,
+            D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+            0,
+        );
+        let dsv_heap = create_placed_heap_ok(
+            &dev,
+            &dsv_pages,
+            D3D12_DESCRIPTOR_HEAP_TYPE_DSV,
+            2,
+            D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+            0,
+        );
+        let staging = create_placed_heap_ok(
+            &dev,
+            &staging_pages,
+            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            4,
+            D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+            0,
+        );
+        let created = host.created_heaps();
+        assert_eq!(created.len(), 3);
+        assert_eq!(created[0].kind, DescriptorKind::ShaderResourceView);
+        assert_eq!(created[0].count, 4);
+        assert!(created[0].shader_visible);
+        assert_eq!(created[1].kind, DescriptorKind::Sampler);
+        assert_eq!(created[1].count, 2);
+        assert!(created[1].shader_visible);
+        assert_eq!(created[2].kind, DescriptorKind::ShaderResourceView);
+        assert_eq!(created[2].count, 4);
+        assert!(!created[2].shader_visible);
+
+        let cbv_cpu = heap_cpu_handle(cbv_heap);
+        let sampler_cpu = heap_cpu_handle(sampler_heap);
+        let rtv_cpu = heap_cpu_handle(rtv_heap);
+        let dsv_cpu = heap_cpu_handle(dsv_heap);
+        let staging_cpu = heap_cpu_handle(staging);
+        assert_eq!(cbv_cpu.ptr, cbv_pages.base());
+        assert_eq!(sampler_cpu.ptr, sampler_pages.base());
+        assert_eq!(rtv_cpu.ptr, rtv_pages.base());
+        assert_eq!(dsv_cpu.ptr, dsv_pages.base());
+        assert_eq!(staging_cpu.ptr, staging_pages.base());
+        assert_ne!(heap_gpu_handle(cbv_heap).ptr, 0);
+        assert_ne!(heap_gpu_handle(sampler_heap).ptr, 0);
+        assert_eq!(heap_gpu_handle(rtv_heap).ptr, 0);
+        assert_eq!(heap_gpu_handle(dsv_heap).ptr, 0);
+        assert_eq!(heap_gpu_handle(staging).ptr, 0);
+
+        let cbv_entry = dev
+            .state
+            .descriptors
+            .resolve_cpu_handle(cbv_cpu)
+            .expect("cbv placed base")
+            .entry;
+        let sampler_entry = dev
+            .state
+            .descriptors
+            .resolve_cpu_handle(sampler_cpu)
+            .expect("sampler placed base")
+            .entry;
+        let rtv_entry = dev
+            .state
+            .descriptors
+            .resolve_cpu_handle(rtv_cpu)
+            .expect("rtv placed base")
+            .entry;
+        let dsv_entry = dev
+            .state
+            .descriptors
+            .resolve_cpu_handle(dsv_cpu)
+            .expect("dsv placed base")
+            .entry;
+        let cbv_host = cbv_entry.host_heap.expect("cbv host heap");
+        let sampler_host = sampler_entry.host_heap.expect("sampler host heap");
+
+        // CBV writes at first and last placed slots.
+        let cbv_view = D3D12_CONSTANT_BUFFER_VIEW_DESC {
+            buffer_location: 0x1000_0000,
+            size_in_bytes: 256,
+        };
+        create_cbv(&dev, &cbv_view, cpu_at(cbv_cpu, 0));
+        create_cbv(&dev, &cbv_view, cpu_at(cbv_cpu, 3));
+        let writes = host.write_calls();
+        assert_eq!(writes.len(), 2);
+        assert_eq!(writes[0].0, cbv_host);
+        assert_eq!(writes[0].1, 0);
+        assert_eq!(writes[1].1, 3);
+        assert_eq!(host.flush_calls().len(), 2);
+        assert!(matches!(
+            cbv_entry.slots.read().unwrap()[0],
+            CpuDescriptorSlot::Shader(Descriptor::Buffer(_))
+        ));
+        assert!(matches!(
+            cbv_entry.slots.read().unwrap()[3],
+            CpuDescriptorSlot::Shader(Descriptor::Buffer(_))
+        ));
+        assert_pattern(&cbv_pages, 4 * DESCRIPTOR_HANDLE_INCREMENT);
+
+        // Buffer SRV/UAV writes at placed slots.
+        let buf = create_buffer_resource(&dev, 1024, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        let srv_desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            format: DXGI_FORMAT_UNKNOWN,
+            view_dimension: 1,
+            shader_4_component_mapping: 0x1688,
+            first_element_or_mip: 0,
+            num_elements_or_mips: 16,
+            structure_byte_stride: 0,
+        };
+        let uav_desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            format: DXGI_FORMAT_UNKNOWN,
+            view_dimension: 1,
+            first_element_or_mip: 0,
+            num_elements_or_plane: 4,
+            structure_byte_stride: 0,
+        };
+        unsafe {
+            ((*dev.vtbl).create_shader_resource_view)(
+                dev.as_void_ptr(),
+                buf,
+                &srv_desc,
+                cpu_at(cbv_cpu, 1),
+            );
+            ((*dev.vtbl).create_unordered_access_view)(
+                dev.as_void_ptr(),
+                buf,
+                std::ptr::null_mut(),
+                &uav_desc,
+                cpu_at(cbv_cpu, 2),
+            );
+        }
+        let writes = host.write_calls();
+        assert_eq!(writes.len(), 4);
+        assert_eq!(writes[2].1, 1);
+        assert_eq!(writes[3].1, 2);
+        assert!(matches!(
+            cbv_entry.slots.read().unwrap()[1],
+            CpuDescriptorSlot::Shader(Descriptor::Buffer(_))
+        ));
+        assert!(matches!(
+            cbv_entry.slots.read().unwrap()[2],
+            CpuDescriptorSlot::Shader(Descriptor::Buffer(_))
+        ));
+        assert_pattern(&cbv_pages, 4 * DESCRIPTOR_HANDLE_INCREMENT);
+
+        // Sampler and Sampler2 writes at first and last placed sampler slots.
+        let sampler = D3D12_SAMPLER_DESC::default();
+        let sampler2 = D3D12_SAMPLER_DESC2::default();
+        create_sampler(&dev, &sampler, cpu_at(sampler_cpu, 0));
+        create_sampler2(&dev, &sampler2, cpu_at(sampler_cpu, 1));
+        let writes = host.write_calls();
+        assert_eq!(writes.len(), 6);
+        assert_eq!(writes[4].0, sampler_host);
+        assert_eq!(writes[4].1, 0);
+        assert_eq!(writes[5].0, sampler_host);
+        assert_eq!(writes[5].1, 1);
+        assert!(matches!(
+            sampler_entry.slots.read().unwrap()[0],
+            CpuDescriptorSlot::Shader(Descriptor::Sampler(_))
+        ));
+        assert!(matches!(
+            sampler_entry.slots.read().unwrap()[1],
+            CpuDescriptorSlot::Shader(Descriptor::Sampler(_))
+        ));
+        assert_pattern(&sampler_pages, 2 * DESCRIPTOR_HANDLE_INCREMENT);
+
+        // RTV views at first/last slots plus overwrite destroying the old view once.
+        let rt_tex = create_texture_resource(
+            &dev,
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            D3D12_RESOURCE_STATE_COMMON,
+        );
+        let rtv_desc = D3D12_RENDER_TARGET_VIEW_DESC {
+            format: DXGI_FORMAT_UNKNOWN,
+            view_dimension: 4,
+            mip_slice: 0,
+            plane_slice: 0,
+        };
+        unsafe {
+            ((*dev.vtbl).create_render_target_view)(dev.as_void_ptr(), rt_tex, &rtv_desc, rtv_cpu);
+            ((*dev.vtbl).create_render_target_view)(
+                dev.as_void_ptr(),
+                rt_tex,
+                &rtv_desc,
+                cpu_at(rtv_cpu, 1),
+            );
+        }
+        let old_rtv_view = match rtv_entry.slots.read().unwrap()[0] {
+            CpuDescriptorSlot::Rtv { view, .. } => view,
+            ref other => panic!("expected placed Rtv, got {other:?}"),
+        };
+        assert!(matches!(
+            rtv_entry.slots.read().unwrap()[1],
+            CpuDescriptorSlot::Rtv { .. }
+        ));
+        unsafe {
+            ((*dev.vtbl).create_render_target_view)(dev.as_void_ptr(), rt_tex, &rtv_desc, rtv_cpu);
+        }
+        let new_rtv_view = match rtv_entry.slots.read().unwrap()[0] {
+            CpuDescriptorSlot::Rtv { view, .. } => view,
+            ref other => panic!("expected placed Rtv, got {other:?}"),
+        };
+        assert_ne!(new_rtv_view, old_rtv_view);
+        assert_eq!(
+            host.view_destroy_calls()
+                .iter()
+                .filter(|&&view| view == old_rtv_view)
+                .count(),
+            1
+        );
+        assert_pattern(&rtv_pages, 2 * DESCRIPTOR_HANDLE_INCREMENT);
+
+        // DSV view at last placed slot.
+        let ds_tex = create_texture_resource(
+            &dev,
+            DXGI_FORMAT_D32_FLOAT,
+            D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+            D3D12_RESOURCE_STATE_DEPTH_WRITE,
+        );
+        let dsv_desc = D3D12_DEPTH_STENCIL_VIEW_DESC {
+            format: DXGI_FORMAT_UNKNOWN,
+            view_dimension: 4,
+            flags: 0,
+            mip_slice: 0,
+        };
+        unsafe {
+            ((*dev.vtbl).create_depth_stencil_view)(
+                dev.as_void_ptr(),
+                ds_tex,
+                &dsv_desc,
+                cpu_at(dsv_cpu, 1),
+            );
+        }
+        assert!(matches!(
+            dsv_entry.slots.read().unwrap()[1],
+            CpuDescriptorSlot::Dsv { .. }
+        ));
+        assert_pattern(&dsv_pages, 2 * DESCRIPTOR_HANDLE_INCREMENT);
+
+        // Wrong-type/out-of-range/misaligned/forged/null handles are whole-call no-ops.
+        let writes_before = host.write_calls().len();
+        let views_before = host.view_create_calls().len();
+        let destroys_before = host.view_destroy_calls().len();
+        create_cbv(&dev, &cbv_view, sampler_cpu);
+        create_cbv(&dev, &cbv_view, cpu_at(cbv_cpu, 4));
+        create_cbv(
+            &dev,
+            &cbv_view,
+            D3D12_CPU_DESCRIPTOR_HANDLE {
+                ptr: cbv_cpu.ptr + 1,
+            },
+        );
+        create_cbv(
+            &dev,
+            &cbv_view,
+            D3D12_CPU_DESCRIPTOR_HANDLE {
+                ptr: 0x2222_0000_0000,
+            },
+        );
+        create_sampler(&dev, &sampler, cbv_cpu);
+        create_sampler(&dev, &sampler, cpu_at(sampler_cpu, 2));
+        create_sampler2(&dev, &sampler2, cbv_cpu);
+        unsafe {
+            ((*dev.vtbl).create_render_target_view)(dev.as_void_ptr(), rt_tex, &rtv_desc, cbv_cpu);
+            ((*dev.vtbl).create_depth_stencil_view)(dev.as_void_ptr(), ds_tex, &dsv_desc, rtv_cpu);
+        }
+        assert_eq!(host.write_calls().len(), writes_before);
+        assert_eq!(host.view_create_calls().len(), views_before);
+        assert_eq!(host.view_destroy_calls().len(), destroys_before);
+        assert!(matches!(
+            cbv_entry.slots.read().unwrap()[0],
+            CpuDescriptorSlot::Shader(Descriptor::Buffer(_))
+        ));
+        assert!(matches!(
+            sampler_entry.slots.read().unwrap()[0],
+            CpuDescriptorSlot::Shader(Descriptor::Sampler(_))
+        ));
+        assert_pattern(&cbv_pages, 4 * DESCRIPTOR_HANDLE_INCREMENT);
+        assert_pattern(&sampler_pages, 2 * DESCRIPTOR_HANDLE_INCREMENT);
+        assert_pattern(&rtv_pages, 2 * DESCRIPTOR_HANDLE_INCREMENT);
+        assert_pattern(&dsv_pages, 2 * DESCRIPTOR_HANDLE_INCREMENT);
+        assert_pattern(&staging_pages, 4 * DESCRIPTOR_HANDLE_INCREMENT);
+
+        assert_eq!(unsafe { com_release(buf) }, 0);
+        assert_eq!(unsafe { com_release(rt_tex) }, 0);
+        assert_eq!(unsafe { com_release(ds_tex) }, 0);
+        assert_eq!(unsafe { com_release(cbv_heap) }, 0);
+        assert_eq!(unsafe { com_release(sampler_heap) }, 0);
+        assert_eq!(unsafe { com_release(rtv_heap) }, 0);
+        assert_eq!(unsafe { com_release(dsv_heap) }, 0);
+        assert_eq!(unsafe { com_release(staging) }, 0);
+        assert_eq!(host.destroyed_heaps().len(), 3);
+        for handle in [cbv_cpu, sampler_cpu, rtv_cpu, dsv_cpu, staging_cpu] {
+            assert!(dev.state.descriptors.resolve_cpu_handle(handle).is_none());
+        }
+        let mut destroyed_views = host.view_destroy_calls();
+        destroyed_views.sort();
+        let mut unique_views = destroyed_views.clone();
+        unique_views.dedup();
+        assert_eq!(unique_views.len(), destroyed_views.len());
+        assert_eq!(destroyed_views.len(), host.view_create_calls().len());
+        assert_pattern(&cbv_pages, 4 * DESCRIPTOR_HANDLE_INCREMENT);
+        assert_pattern(&sampler_pages, 2 * DESCRIPTOR_HANDLE_INCREMENT);
+        assert_pattern(&rtv_pages, 2 * DESCRIPTOR_HANDLE_INCREMENT);
+        assert_pattern(&dsv_pages, 2 * DESCRIPTOR_HANDLE_INCREMENT);
+        assert_pattern(&staging_pages, 4 * DESCRIPTOR_HANDLE_INCREMENT);
+    }
+
+    #[test]
+    fn placed_heaps_copy_descriptors_host_and_rtv_dsv_paths() {
+        let host = Arc::new(RecordingHost::new());
+        let dev = make_device(&host);
+        let s_pages = VirtualPages::new(4 * DESCRIPTOR_HANDLE_INCREMENT);
+        let v_pages = VirtualPages::new(4 * DESCRIPTOR_HANDLE_INCREMENT);
+        let ss_pages = VirtualPages::new(2 * DESCRIPTOR_HANDLE_INCREMENT);
+        let sv_pages = VirtualPages::new(2 * DESCRIPTOR_HANDLE_INCREMENT);
+        let rs_pages = VirtualPages::new(2 * DESCRIPTOR_HANDLE_INCREMENT);
+        let rd_pages = VirtualPages::new(2 * DESCRIPTOR_HANDLE_INCREMENT);
+        let ds_pages = VirtualPages::new(2 * DESCRIPTOR_HANDLE_INCREMENT);
+        let dd_pages = VirtualPages::new(2 * DESCRIPTOR_HANDLE_INCREMENT);
+        for (pages, len) in [
+            (&s_pages, 4 * DESCRIPTOR_HANDLE_INCREMENT),
+            (&v_pages, 4 * DESCRIPTOR_HANDLE_INCREMENT),
+            (&ss_pages, 2 * DESCRIPTOR_HANDLE_INCREMENT),
+            (&sv_pages, 2 * DESCRIPTOR_HANDLE_INCREMENT),
+            (&rs_pages, 2 * DESCRIPTOR_HANDLE_INCREMENT),
+            (&rd_pages, 2 * DESCRIPTOR_HANDLE_INCREMENT),
+            (&ds_pages, 2 * DESCRIPTOR_HANDLE_INCREMENT),
+            (&dd_pages, 2 * DESCRIPTOR_HANDLE_INCREMENT),
+        ] {
+            fill_pattern(pages, len);
+        }
+
+        let s_heap = create_placed_heap_ok(
+            &dev,
+            &s_pages,
+            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            4,
+            D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+            0,
+        );
+        let v_heap = create_placed_heap_ok(
+            &dev,
+            &v_pages,
+            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            4,
+            D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+            0,
+        );
+        let ss_heap = create_placed_heap_ok(
+            &dev,
+            &ss_pages,
+            D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
+            2,
+            D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+            0,
+        );
+        let sv_heap = create_placed_heap_ok(
+            &dev,
+            &sv_pages,
+            D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
+            2,
+            D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+            0,
+        );
+        let rs_heap = create_placed_heap_ok(
+            &dev,
+            &rs_pages,
+            D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+            2,
+            D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+            0,
+        );
+        let rd_heap = create_placed_heap_ok(
+            &dev,
+            &rd_pages,
+            D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+            2,
+            D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+            0,
+        );
+        let ds_heap = create_placed_heap_ok(
+            &dev,
+            &ds_pages,
+            D3D12_DESCRIPTOR_HEAP_TYPE_DSV,
+            2,
+            D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+            0,
+        );
+        let dd_heap = create_placed_heap_ok(
+            &dev,
+            &dd_pages,
+            D3D12_DESCRIPTOR_HEAP_TYPE_DSV,
+            2,
+            D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+            0,
+        );
+        assert_eq!(host.created_heaps().len(), 4);
+
+        let s_cpu = heap_cpu_handle(s_heap);
+        let v_cpu = heap_cpu_handle(v_heap);
+        let ss_cpu = heap_cpu_handle(ss_heap);
+        let sv_cpu = heap_cpu_handle(sv_heap);
+        let rs_cpu = heap_cpu_handle(rs_heap);
+        let rd_cpu = heap_cpu_handle(rd_heap);
+        let ds_cpu = heap_cpu_handle(ds_heap);
+        let dd_cpu = heap_cpu_handle(dd_heap);
+        let s_entry = dev
+            .state
+            .descriptors
+            .resolve_cpu_handle(s_cpu)
+            .unwrap()
+            .entry;
+        let v_entry = dev
+            .state
+            .descriptors
+            .resolve_cpu_handle(v_cpu)
+            .unwrap()
+            .entry;
+        let ss_entry = dev
+            .state
+            .descriptors
+            .resolve_cpu_handle(ss_cpu)
+            .unwrap()
+            .entry;
+        let sv_entry = dev
+            .state
+            .descriptors
+            .resolve_cpu_handle(sv_cpu)
+            .unwrap()
+            .entry;
+        let rd_entry = dev
+            .state
+            .descriptors
+            .resolve_cpu_handle(rd_cpu)
+            .unwrap()
+            .entry;
+        let rs_entry = dev
+            .state
+            .descriptors
+            .resolve_cpu_handle(rs_cpu)
+            .unwrap()
+            .entry;
+        let dd_entry = dev
+            .state
+            .descriptors
+            .resolve_cpu_handle(dd_cpu)
+            .unwrap()
+            .entry;
+        let ds_entry = dev
+            .state
+            .descriptors
+            .resolve_cpu_handle(ds_cpu)
+            .unwrap()
+            .entry;
+
+        for slot in 0..4 {
+            create_cbv(
+                &dev,
+                &D3D12_CONSTANT_BUFFER_VIEW_DESC {
+                    buffer_location: 0x1000_0000 + (slot as u64) * 0x100,
+                    size_in_bytes: 256,
+                },
+                cpu_at(s_cpu, slot),
+            );
+        }
+        create_sampler(&dev, &D3D12_SAMPLER_DESC::default(), cpu_at(ss_cpu, 0));
+        create_sampler(&dev, &D3D12_SAMPLER_DESC::default(), cpu_at(ss_cpu, 1));
+        host.clear_write_calls();
+
+        // CopyDescriptorsSimple: placed staging -> placed shader-visible.
+        host.clear_copy_calls();
+        host.clear_flush_calls();
+        unsafe {
+            ((*dev.vtbl).copy_descriptors_simple)(
+                dev.as_void_ptr(),
+                2,
+                cpu_at(v_cpu, 2),
+                cpu_at(s_cpu, 1),
+                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            );
+        }
+        let copies = host.copy_calls();
+        assert_eq!(copies.len(), 1);
+        assert_eq!(copies[0][0].dst.first, 2);
+        assert_eq!(copies[0][0].dst.count, 2);
+        assert_eq!(copies[0][0].src.first, 1);
+        let flushes = host.flush_calls();
+        assert_eq!(flushes.len(), 1);
+        assert_eq!(flushes[0].first, 2);
+        assert_eq!(flushes[0].count, 2);
+        assert_eq!(
+            v_entry.slots.read().unwrap()[2],
+            s_entry.slots.read().unwrap()[1]
+        );
+        assert_eq!(
+            v_entry.slots.read().unwrap()[3],
+            s_entry.slots.read().unwrap()[2]
+        );
+        assert!(matches!(
+            v_entry.slots.read().unwrap()[2],
+            CpuDescriptorSlot::Shader(Descriptor::Buffer(_))
+        ));
+        let visible_host = v_entry.host_heap.expect("visible placed host heap");
+        assert!(host.host_descriptor(visible_host, 2).is_some());
+        assert!(host.host_heap_flushes(visible_host) >= 1);
+
+        // Multi-range CopyDescriptors across placed CBV heaps.
+        host.clear_copy_calls();
+        host.clear_flush_calls();
+        let dst_starts = [cpu_at(v_cpu, 0), cpu_at(v_cpu, 3)];
+        let dst_sizes = [1u32, 1u32];
+        let src_starts = [cpu_at(s_cpu, 0), cpu_at(s_cpu, 3)];
+        let src_sizes = [1u32, 1u32];
+        unsafe {
+            ((*dev.vtbl).copy_descriptors)(
+                dev.as_void_ptr(),
+                2,
+                dst_starts.as_ptr() as *const c_void,
+                dst_sizes.as_ptr(),
+                2,
+                src_starts.as_ptr() as *const c_void,
+                src_sizes.as_ptr(),
+                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            );
+        }
+        let copies = host.copy_calls();
+        assert_eq!(copies.len(), 1);
+        assert_eq!(copies[0].len(), 2);
+        assert_eq!(host.flush_calls().len(), 2);
+        assert_eq!(
+            v_entry.slots.read().unwrap()[0],
+            s_entry.slots.read().unwrap()[0]
+        );
+        assert_eq!(
+            v_entry.slots.read().unwrap()[3],
+            s_entry.slots.read().unwrap()[3]
+        );
+
+        // Placed sampler copy.
+        host.clear_copy_calls();
+        host.clear_flush_calls();
+        unsafe {
+            ((*dev.vtbl).copy_descriptors_simple)(
+                dev.as_void_ptr(),
+                2,
+                sv_cpu,
+                ss_cpu,
+                D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
+            );
+        }
+        let copies = host.copy_calls();
+        assert_eq!(copies.len(), 1);
+        assert_eq!(copies[0][0].dst.count, 2);
+        assert_eq!(copies[0][0].src.count, 2);
+        assert_eq!(host.flush_calls().len(), 1);
+        assert_eq!(
+            sv_entry.slots.read().unwrap()[0],
+            ss_entry.slots.read().unwrap()[0]
+        );
+        assert_eq!(
+            sv_entry.slots.read().unwrap()[1],
+            ss_entry.slots.read().unwrap()[1]
+        );
+
+        // RTV copy paths on placed heaps: simple and multi-range.
+        let rt_tex = create_texture_resource(
+            &dev,
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            D3D12_RESOURCE_STATE_COMMON,
+        );
+        let rtv_desc = D3D12_RENDER_TARGET_VIEW_DESC {
+            format: DXGI_FORMAT_UNKNOWN,
+            view_dimension: 4,
+            mip_slice: 0,
+            plane_slice: 0,
+        };
+        unsafe {
+            for slot in 0..2 {
+                ((*dev.vtbl).create_render_target_view)(
+                    dev.as_void_ptr(),
+                    rt_tex,
+                    &rtv_desc,
+                    cpu_at(rs_cpu, slot),
+                );
+                ((*dev.vtbl).create_render_target_view)(
+                    dev.as_void_ptr(),
+                    rt_tex,
+                    &rtv_desc,
+                    cpu_at(rd_cpu, slot),
+                );
+            }
+        }
+        let rs_views: Vec<TextureViewId> = (0..2)
+            .map(|slot| match rs_entry.slots.read().unwrap()[slot] {
+                CpuDescriptorSlot::Rtv { view, .. } => view,
+                ref other => panic!("expected placed Rtv, got {other:?}"),
+            })
+            .collect();
+        let old_rd_views: Vec<TextureViewId> = (0..2)
+            .map(|slot| match rd_entry.slots.read().unwrap()[slot] {
+                CpuDescriptorSlot::Rtv { view, .. } => view,
+                ref other => panic!("expected placed Rtv, got {other:?}"),
+            })
+            .collect();
+        let destroys_before = host.view_destroy_calls().len();
+        unsafe {
+            ((*dev.vtbl).copy_descriptors_simple)(
+                dev.as_void_ptr(),
+                1,
+                rd_cpu,
+                cpu_at(rs_cpu, 1),
+                D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+            );
+        }
+        let rd_slot0 = match rd_entry.slots.read().unwrap()[0] {
+            CpuDescriptorSlot::Rtv { view, .. } => view,
+            ref other => panic!("expected placed Rtv, got {other:?}"),
+        };
+        assert_ne!(rd_slot0, old_rd_views[0]);
+        assert_ne!(rd_slot0, rs_views[1]);
+        assert_eq!(
+            host.view_destroy_calls()[destroys_before..]
+                .iter()
+                .filter(|&&view| view == old_rd_views[0])
+                .count(),
+            1
+        );
+        let multi_dst_starts = [rd_cpu, cpu_at(rd_cpu, 1)];
+        let multi_src_starts = [rs_cpu, cpu_at(rs_cpu, 1)];
+        unsafe {
+            ((*dev.vtbl).copy_descriptors)(
+                dev.as_void_ptr(),
+                2,
+                multi_dst_starts.as_ptr() as *const c_void,
+                std::ptr::null(),
+                2,
+                multi_src_starts.as_ptr() as *const c_void,
+                std::ptr::null(),
+                D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+            );
+        }
+        let rd_slots = rd_entry.slots.read().unwrap().clone();
+        let rd_new0 = match rd_slots[0] {
+            CpuDescriptorSlot::Rtv { view, .. } => view,
+            ref other => panic!("expected placed Rtv, got {other:?}"),
+        };
+        let rd_new1 = match rd_slots[1] {
+            CpuDescriptorSlot::Rtv { view, .. } => view,
+            ref other => panic!("expected placed Rtv, got {other:?}"),
+        };
+        assert_ne!(rd_new0, rd_slot0);
+        assert_ne!(rd_new1, old_rd_views[1]);
+        assert_ne!(rd_new0, rd_new1);
+        assert_ne!(rd_new0, rs_views[0]);
+        assert_ne!(rd_new0, rs_views[1]);
+        let destroys = host.view_destroy_calls();
+        assert_eq!(
+            destroys[destroys_before..]
+                .iter()
+                .filter(|&&view| view == old_rd_views[1])
+                .count(),
+            1
+        );
+        assert_eq!(
+            destroys[destroys_before..]
+                .iter()
+                .filter(|&&view| view == rd_slot0)
+                .count(),
+            1
+        );
+
+        // DSV copy paths on placed heaps: simple and multi-range.
+        let ds_tex = create_texture_resource(
+            &dev,
+            DXGI_FORMAT_D32_FLOAT,
+            D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+            D3D12_RESOURCE_STATE_DEPTH_WRITE,
+        );
+        let dsv_desc = D3D12_DEPTH_STENCIL_VIEW_DESC {
+            format: DXGI_FORMAT_UNKNOWN,
+            view_dimension: 4,
+            flags: 0,
+            mip_slice: 0,
+        };
+        unsafe {
+            for slot in 0..2 {
+                ((*dev.vtbl).create_depth_stencil_view)(
+                    dev.as_void_ptr(),
+                    ds_tex,
+                    &dsv_desc,
+                    cpu_at(ds_cpu, slot),
+                );
+                ((*dev.vtbl).create_depth_stencil_view)(
+                    dev.as_void_ptr(),
+                    ds_tex,
+                    &dsv_desc,
+                    cpu_at(dd_cpu, slot),
+                );
+            }
+        }
+        let ds_views: Vec<TextureViewId> = (0..2)
+            .map(|slot| match ds_entry.slots.read().unwrap()[slot] {
+                CpuDescriptorSlot::Dsv { view, .. } => view,
+                ref other => panic!("expected placed Dsv, got {other:?}"),
+            })
+            .collect();
+        let old_dd_views: Vec<TextureViewId> = (0..2)
+            .map(|slot| match dd_entry.slots.read().unwrap()[slot] {
+                CpuDescriptorSlot::Dsv { view, .. } => view,
+                ref other => panic!("expected placed Dsv, got {other:?}"),
+            })
+            .collect();
+        let destroys_before = host.view_destroy_calls().len();
+        unsafe {
+            ((*dev.vtbl).copy_descriptors_simple)(
+                dev.as_void_ptr(),
+                1,
+                dd_cpu,
+                cpu_at(ds_cpu, 1),
+                D3D12_DESCRIPTOR_HEAP_TYPE_DSV,
+            );
+        }
+        let dd_slot0 = match dd_entry.slots.read().unwrap()[0] {
+            CpuDescriptorSlot::Dsv { view, .. } => view,
+            ref other => panic!("expected placed Dsv, got {other:?}"),
+        };
+        assert_ne!(dd_slot0, old_dd_views[0]);
+        assert_ne!(dd_slot0, ds_views[1]);
+        let ds_multi_dst_starts = [dd_cpu, cpu_at(dd_cpu, 1)];
+        let ds_multi_src_starts = [ds_cpu, cpu_at(ds_cpu, 1)];
+        unsafe {
+            ((*dev.vtbl).copy_descriptors)(
+                dev.as_void_ptr(),
+                2,
+                ds_multi_dst_starts.as_ptr() as *const c_void,
+                std::ptr::null(),
+                2,
+                ds_multi_src_starts.as_ptr() as *const c_void,
+                std::ptr::null(),
+                D3D12_DESCRIPTOR_HEAP_TYPE_DSV,
+            );
+        }
+        let dd_slots = dd_entry.slots.read().unwrap().clone();
+        let dd_new0 = match dd_slots[0] {
+            CpuDescriptorSlot::Dsv { view, .. } => view,
+            ref other => panic!("expected placed Dsv, got {other:?}"),
+        };
+        let dd_new1 = match dd_slots[1] {
+            CpuDescriptorSlot::Dsv { view, .. } => view,
+            ref other => panic!("expected placed Dsv, got {other:?}"),
+        };
+        assert_ne!(dd_new0, dd_slot0);
+        assert_ne!(dd_new1, old_dd_views[1]);
+        assert_ne!(dd_new0, dd_new1);
+        assert_ne!(dd_new0, ds_views[0]);
+        let destroys = host.view_destroy_calls();
+        assert_eq!(
+            destroys[destroys_before..]
+                .iter()
+                .filter(|&&view| view == old_dd_views[0])
+                .count(),
+            1
+        );
+        assert_eq!(
+            destroys[destroys_before..]
+                .iter()
+                .filter(|&&view| view == old_dd_views[1])
+                .count(),
+            1
+        );
+        assert_eq!(
+            destroys[destroys_before..]
+                .iter()
+                .filter(|&&view| view == dd_slot0)
+                .count(),
+            1
+        );
+
+        for pages_len in [
+            (&s_pages, 4 * DESCRIPTOR_HANDLE_INCREMENT),
+            (&v_pages, 4 * DESCRIPTOR_HANDLE_INCREMENT),
+            (&ss_pages, 2 * DESCRIPTOR_HANDLE_INCREMENT),
+            (&sv_pages, 2 * DESCRIPTOR_HANDLE_INCREMENT),
+            (&rs_pages, 2 * DESCRIPTOR_HANDLE_INCREMENT),
+            (&rd_pages, 2 * DESCRIPTOR_HANDLE_INCREMENT),
+            (&ds_pages, 2 * DESCRIPTOR_HANDLE_INCREMENT),
+            (&dd_pages, 2 * DESCRIPTOR_HANDLE_INCREMENT),
+        ] {
+            assert_pattern(pages_len.0, pages_len.1);
+        }
+        assert_eq!(unsafe { com_release(rt_tex) }, 0);
+        assert_eq!(unsafe { com_release(ds_tex) }, 0);
+        for heap in [
+            s_heap, v_heap, ss_heap, sv_heap, rs_heap, rd_heap, ds_heap, dd_heap,
+        ] {
+            assert_eq!(unsafe { com_release(heap) }, 0);
+        }
+        assert_eq!(host.destroyed_heaps().len(), 4);
+        let mut destroyed_views = host.view_destroy_calls();
+        destroyed_views.sort();
+        let mut unique = destroyed_views.clone();
+        unique.dedup();
+        assert_eq!(unique.len(), destroyed_views.len());
+        assert_eq!(destroyed_views.len(), host.view_create_calls().len());
+    }
+
+    #[test]
+    fn placed_heaps_command_list_root_set_and_render_target_consumers() {
+        let host = Arc::new(RecordingHost::new());
+        let dev = make_device(&host);
+        let srv_pages = VirtualPages::new(4 * DESCRIPTOR_HANDLE_INCREMENT);
+        let sampler_pages = VirtualPages::new(2 * DESCRIPTOR_HANDLE_INCREMENT);
+        let staging_pages = VirtualPages::new(2 * DESCRIPTOR_HANDLE_INCREMENT);
+        let rtv_a_pages = VirtualPages::new(3 * DESCRIPTOR_HANDLE_INCREMENT);
+        let rtv_b_pages = VirtualPages::new(DESCRIPTOR_HANDLE_INCREMENT);
+        let dsv_pages = VirtualPages::new(DESCRIPTOR_HANDLE_INCREMENT);
+        for (pages, len) in [
+            (&srv_pages, 4 * DESCRIPTOR_HANDLE_INCREMENT),
+            (&sampler_pages, 2 * DESCRIPTOR_HANDLE_INCREMENT),
+            (&staging_pages, 2 * DESCRIPTOR_HANDLE_INCREMENT),
+            (&rtv_a_pages, 3 * DESCRIPTOR_HANDLE_INCREMENT),
+            (&rtv_b_pages, DESCRIPTOR_HANDLE_INCREMENT),
+            (&dsv_pages, DESCRIPTOR_HANDLE_INCREMENT),
+        ] {
+            fill_pattern(pages, len);
+        }
+
+        let srv_heap = create_placed_heap_ok(
+            &dev,
+            &srv_pages,
+            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            4,
+            D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+            0,
+        );
+        let sampler_heap = create_placed_heap_ok(
+            &dev,
+            &sampler_pages,
+            D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
+            2,
+            D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+            0,
+        );
+        let staging_heap = create_placed_heap_ok(
+            &dev,
+            &staging_pages,
+            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            2,
+            D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+            0,
+        );
+        let rtv_a_heap = create_placed_heap_ok(
+            &dev,
+            &rtv_a_pages,
+            D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+            3,
+            D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+            0,
+        );
+        let rtv_b_heap = create_placed_heap_ok(
+            &dev,
+            &rtv_b_pages,
+            D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+            1,
+            D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+            0,
+        );
+        let dsv_heap = create_placed_heap_ok(
+            &dev,
+            &dsv_pages,
+            D3D12_DESCRIPTOR_HEAP_TYPE_DSV,
+            1,
+            D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+            0,
+        );
+        assert_eq!(host.created_heaps().len(), 3);
+
+        let srv_cpu = heap_cpu_handle(srv_heap);
+        let sampler_cpu = heap_cpu_handle(sampler_heap);
+        let staging_cpu = heap_cpu_handle(staging_heap);
+        let rtv_a_cpu = heap_cpu_handle(rtv_a_heap);
+        let rtv_b_cpu = heap_cpu_handle(rtv_b_heap);
+        let dsv_cpu = heap_cpu_handle(dsv_heap);
+        let srv_gpu = heap_gpu_handle(srv_heap);
+        assert_ne!(srv_gpu.ptr, 0);
+        assert_ne!(heap_gpu_handle(sampler_heap).ptr, 0);
+        assert_eq!(heap_gpu_handle(staging_heap).ptr, 0);
+        assert_eq!(heap_gpu_handle(rtv_a_heap).ptr, 0);
+        assert_eq!(heap_gpu_handle(rtv_b_heap).ptr, 0);
+        assert_eq!(heap_gpu_handle(dsv_heap).ptr, 0);
+
+        let srv_id = dev
+            .state
+            .descriptors
+            .resolve_cpu_handle(srv_cpu)
+            .unwrap()
+            .heap_id;
+        let sampler_id = dev
+            .state
+            .descriptors
+            .resolve_cpu_handle(sampler_cpu)
+            .unwrap()
+            .heap_id;
+        let staging_id = dev
+            .state
+            .descriptors
+            .resolve_cpu_handle(staging_cpu)
+            .unwrap()
+            .heap_id;
+        let rtv_a_id = dev
+            .state
+            .descriptors
+            .resolve_cpu_handle(rtv_a_cpu)
+            .unwrap()
+            .heap_id;
+        let srv_base = decode_gpu_handle(srv_gpu).unwrap();
+        assert_eq!(srv_base.0, srv_id);
+        assert_eq!(srv_base.1, 0);
+
+        let rs = create_test_root_signature(&dev, 2);
+        let (allocator, list) = create_command_list(&dev);
+        let vt = cmdlist_vtbl(list);
+        unsafe {
+            (vt.set_graphics_root_signature)(list, rs);
+            (vt.set_graphics_root_descriptor_table)(list, 0, gpu_at(srv_gpu, 1));
+        }
+        let calls = host.table_calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, 0);
+        assert_eq!(
+            calls[0].1,
+            vec![DescriptorRange::new(host_heap_id(srv_heap), 1, 2)]
+        );
+        let before_calls = host.table_calls().len();
+        unsafe {
+            (vt.set_graphics_root_descriptor_table)(
+                list,
+                0,
+                D3D12_GPU_DESCRIPTOR_HANDLE {
+                    ptr: srv_gpu.ptr + 1,
+                },
+            );
+            (vt.set_graphics_root_descriptor_table)(list, 0, gpu_at(srv_gpu, 3));
+            (vt.set_graphics_root_descriptor_table)(
+                list,
+                0,
+                encode_gpu_handle(srv_id.wrapping_add(1000), 0),
+            );
+            (vt.set_graphics_root_descriptor_table)(list, 0, encode_gpu_handle(staging_id, 0));
+            (vt.set_graphics_root_descriptor_table)(list, 0, encode_gpu_handle(rtv_a_id, 0));
+            (vt.set_graphics_root_descriptor_table)(list, 0, encode_gpu_handle(sampler_id, 0));
+            (vt.set_graphics_root_descriptor_table)(list, 1, gpu_at(srv_gpu, 0));
+        }
+        assert_eq!(host.table_calls().len(), before_calls);
+
+        let mut valid_heaps = [srv_heap, sampler_heap];
+        unsafe {
+            (vt.set_descriptor_heaps)(list, 2, valid_heaps.as_mut_ptr());
+        }
+        let binds = host.descriptor_heap_bind_calls();
+        assert_eq!(binds.len(), 1);
+        assert_eq!(
+            binds[0],
+            vec![host_heap_id(srv_heap), host_heap_id(sampler_heap)]
+        );
+        let stale_heap = 0x1000usize as *mut c_void;
+        let mut invalid_heaps = [
+            [srv_heap, rtv_a_heap],
+            [srv_heap, dsv_heap],
+            [staging_heap, sampler_heap],
+            [srv_heap, srv_heap],
+            [stale_heap, sampler_heap],
+        ];
+        for heaps in invalid_heaps.iter_mut() {
+            unsafe {
+                (vt.set_descriptor_heaps)(list, 2, heaps.as_mut_ptr());
+            }
+        }
+        assert_eq!(host.descriptor_heap_bind_calls().len(), 1);
+        let mut single_heap = [srv_heap];
+        unsafe {
+            (vt.set_descriptor_heaps)(list, 3, single_heap.as_mut_ptr());
+        }
+        assert_eq!(host.descriptor_heap_bind_calls().len(), 1);
+        let mut mixed_heaps = [sampler_heap, srv_heap];
+        unsafe {
+            (vt.set_descriptor_heaps)(list, 2, mixed_heaps.as_mut_ptr());
+        }
+        let binds = host.descriptor_heap_bind_calls();
+        assert_eq!(binds.len(), 2);
+        assert_eq!(
+            binds[1],
+            vec![host_heap_id(sampler_heap), host_heap_id(srv_heap)]
+        );
+        unsafe {
+            (vt.set_descriptor_heaps)(list, 0, std::ptr::null());
+        }
+        let binds = host.descriptor_heap_bind_calls();
+        assert_eq!(binds.len(), 3);
+        assert!(binds[2].is_empty());
+
+        let rt_tex = create_texture_resource(
+            &dev,
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            D3D12_RESOURCE_STATE_COMMON,
+        );
+        let ds_tex = create_texture_resource(
+            &dev,
+            DXGI_FORMAT_D32_FLOAT,
+            D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+            D3D12_RESOURCE_STATE_DEPTH_WRITE,
+        );
+        let rtv_desc = D3D12_RENDER_TARGET_VIEW_DESC {
+            format: DXGI_FORMAT_UNKNOWN,
+            view_dimension: 4,
+            mip_slice: 0,
+            plane_slice: 0,
+        };
+        let dsv_desc = D3D12_DEPTH_STENCIL_VIEW_DESC {
+            format: DXGI_FORMAT_UNKNOWN,
+            view_dimension: 4,
+            flags: 0,
+            mip_slice: 0,
+        };
+        unsafe {
+            ((*dev.vtbl).create_render_target_view)(
+                dev.as_void_ptr(),
+                rt_tex,
+                &rtv_desc,
+                rtv_a_cpu,
+            );
+            ((*dev.vtbl).create_render_target_view)(
+                dev.as_void_ptr(),
+                rt_tex,
+                &rtv_desc,
+                cpu_at(rtv_a_cpu, 1),
+            );
+            ((*dev.vtbl).create_render_target_view)(
+                dev.as_void_ptr(),
+                rt_tex,
+                &rtv_desc,
+                rtv_b_cpu,
+            );
+            ((*dev.vtbl).create_depth_stencil_view)(dev.as_void_ptr(), ds_tex, &dsv_desc, dsv_cpu);
+        }
+        let rtv_a_view0 = rtv_view_at(&dev, rtv_a_cpu);
+        let rtv_a_view1 = rtv_view_at(&dev, cpu_at(rtv_a_cpu, 1));
+        let rtv_b_view = rtv_view_at(&dev, rtv_b_cpu);
+        let dsv_view = dsv_view_at(&dev, dsv_cpu);
+        let rtv_a_slot1 = cpu_at(rtv_a_cpu, 1);
+        let color = [0.25f32, 0.5, 0.75, 1.0];
+        let stale = D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: 0x1234_0000_0000,
+        };
+        unsafe {
+            (vt.om_set_render_targets)(list, 1, &rtv_a_slot1, 1, &dsv_cpu);
+            (vt.draw_instanced)(list, 1, 1, 0, 0);
+        }
+        let passes = host.render_passes();
+        assert_eq!(passes.len(), 1);
+        assert_eq!(passes[0], (vec![rtv_a_view1], Some(dsv_view)));
+        unsafe {
+            (vt.clear_render_target_view)(list, rtv_a_slot1, &color, 0, std::ptr::null());
+        }
+        assert_eq!(host.clear_calls().len(), 1);
+        let handles = [rtv_a_slot1, rtv_b_cpu];
+        unsafe {
+            (vt.om_set_render_targets)(list, 2, handles.as_ptr(), 0, std::ptr::null());
+            (vt.draw_instanced)(list, 1, 1, 0, 0);
+        }
+        let passes = host.render_passes();
+        assert_eq!(passes.len(), 2);
+        assert_eq!(passes[1], (vec![rtv_a_view1, rtv_b_view], None));
+        unsafe {
+            (vt.clear_depth_stencil_view)(list, dsv_cpu, 1, 1.0, 0, 0, std::ptr::null());
+        }
+        assert_eq!(host.clear_calls().len(), 2);
+        let clears_before_invalid = host.clear_calls().len();
+        let passes_before_invalid = host.render_passes().len();
+        let wrong_rtv = [dsv_cpu];
+        unsafe {
+            (vt.clear_render_target_view)(list, stale, &color, 0, std::ptr::null());
+            (vt.clear_render_target_view)(list, dsv_cpu, &color, 0, std::ptr::null());
+            (vt.clear_depth_stencil_view)(list, rtv_a_slot1, 0, 0.0, 0, 0, std::ptr::null());
+            (vt.clear_depth_stencil_view)(list, stale, 0, 0.0, 0, 0, std::ptr::null());
+            (vt.om_set_render_targets)(list, 1, &wrong_rtv[0], 1, &wrong_rtv[0]);
+            (vt.om_set_render_targets)(list, 9, &rtv_a_slot1, 1, std::ptr::null());
+        }
+        assert_eq!(host.clear_calls().len(), clears_before_invalid);
+        assert_eq!(host.render_passes().len(), passes_before_invalid);
+        // Valid single-slot array across placed heaps still opens a render pass.
+        let single_array = [rtv_a_cpu];
+        unsafe {
+            (vt.om_set_render_targets)(list, 1, single_array.as_ptr(), 0, std::ptr::null());
+            (vt.draw_instanced)(list, 1, 1, 0, 0);
+        }
+        let passes = host.render_passes();
+        assert_eq!(passes.len(), passes_before_invalid + 1);
+        assert_eq!(passes.last().unwrap(), &(vec![rtv_a_view0], None));
+
+        for (pages, len) in [
+            (&srv_pages, 4 * DESCRIPTOR_HANDLE_INCREMENT),
+            (&sampler_pages, 2 * DESCRIPTOR_HANDLE_INCREMENT),
+            (&staging_pages, 2 * DESCRIPTOR_HANDLE_INCREMENT),
+            (&rtv_a_pages, 3 * DESCRIPTOR_HANDLE_INCREMENT),
+            (&rtv_b_pages, DESCRIPTOR_HANDLE_INCREMENT),
+            (&dsv_pages, DESCRIPTOR_HANDLE_INCREMENT),
+        ] {
+            assert_pattern(pages, len);
+        }
+        for ptr in [
+            rt_tex,
+            ds_tex,
+            srv_heap,
+            sampler_heap,
+            staging_heap,
+            rtv_a_heap,
+            rtv_b_heap,
+            dsv_heap,
+            rs,
+            list,
+            allocator,
+        ] {
+            assert_eq!(unsafe { com_release(ptr) }, 0);
+        }
+        assert_eq!(host.destroyed_heaps().len(), 3);
+        let mut destroyed_views = host.view_destroy_calls();
+        destroyed_views.sort();
+        let mut unique = destroyed_views.clone();
+        unique.dedup();
+        assert_eq!(unique.len(), destroyed_views.len());
+        assert_eq!(destroyed_views.len(), host.view_create_calls().len());
+    }
+
+    #[test]
+    fn placed_validation_overlaps_failures_qi_aba_and_drop_cleanup() {
+        let host = Arc::new(RecordingHost::new());
+        let dev = make_device(&host);
+        let pages = VirtualPages::new(4096);
+        fill_pattern(&pages, 1024);
+        let base = pages.base();
+        let count = 4u32;
+        let required = u64::from(count) * DESCRIPTOR_HANDLE_INCREMENT as u64; // 128
+
+        let first_desc = desc_with_placement(
+            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            count,
+            D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+            1,
+            (base + 128) as u64,
+            required,
+        );
+        let (hr, first) = create_heap_with_placement(&dev, &first_desc, &IID_ID3D12DESCRIPTOR_HEAP);
+        assert_eq!(hr, S_OK);
+        assert!(!first.is_null());
+        assert_eq!(host.created_heaps().len(), 1);
+        assert!(host.destroyed_heaps().is_empty());
+        let first_cpu = heap_cpu_handle(first);
+        assert_eq!(first_cpu.ptr, base + 128);
+        let first_id = dev
+            .state
+            .descriptors
+            .resolve_cpu_handle(first_cpu)
+            .unwrap()
+            .heap_id;
+        // QI/refcount behavior on a placed heap is unchanged.
+        let mut qi_unknown: *mut c_void = std::ptr::null_mut();
+        assert_eq!(com_qi(first, &IID_IUNKNOWN, &mut qi_unknown), S_OK);
+        assert_eq!(qi_unknown, first);
+        assert_eq!(heap_ref_count(first), 2);
+        assert_eq!(unsafe { com_release(qi_unknown) }, 1);
+
+        // Duplicate/partial overlaps reject E_INVALIDARG before host creation.
+        let created_before = host.created_heaps().len();
+        for address in [base + 128, base + 64, base + 160] {
+            let desc = desc_with_placement(
+                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                count,
+                D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                0,
+                address as u64,
+                required,
+            );
+            let (hr, out) = create_heap_with_placement(&dev, &desc, &IID_ID3D12DESCRIPTOR_HEAP);
+            assert_eq!(hr, E_INVALIDARG);
+            assert!(out.is_null());
+        }
+        assert_eq!(host.created_heaps().len(), created_before);
+        assert!(host.destroyed_heaps().is_empty());
+
+        // Adjacent non-overlapping ranges are allowed.
+        let lower_desc = desc_with_placement(
+            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            2,
+            D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+            0,
+            (base + 64) as u64,
+            64,
+        );
+        let upper_desc = desc_with_placement(
+            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            2,
+            D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+            0,
+            (base + 256) as u64,
+            64,
+        );
+        let (hr, lower) = create_heap_with_placement(&dev, &lower_desc, &IID_ID3D12DESCRIPTOR_HEAP);
+        assert_eq!(hr, S_OK);
+        assert_eq!(heap_cpu_handle(lower).ptr, base + 64);
+        let (hr, upper) = create_heap_with_placement(&dev, &upper_desc, &IID_ID3D12DESCRIPTOR_HEAP);
+        assert_eq!(hr, S_OK);
+        assert_eq!(heap_cpu_handle(upper).ptr, base + 256);
+
+        // Overlap with a live host-owned heap's CPU range rejects before host creation.
+        let owned = create_heap_ok(
+            &dev,
+            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            2,
+            D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+            0,
+        );
+        let owned_cpu = heap_cpu_handle(owned);
+        let owned_desc = desc_with_placement(
+            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            2,
+            D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+            0,
+            owned_cpu.ptr as u64,
+            64,
+        );
+        let created_before = host.created_heaps().len();
+        let (hr, out) = create_heap_with_placement(&dev, &owned_desc, &IID_ID3D12DESCRIPTOR_HEAP);
+        assert_eq!(hr, E_INVALIDARG);
+        assert!(out.is_null());
+        assert_eq!(host.created_heaps().len(), created_before);
+        assert!(host.destroyed_heaps().is_empty());
+
+        // Host creation failures on a valid placement map and leave no registration.
+        let fail_addr = base + 384;
+        let fail_desc = desc_with_placement(
+            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            count,
+            D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+            0,
+            fail_addr as u64,
+            required,
+        );
+        let created_before = host.created_heaps().len();
+        host.set_fail_create_heap(Some(GpuError::OutOfMemory));
+        let (hr, out) = create_heap_with_placement(&dev, &fail_desc, &IID_ID3D12DESCRIPTOR_HEAP);
+        assert_eq!(hr, E_OUTOFMEMORY);
+        assert!(out.is_null());
+        assert_eq!(host.created_heaps().len(), created_before + 1);
+        assert!(host.destroyed_heaps().is_empty());
+        host.set_fail_create_heap(Some(GpuError::Unsupported("synthetic host failure")));
+        let (hr, out) = create_heap_with_placement(&dev, &fail_desc, &IID_ID3D12DESCRIPTOR_HEAP);
+        assert_eq!(hr, E_FAIL);
+        assert!(out.is_null());
+        assert_eq!(host.created_heaps().len(), created_before + 2);
+        assert!(host.destroyed_heaps().is_empty());
+        host.set_fail_create_heap(None);
+        let (hr, healthy) =
+            create_heap_with_placement(&dev, &fail_desc, &IID_ID3D12DESCRIPTOR_HEAP);
+        assert_eq!(hr, S_OK);
+        assert!(!healthy.is_null());
+        assert_eq!(heap_cpu_handle(healthy).ptr, fail_addr);
+        assert_eq!(host.created_heaps().len(), created_before + 3);
+
+        // Bogus riid QI failure drops the placed heap, destroys its host heap once, and
+        // releases the placement range without touching guest memory.
+        let qi_addr = base + 512;
+        let qi_desc = desc_with_placement(
+            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            2,
+            D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+            0,
+            qi_addr as u64,
+            64,
+        );
+        let bogus = GUID::new(0x0123_4567, 0x89ab, 0xcdef, [1, 2, 3, 4, 5, 6, 7, 8]);
+        let destroyed_before = host.destroyed_heaps().len();
+        let (hr, out) = create_heap_with_placement(&dev, &qi_desc, &bogus);
+        assert_eq!(hr, E_NOINTERFACE);
+        assert!(out.is_null());
+        assert_eq!(host.destroyed_heaps().len(), destroyed_before + 1);
+        assert!(
+            dev.state
+                .descriptors
+                .resolve_cpu_handle(D3D12_CPU_DESCRIPTOR_HANDLE { ptr: qi_addr })
+                .is_none()
+        );
+        let (hr, qi_ok) = create_heap_with_placement(&dev, &qi_desc, &IID_ID3D12DESCRIPTOR_HEAP);
+        assert_eq!(hr, S_OK);
+        assert!(!qi_ok.is_null());
+        assert_eq!(heap_cpu_handle(qi_ok).ptr, qi_addr);
+
+        // Drop unregisters the placement range; reusing the address aliases per documented ABA.
+        let old_handle = cpu_at(first_cpu, 1);
+        assert_eq!(unsafe { com_release(first) }, 0);
+        assert!(
+            dev.state
+                .descriptors
+                .resolve_cpu_handle(old_handle)
+                .is_none()
+        );
+        let reused_desc = desc_with_placement(
+            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            count,
+            D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+            0,
+            (base + 128) as u64,
+            required,
+        );
+        let (hr, reused) =
+            create_heap_with_placement(&dev, &reused_desc, &IID_ID3D12DESCRIPTOR_HEAP);
+        assert_eq!(hr, S_OK);
+        assert!(!reused.is_null());
+        let aliased = dev
+            .state
+            .descriptors
+            .resolve_cpu_handle(old_handle)
+            .expect("reused placement address aliases the new heap");
+        assert_eq!(aliased.slot, 1);
+        assert_ne!(aliased.heap_id, first_id);
+        assert_eq!(unsafe { com_release(reused) }, 0);
+        assert!(
+            dev.state
+                .descriptors
+                .resolve_cpu_handle(old_handle)
+                .is_none()
+        );
+
+        let created_total = host.created_heaps().len();
+        assert_eq!(created_total, 10);
+        for heap in [healthy, qi_ok, upper, lower, owned] {
+            assert_eq!(unsafe { com_release(heap) }, 0);
+        }
+        // Two recorded create attempts failed in the host and never owned a heap.
+        assert_eq!(host.destroyed_heaps().len(), created_total - 2);
+        assert_pattern(&pages, 1024);
+    }
+}

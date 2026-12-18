@@ -21,11 +21,15 @@ pub type D3D12_GPU_VIRTUAL_ADDRESS = u64;
 /// CPU descriptor handle (`#[repr(C)]`).
 ///
 /// For a live descriptor heap, `ptr` is the address of the first 32-byte descriptor slot in
-/// CPU-addressable heap backing storage. The bytes at that address are opaque host storage;
-/// applications offset and pass handles through D3D12 APIs rather than interpreting descriptor
-/// contents directly. Handles are not refcounted or generational and are invalid after their
-/// heap is destroyed (public D3D12 contract); an address-like handle value must not be used as
-/// a post-destruction identity token.
+/// either host-owned CPU-addressable storage or a guest-owned placement range registered by
+/// value. Nyxia resolves handles by pointer-value range membership only and never dereferences,
+/// writes, or reinterprets placed guest descriptor bytes; applications offset and pass handles
+/// through D3D12 APIs rather than interpreting descriptor contents directly. Handles are not
+/// refcounted or generational and are invalid after their heap is destroyed (public D3D12
+/// contract); an address-like handle value must not be used as a post-destruction identity
+/// token. If a later live heap reuses a destroyed heap's CPU address (allocator reuse or an
+/// explicit placement address reuse), old handle values alias the new heap (documented ABA
+/// lifetime limitation).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct D3D12_CPU_DESCRIPTOR_HANDLE {
@@ -36,7 +40,9 @@ pub struct D3D12_CPU_DESCRIPTOR_HANDLE {
 /// GPU descriptor handle (`#[repr(C)]`).
 ///
 /// Returns `0` for non-shader-visible heaps and for RTV/DSV heaps; shader-visible
-/// CBV/SRV/UAV and sampler heaps return an opaque non-zero encoded token.
+/// CBV/SRV/UAV and sampler heaps return an opaque non-zero encoded token independent of
+/// whether the heap's CPU backing is host-owned or guest-placed. Slot offsets use the same
+/// 32-byte increment as CPU handles.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct D3D12_GPU_DESCRIPTOR_HANDLE {
