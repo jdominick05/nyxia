@@ -1206,7 +1206,8 @@ fn xbox_discovery_region_is_safe_e_notimpl() {
     let dev = create_device(host);
     let dvt = unsafe { &*dev.vtbl };
     let vtbl = unsafe { *(dev.as_void_ptr() as *const *const usize) };
-    type XboxSlotFn = unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> i32;
+    type XboxSlotFn =
+        unsafe extern "win64" fn(*mut c_void, usize, usize, usize, usize, usize, usize) -> i32;
     let mut seen = HashSet::new();
     for i in 0..XBOX_DEVICE_EXT_SLOT_COUNT {
         let slot = XBOX_DEVICE_EXT_BASE_SLOT as usize + i;
@@ -1225,11 +1226,17 @@ fn xbox_discovery_region_is_safe_e_notimpl() {
                     usize::MAX,
                     usize::MAX - 1,
                     0x7FFF_FFFF_FFFF_FFFF,
+                    0,
+                    0,
+                    0,
                 )
             },
             E_NOTIMPL
         );
-        assert_eq!(unsafe { f(std::ptr::null_mut(), 0, 0, 0) }, E_NOTIMPL);
+        assert_eq!(
+            unsafe { f(std::ptr::null_mut(), 0, 0, 0, 0, 0, 0) },
+            E_NOTIMPL
+        );
     }
     assert_eq!(seen.len(), 64);
 }
