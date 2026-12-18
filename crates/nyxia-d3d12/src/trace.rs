@@ -29,9 +29,9 @@ use crate::dxgi::DXGI_ERROR_NOT_FOUND;
 use crate::exports::GuestVirtualAllocation;
 use crate::types::{
     D3D12_BARRIER_LAYOUT, D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_QUEUE_DESC,
-    D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_DESCRIPTOR_HEAP_DESC, D3D12_GPU_DESCRIPTOR_HANDLE,
-    D3D12_HEAP_DESC, D3D12_HEAP_FLAGS, D3D12_HEAP_PROPERTIES, D3D12_RESOURCE_DESC,
-    D3D12_SAMPLER_DESC2, D3D12_SHADER_CACHE_SESSION_DESC,
+    D3D12_COMPUTE_PIPELINE_STATE_DESC, D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_DESCRIPTOR_HEAP_DESC,
+    D3D12_GPU_DESCRIPTOR_HANDLE, D3D12_HEAP_DESC, D3D12_HEAP_FLAGS, D3D12_HEAP_PROPERTIES,
+    D3D12_RESOURCE_DESC, D3D12_SAMPLER_DESC2, D3D12_SHADER_CACHE_SESSION_DESC,
 };
 
 /// Number of public `ID3D12Device11` vtable slots (0..=79).
@@ -909,6 +909,92 @@ pub fn trace_xbox_create_committed_resource3(
             riid,
             capability_probe,
             backing,
+            hr
+        )
+    );
+}
+
+/// Format one Xbox-origin slot-62 `CreateComputePipelineStateX` trace line.
+///
+/// `this` is opaque; `desc` and `riid` are already-copied public scalar snapshots. Only neutral
+/// presence booleans and scalar fields are formatted: shader bytecode bytes, cached PSO bytes,
+/// extension memory, and descriptor pointer addresses are never read or printed.
+#[must_use]
+pub fn format_xbox_create_compute_pipeline_state_x_trace(
+    this: *mut c_void,
+    extension_count: u32,
+    extensions_present: bool,
+    desc: Option<D3D12_COMPUTE_PIPELINE_STATE_DESC>,
+    riid: Option<&GUID>,
+    pp_pipeline_state_present: bool,
+    hr: HRESULT,
+) -> String {
+    let desc_text = match desc {
+        Some(d) => format!(
+            "{{rootSig={}, csBytes={}, nodeMask={:#x}, cachedPso={}, flags={:#x}}}",
+            if d.root_signature.is_null() {
+                "null"
+            } else {
+                "present"
+            },
+            d.cs.byte_length,
+            d.node_mask,
+            if d.cached_pso.is_null() {
+                "null"
+            } else {
+                "present"
+            },
+            d.flags
+        ),
+        None => "none".to_string(),
+    };
+    format!(
+        "[nyxia-d3d12] CreateComputePipelineStateX(slot=62, this={this:p}, extensions={{count={extension_count}, ptr={}}}, desc={desc_text}, riid={}, ppPipelineState={}) -> hr={}",
+        if extensions_present {
+            "present"
+        } else {
+            "null"
+        },
+        format_iid(riid),
+        if pp_pipeline_state_present {
+            "present"
+        } else {
+            "null"
+        },
+        format_hr(hr)
+    )
+}
+
+/// Emit one Xbox-origin slot-62 `CreateComputePipelineStateX` trace line (capped at 64 per
+/// process).
+///
+/// The disabled path returns before formatting, touching atomics, or allocating.
+#[allow(clippy::too_many_arguments)]
+pub fn trace_xbox_create_compute_pipeline_state_x(
+    this: *mut c_void,
+    extension_count: u32,
+    extensions_present: bool,
+    desc: Option<D3D12_COMPUTE_PIPELINE_STATE_DESC>,
+    riid: Option<&GUID>,
+    pp_pipeline_state_present: bool,
+    hr: HRESULT,
+) {
+    if !d3d12_trace_enabled() {
+        return;
+    }
+    static EMITTED: AtomicU32 = AtomicU32::new(0);
+    if EMITTED.fetch_add(1, Ordering::Relaxed) >= 64 {
+        return;
+    }
+    eprintln!(
+        "{}",
+        format_xbox_create_compute_pipeline_state_x_trace(
+            this,
+            extension_count,
+            extensions_present,
+            desc,
+            riid,
+            pp_pipeline_state_present,
             hr
         )
     );
@@ -1797,6 +1883,112 @@ mod tests {
             None,
             true,
             "none",
+            S_FALSE,
+        );
+    }
+
+    #[test]
+    fn xbox_create_compute_pipeline_state_x_trace_formats_synthetic_fields() {
+        use crate::types::{D3D12_COMPUTE_PIPELINE_STATE_DESC, D3D12_SHADER_BYTECODE};
+
+        let this = 0x1000usize as *mut c_void;
+        let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            root_signature: 0x1111_2222_3333_4444usize as *mut c_void,
+            cs: D3D12_SHADER_BYTECODE {
+                shader_bytecode: 0x5555_6666_7777_8888usize as *const c_void,
+                byte_length: 128,
+            },
+            node_mask: 0,
+            cached_pso: std::ptr::null(),
+            cached_pso_size: 0,
+            flags: 0,
+        };
+        let line = format_xbox_create_compute_pipeline_state_x_trace(
+            this,
+            0,
+            false,
+            Some(desc),
+            Some(&IID_ID3D12PIPELINE_STATE),
+            true,
+            S_OK,
+        );
+        assert_eq!(
+            line,
+            "[nyxia-d3d12] CreateComputePipelineStateX(slot=62, this=0x1000, extensions={count=0, ptr=null}, desc={rootSig=present, csBytes=128, nodeMask=0x0, cachedPso=null, flags=0x0}, riid=ID3D12PipelineState {765a30f3-f624-4c6f-a828-ace948622445}, ppPipelineState=present) -> hr=0x00000000 (S_OK)"
+        );
+        // Synthetic descriptor pointer values and bytecode are never printed.
+        assert!(!line.contains("1111"));
+        assert!(!line.contains("5555"));
+        assert!(!line.contains("root_signature"));
+
+        let bogus = GUID::new(0x0123_4567, 0x89ab, 0xcdef, [1, 2, 3, 4, 5, 6, 7, 8]);
+        let present_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            root_signature: std::ptr::null_mut(),
+            cs: D3D12_SHADER_BYTECODE {
+                shader_bytecode: std::ptr::null(),
+                byte_length: 7,
+            },
+            node_mask: 3,
+            cached_pso: 0x9999_aaaa_bbbb_ccccusize as *const c_void,
+            cached_pso_size: 4096,
+            flags: 0x5,
+        };
+        let present_line = format_xbox_create_compute_pipeline_state_x_trace(
+            std::ptr::null_mut(),
+            2,
+            true,
+            Some(present_desc),
+            Some(&bogus),
+            false,
+            E_NOTIMPL,
+        );
+        assert_eq!(
+            present_line,
+            "[nyxia-d3d12] CreateComputePipelineStateX(slot=62, this=0x0, extensions={count=2, ptr=present}, desc={rootSig=null, csBytes=7, nodeMask=0x3, cachedPso=present, flags=0x5}, riid=unknown {01234567-89ab-cdef-0102-030405060708}, ppPipelineState=null) -> hr=0x80004001 (E_NOTIMPL)"
+        );
+        assert!(!present_line.contains("9999"));
+
+        let none_line = format_xbox_create_compute_pipeline_state_x_trace(
+            this,
+            u32::MAX,
+            false,
+            None,
+            None,
+            false,
+            E_POINTER,
+        );
+        assert_eq!(
+            none_line,
+            "[nyxia-d3d12] CreateComputePipelineStateX(slot=62, this=0x1000, extensions={count=4294967295, ptr=null}, desc=none, riid=null, ppPipelineState=null) -> hr=0x80004003 (E_POINTER)"
+        );
+
+        for (hr, hr_text) in [
+            (E_INVALIDARG, "0x80070057 (E_INVALIDARG)"),
+            (E_FAIL, "0x80004005 (E_FAIL)"),
+            (E_NOINTERFACE, "0x80004002 (E_NOINTERFACE)"),
+            (S_FALSE, "0x00000001 (S_FALSE)"),
+        ] {
+            let line = format_xbox_create_compute_pipeline_state_x_trace(
+                this,
+                0,
+                false,
+                Some(desc),
+                Some(&IID_ID3D12OBJECT),
+                true,
+                hr,
+            );
+            assert!(line.ends_with(&format!("-> hr={hr_text}")));
+            assert!(line.contains("riid=ID3D12Object {"));
+        }
+
+        // Emitter is a safe no-op while tracing is disabled (and bounded when enabled).
+        trace_xbox_create_compute_pipeline_state_x(
+            this,
+            0,
+            false,
+            Some(desc),
+            Some(&IID_ID3D12PIPELINE_STATE),
+            true,
             S_FALSE,
         );
     }

@@ -196,7 +196,22 @@ hresult_notimpl_stub!(
     "EnumerateMetaCommandParameters"
 );
 hresult_notimpl_stub!(dev_create_meta_command, 61, "CreateMetaCommand");
-hresult_notimpl_stub!(dev_create_state_object, 62, "CreateStateObject");
+
+/// `ID3D12Device5::CreateStateObject` (slot 62, Windows origin): traced `E_NOTIMPL` stub.
+///
+/// ABI-widened to the 6-word slot signature so Windows and Xbox origins share one vtable field
+/// type; arguments and trailing stack words are never dereferenced or written.
+pub(crate) unsafe extern "win64" fn dev_create_state_object(
+    this: *mut c_void,
+    _arg1: usize,
+    _arg2: usize,
+    _arg3: usize,
+    _arg4: usize,
+    _arg5: usize,
+) -> HRESULT {
+    trace_device_slot(62, "CreateStateObject", this);
+    E_NOTIMPL
+}
 
 pub(crate) unsafe extern "win64" fn dev_get_raytracing_acceleration_structure_prebuild_info(
     this: *mut c_void,
