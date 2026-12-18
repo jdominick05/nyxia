@@ -1316,27 +1316,6 @@ pub struct CONSOLE_SCREEN_BUFFER_INFO {
     pub dw_maximum_window_size: COORD,
 }
 
-#[repr(C)]
-struct ExceptionRecord {
-    exception_code: u32,
-    exception_flags: u32,
-    exception_record: usize,
-    exception_address: usize,
-    number_parameters: u32,
-    _pad: u32,
-    exception_information: [usize; 15],
-}
-
-#[repr(C)]
-struct ExceptionPointers {
-    exception_record: *mut ExceptionRecord,
-    context_record: *mut c_void,
-}
-
-static VEH_HANDLERS: LazyLock<Mutex<Vec<(usize, usize)>>> =
-    LazyLock::new(|| Mutex::new(Vec::new()));
-static NEXT_VEH_HANDLE: AtomicUsize = AtomicUsize::new(0x5645_0001);
-
 unsafe extern "win64" fn win64_get_console_screen_buffer_info(
     _h_console_output: usize,
     lp_console_screen_buffer_info: *mut CONSOLE_SCREEN_BUFFER_INFO,
@@ -1376,14 +1355,9 @@ unsafe extern "win64" fn win64_add_vectored_exception_handler(first: u32, handle
     if handler == 0 {
         return 0;
     }
-    let handle = NEXT_VEH_HANDLE.fetch_add(1, Ordering::Relaxed);
-    let mut table = VEH_HANDLERS.lock().unwrap_or_else(|e| e.into_inner());
-    if first != 0 {
-        table.insert(0, (handle, handler));
-    } else {
-        table.push((handle, handler));
-    }
-    if crate::trace::hle_trace_stderr_enabled() {
+    let handle =
+        crate::exception_dispatch::register_vectored_exception_handler(first != 0, handler);
+    if crate::trace::should_trace_capped(crate::trace::HleTraceCategory::Exception) {
         crate::trace::record_hle_call(format!(
             "AddVectoredExceptionHandler(first={first}, handler={handler:#x}) -> {handle:#x}"
         ));
@@ -1395,10 +1369,14 @@ unsafe extern "win64" fn win64_remove_vectored_exception_handler(handle: usize) 
     if handle == 0 {
         return 0;
     }
-    let mut table = VEH_HANDLERS.lock().unwrap_or_else(|e| e.into_inner());
-    let before = table.len();
-    table.retain(|(h, _)| *h != handle);
-    u32::from(table.len() != before)
+    let removed = crate::exception_dispatch::unregister_vectored_exception_handler(handle);
+    let result = u32::from(removed);
+    if crate::trace::should_trace_capped(crate::trace::HleTraceCategory::Exception) {
+        crate::trace::record_hle_call(format!(
+            "RemoveVectoredExceptionHandler(handle={handle:#x}) -> {result}"
+        ));
+    }
+    result
 }
 
 unsafe extern "win64" fn win64_raise_exception(
@@ -1412,49 +1390,16 @@ unsafe extern "win64" fn win64_raise_exception(
             "RaiseException(code={dw_exception_code:#x}, flags={dw_exception_flags:#x}, argc={n_number_of_arguments})"
         ));
     }
-    let handlers: Vec<usize> = VEH_HANDLERS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .iter()
-        .map(|(_, addr)| *addr)
-        .collect();
-    if handlers.is_empty() {
-        return;
-    }
-    let mut info = [0usize; 15];
-    let num_params = if lp_arguments.is_null() {
-        0
-    } else {
-        let n = (n_number_of_arguments as usize).min(15);
-        // SAFETY: Caller guarantees `lp_arguments` is readable for `n` `usize` elements.
-        let src = unsafe { std::slice::from_raw_parts(lp_arguments, n) };
-        info[..n].copy_from_slice(src);
-        n as u32
+    // SAFETY: Guest `RaiseException` arguments follow the documented pointer contract; on
+    // Windows x86-64 readability is validated before copying.
+    let _disposition = unsafe {
+        crate::exception_dispatch::dispatch_synthetic_raise_exception(
+            dw_exception_code,
+            dw_exception_flags,
+            n_number_of_arguments,
+            lp_arguments,
+        )
     };
-    let mut record = ExceptionRecord {
-        exception_code: dw_exception_code,
-        exception_flags: dw_exception_flags,
-        exception_record: 0,
-        exception_address: 0,
-        number_parameters: num_params,
-        _pad: 0,
-        exception_information: info,
-    };
-    let mut ptrs = ExceptionPointers {
-        exception_record: &mut record,
-        context_record: std::ptr::null_mut(),
-    };
-    for addr in handlers {
-        // SAFETY: Registered VEH handler follows `LONG NTAPI (*PVECTORED_EXCEPTION_HANDLER)(PEXCEPTION_POINTERS)`.
-        let handler: unsafe extern "win64" fn(*mut ExceptionPointers) -> i32 =
-            unsafe { std::mem::transmute(addr) };
-        let _exec_scope = crate::tls_bridge::GuestTlsExecScope::enter();
-        let disposition = unsafe { handler(&mut ptrs) };
-        if disposition == -1 || disposition == 1 {
-            // EXCEPTION_CONTINUE_EXECUTION (-1) or EXCEPTION_EXECUTE_HANDLER (1)
-            break;
-        }
-    }
 }
 
 unsafe extern "win64" fn win64_raise_fail_fast_exception(

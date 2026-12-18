@@ -588,9 +588,22 @@ pub fn host_tls_slot_count() -> usize {
 }
 
 #[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) unsafe fn read_gs_tls_pointer() -> *mut *mut u8 {
+    // SAFETY: Caller is on a Windows x86-64 thread; `gs:[0x58]` is always readable.
+    unsafe { win_tls::read_gs_tls_pointer() }
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
 pub(crate) unsafe fn write_gs_tls_pointer(ptr: *mut *mut u8) {
     // SAFETY: Caller ensures `ptr` is a valid Win64 `ThreadLocalStoragePointer`.
     unsafe { win_tls::write_gs_tls_pointer(ptr) };
+}
+
+/// Query `(base_address, region_size, state, protect)` for the committed/readable-probe
+/// `VirtualQuery` path shared by exception-dispatch argument validation.
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) fn query_memory_region(addr: usize) -> Option<(usize, usize, u32, u32)> {
+    win_tls::query_memory_region(addr)
 }
 
 #[cfg(all(windows, target_arch = "x86_64"))]
@@ -732,6 +745,37 @@ mod win_tls {
 
     pub fn set_active_guest_tls_len(len: usize) {
         ACTIVE_GUEST_TLS_LEN.with(|c| c.set(len));
+    }
+
+    pub fn query_memory_region(addr: usize) -> Option<(usize, usize, u32, u32)> {
+        let mut mbi = MemoryBasicInformation {
+            base_address: std::ptr::null_mut(),
+            allocation_base: std::ptr::null_mut(),
+            allocation_protect: 0,
+            partition_id: 0,
+            _pad: 0,
+            region_size: 0,
+            state: 0,
+            protect: 0,
+            type_: 0,
+        };
+        // SAFETY: `mbi` is valid writable stack storage of `size_of::<MemoryBasicInformation>()`.
+        let queried = unsafe {
+            VirtualQuery(
+                addr as *const c_void,
+                &mut mbi,
+                std::mem::size_of::<MemoryBasicInformation>(),
+            )
+        };
+        if queried < std::mem::size_of::<MemoryBasicInformation>() {
+            return None;
+        }
+        Some((
+            mbi.base_address as usize,
+            mbi.region_size,
+            mbi.state,
+            mbi.protect,
+        ))
     }
 
     fn is_readable_range(addr: usize, len: usize) -> bool {

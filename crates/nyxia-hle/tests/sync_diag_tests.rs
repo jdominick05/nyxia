@@ -582,6 +582,159 @@ fn exit_terminate_raise_trace_gated_and_capped() {
 
 #[cfg(target_arch = "x86_64")]
 #[test]
+fn exception_registration_and_filter_trace_gated_shared_capped_and_reset() {
+    use nyxia_hle::ExportRegistry;
+    use nyxia_hle::kernel::register_kernel_exports;
+    use nyxia_hle::pe::ImportSymbol;
+
+    let _trace_lock = TRACE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = TempDir::new("exception-registration-trace");
+    let ctx = make_ctx(tmp.path());
+    let _guard = KernelContext::enter(&ctx);
+    let mut reg = ExportRegistry::new();
+    register_kernel_exports(&mut reg);
+    let resolve_kernel = |name: &str| -> usize {
+        reg.resolve(
+            "kernelbase",
+            &ImportSymbol::Name {
+                hint: 0,
+                name: name.to_string(),
+            },
+        )
+        .unwrap_or_else(|| panic!("missing kernelbase!{name}"))
+    };
+    let add_veh: extern "win64" fn(u32, usize) -> usize =
+        unsafe { std::mem::transmute(resolve_kernel("AddVectoredExceptionHandler")) };
+    let remove_veh: extern "win64" fn(usize) -> u32 =
+        unsafe { std::mem::transmute(resolve_kernel("RemoveVectoredExceptionHandler")) };
+    let set_uef: extern "win64" fn(usize) -> usize =
+        unsafe { std::mem::transmute(resolve_kernel("SetUnhandledExceptionFilter")) };
+    let raise_exception: unsafe extern "win64" fn(u32, u32, u32, *const usize) =
+        unsafe { std::mem::transmute(resolve_kernel("RaiseException")) };
+
+    {
+        let _trace = TraceGuard::new(false);
+        let handle = add_veh(1, 0x1000);
+        assert_ne!(handle, 0);
+        assert_eq!(remove_veh(handle), 1);
+        let _ = set_uef(0x1234);
+        let _ = set_uef(0);
+        unsafe { raise_exception(0xE000_0165, 0, 0, std::ptr::null()) };
+        let calls = recent_hle_calls(32);
+        assert!(calls.is_empty(), "{calls:?}");
+    }
+
+    {
+        let _trace = TraceGuard::new(true);
+
+        clear_hle_trace();
+        let handle = add_veh(1, 0x1000);
+        assert_ne!(handle, 0);
+        let calls = recent_hle_calls(32);
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert!(
+            calls[0].contains("AddVectoredExceptionHandler(first=1, handler=0x1000) -> 0x"),
+            "{:?}",
+            calls[0]
+        );
+
+        clear_hle_trace();
+        assert_eq!(remove_veh(handle), 1);
+        let calls = recent_hle_calls(32);
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert!(
+            calls[0].contains("RemoveVectoredExceptionHandler(handle=0x"),
+            "{:?}",
+            calls[0]
+        );
+        assert!(calls[0].contains(") -> 1"), "{:?}", calls[0]);
+
+        clear_hle_trace();
+        assert_eq!(set_uef(0x1234), 0);
+        let calls = recent_hle_calls(32);
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert!(
+            calls[0].contains("SetUnhandledExceptionFilter(filter=0x1234) -> 0x0"),
+            "{:?}",
+            calls[0]
+        );
+
+        // Disabled trace emits nothing and consumes no Exception budget.
+        clear_hle_trace();
+        set_hle_trace_stderr(false);
+        for _ in 0..10 {
+            let handle = add_veh(1, 0x1000);
+            assert_ne!(handle, 0);
+            assert_eq!(remove_veh(handle), 1);
+        }
+        assert!(recent_hle_calls(32).is_empty());
+        set_hle_trace_stderr(true);
+        let handle = add_veh(1, 0x1000);
+        assert_ne!(handle, 0);
+        let calls = recent_hle_calls(32);
+        assert_eq!(
+            calls.len(),
+            1,
+            "disabled calls must not consume exception trace budget: {calls:?}"
+        );
+        assert_eq!(remove_veh(handle), 1);
+
+        // All exception-family traces share the capped Exception budget.
+        clear_hle_trace();
+        for i in 0..(HLE_EXCEPTION_TRACE_LIMIT + 6) {
+            match i % 3 {
+                0 => {
+                    let handle = add_veh(1, 0x1000 + i);
+                    assert_ne!(handle, 0);
+                    assert_eq!(remove_veh(handle), 1);
+                }
+                1 => {
+                    let _ = set_uef(0x2000 + i);
+                }
+                _ => {
+                    let handle = add_veh(0, 0x3000 + i);
+                    assert_ne!(handle, 0);
+                    assert_eq!(remove_veh(handle), 1);
+                }
+            }
+        }
+        let calls = recent_hle_calls(256);
+        assert_eq!(calls.len(), HLE_EXCEPTION_TRACE_LIMIT, "{calls:?}");
+        assert!(
+            calls.iter().all(|line| {
+                line.contains("AddVectoredExceptionHandler(")
+                    || line.contains("RemoveVectoredExceptionHandler(")
+                    || line.contains("SetUnhandledExceptionFilter(")
+            }),
+            "{calls:?}"
+        );
+        unsafe { raise_exception(0xE000_0165, 0, 0, std::ptr::null()) };
+        let calls = recent_hle_calls(256);
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|line| line.contains("RaiseException("))
+                .count(),
+            0,
+            "exception budget must be exhausted across the shared category"
+        );
+
+        // clear_hle_trace resets the shared budget.
+        clear_hle_trace();
+        unsafe { raise_exception(0xE000_0165, 0, 0, std::ptr::null()) };
+        let calls = recent_hle_calls(32);
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert!(
+            calls[0].contains("RaiseException(code=0xe0000165, flags=0x0, argc=0)"),
+            "{:?}",
+            calls[0]
+        );
+        let _ = set_uef(0);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
 fn xmem_traces_are_gated_single_line_and_capped() {
     use std::ffi::c_void;
 

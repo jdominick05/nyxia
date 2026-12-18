@@ -2137,3 +2137,1104 @@ fn windows_x64_slot0_seh_unwinds_through_bridge_to_guest_handler() {
 
     unsafe { ctx.unload_modules() };
 }
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod dispatch164_tests {
+    use super::*;
+    use std::cell::Cell;
+    use std::process::{Command, Stdio};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    use nyxia_hle::pe::RuntimeFunction;
+    use nyxia_hle::{
+        ExceptionPointers, HostExceptionDispatchGuard, KernelContext, Win64ContextPrefix,
+    };
+    use nyxia_os::default_clock;
+
+    const CHILD_ENV: &str = "NYXIA_HLE_DISPATCH164_CHILD";
+    const TLS_VALUE: u32 = 0x1640_0001;
+    const SENTINEL: u32 = 0x1640_5A5A;
+    const SYMBOLIC_CODE: u32 = 0xE000_1640;
+    const EXCEPTION_BREAKPOINT: u32 = 0x8000_0003;
+
+    type HostFilterFn = unsafe extern "system" fn(*mut ExceptionPointers) -> i32;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetUnhandledExceptionFilter(filter: Option<HostFilterFn>) -> Option<HostFilterFn>;
+        fn RtlUnwind(
+            target_frame: usize,
+            target_ip: usize,
+            exception_record: usize,
+            return_value: usize,
+        );
+    }
+
+    unsafe extern "system" fn host_filter_zero(_ptrs: *mut ExceptionPointers) -> i32 {
+        0
+    }
+
+    unsafe extern "system" fn host_filter_one(_ptrs: *mut ExceptionPointers) -> i32 {
+        1
+    }
+
+    unsafe extern "system" fn host_filter_probe(_ptrs: *mut ExceptionPointers) -> i32 {
+        0
+    }
+
+    struct ObservationState {
+        events: Vec<u32>,
+        veh_observe_count: u32,
+        filter_observe_count: u32,
+        synthetic_observe_count: u32,
+        unexpected_filter_calls: u32,
+        host_tls_ok: bool,
+        guest_tls_ok: bool,
+        pointers_nonnull: bool,
+        record_code_ok: bool,
+        context_was_null: bool,
+        exception_address_was_null: bool,
+        rip_in_module: bool,
+        expected_base: usize,
+        expected_host_gs: usize,
+    }
+
+    static OBSERVATIONS: Mutex<Option<ObservationState>> = Mutex::new(None);
+
+    thread_local! {
+        static HOST_TLS_PROBE: Cell<u32> = const { Cell::new(0x1640_BEEF) };
+    }
+
+    fn read_gs_tls_raw() -> usize {
+        let ptr: *mut *mut u8;
+        // SAFETY: Reads the documented Win64 TEB `gs:[0x58]` TLS pointer on x64 Windows.
+        unsafe {
+            core::arch::asm!(
+                "mov {}, gs:[0x58]",
+                out(reg) ptr,
+                options(nostack, readonly, preserves_flags)
+            );
+        }
+        ptr as usize
+    }
+
+    fn host_tls_checks_pass(state: &ObservationState) -> bool {
+        read_gs_tls_raw() == state.expected_host_gs && HOST_TLS_PROBE.with(Cell::get) == 0x1640_BEEF
+    }
+
+    fn reset_observations(expected_base: usize) {
+        let host_gs = read_gs_tls_raw();
+        let mut guard = OBSERVATIONS.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(ObservationState {
+            events: Vec::new(),
+            veh_observe_count: 0,
+            filter_observe_count: 0,
+            synthetic_observe_count: 0,
+            unexpected_filter_calls: 0,
+            host_tls_ok: true,
+            guest_tls_ok: true,
+            pointers_nonnull: true,
+            record_code_ok: true,
+            context_was_null: true,
+            exception_address_was_null: true,
+            rip_in_module: true,
+            expected_base,
+            expected_host_gs: host_gs,
+        });
+    }
+
+    fn take_observations() -> ObservationState {
+        OBSERVATIONS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .expect("child test observations initialized")
+    }
+
+    unsafe extern "win64" fn host_record_event(code: u32, guest_tls: u32) -> u64 {
+        let mut guard = OBSERVATIONS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(state) = guard.as_mut() {
+            state.host_tls_ok &= host_tls_checks_pass(state);
+            state.guest_tls_ok &= guest_tls == TLS_VALUE;
+            state.events.push(code);
+        }
+        1
+    }
+
+    unsafe extern "win64" fn host_observe_veh(ptrs: *mut ExceptionPointers, guest_tls: u32) -> u64 {
+        let mut guard = OBSERVATIONS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(state) = guard.as_mut() {
+            state.host_tls_ok &= host_tls_checks_pass(state);
+            state.guest_tls_ok &= guest_tls == TLS_VALUE;
+            let mut pointers_nonnull = false;
+            let mut record_code_ok = false;
+            let mut context_was_null = true;
+            let mut exception_address_was_null = true;
+            let mut rip_in_module = false;
+            if !ptrs.is_null() {
+                // SAFETY: OS-provided EXCEPTION_POINTERS supplied through the guest handler.
+                let pointers = unsafe { &*ptrs };
+                context_was_null = pointers.context_record.is_null();
+                if !pointers.exception_record.is_null() {
+                    // SAFETY: OS-provided EXCEPTION_RECORD pointer.
+                    let record = unsafe { &*pointers.exception_record };
+                    pointers_nonnull = !pointers.context_record.is_null();
+                    record_code_ok = record.exception_code == EXCEPTION_BREAKPOINT;
+                    exception_address_was_null = record.exception_address.is_null();
+                }
+                if !pointers.context_record.is_null() {
+                    // SAFETY: OS-provided CONTEXT pointer with documented Rip offset.
+                    let context = unsafe { &*pointers.context_record.cast::<Win64ContextPrefix>() };
+                    let rip = context.rip as usize;
+                    rip_in_module =
+                        nyxia_hle::lookup_module_base_for_pc(rip) == Some(state.expected_base);
+                }
+            }
+            state.pointers_nonnull &= pointers_nonnull;
+            state.record_code_ok &= record_code_ok;
+            state.context_was_null &= context_was_null;
+            state.exception_address_was_null &= exception_address_was_null;
+            state.rip_in_module &= rip_in_module;
+            state.veh_observe_count = state.veh_observe_count.saturating_add(1);
+            state.events.push(0xA0);
+        }
+        1
+    }
+
+    unsafe extern "win64" fn host_observe_filter(
+        ptrs: *mut ExceptionPointers,
+        guest_tls: u32,
+    ) -> u64 {
+        let mut guard = OBSERVATIONS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(state) = guard.as_mut() {
+            state.host_tls_ok &= host_tls_checks_pass(state);
+            state.guest_tls_ok &= guest_tls == TLS_VALUE;
+            let mut pointers_nonnull = false;
+            let mut record_code_ok = false;
+            let mut context_was_null = true;
+            let mut exception_address_was_null = true;
+            let mut rip_in_module = false;
+            if !ptrs.is_null() {
+                // SAFETY: OS-provided EXCEPTION_POINTERS supplied through the guest filter.
+                let pointers = unsafe { &*ptrs };
+                context_was_null = pointers.context_record.is_null();
+                if !pointers.exception_record.is_null() {
+                    // SAFETY: OS-provided EXCEPTION_RECORD pointer.
+                    let record = unsafe { &*pointers.exception_record };
+                    pointers_nonnull = !pointers.context_record.is_null();
+                    record_code_ok = record.exception_code == EXCEPTION_BREAKPOINT;
+                    exception_address_was_null = record.exception_address.is_null();
+                }
+                if !pointers.context_record.is_null() {
+                    // SAFETY: OS-provided CONTEXT pointer with documented Rip offset.
+                    let context = unsafe { &*pointers.context_record.cast::<Win64ContextPrefix>() };
+                    let rip = context.rip as usize;
+                    rip_in_module =
+                        nyxia_hle::lookup_module_base_for_pc(rip) == Some(state.expected_base);
+                }
+            }
+            state.pointers_nonnull &= pointers_nonnull;
+            state.record_code_ok &= record_code_ok;
+            state.context_was_null &= context_was_null;
+            state.exception_address_was_null &= exception_address_was_null;
+            state.rip_in_module &= rip_in_module;
+            state.filter_observe_count = state.filter_observe_count.saturating_add(1);
+            state.events.push(0xF1);
+        }
+        1
+    }
+
+    unsafe extern "win64" fn host_observe_synthetic(
+        ptrs: *mut ExceptionPointers,
+        guest_tls: u32,
+    ) -> u64 {
+        let mut guard = OBSERVATIONS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(state) = guard.as_mut() {
+            state.host_tls_ok &= host_tls_checks_pass(state);
+            state.guest_tls_ok &= guest_tls == TLS_VALUE;
+            let mut pointers_nonnull = false;
+            let mut record_code_ok = false;
+            let mut context_was_null = false;
+            let mut exception_address_was_null = false;
+            if !ptrs.is_null() {
+                // SAFETY: Synthetic stack EXCEPTION_POINTERS supplied by the HLE helper.
+                let pointers = unsafe { &*ptrs };
+                context_was_null = pointers.context_record.is_null();
+                if !pointers.exception_record.is_null() {
+                    // SAFETY: Synthetic stack EXCEPTION_RECORD from the HLE helper.
+                    let record = unsafe { &*pointers.exception_record };
+                    pointers_nonnull = true;
+                    record_code_ok =
+                        record.exception_code == SYMBOLIC_CODE && record.exception_record.is_null();
+                    exception_address_was_null = record.exception_address.is_null();
+                }
+            }
+            state.pointers_nonnull &= pointers_nonnull;
+            state.record_code_ok &= record_code_ok;
+            state.context_was_null &= context_was_null;
+            state.exception_address_was_null &= exception_address_was_null;
+            state.synthetic_observe_count = state.synthetic_observe_count.saturating_add(1);
+            state.events.push(0x516);
+        }
+        1
+    }
+
+    unsafe extern "win64" fn host_unexpected_filter_called() -> u64 {
+        let mut guard = OBSERVATIONS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(state) = guard.as_mut() {
+            state.unexpected_filter_calls = state.unexpected_filter_calls.saturating_add(1);
+            state.events.push(0xBAD);
+        }
+        1
+    }
+
+    fn is_child() -> bool {
+        std::env::var_os(CHILD_ENV).is_some()
+    }
+
+    fn run_child_test(child_name: &str, marker: &str) -> String {
+        let exe = std::env::current_exe().expect("current test executable");
+        let mut command = Command::new(&exe);
+        command
+            .args(["--exact", child_name, "--nocapture", "--test-threads=1"])
+            .env(CHILD_ENV, "1")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = command.spawn().expect("spawn isolated child test");
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            match child.try_wait().expect("poll isolated child test") {
+                Some(_) => break,
+                None => {
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        panic!("isolated child test {child_name} timed out");
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        }
+        let output = child
+            .wait_with_output()
+            .expect("collect isolated child output");
+        let text = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            output.status.success(),
+            "isolated child test {child_name} failed:\n{text}"
+        );
+        assert!(
+            text.contains(marker),
+            "isolated child test {child_name} missing marker {marker}:\n{text}"
+        );
+        text
+    }
+
+    struct GuestCode {
+        rva: u32,
+        bytes: Vec<u8>,
+    }
+
+    impl GuestCode {
+        fn new(rva: u32) -> Self {
+            Self {
+                rva,
+                bytes: Vec::new(),
+            }
+        }
+
+        fn current_rva(&self) -> u32 {
+            self.rva + self.bytes.len() as u32
+        }
+
+        fn emit(&mut self, bytes: &[u8]) {
+            self.bytes.extend_from_slice(bytes);
+        }
+
+        fn emit_u32(&mut self, value: u32) {
+            self.bytes.extend_from_slice(&value.to_le_bytes());
+        }
+
+        fn call_iat(&mut self, iat_rva: u32) {
+            let next_ip = self.current_rva() + 6;
+            self.emit(&[0xFF, 0x15]);
+            self.emit(&((iat_rva as i32) - (next_ip as i32)).to_le_bytes());
+        }
+
+        fn lea_rip(&mut self, rex: u8, modrm: u8, target_rva: u32) {
+            let next_ip = self.current_rva() + 7;
+            self.emit(&[rex, 0x8D, modrm]);
+            self.emit(&((target_rva as i32) - (next_ip as i32)).to_le_bytes());
+        }
+
+        fn sub_rsp(&mut self, amount: u8) {
+            self.emit(&[0x48, 0x83, 0xEC, amount]);
+        }
+
+        fn add_rsp(&mut self, amount: u8) {
+            self.emit(&[0x48, 0x83, 0xC4, amount]);
+        }
+
+        fn push_rbx(&mut self) {
+            self.emit(&[0x53]);
+        }
+
+        fn pop_rbx(&mut self) {
+            self.emit(&[0x5B]);
+        }
+
+        fn ret(&mut self) {
+            self.emit(&[0xC3]);
+        }
+
+        fn int3(&mut self) {
+            self.emit(&[0xCC]);
+        }
+
+        fn mov_ecx_imm32(&mut self, value: u32) {
+            self.emit(&[0xB9]);
+            self.emit_u32(value);
+        }
+
+        fn mov_eax_imm32(&mut self, value: u32) {
+            self.emit(&[0xB8]);
+            self.emit_u32(value);
+        }
+
+        fn mov_rbx_rcx(&mut self) {
+            self.emit(&[0x48, 0x89, 0xCB]);
+        }
+
+        fn mov_rcx_rbx(&mut self) {
+            self.emit(&[0x48, 0x89, 0xD9]);
+        }
+
+        fn mov_rcx_ptr_rbx_plus8(&mut self) {
+            self.emit(&[0x48, 0x8B, 0x4B, 0x08]);
+        }
+
+        fn mov_ptr_rcx_f8_rax(&mut self) {
+            self.emit(&[0x48, 0x89, 0x81, 0xF8, 0x00, 0x00, 0x00]);
+        }
+
+        fn mov_stack20_rax(&mut self) {
+            self.emit(&[0x48, 0x89, 0x44, 0x24, 0x20]);
+        }
+
+        fn mov_rcx_stack20(&mut self) {
+            self.emit(&[0x48, 0x8B, 0x4C, 0x24, 0x20]);
+        }
+
+        fn mov_r8_rcx(&mut self) {
+            self.emit(&[0x49, 0x89, 0xC8]);
+        }
+
+        fn mov_rcx_rdx(&mut self) {
+            self.emit(&[0x48, 0x89, 0xD1]);
+        }
+
+        fn mov_rdx_r9_plus8(&mut self) {
+            self.emit(&[0x49, 0x8B, 0x51, 0x08]);
+        }
+
+        fn add_rdx_imm32(&mut self, value: u32) {
+            self.emit(&[0x48, 0x81, 0xC2]);
+            self.emit_u32(value);
+        }
+
+        fn mov_r9d_imm32(&mut self, value: u32) {
+            self.emit(&[0x41, 0xB9]);
+            self.emit_u32(value);
+        }
+
+        fn mov_edx_guest_tls(&mut self) {
+            // mov rax, gs:[0x58]; mov rax, [rax]; mov edx, [rax]
+            self.emit(&[0x65, 0x48, 0x8B, 0x04, 0x25, 0x58, 0x00, 0x00, 0x00]);
+            self.emit(&[0x48, 0x8B, 0x00]);
+            self.emit(&[0x8B, 0x10]);
+        }
+    }
+
+    fn write_text_block(exe: &mut PeBuilder, rva: u32, bytes: &[u8]) {
+        assert!(
+            rva >= 0x1000 && rva <= 0x1200,
+            "text block RVA out of range"
+        );
+        let offset = (rva - 0x1000) as usize;
+        exe.write_text_at(offset, bytes);
+    }
+
+    fn write_unwind_info(exe: &mut PeBuilder, rva: u32, handler_rva: Option<u32>) {
+        let mut unwind = Vec::new();
+        let flags = if handler_rva.is_some() { 0x09 } else { 0x01 };
+        unwind.extend_from_slice(&[flags, 0x04, 0x01, 0x00]);
+        unwind.extend_from_slice(&[0x04, 0x42, 0x00, 0x00]);
+        if let Some(handler) = handler_rva {
+            unwind.extend_from_slice(&handler.to_le_bytes());
+        }
+        write_text_block(exe, rva, &unwind);
+    }
+
+    fn write_guest_tls(exe: &mut PeBuilder) {
+        let _ = exe.add_static_tls(&TLS_VALUE.to_le_bytes(), 16, 0x0050_0000);
+    }
+
+    fn setup_ctx(
+        dir_name: &str,
+        exe_name: &str,
+        exe_bytes: &[u8],
+        register: impl FnOnce(&Arc<KernelContext>),
+    ) -> (TempDir, Arc<KernelContext>, Arc<nyxia_hle::LoadedImage>) {
+        let dir = TempDir::new(dir_name);
+        let src = dir.path().join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join(exe_name), exe_bytes).unwrap();
+        let vfs: Arc<dyn nyxia_vfs::TitleVfs> = Arc::new(LooseDirVfs::open(&src).unwrap());
+        let mem: Arc<dyn HostMemory> = Arc::from(default_memory());
+        let clock: Arc<dyn nyxia_os::HostClock> = Arc::from(default_clock());
+        let ctx = KernelContext::new(vfs, mem, clock);
+        register(&ctx);
+        let _kernel_guard = KernelContext::enter(&ctx);
+        let entry_img = unsafe { ctx.load_module(exe_name, None).unwrap() };
+        drop(_kernel_guard);
+        (dir, ctx, entry_img)
+    }
+
+    #[test]
+    fn dispatch164_child_veh_continue_execution() {
+        if !is_child() {
+            return;
+        }
+        const ENTRY_RVA: u32 = 0x1000;
+        const LANDING_A_RVA: u32 = 0x1040;
+        const LANDING_B_RVA: u32 = 0x1080;
+        const SEH_HANDLER_RVA: u32 = 0x10C0;
+        const VEH_HANDLER_RVA: u32 = 0x1120;
+        const UNWIND_RVA: u32 = 0x1200;
+        const FUNCTION_END_RVA: u32 = 0x10C0;
+
+        let mut exe = PeBuilder::new(0x1_4000_0000, false);
+        write_guest_tls(&mut exe);
+        let iat = exe.add_imports(&[
+            (
+                "kernel32.dll",
+                &[
+                    "AddVectoredExceptionHandler",
+                    "RemoveVectoredExceptionHandler",
+                ],
+            ),
+            (
+                "test_hle.dll",
+                &["observe_veh", "record_event", "rtl_unwind"],
+            ),
+        ]);
+        let add_veh_iat = iat[0][0];
+        let remove_veh_iat = iat[0][1];
+        let observe_iat = iat[1][0];
+        let record_iat = iat[1][1];
+        let unwind_iat = iat[1][2];
+
+        let mut entry = GuestCode::new(ENTRY_RVA);
+        entry.sub_rsp(0x28);
+        entry.mov_ecx_imm32(1);
+        entry.lea_rip(0x48, 0x15, VEH_HANDLER_RVA);
+        entry.call_iat(add_veh_iat);
+        entry.mov_stack20_rax();
+        entry.int3();
+        assert!(entry.current_rva() <= LANDING_A_RVA);
+        write_text_block(&mut exe, ENTRY_RVA, &entry.bytes);
+        exe.set_entry_point(ENTRY_RVA);
+
+        let mut landing_a = GuestCode::new(LANDING_A_RVA);
+        landing_a.mov_edx_guest_tls();
+        landing_a.mov_ecx_imm32(0xA1);
+        landing_a.call_iat(record_iat);
+        landing_a.mov_rcx_stack20();
+        landing_a.call_iat(remove_veh_iat);
+        landing_a.int3();
+        assert!(landing_a.current_rva() <= LANDING_B_RVA);
+        write_text_block(&mut exe, LANDING_A_RVA, &landing_a.bytes);
+
+        let mut landing_b = GuestCode::new(LANDING_B_RVA);
+        landing_b.mov_edx_guest_tls();
+        landing_b.mov_ecx_imm32(0xB2);
+        landing_b.call_iat(record_iat);
+        landing_b.mov_eax_imm32(SENTINEL);
+        landing_b.add_rsp(0x28);
+        landing_b.ret();
+        assert!(landing_b.current_rva() <= SEH_HANDLER_RVA);
+        write_text_block(&mut exe, LANDING_B_RVA, &landing_b.bytes);
+
+        let mut seh_handler = GuestCode::new(SEH_HANDLER_RVA);
+        seh_handler.sub_rsp(0x28);
+        seh_handler.mov_r8_rcx();
+        seh_handler.mov_rcx_rdx();
+        seh_handler.mov_rdx_r9_plus8();
+        seh_handler.add_rdx_imm32(LANDING_B_RVA);
+        seh_handler.mov_r9d_imm32(SENTINEL);
+        seh_handler.call_iat(unwind_iat);
+        seh_handler.add_rsp(0x28);
+        seh_handler.mov_eax_imm32(1);
+        seh_handler.ret();
+        assert!(seh_handler.current_rva() <= VEH_HANDLER_RVA);
+        write_text_block(&mut exe, SEH_HANDLER_RVA, &seh_handler.bytes);
+
+        let mut veh_handler = GuestCode::new(VEH_HANDLER_RVA);
+        veh_handler.push_rbx();
+        veh_handler.sub_rsp(0x20);
+        veh_handler.mov_rbx_rcx();
+        veh_handler.mov_edx_guest_tls();
+        veh_handler.mov_rcx_rbx();
+        veh_handler.call_iat(observe_iat);
+        veh_handler.mov_rcx_ptr_rbx_plus8();
+        veh_handler.lea_rip(0x48, 0x05, LANDING_A_RVA);
+        veh_handler.mov_ptr_rcx_f8_rax();
+        veh_handler.mov_eax_imm32(u32::MAX);
+        veh_handler.add_rsp(0x20);
+        veh_handler.pop_rbx();
+        veh_handler.ret();
+        assert!(veh_handler.current_rva() <= UNWIND_RVA);
+        write_text_block(&mut exe, VEH_HANDLER_RVA, &veh_handler.bytes);
+
+        write_unwind_info(&mut exe, UNWIND_RVA, Some(SEH_HANDLER_RVA));
+        exe.add_pdata(&[RuntimeFunction {
+            begin_address: ENTRY_RVA,
+            end_address: FUNCTION_END_RVA,
+            unwind_info_address: UNWIND_RVA,
+        }]);
+        let exe_bytes = exe.finish();
+
+        let (_dir, ctx, entry_img) = setup_ctx(
+            "dispatch164-veh-continue",
+            "dispatch_app.exe",
+            &exe_bytes,
+            |ctx| {
+                ctx.modules().register_export(
+                    "test_hle",
+                    "observe_veh",
+                    host_observe_veh as *const () as usize,
+                );
+                ctx.modules().register_export(
+                    "test_hle",
+                    "record_event",
+                    host_record_event as *const () as usize,
+                );
+                ctx.modules().register_export(
+                    "test_hle",
+                    "rtl_unwind",
+                    RtlUnwind as *const () as usize,
+                );
+            },
+        );
+
+        let _kernel_guard = KernelContext::enter(&ctx);
+        reset_observations(entry_img.base());
+        let host_gs_before = read_gs_tls_raw();
+        let dispatch_guard = HostExceptionDispatchGuard::install();
+        let value = unsafe { entry_img.call_entry_u64(0).unwrap() };
+        assert_eq!(value, u64::from(SENTINEL));
+        assert_eq!(read_gs_tls_raw(), host_gs_before);
+        assert_eq!(HOST_TLS_PROBE.with(Cell::get), 0x1640_BEEF);
+        drop(dispatch_guard);
+
+        let obs = take_observations();
+        assert!(obs.host_tls_ok, "host TLS check failed");
+        assert!(obs.guest_tls_ok, "guest TLS slot value mismatch");
+        assert!(obs.pointers_nonnull, "real pointers must be non-null");
+        assert!(obs.record_code_ok, "breakpoint record code expected");
+        assert!(!obs.context_was_null, "real CONTEXT must be present");
+        assert!(
+            !obs.exception_address_was_null,
+            "real exception address expected"
+        );
+        assert!(obs.rip_in_module, "guest context RIP must be in module");
+        assert_eq!(obs.veh_observe_count, 1, "removed handler must not run");
+        assert_eq!(obs.events, vec![0xA0, 0xA1, 0xB2]);
+
+        unsafe { ctx.unload_modules() };
+        println!("DISPATCH164_VEH_CONTINUE_OK");
+    }
+
+    #[test]
+    fn dispatch164_child_veh_search_then_seh() {
+        if !is_child() {
+            return;
+        }
+        const ENTRY_RVA: u32 = 0x1000;
+        const LANDING_B_RVA: u32 = 0x1040;
+        const SEH_HANDLER_RVA: u32 = 0x1080;
+        const GUEST_FILTER_RVA: u32 = 0x1100;
+        const VEH_HANDLER_RVA: u32 = 0x1140;
+        const UNWIND_RVA: u32 = 0x1200;
+        const FUNCTION_END_RVA: u32 = 0x1080;
+
+        let mut exe = PeBuilder::new(0x1_4000_0000, false);
+        write_guest_tls(&mut exe);
+        let iat = exe.add_imports(&[
+            (
+                "kernel32.dll",
+                &["AddVectoredExceptionHandler", "SetUnhandledExceptionFilter"],
+            ),
+            (
+                "test_hle.dll",
+                &["observe_veh", "record_event", "rtl_unwind", "filter_hit"],
+            ),
+        ]);
+        let add_veh_iat = iat[0][0];
+        let set_uef_iat = iat[0][1];
+        let observe_iat = iat[1][0];
+        let record_iat = iat[1][1];
+        let unwind_iat = iat[1][2];
+        let filter_hit_iat = iat[1][3];
+
+        let mut entry = GuestCode::new(ENTRY_RVA);
+        entry.sub_rsp(0x28);
+        entry.mov_ecx_imm32(1);
+        entry.lea_rip(0x48, 0x15, VEH_HANDLER_RVA);
+        entry.call_iat(add_veh_iat);
+        entry.lea_rip(0x48, 0x0D, GUEST_FILTER_RVA);
+        entry.call_iat(set_uef_iat);
+        entry.int3();
+        assert!(entry.current_rva() <= LANDING_B_RVA);
+        write_text_block(&mut exe, ENTRY_RVA, &entry.bytes);
+        exe.set_entry_point(ENTRY_RVA);
+
+        let mut landing_b = GuestCode::new(LANDING_B_RVA);
+        landing_b.mov_edx_guest_tls();
+        landing_b.mov_ecx_imm32(0xB2);
+        landing_b.call_iat(record_iat);
+        landing_b.mov_eax_imm32(SENTINEL);
+        landing_b.add_rsp(0x28);
+        landing_b.ret();
+        assert!(landing_b.current_rva() <= SEH_HANDLER_RVA);
+        write_text_block(&mut exe, LANDING_B_RVA, &landing_b.bytes);
+
+        let mut seh_handler = GuestCode::new(SEH_HANDLER_RVA);
+        seh_handler.sub_rsp(0x48);
+        seh_handler.emit(&[0x48, 0x89, 0x4C, 0x24, 0x20]); // mov [rsp+0x20], rcx
+        seh_handler.emit(&[0x48, 0x89, 0x54, 0x24, 0x28]); // mov [rsp+0x28], rdx
+        seh_handler.emit(&[0x4C, 0x89, 0x44, 0x24, 0x30]); // mov [rsp+0x30], r8
+        seh_handler.emit(&[0x4C, 0x89, 0x4C, 0x24, 0x38]); // mov [rsp+0x38], r9
+        seh_handler.mov_edx_guest_tls();
+        seh_handler.mov_ecx_imm32(0x5E1);
+        seh_handler.call_iat(record_iat);
+        seh_handler.emit(&[0x48, 0x8B, 0x4C, 0x24, 0x20]); // mov rcx, [rsp+0x20]
+        seh_handler.emit(&[0x48, 0x8B, 0x54, 0x24, 0x28]); // mov rdx, [rsp+0x28]
+        seh_handler.emit(&[0x4C, 0x8B, 0x44, 0x24, 0x30]); // mov r8, [rsp+0x30]
+        seh_handler.emit(&[0x4C, 0x8B, 0x4C, 0x24, 0x38]); // mov r9, [rsp+0x38]
+        seh_handler.mov_r8_rcx();
+        seh_handler.mov_rcx_rdx();
+        seh_handler.mov_rdx_r9_plus8();
+        seh_handler.add_rdx_imm32(LANDING_B_RVA);
+        seh_handler.mov_r9d_imm32(SENTINEL);
+        seh_handler.call_iat(unwind_iat);
+        seh_handler.add_rsp(0x48);
+        seh_handler.mov_eax_imm32(1);
+        seh_handler.ret();
+        assert!(seh_handler.current_rva() <= GUEST_FILTER_RVA);
+        write_text_block(&mut exe, SEH_HANDLER_RVA, &seh_handler.bytes);
+
+        let mut guest_filter = GuestCode::new(GUEST_FILTER_RVA);
+        guest_filter.sub_rsp(0x28);
+        guest_filter.call_iat(filter_hit_iat);
+        guest_filter.add_rsp(0x28);
+        guest_filter.mov_eax_imm32(1);
+        guest_filter.ret();
+        assert!(guest_filter.current_rva() <= VEH_HANDLER_RVA);
+        write_text_block(&mut exe, GUEST_FILTER_RVA, &guest_filter.bytes);
+
+        let mut veh_handler = GuestCode::new(VEH_HANDLER_RVA);
+        veh_handler.push_rbx();
+        veh_handler.sub_rsp(0x20);
+        veh_handler.mov_rbx_rcx();
+        veh_handler.mov_edx_guest_tls();
+        veh_handler.mov_rcx_rbx();
+        veh_handler.call_iat(observe_iat);
+        veh_handler.emit(&[0x31, 0xC0]); // xor eax, eax (EXCEPTION_CONTINUE_SEARCH)
+        veh_handler.add_rsp(0x20);
+        veh_handler.pop_rbx();
+        veh_handler.ret();
+        assert!(veh_handler.current_rva() <= UNWIND_RVA);
+        write_text_block(&mut exe, VEH_HANDLER_RVA, &veh_handler.bytes);
+
+        write_unwind_info(&mut exe, UNWIND_RVA, Some(SEH_HANDLER_RVA));
+        exe.add_pdata(&[RuntimeFunction {
+            begin_address: ENTRY_RVA,
+            end_address: FUNCTION_END_RVA,
+            unwind_info_address: UNWIND_RVA,
+        }]);
+        let exe_bytes = exe.finish();
+
+        let (_dir, ctx, entry_img) = setup_ctx(
+            "dispatch164-veh-search-seh",
+            "dispatch_app.exe",
+            &exe_bytes,
+            |ctx| {
+                ctx.modules().register_export(
+                    "test_hle",
+                    "observe_veh",
+                    host_observe_veh as *const () as usize,
+                );
+                ctx.modules().register_export(
+                    "test_hle",
+                    "record_event",
+                    host_record_event as *const () as usize,
+                );
+                ctx.modules().register_export(
+                    "test_hle",
+                    "rtl_unwind",
+                    RtlUnwind as *const () as usize,
+                );
+                ctx.modules().register_export(
+                    "test_hle",
+                    "filter_hit",
+                    host_unexpected_filter_called as *const () as usize,
+                );
+            },
+        );
+
+        let _kernel_guard = KernelContext::enter(&ctx);
+        reset_observations(entry_img.base());
+        let host_gs_before = read_gs_tls_raw();
+        let dispatch_guard = HostExceptionDispatchGuard::install();
+        let value = unsafe { entry_img.call_entry_u64(0).unwrap() };
+        assert_eq!(value, u64::from(SENTINEL));
+        assert_eq!(read_gs_tls_raw(), host_gs_before);
+        assert_eq!(HOST_TLS_PROBE.with(Cell::get), 0x1640_BEEF);
+        drop(dispatch_guard);
+
+        let obs = take_observations();
+        assert!(obs.host_tls_ok, "host TLS check failed");
+        assert!(obs.guest_tls_ok, "guest TLS slot value mismatch");
+        assert!(obs.pointers_nonnull);
+        assert!(obs.record_code_ok);
+        assert!(!obs.context_was_null);
+        assert!(!obs.exception_address_was_null);
+        assert!(obs.rip_in_module);
+        assert_eq!(obs.veh_observe_count, 1);
+        assert_eq!(
+            obs.unexpected_filter_calls, 0,
+            "guest unhandled filter must not run at VEH stage or after SEH handles"
+        );
+        assert_eq!(obs.events, vec![0xA0, 0x5E1, 0xB2]);
+        assert_eq!(
+            nyxia_hle::active_unhandled_exception_filter_state(),
+            Some(nyxia_hle::UnhandledExceptionFilterState {
+                filter: entry_img.base() + GUEST_FILTER_RVA as usize,
+                configured: true,
+            })
+        );
+
+        unsafe { ctx.unload_modules() };
+        println!("DISPATCH164_VEH_SEARCH_SEH_OK");
+    }
+
+    #[test]
+    fn dispatch164_child_post_seh_filter_continue_execution() {
+        if !is_child() {
+            return;
+        }
+        const ENTRY_RVA: u32 = 0x1000;
+        const LANDING_RVA: u32 = 0x1040;
+        const SEH_SEARCH_RVA: u32 = 0x1080;
+        const GUEST_FILTER_RVA: u32 = 0x10C0;
+        const UNWIND_RVA: u32 = 0x1200;
+        const FUNCTION_END_RVA: u32 = 0x1080;
+
+        let mut exe = PeBuilder::new(0x1_4000_0000, false);
+        write_guest_tls(&mut exe);
+        let iat = exe.add_imports(&[
+            ("kernel32.dll", &["SetUnhandledExceptionFilter"]),
+            ("test_hle.dll", &["observe_filter", "record_event"]),
+        ]);
+        let set_uef_iat = iat[0][0];
+        let observe_iat = iat[1][0];
+        let record_iat = iat[1][1];
+
+        let mut entry = GuestCode::new(ENTRY_RVA);
+        entry.sub_rsp(0x28);
+        entry.lea_rip(0x48, 0x0D, GUEST_FILTER_RVA);
+        entry.call_iat(set_uef_iat);
+        entry.int3();
+        assert!(entry.current_rva() <= LANDING_RVA);
+        write_text_block(&mut exe, ENTRY_RVA, &entry.bytes);
+        exe.set_entry_point(ENTRY_RVA);
+
+        let mut landing = GuestCode::new(LANDING_RVA);
+        landing.mov_edx_guest_tls();
+        landing.mov_ecx_imm32(0x1A2);
+        landing.call_iat(record_iat);
+        landing.mov_eax_imm32(SENTINEL);
+        landing.add_rsp(0x28);
+        landing.ret();
+        assert!(landing.current_rva() <= SEH_SEARCH_RVA);
+        write_text_block(&mut exe, LANDING_RVA, &landing.bytes);
+
+        let mut seh_search = GuestCode::new(SEH_SEARCH_RVA);
+        seh_search.sub_rsp(0x28);
+        seh_search.mov_edx_guest_tls();
+        seh_search.mov_ecx_imm32(0x5E1);
+        seh_search.call_iat(record_iat);
+        seh_search.add_rsp(0x28);
+        seh_search.mov_eax_imm32(1); // ExceptionContinueSearch
+        seh_search.ret();
+        assert!(seh_search.current_rva() <= GUEST_FILTER_RVA);
+        write_text_block(&mut exe, SEH_SEARCH_RVA, &seh_search.bytes);
+
+        let mut guest_filter = GuestCode::new(GUEST_FILTER_RVA);
+        guest_filter.push_rbx();
+        guest_filter.sub_rsp(0x20);
+        guest_filter.mov_rbx_rcx();
+        guest_filter.mov_edx_guest_tls();
+        guest_filter.mov_rcx_rbx();
+        guest_filter.call_iat(observe_iat);
+        guest_filter.mov_rcx_ptr_rbx_plus8();
+        guest_filter.lea_rip(0x48, 0x05, LANDING_RVA);
+        guest_filter.mov_ptr_rcx_f8_rax();
+        guest_filter.mov_eax_imm32(u32::MAX);
+        guest_filter.add_rsp(0x20);
+        guest_filter.pop_rbx();
+        guest_filter.ret();
+        assert!(guest_filter.current_rva() <= UNWIND_RVA);
+        write_text_block(&mut exe, GUEST_FILTER_RVA, &guest_filter.bytes);
+
+        write_unwind_info(&mut exe, UNWIND_RVA, Some(SEH_SEARCH_RVA));
+        exe.add_pdata(&[RuntimeFunction {
+            begin_address: ENTRY_RVA,
+            end_address: FUNCTION_END_RVA,
+            unwind_info_address: UNWIND_RVA,
+        }]);
+        let exe_bytes = exe.finish();
+
+        let (_dir, ctx, entry_img) = setup_ctx(
+            "dispatch164-post-seh-filter",
+            "dispatch_app.exe",
+            &exe_bytes,
+            |ctx| {
+                ctx.modules().register_export(
+                    "test_hle",
+                    "observe_filter",
+                    host_observe_filter as *const () as usize,
+                );
+                ctx.modules().register_export(
+                    "test_hle",
+                    "record_event",
+                    host_record_event as *const () as usize,
+                );
+            },
+        );
+
+        let _kernel_guard = KernelContext::enter(&ctx);
+        reset_observations(entry_img.base());
+        let host_gs_before = read_gs_tls_raw();
+        let dispatch_guard = HostExceptionDispatchGuard::install();
+        let value = unsafe { entry_img.call_entry_u64(0).unwrap() };
+        assert_eq!(value, u64::from(SENTINEL));
+        assert_eq!(read_gs_tls_raw(), host_gs_before);
+        assert_eq!(HOST_TLS_PROBE.with(Cell::get), 0x1640_BEEF);
+        drop(dispatch_guard);
+
+        let obs = take_observations();
+        assert!(obs.host_tls_ok, "host TLS check failed");
+        assert!(obs.guest_tls_ok, "guest TLS slot value mismatch");
+        assert!(obs.pointers_nonnull);
+        assert!(obs.record_code_ok);
+        assert!(!obs.context_was_null);
+        assert!(!obs.exception_address_was_null);
+        assert!(obs.rip_in_module);
+        assert_eq!(obs.veh_observe_count, 0);
+        assert_eq!(obs.filter_observe_count, 1);
+        assert_eq!(obs.unexpected_filter_calls, 0);
+        assert_eq!(
+            obs.events,
+            vec![0x5E1, 0xF1, 0x1A2],
+            "frame SEH runs before the post-SEH unhandled filter, then context resumes"
+        );
+        assert_eq!(
+            nyxia_hle::active_unhandled_exception_filter_state(),
+            Some(nyxia_hle::UnhandledExceptionFilterState {
+                filter: entry_img.base() + GUEST_FILTER_RVA as usize,
+                configured: true,
+            })
+        );
+
+        unsafe { ctx.unload_modules() };
+        println!("DISPATCH164_POST_SEH_FILTER_OK");
+    }
+
+    #[test]
+    fn dispatch164_child_synthetic_raise_exception_tls() {
+        if !is_child() {
+            return;
+        }
+        const ENTRY_RVA: u32 = 0x1000;
+        const HANDLER_RVA: u32 = 0x1080;
+
+        let mut exe = PeBuilder::new(0x1_4000_0000, false);
+        write_guest_tls(&mut exe);
+        let iat = exe.add_imports(&[
+            (
+                "kernel32.dll",
+                &["AddVectoredExceptionHandler", "RaiseException"],
+            ),
+            ("test_hle.dll", &["observe_synthetic", "record_event"]),
+        ]);
+        let add_veh_iat = iat[0][0];
+        let raise_iat = iat[0][1];
+        let observe_iat = iat[1][0];
+        let record_iat = iat[1][1];
+
+        let mut entry = GuestCode::new(ENTRY_RVA);
+        entry.sub_rsp(0x28);
+        entry.mov_ecx_imm32(1);
+        entry.lea_rip(0x48, 0x15, HANDLER_RVA);
+        entry.call_iat(add_veh_iat);
+        entry.mov_ecx_imm32(SYMBOLIC_CODE);
+        entry.emit(&[0x31, 0xD2]); // xor edx, edx
+        entry.emit(&[0x45, 0x31, 0xC0]); // xor r8d, r8d
+        entry.emit(&[0x45, 0x31, 0xC9]); // xor r9d, r9d
+        entry.call_iat(raise_iat);
+        entry.mov_edx_guest_tls();
+        entry.mov_ecx_imm32(0x1A1);
+        entry.call_iat(record_iat);
+        entry.mov_eax_imm32(SENTINEL);
+        entry.add_rsp(0x28);
+        entry.ret();
+        assert!(entry.current_rva() <= HANDLER_RVA);
+        write_text_block(&mut exe, ENTRY_RVA, &entry.bytes);
+        exe.set_entry_point(ENTRY_RVA);
+
+        let mut handler = GuestCode::new(HANDLER_RVA);
+        handler.push_rbx();
+        handler.sub_rsp(0x20);
+        handler.mov_rbx_rcx();
+        handler.mov_edx_guest_tls();
+        handler.mov_rcx_rbx();
+        handler.call_iat(observe_iat);
+        handler.mov_eax_imm32(u32::MAX);
+        handler.add_rsp(0x20);
+        handler.pop_rbx();
+        handler.ret();
+        assert!(handler.current_rva() <= 0x1200);
+        write_text_block(&mut exe, HANDLER_RVA, &handler.bytes);
+        let exe_bytes = exe.finish();
+
+        let (_dir, ctx, entry_img) = setup_ctx(
+            "dispatch164-synthetic-tls",
+            "dispatch_app.exe",
+            &exe_bytes,
+            |ctx| {
+                ctx.modules().register_export(
+                    "test_hle",
+                    "observe_synthetic",
+                    host_observe_synthetic as *const () as usize,
+                );
+                ctx.modules().register_export(
+                    "test_hle",
+                    "record_event",
+                    host_record_event as *const () as usize,
+                );
+            },
+        );
+
+        let _kernel_guard = KernelContext::enter(&ctx);
+        reset_observations(entry_img.base());
+        let host_gs_before = read_gs_tls_raw();
+        let value = unsafe { entry_img.call_entry_u64(0).unwrap() };
+        assert_eq!(value, u64::from(SENTINEL));
+        assert_eq!(read_gs_tls_raw(), host_gs_before);
+        assert_eq!(HOST_TLS_PROBE.with(Cell::get), 0x1640_BEEF);
+
+        let obs = take_observations();
+        assert!(obs.host_tls_ok, "host TLS check failed");
+        assert!(obs.guest_tls_ok, "guest TLS slot value mismatch");
+        assert!(obs.pointers_nonnull);
+        assert!(obs.record_code_ok);
+        assert!(
+            obs.context_was_null,
+            "synthetic RaiseException ContextRecord must be null"
+        );
+        assert!(
+            obs.exception_address_was_null,
+            "synthetic RaiseException ExceptionAddress must be zero"
+        );
+        assert_eq!(obs.synthetic_observe_count, 1);
+        assert_eq!(obs.veh_observe_count, 0);
+        assert_eq!(obs.events, vec![0x516, 0x1A1]);
+
+        unsafe { ctx.unload_modules() };
+        println!("DISPATCH164_SYNTHETIC_TLS_OK");
+    }
+
+    #[test]
+    fn dispatch164_child_guard_refcount_restore() {
+        if !is_child() {
+            return;
+        }
+        let previous = unsafe { SetUnhandledExceptionFilter(Some(host_filter_zero)) };
+        let guard1 = HostExceptionDispatchGuard::install();
+        let guard2 = HostExceptionDispatchGuard::install();
+        drop(guard1);
+
+        let displaced = unsafe { SetUnhandledExceptionFilter(Some(host_filter_one)) };
+        let displaced_addr = displaced.map_or(0, |f| f as usize);
+        assert_ne!(displaced_addr, 0, "active shim filter expected");
+        assert_ne!(displaced_addr, host_filter_zero as *const () as usize);
+        assert_ne!(displaced_addr, host_filter_one as *const () as usize);
+
+        drop(guard2);
+        let restored = unsafe { SetUnhandledExceptionFilter(Some(host_filter_probe)) };
+        assert_eq!(
+            restored.map_or(0, |f| f as usize),
+            host_filter_zero as *const () as usize,
+            "last guard drop must restore the saved previous host filter"
+        );
+        let _ = unsafe { SetUnhandledExceptionFilter(previous) };
+        println!("DISPATCH164_GUARD_REFCOUNT_OK");
+    }
+
+    #[test]
+    fn windows_x64_dispatch164_veh_continue_execution_child_process() {
+        let _ = run_child_test(
+            "dispatch164_tests::dispatch164_child_veh_continue_execution",
+            "DISPATCH164_VEH_CONTINUE_OK",
+        );
+    }
+
+    #[test]
+    fn windows_x64_dispatch164_veh_search_then_seh_child_process() {
+        let _ = run_child_test(
+            "dispatch164_tests::dispatch164_child_veh_search_then_seh",
+            "DISPATCH164_VEH_SEARCH_SEH_OK",
+        );
+    }
+
+    #[test]
+    fn windows_x64_dispatch164_post_seh_filter_child_process() {
+        let _ = run_child_test(
+            "dispatch164_tests::dispatch164_child_post_seh_filter_continue_execution",
+            "DISPATCH164_POST_SEH_FILTER_OK",
+        );
+    }
+
+    #[test]
+    fn windows_x64_dispatch164_synthetic_raise_tls_child_process() {
+        let _ = run_child_test(
+            "dispatch164_tests::dispatch164_child_synthetic_raise_exception_tls",
+            "DISPATCH164_SYNTHETIC_TLS_OK",
+        );
+    }
+
+    #[test]
+    fn windows_x64_dispatch164_guard_refcount_child_process() {
+        let _ = run_child_test(
+            "dispatch164_tests::dispatch164_child_guard_refcount_restore",
+            "DISPATCH164_GUARD_REFCOUNT_OK",
+        );
+    }
+}

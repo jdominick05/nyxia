@@ -404,6 +404,9 @@ pub(crate) fn run_boot_probe_with_facts(
         BootStage::Init => {
             #[cfg(all(windows, target_arch = "x86_64"))]
             let _veh = DiagnosticVehGuard::install();
+            // Tail VEH registration after the diagnostic First VEH; drops before `_veh`.
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            let _guest_exception_dispatch = HostExceptionDispatchGuard::install();
 
             let load_opts = LoadOptions {
                 resolve_delay_imports: true,
@@ -462,6 +465,9 @@ pub(crate) fn run_boot_probe_with_facts(
             {
                 #[cfg(all(windows, target_arch = "x86_64"))]
                 let _veh = DiagnosticVehGuard::install();
+                // Tail VEH registration after the diagnostic First VEH; drops before `_veh`.
+                #[cfg(all(windows, target_arch = "x86_64"))]
+                let _guest_exception_dispatch = HostExceptionDispatchGuard::install();
 
                 let _ = writeln!(out, "Boot Probe (Stage: entry):");
                 out.push_str(&gpu_note);
@@ -1605,6 +1611,8 @@ mod veh {
     }
 }
 
+#[cfg(all(windows, target_arch = "x86_64"))]
+use nyxia_hle::HostExceptionDispatchGuard;
 #[cfg(all(windows, target_arch = "x86_64"))]
 use veh::DiagnosticVehGuard;
 

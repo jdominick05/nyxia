@@ -5,6 +5,7 @@ pub mod audit;
 pub mod dstorage;
 pub mod error;
 pub mod etw_crypt;
+pub mod exception_dispatch;
 pub mod exports;
 pub mod gamecore;
 pub mod gdk;
@@ -34,6 +35,16 @@ pub use audit::{
 };
 pub use error::{HleError, HleResult};
 pub use etw_crypt::register_etw_crypt_exports;
+pub use exception_dispatch::{
+    EXCEPTION_ACCESS_VIOLATION, EXCEPTION_BREAKPOINT, EXCEPTION_CONTINUE_EXECUTION,
+    EXCEPTION_CONTINUE_SEARCH, EXCEPTION_EXECUTE_HANDLER, EXCEPTION_ILLEGAL_INSTRUCTION,
+    EXCEPTION_INT_DIVIDE_BY_ZERO, EXCEPTION_MAXIMUM_PARAMETERS, EXCEPTION_NONCONTINUABLE,
+    EXCEPTION_PRIV_INSTRUCTION, EXCEPTION_SINGLE_STEP, EXCEPTION_STACK_OVERFLOW, ExceptionPointers,
+    ExceptionRecord, HostExceptionDispatchGuard, MAX_VEH_HANDLERS, Win64ContextPrefix,
+    dispatch_synthetic_raise_exception, dispatch_unhandled_exception_filter,
+    dispatch_vectored_exception, register_vectored_exception_handler,
+    unregister_vectored_exception_handler,
+};
 pub use exports::{ExportKey, ExportRegistry, normalize_module_name};
 pub use gamecore::register_gamecore_exports;
 pub use gdk::register_gdk_exports;
@@ -43,8 +54,9 @@ pub use handles::{
 };
 pub use heap::{HEAP_ALIGNMENT, HEAP_ZERO_MEMORY, HeapManager};
 pub use kernel::{
-    KernelContext, KernelGuard, VirtualAllocationInfo, XInputCapabilities, XInputGamepad,
-    XInputState, XInputVibration, register_kernel_exports, translate_guest_path,
+    KernelContext, KernelGuard, UnhandledExceptionFilterState, VirtualAllocationInfo,
+    XInputCapabilities, XInputGamepad, XInputState, XInputVibration,
+    active_unhandled_exception_filter_state, register_kernel_exports, translate_guest_path,
 };
 pub use loader::{LoadOptions, LoadedImage, PeLoader};
 pub use media::register_media_exports;
@@ -57,7 +69,10 @@ pub use pe::{
     IMAGE_FILE_DLL, ImportDescriptor, ImportEntry, ImportModule, ImportSymbol, OptionalHeader64,
     PeImage, RelocEntry, RelocKind, RuntimeFunction, SectionHeader, TlsDirectory64,
 };
-pub use seh::{RegisteredModuleSpan, SehRegistrationGuard, lookup_module_base_for_pc};
+pub use seh::{
+    MAX_LOCK_FREE_MODULE_SPANS, RegisteredModuleSpan, SehRegistrationGuard,
+    lookup_module_base_for_pc,
+};
 pub use threadpool::register_threadpool_exports;
 pub use tls::{
     DEFAULT_TLS_CAPACITY, DLL_PROCESS_ATTACH, DLL_PROCESS_DETACH, DLL_THREAD_ATTACH,
