@@ -10,9 +10,10 @@
 //!
 //! This module therefore does **not** invent or assert an official Xbox slot mapping. Instead it
 //! provides a 64-slot nyxia-owned fail-safe discovery region that immediately follows the public
-//! prefix. Each slot has its own distinct `extern "win64"` stub that traces the first hit and
-//! returns `E_NOTIMPL` without dereferencing `this` or any argument register. A later slice can
-//! bind an observed slot index to a real implementation from live evidence.
+//! prefix. Unbound slots use distinct `extern "win64"` stubs that trace the first hit and return
+//! `E_NOTIMPL` without dereferencing `this` or any argument word. Observed slots are bound only
+//! in [`discovery_vtbl_xbox`] (Xbox-origin devices); the generic [`discovery_vtbl`] used for
+//! Windows-origin devices keeps every slot as a distinct traced `E_NOTIMPL` stub.
 
 use std::ffi::c_void;
 
@@ -27,11 +28,25 @@ pub const XBOX_DEVICE_EXT_SLOT_COUNT: usize = 64;
 
 /// Win64 ABI signature shared by every Xbox discovery slot stub and real handler.
 ///
-/// Discovery calls provide up to three argument registers (`arg1..arg3`) plus up to three
-/// stack words (`arg4..arg6`) after `this`; generic stubs trace only the first three and ignore
-/// trailing words. Values are never dereferenced.
-pub type XboxDeviceExtensionFn =
-    unsafe extern "win64" fn(*mut c_void, usize, usize, usize, usize, usize, usize) -> i32;
+/// The widened 11-word shape covers `this` (`rcx`) plus three argument registers (`rdx`, `r8`,
+/// `r9`) and seven 8-byte stack slots (`[rsp+0x28]` through `[rsp+0x58]`), matching the public
+/// 10-parameter `ID3D12Device10::CreateCommittedResource3` ABI used by observed slot 127.
+/// Generic stubs trace only the first three argument registers and ignore trailing words;
+/// slot 133 consumes the first three stack words and ignores its four trailing words. Values
+/// are never dereferenced by stubs or trace formatting.
+pub type XboxDeviceExtensionFn = unsafe extern "win64" fn(
+    *mut c_void,
+    usize,
+    usize,
+    usize,
+    usize,
+    usize,
+    usize,
+    usize,
+    usize,
+    usize,
+    usize,
+) -> i32;
 
 /// Trailing nyxia-owned Xbox device discovery vtable region (64 distinct function pointers).
 ///
@@ -47,6 +62,7 @@ pub struct ID3D12DeviceXboxDiscoveryVtbl {
 macro_rules! xbox_discovery_stub {
     ($name:ident, $index:expr) => {
         /// Traced `E_NOTIMPL` discovery stub that never dereferences its arguments.
+        #[allow(clippy::too_many_arguments)]
         unsafe extern "win64" fn $name(
             this: *mut c_void,
             arg1: usize,
@@ -55,6 +71,10 @@ macro_rules! xbox_discovery_stub {
             _arg4: usize,
             _arg5: usize,
             _arg6: usize,
+            _arg7: usize,
+            _arg8: usize,
+            _arg9: usize,
+            _arg10: usize,
         ) -> i32 {
             trace_xbox_ext_slot(XBOX_DEVICE_EXT_BASE_SLOT + $index, this, arg1, arg2, arg3);
             E_NOTIMPL
@@ -129,11 +149,15 @@ xbox_discovery_stub!(xbox_ext_slot_63, 63);
 
 /// Build the Xbox-origin discovery vtable for slots `80..=143`.
 ///
-/// Slot 133 (discovery index 53) is bound to the observed `CreatePlacedResourceX`
-/// handler; all other discovery slots remain distinct traced `E_NOTIMPL` stubs.
+/// Slot 127 (discovery index 47, vtable byte offset `0x3f8`) is bound to the observed
+/// `CreateCommittedResource3`-style committed-resource handler and slot 133 (discovery
+/// index 53) is bound to the observed `CreatePlacedResourceX` handler. All other discovery
+/// slots remain distinct traced `E_NOTIMPL` stubs.
 #[must_use]
 pub const fn discovery_vtbl_xbox() -> ID3D12DeviceXboxDiscoveryVtbl {
     let mut vtbl = discovery_vtbl();
+    vtbl.slots[(127 - XBOX_DEVICE_EXT_BASE_SLOT as usize) as usize] =
+        crate::device::dev_xbox_create_committed_resource3;
     vtbl.slots[(133 - XBOX_DEVICE_EXT_BASE_SLOT as usize) as usize] =
         crate::device::dev_xbox_create_placed_resource_x;
     vtbl

@@ -30,7 +30,8 @@ use crate::exports::GuestVirtualAllocation;
 use crate::types::{
     D3D12_BARRIER_LAYOUT, D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_QUEUE_DESC,
     D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_DESCRIPTOR_HEAP_DESC, D3D12_GPU_DESCRIPTOR_HANDLE,
-    D3D12_HEAP_DESC, D3D12_RESOURCE_DESC, D3D12_SAMPLER_DESC2, D3D12_SHADER_CACHE_SESSION_DESC,
+    D3D12_HEAP_DESC, D3D12_HEAP_FLAGS, D3D12_HEAP_PROPERTIES, D3D12_RESOURCE_DESC,
+    D3D12_SAMPLER_DESC2, D3D12_SHADER_CACHE_SESSION_DESC,
 };
 
 /// Number of public `ID3D12Device11` vtable slots (0..=79).
@@ -804,6 +805,107 @@ pub fn trace_xbox_create_placed_resource_x(
             desc,
             initial_state,
             clear_present,
+            riid,
+            capability_probe,
+            backing,
+            hr
+        )
+    );
+}
+
+/// Format one Xbox-origin slot-127 `CreateCommittedResource3` trace line.
+///
+/// `this` is opaque; `heap_properties`, `desc`, and `riid` are already-copied public scalar
+/// snapshots (the `D3D12_RESOURCE_DESC1` tail is never included) and no guest pointer is
+/// dereferenced by the formatter.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn format_xbox_create_committed_resource3_trace(
+    this: *mut c_void,
+    heap_properties: Option<D3D12_HEAP_PROPERTIES>,
+    heap_flags: D3D12_HEAP_FLAGS,
+    desc: Option<D3D12_RESOURCE_DESC>,
+    layout: D3D12_BARRIER_LAYOUT,
+    clear_present: bool,
+    protected_present: bool,
+    num_castable_formats: u32,
+    riid: Option<&GUID>,
+    capability_probe: bool,
+    backing: &'static str,
+    hr: HRESULT,
+) -> String {
+    let heap_text = match heap_properties {
+        Some(hp) => format!(
+            "{{type={}, cpuPage={}, pool={}, creationMask={:#x}, visibleMask={:#x}}}",
+            hp.ty,
+            hp.cpu_page_property,
+            hp.memory_pool_preference,
+            hp.creation_node_mask,
+            hp.visible_node_mask
+        ),
+        None => "none".to_string(),
+    };
+    let desc_text = match desc {
+        Some(rd) => format!(
+            "{{dim={}, width={}, height={}, depthOrArray={}, mips={}, format={}, layout={}, flags={:#x}, align={:#x}}}",
+            rd.dimension,
+            rd.width,
+            rd.height,
+            rd.depth_or_array_size,
+            rd.mip_levels,
+            rd.format,
+            rd.layout,
+            rd.flags,
+            rd.alignment
+        ),
+        None => "none".to_string(),
+    };
+    format!(
+        "[nyxia-d3d12] CreateCommittedResource3(slot=127, this={this:p}, heap={heap_text}, heapFlags={heap_flags:#x}, desc={desc_text}, layout={layout}, clear={}, protected={}, castableFormats={num_castable_formats}, riid={}, probe={capability_probe}, backing={backing}) -> hr={}",
+        if clear_present { "present" } else { "null" },
+        if protected_present { "present" } else { "null" },
+        format_iid(riid),
+        format_hr(hr)
+    )
+}
+
+/// Emit one Xbox-origin slot-127 `CreateCommittedResource3` trace line (capped at 64 per
+/// process).
+///
+/// The disabled path returns before formatting, touching atomics, or allocating.
+#[allow(clippy::too_many_arguments)]
+pub fn trace_xbox_create_committed_resource3(
+    this: *mut c_void,
+    heap_properties: Option<D3D12_HEAP_PROPERTIES>,
+    heap_flags: D3D12_HEAP_FLAGS,
+    desc: Option<D3D12_RESOURCE_DESC>,
+    layout: D3D12_BARRIER_LAYOUT,
+    clear_present: bool,
+    protected_present: bool,
+    num_castable_formats: u32,
+    riid: Option<&GUID>,
+    capability_probe: bool,
+    backing: &'static str,
+    hr: HRESULT,
+) {
+    if !d3d12_trace_enabled() {
+        return;
+    }
+    static EMITTED: AtomicU32 = AtomicU32::new(0);
+    if EMITTED.fetch_add(1, Ordering::Relaxed) >= 64 {
+        return;
+    }
+    eprintln!(
+        "{}",
+        format_xbox_create_committed_resource3_trace(
+            this,
+            heap_properties,
+            heap_flags,
+            desc,
+            layout,
+            clear_present,
+            protected_present,
+            num_castable_formats,
             riid,
             capability_probe,
             backing,
@@ -1621,5 +1723,81 @@ mod tests {
             D3D12_CPU_DESCRIPTOR_HANDLE { ptr: 0x1000 },
         );
         trace_heap_get_gpu_handle(this, Some(desc), D3D12_GPU_DESCRIPTOR_HANDLE { ptr: 0 });
+    }
+
+    #[test]
+    fn xbox_create_committed_resource3_trace_formats_public_fields() {
+        use crate::types::{
+            D3D12_BARRIER_LAYOUT_COMMON, D3D12_HEAP_FLAG_ALLOW_DISPLAY,
+            D3D12_HEAP_FLAGS_REFUSED_MASK, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT,
+            D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+        };
+
+        let this = 0x1000usize as *mut c_void;
+        let heap = D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT);
+        let desc = D3D12_RESOURCE_DESC::texture_2d(
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            1920,
+            1080,
+            D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        );
+        assert_eq!(desc.dimension, D3D12_RESOURCE_DIMENSION_TEXTURE2D);
+        assert_eq!(desc.layout, D3D12_TEXTURE_LAYOUT_UNKNOWN);
+        let line = format_xbox_create_committed_resource3_trace(
+            this,
+            Some(heap),
+            D3D12_HEAP_FLAG_ALLOW_DISPLAY,
+            Some(desc),
+            D3D12_BARRIER_LAYOUT_COMMON,
+            false,
+            false,
+            0,
+            Some(&IID_ID3D12RESOURCE),
+            false,
+            "texture",
+            S_OK,
+        );
+        assert_eq!(
+            line,
+            "[nyxia-d3d12] CreateCommittedResource3(slot=127, this=0x1000, heap={type=1, cpuPage=0, pool=0, creationMask=0x1, visibleMask=0x1}, heapFlags=0x8, desc={dim=3, width=1920, height=1080, depthOrArray=1, mips=1, format=28, layout=0, flags=0x1, align=0x0}, layout=0, clear=null, protected=null, castableFormats=0, riid=ID3D12Resource {696442be-a72e-4059-bc79-5b5c98040fad}, probe=false, backing=texture) -> hr=0x00000000 (S_OK)"
+        );
+
+        let bogus = GUID::new(0x0123_4567, 0x89ab, 0xcdef, [1, 2, 3, 4, 5, 6, 7, 8]);
+        let none_line = format_xbox_create_committed_resource3_trace(
+            std::ptr::null_mut(),
+            None,
+            D3D12_HEAP_FLAGS_REFUSED_MASK,
+            None,
+            0xffff_ffff,
+            true,
+            true,
+            3,
+            Some(&bogus),
+            true,
+            "none",
+            E_NOTIMPL,
+        );
+        assert_eq!(
+            none_line,
+            "[nyxia-d3d12] CreateCommittedResource3(slot=127, this=0x0, heap=none, heapFlags=0x2f21, desc=none, layout=4294967295, clear=present, protected=present, castableFormats=3, riid=unknown {01234567-89ab-cdef-0102-030405060708}, probe=true, backing=none) -> hr=0x80004001 (E_NOTIMPL)"
+        );
+
+        // Emitter is a safe no-op while tracing is disabled (and bounded when enabled).
+        trace_xbox_create_committed_resource3(
+            this,
+            Some(heap),
+            D3D12_HEAP_FLAG_ALLOW_DISPLAY,
+            Some(desc),
+            D3D12_BARRIER_LAYOUT_COMMON,
+            false,
+            false,
+            0,
+            None,
+            true,
+            "none",
+            S_FALSE,
+        );
     }
 }

@@ -27,8 +27,19 @@ use nyxia_d3d12::{
     D3D12RuntimeContext, FrameSink, win64_d3d12_create_device, win64_d3d12_xbox_create_device,
 };
 
-type Slot133Fn =
-    unsafe extern "win64" fn(*mut c_void, usize, usize, usize, usize, usize, usize) -> i32;
+type Slot133Fn = unsafe extern "win64" fn(
+    *mut c_void,
+    usize,
+    usize,
+    usize,
+    usize,
+    usize,
+    usize,
+    usize,
+    usize,
+    usize,
+    usize,
+) -> i32;
 
 fn make_ctx(host: Arc<dyn HostGpu>) -> Arc<D3D12RuntimeContext> {
     D3D12RuntimeContext::new(host, Arc::new(FrameSink::new()), None)
@@ -140,7 +151,21 @@ fn xbox_slot_133_binding_and_windows_tail_behavior() {
         assert_eq!(raw132, discovery_vtbl().slots[(132 - 80) as usize] as usize);
         // Invalid device pointer fails validation.
         assert_eq!(
-            unsafe { f133(0xDEAD_BEEFusize as *mut c_void, 0x1000, 0, 0, 0, 0, 0) },
+            unsafe {
+                f133(
+                    0xDEAD_BEEFusize as *mut c_void,
+                    0x1000,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                )
+            },
             E_INVALIDARG
         );
 
@@ -155,7 +180,10 @@ fn xbox_slot_133_binding_and_windows_tail_behavior() {
             generic,
             "Windows discovery slot 133 must remain generic"
         );
-        assert_eq!(unsafe { wf(wdev, 0x1000, 0, 0, 0, 0, 0) }, E_NOTIMPL);
+        assert_eq!(
+            unsafe { wf(wdev, 0x1000, 0, 0, 0, 0, 0, 0, 0, 0, 0) },
+            E_NOTIMPL
+        );
         drop(wguard);
         assert_eq!(unsafe { com_release(wdev) }, 0);
     });
@@ -179,6 +207,10 @@ fn xbox_slot_133_creates_buffer_and_texture_and_handles_qi_and_probe() {
                 0,
                 (&IID_ID3D12RESOURCE as *const GUID) as usize,
                 (&mut out as *mut *mut c_void) as usize,
+                0,
+                0,
+                0,
+                0,
             )
         };
         assert_eq!(hr, S_OK);
@@ -223,6 +255,10 @@ fn xbox_slot_133_creates_buffer_and_texture_and_handles_qi_and_probe() {
                 0,
                 (&bogus_guid() as *const GUID) as usize,
                 (&mut rejected_out as *mut *mut c_void) as usize,
+                0,
+                0,
+                0,
+                0,
             )
         };
         assert_eq!(hr, E_NOINTERFACE);
@@ -240,6 +276,10 @@ fn xbox_slot_133_creates_buffer_and_texture_and_handles_qi_and_probe() {
                 0,
                 0,
                 (&mut raw_out as *mut *mut c_void) as usize,
+                0,
+                0,
+                0,
+                0,
             )
         };
         assert_eq!(hr, S_OK);
@@ -264,6 +304,10 @@ fn xbox_slot_133_creates_buffer_and_texture_and_handles_qi_and_probe() {
                 0,
                 (&IID_ID3D12RESOURCE as *const GUID) as usize,
                 (&mut tex_out as *mut *mut c_void) as usize,
+                0,
+                0,
+                0,
+                0,
             )
         };
         assert_eq!(hr, S_OK);
@@ -284,6 +328,10 @@ fn xbox_slot_133_creates_buffer_and_texture_and_handles_qi_and_probe() {
                 D3D12_RESOURCE_STATE_GENERIC_READ as usize,
                 0,
                 (&IID_ID3D12RESOURCE as *const GUID) as usize,
+                0,
+                0,
+                0,
+                0,
                 0,
             )
         };
@@ -313,6 +361,10 @@ fn xbox_slot_133_rejects_invalid_desc_va_and_out_pointer() {
                     0,
                     riid,
                     (&mut out as *mut *mut c_void) as usize,
+                    0,
+                    0,
+                    0,
+                    0,
                 )
             },
             E_INVALIDARG
@@ -331,6 +383,10 @@ fn xbox_slot_133_rejects_invalid_desc_va_and_out_pointer() {
                     0,
                     riid,
                     (&mut out as *mut *mut c_void) as usize,
+                    0,
+                    0,
+                    0,
+                    0,
                 )
             },
             E_INVALIDARG
@@ -350,6 +406,10 @@ fn xbox_slot_133_rejects_invalid_desc_va_and_out_pointer() {
                     0,
                     riid,
                     (&mut out1 as *mut *mut c_void) as usize,
+                    0,
+                    0,
+                    0,
+                    0,
                 )
             },
             E_INVALIDARG
@@ -367,6 +427,10 @@ fn xbox_slot_133_rejects_invalid_desc_va_and_out_pointer() {
                     0,
                     riid,
                     (&mut out2 as *mut *mut c_void) as usize,
+                    0,
+                    0,
+                    0,
+                    0,
                 )
             },
             E_INVALIDARG
@@ -385,6 +449,10 @@ fn xbox_slot_133_rejects_invalid_desc_va_and_out_pointer() {
                     0,
                     riid,
                     unaligned_ppv as usize,
+                    0,
+                    0,
+                    0,
+                    0,
                 )
             },
             E_INVALIDARG
@@ -401,6 +469,10 @@ fn xbox_slot_133_rejects_invalid_desc_va_and_out_pointer() {
                     D3D12_RESOURCE_STATE_COMMON as usize,
                     0,
                     riid,
+                    0,
+                    0,
+                    0,
+                    0,
                     0,
                 )
             },
@@ -420,6 +492,10 @@ fn xbox_slot_133_rejects_invalid_desc_va_and_out_pointer() {
                     0,
                     riid,
                     (&mut out3 as *mut *mut c_void) as usize,
+                    0,
+                    0,
+                    0,
+                    0,
                 )
             },
             S_OK
@@ -442,6 +518,10 @@ fn xbox_slot_133_rejects_invalid_desc_va_and_out_pointer() {
                     0,
                     riid,
                     (&mut wout as *mut *mut c_void) as usize,
+                    0,
+                    0,
+                    0,
+                    0,
                 )
             },
             E_NOTIMPL

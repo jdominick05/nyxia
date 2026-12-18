@@ -75,34 +75,34 @@ use crate::trace::{
     trace_create_descriptor_heap, trace_create_reserved_resource2, trace_create_sampler2,
     trace_create_shader_cache_session, trace_device_slot, trace_open_existing_heap_from_address,
     trace_xbox_create_command_list, trace_xbox_create_command_queue,
-    trace_xbox_create_placed_resource_x, trace_xbox_schedule_frame_event_x,
-    trace_xbox_set_frame_interval_x,
+    trace_xbox_create_committed_resource3, trace_xbox_create_placed_resource_x,
+    trace_xbox_schedule_frame_event_x, trace_xbox_set_frame_interval_x,
 };
 use crate::types::{
     D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_12_2, D3D_ROOT_SIGNATURE_VERSION_1_1,
     D3D_SHADER_MODEL_6_6, D3D12_APPEND_ALIGNED_ELEMENT, D3D12_BARRIER_LAYOUT,
     D3D12_BARRIER_LAYOUT_UNDEFINED, D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_QUEUE_DESC,
     D3D12_COMPUTE_PIPELINE_STATE_DESC, D3D12_CONSTANT_BUFFER_VIEW_DESC,
-    D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
-    D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT, D3D12_DEPTH_STENCIL_VIEW_DESC,
-    D3D12_DESCRIPTOR_HEAP_DESC, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
-    D3D12_DESCRIPTOR_HEAP_TYPE, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-    D3D12_DESCRIPTOR_HEAP_TYPE_DSV, D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
-    D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, D3D12_FEATURE, D3D12_FEATURE_ARCHITECTURE,
-    D3D12_FEATURE_ARCHITECTURE1, D3D12_FEATURE_D3D12_OPTIONS, D3D12_FEATURE_D3D12_OPTIONS1,
-    D3D12_FEATURE_D3D12_OPTIONS5, D3D12_FEATURE_D3D12_OPTIONS7, D3D12_FEATURE_D3D12_OPTIONS12,
-    D3D12_FEATURE_DATA_ARCHITECTURE, D3D12_FEATURE_DATA_ARCHITECTURE1,
-    D3D12_FEATURE_DATA_D3D12_OPTIONS, D3D12_FEATURE_DATA_D3D12_OPTIONS1,
-    D3D12_FEATURE_DATA_D3D12_OPTIONS5, D3D12_FEATURE_DATA_D3D12_OPTIONS7,
-    D3D12_FEATURE_DATA_D3D12_OPTIONS12, D3D12_FEATURE_DATA_EXISTING_HEAPS,
-    D3D12_FEATURE_DATA_FEATURE_LEVELS, D3D12_FEATURE_DATA_FORMAT_SUPPORT,
-    D3D12_FEATURE_DATA_GPU_VIRTUAL_ADDRESS_SUPPORT, D3D12_FEATURE_DATA_MULTISAMPLE_QUALITY_LEVELS,
-    D3D12_FEATURE_DATA_ROOT_SIGNATURE, D3D12_FEATURE_DATA_SHADER_CACHE,
-    D3D12_FEATURE_DATA_SHADER_MODEL, D3D12_FEATURE_EXISTING_HEAPS, D3D12_FEATURE_FEATURE_LEVELS,
-    D3D12_FEATURE_FORMAT_SUPPORT, D3D12_FEATURE_GPU_VIRTUAL_ADDRESS_SUPPORT,
-    D3D12_FEATURE_MULTISAMPLE_QUALITY_LEVELS, D3D12_FEATURE_ROOT_SIGNATURE,
-    D3D12_FEATURE_SHADER_CACHE, D3D12_FEATURE_SHADER_MODEL, D3D12_FENCE_FLAGS,
-    D3D12_FORMAT_SUPPORT1_BLENDABLE, D3D12_FORMAT_SUPPORT1_BUFFER,
+    D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
+    D3D12_CPU_PAGE_PROPERTY_WRITE_BACK, D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT,
+    D3D12_DEPTH_STENCIL_VIEW_DESC, D3D12_DESCRIPTOR_HEAP_DESC,
+    D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, D3D12_DESCRIPTOR_HEAP_TYPE,
+    D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, D3D12_DESCRIPTOR_HEAP_TYPE_DSV,
+    D3D12_DESCRIPTOR_HEAP_TYPE_RTV, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, D3D12_FEATURE,
+    D3D12_FEATURE_ARCHITECTURE, D3D12_FEATURE_ARCHITECTURE1, D3D12_FEATURE_D3D12_OPTIONS,
+    D3D12_FEATURE_D3D12_OPTIONS1, D3D12_FEATURE_D3D12_OPTIONS5, D3D12_FEATURE_D3D12_OPTIONS7,
+    D3D12_FEATURE_D3D12_OPTIONS12, D3D12_FEATURE_DATA_ARCHITECTURE,
+    D3D12_FEATURE_DATA_ARCHITECTURE1, D3D12_FEATURE_DATA_D3D12_OPTIONS,
+    D3D12_FEATURE_DATA_D3D12_OPTIONS1, D3D12_FEATURE_DATA_D3D12_OPTIONS5,
+    D3D12_FEATURE_DATA_D3D12_OPTIONS7, D3D12_FEATURE_DATA_D3D12_OPTIONS12,
+    D3D12_FEATURE_DATA_EXISTING_HEAPS, D3D12_FEATURE_DATA_FEATURE_LEVELS,
+    D3D12_FEATURE_DATA_FORMAT_SUPPORT, D3D12_FEATURE_DATA_GPU_VIRTUAL_ADDRESS_SUPPORT,
+    D3D12_FEATURE_DATA_MULTISAMPLE_QUALITY_LEVELS, D3D12_FEATURE_DATA_ROOT_SIGNATURE,
+    D3D12_FEATURE_DATA_SHADER_CACHE, D3D12_FEATURE_DATA_SHADER_MODEL, D3D12_FEATURE_EXISTING_HEAPS,
+    D3D12_FEATURE_FEATURE_LEVELS, D3D12_FEATURE_FORMAT_SUPPORT,
+    D3D12_FEATURE_GPU_VIRTUAL_ADDRESS_SUPPORT, D3D12_FEATURE_MULTISAMPLE_QUALITY_LEVELS,
+    D3D12_FEATURE_ROOT_SIGNATURE, D3D12_FEATURE_SHADER_CACHE, D3D12_FEATURE_SHADER_MODEL,
+    D3D12_FENCE_FLAGS, D3D12_FORMAT_SUPPORT1_BLENDABLE, D3D12_FORMAT_SUPPORT1_BUFFER,
     D3D12_FORMAT_SUPPORT1_CAST_WITHIN_BIT_LAYOUT, D3D12_FORMAT_SUPPORT1_DEPTH_STENCIL,
     D3D12_FORMAT_SUPPORT1_DISPLAY, D3D12_FORMAT_SUPPORT1_IA_INDEX_BUFFER,
     D3D12_FORMAT_SUPPORT1_IA_VERTEX_BUFFER, D3D12_FORMAT_SUPPORT1_MIP,
@@ -117,9 +117,12 @@ use crate::types::{
     D3D12_FORMAT_SUPPORT2_UAV_ATOMIC_EXCHANGE, D3D12_FORMAT_SUPPORT2_UAV_ATOMIC_SIGNED_MIN_OR_MAX,
     D3D12_FORMAT_SUPPORT2_UAV_ATOMIC_UNSIGNED_MIN_OR_MAX, D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD,
     D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE, D3D12_GRAPHICS_PIPELINE_STATE_DESC, D3D12_HEAP_DESC,
+    D3D12_HEAP_FLAG_ALLOW_DISPLAY, D3D12_HEAP_FLAG_DENY_BUFFERS,
+    D3D12_HEAP_FLAG_DENY_NON_RT_DS_TEXTURES, D3D12_HEAP_FLAG_DENY_RT_DS_TEXTURES,
     D3D12_HEAP_FLAG_NONE, D3D12_HEAP_FLAG_SHARED, D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER,
-    D3D12_HEAP_FLAGS, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE, D3D12_HEAP_TYPE_CUSTOM,
-    D3D12_HEAP_TYPE_DEFAULT, D3D12_MEMORY_POOL_L0, D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    D3D12_HEAP_FLAGS, D3D12_HEAP_FLAGS_DOCUMENTED_MASK, D3D12_HEAP_FLAGS_REFUSED_MASK,
+    D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE, D3D12_HEAP_TYPE_CUSTOM, D3D12_HEAP_TYPE_DEFAULT,
+    D3D12_MEMORY_POOL_L0, D3D12_MEMORY_POOL_UNKNOWN, D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
     D3D12_RENDER_TARGET_VIEW_DESC, D3D12_RESOURCE_ALLOCATION_INFO, D3D12_RESOURCE_DESC,
     D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_DIMENSION_TEXTURE1D,
     D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_DIMENSION_TEXTURE3D,
@@ -134,20 +137,20 @@ use crate::types::{
     D3D12_SHADER_CACHE_MODE_MEMORY, D3D12_SHADER_CACHE_SESSION_DESC,
     D3D12_SHADER_CACHE_SUPPORT_SHADER_SESSION_DELETE, D3D12_SHADER_RESOURCE_VIEW_DESC,
     D3D12_TEXTURE_DATA_PITCH_ALIGNMENT, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT,
-    D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-    D3D12_UNORDERED_ACCESS_VIEW_DESC, DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM,
-    DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, DXGI_FORMAT_BC1_UNORM, DXGI_FORMAT_BC1_UNORM_SRGB,
-    DXGI_FORMAT_BC2_UNORM, DXGI_FORMAT_BC2_UNORM_SRGB, DXGI_FORMAT_BC3_UNORM,
-    DXGI_FORMAT_BC3_UNORM_SRGB, DXGI_FORMAT_BC4_SNORM, DXGI_FORMAT_BC4_UNORM,
-    DXGI_FORMAT_BC5_SNORM, DXGI_FORMAT_BC5_UNORM, DXGI_FORMAT_BC6H_SF16, DXGI_FORMAT_BC6H_UF16,
-    DXGI_FORMAT_BC7_UNORM, DXGI_FORMAT_BC7_UNORM_SRGB, DXGI_FORMAT_D24_UNORM_S8_UINT,
-    DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
-    DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_UINT,
-    DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_UNKNOWN, d3d12_barrier_layout_to_gantry,
-    d3d12_depth_to_gantry, d3d12_raster_to_gantry, d3d12_rt_blend_to_gantry,
-    d3d12_sampler_desc2_to_gantry, d3d12_sampler_to_gantry, d3d12_state_to_gantry,
-    d3d12_topology_type_to_gantry, dxgi_format_block_info, dxgi_to_format, dxgi_to_vertex_format,
-    vertex_format_byte_size,
+    D3D12_TEXTURE_LAYOUT_64KB_STANDARD_SWIZZLE, D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE,
+    D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_UNORDERED_ACCESS_VIEW_DESC,
+    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB,
+    DXGI_FORMAT_BC1_UNORM, DXGI_FORMAT_BC1_UNORM_SRGB, DXGI_FORMAT_BC2_UNORM,
+    DXGI_FORMAT_BC2_UNORM_SRGB, DXGI_FORMAT_BC3_UNORM, DXGI_FORMAT_BC3_UNORM_SRGB,
+    DXGI_FORMAT_BC4_SNORM, DXGI_FORMAT_BC4_UNORM, DXGI_FORMAT_BC5_SNORM, DXGI_FORMAT_BC5_UNORM,
+    DXGI_FORMAT_BC6H_SF16, DXGI_FORMAT_BC6H_UF16, DXGI_FORMAT_BC7_UNORM,
+    DXGI_FORMAT_BC7_UNORM_SRGB, DXGI_FORMAT_D24_UNORM_S8_UINT, DXGI_FORMAT_D32_FLOAT,
+    DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_FORMAT_R16G16B16A16_FLOAT,
+    DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32G32B32A32_FLOAT,
+    DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC, d3d12_barrier_layout_to_gantry, d3d12_depth_to_gantry,
+    d3d12_raster_to_gantry, d3d12_rt_blend_to_gantry, d3d12_sampler_desc2_to_gantry,
+    d3d12_sampler_to_gantry, d3d12_state_to_gantry, d3d12_topology_type_to_gantry,
+    dxgi_format_block_info, dxgi_to_format, dxgi_to_vertex_format, vertex_format_byte_size,
 };
 
 /// Slot-73 `ID3D12Device` vtable entry for both device origins.
@@ -3019,7 +3022,7 @@ const UNSUPPORTED_RESOURCE_FLAGS_MASK: D3D12_RESOURCE_FLAGS =
         | D3D12_RESOURCE_FLAG_VIDEO_ENCODE_REFERENCE_ONLY
         | D3D12_RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE;
 
-fn map_reserved_host_error(error: GpuError) -> HRESULT {
+fn map_resource_host_error(error: GpuError) -> HRESULT {
     match error {
         GpuError::OutOfMemory => E_OUTOFMEMORY,
         GpuError::Unsupported(_) => E_NOTIMPL,
@@ -3028,7 +3031,7 @@ fn map_reserved_host_error(error: GpuError) -> HRESULT {
     }
 }
 
-fn validate_reserved_barrier_layout(
+fn validate_resource_barrier_layout(
     rd: &D3D12_RESOURCE_DESC,
     layout: D3D12_BARRIER_LAYOUT,
 ) -> Result<ResourceState, HRESULT> {
@@ -3044,6 +3047,197 @@ fn validate_reserved_barrier_layout(
         None if matches!(layout, 9..=30) => Err(E_NOTIMPL),
         None => Err(E_INVALIDARG),
     }
+}
+
+/// Read only the common 52-byte prefix of a `D3D12_RESOURCE_DESC` / `D3D12_RESOURCE_DESC1`.
+///
+/// # Safety
+/// `p_desc` must point to readable storage covering byte offsets `0..52` with the public
+/// `D3D12_RESOURCE_DESC` common field layout (a 56-byte prefix descriptor or the common
+/// prefix of a 64-byte `D3D12_RESOURCE_DESC1`). Each field is loaded with `read_unaligned`;
+/// the padding bytes at `4..8` and the trailing bytes at `52..64` (which hold the
+/// `D3D12_RESOURCE_DESC1` sampler-feedback tail) are never read.
+unsafe fn read_resource_desc_prefix(p_desc: *const D3D12_RESOURCE_DESC) -> D3D12_RESOURCE_DESC {
+    let base = p_desc.cast::<u8>();
+    // SAFETY: Caller guarantees every common-prefix field range below is readable.
+    unsafe {
+        D3D12_RESOURCE_DESC {
+            dimension: std::ptr::read_unaligned(
+                base.add(std::mem::offset_of!(D3D12_RESOURCE_DESC, dimension))
+                    .cast::<u32>(),
+            ),
+            alignment: std::ptr::read_unaligned(
+                base.add(std::mem::offset_of!(D3D12_RESOURCE_DESC, alignment))
+                    .cast::<u64>(),
+            ),
+            width: std::ptr::read_unaligned(
+                base.add(std::mem::offset_of!(D3D12_RESOURCE_DESC, width))
+                    .cast::<u64>(),
+            ),
+            height: std::ptr::read_unaligned(
+                base.add(std::mem::offset_of!(D3D12_RESOURCE_DESC, height))
+                    .cast::<u32>(),
+            ),
+            depth_or_array_size: std::ptr::read_unaligned(
+                base.add(std::mem::offset_of!(
+                    D3D12_RESOURCE_DESC,
+                    depth_or_array_size
+                ))
+                .cast::<u16>(),
+            ),
+            mip_levels: std::ptr::read_unaligned(
+                base.add(std::mem::offset_of!(D3D12_RESOURCE_DESC, mip_levels))
+                    .cast::<u16>(),
+            ),
+            format: std::ptr::read_unaligned(
+                base.add(std::mem::offset_of!(D3D12_RESOURCE_DESC, format))
+                    .cast::<u32>(),
+            ),
+            sample_desc: DXGI_SAMPLE_DESC {
+                count: std::ptr::read_unaligned(
+                    base.add(std::mem::offset_of!(D3D12_RESOURCE_DESC, sample_desc))
+                        .cast::<u32>(),
+                ),
+                quality: std::ptr::read_unaligned(
+                    base.add(std::mem::offset_of!(D3D12_RESOURCE_DESC, sample_desc) + 4)
+                        .cast::<u32>(),
+                ),
+            },
+            layout: std::ptr::read_unaligned(
+                base.add(std::mem::offset_of!(D3D12_RESOURCE_DESC, layout))
+                    .cast::<u32>(),
+            ),
+            flags: std::ptr::read_unaligned(
+                base.add(std::mem::offset_of!(D3D12_RESOURCE_DESC, flags))
+                    .cast::<u32>(),
+            ),
+        }
+    }
+}
+
+fn validate_committed_heap_properties(hp: &D3D12_HEAP_PROPERTIES) -> Result<MemoryClass, HRESULT> {
+    let Some(memory_class) = hp.to_memory_class() else {
+        return Err(E_INVALIDARG);
+    };
+    if hp.cpu_page_property != D3D12_CPU_PAGE_PROPERTY_UNKNOWN
+        || hp.memory_pool_preference != D3D12_MEMORY_POOL_UNKNOWN
+        || !is_valid_node_mask(hp.creation_node_mask, DEVICE_NODE_COUNT)
+        || !is_valid_node_mask(hp.visible_node_mask, DEVICE_NODE_COUNT)
+    {
+        return Err(E_INVALIDARG);
+    }
+    Ok(memory_class)
+}
+
+fn classify_committed_heap_flags(heap_flags: D3D12_HEAP_FLAGS) -> Result<(), HRESULT> {
+    if heap_flags & !D3D12_HEAP_FLAGS_DOCUMENTED_MASK != 0 {
+        return Err(E_INVALIDARG);
+    }
+    if heap_flags & D3D12_HEAP_FLAGS_REFUSED_MASK != 0 {
+        return Err(E_NOTIMPL);
+    }
+    Ok(())
+}
+
+fn validate_committed_resource_shape(
+    rd: &D3D12_RESOURCE_DESC,
+    heap_flags: D3D12_HEAP_FLAGS,
+    memory_class: MemoryClass,
+) -> Result<(), HRESULT> {
+    if rd.flags & !PUBLIC_RESOURCE_FLAGS_MASK != 0 {
+        return Err(E_INVALIDARG);
+    }
+    let allow_display = heap_flags & D3D12_HEAP_FLAG_ALLOW_DISPLAY != 0;
+    if allow_display
+        && rd.flags
+            & (D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL | D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER)
+            != 0
+    {
+        return Err(E_INVALIDARG);
+    }
+    if rd.flags & UNSUPPORTED_RESOURCE_FLAGS_MASK != 0 {
+        return Err(E_NOTIMPL);
+    }
+    if rd.alignment != 0 && rd.alignment != D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT {
+        return Err(E_INVALIDARG);
+    }
+    match rd.dimension {
+        D3D12_RESOURCE_DIMENSION_BUFFER => {
+            if rd.width == 0
+                || rd.height != 1
+                || rd.depth_or_array_size != 1
+                || rd.mip_levels != 1
+                || rd.format != DXGI_FORMAT_UNKNOWN
+                || rd.sample_desc.count != 1
+                || rd.sample_desc.quality != 0
+                || rd.layout != D3D12_TEXTURE_LAYOUT_ROW_MAJOR
+            {
+                return Err(E_INVALIDARG);
+            }
+        }
+        D3D12_RESOURCE_DIMENSION_TEXTURE1D
+        | D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        | D3D12_RESOURCE_DIMENSION_TEXTURE3D => {
+            if rd.width == 0
+                || rd.width > u32::MAX as u64
+                || rd.height == 0
+                || rd.depth_or_array_size == 0
+            {
+                return Err(E_INVALIDARG);
+            }
+            if rd.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D && rd.height != 1 {
+                return Err(E_INVALIDARG);
+            }
+            if dxgi_to_format(rd.format).is_none() {
+                return Err(E_INVALIDARG);
+            }
+            if rd.layout != D3D12_TEXTURE_LAYOUT_UNKNOWN {
+                match rd.layout {
+                    D3D12_TEXTURE_LAYOUT_ROW_MAJOR
+                    | D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE
+                    | D3D12_TEXTURE_LAYOUT_64KB_STANDARD_SWIZZLE => {
+                        if allow_display {
+                            return Err(E_INVALIDARG);
+                        }
+                        return Err(E_NOTIMPL);
+                    }
+                    _ => return Err(E_INVALIDARG),
+                }
+            }
+        }
+        _ => return Err(E_INVALIDARG),
+    }
+    let has_rt_or_ds = rd.flags
+        & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
+        != 0;
+    if rd.dimension == D3D12_RESOURCE_DIMENSION_BUFFER
+        && heap_flags & D3D12_HEAP_FLAG_DENY_BUFFERS != 0
+    {
+        return Err(E_INVALIDARG);
+    }
+    if rd.dimension != D3D12_RESOURCE_DIMENSION_BUFFER {
+        if heap_flags & D3D12_HEAP_FLAG_DENY_RT_DS_TEXTURES != 0 && has_rt_or_ds {
+            return Err(E_INVALIDARG);
+        }
+        if heap_flags & D3D12_HEAP_FLAG_DENY_NON_RT_DS_TEXTURES != 0 && !has_rt_or_ds {
+            return Err(E_INVALIDARG);
+        }
+    }
+    if allow_display {
+        if memory_class != MemoryClass::Device
+            || rd.dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+            || rd.alignment != 0
+            || !(1..=2).contains(&rd.depth_or_array_size)
+            || rd.mip_levels != 1
+            || rd.sample_desc.count != 1
+            || rd.sample_desc.quality != 0
+            || rd.layout != D3D12_TEXTURE_LAYOUT_UNKNOWN
+            || format_support_for_dxgi(rd.format).0 & D3D12_FORMAT_SUPPORT1_DISPLAY == 0
+        {
+            return Err(E_INVALIDARG);
+        }
+    }
+    Ok(())
 }
 
 fn validate_reserved_resource_shape(rd: &D3D12_RESOURCE_DESC) -> Result<(), HRESULT> {
@@ -3192,7 +3386,7 @@ unsafe fn create_reserved_resource2_inner(
     trace.layout = initial_layout;
     trace.clear_present = !p_optimized_clear_value.is_null();
     trace.protected_present = !p_protected_session.is_null();
-    let initial_state = match validate_reserved_barrier_layout(&rd, initial_layout) {
+    let initial_state = match validate_resource_barrier_layout(&rd, initial_layout) {
         Ok(state) => state,
         Err(hr) => return hr,
     };
@@ -3241,7 +3435,7 @@ unsafe fn create_reserved_resource2_inner(
         GantryResourceDesc::Buffer(buf_desc) => {
             let buf_id = match dev.state.host.create_reserved_buffer(&buf_desc) {
                 Ok(id) => id,
-                Err(error) => return map_reserved_host_error(error),
+                Err(error) => return map_resource_host_error(error),
             };
             let addr = dev.state.host.buffer_address(buf_id).unwrap_or(0);
             dev.state.buffer_addrs.insert(addr, rd.width, buf_id);
@@ -3250,7 +3444,7 @@ unsafe fn create_reserved_resource2_inner(
         GantryResourceDesc::Texture(tex_desc, format) => {
             let tex_id = match dev.state.host.create_reserved_texture(&tex_desc) {
                 Ok(id) => id,
-                Err(error) => return map_reserved_host_error(error),
+                Err(error) => return map_resource_host_error(error),
             };
             (ResourceHandle::Texture { id: tex_id, format }, 0)
         }
@@ -4014,8 +4208,10 @@ struct XboxCreatePlacedResourceXTrace {
 /// Public console call shape: `(this, D3D12_GPU_VIRTUAL_ADDRESS ResourceLocation,
 /// const D3D12_RESOURCE_DESC* pDesc, D3D12_RESOURCE_STATES InitialState,
 /// const D3D12_CLEAR_VALUE* pOptimizedClearValue, REFIID riid, void** ppvResource)`.
-/// Stack words are consumed through the widened [`crate::xbox_device::XboxDeviceExtensionFn`]
-/// signature; `pOptimizedClearValue` is observed only for presence.
+/// Stack words are consumed through the widened 11-word
+/// [`crate::xbox_device::XboxDeviceExtensionFn`] signature; the four trailing words are
+/// ignored and `pOptimizedClearValue` is observed only for presence.
+#[allow(clippy::too_many_arguments)]
 pub(crate) unsafe extern "win64" fn dev_xbox_create_placed_resource_x(
     this: *mut c_void,
     resource_location: usize,
@@ -4024,6 +4220,10 @@ pub(crate) unsafe extern "win64" fn dev_xbox_create_placed_resource_x(
     p_optimized_clear_value: usize,
     riid: usize,
     ppv_resource: usize,
+    _arg7: usize,
+    _arg8: usize,
+    _arg9: usize,
+    _arg10: usize,
 ) -> i32 {
     let mut trace = XboxCreatePlacedResourceXTrace {
         desc: None,
@@ -4157,6 +4357,221 @@ unsafe fn xbox_create_placed_resource_x_inner(
         &dev.state.upload_tracker,
     );
     return_com_interface(res, riid_ptr, ppv_resource)
+}
+
+struct XboxCreateCommittedResource3Trace {
+    heap_properties: Option<D3D12_HEAP_PROPERTIES>,
+    heap_flags: D3D12_HEAP_FLAGS,
+    desc: Option<D3D12_RESOURCE_DESC>,
+    layout: D3D12_BARRIER_LAYOUT,
+    clear_present: bool,
+    protected_present: bool,
+    num_castable_formats: u32,
+    riid: Option<GUID>,
+    capability_probe: bool,
+    backing: &'static str,
+}
+
+/// Console-origin device discovery slot 127 (enhanced-barrier committed-resource creation).
+///
+/// Public `CreateCommittedResource3`-style Win64 call shape:
+/// `rcx = this`, `rdx = pHeapProperties`, `r8d = HeapFlags`, `r9 = pDesc`,
+/// `[rsp+0x28] = InitialLayout`, `[rsp+0x30] = pOptimizedClearValue`,
+/// `[rsp+0x38] = pProtectedSession`, `[rsp+0x40] = NumCastableFormats`,
+/// `[rsp+0x48] = pCastableFormats`, `[rsp+0x50] = riidResource`,
+/// `[rsp+0x58] = ppvResource`. The descriptor is read only through its common 52-byte
+/// prefix (through `Flags`); the `D3D12_RESOURCE_DESC1` sampler-feedback tail is never read.
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe extern "win64" fn dev_xbox_create_committed_resource3(
+    this: *mut c_void,
+    p_heap_properties: usize,
+    heap_flags: usize,
+    p_desc: usize,
+    initial_layout: usize,
+    p_optimized_clear_value: usize,
+    p_protected_session: usize,
+    num_castable_formats: usize,
+    p_castable_formats: usize,
+    riid: usize,
+    ppv_resource: usize,
+) -> i32 {
+    let heap_flags = heap_flags as D3D12_HEAP_FLAGS;
+    let initial_layout = initial_layout as D3D12_BARRIER_LAYOUT;
+    let num_castable_formats = num_castable_formats as u32;
+    let mut trace = XboxCreateCommittedResource3Trace {
+        heap_properties: None,
+        heap_flags,
+        desc: None,
+        layout: initial_layout,
+        clear_present: p_optimized_clear_value != 0,
+        protected_present: p_protected_session != 0,
+        num_castable_formats,
+        riid: None,
+        capability_probe: false,
+        backing: "none",
+    };
+    // SAFETY: Same pointer contract as this thunk; validation happens inside the inner helper.
+    let hr = unsafe {
+        xbox_create_committed_resource3_inner(
+            this,
+            p_heap_properties as *const D3D12_HEAP_PROPERTIES,
+            heap_flags,
+            p_desc as *const D3D12_RESOURCE_DESC,
+            initial_layout,
+            p_optimized_clear_value as *const c_void,
+            p_protected_session as *mut c_void,
+            num_castable_formats,
+            p_castable_formats as *const DXGI_FORMAT,
+            riid as *const GUID,
+            ppv_resource as *mut *mut c_void,
+            &mut trace,
+        )
+    };
+    trace_xbox_create_committed_resource3(
+        this,
+        trace.heap_properties,
+        trace.heap_flags,
+        trace.desc,
+        trace.layout,
+        trace.clear_present,
+        trace.protected_present,
+        trace.num_castable_formats,
+        trace.riid.as_ref(),
+        trace.capability_probe,
+        trace.backing,
+        hr,
+    );
+    hr
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn xbox_create_committed_resource3_inner(
+    this: *mut c_void,
+    p_heap_properties: *const D3D12_HEAP_PROPERTIES,
+    heap_flags: D3D12_HEAP_FLAGS,
+    p_desc: *const D3D12_RESOURCE_DESC,
+    initial_layout: D3D12_BARRIER_LAYOUT,
+    p_optimized_clear_value: *const c_void,
+    p_protected_session: *mut c_void,
+    num_castable_formats: u32,
+    p_castable_formats: *const DXGI_FORMAT,
+    riid: *const GUID,
+    ppv_resource: *mut *mut c_void,
+    trace: &mut XboxCreateCommittedResource3Trace,
+) -> HRESULT {
+    if !ppv_resource.is_null() {
+        if (ppv_resource as usize) % align_of::<*mut c_void>() != 0 {
+            return E_INVALIDARG;
+        }
+        // SAFETY: Non-null, aligned out pointer; zeroed once before any other validation.
+        unsafe { *ppv_resource = std::ptr::null_mut() };
+    }
+    if !is_active_device(this) {
+        return E_INVALIDARG;
+    }
+    // SAFETY: `is_active_device(this)` confirmed a live registered `ID3D12Device` pointer.
+    let Some(dev) = (unsafe { ID3D12Device::from_raw(this) }) else {
+        return E_INVALIDARG;
+    };
+    if dev.state.device_origin != DeviceOrigin::Xbox {
+        return E_INVALIDARG;
+    }
+    if p_heap_properties.is_null() || p_desc.is_null() {
+        return E_INVALIDARG;
+    }
+    // SAFETY: Non-null guest heap-properties pointer; copied once with an unaligned 20-byte read.
+    let hp = unsafe { std::ptr::read_unaligned(p_heap_properties) };
+    trace.heap_properties = Some(hp);
+    // SAFETY: Non-null guest descriptor pointer; only the common 52-byte prefix is read.
+    let rd = unsafe { read_resource_desc_prefix(p_desc) };
+    trace.desc = Some(rd);
+    let memory_class = match validate_committed_heap_properties(&hp) {
+        Ok(class) => class,
+        Err(hr) => return hr,
+    };
+    if let Err(hr) = classify_committed_heap_flags(heap_flags) {
+        return hr;
+    }
+    if let Err(hr) = validate_committed_resource_shape(&rd, heap_flags, memory_class) {
+        return hr;
+    }
+    let initial_state = match validate_resource_barrier_layout(&rd, initial_layout) {
+        Ok(state) => state,
+        Err(hr) => return hr,
+    };
+    if rd.dimension == D3D12_RESOURCE_DIMENSION_BUFFER && !p_optimized_clear_value.is_null() {
+        return E_INVALIDARG;
+    }
+    if !p_protected_session.is_null() {
+        return E_NOTIMPL;
+    }
+    if num_castable_formats != 0 {
+        if p_castable_formats.is_null() {
+            return E_INVALIDARG;
+        }
+        return E_NOTIMPL;
+    }
+    let gantry_desc =
+        match d3d12_resource_desc_to_gantry_with_state(&rd, memory_class, initial_state) {
+            Ok(desc) => desc,
+            Err(hr) => return hr,
+        };
+    if ppv_resource.is_null() {
+        trace.capability_probe = true;
+        return S_FALSE;
+    }
+    // Read `riidResource` exactly once after all pointer arguments have been validated.
+    let riid_copy: Option<GUID> = if riid.is_null() {
+        None
+    } else {
+        // SAFETY: Caller passes a readable GUID when `riid` is non-null.
+        Some(unsafe { std::ptr::read_unaligned(riid) })
+    };
+    trace.riid = riid_copy;
+    let riid_ptr: *const GUID = match riid_copy.as_ref() {
+        Some(guid) => guid as *const GUID,
+        None => std::ptr::null(),
+    };
+    let (handle, gpu_address, buffer_registration) = match gantry_desc {
+        GantryResourceDesc::Buffer(buf_desc) => {
+            let buf_id = match dev.state.host.create_buffer(&buf_desc) {
+                Ok(id) => id,
+                Err(error) => return map_resource_host_error(error),
+            };
+            let addr = dev.state.host.buffer_address(buf_id).unwrap_or(0);
+            trace.backing = "buffer";
+            (
+                ResourceHandle::Buffer(buf_id),
+                addr,
+                Some((addr, rd.width, buf_id)),
+            )
+        }
+        GantryResourceDesc::Texture(tex_desc, format) => {
+            let tex_id = match dev.state.host.create_texture(&tex_desc) {
+                Ok(id) => id,
+                Err(error) => return map_resource_host_error(error),
+            };
+            trace.backing = "texture";
+            (ResourceHandle::Texture { id: tex_id, format }, 0, None)
+        }
+    };
+    let res = new_resource(
+        Arc::clone(&dev.state.host),
+        handle,
+        rd,
+        hp,
+        heap_flags,
+        memory_class,
+        gpu_address,
+        &dev.state.upload_tracker,
+    );
+    let hr = return_com_interface(res, riid_ptr, ppv_resource);
+    if hr == S_OK {
+        if let Some((addr, size, buf_id)) = buffer_registration {
+            dev.state.buffer_addrs.insert(addr, size, buf_id);
+        }
+    }
+    hr
 }
 
 /// `ID3D12Device::GetResourceAllocationInfo` (slot 25) with dual-convention sret support:

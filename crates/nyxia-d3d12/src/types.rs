@@ -589,8 +589,42 @@ pub type D3D12_HEAP_FLAGS = u32;
 pub const D3D12_HEAP_FLAG_NONE: D3D12_HEAP_FLAGS = 0;
 /// Heap is shared across adapters/processes.
 pub const D3D12_HEAP_FLAG_SHARED: D3D12_HEAP_FLAGS = 0x1;
+/// Implicit heap denies buffers.
+pub const D3D12_HEAP_FLAG_DENY_BUFFERS: D3D12_HEAP_FLAGS = 0x4;
+/// Heap is displayable; public docs restrict this to committed DEFAULT-heap 2D textures.
+pub const D3D12_HEAP_FLAG_ALLOW_DISPLAY: D3D12_HEAP_FLAGS = 0x8;
 /// Heap is shared across adapters (cross-adapter system-memory heap).
 pub const D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER: D3D12_HEAP_FLAGS = 0x20;
+/// Implicit heap denies render-target/depth-stencil textures.
+pub const D3D12_HEAP_FLAG_DENY_RT_DS_TEXTURES: D3D12_HEAP_FLAGS = 0x40;
+/// Implicit heap denies non-render-target/depth-stencil textures.
+pub const D3D12_HEAP_FLAG_DENY_NON_RT_DS_TEXTURES: D3D12_HEAP_FLAGS = 0x80;
+/// Heap requires hardware-protected resource sessions.
+pub const D3D12_HEAP_FLAG_HARDWARE_PROTECTED: D3D12_HEAP_FLAGS = 0x100;
+/// Heap supports write-watch tracking.
+pub const D3D12_HEAP_FLAG_ALLOW_WRITE_WATCH: D3D12_HEAP_FLAGS = 0x200;
+/// Heap supports shader atomics on committed resources.
+pub const D3D12_HEAP_FLAG_ALLOW_SHADER_ATOMICS: D3D12_HEAP_FLAGS = 0x400;
+/// Heap may be created non-resident.
+pub const D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT: D3D12_HEAP_FLAGS = 0x800;
+/// Heap contents need not be zeroed by the OS.
+pub const D3D12_HEAP_FLAG_CREATE_NOT_ZEROED: D3D12_HEAP_FLAGS = 0x1000;
+/// Heap uses tools manual write tracking.
+pub const D3D12_HEAP_FLAG_TOOLS_USE_MANUAL_WRITE_TRACKING: D3D12_HEAP_FLAGS = 0x2000;
+/// Alias of [`D3D12_HEAP_FLAG_NONE`]: all buffers and textures allowed.
+pub const D3D12_HEAP_FLAG_ALLOW_ALL_BUFFERS_AND_TEXTURES: D3D12_HEAP_FLAGS = 0;
+/// Alias allowing only buffers (`DENY_RT_DS_TEXTURES | DENY_NON_RT_DS_TEXTURES`).
+pub const D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS: D3D12_HEAP_FLAGS = 0xc0;
+/// Alias allowing only non-RT/DS textures (`DENY_BUFFERS | DENY_RT_DS_TEXTURES`).
+pub const D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES: D3D12_HEAP_FLAGS = 0x44;
+/// Alias allowing only RT/DS textures (`DENY_BUFFERS | DENY_NON_RT_DS_TEXTURES`).
+pub const D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES: D3D12_HEAP_FLAGS = 0x84;
+/// Union of all documented public `D3D12_HEAP_FLAGS` bits (SDK 10.0.26100.0).
+pub const D3D12_HEAP_FLAGS_DOCUMENTED_MASK: D3D12_HEAP_FLAGS = 0x3fed;
+/// Committed-resource heap flags accepted/ignored by the Xbox slot-127 handler.
+pub const D3D12_HEAP_FLAGS_ACCEPTED_MASK: D3D12_HEAP_FLAGS = 0x10cc;
+/// Documented heap flags refused with `E_NOTIMPL` by the Xbox slot-127 handler.
+pub const D3D12_HEAP_FLAGS_REFUSED_MASK: D3D12_HEAP_FLAGS = 0x2f21;
 
 /// `D3D12_HEAP_DESC`.
 #[repr(C)]
@@ -730,6 +764,119 @@ impl D3D12_RESOURCE_DESC {
             },
             layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
             flags,
+        }
+    }
+}
+
+/// `D3D12_MIP_REGION`: sampler-feedback mip region (12 bytes, align 4).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct D3D12_MIP_REGION {
+    /// Region width in texels.
+    pub width: u32,
+    /// Region height in texels.
+    pub height: u32,
+    /// Region depth in texels.
+    pub depth: u32,
+}
+
+/// `D3D12_RESOURCE_DESC1`: 64-byte extension of [`D3D12_RESOURCE_DESC`] with the
+/// `SamplerFeedbackMipRegion` tail at byte offset 52.
+///
+/// The common field prefix through `flags` occupies bytes `0..52` with the same field
+/// order and offsets as the 56-byte [`D3D12_RESOURCE_DESC`]. Nyxia's Xbox slot-127
+/// handler reads only that prefix and never reads or interprets bytes `52..64`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct D3D12_RESOURCE_DESC1 {
+    /// Resource dimension.
+    pub dimension: D3D12_RESOURCE_DIMENSION,
+    /// Alignment (0 for default).
+    pub alignment: u64,
+    /// Width in bytes (Buffer) or texels (Texture).
+    pub width: u64,
+    /// Height in texels (1 for Buffer/1D).
+    pub height: u32,
+    /// Depth or array size.
+    pub depth_or_array_size: u16,
+    /// Mip levels.
+    pub mip_levels: u16,
+    /// DXGI format.
+    pub format: DXGI_FORMAT,
+    /// Multisample settings.
+    pub sample_desc: DXGI_SAMPLE_DESC,
+    /// Texture layout.
+    pub layout: D3D12_TEXTURE_LAYOUT,
+    /// Resource flags.
+    pub flags: D3D12_RESOURCE_FLAGS,
+    /// Sampler-feedback mip region tail (offset 52..64; not consumed by Nyxia).
+    pub sampler_feedback_mip_region: D3D12_MIP_REGION,
+}
+
+impl D3D12_RESOURCE_DESC1 {
+    /// Return the 56-byte common-prefix [`D3D12_RESOURCE_DESC`] (tail excluded).
+    #[must_use]
+    pub const fn prefix(&self) -> D3D12_RESOURCE_DESC {
+        D3D12_RESOURCE_DESC {
+            dimension: self.dimension,
+            alignment: self.alignment,
+            width: self.width,
+            height: self.height,
+            depth_or_array_size: self.depth_or_array_size,
+            mip_levels: self.mip_levels,
+            format: self.format,
+            sample_desc: self.sample_desc,
+            layout: self.layout,
+            flags: self.flags,
+        }
+    }
+
+    /// Create a 2D texture `DESC1` with aligned common fields and a zeroed tail.
+    pub const fn texture_2d(
+        format: DXGI_FORMAT,
+        width: u64,
+        height: u32,
+        flags: D3D12_RESOURCE_FLAGS,
+    ) -> Self {
+        let prefix = D3D12_RESOURCE_DESC::texture_2d(format, width, height, flags);
+        Self {
+            dimension: prefix.dimension,
+            alignment: prefix.alignment,
+            width: prefix.width,
+            height: prefix.height,
+            depth_or_array_size: prefix.depth_or_array_size,
+            mip_levels: prefix.mip_levels,
+            format: prefix.format,
+            sample_desc: prefix.sample_desc,
+            layout: prefix.layout,
+            flags: prefix.flags,
+            sampler_feedback_mip_region: D3D12_MIP_REGION {
+                width: 0,
+                height: 0,
+                depth: 0,
+            },
+        }
+    }
+
+    /// Create a buffer `DESC1` with aligned common fields and a zeroed tail.
+    pub const fn buffer(size: u64, flags: D3D12_RESOURCE_FLAGS) -> Self {
+        let prefix = D3D12_RESOURCE_DESC::buffer(size, flags);
+        Self {
+            dimension: prefix.dimension,
+            alignment: prefix.alignment,
+            width: prefix.width,
+            height: prefix.height,
+            depth_or_array_size: prefix.depth_or_array_size,
+            mip_levels: prefix.mip_levels,
+            format: prefix.format,
+            sample_desc: prefix.sample_desc,
+            layout: prefix.layout,
+            flags: prefix.flags,
+            sampler_feedback_mip_region: D3D12_MIP_REGION {
+                width: 0,
+                height: 0,
+                depth: 0,
+            },
         }
     }
 }
