@@ -18,7 +18,9 @@ use gantry_host_api::resource::{
     BufferDesc, BufferUsage, Format, MemoryClass, MemoryHeapDesc, MemoryRequirements,
     ResourceState, TextureDesc, TextureUsage, TextureViewDesc,
 };
-use gantry_host_api::{DescriptorHeapId, GpuError, HostGpu, RootSignatureId, TextureViewId};
+use gantry_host_api::{
+    BufferId, DescriptorHeapId, GpuError, HostGpu, RootSignatureId, TextureId, TextureViewId,
+};
 
 use crate::allocator::new_command_allocator;
 use crate::cmdlist::{BufferAddressRegistry, new_command_list};
@@ -51,6 +53,7 @@ use crate::device_stubs::{
     dev_set_stable_power_state, dev_shader_cache_control,
 };
 use crate::dxgi::LUID;
+use crate::exports::{GuestAllocationOutcome, GuestResourceAllocator};
 use crate::fence::{FenceEventSignaler, new_fence};
 use crate::heap::{
     CpuDescriptorSlot, DESCRIPTOR_HANDLE_INCREMENT, DescriptorRegistry, HeapCpuBacking, HeapEntry,
@@ -66,7 +69,8 @@ use crate::placement::{
 };
 use crate::queue::new_command_queue;
 use crate::resource::{
-    ID3D12Resource, ResourceHandle, UploadTracker, new_reserved_resource, new_resource,
+    GuestAllocation, ID3D12Resource, ResourceHandle, UploadTracker, new_reserved_resource,
+    new_resource, new_resource_with_guest_allocation,
 };
 use crate::root_sig::{ID3D12RootSignature, NyrsRootSignature, new_root_signature};
 use crate::shader::ShaderCache;
@@ -148,10 +152,11 @@ use crate::types::{
     DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_FORMAT_R16G16B16A16_FLOAT,
     DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32G32B32A32_FLOAT,
     DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC, XBOX_CONSOLE_RESOURCE_FLAGS_MASK,
-    d3d12_barrier_layout_to_gantry, d3d12_depth_to_gantry, d3d12_raster_to_gantry,
-    d3d12_rt_blend_to_gantry, d3d12_sampler_desc2_to_gantry, d3d12_sampler_to_gantry,
-    d3d12_state_to_gantry, d3d12_topology_type_to_gantry, dxgi_format_block_info, dxgi_to_format,
-    dxgi_to_vertex_format, vertex_format_byte_size,
+    d3d12_barrier_layout_to_gantry, d3d12_committed_resource_footprint, d3d12_depth_to_gantry,
+    d3d12_guest_committed_resource_attributes, d3d12_raster_to_gantry, d3d12_rt_blend_to_gantry,
+    d3d12_sampler_desc2_to_gantry, d3d12_sampler_to_gantry, d3d12_state_to_gantry,
+    d3d12_topology_type_to_gantry, dxgi_format_block_info, dxgi_to_format, dxgi_to_vertex_format,
+    vertex_format_byte_size,
 };
 
 /// Slot-73 `ID3D12Device` vtable entry for both device origins.
@@ -615,6 +620,8 @@ pub struct DeviceState {
     pub event_signaler: Option<FenceEventSignaler>,
     /// Optional guest virtual-allocation query for `ID3D12Device3::OpenExistingHeapFromAddress`.
     pub virtual_allocation_query: Option<crate::exports::VirtualAllocationQueryCallback>,
+    /// Optional guest allocator for committed-resource creation (slots 27 and 127).
+    pub resource_allocator: Option<Arc<dyn GuestResourceAllocator>>,
     /// Origin of this device; selects Windows vs Xbox slot-48/73/78/79 semantics.
     pub device_origin: DeviceOrigin,
     /// Last Xbox-origin slot-78 `SetFrameIntervalX` period in microseconds (`0` before first call).
@@ -788,6 +795,7 @@ pub fn create_device_with_callbacks(
         host,
         event_signaler,
         virtual_allocation_query,
+        None,
         DeviceOrigin::Windows,
     )
 }
@@ -802,6 +810,7 @@ pub(crate) fn create_device_with_callbacks_and_origin(
     host: Arc<dyn HostGpu>,
     event_signaler: Option<FenceEventSignaler>,
     virtual_allocation_query: Option<crate::exports::VirtualAllocationQueryCallback>,
+    resource_allocator: Option<Arc<dyn GuestResourceAllocator>>,
     device_origin: DeviceOrigin,
 ) -> ComPtr<ID3D12Device> {
     let vtbl: &'static ID3D12DeviceVtbl = match device_origin {
@@ -818,6 +827,7 @@ pub(crate) fn create_device_with_callbacks_and_origin(
             buffer_addrs: Arc::new(BufferAddressRegistry::default()),
             event_signaler,
             virtual_allocation_query,
+            resource_allocator,
             device_origin,
             xbox_frame_interval_us: AtomicU32::new(0),
             xbox_frame_latency: AtomicU32::new(0),
@@ -3032,6 +3042,140 @@ fn map_resource_host_error(error: GpuError) -> HRESULT {
     }
 }
 
+/// Failure of committed-resource host/guest backing before any `ResourceInner` exists.
+enum CommittedBackingError {
+    /// Guest allocator failed or returned an unusable zero address.
+    OutOfMemory,
+    /// Host resource creation or fallback creation failed with the underlying error.
+    Host(GpuError),
+}
+
+fn committed_buffer_import_eligible(
+    host: &Arc<dyn HostGpu>,
+    buf_desc: &BufferDesc,
+    address: usize,
+    footprint: u64,
+) -> bool {
+    // Host memory import is backed by host-visible/upload memory in the host backend, not
+    // device-local VRAM. Only committed buffers on CPU-visible heaps (UPLOAD/READBACK)
+    // semantically expect host memory; DEFAULT/device-local buffers must keep normal
+    // device-local host allocations to preserve GPU locality and bandwidth.
+    if !buf_desc.memory.is_host_visible() {
+        return false;
+    }
+    let Some(alignment) = host.host_memory_import_alignment() else {
+        return false;
+    };
+    if alignment == 0 || address == 0 || footprint < buf_desc.size {
+        return false;
+    }
+    let Ok(address_u64) = u64::try_from(address) else {
+        return false;
+    };
+    address_u64 % alignment == 0 && footprint % alignment == 0
+}
+
+fn create_committed_buffer_with_guest(
+    host: &Arc<dyn HostGpu>,
+    allocator: Option<&Arc<dyn GuestResourceAllocator>>,
+    buf_desc: &BufferDesc,
+    footprint: u64,
+    attributes: u64,
+) -> Result<(BufferId, Option<GuestAllocation>), CommittedBackingError> {
+    let Some(allocator) = allocator else {
+        return host
+            .create_buffer(buf_desc)
+            .map(|id| (id, None))
+            .map_err(CommittedBackingError::Host);
+    };
+    let size = usize::try_from(footprint).map_err(|_| CommittedBackingError::OutOfMemory)?;
+    match allocator.allocate(size, attributes) {
+        GuestAllocationOutcome::Skipped => host
+            .create_buffer(buf_desc)
+            .map(|id| (id, None))
+            .map_err(CommittedBackingError::Host),
+        GuestAllocationOutcome::Failed => Err(CommittedBackingError::OutOfMemory),
+        GuestAllocationOutcome::Allocated(address) if address != 0 => {
+            let (host_result, imported) =
+                if committed_buffer_import_eligible(host, buf_desc, address, footprint) {
+                    let import_desc = BufferDesc {
+                        size: footprint,
+                        ..*buf_desc
+                    };
+                    // SAFETY: `address` was returned by the guest resource allocator for this
+                    // footprint-sized committed guest allocation and stays valid through the
+                    // paired free after `destroy_buffer` and device quiescence; the title
+                    // allocator hands out disjoint live ranges, `address` and `footprint` are
+                    // multiples of the host import alignment, host/device access is externally
+                    // synchronized through the resource's Map/submit lifecycle, and only
+                    // CPU-visible Upload/Readback heaps reach this import path (DEFAULT stays
+                    // on device-local host allocations).
+                    match unsafe { host.import_host_buffer(&import_desc, address) } {
+                        Ok(id) => (Ok(id), true),
+                        Err(_) => (host.create_buffer(buf_desc), false),
+                    }
+                } else {
+                    (host.create_buffer(buf_desc), false)
+                };
+            match host_result {
+                Ok(buf_id) => Ok((
+                    buf_id,
+                    Some(GuestAllocation::new(
+                        Arc::clone(allocator),
+                        address,
+                        attributes,
+                        imported,
+                    )),
+                )),
+                Err(error) => {
+                    allocator.free(address, attributes);
+                    Err(CommittedBackingError::Host(error))
+                }
+            }
+        }
+        GuestAllocationOutcome::Allocated(_) => Err(CommittedBackingError::OutOfMemory),
+    }
+}
+
+fn create_committed_texture_with_guest(
+    host: &Arc<dyn HostGpu>,
+    allocator: Option<&Arc<dyn GuestResourceAllocator>>,
+    tex_desc: &TextureDesc,
+    footprint: u64,
+    attributes: u64,
+) -> Result<(TextureId, Option<GuestAllocation>), CommittedBackingError> {
+    let tex_id = host
+        .create_texture(tex_desc)
+        .map_err(CommittedBackingError::Host)?;
+    let Some(allocator) = allocator else {
+        return Ok((tex_id, None));
+    };
+    let Ok(size) = usize::try_from(footprint) else {
+        host.destroy_texture(tex_id);
+        return Err(CommittedBackingError::OutOfMemory);
+    };
+    match allocator.allocate(size, attributes) {
+        GuestAllocationOutcome::Skipped => Ok((tex_id, None)),
+        GuestAllocationOutcome::Failed => {
+            host.destroy_texture(tex_id);
+            Err(CommittedBackingError::OutOfMemory)
+        }
+        GuestAllocationOutcome::Allocated(address) if address != 0 => Ok((
+            tex_id,
+            Some(GuestAllocation::new(
+                Arc::clone(allocator),
+                address,
+                attributes,
+                false,
+            )),
+        )),
+        GuestAllocationOutcome::Allocated(_) => {
+            host.destroy_texture(tex_id);
+            Err(CommittedBackingError::OutOfMemory)
+        }
+    }
+}
+
 fn validate_resource_barrier_layout(
     rd: &D3D12_RESOURCE_DESC,
     layout: D3D12_BARRIER_LAYOUT,
@@ -3512,25 +3656,55 @@ unsafe extern "win64" fn dev_create_committed_resource(
         Ok(d) => d,
         Err(hr) => return hr,
     };
+    let Some(footprint) = d3d12_committed_resource_footprint(&rd) else {
+        return E_OUTOFMEMORY;
+    };
+    let attributes = d3d12_guest_committed_resource_attributes(footprint);
+    let allocator = dev.state.resource_allocator.as_ref();
 
-    let (handle, gpu_address) = match gantry_desc {
+    let (handle, gpu_address, buffer_registration, guest_allocation) = match gantry_desc {
         GantryResourceDesc::Buffer(buf_desc) => {
-            let Ok(buf_id) = dev.state.host.create_buffer(&buf_desc) else {
-                return E_FAIL;
-            };
-            let addr = dev.state.host.buffer_address(buf_id).unwrap_or(0);
-            dev.state.buffer_addrs.insert(addr, rd.width, buf_id);
-            (ResourceHandle::Buffer(buf_id), addr)
+            match create_committed_buffer_with_guest(
+                &dev.state.host,
+                allocator,
+                &buf_desc,
+                footprint,
+                attributes,
+            ) {
+                Ok((buf_id, guest)) => {
+                    let addr = dev.state.host.buffer_address(buf_id).unwrap_or(0);
+                    (
+                        ResourceHandle::Buffer(buf_id),
+                        addr,
+                        Some((addr, rd.width, buf_id)),
+                        guest,
+                    )
+                }
+                Err(CommittedBackingError::OutOfMemory) => return E_OUTOFMEMORY,
+                Err(CommittedBackingError::Host(_)) => return E_FAIL,
+            }
         }
         GantryResourceDesc::Texture(tex_desc, format) => {
-            let Ok(tex_id) = dev.state.host.create_texture(&tex_desc) else {
-                return E_FAIL;
-            };
-            (ResourceHandle::Texture { id: tex_id, format }, 0)
+            match create_committed_texture_with_guest(
+                &dev.state.host,
+                allocator,
+                &tex_desc,
+                footprint,
+                attributes,
+            ) {
+                Ok((tex_id, guest)) => (
+                    ResourceHandle::Texture { id: tex_id, format },
+                    0,
+                    None,
+                    guest,
+                ),
+                Err(CommittedBackingError::OutOfMemory) => return E_OUTOFMEMORY,
+                Err(CommittedBackingError::Host(_)) => return E_FAIL,
+            }
         }
     };
 
-    let res = new_resource(
+    let res = new_resource_with_guest_allocation(
         Arc::clone(&dev.state.host),
         handle,
         rd,
@@ -3539,8 +3713,16 @@ unsafe extern "win64" fn dev_create_committed_resource(
         memory_class,
         gpu_address,
         &dev.state.upload_tracker,
+        false,
+        guest_allocation,
     );
-    return_com_interface(res, riid, pp_resource)
+    let hr = return_com_interface(res, riid, pp_resource);
+    if hr == S_OK
+        && let Some((addr, width, buf_id)) = buffer_registration
+    {
+        dev.state.buffer_addrs.insert(addr, width, buf_id);
+    }
+    hr
 }
 
 unsafe extern "win64" fn dev_create_fence(
@@ -4552,30 +4734,55 @@ unsafe fn xbox_create_committed_resource3_inner(
         Some(guid) => guid as *const GUID,
         None => std::ptr::null(),
     };
-    let (handle, gpu_address, buffer_registration) = match gantry_desc {
-        GantryResourceDesc::Buffer(buf_desc) => {
-            let buf_id = match dev.state.host.create_buffer(&buf_desc) {
-                Ok(id) => id,
-                Err(error) => return map_resource_host_error(error),
-            };
-            let addr = dev.state.host.buffer_address(buf_id).unwrap_or(0);
-            trace.backing = "buffer";
-            (
-                ResourceHandle::Buffer(buf_id),
-                addr,
-                Some((addr, rd.width, buf_id)),
-            )
-        }
+    let Some(footprint) = d3d12_committed_resource_footprint(&rd) else {
+        return E_OUTOFMEMORY;
+    };
+    let attributes = d3d12_guest_committed_resource_attributes(footprint);
+    let allocator = dev.state.resource_allocator.as_ref();
+    let (handle, gpu_address, buffer_registration, guest_allocation) = match gantry_desc {
+        GantryResourceDesc::Buffer(buf_desc) => match create_committed_buffer_with_guest(
+            &dev.state.host,
+            allocator,
+            &buf_desc,
+            footprint,
+            attributes,
+        ) {
+            Ok((buf_id, guest)) => {
+                let addr = dev.state.host.buffer_address(buf_id).unwrap_or(0);
+                trace.backing = "buffer";
+                (
+                    ResourceHandle::Buffer(buf_id),
+                    addr,
+                    Some((addr, rd.width, buf_id)),
+                    guest,
+                )
+            }
+            Err(CommittedBackingError::OutOfMemory) => return E_OUTOFMEMORY,
+            Err(CommittedBackingError::Host(error)) => return map_resource_host_error(error),
+        },
         GantryResourceDesc::Texture(tex_desc, format) => {
-            let tex_id = match dev.state.host.create_texture(&tex_desc) {
-                Ok(id) => id,
-                Err(error) => return map_resource_host_error(error),
-            };
-            trace.backing = "texture";
-            (ResourceHandle::Texture { id: tex_id, format }, 0, None)
+            match create_committed_texture_with_guest(
+                &dev.state.host,
+                allocator,
+                &tex_desc,
+                footprint,
+                attributes,
+            ) {
+                Ok((tex_id, guest)) => {
+                    trace.backing = "texture";
+                    (
+                        ResourceHandle::Texture { id: tex_id, format },
+                        0,
+                        None,
+                        guest,
+                    )
+                }
+                Err(CommittedBackingError::OutOfMemory) => return E_OUTOFMEMORY,
+                Err(CommittedBackingError::Host(error)) => return map_resource_host_error(error),
+            }
         }
     };
-    let res = new_resource(
+    let res = new_resource_with_guest_allocation(
         Arc::clone(&dev.state.host),
         handle,
         rd,
@@ -4584,6 +4791,8 @@ unsafe fn xbox_create_committed_resource3_inner(
         memory_class,
         gpu_address,
         &dev.state.upload_tracker,
+        false,
+        guest_allocation,
     );
     let hr = return_com_interface(res, riid_ptr, ppv_resource);
     if hr == S_OK {

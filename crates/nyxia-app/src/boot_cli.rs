@@ -732,6 +732,15 @@ pub(crate) fn run_boot_probe_cli<W: std::io::Write>(
     }
 }
 
+fn build_boot_d3d12_context(
+    host: Arc<dyn HostGpu>,
+    frame_sink: Arc<FrameSink>,
+    event_signaler: Option<nyxia_d3d12::EventSignalerCallback>,
+    kernel: &Arc<KernelContext>,
+) -> Arc<D3D12RuntimeContext> {
+    crate::runtime::build_d3d12_runtime_context(host, frame_sink, event_signaler, kernel)
+}
+
 fn init_d3d12_runtime(
     kernel: &Arc<KernelContext>,
     device: Option<usize>,
@@ -747,8 +756,12 @@ fn init_d3d12_runtime(
     let event_signaler = Arc::new(move |handle_val: u64| {
         let _ = kernel_for_events.set_event(handle_val);
     });
-    let d3d_ctx = D3D12RuntimeContext::new(host, Arc::new(FrameSink::new()), Some(event_signaler))
-        .with_virtual_allocation_query(crate::runtime::kernel_virtual_allocation_query(kernel));
+    let d3d_ctx = build_boot_d3d12_context(
+        host,
+        Arc::new(FrameSink::new()),
+        Some(event_signaler),
+        kernel,
+    );
     Ok((d3d_ctx, adapter_name))
 }
 
@@ -2879,6 +2892,46 @@ mod tests {
             !veh::try_claim_host_fault_log_slot(),
             "5th slot after reset should be rejected"
         );
+    }
+
+    #[test]
+    fn boot_probe_d3d12_context_wiring_installs_allocator_and_query() {
+        use gantry_host_api::mock::MockHost;
+        use nyxia_vfs::LooseDirVfs;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "nyxia-app-boot-wiring-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let vfs: Arc<dyn TitleVfs> = Arc::new(LooseDirVfs::open(&tmp).unwrap());
+        let kernel =
+            KernelContext::new(vfs, Arc::from(default_memory()), Arc::from(default_clock()));
+        let host: Arc<dyn HostGpu> = Arc::new(MockHost::new());
+        let ctx = build_boot_d3d12_context(
+            host,
+            Arc::new(FrameSink::new()),
+            Some(Arc::new(|_| {})),
+            &kernel,
+        );
+        assert!(ctx.virtual_allocation_query.is_some());
+        assert!(ctx.event_signaler.is_some());
+        let allocator = ctx
+            .resource_allocator
+            .as_ref()
+            .expect("boot-probe D3D12 context must install the guest resource allocator");
+        // No guest hooks in this synthetic context -> Adapter maps Absent to Skipped.
+        assert_eq!(
+            allocator.allocate(4096, 0x4000),
+            nyxia_d3d12::GuestAllocationOutcome::Skipped
+        );
+        allocator.free(0x1234, 0x4000);
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]

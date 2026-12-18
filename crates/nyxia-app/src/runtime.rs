@@ -2,6 +2,7 @@
 //! and built-in D3D12 + GFX10.3 homebrew demo.
 
 use std::cell::RefCell;
+use std::ffi::c_void;
 use std::fs;
 use std::mem::offset_of;
 use std::path::{Path, PathBuf};
@@ -43,7 +44,8 @@ use nyxia_d3d12::types::{
     DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC,
 };
 use nyxia_d3d12::{
-    D3D12RuntimeContext, FrameSink, GuestVirtualAllocation, VirtualAllocationQueryCallback,
+    D3D12RuntimeContext, EventSignalerCallback, FrameSink, GuestAllocationOutcome,
+    GuestResourceAllocator, GuestVirtualAllocation, VirtualAllocationQueryCallback,
     d3d12_export_table,
 };
 use nyxia_d3d12::{allocator::ID3D12CommandAllocatorVtbl, cmdlist::ID3D12GraphicsCommandListVtbl};
@@ -52,7 +54,10 @@ use nyxia_hle::pe::{
     IMAGE_NT_OPTIONAL_HDR64_MAGIC, IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ, IMAGE_SCN_MEM_WRITE,
     ImportSymbol, PeImage,
 };
-use nyxia_hle::{ExportRegistry, KernelContext, register_kernel_exports};
+use nyxia_hle::{
+    ExportRegistry, KernelContext, XMemTitleHookAllocOutcome, register_kernel_exports,
+    xmem_alloc_through_title_hooks, xmem_free_guest,
+};
 use nyxia_os::{
     AudioPlaybackStream, HostClock, HostMemory, RingBufferAudio, VirtualInput, default_clock,
     default_memory,
@@ -477,6 +482,49 @@ pub(crate) fn kernel_virtual_allocation_query(
     })
 }
 
+struct KernelGuestResourceAllocator {
+    kernel: Arc<KernelContext>,
+}
+
+impl GuestResourceAllocator for KernelGuestResourceAllocator {
+    fn allocate(&self, size: usize, attributes: u64) -> GuestAllocationOutcome {
+        match xmem_alloc_through_title_hooks(&self.kernel, size, attributes) {
+            XMemTitleHookAllocOutcome::Absent => GuestAllocationOutcome::Skipped,
+            XMemTitleHookAllocOutcome::Allocated(address) => {
+                GuestAllocationOutcome::Allocated(address)
+            }
+            XMemTitleHookAllocOutcome::Failed => GuestAllocationOutcome::Failed,
+        }
+    }
+
+    fn free(&self, address: usize, attributes: u64) {
+        xmem_free_guest(&self.kernel, address as *mut c_void, attributes);
+    }
+}
+
+/// Adapt `KernelContext`'s guest `XMem` title hooks to the `nyxia-d3d12` committed-resource
+/// allocator interface.
+pub(crate) fn kernel_guest_resource_allocator(
+    kernel: &Arc<KernelContext>,
+) -> Arc<dyn GuestResourceAllocator> {
+    Arc::new(KernelGuestResourceAllocator {
+        kernel: Arc::clone(kernel),
+    })
+}
+
+/// Build a D3D12 runtime context with both the guest virtual-allocation query and the
+/// HLE-backed committed-resource guest allocator installed.
+pub(crate) fn build_d3d12_runtime_context(
+    host: Arc<dyn HostGpu>,
+    frame_sink: Arc<FrameSink>,
+    event_signaler: Option<EventSignalerCallback>,
+    kernel: &Arc<KernelContext>,
+) -> Arc<D3D12RuntimeContext> {
+    D3D12RuntimeContext::new(host, frame_sink, event_signaler)
+        .with_virtual_allocation_query(kernel_virtual_allocation_query(kernel))
+        .with_guest_resource_allocator(kernel_guest_resource_allocator(kernel))
+}
+
 struct TempDir(PathBuf);
 
 impl TempDir {
@@ -739,12 +787,12 @@ fn run_session_inner(
         let _ = kernel_for_events.set_event(handle_val);
     });
 
-    let d3d_ctx = D3D12RuntimeContext::new(
+    let d3d_ctx = build_d3d12_runtime_context(
         Arc::clone(&host),
         Arc::clone(frame_sink),
         Some(event_signaler),
-    )
-    .with_virtual_allocation_query(kernel_virtual_allocation_query(&kernel));
+        &kernel,
+    );
 
     let _kernel_guard = KernelContext::enter(&kernel);
     let _d3d_guard = d3d_ctx.enter();
@@ -2055,8 +2103,10 @@ mod tests {
 
         let host: Arc<dyn HostGpu> = Arc::new(MockHost::new());
         let ctx = D3D12RuntimeContext::new(host, Arc::new(FrameSink::new()), None)
-            .with_virtual_allocation_query(Arc::clone(&query));
+            .with_virtual_allocation_query(Arc::clone(&query))
+            .with_guest_resource_allocator(kernel_guest_resource_allocator(&kernel));
         assert!(ctx.virtual_allocation_query.is_some());
+        assert!(ctx.resource_allocator.is_some());
         assert!(query(reserved).is_some());
     }
 
@@ -2079,12 +2129,13 @@ mod tests {
             kernel.modules().register_export(module, symbol, addr);
         }
         let k_ev = Arc::clone(&kernel);
-        let d3d_ctx = D3D12RuntimeContext::new(
+        let d3d_ctx = build_d3d12_runtime_context(
             host,
             Arc::clone(&sink),
             Some(Arc::new(move |h| {
                 let _ = k_ev.set_event(h);
             })),
+            &kernel,
         );
         let _kg = KernelContext::enter(&kernel);
         let _dg = d3d_ctx.enter();
@@ -2101,5 +2152,390 @@ mod tests {
         let frame = sink.latest_frame().expect("frame 0");
         assert_eq!(frame.width, DEMO_WIDTH);
         assert_eq!(frame.height, DEMO_HEIGHT);
+    }
+
+    // -----------------------------------------------------------------------
+    // Guest XMem committed-resource allocator adapter and wiring tests
+    // -----------------------------------------------------------------------
+
+    struct AppHookState {
+        alloc_result: usize,
+        alloc_calls: Vec<(usize, u64)>,
+        free_calls: Vec<(usize, u64)>,
+    }
+
+    thread_local! {
+        static APP_HOOK_STATE: RefCell<AppHookState> = RefCell::new(AppHookState {
+            alloc_result: 0,
+            alloc_calls: Vec::new(),
+            free_calls: Vec::new(),
+        });
+    }
+
+    unsafe extern "win64" fn app_test_alloc_hook(size: usize, attributes: u64) -> *mut c_void {
+        APP_HOOK_STATE.with(|cell| {
+            let mut state = cell.borrow_mut();
+            state.alloc_calls.push((size, attributes));
+            state.alloc_result as *mut c_void
+        })
+    }
+
+    unsafe extern "win64" fn app_test_free_hook(address: *mut c_void, attributes: u64) {
+        APP_HOOK_STATE.with(|cell| {
+            cell.borrow_mut()
+                .free_calls
+                .push((address as usize, attributes));
+        });
+    }
+
+    fn app_test_reset(alloc_result: usize) {
+        APP_HOOK_STATE.with(|cell| {
+            *cell.borrow_mut() = AppHookState {
+                alloc_result,
+                alloc_calls: Vec::new(),
+                free_calls: Vec::new(),
+            };
+        });
+    }
+
+    fn app_test_snapshot() -> (Vec<(usize, u64)>, Vec<(usize, u64)>) {
+        APP_HOOK_STATE.with(|cell| {
+            let state = cell.borrow();
+            (state.alloc_calls.clone(), state.free_calls.clone())
+        })
+    }
+
+    /// Minimal synthetic PE32+ with a data export named `__XMemAllocationHooks__`
+    /// whose 16-byte table holds the supplied synthetic host hook addresses.
+    fn build_app_hook_pe(table: (u64, u64)) -> Vec<u8> {
+        const SECTION_RVA: u32 = 0x1000;
+        const SECTION_SIZE: u32 = 0x4000;
+        const IMAGE_SIZE: u32 = SECTION_RVA + SECTION_SIZE;
+        const SECTION_FILE: usize = 0x200;
+        let mut img = vec![0u8; SECTION_FILE + SECTION_SIZE as usize];
+        img[0..2].copy_from_slice(b"MZ");
+        img[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        img[0x80..0x84].copy_from_slice(b"PE\0\0");
+        let coff = 0x84usize;
+        img[coff..coff + 2].copy_from_slice(&0x8664u16.to_le_bytes());
+        img[coff + 2..coff + 4].copy_from_slice(&1u16.to_le_bytes());
+        img[coff + 16..coff + 18].copy_from_slice(&0xF0u16.to_le_bytes());
+        img[coff + 18..coff + 20].copy_from_slice(&0x0022u16.to_le_bytes());
+        let image_base = {
+            static NEXT_IMAGE_BASE: std::sync::atomic::AtomicU64 =
+                std::sync::atomic::AtomicU64::new(0x0001_5000_0000);
+            NEXT_IMAGE_BASE.fetch_add(0x0010_0000, std::sync::atomic::Ordering::Relaxed)
+        };
+        let opt = coff + 20;
+        img[opt..opt + 2].copy_from_slice(&0x020Bu16.to_le_bytes());
+        img[opt + 24..opt + 32].copy_from_slice(&image_base.to_le_bytes());
+        img[opt + 32..opt + 36].copy_from_slice(&0x1000u32.to_le_bytes());
+        img[opt + 36..opt + 40].copy_from_slice(&0x200u32.to_le_bytes());
+        img[opt + 56..opt + 60].copy_from_slice(&IMAGE_SIZE.to_le_bytes());
+        img[opt + 60..opt + 64].copy_from_slice(&0x200u32.to_le_bytes());
+        img[opt + 68..opt + 70].copy_from_slice(&3u16.to_le_bytes());
+        img[opt + 108..opt + 112].copy_from_slice(&16u32.to_le_bytes());
+        let sec = opt + 0xF0;
+        img[sec..sec + 8].copy_from_slice(b".rdata\0\0");
+        img[sec + 8..sec + 12].copy_from_slice(&SECTION_SIZE.to_le_bytes());
+        img[sec + 12..sec + 16].copy_from_slice(&SECTION_RVA.to_le_bytes());
+        img[sec + 16..sec + 20].copy_from_slice(&SECTION_SIZE.to_le_bytes());
+        img[sec + 20..sec + 24].copy_from_slice(&(SECTION_FILE as u32).to_le_bytes());
+        img[sec + 36..sec + 40]
+            .copy_from_slice(&(IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE).to_le_bytes());
+
+        let rva_to_file = |rva: u32| SECTION_FILE + (rva - SECTION_RVA) as usize;
+        let export_rva = 0x1100u32;
+        let table_rva = 0x1200u32;
+        let dir = opt + 112;
+        img[dir..dir + 4].copy_from_slice(&export_rva.to_le_bytes());
+        img[dir + 4..dir + 8].copy_from_slice(&0x100u32.to_le_bytes());
+        let e = rva_to_file(export_rva);
+        img[e + 12..e + 16].copy_from_slice(&0x11C0u32.to_le_bytes());
+        img[e + 16..e + 20].copy_from_slice(&1u32.to_le_bytes());
+        img[e + 20..e + 24].copy_from_slice(&1u32.to_le_bytes());
+        img[e + 24..e + 28].copy_from_slice(&1u32.to_le_bytes());
+        img[e + 28..e + 32].copy_from_slice(&0x1128u32.to_le_bytes());
+        img[e + 32..e + 36].copy_from_slice(&0x112C_u32.to_le_bytes());
+        img[e + 36..e + 40].copy_from_slice(&0x1130u32.to_le_bytes());
+        let name_off = rva_to_file(0x1140);
+        let name = b"__XMemAllocationHooks__";
+        img[name_off..name_off + name.len()].copy_from_slice(name);
+        img[name_off + name.len()] = 0;
+        let funcs = rva_to_file(0x1128);
+        img[funcs..funcs + 4].copy_from_slice(&table_rva.to_le_bytes());
+        let names = rva_to_file(0x112C);
+        img[names..names + 4].copy_from_slice(&0x1140u32.to_le_bytes());
+        let ords = rva_to_file(0x1130);
+        img[ords..ords + 2].copy_from_slice(&0u16.to_le_bytes());
+        let dll_off = rva_to_file(0x11C0);
+        let dll = b"synthetic-app.dll\0";
+        img[dll_off..dll_off + dll.len()].copy_from_slice(dll);
+        let table_off = rva_to_file(table_rva);
+        img[table_off..table_off + 8].copy_from_slice(&table.0.to_le_bytes());
+        img[table_off + 8..table_off + 16].copy_from_slice(&table.1.to_le_bytes());
+        img
+    }
+
+    #[test]
+    fn guest_resource_allocator_adapter_maps_hle_outcomes() {
+        let tmp = TempDir::new("adapter-map").unwrap();
+        fs::write(
+            tmp.path().join("hookmod.exe"),
+            build_app_hook_pe((
+                app_test_alloc_hook as *const () as usize as u64,
+                app_test_free_hook as *const () as usize as u64,
+            )),
+        )
+        .unwrap();
+        let vfs: Arc<dyn TitleVfs> = Arc::new(LooseDirVfs::open(tmp.path()).unwrap());
+        let mem: Arc<dyn HostMemory> = Arc::from(default_memory());
+        let clock: Arc<dyn HostClock> = Arc::from(default_clock());
+        let kernel = KernelContext::new(vfs, mem, clock);
+        let _kg = KernelContext::enter(&kernel);
+        app_test_reset(0);
+
+        let adapter = kernel_guest_resource_allocator(&kernel);
+        // No modules loaded -> no hooks resolved -> Absent maps to Skipped; free is a no-op.
+        assert_eq!(
+            adapter.allocate(4096, 0x4000),
+            GuestAllocationOutcome::Skipped
+        );
+        adapter.free(0x1234_5678, 0x4000);
+        let (allocs, frees) = app_test_snapshot();
+        assert!(allocs.is_empty());
+        assert!(frees.is_empty());
+
+        // SAFETY: fixture module has no code entry, imports, or TLS callbacks.
+        let _loaded = unsafe { kernel.load_module("hookmod.exe", None) }.unwrap();
+
+        let guest_ptr = 0x0000_0000_6600_0000usize;
+        app_test_reset(guest_ptr);
+        assert_eq!(
+            adapter.allocate(4096, 0x0080_4000),
+            GuestAllocationOutcome::Allocated(guest_ptr)
+        );
+        adapter.free(guest_ptr, 0x0080_4000);
+        let (allocs, frees) = app_test_snapshot();
+        assert_eq!(allocs, vec![(4096, 0x0080_4000)]);
+        assert_eq!(frees, vec![(guest_ptr, 0x0080_4000)]);
+
+        // Null hook return maps to Failed and is not followed by a free.
+        app_test_reset(0);
+        assert_eq!(
+            adapter.allocate(8192, 0x4000),
+            GuestAllocationOutcome::Failed
+        );
+        let (allocs, frees) = app_test_snapshot();
+        assert_eq!(allocs, vec![(8192, 0x4000)]);
+        assert!(frees.is_empty());
+
+        // Unload removes the hook pair -> Skipped without invoking stale callbacks.
+        // SAFETY: synthetic fixture has no callbacks.
+        unsafe { kernel.unload_modules() };
+        app_test_reset(0x0000_0000_6700_0000);
+        assert_eq!(
+            adapter.allocate(4096, 0x4000),
+            GuestAllocationOutcome::Skipped
+        );
+        let (allocs, frees) = app_test_snapshot();
+        assert!(allocs.is_empty());
+        assert!(frees.is_empty());
+    }
+
+    #[test]
+    fn d3d_context_builder_composes_and_committed_resource_calls_title_hooks() {
+        let tmp = TempDir::new("app-hooks-d3d").unwrap();
+        fs::write(
+            tmp.path().join("title.exe"),
+            build_app_hook_pe((
+                app_test_alloc_hook as *const () as usize as u64,
+                app_test_free_hook as *const () as usize as u64,
+            )),
+        )
+        .unwrap();
+        let vfs: Arc<dyn TitleVfs> = Arc::new(LooseDirVfs::open(tmp.path()).unwrap());
+        let mem: Arc<dyn HostMemory> = Arc::from(default_memory());
+        let clock: Arc<dyn HostClock> = Arc::from(default_clock());
+        let kernel = KernelContext::new(vfs, mem, clock);
+        let _kg = KernelContext::enter(&kernel);
+
+        let query = kernel_virtual_allocation_query(&kernel);
+        let adapter = kernel_guest_resource_allocator(&kernel);
+        let host: Arc<dyn HostGpu> = Arc::new(gantry_host_api::mock::MockHost::new());
+        let event: EventSignalerCallback = Arc::new(|_| {});
+
+        // Builders compose in either order and preserve every field.
+        let ctx_a = D3D12RuntimeContext::new(
+            Arc::clone(&host),
+            Arc::new(FrameSink::new()),
+            Some(Arc::clone(&event)),
+        )
+        .with_virtual_allocation_query(Arc::clone(&query))
+        .with_guest_resource_allocator(Arc::clone(&adapter));
+        assert!(ctx_a.virtual_allocation_query.is_some());
+        assert!(ctx_a.resource_allocator.is_some());
+        assert!(ctx_a.event_signaler.is_some());
+        assert!(Arc::ptr_eq(&ctx_a.host, &host));
+        let ctx_b = D3D12RuntimeContext::new(
+            Arc::clone(&host),
+            Arc::new(FrameSink::new()),
+            Some(Arc::clone(&event)),
+        )
+        .with_guest_resource_allocator(Arc::clone(&adapter))
+        .with_virtual_allocation_query(Arc::clone(&query));
+        assert!(ctx_b.virtual_allocation_query.is_some());
+        assert!(ctx_b.resource_allocator.is_some());
+        assert!(ctx_b.event_signaler.is_some());
+        assert!(Arc::ptr_eq(&ctx_b.host, &host));
+
+        // Helper used by runtime/boot-probe installs both callbacks.
+        let d3d_ctx = build_d3d12_runtime_context(
+            Arc::clone(&host),
+            Arc::new(FrameSink::new()),
+            Some(Arc::clone(&event)),
+            &kernel,
+        );
+        assert!(d3d_ctx.virtual_allocation_query.is_some());
+        assert!(d3d_ctx.resource_allocator.is_some());
+        assert!(d3d_ctx.event_signaler.is_some());
+
+        // Load synthetic title hook table and create a device through the built context.
+        // SAFETY: fixture module has no code entry, imports, or TLS callbacks.
+        let _title = unsafe { kernel.load_module("title.exe", None) }.unwrap();
+        let hook_ptr = 0x0000_0000_7700_0000usize;
+        app_test_reset(hook_ptr);
+
+        let _dg = d3d_ctx.enter();
+        let mut dev_ptr: *mut c_void = std::ptr::null_mut();
+        // SAFETY: static synthetic IID and writable out pointer under active context.
+        let dev_hr = unsafe {
+            nyxia_d3d12::win64_d3d12_create_device(
+                std::ptr::null_mut(),
+                0xB000,
+                &nyxia_d3d12::com::IID_ID3D12DEVICE,
+                &mut dev_ptr,
+            )
+        };
+        assert_eq!(dev_hr, 0);
+        assert!(!dev_ptr.is_null());
+
+        type AppSlot27Fn = unsafe extern "win64" fn(
+            *mut c_void,
+            *const nyxia_d3d12::types::D3D12_HEAP_PROPERTIES,
+            u32,
+            *const nyxia_d3d12::types::D3D12_RESOURCE_DESC,
+            u32,
+            *const c_void,
+            *const nyxia_d3d12::com::GUID,
+            *mut *mut c_void,
+        ) -> i32;
+        let vtbl = unsafe { *(dev_ptr as *const *const usize) };
+        let raw_slot27 = unsafe { *vtbl.add(27) };
+        let slot27: AppSlot27Fn = unsafe { std::mem::transmute(raw_slot27) };
+        let hp = nyxia_d3d12::types::D3D12_HEAP_PROPERTIES::new(
+            nyxia_d3d12::types::D3D12_HEAP_TYPE_UPLOAD,
+        );
+        let desc = nyxia_d3d12::types::D3D12_RESOURCE_DESC::buffer(4096, 0);
+        let mut res: *mut c_void = std::ptr::null_mut();
+        // SAFETY: synthetic committed buffer request with valid stack descriptors/out.
+        let hr = unsafe {
+            slot27(
+                dev_ptr,
+                &hp,
+                0,
+                &desc,
+                0,
+                std::ptr::null(),
+                &nyxia_d3d12::com::IID_ID3D12RESOURCE,
+                &mut res,
+            )
+        };
+        assert_eq!(hr, 0);
+        assert!(!res.is_null());
+        let attrs = nyxia_d3d12::types::d3d12_guest_committed_resource_attributes(65_536);
+        assert_eq!(attrs, (128u64 << 16) | 0x4000);
+        let (allocs, frees) = app_test_snapshot();
+        assert_eq!(allocs, vec![(65_536, attrs)]);
+        assert!(frees.is_empty());
+
+        // Final release invokes the title free hook once with identical pointer/attrs.
+        let unk = unsafe { *(res as *const *const nyxia_d3d12::com::IUnknownVtbl) };
+        let release = unsafe { (*unk).release };
+        assert_eq!(unsafe { release(res) }, 0);
+        let (_allocs, frees) = app_test_snapshot();
+        assert_eq!(frees, vec![(hook_ptr, attrs)]);
+
+        let dev_unk = unsafe { *(dev_ptr as *const *const nyxia_d3d12::com::IUnknownVtbl) };
+        let release_dev = unsafe { (*dev_unk).release };
+        assert_eq!(unsafe { release_dev(dev_ptr) }, 0);
+        drop(_dg);
+
+        // Title without hooks: adapter returns Skipped and existing host path succeeds
+        // without touching any hook callback.
+        let tmp_plain = TempDir::new("app-no-hooks").unwrap();
+        let vfs_plain: Arc<dyn TitleVfs> = Arc::new(LooseDirVfs::open(tmp_plain.path()).unwrap());
+        let kernel_plain = KernelContext::new(
+            vfs_plain,
+            Arc::from(default_memory()),
+            Arc::from(default_clock()),
+        );
+        let _kg_plain = KernelContext::enter(&kernel_plain);
+        let plain_adapter = kernel_guest_resource_allocator(&kernel_plain);
+        assert_eq!(
+            plain_adapter.allocate(4096, 0x4000),
+            GuestAllocationOutcome::Skipped
+        );
+        let plain_ctx = build_d3d12_runtime_context(
+            Arc::new(gantry_host_api::mock::MockHost::new()),
+            Arc::new(FrameSink::new()),
+            None,
+            &kernel_plain,
+        );
+        let _dg_plain = plain_ctx.enter();
+        let mut plain_dev: *mut c_void = std::ptr::null_mut();
+        // SAFETY: static synthetic IID and writable out pointer under active context.
+        let dev_hr = unsafe {
+            nyxia_d3d12::win64_d3d12_create_device(
+                std::ptr::null_mut(),
+                0xB000,
+                &nyxia_d3d12::com::IID_ID3D12DEVICE,
+                &mut plain_dev,
+            )
+        };
+        assert_eq!(dev_hr, 0);
+        let vtbl = unsafe { *(plain_dev as *const *const usize) };
+        let raw_slot27 = unsafe { *vtbl.add(27) };
+        let slot27: AppSlot27Fn = unsafe { std::mem::transmute(raw_slot27) };
+        let mut plain_res: *mut c_void = std::ptr::null_mut();
+        // SAFETY: synthetic committed buffer request with valid stack descriptors/out.
+        let hr = unsafe {
+            slot27(
+                plain_dev,
+                &hp,
+                0,
+                &desc,
+                0,
+                std::ptr::null(),
+                &nyxia_d3d12::com::IID_ID3D12RESOURCE,
+                &mut plain_res,
+            )
+        };
+        assert_eq!(hr, 0);
+        assert!(!plain_res.is_null());
+        let (allocs_after, frees_after) = app_test_snapshot();
+        assert_eq!(allocs_after, vec![(65_536, attrs)]);
+        assert_eq!(frees_after, vec![(hook_ptr, attrs)]);
+        let plain_unk = unsafe { *(plain_res as *const *const nyxia_d3d12::com::IUnknownVtbl) };
+        let release_plain = unsafe { (*plain_unk).release };
+        assert_eq!(unsafe { release_plain(plain_res) }, 0);
+        let dev_unk = unsafe { *(plain_dev as *const *const nyxia_d3d12::com::IUnknownVtbl) };
+        let release_dev = unsafe { (*dev_unk).release };
+        assert_eq!(unsafe { release_dev(plain_dev) }, 0);
+        // No-hook title left hook callback logs untouched.
+        let (allocs_final, frees_final) = app_test_snapshot();
+        assert_eq!(allocs_final, allocs_after);
+        assert_eq!(frees_final, frees_after);
+        app_test_reset(0);
     }
 }

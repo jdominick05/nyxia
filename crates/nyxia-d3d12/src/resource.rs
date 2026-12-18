@@ -1,6 +1,7 @@
 //! `ID3D12Resource` COM object and sound `Map`/`Unmap` shadow-buffer staging.
 
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use gantry_host_api::resource::{Format, MemoryClass};
@@ -11,6 +12,7 @@ use crate::com::{
     IID_ID3D12DEVICE_CHILD, IID_ID3D12OBJECT, IID_ID3D12PAGEABLE, IID_ID3D12RESOURCE, IUnknownVtbl,
     S_OK, unknown_vtbl,
 };
+use crate::exports::GuestResourceAllocator;
 use crate::types::{
     D3D12_GPU_VIRTUAL_ADDRESS, D3D12_HEAP_FLAGS, D3D12_HEAP_PROPERTIES, D3D12_RANGE,
     D3D12_RESOURCE_DESC,
@@ -35,6 +37,37 @@ struct ShadowBuffer {
     map_count: u32,
 }
 
+/// Owned guest allocation paired with the allocator that produced it.
+///
+/// Constructed only for a non-zero successful [`GuestResourceAllocator::allocate`] result
+/// and freed exactly once when its owning [`ResourceInner`] drops.
+pub(crate) struct GuestAllocation {
+    allocator: Arc<dyn GuestResourceAllocator>,
+    address: usize,
+    attributes: u64,
+    imported: bool,
+}
+
+impl GuestAllocation {
+    pub(crate) fn new(
+        allocator: Arc<dyn GuestResourceAllocator>,
+        address: usize,
+        attributes: u64,
+        imported: bool,
+    ) -> Self {
+        Self {
+            allocator,
+            address,
+            attributes,
+            imported,
+        }
+    }
+
+    fn free(self) {
+        self.allocator.free(self.address, self.attributes);
+    }
+}
+
 /// Shared inner resource state so `ID3D12CommandQueue::ExecuteCommandLists` can
 /// flush any persistently-mapped Upload buffers before `HostGpu::submit`.
 pub struct ResourceInner {
@@ -57,15 +90,29 @@ pub struct ResourceInner {
     pub reserved: bool,
     /// Safe heap-allocated shadow buffer for `Map`/`Unmap` (no lifetime-transmutation UB).
     shadow: Mutex<Option<ShadowBuffer>>,
+    /// Active direct-map count for a zero-copy imported buffer.
+    imported_map_count: AtomicU32,
+    /// Optional guest allocation retained for exact-once release on drop.
+    guest_allocation: Option<GuestAllocation>,
 }
 
 impl ResourceInner {
+    fn is_imported(&self) -> bool {
+        self.guest_allocation
+            .as_ref()
+            .is_some_and(|allocation| allocation.imported)
+    }
+
     /// Flush shadow buffer contents to the host Upload buffer if mapped.
     pub fn flush_upload_if_mapped(&self) -> GpuResult<()> {
         let ResourceHandle::Buffer(buf_id) = self.handle else {
             return Ok(());
         };
         if self.memory_class != MemoryClass::Upload {
+            return Ok(());
+        }
+        if self.is_imported() {
+            // Imported Upload memory is coherent; direct Map writes need no staging copy.
             return Ok(());
         }
         let guard = self.shadow.lock().unwrap_or_else(|p| p.into_inner());
@@ -91,6 +138,21 @@ impl ResourceInner {
         };
         if !self.memory_class.is_host_visible() {
             return E_INVALIDARG;
+        }
+        if self.is_imported() {
+            let Some(allocation) = self.guest_allocation.as_ref() else {
+                return E_FAIL;
+            };
+            if allocation.address == 0 {
+                return E_FAIL;
+            }
+            self.imported_map_count.fetch_add(1, Ordering::AcqRel);
+            if !pp_data.is_null() {
+                // SAFETY: the guest allocation range is committed and CPU-accessible for its
+                // lifetime; caller receives a writable pointer into that imported range.
+                unsafe { *pp_data = allocation.address as *mut c_void };
+            }
+            return S_OK;
         }
         let size = self.desc.width;
         let mut guard = self.shadow.lock().unwrap_or_else(|p| p.into_inner());
@@ -124,6 +186,14 @@ impl ResourceInner {
         if !self.memory_class.is_host_visible() {
             return;
         }
+        if self.is_imported() {
+            let _ =
+                self.imported_map_count
+                    .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+                        count.checked_sub(1)
+                    });
+            return;
+        }
         let mut guard = self.shadow.lock().unwrap_or_else(|p| p.into_inner());
         let Some(shadow) = guard.as_mut() else {
             return;
@@ -145,8 +215,30 @@ impl ResourceInner {
 impl Drop for ResourceInner {
     fn drop(&mut self) {
         match self.handle {
-            ResourceHandle::Buffer(id) => self.host.destroy_buffer(id),
-            ResourceHandle::Texture { id, .. } => self.host.destroy_texture(id),
+            ResourceHandle::Buffer(id) => {
+                if self.is_imported() {
+                    // The imported host range must stay valid through `destroy_buffer` and
+                    // every GPU submission that could access it; conservatively quiesce the
+                    // device first and skip both teardown steps on wait failure.
+                    if self.host.wait_idle().is_ok() {
+                        self.host.destroy_buffer(id);
+                        if let Some(allocation) = self.guest_allocation.take() {
+                            allocation.free();
+                        }
+                    }
+                } else {
+                    self.host.destroy_buffer(id);
+                    if let Some(allocation) = self.guest_allocation.take() {
+                        allocation.free();
+                    }
+                }
+            }
+            ResourceHandle::Texture { id, .. } => {
+                self.host.destroy_texture(id);
+                if let Some(allocation) = self.guest_allocation.take() {
+                    allocation.free();
+                }
+            }
         }
     }
 }
@@ -282,6 +374,7 @@ pub fn new_resource(
         gpu_address,
         upload_tracker,
         false,
+        None,
     )
 }
 
@@ -309,6 +402,35 @@ pub fn new_reserved_resource(
         gpu_address,
         upload_tracker,
         true,
+        None,
+    )
+}
+
+/// Create an `ID3D12Resource` COM object that also owns an optional guest allocation.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn new_resource_with_guest_allocation(
+    host: Arc<dyn HostGpu>,
+    handle: ResourceHandle,
+    desc: D3D12_RESOURCE_DESC,
+    heap_props: D3D12_HEAP_PROPERTIES,
+    heap_flags: D3D12_HEAP_FLAGS,
+    memory_class: MemoryClass,
+    gpu_address: D3D12_GPU_VIRTUAL_ADDRESS,
+    upload_tracker: &UploadTracker,
+    reserved: bool,
+    guest_allocation: Option<GuestAllocation>,
+) -> ComPtr<ID3D12Resource> {
+    new_resource_inner(
+        host,
+        handle,
+        desc,
+        heap_props,
+        heap_flags,
+        memory_class,
+        gpu_address,
+        upload_tracker,
+        reserved,
+        guest_allocation,
     )
 }
 
@@ -323,6 +445,7 @@ fn new_resource_inner(
     gpu_address: D3D12_GPU_VIRTUAL_ADDRESS,
     upload_tracker: &UploadTracker,
     reserved: bool,
+    guest_allocation: Option<GuestAllocation>,
 ) -> ComPtr<ID3D12Resource> {
     let inner = Arc::new(ResourceInner {
         host,
@@ -334,6 +457,8 @@ fn new_resource_inner(
         gpu_address,
         reserved,
         shadow: Mutex::new(None),
+        imported_map_count: AtomicU32::new(0),
+        guest_allocation,
     });
     upload_tracker.register(&inner);
     ComObject::new(&RESOURCE_VTBL, ResourceState { inner })

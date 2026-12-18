@@ -296,6 +296,61 @@ impl ModuleManager {
             .collect()
     }
 
+    /// Resolve a pair of `u64` values from a non-forwarded exported data table
+    /// (such as the public `__XMemAllocationHooks__` pair) in a loaded guest module.
+    ///
+    /// The primary executable is checked first, then loaded guest modules in deterministic
+    /// `load_order` (skipping the primary duplicate). Returns `None` when no module exports
+    /// the symbol, when the first matching export is forwarded or at RVA zero, when the
+    /// 16-byte table does not fit inside `SizeOfImage`, or on address overflow. The table
+    /// is read with unaligned loads while the module record pins its mapped image under
+    /// the state lock; no guest code runs while the lock is held.
+    #[must_use]
+    pub fn guest_export_table_pair(&self, symbol: &str) -> Option<(u64, u64)> {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut candidate_names: Vec<&str> = Vec::with_capacity(guard.load_order.len() + 1);
+        if let Some(primary) = guard.primary_module.as_deref() {
+            candidate_names.push(primary);
+        }
+        for name in &guard.load_order {
+            if guard.primary_module.as_deref() != Some(name.as_str()) {
+                candidate_names.push(name.as_str());
+            }
+        }
+        for module_name in candidate_names {
+            let Some(rec) = guard.modules.get(module_name) else {
+                continue;
+            };
+            let Some(dir) = rec.image.pe().exports.as_ref() else {
+                continue;
+            };
+            let Some(sym) = dir
+                .symbols
+                .iter()
+                .find(|s| s.name.as_deref() == Some(symbol))
+            else {
+                continue;
+            };
+            if sym.forwarder.is_some() || sym.rva == 0 {
+                return None;
+            }
+            let rva = sym.rva as usize;
+            let end = rva.checked_add(16)?;
+            if end > rec.image.image_size() {
+                return None;
+            }
+            let table = rec.image.base().checked_add(rva)?;
+            // SAFETY: `rva + 16 <= image_size` and the module record keeps the mapped image
+            // alive for the duration of `guard`; the table is read with unaligned loads per
+            // the PE data layout.
+            let first = unsafe { std::ptr::read_unaligned((table as *const u8).cast::<u64>()) };
+            let second =
+                unsafe { std::ptr::read_unaligned((table as *const u8).add(8).cast::<u64>()) };
+            return Some((first, second));
+        }
+        None
+    }
+
     /// Return the canonical module name for a loaded guest `HMODULE` or synthetic host HLE handle.
     #[must_use]
     pub fn module_name_for_handle(&self, h_module: usize) -> Option<String> {

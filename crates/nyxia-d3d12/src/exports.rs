@@ -49,6 +49,28 @@ pub struct GuestVirtualAllocation {
 pub type VirtualAllocationQueryCallback =
     Arc<dyn Fn(usize) -> Option<GuestVirtualAllocation> + Send + Sync>;
 
+/// Outcome of requesting guest memory for a committed D3D12 resource.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuestAllocationOutcome {
+    /// No title guest allocator hooks are active; retain existing host-only behavior.
+    Skipped,
+    /// Guest allocation succeeded at the non-zero guest address.
+    Allocated(usize),
+    /// The title allocator failed the request; committed creation returns `E_OUTOFMEMORY`.
+    Failed,
+}
+
+/// Paired guest allocation and free callbacks for committed D3D12 resources.
+///
+/// A single object owns both directions so a successful [`Self::allocate`] is always
+/// paired with exactly one [`Self::free`] carrying the same address and attributes.
+pub trait GuestResourceAllocator: Send + Sync {
+    /// Request a guest allocation of `size` bytes with guest XMem `attributes`.
+    fn allocate(&self, size: usize, attributes: u64) -> GuestAllocationOutcome;
+    /// Release a previously allocated guest address with the same attributes.
+    fn free(&self, address: usize, attributes: u64);
+}
+
 /// Active D3D12/DXGI runtime state bound during guest PE32+ execution.
 pub struct D3D12RuntimeContext {
     /// Host GPU backend (`VkHost` or `MockHost`).
@@ -59,6 +81,8 @@ pub struct D3D12RuntimeContext {
     pub event_signaler: Option<EventSignalerCallback>,
     /// Optional guest virtual-allocation query used by `OpenExistingHeapFromAddress`.
     pub virtual_allocation_query: Option<VirtualAllocationQueryCallback>,
+    /// Optional guest allocator used by committed-resource creation (slots 27 and 127).
+    pub resource_allocator: Option<Arc<dyn GuestResourceAllocator>>,
 }
 
 thread_local! {
@@ -98,11 +122,12 @@ impl D3D12RuntimeContext {
             frame_sink,
             event_signaler,
             virtual_allocation_query: None,
+            resource_allocator: None,
         })
     }
 
-    /// Return a new context sharing this context's host, frame sink, and event signaler
-    /// with `query` installed. Call before `enter()`.
+    /// Return a new context sharing this context's host, frame sink, event signaler, and
+    /// resource allocator with `query` installed. Call before `enter()`.
     #[must_use]
     pub fn with_virtual_allocation_query(
         self: Arc<Self>,
@@ -113,6 +138,23 @@ impl D3D12RuntimeContext {
             frame_sink: Arc::clone(&self.frame_sink),
             event_signaler: self.event_signaler.clone(),
             virtual_allocation_query: Some(query),
+            resource_allocator: self.resource_allocator.clone(),
+        })
+    }
+
+    /// Return a new context sharing this context's host, frame sink, event signaler, and
+    /// virtual-allocation query with `allocator` installed. Call before `enter()`.
+    #[must_use]
+    pub fn with_guest_resource_allocator(
+        self: Arc<Self>,
+        allocator: Arc<dyn GuestResourceAllocator>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            host: Arc::clone(&self.host),
+            frame_sink: Arc::clone(&self.frame_sink),
+            event_signaler: self.event_signaler.clone(),
+            virtual_allocation_query: self.virtual_allocation_query.clone(),
+            resource_allocator: Some(allocator),
         })
     }
 
@@ -165,6 +207,7 @@ fn create_runtime_device(
         Arc::clone(&ctx.host),
         fence_signaler,
         ctx.virtual_allocation_query.clone(),
+        ctx.resource_allocator.clone(),
         device_origin,
     )
 }
