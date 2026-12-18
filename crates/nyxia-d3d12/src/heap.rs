@@ -2,7 +2,8 @@
 
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::mem::{align_of, size_of};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 
 use gantry_host_api::descriptor::Descriptor;
@@ -10,24 +11,55 @@ use gantry_host_api::resource::{Format, MemoryClass};
 use gantry_host_api::{DescriptorHeapId, HeapId, HostGpu, TextureId, TextureViewId};
 
 use crate::com::{
-    ComImpl, ComObject, ComPtr, E_NOTIMPL, GUID, HRESULT, IID_ID3D12DESCRIPTOR_HEAP,
+    ComImpl, ComObject, ComPtr, E_NOTIMPL, E_OUTOFMEMORY, GUID, HRESULT, IID_ID3D12DESCRIPTOR_HEAP,
     IID_ID3D12DEVICE_CHILD, IID_ID3D12HEAP, IID_ID3D12OBJECT, IID_ID3D12PAGEABLE, IUnknownVtbl,
     S_OK, unknown_vtbl,
 };
 use crate::types::{
     D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_DESCRIPTOR_HEAP_DESC,
-    D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, D3D12_GPU_DESCRIPTOR_HANDLE, D3D12_HEAP_DESC,
+    D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+    D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, D3D12_GPU_DESCRIPTOR_HANDLE, D3D12_HEAP_DESC,
 };
 
 /// Fixed descriptor handle increment size (32 bytes per slot).
 pub const DESCRIPTOR_HANDLE_INCREMENT: usize = 32;
 
-/// Encode `(heap_id, slot)` into a non-null `D3D12_CPU_DESCRIPTOR_HANDLE`.
-#[inline]
-pub const fn encode_cpu_handle(heap_id: u32, slot: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
-    D3D12_CPU_DESCRIPTOR_HANDLE {
-        ptr: ((heap_id as usize) << 32) | ((slot as usize) * DESCRIPTOR_HANDLE_INCREMENT),
-    }
+/// Maximum descriptor count that keeps the largest GPU handle slot offset
+/// `(count - 1) * 32` within the low 32 bits of the encoded GPU handle.
+pub const MAX_DESCRIPTOR_HEAP_DESCRIPTORS: u32 = 1 << 27;
+
+/// One CPU-addressable 32-byte descriptor slot in a heap's backing storage.
+///
+/// Host code never reads or interprets these bytes. The storage exists so a public
+/// `D3D12_CPU_DESCRIPTOR_HANDLE` value is a real, aligned, CPU-accessible address.
+#[repr(C, align(32))]
+pub(crate) struct CpuDescriptorSlotStorage {
+    bytes: [u8; DESCRIPTOR_HANDLE_INCREMENT],
+}
+
+const _: () = assert!(
+    size_of::<CpuDescriptorSlotStorage>() == DESCRIPTOR_HANDLE_INCREMENT
+        && align_of::<CpuDescriptorSlotStorage>() == DESCRIPTOR_HANDLE_INCREMENT
+);
+
+/// Fallibly allocate CPU-addressable descriptor backing and its CPU-side mirror.
+///
+/// Both allocations use `try_reserve_exact`; capacity failure maps to `E_OUTOFMEMORY`.
+pub(crate) fn try_alloc_descriptor_heap_storage(
+    count: u32,
+) -> Result<(Box<[CpuDescriptorSlotStorage]>, Vec<CpuDescriptorSlot>), HRESULT> {
+    let count = count as usize;
+    let mut storage = Vec::new();
+    storage
+        .try_reserve_exact(count)
+        .map_err(|_| E_OUTOFMEMORY)?;
+    storage.resize_with(count, || CpuDescriptorSlotStorage {
+        bytes: [0u8; DESCRIPTOR_HANDLE_INCREMENT],
+    });
+    let mut mirror = Vec::new();
+    mirror.try_reserve_exact(count).map_err(|_| E_OUTOFMEMORY)?;
+    mirror.resize(count, CpuDescriptorSlot::Empty);
+    Ok((storage.into_boxed_slice(), mirror))
 }
 
 /// Encode `(heap_id, slot)` into a `D3D12_GPU_DESCRIPTOR_HANDLE`.
@@ -38,32 +70,26 @@ pub const fn encode_gpu_handle(heap_id: u32, slot: u32) -> D3D12_GPU_DESCRIPTOR_
     }
 }
 
-/// Decode `(heap_id, slot)` from a `D3D12_CPU_DESCRIPTOR_HANDLE`.
-#[inline]
-pub const fn decode_cpu_handle(handle: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(u32, u32)> {
-    let heap_id = (handle.ptr >> 32) as u32;
-    if heap_id == 0 {
-        return None;
-    }
-    let offset = handle.ptr & 0xFFFF_FFFF;
-    let slot = (offset / DESCRIPTOR_HANDLE_INCREMENT) as u32;
-    Some((heap_id, slot))
-}
-
 /// Decode `(heap_id, slot)` from a `D3D12_GPU_DESCRIPTOR_HANDLE`.
+///
+/// Rejects a zero heap id and a low slot offset that is not an exact multiple of the
+/// uniform 32-byte descriptor increment.
 #[inline]
 pub const fn decode_gpu_handle(handle: D3D12_GPU_DESCRIPTOR_HANDLE) -> Option<(u32, u32)> {
     let heap_id = (handle.ptr >> 32) as u32;
     if heap_id == 0 {
         return None;
     }
-    let offset = (handle.ptr & 0xFFFF_FFFF) as usize;
-    let slot = (offset / DESCRIPTOR_HANDLE_INCREMENT) as u32;
+    let offset = handle.ptr & 0xFFFF_FFFF;
+    if offset % (DESCRIPTOR_HANDLE_INCREMENT as u64) != 0 {
+        return None;
+    }
+    let slot = (offset / DESCRIPTOR_HANDLE_INCREMENT as u64) as u32;
     Some((heap_id, slot))
 }
 
 /// Descriptor stored in a CPU-managed slot.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum CpuDescriptorSlot {
     /// Empty / unwritten slot.
     Empty,
@@ -79,6 +105,8 @@ pub enum CpuDescriptorSlot {
         width: u32,
         /// Height in texels.
         height: u32,
+        /// Base mip slice used to create the view.
+        mip: u32,
     },
     /// Depth/stencil view.
     Dsv {
@@ -88,6 +116,8 @@ pub enum CpuDescriptorSlot {
         texture: TextureId,
         /// View format.
         format: Format,
+        /// Base mip slice used to create the view.
+        mip: u32,
     },
     /// Shader-visible or staging CBV/SRV/UAV/Sampler descriptor.
     Shader(Descriptor),
@@ -101,6 +131,27 @@ pub struct HeapEntry {
     pub host_heap: Option<DescriptorHeapId>,
     /// CPU-side slot mirror (used for RTV/DSV and descriptor validation).
     pub slots: RwLock<Vec<CpuDescriptorSlot>>,
+    cpu_storage: Box<[CpuDescriptorSlotStorage]>,
+    com_ptr: AtomicUsize,
+}
+
+impl HeapEntry {
+    /// Address of the first CPU descriptor slot in this heap's backing storage.
+    #[must_use]
+    pub fn cpu_base(&self) -> usize {
+        self.cpu_storage.as_ptr() as usize
+    }
+}
+
+/// A resolved CPU descriptor handle pointing at a live heap slot.
+#[derive(Clone)]
+pub struct ResolvedCpuDescriptor {
+    /// Numeric heap ID in the registry.
+    pub heap_id: u32,
+    /// Zero-based slot index in the heap.
+    pub slot: u32,
+    /// Live heap entry kept alive by this resolved handle.
+    pub entry: Arc<HeapEntry>,
 }
 
 /// Device-owned registry mapping numeric heap IDs to [`HeapEntry`] records.
@@ -125,13 +176,30 @@ impl DescriptorRegistry {
     }
 
     /// Register a new heap and return its numeric ID.
-    pub fn insert(&self, entry: Arc<HeapEntry>) -> u32 {
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+    ///
+    /// IDs are allocated without wraparound; a zero id is never issued and exhaustion
+    /// returns `None`.
+    pub fn insert(&self, entry: Arc<HeapEntry>) -> Option<u32> {
+        let mut cur = self.next_id.load(Ordering::Relaxed);
+        let id = loop {
+            if cur == 0 || cur == u32::MAX {
+                return None;
+            }
+            match self.next_id.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break cur,
+                Err(next) => cur = next,
+            }
+        };
         self.heaps
             .write()
             .unwrap_or_else(|p| p.into_inner())
             .insert(id, entry);
-        id
+        Some(id)
     }
 
     /// Look up a heap by numeric ID.
@@ -140,6 +208,56 @@ impl DescriptorRegistry {
             .read()
             .unwrap_or_else(|p| p.into_inner())
             .get(&id)
+            .cloned()
+    }
+
+    /// Resolve a `D3D12_CPU_DESCRIPTOR_HANDLE` to a live heap slot.
+    ///
+    /// Resolution is pointer-value arithmetic only and never dereferences `handle.ptr`.
+    /// A null, misaligned, out-of-range, foreign, or stale (destroyed-heap) handle resolves
+    /// to `None`.
+    pub fn resolve_cpu_handle(
+        &self,
+        handle: D3D12_CPU_DESCRIPTOR_HANDLE,
+    ) -> Option<ResolvedCpuDescriptor> {
+        let ptr = handle.ptr;
+        if ptr == 0 {
+            return None;
+        }
+        let heaps = self.heaps.read().unwrap_or_else(|p| p.into_inner());
+        for (&heap_id, entry) in heaps.iter() {
+            let Some(offset) = ptr.checked_sub(entry.cpu_base()) else {
+                continue;
+            };
+            if !offset.is_multiple_of(DESCRIPTOR_HANDLE_INCREMENT) {
+                continue;
+            }
+            let slot = offset / DESCRIPTOR_HANDLE_INCREMENT;
+            if slot >= entry.desc.num_descriptors as usize {
+                continue;
+            }
+            return Some(ResolvedCpuDescriptor {
+                heap_id,
+                slot: slot as u32,
+                entry: Arc::clone(entry),
+            });
+        }
+        None
+    }
+
+    /// Resolve a live `ID3D12DescriptorHeap` COM pointer to its heap entry.
+    ///
+    /// The pointer is compared against live registry records as an integer value and is
+    /// never dereferenced.
+    pub fn resolve_heap_object(&self, this: *const c_void) -> Option<Arc<HeapEntry>> {
+        let ptr = this as usize;
+        if ptr == 0 {
+            return None;
+        }
+        let heaps = self.heaps.read().unwrap_or_else(|p| p.into_inner());
+        heaps
+            .values()
+            .find(|entry| entry.com_ptr.load(Ordering::Acquire) == ptr)
             .cloned()
     }
 
@@ -193,14 +311,20 @@ pub struct DescriptorHeapState {
 impl Drop for DescriptorHeapState {
     fn drop(&mut self) {
         self.registry.remove(self.heap_id);
-        let slots = self.entry.slots.read().unwrap_or_else(|p| p.into_inner());
-        for slot in slots.iter() {
-            match slot {
-                CpuDescriptorSlot::Rtv { view, .. } | CpuDescriptorSlot::Dsv { view, .. } => {
-                    self.host.destroy_texture_view(*view);
-                }
-                _ => {}
-            }
+        let views: Vec<TextureViewId> = {
+            let slots = self.entry.slots.read().unwrap_or_else(|p| p.into_inner());
+            slots
+                .iter()
+                .filter_map(|slot| match slot {
+                    CpuDescriptorSlot::Rtv { view, .. } | CpuDescriptorSlot::Dsv { view, .. } => {
+                        Some(*view)
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        for view in views {
+            self.host.destroy_texture_view(view);
         }
         if let Some(host_heap) = self.entry.host_heap {
             self.host.destroy_descriptor_heap(host_heap);
@@ -232,59 +356,84 @@ static HEAP_VTBL: ID3D12DescriptorHeapVtbl = ID3D12DescriptorHeapVtbl {
     get_gpu_handle: heap_get_gpu_handle,
 };
 
-/// Create a new `ID3D12DescriptorHeap` COM object.
-pub fn new_descriptor_heap(
+/// Create a new `ID3D12DescriptorHeap` COM object from prepared backing storage.
+pub(crate) fn new_descriptor_heap(
     host: Arc<dyn HostGpu>,
     registry: Arc<DescriptorRegistry>,
     desc: D3D12_DESCRIPTOR_HEAP_DESC,
     host_heap: Option<DescriptorHeapId>,
-) -> ComPtr<ID3D12DescriptorHeap> {
+    cpu_storage: Box<[CpuDescriptorSlotStorage]>,
+    slots: Vec<CpuDescriptorSlot>,
+) -> Option<ComPtr<ID3D12DescriptorHeap>> {
     let entry = Arc::new(HeapEntry {
         desc,
         host_heap,
-        slots: RwLock::new(vec![
-            CpuDescriptorSlot::Empty;
-            desc.num_descriptors as usize
-        ]),
+        slots: RwLock::new(slots),
+        cpu_storage,
+        com_ptr: AtomicUsize::new(0),
     });
-    let heap_id = registry.insert(Arc::clone(&entry));
-    ComObject::new(
+    let Some(heap_id) = registry.insert(Arc::clone(&entry)) else {
+        if let Some(host_heap) = host_heap {
+            host.destroy_descriptor_heap(host_heap);
+        }
+        return None;
+    };
+    let heap = ComObject::new(
         &HEAP_VTBL,
         DescriptorHeapState {
             host,
             registry,
             heap_id,
-            entry,
+            entry: Arc::clone(&entry),
         },
-    )
+    );
+    entry
+        .com_ptr
+        .store(heap.as_void_ptr() as usize, Ordering::Release);
+    Some(heap)
 }
 
 unsafe extern "win64" fn heap_get_desc(this: *mut c_void) -> D3D12_DESCRIPTOR_HEAP_DESC {
     // SAFETY: Caller passes a valid `ID3D12DescriptorHeap`.
     let Some(obj) = (unsafe { ID3D12DescriptorHeap::from_raw(this) }) else {
+        crate::trace::trace_heap_get_desc(this, None);
         return D3D12_DESCRIPTOR_HEAP_DESC::default();
     };
-    obj.state.entry.desc
+    let desc = obj.state.entry.desc;
+    crate::trace::trace_heap_get_desc(this, Some(desc));
+    desc
 }
 
 unsafe extern "win64" fn heap_get_cpu_handle(this: *mut c_void) -> D3D12_CPU_DESCRIPTOR_HANDLE {
     // SAFETY: Caller passes a valid `ID3D12DescriptorHeap`.
     let Some(obj) = (unsafe { ID3D12DescriptorHeap::from_raw(this) }) else {
+        crate::trace::trace_heap_get_cpu_handle(this, None, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: 0 });
         return D3D12_CPU_DESCRIPTOR_HANDLE { ptr: 0 };
     };
-    encode_cpu_handle(obj.state.heap_id, 0)
+    let handle = D3D12_CPU_DESCRIPTOR_HANDLE {
+        ptr: obj.state.entry.cpu_base(),
+    };
+    crate::trace::trace_heap_get_cpu_handle(this, Some(obj.state.entry.desc), handle);
+    handle
 }
 
 unsafe extern "win64" fn heap_get_gpu_handle(this: *mut c_void) -> D3D12_GPU_DESCRIPTOR_HANDLE {
     // SAFETY: Caller passes a valid `ID3D12DescriptorHeap`.
     let Some(obj) = (unsafe { ID3D12DescriptorHeap::from_raw(this) }) else {
+        crate::trace::trace_heap_get_gpu_handle(this, None, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: 0 });
         return D3D12_GPU_DESCRIPTOR_HANDLE { ptr: 0 };
     };
-    if obj.state.entry.desc.flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE != 0 {
+    let desc = obj.state.entry.desc;
+    let shader_visible = desc.flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE != 0;
+    let shader_heap = desc.ty == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV
+        || desc.ty == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER;
+    let handle = if shader_visible && shader_heap {
         encode_gpu_handle(obj.state.heap_id, 0)
     } else {
         D3D12_GPU_DESCRIPTOR_HANDLE { ptr: 0 }
-    }
+    };
+    crate::trace::trace_heap_get_gpu_handle(this, Some(desc), handle);
+    handle
 }
 
 unsafe extern "win64" fn stub_get_private_data(
@@ -415,4 +564,103 @@ unsafe extern "win64" fn memory_heap_get_desc(this: *mut c_void) -> D3D12_HEAP_D
         return D3D12_HEAP_DESC::default();
     };
     obj.state.desc
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_entry(count: u32) -> Arc<HeapEntry> {
+        let (storage, slots) = try_alloc_descriptor_heap_storage(count).expect("storage");
+        Arc::new(HeapEntry {
+            desc: D3D12_DESCRIPTOR_HEAP_DESC {
+                ty: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                num_descriptors: count,
+                flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                node_mask: 0,
+            },
+            host_heap: None,
+            slots: RwLock::new(slots),
+            cpu_storage: storage,
+            com_ptr: AtomicUsize::new(0),
+        })
+    }
+
+    #[test]
+    fn registry_insert_rejects_zero_and_exhaustion_and_resolves_pointer_values() {
+        let registry = DescriptorRegistry::new();
+        let entry = test_entry(2);
+        let id = registry.insert(Arc::clone(&entry)).expect("fresh id");
+        assert_eq!(id, 1);
+        let base = entry.cpu_base();
+        assert_eq!(base % DESCRIPTOR_HANDLE_INCREMENT, 0);
+        let resolved = registry
+            .resolve_cpu_handle(D3D12_CPU_DESCRIPTOR_HANDLE { ptr: base })
+            .expect("base resolves");
+        assert_eq!(resolved.heap_id, id);
+        assert_eq!(resolved.slot, 0);
+        let last = registry
+            .resolve_cpu_handle(D3D12_CPU_DESCRIPTOR_HANDLE {
+                ptr: base + DESCRIPTOR_HANDLE_INCREMENT,
+            })
+            .expect("last slot resolves");
+        assert_eq!(last.slot, 1);
+        assert!(
+            registry
+                .resolve_cpu_handle(D3D12_CPU_DESCRIPTOR_HANDLE {
+                    ptr: base + 2 * DESCRIPTOR_HANDLE_INCREMENT,
+                })
+                .is_none()
+        );
+        assert!(
+            registry
+                .resolve_cpu_handle(D3D12_CPU_DESCRIPTOR_HANDLE { ptr: base + 1 })
+                .is_none()
+        );
+
+        let exhausted = DescriptorRegistry::new();
+        exhausted.next_id.store(u32::MAX, Ordering::Relaxed);
+        assert!(exhausted.insert(Arc::clone(&entry)).is_none());
+        exhausted.next_id.store(0, Ordering::Relaxed);
+        assert!(exhausted.insert(Arc::clone(&entry)).is_none());
+
+        registry.remove(id);
+        assert!(
+            registry
+                .resolve_cpu_handle(D3D12_CPU_DESCRIPTOR_HANDLE { ptr: base })
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn registry_recovers_from_poisoned_lock() {
+        let registry = DescriptorRegistry::new();
+        let entry = test_entry(1);
+        let result = std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    let _guard = registry.heaps.write().unwrap();
+                    panic!("poison registry lock intentionally");
+                })
+                .join()
+        });
+        assert!(result.is_err());
+        assert!(registry.heaps.is_poisoned());
+        let id = registry
+            .insert(Arc::clone(&entry))
+            .expect("insert recovers");
+        assert_eq!(id, 1);
+        let base = entry.cpu_base();
+        assert!(
+            registry
+                .resolve_cpu_handle(D3D12_CPU_DESCRIPTOR_HANDLE { ptr: base })
+                .is_some()
+        );
+        registry.remove(id);
+        assert!(
+            registry
+                .resolve_cpu_handle(D3D12_CPU_DESCRIPTOR_HANDLE { ptr: base })
+                .is_none()
+        );
+    }
 }

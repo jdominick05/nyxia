@@ -24,15 +24,18 @@ use crate::com::{
     IID_ID3D12COMMAND_LIST, IID_ID3D12DEVICE_CHILD, IID_ID3D12GRAPHICS_COMMAND_LIST,
     IID_ID3D12OBJECT, IUnknownVtbl, S_OK, unknown_vtbl,
 };
-use crate::heap::{CpuDescriptorSlot, DescriptorRegistry, decode_cpu_handle, decode_gpu_handle};
+use crate::heap::{CpuDescriptorSlot, DescriptorRegistry, decode_gpu_handle};
 use crate::pipeline::{GraphicsPipelineTemplate, ID3D12PipelineState, PipelineKind};
 use crate::resource::{ID3D12Resource, ResourceHandle};
 use crate::root_sig::{ID3D12RootSignature, RootParamMeta};
 use crate::types::{
     D3D_PRIMITIVE_TOPOLOGY, D3D12_BOX, D3D12_CLEAR_FLAG_DEPTH, D3D12_CLEAR_FLAG_STENCIL,
     D3D12_CLEAR_FLAGS, D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_LIST_TYPE_COMPUTE,
-    D3D12_COMMAND_LIST_TYPE_COPY, D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_GPU_DESCRIPTOR_HANDLE,
-    D3D12_GPU_VIRTUAL_ADDRESS, D3D12_INDEX_BUFFER_VIEW, D3D12_RECT, D3D12_RESOURCE_BARRIER,
+    D3D12_COMMAND_LIST_TYPE_COPY, D3D12_CPU_DESCRIPTOR_HANDLE,
+    D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+    D3D12_DESCRIPTOR_HEAP_TYPE_DSV, D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+    D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, D3D12_GPU_DESCRIPTOR_HANDLE, D3D12_GPU_VIRTUAL_ADDRESS,
+    D3D12_INDEX_BUFFER_VIEW, D3D12_RECT, D3D12_RESOURCE_BARRIER,
     D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
     D3D12_RESOURCE_BARRIER_TYPE_UAV, D3D12_TEXTURE_COPY_LOCATION,
     D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
@@ -1592,25 +1595,51 @@ unsafe extern "win64" fn cmd_set_descriptor_heaps(
         return;
     }
     if num_heaps == 0 || heaps.is_null() {
-        let rec = obj
+        let mut rec = obj
             .state
             .recording
             .lock()
             .unwrap_or_else(|p| p.into_inner());
+        rec.descriptor_heaps.clear();
         if let Some(seg) = rec.active_segment() {
             let _ = obj.state.host.set_descriptor_heaps(seg.id, &[]);
         }
         return;
     }
-    // SAFETY: Caller passes `num_heaps` valid `ID3D12DescriptorHeap` pointers.
+    if num_heaps > 2 {
+        return;
+    }
+    // SAFETY: Caller passes up to two `ID3D12DescriptorHeap` pointer words.
     let slice = unsafe { std::slice::from_raw_parts(heaps, num_heaps as usize) };
     let mut ids = Vec::with_capacity(slice.len());
+    let mut saw_cbv_srv_uav = false;
+    let mut saw_sampler = false;
     for &ptr in slice {
-        // SAFETY: Valid `ID3D12DescriptorHeap` pointer.
-        if let Some(h) = unsafe { crate::heap::ID3D12DescriptorHeap::from_raw(ptr) } {
-            if let Some(host_heap) = h.state.entry.host_heap {
+        let Some(entry) = obj.state.descriptors.resolve_heap_object(ptr) else {
+            continue;
+        };
+        if entry.desc.flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE == 0 {
+            continue;
+        }
+        let Some(host_heap) = entry.host_heap else {
+            continue;
+        };
+        match entry.desc.ty {
+            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV => {
+                if saw_cbv_srv_uav {
+                    continue;
+                }
+                saw_cbv_srv_uav = true;
                 ids.push(host_heap);
             }
+            D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER => {
+                if saw_sampler {
+                    continue;
+                }
+                saw_sampler = true;
+                ids.push(host_heap);
+            }
+            _ => {}
         }
     }
     let mut rec = obj
@@ -1675,6 +1704,15 @@ fn record_root_table(
     let Some(host_heap) = heap.host_heap else {
         return;
     };
+    let shader_visible = heap.desc.flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE != 0;
+    let shader_heap_type = heap.desc.ty == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV
+        || heap.desc.ty == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER;
+    if !shader_visible || !shader_heap_type {
+        return;
+    }
+    if start_slot >= heap.desc.num_descriptors {
+        return;
+    }
     let mut rec = obj
         .state
         .recording
@@ -1688,15 +1726,28 @@ fn record_root_table(
     let Some(RootParamMeta::Table { ranges, .. }) = phase.params.get(param_index as usize) else {
         return;
     };
+    let mut total = 0u32;
+    for r in ranges {
+        let Some(next) = total.checked_add(r.count) else {
+            return;
+        };
+        total = next;
+    }
+    let Some(end_slot) = start_slot.checked_add(total) else {
+        return;
+    };
+    if end_slot > heap.desc.num_descriptors {
+        return;
+    }
     let mut cursor = start_slot;
-    let desc_ranges: Vec<DescriptorRange> = ranges
-        .iter()
-        .map(|r| {
-            let dr = DescriptorRange::new(host_heap, cursor, r.count);
-            cursor = cursor.saturating_add(r.count);
-            dr
-        })
-        .collect();
+    let mut desc_ranges: Vec<DescriptorRange> = Vec::with_capacity(ranges.len());
+    for r in ranges {
+        desc_ranges.push(DescriptorRange::new(host_heap, cursor, r.count));
+        let Some(next) = cursor.checked_add(r.count) else {
+            return;
+        };
+        cursor = next;
+    }
     phase.tables.insert(param_index, desc_ranges.clone());
     let wanted_kind = if is_compute {
         CommandListKind::Compute
@@ -2063,34 +2114,50 @@ unsafe extern "win64" fn cmd_om_set_render_targets(
     let Some(obj) = (unsafe { ID3D12GraphicsCommandList::from_raw(this) }) else {
         return;
     };
+    let num_rtvs = num_rtvs.min(8);
     let mut rtvs = Vec::with_capacity(num_rtvs as usize);
     if num_rtvs > 0 && !rtv_descriptors.is_null() {
         if rts_single_handle_to_descriptor_range != 0 {
             // SAFETY: Single contiguous descriptor handle.
-            let base = unsafe { *rtv_descriptors };
-            if let Some((heap_id, start_slot)) = decode_cpu_handle(base) {
-                if let Some(heap) = obj.state.descriptors.get(heap_id) {
-                    let slots = heap.slots.read().unwrap_or_else(|p| p.into_inner());
+            let base = unsafe { std::ptr::read_unaligned(rtv_descriptors) };
+            if let Some(resolved) = obj.state.descriptors.resolve_cpu_handle(base) {
+                if resolved.entry.desc.ty == D3D12_DESCRIPTOR_HEAP_TYPE_RTV {
+                    let slots = resolved
+                        .entry
+                        .slots
+                        .read()
+                        .unwrap_or_else(|p| p.into_inner());
                     for i in 0..num_rtvs {
-                        if let Some(CpuDescriptorSlot::Rtv { view, .. }) =
-                            slots.get((start_slot + i) as usize)
-                        {
-                            rtvs.push(*view);
+                        let Some(slot_index) = resolved.slot.checked_add(i) else {
+                            break;
+                        };
+                        if (slot_index as usize) < resolved.entry.desc.num_descriptors as usize {
+                            if let Some(CpuDescriptorSlot::Rtv { view, .. }) =
+                                slots.get(slot_index as usize)
+                            {
+                                rtvs.push(*view);
+                            }
                         }
                     }
                 }
             }
         } else {
-            // SAFETY: Array of `num_rtvs` handles.
+            // SAFETY: Array of `num_rtvs` handles (capped at the public maximum of 8).
             let slice = unsafe { std::slice::from_raw_parts(rtv_descriptors, num_rtvs as usize) };
             for &h in slice {
-                if let Some((heap_id, slot)) = decode_cpu_handle(h) {
-                    if let Some(heap) = obj.state.descriptors.get(heap_id) {
-                        let slots = heap.slots.read().unwrap_or_else(|p| p.into_inner());
-                        if let Some(CpuDescriptorSlot::Rtv { view, .. }) = slots.get(slot as usize)
-                        {
-                            rtvs.push(*view);
-                        }
+                if let Some(resolved) = obj.state.descriptors.resolve_cpu_handle(h) {
+                    if resolved.entry.desc.ty != D3D12_DESCRIPTOR_HEAP_TYPE_RTV {
+                        continue;
+                    }
+                    let slots = resolved
+                        .entry
+                        .slots
+                        .read()
+                        .unwrap_or_else(|p| p.into_inner());
+                    if let Some(CpuDescriptorSlot::Rtv { view, .. }) =
+                        slots.get(resolved.slot as usize)
+                    {
+                        rtvs.push(*view);
                     }
                 }
             }
@@ -2101,15 +2168,24 @@ unsafe extern "win64" fn cmd_om_set_render_targets(
         None
     } else {
         // SAFETY: Checked non-null.
-        let h = unsafe { *dsv_descriptor };
-        decode_cpu_handle(h).and_then(|(heap_id, slot)| {
-            let heap = obj.state.descriptors.get(heap_id)?;
-            let slots = heap.slots.read().unwrap_or_else(|p| p.into_inner());
-            match slots.get(slot as usize) {
-                Some(CpuDescriptorSlot::Dsv { view, .. }) => Some(*view),
-                _ => None,
-            }
-        })
+        let h = unsafe { std::ptr::read_unaligned(dsv_descriptor) };
+        obj.state
+            .descriptors
+            .resolve_cpu_handle(h)
+            .and_then(|resolved| {
+                if resolved.entry.desc.ty != D3D12_DESCRIPTOR_HEAP_TYPE_DSV {
+                    return None;
+                }
+                let slots = resolved
+                    .entry
+                    .slots
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner());
+                match slots.get(resolved.slot as usize) {
+                    Some(CpuDescriptorSlot::Dsv { view, .. }) => Some(*view),
+                    _ => None,
+                }
+            })
     };
 
     let mut rec = obj
@@ -2135,15 +2211,19 @@ unsafe extern "win64" fn cmd_clear_depth_stencil_view(
     let Some(obj) = (unsafe { ID3D12GraphicsCommandList::from_raw(this) }) else {
         return;
     };
-    let Some((heap_id, slot)) = decode_cpu_handle(dsv) else {
+    let Some(resolved) = obj.state.descriptors.resolve_cpu_handle(dsv) else {
         return;
     };
-    let Some(heap) = obj.state.descriptors.get(heap_id) else {
+    if resolved.entry.desc.ty != D3D12_DESCRIPTOR_HEAP_TYPE_DSV {
         return;
-    };
+    }
     let view = {
-        let slots = heap.slots.read().unwrap_or_else(|p| p.into_inner());
-        match slots.get(slot as usize) {
+        let slots = resolved
+            .entry
+            .slots
+            .read()
+            .unwrap_or_else(|p| p.into_inner());
+        match slots.get(resolved.slot as usize) {
             Some(CpuDescriptorSlot::Dsv { view, .. }) => *view,
             _ => return,
         }
@@ -2193,15 +2273,19 @@ unsafe extern "win64" fn cmd_clear_render_target_view(
     }
     // SAFETY: Checked non-null.
     let color = unsafe { *color_rgba };
-    let Some((heap_id, slot)) = decode_cpu_handle(rtv) else {
+    let Some(resolved) = obj.state.descriptors.resolve_cpu_handle(rtv) else {
         return;
     };
-    let Some(heap) = obj.state.descriptors.get(heap_id) else {
+    if resolved.entry.desc.ty != D3D12_DESCRIPTOR_HEAP_TYPE_RTV {
         return;
-    };
+    }
     let view = {
-        let slots = heap.slots.read().unwrap_or_else(|p| p.into_inner());
-        match slots.get(slot as usize) {
+        let slots = resolved
+            .entry
+            .slots
+            .read()
+            .unwrap_or_else(|p| p.into_inner());
+        match slots.get(resolved.slot as usize) {
             Some(CpuDescriptorSlot::Rtv { view, .. }) => *view,
             _ => return,
         }
