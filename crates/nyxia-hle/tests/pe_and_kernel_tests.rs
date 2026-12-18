@@ -995,9 +995,30 @@ fn crt_kernel32_and_virtual_user32_hle_work_end_to_end() {
 
     assert_eq!(abi::win64_is_processor_feature_present(10), 1); // SSE2
     assert_eq!(abi::win64_is_debugger_present(), 0);
+    assert_eq!(
+        nyxia_hle::active_unhandled_exception_filter_state(),
+        Some(nyxia_hle::UnhandledExceptionFilterState {
+            filter: 0,
+            configured: false,
+        })
+    );
     let prev = abi::win64_set_unhandled_exception_filter(0x1234_5678);
     assert_eq!(prev, 0);
+    assert_eq!(
+        nyxia_hle::active_unhandled_exception_filter_state(),
+        Some(nyxia_hle::UnhandledExceptionFilterState {
+            filter: 0x1234_5678,
+            configured: true,
+        })
+    );
     assert_eq!(abi::win64_set_unhandled_exception_filter(0), 0x1234_5678);
+    assert_eq!(
+        nyxia_hle::active_unhandled_exception_filter_state(),
+        Some(nyxia_hle::UnhandledExceptionFilterState {
+            filter: 0,
+            configured: true,
+        })
+    );
     assert_eq!(abi::win64_unhandled_exception_filter(std::ptr::null()), 1);
 
     let encoded = abi::win64_encode_pointer(0xDEAD_BEEF);

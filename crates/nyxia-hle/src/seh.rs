@@ -5,9 +5,213 @@
 //! validated `.pdata` tables with the OS unwinder via `RtlAddFunctionTable` and
 //! balances every registration with `RtlDeleteFunctionTable` on drop/unload.
 
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use crate::loader::LoadedImage;
+
+/// Maximum number of module spans mirrored into the lock-free exception-path snapshot table.
+///
+/// The locked registry remains authoritative for all spans; when more than this many spans
+/// are live, the lock-free lookup fails closed and the public lookup falls back to the mutex.
+pub const MAX_LOCK_FREE_MODULE_SPANS: usize = 128;
+
+const SPAN_SLOT_READ_RETRIES: usize = 4;
+
+struct AtomicSpanSlot {
+    seq: AtomicU32,
+    id: AtomicU64,
+    base: AtomicUsize,
+    image_size: AtomicUsize,
+    active: AtomicBool,
+}
+
+impl AtomicSpanSlot {
+    const fn new() -> Self {
+        Self {
+            seq: AtomicU32::new(0),
+            id: AtomicU64::new(0),
+            base: AtomicUsize::new(0),
+            image_size: AtomicUsize::new(0),
+            active: AtomicBool::new(false),
+        }
+    }
+}
+
+static SPAN_SLOTS: [AtomicSpanSlot; MAX_LOCK_FREE_MODULE_SPANS] =
+    [const { AtomicSpanSlot::new() }; MAX_LOCK_FREE_MODULE_SPANS];
+static SPAN_TABLE_OVERFLOW: AtomicBool = AtomicBool::new(false);
+static SPAN_TABLE_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+enum SpanSlotRead {
+    StableInactive,
+    Stable { base: usize, image_size: usize },
+    Unstable,
+}
+
+fn publish_span_slot(slot: &AtomicSpanSlot, id: u64, base: usize, image_size: usize) {
+    let start = slot.seq.load(Ordering::Relaxed);
+    let odd = if start & 1 == 0 {
+        start.wrapping_add(1)
+    } else {
+        start
+    };
+    let even = odd.wrapping_add(1);
+    slot.seq.store(odd, Ordering::SeqCst);
+    slot.id.store(id, Ordering::SeqCst);
+    slot.base.store(base, Ordering::SeqCst);
+    slot.image_size.store(image_size, Ordering::SeqCst);
+    slot.active.store(true, Ordering::SeqCst);
+    slot.seq.store(even, Ordering::SeqCst);
+    SPAN_TABLE_GENERATION.fetch_add(1, Ordering::SeqCst);
+}
+
+fn clear_span_slot(slot: &AtomicSpanSlot) {
+    let start = slot.seq.load(Ordering::Relaxed);
+    let odd = if start & 1 == 0 {
+        start.wrapping_add(1)
+    } else {
+        start
+    };
+    let even = odd.wrapping_add(1);
+    slot.seq.store(odd, Ordering::SeqCst);
+    slot.active.store(false, Ordering::SeqCst);
+    slot.id.store(0, Ordering::SeqCst);
+    slot.base.store(0, Ordering::SeqCst);
+    slot.image_size.store(0, Ordering::SeqCst);
+    slot.seq.store(even, Ordering::SeqCst);
+    SPAN_TABLE_GENERATION.fetch_add(1, Ordering::SeqCst);
+}
+
+fn read_span_slot(slot: &AtomicSpanSlot) -> SpanSlotRead {
+    for _ in 0..SPAN_SLOT_READ_RETRIES {
+        let seq1 = slot.seq.load(Ordering::SeqCst);
+        if seq1 & 1 != 0 {
+            continue;
+        }
+        let active = slot.active.load(Ordering::SeqCst);
+        let base = slot.base.load(Ordering::SeqCst);
+        let image_size = slot.image_size.load(Ordering::SeqCst);
+        let seq2 = slot.seq.load(Ordering::SeqCst);
+        if seq1 == seq2 {
+            return if active {
+                SpanSlotRead::Stable { base, image_size }
+            } else {
+                SpanSlotRead::StableInactive
+            };
+        }
+    }
+    SpanSlotRead::Unstable
+}
+
+fn rebuild_span_table(state: &SpanRegistryState) {
+    // Keep readers fail-closed while slots are cleared and republished.
+    SPAN_TABLE_OVERFLOW.store(true, Ordering::SeqCst);
+    for slot in &SPAN_SLOTS {
+        clear_span_slot(slot);
+    }
+    if state.spans.len() > MAX_LOCK_FREE_MODULE_SPANS {
+        return;
+    }
+    for (idx, (id, span)) in state.spans.iter().enumerate() {
+        if let Some(slot) = SPAN_SLOTS.get(idx) {
+            publish_span_slot(slot, *id, span.base, span.image_size);
+        }
+    }
+    SPAN_TABLE_OVERFLOW.store(false, Ordering::SeqCst);
+}
+
+fn add_span_to_lock_free_table(state: &SpanRegistryState, id: u64, base: usize, image_size: usize) {
+    if state.spans.len() > MAX_LOCK_FREE_MODULE_SPANS {
+        SPAN_TABLE_OVERFLOW.store(true, Ordering::SeqCst);
+        return;
+    }
+    if SPAN_TABLE_OVERFLOW.load(Ordering::SeqCst) {
+        rebuild_span_table(state);
+        return;
+    }
+    let Some(slot) = SPAN_SLOTS
+        .iter()
+        .find(|slot| !slot.active.load(Ordering::Relaxed))
+    else {
+        SPAN_TABLE_OVERFLOW.store(true, Ordering::SeqCst);
+        return;
+    };
+    publish_span_slot(slot, id, base, image_size);
+}
+
+fn remove_span_from_lock_free_table(state: &SpanRegistryState, id: u64) {
+    if SPAN_TABLE_OVERFLOW.load(Ordering::SeqCst) {
+        if state.spans.len() <= MAX_LOCK_FREE_MODULE_SPANS {
+            rebuild_span_table(state);
+        }
+        return;
+    }
+    let mut found = false;
+    for slot in &SPAN_SLOTS {
+        if slot.active.load(Ordering::Relaxed) && slot.id.load(Ordering::Relaxed) == id {
+            clear_span_slot(slot);
+            found = true;
+            break;
+        }
+    }
+    if !found && state.spans.len() <= MAX_LOCK_FREE_MODULE_SPANS {
+        rebuild_span_table(state);
+    }
+}
+
+const SPAN_TABLE_LOOKUP_RETRIES: usize = 4;
+
+/// Lock-free, allocation-free module span lookup for the exception-dispatch path.
+///
+/// Returns `Some(base)` only for a coherent active span covering `pc` whose table
+/// generation did not change across the scan. Returns `None` for `pc == 0`, not found,
+/// table generation churn beyond the bounded retry count, unstable/torn slot retry
+/// exhaustion, or table overflow (fail closed). Never takes a mutex.
+pub(crate) fn lookup_module_base_for_pc_for_exception(pc: usize) -> Option<usize> {
+    if pc == 0 {
+        return None;
+    }
+    for _ in 0..SPAN_TABLE_LOOKUP_RETRIES {
+        let generation_before = SPAN_TABLE_GENERATION.load(Ordering::SeqCst);
+        if SPAN_TABLE_OVERFLOW.load(Ordering::Acquire) {
+            return None;
+        }
+        let mut matched = None;
+        let mut unstable = false;
+        for slot in &SPAN_SLOTS {
+            match read_span_slot(slot) {
+                SpanSlotRead::Stable { base, image_size } => {
+                    if base != 0
+                        && image_size != 0
+                        && pc
+                            .checked_sub(base)
+                            .is_some_and(|offset| offset < image_size)
+                    {
+                        matched = Some(base);
+                        break;
+                    }
+                }
+                SpanSlotRead::StableInactive => {}
+                SpanSlotRead::Unstable => {
+                    unstable = true;
+                    break;
+                }
+            }
+        }
+        if unstable {
+            return None;
+        }
+        if SPAN_TABLE_GENERATION.load(Ordering::SeqCst) != generation_before {
+            continue;
+        }
+        if SPAN_TABLE_OVERFLOW.load(Ordering::Acquire) {
+            return None;
+        }
+        return matched;
+    }
+    None
+}
 
 /// Raw Win64 `RUNTIME_FUNCTION` / `IMAGE_RUNTIME_FUNCTION_ENTRY` layout (12 bytes).
 #[repr(C)]
@@ -87,11 +291,15 @@ impl SehRegistrationGuard {
         };
         let removed = {
             let mut guard = registry().lock().unwrap_or_else(|e| e.into_inner());
-            guard
+            let removed = guard
                 .spans
                 .iter()
                 .position(|(entry_id, _)| *entry_id == id)
-                .map(|idx| guard.spans.swap_remove(idx).1)
+                .map(|idx| guard.spans.swap_remove(idx));
+            if let Some((removed_id, _)) = removed.as_ref() {
+                remove_span_from_lock_free_table(&guard, *removed_id);
+            }
+            removed.map(|(_, span)| span)
         };
         if let Some(span) = removed {
             unregister_os_function_table(&span);
@@ -202,10 +410,15 @@ pub fn register_loaded_image(image: &LoadedImage) -> SehRegistrationGuard {
 /// Look up the mapped module base address (`HMODULE`) containing `pc`.
 ///
 /// Returns `None` if `pc` does not fall inside any active `[base, base + image_size)` span.
+/// Tries the lock-free snapshot table first, then falls back to the authoritative locked
+/// registry when the lock-free table is unavailable, overflowed, or does not match.
 #[must_use]
 pub fn lookup_module_base_for_pc(pc: usize) -> Option<usize> {
     if pc == 0 {
         return None;
+    }
+    if let Some(base) = lookup_module_base_for_pc_for_exception(pc) {
+        return Some(base);
     }
     let guard = registry().lock().unwrap_or_else(|e| e.into_inner());
     guard
@@ -234,7 +447,10 @@ fn insert_span(span: RegisteredModuleSpan) -> SehRegistrationGuard {
     let mut guard = registry().lock().unwrap_or_else(|e| e.into_inner());
     let id = guard.next_id;
     guard.next_id = guard.next_id.wrapping_add(1);
+    let base = span.base;
+    let image_size = span.image_size;
     guard.spans.push((id, span.clone()));
+    add_span_to_lock_free_table(&guard, id, base, image_size);
     SehRegistrationGuard { id: Some(id), span }
 }
 

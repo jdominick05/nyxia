@@ -722,6 +722,38 @@ pub struct KernelContext {
     fls_callbacks: Mutex<Vec<Option<usize>>>,
     fls_values: Mutex<HashMap<(std::thread::ThreadId, u32), usize>>,
     unhandled_exception_filter: std::sync::atomic::AtomicUsize,
+    unhandled_exception_filter_configured: AtomicBool,
+}
+
+/// Snapshot of the active [`KernelContext`]'s top-level unhandled-exception filter state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnhandledExceptionFilterState {
+    /// Stored guest top-level filter function address (`0` when cleared or never set).
+    pub filter: usize,
+    /// Whether the guest called `SetUnhandledExceptionFilter` on this context at least once.
+    pub configured: bool,
+}
+
+/// Panic-free read of the active [`KernelContext`]'s top-level filter state for the
+/// exception-dispatch path.
+///
+/// Uses `try_with`/`try_borrow` without cloning the context or taking a lock; returns
+/// `None` when no context is active on the calling thread or TLS is unavailable.
+#[must_use]
+pub fn active_unhandled_exception_filter_state() -> Option<UnhandledExceptionFilterState> {
+    ACTIVE_KERNEL
+        .try_with(|stack| {
+            let stack = stack.try_borrow().ok()?;
+            let ctx = stack.last()?;
+            Some(UnhandledExceptionFilterState {
+                filter: ctx.unhandled_exception_filter.load(Ordering::Acquire),
+                configured: ctx
+                    .unhandled_exception_filter_configured
+                    .load(Ordering::Acquire),
+            })
+        })
+        .ok()
+        .flatten()
 }
 
 /// Saved register state for non-unwinding `ExitProcess` transfer back to [`run_guest_entry`].
@@ -919,6 +951,7 @@ impl KernelContext {
             fls_callbacks: Mutex::new(Vec::new()),
             fls_values: Mutex::new(HashMap::new()),
             unhandled_exception_filter: std::sync::atomic::AtomicUsize::new(0),
+            unhandled_exception_filter_configured: AtomicBool::new(false),
         })
     }
 
@@ -4958,7 +4991,9 @@ pub mod abi {
         let prev = ctx
             .unhandled_exception_filter
             .swap(lp_top_level_exception_filter, Ordering::AcqRel);
-        if crate::trace::hle_trace_stderr_enabled() {
+        ctx.unhandled_exception_filter_configured
+            .store(true, Ordering::Release);
+        if crate::trace::should_trace_capped(crate::trace::HleTraceCategory::Exception) {
             crate::trace::record_hle_call(format!(
                 "SetUnhandledExceptionFilter(filter={lp_top_level_exception_filter:#x}) -> {prev:#x}"
             ));
