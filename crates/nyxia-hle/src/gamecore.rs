@@ -1064,7 +1064,7 @@ pub fn xmem_alloc_guest(kernel: &KernelContext, size: usize, attributes: u64) ->
     xmem_trace_alloc(
         size,
         attributes,
-        "incomplete",
+        "absent",
         if ptr.is_null() { "null" } else { "ok" },
     );
     ptr
@@ -1096,11 +1096,7 @@ pub fn xmem_free_guest(kernel: &KernelContext, address: *mut c_void, attributes:
         return;
     }
     let freed = xmem_free_default(address, attributes);
-    xmem_trace_free(
-        attributes,
-        "incomplete",
-        if freed { "ok" } else { "ignored" },
-    );
+    xmem_trace_free(attributes, "absent", if freed { "ok" } else { "ignored" });
 }
 
 /// Request a guest allocation through the title's `XMemAlloc` hook pair for a committed
@@ -1115,7 +1111,9 @@ pub fn xmem_alloc_through_title_hooks(
     attributes: u64,
 ) -> XMemTitleHookAllocOutcome {
     let Some((alloc_raw, _)) = xmem_resolve_hooks(kernel) else {
-        xmem_trace_alloc(size, attributes, "incomplete", "null");
+        // No complete hook pair: the committed-resource path skips guest allocation and
+        // continues with the existing host-only backing rather than reporting a failure.
+        xmem_trace_alloc(size, attributes, "absent", "skipped");
         return XMemTitleHookAllocOutcome::Absent;
     };
     let ptr = if let Some(depth_guard) = XMemHookDepthGuard::try_enter() {

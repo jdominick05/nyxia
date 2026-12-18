@@ -189,8 +189,10 @@ dependency; `nyxia-app` depends on both). In `gamecore.rs` expose:
   `XMemFreeDefault` bypass all hook resolution.
 
 Trace: use the capped `HleTraceCategory::Xmem` emitter with privacy-safe scalar fields only, e.g.
-`XMemAlloc(size=..., attrs=0x..., route=hook|default|nested|incomplete|no_context) -> ok|null`,
-`XMemFree(attrs=0x..., route=...) -> ok|ignored`, optional `XMemHookTable(symbol, state=...)` with
+`XMemAlloc(size=..., attrs=0x..., route=hook|default|nested|absent|no_context) -> ok|null`,
+`XMemFree(attrs=0x..., route=...) -> ok|ignored`, with the D3D committed-resource helper
+reporting `route=absent -> skipped` (a non-failure skip, not a null allocation) when no complete
+title hook pair exists, and optional `XMemHookTable(symbol, state=...)` with
 no raw hook addresses, guest pointers, module names, or guest dump content. Keep trace disabled/cap
 behavior unchanged.
 
@@ -302,26 +304,35 @@ conversion succeeds; `None`/overflow maps to `E_OUTOFMEMORY` before host/guest a
   pointers are guest-owned; final refcount release drops `ResourceState` -> `Arc<ResourceInner>`
   -> Drop. `UploadTracker` keeps only `Weak<ResourceInner>` (no lifetime extension/resurrection);
   `Map`/`Unmap` state lives in `ResourceInner`.
-- Zero-copy committed-buffer import (preferred): eligible when
-  `host.host_memory_import_alignment()` is `Some(align)` with `align != 0`, the guest address and
-  aligned footprint are multiples of `align` (`footprint >= buf_desc.size`), and allocator returned
-  `Allocated(addr)`. Use a copy of `buf_desc` with `size = footprint` (same usage/memory/initial
+- Zero-copy committed-buffer import (preferred only for CPU-visible heaps): eligible only when the
+  committed buffer is on a CPU-visible heap where host memory is semantically expected
+  (`BufferDesc::memory.is_host_visible()`, i.e. `D3D12_HEAP_TYPE_UPLOAD` or
+  `D3D12_HEAP_TYPE_READBACK`), `host.host_memory_import_alignment()` is `Some(align)` with
+  `align != 0`, the guest address and aligned footprint are multiples of `align` (`footprint >=
+  buf_desc.size`), and allocator returned `Allocated(addr)`. `D3D12_HEAP_TYPE_DEFAULT` /
+  device-local committed buffers (including any heap class not unambiguously Upload/Readback)
+  never attempt import and always use the normal host device-local `create_buffer(&buf_desc)`
+  allocation, retaining the guest allocation record for title accounting/lifetime: VkHost
+  `import_host_buffer` backs the buffer with host-visible/upload memory rather than device-local
+  VRAM, so importing DEFAULT-heap buffers would trade GPU locality and bandwidth for no semantic
+  benefit. Use a copy of `buf_desc` with `size = footprint` (same usage/memory/initial
   state) so arbitrary logical widths import within the guaranteed guest range; D3D `GetDesc` and
   buffer-address registry sizes remain logical `rd.width`. Call `unsafe {
   host.import_host_buffer(&import_desc, addr) }` once with a SAFETY comment covering committed
-  range, disjointness, alignment, external synchronization. On success set `imported = true` and
-  call neither `create_buffer` nor any device allocation. For imported host-visible Upload/Readback
-  buffers `ResourceInner::map` returns the direct `address` pointer and tracks a map count;
-  `unmap` decrements only; no `ShadowBuffer` is allocated, no `host.map_buffer`/`unmap_buffer`
-  window is held, and `UploadTracker::flush_upload_if_mapped` is a no-op (writes are coherent).
-  Device-class imported buffers keep `Map` -> `E_INVALIDARG`. Fallback when alignment is `None`,
-  alignment mismatches, or import returns `Err`: call `host.create_buffer(&buf_desc)` once and keep
-  existing shadow `Map`/`Unmap`/flush behavior; guest allocation is retained as
-  logical/accounting ownership only. Never hold imported and fallback host buffers together
-  (import fails before fallback creation and VkHost cleans up on error); fallback creation failure
-  rolls back guest free once. Textures are never imported: exactly one host `create_texture`
-  allocation and no CPU texture copy/shadow; title allocation is placement/accounting/host address
-  pool only and causes no second GPU texture allocation.
+  range, disjointness, alignment, external synchronization, and CPU-visible heap eligibility. On
+  success set `imported = true` and call neither `create_buffer` nor any device allocation. For
+  imported host-visible Upload/Readback buffers `ResourceInner::map` returns the direct `address`
+  pointer and tracks a map count; `unmap` decrements only; no `ShadowBuffer` is allocated, no
+  `host.map_buffer`/`unmap_buffer` window is held, and `UploadTracker::flush_upload_if_mapped` is a
+  no-op (writes are coherent). Non-host-visible/Device-class resources keep `Map` ->
+  `E_INVALIDARG` and are never imported. Fallback when alignment is `None`, alignment mismatches,
+  or import returns `Err`: call `host.create_buffer(&buf_desc)` once and keep existing shadow
+  `Map`/`Unmap`/flush behavior; guest allocation is retained as logical/accounting ownership only.
+  Never hold imported and fallback host buffers together (import fails before fallback creation
+  and VkHost cleans up on error); fallback creation failure rolls back guest free once. Textures
+  are never imported: exactly one host `create_texture` allocation and no CPU texture copy/shadow;
+  title allocation is placement/accounting/host address pool only and causes no second GPU texture
+  allocation.
 - `Drop for ResourceInner` (no locks held; guest free hook may re-enter guest):
   1. Imported buffer: call `host.wait_idle()` to quiesce all GPU submissions that could access the
      imported memory (no host `MappedRange` is ever held across calls). If `Ok`, call
@@ -352,11 +363,16 @@ conversion succeeds; `None`/overflow maps to `E_OUTOFMEMORY` before host/guest a
   exactly two Vulkan optimal-tiled images (~33.18 MiB logical each; driver image requirements may
   add alignment/tiling metadata) and no CPU texture shadow/copies; title allocation is
   placement/accounting only for textures.
-- Buffer case: guest footprint = aligned `rd.width` (e.g., 64 KiB for a 16 KiB buffer). With
-  successful import, VkHost binds one `VkBuffer` directly to the guest host range with zero extra
-  device allocation; Upload/Readback `Map` is direct (no shadow) and submit needs no flush copy.
-  On fallback (host reports `None`, mock/lavapipe-style unsupported, or alignment mismatch), the
-  host creates one normal GPU buffer of logical size plus existing on-`Map` shadow staging; guest
+- Buffer case: guest footprint = aligned `rd.width` (e.g., 64 KiB for a 16 KiB buffer).
+  `D3D12_HEAP_TYPE_DEFAULT`/device-local committed buffers always use one normal host
+  device-local `create_buffer` (never `import_host_buffer`) so GPU VRAM locality/bandwidth is
+  preserved; they still request guest allocation through the title allocator for accounting and
+  lifetime, and the lazy/default backing avoids eager physical resident host memory where
+  possible. For CPU-visible Upload/Readback buffers with successful import, VkHost binds one
+  `VkBuffer` directly to the guest host range with zero extra device allocation; Upload/Readback
+  `Map` is direct (no shadow) and submit needs no flush copy. On fallback for Upload/Readback
+  (host reports `None`, mock/lavapipe-style unsupported, or alignment mismatch/import refusal), the
+  host creates one normal buffer of logical size plus existing on-`Map` shadow staging; guest
   pool memory remains logical/accounting host memory, so fallback duplicates guest-range +
   host-buffer memory and copy cost. Never allocate both for one resource.
 - `XMemAllocDefault` large-pool backing uses `HostMemory::reserve`+`commit` lazy zero pages; small
@@ -491,15 +507,20 @@ docs. Format only changed Rust files; never run a workspace-wide formatter rewri
   mapped error; texture host failure calls allocator zero times; texture guest failure destroys
   host texture once, returns `E_OUTOFMEMORY`; probe (`ppvResource == null` slot 127)/validation
   failures make zero host/allocator calls; invalid args/non-active device unchanged.
-- Buffer import tests: `Some(align)` matching address/size -> one `import_host_buffer` call with
-  `desc.size = footprint` and guest address, zero `create_buffer` calls, no shadow; Upload/Readback
-  `Map` returns direct guest address and increments map count, Unmap copies nothing, submit flush
-  is no-op, Device buffer Map still rejects; import failure (`Unsupported`/`InvalidArgument`) ->
-  one fallback `create_buffer(&buf_desc)` with existing shadow behavior and guest allocation freed
-  once on drop; alignment mismatch -> import not attempted, fallback used; no allocator -> no
-  allocation/import and unchanged host path. Ordering: dropped imported resource calls `wait_idle`
-  -> `destroy_buffer` -> guest free; synthetic `wait_idle` failure conservatively skips
-  destroy/free; no double destroy/free. Reentrancy: allocator callback reentering a second slot
+- Buffer import tests: `D3D12_HEAP_TYPE_DEFAULT`/device-local aligned buffers must never call
+  `import_host_buffer` and must call one host `create_buffer` of logical size while retaining the
+  guest allocation record and freeing/destroying once; CPU-visible Upload/Readback buffers with
+  `Some(align)` matching address/size -> one `import_host_buffer` call with `desc.size = footprint`
+  and guest address, zero `create_buffer` calls, no shadow; Upload/Readback `Map` returns direct
+  guest address and increments map count, Unmap copies nothing, submit flush is no-op,
+  Device-class/non-host-visible `Map` still rejects; import failure
+  (`Unsupported`/`InvalidArgument`) or alignment mismatch on Upload/Readback -> one fallback
+  `create_buffer(&buf_desc)` with existing shadow behavior and guest allocation freed once on drop
+  (including readback fallback); no allocator -> no allocation/import and unchanged host path.
+  Host mock event logs verify import-vs-fallback call sequences. Ordering: dropped imported
+  resource calls `wait_idle` -> `destroy_buffer` -> guest free; synthetic `wait_idle` failure
+  conservatively skips destroy/free; default/fallback buffers destroy host then free without
+  `wait_idle`; no double destroy/free. Reentrancy: allocator callback reentering a second slot
   27/127 create (and/or host ops) completes without deadlock with independent records/frees; guest
   free hook during Drop can reenter HLE-style callback without deadlock.
 - Texture tests: guest allocation requested but exactly one host `create_texture`, no
@@ -554,12 +575,15 @@ serial under the machine lock and reported only as flake categories, never by pi
   keeps existing map; allocator failure maps `E_OUTOFMEMORY`; buffer registry inserts only on
   `S_OK`; placed/reserved/GetResourceAllocationInfo/GetCopyableFootprints unchanged; no new GPU-VA
   semantics claimed.
-- **Memory/import/cross-platform:** import only for committed aligned non-overlapping range valid
-  through destroy + GPU idle; fallback never coexists with imported buffer; textures have one host
-  allocation/no CPU copy; imported Upload/Readback Map uses direct coherent pointer/no shadow;
-  default backing is usable/zeroed, lazily committed without explicit touch, alignment-correct,
-  tracked/free-balanced; no Windows-only APIs in production paths; non-x86_64 TLS scope remains
-  existing no-op; synthetic hook tests use existing `extern "win64"` target assumptions.
+- **Memory/import/cross-platform:** import only for committed aligned non-overlapping range on
+  CPU-visible Upload/Readback heaps valid through destroy + GPU idle; DEFAULT/device-local
+  committed buffers always use a host device-local `create_buffer` (never host-memory import) and
+  retain guest allocation accounting/lifetime; fallback never coexists with imported buffer;
+  textures have one host allocation/no CPU copy; imported Upload/Readback Map uses direct coherent
+  pointer/no shadow; default backing is usable/zeroed, lazily committed without explicit touch,
+  alignment-correct, tracked/free-balanced; no Windows-only APIs in production paths;
+  non-x86_64 TLS scope remains existing no-op; synthetic hook tests use existing `extern "win64"`
+  target assumptions.
 - **Clean-room/privacy:** derived only from public Win32/Win64/GDK documentation, this repository,
   pinned public Gantry interfaces, and the privacy-safe #183 contract. No copied private/external
   code/structs/comments/constants, title names/identifiers, module names, raw addresses/RVAs,
@@ -621,18 +645,26 @@ or test counts are recorded here.
   computed layout. Tracked record removal and backing release are outside the state lock, and
   failed reserve/commit releases any partial reservation without inserting a record.
   `XMemVirtualQuery` and working-set statistics use the tracked record. New alloc/free traces are
-  scalar-only and use the capped `Xmem` category; null-address free uses the extra scalar route
-  label `null`. The virtual-memory trace forms and physical-page helpers are unchanged.
+  scalar-only and use the capped `Xmem` category; no-complete-pair routing uses the scalar route
+  label `absent` (the D3D committed-resource helper reports `route=absent -> skipped`, not a false
+  null allocation, while direct default-backed alloc/free results stay `ok`/`ignored`/`null` as
+  appropriate), and null-address free uses the extra scalar route label `null`. The virtual-memory
+  trace forms and physical-page helpers are unchanged.
 - **D3D12 footprint and allocation:** `d3d12_committed_resource_footprint` implements the checked
   64 KiB-aligned buffer/texture arithmetic (full mip expansion, arrays, 3D, MSAA, BC blocks, row
   pitch) and locally covers the single-plane formats accepted by `dxgi_to_format` but absent from
   `dxgi_format_block_info`; `GetResourceAllocationInfo`, `GetCopyableFootprints`, placed, and
   reserved paths are untouched. `d3d12_guest_committed_resource_attributes` builds
   `(128 << 16) | class`. `D3D12RuntimeContext`/`DeviceState` carry an optional
-  `GuestResourceAllocator`; committed slots 27 and 127 allocate guest footprint memory through it,
-  prefer zero-copy `import_host_buffer` for aligned committed buffers (using a footprint-sized
-  import descriptor), fall back to one host `create_buffer` on unsupported/misaligned/refused
-  imports, and roll back with exactly one guest free on fallback host failure. Textures create
+  `GuestResourceAllocator`; committed slots 27 and 127 allocate guest footprint memory through it.
+  Zero-copy `import_host_buffer` (using a footprint-sized import descriptor) is attempted only for
+  CPU-visible Upload/Readback committed buffers, where host-backed memory is semantically expected.
+  `D3D12_HEAP_TYPE_DEFAULT`/device-local buffers never import because host import binds
+  host-visible/upload memory rather than device-local VRAM, hurting GPU locality/latency; they use
+  one normal host device-local `create_buffer` while retaining the guest allocation record for
+  title accounting/lifetime, with lazy/default backing avoiding eager resident commit where
+  possible. Upload/Readback imports that are unsupported/misaligned/refused fall back to one host
+  `create_buffer`; fallback host failure rolls back with exactly one guest free. Textures create
   one host texture first, then request guest allocation, destroying the host texture once if the
   guest allocator fails. Slot 127 capability probes, validation/origin failures, and footprint
   overflow perform no host or guest allocation; buffer registry entries insert only after
@@ -640,19 +672,27 @@ or test counts are recorded here.
   probe and single `riidResource` read so probe ordering is preserved.
 - **Ownership/import/Map/Drop:** `ResourceInner` retains the optional guest allocation record
   verbatim (address, attributes, paired allocator, imported flag) and frees it exactly once in
-  `Drop`. Imported buffers return the direct guest pointer from `Map`, track map count with
-  `Unmap` decrement only, hold no host map window, and make Upload flush a no-op; device-class
-  imported buffers still reject `Map`. Imported-buffer `Drop` waits for host idle, then destroys
-  the host buffer, then frees guest memory; an idle-wait failure conservatively skips both.
-  Fallback buffers/textures destroy the host handle first, then free guest memory. Imported
-  and fallback host buffers are never held together.
+  `Drop`. Imported Upload/Readback buffers return the direct guest pointer from `Map`, track map
+  count with `Unmap` decrement only, hold no host map window, and make Upload flush a no-op;
+  non-host-visible/Device-class resources never import and reject `Map` with `E_INVALIDARG`.
+  Imported-buffer `Drop` waits for host idle, then destroys the host buffer, then frees guest
+  memory; an idle-wait failure conservatively skips both. Fallback buffers/textures destroy the
+  host handle first, then free guest memory. Imported and fallback host buffers are never held
+  together.
+- **Review follow-up:** no-complete-hook-pair alloc/free traces now use the truthful scalar route
+  label `absent`; the D3D committed-resource helper records `route=absent -> skipped` rather than
+  a false null allocation while direct XMemAlloc/XMemFree fallback results remain `ok`/`null`/
+  `ignored`. Host-memory import is restricted to CPU-visible Upload/Readback committed buffers;
+  DEFAULT/device-local buffers stay on normal host device-local allocations with unchanged guest
+  accounting, fallback, rollback, and Drop symmetry.
 - **App wiring:** `nyxia-app` provides an HLE-backed `GuestResourceAllocator` adapter mapping
   `Absent -> Skipped`, `Allocated -> Allocated`, `Failed -> Failed`, and routing free through
   `xmem_free_guest`. Shared runtime/boot-probe context construction installs both the
   virtual-allocation query and guest resource allocator, preserving the existing event signaler.
-- **Tests:** synthetic PE hook-table, default-allocator recording-memory, trace, recording-host,
-  recording-allocator, footprint, ownership/rollback/QI/import/wait-idle/reentrancy, and app
-  adapter/wiring tests cover the plan matrix using synthetic fixtures only.
+- **Tests:** synthetic PE hook-table, default-allocator recording-memory, trace (including absent
+  route/skipped assertions), recording-host, recording-allocator, footprint,
+  ownership/rollback/QI/import/fallback/default-heap exclusion/readback/wait-idle/reentrancy, and
+  app adapter/wiring tests cover the plan matrix using synthetic fixtures only.
 - **Known pre-existing gate flake categories:** serial single-test-thread execution is used for
   the full workspace suite to avoid documented unrelated parallel flakes; no unrelated tests were
   modified and no test counts are pinned here.

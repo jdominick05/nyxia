@@ -1244,11 +1244,16 @@ fn xmem_hook_traces_are_capped_gated_and_privacy_safe() {
         unsafe { free_default(default_ptr, 0x4000) };
         unsafe { free(std::ptr::null_mut(), 0x4000) };
 
-        // Partial table -> incomplete route fallback to default.
+        // Partial table -> absent-route fallback to default for direct exports; the
+        // committed-resource helper reports Absent/skipped rather than a false null.
         write_table(&image, hook_alloc_addr, 0);
         let partial_ptr = unsafe { alloc(64, 0x4000) };
         assert!(!partial_ptr.is_null());
         unsafe { free(partial_ptr, 0x4000) };
+        assert_eq!(
+            xmem_alloc_through_title_hooks(&kernel, 4096, 0x4000),
+            XMemTitleHookAllocOutcome::Absent
+        );
         let cfg = take_hook_config();
         assert!(cfg.nested_failures.is_empty());
         assert!(cfg.alloc_calls.is_empty());
@@ -1261,6 +1266,27 @@ fn xmem_hook_traces_are_capped_gated_and_privacy_safe() {
             "trace exceeded xmem cap: {}",
             captured.len()
         );
+        assert!(
+            captured.iter().any(|line| {
+                line.contains("XMemAlloc(size=64, attrs=0x4000, route=absent) -> ok")
+            })
+        );
+        assert!(
+            captured
+                .iter()
+                .any(|line| { line.contains("XMemFree(attrs=0x4000, route=absent) -> ok") })
+        );
+        assert!(captured.iter().any(|line| {
+            line.contains("XMemAlloc(size=4096, attrs=0x4000, route=absent) -> skipped")
+        }));
+        assert!(
+            !captured
+                .iter()
+                .any(|line| line.contains("route=incomplete"))
+        );
+        assert!(!captured.iter().any(|line| {
+            line.contains("XMemAlloc(size=4096, attrs=0x4000, route=absent) -> null")
+        }));
         lines_for_check = captured;
 
         // Drop the active context and trace the no-context route.
@@ -1304,7 +1330,7 @@ fn xmem_hook_traces_are_capped_gated_and_privacy_safe() {
             routes.push(rest[..end].to_string());
         }
     }
-    for expected in ["hook", "default", "nested", "incomplete"] {
+    for expected in ["hook", "default", "nested", "absent"] {
         assert!(
             routes.iter().any(|r| r == expected),
             "missing route {expected}: {routes:?}"

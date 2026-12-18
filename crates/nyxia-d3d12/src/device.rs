@@ -3052,14 +3052,21 @@ enum CommittedBackingError {
 
 fn committed_buffer_import_eligible(
     host: &Arc<dyn HostGpu>,
+    buf_desc: &BufferDesc,
     address: usize,
     footprint: u64,
-    logical_size: u64,
 ) -> bool {
+    // Host memory import is backed by host-visible/upload memory in the host backend, not
+    // device-local VRAM. Only committed buffers on CPU-visible heaps (UPLOAD/READBACK)
+    // semantically expect host memory; DEFAULT/device-local buffers must keep normal
+    // device-local host allocations to preserve GPU locality and bandwidth.
+    if !buf_desc.memory.is_host_visible() {
+        return false;
+    }
     let Some(alignment) = host.host_memory_import_alignment() else {
         return false;
     };
-    if alignment == 0 || address == 0 || footprint < logical_size {
+    if alignment == 0 || address == 0 || footprint < buf_desc.size {
         return false;
     }
     let Ok(address_u64) = u64::try_from(address) else {
@@ -3090,7 +3097,7 @@ fn create_committed_buffer_with_guest(
         GuestAllocationOutcome::Failed => Err(CommittedBackingError::OutOfMemory),
         GuestAllocationOutcome::Allocated(address) if address != 0 => {
             let (host_result, imported) =
-                if committed_buffer_import_eligible(host, address, footprint, buf_desc.size) {
+                if committed_buffer_import_eligible(host, buf_desc, address, footprint) {
                     let import_desc = BufferDesc {
                         size: footprint,
                         ..*buf_desc
@@ -3099,8 +3106,10 @@ fn create_committed_buffer_with_guest(
                     // footprint-sized committed guest allocation and stays valid through the
                     // paired free after `destroy_buffer` and device quiescence; the title
                     // allocator hands out disjoint live ranges, `address` and `footprint` are
-                    // multiples of the host import alignment, and host/device access is
-                    // externally synchronized through the resource's Map/submit lifecycle.
+                    // multiples of the host import alignment, host/device access is externally
+                    // synchronized through the resource's Map/submit lifecycle, and only
+                    // CPU-visible Upload/Readback heaps reach this import path (DEFAULT stays
+                    // on device-local host allocations).
                     match unsafe { host.import_host_buffer(&import_desc, address) } {
                         Ok(id) => (Ok(id), true),
                         Err(_) => (host.create_buffer(buf_desc), false),

@@ -1608,6 +1608,17 @@ fn zero_copy_import_map_direct_flush_noop_and_wait_idle_ordering() {
         assert_eq!(imports[0].1, addr);
         assert!(host.created_buffers.lock().unwrap().is_empty());
         assert_eq!(host.wait_idle_calls.load(Ordering::Relaxed), 0);
+        let created_log = events.lock().unwrap().clone();
+        assert!(
+            created_log
+                .iter()
+                .any(|event| event == "import_host_buffer"),
+            "log={created_log:?}"
+        );
+        assert!(
+            !created_log.iter().any(|event| event == "create_buffer"),
+            "log={created_log:?}"
+        );
 
         // Direct Map returns the guest host pointer, counts nested map/unmap pairs, and
         // never opens host map windows or starts UploadTracker/shadow copies.
@@ -1653,11 +1664,13 @@ fn zero_copy_import_map_direct_flush_noop_and_wait_idle_ordering() {
 }
 
 #[test]
-fn imported_device_buffer_rejects_map_and_readback_maps_direct() {
+fn default_buffer_never_imports_and_readback_maps_direct() {
     let backing = aligned_backing();
     let addr = backing.as_ptr() as usize;
     for xbox in [false, true] {
-        // Device-class imported buffer: Map -> E_INVALIDARG, Drop order wait/destroy/free.
+        // Device-local DEFAULT heap buffer: never imports host memory even when the guest
+        // address/alignment would otherwise qualify; uses one host device-local create_buffer
+        // while retaining the guest allocation record for accounting/lifetime.
         let events = Arc::new(Mutex::new(Vec::new()));
         let host = Arc::new(RecordingHost::new(events.clone()));
         host.set_import_alignment(Some(64));
@@ -1665,36 +1678,57 @@ fn imported_device_buffer_rejects_map_and_readback_maps_direct() {
             RecordingAllocator::new([GuestAllocationOutcome::Allocated(addr)], events.clone());
         let dev_ptr = create_device_ptr(host.clone(), Some(allocator.clone()), xbox);
         let desc = buffer_desc(4096, 0);
-        let (hr, res) = call_committed(
-            dev_ptr,
-            xbox,
-            &heap_props(D3D12_HEAP_TYPE_DEFAULT),
-            &desc,
-            Some(&IID_ID3D12RESOURCE),
-        );
-        assert_eq!(hr, S_OK);
-        assert_eq!(host.import_calls.lock().unwrap().len(), 1);
-        assert!(host.created_buffers.lock().unwrap().is_empty());
-        let (map_hr, _) = resource_map(res);
-        assert_eq!(map_hr, E_INVALIDARG);
-        resource_unmap(res);
-        events.lock().unwrap().clear();
-        assert_eq!(unsafe { com_release(res) }, 0);
-        let log = events.lock().unwrap().clone();
-        let wait_pos = log.iter().position(|e| e == "wait_idle").unwrap();
-        let destroy_pos = log.iter().position(|e| e == "destroy_buffer").unwrap();
-        let free_pos = log.iter().position(|e| e == "free").unwrap();
-        assert!(
-            wait_pos < destroy_pos && destroy_pos < free_pos,
-            "log={log:?}"
-        );
-        assert_eq!(unsafe { com_release(dev_ptr) }, 0);
+        let created_events = {
+            let (hr, res) = call_committed(
+                dev_ptr,
+                xbox,
+                &heap_props(D3D12_HEAP_TYPE_DEFAULT),
+                &desc,
+                Some(&IID_ID3D12RESOURCE),
+            );
+            assert_eq!(hr, S_OK);
+            assert!(!res.is_null());
+            assert!(host.import_calls.lock().unwrap().is_empty());
+            let created = host.created_buffers.lock().unwrap().clone();
+            assert_eq!(created.len(), 1);
+            assert_eq!(created[0].size, 4096);
+            assert_eq!(created[0].memory, MemoryClass::Device);
+            let log = events.lock().unwrap().clone();
+            assert!(
+                log.iter().any(|event| event == "create_buffer"),
+                "log={log:?}"
+            );
+            assert!(
+                !log.iter().any(|event| event == "import_host_buffer"),
+                "default heap must never import host memory: log={log:?}"
+            );
+            let (map_hr, _) = resource_map(res);
+            assert_eq!(map_hr, E_INVALIDARG);
+            resource_unmap(res);
+            events.lock().unwrap().clear();
+            assert_eq!(unsafe { com_release(res) }, 0);
+            assert_eq!(host.wait_idle_calls.load(Ordering::Relaxed), 0);
+            assert_eq!(host.destroyed_buffers.lock().unwrap().len(), 1);
+            assert_eq!(
+                allocator.frees(),
+                vec![(addr, d3d12_guest_committed_resource_attributes(65_536))]
+            );
+            let log = events.lock().unwrap().clone();
+            let destroy_pos = log.iter().position(|e| e == "destroy_buffer").unwrap();
+            let free_pos = log.iter().position(|e| e == "free").unwrap();
+            assert!(destroy_pos < free_pos, "log={log:?}");
+            assert!(!log.iter().any(|e| e == "wait_idle"));
+            assert_eq!(unsafe { com_release(dev_ptr) }, 0);
+            log
+        };
+        let _ = created_events;
 
-        // Readback-class imported buffer also maps directly.
+        // Readback-class aligned buffer prefers host import and maps directly.
         let events = Arc::new(Mutex::new(Vec::new()));
         let host = Arc::new(RecordingHost::new(events.clone()));
         host.set_import_alignment(Some(64));
-        let allocator = RecordingAllocator::new([GuestAllocationOutcome::Allocated(addr)], events);
+        let allocator =
+            RecordingAllocator::new([GuestAllocationOutcome::Allocated(addr)], events.clone());
         let dev_ptr = create_device_ptr(host.clone(), Some(allocator.clone()), xbox);
         let (hr, res) = call_committed(
             dev_ptr,
@@ -1704,6 +1738,15 @@ fn imported_device_buffer_rejects_map_and_readback_maps_direct() {
             Some(&IID_ID3D12RESOURCE),
         );
         assert_eq!(hr, S_OK);
+        let imports = host.import_calls.lock().unwrap().clone();
+        assert_eq!(imports.len(), 1);
+        assert_eq!(imports[0].0.size, 65_536);
+        assert_eq!(imports[0].0.memory, MemoryClass::Readback);
+        assert_eq!(imports[0].1, addr);
+        assert!(host.created_buffers.lock().unwrap().is_empty());
+        let log = events.lock().unwrap().clone();
+        assert!(log.iter().any(|event| event == "import_host_buffer"));
+        assert!(!log.iter().any(|event| event == "create_buffer"));
         let (map_hr, ptr) = resource_map(res);
         assert_eq!(map_hr, S_OK);
         assert_eq!(ptr as usize, addr);
@@ -1720,8 +1763,9 @@ fn import_fallback_misalignment_import_error_and_fallback_map_shadow() {
     let backing = aligned_backing();
     let addr = backing.as_ptr() as usize;
 
-    // Helper to run fallback case with configurable host setup.
+    // Helper to run fallback case with configurable heap type and host setup.
     let run_case = |xbox: bool,
+                    heap_type: u32,
                     setup: &dyn Fn(&Arc<RecordingHost>),
                     expected_addr: usize,
                     expect_import: usize| {
@@ -1733,17 +1777,51 @@ fn import_fallback_misalignment_import_error_and_fallback_map_shadow() {
             events.clone(),
         );
         let dev_ptr = create_device_ptr(host.clone(), Some(allocator.clone()), xbox);
-        let hp = heap_props(D3D12_HEAP_TYPE_UPLOAD);
+        let hp = heap_props(heap_type);
         let bdesc = buffer_desc(4096, 0);
         let (footprint, attrs) = expected_buffer_attrs(4096);
         let (hr, res) = call_committed(dev_ptr, xbox, &hp, &bdesc, Some(&IID_ID3D12RESOURCE));
         assert_eq!(hr, S_OK);
         assert_eq!(host.import_calls.lock().unwrap().len(), expect_import);
-        assert_eq!(host.created_buffers.lock().unwrap().len(), 1);
-        assert_eq!(host.created_buffers.lock().unwrap()[0].size, 4096);
+        let created = host.created_buffers.lock().unwrap().clone();
+        assert_eq!(created.len(), 1);
+        assert_eq!(created[0].size, 4096);
+        assert_eq!(
+            created[0].memory,
+            match heap_type {
+                D3D12_HEAP_TYPE_UPLOAD => MemoryClass::Upload,
+                D3D12_HEAP_TYPE_READBACK => MemoryClass::Readback,
+                _ => MemoryClass::Device,
+            }
+        );
         assert_eq!(allocator.allocations(), vec![(footprint as usize, attrs)]);
+        let created_log = events.lock().unwrap().clone();
+        let create_pos = created_log
+            .iter()
+            .position(|event| event == "create_buffer")
+            .expect("fallback must call create_buffer");
+        if expect_import == 1 {
+            let import_pos = created_log
+                .iter()
+                .position(|event| event == "import_host_buffer")
+                .expect("import attempt must precede fallback create_buffer");
+            assert!(import_pos < create_pos, "log={created_log:?}");
+        } else {
+            assert!(
+                !created_log
+                    .iter()
+                    .any(|event| event == "import_host_buffer")
+            );
+        }
+        assert_eq!(
+            created_log
+                .iter()
+                .filter(|event| *event == "create_buffer")
+                .count(),
+            1
+        );
 
-        // Fallback Upload Map uses the shadow buffer, not the guest address.
+        // Fallback host-visible Map uses the shadow buffer, not the guest address.
         let (map_hr, ptr) = resource_map(res);
         assert_eq!(map_hr, S_OK);
         assert!(!ptr.is_null());
@@ -1754,14 +1832,12 @@ fn import_fallback_misalignment_import_error_and_fallback_map_shadow() {
             assert_eq!(std::ptr::read_volatile(ptr.cast::<u8>()), 0x33);
         }
         resource_unmap(res);
-        // Unmap copies shadow to host Upload buffer via map/unmap windows.
+        // Fallback host-visible Map/Unmap opens host windows (Upload copy-out or Readback read).
         assert!(host.map_buffer_calls.load(Ordering::Relaxed) >= 1);
         assert!(host.unmap_buffer_calls.load(Ordering::Relaxed) >= 1);
-        // UploadTracker flush uses host window for non-imported fallback.
+        // Upload flush stays safe for every non-imported fallback class.
         let res_obj = unsafe { &*(res as *const ID3D12Resource) };
-        let before_maps = host.map_buffer_calls.load(Ordering::Relaxed);
         assert!(res_obj.state.inner.flush_upload_if_mapped().is_ok());
-        let _ = before_maps;
 
         events.lock().unwrap().clear();
         assert_eq!(unsafe { com_release(res) }, 0);
@@ -1779,6 +1855,7 @@ fn import_fallback_misalignment_import_error_and_fallback_map_shadow() {
         // Host reports no import alignment -> fallback, no import call.
         run_case(
             xbox,
+            D3D12_HEAP_TYPE_UPLOAD,
             &|host: &Arc<RecordingHost>| host.set_import_alignment(None),
             addr,
             0,
@@ -1786,6 +1863,7 @@ fn import_fallback_misalignment_import_error_and_fallback_map_shadow() {
         // Guest address misaligned for host's reported alignment.
         run_case(
             xbox,
+            D3D12_HEAP_TYPE_UPLOAD,
             &|host: &Arc<RecordingHost>| host.set_import_alignment(Some(64)),
             addr + 8,
             0,
@@ -1793,6 +1871,7 @@ fn import_fallback_misalignment_import_error_and_fallback_map_shadow() {
         // Host alignment larger than footprint -> misaligned footprint.
         run_case(
             xbox,
+            D3D12_HEAP_TYPE_UPLOAD,
             &|host: &Arc<RecordingHost>| host.set_import_alignment(Some(131_072)),
             addr,
             0,
@@ -1800,6 +1879,7 @@ fn import_fallback_misalignment_import_error_and_fallback_map_shadow() {
         // Host import fails with Unsupported -> one fallback create_buffer, no retry.
         run_case(
             xbox,
+            D3D12_HEAP_TYPE_UPLOAD,
             &|host: &Arc<RecordingHost>| {
                 host.set_import_alignment(Some(64));
                 host.set_fail_import(Some(GpuError::Unsupported("host import")));
@@ -1810,9 +1890,36 @@ fn import_fallback_misalignment_import_error_and_fallback_map_shadow() {
         // Host import fails with InvalidArgument -> same fallback.
         run_case(
             xbox,
+            D3D12_HEAP_TYPE_UPLOAD,
             &|host: &Arc<RecordingHost>| {
                 host.set_import_alignment(Some(64));
                 host.set_fail_import(Some(GpuError::InvalidArgument("synthetic")));
+            },
+            addr,
+            1,
+        );
+        // Readback heap also prefers import when aligned, and falls back cleanly when
+        // unsupported, misaligned, or refused by the host import call.
+        run_case(
+            xbox,
+            D3D12_HEAP_TYPE_READBACK,
+            &|host: &Arc<RecordingHost>| host.set_import_alignment(None),
+            addr,
+            0,
+        );
+        run_case(
+            xbox,
+            D3D12_HEAP_TYPE_READBACK,
+            &|host: &Arc<RecordingHost>| host.set_import_alignment(Some(64)),
+            addr + 8,
+            0,
+        );
+        run_case(
+            xbox,
+            D3D12_HEAP_TYPE_READBACK,
+            &|host: &Arc<RecordingHost>| {
+                host.set_import_alignment(Some(64));
+                host.set_fail_import(Some(GpuError::Unsupported("host import")));
             },
             addr,
             1,
