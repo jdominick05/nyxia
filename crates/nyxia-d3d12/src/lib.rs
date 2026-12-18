@@ -41,10 +41,10 @@ pub use device::{
 };
 pub use dxgi::{FrameSink, IDXGIFactory4, IDXGISwapChain3, PresentedFrame, create_dxgi_factory4};
 pub use exports::{
-    D3D12RuntimeContext, D3D12RuntimeGuard, EventSignalerCallback, GuestVirtualAllocation,
-    VirtualAllocationQueryCallback, d3d12_export_table, win64_create_dxgi_factory1,
-    win64_create_dxgi_factory2, win64_d3d12_create_device,
-    win64_d3d12_create_root_signature_deserializer,
+    D3D12RuntimeContext, D3D12RuntimeGuard, EventSignalerCallback, GuestAllocationOutcome,
+    GuestResourceAllocator, GuestVirtualAllocation, VirtualAllocationQueryCallback,
+    d3d12_export_table, win64_create_dxgi_factory1, win64_create_dxgi_factory2,
+    win64_d3d12_create_device, win64_d3d12_create_root_signature_deserializer,
     win64_d3d12_create_versioned_root_signature_deserializer, win64_d3d12_get_debug_interface,
     win64_d3d12_serialize_root_signature, win64_d3d12_serialize_versioned_root_signature,
     win64_d3d12_xbox_create_device,

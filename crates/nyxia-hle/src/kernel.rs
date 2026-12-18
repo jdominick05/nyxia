@@ -1018,6 +1018,12 @@ impl KernelContext {
         &self.modules
     }
 
+    /// Access the shared host virtual-memory backend used for large default allocations.
+    #[must_use]
+    pub(crate) fn host_memory(&self) -> Arc<dyn HostMemory> {
+        Arc::clone(&self.memory)
+    }
+
     /// Access the dynamic TLS slot manager.
     #[must_use]
     pub const fn tls(&self) -> &TlsManager {

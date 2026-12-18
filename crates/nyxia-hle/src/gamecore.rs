@@ -6,10 +6,10 @@ use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Instant;
 
-use nyxia_os::GamepadState;
+use nyxia_os::{ALLOCATION_GRANULARITY, GamepadState, HostMemory, MemoryProtection, VirtualRegion};
 
 use crate::dstorage::E_NOTIMPL;
 use crate::exports::ExportRegistry;
@@ -25,6 +25,11 @@ const GAMEINPUT_E_DEVICE_NOT_FOUND: i32 = 0x838A_0002u32 as i32;
 
 const XMEM_PAGE_SIZE_DEFAULT: usize = 65_536; // 64 KiB
 const XMEM_ALIGNMENT: usize = 64;
+const XMEM_PAGE_CLASS_MASK: u64 = 0xC000;
+const XMEM_PAGE_CLASS_64K: u64 = 0x4000;
+const XMEM_PAGE_CLASS_2M: u64 = 0x8000;
+const XMEM_CLASS_2M_ALIGNMENT: usize = 2 * 1024 * 1024;
+const XMEM_HOOK_TABLE_SYMBOL: &str = "__XMemAllocationHooks__";
 const XMEM_MAX_PAGES_PER_CALL: u64 = 262_144; // 16 GiB physical / 64 KiB page
 
 static PROCESS_START: LazyLock<Instant> = LazyLock::new(Instant::now);
@@ -742,9 +747,26 @@ pub struct XMemWorkingSetStatistics {
     pub reserved_50: [u64; 5],
 }
 
+/// Backing storage for a tracked default `XMemAlloc` allocation.
+enum XMemBacking {
+    Heap {
+        size: usize,
+        alignment: usize,
+    },
+    Virtual {
+        region: VirtualRegion,
+        memory: Arc<dyn HostMemory>,
+    },
+}
+
+struct XMemAllocationRecord {
+    requested_size: usize,
+    backing: XMemBacking,
+}
+
 #[derive(Default)]
 struct XMemState {
-    allocs: HashMap<usize, usize>,
+    allocs: HashMap<usize, XMemAllocationRecord>,
     physical_pages: HashMap<u64, usize>,
     mappings: HashMap<usize, usize>,
     next_page_id: u64,
@@ -821,44 +843,365 @@ fn xmem_apply_mapping_ops(ops: &[XMemMappingOp]) {
     }
 }
 
-fn xmem_alloc_inner(size: usize) -> *mut c_void {
-    let actual = size.max(1);
-    let Ok(layout) = Layout::from_size_align(actual, XMEM_ALIGNMENT) else {
-        return std::ptr::null_mut();
-    };
-    // SAFETY: `actual >= 1` and `XMEM_ALIGNMENT` is a power of two.
-    let ptr = unsafe { alloc_zeroed(layout) };
-    if ptr.is_null() {
-        return std::ptr::null_mut();
-    }
-    let mut guard = XMEM_STATE.lock().unwrap_or_else(|e| e.into_inner());
-    guard.allocs.insert(ptr as usize, actual);
-    guard.allocated_virtual_bytes = guard.allocated_virtual_bytes.saturating_add(actual as u64);
-    guard.update_peak();
-    ptr as *mut c_void
+/// Outcome of requesting a guest allocation through the title `XMemAlloc` hook pair.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum XMemTitleHookAllocOutcome {
+    /// No complete title hook pair is currently resolved (or depth routing skipped it).
+    Absent,
+    /// The allocation succeeded at the non-zero guest pointer.
+    Allocated(usize),
+    /// The hook ran and returned null, or the default allocator failed.
+    Failed,
 }
 
-unsafe extern "win64" fn win64_xmem_alloc(size: usize, _attributes: u64) -> *mut c_void {
-    let ptr = xmem_alloc_inner(size);
-    if !ptr.is_null() && crate::trace::hle_trace_stderr_enabled() {
-        crate::trace::record_hle_call(format!("XMemAlloc(size={size}) -> {:#x}", ptr as usize));
+type XMemAllocHook = unsafe extern "win64" fn(size: usize, attributes: u64) -> *mut c_void;
+type XMemFreeHook = unsafe extern "win64" fn(address: *mut c_void, attributes: u64);
+
+thread_local! {
+    static XMEM_HOOK_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+struct XMemHookDepthGuard;
+
+impl XMemHookDepthGuard {
+    fn try_enter() -> Option<Self> {
+        XMEM_HOOK_DEPTH
+            .try_with(|depth| {
+                let current = depth.get();
+                if current != 0 {
+                    return None;
+                }
+                depth.set(current.saturating_add(1));
+                Some(Self)
+            })
+            .ok()
+            .flatten()
     }
+}
+
+impl Drop for XMemHookDepthGuard {
+    fn drop(&mut self) {
+        let _ = XMEM_HOOK_DEPTH.try_with(|depth| {
+            depth.set(depth.get().saturating_sub(1));
+        });
+    }
+}
+
+fn xmem_resolve_hooks(kernel: &KernelContext) -> Option<(usize, usize)> {
+    let (alloc, free) = kernel
+        .modules()
+        .guest_export_table_pair(XMEM_HOOK_TABLE_SYMBOL)?;
+    if alloc == 0 || free == 0 {
+        return None;
+    }
+    let alloc = usize::try_from(alloc).ok()?;
+    let free = usize::try_from(free).ok()?;
+    Some((alloc, free))
+}
+
+fn xmem_trace_alloc(size: usize, attributes: u64, route: &str, result: &str) {
+    xmem_trace(|| {
+        format!("XMemAlloc(size={size}, attrs={attributes:#x}, route={route}) -> {result}")
+    });
+}
+
+fn xmem_trace_free(attributes: u64, route: &str, result: &str) {
+    xmem_trace(|| format!("XMemFree(attrs={attributes:#x}, route={route}) -> {result}"));
+}
+
+fn xmem_default_alignment(size: usize, attributes: u64) -> usize {
+    match attributes & XMEM_PAGE_CLASS_MASK {
+        XMEM_PAGE_CLASS_2M => XMEM_CLASS_2M_ALIGNMENT,
+        XMEM_PAGE_CLASS_64K => XMEM_PAGE_SIZE_DEFAULT,
+        _ if size >= XMEM_PAGE_SIZE_DEFAULT => XMEM_PAGE_SIZE_DEFAULT,
+        _ => XMEM_ALIGNMENT,
+    }
+}
+
+fn xmem_align_up(value: usize, align: usize) -> Option<usize> {
+    debug_assert!(align.is_power_of_two());
+    value.checked_add(align - 1).map(|v| v & !(align - 1))
+}
+
+/// # Safety
+/// `address` must have been returned by [`xmem_alloc_default`] together with `backing`
+/// and must not have been released before.
+unsafe fn xmem_release_backing(address: usize, backing: XMemBacking) {
+    match backing {
+        XMemBacking::Heap { size, alignment } => {
+            if let Ok(layout) = Layout::from_size_align(size, alignment) {
+                // SAFETY: `address` was allocated by `alloc_zeroed` with this exact layout.
+                unsafe { dealloc(address as *mut u8, layout) };
+            }
+        }
+        XMemBacking::Virtual { region, memory } => {
+            let _ = memory.free(region);
+        }
+    }
+}
+
+fn xmem_alloc_default(size: usize, attributes: u64, kernel: Option<&KernelContext>) -> *mut c_void {
+    let requested = size.max(1);
+    let alignment = xmem_default_alignment(requested, attributes);
+    let use_virtual = kernel.is_some()
+        && (alignment >= XMEM_PAGE_SIZE_DEFAULT || requested >= XMEM_PAGE_SIZE_DEFAULT);
+    let (ptr, backing) = if use_virtual {
+        let Some(kernel) = kernel else {
+            return std::ptr::null_mut();
+        };
+        let memory = kernel.host_memory();
+        let Some(reserve_size) = xmem_align_up(requested, ALLOCATION_GRANULARITY) else {
+            return std::ptr::null_mut();
+        };
+        if !reserve_size.is_multiple_of(ALLOCATION_GRANULARITY) {
+            return std::ptr::null_mut();
+        }
+        let Ok(region) = memory.reserve(reserve_size, alignment) else {
+            return std::ptr::null_mut();
+        };
+        if memory
+            .commit(&region, 0, region.size(), MemoryProtection::ReadWrite)
+            .is_err()
+        {
+            let _ = memory.free(region);
+            return std::ptr::null_mut();
+        }
+        let base = region.base();
+        if base == 0 {
+            let _ = memory.free(region);
+            return std::ptr::null_mut();
+        }
+        (base as *mut c_void, XMemBacking::Virtual { region, memory })
+    } else {
+        let Ok(layout) = Layout::from_size_align(requested, alignment) else {
+            return std::ptr::null_mut();
+        };
+        // SAFETY: `requested >= 1` and `alignment` is a non-zero power of two.
+        let ptr = unsafe { alloc_zeroed(layout) };
+        if ptr.is_null() {
+            return std::ptr::null_mut();
+        }
+        (
+            ptr as *mut c_void,
+            XMemBacking::Heap {
+                size: requested,
+                alignment,
+            },
+        )
+    };
+
+    let mut guard = XMEM_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.allocs.contains_key(&(ptr as usize)) {
+        drop(guard);
+        // SAFETY: `ptr`/`backing` were just created above and never inserted.
+        unsafe { xmem_release_backing(ptr as usize, backing) };
+        return std::ptr::null_mut();
+    }
+    guard.allocs.insert(
+        ptr as usize,
+        XMemAllocationRecord {
+            requested_size: requested,
+            backing,
+        },
+    );
+    guard.allocated_virtual_bytes = guard
+        .allocated_virtual_bytes
+        .saturating_add(requested as u64);
+    guard.update_peak();
     ptr
 }
 
-unsafe extern "win64" fn win64_xmem_free(address: *mut c_void, _attributes: u64) {
+/// Returns whether `address` removed a tracked default allocation and released its backing.
+fn xmem_free_default(address: *mut c_void, _attributes: u64) -> bool {
     if address.is_null() {
+        return false;
+    }
+    let record = {
+        let mut guard = XMEM_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(record) = guard.allocs.remove(&(address as usize)) else {
+            return false;
+        };
+        guard.allocated_virtual_bytes = guard
+            .allocated_virtual_bytes
+            .saturating_sub(record.requested_size as u64);
+        record
+    };
+    // SAFETY: the removed record proves `address` was allocated with this backing.
+    unsafe { xmem_release_backing(address as usize, record.backing) };
+    true
+}
+
+/// Allocate guest memory through the current title's `XMemAlloc` hook pair when resolved
+/// and the calling thread is not already inside a hook; otherwise use the default allocator.
+pub fn xmem_alloc_guest(kernel: &KernelContext, size: usize, attributes: u64) -> *mut c_void {
+    if let Some((alloc_raw, _)) = xmem_resolve_hooks(kernel) {
+        if let Some(depth_guard) = XMemHookDepthGuard::try_enter() {
+            let ptr = {
+                let _exec = crate::tls_bridge::GuestTlsExecScope::enter();
+                // SAFETY: the resolved table entry is non-zero and follows the public
+                // `XMemAlloc(size, attributes) -> void*` Win64 hook contract.
+                unsafe { std::mem::transmute::<usize, XMemAllocHook>(alloc_raw)(size, attributes) }
+            };
+            drop(depth_guard);
+            xmem_trace_alloc(
+                size,
+                attributes,
+                "hook",
+                if ptr.is_null() { "null" } else { "ok" },
+            );
+            return ptr;
+        }
+        let ptr = xmem_alloc_default(size, attributes, Some(kernel));
+        xmem_trace_alloc(
+            size,
+            attributes,
+            "nested",
+            if ptr.is_null() { "null" } else { "ok" },
+        );
+        return ptr;
+    }
+    let ptr = xmem_alloc_default(size, attributes, Some(kernel));
+    xmem_trace_alloc(
+        size,
+        attributes,
+        "incomplete",
+        if ptr.is_null() { "null" } else { "ok" },
+    );
+    ptr
+}
+
+/// Free guest memory through the current title's `XMemFree` hook pair when resolved and
+/// the calling thread is not already inside a hook; otherwise use the default free path.
+pub fn xmem_free_guest(kernel: &KernelContext, address: *mut c_void, attributes: u64) {
+    if address.is_null() {
+        xmem_trace_free(attributes, "null", "ignored");
         return;
     }
-    let mut guard = XMEM_STATE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(actual) = guard.allocs.remove(&(address as usize)) {
-        guard.allocated_virtual_bytes = guard.allocated_virtual_bytes.saturating_sub(actual as u64);
-        drop(guard);
-        if let Ok(layout) = Layout::from_size_align(actual, XMEM_ALIGNMENT) {
-            // SAFETY: `address` was allocated with `layout` in `win64_xmem_alloc`.
-            unsafe { dealloc(address as *mut u8, layout) };
+    if let Some((_, free_raw)) = xmem_resolve_hooks(kernel) {
+        if let Some(depth_guard) = XMemHookDepthGuard::try_enter() {
+            {
+                let _exec = crate::tls_bridge::GuestTlsExecScope::enter();
+                // SAFETY: the resolved table entry is non-zero and follows the public
+                // `XMemFree(address, attributes)` Win64 hook contract.
+                unsafe {
+                    std::mem::transmute::<usize, XMemFreeHook>(free_raw)(address, attributes)
+                };
+            }
+            drop(depth_guard);
+            xmem_trace_free(attributes, "hook", "ok");
+            return;
+        }
+        let freed = xmem_free_default(address, attributes);
+        xmem_trace_free(attributes, "nested", if freed { "ok" } else { "ignored" });
+        return;
+    }
+    let freed = xmem_free_default(address, attributes);
+    xmem_trace_free(
+        attributes,
+        "incomplete",
+        if freed { "ok" } else { "ignored" },
+    );
+}
+
+/// Request a guest allocation through the title's `XMemAlloc` hook pair for a committed
+/// D3D12 resource.
+///
+/// Returns [`XMemTitleHookAllocOutcome::Absent`] without allocating when no complete hook
+/// pair is resolved. At nonzero hook depth (reentrant call from inside a hook) this routes
+/// to the default allocator and reports `Allocated`/`Failed` without invoking title code.
+pub fn xmem_alloc_through_title_hooks(
+    kernel: &KernelContext,
+    size: usize,
+    attributes: u64,
+) -> XMemTitleHookAllocOutcome {
+    let Some((alloc_raw, _)) = xmem_resolve_hooks(kernel) else {
+        xmem_trace_alloc(size, attributes, "incomplete", "null");
+        return XMemTitleHookAllocOutcome::Absent;
+    };
+    let ptr = if let Some(depth_guard) = XMemHookDepthGuard::try_enter() {
+        let ptr = {
+            let _exec = crate::tls_bridge::GuestTlsExecScope::enter();
+            // SAFETY: the resolved table entry is non-zero and follows the public
+            // `XMemAlloc(size, attributes) -> void*` Win64 hook contract.
+            unsafe { std::mem::transmute::<usize, XMemAllocHook>(alloc_raw)(size, attributes) }
+        };
+        drop(depth_guard);
+        xmem_trace_alloc(
+            size,
+            attributes,
+            "hook",
+            if ptr.is_null() { "null" } else { "ok" },
+        );
+        ptr
+    } else {
+        let ptr = xmem_alloc_default(size, attributes, Some(kernel));
+        xmem_trace_alloc(
+            size,
+            attributes,
+            "nested",
+            if ptr.is_null() { "null" } else { "ok" },
+        );
+        ptr
+    };
+    if ptr.is_null() {
+        XMemTitleHookAllocOutcome::Failed
+    } else {
+        XMemTitleHookAllocOutcome::Allocated(ptr as usize)
+    }
+}
+
+unsafe extern "win64" fn win64_xmem_alloc(size: usize, attributes: u64) -> *mut c_void {
+    match KernelContext::current() {
+        Some(kernel) => xmem_alloc_guest(&kernel, size, attributes),
+        None => {
+            let ptr = xmem_alloc_default(size, attributes, None);
+            xmem_trace_alloc(
+                size,
+                attributes,
+                "no_context",
+                if ptr.is_null() { "null" } else { "ok" },
+            );
+            ptr
         }
     }
+}
+
+unsafe extern "win64" fn win64_xmem_alloc_default(size: usize, attributes: u64) -> *mut c_void {
+    let kernel = KernelContext::current();
+    let ptr = xmem_alloc_default(size, attributes, kernel.as_deref());
+    xmem_trace_alloc(
+        size,
+        attributes,
+        "default",
+        if ptr.is_null() { "null" } else { "ok" },
+    );
+    ptr
+}
+
+unsafe extern "win64" fn win64_xmem_free(address: *mut c_void, attributes: u64) {
+    if let Some(kernel) = KernelContext::current() {
+        xmem_free_guest(&kernel, address, attributes);
+        return;
+    }
+    if address.is_null() {
+        xmem_trace_free(attributes, "no_context", "ignored");
+        return;
+    }
+    let freed = xmem_free_default(address, attributes);
+    xmem_trace_free(
+        attributes,
+        "no_context",
+        if freed { "ok" } else { "ignored" },
+    );
+}
+
+unsafe extern "win64" fn win64_xmem_free_default(address: *mut c_void, attributes: u64) {
+    if address.is_null() {
+        xmem_trace_free(attributes, "default", "ignored");
+        return;
+    }
+    let freed = xmem_free_default(address, attributes);
+    xmem_trace_free(attributes, "default", if freed { "ok" } else { "ignored" });
 }
 
 unsafe extern "win64" fn win64_xmem_allocate_physical_pages(
@@ -1317,7 +1660,7 @@ unsafe extern "win64" fn win64_xmem_virtual_alloc(
         }
     }
     // Fallback to tracked XMem allocation without `XMemAlloc` trace double-logging.
-    let ptr = xmem_alloc_inner(dw_size);
+    let ptr = xmem_alloc_default(dw_size, 0, None);
     trace_xmem_virtual_alloc(
         preferred,
         dw_size,
@@ -1361,8 +1704,8 @@ unsafe extern "win64" fn win64_xmem_virtual_query(
         guard
             .allocs
             .iter()
-            .find(|&(&b, &s)| addr >= b && addr < b.saturating_add(s))
-            .map(|(&b, &s)| (b, b, s, MEM_COMMIT, PAGE_READWRITE))
+            .find(|&(&b, rec)| addr >= b && addr < b.saturating_add(rec.requested_size))
+            .map(|(&b, rec)| (b, b, rec.requested_size, MEM_COMMIT, PAGE_READWRITE))
     };
     let (base, alloc_base, size, state, protect) = if let Some(hit) = xmem_hit {
         hit
@@ -1963,9 +2306,15 @@ pub fn register_gamecore_exports(registry: &mut ExportRegistry) {
     // xmem.dll
     let xmem_fns: [(&str, usize); 13] = [
         ("XMemAlloc", win64_xmem_alloc as *const () as usize),
-        ("XMemAllocDefault", win64_xmem_alloc as *const () as usize),
+        (
+            "XMemAllocDefault",
+            win64_xmem_alloc_default as *const () as usize,
+        ),
         ("XMemFree", win64_xmem_free as *const () as usize),
-        ("XMemFreeDefault", win64_xmem_free as *const () as usize),
+        (
+            "XMemFreeDefault",
+            win64_xmem_free_default as *const () as usize,
+        ),
         (
             "XMemAllocatePhysicalPages",
             win64_xmem_allocate_physical_pages as *const () as usize,

@@ -461,6 +461,116 @@ pub const fn dxgi_format_block_info(fmt: DXGI_FORMAT) -> Option<(u32, u32)> {
     })
 }
 
+/// `D3D12_GUEST_ALLOCATOR_ID_D3D` (`128`) placed in bits `16..23` of guest XMem attributes.
+pub const D3D12_GUEST_ALLOCATOR_ID: u64 = 128;
+/// Guest allocator-id field `(128 << 16)` for committed-resource `XMemAlloc` requests.
+pub const D3D12_GUEST_ALLOCATOR_ATTRIBUTE_BITS: u64 = D3D12_GUEST_ALLOCATOR_ID << 16;
+/// Observed public page-class bit for 64 KiB-granule allocations (`0x4000`).
+pub const D3D12_GUEST_PAGE_CLASS_64K_BITS: u64 = 0x4000;
+/// Observed public page-class bit for 2 MiB-granule allocations (`0x8000`).
+pub const D3D12_GUEST_PAGE_CLASS_2M_BITS: u64 = 0x8000;
+/// Footprint threshold at which committed resources request the 2 MiB page class.
+pub const D3D12_GUEST_PAGE_CLASS_2M_THRESHOLD: u64 = 2 * 1024 * 1024;
+
+/// Guest `XMemAlloc` attributes for a committed-resource request of `footprint` bytes.
+///
+/// Uses only the public allocator id (`128` in bits `16..23`) and observed page-class
+/// bits (`0x8000` for footprints `>= 2 MiB`, `0x4000` otherwise); all other bits are zero.
+#[must_use]
+pub const fn d3d12_guest_committed_resource_attributes(footprint: u64) -> u64 {
+    D3D12_GUEST_ALLOCATOR_ATTRIBUTE_BITS
+        | if footprint >= D3D12_GUEST_PAGE_CLASS_2M_THRESHOLD {
+            D3D12_GUEST_PAGE_CLASS_2M_BITS
+        } else {
+            D3D12_GUEST_PAGE_CLASS_64K_BITS
+        }
+}
+
+fn footprint_format_block_info(fmt: DXGI_FORMAT) -> Option<(u64, u64)> {
+    match fmt {
+        // Single-plane formats accepted by `dxgi_to_format` but not in `dxgi_format_block_info`.
+        DXGI_FORMAT_A8_UNORM => Some((1, 1)),
+        DXGI_FORMAT_R9G9B9E5_SHAREDEXP => Some((1, 4)),
+        _ => dxgi_format_block_info(fmt).map(|(dim, bytes)| (u64::from(dim), u64::from(bytes))),
+    }
+}
+
+fn footprint_align_up(value: u64, align: u64) -> Option<u64> {
+    debug_assert!(align.is_power_of_two());
+    value.checked_add(align - 1).map(|v| v & !(align - 1))
+}
+
+/// Deterministic 64 KiB-aligned logical allocation footprint for a committed D3D12 resource.
+///
+/// Buffers use `align_up(width.max(1), 64 KiB)`. Textures use public block-compression,
+/// 256-byte row-pitch, and 64 KiB placement alignment with per-subresource footprint rounding;
+/// `mip_levels == 0` expands to the full mip chain. Returns `None` for unsupported dimensions
+/// or formats and on arithmetic overflow. This helper is used only for guest allocation
+/// accounting and does not change `GetResourceAllocationInfo` or `GetCopyableFootprints`.
+#[must_use]
+pub fn d3d12_committed_resource_footprint(desc: &D3D12_RESOURCE_DESC) -> Option<u64> {
+    let placement = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+    match desc.dimension {
+        D3D12_RESOURCE_DIMENSION_BUFFER => footprint_align_up(desc.width.max(1), placement),
+        D3D12_RESOURCE_DIMENSION_TEXTURE1D
+        | D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        | D3D12_RESOURCE_DIMENSION_TEXTURE3D => {
+            let (block_dim, block_bytes) = footprint_format_block_info(desc.format)?;
+            let is_1d = desc.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D;
+            let is_3d = desc.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+            let base_w = desc.width.max(1);
+            let base_h = if is_1d {
+                1
+            } else {
+                u64::from(desc.height).max(1)
+            };
+            let base_d = if is_3d {
+                u64::from(desc.depth_or_array_size).max(1)
+            } else {
+                1
+            };
+            let array = if is_3d {
+                1
+            } else {
+                u64::from(desc.depth_or_array_size).max(1)
+            };
+            let mip_count = if desc.mip_levels == 0 {
+                let max_dim = base_w.max(base_h).max(base_d);
+                64 - u64::from(max_dim.leading_zeros())
+            } else {
+                u64::from(desc.mip_levels)
+            };
+            let samples = u64::from(desc.sample_desc.count).max(1);
+            let pitch_align = u64::from(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
+            let mut total = 0u64;
+            for mip in 0..mip_count {
+                let (w, h, d) = if mip >= 64 {
+                    (1, 1, 1)
+                } else {
+                    (
+                        (base_w >> mip).max(1),
+                        (base_h >> mip).max(1),
+                        (base_d >> mip).max(1),
+                    )
+                };
+                let blocks_w = w.div_ceil(block_dim);
+                let rows = h.div_ceil(block_dim);
+                let row_size = blocks_w.checked_mul(block_bytes)?;
+                let row_pitch = footprint_align_up(row_size, pitch_align)?;
+                let slice_bytes = rows
+                    .checked_mul(row_pitch)?
+                    .checked_mul(d)?
+                    .checked_mul(samples)?;
+                let aligned_slice = footprint_align_up(slice_bytes, placement)?;
+                let contribution = aligned_slice.checked_mul(array)?;
+                total = total.checked_add(contribution)?;
+            }
+            footprint_align_up(total, placement)
+        }
+        _ => None,
+    }
+}
+
 /// Convert a `DXGI_FORMAT` into an [`IndexFormat`].
 pub const fn dxgi_to_index_format(fmt: DXGI_FORMAT) -> Option<IndexFormat> {
     match fmt {

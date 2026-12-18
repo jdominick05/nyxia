@@ -46,7 +46,10 @@ pub use exception_dispatch::{
     unregister_vectored_exception_handler,
 };
 pub use exports::{ExportKey, ExportRegistry, normalize_module_name};
-pub use gamecore::register_gamecore_exports;
+pub use gamecore::{
+    XMemTitleHookAllocOutcome, register_gamecore_exports, xmem_alloc_guest,
+    xmem_alloc_through_title_hooks, xmem_free_guest,
+};
 pub use gdk::register_gdk_exports;
 pub use handles::{
     FileHandleState, HandleObject, HandleTable, HleHandle, INVALID_HANDLE_VALUE, ThreadHandleState,
