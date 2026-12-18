@@ -36,29 +36,6 @@ macro_rules! hresult_notimpl_stub {
     };
 }
 
-pub(crate) unsafe extern "win64" fn dev_copy_descriptors(
-    this: *mut c_void,
-    _num_dest_ranges: u32,
-    _dest_range_starts: *const c_void,
-    _dest_range_sizes: *const u32,
-    _num_src_ranges: u32,
-    _src_range_starts: *const c_void,
-    _src_range_sizes: *const u32,
-    _heaps_type: u32,
-) {
-    trace_device_slot(23, "CopyDescriptors", this);
-}
-
-pub(crate) unsafe extern "win64" fn dev_copy_descriptors_simple(
-    this: *mut c_void,
-    _num_descriptors: u32,
-    _dest_range_start: D3D12_CPU_DESCRIPTOR_HANDLE,
-    _src_range_start: D3D12_CPU_DESCRIPTOR_HANDLE,
-    _heaps_type: u32,
-) {
-    trace_device_slot(24, "CopyDescriptorsSimple", this);
-}
-
 /// `ID3D12Device::GetCustomHeapProperties` (slot 26): map UPLOAD/READBACK through, default others.
 ///
 /// Dual-convention sret: `arg1` is either the registered device `this` with `result` in `arg2`

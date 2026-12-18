@@ -19,18 +19,28 @@ use crate::com::GUID;
 pub type D3D12_GPU_VIRTUAL_ADDRESS = u64;
 
 /// CPU descriptor handle (`#[repr(C)]`).
+///
+/// For a live descriptor heap, `ptr` is the address of the first 32-byte descriptor slot in
+/// CPU-addressable heap backing storage. The bytes at that address are opaque host storage;
+/// applications offset and pass handles through D3D12 APIs rather than interpreting descriptor
+/// contents directly. Handles are not refcounted or generational and are invalid after their
+/// heap is destroyed (public D3D12 contract); an address-like handle value must not be used as
+/// a post-destruction identity token.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct D3D12_CPU_DESCRIPTOR_HANDLE {
-    /// Opaque handle value (host-encoded `(heap_id, slot_index)`).
+    /// Address-like opaque CPU descriptor handle value.
     pub ptr: usize,
 }
 
 /// GPU descriptor handle (`#[repr(C)]`).
+///
+/// Returns `0` for non-shader-visible heaps and for RTV/DSV heaps; shader-visible
+/// CBV/SRV/UAV and sampler heaps return an opaque non-zero encoded token.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct D3D12_GPU_DESCRIPTOR_HANDLE {
-    /// Opaque handle value (`0` for non-shader-visible heaps).
+    /// Opaque GPU descriptor handle value (`0` when no shader-visible handle exists).
     pub ptr: u64,
 }
 

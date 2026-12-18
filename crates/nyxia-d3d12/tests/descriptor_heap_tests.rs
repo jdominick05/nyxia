@@ -1,0 +1,3308 @@
+//! Clean-room synthetic tests for the public D3D12 descriptor-heap contract (M8O, issue #156).
+//!
+//! All descriptors, buffers, GUIDs, and handles are synthetic. No live title data is used.
+
+use std::collections::BTreeMap;
+use std::ffi::c_void;
+use std::mem::{align_of, transmute};
+use std::process::Command;
+use std::sync::{Arc, Mutex};
+
+use gantry_host_api::HostGpu;
+use gantry_host_api::command::{
+    Barrier, BufferCopy, BufferTextureCopy, CommandListKind, DescriptorTable, DispatchArgs,
+    DrawArgs, DrawIndexedArgs, IndexBufferView, RenderPassDesc, RootConstants, RootDescriptor,
+    ScissorRect, SubmitDesc, TextureCopy, VertexBufferView, Viewport,
+};
+use gantry_host_api::descriptor::{
+    Descriptor, DescriptorCopy, DescriptorHeapDesc, DescriptorKind, DescriptorRange,
+};
+use gantry_host_api::device::{AdapterInfo, DeviceInfo, Features};
+use gantry_host_api::error::{GpuError, GpuResult};
+use gantry_host_api::handle::{
+    BufferId, CommandListId, ComputePipelineId, DescriptorHeapId, FenceId, GraphicsPipelineId,
+    HeapId, RootSignatureId, SwapchainId, TextureId, TextureViewId,
+};
+use gantry_host_api::mock::MockHost;
+use gantry_host_api::pipeline::{
+    ComputePipelineDesc, GraphicsPipelineDesc, RootSignatureDesc, TableRange,
+};
+use gantry_host_api::resource::{
+    BufferDesc, GpuAddress, MappedRange, MemoryHeapDesc, TextureDesc, TextureViewDesc,
+};
+use gantry_host_api::swapchain::{AcquiredImage, PresentResult, SwapchainDesc, SwapchainInfo};
+
+use nyxia_d3d12::cmdlist::ID3D12GraphicsCommandList;
+use nyxia_d3d12::com::{
+    ComPtr, E_FAIL, E_INVALIDARG, E_NOINTERFACE, E_OUTOFMEMORY, GUID, HRESULT,
+    IID_ID3D12COMMAND_ALLOCATOR, IID_ID3D12DESCRIPTOR_HEAP, IID_ID3D12DEVICE_CHILD,
+    IID_ID3D12GRAPHICS_COMMAND_LIST, IID_ID3D12OBJECT, IID_ID3D12PAGEABLE, IID_ID3D12RESOURCE,
+    IID_ID3D12ROOT_SIGNATURE, IID_IUNKNOWN, IUnknownVtbl, S_FALSE, S_OK,
+};
+use nyxia_d3d12::device::{ID3D12Device, create_device};
+use nyxia_d3d12::heap::{
+    CpuDescriptorSlot, DESCRIPTOR_HANDLE_INCREMENT, ID3D12DescriptorHeap,
+    MAX_DESCRIPTOR_HEAP_DESCRIPTORS, decode_gpu_handle, encode_gpu_handle,
+};
+use nyxia_d3d12::resource::ID3D12Resource;
+use nyxia_d3d12::root_sig::{NyrsRootSignature, RootParamMeta};
+use nyxia_d3d12::types::{
+    D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_CONSTANT_BUFFER_VIEW_DESC, D3D12_CPU_DESCRIPTOR_HANDLE,
+    D3D12_DEPTH_STENCIL_VIEW_DESC, D3D12_DESCRIPTOR_HEAP_DESC, D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+    D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+    D3D12_DESCRIPTOR_HEAP_TYPE_DSV, D3D12_DESCRIPTOR_HEAP_TYPE_NUM_TYPES,
+    D3D12_DESCRIPTOR_HEAP_TYPE_RTV, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
+    D3D12_GPU_DESCRIPTOR_HANDLE, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES,
+    D3D12_HEAP_TYPE_DEFAULT, D3D12_RENDER_TARGET_VIEW_DESC, D3D12_RESOURCE_DESC,
+    D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON,
+    D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_SAMPLER_DESC, D3D12_SAMPLER_DESC2,
+    D3D12_SHADER_RESOURCE_VIEW_DESC, D3D12_UNORDERED_ACCESS_VIEW_DESC, DXGI_FORMAT_D32_FLOAT,
+    DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_UNKNOWN,
+};
+
+// ---------------------------------------------------------------------------
+// Host test double: MockHost for non-descriptor objects, deterministic
+// descriptor-heap storage/recording and failure injection.
+// ---------------------------------------------------------------------------
+
+struct HostHeap {
+    desc: DescriptorHeapDesc,
+    slots: Vec<Option<Descriptor>>,
+    flushes: u32,
+}
+
+#[derive(Default)]
+struct DescriptorHostState {
+    heaps: BTreeMap<DescriptorHeapId, HostHeap>,
+    next_id: u32,
+}
+
+struct RecordingHost {
+    inner: MockHost,
+    features: Features,
+    descriptors: Mutex<DescriptorHostState>,
+    created_heaps: Mutex<Vec<DescriptorHeapDesc>>,
+    destroyed_heaps: Mutex<Vec<DescriptorHeapId>>,
+    write_calls: Mutex<Vec<(DescriptorHeapId, u32, Vec<Descriptor>)>>,
+    copy_calls: Mutex<Vec<Vec<DescriptorCopy>>>,
+    flush_calls: Mutex<Vec<DescriptorRange>>,
+    table_calls: Mutex<Vec<(u32, Vec<DescriptorRange>)>>,
+    root_constants_calls: Mutex<Vec<(u32, Vec<u32>)>>,
+    descriptor_heap_bind_calls: Mutex<Vec<Vec<DescriptorHeapId>>>,
+    clears: Mutex<Vec<(u8, TextureViewId)>>,
+    render_passes: Mutex<Vec<(Vec<TextureViewId>, Option<TextureViewId>)>>,
+    fail_create_heap: Mutex<Option<GpuError>>,
+    fail_write: Mutex<Option<GpuError>>,
+    fail_copy: Mutex<Option<GpuError>>,
+    fail_view_at: Mutex<Option<usize>>,
+    view_create_calls: Mutex<Vec<TextureViewDesc>>,
+    view_destroy_calls: Mutex<Vec<TextureViewId>>,
+}
+
+impl RecordingHost {
+    fn new() -> Self {
+        let inner = MockHost::new();
+        let mut features = *inner.features();
+        features.max_descriptor_heap_size = 1 << 24;
+        features.descriptor_heap_roots = true;
+        Self {
+            inner,
+            features,
+            descriptors: Mutex::new(DescriptorHostState::default()),
+            created_heaps: Mutex::new(Vec::new()),
+            destroyed_heaps: Mutex::new(Vec::new()),
+            write_calls: Mutex::new(Vec::new()),
+            copy_calls: Mutex::new(Vec::new()),
+            flush_calls: Mutex::new(Vec::new()),
+            table_calls: Mutex::new(Vec::new()),
+            root_constants_calls: Mutex::new(Vec::new()),
+            descriptor_heap_bind_calls: Mutex::new(Vec::new()),
+            clears: Mutex::new(Vec::new()),
+            render_passes: Mutex::new(Vec::new()),
+            fail_create_heap: Mutex::new(None),
+            fail_write: Mutex::new(None),
+            fail_copy: Mutex::new(None),
+            fail_view_at: Mutex::new(None),
+            view_create_calls: Mutex::new(Vec::new()),
+            view_destroy_calls: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn with_max_descriptor_heap_size(max: u32) -> Self {
+        let mut host = Self::new();
+        host.features.max_descriptor_heap_size = max;
+        host
+    }
+
+    fn set_fail_create_heap(&self, error: Option<GpuError>) {
+        *self.fail_create_heap.lock().unwrap() = error;
+    }
+
+    fn set_fail_write(&self, error: Option<GpuError>) {
+        *self.fail_write.lock().unwrap() = error;
+    }
+
+    fn set_fail_copy(&self, error: Option<GpuError>) {
+        *self.fail_copy.lock().unwrap() = error;
+    }
+
+    fn set_fail_view_at(&self, call_index: Option<usize>) {
+        *self.fail_view_at.lock().unwrap() = call_index;
+    }
+
+    fn created_heaps(&self) -> Vec<DescriptorHeapDesc> {
+        self.created_heaps.lock().unwrap().clone()
+    }
+
+    fn destroyed_heaps(&self) -> Vec<DescriptorHeapId> {
+        self.destroyed_heaps.lock().unwrap().clone()
+    }
+
+    fn write_calls(&self) -> Vec<(DescriptorHeapId, u32, Vec<Descriptor>)> {
+        self.write_calls.lock().unwrap().clone()
+    }
+
+    fn clear_write_calls(&self) {
+        self.write_calls.lock().unwrap().clear();
+    }
+
+    fn copy_calls(&self) -> Vec<Vec<DescriptorCopy>> {
+        self.copy_calls.lock().unwrap().clone()
+    }
+
+    fn clear_copy_calls(&self) {
+        self.copy_calls.lock().unwrap().clear();
+    }
+
+    fn flush_calls(&self) -> Vec<DescriptorRange> {
+        self.flush_calls.lock().unwrap().clone()
+    }
+
+    fn clear_flush_calls(&self) {
+        self.flush_calls.lock().unwrap().clear();
+    }
+
+    fn table_calls(&self) -> Vec<(u32, Vec<DescriptorRange>)> {
+        self.table_calls.lock().unwrap().clone()
+    }
+
+    fn root_constants_calls(&self) -> Vec<(u32, Vec<u32>)> {
+        self.root_constants_calls.lock().unwrap().clone()
+    }
+
+    fn descriptor_heap_bind_calls(&self) -> Vec<Vec<DescriptorHeapId>> {
+        self.descriptor_heap_bind_calls.lock().unwrap().clone()
+    }
+
+    fn clear_calls(&self) -> Vec<(u8, TextureViewId)> {
+        self.clears.lock().unwrap().clone()
+    }
+
+    fn render_passes(&self) -> Vec<(Vec<TextureViewId>, Option<TextureViewId>)> {
+        self.render_passes.lock().unwrap().clone()
+    }
+
+    fn view_create_calls(&self) -> Vec<TextureViewDesc> {
+        self.view_create_calls.lock().unwrap().clone()
+    }
+
+    fn view_destroy_calls(&self) -> Vec<TextureViewId> {
+        self.view_destroy_calls.lock().unwrap().clone()
+    }
+
+    fn host_descriptor(&self, heap: DescriptorHeapId, slot: u32) -> Option<Descriptor> {
+        let state = self.descriptors.lock().unwrap();
+        state
+            .heaps
+            .get(&heap)?
+            .slots
+            .get(slot as usize)
+            .copied()
+            .flatten()
+    }
+
+    fn host_heap_flushes(&self, heap: DescriptorHeapId) -> u32 {
+        let state = self.descriptors.lock().unwrap();
+        state.heaps.get(&heap).map_or(0, |h| h.flushes)
+    }
+}
+
+macro_rules! forward_hostgpu_rest {
+    () => {
+        fn adapter_info(&self) -> &AdapterInfo {
+            self.inner.adapter_info()
+        }
+
+        fn device_info(&self) -> DeviceInfo {
+            self.inner.device_info()
+        }
+
+        fn buffer_desc(&self, buffer: BufferId) -> GpuResult<BufferDesc> {
+            self.inner.buffer_desc(buffer)
+        }
+
+        fn buffer_address(&self, buffer: BufferId) -> GpuResult<GpuAddress> {
+            self.inner.buffer_address(buffer)
+        }
+
+        fn map_buffer(
+            &self,
+            buffer: BufferId,
+            offset: u64,
+            size: u64,
+        ) -> GpuResult<MappedRange<'_>> {
+            self.inner.map_buffer(buffer, offset, size)
+        }
+
+        fn unmap_buffer(&self, range: MappedRange<'_>) {
+            self.inner.unmap_buffer(range);
+        }
+
+        fn texture_desc(&self, texture: TextureId) -> GpuResult<TextureDesc> {
+            self.inner.texture_desc(texture)
+        }
+
+        fn create_root_signature(
+            &self,
+            desc: &RootSignatureDesc<'_>,
+        ) -> GpuResult<RootSignatureId> {
+            self.inner.create_root_signature(desc)
+        }
+
+        fn destroy_root_signature(&self, signature: RootSignatureId) {
+            self.inner.destroy_root_signature(signature);
+        }
+
+        fn create_graphics_pipeline(
+            &self,
+            desc: &GraphicsPipelineDesc<'_>,
+        ) -> GpuResult<GraphicsPipelineId> {
+            self.inner.create_graphics_pipeline(desc)
+        }
+
+        fn destroy_graphics_pipeline(&self, pipeline: GraphicsPipelineId) {
+            self.inner.destroy_graphics_pipeline(pipeline);
+        }
+
+        fn create_compute_pipeline(
+            &self,
+            desc: &ComputePipelineDesc<'_>,
+        ) -> GpuResult<ComputePipelineId> {
+            self.inner.create_compute_pipeline(desc)
+        }
+
+        fn destroy_compute_pipeline(&self, pipeline: ComputePipelineId) {
+            self.inner.destroy_compute_pipeline(pipeline);
+        }
+
+        fn create_command_list(&self, kind: CommandListKind) -> GpuResult<CommandListId> {
+            self.inner.create_command_list(kind)
+        }
+
+        fn destroy_command_list(&self, list: CommandListId) {
+            self.inner.destroy_command_list(list);
+        }
+
+        fn begin_command_list(&self, list: CommandListId) -> GpuResult<()> {
+            self.inner.begin_command_list(list)
+        }
+
+        fn end_command_list(&self, list: CommandListId) -> GpuResult<()> {
+            self.inner.end_command_list(list)
+        }
+
+        fn reset_command_list(&self, list: CommandListId) -> GpuResult<()> {
+            self.inner.reset_command_list(list)
+        }
+
+        fn barriers(&self, list: CommandListId, barriers: &[Barrier]) -> GpuResult<()> {
+            self.inner.barriers(list, barriers)
+        }
+
+        fn copy_buffer(&self, list: CommandListId, copy: &BufferCopy) -> GpuResult<()> {
+            self.inner.copy_buffer(list, copy)
+        }
+
+        fn copy_texture(&self, list: CommandListId, copy: &TextureCopy) -> GpuResult<()> {
+            self.inner.copy_texture(list, copy)
+        }
+
+        fn copy_buffer_to_texture(
+            &self,
+            list: CommandListId,
+            copy: &BufferTextureCopy,
+        ) -> GpuResult<()> {
+            self.inner.copy_buffer_to_texture(list, copy)
+        }
+
+        fn copy_texture_to_buffer(
+            &self,
+            list: CommandListId,
+            copy: &BufferTextureCopy,
+        ) -> GpuResult<()> {
+            self.inner.copy_texture_to_buffer(list, copy)
+        }
+
+        fn set_viewports(&self, list: CommandListId, viewports: &[Viewport]) -> GpuResult<()> {
+            self.inner.set_viewports(list, viewports)
+        }
+
+        fn set_scissors(&self, list: CommandListId, scissors: &[ScissorRect]) -> GpuResult<()> {
+            self.inner.set_scissors(list, scissors)
+        }
+
+        fn bind_graphics_pipeline(
+            &self,
+            list: CommandListId,
+            pipeline: GraphicsPipelineId,
+        ) -> GpuResult<()> {
+            self.inner.bind_graphics_pipeline(list, pipeline)
+        }
+
+        fn bind_compute_pipeline(
+            &self,
+            list: CommandListId,
+            pipeline: ComputePipelineId,
+        ) -> GpuResult<()> {
+            self.inner.bind_compute_pipeline(list, pipeline)
+        }
+
+        fn set_root_descriptor(
+            &self,
+            list: CommandListId,
+            descriptor: RootDescriptor,
+        ) -> GpuResult<()> {
+            self.inner.set_root_descriptor(list, descriptor)
+        }
+
+        fn set_vertex_buffers(
+            &self,
+            list: CommandListId,
+            first_slot: u32,
+            views: &[VertexBufferView],
+        ) -> GpuResult<()> {
+            self.inner.set_vertex_buffers(list, first_slot, views)
+        }
+
+        fn set_index_buffer(&self, list: CommandListId, view: IndexBufferView) -> GpuResult<()> {
+            self.inner.set_index_buffer(list, view)
+        }
+
+        fn draw(&self, list: CommandListId, args: DrawArgs) -> GpuResult<()> {
+            self.inner.draw(list, args)
+        }
+
+        fn draw_indexed(&self, list: CommandListId, args: DrawIndexedArgs) -> GpuResult<()> {
+            self.inner.draw_indexed(list, args)
+        }
+
+        fn dispatch(&self, list: CommandListId, args: DispatchArgs) -> GpuResult<()> {
+            self.inner.dispatch(list, args)
+        }
+
+        fn create_fence(&self, initial_value: u64) -> GpuResult<FenceId> {
+            self.inner.create_fence(initial_value)
+        }
+
+        fn destroy_fence(&self, fence: FenceId) {
+            self.inner.destroy_fence(fence);
+        }
+
+        fn fence_value(&self, fence: FenceId) -> GpuResult<u64> {
+            self.inner.fence_value(fence)
+        }
+
+        fn submit(&self, desc: &SubmitDesc<'_>) -> GpuResult<()> {
+            self.inner.submit(desc)
+        }
+
+        fn wait_fence(&self, fence: FenceId, value: u64, timeout_ns: Option<u64>) -> GpuResult<()> {
+            self.inner.wait_fence(fence, value, timeout_ns)
+        }
+
+        fn wait_idle(&self) -> GpuResult<()> {
+            self.inner.wait_idle()
+        }
+
+        fn create_swapchain(&self, desc: &SwapchainDesc) -> GpuResult<SwapchainId> {
+            self.inner.create_swapchain(desc)
+        }
+
+        fn destroy_swapchain(&self, swapchain: SwapchainId) {
+            self.inner.destroy_swapchain(swapchain);
+        }
+
+        fn swapchain_info(&self, swapchain: SwapchainId) -> GpuResult<SwapchainInfo> {
+            self.inner.swapchain_info(swapchain)
+        }
+
+        fn acquire_next_image(
+            &self,
+            swapchain: SwapchainId,
+            timeout_ns: Option<u64>,
+        ) -> GpuResult<AcquiredImage> {
+            self.inner.acquire_next_image(swapchain, timeout_ns)
+        }
+
+        fn present(
+            &self,
+            swapchain: SwapchainId,
+            image: AcquiredImage,
+        ) -> GpuResult<PresentResult> {
+            self.inner.present(swapchain, image)
+        }
+
+        fn resize_swapchain(
+            &self,
+            swapchain: SwapchainId,
+            width: u32,
+            height: u32,
+        ) -> GpuResult<SwapchainInfo> {
+            self.inner.resize_swapchain(swapchain, width, height)
+        }
+
+        fn create_heap(&self, desc: &MemoryHeapDesc) -> GpuResult<HeapId> {
+            self.inner.create_heap(desc)
+        }
+
+        fn destroy_heap(&self, heap: HeapId) {
+            self.inner.destroy_heap(heap);
+        }
+
+        fn create_placed_buffer(
+            &self,
+            heap: HeapId,
+            offset: u64,
+            desc: &BufferDesc,
+        ) -> GpuResult<BufferId> {
+            self.inner.create_placed_buffer(heap, offset, desc)
+        }
+    };
+}
+
+impl HostGpu for RecordingHost {
+    forward_hostgpu_rest!();
+
+    fn features(&self) -> &Features {
+        &self.features
+    }
+
+    fn create_buffer(&self, desc: &BufferDesc) -> GpuResult<BufferId> {
+        self.inner.create_buffer(desc)
+    }
+
+    fn destroy_buffer(&self, buffer: BufferId) {
+        self.inner.destroy_buffer(buffer);
+    }
+
+    fn create_texture(&self, desc: &TextureDesc) -> GpuResult<TextureId> {
+        self.inner.create_texture(desc)
+    }
+
+    fn destroy_texture(&self, texture: TextureId) {
+        self.inner.destroy_texture(texture);
+    }
+
+    fn create_texture_view(&self, desc: &TextureViewDesc) -> GpuResult<TextureViewId> {
+        let index = {
+            let mut calls = self.view_create_calls.lock().unwrap();
+            let index = calls.len();
+            calls.push(*desc);
+            index
+        };
+        if *self.fail_view_at.lock().unwrap() == Some(index) {
+            return Err(GpuError::Unsupported("view create failure"));
+        }
+        self.inner.create_texture_view(desc)
+    }
+
+    fn destroy_texture_view(&self, view: TextureViewId) {
+        self.view_destroy_calls.lock().unwrap().push(view);
+        self.inner.destroy_texture_view(view);
+    }
+
+    fn create_descriptor_heap(&self, desc: &DescriptorHeapDesc) -> GpuResult<DescriptorHeapId> {
+        self.created_heaps.lock().unwrap().push(*desc);
+        if let Some(error) = *self.fail_create_heap.lock().unwrap() {
+            return Err(error);
+        }
+        if desc.count == 0 {
+            return Err(GpuError::InvalidArgument("empty descriptor heap"));
+        }
+        if desc.count > self.features.max_descriptor_heap_size {
+            return Err(GpuError::OutOfMemory);
+        }
+        let mut state = self.descriptors.lock().unwrap();
+        let id = DescriptorHeapId::new(state.next_id, 1);
+        state.next_id = state.next_id.wrapping_add(1);
+        state.heaps.insert(
+            id,
+            HostHeap {
+                desc: *desc,
+                slots: vec![None; desc.count as usize],
+                flushes: 0,
+            },
+        );
+        Ok(id)
+    }
+
+    fn destroy_descriptor_heap(&self, heap: DescriptorHeapId) {
+        self.destroyed_heaps.lock().unwrap().push(heap);
+        self.descriptors.lock().unwrap().heaps.remove(&heap);
+    }
+
+    fn write_descriptors(
+        &self,
+        heap: DescriptorHeapId,
+        first: u32,
+        descriptors: &[Descriptor],
+    ) -> GpuResult<()> {
+        self.write_calls
+            .lock()
+            .unwrap()
+            .push((heap, first, descriptors.to_vec()));
+        if let Some(error) = *self.fail_write.lock().unwrap() {
+            return Err(error);
+        }
+        let mut state = self.descriptors.lock().unwrap();
+        let Some(host_heap) = state.heaps.get_mut(&heap) else {
+            return Err(GpuError::InvalidHandle);
+        };
+        let end = first
+            .checked_add(descriptors.len() as u32)
+            .ok_or(GpuError::OutOfRange)?;
+        if end > host_heap.desc.count {
+            return Err(GpuError::OutOfRange);
+        }
+        for descriptor in descriptors {
+            match (host_heap.desc.kind, descriptor) {
+                (DescriptorKind::Sampler, Descriptor::Sampler(_))
+                | (DescriptorKind::Sampler, Descriptor::SamplerEx(_)) => {}
+                (
+                    DescriptorKind::ConstantBufferView
+                    | DescriptorKind::ShaderResourceView
+                    | DescriptorKind::UnorderedAccessView,
+                    Descriptor::Buffer(_),
+                )
+                | (
+                    DescriptorKind::ShaderResourceView | DescriptorKind::UnorderedAccessView,
+                    Descriptor::Texture(_),
+                )
+                | (
+                    DescriptorKind::ShaderResourceView | DescriptorKind::UnorderedAccessView,
+                    Descriptor::StorageTexture(_),
+                ) => {}
+                _ => return Err(GpuError::InvalidArgument("descriptor kind mismatch")),
+            }
+        }
+        for (offset, descriptor) in descriptors.iter().enumerate() {
+            host_heap.slots[first as usize + offset] = Some(*descriptor);
+        }
+        Ok(())
+    }
+
+    fn copy_descriptors(&self, copies: &[DescriptorCopy]) -> GpuResult<()> {
+        self.copy_calls.lock().unwrap().push(copies.to_vec());
+        if let Some(error) = *self.fail_copy.lock().unwrap() {
+            return Err(error);
+        }
+        let mut state = self.descriptors.lock().unwrap();
+        for copy in copies {
+            if !copy.is_balanced() {
+                return Err(GpuError::InvalidArgument("descriptor copy length mismatch"));
+            }
+            let Some(src) = state.heaps.get(&copy.src.heap) else {
+                return Err(GpuError::InvalidHandle);
+            };
+            if copy.src.end() > src.desc.count {
+                return Err(GpuError::OutOfRange);
+            }
+            let Some(dst) = state.heaps.get(&copy.dst.heap) else {
+                return Err(GpuError::InvalidHandle);
+            };
+            if copy.dst.end() > dst.desc.count {
+                return Err(GpuError::OutOfRange);
+            }
+            if src.desc.kind != dst.desc.kind {
+                return Err(GpuError::InvalidArgument("descriptor copy kind mismatch"));
+            }
+        }
+        for copy in copies {
+            let values: Vec<Option<Descriptor>> = {
+                let src = state.heaps.get(&copy.src.heap).unwrap();
+                src.slots[copy.src.first as usize..copy.src.end() as usize].to_vec()
+            };
+            let dst = state.heaps.get_mut(&copy.dst.heap).unwrap();
+            for (offset, value) in values.into_iter().enumerate() {
+                dst.slots[copy.dst.first as usize + offset] = value;
+            }
+        }
+        Ok(())
+    }
+
+    fn descriptors_written(&self, range: DescriptorRange) {
+        self.flush_calls.lock().unwrap().push(range);
+        if let Some(host_heap) = self.descriptors.lock().unwrap().heaps.get_mut(&range.heap) {
+            host_heap.flushes = host_heap.flushes.saturating_add(1);
+        }
+    }
+
+    fn clear_render_target(
+        &self,
+        _list: CommandListId,
+        view: TextureViewId,
+        _color: [f32; 4],
+    ) -> GpuResult<()> {
+        self.clears.lock().unwrap().push((0, view));
+        Ok(())
+    }
+
+    fn clear_depth_stencil(
+        &self,
+        _list: CommandListId,
+        view: TextureViewId,
+        _depth: f32,
+        _stencil: u8,
+    ) -> GpuResult<()> {
+        self.clears.lock().unwrap().push((1, view));
+        Ok(())
+    }
+
+    fn begin_render_pass(&self, _list: CommandListId, desc: &RenderPassDesc<'_>) -> GpuResult<()> {
+        let colors = desc.colors.iter().map(|color| color.view).collect();
+        let depth = desc.depth.map(|depth| depth.view);
+        self.render_passes.lock().unwrap().push((colors, depth));
+        Ok(())
+    }
+
+    fn end_render_pass(&self, _list: CommandListId) -> GpuResult<()> {
+        Ok(())
+    }
+
+    fn set_root_constants(
+        &self,
+        _list: CommandListId,
+        constants: RootConstants<'_>,
+    ) -> GpuResult<()> {
+        self.root_constants_calls
+            .lock()
+            .unwrap()
+            .push((constants.parameter, constants.data.to_vec()));
+        Ok(())
+    }
+
+    fn set_descriptor_table(
+        &self,
+        _list: CommandListId,
+        table: DescriptorTable<'_>,
+    ) -> GpuResult<()> {
+        self.table_calls
+            .lock()
+            .unwrap()
+            .push((table.parameter, table.ranges.to_vec()));
+        Ok(())
+    }
+
+    fn set_descriptor_heaps(
+        &self,
+        _list: CommandListId,
+        heaps: &[DescriptorHeapId],
+    ) -> GpuResult<()> {
+        self.descriptor_heap_bind_calls
+            .lock()
+            .unwrap()
+            .push(heaps.to_vec());
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// COM / device helpers
+// ---------------------------------------------------------------------------
+
+fn make_device(host: &Arc<RecordingHost>) -> ComPtr<ID3D12Device> {
+    let host_dyn: Arc<dyn HostGpu> = host.clone();
+    create_device(host_dyn)
+}
+
+unsafe fn com_release(ptr: *mut c_void) -> u32 {
+    // SAFETY: Caller passes a live COM object pointer whose first word is a vtable pointer.
+    let vtbl = unsafe { *(ptr as *const *const IUnknownVtbl) };
+    unsafe { ((*vtbl).release)(ptr) }
+}
+
+fn com_qi(ptr: *mut c_void, iid: &GUID, out: &mut *mut c_void) -> HRESULT {
+    // SAFETY: `ptr` is a live COM object pointer whose first word is a vtable pointer.
+    let vtbl = unsafe { *(ptr as *const *const IUnknownVtbl) };
+    unsafe { ((*vtbl).query_interface)(ptr, iid, out) }
+}
+
+fn heap_ref_count(ptr: *mut c_void) -> u32 {
+    // SAFETY: `ptr` is a live ID3D12DescriptorHeap COM pointer.
+    let heap = unsafe { &*(ptr as *const ID3D12DescriptorHeap) };
+    heap.ref_count()
+}
+
+fn create_heap_raw(
+    dev: &ComPtr<ID3D12Device>,
+    desc: &D3D12_DESCRIPTOR_HEAP_DESC,
+    riid: &GUID,
+) -> (HRESULT, *mut c_void) {
+    let mut out: *mut c_void = std::ptr::null_mut();
+    let hr =
+        unsafe { ((*dev.vtbl).create_descriptor_heap)(dev.as_void_ptr(), desc, riid, &mut out) };
+    (hr, out)
+}
+
+fn create_heap_ok(
+    dev: &ComPtr<ID3D12Device>,
+    ty: u32,
+    count: u32,
+    flags: u32,
+    node_mask: u32,
+) -> *mut c_void {
+    let desc = D3D12_DESCRIPTOR_HEAP_DESC {
+        ty,
+        num_descriptors: count,
+        flags,
+        node_mask,
+    };
+    let (hr, out) = create_heap_raw(dev, &desc, &IID_ID3D12DESCRIPTOR_HEAP);
+    assert_eq!(hr, S_OK);
+    assert!(!out.is_null());
+    out
+}
+
+fn heap_desc(heap: *mut c_void) -> D3D12_DESCRIPTOR_HEAP_DESC {
+    // SAFETY: `heap` is a live ID3D12DescriptorHeap COM pointer.
+    let obj = unsafe { &*(heap as *const ID3D12DescriptorHeap) };
+    unsafe { ((*obj.vtbl).get_desc)(heap) }
+}
+
+fn heap_cpu_handle(heap: *mut c_void) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+    // SAFETY: `heap` is a live ID3D12DescriptorHeap COM pointer.
+    let obj = unsafe { &*(heap as *const ID3D12DescriptorHeap) };
+    unsafe { ((*obj.vtbl).get_cpu_handle)(heap) }
+}
+
+fn heap_gpu_handle(heap: *mut c_void) -> D3D12_GPU_DESCRIPTOR_HANDLE {
+    // SAFETY: `heap` is a live ID3D12DescriptorHeap COM pointer.
+    let obj = unsafe { &*(heap as *const ID3D12DescriptorHeap) };
+    unsafe { ((*obj.vtbl).get_gpu_handle)(heap) }
+}
+
+fn cpu_at(base: D3D12_CPU_DESCRIPTOR_HANDLE, slot: usize) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+    D3D12_CPU_DESCRIPTOR_HANDLE {
+        ptr: base.ptr + slot * DESCRIPTOR_HANDLE_INCREMENT,
+    }
+}
+
+fn gpu_at(base: D3D12_GPU_DESCRIPTOR_HANDLE, slot: usize) -> D3D12_GPU_DESCRIPTOR_HANDLE {
+    D3D12_GPU_DESCRIPTOR_HANDLE {
+        ptr: base.ptr + (slot * DESCRIPTOR_HANDLE_INCREMENT) as u64,
+    }
+}
+
+fn create_cbv(
+    dev: &ComPtr<ID3D12Device>,
+    desc: &D3D12_CONSTANT_BUFFER_VIEW_DESC,
+    dest: D3D12_CPU_DESCRIPTOR_HANDLE,
+) {
+    unsafe { ((*dev.vtbl).create_constant_buffer_view)(dev.as_void_ptr(), desc, dest) };
+}
+
+fn create_sampler(
+    dev: &ComPtr<ID3D12Device>,
+    desc: &D3D12_SAMPLER_DESC,
+    dest: D3D12_CPU_DESCRIPTOR_HANDLE,
+) {
+    unsafe { ((*dev.vtbl).create_sampler)(dev.as_void_ptr(), desc, dest) };
+}
+
+fn create_sampler2(
+    dev: &ComPtr<ID3D12Device>,
+    desc: &D3D12_SAMPLER_DESC2,
+    dest: D3D12_CPU_DESCRIPTOR_HANDLE,
+) {
+    type Sampler2Fn = unsafe extern "win64" fn(
+        *mut c_void,
+        *const D3D12_SAMPLER_DESC2,
+        D3D12_CPU_DESCRIPTOR_HANDLE,
+    );
+    let vtbl = unsafe { *(dev.as_void_ptr() as *const *const usize) };
+    // SAFETY: Slot 79 is the public Windows-origin CreateSampler2 ABI used by the device vtbl.
+    let f = unsafe { transmute::<usize, Sampler2Fn>(*vtbl.add(79)) };
+    unsafe { f(dev.as_void_ptr(), desc, dest) };
+}
+
+fn create_texture_resource(
+    dev: &ComPtr<ID3D12Device>,
+    format: u32,
+    flags: u32,
+    state: u32,
+) -> *mut c_void {
+    create_texture_resource_with_mips(dev, format, flags, state, 1)
+}
+
+fn create_texture_resource_with_mips(
+    dev: &ComPtr<ID3D12Device>,
+    format: u32,
+    flags: u32,
+    state: u32,
+    mip_levels: u16,
+) -> *mut c_void {
+    let heap_props = D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT);
+    let mut desc = D3D12_RESOURCE_DESC::texture_2d(format, 64, 64, flags);
+    desc.mip_levels = mip_levels;
+    let mut out: *mut c_void = std::ptr::null_mut();
+    let hr = unsafe {
+        ((*dev.vtbl).create_committed_resource)(
+            dev.as_void_ptr(),
+            &heap_props,
+            D3D12_HEAP_FLAG_NONE,
+            &desc,
+            state,
+            std::ptr::null(),
+            &IID_ID3D12RESOURCE,
+            &mut out,
+        )
+    };
+    assert_eq!(hr, S_OK);
+    assert!(!out.is_null());
+    out
+}
+
+fn create_buffer_resource(dev: &ComPtr<ID3D12Device>, size: u64, flags: u32) -> *mut c_void {
+    let heap_props = D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT);
+    let desc = D3D12_RESOURCE_DESC::buffer(size, flags);
+    let mut out: *mut c_void = std::ptr::null_mut();
+    let hr = unsafe {
+        ((*dev.vtbl).create_committed_resource)(
+            dev.as_void_ptr(),
+            &heap_props,
+            D3D12_HEAP_FLAG_NONE,
+            &desc,
+            D3D12_RESOURCE_STATE_COMMON,
+            std::ptr::null(),
+            &IID_ID3D12RESOURCE,
+            &mut out,
+        )
+    };
+    assert_eq!(hr, S_OK);
+    assert!(!out.is_null());
+    out
+}
+
+fn resource_gpu_va(ptr: *mut c_void) -> u64 {
+    // SAFETY: `ptr` is a live ID3D12Resource COM pointer.
+    let res = unsafe { &*(ptr as *const ID3D12Resource) };
+    unsafe { ((*res.vtbl).get_gpu_virtual_address)(ptr) }
+}
+
+fn create_command_list(dev: &ComPtr<ID3D12Device>) -> (*mut c_void, *mut c_void) {
+    let mut allocator: *mut c_void = std::ptr::null_mut();
+    let hr = unsafe {
+        ((*dev.vtbl).create_command_allocator)(
+            dev.as_void_ptr(),
+            D3D12_COMMAND_LIST_TYPE_DIRECT,
+            &IID_ID3D12COMMAND_ALLOCATOR,
+            &mut allocator,
+        )
+    };
+    assert_eq!(hr, S_OK);
+    let mut list: *mut c_void = std::ptr::null_mut();
+    let hr = unsafe {
+        ((*dev.vtbl).create_command_list)(
+            dev.as_void_ptr(),
+            0,
+            D3D12_COMMAND_LIST_TYPE_DIRECT,
+            allocator,
+            std::ptr::null_mut(),
+            &IID_ID3D12GRAPHICS_COMMAND_LIST,
+            &mut list,
+        )
+    };
+    assert_eq!(hr, S_OK);
+    assert!(!list.is_null());
+    (allocator, list)
+}
+
+fn cmdlist_vtbl(list: *mut c_void) -> &'static nyxia_d3d12::cmdlist::ID3D12GraphicsCommandListVtbl {
+    // SAFETY: `list` is a live ID3D12GraphicsCommandList COM pointer.
+    let obj = unsafe { &*(list as *const ID3D12GraphicsCommandList) };
+    unsafe { &*obj.vtbl }
+}
+
+fn create_test_root_signature(dev: &ComPtr<ID3D12Device>, count: u32) -> *mut c_void {
+    let nyrs = NyrsRootSignature {
+        parameters: vec![RootParamMeta::Table {
+            shader_register: 0,
+            register_space: 0,
+            ranges: vec![TableRange::new(DescriptorKind::ShaderResourceView, count)],
+        }],
+        static_samplers: Vec::new(),
+    }
+    .encode();
+    let mut rs: *mut c_void = std::ptr::null_mut();
+    let hr = unsafe {
+        ((*dev.vtbl).create_root_signature)(
+            dev.as_void_ptr(),
+            0,
+            nyrs.as_ptr() as *const c_void,
+            nyrs.len(),
+            &IID_ID3D12ROOT_SIGNATURE,
+            &mut rs,
+        )
+    };
+    assert_eq!(hr, S_OK);
+    assert!(!rs.is_null());
+    rs
+}
+
+fn create_test_constants_root_signature(
+    dev: &ComPtr<ID3D12Device>,
+    dword_count: u32,
+) -> *mut c_void {
+    let nyrs = NyrsRootSignature {
+        parameters: vec![RootParamMeta::Constants {
+            shader_register: 0,
+            register_space: 0,
+            dword_count,
+        }],
+        static_samplers: Vec::new(),
+    }
+    .encode();
+    let mut rs: *mut c_void = std::ptr::null_mut();
+    let hr = unsafe {
+        ((*dev.vtbl).create_root_signature)(
+            dev.as_void_ptr(),
+            0,
+            nyrs.as_ptr() as *const c_void,
+            nyrs.len(),
+            &IID_ID3D12ROOT_SIGNATURE,
+            &mut rs,
+        )
+    };
+    assert_eq!(hr, S_OK);
+    assert!(!rs.is_null());
+    rs
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn creation_matrix_capability_probe_and_validation() {
+    let host = Arc::new(RecordingHost::new());
+    let dev = make_device(&host);
+
+    let cbv = create_heap_ok(
+        &dev,
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        4,
+        D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+        1,
+    );
+    let sampler = create_heap_ok(
+        &dev,
+        D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
+        3,
+        D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+        0,
+    );
+    let rtv = create_heap_ok(
+        &dev,
+        D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+        2,
+        D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+        0,
+    );
+    let dsv = create_heap_ok(
+        &dev,
+        D3D12_DESCRIPTOR_HEAP_TYPE_DSV,
+        2,
+        D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+        0,
+    );
+    assert_eq!(
+        heap_desc(cbv),
+        D3D12_DESCRIPTOR_HEAP_DESC {
+            ty: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            num_descriptors: 4,
+            flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+            node_mask: 1,
+        }
+    );
+    assert_eq!(heap_desc(sampler).ty, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
+    assert_eq!(heap_desc(rtv).ty, D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+    assert_eq!(heap_desc(dsv).ty, D3D12_DESCRIPTOR_HEAP_TYPE_DSV);
+    assert_ne!(heap_gpu_handle(cbv).ptr, 0);
+    assert_ne!(heap_gpu_handle(sampler).ptr, 0);
+    assert_eq!(heap_gpu_handle(rtv).ptr, 0);
+    assert_eq!(heap_gpu_handle(dsv).ptr, 0);
+
+    let created = host.created_heaps();
+    assert_eq!(created.len(), 2);
+    assert_eq!(created[0].kind, DescriptorKind::ShaderResourceView);
+    assert_eq!(created[0].count, 4);
+    assert!(created[0].shader_visible);
+    assert_eq!(created[1].kind, DescriptorKind::Sampler);
+    assert_eq!(created[1].count, 3);
+    assert!(created[1].shader_visible);
+
+    // Capability probe (ppvHeap == NULL) and invalid descriptors.
+    let invalid_descs = [
+        (
+            D3D12_DESCRIPTOR_HEAP_DESC {
+                ty: D3D12_DESCRIPTOR_HEAP_TYPE_NUM_TYPES,
+                num_descriptors: 1,
+                flags: 0,
+                node_mask: 0,
+            },
+            E_INVALIDARG,
+        ),
+        (
+            D3D12_DESCRIPTOR_HEAP_DESC {
+                ty: u32::MAX,
+                num_descriptors: 1,
+                flags: 0,
+                node_mask: 0,
+            },
+            E_INVALIDARG,
+        ),
+        (
+            D3D12_DESCRIPTOR_HEAP_DESC {
+                ty: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                num_descriptors: 0,
+                flags: 0,
+                node_mask: 0,
+            },
+            E_INVALIDARG,
+        ),
+        (
+            D3D12_DESCRIPTOR_HEAP_DESC {
+                ty: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                num_descriptors: MAX_DESCRIPTOR_HEAP_DESCRIPTORS + 1,
+                flags: 0,
+                node_mask: 0,
+            },
+            E_OUTOFMEMORY,
+        ),
+        (
+            D3D12_DESCRIPTOR_HEAP_DESC {
+                ty: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                num_descriptors: u32::MAX,
+                flags: 0,
+                node_mask: 0,
+            },
+            E_OUTOFMEMORY,
+        ),
+        (
+            D3D12_DESCRIPTOR_HEAP_DESC {
+                ty: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                num_descriptors: 4,
+                flags: 0x2,
+                node_mask: 0,
+            },
+            E_INVALIDARG,
+        ),
+        (
+            D3D12_DESCRIPTOR_HEAP_DESC {
+                ty: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                num_descriptors: 4,
+                flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                node_mask: 0x5,
+            },
+            E_INVALIDARG,
+        ),
+        (
+            D3D12_DESCRIPTOR_HEAP_DESC {
+                ty: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                num_descriptors: 4,
+                flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                node_mask: 0x2,
+            },
+            E_INVALIDARG,
+        ),
+        (
+            D3D12_DESCRIPTOR_HEAP_DESC {
+                ty: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+                num_descriptors: 4,
+                flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                node_mask: 0,
+            },
+            E_INVALIDARG,
+        ),
+        (
+            D3D12_DESCRIPTOR_HEAP_DESC {
+                ty: D3D12_DESCRIPTOR_HEAP_TYPE_DSV,
+                num_descriptors: 4,
+                flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                node_mask: 0,
+            },
+            E_INVALIDARG,
+        ),
+    ];
+    let valid_desc = D3D12_DESCRIPTOR_HEAP_DESC {
+        ty: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        num_descriptors: 4,
+        flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+        node_mask: 0,
+    };
+    let mut out: *mut c_void = 0x1234usize as *mut c_void;
+    let hr = unsafe {
+        ((*dev.vtbl).create_descriptor_heap)(
+            dev.as_void_ptr(),
+            &valid_desc,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+        )
+    };
+    assert_eq!(hr, S_FALSE);
+    assert_eq!(out as usize, 0x1234usize);
+    assert_eq!(host.created_heaps().len(), 2);
+    for (desc, expected_hr) in &invalid_descs {
+        let hr = unsafe {
+            ((*dev.vtbl).create_descriptor_heap)(
+                dev.as_void_ptr(),
+                desc,
+                &IID_ID3D12DESCRIPTOR_HEAP,
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(hr, *expected_hr);
+        out = 0x5678usize as *mut c_void;
+        let hr = unsafe {
+            ((*dev.vtbl).create_descriptor_heap)(
+                dev.as_void_ptr(),
+                desc,
+                &IID_ID3D12DESCRIPTOR_HEAP,
+                &mut out,
+            )
+        };
+        assert_eq!(hr, *expected_hr);
+        assert!(out.is_null());
+    }
+    // Null descriptor.
+    let hr = unsafe {
+        ((*dev.vtbl).create_descriptor_heap)(
+            dev.as_void_ptr(),
+            std::ptr::null(),
+            &IID_ID3D12DESCRIPTOR_HEAP,
+            &mut out,
+        )
+    };
+    assert_eq!(hr, E_INVALIDARG);
+    assert!(out.is_null());
+    assert_eq!(host.created_heaps().len(), 2);
+    assert!(host.destroyed_heaps().is_empty());
+
+    // Host creation failures map OutOfMemory to E_OUTOFMEMORY and other errors to E_FAIL,
+    // leaking no host heap.
+    host.set_fail_create_heap(Some(GpuError::OutOfMemory));
+    let (hr, out) = create_heap_raw(&dev, &valid_desc, &IID_ID3D12DESCRIPTOR_HEAP);
+    assert_eq!(hr, E_OUTOFMEMORY);
+    assert!(out.is_null());
+    host.set_fail_create_heap(Some(GpuError::Unsupported("synthetic host failure")));
+    let (hr, out) = create_heap_raw(&dev, &valid_desc, &IID_ID3D12DESCRIPTOR_HEAP);
+    assert_eq!(hr, E_FAIL);
+    assert!(out.is_null());
+    host.set_fail_create_heap(None);
+    assert_eq!(host.created_heaps().len(), 4);
+    assert!(host.destroyed_heaps().is_empty());
+
+    // QI failure leaves output null and destroys the host heap once.
+    let bogus = GUID::new(0x0123_4567, 0x89ab, 0xcdef, [1, 2, 3, 4, 5, 6, 7, 8]);
+    let (hr, out) = create_heap_raw(&dev, &valid_desc, &bogus);
+    assert_eq!(hr, E_NOINTERFACE);
+    assert!(out.is_null());
+    assert_eq!(host.created_heaps().len(), 5);
+    assert_eq!(host.destroyed_heaps().len(), 1);
+
+    // Null riid returns the direct COM pointer.
+    let (hr, out) = create_heap_raw_null_riid(&dev, &valid_desc);
+    assert_eq!(hr, S_OK);
+    assert!(!out.is_null());
+    assert_eq!(unsafe { com_release(out) }, 0);
+    assert_eq!(host.created_heaps().len(), 6);
+    assert_eq!(host.destroyed_heaps().len(), 2);
+
+    // Misaligned output storage is refused without writing.
+    let mut storage = [0u8; 16];
+    let base = storage.as_mut_ptr() as usize;
+    let misaligned_offset = if base % align_of::<*mut c_void>() == 0 {
+        1
+    } else {
+        0
+    };
+    let misaligned = (base + misaligned_offset) as *mut *mut c_void;
+    let hr = unsafe {
+        ((*dev.vtbl).create_descriptor_heap)(
+            dev.as_void_ptr(),
+            &valid_desc,
+            &IID_ID3D12DESCRIPTOR_HEAP,
+            misaligned,
+        )
+    };
+    assert_eq!(hr, E_INVALIDARG);
+    assert!(storage.iter().all(|&b| b == 0));
+
+    // Forged/null device pointers are refused without host calls.
+    let before = host.created_heaps().len();
+    let mut out = 0x9999usize as *mut c_void;
+    let hr = unsafe {
+        ((*dev.vtbl).create_descriptor_heap)(
+            std::ptr::null_mut(),
+            &valid_desc,
+            &IID_ID3D12DESCRIPTOR_HEAP,
+            &mut out,
+        )
+    };
+    assert_eq!(hr, E_INVALIDARG);
+    assert!(out.is_null());
+    let hr = unsafe {
+        ((*dev.vtbl).create_descriptor_heap)(
+            0x1000usize as *mut c_void,
+            &valid_desc,
+            &IID_ID3D12DESCRIPTOR_HEAP,
+            &mut out,
+        )
+    };
+    assert_eq!(hr, E_INVALIDARG);
+    assert!(out.is_null());
+    assert_eq!(host.created_heaps().len(), before);
+
+    assert_eq!(unsafe { com_release(cbv) }, 0);
+    assert_eq!(unsafe { com_release(sampler) }, 0);
+    assert_eq!(unsafe { com_release(rtv) }, 0);
+    assert_eq!(unsafe { com_release(dsv) }, 0);
+    assert_eq!(host.destroyed_heaps().len(), 4);
+}
+
+fn create_heap_raw_null_riid(
+    dev: &ComPtr<ID3D12Device>,
+    desc: &D3D12_DESCRIPTOR_HEAP_DESC,
+) -> (HRESULT, *mut c_void) {
+    let mut out: *mut c_void = std::ptr::null_mut();
+    let hr = unsafe {
+        ((*dev.vtbl).create_descriptor_heap)(dev.as_void_ptr(), desc, std::ptr::null(), &mut out)
+    };
+    (hr, out)
+}
+
+#[test]
+fn qi_refcount_and_refcounted_lifecycle() {
+    let host = Arc::new(RecordingHost::new());
+    let dev = make_device(&host);
+    let heap = create_heap_ok(
+        &dev,
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        2,
+        D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+        0,
+    );
+    assert_eq!(heap_ref_count(heap), 1);
+    for iid in [
+        IID_IUNKNOWN,
+        IID_ID3D12OBJECT,
+        IID_ID3D12DEVICE_CHILD,
+        IID_ID3D12PAGEABLE,
+        IID_ID3D12DESCRIPTOR_HEAP,
+    ] {
+        let mut out: *mut c_void = std::ptr::null_mut();
+        assert_eq!(com_qi(heap, &iid, &mut out), S_OK);
+        assert_eq!(out, heap);
+        assert_eq!(heap_ref_count(heap), 2);
+        assert_eq!(unsafe { com_release(out) }, 1);
+    }
+    let bogus = GUID::new(0x0123_4567, 0x89ab, 0xcdef, [1, 2, 3, 4, 5, 6, 7, 8]);
+    let mut out: *mut c_void = 0x1234usize as *mut c_void;
+    assert_eq!(com_qi(heap, &bogus, &mut out), E_NOINTERFACE);
+    assert!(out.is_null());
+    assert_eq!(heap_ref_count(heap), 1);
+    let assigned = unsafe { &*(heap as *const ID3D12DescriptorHeap) };
+    let registry = Arc::clone(&assigned.state.registry);
+    let cpu = heap_cpu_handle(heap);
+    assert!(registry.resolve_cpu_handle(cpu).is_some());
+    assert_eq!(unsafe { com_release(heap) }, 0);
+    assert_eq!(host.destroyed_heaps().len(), 1);
+    assert!(registry.resolve_cpu_handle(cpu).is_none());
+}
+
+#[test]
+fn cpu_handle_addressability_mapping_and_lifetime() {
+    let host = Arc::new(RecordingHost::new());
+    let dev = make_device(&host);
+    let heap_a = create_heap_ok(
+        &dev,
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        4,
+        D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+        0,
+    );
+    let heap_b = create_heap_ok(
+        &dev,
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        4,
+        D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+        0,
+    );
+    let cpu_a = heap_cpu_handle(heap_a);
+    let cpu_b = heap_cpu_handle(heap_b);
+    assert_ne!(cpu_a.ptr, 0);
+    assert_ne!(cpu_b.ptr, 0);
+    assert_eq!(cpu_a.ptr % DESCRIPTOR_HANDLE_INCREMENT, 0);
+    assert_eq!(cpu_b.ptr % DESCRIPTOR_HANDLE_INCREMENT, 0);
+    assert_eq!(cpu_a.ptr % align_of::<usize>(), 0);
+    assert_ne!(cpu_a.ptr, cpu_b.ptr);
+    let separation = cpu_a.ptr.abs_diff(cpu_b.ptr);
+    assert!(separation >= 4 * DESCRIPTOR_HANDLE_INCREMENT);
+
+    // Synthetic host reads/writes at the handle address while the heap is alive.
+    unsafe {
+        let p = cpu_a.ptr as *mut u8;
+        for i in 0..(4 * DESCRIPTOR_HANDLE_INCREMENT) {
+            let byte = p.add(i);
+            assert_eq!(*byte, 0);
+            *byte = (i as u8).wrapping_mul(3).wrapping_add(1);
+            assert_eq!(*byte, (i as u8).wrapping_mul(3).wrapping_add(1));
+        }
+    }
+
+    let dev_ref = &*dev;
+    let resolved = dev_ref.state.descriptors.resolve_cpu_handle(cpu_a).unwrap();
+    let heap_id_a = resolved.heap_id;
+    assert_eq!(resolved.slot, 0);
+    assert_eq!(
+        dev_ref
+            .state
+            .descriptors
+            .resolve_cpu_handle(cpu_b)
+            .unwrap()
+            .heap_id,
+        resolved.heap_id + 1
+    );
+    for slot in 0..4 {
+        let r = dev_ref
+            .state
+            .descriptors
+            .resolve_cpu_handle(cpu_at(cpu_a, slot))
+            .unwrap();
+        assert_eq!(r.heap_id, heap_id_a);
+        assert_eq!(r.slot, slot as u32);
+    }
+    assert!(
+        dev_ref
+            .state
+            .descriptors
+            .resolve_cpu_handle(cpu_at(cpu_a, 4))
+            .is_none()
+    );
+    assert!(
+        dev_ref
+            .state
+            .descriptors
+            .resolve_cpu_handle(D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu_a.ptr + 1 })
+            .is_none()
+    );
+    assert!(
+        dev_ref
+            .state
+            .descriptors
+            .resolve_cpu_handle(D3D12_CPU_DESCRIPTOR_HANDLE { ptr: 0 })
+            .is_none()
+    );
+    assert!(
+        dev_ref
+            .state
+            .descriptors
+            .resolve_cpu_handle(D3D12_CPU_DESCRIPTOR_HANDLE {
+                ptr: ((heap_id_a as usize) << 32) | 32
+            })
+            .is_none()
+    );
+
+    let cbv = D3D12_CONSTANT_BUFFER_VIEW_DESC {
+        buffer_location: 0x1000_0000,
+        size_in_bytes: 256,
+    };
+    create_cbv(&dev, &cbv, cpu_at(cpu_a, 3));
+    let writes = host.write_calls();
+    assert_eq!(writes.len(), 1);
+    assert_eq!(writes[0].1, 3);
+    let entry = dev_ref.state.descriptors.get(heap_id_a).unwrap();
+    assert!(matches!(
+        entry.slots.read().unwrap()[3],
+        CpuDescriptorSlot::Shader(Descriptor::Buffer(_))
+    ));
+    let host_heap_a = entry.host_heap.expect("shader heap has host heap");
+    assert!(host.host_descriptor(host_heap_a, 3).is_some());
+    assert_eq!(host.host_heap_flushes(host_heap_a), 1);
+
+    // Destroy heap A; stale handles become unresolvable and do nothing.
+    let dev_ptr = dev.as_void_ptr();
+    assert_eq!(unsafe { com_release(heap_a) }, 0);
+    assert!(
+        dev_ref
+            .state
+            .descriptors
+            .resolve_cpu_handle(cpu_a)
+            .is_none()
+    );
+    assert!(
+        dev_ref
+            .state
+            .descriptors
+            .resolve_cpu_handle(cpu_at(cpu_a, 3))
+            .is_none()
+    );
+    create_cbv(&dev, &cbv, cpu_a);
+    create_cbv(&dev, &cbv, cpu_at(cpu_a, 3));
+    assert_eq!(host.write_calls().len(), 1);
+    unsafe {
+        ((*dev.vtbl).copy_descriptors_simple)(
+            dev_ptr,
+            1,
+            cpu_at(cpu_a, 0),
+            cpu_b,
+            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        );
+    }
+    assert!(host.copy_calls().is_empty());
+    assert_eq!(unsafe { com_release(heap_b) }, 0);
+    assert_eq!(host.destroyed_heaps().len(), 2);
+}
+
+#[test]
+fn large_heap_arithmetic_and_count_bounds() {
+    let host = Arc::new(RecordingHost::new());
+    let dev = make_device(&host);
+    let count = 70_000u32;
+    let heap = create_heap_ok(
+        &dev,
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        count,
+        D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+        0,
+    );
+    let cpu = heap_cpu_handle(heap);
+    let gpu = heap_gpu_handle(heap);
+    assert_ne!(cpu.ptr, 0);
+    assert_eq!(cpu.ptr % DESCRIPTOR_HANDLE_INCREMENT, 0);
+    assert_ne!(gpu.ptr, 0);
+    let dev_ref = &*dev;
+    let base = dev_ref.state.descriptors.resolve_cpu_handle(cpu).unwrap();
+    let last_slot = (count - 1) as usize;
+    let last_cpu = cpu_at(cpu, last_slot);
+    let resolved_last = dev_ref
+        .state
+        .descriptors
+        .resolve_cpu_handle(last_cpu)
+        .unwrap();
+    assert_eq!(resolved_last.heap_id, base.heap_id);
+    assert_eq!(resolved_last.slot, count - 1);
+
+    let cbv = D3D12_CONSTANT_BUFFER_VIEW_DESC {
+        buffer_location: 0x2000_0000,
+        size_in_bytes: 64,
+    };
+    create_cbv(&dev, &cbv, last_cpu);
+    let writes = host.write_calls();
+    assert_eq!(writes.len(), 1);
+    assert_eq!(writes[0].1, count - 1);
+    let entry = dev_ref.state.descriptors.get(base.heap_id).unwrap();
+    assert!(matches!(
+        entry.slots.read().unwrap()[last_slot],
+        CpuDescriptorSlot::Shader(Descriptor::Buffer(_))
+    ));
+
+    let last_gpu = gpu_at(gpu, last_slot);
+    assert_eq!(decode_gpu_handle(last_gpu), Some((base.heap_id, count - 1)));
+    assert_eq!(decode_gpu_handle(gpu_at(gpu, 1)), Some((base.heap_id, 1)));
+    assert_eq!(
+        decode_gpu_handle(D3D12_GPU_DESCRIPTOR_HANDLE { ptr: 0 }),
+        None
+    );
+    assert_eq!(
+        decode_gpu_handle(D3D12_GPU_DESCRIPTOR_HANDLE { ptr: 0x20 }),
+        None
+    );
+    assert_eq!(
+        decode_gpu_handle(D3D12_GPU_DESCRIPTOR_HANDLE { ptr: gpu.ptr + 1 }),
+        None
+    );
+
+    // Counts above the documented safety cap reject with E_OUTOFMEMORY before allocation or
+    // host calls, without attempting multi-GiB eager allocations.
+    let before = host.created_heaps().len();
+    for count in [MAX_DESCRIPTOR_HEAP_DESCRIPTORS + 1, u32::MAX] {
+        let desc = D3D12_DESCRIPTOR_HEAP_DESC {
+            ty: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            num_descriptors: count,
+            flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+            node_mask: 0,
+        };
+        let hr = unsafe {
+            ((*dev.vtbl).create_descriptor_heap)(
+                dev.as_void_ptr(),
+                &desc,
+                &IID_ID3D12DESCRIPTOR_HEAP,
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(hr, E_OUTOFMEMORY);
+    }
+    assert_eq!(host.created_heaps().len(), before);
+    assert_eq!(unsafe { com_release(heap) }, 0);
+
+    // A host size refusal maps to E_OUTOFMEMORY before CPU storage allocation (host-first order).
+    let small_host = Arc::new(RecordingHost::with_max_descriptor_heap_size(4));
+    let small_dev = make_device(&small_host);
+    let desc = D3D12_DESCRIPTOR_HEAP_DESC {
+        ty: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        num_descriptors: 1_000_000,
+        flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+        node_mask: 0,
+    };
+    let (hr, out) = create_heap_raw(&small_dev, &desc, &IID_ID3D12DESCRIPTOR_HEAP);
+    assert_eq!(hr, E_OUTOFMEMORY);
+    assert!(out.is_null());
+    assert_eq!(small_host.created_heaps().len(), 1);
+    assert!(small_host.destroyed_heaps().is_empty());
+}
+
+#[test]
+fn gpu_handles_and_root_descriptor_table_validation() {
+    let host = Arc::new(RecordingHost::new());
+    let dev = make_device(&host);
+    let srv_heap = create_heap_ok(
+        &dev,
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        4,
+        D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+        0,
+    );
+    let staging = create_heap_ok(
+        &dev,
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        4,
+        D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+        0,
+    );
+    let sampler_heap = create_heap_ok(
+        &dev,
+        D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
+        4,
+        D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+        0,
+    );
+    let rtv_heap = create_heap_ok(
+        &dev,
+        D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+        2,
+        D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+        0,
+    );
+    assert_ne!(heap_gpu_handle(srv_heap).ptr, 0);
+    assert_ne!(heap_gpu_handle(sampler_heap).ptr, 0);
+    assert_eq!(heap_gpu_handle(staging).ptr, 0);
+    assert_eq!(heap_gpu_handle(rtv_heap).ptr, 0);
+
+    let srv_gpu = heap_gpu_handle(srv_heap);
+    let srv_base = decode_gpu_handle(srv_gpu).unwrap();
+    assert_eq!(srv_base.1, 0);
+    let srv_slot2 = gpu_at(srv_gpu, 2);
+    assert_eq!(decode_gpu_handle(srv_slot2), Some((srv_base.0, 2)));
+    assert_eq!(
+        decode_gpu_handle(D3D12_GPU_DESCRIPTOR_HANDLE {
+            ptr: srv_gpu.ptr + 3
+        }),
+        None
+    );
+
+    let rs = create_test_root_signature(&dev, 2);
+    let (allocator, list) = create_command_list(&dev);
+    let vt = cmdlist_vtbl(list);
+    unsafe {
+        (vt.set_graphics_root_signature)(list, rs);
+        (vt.set_graphics_root_descriptor_table)(list, 0, gpu_at(srv_gpu, 1));
+    }
+    let calls = host.table_calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].0, 0);
+    assert_eq!(calls[0].1.len(), 1);
+    assert_eq!(calls[0].1[0].first, 1);
+    assert_eq!(calls[0].1[0].count, 2);
+
+    // Misaligned handle, non-shader-visible heap, wrong heap type, and out-of-range start/count.
+    let dev_ref = &*dev;
+    let staging_cpu = heap_cpu_handle(staging);
+    let staging_id = dev_ref
+        .state
+        .descriptors
+        .resolve_cpu_handle(staging_cpu)
+        .unwrap()
+        .heap_id;
+    let rtv_cpu = heap_cpu_handle(rtv_heap);
+    let rtv_id = dev_ref
+        .state
+        .descriptors
+        .resolve_cpu_handle(rtv_cpu)
+        .unwrap()
+        .heap_id;
+    let non_shader_visible_gpu = encode_gpu_handle(staging_id, 0);
+    let wrong_type_gpu = encode_gpu_handle(rtv_id, 0);
+    let before = host.table_calls().len();
+    unsafe {
+        (vt.set_graphics_root_descriptor_table)(
+            list,
+            0,
+            D3D12_GPU_DESCRIPTOR_HANDLE {
+                ptr: srv_gpu.ptr + 1,
+            },
+        );
+        (vt.set_graphics_root_descriptor_table)(list, 0, gpu_at(srv_gpu, 3));
+        (vt.set_graphics_root_descriptor_table)(
+            list,
+            0,
+            D3D12_GPU_DESCRIPTOR_HANDLE {
+                ptr: ((srv_base.0 + 99) as u64) << 32,
+            },
+        );
+        (vt.set_graphics_root_descriptor_table)(list, 0, non_shader_visible_gpu);
+        (vt.set_graphics_root_descriptor_table)(list, 0, wrong_type_gpu);
+    }
+    assert_eq!(host.table_calls().len(), before);
+
+    assert_eq!(unsafe { com_release(staging) }, 0);
+    assert_eq!(unsafe { com_release(rtv_heap) }, 0);
+    assert_eq!(unsafe { com_release(srv_heap) }, 0);
+    assert_eq!(unsafe { com_release(sampler_heap) }, 0);
+    assert_eq!(unsafe { com_release(rs) }, 0);
+    assert_eq!(unsafe { com_release(list) }, 0);
+    assert_eq!(unsafe { com_release(allocator) }, 0);
+}
+
+#[test]
+fn view_handlers_validate_heap_type_bounds_and_host_failure() {
+    let host = Arc::new(RecordingHost::new());
+    let dev = make_device(&host);
+    let cbv_heap = create_heap_ok(
+        &dev,
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        4,
+        D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+        0,
+    );
+    let sampler_heap = create_heap_ok(
+        &dev,
+        D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
+        4,
+        D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+        0,
+    );
+    let rtv_heap = create_heap_ok(
+        &dev,
+        D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+        2,
+        D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+        0,
+    );
+    let dsv_heap = create_heap_ok(
+        &dev,
+        D3D12_DESCRIPTOR_HEAP_TYPE_DSV,
+        2,
+        D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+        0,
+    );
+    let cbv_start = heap_cpu_handle(cbv_heap);
+    let sampler_start = heap_cpu_handle(sampler_heap);
+    let rtv_start = heap_cpu_handle(rtv_heap);
+    let dsv_start = heap_cpu_handle(dsv_heap);
+    assert_eq!(heap_gpu_handle(rtv_heap).ptr, 0);
+    assert_eq!(heap_gpu_handle(dsv_heap).ptr, 0);
+
+    let cbv = D3D12_CONSTANT_BUFFER_VIEW_DESC {
+        buffer_location: 0x1000_0000,
+        size_in_bytes: 256,
+    };
+    // Correct heap types at arbitrary slots.
+    create_cbv(&dev, &cbv, cpu_at(cbv_start, 2));
+    let sampler = D3D12_SAMPLER_DESC::default();
+    create_sampler(&dev, &sampler, cpu_at(sampler_start, 1));
+    let sampler2 = D3D12_SAMPLER_DESC2::default();
+    create_sampler2(&dev, &sampler2, cpu_at(sampler_start, 2));
+    let writes = host.write_calls();
+    assert_eq!(writes.len(), 3);
+    assert_eq!(writes[0].1, 2);
+    assert_eq!(writes[1].1, 1);
+    assert_eq!(writes[2].1, 2);
+    assert_eq!(host.flush_calls().len(), 3);
+
+    // Wrong heap types / out-of-range / misaligned / null / foreign handles never reach host.
+    let before_writes = host.write_calls().len();
+    create_cbv(&dev, &cbv, sampler_start);
+    create_cbv(&dev, &cbv, cpu_at(cbv_start, 4));
+    create_cbv(
+        &dev,
+        &cbv,
+        D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: cbv_start.ptr + 1,
+        },
+    );
+    create_cbv(&dev, &cbv, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: 0 });
+    create_cbv(
+        &dev,
+        &cbv,
+        D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: 0x2222_0000_0000,
+        },
+    );
+    create_sampler(&dev, &sampler, cpv_wrong(cbv_start));
+    create_sampler(&dev, &sampler, cpu_at(sampler_start, 4));
+    assert_eq!(host.write_calls().len(), before_writes);
+
+    // Host write failure leaves mirror untouched and does not flush.
+    let entry = unsafe { &*(cbv_heap as *const ID3D12DescriptorHeap) }
+        .state
+        .registry
+        .resolve_cpu_handle(cpu_at(cbv_start, 3))
+        .unwrap()
+        .entry;
+    host.set_fail_write(Some(GpuError::InvalidArgument("injected")));
+    create_cbv(&dev, &cbv, cpu_at(cbv_start, 3));
+    assert!(matches!(
+        entry.slots.read().unwrap()[3],
+        CpuDescriptorSlot::Empty
+    ));
+    host.set_fail_write(None);
+
+    // RTV/DSV views and mip recipe retention via textured views.
+    let rt_tex = create_texture_resource(
+        &dev,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        D3D12_RESOURCE_STATE_COMMON,
+    );
+    let ds_tex = create_texture_resource(
+        &dev,
+        DXGI_FORMAT_D32_FLOAT,
+        D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+        D3D12_RESOURCE_STATE_DEPTH_WRITE,
+    );
+    // Wrong heap for RTV/DSV is ignored before view creation.
+    let views_before = host.view_create_calls().len();
+    unsafe {
+        ((*dev.vtbl).create_render_target_view)(
+            dev.as_void_ptr(),
+            rt_tex,
+            std::ptr::null(),
+            cbv_start,
+        );
+        ((*dev.vtbl).create_depth_stencil_view)(
+            dev.as_void_ptr(),
+            ds_tex,
+            std::ptr::null(),
+            rtv_start,
+        );
+    }
+    assert_eq!(host.view_create_calls().len(), views_before);
+
+    let rtv_desc = D3D12_RENDER_TARGET_VIEW_DESC {
+        format: DXGI_FORMAT_UNKNOWN,
+        view_dimension: 4,
+        mip_slice: 0,
+        plane_slice: 0,
+    };
+    let dsv_desc = D3D12_DEPTH_STENCIL_VIEW_DESC {
+        format: DXGI_FORMAT_UNKNOWN,
+        view_dimension: 4,
+        flags: 0,
+        mip_slice: 0,
+    };
+    unsafe {
+        ((*dev.vtbl).create_render_target_view)(dev.as_void_ptr(), rt_tex, &rtv_desc, rtv_start);
+        ((*dev.vtbl).create_depth_stencil_view)(
+            dev.as_void_ptr(),
+            ds_tex,
+            &dsv_desc,
+            cpu_at(dsv_start, 1),
+        );
+    }
+    let view_calls = host.view_create_calls();
+    assert_eq!(view_calls.len(), views_before + 2);
+    let rtv_entry = unsafe { &*(rtv_heap as *const ID3D12DescriptorHeap) }
+        .state
+        .registry
+        .resolve_cpu_handle(rtv_start)
+        .unwrap()
+        .entry;
+    let dsv_entry = unsafe { &*(dsv_heap as *const ID3D12DescriptorHeap) }
+        .state
+        .registry
+        .resolve_cpu_handle(cpu_at(dsv_start, 1))
+        .unwrap()
+        .entry;
+    let old_rtv_view = match rtv_entry.slots.read().unwrap()[0] {
+        CpuDescriptorSlot::Rtv { view, mip, .. } => {
+            assert_eq!(mip, 0);
+            view
+        }
+        ref other => panic!("expected RTV slot, got {other:?}"),
+    };
+    assert!(matches!(
+        dsv_entry.slots.read().unwrap()[1],
+        CpuDescriptorSlot::Dsv { .. }
+    ));
+    // Overwrite RTV slot: old view is destroyed exactly once outside the lock.
+    unsafe {
+        ((*dev.vtbl).create_render_target_view)(dev.as_void_ptr(), rt_tex, &rtv_desc, rtv_start);
+    }
+    assert_eq!(
+        host.view_destroy_calls()
+            .iter()
+            .filter(|&&v| v == old_rtv_view)
+            .count(),
+        1
+    );
+
+    // Host write failure for texture SRV destroys the newly-created view (no leak).
+    let buf = create_buffer_resource(&dev, 1024, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    let srv_desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        format: DXGI_FORMAT_UNKNOWN,
+        view_dimension: 1,
+        shader_4_component_mapping: 0x1688,
+        first_element_or_mip: 0,
+        num_elements_or_mips: 16,
+        structure_byte_stride: 0,
+    };
+    let viewed_before = host.view_create_calls().len();
+    host.set_fail_write(Some(GpuError::OutOfRange));
+    unsafe {
+        ((*dev.vtbl).create_shader_resource_view)(
+            dev.as_void_ptr(),
+            rt_tex,
+            &D3D12_SHADER_RESOURCE_VIEW_DESC {
+                format: DXGI_FORMAT_UNKNOWN,
+                view_dimension: 4,
+                shader_4_component_mapping: 0x1688,
+                first_element_or_mip: 0,
+                num_elements_or_mips: 1,
+                structure_byte_stride: 0,
+            },
+            cpu_at(cbv_start, 0),
+        );
+    }
+    host.set_fail_write(None);
+    let created_views = host.view_create_calls().len();
+    assert_eq!(created_views, viewed_before + 1);
+    assert_eq!(host.view_destroy_calls().len(), 2);
+    // Buffer SRV/UAV write paths still work.
+    let before_srv = host.write_calls().len();
+    unsafe {
+        ((*dev.vtbl).create_shader_resource_view)(
+            dev.as_void_ptr(),
+            buf,
+            &srv_desc,
+            cpu_at(cbv_start, 0),
+        );
+        ((*dev.vtbl).create_unordered_access_view)(
+            dev.as_void_ptr(),
+            buf,
+            std::ptr::null_mut(),
+            &D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                format: DXGI_FORMAT_UNKNOWN,
+                view_dimension: 1,
+                first_element_or_mip: 0,
+                num_elements_or_plane: 4,
+                structure_byte_stride: 0,
+            },
+            cpu_at(cbv_start, 1),
+        );
+    }
+    assert_eq!(host.write_calls().len(), before_srv + 2);
+    assert_eq!(resource_gpu_va(buf) % 4, 0);
+
+    assert_eq!(unsafe { com_release(buf) }, 0);
+    assert_eq!(unsafe { com_release(rt_tex) }, 0);
+    assert_eq!(unsafe { com_release(ds_tex) }, 0);
+    assert_eq!(unsafe { com_release(cbv_heap) }, 0);
+    assert_eq!(unsafe { com_release(sampler_heap) }, 0);
+    assert_eq!(unsafe { com_release(rtv_heap) }, 0);
+    assert_eq!(unsafe { com_release(dsv_heap) }, 0);
+}
+
+fn cpv_wrong(handle: D3D12_CPU_DESCRIPTOR_HANDLE) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+    D3D12_CPU_DESCRIPTOR_HANDLE {
+        ptr: handle.ptr + 32,
+    }
+}
+
+#[test]
+fn copy_descriptors_simple_and_multi_range_host_paths() {
+    let host = Arc::new(RecordingHost::new());
+    let dev = make_device(&host);
+    let staging = create_heap_ok(
+        &dev,
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        5,
+        D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+        0,
+    );
+    let visible = create_heap_ok(
+        &dev,
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        6,
+        D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+        0,
+    );
+    let dest_heap = create_heap_ok(
+        &dev,
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        6,
+        D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+        0,
+    );
+    let s_cpu = heap_cpu_handle(staging);
+    let v_cpu = heap_cpu_handle(visible);
+    let d_cpu = heap_cpu_handle(dest_heap);
+    for slot in 0..4 {
+        create_cbv(
+            &dev,
+            &D3D12_CONSTANT_BUFFER_VIEW_DESC {
+                buffer_location: 0x1000_0000 + (slot as u64) * 0x100,
+                size_in_bytes: 256,
+            },
+            cpu_at(s_cpu, slot),
+        );
+    }
+    host.clear_flush_calls();
+    host.clear_write_calls();
+    let entry_src = unsafe { &*(staging as *const ID3D12DescriptorHeap) }
+        .state
+        .registry
+        .resolve_cpu_handle(s_cpu)
+        .unwrap()
+        .entry;
+    let entry_dst = unsafe { &*(visible as *const ID3D12DescriptorHeap) }
+        .state
+        .registry
+        .resolve_cpu_handle(v_cpu)
+        .unwrap()
+        .entry;
+
+    // CopyDescriptorsSimple: staging slot 1..3 -> visible slot 2..4.
+    unsafe {
+        ((*dev.vtbl).copy_descriptors_simple)(
+            dev.as_void_ptr(),
+            2,
+            cpu_at(v_cpu, 2),
+            cpu_at(s_cpu, 1),
+            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        );
+    }
+    let copies = host.copy_calls();
+    assert_eq!(copies.len(), 1);
+    assert_eq!(copies[0].len(), 1);
+    assert_eq!(copies[0][0].dst.first, 2);
+    assert_eq!(copies[0][0].dst.count, 2);
+    assert_eq!(copies[0][0].src.first, 1);
+    assert_eq!(copies[0][0].src.count, 2);
+    let flushes = host.flush_calls();
+    assert_eq!(flushes.len(), 1);
+    assert_eq!(flushes[0].first, 2);
+    assert_eq!(flushes[0].count, 2);
+    assert!(matches!(
+        entry_dst.slots.read().unwrap()[2],
+        CpuDescriptorSlot::Shader(Descriptor::Buffer(_))
+    ));
+    assert!(matches!(
+        entry_dst.slots.read().unwrap()[3],
+        CpuDescriptorSlot::Shader(Descriptor::Buffer(_))
+    ));
+    let visible_host = entry_dst.host_heap.expect("visible heap has host heap");
+    assert!(host.host_descriptor(visible_host, 2).is_some());
+    assert!(host.host_heap_flushes(visible_host) >= 1);
+    assert!(matches!(
+        entry_src.slots.read().unwrap()[0],
+        CpuDescriptorSlot::Shader(Descriptor::Buffer(_))
+    ));
+
+    // Copying a genuinely empty source slot (staging slot 4 was never written) keeps the
+    // destination slot Empty.
+    assert!(matches!(
+        entry_src.slots.read().unwrap()[4],
+        CpuDescriptorSlot::Empty
+    ));
+    unsafe {
+        ((*dev.vtbl).copy_descriptors_simple)(
+            dev.as_void_ptr(),
+            1,
+            cpu_at(v_cpu, 5),
+            cpu_at(s_cpu, 4),
+            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        );
+    }
+    assert!(matches!(
+        entry_dst.slots.read().unwrap()[5],
+        CpuDescriptorSlot::Empty
+    ));
+    let visible_host_for_empty = entry_dst.host_heap.expect("visible heap has host heap");
+    assert!(host.host_descriptor(visible_host_for_empty, 5).is_none());
+
+    // Multi-range CopyDescriptors: sparse destination ranges from contiguous source ranges,
+    // including a null destination size array (each range size 1) and zero-size ranges.
+    let dst_starts = [cpu_at(d_cpu, 0), cpu_at(d_cpu, 3), cpu_at(d_cpu, 5)];
+    let dst_sizes = [2u32, 0u32, 1u32];
+    let src_starts = [cpu_at(s_cpu, 0), cpu_at(s_cpu, 2)];
+    let src_sizes = [2u32, 1u32];
+    host.clear_copy_calls();
+    host.clear_flush_calls();
+    unsafe {
+        ((*dev.vtbl).copy_descriptors)(
+            dev.as_void_ptr(),
+            3,
+            dst_starts.as_ptr() as *const c_void,
+            dst_sizes.as_ptr(),
+            2,
+            src_starts.as_ptr() as *const c_void,
+            src_sizes.as_ptr(),
+            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        );
+    }
+    let copies = host.copy_calls();
+    assert_eq!(copies.len(), 1);
+    assert_eq!(copies[0].len(), 2);
+    assert_eq!(copies[0][0].dst.first, 0);
+    assert_eq!(copies[0][0].dst.count, 2);
+    assert_eq!(copies[0][1].dst.first, 5);
+    assert_eq!(copies[0][1].dst.count, 1);
+    assert_eq!(host.flush_calls().len(), 2);
+    let entry_dst = unsafe { &*(dest_heap as *const ID3D12DescriptorHeap) }
+        .state
+        .registry
+        .resolve_cpu_handle(d_cpu)
+        .unwrap()
+        .entry;
+    assert!(matches!(
+        entry_dst.slots.read().unwrap()[0],
+        CpuDescriptorSlot::Shader(Descriptor::Buffer(_))
+    ));
+    assert!(matches!(
+        entry_dst.slots.read().unwrap()[1],
+        CpuDescriptorSlot::Shader(Descriptor::Buffer(_))
+    ));
+    assert!(matches!(
+        entry_dst.slots.read().unwrap()[5],
+        CpuDescriptorSlot::Shader(Descriptor::Buffer(_))
+    ));
+
+    // Null destination sizes means each range copies 1 descriptor.
+    let dst_starts = [cpu_at(d_cpu, 2), cpu_at(d_cpu, 4)];
+    let src_starts = [cpu_at(s_cpu, 0), cpu_at(s_cpu, 1)];
+    host.clear_copy_calls();
+    host.clear_flush_calls();
+    unsafe {
+        ((*dev.vtbl).copy_descriptors)(
+            dev.as_void_ptr(),
+            2,
+            dst_starts.as_ptr() as *const c_void,
+            std::ptr::null(),
+            2,
+            src_starts.as_ptr() as *const c_void,
+            std::ptr::null(),
+            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        );
+    }
+    let copies = host.copy_calls();
+    assert_eq!(copies.len(), 1);
+    assert_eq!(copies[0].len(), 2);
+    assert_eq!(copies[0][0].dst.count, 1);
+    assert_eq!(copies[0][1].dst.count, 1);
+    assert_eq!(host.flush_calls().len(), 2);
+
+    // Source shader-visible is rejected.
+    host.clear_copy_calls();
+    unsafe {
+        ((*dev.vtbl).copy_descriptors_simple)(
+            dev.as_void_ptr(),
+            1,
+            cpu_at(d_cpu, 0),
+            cpu_at(v_cpu, 0),
+            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        );
+        ((*dev.vtbl).copy_descriptors_simple)(
+            dev.as_void_ptr(),
+            1,
+            cpu_at(d_cpu, 0),
+            cpu_at(s_cpu, 0),
+            D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
+        );
+        ((*dev.vtbl).copy_descriptors_simple)(
+            dev.as_void_ptr(),
+            0,
+            cpu_at(d_cpu, 0),
+            cpu_at(s_cpu, 0),
+            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        );
+        ((*dev.vtbl).copy_descriptors_simple)(
+            dev.as_void_ptr(),
+            u32::MAX,
+            cpu_at(d_cpu, 0),
+            cpu_at(s_cpu, 0),
+            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        );
+    }
+    assert!(host.copy_calls().is_empty());
+
+    // Host copy failure leaves mirrors unchanged.
+    let snapshot_before = entry_dst.slots.read().unwrap().clone();
+    host.set_fail_copy(Some(GpuError::InvalidArgument("injected copy failure")));
+    unsafe {
+        ((*dev.vtbl).copy_descriptors_simple)(
+            dev.as_void_ptr(),
+            1,
+            cpu_at(d_cpu, 0),
+            cpu_at(s_cpu, 2),
+            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        );
+    }
+    host.set_fail_copy(None);
+    assert_eq!(*entry_dst.slots.read().unwrap(), snapshot_before);
+
+    // Mismatched totals/type/bounds and sentinel arguments are safe no-ops.
+    host.clear_copy_calls();
+    let copy_descriptors = |num_dst: u32,
+                            dst_starts: *const c_void,
+                            dst_sizes: *const u32,
+                            num_src: u32,
+                            src_starts: *const c_void,
+                            src_sizes: *const u32,
+                            ty: u32| unsafe {
+        ((*dev.vtbl).copy_descriptors)(
+            dev.as_void_ptr(),
+            num_dst,
+            dst_starts,
+            dst_sizes,
+            num_src,
+            src_starts,
+            src_sizes,
+            ty,
+        );
+    };
+    let one_dst = [cpu_at(d_cpu, 0)];
+    let one_src = [cpu_at(s_cpu, 0)];
+    let two_src = [cpu_at(s_cpu, 0), cpu_at(s_cpu, 1)];
+    let size_two = [2u32];
+    let out_of_range_dst = [cpu_at(d_cpu, 5)];
+    let foreign_dst = [D3D12_CPU_DESCRIPTOR_HANDLE { ptr: 0xDEAD_BEEF }];
+    // Mismatched totals: destination total 1, source total 2.
+    copy_descriptors(
+        1,
+        one_dst.as_ptr() as *const c_void,
+        std::ptr::null(),
+        2,
+        two_src.as_ptr() as *const c_void,
+        std::ptr::null(),
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+    );
+    // Destination range extends past the heap count.
+    copy_descriptors(
+        1,
+        out_of_range_dst.as_ptr() as *const c_void,
+        size_two.as_ptr(),
+        1,
+        one_src.as_ptr() as *const c_void,
+        size_two.as_ptr(),
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+    );
+    // Huge sentinel range counts and odd sentinel pointers are rejected before dereference.
+    copy_descriptors(
+        u32::MAX,
+        0x1111usize as *const c_void,
+        0x2222usize as *const u32,
+        u32::MAX,
+        0x3333usize as *const c_void,
+        0x4444usize as *const u32,
+        u32::MAX,
+    );
+    copy_descriptors(
+        1,
+        0x1usize as *const c_void,
+        std::ptr::null(),
+        1,
+        one_src.as_ptr() as *const c_void,
+        std::ptr::null(),
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+    );
+    // Foreign/stale handle does not resolve.
+    copy_descriptors(
+        1,
+        foreign_dst.as_ptr() as *const c_void,
+        std::ptr::null(),
+        1,
+        one_src.as_ptr() as *const c_void,
+        std::ptr::null(),
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+    );
+    assert!(host.copy_calls().is_empty());
+
+    // Overlapping copy is undefined by spec but must not panic (non-shader-visible source).
+    unsafe {
+        ((*dev.vtbl).copy_descriptors_simple)(
+            dev.as_void_ptr(),
+            3,
+            cpu_at(s_cpu, 1),
+            cpu_at(s_cpu, 0),
+            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        );
+    }
+    assert_eq!(host.copy_calls().len(), 1);
+
+    assert_eq!(unsafe { com_release(staging) }, 0);
+    assert_eq!(unsafe { com_release(visible) }, 0);
+    assert_eq!(unsafe { com_release(dest_heap) }, 0);
+}
+
+#[test]
+fn copy_rtv_dsv_creates_distinct_views_and_cleans_up_failures() {
+    let host = Arc::new(RecordingHost::new());
+    let dev = make_device(&host);
+    let src = create_heap_ok(
+        &dev,
+        D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+        3,
+        D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+        0,
+    );
+    let dst = create_heap_ok(
+        &dev,
+        D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+        2,
+        D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+        0,
+    );
+    let rt_tex = create_texture_resource(
+        &dev,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        D3D12_RESOURCE_STATE_COMMON,
+    );
+    let src_cpu = heap_cpu_handle(src);
+    let dst_cpu = heap_cpu_handle(dst);
+    let rtv_desc = D3D12_RENDER_TARGET_VIEW_DESC {
+        format: DXGI_FORMAT_UNKNOWN,
+        view_dimension: 4,
+        mip_slice: 0,
+        plane_slice: 0,
+    };
+    unsafe {
+        for slot in 0..2 {
+            ((*dev.vtbl).create_render_target_view)(
+                dev.as_void_ptr(),
+                rt_tex,
+                &rtv_desc,
+                cpu_at(src_cpu, slot),
+            );
+        }
+        ((*dev.vtbl).create_render_target_view)(dev.as_void_ptr(), rt_tex, &rtv_desc, dst_cpu);
+    }
+    let src_entry = unsafe { &*(src as *const ID3D12DescriptorHeap) }
+        .state
+        .registry
+        .resolve_cpu_handle(src_cpu)
+        .unwrap()
+        .entry;
+    let dst_entry = unsafe { &*(dst as *const ID3D12DescriptorHeap) }
+        .state
+        .registry
+        .resolve_cpu_handle(dst_cpu)
+        .unwrap()
+        .entry;
+    let src_view0 = match src_entry.slots.read().unwrap()[0] {
+        CpuDescriptorSlot::Rtv { view, .. } => view,
+        ref other => panic!("expected Rtv, got {other:?}"),
+    };
+    let src_view1 = match src_entry.slots.read().unwrap()[1] {
+        CpuDescriptorSlot::Rtv { view, .. } => view,
+        ref other => panic!("expected Rtv, got {other:?}"),
+    };
+    assert!(matches!(
+        src_entry.slots.read().unwrap()[2],
+        CpuDescriptorSlot::Empty
+    ));
+    let dst_view = match dst_entry.slots.read().unwrap()[0] {
+        CpuDescriptorSlot::Rtv { view, .. } => view,
+        ref other => panic!("expected Rtv, got {other:?}"),
+    };
+
+    // Fail second view creation: first temporary view must be cleaned up and no slot mutated.
+    host.set_fail_view_at(Some(4)); // three initial views; copy view 0 succeeds (#3), view 1 fails (#4)
+    unsafe {
+        ((*dev.vtbl).copy_descriptors_simple)(
+            dev.as_void_ptr(),
+            2,
+            dst_cpu,
+            src_cpu,
+            D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+        );
+    }
+    host.set_fail_view_at(None);
+    let dst_slots = dst_entry.slots.read().unwrap().clone();
+    assert!(matches!(
+        dst_slots[0],
+        CpuDescriptorSlot::Rtv { view, .. } if view == dst_view
+    ));
+    assert!(matches!(dst_slots[1], CpuDescriptorSlot::Empty));
+    assert_eq!(host.view_destroy_calls().len(), 1);
+
+    // Successful copy creates distinct owned views and destroys overwritten old views once.
+    host.set_fail_view_at(None);
+    let destroys_before = host.view_destroy_calls().len();
+    unsafe {
+        ((*dev.vtbl).copy_descriptors_simple)(
+            dev.as_void_ptr(),
+            2,
+            dst_cpu,
+            src_cpu,
+            D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+        );
+    }
+    let dst_slots = dst_entry.slots.read().unwrap().clone();
+    let new_dst0 = match dst_slots[0] {
+        CpuDescriptorSlot::Rtv { view, .. } => view,
+        ref other => panic!("expected Rtv, got {other:?}"),
+    };
+    let new_dst1 = match dst_slots[1] {
+        CpuDescriptorSlot::Rtv { view, .. } => view,
+        ref other => panic!("expected Rtv, got {other:?}"),
+    };
+    assert_ne!(new_dst0, dst_view);
+    assert_ne!(new_dst0, src_view0);
+    assert_ne!(new_dst0, src_view1);
+    assert_ne!(new_dst1, new_dst0);
+    assert_ne!(new_dst1, src_view0);
+    assert_ne!(new_dst1, src_view1);
+    let destroys = host.view_destroy_calls();
+    assert_eq!(
+        destroys[destroys_before..]
+            .iter()
+            .filter(|&&v| v == dst_view)
+            .count(),
+        1
+    );
+    assert_eq!(destroys.iter().filter(|&&v| v == new_dst0).count(), 0);
+
+    // Empty source clears destination and destroys the old view once.
+    unsafe {
+        ((*dev.vtbl).copy_descriptors_simple)(
+            dev.as_void_ptr(),
+            1,
+            cpu_at(dst_cpu, 1),
+            cpu_at(src_cpu, 2),
+            D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+        );
+    }
+    assert!(matches!(
+        dst_entry.slots.read().unwrap()[1],
+        CpuDescriptorSlot::Empty
+    ));
+    assert_eq!(
+        host.view_destroy_calls()
+            .iter()
+            .filter(|&&v| v == new_dst1)
+            .count(),
+        1
+    );
+
+    // DSV copy path.
+    let dsv_src = create_heap_ok(
+        &dev,
+        D3D12_DESCRIPTOR_HEAP_TYPE_DSV,
+        1,
+        D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+        0,
+    );
+    let dsv_dst = create_heap_ok(
+        &dev,
+        D3D12_DESCRIPTOR_HEAP_TYPE_DSV,
+        1,
+        D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+        0,
+    );
+    let ds_tex = create_texture_resource(
+        &dev,
+        DXGI_FORMAT_D32_FLOAT,
+        D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+        D3D12_RESOURCE_STATE_DEPTH_WRITE,
+    );
+    let dsv_desc = D3D12_DEPTH_STENCIL_VIEW_DESC {
+        format: DXGI_FORMAT_UNKNOWN,
+        view_dimension: 4,
+        flags: 0,
+        mip_slice: 0,
+    };
+    let dsv_src_cpu = heap_cpu_handle(dsv_src);
+    let dsv_dst_cpu = heap_cpu_handle(dsv_dst);
+    unsafe {
+        ((*dev.vtbl).create_depth_stencil_view)(dev.as_void_ptr(), ds_tex, &dsv_desc, dsv_src_cpu);
+        ((*dev.vtbl).copy_descriptors_simple)(
+            dev.as_void_ptr(),
+            1,
+            dsv_dst_cpu,
+            dsv_src_cpu,
+            D3D12_DESCRIPTOR_HEAP_TYPE_DSV,
+        );
+    }
+    let dsv_entry = unsafe { &*(dsv_dst as *const ID3D12DescriptorHeap) }
+        .state
+        .registry
+        .resolve_cpu_handle(dsv_dst_cpu)
+        .unwrap()
+        .entry;
+    assert!(matches!(
+        dsv_entry.slots.read().unwrap()[0],
+        CpuDescriptorSlot::Dsv { .. }
+    ));
+
+    // Releasing both heaps destroys every live view exactly once.
+    assert_eq!(unsafe { com_release(src) }, 0);
+    assert_eq!(unsafe { com_release(dst) }, 0);
+    assert_eq!(unsafe { com_release(dsv_src) }, 0);
+    assert_eq!(unsafe { com_release(dsv_dst) }, 0);
+    assert_eq!(unsafe { com_release(rt_tex) }, 0);
+    assert_eq!(unsafe { com_release(ds_tex) }, 0);
+    let destroys = host.view_destroy_calls();
+    let attempts = host.view_create_calls().len();
+    assert_eq!(destroys.len(), attempts - 1);
+    let mut unique = destroys.clone();
+    unique.sort();
+    unique.dedup();
+    assert_eq!(unique.len(), destroys.len());
+    assert!(host.destroyed_heaps().is_empty());
+}
+
+#[test]
+fn copy_rtv_dsv_preserves_nonzero_mip_recipe() {
+    let host = Arc::new(RecordingHost::new());
+    let dev = make_device(&host);
+    let rtv_src = create_heap_ok(
+        &dev,
+        D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+        1,
+        D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+        0,
+    );
+    let rtv_dst = create_heap_ok(
+        &dev,
+        D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+        1,
+        D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+        0,
+    );
+    let rt_tex = create_texture_resource_with_mips(
+        &dev,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        D3D12_RESOURCE_STATE_COMMON,
+        4,
+    );
+    let rtv_src_cpu = heap_cpu_handle(rtv_src);
+    let rtv_dst_cpu = heap_cpu_handle(rtv_dst);
+    let rtv_desc = D3D12_RENDER_TARGET_VIEW_DESC {
+        format: DXGI_FORMAT_UNKNOWN,
+        view_dimension: 4,
+        mip_slice: 2,
+        plane_slice: 0,
+    };
+    unsafe {
+        ((*dev.vtbl).create_render_target_view)(dev.as_void_ptr(), rt_tex, &rtv_desc, rtv_src_cpu);
+    }
+    let src_views = host.view_create_calls();
+    assert_eq!(src_views.last().unwrap().base_mip, 2);
+    assert_eq!(src_views.last().unwrap().mip_count, 1);
+    let src_entry = unsafe { &*(rtv_src as *const ID3D12DescriptorHeap) }
+        .state
+        .registry
+        .resolve_cpu_handle(rtv_src_cpu)
+        .unwrap()
+        .entry;
+    let src_view = match src_entry.slots.read().unwrap()[0] {
+        CpuDescriptorSlot::Rtv { view, mip, .. } => {
+            assert_eq!(mip, 2);
+            view
+        }
+        ref other => panic!("expected Rtv, got {other:?}"),
+    };
+    unsafe {
+        ((*dev.vtbl).copy_descriptors_simple)(
+            dev.as_void_ptr(),
+            1,
+            rtv_dst_cpu,
+            rtv_src_cpu,
+            D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+        );
+    }
+    let dst_entry = unsafe { &*(rtv_dst as *const ID3D12DescriptorHeap) }
+        .state
+        .registry
+        .resolve_cpu_handle(rtv_dst_cpu)
+        .unwrap()
+        .entry;
+    let copied_view = match dst_entry.slots.read().unwrap()[0] {
+        CpuDescriptorSlot::Rtv { view, mip, .. } => {
+            assert_eq!(mip, 2);
+            view
+        }
+        ref other => panic!("expected Rtv, got {other:?}"),
+    };
+    assert_ne!(copied_view, src_view);
+    let recreated = host.view_create_calls();
+    assert_eq!(recreated.last().unwrap().base_mip, 2);
+    assert_eq!(recreated.last().unwrap().mip_count, 1);
+
+    let dsv_src = create_heap_ok(
+        &dev,
+        D3D12_DESCRIPTOR_HEAP_TYPE_DSV,
+        1,
+        D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+        0,
+    );
+    let dsv_dst = create_heap_ok(
+        &dev,
+        D3D12_DESCRIPTOR_HEAP_TYPE_DSV,
+        1,
+        D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+        0,
+    );
+    let ds_tex = create_texture_resource_with_mips(
+        &dev,
+        DXGI_FORMAT_D32_FLOAT,
+        D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+        D3D12_RESOURCE_STATE_DEPTH_WRITE,
+        4,
+    );
+    let dsv_desc = D3D12_DEPTH_STENCIL_VIEW_DESC {
+        format: DXGI_FORMAT_UNKNOWN,
+        view_dimension: 4,
+        flags: 0,
+        mip_slice: 1,
+    };
+    let dsv_src_cpu = heap_cpu_handle(dsv_src);
+    let dsv_dst_cpu = heap_cpu_handle(dsv_dst);
+    unsafe {
+        ((*dev.vtbl).create_depth_stencil_view)(dev.as_void_ptr(), ds_tex, &dsv_desc, dsv_src_cpu);
+        ((*dev.vtbl).copy_descriptors_simple)(
+            dev.as_void_ptr(),
+            1,
+            dsv_dst_cpu,
+            dsv_src_cpu,
+            D3D12_DESCRIPTOR_HEAP_TYPE_DSV,
+        );
+    }
+    let dsv_entry = unsafe { &*(dsv_dst as *const ID3D12DescriptorHeap) }
+        .state
+        .registry
+        .resolve_cpu_handle(dsv_dst_cpu)
+        .unwrap()
+        .entry;
+    assert!(matches!(
+        dsv_entry.slots.read().unwrap()[0],
+        CpuDescriptorSlot::Dsv { mip: 1, .. }
+    ));
+    let dsv_views = host.view_create_calls();
+    assert_eq!(dsv_views.last().unwrap().base_mip, 1);
+    assert_eq!(dsv_views.last().unwrap().mip_count, 1);
+
+    assert_eq!(unsafe { com_release(rtv_src) }, 0);
+    assert_eq!(unsafe { com_release(rtv_dst) }, 0);
+    assert_eq!(unsafe { com_release(dsv_src) }, 0);
+    assert_eq!(unsafe { com_release(dsv_dst) }, 0);
+    assert_eq!(unsafe { com_release(rt_tex) }, 0);
+    assert_eq!(unsafe { com_release(ds_tex) }, 0);
+}
+
+#[test]
+fn command_list_cpu_consumers_and_descriptor_heap_binding() {
+    let host = Arc::new(RecordingHost::new());
+    let dev = make_device(&host);
+    let rtv_a = create_heap_ok(
+        &dev,
+        D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+        3,
+        D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+        0,
+    );
+    let rtv_b = create_heap_ok(
+        &dev,
+        D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+        1,
+        D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+        0,
+    );
+    let dsv_heap = create_heap_ok(
+        &dev,
+        D3D12_DESCRIPTOR_HEAP_TYPE_DSV,
+        1,
+        D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+        0,
+    );
+    let srv_heap = create_heap_ok(
+        &dev,
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        2,
+        D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+        0,
+    );
+    let sampler_heap = create_heap_ok(
+        &dev,
+        D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
+        1,
+        D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+        0,
+    );
+    let non_visible = create_heap_ok(
+        &dev,
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        1,
+        D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+        0,
+    );
+    let rt_tex = create_texture_resource(
+        &dev,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        D3D12_RESOURCE_STATE_COMMON,
+    );
+    let ds_tex = create_texture_resource(
+        &dev,
+        DXGI_FORMAT_D32_FLOAT,
+        D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+        D3D12_RESOURCE_STATE_DEPTH_WRITE,
+    );
+    let rtv_a_cpu = heap_cpu_handle(rtv_a);
+    let rtv_b_cpu = heap_cpu_handle(rtv_b);
+    let dsv_cpu = heap_cpu_handle(dsv_heap);
+    let rtv_desc = D3D12_RENDER_TARGET_VIEW_DESC {
+        format: DXGI_FORMAT_UNKNOWN,
+        view_dimension: 4,
+        mip_slice: 0,
+        plane_slice: 0,
+    };
+    let dsv_desc = D3D12_DEPTH_STENCIL_VIEW_DESC {
+        format: DXGI_FORMAT_UNKNOWN,
+        view_dimension: 4,
+        flags: 0,
+        mip_slice: 0,
+    };
+    unsafe {
+        ((*dev.vtbl).create_render_target_view)(dev.as_void_ptr(), rt_tex, &rtv_desc, rtv_a_cpu);
+        ((*dev.vtbl).create_render_target_view)(
+            dev.as_void_ptr(),
+            rt_tex,
+            &rtv_desc,
+            cpu_at(rtv_a_cpu, 1),
+        );
+        ((*dev.vtbl).create_render_target_view)(dev.as_void_ptr(), rt_tex, &rtv_desc, rtv_b_cpu);
+        ((*dev.vtbl).create_depth_stencil_view)(dev.as_void_ptr(), ds_tex, &dsv_desc, dsv_cpu);
+    }
+    let rtv_a_view0 = match unsafe { &*(rtv_a as *const ID3D12DescriptorHeap) }
+        .state
+        .registry
+        .resolve_cpu_handle(rtv_a_cpu)
+        .unwrap()
+        .entry
+        .slots
+        .read()
+        .unwrap()[0]
+    {
+        CpuDescriptorSlot::Rtv { view, .. } => view,
+        ref other => panic!("expected Rtv, got {other:?}"),
+    };
+    let rtv_a_view1 = match unsafe { &*(rtv_a as *const ID3D12DescriptorHeap) }
+        .state
+        .registry
+        .resolve_cpu_handle(cpu_at(rtv_a_cpu, 1))
+        .unwrap()
+        .entry
+        .slots
+        .read()
+        .unwrap()[1]
+    {
+        CpuDescriptorSlot::Rtv { view, .. } => view,
+        ref other => panic!("expected Rtv, got {other:?}"),
+    };
+    let rtv_b_view = match unsafe { &*(rtv_b as *const ID3D12DescriptorHeap) }
+        .state
+        .registry
+        .resolve_cpu_handle(rtv_b_cpu)
+        .unwrap()
+        .entry
+        .slots
+        .read()
+        .unwrap()[0]
+    {
+        CpuDescriptorSlot::Rtv { view, .. } => view,
+        ref other => panic!("expected Rtv, got {other:?}"),
+    };
+    let dsv_view = match unsafe { &*(dsv_heap as *const ID3D12DescriptorHeap) }
+        .state
+        .registry
+        .resolve_cpu_handle(dsv_cpu)
+        .unwrap()
+        .entry
+        .slots
+        .read()
+        .unwrap()[0]
+    {
+        CpuDescriptorSlot::Dsv { view, .. } => view,
+        ref other => panic!("expected Dsv, got {other:?}"),
+    };
+    let (_allocator, list) = create_command_list(&dev);
+    let vt = cmdlist_vtbl(list);
+    let rtv_a_slot1_cpu = cpu_at(rtv_a_cpu, 1);
+    let color = [0.25f32, 0.5, 0.75, 1.0];
+    let stale = D3D12_CPU_DESCRIPTOR_HANDLE {
+        ptr: 0x1234_0000_0000,
+    };
+    let wrong_rtv = [dsv_cpu];
+
+    // Single contiguous range with start slot 1; draw opens a render pass with the bound views.
+    unsafe {
+        (vt.om_set_render_targets)(list, 1, &rtv_a_slot1_cpu, 1, &dsv_cpu);
+        (vt.draw_instanced)(list, 1, 1, 0, 0);
+    }
+    let passes = host.render_passes();
+    assert_eq!(passes.len(), 1);
+    assert_eq!(passes[0], (vec![rtv_a_view1], Some(dsv_view)));
+
+    // Valid clear ends the render pass and records the clear; invalid clears are no-ops and do
+    // not reach the host.
+    unsafe {
+        (vt.clear_render_target_view)(list, rtv_a_slot1_cpu, &color, 0, std::ptr::null());
+    }
+    let clears_before_invalid = host.clear_calls().len();
+    assert_eq!(clears_before_invalid, 1);
+    unsafe {
+        (vt.clear_render_target_view)(list, stale, &color, 0, std::ptr::null());
+        (vt.clear_render_target_view)(list, dsv_cpu, &color, 0, std::ptr::null());
+        (vt.clear_depth_stencil_view)(list, rtv_a_cpu, 0, 0.0, 0, 0, std::ptr::null());
+        (vt.clear_depth_stencil_view)(list, stale, 0, 0.0, 0, 0, std::ptr::null());
+    }
+    assert_eq!(host.clear_calls().len(), clears_before_invalid);
+
+    // Invalid OMSetRenderTargets inputs reject the whole call and preserve prior bindings.
+    unsafe {
+        (vt.om_set_render_targets)(list, 1, &wrong_rtv[0], 1, &wrong_rtv[0]);
+        (vt.om_set_render_targets)(list, 1, &rtv_a_slot1_cpu, 0, &wrong_rtv[0]);
+        (vt.om_set_render_targets)(list, 1, &stale, 0, std::ptr::null());
+        let partial = [rtv_a_slot1_cpu, stale];
+        (vt.om_set_render_targets)(list, 2, partial.as_ptr(), 0, std::ptr::null());
+        (vt.om_set_render_targets)(list, 9, &rtv_a_slot1_cpu, 1, std::ptr::null());
+        (vt.om_set_render_targets)(list, 1, std::ptr::null(), 0, std::ptr::null());
+    }
+    unsafe {
+        (vt.draw_instanced)(list, 1, 1, 0, 0);
+    }
+    let passes = host.render_passes();
+    assert_eq!(passes.len(), 2);
+    assert_eq!(passes[1], passes[0]);
+
+    // Valid array of handles across heaps replaces the prior binding.
+    let handles = [rtv_a_cpu, rtv_b_cpu];
+    unsafe {
+        (vt.om_set_render_targets)(list, 2, handles.as_ptr(), 0, std::ptr::null());
+        (vt.draw_instanced)(list, 1, 1, 0, 0);
+    }
+    let passes = host.render_passes();
+    assert_eq!(passes.len(), 3);
+    assert_eq!(passes[2], (vec![rtv_a_view0, rtv_b_view], None));
+    unsafe {
+        (vt.clear_depth_stencil_view)(list, dsv_cpu, 1, 1.0, 0, 0, std::ptr::null());
+    }
+    assert_eq!(host.clear_calls().len(), 2);
+
+    // SetDescriptorHeaps validates every entry first: invalid, non-shader-visible, duplicate, or
+    // null entries reject the whole call without changing prior bindings or calling the host.
+    let srv_host = unsafe { &*(srv_heap as *const ID3D12DescriptorHeap) }
+        .state
+        .entry
+        .host_heap
+        .unwrap();
+    let sampler_host = unsafe { &*(sampler_heap as *const ID3D12DescriptorHeap) }
+        .state
+        .entry
+        .host_heap
+        .unwrap();
+    let mut valid_heaps = [srv_heap, sampler_heap];
+    unsafe {
+        (vt.set_descriptor_heaps)(list, 2, valid_heaps.as_mut_ptr());
+    }
+    let bind_calls = host.descriptor_heap_bind_calls();
+    assert_eq!(bind_calls.len(), 1);
+    assert_eq!(bind_calls[0], vec![srv_host, sampler_host]);
+    let stale_heap = 0x1000usize as *mut c_void;
+    let mut invalid_heaps = [
+        [srv_heap, non_visible],
+        [srv_heap, srv_heap],
+        [stale_heap, srv_heap],
+        [std::ptr::null_mut(), sampler_heap],
+    ];
+    for heaps in invalid_heaps.iter_mut() {
+        unsafe {
+            (vt.set_descriptor_heaps)(list, 2, heaps.as_mut_ptr());
+        }
+    }
+    let mut single_heap = [srv_heap];
+    unsafe {
+        (vt.set_descriptor_heaps)(list, 3, single_heap.as_mut_ptr());
+    }
+    assert_eq!(host.descriptor_heap_bind_calls().len(), 1);
+    let mut mixed_heaps = [sampler_heap, srv_heap];
+    unsafe {
+        (vt.set_descriptor_heaps)(list, 2, mixed_heaps.as_mut_ptr());
+    }
+    let bind_calls = host.descriptor_heap_bind_calls();
+    assert_eq!(bind_calls.len(), 2);
+    assert_eq!(bind_calls[1], vec![sampler_host, srv_host]);
+    // Zero heaps clears and notifies the host.
+    unsafe {
+        (vt.set_descriptor_heaps)(list, 0, std::ptr::null());
+    }
+    let bind_calls = host.descriptor_heap_bind_calls();
+    assert_eq!(bind_calls.len(), 3);
+    assert_eq!(bind_calls[2], Vec::<DescriptorHeapId>::new());
+
+    assert_eq!(unsafe { com_release(rt_tex) }, 0);
+    assert_eq!(unsafe { com_release(ds_tex) }, 0);
+    assert_eq!(unsafe { com_release(rtv_a) }, 0);
+    assert_eq!(unsafe { com_release(rtv_b) }, 0);
+    assert_eq!(unsafe { com_release(dsv_heap) }, 0);
+    assert_eq!(unsafe { com_release(srv_heap) }, 0);
+    assert_eq!(unsafe { com_release(sampler_heap) }, 0);
+    assert_eq!(unsafe { com_release(non_visible) }, 0);
+    assert_eq!(unsafe { com_release(list) }, 0);
+    let _ = _allocator;
+}
+
+#[test]
+fn slot_lock_poison_recovery_and_concurrent_heap_lifecycle() {
+    let host = Arc::new(RecordingHost::new());
+    let dev = make_device(&host);
+    let heap = create_heap_ok(
+        &dev,
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        4,
+        D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+        0,
+    );
+    let cpu = heap_cpu_handle(heap);
+    let dev_ref = &*dev;
+    let entry = dev_ref
+        .state
+        .descriptors
+        .resolve_cpu_handle(cpu)
+        .unwrap()
+        .entry;
+
+    // Poison the heap slot lock via a captured panic, then verify writes/drop recover.
+    let poison_slots = Arc::clone(&entry);
+    let result = std::thread::spawn(move || {
+        let _guard = poison_slots.slots.write().unwrap();
+        panic!("poison descriptor slot lock intentionally");
+    })
+    .join();
+    assert!(result.is_err());
+    create_cbv(
+        &dev,
+        &D3D12_CONSTANT_BUFFER_VIEW_DESC {
+            buffer_location: 0x1000_0100,
+            size_in_bytes: 16,
+        },
+        cpu,
+    );
+    assert!(matches!(
+        entry.slots.read().unwrap_or_else(|p| p.into_inner())[0],
+        CpuDescriptorSlot::Shader(Descriptor::Buffer(_))
+    ));
+    assert_eq!(unsafe { com_release(heap) }, 0);
+
+    // Concurrent create/resolve/release loop on the shared device registry completes cleanly.
+    let dev_ptr = dev.as_void_ptr() as usize;
+    let create_fn = unsafe { (*dev.vtbl).create_descriptor_heap as usize };
+    let mut handles = Vec::new();
+    for _ in 0..8 {
+        handles.push(std::thread::spawn(move || {
+            type CreateDescriptorHeapFn = unsafe extern "win64" fn(
+                *mut c_void,
+                *const D3D12_DESCRIPTOR_HEAP_DESC,
+                *const GUID,
+                *mut *mut c_void,
+            ) -> HRESULT;
+            // SAFETY: The device vtbl slot has the public CreateDescriptorHeap ABI.
+            let create: CreateDescriptorHeapFn = unsafe { transmute(create_fn) };
+            let device = unsafe { &*(dev_ptr as *const ID3D12Device) };
+            for _ in 0..32 {
+                let desc = D3D12_DESCRIPTOR_HEAP_DESC {
+                    ty: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+                    num_descriptors: 2,
+                    flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+                    node_mask: 0,
+                };
+                let mut out: *mut c_void = std::ptr::null_mut();
+                let hr = unsafe {
+                    create(
+                        dev_ptr as *mut c_void,
+                        &desc,
+                        &IID_ID3D12DESCRIPTOR_HEAP,
+                        &mut out,
+                    )
+                };
+                assert_eq!(hr, S_OK);
+                let cpu = heap_cpu_handle(out);
+                assert!(
+                    device.state.descriptors.resolve_cpu_handle(cpu).is_some(),
+                    "fresh CPU handle must resolve"
+                );
+                assert_eq!(unsafe { com_release(out) }, 0);
+                assert!(
+                    device.state.descriptors.resolve_cpu_handle(cpu).is_none(),
+                    "destroyed CPU handle must not resolve"
+                );
+            }
+        }));
+    }
+    for handle in handles {
+        handle.join().expect("thread completed");
+    }
+}
+
+#[test]
+fn cpu_handle_aba_address_reuse_is_a_documented_lifetime_limitation() {
+    let host = Arc::new(RecordingHost::new());
+    let dev = make_device(&host);
+    let dev_ref = &*dev;
+    let mut saw_reuse = false;
+    for _ in 0..64 {
+        let first = create_heap_ok(
+            &dev,
+            D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+            4,
+            D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+            0,
+        );
+        let first_cpu = heap_cpu_handle(first);
+        let first_id = dev_ref
+            .state
+            .descriptors
+            .resolve_cpu_handle(first_cpu)
+            .unwrap()
+            .heap_id;
+        assert_eq!(unsafe { com_release(first) }, 0);
+        assert!(
+            dev_ref
+                .state
+                .descriptors
+                .resolve_cpu_handle(first_cpu)
+                .is_none()
+        );
+
+        let second = create_heap_ok(
+            &dev,
+            D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+            4,
+            D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+            0,
+        );
+        let second_cpu = heap_cpu_handle(second);
+        let second_id = dev_ref
+            .state
+            .descriptors
+            .resolve_cpu_handle(second_cpu)
+            .unwrap()
+            .heap_id;
+        assert_ne!(first_id, second_id);
+        if first_cpu.ptr == second_cpu.ptr {
+            saw_reuse = true;
+            let aliased = dev_ref
+                .state
+                .descriptors
+                .resolve_cpu_handle(first_cpu)
+                .expect("reused address aliases the new heap");
+            assert_eq!(aliased.heap_id, second_id);
+            assert_eq!(aliased.slot, 0);
+        } else {
+            assert!(
+                dev_ref
+                    .state
+                    .descriptors
+                    .resolve_cpu_handle(first_cpu)
+                    .is_none()
+            );
+        }
+        assert_eq!(unsafe { com_release(second) }, 0);
+        assert!(
+            dev_ref
+                .state
+                .descriptors
+                .resolve_cpu_handle(second_cpu)
+                .is_none()
+        );
+    }
+    assert!(
+        saw_reuse,
+        "equal-sized backing allocations should exercise allocator address reuse"
+    );
+}
+
+#[test]
+fn root_constant_setter_rejects_out_of_range_without_host_call() {
+    let host = Arc::new(RecordingHost::new());
+    let dev = make_device(&host);
+    let rs = create_test_constants_root_signature(&dev, 2);
+    let (allocator, list) = create_command_list(&dev);
+    let vt = cmdlist_vtbl(list);
+    let values = [0x1111_1111u32, 0x2222_2222u32];
+    unsafe {
+        (vt.set_graphics_root_signature)(list, rs);
+        (vt.set_graphics_root_32bit_constants)(list, 0, 2, values.as_ptr() as *const c_void, 0);
+    }
+    let calls = host.root_constants_calls();
+    assert_eq!(calls, vec![(0, vec![0x1111_1111, 0x2222_2222])]);
+    unsafe {
+        // Offset 1 + 2 words exceeds the 2-word root constants block: whole-call no-op.
+        (vt.set_graphics_root_32bit_constants)(list, 0, 2, values.as_ptr() as *const c_void, 1);
+    }
+    assert_eq!(host.root_constants_calls(), calls);
+    unsafe {
+        (vt.set_graphics_root_32bit_constant)(list, 0, 0x3333_3333, 1);
+    }
+    let calls = host.root_constants_calls();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[1], (0, vec![0x1111_1111, 0x3333_3333]));
+    assert_eq!(unsafe { com_release(rs) }, 0);
+    assert_eq!(unsafe { com_release(list) }, 0);
+    assert_eq!(unsafe { com_release(allocator) }, 0);
+}
+
+#[test]
+fn forged_and_destroyed_heap_pointers_are_pointer_validated() {
+    let host = Arc::new(RecordingHost::new());
+    let dev = make_device(&host);
+    let heap = create_heap_ok(
+        &dev,
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        2,
+        D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+        0,
+    );
+    let vtbl_ptr = unsafe { (*(heap as *const ID3D12DescriptorHeap)).vtbl };
+    let expected_desc = D3D12_DESCRIPTOR_HEAP_DESC {
+        ty: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        num_descriptors: 2,
+        flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+        node_mask: 0,
+    };
+    unsafe {
+        assert_eq!(((*vtbl_ptr).get_desc)(heap), expected_desc);
+        assert_ne!(((*vtbl_ptr).get_cpu_handle)(heap).ptr, 0);
+        assert_ne!(((*vtbl_ptr).get_gpu_handle)(heap).ptr, 0);
+    }
+    let forged = 0x1000usize as *mut c_void;
+    let null_this = std::ptr::null_mut();
+    for bad in [forged, null_this] {
+        unsafe {
+            assert_eq!(
+                ((*vtbl_ptr).get_desc)(bad),
+                D3D12_DESCRIPTOR_HEAP_DESC::default()
+            );
+            assert_eq!(((*vtbl_ptr).get_cpu_handle)(bad).ptr, 0);
+            assert_eq!(((*vtbl_ptr).get_gpu_handle)(bad).ptr, 0);
+            let mut out = 0x1234usize as *mut c_void;
+            assert_eq!(
+                ((*vtbl_ptr).unknown.query_interface)(bad, &IID_IUNKNOWN, &mut out),
+                E_INVALIDARG
+            );
+            assert!(out.is_null());
+            assert_eq!(((*vtbl_ptr).unknown.add_ref)(bad), 0);
+            assert_eq!(((*vtbl_ptr).unknown.release)(bad), 0);
+        }
+    }
+    assert_eq!(heap_ref_count(heap), 1);
+    assert_eq!(unsafe { com_release(heap) }, 0);
+    unsafe {
+        assert_eq!(
+            ((*vtbl_ptr).get_desc)(heap),
+            D3D12_DESCRIPTOR_HEAP_DESC::default()
+        );
+        assert_eq!(((*vtbl_ptr).get_cpu_handle)(heap).ptr, 0);
+        assert_eq!(((*vtbl_ptr).get_gpu_handle)(heap).ptr, 0);
+        let mut out = 0x1234usize as *mut c_void;
+        assert_eq!(
+            ((*vtbl_ptr).unknown.query_interface)(heap, &IID_IUNKNOWN, &mut out),
+            E_INVALIDARG
+        );
+        assert!(out.is_null());
+        assert_eq!(((*vtbl_ptr).unknown.add_ref)(heap), 0);
+        assert_eq!(((*vtbl_ptr).unknown.release)(heap), 0);
+    }
+}
+
+#[test]
+fn copy_descriptors_range_cap_is_aligned_and_over_cap_rejects_safely() {
+    let host = Arc::new(RecordingHost::new());
+    let dev = make_device(&host);
+    let old_range_cap = 65_536u32;
+    let count = old_range_cap + 1;
+    let src = create_heap_ok(
+        &dev,
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        count,
+        D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+        0,
+    );
+    let dst = create_heap_ok(
+        &dev,
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        count,
+        D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+        0,
+    );
+    let src_cpu = heap_cpu_handle(src);
+    let dst_cpu = heap_cpu_handle(dst);
+    let src_starts: Vec<D3D12_CPU_DESCRIPTOR_HANDLE> = (0..count as usize)
+        .map(|slot| cpu_at(src_cpu, slot))
+        .collect();
+    let dst_starts: Vec<D3D12_CPU_DESCRIPTOR_HANDLE> = (0..count as usize)
+        .map(|slot| cpu_at(dst_cpu, slot))
+        .collect();
+    host.clear_copy_calls();
+    host.clear_flush_calls();
+    unsafe {
+        ((*dev.vtbl).copy_descriptors)(
+            dev.as_void_ptr(),
+            count,
+            dst_starts.as_ptr() as *const c_void,
+            std::ptr::null(),
+            count,
+            src_starts.as_ptr() as *const c_void,
+            std::ptr::null(),
+            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        );
+    }
+    let copies = host.copy_calls();
+    assert_eq!(copies.len(), 1);
+    assert_eq!(copies[0].len(), count as usize);
+    assert_eq!(host.flush_calls().len(), count as usize);
+
+    // One range above the aligned safety cap is rejected before dereferencing guest arrays or
+    // calling the host.
+    host.clear_copy_calls();
+    host.clear_flush_calls();
+    unsafe {
+        ((*dev.vtbl).copy_descriptors)(
+            dev.as_void_ptr(),
+            MAX_DESCRIPTOR_HEAP_DESCRIPTORS + 1,
+            std::ptr::null(),
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            std::ptr::null(),
+            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        );
+    }
+    assert!(host.copy_calls().is_empty());
+    assert!(host.flush_calls().is_empty());
+    assert_eq!(unsafe { com_release(src) }, 0);
+    assert_eq!(unsafe { com_release(dst) }, 0);
+}
+
+#[test]
+fn descriptor_heap_trace_child_mode() {
+    if std::env::var_os("NYXIA_DESC_HEAP_TRACE_CHILD").is_none() {
+        return;
+    }
+    let this = 0x1000usize as *mut c_void;
+    let desc = D3D12_DESCRIPTOR_HEAP_DESC {
+        ty: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        num_descriptors: 4,
+        flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+        node_mask: 1,
+    };
+    let cpu = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: 0x1000_0000 };
+    let gpu = D3D12_GPU_DESCRIPTOR_HANDLE {
+        ptr: 0x0000_0001_0000_0000,
+    };
+    for _ in 0..70 {
+        nyxia_d3d12::trace::trace_create_descriptor_heap(
+            this,
+            Some(desc),
+            false,
+            Some(IID_ID3D12DESCRIPTOR_HEAP),
+            "host-cbv-srv-uav",
+            S_OK,
+        );
+        nyxia_d3d12::trace::trace_heap_get_desc(this, Some(desc));
+        nyxia_d3d12::trace::trace_heap_get_cpu_handle(this, Some(desc), cpu);
+        nyxia_d3d12::trace::trace_heap_get_gpu_handle(this, Some(desc), gpu);
+    }
+    println!("DESCRIPTOR_HEAP_TRACE_CHILD_RAN");
+}
+
+#[test]
+fn descriptor_heap_trace_enabled_emitters_are_bounded_and_disabled_is_silent() {
+    let exe = std::env::current_exe().expect("current test executable");
+    let child_test = "descriptor_heap_trace_child_mode";
+    let run_child = |enabled: bool| {
+        let mut command = Command::new(&exe);
+        command
+            .args(["--exact", child_test, "--nocapture", "--test-threads=1"])
+            .env("NYXIA_DESC_HEAP_TRACE_CHILD", "1");
+        if enabled {
+            command.env("NYXIA_TRACE_D3D12", "1");
+        } else {
+            command.env_remove("NYXIA_TRACE_D3D12");
+        }
+        let output = command.output().expect("spawn descriptor heap trace child");
+        format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    };
+    let enabled_text = run_child(true);
+    assert!(enabled_text.contains("DESCRIPTOR_HEAP_TRACE_CHILD_RAN"));
+    assert_eq!(
+        enabled_text
+            .matches("[nyxia-d3d12] CreateDescriptorHeap(")
+            .count(),
+        64
+    );
+    assert_eq!(
+        enabled_text
+            .matches("[nyxia-d3d12] ID3D12DescriptorHeap.GetDesc(")
+            .count(),
+        64
+    );
+    assert_eq!(
+        enabled_text
+            .matches("[nyxia-d3d12] ID3D12DescriptorHeap.GetCPUDescriptorHandleForHeapStart(")
+            .count(),
+        64
+    );
+    assert_eq!(
+        enabled_text
+            .matches("[nyxia-d3d12] ID3D12DescriptorHeap.GetGPUDescriptorHandleForHeapStart(")
+            .count(),
+        64
+    );
+    assert!(enabled_text.contains("ppHeap=present"));
+    assert!(enabled_text.contains("handle=0x10000000"));
+    assert!(enabled_text.contains("gpuHandle=0x100000000"));
+
+    let disabled_text = run_child(false);
+    assert!(disabled_text.contains("DESCRIPTOR_HEAP_TRACE_CHILD_RAN"));
+    assert!(!disabled_text.contains("[nyxia-d3d12]"));
+}

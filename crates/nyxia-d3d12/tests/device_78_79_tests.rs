@@ -4,6 +4,7 @@
 //!
 //! All descriptors, GUIDs, handles, and host values are synthetic; no live data is used.
 
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::mem::{align_of, offset_of, size_of, transmute};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -16,8 +17,8 @@ use gantry_host_api::command::{
     ScissorRect, SubmitDesc, TextureCopy, VertexBufferView, Viewport,
 };
 use gantry_host_api::descriptor::{
-    AddressMode, CompareOp, Descriptor, DescriptorCopy, DescriptorHeapDesc, DescriptorRange,
-    Filter, SamplerBorder, SamplerReduction,
+    AddressMode, CompareOp, Descriptor, DescriptorCopy, DescriptorHeapDesc, DescriptorKind,
+    DescriptorRange, Filter, SamplerBorder, SamplerReduction,
 };
 use gantry_host_api::device::{AdapterInfo, DeviceInfo, Features};
 use gantry_host_api::error::{GpuError, GpuResult};
@@ -41,8 +42,7 @@ use nyxia_d3d12::com::{
 };
 use nyxia_d3d12::device::{DeviceOrigin, ID3D12Device, create_device};
 use nyxia_d3d12::heap::{
-    CpuDescriptorSlot, DESCRIPTOR_HANDLE_INCREMENT, ID3D12DescriptorHeap, decode_cpu_handle,
-    decode_gpu_handle,
+    CpuDescriptorSlot, DESCRIPTOR_HANDLE_INCREMENT, ID3D12DescriptorHeap, decode_gpu_handle,
 };
 use nyxia_d3d12::resource::ID3D12Resource;
 use nyxia_d3d12::trace::{
@@ -440,14 +440,6 @@ macro_rules! forward_hostgpu_rest {
             self.inner.destroy_texture_view(view);
         }
 
-        fn create_descriptor_heap(&self, desc: &DescriptorHeapDesc) -> GpuResult<DescriptorHeapId> {
-            self.inner.create_descriptor_heap(desc)
-        }
-
-        fn destroy_descriptor_heap(&self, heap: DescriptorHeapId) {
-            self.inner.destroy_descriptor_heap(heap);
-        }
-
         fn copy_descriptors(&self, copies: &[DescriptorCopy]) -> GpuResult<()> {
             self.inner.copy_descriptors(copies)
         }
@@ -793,6 +785,14 @@ impl HostGpu for ResourceTestHost {
         &self.features
     }
 
+    fn create_descriptor_heap(&self, desc: &DescriptorHeapDesc) -> GpuResult<DescriptorHeapId> {
+        self.inner.create_descriptor_heap(desc)
+    }
+
+    fn destroy_descriptor_heap(&self, heap: DescriptorHeapId) {
+        self.inner.destroy_descriptor_heap(heap);
+    }
+
     fn create_buffer(&self, desc: &BufferDesc) -> GpuResult<BufferId> {
         self.created_buffers.lock().unwrap().push(*desc);
         if let Some(error) = *self.fail_create_buffer.lock().unwrap() {
@@ -855,6 +855,7 @@ impl HostGpu for ResourceTestHost {
 struct SamplerTestHost {
     inner: MockHost,
     features: Features,
+    heap_kinds: Mutex<HashMap<DescriptorHeapId, DescriptorKind>>,
     writes: Mutex<Vec<(DescriptorHeapId, u32, Descriptor)>>,
     flushes: Mutex<Vec<DescriptorRange>>,
     fail_write: Mutex<Option<GpuError>>,
@@ -875,6 +876,7 @@ impl SamplerTestHost {
         Self {
             inner,
             features,
+            heap_kinds: Mutex::new(HashMap::new()),
             writes: Mutex::new(Vec::new()),
             flushes: Mutex::new(Vec::new()),
             fail_write: Mutex::new(None),
@@ -917,12 +919,25 @@ impl HostGpu for SamplerTestHost {
         self.inner.destroy_texture(texture);
     }
 
+    fn create_descriptor_heap(&self, desc: &DescriptorHeapDesc) -> GpuResult<DescriptorHeapId> {
+        let id = self.inner.create_descriptor_heap(desc)?;
+        self.heap_kinds.lock().unwrap().insert(id, desc.kind);
+        Ok(id)
+    }
+
+    fn destroy_descriptor_heap(&self, heap: DescriptorHeapId) {
+        self.heap_kinds.lock().unwrap().remove(&heap);
+        self.inner.destroy_descriptor_heap(heap);
+    }
+
     fn write_descriptors(
         &self,
         heap: DescriptorHeapId,
         first: u32,
         descriptors: &[Descriptor],
     ) -> GpuResult<()> {
+        let is_sampler_heap =
+            self.heap_kinds.lock().unwrap().get(&heap).copied() == Some(DescriptorKind::Sampler);
         for (index, descriptor) in descriptors.iter().enumerate() {
             let slot = first
                 .checked_add(index as u32)
@@ -931,8 +946,15 @@ impl HostGpu for SamplerTestHost {
         }
         for descriptor in descriptors {
             match descriptor {
-                Descriptor::Sampler(_) => {}
+                Descriptor::Sampler(_) => {
+                    if !is_sampler_heap {
+                        return Err(GpuError::InvalidArgument("descriptor kind mismatch"));
+                    }
+                }
                 Descriptor::SamplerEx(ex) => {
+                    if !is_sampler_heap {
+                        return Err(GpuError::InvalidArgument("descriptor kind mismatch"));
+                    }
                     if !self.features.extended_samplers {
                         return Err(GpuError::Unsupported("extended samplers"));
                     }
@@ -947,7 +969,16 @@ impl HostGpu for SamplerTestHost {
                         return Err(GpuError::Unsupported("custom border colors"));
                     }
                 }
-                _ => return Err(GpuError::InvalidArgument("descriptor kind mismatch")),
+                Descriptor::Buffer(_) | Descriptor::Texture(_) | Descriptor::StorageTexture(_) => {
+                    if is_sampler_heap {
+                        return Err(GpuError::InvalidArgument("descriptor kind mismatch"));
+                    }
+                }
+                _ => {
+                    if is_sampler_heap {
+                        return Err(GpuError::InvalidArgument("descriptor kind mismatch"));
+                    }
+                }
             }
         }
         if let Some(error) = *self.fail_write.lock().unwrap() {
@@ -2248,9 +2279,11 @@ fn create_sampler2_windows_success_descriptor_write() {
             ptr: start.ptr + DESCRIPTOR_HANDLE_INCREMENT,
         };
         let dev = unsafe { &*(dev_ptr as *const ID3D12Device) };
-        let Some((heap_id, _)) = decode_cpu_handle(start) else {
-            panic!("encoded heap handle must decode");
+        let Some(resolved) = dev.state.descriptors.resolve_cpu_handle(start) else {
+            panic!("CPU heap handle must resolve to a live heap slot");
         };
+        assert_eq!(resolved.slot, 0);
+        let heap_id = resolved.heap_id;
         let heap_entry = dev.state.descriptors.get(heap_id).expect("heap registered");
         let host_heap = heap_entry.host_heap.expect("sampler heap has host heap");
         assert!(matches!(
@@ -2469,7 +2502,8 @@ fn create_sampler2_extended_feature_gating() {
             };
             call_windows_sampler2(dev_ptr, &case.desc, dest);
             let dev = unsafe { &*(dev_ptr as *const ID3D12Device) };
-            let (heap_id, _) = decode_cpu_handle(start).unwrap();
+            let resolved = dev.state.descriptors.resolve_cpu_handle(start).unwrap();
+            let heap_id = resolved.heap_id;
             let entry = dev.state.descriptors.get(heap_id).unwrap();
             let expected_ex = d3d12_sampler_desc2_to_gantry(&case.desc).unwrap();
             let slots = entry.slots.read().unwrap();
@@ -2644,7 +2678,8 @@ fn create_sampler2_validation_void_safety() {
             ptr: start.ptr + DESCRIPTOR_HANDLE_INCREMENT,
         };
         let dev = unsafe { &*(dev_ptr as *const ID3D12Device) };
-        let (heap_id, _) = decode_cpu_handle(start).unwrap();
+        let resolved = dev.state.descriptors.resolve_cpu_handle(start).unwrap();
+        let heap_id = resolved.heap_id;
         let entry = dev.state.descriptors.get(heap_id).unwrap();
         let host_heap = entry.host_heap.unwrap();
         let desc2 = valid_sampler_desc2();
@@ -2936,14 +2971,21 @@ fn slot15_returns_uniform_32_for_handle_encoding() {
         );
         let cpu_start = heap_cpu_handle(sampler_heap);
         let gpu_start = heap_gpu_handle(sampler_heap);
-        let (heap_id, _) = decode_cpu_handle(cpu_start).unwrap();
+        let resolved = dev.state.descriptors.resolve_cpu_handle(cpu_start).unwrap();
+        let heap_id = resolved.heap_id;
         let slot2_cpu = D3D12_CPU_DESCRIPTOR_HANDLE {
             ptr: cpu_start.ptr + step * 2,
         };
         let slot2_gpu = D3D12_GPU_DESCRIPTOR_HANDLE {
             ptr: gpu_start.ptr + step as u64 * 2,
         };
-        assert_eq!(decode_cpu_handle(slot2_cpu), Some((heap_id, 2)));
+        assert_eq!(
+            dev.state
+                .descriptors
+                .resolve_cpu_handle(slot2_cpu)
+                .map(|r| (r.heap_id, r.slot)),
+            Some((heap_id, 2))
+        );
         assert_eq!(decode_gpu_handle(slot2_gpu), Some((heap_id, 2)));
         let sampler_desc = D3D12_SAMPLER_DESC::default();
         unsafe { ((*dev.vtbl).create_sampler)(dev_ptr, &sampler_desc, slot2_cpu) };
@@ -2974,14 +3016,25 @@ fn slot15_returns_uniform_32_for_handle_encoding() {
         );
         let cbv_cpu_start = heap_cpu_handle(cbv_heap);
         let cbv_gpu_start = heap_gpu_handle(cbv_heap);
-        let (cbv_heap_id, _) = decode_cpu_handle(cbv_cpu_start).unwrap();
+        let cbv_resolved = dev
+            .state
+            .descriptors
+            .resolve_cpu_handle(cbv_cpu_start)
+            .unwrap();
+        let cbv_heap_id = cbv_resolved.heap_id;
         let cbv_slot1_cpu = D3D12_CPU_DESCRIPTOR_HANDLE {
             ptr: cbv_cpu_start.ptr + step,
         };
         let cbv_slot1_gpu = D3D12_GPU_DESCRIPTOR_HANDLE {
             ptr: cbv_gpu_start.ptr + step as u64,
         };
-        assert_eq!(decode_cpu_handle(cbv_slot1_cpu), Some((cbv_heap_id, 1)));
+        assert_eq!(
+            dev.state
+                .descriptors
+                .resolve_cpu_handle(cbv_slot1_cpu)
+                .map(|r| (r.heap_id, r.slot)),
+            Some((cbv_heap_id, 1))
+        );
         assert_eq!(decode_gpu_handle(cbv_slot1_gpu), Some((cbv_heap_id, 1)));
         let cbv_desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
             buffer_location: 0x1000_0000,
@@ -3015,11 +3068,18 @@ fn slot15_returns_uniform_32_for_handle_encoding() {
             },
         );
         let rtv_start = heap_cpu_handle(rtv_heap);
-        let (rtv_id, _) = decode_cpu_handle(rtv_start).unwrap();
+        let rtv_resolved = dev.state.descriptors.resolve_cpu_handle(rtv_start).unwrap();
+        let rtv_id = rtv_resolved.heap_id;
         let rtv_slot1 = D3D12_CPU_DESCRIPTOR_HANDLE {
             ptr: rtv_start.ptr + step,
         };
-        assert_eq!(decode_cpu_handle(rtv_slot1), Some((rtv_id, 1)));
+        assert_eq!(
+            dev.state
+                .descriptors
+                .resolve_cpu_handle(rtv_slot1)
+                .map(|r| (r.heap_id, r.slot)),
+            Some((rtv_id, 1))
+        );
         assert_eq!(heap_gpu_handle(rtv_heap).ptr, 0);
         assert_eq!(unsafe { com_release(rtv_heap) }, 0);
     });
@@ -3047,11 +3107,18 @@ fn slot15_returns_uniform_32_for_handle_encoding() {
             },
         );
         let start = heap_cpu_handle(heap);
-        let (heap_id, _) = decode_cpu_handle(start).unwrap();
+        let resolved = dev.state.descriptors.resolve_cpu_handle(start).unwrap();
+        let heap_id = resolved.heap_id;
         let slot1 = D3D12_CPU_DESCRIPTOR_HANDLE {
             ptr: start.ptr + step,
         };
-        assert_eq!(decode_cpu_handle(slot1), Some((heap_id, 1)));
+        assert_eq!(
+            dev.state
+                .descriptors
+                .resolve_cpu_handle(slot1)
+                .map(|r| (r.heap_id, r.slot)),
+            Some((heap_id, 1))
+        );
         let sampler_desc = D3D12_SAMPLER_DESC::default();
         unsafe { ((*dev.vtbl).create_sampler)(dev_ptr, &sampler_desc, slot1) };
         let entry = dev.state.descriptors.get(heap_id).unwrap();

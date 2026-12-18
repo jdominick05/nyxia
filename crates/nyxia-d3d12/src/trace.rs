@@ -29,8 +29,8 @@ use crate::dxgi::DXGI_ERROR_NOT_FOUND;
 use crate::exports::GuestVirtualAllocation;
 use crate::types::{
     D3D12_BARRIER_LAYOUT, D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_QUEUE_DESC,
-    D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_HEAP_DESC, D3D12_RESOURCE_DESC, D3D12_SAMPLER_DESC2,
-    D3D12_SHADER_CACHE_SESSION_DESC,
+    D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_DESCRIPTOR_HEAP_DESC, D3D12_GPU_DESCRIPTOR_HANDLE,
+    D3D12_HEAP_DESC, D3D12_RESOURCE_DESC, D3D12_SAMPLER_DESC2, D3D12_SHADER_CACHE_SESSION_DESC,
 };
 
 /// Number of public `ID3D12Device11` vtable slots (0..=79).
@@ -839,6 +839,173 @@ pub fn trace_xbox_ext_slot(slot: u32, this: *mut c_void, arg1: usize, arg2: usiz
     );
 }
 
+/// Format a descriptor heap description summary for bounded trace lines.
+fn format_descriptor_heap_desc(desc: Option<D3D12_DESCRIPTOR_HEAP_DESC>) -> String {
+    match desc {
+        Some(d) => format!(
+            "{{type={}, count={}, flags={:#x}, nodeMask={:#x}}}",
+            d.ty, d.num_descriptors, d.flags, d.node_mask
+        ),
+        None => "none".to_string(),
+    }
+}
+
+/// Format one `CreateDescriptorHeap` trace line.
+///
+/// `desc`, `riid`, and `pp_heap_null` are already-copied public argument summaries; no guest
+/// pointer is dereferenced by the formatter.
+#[must_use]
+pub fn format_create_descriptor_heap_trace(
+    this: *mut c_void,
+    desc: Option<D3D12_DESCRIPTOR_HEAP_DESC>,
+    pp_heap_null: bool,
+    riid: Option<GUID>,
+    backing: &'static str,
+    hr: HRESULT,
+) -> String {
+    format!(
+        "[nyxia-d3d12] CreateDescriptorHeap(this={this:p}, desc={}, ppHeap={}, riid={}, backing={backing}) -> hr={}",
+        format_descriptor_heap_desc(desc),
+        if pp_heap_null { "null" } else { "present" },
+        format_iid(riid.as_ref()),
+        format_hr(hr)
+    )
+}
+
+/// Emit one `CreateDescriptorHeap` trace line (capped at 64 per process).
+///
+/// The disabled path returns before formatting, touching atomics, or allocating.
+pub fn trace_create_descriptor_heap(
+    this: *mut c_void,
+    desc: Option<D3D12_DESCRIPTOR_HEAP_DESC>,
+    pp_heap_null: bool,
+    riid: Option<GUID>,
+    backing: &'static str,
+    hr: HRESULT,
+) {
+    if !d3d12_trace_enabled() {
+        return;
+    }
+    if !take_trace_budget(&CREATE_DESCRIPTOR_HEAP_TRACE_COUNT, 64) {
+        return;
+    }
+    eprintln!(
+        "{}",
+        format_create_descriptor_heap_trace(this, desc, pp_heap_null, riid, backing, hr)
+    );
+}
+
+static CREATE_DESCRIPTOR_HEAP_TRACE_COUNT: AtomicU32 = AtomicU32::new(0);
+static HEAP_GET_DESC_TRACE_COUNT: AtomicU32 = AtomicU32::new(0);
+static HEAP_GET_CPU_HANDLE_TRACE_COUNT: AtomicU32 = AtomicU32::new(0);
+static HEAP_GET_GPU_HANDLE_TRACE_COUNT: AtomicU32 = AtomicU32::new(0);
+
+/// Return whether a trace-family budget slot is still available.
+///
+/// This helper performs only an atomic increment/compare; callers invoke it only after the
+/// tracing-enabled check.
+#[inline]
+fn take_trace_budget(counter: &AtomicU32, limit: u32) -> bool {
+    counter.fetch_add(1, Ordering::Relaxed) < limit
+}
+
+/// Format one `ID3D12DescriptorHeap::GetDesc` trace line.
+#[must_use]
+pub fn format_heap_get_desc_trace(
+    this: *mut c_void,
+    desc: Option<D3D12_DESCRIPTOR_HEAP_DESC>,
+) -> String {
+    format!(
+        "[nyxia-d3d12] ID3D12DescriptorHeap.GetDesc(this={this:p}, desc={})",
+        format_descriptor_heap_desc(desc)
+    )
+}
+
+/// Emit one `ID3D12DescriptorHeap::GetDesc` trace line (capped at 64 per process).
+///
+/// The disabled path returns before formatting, touching atomics, or allocating.
+pub fn trace_heap_get_desc(this: *mut c_void, desc: Option<D3D12_DESCRIPTOR_HEAP_DESC>) {
+    if !d3d12_trace_enabled() {
+        return;
+    }
+    if !take_trace_budget(&HEAP_GET_DESC_TRACE_COUNT, 64) {
+        return;
+    }
+    eprintln!("{}", format_heap_get_desc_trace(this, desc));
+}
+
+/// Format one `ID3D12DescriptorHeap::GetCPUDescriptorHandleForHeapStart` trace line.
+#[must_use]
+pub fn format_heap_get_cpu_handle_trace(
+    this: *mut c_void,
+    desc: Option<D3D12_DESCRIPTOR_HEAP_DESC>,
+    handle: D3D12_CPU_DESCRIPTOR_HANDLE,
+) -> String {
+    let handle_text = if handle.ptr == 0 {
+        "null".to_string()
+    } else {
+        format!("{:#x}", handle.ptr)
+    };
+    format!(
+        "[nyxia-d3d12] ID3D12DescriptorHeap.GetCPUDescriptorHandleForHeapStart(this={this:p}, desc={}, handle={handle_text})",
+        format_descriptor_heap_desc(desc)
+    )
+}
+
+/// Emit one `ID3D12DescriptorHeap::GetCPUDescriptorHandleForHeapStart` trace line
+/// (capped at 64 per process).
+///
+/// The disabled path returns before formatting, touching atomics, or allocating.
+pub fn trace_heap_get_cpu_handle(
+    this: *mut c_void,
+    desc: Option<D3D12_DESCRIPTOR_HEAP_DESC>,
+    handle: D3D12_CPU_DESCRIPTOR_HANDLE,
+) {
+    if !d3d12_trace_enabled() {
+        return;
+    }
+    if !take_trace_budget(&HEAP_GET_CPU_HANDLE_TRACE_COUNT, 64) {
+        return;
+    }
+    eprintln!("{}", format_heap_get_cpu_handle_trace(this, desc, handle));
+}
+
+/// Format one `ID3D12DescriptorHeap::GetGPUDescriptorHandleForHeapStart` trace line.
+#[must_use]
+pub fn format_heap_get_gpu_handle_trace(
+    this: *mut c_void,
+    desc: Option<D3D12_DESCRIPTOR_HEAP_DESC>,
+    handle: D3D12_GPU_DESCRIPTOR_HANDLE,
+) -> String {
+    let handle_text = if handle.ptr == 0 {
+        "null".to_string()
+    } else {
+        format!("{:#x}", handle.ptr)
+    };
+    format!(
+        "[nyxia-d3d12] ID3D12DescriptorHeap.GetGPUDescriptorHandleForHeapStart(this={this:p}, desc={}, gpuHandle={handle_text})",
+        format_descriptor_heap_desc(desc)
+    )
+}
+
+/// Emit one `ID3D12DescriptorHeap::GetGPUDescriptorHandleForHeapStart` trace line
+/// (capped at 64 per process).
+///
+/// The disabled path returns before formatting, touching atomics, or allocating.
+pub fn trace_heap_get_gpu_handle(
+    this: *mut c_void,
+    desc: Option<D3D12_DESCRIPTOR_HEAP_DESC>,
+    handle: D3D12_GPU_DESCRIPTOR_HANDLE,
+) {
+    if !d3d12_trace_enabled() {
+        return;
+    }
+    if !take_trace_budget(&HEAP_GET_GPU_HANDLE_TRACE_COUNT, 64) {
+        return;
+    }
+    eprintln!("{}", format_heap_get_gpu_handle_trace(this, desc, handle));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1311,5 +1478,132 @@ mod tests {
             "buffer",
             S_OK,
         );
+    }
+
+    #[test]
+    fn descriptor_heap_trace_formatters_are_deterministic() {
+        use crate::types::{
+            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+        };
+
+        let this = 0x1000usize as *mut c_void;
+        let desc = D3D12_DESCRIPTOR_HEAP_DESC {
+            ty: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            num_descriptors: 4,
+            flags: 1,
+            node_mask: 1,
+        };
+        let line = format_create_descriptor_heap_trace(
+            this,
+            Some(desc),
+            false,
+            Some(IID_ID3D12DESCRIPTOR_HEAP),
+            "host-cbv-srv-uav",
+            S_OK,
+        );
+        assert_eq!(
+            line,
+            "[nyxia-d3d12] CreateDescriptorHeap(this=0x1000, desc={type=0, count=4, flags=0x1, nodeMask=0x1}, ppHeap=present, riid=ID3D12DescriptorHeap {8efb471d-616c-4f49-90f7-127bb763fa51}, backing=host-cbv-srv-uav) -> hr=0x00000000 (S_OK)"
+        );
+
+        let probe = format_create_descriptor_heap_trace(
+            std::ptr::null_mut(),
+            None,
+            true,
+            None,
+            "none",
+            S_FALSE,
+        );
+        assert_eq!(
+            probe,
+            "[nyxia-d3d12] CreateDescriptorHeap(this=0x0, desc=none, ppHeap=null, riid=null, backing=none) -> hr=0x00000001 (S_FALSE)"
+        );
+
+        let invalid = format_create_descriptor_heap_trace(
+            this,
+            Some(D3D12_DESCRIPTOR_HEAP_DESC {
+                ty: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+                num_descriptors: 0,
+                flags: 0,
+                node_mask: 0,
+            }),
+            false,
+            None,
+            "none",
+            E_INVALIDARG,
+        );
+        assert_eq!(
+            invalid,
+            "[nyxia-d3d12] CreateDescriptorHeap(this=0x1000, desc={type=2, count=0, flags=0x0, nodeMask=0x0}, ppHeap=present, riid=null, backing=none) -> hr=0x80070057 (E_INVALIDARG)"
+        );
+
+        assert_eq!(
+            format_heap_get_desc_trace(this, Some(desc)),
+            "[nyxia-d3d12] ID3D12DescriptorHeap.GetDesc(this=0x1000, desc={type=0, count=4, flags=0x1, nodeMask=0x1})"
+        );
+        assert_eq!(
+            format_heap_get_desc_trace(std::ptr::null_mut(), None),
+            "[nyxia-d3d12] ID3D12DescriptorHeap.GetDesc(this=0x0, desc=none)"
+        );
+        assert_eq!(
+            format_heap_get_cpu_handle_trace(
+                this,
+                Some(desc),
+                D3D12_CPU_DESCRIPTOR_HANDLE { ptr: 0x1000_0000 }
+            ),
+            "[nyxia-d3d12] ID3D12DescriptorHeap.GetCPUDescriptorHandleForHeapStart(this=0x1000, desc={type=0, count=4, flags=0x1, nodeMask=0x1}, handle=0x10000000)"
+        );
+        assert_eq!(
+            format_heap_get_cpu_handle_trace(
+                this,
+                Some(desc),
+                D3D12_CPU_DESCRIPTOR_HANDLE { ptr: 0 }
+            ),
+            "[nyxia-d3d12] ID3D12DescriptorHeap.GetCPUDescriptorHandleForHeapStart(this=0x1000, desc={type=0, count=4, flags=0x1, nodeMask=0x1}, handle=null)"
+        );
+        assert_eq!(
+            format_heap_get_gpu_handle_trace(
+                this,
+                Some(desc),
+                D3D12_GPU_DESCRIPTOR_HANDLE {
+                    ptr: 0x0000_0001_0000_0020
+                }
+            ),
+            "[nyxia-d3d12] ID3D12DescriptorHeap.GetGPUDescriptorHandleForHeapStart(this=0x1000, desc={type=0, count=4, flags=0x1, nodeMask=0x1}, gpuHandle=0x100000020)"
+        );
+        assert_eq!(
+            format_heap_get_gpu_handle_trace(
+                std::ptr::null_mut(),
+                None,
+                D3D12_GPU_DESCRIPTOR_HANDLE { ptr: 0 }
+            ),
+            "[nyxia-d3d12] ID3D12DescriptorHeap.GetGPUDescriptorHandleForHeapStart(this=0x0, desc=none, gpuHandle=null)"
+        );
+    }
+
+    #[test]
+    fn descriptor_heap_trace_emitters_gate_and_cap() {
+        let counter = AtomicU32::new(0);
+        assert!(take_trace_budget(&counter, 2));
+        assert!(take_trace_budget(&counter, 2));
+        assert!(!take_trace_budget(&counter, 2));
+        assert!(!take_trace_budget(&counter, 2));
+
+        // Disabled (default test environment) emitters must be safe no-ops with synthetic values.
+        let this = 0x1000usize as *mut c_void;
+        let desc = D3D12_DESCRIPTOR_HEAP_DESC {
+            ty: 0,
+            num_descriptors: 1,
+            flags: 0,
+            node_mask: 0,
+        };
+        trace_create_descriptor_heap(this, Some(desc), true, None, "none", S_FALSE);
+        trace_heap_get_desc(this, Some(desc));
+        trace_heap_get_cpu_handle(
+            this,
+            Some(desc),
+            D3D12_CPU_DESCRIPTOR_HANDLE { ptr: 0x1000 },
+        );
+        trace_heap_get_gpu_handle(this, Some(desc), D3D12_GPU_DESCRIPTOR_HANDLE { ptr: 0 });
     }
 }
