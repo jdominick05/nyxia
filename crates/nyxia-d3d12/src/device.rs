@@ -53,11 +53,17 @@ use crate::device_stubs::{
 use crate::dxgi::LUID;
 use crate::fence::{FenceEventSignaler, new_fence};
 use crate::heap::{
-    CpuDescriptorSlot, DESCRIPTOR_HANDLE_INCREMENT, DescriptorRegistry, HeapEntry, ID3D12Heap,
-    MAX_DESCRIPTOR_HEAP_DESCRIPTORS, ResolvedCpuDescriptor, new_descriptor_heap, new_memory_heap,
-    try_alloc_descriptor_heap_storage, try_alloc_descriptor_heap_storage_or_release,
+    CpuDescriptorSlot, DESCRIPTOR_HANDLE_INCREMENT, DescriptorRegistry, HeapCpuBacking, HeapEntry,
+    ID3D12Heap, MAX_DESCRIPTOR_HEAP_DESCRIPTORS, RegistryInsertError, ResolvedCpuDescriptor,
+    new_descriptor_heap, new_memory_heap, try_alloc_descriptor_heap_backing_or_release,
+    try_alloc_descriptor_heap_mirror, try_alloc_descriptor_heap_storage,
+    try_alloc_descriptor_heap_storage_or_release,
 };
 use crate::pipeline::{GraphicsPipelineTemplate, new_compute_pipeline, new_graphics_pipeline};
+use crate::placement::{
+    DescriptorPlacementExtension, classify_placement_extension, read_placement_extension,
+    validate_placement_range,
+};
 use crate::queue::new_command_queue;
 use crate::resource::{
     ID3D12Resource, ResourceHandle, UploadTracker, new_reserved_resource, new_resource,
@@ -1306,6 +1312,9 @@ const DESCRIPTOR_HEAP_BACKING_NONE: &str = "none";
 const DESCRIPTOR_HEAP_BACKING_CBV_SRV_UAV: &str = "host-cbv-srv-uav";
 const DESCRIPTOR_HEAP_BACKING_SAMPLER: &str = "host-sampler";
 const DESCRIPTOR_HEAP_BACKING_CPU_ONLY: &str = "cpu-only";
+const DESCRIPTOR_HEAP_BACKING_PLACED_CBV_SRV_UAV: &str = "placed-cbv-srv-uav";
+const DESCRIPTOR_HEAP_BACKING_PLACED_SAMPLER: &str = "placed-sampler";
+const DESCRIPTOR_HEAP_BACKING_PLACED_CPU_ONLY: &str = "placed-cpu-only";
 
 fn is_valid_node_mask(node_mask: u32, node_count: u32) -> bool {
     if node_mask == 0 {
@@ -1362,6 +1371,32 @@ fn create_descriptor_heap_inner(
     desc_out: &mut Option<D3D12_DESCRIPTOR_HEAP_DESC>,
     riid_out: &mut Option<GUID>,
 ) -> (HRESULT, &'static str) {
+    create_descriptor_heap_inner_with_probe(
+        this,
+        desc,
+        riid,
+        pp_heap,
+        desc_out,
+        riid_out,
+        read_placement_extension,
+        validate_placement_range,
+    )
+}
+
+fn create_descriptor_heap_inner_with_probe<R, V>(
+    this: *mut c_void,
+    desc: *const D3D12_DESCRIPTOR_HEAP_DESC,
+    riid: *const GUID,
+    pp_heap: *mut *mut c_void,
+    desc_out: &mut Option<D3D12_DESCRIPTOR_HEAP_DESC>,
+    riid_out: &mut Option<GUID>,
+    read_extension: R,
+    validate_range: V,
+) -> (HRESULT, &'static str)
+where
+    R: FnOnce(*const D3D12_DESCRIPTOR_HEAP_DESC) -> Option<DescriptorPlacementExtension>,
+    V: FnOnce(usize, usize) -> bool,
+{
     if !is_active_device(this) {
         if !pp_heap.is_null() && (pp_heap as usize).is_multiple_of(align_of::<*mut c_void>()) {
             // SAFETY: Checked non-null and pointer-aligned caller output slot.
@@ -1374,8 +1409,8 @@ fn create_descriptor_heap_inner(
         return (E_INVALIDARG, DESCRIPTOR_HEAP_BACKING_NONE);
     };
     if pp_heap.is_null() {
-        // Capability-test path: validate the descriptor but never read `riid`, allocate storage,
-        // or call the host.
+        // Capability-test path: validate the descriptor but never read `riid`, probe the
+        // extension, allocate storage, or call the host.
         if desc.is_null() {
             return (E_INVALIDARG, DESCRIPTOR_HEAP_BACKING_NONE);
         }
@@ -1412,11 +1447,27 @@ fn create_descriptor_heap_inner(
         *riid_out = Some(guid);
         Some(guid)
     };
+    // Placement detection happens only after descriptor validation and only for real creation.
+    let extension = read_extension(desc);
+    let placement_backing = match classify_placement_extension(&d, extension, validate_range) {
+        Ok(backing) => backing,
+        Err(hr) => return (hr, DESCRIPTOR_HEAP_BACKING_NONE),
+    };
+    if let Some(backing) = placement_backing {
+        if !dev
+            .state
+            .descriptors
+            .cpu_range_available(backing.address, backing.byte_len)
+        {
+            return (E_INVALIDARG, DESCRIPTOR_HEAP_BACKING_NONE);
+        }
+    }
+    let placed = placement_backing.is_some();
     let shader_visible = d.flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE != 0;
-    // Create the host heap before allocating CPU storage/mirror so a host size/memory refusal
+    // Create the host heap before allocating local storage/mirror so a host size/memory refusal
     // cannot trigger an eager multi-MiB local allocation first.
     let mut host_heap: Option<DescriptorHeapId> = None;
-    let backing = match d.ty {
+    let backing_label = match d.ty {
         D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV => {
             let mut hd =
                 DescriptorHeapDesc::new(DescriptorKind::ShaderResourceView, d.num_descriptors);
@@ -1424,7 +1475,11 @@ fn create_descriptor_heap_inner(
             match dev.state.host.create_descriptor_heap(&hd) {
                 Ok(id) => {
                     host_heap = Some(id);
-                    DESCRIPTOR_HEAP_BACKING_CBV_SRV_UAV
+                    if placed {
+                        DESCRIPTOR_HEAP_BACKING_PLACED_CBV_SRV_UAV
+                    } else {
+                        DESCRIPTOR_HEAP_BACKING_CBV_SRV_UAV
+                    }
                 }
                 Err(error) => {
                     return (
@@ -1440,7 +1495,11 @@ fn create_descriptor_heap_inner(
             match dev.state.host.create_descriptor_heap(&hd) {
                 Ok(id) => {
                     host_heap = Some(id);
-                    DESCRIPTOR_HEAP_BACKING_SAMPLER
+                    if placed {
+                        DESCRIPTOR_HEAP_BACKING_PLACED_SAMPLER
+                    } else {
+                        DESCRIPTOR_HEAP_BACKING_SAMPLER
+                    }
                 }
                 Err(error) => {
                     return (
@@ -1451,35 +1510,57 @@ fn create_descriptor_heap_inner(
             }
         }
         D3D12_DESCRIPTOR_HEAP_TYPE_RTV | D3D12_DESCRIPTOR_HEAP_TYPE_DSV => {
-            DESCRIPTOR_HEAP_BACKING_CPU_ONLY
+            if placed {
+                DESCRIPTOR_HEAP_BACKING_PLACED_CPU_ONLY
+            } else {
+                DESCRIPTOR_HEAP_BACKING_CPU_ONLY
+            }
         }
         _ => return (E_INVALIDARG, DESCRIPTOR_HEAP_BACKING_NONE),
     };
-    let (cpu_storage, slots) = match try_alloc_descriptor_heap_storage_or_release(
-        d.num_descriptors,
-        host_heap,
-        try_alloc_descriptor_heap_storage,
-        |id| dev.state.host.destroy_descriptor_heap(id),
-    ) {
+    let allocated: Result<(HeapCpuBacking, Vec<CpuDescriptorSlot>), HRESULT> =
+        match placement_backing {
+            Some(placed_backing) => try_alloc_descriptor_heap_backing_or_release(
+                host_heap,
+                || {
+                    let mirror = try_alloc_descriptor_heap_mirror(d.num_descriptors)?;
+                    Ok((HeapCpuBacking::Placed(placed_backing), mirror))
+                },
+                |id| dev.state.host.destroy_descriptor_heap(id),
+            ),
+            None => try_alloc_descriptor_heap_storage_or_release(
+                d.num_descriptors,
+                host_heap,
+                try_alloc_descriptor_heap_storage,
+                |id| dev.state.host.destroy_descriptor_heap(id),
+            )
+            .map(|(storage, mirror)| (HeapCpuBacking::Owned(storage), mirror)),
+        };
+    let (cpu_backing, slots) = match allocated {
         Ok(allocated) => allocated,
         Err(hr) => return (hr, DESCRIPTOR_HEAP_BACKING_NONE),
     };
-
-    let Some(heap) = new_descriptor_heap(
+    let heap = match new_descriptor_heap(
         Arc::clone(&dev.state.host),
         Arc::clone(&dev.state.descriptors),
         d,
         host_heap,
-        cpu_storage,
+        cpu_backing,
         slots,
-    ) else {
-        return (E_OUTOFMEMORY, DESCRIPTOR_HEAP_BACKING_NONE);
+    ) {
+        Ok(heap) => heap,
+        Err(RegistryInsertError::RangeConflict) => {
+            return (E_INVALIDARG, DESCRIPTOR_HEAP_BACKING_NONE);
+        }
+        Err(RegistryInsertError::IdExhausted) => {
+            return (E_OUTOFMEMORY, DESCRIPTOR_HEAP_BACKING_NONE);
+        }
     };
     let hr = match riid_copy {
         Some(guid) => return_com_interface(heap, &guid as *const GUID, pp_heap),
         None => return_com_interface(heap, std::ptr::null(), pp_heap),
     };
-    (hr, backing)
+    (hr, backing_label)
 }
 
 unsafe extern "win64" fn dev_create_descriptor_heap(
@@ -4380,7 +4461,493 @@ unsafe extern "win64" fn stub_set_name(this: *mut c_void, _name: *const u16) -> 
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+
+    use gantry_host_api::HostGpu;
+    use gantry_host_api::command::{
+        Barrier, BufferCopy, BufferTextureCopy, CommandListKind, DescriptorTable, DispatchArgs,
+        DrawArgs, DrawIndexedArgs, IndexBufferView, RenderPassDesc, RootConstants, RootDescriptor,
+        ScissorRect, SubmitDesc, TextureCopy, VertexBufferView, Viewport,
+    };
+    use gantry_host_api::descriptor::{DescriptorCopy, DescriptorHeapDesc, DescriptorRange};
+    use gantry_host_api::device::{AdapterInfo, DeviceInfo, Features};
+    use gantry_host_api::error::{GpuError, GpuResult};
+    use gantry_host_api::handle::{
+        BufferId, CommandListId, ComputePipelineId, DescriptorHeapId, FenceId, GraphicsPipelineId,
+        HeapId, RootSignatureId, SwapchainId, TextureId, TextureViewId,
+    };
+    use gantry_host_api::mock::MockHost;
+    use gantry_host_api::pipeline::{ComputePipelineDesc, GraphicsPipelineDesc, RootSignatureDesc};
+    use gantry_host_api::resource::{
+        BufferDesc, GpuAddress, MappedRange, MemoryHeapDesc, TextureDesc, TextureViewDesc,
+    };
+    use gantry_host_api::swapchain::{AcquiredImage, PresentResult, SwapchainDesc, SwapchainInfo};
+
     use super::*;
+    use crate::heap::ID3D12DescriptorHeap;
+    use crate::placement::PlacementBacking;
+    use crate::types::D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
+
+    macro_rules! forward_hostgpu_rest {
+        () => {
+            fn adapter_info(&self) -> &AdapterInfo {
+                self.inner.adapter_info()
+            }
+
+            fn device_info(&self) -> DeviceInfo {
+                self.inner.device_info()
+            }
+
+            fn buffer_desc(&self, buffer: BufferId) -> GpuResult<BufferDesc> {
+                self.inner.buffer_desc(buffer)
+            }
+
+            fn buffer_address(&self, buffer: BufferId) -> GpuResult<GpuAddress> {
+                self.inner.buffer_address(buffer)
+            }
+
+            fn map_buffer(
+                &self,
+                buffer: BufferId,
+                offset: u64,
+                size: u64,
+            ) -> GpuResult<MappedRange<'_>> {
+                self.inner.map_buffer(buffer, offset, size)
+            }
+
+            fn unmap_buffer(&self, range: MappedRange<'_>) {
+                self.inner.unmap_buffer(range);
+            }
+
+            fn texture_desc(&self, texture: TextureId) -> GpuResult<TextureDesc> {
+                self.inner.texture_desc(texture)
+            }
+
+            fn create_root_signature(
+                &self,
+                desc: &RootSignatureDesc<'_>,
+            ) -> GpuResult<RootSignatureId> {
+                self.inner.create_root_signature(desc)
+            }
+
+            fn destroy_root_signature(&self, signature: RootSignatureId) {
+                self.inner.destroy_root_signature(signature);
+            }
+
+            fn create_graphics_pipeline(
+                &self,
+                desc: &GraphicsPipelineDesc<'_>,
+            ) -> GpuResult<GraphicsPipelineId> {
+                self.inner.create_graphics_pipeline(desc)
+            }
+
+            fn destroy_graphics_pipeline(&self, pipeline: GraphicsPipelineId) {
+                self.inner.destroy_graphics_pipeline(pipeline);
+            }
+
+            fn create_compute_pipeline(
+                &self,
+                desc: &ComputePipelineDesc<'_>,
+            ) -> GpuResult<ComputePipelineId> {
+                self.inner.create_compute_pipeline(desc)
+            }
+
+            fn destroy_compute_pipeline(&self, pipeline: ComputePipelineId) {
+                self.inner.destroy_compute_pipeline(pipeline);
+            }
+
+            fn create_command_list(&self, kind: CommandListKind) -> GpuResult<CommandListId> {
+                self.inner.create_command_list(kind)
+            }
+
+            fn destroy_command_list(&self, list: CommandListId) {
+                self.inner.destroy_command_list(list);
+            }
+
+            fn begin_command_list(&self, list: CommandListId) -> GpuResult<()> {
+                self.inner.begin_command_list(list)
+            }
+
+            fn end_command_list(&self, list: CommandListId) -> GpuResult<()> {
+                self.inner.end_command_list(list)
+            }
+
+            fn reset_command_list(&self, list: CommandListId) -> GpuResult<()> {
+                self.inner.reset_command_list(list)
+            }
+
+            fn copy_buffer(&self, list: CommandListId, copy: &BufferCopy) -> GpuResult<()> {
+                self.inner.copy_buffer(list, copy)
+            }
+
+            fn copy_texture(&self, list: CommandListId, copy: &TextureCopy) -> GpuResult<()> {
+                self.inner.copy_texture(list, copy)
+            }
+
+            fn copy_buffer_to_texture(
+                &self,
+                list: CommandListId,
+                copy: &BufferTextureCopy,
+            ) -> GpuResult<()> {
+                self.inner.copy_buffer_to_texture(list, copy)
+            }
+
+            fn copy_texture_to_buffer(
+                &self,
+                list: CommandListId,
+                copy: &BufferTextureCopy,
+            ) -> GpuResult<()> {
+                self.inner.copy_texture_to_buffer(list, copy)
+            }
+
+            fn bind_graphics_pipeline(
+                &self,
+                list: CommandListId,
+                pipeline: GraphicsPipelineId,
+            ) -> GpuResult<()> {
+                self.inner.bind_graphics_pipeline(list, pipeline)
+            }
+
+            fn bind_compute_pipeline(
+                &self,
+                list: CommandListId,
+                pipeline: ComputePipelineId,
+            ) -> GpuResult<()> {
+                self.inner.bind_compute_pipeline(list, pipeline)
+            }
+
+            fn set_index_buffer(
+                &self,
+                list: CommandListId,
+                view: IndexBufferView,
+            ) -> GpuResult<()> {
+                self.inner.set_index_buffer(list, view)
+            }
+
+            fn draw(&self, list: CommandListId, args: DrawArgs) -> GpuResult<()> {
+                self.inner.draw(list, args)
+            }
+
+            fn draw_indexed(&self, list: CommandListId, args: DrawIndexedArgs) -> GpuResult<()> {
+                self.inner.draw_indexed(list, args)
+            }
+
+            fn dispatch(&self, list: CommandListId, args: DispatchArgs) -> GpuResult<()> {
+                self.inner.dispatch(list, args)
+            }
+
+            fn create_fence(&self, initial_value: u64) -> GpuResult<FenceId> {
+                self.inner.create_fence(initial_value)
+            }
+
+            fn destroy_fence(&self, fence: FenceId) {
+                self.inner.destroy_fence(fence);
+            }
+
+            fn fence_value(&self, fence: FenceId) -> GpuResult<u64> {
+                self.inner.fence_value(fence)
+            }
+
+            fn submit(&self, desc: &SubmitDesc<'_>) -> GpuResult<()> {
+                self.inner.submit(desc)
+            }
+
+            fn wait_fence(
+                &self,
+                fence: FenceId,
+                value: u64,
+                timeout_ns: Option<u64>,
+            ) -> GpuResult<()> {
+                self.inner.wait_fence(fence, value, timeout_ns)
+            }
+
+            fn wait_idle(&self) -> GpuResult<()> {
+                self.inner.wait_idle()
+            }
+
+            fn create_swapchain(&self, desc: &SwapchainDesc) -> GpuResult<SwapchainId> {
+                self.inner.create_swapchain(desc)
+            }
+
+            fn destroy_swapchain(&self, swapchain: SwapchainId) {
+                self.inner.destroy_swapchain(swapchain);
+            }
+
+            fn swapchain_info(&self, swapchain: SwapchainId) -> GpuResult<SwapchainInfo> {
+                self.inner.swapchain_info(swapchain)
+            }
+
+            fn acquire_next_image(
+                &self,
+                swapchain: SwapchainId,
+                timeout_ns: Option<u64>,
+            ) -> GpuResult<AcquiredImage> {
+                self.inner.acquire_next_image(swapchain, timeout_ns)
+            }
+
+            fn present(
+                &self,
+                swapchain: SwapchainId,
+                image: AcquiredImage,
+            ) -> GpuResult<PresentResult> {
+                self.inner.present(swapchain, image)
+            }
+
+            fn resize_swapchain(
+                &self,
+                swapchain: SwapchainId,
+                width: u32,
+                height: u32,
+            ) -> GpuResult<SwapchainInfo> {
+                self.inner.resize_swapchain(swapchain, width, height)
+            }
+
+            fn create_heap(&self, desc: &MemoryHeapDesc) -> GpuResult<HeapId> {
+                self.inner.create_heap(desc)
+            }
+
+            fn destroy_heap(&self, heap: HeapId) {
+                self.inner.destroy_heap(heap);
+            }
+
+            fn create_placed_buffer(
+                &self,
+                heap: HeapId,
+                offset: u64,
+                desc: &BufferDesc,
+            ) -> GpuResult<BufferId> {
+                self.inner.create_placed_buffer(heap, offset, desc)
+            }
+        };
+    }
+
+    struct ProxyHost {
+        inner: MockHost,
+        features: Features,
+        created_heaps: Mutex<Vec<DescriptorHeapDesc>>,
+        destroyed_heaps: Mutex<Vec<DescriptorHeapId>>,
+        fail_create_heap: Mutex<Option<GpuError>>,
+    }
+
+    impl ProxyHost {
+        fn new() -> Self {
+            let inner = MockHost::new();
+            let mut features = *inner.features();
+            features.max_descriptor_heap_size = 1 << 24;
+            Self {
+                inner,
+                features,
+                created_heaps: Mutex::new(Vec::new()),
+                destroyed_heaps: Mutex::new(Vec::new()),
+                fail_create_heap: Mutex::new(None),
+            }
+        }
+
+        fn set_fail_create_heap(&self, error: Option<GpuError>) {
+            *self.fail_create_heap.lock().unwrap() = error;
+        }
+
+        fn created_heaps(&self) -> Vec<DescriptorHeapDesc> {
+            self.created_heaps.lock().unwrap().clone()
+        }
+
+        fn destroyed_heaps(&self) -> Vec<DescriptorHeapId> {
+            self.destroyed_heaps.lock().unwrap().clone()
+        }
+    }
+
+    impl HostGpu for ProxyHost {
+        forward_hostgpu_rest!();
+
+        fn features(&self) -> &Features {
+            &self.features
+        }
+
+        fn create_buffer(&self, desc: &BufferDesc) -> GpuResult<BufferId> {
+            self.inner.create_buffer(desc)
+        }
+
+        fn destroy_buffer(&self, buffer: BufferId) {
+            self.inner.destroy_buffer(buffer);
+        }
+
+        fn create_texture(&self, desc: &TextureDesc) -> GpuResult<TextureId> {
+            self.inner.create_texture(desc)
+        }
+
+        fn destroy_texture(&self, texture: TextureId) {
+            self.inner.destroy_texture(texture);
+        }
+
+        fn create_texture_view(&self, desc: &TextureViewDesc) -> GpuResult<TextureViewId> {
+            self.inner.create_texture_view(desc)
+        }
+
+        fn destroy_texture_view(&self, view: TextureViewId) {
+            self.inner.destroy_texture_view(view);
+        }
+
+        fn create_descriptor_heap(&self, desc: &DescriptorHeapDesc) -> GpuResult<DescriptorHeapId> {
+            crate::heap::record_test_alloc_event("host-create");
+            self.created_heaps.lock().unwrap().push(*desc);
+            if let Some(error) = *self.fail_create_heap.lock().unwrap() {
+                return Err(error);
+            }
+            self.inner.create_descriptor_heap(desc)
+        }
+
+        fn destroy_descriptor_heap(&self, heap: DescriptorHeapId) {
+            crate::heap::record_test_alloc_event("host-destroy");
+            self.destroyed_heaps.lock().unwrap().push(heap);
+            self.inner.destroy_descriptor_heap(heap);
+        }
+
+        fn barriers(&self, list: CommandListId, barriers: &[Barrier]) -> GpuResult<()> {
+            self.inner.barriers(list, barriers)
+        }
+
+        fn clear_render_target(
+            &self,
+            list: CommandListId,
+            view: TextureViewId,
+            color: [f32; 4],
+        ) -> GpuResult<()> {
+            self.inner.clear_render_target(list, view, color)
+        }
+
+        fn clear_depth_stencil(
+            &self,
+            list: CommandListId,
+            view: TextureViewId,
+            depth: f32,
+            stencil: u8,
+        ) -> GpuResult<()> {
+            self.inner.clear_depth_stencil(list, view, depth, stencil)
+        }
+
+        fn begin_render_pass(
+            &self,
+            list: CommandListId,
+            desc: &RenderPassDesc<'_>,
+        ) -> GpuResult<()> {
+            self.inner.begin_render_pass(list, desc)
+        }
+
+        fn end_render_pass(&self, list: CommandListId) -> GpuResult<()> {
+            self.inner.end_render_pass(list)
+        }
+
+        fn set_viewports(&self, list: CommandListId, viewports: &[Viewport]) -> GpuResult<()> {
+            self.inner.set_viewports(list, viewports)
+        }
+
+        fn set_scissors(&self, list: CommandListId, scissor: &[ScissorRect]) -> GpuResult<()> {
+            self.inner.set_scissors(list, scissor)
+        }
+
+        fn set_root_constants(
+            &self,
+            list: CommandListId,
+            constants: RootConstants<'_>,
+        ) -> GpuResult<()> {
+            self.inner.set_root_constants(list, constants)
+        }
+
+        fn set_root_descriptor(
+            &self,
+            list: CommandListId,
+            descriptor: RootDescriptor,
+        ) -> GpuResult<()> {
+            self.inner.set_root_descriptor(list, descriptor)
+        }
+
+        fn set_descriptor_table(
+            &self,
+            list: CommandListId,
+            table: DescriptorTable<'_>,
+        ) -> GpuResult<()> {
+            self.inner.set_descriptor_table(list, table)
+        }
+
+        fn set_vertex_buffers(
+            &self,
+            list: CommandListId,
+            first_slot: u32,
+            views: &[VertexBufferView],
+        ) -> GpuResult<()> {
+            self.inner.set_vertex_buffers(list, first_slot, views)
+        }
+
+        fn write_descriptors(
+            &self,
+            heap: DescriptorHeapId,
+            first: u32,
+            descriptors: &[Descriptor],
+        ) -> GpuResult<()> {
+            self.inner.write_descriptors(heap, first, descriptors)
+        }
+
+        fn copy_descriptors(&self, copies: &[DescriptorCopy]) -> GpuResult<()> {
+            self.inner.copy_descriptors(copies)
+        }
+
+        fn descriptors_written(&self, range: DescriptorRange) {
+            self.inner.descriptors_written(range);
+        }
+    }
+
+    fn make_test_device(host: &Arc<ProxyHost>) -> ComPtr<ID3D12Device> {
+        let host_dyn: Arc<dyn HostGpu> = host.clone();
+        create_device(host_dyn)
+    }
+
+    fn valid_desc(count: u32) -> D3D12_DESCRIPTOR_HEAP_DESC {
+        D3D12_DESCRIPTOR_HEAP_DESC {
+            ty: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            num_descriptors: count,
+            flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+            node_mask: 0,
+        }
+    }
+
+    fn heap_cpu_handle(heap: *mut c_void) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+        // SAFETY: `heap` is a live `ID3D12DescriptorHeap` COM pointer.
+        let obj = unsafe { &*(heap as *const ID3D12DescriptorHeap) };
+        unsafe { ((*obj.vtbl).get_cpu_handle)(heap) }
+    }
+
+    fn release_heap(heap: *mut c_void) -> u32 {
+        // SAFETY: `heap` is a live `ID3D12DescriptorHeap` COM pointer.
+        let obj = unsafe { &*(heap as *const ID3D12DescriptorHeap) };
+        unsafe { ((*obj.vtbl).unknown.release)(heap) }
+    }
+
+    fn create_injected_real<R, V>(
+        dev: &ComPtr<ID3D12Device>,
+        desc: &D3D12_DESCRIPTOR_HEAP_DESC,
+        riid: Option<&GUID>,
+        read_extension: R,
+        validate_range: V,
+    ) -> (HRESULT, *mut c_void, Option<GUID>, &'static str)
+    where
+        R: FnOnce(*const D3D12_DESCRIPTOR_HEAP_DESC) -> Option<DescriptorPlacementExtension>,
+        V: FnOnce(usize, usize) -> bool,
+    {
+        let mut out: *mut c_void = std::ptr::null_mut();
+        let mut desc_out = None;
+        let mut riid_out = None;
+        let (hr, label) = create_descriptor_heap_inner_with_probe(
+            dev.as_void_ptr(),
+            desc as *const D3D12_DESCRIPTOR_HEAP_DESC,
+            riid.map_or(std::ptr::null(), |guid| guid as *const GUID),
+            &mut out,
+            &mut desc_out,
+            &mut riid_out,
+            read_extension,
+            validate_range,
+        );
+        (hr, out, riid_out, label)
+    }
 
     #[test]
     fn validate_descriptor_heap_desc_boundaries() {
@@ -4403,5 +4970,626 @@ mod tests {
             ..at_cap
         };
         assert_eq!(validate_descriptor_heap_desc(&zero), E_INVALIDARG);
+    }
+
+    #[test]
+    fn injected_absent_and_ignored_extension_shapes_create_unplaced_heap() {
+        let host = Arc::new(ProxyHost::new());
+        let dev = make_test_device(&host);
+        let base = 0x2000_0400u64;
+        let required = 4 * DESCRIPTOR_HANDLE_INCREMENT as u64;
+        let extensions = [
+            None,
+            Some(DescriptorPlacementExtension {
+                address: 0,
+                size: 0,
+            }),
+            Some(DescriptorPlacementExtension {
+                address: base,
+                size: 0,
+            }),
+            Some(DescriptorPlacementExtension {
+                address: 0,
+                size: required,
+            }),
+            Some(DescriptorPlacementExtension {
+                address: base,
+                size: required - 32,
+            }),
+            Some(DescriptorPlacementExtension {
+                address: base,
+                size: required + 32,
+            }),
+        ];
+        for ext in extensions {
+            let probe_calls = Cell::new(0);
+            let validator_calls = Cell::new(0);
+            crate::heap::take_test_alloc_events();
+            let (hr, out, _, label) = create_injected_real(
+                &dev,
+                &valid_desc(4),
+                None,
+                |_| {
+                    probe_calls.set(probe_calls.get() + 1);
+                    ext
+                },
+                |_, _| {
+                    validator_calls.set(validator_calls.get() + 1);
+                    true
+                },
+            );
+            assert_eq!(hr, S_OK, "ext={ext:?}");
+            assert!(!out.is_null());
+            assert_eq!(label, "host-cbv-srv-uav");
+            assert_eq!(probe_calls.get(), 1);
+            assert_eq!(validator_calls.get(), 0);
+            assert_eq!(
+                crate::heap::take_test_alloc_events(),
+                vec!["host-create", "storage-alloc", "mirror-alloc"]
+            );
+            let cpu = heap_cpu_handle(out);
+            assert_ne!(cpu.ptr, 0);
+            assert_ne!(cpu.ptr as u64, base);
+            let resolved = dev
+                .state
+                .descriptors
+                .resolve_cpu_handle(cpu)
+                .expect("unplaced base resolves");
+            assert!(!resolved.entry.is_placed());
+            assert_eq!(resolved.entry.cpu_base(), cpu.ptr);
+            assert_eq!(
+                resolved.entry.cpu_range(),
+                Some((cpu.ptr, required as usize))
+            );
+            assert_eq!(release_heap(out), 0);
+        }
+        assert_eq!(host.created_heaps().len(), 6);
+        assert_eq!(host.destroyed_heaps().len(), 6);
+    }
+
+    #[test]
+    fn injected_valid_placement_uses_guest_base_host_first_and_no_slot_storage() {
+        let host = Arc::new(ProxyHost::new());
+        let dev = make_test_device(&host);
+        let address = 0x2000_0400u64;
+        let required = 4 * DESCRIPTOR_HANDLE_INCREMENT as u64;
+        let probe_calls = Cell::new(0);
+        let seen = Cell::new((0usize, 0usize));
+        crate::heap::take_test_alloc_events();
+        let (hr, out, _, label) = create_injected_real(
+            &dev,
+            &valid_desc(4),
+            None,
+            |_| {
+                probe_calls.set(probe_calls.get() + 1);
+                Some(DescriptorPlacementExtension {
+                    address,
+                    size: required,
+                })
+            },
+            |addr, len| {
+                seen.set((addr, len));
+                true
+            },
+        );
+        assert_eq!(hr, S_OK);
+        assert!(!out.is_null());
+        assert_eq!(label, "placed-cbv-srv-uav");
+        assert_eq!(probe_calls.get(), 1);
+        assert_eq!(seen.get(), (address as usize, required as usize));
+        assert_eq!(
+            crate::heap::take_test_alloc_events(),
+            vec!["host-create", "mirror-alloc"]
+        );
+        let created = host.created_heaps();
+        assert_eq!(created.len(), 1);
+        assert_eq!(created[0].kind, DescriptorKind::ShaderResourceView);
+        assert_eq!(created[0].count, 4);
+        assert!(created[0].shader_visible);
+        assert!(host.destroyed_heaps().is_empty());
+
+        let cpu = heap_cpu_handle(out);
+        assert_eq!(cpu.ptr as u64, address);
+        let resolved = dev
+            .state
+            .descriptors
+            .resolve_cpu_handle(cpu)
+            .expect("placement base resolves");
+        assert_eq!(resolved.slot, 0);
+        assert!(resolved.entry.is_placed());
+        assert_eq!(resolved.entry.cpu_base() as u64, address);
+        assert_eq!(
+            resolved.entry.cpu_range(),
+            Some((address as usize, required as usize))
+        );
+        assert_eq!(resolved.entry.slots.read().unwrap().len(), 4);
+        assert!(resolved.entry.host_heap.is_some());
+        assert_eq!(release_heap(out), 0);
+        assert_eq!(host.destroyed_heaps().len(), 1);
+        assert!(dev.state.descriptors.resolve_cpu_handle(cpu).is_none());
+    }
+
+    #[test]
+    fn injected_placed_labels_for_all_heap_types_and_sampler_host_kind() {
+        let cases = [
+            (
+                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                1u64,
+                "placed-cbv-srv-uav",
+                true,
+            ),
+            (
+                D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
+                D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                2u64,
+                "placed-sampler",
+                true,
+            ),
+            (
+                D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+                D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+                3u64,
+                "placed-cpu-only",
+                false,
+            ),
+            (
+                D3D12_DESCRIPTOR_HEAP_TYPE_DSV,
+                D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+                4u64,
+                "placed-cpu-only",
+                false,
+            ),
+        ];
+        for (ty, flags, offset, expected_label, expects_host) in cases {
+            let host = Arc::new(ProxyHost::new());
+            let dev = make_test_device(&host);
+            let address = 0x2100_0000u64 + offset * 0x1000;
+            let desc = D3D12_DESCRIPTOR_HEAP_DESC {
+                ty,
+                num_descriptors: 2,
+                flags,
+                node_mask: 0,
+            };
+            crate::heap::take_test_alloc_events();
+            let (hr, out, _, label) = create_injected_real(
+                &dev,
+                &desc,
+                None,
+                |_| Some(DescriptorPlacementExtension { address, size: 64 }),
+                |_, _| true,
+            );
+            assert_eq!(hr, S_OK, "ty={ty}");
+            assert_eq!(label, expected_label);
+            if expects_host {
+                assert_eq!(
+                    crate::heap::take_test_alloc_events(),
+                    vec!["host-create", "mirror-alloc"]
+                );
+                assert_eq!(host.created_heaps().len(), 1);
+                if ty == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER {
+                    assert_eq!(host.created_heaps()[0].kind, DescriptorKind::Sampler);
+                }
+            } else {
+                assert_eq!(crate::heap::take_test_alloc_events(), vec!["mirror-alloc"]);
+                assert!(host.created_heaps().is_empty());
+            }
+            let cpu = heap_cpu_handle(out);
+            assert_eq!(cpu.ptr as u64, address);
+            let resolved = dev
+                .state
+                .descriptors
+                .resolve_cpu_handle(cpu)
+                .expect("placed base resolves");
+            assert!(resolved.entry.is_placed());
+            assert_eq!(release_heap(out), 0);
+            assert!(host.destroyed_heaps().len() <= 1);
+        }
+    }
+
+    #[test]
+    fn injected_invalid_placement_rejections_precede_host_and_allocation() {
+        let host = Arc::new(ProxyHost::new());
+        let dev = make_test_device(&host);
+        let desc = valid_desc(4);
+        let required = 4 * DESCRIPTOR_HANDLE_INCREMENT as u64;
+        let address = 0x2000_0400u64;
+
+        // Misaligned address: validator not called, no host/alloc.
+        let validator_calls = Cell::new(0);
+        crate::heap::take_test_alloc_events();
+        let (hr, out, _, label) = create_injected_real(
+            &dev,
+            &desc,
+            None,
+            |_| {
+                Some(DescriptorPlacementExtension {
+                    address: address + 16,
+                    size: required,
+                })
+            },
+            |_, _| {
+                validator_calls.set(validator_calls.get() + 1);
+                true
+            },
+        );
+        assert_eq!(hr, E_INVALIDARG);
+        assert!(out.is_null());
+        assert_eq!(label, "none");
+        assert_eq!(validator_calls.get(), 0);
+        assert!(host.created_heaps().is_empty());
+        assert!(crate::heap::take_test_alloc_events().is_empty());
+
+        // Overflow / out-of-range address: validator not called.
+        let validator_calls = Cell::new(0);
+        let (hr, out, _, label) = create_injected_real(
+            &dev,
+            &desc,
+            None,
+            |_| {
+                Some(DescriptorPlacementExtension {
+                    address: u64::MAX - 31,
+                    size: required,
+                })
+            },
+            |_, _| {
+                validator_calls.set(validator_calls.get() + 1);
+                true
+            },
+        );
+        assert_eq!(hr, E_INVALIDARG);
+        assert!(out.is_null());
+        assert_eq!(label, "none");
+        assert_eq!(validator_calls.get(), 0);
+        assert!(host.created_heaps().is_empty());
+        assert!(crate::heap::take_test_alloc_events().is_empty());
+
+        // Range validator false: called once with exact range, no host/alloc/registry entry.
+        let validator_calls = Cell::new(0);
+        let seen = Cell::new((0usize, 0usize));
+        let (hr, out, _, label) = create_injected_real(
+            &dev,
+            &desc,
+            None,
+            |_| {
+                Some(DescriptorPlacementExtension {
+                    address,
+                    size: required,
+                })
+            },
+            |addr, len| {
+                validator_calls.set(validator_calls.get() + 1);
+                seen.set((addr, len));
+                false
+            },
+        );
+        assert_eq!(hr, E_INVALIDARG);
+        assert!(out.is_null());
+        assert_eq!(label, "none");
+        assert_eq!(validator_calls.get(), 1);
+        assert_eq!(seen.get(), (address as usize, required as usize));
+        assert!(host.created_heaps().is_empty());
+        assert!(crate::heap::take_test_alloc_events().is_empty());
+        assert!(
+            dev.state
+                .descriptors
+                .cpu_range_available(address as usize, required as usize)
+        );
+        assert!(
+            dev.state
+                .descriptors
+                .resolve_cpu_handle(D3D12_CPU_DESCRIPTOR_HANDLE {
+                    ptr: address as usize
+                })
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn injected_invalid_descriptor_and_capability_paths_never_probe_or_allocate() {
+        let host = Arc::new(ProxyHost::new());
+        let dev = make_test_device(&host);
+        let invalid = [
+            (
+                D3D12_DESCRIPTOR_HEAP_DESC {
+                    ty: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    num_descriptors: 0,
+                    flags: 1,
+                    node_mask: 0,
+                },
+                E_INVALIDARG,
+            ),
+            (
+                D3D12_DESCRIPTOR_HEAP_DESC {
+                    ty: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    num_descriptors: MAX_DESCRIPTOR_HEAP_DESCRIPTORS + 1,
+                    flags: 1,
+                    node_mask: 0,
+                },
+                E_OUTOFMEMORY,
+            ),
+            (
+                D3D12_DESCRIPTOR_HEAP_DESC {
+                    ty: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    num_descriptors: 4,
+                    flags: 0x2,
+                    node_mask: 0,
+                },
+                E_INVALIDARG,
+            ),
+            (
+                D3D12_DESCRIPTOR_HEAP_DESC {
+                    ty: 99,
+                    num_descriptors: 4,
+                    flags: 0,
+                    node_mask: 0,
+                },
+                E_INVALIDARG,
+            ),
+            (
+                D3D12_DESCRIPTOR_HEAP_DESC {
+                    ty: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+                    num_descriptors: 4,
+                    flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    node_mask: 0,
+                },
+                E_INVALIDARG,
+            ),
+        ];
+        for (desc, expected) in invalid {
+            let probe_calls = Cell::new(0);
+            let validator_calls = Cell::new(0);
+            let (hr, out, _, label) = create_injected_real(
+                &dev,
+                &desc,
+                None,
+                |_| {
+                    probe_calls.set(probe_calls.get() + 1);
+                    Some(DescriptorPlacementExtension {
+                        address: 0x2000_0400,
+                        size: 128,
+                    })
+                },
+                |_, _| {
+                    validator_calls.set(validator_calls.get() + 1);
+                    true
+                },
+            );
+            assert_eq!(hr, expected);
+            assert!(out.is_null());
+            assert_eq!(label, "none");
+            assert_eq!(probe_calls.get(), 0);
+            assert_eq!(validator_calls.get(), 0);
+
+            // Capability path (ppvHeap == NULL) also never probes or allocates.
+            let mut desc_out = None;
+            let mut riid_out = None;
+            let bogus_riid = crate::com::IID_ID3D12DESCRIPTOR_HEAP;
+            let (hr, label) = create_descriptor_heap_inner_with_probe(
+                dev.as_void_ptr(),
+                &desc as *const _,
+                &bogus_riid as *const GUID,
+                std::ptr::null_mut(),
+                &mut desc_out,
+                &mut riid_out,
+                |_| {
+                    probe_calls.set(probe_calls.get() + 1);
+                    None
+                },
+                |_, _| {
+                    validator_calls.set(validator_calls.get() + 1);
+                    true
+                },
+            );
+            assert_eq!(hr, expected);
+            assert_eq!(label, "none");
+            assert_eq!(probe_calls.get(), 0);
+            assert_eq!(validator_calls.get(), 0);
+            assert!(desc_out.is_some());
+            assert!(riid_out.is_none());
+        }
+        assert!(host.created_heaps().is_empty());
+        assert!(crate::heap::take_test_alloc_events().is_empty());
+
+        // Valid capability probe with a valid-looking extension never probes, reads riid,
+        // creates a host heap, allocates storage, or registers a placement.
+        let desc = valid_desc(4);
+        let probe_calls = Cell::new(0);
+        let validator_calls = Cell::new(0);
+        let mut desc_out = None;
+        let mut riid_out = None;
+        let bogus_riid = crate::com::IID_ID3D12DESCRIPTOR_HEAP;
+        let (hr, label) = create_descriptor_heap_inner_with_probe(
+            dev.as_void_ptr(),
+            &desc as *const _,
+            &bogus_riid as *const GUID,
+            std::ptr::null_mut(),
+            &mut desc_out,
+            &mut riid_out,
+            |_| {
+                probe_calls.set(probe_calls.get() + 1);
+                Some(DescriptorPlacementExtension {
+                    address: 0x2000_0400,
+                    size: 128,
+                })
+            },
+            |_, _| {
+                validator_calls.set(validator_calls.get() + 1);
+                true
+            },
+        );
+        assert_eq!(hr, S_FALSE);
+        assert_eq!(label, "none");
+        assert_eq!(desc_out, Some(desc));
+        assert!(riid_out.is_none());
+        assert_eq!(probe_calls.get(), 0);
+        assert_eq!(validator_calls.get(), 0);
+        assert!(host.created_heaps().is_empty());
+        assert!(crate::heap::take_test_alloc_events().is_empty());
+        assert!(
+            dev.state
+                .descriptors
+                .resolve_cpu_handle(D3D12_CPU_DESCRIPTOR_HANDLE { ptr: 0x2000_0400 })
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn injected_host_failure_maps_and_skips_local_allocation() {
+        let host = Arc::new(ProxyHost::new());
+        let dev = make_test_device(&host);
+        let desc = valid_desc(4);
+        let address = 0x2000_0400u64;
+        for (error, expected) in [
+            (GpuError::OutOfMemory, E_OUTOFMEMORY),
+            (GpuError::Unsupported("synthetic host failure"), E_FAIL),
+        ] {
+            host.set_fail_create_heap(Some(error));
+            crate::heap::take_test_alloc_events();
+            let (hr, out, _, label) = create_injected_real(
+                &dev,
+                &desc,
+                None,
+                |_| Some(DescriptorPlacementExtension { address, size: 128 }),
+                |_, _| true,
+            );
+            assert_eq!(hr, expected);
+            assert!(out.is_null());
+            assert_eq!(label, "none");
+            // Host creation was attempted before any local allocation; nothing was leaked.
+            assert_eq!(crate::heap::take_test_alloc_events(), vec!["host-create"]);
+            assert!(host.destroyed_heaps().is_empty());
+            assert!(
+                dev.state
+                    .descriptors
+                    .cpu_range_available(address as usize, 128)
+            );
+        }
+        host.set_fail_create_heap(None);
+        crate::heap::take_test_alloc_events();
+        let (hr, out, _, label) = create_injected_real(
+            &dev,
+            &desc,
+            None,
+            |_| Some(DescriptorPlacementExtension { address, size: 128 }),
+            |_, _| true,
+        );
+        assert_eq!(hr, S_OK);
+        assert_eq!(label, "placed-cbv-srv-uav");
+        assert_eq!(
+            crate::heap::take_test_alloc_events(),
+            vec!["host-create", "mirror-alloc"]
+        );
+        assert_eq!(heap_cpu_handle(out).ptr as u64, address);
+        assert_eq!(release_heap(out), 0);
+        assert_eq!(host.destroyed_heaps().len(), 1);
+    }
+
+    #[test]
+    fn injected_registry_id_exhaustion_and_overlap_cleanup_destroy_host_once() {
+        let host = Arc::new(ProxyHost::new());
+        let dev = make_test_device(&host);
+        let desc = valid_desc(4);
+        let address = 0x2000_0400u64;
+
+        // ID exhaustion after host creation destroys the host heap exactly once and maps to
+        // E_OUTOFMEMORY without leaving a registry entry.
+        dev.state.descriptors.set_next_id_for_test(u32::MAX);
+        crate::heap::take_test_alloc_events();
+        let (hr, out, _, label) = create_injected_real(
+            &dev,
+            &desc,
+            None,
+            |_| Some(DescriptorPlacementExtension { address, size: 128 }),
+            |_, _| true,
+        );
+        assert_eq!(hr, E_OUTOFMEMORY);
+        assert!(out.is_null());
+        assert_eq!(label, "none");
+        assert_eq!(host.created_heaps().len(), 1);
+        assert_eq!(host.destroyed_heaps().len(), 1);
+        assert_eq!(
+            crate::heap::take_test_alloc_events(),
+            vec!["host-create", "mirror-alloc", "host-destroy"]
+        );
+        assert!(
+            dev.state
+                .descriptors
+                .cpu_range_available(address as usize, 128)
+        );
+        dev.state.descriptors.set_next_id_for_test(1);
+
+        // Authoritative overlap conflict after host creation (modeling a race winner) destroys
+        // the loser's host heap once, drops the pending entry, and leaves the live entry intact.
+        let registry = Arc::new(DescriptorRegistry::new());
+        let dyn_host: Arc<dyn HostGpu> = host.clone();
+        let first_host_id = host
+            .inner
+            .create_descriptor_heap(&DescriptorHeapDesc::new(
+                DescriptorKind::ShaderResourceView,
+                4,
+            ))
+            .expect("first host heap");
+        let first_backing = HeapCpuBacking::Placed(PlacementBacking {
+            address: address as usize,
+            byte_len: 128,
+        });
+        let first = new_descriptor_heap(
+            Arc::clone(&dyn_host),
+            Arc::clone(&registry),
+            desc,
+            Some(first_host_id),
+            first_backing,
+            try_alloc_descriptor_heap_mirror(4).expect("first mirror"),
+        )
+        .expect("first placed heap registers");
+        assert!(registry.get(1).is_some());
+
+        let loser_host_id = host
+            .inner
+            .create_descriptor_heap(&DescriptorHeapDesc::new(
+                DescriptorKind::ShaderResourceView,
+                4,
+            ))
+            .expect("loser host heap");
+        let loser_mirror = try_alloc_descriptor_heap_mirror(4).expect("loser mirror");
+        crate::heap::take_test_alloc_events();
+        let loser_result = new_descriptor_heap(
+            Arc::clone(&dyn_host),
+            Arc::clone(&registry),
+            desc,
+            Some(loser_host_id),
+            HeapCpuBacking::Placed(PlacementBacking {
+                address: address as usize,
+                byte_len: 128,
+            }),
+            loser_mirror,
+        );
+        assert!(matches!(
+            loser_result,
+            Err(RegistryInsertError::RangeConflict)
+        ));
+        assert_eq!(crate::heap::take_test_alloc_events(), vec!["host-destroy"]);
+        let destroyed = host.destroyed_heaps();
+        assert_eq!(destroyed.len(), 2);
+        assert_eq!(*destroyed.last().unwrap(), loser_host_id);
+        assert!(registry.get(1).is_some());
+        let resolved = registry
+            .resolve_cpu_handle(D3D12_CPU_DESCRIPTOR_HANDLE {
+                ptr: address as usize,
+            })
+            .expect("winner still resolves");
+        assert_eq!(resolved.heap_id, 1);
+        drop(first);
+        assert_eq!(host.destroyed_heaps().len(), 3);
+        assert_eq!(*host.destroyed_heaps().last().unwrap(), first_host_id);
+        assert!(registry.get(1).is_none());
+        assert!(
+            registry
+                .resolve_cpu_handle(D3D12_CPU_DESCRIPTOR_HANDLE {
+                    ptr: address as usize
+                })
+                .is_none()
+        );
     }
 }
