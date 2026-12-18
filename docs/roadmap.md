@@ -25,21 +25,16 @@ Nyxia follows a phased, clean-room bringup: prove storage, OS isolation, and Vul
 | **6F. DXIL SM 6.0+/6.6 Structured CFG, Textures, Samplers & Bindless Heap** | ✅ Complete | Structured CFG/loops/phi nodes, texture/sampler/`RWTexture` bindings, and SM 6.6 `ResourceDescriptorHeap[]` bindless compute showcased live on Page 10 (`dxil-sm66`) of `nyxia-bench.szvd`. |
 | **6G. Delay-Load, `.pdata` Unwinding, Recursive Audit & `LaunchPlan`** | ✅ Complete | Delay-load import resolution, `.pdata` exception unwinding, recursive `.szvd` import auditing, and dry-run `LaunchPlan` diagnostics. |
 | **6H. CLI Audit / Dry-Run Boot Wiring & `alpha.4` Release Prep** | 🔜 In Progress | `--audit-imports` and `--dry-run-boot` CLI wiring in `nyxia-app`, 10-page `nyxia-bench.szvd` v3, and documentation sync. |
-
-### Retail Bring-Up Milestones
-
-| Milestone | Objective |
-|---|---|
-| **M7** | Retail executable loading and initialization |
-| **M8** | Xbox kernel and D3D12X bring-up |
-| **M9** | Platform portability |
-| **M10** | First retail GPU submission |
-| **M11** | First visible retail frame |
-| **M12** | Main menu and interactive input |
-| **M13** | In-game rendering |
-| **M14** | Rendering correctness and stability |
-| **M15** | Performance optimization |
-| **M16** | Multi-title compatibility |
+| **7. Retail Executable Loading & Initialization** | 🔜 In Progress | Retail executable loading and initialization. |
+| **8. Xbox Kernel & D3D12X Bring-Up** | 🔜 In Progress | Xbox kernel and D3D12X bring-up. |
+| **9. Platform Portability** | 🔜 Planned | Platform portability. |
+| **10. First Retail GPU Submission** | 🔜 Planned | First retail GPU submission. |
+| **11. First Visible Retail Frame** | 🔜 Planned | First visible retail frame. |
+| **12. Main Menu & Interactive Input** | 🔜 Planned | Main menu and interactive input. |
+| **13. In-Game Rendering** | 🔜 Planned | In-game rendering. |
+| **14. Rendering Correctness & Stability** | 🔜 Planned | Rendering correctness and stability. |
+| **15. Performance Optimization** | 🔜 Planned | Performance optimization. |
+| **16. Multi-Title Compatibility** | 🔜 Planned | Multi-title compatibility. |
 
 ---
 
