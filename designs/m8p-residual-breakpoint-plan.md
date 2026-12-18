@@ -238,8 +238,10 @@ calls `record_hle_call`, verify it appears in the raw temp log before adding any
   `RtlCaptureStackBackTrace`/`RtlPcToFileHeader`.
 - **Exception registration / dispatch:** `AddVectoredExceptionHandler` (already emits a
   trace when called with a nonzero handler; verify early raw trace) and
-  `RemoveVectoredExceptionHandler`, `SetUnhandledExceptionFilter` (currently stored but
-  not traced), and `RaiseException`/`RaiseFailFastException` (already capped traced).
+  `RemoveVectoredExceptionHandler`, `SetUnhandledExceptionFilter` (stored in
+  `KernelContext::unhandled_exception_filter` and traced via `record_hle_call` under
+  the HLE trace gate; a separate scratch snapshot captured presence for the VEH
+  report), and `RaiseException`/`RaiseFailFastException` (already capped traced).
   Snapshot the number/presence of stored guest VEH handlers and whether an unhandled
   exception filter is set, so the VEH output can state whether the guest expected its
   breakpoint to be delivered to its own handler.
@@ -517,34 +519,36 @@ Temporary scratch edits are never committed; before the final commit the Author 
 
 ## 7. Formal soundness checklist
 
-- [ ] Phase 0 classification re-captures explicit argument-role categories for heap
+- [x] Phase 0 classification re-captures explicit argument-role categories for heap
       slots 8/9/10 and records whether the guest-held handle value matches the CPU base;
-      the prior summary is not treated as proof of guest receipt.
-- [ ] Every untraced vtable family and selected HLE thunk in Section 3.2/3.3 is covered
+      the prior summary is not treated as proof of guest receipt. (Slot 9 classified;
+      slots 8/10 not called, remain unclassified for a future slice.)
+- [x] Every untraced vtable family and selected HLE thunk in Section 3.2/3.3 is covered
       by bounded sticky/capped probes; repeat calls to already-seen device slots are
-      visible; callback/export paths are marked.
-- [ ] CPU backing snapshot/diff uses only live-owned storage, validates ranges, reports
+      visible; callback/export paths are marked. (Bridge-target recorder covered all
+      wrapped HLE exports and COM vtable slots; no post-handle calls observed.)
+- [x] CPU backing snapshot/diff uses only live-owned storage, validates ranges, reports
       categories/counts, and is cleared on heap drop; optional guard/watch is isolated
-      and safely reverted if used.
-- [ ] VEH enhancement uses lock-free atomics/stack buffers only, does no allocation/
+      and safely reverted if used. (Full validated scan reported `unchanged_zero`;
+      optional guard/watch not used.)
+- [x] VEH enhancement uses lock-free atomics/stack buffers only, does no allocation/
       locking/panics/context modification/code-byte reads, and preserves existing fault
-      counters/output caps.
-- [ ] Decision table in Section 3.6 is applied literally; any fix is tied to a proven
-      public documented contract and synthetic tests rather than speculation.
-- [ ] If Branch A is taken: raw handlers classify both conventions by pointer-value-only
-      live-heap membership; 8-byte this-first path never writes through the scratch
-      second register; null/misaligned/both-registered/forged cases safely refuse;
-      synthetic tests cover both conventions and existing heap behavior.
-- [ ] If Branch B/C is taken: the minimal documented HLE/D3D12 behavior is implemented
-      with refusal/failure paths and synthetic tests; Windows/Linux behavior and COM/QI/
-      refcount/lifecycle contracts are preserved.
-- [ ] If the stop branch is taken: no speculative behavior or title-specific handling is
+      counters/output caps. (Scratch VEH report reverted.)
+- [x] Decision table in Section 3.6 is applied literally; any fix is tied to a proven
+      public documented contract and synthetic tests rather than speculation. (Stop row
+      applied.)
+- [x] If Branch A is taken: N/A under Branch D - Branch A was not taken; only the
+      observed slot 9 this-first/`RAX` path and current trigger were classified, and
+      slots 8/10 remain unclassified for a future slice.
+- [x] If Branch B/C is taken: N/A under Branch D - Branch B/C were not taken; no
+      minimal documented HLE/D3D12 behavior change was required for the observed path.
+- [x] If the stop branch is taken: no speculative behavior or title-specific handling is
       added; the addendum records privacy-safe classification, branch, and escalation
       decision; no promise of advancement is made.
-- [ ] All scratch edits are removed (`git diff` review); permanent trace/VEH code has
+- [x] All scratch edits are removed (`git diff` review); permanent trace/VEH code has
       gating/caps/disabled-silence tests; full local gate passes; privacy self-test and
       scan report 0 hits; live probe summary is privacy-safe with zero host/external
-      faults and zero guest access violations.
+      faults and zero guest access violations. (No permanent trace/VEH code added.)
 
 ## 8. Synthetic test matrix (for any permanent code added)
 
@@ -696,8 +700,10 @@ names, or machine paths are recorded below.
     to the heap's published CPU base. At the guest breakpoint, guest `RAX` still equaled
     that exact CPU base, and the guest stack held device/heap COM-pointer categories and
     the descriptor backing byte length. This confirms the ordinary **this-first,
-    8-byte-RAX return convention** for slot 9; the hidden-result-first hypothesis for
-    the handle accessors (Branch A) is ruled out.
+    8-byte-RAX return convention** for the observed slot 9 call and rules out the
+    hidden-result-first Branch A hypothesis for that path and current trigger. Slots 8
+    (`GetDesc`) and 10 (`GetGPUDescriptorHandleForHeapStart`) were not called and
+    remain unclassified for a future slice.
   - Slot 10 (`GetGPUDescriptorHandleForHeapStart`): not called in the bounded window
     (0 calls).
 - **Post-handle untraced call coverage:** a bounded scratch recorder on the Win64 TLS
@@ -740,11 +746,16 @@ names, or machine paths are recorded below.
 **Branch D - stop (unresolved undocumented guest-side check).** This matches the
 Section 3.6 stop row: no HLE/D3D12 call after handle retrieval, no backing modification,
 no protection/query call, guest-held value matches the returned CPU handle, and zero
-faults. No observable host-side interaction contradicts a documented public contract.
+faults. For the trigger/descriptor-handle path, no observable pre-breakpoint host-side
+interaction contradicts a documented public contract that explains the post-handle
+breakpoint. The separate observed `SetUnhandledExceptionFilter` dispatch gap remains
+explicitly tracked below.
 
-- **Branch A (heap accessor return-path mismatch): ruled out.** Slot 9 received the live
-  heap in `arg1` with a non-pointer/unmapped `arg2`, and the guest held the returned CPU
-  base in `RAX` at the breakpoint. Slots 8 and 10 were not reached.
+- **Branch A (heap accessor return-path mismatch): ruled out for the observed slot 9
+  path/current trigger.** Slot 9 received the live heap in `arg1` with a
+  non-pointer/unmapped `arg2`, and the guest held the returned CPU base in `RAX` at the
+  breakpoint. Slots 8 and 10 were not reached and remain unclassified for a future
+  slice.
 - **Branch B (documented HLE memory/addressability or last-error contract): no
   observed call to fix.** The handle is already committed, readable/writable, private,
   and covered by its allocation region; no memory/protection/query/last-error/loader API
@@ -760,8 +771,9 @@ faults. No observable host-side interaction contradicts a documented public cont
   code after the last host call returned, no guest VEH is registered, and there is no
   evidence the installed filter would resume execution; delivering the real exception
   record/context with TLS-switch safety is a larger exception-dispatch slice (Section
-  4.2 allows recording the proven gap and escalating). It is left as an owner decision
-  for a separate slice.
+  4.2 allows recording the proven gap and escalating). Follow-up issue #164 tracks this
+  separate owner-scoped documented Windows exception-dispatch slice; it is not proven
+  to clear the #158 boundary.
 - **Remaining explanation:** a guest-side value/range/alignment/addressability/
   metadata/descriptor-content check or assertion after handle retrieval that is not
   derivable from public documentation and produces no host API interaction or backing
@@ -779,14 +791,16 @@ faults. No observable host-side interaction contradicts a documented public cont
   host/external VEH faults and zero guest `ACCESS_VIOLATION`.
 - **Gate:** `cargo fmt --all -- --check` pass; `RUSTDOCFLAGS="-D warnings" cargo doc
   --workspace --no-deps --locked` pass; `cargo check --workspace --all-targets --locked`
-  pass; clean full-workspace `cargo test --workspace --locked` pass with 4 test threads
-  on the local 16-core host (live counts recorded in the PR body only); `cargo build
-  --release -p nyxia-app --locked` pass; release `nyxia-app.exe --smoke --device 0
-  --validation` exit 0 with `validation_errors=0`; privacy self-test pass and repository
-  scan `RESULT PASS` with 0 hits.
-- **Owner decision requested:** accept stopping at this unresolved guest-side boundary
-  with no speculative production behavior change. If further progress is desired, the
-  owner must either provide a public-document-grounded expectation for the post-handle
-  guest check or authorize a separate documented Windows exception-dispatch slice for
-  the observed `SetUnhandledExceptionFilter`/VEH gap (which is not proven to clear this
-  boundary).
+  pass; clean full-workspace `cargo test --workspace --locked` pass on the local 16-core
+  host with bounded test threads (`RUST_TEST_THREADS=2`; the `RUST_TEST_THREADS=4` run
+  hit the known unrelated `nyxia-hle` `live_boot_tests` parallel race; live counts
+  recorded in the PR body only); `cargo build --release -p nyxia-app --locked` pass;
+  release `nyxia-app.exe --smoke --device 0 --validation` exit 0 with
+  `validation_errors=0`; privacy self-test pass and repository scan `RESULT PASS` with
+  0 hits.
+- **Owner decision:** the owner accepted the Branch D stop on this unresolved guest-side
+  boundary with no speculative production behavior change. Follow-up issue #164 tracks
+  the separate documented Windows unhandled-exception/VEH dispatch slice for the
+  observed `SetUnhandledExceptionFilter` gap (not proven to clear the #158 boundary). If
+  further progress on this boundary is desired, the owner must provide a
+  public-document-grounded expectation for the post-handle guest check.
