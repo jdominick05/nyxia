@@ -62,7 +62,9 @@ use crate::heap::{
     try_alloc_descriptor_heap_mirror, try_alloc_descriptor_heap_storage,
     try_alloc_descriptor_heap_storage_or_release,
 };
-use crate::pipeline::{GraphicsPipelineTemplate, new_compute_pipeline, new_graphics_pipeline};
+use crate::pipeline::{
+    GraphicsPipelineTemplate, ID3D12PipelineState, new_compute_pipeline, new_graphics_pipeline,
+};
 use crate::placement::{
     DescriptorPlacementExtension, classify_placement_extension, read_placement_extension,
     validate_placement_range,
@@ -79,8 +81,9 @@ use crate::trace::{
     trace_create_descriptor_heap, trace_create_reserved_resource2, trace_create_sampler2,
     trace_create_shader_cache_session, trace_device_slot, trace_open_existing_heap_from_address,
     trace_xbox_create_command_list, trace_xbox_create_command_queue,
-    trace_xbox_create_committed_resource3, trace_xbox_create_placed_resource_x,
-    trace_xbox_schedule_frame_event_x, trace_xbox_set_frame_interval_x,
+    trace_xbox_create_committed_resource3, trace_xbox_create_compute_pipeline_state_x,
+    trace_xbox_create_placed_resource_x, trace_xbox_schedule_frame_event_x,
+    trace_xbox_set_frame_interval_x,
 };
 use crate::types::{
     D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_12_2, D3D_ROOT_SIGNATURE_VERSION_1_1,
@@ -211,6 +214,17 @@ pub type ID3D12DeviceSlot78Fn = unsafe extern "win64" fn(
 /// `[rsp+0x28] = Flags`; returns `HRESULT`.
 pub type ID3D12DeviceSlot79Fn =
     unsafe extern "win64" fn(*mut c_void, usize, usize, usize, usize) -> HRESULT;
+
+/// ABI-widened slot-62 vtable entry covering both device origins.
+///
+/// Windows-origin devices call public `ID3D12Device5::CreateStateObject`:
+/// `rcx = this`, `rdx = pDesc`, `r8 = riid`, `r9 = ppStateObject`; trailing stack words unread.
+///
+/// Xbox-origin devices call observed console `CreateComputePipelineStateX`:
+/// `rcx = this`, `rdx = desc`, `r8d = extension_count`, `r9 = extensions`,
+/// `[rsp+0x28] = riid`, `[rsp+0x30] = pp_pipeline_state`; returns `HRESULT`.
+pub type ID3D12DeviceSlot62Fn =
+    unsafe extern "win64" fn(*mut c_void, usize, usize, usize, usize, usize) -> HRESULT;
 
 /// `ID3D12Device` Win64 COM vtable: the canonical 80-slot public `ID3D12Device11` prefix
 /// (slots 0..=79) followed by the nyxia-owned 64-slot Xbox discovery region (slots 80..=143).
@@ -519,8 +533,9 @@ pub struct ID3D12DeviceVtbl {
         unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> HRESULT,
     /// `ID3D12Device5::CreateMetaCommand` (slot 61, `E_NOTIMPL` stub).
     pub create_meta_command: unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> HRESULT,
-    /// `ID3D12Device5::CreateStateObject` (slot 62, `E_NOTIMPL` stub).
-    pub create_state_object: unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> HRESULT,
+    /// Slot 62: Windows-origin `ID3D12Device5::CreateStateObject` (`E_NOTIMPL` stub) /
+    /// Xbox-origin observed console `CreateComputePipelineStateX` (ABI-widened word signature).
+    pub create_state_object: ID3D12DeviceSlot62Fn,
     /// `ID3D12Device5::GetRaytracingAccelerationStructurePrebuildInfo` (slot 63, void no-op).
     pub get_raytracing_acceleration_structure_prebuild_info:
         unsafe extern "win64" fn(*mut c_void, *const c_void, *mut c_void),
@@ -667,7 +682,7 @@ impl ComImpl for DeviceState {
 pub type ID3D12Device = ComObject<ID3D12DeviceVtbl, DeviceState>;
 
 macro_rules! device_vtbl {
-    ($slot48:ident, $slot73:ident, $slot78:ident, $slot79:ident, $discovery:expr) => {
+    ($slot48:ident, $slot62:ident, $slot73:ident, $slot78:ident, $slot79:ident, $discovery:expr) => {
         ID3D12DeviceVtbl {
             unknown: unknown_vtbl::<ID3D12DeviceVtbl, DeviceState>(),
             get_private_data: stub_get_private_data,
@@ -729,7 +744,7 @@ macro_rules! device_vtbl {
             enumerate_meta_commands: dev_enumerate_meta_commands,
             enumerate_meta_command_parameters: dev_enumerate_meta_command_parameters,
             create_meta_command: dev_create_meta_command,
-            create_state_object: dev_create_state_object,
+            create_state_object: $slot62,
             get_raytracing_acceleration_structure_prebuild_info:
                 dev_get_raytracing_acceleration_structure_prebuild_info,
             check_driver_matching_identifier: dev_check_driver_matching_identifier,
@@ -756,6 +771,7 @@ macro_rules! device_vtbl {
 
 static DEVICE_VTBL: ID3D12DeviceVtbl = device_vtbl!(
     dev_open_existing_heap_from_address,
+    dev_create_state_object,
     dev_create_shader_cache_session,
     dev_create_reserved_resource2,
     dev_create_sampler2,
@@ -763,6 +779,7 @@ static DEVICE_VTBL: ID3D12DeviceVtbl = device_vtbl!(
 );
 static XBOX_DEVICE_VTBL: ID3D12DeviceVtbl = device_vtbl!(
     dev_xbox_create_command_queue_x,
+    dev_xbox_create_compute_pipeline_state_x,
     dev_xbox_create_command_list_x,
     dev_xbox_set_frame_interval_x,
     dev_xbox_schedule_frame_event_x,
@@ -1646,6 +1663,60 @@ unsafe extern "win64" fn dev_create_root_signature(
     return_com_interface(rs, riid, pp_root_signature)
 }
 
+/// Validate the shared compute-PSO descriptor fields for slots 11 and Xbox slot 62.
+///
+/// Checks the compute shader bytecode pointer/length and resolves the live root signature
+/// COM object, returning its host handle and copied root-signature metadata. No host calls
+/// or shader compilation happen here.
+unsafe fn validate_compute_pipeline_state(
+    desc: &D3D12_COMPUTE_PIPELINE_STATE_DESC,
+) -> Result<(RootSignatureId, NyrsRootSignature), HRESULT> {
+    if desc.cs.shader_bytecode.is_null() || desc.cs.byte_length == 0 {
+        return Err(E_INVALIDARG);
+    }
+    // SAFETY: Valid `ID3D12RootSignature` pointer.
+    let Some(rs) = (unsafe { ID3D12RootSignature::from_raw(desc.root_signature) }) else {
+        return Err(E_INVALIDARG);
+    };
+    let root_sig: RootSignatureId = rs.state.id;
+    let rs_meta = NyrsRootSignature {
+        parameters: rs.state.parameters.clone(),
+        static_samplers: rs.state.static_samplers.clone(),
+    };
+    Ok((root_sig, rs_meta))
+}
+
+/// Compile and create the shared compute pipeline object for slots 11 and Xbox slot 62.
+///
+/// Compiles the compute shader through the device shader cache with root metadata and creates
+/// the Gantry compute pipeline, mapping every compile or host error to `E_FAIL`.
+unsafe fn create_compute_pipeline_state_object(
+    dev: &ID3D12Device,
+    desc: &D3D12_COMPUTE_PIPELINE_STATE_DESC,
+    root_signature: RootSignatureId,
+    rs_meta: &NyrsRootSignature,
+) -> Result<ComPtr<ID3D12PipelineState>, HRESULT> {
+    // SAFETY: Caller validated non-null shader bytecode pointer and non-zero length.
+    let cs_bytes = unsafe {
+        std::slice::from_raw_parts(desc.cs.shader_bytecode as *const u8, desc.cs.byte_length)
+    };
+    let Ok(words) = dev.state.shader_cache.get_or_compile_with_root(
+        cs_bytes,
+        ShaderStage::Compute,
+        Some(rs_meta),
+    ) else {
+        return Err(E_FAIL);
+    };
+    let pipe_desc = ComputePipelineDesc::new(
+        root_signature,
+        ShaderDesc::new(ShaderStage::Compute, ShaderCode::Spirv(&words), "main"),
+    );
+    let Ok(id) = dev.state.host.create_compute_pipeline(&pipe_desc) else {
+        return Err(E_FAIL);
+    };
+    Ok(new_compute_pipeline(Arc::clone(&dev.state.host), id))
+}
+
 unsafe extern "win64" fn dev_create_compute_pipeline_state(
     this: *mut c_void,
     desc: *const D3D12_COMPUTE_PIPELINE_STATE_DESC,
@@ -1667,36 +1738,14 @@ unsafe extern "win64" fn dev_create_compute_pipeline_state(
     }
     // SAFETY: Checked non-null.
     let d = unsafe { &*desc };
-    if d.cs.shader_bytecode.is_null() || d.cs.byte_length == 0 {
-        return E_INVALIDARG;
-    }
-    // SAFETY: Valid `ID3D12RootSignature` pointer.
-    let Some(rs) = (unsafe { ID3D12RootSignature::from_raw(d.root_signature) }) else {
-        return E_INVALIDARG;
+    let (root_sig, rs_meta) = match unsafe { validate_compute_pipeline_state(d) } {
+        Ok(validated) => validated,
+        Err(hr) => return hr,
     };
-    let root_sig: RootSignatureId = rs.state.id;
-    // SAFETY: Caller passes valid shader bytecode slice.
-    let cs_bytes =
-        unsafe { std::slice::from_raw_parts(d.cs.shader_bytecode as *const u8, d.cs.byte_length) };
-    let rs_meta = NyrsRootSignature {
-        parameters: rs.state.parameters.clone(),
-        static_samplers: rs.state.static_samplers.clone(),
+    let pso = match unsafe { create_compute_pipeline_state_object(dev, d, root_sig, &rs_meta) } {
+        Ok(pso) => pso,
+        Err(hr) => return hr,
     };
-    let Ok(words) = dev.state.shader_cache.get_or_compile_with_root(
-        cs_bytes,
-        ShaderStage::Compute,
-        Some(&rs_meta),
-    ) else {
-        return E_FAIL;
-    };
-    let pipe_desc = ComputePipelineDesc::new(
-        root_sig,
-        ShaderDesc::new(ShaderStage::Compute, ShaderCode::Spirv(&words), "main"),
-    );
-    let Ok(id) = dev.state.host.create_compute_pipeline(&pipe_desc) else {
-        return E_FAIL;
-    };
-    let pso = new_compute_pipeline(Arc::clone(&dev.state.host), id);
     return_com_interface(pso, riid, pp_pipeline_state)
 }
 
@@ -4801,6 +4850,120 @@ unsafe fn xbox_create_committed_resource3_inner(
         }
     }
     hr
+}
+
+struct XboxCreateComputePipelineStateXTrace {
+    desc: Option<D3D12_COMPUTE_PIPELINE_STATE_DESC>,
+    riid: Option<GUID>,
+}
+
+/// Console-origin `ID3D12Device` slot-62 compute pipeline-state creation extension
+/// (`CreateComputePipelineStateX`).
+///
+/// Observed console Win64 call shape: `rcx = this`, `rdx = desc`
+/// (`*const D3D12_COMPUTE_PIPELINE_STATE_DESC`), `r8d = extension_count`, `r9 = extensions`
+/// (opaque, never dereferenced), `[rsp+0x28] = riid`, `[rsp+0x30] = pp_pipeline_state`.
+/// Only the low 32 bits of `r8` are consumed; the two stack words are read by the widened
+/// [`ID3D12DeviceSlot62Fn`] parameter list.
+pub(crate) unsafe extern "win64" fn dev_xbox_create_compute_pipeline_state_x(
+    this: *mut c_void,
+    desc: usize,
+    extension_count: usize,
+    extensions: usize,
+    riid: usize,
+    pp_pipeline_state: usize,
+) -> HRESULT {
+    let extension_count = extension_count as u32;
+    let mut trace = XboxCreateComputePipelineStateXTrace {
+        desc: None,
+        riid: None,
+    };
+    // SAFETY: Same pointer contract as this thunk; validation happens inside the inner helper.
+    let hr = unsafe {
+        xbox_create_compute_pipeline_state_x_inner(
+            this,
+            desc as *const D3D12_COMPUTE_PIPELINE_STATE_DESC,
+            extension_count,
+            extensions as *const c_void,
+            riid as *const GUID,
+            pp_pipeline_state as *mut *mut c_void,
+            &mut trace,
+        )
+    };
+    trace_xbox_create_compute_pipeline_state_x(
+        this,
+        extension_count,
+        extensions != 0,
+        trace.desc,
+        trace.riid.as_ref(),
+        pp_pipeline_state != 0,
+        hr,
+    );
+    hr
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn xbox_create_compute_pipeline_state_x_inner(
+    this: *mut c_void,
+    desc: *const D3D12_COMPUTE_PIPELINE_STATE_DESC,
+    extension_count: u32,
+    extensions: *const c_void,
+    riid: *const GUID,
+    pp_pipeline_state: *mut *mut c_void,
+    trace: &mut XboxCreateComputePipelineStateXTrace,
+) -> HRESULT {
+    trace_device_slot(62, "CreateComputePipelineStateX", this);
+    if pp_pipeline_state.is_null() {
+        return E_POINTER;
+    }
+    if (pp_pipeline_state as usize) % align_of::<*mut c_void>() != 0 {
+        return E_INVALIDARG;
+    }
+    // SAFETY: Non-null, aligned out pointer; zeroed once before any other validation.
+    unsafe { *pp_pipeline_state = std::ptr::null_mut() };
+    if !is_active_device(this) {
+        return E_INVALIDARG;
+    }
+    // SAFETY: `is_active_device(this)` confirmed a live registered `ID3D12Device` pointer.
+    let Some(dev) = (unsafe { ID3D12Device::from_raw(this) }) else {
+        return E_INVALIDARG;
+    };
+    if dev.state.device_origin != DeviceOrigin::Xbox {
+        return E_INVALIDARG;
+    }
+    if desc.is_null() {
+        return E_INVALIDARG;
+    }
+    // SAFETY: Non-null guest descriptor pointer; copied once with an unaligned 56-byte read.
+    let d = unsafe { std::ptr::read_unaligned(desc.cast::<D3D12_COMPUTE_PIPELINE_STATE_DESC>()) };
+    trace.desc = Some(d);
+    let (root_sig, rs_meta) = match unsafe { validate_compute_pipeline_state(&d) } {
+        Ok(validated) => validated,
+        Err(hr) => return hr,
+    };
+    if extension_count != 0 {
+        if extensions.is_null() {
+            return E_INVALIDARG;
+        }
+        return E_NOTIMPL;
+    }
+    let pso = match unsafe { create_compute_pipeline_state_object(dev, &d, root_sig, &rs_meta) } {
+        Ok(pso) => pso,
+        Err(hr) => return hr,
+    };
+    // Read `riid` exactly once only after validation, compilation, and host creation succeed.
+    let riid_copy: Option<GUID> = if riid.is_null() {
+        None
+    } else {
+        // SAFETY: Caller passes a readable GUID when `riid` is non-null; unaligned read allowed.
+        Some(unsafe { std::ptr::read_unaligned(riid) })
+    };
+    trace.riid = riid_copy;
+    let riid_ptr: *const GUID = match riid_copy.as_ref() {
+        Some(guid) => guid as *const GUID,
+        None => std::ptr::null(),
+    };
+    return_com_interface(pso, riid_ptr, pp_pipeline_state)
 }
 
 /// `ID3D12Device::GetResourceAllocationInfo` (slot 25) with dual-convention sret support:
