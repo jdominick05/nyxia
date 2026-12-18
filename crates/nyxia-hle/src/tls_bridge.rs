@@ -12,8 +12,8 @@
 //! - Every host HLE export address (and `nyxia-hle` COM vtable slot) handed to
 //!   guest code is wrapped in a 24-byte `RX` stub that tail-jumps to
 //!   `nyxia_guest_to_host_bridge`, a `.seh_proc` Win64 frame that preserves the
-//!   real guest return address on the stack, copies up to 6 stack arguments
-//!   (supporting up to 10-argument Win64 calls), switches `gs:[0x58]` to
+//!   real guest return address on the stack, copies up to 7 stack arguments
+//!   (supporting up to 11-argument Win64 calls), switches `gs:[0x58]` to
 //!   `host_tls_ptr`, calls the target, and restores `guest_tls_ptr` on return
 //!   (or during SEH unwinding via `nyxia_bridge_seh_handler`).
 
@@ -388,6 +388,8 @@ pub(crate) mod win64 {
         "    mov qword ptr [rsp + 0x40], rax",
         "    mov rax, qword ptr [rsp + 0xA8]",
         "    mov qword ptr [rsp + 0x48], rax",
+        "    mov rax, qword ptr [rsp + 0xB0]",
+        "    mov qword ptr [rsp + 0x50], rax",
         "    mov qword ptr [r11 + 0x10], 0",
         "    mov rax, qword ptr [r11 + 0x00]",
         "    mov qword ptr gs:[0x58], rax",
@@ -721,6 +723,127 @@ mod tests {
 
     extern "win64" fn sample_host_fn(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64 {
         a + b * 2 + c * 3 + d * 4 + e * 5 + f * 6
+    }
+
+    const ELEVEN_SENTINELS: [u64; 11] = [
+        0x1111_1111_1111_1111,
+        0x2222_2222_2222_2222,
+        0x3333_3333_3333_3333,
+        0x4444_4444_4444_4444,
+        0x5555_5555_5555_5555,
+        0x6666_6666_6666_6666,
+        0x7777_7777_7777_7777,
+        0x8888_8888_8888_8888,
+        0x9999_9999_9999_9999,
+        0xAAAA_AAAA_AAAA_AAAA,
+        0xBBBB_BBBB_BBBB_BBBB,
+    ];
+
+    static EXPECTED_HOST_TLS: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
+
+    #[allow(clippy::too_many_arguments)]
+    extern "win64" fn eleven_word_host_fn(
+        a1: u64,
+        a2: u64,
+        a3: u64,
+        a4: u64,
+        a5: u64,
+        a6: u64,
+        a7: u64,
+        a8: u64,
+        a9: u64,
+        a10: u64,
+        a11: u64,
+    ) -> u64 {
+        let args = [a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11];
+        let mut mismatch = 0u64;
+        for (i, (arg, expected)) in args.iter().zip(ELEVEN_SENTINELS.iter()).enumerate() {
+            if arg != expected {
+                mismatch |= 1u64 << i;
+            }
+        }
+        let expected_host_tls = EXPECTED_HOST_TLS.load(std::sync::atomic::Ordering::SeqCst);
+        let active_tls = unsafe { crate::tls::read_gs_tls_pointer() } as usize;
+        if active_tls != expected_host_tls {
+            mismatch |= 1u64 << 63;
+        }
+        mismatch
+    }
+
+    #[test]
+    fn trampoline_preserves_eleven_win64_words_on_tls_swap_path() {
+        assert!(slot0_bridge_available());
+        let host_ptr = unsafe { crate::tls::read_gs_tls_pointer() };
+        EXPECTED_HOST_TLS.store(host_ptr as usize, std::sync::atomic::Ordering::SeqCst);
+        let mut guest_slot0 = 0x1122_3344_5566_7788u64;
+        let mut guest_table = [(&raw mut guest_slot0).cast::<u8>()];
+        let mut frame = Box::new(win64::ThreadTlsSwapFrame::new(
+            host_ptr,
+            guest_table.as_mut_ptr(),
+        ));
+        let real_addr = eleven_word_host_fn as *const () as usize;
+        let stub = wrap_host_thunk(real_addr);
+        assert_ne!(stub, 0);
+        assert_ne!(stub, real_addr);
+        let f: extern "win64" fn(u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64) -> u64 =
+            unsafe { std::mem::transmute(stub) };
+
+        assert_eq!(unsafe { crate::tls::read_gs_tls_pointer() }, host_ptr);
+        let fast_result = f(
+            ELEVEN_SENTINELS[0],
+            ELEVEN_SENTINELS[1],
+            ELEVEN_SENTINELS[2],
+            ELEVEN_SENTINELS[3],
+            ELEVEN_SENTINELS[4],
+            ELEVEN_SENTINELS[5],
+            ELEVEN_SENTINELS[6],
+            ELEVEN_SENTINELS[7],
+            ELEVEN_SENTINELS[8],
+            ELEVEN_SENTINELS[9],
+            ELEVEN_SENTINELS[10],
+        );
+        assert_eq!(
+            fast_result, 0,
+            "fast path must preserve all eleven words and host TLS"
+        );
+
+        win64::set_thread_swap_frame(&mut *frame);
+        let swap_result = {
+            let exec = GuestTlsExecScope::enter();
+            assert_eq!(
+                unsafe { crate::tls::read_gs_tls_pointer() },
+                guest_table.as_mut_ptr()
+            );
+            assert_eq!(frame.in_guest, 1);
+            let result = f(
+                ELEVEN_SENTINELS[0],
+                ELEVEN_SENTINELS[1],
+                ELEVEN_SENTINELS[2],
+                ELEVEN_SENTINELS[3],
+                ELEVEN_SENTINELS[4],
+                ELEVEN_SENTINELS[5],
+                ELEVEN_SENTINELS[6],
+                ELEVEN_SENTINELS[7],
+                ELEVEN_SENTINELS[8],
+                ELEVEN_SENTINELS[9],
+                ELEVEN_SENTINELS[10],
+            );
+            assert_eq!(
+                unsafe { crate::tls::read_gs_tls_pointer() },
+                guest_table.as_mut_ptr()
+            );
+            assert_eq!(frame.in_guest, 1);
+            drop(exec);
+            result
+        };
+        assert_eq!(
+            swap_result, 0,
+            "TLS-swap path must preserve all eleven words and host TLS"
+        );
+        assert_eq!(unsafe { crate::tls::read_gs_tls_pointer() }, host_ptr);
+        assert_eq!(frame.in_guest, 0);
+        win64::set_thread_swap_frame(std::ptr::null_mut());
     }
 
     #[test]
