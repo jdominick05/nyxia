@@ -697,6 +697,15 @@ pub const D3D12_RESOURCE_FLAG_VIDEO_ENCODE_REFERENCE_ONLY: D3D12_RESOURCE_FLAGS 
 /// Raytracing acceleration structure resource.
 pub const D3D12_RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE: D3D12_RESOURCE_FLAGS = 0x100;
 
+/// Observed Xbox-origin console-only resource flag bits accepted by the Xbox slot-127
+/// committed-resource handler.
+///
+/// `0x0030_0000 == 0x0010_0000 | 0x0020_0000`. These bits are not part of the public Win32
+/// `D3D12_RESOURCE_FLAGS` bits modeled by Nyxia and have no assumed individual semantics: Xbox
+/// slot 127 accepts, stores, and preserves them verbatim in `GetDesc` while mapping only public
+/// resource bits into host usage. Unknown bits outside this mask remain `E_INVALIDARG`.
+pub const XBOX_CONSOLE_RESOURCE_FLAGS_MASK: D3D12_RESOURCE_FLAGS = 0x0030_0000;
+
 /// `D3D12_RESOURCE_DESC`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
