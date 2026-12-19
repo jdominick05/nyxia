@@ -138,6 +138,10 @@ struct Cli {
     /// Write a deterministic privacy-safe boot-probe summary JSON to PATH.
     #[arg(long = "probe-summary-json", value_name = "PATH")]
     probe_summary_json: Option<PathBuf>,
+
+    /// Save the first presented RGBA8 frame from --boot-probe as a PNG (persisted immediately on present).
+    #[arg(long = "dump-first-frame", value_name = "PATH")]
+    dump_first_frame: Option<PathBuf>,
 }
 
 fn main() -> Result<()> {
@@ -220,6 +224,7 @@ fn main() -> Result<()> {
             verbosity,
             summary_json: cli.probe_summary_json.as_deref(),
             d3d12_trace_enabled,
+            dump_first_frame: cli.dump_first_frame.as_deref(),
         };
         let stdout = std::io::stdout();
         let mut lock = stdout.lock();
@@ -318,6 +323,29 @@ fn validate_cli(cli: &Cli) -> Result<()> {
         bail!("--probe-summary-json path must name a file");
     }
 
+    if cli.dump_first_frame.is_some() && cli.boot_probe.is_none() {
+        bail!("--dump-first-frame requires --boot-probe");
+    }
+
+    if let Some(path) = &cli.dump_first_frame {
+        validate_output_file_path(path, "--dump-first-frame")?;
+    }
+
+    Ok(())
+}
+
+fn validate_output_file_path(path: &std::path::Path, flag: &str) -> Result<()> {
+    if path.as_os_str().is_empty()
+        || boot_summary::ends_with_path_separator(path)
+        || path
+            .file_name()
+            .is_none_or(|file_name| file_name.is_empty())
+    {
+        bail!("{flag} path must name a file");
+    }
+    if path.is_dir() {
+        bail!("{flag} path must name a file, not a directory");
+    }
     Ok(())
 }
 
@@ -644,6 +672,70 @@ mod tests {
         assert!(text.contains("--verbose"), "{text}");
         assert!(text.contains("--quiet"), "{text}");
         assert!(text.contains("--probe-summary-json"), "{text}");
+        assert!(text.contains("--dump-first-frame"), "{text}");
+    }
+
+    #[test]
+    fn cli_validates_dump_first_frame_flag() {
+        for args in [
+            vec!["nyxia-app", "--dump-first-frame", "frame0.png"],
+            vec![
+                "nyxia-app",
+                "--dry-run-boot",
+                "title.szvd",
+                "--dump-first-frame",
+                "frame0.png",
+            ],
+            vec!["nyxia-app", "--bench", "--dump-first-frame", "frame0.png"],
+        ] {
+            let cli = Cli::parse_from(args);
+            assert_eq!(
+                validate_cli(&cli).unwrap_err().to_string(),
+                "--dump-first-frame requires --boot-probe"
+            );
+        }
+
+        let root = std::path::MAIN_SEPARATOR.to_string();
+        for bad in ["", root.as_str(), "out/dir/", "out\\dir\\", "/", "."] {
+            let mut cli = Cli::parse_from(["nyxia-app", "--boot-probe", "title.szvd"]);
+            cli.dump_first_frame = Some(PathBuf::from(bad));
+            assert_eq!(
+                validate_cli(&cli).unwrap_err().to_string(),
+                "--dump-first-frame path must name a file",
+                "for {bad:?}"
+            );
+        }
+
+        let tmp_dir =
+            std::env::temp_dir().join(format!("nyxia-cli-dump-dir-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let cli = Cli::parse_from([
+            "nyxia-app",
+            "--boot-probe",
+            "title.szvd",
+            "--dump-first-frame",
+            tmp_dir.to_str().unwrap(),
+        ]);
+        assert_eq!(
+            validate_cli(&cli).unwrap_err().to_string(),
+            "--dump-first-frame path must name a file, not a directory"
+        );
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+
+        for stage in ["map", "init", "entry"] {
+            let cli = Cli::parse_from([
+                "nyxia-app",
+                "--boot-probe",
+                "title.szvd",
+                "--stage",
+                stage,
+                "--dump-first-frame",
+                "frame0.png",
+            ]);
+            assert!(validate_cli(&cli).is_ok(), "stage={stage}");
+            assert_eq!(cli.dump_first_frame, Some(PathBuf::from("frame0.png")));
+        }
     }
 
     #[test]

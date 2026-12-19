@@ -2,20 +2,21 @@
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
-use std::path::Path;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::boot_summary::{
     BOOT_SUMMARY_SCHEMA_VERSION, BootD3d12Summary, BootFaultSummary, BootHleSummary,
     BootProbeStatus, BootProbeSummary, BootVerbosity, GpuRuntimeKind, render_boot_probe_stdout,
-    write_summary_json,
+    write_bytes_atomic, write_summary_json,
 };
 use anyhow::{Result, bail};
 use gantry_host::context::Context as GantryContext;
 use gantry_host::vkhost::VkHost;
 use gantry_host_api::HostGpu;
-use nyxia_d3d12::{D3D12RuntimeContext, FrameSink, d3d12_export_table};
+use nyxia_d3d12::{D3D12RuntimeContext, FrameSink, PresentedFrame, d3d12_export_table};
 use nyxia_hle::{
     BootOptions, ExportRegistry, KernelContext, LaunchPlan, LoadOptions, ModuleManager,
     lookup_module_base_for_pc,
@@ -25,6 +26,230 @@ use nyxia_vfs::{SzvdReader, TitleVfs, VfsNodeKind, normalize_path};
 
 /// Maximum size in bytes for `MicrosoftGame.config` reads to prevent OOM on malformed archives.
 const MAX_CONFIG_BYTES: usize = 512 * 1024;
+/// Poll slice for the `--dump-first-frame` watcher loop (paired with instant condvar wake).
+const FIRST_FRAME_POLL_SLICE: Duration = Duration::from_millis(25);
+
+/// Result of optional `--dump-first-frame` capture for a boot probe.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct FirstFrameDumpOutcome {
+    pub(crate) frames_presented: u64,
+    pub(crate) first_frame_dumped: bool,
+    pub(crate) first_frame_dimensions: Option<[u32; 2]>,
+    /// Sanitized non-fatal dump error category (never contains host paths or serialized into JSON).
+    pub(crate) error: Option<String>,
+}
+
+/// Map a dump error to a privacy-safe category string that never includes host or temp paths.
+fn sanitize_dump_error(err: &anyhow::Error) -> String {
+    for cause in err.chain() {
+        if let Some(io_err) = cause.downcast_ref::<std::io::Error>() {
+            return format!("--dump-first-frame I/O error ({:?})", io_err.kind());
+        }
+    }
+    let msg = format!("{err:#}");
+    if msg.contains("temp file") && msg.contains("attempts") {
+        "--dump-first-frame temp file collision limit exceeded".to_string()
+    } else if msg.contains("path must name a file") {
+        "--dump-first-frame path must name a file".to_string()
+    } else if msg.contains("zero dimension") {
+        "presented frame has zero dimension".to_string()
+    } else if msg.contains("dimensions overflow") {
+        "presented frame dimensions overflow".to_string()
+    } else if msg.contains("RGBA8 length mismatch") || msg.contains("RGBA length mismatch") {
+        "presented frame RGBA8 length mismatch".to_string()
+    } else if msg.contains("spawn first-frame dump watcher thread") {
+        "--dump-first-frame watcher spawn failed".to_string()
+    } else {
+        "--dump-first-frame failed".to_string()
+    }
+}
+
+fn format_first_frame_dump_line(outcome: &FirstFrameDumpOutcome) -> String {
+    if let Some([w, h]) = outcome.first_frame_dimensions
+        && outcome.first_frame_dumped
+    {
+        format!(
+            "First Frame Dump: SAVED ({w}x{h}, frames_presented={})\n",
+            outcome.frames_presented
+        )
+    } else if let Some(err) = &outcome.error {
+        format!("First Frame Dump: ERROR ({err})\n")
+    } else {
+        format!(
+            "First Frame Dump: NONE ({} frames presented)\n",
+            outcome.frames_presented
+        )
+    }
+}
+
+/// Validate, encode, and atomically persist a single `PresentedFrame` as an 8-bit RGBA PNG.
+pub(crate) fn write_frame_png_atomic(path: &Path, frame: &PresentedFrame) -> Result<[u32; 2]> {
+    anyhow::ensure!(
+        frame.width > 0 && frame.height > 0,
+        "presented frame has zero dimension ({}x{})",
+        frame.width,
+        frame.height
+    );
+    let expected = (frame.width as usize)
+        .checked_mul(frame.height as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "presented frame dimensions overflow ({}x{})",
+                frame.width,
+                frame.height
+            )
+        })?;
+    anyhow::ensure!(
+        frame.rgba8.len() == expected,
+        "presented frame RGBA8 length mismatch: got {}, expected {expected}",
+        frame.rgba8.len()
+    );
+    let png = crate::headless_png::encode_rgba_png(
+        frame.width as usize,
+        frame.height as usize,
+        &frame.rgba8,
+    )?;
+    write_bytes_atomic(path, &png, "--dump-first-frame", true)?;
+    Ok([frame.width, frame.height])
+}
+
+fn record_first_frame_attempt(
+    path: &Path,
+    sink: &FrameSink,
+    frame: &PresentedFrame,
+    state: &Mutex<FirstFrameDumpOutcome>,
+) {
+    let result = write_frame_png_atomic(path, frame);
+    let frames_presented = sink.frame_count();
+    let mut guard = state.lock().unwrap_or_else(|p| p.into_inner());
+    guard.frames_presented = frames_presented;
+    match result {
+        Ok(dims) => {
+            guard.first_frame_dumped = true;
+            guard.first_frame_dimensions = Some(dims);
+            guard.error = None;
+        }
+        Err(err) => {
+            guard.first_frame_dumped = false;
+            guard.first_frame_dimensions = None;
+            guard.error = Some(sanitize_dump_error(&err));
+        }
+    }
+}
+
+/// RAII background watcher that persists the first presented frame immediately on publish.
+///
+/// Uses a private stop flag with short `wait_for_frame` slices rather than
+/// `frame_sink.request_stop()` so swapchain `Present` is never disturbed.
+pub(crate) struct FirstFrameDumper {
+    frame_sink: Arc<FrameSink>,
+    output_path: PathBuf,
+    stop: Arc<AtomicBool>,
+    state: Arc<Mutex<FirstFrameDumpOutcome>>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl FirstFrameDumper {
+    pub(crate) fn spawn(frame_sink: Arc<FrameSink>, output_path: PathBuf) -> Result<Self> {
+        frame_sink.enable_first_frame_capture();
+        let stop = Arc::new(AtomicBool::new(false));
+        let state = Arc::new(Mutex::new(FirstFrameDumpOutcome::default()));
+        let worker_sink = Arc::clone(&frame_sink);
+        let worker_path = output_path.clone();
+        let worker_stop = Arc::clone(&stop);
+        let worker_state = Arc::clone(&state);
+        let worker = std::thread::Builder::new()
+            .name("nyxia-first-frame-dump".to_string())
+            .spawn(move || {
+                loop {
+                    if worker_sink
+                        .wait_for_frame(1, FIRST_FRAME_POLL_SLICE)
+                        .is_some()
+                    {
+                        if let Some(frame) = worker_sink.first_frame() {
+                            record_first_frame_attempt(
+                                &worker_path,
+                                &worker_sink,
+                                &frame,
+                                &worker_state,
+                            );
+                        }
+                        return;
+                    }
+                    if worker_stop.load(Ordering::Acquire) {
+                        return;
+                    }
+                }
+            })
+            .map_err(|e| anyhow::Error::new(e).context("spawn first-frame dump watcher thread"))?;
+        Ok(Self {
+            frame_sink,
+            output_path,
+            stop,
+            state,
+            worker: Some(worker),
+        })
+    }
+
+    pub(crate) fn finish(&mut self) -> FirstFrameDumpOutcome {
+        self.stop.store(true, Ordering::Release);
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+        let needs_final_attempt = {
+            let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            !guard.first_frame_dumped && guard.error.is_none()
+        };
+        if needs_final_attempt && let Some(frame) = self.frame_sink.first_frame() {
+            record_first_frame_attempt(&self.output_path, &self.frame_sink, &frame, &self.state);
+        }
+        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        guard.frames_presented = self.frame_sink.frame_count();
+        guard.clone()
+    }
+}
+
+impl Drop for FirstFrameDumper {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+struct DumpFinalizeGuard<'a> {
+    dumper: Option<FirstFrameDumper>,
+    frame_sink: Option<Arc<FrameSink>>,
+    outcome: &'a mut FirstFrameDumpOutcome,
+    finalized: bool,
+}
+
+impl DumpFinalizeGuard<'_> {
+    fn finalize(&mut self) {
+        if self.finalized {
+            return;
+        }
+        self.finalized = true;
+        if let Some(mut dumper) = self.dumper.take() {
+            let spawn_error = self.outcome.error.clone();
+            let mut result = dumper.finish();
+            if result.error.is_none() {
+                result.error = spawn_error;
+            }
+            *self.outcome = result;
+        } else if let Some(sink) = self.frame_sink.as_ref() {
+            self.outcome.frames_presented = sink.frame_count();
+        }
+    }
+}
+
+impl Drop for DumpFinalizeGuard<'_> {
+    fn drop(&mut self) {
+        self.finalize();
+    }
+}
 
 /// Elapsed milliseconds of the last `BootStage::Entry` timeout phase: measured from
 /// immediately before `recv_timeout` through the report append and non-blocking teardown.
@@ -210,6 +435,7 @@ pub(crate) struct BootProbeCliOptions<'a> {
     pub(crate) verbosity: BootVerbosity,
     pub(crate) summary_json: Option<&'a Path>,
     pub(crate) d3d12_trace_enabled: bool,
+    pub(crate) dump_first_frame: Option<&'a Path>,
 }
 
 /// Run a staged live multi-module Win64 boot probe on a `.szvd` virtual disk.
@@ -238,6 +464,7 @@ pub(crate) fn run_boot_probe(
     .map(|(report, _facts)| report)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn run_boot_probe_with_facts(
     path: &Path,
     entry_override: Option<&str>,
@@ -246,6 +473,32 @@ pub(crate) fn run_boot_probe_with_facts(
     device: Option<usize>,
     validation: bool,
     trace_hle: bool,
+) -> Result<(String, BootProbeFacts)> {
+    let mut dump_outcome = FirstFrameDumpOutcome::default();
+    run_boot_probe_with_facts_and_dump(
+        path,
+        entry_override,
+        stage,
+        timeout_ms,
+        device,
+        validation,
+        trace_hle,
+        None,
+        &mut dump_outcome,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_boot_probe_with_facts_and_dump(
+    path: &Path,
+    entry_override: Option<&str>,
+    stage: BootStage,
+    timeout_ms: u64,
+    device: Option<usize>,
+    validation: bool,
+    trace_hle: bool,
+    dump_first_frame: Option<&Path>,
+    dump_outcome: &mut FirstFrameDumpOutcome,
 ) -> Result<(String, BootProbeFacts)> {
     if timeout_ms == 0 {
         bail!("--timeout-ms must be greater than 0");
@@ -306,6 +559,25 @@ pub(crate) fn run_boot_probe_with_facts(
         } else {
             None
         };
+    let frame_sink = d3d_ctx.as_ref().map(|c| Arc::clone(&c.frame_sink));
+    let first_frame_dumper = match (frame_sink.as_ref(), dump_first_frame) {
+        (Some(sink), Some(out_path)) => {
+            match FirstFrameDumper::spawn(Arc::clone(sink), out_path.to_path_buf()) {
+                Ok(dumper) => Some(dumper),
+                Err(err) => {
+                    dump_outcome.error = Some(sanitize_dump_error(&err));
+                    None
+                }
+            }
+        }
+        _ => None,
+    };
+    let mut dump_guard = DumpFinalizeGuard {
+        dumper: first_frame_dumper,
+        frame_sink: frame_sink.clone(),
+        outcome: dump_outcome,
+        finalized: false,
+    };
     let _d3d_guard = d3d_ctx.as_ref().map(|c| c.enter());
 
     let mut out = String::new();
@@ -606,6 +878,7 @@ pub(crate) fn run_boot_probe_with_facts(
                         std::mem::forget(_d3d_guard);
                         drop(_kernel_guard);
                         std::mem::forget(ctx);
+                        dump_guard.finalize();
                         #[cfg(test)]
                         LAST_TIMEOUT_PHASE_MS.store(
                             u64::try_from(timeout_started.elapsed().as_millis())
@@ -625,6 +898,11 @@ pub(crate) fn run_boot_probe_with_facts(
                 }
             }
         }
+    }
+
+    drop(dump_guard);
+    if dump_first_frame.is_some() && matches!(stage, BootStage::Init | BootStage::Entry) {
+        out.push_str(&format_first_frame_dump_line(dump_outcome));
     }
 
     if trace_hle && !recent_calls_appended && matches!(stage, BootStage::Init | BootStage::Entry) {
@@ -665,7 +943,8 @@ pub(crate) fn run_boot_probe_cli<W: std::io::Write>(
     out: &mut W,
 ) -> Result<()> {
     let started = std::time::Instant::now();
-    match run_boot_probe_with_facts(
+    let mut dump_outcome = FirstFrameDumpOutcome::default();
+    match run_boot_probe_with_facts_and_dump(
         opts.path,
         opts.entry,
         opts.stage,
@@ -673,6 +952,8 @@ pub(crate) fn run_boot_probe_cli<W: std::io::Write>(
         opts.device,
         opts.validation,
         opts.trace_hle,
+        opts.dump_first_frame,
+        &mut dump_outcome,
     ) {
         Ok((report, facts)) => {
             let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -693,9 +974,17 @@ pub(crate) fn run_boot_probe_cli<W: std::io::Write>(
                 d3d12: BootD3d12Summary {
                     trace_enabled: opts.d3d12_trace_enabled,
                 },
+                frames_presented: dump_outcome.frames_presented,
+                first_frame_dumped: dump_outcome.first_frame_dumped,
+                first_frame_dimensions: dump_outcome.first_frame_dimensions,
             };
             if let Some(path) = opts.summary_json {
                 write_summary_json(path, &summary)?;
+            }
+            if matches!(opts.verbosity, BootVerbosity::Quiet)
+                && let Some(dump_err) = &dump_outcome.error
+            {
+                eprintln!("[nyxia-boot] warning: --dump-first-frame failed: {dump_err}");
             }
             let rendered = render_boot_probe_stdout(&report, &summary, opts.verbosity);
             crate::write_report_and_flush(&mut *out, &rendered)?;
@@ -703,14 +992,20 @@ pub(crate) fn run_boot_probe_cli<W: std::io::Write>(
         }
         Err(err) => {
             let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-            let summary = BootProbeSummary::error(
+            let mut summary = BootProbeSummary::error(
                 opts.stage,
                 opts.timeout_ms,
                 elapsed_ms,
                 opts.trace_hle,
                 opts.d3d12_trace_enabled,
             );
+            summary.frames_presented = dump_outcome.frames_presented;
+            summary.first_frame_dumped = dump_outcome.first_frame_dumped;
+            summary.first_frame_dimensions = dump_outcome.first_frame_dimensions;
             let mut err = err;
+            if let Some(dump_err) = &dump_outcome.error {
+                err = err.context(format!("non-fatal --dump-first-frame error: {dump_err}"));
+            }
             if let Some(path) = opts.summary_json
                 && let Err(write_err) = write_summary_json(path, &summary)
             {
@@ -2236,6 +2531,7 @@ mod tests {
             verbosity,
             summary_json,
             d3d12_trace_enabled,
+            dump_first_frame: None,
         }
     }
 
@@ -2293,6 +2589,9 @@ mod tests {
         assert!(value["hle"]["recent_calls_retained"].is_u64());
         assert!(value["hle"]["recent_calls_retained"].as_u64().unwrap() <= 256);
         assert_eq!(value["d3d12"]["trace_enabled"], false);
+        assert_eq!(value["frames_presented"], 0);
+        assert_eq!(value["first_frame_dumped"], false);
+        assert!(value["first_frame_dimensions"].is_null());
         let tmp_str = tmp.to_string_lossy();
         assert!(!raw_json.contains(tmp_str.as_ref()));
         assert!(!raw_json.contains("map_cli.szvd"));
@@ -2337,6 +2636,10 @@ mod tests {
             diagnostic_line.contains(
                 "gpu_runtime=skipped_map_stage host_fault_logs=0 guest_faults=0 guest_breakpoints=0 d3d12_trace_enabled=false hle_trace_requested=false hle_recent_calls_retained="
             ),
+            "{diagnostic_line}"
+        );
+        assert!(
+            diagnostic_line.contains("frames_presented=0 first_frame_dumped=false"),
             "{diagnostic_line}"
         );
         assert!(
@@ -2407,6 +2710,7 @@ mod tests {
             verbosity: BootVerbosity::Quiet,
             summary_json: Some(&bad_json_path),
             d3d12_trace_enabled: false,
+            dump_first_frame: None,
         };
         let mut out = Vec::<u8>::new();
         let err = run_boot_probe_cli(&opts, &mut out).unwrap_err();
@@ -2467,6 +2771,7 @@ mod tests {
             verbosity: BootVerbosity::Quiet,
             summary_json: None,
             d3d12_trace_enabled: false,
+            dump_first_frame: None,
         };
         let mut writer = FailingWriter;
         let err = run_boot_probe_cli(&opts, &mut writer).unwrap_err();
@@ -2533,6 +2838,7 @@ mod tests {
             verbosity: BootVerbosity::Quiet,
             summary_json: Some(&summary_path),
             d3d12_trace_enabled: false,
+            dump_first_frame: None,
         };
         let mut out = Vec::<u8>::new();
         run_boot_probe_cli(&opts, &mut out).unwrap();
@@ -2576,6 +2882,9 @@ mod tests {
         assert_eq!(value["faults"]["guest_faults"], 0);
         assert_eq!(value["faults"]["guest_breakpoints"], 0);
         assert_eq!(value["d3d12"]["trace_enabled"], false);
+        assert_eq!(value["frames_presented"], 0);
+        assert_eq!(value["first_frame_dumped"], false);
+        assert!(value["first_frame_dimensions"].is_null());
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
@@ -2609,6 +2918,9 @@ mod tests {
             d3d12: BootD3d12Summary {
                 trace_enabled: false,
             },
+            frames_presented: 0,
+            first_frame_dumped: false,
+            first_frame_dimensions: None,
         };
 
         let init = build(
@@ -2646,7 +2958,7 @@ mod tests {
         assert!(serde_json::to_value(&timeout).unwrap()["exit_code"].is_null());
         assert_eq!(
             render_boot_probe_stdout("report", &timeout, BootVerbosity::Verbose),
-            "report\n[nyxia-boot] diagnostic stage=entry status=TIMEOUT timeout_ms=5000 elapsed_ms=17 gpu_runtime=cpu_only_hle host_fault_logs=0 guest_faults=0 guest_breakpoints=0 d3d12_trace_enabled=false hle_trace_requested=false hle_recent_calls_retained=0\n"
+            "report\n[nyxia-boot] diagnostic stage=entry status=TIMEOUT timeout_ms=5000 elapsed_ms=17 gpu_runtime=cpu_only_hle host_fault_logs=0 guest_faults=0 guest_breakpoints=0 d3d12_trace_enabled=false hle_trace_requested=false hle_recent_calls_retained=0 frames_presented=0 first_frame_dumped=false\n"
         );
 
         let error = BootProbeSummary::error(BootStage::Entry, 5000, 17, false, true);
@@ -3077,6 +3389,7 @@ mod tests {
             verbosity: BootVerbosity::Normal,
             summary_json: Some(&summary_path),
             d3d12_trace_enabled: false,
+            dump_first_frame: None,
         };
         LAST_TIMEOUT_PHASE_MS.store(u64::MAX, std::sync::atomic::Ordering::Relaxed);
         let started = std::time::Instant::now();
@@ -3144,6 +3457,343 @@ mod tests {
         let gpu = summary["gpu_runtime"].as_str().unwrap();
         assert!(gpu == "vulkan_1_3" || gpu == "cpu_only_hle", "{gpu}");
         assert_eq!(summary["d3d12"]["trace_enabled"], false);
+        assert_eq!(summary["frames_presented"], 0);
+        assert_eq!(summary["first_frame_dumped"], false);
+        assert!(summary["first_frame_dimensions"].is_null());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn first_frame_dumper_captures_exact_rgba_png_even_if_guest_fails_after_present() {
+        let tmp = std::env::temp_dir().join(format!(
+            "nyxia-first-frame-dumper-capture-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let out_path = tmp.join("frames").join("frame0.png");
+
+        let sink = Arc::new(FrameSink::new());
+        let mut dumper = FirstFrameDumper::spawn(Arc::clone(&sink), out_path.clone()).unwrap();
+
+        let width = 4u32;
+        let height = 3u32;
+        let mut rgba0 = Vec::with_capacity((width * height * 4) as usize);
+        for y in 0..height {
+            for x in 0..width {
+                rgba0.extend_from_slice(&[
+                    (x * 60 + 10) as u8,
+                    (y * 80 + 20) as u8,
+                    ((x + y) * 35 + 15) as u8,
+                    (128 + x * 30 + y * 5) as u8,
+                ]);
+            }
+        }
+        sink.publish(PresentedFrame {
+            width,
+            height,
+            rgba8: rgba0.clone(),
+            frame_index: 0,
+            elapsed_ms: 1.0,
+        });
+
+        // Verify the PNG is flushed to disk immediately while the simulated guest is still running,
+        // before calling finish() or publishing frame #1.
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !out_path.exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "first frame PNG was not persisted promptly before finish()"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let rgba1 = vec![0xAAu8; (width * height * 4) as usize];
+        sink.publish(PresentedFrame {
+            width,
+            height,
+            rgba8: rgba1,
+            frame_index: 1,
+            elapsed_ms: 16.7,
+        });
+
+        let outcome = dumper.finish();
+        assert_eq!(outcome.frames_presented, 2);
+        assert!(outcome.first_frame_dumped);
+        assert_eq!(outcome.first_frame_dimensions, Some([width, height]));
+        assert!(outcome.error.is_none(), "{:?}", outcome.error);
+
+        let png_bytes = std::fs::read(&out_path).unwrap();
+        let decoded = image::load_from_memory_with_format(&png_bytes, image::ImageFormat::Png)
+            .expect("decode dumped PNG")
+            .to_rgba8();
+        assert_eq!(decoded.dimensions(), (width, height));
+        assert_eq!(decoded.as_raw(), &rgba0);
+
+        let parent = out_path.parent().unwrap();
+        assert!(std::fs::read_dir(parent).unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .contains(".tmp-")
+        }));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn first_frame_dumper_zero_frames_creates_no_file_and_joins_cleanly() {
+        let tmp = std::env::temp_dir().join(format!(
+            "nyxia-first-frame-dumper-zero-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let nested_dir = tmp.join("never_created");
+        let out_path = nested_dir.join("frame0.png");
+
+        let sink = Arc::new(FrameSink::new());
+        let mut dumper = FirstFrameDumper::spawn(Arc::clone(&sink), out_path.clone()).unwrap();
+        let started = std::time::Instant::now();
+        let outcome = dumper.finish();
+        let elapsed = started.elapsed();
+
+        assert!(elapsed < Duration::from_secs(1), "slow finish: {elapsed:?}");
+        assert_eq!(outcome.frames_presented, 0);
+        assert!(!outcome.first_frame_dumped);
+        assert_eq!(outcome.first_frame_dimensions, None);
+        assert!(outcome.error.is_none());
+        assert!(!out_path.exists());
+        assert!(!nested_dir.exists());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn first_frame_dumper_rejects_malformed_frame_and_handles_atomic_write_error() {
+        let tmp = std::env::temp_dir().join(format!(
+            "nyxia-first-frame-dumper-err-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        // 1. Malformed zero-dimension frame.
+        let zero_path = tmp.join("zero.png");
+        let sink = Arc::new(FrameSink::new());
+        let mut dumper = FirstFrameDumper::spawn(Arc::clone(&sink), zero_path.clone()).unwrap();
+        sink.publish(PresentedFrame {
+            width: 0,
+            height: 4,
+            rgba8: Vec::new(),
+            frame_index: 0,
+            elapsed_ms: 0.0,
+        });
+        let outcome = dumper.finish();
+        assert_eq!(outcome.frames_presented, 1);
+        assert!(!outcome.first_frame_dumped);
+        assert_eq!(outcome.first_frame_dimensions, None);
+        assert!(outcome.error.is_some());
+        assert!(!zero_path.exists());
+
+        // 2. Malformed RGBA8 byte length.
+        let bad_len_path = tmp.join("bad_len.png");
+        let sink = Arc::new(FrameSink::new());
+        let mut dumper = FirstFrameDumper::spawn(Arc::clone(&sink), bad_len_path.clone()).unwrap();
+        sink.publish(PresentedFrame {
+            width: 2,
+            height: 2,
+            rgba8: vec![0u8; 12],
+            frame_index: 0,
+            elapsed_ms: 0.0,
+        });
+        let outcome = dumper.finish();
+        assert_eq!(outcome.frames_presented, 1);
+        assert!(!outcome.first_frame_dumped);
+        assert!(outcome.error.is_some());
+        assert!(!bad_len_path.exists());
+
+        // 3. Parent component is a regular file.
+        let blocker = tmp.join("blocker");
+        std::fs::write(&blocker, b"not a dir").unwrap();
+        let blocked_path = blocker.join("frame0.png");
+        let sink = Arc::new(FrameSink::new());
+        let mut dumper = FirstFrameDumper::spawn(Arc::clone(&sink), blocked_path.clone()).unwrap();
+        sink.publish(PresentedFrame {
+            width: 1,
+            height: 1,
+            rgba8: vec![1, 2, 3, 255],
+            frame_index: 0,
+            elapsed_ms: 0.0,
+        });
+        let outcome = dumper.finish();
+        assert_eq!(outcome.frames_presented, 1);
+        assert!(!outcome.first_frame_dumped);
+        assert!(outcome.error.is_some());
+        assert!(!blocked_path.exists());
+
+        // 4. Target path is an existing directory.
+        let dir_target = tmp.join("dir_target");
+        std::fs::create_dir_all(&dir_target).unwrap();
+        let sink = Arc::new(FrameSink::new());
+        let mut dumper = FirstFrameDumper::spawn(Arc::clone(&sink), dir_target.clone()).unwrap();
+        sink.publish(PresentedFrame {
+            width: 1,
+            height: 1,
+            rgba8: vec![1, 2, 3, 255],
+            frame_index: 0,
+            elapsed_ms: 0.0,
+        });
+        let outcome = dumper.finish();
+        assert_eq!(outcome.frames_presented, 1);
+        assert!(!outcome.first_frame_dumped);
+        assert!(outcome.error.is_some());
+        assert!(dir_target.is_dir());
+        assert!(std::fs::read_dir(&tmp).unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".dir_target.tmp-")
+        }));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn first_frame_dumper_retains_frame_zero_on_back_to_back_publish() {
+        let tmp = std::env::temp_dir().join(format!(
+            "nyxia-first-frame-dumper-race-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let out_path = tmp.join("frame0.png");
+
+        let sink = Arc::new(FrameSink::new());
+        let mut dumper = FirstFrameDumper::spawn(Arc::clone(&sink), out_path.clone()).unwrap();
+
+        let width = 3u32;
+        let height = 2u32;
+        let rgba0: Vec<u8> = (0..(width * height * 4) as usize)
+            .map(|i| ((i * 19 + 7) & 0xFF) as u8)
+            .collect();
+        let rgba1 = vec![0xEEu8; (width * height * 4) as usize];
+
+        // Publish frame #0 and frame #1 back-to-back with zero wait in between.
+        sink.publish(PresentedFrame {
+            width,
+            height,
+            rgba8: rgba0.clone(),
+            frame_index: 0,
+            elapsed_ms: 0.5,
+        });
+        sink.publish(PresentedFrame {
+            width,
+            height,
+            rgba8: rgba1,
+            frame_index: 1,
+            elapsed_ms: 0.6,
+        });
+
+        let outcome = dumper.finish();
+        assert_eq!(outcome.frames_presented, 2);
+        assert!(outcome.first_frame_dumped);
+        assert_eq!(outcome.first_frame_dimensions, Some([width, height]));
+        assert!(outcome.error.is_none(), "{:?}", outcome.error);
+
+        let png_bytes = std::fs::read(&out_path).unwrap();
+        let decoded = image::load_from_memory_with_format(&png_bytes, image::ImageFormat::Png)
+            .expect("decode dumped PNG")
+            .to_rgba8();
+        assert_eq!(decoded.dimensions(), (width, height));
+        assert_eq!(decoded.as_raw(), &rgba0);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn first_frame_dump_error_and_report_line_sanitize_host_paths() {
+        let tmp = std::env::temp_dir().join(format!(
+            "nyxia-first-frame-sanitize-secret-dir-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let tmp_str = tmp.to_string_lossy().into_owned();
+
+        let dir_target = tmp.join("secret_target_dir");
+        std::fs::create_dir_all(&dir_target).unwrap();
+        let sink = Arc::new(FrameSink::new());
+        let mut dumper = FirstFrameDumper::spawn(Arc::clone(&sink), dir_target.clone()).unwrap();
+        sink.publish(PresentedFrame {
+            width: 1,
+            height: 1,
+            rgba8: vec![1, 2, 3, 255],
+            frame_index: 0,
+            elapsed_ms: 0.0,
+        });
+        let outcome = dumper.finish();
+        assert!(!outcome.first_frame_dumped);
+        let err_msg = outcome.error.as_deref().expect("expected sanitized error");
+        assert!(
+            err_msg.contains("--dump-first-frame I/O error"),
+            "{err_msg}"
+        );
+        assert!(!err_msg.contains(&tmp_str), "host path leaked: {err_msg}");
+        assert!(
+            !err_msg.contains("secret_target_dir"),
+            "target name leaked: {err_msg}"
+        );
+        assert!(!err_msg.contains(".tmp-"), "temp name leaked: {err_msg}");
+
+        let err_line = format_first_frame_dump_line(&outcome);
+        assert!(
+            err_line.starts_with("First Frame Dump: ERROR ("),
+            "{err_line}"
+        );
+        assert!(!err_line.contains(&tmp_str), "{err_line}");
+        assert!(!err_line.contains("secret_target_dir"), "{err_line}");
+
+        let none_outcome = FirstFrameDumpOutcome {
+            frames_presented: 3,
+            first_frame_dumped: false,
+            first_frame_dimensions: None,
+            error: None,
+        };
+        assert_eq!(
+            format_first_frame_dump_line(&none_outcome),
+            "First Frame Dump: NONE (3 frames presented)\n"
+        );
+
+        let raw_path_err = anyhow::anyhow!("unexpected failure touching {tmp_str}/secret.png");
+        let sanitized = sanitize_dump_error(&raw_path_err);
+        assert_eq!(sanitized, "--dump-first-frame failed");
+        assert!(!sanitized.contains(&tmp_str));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn first_frame_dumper_drop_stops_and_joins_without_finish() {
+        let tmp = std::env::temp_dir().join(format!(
+            "nyxia-first-frame-dumper-drop-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let out_path = tmp.join("frame0.png");
+
+        let sink = Arc::new(FrameSink::new());
+        let dumper = FirstFrameDumper::spawn(Arc::clone(&sink), out_path.clone()).unwrap();
+        let started = std::time::Instant::now();
+        drop(dumper);
+        let elapsed = started.elapsed();
+
+        assert!(elapsed < Duration::from_secs(1), "slow drop: {elapsed:?}");
+        assert!(!out_path.exists());
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
