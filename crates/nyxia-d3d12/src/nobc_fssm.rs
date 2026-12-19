@@ -42,7 +42,7 @@ use gfx10_spv::gfx10::{self, Fields, Operand};
 use gfx10_spv::io::{Barycentric, Input, Io};
 use gfx10_spv::ir::{self, Reg, Value};
 use gfx10_spv::spirv::{
-    HeapKind, ParamWidths, RootBlock, RootShape, SgprBinding, VertexOptions,
+    HeapBinding, HeapKind, ParamWidths, RootBlock, RootShape, SgprBinding, VertexOptions,
     emit_fragment_root_with, emit_vertex_root_with,
 };
 
@@ -630,13 +630,14 @@ pub fn compile_nobc_fssm_to_spirv(
 }
 
 fn root_block_from_nyrs(rs: &NyrsRootSignature) -> Result<RootBlock, ShaderBridgeError> {
-    const UNSUPPORTED_MSG: &str = "NOBC FSSM user SGPR binding layout unavailable";
     let mut shapes = Vec::with_capacity(rs.parameters.len());
     for param in &rs.parameters {
         let shape = match param {
             RootParamMeta::Constants { dword_count, .. } => {
                 if *dword_count == 0 {
-                    return Err(ShaderBridgeError::Unsupported(UNSUPPORTED_MSG));
+                    return Err(ShaderBridgeError::Unsupported(
+                        "NOBC FSSM user SGPR binding layout unavailable: empty root constants",
+                    ));
                 }
                 RootShape::Constants(*dword_count)
             }
@@ -644,10 +645,11 @@ fn root_block_from_nyrs(rs: &NyrsRootSignature) -> Result<RootBlock, ShaderBridg
                 RootShape::Descriptor
             }
             RootParamMeta::Table { ranges, .. } => {
-                let count = u32::try_from(ranges.len())
-                    .ok()
-                    .filter(|&c| c > 0)
-                    .ok_or(ShaderBridgeError::Unsupported(UNSUPPORTED_MSG))?;
+                let count = u32::try_from(ranges.len()).ok().filter(|&c| c > 0).ok_or(
+                    ShaderBridgeError::Unsupported(
+                        "NOBC FSSM user SGPR binding layout unavailable: empty descriptor table",
+                    ),
+                )?;
                 RootShape::Table(count)
             }
             RootParamMeta::ResourceHeap => RootShape::Heap(HeapKind::Resource),
@@ -663,8 +665,6 @@ fn build_root_layout_and_bindings(
     user_data: &[FssmUserDataEntry],
     root_sig: Option<&NyrsRootSignature>,
 ) -> Result<(RootBlock, Vec<(u8, SgprBinding)>), ShaderBridgeError> {
-    const UNSUPPORTED_MSG: &str = "NOBC FSSM user SGPR binding layout unavailable";
-
     if real_sgpr_reads.is_empty() {
         let root_block = match root_sig {
             Some(rs) => root_block_from_nyrs(rs)?,
@@ -673,7 +673,9 @@ fn build_root_layout_and_bindings(
         return Ok((root_block, Vec::new()));
     }
     if user_data.is_empty() {
-        return Err(ShaderBridgeError::Unsupported(UNSUPPORTED_MSG));
+        return Err(ShaderBridgeError::Unsupported(
+            "NOBC FSSM user SGPR binding layout unavailable: missing user-data table",
+        ));
     }
 
     let mut covered = [false; FIRST_SPECIAL_SGPR as usize];
@@ -684,7 +686,9 @@ fn build_root_layout_and_bindings(
         }
     }
     if real_sgpr_reads.iter().any(|&sgpr| !covered[sgpr as usize]) {
-        return Err(ShaderBridgeError::Unsupported(UNSUPPORTED_MSG));
+        return Err(ShaderBridgeError::Unsupported(
+            "NOBC FSSM user SGPR binding layout unavailable: uncovered SGPR read",
+        ));
     }
 
     let entry_is_read = |entry: &FssmUserDataEntry| -> bool {
@@ -700,7 +704,9 @@ fn build_root_layout_and_bindings(
                 continue;
             }
             let Some(param) = rs.parameters.get(entry.param_index as usize) else {
-                return Err(ShaderBridgeError::Unsupported(UNSUPPORTED_MSG));
+                return Err(ShaderBridgeError::Unsupported(
+                    "NOBC FSSM user SGPR binding layout unavailable: param_index out of bounds",
+                ));
             };
             let field = entry.param_index as usize;
             match param {
@@ -733,8 +739,57 @@ fn build_root_layout_and_bindings(
                         ));
                     }
                 }
+                RootParamMeta::Table { ranges, .. }
+                    if entry.dword_count == 1
+                        && (entry.root_dword_offset as usize) < ranges.len() =>
+                {
+                    bindings.push((
+                        entry.sgpr_start as u8,
+                        SgprBinding::TablePtr32 {
+                            field,
+                            range: entry.root_dword_offset,
+                        },
+                    ));
+                }
+                RootParamMeta::Table { ranges, .. }
+                    if entry.dword_count == 2
+                        && entry.root_dword_offset % 2 == 0
+                        && ((entry.root_dword_offset / 2) as usize) < ranges.len() =>
+                {
+                    let range = entry.root_dword_offset / 2;
+                    bindings.push((
+                        entry.sgpr_start as u8,
+                        SgprBinding::TableLo { field, range },
+                    ));
+                    bindings.push((
+                        (entry.sgpr_start + 1) as u8,
+                        SgprBinding::TableHi { field, range },
+                    ));
+                }
+                RootParamMeta::ResourceHeap | RootParamMeta::SamplerHeap
+                    if entry.root_dword_offset == 0 && entry.dword_count == 1 =>
+                {
+                    bindings.push((
+                        entry.sgpr_start as u8,
+                        SgprBinding::Heap(HeapBinding::Ptr32 { field }),
+                    ));
+                }
+                RootParamMeta::ResourceHeap | RootParamMeta::SamplerHeap
+                    if entry.root_dword_offset == 0 && entry.dword_count == 2 =>
+                {
+                    bindings.push((
+                        entry.sgpr_start as u8,
+                        SgprBinding::Heap(HeapBinding::Lo { field }),
+                    ));
+                    bindings.push((
+                        (entry.sgpr_start + 1) as u8,
+                        SgprBinding::Heap(HeapBinding::Hi { field }),
+                    ));
+                }
                 _ => {
-                    return Err(ShaderBridgeError::Unsupported(UNSUPPORTED_MSG));
+                    return Err(ShaderBridgeError::Unsupported(
+                        "NOBC FSSM user SGPR binding layout unavailable: unsupported parameter entry shape",
+                    ));
                 }
             }
         }
