@@ -117,6 +117,42 @@ fn build_dxil_with_fssm(stage_kind: u16, isa_words: &[u32], xdat_prefix: &[u8]) 
     build_nobc_dxil_chunk(stage_kind, 6, 0, &tail)
 }
 
+fn build_pre_bitcode_nobc_dxil_chunk(
+    stage_kind: u16,
+    major: u8,
+    minor: u8,
+    pre_bitcode: &[u8],
+) -> Vec<u8> {
+    let program_version =
+        (u32::from(stage_kind) << 16) | (u32::from(major) << 4) | u32::from(minor);
+    let bitcode_offset = (16usize + pre_bitcode.len()) as u32;
+    let bitcode_size: u32 = NOBC_MAGIC.len() as u32;
+    let total_len = 24 + pre_bitcode.len() + NOBC_MAGIC.len();
+    let mut out = Vec::with_capacity(total_len);
+    out.extend_from_slice(&program_version.to_le_bytes());
+    out.extend_from_slice(&((total_len.div_ceil(4)) as u32).to_le_bytes());
+    out.extend_from_slice(b"DXIL");
+    out.extend_from_slice(&0x0001_0000u32.to_le_bytes());
+    out.extend_from_slice(&bitcode_offset.to_le_bytes());
+    out.extend_from_slice(&bitcode_size.to_le_bytes());
+    out.extend_from_slice(pre_bitcode);
+    out.extend_from_slice(&NOBC_MAGIC);
+    out
+}
+
+fn build_pre_bitcode_dxil_with_fssm(
+    stage_kind: u16,
+    isa_words: &[u32],
+    xdat_prefix: &[u8],
+) -> Vec<u8> {
+    let fssm = build_fssm_image(isa_words, 3);
+    let comp = zlib_compress(&fssm);
+    let mut pre = Vec::with_capacity(xdat_prefix.len() + XBCH_HEADER_BYTES + comp.len());
+    pre.extend_from_slice(xdat_prefix);
+    pre.extend_from_slice(&build_xbch_envelope(XBCH_VERSION, &comp, fssm.len() as u32));
+    build_pre_bitcode_nobc_dxil_chunk(stage_kind, 6, 0, &pre)
+}
+
 fn build_sig1_chunk(elements: &[(&str, u32, u32, u32, u32, u8)]) -> Vec<u8> {
     let stride = 32usize;
     let mut payload = vec![0u8; 8 + elements.len() * stride];
@@ -720,4 +756,127 @@ fn compile_fails_closed_on_stage_mismatch_compute_and_unmapped_inputs() {
         ),
         "unexpected error for v_movrels_b32: {err:?}"
     );
+}
+
+#[test]
+fn pre_bitcode_xbch_layout_unpacks_compiles_and_reports_telemetry() {
+    let xdat_prefix = b"XDAT\x03\x00\x00\x00\x10\x00\x00\x00\x00\x00\x00\x00";
+    let vs_isa = minimal_vs_isa();
+    let vs_dxil = build_pre_bitcode_dxil_with_fssm(1, &vs_isa, xdat_prefix);
+
+    // Confirm bitcode_offset > 16, bitcode_size == 4, and b"NOBC" is the final 4 bytes.
+    let bitcode_offset = u32::from_le_bytes(vs_dxil[16..20].try_into().unwrap()) as usize;
+    let bitcode_size = u32::from_le_bytes(vs_dxil[20..24].try_into().unwrap()) as usize;
+    let bitcode_start = 8 + bitcode_offset;
+    assert!(bitcode_offset > 16);
+    assert_eq!(bitcode_size, NOBC_MAGIC.len());
+    assert_eq!(bitcode_start + NOBC_MAGIC.len(), vs_dxil.len());
+    assert!(vs_dxil.ends_with(&NOBC_MAGIC));
+
+    assert!(is_nobc_dxil(&vs_dxil));
+    assert!(has_xbch_tail(&vs_dxil));
+
+    let unpacked = unpack_nobc_fssm(&vs_dxil).expect("unpack pre-bitcode VS");
+    assert_eq!(unpacked.stage, Some(ShaderStage::Vertex));
+    assert_eq!(unpacked.xbch_version, XBCH_VERSION);
+    assert_eq!(unpacked.fssm_version, FSSM_VERSION);
+    assert_eq!(unpacked.isa.len(), (vs_isa.len() - 2) * 4);
+    assert!(unpacked.isa.ends_with(&S_ENDPGM.to_le_bytes()));
+
+    let vs_isg = build_sig1_chunk(&[("SV_VertexID", 0, 6, 1, 0, 0x1)]);
+    let vs_osg = build_sig1_chunk(&[
+        ("SV_Position", 0, 1, 3, 0, 0xF),
+        ("TEXCOORD", 0, 0, 3, 1, 0x1),
+    ]);
+    let vs_dxbc = build_dxbc_container(&[
+        (b"ISG1", &vs_isg),
+        (b"OSG1", &vs_osg),
+        (b"DXIL", &vs_dxil),
+        (b"PRIV", b"synthetic-pre-vs"),
+    ]);
+
+    let ps_isg = build_sig1_chunk(&[("TEXCOORD", 0, 0, 3, 0, 0x3)]);
+    let ps_osg = build_sig1_chunk(&[("SV_Target", 0, 0, 3, 0, 0xF)]);
+    let ps_dxil = build_pre_bitcode_dxil_with_fssm(0, &minimal_ps_isa(), xdat_prefix);
+    assert!(ps_dxil.ends_with(&NOBC_MAGIC));
+    assert!(has_xbch_tail(&ps_dxil));
+    let ps_dxbc =
+        build_dxbc_container(&[(b"ISG1", &ps_isg), (b"OSG1", &ps_osg), (b"DXIL", &ps_dxil)]);
+
+    let vs_container = parse_dxbc_container(&vs_dxbc).expect("parse VS DXBC");
+    let vs_spv = compile_nobc_fssm_to_spirv(&vs_container, &vs_dxil, ShaderStage::Vertex, None)
+        .expect("compile pre-bitcode VS");
+    assert_eq!(vs_spv[0], SPIRV_MAGIC);
+    assert_eq!(validate_with_spirv_val(&vs_spv), None, "pre VS spirv-val");
+
+    let ps_container = parse_dxbc_container(&ps_dxbc).expect("parse PS DXBC");
+    let ps_spv = compile_nobc_fssm_to_spirv(&ps_container, &ps_dxil, ShaderStage::Fragment, None)
+        .expect("compile pre-bitcode PS");
+    assert_eq!(ps_spv[0], SPIRV_MAGIC);
+    assert_eq!(validate_with_spirv_val(&ps_spv), None, "pre PS spirv-val");
+
+    // Pre-bitcode valid FSSM that fails closed because it reads user SGPRs s0, s1.
+    let sgpr_isa = [sop2(0, 2, 0, 1), vop1(1, 0, 2), S_ENDPGM];
+    let sgpr_dxil = build_pre_bitcode_dxil_with_fssm(0, &sgpr_isa, xdat_prefix);
+    let sgpr_dxbc = build_dxbc_container(&[(b"DXIL", &sgpr_dxil)]);
+
+    let mut scanner = DxilScanner::new(DxilScanOptions {
+        max_containers: None,
+        spirv_val_requested: true,
+    });
+    scanner.set_spirv_val_available(true);
+    let mut validator = |words: &[u32]| validate_with_spirv_val(words).map(|_| "invalid_spv");
+    for c in [&vs_dxbc, &ps_dxbc, &sgpr_dxbc] {
+        scanner.scan_container_with_validator(c, &mut validator);
+    }
+    let sum = scanner.finish();
+
+    assert_eq!(sum.compile_outcomes_unique.stripped_nobc, 3);
+    assert_eq!(sum.nobc_fssm.unpacked_unique, 3);
+    assert_eq!(sum.nobc_fssm.compiled_ok_unique, 2);
+    assert_eq!(sum.nobc_fssm.compiled_failed_unique, 1);
+    assert_eq!(sum.nobc_fssm.spirv_val_passed_unique, 2);
+    assert_eq!(sum.nobc_fssm.spirv_val_failed_unique, 0);
+}
+
+#[test]
+fn pre_bitcode_xbch_rejects_stream_crossing_nobc_boundary_and_short_offset() {
+    let fssm = build_fssm_image(&minimal_ps_isa(), 1);
+    let comp = zlib_compress(&fssm);
+
+    // Claim compressed_size extends 4 bytes past bitcode_start into the trailing b"NOBC" sentinel.
+    let mut env = build_xbch_envelope(XBCH_VERSION, &comp, fssm.len() as u32);
+    let overstated_size = (comp.len() + NOBC_MAGIC.len()) as u32;
+    env[0x08..0x0C].copy_from_slice(&overstated_size.to_le_bytes());
+
+    let mut pre = b"XDAT\x00\x00\x00\x00".to_vec();
+    pre.extend_from_slice(&env);
+    let crossing_dxil = build_pre_bitcode_nobc_dxil_chunk(0, 6, 0, &pre);
+    assert!(is_nobc_dxil(&crossing_dxil));
+    assert!(has_xbch_tail(&crossing_dxil));
+    assert!(matches!(
+        unpack_nobc_fssm(&crossing_dxil),
+        Err(ShaderBridgeError::Malformed(
+            "truncated XBCH compressed stream"
+        ))
+    ));
+
+    // bitcode_start < 24 overlaps the DxilProgramHeader -> fail closed.
+    let mut overlapping = vec![0u8; 24];
+    overlapping[0..4].copy_from_slice(&0x0000_0060u32.to_le_bytes());
+    overlapping[4..8].copy_from_slice(&6u32.to_le_bytes());
+    overlapping[8..12].copy_from_slice(b"DXIL");
+    overlapping[12..16].copy_from_slice(&NOBC_MAGIC); // dxil_version bytes hold b"NOBC"
+    overlapping[16..20].copy_from_slice(&4u32.to_le_bytes()); // bitcode_start = 8 + 4 = 12 < 24
+    overlapping[20..24].copy_from_slice(&4u32.to_le_bytes()); // bitcode_size = 4 -> bc_end = 16
+    // Put a valid XBCH envelope after byte 24 to prove we still fail closed on bad offset.
+    overlapping.extend_from_slice(&build_xbch_envelope(XBCH_VERSION, &comp, fssm.len() as u32));
+    assert!(is_nobc_dxil(&overlapping));
+    assert!(!has_xbch_tail(&overlapping));
+    assert!(matches!(
+        unpack_nobc_fssm(&overlapping),
+        Err(ShaderBridgeError::Malformed(
+            "NOBC bitcode overlaps DXIL program header"
+        ))
+    ));
 }

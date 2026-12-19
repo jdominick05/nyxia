@@ -5,7 +5,13 @@
 //! - Standard DXBC container with `ISG1`/`OSG1` signatures, optional `PRIV`, and a `DXIL` chunk.
 //! - Inside the `DXIL` chunk, the `DxilProgramHeader`-addressed bitcode payload starts with
 //!   the 4-byte `b"NOBC"` sentinel (`0x4342_4F4E`).
-//! - Following `b"NOBC"` is an `XBCH` v3 envelope (optionally preceded by a table header):
+//! - An `XBCH` v3 envelope (optionally preceded by an `XDAT`-style header/table) may reside in
+//!   either of two bounded regions:
+//!   - **Pre-bitcode extension region** (`&dxil_bytes[24..bitcode_start]` when
+//!     `bitcode_start > 24`, i.e., `DxilProgramHeader.bitcode_offset > 16`), immediately before
+//!     the `b"NOBC"` sentinel (allowing zero bytes after `b"NOBC"`).
+//!   - **Post-`NOBC` tail** (`&dxil_bytes[bitcode_start + 4..]`), immediately after `b"NOBC"`.
+//! - `XBCH` v3 envelope fields:
 //!   - `+0x00`: `b"XBCH"` magic (4 bytes)
 //!   - `+0x04`: version (`3`, `u32` LE)
 //!   - `+0x08`: `compressed_size` (`u32` LE)
@@ -70,6 +76,9 @@ pub const S_ENDPGM: u32 = 0xBF81_0000;
 /// GFX10.3 `s_code_end` instruction padding encoding.
 pub const S_CODE_END: u32 = 0xBF9F_0000;
 
+/// Fixed byte length of the `DxilProgramHeader` preceding extension/bitcode bytes.
+const DXIL_PROGRAM_HEADER_BYTES: usize = 24;
+
 /// First non-general-purpose scalar operand code (`vcc_lo`).
 const FIRST_SPECIAL_SGPR: u8 = 106;
 
@@ -107,28 +116,50 @@ pub fn is_nobc_dxil(dxil_bytes: &[u8]) -> bool {
         .is_ok_and(|(_, bitcode)| bitcode.starts_with(&NOBC_MAGIC))
 }
 
-/// Returns `true` if `dxil_bytes` is a stripped `NOBC` chunk whose tail after
-/// the `b"NOBC"` sentinel contains an `b"XBCH"` magic marker.
+fn contains_xbch_magic(region: &[u8]) -> bool {
+    region.windows(XBCH_MAGIC.len()).any(|w| w == XBCH_MAGIC)
+}
+
+/// Validate a stripped `NOBC` `DXIL` chunk and return `(stage, [pre_bitcode, post_nobc])`.
+fn xbch_candidate_regions(
+    dxil_bytes: &[u8],
+) -> Result<(Option<ShaderStage>, [&[u8]; 2]), ShaderBridgeError> {
+    let (raw_hdr, bitcode) = parse_dxil_program_header_raw(dxil_bytes)?;
+    if !bitcode.starts_with(&NOBC_MAGIC) {
+        return Err(ShaderBridgeError::Malformed(
+            "DXIL bitcode missing NOBC sentinel",
+        ));
+    }
+    let bitcode_start = 8usize
+        .checked_add(raw_hdr.bitcode_offset as usize)
+        .ok_or(ShaderBridgeError::Malformed("NOBC bitcode offset overflow"))?;
+    if bitcode_start < DXIL_PROGRAM_HEADER_BYTES {
+        return Err(ShaderBridgeError::Malformed(
+            "NOBC bitcode overlaps DXIL program header",
+        ));
+    }
+    let tail_start = bitcode_start
+        .checked_add(NOBC_MAGIC.len())
+        .ok_or(ShaderBridgeError::Malformed("NOBC tail offset overflow"))?;
+    if tail_start > dxil_bytes.len() {
+        return Err(ShaderBridgeError::Malformed("truncated NOBC DXIL tail"));
+    }
+    let pre_bitcode = if bitcode_start > DXIL_PROGRAM_HEADER_BYTES {
+        &dxil_bytes[DXIL_PROGRAM_HEADER_BYTES..bitcode_start]
+    } else {
+        &[]
+    };
+    let post_nobc = &dxil_bytes[tail_start..];
+    Ok((raw_hdr.stage, [pre_bitcode, post_nobc]))
+}
+
+/// Returns `true` if `dxil_bytes` is a stripped `NOBC` chunk containing an
+/// `b"XBCH"` magic marker in either its pre-bitcode extension region
+/// (`24..bitcode_start`) or its post-`NOBC` tail (`bitcode_start + 4..`).
 #[must_use]
 pub fn has_xbch_tail(dxil_bytes: &[u8]) -> bool {
-    let Ok((raw_hdr, bitcode)) = parse_dxil_program_header_raw(dxil_bytes) else {
-        return false;
-    };
-    if !bitcode.starts_with(&NOBC_MAGIC) {
-        return false;
-    }
-    let Some(tail_start) = 8usize
-        .checked_add(raw_hdr.bitcode_offset as usize)
-        .and_then(|s| s.checked_add(NOBC_MAGIC.len()))
-    else {
-        return false;
-    };
-    if tail_start > dxil_bytes.len() {
-        return false;
-    }
-    dxil_bytes[tail_start..]
-        .windows(XBCH_MAGIC.len())
-        .any(|w| w == XBCH_MAGIC)
+    xbch_candidate_regions(dxil_bytes)
+        .is_ok_and(|(_, regions)| regions.into_iter().any(contains_xbch_magic))
 }
 
 /// Unpack a stripped `NOBC` `DXIL` chunk using the default 16 MiB decompression cap.
@@ -142,25 +173,17 @@ pub fn unpack_nobc_fssm_with_limit(
     dxil_bytes: &[u8],
     max_uncompressed: usize,
 ) -> Result<UnpackedFssm, ShaderBridgeError> {
-    let (raw_hdr, bitcode) = parse_dxil_program_header_raw(dxil_bytes)?;
-    if !bitcode.starts_with(&NOBC_MAGIC) {
-        return Err(ShaderBridgeError::Malformed(
-            "DXIL bitcode missing NOBC sentinel",
-        ));
-    }
-    let tail_start = 8usize
-        .checked_add(raw_hdr.bitcode_offset as usize)
-        .and_then(|s| s.checked_add(NOBC_MAGIC.len()))
-        .ok_or(ShaderBridgeError::Malformed("NOBC tail offset overflow"))?;
-    if tail_start > dxil_bytes.len() {
-        return Err(ShaderBridgeError::Malformed("truncated NOBC DXIL tail"));
-    }
-    let tail = &dxil_bytes[tail_start..];
-    let (xbch_version, raw) = unpack_xbch_zlib(tail, max_uncompressed)?;
+    let (stage, regions) = xbch_candidate_regions(dxil_bytes)?;
+    // Prefer the pre-bitcode extension region when present, then fall back to the
+    // post-NOBC tail, keeping decompression strictly bounded to the matched region.
+    let region = regions.into_iter().find(|r| contains_xbch_magic(r)).ok_or(
+        ShaderBridgeError::Malformed("NOBC DXIL chunk missing XBCH header"),
+    )?;
+    let (xbch_version, raw) = unpack_xbch_zlib(region, max_uncompressed)?;
     let parsed = parse_fssm_image(&raw)?;
 
     Ok(UnpackedFssm {
-        stage: raw_hdr.stage,
+        stage,
         xbch_version,
         fssm_version: parsed.version,
         body_len: parsed.body_len,
