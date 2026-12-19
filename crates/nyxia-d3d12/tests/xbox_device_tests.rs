@@ -817,8 +817,8 @@ fn device_vtable_raw_slot_dispatch() {
     // All HRESULT E_NOTIMPL slots return E_NOTIMPL with sentinel and null args.
     type HrSlotFn = unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> HRESULT;
     let notimpl_slots = [
-        30usize, 31, 32, 33, 34, 35, 39, 40, 41, 44, 45, 46, 47, 49, 50, 51, 52, 53, 54, 55, 57,
-        59, 60, 61, 62, 65, 66, 67, 69, 70, 74, 75, 76, 77,
+        30usize, 31, 32, 33, 39, 40, 41, 44, 45, 46, 47, 49, 50, 51, 52, 53, 55, 57, 59, 60, 61,
+        62, 65, 66, 67, 74, 75,
     ];
     for slot in notimpl_slots {
         let f = slot_fn!(vtbl, slot, HrSlotFn);
@@ -834,6 +834,10 @@ fn device_vtable_raw_slot_dispatch() {
         );
     }
     assert!(notimpl_slots.contains(&30));
+    // Slots 34, 35, 54, 69, 70, 76, 77 have dedicated tests in `public_d3d12_gaps_tests.rs`.
+    for implemented_slot in [34usize, 35, 54, 69, 70, 76, 77] {
+        assert!(!notimpl_slots.contains(&implemented_slot));
+    }
     // Slot 73 (`CreateShaderCacheSession`) has dedicated tests in `shader_cache_tests.rs`.
     assert!(!notimpl_slots.contains(&73));
     // Slots 78/79 have dedicated origin-aware handler tests in `device_78_79_tests.rs`.

@@ -1036,12 +1036,27 @@ fn slot127_binding_origin_preserves_slot133_slot76_and_feature_reporting() {
                     );
                 }
             }
-            // Public slot 76 remains the E_NOTIMPL stub on Xbox origin and never dereferences.
+            // Public slot 76 is implemented and rejects unregistered `this` with E_INVALIDARG
+            // without dereferencing any sentinel arguments.
             let slot76 = unsafe { (*dev.vtbl).create_committed_resource3 };
             assert_eq!(unsafe { *vtbl.add(76) }, slot76 as usize);
             assert_eq!(
-                unsafe { slot76(0xDEAD_BEEFusize as *mut c_void, 1, 2, 3) },
-                E_NOTIMPL
+                unsafe {
+                    slot76(
+                        0xDEAD_BEEFusize as *mut c_void,
+                        std::ptr::null(),
+                        0,
+                        std::ptr::null(),
+                        0,
+                        std::ptr::null(),
+                        std::ptr::null_mut(),
+                        0,
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        std::ptr::null_mut(),
+                    )
+                },
+                E_INVALIDARG
             );
 
             let mut opts7 = D3D12_FEATURE_DATA_D3D12_OPTIONS7::default();
@@ -1102,8 +1117,22 @@ fn slot127_binding_origin_preserves_slot133_slot76_and_feature_reporting() {
             let slot76 = unsafe { (*dev.vtbl).create_committed_resource3 };
             assert_eq!(unsafe { *vtbl.add(76) }, slot76 as usize);
             assert_eq!(
-                unsafe { slot76(0xDEAD_BEEFusize as *mut c_void, 1, 2, 3) },
-                E_NOTIMPL
+                unsafe {
+                    slot76(
+                        0xDEAD_BEEFusize as *mut c_void,
+                        std::ptr::null(),
+                        0,
+                        std::ptr::null(),
+                        0,
+                        std::ptr::null(),
+                        std::ptr::null_mut(),
+                        0,
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        std::ptr::null_mut(),
+                    )
+                },
+                E_INVALIDARG
             );
 
             let mut opts7 = D3D12_FEATURE_DATA_D3D12_OPTIONS7::default();
@@ -2400,8 +2429,22 @@ fn slot127_console_flags_origin_and_public_slot_boundaries_unchanged() {
 
         let slot76 = unsafe { (*dev.vtbl).create_committed_resource3 };
         assert_eq!(
-            unsafe { slot76(0xDEAD_BEEFusize as *mut c_void, 1, 2, 3) },
-            E_NOTIMPL
+            unsafe {
+                slot76(
+                    0xDEAD_BEEFusize as *mut c_void,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                )
+            },
+            E_INVALIDARG
         );
     });
 
@@ -2411,8 +2454,22 @@ fn slot127_console_flags_origin_and_public_slot_boundaries_unchanged() {
         assert_eq!(dev.state.device_origin, DeviceOrigin::Xbox);
         let slot76 = unsafe { (*dev.vtbl).create_committed_resource3 };
         assert_eq!(
-            unsafe { slot76(0xDEAD_BEEFusize as *mut c_void, 1, 2, 3) },
-            E_NOTIMPL
+            unsafe {
+                slot76(
+                    0xDEAD_BEEFusize as *mut c_void,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                )
+            },
+            E_INVALIDARG
         );
         assert!(xbox_host.created_textures.lock().unwrap().is_empty());
         assert!(xbox_host.created_buffers.lock().unwrap().is_empty());
