@@ -202,3 +202,212 @@ fn win32_application_lifecycle_and_shell32_argv() {
     assert_eq!(msg.message, WM_QUIT);
     assert_eq!(win64_destroy_window(hwnd), 1);
 }
+
+unsafe extern "win64" fn def_paint_wnd_proc(
+    hwnd: isize,
+    msg: u32,
+    wparam: usize,
+    lparam: isize,
+) -> isize {
+    match msg {
+        WM_CREATE => {
+            // SAFETY: `CreateWindowExW` passes a valid `CREATESTRUCTW` pointer as `lParam`.
+            let cs = unsafe { &*(lparam as *const CREATESTRUCTW) };
+            win64_set_window_long_ptr_w(hwnd, GWLP_USERDATA, cs.lp_create_params as isize);
+            0
+        }
+        WM_PAINT => {
+            let ptr = win64_get_window_long_ptr_w(hwnd, GWLP_USERDATA) as *const AtomicUsize;
+            assert!(!ptr.is_null());
+            // SAFETY: `ptr` points to our live `AtomicUsize`.
+            unsafe { (*ptr).fetch_add(1, Ordering::Relaxed) };
+            win64_def_window_proc_w(hwnd, msg, wparam, lparam)
+        }
+        _ => win64_def_window_proc_w(hwnd, msg, wparam, lparam),
+    }
+}
+
+#[test]
+fn def_window_proc_validates_wm_paint_and_exits_loop() {
+    let dir = std::env::temp_dir().join(format!(
+        "nyxia-win32-defwndproc-paint-{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let vfs = Arc::new(LooseDirVfs::open(&dir).unwrap());
+    let ctx = KernelContext::new(vfs, default_memory().into(), default_clock().into());
+    let _scope = KernelContext::enter(&ctx);
+
+    let class_name = utf16z("DefPaintClass");
+    let title = utf16z("DefPaintWindow");
+    let wcx = WNDCLASSEXW {
+        cb_size: std::mem::size_of::<WNDCLASSEXW>() as u32,
+        style: 0,
+        lpfn_wnd_proc: def_paint_wnd_proc as *const () as usize,
+        cb_cls_extra: 0,
+        cb_wnd_extra: 0,
+        h_instance: 0x14000_0000,
+        h_icon: 0,
+        h_cursor: 0,
+        hbr_background: 0,
+        lpsz_menu_name: std::ptr::null(),
+        lpsz_class_name: class_name.as_ptr(),
+        h_icon_sm: 0,
+    };
+    assert_ne!(unsafe { win64_register_class_ex_w(&wcx) }, 0);
+
+    let paint_count = Box::new(AtomicUsize::new(0));
+    let count_ptr = (&*paint_count as *const AtomicUsize) as *mut c_void;
+    let hwnd = unsafe {
+        win64_create_window_ex_w(
+            0,
+            class_name.as_ptr(),
+            title.as_ptr(),
+            WS_OVERLAPPEDWINDOW,
+            0,
+            0,
+            640,
+            480,
+            0,
+            0,
+            0x14000_0000,
+            count_ptr,
+        )
+    };
+    assert_ne!(hwnd, 0);
+    win64_show_window(hwnd, 1);
+
+    // Null hwnd must not clear other windows' pending paint state.
+    assert_eq!(win64_def_window_proc_w(0, WM_PAINT, 0, 0), 0);
+
+    let mut msg = MSG::default();
+    let mut iterations = 0;
+    while unsafe { win64_peek_message_w(&mut msg, 0, 0, 0, PM_REMOVE) } != 0 {
+        iterations += 1;
+        assert_eq!(msg.message, WM_PAINT);
+        assert!(iterations <= 4, "WM_PAINT pump did not terminate");
+        win64_translate_message(&msg);
+        unsafe { win64_dispatch_message_w(&msg) };
+    }
+    assert_eq!(iterations, 1);
+    assert_eq!(paint_count.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        unsafe { win64_peek_message_w(&mut msg, 0, 0, 0, PM_REMOVE) },
+        0
+    );
+
+    // InvalidateRect re-arms WM_PAINT and DefWindowProc validates it once more.
+    assert_eq!(win64_invalidate_rect(hwnd, std::ptr::null(), 0), 1);
+    let mut rearm_iterations = 0;
+    while unsafe { win64_peek_message_w(&mut msg, 0, 0, 0, PM_REMOVE) } != 0 {
+        rearm_iterations += 1;
+        assert_eq!(msg.message, WM_PAINT);
+        assert!(
+            rearm_iterations <= 4,
+            "re-armed WM_PAINT pump did not terminate"
+        );
+        win64_translate_message(&msg);
+        unsafe { win64_dispatch_message_w(&msg) };
+    }
+    assert_eq!(rearm_iterations, 1);
+    assert_eq!(paint_count.load(Ordering::Relaxed), 2);
+    assert_eq!(
+        unsafe { win64_peek_message_w(&mut msg, 0, 0, 0, PM_REMOVE) },
+        0
+    );
+    assert_eq!(win64_destroy_window(hwnd), 1);
+}
+
+#[test]
+fn dispatch_message_without_wndproc_validates_wm_paint() {
+    let dir = std::env::temp_dir().join(format!(
+        "nyxia-win32-no-wndproc-paint-{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let vfs = Arc::new(LooseDirVfs::open(&dir).unwrap());
+    let ctx = KernelContext::new(vfs, default_memory().into(), default_clock().into());
+    let _scope = KernelContext::enter(&ctx);
+
+    let class_name = utf16z("NoWndProcClass");
+    let title = utf16z("NoWndProcWindow");
+    let wcx = WNDCLASSEXW {
+        cb_size: std::mem::size_of::<WNDCLASSEXW>() as u32,
+        style: 0,
+        lpfn_wnd_proc: 0,
+        cb_cls_extra: 0,
+        cb_wnd_extra: 0,
+        h_instance: 0x14000_0000,
+        h_icon: 0,
+        h_cursor: 0,
+        hbr_background: 0,
+        lpsz_menu_name: std::ptr::null(),
+        lpsz_class_name: class_name.as_ptr(),
+        h_icon_sm: 0,
+    };
+    assert_ne!(unsafe { win64_register_class_ex_w(&wcx) }, 0);
+
+    let hwnd = unsafe {
+        win64_create_window_ex_w(
+            0,
+            class_name.as_ptr(),
+            title.as_ptr(),
+            WS_OVERLAPPEDWINDOW,
+            0,
+            0,
+            640,
+            480,
+            0,
+            0,
+            0x14000_0000,
+            std::ptr::null_mut(),
+        )
+    };
+    assert_ne!(hwnd, 0);
+    win64_show_window(hwnd, 1);
+
+    // Null hwnd must not clear other windows' pending paint state.
+    let null_paint = MSG {
+        hwnd: 0,
+        message: WM_PAINT,
+        ..MSG::default()
+    };
+    assert_eq!(unsafe { win64_dispatch_message_w(&null_paint) }, 0);
+
+    let mut msg = MSG::default();
+    let mut iterations = 0;
+    while unsafe { win64_peek_message_w(&mut msg, 0, 0, 0, PM_REMOVE) } != 0 {
+        iterations += 1;
+        assert_eq!(msg.message, WM_PAINT);
+        assert!(
+            iterations <= 4,
+            "no-wndproc WM_PAINT pump did not terminate"
+        );
+        win64_translate_message(&msg);
+        assert_eq!(unsafe { win64_dispatch_message_w(&msg) }, 0);
+    }
+    assert_eq!(iterations, 1);
+    assert_eq!(
+        unsafe { win64_peek_message_w(&mut msg, 0, 0, 0, PM_REMOVE) },
+        0
+    );
+
+    assert_eq!(win64_invalidate_rect(hwnd, std::ptr::null(), 0), 1);
+    let mut rearm_iterations = 0;
+    while unsafe { win64_peek_message_w(&mut msg, 0, 0, 0, PM_REMOVE) } != 0 {
+        rearm_iterations += 1;
+        assert_eq!(msg.message, WM_PAINT);
+        assert!(
+            rearm_iterations <= 4,
+            "re-armed no-wndproc WM_PAINT pump did not terminate"
+        );
+        win64_translate_message(&msg);
+        assert_eq!(unsafe { win64_dispatch_message_w(&msg) }, 0);
+    }
+    assert_eq!(rearm_iterations, 1);
+    assert_eq!(
+        unsafe { win64_peek_message_w(&mut msg, 0, 0, 0, PM_REMOVE) },
+        0
+    );
+    assert_eq!(win64_destroy_window(hwnd), 1);
+}

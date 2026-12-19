@@ -895,18 +895,23 @@ pub unsafe extern "win64" fn win64_dispatch_message_w(lp_msg: *const MSG) -> isi
         let _exec_scope = crate::tls_bridge::GuestTlsExecScope::enter();
         unsafe { proc(msg.hwnd, msg.message, msg.wparam, msg.lparam) }
     } else {
+        if msg.message == WM_PAINT && msg.hwnd != 0 {
+            win64_validate_rect(msg.hwnd, std::ptr::null());
+        }
         0
     }
 }
 
 /// Win64 ABI thunk for `user32.dll!DefWindowProcW`.
 pub extern "win64" fn win64_def_window_proc_w(
-    _hwnd: isize,
+    hwnd: isize,
     msg: u32,
     _wparam: usize,
     _lparam: isize,
 ) -> isize {
-    if msg == WM_DESTROY {
+    if msg == WM_PAINT && hwnd != 0 {
+        win64_validate_rect(hwnd, std::ptr::null());
+    } else if msg == WM_DESTROY {
         win64_post_quit_message(0);
     }
     0
