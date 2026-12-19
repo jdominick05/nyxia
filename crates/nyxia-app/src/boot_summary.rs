@@ -116,6 +116,25 @@ pub(crate) struct BootD3d12Summary {
     pub(crate) trace_enabled: bool,
 }
 
+/// GPU execution milestone counters captured during a boot probe.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct BootGpuMilestonesSummary {
+    /// Number of compute pipeline state objects created successfully.
+    pub(crate) successful_compute_psos: u64,
+    /// Number of graphics pipeline state objects created successfully.
+    pub(crate) successful_graphics_psos: u64,
+    /// Number of recorded compute dispatches that succeeded on the host command list.
+    pub(crate) compute_dispatches: u64,
+    /// Number of recorded draw and indexed-draw calls that succeeded on the host command list.
+    pub(crate) draw_calls: u64,
+    /// Number of non-empty `ExecuteCommandLists` submissions attempted on the host queue.
+    pub(crate) command_list_submissions: u64,
+    /// Host-accepted submissions (`HostGpu::submit` returned `Ok(())`), not yet fence-retired.
+    pub(crate) completed_gpu_submissions: u64,
+    /// Frames presented via `IDXGISwapChain3::Present`/`Present1` or `CommandQueueState::present_resource`.
+    pub(crate) presented_frames: u64,
+}
+
 /// Deterministic, privacy-safe summary written by `--probe-summary-json <PATH>` (schema v1).
 ///
 /// Field declaration order is the JSON serialization order. The summary intentionally contains
@@ -154,6 +173,9 @@ pub(crate) struct BootProbeSummary {
     /// Pixel dimensions `[width, height]` of the dumped first frame, or `null` if none was dumped.
     #[serde(default)]
     pub(crate) first_frame_dimensions: Option<[u32; 2]>,
+    /// GPU execution milestone counters observed during the probe.
+    #[serde(default)]
+    pub(crate) gpu_milestones: BootGpuMilestonesSummary,
 }
 
 impl BootProbeSummary {
@@ -185,6 +207,7 @@ impl BootProbeSummary {
             frames_presented: 0,
             first_frame_dumped: false,
             first_frame_dimensions: None,
+            gpu_milestones: BootGpuMilestonesSummary::default(),
         }
     }
 }
@@ -439,6 +462,7 @@ mod tests {
             frames_presented: 0,
             first_frame_dumped: false,
             first_frame_dimensions: None,
+            gpu_milestones: BootGpuMilestonesSummary::default(),
         }
     }
 
@@ -522,6 +546,13 @@ mod tests {
             assert_eq!(value["frames_presented"], 0);
             assert_eq!(value["first_frame_dumped"], false);
             assert!(value["first_frame_dimensions"].is_null());
+            assert_eq!(value["gpu_milestones"]["successful_compute_psos"], 0);
+            assert_eq!(value["gpu_milestones"]["successful_graphics_psos"], 0);
+            assert_eq!(value["gpu_milestones"]["compute_dispatches"], 0);
+            assert_eq!(value["gpu_milestones"]["draw_calls"], 0);
+            assert_eq!(value["gpu_milestones"]["command_list_submissions"], 0);
+            assert_eq!(value["gpu_milestones"]["completed_gpu_submissions"], 0);
+            assert_eq!(value["gpu_milestones"]["presented_frames"], 0);
             assert_eq!(
                 sorted_object_keys(&value),
                 vec![
@@ -533,12 +564,25 @@ mod tests {
                     "first_frame_dimensions",
                     "first_frame_dumped",
                     "frames_presented",
+                    "gpu_milestones",
                     "gpu_runtime",
                     "hle",
                     "schema_version",
                     "stage",
                     "status",
                     "timeout_ms",
+                ]
+            );
+            assert_eq!(
+                sorted_object_keys(&value["gpu_milestones"]),
+                vec![
+                    "command_list_submissions",
+                    "completed_gpu_submissions",
+                    "compute_dispatches",
+                    "draw_calls",
+                    "presented_frames",
+                    "successful_compute_psos",
+                    "successful_graphics_psos",
                 ]
             );
             assert_eq!(
@@ -573,6 +617,13 @@ mod tests {
         assert_eq!(err_value["frames_presented"], 0);
         assert_eq!(err_value["first_frame_dumped"], false);
         assert!(err_value["first_frame_dimensions"].is_null());
+        assert_eq!(err_value["gpu_milestones"]["successful_compute_psos"], 0);
+        assert_eq!(err_value["gpu_milestones"]["successful_graphics_psos"], 0);
+        assert_eq!(err_value["gpu_milestones"]["compute_dispatches"], 0);
+        assert_eq!(err_value["gpu_milestones"]["draw_calls"], 0);
+        assert_eq!(err_value["gpu_milestones"]["command_list_submissions"], 0);
+        assert_eq!(err_value["gpu_milestones"]["completed_gpu_submissions"], 0);
+        assert_eq!(err_value["gpu_milestones"]["presented_frames"], 0);
 
         // Legacy v1 JSON lacking the three additive frame fields still deserializes cleanly.
         let legacy_json = r#"{
@@ -602,6 +653,7 @@ mod tests {
         assert_eq!(legacy.frames_presented, 0);
         assert!(!legacy.first_frame_dumped);
         assert_eq!(legacy.first_frame_dimensions, None);
+        assert_eq!(legacy.gpu_milestones, BootGpuMilestonesSummary::default());
 
         // All GPU runtime enum tokens serialize exactly.
         for (kind, token) in [
@@ -637,6 +689,7 @@ mod tests {
             "frames_presented",
             "first_frame_dumped",
             "first_frame_dimensions",
+            "gpu_milestones",
         ]
         .iter()
         .map(|key| fixed.find(&format!("  \"{key}\":")).unwrap())

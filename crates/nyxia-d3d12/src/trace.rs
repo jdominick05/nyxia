@@ -1194,6 +1194,327 @@ pub fn trace_heap_get_gpu_handle(
     eprintln!("{}", format_heap_get_gpu_handle_trace(this, desc, handle));
 }
 
+/// Shader stage token for opt-in PSO diagnostic lines.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PsoTraceStage {
+    Compute,
+    Vertex,
+    Pixel,
+}
+
+impl PsoTraceStage {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Compute => "compute",
+            Self::Vertex => "vertex",
+            Self::Pixel => "pixel",
+        }
+    }
+}
+
+/// Failure category token for opt-in PSO diagnostic lines.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PsoFailureCategory {
+    Ok,
+    MalformedShader,
+    UnsupportedShader,
+    UnsupportedDxil,
+    Gfx10SpvError,
+    HostPipelineError,
+}
+
+impl PsoFailureCategory {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::MalformedShader => "malformed_shader",
+            Self::UnsupportedShader => "unsupported_shader",
+            Self::UnsupportedDxil => "unsupported_dxil",
+            Self::Gfx10SpvError => "gfx10_spv_error",
+            Self::HostPipelineError => "host_pipeline_error",
+        }
+    }
+}
+
+/// Value-type payload for formatting one opt-in PSO diagnostic line.
+///
+/// Contains only scalar counters, enum tokens, and static error strings — never guest memory,
+/// host paths, raw addresses, or shader bytecode lengths.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PsoDiagEvent {
+    pub ordinal: u64,
+    pub stage: PsoTraceStage,
+    pub duration_us: u64,
+    pub cache_hit: bool,
+    pub category: PsoFailureCategory,
+    pub error: &'static str,
+    pub ok_count: u64,
+}
+
+/// Allocate the next monotonic 1-based PSO creation ordinal.
+///
+/// Callers must guard this behind [`d3d12_trace_enabled`] to keep the disabled path zero-cost.
+#[must_use]
+pub fn next_pso_ordinal() -> u64 {
+    static NEXT_ORDINAL: AtomicU64 = AtomicU64::new(1);
+    NEXT_ORDINAL.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Pure single-line formatter for opt-in PSO diagnostics.
+///
+/// Emits zero paths, zero raw addresses, zero byte lengths, and only static error tokens.
+#[must_use]
+pub fn format_pso_diag_trace(event: PsoDiagEvent) -> String {
+    let cache = if event.cache_hit { "hit" } else { "miss" };
+    format!(
+        "[nyxia-d3d12] pso ordinal={} stage={} duration_us={} cache={} category={} error={} ok_count={}",
+        event.ordinal,
+        event.stage.as_str(),
+        event.duration_us,
+        cache,
+        event.category.as_str(),
+        event.error,
+        event.ok_count,
+    )
+}
+
+/// Emit one PSO diagnostic line when `NYXIA_TRACE_D3D12` is enabled.
+///
+/// No cap is applied beyond env gating because PSO creation is low-frequency relative to
+/// per-draw calls and callers need full visibility into first and subsequent pipeline failures.
+/// The disabled path returns immediately before formatting, touching atomics, or writing stderr.
+pub fn trace_pso_diag(event: PsoDiagEvent) {
+    if !d3d12_trace_enabled() {
+        return;
+    }
+    eprintln!("{}", format_pso_diag_trace(event));
+}
+
+/// Classify a [`crate::shader::ShaderBridgeError`] into a privacy-safe category and static label.
+#[must_use]
+pub fn classify_shader_bridge_error(
+    err: &crate::shader::ShaderBridgeError,
+) -> (PsoFailureCategory, &'static str) {
+    match err {
+        crate::shader::ShaderBridgeError::Malformed(msg) => {
+            (PsoFailureCategory::MalformedShader, *msg)
+        }
+        crate::shader::ShaderBridgeError::Unsupported(msg) => {
+            (PsoFailureCategory::UnsupportedShader, *msg)
+        }
+        crate::shader::ShaderBridgeError::UnsupportedDxil(msg) => {
+            (PsoFailureCategory::UnsupportedDxil, *msg)
+        }
+        crate::shader::ShaderBridgeError::Gfx10Spv(_) => {
+            // Static string only: avoids leaking dynamic internal IR/register/offset text.
+            (PsoFailureCategory::Gfx10SpvError, "gfx10_spv_error")
+        }
+    }
+}
+
+/// Classify a [`gantry_host_api::GpuError`] from pipeline creation into a privacy-safe static label.
+#[must_use]
+pub fn classify_host_pipeline_error(err: &gantry_host_api::GpuError) -> &'static str {
+    match err {
+        gantry_host_api::GpuError::Unsupported(msg) => *msg,
+        gantry_host_api::GpuError::InvalidArgument(msg) => *msg,
+        gantry_host_api::GpuError::OutOfMemory => "out_of_memory",
+        gantry_host_api::GpuError::DeviceLost => "device_lost",
+        gantry_host_api::GpuError::OutOfRange => "out_of_range",
+        _ => "host_pipeline_error",
+    }
+}
+
+/// Thread-safe atomic counters for the 7 GPU execution milestones.
+///
+/// Always active (independent of `NYXIA_TRACE_D3D12`) so `--probe-summary-json` reports accurate
+/// counts without requiring trace stderr output.
+#[derive(Debug, Default)]
+pub struct GpuExecutionMilestones {
+    pub successful_compute_psos: AtomicU64,
+    pub successful_graphics_psos: AtomicU64,
+    pub compute_dispatches: AtomicU64,
+    pub draw_calls: AtomicU64,
+    pub command_list_submissions: AtomicU64,
+    /// Host-accepted `HostGpu::submit` calls returning `Ok(())`.
+    ///
+    /// Note: `HostGpu::submit` is asynchronous, so this counts submissions accepted by the host
+    /// queue, not yet confirmed retired on the GPU via a timeline fence wait (`wait_fence` lives
+    /// in `fence.rs` and `dxgi.rs` `StagingReadback`).
+    pub completed_gpu_submissions: AtomicU64,
+    pub presented_frames: AtomicU64,
+}
+
+/// Plain-data snapshot of [`GpuExecutionMilestones`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GpuExecutionMilestonesSnapshot {
+    pub successful_compute_psos: u64,
+    pub successful_graphics_psos: u64,
+    pub compute_dispatches: u64,
+    pub draw_calls: u64,
+    pub command_list_submissions: u64,
+    /// Host-accepted submissions (`HostGpu::submit` returned `Ok(())`), not yet fence-retired.
+    pub completed_gpu_submissions: u64,
+    pub presented_frames: u64,
+}
+
+impl GpuExecutionMilestonesSnapshot {
+    /// Total successful PSOs across compute and graphics stages.
+    #[must_use]
+    pub const fn total_successful_psos(self) -> u64 {
+        self.successful_compute_psos
+            .saturating_add(self.successful_graphics_psos)
+    }
+
+    /// Component-wise saturating difference (`self - baseline`).
+    ///
+    /// Enables concurrent tests and probes to measure deltas without mutating global state.
+    #[must_use]
+    pub const fn saturating_sub(self, baseline: Self) -> Self {
+        Self {
+            successful_compute_psos: self
+                .successful_compute_psos
+                .saturating_sub(baseline.successful_compute_psos),
+            successful_graphics_psos: self
+                .successful_graphics_psos
+                .saturating_sub(baseline.successful_graphics_psos),
+            compute_dispatches: self
+                .compute_dispatches
+                .saturating_sub(baseline.compute_dispatches),
+            draw_calls: self.draw_calls.saturating_sub(baseline.draw_calls),
+            command_list_submissions: self
+                .command_list_submissions
+                .saturating_sub(baseline.command_list_submissions),
+            completed_gpu_submissions: self
+                .completed_gpu_submissions
+                .saturating_sub(baseline.completed_gpu_submissions),
+            presented_frames: self
+                .presented_frames
+                .saturating_sub(baseline.presented_frames),
+        }
+    }
+}
+
+impl GpuExecutionMilestones {
+    /// Construct a zero-initialized milestone counter set.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            successful_compute_psos: AtomicU64::new(0),
+            successful_graphics_psos: AtomicU64::new(0),
+            compute_dispatches: AtomicU64::new(0),
+            draw_calls: AtomicU64::new(0),
+            command_list_submissions: AtomicU64::new(0),
+            completed_gpu_submissions: AtomicU64::new(0),
+            presented_frames: AtomicU64::new(0),
+        }
+    }
+
+    /// Capture a plain-data snapshot of all 7 counters.
+    #[must_use]
+    pub fn snapshot(&self) -> GpuExecutionMilestonesSnapshot {
+        GpuExecutionMilestonesSnapshot {
+            successful_compute_psos: self.successful_compute_psos.load(Ordering::Acquire),
+            successful_graphics_psos: self.successful_graphics_psos.load(Ordering::Acquire),
+            compute_dispatches: self.compute_dispatches.load(Ordering::Acquire),
+            draw_calls: self.draw_calls.load(Ordering::Acquire),
+            command_list_submissions: self.command_list_submissions.load(Ordering::Acquire),
+            completed_gpu_submissions: self.completed_gpu_submissions.load(Ordering::Acquire),
+            presented_frames: self.presented_frames.load(Ordering::Acquire),
+        }
+    }
+
+    /// Reset all 7 counters to zero.
+    pub fn reset(&self) {
+        self.successful_compute_psos.store(0, Ordering::Release);
+        self.successful_graphics_psos.store(0, Ordering::Release);
+        self.compute_dispatches.store(0, Ordering::Release);
+        self.draw_calls.store(0, Ordering::Release);
+        self.command_list_submissions.store(0, Ordering::Release);
+        self.completed_gpu_submissions.store(0, Ordering::Release);
+        self.presented_frames.store(0, Ordering::Release);
+    }
+}
+
+static GPU_MILESTONES: GpuExecutionMilestones = GpuExecutionMilestones::new();
+
+/// Access the process-global [`GpuExecutionMilestones`] counters.
+#[must_use]
+pub fn gpu_execution_milestones() -> &'static GpuExecutionMilestones {
+    &GPU_MILESTONES
+}
+
+/// Snapshot the process-global [`GpuExecutionMilestones`] counters.
+#[must_use]
+pub fn snapshot_gpu_execution_milestones() -> GpuExecutionMilestonesSnapshot {
+    GPU_MILESTONES.snapshot()
+}
+
+/// Reset the process-global [`GpuExecutionMilestones`] counters to zero.
+pub fn reset_gpu_execution_milestones() {
+    GPU_MILESTONES.reset();
+}
+
+/// Increment `successful_compute_psos` and return the combined cumulative successful PSO count.
+pub fn record_successful_compute_pso() -> u64 {
+    let prev = GPU_MILESTONES
+        .successful_compute_psos
+        .fetch_add(1, Ordering::AcqRel);
+    let gfx = GPU_MILESTONES
+        .successful_graphics_psos
+        .load(Ordering::Acquire);
+    prev.saturating_add(1).saturating_add(gfx)
+}
+
+/// Increment `successful_graphics_psos` and return the combined cumulative successful PSO count.
+pub fn record_successful_graphics_pso() -> u64 {
+    let prev = GPU_MILESTONES
+        .successful_graphics_psos
+        .fetch_add(1, Ordering::AcqRel);
+    let comp = GPU_MILESTONES
+        .successful_compute_psos
+        .load(Ordering::Acquire);
+    prev.saturating_add(1).saturating_add(comp)
+}
+
+/// Increment `compute_dispatches`.
+pub fn record_compute_dispatch() {
+    GPU_MILESTONES
+        .compute_dispatches
+        .fetch_add(1, Ordering::Relaxed);
+}
+
+/// Increment `draw_calls`.
+pub fn record_draw_call() {
+    GPU_MILESTONES.draw_calls.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Increment `command_list_submissions`.
+pub fn record_command_list_submission() {
+    GPU_MILESTONES
+        .command_list_submissions
+        .fetch_add(1, Ordering::Relaxed);
+}
+
+/// Increment `completed_gpu_submissions`.
+///
+/// Tracks host-accepted submissions (`HostGpu::submit` returning `Ok(())`), not yet confirmed
+/// fence-retired on the GPU.
+pub fn record_completed_gpu_submission() {
+    GPU_MILESTONES
+        .completed_gpu_submissions
+        .fetch_add(1, Ordering::Relaxed);
+}
+
+/// Increment `presented_frames`.
+pub fn record_presented_frame() {
+    GPU_MILESTONES
+        .presented_frames
+        .fetch_add(1, Ordering::Relaxed);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1991,5 +2312,183 @@ mod tests {
             true,
             S_FALSE,
         );
+    }
+
+    #[test]
+    fn pso_diag_trace_formats_all_fields_and_enforces_privacy() {
+        let stages = [
+            (PsoTraceStage::Compute, "compute"),
+            (PsoTraceStage::Vertex, "vertex"),
+            (PsoTraceStage::Pixel, "pixel"),
+        ];
+        let categories = [
+            (PsoFailureCategory::Ok, "ok", "none"),
+            (
+                PsoFailureCategory::MalformedShader,
+                "malformed_shader",
+                "malformed_blob",
+            ),
+            (
+                PsoFailureCategory::UnsupportedShader,
+                "unsupported_shader",
+                "unsupported_stage",
+            ),
+            (
+                PsoFailureCategory::UnsupportedDxil,
+                "unsupported_dxil",
+                "dxil_unsupported",
+            ),
+            (
+                PsoFailureCategory::Gfx10SpvError,
+                "gfx10_spv_error",
+                "gfx10_spv_error",
+            ),
+            (
+                PsoFailureCategory::HostPipelineError,
+                "host_pipeline_error",
+                "device_lost",
+            ),
+        ];
+
+        for (stage, stage_str) in stages {
+            for (cache_hit, cache_str) in [(false, "miss"), (true, "hit")] {
+                for (category, cat_str, error_str) in categories {
+                    let event = PsoDiagEvent {
+                        ordinal: 7,
+                        stage,
+                        duration_us: 123,
+                        cache_hit,
+                        category,
+                        error: error_str,
+                        ok_count: 4,
+                    };
+                    let line = format_pso_diag_trace(event);
+                    assert_eq!(
+                        line,
+                        format!(
+                            "[nyxia-d3d12] pso ordinal=7 stage={stage_str} duration_us=123 cache={cache_str} category={cat_str} error={error_str} ok_count=4"
+                        )
+                    );
+                    assert!(!line.contains('/'));
+                    assert!(!line.contains('\\'));
+                    assert!(!line.contains("0x"));
+                    assert!(!line.contains("bytes"));
+                    assert!(!line.contains("byte_length"));
+                }
+            }
+        }
+
+        // Disabled env path is a safe no-op.
+        trace_pso_diag(PsoDiagEvent {
+            ordinal: 1,
+            stage: PsoTraceStage::Compute,
+            duration_us: 0,
+            cache_hit: false,
+            category: PsoFailureCategory::Ok,
+            error: "none",
+            ok_count: 1,
+        });
+    }
+
+    #[test]
+    fn classify_shader_and_host_errors_emit_static_tokens() {
+        use crate::shader::ShaderBridgeError;
+        use gantry_host_api::GpuError;
+
+        assert_eq!(
+            classify_shader_bridge_error(&ShaderBridgeError::Malformed("bad_header")),
+            (PsoFailureCategory::MalformedShader, "bad_header")
+        );
+        assert_eq!(
+            classify_shader_bridge_error(&ShaderBridgeError::Unsupported("bad_stage")),
+            (PsoFailureCategory::UnsupportedShader, "bad_stage")
+        );
+        assert_eq!(
+            classify_shader_bridge_error(&ShaderBridgeError::UnsupportedDxil("dxil_sm6")),
+            (PsoFailureCategory::UnsupportedDxil, "dxil_sm6")
+        );
+
+        let spv_err = gfx10_spv::ir::build(&[0xFF, 0xFF, 0xFF], false, 0)
+            .expect_err("truncated code triggers gfx10-spv error");
+        let (cat, token) = classify_shader_bridge_error(&ShaderBridgeError::Gfx10Spv(spv_err));
+        assert_eq!(cat, PsoFailureCategory::Gfx10SpvError);
+        assert_eq!(token, "gfx10_spv_error");
+
+        assert_eq!(
+            classify_host_pipeline_error(&GpuError::Unsupported("no_tess")),
+            "no_tess"
+        );
+        assert_eq!(
+            classify_host_pipeline_error(&GpuError::InvalidArgument("bad_layout")),
+            "bad_layout"
+        );
+        assert_eq!(
+            classify_host_pipeline_error(&GpuError::OutOfMemory),
+            "out_of_memory"
+        );
+        assert_eq!(
+            classify_host_pipeline_error(&GpuError::DeviceLost),
+            "device_lost"
+        );
+        assert_eq!(
+            classify_host_pipeline_error(&GpuError::OutOfRange),
+            "out_of_range"
+        );
+    }
+
+    #[test]
+    fn gpu_execution_milestones_snapshot_delta_and_reset() {
+        let m = GpuExecutionMilestones::new();
+        assert_eq!(m.snapshot(), GpuExecutionMilestonesSnapshot::default());
+
+        m.successful_compute_psos.fetch_add(1, Ordering::Relaxed);
+        m.successful_graphics_psos.fetch_add(2, Ordering::Relaxed);
+        m.compute_dispatches.fetch_add(3, Ordering::Relaxed);
+        m.draw_calls.fetch_add(4, Ordering::Relaxed);
+        m.command_list_submissions.fetch_add(5, Ordering::Relaxed);
+        m.completed_gpu_submissions.fetch_add(6, Ordering::Relaxed);
+        m.presented_frames.fetch_add(7, Ordering::Relaxed);
+
+        let base = m.snapshot();
+        assert_eq!(base.total_successful_psos(), 3);
+        assert_eq!(base.successful_compute_psos, 1);
+        assert_eq!(base.successful_graphics_psos, 2);
+        assert_eq!(base.compute_dispatches, 3);
+        assert_eq!(base.draw_calls, 4);
+        assert_eq!(base.command_list_submissions, 5);
+        assert_eq!(base.completed_gpu_submissions, 6);
+        assert_eq!(base.presented_frames, 7);
+
+        m.successful_compute_psos.fetch_add(10, Ordering::Relaxed);
+        m.successful_graphics_psos.fetch_add(20, Ordering::Relaxed);
+        m.compute_dispatches.fetch_add(30, Ordering::Relaxed);
+        m.draw_calls.fetch_add(40, Ordering::Relaxed);
+        m.command_list_submissions.fetch_add(50, Ordering::Relaxed);
+        m.completed_gpu_submissions.fetch_add(60, Ordering::Relaxed);
+        m.presented_frames.fetch_add(70, Ordering::Relaxed);
+
+        let delta = m.snapshot().saturating_sub(base);
+        assert_eq!(
+            delta,
+            GpuExecutionMilestonesSnapshot {
+                successful_compute_psos: 10,
+                successful_graphics_psos: 20,
+                compute_dispatches: 30,
+                draw_calls: 40,
+                command_list_submissions: 50,
+                completed_gpu_submissions: 60,
+                presented_frames: 70,
+            }
+        );
+        assert_eq!(delta.total_successful_psos(), 30);
+
+        // Saturating underflow yields zeros.
+        assert_eq!(
+            base.saturating_sub(m.snapshot()),
+            GpuExecutionMilestonesSnapshot::default()
+        );
+
+        m.reset();
+        assert_eq!(m.snapshot(), GpuExecutionMilestonesSnapshot::default());
     }
 }

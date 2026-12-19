@@ -194,6 +194,7 @@ impl CommandQueueState {
 
         let Some(sink) = self.resolve_frame_sink() else {
             self.presented_frames.fetch_add(1, Ordering::AcqRel);
+            crate::trace::record_presented_frame();
             return S_OK;
         };
 
@@ -226,6 +227,7 @@ impl CommandQueueState {
         };
 
         let frame_index = self.presented_frames.fetch_add(1, Ordering::AcqRel);
+        crate::trace::record_presented_frame();
         let elapsed_ms = self.created_at.elapsed().as_secs_f64() * 1000.0;
         sink.publish(PresentedFrame {
             width,
@@ -514,14 +516,21 @@ unsafe extern "win64" fn queue_execute_command_lists(
         ids.extend(segs);
     }
     if !ids.is_empty() {
+        crate::trace::record_command_list_submission();
         match obj.state.host.submit(&SubmitDesc::new(&ids)) {
-            Ok(()) => trace_queue_submit_ok(
-                QueueDiagOperation::ExecuteCommandLists,
-                obj.state.desc,
-                num_command_lists,
-                ids.len(),
-                None,
-            ),
+            Ok(()) => {
+                // `HostGpu::submit` is asynchronous: this records a host-accepted submission,
+                // not yet confirmed retired on the GPU via a timeline fence wait (`wait_fence`
+                // lives in `fence.rs` and `dxgi.rs` `StagingReadback`).
+                crate::trace::record_completed_gpu_submission();
+                trace_queue_submit_ok(
+                    QueueDiagOperation::ExecuteCommandLists,
+                    obj.state.desc,
+                    num_command_lists,
+                    ids.len(),
+                    None,
+                );
+            }
             Err(error) => report_queue_diag_failure(
                 QueueDiagOperation::ExecuteCommandLists,
                 QueueDiagStage::Submit,

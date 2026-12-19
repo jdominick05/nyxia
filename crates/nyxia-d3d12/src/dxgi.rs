@@ -1480,6 +1480,7 @@ unsafe extern "win64" fn swap_chain_present(
         frame_index,
         elapsed_ms,
     });
+    crate::trace::record_presented_frame();
 
     sc.state
         .current_index
