@@ -50,9 +50,9 @@ use nyxia_d3d12::{
 };
 use nyxia_d3d12::{allocator::ID3D12CommandAllocatorVtbl, cmdlist::ID3D12GraphicsCommandListVtbl};
 use nyxia_hle::pe::{
-    IMAGE_DIRECTORY_ENTRY_IAT, IMAGE_DIRECTORY_ENTRY_IMPORT, IMAGE_FILE_MACHINE_AMD64,
-    IMAGE_NT_OPTIONAL_HDR64_MAGIC, IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ, IMAGE_SCN_MEM_WRITE,
-    ImportSymbol, PeImage,
+    IMAGE_DIRECTORY_ENTRY_BASERELOC, IMAGE_DIRECTORY_ENTRY_IAT, IMAGE_DIRECTORY_ENTRY_IMPORT,
+    IMAGE_FILE_MACHINE_AMD64, IMAGE_NT_OPTIONAL_HDR64_MAGIC, IMAGE_SCN_MEM_EXECUTE,
+    IMAGE_SCN_MEM_READ, IMAGE_SCN_MEM_WRITE, ImportSymbol, PeImage,
 };
 use nyxia_hle::{
     ExportRegistry, GuestEntryOutcome, KernelContext, LoadOptions, XMemTitleHookAllocOutcome,
@@ -1592,6 +1592,13 @@ pub fn build_homebrew_guest_pe() -> Vec<u8> {
     push_align(&mut cursor, 8);
     let nyxs_rva = push_bytes(&mut rdata, &mut cursor, &nyxs);
     let nyxs_len = nyxs.len() as u32;
+    // Minimal 0-entry base relocation block so PeLoader allows relocation when ImageBase is occupied.
+    push_align(&mut cursor, 4);
+    let mut reloc_block = [0u8; 8];
+    reloc_block[0..4].copy_from_slice(&TEXT_RVA.to_le_bytes());
+    reloc_block[4..8].copy_from_slice(&8u32.to_le_bytes());
+    let reloc_rva = push_bytes(&mut rdata, &mut cursor, &reloc_block);
+    assert!(cursor <= 0x2000, ".rdata exceeded 0x2000 bytes");
     rdata.truncate(0x2000);
 
     // Build `.text` (Win64 ABI native x86-64)
@@ -2168,13 +2175,17 @@ pub fn build_homebrew_guest_pe() -> Vec<u8> {
     pe[opt + 56..opt + 60].copy_from_slice(&IMAGE_SIZE.to_le_bytes());
     pe[opt + 60..opt + 64].copy_from_slice(&HEADERS_RAW.to_le_bytes());
     pe[opt + 68..opt + 70].copy_from_slice(&3u16.to_le_bytes()); // Windows CUI
-    pe[opt + 70..opt + 72].copy_from_slice(&0x0160u16.to_le_bytes()); // NX_COMPAT | HIGH_ENTROPY_VA
+    pe[opt + 70..opt + 72].copy_from_slice(&0x0160u16.to_le_bytes()); // HIGH_ENTROPY_VA | DYNAMIC_BASE | NX_COMPAT
     pe[opt + 108..opt + 112].copy_from_slice(&16u32.to_le_bytes()); // NumberOfRvaAndSizes
 
     let dd = opt + 112;
     let imp_off = dd + IMAGE_DIRECTORY_ENTRY_IMPORT * 8;
     pe[imp_off..imp_off + 4].copy_from_slice(&RDATA_RVA.to_le_bytes());
     pe[imp_off + 4..imp_off + 8].copy_from_slice(&100u32.to_le_bytes());
+
+    let reloc_dir_off = dd + IMAGE_DIRECTORY_ENTRY_BASERELOC * 8;
+    pe[reloc_dir_off..reloc_dir_off + 4].copy_from_slice(&reloc_rva.to_le_bytes());
+    pe[reloc_dir_off + 4..reloc_dir_off + 8].copy_from_slice(&8u32.to_le_bytes());
 
     let iat_dir_off = dd + IMAGE_DIRECTORY_ENTRY_IAT * 8;
     pe[iat_dir_off..iat_dir_off + 4].copy_from_slice(&RDATA_RVA.to_le_bytes());
@@ -2333,15 +2344,10 @@ mod tests {
         assert!(query(reserved).is_some());
     }
 
-    static HOMEBREW_IMAGE_LOCK: Mutex<()> = Mutex::new(());
-
     #[test]
     fn homebrew_pe_executes_on_mock_host() {
         use gantry_host_api::mock::MockHost;
 
-        let _hb_lock = HOMEBREW_IMAGE_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
         let tmp = TempDir::new("mock-hb").unwrap();
         let szvd_path = tmp.path().join("hb.szvd");
         build_homebrew_szvd(&szvd_path).unwrap();
@@ -3641,9 +3647,6 @@ mod tests {
 
     #[test]
     fn homebrew_runs_via_run_session_with_host_and_quiesces() {
-        let _hb_lock = HOMEBREW_IMAGE_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
         let (mock_host, wait_idle_calls, dropped) = CountingMockHost::create();
         let frame_sink = Arc::new(FrameSink::new());
         let input_target = Arc::new(Mutex::new(None));
