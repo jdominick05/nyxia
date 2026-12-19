@@ -609,7 +609,7 @@ unsafe extern "win64" fn xbox_queue_present_x(
 
 /// Build the nyxia-owned discovery vtable for slots `19..=50`.
 ///
-/// Slot `32` (index `13`, byte offset `0x100`) points at [`xbox_queue_present_x`]; every
+/// Slot `32` (index `13`, byte offset `0x100`) points at `xbox_queue_present_x`; every
 /// other slot points at a distinct traced `E_NOTIMPL` stub.
 #[must_use]
 pub const fn discovery_vtbl() -> ID3D12CommandQueueXboxDiscoveryVtbl {
