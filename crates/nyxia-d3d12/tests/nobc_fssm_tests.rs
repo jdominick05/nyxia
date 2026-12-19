@@ -11,12 +11,12 @@ use gantry_host_api::pipeline::{ShaderStage, TableRange};
 use nyxia_d3d12::dxbc::{DxbcSignatureElement, parse_dxbc_container};
 use nyxia_d3d12::dxil_scan::{DxilScanOptions, DxilScanner};
 use nyxia_d3d12::nobc_fssm::{
-    FSSM_MAGIC, FSSM_MIN_HEADER_BYTES, FSSM_VERSION, FssmDiagHeader, FssmUserDataEntry,
-    MAX_FSSM_HDR_DIAG_LINES, MAX_FSSM_SGPR_DIAG_LINES, MAX_FSSM_UNCOMPRESSED_BYTES,
-    MAX_FSSM_VGPR_DIAG_LINES, NOBC_MAGIC, S_CODE_END, S_ENDPGM, XBCH_HEADER_BYTES, XBCH_MAGIC,
-    XBCH_VERSION, collect_uncovered_sgpr_insts_from_isa, compile_nobc_fssm_to_spirv,
-    format_fssm_hdr_diag, format_fssm_sgpr_diag, format_fssm_vgpr_diag, has_xbch_tail,
-    is_nobc_dxil, unpack_nobc_fssm, unpack_nobc_fssm_with_limit,
+    FSSM_MAGIC, FSSM_MIN_HEADER_BYTES, FSSM_VERSION, FssmDiagHeader, FssmTable1Entry,
+    FssmUserDataEntry, MAX_FSSM_HDR_DIAG_LINES, MAX_FSSM_SGPR_DIAG_LINES,
+    MAX_FSSM_UNCOMPRESSED_BYTES, MAX_FSSM_VGPR_DIAG_LINES, NOBC_MAGIC, S_CODE_END, S_ENDPGM,
+    XBCH_HEADER_BYTES, XBCH_MAGIC, XBCH_VERSION, collect_uncovered_sgpr_insts_from_isa,
+    compile_nobc_fssm_to_spirv, format_fssm_hdr_diag, format_fssm_sgpr_diag, format_fssm_vgpr_diag,
+    has_xbch_tail, is_nobc_dxil, unpack_nobc_fssm, unpack_nobc_fssm_with_limit,
 };
 use nyxia_d3d12::root_sig::{NyrsRootSignature, RootParamMeta};
 use nyxia_d3d12::shader::{SPIRV_MAGIC, ShaderBridgeError, ShaderCache};
@@ -643,13 +643,36 @@ fn compile_fails_closed_on_stage_mismatch_compute_and_unmapped_inputs() {
         Err(ShaderBridgeError::Unsupported(_))
     ));
 
-    // Vertex shader with generic attribute in ISG1 reading v0 -> fails closed.
+    // Vertex shader with generic attribute in ISG1 reading v0 (VertexId) now
+    // compiles cleanly; reading unmapped v1 still fails closed.
     let vs_attr_isg = build_sig1_chunk(&[("POSITION", 0, 0, 3, 0, 0xF)]);
     let vs_dxil = build_dxil_with_fssm(1, &minimal_vs_isa(), &[]);
     let vs_attr_dxbc = build_dxbc_container(&[(b"ISG1", &vs_attr_isg), (b"DXIL", &vs_dxil)]);
     let vs_attr_container = parse_dxbc_container(&vs_attr_dxbc).unwrap();
+    let vs_attr_spv =
+        compile_nobc_fssm_to_spirv(&vs_attr_container, &vs_dxil, ShaderStage::Vertex, None)
+            .expect("VS with POSITION in ISG1 reading v0 (VertexId) compiles");
+    assert_eq!(vs_attr_spv[0], SPIRV_MAGIC);
+    assert_eq!(
+        validate_with_spirv_val(&vs_attr_spv),
+        None,
+        "VS with POSITION in ISG1 reading v0 spirv-val"
+    );
+
+    let mut bad_vs_v1 = vec![vop1(1, 2, 0x100 + 1), vop1(1, 3, 0xF2)];
+    bad_vs_v1.extend_from_slice(&exp_inst(12, 0xF, 2, 2, 2, 3, false, true, false));
+    bad_vs_v1.push(S_ENDPGM);
+    let bad_vs_v1_dxil = build_dxil_with_fssm(1, &bad_vs_v1, &[]);
+    let bad_vs_v1_dxbc =
+        build_dxbc_container(&[(b"ISG1", &vs_attr_isg), (b"DXIL", &bad_vs_v1_dxil)]);
+    let bad_vs_v1_container = parse_dxbc_container(&bad_vs_v1_dxbc).unwrap();
     assert!(matches!(
-        compile_nobc_fssm_to_spirv(&vs_attr_container, &vs_dxil, ShaderStage::Vertex, None),
+        compile_nobc_fssm_to_spirv(
+            &bad_vs_v1_container,
+            &bad_vs_v1_dxil,
+            ShaderStage::Vertex,
+            None
+        ),
         Err(ShaderBridgeError::Unsupported(_))
     ));
 
@@ -4161,5 +4184,585 @@ fn fssm_vgpr_diag_trace_enabled_dedups_and_caps_and_disabled_emits_nothing() {
         )),
         "missing fragment vgpr diag line:\n{}",
         vgpr_lines.join("\n")
+    );
+}
+
+// --- Issue #331: FSSM v0x101 Table 1 SGPR bindings & ISG1 vertex attribute VGPRs ---
+
+fn build_fssm_image_with_table1(
+    isa_words: &[u32],
+    section_count: u32,
+    t1_records: &[[u32; 5]],
+    table2_dwords: Option<&[u32]>,
+    ud_off_override: Option<u32>,
+    ud_count_override: Option<u32>,
+) -> Vec<u8> {
+    let isa = words_to_bytes(isa_words);
+    let code_off = 0x130usize;
+    let code_size = isa.len();
+    let code_end = code_off + code_size;
+    let t1_base = code_end + 16; // 4 x S_CODE_END separator
+    let t1_bytes = t1_records.len() * 20;
+    let t2_base = t1_base + t1_bytes;
+    let t2_bytes = table2_dwords.map_or(0, |d| d.len() * 4);
+    let total_len = t2_base + t2_bytes;
+
+    let mut raw = vec![0u8; total_len];
+    raw[0x00..0x04].copy_from_slice(&FSSM_MAGIC);
+    raw[0x04..0x08].copy_from_slice(&FSSM_VERSION.to_le_bytes());
+    raw[0x08..0x0C].copy_from_slice(&((total_len - 16) as u32).to_le_bytes());
+    raw[0x10..0x14].copy_from_slice(&section_count.to_le_bytes());
+    raw[0xC0..0xC4].copy_from_slice(&(code_off as u32).to_le_bytes());
+    raw[0xC8..0xCC].copy_from_slice(&(code_size as u32).to_le_bytes());
+    raw[0xE8..0xEC].copy_from_slice(&(code_end as u32).to_le_bytes());
+
+    let ud_off = ud_off_override.unwrap_or_else(|| {
+        if table2_dwords.is_some() {
+            (code_end + t1_bytes) as u32
+        } else {
+            0xDEAD_BEEF
+        }
+    });
+    let ud_cnt = ud_count_override.unwrap_or_else(|| if table2_dwords.is_some() { 2 } else { 0 });
+    raw[0xF0..0xF4].copy_from_slice(&ud_off.to_le_bytes());
+    raw[0xF8..0xFC].copy_from_slice(&(t1_records.len() as u32).to_le_bytes());
+    raw[0xFC..0x100].copy_from_slice(&ud_cnt.to_le_bytes());
+
+    raw[code_off..code_end].copy_from_slice(&isa);
+    for i in 0..4usize {
+        let off = code_end + i * 4;
+        raw[off..off + 4].copy_from_slice(&S_CODE_END.to_le_bytes());
+    }
+    for (i, rec) in t1_records.iter().enumerate() {
+        let off = t1_base + i * 20;
+        for (j, &dw) in rec.iter().enumerate() {
+            raw[off + j * 4..off + (j + 1) * 4].copy_from_slice(&dw.to_le_bytes());
+        }
+    }
+    if let Some(t2) = table2_dwords {
+        for (i, &dw) in t2.iter().enumerate() {
+            let off = t2_base + i * 4;
+            raw[off..off + 4].copy_from_slice(&dw.to_le_bytes());
+        }
+    }
+    raw
+}
+
+fn extract_input_locations(words: &[u32]) -> Vec<u32> {
+    const OP_VARIABLE: u16 = 59;
+    const OP_DECORATE: u16 = 71;
+    const STORAGE_CLASS_INPUT: u32 = 1;
+    const DECORATION_LOCATION: u32 = 30;
+
+    let mut input_vars = std::collections::HashSet::new();
+    let mut locations = std::collections::BTreeSet::new();
+
+    let mut i = 5usize; // skip SPIR-V header
+    while i < words.len() {
+        let w = words[i];
+        let count = (w >> 16) as usize;
+        let op = (w & 0xFFFF) as u16;
+        assert!(count > 0 && i + count <= words.len());
+        if op == OP_VARIABLE && count >= 4 && words[i + 3] == STORAGE_CLASS_INPUT {
+            input_vars.insert(words[i + 2]);
+        }
+        i += count;
+    }
+
+    i = 5;
+    while i < words.len() {
+        let w = words[i];
+        let count = (w >> 16) as usize;
+        let op = (w & 0xFFFF) as u16;
+        if op == OP_DECORATE
+            && count >= 4
+            && words[i + 2] == DECORATION_LOCATION
+            && input_vars.contains(&words[i + 1])
+        {
+            locations.insert(words[i + 3]);
+        }
+        i += count;
+    }
+
+    locations.into_iter().collect()
+}
+
+fn s_load_dwordx4(sdata: u32, sbase: u32, offset: u32) -> [u32; 2] {
+    [
+        0xF400_0000 | (0x02 << 18) | (sdata << 6) | (sbase >> 1),
+        (125u32 << 25) | (offset & 0x001F_FFFF),
+    ]
+}
+
+fn mixed_table1_root_sig() -> NyrsRootSignature {
+    NyrsRootSignature {
+        parameters: vec![
+            // param 0: descriptor table with 2 ranges (Table(2))
+            RootParamMeta::Table {
+                shader_register: 0,
+                register_space: 0,
+                ranges: vec![
+                    TableRange::new(DescriptorKind::ShaderResourceView, 4),
+                    TableRange::new(DescriptorKind::UnorderedAccessView, 2),
+                ],
+            },
+            // param 1: root constants (4 dwords)
+            RootParamMeta::Constants {
+                shader_register: 0,
+                register_space: 0,
+                dword_count: 4,
+            },
+            // param 2: resource heap (live shaders encode hint_param=0)
+            RootParamMeta::ResourceHeap,
+            // param 3: sampler heap (live shaders encode hint_param=0)
+            RootParamMeta::SamplerHeap,
+        ],
+        static_samplers: Vec::new(),
+    }
+}
+
+#[test]
+fn table1_vs_with_table2_noise_dedups_and_compiles_valid_spirv() {
+    let rs = mixed_table1_root_sig();
+
+    // Table 1 records matching live FSSM v0x101 layout:
+    // - Multiple kind=3 descriptor table entries sharing (param=0, sgpr=8, dw=1) at offsets 0x00, 0x08, 0x10
+    // - kind=0 root constants (param=1, sgpr=9, dw=2, off=0)
+    // - kind=4 static samplers (indices 0, 1, 2) consuming no SGPRs
+    // - kind=5 resource heap (hint_param=0 -> resolves to param 2, sgpr=11, dw=1)
+    // - kind=6 sampler heap (hint_param=0 -> resolves to param 3, sgpr=13, dw=1)
+    let t1_records = [
+        [3, 0x00, 1, 0, (0 << 8) | 8],
+        [3, 0x08, 1, 0, (0 << 8) | 8],
+        [3, 0x10, 1, 0, (0 << 8) | 8],
+        [0, 0, 2, 0, (1 << 8) | 9],
+        [4, 0, 0, 0, 0 << 8],
+        [4, 0, 0, 0, 1 << 8],
+        [4, 0, 0, 0, 2 << 8],
+        [5, 0, 1, 0, 11], // hint_param=0 despite ResourceHeap at param 2
+        [6, 0, 1, 0, 13], // hint_param=0 despite SamplerHeap at param 3
+    ];
+    // Table 2 payload containing words that previously tripped legacy SGPR range checks.
+    let table2_noise = [
+        0x300,
+        0x302,
+        0x0804,
+        0xFFFF_FFFF,
+        0x1234,
+        0x300,
+        0x302,
+        0x0804,
+        0xDEAD_BEEF,
+        0x5678,
+    ];
+
+    // Vertex shader reading s8 via s_load_dwordx4(s[8:9]) after s_mov_b32 s9, 0.
+    let mut isa = vec![s_mov_b32(9, 0x80)]; // s9 = 0
+    isa.extend_from_slice(&s_load_dwordx4(12, 8, 0));
+    isa.push(vop1(1, 0, 12));
+    isa.push(vop1(1, 1, 13));
+    isa.push(vop1(1, 2, 14));
+    isa.push(vop1(1, 3, 15));
+    isa.extend_from_slice(&exp_inst(12, 0xF, 0, 1, 2, 3, false, true, false));
+    isa.push(S_ENDPGM);
+
+    let fssm = build_fssm_image_with_table1(&isa, 7, &t1_records, Some(&table2_noise), None, None);
+    let dxil = wrap_fssm_in_nobc_dxil(1, &fssm);
+    let vs_osg = build_sig1_chunk(&[("SV_Position", 0, 1, 3, 0, 0xF)]);
+    let dxbc = build_dxbc_container(&[(b"OSG1", &vs_osg), (b"DXIL", &dxil)]);
+    let container = parse_dxbc_container(&dxbc).expect("parse VS DXBC");
+
+    let unpacked = unpack_nobc_fssm(&dxil).expect("unpack Table 1 FSSM");
+    assert!(unpacked.user_data.is_empty());
+    assert_eq!(
+        unpacked.table1,
+        vec![
+            FssmTable1Entry::Table {
+                table_byte_offset: 0x00,
+                dword_count: 1,
+                param_index: 0,
+                sgpr_start: 8,
+            },
+            FssmTable1Entry::Constants {
+                root_dword_offset: 0,
+                dword_count: 2,
+                param_index: 1,
+                sgpr_start: 9,
+            },
+            FssmTable1Entry::StaticSampler { sampler_index: 0 },
+            FssmTable1Entry::StaticSampler { sampler_index: 1 },
+            FssmTable1Entry::StaticSampler { sampler_index: 2 },
+            FssmTable1Entry::ResourceHeap {
+                dword_count: 1,
+                hint_param: 0,
+                sgpr_start: 11,
+            },
+            FssmTable1Entry::SamplerHeap {
+                dword_count: 1,
+                hint_param: 0,
+                sgpr_start: 13,
+            },
+        ]
+    );
+
+    let spv = compile_nobc_fssm_to_spirv(&container, &dxil, ShaderStage::Vertex, Some(&rs))
+        .expect("Table 1 VS with Table 2 noise compiles");
+    assert_eq!(spv[0], SPIRV_MAGIC);
+    assert_eq!(validate_with_spirv_val(&spv), None, "Table 1 VS spirv-val");
+
+    // Also verify ud_off == 0xDEAD_BEEF (absent Table 2) compiles identically.
+    let fssm_no_t2 = build_fssm_image_with_table1(&isa, 7, &t1_records, None, None, None);
+    let dxil_no_t2 = wrap_fssm_in_nobc_dxil(1, &fssm_no_t2);
+    let dxbc_no_t2 = build_dxbc_container(&[(b"OSG1", &vs_osg), (b"DXIL", &dxil_no_t2)]);
+    let container_no_t2 = parse_dxbc_container(&dxbc_no_t2).expect("parse VS DXBC no T2");
+    let spv_no_t2 = compile_nobc_fssm_to_spirv(
+        &container_no_t2,
+        &dxil_no_t2,
+        ShaderStage::Vertex,
+        Some(&rs),
+    )
+    .expect("Table 1 VS without Table 2 compiles");
+    assert_eq!(spv_no_t2, spv);
+
+    // Offline scanner path (root_sig = None) also succeeds.
+    let spv_none = compile_nobc_fssm_to_spirv(&container, &dxil, ShaderStage::Vertex, None)
+        .expect("Table 1 VS with root_sig=None compiles");
+    assert_eq!(spv_none[0], SPIRV_MAGIC);
+    assert_eq!(
+        validate_with_spirv_val(&spv_none),
+        None,
+        "Table 1 VS root_sig=None spirv-val"
+    );
+}
+
+#[test]
+fn table1_constants_and_heaps_bind_for_1_and_2_sgpr_forms() {
+    let rs = mixed_table1_root_sig();
+    let vs_osg = build_sig1_chunk(&[("SV_Position", 0, 1, 3, 0, 0xF)]);
+
+    // 1-SGPR Constants (s8..s9), ResourceHeap (s10, hint=0 -> param 2), SamplerHeap (s12, hint=0 -> param 3).
+    // Use s_load_dword through even-aligned heap pointer pairs (gfx10-spv rejects reading heap pointers as raw data).
+    let t1_ptr32 = [
+        [0, 0, 2, 0, (1 << 8) | 8],
+        [5, 0, 1, 0, 10],
+        [6, 0, 1, 0, 12],
+    ];
+    let mut isa_ptr32 = vec![
+        s_mov_b32(11, 0x80), // high dword = 0 for ResourceHeap Ptr32 s[10:11]
+        s_mov_b32(13, 0x80), // high dword = 0 for SamplerHeap Ptr32 s[12:13]
+    ];
+    isa_ptr32.extend_from_slice(&s_load_dword(16, 10, 0));
+    isa_ptr32.extend_from_slice(&s_load_dword(17, 12, 0));
+    isa_ptr32.push(vop1(1, 0, 8));
+    isa_ptr32.push(vop1(1, 1, 9));
+    isa_ptr32.push(vop1(1, 2, 16));
+    isa_ptr32.push(vop1(1, 3, 17));
+    isa_ptr32.extend_from_slice(&exp_inst(12, 0xF, 0, 1, 2, 3, false, true, false));
+    isa_ptr32.push(S_ENDPGM);
+    let dxil_32 = wrap_fssm_in_nobc_dxil(
+        1,
+        &build_fssm_image_with_table1(&isa_ptr32, 4, &t1_ptr32, None, None, None),
+    );
+    let dxbc_32 = build_dxbc_container(&[(b"OSG1", &vs_osg), (b"DXIL", &dxil_32)]);
+    let c_32 = parse_dxbc_container(&dxbc_32).unwrap();
+    let spv_32 = compile_nobc_fssm_to_spirv(&c_32, &dxil_32, ShaderStage::Vertex, Some(&rs))
+        .expect("Table 1 constants + 1-SGPR heaps compile");
+    assert_eq!(spv_32[0], SPIRV_MAGIC);
+    assert_eq!(
+        validate_with_spirv_val(&spv_32),
+        None,
+        "Table 1 ptr32 heaps spirv-val"
+    );
+
+    // 2-SGPR Table (s[8:9]), ResourceHeap (s[10:11]), SamplerHeap (s[12:13]).
+    let t1_64 = [
+        [3, 0x00, 2, 0, (0 << 8) | 8],
+        [3, 0x08, 2, 0, (0 << 8) | 8], // deduplicated
+        [5, 0, 2, 0, 10],
+        [6, 0, 2, 0, 12],
+    ];
+    let mut isa_64 = Vec::new();
+    isa_64.extend_from_slice(&s_load_dwordx4(16, 8, 0));
+    isa_64.extend_from_slice(&s_load_dword(20, 10, 0));
+    isa_64.extend_from_slice(&s_load_dword(21, 12, 0));
+    isa_64.push(vop1(1, 0, 16));
+    isa_64.push(vop1(1, 1, 20));
+    isa_64.push(vop1(1, 2, 21));
+    isa_64.push(vop1(1, 3, 17));
+    isa_64.extend_from_slice(&exp_inst(12, 0xF, 0, 1, 2, 3, false, true, false));
+    isa_64.push(S_ENDPGM);
+    let dxil_64 = wrap_fssm_in_nobc_dxil(
+        1,
+        &build_fssm_image_with_table1(&isa_64, 4, &t1_64, None, None, None),
+    );
+    let dxbc_64 = build_dxbc_container(&[(b"OSG1", &vs_osg), (b"DXIL", &dxil_64)]);
+    let c_64 = parse_dxbc_container(&dxbc_64).unwrap();
+    let spv_64 = compile_nobc_fssm_to_spirv(&c_64, &dxil_64, ShaderStage::Vertex, Some(&rs))
+        .expect("Table 1 2-SGPR table + heaps compile");
+    assert_eq!(spv_64[0], SPIRV_MAGIC);
+    assert_eq!(
+        validate_with_spirv_val(&spv_64),
+        None,
+        "Table 1 64-bit table+heaps spirv-val"
+    );
+}
+
+#[test]
+fn vs_isg1_user_attributes_with_elided_swappc_compile_and_declare_locations() {
+    let vs_isg = build_sig1_chunk(&[
+        ("POSITION", 0, 0, 3, 0, 0x7), // v4..v6
+        ("COLOR", 0, 0, 3, 1, 0xF),    // v8..v11
+        ("TEXCOORD", 0, 0, 3, 2, 0x3), // v12..v13
+    ]);
+    let vs_osg = build_sig1_chunk(&[
+        ("SV_Position", 0, 1, 3, 0, 0xF),
+        ("COLOR", 0, 0, 3, 1, 0xF),
+        ("TEXCOORD", 0, 0, 3, 2, 0x3),
+    ]);
+
+    let mut isa = vec![
+        s_swappc_b64(4, 4),
+        vop1(1, 16, 0x100 + 4),  // v4  -> POSITION.x (loc 0)
+        vop1(1, 17, 0x100 + 5),  // v5  -> POSITION.y (loc 0)
+        vop1(1, 18, 0x100 + 6),  // v6  -> POSITION.z (loc 0)
+        vop1(1, 19, 0xF2),       // 1.0
+        vop1(1, 20, 0x100 + 8),  // v8  -> COLOR.x (loc 1)
+        vop1(1, 21, 0x100 + 9),  // v9  -> COLOR.y (loc 1)
+        vop1(1, 22, 0x100 + 10), // v10 -> COLOR.z (loc 1)
+        vop1(1, 23, 0x100 + 11), // v11 -> COLOR.w (loc 1)
+        vop1(1, 24, 0x100 + 12), // v12 -> TEXCOORD.x (loc 2)
+        vop1(1, 25, 0x100 + 13), // v13 -> TEXCOORD.y (loc 2)
+    ];
+    isa.extend_from_slice(&exp_inst(12, 0xF, 16, 17, 18, 19, false, true, false));
+    isa.extend_from_slice(&exp_inst(32, 0xF, 20, 21, 22, 23, false, false, false));
+    isa.extend_from_slice(&exp_inst(33, 0x3, 24, 25, 0, 0, false, false, false));
+    isa.push(S_ENDPGM);
+
+    let dxil = wrap_fssm_in_nobc_dxil(1, &build_fssm_image(&isa, 3));
+    let dxbc = build_dxbc_container(&[(b"ISG1", &vs_isg), (b"OSG1", &vs_osg), (b"DXIL", &dxil)]);
+    let container = parse_dxbc_container(&dxbc).expect("parse VS DXBC");
+    let spv = compile_nobc_fssm_to_spirv(&container, &dxil, ShaderStage::Vertex, None)
+        .expect("VS with ISG1 user attrs + elided swappc compiles");
+    assert_eq!(spv[0], SPIRV_MAGIC);
+    assert_eq!(
+        validate_with_spirv_val(&spv),
+        None,
+        "VS ISG1 user attrs spirv-val"
+    );
+    assert_eq!(extract_input_locations(&spv), vec![0, 1, 2]);
+}
+
+#[test]
+fn vs_isg1_user_attributes_and_table1_fail_closed_on_invalid_cases() {
+    // 1. Unmapped vertex VGPR reads: v1, v7 (outside POSITION0 mask 0x7), v14 (outside TEXCOORD0 mask 0x3).
+    let vs_isg = build_sig1_chunk(&[("POSITION", 0, 0, 3, 0, 0x7), ("TEXCOORD", 0, 0, 3, 2, 0x3)]);
+    let vs_osg = build_sig1_chunk(&[("SV_Position", 0, 1, 3, 0, 0xF)]);
+    for bad_vgpr in [1u32, 7u32, 14u32] {
+        let mut isa = vec![vop1(1, 20, 0x100 + bad_vgpr), vop1(1, 21, 0xF2)];
+        isa.extend_from_slice(&exp_inst(12, 0xF, 20, 20, 20, 21, false, true, false));
+        isa.push(S_ENDPGM);
+        let dxil = wrap_fssm_in_nobc_dxil(1, &build_fssm_image(&isa, 2));
+        let dxbc =
+            build_dxbc_container(&[(b"ISG1", &vs_isg), (b"OSG1", &vs_osg), (b"DXIL", &dxil)]);
+        let container = parse_dxbc_container(&dxbc).unwrap();
+        let err = compile_nobc_fssm_to_spirv(&container, &dxil, ShaderStage::Vertex, None)
+            .expect_err(&format!("expected failure for unmapped v{bad_vgpr}"));
+        assert!(
+            matches!(
+                err,
+                ShaderBridgeError::Unsupported("NOBC FSSM vertex VGPR input mapping unavailable")
+            ),
+            "unexpected error for v{bad_vgpr}: {err:?}"
+        );
+    }
+
+    // 2. Duplicate ISG1 elements mapping to the same VGPR fail closed.
+    let dup_isg = build_sig1_chunk(&[
+        ("POSITION", 0, 0, 3, 0, 0x3),
+        ("COLOR", 0, 0, 3, 0, 0x2), // collides on r0.y (v5)
+    ]);
+    let dup_dxil = wrap_fssm_in_nobc_dxil(1, &build_fssm_image(&minimal_vs_isa(), 2));
+    let dup_dxbc = build_dxbc_container(&[
+        (b"ISG1", &dup_isg),
+        (b"OSG1", &vs_osg),
+        (b"DXIL", &dup_dxil),
+    ]);
+    let dup_c = parse_dxbc_container(&dup_dxbc).unwrap();
+    assert!(matches!(
+        compile_nobc_fssm_to_spirv(&dup_c, &dup_dxil, ShaderStage::Vertex, None),
+        Err(ShaderBridgeError::Unsupported(
+            "NOBC FSSM vertex ISG1 attribute VGPR collision"
+        ))
+    ));
+
+    // 3. Invalid ISG1 register (> 62) and zero mask fail closed.
+    for bad_isg in [
+        build_sig1_chunk(&[("POSITION", 0, 0, 3, 63, 0x1)]),
+        build_sig1_chunk(&[("POSITION", 0, 0, 3, 0, 0x0)]),
+    ] {
+        let bad_dxbc = build_dxbc_container(&[
+            (b"ISG1", &bad_isg),
+            (b"OSG1", &vs_osg),
+            (b"DXIL", &dup_dxil),
+        ]);
+        let bad_c = parse_dxbc_container(&bad_dxbc).unwrap();
+        assert!(matches!(
+            compile_nobc_fssm_to_spirv(&bad_c, &dup_dxil, ShaderStage::Vertex, None),
+            Err(ShaderBridgeError::Unsupported(
+                "NOBC FSSM vertex ISG1 attribute register or mask invalid"
+            ))
+        ));
+    }
+
+    // 4. Conflicting Table 1 SGPR records fail closed.
+    let conflicting_tables: &[(&str, &[[u32; 5]])] = &[
+        (
+            "different kinds same SGPR",
+            &[[3, 0, 1, 0, 8], [0, 0, 1, 0, (1 << 8) | 8]],
+        ),
+        (
+            "different param_index same Table SGPR",
+            &[[3, 0, 1, 0, (0 << 8) | 8], [3, 8, 1, 0, (1 << 8) | 8]],
+        ),
+        (
+            "different dword_count same Table SGPR",
+            &[[3, 0, 1, 0, (0 << 8) | 8], [3, 8, 2, 0, (0 << 8) | 8]],
+        ),
+        ("partial SGPR overlap", &[[0, 0, 2, 0, 8], [0, 0, 2, 0, 9]]),
+        (
+            "duplicate Constants same SGPR",
+            &[[0, 0, 1, 0, 8], [0, 0, 1, 0, 8]],
+        ),
+    ];
+    for &(label, recs) in conflicting_tables {
+        let fssm = build_fssm_image_with_table1(&[S_ENDPGM], 2, recs, None, None, None);
+        let dxil = wrap_fssm_in_nobc_dxil(1, &fssm);
+        let err = unpack_nobc_fssm(&dxil).expect_err(&format!("expected overlap error: {label}"));
+        assert!(
+            matches!(
+                err,
+                ShaderBridgeError::Malformed("FSSM Table 1 entries have overlapping SGPRs")
+            ),
+            "{label}: unexpected error {err:?}"
+        );
+    }
+
+    // 5. Unknown Table 1 kind fails closed with Unsupported.
+    let unknown_dxil = wrap_fssm_in_nobc_dxil(
+        1,
+        &build_fssm_image_with_table1(&[S_ENDPGM], 2, &[[9, 0, 1, 0, 8]], None, None, None),
+    );
+    assert!(matches!(
+        unpack_nobc_fssm(&unknown_dxil),
+        Err(ShaderBridgeError::Unsupported(
+            "unsupported FSSM Table 1 binding kind"
+        ))
+    ));
+
+    // 6. Missing or ambiguous ResourceHeap / SamplerHeap in root signature fails closed.
+    let mut read_s11 = vec![vop1(1, 0, 11), vop1(1, 1, 0xF2)];
+    read_s11.extend_from_slice(&exp_inst(12, 0xF, 0, 0, 0, 1, false, true, false));
+    read_s11.push(S_ENDPGM);
+    for (kind, expected_msg) in [
+        (
+            5u32,
+            "NOBC FSSM user SGPR binding layout unavailable: missing or ambiguous resource heap parameter",
+        ),
+        (
+            6u32,
+            "NOBC FSSM user SGPR binding layout unavailable: missing or ambiguous sampler heap parameter",
+        ),
+    ] {
+        let dxil = wrap_fssm_in_nobc_dxil(
+            1,
+            &build_fssm_image_with_table1(&read_s11, 2, &[[kind, 0, 1, 0, 11]], None, None, None),
+        );
+        let dxbc = build_dxbc_container(&[(b"OSG1", &vs_osg), (b"DXIL", &dxil)]);
+        let container = parse_dxbc_container(&dxbc).unwrap();
+        let empty_rs = NyrsRootSignature {
+            parameters: Vec::new(),
+            static_samplers: Vec::new(),
+        };
+        let err_missing =
+            compile_nobc_fssm_to_spirv(&container, &dxil, ShaderStage::Vertex, Some(&empty_rs))
+                .expect_err("missing heap param must fail");
+        assert!(
+            matches!(err_missing, ShaderBridgeError::Unsupported(m) if m == expected_msg),
+            "unexpected missing heap error: {err_missing:?}"
+        );
+
+        let dup_param = if kind == 5 {
+            RootParamMeta::ResourceHeap
+        } else {
+            RootParamMeta::SamplerHeap
+        };
+        let ambig_rs = NyrsRootSignature {
+            parameters: vec![dup_param.clone(), dup_param],
+            static_samplers: Vec::new(),
+        };
+        // hint_param=5 misses both index 0 and index 1 -> ambiguous fallback fails closed.
+        let ambig_dxil = wrap_fssm_in_nobc_dxil(
+            1,
+            &build_fssm_image_with_table1(
+                &read_s11,
+                2,
+                &[[kind, 0, 1, 0, (5 << 8) | 11]],
+                None,
+                None,
+                None,
+            ),
+        );
+        let ambig_dxbc = build_dxbc_container(&[(b"OSG1", &vs_osg), (b"DXIL", &ambig_dxil)]);
+        let ambig_c = parse_dxbc_container(&ambig_dxbc).unwrap();
+        let err_ambig =
+            compile_nobc_fssm_to_spirv(&ambig_c, &ambig_dxil, ShaderStage::Vertex, Some(&ambig_rs))
+                .expect_err("ambiguous heap param must fail");
+        assert!(
+            matches!(err_ambig, ShaderBridgeError::Unsupported(m) if m == expected_msg),
+            "unexpected ambiguous heap error: {err_ambig:?}"
+        );
+    }
+}
+
+#[test]
+fn table1_uncovered_sgpr_diag_child_runner() {
+    if std::env::var_os(FSSM_DIAG_CHILD_ENV).is_none() {
+        return;
+    }
+    let vs_osg = build_sig1_chunk(&[("SV_Position", 0, 1, 3, 0, 0xF)]);
+    let t1_records = [
+        [3, 0, 1, 0, (0 << 8) | 8],
+        [4, 0, 0, 0, 2 << 8],
+        [5, 0, 1, 0, 11],
+    ];
+    let mut isa = vec![vop1(1, 0, 14), vop1(1, 1, 0xF2)]; // reads uncovered s14
+    isa.extend_from_slice(&exp_inst(12, 0xF, 0, 0, 0, 1, false, true, false));
+    isa.push(S_ENDPGM);
+    let dxil = wrap_fssm_in_nobc_dxil(
+        1,
+        &build_fssm_image_with_table1(&isa, 5, &t1_records, None, None, None),
+    );
+    let dxbc = build_dxbc_container(&[(b"OSG1", &vs_osg), (b"DXIL", &dxil)]);
+    let c = parse_dxbc_container(&dxbc).unwrap();
+    assert!(compile_nobc_fssm_to_spirv(&c, &dxil, ShaderStage::Vertex, None).is_err());
+}
+
+#[test]
+fn table1_uncovered_sgpr_diag_includes_table1_summary() {
+    let stderr = run_fssm_diag_child("table1_uncovered_sgpr_diag_child_runner", Some("1"));
+    let sgpr_lines: Vec<&str> = stderr
+        .lines()
+        .filter(|l| l.starts_with("[nyxia-d3d12] fssm_sgpr_diag "))
+        .collect();
+    assert_eq!(sgpr_lines.len(), 1, "expected 1 diag line, got:\n{stderr}");
+    let line = sgpr_lines[0];
+    assert_diag_privacy_invariants(line, "[nyxia-d3d12] fssm_sgpr_diag ");
+    assert!(
+        line.contains("uncovered=[s14] read=[s14] "),
+        "unexpected uncovered sgpr diag:\n{line}"
+    );
+    assert!(
+        line.contains(" t1=[t(p=0,dw=1,off=0x0,s=8),ss(2),rh(p=0,dw=1,s=11)]"),
+        "missing t1 summary in diag line:\n{line}"
     );
 }

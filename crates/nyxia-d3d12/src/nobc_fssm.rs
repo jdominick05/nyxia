@@ -89,6 +89,12 @@ const FSSM_USER_DATA_ENTRY_BYTES: usize = 20;
 /// Maximum accepted number of entries in an `FSSM` user-data table.
 const MAX_FSSM_USER_DATA_ENTRIES: usize = 64;
 
+/// Maximum accepted number of entries in an `FSSM` v0x101 Table 1 binding list.
+const MAX_FSSM_TABLE1_ENTRIES: usize = 128;
+
+/// Byte length of the 4 `s_code_end` dwords separating ISA from Table 1.
+const FSSM_TABLE1_CODE_END_BYTES: usize = 16;
+
 /// Maximum accepted `root_dword_offset + dword_count` per user-data entry.
 const MAX_FSSM_ROOT_DWORDS: u32 = 64;
 
@@ -347,6 +353,60 @@ fn format_isg_summary(inputs: &[DxbcSignatureElement]) -> String {
     }
     if inputs.len() > MAX_FSSM_VGPR_DIAG_ISG_ELEMENTS {
         let _ = write!(out, ",+{}", inputs.len() - MAX_FSSM_VGPR_DIAG_ISG_ELEMENTS);
+    }
+    out
+}
+
+fn format_table1_summary(table1: &[FssmTable1Entry]) -> String {
+    let mut out = String::new();
+    for (i, entry) in table1.iter().take(MAX_FSSM_DIAG_UD_ENTRIES).enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        match *entry {
+            FssmTable1Entry::Constants {
+                root_dword_offset,
+                dword_count,
+                param_index,
+                sgpr_start,
+            } => {
+                let _ = write!(
+                    out,
+                    "c(p={param_index},dw={dword_count},off={root_dword_offset},s={sgpr_start})"
+                );
+            }
+            FssmTable1Entry::Table {
+                table_byte_offset,
+                dword_count,
+                param_index,
+                sgpr_start,
+            } => {
+                let _ = write!(
+                    out,
+                    "t(p={param_index},dw={dword_count},off=0x{table_byte_offset:x},s={sgpr_start})"
+                );
+            }
+            FssmTable1Entry::StaticSampler { sampler_index } => {
+                let _ = write!(out, "ss({sampler_index})");
+            }
+            FssmTable1Entry::ResourceHeap {
+                dword_count,
+                hint_param,
+                sgpr_start,
+            } => {
+                let _ = write!(out, "rh(p={hint_param},dw={dword_count},s={sgpr_start})");
+            }
+            FssmTable1Entry::SamplerHeap {
+                dword_count,
+                hint_param,
+                sgpr_start,
+            } => {
+                let _ = write!(out, "sh(p={hint_param},dw={dword_count},s={sgpr_start})");
+            }
+        }
+    }
+    if table1.len() > MAX_FSSM_DIAG_UD_ENTRIES {
+        let _ = write!(out, ",+{}", table1.len() - MAX_FSSM_DIAG_UD_ENTRIES);
     }
     out
 }
@@ -789,6 +849,35 @@ pub fn format_fssm_sgpr_diag(
     raw: &[u8],
     swappc_skip: Option<&str>,
 ) -> String {
+    format_fssm_sgpr_diag_with_table1(
+        stage,
+        reason,
+        uncovered,
+        read,
+        user_data,
+        &[],
+        root_sig,
+        insts,
+        hdr,
+        raw,
+        swappc_skip,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn format_fssm_sgpr_diag_with_table1(
+    stage: ShaderStage,
+    reason: &str,
+    uncovered: &[u8],
+    read: &BTreeSet<u8>,
+    user_data: &[FssmUserDataEntry],
+    table1: &[FssmTable1Entry],
+    root_sig: Option<&NyrsRootSignature>,
+    insts: &[String],
+    hdr: FssmDiagHeader,
+    raw: &[u8],
+    swappc_skip: Option<&str>,
+) -> String {
     let read_vec: Vec<u8> = read.iter().copied().collect();
     let mut ud_off = String::new();
     write_opt_hex(&mut ud_off, hdr.user_data_off);
@@ -814,6 +903,9 @@ pub fn format_fssm_sgpr_diag(
         ext.t1_sample,
         ud_sample,
     );
+    if !table1.is_empty() {
+        let _ = write!(line, " t1=[{}]", format_table1_summary(table1));
+    }
     if let Some(skip) = swappc_skip {
         let _ = write!(line, " swappc_skip={skip}");
     }
@@ -900,7 +992,11 @@ fn maybe_emit_fssm_sgpr_diag(
         return;
     }
     let stage = stage_label(Some(ctx.stage));
-    let covered_summary = format_user_data_summary(user_data);
+    let covered_summary = if !ctx.unpacked.table1.is_empty() {
+        format_table1_summary(&ctx.unpacked.table1)
+    } else {
+        format_user_data_summary(user_data)
+    };
     let root_sig_summary = format_root_sig_summary(root_sig);
     let key = (
         stage,
@@ -922,12 +1018,13 @@ fn maybe_emit_fssm_sgpr_diag(
     );
     eprintln!(
         "{}",
-        format_fssm_sgpr_diag(
+        format_fssm_sgpr_diag_with_table1(
             ctx.stage,
             reason,
             uncovered,
             real_sgpr_reads,
             user_data,
+            &ctx.unpacked.table1,
             root_sig,
             &insts,
             hdr,
@@ -1019,6 +1116,94 @@ pub struct FssmUserDataEntry {
     pub flags: u32,
 }
 
+/// One decoded binding record from `FSSM` v0x101 Table 1 (`code_end + 16`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FssmTable1Entry {
+    /// Root constants (`dw0 == 0`).
+    Constants {
+        /// Starting dword offset within the root constants parameter (`dw1`).
+        root_dword_offset: u32,
+        /// Number of consecutive 32-bit dwords / SGPRs (`dw2`).
+        dword_count: u32,
+        /// Root parameter index (`(dw4 >> 8) & 0xFF`).
+        param_index: u8,
+        /// First hardware user-data SGPR index (`dw4 & 0xFF`).
+        sgpr_start: u8,
+    },
+    /// Descriptor table base pointer (`dw0 == 3`).
+    Table {
+        /// Byte offset within the descriptor table (`dw1`).
+        table_byte_offset: u32,
+        /// Number of SGPRs (`1` for 32-bit pointer, `2` for 64-bit pointer; `dw2`).
+        dword_count: u32,
+        /// Root parameter index (`(dw4 >> 8) & 0xFF`).
+        param_index: u8,
+        /// First hardware user-data SGPR index (`dw4 & 0xFF`).
+        sgpr_start: u8,
+    },
+    /// Static sampler (`dw0 == 4`); consumes no user-data SGPR.
+    StaticSampler {
+        /// Static sampler index (`dw4 >> 8`).
+        sampler_index: u32,
+    },
+    /// Resource descriptor heap pointer (`dw0 == 5`).
+    ResourceHeap {
+        /// Number of SGPRs (`1` for 32-bit pointer, `2` for 64-bit pointer; `dw2`).
+        dword_count: u32,
+        /// Hint root parameter index (`(dw4 >> 8) & 0xFF`); falls back to the unique
+        /// `RootParamMeta::ResourceHeap` parameter when it does not match directly.
+        hint_param: u8,
+        /// First hardware user-data SGPR index (`dw4 & 0xFF`).
+        sgpr_start: u8,
+    },
+    /// Sampler descriptor heap pointer (`dw0 == 6`).
+    SamplerHeap {
+        /// Number of SGPRs (`1` for 32-bit pointer, `2` for 64-bit pointer; `dw2`).
+        dword_count: u32,
+        /// Hint root parameter index (`(dw4 >> 8) & 0xFF`); falls back to the unique
+        /// `RootParamMeta::SamplerHeap` parameter when it does not match directly.
+        hint_param: u8,
+        /// First hardware user-data SGPR index (`dw4 & 0xFF`).
+        sgpr_start: u8,
+    },
+}
+
+impl FssmTable1Entry {
+    fn sgpr_span(self) -> Option<(u8, u32)> {
+        match self {
+            Self::Constants {
+                sgpr_start,
+                dword_count,
+                ..
+            }
+            | Self::Table {
+                sgpr_start,
+                dword_count,
+                ..
+            }
+            | Self::ResourceHeap {
+                sgpr_start,
+                dword_count,
+                ..
+            }
+            | Self::SamplerHeap {
+                sgpr_start,
+                dword_count,
+                ..
+            } => Some((sgpr_start, dword_count)),
+            Self::StaticSampler { .. } => None,
+        }
+    }
+}
+
+/// Source of decoded user-data SGPR bindings extracted from an `FSSM` v0x101 image.
+enum FssmUserDataSource {
+    /// Body-relative Table 1 at `code_end + 16` (`t1_cnt` at `+0xF8`).
+    Table1(Vec<FssmTable1Entry>),
+    /// Legacy synthetic table addressed directly by `+0xF0` / `+0xFC`.
+    Legacy(Vec<FssmUserDataEntry>),
+}
+
 /// Decoded `FSSM` metadata and trimmed GFX10.3 ISA extracted from a stripped
 /// `NOBC` -> `XBCH` v3 -> `zlib` -> `FSSM` v0x101 `DXIL` chunk.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1039,8 +1224,10 @@ pub struct UnpackedFssm {
     pub code_size: usize,
     /// End offset of the ISA section within `raw` (`+0xE8`).
     pub code_end: usize,
-    /// Optional user-data SGPR binding entries parsed from `+0xF0` / `+0xFC`.
+    /// Optional legacy user-data SGPR binding entries parsed from `+0xF0` / `+0xFC`.
     pub user_data: Vec<FssmUserDataEntry>,
+    /// Optional decoded Table 1 binding entries parsed from `code_end + 16` (`+0xF8`).
+    pub table1: Vec<FssmTable1Entry>,
     /// Raw decompressed `FSSM` bytes.
     pub raw: Vec<u8>,
     /// Extracted GFX10.3 machine code with trailing `s_code_end` padding stripped.
@@ -1139,6 +1326,7 @@ fn unpack_nobc_fssm_with_diag_ctx(
         code_size: parsed.code_size,
         code_end: parsed.code_end,
         user_data: parsed.user_data,
+        table1: parsed.table1,
         isa: parsed.isa,
         raw,
     })
@@ -1220,6 +1408,7 @@ struct ParsedFssmHeader {
     code_size: usize,
     code_end: usize,
     user_data: Vec<FssmUserDataEntry>,
+    table1: Vec<FssmTable1Entry>,
     isa: Vec<u8>,
 }
 
@@ -1291,7 +1480,11 @@ fn parse_fssm_image(
         ));
     }
     let isa = strip_fssm_code_preamble(trimmed);
-    let user_data = parse_fssm_user_data(raw, code_off, code_end, stage, section_count, root_sig)?;
+    let (user_data, table1) =
+        match parse_fssm_user_data(raw, code_off, code_end, stage, section_count, root_sig)? {
+            FssmUserDataSource::Table1(t1) => (Vec::new(), t1),
+            FssmUserDataSource::Legacy(ud) => (ud, Vec::new()),
+        };
 
     Ok(ParsedFssmHeader {
         version,
@@ -1301,6 +1494,7 @@ fn parse_fssm_image(
         code_size,
         code_end,
         user_data,
+        table1,
         isa: isa.to_vec(),
     })
 }
@@ -1312,7 +1506,7 @@ fn parse_fssm_user_data(
     stage: Option<ShaderStage>,
     section_count: u32,
     root_sig: Option<&NyrsRootSignature>,
-) -> Result<Vec<FssmUserDataEntry>, ShaderBridgeError> {
+) -> Result<FssmUserDataSource, ShaderBridgeError> {
     let res = parse_fssm_user_data_inner(raw, code_off, code_end);
     if let Err(ref err) = res {
         let reason = match err {
@@ -1332,18 +1526,254 @@ fn parse_fssm_user_data(
     res
 }
 
+fn unpack_table1_sgpr_param(dw4: u32) -> Result<(u8, u8), ShaderBridgeError> {
+    if (dw4 >> 16) != 0 {
+        return Err(ShaderBridgeError::Malformed(
+            "FSSM Table 1 entry has invalid packed sgpr/param word",
+        ));
+    }
+    Ok(((dw4 & 0xFF) as u8, ((dw4 >> 8) & 0xFF) as u8))
+}
+
+fn validate_table1_sgpr_span(sgpr_start: u8, dword_count: u32) -> Result<usize, ShaderBridgeError> {
+    u32::from(sgpr_start)
+        .checked_add(dword_count)
+        .filter(|&end| end <= u32::from(FIRST_SPECIAL_SGPR))
+        .map(|end| end as usize)
+        .ok_or(ShaderBridgeError::Malformed(
+            "FSSM Table 1 SGPR range out of bounds",
+        ))
+}
+
+fn parse_fssm_table1(
+    raw: &[u8],
+    t1_base: usize,
+    t1_cnt: usize,
+) -> Result<Vec<FssmTable1Entry>, ShaderBridgeError> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum SgprOwner {
+        Constants {
+            param_index: u8,
+            sgpr_start: u8,
+            dword_count: u32,
+        },
+        Table {
+            param_index: u8,
+            sgpr_start: u8,
+            dword_count: u32,
+        },
+        ResourceHeap {
+            hint_param: u8,
+            sgpr_start: u8,
+            dword_count: u32,
+        },
+        SamplerHeap {
+            hint_param: u8,
+            sgpr_start: u8,
+            dword_count: u32,
+        },
+    }
+
+    let mut entries = Vec::with_capacity(t1_cnt);
+    let mut owners: [Option<SgprOwner>; FIRST_SPECIAL_SGPR as usize] =
+        [None; FIRST_SPECIAL_SGPR as usize];
+
+    for i in 0..t1_cnt {
+        let off = t1_base + i * FSSM_USER_DATA_ENTRY_BYTES;
+        let dw0 = read_u32_le(raw, off);
+        let dw1 = read_u32_le(raw, off + 4);
+        let dw2 = read_u32_le(raw, off + 8);
+        let dw4 = read_u32_le(raw, off + 16);
+
+        let (entry, owner, sgpr_start, sgpr_end, allow_dedup) = match dw0 {
+            0 => {
+                if dw2 == 0 {
+                    return Err(ShaderBridgeError::Malformed(
+                        "FSSM Table 1 constants entry has zero dword_count",
+                    ));
+                }
+                dw1.checked_add(dw2)
+                    .filter(|&end| end <= MAX_FSSM_ROOT_DWORDS)
+                    .ok_or(ShaderBridgeError::Malformed(
+                        "FSSM Table 1 root dword range out of bounds",
+                    ))?;
+                let (sgpr_start, param_index) = unpack_table1_sgpr_param(dw4)?;
+                let sgpr_end = validate_table1_sgpr_span(sgpr_start, dw2)?;
+                (
+                    FssmTable1Entry::Constants {
+                        root_dword_offset: dw1,
+                        dword_count: dw2,
+                        param_index,
+                        sgpr_start,
+                    },
+                    SgprOwner::Constants {
+                        param_index,
+                        sgpr_start,
+                        dword_count: dw2,
+                    },
+                    sgpr_start as usize,
+                    sgpr_end,
+                    false,
+                )
+            }
+            3 => {
+                if !matches!(dw2, 1 | 2) {
+                    return Err(ShaderBridgeError::Malformed(
+                        "FSSM Table 1 descriptor table entry has invalid dword_count",
+                    ));
+                }
+                let (sgpr_start, param_index) = unpack_table1_sgpr_param(dw4)?;
+                let sgpr_end = validate_table1_sgpr_span(sgpr_start, dw2)?;
+                (
+                    FssmTable1Entry::Table {
+                        table_byte_offset: dw1,
+                        dword_count: dw2,
+                        param_index,
+                        sgpr_start,
+                    },
+                    SgprOwner::Table {
+                        param_index,
+                        sgpr_start,
+                        dword_count: dw2,
+                    },
+                    sgpr_start as usize,
+                    sgpr_end,
+                    true,
+                )
+            }
+            4 => {
+                entries.push(FssmTable1Entry::StaticSampler {
+                    sampler_index: dw4 >> 8,
+                });
+                continue;
+            }
+            5 => {
+                if !matches!(dw2, 1 | 2) {
+                    return Err(ShaderBridgeError::Malformed(
+                        "FSSM Table 1 resource heap entry has invalid dword_count",
+                    ));
+                }
+                let (sgpr_start, hint_param) = unpack_table1_sgpr_param(dw4)?;
+                let sgpr_end = validate_table1_sgpr_span(sgpr_start, dw2)?;
+                (
+                    FssmTable1Entry::ResourceHeap {
+                        dword_count: dw2,
+                        hint_param,
+                        sgpr_start,
+                    },
+                    SgprOwner::ResourceHeap {
+                        hint_param,
+                        sgpr_start,
+                        dword_count: dw2,
+                    },
+                    sgpr_start as usize,
+                    sgpr_end,
+                    false,
+                )
+            }
+            6 => {
+                if !matches!(dw2, 1 | 2) {
+                    return Err(ShaderBridgeError::Malformed(
+                        "FSSM Table 1 sampler heap entry has invalid dword_count",
+                    ));
+                }
+                let (sgpr_start, hint_param) = unpack_table1_sgpr_param(dw4)?;
+                let sgpr_end = validate_table1_sgpr_span(sgpr_start, dw2)?;
+                (
+                    FssmTable1Entry::SamplerHeap {
+                        dword_count: dw2,
+                        hint_param,
+                        sgpr_start,
+                    },
+                    SgprOwner::SamplerHeap {
+                        hint_param,
+                        sgpr_start,
+                        dword_count: dw2,
+                    },
+                    sgpr_start as usize,
+                    sgpr_end,
+                    false,
+                )
+            }
+            _ => {
+                return Err(ShaderBridgeError::Unsupported(
+                    "unsupported FSSM Table 1 binding kind",
+                ));
+            }
+        };
+
+        let existing_any = owners[sgpr_start..sgpr_end].iter().any(Option::is_some);
+        if existing_any {
+            if allow_dedup
+                && owners[sgpr_start..sgpr_end]
+                    .iter()
+                    .all(|&o| o == Some(owner))
+            {
+                // Multiple `dw0 == 3` records sharing the exact same
+                // `(Table, param_index, sgpr_start, dword_count)` represent
+                // distinct offsets within the same descriptor table root slot.
+                continue;
+            }
+            return Err(ShaderBridgeError::Malformed(
+                "FSSM Table 1 entries have overlapping SGPRs",
+            ));
+        }
+        for slot in &mut owners[sgpr_start..sgpr_end] {
+            *slot = Some(owner);
+        }
+        entries.push(entry);
+    }
+
+    Ok(entries)
+}
+
+fn has_fssm_table1_layout(
+    raw: &[u8],
+    code_end: usize,
+    user_data_off: u32,
+    t1_cnt: u32,
+) -> Option<(usize, usize)> {
+    if t1_cnt == 0 {
+        return None;
+    }
+    let cnt = t1_cnt as usize;
+    if cnt > MAX_FSSM_TABLE1_ENTRIES {
+        return None;
+    }
+    let t1_bytes = cnt.checked_mul(FSSM_USER_DATA_ENTRY_BYTES)?;
+    let t1_base = code_end.checked_add(FSSM_TABLE1_CODE_END_BYTES)?;
+    let t1_end = t1_base.checked_add(t1_bytes)?;
+    if t1_end > raw.len() {
+        return None;
+    }
+    let has_code_end_pad = (0..4).all(|i| read_u32_le(raw, code_end + i * 4) == S_CODE_END);
+    if !has_code_end_pad {
+        return None;
+    }
+    let body_t2_off = code_end.checked_add(t1_bytes)?;
+    if user_data_off != FSSM_NO_USER_DATA_OFFSET && (user_data_off as usize) != body_t2_off {
+        return None;
+    }
+    Some((t1_base, cnt))
+}
+
 fn parse_fssm_user_data_inner(
     raw: &[u8],
     code_off: usize,
     code_end: usize,
-) -> Result<Vec<FssmUserDataEntry>, ShaderBridgeError> {
+) -> Result<FssmUserDataSource, ShaderBridgeError> {
     // Minimal synthetic headers stop at 0xF0 with ISA immediately following,
-    // so only inspect +0xF0/+0xFC when the code section starts at or after 0x100.
+    // so only inspect +0xF0/+0xF8/+0xFC when the code section starts at or after 0x100.
     if code_off < FSSM_USER_DATA_HEADER_BYTES || raw.len() < FSSM_USER_DATA_HEADER_BYTES {
-        return Ok(Vec::new());
+        return Ok(FssmUserDataSource::Legacy(Vec::new()));
     }
 
     let user_data_off = read_u32_le(raw, 0xF0);
+    let t1_cnt = read_u32_le(raw, FSSM_T1_COUNT_OFFSET);
+    if let Some((t1_base, cnt)) = has_fssm_table1_layout(raw, code_end, user_data_off, t1_cnt) {
+        return parse_fssm_table1(raw, t1_base, cnt).map(FssmUserDataSource::Table1);
+    }
+
     let user_data_count = read_u32_le(raw, 0xFC);
 
     if user_data_off == FSSM_NO_USER_DATA_OFFSET {
@@ -1352,10 +1782,10 @@ fn parse_fssm_user_data_inner(
                 "FSSM user-data table count non-zero with absent offset sentinel",
             ));
         }
-        return Ok(Vec::new());
+        return Ok(FssmUserDataSource::Legacy(Vec::new()));
     }
     if user_data_count == 0 {
-        return Ok(Vec::new());
+        return Ok(FssmUserDataSource::Legacy(Vec::new()));
     }
 
     let count = user_data_count as usize;
@@ -1434,7 +1864,7 @@ fn parse_fssm_user_data_inner(
         entries.push(entry);
     }
 
-    Ok(entries)
+    Ok(FssmUserDataSource::Legacy(entries))
 }
 
 fn strip_fssm_code_preamble(code: &[u8]) -> &[u8] {
@@ -1533,8 +1963,13 @@ pub fn compile_nobc_fssm_to_spirv(
         unpacked: &unpacked,
         swappc_skip,
     };
-    let (root_block, bindings) =
-        build_root_layout_and_bindings(&real_sgpr_reads, &unpacked.user_data, root_sig, &diag_ctx)?;
+    let (root_block, bindings) = build_root_layout_and_bindings(
+        &real_sgpr_reads,
+        &unpacked.user_data,
+        &unpacked.table1,
+        root_sig,
+        &diag_ctx,
+    )?;
 
     // Patch proved-dead 4-byte prolog instructions to `s_nop 0` (preserving all
     // byte offsets) and rebuild the IR once so `io_inputs` matches the module
@@ -1542,10 +1977,11 @@ pub fn compile_nobc_fssm_to_spirv(
     // - Fragment `s_mov_b32 m0, s<N>` when `m0` is used solely for `v_interp_*`.
     // - Vertex entry-block `s_swappc_b64 s[dst:dst+1], s[src:src+1]` when its
     //   return-PC pair has zero uses and its entry SGPR source pair has no other
-    //   reads. Dropping the external fetch-subroutine call is sound only because
-    //   downstream reads of callee-loaded state remain fail-closed via
-    //   `derive_stage_inputs` (host-supplied `v0`/`v3` only, with no ISG user
-    //   attributes) and SGPR coverage checks (`build_root_layout_and_bindings`).
+    //   reads. Dropping the external fetch-subroutine call is sound because
+    //   Vulkan fixed-function vertex input replaces the RDNA2 software fetch
+    //   shader via `Input::Attribute { row, channel }`, while any VGPR not
+    //   declared in `ISG1` or `v0`/`v3` fails closed in `derive_stage_inputs`
+    //   and any uncovered SGPR fails closed in `build_root_layout_and_bindings`.
     if !prim_mask_m0_inits.is_empty() || !elided_swappcs.is_empty() {
         let mut patched_isa = unpacked.isa.clone();
         for off in prim_mask_m0_inits.into_iter().chain(elided_swappcs) {
@@ -1625,9 +2061,41 @@ fn root_block_from_nyrs(rs: &NyrsRootSignature) -> Result<RootBlock, ShaderBridg
     Ok(RootBlock::layout(&shapes, !rs.static_samplers.is_empty())?)
 }
 
+fn resolve_heap_param(
+    rs: &NyrsRootSignature,
+    hint_param: u8,
+    is_resource_heap: bool,
+) -> Option<usize> {
+    let matches_kind = |p: &RootParamMeta| -> bool {
+        if is_resource_heap {
+            matches!(p, RootParamMeta::ResourceHeap)
+        } else {
+            matches!(p, RootParamMeta::SamplerHeap)
+        }
+    };
+    if rs
+        .parameters
+        .get(hint_param as usize)
+        .is_some_and(matches_kind)
+    {
+        return Some(hint_param as usize);
+    }
+    let mut found = None;
+    for (i, param) in rs.parameters.iter().enumerate() {
+        if matches_kind(param) {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(i);
+        }
+    }
+    found
+}
+
 fn build_root_layout_and_bindings(
     real_sgpr_reads: &BTreeSet<u8>,
     user_data: &[FssmUserDataEntry],
+    table1: &[FssmTable1Entry],
     root_sig: Option<&NyrsRootSignature>,
     diag_ctx: &FssmSgprDiagCtx<'_>,
 ) -> Result<(RootBlock, Vec<(u8, SgprBinding)>), ShaderBridgeError> {
@@ -1637,6 +2105,9 @@ fn build_root_layout_and_bindings(
             None => RootBlock::layout(&[], false)?,
         };
         return Ok((root_block, Vec::new()));
+    }
+    if !table1.is_empty() {
+        return build_root_layout_and_bindings_table1(real_sgpr_reads, table1, root_sig, diag_ctx);
     }
     if user_data.is_empty() {
         if crate::trace::d3d12_trace_enabled() && !SGPR_DIAG_DEDUPER.is_full() {
@@ -1829,6 +2300,274 @@ fn build_root_layout_and_bindings(
     }
 }
 
+fn build_root_layout_and_bindings_table1(
+    real_sgpr_reads: &BTreeSet<u8>,
+    table1: &[FssmTable1Entry],
+    root_sig: Option<&NyrsRootSignature>,
+    diag_ctx: &FssmSgprDiagCtx<'_>,
+) -> Result<(RootBlock, Vec<(u8, SgprBinding)>), ShaderBridgeError> {
+    let mut covered = [false; FIRST_SPECIAL_SGPR as usize];
+    let mut any_sgpr_entry = false;
+    for &entry in table1 {
+        if let Some((sgpr_start, dword_count)) = entry.sgpr_span() {
+            any_sgpr_entry = true;
+            let start = u32::from(sgpr_start);
+            for sgpr in start..(start + dword_count) {
+                covered[sgpr as usize] = true;
+            }
+        }
+    }
+    if !any_sgpr_entry {
+        if crate::trace::d3d12_trace_enabled() && !SGPR_DIAG_DEDUPER.is_full() {
+            let uncovered: Vec<u8> = real_sgpr_reads.iter().copied().collect();
+            maybe_emit_fssm_sgpr_diag(
+                diag_ctx,
+                "missing_user_data",
+                &uncovered,
+                real_sgpr_reads,
+                &[],
+                root_sig,
+            );
+        }
+        return Err(ShaderBridgeError::Unsupported(
+            "NOBC FSSM user SGPR binding layout unavailable: missing user-data table",
+        ));
+    }
+    if real_sgpr_reads.iter().any(|&sgpr| !covered[sgpr as usize]) {
+        if crate::trace::d3d12_trace_enabled() && !SGPR_DIAG_DEDUPER.is_full() {
+            let uncovered: Vec<u8> = real_sgpr_reads
+                .iter()
+                .copied()
+                .filter(|&sgpr| !covered[sgpr as usize])
+                .collect();
+            maybe_emit_fssm_sgpr_diag(
+                diag_ctx,
+                "uncovered_sgpr",
+                &uncovered,
+                real_sgpr_reads,
+                &[],
+                root_sig,
+            );
+        }
+        return Err(ShaderBridgeError::Unsupported(
+            "NOBC FSSM user SGPR binding layout unavailable: uncovered SGPR read",
+        ));
+    }
+
+    let entry_is_read = |entry: FssmTable1Entry| -> bool {
+        let Some((sgpr_start, dword_count)) = entry.sgpr_span() else {
+            return false;
+        };
+        let start = u32::from(sgpr_start);
+        (start..(start + dword_count)).any(|sgpr| real_sgpr_reads.contains(&(sgpr as u8)))
+    };
+
+    if let Some(rs) = root_sig {
+        let root_block = root_block_from_nyrs(rs)?;
+        let mut bindings = Vec::new();
+        for &entry in table1 {
+            if !entry_is_read(entry) {
+                continue;
+            }
+            match entry {
+                FssmTable1Entry::StaticSampler { .. } => {}
+                FssmTable1Entry::Constants {
+                    root_dword_offset,
+                    dword_count,
+                    param_index,
+                    sgpr_start,
+                } => {
+                    let Some(param) = rs.parameters.get(param_index as usize) else {
+                        maybe_emit_fssm_sgpr_diag(
+                            diag_ctx,
+                            "param_oob",
+                            &[],
+                            real_sgpr_reads,
+                            &[],
+                            root_sig,
+                        );
+                        return Err(ShaderBridgeError::Unsupported(
+                            "NOBC FSSM user SGPR binding layout unavailable: param_index out of bounds",
+                        ));
+                    };
+                    let RootParamMeta::Constants {
+                        dword_count: rs_dwords,
+                        ..
+                    } = param
+                    else {
+                        maybe_emit_fssm_sgpr_diag(
+                            diag_ctx,
+                            "unsupported_shape",
+                            &[],
+                            real_sgpr_reads,
+                            &[],
+                            root_sig,
+                        );
+                        return Err(ShaderBridgeError::Unsupported(
+                            "NOBC FSSM user SGPR binding layout unavailable: unsupported parameter entry shape",
+                        ));
+                    };
+                    if !root_dword_offset
+                        .checked_add(dword_count)
+                        .is_some_and(|end| end <= *rs_dwords)
+                    {
+                        maybe_emit_fssm_sgpr_diag(
+                            diag_ctx,
+                            "unsupported_shape",
+                            &[],
+                            real_sgpr_reads,
+                            &[],
+                            root_sig,
+                        );
+                        return Err(ShaderBridgeError::Unsupported(
+                            "NOBC FSSM user SGPR binding layout unavailable: unsupported parameter entry shape",
+                        ));
+                    }
+                    let field = param_index as usize;
+                    for i in 0..dword_count {
+                        bindings.push((
+                            sgpr_start + i as u8,
+                            SgprBinding::Constant {
+                                field,
+                                dword: root_dword_offset + i,
+                            },
+                        ));
+                    }
+                }
+                FssmTable1Entry::Table {
+                    dword_count,
+                    param_index,
+                    sgpr_start,
+                    ..
+                } => {
+                    let Some(param) = rs.parameters.get(param_index as usize) else {
+                        maybe_emit_fssm_sgpr_diag(
+                            diag_ctx,
+                            "param_oob",
+                            &[],
+                            real_sgpr_reads,
+                            &[],
+                            root_sig,
+                        );
+                        return Err(ShaderBridgeError::Unsupported(
+                            "NOBC FSSM user SGPR binding layout unavailable: param_index out of bounds",
+                        ));
+                    };
+                    let RootParamMeta::Table { ranges, .. } = param else {
+                        maybe_emit_fssm_sgpr_diag(
+                            diag_ctx,
+                            "unsupported_shape",
+                            &[],
+                            real_sgpr_reads,
+                            &[],
+                            root_sig,
+                        );
+                        return Err(ShaderBridgeError::Unsupported(
+                            "NOBC FSSM user SGPR binding layout unavailable: unsupported parameter entry shape",
+                        ));
+                    };
+                    if ranges.is_empty() {
+                        maybe_emit_fssm_sgpr_diag(
+                            diag_ctx,
+                            "unsupported_shape",
+                            &[],
+                            real_sgpr_reads,
+                            &[],
+                            root_sig,
+                        );
+                        return Err(ShaderBridgeError::Unsupported(
+                            "NOBC FSSM user SGPR binding layout unavailable: empty descriptor table",
+                        ));
+                    }
+                    let field = param_index as usize;
+                    if dword_count == 1 {
+                        bindings.push((sgpr_start, SgprBinding::TablePtr32 { field, range: 0 }));
+                    } else {
+                        bindings.push((sgpr_start, SgprBinding::TableLo { field, range: 0 }));
+                        bindings.push((sgpr_start + 1, SgprBinding::TableHi { field, range: 0 }));
+                    }
+                }
+                FssmTable1Entry::ResourceHeap {
+                    dword_count,
+                    hint_param,
+                    sgpr_start,
+                } => {
+                    let Some(field) = resolve_heap_param(rs, hint_param, true) else {
+                        maybe_emit_fssm_sgpr_diag(
+                            diag_ctx,
+                            "unsupported_shape",
+                            &[],
+                            real_sgpr_reads,
+                            &[],
+                            root_sig,
+                        );
+                        return Err(ShaderBridgeError::Unsupported(
+                            "NOBC FSSM user SGPR binding layout unavailable: missing or ambiguous resource heap parameter",
+                        ));
+                    };
+                    if dword_count == 1 {
+                        bindings
+                            .push((sgpr_start, SgprBinding::Heap(HeapBinding::Ptr32 { field })));
+                    } else {
+                        bindings.push((sgpr_start, SgprBinding::Heap(HeapBinding::Lo { field })));
+                        bindings
+                            .push((sgpr_start + 1, SgprBinding::Heap(HeapBinding::Hi { field })));
+                    }
+                }
+                FssmTable1Entry::SamplerHeap {
+                    dword_count,
+                    hint_param,
+                    sgpr_start,
+                } => {
+                    let Some(field) = resolve_heap_param(rs, hint_param, false) else {
+                        maybe_emit_fssm_sgpr_diag(
+                            diag_ctx,
+                            "unsupported_shape",
+                            &[],
+                            real_sgpr_reads,
+                            &[],
+                            root_sig,
+                        );
+                        return Err(ShaderBridgeError::Unsupported(
+                            "NOBC FSSM user SGPR binding layout unavailable: missing or ambiguous sampler heap parameter",
+                        ));
+                    };
+                    if dword_count == 1 {
+                        bindings
+                            .push((sgpr_start, SgprBinding::Heap(HeapBinding::Ptr32 { field })));
+                    } else {
+                        bindings.push((sgpr_start, SgprBinding::Heap(HeapBinding::Lo { field })));
+                        bindings
+                            .push((sgpr_start + 1, SgprBinding::Heap(HeapBinding::Hi { field })));
+                    }
+                }
+            }
+        }
+        Ok((root_block, bindings))
+    } else {
+        let mut shapes = Vec::new();
+        let mut bindings = Vec::new();
+        for &entry in table1 {
+            if !entry_is_read(entry) {
+                continue;
+            }
+            let Some((sgpr_start, dword_count)) = entry.sgpr_span() else {
+                continue;
+            };
+            let field = shapes.len();
+            shapes.push(RootShape::Constants(dword_count));
+            for i in 0..dword_count {
+                bindings.push((
+                    sgpr_start + i as u8,
+                    SgprBinding::Constant { field, dword: i },
+                ));
+            }
+        }
+        let root_block = RootBlock::layout(&shapes, false)?;
+        Ok((root_block, bindings))
+    }
+}
+
 fn validate_stage_exports(
     program: &ir::Program,
     stage: ShaderStage,
@@ -1876,37 +2615,69 @@ fn derive_stage_inputs(
 
     match stage {
         ShaderStage::Vertex => {
-            let has_user_attrs = container.inputs.iter().any(|el| {
-                el.system_value_type == 0
-                    && !matches!(
+            let mut vgpr_map: HashMap<u8, Input> = HashMap::new();
+            vgpr_map.insert(0, Input::VertexId);
+            vgpr_map.insert(3, Input::InstanceId);
+            for el in &container.inputs {
+                if el.system_value_type != 0
+                    || matches!(
                         el.semantic_name.to_ascii_uppercase().as_str(),
                         "SV_VERTEXID" | "SV_INSTANCEID" | "SV_PRIMITIVEID"
                     )
-            });
-            for &reg in real_vgpr_reads {
-                match reg {
-                    0 if !has_user_attrs => {
-                        if let Some(val) = find_input(Reg::V(0)) {
-                            io_inputs.push((val, Input::VertexId));
-                        }
+                {
+                    continue;
+                }
+                let mask = el.mask & 0xF;
+                if el.register > 62 || mask == 0 {
+                    maybe_emit_fssm_vgpr_diag(
+                        stage,
+                        "vertex_isg_invalid",
+                        real_vgpr_reads,
+                        &container.inputs,
+                        unpacked,
+                    );
+                    return Err(ShaderBridgeError::Unsupported(
+                        "NOBC FSSM vertex ISG1 attribute register or mask invalid",
+                    ));
+                }
+                let row = el.register as u8;
+                for ch in 0u8..4 {
+                    if (mask & (1 << ch)) == 0 {
+                        continue;
                     }
-                    3 if !has_user_attrs => {
-                        if let Some(val) = find_input(Reg::V(3)) {
-                            io_inputs.push((val, Input::InstanceId));
-                        }
-                    }
-                    _ => {
+                    let vgpr = 4u8 + row * 4 + ch;
+                    if vgpr_map
+                        .insert(vgpr, Input::Attribute { row, channel: ch })
+                        .is_some()
+                    {
                         maybe_emit_fssm_vgpr_diag(
                             stage,
-                            "vertex_vgpr_unmapped",
+                            "vertex_isg_duplicate",
                             real_vgpr_reads,
                             &container.inputs,
                             unpacked,
                         );
                         return Err(ShaderBridgeError::Unsupported(
-                            "NOBC FSSM vertex VGPR input mapping unavailable",
+                            "NOBC FSSM vertex ISG1 attribute VGPR collision",
                         ));
                     }
+                }
+            }
+            for &reg in real_vgpr_reads {
+                let Some(&input) = vgpr_map.get(&reg) else {
+                    maybe_emit_fssm_vgpr_diag(
+                        stage,
+                        "vertex_vgpr_unmapped",
+                        real_vgpr_reads,
+                        &container.inputs,
+                        unpacked,
+                    );
+                    return Err(ShaderBridgeError::Unsupported(
+                        "NOBC FSSM vertex VGPR input mapping unavailable",
+                    ));
+                };
+                if let Some(val) = find_input(Reg::V(reg)) {
+                    io_inputs.push((val, input));
                 }
             }
         }
@@ -2004,12 +2775,14 @@ fn is_control_flow_name(name: &str) -> bool {
 /// instructions in entry block 0 that may be safely patched to `s_nop 0`.
 ///
 /// Soundness premise: patching `s_swappc_b64` to `s_nop 0` drops the external
-/// fetch-subroutine call itself. This is sound ONLY because downstream reads of
-/// callee-loaded state remain strictly fail-closed:
+/// fetch-subroutine call itself. This is sound because Vulkan fixed-function
+/// vertex input replaces the RDNA2 software fetch shader via
+/// `Input::Attribute { row, channel }`, while downstream reads remain strictly
+/// fail-closed:
 /// - `derive_stage_inputs` restricts vertex entry VGPR reads to host-supplied
-///   `v0` (`SV_VertexID`) and `v3` (`SV_InstanceId`) when `ISG1` has no user
-///   attributes, rejecting any other entry VGPR (such as a callee-loaded vertex
-///   attribute) or any vertex shader with user attributes in `ISG1`.
+///   `v0` (`SV_VertexID`), `v3` (`SV_InstanceId`), and declared `ISG1` user
+///   attribute channels (`v[4 + register * 4 + channel]`), rejecting any other
+///   entry VGPR.
 /// - `build_root_layout_and_bindings` rejects any uncovered entry SGPR read.
 ///
 /// Returns `(elided_offsets, skip_reason)`, failing closed (empty vector)
