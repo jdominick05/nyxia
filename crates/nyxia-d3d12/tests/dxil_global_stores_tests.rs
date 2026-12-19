@@ -229,6 +229,11 @@ enum ConstSpec {
     Float(u32),
     Aggregate(Vec<usize>),
     Data(Vec<u64>),
+    CeGep {
+        ptr_ty: usize,
+        ptr: usize,
+        indices: Vec<(usize, usize)>,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -394,6 +399,12 @@ impl FunctionBody {
         self.records.push((44, ops));
     }
 
+    fn alloca(&mut self, elem_ty: usize, size_ty: usize, size_val: usize) -> usize {
+        // FUNC_CODE_INST_ALLOCA (19): [elem_ty, size_ty, size_val, align | (1 << 6)]
+        let ops = vec![elem_ty as u64, size_ty as u64, size_val as u64, 1 << 6];
+        self.raw_with_result(19, &ops)
+    }
+
     fn phi(&mut self, ty: usize, incoming: &[(usize, usize)]) -> usize {
         let mut ops = vec![ty as u64];
         for &(val, pred) in incoming {
@@ -455,6 +466,9 @@ impl ModuleBuilder {
     fn ty_void(&mut self) -> usize {
         self.add_type(TypeSpec::Void)
     }
+    fn ty_f16(&mut self) -> usize {
+        self.add_type(TypeSpec::Half)
+    }
     fn ty_f32(&mut self) -> usize {
         self.add_type(TypeSpec::Float)
     }
@@ -466,6 +480,9 @@ impl ModuleBuilder {
     }
     fn ty_i8(&mut self) -> usize {
         self.add_type(TypeSpec::Int(8))
+    }
+    fn ty_i16(&mut self) -> usize {
+        self.add_type(TypeSpec::Int(16))
     }
     fn ty_i32(&mut self) -> usize {
         self.add_type(TypeSpec::Int(32))
@@ -796,6 +813,18 @@ fn emit_const(bw: &mut BitWriter, spec: &ConstSpec) {
             bw.unabbrev(7, &ops);
         }
         ConstSpec::Data(words) => bw.unabbrev(22, words),
+        ConstSpec::CeGep {
+            ptr_ty,
+            ptr,
+            indices,
+        } => {
+            let mut ops = vec![*ptr_ty as u64, *ptr as u64];
+            for &(ity, ival) in indices {
+                ops.push(ity as u64);
+                ops.push(ival as u64);
+            }
+            bw.unabbrev(12, &ops); // CST_CODE_CE_INBOUNDS_GEP
+        }
     }
 }
 
@@ -1976,15 +2005,15 @@ fn unsupported_i64_ops_and_vbr_overflow_are_refused() {
         expect_unsupported(err, "unsupported scalar bitcast in DXIL");
     }
 
-    // Non-TGSM (addrspace(0)) Load of i64.
+    // Unsupported addrspace(5) Load of i64.
     {
         let mut m = ModuleBuilder::new();
         let void_ty = m.ty_void();
         let i64_ty = m.ty_i64();
         let ptr_ty = m.ty_ptr(i64_ty);
         let void_fn = m.ty_fn(void_ty, &[]);
-        // flags: addrspace = 0 (private read-only global)
-        let gv = m.add_global_var(ptr_ty, 0, None);
+        // flags: addrspace = 5 (unsupported)
+        let gv = m.add_global_var(ptr_ty, 5 << 2, None);
         let main = m.add_function(void_fn, false, Some("main"));
         let mut mb = m.begin_body(main, 1);
         mb.load(gv, i64_ty);
@@ -1992,7 +2021,7 @@ fn unsupported_i64_ops_and_vbr_overflow_are_refused() {
         m.attach(main, mb);
         let err =
             compile_dxil_to_spirv(&m.finish_compute(), ShaderStage::Compute, None).unwrap_err();
-        expect_unsupported(err, "unsupported 64-bit integer load/store in DXIL");
+        expect_unsupported(err, "unsupported global address space in DXIL");
     }
 }
 
@@ -2519,4 +2548,1092 @@ fn console_global_store_signature_and_declaration_refusals() {
             compile_dxil_to_spirv(&m.finish_compute(), ShaderStage::Compute, None).unwrap_err();
         expect_unsupported(err, "unsupported console intrinsic signature in DXIL");
     }
+}
+
+// ---------------------------------------------------------------------------
+// Issue #242: addrspace(0) private globals (scalars, arrays, mutable stores)
+// ---------------------------------------------------------------------------
+
+fn assert_no_forbidden_priv_caps(words: &[u32]) {
+    const CAP_FLOAT16: u32 = 9;
+    const CAP_INT16: u32 = 22;
+    const CAP_INT8: u32 = 39;
+    const OP_TYPE_FLOAT: u16 = 22;
+    assert_no_int64(words);
+    for inst in iter_spv(words) {
+        if inst.op == OP_CAPABILITY {
+            if let Some(&cap) = inst.ops.first() {
+                assert!(
+                    cap != CAP_FLOAT16 && cap != CAP_INT16 && cap != CAP_INT8,
+                    "SPIR-V must not declare narrow cap {cap}"
+                );
+            }
+        }
+        if inst.op == OP_TYPE_INT && matches!(inst.ops.get(1), Some(&8 | &16)) {
+            panic!("SPIR-V must not declare narrow OpTypeInt {:?}", inst.ops);
+        }
+        if inst.op == OP_TYPE_FLOAT && inst.ops.get(1) == Some(&16) {
+            panic!("SPIR-V must not declare OpTypeFloat 16");
+        }
+    }
+}
+
+fn compile_priv_ok(dxbc: &[u8], root_sig: Option<&NyrsRootSignature>) -> Vec<u32> {
+    let spv = compile_dxil_to_spirv(dxbc, ShaderStage::Compute, root_sig)
+        .expect("expected private-global DXIL compilation to succeed");
+    assert_no_forbidden_priv_caps(&spv);
+    validate_with_spirv_val(&spv);
+    spv
+}
+
+fn audit_dxbc_summary(dxbc: &[u8]) -> nyxia_d3d12::dxil_scan::DxilScanSummary {
+    let mut scanner = nyxia_d3d12::dxil_scan::DxilScanner::new(
+        nyxia_d3d12::dxil_scan::DxilScanOptions::default(),
+    );
+    scanner.scan_bytes(dxbc);
+    scanner.finish()
+}
+
+fn assert_audit_clean(dxbc: &[u8], label: &str) {
+    let summary = audit_dxbc_summary(dxbc);
+    assert!(
+        summary.unsupported_insts.is_empty(),
+        "{label}: expected clean audit, got unsupported_insts={:?}",
+        summary.unsupported_insts
+    );
+}
+
+#[test]
+fn private_global_mutable_scalars_all_types() {
+    let mut m = ModuleBuilder::new();
+    let void_ty = m.ty_void();
+    let f32_ty = m.ty_f32();
+    let f16_ty = m.ty_f16();
+    let i1_ty = m.ty_i1();
+    let i8_ty = m.ty_i8();
+    let i16_ty = m.ty_i16();
+    let i32_ty = m.ty_i32();
+    let i64_ty = m.ty_i64();
+    let void_fn = m.ty_fn(void_ty, &[]);
+
+    // Mutable addrspace(0) explicit-type globals (flags = 0x2: !is_constant | explicit_ty).
+    let gv_f32 = m.add_global_var(f32_ty, 0x2, Some(0));
+    let gv_f32_z = m.add_global_var(f32_ty, 0x2, None);
+    let gv_f16 = m.add_global_var(f16_ty, 0x2, Some(1));
+    let gv_i1 = m.add_global_var(i1_ty, 0x2, Some(2));
+    let gv_i8 = m.add_global_var(i8_ty, 0x2, Some(3));
+    let gv_i16 = m.add_global_var(i16_ty, 0x2, Some(4));
+    let gv_i32 = m.add_global_var(i32_ty, 0x2, Some(5));
+    let gv_i32_z = m.add_global_var(i32_ty, 0x2, None);
+    let gv_i64 = m.add_global_var(i64_ty, 0x2, Some(6));
+    let gv_i64_z = m.add_global_var(i64_ty, 0x2, None);
+
+    let main = m.add_function(void_fn, false, Some("main"));
+    let _c_f32 = m.add_const(f32_ty, ConstSpec::Float(1.5f32.to_bits())); // 0
+    let _c_f16 = m.add_const(f16_ty, ConstSpec::Float(0x3C00)); // 1 (1.0h)
+    let _c_i1 = m.add_const(i1_ty, ConstSpec::Int(1)); // 2 (true)
+    let _c_i8 = m.add_const(i8_ty, ConstSpec::Int(7)); // 3
+    let _c_i16 = m.add_const(i16_ty, ConstSpec::Int(1000)); // 4
+    let _c_i32 = m.add_const(i32_ty, ConstSpec::Int(42)); // 5
+    let _c_i64 = m.add_const_i64(i64_ty, 0x0000_0002_0000_0003); // 6
+    let c_f32_add = m.add_const(f32_ty, ConstSpec::Float(2.0f32.to_bits()));
+    let c_i32_add = m.add_const(i32_ty, ConstSpec::Int(5));
+    let c_i64_add = m.add_const_i64(i64_ty, 9);
+    let c_false = m.add_const(i1_ty, ConstSpec::Int(0));
+    m.set_entry_metadata(i32_ty, main.val_id, [1, 1, 1]);
+
+    let mut mb = m.begin_body(main, 1);
+    let lf = mb.load(gv_f32, f32_ty);
+    let nf = mb.binop(lf, c_f32_add, 0);
+    mb.store(gv_f32, nf);
+    let lfz = mb.load(gv_f32_z, f32_ty);
+    mb.store(gv_f32_z, lfz);
+
+    let lh = mb.load(gv_f16, f16_ty);
+    mb.store(gv_f16, lh);
+
+    let lb = mb.load(gv_i1, i1_ty);
+    let nb = mb.select(lb, c_false, lb);
+    mb.store(gv_i1, nb);
+
+    let l8 = mb.load(gv_i8, i8_ty);
+    mb.store(gv_i8, l8);
+
+    let l16 = mb.load(gv_i16, i16_ty);
+    mb.store(gv_i16, l16);
+
+    let l32 = mb.load(gv_i32, i32_ty);
+    let n32 = mb.binop(l32, c_i32_add, 0);
+    mb.store(gv_i32, n32);
+    let l32z = mb.load(gv_i32_z, i32_ty);
+    mb.store(gv_i32_z, l32z);
+
+    let l64 = mb.load(gv_i64, i64_ty);
+    let n64 = mb.binop(l64, c_i64_add, 0);
+    mb.store(gv_i64, n64);
+    let l64z = mb.load(gv_i64_z, i64_ty);
+    mb.store(gv_i64_z, l64z);
+    mb.ret_void();
+    m.attach(main, mb);
+
+    let dxbc = m.finish_compute();
+    let spv = compile_priv_ok(&dxbc, None);
+    assert!(iter_spv(&spv).iter().any(|i| i.op == OP_STORE));
+    assert!(iter_spv(&spv).iter().any(|i| i.op == OP_LOAD));
+    assert_audit_clean(&dxbc, "private_global_mutable_scalars_all_types");
+}
+
+#[test]
+fn private_global_arrays_1d_and_2d_and_narrow() {
+    let mut m = ModuleBuilder::new();
+    let void_ty = m.ty_void();
+    let f32_ty = m.ty_f32();
+    let f16_ty = m.ty_f16();
+    let i1_ty = m.ty_i1();
+    let i8_ty = m.ty_i8();
+    let i16_ty = m.ty_i16();
+    let i32_ty = m.ty_i32();
+    let i64_ty = m.ty_i64();
+    let arr_f32 = m.ty_array(f32_ty, 4);
+    let arr_f16 = m.ty_array(f16_ty, 4);
+    let arr_i1 = m.ty_array(i1_ty, 4);
+    let arr_i8 = m.ty_array(i8_ty, 4);
+    let arr_i16 = m.ty_array(i16_ty, 4);
+    let arr_i32 = m.ty_array(i32_ty, 4);
+    let arr_i64 = m.ty_array(i64_ty, 4);
+    let arr_2d = m.ty_array(arr_i32, 2);
+    let void_fn = m.ty_fn(void_ty, &[]);
+
+    let gv_f32 = m.add_global_var(arr_f32, 0x2, Some(0));
+    let gv_f16 = m.add_global_var(arr_f16, 0x2, Some(1));
+    let gv_i1 = m.add_global_var(arr_i1, 0x2, Some(2));
+    let gv_i8 = m.add_global_var(arr_i8, 0x2, Some(3));
+    let gv_i16 = m.add_global_var(arr_i16, 0x2, Some(4));
+    let gv_i32 = m.add_global_var(arr_i32, 0x2, Some(5));
+    let gv_i64 = m.add_global_var(arr_i64, 0x2, Some(6));
+    let gv_null = m.add_global_var(arr_f32, 0x2, Some(7));
+    let gv_2d = m.add_global_var(arr_2d, 0x2, Some(10));
+
+    let main = m.add_function(void_fn, false, Some("main"));
+    // ord 0..6
+    let _ = m.add_const(
+        arr_f32,
+        ConstSpec::Data(vec![
+            1.0f32.to_bits() as u64,
+            2.0f32.to_bits() as u64,
+            3.0f32.to_bits() as u64,
+            4.0f32.to_bits() as u64,
+        ]),
+    );
+    let _ = m.add_const(
+        arr_f16,
+        ConstSpec::Data(vec![0x3C00, 0x4000, 0x4200, 0x4400]),
+    );
+    let _ = m.add_const(arr_i1, ConstSpec::Data(vec![1, 0, 1, 0]));
+    let _ = m.add_const(arr_i8, ConstSpec::Data(vec![1, 2, 3, 255]));
+    let _ = m.add_const(arr_i16, ConstSpec::Data(vec![10, 20, 30, 65535]));
+    let _ = m.add_const(arr_i32, ConstSpec::Data(vec![100, 200, 300, 400]));
+    let _ = m.add_const(
+        arr_i64,
+        ConstSpec::Data(vec![
+            0x1_0000_0001,
+            0x2_0000_0002,
+            0x3_0000_0003,
+            0x4_0000_0004,
+        ]),
+    );
+    // ord 7
+    let _ = m.add_const(arr_f32, ConstSpec::Null);
+    // ord 8, 9, 10 (2D aggregate)
+    let r0 = m.add_const(arr_i32, ConstSpec::Data(vec![1, 2, 3, 4]));
+    let r1 = m.add_const(arr_i32, ConstSpec::Data(vec![5, 6, 7, 8]));
+    let _ = m.add_const(arr_2d, ConstSpec::Aggregate(vec![r0, r1]));
+
+    let c_0 = m.add_const(i32_ty, ConstSpec::Int(0));
+    let c_1 = m.add_const(i32_ty, ConstSpec::Int(1));
+    let c_2 = m.add_const(i32_ty, ConstSpec::Int(2));
+    let c_f = m.add_const(f32_ty, ConstSpec::Float(9.5f32.to_bits()));
+    let c_i64 = m.add_const_i64(i64_ty, 0xAAAA_BBBB_CCCC_DDDDu64 as i64);
+    m.set_entry_metadata(i32_ty, main.val_id, [1, 1, 1]);
+
+    let mut mb = m.begin_body(main, 1);
+    let pf = mb.gep(arr_f32, gv_f32, &[c_0, c_1]);
+    let vf = mb.load(pf, f32_ty);
+    mb.store(pf, vf);
+
+    let ph = mb.gep(arr_f16, gv_f16, &[c_0, c_2]);
+    let vh = mb.load(ph, f16_ty);
+    mb.store(ph, vh);
+
+    let pb = mb.gep(arr_i1, gv_i1, &[c_0, c_0]);
+    let vb = mb.load(pb, i1_ty);
+    mb.store(pb, vb);
+
+    let p8 = mb.gep(arr_i8, gv_i8, &[c_0, c_1]);
+    let v8 = mb.load(p8, i8_ty);
+    mb.store(p8, v8);
+
+    let p16 = mb.gep(arr_i16, gv_i16, &[c_0, c_2]);
+    let v16 = mb.load(p16, i16_ty);
+    mb.store(p16, v16);
+
+    let p32 = mb.gep(arr_i32, gv_i32, &[c_0, c_1]);
+    let v32 = mb.load(p32, i32_ty);
+    mb.store(p32, v32);
+
+    let p64 = mb.gep(arr_i64, gv_i64, &[c_0, c_1]);
+    let _v64 = mb.load(p64, i64_ty);
+    mb.store(p64, c_i64);
+
+    let pn = mb.gep(arr_f32, gv_null, &[c_0, c_0]);
+    mb.store(pn, c_f);
+    let _vn = mb.load(pn, f32_ty);
+
+    // 2D access via single 3-index GEP [0, 1, 2]
+    let p2d_direct = mb.gep(arr_2d, gv_2d, &[c_0, c_1, c_2]);
+    let v2d_d = mb.load(p2d_direct, i32_ty);
+    mb.store(p2d_direct, v2d_d);
+
+    // 2D access via chained 2-index GEPs
+    let prow = mb.gep(arr_2d, gv_2d, &[c_0, c_0]);
+    let pcol = mb.gep(arr_i32, prow, &[c_0, c_1]);
+    let v2d_c = mb.load(pcol, i32_ty);
+    mb.store(pcol, v2d_c);
+
+    mb.ret_void();
+    m.attach(main, mb);
+
+    let dxbc = m.finish_compute();
+    let _ = compile_priv_ok(&dxbc, None);
+    assert_audit_clean(&dxbc, "private_global_arrays_1d_and_2d_and_narrow");
+}
+
+#[test]
+fn private_global_chained_geps_and_ce_gep() {
+    let mut m = ModuleBuilder::new();
+    let void_ty = m.ty_void();
+    let i32_ty = m.ty_i32();
+    let i64_ty = m.ty_i64();
+    let arr_i64 = m.ty_array(i64_ty, 4);
+    let ptr_arr_i64 = m.ty_ptr(arr_i64);
+    let void_fn = m.ty_fn(void_ty, &[]);
+
+    let gv_arr = m.add_global_var(arr_i64, 0x2, Some(0));
+    let gv_scalar = m.add_global_var(i64_ty, 0x2, None);
+    let main = m.add_function(void_fn, false, Some("main"));
+    let _init = m.add_const(arr_i64, ConstSpec::Data(vec![10, 20, 30, 40]));
+    let c_0 = m.add_const(i32_ty, ConstSpec::Int(0));
+    let c_1 = m.add_const(i32_ty, ConstSpec::Int(1));
+    let c_2 = m.add_const(i32_ty, ConstSpec::Int(2));
+    let ptr_i64 = m.ty_ptr(i64_ty);
+    let c_ce_gep = m.add_const(
+        ptr_i64,
+        ConstSpec::CeGep {
+            ptr_ty: ptr_arr_i64,
+            ptr: gv_arr,
+            indices: vec![(i32_ty, c_0), (i32_ty, c_2)],
+        },
+    );
+    let c_val = m.add_const_i64(i64_ty, 99);
+    m.set_entry_metadata(i32_ty, main.val_id, [1, 1, 1]);
+
+    let mut mb = m.begin_body(main, 1);
+    // CeGep load + mutable store on addrspace(0) i64 array
+    let v_ce = mb.load(c_ce_gep, i64_ty);
+    mb.store(c_ce_gep, v_ce);
+
+    // Chained [0] identity GEP on private scalar i64 global
+    let s1 = mb.gep(i64_ty, gv_scalar, &[c_0]);
+    let s2 = mb.gep(i64_ty, s1, &[c_0]);
+    mb.store(s2, c_val);
+    let _vs = mb.load(s2, i64_ty);
+
+    // Chained [0] identity GEP on private array element i64
+    let e0 = mb.gep(arr_i64, gv_arr, &[c_0, c_1]);
+    let e1 = mb.gep(i64_ty, e0, &[c_0]);
+    mb.store(e1, c_val);
+    let _ve = mb.load(e1, i64_ty);
+
+    // Chained [0] identity GEP on alloca i64 (Pullfrog PR #234 note #2)
+    let a = mb.alloca(i64_ty, i32_ty, c_1);
+    let a1 = mb.gep(i64_ty, a, &[c_0]);
+    let a2 = mb.gep(i64_ty, a1, &[c_0]);
+    mb.store(a2, c_val);
+    let _va = mb.load(a2, i64_ty);
+
+    mb.ret_void();
+    m.attach(main, mb);
+
+    let dxbc = m.finish_compute();
+    let _ = compile_priv_ok(&dxbc, None);
+    assert_audit_clean(&dxbc, "private_global_chained_geps_and_ce_gep");
+}
+
+#[test]
+fn private_global_refusals_and_audit_sync() {
+    let has_key = |dxbc: &[u8], key: &str| {
+        audit_dxbc_summary(dxbc)
+            .unsupported_insts
+            .iter()
+            .any(|k| k.key == key)
+    };
+
+    // 1. Store to readonly (is_constant = 1) addrspace(0) scalar global
+    {
+        let mut m = ModuleBuilder::new();
+        let void_ty = m.ty_void();
+        let i32_ty = m.ty_i32();
+        let void_fn = m.ty_fn(void_ty, &[]);
+        let gv = m.add_global_var(i32_ty, 0x3, Some(0)); // is_constant | explicit_ty
+        let main = m.add_function(void_fn, false, Some("main"));
+        let c = m.add_const(i32_ty, ConstSpec::Int(5));
+        let mut mb = m.begin_body(main, 1);
+        mb.store(gv, c);
+        mb.ret_void();
+        m.attach(main, mb);
+        let dxbc = m.finish_compute();
+        let err = compile_dxil_to_spirv(&dxbc, ShaderStage::Compute, None).unwrap_err();
+        expect_unsupported(err, "store to read-only global pointer in DXIL");
+        assert!(has_key(&dxbc, "store_readonly_private_global"));
+    }
+
+    // 2. Load from uninitialized readonly addrspace(0) global
+    {
+        let mut m = ModuleBuilder::new();
+        let void_ty = m.ty_void();
+        let f32_ty = m.ty_f32();
+        let void_fn = m.ty_fn(void_ty, &[]);
+        let gv = m.add_global_var(f32_ty, 0x3, None);
+        let main = m.add_function(void_fn, false, Some("main"));
+        let mut mb = m.begin_body(main, 1);
+        let _ = mb.load(gv, f32_ty);
+        mb.ret_void();
+        m.attach(main, mb);
+        let dxbc = m.finish_compute();
+        let err = compile_dxil_to_spirv(&dxbc, ShaderStage::Compute, None).unwrap_err();
+        expect_unsupported(err, "load from uninitialized global in DXIL");
+        assert!(has_key(&dxbc, "load_unsupported_addrspace"));
+    }
+
+    // 3. Store to addrspace(5) global
+    {
+        let mut m = ModuleBuilder::new();
+        let void_ty = m.ty_void();
+        let i32_ty = m.ty_i32();
+        let void_fn = m.ty_fn(void_ty, &[]);
+        let gv = m.add_global_var(i32_ty, (5 << 2) | 0x2, None);
+        let main = m.add_function(void_fn, false, Some("main"));
+        let c = m.add_const(i32_ty, ConstSpec::Int(5));
+        let mut mb = m.begin_body(main, 1);
+        mb.store(gv, c);
+        mb.ret_void();
+        m.attach(main, mb);
+        let dxbc = m.finish_compute();
+        let err = compile_dxil_to_spirv(&dxbc, ShaderStage::Compute, None).unwrap_err();
+        expect_unsupported(
+            err,
+            "only addrspace(0) private and addrspace(3) TGSM stores are supported in DXIL",
+        );
+        assert!(has_key(&dxbc, "store_non_tgsm_global"));
+    }
+
+    // 4. Direct un-GEP'd load from private [4 x i64] array
+    {
+        let mut m = ModuleBuilder::new();
+        let void_ty = m.ty_void();
+        let i64_ty = m.ty_i64();
+        let arr = m.ty_array(i64_ty, 4);
+        let void_fn = m.ty_fn(void_ty, &[]);
+        let gv = m.add_global_var(arr, 0x2, None);
+        let main = m.add_function(void_fn, false, Some("main"));
+        let mut mb = m.begin_body(main, 1);
+        let _ = mb.load(gv, i64_ty);
+        mb.ret_void();
+        m.attach(main, mb);
+        let dxbc = m.finish_compute();
+        let err = compile_dxil_to_spirv(&dxbc, ShaderStage::Compute, None).unwrap_err();
+        expect_unsupported(err, "unsupported aggregate load from global array in DXIL");
+        assert!(has_key(&dxbc, "load_i64"));
+        assert!(has_key(&dxbc, "load_unsupported_type"));
+    }
+
+    // 5. Direct un-GEP'd load/store on TGSM [4 x i64] array (Pullfrog PR #234 note #1)
+    {
+        let mut m = ModuleBuilder::new();
+        let void_ty = m.ty_void();
+        let i64_ty = m.ty_i64();
+        let arr = m.ty_array(i64_ty, 4);
+        let void_fn = m.ty_fn(void_ty, &[]);
+        let gv = m.add_global_var(arr, (3 << 2) | 0x2, None);
+        let main = m.add_function(void_fn, false, Some("main"));
+        let c = m.add_const_i64(i64_ty, 7);
+        let mut mb = m.begin_body(main, 1);
+        let _ = mb.load(gv, i64_ty);
+        mb.store(gv, c);
+        mb.ret_void();
+        m.attach(main, mb);
+        let dxbc = m.finish_compute();
+        let err = compile_dxil_to_spirv(&dxbc, ShaderStage::Compute, None).unwrap_err();
+        expect_unsupported(err, "unsupported aggregate load from TGSM array in DXIL");
+        assert!(has_key(&dxbc, "load_i64"));
+        assert!(has_key(&dxbc, "store_i64"));
+        assert!(has_key(&dxbc, "load_unsupported_type"));
+        assert!(has_key(&dxbc, "store_unsupported_type"));
+    }
+
+    // 6. Direct un-GEP'd load/store on alloca [4 x i64] array (Pullfrog PR #234 note #1)
+    {
+        let mut m = ModuleBuilder::new();
+        let void_ty = m.ty_void();
+        let i32_ty = m.ty_i32();
+        let i64_ty = m.ty_i64();
+        let arr = m.ty_array(i64_ty, 4);
+        let void_fn = m.ty_fn(void_ty, &[]);
+        let main = m.add_function(void_fn, false, Some("main"));
+        let c_1 = m.add_const(i32_ty, ConstSpec::Int(1));
+        let c_7 = m.add_const_i64(i64_ty, 7);
+        let mut mb = m.begin_body(main, 1);
+        let a = mb.alloca(arr, i32_ty, c_1);
+        let _ = mb.load(a, i64_ty);
+        mb.store(a, c_7);
+        mb.ret_void();
+        m.attach(main, mb);
+        let dxbc = m.finish_compute();
+        let err = compile_dxil_to_spirv(&dxbc, ShaderStage::Compute, None).unwrap_err();
+        expect_unsupported(err, "unsupported aggregate load from alloca in DXIL");
+        assert!(has_key(&dxbc, "load_i64"));
+        assert!(has_key(&dxbc, "store_i64"));
+        assert!(has_key(&dxbc, "load_aggregate_from_alloca"));
+        assert!(has_key(&dxbc, "store_aggregate_to_alloca"));
+    }
+
+    // 7. Unsupported aggregate (struct) private global load & store
+    {
+        let mut m = ModuleBuilder::new();
+        let void_ty = m.ty_void();
+        let f32_ty = m.ty_f32();
+        let st = m.ty_struct(vec![f32_ty, f32_ty]);
+        let void_fn = m.ty_fn(void_ty, &[]);
+        let gv = m.add_global_var(st, 0x2, None);
+        let main = m.add_function(void_fn, false, Some("main"));
+        let c = m.add_const(st, ConstSpec::Null);
+        let mut mb = m.begin_body(main, 1);
+        let _ = mb.load(gv, st);
+        mb.store(gv, c);
+        mb.ret_void();
+        m.attach(main, mb);
+        let dxbc = m.finish_compute();
+        let err = compile_dxil_to_spirv(&dxbc, ShaderStage::Compute, None).unwrap_err();
+        expect_unsupported(err, "unsupported private global load type in DXIL");
+        assert!(has_key(&dxbc, "load_unsupported_type"));
+        assert!(has_key(&dxbc, "store_unsupported_type"));
+    }
+
+    // 8. Partial GEP depth load on 2D [2 x [4 x i32]] private global
+    {
+        let mut m = ModuleBuilder::new();
+        let void_ty = m.ty_void();
+        let i32_ty = m.ty_i32();
+        let row = m.ty_array(i32_ty, 4);
+        let mat = m.ty_array(row, 2);
+        let void_fn = m.ty_fn(void_ty, &[]);
+        let gv = m.add_global_var(mat, 0x2, None);
+        let main = m.add_function(void_fn, false, Some("main"));
+        let c_0 = m.add_const(i32_ty, ConstSpec::Int(0));
+        let mut mb = m.begin_body(main, 1);
+        let prow = mb.gep(mat, gv, &[c_0, c_0]);
+        let _ = mb.load(prow, i32_ty);
+        mb.ret_void();
+        m.attach(main, mb);
+        let dxbc = m.finish_compute();
+        let err = compile_dxil_to_spirv(&dxbc, ShaderStage::Compute, None).unwrap_err();
+        expect_unsupported(err, "unsupported aggregate load from global array in DXIL");
+        assert!(has_key(&dxbc, "load_unsupported_type"));
+    }
+}
+
+#[test]
+fn private_global_data_narrow_sign_extension_and_length_mismatch() {
+    // Verify CST_CODE_DATA i8/i16 elements sign-extend identically to CST_CODE_INTEGER.
+    let mut m = ModuleBuilder::new();
+    let void_ty = m.ty_void();
+    let i8_ty = m.ty_i8();
+    let i16_ty = m.ty_i16();
+    let i32_ty = m.ty_i32();
+    let arr_i8 = m.ty_array(i8_ty, 4);
+    let arr_i16 = m.ty_array(i16_ty, 4);
+    let void_fn = m.ty_fn(void_ty, &[]);
+
+    let gv_i8 = m.add_global_var(arr_i8, 0x2, Some(0));
+    let gv_i16 = m.add_global_var(arr_i16, 0x2, Some(1));
+    let main = m.add_function(void_fn, false, Some("main"));
+    let _ = m.add_const(arr_i8, ConstSpec::Data(vec![0xFF, 0x80, 0x07, 0x7F]));
+    let _ = m.add_const(
+        arr_i16,
+        ConstSpec::Data(vec![0xFFFF, 0x8000, 0x002A, 0x7FFF]),
+    );
+    let c_0 = m.add_const(i32_ty, ConstSpec::Int(0));
+    let c_1 = m.add_const(i32_ty, ConstSpec::Int(1));
+    m.set_entry_metadata(i32_ty, main.val_id, [1, 1, 1]);
+
+    let mut mb = m.begin_body(main, 1);
+    let p8 = mb.gep(arr_i8, gv_i8, &[c_0, c_1]);
+    let _ = mb.load(p8, i8_ty);
+    let p16 = mb.gep(arr_i16, gv_i16, &[c_0, c_1]);
+    let _ = mb.load(p16, i16_ty);
+    mb.ret_void();
+    m.attach(main, mb);
+
+    let dxbc = m.finish_compute();
+    let spv = compile_priv_ok(&dxbc, None);
+    assert_audit_clean(&dxbc, "private_global_data_narrow_sign_extension");
+
+    // Collect signed i32 OpConstant values from the emitted SPIR-V.
+    let i32_ty_ids: std::collections::HashSet<u32> = iter_spv(&spv)
+        .into_iter()
+        .filter(|i| i.op == OP_TYPE_INT && i.ops.get(1) == Some(&32) && i.ops.get(2) == Some(&1))
+        .map(|i| i.ops[0])
+        .collect();
+    let i32_consts: std::collections::HashSet<i32> = iter_spv(&spv)
+        .into_iter()
+        .filter(|i| i.op == OP_CONSTANT && i32_ty_ids.contains(&i.ops[0]))
+        .map(|i| i.ops[2] as i32)
+        .collect();
+    for expected in [-1i32, -128, 7, 127, -32768, 42, 32767] {
+        assert!(
+            i32_consts.contains(&expected),
+            "expected sign-extended OpConstant {expected}, got {i32_consts:?}"
+        );
+    }
+    for unexpected_zext in [255i32, 128, 65535, 32768] {
+        assert!(
+            !i32_consts.contains(&unexpected_zext),
+            "unexpected zero-extended OpConstant {unexpected_zext} in {i32_consts:?}"
+        );
+    }
+
+    // Crafted huge array count with short CST_CODE_DATA must fail before allocating `count`.
+    {
+        let mut m = ModuleBuilder::new();
+        let void_ty = m.ty_void();
+        let i32_ty = m.ty_i32();
+        let huge_arr = m.ty_array(i32_ty, 1_000_000_000);
+        let void_fn = m.ty_fn(void_ty, &[]);
+        let gv = m.add_global_var(huge_arr, 0x2, Some(0));
+        let main = m.add_function(void_fn, false, Some("main"));
+        let _ = m.add_const(huge_arr, ConstSpec::Data(vec![1, 2]));
+        let c_0 = m.add_const(i32_ty, ConstSpec::Int(0));
+        let mut mb = m.begin_body(main, 1);
+        let p = mb.gep(huge_arr, gv, &[c_0, c_0]);
+        let _ = mb.load(p, i32_ty);
+        mb.ret_void();
+        m.attach(main, mb);
+        let err =
+            compile_dxil_to_spirv(&m.finish_compute(), ShaderStage::Compute, None).unwrap_err();
+        expect_malformed(err, "global array initializer length mismatch");
+    }
+}
+
+#[test]
+#[ignore = "requires live Vulkan 1.3 GPU"]
+fn private_globals_vk_e2e() {
+    use std::ffi::c_void;
+    use std::sync::Arc;
+
+    use gantry_host::context::{Context, validation_errors};
+    use gantry_host::vkhost::VkHost;
+    use gantry_host_api::HostGpu;
+    use nyxia_d3d12::com::{
+        IID_ID3D12COMMAND_ALLOCATOR, IID_ID3D12COMMAND_QUEUE, IID_ID3D12FENCE,
+        IID_ID3D12GRAPHICS_COMMAND_LIST, IID_ID3D12PIPELINE_STATE, IID_ID3D12RESOURCE,
+        IID_ID3D12ROOT_SIGNATURE, IUnknownVtbl, S_OK,
+    };
+    use nyxia_d3d12::create_device;
+    use nyxia_d3d12::types::{
+        D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_QUEUE_DESC,
+        D3D12_COMPUTE_PIPELINE_STATE_DESC, D3D12_FENCE_FLAG_NONE, D3D12_HEAP_FLAG_NONE,
+        D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_TYPE_READBACK,
+        D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_DESC,
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST,
+        D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        D3D12_SHADER_BYTECODE,
+    };
+
+    unsafe fn com_release(ptr: *mut c_void) {
+        let vt = unsafe { &*(*(ptr as *const *const IUnknownVtbl)) };
+        unsafe { (vt.release)(ptr) };
+    }
+
+    const LANES: usize = 64;
+    const SLOTS_PER_LANE: usize = 16;
+    const UAV_BYTES: u64 = (LANES * SLOTS_PER_LANE * 4) as u64;
+
+    let mut m = ModuleBuilder::new();
+    let void_ty = m.ty_void();
+    let f32_ty = m.ty_f32();
+    let f16_ty = m.ty_f16();
+    let i1_ty = m.ty_i1();
+    let i8_ty = m.ty_i8();
+    let i16_ty = m.ty_i16();
+    let i32_ty = m.ty_i32();
+    let i64_ty = m.ty_i64();
+    let ptr_i8 = m.ty_ptr(i8_ty);
+    let handle_ty = m.ty_struct(vec![ptr_i8]);
+    let arr_f32 = m.ty_array(f32_ty, 4);
+    let arr_i8 = m.ty_array(i8_ty, 4);
+    let arr_i16 = m.ty_array(i16_ty, 4);
+    let arr_i32 = m.ty_array(i32_ty, 4);
+    let arr_i64 = m.ty_array(i64_ty, 4);
+    let arr_f16 = m.ty_array(f16_ty, 4);
+    let arr_row = m.ty_array(i32_ty, 2);
+    let arr_2d = m.ty_array(arr_row, 2);
+
+    let void_fn = m.ty_fn(void_ty, &[]);
+    let tid_fn = m.ty_fn(i32_ty, &[i32_ty, i32_ty]);
+    let ch_fn = m.ty_fn(handle_ty, &[i32_ty, i8_ty, i32_ty, i1_ty]);
+    let store_fn = m.ty_fn(
+        void_ty,
+        &[
+            i32_ty, handle_ty, i32_ty, i32_ty, i32_ty, i32_ty, i32_ty, i32_ty, i8_ty,
+        ],
+    );
+
+    // Globals (all mutable addrspace(0) with explicit type flag 0x2)
+    let gv_sf = m.add_global_var(f32_ty, 0x2, Some(0));
+    let gv_si = m.add_global_var(i32_ty, 0x2, Some(1));
+    let gv_s64 = m.add_global_var(i64_ty, 0x2, Some(2));
+    let gv_sb = m.add_global_var(i1_ty, 0x2, Some(3));
+    let gv_af = m.add_global_var(arr_f32, 0x2, Some(4));
+    let gv_ai = m.add_global_var(arr_i32, 0x2, Some(5));
+    let gv_a64 = m.add_global_var(arr_i64, 0x2, Some(6));
+    let gv_ah = m.add_global_var(arr_f16, 0x2, Some(7));
+    let gv_2d = m.add_global_var(arr_2d, 0x2, Some(10));
+    let gv_a8 = m.add_global_var(arr_i8, 0x2, Some(11));
+    let gv_a16 = m.add_global_var(arr_i16, 0x2, Some(12));
+
+    let main = m.add_function(void_fn, false, Some("main"));
+    let decl_tid = m.add_function(tid_fn, true, Some("dx.op.threadId.i32"));
+    let decl_ch = m.add_function(ch_fn, true, Some("dx.op.createHandle"));
+    let decl_st = m.add_function(store_fn, true, Some("dx.op.rawBufferStore.i32"));
+
+    // Initializers (ordinals 0..12)
+    let _ = m.add_const(f32_ty, ConstSpec::Float(1.5f32.to_bits())); // 0
+    let _ = m.add_const(i32_ty, ConstSpec::Int(100)); // 1
+    let _ = m.add_const_i64(i64_ty, 0x0000_0001_0000_0010); // 2
+    let _ = m.add_const(i1_ty, ConstSpec::Int(1)); // 3 (true)
+    let _ = m.add_const(
+        arr_f32,
+        ConstSpec::Data(vec![
+            1.0f32.to_bits() as u64,
+            2.0f32.to_bits() as u64,
+            3.0f32.to_bits() as u64,
+            4.0f32.to_bits() as u64,
+        ]),
+    ); // 4
+    let _ = m.add_const(arr_i32, ConstSpec::Data(vec![10, 20, 30, 40])); // 5
+    let _ = m.add_const(
+        arr_i64,
+        ConstSpec::Data(vec![
+            0x1_0000_0001,
+            0x2_0000_0002,
+            0x3_0000_0003,
+            0x4_0000_0004,
+        ]),
+    ); // 6
+    // [1.0h, 2.5h, -0.5h, 4.0h]
+    let _ = m.add_const(
+        arr_f16,
+        ConstSpec::Data(vec![0x3C00, 0x4100, 0xB800, 0x4400]),
+    ); // 7
+    let r0 = m.add_const(arr_row, ConstSpec::Data(vec![7, 11])); // 8
+    let r1 = m.add_const(arr_row, ConstSpec::Data(vec![13, 17])); // 9
+    let _ = m.add_const(arr_2d, ConstSpec::Aggregate(vec![r0, r1])); // 10
+    // [-1, -128, 7, 127] as i8 in CST_CODE_DATA
+    let _ = m.add_const(arr_i8, ConstSpec::Data(vec![0xFF, 0x80, 0x07, 0x7F])); // 11
+    // [-1, -32768, 42, 32767] as i16 in CST_CODE_DATA
+    let _ = m.add_const(
+        arr_i16,
+        ConstSpec::Data(vec![0xFFFF, 0x8000, 0x002A, 0x7FFF]),
+    ); // 12
+
+    let c_op_tid = m.add_const(i32_ty, ConstSpec::Int(93));
+    let c_op_ch = m.add_const(i32_ty, ConstSpec::Int(57));
+    let c_op_st = m.add_const(i32_ty, ConstSpec::Int(140));
+    let c_uav_class = m.add_const(i8_ty, ConstSpec::Int(1));
+    let c_mask_1 = m.add_const(i8_ty, ConstSpec::Int(1));
+    let c_0 = m.add_const(i32_ty, ConstSpec::Int(0));
+    let c_1 = m.add_const(i32_ty, ConstSpec::Int(1));
+    let c_3 = m.add_const(i32_ty, ConstSpec::Int(3));
+    let c_32_64 = m.add_const_i64(i64_ty, 32);
+    let c_false = m.add_const(i1_ty, ConstSpec::Int(0));
+    let c_undef_i32 = m.add_const(i32_ty, ConstSpec::Undef);
+    let c_stride_bytes = m.add_const(i32_ty, ConstSpec::Int((SLOTS_PER_LANE * 4) as i64));
+    let c_quarter = m.add_const(f32_ty, ConstSpec::Float(0.25f32.to_bits()));
+    let c_slot_offsets: Vec<usize> = (0..SLOTS_PER_LANE)
+        .map(|s| m.add_const(i32_ty, ConstSpec::Int((s * 4) as i64)))
+        .collect();
+
+    m.set_resources_metadata(i32_ty, &[(1, "out_uav", 0, 0, 0, 1)]);
+    m.set_entry_metadata(i32_ty, main.val_id, [LANES as u32, 1, 1]);
+
+    let mut mb = m.begin_body(main, 1);
+    let tid = mb
+        .call(decl_tid.val_id, &[c_op_tid, c_0], true, None)
+        .unwrap();
+    let tid_f = mb.cast(tid, f32_ty, 5); // UIToFP
+    let tid_64 = mb.cast(tid, i64_ty, 1); // ZExt
+    let idx = mb.binop(tid, c_3, 10); // & 3
+    let tid_p1 = mb.binop(tid, c_1, 0);
+    let nbr = mb.binop(tid_p1, c_3, 10); // (tid + 1) & 3
+    let row = mb.binop(tid, c_1, 10);
+    let tid_shr1 = mb.binop(tid, c_1, 8);
+    let col = mb.binop(tid_shr1, c_1, 10); // (tid >> 1) & 1
+    let row_flip = mb.binop(row, c_1, 12); // row ^ 1
+    let is_odd = mb.cmp(row, c_1, 32); // icmp eq (tid & 1), 1
+
+    // Scalar f32: 1.5 + tid * 0.25
+    let sf0 = mb.load(gv_sf, f32_ty);
+    let sf_delta = mb.binop(tid_f, c_quarter, 2);
+    let sf1 = mb.binop(sf0, sf_delta, 0);
+    mb.store(gv_sf, sf1);
+    let sf_ld = mb.load(gv_sf, f32_ty);
+    let sf_out = mb.cast(sf_ld, i32_ty, 11);
+
+    // Scalar i32: 100 + tid * 3
+    let si0 = mb.load(gv_si, i32_ty);
+    let si_delta = mb.binop(tid, c_3, 2);
+    let si1 = mb.binop(si0, si_delta, 0);
+    mb.store(gv_si, si1);
+    let si_out = mb.load(gv_si, i32_ty);
+
+    // Scalar i64: 0x1_0000_0010 + tid
+    let s64_0 = mb.load(gv_s64, i64_ty);
+    let s64_1 = mb.binop(s64_0, tid_64, 0);
+    mb.store(gv_s64, s64_1);
+    let s64_out = mb.load(gv_s64, i64_ty);
+    let s64_lo = mb.cast(s64_out, i32_ty, 0);
+    let s64_shr = mb.binop(s64_out, c_32_64, 8);
+    let s64_hi = mb.cast(s64_shr, i32_ty, 0);
+
+    // Scalar i1: init true; odd lanes flip to false
+    let sb0 = mb.load(gv_sb, i1_ty);
+    let sb1 = mb.select(is_odd, c_false, sb0);
+    mb.store(gv_sb, sb1);
+    let sb_ld = mb.load(gv_sb, i1_ty);
+    let sb_out = mb.select(sb_ld, c_1, c_0);
+
+    // 1D f32 array: mutate [idx], read [idx] and unmodified [nbr]
+    let p_af = mb.gep(arr_f32, gv_af, &[c_0, idx]);
+    let af0 = mb.load(p_af, f32_ty);
+    let af1 = mb.binop(af0, tid_f, 0);
+    mb.store(p_af, af1);
+    let af_ld = mb.load(p_af, f32_ty);
+    let af_out = mb.cast(af_ld, i32_ty, 11);
+    let p_af_n = mb.gep(arr_f32, gv_af, &[c_0, nbr]);
+    let af_n_ld = mb.load(p_af_n, f32_ty);
+    let af_n_out = mb.cast(af_n_ld, i32_ty, 11);
+
+    // 1D i32 array: mutate [idx], read [idx] and unmodified [nbr]
+    let p_ai = mb.gep(arr_i32, gv_ai, &[c_0, idx]);
+    let ai0 = mb.load(p_ai, i32_ty);
+    let ai1 = mb.binop(ai0, tid, 0);
+    mb.store(p_ai, ai1);
+    let ai_out = mb.load(p_ai, i32_ty);
+    let p_ai_n = mb.gep(arr_i32, gv_ai, &[c_0, nbr]);
+    let ai_n_out = mb.load(p_ai_n, i32_ty);
+
+    // 1D i64 array: mutate [idx], read [idx]
+    let p_a64 = mb.gep(arr_i64, gv_a64, &[c_0, idx]);
+    let a64_0 = mb.load(p_a64, i64_ty);
+    let a64_1 = mb.binop(a64_0, tid_64, 0);
+    mb.store(p_a64, a64_1);
+    let a64_out = mb.load(p_a64, i64_ty);
+    let a64_lo = mb.cast(a64_out, i32_ty, 0);
+    let a64_shr = mb.binop(a64_out, c_32_64, 8);
+    let a64_hi = mb.cast(a64_shr, i32_ty, 0);
+
+    // 1D f16 array (widened): read [idx]
+    let p_ah = mb.gep(arr_f16, gv_ah, &[c_0, idx]);
+    let ah_ld = mb.load(p_ah, f16_ty);
+    let ah_out = mb.cast(ah_ld, i32_ty, 11);
+
+    // 2D i32 array via chained GEPs: mutate [row, col], read [row, col] and unmodified [row^1, col]
+    let p_r = mb.gep(arr_2d, gv_2d, &[c_0, row]);
+    let p_rc = mb.gep(arr_row, p_r, &[c_0, col]);
+    let rc0 = mb.load(p_rc, i32_ty);
+    let rc1 = mb.binop(rc0, tid, 0);
+    mb.store(p_rc, rc1);
+    let rc_out = mb.load(p_rc, i32_ty);
+    let p_rf = mb.gep(arr_2d, gv_2d, &[c_0, row_flip]);
+    let p_rfc = mb.gep(arr_row, p_rf, &[c_0, col]);
+    let rfc_out = mb.load(p_rfc, i32_ty);
+
+    // 1D i8/i16 arrays (sign-extended CST_CODE_DATA): read [idx]
+    let p_a8 = mb.gep(arr_i8, gv_a8, &[c_0, idx]);
+    let a8_out = mb.load(p_a8, i8_ty);
+    let p_a16 = mb.gep(arr_i16, gv_a16, &[c_0, idx]);
+    let a16_out = mb.load(p_a16, i16_ty);
+
+    let handle = mb
+        .call(
+            decl_ch.val_id,
+            &[c_op_ch, c_uav_class, c_0, c_false],
+            true,
+            None,
+        )
+        .unwrap();
+    let base = mb.binop(tid, c_stride_bytes, 2);
+    let outputs = [
+        sf_out, si_out, s64_lo, s64_hi, sb_out, af_out, af_n_out, ai_out, ai_n_out, a64_lo, a64_hi,
+        ah_out, rc_out, rfc_out, a8_out, a16_out,
+    ];
+    for (slot, &val) in outputs.iter().enumerate() {
+        let off = mb.binop(base, c_slot_offsets[slot], 0);
+        mb.call(
+            decl_st.val_id,
+            &[
+                c_op_st,
+                handle,
+                off,
+                c_undef_i32,
+                val,
+                c_undef_i32,
+                c_undef_i32,
+                c_undef_i32,
+                c_mask_1,
+            ],
+            false,
+            None,
+        );
+    }
+    mb.ret_void();
+    m.attach(main, mb);
+
+    let cs_dxbc = m.finish_compute();
+    let mut nyrs_meta = NyrsRootSignature::default();
+    nyrs_meta.parameters.push(RootParamMeta::Uav {
+        shader_register: 0,
+        register_space: 0,
+    });
+    let _ = compile_priv_ok(&cs_dxbc, Some(&nyrs_meta));
+
+    let baseline = validation_errors();
+    let ctx = Context::new(true, None, None).expect("Vulkan context with validation");
+    let host: Arc<dyn HostGpu> = Arc::new(VkHost::new(ctx).expect("VkHost"));
+    let dev = create_device(Arc::clone(&host));
+    unsafe {
+        let dvt = &*dev.vtbl;
+        let device_ptr = dev.as_void_ptr();
+
+        let mut queue_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_command_queue)(
+                device_ptr,
+                &D3D12_COMMAND_QUEUE_DESC {
+                    ty: D3D12_COMMAND_LIST_TYPE_COMPUTE,
+                    ..Default::default()
+                },
+                &IID_ID3D12COMMAND_QUEUE,
+                &mut queue_ptr
+            ),
+            S_OK
+        );
+        let mut alloc_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_command_allocator)(
+                device_ptr,
+                D3D12_COMMAND_LIST_TYPE_COMPUTE,
+                &IID_ID3D12COMMAND_ALLOCATOR,
+                &mut alloc_ptr
+            ),
+            S_OK
+        );
+        let mut cl_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_command_list)(
+                device_ptr,
+                0,
+                D3D12_COMMAND_LIST_TYPE_COMPUTE,
+                alloc_ptr,
+                std::ptr::null_mut(),
+                &IID_ID3D12GRAPHICS_COMMAND_LIST,
+                &mut cl_ptr
+            ),
+            S_OK
+        );
+        let mut fence_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_fence)(
+                device_ptr,
+                0,
+                D3D12_FENCE_FLAG_NONE,
+                &IID_ID3D12FENCE,
+                &mut fence_ptr
+            ),
+            S_OK
+        );
+
+        let default_hp = D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT);
+        let readback_hp = D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_READBACK);
+        let mut uav_ptr: *mut c_void = std::ptr::null_mut();
+        let mut rb_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_committed_resource)(
+                device_ptr,
+                &default_hp,
+                D3D12_HEAP_FLAG_NONE,
+                &D3D12_RESOURCE_DESC::buffer(UAV_BYTES, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                std::ptr::null(),
+                &IID_ID3D12RESOURCE,
+                &mut uav_ptr
+            ),
+            S_OK
+        );
+        assert_eq!(
+            (dvt.create_committed_resource)(
+                device_ptr,
+                &readback_hp,
+                D3D12_HEAP_FLAG_NONE,
+                &D3D12_RESOURCE_DESC::buffer(UAV_BYTES, 0),
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                std::ptr::null(),
+                &IID_ID3D12RESOURCE,
+                &mut rb_ptr
+            ),
+            S_OK
+        );
+        let uav_vt = &*(*(uav_ptr as *const nyxia_d3d12::resource::ID3D12Resource)).vtbl;
+        let uav_va = (uav_vt.get_gpu_virtual_address)(uav_ptr);
+
+        let nyrs = nyrs_meta.encode();
+        let mut rs_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_root_signature)(
+                device_ptr,
+                0,
+                nyrs.as_ptr() as *const c_void,
+                nyrs.len(),
+                &IID_ID3D12ROOT_SIGNATURE,
+                &mut rs_ptr
+            ),
+            S_OK
+        );
+
+        let pso_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            root_signature: rs_ptr,
+            cs: D3D12_SHADER_BYTECODE {
+                shader_bytecode: cs_dxbc.as_ptr() as *const c_void,
+                byte_length: cs_dxbc.len(),
+            },
+            node_mask: 0,
+            cached_pso: std::ptr::null(),
+            cached_pso_size: 0,
+            flags: 0,
+        };
+        let mut pso_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_compute_pipeline_state)(
+                device_ptr,
+                &pso_desc,
+                &IID_ID3D12PIPELINE_STATE,
+                &mut pso_ptr
+            ),
+            S_OK
+        );
+
+        let cl_vt = &*(*(cl_ptr as *const nyxia_d3d12::cmdlist::ID3D12GraphicsCommandList)).vtbl;
+        (cl_vt.set_pipeline_state)(cl_ptr, pso_ptr);
+        (cl_vt.set_compute_root_signature)(cl_ptr, rs_ptr);
+        (cl_vt.set_compute_root_unordered_access_view)(cl_ptr, 0, uav_va);
+        (cl_vt.dispatch)(cl_ptr, 1, 1, 1);
+
+        let barrier = [D3D12_RESOURCE_BARRIER::transition(
+            uav_ptr,
+            D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_COPY_SOURCE,
+        )];
+        (cl_vt.resource_barrier)(cl_ptr, 1, barrier.as_ptr());
+        (cl_vt.copy_resource)(cl_ptr, rb_ptr, uav_ptr);
+        assert_eq!((cl_vt.close)(cl_ptr), S_OK);
+
+        let q_vt = &*(*(queue_ptr as *const nyxia_d3d12::queue::ID3D12CommandQueue)).vtbl;
+        let lists = [cl_ptr];
+        (q_vt.execute_command_lists)(queue_ptr, 1, lists.as_ptr());
+        assert_eq!((q_vt.signal)(queue_ptr, fence_ptr, 1), S_OK);
+        let f_vt = &*(*(fence_ptr as *const nyxia_d3d12::fence::ID3D12Fence)).vtbl;
+        assert_eq!(
+            (f_vt.set_event_on_completion)(fence_ptr, 1, std::ptr::null_mut()),
+            S_OK
+        );
+
+        let rb_vt = &*(*(rb_ptr as *const nyxia_d3d12::resource::ID3D12Resource)).vtbl;
+        let mut mapped: *mut c_void = std::ptr::null_mut();
+        assert_eq!((rb_vt.map)(rb_ptr, 0, std::ptr::null(), &mut mapped), S_OK);
+        let got = std::slice::from_raw_parts(mapped as *const u32, LANES * SLOTS_PER_LANE);
+
+        let init_af = [1.0f32, 2.0f32, 3.0f32, 4.0f32];
+        let init_ai = [10u32, 20, 30, 40];
+        let init_a64 = [
+            0x1_0000_0001u64,
+            0x2_0000_0002u64,
+            0x3_0000_0003u64,
+            0x4_0000_0004u64,
+        ];
+        let init_ah = [1.0f32, 2.5f32, -0.5f32, 4.0f32];
+        let init_2d = [[7u32, 11], [13, 17]];
+        let init_a8 = [-1i32 as u32, -128i32 as u32, 7, 127];
+        let init_a16 = [-1i32 as u32, -32768i32 as u32, 42, 32767];
+
+        for lane in 0..LANES {
+            let tid = lane as u32;
+            let idx = (tid & 3) as usize;
+            let nbr = ((tid + 1) & 3) as usize;
+            let row = (tid & 1) as usize;
+            let col = ((tid >> 1) & 1) as usize;
+            let s64 = 0x0000_0001_0000_0010u64.wrapping_add(u64::from(tid));
+            let a64 = init_a64[idx].wrapping_add(u64::from(tid));
+            let exp: [u32; SLOTS_PER_LANE] = [
+                (1.5f32 + (tid as f32) * 0.25f32).to_bits(),
+                100u32.wrapping_add(tid * 3),
+                s64 as u32,
+                (s64 >> 32) as u32,
+                if (tid & 1) == 0 { 1 } else { 0 },
+                (init_af[idx] + (tid as f32)).to_bits(),
+                init_af[nbr].to_bits(),
+                init_ai[idx].wrapping_add(tid),
+                init_ai[nbr],
+                a64 as u32,
+                (a64 >> 32) as u32,
+                init_ah[idx].to_bits(),
+                init_2d[row][col].wrapping_add(tid),
+                init_2d[row ^ 1][col],
+                init_a8[idx],
+                init_a16[idx],
+            ];
+            for slot in 0..SLOTS_PER_LANE {
+                assert_eq!(
+                    got[lane * SLOTS_PER_LANE + slot],
+                    exp[slot],
+                    "lane {lane} slot {slot}: got {:#010x}, exp {:#010x}",
+                    got[lane * SLOTS_PER_LANE + slot],
+                    exp[slot]
+                );
+            }
+        }
+        (rb_vt.unmap)(rb_ptr, 0, std::ptr::null());
+
+        for p in [
+            pso_ptr, rs_ptr, rb_ptr, uav_ptr, fence_ptr, cl_ptr, alloc_ptr, queue_ptr,
+        ] {
+            com_release(p);
+        }
+    }
+
+    assert_eq!(
+        validation_errors() - baseline,
+        0,
+        "expected 0 Vulkan validation errors"
+    );
 }
