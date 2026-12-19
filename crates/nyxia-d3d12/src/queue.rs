@@ -1196,6 +1196,7 @@ unsafe extern "win64" fn queue_signal(
     obj.state.host.destroy_command_list(cmd);
     match res {
         Ok(()) => {
+            fence.state.notify_gpu_signal(value);
             trace_queue_submit_ok(
                 QueueDiagOperation::Signal,
                 obj.state.desc,
@@ -1216,7 +1217,7 @@ unsafe extern "win64" fn queue_signal(
                 &error,
             );
             // Fallback: if value <= already scheduled, advance CPU mark only if needed.
-            fence.state.cpu_value.fetch_max(value, Ordering::AcqRel);
+            fence.state.record_cpu_signal(value);
             E_FAIL
         }
     }

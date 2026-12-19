@@ -57,7 +57,7 @@ use crate::device_stubs::{
 };
 use crate::dxgi::LUID;
 use crate::exports::{GuestAllocationOutcome, GuestResourceAllocator};
-use crate::fence::{FenceEventSignaler, new_fence};
+use crate::fence::{FenceEventSignaler, new_fence_with_flags};
 use crate::heap::{
     CpuDescriptorSlot, DESCRIPTOR_HANDLE_INCREMENT, DescriptorRegistry, HeapCpuBacking, HeapEntry,
     ID3D12Heap, MAX_DESCRIPTOR_HEAP_DESCRIPTORS, RegistryInsertError, ResolvedCpuDescriptor,
@@ -4768,7 +4768,7 @@ unsafe extern "win64" fn dev_create_committed_resource(
 unsafe extern "win64" fn dev_create_fence(
     this: *mut c_void,
     initial_value: u64,
-    _flags: D3D12_FENCE_FLAGS,
+    flags: D3D12_FENCE_FLAGS,
     riid: *const GUID,
     pp_fence: *mut *mut c_void,
 ) -> HRESULT {
@@ -4785,10 +4785,11 @@ unsafe extern "win64" fn dev_create_fence(
     let Ok(fence_id) = dev.state.host.create_fence(initial_value) else {
         return E_FAIL;
     };
-    let fence = new_fence(
+    let fence = new_fence_with_flags(
         Arc::clone(&dev.state.host),
         fence_id,
         initial_value,
+        flags,
         dev.state.event_signaler.clone(),
     );
     return_com_interface(fence, riid, pp_fence)
