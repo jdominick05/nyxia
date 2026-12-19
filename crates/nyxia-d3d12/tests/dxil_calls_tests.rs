@@ -2637,7 +2637,6 @@ fn dxil_malformed_parser_and_unsupported_records_never_panic() {
         (8, "unsupported vector shuffle record in DXIL"),
         (9, "unsupported CMP record in DXIL"),
         (13, "unsupported INVOKE record in DXIL"),
-        (19, "unsupported ALLOCA record in DXIL"),
         (23, "unsupported VAARG record in DXIL"),
         (31, "unsupported INDIRECTBR record in DXIL"),
         (36, "unsupported FENCE record in DXIL"),
