@@ -629,6 +629,35 @@ pub fn compile_nobc_fssm_to_spirv(
     Ok(module.words)
 }
 
+fn root_block_from_nyrs(rs: &NyrsRootSignature) -> Result<RootBlock, ShaderBridgeError> {
+    const UNSUPPORTED_MSG: &str = "NOBC FSSM user SGPR binding layout unavailable";
+    let mut shapes = Vec::with_capacity(rs.parameters.len());
+    for param in &rs.parameters {
+        let shape = match param {
+            RootParamMeta::Constants { dword_count, .. } => {
+                if *dword_count == 0 {
+                    return Err(ShaderBridgeError::Unsupported(UNSUPPORTED_MSG));
+                }
+                RootShape::Constants(*dword_count)
+            }
+            RootParamMeta::Cbv { .. } | RootParamMeta::Srv { .. } | RootParamMeta::Uav { .. } => {
+                RootShape::Descriptor
+            }
+            RootParamMeta::Table { ranges, .. } => {
+                let count = u32::try_from(ranges.len())
+                    .ok()
+                    .filter(|&c| c > 0)
+                    .ok_or(ShaderBridgeError::Unsupported(UNSUPPORTED_MSG))?;
+                RootShape::Table(count)
+            }
+            RootParamMeta::ResourceHeap => RootShape::Heap(HeapKind::Resource),
+            RootParamMeta::SamplerHeap => RootShape::Heap(HeapKind::Sampler),
+        };
+        shapes.push(shape);
+    }
+    Ok(RootBlock::layout(&shapes, !rs.static_samplers.is_empty())?)
+}
+
 fn build_root_layout_and_bindings(
     real_sgpr_reads: &BTreeSet<u8>,
     user_data: &[FssmUserDataEntry],
@@ -637,7 +666,11 @@ fn build_root_layout_and_bindings(
     const UNSUPPORTED_MSG: &str = "NOBC FSSM user SGPR binding layout unavailable";
 
     if real_sgpr_reads.is_empty() {
-        return Ok((RootBlock::layout(&[], false)?, Vec::new()));
+        let root_block = match root_sig {
+            Some(rs) => root_block_from_nyrs(rs)?,
+            None => RootBlock::layout(&[], false)?,
+        };
+        return Ok((root_block, Vec::new()));
     }
     if user_data.is_empty() {
         return Err(ShaderBridgeError::Unsupported(UNSUPPORTED_MSG));
@@ -660,30 +693,7 @@ fn build_root_layout_and_bindings(
     };
 
     if let Some(rs) = root_sig {
-        let mut shapes = Vec::with_capacity(rs.parameters.len());
-        for param in &rs.parameters {
-            let shape = match param {
-                RootParamMeta::Constants { dword_count, .. } => {
-                    if *dword_count == 0 {
-                        return Err(ShaderBridgeError::Unsupported(UNSUPPORTED_MSG));
-                    }
-                    RootShape::Constants(*dword_count)
-                }
-                RootParamMeta::Cbv { .. }
-                | RootParamMeta::Srv { .. }
-                | RootParamMeta::Uav { .. } => RootShape::Descriptor,
-                RootParamMeta::Table { ranges, .. } => {
-                    if ranges.is_empty() {
-                        return Err(ShaderBridgeError::Unsupported(UNSUPPORTED_MSG));
-                    }
-                    RootShape::Table(ranges.len() as u32)
-                }
-                RootParamMeta::ResourceHeap => RootShape::Heap(HeapKind::Resource),
-                RootParamMeta::SamplerHeap => RootShape::Heap(HeapKind::Sampler),
-            };
-            shapes.push(shape);
-        }
-        let root_block = RootBlock::layout(&shapes, !rs.static_samplers.is_empty())?;
+        let root_block = root_block_from_nyrs(rs)?;
         let mut bindings = Vec::new();
         for entry in user_data {
             if !entry_is_read(entry) {
