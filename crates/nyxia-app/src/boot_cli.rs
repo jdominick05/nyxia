@@ -8,9 +8,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::boot_summary::{
-    BOOT_SUMMARY_SCHEMA_VERSION, BootD3d12Summary, BootFaultSummary, BootHleSummary,
-    BootProbeStatus, BootProbeSummary, BootVerbosity, GpuRuntimeKind, render_boot_probe_stdout,
-    write_bytes_atomic, write_summary_json,
+    BOOT_SUMMARY_SCHEMA_VERSION, BootD3d12Summary, BootFaultSummary, BootGpuMilestonesSummary,
+    BootHleSummary, BootProbeStatus, BootProbeSummary, BootVerbosity, GpuRuntimeKind,
+    render_boot_probe_stdout, write_bytes_atomic, write_summary_json,
 };
 use anyhow::{Result, bail};
 use gantry_host::context::Context as GantryContext;
@@ -462,6 +462,47 @@ pub(crate) struct BootProbeFacts {
     gpu_runtime: GpuRuntimeKind,
     faults: BootFaultSummary,
     hle_recent_calls_retained: usize,
+    gpu_milestones: BootGpuMilestonesSummary,
+}
+
+fn milestones_summary_from_snapshot(
+    snapshot: nyxia_d3d12::trace::GpuExecutionMilestonesSnapshot,
+) -> BootGpuMilestonesSummary {
+    BootGpuMilestonesSummary {
+        successful_compute_psos: snapshot.successful_compute_psos,
+        successful_graphics_psos: snapshot.successful_graphics_psos,
+        compute_dispatches: snapshot.compute_dispatches,
+        draw_calls: snapshot.draw_calls,
+        command_list_submissions: snapshot.command_list_submissions,
+        completed_gpu_submissions: snapshot.completed_gpu_submissions,
+        presented_frames: snapshot.presented_frames,
+    }
+}
+
+struct MilestoneDeltaGuard<'a> {
+    before: Option<nyxia_d3d12::trace::GpuExecutionMilestonesSnapshot>,
+    out: &'a mut BootGpuMilestonesSummary,
+    finalized: bool,
+}
+
+impl MilestoneDeltaGuard<'_> {
+    fn finalize(&mut self) -> BootGpuMilestonesSummary {
+        if !self.finalized {
+            self.finalized = true;
+            if let Some(before) = self.before {
+                let delta =
+                    nyxia_d3d12::trace::snapshot_gpu_execution_milestones().saturating_sub(before);
+                *self.out = milestones_summary_from_snapshot(delta);
+            }
+        }
+        *self.out
+    }
+}
+
+impl Drop for MilestoneDeltaGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.finalize();
+    }
 }
 
 /// CLI options for [`run_boot_probe_cli`].
@@ -516,6 +557,7 @@ pub(crate) fn run_boot_probe_with_facts(
     trace_hle: bool,
 ) -> Result<(String, BootProbeFacts)> {
     let mut dump_outcome = FirstFrameDumpOutcome::default();
+    let mut milestones_outcome = BootGpuMilestonesSummary::default();
     run_boot_probe_with_facts_and_dump(
         path,
         entry_override,
@@ -526,6 +568,7 @@ pub(crate) fn run_boot_probe_with_facts(
         trace_hle,
         None,
         &mut dump_outcome,
+        &mut milestones_outcome,
     )
 }
 
@@ -540,6 +583,7 @@ fn run_boot_probe_with_facts_and_dump(
     trace_hle: bool,
     dump_first_frame: Option<&Path>,
     dump_outcome: &mut FirstFrameDumpOutcome,
+    milestones_outcome: &mut BootGpuMilestonesSummary,
 ) -> Result<(String, BootProbeFacts)> {
     run_boot_probe_with_facts_and_dump_inner(
         path,
@@ -551,6 +595,7 @@ fn run_boot_probe_with_facts_and_dump(
         trace_hle,
         dump_first_frame,
         dump_outcome,
+        milestones_outcome,
         #[cfg(test)]
         None,
         #[cfg(test)]
@@ -569,6 +614,7 @@ fn run_boot_probe_with_facts_and_dump_inner(
     trace_hle: bool,
     dump_first_frame: Option<&Path>,
     dump_outcome: &mut FirstFrameDumpOutcome,
+    milestones_outcome: &mut BootGpuMilestonesSummary,
     #[cfg(test)] injected_host: Option<Arc<dyn HostGpu>>,
     #[cfg(test)] injected_frame_sink: Option<Arc<FrameSink>>,
 ) -> Result<(String, BootProbeFacts)> {
@@ -686,6 +732,12 @@ fn run_boot_probe_with_facts_and_dump_inner(
         finalized: false,
     };
     let _d3d_guard = d3d_ctx.as_ref().map(|c| c.enter());
+    let mut milestones_guard = MilestoneDeltaGuard {
+        before: matches!(stage, BootStage::Init | BootStage::Entry)
+            .then(nyxia_d3d12::trace::snapshot_gpu_execution_milestones),
+        out: milestones_outcome,
+        finalized: false,
+    };
 
     let mut out = String::new();
     let mut recent_calls_appended = false;
@@ -1126,6 +1178,7 @@ fn run_boot_probe_with_facts_and_dump_inner(
             BootFaultSummary::default()
         }
     };
+    let gpu_milestones = milestones_guard.finalize();
     let facts = BootProbeFacts {
         status,
         exit_code,
@@ -1134,6 +1187,7 @@ fn run_boot_probe_with_facts_and_dump_inner(
         gpu_runtime,
         faults,
         hle_recent_calls_retained: nyxia_hle::recent_hle_calls(usize::MAX).len(),
+        gpu_milestones,
     };
     Ok((out, facts))
 }
@@ -1161,6 +1215,7 @@ fn run_boot_probe_cli_inner<W: std::io::Write>(
 ) -> Result<()> {
     let started = std::time::Instant::now();
     let mut dump_outcome = FirstFrameDumpOutcome::default();
+    let mut milestones_outcome = BootGpuMilestonesSummary::default();
     match run_boot_probe_with_facts_and_dump_inner(
         opts.path,
         opts.entry,
@@ -1171,6 +1226,7 @@ fn run_boot_probe_cli_inner<W: std::io::Write>(
         opts.trace_hle,
         opts.dump_first_frame,
         &mut dump_outcome,
+        &mut milestones_outcome,
         #[cfg(test)]
         injected_host,
         #[cfg(test)]
@@ -1198,6 +1254,7 @@ fn run_boot_probe_cli_inner<W: std::io::Write>(
                 frames_presented: dump_outcome.frames_presented,
                 first_frame_dumped: dump_outcome.first_frame_dumped,
                 first_frame_dimensions: dump_outcome.first_frame_dimensions,
+                gpu_milestones: facts.gpu_milestones,
             };
             if let Some(path) = opts.summary_json {
                 write_summary_json(path, &summary)?;
@@ -1227,6 +1284,7 @@ fn run_boot_probe_cli_inner<W: std::io::Write>(
             summary.frames_presented = dump_outcome.frames_presented;
             summary.first_frame_dumped = dump_outcome.first_frame_dumped;
             summary.first_frame_dimensions = dump_outcome.first_frame_dimensions;
+            summary.gpu_milestones = milestones_outcome;
             let mut err = err;
             if let Some(dump_err) = &dump_outcome.error {
                 err = err.context(format!("non-fatal --dump-first-frame error: {dump_err}"));
@@ -2830,6 +2888,13 @@ mod tests {
         assert_eq!(value["frames_presented"], 0);
         assert_eq!(value["first_frame_dumped"], false);
         assert!(value["first_frame_dimensions"].is_null());
+        assert_eq!(value["gpu_milestones"]["successful_compute_psos"], 0);
+        assert_eq!(value["gpu_milestones"]["successful_graphics_psos"], 0);
+        assert_eq!(value["gpu_milestones"]["compute_dispatches"], 0);
+        assert_eq!(value["gpu_milestones"]["draw_calls"], 0);
+        assert_eq!(value["gpu_milestones"]["command_list_submissions"], 0);
+        assert_eq!(value["gpu_milestones"]["completed_gpu_submissions"], 0);
+        assert_eq!(value["gpu_milestones"]["presented_frames"], 0);
         let tmp_str = tmp.to_string_lossy();
         assert!(!raw_json.contains(tmp_str.as_ref()));
         assert!(!raw_json.contains("map_cli.szvd"));
@@ -3123,6 +3188,17 @@ mod tests {
         assert_eq!(value["frames_presented"], 0);
         assert_eq!(value["first_frame_dumped"], false);
         assert!(value["first_frame_dimensions"].is_null());
+        for key in [
+            "successful_compute_psos",
+            "successful_graphics_psos",
+            "compute_dispatches",
+            "draw_calls",
+            "command_list_submissions",
+            "completed_gpu_submissions",
+            "presented_frames",
+        ] {
+            assert!(value["gpu_milestones"][key].is_u64(), "missing {key}");
+        }
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
@@ -3159,6 +3235,7 @@ mod tests {
             frames_presented: 0,
             first_frame_dumped: false,
             first_frame_dimensions: None,
+            gpu_milestones: BootGpuMilestonesSummary::default(),
         };
 
         let init = build(
@@ -3698,6 +3775,17 @@ mod tests {
         assert_eq!(summary["frames_presented"], 0);
         assert_eq!(summary["first_frame_dumped"], false);
         assert!(summary["first_frame_dimensions"].is_null());
+        for key in [
+            "successful_compute_psos",
+            "successful_graphics_psos",
+            "compute_dispatches",
+            "draw_calls",
+            "command_list_submissions",
+            "completed_gpu_submissions",
+            "presented_frames",
+        ] {
+            assert!(summary["gpu_milestones"][key].is_u64(), "missing {key}");
+        }
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
@@ -4473,6 +4561,17 @@ mod tests {
         assert!(summary["frames_presented"].as_u64().unwrap() >= 1);
         assert_eq!(summary["first_frame_dumped"], true);
         assert_eq!(summary["first_frame_dimensions"], serde_json::json!([2, 2]));
+        for key in [
+            "successful_compute_psos",
+            "successful_graphics_psos",
+            "compute_dispatches",
+            "draw_calls",
+            "command_list_submissions",
+            "completed_gpu_submissions",
+            "presented_frames",
+        ] {
+            assert!(summary["gpu_milestones"][key].is_u64(), "missing {key}");
+        }
         assert!(!raw_json.contains(&tmp.to_string_lossy().to_string()));
         assert!(!raw_json.contains("0x0000"));
 

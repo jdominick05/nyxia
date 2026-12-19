@@ -76,8 +76,12 @@ use crate::root_sig::{ID3D12RootSignature, NyrsRootSignature, new_root_signature
 use crate::shader::ShaderCache;
 use crate::shader_cache::new_shader_cache_session;
 use crate::trace::{
-    trace_create_descriptor_heap, trace_create_reserved_resource2, trace_create_sampler2,
-    trace_create_shader_cache_session, trace_device_slot, trace_open_existing_heap_from_address,
+    PsoDiagEvent, PsoFailureCategory, PsoTraceStage, classify_host_pipeline_error,
+    classify_shader_bridge_error, d3d12_trace_enabled, next_pso_ordinal,
+    record_successful_compute_pso, record_successful_graphics_pso,
+    snapshot_gpu_execution_milestones, trace_create_descriptor_heap,
+    trace_create_reserved_resource2, trace_create_sampler2, trace_create_shader_cache_session,
+    trace_device_slot, trace_open_existing_heap_from_address, trace_pso_diag,
     trace_xbox_create_command_list, trace_xbox_create_command_queue,
     trace_xbox_create_committed_resource3, trace_xbox_create_compute_pipeline_state_x,
     trace_xbox_create_placed_resource_x, trace_xbox_schedule_frame_event_x,
@@ -1742,20 +1746,73 @@ unsafe fn create_compute_pipeline_state_object(
     let cs_bytes = unsafe {
         std::slice::from_raw_parts(desc.cs.shader_bytecode as *const u8, desc.cs.byte_length)
     };
-    let Ok(words) = dev.state.shader_cache.get_or_compile_with_root(
+    let trace_on = d3d12_trace_enabled();
+    let ordinal = trace_on.then(next_pso_ordinal);
+    let started = trace_on.then(std::time::Instant::now);
+    let compiled = match dev.state.shader_cache.get_or_compile_with_root_info(
         cs_bytes,
         ShaderStage::Compute,
         Some(rs_meta),
-    ) else {
-        return Err(E_FAIL);
+    ) {
+        Ok(res) => res,
+        Err(err) => {
+            if let (Some(ord), Some(t0)) = (ordinal, started) {
+                let (category, error) = classify_shader_bridge_error(&err);
+                let ok_count = snapshot_gpu_execution_milestones().total_successful_psos();
+                let duration_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
+                trace_pso_diag(PsoDiagEvent {
+                    ordinal: ord,
+                    stage: PsoTraceStage::Compute,
+                    duration_us,
+                    cache_hit: false,
+                    category,
+                    error,
+                    ok_count,
+                });
+            }
+            return Err(E_FAIL);
+        }
     };
     let pipe_desc = ComputePipelineDesc::new(
         root_signature,
-        ShaderDesc::new(ShaderStage::Compute, ShaderCode::Spirv(&words), "main"),
+        ShaderDesc::new(
+            ShaderStage::Compute,
+            ShaderCode::Spirv(&compiled.words),
+            "main",
+        ),
     );
-    let Ok(id) = dev.state.host.create_compute_pipeline(&pipe_desc) else {
-        return Err(E_FAIL);
+    let id = match dev.state.host.create_compute_pipeline(&pipe_desc) {
+        Ok(id) => id,
+        Err(err) => {
+            if let (Some(ord), Some(t0)) = (ordinal, started) {
+                let ok_count = snapshot_gpu_execution_milestones().total_successful_psos();
+                let duration_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
+                trace_pso_diag(PsoDiagEvent {
+                    ordinal: ord,
+                    stage: PsoTraceStage::Compute,
+                    duration_us,
+                    cache_hit: compiled.cache_hit,
+                    category: PsoFailureCategory::HostPipelineError,
+                    error: classify_host_pipeline_error(&err),
+                    ok_count,
+                });
+            }
+            return Err(E_FAIL);
+        }
     };
+    let ok_count = record_successful_compute_pso();
+    if let (Some(ord), Some(t0)) = (ordinal, started) {
+        let duration_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
+        trace_pso_diag(PsoDiagEvent {
+            ordinal: ord,
+            stage: PsoTraceStage::Compute,
+            duration_us,
+            cache_hit: compiled.cache_hit,
+            category: PsoFailureCategory::Ok,
+            error: "none",
+            ok_count,
+        });
+    }
     Ok(new_compute_pipeline(Arc::clone(&dev.state.host), id))
 }
 
@@ -1833,20 +1890,76 @@ unsafe extern "win64" fn dev_create_graphics_pipeline_state(
         parameters: rs.state.parameters.clone(),
         static_samplers: rs.state.static_samplers.clone(),
     };
-    let Ok(vs_words) = dev.state.shader_cache.get_or_compile_with_root(
+    let trace_on = d3d12_trace_enabled();
+    let ordinal = trace_on.then(next_pso_ordinal);
+    let vs_started = trace_on.then(std::time::Instant::now);
+    let vs_compiled = match dev.state.shader_cache.get_or_compile_with_root_info(
         vs_bytes,
         ShaderStage::Vertex,
         Some(&rs_meta),
-    ) else {
-        return E_FAIL;
+    ) {
+        Ok(res) => res,
+        Err(err) => {
+            if let (Some(ord), Some(t0)) = (ordinal, vs_started) {
+                let (category, error) = classify_shader_bridge_error(&err);
+                let ok_count = snapshot_gpu_execution_milestones().total_successful_psos();
+                let duration_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
+                trace_pso_diag(PsoDiagEvent {
+                    ordinal: ord,
+                    stage: PsoTraceStage::Vertex,
+                    duration_us,
+                    cache_hit: false,
+                    category,
+                    error,
+                    ok_count,
+                });
+            }
+            return E_FAIL;
+        }
     };
-    let Ok(ps_words) = dev.state.shader_cache.get_or_compile_with_root(
+    let vs_duration_us =
+        vs_started.map(|t0| u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX));
+    let vs_cache_hit = vs_compiled.cache_hit;
+
+    let ps_started = trace_on.then(std::time::Instant::now);
+    let ps_compiled = match dev.state.shader_cache.get_or_compile_with_root_info(
         ps_bytes,
         ShaderStage::Fragment,
         Some(&rs_meta),
-    ) else {
-        return E_FAIL;
+    ) {
+        Ok(res) => res,
+        Err(err) => {
+            if let (Some(ord), Some(vs_us), Some(t0)) = (ordinal, vs_duration_us, ps_started) {
+                let (category, error) = classify_shader_bridge_error(&err);
+                let ok_count = snapshot_gpu_execution_milestones().total_successful_psos();
+                let ps_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
+                trace_pso_diag(PsoDiagEvent {
+                    ordinal: ord,
+                    stage: PsoTraceStage::Vertex,
+                    duration_us: vs_us,
+                    cache_hit: vs_cache_hit,
+                    category: PsoFailureCategory::Ok,
+                    error: "none",
+                    ok_count,
+                });
+                trace_pso_diag(PsoDiagEvent {
+                    ordinal: ord,
+                    stage: PsoTraceStage::Pixel,
+                    duration_us: ps_us,
+                    cache_hit: false,
+                    category,
+                    error,
+                    ok_count,
+                });
+            }
+            return E_FAIL;
+        }
     };
+    let ps_duration_us =
+        ps_started.map(|t0| u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX));
+    let ps_cache_hit = ps_compiled.cache_hit;
+    let vs_words = vs_compiled.words;
+    let ps_words = ps_compiled.words;
 
     let mut vertices = Vec::new();
     if d.input_layout.num_elements > 0 && !d.input_layout.input_element_descs.is_null() {
@@ -1923,9 +2036,55 @@ unsafe extern "win64" fn dev_create_graphics_pipeline_state(
         sample_count,
     };
 
-    let Ok(id) = dev.state.host.create_graphics_pipeline(&pipe_desc) else {
-        return E_FAIL;
+    let id = match dev.state.host.create_graphics_pipeline(&pipe_desc) {
+        Ok(id) => id,
+        Err(err) => {
+            if let (Some(ord), Some(vs_us), Some(ps_us)) = (ordinal, vs_duration_us, ps_duration_us)
+            {
+                let ok_count = snapshot_gpu_execution_milestones().total_successful_psos();
+                trace_pso_diag(PsoDiagEvent {
+                    ordinal: ord,
+                    stage: PsoTraceStage::Vertex,
+                    duration_us: vs_us,
+                    cache_hit: vs_cache_hit,
+                    category: PsoFailureCategory::Ok,
+                    error: "none",
+                    ok_count,
+                });
+                trace_pso_diag(PsoDiagEvent {
+                    ordinal: ord,
+                    stage: PsoTraceStage::Pixel,
+                    duration_us: ps_us,
+                    cache_hit: ps_cache_hit,
+                    category: PsoFailureCategory::HostPipelineError,
+                    error: classify_host_pipeline_error(&err),
+                    ok_count,
+                });
+            }
+            return E_FAIL;
+        }
     };
+    let ok_count = record_successful_graphics_pso();
+    if let (Some(ord), Some(vs_us), Some(ps_us)) = (ordinal, vs_duration_us, ps_duration_us) {
+        trace_pso_diag(PsoDiagEvent {
+            ordinal: ord,
+            stage: PsoTraceStage::Vertex,
+            duration_us: vs_us,
+            cache_hit: vs_cache_hit,
+            category: PsoFailureCategory::Ok,
+            error: "none",
+            ok_count,
+        });
+        trace_pso_diag(PsoDiagEvent {
+            ordinal: ord,
+            stage: PsoTraceStage::Pixel,
+            duration_us: ps_us,
+            cache_hit: ps_cache_hit,
+            category: PsoFailureCategory::Ok,
+            error: "none",
+            ok_count,
+        });
+    }
     let mut variants = HashMap::new();
     variants.insert(base_topology, id);
     let template = GraphicsPipelineTemplate {
@@ -7012,5 +7171,696 @@ mod tests {
                 })
                 .is_none()
         );
+    }
+
+    #[test]
+    fn gpu_execution_milestones_record_all_call_sites_end_to_end() {
+        use std::sync::atomic::AtomicBool;
+
+        use crate::com::{IID_ID3D12PIPELINE_STATE, IID_IDXGI_SWAP_CHAIN3};
+        use crate::dxgi::{
+            DXGI_SWAP_CHAIN_DESC1, FrameSink, IDXGISwapChain3, create_dxgi_factory4,
+        };
+        use crate::queue::new_command_queue;
+        use crate::root_sig::new_root_signature;
+        use crate::shader::SPIRV_MAGIC;
+        use crate::types::{
+            D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, D3D12_COMMAND_LIST_TYPE_DIRECT,
+            D3D12_COMMAND_QUEUE_DESC, D3D12_COMPUTE_PIPELINE_STATE_DESC,
+            D3D12_DESCRIPTOR_HEAP_TYPE_RTV, D3D12_GRAPHICS_PIPELINE_STATE_DESC,
+            D3D12_INDEX_BUFFER_VIEW, D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+            D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_SHADER_BYTECODE,
+            DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R16_UINT, DXGI_SAMPLE_DESC,
+        };
+
+        struct MilestoneHost {
+            inner: MockHost,
+            fail_submit: AtomicBool,
+        }
+
+        impl HostGpu for MilestoneHost {
+            fn adapter_info(&self) -> &AdapterInfo {
+                self.inner.adapter_info()
+            }
+            fn device_info(&self) -> DeviceInfo {
+                self.inner.device_info()
+            }
+            fn features(&self) -> &Features {
+                self.inner.features()
+            }
+            fn create_buffer(&self, desc: &BufferDesc) -> GpuResult<BufferId> {
+                self.inner.create_buffer(desc)
+            }
+            fn destroy_buffer(&self, buffer: BufferId) {
+                self.inner.destroy_buffer(buffer);
+            }
+            fn buffer_desc(&self, buffer: BufferId) -> GpuResult<BufferDesc> {
+                self.inner.buffer_desc(buffer)
+            }
+            fn buffer_address(&self, buffer: BufferId) -> GpuResult<GpuAddress> {
+                self.inner.buffer_address(buffer)
+            }
+            fn map_buffer(
+                &self,
+                buffer: BufferId,
+                offset: u64,
+                size: u64,
+            ) -> GpuResult<MappedRange<'_>> {
+                self.inner.map_buffer(buffer, offset, size)
+            }
+            fn unmap_buffer(&self, range: MappedRange<'_>) {
+                self.inner.unmap_buffer(range);
+            }
+            fn create_texture(&self, desc: &TextureDesc) -> GpuResult<TextureId> {
+                self.inner.create_texture(desc)
+            }
+            fn destroy_texture(&self, texture: TextureId) {
+                self.inner.destroy_texture(texture);
+            }
+            fn texture_desc(&self, texture: TextureId) -> GpuResult<TextureDesc> {
+                self.inner.texture_desc(texture)
+            }
+            fn create_texture_view(&self, desc: &TextureViewDesc) -> GpuResult<TextureViewId> {
+                self.inner.create_texture_view(desc)
+            }
+            fn destroy_texture_view(&self, view: TextureViewId) {
+                self.inner.destroy_texture_view(view);
+            }
+            fn create_descriptor_heap(
+                &self,
+                desc: &DescriptorHeapDesc,
+            ) -> GpuResult<DescriptorHeapId> {
+                self.inner.create_descriptor_heap(desc)
+            }
+            fn destroy_descriptor_heap(&self, heap: DescriptorHeapId) {
+                self.inner.destroy_descriptor_heap(heap);
+            }
+            fn write_descriptors(
+                &self,
+                heap: DescriptorHeapId,
+                first: u32,
+                descriptors: &[Descriptor],
+            ) -> GpuResult<()> {
+                self.inner.write_descriptors(heap, first, descriptors)
+            }
+            fn copy_descriptors(&self, copies: &[DescriptorCopy]) -> GpuResult<()> {
+                self.inner.copy_descriptors(copies)
+            }
+            fn descriptors_written(&self, range: DescriptorRange) {
+                self.inner.descriptors_written(range);
+            }
+            fn create_root_signature(
+                &self,
+                desc: &RootSignatureDesc<'_>,
+            ) -> GpuResult<RootSignatureId> {
+                self.inner.create_root_signature(desc)
+            }
+            fn destroy_root_signature(&self, root: RootSignatureId) {
+                self.inner.destroy_root_signature(root);
+            }
+            fn create_graphics_pipeline(
+                &self,
+                desc: &GraphicsPipelineDesc<'_>,
+            ) -> GpuResult<GraphicsPipelineId> {
+                self.inner.create_graphics_pipeline(desc)
+            }
+            fn destroy_graphics_pipeline(&self, pipeline: GraphicsPipelineId) {
+                self.inner.destroy_graphics_pipeline(pipeline);
+            }
+            fn create_compute_pipeline(
+                &self,
+                desc: &ComputePipelineDesc<'_>,
+            ) -> GpuResult<ComputePipelineId> {
+                self.inner.create_compute_pipeline(desc)
+            }
+            fn destroy_compute_pipeline(&self, pipeline: ComputePipelineId) {
+                self.inner.destroy_compute_pipeline(pipeline);
+            }
+            fn create_command_list(&self, kind: CommandListKind) -> GpuResult<CommandListId> {
+                self.inner.create_command_list(kind)
+            }
+            fn destroy_command_list(&self, list: CommandListId) {
+                self.inner.destroy_command_list(list);
+            }
+            fn begin_command_list(&self, list: CommandListId) -> GpuResult<()> {
+                self.inner.begin_command_list(list)
+            }
+            fn end_command_list(&self, list: CommandListId) -> GpuResult<()> {
+                self.inner.end_command_list(list)
+            }
+            fn reset_command_list(&self, list: CommandListId) -> GpuResult<()> {
+                self.inner.reset_command_list(list)
+            }
+            fn barriers(&self, list: CommandListId, barriers: &[Barrier]) -> GpuResult<()> {
+                self.inner.barriers(list, barriers)
+            }
+            fn clear_render_target(
+                &self,
+                list: CommandListId,
+                view: TextureViewId,
+                color: [f32; 4],
+            ) -> GpuResult<()> {
+                self.inner.clear_render_target(list, view, color)
+            }
+            fn clear_depth_stencil(
+                &self,
+                list: CommandListId,
+                view: TextureViewId,
+                depth: f32,
+                stencil: u8,
+            ) -> GpuResult<()> {
+                self.inner.clear_depth_stencil(list, view, depth, stencil)
+            }
+            fn copy_buffer(&self, list: CommandListId, copy: &BufferCopy) -> GpuResult<()> {
+                self.inner.copy_buffer(list, copy)
+            }
+            fn copy_texture(&self, list: CommandListId, copy: &TextureCopy) -> GpuResult<()> {
+                self.inner.copy_texture(list, copy)
+            }
+            fn copy_buffer_to_texture(
+                &self,
+                list: CommandListId,
+                copy: &BufferTextureCopy,
+            ) -> GpuResult<()> {
+                self.inner.copy_buffer_to_texture(list, copy)
+            }
+            fn copy_texture_to_buffer(
+                &self,
+                list: CommandListId,
+                copy: &BufferTextureCopy,
+            ) -> GpuResult<()> {
+                self.inner.copy_texture_to_buffer(list, copy)
+            }
+            fn begin_render_pass(
+                &self,
+                list: CommandListId,
+                desc: &RenderPassDesc<'_>,
+            ) -> GpuResult<()> {
+                self.inner.begin_render_pass(list, desc)
+            }
+            fn end_render_pass(&self, list: CommandListId) -> GpuResult<()> {
+                self.inner.end_render_pass(list)
+            }
+            fn bind_graphics_pipeline(
+                &self,
+                list: CommandListId,
+                pipeline: GraphicsPipelineId,
+            ) -> GpuResult<()> {
+                self.inner.bind_graphics_pipeline(list, pipeline)
+            }
+            fn bind_compute_pipeline(
+                &self,
+                list: CommandListId,
+                pipeline: ComputePipelineId,
+            ) -> GpuResult<()> {
+                self.inner.bind_compute_pipeline(list, pipeline)
+            }
+            fn set_root_constants(
+                &self,
+                list: CommandListId,
+                constants: RootConstants<'_>,
+            ) -> GpuResult<()> {
+                self.inner.set_root_constants(list, constants)
+            }
+            fn set_root_descriptor(
+                &self,
+                list: CommandListId,
+                descriptor: RootDescriptor,
+            ) -> GpuResult<()> {
+                self.inner.set_root_descriptor(list, descriptor)
+            }
+            fn set_descriptor_table(
+                &self,
+                list: CommandListId,
+                table: DescriptorTable<'_>,
+            ) -> GpuResult<()> {
+                self.inner.set_descriptor_table(list, table)
+            }
+            fn set_viewports(&self, list: CommandListId, viewports: &[Viewport]) -> GpuResult<()> {
+                self.inner.set_viewports(list, viewports)
+            }
+            fn set_scissors(&self, list: CommandListId, scissor: &[ScissorRect]) -> GpuResult<()> {
+                self.inner.set_scissors(list, scissor)
+            }
+            fn set_vertex_buffers(
+                &self,
+                list: CommandListId,
+                first_slot: u32,
+                views: &[VertexBufferView],
+            ) -> GpuResult<()> {
+                self.inner.set_vertex_buffers(list, first_slot, views)
+            }
+            fn set_index_buffer(
+                &self,
+                list: CommandListId,
+                view: IndexBufferView,
+            ) -> GpuResult<()> {
+                self.inner.set_index_buffer(list, view)
+            }
+            fn draw(&self, list: CommandListId, args: DrawArgs) -> GpuResult<()> {
+                self.inner.draw(list, args)
+            }
+            fn draw_indexed(&self, list: CommandListId, args: DrawIndexedArgs) -> GpuResult<()> {
+                self.inner.draw_indexed(list, args)
+            }
+            fn dispatch(&self, list: CommandListId, args: DispatchArgs) -> GpuResult<()> {
+                self.inner.dispatch(list, args)
+            }
+            fn create_fence(&self, initial_value: u64) -> GpuResult<FenceId> {
+                self.inner.create_fence(initial_value)
+            }
+            fn destroy_fence(&self, fence: FenceId) {
+                self.inner.destroy_fence(fence);
+            }
+            fn fence_value(&self, fence: FenceId) -> GpuResult<u64> {
+                self.inner.fence_value(fence)
+            }
+            fn submit(&self, desc: &SubmitDesc<'_>) -> GpuResult<()> {
+                if self.fail_submit.load(Ordering::Acquire) {
+                    return Err(GpuError::DeviceLost);
+                }
+                self.inner.submit(desc)
+            }
+            fn wait_fence(
+                &self,
+                fence: FenceId,
+                value: u64,
+                timeout_ns: Option<u64>,
+            ) -> GpuResult<()> {
+                self.inner.wait_fence(fence, value, timeout_ns)
+            }
+            fn wait_idle(&self) -> GpuResult<()> {
+                self.inner.wait_idle()
+            }
+            fn create_swapchain(&self, desc: &SwapchainDesc) -> GpuResult<SwapchainId> {
+                self.inner.create_swapchain(desc)
+            }
+            fn destroy_swapchain(&self, swapchain: SwapchainId) {
+                self.inner.destroy_swapchain(swapchain);
+            }
+            fn swapchain_info(&self, swapchain: SwapchainId) -> GpuResult<SwapchainInfo> {
+                self.inner.swapchain_info(swapchain)
+            }
+            fn acquire_next_image(
+                &self,
+                swapchain: SwapchainId,
+                timeout_ns: Option<u64>,
+            ) -> GpuResult<AcquiredImage> {
+                self.inner.acquire_next_image(swapchain, timeout_ns)
+            }
+            fn present(
+                &self,
+                swapchain: SwapchainId,
+                image: AcquiredImage,
+            ) -> GpuResult<PresentResult> {
+                self.inner.present(swapchain, image)
+            }
+            fn resize_swapchain(
+                &self,
+                swapchain: SwapchainId,
+                width: u32,
+                height: u32,
+            ) -> GpuResult<SwapchainInfo> {
+                self.inner.resize_swapchain(swapchain, width, height)
+            }
+            fn create_heap(&self, desc: &MemoryHeapDesc) -> GpuResult<HeapId> {
+                self.inner.create_heap(desc)
+            }
+            fn destroy_heap(&self, heap: HeapId) {
+                self.inner.destroy_heap(heap);
+            }
+            fn create_placed_buffer(
+                &self,
+                heap: HeapId,
+                offset: u64,
+                desc: &BufferDesc,
+            ) -> GpuResult<BufferId> {
+                self.inner.create_placed_buffer(heap, offset, desc)
+            }
+            fn create_placed_texture(
+                &self,
+                heap: HeapId,
+                offset: u64,
+                desc: &TextureDesc,
+            ) -> GpuResult<TextureId> {
+                self.inner.create_placed_texture(heap, offset, desc)
+            }
+        }
+
+        let host = Arc::new(MilestoneHost {
+            inner: MockHost::new(),
+            fail_submit: AtomicBool::new(false),
+        });
+        let dyn_host: Arc<dyn HostGpu> = host.clone();
+        let dev = create_device(Arc::clone(&dyn_host));
+        let rs_id = dyn_host
+            .create_root_signature(&RootSignatureDesc::new(&[]))
+            .expect("root sig");
+        let rs = new_root_signature(Arc::clone(&dyn_host), rs_id, Vec::new(), Vec::new());
+
+        let spirv_words: [u32; 5] = [SPIRV_MAGIC, 0x0001_0600, 0, 1, 0];
+        let mut spirv_bytes = Vec::with_capacity(20);
+        for w in spirv_words {
+            spirv_bytes.extend_from_slice(&w.to_le_bytes());
+        }
+        let bad_shader = [0xFFu8; 2];
+
+        let before = snapshot_gpu_execution_milestones();
+
+        // 1. Compute PSO: 1 success, 1 malformed failure.
+        let cs_ok = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            root_signature: rs.as_ptr() as *mut c_void,
+            cs: D3D12_SHADER_BYTECODE {
+                shader_bytecode: spirv_bytes.as_ptr() as *const c_void,
+                byte_length: spirv_bytes.len(),
+            },
+            node_mask: 0,
+            cached_pso: std::ptr::null(),
+            cached_pso_size: 0,
+            flags: 0,
+        };
+        let mut cs_out: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                dev_create_compute_pipeline_state(
+                    dev.as_ptr() as *mut c_void,
+                    &cs_ok,
+                    &IID_ID3D12PIPELINE_STATE,
+                    &mut cs_out,
+                )
+            },
+            S_OK
+        );
+        assert!(!cs_out.is_null());
+
+        let cs_bad = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            cs: D3D12_SHADER_BYTECODE {
+                shader_bytecode: bad_shader.as_ptr() as *const c_void,
+                byte_length: bad_shader.len(),
+            },
+            ..cs_ok
+        };
+        let mut bad_out: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                dev_create_compute_pipeline_state(
+                    dev.as_ptr() as *mut c_void,
+                    &cs_bad,
+                    &IID_ID3D12PIPELINE_STATE,
+                    &mut bad_out,
+                )
+            },
+            E_FAIL
+        );
+
+        // 2. Graphics PSO: 1 success, 1 malformed VS failure, 1 malformed PS failure.
+        let mut gfx_ok: D3D12_GRAPHICS_PIPELINE_STATE_DESC = unsafe { std::mem::zeroed() };
+        gfx_ok.root_signature = rs.as_ptr() as *mut c_void;
+        gfx_ok.vs = D3D12_SHADER_BYTECODE {
+            shader_bytecode: spirv_bytes.as_ptr() as *const c_void,
+            byte_length: spirv_bytes.len(),
+        };
+        gfx_ok.ps = D3D12_SHADER_BYTECODE {
+            shader_bytecode: spirv_bytes.as_ptr() as *const c_void,
+            byte_length: spirv_bytes.len(),
+        };
+        gfx_ok.num_render_targets = 1;
+        gfx_ok.rtv_formats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+        gfx_ok.primitive_topology_type = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        gfx_ok.sample_desc = DXGI_SAMPLE_DESC {
+            count: 1,
+            quality: 0,
+        };
+        let mut gfx_out: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                dev_create_graphics_pipeline_state(
+                    dev.as_ptr() as *mut c_void,
+                    &gfx_ok,
+                    &IID_ID3D12PIPELINE_STATE,
+                    &mut gfx_out,
+                )
+            },
+            S_OK
+        );
+        assert!(!gfx_out.is_null());
+
+        let mut gfx_bad_vs = gfx_ok;
+        gfx_bad_vs.vs = D3D12_SHADER_BYTECODE {
+            shader_bytecode: bad_shader.as_ptr() as *const c_void,
+            byte_length: bad_shader.len(),
+        };
+        assert_eq!(
+            unsafe {
+                dev_create_graphics_pipeline_state(
+                    dev.as_ptr() as *mut c_void,
+                    &gfx_bad_vs,
+                    &IID_ID3D12PIPELINE_STATE,
+                    &mut bad_out,
+                )
+            },
+            E_FAIL
+        );
+
+        let mut gfx_bad_ps = gfx_ok;
+        gfx_bad_ps.ps = D3D12_SHADER_BYTECODE {
+            shader_bytecode: bad_shader.as_ptr() as *const c_void,
+            byte_length: bad_shader.len(),
+        };
+        assert_eq!(
+            unsafe {
+                dev_create_graphics_pipeline_state(
+                    dev.as_ptr() as *mut c_void,
+                    &gfx_bad_ps,
+                    &IID_ID3D12PIPELINE_STATE,
+                    &mut bad_out,
+                )
+            },
+            E_FAIL
+        );
+
+        // Create 2x2 RGBA8 render target texture (reused for RTV binding and present_resource tests).
+        let tex_desc = TextureDesc::texture_2d(
+            2,
+            2,
+            Format::R8G8B8A8Unorm,
+            TextureUsage {
+                copy_source: true,
+                copy_dest: true,
+                render_target: true,
+                ..TextureUsage::default()
+            },
+        );
+        let tex_id = dyn_host.create_texture(&tex_desc).expect("present texture");
+        let default_props = D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT);
+        let res = new_resource(
+            Arc::clone(&dyn_host),
+            ResourceHandle::Texture {
+                id: tex_id,
+                format: Format::R8G8B8A8Unorm,
+            },
+            D3D12_RESOURCE_DESC::texture_2d(
+                DXGI_FORMAT_R8G8B8A8_UNORM,
+                2,
+                2,
+                D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            ),
+            default_props,
+            0,
+            MemoryClass::Device,
+            0,
+            &dev.state.upload_tracker,
+        );
+        let rtv_heap_desc = D3D12_DESCRIPTOR_HEAP_DESC {
+            ty: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+            num_descriptors: 1,
+            flags: 0,
+            node_mask: 0,
+        };
+        let (rtv_storage, rtv_mirror) = try_alloc_descriptor_heap_storage(1).expect("rtv storage");
+        let rtv_heap = new_descriptor_heap(
+            Arc::clone(&dyn_host),
+            Arc::clone(&dev.state.descriptors),
+            rtv_heap_desc,
+            None,
+            HeapCpuBacking::Owned(rtv_storage),
+            rtv_mirror,
+        )
+        .expect("rtv heap");
+        let rtv_handle = unsafe {
+            ((*(*rtv_heap.as_ptr()).vtbl).get_cpu_handle)(rtv_heap.as_ptr() as *mut c_void)
+        };
+        unsafe {
+            dev_create_render_target_view(
+                dev.as_ptr() as *mut c_void,
+                res.as_ptr() as *mut c_void,
+                std::ptr::null(),
+                rtv_handle,
+            );
+        }
+        let idx_buf = dyn_host
+            .create_buffer(&BufferDesc::new(
+                16,
+                BufferUsage {
+                    index: true,
+                    ..BufferUsage::default()
+                },
+            ))
+            .expect("index buffer");
+        let idx_addr = 0x1000_0000u64;
+        dev.state.buffer_addrs.insert(idx_addr, 16, idx_buf);
+        let ibv = D3D12_INDEX_BUFFER_VIEW {
+            buffer_location: idx_addr,
+            size_in_bytes: 16,
+            format: DXGI_FORMAT_R16_UINT,
+        };
+
+        // 3. Command list DrawInstanced, DrawIndexedInstanced, Dispatch + ExecuteCommandLists (ok & fail).
+        let cl = new_command_list(
+            Arc::clone(&dyn_host),
+            Arc::clone(&dev.state.descriptors),
+            Arc::clone(&dev.state.buffer_addrs),
+            D3D12_COMMAND_LIST_TYPE_DIRECT,
+            std::ptr::null_mut(),
+        )
+        .expect("cmdlist");
+        let queue_desc = D3D12_COMMAND_QUEUE_DESC {
+            ty: D3D12_COMMAND_LIST_TYPE_DIRECT,
+            priority: 0,
+            flags: 0,
+            node_mask: 0,
+        };
+        let queue = new_command_queue(
+            Arc::clone(&dyn_host),
+            Arc::clone(&dev.state.upload_tracker),
+            queue_desc,
+        );
+        unsafe {
+            let vtbl = &*(*cl.as_ptr()).vtbl;
+            let raw_cl = cl.as_ptr() as *mut c_void;
+            (vtbl.om_set_render_targets)(raw_cl, 1, &rtv_handle, 0, std::ptr::null());
+            (vtbl.ia_set_primitive_topology)(raw_cl, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            (vtbl.ia_set_index_buffer)(raw_cl, &ibv);
+            (vtbl.set_pipeline_state)(raw_cl, gfx_out);
+            (vtbl.draw_instanced)(raw_cl, 3, 1, 0, 0);
+            (vtbl.draw_indexed_instanced)(raw_cl, 3, 1, 0, 0, 0);
+            (vtbl.set_pipeline_state)(raw_cl, cs_out);
+            (vtbl.dispatch)(raw_cl, 1, 1, 1);
+            assert_eq!((vtbl.close)(raw_cl), S_OK);
+
+            let q_vtbl = &*(*queue.as_ptr()).vtbl;
+            let raw_q = queue.as_ptr() as *mut c_void;
+            let list_ptrs = [raw_cl];
+            (q_vtbl.execute_command_lists)(raw_q, 1, list_ptrs.as_ptr());
+
+            // Second submission fails on host queue -> command_list_submissions increments,
+            // completed_gpu_submissions does NOT.
+            let allocator = new_command_allocator(D3D12_COMMAND_LIST_TYPE_DIRECT);
+            assert_eq!(
+                (vtbl.reset)(
+                    raw_cl,
+                    allocator.as_ptr() as *mut c_void,
+                    std::ptr::null_mut()
+                ),
+                S_OK
+            );
+            (vtbl.set_pipeline_state)(raw_cl, cs_out);
+            (vtbl.dispatch)(raw_cl, 2, 1, 1);
+            assert_eq!((vtbl.close)(raw_cl), S_OK);
+            host.fail_submit.store(true, Ordering::Release);
+            (q_vtbl.execute_command_lists)(raw_q, 1, list_ptrs.as_ptr());
+            host.fail_submit.store(false, Ordering::Release);
+
+            let cs_obj = ID3D12PipelineState::from_raw(cs_out).unwrap();
+            ((*cs_obj.vtbl).unknown.release)(cs_out);
+            let gfx_obj = ID3D12PipelineState::from_raw(gfx_out).unwrap();
+            ((*gfx_obj.vtbl).unknown.release)(gfx_out);
+        }
+
+        // 4. CommandQueueState::present_resource (headless ok, published ok, invalid err).
+        let buf = dyn_host
+            .create_buffer(&BufferDesc::new(64, BufferUsage::STAGING))
+            .expect("invalid buf");
+        let invalid_res = new_resource(
+            Arc::clone(&dyn_host),
+            ResourceHandle::Buffer(buf),
+            D3D12_RESOURCE_DESC::buffer(64, 0),
+            default_props,
+            0,
+            MemoryClass::Readback,
+            0,
+            &dev.state.upload_tracker,
+        );
+        // Headless branch (no FrameSink attached).
+        assert_eq!(queue.state.present_resource(&res), S_OK);
+        // Invalid resource must NOT increment counter.
+        assert_ne!(queue.state.present_resource(&invalid_res), S_OK);
+        // Published branch (FrameSink attached).
+        let sink = Arc::new(FrameSink::new());
+        queue.state.set_frame_sink(Some(Arc::clone(&sink)));
+        assert_eq!(queue.state.present_resource(&res), S_OK);
+        assert_eq!(sink.frame_count(), 1);
+
+        // 5. IDXGISwapChain3::Present increments presented_frames.
+        let sc_sink = Arc::new(FrameSink::new());
+        let factory = create_dxgi_factory4(Arc::clone(&dyn_host), Arc::clone(&sc_sink), 0);
+        let sc_desc = DXGI_SWAP_CHAIN_DESC1 {
+            width: 2,
+            height: 2,
+            format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            stereo: 0,
+            sample_desc: DXGI_SAMPLE_DESC {
+                count: 1,
+                quality: 0,
+            },
+            buffer_usage: 0,
+            buffer_count: 2,
+            scaling: 0,
+            swap_effect: 0,
+            alpha_mode: 0,
+            flags: 0,
+        };
+        let mut sc_ptr: *mut c_void = std::ptr::null_mut();
+        unsafe {
+            let f_vtbl = &*(*factory.as_ptr()).vtbl;
+            assert_eq!(
+                (f_vtbl.create_swap_chain_for_hwnd)(
+                    factory.as_ptr() as *mut c_void,
+                    queue.as_ptr() as *mut c_void,
+                    std::ptr::null_mut(),
+                    &sc_desc,
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    &mut sc_ptr,
+                ),
+                S_OK
+            );
+            assert!(!sc_ptr.is_null());
+            let sc_obj = IDXGISwapChain3::from_raw(sc_ptr).unwrap();
+            let mut sc3_ptr: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                ((*sc_obj.vtbl).unknown.query_interface)(
+                    sc_ptr,
+                    &IID_IDXGI_SWAP_CHAIN3,
+                    &mut sc3_ptr,
+                ),
+                S_OK
+            );
+            assert!(!sc3_ptr.is_null());
+            let sc3_obj = IDXGISwapChain3::from_raw(sc3_ptr).unwrap();
+            assert_eq!(((*sc3_obj.vtbl).present)(sc3_ptr, 0, 0), S_OK);
+            ((*sc3_obj.vtbl).unknown.release)(sc3_ptr);
+            ((*sc_obj.vtbl).unknown.release)(sc_ptr);
+        }
+        assert_eq!(sc_sink.frame_count(), 1);
+
+        let delta = snapshot_gpu_execution_milestones().saturating_sub(before);
+        assert_eq!(delta.successful_compute_psos, 1);
+        assert_eq!(delta.successful_graphics_psos, 1);
+        assert_eq!(delta.draw_calls, 2);
+        assert_eq!(delta.compute_dispatches, 2);
+        assert_eq!(delta.command_list_submissions, 2);
+        assert_eq!(delta.completed_gpu_submissions, 1);
+        assert_eq!(delta.presented_frames, 3);
     }
 }

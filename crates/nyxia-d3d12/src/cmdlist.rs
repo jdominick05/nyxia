@@ -1058,6 +1058,9 @@ unsafe extern "win64" fn cmd_draw_instanced(
         first_instance: start_instance_location,
     };
     let r = obj.state.host.draw(cmd, args);
+    if r.is_ok() {
+        crate::trace::record_draw_call();
+    }
     rec.record_err(r);
 }
 
@@ -1089,6 +1092,9 @@ unsafe extern "win64" fn cmd_draw_indexed_instanced(
         first_instance: start_instance_location,
     };
     let r = obj.state.host.draw_indexed(cmd, args);
+    if r.is_ok() {
+        crate::trace::record_draw_call();
+    }
     rec.record_err(r);
 }
 
@@ -1107,6 +1113,9 @@ unsafe extern "win64" fn cmd_dispatch(this: *mut c_void, x: u32, y: u32, z: u32)
         return;
     };
     let r = obj.state.host.dispatch(cmd, DispatchArgs::new(x, y, z));
+    if r.is_ok() {
+        crate::trace::record_compute_dispatch();
+    }
     rec.record_err(r);
 }
 

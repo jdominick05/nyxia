@@ -667,6 +667,14 @@ fn stage_key(stage: ShaderStage) -> u8 {
     }
 }
 
+/// Result of resolving a shader blob through [`ShaderCache`].
+pub struct ShaderCompileResult {
+    /// Compiled or cached SPIR-V words.
+    pub words: Arc<Vec<u32>>,
+    /// `true` if returned from the in-memory BLAKE3 cache; `false` if freshly compiled.
+    pub cache_hit: bool,
+}
+
 /// In-memory BLAKE3-keyed cache of compiled SPIR-V modules.
 pub struct ShaderCache {
     modules: RwLock<HashMap<([u8; 32], u8), Arc<Vec<u32>>>>,
@@ -721,13 +729,13 @@ impl ShaderCache {
     }
 
     /// Resolve a shader blob into SPIR-V words using an optional [`crate::root_sig::NyrsRootSignature`]
-    /// for DXBC `RootBlock` layout, caching by BLAKE3 digest of `(bytes, root_sig)`.
-    pub fn get_or_compile_with_root(
+    /// for DXBC `RootBlock` layout, reporting whether the result was a cache hit.
+    pub fn get_or_compile_with_root_info(
         &self,
         bytes: &[u8],
         expected_stage: ShaderStage,
         root_sig: Option<&crate::root_sig::NyrsRootSignature>,
-    ) -> Result<Arc<Vec<u32>>, ShaderBridgeError> {
+    ) -> Result<ShaderCompileResult, ShaderBridgeError> {
         if bytes.len() < 4 {
             return Err(ShaderBridgeError::Malformed(
                 "shader blob shorter than 4 bytes",
@@ -746,7 +754,10 @@ impl ShaderCache {
             let guard = self.modules.read().unwrap_or_else(|p| p.into_inner());
             if let Some(cached) = guard.get(&key) {
                 self.hits.fetch_add(1, Ordering::Relaxed);
-                return Ok(Arc::clone(cached));
+                return Ok(ShaderCompileResult {
+                    words: Arc::clone(cached),
+                    cache_hit: true,
+                });
             }
         }
 
@@ -755,7 +766,22 @@ impl ShaderCache {
         let mut guard = self.modules.write().unwrap_or_else(|p| p.into_inner());
         let entry = guard.entry(key).or_insert_with(|| Arc::clone(&arc));
         self.misses.fetch_add(1, Ordering::Relaxed);
-        Ok(Arc::clone(entry))
+        Ok(ShaderCompileResult {
+            words: Arc::clone(entry),
+            cache_hit: false,
+        })
+    }
+
+    /// Resolve a shader blob into SPIR-V words using an optional [`crate::root_sig::NyrsRootSignature`]
+    /// for DXBC `RootBlock` layout, caching by BLAKE3 digest of `(bytes, root_sig)`.
+    pub fn get_or_compile_with_root(
+        &self,
+        bytes: &[u8],
+        expected_stage: ShaderStage,
+        root_sig: Option<&crate::root_sig::NyrsRootSignature>,
+    ) -> Result<Arc<Vec<u32>>, ShaderBridgeError> {
+        self.get_or_compile_with_root_info(bytes, expected_stage, root_sig)
+            .map(|res| res.words)
     }
 }
 
@@ -806,4 +832,61 @@ pub fn compile_shader_blob_with_root(
     Err(ShaderBridgeError::Unsupported(
         "unrecognized shader blob (expected SPIR-V magic, NYXS container, or DXBC container)",
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn synthetic_spirv_bytes() -> Vec<u8> {
+        // Minimal valid 5-word SPIR-V header for cache unit tests (no GPU compilation).
+        let words: [u32; 5] = [SPIRV_MAGIC, 0x0001_0600, 0, 1, 0];
+        let mut bytes = Vec::with_capacity(words.len() * 4);
+        for w in words {
+            bytes.extend_from_slice(&w.to_le_bytes());
+        }
+        bytes
+    }
+
+    #[test]
+    fn shader_cache_reports_hit_and_miss_and_preserves_compat_api() {
+        let cache = ShaderCache::new();
+        let blob = synthetic_spirv_bytes();
+
+        let first = cache
+            .get_or_compile_with_root_info(&blob, ShaderStage::Compute, None)
+            .expect("first compile succeeds");
+        assert!(!first.cache_hit);
+        assert_eq!(cache.misses(), 1);
+        assert_eq!(cache.hits(), 0);
+
+        let second = cache
+            .get_or_compile_with_root_info(&blob, ShaderStage::Compute, None)
+            .expect("second compile hits cache");
+        assert!(second.cache_hit);
+        assert_eq!(first.words, second.words);
+        assert_eq!(cache.misses(), 1);
+        assert_eq!(cache.hits(), 1);
+
+        let compat = cache
+            .get_or_compile_with_root(&blob, ShaderStage::Compute, None)
+            .expect("compat call hits cache");
+        assert_eq!(compat, first.words);
+        assert_eq!(cache.misses(), 1);
+        assert_eq!(cache.hits(), 2);
+
+        // Failures must not increment hits or misses.
+        let err = cache.get_or_compile_with_root_info(&[0u8; 2], ShaderStage::Compute, None);
+        assert!(matches!(err, Err(ShaderBridgeError::Malformed(_))));
+        assert_eq!(cache.misses(), 1);
+        assert_eq!(cache.hits(), 2);
+        let err_bad = cache.get_or_compile_with_root_info(
+            &[0xDE, 0xAD, 0xBE, 0xEF],
+            ShaderStage::Compute,
+            None,
+        );
+        assert!(matches!(err_bad, Err(ShaderBridgeError::Unsupported(_))));
+        assert_eq!(cache.misses(), 1);
+        assert_eq!(cache.hits(), 2);
+    }
 }
