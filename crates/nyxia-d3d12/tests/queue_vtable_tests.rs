@@ -23,17 +23,19 @@ use nyxia_d3d12::exports::{
 };
 use nyxia_d3d12::queue::{
     ID3D12CommandQueue, ID3D12CommandQueueVtbl, ID3D12CommandQueueXboxDiscoveryVtbl,
-    PUBLIC_QUEUE_SLOT_COUNT, QUEUE_TIMESTAMP_FREQUENCY_HZ, XBOX_QUEUE_EXT_BASE_SLOT,
-    XBOX_QUEUE_EXT_SLOT_COUNT, XBOX_QUEUE_GET_CLOCK_CALIBRATION_DISCOVERY_INDEX,
-    XBOX_QUEUE_GET_CLOCK_CALIBRATION_SLOT, XBOX_QUEUE_GET_DESC_DISCOVERY_INDEX,
-    XBOX_QUEUE_GET_DESC_SLOT, XBOX_QUEUE_GET_TIMESTAMP_FREQUENCY_SLOT,
-    XBOX_QUEUE_PRESENT_X_DISCOVERY_INDEX, XBOX_QUEUE_PRESENT_X_SLOT,
-    XBOX_QUEUE_RESUME_X_DISCOVERY_INDEX, XBOX_QUEUE_RESUME_X_SLOT,
-    XBOX_QUEUE_SUSPEND_X_DISCOVERY_INDEX, XBOX_QUEUE_SUSPEND_X_SLOT, discovery_vtbl,
-    discovery_vtbl_xbox, is_active_queue, new_command_queue, new_command_queue_for_origin,
+    PUBLIC_QUEUE_SLOT_COUNT, QUEUE_TIMESTAMP_FREQUENCY_HZ,
+    XBOX_QUEUE_EXECUTE_COMMAND_LISTS_X_DISCOVERY_INDEX, XBOX_QUEUE_EXECUTE_COMMAND_LISTS_X_SLOT,
+    XBOX_QUEUE_EXT_BASE_SLOT, XBOX_QUEUE_EXT_SLOT_COUNT,
+    XBOX_QUEUE_GET_CLOCK_CALIBRATION_DISCOVERY_INDEX, XBOX_QUEUE_GET_CLOCK_CALIBRATION_SLOT,
+    XBOX_QUEUE_GET_DESC_DISCOVERY_INDEX, XBOX_QUEUE_GET_DESC_SLOT,
+    XBOX_QUEUE_GET_TIMESTAMP_FREQUENCY_SLOT, XBOX_QUEUE_PRESENT_X_DISCOVERY_INDEX,
+    XBOX_QUEUE_PRESENT_X_SLOT, XBOX_QUEUE_RESUME_X_DISCOVERY_INDEX, XBOX_QUEUE_RESUME_X_SLOT,
+    XBOX_QUEUE_SIGNAL_SLOT, XBOX_QUEUE_SUSPEND_X_DISCOVERY_INDEX, XBOX_QUEUE_SUSPEND_X_SLOT,
+    XBOX_QUEUE_WAIT_SLOT, discovery_vtbl, discovery_vtbl_xbox, is_active_queue, new_command_queue,
+    new_command_queue_for_origin,
 };
 use nyxia_d3d12::resource::UploadTracker;
-use nyxia_d3d12::trace::guid_to_bytes;
+use nyxia_d3d12::trace::{guid_to_bytes, snapshot_gpu_execution_milestones};
 use nyxia_d3d12::types::{
     D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_DESC,
     D3D12_FENCE_FLAG_NONE,
@@ -1141,6 +1143,8 @@ fn create_xbox_test_queue(desc: D3D12_COMMAND_QUEUE_DESC) -> ComPtr<ID3D12Comman
 
 #[test]
 fn xbox_queue_vtable_layout_and_discovery_bindings() {
+    assert_eq!(XBOX_QUEUE_SIGNAL_SLOT, 16);
+    assert_eq!(XBOX_QUEUE_WAIT_SLOT, 17);
     assert_eq!(XBOX_QUEUE_GET_TIMESTAMP_FREQUENCY_SLOT, 18);
     assert_eq!(XBOX_QUEUE_GET_CLOCK_CALIBRATION_SLOT, 19);
     assert_eq!(XBOX_QUEUE_GET_CLOCK_CALIBRATION_DISCOVERY_INDEX, 0);
@@ -1152,6 +1156,8 @@ fn xbox_queue_vtable_layout_and_discovery_bindings() {
     assert_eq!(XBOX_QUEUE_RESUME_X_DISCOVERY_INDEX, 5);
     assert_eq!(XBOX_QUEUE_PRESENT_X_SLOT, 32);
     assert_eq!(XBOX_QUEUE_PRESENT_X_DISCOVERY_INDEX, 13);
+    assert_eq!(XBOX_QUEUE_EXECUTE_COMMAND_LISTS_X_SLOT, 35);
+    assert_eq!(XBOX_QUEUE_EXECUTE_COMMAND_LISTS_X_DISCOVERY_INDEX, 16);
 
     let queue = create_xbox_test_queue(non_default_desc());
     assert_eq!(queue.state.device_origin, DeviceOrigin::Xbox);
@@ -1176,10 +1182,17 @@ fn xbox_queue_vtable_layout_and_discovery_bindings() {
     }
 
     // Shifted Xbox slots match the Windows handlers at their new offsets.
+    assert_eq!(unsafe { *raw.add(16) }, unsafe { *win_raw.add(14) });
+    assert_eq!(unsafe { *raw.add(17) }, unsafe { *win_raw.add(15) });
     assert_eq!(unsafe { *raw.add(18) }, unsafe { *win_raw.add(16) });
     assert_eq!(unsafe { *raw.add(19) }, unsafe { *win_raw.add(17) });
     assert_eq!(unsafe { *raw.add(20) }, unsafe { *win_raw.add(18) });
     assert_eq!(unsafe { *raw.add(32) }, unsafe { *win_raw.add(32) });
+
+    // Xbox slots 16, 17, and 35 are distinct from Windows slots 16, 17, and 35.
+    assert_ne!(unsafe { *raw.add(16) }, unsafe { *win_raw.add(16) });
+    assert_ne!(unsafe { *raw.add(17) }, unsafe { *win_raw.add(17) });
+    assert_ne!(unsafe { *raw.add(35) }, unsafe { *win_raw.add(35) });
 
     // Discovery tail matches `discovery_vtbl_xbox()`.
     for index in 0..XBOX_QUEUE_EXT_SLOT_COUNT {
@@ -1335,7 +1348,7 @@ fn xbox_queue_slot20_get_desc_dual_convention_sret_and_refusals() {
 }
 
 #[test]
-fn xbox_queue_slots_16_17_and_unbound_tail_return_notimpl_safely() {
+fn xbox_queue_unbound_tail_returns_notimpl_safely() {
     let queue = create_xbox_test_queue(non_default_desc());
     let qp = queue.as_void_ptr();
     let raw = unsafe { *(qp as *const *const usize) };
@@ -1347,8 +1360,8 @@ fn xbox_queue_slots_16_17_and_unbound_tail_return_notimpl_safely() {
     let bogus_this = 0xDEAD_BEEFusize as *mut c_void;
 
     for slot in [
-        16usize, 17, 21, 22, 25, 26, 27, 28, 29, 30, 31, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42,
-        43, 44, 45, 46, 47, 48, 49, 50,
+        21usize, 22, 25, 26, 27, 28, 29, 30, 31, 33, 34, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45,
+        46, 47, 48, 49, 50,
     ] {
         let f = slot_fn!(raw, slot, TailFn);
         assert_eq!(
@@ -1401,6 +1414,397 @@ fn xbox_queue_suspend_x_and_resume_x_validate_active_queue() {
     assert!(!is_active_queue(qp));
     assert_eq!(unsafe { suspend_x(qp, 0, 0, 0) }, E_INVALIDARG);
     assert_eq!(unsafe { resume_x(qp, 0, 0, 0) }, E_INVALIDARG);
+}
+
+#[test]
+fn xbox_queue_signal_and_wait_slots_16_17() {
+    let host: Arc<dyn HostGpu> = Arc::new(MockHost::new());
+    let dev = create_device(Arc::clone(&host));
+    let dp = dev.as_void_ptr();
+    let dvt = unsafe { &*dev.vtbl };
+
+    let queue = new_command_queue_for_origin(
+        host,
+        Arc::new(UploadTracker::default()),
+        D3D12_COMMAND_QUEUE_DESC {
+            ty: D3D12_COMMAND_LIST_TYPE_DIRECT,
+            priority: 0,
+            flags: 0,
+            node_mask: 0,
+        },
+        DeviceOrigin::Xbox,
+    );
+    let qp = queue.as_void_ptr();
+    let q_raw = unsafe { *(qp as *const *const usize) };
+
+    let mut fence_ptr: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            (dvt.create_fence)(
+                dp,
+                0,
+                D3D12_FENCE_FLAG_NONE,
+                &IID_ID3D12FENCE,
+                &mut fence_ptr,
+            )
+        },
+        S_OK
+    );
+    assert!(!fence_ptr.is_null());
+
+    type SignalWaitFn = unsafe extern "win64" fn(*mut c_void, *mut c_void, u64) -> HRESULT;
+    type GetCompletedValueFn = unsafe extern "win64" fn(*mut c_void) -> u64;
+    let signal = slot_fn!(q_raw, XBOX_QUEUE_SIGNAL_SLOT as usize, SignalWaitFn);
+    let wait = slot_fn!(q_raw, XBOX_QUEUE_WAIT_SLOT as usize, SignalWaitFn);
+    let fence_raw = unsafe { *(fence_ptr as *const *const usize) };
+    let get_completed = slot_fn!(fence_raw, 8usize, GetCompletedValueFn);
+
+    // Reject null queue or null fence with E_INVALIDARG.
+    assert_eq!(
+        unsafe { signal(std::ptr::null_mut(), fence_ptr, 1) },
+        E_INVALIDARG
+    );
+    assert_eq!(
+        unsafe { wait(std::ptr::null_mut(), fence_ptr, 1) },
+        E_INVALIDARG
+    );
+    assert_eq!(unsafe { signal(qp, std::ptr::null_mut(), 1) }, E_INVALIDARG);
+    assert_eq!(unsafe { wait(qp, std::ptr::null_mut(), 1) }, E_INVALIDARG);
+    assert_eq!(unsafe { get_completed(fence_ptr) }, 0);
+
+    // Live fence advances via slot 16 Signal and waits succeed via slot 17 Wait.
+    assert_eq!(unsafe { signal(qp, fence_ptr, 5) }, S_OK);
+    assert_eq!(unsafe { get_completed(fence_ptr) }, 5);
+    assert_eq!(unsafe { wait(qp, fence_ptr, 5) }, S_OK);
+
+    assert_eq!(unsafe { signal(qp, fence_ptr, 42) }, S_OK);
+    assert_eq!(unsafe { get_completed(fence_ptr) }, 42);
+    assert_eq!(unsafe { wait(qp, fence_ptr, 42) }, S_OK);
+
+    assert_eq!(unsafe { com_release(fence_ptr) }, 0);
+}
+
+#[test]
+fn xbox_queue_execute_command_lists_x_slot_35() {
+    let host: Arc<dyn HostGpu> = Arc::new(MockHost::new());
+    let dev = create_device(Arc::clone(&host));
+    let dp = dev.as_void_ptr();
+    let dvt = unsafe { &*dev.vtbl };
+
+    let queue = new_command_queue_for_origin(
+        host,
+        Arc::new(UploadTracker::default()),
+        D3D12_COMMAND_QUEUE_DESC {
+            ty: D3D12_COMMAND_LIST_TYPE_DIRECT,
+            priority: 0,
+            flags: 0,
+            node_mask: 0,
+        },
+        DeviceOrigin::Xbox,
+    );
+    let qp = queue.as_void_ptr();
+    let q_raw = unsafe { *(qp as *const *const usize) };
+
+    type ExecuteCommandListsXFn =
+        unsafe extern "win64" fn(*mut c_void, u32, *const *mut c_void, u64, u32) -> HRESULT;
+    type SignalWaitFn = unsafe extern "win64" fn(*mut c_void, *mut c_void, u64) -> HRESULT;
+    type GetCompletedValueFn = unsafe extern "win64" fn(*mut c_void) -> u64;
+    let exec_x = slot_fn!(
+        q_raw,
+        XBOX_QUEUE_EXECUTE_COMMAND_LISTS_X_SLOT as usize,
+        ExecuteCommandListsXFn
+    );
+    let signal = slot_fn!(q_raw, XBOX_QUEUE_SIGNAL_SLOT as usize, SignalWaitFn);
+    let wait = slot_fn!(q_raw, XBOX_QUEUE_WAIT_SLOT as usize, SignalWaitFn);
+
+    let bogus = 0xDEAD_BEEFusize as *mut c_void;
+    assert_eq!(
+        unsafe { exec_x(std::ptr::null_mut(), 0, std::ptr::null(), 1, 0) },
+        E_INVALIDARG
+    );
+    assert_eq!(
+        unsafe { exec_x(bogus, 0, std::ptr::null(), 2, 0) },
+        E_INVALIDARG
+    );
+    assert_eq!(
+        unsafe { exec_x(qp, 1, std::ptr::null(), 3, 0x1) },
+        E_INVALIDARG
+    );
+
+    // Zero command lists with null array is a valid no-op returning S_OK.
+    assert_eq!(unsafe { exec_x(qp, 0, std::ptr::null(), 4, 0) }, S_OK);
+
+    let mut alloc_ptr: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            (dvt.create_command_allocator)(
+                dp,
+                D3D12_COMMAND_LIST_TYPE_DIRECT,
+                &IID_ID3D12COMMAND_ALLOCATOR,
+                &mut alloc_ptr,
+            )
+        },
+        S_OK
+    );
+    let mut cl_ptr: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            (dvt.create_command_list)(
+                dp,
+                0,
+                D3D12_COMMAND_LIST_TYPE_DIRECT,
+                alloc_ptr,
+                std::ptr::null_mut(),
+                &IID_ID3D12GRAPHICS_COMMAND_LIST,
+                &mut cl_ptr,
+            )
+        },
+        S_OK
+    );
+    let cl_vt = unsafe { &*(*(cl_ptr as *const ID3D12GraphicsCommandList)).vtbl };
+    assert_eq!(unsafe { (cl_vt.close)(cl_ptr) }, S_OK);
+
+    let mut fence_ptr: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            (dvt.create_fence)(
+                dp,
+                0,
+                D3D12_FENCE_FLAG_NONE,
+                &IID_ID3D12FENCE,
+                &mut fence_ptr,
+            )
+        },
+        S_OK
+    );
+    let fence_raw = unsafe { *(fence_ptr as *const *const usize) };
+    let get_completed = slot_fn!(fence_raw, 8usize, GetCompletedValueFn);
+
+    let before = snapshot_gpu_execution_milestones();
+    let lists = [cl_ptr];
+    assert_eq!(unsafe { exec_x(qp, 1, lists.as_ptr(), 77, 0x3) }, S_OK);
+    let after = snapshot_gpu_execution_milestones();
+    assert!(
+        after.command_list_submissions > before.command_list_submissions,
+        "ExecuteCommandListsX must record a command list submission"
+    );
+    assert!(
+        after.completed_gpu_submissions > before.completed_gpu_submissions,
+        "ExecuteCommandListsX must record a completed GPU submission on MockHost"
+    );
+
+    assert_eq!(unsafe { signal(qp, fence_ptr, 11) }, S_OK);
+    assert_eq!(unsafe { get_completed(fence_ptr) }, 11);
+    assert_eq!(unsafe { wait(qp, fence_ptr, 11) }, S_OK);
+
+    assert_eq!(unsafe { com_release(fence_ptr) }, 0);
+    assert_eq!(unsafe { com_release(cl_ptr) }, 0);
+    assert_eq!(unsafe { com_release(alloc_ptr) }, 0);
+
+    // Dropping unregisters the queue; slot 35 rejects the stale pointer safely.
+    drop(queue);
+    assert!(!is_active_queue(qp));
+    assert_eq!(
+        unsafe { exec_x(qp, 0, std::ptr::null(), 8, 0) },
+        E_INVALIDARG
+    );
+}
+
+#[test]
+fn xbox_queue_execute_command_lists_x_trace_child_mode() {
+    if std::env::var_os("NYXIA_XBOX_EXEC_X_TRACE_CHILD_MODE").is_none() {
+        return;
+    }
+
+    let host: Arc<dyn HostGpu> = Arc::new(MockHost::new());
+    let dev = create_device(Arc::clone(&host));
+    let dp = dev.as_void_ptr();
+    let dvt = unsafe { &*dev.vtbl };
+
+    let queue = new_command_queue_for_origin(
+        host,
+        Arc::new(UploadTracker::default()),
+        D3D12_COMMAND_QUEUE_DESC {
+            ty: D3D12_COMMAND_LIST_TYPE_DIRECT,
+            priority: 0,
+            flags: 0,
+            node_mask: 0,
+        },
+        DeviceOrigin::Xbox,
+    );
+    let qp = queue.as_void_ptr();
+    let q_raw = unsafe { *(qp as *const *const usize) };
+
+    type ExecuteCommandListsXFn =
+        unsafe extern "win64" fn(*mut c_void, u32, *const *mut c_void, u64, u32) -> HRESULT;
+    let exec_x = slot_fn!(
+        q_raw,
+        XBOX_QUEUE_EXECUTE_COMMAND_LISTS_X_SLOT as usize,
+        ExecuteCommandListsXFn
+    );
+
+    let mut alloc_ptr: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            (dvt.create_command_allocator)(
+                dp,
+                D3D12_COMMAND_LIST_TYPE_DIRECT,
+                &IID_ID3D12COMMAND_ALLOCATOR,
+                &mut alloc_ptr,
+            )
+        },
+        S_OK
+    );
+    let mut cl_ptr: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            (dvt.create_command_list)(
+                dp,
+                0,
+                D3D12_COMMAND_LIST_TYPE_DIRECT,
+                alloc_ptr,
+                std::ptr::null_mut(),
+                &IID_ID3D12GRAPHICS_COMMAND_LIST,
+                &mut cl_ptr,
+            )
+        },
+        S_OK
+    );
+    let cl_vt = unsafe { &*(*(cl_ptr as *const ID3D12GraphicsCommandList)).vtbl };
+    assert_eq!(unsafe { (cl_vt.close)(cl_ptr) }, S_OK);
+
+    let before_zero = snapshot_gpu_execution_milestones();
+    assert_eq!(unsafe { exec_x(qp, 0, std::ptr::null(), 10, 0x1) }, S_OK);
+    let after_zero = snapshot_gpu_execution_milestones();
+    assert_eq!(
+        after_zero.command_list_submissions,
+        before_zero.command_list_submissions
+    );
+    assert_eq!(
+        after_zero.completed_gpu_submissions,
+        before_zero.completed_gpu_submissions
+    );
+
+    assert_eq!(
+        unsafe { exec_x(qp, 1, std::ptr::null(), 20, 0x2) },
+        E_INVALIDARG
+    );
+    assert_eq!(
+        unsafe { exec_x(std::ptr::null_mut(), 0, std::ptr::null(), 30, 0x3) },
+        E_INVALIDARG
+    );
+
+    let lists = [cl_ptr];
+    let before_one = snapshot_gpu_execution_milestones();
+    assert_eq!(unsafe { exec_x(qp, 1, lists.as_ptr(), 40, 0x4) }, S_OK);
+    let after_one = snapshot_gpu_execution_milestones();
+    assert_eq!(
+        after_one.command_list_submissions - before_one.command_list_submissions,
+        1
+    );
+    assert_eq!(
+        after_one.completed_gpu_submissions - before_one.completed_gpu_submissions,
+        1
+    );
+
+    assert_eq!(unsafe { com_release(cl_ptr) }, 0);
+    assert_eq!(unsafe { com_release(alloc_ptr) }, 0);
+    println!("XBOX_EXEC_X_TRACE_CHILD_RAN");
+}
+
+#[test]
+fn xbox_queue_execute_command_lists_x_trace_child_process() {
+    let exe = std::env::current_exe().expect("current test executable");
+    let child_test = "xbox_queue_execute_command_lists_x_trace_child_mode";
+
+    let enabled = Command::new(&exe)
+        .args(["--exact", child_test, "--nocapture", "--test-threads=1"])
+        .env("NYXIA_XBOX_EXEC_X_TRACE_CHILD_MODE", "1")
+        .env("NYXIA_TRACE_D3D12", "1")
+        .output()
+        .expect("spawn trace-enabled child");
+    let enabled_text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&enabled.stdout),
+        String::from_utf8_lossy(&enabled.stderr)
+    );
+    assert!(
+        enabled.status.success(),
+        "trace-enabled child failed:\n{enabled_text}"
+    );
+    assert!(enabled_text.contains("XBOX_EXEC_X_TRACE_CHILD_RAN"));
+    for expected in [
+        "ID3D12CommandQueue::ExecuteCommandListsX(slot=35, count=0, token=10, flags=0x1) -> hr=0x00000000 (S_OK)",
+        "ID3D12CommandQueue::ExecuteCommandListsX(slot=35, count=1, token=20, flags=0x2) -> hr=0x80070057 (E_INVALIDARG)",
+        "ID3D12CommandQueue::ExecuteCommandListsX(slot=35, count=0, token=30, flags=0x3) -> hr=0x80070057 (E_INVALIDARG)",
+        "ID3D12CommandQueue::ExecuteCommandListsX(slot=35, count=1, token=40, flags=0x4) -> hr=0x00000000 (S_OK)",
+    ] {
+        assert!(
+            enabled_text.contains(expected),
+            "missing expected trace line '{expected}' in:\n{enabled_text}"
+        );
+    }
+    for line in enabled_text
+        .lines()
+        .filter(|l| l.contains("ExecuteCommandListsX"))
+    {
+        assert!(
+            !line.contains("this=0x"),
+            "ExecuteCommandListsX trace line must not log raw pointer addresses: {line}"
+        );
+    }
+
+    let disabled = Command::new(&exe)
+        .args(["--exact", child_test, "--nocapture", "--test-threads=1"])
+        .env("NYXIA_XBOX_EXEC_X_TRACE_CHILD_MODE", "1")
+        .env_remove("NYXIA_TRACE_D3D12")
+        .output()
+        .expect("spawn trace-disabled child");
+    let disabled_text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&disabled.stdout),
+        String::from_utf8_lossy(&disabled.stderr)
+    );
+    assert!(
+        disabled.status.success(),
+        "trace-disabled child failed:\n{disabled_text}"
+    );
+    assert!(disabled_text.contains("XBOX_EXEC_X_TRACE_CHILD_RAN"));
+    assert!(!disabled_text.contains("ExecuteCommandListsX"));
+}
+
+#[test]
+fn windows_queue_slots_16_17_35_remain_unchanged() {
+    let queue = create_test_queue();
+    assert_eq!(queue.state.device_origin, DeviceOrigin::Windows);
+    let qp = queue.as_void_ptr();
+    let raw = unsafe { *(qp as *const *const usize) };
+
+    type GetTimestampFrequencyFn = unsafe extern "win64" fn(*mut c_void, *mut u64) -> HRESULT;
+    type GetClockCalibrationFn =
+        unsafe extern "win64" fn(*mut c_void, *mut u64, *mut u64) -> HRESULT;
+    type TailFn = unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> i32;
+
+    let get_freq = slot_fn!(raw, 16usize, GetTimestampFrequencyFn);
+    let get_cal = slot_fn!(raw, 17usize, GetClockCalibrationFn);
+    let slot35 = slot_fn!(raw, 35usize, TailFn);
+
+    let mut out = [0u64, 0xDEAD_BEEF_CAFE_BABE];
+    assert_eq!(unsafe { get_freq(qp, out.as_mut_ptr()) }, S_OK);
+    assert_eq!(out[0], QUEUE_TIMESTAMP_FREQUENCY_HZ);
+    assert_eq!(out[1], 0xDEAD_BEEF_CAFE_BABE);
+
+    let mut gpu = 0u64;
+    let mut cpu = 0u64;
+    assert_eq!(unsafe { get_cal(qp, &mut gpu, &mut cpu) }, S_OK);
+    assert_eq!(gpu, cpu);
+
+    assert_eq!(unsafe { slot35(std::ptr::null_mut(), 0, 0, 0) }, E_NOTIMPL);
+    assert_eq!(
+        unsafe { slot35(0xDEAD_BEEFusize as *mut c_void, 1, 2, 3) },
+        E_NOTIMPL
+    );
+    assert_eq!(unsafe { slot35(qp, 1, 0, 0) }, E_NOTIMPL);
 }
 
 #[test]

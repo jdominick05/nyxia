@@ -5,11 +5,11 @@
 //! the canonical 19-slot public `ID3D12CommandQueue` prefix (slots `0..=18`) from the public
 //! Windows SDK `um/d3d12.h` header followed by a bounded, nyxia-owned 32-slot discovery tail
 //! (slots `19..=50`, mirroring [`crate::xbox_device`]) with slot `32` (`+0x100`) wired to
-//! `PresentX`. Xbox-origin queues shift `GetTimestampFrequency` to slot `18` (`+0x90`),
-//! `GetClockCalibration` to slot `19` (`+0x98`), and `GetDesc` to slot `20` (`+0xA0`), leave
-//! slots `16` (`+0x80`) and `17` (`+0x88`) as traced `E_NOTIMPL` discovery stubs, and bind
-//! `SuspendX` at slot `23` (`+0xB8`), `ResumeX` at slot `24` (`+0xC0`), and `PresentX` at
-//! slot `32` (`+0x100`).
+//! `PresentX`. Xbox-origin queues shift `Signal` to slot `16` (`+0x80`), `Wait` to slot `17` (`+0x88`),
+//! `GetTimestampFrequency` to slot `18` (`+0x90`), `GetClockCalibration` to slot `19` (`+0x98`),
+//! and `GetDesc` to slot `20` (`+0xA0`), and bind `SuspendX` at slot `23` (`+0xB8`), `ResumeX` at
+//! slot `24` (`+0xC0`), `PresentX` at slot `32` (`+0x100`), and `ExecuteCommandListsX` at slot
+//! `35` (`+0x118`).
 
 use std::collections::HashSet;
 use std::ffi::c_void;
@@ -46,6 +46,12 @@ pub const XBOX_QUEUE_EXT_BASE_SLOT: u32 = 19;
 
 /// Number of distinct discovery slots (slots `19..=50`, byte offsets `152..408`).
 pub const XBOX_QUEUE_EXT_SLOT_COUNT: usize = 32;
+
+/// Vtable slot index of Xbox `ID3D12CommandQueue::Signal` (byte offset `0x80`).
+pub const XBOX_QUEUE_SIGNAL_SLOT: u32 = 16;
+
+/// Vtable slot index of Xbox `ID3D12CommandQueue::Wait` (byte offset `0x88`).
+pub const XBOX_QUEUE_WAIT_SLOT: u32 = 17;
 
 /// Vtable slot index of Xbox `ID3D12CommandQueue::GetTimestampFrequency` (byte offset `0x90`).
 pub const XBOX_QUEUE_GET_TIMESTAMP_FREQUENCY_SLOT: u32 = 18;
@@ -85,11 +91,21 @@ pub const XBOX_QUEUE_PRESENT_X_SLOT: u32 = 32;
 pub const XBOX_QUEUE_PRESENT_X_DISCOVERY_INDEX: usize =
     (XBOX_QUEUE_PRESENT_X_SLOT - XBOX_QUEUE_EXT_BASE_SLOT) as usize;
 
+/// Vtable slot index of Xbox `ID3D12CommandQueue::ExecuteCommandListsX` (byte offset `0x118`).
+pub const XBOX_QUEUE_EXECUTE_COMMAND_LISTS_X_SLOT: u32 = 35;
+
+/// Discovery-tail array index corresponding to [`XBOX_QUEUE_EXECUTE_COMMAND_LISTS_X_SLOT`].
+pub const XBOX_QUEUE_EXECUTE_COMMAND_LISTS_X_DISCOVERY_INDEX: usize =
+    (XBOX_QUEUE_EXECUTE_COMMAND_LISTS_X_SLOT - XBOX_QUEUE_EXT_BASE_SLOT) as usize;
+
 /// Maximum plane count accepted by Xbox `PresentX`.
 const XBOX_QUEUE_PRESENT_X_MAX_PLANES: u32 = 4;
 
 /// Process-wide cap on `NYXIA_TRACE_D3D12`-gated `PresentX` trace lines.
 const QUEUE_PRESENT_X_TRACE_CAP: u32 = 64;
+
+/// Process-wide cap on `NYXIA_TRACE_D3D12`-gated `ExecuteCommandListsX` trace lines.
+const QUEUE_EXECUTE_COMMAND_LISTS_X_TRACE_CAP: u32 = 64;
 
 /// Process-wide cap on `NYXIA_TRACE_D3D12`-gated `SuspendX` trace lines.
 const QUEUE_SUSPEND_X_TRACE_CAP: u32 = 64;
@@ -163,6 +179,8 @@ const _: () = {
     assert!(offset_of!(ID3D12CommandQueueVtbl, get_timestamp_frequency) == 0x80);
     assert!(offset_of!(ID3D12CommandQueueVtbl, get_clock_calibration) == 0x88);
     assert!(offset_of!(ID3D12CommandQueueVtbl, get_desc) == 0x90);
+    assert!(XBOX_QUEUE_SIGNAL_SLOT == 16);
+    assert!(XBOX_QUEUE_WAIT_SLOT == 17);
     assert!(XBOX_QUEUE_GET_TIMESTAMP_FREQUENCY_SLOT == 18);
     assert!(XBOX_QUEUE_GET_CLOCK_CALIBRATION_SLOT == 19);
     assert!(XBOX_QUEUE_GET_CLOCK_CALIBRATION_DISCOVERY_INDEX == 0);
@@ -174,6 +192,8 @@ const _: () = {
     assert!(XBOX_QUEUE_RESUME_X_DISCOVERY_INDEX == 5);
     assert!(XBOX_QUEUE_PRESENT_X_SLOT == 32);
     assert!(XBOX_QUEUE_PRESENT_X_DISCOVERY_INDEX == 13);
+    assert!(XBOX_QUEUE_EXECUTE_COMMAND_LISTS_X_SLOT == 35);
+    assert!(XBOX_QUEUE_EXECUTE_COMMAND_LISTS_X_DISCOVERY_INDEX == 16);
     assert!(
         offset_of!(ID3D12CommandQueueVtbl, xbox_discovery)
             + XBOX_QUEUE_GET_CLOCK_CALIBRATION_DISCOVERY_INDEX
@@ -199,6 +219,12 @@ const _: () = {
         offset_of!(ID3D12CommandQueueVtbl, xbox_discovery)
             + XBOX_QUEUE_PRESENT_X_DISCOVERY_INDEX * size_of::<XboxQueueDiscoverySlot>()
             == 0x100
+    );
+    assert!(
+        offset_of!(ID3D12CommandQueueVtbl, xbox_discovery)
+            + XBOX_QUEUE_EXECUTE_COMMAND_LISTS_X_DISCOVERY_INDEX
+                * size_of::<XboxQueueDiscoverySlot>()
+            == 0x118
     );
 };
 
@@ -269,7 +295,9 @@ pub type XboxQueueExtensionFn = unsafe extern "win64" fn(*mut c_void, usize, usi
 pub union QueueSlot16 {
     /// Windows-origin `ID3D12CommandQueue::GetTimestampFrequency`.
     pub get_timestamp_frequency: QueueGetTimestampFrequencyFn,
-    /// Xbox-origin traced `E_NOTIMPL` discovery stub.
+    /// Xbox-origin `ID3D12CommandQueue::Signal`.
+    pub signal: unsafe extern "win64" fn(*mut c_void, *mut c_void, u64) -> HRESULT,
+    /// Generic 4-word `i32`-returning extension slot.
     pub ext: XboxQueueExtensionFn,
 }
 
@@ -277,7 +305,7 @@ impl QueueSlot16 {
     /// Return the raw code address stored in this vtable slot without calling it.
     #[must_use]
     pub fn addr(self) -> usize {
-        // SAFETY: Both union variants are non-null 8-byte Win64 function pointers.
+        // SAFETY: All union variants are non-null 8-byte Win64 function pointers.
         unsafe { self.ext as usize }
     }
 }
@@ -288,7 +316,9 @@ impl QueueSlot16 {
 pub union QueueSlot17 {
     /// Windows-origin `ID3D12CommandQueue::GetClockCalibration`.
     pub get_clock_calibration: QueueGetClockCalibrationFn,
-    /// Xbox-origin traced `E_NOTIMPL` discovery stub.
+    /// Xbox-origin `ID3D12CommandQueue::Wait`.
+    pub wait: unsafe extern "win64" fn(*mut c_void, *mut c_void, u64) -> HRESULT,
+    /// Generic 4-word `i32`-returning extension slot.
     pub ext: XboxQueueExtensionFn,
 }
 
@@ -296,7 +326,7 @@ impl QueueSlot17 {
     /// Return the raw code address stored in this vtable slot without calling it.
     #[must_use]
     pub fn addr(self) -> usize {
-        // SAFETY: Both union variants are non-null 8-byte Win64 function pointers.
+        // SAFETY: All union variants are non-null 8-byte Win64 function pointers.
         unsafe { self.ext as usize }
     }
 }
@@ -330,6 +360,9 @@ pub union XboxQueueDiscoverySlot {
     pub get_clock_calibration: QueueGetClockCalibrationFn,
     /// Xbox-origin slot `20` (`+0xA0`): dual-convention `ID3D12CommandQueue::GetDesc`.
     pub get_desc: QueueGetDescFn,
+    /// Xbox-origin slot `35` (`+0x118`): `ID3D12CommandQueue::ExecuteCommandListsX`.
+    pub execute_command_lists_x:
+        unsafe extern "win64" fn(*mut c_void, u32, *const *mut c_void, u64, u32) -> HRESULT,
 }
 
 impl XboxQueueDiscoverySlot {
@@ -346,8 +379,9 @@ impl XboxQueueDiscoverySlot {
 /// Appended after slots `0..=18` in [`ID3D12CommandQueueVtbl`]; byte offset 152, size 256 bytes.
 /// On Windows-origin queues, slot `32` (index `13`, byte offset `0x100`) is bound to `PresentX`
 /// and the other 31 slots are distinct traced `E_NOTIMPL` stubs. On Xbox-origin queues, slots
-/// `19` (`GetClockCalibration`), `20` (`GetDesc`), `23` (`SuspendX`), `24` (`ResumeX`), and `32`
-/// (`PresentX`) are bound and the remaining slots are distinct traced `E_NOTIMPL` stubs.
+/// `19` (`GetClockCalibration`), `20` (`GetDesc`), `23` (`SuspendX`), `24` (`ResumeX`), `32`
+/// (`PresentX`), and `35` (`ExecuteCommandListsX`) are bound and the remaining slots are distinct
+/// traced `E_NOTIMPL` stubs.
 #[repr(C)]
 pub struct ID3D12CommandQueueXboxDiscoveryVtbl {
     /// Discovery-tail entries for slots `19..=50`, offset by [`XBOX_QUEUE_EXT_BASE_SLOT`].
@@ -417,9 +451,9 @@ pub struct ID3D12CommandQueueVtbl {
     pub signal: unsafe extern "win64" fn(*mut c_void, *mut c_void, u64) -> HRESULT,
     /// `ID3D12CommandQueue::Wait` (slot 15).
     pub wait: unsafe extern "win64" fn(*mut c_void, *mut c_void, u64) -> HRESULT,
-    /// Slot 16 (`+0x80`): Windows `GetTimestampFrequency` / Xbox traced `E_NOTIMPL` stub.
+    /// Slot 16 (`+0x80`): Windows `GetTimestampFrequency` / Xbox `Signal`.
     pub get_timestamp_frequency: QueueSlot16,
-    /// Slot 17 (`+0x88`): Windows `GetClockCalibration` / Xbox traced `E_NOTIMPL` stub.
+    /// Slot 17 (`+0x88`): Windows `GetClockCalibration` / Xbox `Wait`.
     pub get_clock_calibration: QueueSlot17,
     /// Slot 18 (`+0x90`): Windows dual-convention `GetDesc` / Xbox `GetTimestampFrequency`.
     pub get_desc: QueueSlot18,
@@ -701,11 +735,9 @@ static QUEUE_VTBL_XBOX: ID3D12CommandQueueVtbl = ID3D12CommandQueueVtbl {
     signal: queue_signal,
     wait: queue_wait,
     get_timestamp_frequency: QueueSlot16 {
-        ext: xbox_queue_slot_16,
+        signal: queue_signal,
     },
-    get_clock_calibration: QueueSlot17 {
-        ext: xbox_queue_slot_17,
-    },
+    get_clock_calibration: QueueSlot17 { wait: queue_wait },
     get_desc: QueueSlot18 {
         get_timestamp_frequency: queue_get_timestamp_frequency,
     },
@@ -750,26 +782,6 @@ pub fn new_command_queue(
     desc: D3D12_COMMAND_QUEUE_DESC,
 ) -> ComPtr<ID3D12CommandQueue> {
     new_command_queue_for_origin(host, upload_tracker, desc, DeviceOrigin::Windows)
-}
-
-unsafe extern "win64" fn xbox_queue_slot_16(
-    this: *mut c_void,
-    arg1: usize,
-    arg2: usize,
-    arg3: usize,
-) -> i32 {
-    trace_xbox_queue_low_slot(16, this, arg1, arg2, arg3);
-    E_NOTIMPL
-}
-
-unsafe extern "win64" fn xbox_queue_slot_17(
-    this: *mut c_void,
-    arg1: usize,
-    arg2: usize,
-    arg3: usize,
-) -> i32 {
-    trace_xbox_queue_low_slot(17, this, arg1, arg2, arg3);
-    E_NOTIMPL
 }
 
 macro_rules! queue_xbox_discovery_stub {
@@ -902,6 +914,36 @@ unsafe extern "win64" fn xbox_queue_resume_x(
     S_OK
 }
 
+/// Xbox `ID3D12CommandQueue::ExecuteCommandListsX` handler (vtable slot `35`, discovery index
+/// `16`, byte offset `0x118`).
+///
+/// Validates `this` via [`is_active_queue`], rejects `num_command_lists > 0` with a null
+/// `command_lists` pointer, delegates non-empty submissions to `queue_execute_command_lists`,
+/// emits a capped privacy-safe trace when `NYXIA_TRACE_D3D12` is set, and returns `S_OK`.
+unsafe extern "win64" fn xbox_queue_execute_command_lists_x(
+    this: *mut c_void,
+    num_command_lists: u32,
+    command_lists: *const *mut c_void,
+    frame_pipeline_token: u64,
+    flags: u32,
+) -> HRESULT {
+    if !is_active_queue(this) {
+        trace_execute_command_lists_x(num_command_lists, frame_pipeline_token, flags, E_INVALIDARG);
+        return E_INVALIDARG;
+    }
+    if num_command_lists > 0 && command_lists.is_null() {
+        trace_execute_command_lists_x(num_command_lists, frame_pipeline_token, flags, E_INVALIDARG);
+        return E_INVALIDARG;
+    }
+    if num_command_lists > 0 {
+        // SAFETY: Caller passes `num_command_lists` valid command-list pointers when non-zero;
+        // `queue_execute_command_lists` validates each element pointer and closed state.
+        unsafe { queue_execute_command_lists(this, num_command_lists, command_lists) };
+    }
+    trace_execute_command_lists_x(num_command_lists, frame_pipeline_token, flags, S_OK);
+    S_OK
+}
+
 /// Build the nyxia-owned Windows-origin discovery vtable for slots `19..=50`.
 ///
 /// Slot `32` (index `13`, byte offset `0x100`) points at `xbox_queue_present_x`; every
@@ -1013,8 +1055,8 @@ pub const fn discovery_vtbl() -> ID3D12CommandQueueXboxDiscoveryVtbl {
 /// Build the Xbox-origin discovery vtable for slots `19..=50`.
 ///
 /// Binds slot `19` (`GetClockCalibration`), slot `20` (`GetDesc`), slot `23` (`SuspendX`),
-/// slot `24` (`ResumeX`), and slot `32` (`PresentX`); every other slot remains a distinct
-/// traced `E_NOTIMPL` stub.
+/// slot `24` (`ResumeX`), slot `32` (`PresentX`), and slot `35` (`ExecuteCommandListsX`); every
+/// other slot remains a distinct traced `E_NOTIMPL` stub.
 #[must_use]
 pub const fn discovery_vtbl_xbox() -> ID3D12CommandQueueXboxDiscoveryVtbl {
     let mut vtbl = discovery_vtbl();
@@ -1029,6 +1071,9 @@ pub const fn discovery_vtbl_xbox() -> ID3D12CommandQueueXboxDiscoveryVtbl {
     };
     vtbl.slots[XBOX_QUEUE_RESUME_X_DISCOVERY_INDEX] = XboxQueueDiscoverySlot {
         ext: xbox_queue_resume_x,
+    };
+    vtbl.slots[XBOX_QUEUE_EXECUTE_COMMAND_LISTS_X_DISCOVERY_INDEX] = XboxQueueDiscoverySlot {
+        execute_command_lists_x: xbox_queue_execute_command_lists_x,
     };
     vtbl
 }
@@ -1492,22 +1537,6 @@ fn trace_queue_ext_slot(index: usize, this: *mut c_void, arg1: usize, arg2: usiz
     eprintln!("{}", format_ext_slot_trace(slot, this, arg1, arg2, arg3));
 }
 
-fn trace_xbox_queue_low_slot(slot: u32, this: *mut c_void, arg1: usize, arg2: usize, arg3: usize) {
-    if !crate::trace::d3d12_trace_enabled() {
-        return;
-    }
-    let bit_index = match slot {
-        16 => 0,
-        17 => 1,
-        _ => return,
-    };
-    static LOW_SLOT_HIT_MASK: AtomicU64 = AtomicU64::new(0);
-    if !mark_first_hit(&LOW_SLOT_HIT_MASK, bit_index) {
-        return;
-    }
-    eprintln!("{}", format_ext_slot_trace(slot, this, arg1, arg2, arg3));
-}
-
 /// Process-wide cap on always-on queue failure warning lines.
 const QUEUE_SUBMIT_WARN_CAP: u32 = 8;
 
@@ -1731,6 +1760,45 @@ fn trace_present_x(plane_count: u32, token: u64, resource_count: u32, hr: HRESUL
         plane_count,
         token,
         resource_count,
+        hr,
+    ));
+}
+
+/// Process-wide `ExecuteCommandListsX` trace counter; touched only when `NYXIA_TRACE_D3D12` is set.
+static QUEUE_EXECUTE_COMMAND_LISTS_X_TRACE_STATE: AtomicU32 = AtomicU32::new(0);
+
+fn format_execute_command_lists_x_trace(
+    num_command_lists: u32,
+    frame_pipeline_token: u64,
+    flags: u32,
+    hr: HRESULT,
+) -> String {
+    format!(
+        "[nyxia-d3d12] ID3D12CommandQueue::ExecuteCommandListsX(slot={XBOX_QUEUE_EXECUTE_COMMAND_LISTS_X_SLOT}, count={num_command_lists}, token={frame_pipeline_token}, flags={flags:#x}) -> hr={}",
+        crate::trace::format_hr(hr)
+    )
+}
+
+fn trace_execute_command_lists_x(
+    num_command_lists: u32,
+    frame_pipeline_token: u64,
+    flags: u32,
+    hr: HRESULT,
+) {
+    if !crate::trace::d3d12_trace_enabled() {
+        return;
+    }
+    if !claim_queue_trace_slot(
+        &QUEUE_EXECUTE_COMMAND_LISTS_X_TRACE_STATE,
+        true,
+        QUEUE_EXECUTE_COMMAND_LISTS_X_TRACE_CAP,
+    ) {
+        return;
+    }
+    emit_queue_diag_line(&format_execute_command_lists_x_trace(
+        num_command_lists,
+        frame_pipeline_token,
+        flags,
         hr,
     ));
 }
