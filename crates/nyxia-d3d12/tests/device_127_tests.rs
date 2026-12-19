@@ -1007,16 +1007,18 @@ fn slot127_binding_origin_preserves_slot133_slot76_and_feature_reporting() {
     }
     assert_eq!(generic_ptrs.len(), 64);
     for i in 0..XBOX_DEVICE_EXT_SLOT_COUNT {
-        if i == 47 || i == 53 {
+        if i == 6 || i == 47 || i == 53 {
             assert_ne!(xbox.slots[i] as usize, generic.slots[i] as usize);
         } else {
             assert_eq!(
                 xbox.slots[i] as usize, generic.slots[i] as usize,
-                "only slots 127 and 133 may be bound in the Xbox discovery tail"
+                "only slots 86, 127, and 133 may be bound in the Xbox discovery tail"
             );
         }
     }
     assert_ne!(xbox.slots[47] as usize, xbox.slots[53] as usize);
+    assert_ne!(xbox.slots[6] as usize, xbox.slots[47] as usize);
+    assert_ne!(xbox.slots[6] as usize, xbox.slots[53] as usize);
 
     with_xbox_device(
         Arc::new(RecordingHost::new()) as Arc<dyn HostGpu>,
@@ -1024,12 +1026,13 @@ fn slot127_binding_origin_preserves_slot133_slot76_and_feature_reporting() {
             let dev = unsafe { &*(dev_ptr as *const ID3D12Device) };
             assert_eq!(dev.state.device_origin, DeviceOrigin::Xbox);
             let vtbl = unsafe { *(dev_ptr as *const *const usize) };
+            assert_eq!(unsafe { *vtbl.add(86) }, xbox.slots[6] as usize);
             assert_eq!(unsafe { *vtbl.add(127) }, xbox.slots[47] as usize);
             assert_eq!(unsafe { *vtbl.add(133) }, xbox.slots[53] as usize);
             assert_eq!(unsafe { *vtbl.add(127) }, f127 as usize);
             for i in 0..XBOX_DEVICE_EXT_SLOT_COUNT {
                 let slot = XBOX_DEVICE_EXT_BASE_SLOT as usize + i;
-                if slot != 127 && slot != 133 {
+                if slot != 86 && slot != 127 && slot != 133 {
                     assert_eq!(
                         unsafe { *vtbl.add(slot) },
                         generic.slots[i] as usize,

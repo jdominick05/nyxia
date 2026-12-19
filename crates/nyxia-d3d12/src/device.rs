@@ -84,22 +84,23 @@ use crate::trace::{
     classify_shader_bridge_error, d3d12_trace_enabled, next_pso_ordinal,
     record_successful_compute_pso, record_successful_graphics_pso,
     snapshot_gpu_execution_milestones, trace_create_command_signature,
-    trace_create_descriptor_heap, trace_create_pipeline_state, trace_create_query_heap,
-    trace_create_reserved_resource2, trace_create_sampler2, trace_create_shader_cache_session,
-    trace_device_slot, trace_open_existing_heap_from_address, trace_pso_diag,
-    trace_xbox_create_command_list, trace_xbox_create_command_queue,
+    trace_create_descriptor_heap, trace_create_pipeline_state, trace_create_pipeline_state_slot,
+    trace_create_query_heap, trace_create_reserved_resource2, trace_create_sampler2,
+    trace_create_shader_cache_session, trace_device_slot, trace_open_existing_heap_from_address,
+    trace_pso_diag, trace_xbox_create_command_list, trace_xbox_create_command_queue,
     trace_xbox_create_committed_resource3, trace_xbox_create_compute_pipeline_state_x,
     trace_xbox_create_placed_resource_x, trace_xbox_create_sampler_x,
+    trace_xbox_create_shader_resource_view_x, trace_xbox_create_unordered_access_view_x,
     trace_xbox_map_virtual_memory_x, trace_xbox_schedule_frame_event_x,
     trace_xbox_set_frame_interval_x,
 };
 use crate::types::{
     D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_12_2, D3D_ROOT_SIGNATURE_VERSION_1_1,
     D3D_SHADER_MODEL_6_6, D3D12_APPEND_ALIGNED_ELEMENT, D3D12_BARRIER_LAYOUT,
-    D3D12_BARRIER_LAYOUT_UNDEFINED, D3D12_BLEND_DESC, D3D12_CACHED_PIPELINE_STATE,
-    D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_QUEUE_DESC, D3D12_COMMAND_SIGNATURE_DESC,
-    D3D12_COMPUTE_PIPELINE_STATE_DESC, D3D12_CONSTANT_BUFFER_VIEW_DESC,
-    D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
+    D3D12_BARRIER_LAYOUT_UNDEFINED, D3D12_BLEND_DESC, D3D12_BUFFER_SRV_FLAG_RAW,
+    D3D12_BUFFER_UAV_FLAG_RAW, D3D12_CACHED_PIPELINE_STATE, D3D12_COMMAND_LIST_TYPE,
+    D3D12_COMMAND_QUEUE_DESC, D3D12_COMMAND_SIGNATURE_DESC, D3D12_COMPUTE_PIPELINE_STATE_DESC,
+    D3D12_CONSTANT_BUFFER_VIEW_DESC, D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
     D3D12_CPU_PAGE_PROPERTY_WRITE_BACK, D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT,
     D3D12_DEPTH_STENCIL_DESC, D3D12_DEPTH_STENCIL_DESC1, D3D12_DEPTH_STENCIL_VIEW_DESC,
     D3D12_DESCRIPTOR_HEAP_DESC, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
@@ -181,19 +182,21 @@ use crate::types::{
     D3D12_SHADER_CACHE_FLAG_USE_WORKING_DIR, D3D12_SHADER_CACHE_MODE_DISK,
     D3D12_SHADER_CACHE_MODE_MEMORY, D3D12_SHADER_CACHE_SESSION_DESC,
     D3D12_SHADER_CACHE_SUPPORT_SHADER_SESSION_DELETE, D3D12_SHADER_RESOURCE_VIEW_DESC,
+    D3D12_SHADER_RESOURCE_VIEW_DESC_X, D3D12_SRV_DIMENSION_BUFFER,
     D3D12_TEXTURE_DATA_PITCH_ALIGNMENT, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT,
     D3D12_TEXTURE_LAYOUT_64KB_STANDARD_SWIZZLE, D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE,
-    D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_UNORDERED_ACCESS_VIEW_DESC,
-    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB,
-    DXGI_FORMAT_BC1_UNORM, DXGI_FORMAT_BC1_UNORM_SRGB, DXGI_FORMAT_BC2_UNORM,
-    DXGI_FORMAT_BC2_UNORM_SRGB, DXGI_FORMAT_BC3_UNORM, DXGI_FORMAT_BC3_UNORM_SRGB,
-    DXGI_FORMAT_BC4_SNORM, DXGI_FORMAT_BC4_UNORM, DXGI_FORMAT_BC5_SNORM, DXGI_FORMAT_BC5_UNORM,
-    DXGI_FORMAT_BC6H_SF16, DXGI_FORMAT_BC6H_UF16, DXGI_FORMAT_BC7_UNORM,
-    DXGI_FORMAT_BC7_UNORM_SRGB, DXGI_FORMAT_D24_UNORM_S8_UINT, DXGI_FORMAT_D32_FLOAT,
-    DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_FORMAT_R16G16B16A16_FLOAT,
-    DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32G32B32A32_FLOAT,
-    DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC, XBOX_CONSOLE_RESOURCE_FLAGS_MASK,
-    d3d12_barrier_layout_to_gantry, d3d12_committed_resource_footprint, d3d12_depth_to_gantry,
+    D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_UAV_DIMENSION_BUFFER,
+    D3D12_UNORDERED_ACCESS_VIEW_DESC, D3D12_UNORDERED_ACCESS_VIEW_DESC_X, DXGI_FORMAT,
+    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, DXGI_FORMAT_BC1_UNORM,
+    DXGI_FORMAT_BC1_UNORM_SRGB, DXGI_FORMAT_BC2_UNORM, DXGI_FORMAT_BC2_UNORM_SRGB,
+    DXGI_FORMAT_BC3_UNORM, DXGI_FORMAT_BC3_UNORM_SRGB, DXGI_FORMAT_BC4_SNORM,
+    DXGI_FORMAT_BC4_UNORM, DXGI_FORMAT_BC5_SNORM, DXGI_FORMAT_BC5_UNORM, DXGI_FORMAT_BC6H_SF16,
+    DXGI_FORMAT_BC6H_UF16, DXGI_FORMAT_BC7_UNORM, DXGI_FORMAT_BC7_UNORM_SRGB,
+    DXGI_FORMAT_D24_UNORM_S8_UINT, DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_R8G8B8A8_UNORM,
+    DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32_FLOAT,
+    DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
+    XBOX_CONSOLE_RESOURCE_FLAGS_MASK, d3d12_barrier_layout_to_gantry,
+    d3d12_committed_resource_footprint, d3d12_depth_to_gantry,
     d3d12_guest_committed_resource_attributes, d3d12_raster_to_gantry, d3d12_rt_blend_to_gantry,
     d3d12_sampler_desc2_to_gantry, d3d12_sampler_to_gantry, d3d12_sampler_x_to_gantry,
     d3d12_state_to_gantry, d3d12_topology_type_to_gantry, dxgi_format_block_info, dxgi_to_format,
@@ -793,7 +796,7 @@ impl ComImpl for DeviceState {
 pub type ID3D12Device = ComObject<ID3D12DeviceVtbl, DeviceState>;
 
 macro_rules! device_vtbl {
-    ($slot48:ident, $slot61:ident, $slot62:ident, $slot73:ident, $slot74:ident, $slot78:ident, $slot79:ident, $discovery:expr) => {
+    ($slot48:ident, $slot61:ident, $slot62:ident, $slot70:ident, $slot71:ident, $slot73:ident, $slot74:ident, $slot78:ident, $slot79:ident, $discovery:expr) => {
         ID3D12DeviceVtbl {
             unknown: unknown_vtbl::<ID3D12DeviceVtbl, DeviceState>(),
             get_private_data: stub_get_private_data,
@@ -864,9 +867,8 @@ macro_rules! device_vtbl {
             create_protected_resource_session1: dev_create_protected_resource_session1,
             get_resource_allocation_info2: dev_get_resource_allocation_info2,
             create_committed_resource2: dev_create_committed_resource2,
-            create_placed_resource1: dev_create_placed_resource1,
-            create_sampler_feedback_unordered_access_view:
-                dev_create_sampler_feedback_unordered_access_view,
+            create_placed_resource1: $slot70,
+            create_sampler_feedback_unordered_access_view: $slot71,
             get_copyable_footprints1: dev_get_copyable_footprints1,
             create_shader_cache_session: $slot73,
             shader_cache_control: $slot74,
@@ -884,6 +886,8 @@ static DEVICE_VTBL: ID3D12DeviceVtbl = device_vtbl!(
     dev_open_existing_heap_from_address,
     dev_create_meta_command,
     dev_create_state_object,
+    dev_create_placed_resource1,
+    dev_create_sampler_feedback_unordered_access_view,
     dev_create_shader_cache_session,
     dev_shader_cache_control,
     dev_create_reserved_resource2,
@@ -894,6 +898,8 @@ static XBOX_DEVICE_VTBL: ID3D12DeviceVtbl = device_vtbl!(
     dev_xbox_create_command_queue_x,
     dev_xbox_create_sampler_x,
     dev_xbox_create_compute_pipeline_state_x,
+    dev_xbox_create_shader_resource_view_x,
+    dev_xbox_create_unordered_access_view_x,
     dev_xbox_create_command_list_x,
     dev_xbox_map_virtual_memory_x,
     dev_xbox_set_frame_interval_x,
@@ -2526,10 +2532,18 @@ unsafe fn parse_pipeline_state_stream(
                 D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DS
                 | D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_HS
                 | D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS
-                | D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_STREAM_OUTPUT
-                | D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VIEW_INSTANCING
                 | D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS
-                | D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS
+                | D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS => {
+                    let bc = std::ptr::read_unaligned(ptr.cast::<D3D12_SHADER_BYTECODE>());
+                    if bc.shader_bytecode.is_null() && bc.byte_length != 0 {
+                        return Err(E_INVALIDARG);
+                    }
+                    if bc.byte_length != 0 {
+                        out.saw_unsupported = true;
+                    }
+                }
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_STREAM_OUTPUT
+                | D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VIEW_INSTANCING
                 | D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL2
                 | D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER1
                 | D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER2
@@ -2558,6 +2572,7 @@ unsafe fn create_pipeline_state_inner(
     riid: *const GUID,
     pp_pipeline_state: *mut *mut c_void,
     trace: &mut CreatePipelineStateTrace,
+    slot: u32,
 ) -> HRESULT {
     const GFX_SHADER_MASK: u32 = (1 << D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS)
         | (1 << D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS)
@@ -2583,7 +2598,7 @@ unsafe fn create_pipeline_state_inner(
         | (1 << D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER1)
         | (1 << D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER2);
 
-    trace_device_slot(47, "CreatePipelineState", this);
+    trace_device_slot(slot, "CreatePipelineState", this);
     if pp_pipeline_state.is_null() {
         return E_POINTER;
     }
@@ -2721,8 +2736,62 @@ pub(crate) unsafe extern "win64" fn dev_create_pipeline_state(
         ..Default::default()
     };
     let hr =
-        unsafe { create_pipeline_state_inner(this, desc, riid, pp_pipeline_state, &mut trace) };
+        unsafe { create_pipeline_state_inner(this, desc, riid, pp_pipeline_state, &mut trace, 47) };
     trace_create_pipeline_state(
+        this,
+        trace.stream_present,
+        trace.kind,
+        trace.subobject_count,
+        trace.subobject_mask,
+        trace.riid.as_ref(),
+        !pp_pipeline_state.is_null(),
+        hr,
+    );
+    hr
+}
+
+/// Xbox-origin device discovery slot 86 (`CreatePipelineState` stream handler).
+///
+/// Shares the widened [`crate::xbox_device::XboxDeviceExtensionFn`] signature; only the first
+/// four register words (`this`, `desc`, `riid`, `pp_pipeline_state`) are interpreted and all
+/// trailing stack words are ignored. Windows-origin callers receive `E_NOTIMPL` without
+/// dereferencing any argument other than checking the live device header.
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe extern "win64" fn dev_xbox_create_pipeline_state(
+    this: *mut c_void,
+    arg1: usize,
+    arg2: usize,
+    arg3: usize,
+    _arg4: usize,
+    _arg5: usize,
+    _arg6: usize,
+    _arg7: usize,
+    _arg8: usize,
+    _arg9: usize,
+    _arg10: usize,
+) -> i32 {
+    if !is_active_device(this) {
+        return E_INVALIDARG;
+    }
+    // SAFETY: `is_active_device(this)` confirmed a live registered `ID3D12Device` pointer.
+    let Some(dev) = (unsafe { ID3D12Device::from_raw(this) }) else {
+        return E_INVALIDARG;
+    };
+    if dev.state.device_origin != DeviceOrigin::Xbox {
+        return E_NOTIMPL;
+    }
+    let desc = arg1 as *const D3D12_PIPELINE_STATE_STREAM_DESC;
+    let riid = arg2 as *const GUID;
+    let pp_pipeline_state = arg3 as *mut *mut c_void;
+    let mut trace = CreatePipelineStateTrace {
+        kind: "none",
+        ..Default::default()
+    };
+    // SAFETY: Same pointer validation contract as `dev_create_pipeline_state`.
+    let hr =
+        unsafe { create_pipeline_state_inner(this, desc, riid, pp_pipeline_state, &mut trace, 86) };
+    trace_create_pipeline_state_slot(
+        86,
         this,
         trace.stream_present,
         trace.kind,
@@ -6154,6 +6223,258 @@ unsafe fn xbox_create_sampler_x_inner(
     } else {
         trace.status = "host-write-failed";
         E_FAIL
+    }
+}
+
+struct XboxCreateSrvXTrace {
+    desc: Option<D3D12_SHADER_RESOURCE_VIEW_DESC_X>,
+    status: &'static str,
+}
+
+/// Console-origin slot-70 extended shader resource view creation (`CreateShaderResourceViewX`).
+///
+/// Shares the Win64 `ID3D12Device8::CreatePlacedResource1` vtable signature; only the four
+/// register arguments (`rcx = this`, `rdx = p_resource_desc`, `r8 = p_srv_desc_x`,
+/// `r9 = dest_descriptor`) are read and trailing stack parameters are never touched.
+#[allow(clippy::too_many_arguments)]
+unsafe extern "win64" fn dev_xbox_create_shader_resource_view_x(
+    this: *mut c_void,
+    p_resource_desc: *mut c_void,
+    p_srv_desc_x: u64,
+    dest_descriptor: *const D3D12_RESOURCE_DESC1,
+    _arg4: D3D12_RESOURCE_STATES,
+    _arg5: *const c_void,
+    _arg6: *const GUID,
+    _arg7: *mut *mut c_void,
+) -> HRESULT {
+    let dest = D3D12_CPU_DESCRIPTOR_HANDLE {
+        ptr: dest_descriptor as usize,
+    };
+    let mut trace = XboxCreateSrvXTrace {
+        desc: None,
+        status: "skipped-invalid-device",
+    };
+    // SAFETY: Pointer validation happens inside the inner helper; trailing stack args are ignored.
+    let hr = unsafe {
+        xbox_create_shader_resource_view_x_inner(
+            this,
+            p_resource_desc.cast::<D3D12_RESOURCE_DESC>(),
+            p_srv_desc_x as *const D3D12_SHADER_RESOURCE_VIEW_DESC_X,
+            dest,
+            &mut trace,
+        )
+    };
+    trace_xbox_create_shader_resource_view_x(this, trace.desc.as_ref(), dest, trace.status, hr);
+    hr
+}
+
+unsafe fn xbox_create_shader_resource_view_x_inner(
+    this: *mut c_void,
+    p_resource_desc: *const D3D12_RESOURCE_DESC,
+    p_srv_desc_x: *const D3D12_SHADER_RESOURCE_VIEW_DESC_X,
+    dest: D3D12_CPU_DESCRIPTOR_HANDLE,
+    trace: &mut XboxCreateSrvXTrace,
+) -> HRESULT {
+    trace_device_slot(70, "CreateShaderResourceViewX", this);
+    if !is_active_device(this) {
+        trace.status = "skipped-invalid-device";
+        return E_INVALIDARG;
+    }
+    // SAFETY: `is_active_device(this)` confirmed a live registered `ID3D12Device` pointer.
+    let Some(dev) = (unsafe { ID3D12Device::from_raw(this) }) else {
+        trace.status = "skipped-invalid-device";
+        return E_INVALIDARG;
+    };
+    if dev.state.device_origin != DeviceOrigin::Xbox {
+        trace.status = "skipped-wrong-origin";
+        return E_INVALIDARG;
+    }
+    if p_resource_desc.is_null() || p_srv_desc_x.is_null() {
+        trace.status = "skipped-null-desc";
+        return E_INVALIDARG;
+    }
+    let Some(resolved) =
+        resolve_descriptor_destination(dev, dest, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+    else {
+        trace.status = "skipped-invalid-handle";
+        return E_INVALIDARG;
+    };
+    // SAFETY: Both descriptor pointers were checked non-null; copied with unaligned reads.
+    let res_desc = unsafe { std::ptr::read_unaligned(p_resource_desc) };
+    let srv_desc = unsafe { std::ptr::read_unaligned(p_srv_desc_x) };
+    trace.desc = Some(srv_desc);
+
+    if res_desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER
+        || srv_desc.view_dimension == D3D12_SRV_DIMENSION_BUFFER
+    {
+        let is_raw = (srv_desc.flags & D3D12_BUFFER_SRV_FLAG_RAW) != 0;
+        let stride = if is_raw {
+            0
+        } else {
+            srv_desc.structure_byte_stride
+        };
+        let typed_fmt = if !is_raw && stride == 0 && srv_desc.format != DXGI_FORMAT_UNKNOWN {
+            dxgi_to_format(srv_desc.format)
+        } else {
+            None
+        };
+        let elem_bytes = if stride > 0 {
+            u64::from(stride)
+        } else if let Some(fmt) = typed_fmt {
+            u64::from(fmt.bytes_per_pixel().unwrap_or(4))
+        } else {
+            4
+        };
+        let offset = srv_desc.first_element_or_mip.saturating_mul(elem_bytes);
+        let size = if srv_desc.num_elements_or_mips > 0 {
+            u64::from(srv_desc.num_elements_or_mips).saturating_mul(elem_bytes)
+        } else {
+            res_desc.width
+        };
+        let address = srv_desc.gpu_virtual_address.saturating_add(offset);
+        let bv = BufferView {
+            address,
+            size,
+            stride,
+            format: typed_fmt,
+        };
+        if write_shader_descriptor(
+            &*dev.state.host,
+            &resolved.entry,
+            resolved.slot,
+            Descriptor::Buffer(bv),
+        ) {
+            trace.status = "written";
+            S_OK
+        } else {
+            trace.status = "host-write-failed";
+            E_FAIL
+        }
+    } else {
+        trace.status = "unsupported_dimension";
+        S_OK
+    }
+}
+
+struct XboxCreateUavXTrace {
+    desc: Option<D3D12_UNORDERED_ACCESS_VIEW_DESC_X>,
+    status: &'static str,
+}
+
+/// Console-origin slot-71 extended unordered access view creation (`CreateUnorderedAccessViewX`).
+///
+/// Shares the Win64 `ID3D12Device8::CreateSamplerFeedbackUnorderedAccessView` vtable signature
+/// (`rcx = this`, `rdx = p_resource_desc`, `r8 = p_uav_desc_x`, `r9 = dest_descriptor`).
+unsafe extern "win64" fn dev_xbox_create_unordered_access_view_x(
+    this: *mut c_void,
+    p_resource_desc: *mut c_void,
+    p_uav_desc_x: *mut c_void,
+    dest_descriptor: D3D12_CPU_DESCRIPTOR_HANDLE,
+) {
+    let mut trace = XboxCreateUavXTrace {
+        desc: None,
+        status: "skipped-invalid-device",
+    };
+    // SAFETY: Pointer validation happens inside the inner helper.
+    unsafe {
+        xbox_create_unordered_access_view_x_inner(
+            this,
+            p_resource_desc.cast::<D3D12_RESOURCE_DESC>(),
+            p_uav_desc_x.cast::<D3D12_UNORDERED_ACCESS_VIEW_DESC_X>(),
+            dest_descriptor,
+            &mut trace,
+        );
+    }
+    trace_xbox_create_unordered_access_view_x(
+        this,
+        trace.desc.as_ref(),
+        dest_descriptor,
+        trace.status,
+    );
+}
+
+unsafe fn xbox_create_unordered_access_view_x_inner(
+    this: *mut c_void,
+    p_resource_desc: *const D3D12_RESOURCE_DESC,
+    p_uav_desc_x: *const D3D12_UNORDERED_ACCESS_VIEW_DESC_X,
+    dest: D3D12_CPU_DESCRIPTOR_HANDLE,
+    trace: &mut XboxCreateUavXTrace,
+) {
+    trace_device_slot(71, "CreateUnorderedAccessViewX", this);
+    if !is_active_device(this) {
+        trace.status = "skipped-invalid-device";
+        return;
+    }
+    // SAFETY: `is_active_device(this)` confirmed a live registered `ID3D12Device` pointer.
+    let Some(dev) = (unsafe { ID3D12Device::from_raw(this) }) else {
+        trace.status = "skipped-invalid-device";
+        return;
+    };
+    if dev.state.device_origin != DeviceOrigin::Xbox {
+        trace.status = "skipped-wrong-origin";
+        return;
+    }
+    if p_resource_desc.is_null() || p_uav_desc_x.is_null() {
+        trace.status = "skipped-null-desc";
+        return;
+    }
+    let Some(resolved) =
+        resolve_descriptor_destination(dev, dest, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+    else {
+        trace.status = "skipped-invalid-handle";
+        return;
+    };
+    // SAFETY: Both descriptor pointers were checked non-null; copied with unaligned reads.
+    let res_desc = unsafe { std::ptr::read_unaligned(p_resource_desc) };
+    let uav_desc = unsafe { std::ptr::read_unaligned(p_uav_desc_x) };
+    trace.desc = Some(uav_desc);
+
+    if res_desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER
+        || uav_desc.view_dimension == D3D12_UAV_DIMENSION_BUFFER
+    {
+        let is_raw = (uav_desc.flags & D3D12_BUFFER_UAV_FLAG_RAW) != 0;
+        let stride = if is_raw {
+            0
+        } else {
+            uav_desc.structure_byte_stride
+        };
+        let typed_fmt = if !is_raw && stride == 0 && uav_desc.format != DXGI_FORMAT_UNKNOWN {
+            dxgi_to_format(uav_desc.format)
+        } else {
+            None
+        };
+        let elem_bytes = if stride > 0 {
+            u64::from(stride)
+        } else if let Some(fmt) = typed_fmt {
+            u64::from(fmt.bytes_per_pixel().unwrap_or(4))
+        } else {
+            4
+        };
+        let offset = uav_desc.first_element_or_mip.saturating_mul(elem_bytes);
+        let size = if uav_desc.num_elements_or_plane > 0 {
+            u64::from(uav_desc.num_elements_or_plane).saturating_mul(elem_bytes)
+        } else {
+            res_desc.width
+        };
+        let address = uav_desc.gpu_virtual_address.saturating_add(offset);
+        let bv = BufferView {
+            address,
+            size,
+            stride,
+            format: typed_fmt,
+        };
+        if write_shader_descriptor(
+            &*dev.state.host,
+            &resolved.entry,
+            resolved.slot,
+            Descriptor::Buffer(bv),
+        ) {
+            trace.status = "written";
+        } else {
+            trace.status = "host-write-failed";
+        }
+    } else {
+        trace.status = "unsupported_dimension";
     }
 }
 

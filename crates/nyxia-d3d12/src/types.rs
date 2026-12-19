@@ -1339,6 +1339,79 @@ pub struct D3D12_UNORDERED_ACCESS_VIEW_DESC {
     pub structure_byte_stride: u32,
 }
 
+/// `D3D12_SRV_DIMENSION_BUFFER` (`1`).
+pub const D3D12_SRV_DIMENSION_BUFFER: u32 = 1;
+/// `D3D12_UAV_DIMENSION_BUFFER` (`1`).
+pub const D3D12_UAV_DIMENSION_BUFFER: u32 = 1;
+/// `D3D12_BUFFER_SRV_FLAG_RAW` (`1`).
+pub const D3D12_BUFFER_SRV_FLAG_RAW: u32 = 1;
+/// `D3D12_BUFFER_UAV_FLAG_RAW` (`1`).
+pub const D3D12_BUFFER_UAV_FLAG_RAW: u32 = 1;
+
+/// Xbox-origin extended shader resource view descriptor (`ID3D12Device` slot 70).
+///
+/// Prefix `0x00..0x20` matches [`D3D12_SHADER_RESOURCE_VIEW_DESC`] byte-for-byte; total size is
+/// `0x40` (64 bytes, `#[repr(C)]`, alignment 8).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct D3D12_SHADER_RESOURCE_VIEW_DESC_X {
+    /// Format (`+0x00`).
+    pub format: DXGI_FORMAT,
+    /// View dimension (`+0x04`: `1` = `D3D12_SRV_DIMENSION_BUFFER`).
+    pub view_dimension: u32,
+    /// Shader 4-component mapping (`+0x08`: `0x1688` = identity).
+    pub shader_4_component_mapping: u32,
+    /// Alignment padding before 8-byte `first_element_or_mip` (`+0x0C`).
+    pub _pad0: u32,
+    /// First element (Buffer) or most detailed mip (Texture) (`+0x10`).
+    pub first_element_or_mip: u64,
+    /// Number of elements (Buffer) or mip levels (Texture) (`+0x18`).
+    pub num_elements_or_mips: u32,
+    /// Structure byte stride (Buffer, 0 for raw/typed) (`+0x1C`).
+    pub structure_byte_stride: u32,
+    /// Buffer SRV flags (`+0x20`: `1` = `D3D12_BUFFER_SRV_FLAG_RAW`).
+    pub flags: u32,
+    /// Alignment padding before 8-byte `gpu_virtual_address` (`+0x24`).
+    pub _pad1: u32,
+    /// Base GPU virtual address of the underlying resource (`+0x28`).
+    pub gpu_virtual_address: D3D12_GPU_VIRTUAL_ADDRESS,
+    /// Additional descriptor metadata word (`+0x30`).
+    pub metadata: u32,
+    /// Reserved trailing words (`+0x34..+0x40`).
+    pub reserved: [u32; 3],
+}
+
+/// Xbox-origin extended unordered access view descriptor (`ID3D12Device` slot 71).
+///
+/// Prefix `0x00..0x18` matches [`D3D12_UNORDERED_ACCESS_VIEW_DESC`] byte-for-byte; total size is
+/// `0x40` (64 bytes, `#[repr(C)]`, alignment 8).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct D3D12_UNORDERED_ACCESS_VIEW_DESC_X {
+    /// Format (`+0x00`).
+    pub format: DXGI_FORMAT,
+    /// View dimension (`+0x04`: `1` = `D3D12_UAV_DIMENSION_BUFFER`).
+    pub view_dimension: u32,
+    /// First element (Buffer) or mip slice (Texture) (`+0x08`).
+    pub first_element_or_mip: u64,
+    /// Number of elements (Buffer) or plane slice (Texture) (`+0x10`).
+    pub num_elements_or_plane: u32,
+    /// Structure byte stride (Buffer, 0 for raw/typed) (`+0x14`).
+    pub structure_byte_stride: u32,
+    /// Counter byte offset inside the counter resource (`+0x18`).
+    pub counter_offset_in_bytes: u64,
+    /// Buffer UAV flags (`+0x20`: `1` = `D3D12_BUFFER_UAV_FLAG_RAW`).
+    pub flags: u32,
+    /// Alignment padding before 8-byte `gpu_virtual_address` (`+0x24`).
+    pub _pad1: u32,
+    /// Base GPU virtual address of the underlying resource (`+0x28`).
+    pub gpu_virtual_address: D3D12_GPU_VIRTUAL_ADDRESS,
+    /// Optional GPU virtual address of the counter resource (`+0x30`).
+    pub counter_gpu_virtual_address: D3D12_GPU_VIRTUAL_ADDRESS,
+    /// Reserved trailing words (`+0x38..+0x40`).
+    pub reserved: [u32; 2],
+}
+
 /// `D3D12_RENDER_TARGET_VIEW_DESC`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

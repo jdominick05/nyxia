@@ -32,7 +32,8 @@ use crate::types::{
     D3D12_COMMAND_SIGNATURE_DESC, D3D12_COMPUTE_PIPELINE_STATE_DESC, D3D12_CPU_DESCRIPTOR_HANDLE,
     D3D12_DESCRIPTOR_HEAP_DESC, D3D12_GPU_DESCRIPTOR_HANDLE, D3D12_HEAP_DESC, D3D12_HEAP_FLAGS,
     D3D12_HEAP_PROPERTIES, D3D12_QUERY_HEAP_DESC, D3D12_RESOURCE_DESC, D3D12_SAMPLER_DESC_X,
-    D3D12_SAMPLER_DESC2, D3D12_SHADER_CACHE_SESSION_DESC,
+    D3D12_SAMPLER_DESC2, D3D12_SHADER_CACHE_SESSION_DESC, D3D12_SHADER_RESOURCE_VIEW_DESC_X,
+    D3D12_UNORDERED_ACCESS_VIEW_DESC_X,
 };
 
 /// Number of public `ID3D12Device11` vtable slots (0..=79).
@@ -934,6 +935,109 @@ pub fn trace_xbox_create_sampler_x(
     );
 }
 
+/// Format one Xbox-origin slot-70 `CreateShaderResourceViewX` trace line.
+#[must_use]
+pub fn format_xbox_create_shader_resource_view_x_trace(
+    this: *mut c_void,
+    desc: Option<&D3D12_SHADER_RESOURCE_VIEW_DESC_X>,
+    dest: D3D12_CPU_DESCRIPTOR_HANDLE,
+    status: &str,
+    hr: HRESULT,
+) -> String {
+    match desc {
+        Some(d) => format!(
+            "[nyxia-d3d12] CreateShaderResourceViewX(slot=70, this={this:p}, dest={:#x}, format={}, dim={}, first={}, count={}, stride={}, flags={:#x}, va={:#x}, status={status}) -> hr={}",
+            dest.ptr,
+            d.format,
+            d.view_dimension,
+            d.first_element_or_mip,
+            d.num_elements_or_mips,
+            d.structure_byte_stride,
+            d.flags,
+            d.gpu_virtual_address,
+            format_hr(hr)
+        ),
+        None => format!(
+            "[nyxia-d3d12] CreateShaderResourceViewX(slot=70, this={this:p}, dest={:#x}, desc=none, status={status}) -> hr={}",
+            dest.ptr,
+            format_hr(hr)
+        ),
+    }
+}
+
+/// Emit one Xbox-origin slot-70 `CreateShaderResourceViewX` trace line (capped at 64 per process).
+///
+/// The disabled path returns before formatting, touching atomics, or allocating.
+pub fn trace_xbox_create_shader_resource_view_x(
+    this: *mut c_void,
+    desc: Option<&D3D12_SHADER_RESOURCE_VIEW_DESC_X>,
+    dest: D3D12_CPU_DESCRIPTOR_HANDLE,
+    status: &str,
+    hr: HRESULT,
+) {
+    if !d3d12_trace_enabled() {
+        return;
+    }
+    static EMITTED: AtomicU32 = AtomicU32::new(0);
+    if EMITTED.fetch_add(1, Ordering::Relaxed) >= 64 {
+        return;
+    }
+    eprintln!(
+        "{}",
+        format_xbox_create_shader_resource_view_x_trace(this, desc, dest, status, hr)
+    );
+}
+
+/// Format one Xbox-origin slot-71 `CreateUnorderedAccessViewX` trace line.
+#[must_use]
+pub fn format_xbox_create_unordered_access_view_x_trace(
+    this: *mut c_void,
+    desc: Option<&D3D12_UNORDERED_ACCESS_VIEW_DESC_X>,
+    dest: D3D12_CPU_DESCRIPTOR_HANDLE,
+    status: &str,
+) -> String {
+    match desc {
+        Some(d) => format!(
+            "[nyxia-d3d12] CreateUnorderedAccessViewX(slot=71, this={this:p}, dest={:#x}, format={}, dim={}, first={}, count={}, stride={}, flags={:#x}, va={:#x}, counterVa={:#x}, status={status})",
+            dest.ptr,
+            d.format,
+            d.view_dimension,
+            d.first_element_or_mip,
+            d.num_elements_or_plane,
+            d.structure_byte_stride,
+            d.flags,
+            d.gpu_virtual_address,
+            d.counter_gpu_virtual_address
+        ),
+        None => format!(
+            "[nyxia-d3d12] CreateUnorderedAccessViewX(slot=71, this={this:p}, dest={:#x}, desc=none, status={status})",
+            dest.ptr
+        ),
+    }
+}
+
+/// Emit one Xbox-origin slot-71 `CreateUnorderedAccessViewX` trace line (capped at 64 per process).
+///
+/// The disabled path returns before formatting, touching atomics, or allocating.
+pub fn trace_xbox_create_unordered_access_view_x(
+    this: *mut c_void,
+    desc: Option<&D3D12_UNORDERED_ACCESS_VIEW_DESC_X>,
+    dest: D3D12_CPU_DESCRIPTOR_HANDLE,
+    status: &str,
+) {
+    if !d3d12_trace_enabled() {
+        return;
+    }
+    static EMITTED: AtomicU32 = AtomicU32::new(0);
+    if EMITTED.fetch_add(1, Ordering::Relaxed) >= 64 {
+        return;
+    }
+    eprintln!(
+        "{}",
+        format_xbox_create_unordered_access_view_x_trace(this, desc, dest, status)
+    );
+}
+
 /// Emit one `QueryInterface` trace line (capped at 128 per process).
 ///
 /// Successful `IID_IUnknown` queries are skipped to reduce noise.
@@ -1240,14 +1344,15 @@ pub fn trace_xbox_create_compute_pipeline_state_x(
 
 static CREATE_PIPELINE_STATE_TRACE_COUNT: AtomicU32 = AtomicU32::new(0);
 
-/// Format one `ID3D12Device2::CreatePipelineState` (slot 47) trace line.
+/// Format one `CreatePipelineState` trace line for the given device vtable slot (`47` or `86`).
 ///
 /// Only opaque `this`, presence booleans, pipeline kind token, subobject count/bitmask, `riid`,
 /// and `HRESULT` are formatted; stream buffer pointers, bytecode pointers/lengths, cached PSO
 /// pointers/sizes, and host filesystem paths are never read or printed.
 #[allow(clippy::too_many_arguments)]
 #[must_use]
-pub fn format_create_pipeline_state_trace(
+pub fn format_create_pipeline_state_slot_trace(
+    slot: u32,
     this: *mut c_void,
     stream_present: bool,
     kind: &'static str,
@@ -1258,7 +1363,7 @@ pub fn format_create_pipeline_state_trace(
     hr: HRESULT,
 ) -> String {
     format!(
-        "[nyxia-d3d12] CreatePipelineState(slot=47, this={this:p}, stream={}, kind={kind}, subobjects={subobject_count}, mask={subobject_mask:#x}, riid={}, ppPipelineState={}) -> hr={}",
+        "[nyxia-d3d12] CreatePipelineState(slot={slot}, this={this:p}, stream={}, kind={kind}, subobjects={subobject_count}, mask={subobject_mask:#x}, riid={}, ppPipelineState={}) -> hr={}",
         if stream_present { "present" } else { "null" },
         format_iid(riid),
         if pp_pipeline_state_present {
@@ -1270,11 +1375,12 @@ pub fn format_create_pipeline_state_trace(
     )
 }
 
-/// Emit one `ID3D12Device2::CreatePipelineState` (slot 47) trace line (capped at 64 per process).
+/// Emit one `CreatePipelineState` trace line for the given device vtable slot (capped at 64 per process).
 ///
 /// The disabled path returns before formatting, touching atomics, or allocating.
 #[allow(clippy::too_many_arguments)]
-pub fn trace_create_pipeline_state(
+pub fn trace_create_pipeline_state_slot(
+    slot: u32,
     this: *mut c_void,
     stream_present: bool,
     kind: &'static str,
@@ -1292,7 +1398,8 @@ pub fn trace_create_pipeline_state(
     }
     eprintln!(
         "{}",
-        format_create_pipeline_state_trace(
+        format_create_pipeline_state_slot_trace(
+            slot,
             this,
             stream_present,
             kind,
@@ -1302,6 +1409,59 @@ pub fn trace_create_pipeline_state(
             pp_pipeline_state_present,
             hr
         )
+    );
+}
+
+/// Format one `ID3D12Device2::CreatePipelineState` (slot 47) trace line.
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub fn format_create_pipeline_state_trace(
+    this: *mut c_void,
+    stream_present: bool,
+    kind: &'static str,
+    subobject_count: u32,
+    subobject_mask: u32,
+    riid: Option<&GUID>,
+    pp_pipeline_state_present: bool,
+    hr: HRESULT,
+) -> String {
+    format_create_pipeline_state_slot_trace(
+        47,
+        this,
+        stream_present,
+        kind,
+        subobject_count,
+        subobject_mask,
+        riid,
+        pp_pipeline_state_present,
+        hr,
+    )
+}
+
+/// Emit one `ID3D12Device2::CreatePipelineState` (slot 47) trace line (capped at 64 per process).
+///
+/// The disabled path returns before formatting, touching atomics, or allocating.
+#[allow(clippy::too_many_arguments)]
+pub fn trace_create_pipeline_state(
+    this: *mut c_void,
+    stream_present: bool,
+    kind: &'static str,
+    subobject_count: u32,
+    subobject_mask: u32,
+    riid: Option<&GUID>,
+    pp_pipeline_state_present: bool,
+    hr: HRESULT,
+) {
+    trace_create_pipeline_state_slot(
+        47,
+        this,
+        stream_present,
+        kind,
+        subobject_count,
+        subobject_mask,
+        riid,
+        pp_pipeline_state_present,
+        hr,
     );
 }
 
