@@ -19,6 +19,7 @@ mod device_stubs;
 pub mod dxbc;
 pub mod dxgi;
 pub mod dxil;
+pub mod dxil_scan;
 pub mod exports;
 pub mod fence;
 pub mod heap;

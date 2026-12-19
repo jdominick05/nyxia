@@ -13,6 +13,7 @@ mod boot_cli;
 mod boot_summary;
 mod config;
 mod demo3d;
+mod dxil_scan_cli;
 mod ffx_ffi;
 mod gpu_upscale;
 mod headless_png;
@@ -142,6 +143,18 @@ struct Cli {
     /// Save the first presented RGBA8 frame from --boot-probe as a PNG (persisted immediately on present).
     #[arg(long = "dump-first-frame", value_name = "PATH")]
     dump_first_frame: Option<PathBuf>,
+
+    /// Offline DXIL compatibility scanner for a file, directory, or .szvd virtual disk.
+    #[arg(long = "scan-dxil", value_name = "PATH")]
+    scan_dxil: Option<PathBuf>,
+
+    /// Validate emitted SPIR-V 1.6 modules via `spirv-val --target-env vulkan1.3` during --scan-dxil.
+    #[arg(long = "spirv-val")]
+    spirv_val: bool,
+
+    /// Stop --scan-dxil after scanning at most N validated containers (including duplicates).
+    #[arg(long = "max-containers", value_name = "N")]
+    max_containers: Option<usize>,
 }
 
 fn main() -> Result<()> {
@@ -231,6 +244,15 @@ fn main() -> Result<()> {
         return boot_cli::run_boot_probe_cli(&opts, &mut lock);
     }
 
+    if let Some(path) = cli.scan_dxil {
+        return dxil_scan_cli::run_dxil_scan_cli(
+            &path,
+            cli.spirv_val,
+            cli.max_containers,
+            cli.json_report.as_deref(),
+        );
+    }
+
     run_gui()
 }
 
@@ -251,10 +273,11 @@ fn validate_cli(cli: &Cli) -> Result<()> {
         + u8::from(cli.dump_ui_png.is_some())
         + u8::from(cli.audit_imports.is_some())
         + u8::from(cli.dry_run_boot.is_some())
-        + u8::from(cli.boot_probe.is_some());
+        + u8::from(cli.boot_probe.is_some())
+        + u8::from(cli.scan_dxil.is_some());
     if modes > 1 {
         bail!(
-            "--smoke, --homebrew-demo, --homebrew-3d-demo, --bench, --export-bench, --dump-ui-png, --audit-imports, --dry-run-boot, and --boot-probe are mutually exclusive"
+            "--smoke, --homebrew-demo, --homebrew-3d-demo, --bench, --export-bench, --dump-ui-png, --audit-imports, --dry-run-boot, --boot-probe, and --scan-dxil are mutually exclusive"
         );
     }
 
@@ -274,8 +297,31 @@ fn validate_cli(cli: &Cli) -> Result<()> {
         bail!("--dump-png requires --homebrew-demo or --homebrew-3d-demo");
     }
 
-    if (cli.dump_dir.is_some() || cli.json_report.is_some()) && !cli.bench {
-        bail!("--dump-dir and --json-report require --bench");
+    if cli.dump_dir.is_some() && !cli.bench {
+        bail!("--dump-dir requires --bench");
+    }
+
+    if cli.json_report.is_some() && !cli.bench && cli.scan_dxil.is_none() {
+        bail!("--json-report requires --bench or --scan-dxil");
+    }
+
+    if cli.scan_dxil.is_some()
+        && let Some(path) = &cli.json_report
+    {
+        validate_output_file_path(path, "--json-report")?;
+    }
+
+    if cli.spirv_val && cli.scan_dxil.is_none() {
+        bail!("--spirv-val requires --scan-dxil");
+    }
+
+    if let Some(n) = cli.max_containers {
+        if cli.scan_dxil.is_none() {
+            bail!("--max-containers requires --scan-dxil");
+        }
+        if n == 0 {
+            bail!("--max-containers must be greater than 0");
+        }
     }
 
     if cli.entry.is_some() && cli.dry_run_boot.is_none() && cli.boot_probe.is_none() {
@@ -673,6 +719,95 @@ mod tests {
         assert!(text.contains("--quiet"), "{text}");
         assert!(text.contains("--probe-summary-json"), "{text}");
         assert!(text.contains("--dump-first-frame"), "{text}");
+        assert!(text.contains("--scan-dxil"), "{text}");
+        assert!(text.contains("--spirv-val"), "{text}");
+        assert!(text.contains("--max-containers"), "{text}");
+    }
+
+    #[test]
+    fn cli_validates_scan_dxil_flags_and_mutual_exclusion() {
+        // Companion flags rejected without --scan-dxil
+        let cli = Cli::parse_from(["nyxia-app", "--spirv-val"]);
+        assert_eq!(
+            validate_cli(&cli).unwrap_err().to_string(),
+            "--spirv-val requires --scan-dxil"
+        );
+        let cli = Cli::parse_from(["nyxia-app", "--max-containers", "10"]);
+        assert_eq!(
+            validate_cli(&cli).unwrap_err().to_string(),
+            "--max-containers requires --scan-dxil"
+        );
+        let cli = Cli::parse_from([
+            "nyxia-app",
+            "--scan-dxil",
+            "in.szvd",
+            "--max-containers",
+            "0",
+        ]);
+        assert_eq!(
+            validate_cli(&cli).unwrap_err().to_string(),
+            "--max-containers must be greater than 0"
+        );
+
+        // --json-report accepted with --bench and --scan-dxil, rejected otherwise
+        let cli = Cli::parse_from(["nyxia-app", "--json-report", "out.json"]);
+        assert_eq!(
+            validate_cli(&cli).unwrap_err().to_string(),
+            "--json-report requires --bench or --scan-dxil"
+        );
+        let cli = Cli::parse_from(["nyxia-app", "--bench", "--json-report", "out.json"]);
+        assert!(validate_cli(&cli).is_ok());
+        let cli = Cli::parse_from([
+            "nyxia-app",
+            "--scan-dxil",
+            "in.szvd",
+            "--spirv-val",
+            "--max-containers",
+            "5",
+            "--json-report",
+            "out.json",
+        ]);
+        assert!(validate_cli(&cli).is_ok());
+
+        // Reject directory/empty --json-report with --scan-dxil
+        let mut cli = Cli::parse_from(["nyxia-app", "--scan-dxil", "in.szvd"]);
+        cli.json_report = Some(PathBuf::from(""));
+        assert!(validate_cli(&cli).is_err());
+
+        // Mutual exclusion with other modes
+        for other in [
+            vec!["--smoke"],
+            vec!["--bench"],
+            vec!["--audit-imports", "t.szvd"],
+            vec!["--dry-run-boot", "t.szvd"],
+            vec!["--boot-probe", "t.szvd"],
+        ] {
+            let mut args = vec!["nyxia-app", "--scan-dxil", "in.szvd"];
+            args.extend(other);
+            let cli = Cli::parse_from(args);
+            assert!(validate_cli(&cli).is_err());
+        }
+
+        // Reject unrelated runtime flags with --scan-dxil
+        for bad in [
+            vec!["--device", "0"],
+            vec!["--validation"],
+            vec!["--dump-png", "f.png"],
+            vec!["--entry", "a.exe"],
+            vec!["--stage", "map"],
+            vec!["--timeout-ms", "100"],
+            vec!["--trace-hle"],
+            vec!["--trace-d3d12"],
+            vec!["--verbose"],
+            vec!["--quiet"],
+            vec!["--probe-summary-json", "p.json"],
+            vec!["--dump-first-frame", "f.png"],
+        ] {
+            let mut args = vec!["nyxia-app", "--scan-dxil", "in.szvd"];
+            args.extend(bad);
+            let cli = Cli::parse_from(args);
+            assert!(validate_cli(&cli).is_err());
+        }
     }
 
     #[test]
