@@ -30,12 +30,13 @@ use gantry_host_api::swapchain::{AcquiredImage, PresentResult, SwapchainDesc, Sw
 use gantry_host_api::{GpuError, GpuResult, HostGpu};
 
 use nyxia_d3d12::com::{ComPtr, DXGI_ERROR_DEVICE_REMOVED, E_FAIL, E_INVALIDARG, S_OK};
+use nyxia_d3d12::device::DeviceOrigin;
 use nyxia_d3d12::dxgi::{DXGI_SWAP_CHAIN_DESC1, FrameSink, IDXGISwapChain3, create_dxgi_factory4};
 use nyxia_d3d12::exports::D3D12RuntimeContext;
 use nyxia_d3d12::queue::{
     D3D12XBOX_PRESENT_PLANE_PARAMETERS, ID3D12CommandQueue, ID3D12CommandQueueVtbl,
-    XBOX_QUEUE_PRESENT_X_DISCOVERY_INDEX, XBOX_QUEUE_PRESENT_X_SLOT, XboxQueueExtensionFn,
-    is_active_queue, new_command_queue,
+    XBOX_QUEUE_PRESENT_X_DISCOVERY_INDEX, XBOX_QUEUE_PRESENT_X_SLOT, XboxQueueDiscoverySlot,
+    XboxQueueExtensionFn, is_active_queue, new_command_queue, new_command_queue_for_origin,
 };
 use nyxia_d3d12::resource::{ID3D12Resource, ResourceHandle, UploadTracker, new_resource};
 use nyxia_d3d12::types::{
@@ -1329,8 +1330,9 @@ unsafe fn call_present_x(
     p_plane_params: usize,
     p_present_params: usize,
 ) -> i32 {
+    // SAFETY: Caller supplies a vtable whose slot 32 holds `XboxQueueExtensionFn` (`PresentX`).
     let slot_fn: XboxQueueExtensionFn =
-        vtbl.xbox_discovery.slots[XBOX_QUEUE_PRESENT_X_DISCOVERY_INDEX];
+        unsafe { vtbl.xbox_discovery.slots[XBOX_QUEUE_PRESENT_X_DISCOVERY_INDEX].ext };
     // SAFETY: Caller supplies arguments matching the `PresentX` test contract.
     unsafe { slot_fn(queue_ptr, plane_count, p_plane_params, p_present_params) }
 }
@@ -1367,9 +1369,10 @@ fn present_x_struct_layout_and_slot32_offset() {
     );
     assert_eq!(XBOX_QUEUE_PRESENT_X_SLOT, 32);
     assert_eq!(XBOX_QUEUE_PRESENT_X_DISCOVERY_INDEX, 13);
+    assert_eq!(size_of::<XboxQueueDiscoverySlot>(), 8);
     assert_eq!(
         offset_of!(ID3D12CommandQueueVtbl, xbox_discovery)
-            + XBOX_QUEUE_PRESENT_X_DISCOVERY_INDEX * size_of::<XboxQueueExtensionFn>(),
+            + XBOX_QUEUE_PRESENT_X_DISCOVERY_INDEX * size_of::<XboxQueueDiscoverySlot>(),
         0x100
     );
 
@@ -1695,4 +1698,65 @@ fn present_x_rejects_invalid_arguments_without_incrementing_count() {
     );
     assert_eq!(sink.frame_count(), 0);
     assert_eq!(queue.presented_frame_count(), 0);
+}
+
+#[test]
+fn present_x_on_xbox_origin_queue_publishes_frame() {
+    let _guard = CONTEXT_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let (host, dyn_host) = host_pair(ReadbackFaults::default());
+    let sink = Arc::new(FrameSink::new());
+    let queue = new_command_queue_for_origin(
+        Arc::clone(&dyn_host),
+        Arc::new(UploadTracker::default()),
+        TEST_QUEUE_DESC,
+        DeviceOrigin::Xbox,
+    );
+    assert_eq!(queue.state.device_origin, DeviceOrigin::Xbox);
+    queue.set_frame_sink(Some(Arc::clone(&sink)));
+
+    let width = 2u32;
+    let height = 2u32;
+    let pixels = vec![
+        0x11, 0x22, 0x33, 0xFF, 0x44, 0x55, 0x66, 0xFF, 0x77, 0x88, 0x99, 0xFF, 0xAA, 0xBB, 0xCC,
+        0xFF,
+    ];
+    let res = make_texture_resource(
+        &host,
+        &dyn_host,
+        width,
+        height,
+        Format::R8G8B8A8Unorm,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        1,
+        3,
+        Some(pixels.clone()),
+    );
+    let resources = [res.as_void_ptr()];
+    let plane0 = D3D12XBOX_PRESENT_PLANE_PARAMETERS {
+        token: 123,
+        resource_count: 1,
+        pp_resources: resources.as_ptr(),
+        ..Default::default()
+    };
+
+    // SAFETY: `queue` is live and Xbox-origin slot 32 (`+0x100`) is bound to `PresentX`.
+    let hr = unsafe {
+        call_present_x(
+            queue.as_void_ptr(),
+            &*queue.vtbl,
+            1,
+            (&plane0 as *const D3D12XBOX_PRESENT_PLANE_PARAMETERS) as usize,
+            0,
+        )
+    };
+    assert_eq!(hr, S_OK);
+    assert_eq!(queue.presented_frame_count(), 1);
+    let frame = sink.latest_frame().expect("Xbox PresentX frame");
+    assert_eq!(frame.width, width);
+    assert_eq!(frame.height, height);
+    assert_eq!(frame.rgba8, pixels);
+
+    drop(queue);
+    host.assert_balanced_handles();
 }

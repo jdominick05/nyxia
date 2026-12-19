@@ -73,7 +73,7 @@ use crate::placement::{
     validate_placement_range,
 };
 use crate::query_heap::{new_query_heap, validate_query_heap_desc};
-use crate::queue::new_command_queue;
+use crate::queue::new_command_queue_for_origin;
 use crate::resource::{
     GuestAllocation, ID3D12Resource, ResourceHandle, UploadTracker, new_reserved_resource,
     new_resource, new_resource_with_guest_allocation,
@@ -1053,10 +1053,11 @@ unsafe extern "win64" fn dev_create_command_queue(
         return E_INVALIDARG;
     }
     // SAFETY: Checked non-null.
-    let q = new_command_queue(
+    let q = new_command_queue_for_origin(
         Arc::clone(&dev.state.host),
         Arc::clone(&dev.state.upload_tracker),
         unsafe { *desc },
+        dev.state.device_origin,
     );
     return_com_interface(q, riid, pp_command_queue)
 }
@@ -5965,10 +5966,11 @@ unsafe fn xbox_create_command_queue_x_inner(
         Some(guid) => guid as *const GUID,
         None => std::ptr::null(),
     };
-    let queue = new_command_queue(
+    let queue = new_command_queue_for_origin(
         Arc::clone(&dev.state.host),
         Arc::clone(&dev.state.upload_tracker),
         desc,
+        dev.state.device_origin,
     );
     return_com_interface(queue, riid_ptr, ppv_queue)
 }
