@@ -8,19 +8,33 @@ use std::sync::Arc;
 
 use gantry_host_api::HostGpu;
 use gantry_host_api::mock::MockHost;
+use gantry_host_api::resource::Format;
 
 use nyxia_d3d12::com::{
-    E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, GUID, HRESULT, IID_ID3D12DEVICE11, IID_ID3D12OBJECT,
-    IID_ID3D12RESOURCE, IUnknownVtbl, S_FALSE, S_OK,
+    E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, GUID, HRESULT, IID_ID3D12DESCRIPTOR_HEAP,
+    IID_ID3D12DEVICE11, IID_ID3D12OBJECT, IID_ID3D12RESOURCE, IUnknownVtbl, S_FALSE, S_OK,
 };
 use nyxia_d3d12::device::{DeviceOrigin, ID3D12Device};
-use nyxia_d3d12::resource::ID3D12Resource;
+use nyxia_d3d12::heap::{CpuDescriptorSlot, ID3D12DescriptorHeap};
+use nyxia_d3d12::resource::{ID3D12Resource, ResourceHandle};
 use nyxia_d3d12::trace::guid_to_bytes;
 use nyxia_d3d12::types::{
-    D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_UNKNOWN, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+    D3D12_DEPTH_STENCIL_VIEW_DESC, D3D12_DESCRIPTOR_HEAP_DESC, D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+    D3D12_DESCRIPTOR_HEAP_TYPE_DSV, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES,
+    D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_UNKNOWN,
+    D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
     D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_NONE,
-    D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_GENERIC_READ,
-    D3D12_RESOURCE_STATE_RENDER_TARGET, DXGI_FORMAT_R8G8B8A8_UNORM,
+    D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_DEPTH_WRITE,
+    D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_STATE_RENDER_TARGET,
+    DXGI_FORMAT_B8G8R8A8_TYPELESS, DXGI_FORMAT_B8G8R8X8_TYPELESS, DXGI_FORMAT_BC1_TYPELESS,
+    DXGI_FORMAT_BC2_TYPELESS, DXGI_FORMAT_BC3_TYPELESS, DXGI_FORMAT_BC4_TYPELESS,
+    DXGI_FORMAT_BC5_TYPELESS, DXGI_FORMAT_BC6H_TYPELESS, DXGI_FORMAT_BC7_TYPELESS,
+    DXGI_FORMAT_D32_FLOAT_S8X24_UINT, DXGI_FORMAT_R8_TYPELESS, DXGI_FORMAT_R8G8_TYPELESS,
+    DXGI_FORMAT_R8G8B8A8_TYPELESS, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R10G10B10A2_TYPELESS,
+    DXGI_FORMAT_R16_TYPELESS, DXGI_FORMAT_R16G16_TYPELESS, DXGI_FORMAT_R16G16B16A16_TYPELESS,
+    DXGI_FORMAT_R24G8_TYPELESS, DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R32G8X24_TYPELESS,
+    DXGI_FORMAT_R32G32_TYPELESS, DXGI_FORMAT_R32G32B32_TYPELESS, DXGI_FORMAT_R32G32B32A32_TYPELESS,
+    DXGI_FORMAT_UNKNOWN, dxgi_format_block_info, dxgi_resource_to_format, dxgi_to_format,
 };
 use nyxia_d3d12::xbox_device::{discovery_vtbl, discovery_vtbl_xbox};
 use nyxia_d3d12::{
@@ -528,4 +542,478 @@ fn xbox_slot_133_rejects_invalid_desc_va_and_out_pointer() {
         );
         assert_eq!(unsafe { com_release(wdev) }, 0);
     });
+}
+
+#[test]
+fn dxgi_resource_to_format_maps_all_22_typeless_formats() {
+    let cases = [
+        (
+            DXGI_FORMAT_R32G32B32A32_TYPELESS,
+            D3D12_RESOURCE_FLAG_NONE,
+            Format::R32G32B32A32Float,
+            (1, 16),
+        ),
+        (
+            DXGI_FORMAT_R32G32B32_TYPELESS,
+            D3D12_RESOURCE_FLAG_NONE,
+            Format::R32G32B32Float,
+            (1, 12),
+        ),
+        (
+            DXGI_FORMAT_R16G16B16A16_TYPELESS,
+            D3D12_RESOURCE_FLAG_NONE,
+            Format::R16G16B16A16Float,
+            (1, 8),
+        ),
+        (
+            DXGI_FORMAT_R32G32_TYPELESS,
+            D3D12_RESOURCE_FLAG_NONE,
+            Format::R32G32Float,
+            (1, 8),
+        ),
+        (
+            DXGI_FORMAT_R32G8X24_TYPELESS,
+            D3D12_RESOURCE_FLAG_NONE,
+            Format::D32FloatS8Uint,
+            (1, 8),
+        ),
+        (
+            DXGI_FORMAT_R10G10B10A2_TYPELESS,
+            D3D12_RESOURCE_FLAG_NONE,
+            Format::R10G10B10A2Unorm,
+            (1, 4),
+        ),
+        (
+            DXGI_FORMAT_R8G8B8A8_TYPELESS,
+            D3D12_RESOURCE_FLAG_NONE,
+            Format::R8G8B8A8Unorm,
+            (1, 4),
+        ),
+        (
+            DXGI_FORMAT_R16G16_TYPELESS,
+            D3D12_RESOURCE_FLAG_NONE,
+            Format::R16G16Float,
+            (1, 4),
+        ),
+        (
+            DXGI_FORMAT_R32_TYPELESS,
+            D3D12_RESOURCE_FLAG_NONE,
+            Format::R32Float,
+            (1, 4),
+        ),
+        (
+            DXGI_FORMAT_R24G8_TYPELESS,
+            D3D12_RESOURCE_FLAG_NONE,
+            Format::D24UnormS8Uint,
+            (1, 4),
+        ),
+        (
+            DXGI_FORMAT_R8G8_TYPELESS,
+            D3D12_RESOURCE_FLAG_NONE,
+            Format::R8G8Unorm,
+            (1, 2),
+        ),
+        (
+            DXGI_FORMAT_R16_TYPELESS,
+            D3D12_RESOURCE_FLAG_NONE,
+            Format::R16Float,
+            (1, 2),
+        ),
+        (
+            DXGI_FORMAT_R8_TYPELESS,
+            D3D12_RESOURCE_FLAG_NONE,
+            Format::R8Unorm,
+            (1, 1),
+        ),
+        (
+            DXGI_FORMAT_BC1_TYPELESS,
+            D3D12_RESOURCE_FLAG_NONE,
+            Format::Bc1Unorm,
+            (4, 8),
+        ),
+        (
+            DXGI_FORMAT_BC2_TYPELESS,
+            D3D12_RESOURCE_FLAG_NONE,
+            Format::Bc2Unorm,
+            (4, 16),
+        ),
+        (
+            DXGI_FORMAT_BC3_TYPELESS,
+            D3D12_RESOURCE_FLAG_NONE,
+            Format::Bc3Unorm,
+            (4, 16),
+        ),
+        (
+            DXGI_FORMAT_BC4_TYPELESS,
+            D3D12_RESOURCE_FLAG_NONE,
+            Format::Bc4Unorm,
+            (4, 8),
+        ),
+        (
+            DXGI_FORMAT_BC5_TYPELESS,
+            D3D12_RESOURCE_FLAG_NONE,
+            Format::Bc5Unorm,
+            (4, 16),
+        ),
+        (
+            DXGI_FORMAT_B8G8R8A8_TYPELESS,
+            D3D12_RESOURCE_FLAG_NONE,
+            Format::B8G8R8A8Unorm,
+            (1, 4),
+        ),
+        (
+            DXGI_FORMAT_B8G8R8X8_TYPELESS,
+            D3D12_RESOURCE_FLAG_NONE,
+            Format::B8G8R8A8Unorm,
+            (1, 4),
+        ),
+        (
+            DXGI_FORMAT_BC6H_TYPELESS,
+            D3D12_RESOURCE_FLAG_NONE,
+            Format::Bc6hUfloat,
+            (4, 16),
+        ),
+        (
+            DXGI_FORMAT_BC7_TYPELESS,
+            D3D12_RESOURCE_FLAG_NONE,
+            Format::Bc7Unorm,
+            (4, 16),
+        ),
+    ];
+    assert_eq!(cases.len(), 22);
+    for (fmt, flags, expected, expected_block) in cases {
+        assert_eq!(
+            dxgi_to_format(fmt),
+            None,
+            "dxgi_to_format({fmt}) must stay None"
+        );
+        assert_eq!(
+            dxgi_resource_to_format(fmt, flags),
+            Some(expected),
+            "dxgi_resource_to_format({fmt}, {flags:#x})"
+        );
+        assert_eq!(
+            dxgi_format_block_info(fmt),
+            Some(expected_block),
+            "dxgi_format_block_info({fmt})"
+        );
+    }
+
+    // R32_TYPELESS and R16_TYPELESS pick depth formats when ALLOW_DEPTH_STENCIL is set.
+    assert_eq!(
+        dxgi_resource_to_format(
+            DXGI_FORMAT_R32_TYPELESS,
+            D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL
+        ),
+        Some(Format::D32Float)
+    );
+    assert_eq!(
+        dxgi_resource_to_format(
+            DXGI_FORMAT_R16_TYPELESS,
+            D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL
+        ),
+        Some(Format::D16Unorm)
+    );
+    // Typed formats pass through unchanged.
+    assert_eq!(
+        dxgi_resource_to_format(DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_NONE),
+        Some(Format::R8G8B8A8Unorm)
+    );
+    assert_eq!(
+        dxgi_resource_to_format(DXGI_FORMAT_UNKNOWN, D3D12_RESOURCE_FLAG_NONE),
+        None
+    );
+}
+
+#[test]
+fn typeless_textures_succeed_and_reject_invalid_depth_flags() {
+    let host = Arc::new(MockHost::new());
+    let ctx = make_ctx(host.clone());
+    let _guard = ctx.enter();
+
+    let dev_ptr = create_xbox_device_ptr(&ctx);
+    let dev = unsafe { &*(dev_ptr as *const ID3D12Device) };
+    let f133 = slot133_fn(dev_ptr);
+    let hp = D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT);
+    let riid = &IID_ID3D12RESOURCE as *const GUID;
+
+    // Create a DSV descriptor heap to verify D32_FLOAT_S8X24_UINT view creation.
+    let heap_desc = D3D12_DESCRIPTOR_HEAP_DESC {
+        ty: D3D12_DESCRIPTOR_HEAP_TYPE_DSV,
+        num_descriptors: 4,
+        flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+        node_mask: 0,
+    };
+    let mut dsv_heap_ptr: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            ((*dev.vtbl).create_descriptor_heap)(
+                dev_ptr,
+                &heap_desc,
+                &IID_ID3D12DESCRIPTOR_HEAP,
+                &mut dsv_heap_ptr,
+            )
+        },
+        S_OK
+    );
+    let dsv_heap = unsafe { &*(dsv_heap_ptr as *const ID3D12DescriptorHeap) };
+    let dsv_cpu = unsafe { ((*dsv_heap.vtbl).get_cpu_handle)(dsv_heap_ptr) };
+
+    let dsv_desc = D3D12_DEPTH_STENCIL_VIEW_DESC {
+        format: DXGI_FORMAT_D32_FLOAT_S8X24_UINT,
+        view_dimension: 4,
+        flags: 0,
+        mip_slice: 0,
+    };
+
+    let dsv_entry = dsv_heap
+        .state
+        .registry
+        .resolve_cpu_handle(dsv_cpu)
+        .unwrap()
+        .entry;
+
+    let resource_format = |ptr: *mut c_void| -> Format {
+        let res = unsafe { &*(ptr as *const ID3D12Resource) };
+        match res.state.inner.handle {
+            ResourceHandle::Texture { format, .. } => format,
+            other => panic!("expected texture handle, got {other:?}"),
+        }
+    };
+
+    // 1. R32G8X24_TYPELESS + ALLOW_DEPTH_STENCIL via CreateCommittedResource + DSV creation.
+    let ds_desc = D3D12_RESOURCE_DESC::texture_2d(
+        DXGI_FORMAT_R32G8X24_TYPELESS,
+        64,
+        64,
+        D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+    );
+    let mut committed_ds: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            ((*dev.vtbl).create_committed_resource)(
+                dev_ptr,
+                &hp,
+                D3D12_HEAP_FLAG_NONE,
+                &ds_desc,
+                D3D12_RESOURCE_STATE_DEPTH_WRITE,
+                std::ptr::null(),
+                riid,
+                &mut committed_ds,
+            )
+        },
+        S_OK
+    );
+    assert_eq!(resource_format(committed_ds), Format::D32FloatS8Uint);
+    unsafe {
+        ((*dev.vtbl).create_depth_stencil_view)(dev_ptr, committed_ds, &dsv_desc, dsv_cpu);
+    }
+    match dsv_entry.slots.read().unwrap()[0] {
+        CpuDescriptorSlot::Dsv { format, mip, .. } => {
+            assert_eq!(format, Format::D32FloatS8Uint);
+            assert_eq!(mip, 0);
+        }
+        ref other => panic!("expected DSV slot after committed DS, got {other:?}"),
+    }
+    assert_eq!(unsafe { com_release(committed_ds) }, 0);
+
+    // 2. R32G8X24_TYPELESS + ALLOW_DEPTH_STENCIL via Xbox CreatePlacedResourceX + DSV creation.
+    let mut placed_ds: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            f133(
+                dev_ptr,
+                0x2000_0000,
+                (&ds_desc as *const D3D12_RESOURCE_DESC) as usize,
+                D3D12_RESOURCE_STATE_DEPTH_WRITE as usize,
+                0,
+                riid as usize,
+                (&mut placed_ds as *mut *mut c_void) as usize,
+                0,
+                0,
+                0,
+                0,
+            )
+        },
+        S_OK
+    );
+    assert_eq!(resource_format(placed_ds), Format::D32FloatS8Uint);
+    unsafe {
+        ((*dev.vtbl).create_depth_stencil_view)(dev_ptr, placed_ds, &dsv_desc, dsv_cpu);
+    }
+    match dsv_entry.slots.read().unwrap()[0] {
+        CpuDescriptorSlot::Dsv { format, mip, .. } => {
+            assert_eq!(format, Format::D32FloatS8Uint);
+            assert_eq!(mip, 0);
+        }
+        ref other => panic!("expected DSV slot after placed_x DS, got {other:?}"),
+    }
+    assert_eq!(unsafe { com_release(placed_ds) }, 0);
+
+    // 3. Valid typeless color, dual-purpose R32_TYPELESS, and BC7_TYPELESS textures succeed.
+    let valid_cases = [
+        (
+            D3D12_RESOURCE_DESC::texture_2d(
+                DXGI_FORMAT_R8G8B8A8_TYPELESS,
+                32,
+                32,
+                D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            ),
+            D3D12_RESOURCE_STATE_RENDER_TARGET,
+            Format::R8G8B8A8Unorm,
+        ),
+        (
+            D3D12_RESOURCE_DESC::texture_2d(
+                DXGI_FORMAT_R32_TYPELESS,
+                32,
+                32,
+                D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+            ),
+            D3D12_RESOURCE_STATE_DEPTH_WRITE,
+            Format::D32Float,
+        ),
+        (
+            D3D12_RESOURCE_DESC::texture_2d(
+                DXGI_FORMAT_R32_TYPELESS,
+                32,
+                32,
+                D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            ),
+            D3D12_RESOURCE_STATE_RENDER_TARGET,
+            Format::R32Float,
+        ),
+        (
+            D3D12_RESOURCE_DESC::texture_2d(
+                DXGI_FORMAT_BC7_TYPELESS,
+                16,
+                16,
+                D3D12_RESOURCE_FLAG_NONE,
+            ),
+            D3D12_RESOURCE_STATE_COMMON,
+            Format::Bc7Unorm,
+        ),
+    ];
+    for (idx, (desc, state, expected_fmt)) in valid_cases.iter().enumerate() {
+        let mut res_c: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                ((*dev.vtbl).create_committed_resource)(
+                    dev_ptr,
+                    &hp,
+                    D3D12_HEAP_FLAG_NONE,
+                    desc,
+                    *state,
+                    std::ptr::null(),
+                    riid,
+                    &mut res_c,
+                )
+            },
+            S_OK,
+            "committed valid case {idx}"
+        );
+        assert_eq!(resource_format(res_c), *expected_fmt);
+        assert_eq!(unsafe { com_release(res_c) }, 0);
+
+        let mut res_x: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                f133(
+                    dev_ptr,
+                    0x2100_0000usize + idx * 0x1_0000,
+                    (desc as *const D3D12_RESOURCE_DESC) as usize,
+                    *state as usize,
+                    0,
+                    riid as usize,
+                    (&mut res_x as *mut *mut c_void) as usize,
+                    0,
+                    0,
+                    0,
+                    0,
+                )
+            },
+            S_OK,
+            "placed_x valid case {idx}"
+        );
+        assert_eq!(resource_format(res_x), *expected_fmt);
+        assert_eq!(unsafe { com_release(res_x) }, 0);
+    }
+
+    // 4. Invalid depth-format + RT/UAV flag combinations return E_INVALIDARG.
+    let invalid_cases = [
+        D3D12_RESOURCE_DESC::texture_2d(
+            DXGI_FORMAT_R32G8X24_TYPELESS,
+            32,
+            32,
+            D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        ),
+        D3D12_RESOURCE_DESC::texture_2d(
+            DXGI_FORMAT_R32G8X24_TYPELESS,
+            32,
+            32,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        ),
+        D3D12_RESOURCE_DESC::texture_2d(
+            DXGI_FORMAT_R24G8_TYPELESS,
+            32,
+            32,
+            D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        ),
+        D3D12_RESOURCE_DESC::texture_2d(
+            DXGI_FORMAT_R32_TYPELESS,
+            32,
+            32,
+            D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL | D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        ),
+        D3D12_RESOURCE_DESC::texture_2d(
+            DXGI_FORMAT_R16_TYPELESS,
+            32,
+            32,
+            D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        ),
+    ];
+    for (idx, desc) in invalid_cases.iter().enumerate() {
+        let mut res_c: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                ((*dev.vtbl).create_committed_resource)(
+                    dev_ptr,
+                    &hp,
+                    D3D12_HEAP_FLAG_NONE,
+                    desc,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    std::ptr::null(),
+                    riid,
+                    &mut res_c,
+                )
+            },
+            E_INVALIDARG,
+            "committed invalid case {idx}"
+        );
+        assert!(res_c.is_null());
+
+        let mut res_x: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                f133(
+                    dev_ptr,
+                    0x2200_0000,
+                    (desc as *const D3D12_RESOURCE_DESC) as usize,
+                    D3D12_RESOURCE_STATE_COMMON as usize,
+                    0,
+                    riid as usize,
+                    (&mut res_x as *mut *mut c_void) as usize,
+                    0,
+                    0,
+                    0,
+                    0,
+                )
+            },
+            E_INVALIDARG,
+            "placed_x invalid case {idx}"
+        );
+        assert!(res_x.is_null());
+    }
+
+    assert_eq!(unsafe { com_release(dsv_heap_ptr) }, 0);
+    assert_eq!(unsafe { com_release(dev_ptr) }, 0);
 }
