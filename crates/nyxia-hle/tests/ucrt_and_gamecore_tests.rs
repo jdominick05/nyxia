@@ -2804,5 +2804,143 @@ fn ucrt_vsscanf_and_vswscanf_pointer_width_and_length_modifiers() {
         assert_eq!(ov_u, u64::MAX);
         assert_eq!(ov_neg, i64::MIN);
         assert_eq!(ov_pos, i64::MAX);
+
+        // 12. Wide/narrow %c/%s/%C/%S destination semantics per UCRT rules.
+        // vswscanf default: %c and %s write UTF-16 (`u16`) with wide NUL only for %s.
+        let w_cs_in: Vec<u16> = "ab wide\0".encode_utf16().collect();
+        let w_cs_fmt: Vec<u16> = "%2c %s\0".encode_utf16().collect();
+        let mut wc2 = [0xBEEFu16; 3];
+        let mut ws = [0xDEADu16; 8];
+        let wcs_args = [wc2.as_mut_ptr() as usize, ws.as_mut_ptr() as usize];
+        assert_eq!(
+            vswscanf(
+                0,
+                w_cs_in.as_ptr(),
+                usize::MAX,
+                w_cs_fmt.as_ptr(),
+                0,
+                wcs_args.as_ptr()
+            ),
+            2
+        );
+        assert_eq!(wc2, [b'a' as u16, b'b' as u16, 0xBEEF]);
+        assert_eq!(
+            &ws[..5],
+            &[b'w' as u16, b'i' as u16, b'd' as u16, b'e' as u16, 0]
+        );
+        assert_eq!(ws[5], 0xDEAD);
+
+        // vsscanf with %lc and %ls writes UTF-16 (`u16`).
+        let mut n_wc = [0xBEEFu16; 2];
+        let mut n_ws = [0xDEADu16; 8];
+        let n_lcs_args = [n_wc.as_mut_ptr() as usize, n_ws.as_mut_ptr() as usize];
+        assert_eq!(
+            vsscanf(
+                0,
+                b"X hi\0".as_ptr(),
+                usize::MAX,
+                b"%lc %ls\0".as_ptr(),
+                0,
+                n_lcs_args.as_ptr()
+            ),
+            2
+        );
+        assert_eq!(n_wc, [b'X' as u16, 0xBEEF]);
+        assert_eq!(&n_ws[..3], &[b'h' as u16, b'i' as u16, 0]);
+        assert_eq!(n_ws[3], 0xDEAD);
+
+        // vswscanf with %hc and %hs writes narrow bytes (`u8`).
+        let w_hcs_in: Vec<u16> = "Z ok\0".encode_utf16().collect();
+        let w_hcs_fmt: Vec<u16> = "%hc %hs\0".encode_utf16().collect();
+        let mut w_nc = [0xAAu8; 2];
+        let mut w_ns = [0xBBu8; 8];
+        let w_hcs_args = [w_nc.as_mut_ptr() as usize, w_ns.as_mut_ptr() as usize];
+        assert_eq!(
+            vswscanf(
+                0,
+                w_hcs_in.as_ptr(),
+                usize::MAX,
+                w_hcs_fmt.as_ptr(),
+                0,
+                w_hcs_args.as_ptr()
+            ),
+            2
+        );
+        assert_eq!(w_nc, [b'Z', 0xAA]);
+        assert_eq!(&w_ns[..3], b"ok\0");
+        assert_eq!(w_ns[3], 0xBB);
+
+        // %C / %S invert default width.
+        let mut inv_wc = [0xBEEFu16; 2];
+        let mut inv_ws = [0xDEADu16; 4];
+        let inv_n_args = [inv_wc.as_mut_ptr() as usize, inv_ws.as_mut_ptr() as usize];
+        assert_eq!(
+            vsscanf(
+                0,
+                b"Q ok\0".as_ptr(),
+                usize::MAX,
+                b"%C %S\0".as_ptr(),
+                0,
+                inv_n_args.as_ptr()
+            ),
+            2
+        );
+        assert_eq!(inv_wc, [b'Q' as u16, 0xBEEF]);
+        assert_eq!(&inv_ws[..3], &[b'o' as u16, b'k' as u16, 0]);
+
+        let w_inv_in: Vec<u16> = "R no\0".encode_utf16().collect();
+        let w_inv_fmt: Vec<u16> = "%C %S\0".encode_utf16().collect();
+        let mut inv_nc = [0xCCu8; 2];
+        let mut inv_ns = [0xDDu8; 4];
+        let inv_w_args = [inv_nc.as_mut_ptr() as usize, inv_ns.as_mut_ptr() as usize];
+        assert_eq!(
+            vswscanf(
+                0,
+                w_inv_in.as_ptr(),
+                usize::MAX,
+                w_inv_fmt.as_ptr(),
+                0,
+                inv_w_args.as_ptr()
+            ),
+            2
+        );
+        assert_eq!(inv_nc, [b'R', 0xCC]);
+        assert_eq!(&inv_ns[..3], b"no\0");
+
+        // Non-ASCII UTF-8 / UTF-16 boundary safety with field widths.
+        let mut utf8_trunc = [0xEEu8; 8];
+        let utf8_args = [utf8_trunc.as_mut_ptr() as usize];
+        assert_eq!(
+            vsscanf(
+                0,
+                "caf\u{00E9}\0".as_ptr(),
+                usize::MAX,
+                b"%4s\0".as_ptr(),
+                0,
+                utf8_args.as_ptr()
+            ),
+            1
+        );
+        assert_eq!(&utf8_trunc[..4], b"caf\0");
+
+        let w_utf16_in: Vec<u16> = "caf\u{00E9}\0".encode_utf16().collect();
+        let w_utf16_fmt: Vec<u16> = "%4s\0".encode_utf16().collect();
+        let mut utf16_out = [0x9999u16; 8];
+        let utf16_args = [utf16_out.as_mut_ptr() as usize];
+        assert_eq!(
+            vswscanf(
+                0,
+                w_utf16_in.as_ptr(),
+                usize::MAX,
+                w_utf16_fmt.as_ptr(),
+                0,
+                utf16_args.as_ptr()
+            ),
+            1
+        );
+        assert_eq!(
+            &utf16_out[..5],
+            &[b'c' as u16, b'a' as u16, b'f' as u16, 0x00E9, 0]
+        );
     }
 }
