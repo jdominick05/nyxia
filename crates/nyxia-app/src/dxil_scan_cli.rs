@@ -5,6 +5,7 @@
 //! over stdin, deterministic privacy-safe JSON schema v1 serialization, and a
 //! concise text summary.
 
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -12,7 +13,7 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use nyxia_d3d12::dxil_scan::{
     DxilScanOptions, DxilScanSummary, DxilScanner, PositionalRead, ShaderModelCount,
 };
@@ -675,20 +676,344 @@ pub(crate) fn run_dxil_scan_with_probe(
     Ok(summary)
 }
 
+const EXPECTED_SCHEMA_VERSION: u32 = 1;
+const MAX_BLOCKER_DELTAS: usize = 10;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MetricDelta {
+    baseline: u64,
+    current: u64,
+}
+
+impl MetricDelta {
+    fn new(baseline: u64, current: u64) -> Self {
+        Self { baseline, current }
+    }
+
+    fn signed_diff(&self) -> i128 {
+        i128::from(self.current) - i128::from(self.baseline)
+    }
+
+    fn format_compact(&self) -> String {
+        let diff = self.signed_diff();
+        let sign = if diff > 0 { "+" } else { "" };
+        format!("{sign}{diff} ({} -> {})", self.baseline, self.current)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct BlockerDelta {
+    category: String,
+    key: String,
+    baseline_unique: u64,
+    current_unique: u64,
+}
+
+impl BlockerDelta {
+    fn signed_diff(&self) -> i128 {
+        i128::from(self.current_unique) - i128::from(self.baseline_unique)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SpirvComparison {
+    /// Both baseline and current requested and had `spirv-val` available.
+    Compared {
+        passed: MetricDelta,
+        failed: MetricDelta,
+    },
+    /// Baseline recorded usable `spirv-val` results, but current did not pass `--spirv-val`.
+    CurrentNotRequested { baseline_passed: u64 },
+    /// Baseline recorded usable `spirv-val` results, but `spirv-val` was unavailable on current run.
+    CurrentUnavailable { baseline_passed: u64 },
+    /// Baseline did not have usable `spirv-val` results (not requested or unavailable).
+    NotApplicable,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct BaselineComparison {
+    compiled_ok: MetricDelta,
+    spirv_val: SpirvComparison,
+    malformed_bitcode: MetricDelta,
+    stripped_nobc: MetricDelta,
+    baseline_max_containers: Option<usize>,
+    current_max_containers: Option<usize>,
+    blocker_deltas: Vec<BlockerDelta>,
+    regressions: Vec<String>,
+    gate_blockers: Vec<String>,
+}
+
+impl BaselineComparison {
+    fn has_gate_failure(&self) -> bool {
+        !self.regressions.is_empty() || !self.gate_blockers.is_empty()
+    }
+}
+
+fn parse_baseline_json(text: &str) -> Result<DxilScanSummaryJson> {
+    let parsed: DxilScanSummaryJson =
+        serde_json::from_str(text).context("invalid DXIL scan JSON report")?;
+    if parsed.schema_version != EXPECTED_SCHEMA_VERSION {
+        bail!(
+            "unsupported DXIL scan baseline schema_version {} (expected {EXPECTED_SCHEMA_VERSION})",
+            parsed.schema_version
+        );
+    }
+    Ok(parsed)
+}
+
+fn load_baseline_json(path: &Path) -> Result<DxilScanSummaryJson> {
+    let text = fs::read_to_string(path)
+        .with_context(|| format!("read --baseline-json {}", path.display()))?;
+    parse_baseline_json(&text).with_context(|| format!("parse --baseline-json {}", path.display()))
+}
+
+fn compute_blocker_deltas(
+    baseline: &[TopBlockerJson],
+    current: &[TopBlockerJson],
+) -> Vec<BlockerDelta> {
+    let mut map: BTreeMap<(String, String), (u64, u64)> = BTreeMap::new();
+    for b in baseline {
+        map.entry((b.category.clone(), b.key.clone()))
+            .or_default()
+            .0 = b.unique;
+    }
+    for c in current {
+        map.entry((c.category.clone(), c.key.clone()))
+            .or_default()
+            .1 = c.unique;
+    }
+    let mut deltas: Vec<BlockerDelta> = map
+        .into_iter()
+        .filter(|(_, (b, c))| b != c)
+        .map(
+            |((category, key), (baseline_unique, current_unique))| BlockerDelta {
+                category,
+                key,
+                baseline_unique,
+                current_unique,
+            },
+        )
+        .collect();
+    deltas.sort_by(|a, b| {
+        let abs_a = a.current_unique.abs_diff(a.baseline_unique);
+        let abs_b = b.current_unique.abs_diff(b.baseline_unique);
+        abs_b
+            .cmp(&abs_a)
+            .then_with(|| a.category.cmp(&b.category))
+            .then_with(|| a.key.cmp(&b.key))
+    });
+    deltas.truncate(MAX_BLOCKER_DELTAS);
+    deltas
+}
+
+fn format_max_containers(val: Option<usize>) -> String {
+    match val {
+        Some(n) => n.to_string(),
+        None => "none".to_string(),
+    }
+}
+
+fn compare_against_baseline(
+    baseline: &DxilScanSummaryJson,
+    current: &DxilScanSummaryJson,
+) -> BaselineComparison {
+    let compiled_ok = MetricDelta::new(
+        baseline.compile_outcomes_unique.compiled_ok,
+        current.compile_outcomes_unique.compiled_ok,
+    );
+    let malformed_bitcode = MetricDelta::new(
+        baseline.compile_outcomes_unique.malformed_bitcode,
+        current.compile_outcomes_unique.malformed_bitcode,
+    );
+    let stripped_nobc = MetricDelta::new(
+        baseline.compile_outcomes_unique.stripped_nobc,
+        current.compile_outcomes_unique.stripped_nobc,
+    );
+
+    let mut regressions = Vec::new();
+    let mut gate_blockers = Vec::new();
+
+    if baseline.max_containers != current.max_containers {
+        gate_blockers.push(format!(
+            "max_containers mismatch (baseline={}, current={}); counts are not comparable",
+            format_max_containers(baseline.max_containers),
+            format_max_containers(current.max_containers)
+        ));
+    }
+
+    if compiled_ok.current < compiled_ok.baseline {
+        regressions.push(format!(
+            "compiled_ok dropped: {} -> {} ({})",
+            compiled_ok.baseline,
+            compiled_ok.current,
+            compiled_ok.signed_diff()
+        ));
+    }
+
+    if malformed_bitcode.current > malformed_bitcode.baseline {
+        regressions.push(format!(
+            "malformed_bitcode increased: {} -> {} (+{})",
+            malformed_bitcode.baseline,
+            malformed_bitcode.current,
+            malformed_bitcode.signed_diff()
+        ));
+    }
+
+    let baseline_spv_usable = baseline.spirv_val.requested && baseline.spirv_val.available;
+    let spirv_val = if !baseline_spv_usable {
+        SpirvComparison::NotApplicable
+    } else if !current.spirv_val.requested {
+        if baseline.spirv_val.passed_unique > 0 {
+            gate_blockers.push(format!(
+                "baseline recorded spirv_val_passed={} but --spirv-val was not passed; pass --spirv-val so validation regressions cannot be silently bypassed",
+                baseline.spirv_val.passed_unique
+            ));
+        }
+        SpirvComparison::CurrentNotRequested {
+            baseline_passed: baseline.spirv_val.passed_unique,
+        }
+    } else if !current.spirv_val.available {
+        gate_blockers.push(
+            "spirv-val was available in baseline but unavailable in current run; cannot verify SPIR-V validation"
+                .to_string(),
+        );
+        SpirvComparison::CurrentUnavailable {
+            baseline_passed: baseline.spirv_val.passed_unique,
+        }
+    } else {
+        // Gate on `passed_unique` rather than `failed_unique`: when translator work
+        // compiles additional shaders that previously failed, `failed_unique` can rise
+        // alongside a strict increase in `passed_unique`.
+        let passed = MetricDelta::new(
+            baseline.spirv_val.passed_unique,
+            current.spirv_val.passed_unique,
+        );
+        let failed = MetricDelta::new(
+            baseline.spirv_val.failed_unique,
+            current.spirv_val.failed_unique,
+        );
+        if passed.current < passed.baseline {
+            regressions.push(format!(
+                "spirv_val_passed dropped: {} -> {} ({})",
+                passed.baseline,
+                passed.current,
+                passed.signed_diff()
+            ));
+        }
+        SpirvComparison::Compared { passed, failed }
+    };
+
+    let blocker_deltas = compute_blocker_deltas(&baseline.top_blockers, &current.top_blockers);
+
+    BaselineComparison {
+        compiled_ok,
+        spirv_val,
+        malformed_bitcode,
+        stripped_nobc,
+        baseline_max_containers: baseline.max_containers,
+        current_max_containers: current.max_containers,
+        blocker_deltas,
+        regressions,
+        gate_blockers,
+    }
+}
+
+fn render_baseline_scorecard(cmp: &BaselineComparison) -> String {
+    let mut out = String::new();
+    let spirv_part = match &cmp.spirv_val {
+        SpirvComparison::Compared { passed, failed } => format!(
+            "spirv_val_passed {}, spirv_val_failed {}",
+            passed.format_compact(),
+            failed.format_compact()
+        ),
+        SpirvComparison::CurrentNotRequested { baseline_passed } => {
+            format!("spirv_val_passed n/a (baseline {baseline_passed}, current not requested)")
+        }
+        SpirvComparison::CurrentUnavailable { baseline_passed } => {
+            format!("spirv_val_passed n/a (baseline {baseline_passed}, current unavailable)")
+        }
+        SpirvComparison::NotApplicable => "spirv_val n/a".to_string(),
+    };
+    out.push_str(&format!(
+        "Scorecard vs Baseline: compiled_ok {}, {spirv_part}, malformed {}, stripped_nobc {}\n",
+        cmp.compiled_ok.format_compact(),
+        cmp.malformed_bitcode.format_compact(),
+        cmp.stripped_nobc.format_compact()
+    ));
+    if cmp.baseline_max_containers != cmp.current_max_containers {
+        out.push_str(&format!(
+            "Note: max_containers differs (baseline={}, current={})\n",
+            format_max_containers(cmp.baseline_max_containers),
+            format_max_containers(cmp.current_max_containers)
+        ));
+    }
+    if !cmp.blocker_deltas.is_empty() {
+        out.push_str("Top Blocker Deltas (unique, within reported top blockers):\n");
+        for d in &cmp.blocker_deltas {
+            let diff = d.signed_diff();
+            let sign = if diff > 0 { "+" } else { "" };
+            out.push_str(&format!(
+                "  [{}] {}: {sign}{diff}u ({} -> {})\n",
+                d.category, d.key, d.baseline_unique, d.current_unique
+            ));
+        }
+    }
+    if !cmp.regressions.is_empty() {
+        out.push_str("Regressions:\n");
+        for r in &cmp.regressions {
+            out.push_str(&format!("  - {r}\n"));
+        }
+    }
+    if !cmp.gate_blockers.is_empty() {
+        out.push_str("Gate Checks:\n");
+        for g in &cmp.gate_blockers {
+            out.push_str(&format!("  - {g}\n"));
+        }
+    }
+    out
+}
+
 /// CLI entry point for `--scan-dxil`.
 pub(crate) fn run_dxil_scan_cli(
     target: &Path,
     spirv_val: bool,
     max_containers: Option<usize>,
     json_report: Option<&Path>,
+    baseline_json: Option<&Path>,
+    fail_on_regression: bool,
 ) -> Result<()> {
+    // Load and validate baseline before scanning so invalid paths/schemas fail fast.
+    let baseline = match baseline_json {
+        Some(path) => Some(load_baseline_json(path)?),
+        None => None,
+    };
+
     let available = if spirv_val { probe_spirv_val() } else { false };
     let summary =
         run_dxil_scan_with_probe(target, spirv_val, available, max_containers, json_report)?;
-    let report = render_text_report(&summary);
+    let mut report = render_text_report(&summary);
+    let comparison = baseline.as_ref().map(|base| {
+        let current_json = DxilScanSummaryJson::from(&summary);
+        compare_against_baseline(base, &current_json)
+    });
+    if let Some(cmp) = &comparison {
+        report.push_str(&render_baseline_scorecard(cmp));
+    }
+
     let stdout = io::stdout();
     let lock = stdout.lock();
     crate::write_report_and_flush(lock, &report)?;
+
+    if fail_on_regression
+        && let Some(cmp) = &comparison
+        && cmp.has_gate_failure()
+    {
+        bail!(
+            "DXIL scan regression gate failed ({} regression(s), {} comparability check(s))",
+            cmp.regressions.len(),
+            cmp.gate_blockers.len()
+        );
+    }
     Ok(())
 }
 
@@ -1176,6 +1501,394 @@ mod tests {
         assert_eq!(legacy.compile_outcomes_unique.stripped_nobc, 0);
         assert_eq!(legacy.compile_outcomes_unique.stripped_nobc_with_priv, 0);
         assert!(legacy.stripped_nobc_shader_models.is_empty());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    fn make_summary_json(
+        compiled_ok: u64,
+        malformed_bitcode: u64,
+        stripped_nobc: u64,
+        max_containers: Option<usize>,
+        spirv_val: SpirvValJson,
+        blockers: Vec<(&str, String, u64)>,
+    ) -> DxilScanSummaryJson {
+        DxilScanSummaryJson {
+            schema_version: 1,
+            truncated: false,
+            max_containers,
+            files_scanned: 1,
+            files_failed_io: 0,
+            decoy_magic_hits: 0,
+            containers_total: compiled_ok + malformed_bitcode + stripped_nobc,
+            containers_unique: compiled_ok + malformed_bitcode + stripped_nobc,
+            duplicates_skipped: 0,
+            container_kinds: ContainerKindsJson {
+                dxil: compiled_ok + malformed_bitcode + stripped_nobc,
+                dxbc_sm45: 0,
+                no_shader_chunk: 0,
+            },
+            compile_outcomes: CompileOutcomesJson {
+                compiled_ok,
+                compiled_failed: 0,
+                malformed_bitcode,
+                skipped_unsupported_header: 0,
+                skipped_root_sig_blocked: 0,
+                stripped_nobc,
+                stripped_nobc_with_priv: 0,
+                skipped_non_dxil: 0,
+            },
+            compile_outcomes_unique: CompileOutcomesJson {
+                compiled_ok,
+                compiled_failed: 0,
+                malformed_bitcode,
+                skipped_unsupported_header: 0,
+                skipped_root_sig_blocked: 0,
+                stripped_nobc,
+                stripped_nobc_with_priv: 0,
+                skipped_non_dxil: 0,
+            },
+            spirv_val,
+            shader_models: Vec::new(),
+            stripped_nobc_shader_models: Vec::new(),
+            unsupported_dxops: Vec::new(),
+            unsupported_dxop_variants: Vec::new(),
+            unsupported_llvm_records: Vec::new(),
+            unsupported_insts: Vec::new(),
+            unsupported_intrinsics: Vec::new(),
+            cfg_failures: Vec::new(),
+            root_sig_issues: Vec::new(),
+            emit_errors: Vec::new(),
+            top_blockers: blockers
+                .into_iter()
+                .map(|(cat, key, unique)| TopBlockerJson {
+                    category: cat.to_string(),
+                    key,
+                    unique,
+                    total: unique,
+                })
+                .collect(),
+        }
+    }
+
+    fn make_spirv_json(
+        requested: bool,
+        available: bool,
+        passed_unique: u64,
+        failed_unique: u64,
+    ) -> SpirvValJson {
+        SpirvValJson {
+            requested,
+            available,
+            passed_unique,
+            failed_unique,
+            skipped_unique: 0,
+            failure_categories: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn baseline_json_parse_validates_schema_and_json() {
+        let base = make_summary_json(
+            10,
+            0,
+            2,
+            None,
+            make_spirv_json(false, false, 0, 0),
+            Vec::new(),
+        );
+        let text = serde_json::to_string(&base).unwrap();
+        let parsed = parse_baseline_json(&text).unwrap();
+        assert_eq!(parsed, base);
+
+        assert!(parse_baseline_json("{not valid json").is_err());
+
+        let mut bad_v2 = base.clone();
+        bad_v2.schema_version = 2;
+        let err = parse_baseline_json(&serde_json::to_string(&bad_v2).unwrap())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("schema_version 2"), "{err}");
+
+        let mut bad_v0 = base;
+        bad_v0.schema_version = 0;
+        let err = parse_baseline_json(&serde_json::to_string(&bad_v0).unwrap())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("schema_version 0"), "{err}");
+
+        // Legacy schema v1 baseline without stripped_nobc* fields still loads cleanly.
+        let legacy_json = r#"{
+            "schema_version": 1,
+            "truncated": false,
+            "max_containers": null,
+            "files_scanned": 1,
+            "files_failed_io": 0,
+            "decoy_magic_hits": 0,
+            "containers_total": 1,
+            "containers_unique": 1,
+            "duplicates_skipped": 0,
+            "container_kinds": { "dxil": 1, "dxbc_sm45": 0, "no_shader_chunk": 0 },
+            "compile_outcomes": {
+                "compiled_ok": 1,
+                "compiled_failed": 0,
+                "malformed_bitcode": 0,
+                "skipped_unsupported_header": 0,
+                "skipped_root_sig_blocked": 0,
+                "skipped_non_dxil": 0
+            },
+            "compile_outcomes_unique": {
+                "compiled_ok": 1,
+                "compiled_failed": 0,
+                "malformed_bitcode": 0,
+                "skipped_unsupported_header": 0,
+                "skipped_root_sig_blocked": 0,
+                "skipped_non_dxil": 0
+            },
+            "spirv_val": {
+                "requested": false,
+                "available": false,
+                "passed_unique": 0,
+                "failed_unique": 0,
+                "skipped_unique": 0,
+                "failure_categories": []
+            },
+            "shader_models": [],
+            "unsupported_dxops": [],
+            "unsupported_dxop_variants": [],
+            "unsupported_llvm_records": [],
+            "unsupported_insts": [],
+            "unsupported_intrinsics": [],
+            "cfg_failures": [],
+            "root_sig_issues": [],
+            "emit_errors": [],
+            "top_blockers": []
+        }"#;
+        let legacy = parse_baseline_json(legacy_json).unwrap();
+        assert_eq!(legacy.compile_outcomes_unique.stripped_nobc, 0);
+        assert_eq!(legacy.compile_outcomes_unique.compiled_ok, 1);
+    }
+
+    #[test]
+    fn baseline_comparison_handles_improvement_and_equal_without_failure() {
+        // Translator compiles 16 more shaders: 11 pass spirv-val, 5 newly fail spirv-val.
+        let base = make_summary_json(
+            30,
+            0,
+            10,
+            None,
+            make_spirv_json(true, true, 27, 3),
+            vec![
+                ("dxop", "derivCoarseX (83)".to_string(), 5),
+                ("cfg", "loop_exit".to_string(), 4),
+            ],
+        );
+        let improved = make_summary_json(
+            46,
+            0,
+            10,
+            None,
+            make_spirv_json(true, true, 38, 8),
+            vec![
+                ("dxop", "derivCoarseX (83)".to_string(), 3),
+                ("cfg", "loop_exit".to_string(), 4),
+            ],
+        );
+        let cmp = compare_against_baseline(&base, &improved);
+        assert!(!cmp.has_gate_failure(), "{cmp:?}");
+        assert!(cmp.regressions.is_empty());
+        assert!(cmp.gate_blockers.is_empty());
+
+        let rendered = render_baseline_scorecard(&cmp);
+        let expected_head = "Scorecard vs Baseline: compiled_ok +16 (30 -> 46), spirv_val_passed +11 (27 -> 38), spirv_val_failed +5 (3 -> 8), malformed 0 (0 -> 0), stripped_nobc 0 (10 -> 10)\n";
+        assert!(rendered.starts_with(expected_head), "{rendered}");
+        assert!(
+            rendered.contains("  [dxop] derivCoarseX (83): -2u (5 -> 3)\n"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("loop_exit"), "{rendered}");
+
+        // Equal run passes cleanly with zero blocker deltas.
+        let eq = compare_against_baseline(&base, &base);
+        assert!(!eq.has_gate_failure());
+        assert!(eq.blocker_deltas.is_empty());
+        let eq_text = render_baseline_scorecard(&eq);
+        assert_eq!(
+            eq_text,
+            "Scorecard vs Baseline: compiled_ok 0 (30 -> 30), spirv_val_passed 0 (27 -> 27), spirv_val_failed 0 (3 -> 3), malformed 0 (0 -> 0), stripped_nobc 0 (10 -> 10)\n"
+        );
+    }
+
+    #[test]
+    fn baseline_comparison_detects_all_regression_conditions() {
+        let spv_ok = make_spirv_json(true, true, 27, 3);
+        let base = make_summary_json(30, 1, 5, None, spv_ok.clone(), Vec::new());
+
+        // compiled_ok drop
+        let drop_ok = make_summary_json(28, 1, 5, None, spv_ok.clone(), Vec::new());
+        let cmp = compare_against_baseline(&base, &drop_ok);
+        assert!(cmp.has_gate_failure());
+        assert_eq!(cmp.regressions.len(), 1);
+        assert!(cmp.regressions[0].contains("compiled_ok dropped: 30 -> 28 (-2)"));
+
+        // malformed_bitcode rise
+        let rise_malformed = make_summary_json(30, 3, 5, None, spv_ok.clone(), Vec::new());
+        let cmp = compare_against_baseline(&base, &rise_malformed);
+        assert!(cmp.has_gate_failure());
+        assert_eq!(cmp.regressions.len(), 1);
+        assert!(cmp.regressions[0].contains("malformed_bitcode increased: 1 -> 3 (+2)"));
+
+        // spirv_val.passed_unique drop
+        let drop_spv = make_summary_json(
+            30,
+            1,
+            5,
+            None,
+            make_spirv_json(true, true, 25, 5),
+            Vec::new(),
+        );
+        let cmp = compare_against_baseline(&base, &drop_spv);
+        assert!(cmp.has_gate_failure());
+        assert_eq!(cmp.regressions.len(), 1);
+        assert!(cmp.regressions[0].contains("spirv_val_passed dropped: 27 -> 25 (-2)"));
+
+        // stripped_nobc changes are display-only (not a regression)
+        let nobc_changed = make_summary_json(30, 1, 99, None, spv_ok.clone(), Vec::new());
+        let cmp = compare_against_baseline(&base, &nobc_changed);
+        assert!(!cmp.has_gate_failure());
+
+        // Missing --spirv-val against validated baseline with passed_unique > 0 fails closed.
+        let no_spv_flag = make_summary_json(
+            30,
+            1,
+            5,
+            None,
+            make_spirv_json(false, false, 0, 0),
+            Vec::new(),
+        );
+        let cmp = compare_against_baseline(&base, &no_spv_flag);
+        assert!(cmp.has_gate_failure());
+        assert!(cmp.regressions.is_empty());
+        assert_eq!(cmp.gate_blockers.len(), 1);
+        assert!(
+            cmp.gate_blockers[0].contains("--spirv-val"),
+            "{:?}",
+            cmp.gate_blockers
+        );
+        let text = render_baseline_scorecard(&cmp);
+        assert!(text.contains("current not requested"), "{text}");
+
+        // --spirv-val requested but unavailable against validated baseline fails closed.
+        let spv_unavail = make_summary_json(
+            30,
+            1,
+            5,
+            None,
+            make_spirv_json(true, false, 0, 0),
+            Vec::new(),
+        );
+        let cmp = compare_against_baseline(&base, &spv_unavail);
+        assert!(cmp.has_gate_failure());
+        assert_eq!(cmp.gate_blockers.len(), 1);
+        assert!(
+            render_baseline_scorecard(&cmp).contains("current unavailable"),
+            "{}",
+            render_baseline_scorecard(&cmp)
+        );
+
+        // Missing --spirv-val against validated baseline with passed_unique == 0 does not fail.
+        let base_zero_spv = make_summary_json(
+            30,
+            1,
+            5,
+            None,
+            make_spirv_json(true, true, 0, 30),
+            Vec::new(),
+        );
+        let cmp = compare_against_baseline(&base_zero_spv, &no_spv_flag);
+        assert!(!cmp.has_gate_failure(), "{cmp:?}");
+
+        // Baseline without spirv-val requested -> NotApplicable, never fails SPIR-V gate.
+        let base_no_spv = make_summary_json(
+            30,
+            1,
+            5,
+            None,
+            make_spirv_json(false, false, 0, 0),
+            Vec::new(),
+        );
+        let cmp = compare_against_baseline(&base_no_spv, &no_spv_flag);
+        assert!(!cmp.has_gate_failure());
+        assert_eq!(cmp.spirv_val, SpirvComparison::NotApplicable);
+        assert!(render_baseline_scorecard(&cmp).contains("spirv_val n/a"));
+
+        // max_containers mismatch fails closed as incomparable.
+        let capped = make_summary_json(30, 1, 5, Some(100), spv_ok, Vec::new());
+        let cmp = compare_against_baseline(&base, &capped);
+        assert!(cmp.has_gate_failure());
+        assert_eq!(cmp.gate_blockers.len(), 1);
+        let text = render_baseline_scorecard(&cmp);
+        assert!(text.contains("max_containers differs"), "{text}");
+    }
+
+    #[test]
+    fn blocker_deltas_are_deterministic_sorted_and_capped() {
+        let base_blockers: Vec<(&str, String, u64)> =
+            (0..12).map(|i| ("dxop", format!("op_{i:02}"), i)).collect();
+        let cur_blockers: Vec<(&str, String, u64)> = (0..12)
+            .map(|i| ("dxop", format!("op_{i:02}"), i + i + 1))
+            .collect();
+        let no_spv = make_spirv_json(false, false, 0, 0);
+        let base = make_summary_json(10, 0, 0, None, no_spv.clone(), base_blockers);
+        let cur = make_summary_json(10, 0, 0, None, no_spv, cur_blockers);
+        let cmp = compare_against_baseline(&base, &cur);
+        assert_eq!(cmp.blocker_deltas.len(), MAX_BLOCKER_DELTAS);
+        // Biggest diff is op_11 (+12), smallest included is op_02 (+3).
+        assert_eq!(cmp.blocker_deltas[0].key, "op_11");
+        assert_eq!(cmp.blocker_deltas[0].signed_diff(), 12);
+        assert_eq!(cmp.blocker_deltas[9].key, "op_02");
+        assert_eq!(cmp.blocker_deltas[9].signed_diff(), 3);
+    }
+
+    #[test]
+    fn run_dxil_scan_cli_gates_on_baseline_and_fails_fast_on_bad_file() {
+        let tmp = std::env::temp_dir().join(format!(
+            "nyxia-dxil-scan-gate-e2e-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let valid = build_minimal_valid_cs_dxbc();
+        let bin_path = tmp.join("corpus.bin");
+        fs::write(&bin_path, &valid).unwrap();
+
+        // Missing baseline file fails fast.
+        let missing = tmp.join("missing.json");
+        assert!(run_dxil_scan_cli(&bin_path, false, None, None, Some(&missing), false).is_err());
+
+        // Save real baseline.
+        let base_path = tmp.join("baseline.json");
+        run_dxil_scan_cli(&bin_path, false, None, Some(&base_path), None, false).unwrap();
+
+        // Equal run passes with --fail-on-regression.
+        run_dxil_scan_cli(&bin_path, false, None, None, Some(&base_path), true).unwrap();
+
+        // Regressed baseline fails with --fail-on-regression and passes without it.
+        let mut reg_base: DxilScanSummaryJson =
+            serde_json::from_str(&fs::read_to_string(&base_path).unwrap()).unwrap();
+        reg_base.compile_outcomes_unique.compiled_ok = 99;
+        let reg_path = tmp.join("regressed_base.json");
+        fs::write(&reg_path, serde_json::to_string(&reg_base).unwrap()).unwrap();
+
+        assert!(run_dxil_scan_cli(&bin_path, false, None, None, Some(&reg_path), false).is_ok());
+        assert!(run_dxil_scan_cli(&bin_path, false, None, None, Some(&reg_path), true).is_err());
+
+        // Unsupported schema version fails fast even without --fail-on-regression.
+        reg_base.schema_version = 99;
+        let bad_schema = tmp.join("bad_schema.json");
+        fs::write(&bad_schema, serde_json::to_string(&reg_base).unwrap()).unwrap();
+        assert!(run_dxil_scan_cli(&bin_path, false, None, None, Some(&bad_schema), false).is_err());
 
         let _ = fs::remove_dir_all(&tmp);
     }
