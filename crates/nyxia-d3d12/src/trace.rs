@@ -13,25 +13,26 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use crate::com::{
     DXGI_ERROR_DEVICE_REMOVED, E_FAIL, E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, E_OUTOFMEMORY,
     E_POINTER, GUID, HRESULT, IID_ID3D12_XBOX_GRAPHICS_COMMAND_LIST, IID_ID3D12COMMAND_ALLOCATOR,
-    IID_ID3D12COMMAND_LIST, IID_ID3D12COMMAND_QUEUE, IID_ID3D12DESCRIPTOR_HEAP, IID_ID3D12DEVICE,
-    IID_ID3D12DEVICE_CHILD, IID_ID3D12DEVICE1, IID_ID3D12DEVICE2, IID_ID3D12DEVICE3,
-    IID_ID3D12DEVICE4, IID_ID3D12DEVICE5, IID_ID3D12DEVICE6, IID_ID3D12DEVICE7, IID_ID3D12DEVICE8,
-    IID_ID3D12DEVICE9, IID_ID3D12DEVICE10, IID_ID3D12DEVICE11, IID_ID3D12FENCE,
-    IID_ID3D12GRAPHICS_COMMAND_LIST, IID_ID3D12HEAP, IID_ID3D12OBJECT, IID_ID3D12PAGEABLE,
-    IID_ID3D12PIPELINE_STATE, IID_ID3D12RESOURCE, IID_ID3D12ROOT_SIGNATURE,
-    IID_ID3D12SHADER_CACHE_SESSION, IID_ID3DBLOB, IID_IDXGI_ADAPTER, IID_IDXGI_ADAPTER1,
-    IID_IDXGI_DEVICE_SUB_OBJECT, IID_IDXGI_FACTORY, IID_IDXGI_FACTORY1, IID_IDXGI_FACTORY2,
-    IID_IDXGI_FACTORY3, IID_IDXGI_FACTORY4, IID_IDXGI_OBJECT, IID_IDXGI_SWAP_CHAIN,
-    IID_IDXGI_SWAP_CHAIN1, IID_IDXGI_SWAP_CHAIN2, IID_IDXGI_SWAP_CHAIN3, IID_IUNKNOWN, S_FALSE,
-    S_OK,
+    IID_ID3D12COMMAND_LIST, IID_ID3D12COMMAND_QUEUE, IID_ID3D12COMMAND_SIGNATURE,
+    IID_ID3D12DESCRIPTOR_HEAP, IID_ID3D12DEVICE, IID_ID3D12DEVICE_CHILD, IID_ID3D12DEVICE1,
+    IID_ID3D12DEVICE2, IID_ID3D12DEVICE3, IID_ID3D12DEVICE4, IID_ID3D12DEVICE5, IID_ID3D12DEVICE6,
+    IID_ID3D12DEVICE7, IID_ID3D12DEVICE8, IID_ID3D12DEVICE9, IID_ID3D12DEVICE10,
+    IID_ID3D12DEVICE11, IID_ID3D12FENCE, IID_ID3D12GRAPHICS_COMMAND_LIST, IID_ID3D12HEAP,
+    IID_ID3D12OBJECT, IID_ID3D12PAGEABLE, IID_ID3D12PIPELINE_STATE, IID_ID3D12QUERY_HEAP,
+    IID_ID3D12RESOURCE, IID_ID3D12ROOT_SIGNATURE, IID_ID3D12SHADER_CACHE_SESSION, IID_ID3DBLOB,
+    IID_IDXGI_ADAPTER, IID_IDXGI_ADAPTER1, IID_IDXGI_DEVICE_SUB_OBJECT, IID_IDXGI_FACTORY,
+    IID_IDXGI_FACTORY1, IID_IDXGI_FACTORY2, IID_IDXGI_FACTORY3, IID_IDXGI_FACTORY4,
+    IID_IDXGI_OBJECT, IID_IDXGI_SWAP_CHAIN, IID_IDXGI_SWAP_CHAIN1, IID_IDXGI_SWAP_CHAIN2,
+    IID_IDXGI_SWAP_CHAIN3, IID_IUNKNOWN, S_FALSE, S_OK,
 };
 use crate::dxgi::DXGI_ERROR_NOT_FOUND;
 use crate::exports::GuestVirtualAllocation;
 use crate::types::{
     D3D12_BARRIER_LAYOUT, D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_QUEUE_DESC,
-    D3D12_COMPUTE_PIPELINE_STATE_DESC, D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_DESCRIPTOR_HEAP_DESC,
-    D3D12_GPU_DESCRIPTOR_HANDLE, D3D12_HEAP_DESC, D3D12_HEAP_FLAGS, D3D12_HEAP_PROPERTIES,
-    D3D12_RESOURCE_DESC, D3D12_SAMPLER_DESC2, D3D12_SHADER_CACHE_SESSION_DESC,
+    D3D12_COMMAND_SIGNATURE_DESC, D3D12_COMPUTE_PIPELINE_STATE_DESC, D3D12_CPU_DESCRIPTOR_HANDLE,
+    D3D12_DESCRIPTOR_HEAP_DESC, D3D12_GPU_DESCRIPTOR_HANDLE, D3D12_HEAP_DESC, D3D12_HEAP_FLAGS,
+    D3D12_HEAP_PROPERTIES, D3D12_QUERY_HEAP_DESC, D3D12_RESOURCE_DESC, D3D12_SAMPLER_DESC2,
+    D3D12_SHADER_CACHE_SESSION_DESC,
 };
 
 /// Number of public `ID3D12Device11` vtable slots (0..=79).
@@ -121,10 +122,12 @@ pub fn iid_name(iid: &GUID) -> Option<&'static str> {
         IID_ID3D12COMMAND_LIST => "ID3D12CommandList",
         IID_ID3D12GRAPHICS_COMMAND_LIST => "ID3D12GraphicsCommandList",
         IID_ID3D12COMMAND_QUEUE => "ID3D12CommandQueue",
+        IID_ID3D12COMMAND_SIGNATURE => "ID3D12CommandSignature",
         IID_ID3D12FENCE => "ID3D12Fence",
         IID_ID3D12ROOT_SIGNATURE => "ID3D12RootSignature",
         IID_ID3D12PIPELINE_STATE => "ID3D12PipelineState",
         IID_ID3D12HEAP => "ID3D12Heap",
+        IID_ID3D12QUERY_HEAP => "ID3D12QueryHeap",
         IID_ID3D12SHADER_CACHE_SESSION => "ID3D12ShaderCacheSession",
         IID_ID3D12_XBOX_GRAPHICS_COMMAND_LIST => "ID3D12GraphicsCommandListX",
         IID_ID3DBLOB => "ID3DBlob",
@@ -326,6 +329,96 @@ pub fn trace_create_shader_cache_session(
     eprintln!(
         "{}",
         format_create_shader_cache_session_trace(this, desc, riid, hr)
+    );
+}
+
+/// Format one `CreateQueryHeap` (slot 39) trace line.
+#[must_use]
+pub fn format_create_query_heap_trace(
+    this: *mut c_void,
+    desc: Option<D3D12_QUERY_HEAP_DESC>,
+    riid: Option<GUID>,
+    hr: HRESULT,
+) -> String {
+    let desc_desc = match desc {
+        Some(d) => format!(
+            "desc={{type={}, count={}, nodeMask={:#x}}}",
+            d.ty, d.count, d.node_mask
+        ),
+        None => "desc=none".to_string(),
+    };
+    let riid_desc = match riid {
+        Some(guid) => format!("riid={}", format_iid(Some(&guid))),
+        None => "riid=null".to_string(),
+    };
+    format!(
+        "[nyxia-d3d12] CreateQueryHeap(slot=39, this={this:p}, {desc_desc}, {riid_desc}) -> hr={}",
+        format_hr(hr)
+    )
+}
+
+/// Emit one `CreateQueryHeap` (slot 39) trace line (capped at 64 per process).
+pub fn trace_create_query_heap(
+    this: *mut c_void,
+    desc: Option<D3D12_QUERY_HEAP_DESC>,
+    riid: Option<GUID>,
+    hr: HRESULT,
+) {
+    if !d3d12_trace_enabled() {
+        return;
+    }
+    static EMITTED: AtomicU32 = AtomicU32::new(0);
+    if EMITTED.fetch_add(1, Ordering::Relaxed) >= 64 {
+        return;
+    }
+    eprintln!("{}", format_create_query_heap_trace(this, desc, riid, hr));
+}
+
+/// Format one `CreateCommandSignature` (slot 41) trace line.
+#[must_use]
+pub fn format_create_command_signature_trace(
+    this: *mut c_void,
+    desc: Option<D3D12_COMMAND_SIGNATURE_DESC>,
+    root_sig_present: bool,
+    riid: Option<GUID>,
+    hr: HRESULT,
+) -> String {
+    let desc_desc = match desc {
+        Some(d) => format!(
+            "desc={{byteStride={}, numArgs={}, nodeMask={:#x}}}",
+            d.byte_stride, d.num_argument_descs, d.node_mask
+        ),
+        None => "desc=none".to_string(),
+    };
+    let riid_desc = match riid {
+        Some(guid) => format!("riid={}", format_iid(Some(&guid))),
+        None => "riid=null".to_string(),
+    };
+    format!(
+        "[nyxia-d3d12] CreateCommandSignature(slot=41, this={this:p}, {desc_desc}, rootSig={}, {riid_desc}) -> hr={}",
+        if root_sig_present { "present" } else { "null" },
+        format_hr(hr)
+    )
+}
+
+/// Emit one `CreateCommandSignature` (slot 41) trace line (capped at 64 per process).
+pub fn trace_create_command_signature(
+    this: *mut c_void,
+    desc: Option<D3D12_COMMAND_SIGNATURE_DESC>,
+    root_sig_present: bool,
+    riid: Option<GUID>,
+    hr: HRESULT,
+) {
+    if !d3d12_trace_enabled() {
+        return;
+    }
+    static EMITTED: AtomicU32 = AtomicU32::new(0);
+    if EMITTED.fetch_add(1, Ordering::Relaxed) >= 64 {
+        return;
+    }
+    eprintln!(
+        "{}",
+        format_create_command_signature_trace(this, desc, root_sig_present, riid, hr)
     );
 }
 

@@ -1,7 +1,9 @@
 //! `ID3D12RootSignature` COM object and clean-room `NYRS` root signature serialization.
 
+use std::collections::HashSet;
 use std::ffi::c_void;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use gantry_host_api::descriptor::{
     AddressMode, BorderColor, CompareOp, DescriptorKind, Filter, SamplerDesc,
@@ -553,12 +555,56 @@ pub struct RootSignatureState {
     pub parameters: Vec<RootParamMeta>,
     /// Static sampler metadata.
     pub static_samplers: Vec<StaticSampler>,
+    com_this: AtomicUsize,
 }
 
 impl Drop for RootSignatureState {
     fn drop(&mut self) {
+        let this = self.com_this.load(Ordering::Acquire);
+        if this != 0 {
+            unregister_live_root_signature(this);
+        }
         self.host.destroy_root_signature(self.id);
     }
+}
+
+static ACTIVE_ROOT_SIGNATURES: OnceLock<RwLock<HashSet<usize>>> = OnceLock::new();
+
+fn active_root_signatures() -> &'static RwLock<HashSet<usize>> {
+    ACTIVE_ROOT_SIGNATURES.get_or_init(|| RwLock::new(HashSet::new()))
+}
+
+fn register_live_root_signature(this: usize) {
+    if this == 0 {
+        return;
+    }
+    active_root_signatures()
+        .write()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(this);
+}
+
+fn unregister_live_root_signature(this: usize) {
+    if this == 0 {
+        return;
+    }
+    active_root_signatures()
+        .write()
+        .unwrap_or_else(|p| p.into_inner())
+        .remove(&this);
+}
+
+/// Return `true` when `this` matches a live registered `ID3D12RootSignature`.
+#[must_use]
+pub fn is_live_root_signature(this: *const c_void) -> bool {
+    let key = this as usize;
+    if key == 0 {
+        return false;
+    }
+    active_root_signatures()
+        .read()
+        .unwrap_or_else(|p| p.into_inner())
+        .contains(&key)
 }
 
 impl ComImpl for RootSignatureState {
@@ -588,15 +634,20 @@ pub fn new_root_signature(
     parameters: Vec<RootParamMeta>,
     static_samplers: Vec<StaticSampler>,
 ) -> ComPtr<ID3D12RootSignature> {
-    ComObject::new(
+    let rs = ComObject::new(
         &ROOT_SIG_VTBL,
         RootSignatureState {
             host,
             id,
             parameters,
             static_samplers,
+            com_this: AtomicUsize::new(0),
         },
-    )
+    );
+    let this = rs.as_void_ptr() as usize;
+    rs.state.com_this.store(this, Ordering::Release);
+    register_live_root_signature(this);
+    rs
 }
 
 unsafe extern "win64" fn stub_get_private_data(

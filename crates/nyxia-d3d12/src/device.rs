@@ -32,20 +32,22 @@ use crate::com::{
     IID_ID3D12DEVICE11, IID_ID3D12GRAPHICS_COMMAND_LIST, IID_ID3D12OBJECT, IUnknownVtbl, S_FALSE,
     S_OK, unknown_vtbl,
 };
+use crate::command_signature::{
+    new_command_signature, parse_and_validate_desc as parse_command_signature_desc,
+};
 use crate::device_registry;
 use crate::device_stubs::{
     dev_add_to_state_object, dev_check_driver_matching_identifier, dev_create_command_list1,
-    dev_create_command_queue1, dev_create_command_signature, dev_create_committed_resource1,
-    dev_create_lifetime_tracker, dev_create_meta_command, dev_create_pipeline_library,
-    dev_create_protected_resource_session, dev_create_protected_resource_session1,
-    dev_create_query_heap, dev_create_reserved_resource, dev_create_reserved_resource1,
-    dev_create_sampler_feedback_unordered_access_view, dev_create_shared_handle,
-    dev_create_state_object, dev_enqueue_make_resident, dev_enumerate_meta_command_parameters,
-    dev_enumerate_meta_commands, dev_evict, dev_get_adapter_luid, dev_get_copyable_footprints1,
-    dev_get_custom_heap_properties, dev_get_device_removed_reason,
-    dev_get_raytracing_acceleration_structure_prebuild_info, dev_get_resource_allocation_info1,
-    dev_get_resource_allocation_info2, dev_get_resource_tiling, dev_make_resident,
-    dev_open_existing_heap_from_file_mapping, dev_open_shared_handle,
+    dev_create_command_queue1, dev_create_committed_resource1, dev_create_lifetime_tracker,
+    dev_create_meta_command, dev_create_pipeline_library, dev_create_protected_resource_session,
+    dev_create_protected_resource_session1, dev_create_reserved_resource,
+    dev_create_reserved_resource1, dev_create_sampler_feedback_unordered_access_view,
+    dev_create_shared_handle, dev_create_state_object, dev_enqueue_make_resident,
+    dev_enumerate_meta_command_parameters, dev_enumerate_meta_commands, dev_evict,
+    dev_get_adapter_luid, dev_get_copyable_footprints1, dev_get_custom_heap_properties,
+    dev_get_device_removed_reason, dev_get_raytracing_acceleration_structure_prebuild_info,
+    dev_get_resource_allocation_info1, dev_get_resource_allocation_info2, dev_get_resource_tiling,
+    dev_make_resident, dev_open_existing_heap_from_file_mapping, dev_open_shared_handle,
     dev_open_shared_handle_by_name, dev_remove_device, dev_set_background_processing_mode,
     dev_set_event_on_multiple_fence_completion, dev_set_residency_priority,
     dev_set_stable_power_state, dev_shader_cache_control,
@@ -67,6 +69,7 @@ use crate::placement::{
     DescriptorPlacementExtension, classify_placement_extension, read_placement_extension,
     validate_placement_range,
 };
+use crate::query_heap::{new_query_heap, validate_query_heap_desc};
 use crate::queue::new_command_queue;
 use crate::resource::{
     GuestAllocation, ID3D12Resource, ResourceHandle, UploadTracker, new_reserved_resource,
@@ -79,7 +82,8 @@ use crate::trace::{
     PsoDiagEvent, PsoFailureCategory, PsoTraceStage, classify_host_pipeline_error,
     classify_shader_bridge_error, d3d12_trace_enabled, next_pso_ordinal,
     record_successful_compute_pso, record_successful_graphics_pso,
-    snapshot_gpu_execution_milestones, trace_create_descriptor_heap, trace_create_pipeline_state,
+    snapshot_gpu_execution_milestones, trace_create_command_signature,
+    trace_create_descriptor_heap, trace_create_pipeline_state, trace_create_query_heap,
     trace_create_reserved_resource2, trace_create_sampler2, trace_create_shader_cache_session,
     trace_device_slot, trace_open_existing_heap_from_address, trace_pso_diag,
     trace_xbox_create_command_list, trace_xbox_create_command_queue,
@@ -91,8 +95,9 @@ use crate::types::{
     D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_12_2, D3D_ROOT_SIGNATURE_VERSION_1_1,
     D3D_SHADER_MODEL_6_6, D3D12_APPEND_ALIGNED_ELEMENT, D3D12_BARRIER_LAYOUT,
     D3D12_BARRIER_LAYOUT_UNDEFINED, D3D12_BLEND_DESC, D3D12_CACHED_PIPELINE_STATE,
-    D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_QUEUE_DESC, D3D12_COMPUTE_PIPELINE_STATE_DESC,
-    D3D12_CONSTANT_BUFFER_VIEW_DESC, D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
+    D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_QUEUE_DESC, D3D12_COMMAND_SIGNATURE_DESC,
+    D3D12_COMPUTE_PIPELINE_STATE_DESC, D3D12_CONSTANT_BUFFER_VIEW_DESC,
+    D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
     D3D12_CPU_PAGE_PROPERTY_WRITE_BACK, D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT,
     D3D12_DEPTH_STENCIL_DESC, D3D12_DEPTH_STENCIL_DESC1, D3D12_DEPTH_STENCIL_VIEW_DESC,
     D3D12_DESCRIPTOR_HEAP_DESC, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
@@ -159,14 +164,14 @@ use crate::types::{
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_PRIMITIVE_TOPOLOGY_TYPE,
     D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE, D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH,
     D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT, D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
-    D3D12_RASTERIZER_DESC, D3D12_RENDER_TARGET_VIEW_DESC, D3D12_RESOURCE_ALLOCATION_INFO,
-    D3D12_RESOURCE_DESC, D3D12_RESOURCE_DESC1, D3D12_RESOURCE_DIMENSION_BUFFER,
-    D3D12_RESOURCE_DIMENSION_TEXTURE1D, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-    D3D12_RESOURCE_DIMENSION_TEXTURE3D, D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER,
-    D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
-    D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-    D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE, D3D12_RESOURCE_FLAG_NONE,
-    D3D12_RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE,
+    D3D12_QUERY_HEAP_DESC, D3D12_RASTERIZER_DESC, D3D12_RENDER_TARGET_VIEW_DESC,
+    D3D12_RESOURCE_ALLOCATION_INFO, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DESC1,
+    D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_DIMENSION_TEXTURE1D,
+    D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+    D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+    D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS,
+    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE,
+    D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE,
     D3D12_RESOURCE_FLAG_VIDEO_DECODE_REFERENCE_ONLY,
     D3D12_RESOURCE_FLAG_VIDEO_ENCODE_REFERENCE_ONLY, D3D12_RESOURCE_FLAGS, D3D12_RESOURCE_STATES,
     D3D12_RT_FORMAT_ARRAY, D3D12_SAMPLER_DESC, D3D12_SAMPLER_DESC2, D3D12_SHADER_BYTECODE,
@@ -480,14 +485,24 @@ pub struct ID3D12DeviceVtbl {
         *mut u64,
         *mut u64,
     ),
-    /// `ID3D12Device::CreateQueryHeap` (slot 39, `E_NOTIMPL` stub).
-    pub create_query_heap: unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> HRESULT,
+    /// `ID3D12Device::CreateQueryHeap` (slot 39).
+    pub create_query_heap: unsafe extern "win64" fn(
+        *mut c_void,
+        *const D3D12_QUERY_HEAP_DESC,
+        *const GUID,
+        *mut *mut c_void,
+    ) -> HRESULT,
     /// `ID3D12Device::SetStablePowerState` (slot 40, `E_NOTIMPL` stub).
     pub set_stable_power_state:
         unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> HRESULT,
-    /// `ID3D12Device::CreateCommandSignature` (slot 41, `E_NOTIMPL` stub).
-    pub create_command_signature:
-        unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> HRESULT,
+    /// `ID3D12Device::CreateCommandSignature` (slot 41).
+    pub create_command_signature: unsafe extern "win64" fn(
+        *mut c_void,
+        *const D3D12_COMMAND_SIGNATURE_DESC,
+        *mut c_void,
+        *const GUID,
+        *mut *mut c_void,
+    ) -> HRESULT,
     /// `ID3D12Device::GetResourceTiling` (slot 42, void no-op).
     pub get_resource_tiling: unsafe extern "win64" fn(
         *mut c_void,
@@ -4661,6 +4676,102 @@ unsafe extern "win64" fn dev_create_fence(
         dev.state.event_signaler.clone(),
     );
     return_com_interface(fence, riid, pp_fence)
+}
+
+/// `ID3D12Device::CreateQueryHeap` (slot 39).
+unsafe extern "win64" fn dev_create_query_heap(
+    this: *mut c_void,
+    p_desc: *const D3D12_QUERY_HEAP_DESC,
+    riid: *const GUID,
+    ppv_heap: *mut *mut c_void,
+) -> HRESULT {
+    trace_device_slot(39, "CreateQueryHeap", this);
+    if ppv_heap.is_null() {
+        trace_create_query_heap(this, None, None, E_POINTER);
+        return E_POINTER;
+    }
+    // SAFETY: `ppv_heap` was checked non-null.
+    unsafe { *ppv_heap = std::ptr::null_mut() };
+    if !is_active_device(this) {
+        trace_create_query_heap(this, None, None, E_INVALIDARG);
+        return E_INVALIDARG;
+    }
+    if p_desc.is_null() || riid.is_null() {
+        trace_create_query_heap(this, None, None, E_INVALIDARG);
+        return E_INVALIDARG;
+    }
+    // SAFETY: `riid` was checked non-null; `read_unaligned` handles arbitrary alignment.
+    let iid = unsafe { riid.read_unaligned() };
+    // SAFETY: `p_desc` was checked non-null.
+    let desc = match unsafe { validate_query_heap_desc(p_desc) } {
+        Ok(d) => d,
+        Err(hr) => {
+            trace_create_query_heap(this, None, Some(iid), hr);
+            return hr;
+        }
+    };
+    // SAFETY: `is_active_device(this)` confirmed `this` is a live `ID3D12Device`.
+    let Some(dev_ptr) = (unsafe { ComPtr::from_raw_addref(this as *mut ID3D12Device) }) else {
+        trace_create_query_heap(this, Some(desc), Some(iid), E_INVALIDARG);
+        return E_INVALIDARG;
+    };
+    let heap = new_query_heap(dev_ptr, desc);
+    let hr = return_com_interface(heap, &iid, ppv_heap);
+    trace_create_query_heap(this, Some(desc), Some(iid), hr);
+    hr
+}
+
+/// `ID3D12Device::CreateCommandSignature` (slot 41).
+unsafe extern "win64" fn dev_create_command_signature(
+    this: *mut c_void,
+    p_desc: *const D3D12_COMMAND_SIGNATURE_DESC,
+    p_root_signature: *mut c_void,
+    riid: *const GUID,
+    ppv_command_signature: *mut *mut c_void,
+) -> HRESULT {
+    trace_device_slot(41, "CreateCommandSignature", this);
+    let root_sig_present = !p_root_signature.is_null();
+    if ppv_command_signature.is_null() {
+        trace_create_command_signature(this, None, root_sig_present, None, E_POINTER);
+        return E_POINTER;
+    }
+    // SAFETY: `ppv_command_signature` was checked non-null.
+    unsafe { *ppv_command_signature = std::ptr::null_mut() };
+    if !is_active_device(this) {
+        trace_create_command_signature(this, None, root_sig_present, None, E_INVALIDARG);
+        return E_INVALIDARG;
+    }
+    if p_desc.is_null() || riid.is_null() {
+        trace_create_command_signature(this, None, root_sig_present, None, E_INVALIDARG);
+        return E_INVALIDARG;
+    }
+    // SAFETY: `riid` was checked non-null; `read_unaligned` handles arbitrary alignment.
+    let iid = unsafe { riid.read_unaligned() };
+    // SAFETY: `p_desc` was checked non-null; caller guarantees valid argument slice and optional
+    // root signature pointer when non-null.
+    let (raw_desc, validated) =
+        match unsafe { parse_command_signature_desc(p_desc, p_root_signature) } {
+            Ok(parsed) => parsed,
+            Err(hr) => {
+                trace_create_command_signature(this, None, root_sig_present, Some(iid), hr);
+                return hr;
+            }
+        };
+    // SAFETY: `is_active_device(this)` confirmed `this` is a live `ID3D12Device`.
+    let Some(dev_ptr) = (unsafe { ComPtr::from_raw_addref(this as *mut ID3D12Device) }) else {
+        trace_create_command_signature(
+            this,
+            Some(raw_desc),
+            root_sig_present,
+            Some(iid),
+            E_INVALIDARG,
+        );
+        return E_INVALIDARG;
+    };
+    let sig = new_command_signature(dev_ptr, validated);
+    let hr = return_com_interface(sig, &iid, ppv_command_signature);
+    trace_create_command_signature(this, Some(raw_desc), root_sig_present, Some(iid), hr);
+    hr
 }
 
 unsafe extern "win64" fn dev_create_heap(

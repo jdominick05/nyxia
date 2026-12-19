@@ -290,6 +290,22 @@ pub const IID_ID3D12HEAP: GUID = GUID::new(
     [0x90, 0xee, 0x98, 0x84, 0x26, 0x5e, 0x8d, 0xf3],
 );
 
+/// `IID_ID3D12QueryHeap` (`{0d9658ae-ed45-469e-a61d-970ec583cab4}`).
+pub const IID_ID3D12QUERY_HEAP: GUID = GUID::new(
+    0x0d96_58ae,
+    0xed45,
+    0x469e,
+    [0xa6, 0x1d, 0x97, 0x0e, 0xc5, 0x83, 0xca, 0xb4],
+);
+
+/// `IID_ID3D12CommandSignature` (`{c36a797c-ec80-4f0a-8985-a7b2475082d1}`).
+pub const IID_ID3D12COMMAND_SIGNATURE: GUID = GUID::new(
+    0xc36a_797c,
+    0xec80,
+    0x4f0a,
+    [0x89, 0x85, 0xa7, 0xb2, 0x47, 0x50, 0x82, 0xd1],
+);
+
 /// `IID_ID3D12ShaderCacheSession` (`{28e2495d-0f64-4ae4-a6ec-129255dc49a8}`).
 pub const IID_ID3D12SHADER_CACHE_SESSION: GUID = GUID::new(
     0x28e2_495d,
@@ -461,6 +477,9 @@ impl_com_vtable!(
     crate::allocator::ID3D12CommandAllocatorVtbl,
     crate::blob::ID3DBlobVtbl,
     crate::cmdlist::ID3D12GraphicsCommandListVtbl,
+    // SAFETY: `#[repr(C)]`, `align_of == align_of::<usize>()`, size `8 * 8 = 64`, and all 8
+    // elements are `extern "win64"` function pointers (with nested `IUnknownVtbl`).
+    crate::command_signature::ID3D12CommandSignatureVtbl,
     crate::device::ID3D12DeviceVtbl,
     crate::dxgi::IDXGIAdapter1Vtbl,
     crate::dxgi::IDXGIFactory4Vtbl,
@@ -469,6 +488,9 @@ impl_com_vtable!(
     crate::heap::ID3D12DescriptorHeapVtbl,
     crate::heap::ID3D12HeapVtbl,
     crate::pipeline::ID3D12PipelineStateVtbl,
+    // SAFETY: `#[repr(C)]`, `align_of == align_of::<usize>()`, size `8 * 8 = 64`, and all 8
+    // elements are `extern "win64"` function pointers (with nested `IUnknownVtbl`).
+    crate::query_heap::ID3D12QueryHeapVtbl,
     crate::queue::ID3D12CommandQueueVtbl,
     crate::resource::ID3D12ResourceVtbl,
     crate::root_sig::ID3D12RootSignatureVtbl,
