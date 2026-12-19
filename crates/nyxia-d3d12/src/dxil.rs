@@ -53,6 +53,7 @@ const CST_CODE_SETTYPE: u64 = 1;
 const CST_CODE_NULL: u64 = 2;
 const CST_CODE_UNDEF: u64 = 3;
 const CST_CODE_INTEGER: u64 = 4;
+const CST_CODE_WIDE_INTEGER: u64 = 5;
 const CST_CODE_FLOAT: u64 = 6;
 const CST_CODE_AGGREGATE: u64 = 7;
 const CST_CODE_CE_GEP: u64 = 12;
@@ -224,6 +225,9 @@ const OP_S_REM: u16 = 139;
 const OP_F_REM: u16 = 140;
 const OP_DOT: u16 = 148;
 const OP_I_ADD_CARRY: u16 = 149;
+const OP_I_SUB_BORROW: u16 = 150;
+const OP_LOGICAL_OR: u16 = 166;
+const OP_LOGICAL_AND: u16 = 167;
 const OP_SELECT: u16 = 169;
 const OP_I_EQUAL: u16 = 170;
 const OP_I_NOT_EQUAL: u16 = 171;
@@ -568,6 +572,8 @@ impl<'a> BitReader<'a> {
 fn decode_sign_rotated(v: u64) -> i64 {
     if (v & 1) == 0 {
         (v >> 1) as i64
+    } else if v == 1 {
+        i64::MIN
     } else {
         -((v >> 1) as i64)
     }
@@ -1255,6 +1261,24 @@ pub fn parse_dxil_bitcode(
                                 CST_CODE_INTEGER => {
                                     let v = decode_sign_rotated(ops.first().copied().unwrap_or(0));
                                     LlvmConst::Int(cur_const_ty, v)
+                                }
+                                CST_CODE_WIDE_INTEGER => {
+                                    if ops.is_empty() {
+                                        return Err(ShaderBridgeError::Malformed(
+                                            "truncated DXIL WIDE_INTEGER constant",
+                                        ));
+                                    } else if ops.len() == 1
+                                        && matches!(
+                                            types.get(cur_const_ty),
+                                            Some(LlvmType::Integer(w)) if *w <= 64
+                                        )
+                                    {
+                                        LlvmConst::Int(cur_const_ty, decode_sign_rotated(ops[0]))
+                                    } else {
+                                        return Err(ShaderBridgeError::UnsupportedDxil(
+                                            "unsupported wide integer constant in DXIL",
+                                        ));
+                                    }
                                 }
                                 CST_CODE_FLOAT => {
                                     let bits = ops.first().copied().unwrap_or(0) as u32;
@@ -4529,7 +4553,6 @@ fn emit_dxil_spirv(
     let ptr_psb_v4f32 = b.alloc();
     let ptr_psb_u32 = b.alloc();
     let ptr_psb_f32 = b.alloc();
-    let ty_carry_struct = b.alloc();
     if use_psb64 {
         SpvBuilder::emit(
             &mut b.types_consts,
@@ -4551,12 +4574,33 @@ fn emit_dxil_spirv(
             OP_TYPE_POINTER,
             &[ptr_psb_f32, SC_PHYSICAL_STORAGE_BUFFER, ty_f32],
         );
-        SpvBuilder::emit(
-            &mut b.types_consts,
-            OP_TYPE_STRUCT,
-            &[ty_carry_struct, ty_u32, ty_u32],
-        );
     }
+    let ty_carry_struct: std::cell::Cell<Option<u32>> = std::cell::Cell::new(None);
+    let ensure_carry_struct = |b: &mut SpvBuilder| -> u32 {
+        if let Some(id) = ty_carry_struct.get() {
+            return id;
+        }
+        let id = b.alloc();
+        SpvBuilder::emit(&mut b.types_consts, OP_TYPE_STRUCT, &[id, ty_u32, ty_u32]);
+        ty_carry_struct.set(Some(id));
+        id
+    };
+    let split_u64 = |b: &mut SpvBuilder, v2_id: u32| -> (u32, u32) {
+        let lo = b.alloc();
+        SpvBuilder::emit(&mut b.body, OP_COMPOSITE_EXTRACT, &[ty_u32, lo, v2_id, 0]);
+        let hi = b.alloc();
+        SpvBuilder::emit(&mut b.body, OP_COMPOSITE_EXTRACT, &[ty_u32, hi, v2_id, 1]);
+        (lo, hi)
+    };
+    let pack_u64 = |b: &mut SpvBuilder, lo: u32, hi: u32| -> u32 {
+        let out = b.alloc();
+        SpvBuilder::emit(
+            &mut b.body,
+            OP_COMPOSITE_CONSTRUCT,
+            &[ty_v2u32, out, lo, hi],
+        );
+        out
+    };
 
     // Textures & samplers (Gantry set 0 binding 0 = sampled images, binding 1 = samplers)
     let ty_img2d = b.alloc();
@@ -5197,37 +5241,17 @@ fn emit_dxil_spirv(
     let mut subgroup_lane_var: Option<u32> = None;
     let mut subgroup_size_var: Option<u32> = None;
     let add_u64_offset = |b: &mut SpvBuilder, base_uvec2: u32, offset_id: u32| -> u32 {
-        let lo = b.alloc();
-        SpvBuilder::emit(
-            &mut b.body,
-            OP_COMPOSITE_EXTRACT,
-            &[ty_u32, lo, base_uvec2, 0],
-        );
-        let hi = b.alloc();
-        SpvBuilder::emit(
-            &mut b.body,
-            OP_COMPOSITE_EXTRACT,
-            &[ty_u32, hi, base_uvec2, 1],
-        );
+        let carry_ty = ensure_carry_struct(b);
+        let (lo, hi) = split_u64(b, base_uvec2);
         let sum = b.alloc();
-        SpvBuilder::emit(
-            &mut b.body,
-            OP_I_ADD_CARRY,
-            &[ty_carry_struct, sum, lo, offset_id],
-        );
+        SpvBuilder::emit(&mut b.body, OP_I_ADD_CARRY, &[carry_ty, sum, lo, offset_id]);
         let new_lo = b.alloc();
         SpvBuilder::emit(&mut b.body, OP_COMPOSITE_EXTRACT, &[ty_u32, new_lo, sum, 0]);
         let carry = b.alloc();
         SpvBuilder::emit(&mut b.body, OP_COMPOSITE_EXTRACT, &[ty_u32, carry, sum, 1]);
         let new_hi = b.alloc();
         SpvBuilder::emit(&mut b.body, OP_I_ADD, &[ty_u32, new_hi, hi, carry]);
-        let out = b.alloc();
-        SpvBuilder::emit(
-            &mut b.body,
-            OP_COMPOSITE_CONSTRUCT,
-            &[ty_v2u32, out, new_lo, new_hi],
-        );
-        out
+        pack_u64(b, new_lo, new_hi)
     };
 
     let load_buffer_base_va =
@@ -5593,9 +5617,318 @@ fn emit_dxil_spirv(
                         || r_ty == SpirvScalarTy::U64
                         || llvm_ty_to_scalar(*ty) == SpirvScalarTy::U64
                     {
-                        return Err(ShaderBridgeError::UnsupportedDxil(
-                            "unsupported 64-bit integer operation in DXIL",
-                        ));
+                        if l_ty != SpirvScalarTy::U64
+                            || r_ty != SpirvScalarTy::U64
+                            || llvm_ty_to_scalar(*ty) != SpirvScalarTy::U64
+                        {
+                            return Err(ShaderBridgeError::UnsupportedDxil(
+                                "unsupported 64-bit integer operation in DXIL",
+                            ));
+                        }
+                        let out = match *opcode {
+                            0 => {
+                                let carry_ty = ensure_carry_struct(&mut b);
+                                let (lo_a, hi_a) = split_u64(&mut b, l_id);
+                                let (lo_b, hi_b) = split_u64(&mut b, r_id);
+                                let sum = b.alloc();
+                                SpvBuilder::emit(
+                                    &mut b.body,
+                                    OP_I_ADD_CARRY,
+                                    &[carry_ty, sum, lo_a, lo_b],
+                                );
+                                let lo = b.alloc();
+                                SpvBuilder::emit(
+                                    &mut b.body,
+                                    OP_COMPOSITE_EXTRACT,
+                                    &[ty_u32, lo, sum, 0],
+                                );
+                                let carry = b.alloc();
+                                SpvBuilder::emit(
+                                    &mut b.body,
+                                    OP_COMPOSITE_EXTRACT,
+                                    &[ty_u32, carry, sum, 1],
+                                );
+                                let hi_ab = b.alloc();
+                                SpvBuilder::emit(
+                                    &mut b.body,
+                                    OP_I_ADD,
+                                    &[ty_u32, hi_ab, hi_a, hi_b],
+                                );
+                                let hi = b.alloc();
+                                SpvBuilder::emit(
+                                    &mut b.body,
+                                    OP_I_ADD,
+                                    &[ty_u32, hi, hi_ab, carry],
+                                );
+                                pack_u64(&mut b, lo, hi)
+                            }
+                            1 => {
+                                let carry_ty = ensure_carry_struct(&mut b);
+                                let (lo_a, hi_a) = split_u64(&mut b, l_id);
+                                let (lo_b, hi_b) = split_u64(&mut b, r_id);
+                                let diff = b.alloc();
+                                SpvBuilder::emit(
+                                    &mut b.body,
+                                    OP_I_SUB_BORROW,
+                                    &[carry_ty, diff, lo_a, lo_b],
+                                );
+                                let lo = b.alloc();
+                                SpvBuilder::emit(
+                                    &mut b.body,
+                                    OP_COMPOSITE_EXTRACT,
+                                    &[ty_u32, lo, diff, 0],
+                                );
+                                let borrow = b.alloc();
+                                SpvBuilder::emit(
+                                    &mut b.body,
+                                    OP_COMPOSITE_EXTRACT,
+                                    &[ty_u32, borrow, diff, 1],
+                                );
+                                let hi_ab = b.alloc();
+                                SpvBuilder::emit(
+                                    &mut b.body,
+                                    OP_I_SUB,
+                                    &[ty_u32, hi_ab, hi_a, hi_b],
+                                );
+                                let hi = b.alloc();
+                                SpvBuilder::emit(
+                                    &mut b.body,
+                                    OP_I_SUB,
+                                    &[ty_u32, hi, hi_ab, borrow],
+                                );
+                                pack_u64(&mut b, lo, hi)
+                            }
+                            7 | 8 | 9 => {
+                                let (lo_a, hi_a) = split_u64(&mut b, l_id);
+                                let rhs_lo = b.alloc();
+                                SpvBuilder::emit(
+                                    &mut b.body,
+                                    OP_COMPOSITE_EXTRACT,
+                                    &[ty_u32, rhs_lo, r_id, 0],
+                                );
+                                let c0 = c_u32_0;
+                                let c31 = get_u32_const(&mut b, &mut u32_consts, 31);
+                                let c32 = get_u32_const(&mut b, &mut u32_consts, 32);
+                                let c63 = get_u32_const(&mut b, &mut u32_consts, 63);
+
+                                // Every shift operand is strictly in [0, 31] (no eager-arm OpSelect UB).
+                                let s = b.alloc();
+                                SpvBuilder::emit(
+                                    &mut b.body,
+                                    OP_BITWISE_AND,
+                                    &[ty_u32, s, rhs_lo, c63],
+                                );
+                                let s_lo = b.alloc();
+                                SpvBuilder::emit(
+                                    &mut b.body,
+                                    OP_BITWISE_AND,
+                                    &[ty_u32, s_lo, s, c31],
+                                );
+                                let neg_s = b.alloc();
+                                SpvBuilder::emit(
+                                    &mut b.body,
+                                    OP_I_SUB,
+                                    &[ty_u32, neg_s, c32, s_lo],
+                                );
+                                let inv = b.alloc();
+                                SpvBuilder::emit(
+                                    &mut b.body,
+                                    OP_BITWISE_AND,
+                                    &[ty_u32, inv, neg_s, c31],
+                                );
+                                let is_zero_lo = b.alloc();
+                                SpvBuilder::emit(
+                                    &mut b.body,
+                                    OP_I_EQUAL,
+                                    &[ty_bool, is_zero_lo, s_lo, c0],
+                                );
+                                let ge32 = b.alloc();
+                                SpvBuilder::emit(
+                                    &mut b.body,
+                                    OP_U_GREATER_THAN_EQUAL,
+                                    &[ty_bool, ge32, s, c32],
+                                );
+
+                                match *opcode {
+                                    7 => {
+                                        let lo_small = b.alloc();
+                                        SpvBuilder::emit(
+                                            &mut b.body,
+                                            OP_SHIFT_LEFT_LOGICAL,
+                                            &[ty_u32, lo_small, lo_a, s_lo],
+                                        );
+                                        let hi_shift = b.alloc();
+                                        SpvBuilder::emit(
+                                            &mut b.body,
+                                            OP_SHIFT_LEFT_LOGICAL,
+                                            &[ty_u32, hi_shift, hi_a, s_lo],
+                                        );
+                                        let carry_raw = b.alloc();
+                                        SpvBuilder::emit(
+                                            &mut b.body,
+                                            OP_SHIFT_RIGHT_LOGICAL,
+                                            &[ty_u32, carry_raw, lo_a, inv],
+                                        );
+                                        let carry = b.alloc();
+                                        SpvBuilder::emit(
+                                            &mut b.body,
+                                            OP_SELECT,
+                                            &[ty_u32, carry, is_zero_lo, c0, carry_raw],
+                                        );
+                                        let hi_small = b.alloc();
+                                        SpvBuilder::emit(
+                                            &mut b.body,
+                                            OP_BITWISE_OR,
+                                            &[ty_u32, hi_small, hi_shift, carry],
+                                        );
+                                        let out_lo = b.alloc();
+                                        SpvBuilder::emit(
+                                            &mut b.body,
+                                            OP_SELECT,
+                                            &[ty_u32, out_lo, ge32, c0, lo_small],
+                                        );
+                                        let out_hi = b.alloc();
+                                        SpvBuilder::emit(
+                                            &mut b.body,
+                                            OP_SELECT,
+                                            &[ty_u32, out_hi, ge32, lo_small, hi_small],
+                                        );
+                                        pack_u64(&mut b, out_lo, out_hi)
+                                    }
+                                    8 => {
+                                        let hi_small = b.alloc();
+                                        SpvBuilder::emit(
+                                            &mut b.body,
+                                            OP_SHIFT_RIGHT_LOGICAL,
+                                            &[ty_u32, hi_small, hi_a, s_lo],
+                                        );
+                                        let lo_shift = b.alloc();
+                                        SpvBuilder::emit(
+                                            &mut b.body,
+                                            OP_SHIFT_RIGHT_LOGICAL,
+                                            &[ty_u32, lo_shift, lo_a, s_lo],
+                                        );
+                                        let borrow_raw = b.alloc();
+                                        SpvBuilder::emit(
+                                            &mut b.body,
+                                            OP_SHIFT_LEFT_LOGICAL,
+                                            &[ty_u32, borrow_raw, hi_a, inv],
+                                        );
+                                        let borrow = b.alloc();
+                                        SpvBuilder::emit(
+                                            &mut b.body,
+                                            OP_SELECT,
+                                            &[ty_u32, borrow, is_zero_lo, c0, borrow_raw],
+                                        );
+                                        let lo_small = b.alloc();
+                                        SpvBuilder::emit(
+                                            &mut b.body,
+                                            OP_BITWISE_OR,
+                                            &[ty_u32, lo_small, lo_shift, borrow],
+                                        );
+                                        let out_lo = b.alloc();
+                                        SpvBuilder::emit(
+                                            &mut b.body,
+                                            OP_SELECT,
+                                            &[ty_u32, out_lo, ge32, hi_small, lo_small],
+                                        );
+                                        let out_hi = b.alloc();
+                                        SpvBuilder::emit(
+                                            &mut b.body,
+                                            OP_SELECT,
+                                            &[ty_u32, out_hi, ge32, c0, hi_small],
+                                        );
+                                        pack_u64(&mut b, out_lo, out_hi)
+                                    }
+                                    _ => {
+                                        let hi_i = b.alloc();
+                                        SpvBuilder::emit(
+                                            &mut b.body,
+                                            OP_BITCAST,
+                                            &[ty_i32, hi_i, hi_a],
+                                        );
+                                        let hi_small_i = b.alloc();
+                                        SpvBuilder::emit(
+                                            &mut b.body,
+                                            OP_SHIFT_RIGHT_ARITHMETIC,
+                                            &[ty_i32, hi_small_i, hi_i, s_lo],
+                                        );
+                                        let hi_small = b.alloc();
+                                        SpvBuilder::emit(
+                                            &mut b.body,
+                                            OP_BITCAST,
+                                            &[ty_u32, hi_small, hi_small_i],
+                                        );
+                                        let sign_fill_i = b.alloc();
+                                        SpvBuilder::emit(
+                                            &mut b.body,
+                                            OP_SHIFT_RIGHT_ARITHMETIC,
+                                            &[ty_i32, sign_fill_i, hi_i, c31],
+                                        );
+                                        let sign_fill = b.alloc();
+                                        SpvBuilder::emit(
+                                            &mut b.body,
+                                            OP_BITCAST,
+                                            &[ty_u32, sign_fill, sign_fill_i],
+                                        );
+                                        let lo_shift = b.alloc();
+                                        SpvBuilder::emit(
+                                            &mut b.body,
+                                            OP_SHIFT_RIGHT_LOGICAL,
+                                            &[ty_u32, lo_shift, lo_a, s_lo],
+                                        );
+                                        let borrow_raw = b.alloc();
+                                        SpvBuilder::emit(
+                                            &mut b.body,
+                                            OP_SHIFT_LEFT_LOGICAL,
+                                            &[ty_u32, borrow_raw, hi_a, inv],
+                                        );
+                                        let borrow = b.alloc();
+                                        SpvBuilder::emit(
+                                            &mut b.body,
+                                            OP_SELECT,
+                                            &[ty_u32, borrow, is_zero_lo, c0, borrow_raw],
+                                        );
+                                        let lo_small = b.alloc();
+                                        SpvBuilder::emit(
+                                            &mut b.body,
+                                            OP_BITWISE_OR,
+                                            &[ty_u32, lo_small, lo_shift, borrow],
+                                        );
+                                        let out_lo = b.alloc();
+                                        SpvBuilder::emit(
+                                            &mut b.body,
+                                            OP_SELECT,
+                                            &[ty_u32, out_lo, ge32, hi_small, lo_small],
+                                        );
+                                        let out_hi = b.alloc();
+                                        SpvBuilder::emit(
+                                            &mut b.body,
+                                            OP_SELECT,
+                                            &[ty_u32, out_hi, ge32, sign_fill, hi_small],
+                                        );
+                                        pack_u64(&mut b, out_lo, out_hi)
+                                    }
+                                }
+                            }
+                            10 | 11 | 12 => {
+                                let spv_op = match *opcode {
+                                    10 => OP_BITWISE_AND,
+                                    11 => OP_BITWISE_OR,
+                                    _ => OP_BITWISE_XOR,
+                                };
+                                let o = b.alloc();
+                                SpvBuilder::emit(&mut b.body, spv_op, &[ty_v2u32, o, l_id, r_id]);
+                                o
+                            }
+                            _ => {
+                                return Err(ShaderBridgeError::UnsupportedDxil(
+                                    "unsupported 64-bit integer operation in DXIL",
+                                ));
+                            }
+                        };
+                        vals.insert(*res_id, DxilVal::Scalar(out, SpirvScalarTy::U64));
+                        continue;
                     }
                     let is_float =
                         llvm_ty_to_scalar(*ty) == SpirvScalarTy::F32 || l_ty == SpirvScalarTy::F32;
@@ -5662,9 +5995,99 @@ fn emit_dxil_spirv(
                     };
                     let dst_s = llvm_ty_to_scalar(*ty);
                     if v_ty == SpirvScalarTy::U64 || dst_s == SpirvScalarTy::U64 {
-                        return Err(ShaderBridgeError::UnsupportedDxil(
-                            "unsupported 64-bit integer cast in DXIL",
-                        ));
+                        let src_llvm = func.val_types.get(*val).and_then(|&t| module.types.get(t));
+                        let dst_llvm = module.types.get(*ty);
+                        let (out, out_s) = match (*opcode, src_llvm, dst_llvm) {
+                            (1, src, Some(LlvmType::Integer(64)))
+                                if matches!(src, Some(LlvmType::Integer(1)))
+                                    || v_ty == SpirvScalarTy::Bool =>
+                            {
+                                let c1 = get_u64_const(&mut b, &mut u64_consts, &mut u32_consts, 1);
+                                let o = b.alloc();
+                                SpvBuilder::emit(
+                                    &mut b.body,
+                                    OP_SELECT,
+                                    &[ty_v2u32, o, v_id, c1, c_v2u32_0],
+                                );
+                                (o, SpirvScalarTy::U64)
+                            }
+                            (1, Some(LlvmType::Integer(32)), Some(LlvmType::Integer(64))) => {
+                                let lo = coerce_scalar(&mut b, v_id, v_ty, SpirvScalarTy::U32)?;
+                                (pack_u64(&mut b, lo, c_u32_0), SpirvScalarTy::U64)
+                            }
+                            (2, src, Some(LlvmType::Integer(64)))
+                                if matches!(src, Some(LlvmType::Integer(1)))
+                                    || v_ty == SpirvScalarTy::Bool =>
+                            {
+                                let c_all1 = get_u64_const(
+                                    &mut b,
+                                    &mut u64_consts,
+                                    &mut u32_consts,
+                                    u64::MAX,
+                                );
+                                let o = b.alloc();
+                                SpvBuilder::emit(
+                                    &mut b.body,
+                                    OP_SELECT,
+                                    &[ty_v2u32, o, v_id, c_all1, c_v2u32_0],
+                                );
+                                (o, SpirvScalarTy::U64)
+                            }
+                            (2, Some(LlvmType::Integer(32)), Some(LlvmType::Integer(64))) => {
+                                let v_i = coerce_scalar(&mut b, v_id, v_ty, SpirvScalarTy::I32)?;
+                                let c31 = get_u32_const(&mut b, &mut u32_consts, 31);
+                                let hi_i = b.alloc();
+                                SpvBuilder::emit(
+                                    &mut b.body,
+                                    OP_SHIFT_RIGHT_ARITHMETIC,
+                                    &[ty_i32, hi_i, v_i, c31],
+                                );
+                                let lo = b.alloc();
+                                SpvBuilder::emit(&mut b.body, OP_BITCAST, &[ty_u32, lo, v_i]);
+                                let hi = b.alloc();
+                                SpvBuilder::emit(&mut b.body, OP_BITCAST, &[ty_u32, hi, hi_i]);
+                                (pack_u64(&mut b, lo, hi), SpirvScalarTy::U64)
+                            }
+                            (0, Some(LlvmType::Integer(64)), Some(LlvmType::Integer(32))) => {
+                                let lo = b.alloc();
+                                SpvBuilder::emit(
+                                    &mut b.body,
+                                    OP_COMPOSITE_EXTRACT,
+                                    &[ty_u32, lo, v_id, 0],
+                                );
+                                let o = b.alloc();
+                                SpvBuilder::emit(&mut b.body, OP_BITCAST, &[ty_i32, o, lo]);
+                                (o, SpirvScalarTy::I32)
+                            }
+                            (0, Some(LlvmType::Integer(64)), Some(LlvmType::Integer(1))) => {
+                                let lo = b.alloc();
+                                SpvBuilder::emit(
+                                    &mut b.body,
+                                    OP_COMPOSITE_EXTRACT,
+                                    &[ty_u32, lo, v_id, 0],
+                                );
+                                let c1 = get_u32_const(&mut b, &mut u32_consts, 1);
+                                let m = b.alloc();
+                                SpvBuilder::emit(&mut b.body, OP_BITWISE_AND, &[ty_u32, m, lo, c1]);
+                                let o = b.alloc();
+                                SpvBuilder::emit(
+                                    &mut b.body,
+                                    OP_I_NOT_EQUAL,
+                                    &[ty_bool, o, m, c_u32_0],
+                                );
+                                (o, SpirvScalarTy::Bool)
+                            }
+                            (11, Some(LlvmType::Integer(64)), Some(LlvmType::Integer(64))) => {
+                                (v_id, SpirvScalarTy::U64)
+                            }
+                            _ => {
+                                return Err(ShaderBridgeError::UnsupportedDxil(
+                                    "unsupported 64-bit integer cast in DXIL",
+                                ));
+                            }
+                        };
+                        vals.insert(*res_id, DxilVal::Scalar(out, out_s));
+                        continue;
                     }
                     let spv_ty = spv_ty_for_scalar(dst_s);
                     let out = match *opcode {
@@ -5764,9 +6187,117 @@ fn emit_dxil_spirv(
                         return Err(ShaderBridgeError::UnsupportedDxil("non-scalar CMP in DXIL"));
                     };
                     if l_ty == SpirvScalarTy::U64 || r_ty == SpirvScalarTy::U64 {
-                        return Err(ShaderBridgeError::UnsupportedDxil(
-                            "unsupported 64-bit integer comparison in DXIL",
-                        ));
+                        if l_ty != SpirvScalarTy::U64 || r_ty != SpirvScalarTy::U64 {
+                            return Err(ShaderBridgeError::UnsupportedDxil(
+                                "unsupported 64-bit integer comparison in DXIL",
+                            ));
+                        }
+                        let (lo_a, hi_a) = split_u64(&mut b, l_id);
+                        let (lo_b, hi_b) = split_u64(&mut b, r_id);
+                        let out = match *pred {
+                            32 => {
+                                let hi_eq = b.alloc();
+                                SpvBuilder::emit(
+                                    &mut b.body,
+                                    OP_I_EQUAL,
+                                    &[ty_bool, hi_eq, hi_a, hi_b],
+                                );
+                                let lo_eq = b.alloc();
+                                SpvBuilder::emit(
+                                    &mut b.body,
+                                    OP_I_EQUAL,
+                                    &[ty_bool, lo_eq, lo_a, lo_b],
+                                );
+                                let res = b.alloc();
+                                SpvBuilder::emit(
+                                    &mut b.body,
+                                    OP_LOGICAL_AND,
+                                    &[ty_bool, res, hi_eq, lo_eq],
+                                );
+                                res
+                            }
+                            33 => {
+                                let hi_ne = b.alloc();
+                                SpvBuilder::emit(
+                                    &mut b.body,
+                                    OP_I_NOT_EQUAL,
+                                    &[ty_bool, hi_ne, hi_a, hi_b],
+                                );
+                                let lo_ne = b.alloc();
+                                SpvBuilder::emit(
+                                    &mut b.body,
+                                    OP_I_NOT_EQUAL,
+                                    &[ty_bool, lo_ne, lo_a, lo_b],
+                                );
+                                let res = b.alloc();
+                                SpvBuilder::emit(
+                                    &mut b.body,
+                                    OP_LOGICAL_OR,
+                                    &[ty_bool, res, hi_ne, lo_ne],
+                                );
+                                res
+                            }
+                            34..=41 => {
+                                let (is_signed, hi_op, lo_op) = match *pred {
+                                    34 => (false, OP_U_GREATER_THAN, OP_U_GREATER_THAN),
+                                    35 => (false, OP_U_GREATER_THAN, OP_U_GREATER_THAN_EQUAL),
+                                    36 => (false, OP_U_LESS_THAN, OP_U_LESS_THAN),
+                                    37 => (false, OP_U_LESS_THAN, OP_U_LESS_THAN_EQUAL),
+                                    38 => (true, OP_S_GREATER_THAN, OP_U_GREATER_THAN),
+                                    39 => (true, OP_S_GREATER_THAN, OP_U_GREATER_THAN_EQUAL),
+                                    40 => (true, OP_S_LESS_THAN, OP_U_LESS_THAN),
+                                    _ => (true, OP_S_LESS_THAN, OP_U_LESS_THAN_EQUAL),
+                                };
+                                let (cmp_hi_a, cmp_hi_b) = if is_signed {
+                                    let a = b.alloc();
+                                    SpvBuilder::emit(&mut b.body, OP_BITCAST, &[ty_i32, a, hi_a]);
+                                    let c = b.alloc();
+                                    SpvBuilder::emit(&mut b.body, OP_BITCAST, &[ty_i32, c, hi_b]);
+                                    (a, c)
+                                } else {
+                                    (hi_a, hi_b)
+                                };
+                                let hi_cmp = b.alloc();
+                                SpvBuilder::emit(
+                                    &mut b.body,
+                                    hi_op,
+                                    &[ty_bool, hi_cmp, cmp_hi_a, cmp_hi_b],
+                                );
+                                let hi_eq = b.alloc();
+                                SpvBuilder::emit(
+                                    &mut b.body,
+                                    OP_I_EQUAL,
+                                    &[ty_bool, hi_eq, hi_a, hi_b],
+                                );
+                                // Low-word ordering is always unsigned, even for signed 64-bit predicates.
+                                let lo_cmp = b.alloc();
+                                SpvBuilder::emit(
+                                    &mut b.body,
+                                    lo_op,
+                                    &[ty_bool, lo_cmp, lo_a, lo_b],
+                                );
+                                let eq_and_lo = b.alloc();
+                                SpvBuilder::emit(
+                                    &mut b.body,
+                                    OP_LOGICAL_AND,
+                                    &[ty_bool, eq_and_lo, hi_eq, lo_cmp],
+                                );
+                                let res = b.alloc();
+                                SpvBuilder::emit(
+                                    &mut b.body,
+                                    OP_LOGICAL_OR,
+                                    &[ty_bool, res, hi_cmp, eq_and_lo],
+                                );
+                                res
+                            }
+                            _ => {
+                                return Err(ShaderBridgeError::UnsupportedDxil(
+                                    "unsupported 64-bit integer comparison in DXIL",
+                                ));
+                            }
+                        };
+                        vals.insert(*res_id, DxilVal::Scalar(out, SpirvScalarTy::Bool));
+                        continue;
                     }
                     let (op, target_s) = match *pred {
                         1 => (OP_F_ORD_EQUAL, SpirvScalarTy::F32),
