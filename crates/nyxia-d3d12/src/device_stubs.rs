@@ -159,9 +159,7 @@ pub(crate) unsafe extern "win64" fn dev_get_device_removed_reason(this: *mut c_v
     S_OK
 }
 
-hresult_notimpl_stub!(dev_create_query_heap, 39, "CreateQueryHeap");
 hresult_notimpl_stub!(dev_set_stable_power_state, 40, "SetStablePowerState");
-hresult_notimpl_stub!(dev_create_command_signature, 41, "CreateCommandSignature");
 
 pub(crate) unsafe extern "win64" fn dev_get_resource_tiling(
     this: *mut c_void,
