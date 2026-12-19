@@ -428,13 +428,19 @@ impl Drop for KernelGuard {
     }
 }
 
-struct TlsExitNotifier(Arc<KernelContext>);
+struct TlsExitNotifier {
+    ctx: Arc<KernelContext>,
+    notify_detach: bool,
+}
 
 impl Drop for TlsExitNotifier {
     fn drop(&mut self) {
-        self.0.modules().sync_active_guest_static_tls();
+        if !self.notify_detach {
+            return;
+        }
+        self.ctx.modules().sync_active_guest_static_tls();
         // SAFETY: `notify_thread_tls(false)` runs while KernelContext and static TLS are active.
-        unsafe { self.0.modules().notify_thread_tls(false) };
+        unsafe { self.ctx.modules().notify_thread_tls(false) };
     }
 }
 
@@ -455,10 +461,36 @@ impl WorkerContextGuard {
         // SAFETY: `notify_thread_tls(true)` runs after entering KernelContext and static TLS.
         unsafe { ctx.modules().notify_thread_tls(true) };
         Self {
-            _tls_exit: TlsExitNotifier(Arc::clone(ctx)),
+            _tls_exit: TlsExitNotifier {
+                ctx: Arc::clone(ctx),
+                notify_detach: true,
+            },
             _tls_guard: tls_guard,
             _kernel_guard: kernel_guard,
         }
+    }
+
+    /// Enter [`KernelContext`] and bind guest static TLS without invoking `DLL_THREAD_ATTACH`.
+    ///
+    /// Callers that run `DLL_THREAD_ATTACH` inside a fault-catching landing pad should pair
+    /// this with [`Self::skip_tls_detach`] if the guest callback faults.
+    pub(crate) fn enter_without_tls_notify(ctx: &Arc<KernelContext>) -> Self {
+        let kernel_guard = KernelContext::enter(ctx);
+        let tls_guard = ctx.modules().enter_guest_static_tls().ok();
+        ctx.modules().sync_active_guest_static_tls();
+        Self {
+            _tls_exit: TlsExitNotifier {
+                ctx: Arc::clone(ctx),
+                notify_detach: true,
+            },
+            _tls_guard: tls_guard,
+            _kernel_guard: kernel_guard,
+        }
+    }
+
+    /// Suppress `DLL_THREAD_DETACH` notification when this guard drops (e.g. after a recovered fault).
+    pub(crate) fn skip_tls_detach(&mut self) {
+        self._tls_exit.notify_detach = false;
     }
 }
 
@@ -1206,7 +1238,14 @@ impl KernelContext {
         self.worker_fault_count.load(Ordering::Acquire)
     }
 
-    fn record_worker_fault(&self, thread_id: u32, exception_code: u32, rip: usize) {
+    pub(crate) fn should_catch_worker_faults(&self) -> bool {
+        self.worker_fault_recovery.load(Ordering::Acquire)
+            || GUEST_FAULT_RECOVERY_ARMED
+                .try_with(|c| c.get())
+                .unwrap_or(false)
+    }
+
+    pub(crate) fn record_worker_fault(&self, thread_id: u32, exception_code: u32, rip: usize) {
         let mut slot = self
             .first_worker_fault
             .lock()
@@ -2346,10 +2385,7 @@ impl KernelContext {
             join_handle: Mutex::new(None),
         });
 
-        let catch_faults = self.worker_fault_recovery.load(Ordering::Acquire)
-            || GUEST_FAULT_RECOVERY_ARMED
-                .try_with(|c| c.get())
-                .unwrap_or(false);
+        let catch_faults = self.should_catch_worker_faults();
 
         let ctx_child = Arc::clone(self);
         let state_child = Arc::clone(&state);

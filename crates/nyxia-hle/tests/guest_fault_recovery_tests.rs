@@ -4,14 +4,25 @@
 
 use std::fs;
 use std::path::PathBuf;
+use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, mpsc};
+use std::time::{Duration, Instant};
 
 use nyxia_hle::exception_dispatch::{
     EXCEPTION_ACCESS_VIOLATION, EXCEPTION_BREAKPOINT, EXCEPTION_CONTINUE_EXECUTION,
     EXCEPTION_CONTINUE_SEARCH, ExceptionPointers, HostExceptionDispatchGuard, Win64ContextPrefix,
 };
-use nyxia_hle::kernel::{GuestFaultInfo, WAIT_OBJECT_0, abi::win64_set_unhandled_exception_filter};
+use nyxia_hle::kernel::{
+    GuestFaultInfo, WAIT_OBJECT_0, abi::win64_set_unhandled_exception_filter, run_guest_entry,
+};
+use nyxia_hle::threadpool::{
+    win64_close_threadpool_timer, win64_close_threadpool_wait, win64_close_threadpool_work,
+    win64_create_threadpool_timer, win64_create_threadpool_wait, win64_create_threadpool_work,
+    win64_set_threadpool_timer, win64_set_threadpool_wait, win64_submit_threadpool_work,
+    win64_wait_for_threadpool_timer_callbacks, win64_wait_for_threadpool_wait_callbacks,
+    win64_wait_for_threadpool_work_callbacks,
+};
 use nyxia_hle::{
     GuestEntryOutcome, KernelContext, LoadOptions, lookup_module_base_for_pc,
     run_guest_entry_catching_faults,
@@ -461,6 +472,246 @@ fn worker_thread_guest_uef_continue_search_falls_through_to_recovery() {
             rip: entry_va,
         })
     );
+
+    ctx.unload_without_detach();
+    assert_eq!(ctx.modules().loaded_count(), 0);
+    assert_eq!(lookup_module_base_for_pc(base + 0x1000), None);
+}
+
+fn wait_with_timeout<F: FnOnce() + Send + 'static>(timeout: Duration, wait_fn: F) -> bool {
+    let (tx, rx) = mpsc::channel();
+    let handle = std::thread::spawn(move || {
+        wait_fn();
+        let _ = tx.send(());
+    });
+    let completed = rx.recv_timeout(timeout).is_ok();
+    if completed {
+        let _ = handle.join();
+    }
+    completed
+}
+
+#[test]
+fn context_worker_fault_recovery_protects_nested_run_guest_entry_spawn() {
+    let _lock = worker_fault_lock();
+    let _dispatch_guard = HostExceptionDispatchGuard::install();
+
+    let tmp = TempDir::new("ctx-nested-spawn");
+    // int3; mov eax, 0x77; ret
+    let code = build_worker_text(&[0xCC, 0xB8, 0x77, 0x00, 0x00, 0x00, 0xC3]);
+    let dll_pe = build_minimal_pe64(true, 0x0000_0002_1080_0000, &code);
+    fs::write(tmp.0.join("ctx_nested_spawn.dll"), &dll_pe).unwrap();
+
+    let vfs = Arc::new(LooseDirVfs::open(&tmp.0).unwrap());
+    let ctx = KernelContext::new(vfs, default_memory().into(), default_clock().into());
+    let _kg = KernelContext::enter(&ctx);
+    let _tls_guard = ctx.modules().enter_guest_static_tls().unwrap();
+
+    let host_tls_before = unsafe { read_gs_tls_pointer() };
+
+    let img =
+        unsafe { ctx.load_module("ctx_nested_spawn.dll", Some(LoadOptions::default())) }.unwrap();
+    let base = img.base();
+    let entry_va = base + 0x1040;
+
+    assert!(!ctx.worker_fault_recovery());
+    ctx.set_worker_fault_recovery(true);
+    assert!(ctx.worker_fault_recovery());
+
+    let mut tid = 0u32;
+    let mut wait_res = u32::MAX;
+    let mut exit_code = 0u32;
+    let outcome = run_guest_entry_catching_faults(|| {
+        run_guest_entry(|| {
+            let (h_thread, thread_id) = unsafe { ctx.create_thread(0, entry_va, 0, 0) }.unwrap();
+            tid = thread_id;
+            wait_res = ctx.wait_for_single_object(h_thread, 5_000);
+            exit_code = ctx.get_exit_code_thread(h_thread).unwrap();
+            99
+        })
+    });
+
+    assert_eq!(outcome, GuestEntryOutcome::Exited(99));
+    assert_eq!(unsafe { read_gs_tls_pointer() }, host_tls_before);
+    assert_eq!(wait_res, WAIT_OBJECT_0);
+    assert_eq!(exit_code, EXCEPTION_BREAKPOINT);
+    assert_eq!(ctx.worker_fault_count(), 1);
+    assert_eq!(
+        ctx.first_worker_fault(),
+        Some(GuestFaultInfo {
+            thread_id: tid,
+            exception_code: EXCEPTION_BREAKPOINT,
+            rip: entry_va,
+        })
+    );
+
+    ctx.unload_without_detach();
+    assert_eq!(ctx.modules().loaded_count(), 0);
+    assert_eq!(lookup_module_base_for_pc(base + 0x1000), None);
+}
+
+#[test]
+fn threadpool_work_callback_int3_recovers_drains_in_flight_and_records_fault() {
+    let _lock = worker_fault_lock();
+    let _dispatch_guard = HostExceptionDispatchGuard::install();
+
+    let tmp = TempDir::new("tp-work-int3");
+    // int3; ret
+    let code = build_worker_text(&[0xCC, 0xC3]);
+    let dll_pe = build_minimal_pe64(true, 0x0000_0002_1090_0000, &code);
+    fs::write(tmp.0.join("tp_work_int3.dll"), &dll_pe).unwrap();
+
+    let vfs = Arc::new(LooseDirVfs::open(&tmp.0).unwrap());
+    let ctx = KernelContext::new(vfs, default_memory().into(), default_clock().into());
+    let _kg = KernelContext::enter(&ctx);
+    let _tls_guard = ctx.modules().enter_guest_static_tls().unwrap();
+
+    let host_tls_before = unsafe { read_gs_tls_pointer() };
+
+    let img = unsafe { ctx.load_module("tp_work_int3.dll", Some(LoadOptions::default())) }.unwrap();
+    let base = img.base();
+    let entry_va = base + 0x1040;
+
+    ctx.set_worker_fault_recovery(true);
+
+    let mut work = 0usize;
+    let outcome = run_guest_entry_catching_faults(|| {
+        run_guest_entry(|| {
+            work = win64_create_threadpool_work(entry_va, 0, ptr::null());
+            assert_ne!(work, 0);
+            win64_submit_threadpool_work(work);
+            77
+        })
+    });
+    assert_eq!(outcome, GuestEntryOutcome::Exited(77));
+
+    assert!(
+        wait_with_timeout(Duration::from_secs(5), move || {
+            win64_wait_for_threadpool_work_callbacks(work, 0);
+        }),
+        "WaitForThreadpoolWorkCallbacks timed out; in_flight did not drain"
+    );
+    win64_close_threadpool_work(work);
+
+    assert_eq!(unsafe { read_gs_tls_pointer() }, host_tls_before);
+    assert_eq!(ctx.worker_fault_count(), 1);
+    let fault = ctx.first_worker_fault().expect("recorded worker fault");
+    assert_ne!(fault.thread_id, 0);
+    assert_eq!(fault.exception_code, EXCEPTION_BREAKPOINT);
+    assert_eq!(fault.rip, entry_va);
+
+    ctx.unload_without_detach();
+    assert_eq!(ctx.modules().loaded_count(), 0);
+    assert_eq!(lookup_module_base_for_pc(base + 0x1000), None);
+}
+
+#[test]
+fn threadpool_timer_callback_int3_recovers_stops_periodic_timer_and_records_fault() {
+    let _lock = worker_fault_lock();
+    let _dispatch_guard = HostExceptionDispatchGuard::install();
+
+    let tmp = TempDir::new("tp-timer-int3");
+    // int3; ret
+    let code = build_worker_text(&[0xCC, 0xC3]);
+    let dll_pe = build_minimal_pe64(true, 0x0000_0002_10A0_0000, &code);
+    fs::write(tmp.0.join("tp_timer_int3.dll"), &dll_pe).unwrap();
+
+    let vfs = Arc::new(LooseDirVfs::open(&tmp.0).unwrap());
+    let ctx = KernelContext::new(vfs, default_memory().into(), default_clock().into());
+    let _kg = KernelContext::enter(&ctx);
+    let _tls_guard = ctx.modules().enter_guest_static_tls().unwrap();
+
+    let host_tls_before = unsafe { read_gs_tls_pointer() };
+
+    let img =
+        unsafe { ctx.load_module("tp_timer_int3.dll", Some(LoadOptions::default())) }.unwrap();
+    let base = img.base();
+    let entry_va = base + 0x1040;
+
+    ctx.set_worker_fault_recovery(true);
+
+    let timer = win64_create_threadpool_timer(entry_va, 0, ptr::null());
+    assert_ne!(timer, 0);
+    let due_relative_immediate: i64 = -10_000;
+    unsafe { win64_set_threadpool_timer(timer, &due_relative_immediate, 10, 0) };
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while ctx.worker_fault_count() == 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        ctx.worker_fault_count() >= 1,
+        "periodic threadpool timer callback did not fire and record fault within 5s"
+    );
+
+    // Wait several timer periods to confirm the periodic loop stopped after faulting.
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(ctx.worker_fault_count(), 1);
+
+    assert!(
+        wait_with_timeout(Duration::from_secs(5), move || {
+            win64_wait_for_threadpool_timer_callbacks(timer, 1);
+        }),
+        "WaitForThreadpoolTimerCallbacks timed out; in_flight did not drain"
+    );
+    win64_close_threadpool_timer(timer);
+
+    assert_eq!(unsafe { read_gs_tls_pointer() }, host_tls_before);
+    assert_eq!(ctx.worker_fault_count(), 1);
+    let fault = ctx.first_worker_fault().expect("recorded worker fault");
+    assert_ne!(fault.thread_id, 0);
+    assert_eq!(fault.exception_code, EXCEPTION_BREAKPOINT);
+    assert_eq!(fault.rip, entry_va);
+
+    ctx.unload_without_detach();
+    assert_eq!(ctx.modules().loaded_count(), 0);
+    assert_eq!(lookup_module_base_for_pc(base + 0x1000), None);
+}
+
+#[test]
+fn threadpool_wait_callback_int3_recovers_drains_in_flight_and_records_fault() {
+    let _lock = worker_fault_lock();
+    let _dispatch_guard = HostExceptionDispatchGuard::install();
+
+    let tmp = TempDir::new("tp-wait-int3");
+    // int3; ret
+    let code = build_worker_text(&[0xCC, 0xC3]);
+    let dll_pe = build_minimal_pe64(true, 0x0000_0002_10B0_0000, &code);
+    fs::write(tmp.0.join("tp_wait_int3.dll"), &dll_pe).unwrap();
+
+    let vfs = Arc::new(LooseDirVfs::open(&tmp.0).unwrap());
+    let ctx = KernelContext::new(vfs, default_memory().into(), default_clock().into());
+    let _kg = KernelContext::enter(&ctx);
+    let _tls_guard = ctx.modules().enter_guest_static_tls().unwrap();
+
+    let host_tls_before = unsafe { read_gs_tls_pointer() };
+
+    let img = unsafe { ctx.load_module("tp_wait_int3.dll", Some(LoadOptions::default())) }.unwrap();
+    let base = img.base();
+    let entry_va = base + 0x1040;
+
+    ctx.set_worker_fault_recovery(true);
+
+    let h_event = ctx.create_event(true, true);
+    let wait = win64_create_threadpool_wait(entry_va, 0, ptr::null());
+    assert_ne!(wait, 0);
+    unsafe { win64_set_threadpool_wait(wait, h_event, ptr::null()) };
+
+    assert!(
+        wait_with_timeout(Duration::from_secs(5), move || {
+            win64_wait_for_threadpool_wait_callbacks(wait, 0);
+        }),
+        "WaitForThreadpoolWaitCallbacks timed out; in_flight did not drain"
+    );
+    win64_close_threadpool_wait(wait);
+    ctx.close_handle(h_event).unwrap();
+
+    assert_eq!(unsafe { read_gs_tls_pointer() }, host_tls_before);
+    assert_eq!(ctx.worker_fault_count(), 1);
+    let fault = ctx.first_worker_fault().expect("recorded worker fault");
+    assert_ne!(fault.thread_id, 0);
+    assert_eq!(fault.exception_code, EXCEPTION_BREAKPOINT);
+    assert_eq!(fault.rip, entry_va);
 
     ctx.unload_without_detach();
     assert_eq!(ctx.modules().loaded_count(), 0);
