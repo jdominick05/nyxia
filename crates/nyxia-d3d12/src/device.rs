@@ -37,15 +37,15 @@ use crate::device_stubs::{
     dev_add_to_state_object, dev_check_driver_matching_identifier, dev_create_command_list1,
     dev_create_command_queue1, dev_create_command_signature, dev_create_committed_resource1,
     dev_create_lifetime_tracker, dev_create_meta_command, dev_create_pipeline_library,
-    dev_create_pipeline_state, dev_create_protected_resource_session,
-    dev_create_protected_resource_session1, dev_create_query_heap, dev_create_reserved_resource,
-    dev_create_reserved_resource1, dev_create_sampler_feedback_unordered_access_view,
-    dev_create_shared_handle, dev_create_state_object, dev_enqueue_make_resident,
-    dev_enumerate_meta_command_parameters, dev_enumerate_meta_commands, dev_evict,
-    dev_get_adapter_luid, dev_get_copyable_footprints1, dev_get_custom_heap_properties,
-    dev_get_device_removed_reason, dev_get_raytracing_acceleration_structure_prebuild_info,
-    dev_get_resource_allocation_info1, dev_get_resource_allocation_info2, dev_get_resource_tiling,
-    dev_make_resident, dev_open_existing_heap_from_file_mapping, dev_open_shared_handle,
+    dev_create_protected_resource_session, dev_create_protected_resource_session1,
+    dev_create_query_heap, dev_create_reserved_resource, dev_create_reserved_resource1,
+    dev_create_sampler_feedback_unordered_access_view, dev_create_shared_handle,
+    dev_create_state_object, dev_enqueue_make_resident, dev_enumerate_meta_command_parameters,
+    dev_enumerate_meta_commands, dev_evict, dev_get_adapter_luid, dev_get_copyable_footprints1,
+    dev_get_custom_heap_properties, dev_get_device_removed_reason,
+    dev_get_raytracing_acceleration_structure_prebuild_info, dev_get_resource_allocation_info1,
+    dev_get_resource_allocation_info2, dev_get_resource_tiling, dev_make_resident,
+    dev_open_existing_heap_from_file_mapping, dev_open_shared_handle,
     dev_open_shared_handle_by_name, dev_remove_device, dev_set_background_processing_mode,
     dev_set_event_on_multiple_fence_completion, dev_set_residency_priority,
     dev_set_stable_power_state, dev_shader_cache_control,
@@ -79,7 +79,7 @@ use crate::trace::{
     PsoDiagEvent, PsoFailureCategory, PsoTraceStage, classify_host_pipeline_error,
     classify_shader_bridge_error, d3d12_trace_enabled, next_pso_ordinal,
     record_successful_compute_pso, record_successful_graphics_pso,
-    snapshot_gpu_execution_milestones, trace_create_descriptor_heap,
+    snapshot_gpu_execution_milestones, trace_create_descriptor_heap, trace_create_pipeline_state,
     trace_create_reserved_resource2, trace_create_sampler2, trace_create_shader_cache_session,
     trace_device_slot, trace_open_existing_heap_from_address, trace_pso_diag,
     trace_xbox_create_command_list, trace_xbox_create_command_queue,
@@ -90,28 +90,29 @@ use crate::trace::{
 use crate::types::{
     D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_12_2, D3D_ROOT_SIGNATURE_VERSION_1_1,
     D3D_SHADER_MODEL_6_6, D3D12_APPEND_ALIGNED_ELEMENT, D3D12_BARRIER_LAYOUT,
-    D3D12_BARRIER_LAYOUT_UNDEFINED, D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_QUEUE_DESC,
-    D3D12_COMPUTE_PIPELINE_STATE_DESC, D3D12_CONSTANT_BUFFER_VIEW_DESC,
-    D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
+    D3D12_BARRIER_LAYOUT_UNDEFINED, D3D12_BLEND_DESC, D3D12_CACHED_PIPELINE_STATE,
+    D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_QUEUE_DESC, D3D12_COMPUTE_PIPELINE_STATE_DESC,
+    D3D12_CONSTANT_BUFFER_VIEW_DESC, D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
     D3D12_CPU_PAGE_PROPERTY_WRITE_BACK, D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT,
-    D3D12_DEPTH_STENCIL_VIEW_DESC, D3D12_DESCRIPTOR_HEAP_DESC,
-    D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, D3D12_DESCRIPTOR_HEAP_TYPE,
-    D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, D3D12_DESCRIPTOR_HEAP_TYPE_DSV,
-    D3D12_DESCRIPTOR_HEAP_TYPE_RTV, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, D3D12_FEATURE,
-    D3D12_FEATURE_ARCHITECTURE, D3D12_FEATURE_ARCHITECTURE1, D3D12_FEATURE_D3D12_OPTIONS,
-    D3D12_FEATURE_D3D12_OPTIONS1, D3D12_FEATURE_D3D12_OPTIONS5, D3D12_FEATURE_D3D12_OPTIONS7,
-    D3D12_FEATURE_D3D12_OPTIONS12, D3D12_FEATURE_DATA_ARCHITECTURE,
-    D3D12_FEATURE_DATA_ARCHITECTURE1, D3D12_FEATURE_DATA_D3D12_OPTIONS,
-    D3D12_FEATURE_DATA_D3D12_OPTIONS1, D3D12_FEATURE_DATA_D3D12_OPTIONS5,
-    D3D12_FEATURE_DATA_D3D12_OPTIONS7, D3D12_FEATURE_DATA_D3D12_OPTIONS12,
-    D3D12_FEATURE_DATA_EXISTING_HEAPS, D3D12_FEATURE_DATA_FEATURE_LEVELS,
-    D3D12_FEATURE_DATA_FORMAT_SUPPORT, D3D12_FEATURE_DATA_GPU_VIRTUAL_ADDRESS_SUPPORT,
-    D3D12_FEATURE_DATA_MULTISAMPLE_QUALITY_LEVELS, D3D12_FEATURE_DATA_ROOT_SIGNATURE,
-    D3D12_FEATURE_DATA_SHADER_CACHE, D3D12_FEATURE_DATA_SHADER_MODEL, D3D12_FEATURE_EXISTING_HEAPS,
-    D3D12_FEATURE_FEATURE_LEVELS, D3D12_FEATURE_FORMAT_SUPPORT,
-    D3D12_FEATURE_GPU_VIRTUAL_ADDRESS_SUPPORT, D3D12_FEATURE_MULTISAMPLE_QUALITY_LEVELS,
-    D3D12_FEATURE_ROOT_SIGNATURE, D3D12_FEATURE_SHADER_CACHE, D3D12_FEATURE_SHADER_MODEL,
-    D3D12_FENCE_FLAGS, D3D12_FORMAT_SUPPORT1_BLENDABLE, D3D12_FORMAT_SUPPORT1_BUFFER,
+    D3D12_DEPTH_STENCIL_DESC, D3D12_DEPTH_STENCIL_DESC1, D3D12_DEPTH_STENCIL_VIEW_DESC,
+    D3D12_DESCRIPTOR_HEAP_DESC, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+    D3D12_DESCRIPTOR_HEAP_TYPE, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+    D3D12_DESCRIPTOR_HEAP_TYPE_DSV, D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+    D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, D3D12_FEATURE, D3D12_FEATURE_ARCHITECTURE,
+    D3D12_FEATURE_ARCHITECTURE1, D3D12_FEATURE_D3D12_OPTIONS, D3D12_FEATURE_D3D12_OPTIONS1,
+    D3D12_FEATURE_D3D12_OPTIONS5, D3D12_FEATURE_D3D12_OPTIONS7, D3D12_FEATURE_D3D12_OPTIONS12,
+    D3D12_FEATURE_DATA_ARCHITECTURE, D3D12_FEATURE_DATA_ARCHITECTURE1,
+    D3D12_FEATURE_DATA_D3D12_OPTIONS, D3D12_FEATURE_DATA_D3D12_OPTIONS1,
+    D3D12_FEATURE_DATA_D3D12_OPTIONS5, D3D12_FEATURE_DATA_D3D12_OPTIONS7,
+    D3D12_FEATURE_DATA_D3D12_OPTIONS12, D3D12_FEATURE_DATA_EXISTING_HEAPS,
+    D3D12_FEATURE_DATA_FEATURE_LEVELS, D3D12_FEATURE_DATA_FORMAT_SUPPORT,
+    D3D12_FEATURE_DATA_GPU_VIRTUAL_ADDRESS_SUPPORT, D3D12_FEATURE_DATA_MULTISAMPLE_QUALITY_LEVELS,
+    D3D12_FEATURE_DATA_ROOT_SIGNATURE, D3D12_FEATURE_DATA_SHADER_CACHE,
+    D3D12_FEATURE_DATA_SHADER_MODEL, D3D12_FEATURE_EXISTING_HEAPS, D3D12_FEATURE_FEATURE_LEVELS,
+    D3D12_FEATURE_FORMAT_SUPPORT, D3D12_FEATURE_GPU_VIRTUAL_ADDRESS_SUPPORT,
+    D3D12_FEATURE_MULTISAMPLE_QUALITY_LEVELS, D3D12_FEATURE_ROOT_SIGNATURE,
+    D3D12_FEATURE_SHADER_CACHE, D3D12_FEATURE_SHADER_MODEL, D3D12_FENCE_FLAGS,
+    D3D12_FORMAT_SUPPORT1_BLENDABLE, D3D12_FORMAT_SUPPORT1_BUFFER,
     D3D12_FORMAT_SUPPORT1_CAST_WITHIN_BIT_LAYOUT, D3D12_FORMAT_SUPPORT1_DEPTH_STENCIL,
     D3D12_FORMAT_SUPPORT1_DISPLAY, D3D12_FORMAT_SUPPORT1_IA_INDEX_BUFFER,
     D3D12_FORMAT_SUPPORT1_IA_VERTEX_BUFFER, D3D12_FORMAT_SUPPORT1_MIP,
@@ -131,19 +132,46 @@ use crate::types::{
     D3D12_HEAP_FLAG_NONE, D3D12_HEAP_FLAG_SHARED, D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER,
     D3D12_HEAP_FLAGS, D3D12_HEAP_FLAGS_DOCUMENTED_MASK, D3D12_HEAP_FLAGS_REFUSED_MASK,
     D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE, D3D12_HEAP_TYPE_CUSTOM, D3D12_HEAP_TYPE_DEFAULT,
-    D3D12_MEMORY_POOL_L0, D3D12_MEMORY_POOL_UNKNOWN, D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
-    D3D12_RENDER_TARGET_VIEW_DESC, D3D12_RESOURCE_ALLOCATION_INFO, D3D12_RESOURCE_DESC,
-    D3D12_RESOURCE_DESC1, D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_DIMENSION_TEXTURE1D,
-    D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_DIMENSION_TEXTURE3D,
-    D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
-    D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS,
-    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE,
-    D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE,
+    D3D12_INPUT_LAYOUT_DESC, D3D12_MEMORY_POOL_L0, D3D12_MEMORY_POOL_UNKNOWN,
+    D3D12_PIPELINE_STATE_STREAM_DESC, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE,
+    D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND,
+    D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS,
+    D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL,
+    D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT,
+    D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1,
+    D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL2, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DS,
+    D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_FLAGS, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS,
+    D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_HS, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_IB_STRIP_CUT_VALUE,
+    D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT,
+    D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MAX_VALID, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS,
+    D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_NODE_MASK,
+    D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS,
+    D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER,
+    D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER1,
+    D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER2,
+    D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS,
+    D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE,
+    D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC,
+    D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK,
+    D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SERIALIZED_ROOT_SIGNATURE,
+    D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_STREAM_OUTPUT,
+    D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VIEW_INSTANCING, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS,
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_PRIMITIVE_TOPOLOGY_TYPE,
+    D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE, D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH,
+    D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT, D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+    D3D12_RASTERIZER_DESC, D3D12_RENDER_TARGET_VIEW_DESC, D3D12_RESOURCE_ALLOCATION_INFO,
+    D3D12_RESOURCE_DESC, D3D12_RESOURCE_DESC1, D3D12_RESOURCE_DIMENSION_BUFFER,
+    D3D12_RESOURCE_DIMENSION_TEXTURE1D, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+    D3D12_RESOURCE_DIMENSION_TEXTURE3D, D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER,
+    D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+    D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE, D3D12_RESOURCE_FLAG_NONE,
+    D3D12_RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE,
     D3D12_RESOURCE_FLAG_VIDEO_DECODE_REFERENCE_ONLY,
     D3D12_RESOURCE_FLAG_VIDEO_ENCODE_REFERENCE_ONLY, D3D12_RESOURCE_FLAGS, D3D12_RESOURCE_STATES,
-    D3D12_SAMPLER_DESC, D3D12_SAMPLER_DESC2, D3D12_SHADER_CACHE_FLAG_DRIVER_VERSIONED,
-    D3D12_SHADER_CACHE_FLAG_USE_WORKING_DIR, D3D12_SHADER_CACHE_MODE_DISK,
-    D3D12_SHADER_CACHE_MODE_MEMORY, D3D12_SHADER_CACHE_SESSION_DESC,
+    D3D12_RT_FORMAT_ARRAY, D3D12_SAMPLER_DESC, D3D12_SAMPLER_DESC2, D3D12_SHADER_BYTECODE,
+    D3D12_SHADER_CACHE_FLAG_DRIVER_VERSIONED, D3D12_SHADER_CACHE_FLAG_USE_WORKING_DIR,
+    D3D12_SHADER_CACHE_MODE_DISK, D3D12_SHADER_CACHE_MODE_MEMORY, D3D12_SHADER_CACHE_SESSION_DESC,
     D3D12_SHADER_CACHE_SUPPORT_SHADER_SESSION_DELETE, D3D12_SHADER_RESOURCE_VIEW_DESC,
     D3D12_TEXTURE_DATA_PITCH_ALIGNMENT, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT,
     D3D12_TEXTURE_LAYOUT_64KB_STANDARD_SWIZZLE, D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE,
@@ -482,9 +510,13 @@ pub struct ID3D12DeviceVtbl {
     /// `ID3D12Device1::SetResidencyPriority` (slot 46, `E_NOTIMPL` stub).
     pub set_residency_priority:
         unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> HRESULT,
-    /// `ID3D12Device2::CreatePipelineState` (slot 47, `E_NOTIMPL` stub).
-    pub create_pipeline_state:
-        unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> HRESULT,
+    /// `ID3D12Device2::CreatePipelineState` (slot 47).
+    pub create_pipeline_state: unsafe extern "win64" fn(
+        *mut c_void,
+        *const D3D12_PIPELINE_STATE_STREAM_DESC,
+        *const GUID,
+        *mut *mut c_void,
+    ) -> HRESULT,
     /// `ID3D12Device3::OpenExistingHeapFromAddress` (slot 48).
     pub open_existing_heap_from_address: unsafe extern "win64" fn(
         *mut c_void,
@@ -1905,37 +1937,23 @@ fn trace_graphics_pso_validation_failure(
     }
 }
 
-unsafe extern "win64" fn dev_create_graphics_pipeline_state(
-    this: *mut c_void,
-    desc: *const D3D12_GRAPHICS_PIPELINE_STATE_DESC,
-    riid: *const GUID,
-    pp_pipeline_state: *mut *mut c_void,
-) -> HRESULT {
-    trace_device_slot(10, "CreateGraphicsPipelineState", this);
-    if pp_pipeline_state.is_null() {
-        return E_POINTER;
-    }
-    // SAFETY: Checked non-null.
-    unsafe { *pp_pipeline_state = std::ptr::null_mut() };
-    // SAFETY: Valid `ID3D12Device`.
-    let Some(dev) = (unsafe { ID3D12Device::from_raw(this) }) else {
-        return E_INVALIDARG;
-    };
-    if desc.is_null() {
-        return E_INVALIDARG;
-    }
-    // SAFETY: Checked non-null.
-    let d = unsafe { &*desc };
+/// Compile and create the shared graphics pipeline object for slots 10 and 47.
+///
+/// Preserves exact error ordering and paired Vertex/Pixel `NYXIA_TRACE_D3D12` PSO diagnostics.
+unsafe fn create_graphics_pipeline_state_object(
+    dev: &ID3D12Device,
+    d: &D3D12_GRAPHICS_PIPELINE_STATE_DESC,
+) -> Result<ComPtr<ID3D12PipelineState>, HRESULT> {
     if d.vs.shader_bytecode.is_null()
         || d.vs.byte_length == 0
         || d.ps.shader_bytecode.is_null()
         || d.ps.byte_length == 0
     {
-        return E_INVALIDARG;
+        return Err(E_INVALIDARG);
     }
     // SAFETY: Valid `ID3D12RootSignature` pointer.
     let Some(rs) = (unsafe { ID3D12RootSignature::from_raw(d.root_signature) }) else {
-        return E_INVALIDARG;
+        return Err(E_INVALIDARG);
     };
     // SAFETY: Caller passes valid VS bytecode slice.
     let vs_bytes =
@@ -1971,7 +1989,7 @@ unsafe extern "win64" fn dev_create_graphics_pipeline_state(
                     ok_count,
                 });
             }
-            return E_FAIL;
+            return Err(E_FAIL);
         }
     };
     let vs_duration_us =
@@ -2009,7 +2027,7 @@ unsafe extern "win64" fn dev_create_graphics_pipeline_state(
                     ok_count,
                 });
             }
-            return E_FAIL;
+            return Err(E_FAIL);
         }
     };
     let ps_duration_us =
@@ -2038,7 +2056,7 @@ unsafe extern "win64" fn dev_create_graphics_pipeline_state(
                     ps_cache_hit,
                     "unsupported_vertex_format",
                 );
-                return E_INVALIDARG;
+                return Err(E_INVALIDARG);
             };
             let offset = if elem.aligned_byte_offset == D3D12_APPEND_ALIGNED_ELEMENT {
                 *slot_offsets.get(&elem.input_slot).unwrap_or(&0)
@@ -2067,7 +2085,7 @@ unsafe extern "win64" fn dev_create_graphics_pipeline_state(
                 ps_cache_hit,
                 "unsupported_rtv_format",
             );
-            return E_INVALIDARG;
+            return Err(E_INVALIDARG);
         };
         let blend_idx = if d.blend_state.independent_blend_enable != 0 {
             i
@@ -2096,7 +2114,7 @@ unsafe extern "win64" fn dev_create_graphics_pipeline_state(
                     ps_cache_hit,
                     "unsupported_dsv_format",
                 );
-                return E_INVALIDARG;
+                return Err(E_INVALIDARG);
             }
         }
     };
@@ -2144,7 +2162,7 @@ unsafe extern "win64" fn dev_create_graphics_pipeline_state(
                     ok_count,
                 });
             }
-            return E_FAIL;
+            return Err(E_FAIL);
         }
     };
     let ok_count = record_successful_graphics_pso();
@@ -2183,8 +2201,500 @@ unsafe extern "win64" fn dev_create_graphics_pipeline_state(
         base_topology,
         variants: Mutex::new(variants),
     };
-    let pso = new_graphics_pipeline(Arc::clone(&dev.state.host), template);
+    Ok(new_graphics_pipeline(Arc::clone(&dev.state.host), template))
+}
+
+unsafe extern "win64" fn dev_create_graphics_pipeline_state(
+    this: *mut c_void,
+    desc: *const D3D12_GRAPHICS_PIPELINE_STATE_DESC,
+    riid: *const GUID,
+    pp_pipeline_state: *mut *mut c_void,
+) -> HRESULT {
+    trace_device_slot(10, "CreateGraphicsPipelineState", this);
+    if pp_pipeline_state.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: Checked non-null.
+    unsafe { *pp_pipeline_state = std::ptr::null_mut() };
+    // SAFETY: Valid `ID3D12Device`.
+    let Some(dev) = (unsafe { ID3D12Device::from_raw(this) }) else {
+        return E_INVALIDARG;
+    };
+    if desc.is_null() {
+        return E_INVALIDARG;
+    }
+    // SAFETY: Checked non-null.
+    let d = unsafe { &*desc };
+    let pso = match unsafe { create_graphics_pipeline_state_object(dev, d) } {
+        Ok(pso) => pso,
+        Err(hr) => return hr,
+    };
     return_com_interface(pso, riid, pp_pipeline_state)
+}
+
+const STREAM_ALIGN: usize = align_of::<*mut c_void>();
+
+#[inline]
+fn checked_align_up(value: usize, align: usize) -> Option<usize> {
+    debug_assert!(align.is_power_of_two());
+    let mask = align - 1;
+    Some(value.checked_add(mask)? & !mask)
+}
+
+/// Win64 `(payload_align, payload_size)` for a valid `D3D12_PIPELINE_STATE_SUBOBJECT_TYPE`.
+///
+/// Returns `None` for reserved (`23`) or out-of-range (`>= 30`) discriminants.
+const fn pipeline_stream_subobject_layout(
+    subobject_type: D3D12_PIPELINE_STATE_SUBOBJECT_TYPE,
+) -> Option<(usize, usize)> {
+    Some(match subobject_type {
+        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE => (8, 8),
+        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS
+        | D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS
+        | D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DS
+        | D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_HS
+        | D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS
+        | D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS
+        | D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS
+        | D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS
+        | D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT
+        | D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO
+        | D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SERIALIZED_ROOT_SIGNATURE => (8, 16),
+        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_STREAM_OUTPUT => (8, 32),
+        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND => (4, 328),
+        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK
+        | D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_IB_STRIP_CUT_VALUE
+        | D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY
+        | D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT
+        | D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_NODE_MASK
+        | D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_FLAGS => (4, 4),
+        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER
+        | D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER1 => (4, 44),
+        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL => (4, 52),
+        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS => (4, 36),
+        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC => (4, 8),
+        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1 => (4, 56),
+        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VIEW_INSTANCING => (8, 24),
+        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL2 => (4, 60),
+        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER2 => (4, 40),
+        _ => return None,
+    })
+}
+
+#[derive(Default)]
+struct CreatePipelineStateTrace {
+    stream_present: bool,
+    kind: &'static str,
+    subobject_count: u32,
+    subobject_mask: u32,
+    riid: Option<GUID>,
+}
+
+struct ParsedPipelineStateStream {
+    seen_mask: u32,
+    saw_unsupported: bool,
+    root_signature: Option<*mut c_void>,
+    vs: Option<D3D12_SHADER_BYTECODE>,
+    ps: Option<D3D12_SHADER_BYTECODE>,
+    cs: Option<D3D12_SHADER_BYTECODE>,
+    blend: Option<D3D12_BLEND_DESC>,
+    sample_mask: Option<u32>,
+    rasterizer: Option<D3D12_RASTERIZER_DESC>,
+    depth_stencil: Option<D3D12_DEPTH_STENCIL_DESC>,
+    input_layout: Option<D3D12_INPUT_LAYOUT_DESC>,
+    primitive_topology: Option<D3D12_PRIMITIVE_TOPOLOGY_TYPE>,
+    rt_formats: D3D12_RT_FORMAT_ARRAY,
+    dsv_format: Option<DXGI_FORMAT>,
+    sample_desc: Option<DXGI_SAMPLE_DESC>,
+    node_mask: Option<u32>,
+    flags: Option<u32>,
+}
+
+/// Parse and validate a `D3D12_PIPELINE_STATE_STREAM_DESC` buffer sequentially using unaligned
+/// reads only, never constructing a `&[u8]` slice spanning unparsed bytes.
+unsafe fn parse_pipeline_state_stream(
+    base: *const u8,
+    size_in_bytes: usize,
+    trace: &mut CreatePipelineStateTrace,
+) -> Result<ParsedPipelineStateStream, HRESULT> {
+    const DS_FAMILY_MASK: u32 = (1 << D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL)
+        | (1 << D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1)
+        | (1 << D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL2);
+    const RS_FAMILY_MASK: u32 = (1 << D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER)
+        | (1 << D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER1)
+        | (1 << D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER2);
+
+    let mut out = ParsedPipelineStateStream {
+        seen_mask: 0,
+        saw_unsupported: false,
+        root_signature: None,
+        vs: None,
+        ps: None,
+        cs: None,
+        blend: None,
+        sample_mask: None,
+        rasterizer: None,
+        depth_stencil: None,
+        input_layout: None,
+        primitive_topology: None,
+        rt_formats: D3D12_RT_FORMAT_ARRAY::default(),
+        dsv_format: None,
+        sample_desc: None,
+        node_mask: None,
+        flags: None,
+    };
+
+    let mut cursor = 0usize;
+    while cursor < size_in_bytes {
+        if size_in_bytes - cursor < 4 {
+            return Err(E_INVALIDARG);
+        }
+        // SAFETY: `cursor + 4 <= size_in_bytes` within the validated stream buffer.
+        let subobject_type = unsafe { std::ptr::read_unaligned(base.add(cursor).cast::<u32>()) };
+        if subobject_type == 23 || subobject_type >= D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MAX_VALID {
+            return Err(E_INVALIDARG);
+        }
+        let bit = 1u32 << subobject_type;
+        if out.seen_mask & bit != 0 {
+            return Err(E_INVALIDARG);
+        }
+        let next_mask = out.seen_mask | bit;
+        if (next_mask & DS_FAMILY_MASK).count_ones() > 1
+            || (next_mask & RS_FAMILY_MASK).count_ones() > 1
+        {
+            return Err(E_INVALIDARG);
+        }
+        out.seen_mask = next_mask;
+        trace.subobject_mask = next_mask;
+        trace.subobject_count += 1;
+
+        let Some((payload_align, payload_size)) = pipeline_stream_subobject_layout(subobject_type)
+        else {
+            return Err(E_INVALIDARG);
+        };
+        let Some(payload_off) = checked_align_up(cursor + 4, payload_align) else {
+            return Err(E_INVALIDARG);
+        };
+        let Some(payload_end) = payload_off.checked_add(payload_size) else {
+            return Err(E_INVALIDARG);
+        };
+        if payload_end > size_in_bytes {
+            return Err(E_INVALIDARG);
+        }
+
+        // SAFETY: Every read below is bounded by `payload_off + size_of::<T>() <= payload_end <= size_in_bytes`
+        // and uses `ptr::read_unaligned`.
+        unsafe {
+            let ptr = base.add(payload_off);
+            match subobject_type {
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE => {
+                    out.root_signature = Some(std::ptr::read_unaligned(ptr.cast::<*mut c_void>()));
+                }
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS => {
+                    out.vs = Some(std::ptr::read_unaligned(
+                        ptr.cast::<D3D12_SHADER_BYTECODE>(),
+                    ));
+                }
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS => {
+                    out.ps = Some(std::ptr::read_unaligned(
+                        ptr.cast::<D3D12_SHADER_BYTECODE>(),
+                    ));
+                }
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS => {
+                    out.cs = Some(std::ptr::read_unaligned(
+                        ptr.cast::<D3D12_SHADER_BYTECODE>(),
+                    ));
+                }
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND => {
+                    out.blend = Some(std::ptr::read_unaligned(ptr.cast::<D3D12_BLEND_DESC>()));
+                }
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK => {
+                    out.sample_mask = Some(std::ptr::read_unaligned(ptr.cast::<u32>()));
+                }
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER => {
+                    out.rasterizer = Some(std::ptr::read_unaligned(
+                        ptr.cast::<D3D12_RASTERIZER_DESC>(),
+                    ));
+                }
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL => {
+                    out.depth_stencil = Some(std::ptr::read_unaligned(
+                        ptr.cast::<D3D12_DEPTH_STENCIL_DESC>(),
+                    ));
+                }
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT => {
+                    let il = std::ptr::read_unaligned(ptr.cast::<D3D12_INPUT_LAYOUT_DESC>());
+                    if il.num_elements > 0 && il.input_element_descs.is_null() {
+                        return Err(E_INVALIDARG);
+                    }
+                    out.input_layout = Some(il);
+                }
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_IB_STRIP_CUT_VALUE => {
+                    match std::ptr::read_unaligned(ptr.cast::<u32>()) {
+                        0 => {}
+                        1 | 2 => out.saw_unsupported = true,
+                        _ => return Err(E_INVALIDARG),
+                    }
+                }
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY => {
+                    let topo = std::ptr::read_unaligned(ptr.cast::<u32>());
+                    match topo {
+                        D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT
+                        | D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE
+                        | D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE => {
+                            out.primitive_topology = Some(topo);
+                        }
+                        D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH => out.saw_unsupported = true,
+                        _ => return Err(E_INVALIDARG),
+                    }
+                }
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS => {
+                    let rt = std::ptr::read_unaligned(ptr.cast::<D3D12_RT_FORMAT_ARRAY>());
+                    if rt.num_render_targets > 8 {
+                        return Err(E_INVALIDARG);
+                    }
+                    out.rt_formats = rt;
+                }
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT => {
+                    out.dsv_format = Some(std::ptr::read_unaligned(ptr.cast::<DXGI_FORMAT>()));
+                }
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC => {
+                    let sd = std::ptr::read_unaligned(ptr.cast::<DXGI_SAMPLE_DESC>());
+                    if sd.count == 0 {
+                        return Err(E_INVALIDARG);
+                    }
+                    out.sample_desc = Some(sd);
+                }
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_NODE_MASK => {
+                    out.node_mask = Some(std::ptr::read_unaligned(ptr.cast::<u32>()));
+                }
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO => {
+                    let cached =
+                        std::ptr::read_unaligned(ptr.cast::<D3D12_CACHED_PIPELINE_STATE>());
+                    if cached.p_cached_blob.is_null() && cached.cached_blob_size_in_bytes != 0 {
+                        return Err(E_INVALIDARG);
+                    }
+                }
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_FLAGS => {
+                    out.flags = Some(std::ptr::read_unaligned(ptr.cast::<u32>()));
+                }
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1 => {
+                    let ds1 = std::ptr::read_unaligned(ptr.cast::<D3D12_DEPTH_STENCIL_DESC1>());
+                    if ds1.depth_bounds_test_enable != 0 {
+                        out.saw_unsupported = true;
+                    } else {
+                        out.depth_stencil = Some(ds1.prefix());
+                    }
+                }
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DS
+                | D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_HS
+                | D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS
+                | D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_STREAM_OUTPUT
+                | D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VIEW_INSTANCING
+                | D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS
+                | D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS
+                | D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL2
+                | D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER1
+                | D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER2
+                | D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SERIALIZED_ROOT_SIGNATURE => {
+                    out.saw_unsupported = true;
+                }
+                _ => return Err(E_INVALIDARG),
+            }
+        }
+
+        let Some(next_cursor) = checked_align_up(payload_end, STREAM_ALIGN) else {
+            return Err(E_INVALIDARG);
+        };
+        if next_cursor > size_in_bytes && payload_end < size_in_bytes {
+            return Err(E_INVALIDARG);
+        }
+        cursor = next_cursor;
+    }
+
+    Ok(out)
+}
+
+unsafe fn create_pipeline_state_inner(
+    this: *mut c_void,
+    desc: *const D3D12_PIPELINE_STATE_STREAM_DESC,
+    riid: *const GUID,
+    pp_pipeline_state: *mut *mut c_void,
+    trace: &mut CreatePipelineStateTrace,
+) -> HRESULT {
+    const GFX_SHADER_MASK: u32 = (1 << D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS)
+        | (1 << D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS)
+        | (1 << D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DS)
+        | (1 << D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_HS)
+        | (1 << D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS)
+        | (1 << D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS)
+        | (1 << D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS);
+    const GFX_ONLY_STATE_MASK: u32 = (1 << D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_STREAM_OUTPUT)
+        | (1 << D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND)
+        | (1 << D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK)
+        | (1 << D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER)
+        | (1 << D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL)
+        | (1 << D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT)
+        | (1 << D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_IB_STRIP_CUT_VALUE)
+        | (1 << D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY)
+        | (1 << D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS)
+        | (1 << D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT)
+        | (1 << D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC)
+        | (1 << D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1)
+        | (1 << D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VIEW_INSTANCING)
+        | (1 << D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL2)
+        | (1 << D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER1)
+        | (1 << D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER2);
+
+    trace_device_slot(47, "CreatePipelineState", this);
+    if pp_pipeline_state.is_null() {
+        return E_POINTER;
+    }
+    if !(pp_pipeline_state as usize).is_multiple_of(STREAM_ALIGN) {
+        return E_INVALIDARG;
+    }
+    // SAFETY: Non-null, aligned out pointer; zeroed before any other validation.
+    unsafe { *pp_pipeline_state = std::ptr::null_mut() };
+    if !is_active_device(this) {
+        return E_INVALIDARG;
+    }
+    // SAFETY: `is_active_device(this)` confirmed a live registered `ID3D12Device` pointer.
+    let Some(dev) = (unsafe { ID3D12Device::from_raw(this) }) else {
+        return E_INVALIDARG;
+    };
+    if desc.is_null() {
+        return E_INVALIDARG;
+    }
+    // SAFETY: Non-null descriptor pointer; copied with an unaligned read.
+    let stream_desc = unsafe { std::ptr::read_unaligned(desc) };
+    if stream_desc.size_in_bytes == 0 || stream_desc.p_pipeline_state_subobject_stream.is_null() {
+        return E_INVALIDARG;
+    }
+    trace.stream_present = true;
+    if stream_desc.size_in_bytes > isize::MAX as usize {
+        return E_INVALIDARG;
+    }
+    let base = stream_desc.p_pipeline_state_subobject_stream as *const u8;
+    if !(base as usize).is_multiple_of(STREAM_ALIGN) {
+        return E_INVALIDARG;
+    }
+    if (base as usize)
+        .checked_add(stream_desc.size_in_bytes)
+        .is_none()
+    {
+        return E_INVALIDARG;
+    }
+
+    let parsed =
+        match unsafe { parse_pipeline_state_stream(base, stream_desc.size_in_bytes, trace) } {
+            Ok(parsed) => parsed,
+            Err(hr) => return hr,
+        };
+
+    let has_cs = parsed.seen_mask & (1 << D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS) != 0;
+    let has_gfx_shader = parsed.seen_mask & GFX_SHADER_MASK != 0;
+    let has_gfx_only_state = parsed.seen_mask & GFX_ONLY_STATE_MASK != 0;
+
+    if has_cs && (has_gfx_shader || has_gfx_only_state) {
+        trace.kind = "mixed";
+        return E_INVALIDARG;
+    }
+    if parsed.saw_unsupported {
+        trace.kind = "unsupported";
+        return E_NOTIMPL;
+    }
+
+    let pso = if has_cs {
+        trace.kind = "compute";
+        let Some(cs) = parsed.cs else {
+            return E_INVALIDARG;
+        };
+        let cs_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            root_signature: parsed.root_signature.unwrap_or(std::ptr::null_mut()),
+            cs,
+            node_mask: parsed.node_mask.unwrap_or(0),
+            cached_pso: std::ptr::null(),
+            cached_pso_size: 0,
+            flags: parsed.flags.unwrap_or(0),
+        };
+        let (root_sig, rs_meta) = match unsafe { validate_compute_pipeline_state(&cs_desc) } {
+            Ok(validated) => validated,
+            Err(hr) => return hr,
+        };
+        match unsafe { create_compute_pipeline_state_object(dev, &cs_desc, root_sig, &rs_meta) } {
+            Ok(pso) => pso,
+            Err(hr) => return hr,
+        }
+    } else if parsed.vs.is_some() || parsed.ps.is_some() {
+        trace.kind = "graphics";
+        let (Some(vs), Some(ps)) = (parsed.vs, parsed.ps) else {
+            return E_INVALIDARG;
+        };
+        let gfx_desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+            root_signature: parsed.root_signature.unwrap_or(std::ptr::null_mut()),
+            vs,
+            ps,
+            blend_state: parsed.blend.unwrap_or_default(),
+            sample_mask: parsed.sample_mask.unwrap_or(u32::MAX),
+            rasterizer_state: parsed.rasterizer.unwrap_or_default(),
+            depth_stencil_state: parsed.depth_stencil.unwrap_or_default(),
+            input_layout: parsed.input_layout.unwrap_or_default(),
+            primitive_topology_type: parsed
+                .primitive_topology
+                .unwrap_or(D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE),
+            num_render_targets: parsed.rt_formats.num_render_targets,
+            rtv_formats: parsed.rt_formats.rt_formats,
+            dsv_format: parsed.dsv_format.unwrap_or(DXGI_FORMAT_UNKNOWN),
+            sample_desc: parsed.sample_desc.unwrap_or_default(),
+            node_mask: parsed.node_mask.unwrap_or(0),
+            flags: parsed.flags.unwrap_or(0),
+        };
+        match unsafe { create_graphics_pipeline_state_object(dev, &gfx_desc) } {
+            Ok(pso) => pso,
+            Err(hr) => return hr,
+        }
+    } else {
+        trace.kind = "none";
+        return E_INVALIDARG;
+    };
+
+    let riid_copy: Option<GUID> = if riid.is_null() {
+        None
+    } else {
+        // SAFETY: Caller passes a readable GUID when `riid` is non-null; unaligned read allowed.
+        Some(unsafe { std::ptr::read_unaligned(riid) })
+    };
+    trace.riid = riid_copy;
+    let riid_ptr: *const GUID = match riid_copy.as_ref() {
+        Some(guid) => guid as *const GUID,
+        None => std::ptr::null(),
+    };
+    return_com_interface(pso, riid_ptr, pp_pipeline_state)
+}
+
+/// `ID3D12Device2::CreatePipelineState` (slot 47).
+pub(crate) unsafe extern "win64" fn dev_create_pipeline_state(
+    this: *mut c_void,
+    desc: *const D3D12_PIPELINE_STATE_STREAM_DESC,
+    riid: *const GUID,
+    pp_pipeline_state: *mut *mut c_void,
+) -> HRESULT {
+    let mut trace = CreatePipelineStateTrace {
+        kind: "none",
+        ..Default::default()
+    };
+    let hr =
+        unsafe { create_pipeline_state_inner(this, desc, riid, pp_pipeline_state, &mut trace) };
+    trace_create_pipeline_state(
+        this,
+        trace.stream_present,
+        trace.kind,
+        trace.subobject_count,
+        trace.subobject_mask,
+        trace.riid.as_ref(),
+        !pp_pipeline_state.is_null(),
+        hr,
+    );
+    hr
 }
 
 fn resolve_descriptor_destination(
