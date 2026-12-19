@@ -176,6 +176,15 @@ pub(crate) struct BootProbeSummary {
     /// Pixel dimensions `[width, height]` of the dumped first frame, or `null` if none was dumped.
     #[serde(default)]
     pub(crate) first_frame_dimensions: Option<[u32; 2]>,
+    /// Whether `--dump-first-nonblack-frame` successfully persisted a non-black frame as a valid PNG.
+    #[serde(default)]
+    pub(crate) first_nonblack_frame_dumped: bool,
+    /// Pixel dimensions `[width, height]` of the dumped first non-black frame, or `null` if none was dumped.
+    #[serde(default)]
+    pub(crate) first_nonblack_frame_dimensions: Option<[u32; 2]>,
+    /// Zero-based presented frame index of the dumped first non-black frame, or `null` if none was dumped.
+    #[serde(default)]
+    pub(crate) first_nonblack_frame_index: Option<u64>,
     /// GPU execution milestone counters observed during the probe.
     #[serde(default)]
     pub(crate) gpu_milestones: BootGpuMilestonesSummary,
@@ -210,6 +219,9 @@ impl BootProbeSummary {
             frames_presented: 0,
             first_frame_dumped: false,
             first_frame_dimensions: None,
+            first_nonblack_frame_dumped: false,
+            first_nonblack_frame_dimensions: None,
+            first_nonblack_frame_index: None,
             gpu_milestones: BootGpuMilestonesSummary::default(),
         }
     }
@@ -265,8 +277,20 @@ pub(crate) fn verbose_diagnostic_line(summary: &BootProbeSummary) -> String {
         Some([w, h]) => format!(" first_frame_dims={w}x{h}"),
         None => String::new(),
     };
+    let nonblack_suffix = if summary.first_nonblack_frame_dumped {
+        let mut s = " first_nonblack_frame_dumped=true".to_string();
+        if let Some([w, h]) = summary.first_nonblack_frame_dimensions {
+            s.push_str(&format!(" first_nonblack_frame_dims={w}x{h}"));
+        }
+        if let Some(idx) = summary.first_nonblack_frame_index {
+            s.push_str(&format!(" first_nonblack_frame_index={idx}"));
+        }
+        s
+    } else {
+        String::new()
+    };
     format!(
-        "{BOOT_SUMMARY_TAG} diagnostic stage={} status={}{} timeout_ms={} elapsed_ms={} gpu_runtime={} host_fault_logs={} guest_faults={} guest_breakpoints={} d3d12_trace_enabled={} hle_trace_requested={} hle_recent_calls_retained={} frames_presented={} first_frame_dumped={}{dims_suffix}\n",
+        "{BOOT_SUMMARY_TAG} diagnostic stage={} status={}{} timeout_ms={} elapsed_ms={} gpu_runtime={} host_fault_logs={} guest_faults={} guest_breakpoints={} d3d12_trace_enabled={} hle_trace_requested={} hle_recent_calls_retained={} frames_presented={} first_frame_dumped={}{dims_suffix}{nonblack_suffix}\n",
         summary.stage.as_str(),
         summary.status.as_str(),
         exit_code_suffix(summary),
@@ -465,6 +489,9 @@ mod tests {
             frames_presented: 0,
             first_frame_dumped: false,
             first_frame_dimensions: None,
+            first_nonblack_frame_dumped: false,
+            first_nonblack_frame_dimensions: None,
+            first_nonblack_frame_index: None,
             gpu_milestones: BootGpuMilestonesSummary::default(),
         }
     }
@@ -549,6 +576,9 @@ mod tests {
             assert_eq!(value["frames_presented"], 0);
             assert_eq!(value["first_frame_dumped"], false);
             assert!(value["first_frame_dimensions"].is_null());
+            assert_eq!(value["first_nonblack_frame_dumped"], false);
+            assert!(value["first_nonblack_frame_dimensions"].is_null());
+            assert!(value["first_nonblack_frame_index"].is_null());
             assert_eq!(value["gpu_milestones"]["successful_compute_psos"], 0);
             assert_eq!(value["gpu_milestones"]["successful_graphics_psos"], 0);
             assert_eq!(value["gpu_milestones"]["compute_dispatches"], 0);
@@ -566,6 +596,9 @@ mod tests {
                     "faults",
                     "first_frame_dimensions",
                     "first_frame_dumped",
+                    "first_nonblack_frame_dimensions",
+                    "first_nonblack_frame_dumped",
+                    "first_nonblack_frame_index",
                     "frames_presented",
                     "gpu_milestones",
                     "gpu_runtime",
@@ -620,6 +653,9 @@ mod tests {
         assert_eq!(err_value["frames_presented"], 0);
         assert_eq!(err_value["first_frame_dumped"], false);
         assert!(err_value["first_frame_dimensions"].is_null());
+        assert_eq!(err_value["first_nonblack_frame_dumped"], false);
+        assert!(err_value["first_nonblack_frame_dimensions"].is_null());
+        assert!(err_value["first_nonblack_frame_index"].is_null());
         assert_eq!(err_value["gpu_milestones"]["successful_compute_psos"], 0);
         assert_eq!(err_value["gpu_milestones"]["successful_graphics_psos"], 0);
         assert_eq!(err_value["gpu_milestones"]["compute_dispatches"], 0);
@@ -656,6 +692,9 @@ mod tests {
         assert_eq!(legacy.frames_presented, 0);
         assert!(!legacy.first_frame_dumped);
         assert_eq!(legacy.first_frame_dimensions, None);
+        assert!(!legacy.first_nonblack_frame_dumped);
+        assert_eq!(legacy.first_nonblack_frame_dimensions, None);
+        assert_eq!(legacy.first_nonblack_frame_index, None);
         assert_eq!(legacy.gpu_milestones, BootGpuMilestonesSummary::default());
 
         // All GPU runtime enum tokens serialize exactly.
@@ -692,6 +731,9 @@ mod tests {
             "frames_presented",
             "first_frame_dumped",
             "first_frame_dimensions",
+            "first_nonblack_frame_dumped",
+            "first_nonblack_frame_dimensions",
+            "first_nonblack_frame_index",
             "gpu_milestones",
         ]
         .iter()
@@ -770,6 +812,16 @@ mod tests {
         assert_eq!(
             render_boot_probe_stdout("", &dumped, BootVerbosity::Verbose),
             dumped_footer
+        );
+
+        let mut dumped_nb = dumped.clone();
+        dumped_nb.first_nonblack_frame_dumped = true;
+        dumped_nb.first_nonblack_frame_dimensions = Some([64, 32]);
+        dumped_nb.first_nonblack_frame_index = Some(2);
+        let dumped_nb_footer = "[nyxia-boot] diagnostic stage=entry status=EXITED exit_code=42 timeout_ms=5000 elapsed_ms=17 gpu_runtime=cpu_only_hle host_fault_logs=1 guest_faults=2 guest_breakpoints=3 d3d12_trace_enabled=true hle_trace_requested=true hle_recent_calls_retained=5 frames_presented=3 first_frame_dumped=true first_frame_dims=64x32 first_nonblack_frame_dumped=true first_nonblack_frame_dims=64x32 first_nonblack_frame_index=2\n";
+        assert_eq!(
+            render_boot_probe_stdout("", &dumped_nb, BootVerbosity::Verbose),
+            dumped_nb_footer
         );
 
         // Timeout/Map omit exit_code and render exact field order.
