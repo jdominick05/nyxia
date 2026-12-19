@@ -41,6 +41,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_SystemInformation",
 ] }
 zstd = "0.13"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 gfx10-spv = { git = "https://github.com/jdominick05/gantry", rev = "f71c6b7ba33006b1210723447fe4e9f6054c37ca" }
 gantry-host-api = { git = "https://github.com/jdominick05/gantry", rev = "f71c6b7ba33006b1210723447fe4e9f6054c37ca" }
 gantry-host = { git = "https://github.com/jdominick05/gantry", rev = "f71c6b7ba33006b1210723447fe4e9f6054c37ca" }

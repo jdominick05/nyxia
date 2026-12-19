@@ -904,6 +904,23 @@ pub struct SpirvValSummary {
     pub failure_categories: Vec<ReasonCount>,
 }
 
+/// Optional telemetry for stripped `NOBC` -> `XBCH` -> `FSSM` native GFX10.3 shaders.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NobcFssmSummary {
+    /// Unique stripped `NOBC` containers whose `XBCH`/`FSSM` payload unpacked cleanly.
+    pub unpacked_unique: u64,
+    /// Unique unpacked `FSSM` shaders compiled cleanly via `gfx10-spv`.
+    pub compiled_ok_unique: u64,
+    /// Unique unpacked `FSSM` shaders that failed compilation or lacked required metadata.
+    pub compiled_failed_unique: u64,
+    /// Unique compiled `FSSM` shaders that passed `spirv-val`.
+    pub spirv_val_passed_unique: u64,
+    /// Unique compiled `FSSM` shaders that failed `spirv-val`.
+    pub spirv_val_failed_unique: u64,
+    /// Sanitized unpack, compile, and `spirv-val` failure reasons.
+    pub failure_reasons: Vec<ReasonCount>,
+}
+
 /// Deterministic, privacy-safe summary produced by [`DxilScanner::finish`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DxilScanSummary {
@@ -933,6 +950,8 @@ pub struct DxilScanSummary {
     pub compile_outcomes_unique: CompileOutcomeCounts,
     /// Optional `spirv-val` validation summary.
     pub spirv_val: SpirvValSummary,
+    /// Optional telemetry for stripped `NOBC`/`XBCH`/`FSSM` native GFX10.3 shaders.
+    pub nobc_fssm: NobcFssmSummary,
     /// Sorted shader model inventory.
     pub shader_models: Vec<ShaderModelCount>,
     /// Sorted shader model inventory for stripped `NOBC` DXIL containers.
@@ -1024,6 +1043,7 @@ struct CachedScanResult {
     outcome: CompileOutcomeKind,
     has_priv: bool,
     blockers: Vec<BlockerKey>,
+    nobc_fssm_failure: Option<String>,
 }
 
 /// Stateful, bounded-memory offline DXIL compatibility scanner with BLAKE3 deduplication.
@@ -1043,6 +1063,12 @@ pub struct DxilScanner {
     spirv_val_passed_unique: u64,
     spirv_val_failed_unique: u64,
     spirv_val_skipped_unique: u64,
+    nobc_fssm_unpacked_unique: u64,
+    nobc_fssm_compiled_ok_unique: u64,
+    nobc_fssm_compiled_failed_unique: u64,
+    nobc_fssm_spirv_val_passed_unique: u64,
+    nobc_fssm_spirv_val_failed_unique: u64,
+    nobc_fssm_failures: BTreeMap<String, CountPair>,
     shader_models: BTreeMap<(String, u8, u8), (bool, CountPair)>,
     stripped_nobc_shader_models: BTreeMap<(String, u8, u8), (bool, CountPair)>,
     unsupported_dxops: BTreeMap<(u32, String), CountPair>,
@@ -1078,6 +1104,12 @@ impl DxilScanner {
             spirv_val_passed_unique: 0,
             spirv_val_failed_unique: 0,
             spirv_val_skipped_unique: 0,
+            nobc_fssm_unpacked_unique: 0,
+            nobc_fssm_compiled_ok_unique: 0,
+            nobc_fssm_compiled_failed_unique: 0,
+            nobc_fssm_spirv_val_passed_unique: 0,
+            nobc_fssm_spirv_val_failed_unique: 0,
+            nobc_fssm_failures: BTreeMap::new(),
             shader_models: BTreeMap::new(),
             stripped_nobc_shader_models: BTreeMap::new(),
             unsupported_dxops: BTreeMap::new(),
@@ -1311,6 +1343,12 @@ impl DxilScanner {
             for b in &cached.blockers {
                 self.bump_blocker(b, false);
             }
+            if let Some(reason) = &cached.nobc_fssm_failure {
+                self.nobc_fssm_failures
+                    .entry(reason.clone())
+                    .or_default()
+                    .total += 1;
+            }
             return;
         }
 
@@ -1332,6 +1370,7 @@ impl DxilScanner {
                     outcome,
                     has_priv: false,
                     blockers: Vec::new(),
+                    nobc_fssm_failure: None,
                 },
             );
             return;
@@ -1353,6 +1392,7 @@ impl DxilScanner {
                     outcome,
                     has_priv: false,
                     blockers: Vec::new(),
+                    nobc_fssm_failure: None,
                 },
             );
             return;
@@ -1387,13 +1427,55 @@ impl DxilScanner {
                 .or_insert((kind_supported, CountPair::default()));
             entry.1.unique += 1;
             entry.1.total += 1;
+            let nobc_fssm_failure = if crate::nobc_fssm::has_xbch_tail(dxil_bytes) {
+                match crate::nobc_fssm::unpack_nobc_fssm(dxil_bytes) {
+                    Ok(_) => {
+                        self.nobc_fssm_unpacked_unique += 1;
+                        if let Some(stage) = raw_hdr.stage {
+                            match crate::nobc_fssm::compile_nobc_fssm_to_spirv(
+                                &container, dxil_bytes, stage, None,
+                            ) {
+                                Ok(words) => {
+                                    self.nobc_fssm_compiled_ok_unique += 1;
+                                    if self.options.spirv_val_requested && self.spirv_val_available
+                                    {
+                                        match validate_spirv(&words) {
+                                            None => {
+                                                self.nobc_fssm_spirv_val_passed_unique += 1;
+                                                None
+                                            }
+                                            Some(cat) => {
+                                                self.nobc_fssm_spirv_val_failed_unique += 1;
+                                                Some(format!("spirv_val:{cat}"))
+                                            }
+                                        }
+                                    } else {
+                                        None
+                                    }
+                                }
+                                Err(e) => {
+                                    self.nobc_fssm_compiled_failed_unique += 1;
+                                    Some(sanitize_emit_error(&e).to_string())
+                                }
+                            }
+                        } else {
+                            self.nobc_fssm_compiled_failed_unique += 1;
+                            Some("NOBC FSSM unsupported shader kind".to_string())
+                        }
+                    }
+                    Err(e) => Some(sanitize_emit_error(&e).to_string()),
+                }
+            } else {
+                None
+            };
             outcome = CompileOutcomeKind::SkippedStrippedNobc;
-            self.finalize_unique_container(
+            self.finalize_unique_container_with_fssm(
                 digest,
                 shader_model,
                 outcome,
                 container.has_priv,
                 blocker_set,
+                nobc_fssm_failure,
             );
             return;
         }
@@ -1597,6 +1679,25 @@ impl DxilScanner {
         has_priv: bool,
         blocker_set: BTreeSet<BlockerKey>,
     ) {
+        self.finalize_unique_container_with_fssm(
+            digest,
+            shader_model,
+            outcome,
+            has_priv,
+            blocker_set,
+            None,
+        );
+    }
+
+    fn finalize_unique_container_with_fssm(
+        &mut self,
+        digest: [u8; 32],
+        shader_model: Option<(String, u8, u8, bool)>,
+        outcome: CompileOutcomeKind,
+        has_priv: bool,
+        blocker_set: BTreeSet<BlockerKey>,
+        nobc_fssm_failure: Option<String>,
+    ) {
         bump_outcome(&mut self.compile_outcomes, outcome);
         bump_outcome(&mut self.compile_outcomes_unique, outcome);
         if has_priv && outcome == CompileOutcomeKind::SkippedStrippedNobc {
@@ -1607,6 +1708,11 @@ impl DxilScanner {
         for b in &blockers {
             self.bump_blocker(b, true);
         }
+        if let Some(reason) = &nobc_fssm_failure {
+            let pair = self.nobc_fssm_failures.entry(reason.clone()).or_default();
+            pair.unique += 1;
+            pair.total += 1;
+        }
         self.seen.insert(
             digest,
             CachedScanResult {
@@ -1614,6 +1720,7 @@ impl DxilScanner {
                 outcome,
                 has_priv,
                 blockers,
+                nobc_fssm_failure,
             },
         );
     }
@@ -1757,6 +1864,7 @@ impl DxilScanner {
         let mut root_sig_issues = sort_reason_counts(self.root_sig_issues);
         let mut emit_errors = sort_reason_counts(self.emit_errors);
         let mut spirv_val_failure_categories = sort_reason_counts(self.spirv_val_failures);
+        let nobc_fssm_failure_reasons = sort_reason_counts(self.nobc_fssm_failures);
 
         let mut top_blockers: Vec<TopBlockerEntry> = Vec::new();
         for sm in &shader_models {
@@ -1875,6 +1983,14 @@ impl DxilScanner {
                 failed_unique: self.spirv_val_failed_unique,
                 skipped_unique: self.spirv_val_skipped_unique,
                 failure_categories: spirv_val_failure_categories,
+            },
+            nobc_fssm: NobcFssmSummary {
+                unpacked_unique: self.nobc_fssm_unpacked_unique,
+                compiled_ok_unique: self.nobc_fssm_compiled_ok_unique,
+                compiled_failed_unique: self.nobc_fssm_compiled_failed_unique,
+                spirv_val_passed_unique: self.nobc_fssm_spirv_val_passed_unique,
+                spirv_val_failed_unique: self.nobc_fssm_spirv_val_failed_unique,
+                failure_reasons: nobc_fssm_failure_reasons,
             },
             shader_models,
             stripped_nobc_shader_models,

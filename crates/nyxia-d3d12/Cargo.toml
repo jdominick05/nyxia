@@ -10,6 +10,7 @@ readme.workspace = true
 
 [dependencies]
 blake3.workspace = true
+flate2.workspace = true
 gantry-host-api.workspace = true
 gfx10-spv.workspace = true
 thiserror.workspace = true

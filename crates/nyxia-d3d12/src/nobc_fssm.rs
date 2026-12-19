@@ -1,0 +1,721 @@
+//! Clean-room unpacker and `gfx10-spv` bridge for stripped `NOBC` DXIL chunks
+//! carrying `XBCH` v3 zlib-compressed `FSSM` v0x101 native GFX10.3 shader binaries.
+//!
+//! Container layout:
+//! - Standard DXBC container with `ISG1`/`OSG1` signatures, optional `PRIV`, and a `DXIL` chunk.
+//! - Inside the `DXIL` chunk, the `DxilProgramHeader`-addressed bitcode payload starts with
+//!   the 4-byte `b"NOBC"` sentinel (`0x4342_4F4E`).
+//! - Following `b"NOBC"` is an `XBCH` v3 envelope (optionally preceded by a table header):
+//!   - `+0x00`: `b"XBCH"` magic (4 bytes)
+//!   - `+0x04`: version (`3`, `u32` LE)
+//!   - `+0x08`: `compressed_size` (`u32` LE)
+//!   - `+0x10`: `uncompressed_size` (`u32` LE)
+//!   - `+0x18`: zlib stream of length `compressed_size`
+//! - Decompressing the zlib stream yields an `FSSM` v0x101 image:
+//!   - `+0x00`: `b"FSSM"` magic (4 bytes)
+//!   - `+0x04`: version (`0x101`, `u32` LE)
+//!   - `+0x08`: `body_len` (`u32` LE, `body_len + 16 <= raw.len()`)
+//!   - `+0x10`: `section_count` (`u32` LE)
+//!   - `+0xC0`: `code_off` (`u32` LE, `>= 0xF0`, 4-byte aligned)
+//!   - `+0xC8`: `code_size` (`u32` LE, `> 0`, 4-byte aligned)
+//!   - `+0xE8`: `code_end` (`u32` LE, `== code_off + code_size`, `<= raw.len()`)
+//! - `&raw[code_off..code_end]` holds raw AMD RDNA2 / GFX10.3 machine code dwords,
+//!   typically terminated by `s_endpgm` (`0xBF81_0000`) and optional trailing
+//!   `s_code_end` (`0xBF9F_0000`) padding.
+
+use std::collections::{BTreeSet, HashSet};
+use std::io::Read;
+
+use flate2::read::ZlibDecoder;
+use gantry_host_api::pipeline::ShaderStage;
+use gfx10_spv::gfx10::{self, Fields, Operand};
+use gfx10_spv::io::{Barycentric, Input, Io};
+use gfx10_spv::ir::{self, Reg, Value};
+use gfx10_spv::spirv::{
+    ParamWidths, RootBlock, VertexOptions, emit_fragment_root_with, emit_vertex_root_with,
+};
+
+use crate::dxbc::DxbcContainer;
+use crate::dxil::parse_dxil_program_header_raw;
+use crate::root_sig::NyrsRootSignature;
+use crate::shader::ShaderBridgeError;
+
+/// 4-byte sentinel indicating stripped DXIL bitcode (`b"NOBC"`).
+pub const NOBC_MAGIC: [u8; 4] = *b"NOBC";
+
+/// `XBCH` envelope magic bytes.
+pub const XBCH_MAGIC: [u8; 4] = *b"XBCH";
+
+/// Supported `XBCH` envelope format version.
+pub const XBCH_VERSION: u32 = 3;
+
+/// Fixed byte length of the `XBCH` v3 header before the zlib stream.
+pub const XBCH_HEADER_BYTES: usize = 0x18;
+
+/// `FSSM` native shader container magic bytes.
+pub const FSSM_MAGIC: [u8; 4] = *b"FSSM";
+
+/// Supported `FSSM` container version.
+pub const FSSM_VERSION: u32 = 0x101;
+
+/// Minimum `FSSM` header size required to cover `code_end` at `+0xE8..+0xEC`.
+pub const FSSM_MIN_HEADER_BYTES: usize = 0xF0;
+
+/// Strict upper bound on decompressed `FSSM` payload size (16 MiB).
+pub const MAX_FSSM_UNCOMPRESSED_BYTES: usize = 16 * 1024 * 1024;
+
+/// GFX10.3 `s_endpgm` instruction encoding.
+pub const S_ENDPGM: u32 = 0xBF81_0000;
+
+/// GFX10.3 `s_code_end` instruction padding encoding.
+pub const S_CODE_END: u32 = 0xBF9F_0000;
+
+/// First non-general-purpose scalar operand code (`vcc_lo`).
+const FIRST_SPECIAL_SGPR: u8 = 106;
+
+/// Decoded `FSSM` metadata and trimmed GFX10.3 ISA extracted from a stripped
+/// `NOBC` -> `XBCH` v3 -> `zlib` -> `FSSM` v0x101 `DXIL` chunk.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnpackedFssm {
+    /// Shader stage declared in the `DxilProgramHeader`, if supported.
+    pub stage: Option<ShaderStage>,
+    /// `XBCH` container version (`3`).
+    pub xbch_version: u32,
+    /// `FSSM` container version (`0x101`).
+    pub fssm_version: u32,
+    /// `FSSM` body length from header `+0x08`.
+    pub body_len: u32,
+    /// `FSSM` section count from header `+0x10`.
+    pub section_count: u32,
+    /// Start offset of the ISA section within `raw` (`+0xC0`).
+    pub code_off: usize,
+    /// Declared byte length of the ISA section (`+0xC8`).
+    pub code_size: usize,
+    /// End offset of the ISA section within `raw` (`+0xE8`).
+    pub code_end: usize,
+    /// Raw decompressed `FSSM` bytes.
+    pub raw: Vec<u8>,
+    /// Extracted GFX10.3 machine code with trailing `s_code_end` padding stripped.
+    pub isa: Vec<u8>,
+}
+
+/// Returns `true` if `dxil_bytes` has a valid `DxilProgramHeader` whose bitcode
+/// slice begins with the `b"NOBC"` sentinel.
+#[must_use]
+pub fn is_nobc_dxil(dxil_bytes: &[u8]) -> bool {
+    parse_dxil_program_header_raw(dxil_bytes)
+        .is_ok_and(|(_, bitcode)| bitcode.starts_with(&NOBC_MAGIC))
+}
+
+/// Returns `true` if `dxil_bytes` is a stripped `NOBC` chunk whose tail after
+/// the `b"NOBC"` sentinel contains an `b"XBCH"` magic marker.
+#[must_use]
+pub fn has_xbch_tail(dxil_bytes: &[u8]) -> bool {
+    let Ok((raw_hdr, bitcode)) = parse_dxil_program_header_raw(dxil_bytes) else {
+        return false;
+    };
+    if !bitcode.starts_with(&NOBC_MAGIC) {
+        return false;
+    }
+    let Some(tail_start) = 8usize
+        .checked_add(raw_hdr.bitcode_offset as usize)
+        .and_then(|s| s.checked_add(NOBC_MAGIC.len()))
+    else {
+        return false;
+    };
+    if tail_start > dxil_bytes.len() {
+        return false;
+    }
+    dxil_bytes[tail_start..]
+        .windows(XBCH_MAGIC.len())
+        .any(|w| w == XBCH_MAGIC)
+}
+
+/// Unpack a stripped `NOBC` `DXIL` chunk using the default 16 MiB decompression cap.
+pub fn unpack_nobc_fssm(dxil_bytes: &[u8]) -> Result<UnpackedFssm, ShaderBridgeError> {
+    unpack_nobc_fssm_with_limit(dxil_bytes, MAX_FSSM_UNCOMPRESSED_BYTES)
+}
+
+/// Unpack a stripped `NOBC` `DXIL` chunk enforcing `max_uncompressed` bytes before
+/// and during zlib decompression.
+pub fn unpack_nobc_fssm_with_limit(
+    dxil_bytes: &[u8],
+    max_uncompressed: usize,
+) -> Result<UnpackedFssm, ShaderBridgeError> {
+    let (raw_hdr, bitcode) = parse_dxil_program_header_raw(dxil_bytes)?;
+    if !bitcode.starts_with(&NOBC_MAGIC) {
+        return Err(ShaderBridgeError::Malformed(
+            "DXIL bitcode missing NOBC sentinel",
+        ));
+    }
+    let tail_start = 8usize
+        .checked_add(raw_hdr.bitcode_offset as usize)
+        .and_then(|s| s.checked_add(NOBC_MAGIC.len()))
+        .ok_or(ShaderBridgeError::Malformed("NOBC tail offset overflow"))?;
+    if tail_start > dxil_bytes.len() {
+        return Err(ShaderBridgeError::Malformed("truncated NOBC DXIL tail"));
+    }
+    let tail = &dxil_bytes[tail_start..];
+    let (xbch_version, raw) = unpack_xbch_zlib(tail, max_uncompressed)?;
+    let parsed = parse_fssm_image(&raw)?;
+
+    Ok(UnpackedFssm {
+        stage: raw_hdr.stage,
+        xbch_version,
+        fssm_version: parsed.version,
+        body_len: parsed.body_len,
+        section_count: parsed.section_count,
+        code_off: parsed.code_off,
+        code_size: parsed.code_size,
+        code_end: parsed.code_end,
+        isa: parsed.isa,
+        raw,
+    })
+}
+
+/// Locate, validate, and zlib-decompress an `XBCH` v3 envelope inside `tail`.
+pub fn unpack_xbch_zlib(
+    tail: &[u8],
+    max_uncompressed: usize,
+) -> Result<(u32, Vec<u8>), ShaderBridgeError> {
+    let xbch_off = tail
+        .windows(XBCH_MAGIC.len())
+        .position(|w| w == XBCH_MAGIC)
+        .ok_or(ShaderBridgeError::Malformed(
+            "NOBC DXIL chunk missing XBCH header",
+        ))?;
+    let hdr_end = xbch_off
+        .checked_add(XBCH_HEADER_BYTES)
+        .ok_or(ShaderBridgeError::Malformed("XBCH header offset overflow"))?;
+    if hdr_end > tail.len() {
+        return Err(ShaderBridgeError::Malformed("truncated XBCH header"));
+    }
+
+    let hdr = &tail[xbch_off..hdr_end];
+    let version = read_u32_le(hdr, 0x04);
+    if version != XBCH_VERSION {
+        return Err(ShaderBridgeError::Unsupported("unsupported XBCH version"));
+    }
+    let compressed_size = read_u32_le(hdr, 0x08) as usize;
+    let uncompressed_size = read_u32_le(hdr, 0x10) as usize;
+    if compressed_size == 0 {
+        return Err(ShaderBridgeError::Malformed("XBCH compressed size is zero"));
+    }
+    if uncompressed_size == 0 {
+        return Err(ShaderBridgeError::Malformed(
+            "XBCH uncompressed size is zero",
+        ));
+    }
+    if uncompressed_size > max_uncompressed {
+        return Err(ShaderBridgeError::Malformed(
+            "XBCH uncompressed size exceeds cap",
+        ));
+    }
+
+    let stream_end = hdr_end
+        .checked_add(compressed_size)
+        .ok_or(ShaderBridgeError::Malformed("XBCH stream size overflow"))?;
+    if stream_end > tail.len() {
+        return Err(ShaderBridgeError::Malformed(
+            "truncated XBCH compressed stream",
+        ));
+    }
+    let compressed = &tail[hdr_end..stream_end];
+
+    let read_cap = (max_uncompressed as u64).saturating_add(1);
+    let mut decoder = ZlibDecoder::new(compressed).take(read_cap);
+    let mut out = Vec::new();
+    decoder
+        .read_to_end(&mut out)
+        .map_err(|_| ShaderBridgeError::Malformed("corrupt XBCH zlib stream"))?;
+    if out.len() > max_uncompressed {
+        return Err(ShaderBridgeError::Malformed(
+            "XBCH decompressed payload exceeds cap",
+        ));
+    }
+    if out.len() != uncompressed_size {
+        return Err(ShaderBridgeError::Malformed(
+            "XBCH decompressed size mismatch",
+        ));
+    }
+    Ok((version, out))
+}
+
+struct ParsedFssmHeader {
+    version: u32,
+    body_len: u32,
+    section_count: u32,
+    code_off: usize,
+    code_size: usize,
+    code_end: usize,
+    isa: Vec<u8>,
+}
+
+fn parse_fssm_image(raw: &[u8]) -> Result<ParsedFssmHeader, ShaderBridgeError> {
+    if raw.len() < FSSM_MIN_HEADER_BYTES {
+        return Err(ShaderBridgeError::Malformed("truncated FSSM header"));
+    }
+    if raw[..4] != FSSM_MAGIC {
+        return Err(ShaderBridgeError::Malformed("invalid FSSM magic"));
+    }
+    let version = read_u32_le(raw, 0x04);
+    if version != FSSM_VERSION {
+        return Err(ShaderBridgeError::Unsupported("unsupported FSSM version"));
+    }
+    let body_len = read_u32_le(raw, 0x08);
+    let body_end = (body_len as usize)
+        .checked_add(16)
+        .ok_or(ShaderBridgeError::Malformed("FSSM body length overflow"))?;
+    if body_end > raw.len() {
+        return Err(ShaderBridgeError::Malformed("truncated FSSM body"));
+    }
+    let section_count = read_u32_le(raw, 0x10);
+    let code_off = read_u32_le(raw, 0xC0) as usize;
+    let code_size = read_u32_le(raw, 0xC8) as usize;
+    let code_end = read_u32_le(raw, 0xE8) as usize;
+
+    if code_off < FSSM_MIN_HEADER_BYTES {
+        return Err(ShaderBridgeError::Malformed(
+            "FSSM code_off overlaps header",
+        ));
+    }
+    if code_size == 0 {
+        return Err(ShaderBridgeError::Malformed("FSSM code_size is zero"));
+    }
+    if code_off % 4 != 0 || code_size % 4 != 0 {
+        return Err(ShaderBridgeError::Malformed(
+            "FSSM ISA slice is not 4-byte aligned",
+        ));
+    }
+    let computed_end = code_off
+        .checked_add(code_size)
+        .ok_or(ShaderBridgeError::Malformed("FSSM code range overflow"))?;
+    if computed_end != code_end {
+        return Err(ShaderBridgeError::Malformed(
+            "FSSM code_off + code_size != code_end",
+        ));
+    }
+    if code_end > raw.len() {
+        return Err(ShaderBridgeError::Malformed("FSSM ISA out of bounds"));
+    }
+
+    let isa = trim_trailing_code_end(&raw[code_off..code_end]);
+    if isa.is_empty() {
+        return Err(ShaderBridgeError::Malformed(
+            "FSSM ISA contains only s_code_end padding",
+        ));
+    }
+
+    Ok(ParsedFssmHeader {
+        version,
+        body_len,
+        section_count,
+        code_off,
+        code_size,
+        code_end,
+        isa: isa.to_vec(),
+    })
+}
+
+fn trim_trailing_code_end(code: &[u8]) -> &[u8] {
+    let mut end = code.len();
+    while end >= 4 {
+        let word = u32::from_le_bytes([code[end - 4], code[end - 3], code[end - 2], code[end - 1]]);
+        if word == S_CODE_END {
+            end -= 4;
+        } else {
+            break;
+        }
+    }
+    &code[..end]
+}
+
+fn read_u32_le(bytes: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
+}
+
+/// Unpack a stripped `NOBC` -> `XBCH` v3 -> `zlib` -> `FSSM` v0x101 shader and
+/// compile its GFX10.3 machine code to Vulkan 1.3 SPIR-V via `gfx10-spv`.
+///
+/// Fails closed with descriptive [`ShaderBridgeError`] variants whenever the
+/// shader depends on metadata not yet extracted from `FSSM`/`PRIV` (such as
+/// vertex attribute fetch layouts, multiple barycentric sets, fragment system
+/// value VGPRs, compute workgroup/LDS settings, or user-data SGPR bindings).
+pub fn compile_nobc_fssm_to_spirv(
+    container: &DxbcContainer<'_>,
+    dxil_bytes: &[u8],
+    expected_stage: ShaderStage,
+    _root_sig: Option<&NyrsRootSignature>,
+) -> Result<Vec<u32>, ShaderBridgeError> {
+    let unpacked = unpack_nobc_fssm(dxil_bytes)?;
+    if let Some(hdr_stage) = unpacked.stage
+        && hdr_stage != expected_stage
+    {
+        return Err(ShaderBridgeError::Malformed(
+            "NOBC FSSM shader stage does not match pipeline stage",
+        ));
+    }
+    if !matches!(expected_stage, ShaderStage::Vertex | ShaderStage::Fragment) {
+        return Err(ShaderBridgeError::Unsupported(
+            "NOBC FSSM stage requires unavailable metadata",
+        ));
+    }
+
+    // Validate raw decoding upfront and build wave32 SSA IR.
+    let _decoded = gfx10::decode(&unpacked.isa)?;
+    let program = ir::build(&unpacked.isa, false, 256)?;
+
+    validate_stage_exports(&program, expected_stage)?;
+
+    let (real_vgpr_reads, real_sgpr_reads) = collect_real_source_reads(&program);
+    if !real_sgpr_reads.is_empty() {
+        return Err(ShaderBridgeError::Unsupported(
+            "NOBC FSSM user SGPR binding layout unavailable",
+        ));
+    }
+
+    let io_inputs = derive_stage_inputs(&program, container, expected_stage, &real_vgpr_reads)?;
+    let io = Io {
+        inputs: io_inputs,
+        interps: Vec::new(),
+        exports: Vec::new(),
+        initialized_sgprs: None,
+    };
+
+    let root_block = RootBlock::layout(&[], false)?;
+    let bindings: &[(u8, gfx10_spv::spirv::SgprBinding)] = &[];
+    let widths = ParamWidths::default();
+
+    let module = match expected_stage {
+        ShaderStage::Vertex => emit_vertex_root_with(
+            &program,
+            &io,
+            &root_block,
+            bindings,
+            VertexOptions::default(),
+            &widths,
+        )?,
+        ShaderStage::Fragment => {
+            emit_fragment_root_with(&program, &io, &root_block, bindings, &widths)?
+        }
+        _ => unreachable!("guarded above"),
+    };
+
+    Ok(module.words)
+}
+
+fn validate_stage_exports(
+    program: &ir::Program,
+    stage: ShaderStage,
+) -> Result<(), ShaderBridgeError> {
+    for block in &program.blocks {
+        for inst in &block.insts {
+            if inst.name() != "exp" {
+                continue;
+            }
+            if let Fields::Exp { target, .. } = inst.fields {
+                let valid = match stage {
+                    ShaderStage::Vertex => {
+                        target == 9 || (12..=15).contains(&target) || (32..=63).contains(&target)
+                    }
+                    ShaderStage::Fragment => (0..=9).contains(&target),
+                    _ => false,
+                };
+                if !valid {
+                    return Err(ShaderBridgeError::Unsupported(
+                        "NOBC FSSM unsupported exp target for stage",
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn derive_stage_inputs(
+    program: &ir::Program,
+    container: &DxbcContainer<'_>,
+    stage: ShaderStage,
+    real_vgpr_reads: &BTreeSet<u8>,
+) -> Result<Vec<(Value, Input)>, ShaderBridgeError> {
+    let mut io_inputs = Vec::new();
+    let find_input = |reg: Reg| -> Option<Value> {
+        program
+            .inputs
+            .iter()
+            .find(|(r, _)| *r == reg)
+            .map(|(_, v)| *v)
+    };
+
+    match stage {
+        ShaderStage::Vertex => {
+            let has_user_attrs = container.inputs.iter().any(|el| {
+                el.system_value_type == 0
+                    && !matches!(
+                        el.semantic_name.to_ascii_uppercase().as_str(),
+                        "SV_VERTEXID" | "SV_INSTANCEID" | "SV_PRIMITIVEID"
+                    )
+            });
+            for &reg in real_vgpr_reads {
+                match reg {
+                    0 if !has_user_attrs => {
+                        if let Some(val) = find_input(Reg::V(0)) {
+                            io_inputs.push((val, Input::VertexId));
+                        }
+                    }
+                    3 if !has_user_attrs => {
+                        if let Some(val) = find_input(Reg::V(3)) {
+                            io_inputs.push((val, Input::InstanceId));
+                        }
+                    }
+                    _ => {
+                        return Err(ShaderBridgeError::Unsupported(
+                            "NOBC FSSM vertex VGPR input mapping unavailable",
+                        ));
+                    }
+                }
+            }
+        }
+        ShaderStage::Fragment => {
+            let mut bary_i = BTreeSet::new();
+            let mut bary_j = BTreeSet::new();
+            for block in &program.blocks {
+                for inst in &block.insts {
+                    let name = inst.name();
+                    if let Fields::Vintrp {
+                        src: Operand::Vector { reg, .. },
+                        ..
+                    } = inst.fields
+                    {
+                        match name {
+                            "v_interp_p1_f32" | "v_interp_p1ll_f16" | "v_interp_p1lv_f16" => {
+                                bary_i.insert(reg);
+                            }
+                            "v_interp_p2_f32" | "v_interp_p2_f16" => {
+                                bary_j.insert(reg);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            if bary_i.len() > 1 || bary_j.len() > 1 {
+                return Err(ShaderBridgeError::Unsupported(
+                    "NOBC FSSM multiple barycentric pairs require SPI_PS_INPUT_ADDR",
+                ));
+            }
+            let mut mapped_bary = BTreeSet::new();
+            if let Some(&i_reg) = bary_i.iter().next() {
+                if let Some(val) = find_input(Reg::V(i_reg)) {
+                    io_inputs.push((
+                        val,
+                        Input::Barycentric {
+                            kind: Barycentric::PerspectiveCenter,
+                            index: 0,
+                        },
+                    ));
+                    mapped_bary.insert(i_reg);
+                }
+            }
+            if let Some(&j_reg) = bary_j.iter().next() {
+                if let Some(val) = find_input(Reg::V(j_reg)) {
+                    io_inputs.push((
+                        val,
+                        Input::Barycentric {
+                            kind: Barycentric::PerspectiveCenter,
+                            index: 1,
+                        },
+                    ));
+                    mapped_bary.insert(j_reg);
+                }
+            }
+            for &reg in real_vgpr_reads {
+                if !mapped_bary.contains(&reg) {
+                    return Err(ShaderBridgeError::Unsupported(
+                        "NOBC FSSM fragment VGPR input mapping unavailable",
+                    ));
+                }
+            }
+        }
+        _ => {
+            return Err(ShaderBridgeError::Unsupported(
+                "NOBC FSSM stage requires unavailable metadata",
+            ));
+        }
+    }
+
+    Ok(io_inputs)
+}
+
+/// Identify entry input VGPRs and user SGPRs (`s0..s105`) that are actually read
+/// as source operands before being overwritten. This avoids rejecting registers
+/// that appear in `program.inputs` solely as inactive-lane old values of a
+/// destination write (e.g. `v_mov_b32 v0, 1.0`).
+fn collect_real_source_reads(program: &ir::Program) -> (BTreeSet<u8>, BTreeSet<u8>) {
+    use std::collections::HashMap;
+
+    let mut entry_vgprs: HashMap<Value, u8> = HashMap::new();
+    let mut entry_sgprs: HashMap<Value, u8> = HashMap::new();
+    for &(reg, val) in &program.inputs {
+        match reg {
+            Reg::V(r) => {
+                entry_vgprs.insert(val, r);
+            }
+            Reg::S(c) if c < FIRST_SPECIAL_SGPR => {
+                entry_sgprs.insert(val, c);
+            }
+            _ => {}
+        }
+    }
+
+    let mut phi_args: HashMap<Value, Vec<Value>> = HashMap::new();
+    for block in &program.blocks {
+        for phi in &block.phis {
+            phi_args.insert(phi.value, phi.args.clone());
+        }
+    }
+
+    let mut read_vgprs = BTreeSet::new();
+    let mut read_sgprs = BTreeSet::new();
+    let mut visited: HashSet<Value> = HashSet::new();
+    let mut worklist: Vec<Value> = Vec::new();
+    let mut mark_operand = |inst: &ir::Inst, op: Operand| match op {
+        Operand::Vector { reg, dwords } => {
+            for d in 0..dwords {
+                let r = reg.saturating_add(d);
+                if let Some(val) = inst.read(Reg::V(r)) {
+                    worklist.push(val);
+                }
+            }
+        }
+        Operand::Scalar { code, dwords } if code < FIRST_SPECIAL_SGPR => {
+            for d in 0..dwords {
+                let c = code.saturating_add(d);
+                if c < FIRST_SPECIAL_SGPR
+                    && let Some(val) = inst.read(Reg::S(c))
+                {
+                    worklist.push(val);
+                }
+            }
+        }
+        _ => {}
+    };
+
+    for block in &program.blocks {
+        for inst in &block.insts {
+            match &inst.fields {
+                Fields::Sop { src, .. } => {
+                    for &op in src {
+                        mark_operand(inst, op);
+                    }
+                }
+                Fields::Sopp { .. } => {}
+                Fields::Smem {
+                    data,
+                    base,
+                    soffset,
+                    ..
+                } => {
+                    if let Some(op) = *data
+                        && is_store_like(inst.name())
+                    {
+                        mark_operand(inst, op);
+                    }
+                    mark_operand(inst, *base);
+                    mark_operand(inst, *soffset);
+                }
+                Fields::Valu(v) => {
+                    for &op in &v.src {
+                        mark_operand(inst, op);
+                    }
+                }
+                Fields::Vintrp { src, .. } => {
+                    mark_operand(inst, *src);
+                }
+                Fields::Ds { addr, data, .. } => {
+                    if let Some(op) = *addr {
+                        mark_operand(inst, op);
+                    }
+                    for &op in data {
+                        mark_operand(inst, op);
+                    }
+                }
+                Fields::Buffer {
+                    data,
+                    addr,
+                    rsrc,
+                    soffset,
+                    ..
+                } => {
+                    if let Some(op) = *data
+                        && is_store_like(inst.name())
+                    {
+                        mark_operand(inst, op);
+                    }
+                    mark_operand(inst, *addr);
+                    mark_operand(inst, *rsrc);
+                    mark_operand(inst, *soffset);
+                }
+                Fields::Image {
+                    data,
+                    addr,
+                    rsrc,
+                    sampler,
+                    ..
+                } => {
+                    if is_store_like(inst.name()) {
+                        mark_operand(inst, *data);
+                    }
+                    for &op in addr {
+                        mark_operand(inst, op);
+                    }
+                    mark_operand(inst, *rsrc);
+                    if let Some(op) = *sampler {
+                        mark_operand(inst, op);
+                    }
+                }
+                Fields::Flat {
+                    addr, data, saddr, ..
+                } => {
+                    if let Some(op) = *addr {
+                        mark_operand(inst, op);
+                    }
+                    if let Some(op) = *data
+                        && is_store_like(inst.name())
+                    {
+                        mark_operand(inst, op);
+                    }
+                    if let Some(op) = *saddr {
+                        mark_operand(inst, op);
+                    }
+                }
+                Fields::Exp { src, .. } => {
+                    for op in src.iter().flatten() {
+                        mark_operand(inst, *op);
+                    }
+                }
+            }
+        }
+    }
+
+    while let Some(val) = worklist.pop() {
+        if !visited.insert(val) {
+            continue;
+        }
+        if let Some(&r) = entry_vgprs.get(&val) {
+            read_vgprs.insert(r);
+        }
+        if let Some(&c) = entry_sgprs.get(&val) {
+            read_sgprs.insert(c);
+        }
+        if let Some(args) = phi_args.get(&val) {
+            worklist.extend_from_slice(args);
+        }
+    }
+
+    (read_vgprs, read_sgprs)
+}
+
+fn is_store_like(name: &str) -> bool {
+    name.contains("store") || name.contains("atomic") || name.contains("cmpswap")
+}
