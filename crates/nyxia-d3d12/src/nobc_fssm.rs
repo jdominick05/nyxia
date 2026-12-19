@@ -1341,7 +1341,11 @@ pub fn compile_nobc_fssm_to_spirv(
     // emitted below:
     // - Fragment `s_mov_b32 m0, s<N>` when `m0` is used solely for `v_interp_*`.
     // - Vertex entry-block `s_swappc_b64 s[dst:dst+1], s[src:src+1]` when its
-    //   return-PC pair has zero uses and its entry SGPR source pair has no other reads.
+    //   return-PC pair has zero uses and its entry SGPR source pair has no other
+    //   reads. Dropping the external fetch-subroutine call is sound only because
+    //   downstream reads of callee-loaded state remain fail-closed via
+    //   `derive_stage_inputs` (host-supplied `v0`/`v3` only, with no ISG user
+    //   attributes) and SGPR coverage checks (`build_root_layout_and_bindings`).
     if !prim_mask_m0_inits.is_empty() || !elided_swappcs.is_empty() {
         let mut patched_isa = unpacked.isa.clone();
         for off in prim_mask_m0_inits.into_iter().chain(elided_swappcs) {
@@ -1778,7 +1782,16 @@ fn is_control_flow_name(name: &str) -> bool {
 /// Identify dead prolog vertex fetch-shader `s_swappc_b64 s[dst:dst+1], s[src:src+1]`
 /// instructions in entry block 0 that may be safely patched to `s_nop 0`.
 ///
-/// Returns an empty vector (failing closed) unless ALL soundness invariants hold:
+/// Soundness premise: patching `s_swappc_b64` to `s_nop 0` drops the external
+/// fetch-subroutine call itself. This is sound ONLY because downstream reads of
+/// callee-loaded state remain strictly fail-closed:
+/// - `derive_stage_inputs` restricts vertex entry VGPR reads to host-supplied
+///   `v0` (`SV_VertexID`) and `v3` (`SV_InstanceId`) when `ISG1` has no user
+///   attributes, rejecting any other entry VGPR (such as a callee-loaded vertex
+///   attribute) or any vertex shader with user attributes in `ISG1`.
+/// - `build_root_layout_and_bindings` rejects any uncovered entry SGPR read.
+///
+/// Returns an empty vector (failing closed) unless ALL invariants hold:
 /// 1. `stage == ShaderStage::Vertex`, entry block 0 exists with no predecessors
 ///    (not a loop header, no block exit targets block 0), and no `s_swappc_b64`
 ///    appears in any non-entry block or after a control-flow instruction.
@@ -1792,7 +1805,7 @@ fn is_control_flow_name(name: &str) -> bool {
 ///    `phi.args`).
 /// 4. Destination return-PC SGPR pair `s[dst:dst+1]` (all SSA values written by
 ///    the instruction) has zero uses anywhere in the program (instructions or
-///    `phi.args`).
+///    `phi.args`), and no two candidates share any destination SGPR.
 fn collect_elidable_vs_prolog_swappcs(
     program: &ir::Program,
     decoded: &[gfx10::Instruction],
@@ -1854,6 +1867,7 @@ fn collect_elidable_vs_prolog_swappcs(
 
     let mut elided = Vec::new();
     let mut seen_offsets = HashSet::new();
+    let mut seen_dsts = HashSet::new();
     let mut seen_control_flow = false;
     for inst in &entry.insts {
         let name = inst.name();
@@ -1927,7 +1941,11 @@ fn collect_elidable_vs_prolog_swappcs(
         {
             return Vec::new();
         }
-        // Destination return-PC pair must have zero uses anywhere in the program.
+        // Destination return-PC pair must be unique across candidates and have
+        // zero uses anywhere in the program.
+        if !seen_dsts.insert(dst) || !seen_dsts.insert(dst + 1) {
+            return Vec::new();
+        }
         if inst.write(Reg::S(dst)).is_none() || inst.write(Reg::S(dst + 1)).is_none() {
             return Vec::new();
         }

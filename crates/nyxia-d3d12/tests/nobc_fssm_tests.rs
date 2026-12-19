@@ -3726,3 +3726,57 @@ fn vs_prolog_swappc_elided_diag_reports_only_remaining_uncovered_sgpr() {
         "unexpected insts in diag line:\n{line}"
     );
 }
+
+#[test]
+fn vs_prolog_swappc_elided_with_sv_vertex_id_compiles_and_validates() {
+    let vs_isg = build_sig1_chunk(&[("SV_VertexID", 0, 6, 1, 0, 0x1)]);
+    let vs_osg = build_sig1_chunk(&[
+        ("SV_Position", 0, 1, 3, 0, 0xF),
+        ("TEXCOORD", 0, 0, 3, 1, 0x1),
+    ]);
+    let mut isa = vec![s_swappc_b64(30, 4)];
+    isa.extend_from_slice(&minimal_vs_isa()); // reads entry v0 (SV_VertexID) via exp param0
+    let dxil = wrap_fssm_in_nobc_dxil(1, &build_fssm_image(&isa, 3));
+    let dxbc = build_dxbc_container(&[(b"ISG1", &vs_isg), (b"OSG1", &vs_osg), (b"DXIL", &dxil)]);
+    let container = parse_dxbc_container(&dxbc).expect("parse VS DXBC");
+    let spv = compile_nobc_fssm_to_spirv(&container, &dxil, ShaderStage::Vertex, None)
+        .expect("elided swappc VS reading SV_VertexID v0 must compile");
+    assert_eq!(spv[0], SPIRV_MAGIC);
+    assert_eq!(
+        validate_with_spirv_val(&spv),
+        None,
+        "spirv-val failed for elided swappc VS reading v0"
+    );
+}
+
+#[test]
+fn vs_prolog_swappc_elided_still_fails_closed_on_callee_vgpr_read() {
+    // Even after eliding dead s_swappc_b64, reading entry v1 (a callee-loaded
+    // attribute VGPR) must still fail closed in derive_stage_inputs.
+    let mut isa = vec![
+        s_swappc_b64(30, 4),
+        vop1(1, 2, 0x100 + 1), // v_mov_b32 v2, v1 (reads entry v1)
+        vop1(1, 3, 0xF2),
+    ];
+    isa.extend_from_slice(&exp_inst(12, 0xF, 2, 2, 2, 3, false, true, false));
+    isa.push(S_ENDPGM);
+    let err = compile_vs_words(&isa, &[]).expect_err("entry v1 read must fail closed");
+    assert!(
+        matches!(
+            err,
+            ShaderBridgeError::Unsupported("NOBC FSSM vertex VGPR input mapping unavailable")
+        ),
+        "unexpected error for entry v1 read: {err:?}"
+    );
+}
+
+#[test]
+fn vs_prolog_swappc_fails_closed_on_duplicate_dst_pair() {
+    // Two s_swappc_b64 candidates with distinct sources (s[4:5], s[6:7]) sharing
+    // the same destination return-PC pair s[30:31] must fail closed.
+    let dup_dst = vs_pos_tail(&[s_swappc_b64(30, 4), s_swappc_b64(30, 6)]);
+    assert!(
+        compile_vs_words(&dup_dst, &[]).is_err(),
+        "expected failure when two s_swappc_b64 share dst s[30:31]"
+    );
+}
