@@ -270,7 +270,7 @@ const OP_CONVERT_S_TO_F: u16 = 111;
 const OP_CONVERT_U_TO_F: u16 = 112;
 pub(crate) const OP_BITCAST: u16 = 124;
 const OP_F_NEGATE: u16 = 127;
-const OP_I_ADD: u16 = 128;
+pub(crate) const OP_I_ADD: u16 = 128;
 const OP_F_ADD: u16 = 129;
 pub(crate) const OP_I_SUB: u16 = 130;
 const OP_F_SUB: u16 = 131;
@@ -292,7 +292,7 @@ pub(crate) const OP_I_EQUAL: u16 = 170;
 const OP_I_NOT_EQUAL: u16 = 171;
 const OP_U_GREATER_THAN: u16 = 172;
 const OP_S_GREATER_THAN: u16 = 173;
-const OP_U_GREATER_THAN_EQUAL: u16 = 174;
+pub(crate) const OP_U_GREATER_THAN_EQUAL: u16 = 174;
 const OP_S_GREATER_THAN_EQUAL: u16 = 175;
 const OP_U_LESS_THAN: u16 = 176;
 const OP_S_LESS_THAN: u16 = 177;
@@ -310,11 +310,11 @@ const OP_F_ORD_LESS_THAN_EQUAL: u16 = 188;
 const OP_F_UNORD_LESS_THAN_EQUAL: u16 = 189;
 const OP_F_ORD_GREATER_THAN_EQUAL: u16 = 190;
 const OP_F_UNORD_GREATER_THAN_EQUAL: u16 = 191;
-const OP_SHIFT_RIGHT_LOGICAL: u16 = 194;
+pub(crate) const OP_SHIFT_RIGHT_LOGICAL: u16 = 194;
 const OP_SHIFT_RIGHT_ARITHMETIC: u16 = 195;
-const OP_SHIFT_LEFT_LOGICAL: u16 = 196;
+pub(crate) const OP_SHIFT_LEFT_LOGICAL: u16 = 196;
 pub(crate) const OP_BITWISE_OR: u16 = 197;
-const OP_BITWISE_XOR: u16 = 198;
+pub(crate) const OP_BITWISE_XOR: u16 = 198;
 pub(crate) const OP_BITWISE_AND: u16 = 199;
 const OP_CONTROL_BARRIER: u16 = 224;
 const OP_ATOMIC_EXCHANGE: u16 = 229;
@@ -337,14 +337,14 @@ const OP_RETURN: u16 = 253;
 const OP_UNREACHABLE: u16 = 255;
 const OP_GROUP_NON_UNIFORM_ALL: u16 = 334;
 const OP_GROUP_NON_UNIFORM_ANY: u16 = 335;
-const OP_GROUP_NON_UNIFORM_BROADCAST_FIRST: u16 = 338;
-const OP_GROUP_NON_UNIFORM_SHUFFLE: u16 = 345;
+pub(crate) const OP_GROUP_NON_UNIFORM_BROADCAST_FIRST: u16 = 338;
+pub(crate) const OP_GROUP_NON_UNIFORM_SHUFFLE: u16 = 345;
 pub(crate) const OP_GROUP_NON_UNIFORM_I_ADD: u16 = 349;
 pub(crate) const OP_GROUP_NON_UNIFORM_F_ADD: u16 = 350;
 pub(crate) const OP_GROUP_NON_UNIFORM_I_MUL: u16 = 351;
 pub(crate) const OP_GROUP_NON_UNIFORM_F_MUL: u16 = 352;
 const OP_GROUP_NON_UNIFORM_S_MIN: u16 = 353;
-const OP_GROUP_NON_UNIFORM_U_MIN: u16 = 354;
+pub(crate) const OP_GROUP_NON_UNIFORM_U_MIN: u16 = 354;
 const OP_GROUP_NON_UNIFORM_F_MIN: u16 = 355;
 const OP_GROUP_NON_UNIFORM_S_MAX: u16 = 356;
 const OP_GROUP_NON_UNIFORM_U_MAX: u16 = 357;
@@ -363,11 +363,11 @@ const GLSL_EXP2: u32 = 29;
 const GLSL_LOG2: u32 = 30;
 const GLSL_SQRT: u32 = 31;
 const GLSL_INVERSE_SQRT: u32 = 32;
-const GLSL_FMIN: u32 = 37;
-const GLSL_UMIN: u32 = 38;
+pub(crate) const GLSL_FMIN: u32 = 37;
+pub(crate) const GLSL_UMIN: u32 = 38;
 const GLSL_SMIN: u32 = 39;
-const GLSL_FMAX: u32 = 40;
-const GLSL_UMAX: u32 = 41;
+pub(crate) const GLSL_FMAX: u32 = 40;
+pub(crate) const GLSL_UMAX: u32 = 41;
 const GLSL_SMAX: u32 = 42;
 const GLSL_FCLAMP: u32 = 43;
 const GLSL_FMA: u32 = 50;
@@ -379,7 +379,7 @@ pub(crate) const CAP_GROUP_NON_UNIFORM: u32 = 61;
 const CAP_GROUP_NON_UNIFORM_VOTE: u32 = 62;
 pub(crate) const CAP_GROUP_NON_UNIFORM_ARITHMETIC: u32 = 63;
 pub(crate) const CAP_GROUP_NON_UNIFORM_BALLOT: u32 = 64;
-const CAP_GROUP_NON_UNIFORM_SHUFFLE: u32 = 65;
+pub(crate) const CAP_GROUP_NON_UNIFORM_SHUFFLE: u32 = 65;
 const CAP_SHADER_NON_UNIFORM: u32 = 5301;
 const CAP_RUNTIME_DESCRIPTOR_ARRAY: u32 = 5302;
 const CAP_SAMPLED_IMAGE_ARRAY_NON_UNIFORM: u32 = 5307;
@@ -422,7 +422,7 @@ const BUILTIN_WORKGROUP_ID: u32 = 26;
 const BUILTIN_LOCAL_INVOCATION_ID: u32 = 27;
 const BUILTIN_GLOBAL_INVOCATION_ID: u32 = 28;
 const BUILTIN_SUBGROUP_SIZE: u32 = 36;
-const BUILTIN_SUBGROUP_LOCAL_INVOCATION_ID: u32 = 41;
+pub(crate) const BUILTIN_SUBGROUP_LOCAL_INVOCATION_ID: u32 = 41;
 const BUILTIN_VERTEX_INDEX: u32 = 42;
 const BUILTIN_INSTANCE_INDEX: u32 = 43;
 
@@ -1464,7 +1464,15 @@ fn parse_dxil_bitcode_inner(
                                     }
                                 }
                                 CST_CODE_FLOAT => {
-                                    let bits = ops.first().copied().unwrap_or(0) as u32;
+                                    let raw = ops.first().copied().unwrap_or(0);
+                                    let bits = if matches!(
+                                        types.get(cur_const_ty),
+                                        Some(LlvmType::Half)
+                                    ) {
+                                        f16_bits_to_f32_bits(raw as u16)
+                                    } else {
+                                        raw as u32
+                                    };
                                     LlvmConst::Float(bits)
                                 }
                                 CST_CODE_AGGREGATE => {
@@ -3407,7 +3415,32 @@ enum CalleeClass {
     LlvmIntrinsic(crate::dxil_ops::LlvmIntrinsicKind),
     ConsoleGlobalStore(ConsoleGlobalStoreKind),
     ConsoleGlobalLoad(ConsoleGlobalLoadKind),
+    ConsoleAlu(crate::dxil_console_alu::ConsoleAluKind),
     Helper(usize),
+}
+
+fn f16_bits_to_f32_bits(h: u16) -> u32 {
+    let sign = ((h as u32) & 0x8000) << 16;
+    let exp = ((h as u32) >> 10) & 0x1F;
+    let mant = (h as u32) & 0x03FF;
+    if exp == 0 {
+        if mant == 0 {
+            sign
+        } else {
+            let mut m = mant;
+            let mut e = -14i32;
+            while (m & 0x0400) == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            m &= 0x03FF;
+            sign | (((e + 127) as u32) << 23) | (m << 13)
+        }
+    } else if exp == 0x1F {
+        sign | 0x7F80_0000 | (mant << 13)
+    } else {
+        sign | ((exp + 112) << 23) | (mant << 13)
+    }
 }
 
 fn console_global_store_kind(name: &str) -> Option<ConsoleGlobalStoreKind> {
@@ -3691,6 +3724,14 @@ fn classify_callee(
         if let Some(kind) = console_global_load_kind(name) {
             if f.is_proto && f.blocks.is_empty() {
                 return Ok(CalleeClass::ConsoleGlobalLoad(kind));
+            }
+            return Err(ShaderBridgeError::UnsupportedDxil(
+                "defined console intrinsic in DXIL",
+            ));
+        }
+        if let Some(kind) = crate::dxil_console_alu::console_alu_kind(name) {
+            if f.is_proto && f.blocks.is_empty() {
+                return Ok(CalleeClass::ConsoleAlu(kind));
             }
             return Err(ShaderBridgeError::UnsupportedDxil(
                 "defined console intrinsic in DXIL",
@@ -4119,6 +4160,14 @@ fn validate_function(module: &DxilModule, idx: usize) -> Result<Vec<usize>, Shad
                             .function_index(*callee)
                             .ok_or(ShaderBridgeError::Malformed("DXIL unresolved callee"))?;
                         validate_console_global_load_call(
+                            module, f, *res_id, *ty, *fnty, args, cidx, kind,
+                        )?;
+                    }
+                    CalleeClass::ConsoleAlu(kind) => {
+                        let cidx = module
+                            .function_index(*callee)
+                            .ok_or(ShaderBridgeError::Malformed("DXIL unresolved callee"))?;
+                        crate::dxil_console_alu::validate_console_alu_call(
                             module, f, *res_id, *ty, *fnty, args, cidx, kind,
                         )?;
                     }
@@ -10039,6 +10088,28 @@ fn emit_dxil_spirv(
                         vals.insert(*res_id, result);
                         continue;
                     }
+                    if let Some(kind) = crate::dxil_console_alu::console_alu_kind(cname) {
+                        let mut ctx = crate::dxil_ops::DxilOpCtx {
+                            b: &mut b,
+                            emitted_caps: &mut emitted_caps,
+                            vals: &mut vals,
+                            u32_consts: &mut u32_consts,
+                            i32_consts: &mut i32_consts,
+                            f32_consts: &mut f32_consts,
+                            u64_consts: &mut u64_consts,
+                            iface_vars: &mut iface_vars,
+                            local_invocation_index_var: &mut local_invocation_index_var,
+                            subgroup_lane_var: &mut subgroup_lane_var,
+                            module,
+                            func,
+                            stage: module.header.stage,
+                            types: dxil_op_types,
+                        };
+                        crate::dxil_console_alu::emit_console_alu(
+                            &mut ctx, kind, *res_id, *ty, args,
+                        )?;
+                        continue;
+                    }
                     if let Some(kind) = crate::dxil_ops::llvm_intrinsic_kind(cname) {
                         let mut ctx = crate::dxil_ops::DxilOpCtx {
                             b: &mut b,
@@ -10050,6 +10121,7 @@ fn emit_dxil_spirv(
                             u64_consts: &mut u64_consts,
                             iface_vars: &mut iface_vars,
                             local_invocation_index_var: &mut local_invocation_index_var,
+                            subgroup_lane_var: &mut subgroup_lane_var,
                             module,
                             func,
                             stage: module.header.stage,
@@ -12140,6 +12212,7 @@ fn emit_dxil_spirv(
                                 u64_consts: &mut u64_consts,
                                 iface_vars: &mut iface_vars,
                                 local_invocation_index_var: &mut local_invocation_index_var,
+                                subgroup_lane_var: &mut subgroup_lane_var,
                                 module,
                                 func,
                                 stage: module.header.stage,
@@ -12648,6 +12721,7 @@ pub(crate) fn collect_dxil_ir_audit_with_desync(
         }
         if console_global_store_kind(name).is_some()
             || console_global_load_kind(name).is_some()
+            || crate::dxil_console_alu::console_alu_kind(name).is_some()
             || crate::dxil_ops::llvm_intrinsic_kind(name).is_some()
         {
             continue;
@@ -13499,6 +13573,51 @@ pub(crate) fn collect_dxil_ir_audit_with_desync(
                                         symbol: sym,
                                         kind: issue_kind,
                                     });
+                                }
+                            }
+                            Ok(CalleeClass::ConsoleAlu(kind)) => {
+                                let has_tainted_arg = args.iter().any(|a| tainted_vals.contains(a));
+                                if !has_tainted_arg
+                                    && let Some(cidx) = module.function_index(*callee)
+                                {
+                                    let sym = symbol_for_val(*callee);
+                                    if let Err(e) =
+                                        crate::dxil_console_alu::validate_console_alu_call(
+                                            module, f, *res_id, *ty, *fnty, args, cidx, kind,
+                                        )
+                                    {
+                                        let issue_kind = match e {
+                                            ShaderBridgeError::UnsupportedDxil(m)
+                                                if m.contains("varargs") =>
+                                            {
+                                                "varargs"
+                                            }
+                                            _ => "bad_signature",
+                                        };
+                                        facts.unsupported_intrinsics.push(DxilIntrinsicHit {
+                                            symbol: sym.clone(),
+                                            kind: issue_kind,
+                                        });
+                                        facts.call_issues.push(DxilCallIssue {
+                                            symbol: sym,
+                                            kind: issue_kind,
+                                        });
+                                    } else if let Some(issue_kind) =
+                                        crate::dxil_console_alu::audit_console_alu_variant(
+                                            kind,
+                                            args,
+                                            |a| get_const_u32(f, a),
+                                        )
+                                    {
+                                        facts.unsupported_intrinsics.push(DxilIntrinsicHit {
+                                            symbol: sym.clone(),
+                                            kind: issue_kind,
+                                        });
+                                        facts.call_issues.push(DxilCallIssue {
+                                            symbol: sym,
+                                            kind: issue_kind,
+                                        });
+                                    }
                                 }
                             }
                             Ok(CalleeClass::Helper(hidx)) => {

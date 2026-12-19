@@ -10,13 +10,13 @@ use gantry_host_api::pipeline::ShaderStage;
 
 use crate::dxbc::SpvBuilder;
 use crate::dxil::{
-    CAP_GROUP_NON_UNIFORM, CAP_GROUP_NON_UNIFORM_ARITHMETIC, CAP_GROUP_NON_UNIFORM_BALLOT,
-    DEC_BUILTIN, DxilModule, DxilVal, LlvmConst, LlvmFunction, LlvmType, OP_BITCAST,
-    OP_BITWISE_AND, OP_BITWISE_OR, OP_CAPABILITY, OP_COMPOSITE_CONSTRUCT, OP_COMPOSITE_EXTRACT,
-    OP_CONSTANT, OP_DECORATE, OP_EXT_INST, OP_GROUP_NON_UNIFORM_F_ADD, OP_GROUP_NON_UNIFORM_F_MUL,
-    OP_GROUP_NON_UNIFORM_I_ADD, OP_GROUP_NON_UNIFORM_I_MUL, OP_I_EQUAL, OP_I_SUB, OP_LOAD,
-    OP_SELECT, OP_VARIABLE, SC_INPUT, SpirvScalarTy, llvm_function_type, reject_u64_dxop,
-    resolve_dxil_val, types_compatible,
+    BUILTIN_SUBGROUP_LOCAL_INVOCATION_ID, CAP_GROUP_NON_UNIFORM, CAP_GROUP_NON_UNIFORM_ARITHMETIC,
+    CAP_GROUP_NON_UNIFORM_BALLOT, DEC_BUILTIN, DxilModule, DxilVal, LlvmConst, LlvmFunction,
+    LlvmType, OP_BITCAST, OP_BITWISE_AND, OP_BITWISE_OR, OP_CAPABILITY, OP_COMPOSITE_CONSTRUCT,
+    OP_COMPOSITE_EXTRACT, OP_CONSTANT, OP_DECORATE, OP_EXT_INST, OP_GROUP_NON_UNIFORM_F_ADD,
+    OP_GROUP_NON_UNIFORM_F_MUL, OP_GROUP_NON_UNIFORM_I_ADD, OP_GROUP_NON_UNIFORM_I_MUL, OP_I_EQUAL,
+    OP_I_SUB, OP_LOAD, OP_SELECT, OP_VARIABLE, SC_INPUT, SpirvScalarTy, llvm_function_type,
+    reject_u64_dxop, resolve_dxil_val, types_compatible,
 };
 use crate::shader::ShaderBridgeError;
 
@@ -233,6 +233,7 @@ pub(crate) struct DxilOpCtx<'a> {
     pub(crate) u64_consts: &'a mut HashMap<u64, u32>,
     pub(crate) iface_vars: &'a mut Vec<u32>,
     pub(crate) local_invocation_index_var: &'a mut Option<u32>,
+    pub(crate) subgroup_lane_var: &'a mut Option<u32>,
     pub(crate) module: &'a DxilModule,
     pub(crate) func: &'a LlvmFunction,
     pub(crate) stage: ShaderStage,
@@ -240,13 +241,13 @@ pub(crate) struct DxilOpCtx<'a> {
 }
 
 impl DxilOpCtx<'_> {
-    fn ensure_cap(&mut self, cap: u32) {
+    pub(crate) fn ensure_cap(&mut self, cap: u32) {
         if self.emitted_caps.insert(cap) {
             SpvBuilder::emit(&mut self.b.caps, OP_CAPABILITY, &[cap]);
         }
     }
 
-    fn u32_const(&mut self, val: u32) -> u32 {
+    pub(crate) fn u32_const(&mut self, val: u32) -> u32 {
         if let Some(&id) = self.u32_consts.get(&val) {
             id
         } else {
@@ -261,7 +262,7 @@ impl DxilOpCtx<'_> {
         }
     }
 
-    fn i32_const(&mut self, val: i32) -> u32 {
+    pub(crate) fn i32_const(&mut self, val: i32) -> u32 {
         if let Some(&id) = self.i32_consts.get(&val) {
             id
         } else {
@@ -276,7 +277,7 @@ impl DxilOpCtx<'_> {
         }
     }
 
-    fn get_const_u32(&self, vid: usize) -> Option<u32> {
+    pub(crate) fn get_const_u32(&self, vid: usize) -> Option<u32> {
         self.func
             .consts
             .get(&vid)
@@ -288,7 +289,7 @@ impl DxilOpCtx<'_> {
             })
     }
 
-    fn llvm_ty_to_scalar(&self, ty_id: usize) -> SpirvScalarTy {
+    pub(crate) fn llvm_ty_to_scalar(&self, ty_id: usize) -> SpirvScalarTy {
         match self.module.types.get(ty_id) {
             Some(LlvmType::Float | LlvmType::Half | LlvmType::Double) => SpirvScalarTy::F32,
             Some(LlvmType::Integer(1)) => SpirvScalarTy::Bool,
@@ -298,7 +299,7 @@ impl DxilOpCtx<'_> {
         }
     }
 
-    fn spv_ty_for_scalar(&self, s: SpirvScalarTy) -> u32 {
+    pub(crate) fn spv_ty_for_scalar(&self, s: SpirvScalarTy) -> u32 {
         match s {
             SpirvScalarTy::Void => self.types.ty_void,
             SpirvScalarTy::Bool => self.types.ty_bool,
@@ -309,12 +310,8 @@ impl DxilOpCtx<'_> {
         }
     }
 
-    fn resolve_scalar(
-        &mut self,
-        vid: usize,
-        err: &'static str,
-    ) -> Result<(u32, SpirvScalarTy), ShaderBridgeError> {
-        let dv = resolve_dxil_val(
+    pub(crate) fn resolve_val(&mut self, vid: usize) -> Result<DxilVal, ShaderBridgeError> {
+        resolve_dxil_val(
             self.module,
             self.func,
             vid,
@@ -325,14 +322,22 @@ impl DxilOpCtx<'_> {
             self.i32_consts,
             self.f32_consts,
             self.u64_consts,
-        )?;
+        )
+    }
+
+    pub(crate) fn resolve_scalar(
+        &mut self,
+        vid: usize,
+        err: &'static str,
+    ) -> Result<(u32, SpirvScalarTy), ShaderBridgeError> {
+        let dv = self.resolve_val(vid)?;
         match dv {
             DxilVal::Scalar(id, s) => Ok((id, s)),
             _ => Err(ShaderBridgeError::Malformed(err)),
         }
     }
 
-    fn coerce_scalar(
+    pub(crate) fn coerce_scalar(
         &mut self,
         val: u32,
         from: SpirvScalarTy,
@@ -379,9 +384,34 @@ impl DxilOpCtx<'_> {
             v
         }
     }
+
+    pub(crate) fn ensure_subgroup_lane_id(&mut self) -> u32 {
+        self.ensure_cap(CAP_GROUP_NON_UNIFORM);
+        if let Some(v) = *self.subgroup_lane_var {
+            v
+        } else {
+            let v = self.b.alloc();
+            SpvBuilder::emit(
+                &mut self.b.types_consts,
+                OP_VARIABLE,
+                &[self.types.ptr_in_u32, v, SC_INPUT],
+            );
+            SpvBuilder::emit(
+                &mut self.b.decorations,
+                OP_DECORATE,
+                &[v, DEC_BUILTIN, BUILTIN_SUBGROUP_LOCAL_INVOCATION_ID],
+            );
+            self.iface_vars.push(v);
+            *self.subgroup_lane_var = Some(v);
+            v
+        }
+    }
 }
 
-fn require_int_ret(s: SpirvScalarTy, err: &'static str) -> Result<(), ShaderBridgeError> {
+pub(crate) fn require_int_ret(
+    s: SpirvScalarTy,
+    err: &'static str,
+) -> Result<(), ShaderBridgeError> {
     reject_u64_dxop(s)?;
     if matches!(s, SpirvScalarTy::I32 | SpirvScalarTy::U32) {
         Ok(())
@@ -390,7 +420,7 @@ fn require_int_ret(s: SpirvScalarTy, err: &'static str) -> Result<(), ShaderBrid
     }
 }
 
-fn require_res_id(res_id: usize, err: &'static str) -> Result<(), ShaderBridgeError> {
+pub(crate) fn require_res_id(res_id: usize, err: &'static str) -> Result<(), ShaderBridgeError> {
     if res_id == usize::MAX {
         Err(ShaderBridgeError::Malformed(err))
     } else {
