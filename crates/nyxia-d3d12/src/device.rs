@@ -1848,6 +1848,63 @@ unsafe extern "win64" fn dev_create_compute_pipeline_state(
     return_com_interface(pso, riid, pp_pipeline_state)
 }
 
+/// Build the paired Vertex/Pixel diagnostic events emitted when graphics PSO descriptor
+/// validation rejects a pipeline after both shaders have already compiled.
+fn graphics_pso_validation_failure_events(
+    ordinal: u64,
+    vs_duration_us: u64,
+    vs_cache_hit: bool,
+    ps_duration_us: u64,
+    ps_cache_hit: bool,
+    error: &'static str,
+    ok_count: u64,
+) -> [PsoDiagEvent; 2] {
+    [
+        PsoDiagEvent {
+            ordinal,
+            stage: PsoTraceStage::Vertex,
+            duration_us: vs_duration_us,
+            cache_hit: vs_cache_hit,
+            category: PsoFailureCategory::Ok,
+            error: "none",
+            ok_count,
+        },
+        PsoDiagEvent {
+            ordinal,
+            stage: PsoTraceStage::Pixel,
+            duration_us: ps_duration_us,
+            cache_hit: ps_cache_hit,
+            category: PsoFailureCategory::InvalidDescriptor,
+            error,
+            ok_count,
+        },
+    ]
+}
+
+fn trace_graphics_pso_validation_failure(
+    ordinal: Option<u64>,
+    vs_duration_us: Option<u64>,
+    vs_cache_hit: bool,
+    ps_duration_us: Option<u64>,
+    ps_cache_hit: bool,
+    error: &'static str,
+) {
+    if let (Some(ord), Some(vs_us), Some(ps_us)) = (ordinal, vs_duration_us, ps_duration_us) {
+        let ok_count = snapshot_gpu_execution_milestones().total_successful_psos();
+        for event in graphics_pso_validation_failure_events(
+            ord,
+            vs_us,
+            vs_cache_hit,
+            ps_us,
+            ps_cache_hit,
+            error,
+            ok_count,
+        ) {
+            trace_pso_diag(event);
+        }
+    }
+}
+
 unsafe extern "win64" fn dev_create_graphics_pipeline_state(
     this: *mut c_void,
     desc: *const D3D12_GRAPHICS_PIPELINE_STATE_DESC,
@@ -1973,6 +2030,14 @@ unsafe extern "win64" fn dev_create_graphics_pipeline_state(
         let mut slot_offsets: HashMap<u32, u32> = HashMap::new();
         for (idx, elem) in elems.iter().enumerate() {
             let Some(vfmt) = dxgi_to_vertex_format(elem.format) else {
+                trace_graphics_pso_validation_failure(
+                    ordinal,
+                    vs_duration_us,
+                    vs_cache_hit,
+                    ps_duration_us,
+                    ps_cache_hit,
+                    "unsupported_vertex_format",
+                );
                 return E_INVALIDARG;
             };
             let offset = if elem.aligned_byte_offset == D3D12_APPEND_ALIGNED_ELEMENT {
@@ -1994,6 +2059,14 @@ unsafe extern "win64" fn dev_create_graphics_pipeline_state(
     let mut render_targets = Vec::with_capacity(rt_count);
     for i in 0..rt_count {
         let Some(fmt) = dxgi_to_format(d.rtv_formats[i]) else {
+            trace_graphics_pso_validation_failure(
+                ordinal,
+                vs_duration_us,
+                vs_cache_hit,
+                ps_duration_us,
+                ps_cache_hit,
+                "unsupported_rtv_format",
+            );
             return E_INVALIDARG;
         };
         let blend_idx = if d.blend_state.independent_blend_enable != 0 {
@@ -2014,7 +2087,17 @@ unsafe extern "win64" fn dev_create_graphics_pipeline_state(
     } else {
         match dxgi_to_format(d.dsv_format) {
             Some(f) => Some(f),
-            None => return E_INVALIDARG,
+            None => {
+                trace_graphics_pso_validation_failure(
+                    ordinal,
+                    vs_duration_us,
+                    vs_cache_hit,
+                    ps_duration_us,
+                    ps_cache_hit,
+                    "unsupported_dsv_format",
+                );
+                return E_INVALIDARG;
+            }
         }
     };
 
@@ -7525,6 +7608,9 @@ mod tests {
         }
         let bad_shader = [0xFFu8; 2];
 
+        let _milestone_guard = GPU_MILESTONE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         let before = snapshot_gpu_execution_milestones();
 
         // 1. Compute PSO: 1 success, 1 malformed failure.
@@ -7863,4 +7949,168 @@ mod tests {
         assert_eq!(delta.completed_gpu_submissions, 1);
         assert_eq!(delta.presented_frames, 3);
     }
+
+    #[test]
+    fn graphics_pso_post_compile_validation_failures_build_diag_events_and_return_invalidarg() {
+        use crate::trace::format_pso_diag_trace;
+
+        // 1. Verify the diagnostic payloads emitted for all 3 post-compile validation failures.
+        for (idx, error_label) in [
+            "unsupported_vertex_format",
+            "unsupported_rtv_format",
+            "unsupported_dsv_format",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let ordinal = 10 + idx as u64;
+            let [vs_event, ps_event] = graphics_pso_validation_failure_events(
+                ordinal,
+                15,
+                true,
+                27,
+                false,
+                error_label,
+                4,
+            );
+            assert_eq!(
+                vs_event,
+                PsoDiagEvent {
+                    ordinal,
+                    stage: PsoTraceStage::Vertex,
+                    duration_us: 15,
+                    cache_hit: true,
+                    category: PsoFailureCategory::Ok,
+                    error: "none",
+                    ok_count: 4,
+                }
+            );
+            assert_eq!(
+                ps_event,
+                PsoDiagEvent {
+                    ordinal,
+                    stage: PsoTraceStage::Pixel,
+                    duration_us: 27,
+                    cache_hit: false,
+                    category: PsoFailureCategory::InvalidDescriptor,
+                    error: error_label,
+                    ok_count: 4,
+                }
+            );
+            assert_eq!(
+                format_pso_diag_trace(ps_event),
+                format!(
+                    "[nyxia-d3d12] pso ordinal={ordinal} stage=pixel duration_us=27 cache=miss category=invalid_descriptor error={error_label} ok_count=4"
+                )
+            );
+        }
+
+        // 2. Verify all 3 post-compile E_INVALIDARG paths in dev_create_graphics_pipeline_state
+        //    leave successful_graphics_psos unchanged.
+        use crate::com::IID_ID3D12PIPELINE_STATE;
+        use crate::types::{
+            D3D12_INPUT_ELEMENT_DESC, D3D12_INPUT_LAYOUT_DESC,
+            D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, D3D12_SHADER_BYTECODE,
+        };
+
+        let _milestone_guard = GPU_MILESTONE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let before = snapshot_gpu_execution_milestones();
+        let dyn_host: Arc<dyn HostGpu> = Arc::new(MockHost::new());
+        let dev = create_device(Arc::clone(&dyn_host));
+        let rs_id = dyn_host
+            .create_root_signature(&RootSignatureDesc::new(&[]))
+            .expect("rs");
+        let rs = new_root_signature(Arc::clone(&dyn_host), rs_id, Vec::new(), Vec::new());
+        let spirv_words: [u32; 5] = [crate::shader::SPIRV_MAGIC, 0x0001_0600, 0, 1, 0];
+        let spirv_bytes: Vec<u8> = spirv_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+
+        let mut base_desc: D3D12_GRAPHICS_PIPELINE_STATE_DESC = unsafe { std::mem::zeroed() };
+        base_desc.root_signature = rs.as_ptr() as *mut c_void;
+        base_desc.vs = D3D12_SHADER_BYTECODE {
+            shader_bytecode: spirv_bytes.as_ptr() as *const c_void,
+            byte_length: spirv_bytes.len(),
+        };
+        base_desc.ps = D3D12_SHADER_BYTECODE {
+            shader_bytecode: spirv_bytes.as_ptr() as *const c_void,
+            byte_length: spirv_bytes.len(),
+        };
+        base_desc.num_render_targets = 1;
+        base_desc.rtv_formats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+        base_desc.primitive_topology_type = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        base_desc.sample_desc = DXGI_SAMPLE_DESC {
+            count: 1,
+            quality: 0,
+        };
+
+        let mut out: *mut c_void = std::ptr::null_mut();
+        const UNSUPPORTED_DXGI_FORMAT: u32 = u32::MAX;
+
+        // Invalid vertex element format.
+        let bad_elem = D3D12_INPUT_ELEMENT_DESC {
+            semantic_name: c"POSITION".as_ptr().cast(),
+            semantic_index: 0,
+            format: UNSUPPORTED_DXGI_FORMAT,
+            input_slot: 0,
+            aligned_byte_offset: 0,
+            input_slot_class: 0,
+            instance_data_step_rate: 0,
+        };
+        let mut bad_vs_fmt = base_desc;
+        bad_vs_fmt.input_layout = D3D12_INPUT_LAYOUT_DESC {
+            input_element_descs: &bad_elem,
+            num_elements: 1,
+        };
+        assert_eq!(
+            unsafe {
+                dev_create_graphics_pipeline_state(
+                    dev.as_ptr() as *mut c_void,
+                    &bad_vs_fmt,
+                    &IID_ID3D12PIPELINE_STATE,
+                    &mut out,
+                )
+            },
+            E_INVALIDARG
+        );
+        assert!(out.is_null());
+
+        // Invalid RTV format.
+        let mut bad_rtv_fmt = base_desc;
+        bad_rtv_fmt.rtv_formats[0] = UNSUPPORTED_DXGI_FORMAT;
+        assert_eq!(
+            unsafe {
+                dev_create_graphics_pipeline_state(
+                    dev.as_ptr() as *mut c_void,
+                    &bad_rtv_fmt,
+                    &IID_ID3D12PIPELINE_STATE,
+                    &mut out,
+                )
+            },
+            E_INVALIDARG
+        );
+        assert!(out.is_null());
+
+        // Invalid DSV format.
+        let mut bad_dsv_fmt = base_desc;
+        bad_dsv_fmt.dsv_format = UNSUPPORTED_DXGI_FORMAT;
+        assert_eq!(
+            unsafe {
+                dev_create_graphics_pipeline_state(
+                    dev.as_ptr() as *mut c_void,
+                    &bad_dsv_fmt,
+                    &IID_ID3D12PIPELINE_STATE,
+                    &mut out,
+                )
+            },
+            E_INVALIDARG
+        );
+        assert!(out.is_null());
+
+        let delta = snapshot_gpu_execution_milestones().saturating_sub(before);
+        assert_eq!(delta.successful_graphics_psos, 0);
+        assert_eq!(delta.successful_compute_psos, 0);
+    }
+
+    static GPU_MILESTONE_TEST_LOCK: Mutex<()> = Mutex::new(());
 }

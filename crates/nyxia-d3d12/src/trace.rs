@@ -1221,6 +1221,7 @@ pub enum PsoFailureCategory {
     UnsupportedShader,
     UnsupportedDxil,
     Gfx10SpvError,
+    InvalidDescriptor,
     HostPipelineError,
 }
 
@@ -1233,6 +1234,7 @@ impl PsoFailureCategory {
             Self::UnsupportedShader => "unsupported_shader",
             Self::UnsupportedDxil => "unsupported_dxil",
             Self::Gfx10SpvError => "gfx10_spv_error",
+            Self::InvalidDescriptor => "invalid_descriptor",
             Self::HostPipelineError => "host_pipeline_error",
         }
     }
@@ -1264,7 +1266,10 @@ pub fn next_pso_ordinal() -> u64 {
 
 /// Pure single-line formatter for opt-in PSO diagnostics.
 ///
-/// Emits zero paths, zero raw addresses, zero byte lengths, and only static error tokens.
+/// Emits zero host paths, zero raw addresses, zero dynamic shader bytecode lengths, and only
+/// static error strings. Note that `error=` is emitted verbatim and may contain spaces (and
+/// punctuation such as `/` in `"SM4/5"` or static words like `"bytes"` in `"shader blob shorter
+/// than 4 bytes"`); parsers should extract the value between ` error=` and ` ok_count=`.
 #[must_use]
 pub fn format_pso_diag_trace(event: PsoDiagEvent) -> String {
     let cache = if event.cache_hit { "hit" } else { "miss" };
@@ -1338,11 +1343,12 @@ pub struct GpuExecutionMilestones {
     pub compute_dispatches: AtomicU64,
     pub draw_calls: AtomicU64,
     pub command_list_submissions: AtomicU64,
-    /// Host-accepted `HostGpu::submit` calls returning `Ok(())`.
+    /// Host-accepted `ExecuteCommandLists` submissions (`HostGpu::submit` returning `Ok(())`).
     ///
     /// Note: `HostGpu::submit` is asynchronous, so this counts submissions accepted by the host
-    /// queue, not yet confirmed retired on the GPU via a timeline fence wait (`wait_fence` lives
-    /// in `fence.rs` and `dxgi.rs` `StagingReadback`).
+    /// queue rather than fence-retired GPU executions (`wait_fence` lives in `fence.rs` and
+    /// `dxgi.rs` `StagingReadback`). Fence signal/wait submits and staging-readback submits are
+    /// deliberately excluded so `completed_gpu_submissions <= command_list_submissions` holds.
     pub completed_gpu_submissions: AtomicU64,
     pub presented_frames: AtomicU64,
 }
@@ -1355,7 +1361,9 @@ pub struct GpuExecutionMilestonesSnapshot {
     pub compute_dispatches: u64,
     pub draw_calls: u64,
     pub command_list_submissions: u64,
-    /// Host-accepted submissions (`HostGpu::submit` returned `Ok(())`), not yet fence-retired.
+    /// Host-accepted `ExecuteCommandLists` submissions (`HostGpu::submit` returned `Ok(())`),
+    /// not fence-retired GPU executions; excludes fence signal/wait and staging-readback submits
+    /// so `completed_gpu_submissions <= command_list_submissions` holds.
     pub completed_gpu_submissions: u64,
     pub presented_frames: u64,
 }
@@ -1500,8 +1508,9 @@ pub fn record_command_list_submission() {
 
 /// Increment `completed_gpu_submissions`.
 ///
-/// Tracks host-accepted submissions (`HostGpu::submit` returning `Ok(())`), not yet confirmed
-/// fence-retired on the GPU.
+/// Tracks host-accepted `ExecuteCommandLists` submissions (`HostGpu::submit` returning `Ok(())`),
+/// not fence-retired GPU executions. Fence signal/wait submits and staging-readback submits are
+/// deliberately excluded so `completed_gpu_submissions <= command_list_submissions` holds.
 pub fn record_completed_gpu_submission() {
     GPU_MILESTONES
         .completed_gpu_submissions
@@ -2344,6 +2353,11 @@ mod tests {
                 "gfx10_spv_error",
             ),
             (
+                PsoFailureCategory::InvalidDescriptor,
+                "invalid_descriptor",
+                "unsupported_rtv_format",
+            ),
+            (
                 PsoFailureCategory::HostPipelineError,
                 "host_pipeline_error",
                 "device_lost",
@@ -2388,6 +2402,79 @@ mod tests {
             error: "none",
             ok_count: 1,
         });
+    }
+
+    #[test]
+    fn pso_diag_trace_privacy_covers_real_shader_bridge_errors() {
+        use crate::shader::{ShaderBridgeError, compile_shader_blob};
+        use gantry_host_api::pipeline::ShaderStage;
+
+        // Exercise real errors produced by the shader bridge (including sentences with spaces,
+        // punctuation, `/`, and the static word "bytes") rather than only synthetic snake_case.
+        let mut sentinel_len_blob = vec![0xDEu8; 137];
+        sentinel_len_blob[..4].copy_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+        let mut dxbc_sm6_sentinel = vec![0u8; 32];
+        dxbc_sm6_sentinel[..4].copy_from_slice(b"DXBC");
+        let real_errors: Vec<ShaderBridgeError> = vec![
+            compile_shader_blob(&[0x01, 0x02], ShaderStage::Compute)
+                .expect_err("short blob triggers real Malformed error"),
+            compile_shader_blob(&sentinel_len_blob, ShaderStage::Compute)
+                .expect_err("unknown magic triggers real Unsupported error"),
+            compile_shader_blob(&dxbc_sm6_sentinel, ShaderStage::Compute)
+                .expect_err("short DXBC triggers real Malformed error"),
+            ShaderBridgeError::Malformed("invalid SM4/5 token stream"),
+            ShaderBridgeError::Unsupported(
+                "unrecognized shader blob (expected SPIR-V magic, NYXS container, or DXBC container)",
+            ),
+            ShaderBridgeError::UnsupportedDxil("unsupported 64-bit integer literal"),
+            ShaderBridgeError::Gfx10Spv(
+                gfx10_spv::ir::build(&[0xFF, 0xFF, 0xFF], false, 0)
+                    .expect_err("truncated code triggers real gfx10-spv error"),
+            ),
+        ];
+
+        let host_temp = std::env::temp_dir().to_string_lossy().into_owned();
+        for err in &real_errors {
+            let (category, error_msg) = classify_shader_bridge_error(err);
+            let line = format_pso_diag_trace(PsoDiagEvent {
+                ordinal: 9,
+                stage: PsoTraceStage::Compute,
+                duration_us: 42,
+                cache_hit: false,
+                category,
+                error: error_msg,
+                ok_count: 3,
+            });
+
+            // Delimiter contract: `error=` (even when containing spaces) ends at ` ok_count=`.
+            assert!(line.starts_with("[nyxia-d3d12] pso "), "line={line}");
+            assert!(!line.contains('\n') && !line.contains('\r'), "line={line}");
+            assert!(line.ends_with(" ok_count=3"), "line={line}");
+            let (_, after_err) = line
+                .split_once(" error=")
+                .expect("missing error= field delimiter");
+            let extracted_error = after_err
+                .strip_suffix(" ok_count=3")
+                .expect("error= must be terminated by ok_count=");
+            assert_eq!(extracted_error, error_msg);
+
+            // Privacy invariants across real error sentences: no host paths, no hex addresses,
+            // and no dynamic byte-length leaks (the 137-byte sentinel length must never appear).
+            assert!(!line.contains(&host_temp), "host temp leaked: {line}");
+            assert!(!line.contains(":\\"), "windows drive path leaked: {line}");
+            assert!(!line.contains(":/"), "drive path leaked: {line}");
+            assert!(!line.contains("\\\\"), "UNC/escaped path leaked: {line}");
+            for prefix in ["home", "Users", "tmp"] {
+                let segment = format!("/{prefix}/");
+                assert!(!line.contains(&segment), "path prefix leaked: {line}");
+            }
+            assert!(!line.contains("0x"), "hex address leaked: {line}");
+            assert!(!line.contains("137"), "dynamic blob length leaked: {line}");
+            assert!(
+                !line.contains("byte_length"),
+                "byte_length token leaked: {line}"
+            );
+        }
     }
 
     #[test]

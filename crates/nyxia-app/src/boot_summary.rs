@@ -129,7 +129,10 @@ pub(crate) struct BootGpuMilestonesSummary {
     pub(crate) draw_calls: u64,
     /// Number of non-empty `ExecuteCommandLists` submissions attempted on the host queue.
     pub(crate) command_list_submissions: u64,
-    /// Host-accepted submissions (`HostGpu::submit` returned `Ok(())`), not yet fence-retired.
+    /// Host-accepted `ExecuteCommandLists` submissions (`HostGpu::submit` returned `Ok(())`).
+    ///
+    /// Not fence-retired GPU executions; deliberately excludes fence signal/wait submits and
+    /// staging-readback submits so `completed_gpu_submissions <= command_list_submissions` holds.
     pub(crate) completed_gpu_submissions: u64,
     /// Frames presented via `IDXGISwapChain3::Present`/`Present1` or `CommandQueueState::present_resource`.
     pub(crate) presented_frames: u64,
