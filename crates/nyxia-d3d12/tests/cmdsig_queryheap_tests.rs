@@ -17,16 +17,18 @@ use nyxia_d3d12::command_signature::{
     DISPATCH_ARGS_BYTES, DISPATCH_MESH_ARGS_BYTES, DISPATCH_RAYS_ARGS_BYTES, DRAW_ARGS_BYTES,
     DRAW_INDEXED_ARGS_BYTES, ID3D12CommandSignature, ID3D12CommandSignatureVtbl,
     INDEX_BUFFER_VIEW_ARGS_BYTES, IndirectArgumentDesc, MAX_COMMAND_SIGNATURE_ARGS,
-    ROOT_DESCRIPTOR_ARGS_BYTES, VERTEX_BUFFER_VIEW_ARGS_BYTES, is_live_command_signature,
+    ROOT_DESCRIPTOR_ARGS_BYTES, VERTEX_BUFFER_VIEW_ARGS_BYTES, XBOX_EXT_105_ARGS_BYTES,
+    is_live_command_signature,
 };
-use nyxia_d3d12::device::{ID3D12Device, ID3D12DeviceVtbl, create_device};
+use nyxia_d3d12::device::{DeviceOrigin, ID3D12Device, ID3D12DeviceVtbl, create_device};
 use nyxia_d3d12::query_heap::{
     ID3D12QueryHeap, ID3D12QueryHeapVtbl, MAX_QUERY_HEAP_COUNT, is_live_query_heap,
 };
 use nyxia_d3d12::root_sig::{NyrsRootSignature, RootParamMeta, is_live_root_signature};
 use nyxia_d3d12::trace::{
-    format_create_command_signature_trace, format_create_query_heap_trace, iid_name,
-    trace_create_command_signature, trace_create_query_heap,
+    CommandSignatureTraceInfo, format_create_command_signature_trace,
+    format_create_query_heap_trace, guid_to_bytes, iid_name, trace_create_command_signature,
+    trace_create_query_heap,
 };
 use nyxia_d3d12::types::{
     D3D12_COMMAND_SIGNATURE_DESC, D3D12_INDIRECT_ARGUMENT_CONSTANT, D3D12_INDIRECT_ARGUMENT_DESC,
@@ -38,13 +40,14 @@ use nyxia_d3d12::types::{
     D3D12_INDIRECT_ARGUMENT_TYPE_INDEX_BUFFER_VIEW,
     D3D12_INDIRECT_ARGUMENT_TYPE_SHADER_RESOURCE_VIEW,
     D3D12_INDIRECT_ARGUMENT_TYPE_UNORDERED_ACCESS_VIEW,
-    D3D12_INDIRECT_ARGUMENT_TYPE_VERTEX_BUFFER_VIEW, D3D12_INDIRECT_ARGUMENT_UNION,
-    D3D12_INDIRECT_ARGUMENT_VERTEX_BUFFER, D3D12_QUERY_HEAP_DESC,
+    D3D12_INDIRECT_ARGUMENT_TYPE_VERTEX_BUFFER_VIEW, D3D12_INDIRECT_ARGUMENT_TYPE_XBOX_EXT_105,
+    D3D12_INDIRECT_ARGUMENT_UNION, D3D12_INDIRECT_ARGUMENT_VERTEX_BUFFER, D3D12_QUERY_HEAP_DESC,
     D3D12_QUERY_HEAP_TYPE_COPY_QUEUE_TIMESTAMP, D3D12_QUERY_HEAP_TYPE_OCCLUSION,
     D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS, D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS1,
     D3D12_QUERY_HEAP_TYPE_SO_STATISTICS, D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
     D3D12_QUERY_HEAP_TYPE_VIDEO_DECODE_STATISTICS,
 };
+use nyxia_d3d12::{D3D12RuntimeContext, FrameSink, win64_d3d12_xbox_create_device};
 
 fn make_device() -> ComPtr<ID3D12Device> {
     let host: Arc<dyn HostGpu> = Arc::new(MockHost::new());
@@ -1108,22 +1111,242 @@ fn trace_helpers_and_iid_names() {
 
     let sline = format_create_command_signature_trace(
         0x2000usize as *mut c_void,
-        Some(D3D12_COMMAND_SIGNATURE_DESC {
+        Some(CommandSignatureTraceInfo {
             byte_stride: 20,
-            num_argument_descs: 1,
-            p_argument_descs: std::ptr::null(),
+            num_args: 1,
             node_mask: 1,
+            arg_type_count: 1,
+            arg_types: [D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED, 0, 0, 0],
         }),
         false,
         Some(IID_ID3D12COMMAND_SIGNATURE),
+        "ok",
         S_OK,
     );
     assert_eq!(
         sline,
-        "[nyxia-d3d12] CreateCommandSignature(slot=41, this=0x2000, desc={byteStride=20, numArgs=1, nodeMask=0x1}, rootSig=null, riid=ID3D12CommandSignature {c36a797c-ec80-4f0a-8985-a7b2475082d1}) -> hr=0x00000000 (S_OK)"
+        "[nyxia-d3d12] CreateCommandSignature(slot=41, this=0x2000, desc={byteStride=20, numArgs=1, nodeMask=0x1, argTypes=[0x1]}, rootSig=null, riid=ID3D12CommandSignature {c36a797c-ec80-4f0a-8985-a7b2475082d1}, reason=ok) -> hr=0x00000000 (S_OK)"
     );
+
+    let err_line = format_create_command_signature_trace(
+        0x2000usize as *mut c_void,
+        Some(CommandSignatureTraceInfo {
+            byte_stride: 12,
+            num_args: 2,
+            node_mask: 1,
+            arg_type_count: 2,
+            arg_types: [
+                D3D12_INDIRECT_ARGUMENT_TYPE_VERTEX_BUFFER_VIEW,
+                D3D12_INDIRECT_ARGUMENT_TYPE_XBOX_EXT_105,
+                0,
+                0,
+            ],
+        }),
+        false,
+        Some(IID_ID3D12COMMAND_SIGNATURE),
+        "unsupported_arg_type",
+        E_INVALIDARG,
+    );
+    assert_eq!(
+        err_line,
+        "[nyxia-d3d12] CreateCommandSignature(slot=41, this=0x2000, desc={byteStride=12, numArgs=2, nodeMask=0x1, argTypes=[0x3,0x69]}, rootSig=null, riid=ID3D12CommandSignature {c36a797c-ec80-4f0a-8985-a7b2475082d1}, reason=unsupported_arg_type) -> hr=0x80070057 (E_INVALIDARG)"
+    );
+
+    let null_desc_line = format_create_command_signature_trace(
+        0x2000usize as *mut c_void,
+        None,
+        false,
+        None,
+        "null_desc",
+        E_INVALIDARG,
+    );
+    assert!(null_desc_line.contains("desc=none"));
+    assert!(null_desc_line.contains("reason=null_desc"));
+    assert!(null_desc_line.contains("hr=0x80070057 (E_INVALIDARG)"));
 
     // Safe no-ops when tracing is disabled.
     trace_create_query_heap(std::ptr::null_mut(), None, None, E_POINTER);
-    trace_create_command_signature(std::ptr::null_mut(), None, false, None, E_POINTER);
+    trace_create_command_signature(
+        std::ptr::null_mut(),
+        None,
+        false,
+        None,
+        "null_ppv",
+        E_POINTER,
+    );
+}
+
+#[test]
+fn xbox_ext_105_origin_gating_and_validation() {
+    assert_eq!(D3D12_INDIRECT_ARGUMENT_TYPE_XBOX_EXT_105, 0x69);
+    assert_eq!(XBOX_EXT_105_ARGS_BYTES, 12);
+
+    let ext_desc = IndirectArgumentDesc::XboxExtAction {
+        ty: D3D12_INDIRECT_ARGUMENT_TYPE_XBOX_EXT_105,
+        byte_size: XBOX_EXT_105_ARGS_BYTES,
+    };
+    assert!(ext_desc.is_action());
+    assert!(!ext_desc.modifies_root_argument());
+    assert_eq!(ext_desc.byte_size(), Some(12));
+
+    // Create an Xbox-origin device through the real D3D12XboxCreateDevice entry point.
+    let host: Arc<dyn HostGpu> = Arc::new(MockHost::new());
+    let ctx = D3D12RuntimeContext::new(host, Arc::new(FrameSink::new()), None);
+    let _guard = ctx.enter();
+    let riid = guid_to_bytes(&IID_ID3D12DEVICE);
+    let mut xdev_ptr: *mut c_void = std::ptr::null_mut();
+    let hr = unsafe {
+        win64_d3d12_xbox_create_device(std::ptr::null_mut(), std::ptr::null(), &riid, &mut xdev_ptr)
+    };
+    assert_eq!(hr, S_OK);
+    assert!(!xdev_ptr.is_null());
+    let xdev = unsafe { ID3D12Device::from_raw(xdev_ptr) }.expect("live xbox device");
+    assert_eq!(xdev.state.device_origin, DeviceOrigin::Xbox);
+
+    // Accept ty=0x69 with byte_stride=12 and byte_stride=16 on Xbox-origin device.
+    let ext_only = [arg_simple(D3D12_INDIRECT_ARGUMENT_TYPE_XBOX_EXT_105)];
+    for stride in [12u32, 16u32] {
+        let desc = D3D12_COMMAND_SIGNATURE_DESC {
+            byte_stride: stride,
+            num_argument_descs: 1,
+            p_argument_descs: ext_only.as_ptr(),
+            node_mask: 1,
+        };
+        let mut out = std::ptr::null_mut();
+        let hr = unsafe {
+            ((*xdev.vtbl).create_command_signature)(
+                xdev_ptr,
+                &desc,
+                std::ptr::null_mut(),
+                &IID_ID3D12COMMAND_SIGNATURE,
+                &mut out,
+            )
+        };
+        assert_eq!(hr, S_OK, "Xbox should accept 0x69 with stride={stride}");
+        assert!(!out.is_null());
+        let obj = unsafe { ID3D12CommandSignature::from_raw(out) }.expect("live sig");
+        assert_eq!(obj.state.byte_stride, stride);
+        assert_eq!(obj.state.node_mask, 1);
+        assert_eq!(obj.state.arguments, vec![ext_desc]);
+        assert!(obj.state.root_signature.is_none());
+        assert_eq!(release_com(out), 0);
+    }
+
+    // Reject ty=0x69 on Xbox when byte_stride < 12.
+    let small = D3D12_COMMAND_SIGNATURE_DESC {
+        byte_stride: 11,
+        num_argument_descs: 1,
+        p_argument_descs: ext_only.as_ptr(),
+        node_mask: 1,
+    };
+    let mut out = 0xBEEFusize as *mut c_void;
+    assert_eq!(
+        unsafe {
+            ((*xdev.vtbl).create_command_signature)(
+                xdev_ptr,
+                &small,
+                std::ptr::null_mut(),
+                &IID_ID3D12COMMAND_SIGNATURE,
+                &mut out,
+            )
+        },
+        E_INVALIDARG
+    );
+    assert!(out.is_null());
+
+    // Reject ty=0x69 on Xbox in non-terminal position.
+    let non_terminal = [
+        arg_simple(D3D12_INDIRECT_ARGUMENT_TYPE_XBOX_EXT_105),
+        arg_simple(D3D12_INDIRECT_ARGUMENT_TYPE_DRAW),
+    ];
+    let non_term_desc = D3D12_COMMAND_SIGNATURE_DESC {
+        byte_stride: 64,
+        num_argument_descs: non_terminal.len() as u32,
+        p_argument_descs: non_terminal.as_ptr(),
+        node_mask: 1,
+    };
+    out = 0xBEEFusize as *mut c_void;
+    assert_eq!(
+        unsafe {
+            ((*xdev.vtbl).create_command_signature)(
+                xdev_ptr,
+                &non_term_desc,
+                std::ptr::null_mut(),
+                &IID_ID3D12COMMAND_SIGNATURE,
+                &mut out,
+            )
+        },
+        E_INVALIDARG
+    );
+    assert!(out.is_null());
+
+    // Reject ty=0x69 on Xbox when root signature is bogus or wrong COM type.
+    let qdesc = D3D12_QUERY_HEAP_DESC {
+        ty: D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
+        count: 4,
+        node_mask: 0,
+    };
+    let mut wrong_obj: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            ((*xdev.vtbl).create_query_heap)(
+                xdev_ptr,
+                &qdesc,
+                &IID_ID3D12QUERY_HEAP,
+                &mut wrong_obj,
+            )
+        },
+        S_OK
+    );
+    let valid_ext_desc = D3D12_COMMAND_SIGNATURE_DESC {
+        byte_stride: 12,
+        num_argument_descs: 1,
+        p_argument_descs: ext_only.as_ptr(),
+        node_mask: 1,
+    };
+    for bad_rs in [0x1000_0000usize as *mut c_void, wrong_obj] {
+        out = 0xBEEFusize as *mut c_void;
+        assert_eq!(
+            unsafe {
+                ((*xdev.vtbl).create_command_signature)(
+                    xdev_ptr,
+                    &valid_ext_desc,
+                    bad_rs,
+                    &IID_ID3D12COMMAND_SIGNATURE,
+                    &mut out,
+                )
+            },
+            E_INVALIDARG
+        );
+        assert!(out.is_null());
+    }
+    assert_eq!(release_com(wrong_obj), 0);
+    assert_eq!(release_com(xdev_ptr), 0);
+
+    // Reject ty=0x69 on Windows-origin device with E_INVALIDARG.
+    let wdev = make_device();
+    assert_eq!(wdev.state.device_origin, DeviceOrigin::Windows);
+    for stride in [12u32, 16u32] {
+        let desc = D3D12_COMMAND_SIGNATURE_DESC {
+            byte_stride: stride,
+            num_argument_descs: 1,
+            p_argument_descs: ext_only.as_ptr(),
+            node_mask: 1,
+        };
+        out = 0xBEEFusize as *mut c_void;
+        assert_eq!(
+            unsafe {
+                ((*wdev.vtbl).create_command_signature)(
+                    wdev.as_void_ptr(),
+                    &desc,
+                    std::ptr::null_mut(),
+                    &IID_ID3D12COMMAND_SIGNATURE,
+                    &mut out,
+                )
+            },
+            E_INVALIDARG,
+            "Windows must reject 0x69 with stride={stride}"
+        );
+        assert!(out.is_null());
+    }
 }

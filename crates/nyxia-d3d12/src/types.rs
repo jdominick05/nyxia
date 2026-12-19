@@ -3168,6 +3168,12 @@ pub const D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_RAYS: D3D12_INDIRECT_ARGUMENT_TY
 pub const D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH: D3D12_INDIRECT_ARGUMENT_TYPE = 10;
 /// Indirect incrementing root constant (0 bytes in indirect argument buffer).
 pub const D3D12_INDIRECT_ARGUMENT_TYPE_INCREMENTING_CONSTANT: D3D12_INDIRECT_ARGUMENT_TYPE = 11;
+/// Nyxia-owned Xbox device extended indirect action discriminant (`0x69` / `105`).
+///
+/// Only accepted on [`crate::device::DeviceOrigin::Xbox`] devices as a terminal 12-byte indirect
+/// action; Windows-origin devices reject it with `E_INVALIDARG`. No official Xbox enum name is
+/// claimed.
+pub const D3D12_INDIRECT_ARGUMENT_TYPE_XBOX_EXT_105: D3D12_INDIRECT_ARGUMENT_TYPE = 0x69;
 
 /// Vertex buffer payload for [`D3D12_INDIRECT_ARGUMENT_DESC`].
 #[repr(C)]

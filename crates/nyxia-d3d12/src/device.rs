@@ -34,6 +34,7 @@ use crate::com::{
 };
 use crate::command_signature::{
     new_command_signature, parse_and_validate_desc as parse_command_signature_desc,
+    sample_trace_info as sample_command_signature_trace_info,
 };
 use crate::device_registry;
 use crate::device_stubs::{
@@ -4732,45 +4733,103 @@ unsafe extern "win64" fn dev_create_command_signature(
     trace_device_slot(41, "CreateCommandSignature", this);
     let root_sig_present = !p_root_signature.is_null();
     if ppv_command_signature.is_null() {
-        trace_create_command_signature(this, None, root_sig_present, None, E_POINTER);
+        trace_create_command_signature(this, None, root_sig_present, None, "null_ppv", E_POINTER);
         return E_POINTER;
     }
     // SAFETY: `ppv_command_signature` was checked non-null.
     unsafe { *ppv_command_signature = std::ptr::null_mut() };
     if !is_active_device(this) {
-        trace_create_command_signature(this, None, root_sig_present, None, E_INVALIDARG);
+        trace_create_command_signature(
+            this,
+            None,
+            root_sig_present,
+            None,
+            "invalid_device",
+            E_INVALIDARG,
+        );
         return E_INVALIDARG;
     }
-    if p_desc.is_null() || riid.is_null() {
-        trace_create_command_signature(this, None, root_sig_present, None, E_INVALIDARG);
+    // SAFETY: `is_active_device(this)` confirmed `this` is a live `ID3D12Device`.
+    let Some(dev) = (unsafe { ID3D12Device::from_raw(this) }) else {
+        trace_create_command_signature(
+            this,
+            None,
+            root_sig_present,
+            None,
+            "invalid_device",
+            E_INVALIDARG,
+        );
+        return E_INVALIDARG;
+    };
+    if p_desc.is_null() {
+        trace_create_command_signature(
+            this,
+            None,
+            root_sig_present,
+            None,
+            "null_desc",
+            E_INVALIDARG,
+        );
+        return E_INVALIDARG;
+    }
+    if riid.is_null() {
+        // SAFETY: `p_desc` was checked non-null; `sample_command_signature_trace_info` only
+        // reads `p_argument_descs` when non-null and within `1..=MAX_COMMAND_SIGNATURE_ARGS`.
+        let raw_desc = unsafe { p_desc.read_unaligned() };
+        let trace_info = unsafe { sample_command_signature_trace_info(&raw_desc) };
+        trace_create_command_signature(
+            this,
+            Some(trace_info),
+            root_sig_present,
+            None,
+            "null_riid",
+            E_INVALIDARG,
+        );
         return E_INVALIDARG;
     }
     // SAFETY: `riid` was checked non-null; `read_unaligned` handles arbitrary alignment.
     let iid = unsafe { riid.read_unaligned() };
     // SAFETY: `p_desc` was checked non-null; caller guarantees valid argument slice and optional
     // root signature pointer when non-null.
-    let (raw_desc, validated) =
-        match unsafe { parse_command_signature_desc(p_desc, p_root_signature) } {
-            Ok(parsed) => parsed,
-            Err(hr) => {
-                trace_create_command_signature(this, None, root_sig_present, Some(iid), hr);
-                return hr;
-            }
-        };
+    let (trace_info, validated) = match unsafe {
+        parse_command_signature_desc(p_desc, p_root_signature, dev.state.device_origin)
+    } {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            trace_create_command_signature(
+                this,
+                err.trace_info,
+                root_sig_present,
+                Some(iid),
+                err.reason,
+                err.hr,
+            );
+            return err.hr;
+        }
+    };
     // SAFETY: `is_active_device(this)` confirmed `this` is a live `ID3D12Device`.
     let Some(dev_ptr) = (unsafe { ComPtr::from_raw_addref(this as *mut ID3D12Device) }) else {
         trace_create_command_signature(
             this,
-            Some(raw_desc),
+            Some(trace_info),
             root_sig_present,
             Some(iid),
+            "invalid_device",
             E_INVALIDARG,
         );
         return E_INVALIDARG;
     };
     let sig = new_command_signature(dev_ptr, validated);
     let hr = return_com_interface(sig, &iid, ppv_command_signature);
-    trace_create_command_signature(this, Some(raw_desc), root_sig_present, Some(iid), hr);
+    let reason = if hr == S_OK { "ok" } else { "qi_failed" };
+    trace_create_command_signature(
+        this,
+        Some(trace_info),
+        root_sig_present,
+        Some(iid),
+        reason,
+        hr,
+    );
     hr
 }
 

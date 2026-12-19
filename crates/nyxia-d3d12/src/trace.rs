@@ -374,20 +374,70 @@ pub fn trace_create_query_heap(
     eprintln!("{}", format_create_query_heap_trace(this, desc, riid, hr));
 }
 
+/// Maximum number of indirect argument type discriminants captured in a
+/// `CreateCommandSignature` trace line.
+pub const MAX_TRACE_COMMAND_SIGNATURE_ARG_TYPES: usize = 4;
+
+/// Bounded, address-free diagnostic summary for `CreateCommandSignature` (slot 41).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CommandSignatureTraceInfo {
+    /// Copied `D3D12_COMMAND_SIGNATURE_DESC::byte_stride`.
+    pub byte_stride: u32,
+    /// Copied `D3D12_COMMAND_SIGNATURE_DESC::num_argument_descs`.
+    pub num_args: u32,
+    /// Copied `D3D12_COMMAND_SIGNATURE_DESC::node_mask`.
+    pub node_mask: u32,
+    /// Number of valid entries stored in `arg_types` (`0..=4`).
+    pub arg_type_count: u8,
+    /// Up to the first 4 raw `D3D12_INDIRECT_ARGUMENT_TYPE` discriminants.
+    pub arg_types: [u32; MAX_TRACE_COMMAND_SIGNATURE_ARG_TYPES],
+}
+
+impl CommandSignatureTraceInfo {
+    /// Build a header-only summary from a copied descriptor without reading `p_argument_descs`.
+    #[must_use]
+    pub const fn from_desc_header(desc: &D3D12_COMMAND_SIGNATURE_DESC) -> Self {
+        Self {
+            byte_stride: desc.byte_stride,
+            num_args: desc.num_argument_descs,
+            node_mask: desc.node_mask,
+            arg_type_count: 0,
+            arg_types: [0; MAX_TRACE_COMMAND_SIGNATURE_ARG_TYPES],
+        }
+    }
+
+    /// Return the captured raw argument type discriminants as a bounded slice.
+    #[must_use]
+    pub fn arg_types_slice(&self) -> &[u32] {
+        let count = (self.arg_type_count as usize).min(MAX_TRACE_COMMAND_SIGNATURE_ARG_TYPES);
+        &self.arg_types[..count]
+    }
+}
+
 /// Format one `CreateCommandSignature` (slot 41) trace line.
 #[must_use]
 pub fn format_create_command_signature_trace(
     this: *mut c_void,
-    desc: Option<D3D12_COMMAND_SIGNATURE_DESC>,
+    info: Option<CommandSignatureTraceInfo>,
     root_sig_present: bool,
     riid: Option<GUID>,
+    reason: &'static str,
     hr: HRESULT,
 ) -> String {
-    let desc_desc = match desc {
-        Some(d) => format!(
-            "desc={{byteStride={}, numArgs={}, nodeMask={:#x}}}",
-            d.byte_stride, d.num_argument_descs, d.node_mask
-        ),
+    let desc_desc = match info {
+        Some(d) => {
+            let mut arg_types = String::new();
+            for (idx, ty) in d.arg_types_slice().iter().enumerate() {
+                if idx > 0 {
+                    arg_types.push(',');
+                }
+                let _ = write!(&mut arg_types, "{ty:#x}");
+            }
+            format!(
+                "desc={{byteStride={}, numArgs={}, nodeMask={:#x}, argTypes=[{arg_types}]}}",
+                d.byte_stride, d.num_args, d.node_mask
+            )
+        }
         None => "desc=none".to_string(),
     };
     let riid_desc = match riid {
@@ -395,7 +445,7 @@ pub fn format_create_command_signature_trace(
         None => "riid=null".to_string(),
     };
     format!(
-        "[nyxia-d3d12] CreateCommandSignature(slot=41, this={this:p}, {desc_desc}, rootSig={}, {riid_desc}) -> hr={}",
+        "[nyxia-d3d12] CreateCommandSignature(slot=41, this={this:p}, {desc_desc}, rootSig={}, {riid_desc}, reason={reason}) -> hr={}",
         if root_sig_present { "present" } else { "null" },
         format_hr(hr)
     )
@@ -404,9 +454,10 @@ pub fn format_create_command_signature_trace(
 /// Emit one `CreateCommandSignature` (slot 41) trace line (capped at 64 per process).
 pub fn trace_create_command_signature(
     this: *mut c_void,
-    desc: Option<D3D12_COMMAND_SIGNATURE_DESC>,
+    info: Option<CommandSignatureTraceInfo>,
     root_sig_present: bool,
     riid: Option<GUID>,
+    reason: &'static str,
     hr: HRESULT,
 ) {
     if !d3d12_trace_enabled() {
@@ -418,7 +469,7 @@ pub fn trace_create_command_signature(
     }
     eprintln!(
         "{}",
-        format_create_command_signature_trace(this, desc, root_sig_present, riid, hr)
+        format_create_command_signature_trace(this, info, root_sig_present, riid, reason, hr)
     );
 }
 
