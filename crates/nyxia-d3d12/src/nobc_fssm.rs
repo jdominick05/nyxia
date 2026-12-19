@@ -654,6 +654,11 @@ fn build_root_layout_and_bindings(
         return Err(ShaderBridgeError::Unsupported(UNSUPPORTED_MSG));
     }
 
+    let entry_is_read = |entry: &FssmUserDataEntry| -> bool {
+        let end = entry.sgpr_start + entry.dword_count;
+        (entry.sgpr_start..end).any(|sgpr| real_sgpr_reads.contains(&(sgpr as u8)))
+    };
+
     if let Some(rs) = root_sig {
         let mut shapes = Vec::with_capacity(rs.parameters.len());
         for param in &rs.parameters {
@@ -681,6 +686,9 @@ fn build_root_layout_and_bindings(
         let root_block = RootBlock::layout(&shapes, !rs.static_samplers.is_empty())?;
         let mut bindings = Vec::new();
         for entry in user_data {
+            if !entry_is_read(entry) {
+                continue;
+            }
             let Some(param) = rs.parameters.get(entry.param_index as usize) else {
                 return Err(ShaderBridgeError::Unsupported(UNSUPPORTED_MSG));
             };
@@ -722,20 +730,23 @@ fn build_root_layout_and_bindings(
         }
         Ok((root_block, bindings))
     } else {
-        // Offline scanner path without a root signature: give each user-data
-        // entry its own push-constant field so distinct `param_index` values
-        // can never collide on `root_dword_offset`.
-        let mut shapes = Vec::with_capacity(user_data.len());
+        // Offline scanner fallback when no `NyrsRootSignature` is supplied:
+        // synthesize one push-constant field per referenced user-data entry so
+        // distinct `param_index` values never collide on `root_dword_offset`.
+        // Runtime callers supply `root_sig = Some(..)` to recover typed
+        // descriptor/table/heap shapes.
+        let mut shapes = Vec::new();
         let mut bindings = Vec::new();
-        for (entry_idx, entry) in user_data.iter().enumerate() {
+        for entry in user_data {
+            if !entry_is_read(entry) {
+                continue;
+            }
+            let field = shapes.len();
             shapes.push(RootShape::Constants(entry.dword_count));
             for i in 0..entry.dword_count {
                 bindings.push((
                     (entry.sgpr_start + i) as u8,
-                    SgprBinding::Constant {
-                        field: entry_idx,
-                        dword: i,
-                    },
+                    SgprBinding::Constant { field, dword: i },
                 ));
             }
         }

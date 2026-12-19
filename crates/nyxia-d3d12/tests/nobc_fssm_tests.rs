@@ -6,7 +6,8 @@ use std::process::{Command, Stdio};
 
 use flate2::Compression;
 use flate2::write::ZlibEncoder;
-use gantry_host_api::pipeline::ShaderStage;
+use gantry_host_api::descriptor::DescriptorKind;
+use gantry_host_api::pipeline::{ShaderStage, TableRange};
 use nyxia_d3d12::dxbc::parse_dxbc_container;
 use nyxia_d3d12::dxil_scan::{DxilScanOptions, DxilScanner};
 use nyxia_d3d12::nobc_fssm::{
@@ -1252,6 +1253,57 @@ fn vertex_shader_with_fssm_user_data_table_compiles_for_none_and_root_sig() {
         validate_with_spirv_val(&spv_const),
         None,
         "VS user_data (root_sig=Constants) spirv-val"
+    );
+
+    // 4. Unread user-data entry referencing a `Table` parameter is skipped when
+    //    its SGPR range (`s10`) is disjoint from `real_sgpr_reads` (`s[8:9]`).
+    let unread_table_entry = FssmUserDataEntry {
+        param_index: 1,
+        dword_count: 1,
+        root_dword_offset: 0,
+        sgpr_start: 10,
+        flags: 0,
+    };
+    let mixed_fssm = build_fssm_image_with_user_data(
+        &descriptor_vs_isa(),
+        4,
+        None,
+        None,
+        &[entry, unread_table_entry],
+    );
+    let mixed_dxil = wrap_fssm_in_nobc_dxil(1, &mixed_fssm);
+    let mixed_dxbc = build_dxbc_container(&[
+        (b"ISG1", &vs_isg),
+        (b"OSG1", &vs_osg),
+        (b"DXIL", &mixed_dxil),
+    ]);
+    let mixed_container = parse_dxbc_container(&mixed_dxbc).unwrap();
+    let mixed_root_sig = NyrsRootSignature {
+        parameters: vec![
+            RootParamMeta::Srv {
+                shader_register: 0,
+                register_space: 0,
+            },
+            RootParamMeta::Table {
+                shader_register: 0,
+                register_space: 0,
+                ranges: vec![TableRange::new(DescriptorKind::ShaderResourceView, 4)],
+            },
+        ],
+        static_samplers: Vec::new(),
+    };
+    let spv_mixed = compile_nobc_fssm_to_spirv(
+        &mixed_container,
+        &mixed_dxil,
+        ShaderStage::Vertex,
+        Some(&mixed_root_sig),
+    )
+    .expect("compile stripped VS skipping unread Table user-data entry");
+    assert_eq!(spv_mixed[0], SPIRV_MAGIC);
+    assert_eq!(
+        validate_with_spirv_val(&spv_mixed),
+        None,
+        "VS user_data (unread Table skipped) spirv-val"
     );
 }
 
