@@ -374,13 +374,26 @@ impl GuestAllocation {
     }
 }
 
+fn is_readable_win32_protection(protect: u32) -> bool {
+    let base = protect & 0xFF;
+    base != 0 && base != PAGE_NOACCESS && base != PAGE_EXECUTE && (protect & PAGE_GUARD) == 0
+}
+
 #[derive(Debug, Default)]
 struct VirtualMemoryState {
     allocations: HashMap<usize, GuestAllocation>,
     reservations: HashMap<usize, HostReservation>,
+    pinned_ranges: Vec<(u64, usize, usize)>,
+    next_pin_id: u64,
 }
 
 impl VirtualMemoryState {
+    fn has_overlapping_pin(&self, start: usize, end: usize) -> bool {
+        self.pinned_ranges
+            .iter()
+            .any(|&(_, pin_start, pin_end)| start < pin_end && pin_start < end)
+    }
+
     fn insert_reservation_and_piece(&mut self, region: VirtualRegion, piece: GuestAllocation) {
         let host_base = region.base();
         self.reservations.insert(
@@ -410,6 +423,26 @@ impl VirtualMemoryState {
             }
         }
         Some((alloc, host_region_to_free))
+    }
+}
+
+/// Lifetime guard pinning a committed, CPU-readable guest virtual-memory range against
+/// `VirtualFree(MEM_DECOMMIT | MEM_RELEASE)` and `VirtualProtect` calls that revoke readability.
+pub struct VirtualRangePin {
+    state: Arc<Mutex<VirtualMemoryState>>,
+    pin_id: u64,
+}
+
+impl Drop for VirtualRangePin {
+    fn drop(&mut self) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = guard
+            .pinned_ranges
+            .iter()
+            .position(|&(id, _, _)| id == self.pin_id)
+        {
+            guard.pinned_ranges.swap_remove(pos);
+        }
     }
 }
 
@@ -735,7 +768,7 @@ pub struct KernelContext {
     input: Arc<VirtualInput>,
     audio: Arc<RingBufferAudio>,
     handles: HandleTable,
-    virtual_memory: Mutex<VirtualMemoryState>,
+    virtual_memory: Arc<Mutex<VirtualMemoryState>>,
     modules: ModuleManager,
     tls: TlsManager,
     heap: HeapManager,
@@ -1166,7 +1199,7 @@ impl KernelContext {
             input: Arc::new(VirtualInput::new()),
             audio,
             handles: HandleTable::new(),
-            virtual_memory: Mutex::new(VirtualMemoryState::default()),
+            virtual_memory: Arc::new(Mutex::new(VirtualMemoryState::default())),
             modules,
             tls: TlsManager::default(),
             heap: HeapManager::new(),
@@ -1897,6 +1930,53 @@ impl KernelContext {
         })
     }
 
+    /// Pin `[addr .. addr + size)` if it is completely covered by non-placeholder committed,
+    /// CPU-readable guest virtual pages.
+    ///
+    /// While the returned [`VirtualRangePin`] is alive, `virtual_free` (`MEM_DECOMMIT` /
+    /// `MEM_RELEASE` / `MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER`) and `virtual_protect` calls that
+    /// revoke CPU readability fail closed with `ERROR_INVALID_ADDRESS` for any overlapping range.
+    #[must_use]
+    pub fn pin_virtual_range(&self, addr: usize, size: usize) -> Option<VirtualRangePin> {
+        if addr == 0 || size == 0 {
+            return None;
+        }
+        let end = addr.checked_add(size)?;
+        let mut guard = self
+            .virtual_memory
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut cursor = addr;
+        while cursor < end {
+            let alloc = guard.allocations.values().find(|a| a.contains(cursor, 1))?;
+            if alloc.is_placeholder {
+                return None;
+            }
+            let base = alloc.region.base();
+            let page_idx = (cursor - base) / alloc.page_size;
+            if !alloc.is_page_committed(page_idx)
+                || !is_readable_win32_protection(alloc.page_protections[page_idx])
+            {
+                return None;
+            }
+            let page_end = base.checked_add((page_idx + 1).checked_mul(alloc.page_size)?)?;
+            if page_end <= cursor {
+                return None;
+            }
+            cursor = page_end;
+        }
+        guard.next_pin_id = guard.next_pin_id.wrapping_add(1);
+        if guard.next_pin_id == 0 {
+            guard.next_pin_id = 1;
+        }
+        let pin_id = guard.next_pin_id;
+        guard.pinned_ranges.push((pin_id, addr, end));
+        Some(VirtualRangePin {
+            state: Arc::clone(&self.virtual_memory),
+            pin_id,
+        })
+    }
+
     /// Guest `VirtualProtect` implementation returning the previous Win32 protection bits.
     pub fn virtual_protect(&self, addr: usize, size: usize, new_protect: u32) -> HleResult<u32> {
         if size == 0 {
@@ -1916,31 +1996,43 @@ impl KernelContext {
             .virtual_memory
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let Some(alloc) = guard
-            .allocations
-            .values_mut()
-            .find(|a| a.contains(addr, size))
-        else {
-            set_last_error(ERROR_INVALID_ADDRESS);
-            return Err(HleError::InvalidArgument(
-                "address range does not belong to any guest allocation".into(),
-            ));
+        let (target_base, page_start, page_end, is_placeholder) = {
+            let Some(alloc) = guard.allocations.values().find(|a| a.contains(addr, size)) else {
+                set_last_error(ERROR_INVALID_ADDRESS);
+                return Err(HleError::InvalidArgument(
+                    "address range does not belong to any guest allocation".into(),
+                ));
+            };
+            let base = alloc.region.base();
+            let page_start = align_down_usize(addr - base, alloc.page_size);
+            let page_end = align_up_usize((addr - base) + size, alloc.page_size)
+                .filter(|&e| e <= alloc.region.size())
+                .ok_or_else(|| {
+                    set_last_error(ERROR_INVALID_ADDRESS);
+                    HleError::InvalidArgument("VirtualProtect range overflow".into())
+                })?;
+            (base, page_start, page_end, alloc.is_placeholder)
         };
-        if alloc.is_placeholder {
+        if is_placeholder {
             set_last_error(ERROR_INVALID_ADDRESS);
             return Err(HleError::InvalidArgument(
                 "cannot protect placeholder pages before replacement".into(),
             ));
         }
-
-        let base = alloc.region.base();
-        let page_start = align_down_usize(addr - base, alloc.page_size);
-        let page_end = align_up_usize((addr - base) + size, alloc.page_size)
-            .filter(|&e| e <= alloc.region.size())
-            .ok_or_else(|| {
-                set_last_error(ERROR_INVALID_ADDRESS);
-                HleError::InvalidArgument("VirtualProtect range overflow".into())
-            })?;
+        if !is_readable_win32_protection(new_protect)
+            && guard.has_overlapping_pin(target_base + page_start, target_base + page_end)
+        {
+            set_last_error(ERROR_INVALID_ADDRESS);
+            return Err(HleError::InvalidArgument(
+                "cannot revoke readability on a pinned guest allocation".into(),
+            ));
+        }
+        let Some(alloc) = guard.allocations.get_mut(&target_base) else {
+            set_last_error(ERROR_INVALID_ADDRESS);
+            return Err(HleError::InvalidArgument(
+                "address range does not belong to any guest allocation".into(),
+            ));
+        };
 
         self.memory
             .protect(&alloc.region, page_start, page_end - page_start, prot)?;
@@ -1965,6 +2057,18 @@ impl KernelContext {
         if free_type == MEM_RELEASE {
             if size != 0 {
                 set_last_error(ERROR_INVALID_PARAMETER);
+                return false;
+            }
+            let Some((alloc_base, alloc_end)) = guard
+                .allocations
+                .get(&addr)
+                .map(|a| (a.region.base(), a.region.base() + a.region.size()))
+            else {
+                set_last_error(ERROR_INVALID_ADDRESS);
+                return false;
+            };
+            if guard.has_overlapping_pin(alloc_base, alloc_end) {
+                set_last_error(ERROR_INVALID_ADDRESS);
                 return false;
             }
             let Some((_alloc, host_region_to_free)) = guard.remove_piece_and_release_if_last(addr)
@@ -2047,8 +2151,12 @@ impl KernelContext {
             if size == 0 && alloc.was_placeholder {
                 let total_size = alloc.region.size();
                 let write_watch = alloc.region.is_write_watched();
-                let region = VirtualRegion::from_raw(addr, total_size, write_watch);
                 let needs_decommit = alloc.has_committed_pages();
+                if guard.has_overlapping_pin(addr, addr + total_size) {
+                    set_last_error(ERROR_INVALID_ADDRESS);
+                    return false;
+                }
+                let region = VirtualRegion::from_raw(addr, total_size, write_watch);
                 if needs_decommit && self.memory.decommit(&region, 0, total_size).is_err() {
                     set_last_error(ERROR_INVALID_ADDRESS);
                     return false;
@@ -2138,26 +2246,33 @@ impl KernelContext {
                 set_last_error(ERROR_INVALID_PARAMETER);
                 return false;
             }
-            let Some(alloc) = guard
+            let Some((base, page_start, page_end, is_placeholder)) = guard
                 .allocations
-                .values_mut()
+                .values()
                 .find(|a| a.contains(addr, size))
+                .and_then(|alloc| {
+                    let base = alloc.region.base();
+                    let page_start = align_down_usize(addr - base, alloc.page_size);
+                    let page_end = align_up_usize((addr - base) + size, alloc.page_size)
+                        .filter(|&e| e <= alloc.region.size())?;
+                    Some((base, page_start, page_end, alloc.is_placeholder))
+                })
             else {
                 set_last_error(ERROR_INVALID_ADDRESS);
                 return false;
             };
-            let base = alloc.region.base();
-            let page_start = align_down_usize(addr - base, alloc.page_size);
-            let Some(page_end) = align_up_usize((addr - base) + size, alloc.page_size)
-                .filter(|&e| e <= alloc.region.size())
-            else {
-                set_last_error(ERROR_INVALID_ADDRESS);
-                return false;
-            };
-            if alloc.is_placeholder {
+            if is_placeholder {
                 set_last_error(ERROR_SUCCESS);
                 return true;
             }
+            if guard.has_overlapping_pin(base + page_start, base + page_end) {
+                set_last_error(ERROR_INVALID_ADDRESS);
+                return false;
+            }
+            let Some(alloc) = guard.allocations.get_mut(&base) else {
+                set_last_error(ERROR_INVALID_ADDRESS);
+                return false;
+            };
             if self
                 .memory
                 .decommit(&alloc.region, page_start, page_end - page_start)
@@ -6252,5 +6367,55 @@ pub mod abi {
     /// Win64 ABI thunk for `abort` / `terminate`.
     pub extern "win64" fn win64_crt_abort() {
         win64_exit_process(3);
+    }
+}
+
+#[cfg(test)]
+mod pin_tests {
+    use super::*;
+    use nyxia_os::{default_clock, default_memory};
+    use nyxia_vfs::LooseDirVfs;
+
+    #[test]
+    fn pin_virtual_range_blocks_decommit_release_and_unreadable_protect_until_drop() {
+        let dir = std::env::temp_dir().join(format!("nyxia-pin-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let vfs = Arc::new(LooseDirVfs::open(&dir).unwrap());
+        let kernel = KernelContext::new(vfs, default_memory().into(), default_clock().into());
+
+        let base = kernel.virtual_alloc(0, 8192, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        assert_ne!(base, 0, "commit 8 KiB");
+        let pin = kernel
+            .pin_virtual_range(base, 4096)
+            .expect("pin first committed page");
+
+        assert!(!kernel.virtual_free(base, 4096, MEM_DECOMMIT));
+        assert_eq!(get_last_error(), ERROR_INVALID_ADDRESS);
+        assert!(!kernel.virtual_free(base, 0, MEM_RELEASE));
+        assert_eq!(get_last_error(), ERROR_INVALID_ADDRESS);
+        assert!(kernel.virtual_protect(base, 4096, PAGE_NOACCESS).is_err());
+        assert_eq!(get_last_error(), ERROR_INVALID_ADDRESS);
+        assert!(
+            kernel
+                .virtual_protect(base, 4096, PAGE_READWRITE | PAGE_GUARD)
+                .is_err()
+        );
+        assert_eq!(get_last_error(), ERROR_INVALID_ADDRESS);
+
+        // Non-overlapping page remains mutable; dropping the pin unblocks the first page.
+        assert!(
+            kernel
+                .virtual_protect(base + 4096, 4096, PAGE_READONLY)
+                .is_ok()
+        );
+        assert!(kernel.virtual_protect(base, 4096, PAGE_READONLY).is_ok());
+
+        drop(pin);
+        assert!(kernel.virtual_protect(base, 4096, PAGE_NOACCESS).is_ok());
+        assert!(kernel.virtual_free(base, 4096, MEM_DECOMMIT));
+        assert!(kernel.virtual_free(base, 0, MEM_RELEASE));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

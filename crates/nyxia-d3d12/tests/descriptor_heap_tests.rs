@@ -7867,10 +7867,31 @@ fn xbox_va_to_bda_all_six_paths_and_fail_closed() {
 fn xbox_uma_auto_import_on_view_va_miss_and_cleanup() {
     use gantry_host_api::resource::MemoryClass;
     use nyxia_d3d12::com::IID_ID3D12DEVICE11;
-    use nyxia_d3d12::exports::{GuestVirtualAllocation, VirtualAllocationQueryCallback};
+    use nyxia_d3d12::exports::{
+        GuestMemoryPin, GuestMemoryPinner, GuestVirtualAllocation, VirtualAllocationQueryCallback,
+    };
     use nyxia_d3d12::trace::guid_to_bytes;
     use nyxia_d3d12::{D3D12RuntimeContext, FrameSink, win64_d3d12_xbox_create_device};
     use std::alloc::{Layout, alloc_zeroed, dealloc};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct TestPin(Arc<AtomicBool>);
+    impl GuestMemoryPin for TestPin {}
+    impl Drop for TestPin {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+    struct TestPinner {
+        allow: bool,
+        dropped: Arc<AtomicBool>,
+    }
+    impl GuestMemoryPinner for TestPinner {
+        fn pin_readable(&self, _addr: usize, _size: usize) -> Option<Box<dyn GuestMemoryPin>> {
+            self.allow
+                .then(|| Box::new(TestPin(Arc::clone(&self.dropped))) as Box<dyn GuestMemoryPin>)
+        }
+    }
 
     const PAGE_ALIGN: usize = 4096;
     const REGION_SIZE: usize = 8192;
@@ -7938,6 +7959,7 @@ fn xbox_uma_auto_import_on_view_va_miss_and_cleanup() {
         }
     });
 
+    let pin_dropped = Arc::new(AtomicBool::new(false));
     let host = Arc::new(RecordingHost::new());
     host.set_import_alignment(Some(PAGE_ALIGN as u64));
     let ctx = D3D12RuntimeContext::new(
@@ -7945,7 +7967,11 @@ fn xbox_uma_auto_import_on_view_va_miss_and_cleanup() {
         Arc::new(FrameSink::new()),
         None,
     )
-    .with_virtual_allocation_query(query);
+    .with_virtual_allocation_query(Arc::clone(&query))
+    .with_guest_memory_pinner(Arc::new(TestPinner {
+        allow: true,
+        dropped: Arc::clone(&pin_dropped),
+    }));
     let _guard = ctx.enter();
 
     let riid = guid_to_bytes(&IID_ID3D12DEVICE11);
@@ -8097,7 +8123,9 @@ fn xbox_uma_auto_import_on_view_va_miss_and_cleanup() {
     }
     assert_eq!(host.import_calls().len(), 1);
 
-    // Dropping the device quiesces via wait_idle and destroys the auto-imported buffer.
+    // Dropping the device quiesces via wait_idle and destroys the auto-imported buffer before
+    // dropping the guest memory pin.
+    assert!(!pin_dropped.load(Ordering::Acquire));
     host.clear_lifecycle_events();
     unsafe {
         assert_eq!(com_release(heap), 0);
@@ -8105,6 +8133,53 @@ fn xbox_uma_auto_import_on_view_va_miss_and_cleanup() {
     }
     assert_eq!(host.lifecycle_events(), vec!["wait_idle", "destroy:500"]);
     assert_eq!(host.destroyed_buffers(), vec![BufferId::new(500, 1)]);
+    assert!(pin_dropped.load(Ordering::Acquire));
+
+    // Without a GuestMemoryPinner, auto-import must fail closed.
+    let host_no_pin = Arc::new(RecordingHost::new());
+    host_no_pin.set_import_alignment(Some(PAGE_ALIGN as u64));
+    let ctx_no_pin = D3D12RuntimeContext::new(
+        Arc::clone(&host_no_pin) as Arc<dyn HostGpu>,
+        Arc::new(FrameSink::new()),
+        None,
+    )
+    .with_virtual_allocation_query(query);
+    let _guard_no_pin = ctx_no_pin.enter();
+    let mut dp2: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            win64_d3d12_xbox_create_device(std::ptr::null_mut(), std::ptr::null(), &riid, &mut dp2)
+        },
+        S_OK
+    );
+    let dev2 = unsafe { &*(dp2 as *const ID3D12Device) };
+    let dvt2 = unsafe { &*dev2.vtbl };
+    let mut heap2: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            (dvt2.create_descriptor_heap)(dp2, &heap_desc, &IID_ID3D12DESCRIPTOR_HEAP, &mut heap2)
+        },
+        S_OK
+    );
+    let cpu2 = {
+        let obj = unsafe { &*(heap2 as *const ID3D12DescriptorHeap) };
+        unsafe { ((*obj.vtbl).get_cpu_handle)(heap2) }
+    };
+    let cbv2 = D3D12_CONSTANT_BUFFER_VIEW_DESC {
+        buffer_location: base as u64 + 128,
+        size_in_bytes: 256,
+    };
+    unsafe { (dvt2.create_constant_buffer_view)(dp2, &cbv2, cpu_at(cpu2, 0)) };
+    let slot0_no_pin = {
+        let obj = unsafe { &*(heap2 as *const ID3D12DescriptorHeap) };
+        obj.state.entry.slots.read().expect("slots lock")[0]
+    };
+    assert_eq!(slot0_no_pin, CpuDescriptorSlot::Empty);
+    assert!(host_no_pin.import_calls().is_empty());
+    unsafe {
+        assert_eq!(com_release(heap2), 0);
+        assert_eq!(com_release(dp2), 0);
+    }
 
     unsafe { dealloc(ptr, layout) };
 }

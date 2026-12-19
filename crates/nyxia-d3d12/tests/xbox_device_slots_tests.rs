@@ -2621,7 +2621,9 @@ mod uma_placed_sync_tests {
 
     use nyxia_d3d12::com::{IID_ID3D12DEVICE11, IID_ID3D12RESOURCE, IUnknownVtbl, S_OK};
     use nyxia_d3d12::device::ID3D12Device;
-    use nyxia_d3d12::exports::{GuestVirtualAllocation, VirtualAllocationQueryCallback};
+    use nyxia_d3d12::exports::{
+        GuestMemoryPin, GuestMemoryPinner, GuestVirtualAllocation, VirtualAllocationQueryCallback,
+    };
     use nyxia_d3d12::resource::{ID3D12Resource, ResourceHandle};
     use nyxia_d3d12::trace::guid_to_bytes;
     use nyxia_d3d12::types::{
@@ -3069,9 +3071,54 @@ mod uma_placed_sync_tests {
         }
     }
 
+    struct TestPin {
+        events: Arc<Mutex<Vec<String>>>,
+        label: String,
+    }
+
+    impl GuestMemoryPin for TestPin {}
+
+    impl Drop for TestPin {
+        fn drop(&mut self) {
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("pin_drop:{}", self.label));
+        }
+    }
+
+    struct TestMemoryPinner {
+        allow: AtomicBool,
+        events: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl TestMemoryPinner {
+        fn new(allow: bool, events: Arc<Mutex<Vec<String>>>) -> Arc<Self> {
+            Arc::new(Self {
+                allow: AtomicBool::new(allow),
+                events,
+            })
+        }
+    }
+
+    impl GuestMemoryPinner for TestMemoryPinner {
+        fn pin_readable(&self, addr: usize, size: usize) -> Option<Box<dyn GuestMemoryPin>> {
+            if !self.allow.load(Ordering::Acquire) {
+                return None;
+            }
+            let label = format!("{size}");
+            self.events.lock().unwrap().push(format!("pin:{addr:#x}"));
+            Some(Box::new(TestPin {
+                events: Arc::clone(&self.events),
+                label,
+            }))
+        }
+    }
+
     fn create_xbox_dev(
         host: Arc<UmaRecordingHost>,
         query: Option<VirtualAllocationQueryCallback>,
+        pinner: Option<Arc<dyn GuestMemoryPinner>>,
     ) -> *mut c_void {
         let mut ctx = D3D12RuntimeContext::new(
             Arc::clone(&host) as Arc<dyn HostGpu>,
@@ -3080,6 +3127,9 @@ mod uma_placed_sync_tests {
         );
         if let Some(q) = query {
             ctx = ctx.with_virtual_allocation_query(q);
+        }
+        if let Some(p) = pinner {
+            ctx = ctx.with_guest_memory_pinner(p);
         }
         let _guard = ctx.enter();
         let riid = guid_to_bytes(&IID_ID3D12DEVICE11);
@@ -3159,7 +3209,9 @@ mod uma_placed_sync_tests {
         let committed = Arc::new(AtomicBool::new(true));
         let query = single_region_query(guest.addr(), guest.len(), committed, PAGE_READWRITE);
         let host = Arc::new(UmaRecordingHost::new(Some(PAGE_ALIGN as u64)));
-        let dev_ptr = create_xbox_dev(Arc::clone(&host), Some(query));
+        let pin_events = Arc::new(Mutex::new(Vec::new()));
+        let pinner = TestMemoryPinner::new(true, Arc::clone(&pin_events));
+        let dev_ptr = create_xbox_dev(Arc::clone(&host), Some(query), Some(pinner));
 
         let rd = D3D12_RESOURCE_DESC::buffer(4096, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
         let res_ptr = unsafe { call_slot133(dev_ptr, guest.addr() as u64, &rd) };
@@ -3178,6 +3230,7 @@ mod uma_placed_sync_tests {
         assert!(imports[0].0.usage.unordered_access);
         assert!(imports[0].0.usage.indirect);
         assert!(host.create_calls.lock().unwrap().is_empty());
+        assert_eq!(pin_events.lock().unwrap().len(), 1);
 
         let res = unsafe { &*(res_ptr as *const ID3D12Resource) };
         assert_eq!(res.state.inner.memory_class, MemoryClass::Upload);
@@ -3200,6 +3253,14 @@ mod uma_placed_sync_tests {
         assert_eq!(mapped as usize, guest.addr());
         unsafe { ((*res.vtbl).unmap)(res_ptr, 0, std::ptr::null()) };
 
+        // Pin must remain live until after wait_idle() and destroy_buffer().
+        assert!(
+            !pin_events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| e.starts_with("pin_drop:"))
+        );
         host.clear_events();
         assert_eq!(unsafe { release_com(res_ptr) }, 0);
         let events = host.events();
@@ -3209,6 +3270,10 @@ mod uma_placed_sync_tests {
                 "wait_idle".to_string(),
                 format!("destroy:{}", buf_id.index())
             ]
+        );
+        assert_eq!(
+            pin_events.lock().unwrap().last().map(String::as_str),
+            Some("pin_drop:4096")
         );
         // Guest memory must still be intact and untouched after resource drop.
         assert_eq!(guest.read_bytes(0, 64), vec![0xA5; 64]);
@@ -3231,7 +3296,9 @@ mod uma_placed_sync_tests {
             PAGE_READWRITE,
         );
         let host = Arc::new(UmaRecordingHost::new(Some(PAGE_ALIGN as u64)));
-        let dev_ptr = create_xbox_dev(Arc::clone(&host), Some(Arc::clone(&query)));
+        let pin_events = Arc::new(Mutex::new(Vec::new()));
+        let pinner = TestMemoryPinner::new(true, Arc::clone(&pin_events));
+        let dev_ptr = create_xbox_dev(Arc::clone(&host), Some(Arc::clone(&query)), Some(pinner));
 
         let rd =
             D3D12_RESOURCE_DESC::buffer(len as u64, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
@@ -3251,6 +3318,22 @@ mod uma_placed_sync_tests {
         };
         assert_eq!(host.buffer_bytes(buf_id), initial);
 
+        // Map() on a GuestVaSync resource exposes live guest bytes and syncs writes on Unmap().
+        let mut mapped: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { ((*res.vtbl).map)(res_ptr, 0, std::ptr::null(), &mut mapped) },
+            S_OK
+        );
+        assert_eq!(mapped as usize, guest.addr() + offset);
+        let seen = unsafe { std::slice::from_raw_parts(mapped as *const u8, len) };
+        assert_eq!(seen, initial.as_slice());
+        let via_map = vec![0x7E; len];
+        unsafe {
+            std::ptr::copy_nonoverlapping(via_map.as_ptr(), mapped as *mut u8, len);
+        }
+        unsafe { ((*res.vtbl).unmap)(res_ptr, 0, std::ptr::null()) };
+        assert_eq!(host.buffer_bytes(buf_id), via_map);
+
         // Mutate guest UMA bytes directly (no Map()) and verify flush_all_mapped syncs them.
         let updated = vec![0x5A; len];
         guest.write_bytes(offset, &updated);
@@ -3258,8 +3341,13 @@ mod uma_placed_sync_tests {
         dev.state.upload_tracker.flush_all_mapped().unwrap();
         assert_eq!(host.buffer_bytes(buf_id), updated);
 
-        // Flip region to uncommitted: flush must skip cleanly without copying new bytes.
+        // Flip region to uncommitted: flush must skip cleanly and Map() must fail closed.
         committed.store(false, Ordering::Release);
+        let mut bad_mapped: *mut c_void = std::ptr::null_mut();
+        assert_ne!(
+            unsafe { ((*res.vtbl).map)(res_ptr, 0, std::ptr::null(), &mut bad_mapped) },
+            S_OK
+        );
         guest.write_bytes(offset, &vec![0xCC; len]);
         dev.state.upload_tracker.flush_all_mapped().unwrap();
         assert_eq!(host.buffer_bytes(buf_id), updated);
@@ -3285,6 +3373,18 @@ mod uma_placed_sync_tests {
         );
         assert_eq!(unsafe { release_com(res_ptr2) }, 0);
         assert_eq!(unsafe { release_com(dev_ptr) }, 0);
+
+        // Without a GuestMemoryPinner, even aligned buffers fall back to Upload + sync.
+        let host_no_pin = Arc::new(UmaRecordingHost::new(Some(PAGE_ALIGN as u64)));
+        let dev_no_pin = create_xbox_dev(Arc::clone(&host_no_pin), Some(query), None);
+        let res_no_pin = unsafe { call_slot133(dev_no_pin, guest.addr() as u64, &rd_aligned) };
+        assert!(host_no_pin.import_calls.lock().unwrap().is_empty());
+        assert_eq!(
+            host_no_pin.create_calls.lock().unwrap()[0].memory,
+            MemoryClass::Upload
+        );
+        assert_eq!(unsafe { release_com(res_no_pin) }, 0);
+        assert_eq!(unsafe { release_com(dev_no_pin) }, 0);
     }
 
     #[test]
@@ -3294,7 +3394,7 @@ mod uma_placed_sync_tests {
 
         // Case 1: no virtual_allocation_query installed.
         let host = Arc::new(UmaRecordingHost::new(Some(PAGE_ALIGN as u64)));
-        let dev_ptr = create_xbox_dev(Arc::clone(&host), None);
+        let dev_ptr = create_xbox_dev(Arc::clone(&host), None, None);
         let res_ptr = unsafe { call_slot133(dev_ptr, FAKE_VA, &rd) };
         assert!(host.import_calls.lock().unwrap().is_empty());
         assert_eq!(
@@ -3315,7 +3415,7 @@ mod uma_placed_sync_tests {
             let host = Arc::new(UmaRecordingHost::new(Some(PAGE_ALIGN as u64)));
             let committed = Arc::new(AtomicBool::new(is_committed));
             let query = single_region_query(FAKE_VA as usize, 8192, committed, protect);
-            let dev_ptr = create_xbox_dev(Arc::clone(&host), Some(query));
+            let dev_ptr = create_xbox_dev(Arc::clone(&host), Some(query), None);
             let res_ptr = unsafe { call_slot133(dev_ptr, FAKE_VA, &rd) };
             assert!(host.import_calls.lock().unwrap().is_empty());
             assert_eq!(
@@ -3353,7 +3453,7 @@ mod uma_placed_sync_tests {
             }
         });
         let rd_8k = D3D12_RESOURCE_DESC::buffer(8192, D3D12_RESOURCE_FLAG_NONE);
-        let dev_ptr = create_xbox_dev(Arc::clone(&host), Some(split_query));
+        let dev_ptr = create_xbox_dev(Arc::clone(&host), Some(split_query), None);
         let res_ptr = unsafe { call_slot133(dev_ptr, FAKE_VA, &rd_8k) };
         assert!(host.import_calls.lock().unwrap().is_empty());
         assert_eq!(

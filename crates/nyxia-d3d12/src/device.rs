@@ -56,7 +56,9 @@ use crate::device_stubs::{
     dev_set_stable_power_state, dev_shader_cache_control,
 };
 use crate::dxgi::LUID;
-use crate::exports::{GuestAllocationOutcome, GuestResourceAllocator};
+use crate::exports::{
+    GuestAllocationOutcome, GuestMemoryPin, GuestMemoryPinner, GuestResourceAllocator,
+};
 use crate::fence::{FenceEventSignaler, new_fence_with_flags};
 use crate::heap::{
     CpuDescriptorSlot, DESCRIPTOR_HANDLE_INCREMENT, DescriptorRegistry, HeapCpuBacking, HeapEntry,
@@ -754,6 +756,8 @@ pub struct DeviceState {
     pub virtual_allocation_query: Option<crate::exports::VirtualAllocationQueryCallback>,
     /// Optional guest allocator for committed-resource creation (slots 27 and 127).
     pub resource_allocator: Option<Arc<dyn GuestResourceAllocator>>,
+    /// Optional guest virtual-memory pinner gating zero-copy host buffer imports.
+    pub memory_pinner: Option<Arc<dyn GuestMemoryPinner>>,
     /// Origin of this device; selects Windows vs Xbox slot-48/61/73/74/78/79 semantics.
     pub device_origin: DeviceOrigin,
     /// Last Xbox-origin slot-78 `SetFrameIntervalX` period in microseconds (`0` before first call).
@@ -766,10 +770,12 @@ pub struct DeviceState {
     pub(crate) frame_pipeline_token: AtomicU64,
     /// Virtual memory ranges registered via Xbox-origin slot 74.
     pub xbox_virtual_mappings: Mutex<Vec<XboxVirtualMemoryMapping>>,
-    /// Host buffers auto-imported from committed guest UMA regions on Xbox VA miss.
+    /// Host buffers auto-imported from committed guest UMA regions on Xbox VA miss, paired
+    /// with their lifetime pins keeping each guest range alive until after `wait_idle()` and
+    /// `destroy_buffer()`.
     ///
     /// Also serializes concurrent auto-imports so a region is imported at most once.
-    pub(crate) uma_imported_regions: Mutex<Vec<BufferId>>,
+    pub(crate) uma_imported_regions: Mutex<Vec<(BufferId, Box<dyn GuestMemoryPin>)>>,
     /// Exact heap address of this COM object as registered in the live-device registry.
     ///
     /// Kept private so registration cannot be bypassed by external literal construction.
@@ -786,9 +792,16 @@ impl Drop for DeviceState {
             .uma_imported_regions
             .get_mut()
             .unwrap_or_else(|p| p.into_inner());
-        if !imported.is_empty() && self.host.wait_idle().is_ok() {
-            for id in imported.drain(..) {
-                self.host.destroy_buffer(id);
+        if !imported.is_empty() {
+            if self.host.wait_idle().is_ok() {
+                for (id, pin) in imported.drain(..) {
+                    self.host.destroy_buffer(id);
+                    drop(pin);
+                }
+            } else {
+                for (_id, pin) in imported.drain(..) {
+                    std::mem::forget(pin);
+                }
             }
         }
     }
@@ -954,6 +967,7 @@ pub fn create_device_with_callbacks(
         event_signaler,
         virtual_allocation_query,
         None,
+        None,
         DeviceOrigin::Windows,
     )
 }
@@ -969,6 +983,7 @@ pub(crate) fn create_device_with_callbacks_and_origin(
     event_signaler: Option<FenceEventSignaler>,
     virtual_allocation_query: Option<crate::exports::VirtualAllocationQueryCallback>,
     resource_allocator: Option<Arc<dyn GuestResourceAllocator>>,
+    memory_pinner: Option<Arc<dyn GuestMemoryPinner>>,
     device_origin: DeviceOrigin,
 ) -> ComPtr<ID3D12Device> {
     let vtbl: &'static ID3D12DeviceVtbl = match device_origin {
@@ -986,6 +1001,7 @@ pub(crate) fn create_device_with_callbacks_and_origin(
             event_signaler,
             virtual_allocation_query,
             resource_allocator,
+            memory_pinner,
             device_origin,
             xbox_frame_interval_us: AtomicU32::new(0),
             xbox_frame_latency: AtomicU32::new(0),
@@ -2869,6 +2885,7 @@ fn resolve_or_auto_import_xbox_host_address(
         return None;
     }
     let query = dev.virtual_allocation_query.as_ref()?;
+    let pinner = dev.memory_pinner.as_ref()?;
     let guest_va_usize = usize::try_from(guest_va).ok()?;
     let info = query(guest_va_usize)?;
     if !info.committed
@@ -2896,6 +2913,7 @@ fn resolve_or_auto_import_xbox_host_address(
     if let Some(res) = dev.buffer_addrs.resolve_host_address(&*dev.host, guest_va) {
         return Some(res);
     }
+    let pin = pinner.pin_readable(info.region_base, info.region_size)?;
     let desc = BufferDesc::new(
         region_size_u64,
         BufferUsage {
@@ -2910,12 +2928,19 @@ fn resolve_or_auto_import_xbox_host_address(
         },
     )
     .in_memory(MemoryClass::Upload);
-    // SAFETY: `query(guest_va)` verified that `[info.region_base .. info.region_base +
-    // info.region_size)` is committed and CPU-readable, both base and size are multiples of
-    // `host_memory_import_alignment()`, and the returned `BufferId` is tracked in
-    // `uma_imported_regions` for `wait_idle()` + `destroy_buffer()` cleanup on `DeviceState::drop`.
-    let buf_id = unsafe { dev.host.import_host_buffer(&desc, info.region_base) }.ok()?;
-    imported.push(buf_id);
+    // SAFETY: `pin` guarantees that `[info.region_base .. info.region_base + info.region_size)`
+    // stays committed and CPU-readable against release, decommit, and unreadable protection
+    // changes until after `wait_idle()` and `destroy_buffer()` in `DeviceState::drop` (or is
+    // leaked via `mem::forget` if `wait_idle()` fails), and both base and size are multiples of
+    // `host_memory_import_alignment()`.
+    let buf_id = match unsafe { dev.host.import_host_buffer(&desc, info.region_base) } {
+        Ok(id) => id,
+        Err(_) => {
+            drop(pin);
+            return None;
+        }
+    };
+    imported.push((buf_id, pin));
     dev.buffer_addrs
         .insert(region_base_u64, region_size_u64, buf_id);
     drop(imported);
@@ -7059,22 +7084,35 @@ unsafe fn xbox_create_placed_resource_x_inner(
                         .is_some_and(|align| {
                             align > 0 && resource_location % align == 0 && rd.width % align == 0
                         });
-                let imported_id = if import_aligned {
-                    // SAFETY: `is_committed_readable_guest_range` verified that
-                    // `[resource_location .. resource_location + rd.width)` is completely covered
-                    // by committed, CPU-readable guest virtual memory; base and size are multiples
-                    // of `host_memory_import_alignment()`; `ResourceInner::drop` quiesces via
-                    // `wait_idle()` before `destroy_buffer` and never frees guest-owned memory.
-                    unsafe {
-                        dev.state
-                            .host
-                            .import_host_buffer(&upload_buf_desc, resource_location as usize)
+                let imported_pair = if import_aligned {
+                    if let Some(pin) =
+                        dev.state.memory_pinner.as_ref().and_then(|p| {
+                            p.pin_readable(resource_location as usize, rd.width as usize)
+                        })
+                    {
+                        // SAFETY: `is_committed_readable_guest_range` verified coverage and `pin`
+                        // prevents release, decommit, or readability revocation until after
+                        // `wait_idle()` and `destroy_buffer()` in `ResourceInner::drop` (or is
+                        // leaked via `mem::forget` if `wait_idle()` fails); base and size are
+                        // multiples of `host_memory_import_alignment()`.
+                        match unsafe {
+                            dev.state
+                                .host
+                                .import_host_buffer(&upload_buf_desc, resource_location as usize)
+                        } {
+                            Ok(buf_id) => Some((buf_id, pin)),
+                            Err(_) => {
+                                drop(pin);
+                                None
+                            }
+                        }
+                    } else {
+                        None
                     }
-                    .ok()
                 } else {
                     None
                 };
-                if let Some(buf_id) = imported_id {
+                if let Some((buf_id, pin)) = imported_pair {
                     dev.state
                         .buffer_addrs
                         .insert(resource_location, rd.width, buf_id);
@@ -7089,6 +7127,7 @@ unsafe fn xbox_create_placed_resource_x_inner(
                         resource_location,
                         &dev.state.upload_tracker,
                         resource_location as usize,
+                        pin,
                     )
                 } else {
                     let buf_id = match dev.state.host.create_buffer(&upload_buf_desc) {

@@ -49,6 +49,18 @@ pub struct GuestVirtualAllocation {
 pub type VirtualAllocationQueryCallback =
     Arc<dyn Fn(usize) -> Option<GuestVirtualAllocation> + Send + Sync>;
 
+/// Lifetime guard returned by [`GuestMemoryPinner::pin_readable`] that prevents the backing
+/// guest virtual-memory range from being freed, decommitted, or made unreadable while live.
+pub trait GuestMemoryPin: Send + Sync {}
+
+/// Host/HLE callback that pins a committed, CPU-readable guest virtual-memory range before
+/// zero-copy `import_host_buffer` calls.
+pub trait GuestMemoryPinner: Send + Sync {
+    /// Pin `[addr .. addr + size)` if it is completely covered by committed, readable guest
+    /// pages, keeping it alive and readable until the returned guard is dropped.
+    fn pin_readable(&self, addr: usize, size: usize) -> Option<Box<dyn GuestMemoryPin>>;
+}
+
 /// Outcome of requesting guest memory for a committed D3D12 resource.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GuestAllocationOutcome {
@@ -83,6 +95,8 @@ pub struct D3D12RuntimeContext {
     pub virtual_allocation_query: Option<VirtualAllocationQueryCallback>,
     /// Optional guest allocator used by committed-resource creation (slots 27 and 127).
     pub resource_allocator: Option<Arc<dyn GuestResourceAllocator>>,
+    /// Optional guest virtual-memory pinner gating zero-copy host buffer imports.
+    pub memory_pinner: Option<Arc<dyn GuestMemoryPinner>>,
 }
 
 thread_local! {
@@ -123,11 +137,12 @@ impl D3D12RuntimeContext {
             event_signaler,
             virtual_allocation_query: None,
             resource_allocator: None,
+            memory_pinner: None,
         })
     }
 
-    /// Return a new context sharing this context's host, frame sink, event signaler, and
-    /// resource allocator with `query` installed. Call before `enter()`.
+    /// Return a new context sharing this context's host, frame sink, event signaler,
+    /// resource allocator, and memory pinner with `query` installed. Call before `enter()`.
     #[must_use]
     pub fn with_virtual_allocation_query(
         self: Arc<Self>,
@@ -139,11 +154,13 @@ impl D3D12RuntimeContext {
             event_signaler: self.event_signaler.clone(),
             virtual_allocation_query: Some(query),
             resource_allocator: self.resource_allocator.clone(),
+            memory_pinner: self.memory_pinner.clone(),
         })
     }
 
-    /// Return a new context sharing this context's host, frame sink, event signaler, and
-    /// virtual-allocation query with `allocator` installed. Call before `enter()`.
+    /// Return a new context sharing this context's host, frame sink, event signaler,
+    /// virtual-allocation query, and memory pinner with `allocator` installed. Call before
+    /// `enter()`.
     #[must_use]
     pub fn with_guest_resource_allocator(
         self: Arc<Self>,
@@ -155,6 +172,25 @@ impl D3D12RuntimeContext {
             event_signaler: self.event_signaler.clone(),
             virtual_allocation_query: self.virtual_allocation_query.clone(),
             resource_allocator: Some(allocator),
+            memory_pinner: self.memory_pinner.clone(),
+        })
+    }
+
+    /// Return a new context sharing this context's host, frame sink, event signaler,
+    /// virtual-allocation query, and resource allocator with `pinner` installed. Call before
+    /// `enter()`.
+    #[must_use]
+    pub fn with_guest_memory_pinner(
+        self: Arc<Self>,
+        pinner: Arc<dyn GuestMemoryPinner>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            host: Arc::clone(&self.host),
+            frame_sink: Arc::clone(&self.frame_sink),
+            event_signaler: self.event_signaler.clone(),
+            virtual_allocation_query: self.virtual_allocation_query.clone(),
+            resource_allocator: self.resource_allocator.clone(),
+            memory_pinner: Some(pinner),
         })
     }
 
@@ -208,6 +244,7 @@ fn create_runtime_device(
         fence_signaler,
         ctx.virtual_allocation_query.clone(),
         ctx.resource_allocator.clone(),
+        ctx.memory_pinner.clone(),
         device_origin,
     )
 }

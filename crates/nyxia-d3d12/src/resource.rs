@@ -14,7 +14,7 @@ use crate::com::{
     IID_ID3D12DEVICE_CHILD, IID_ID3D12OBJECT, IID_ID3D12PAGEABLE, IID_ID3D12RESOURCE, IUnknownVtbl,
     S_OK, unknown_vtbl,
 };
-use crate::exports::{GuestResourceAllocator, VirtualAllocationQueryCallback};
+use crate::exports::{GuestMemoryPin, GuestResourceAllocator, VirtualAllocationQueryCallback};
 use crate::types::{
     D3D12_GPU_VIRTUAL_ADDRESS, D3D12_HEAP_FLAGS, D3D12_HEAP_PROPERTIES, D3D12_RANGE,
     D3D12_RESOURCE_DESC,
@@ -176,6 +176,9 @@ pub struct ResourceInner {
     ///
     /// Kept separate from [`Self::guest_allocation`] so drop never frees guest-owned memory.
     external_host_import_addr: Option<usize>,
+    /// Lifetime pin preventing release, decommit, or readability revocation on an externally
+    /// host-imported guest range until after `wait_idle()` and `destroy_buffer()`.
+    external_host_import_pin: Option<Box<dyn GuestMemoryPin>>,
     /// Optional guest-VA sync source for unaligned console placed upload buffers.
     guest_va_sync: Option<GuestVaSync>,
 }
@@ -255,9 +258,29 @@ impl ResourceInner {
             }
             self.imported_map_count.fetch_add(1, Ordering::AcqRel);
             if !pp_data.is_null() {
-                // SAFETY: the guest allocation range is committed and CPU-accessible for its
-                // lifetime; caller receives a writable pointer into that imported range.
+                // SAFETY: the guest allocation range is pinned/committed and CPU-accessible for
+                // its lifetime; caller receives a writable pointer into that imported range.
                 unsafe { *pp_data = addr as *mut c_void };
+            }
+            return S_OK;
+        }
+        if let Some(sync) = self.guest_va_sync.as_ref() {
+            if sync.addr == 0
+                || sync.size == 0
+                || !is_committed_readable_guest_range(
+                    &sync.query,
+                    sync.addr as u64,
+                    sync.size as u64,
+                )
+            {
+                return E_FAIL;
+            }
+            self.imported_map_count.fetch_add(1, Ordering::AcqRel);
+            if !pp_data.is_null() {
+                // SAFETY: `is_committed_readable_guest_range` verified that
+                // `[sync.addr .. sync.addr + sync.size)` is committed and CPU-readable.
+                // Mapping directly exposes live guest UMA bytes and syncs writes on Unmap/submit.
+                unsafe { *pp_data = sync.addr as *mut c_void };
             }
             return S_OK;
         }
@@ -301,6 +324,15 @@ impl ResourceInner {
                     });
             return;
         }
+        if self.guest_va_sync.is_some() {
+            let _ =
+                self.imported_map_count
+                    .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+                        count.checked_sub(1)
+                    });
+            let _ = self.flush_upload_if_mapped();
+            return;
+        }
         let mut guard = self.shadow.lock().unwrap_or_else(|p| p.into_inner());
         let Some(shadow) = guard.as_mut() else {
             return;
@@ -326,12 +358,16 @@ impl Drop for ResourceInner {
                 if self.is_imported() {
                     // The imported host range must stay valid through `destroy_buffer` and
                     // every GPU submission that could access it; conservatively quiesce the
-                    // device first and skip both teardown steps on wait failure.
+                    // device first and skip both teardown steps (and leak the pin rather than
+                    // unpinning live GPU memory) on wait failure.
                     if self.host.wait_idle().is_ok() {
                         self.host.destroy_buffer(id);
+                        drop(self.external_host_import_pin.take());
                         if let Some(allocation) = self.guest_allocation.take() {
                             allocation.free();
                         }
+                    } else if let Some(pin) = self.external_host_import_pin.take() {
+                        std::mem::forget(pin);
                     }
                 } else {
                     self.host.destroy_buffer(id);
@@ -542,6 +578,7 @@ pub fn new_resource(
         None,
         None,
         None,
+        None,
     )
 }
 
@@ -569,6 +606,7 @@ pub fn new_reserved_resource(
         gpu_address,
         upload_tracker,
         true,
+        None,
         None,
         None,
         None,
@@ -602,10 +640,12 @@ pub(crate) fn new_resource_with_guest_allocation(
         guest_allocation,
         None,
         None,
+        None,
     )
 }
 
-/// Create an `ID3D12Resource` COM object backed by a non-owning external host-memory import.
+/// Create an `ID3D12Resource` COM object backed by a non-owning external host-memory import
+/// guarded by a live [`GuestMemoryPin`].
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn new_resource_with_external_host_import(
     host: Arc<dyn HostGpu>,
@@ -617,6 +657,7 @@ pub(crate) fn new_resource_with_external_host_import(
     gpu_address: D3D12_GPU_VIRTUAL_ADDRESS,
     upload_tracker: &UploadTracker,
     host_import_addr: usize,
+    host_import_pin: Box<dyn GuestMemoryPin>,
 ) -> ComPtr<ID3D12Resource> {
     new_resource_inner(
         host,
@@ -630,6 +671,7 @@ pub(crate) fn new_resource_with_external_host_import(
         false,
         None,
         Some(host_import_addr),
+        Some(host_import_pin),
         None,
     )
 }
@@ -660,6 +702,7 @@ pub(crate) fn new_resource_with_guest_va_sync(
         false,
         None,
         None,
+        None,
         Some(guest_va_sync),
     )
 }
@@ -677,6 +720,7 @@ fn new_resource_inner(
     reserved: bool,
     guest_allocation: Option<GuestAllocation>,
     external_host_import_addr: Option<usize>,
+    external_host_import_pin: Option<Box<dyn GuestMemoryPin>>,
     guest_va_sync: Option<GuestVaSync>,
 ) -> ComPtr<ID3D12Resource> {
     let inner = Arc::new(ResourceInner {
@@ -692,6 +736,7 @@ fn new_resource_inner(
         imported_map_count: AtomicU32::new(0),
         guest_allocation,
         external_host_import_addr,
+        external_host_import_pin,
         guest_va_sync,
     });
     upload_tracker.register(&inner);
