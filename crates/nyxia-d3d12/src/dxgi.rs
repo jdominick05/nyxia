@@ -194,6 +194,8 @@ pub struct PresentedFrame {
 struct FrameSinkInner {
     latest: Option<PresentedFrame>,
     count: u64,
+    retain_first_frame: bool,
+    first_frame: Option<Arc<PresentedFrame>>,
 }
 
 /// Thread-safe cross-platform frame sink receiving presented swapchain frames.
@@ -217,10 +219,30 @@ impl FrameSink {
             inner: Mutex::new(FrameSinkInner {
                 latest: None,
                 count: 0,
+                retain_first_frame: false,
+                first_frame: None,
             }),
             cv: Condvar::new(),
             stop_requested: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// Opt in to retaining the very first published frame immutably on the `0 -> 1` publish
+    /// transition. Disabled by default so GUI runs incur zero extra frame retention memory.
+    pub fn enable_first_frame_capture(&self) {
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        guard.retain_first_frame = true;
+    }
+
+    /// Return the immutably retained first published frame, if capture was enabled before frame #0
+    /// was published and at least one frame has been received.
+    #[must_use]
+    pub fn first_frame(&self) -> Option<Arc<PresentedFrame>> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .first_frame
+            .clone()
     }
 
     /// Signal the swapchain to stop presenting (`Present` returns `DXGI_ERROR_DEVICE_REMOVED`).
@@ -238,6 +260,9 @@ impl FrameSink {
     /// Publish a newly presented frame and wake any waiting consumers.
     pub fn publish(&self, frame: PresentedFrame) {
         let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if guard.retain_first_frame && guard.count == 0 && guard.first_frame.is_none() {
+            guard.first_frame = Some(Arc::new(frame.clone()));
+        }
         guard.latest = Some(frame);
         guard.count = guard.count.saturating_add(1);
         self.cv.notify_all();
@@ -1842,4 +1867,43 @@ unsafe extern "win64" fn swap_chain_false_stub(_this: *mut c_void) -> i32 {
 
 unsafe extern "win64" fn swap_chain_null_stub(_this: *mut c_void) -> *mut c_void {
     std::ptr::null_mut()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_frame(frame_index: u64, pixel: [u8; 4]) -> PresentedFrame {
+        PresentedFrame {
+            width: 2,
+            height: 1,
+            rgba8: [pixel, pixel].concat(),
+            frame_index,
+            elapsed_ms: frame_index as f64,
+        }
+    }
+
+    #[test]
+    fn frame_sink_first_frame_capture_is_opt_in_and_immutable() {
+        // Default disabled: zero extra frame retention.
+        let disabled = FrameSink::new();
+        disabled.publish(sample_frame(0, [1, 2, 3, 255]));
+        assert!(disabled.first_frame().is_none());
+        assert_eq!(disabled.frame_count(), 1);
+
+        // Opt-in enabled: retains frame #0 immutably across back-to-back publishes.
+        let enabled = FrameSink::new();
+        enabled.enable_first_frame_capture();
+        let frame0 = sample_frame(0, [10, 20, 30, 128]);
+        let frame1 = sample_frame(1, [40, 50, 60, 255]);
+        let frame2 = sample_frame(2, [70, 80, 90, 200]);
+        enabled.publish(frame0.clone());
+        enabled.publish(frame1);
+        enabled.publish(frame2.clone());
+
+        assert_eq!(enabled.frame_count(), 3);
+        let captured = enabled.first_frame().expect("frame #0 retained");
+        assert_eq!(*captured, frame0);
+        assert_eq!(enabled.latest_frame().unwrap(), frame2);
+    }
 }
