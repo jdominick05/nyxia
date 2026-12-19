@@ -997,3 +997,113 @@ fn xbox_discovery_trace_formatter_is_bounded_and_pure() {
         assert!(first.contains("0x80004001 (E_NOTIMPL)"));
     }
 }
+
+unsafe fn read_u64_unaligned(base: *const u8, offset: usize) -> u64 {
+    // SAFETY: Caller ensures `base.add(offset)..base.add(offset + 8)` lies inside the live
+    // inline-header scratch region (`+0x10..+0x810`).
+    unsafe { std::ptr::read_unaligned(base.add(offset).cast::<u64>()) }
+}
+
+unsafe fn assert_inline_header_zeroed(base: *const u8) {
+    assert_eq!(unsafe { read_u64_unaligned(base, 0x18) }, 0);
+    assert_eq!(unsafe { read_u64_unaligned(base, 0x30) }, 0);
+    for offset in (0x10usize..0x810).step_by(8) {
+        assert_eq!(
+            unsafe { read_u64_unaligned(base, offset) },
+            0,
+            "inline header scratch at +0x{offset:x} must be zero"
+        );
+    }
+}
+
+unsafe fn dirty_inline_header_region(base: *mut u8, seed: u8) {
+    for (i, offset) in (0x18usize..0x20).enumerate() {
+        unsafe { base.add(offset).write(seed.wrapping_add(i as u8) | 1) };
+    }
+    for (i, offset) in (0x30usize..0x38).enumerate() {
+        unsafe {
+            base.add(offset)
+                .write(seed.wrapping_add(0x20 + i as u8) | 1)
+        };
+    }
+    for (i, offset) in (0x140usize..0x148).enumerate() {
+        unsafe {
+            base.add(offset)
+                .write(seed.wrapping_add(0x40 + i as u8) | 1)
+        };
+    }
+    for (i, offset) in (0x544usize..0x564).enumerate() {
+        unsafe {
+            base.add(offset)
+                .write(seed.wrapping_add(0x60 + i as u8) | 1)
+        };
+    }
+}
+
+#[test]
+fn inline_header_scratchpad_layout_and_initial_zero_state() {
+    assert_eq!(offset_of!(ID3D12GraphicsCommandList, vtbl), 0x00);
+    assert_eq!(offset_of!(ID3D12GraphicsCommandList, state), 0x10);
+    assert!(offset_of!(CommandListState, host) >= 0x800);
+
+    for ty in [
+        D3D12_COMMAND_LIST_TYPE_DIRECT,
+        D3D12_COMMAND_LIST_TYPE_BUNDLE,
+        D3D12_COMMAND_LIST_TYPE_COMPUTE,
+        D3D12_COMMAND_LIST_TYPE_COPY,
+    ] {
+        let cl = new_list(ty);
+        let base = cl.as_void_ptr().cast::<u8>();
+        unsafe { assert_inline_header_zeroed(base) };
+    }
+}
+
+#[test]
+fn inline_header_scratch_writes_are_isolated_and_rezeroed_on_reset_and_clear_state() {
+    type ResetXFn = unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> HRESULT;
+
+    let cl = new_direct_list();
+    let dvt = unsafe { &*cl.vtbl };
+    let vtbl = unsafe { *(cl.as_void_ptr() as *const *const usize) };
+    let list = cl.as_void_ptr();
+    let base = list.cast::<u8>();
+    let reset_x = slot_fn!(vtbl, 139usize, ResetXFn);
+    let fake_allocator = 0x1000usize;
+    let triangle_list_topology = 4u32;
+
+    unsafe { assert_inline_header_zeroed(base) };
+
+    // 1. Dirty scratch offsets, exercise command recording + Close, then Reset (slot 10).
+    unsafe { dirty_inline_header_region(base, 0xA1) };
+    assert_ne!(unsafe { read_u64_unaligned(base, 0x140) }, 0);
+    assert_ne!(unsafe { read_u64_unaligned(base, 0x544) }, 0);
+    unsafe { (dvt.ia_set_primitive_topology)(list, triangle_list_topology) };
+    assert_eq!(unsafe { (dvt.close)(list) }, S_OK);
+    assert_eq!(
+        unsafe { (dvt.reset)(list, std::ptr::null_mut(), std::ptr::null_mut()) },
+        S_OK
+    );
+    unsafe { assert_inline_header_zeroed(base) };
+
+    // 2. Dirty scratch offsets, exercise command recording + Close, then ResetX (slot 139).
+    unsafe { dirty_inline_header_region(base, 0xB3) };
+    assert_ne!(unsafe { read_u64_unaligned(base, 0x18) }, 0);
+    assert_ne!(unsafe { read_u64_unaligned(base, 0x30) }, 0);
+    assert_ne!(unsafe { read_u64_unaligned(base, 0x140) }, 0);
+    assert_ne!(unsafe { read_u64_unaligned(base, 0x544) }, 0);
+    unsafe { (dvt.ia_set_primitive_topology)(list, triangle_list_topology) };
+    assert_eq!(unsafe { (dvt.close)(list) }, S_OK);
+    assert_eq!(unsafe { reset_x(list, fake_allocator, 0, 0) }, S_OK);
+    unsafe { assert_inline_header_zeroed(base) };
+
+    // 3. Dirty scratch offsets, exercise command recording, ClearState (slot 11), then Close.
+    unsafe { dirty_inline_header_region(base, 0xC5) };
+    assert_ne!(unsafe { read_u64_unaligned(base, 0x18) }, 0);
+    assert_ne!(unsafe { read_u64_unaligned(base, 0x30) }, 0);
+    assert_ne!(unsafe { read_u64_unaligned(base, 0x140) }, 0);
+    assert_ne!(unsafe { read_u64_unaligned(base, 0x544) }, 0);
+    unsafe { (dvt.ia_set_primitive_topology)(list, triangle_list_topology) };
+    unsafe { (dvt.clear_state)(list, std::ptr::null_mut()) };
+    unsafe { assert_inline_header_zeroed(base) };
+    assert_eq!(unsafe { (dvt.close)(list) }, S_OK);
+}

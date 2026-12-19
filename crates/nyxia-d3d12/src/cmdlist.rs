@@ -662,7 +662,14 @@ pub struct XboxCmdlistExtStateSnapshot {
 }
 
 /// Inner state of `ID3D12GraphicsCommandList`.
+#[repr(C)]
 pub struct CommandListState {
+    /// Zeroed inline-header scratchpad mapped to COM object offsets `+0x10..+0x810`.
+    ///
+    /// Inline fast paths compare the `u64` at `[this + 0x18]` against the `u64` at `[this + 0x30]`
+    /// and fall back to virtual dispatch when `0 >= 0`, while higher offsets (including `+0x140`
+    /// and `+0x544..+0x564`) absorb inline state writes without corrupting Rust fields.
+    inline_header_scratch: [AtomicU64; 256],
     /// Host GPU handle.
     pub host: Arc<dyn HostGpu>,
     /// Descriptor registry.
@@ -675,6 +682,14 @@ pub struct CommandListState {
 }
 
 impl CommandListState {
+    /// Re-zero the inline-header scratchpad so `[this + 0x18]` and `[this + 0x30]` stay `0`
+    /// across command-list reuse.
+    fn zero_inline_header_scratch(&self) {
+        for word in &self.inline_header_scratch {
+            word.store(0, Ordering::Relaxed);
+        }
+    }
+
     /// Collect closed [`CommandListId`] segments for `ExecuteCommandLists`.
     pub fn collect_closed_segments(&self) -> Option<Vec<CommandListId>> {
         let guard = self.recording.lock().unwrap_or_else(|p| p.into_inner());
@@ -740,6 +755,13 @@ impl ComImpl for CommandListState {
 
 /// `ID3D12GraphicsCommandList` COM object type.
 pub type ID3D12GraphicsCommandList = ComObject<ID3D12GraphicsCommandListVtbl, CommandListState>;
+
+const _: () = {
+    assert!(std::mem::offset_of!(ID3D12GraphicsCommandList, vtbl) == 0x00);
+    assert!(std::mem::offset_of!(ID3D12GraphicsCommandList, state) == 0x10);
+    assert!(std::mem::offset_of!(CommandListState, inline_header_scratch) == 0x00);
+    assert!(std::mem::offset_of!(CommandListState, host) >= 0x800);
+};
 
 static CMDLIST_VTBL: ID3D12GraphicsCommandListVtbl = ID3D12GraphicsCommandListVtbl {
     unknown: unknown_vtbl::<ID3D12GraphicsCommandListVtbl, CommandListState>(),
@@ -857,6 +879,7 @@ pub fn new_command_list(
     let ptr = ComObject::new(
         &CMDLIST_VTBL,
         CommandListState {
+            inline_header_scratch: std::array::from_fn(|_| AtomicU64::new(0)),
             host,
             descriptors,
             buffer_addrs,
@@ -993,6 +1016,7 @@ unsafe fn cmd_reset_inner(
         rec.ext_slot_132 = None;
         rec.ext_slot_131_accepted = 0;
         rec.ext_slot_132_accepted = 0;
+        obj.state.zero_inline_header_scratch();
     }
     if !initial_pso.is_null() {
         // SAFETY: Valid `ID3D12PipelineState` or null.
@@ -1037,6 +1061,7 @@ unsafe extern "win64" fn cmd_clear_state(this: *mut c_void, pso: *mut c_void) {
         rec.ext_slot_132 = None;
         rec.ext_slot_131_accepted = 0;
         rec.ext_slot_132_accepted = 0;
+        obj.state.zero_inline_header_scratch();
     }
     if !pso.is_null() {
         // SAFETY: Valid PSO pointer.
