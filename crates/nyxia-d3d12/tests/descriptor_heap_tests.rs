@@ -121,6 +121,7 @@ struct RecordingHost {
     bda_override: Mutex<Option<u64>>,
     bda_error: Mutex<Option<GpuError>>,
     import_alignment: Mutex<Option<u64>>,
+    fail_import: Mutex<Option<GpuError>>,
     import_calls: Mutex<Vec<(BufferDesc, usize)>>,
     imported_buffers: Mutex<BTreeMap<BufferId, u64>>,
     destroyed_buffers: Mutex<Vec<BufferId>>,
@@ -165,6 +166,7 @@ impl RecordingHost {
             bda_override: Mutex::new(None),
             bda_error: Mutex::new(None),
             import_alignment: Mutex::new(None),
+            fail_import: Mutex::new(None),
             import_calls: Mutex::new(Vec::new()),
             imported_buffers: Mutex::new(BTreeMap::new()),
             destroyed_buffers: Mutex::new(Vec::new()),
@@ -592,6 +594,9 @@ impl HostGpu for RecordingHost {
 
     unsafe fn import_host_buffer(&self, desc: &BufferDesc, host_ptr: usize) -> GpuResult<BufferId> {
         self.import_calls.lock().unwrap().push((*desc, host_ptr));
+        if let Some(err) = self.fail_import.lock().unwrap().clone() {
+            return Err(err);
+        }
         let mut next = self.next_import_id.lock().unwrap();
         let idx = *next;
         *next += 1;
@@ -8182,4 +8187,241 @@ fn xbox_uma_auto_import_on_view_va_miss_and_cleanup() {
     }
 
     unsafe { dealloc(ptr, layout) };
+}
+
+#[test]
+fn xbox_uma_auto_import_bounded_subrange_and_miss_reasons() {
+    use nyxia_d3d12::com::IID_ID3D12DEVICE11;
+    use nyxia_d3d12::exports::{
+        GuestMemoryPin, GuestMemoryPinner, GuestVirtualAllocation, VirtualAllocationQueryCallback,
+    };
+    use nyxia_d3d12::trace::guid_to_bytes;
+    use nyxia_d3d12::{D3D12RuntimeContext, FrameSink, win64_d3d12_xbox_create_device};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingPin(Arc<AtomicUsize>);
+    impl GuestMemoryPin for CountingPin {}
+    impl Drop for CountingPin {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::Release);
+        }
+    }
+    struct CountingPinner {
+        allow: bool,
+        acquired: Arc<AtomicUsize>,
+        dropped: Arc<AtomicUsize>,
+    }
+    impl GuestMemoryPinner for CountingPinner {
+        fn pin_readable(&self, _addr: usize, _size: usize) -> Option<Box<dyn GuestMemoryPin>> {
+            if !self.allow {
+                return None;
+            }
+            self.acquired.fetch_add(1, Ordering::Release);
+            Some(Box::new(CountingPin(Arc::clone(&self.dropped))))
+        }
+    }
+
+    const PAGE_ALIGN: u64 = 4096;
+    const KIB_64: u64 = 64 * 1024;
+    const MIB_16: u64 = 16 * 1024 * 1024;
+    const ARENA_SIZE: u64 = 64 * 1024 * 1024;
+    const PAGE_READWRITE: u32 = 0x04;
+    // `RecordingHost::import_host_buffer` records the pointer value without dereferencing it, so
+    // we can simulate a 64 MiB committed guest arena without allocating 64 MiB in the test.
+    const ARENA_BASE: u64 = 0x0000_0640_0000_0000;
+
+    let query: VirtualAllocationQueryCallback = Arc::new(move |addr: usize| {
+        let va = addr as u64;
+        if (ARENA_BASE..ARENA_BASE + ARENA_SIZE).contains(&va) {
+            Some(GuestVirtualAllocation {
+                allocation_base: ARENA_BASE as usize,
+                allocation_size: ARENA_SIZE as usize,
+                region_base: ARENA_BASE as usize,
+                region_size: ARENA_SIZE as usize,
+                committed: true,
+                protection: PAGE_READWRITE,
+            })
+        } else {
+            None
+        }
+    });
+
+    let heap_desc = D3D12_DESCRIPTOR_HEAP_DESC {
+        ty: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        num_descriptors: 8,
+        flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+        node_mask: 0,
+    };
+    let riid = guid_to_bytes(&IID_ID3D12DEVICE11);
+
+    let make_dev_and_heap = || -> (*mut c_void, *mut c_void, D3D12_CPU_DESCRIPTOR_HANDLE) {
+        let mut dp: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                win64_d3d12_xbox_create_device(
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    &riid,
+                    &mut dp,
+                )
+            },
+            S_OK
+        );
+        let dev = unsafe { &*(dp as *const ID3D12Device) };
+        let dvt = unsafe { &*dev.vtbl };
+        let mut heap: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                (dvt.create_descriptor_heap)(dp, &heap_desc, &IID_ID3D12DESCRIPTOR_HEAP, &mut heap)
+            },
+            S_OK
+        );
+        let cpu0 = {
+            let obj = unsafe { &*(heap as *const ID3D12DescriptorHeap) };
+            unsafe { ((*obj.vtbl).get_cpu_handle)(heap) }
+        };
+        (dp, heap, cpu0)
+    };
+    let read_slot = |heap: *mut c_void, slot: usize| -> CpuDescriptorSlot {
+        let obj = unsafe { &*(heap as *const ID3D12DescriptorHeap) };
+        obj.state.entry.slots.read().expect("slots lock")[slot]
+    };
+
+    // 1. Bounded 16 MiB subrange auto-import inside a 64 MiB coalesced arena.
+    let acquired = Arc::new(AtomicUsize::new(0));
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let host = Arc::new(RecordingHost::new());
+    host.set_import_alignment(Some(PAGE_ALIGN));
+    let ctx = D3D12RuntimeContext::new(
+        Arc::clone(&host) as Arc<dyn HostGpu>,
+        Arc::new(FrameSink::new()),
+        None,
+    )
+    .with_virtual_allocation_query(Arc::clone(&query))
+    .with_guest_memory_pinner(Arc::new(CountingPinner {
+        allow: true,
+        acquired: Arc::clone(&acquired),
+        dropped: Arc::clone(&dropped),
+    }));
+    let _guard = ctx.enter();
+    let (dp, heap, cpu0) = make_dev_and_heap();
+    let dev = unsafe { &*(dp as *const ID3D12Device) };
+    let dvt = unsafe { &*dev.vtbl };
+
+    let view0 = D3D12_CONSTANT_BUFFER_VIEW_DESC {
+        buffer_location: ARENA_BASE + 0x1234,
+        size_in_bytes: 256,
+    };
+    unsafe { (dvt.create_constant_buffer_view)(dp, &view0, cpu_at(cpu0, 0)) };
+    assert_ne!(read_slot(heap, 0), CpuDescriptorSlot::Empty);
+    assert_eq!(host.import_calls().len(), 1);
+    assert_eq!(host.import_calls()[0].1, ARENA_BASE as usize);
+    assert_eq!(host.import_calls()[0].0.size, MIB_16);
+
+    // Neighboring view inside the same 16 MiB window reuses the cached import.
+    let view1 = D3D12_CONSTANT_BUFFER_VIEW_DESC {
+        buffer_location: ARENA_BASE + 8 * 1024 * 1024,
+        size_in_bytes: 512,
+    };
+    unsafe { (dvt.create_constant_buffer_view)(dp, &view1, cpu_at(cpu0, 1)) };
+    assert_ne!(read_slot(heap, 1), CpuDescriptorSlot::Empty);
+    assert_eq!(host.import_calls().len(), 1);
+
+    // Disjoint view outside the first 16 MiB window imports a second bounded 16 MiB window.
+    let view2 = D3D12_CONSTANT_BUFFER_VIEW_DESC {
+        buffer_location: ARENA_BASE + 20 * 1024 * 1024 + 0x200,
+        size_in_bytes: 256,
+    };
+    unsafe { (dvt.create_constant_buffer_view)(dp, &view2, cpu_at(cpu0, 2)) };
+    assert_ne!(read_slot(heap, 2), CpuDescriptorSlot::Empty);
+    assert_eq!(host.import_calls().len(), 2);
+    assert_eq!(
+        host.import_calls()[1].1,
+        (ARENA_BASE + 20 * 1024 * 1024) as usize
+    );
+    assert_eq!(host.import_calls()[1].0.size, MIB_16);
+
+    // Tail view near the end of the 64 MiB arena clamps to `region_end` (64 KiB).
+    let view3 = D3D12_CONSTANT_BUFFER_VIEW_DESC {
+        buffer_location: ARENA_BASE + ARENA_SIZE - 512,
+        size_in_bytes: 256,
+    };
+    unsafe { (dvt.create_constant_buffer_view)(dp, &view3, cpu_at(cpu0, 3)) };
+    assert_ne!(read_slot(heap, 3), CpuDescriptorSlot::Empty);
+    assert_eq!(host.import_calls().len(), 3);
+    assert_eq!(
+        host.import_calls()[2].1,
+        (ARENA_BASE + ARENA_SIZE - KIB_64) as usize
+    );
+    assert_eq!(host.import_calls()[2].0.size, KIB_64);
+
+    assert_eq!(acquired.load(Ordering::Acquire), 3);
+    assert_eq!(dropped.load(Ordering::Acquire), 0);
+    unsafe {
+        assert_eq!(com_release(heap), 0);
+        assert_eq!(com_release(dp), 0);
+    }
+    assert_eq!(dropped.load(Ordering::Acquire), 3);
+    drop(_guard);
+
+    // 2. `pin_failed`: fails closed with empty slot and zero import calls.
+    let host_pin_fail = Arc::new(RecordingHost::new());
+    host_pin_fail.set_import_alignment(Some(PAGE_ALIGN));
+    let ctx_pin_fail = D3D12RuntimeContext::new(
+        Arc::clone(&host_pin_fail) as Arc<dyn HostGpu>,
+        Arc::new(FrameSink::new()),
+        None,
+    )
+    .with_virtual_allocation_query(Arc::clone(&query))
+    .with_guest_memory_pinner(Arc::new(CountingPinner {
+        allow: false,
+        acquired: Arc::new(AtomicUsize::new(0)),
+        dropped: Arc::new(AtomicUsize::new(0)),
+    }));
+    let _g_pf = ctx_pin_fail.enter();
+    let (dp_pf, heap_pf, cpu_pf) = make_dev_and_heap();
+    unsafe {
+        let dev_pf = &*(dp_pf as *const ID3D12Device);
+        ((*dev_pf.vtbl).create_constant_buffer_view)(dp_pf, &view0, cpu_at(cpu_pf, 0));
+    }
+    assert_eq!(read_slot(heap_pf, 0), CpuDescriptorSlot::Empty);
+    assert!(host_pin_fail.import_calls().is_empty());
+    unsafe {
+        assert_eq!(com_release(heap_pf), 0);
+        assert_eq!(com_release(dp_pf), 0);
+    }
+    drop(_g_pf);
+
+    // 3. `import_failed`: fails closed with empty slot and drops the acquired pin immediately.
+    let imp_acq = Arc::new(AtomicUsize::new(0));
+    let imp_drop = Arc::new(AtomicUsize::new(0));
+    let host_imp_fail = Arc::new(RecordingHost::new());
+    host_imp_fail.set_import_alignment(Some(PAGE_ALIGN));
+    *host_imp_fail.fail_import.lock().unwrap() = Some(GpuError::OutOfMemory);
+    let ctx_imp_fail = D3D12RuntimeContext::new(
+        Arc::clone(&host_imp_fail) as Arc<dyn HostGpu>,
+        Arc::new(FrameSink::new()),
+        None,
+    )
+    .with_virtual_allocation_query(query)
+    .with_guest_memory_pinner(Arc::new(CountingPinner {
+        allow: true,
+        acquired: Arc::clone(&imp_acq),
+        dropped: Arc::clone(&imp_drop),
+    }));
+    let _g_if = ctx_imp_fail.enter();
+    let (dp_if, heap_if, cpu_if) = make_dev_and_heap();
+    unsafe {
+        let dev_if = &*(dp_if as *const ID3D12Device);
+        ((*dev_if.vtbl).create_constant_buffer_view)(dp_if, &view0, cpu_at(cpu_if, 0));
+    }
+    assert_eq!(read_slot(heap_if, 0), CpuDescriptorSlot::Empty);
+    assert_eq!(host_imp_fail.import_calls().len(), 1);
+    assert_eq!(host_imp_fail.import_calls()[0].0.size, MIB_16);
+    assert_eq!(imp_acq.load(Ordering::Acquire), 1);
+    assert_eq!(imp_drop.load(Ordering::Acquire), 1);
+    unsafe {
+        assert_eq!(com_release(heap_if), 0);
+        assert_eq!(com_release(dp_if), 0);
+    }
 }

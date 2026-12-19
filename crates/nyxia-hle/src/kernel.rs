@@ -1713,26 +1713,35 @@ impl KernelContext {
             .virtual_memory
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let Some(alloc) = guard
-            .allocations
-            .values_mut()
-            .find(|a| a.contains(addr, size))
-        else {
-            set_last_error(ERROR_INVALID_ADDRESS);
-            return 0;
+        let (target_base, page_start, page_end, is_placeholder) = {
+            let Some(alloc) = guard.allocations.values().find(|a| a.contains(addr, size)) else {
+                set_last_error(ERROR_INVALID_ADDRESS);
+                return 0;
+            };
+            let base = alloc.region.base();
+            let page_start = align_down_usize(addr - base, alloc.page_size);
+            let page_end = match align_up_usize((addr - base) + size, alloc.page_size) {
+                Some(e) if e <= alloc.region.size() => e,
+                _ => {
+                    set_last_error(ERROR_INVALID_ADDRESS);
+                    return 0;
+                }
+            };
+            (base, page_start, page_end, alloc.is_placeholder)
         };
-        if alloc.is_placeholder {
+        if is_placeholder {
             set_last_error(ERROR_INVALID_ADDRESS);
             return 0;
         }
-        let base = alloc.region.base();
-        let page_start = align_down_usize(addr - base, alloc.page_size);
-        let page_end = match align_up_usize((addr - base) + size, alloc.page_size) {
-            Some(e) if e <= alloc.region.size() => e,
-            _ => {
-                set_last_error(ERROR_INVALID_ADDRESS);
-                return 0;
-            }
+        if !is_readable_win32_protection(win32_protect)
+            && guard.has_overlapping_pin(target_base + page_start, target_base + page_end)
+        {
+            set_last_error(ERROR_INVALID_ADDRESS);
+            return 0;
+        }
+        let Some(alloc) = guard.allocations.get_mut(&target_base) else {
+            set_last_error(ERROR_INVALID_ADDRESS);
+            return 0;
         };
         let commit_len = page_end - page_start;
         if self
@@ -1750,7 +1759,7 @@ impl KernelContext {
             *slot = win32_protect;
         }
         set_last_error(ERROR_SUCCESS);
-        base + page_start
+        target_base + page_start
     }
 
     /// Reserve a placeholder address range for `XMemVirtualAlloc` with
@@ -6414,6 +6423,58 @@ mod pin_tests {
         drop(pin);
         assert!(kernel.virtual_protect(base, 4096, PAGE_NOACCESS).is_ok());
         assert!(kernel.virtual_free(base, 4096, MEM_DECOMMIT));
+        assert!(kernel.virtual_free(base, 0, MEM_RELEASE));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pin_virtual_range_blocks_recommit_unreadable_protect_until_drop() {
+        let dir =
+            std::env::temp_dir().join(format!("nyxia-pin-recommit-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let vfs = Arc::new(LooseDirVfs::open(&dir).unwrap());
+        let kernel = KernelContext::new(vfs, default_memory().into(), default_clock().into());
+
+        let base = kernel.virtual_alloc(0, 8192, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        assert_ne!(base, 0, "commit 8 KiB");
+        let pin = kernel
+            .pin_virtual_range(base, 4096)
+            .expect("pin first committed page");
+
+        // Recommit revoking readability on the pinned page must fail closed.
+        assert_eq!(
+            kernel.virtual_alloc(base, 4096, MEM_COMMIT, PAGE_NOACCESS),
+            0
+        );
+        assert_eq!(get_last_error(), ERROR_INVALID_ADDRESS);
+        assert_eq!(
+            kernel.virtual_alloc(base, 4096, MEM_COMMIT, PAGE_READWRITE | PAGE_GUARD),
+            0
+        );
+        assert_eq!(get_last_error(), ERROR_INVALID_ADDRESS);
+
+        // Non-overlapping page remains mutable; readable recommit on pinned page succeeds.
+        assert_eq!(
+            kernel.virtual_alloc(base + 4096, 4096, MEM_COMMIT, PAGE_NOACCESS),
+            base + 4096
+        );
+        assert_eq!(
+            kernel.virtual_alloc(base, 4096, MEM_COMMIT, PAGE_READONLY),
+            base
+        );
+
+        // Dropping the pin unblocks unreadable recommit.
+        drop(pin);
+        assert_eq!(
+            kernel.virtual_alloc(base, 4096, MEM_COMMIT, PAGE_NOACCESS),
+            base
+        );
+        assert_eq!(
+            kernel.virtual_alloc(base, 4096, MEM_COMMIT, PAGE_READWRITE | PAGE_GUARD),
+            base
+        );
         assert!(kernel.virtual_free(base, 0, MEM_RELEASE));
 
         let _ = std::fs::remove_dir_all(&dir);
