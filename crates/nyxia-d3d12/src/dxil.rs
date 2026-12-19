@@ -1093,6 +1093,7 @@ fn parse_dxil_bitcode_inner(
     let mut active_func: Option<LlvmFunction> = None;
     let mut active_func_idx: Option<usize> = None;
     let mut func_next_val = 0usize;
+    let mut audit_tainted_vals: std::collections::HashSet<usize> = std::collections::HashSet::new();
 
     while r.bit_pos < r.total_bits {
         if let Some(top) = stack.last() {
@@ -1177,6 +1178,7 @@ fn parse_dxil_bitcode_inner(
                         f.val_types.push(p);
                     }
                     func_next_val = f.val_types.len();
+                    audit_tainted_vals.clear();
                     func_bodies_parsed[idx] = true;
                     active_func = Some(f);
                     active_func_idx = Some(idx);
@@ -1706,7 +1708,7 @@ fn parse_dxil_bitcode_inner(
                                             "DXIL instruction outside function block",
                                         ),
                                     )?;
-                                    parse_value_type_pair(
+                                    let res = parse_value_type_pair(
                                         &ops,
                                         &mut slot,
                                         func_next_val,
@@ -1715,13 +1717,60 @@ fn parse_dxil_bitcode_inner(
                                         "truncated DXIL EXTRACTVAL record",
                                         "invalid DXIL EXTRACTVAL forward type",
                                         "invalid DXIL EXTRACTVAL operand",
-                                    )?
+                                    );
+                                    match res {
+                                        Ok(pair) => pair,
+                                        Err(e)
+                                            if audit.is_some()
+                                                && ops.first().is_some_and(|&raw| {
+                                                    let vid = decode_rel(raw, func_next_val);
+                                                    audit_tainted_vals.contains(&vid)
+                                                }) =>
+                                        {
+                                            let f = active_func.as_mut().ok_or(
+                                                ShaderBridgeError::Malformed(
+                                                    "DXIL instruction outside function block",
+                                                ),
+                                            )?;
+                                            let res_id = func_next_val;
+                                            func_next_val += 1;
+                                            f.val_types.push(0);
+                                            audit_tainted_vals.insert(res_id);
+                                            f.push_inst(
+                                                LlvmInst::AuditPlaceholder {
+                                                    res_id: Some(res_id),
+                                                },
+                                                false,
+                                            );
+                                            let _ = e;
+                                            continue;
+                                        }
+                                        Err(e) => return Err(e),
+                                    }
                                 };
                                 let raw_indices = &ops[slot..];
                                 if raw_indices.is_empty() {
                                     return Err(ShaderBridgeError::Malformed(
                                         "truncated DXIL EXTRACTVAL record",
                                     ));
+                                }
+                                if audit.is_some() && audit_tainted_vals.contains(&agg) {
+                                    let f = active_func.as_mut().ok_or(
+                                        ShaderBridgeError::Malformed(
+                                            "DXIL instruction outside function block",
+                                        ),
+                                    )?;
+                                    let res_id = func_next_val;
+                                    func_next_val += 1;
+                                    f.val_types.push(0);
+                                    audit_tainted_vals.insert(res_id);
+                                    f.push_inst(
+                                        LlvmInst::AuditPlaceholder {
+                                            res_id: Some(res_id),
+                                        },
+                                        false,
+                                    );
+                                    continue;
                                 }
                                 if raw_indices.len() > MAX_AGGREGATE_DEPTH {
                                     if let Some(issues) = audit.as_deref_mut() {
@@ -1740,6 +1789,7 @@ fn parse_dxil_bitcode_inner(
                                             let res_id = func_next_val;
                                             func_next_val += 1;
                                             f.val_types.push(0);
+                                            audit_tainted_vals.insert(res_id);
                                             f.push_inst(
                                                 LlvmInst::AuditPlaceholder {
                                                     res_id: Some(res_id),
@@ -1791,6 +1841,7 @@ fn parse_dxil_bitcode_inner(
                                             let res_id = func_next_val;
                                             func_next_val += 1;
                                             f.val_types.push(0);
+                                            audit_tainted_vals.insert(res_id);
                                             f.push_inst(
                                                 LlvmInst::AuditPlaceholder {
                                                     res_id: Some(res_id),
@@ -1837,7 +1888,7 @@ fn parse_dxil_bitcode_inner(
                                             "DXIL instruction outside function block",
                                         ),
                                     )?;
-                                    let (agg, agg_ty) = parse_value_type_pair(
+                                    let agg_pair = parse_value_type_pair(
                                         &ops,
                                         &mut slot,
                                         func_next_val,
@@ -1846,8 +1897,38 @@ fn parse_dxil_bitcode_inner(
                                         "truncated DXIL INSERTVAL record",
                                         "invalid DXIL INSERTVAL forward type",
                                         "invalid DXIL INSERTVAL operand",
-                                    )?;
-                                    let (val, val_ty) = parse_value_type_pair(
+                                    );
+                                    let agg_val =
+                                        ops.first().map(|&r| decode_rel(r, func_next_val));
+                                    let (agg, agg_ty) = match agg_pair {
+                                        Ok(pair) => pair,
+                                        Err(_)
+                                            if audit.is_some()
+                                                && agg_val.is_some_and(|v| {
+                                                    audit_tainted_vals.contains(&v)
+                                                }) =>
+                                        {
+                                            let f = active_func.as_mut().ok_or(
+                                                ShaderBridgeError::Malformed(
+                                                    "DXIL instruction outside function block",
+                                                ),
+                                            )?;
+                                            let res_id = func_next_val;
+                                            func_next_val += 1;
+                                            f.val_types.push(0);
+                                            audit_tainted_vals.insert(res_id);
+                                            f.push_inst(
+                                                LlvmInst::AuditPlaceholder {
+                                                    res_id: Some(res_id),
+                                                },
+                                                false,
+                                            );
+                                            continue;
+                                        }
+                                        Err(e) => return Err(e),
+                                    };
+                                    let val_slot_start = slot;
+                                    let val_pair = parse_value_type_pair(
                                         &ops,
                                         &mut slot,
                                         func_next_val,
@@ -1856,7 +1937,35 @@ fn parse_dxil_bitcode_inner(
                                         "truncated DXIL INSERTVAL record",
                                         "invalid DXIL INSERTVAL forward type",
                                         "invalid DXIL INSERTVAL operand",
-                                    )?;
+                                    );
+                                    let (val, val_ty) = match val_pair {
+                                        Ok(pair) => pair,
+                                        Err(_)
+                                            if audit.is_some()
+                                                && ops.get(val_slot_start).is_some_and(|&r| {
+                                                    audit_tainted_vals
+                                                        .contains(&decode_rel(r, func_next_val))
+                                                }) =>
+                                        {
+                                            let f = active_func.as_mut().ok_or(
+                                                ShaderBridgeError::Malformed(
+                                                    "DXIL instruction outside function block",
+                                                ),
+                                            )?;
+                                            let res_id = func_next_val;
+                                            func_next_val += 1;
+                                            f.val_types.push(agg_ty);
+                                            audit_tainted_vals.insert(res_id);
+                                            f.push_inst(
+                                                LlvmInst::AuditPlaceholder {
+                                                    res_id: Some(res_id),
+                                                },
+                                                false,
+                                            );
+                                            continue;
+                                        }
+                                        Err(e) => return Err(e),
+                                    };
                                     (agg, agg_ty, val, val_ty)
                                 };
                                 let raw_indices = &ops[slot..];
@@ -1864,6 +1973,27 @@ fn parse_dxil_bitcode_inner(
                                     return Err(ShaderBridgeError::Malformed(
                                         "truncated DXIL INSERTVAL record",
                                     ));
+                                }
+                                if audit.is_some()
+                                    && (audit_tainted_vals.contains(&agg)
+                                        || audit_tainted_vals.contains(&val))
+                                {
+                                    let f = active_func.as_mut().ok_or(
+                                        ShaderBridgeError::Malformed(
+                                            "DXIL instruction outside function block",
+                                        ),
+                                    )?;
+                                    let res_id = func_next_val;
+                                    func_next_val += 1;
+                                    f.val_types.push(agg_ty);
+                                    audit_tainted_vals.insert(res_id);
+                                    f.push_inst(
+                                        LlvmInst::AuditPlaceholder {
+                                            res_id: Some(res_id),
+                                        },
+                                        false,
+                                    );
+                                    continue;
                                 }
                                 if raw_indices.len() > MAX_AGGREGATE_DEPTH {
                                     if let Some(issues) = audit.as_deref_mut() {
@@ -1882,6 +2012,7 @@ fn parse_dxil_bitcode_inner(
                                             let res_id = func_next_val;
                                             func_next_val += 1;
                                             f.val_types.push(agg_ty);
+                                            audit_tainted_vals.insert(res_id);
                                             f.push_inst(
                                                 LlvmInst::AuditPlaceholder {
                                                     res_id: Some(res_id),
@@ -1933,6 +2064,7 @@ fn parse_dxil_bitcode_inner(
                                             let res_id = func_next_val;
                                             func_next_val += 1;
                                             f.val_types.push(agg_ty);
+                                            audit_tainted_vals.insert(res_id);
                                             f.push_inst(
                                                 LlvmInst::AuditPlaceholder {
                                                     res_id: Some(res_id),
@@ -2253,6 +2385,7 @@ fn parse_dxil_bitcode_inner(
                                         let res_id = func_next_val;
                                         func_next_val += 1;
                                         f.val_types.push(0);
+                                        audit_tainted_vals.insert(res_id);
                                         f.push_inst(
                                             LlvmInst::AuditPlaceholder {
                                                 res_id: Some(res_id),
@@ -2293,6 +2426,7 @@ fn parse_dxil_bitcode_inner(
                                         let res_id = func_next_val;
                                         func_next_val += 1;
                                         f.val_types.push(0);
+                                        audit_tainted_vals.insert(res_id);
                                         f.push_inst(
                                             LlvmInst::AuditPlaceholder {
                                                 res_id: Some(res_id),
@@ -2333,6 +2467,7 @@ fn parse_dxil_bitcode_inner(
                                         let res_id = func_next_val;
                                         func_next_val += 1;
                                         f.val_types.push(0);
+                                        audit_tainted_vals.insert(res_id);
                                         f.push_inst(
                                             LlvmInst::AuditPlaceholder {
                                                 res_id: Some(res_id),
@@ -2373,6 +2508,7 @@ fn parse_dxil_bitcode_inner(
                                         let res_id = func_next_val;
                                         func_next_val += 1;
                                         f.val_types.push(0);
+                                        audit_tainted_vals.insert(res_id);
                                         f.push_inst(
                                             LlvmInst::AuditPlaceholder {
                                                 res_id: Some(res_id),
@@ -2413,6 +2549,7 @@ fn parse_dxil_bitcode_inner(
                                         let res_id = func_next_val;
                                         func_next_val += 1;
                                         f.val_types.push(0);
+                                        audit_tainted_vals.insert(res_id);
                                         f.push_inst(
                                             LlvmInst::AuditPlaceholder {
                                                 res_id: Some(res_id),
@@ -2439,7 +2576,7 @@ fn parse_dxil_bitcode_inner(
                                 if let Some(issues) = audit.as_deref_mut() {
                                     require_func(&mut active_func)?;
                                     let function_index = active_func_idx.unwrap_or(0);
-                                    let (function_name, block_index) = {
+                                    let (function_name, block_index, may_desync) = {
                                         let f = active_func.as_mut().ok_or(
                                             ShaderBridgeError::Malformed(
                                                 "DXIL instruction outside function block",
@@ -2467,7 +2604,11 @@ fn parse_dxil_bitcode_inner(
                                                 }
                                             })
                                         };
-                                        let ret_ty = fn_ty_id
+                                        let resolved_fn_ty = fn_ty_id.filter(|&id| {
+                                            matches!(types.get(id), Some(LlvmType::Function { .. }))
+                                        });
+                                        let may_desync = resolved_fn_ty.is_none();
+                                        let ret_ty = resolved_fn_ty
                                             .and_then(|id| match types.get(id) {
                                                 Some(LlvmType::Function { ret, .. }) => Some(*ret),
                                                 _ => None,
@@ -2476,14 +2617,18 @@ fn parse_dxil_bitcode_inner(
                                         let is_void =
                                             matches!(types.get(ret_ty), Some(LlvmType::Void));
                                         if !is_void {
+                                            let res_id = func_next_val;
                                             func_next_val += 1;
                                             f.val_types.push(ret_ty);
+                                            if may_desync {
+                                                audit_tainted_vals.insert(res_id);
+                                            }
                                         }
                                         f.push_inst(
                                             LlvmInst::UnsupportedTerminator(AuditTermKind::Invoke),
                                             true,
                                         );
-                                        (name, bb)
+                                        (name, bb, may_desync)
                                     };
                                     issues.push(DxilAuditIssue::UnsupportedTerminator {
                                         code,
@@ -2491,6 +2636,7 @@ fn parse_dxil_bitcode_inner(
                                         function_index,
                                         function_name,
                                         block_index,
+                                        may_desync_values: may_desync,
                                     });
                                 } else {
                                     return Err(ShaderBridgeError::UnsupportedDxil(
@@ -2535,6 +2681,7 @@ fn parse_dxil_bitcode_inner(
                                             let res_id = func_next_val;
                                             func_next_val += 1;
                                             f.val_types.push(0);
+                                            audit_tainted_vals.insert(res_id);
                                             f.push_inst(
                                                 LlvmInst::AuditPlaceholder {
                                                     res_id: Some(res_id),
@@ -2598,6 +2745,7 @@ fn parse_dxil_bitcode_inner(
                                             let res_id = func_next_val;
                                             func_next_val += 1;
                                             f.val_types.push(ptr_ty);
+                                            audit_tainted_vals.insert(res_id);
                                             f.push_inst(
                                                 LlvmInst::AuditPlaceholder {
                                                     res_id: Some(res_id),
@@ -2634,21 +2782,14 @@ fn parse_dxil_bitcode_inner(
                                             if matches!(types.get(*cty), Some(LlvmType::Integer(_)))
                                     )
                                 };
-                                let (elem_ty, ptr_ty) = if explicit_type {
-                                    let pt = ensure_ptr_type(&mut types, inst_ty_id);
-                                    (inst_ty_id, pt)
-                                } else {
-                                    let Some(LlvmType::Pointer(inner)) = types.get(inst_ty_id)
-                                    else {
-                                        return Err(ShaderBridgeError::Malformed(
-                                            "invalid DXIL ALLOCA pointer type",
-                                        ));
-                                    };
-                                    (*inner, inst_ty_id)
-                                };
                                 if !is_unit_count {
                                     if let Some(issues) = audit.as_deref_mut() {
                                         let function_index = active_func_idx.unwrap_or(0);
+                                        let ptr_ty = if explicit_type {
+                                            ensure_ptr_type(&mut types, inst_ty_id)
+                                        } else {
+                                            inst_ty_id
+                                        };
                                         let (function_name, block_index) = {
                                             let f = active_func.as_mut().ok_or(
                                                 ShaderBridgeError::Malformed(
@@ -2663,6 +2804,7 @@ fn parse_dxil_bitcode_inner(
                                             let res_id = func_next_val;
                                             func_next_val += 1;
                                             f.val_types.push(ptr_ty);
+                                            audit_tainted_vals.insert(res_id);
                                             f.push_inst(
                                                 LlvmInst::AuditPlaceholder {
                                                     res_id: Some(res_id),
@@ -2683,6 +2825,18 @@ fn parse_dxil_bitcode_inner(
                                         "dynamic or non-unit ALLOCA count in DXIL",
                                     ));
                                 }
+                                let (elem_ty, ptr_ty) = if explicit_type {
+                                    let pt = ensure_ptr_type(&mut types, inst_ty_id);
+                                    (inst_ty_id, pt)
+                                } else {
+                                    let Some(LlvmType::Pointer(inner)) = types.get(inst_ty_id)
+                                    else {
+                                        return Err(ShaderBridgeError::Malformed(
+                                            "invalid DXIL ALLOCA pointer type",
+                                        ));
+                                    };
+                                    (*inner, inst_ty_id)
+                                };
                                 let elem_ok = match types.get(elem_ty) {
                                     Some(LlvmType::Float | LlvmType::Integer(32)) => true,
                                     Some(LlvmType::Array(inner_ty, count)) => {
@@ -2712,6 +2866,7 @@ fn parse_dxil_bitcode_inner(
                                             let res_id = func_next_val;
                                             func_next_val += 1;
                                             f.val_types.push(ptr_ty);
+                                            audit_tainted_vals.insert(res_id);
                                             f.push_inst(
                                                 LlvmInst::AuditPlaceholder {
                                                     res_id: Some(res_id),
@@ -2759,6 +2914,7 @@ fn parse_dxil_bitcode_inner(
                                         let res_id = func_next_val;
                                         func_next_val += 1;
                                         f.val_types.push(0);
+                                        audit_tainted_vals.insert(res_id);
                                         f.push_inst(
                                             LlvmInst::AuditPlaceholder {
                                                 res_id: Some(res_id),
@@ -2810,6 +2966,7 @@ fn parse_dxil_bitcode_inner(
                                         function_index,
                                         function_name,
                                         block_index,
+                                        may_desync_values: false,
                                     });
                                 } else {
                                     return Err(ShaderBridgeError::UnsupportedDxil(
@@ -2875,6 +3032,7 @@ fn parse_dxil_bitcode_inner(
                                             let res_id = func_next_val;
                                             func_next_val += 1;
                                             f.val_types.push(0);
+                                            audit_tainted_vals.insert(res_id);
                                             f.push_inst(
                                                 LlvmInst::AuditPlaceholder {
                                                     res_id: Some(res_id),
@@ -2925,6 +3083,7 @@ fn parse_dxil_bitcode_inner(
                                         function_index,
                                         function_name,
                                         block_index,
+                                        may_desync_values: false,
                                     });
                                 } else {
                                     return Err(ShaderBridgeError::UnsupportedDxil(
@@ -2950,6 +3109,7 @@ fn parse_dxil_bitcode_inner(
                                         let res_id = func_next_val;
                                         func_next_val += 1;
                                         f.val_types.push(0);
+                                        audit_tainted_vals.insert(res_id);
                                         f.push_inst(
                                             LlvmInst::AuditPlaceholder {
                                                 res_id: Some(res_id),
@@ -12157,6 +12317,7 @@ pub(crate) enum DxilAuditIssue {
         function_index: usize,
         function_name: Option<String>,
         block_index: usize,
+        may_desync_values: bool,
     },
     UnsupportedAggregateOp {
         code: u64,
@@ -12224,10 +12385,22 @@ pub(crate) struct DxilIrAuditFacts {
     pub(crate) module_issues: Vec<&'static str>,
     pub(crate) reachable_functions: usize,
     pub(crate) total_defined_functions: usize,
+    pub(crate) desynced_functions: Vec<usize>,
 }
 
 /// Perform a non-short-circuiting static IR, call-graph, and CFG audit of `module`.
+#[allow(dead_code)]
 pub(crate) fn collect_dxil_ir_audit(module: &DxilModule) -> DxilIrAuditFacts {
+    let empty = std::collections::HashSet::new();
+    collect_dxil_ir_audit_with_desync(module, &empty)
+}
+
+/// Perform a non-short-circuiting static IR, call-graph, and CFG audit of `module`,
+/// suppressing IR/CFG checks for any function indices known to have desynced value IDs.
+pub(crate) fn collect_dxil_ir_audit_with_desync(
+    module: &DxilModule,
+    desynced_funcs: &std::collections::HashSet<usize>,
+) -> DxilIrAuditFacts {
     use std::collections::HashSet;
 
     let mut facts = DxilIrAuditFacts::default();
@@ -12345,6 +12518,10 @@ pub(crate) fn collect_dxil_ir_audit(module: &DxilModule) -> DxilIrAuditFacts {
         if f.is_proto {
             continue;
         }
+        if desynced_funcs.contains(&func_idx) {
+            facts.desynced_functions.push(func_idx);
+            continue;
+        }
         if let Ok((_, _, vararg)) = llvm_function_type(module, f.ty_id)
             && vararg
         {
@@ -12375,6 +12552,88 @@ pub(crate) fn collect_dxil_ir_audit(module: &DxilModule) -> DxilIrAuditFacts {
                         gep_targets.insert(*res_id, *ptr);
                     }
                     _ => {}
+                }
+            }
+        }
+        // Propagate placeholder taint transitively through dependent SSA results.
+        let mut taint_changed = true;
+        while taint_changed {
+            taint_changed = false;
+            for block in &f.blocks {
+                for inst in block {
+                    let (res_id, is_tainted) = match inst {
+                        LlvmInst::BinOp {
+                            res_id, lhs, rhs, ..
+                        } => (
+                            Some(*res_id),
+                            tainted_vals.contains(lhs) || tainted_vals.contains(rhs),
+                        ),
+                        LlvmInst::Cast { res_id, val, .. } => {
+                            (Some(*res_id), tainted_vals.contains(val))
+                        }
+                        LlvmInst::Cmp {
+                            res_id, lhs, rhs, ..
+                        } => (
+                            Some(*res_id),
+                            tainted_vals.contains(lhs) || tainted_vals.contains(rhs),
+                        ),
+                        LlvmInst::Select {
+                            res_id,
+                            cond,
+                            t_val,
+                            f_val,
+                            ..
+                        } => (
+                            Some(*res_id),
+                            tainted_vals.contains(cond)
+                                || tainted_vals.contains(t_val)
+                                || tainted_vals.contains(f_val),
+                        ),
+                        LlvmInst::ExtractVal { res_id, agg, .. } => {
+                            (Some(*res_id), tainted_vals.contains(agg))
+                        }
+                        LlvmInst::InsertVal {
+                            res_id, agg, val, ..
+                        } => (
+                            Some(*res_id),
+                            tainted_vals.contains(agg) || tainted_vals.contains(val),
+                        ),
+                        LlvmInst::Gep {
+                            res_id,
+                            ptr,
+                            indices,
+                        } => (
+                            Some(*res_id),
+                            tainted_vals.contains(ptr)
+                                || indices.iter().any(|i| tainted_vals.contains(i)),
+                        ),
+                        LlvmInst::Load { res_id, ptr, .. } => {
+                            (Some(*res_id), tainted_vals.contains(ptr))
+                        }
+                        LlvmInst::Phi {
+                            res_id, incoming, ..
+                        } => (
+                            Some(*res_id),
+                            incoming.iter().any(|(v, _)| tainted_vals.contains(v)),
+                        ),
+                        LlvmInst::Call {
+                            res_id,
+                            callee,
+                            args,
+                            ..
+                        } if *res_id != usize::MAX => (
+                            Some(*res_id),
+                            tainted_vals.contains(callee)
+                                || args.iter().any(|a| tainted_vals.contains(a)),
+                        ),
+                        _ => (None, false),
+                    };
+                    if let Some(id) = res_id
+                        && is_tainted
+                        && tainted_vals.insert(id)
+                    {
+                        taint_changed = true;
+                    }
                 }
             }
         }
@@ -13216,7 +13475,8 @@ pub(crate) fn collect_dxil_ir_audit(module: &DxilModule) -> DxilIrAuditFacts {
     }
 
     // Also run the strict inline_entry_calls budget check if no structural/recursive blockers already fired.
-    if facts.call_issues.is_empty()
+    if desynced_funcs.is_empty()
+        && facts.call_issues.is_empty()
         && facts.cfg_failures.is_empty()
         && facts.module_issues.is_empty()
         && let Err(ShaderBridgeError::UnsupportedDxil(m)) = inline_entry_calls(module)

@@ -410,7 +410,7 @@ where
     entries.sort_by(|a, b| a.0.cmp(&b.0));
 
     for (_name, path) in entries {
-        if scanner.limit_reached() {
+        if scanner.is_truncated() {
             break;
         }
         let Ok(meta) = fs::symlink_metadata(&path) else {
@@ -461,7 +461,7 @@ fn scan_szvd_recursive<F>(
     entries.sort_by(|a, b| a.name.cmp(&b.name));
 
     for entry in entries {
-        if scanner.limit_reached() {
+        if scanner.is_truncated() {
             break;
         }
         match entry.kind {

@@ -264,9 +264,44 @@ fn dxop_name_map_covers_all_supported_opcodes() {
     assert!(!is_supported_dxil_opcode(83));
     assert_eq!(dxil_op_name(83), "derivCoarseX");
     assert!(!is_supported_dxil_opcode(181));
-    assert_eq!(dxil_op_name(181), "rayQueryProceed");
+    assert_eq!(dxil_op_name(181), "rayQueryAbort");
     assert!(!is_supported_dxil_opcode(9999));
     assert_eq!(dxil_op_name(9999), "unknown");
+}
+
+#[test]
+fn dxop_name_map_boundary_values_and_uniqueness() {
+    use std::collections::HashMap;
+
+    let spots = [
+        (18u32, "hcos"),
+        (20, "htan"),
+        (47, "fma"),
+        (53, "bfi"),
+        (54, "dot2"),
+        (151, "objectToWorld"),
+        (158, "reportHit"),
+        (160, "createHandleForLib"),
+        (179, "rayQueryTraceRayInline"),
+        (180, "rayQueryProceed"),
+        (181, "rayQueryAbort"),
+        (186, "rayQueryCandidateObjectToWorld3x4"),
+        (197, "unknown"),
+    ];
+    for (op, expected) in spots {
+        assert_eq!(dxil_op_name(op), expected, "opcode {op}");
+    }
+
+    let mut seen: HashMap<&'static str, u32> = HashMap::new();
+    for op in 0..=260u32 {
+        let name = dxil_op_name(op);
+        if name == "unknown" {
+            continue;
+        }
+        if let Some(prev) = seen.insert(name, op) {
+            panic!("duplicate dxil_op_name {name:?} for opcodes {prev} and {op}");
+        }
+    }
 }
 
 #[test]
@@ -783,4 +818,191 @@ fn carver_classifies_sm45_dxbc_and_no_shader_chunk_separately() {
     assert_eq!(sum.compile_outcomes_unique.malformed_bitcode, 0);
     assert_eq!(sum.compile_outcomes_unique.skipped_non_dxil, 2);
     assert!(sum.top_blockers.is_empty());
+}
+
+#[test]
+fn unknown_func_record_suppresses_desynced_ir_and_cfg_blockers() {
+    let mut w = BitWriter::new();
+    w.bytes.extend_from_slice(&LLVM_BITCODE_MAGIC);
+    let m = w.enter_subblock(2, 8, 4);
+
+    let tb = w.enter_subblock(4, 17, 4);
+    w.unabbrev_record(4, 1, &[7]);
+    w.unabbrev_record(4, 2, &[]); // 0: void
+    w.unabbrev_record(4, 7, &[32]); // 1: i32
+    w.unabbrev_record(4, 3, &[]); // 2: f32
+    w.unabbrev_record(4, 21, &[0, 0]); // 3: void()
+    w.unabbrev_record(4, 8, &[3]); // 4: void()*
+    w.unabbrev_record(4, 21, &[0, 2, 1, 2]); // 5: f32(i32, f32)
+    w.unabbrev_record(4, 8, &[5]); // 6: f32(i32, f32)*
+    w.end_block(4, tb);
+
+    w.unabbrev_record(4, 8, &[4, 0, 0]); // val 0: main
+    w.unabbrev_record(4, 8, &[6, 0, 1]); // val 1: dx.op.unary.f32
+
+    let cb = w.enter_subblock(4, 11, 4);
+    w.unabbrev_record(4, 1, &[1]);
+    w.unabbrev_record(4, 4, &[83 * 2]); // val 2: opcode 83
+    w.unabbrev_record(4, 1, &[2]);
+    w.unabbrev_record(4, 6, &[0x3F80_0000]); // val 3: 1.0
+    w.end_block(4, cb);
+
+    let fb = w.enter_subblock(4, 12, 4);
+    w.unabbrev_record(4, 1, &[1]);
+    // Unknown FUNC_CODE 63 (may_desync_values = true)
+    w.unabbrev_record(4, 63, &[1, 2, 3]);
+    // Subsequent call & switch in the desynced function must NOT produce phantom IR/op/CFG blockers.
+    w.unabbrev_record(4, 34, &[0, 0, 3, 2, 1]);
+    w.unabbrev_record(4, 12, &[1, 0, 0]);
+    w.end_block(4, fb);
+
+    let vst = w.enter_subblock(4, 14, 4);
+    w.unabbrev_record(4, 1, &encode_str_ops(&[0], "main"));
+    w.unabbrev_record(4, 1, &encode_str_ops(&[1], "dx.op.unary.f32"));
+    w.end_block(4, vst);
+
+    w.end_block(2, m);
+    let dxil = build_dxil_chunk(5, 6, 0, &w.finish());
+    let container = build_dxbc_container(&[(b"DXIL", &dxil)]);
+
+    let mut scanner = DxilScanner::new(DxilScanOptions::default());
+    scanner.scan_bytes(&container);
+    let sum = scanner.finish();
+
+    assert!(
+        sum.unsupported_llvm_records
+            .iter()
+            .any(|r| r.record_code == 63),
+        "expected unknown record 63: {:?}",
+        sum.unsupported_llvm_records
+    );
+    assert!(
+        sum.unsupported_dxops.is_empty(),
+        "expected desynced dx.op to be suppressed: {:?}",
+        sum.unsupported_dxops
+    );
+    assert!(
+        sum.cfg_failures.is_empty(),
+        "expected desynced CFG check to be suppressed: {:?}",
+        sum.cfg_failures
+    );
+    assert!(
+        sum.unsupported_insts.is_empty(),
+        "expected desynced IR issues to be suppressed: {:?}",
+        sum.unsupported_insts
+    );
+}
+
+#[test]
+fn carver_catches_3byte_boundary_blind_spot_without_duplicates() {
+    let valid = build_valid_cs_dxbc();
+    let mut stream = vec![0xAAu8; SCAN_CHUNK_BYTES * 3 + 512];
+    for off in [
+        SCAN_CHUNK_BYTES - 34,
+        SCAN_CHUNK_BYTES * 2 - 33,
+        SCAN_CHUNK_BYTES * 3 - 32,
+    ] {
+        stream[off..off + valid.len()].copy_from_slice(&valid);
+    }
+
+    let mut scanner = DxilScanner::new(DxilScanOptions::default());
+    scanner.scan_bytes(&stream);
+    let sum = scanner.finish();
+
+    assert_eq!(sum.containers_total, 3);
+    assert_eq!(sum.containers_unique, 1);
+    assert_eq!(sum.duplicates_skipped, 2);
+    assert_eq!(sum.decoy_magic_hits, 0);
+}
+
+#[test]
+fn carver_max_containers_exact_eof_is_not_truncated_and_trailing_magic_is_decoy() {
+    let valid = build_valid_cs_dxbc();
+    let other = build_dxil_with_unsupported_dxop(5, 6, 0, 83);
+    let mut stream = Vec::new();
+    stream.extend_from_slice(&valid);
+    stream.extend_from_slice(&other);
+
+    let mut scanner = DxilScanner::new(DxilScanOptions {
+        max_containers: Some(2),
+        spirv_val_requested: false,
+    });
+    scanner.scan_bytes(&stream);
+    let sum = scanner.finish();
+    assert_eq!(sum.containers_total, 2);
+    assert!(!sum.truncated);
+
+    // Trailing DXBC magic with < 32 bytes remaining at EOF counts as a decoy.
+    let mut trailing = valid.clone();
+    trailing.extend_from_slice(b"DXBC1234");
+    let mut s2 = DxilScanner::new(DxilScanOptions::default());
+    s2.scan_bytes(&trailing);
+    let sum2 = s2.finish();
+    assert_eq!(sum2.containers_total, 1);
+    assert_eq!(sum2.decoy_magic_hits, 1);
+}
+
+#[test]
+fn carver_rejects_remote_decoy_table_without_full_container_read() {
+    use nyxia_d3d12::dxil_scan::PositionalRead;
+    use std::cell::Cell;
+    use std::io;
+
+    struct SpyReader {
+        data: Vec<u8>,
+        max_read_req: Cell<usize>,
+        total_len: u64,
+    }
+
+    impl PositionalRead for SpyReader {
+        fn len(&self) -> u64 {
+            self.total_len
+        }
+
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+            self.max_read_req
+                .set(self.max_read_req.get().max(buf.len()));
+            if offset >= self.data.len() as u64 {
+                buf.fill(0);
+                return Ok(buf.len().min((self.total_len - offset) as usize));
+            }
+            let start = offset as usize;
+            let avail = self.data.len() - start;
+            let n = avail.min(buf.len());
+            buf[..n].copy_from_slice(&self.data[start..start + n]);
+            if n < buf.len() {
+                let rem = (self.total_len - offset) as usize - n;
+                let z = (buf.len() - n).min(rem);
+                buf[n..n + z].fill(0);
+                return Ok(n + z);
+            }
+            Ok(n)
+        }
+    }
+
+    // Decoy at offset 0 claiming total_size = 16 MiB (> 4 MiB window) with 1 chunk
+    // whose offset points to non-ASCII fourcc bytes.
+    let mut data = vec![0u8; 64];
+    data[0..4].copy_from_slice(b"DXBC");
+    data[24..28].copy_from_slice(&(16u32 * 1024 * 1024).to_le_bytes());
+    data[28..32].copy_from_slice(&1u32.to_le_bytes());
+    data[32..36].copy_from_slice(&36u32.to_le_bytes()); // valid offset right after table
+    data[36..40].copy_from_slice(&[0xFF, 0x00, 0x01, 0x02]); // non-printable fourcc!
+
+    let spy = SpyReader {
+        data,
+        max_read_req: Cell::new(0),
+        total_len: 16 * 1024 * 1024,
+    };
+    let mut scanner = DxilScanner::new(DxilScanOptions::default());
+    scanner.scan_reader(&spy).unwrap();
+    let sum = scanner.finish();
+
+    assert_eq!(sum.containers_total, 0);
+    assert_eq!(sum.decoy_magic_hits, 1);
+    assert!(
+        spy.max_read_req.get() <= SCAN_CHUNK_BYTES,
+        "decoy triggered oversized read: {}",
+        spy.max_read_req.get()
+    );
 }

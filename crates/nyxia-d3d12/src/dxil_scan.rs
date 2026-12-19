@@ -12,7 +12,7 @@ use gantry_host_api::pipeline::TableRange;
 
 use crate::dxbc::parse_dxbc_container;
 use crate::dxil::{
-    DxilAuditIssue, DxilResourceBinding, collect_dxil_ir_audit,
+    DxilAuditIssue, DxilResourceBinding, collect_dxil_ir_audit_with_desync,
     compile_dxil_to_spirv_with_container, is_supported_dxop, parse_dxil_bitcode_for_audit,
     parse_dxil_program_header_raw,
 };
@@ -74,9 +74,9 @@ pub fn dxil_op_name(opcode: u32) -> &'static str {
         15 => "acos",
         16 => "asin",
         17 => "atan",
-        18 => "hc",
-        19 => "sinh",
-        20 => "cosh",
+        18 => "hcos",
+        19 => "hsin",
+        20 => "htan",
         21 => "exp",
         22 => "frc",
         23 => "log",
@@ -104,13 +104,13 @@ pub fn dxil_op_name(opcode: u32) -> &'static str {
         44 => "uAddc",
         45 => "uSubb",
         46 => "fMad",
-        47 => "uMad",
+        47 => "fma",
         48 => "iMad",
-        49 => "msad",
-        50 => "ibfe",
-        51 => "ubfe",
-        52 => "bfi",
-        53 => "dot2",
+        49 => "uMad",
+        50 => "msad",
+        51 => "ibfe",
+        52 => "ubfe",
+        53 => "bfi",
         54 => "dot2",
         55 => "dot3",
         56 => "dot4",
@@ -214,44 +214,43 @@ pub fn dxil_op_name(opcode: u32) -> &'static str {
         148 => "worldRayDirection",
         149 => "objectRayOrigin",
         150 => "objectRayDirection",
-        151 => "rayTMin",
-        152 => "rayTCurrent",
-        153 => "ignoreHit",
-        154 => "acceptHitAndEndSearch",
-        155 => "traceRay",
-        156 => "reportHit",
-        157 => "callShader",
-        158 => "createHandleForLib",
-        159 => "primitiveIndex",
+        151 => "objectToWorld",
+        152 => "worldToObject",
+        153 => "rayTMin",
+        154 => "rayTCurrent",
+        155 => "ignoreHit",
+        156 => "acceptHitAndEndSearch",
+        157 => "traceRay",
+        158 => "reportHit",
+        159 => "callShader",
         160 => "createHandleForLib",
-        161 => "dot2AddHalf",
-        162 => "dot4AddI8Packed",
-        163 => "dot4AddU8Packed",
-        164 => "waveMatch",
-        165 => "waveMultiPrefixOp",
-        166 => "waveMultiPrefixBitCount",
+        161 => "primitiveIndex",
+        162 => "dot2AddHalf",
+        163 => "dot4AddI8Packed",
+        164 => "dot4AddU8Packed",
+        165 => "waveMatch",
+        166 => "waveMultiPrefixOp",
+        167 => "waveMultiPrefixBitCount",
         // Mesh / amplification / shading rate / ray query
-        167 => "setMeshOutputCounts",
-        168 => "emitIndices",
-        169 => "getMeshPayload",
-        170 => "storeVertexOutput",
-        171 => "storePrimitiveOutput",
-        172 => "dispatchMesh",
-        173 => "writeSamplerFeedback",
-        174 => "writeSamplerFeedbackBias",
-        175 => "writeSamplerFeedbackLevel",
-        176 => "writeSamplerFeedbackGrad",
-        177 => "allocateRayQuery",
-        178 => "rayQueryTraceRayInline",
-        179 => "rayQueryProceed",
-        180 => "rayQueryAbort",
-        181 => "rayQueryProceed",
+        168 => "setMeshOutputCounts",
+        169 => "emitIndices",
+        170 => "getMeshPayload",
+        171 => "storeVertexOutput",
+        172 => "storePrimitiveOutput",
+        173 => "dispatchMesh",
+        174 => "writeSamplerFeedback",
+        175 => "writeSamplerFeedbackBias",
+        176 => "writeSamplerFeedbackLevel",
+        177 => "writeSamplerFeedbackGrad",
+        178 => "allocateRayQuery",
+        179 => "rayQueryTraceRayInline",
+        180 => "rayQueryProceed",
+        181 => "rayQueryAbort",
         182 => "rayQueryCommitNonOpaqueTriangleHit",
         183 => "rayQueryCommitProceduralPrimitiveHit",
         184 => "rayQueryCommittedStatus",
         185 => "rayQueryCandidateType",
-        186 => "isFrontFace",
-        197 => "tanh",
+        186 => "rayQueryCandidateObjectToWorld3x4",
         216 => "annotateHandle",
         217 => "createHandleFromBinding",
         218 => "createHandleFromHeap",
@@ -441,19 +440,89 @@ fn read_exact_positional(
     Ok(true)
 }
 
-fn find_dxbc_magic(haystack: &[u8]) -> Option<usize> {
-    let mut i = 0usize;
-    while i + 4 <= haystack.len() {
-        if haystack[i] == b'D'
-            && haystack[i + 1] == b'X'
-            && haystack[i + 2] == b'B'
-            && haystack[i + 3] == b'C'
+/// Find the first `"DXBC"` magic whose start offset lies in `[start, end_exclusive)`
+/// while reading all 4 magic bytes from the full `window` slice.
+fn find_dxbc_magic_starting_before(
+    window: &[u8],
+    start: usize,
+    end_exclusive: usize,
+) -> Option<usize> {
+    let max_start = end_exclusive.min(window.len().saturating_sub(3));
+    let mut i = start;
+    while i < max_start {
+        if window[i] == b'D'
+            && window[i + 1] == b'X'
+            && window[i + 2] == b'B'
+            && window[i + 3] == b'C'
         {
             return Some(i);
         }
         i += 1;
     }
     None
+}
+
+/// O(1) pre-validation of the chunk offset table and chunk 0 header before
+/// allocating/reading up to `total_size` (64 MiB) for a candidate DXBC container.
+fn prevalidate_dxbc_table_remote(
+    reader: &dyn PositionalRead,
+    abs_off: u64,
+    total_size: usize,
+    chunk_count: usize,
+    scratch: &mut Vec<u8>,
+) -> io::Result<bool> {
+    let Some(table_len) = chunk_count
+        .checked_mul(4)
+        .and_then(|n| DXBC_HEADER_BYTES.checked_add(n))
+    else {
+        return Ok(false);
+    };
+    if table_len > total_size {
+        return Ok(false);
+    }
+    scratch.resize(table_len, 0);
+    if !read_exact_positional(reader, abs_off, &mut scratch[..table_len])? {
+        return Ok(false);
+    }
+    let mut first_off: Option<usize> = None;
+    for i in 0..chunk_count {
+        let off_pos = DXBC_HEADER_BYTES + i * 4;
+        let offset = u32::from_le_bytes([
+            scratch[off_pos],
+            scratch[off_pos + 1],
+            scratch[off_pos + 2],
+            scratch[off_pos + 3],
+        ]) as usize;
+        if offset < table_len {
+            return Ok(false);
+        }
+        let Some(hdr_end) = offset.checked_add(8) else {
+            return Ok(false);
+        };
+        if hdr_end > total_size {
+            return Ok(false);
+        }
+        if first_off.is_none() {
+            first_off = Some(offset);
+        }
+    }
+    if let Some(off0) = first_off {
+        let mut hdr = [0u8; 8];
+        if !read_exact_positional(reader, abs_off.saturating_add(off0 as u64), &mut hdr)? {
+            return Ok(false);
+        }
+        if !hdr[0..4].iter().all(|&b| (0x20..=0x7E).contains(&b)) {
+            return Ok(false);
+        }
+        let size0 = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as usize;
+        let Some(payload_end) = off0.checked_add(8).and_then(|e| e.checked_add(size0)) else {
+            return Ok(false);
+        };
+        if payload_end > total_size {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Strictly validate a 32-byte DXBC header before allocating/reading the container body.
@@ -1024,6 +1093,13 @@ impl DxilScanner {
             .is_some_and(|cap| self.containers_total >= cap as u64)
     }
 
+    /// Returns `true` if at least one additional validated container was
+    /// encountered after reaching `max_containers`.
+    #[must_use]
+    pub const fn is_truncated(&self) -> bool {
+        self.truncated
+    }
+
     /// Record that one input file was opened for scanning.
     pub fn record_file_scanned(&mut self) {
         self.files_scanned += 1;
@@ -1054,12 +1130,9 @@ impl DxilScanner {
         let mut carry: Vec<u8> = Vec::with_capacity(SCAN_OVERLAP_BYTES);
         let mut chunk: Vec<u8> = vec![0u8; SCAN_CHUNK_BYTES];
         let mut window: Vec<u8> = Vec::with_capacity(SCAN_OVERLAP_BYTES + SCAN_CHUNK_BYTES);
+        let mut table_scratch: Vec<u8> = Vec::new();
 
-        while file_offset < source_len {
-            if self.limit_reached() {
-                self.truncated = true;
-                break;
-            }
+        while file_offset < source_len && !self.truncated {
             let remaining = source_len - file_offset;
             let read_target = remaining.min(SCAN_CHUNK_BYTES as u64) as usize;
             let n = reader.read_at(file_offset, &mut chunk[..read_target])?;
@@ -1073,8 +1146,15 @@ impl DxilScanner {
             window.extend_from_slice(&chunk[..n]);
             let window_base = file_offset.saturating_sub(carry.len() as u64);
 
+            // Exact-once byte-offset invariant:
+            // - Non-EOF: inspect every candidate start in `[0, window.len() - 31)`.
+            //   Every such start has all 32 header bytes contiguous in `window`, and
+            //   `carry` saves `window[search_limit..]` (31 bytes), so the next window
+            //   starts cleanly at `window_base + search_limit` with zero blind spots
+            //   and zero duplicate candidate positions.
+            // - EOF: inspect every start where a 4-byte `"DXBC"` magic can begin.
             let search_limit = if at_eof {
-                window.len()
+                window.len().saturating_sub(3)
             } else {
                 window.len().saturating_sub(SCAN_OVERLAP_BYTES)
             };
@@ -1082,16 +1162,14 @@ impl DxilScanner {
             let mut pos = 0usize;
             let mut jumped_past_window = false;
             while pos < search_limit {
-                if self.limit_reached() {
-                    self.truncated = true;
-                    break;
-                }
-                let Some(rel) = find_dxbc_magic(&window[pos..search_limit]) else {
+                let Some(cand) = find_dxbc_magic_starting_before(&window, pos, search_limit) else {
                     break;
                 };
-                let cand = pos + rel;
                 if cand + DXBC_HEADER_BYTES > window.len() {
-                    break;
+                    // At EOF with < 32 bytes remaining: count trailing magic as a decoy.
+                    self.decoy_magic_hits += 1;
+                    pos = cand + 1;
+                    continue;
                 }
                 let abs_off = window_base.saturating_add(cand as u64);
                 let rem_from_cand = source_len.saturating_sub(abs_off);
@@ -1105,7 +1183,17 @@ impl DxilScanner {
                             &window[cand..container_end_in_window],
                             chunk_count,
                         )
-                    } else {
+                    } else if prevalidate_dxbc_table_remote(
+                        reader,
+                        abs_off,
+                        total_size,
+                        chunk_count,
+                        &mut table_scratch,
+                    )? {
+                        if self.limit_reached() {
+                            self.truncated = true;
+                            break;
+                        }
                         self.container_buf.resize(total_size, 0);
                         if read_exact_positional(
                             reader,
@@ -1119,8 +1207,14 @@ impl DxilScanner {
                         } else {
                             false
                         }
+                    } else {
+                        false
                     };
                     if valid_table {
+                        if self.limit_reached() {
+                            self.truncated = true;
+                            break;
+                        }
                         if container_end_in_window <= window.len() {
                             // Copy out to avoid borrow conflict with &mut self.
                             self.container_buf.resize(total_size, 0);
@@ -1150,8 +1244,7 @@ impl DxilScanner {
                 pos = cand + 1;
             }
 
-            if self.limit_reached() {
-                self.truncated = true;
+            if self.truncated {
                 break;
             }
 
@@ -1197,9 +1290,6 @@ impl DxilScanner {
             for b in &cached.blockers {
                 self.bump_blocker(b, false);
             }
-            if self.limit_reached() {
-                self.truncated = true;
-            }
             return;
         }
 
@@ -1222,9 +1312,6 @@ impl DxilScanner {
                     blockers: Vec::new(),
                 },
             );
-            if self.limit_reached() {
-                self.truncated = true;
-            }
             return;
         };
 
@@ -1245,9 +1332,6 @@ impl DxilScanner {
                     blockers: Vec::new(),
                 },
             );
-            if self.limit_reached() {
-                self.truncated = true;
-            }
             return;
         };
 
@@ -1302,6 +1386,7 @@ impl DxilScanner {
             }
         };
 
+        let mut desynced_funcs: std::collections::HashSet<usize> = std::collections::HashSet::new();
         for issue in parse_issues {
             match issue {
                 DxilAuditIssue::UnsupportedModuleRecord { code, .. } => {
@@ -1316,8 +1401,21 @@ impl DxilScanner {
                         name: llvm_record_name(code, false, true).to_string(),
                     });
                 }
-                DxilAuditIssue::UnsupportedFuncRecord { code, .. }
-                | DxilAuditIssue::UnsupportedAggregateOp { code, .. } => {
+                DxilAuditIssue::UnsupportedFuncRecord {
+                    code,
+                    function_index,
+                    may_desync_values,
+                    ..
+                } => {
+                    if may_desync_values {
+                        desynced_funcs.insert(function_index);
+                    }
+                    blocker_set.insert(BlockerKey::LlvmRecord {
+                        record_code: code,
+                        name: llvm_record_name(code, false, false).to_string(),
+                    });
+                }
+                DxilAuditIssue::UnsupportedAggregateOp { code, .. } => {
                     blocker_set.insert(BlockerKey::LlvmRecord {
                         record_code: code,
                         name: llvm_record_name(code, false, false).to_string(),
@@ -1329,7 +1427,15 @@ impl DxilScanner {
                         name: llvm_record_name(19, false, false).to_string(),
                     });
                 }
-                DxilAuditIssue::UnsupportedTerminator { code, .. } => {
+                DxilAuditIssue::UnsupportedTerminator {
+                    code,
+                    function_index,
+                    may_desync_values,
+                    ..
+                } => {
+                    if may_desync_values {
+                        desynced_funcs.insert(function_index);
+                    }
                     blocker_set.insert(BlockerKey::LlvmRecord {
                         record_code: code,
                         name: llvm_record_name(code, false, false).to_string(),
@@ -1338,7 +1444,7 @@ impl DxilScanner {
             }
         }
 
-        let facts = collect_dxil_ir_audit(&module);
+        let facts = collect_dxil_ir_audit_with_desync(&module, &desynced_funcs);
 
         for hit in &facts.unsupported_dxops {
             if hit.dynamic_or_missing {
@@ -1458,9 +1564,6 @@ impl DxilScanner {
                 blockers,
             },
         );
-        if self.limit_reached() {
-            self.truncated = true;
-        }
     }
 
     fn bump_blocker(&mut self, key: &BlockerKey, is_unique: bool) {
