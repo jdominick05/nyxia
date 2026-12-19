@@ -2641,7 +2641,6 @@ fn dxil_malformed_parser_and_unsupported_records_never_panic() {
         (31, "unsupported INDIRECTBR record in DXIL"),
         (36, "unsupported FENCE record in DXIL"),
         (37, "unsupported atomic record in DXIL"),
-        (38, "unsupported atomic record in DXIL"),
         (41, "unsupported atomic record in DXIL"),
         (42, "unsupported atomic record in DXIL"),
         (45, "unsupported atomic record in DXIL"),

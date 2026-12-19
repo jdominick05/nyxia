@@ -20,6 +20,7 @@ pub mod dxbc;
 pub mod dxgi;
 pub mod dxil;
 mod dxil_console_alu;
+mod dxil_console_mem;
 mod dxil_ops;
 pub mod dxil_scan;
 pub mod exports;
