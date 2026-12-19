@@ -11746,10 +11746,10 @@ fn emit_dxil_spirv(
                                 .cloned()
                                 .ok_or(ShaderBridgeError::Malformed("TypedLoad.i32 bad handle"))?;
                             let base_va = load_handle_base_va(&mut b, &h, false, &mut u32_consts)?;
-                            let handle_stride = match h {
-                                DxilVal::Handle { stride, .. }
-                                | DxilVal::HeapHandle { stride, .. } => stride,
-                                _ => 0,
+                            let (handle_kind, handle_stride) = match h {
+                                DxilVal::Handle { kind, stride, .. }
+                                | DxilVal::HeapHandle { kind, stride, .. } => (kind, stride),
+                                _ => (0, 0),
                             };
                             let mut ctx = crate::dxil_console_mem::ConsoleMemCtx {
                                 b: &mut b,
@@ -11770,6 +11770,7 @@ fn emit_dxil_spirv(
                                 *res_id,
                                 args,
                                 base_va,
+                                handle_kind,
                                 handle_stride,
                             )?;
                         } else {
