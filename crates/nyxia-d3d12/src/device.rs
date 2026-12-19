@@ -4006,7 +4006,7 @@ fn d3d12_resource_desc_to_gantry_with_state(
                 return Err(E_INVALIDARG);
             }
             let usage = TextureUsage {
-                sampled: !is_ds && (rd.flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) == 0,
+                sampled: (rd.flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) == 0,
                 render_target: allow_rt,
                 depth_stencil: is_ds,
                 unordered_access: allow_uav,
@@ -6506,7 +6506,7 @@ struct XboxCreatePlacedResourceXTrace {
 /// Console-origin device discovery slot 133 (`CreatePlacedResourceX`).
 ///
 /// Public console call shape: `(this, D3D12_GPU_VIRTUAL_ADDRESS ResourceLocation,
-/// const D3D12_RESOURCE_DESC* pDesc, D3D12_RESOURCE_STATES InitialState,
+/// const D3D12_RESOURCE_DESC* pDesc, D3D12_BARRIER_LAYOUT InitialLayout,
 /// const D3D12_CLEAR_VALUE* pOptimizedClearValue, REFIID riid, void** ppvResource)`.
 /// Stack words are consumed through the widened 11-word
 /// [`crate::xbox_device::XboxDeviceExtensionFn`] signature; the four trailing words are
@@ -6516,7 +6516,7 @@ pub(crate) unsafe extern "win64" fn dev_xbox_create_placed_resource_x(
     this: *mut c_void,
     resource_location: usize,
     p_desc: usize,
-    initial_state: usize,
+    initial_layout: usize,
     p_optimized_clear_value: usize,
     riid: usize,
     ppv_resource: usize,
@@ -6525,6 +6525,7 @@ pub(crate) unsafe extern "win64" fn dev_xbox_create_placed_resource_x(
     _arg9: usize,
     _arg10: usize,
 ) -> i32 {
+    let initial_layout = initial_layout as D3D12_BARRIER_LAYOUT;
     let mut trace = XboxCreatePlacedResourceXTrace {
         desc: None,
         riid: None,
@@ -6537,7 +6538,7 @@ pub(crate) unsafe extern "win64" fn dev_xbox_create_placed_resource_x(
             this,
             resource_location as u64,
             p_desc as *const D3D12_RESOURCE_DESC,
-            initial_state as D3D12_RESOURCE_STATES,
+            initial_layout,
             p_optimized_clear_value as *const c_void,
             riid as *const GUID,
             ppv_resource as *mut *mut c_void,
@@ -6548,7 +6549,7 @@ pub(crate) unsafe extern "win64" fn dev_xbox_create_placed_resource_x(
         this,
         resource_location as u64,
         trace.desc,
-        initial_state as u32,
+        initial_layout,
         p_optimized_clear_value != 0,
         trace.riid.as_ref(),
         trace.capability_probe,
@@ -6563,7 +6564,7 @@ unsafe fn xbox_create_placed_resource_x_inner(
     this: *mut c_void,
     resource_location: u64,
     p_desc: *const D3D12_RESOURCE_DESC,
-    initial_state: D3D12_RESOURCE_STATES,
+    initial_layout: D3D12_BARRIER_LAYOUT,
     _p_optimized_clear_value: *const c_void,
     riid: *const GUID,
     ppv_resource: *mut *mut c_void,
@@ -6592,10 +6593,15 @@ unsafe fn xbox_create_placed_resource_x_inner(
     // SAFETY: Non-null guest descriptor pointer; copied once with an unaligned read.
     let rd = unsafe { std::ptr::read_unaligned(p_desc) };
     trace.desc = Some(rd);
-    let gantry_desc = match d3d12_resource_desc_to_gantry(&rd, MemoryClass::Device, initial_state) {
-        Ok(desc) => desc,
+    let initial_state = match validate_resource_barrier_layout(&rd, initial_layout) {
+        Ok(state) => state,
         Err(hr) => return hr,
     };
+    let gantry_desc =
+        match d3d12_resource_desc_to_gantry_with_state(&rd, MemoryClass::Device, initial_state) {
+            Ok(desc) => desc,
+            Err(hr) => return hr,
+        };
     if ppv_resource.is_null() {
         trace.capability_probe = true;
         return S_FALSE;
@@ -6615,13 +6621,9 @@ unsafe fn xbox_create_placed_resource_x_inner(
         GantryResourceDesc::Buffer(buf_desc) => {
             let buf_id = match dev.state.host.create_buffer(&buf_desc) {
                 Ok(id) => id,
-                Err(GpuError::Unsupported(_)) => {
+                Err(error) => {
                     trace.backing = "none";
-                    return E_NOTIMPL;
-                }
-                Err(_) => {
-                    trace.backing = "none";
-                    return E_FAIL;
+                    return map_resource_host_error(error);
                 }
             };
             dev.state
@@ -6633,13 +6635,9 @@ unsafe fn xbox_create_placed_resource_x_inner(
         GantryResourceDesc::Texture(tex_desc, format) => {
             let tex_id = match dev.state.host.create_texture(&tex_desc) {
                 Ok(id) => id,
-                Err(GpuError::Unsupported(_)) => {
+                Err(error) => {
                     trace.backing = "none";
-                    return E_NOTIMPL;
-                }
-                Err(_) => {
-                    trace.backing = "none";
-                    return E_FAIL;
+                    return map_resource_host_error(error);
                 }
             };
             trace.backing = "texture";
