@@ -3790,6 +3790,15 @@ enum BufferSource {
 }
 
 #[derive(Clone, Copy)]
+enum CbvSource {
+    Buffer(BufferSource),
+    Constants {
+        base_member_idx: usize,
+        dword_count: u32,
+    },
+}
+
+#[derive(Clone, Copy)]
 enum SamplerSource {
     StaticSampler { member_idx: usize, byte_offset: u32 },
     TableSlot { member_idx: usize, byte_offset: u32 },
@@ -3843,6 +3852,7 @@ enum DxilVal {
     Handle {
         class: u8,
         register: u32,
+        space: u32,
         stride: u32,
         kind: u32,
     },
@@ -5853,7 +5863,7 @@ fn emit_dxil_spirv(
     // PushConstant RootBlock layout
     let mut pc_member_types: Vec<u32> = Vec::new();
     let mut pc_member_offsets: Vec<u32> = Vec::new();
-    let mut cbv_sources: HashMap<u32, BufferSource> = HashMap::new();
+    let mut cbv_sources: HashMap<(u32, u32), CbvSource> = HashMap::new();
     let mut srv_sources: HashMap<u32, BufferSource> = HashMap::new();
     let mut uav_sources: HashMap<u32, BufferSource> = HashMap::new();
     let mut sampler_sources: HashMap<u32, SamplerSource> = HashMap::new();
@@ -5864,15 +5874,28 @@ fn emit_dxil_spirv(
         let mut at_dwords = 0u32;
         for param in &rs.parameters {
             match param {
-                RootParamMeta::Constants { dword_count, .. } => {
+                RootParamMeta::Constants {
+                    shader_register,
+                    register_space,
+                    dword_count,
+                } => {
+                    let base_member_idx = pc_member_types.len();
                     for _ in 0..*dword_count {
                         pc_member_types.push(ty_u32);
                         pc_member_offsets.push(at_dwords * 4);
                         at_dwords += 1;
                     }
+                    cbv_sources.insert(
+                        (*shader_register, *register_space),
+                        CbvSource::Constants {
+                            base_member_idx,
+                            dword_count: *dword_count,
+                        },
+                    );
                 }
                 RootParamMeta::Cbv {
-                    shader_register, ..
+                    shader_register,
+                    register_space,
                 } => {
                     at_dwords = at_dwords.next_multiple_of(4);
                     let member_idx = pc_member_types.len();
@@ -5880,8 +5903,8 @@ fn emit_dxil_spirv(
                     pc_member_offsets.push(at_dwords * 4);
                     at_dwords += 4;
                     cbv_sources.insert(
-                        *shader_register,
-                        BufferSource::RootDescriptor { member_idx },
+                        (*shader_register, *register_space),
+                        CbvSource::Buffer(BufferSource::RootDescriptor { member_idx }),
                     );
                 }
                 RootParamMeta::Srv {
@@ -5912,8 +5935,8 @@ fn emit_dxil_spirv(
                 }
                 RootParamMeta::Table {
                     shader_register,
+                    register_space,
                     ranges,
-                    ..
                 } => {
                     at_dwords = at_dwords.next_multiple_of(2);
                     let mut next_reg = [0u32; 4];
@@ -5944,7 +5967,10 @@ fn emit_dxil_spirv(
                             };
                             match r.kind {
                                 DescriptorKind::ConstantBufferView => {
-                                    cbv_sources.insert(base_reg + k, slot);
+                                    cbv_sources.insert(
+                                        (base_reg + k, *register_space),
+                                        CbvSource::Buffer(slot),
+                                    );
                                 }
                                 DescriptorKind::ShaderResourceView => {
                                     srv_sources.insert(base_reg + k, slot);
@@ -6038,6 +6064,18 @@ fn emit_dxil_spirv(
             &[ptr_pc_v4u32, SC_PUSH_CONSTANT, ty_v4u32],
         );
     }
+    let mut ptr_pc_u32: Option<u32> = None;
+    let mut ensure_ptr_pc_u32 = |b: &mut SpvBuilder| -> u32 {
+        *ptr_pc_u32.get_or_insert_with(|| {
+            let id = b.alloc();
+            SpvBuilder::emit(
+                &mut b.types_consts,
+                OP_TYPE_POINTER,
+                &[id, SC_PUSH_CONSTANT, ty_u32],
+            );
+            id
+        })
+    };
     let var_pc = b.alloc();
     SpvBuilder::emit(
         &mut b.types_consts,
@@ -8874,16 +8912,19 @@ fn emit_dxil_spirv(
                             let class =
                                 args.get(1).and_then(|&a| get_const_u32(a)).unwrap_or(0) as u8;
                             let range_id = args.get(2).and_then(|&a| get_const_u32(a)).unwrap_or(0);
-                            let (reg, stride, kind) = module
+                            let (reg, space, stride, kind) = module
                                 .resources
                                 .iter()
                                 .find(|r| r.class == class && r.range_id == range_id)
-                                .map_or((range_id, 0, 0), |r| (r.register, r.stride, r.kind));
+                                .map_or((range_id, 0, 0, 0), |r| {
+                                    (r.register, r.space, r.stride, r.kind)
+                                });
                             vals.insert(
                                 *res_id,
                                 DxilVal::Handle {
                                     class,
                                     register: reg,
+                                    space,
                                     stride,
                                     kind,
                                 },
@@ -8939,6 +8980,7 @@ fn emit_dxil_spirv(
                                 DxilVal::Handle {
                                     class,
                                     register,
+                                    space,
                                     stride,
                                     kind,
                                 },
@@ -9044,7 +9086,9 @@ fn emit_dxil_spirv(
                             let h_vid = *args.get(1).ok_or(ShaderBridgeError::Malformed(
                                 "cbufferLoadLegacy missing handle",
                             ))?;
-                            let DxilVal::Handle { register, .. } = vals
+                            let DxilVal::Handle {
+                                register, space, ..
+                            } = vals
                                 .get(&h_vid)
                                 .cloned()
                                 .ok_or(ShaderBridgeError::Malformed(
@@ -9053,52 +9097,238 @@ fn emit_dxil_spirv(
                             else {
                                 return Err(ShaderBridgeError::Malformed("expected handle"));
                             };
-                            let cb_src = cbv_sources.get(&register).copied().ok_or(
+                            let cb_src = cbv_sources.get(&(register, space)).copied().ok_or(
                                 ShaderBridgeError::Unsupported(
                                     "CBV slot not mapped in root signature",
                                 ),
                             )?;
-                            let reg_idx = args.get(2).and_then(|&a| get_const_u32(a)).unwrap_or(0);
-                            let cb_base = load_buffer_base_va(&mut b, cb_src, &mut u32_consts);
-                            let elem_addr = if reg_idx == 0 {
-                                cb_base
-                            } else {
-                                let off_c = get_u32_const(
-                                    &mut b,
-                                    &mut u32_consts,
-                                    reg_idx.saturating_mul(16),
-                                );
-                                add_u64_offset(&mut b, cb_base, off_c)
-                            };
-                            let is_f32 = cname.ends_with(".f32");
-                            let (ptr_ty, vec_ty, elem_ty, scalar_ty) = if is_f32 {
-                                (ptr_psb_v4f32, ty_v4f32, ty_f32, SpirvScalarTy::F32)
-                            } else {
-                                (ptr_psb_v4u32, ty_v4u32, ty_u32, SpirvScalarTy::U32)
-                            };
-                            let elem_ptr = b.alloc();
-                            SpvBuilder::emit(
-                                &mut b.body,
-                                OP_BITCAST,
-                                &[ptr_ty, elem_ptr, elem_addr],
-                            );
-                            let vec = b.alloc();
-                            SpvBuilder::emit(
-                                &mut b.body,
-                                OP_LOAD,
-                                &[vec_ty, vec, elem_ptr, MEM_ACCESS_ALIGNED, 16],
-                            );
-                            let mut fields = Vec::with_capacity(4);
-                            for ch in 0..4 {
-                                let c = b.alloc();
-                                SpvBuilder::emit(
-                                    &mut b.body,
-                                    OP_COMPOSITE_EXTRACT,
-                                    &[elem_ty, c, vec, ch],
-                                );
-                                fields.push((c, scalar_ty));
+                            match cb_src {
+                                CbvSource::Buffer(buf_src) => {
+                                    let reg_idx =
+                                        args.get(2).and_then(|&a| get_const_u32(a)).unwrap_or(0);
+                                    let cb_base =
+                                        load_buffer_base_va(&mut b, buf_src, &mut u32_consts);
+                                    let elem_addr = if reg_idx == 0 {
+                                        cb_base
+                                    } else {
+                                        let off_c = get_u32_const(
+                                            &mut b,
+                                            &mut u32_consts,
+                                            reg_idx.saturating_mul(16),
+                                        );
+                                        add_u64_offset(&mut b, cb_base, off_c)
+                                    };
+                                    let is_f32 = cname.ends_with(".f32");
+                                    let (ptr_ty, vec_ty, elem_ty, scalar_ty) = if is_f32 {
+                                        (ptr_psb_v4f32, ty_v4f32, ty_f32, SpirvScalarTy::F32)
+                                    } else {
+                                        (ptr_psb_v4u32, ty_v4u32, ty_u32, SpirvScalarTy::U32)
+                                    };
+                                    let elem_ptr = b.alloc();
+                                    SpvBuilder::emit(
+                                        &mut b.body,
+                                        OP_BITCAST,
+                                        &[ptr_ty, elem_ptr, elem_addr],
+                                    );
+                                    let vec = b.alloc();
+                                    SpvBuilder::emit(
+                                        &mut b.body,
+                                        OP_LOAD,
+                                        &[vec_ty, vec, elem_ptr, MEM_ACCESS_ALIGNED, 16],
+                                    );
+                                    let mut fields = Vec::with_capacity(4);
+                                    for ch in 0..4 {
+                                        let c = b.alloc();
+                                        SpvBuilder::emit(
+                                            &mut b.body,
+                                            OP_COMPOSITE_EXTRACT,
+                                            &[elem_ty, c, vec, ch],
+                                        );
+                                        fields.push((c, scalar_ty));
+                                    }
+                                    vals.insert(*res_id, DxilVal::scalar_aggregate(fields));
+                                }
+                                CbvSource::Constants {
+                                    base_member_idx,
+                                    dword_count,
+                                } => {
+                                    enum CbvConstElemTy {
+                                        F32,
+                                        U32,
+                                        I64,
+                                    }
+                                    let elem_kind = if cname.ends_with(".f32") {
+                                        CbvConstElemTy::F32
+                                    } else if cname.ends_with(".i32") || cname.ends_with(".u32") {
+                                        CbvConstElemTy::U32
+                                    } else if cname.ends_with(".i64") {
+                                        match module.types.get(*ty) {
+                                            Some(LlvmType::Struct(fields))
+                                                if fields.len() == 2
+                                                    && fields.iter().all(|&ft| {
+                                                        matches!(
+                                                            module.types.get(ft),
+                                                            Some(LlvmType::Integer(64))
+                                                        )
+                                                    }) => {}
+                                            _ => {
+                                                return Err(ShaderBridgeError::Malformed(
+                                                    "cbufferLoadLegacy.i64 result type mismatch",
+                                                ));
+                                            }
+                                        }
+                                        CbvConstElemTy::I64
+                                    } else {
+                                        return Err(ShaderBridgeError::UnsupportedDxil(
+                                            "unsupported cbufferLoadLegacy element type in DXIL",
+                                        ));
+                                    };
+                                    let reg_idx_vid =
+                                        *args.get(2).ok_or(ShaderBridgeError::Malformed(
+                                            "cbufferLoadLegacy missing regIndex",
+                                        ))?;
+                                    let mut dwords = [c_u32_0; 4];
+                                    if let Some(reg_idx) = get_const_u32(reg_idx_vid) {
+                                        let row_base = reg_idx.checked_mul(4);
+                                        for (d_off, slot) in dwords.iter_mut().enumerate() {
+                                            let dword_idx = row_base
+                                                .and_then(|rb| rb.checked_add(d_off as u32));
+                                            if let Some(d) = dword_idx.filter(|&d| d < dword_count)
+                                            {
+                                                let p_ty = ensure_ptr_pc_u32(&mut b);
+                                                let m_c = get_u32_const(
+                                                    &mut b,
+                                                    &mut u32_consts,
+                                                    (base_member_idx + d as usize) as u32,
+                                                );
+                                                let ptr = b.alloc();
+                                                SpvBuilder::emit(
+                                                    &mut b.body,
+                                                    OP_ACCESS_CHAIN,
+                                                    &[p_ty, ptr, var_pc, m_c],
+                                                );
+                                                let val = b.alloc();
+                                                SpvBuilder::emit(
+                                                    &mut b.body,
+                                                    OP_LOAD,
+                                                    &[ty_u32, val, ptr],
+                                                );
+                                                *slot = val;
+                                            }
+                                        }
+                                    } else {
+                                        let DxilVal::Scalar(reg_raw, reg_s) = resolve_val(
+                                            reg_idx_vid,
+                                            &mut vals,
+                                            &mut b,
+                                            &mut u32_consts,
+                                            &mut i32_consts,
+                                            &mut f32_consts,
+                                            &mut u64_consts,
+                                        )?
+                                        else {
+                                            return Err(ShaderBridgeError::Malformed(
+                                                "cbufferLoadLegacy non-scalar regIndex",
+                                            ));
+                                        };
+                                        reject_u64_dxop(reg_s)?;
+                                        let reg_u = coerce_scalar(
+                                            &mut b,
+                                            reg_raw,
+                                            reg_s,
+                                            SpirvScalarTy::U32,
+                                        )?;
+                                        let row_count = dword_count.div_ceil(4);
+                                        if row_count > 0 {
+                                            let mut row_eq = Vec::with_capacity(row_count as usize);
+                                            for row in 0..row_count {
+                                                let r_c =
+                                                    get_u32_const(&mut b, &mut u32_consts, row);
+                                                let eq = b.alloc();
+                                                SpvBuilder::emit(
+                                                    &mut b.body,
+                                                    OP_I_EQUAL,
+                                                    &[ty_bool, eq, reg_u, r_c],
+                                                );
+                                                row_eq.push(eq);
+                                            }
+                                            for (d_off, slot) in dwords.iter_mut().enumerate() {
+                                                let mut acc = c_u32_0;
+                                                for (row, &eq) in row_eq.iter().enumerate() {
+                                                    let d = (row as u32) * 4 + d_off as u32;
+                                                    if d >= dword_count {
+                                                        continue;
+                                                    }
+                                                    let p_ty = ensure_ptr_pc_u32(&mut b);
+                                                    let m_c = get_u32_const(
+                                                        &mut b,
+                                                        &mut u32_consts,
+                                                        (base_member_idx + d as usize) as u32,
+                                                    );
+                                                    let ptr = b.alloc();
+                                                    SpvBuilder::emit(
+                                                        &mut b.body,
+                                                        OP_ACCESS_CHAIN,
+                                                        &[p_ty, ptr, var_pc, m_c],
+                                                    );
+                                                    let val = b.alloc();
+                                                    SpvBuilder::emit(
+                                                        &mut b.body,
+                                                        OP_LOAD,
+                                                        &[ty_u32, val, ptr],
+                                                    );
+                                                    let sel = b.alloc();
+                                                    SpvBuilder::emit(
+                                                        &mut b.body,
+                                                        OP_SELECT,
+                                                        &[ty_u32, sel, eq, val, acc],
+                                                    );
+                                                    acc = sel;
+                                                }
+                                                *slot = acc;
+                                            }
+                                        }
+                                    }
+                                    let fields = match elem_kind {
+                                        CbvConstElemTy::F32 => {
+                                            let mut f = Vec::with_capacity(4);
+                                            for w in dwords {
+                                                if w == c_u32_0 {
+                                                    f.push((c_f32_0, SpirvScalarTy::F32));
+                                                } else {
+                                                    let fv = b.alloc();
+                                                    SpvBuilder::emit(
+                                                        &mut b.body,
+                                                        OP_BITCAST,
+                                                        &[ty_f32, fv, w],
+                                                    );
+                                                    f.push((fv, SpirvScalarTy::F32));
+                                                }
+                                            }
+                                            f
+                                        }
+                                        CbvConstElemTy::U32 => dwords
+                                            .into_iter()
+                                            .map(|w| (w, SpirvScalarTy::U32))
+                                            .collect(),
+                                        CbvConstElemTy::I64 => {
+                                            let mut f = Vec::with_capacity(2);
+                                            for lane in 0..2 {
+                                                let lo = dwords[lane * 2];
+                                                let hi = dwords[lane * 2 + 1];
+                                                let packed = if lo == c_u32_0 && hi == c_u32_0 {
+                                                    c_v2u32_0
+                                                } else {
+                                                    pack_u64(&mut b, lo, hi)
+                                                };
+                                                f.push((packed, SpirvScalarTy::U64));
+                                            }
+                                            f
+                                        }
+                                    };
+                                    vals.insert(*res_id, DxilVal::scalar_aggregate(fields));
+                                }
                             }
-                            vals.insert(*res_id, DxilVal::scalar_aggregate(fields));
                         }
                         DXOP_SAMPLE | DXOP_SAMPLE_LEVEL => {
                             let srv_vid = *args
