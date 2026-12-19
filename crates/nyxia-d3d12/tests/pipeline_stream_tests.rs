@@ -1304,19 +1304,118 @@ fn validation_and_error_matrix() {
             expect_hr(b, E_INVALIDARG, "unknown/reserved discriminant");
         }
 
-        // Unsupported subobjects -> E_NOTIMPL.
+        // Unsupported shader-stage subobjects with non-empty bytecode -> E_NOTIMPL.
+        let dummy_bc = D3D12_SHADER_BYTECODE {
+            shader_bytecode: 0x1000usize as *const c_void,
+            byte_length: 16,
+        };
         for ty in [
             D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DS,
             D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_HS,
             D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS,
             D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS,
             D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS,
-            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SERIALIZED_ROOT_SIGNATURE,
+        ] {
+            let mut b = StreamBuilder::new();
+            b.push_subobject(ty, dummy_bc);
+            expect_hr(b, E_NOTIMPL, "unsupported non-empty shader stage");
+        }
+        // Null bytecode pointer with non-zero length -> E_INVALIDARG.
+        for ty in [
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DS,
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_HS,
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS,
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS,
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS,
+        ] {
+            let mut b = StreamBuilder::new();
+            b.push_subobject(
+                ty,
+                D3D12_SHADER_BYTECODE {
+                    shader_bytecode: std::ptr::null(),
+                    byte_length: 16,
+                },
+            );
+            expect_hr(b, E_INVALIDARG, "null shader bytecode with non-zero len");
+        }
+        // Standalone empty DS/HS/GS/AS/MS without VS/PS/CS -> E_INVALIDARG.
+        for ty in [
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DS,
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_HS,
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS,
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS,
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS,
         ] {
             let mut b = StreamBuilder::new();
             b.push_subobject(ty, D3D12_SHADER_BYTECODE::default());
-            expect_hr(b, E_NOTIMPL, "unsupported 16B align-8 subobject");
+            expect_hr(b, E_INVALIDARG, "standalone empty optional shader stage");
         }
+        // Empty DS/HS/GS/AS/MS inside a valid graphics stream are accepted.
+        let mut gfx_with_empty_stages = StreamBuilder::new();
+        let empty_rts = D3D12_RT_FORMAT_ARRAY {
+            rt_formats: [
+                DXGI_FORMAT_R8G8B8A8_UNORM,
+                DXGI_FORMAT_UNKNOWN,
+                DXGI_FORMAT_UNKNOWN,
+                DXGI_FORMAT_UNKNOWN,
+                DXGI_FORMAT_UNKNOWN,
+                DXGI_FORMAT_UNKNOWN,
+                DXGI_FORMAT_UNKNOWN,
+                DXGI_FORMAT_UNKNOWN,
+            ],
+            num_render_targets: 1,
+        };
+        gfx_with_empty_stages
+            .push_subobject(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, gfx_rs)
+            .push_subobject(
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS,
+                bytecode(TRI_VS_DXIL),
+            )
+            .push_subobject(
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS,
+                bytecode(TRI_PS_DXIL),
+            )
+            .push_subobject(
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DS,
+                D3D12_SHADER_BYTECODE::default(),
+            )
+            .push_subobject(
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_HS,
+                D3D12_SHADER_BYTECODE {
+                    shader_bytecode: 0x2000usize as *const c_void,
+                    byte_length: 0,
+                },
+            )
+            .push_subobject(
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS,
+                D3D12_SHADER_BYTECODE::default(),
+            )
+            .push_subobject(
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS,
+                empty_rts,
+            );
+        let d_empty_stages = gfx_with_empty_stages.desc();
+        let mut pso_empty_stages: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                f47(
+                    dev_ptr,
+                    &d_empty_stages,
+                    &IID_ID3D12PIPELINE_STATE,
+                    &mut pso_empty_stages,
+                )
+            },
+            S_OK
+        );
+        assert!(!pso_empty_stages.is_null());
+        unsafe { com_release(pso_empty_stages) };
+
+        let mut ser_rs = StreamBuilder::new();
+        ser_rs.push_subobject(
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SERIALIZED_ROOT_SIGNATURE,
+            D3D12_SHADER_BYTECODE::default(),
+        );
+        expect_hr(ser_rs, E_NOTIMPL, "SERIALIZED_ROOT_SIGNATURE");
         let mut so = StreamBuilder::new();
         so.push_subobject(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_STREAM_OUTPUT, [0u64; 4]);
         expect_hr(so, E_NOTIMPL, "STREAM_OUTPUT");
