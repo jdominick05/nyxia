@@ -156,6 +156,8 @@ pub struct DxbcContainer<'a> {
     pub shader_bytes: Option<&'a [u8]>,
     /// Whether a `DXIL` chunk (SM 6.x LLVM bitcode) is present.
     pub has_dxil: bool,
+    /// Whether a `PRIV` chunk (opaque private payload) is present.
+    pub has_priv: bool,
     /// Raw `DXIL` chunk bytes (SM 6.x program header + LLVM 3.7 bitcode) if present.
     pub dxil_bytes: Option<&'a [u8]>,
     /// Resource definition chunk (`RDEF`) if present.
@@ -188,6 +190,7 @@ pub fn parse_dxbc_container(bytes: &[u8]) -> Result<DxbcContainer<'_>, ShaderBri
         outputs: Vec::new(),
         shader_bytes: None,
         has_dxil: false,
+        has_priv: false,
         dxil_bytes: None,
         rdef_bytes: None,
     };
@@ -228,6 +231,7 @@ pub fn parse_dxbc_container(bytes: &[u8]) -> Result<DxbcContainer<'_>, ShaderBri
                 container.has_dxil = true;
                 container.dxil_bytes = Some(payload);
             }
+            b"PRIV" => container.has_priv = true,
             b"RDEF" => container.rdef_bytes = Some(payload),
             _ => {}
         }
