@@ -368,17 +368,17 @@ macro_rules! slot_fn {
 
 #[test]
 fn layout_keeps_public_prefix_and_maps_extension_slots() {
-    assert_eq!(size_of::<ID3D12GraphicsCommandListVtbl>(), 1120);
+    assert_eq!(size_of::<ID3D12GraphicsCommandListVtbl>(), 2048);
     assert_eq!(align_of::<ID3D12GraphicsCommandListVtbl>(), 8);
     assert_eq!(
         offset_of!(ID3D12GraphicsCommandListVtbl, xbox_discovery),
         480
     );
     assert_eq!(XBOX_CMDLIST_EXT_BASE_SLOT, 60);
-    assert_eq!(XBOX_CMDLIST_EXT_SLOT_COUNT, 80);
+    assert_eq!(XBOX_CMDLIST_EXT_SLOT_COUNT, 196);
     assert_eq!(
         size_of::<[XboxGraphicsCommandListExtensionFn; XBOX_CMDLIST_EXT_SLOT_COUNT]>(),
-        640
+        1568
     );
     let entry_size = size_of::<XboxGraphicsCommandListExtensionFn>();
     assert_eq!(entry_size, 8);
@@ -387,6 +387,9 @@ fn layout_keeps_public_prefix_and_maps_extension_slots() {
     assert_eq!(tail_offset + 72 * entry_size, 1056);
     assert_eq!(tail_offset + 79 * entry_size, 0x458);
     assert_eq!(139 * 8, 0x458);
+    assert_eq!(tail_offset + 80 * entry_size, 0x460);
+    assert_eq!(tail_offset + 195 * entry_size, 0x7F8);
+    assert_eq!(255 * 8, 0x7F8);
     assert_eq!(XBOX_CMDLIST_EXT_BASE_SLOT as usize + 71, 131);
     assert_eq!(XBOX_CMDLIST_EXT_BASE_SLOT as usize + 72, 132);
     assert_eq!(XBOX_CMDLIST_EXT_BASE_SLOT as usize + 79, 139);
@@ -490,7 +493,7 @@ fn layout_keeps_public_prefix_and_maps_extension_slots() {
     assert_eq!(unsafe { *vtbl.add(131) }, dvt.xbox_discovery[71] as usize);
     assert_eq!(unsafe { *vtbl.add(132) }, dvt.xbox_discovery[72] as usize);
     assert_eq!(unsafe { *vtbl.add(139) }, dvt.xbox_discovery[79] as usize);
-    for slot in 0..140 {
+    for slot in 0..256 {
         assert_ne!(
             unsafe { *vtbl.add(slot) },
             0,
@@ -765,7 +768,28 @@ fn discovery_tail_remains_bounded_e_notimpl_for_other_slots() {
             );
         }
     }
-    assert_eq!(other_slots, 77);
+    assert_eq!(other_slots, 193);
+
+    // Sampled extended tail slots 140, 142, 144, and 255 are distinct non-null traced E_NOTIMPL
+    // stubs that safely handle live, null, and bogus `this` pointers without dereferencing args.
+    let mut sampled_tail = std::collections::HashSet::new();
+    for slot in [140usize, 142, 144, 255] {
+        let raw = unsafe { *vtbl.add(slot) };
+        assert_ne!(raw, 0, "tail slot {slot} must be non-null");
+        assert!(
+            sampled_tail.insert(raw),
+            "tail slot {slot} must be pairwise distinct"
+        );
+        let f = slot_fn!(vtbl, slot, XboxGraphicsCommandListExtensionFn);
+        for this in [cl.as_void_ptr(), std::ptr::null_mut(), this_sentinel] {
+            assert_eq!(
+                unsafe { f(this, usize::MAX, usize::MAX - 1, 0x7FFF_FFFF_FFFF_FFFF) },
+                E_NOTIMPL
+            );
+            assert_eq!(unsafe { f(this, 0, 0, 0) }, E_NOTIMPL);
+        }
+    }
+    assert_eq!(sampled_tail.len(), 4);
 
     let slot131 = slot_fn!(vtbl, 131usize, XboxGraphicsCommandListExtensionFn);
     let slot132 = slot_fn!(vtbl, 132usize, XboxGraphicsCommandListExtensionFn);
