@@ -337,8 +337,46 @@ fn collect_uncovered_sgpr_insts(program: &ir::Program, uncovered: &[u8]) -> Vec<
             entry_sgprs.insert(val, c);
         }
     }
+    let mut phi_args: HashMap<Value, Vec<Value>> = HashMap::new();
+    for block in &program.blocks {
+        for phi in &block.phis {
+            phi_args.insert(phi.value, phi.args.clone());
+        }
+    }
+    let mut value_cache: HashMap<Value, bool> = HashMap::new();
+    let mut reaches_uncovered = |start: Value| -> bool {
+        if let Some(&cached) = value_cache.get(&start) {
+            return cached;
+        }
+        let mut visited = HashSet::new();
+        let mut worklist = vec![start];
+        let mut found = false;
+        while let Some(val) = worklist.pop() {
+            if !visited.insert(val) {
+                continue;
+            }
+            if entry_sgprs
+                .get(&val)
+                .is_some_and(|sgpr| uncovered_set.contains(sgpr))
+            {
+                found = true;
+                break;
+            }
+            if let Some(&cached) = value_cache.get(&val)
+                && cached
+            {
+                found = true;
+                break;
+            }
+            if let Some(args) = phi_args.get(&val) {
+                worklist.extend_from_slice(args);
+            }
+        }
+        value_cache.insert(start, found);
+        found
+    };
 
-    let check_op = |inst: &ir::Inst, op: Operand, labels: &mut Vec<String>| {
+    let mut check_op = |inst: &ir::Inst, op: Operand, labels: &mut Vec<String>| {
         if let Operand::Scalar { code, dwords } = op
             && code < FIRST_SPECIAL_SGPR
         {
@@ -347,9 +385,7 @@ fn collect_uncovered_sgpr_insts(program: &ir::Program, uncovered: &[u8]) -> Vec<
                 let c = code.saturating_add(d);
                 if c < FIRST_SPECIAL_SGPR
                     && let Some(val) = inst.read(Reg::S(c))
-                    && entry_sgprs
-                        .get(&val)
-                        .is_some_and(|sgpr| uncovered_set.contains(sgpr))
+                    && reaches_uncovered(val)
                 {
                     hits_uncovered = true;
                     break;
@@ -544,31 +580,47 @@ pub fn format_fssm_hdr_diag(
     write_opt_hex(&mut ud_off_str, hdr.user_data_off);
 
     let mut hdr_words = String::new();
-    let mut off = FSSM_HDR_WINDOW_START;
-    while off <= FSSM_HDR_WINDOW_END_INCLUSIVE {
-        let Some(end) = off.checked_add(4) else {
-            break;
-        };
-        if end > raw.len() {
-            break;
+    if hdr.code_off >= FSSM_HDR_WINDOW_START {
+        let hdr_limit = raw
+            .len()
+            .min(hdr.code_off)
+            .min(FSSM_HDR_WINDOW_END_INCLUSIVE + 4);
+        let mut off = FSSM_HDR_WINDOW_START;
+        while let Some(end) = off.checked_add(4) {
+            if end > hdr_limit {
+                break;
+            }
+            if !hdr_words.is_empty() {
+                hdr_words.push(',');
+            }
+            let _ = write!(hdr_words, "0x{:08x}", read_u32_le(raw, off));
+            off = end;
         }
-        if !hdr_words.is_empty() {
-            hdr_words.push(',');
-        }
-        let _ = write!(hdr_words, "0x{:08x}", read_u32_le(raw, off));
-        off += 4;
     }
 
     let mut ud_sample = String::new();
-    if let Some(ud_off) = hdr.user_data_off
+    if hdr.user_data_count > 0
+        && let Some(ud_off) = hdr.user_data_off
         && ud_off != FSSM_NO_USER_DATA_OFFSET
     {
+        let isa_start = hdr.code_off;
+        let isa_end = if hdr.code_end > hdr.code_off {
+            hdr.code_end
+        } else {
+            raw.len()
+        };
         let base = ud_off as usize;
         for i in 0..FSSM_UD_SAMPLE_MAX_DWORDS {
             let Some(pos) = base.checked_add(i * 4) else {
                 break;
             };
-            if pos.checked_add(4).is_none_or(|end| end > raw.len()) {
+            let Some(end) = pos.checked_add(4) else {
+                break;
+            };
+            if end > raw.len() {
+                break;
+            }
+            if pos < isa_end && end > isa_start {
                 break;
             }
             if !ud_sample.is_empty() {
@@ -1943,5 +1995,31 @@ mod tests {
 
         let rmw_insts = collect_uncovered_sgpr_insts_from_isa(&isa, &[7]).expect("decode rmw");
         assert_eq!(rmw_insts, vec!["s_addk_i32(s7)".to_string()]);
+    }
+
+    #[test]
+    fn collect_uncovered_sgpr_insts_resolves_phi_propagated_reads() {
+        // Diamond CFG where entry s0 flows untouched along one branch and is
+        // overwritten on the other, so the merge read sees a phi(1, entry s0):
+        // [0] s_cbranch_scc1 +2  -> [3]
+        // [1] s_mov_b32 s0, 1
+        // [2] s_branch +1        -> [4]
+        // [3] s_nop 0
+        // [4] s_add_u32 s3, s0, s0
+        // [5] s_endpgm
+        let words = [
+            0xBF85_0002u32,
+            0xBE80_0300 | 0x81,
+            0xBF82_0001u32,
+            S_NOP_0,
+            0x8000_0000 | (3 << 16),
+            S_ENDPGM,
+        ];
+        let mut isa = Vec::with_capacity(words.len() * 4);
+        for w in words {
+            isa.extend_from_slice(&w.to_le_bytes());
+        }
+        let insts = collect_uncovered_sgpr_insts_from_isa(&isa, &[0]).expect("decode phi cfg");
+        assert_eq!(insts, vec!["s_add_u32(s0)".to_string()]);
     }
 }

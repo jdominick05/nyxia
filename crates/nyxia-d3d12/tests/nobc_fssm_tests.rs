@@ -2911,20 +2911,25 @@ fn format_fssm_sgpr_diag_formats_all_fields_and_preserves_privacy() {
 
 #[test]
 fn format_fssm_hdr_diag_dumps_bounded_header_and_ud_sample() {
-    let ud_off = 0x108usize;
+    let code_off = 0x104usize;
+    let code_end = 0x10Cusize;
+    let ud_off = 0x10Cusize;
     let mut raw = vec![0u8; ud_off + 12 * 4];
-    raw[0xC0..0xC4].copy_from_slice(&0x100u32.to_le_bytes());
+    raw[0xC0..0xC4].copy_from_slice(&(code_off as u32).to_le_bytes());
     raw[0xC8..0xCC].copy_from_slice(&0x008u32.to_le_bytes());
-    raw[0xE8..0xEC].copy_from_slice(&0x108u32.to_le_bytes());
+    raw[0xE8..0xEC].copy_from_slice(&(code_end as u32).to_le_bytes());
     raw[0xF0..0xF4].copy_from_slice(&(ud_off as u32).to_le_bytes());
     raw[0xFC..0x100].copy_from_slice(&2u32.to_le_bytes());
     raw[0x100..0x104].copy_from_slice(&0xCAFE_BABEu32.to_le_bytes());
+    // Sentinel ISA words inside [code_off, code_end) must never leak.
+    raw[code_off..code_off + 4].copy_from_slice(&0xBADC_0DE1u32.to_le_bytes());
+    raw[code_off + 4..code_end].copy_from_slice(&0xBADC_0DE2u32.to_le_bytes());
     for i in 0..12u32 {
         let pos = ud_off + (i as usize) * 4;
         raw[pos..pos + 4].copy_from_slice(&(0x1000 + i).to_le_bytes());
     }
 
-    let hdr = FssmDiagHeader::from_raw(&raw, 7, 0x100, 0x108);
+    let hdr = FssmDiagHeader::from_raw(&raw, 7, code_off, code_end);
     assert_eq!(hdr.user_data_off, Some(ud_off as u32));
     assert_eq!(hdr.user_data_count, 2);
 
@@ -2937,17 +2942,18 @@ fn format_fssm_hdr_diag_dumps_bounded_header_and_ud_sample() {
     assert_diag_privacy_invariants(&line, "[nyxia-d3d12] fssm_hdr_diag ");
     assert!(line.contains("stage=compute "));
     assert!(line.contains("reason=NOBC FSSM stage requires unavailable metadata "));
-    assert!(line.contains("hdr={sec=7,code_off=0x100,code_end=0x108,ud_off=0x108,ud_cnt=2}"));
-    // 17 dwords from 0xC0..0x104 inclusive.
+    assert!(line.contains("hdr={sec=7,code_off=0x104,code_end=0x10c,ud_off=0x10c,ud_cnt=2}"));
+    // 17 dwords from 0xC0..0x104 inclusive because code_off >= 0x104.
     let hdr_start = line.find("hdr_c0_104=[").expect("hdr_c0_104") + "hdr_c0_104=[".len();
     let hdr_end = line[hdr_start..].find(']').expect("hdr close") + hdr_start;
     let hdr_items: Vec<&str> = line[hdr_start..hdr_end].split(',').collect();
     assert_eq!(hdr_items.len(), 17);
-    assert_eq!(hdr_items[0], "0x00000100");
-    assert_eq!(hdr_items[10], "0x00000108");
-    assert_eq!(hdr_items[12], "0x00000108");
+    assert_eq!(hdr_items[0], "0x00000104");
+    assert_eq!(hdr_items[10], "0x0000010c");
+    assert_eq!(hdr_items[12], "0x0000010c");
     assert_eq!(hdr_items[15], "0x00000002");
     assert_eq!(hdr_items[16], "0xcafebabe");
+    assert!(!line.contains("0xbadc0de1") && !line.contains("0xbadc0de2"));
 
     // ud_sample capped at 10 dwords even when 12 are available.
     let ud_start = line.find("ud_sample=[").expect("ud_sample") + "ud_sample=[".len();
@@ -2957,11 +2963,39 @@ fn format_fssm_hdr_diag_dumps_bounded_header_and_ud_sample() {
     assert_eq!(ud_items[0], "0x00001000");
     assert_eq!(ud_items[9], "0x00001009");
 
+    // code_off == 0x100 stops hdr_c0_104 at 0xFC (16 dwords) and excludes ISA sentinel at 0x100.
+    let mut raw_100 = raw.clone();
+    raw_100[0x100..0x104].copy_from_slice(&0xDEAD_C0DEu32.to_le_bytes());
+    let hdr_100 = FssmDiagHeader::from_raw(&raw_100, 7, 0x100, 0x10C);
+    let line_100 = format_fssm_hdr_diag(
+        Some(ShaderStage::Compute),
+        "NOBC FSSM stage requires unavailable metadata",
+        hdr_100,
+        &raw_100,
+    );
+    assert_diag_privacy_invariants(&line_100, "[nyxia-d3d12] fssm_hdr_diag ");
+    let h100_start = line_100.find("hdr_c0_104=[").expect("hdr_c0_104") + "hdr_c0_104=[".len();
+    let h100_end = line_100[h100_start..].find(']').expect("hdr close") + h100_start;
+    let h100_items: Vec<&str> = line_100[h100_start..h100_end].split(',').collect();
+    assert_eq!(h100_items.len(), 16);
+    assert!(!line_100.contains("0xdeadc0de"));
+
+    // code_off < 0xC0 yields empty hdr_c0_104.
+    let hdr_low = FssmDiagHeader::from_raw(&raw_100, 1, 0xB8, 0xC0);
+    let line_low = format_fssm_hdr_diag(
+        Some(ShaderStage::Fragment),
+        "FSSM code_off + code_size != code_end",
+        hdr_low,
+        &raw_100,
+    );
+    assert_diag_privacy_invariants(&line_low, "[nyxia-d3d12] fssm_hdr_diag ");
+    assert!(line_low.contains("hdr_c0_104=[] "));
+
     // Sentinel ud_off (0xDEAD_BEEF) yields empty ud_sample.
     let mut absent_raw = raw.clone();
     absent_raw[0xF0..0xF4].copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
     absent_raw[0xFC..0x100].copy_from_slice(&0u32.to_le_bytes());
-    let absent_hdr = FssmDiagHeader::from_raw(&absent_raw, 4, 0x100, 0x108);
+    let absent_hdr = FssmDiagHeader::from_raw(&absent_raw, 4, code_off, code_end);
     let absent_line = format_fssm_hdr_diag(
         None,
         "FSSM code_off + code_size != code_end",
@@ -2973,8 +3007,63 @@ fn format_fssm_hdr_diag_dumps_bounded_header_and_ud_sample() {
     assert!(absent_line.contains("ud_off=0xdeadbeef,ud_cnt=0"));
     assert!(absent_line.ends_with("ud_sample=[]"));
 
-    // Minimal 0xF0 header does not misread ISA bytes as user-data header fields.
-    let min_raw = build_fssm_image(&minimal_ps_isa(), 2);
+    // user_data_count == 0 yields empty ud_sample even with an in-bounds user_data_off.
+    let zero_cnt_hdr = FssmDiagHeader {
+        section_count: 4,
+        code_off,
+        code_end,
+        user_data_off: Some(ud_off as u32),
+        user_data_count: 0,
+    };
+    let zero_cnt_line = format_fssm_hdr_diag(
+        Some(ShaderStage::Compute),
+        "NOBC FSSM stage requires unavailable metadata",
+        zero_cnt_hdr,
+        &raw,
+    );
+    assert_diag_privacy_invariants(&zero_cnt_line, "[nyxia-d3d12] fssm_hdr_diag ");
+    assert!(zero_cnt_line.ends_with("ud_sample=[]"));
+
+    // user_data_off pointing into [code_off, code_end) yields empty ud_sample and no ISA bytes.
+    let isa_ud_hdr = FssmDiagHeader {
+        section_count: 4,
+        code_off,
+        code_end,
+        user_data_off: Some(code_off as u32),
+        user_data_count: 2,
+    };
+    let isa_ud_line = format_fssm_hdr_diag(
+        Some(ShaderStage::Compute),
+        "FSSM user-data table overlaps ISA section",
+        isa_ud_hdr,
+        &raw,
+    );
+    assert_diag_privacy_invariants(&isa_ud_line, "[nyxia-d3d12] fssm_hdr_diag ");
+    assert!(isa_ud_line.ends_with("ud_sample=[]"));
+    assert!(!isa_ud_line.contains("0xbadc0de1") && !isa_ud_line.contains("0xbadc0de2"));
+
+    // ud_sample starting just before code_off stops at the ISA boundary without leaking ISA words.
+    let pre_isa_ud_hdr = FssmDiagHeader {
+        section_count: 4,
+        code_off,
+        code_end,
+        user_data_off: Some(0x100),
+        user_data_count: 2,
+    };
+    let pre_isa_ud_line = format_fssm_hdr_diag(
+        Some(ShaderStage::Compute),
+        "FSSM user-data table overlaps ISA section",
+        pre_isa_ud_hdr,
+        &raw,
+    );
+    assert_diag_privacy_invariants(&pre_isa_ud_line, "[nyxia-d3d12] fssm_hdr_diag ");
+    assert!(pre_isa_ud_line.ends_with("ud_sample=[0xcafebabe]"));
+    assert!(!pre_isa_ud_line.contains("0xbadc0de1"));
+
+    // Minimal 0xF0 header stops hdr_c0_104 at 0xEC (12 dwords) and excludes ISA bytes at 0xF0+.
+    let mut min_raw = build_fssm_image(&minimal_ps_isa(), 2);
+    min_raw[FSSM_MIN_HEADER_BYTES..FSSM_MIN_HEADER_BYTES + 4]
+        .copy_from_slice(&0xDEAD_F00Du32.to_le_bytes());
     let min_hdr = FssmDiagHeader::from_raw(&min_raw, 2, FSSM_MIN_HEADER_BYTES, min_raw.len());
     assert_eq!(min_hdr.user_data_off, None);
     assert_eq!(min_hdr.user_data_count, 0);
@@ -2987,6 +3076,11 @@ fn format_fssm_hdr_diag_dumps_bounded_header_and_ud_sample() {
     assert_diag_privacy_invariants(&min_line, "[nyxia-d3d12] fssm_hdr_diag ");
     assert!(min_line.contains("ud_off=none,ud_cnt=0"));
     assert!(min_line.ends_with("ud_sample=[]"));
+    let min_start = min_line.find("hdr_c0_104=[").expect("hdr_c0_104") + "hdr_c0_104=[".len();
+    let min_end = min_line[min_start..].find(']').expect("hdr close") + min_start;
+    let min_items: Vec<&str> = min_line[min_start..min_end].split(',').collect();
+    assert_eq!(min_items.len(), 12);
+    assert!(!min_line.contains("0xdeadf00d"));
 }
 
 const FSSM_DIAG_CHILD_ENV: &str = "NYXIA_FSSM_DIAG_CHILD";
