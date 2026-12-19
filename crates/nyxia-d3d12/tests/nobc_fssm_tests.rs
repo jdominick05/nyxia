@@ -10,10 +10,12 @@ use gantry_host_api::pipeline::ShaderStage;
 use nyxia_d3d12::dxbc::parse_dxbc_container;
 use nyxia_d3d12::dxil_scan::{DxilScanOptions, DxilScanner};
 use nyxia_d3d12::nobc_fssm::{
-    FSSM_MAGIC, FSSM_MIN_HEADER_BYTES, FSSM_VERSION, MAX_FSSM_UNCOMPRESSED_BYTES, NOBC_MAGIC,
-    S_CODE_END, S_ENDPGM, XBCH_HEADER_BYTES, XBCH_MAGIC, XBCH_VERSION, compile_nobc_fssm_to_spirv,
-    has_xbch_tail, is_nobc_dxil, unpack_nobc_fssm, unpack_nobc_fssm_with_limit,
+    FSSM_MAGIC, FSSM_MIN_HEADER_BYTES, FSSM_VERSION, FssmUserDataEntry,
+    MAX_FSSM_UNCOMPRESSED_BYTES, NOBC_MAGIC, S_CODE_END, S_ENDPGM, XBCH_HEADER_BYTES, XBCH_MAGIC,
+    XBCH_VERSION, compile_nobc_fssm_to_spirv, has_xbch_tail, is_nobc_dxil, unpack_nobc_fssm,
+    unpack_nobc_fssm_with_limit,
 };
+use nyxia_d3d12::root_sig::{NyrsRootSignature, RootParamMeta};
 use nyxia_d3d12::shader::{SPIRV_MAGIC, ShaderBridgeError, ShaderCache};
 
 const fn vop1(op: u32, vdst: u32, src0: u32) -> u32 {
@@ -1068,4 +1070,393 @@ fn prim_mask_m0_exception_fails_closed_when_reused_or_non_vintrp_or_non_fragment
         ),
         "unexpected error for VS s_mov_b32 m0, s10: {err:?}"
     );
+}
+
+const fn s_mov_b32(sdst: u32, ssrc: u32) -> u32 {
+    0xBE80_0300 | (sdst << 16) | ssrc
+}
+
+const fn s_buffer_load_dword(sdata: u32, sbase: u32, offset: u32) -> [u32; 2] {
+    [
+        0xF400_0000 | (0x08 << 18) | (sdata << 6) | (sbase >> 1),
+        (125u32 << 25) | (offset & 0x001F_FFFF),
+    ]
+}
+
+const fn buffer_load_idxen(op: u32, vdata: u32, vaddr: u32, srsrc: u32, offset: u32) -> [u32; 2] {
+    [
+        0xE000_0000 | (op << 18) | (1 << 13) | (offset & 0xFFF),
+        (0x80u32 << 24) | ((srsrc >> 2) << 16) | (vdata << 8) | vaddr,
+    ]
+}
+
+fn build_fssm_image_with_user_data(
+    isa_words: &[u32],
+    section_count: u32,
+    user_data_off_override: Option<u32>,
+    user_data_count_override: Option<u32>,
+    user_data: &[FssmUserDataEntry],
+) -> Vec<u8> {
+    let isa = words_to_bytes(isa_words);
+    let code_off = 0x100usize;
+    let code_size = isa.len();
+    let code_end = code_off + code_size;
+    let table_off = code_end;
+    let table_bytes = user_data.len() * 20;
+    let total_len = table_off + table_bytes;
+    let mut raw = vec![0u8; total_len];
+    raw[0x00..0x04].copy_from_slice(&FSSM_MAGIC);
+    raw[0x04..0x08].copy_from_slice(&FSSM_VERSION.to_le_bytes());
+    raw[0x08..0x0C].copy_from_slice(&((total_len - 16) as u32).to_le_bytes());
+    raw[0x10..0x14].copy_from_slice(&section_count.to_le_bytes());
+    raw[0xC0..0xC4].copy_from_slice(&(code_off as u32).to_le_bytes());
+    raw[0xC8..0xCC].copy_from_slice(&(code_size as u32).to_le_bytes());
+    raw[0xE8..0xEC].copy_from_slice(&(code_end as u32).to_le_bytes());
+    let off_val = user_data_off_override.unwrap_or(if user_data.is_empty() {
+        0xDEAD_BEEF
+    } else {
+        table_off as u32
+    });
+    let cnt_val = user_data_count_override.unwrap_or(user_data.len() as u32);
+    raw[0xF0..0xF4].copy_from_slice(&off_val.to_le_bytes());
+    raw[0xFC..0x100].copy_from_slice(&cnt_val.to_le_bytes());
+    raw[code_off..code_end].copy_from_slice(&isa);
+    for (i, entry) in user_data.iter().enumerate() {
+        let base = table_off + i * 20;
+        raw[base..base + 4].copy_from_slice(&entry.param_index.to_le_bytes());
+        raw[base + 4..base + 8].copy_from_slice(&entry.dword_count.to_le_bytes());
+        raw[base + 8..base + 12].copy_from_slice(&entry.root_dword_offset.to_le_bytes());
+        raw[base + 12..base + 16].copy_from_slice(&entry.sgpr_start.to_le_bytes());
+        raw[base + 16..base + 20].copy_from_slice(&entry.flags.to_le_bytes());
+    }
+    raw
+}
+
+fn wrap_fssm_in_nobc_dxil(stage_kind: u16, fssm: &[u8]) -> Vec<u8> {
+    let comp = zlib_compress(fssm);
+    let mut pre = b"XDAT\x00\x00\x00\x00".to_vec();
+    pre.extend_from_slice(&build_xbch_envelope(XBCH_VERSION, &comp, fssm.len() as u32));
+    build_pre_bitcode_nobc_dxil_chunk(stage_kind, 6, 0, &pre)
+}
+
+fn descriptor_vs_isa() -> Vec<u32> {
+    // Reconstruct a 4-dword V# in s[0:3] from user SGPR pair s[8:9],
+    // load scalar + indexed vertex data, and export pos0 + param0.
+    let mut words = vec![
+        s_mov_b32(0, 8),        // s_mov_b32 s0, s8
+        sop2(0x10, 1, 9, 0xFF), // s_or_b32 s1, s9, 0x10000
+        0x0001_0000,            // literal 0x10000
+        s_mov_b32(2, 0xC1),     // s_mov_b32 s2, -1
+        s_mov_b32(3, 0xFF),     // s_mov_b32 s3, 0x11014fac
+        0x1101_4FAC,            // literal V# word 3
+    ];
+    words.extend_from_slice(&s_buffer_load_dword(4, 0, 0));
+    words.extend_from_slice(&buffer_load_idxen(0x0F, 1, 0, 0, 0)); // buffer_load_dwordx3 v[1:3], v0, s[0:3], 0 idxen
+    words.push(vop1(1, 4, 4)); // v_mov_b32 v4, s4
+    words.extend_from_slice(&exp_inst(12, 0xF, 1, 2, 3, 4, false, true, false));
+    words.extend_from_slice(&exp_inst(32, 0xF, 1, 2, 3, 4, false, false, false));
+    words.push(S_ENDPGM);
+    words.push(S_CODE_END);
+    words
+}
+
+#[test]
+fn vertex_shader_with_fssm_user_data_table_compiles_for_none_and_root_sig() {
+    let vs_isg = build_sig1_chunk(&[("SV_VertexID", 0, 6, 1, 0, 0x1)]);
+    let vs_osg = build_sig1_chunk(&[
+        ("SV_Position", 0, 1, 3, 0, 0xF),
+        ("TEXCOORD", 0, 0, 3, 1, 0xF),
+    ]);
+    let entry = FssmUserDataEntry {
+        param_index: 0,
+        dword_count: 2,
+        root_dword_offset: 0,
+        sgpr_start: 8,
+        flags: 0,
+    };
+    let fssm = build_fssm_image_with_user_data(&descriptor_vs_isa(), 4, None, None, &[entry]);
+    let vs_dxil = wrap_fssm_in_nobc_dxil(1, &fssm);
+    let vs_dxbc =
+        build_dxbc_container(&[(b"ISG1", &vs_isg), (b"OSG1", &vs_osg), (b"DXIL", &vs_dxil)]);
+    let vs_container = parse_dxbc_container(&vs_dxbc).expect("parse VS DXBC");
+
+    let unpacked = unpack_nobc_fssm(&vs_dxil).expect("unpack VS with user-data table");
+    assert_eq!(unpacked.user_data, vec![entry]);
+
+    // 1. Offline scanner path (`root_sig = None`).
+    let spv_none = compile_nobc_fssm_to_spirv(&vs_container, &vs_dxil, ShaderStage::Vertex, None)
+        .expect("compile stripped VS with root_sig = None");
+    assert_eq!(spv_none[0], SPIRV_MAGIC);
+    assert_eq!(
+        validate_with_spirv_val(&spv_none),
+        None,
+        "VS user_data (root_sig=None) spirv-val"
+    );
+
+    // 2. Runtime path (`root_sig = Some(Srv)`).
+    let srv_root_sig = NyrsRootSignature {
+        parameters: vec![RootParamMeta::Srv {
+            shader_register: 0,
+            register_space: 0,
+        }],
+        static_samplers: Vec::new(),
+    };
+    let spv_srv = compile_nobc_fssm_to_spirv(
+        &vs_container,
+        &vs_dxil,
+        ShaderStage::Vertex,
+        Some(&srv_root_sig),
+    )
+    .expect("compile stripped VS with SRV root signature");
+    assert_eq!(spv_srv[0], SPIRV_MAGIC);
+    assert_eq!(
+        validate_with_spirv_val(&spv_srv),
+        None,
+        "VS user_data (root_sig=Srv) spirv-val"
+    );
+
+    // 3. Runtime path (`root_sig = Some(Constants)` with non-zero root_dword_offset).
+    let const_entry = FssmUserDataEntry {
+        param_index: 0,
+        dword_count: 2,
+        root_dword_offset: 2,
+        sgpr_start: 8,
+        flags: 0,
+    };
+    let const_fssm =
+        build_fssm_image_with_user_data(&descriptor_vs_isa(), 4, None, None, &[const_entry]);
+    let const_dxil = wrap_fssm_in_nobc_dxil(1, &const_fssm);
+    let const_dxbc = build_dxbc_container(&[
+        (b"ISG1", &vs_isg),
+        (b"OSG1", &vs_osg),
+        (b"DXIL", &const_dxil),
+    ]);
+    let const_container = parse_dxbc_container(&const_dxbc).unwrap();
+    let const_root_sig = NyrsRootSignature {
+        parameters: vec![RootParamMeta::Constants {
+            shader_register: 0,
+            register_space: 0,
+            dword_count: 4,
+        }],
+        static_samplers: Vec::new(),
+    };
+    let spv_const = compile_nobc_fssm_to_spirv(
+        &const_container,
+        &const_dxil,
+        ShaderStage::Vertex,
+        Some(&const_root_sig),
+    )
+    .expect("compile stripped VS with Constants root signature");
+    assert_eq!(spv_const[0], SPIRV_MAGIC);
+    assert_eq!(
+        validate_with_spirv_val(&spv_const),
+        None,
+        "VS user_data (root_sig=Constants) spirv-val"
+    );
+}
+
+#[test]
+fn fssm_user_data_table_fails_closed_on_missing_partial_malformed_and_mismatched_roots() {
+    let vs_isg = build_sig1_chunk(&[("SV_VertexID", 0, 6, 1, 0, 0x1)]);
+    let vs_osg = build_sig1_chunk(&[
+        ("SV_Position", 0, 1, 3, 0, 0xF),
+        ("TEXCOORD", 0, 0, 3, 1, 0xF),
+    ]);
+    let isa = descriptor_vs_isa();
+
+    // 1. Missing user-data table (`0xDEAD_BEEF`, count 0) -> Unsupported.
+    let no_tbl_dxil = wrap_fssm_in_nobc_dxil(
+        1,
+        &build_fssm_image_with_user_data(&isa, 4, None, None, &[]),
+    );
+    let no_tbl_dxbc = build_dxbc_container(&[
+        (b"ISG1", &vs_isg),
+        (b"OSG1", &vs_osg),
+        (b"DXIL", &no_tbl_dxil),
+    ]);
+    let no_tbl_container = parse_dxbc_container(&no_tbl_dxbc).unwrap();
+    assert!(matches!(
+        compile_nobc_fssm_to_spirv(&no_tbl_container, &no_tbl_dxil, ShaderStage::Vertex, None),
+        Err(ShaderBridgeError::Unsupported(
+            "NOBC FSSM user SGPR binding layout unavailable"
+        ))
+    ));
+
+    // 2. Partial coverage (covers only s8, not s9) -> Unsupported.
+    let partial_entry = FssmUserDataEntry {
+        param_index: 0,
+        dword_count: 1,
+        root_dword_offset: 0,
+        sgpr_start: 8,
+        flags: 0,
+    };
+    let partial_dxil = wrap_fssm_in_nobc_dxil(
+        1,
+        &build_fssm_image_with_user_data(&isa, 4, None, None, &[partial_entry]),
+    );
+    let partial_dxbc = build_dxbc_container(&[
+        (b"ISG1", &vs_isg),
+        (b"OSG1", &vs_osg),
+        (b"DXIL", &partial_dxil),
+    ]);
+    let partial_container = parse_dxbc_container(&partial_dxbc).unwrap();
+    assert!(matches!(
+        compile_nobc_fssm_to_spirv(&partial_container, &partial_dxil, ShaderStage::Vertex, None),
+        Err(ShaderBridgeError::Unsupported(
+            "NOBC FSSM user SGPR binding layout unavailable"
+        ))
+    ));
+
+    // 3. Malformed tables -> Malformed.
+    let bad_sentinel_dxil = wrap_fssm_in_nobc_dxil(
+        1,
+        &build_fssm_image_with_user_data(&isa, 4, Some(0xDEAD_BEEF), Some(1), &[]),
+    );
+    assert!(matches!(
+        unpack_nobc_fssm(&bad_sentinel_dxil),
+        Err(ShaderBridgeError::Malformed(_))
+    ));
+
+    let oob_off_dxil = wrap_fssm_in_nobc_dxil(
+        1,
+        &build_fssm_image_with_user_data(&isa, 4, Some(0x4000), Some(1), &[]),
+    );
+    assert!(matches!(
+        unpack_nobc_fssm(&oob_off_dxil),
+        Err(ShaderBridgeError::Malformed(_))
+    ));
+
+    let overlap_dxil = wrap_fssm_in_nobc_dxil(
+        1,
+        &build_fssm_image_with_user_data(
+            &isa,
+            4,
+            None,
+            None,
+            &[
+                FssmUserDataEntry {
+                    param_index: 0,
+                    dword_count: 2,
+                    root_dword_offset: 0,
+                    sgpr_start: 8,
+                    flags: 0,
+                },
+                FssmUserDataEntry {
+                    param_index: 1,
+                    dword_count: 2,
+                    root_dword_offset: 0,
+                    sgpr_start: 9,
+                    flags: 0,
+                },
+            ],
+        ),
+    );
+    assert!(matches!(
+        unpack_nobc_fssm(&overlap_dxil),
+        Err(ShaderBridgeError::Malformed(_))
+    ));
+
+    // 4. Valid table vs out-of-range or mismatched `root_sig` -> Unsupported.
+    let valid_entry = FssmUserDataEntry {
+        param_index: 0,
+        dword_count: 2,
+        root_dword_offset: 0,
+        sgpr_start: 8,
+        flags: 0,
+    };
+    let valid_dxil = wrap_fssm_in_nobc_dxil(
+        1,
+        &build_fssm_image_with_user_data(&isa, 4, None, None, &[valid_entry]),
+    );
+    let valid_dxbc = build_dxbc_container(&[
+        (b"ISG1", &vs_isg),
+        (b"OSG1", &vs_osg),
+        (b"DXIL", &valid_dxil),
+    ]);
+    let valid_container = parse_dxbc_container(&valid_dxbc).unwrap();
+
+    let empty_rs = NyrsRootSignature::default();
+    assert!(matches!(
+        compile_nobc_fssm_to_spirv(
+            &valid_container,
+            &valid_dxil,
+            ShaderStage::Vertex,
+            Some(&empty_rs),
+        ),
+        Err(ShaderBridgeError::Unsupported(
+            "NOBC FSSM user SGPR binding layout unavailable"
+        ))
+    ));
+
+    let mismatched_rs = NyrsRootSignature {
+        parameters: vec![RootParamMeta::ResourceHeap],
+        static_samplers: Vec::new(),
+    };
+    assert!(matches!(
+        compile_nobc_fssm_to_spirv(
+            &valid_container,
+            &valid_dxil,
+            ShaderStage::Vertex,
+            Some(&mismatched_rs),
+        ),
+        Err(ShaderBridgeError::Unsupported(
+            "NOBC FSSM user SGPR binding layout unavailable"
+        ))
+    ));
+
+    let short_const_rs = NyrsRootSignature {
+        parameters: vec![RootParamMeta::Constants {
+            shader_register: 0,
+            register_space: 0,
+            dword_count: 1,
+        }],
+        static_samplers: Vec::new(),
+    };
+    assert!(matches!(
+        compile_nobc_fssm_to_spirv(
+            &valid_container,
+            &valid_dxil,
+            ShaderStage::Vertex,
+            Some(&short_const_rs),
+        ),
+        Err(ShaderBridgeError::Unsupported(
+            "NOBC FSSM user SGPR binding layout unavailable"
+        ))
+    ));
+
+    let nonzero_srv_entry = FssmUserDataEntry {
+        param_index: 0,
+        dword_count: 2,
+        root_dword_offset: 1,
+        sgpr_start: 8,
+        flags: 0,
+    };
+    let nonzero_srv_dxil = wrap_fssm_in_nobc_dxil(
+        1,
+        &build_fssm_image_with_user_data(&isa, 4, None, None, &[nonzero_srv_entry]),
+    );
+    let nonzero_srv_dxbc = build_dxbc_container(&[
+        (b"ISG1", &vs_isg),
+        (b"OSG1", &vs_osg),
+        (b"DXIL", &nonzero_srv_dxil),
+    ]);
+    let nonzero_srv_container = parse_dxbc_container(&nonzero_srv_dxbc).unwrap();
+    let srv_rs = NyrsRootSignature {
+        parameters: vec![RootParamMeta::Srv {
+            shader_register: 0,
+            register_space: 0,
+        }],
+        static_samplers: Vec::new(),
+    };
+    assert!(matches!(
+        compile_nobc_fssm_to_spirv(
+            &nonzero_srv_container,
+            &nonzero_srv_dxil,
+            ShaderStage::Vertex,
+            Some(&srv_rs),
+        ),
+        Err(ShaderBridgeError::Unsupported(
+            "NOBC FSSM user SGPR binding layout unavailable"
+        ))
+    ));
 }

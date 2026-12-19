@@ -25,6 +25,10 @@
 //!   - `+0xC0`: `code_off` (`u32` LE, `>= 0xF0`, 4-byte aligned)
 //!   - `+0xC8`: `code_size` (`u32` LE, `> 0`, 4-byte aligned)
 //!   - `+0xE8`: `code_end` (`u32` LE, `== code_off + code_size`, `<= raw.len()`)
+//!   - Optional user-data SGPR table (when `code_off >= 0x100 && raw.len() >= 0x100`):
+//!     - `+0xF0`: `user_data_off` (`u32` LE; `0xDEAD_BEEF` means absent)
+//!     - `+0xFC`: `user_data_count` (`u32` LE; `0` means absent)
+//!     - Each 20-byte entry: `[param_index, dword_count, root_dword_offset, sgpr_start, flags]`
 //! - `&raw[code_off..code_end]` holds raw AMD RDNA2 / GFX10.3 machine code dwords,
 //!   typically terminated by `s_endpgm` (`0xBF81_0000`) and optional trailing
 //!   `s_code_end` (`0xBF9F_0000`) padding.
@@ -38,12 +42,13 @@ use gfx10_spv::gfx10::{self, Fields, Operand};
 use gfx10_spv::io::{Barycentric, Input, Io};
 use gfx10_spv::ir::{self, Reg, Value};
 use gfx10_spv::spirv::{
-    ParamWidths, RootBlock, VertexOptions, emit_fragment_root_with, emit_vertex_root_with,
+    HeapKind, ParamWidths, RootBlock, RootShape, SgprBinding, VertexOptions,
+    emit_fragment_root_with, emit_vertex_root_with,
 };
 
 use crate::dxbc::DxbcContainer;
 use crate::dxil::parse_dxil_program_header_raw;
-use crate::root_sig::NyrsRootSignature;
+use crate::root_sig::{NyrsRootSignature, RootParamMeta};
 use crate::shader::ShaderBridgeError;
 
 /// 4-byte sentinel indicating stripped DXIL bitcode (`b"NOBC"`).
@@ -66,6 +71,22 @@ pub const FSSM_VERSION: u32 = 0x101;
 
 /// Minimum `FSSM` header size required to cover `code_end` at `+0xE8..+0xEC`.
 pub const FSSM_MIN_HEADER_BYTES: usize = 0xF0;
+
+/// Extended `FSSM` header size required to cover the optional user-data table
+/// offset (`+0xF0`) and count (`+0xFC`).
+const FSSM_USER_DATA_HEADER_BYTES: usize = 0x100;
+
+/// Sentinel stored at `+0xF0` when no `FSSM` user-data table is present.
+const FSSM_NO_USER_DATA_OFFSET: u32 = 0xDEAD_BEEF;
+
+/// Byte stride of each entry in the `FSSM` v0x101 user-data table.
+const FSSM_USER_DATA_ENTRY_BYTES: usize = 20;
+
+/// Maximum accepted number of entries in an `FSSM` user-data table.
+const MAX_FSSM_USER_DATA_ENTRIES: usize = 64;
+
+/// Maximum accepted `root_dword_offset + dword_count` per user-data entry.
+const MAX_FSSM_ROOT_DWORDS: u32 = 64;
 
 /// Strict upper bound on decompressed `FSSM` payload size (16 MiB).
 pub const MAX_FSSM_UNCOMPRESSED_BYTES: usize = 16 * 1024 * 1024;
@@ -94,6 +115,21 @@ const FSSM_CODE_PREAMBLE_BYTES: usize = 0x28;
 /// Upper 16-bit tag identifying each 12-byte metadata record in the preamble.
 const FSSM_PREAMBLE_RECORD_TAG: u32 = 0xD580;
 
+/// One entry from the optional `FSSM` v0x101 user-data SGPR table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FssmUserDataEntry {
+    /// Root parameter index associated with this SGPR range.
+    pub param_index: u32,
+    /// Number of consecutive 32-bit dwords / SGPRs mapped by this entry.
+    pub dword_count: u32,
+    /// Starting dword offset within the root parameter payload.
+    pub root_dword_offset: u32,
+    /// First hardware user-data SGPR index (`s<sgpr_start>`).
+    pub sgpr_start: u32,
+    /// Entry flags word from the `FSSM` table.
+    pub flags: u32,
+}
+
 /// Decoded `FSSM` metadata and trimmed GFX10.3 ISA extracted from a stripped
 /// `NOBC` -> `XBCH` v3 -> `zlib` -> `FSSM` v0x101 `DXIL` chunk.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -114,6 +150,8 @@ pub struct UnpackedFssm {
     pub code_size: usize,
     /// End offset of the ISA section within `raw` (`+0xE8`).
     pub code_end: usize,
+    /// Optional user-data SGPR binding entries parsed from `+0xF0` / `+0xFC`.
+    pub user_data: Vec<FssmUserDataEntry>,
     /// Raw decompressed `FSSM` bytes.
     pub raw: Vec<u8>,
     /// Extracted GFX10.3 machine code with trailing `s_code_end` padding stripped.
@@ -203,6 +241,7 @@ pub fn unpack_nobc_fssm_with_limit(
         code_off: parsed.code_off,
         code_size: parsed.code_size,
         code_end: parsed.code_end,
+        user_data: parsed.user_data,
         isa: parsed.isa,
         raw,
     })
@@ -283,6 +322,7 @@ struct ParsedFssmHeader {
     code_off: usize,
     code_size: usize,
     code_end: usize,
+    user_data: Vec<FssmUserDataEntry>,
     isa: Vec<u8>,
 }
 
@@ -341,6 +381,7 @@ fn parse_fssm_image(raw: &[u8]) -> Result<ParsedFssmHeader, ShaderBridgeError> {
         ));
     }
     let isa = strip_fssm_code_preamble(trimmed);
+    let user_data = parse_fssm_user_data(raw, code_off, code_end)?;
 
     Ok(ParsedFssmHeader {
         version,
@@ -349,8 +390,114 @@ fn parse_fssm_image(raw: &[u8]) -> Result<ParsedFssmHeader, ShaderBridgeError> {
         code_off,
         code_size,
         code_end,
+        user_data,
         isa: isa.to_vec(),
     })
+}
+
+fn parse_fssm_user_data(
+    raw: &[u8],
+    code_off: usize,
+    code_end: usize,
+) -> Result<Vec<FssmUserDataEntry>, ShaderBridgeError> {
+    // Minimal synthetic headers stop at 0xF0 with ISA immediately following,
+    // so only inspect +0xF0/+0xFC when the code section starts at or after 0x100.
+    if code_off < FSSM_USER_DATA_HEADER_BYTES || raw.len() < FSSM_USER_DATA_HEADER_BYTES {
+        return Ok(Vec::new());
+    }
+
+    let user_data_off = read_u32_le(raw, 0xF0);
+    let user_data_count = read_u32_le(raw, 0xFC);
+
+    if user_data_off == FSSM_NO_USER_DATA_OFFSET {
+        if user_data_count != 0 {
+            return Err(ShaderBridgeError::Malformed(
+                "FSSM user-data table count non-zero with absent offset sentinel",
+            ));
+        }
+        return Ok(Vec::new());
+    }
+    if user_data_count == 0 {
+        return Ok(Vec::new());
+    }
+
+    let count = user_data_count as usize;
+    if count > MAX_FSSM_USER_DATA_ENTRIES {
+        return Err(ShaderBridgeError::Malformed(
+            "FSSM user-data table entry count exceeds cap",
+        ));
+    }
+    let table_off = user_data_off as usize;
+    if table_off < FSSM_USER_DATA_HEADER_BYTES {
+        return Err(ShaderBridgeError::Malformed(
+            "FSSM user-data table overlaps header",
+        ));
+    }
+    let table_bytes =
+        count
+            .checked_mul(FSSM_USER_DATA_ENTRY_BYTES)
+            .ok_or(ShaderBridgeError::Malformed(
+                "FSSM user-data table size overflow",
+            ))?;
+    let table_end = table_off
+        .checked_add(table_bytes)
+        .ok_or(ShaderBridgeError::Malformed(
+            "FSSM user-data table end overflow",
+        ))?;
+    if table_end > raw.len() {
+        return Err(ShaderBridgeError::Malformed(
+            "FSSM user-data table out of bounds",
+        ));
+    }
+    if table_off < code_end && table_end > code_off {
+        return Err(ShaderBridgeError::Malformed(
+            "FSSM user-data table overlaps ISA section",
+        ));
+    }
+
+    let mut entries = Vec::with_capacity(count);
+    let mut sgpr_used = [false; FIRST_SPECIAL_SGPR as usize];
+    for i in 0..count {
+        let off = table_off + i * FSSM_USER_DATA_ENTRY_BYTES;
+        let entry = FssmUserDataEntry {
+            param_index: read_u32_le(raw, off),
+            dword_count: read_u32_le(raw, off + 4),
+            root_dword_offset: read_u32_le(raw, off + 8),
+            sgpr_start: read_u32_le(raw, off + 12),
+            flags: read_u32_le(raw, off + 16),
+        };
+        if entry.dword_count == 0 {
+            return Err(ShaderBridgeError::Malformed(
+                "FSSM user-data entry has zero dword_count",
+            ));
+        }
+        let sgpr_end = entry
+            .sgpr_start
+            .checked_add(entry.dword_count)
+            .filter(|&end| end <= u32::from(FIRST_SPECIAL_SGPR))
+            .ok_or(ShaderBridgeError::Malformed(
+                "FSSM user-data SGPR range out of bounds",
+            ))?;
+        entry
+            .root_dword_offset
+            .checked_add(entry.dword_count)
+            .filter(|&end| end <= MAX_FSSM_ROOT_DWORDS)
+            .ok_or(ShaderBridgeError::Malformed(
+                "FSSM user-data root dword range out of bounds",
+            ))?;
+        for sgpr in entry.sgpr_start..sgpr_end {
+            let slot = &mut sgpr_used[sgpr as usize];
+            if *slot {
+                return Err(ShaderBridgeError::Malformed(
+                    "FSSM user-data entries have overlapping SGPRs",
+                ));
+            }
+            *slot = true;
+        }
+        entries.push(entry);
+    }
+
+    Ok(entries)
 }
 
 fn strip_fssm_code_preamble(code: &[u8]) -> &[u8] {
@@ -401,7 +548,7 @@ pub fn compile_nobc_fssm_to_spirv(
     container: &DxbcContainer<'_>,
     dxil_bytes: &[u8],
     expected_stage: ShaderStage,
-    _root_sig: Option<&NyrsRootSignature>,
+    root_sig: Option<&NyrsRootSignature>,
 ) -> Result<Vec<u32>, ShaderBridgeError> {
     let unpacked = unpack_nobc_fssm(dxil_bytes)?;
     match unpacked.stage {
@@ -431,11 +578,8 @@ pub fn compile_nobc_fssm_to_spirv(
 
     let (real_vgpr_reads, real_sgpr_reads, prim_mask_m0_inits) =
         collect_real_source_reads(&program, expected_stage);
-    if !real_sgpr_reads.is_empty() {
-        return Err(ShaderBridgeError::Unsupported(
-            "NOBC FSSM user SGPR binding layout unavailable",
-        ));
-    }
+    let (root_block, bindings) =
+        build_root_layout_and_bindings(&real_sgpr_reads, &unpacked.user_data, root_sig)?;
 
     // `gfx10-spv` ignores `m0` when lowering `v_interp_*`, yet rejects
     // `s_mov_b32 m0, s<N>` when `s<N>` has no root-block binding. Once analysis
@@ -465,8 +609,6 @@ pub fn compile_nobc_fssm_to_spirv(
         initialized_sgprs: None,
     };
 
-    let root_block = RootBlock::layout(&[], false)?;
-    let bindings: &[(u8, gfx10_spv::spirv::SgprBinding)] = &[];
     let widths = ParamWidths::default();
 
     let module = match expected_stage {
@@ -474,17 +616,132 @@ pub fn compile_nobc_fssm_to_spirv(
             &program,
             &io,
             &root_block,
-            bindings,
+            &bindings,
             VertexOptions::default(),
             &widths,
         )?,
         ShaderStage::Fragment => {
-            emit_fragment_root_with(&program, &io, &root_block, bindings, &widths)?
+            emit_fragment_root_with(&program, &io, &root_block, &bindings, &widths)?
         }
         _ => unreachable!("guarded above"),
     };
 
     Ok(module.words)
+}
+
+fn build_root_layout_and_bindings(
+    real_sgpr_reads: &BTreeSet<u8>,
+    user_data: &[FssmUserDataEntry],
+    root_sig: Option<&NyrsRootSignature>,
+) -> Result<(RootBlock, Vec<(u8, SgprBinding)>), ShaderBridgeError> {
+    const UNSUPPORTED_MSG: &str = "NOBC FSSM user SGPR binding layout unavailable";
+
+    if real_sgpr_reads.is_empty() {
+        return Ok((RootBlock::layout(&[], false)?, Vec::new()));
+    }
+    if user_data.is_empty() {
+        return Err(ShaderBridgeError::Unsupported(UNSUPPORTED_MSG));
+    }
+
+    let mut covered = [false; FIRST_SPECIAL_SGPR as usize];
+    for entry in user_data {
+        let end = entry.sgpr_start + entry.dword_count;
+        for sgpr in entry.sgpr_start..end {
+            covered[sgpr as usize] = true;
+        }
+    }
+    if real_sgpr_reads.iter().any(|&sgpr| !covered[sgpr as usize]) {
+        return Err(ShaderBridgeError::Unsupported(UNSUPPORTED_MSG));
+    }
+
+    if let Some(rs) = root_sig {
+        let mut shapes = Vec::with_capacity(rs.parameters.len());
+        for param in &rs.parameters {
+            let shape = match param {
+                RootParamMeta::Constants { dword_count, .. } => {
+                    if *dword_count == 0 {
+                        return Err(ShaderBridgeError::Unsupported(UNSUPPORTED_MSG));
+                    }
+                    RootShape::Constants(*dword_count)
+                }
+                RootParamMeta::Cbv { .. }
+                | RootParamMeta::Srv { .. }
+                | RootParamMeta::Uav { .. } => RootShape::Descriptor,
+                RootParamMeta::Table { ranges, .. } => {
+                    if ranges.is_empty() {
+                        return Err(ShaderBridgeError::Unsupported(UNSUPPORTED_MSG));
+                    }
+                    RootShape::Table(ranges.len() as u32)
+                }
+                RootParamMeta::ResourceHeap => RootShape::Heap(HeapKind::Resource),
+                RootParamMeta::SamplerHeap => RootShape::Heap(HeapKind::Sampler),
+            };
+            shapes.push(shape);
+        }
+        let root_block = RootBlock::layout(&shapes, !rs.static_samplers.is_empty())?;
+        let mut bindings = Vec::new();
+        for entry in user_data {
+            let Some(param) = rs.parameters.get(entry.param_index as usize) else {
+                return Err(ShaderBridgeError::Unsupported(UNSUPPORTED_MSG));
+            };
+            let field = entry.param_index as usize;
+            match param {
+                RootParamMeta::Constants { dword_count, .. }
+                    if entry
+                        .root_dword_offset
+                        .checked_add(entry.dword_count)
+                        .is_some_and(|end| end <= *dword_count) =>
+                {
+                    for i in 0..entry.dword_count {
+                        bindings.push((
+                            (entry.sgpr_start + i) as u8,
+                            SgprBinding::Constant {
+                                field,
+                                dword: entry.root_dword_offset + i,
+                            },
+                        ));
+                    }
+                }
+                RootParamMeta::Cbv { .. }
+                | RootParamMeta::Srv { .. }
+                | RootParamMeta::Uav { .. }
+                    if entry.root_dword_offset == 0
+                        && (entry.dword_count == 2 || entry.dword_count == 4) =>
+                {
+                    for i in 0..entry.dword_count {
+                        bindings.push((
+                            (entry.sgpr_start + i) as u8,
+                            SgprBinding::Descriptor { field, dword: i },
+                        ));
+                    }
+                }
+                _ => {
+                    return Err(ShaderBridgeError::Unsupported(UNSUPPORTED_MSG));
+                }
+            }
+        }
+        Ok((root_block, bindings))
+    } else {
+        // Offline scanner path without a root signature: give each user-data
+        // entry its own push-constant field so distinct `param_index` values
+        // can never collide on `root_dword_offset`.
+        let mut shapes = Vec::with_capacity(user_data.len());
+        let mut bindings = Vec::new();
+        for (entry_idx, entry) in user_data.iter().enumerate() {
+            shapes.push(RootShape::Constants(entry.dword_count));
+            for i in 0..entry.dword_count {
+                bindings.push((
+                    (entry.sgpr_start + i) as u8,
+                    SgprBinding::Constant {
+                        field: entry_idx,
+                        dword: i,
+                    },
+                ));
+            }
+        }
+        let root_block = RootBlock::layout(&shapes, false)?;
+        Ok((root_block, bindings))
+    }
 }
 
 fn validate_stage_exports(
@@ -648,7 +905,15 @@ fn collect_real_source_reads(
     // SGPR and the prolog copies it into `m0` solely for `v_interp_*`.
     let m0_only_for_vintrp = stage == ShaderStage::Fragment
         && !program.blocks.iter().flat_map(|b| &b.insts).any(|inst| {
-            inst.read(Reg::S(M0_SGPR)).is_some() && !matches!(inst.fields, Fields::Vintrp { .. })
+            inst.read(Reg::S(M0_SGPR)).is_some()
+                && !matches!(inst.fields, Fields::Vintrp { .. })
+                && !matches!(
+                    (&inst.fields, inst.name()),
+                    (
+                        Fields::Valu(_),
+                        "v_interp_p1ll_f16" | "v_interp_p1lv_f16" | "v_interp_p2_f16"
+                    )
+                )
         });
 
     let mut entry_vgprs: HashMap<Value, u8> = HashMap::new();
