@@ -13,9 +13,9 @@ use nyxia_d3d12::root_sig::RootParamMeta;
 use nyxia_d3d12::shader::ShaderBridgeError;
 
 const ALL_SUPPORTED_DXOPS: &[u32] = &[
-    4, 5, 6, 7, 12, 13, 21, 22, 23, 24, 25, 27, 28, 35, 36, 37, 38, 39, 40, 46, 54, 55, 56, 57, 59,
-    60, 62, 66, 67, 68, 69, 78, 79, 80, 93, 94, 95, 111, 112, 113, 114, 117, 118, 119, 120, 139,
-    140, 160, 216, 217, 218,
+    4, 5, 6, 7, 12, 13, 21, 22, 23, 24, 25, 27, 28, 31, 32, 33, 35, 36, 37, 38, 39, 40, 46, 51, 52,
+    54, 55, 56, 57, 59, 60, 62, 66, 67, 68, 69, 78, 79, 80, 93, 94, 95, 96, 110, 111, 112, 113,
+    114, 116, 117, 118, 119, 120, 121, 130, 131, 135, 136, 139, 140, 160, 216, 217, 218,
 ];
 
 struct BitWriter {
@@ -252,7 +252,7 @@ fn build_bitcode_with_shufflevector_and_indirectbr() -> Vec<u8> {
 
 #[test]
 fn dxop_name_map_covers_all_supported_opcodes() {
-    assert_eq!(ALL_SUPPORTED_DXOPS.len(), 51);
+    assert_eq!(ALL_SUPPORTED_DXOPS.len(), 64);
     for &op in ALL_SUPPORTED_DXOPS {
         assert!(
             is_supported_dxil_opcode(op),
