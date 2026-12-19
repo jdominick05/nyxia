@@ -2583,3 +2583,784 @@ fn xbox_slot80_wait_frame_event_x_layout_tokens_and_validation() {
         assert_eq!(token, 0x5555_u64);
     });
 }
+
+// ---------------------------------------------------------------------------
+// Issue #327: zero-copy UMA host-memory import and upload sync tests.
+// ---------------------------------------------------------------------------
+
+mod uma_placed_sync_tests {
+    use std::alloc::{Layout, alloc_zeroed, dealloc};
+    use std::collections::BTreeMap;
+    use std::ffi::c_void;
+    use std::mem::transmute;
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use gantry_host_api::HostGpu;
+    use gantry_host_api::command::{
+        Barrier, BufferCopy, BufferTextureCopy, CommandListKind, DescriptorTable, DispatchArgs,
+        DrawArgs, DrawIndexedArgs, IndexBufferView, RenderPassDesc, RootConstants, RootDescriptor,
+        ScissorRect, SubmitDesc, TextureCopy, VertexBufferView, Viewport,
+    };
+    use gantry_host_api::descriptor::{
+        Descriptor, DescriptorCopy, DescriptorHeapDesc, DescriptorRange,
+    };
+    use gantry_host_api::device::{AdapterInfo, DeviceInfo, Features};
+    use gantry_host_api::error::{GpuError, GpuResult};
+    use gantry_host_api::handle::{
+        BufferId, CommandListId, ComputePipelineId, DescriptorHeapId, FenceId, GraphicsPipelineId,
+        HeapId, RootSignatureId, SwapchainId, TextureId, TextureViewId,
+    };
+    use gantry_host_api::mock::MockHost;
+    use gantry_host_api::pipeline::{ComputePipelineDesc, GraphicsPipelineDesc, RootSignatureDesc};
+    use gantry_host_api::resource::{
+        BufferDesc, GpuAddress, HostToken, MappedRange, MemoryClass, MemoryHeapDesc, TextureDesc,
+        TextureViewDesc,
+    };
+    use gantry_host_api::swapchain::{AcquiredImage, PresentResult, SwapchainDesc, SwapchainInfo};
+
+    use nyxia_d3d12::com::{IID_ID3D12DEVICE11, IID_ID3D12RESOURCE, IUnknownVtbl, S_OK};
+    use nyxia_d3d12::device::ID3D12Device;
+    use nyxia_d3d12::exports::{GuestVirtualAllocation, VirtualAllocationQueryCallback};
+    use nyxia_d3d12::resource::{ID3D12Resource, ResourceHandle};
+    use nyxia_d3d12::trace::guid_to_bytes;
+    use nyxia_d3d12::types::{
+        D3D12_BARRIER_LAYOUT_UNDEFINED, D3D12_RESOURCE_DESC,
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_NONE,
+    };
+    use nyxia_d3d12::xbox_device::XboxDeviceExtensionFn;
+    use nyxia_d3d12::{D3D12RuntimeContext, FrameSink, win64_d3d12_xbox_create_device};
+
+    const PAGE_NOACCESS: u32 = 0x01;
+    const PAGE_READWRITE: u32 = 0x04;
+    const PAGE_GUARD: u32 = 0x100;
+    const PAGE_ALIGN: usize = 4096;
+
+    struct AlignedGuestBuf {
+        ptr: *mut u8,
+        layout: Layout,
+    }
+
+    impl AlignedGuestBuf {
+        fn new(size: usize) -> Self {
+            assert!(size > 0 && size % PAGE_ALIGN == 0);
+            let layout = Layout::from_size_align(size, PAGE_ALIGN).expect("valid page layout");
+            // SAFETY: `size > 0` and layout is valid.
+            let ptr = unsafe { alloc_zeroed(layout) };
+            assert!(!ptr.is_null(), "aligned guest buffer allocation failed");
+            Self { ptr, layout }
+        }
+
+        fn addr(&self) -> usize {
+            self.ptr as usize
+        }
+
+        fn len(&self) -> usize {
+            self.layout.size()
+        }
+
+        fn write_bytes(&self, offset: usize, src: &[u8]) {
+            assert!(offset + src.len() <= self.len());
+            // SAFETY: Bounds checked above; caller holds exclusive access in tests.
+            unsafe {
+                std::ptr::copy_nonoverlapping(src.as_ptr(), self.ptr.add(offset), src.len());
+            }
+        }
+
+        fn read_bytes(&self, offset: usize, len: usize) -> Vec<u8> {
+            assert!(offset + len <= self.len());
+            // SAFETY: Bounds checked above; buffer stays live for `&self`.
+            unsafe { std::slice::from_raw_parts(self.ptr.add(offset), len).to_vec() }
+        }
+    }
+
+    impl Drop for AlignedGuestBuf {
+        fn drop(&mut self) {
+            // SAFETY: Allocated with `alloc_zeroed(self.layout)` in `new`.
+            unsafe { dealloc(self.ptr, self.layout) };
+        }
+    }
+
+    struct UmaBufEntry {
+        desc: BufferDesc,
+        data: Vec<u8>,
+        imported: bool,
+    }
+
+    struct UmaRecordingHost {
+        inner: MockHost,
+        token: HostToken,
+        next_buf: AtomicU32,
+        import_alignment: Mutex<Option<u64>>,
+        fail_import: Mutex<Option<GpuError>>,
+        buffers: Mutex<BTreeMap<BufferId, UmaBufEntry>>,
+        create_calls: Mutex<Vec<BufferDesc>>,
+        import_calls: Mutex<Vec<(BufferDesc, usize)>>,
+        events: Mutex<Vec<String>>,
+    }
+
+    impl UmaRecordingHost {
+        fn new(alignment: Option<u64>) -> Self {
+            Self {
+                inner: MockHost::new(),
+                token: HostToken::new(0x327_0001),
+                next_buf: AtomicU32::new(100),
+                import_alignment: Mutex::new(alignment),
+                fail_import: Mutex::new(None),
+                buffers: Mutex::new(BTreeMap::new()),
+                create_calls: Mutex::new(Vec::new()),
+                import_calls: Mutex::new(Vec::new()),
+                events: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn bda_for(id: BufferId) -> GpuAddress {
+            0x0000_0003_0000_0000 + u64::from(id.index()) * 0x10_0000
+        }
+
+        fn buffer_bytes(&self, id: BufferId) -> Vec<u8> {
+            self.buffers.lock().unwrap()[&id].data.clone()
+        }
+
+        fn events(&self) -> Vec<String> {
+            self.events.lock().unwrap().clone()
+        }
+
+        fn clear_events(&self) {
+            self.events.lock().unwrap().clear();
+        }
+    }
+
+    impl HostGpu for UmaRecordingHost {
+        fn adapter_info(&self) -> &AdapterInfo {
+            self.inner.adapter_info()
+        }
+        fn features(&self) -> &Features {
+            self.inner.features()
+        }
+        fn device_info(&self) -> DeviceInfo {
+            self.inner.device_info()
+        }
+        fn create_buffer(&self, desc: &BufferDesc) -> GpuResult<BufferId> {
+            self.create_calls.lock().unwrap().push(*desc);
+            let idx = self.next_buf.fetch_add(1, Ordering::Relaxed);
+            let id = BufferId::new(idx, 1);
+            self.buffers.lock().unwrap().insert(
+                id,
+                UmaBufEntry {
+                    desc: *desc,
+                    data: vec![0u8; desc.size as usize],
+                    imported: false,
+                },
+            );
+            self.events.lock().unwrap().push(format!("create:{idx}"));
+            Ok(id)
+        }
+        fn destroy_buffer(&self, buffer: BufferId) {
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("destroy:{}", buffer.index()));
+            self.buffers.lock().unwrap().remove(&buffer);
+        }
+        fn buffer_desc(&self, buffer: BufferId) -> GpuResult<BufferDesc> {
+            self.buffers
+                .lock()
+                .unwrap()
+                .get(&buffer)
+                .map(|b| b.desc)
+                .ok_or(GpuError::InvalidHandle)
+        }
+        fn buffer_address(&self, buffer: BufferId) -> GpuResult<GpuAddress> {
+            if self.buffers.lock().unwrap().contains_key(&buffer) {
+                Ok(Self::bda_for(buffer))
+            } else {
+                Err(GpuError::InvalidHandle)
+            }
+        }
+        unsafe fn import_host_buffer(
+            &self,
+            desc: &BufferDesc,
+            host_ptr: usize,
+        ) -> GpuResult<BufferId> {
+            self.import_calls.lock().unwrap().push((*desc, host_ptr));
+            if let Some(err) = *self.fail_import.lock().unwrap() {
+                return Err(err);
+            }
+            let idx = self.next_buf.fetch_add(1, Ordering::Relaxed);
+            let id = BufferId::new(idx, 1);
+            self.buffers.lock().unwrap().insert(
+                id,
+                UmaBufEntry {
+                    desc: *desc,
+                    data: Vec::new(),
+                    imported: true,
+                },
+            );
+            self.events.lock().unwrap().push(format!("import:{idx}"));
+            Ok(id)
+        }
+        fn host_memory_import_alignment(&self) -> Option<u64> {
+            *self.import_alignment.lock().unwrap()
+        }
+        fn map_buffer(
+            &self,
+            buffer: BufferId,
+            offset: u64,
+            size: u64,
+        ) -> GpuResult<MappedRange<'_>> {
+            let buffers = self.buffers.lock().unwrap();
+            let entry = buffers.get(&buffer).ok_or(GpuError::InvalidHandle)?;
+            if entry.imported {
+                return Err(GpuError::Unsupported("imported buffer"));
+            }
+            let end = offset.checked_add(size).ok_or(GpuError::OutOfRange)?;
+            if end as usize > entry.data.len() {
+                return Err(GpuError::OutOfRange);
+            }
+            let addr = entry.data.as_ptr() as usize + offset as usize;
+            // SAFETY: Buffer `data` stays allocated in map for test lifetime and is not resized.
+            Ok(unsafe { MappedRange::new(buffer, offset, size, addr, self.token) })
+        }
+        fn unmap_buffer(&self, _range: MappedRange<'_>) {}
+        fn create_texture(&self, desc: &TextureDesc) -> GpuResult<TextureId> {
+            self.inner.create_texture(desc)
+        }
+        fn destroy_texture(&self, texture: TextureId) {
+            self.inner.destroy_texture(texture);
+        }
+        fn texture_desc(&self, texture: TextureId) -> GpuResult<TextureDesc> {
+            self.inner.texture_desc(texture)
+        }
+        fn create_texture_view(&self, desc: &TextureViewDesc) -> GpuResult<TextureViewId> {
+            self.inner.create_texture_view(desc)
+        }
+        fn destroy_texture_view(&self, view: TextureViewId) {
+            self.inner.destroy_texture_view(view);
+        }
+        fn create_descriptor_heap(&self, desc: &DescriptorHeapDesc) -> GpuResult<DescriptorHeapId> {
+            self.inner.create_descriptor_heap(desc)
+        }
+        fn destroy_descriptor_heap(&self, heap: DescriptorHeapId) {
+            self.inner.destroy_descriptor_heap(heap);
+        }
+        fn write_descriptors(
+            &self,
+            heap: DescriptorHeapId,
+            first: u32,
+            descs: &[Descriptor],
+        ) -> GpuResult<()> {
+            self.inner.write_descriptors(heap, first, descs)
+        }
+        fn copy_descriptors(&self, copies: &[DescriptorCopy]) -> GpuResult<()> {
+            self.inner.copy_descriptors(copies)
+        }
+        fn descriptors_written(&self, range: DescriptorRange) {
+            self.inner.descriptors_written(range);
+        }
+        fn create_root_signature(&self, desc: &RootSignatureDesc) -> GpuResult<RootSignatureId> {
+            self.inner.create_root_signature(desc)
+        }
+        fn destroy_root_signature(&self, signature: RootSignatureId) {
+            self.inner.destroy_root_signature(signature);
+        }
+        fn create_graphics_pipeline(
+            &self,
+            desc: &GraphicsPipelineDesc,
+        ) -> GpuResult<GraphicsPipelineId> {
+            self.inner.create_graphics_pipeline(desc)
+        }
+        fn destroy_graphics_pipeline(&self, pipeline: GraphicsPipelineId) {
+            self.inner.destroy_graphics_pipeline(pipeline);
+        }
+        fn create_compute_pipeline(
+            &self,
+            desc: &ComputePipelineDesc,
+        ) -> GpuResult<ComputePipelineId> {
+            self.inner.create_compute_pipeline(desc)
+        }
+        fn destroy_compute_pipeline(&self, pipeline: ComputePipelineId) {
+            self.inner.destroy_compute_pipeline(pipeline);
+        }
+        fn create_command_list(&self, kind: CommandListKind) -> GpuResult<CommandListId> {
+            self.inner.create_command_list(kind)
+        }
+        fn destroy_command_list(&self, list: CommandListId) {
+            self.inner.destroy_command_list(list);
+        }
+        fn begin_command_list(&self, list: CommandListId) -> GpuResult<()> {
+            self.inner.begin_command_list(list)
+        }
+        fn end_command_list(&self, list: CommandListId) -> GpuResult<()> {
+            self.inner.end_command_list(list)
+        }
+        fn reset_command_list(&self, list: CommandListId) -> GpuResult<()> {
+            self.inner.reset_command_list(list)
+        }
+        fn barriers(&self, list: CommandListId, barriers: &[Barrier]) -> GpuResult<()> {
+            self.inner.barriers(list, barriers)
+        }
+        fn clear_render_target(
+            &self,
+            list: CommandListId,
+            target: TextureViewId,
+            color: [f32; 4],
+        ) -> GpuResult<()> {
+            self.inner.clear_render_target(list, target, color)
+        }
+        fn clear_depth_stencil(
+            &self,
+            list: CommandListId,
+            target: TextureViewId,
+            depth: f32,
+            stencil: u8,
+        ) -> GpuResult<()> {
+            self.inner.clear_depth_stencil(list, target, depth, stencil)
+        }
+        fn copy_buffer(&self, list: CommandListId, copy: &BufferCopy) -> GpuResult<()> {
+            self.inner.copy_buffer(list, copy)
+        }
+        fn copy_texture(&self, list: CommandListId, copy: &TextureCopy) -> GpuResult<()> {
+            self.inner.copy_texture(list, copy)
+        }
+        fn copy_buffer_to_texture(
+            &self,
+            list: CommandListId,
+            copy: &BufferTextureCopy,
+        ) -> GpuResult<()> {
+            self.inner.copy_buffer_to_texture(list, copy)
+        }
+        fn copy_texture_to_buffer(
+            &self,
+            list: CommandListId,
+            copy: &BufferTextureCopy,
+        ) -> GpuResult<()> {
+            self.inner.copy_texture_to_buffer(list, copy)
+        }
+        fn begin_render_pass(&self, list: CommandListId, desc: &RenderPassDesc) -> GpuResult<()> {
+            self.inner.begin_render_pass(list, desc)
+        }
+        fn end_render_pass(&self, list: CommandListId) -> GpuResult<()> {
+            self.inner.end_render_pass(list)
+        }
+        fn set_descriptor_heaps(
+            &self,
+            list: CommandListId,
+            heaps: &[DescriptorHeapId],
+        ) -> GpuResult<()> {
+            self.inner.set_descriptor_heaps(list, heaps)
+        }
+        fn bind_graphics_pipeline(
+            &self,
+            list: CommandListId,
+            pipeline: GraphicsPipelineId,
+        ) -> GpuResult<()> {
+            self.inner.bind_graphics_pipeline(list, pipeline)
+        }
+        fn bind_compute_pipeline(
+            &self,
+            list: CommandListId,
+            pipeline: ComputePipelineId,
+        ) -> GpuResult<()> {
+            self.inner.bind_compute_pipeline(list, pipeline)
+        }
+        fn set_root_constants(&self, list: CommandListId, c: RootConstants<'_>) -> GpuResult<()> {
+            self.inner.set_root_constants(list, c)
+        }
+        fn set_root_descriptor(&self, list: CommandListId, d: RootDescriptor) -> GpuResult<()> {
+            self.inner.set_root_descriptor(list, d)
+        }
+        fn set_descriptor_table(
+            &self,
+            list: CommandListId,
+            t: DescriptorTable<'_>,
+        ) -> GpuResult<()> {
+            self.inner.set_descriptor_table(list, t)
+        }
+        fn set_viewports(&self, list: CommandListId, viewports: &[Viewport]) -> GpuResult<()> {
+            self.inner.set_viewports(list, viewports)
+        }
+        fn set_scissors(&self, list: CommandListId, scissors: &[ScissorRect]) -> GpuResult<()> {
+            self.inner.set_scissors(list, scissors)
+        }
+        fn set_vertex_buffers(
+            &self,
+            list: CommandListId,
+            first: u32,
+            views: &[VertexBufferView],
+        ) -> GpuResult<()> {
+            self.inner.set_vertex_buffers(list, first, views)
+        }
+        fn set_index_buffer(&self, list: CommandListId, view: IndexBufferView) -> GpuResult<()> {
+            self.inner.set_index_buffer(list, view)
+        }
+        fn draw(&self, list: CommandListId, args: DrawArgs) -> GpuResult<()> {
+            self.inner.draw(list, args)
+        }
+        fn draw_indexed(&self, list: CommandListId, args: DrawIndexedArgs) -> GpuResult<()> {
+            self.inner.draw_indexed(list, args)
+        }
+        fn dispatch(&self, list: CommandListId, args: DispatchArgs) -> GpuResult<()> {
+            self.inner.dispatch(list, args)
+        }
+        fn create_fence(&self, initial_value: u64) -> GpuResult<FenceId> {
+            self.inner.create_fence(initial_value)
+        }
+        fn destroy_fence(&self, fence: FenceId) {
+            self.inner.destroy_fence(fence);
+        }
+        fn fence_value(&self, fence: FenceId) -> GpuResult<u64> {
+            self.inner.fence_value(fence)
+        }
+        fn submit(&self, desc: &SubmitDesc<'_>) -> GpuResult<()> {
+            self.inner.submit(desc)
+        }
+        fn wait_fence(&self, fence: FenceId, value: u64, timeout_ns: Option<u64>) -> GpuResult<()> {
+            self.inner.wait_fence(fence, value, timeout_ns)
+        }
+        fn wait_idle(&self) -> GpuResult<()> {
+            self.events.lock().unwrap().push("wait_idle".to_string());
+            self.inner.wait_idle()
+        }
+        fn create_swapchain(&self, desc: &SwapchainDesc) -> GpuResult<SwapchainId> {
+            self.inner.create_swapchain(desc)
+        }
+        fn destroy_swapchain(&self, swapchain: SwapchainId) {
+            self.inner.destroy_swapchain(swapchain);
+        }
+        fn swapchain_info(&self, swapchain: SwapchainId) -> GpuResult<SwapchainInfo> {
+            self.inner.swapchain_info(swapchain)
+        }
+        fn acquire_next_image(
+            &self,
+            swapchain: SwapchainId,
+            timeout_ns: Option<u64>,
+        ) -> GpuResult<AcquiredImage> {
+            self.inner.acquire_next_image(swapchain, timeout_ns)
+        }
+        fn present(
+            &self,
+            swapchain: SwapchainId,
+            image: AcquiredImage,
+        ) -> GpuResult<PresentResult> {
+            self.inner.present(swapchain, image)
+        }
+        fn resize_swapchain(
+            &self,
+            swapchain: SwapchainId,
+            width: u32,
+            height: u32,
+        ) -> GpuResult<SwapchainInfo> {
+            self.inner.resize_swapchain(swapchain, width, height)
+        }
+        fn create_heap(&self, desc: &MemoryHeapDesc) -> GpuResult<HeapId> {
+            self.inner.create_heap(desc)
+        }
+        fn destroy_heap(&self, heap: HeapId) {
+            self.inner.destroy_heap(heap);
+        }
+        fn create_placed_buffer(
+            &self,
+            heap: HeapId,
+            offset: u64,
+            desc: &BufferDesc,
+        ) -> GpuResult<BufferId> {
+            self.inner.create_placed_buffer(heap, offset, desc)
+        }
+    }
+
+    fn create_xbox_dev(
+        host: Arc<UmaRecordingHost>,
+        query: Option<VirtualAllocationQueryCallback>,
+    ) -> *mut c_void {
+        let mut ctx = D3D12RuntimeContext::new(
+            Arc::clone(&host) as Arc<dyn HostGpu>,
+            Arc::new(FrameSink::new()),
+            None,
+        );
+        if let Some(q) = query {
+            ctx = ctx.with_virtual_allocation_query(q);
+        }
+        let _guard = ctx.enter();
+        let riid = guid_to_bytes(&IID_ID3D12DEVICE11);
+        let mut dev_ptr: *mut c_void = std::ptr::null_mut();
+        let hr = unsafe {
+            win64_d3d12_xbox_create_device(
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                &riid,
+                &mut dev_ptr,
+            )
+        };
+        assert_eq!(hr, S_OK);
+        assert!(!dev_ptr.is_null());
+        dev_ptr
+    }
+
+    unsafe fn release_com(ptr: *mut c_void) -> u32 {
+        let vtbl = unsafe { *(ptr as *const *const IUnknownVtbl) };
+        unsafe { ((*vtbl).release)(ptr) }
+    }
+
+    unsafe fn call_slot133(
+        dev_ptr: *mut c_void,
+        addr: u64,
+        desc: &D3D12_RESOURCE_DESC,
+    ) -> *mut c_void {
+        let vtbl = unsafe { *(dev_ptr as *const *const usize) };
+        let slot133 = unsafe { transmute::<usize, XboxDeviceExtensionFn>(*vtbl.add(133)) };
+        let mut res_ptr: *mut c_void = std::ptr::null_mut();
+        let hr = unsafe {
+            slot133(
+                dev_ptr,
+                addr as usize,
+                std::ptr::from_ref(desc) as usize,
+                D3D12_BARRIER_LAYOUT_UNDEFINED as usize,
+                0,
+                std::ptr::from_ref(&IID_ID3D12RESOURCE) as usize,
+                std::ptr::from_mut(&mut res_ptr) as usize,
+                0,
+                0,
+                0,
+                0,
+            )
+        };
+        assert_eq!(hr, S_OK);
+        assert!(!res_ptr.is_null());
+        res_ptr
+    }
+
+    fn single_region_query(
+        base: usize,
+        size: usize,
+        committed: Arc<AtomicBool>,
+        protection: u32,
+    ) -> VirtualAllocationQueryCallback {
+        Arc::new(move |addr: usize| {
+            if addr >= base && addr < base + size {
+                Some(GuestVirtualAllocation {
+                    allocation_base: base,
+                    allocation_size: size,
+                    region_base: base,
+                    region_size: size,
+                    committed: committed.load(Ordering::Acquire),
+                    protection,
+                })
+            } else {
+                None
+            }
+        })
+    }
+
+    #[test]
+    fn create_placed_resource_x_aligned_zero_copy_import_map_and_drop() {
+        let guest = AlignedGuestBuf::new(8192);
+        guest.write_bytes(0, &[0xA5; 64]);
+        let committed = Arc::new(AtomicBool::new(true));
+        let query = single_region_query(guest.addr(), guest.len(), committed, PAGE_READWRITE);
+        let host = Arc::new(UmaRecordingHost::new(Some(PAGE_ALIGN as u64)));
+        let dev_ptr = create_xbox_dev(Arc::clone(&host), Some(query));
+
+        let rd = D3D12_RESOURCE_DESC::buffer(4096, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        let res_ptr = unsafe { call_slot133(dev_ptr, guest.addr() as u64, &rd) };
+
+        let imports = host.import_calls.lock().unwrap().clone();
+        assert_eq!(imports.len(), 1);
+        assert_eq!(imports[0].1, guest.addr());
+        assert_eq!(imports[0].0.memory, MemoryClass::Upload);
+        assert_eq!(imports[0].0.size, 4096);
+        assert!(imports[0].0.usage.copy_source);
+        assert!(imports[0].0.usage.copy_dest);
+        assert!(imports[0].0.usage.vertex);
+        assert!(imports[0].0.usage.index);
+        assert!(imports[0].0.usage.constant);
+        assert!(imports[0].0.usage.shader_read);
+        assert!(imports[0].0.usage.unordered_access);
+        assert!(imports[0].0.usage.indirect);
+        assert!(host.create_calls.lock().unwrap().is_empty());
+
+        let res = unsafe { &*(res_ptr as *const ID3D12Resource) };
+        assert_eq!(res.state.inner.memory_class, MemoryClass::Upload);
+        let ResourceHandle::Buffer(buf_id) = res.state.inner.handle else {
+            panic!("expected buffer");
+        };
+        let dev = unsafe { &*(dev_ptr as *const ID3D12Device) };
+        assert_eq!(
+            dev.state
+                .buffer_addrs
+                .resolve_host_address(&*host, guest.addr() as u64 + 64),
+            Some((UmaRecordingHost::bda_for(buf_id) + 64, 4096 - 64))
+        );
+
+        let mut mapped: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { ((*res.vtbl).map)(res_ptr, 0, std::ptr::null(), &mut mapped) },
+            S_OK
+        );
+        assert_eq!(mapped as usize, guest.addr());
+        unsafe { ((*res.vtbl).unmap)(res_ptr, 0, std::ptr::null()) };
+
+        host.clear_events();
+        assert_eq!(unsafe { release_com(res_ptr) }, 0);
+        let events = host.events();
+        assert_eq!(
+            events,
+            vec![
+                "wait_idle".to_string(),
+                format!("destroy:{}", buf_id.index())
+            ]
+        );
+        // Guest memory must still be intact and untouched after resource drop.
+        assert_eq!(guest.read_bytes(0, 64), vec![0xA5; 64]);
+
+        assert_eq!(unsafe { release_com(dev_ptr) }, 0);
+    }
+
+    #[test]
+    fn create_placed_resource_x_unaligned_and_import_error_use_upload_sync() {
+        let guest = AlignedGuestBuf::new(8192);
+        let offset = 16;
+        let len = 128;
+        let initial = (0u8..len as u8).collect::<Vec<_>>();
+        guest.write_bytes(offset, &initial);
+        let committed = Arc::new(AtomicBool::new(true));
+        let query = single_region_query(
+            guest.addr(),
+            guest.len(),
+            Arc::clone(&committed),
+            PAGE_READWRITE,
+        );
+        let host = Arc::new(UmaRecordingHost::new(Some(PAGE_ALIGN as u64)));
+        let dev_ptr = create_xbox_dev(Arc::clone(&host), Some(Arc::clone(&query)));
+
+        let rd =
+            D3D12_RESOURCE_DESC::buffer(len as u64, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        let res_ptr = unsafe { call_slot133(dev_ptr, (guest.addr() + offset) as u64, &rd) };
+
+        assert!(host.import_calls.lock().unwrap().is_empty());
+        let creates = host.create_calls.lock().unwrap().clone();
+        assert_eq!(creates.len(), 1);
+        assert_eq!(creates[0].memory, MemoryClass::Upload);
+        assert!(creates[0].usage.copy_dest);
+        assert!(creates[0].usage.unordered_access);
+        assert!(creates[0].usage.indirect);
+
+        let res = unsafe { &*(res_ptr as *const ID3D12Resource) };
+        let ResourceHandle::Buffer(buf_id) = res.state.inner.handle else {
+            panic!("expected buffer");
+        };
+        assert_eq!(host.buffer_bytes(buf_id), initial);
+
+        // Mutate guest UMA bytes directly (no Map()) and verify flush_all_mapped syncs them.
+        let updated = vec![0x5A; len];
+        guest.write_bytes(offset, &updated);
+        let dev = unsafe { &*(dev_ptr as *const ID3D12Device) };
+        dev.state.upload_tracker.flush_all_mapped().unwrap();
+        assert_eq!(host.buffer_bytes(buf_id), updated);
+
+        // Flip region to uncommitted: flush must skip cleanly without copying new bytes.
+        committed.store(false, Ordering::Release);
+        guest.write_bytes(offset, &vec![0xCC; len]);
+        dev.state.upload_tracker.flush_all_mapped().unwrap();
+        assert_eq!(host.buffer_bytes(buf_id), updated);
+
+        assert_eq!(unsafe { release_com(res_ptr) }, 0);
+
+        // Import error on an aligned buffer must also fall back to Upload + sync.
+        committed.store(true, Ordering::Release);
+        *host.fail_import.lock().unwrap() = Some(GpuError::Unsupported("import rejected"));
+        let rd_aligned = D3D12_RESOURCE_DESC::buffer(4096, D3D12_RESOURCE_FLAG_NONE);
+        let res_ptr2 = unsafe { call_slot133(dev_ptr, guest.addr() as u64, &rd_aligned) };
+        assert_eq!(host.import_calls.lock().unwrap().len(), 1);
+        let creates = host.create_calls.lock().unwrap().clone();
+        assert_eq!(creates.len(), 2);
+        assert_eq!(creates[1].memory, MemoryClass::Upload);
+        let res2 = unsafe { &*(res_ptr2 as *const ID3D12Resource) };
+        let ResourceHandle::Buffer(buf_id2) = res2.state.inner.handle else {
+            panic!("expected buffer");
+        };
+        assert_eq!(
+            host.buffer_bytes(buf_id2)[offset..offset + len],
+            vec![0xCC; len]
+        );
+        assert_eq!(unsafe { release_com(res_ptr2) }, 0);
+        assert_eq!(unsafe { release_com(dev_ptr) }, 0);
+    }
+
+    #[test]
+    fn create_placed_resource_x_unverified_or_nonreadable_falls_back_to_device() {
+        const FAKE_VA: u64 = 0x0000_0400_0000_0000;
+        let rd = D3D12_RESOURCE_DESC::buffer(4096, D3D12_RESOURCE_FLAG_NONE);
+
+        // Case 1: no virtual_allocation_query installed.
+        let host = Arc::new(UmaRecordingHost::new(Some(PAGE_ALIGN as u64)));
+        let dev_ptr = create_xbox_dev(Arc::clone(&host), None);
+        let res_ptr = unsafe { call_slot133(dev_ptr, FAKE_VA, &rd) };
+        assert!(host.import_calls.lock().unwrap().is_empty());
+        assert_eq!(
+            host.create_calls.lock().unwrap()[0].memory,
+            MemoryClass::Device
+        );
+        assert_eq!(unsafe { release_com(res_ptr) }, 0);
+        assert_eq!(unsafe { release_com(dev_ptr) }, 0);
+
+        // Case 2: uncommitted, PAGE_NOACCESS, PAGE_GUARD, zero base protection, split uncommitted.
+        let cases: Vec<(bool, u32)> = vec![
+            (false, PAGE_READWRITE),
+            (true, PAGE_NOACCESS),
+            (true, PAGE_READWRITE | PAGE_GUARD),
+            (true, 0x200), // base protection byte == 0
+        ];
+        for (is_committed, protect) in cases {
+            let host = Arc::new(UmaRecordingHost::new(Some(PAGE_ALIGN as u64)));
+            let committed = Arc::new(AtomicBool::new(is_committed));
+            let query = single_region_query(FAKE_VA as usize, 8192, committed, protect);
+            let dev_ptr = create_xbox_dev(Arc::clone(&host), Some(query));
+            let res_ptr = unsafe { call_slot133(dev_ptr, FAKE_VA, &rd) };
+            assert!(host.import_calls.lock().unwrap().is_empty());
+            assert_eq!(
+                host.create_calls.lock().unwrap()[0].memory,
+                MemoryClass::Device
+            );
+            assert_eq!(unsafe { release_com(res_ptr) }, 0);
+            assert_eq!(unsafe { release_com(dev_ptr) }, 0);
+        }
+
+        // Case 3: split range where second 4 KiB page is uncommitted.
+        let host = Arc::new(UmaRecordingHost::new(Some(PAGE_ALIGN as u64)));
+        let split_query: VirtualAllocationQueryCallback = Arc::new(|addr: usize| {
+            let base = FAKE_VA as usize;
+            if addr >= base && addr < base + 4096 {
+                Some(GuestVirtualAllocation {
+                    allocation_base: base,
+                    allocation_size: 8192,
+                    region_base: base,
+                    region_size: 4096,
+                    committed: true,
+                    protection: PAGE_READWRITE,
+                })
+            } else if addr >= base + 4096 && addr < base + 8192 {
+                Some(GuestVirtualAllocation {
+                    allocation_base: base,
+                    allocation_size: 8192,
+                    region_base: base + 4096,
+                    region_size: 4096,
+                    committed: false,
+                    protection: PAGE_READWRITE,
+                })
+            } else {
+                None
+            }
+        });
+        let rd_8k = D3D12_RESOURCE_DESC::buffer(8192, D3D12_RESOURCE_FLAG_NONE);
+        let dev_ptr = create_xbox_dev(Arc::clone(&host), Some(split_query));
+        let res_ptr = unsafe { call_slot133(dev_ptr, FAKE_VA, &rd_8k) };
+        assert!(host.import_calls.lock().unwrap().is_empty());
+        assert_eq!(
+            host.create_calls.lock().unwrap()[0].memory,
+            MemoryClass::Device
+        );
+        assert_eq!(unsafe { release_com(res_ptr) }, 0);
+        assert_eq!(unsafe { release_com(dev_ptr) }, 0);
+    }
+}
