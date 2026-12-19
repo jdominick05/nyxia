@@ -8,15 +8,15 @@ use flate2::Compression;
 use flate2::write::ZlibEncoder;
 use gantry_host_api::descriptor::DescriptorKind;
 use gantry_host_api::pipeline::{ShaderStage, TableRange};
-use nyxia_d3d12::dxbc::parse_dxbc_container;
+use nyxia_d3d12::dxbc::{DxbcSignatureElement, parse_dxbc_container};
 use nyxia_d3d12::dxil_scan::{DxilScanOptions, DxilScanner};
 use nyxia_d3d12::nobc_fssm::{
     FSSM_MAGIC, FSSM_MIN_HEADER_BYTES, FSSM_VERSION, FssmDiagHeader, FssmUserDataEntry,
-    MAX_FSSM_HDR_DIAG_LINES, MAX_FSSM_SGPR_DIAG_LINES, MAX_FSSM_UNCOMPRESSED_BYTES, NOBC_MAGIC,
-    S_CODE_END, S_ENDPGM, XBCH_HEADER_BYTES, XBCH_MAGIC, XBCH_VERSION,
-    collect_uncovered_sgpr_insts_from_isa, compile_nobc_fssm_to_spirv, format_fssm_hdr_diag,
-    format_fssm_sgpr_diag, has_xbch_tail, is_nobc_dxil, unpack_nobc_fssm,
-    unpack_nobc_fssm_with_limit,
+    MAX_FSSM_HDR_DIAG_LINES, MAX_FSSM_SGPR_DIAG_LINES, MAX_FSSM_UNCOMPRESSED_BYTES,
+    MAX_FSSM_VGPR_DIAG_LINES, NOBC_MAGIC, S_CODE_END, S_ENDPGM, XBCH_HEADER_BYTES, XBCH_MAGIC,
+    XBCH_VERSION, collect_uncovered_sgpr_insts_from_isa, compile_nobc_fssm_to_spirv,
+    format_fssm_hdr_diag, format_fssm_sgpr_diag, format_fssm_vgpr_diag, has_xbch_tail,
+    is_nobc_dxil, unpack_nobc_fssm, unpack_nobc_fssm_with_limit,
 };
 use nyxia_d3d12::root_sig::{NyrsRootSignature, RootParamMeta};
 use nyxia_d3d12::shader::{SPIRV_MAGIC, ShaderBridgeError, ShaderCache};
@@ -2869,6 +2869,10 @@ fn format_fssm_sgpr_diag_formats_all_fields_and_preserves_privacy() {
         let off = code_end + (i as usize) * 4;
         raw[off..off + 4].copy_from_slice(&(0x2200 + i).to_le_bytes());
     }
+    for i in 0..5u32 {
+        let off = ud_off + (i as usize) * 4;
+        raw[off..off + 4].copy_from_slice(&(0x3300 + i).to_le_bytes());
+    }
 
     let hdr = FssmDiagHeader::from_raw(&raw, 5, code_off, code_end);
 
@@ -2889,7 +2893,7 @@ fn format_fssm_sgpr_diag_formats_all_fields_and_preserves_privacy() {
     assert_eq!(
         line,
         format!(
-            "[nyxia-d3d12] fssm_sgpr_diag stage=fragment reason=uncovered_sgpr uncovered=[s0,s1] read=[s0,s1,s2,s3] ud=[(p=0,dw=2,off=0,s=2,f=0x10)] rs=[Const(4),Table(2),Cbv,ResHeap]+ss=0 insts=[s_load_dwordx4(s[0:1])] hdr={{sec=5,code_off=0x110,ud_off=0x{ud_off:x},ud_cnt=1}} hdr_100_130=[0x00001100,0x00001101,0x00001102,0x00001103] t1_cnt=1 t1_sample=[0x00002200,0x00002201,0x00002202,0x00002203,0x00002204]"
+            "[nyxia-d3d12] fssm_sgpr_diag stage=fragment reason=uncovered_sgpr uncovered=[s0,s1] read=[s0,s1,s2,s3] ud=[(p=0,dw=2,off=0,s=2,f=0x10)] rs=[Const(4),Table(2),Cbv,ResHeap]+ss=0 insts=[s_load_dwordx4(s[0:1])] hdr={{sec=5,code_off=0x110,ud_off=0x{ud_off:x},ud_cnt=1}} hdr_100_130=[0x00001100,0x00001101,0x00001102,0x00001103] t1_cnt=1 t1_skip=0 t1_sample=[0x00002200,0x00002201,0x00002202,0x00002203,0x00002204] ud_sample=[0x00003300,0x00003301,0x00003302,0x00003303,0x00003304]"
         )
     );
 
@@ -2947,7 +2951,7 @@ fn format_fssm_sgpr_diag_formats_all_fields_and_preserves_privacy() {
     assert!(line_none.contains(",+2] rs=none"));
     assert!(line_none.contains("insts=[s_mov_b32(s0),s_mov_b32(s1),s_mov_b32(s2),s_mov_b32(s3),s_mov_b32(s4),s_mov_b32(s5)] "));
     assert!(line_none.contains(
-        "hdr={sec=3,code_off=0xf0,ud_off=none,ud_cnt=0} hdr_100_130=[] t1_cnt=0 t1_sample=[]"
+        "hdr={sec=3,code_off=0xf0,ud_off=none,ud_cnt=0} hdr_100_130=[] t1_cnt=0 t1_skip=0 t1_sample=[] ud_sample=[]"
     ));
     assert!(!line_none.contains("0xdeadf00d"));
 }
@@ -2976,15 +2980,25 @@ fn format_fssm_hdr_diag_dumps_bounded_header_and_ud_sample() {
     assert_eq!(hdr.user_data_off, Some(ud_off as u32));
     assert_eq!(hdr.user_data_count, 5);
 
+    let rs = NyrsRootSignature {
+        parameters: vec![RootParamMeta::Constants {
+            shader_register: 0,
+            register_space: 0,
+            dword_count: 4,
+        }],
+        static_samplers: Vec::new(),
+    };
     let line = format_fssm_hdr_diag(
         Some(ShaderStage::Compute),
         "NOBC FSSM stage requires unavailable metadata",
         hdr,
         &raw,
+        Some(&rs),
     );
     assert_diag_privacy_invariants(&line, "[nyxia-d3d12] fssm_hdr_diag ");
     assert!(line.contains("stage=compute "));
     assert!(line.contains("reason=NOBC FSSM stage requires unavailable metadata "));
+    assert!(line.contains("rs=[Const(4)]+ss=0 "));
     assert!(line.contains("hdr={sec=7,code_off=0x104,code_end=0x10c,ud_off=0x10c,ud_cnt=5}"));
     // 17 dwords from 0xC0..0x104 inclusive because code_off >= 0x104.
     let hdr_start = line.find("hdr_c0_104=[").expect("hdr_c0_104") + "hdr_c0_104=[".len();
@@ -2997,7 +3011,7 @@ fn format_fssm_hdr_diag_dumps_bounded_header_and_ud_sample() {
     assert_eq!(hdr_items[15], "0x00000005");
     assert_eq!(hdr_items[16], "0xcafebabe");
     // hdr_100_130 contains only 0x100 when code_off == 0x104.
-    assert!(line.contains("hdr_100_130=[0xcafebabe] t1_cnt=0 t1_sample=[] "));
+    assert!(line.contains("hdr_100_130=[0xcafebabe] t1_cnt=0 t1_skip=0 t1_sample=[] "));
     assert!(!line.contains("0xbadc0de1") && !line.contains("0xbadc0de2"));
 
     // ud_sample capped at 20 dwords (4 entries of 20 bytes) even when 25 dwords exist.
@@ -3017,8 +3031,10 @@ fn format_fssm_hdr_diag_dumps_bounded_header_and_ud_sample() {
         "NOBC FSSM stage requires unavailable metadata",
         one_ud_hdr,
         &one_ud_raw,
+        None,
     );
     assert_diag_privacy_invariants(&one_ud_line, "[nyxia-d3d12] fssm_hdr_diag ");
+    assert!(one_ud_line.contains("rs=none "));
     assert!(
         one_ud_line.ends_with("ud_sample=[0x00001000,0x00001001,0x00001002,0x00001003,0x00001004]")
     );
@@ -3033,6 +3049,7 @@ fn format_fssm_hdr_diag_dumps_bounded_header_and_ud_sample() {
         "NOBC FSSM stage requires unavailable metadata",
         hdr_100,
         &raw_100,
+        None,
     );
     assert_diag_privacy_invariants(&line_100, "[nyxia-d3d12] fssm_hdr_diag ");
     let h100_start = line_100.find("hdr_c0_104=[").expect("hdr_c0_104") + "hdr_c0_104=[".len();
@@ -3049,9 +3066,10 @@ fn format_fssm_hdr_diag_dumps_bounded_header_and_ud_sample() {
         "FSSM code_off + code_size != code_end",
         hdr_low,
         &raw_100,
+        None,
     );
     assert_diag_privacy_invariants(&line_low, "[nyxia-d3d12] fssm_hdr_diag ");
-    assert!(line_low.contains("hdr_c0_104=[] hdr_100_130=[] t1_cnt=0 t1_sample=[] "));
+    assert!(line_low.contains("hdr_c0_104=[] hdr_100_130=[] t1_cnt=0 t1_skip=0 t1_sample=[] "));
 
     // Sentinel ud_off (0xDEAD_BEEF) yields empty ud_sample.
     let mut absent_raw = raw.clone();
@@ -3063,6 +3081,7 @@ fn format_fssm_hdr_diag_dumps_bounded_header_and_ud_sample() {
         "FSSM code_off + code_size != code_end",
         absent_hdr,
         &absent_raw,
+        None,
     );
     assert_diag_privacy_invariants(&absent_line, "[nyxia-d3d12] fssm_hdr_diag ");
     assert!(absent_line.contains("stage=unknown "));
@@ -3082,6 +3101,7 @@ fn format_fssm_hdr_diag_dumps_bounded_header_and_ud_sample() {
         "NOBC FSSM stage requires unavailable metadata",
         zero_cnt_hdr,
         &raw,
+        None,
     );
     assert_diag_privacy_invariants(&zero_cnt_line, "[nyxia-d3d12] fssm_hdr_diag ");
     assert!(zero_cnt_line.ends_with("ud_sample=[]"));
@@ -3099,6 +3119,7 @@ fn format_fssm_hdr_diag_dumps_bounded_header_and_ud_sample() {
         "FSSM user-data table overlaps ISA section",
         isa_ud_hdr,
         &raw,
+        None,
     );
     assert_diag_privacy_invariants(&isa_ud_line, "[nyxia-d3d12] fssm_hdr_diag ");
     assert!(isa_ud_line.ends_with("ud_sample=[]"));
@@ -3117,13 +3138,14 @@ fn format_fssm_hdr_diag_dumps_bounded_header_and_ud_sample() {
         "FSSM user-data table overlaps ISA section",
         pre_isa_ud_hdr,
         &raw,
+        None,
     );
     assert_diag_privacy_invariants(&pre_isa_ud_line, "[nyxia-d3d12] fssm_hdr_diag ");
     assert!(pre_isa_ud_line.ends_with("ud_sample=[0xcafebabe]"));
     assert!(!pre_isa_ud_line.contains("0xbadc0de1"));
 
     // Minimal 0xF0 header stops hdr_c0_104 at 0xEC (12 dwords), emits empty hdr_100_130 /
-    // t1_cnt=0 / t1_sample=[], and excludes ISA bytes at 0xF0+.
+    // t1_cnt=0 / t1_skip=0 / t1_sample=[], and excludes ISA bytes at 0xF0+.
     let mut min_raw = build_fssm_image(&minimal_ps_isa(), 2);
     min_raw[FSSM_MIN_HEADER_BYTES..FSSM_MIN_HEADER_BYTES + 4]
         .copy_from_slice(&0xDEAD_F00Du32.to_le_bytes());
@@ -3135,10 +3157,11 @@ fn format_fssm_hdr_diag_dumps_bounded_header_and_ud_sample() {
         "FSSM code_off + code_size != code_end",
         min_hdr,
         &min_raw,
+        None,
     );
     assert_diag_privacy_invariants(&min_line, "[nyxia-d3d12] fssm_hdr_diag ");
     assert!(min_line.contains("ud_off=none,ud_cnt=0"));
-    assert!(min_line.contains("hdr_100_130=[] t1_cnt=0 t1_sample=[] ud_sample=[]"));
+    assert!(min_line.contains("hdr_100_130=[] t1_cnt=0 t1_skip=0 t1_sample=[] ud_sample=[]"));
     let min_start = min_line.find("hdr_c0_104=[").expect("hdr_c0_104") + "hdr_c0_104=[".len();
     let min_end = min_line[min_start..].find(']').expect("hdr close") + min_start;
     let min_items: Vec<&str> = min_line[min_start..min_end].split(',').collect();
@@ -3182,7 +3205,7 @@ fn format_fssm_hdr_diag_isa_exclusion_and_table1_boundaries() {
         }
 
         let hdr = FssmDiagHeader::from_raw(&raw, 6, code_off, code_end);
-        let line = format_fssm_hdr_diag(Some(ShaderStage::Vertex), "boundary", hdr, &raw);
+        let line = format_fssm_hdr_diag(Some(ShaderStage::Vertex), "boundary", hdr, &raw, None);
         assert_diag_privacy_invariants(&line, "[nyxia-d3d12] fssm_hdr_diag ");
         assert!(!line.contains("0xfaceb00c") && !line.contains("0xfaceb00d"));
 
@@ -3231,9 +3254,10 @@ fn format_fssm_hdr_diag_isa_exclusion_and_table1_boundaries() {
         "FSSM code_off + code_size != code_end",
         mismatch_hdr,
         &mismatch_raw,
+        None,
     );
     assert_diag_privacy_invariants(&mismatch_line, "[nyxia-d3d12] fssm_hdr_diag ");
-    assert!(mismatch_line.contains("t1_cnt=1 t1_sample=[] ud_sample=[]"));
+    assert!(mismatch_line.contains("t1_cnt=1 t1_skip=0 t1_sample=[] ud_sample=[]"));
     assert!(!mismatch_line.contains("0xdeadc0de"));
 
     let mismatch_sgpr = format_fssm_sgpr_diag(
@@ -3249,7 +3273,7 @@ fn format_fssm_hdr_diag_isa_exclusion_and_table1_boundaries() {
         None,
     );
     assert_diag_privacy_invariants(&mismatch_sgpr, "[nyxia-d3d12] fssm_sgpr_diag ");
-    assert!(mismatch_sgpr.ends_with("t1_cnt=1 t1_sample=[]"));
+    assert!(mismatch_sgpr.ends_with("t1_cnt=1 t1_skip=0 t1_sample=[] ud_sample=[]"));
     assert!(!mismatch_sgpr.contains("0xdeadc0de"));
 
     // 3. t1_cnt == 0 yields empty t1_sample even when bytes follow code_end.
@@ -3263,9 +3287,10 @@ fn format_fssm_hdr_diag_isa_exclusion_and_table1_boundaries() {
         "zero_t1",
         zero_t1_hdr,
         &zero_t1_raw,
+        None,
     );
     assert_diag_privacy_invariants(&zero_t1_line, "[nyxia-d3d12] fssm_hdr_diag ");
-    assert!(zero_t1_line.contains("t1_cnt=0 t1_sample=[] "));
+    assert!(zero_t1_line.contains("t1_cnt=0 t1_skip=0 t1_sample=[] "));
 
     // 4. t1_sample clamps by ud_off (e.g. only 2 dwords between code_end and ud_off even when
     //    t1_cnt declares 2 entries) and handles huge t1_cnt without overflow.
@@ -3287,12 +3312,12 @@ fn format_fssm_hdr_diag_isa_exclusion_and_table1_boundaries() {
         "t1_cap",
         cap_t1_hdr,
         &cap_t1_raw,
+        None,
     );
     assert_diag_privacy_invariants(&cap_t1_line, "[nyxia-d3d12] fssm_hdr_diag ");
-    assert!(
-        cap_t1_line
-            .contains("t1_cnt=4294967295 t1_sample=[0x00007001,0x00007002] ud_sample=[0x00008001")
-    );
+    assert!(cap_t1_line.contains(
+        "t1_cnt=4294967295 t1_skip=0 t1_sample=[0x00007001,0x00007002] ud_sample=[0x00008001"
+    ));
 }
 
 const FSSM_DIAG_CHILD_ENV: &str = "NYXIA_FSSM_DIAG_CHILD";
@@ -3398,15 +3423,29 @@ fn trigger_fssm_diags_inner() {
     let cs_container = parse_dxbc_container(&cs_dxbc).unwrap();
     for _ in 0..2 {
         assert!(
-            compile_nobc_fssm_to_spirv(&cs_container, &cs_dxil, ShaderStage::Compute, None)
-                .is_err()
+            compile_nobc_fssm_to_spirv(
+                &cs_container,
+                &cs_dxil,
+                ShaderStage::Compute,
+                Some(&sgpr_rs)
+            )
+            .is_err()
         );
     }
     for i in 0..(MAX_FSSM_HDR_DIAG_LINES + 5) {
         let bad_fssm =
             build_fssm_image_with_user_data(&[S_ENDPGM], 100 + i, Some(0xDEAD_BEEF), Some(1), &[]);
         let bad_dxil = wrap_fssm_in_nobc_dxil(5, &bad_fssm);
-        assert!(unpack_nobc_fssm(&bad_dxil).is_err());
+        if i == 0 {
+            let bad_dxbc = build_dxbc_container(&[(b"DXIL", &bad_dxil)]);
+            let bad_c = parse_dxbc_container(&bad_dxbc).unwrap();
+            assert!(
+                compile_nobc_fssm_to_spirv(&bad_c, &bad_dxil, ShaderStage::Compute, Some(&sgpr_rs))
+                    .is_err()
+            );
+        } else {
+            assert!(unpack_nobc_fssm(&bad_dxil).is_err());
+        }
     }
 }
 
@@ -3462,7 +3501,7 @@ fn fssm_diag_trace_enabled_dedups_and_caps_and_disabled_emits_nothing() {
     assert!(first_sgpr.contains("stage=fragment reason=uncovered_sgpr uncovered=[s0,s1] "));
     assert!(first_sgpr.contains("rs=[Const(4)]+ss=0 "));
     assert!(first_sgpr.contains("hdr={sec=3,code_off=0x100,"));
-    assert!(first_sgpr.contains("hdr_100_130=[] t1_cnt=0 t1_sample=[]"));
+    assert!(first_sgpr.contains("hdr_100_130=[] t1_cnt=0 t1_skip=0 t1_sample=[] ud_sample=["));
     assert_eq!(
         sgpr_lines
             .iter()
@@ -3471,19 +3510,27 @@ fn fssm_diag_trace_enabled_dedups_and_caps_and_disabled_emits_nothing() {
         1,
         "duplicate sgpr pattern should emit once"
     );
-    // Compute header diag must label stage=compute and show hdr_c0_104 and new fields.
+    // Compute header diag must label stage=compute and show rs, hdr_c0_104, and new fields.
     assert!(
-        hdr_lines.iter().any(|l| l
-            .contains("stage=compute reason=NOBC FSSM stage requires unavailable metadata ")
-            && l.contains("hdr_100_130=[] t1_cnt=0 t1_sample=[]")),
+        hdr_lines.iter().any(|l| l.contains(
+            "stage=compute reason=NOBC FSSM stage requires unavailable metadata rs=[Const(4)]+ss=0 "
+        ) && l
+            .contains("hdr_100_130=[] t1_cnt=0 t1_skip=0 t1_sample=[] ud_sample=[]")),
         "missing compute hdr diag:\n{}",
         hdr_lines.join("\n")
     );
     assert!(
         hdr_lines.iter().any(|l| l.contains(
-            "stage=compute reason=FSSM user-data table count non-zero with absent offset sentinel "
+            "stage=compute reason=FSSM user-data table count non-zero with absent offset sentinel rs=[Const(4)]+ss=0 "
         )),
-        "missing user-data parse hdr diag:\n{}",
+        "missing threaded root_sig on user-data parse hdr diag:\n{}",
+        hdr_lines.join("\n")
+    );
+    assert!(
+        hdr_lines.iter().any(|l| l.contains(
+            "stage=compute reason=FSSM user-data table count non-zero with absent offset sentinel rs=none "
+        )),
+        "missing rs=none user-data parse hdr diag:\n{}",
         hdr_lines.join("\n")
     );
 }
@@ -3929,5 +3976,190 @@ fn vs_prolog_swappc_fails_closed_on_duplicate_dst_pair() {
     assert!(
         compile_vs_words(&dup_dst, &[]).is_err(),
         "expected failure when two s_swappc_b64 share dst s[30:31]"
+    );
+}
+
+#[test]
+fn format_fssm_vgpr_diag_sanitizes_isg_and_formats_t1_skip_and_sample() {
+    let read_vgprs: std::collections::BTreeSet<u8> = [0, 2, 5].into_iter().collect();
+    let long_name = "ABCDEFGHIJKLMNOPQRSTUVWXYZ_0123456789_EXTRA";
+    let inputs = vec![
+        DxbcSignatureElement {
+            semantic_name: "POSITION".to_string(),
+            semantic_index: 0,
+            system_value_type: 0,
+            component_type: 3,
+            register: 0,
+            mask: 0xF,
+        },
+        DxbcSignatureElement {
+            semantic_name: "TEX/COORD-bad\\name!".to_string(),
+            semantic_index: 2,
+            system_value_type: 0,
+            component_type: 3,
+            register: 1,
+            mask: 0x3,
+        },
+        DxbcSignatureElement {
+            semantic_name: "///---".to_string(),
+            semantic_index: 0,
+            system_value_type: 6,
+            component_type: 1,
+            register: 2,
+            mask: 0x1,
+        },
+        DxbcSignatureElement {
+            semantic_name: long_name.to_string(),
+            semantic_index: 1,
+            system_value_type: 0,
+            component_type: 3,
+            register: 3,
+            mask: 0x7,
+        },
+    ];
+
+    let code_off = 0x110usize;
+    let code_size = 8usize;
+    let code_end = code_off + code_size;
+    let pad_dwords = 3usize;
+    let t1_dwords = 5usize;
+    let ud_off = code_end + (pad_dwords + t1_dwords) * 4;
+    let mut raw = vec![0u8; ud_off + 20];
+    raw[0xC0..0xC4].copy_from_slice(&(code_off as u32).to_le_bytes());
+    raw[0xC8..0xCC].copy_from_slice(&(code_size as u32).to_le_bytes());
+    raw[0xE8..0xEC].copy_from_slice(&(code_end as u32).to_le_bytes());
+    raw[0xF0..0xF4].copy_from_slice(&(ud_off as u32).to_le_bytes());
+    raw[0xF8..0xFC].copy_from_slice(&1u32.to_le_bytes());
+    raw[0xFC..0x100].copy_from_slice(&1u32.to_le_bytes());
+    raw[code_off..code_off + 4].copy_from_slice(&0xDEAD_C0DEu32.to_le_bytes());
+    for i in 0..pad_dwords {
+        let off = code_end + i * 4;
+        raw[off..off + 4].copy_from_slice(&S_CODE_END.to_le_bytes());
+    }
+    for i in 0..t1_dwords {
+        let off = code_end + (pad_dwords + i) * 4;
+        raw[off..off + 4].copy_from_slice(&(0x6100 + i as u32).to_le_bytes());
+    }
+    let hdr = FssmDiagHeader::from_raw(&raw, 4, code_off, code_end);
+    let line = format_fssm_vgpr_diag(
+        ShaderStage::Vertex,
+        "vertex_vgpr_unmapped",
+        &read_vgprs,
+        &inputs,
+        hdr,
+        &raw,
+    );
+    assert_diag_privacy_invariants(&line, "[nyxia-d3d12] fssm_vgpr_diag ");
+    assert!(!line.contains("0xdeadc0de"));
+    assert_eq!(
+        line,
+        format!(
+            "[nyxia-d3d12] fssm_vgpr_diag stage=vertex reason=vertex_vgpr_unmapped read_vgprs=[v0,v2,v5] isg=[POSITION0:sv=0:r0:m0xf,TEXCOORDbadname2:sv=0:r1:m0x3,?0:sv=6:r2:m0x1,ABCDEFGHIJKLMNOPQRSTUVWXYZ_012341:sv=0:r3:m0x7] hdr={{sec=4,code_off=0x110,ud_off=0x{ud_off:x},ud_cnt=1}} t1_cnt=1 t1_skip=3 t1_sample=[0x00006100,0x00006101,0x00006102,0x00006103,0x00006104]"
+        )
+    );
+
+    // ISG element list caps at 16 entries with a remaining count suffix.
+    let many_inputs: Vec<DxbcSignatureElement> = (0..19u32)
+        .map(|i| DxbcSignatureElement {
+            semantic_name: "ATTR".to_string(),
+            semantic_index: i,
+            system_value_type: 0,
+            component_type: 3,
+            register: i,
+            mask: 0xF,
+        })
+        .collect();
+    let capped_line = format_fssm_vgpr_diag(
+        ShaderStage::Fragment,
+        "fragment_vgpr_unmapped",
+        &read_vgprs,
+        &many_inputs,
+        hdr,
+        &raw,
+    );
+    assert_diag_privacy_invariants(&capped_line, "[nyxia-d3d12] fssm_vgpr_diag ");
+    assert!(capped_line.contains("ATTR15:sv=0:r15:m0xf,+3] "));
+    assert!(!capped_line.contains("ATTR16:"));
+}
+
+#[test]
+fn fssm_vgpr_diag_child_runner() {
+    if std::env::var_os(FSSM_DIAG_CHILD_ENV).is_none() {
+        return;
+    }
+    // 1. Vertex unmapped VGPR repeated twice -> deduplicated to 1 line.
+    let vs_isg = build_sig1_chunk(&[("POSITION", 0, 0, 3, 0, 0xF)]);
+    let mut vs_isa = vec![vop1(1, 2, 0x100 + 1), vop1(1, 3, 0xF2)];
+    vs_isa.extend_from_slice(&exp_inst(12, 0xF, 2, 2, 2, 3, false, true, false));
+    vs_isa.push(S_ENDPGM);
+    let vs_dxil = wrap_fssm_in_nobc_dxil(1, &build_fssm_image(&vs_isa, 2));
+    let vs_dxbc = build_dxbc_container(&[(b"ISG1", &vs_isg), (b"DXIL", &vs_dxil)]);
+    let vs_c = parse_dxbc_container(&vs_dxbc).unwrap();
+    for _ in 0..2 {
+        assert!(compile_nobc_fssm_to_spirv(&vs_c, &vs_dxil, ShaderStage::Vertex, None).is_err());
+    }
+
+    // 2. Fragment unmapped VGPR + distinct vertex shaders exceeding MAX_FSSM_VGPR_DIAG_LINES.
+    let ps_isg = build_sig1_chunk(&[("TEXCOORD", 0, 0, 3, 0, 0x3)]);
+    let mut ps_isa = exp_inst(0, 0x1, 2, 0, 0, 0, false, true, false).to_vec();
+    ps_isa.push(S_ENDPGM);
+    let ps_dxil = wrap_fssm_in_nobc_dxil(0, &build_fssm_image(&ps_isa, 3));
+    let ps_dxbc = build_dxbc_container(&[(b"ISG1", &ps_isg), (b"DXIL", &ps_dxil)]);
+    let ps_c = parse_dxbc_container(&ps_dxbc).unwrap();
+    assert!(compile_nobc_fssm_to_spirv(&ps_c, &ps_dxil, ShaderStage::Fragment, None).is_err());
+
+    for i in 0..(MAX_FSSM_VGPR_DIAG_LINES + 4) {
+        let extra_dxil = wrap_fssm_in_nobc_dxil(1, &build_fssm_image(&vs_isa, 10 + i));
+        let extra_dxbc = build_dxbc_container(&[(b"ISG1", &vs_isg), (b"DXIL", &extra_dxil)]);
+        let extra_c = parse_dxbc_container(&extra_dxbc).unwrap();
+        assert!(
+            compile_nobc_fssm_to_spirv(&extra_c, &extra_dxil, ShaderStage::Vertex, None).is_err()
+        );
+    }
+}
+
+#[test]
+fn fssm_vgpr_diag_trace_enabled_dedups_and_caps_and_disabled_emits_nothing() {
+    let disabled_stderr = run_fssm_diag_child("fssm_vgpr_diag_child_runner", None);
+    assert!(
+        !disabled_stderr.contains("[nyxia-d3d12] fssm_vgpr_diag"),
+        "disabled path emitted vgpr diag:\n{disabled_stderr}"
+    );
+
+    let enabled_stderr = run_fssm_diag_child("fssm_vgpr_diag_child_runner", Some("1"));
+    let vgpr_lines: Vec<&str> = enabled_stderr
+        .lines()
+        .filter(|l| l.starts_with("[nyxia-d3d12] fssm_vgpr_diag "))
+        .collect();
+    assert_eq!(
+        vgpr_lines.len(),
+        MAX_FSSM_VGPR_DIAG_LINES as usize,
+        "expected exactly {MAX_FSSM_VGPR_DIAG_LINES} unique vgpr diag lines, got {}:\n{enabled_stderr}",
+        vgpr_lines.len()
+    );
+    for line in &vgpr_lines {
+        assert_diag_privacy_invariants(line, "[nyxia-d3d12] fssm_vgpr_diag ");
+    }
+    assert!(
+        vgpr_lines[0].contains(
+            "stage=vertex reason=vertex_vgpr_unmapped read_vgprs=[v1] isg=[POSITION0:sv=0:r0:m0xf] "
+        ),
+        "unexpected first vgpr diag line:\n{}",
+        vgpr_lines[0]
+    );
+    assert_eq!(
+        vgpr_lines
+            .iter()
+            .filter(|l| l.contains("hdr={sec=2,code_off=0xf0,"))
+            .count(),
+        1,
+        "duplicate vertex vgpr pattern should emit once"
+    );
+    assert!(
+        vgpr_lines.iter().any(|l| l.contains(
+            "stage=fragment reason=fragment_vgpr_unmapped read_vgprs=[v2] isg=[TEXCOORD0:sv=0:r0:m0x3] "
+        )),
+        "missing fragment vgpr diag line:\n{}",
+        vgpr_lines.join("\n")
     );
 }

@@ -50,7 +50,7 @@ use gfx10_spv::spirv::{
     emit_fragment_root_with, emit_vertex_root_with,
 };
 
-use crate::dxbc::DxbcContainer;
+use crate::dxbc::{DxbcContainer, DxbcSignatureElement};
 use crate::dxil::parse_dxil_program_header_raw;
 use crate::root_sig::{NyrsRootSignature, RootParamMeta};
 use crate::shader::ShaderBridgeError;
@@ -125,11 +125,20 @@ pub const MAX_FSSM_SGPR_DIAG_LINES: u32 = 64;
 /// Maximum number of unique `fssm_hdr_diag` lines emitted per process.
 pub const MAX_FSSM_HDR_DIAG_LINES: u32 = 48;
 
+/// Maximum number of unique `fssm_vgpr_diag` lines emitted per process.
+pub const MAX_FSSM_VGPR_DIAG_LINES: u32 = 16;
+
 /// Maximum number of `FssmUserDataEntry` items formatted in `fssm_sgpr_diag`.
 const MAX_FSSM_DIAG_UD_ENTRIES: usize = 16;
 
 /// Maximum number of unique instruction mnemonics formatted in `fssm_sgpr_diag`.
 const MAX_FSSM_DIAG_INSTS: usize = 6;
+
+/// Maximum number of `ISG` elements formatted in `fssm_vgpr_diag`.
+const MAX_FSSM_VGPR_DIAG_ISG_ELEMENTS: usize = 16;
+
+/// Maximum length of a sanitized semantic name formatted in `fssm_vgpr_diag`.
+const MAX_FSSM_VGPR_DIAG_SEMANTIC_CHARS: usize = 32;
 
 /// Start offset of the bounded `FSSM` header dword window dumped in `fssm_hdr_diag`.
 const FSSM_HDR_WINDOW_START: usize = 0xC0;
@@ -146,8 +155,8 @@ const FSSM_HDR_EXT_WINDOW_END: usize = 0x130;
 /// Offset of the `FSSM` Table 1 entry count field (`u32` LE).
 const FSSM_T1_COUNT_OFFSET: usize = 0xF8;
 
-/// Maximum number of sample dwords read from Table 1 starting at `code_end`.
-const FSSM_T1_SAMPLE_MAX_DWORDS: usize = 10;
+/// Maximum number of sample dwords read from Table 1 after skipping leading `s_code_end`.
+const FSSM_T1_SAMPLE_MAX_DWORDS: usize = 40;
 
 /// Maximum number of sample dwords read at `user_data_off` in `fssm_hdr_diag`.
 const FSSM_UD_SAMPLE_MAX_DWORDS: usize = 20;
@@ -245,10 +254,20 @@ type SgprDiagKey = (
     String,
     Option<&'static str>,
 );
-type HdrDiagKey = (&'static str, &'static str, u32, usize, Option<u32>, u32);
+type HdrDiagKey = (
+    &'static str,
+    &'static str,
+    u32,
+    usize,
+    Option<u32>,
+    u32,
+    String,
+);
+type VgprDiagKey = (&'static str, &'static str, Vec<u8>, String, u32, usize);
 
 static SGPR_DIAG_DEDUPER: DiagDeduper<SgprDiagKey> = DiagDeduper::new(MAX_FSSM_SGPR_DIAG_LINES);
 static HDR_DIAG_DEDUPER: DiagDeduper<HdrDiagKey> = DiagDeduper::new(MAX_FSSM_HDR_DIAG_LINES);
+static VGPR_DIAG_DEDUPER: DiagDeduper<VgprDiagKey> = DiagDeduper::new(MAX_FSSM_VGPR_DIAG_LINES);
 
 struct FssmSgprDiagCtx<'a> {
     stage: ShaderStage,
@@ -282,6 +301,52 @@ fn format_sgpr_list(sgprs: &[u8]) -> String {
             out.push(',');
         }
         let _ = write!(out, "s{sgpr}");
+    }
+    out
+}
+
+fn format_vgpr_list(vgprs: &BTreeSet<u8>) -> String {
+    let mut out = String::new();
+    for (i, &vgpr) in vgprs.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let _ = write!(out, "v{vgpr}");
+    }
+    out
+}
+
+fn sanitize_semantic_name(name: &str) -> String {
+    let s: String = name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .take(MAX_FSSM_VGPR_DIAG_SEMANTIC_CHARS)
+        .collect();
+    if s.is_empty() { "?".to_string() } else { s }
+}
+
+fn format_isg_summary(inputs: &[DxbcSignatureElement]) -> String {
+    let mut out = String::new();
+    for (i, el) in inputs
+        .iter()
+        .take(MAX_FSSM_VGPR_DIAG_ISG_ELEMENTS)
+        .enumerate()
+    {
+        if i > 0 {
+            out.push(',');
+        }
+        let _ = write!(
+            out,
+            "{}{}:sv={}:r{}:m0x{:x}",
+            sanitize_semantic_name(&el.semantic_name),
+            el.semantic_index,
+            el.system_value_type,
+            el.register,
+            el.mask,
+        );
+    }
+    if inputs.len() > MAX_FSSM_VGPR_DIAG_ISG_ELEMENTS {
+        let _ = write!(out, ",+{}", inputs.len() - MAX_FSSM_VGPR_DIAG_ISG_ELEMENTS);
     }
     out
 }
@@ -558,6 +623,7 @@ pub fn collect_uncovered_sgpr_insts_from_isa(
 struct FssmExtDiag {
     hdr_100_130: String,
     t1_cnt: u32,
+    t1_skip: usize,
     t1_sample: String,
     valid_code_range: bool,
 }
@@ -613,10 +679,10 @@ fn extract_fssm_ext_diag(hdr: FssmDiagHeader, raw: &[u8]) -> FssmExtDiag {
     let t1_cnt = read_fssm_t1_count(hdr, raw);
     let valid_code_range = is_code_range_consistent(hdr, raw);
 
+    let mut t1_skip = 0usize;
     let mut t1_sample = String::new();
     if t1_cnt > 0 && valid_code_range {
         let t1_bytes = (t1_cnt as usize).saturating_mul(FSSM_USER_DATA_ENTRY_BYTES);
-        let t1_byte_end = hdr.code_end.saturating_add(t1_bytes);
         let ud_off_cap = match hdr.user_data_off {
             Some(ud_off)
                 if ud_off != FSSM_NO_USER_DATA_OFFSET && (ud_off as usize) >= hdr.code_end =>
@@ -625,9 +691,25 @@ fn extract_fssm_ext_diag(hdr: FssmDiagHeader, raw: &[u8]) -> FssmExtDiag {
             }
             _ => raw.len(),
         };
-        let t1_limit = raw.len().min(t1_byte_end).min(ud_off_cap);
+        let t1_region_end = raw.len().min(ud_off_cap);
+        let mut cursor = hdr.code_end;
+        while let Some(end) = cursor.checked_add(4) {
+            if end > t1_region_end {
+                break;
+            }
+            if cursor < hdr.code_end && end > hdr.code_off {
+                break;
+            }
+            if read_u32_le(raw, cursor) == S_CODE_END {
+                t1_skip += 1;
+                cursor = end;
+            } else {
+                break;
+            }
+        }
+        let t1_limit = t1_region_end.min(cursor.saturating_add(t1_bytes));
         for i in 0..FSSM_T1_SAMPLE_MAX_DWORDS {
-            let Some(pos) = hdr.code_end.checked_add(i * 4) else {
+            let Some(pos) = cursor.checked_add(i * 4) else {
                 break;
             };
             let Some(end) = pos.checked_add(4) else {
@@ -649,79 +731,20 @@ fn extract_fssm_ext_diag(hdr: FssmDiagHeader, raw: &[u8]) -> FssmExtDiag {
     FssmExtDiag {
         hdr_100_130,
         t1_cnt,
+        t1_skip,
         t1_sample,
         valid_code_range,
     }
 }
 
-/// Format a single-line, privacy-safe `fssm_sgpr_diag` trace record.
-#[must_use]
-#[allow(clippy::too_many_arguments)]
-pub fn format_fssm_sgpr_diag(
-    stage: ShaderStage,
-    reason: &str,
-    uncovered: &[u8],
-    read: &BTreeSet<u8>,
-    user_data: &[FssmUserDataEntry],
-    root_sig: Option<&NyrsRootSignature>,
-    insts: &[String],
-    hdr: FssmDiagHeader,
-    raw: &[u8],
-    swappc_skip: Option<&str>,
-) -> String {
-    let read_vec: Vec<u8> = read.iter().copied().collect();
-    let mut ud_off = String::new();
-    write_opt_hex(&mut ud_off, hdr.user_data_off);
-    let insts_slice = &insts[..insts.len().min(MAX_FSSM_DIAG_INSTS)];
-    let ext = extract_fssm_ext_diag(hdr, raw);
-    let mut line = format!(
-        "[nyxia-d3d12] fssm_sgpr_diag stage={} reason={} uncovered=[{}] read=[{}] ud=[{}] rs={} insts=[{}] hdr={{sec={},code_off=0x{:x},ud_off={},ud_cnt={}}} hdr_100_130=[{}] t1_cnt={} t1_sample=[{}]",
-        stage_label(Some(stage)),
-        reason,
-        format_sgpr_list(uncovered),
-        format_sgpr_list(&read_vec),
-        format_user_data_summary(user_data),
-        format_root_sig_summary(root_sig),
-        insts_slice.join(","),
-        hdr.section_count,
-        hdr.code_off,
-        ud_off,
-        hdr.user_data_count,
-        ext.hdr_100_130,
-        ext.t1_cnt,
-        ext.t1_sample,
-    );
-    if let Some(skip) = swappc_skip {
-        let _ = write!(line, " swappc_skip={skip}");
-    }
-    line
-}
-
-/// Format a single-line, privacy-safe `fssm_hdr_diag` trace record.
-#[must_use]
-pub fn format_fssm_hdr_diag(
-    stage: Option<ShaderStage>,
-    reason: &str,
-    hdr: FssmDiagHeader,
-    raw: &[u8],
-) -> String {
-    let mut ud_off_str = String::new();
-    write_opt_hex(&mut ud_off_str, hdr.user_data_off);
-
-    let hdr_limit = raw
-        .len()
-        .min(hdr.code_off)
-        .min(FSSM_HDR_WINDOW_END_INCLUSIVE + 4);
-    let hdr_words = format_bounded_dword_window(raw, FSSM_HDR_WINDOW_START, hdr_limit);
-    let ext = extract_fssm_ext_diag(hdr, raw);
-
+fn extract_fssm_ud_sample(hdr: FssmDiagHeader, raw: &[u8], valid_code_range: bool) -> String {
     let mut ud_sample = String::new();
     if hdr.user_data_count > 0
         && let Some(ud_off) = hdr.user_data_off
         && ud_off != FSSM_NO_USER_DATA_OFFSET
     {
         let isa_start = hdr.code_off;
-        let isa_end = if ext.valid_code_range {
+        let isa_end = if valid_code_range {
             hdr.code_end
         } else {
             raw.len()
@@ -748,11 +771,80 @@ pub fn format_fssm_hdr_diag(
             let _ = write!(ud_sample, "0x{:08x}", read_u32_le(raw, pos));
         }
     }
+    ud_sample
+}
+
+/// Format a single-line, privacy-safe `fssm_sgpr_diag` trace record.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn format_fssm_sgpr_diag(
+    stage: ShaderStage,
+    reason: &str,
+    uncovered: &[u8],
+    read: &BTreeSet<u8>,
+    user_data: &[FssmUserDataEntry],
+    root_sig: Option<&NyrsRootSignature>,
+    insts: &[String],
+    hdr: FssmDiagHeader,
+    raw: &[u8],
+    swappc_skip: Option<&str>,
+) -> String {
+    let read_vec: Vec<u8> = read.iter().copied().collect();
+    let mut ud_off = String::new();
+    write_opt_hex(&mut ud_off, hdr.user_data_off);
+    let insts_slice = &insts[..insts.len().min(MAX_FSSM_DIAG_INSTS)];
+    let ext = extract_fssm_ext_diag(hdr, raw);
+    let ud_sample = extract_fssm_ud_sample(hdr, raw, ext.valid_code_range);
+    let mut line = format!(
+        "[nyxia-d3d12] fssm_sgpr_diag stage={} reason={} uncovered=[{}] read=[{}] ud=[{}] rs={} insts=[{}] hdr={{sec={},code_off=0x{:x},ud_off={},ud_cnt={}}} hdr_100_130=[{}] t1_cnt={} t1_skip={} t1_sample=[{}] ud_sample=[{}]",
+        stage_label(Some(stage)),
+        reason,
+        format_sgpr_list(uncovered),
+        format_sgpr_list(&read_vec),
+        format_user_data_summary(user_data),
+        format_root_sig_summary(root_sig),
+        insts_slice.join(","),
+        hdr.section_count,
+        hdr.code_off,
+        ud_off,
+        hdr.user_data_count,
+        ext.hdr_100_130,
+        ext.t1_cnt,
+        ext.t1_skip,
+        ext.t1_sample,
+        ud_sample,
+    );
+    if let Some(skip) = swappc_skip {
+        let _ = write!(line, " swappc_skip={skip}");
+    }
+    line
+}
+
+/// Format a single-line, privacy-safe `fssm_hdr_diag` trace record.
+#[must_use]
+pub fn format_fssm_hdr_diag(
+    stage: Option<ShaderStage>,
+    reason: &str,
+    hdr: FssmDiagHeader,
+    raw: &[u8],
+    root_sig: Option<&NyrsRootSignature>,
+) -> String {
+    let mut ud_off_str = String::new();
+    write_opt_hex(&mut ud_off_str, hdr.user_data_off);
+
+    let hdr_limit = raw
+        .len()
+        .min(hdr.code_off)
+        .min(FSSM_HDR_WINDOW_END_INCLUSIVE + 4);
+    let hdr_words = format_bounded_dword_window(raw, FSSM_HDR_WINDOW_START, hdr_limit);
+    let ext = extract_fssm_ext_diag(hdr, raw);
+    let ud_sample = extract_fssm_ud_sample(hdr, raw, ext.valid_code_range);
 
     format!(
-        "[nyxia-d3d12] fssm_hdr_diag stage={} reason={} hdr={{sec={},code_off=0x{:x},code_end=0x{:x},ud_off={},ud_cnt={}}} hdr_c0_104=[{}] hdr_100_130=[{}] t1_cnt={} t1_sample=[{}] ud_sample=[{}]",
+        "[nyxia-d3d12] fssm_hdr_diag stage={} reason={} rs={} hdr={{sec={},code_off=0x{:x},code_end=0x{:x},ud_off={},ud_cnt={}}} hdr_c0_104=[{}] hdr_100_130=[{}] t1_cnt={} t1_skip={} t1_sample=[{}] ud_sample=[{}]",
         stage_label(stage),
         reason,
+        format_root_sig_summary(root_sig),
         hdr.section_count,
         hdr.code_off,
         hdr.code_end,
@@ -761,8 +853,38 @@ pub fn format_fssm_hdr_diag(
         hdr_words,
         ext.hdr_100_130,
         ext.t1_cnt,
+        ext.t1_skip,
         ext.t1_sample,
         ud_sample,
+    )
+}
+
+/// Format a single-line, privacy-safe `fssm_vgpr_diag` trace record.
+#[must_use]
+pub fn format_fssm_vgpr_diag(
+    stage: ShaderStage,
+    reason: &str,
+    read_vgprs: &BTreeSet<u8>,
+    inputs: &[DxbcSignatureElement],
+    hdr: FssmDiagHeader,
+    raw: &[u8],
+) -> String {
+    let mut ud_off = String::new();
+    write_opt_hex(&mut ud_off, hdr.user_data_off);
+    let ext = extract_fssm_ext_diag(hdr, raw);
+    format!(
+        "[nyxia-d3d12] fssm_vgpr_diag stage={} reason={} read_vgprs=[{}] isg=[{}] hdr={{sec={},code_off=0x{:x},ud_off={},ud_cnt={}}} t1_cnt={} t1_skip={} t1_sample=[{}]",
+        stage_label(Some(stage)),
+        reason,
+        format_vgpr_list(read_vgprs),
+        format_isg_summary(inputs),
+        hdr.section_count,
+        hdr.code_off,
+        ud_off,
+        hdr.user_data_count,
+        ext.t1_cnt,
+        ext.t1_skip,
+        ext.t1_sample,
     )
 }
 
@@ -822,11 +944,13 @@ fn maybe_emit_fssm_hdr_diag(
     section_count: u32,
     code_off: usize,
     code_end: usize,
+    root_sig: Option<&NyrsRootSignature>,
 ) {
     if !crate::trace::d3d12_trace_enabled() || HDR_DIAG_DEDUPER.is_full() {
         return;
     }
     let hdr = FssmDiagHeader::from_raw(raw, section_count, code_off, code_end);
+    let root_sig_summary = format_root_sig_summary(root_sig);
     let key = (
         stage_label(stage),
         reason,
@@ -834,11 +958,50 @@ fn maybe_emit_fssm_hdr_diag(
         hdr.code_off,
         hdr.user_data_off,
         hdr.user_data_count,
+        root_sig_summary,
     );
     if !HDR_DIAG_DEDUPER.try_acquire(key) {
         return;
     }
-    eprintln!("{}", format_fssm_hdr_diag(stage, reason, hdr, raw));
+    eprintln!(
+        "{}",
+        format_fssm_hdr_diag(stage, reason, hdr, raw, root_sig)
+    );
+}
+
+fn maybe_emit_fssm_vgpr_diag(
+    stage: ShaderStage,
+    reason: &'static str,
+    read_vgprs: &BTreeSet<u8>,
+    inputs: &[DxbcSignatureElement],
+    unpacked: &UnpackedFssm,
+) {
+    if !crate::trace::d3d12_trace_enabled() || VGPR_DIAG_DEDUPER.is_full() {
+        return;
+    }
+    let read_vec: Vec<u8> = read_vgprs.iter().copied().collect();
+    let isg_summary = format_isg_summary(inputs);
+    let key = (
+        stage_label(Some(stage)),
+        reason,
+        read_vec,
+        isg_summary,
+        unpacked.section_count,
+        unpacked.code_off,
+    );
+    if !VGPR_DIAG_DEDUPER.try_acquire(key) {
+        return;
+    }
+    let hdr = FssmDiagHeader::from_raw(
+        &unpacked.raw,
+        unpacked.section_count,
+        unpacked.code_off,
+        unpacked.code_end,
+    );
+    eprintln!(
+        "{}",
+        format_fssm_vgpr_diag(stage, reason, read_vgprs, inputs, hdr, &unpacked.raw)
+    );
 }
 
 /// One entry from the optional `FSSM` v0x101 user-data SGPR table.
@@ -949,6 +1112,14 @@ pub fn unpack_nobc_fssm_with_limit(
     dxil_bytes: &[u8],
     max_uncompressed: usize,
 ) -> Result<UnpackedFssm, ShaderBridgeError> {
+    unpack_nobc_fssm_with_diag_ctx(dxil_bytes, max_uncompressed, None)
+}
+
+fn unpack_nobc_fssm_with_diag_ctx(
+    dxil_bytes: &[u8],
+    max_uncompressed: usize,
+    root_sig: Option<&NyrsRootSignature>,
+) -> Result<UnpackedFssm, ShaderBridgeError> {
     let (stage, regions) = xbch_candidate_regions(dxil_bytes)?;
     // Prefer the pre-bitcode extension region when present, then fall back to the
     // post-NOBC tail, keeping decompression strictly bounded to the matched region.
@@ -956,7 +1127,7 @@ pub fn unpack_nobc_fssm_with_limit(
         ShaderBridgeError::Malformed("NOBC DXIL chunk missing XBCH header"),
     )?;
     let (xbch_version, raw) = unpack_xbch_zlib(region, max_uncompressed)?;
-    let parsed = parse_fssm_image(&raw, stage)?;
+    let parsed = parse_fssm_image(&raw, stage, root_sig)?;
 
     Ok(UnpackedFssm {
         stage,
@@ -1055,6 +1226,7 @@ struct ParsedFssmHeader {
 fn parse_fssm_image(
     raw: &[u8],
     stage: Option<ShaderStage>,
+    root_sig: Option<&NyrsRootSignature>,
 ) -> Result<ParsedFssmHeader, ShaderBridgeError> {
     if raw.len() < FSSM_MIN_HEADER_BYTES {
         return Err(ShaderBridgeError::Malformed("truncated FSSM header"));
@@ -1102,6 +1274,7 @@ fn parse_fssm_image(
             section_count,
             code_off,
             code_end,
+            root_sig,
         );
         return Err(ShaderBridgeError::Malformed(
             "FSSM code_off + code_size != code_end",
@@ -1118,7 +1291,7 @@ fn parse_fssm_image(
         ));
     }
     let isa = strip_fssm_code_preamble(trimmed);
-    let user_data = parse_fssm_user_data(raw, code_off, code_end, stage, section_count)?;
+    let user_data = parse_fssm_user_data(raw, code_off, code_end, stage, section_count, root_sig)?;
 
     Ok(ParsedFssmHeader {
         version,
@@ -1138,6 +1311,7 @@ fn parse_fssm_user_data(
     code_end: usize,
     stage: Option<ShaderStage>,
     section_count: u32,
+    root_sig: Option<&NyrsRootSignature>,
 ) -> Result<Vec<FssmUserDataEntry>, ShaderBridgeError> {
     let res = parse_fssm_user_data_inner(raw, code_off, code_end);
     if let Err(ref err) = res {
@@ -1145,7 +1319,15 @@ fn parse_fssm_user_data(
             ShaderBridgeError::Malformed(msg) | ShaderBridgeError::Unsupported(msg) => *msg,
             _ => "FSSM user-data parse error",
         };
-        maybe_emit_fssm_hdr_diag(stage, reason, raw, section_count, code_off, code_end);
+        maybe_emit_fssm_hdr_diag(
+            stage,
+            reason,
+            raw,
+            section_count,
+            code_off,
+            code_end,
+            root_sig,
+        );
     }
     res
 }
@@ -1305,7 +1487,8 @@ pub fn compile_nobc_fssm_to_spirv(
     expected_stage: ShaderStage,
     root_sig: Option<&NyrsRootSignature>,
 ) -> Result<Vec<u32>, ShaderBridgeError> {
-    let unpacked = unpack_nobc_fssm(dxil_bytes)?;
+    let unpacked =
+        unpack_nobc_fssm_with_diag_ctx(dxil_bytes, MAX_FSSM_UNCOMPRESSED_BYTES, root_sig)?;
     match unpacked.stage {
         Some(hdr_stage) if hdr_stage == expected_stage => {}
         Some(_) => {
@@ -1327,6 +1510,7 @@ pub fn compile_nobc_fssm_to_spirv(
             unpacked.section_count,
             unpacked.code_off,
             unpacked.code_end,
+            root_sig,
         );
         return Err(ShaderBridgeError::Unsupported(
             "NOBC FSSM stage requires unavailable metadata",
@@ -1376,7 +1560,13 @@ pub fn compile_nobc_fssm_to_spirv(
         program = ir::build(&patched_isa, false, 256)?;
     }
 
-    let io_inputs = derive_stage_inputs(&program, container, expected_stage, &real_vgpr_reads)?;
+    let io_inputs = derive_stage_inputs(
+        &program,
+        container,
+        expected_stage,
+        &real_vgpr_reads,
+        &unpacked,
+    )?;
     let io = Io {
         inputs: io_inputs,
         interps: Vec::new(),
@@ -1673,6 +1863,7 @@ fn derive_stage_inputs(
     container: &DxbcContainer<'_>,
     stage: ShaderStage,
     real_vgpr_reads: &BTreeSet<u8>,
+    unpacked: &UnpackedFssm,
 ) -> Result<Vec<(Value, Input)>, ShaderBridgeError> {
     let mut io_inputs = Vec::new();
     let find_input = |reg: Reg| -> Option<Value> {
@@ -1705,6 +1896,13 @@ fn derive_stage_inputs(
                         }
                     }
                     _ => {
+                        maybe_emit_fssm_vgpr_diag(
+                            stage,
+                            "vertex_vgpr_unmapped",
+                            real_vgpr_reads,
+                            &container.inputs,
+                            unpacked,
+                        );
                         return Err(ShaderBridgeError::Unsupported(
                             "NOBC FSSM vertex VGPR input mapping unavailable",
                         ));
@@ -1770,6 +1968,13 @@ fn derive_stage_inputs(
             }
             for &reg in real_vgpr_reads {
                 if !mapped_bary.contains(&reg) {
+                    maybe_emit_fssm_vgpr_diag(
+                        stage,
+                        "fragment_vgpr_unmapped",
+                        real_vgpr_reads,
+                        &container.inputs,
+                        unpacked,
+                    );
                     return Err(ShaderBridgeError::Unsupported(
                         "NOBC FSSM fragment VGPR input mapping unavailable",
                     ));
@@ -2298,6 +2503,15 @@ mod tests {
         assert!(hdr_deduper.is_full());
         assert_eq!(hdr_deduper.emitted_count(), MAX_FSSM_HDR_DIAG_LINES);
         assert!(!hdr_deduper.try_acquire(MAX_FSSM_HDR_DIAG_LINES));
+
+        let vgpr_deduper: DiagDeduper<u32> = DiagDeduper::new(MAX_FSSM_VGPR_DIAG_LINES);
+        for i in 0..MAX_FSSM_VGPR_DIAG_LINES {
+            assert!(vgpr_deduper.try_acquire(i));
+            assert!(!vgpr_deduper.try_acquire(i));
+        }
+        assert!(vgpr_deduper.is_full());
+        assert_eq!(vgpr_deduper.emitted_count(), MAX_FSSM_VGPR_DIAG_LINES);
+        assert!(!vgpr_deduper.try_acquire(MAX_FSSM_VGPR_DIAG_LINES));
     }
 
     #[test]
@@ -2414,9 +2628,10 @@ mod tests {
         assert_eq!(h_words[0], "0x00002000");
         assert_eq!(h_words[11], "0x0000200b");
         let t1_words: Vec<&str> = ext.t1_sample.split(',').collect();
-        assert_eq!(t1_words.len(), FSSM_T1_SAMPLE_MAX_DWORDS);
+        assert_eq!(ext.t1_skip, 0);
+        assert_eq!(t1_words.len(), 15);
         assert_eq!(t1_words[0], "0x00003000");
-        assert_eq!(t1_words[9], "0x00003009");
+        assert_eq!(t1_words[14], "0x0000300e");
         assert!(!ext.hdr_100_130.contains("0xdeadc0de"));
         assert!(!ext.t1_sample.contains("0xdeadc0de"));
 
@@ -2425,6 +2640,7 @@ mod tests {
         mismatch_raw[0xC8..0xCC].copy_from_slice(&((code_size + 4) as u32).to_le_bytes());
         let mismatch_ext = extract_fssm_ext_diag(hdr, &mismatch_raw);
         assert!(!mismatch_ext.valid_code_range);
+        assert_eq!(mismatch_ext.t1_skip, 0);
         assert!(mismatch_ext.t1_sample.is_empty());
 
         // code_off == 0x100 yields empty hdr_100_130 and excludes ISA at 0x100.
@@ -2432,7 +2648,103 @@ mod tests {
         let ext_100 = extract_fssm_ext_diag(hdr_100, &raw);
         assert!(ext_100.hdr_100_130.is_empty());
         assert!(!ext_100.valid_code_range);
+        assert_eq!(ext_100.t1_skip, 0);
         assert!(ext_100.t1_sample.is_empty());
+    }
+
+    #[test]
+    fn extract_fssm_ext_diag_skips_leading_code_end_and_caps_at_40_dwords() {
+        let code_off = 0x110usize;
+        let code_size = 0x08usize;
+        let code_end = code_off + code_size;
+        let pad_dwords = 4usize;
+        let t1_dwords = 45usize;
+        let t1_cnt = 10u32;
+        let ud_off = code_end + (pad_dwords + t1_dwords) * 4;
+        let mut raw = vec![0u8; ud_off + 20];
+        raw[0xC0..0xC4].copy_from_slice(&(code_off as u32).to_le_bytes());
+        raw[0xC8..0xCC].copy_from_slice(&(code_size as u32).to_le_bytes());
+        raw[0xE8..0xEC].copy_from_slice(&(code_end as u32).to_le_bytes());
+        raw[0xF0..0xF4].copy_from_slice(&(ud_off as u32).to_le_bytes());
+        raw[0xF8..0xFC].copy_from_slice(&t1_cnt.to_le_bytes());
+        raw[0xFC..0x100].copy_from_slice(&1u32.to_le_bytes());
+        // ISA sentinel words inside [code_off, code_end).
+        raw[code_off..code_off + 4].copy_from_slice(&0xDEAD_C0DEu32.to_le_bytes());
+        raw[code_off + 4..code_end].copy_from_slice(&0xBADC_0DE0u32.to_le_bytes());
+        // Leading s_code_end padding at code_end.
+        for i in 0..pad_dwords {
+            let off = code_end + i * 4;
+            raw[off..off + 4].copy_from_slice(&S_CODE_END.to_le_bytes());
+        }
+        // Table 1 payload words (more than 40 dwords), with an embedded s_code_end after non-pad.
+        for i in 0..t1_dwords {
+            let off = code_end + (pad_dwords + i) * 4;
+            let word = if i == 2 {
+                S_CODE_END
+            } else {
+                0x4000 + i as u32
+            };
+            raw[off..off + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        // User-data sentinel after ud_off must not leak into t1_sample.
+        raw[ud_off..ud_off + 4].copy_from_slice(&0xFEED_FACEu32.to_le_bytes());
+
+        let hdr = FssmDiagHeader::from_raw(&raw, 9, code_off, code_end);
+        let ext = extract_fssm_ext_diag(hdr, &raw);
+        assert!(ext.valid_code_range);
+        assert_eq!(ext.t1_cnt, t1_cnt);
+        assert_eq!(ext.t1_skip, pad_dwords);
+        let t1_words: Vec<&str> = ext.t1_sample.split(',').collect();
+        assert_eq!(t1_words.len(), FSSM_T1_SAMPLE_MAX_DWORDS);
+        assert_eq!(FSSM_T1_SAMPLE_MAX_DWORDS, 40);
+        assert_eq!(t1_words[0], "0x00004000");
+        assert_eq!(t1_words[2], "0xbf9f0000");
+        assert_eq!(t1_words[39], "0x00004027");
+        assert!(!ext.t1_sample.contains("0xdeadc0de"));
+        assert!(!ext.t1_sample.contains("0xbadc0de0"));
+        assert!(!ext.t1_sample.contains("0xfeedface"));
+
+        // Padding-only region between code_end and ud_off reports t1_skip and empty t1_sample.
+        let mut pad_only = vec![0u8; code_end + 3 * 4 + 20];
+        let pad_ud_off = code_end + 3 * 4;
+        pad_only[0xC0..0xC4].copy_from_slice(&(code_off as u32).to_le_bytes());
+        pad_only[0xC8..0xCC].copy_from_slice(&(code_size as u32).to_le_bytes());
+        pad_only[0xE8..0xEC].copy_from_slice(&(code_end as u32).to_le_bytes());
+        pad_only[0xF0..0xF4].copy_from_slice(&(pad_ud_off as u32).to_le_bytes());
+        pad_only[0xF8..0xFC].copy_from_slice(&2u32.to_le_bytes());
+        pad_only[0xFC..0x100].copy_from_slice(&1u32.to_le_bytes());
+        for i in 0..3usize {
+            let off = code_end + i * 4;
+            pad_only[off..off + 4].copy_from_slice(&S_CODE_END.to_le_bytes());
+        }
+        pad_only[pad_ud_off..pad_ud_off + 4].copy_from_slice(&0x9999_0001u32.to_le_bytes());
+        let pad_hdr = FssmDiagHeader::from_raw(&pad_only, 4, code_off, code_end);
+        let pad_ext = extract_fssm_ext_diag(pad_hdr, &pad_only);
+        assert_eq!(pad_ext.t1_skip, 3);
+        assert!(pad_ext.t1_sample.is_empty());
+
+        // Small t1_cnt=1 with 2 leading s_code_end dwords still yields all 5 record dwords.
+        let mut small_raw = vec![0u8; code_end + (2 + 5) * 4 + 20];
+        let small_ud_off = code_end + (2 + 5) * 4;
+        small_raw[0xC0..0xC4].copy_from_slice(&(code_off as u32).to_le_bytes());
+        small_raw[0xC8..0xCC].copy_from_slice(&(code_size as u32).to_le_bytes());
+        small_raw[0xE8..0xEC].copy_from_slice(&(code_end as u32).to_le_bytes());
+        small_raw[0xF0..0xF4].copy_from_slice(&(small_ud_off as u32).to_le_bytes());
+        small_raw[0xF8..0xFC].copy_from_slice(&1u32.to_le_bytes());
+        small_raw[0xFC..0x100].copy_from_slice(&1u32.to_le_bytes());
+        small_raw[code_end..code_end + 4].copy_from_slice(&S_CODE_END.to_le_bytes());
+        small_raw[code_end + 4..code_end + 8].copy_from_slice(&S_CODE_END.to_le_bytes());
+        for i in 0..5u32 {
+            let off = code_end + (2 + i as usize) * 4;
+            small_raw[off..off + 4].copy_from_slice(&(0x5000 + i).to_le_bytes());
+        }
+        let small_hdr = FssmDiagHeader::from_raw(&small_raw, 4, code_off, code_end);
+        let small_ext = extract_fssm_ext_diag(small_hdr, &small_raw);
+        assert_eq!(small_ext.t1_skip, 2);
+        assert_eq!(
+            small_ext.t1_sample,
+            "0x00005000,0x00005001,0x00005002,0x00005003,0x00005004"
+        );
     }
 
     #[test]
