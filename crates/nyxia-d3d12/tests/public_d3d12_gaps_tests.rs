@@ -7,9 +7,10 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use gantry_host_api::command::{
-    Barrier, BufferCopy, BufferTextureCopy, CommandListKind, DescriptorTable, DispatchArgs,
-    DrawArgs, DrawIndexedArgs, Extent3, IndexBufferView, Offset3, RenderPassDesc, RootConstants,
-    RootDescriptor, ScissorRect, SubmitDesc, TextureCopy, VertexBufferView, Viewport,
+    Barrier, BufferCopy, BufferFill, BufferTextureCopy, ClearColor, CommandListKind,
+    DescriptorTable, DispatchArgs, DrawArgs, DrawIndexedArgs, Extent3, IndexBufferView, Offset3,
+    RenderPassDesc, RootConstants, RootDescriptor, ScissorRect, SubmitDesc, TextureCopy,
+    TextureResolve, VertexBufferView, Viewport,
 };
 use gantry_host_api::descriptor::{
     Descriptor, DescriptorCopy, DescriptorHeapDesc, DescriptorRange,
@@ -19,7 +20,7 @@ use gantry_host_api::mock::MockHost;
 use gantry_host_api::pipeline::{ComputePipelineDesc, GraphicsPipelineDesc, RootSignatureDesc};
 use gantry_host_api::resource::{
     BufferDesc, GpuAddress, MappedRange, MemoryHeapDesc, MemoryRequirements, ResourceState,
-    TextureAspect, TextureDesc, TextureViewDesc,
+    SubresourceRange, TextureAspect, TextureDesc, TextureViewDesc,
 };
 use gantry_host_api::swapchain::{AcquiredImage, PresentResult, SwapchainDesc, SwapchainInfo};
 use gantry_host_api::{
@@ -37,20 +38,20 @@ use nyxia_d3d12::resource::ID3D12Resource;
 use nyxia_d3d12::types::{
     D3D12_BARRIER_LAYOUT_COMMON, D3D12_BARRIER_LAYOUT_RENDER_TARGET,
     D3D12_BARRIER_LAYOUT_UNDEFINED, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
-    D3D12_COMMAND_LIST_TYPE_COPY, D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_CPU_DESCRIPTOR_HANDLE,
-    D3D12_DESCRIPTOR_HEAP_DESC, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
-    D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
-    D3D12_GPU_DESCRIPTOR_HANDLE, D3D12_HEAP_DESC, D3D12_HEAP_FLAG_DENY_BUFFERS,
-    D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_MIP_REGION,
-    D3D12_RECT, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DESC1, D3D12_RESOURCE_DIMENSION_BUFFER,
-    D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
-    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_NONE,
-    D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+    D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_LIST_TYPE_COPY, D3D12_COMMAND_LIST_TYPE_DIRECT,
+    D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_DESCRIPTOR_HEAP_DESC,
+    D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+    D3D12_DESCRIPTOR_HEAP_TYPE_RTV, D3D12_GPU_DESCRIPTOR_HANDLE, D3D12_HEAP_DESC,
+    D3D12_HEAP_FLAG_DENY_BUFFERS, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES,
+    D3D12_HEAP_TYPE_DEFAULT, D3D12_MIP_REGION, D3D12_RECT, D3D12_RESOURCE_DESC,
+    D3D12_RESOURCE_DESC1, D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+    D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
     D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_UNORDERED_ACCESS_VIEW_DESC,
     DXGI_FORMAT_BC1_UNORM, DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_R8G8B8A8_UNORM,
-    DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32G32B32A32_FLOAT,
-    DXGI_FORMAT_R32G32B32A32_UINT, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
-    XBOX_CONSOLE_RESOURCE_FLAGS_MASK,
+    DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32_SINT,
+    DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_R32G32B32A32_UINT,
+    DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC, XBOX_CONSOLE_RESOURCE_FLAGS_MASK,
 };
 
 const D3D12_UAV_DIMENSION_BUFFER: u32 = 1;
@@ -81,6 +82,11 @@ struct RecordingHost {
     buffer_to_texture_copies: Mutex<Vec<BufferTextureCopy>>,
     texture_copies: Mutex<Vec<TextureCopy>>,
     rt_clears: Mutex<Vec<(TextureViewId, [f32; 4])>>,
+    resolves: Mutex<Vec<TextureResolve>>,
+    resolve_cmd_kinds: Mutex<Vec<CommandListKind>>,
+    buffer_fills: Mutex<Vec<BufferFill>>,
+    color_texture_clears: Mutex<Vec<(TextureId, SubresourceRange, ClearColor)>>,
+    command_list_kinds: Mutex<HashMap<CommandListId, CommandListKind>>,
     wait_idle_calls: AtomicU32,
     fail_wait_idle: Mutex<Option<GpuError>>,
     lifecycle_events: Mutex<Vec<String>>,
@@ -108,10 +114,20 @@ impl RecordingHost {
             buffer_to_texture_copies: Mutex::new(Vec::new()),
             texture_copies: Mutex::new(Vec::new()),
             rt_clears: Mutex::new(Vec::new()),
+            resolves: Mutex::new(Vec::new()),
+            resolve_cmd_kinds: Mutex::new(Vec::new()),
+            buffer_fills: Mutex::new(Vec::new()),
+            color_texture_clears: Mutex::new(Vec::new()),
+            command_list_kinds: Mutex::new(HashMap::new()),
             wait_idle_calls: AtomicU32::new(0),
             fail_wait_idle: Mutex::new(None),
             lifecycle_events: Mutex::new(Vec::new()),
         }
+    }
+
+    fn with_transfer_clears_and_resolve(mut self, enabled: bool) -> Self {
+        self.features.transfer_clears_and_resolve = enabled;
+        self
     }
 
     fn clear_logs(&self) {
@@ -120,6 +136,10 @@ impl RecordingHost {
         self.buffer_to_texture_copies.lock().unwrap().clear();
         self.texture_copies.lock().unwrap().clear();
         self.rt_clears.lock().unwrap().clear();
+        self.resolves.lock().unwrap().clear();
+        self.resolve_cmd_kinds.lock().unwrap().clear();
+        self.buffer_fills.lock().unwrap().clear();
+        self.color_texture_clears.lock().unwrap().clear();
         self.lifecycle_events.lock().unwrap().clear();
     }
 
@@ -238,7 +258,9 @@ impl HostGpu for RecordingHost {
         self.inner.destroy_compute_pipeline(pipeline);
     }
     fn create_command_list(&self, kind: CommandListKind) -> GpuResult<CommandListId> {
-        self.inner.create_command_list(kind)
+        let id = self.inner.create_command_list(kind)?;
+        self.command_list_kinds.lock().unwrap().insert(id, kind);
+        Ok(id)
     }
     fn destroy_command_list(&self, list: CommandListId) {
         self.inner.destroy_command_list(list);
@@ -481,6 +503,43 @@ impl HostGpu for RecordingHost {
             .push((heap, offset, *desc));
         let idx = self.next_placed_tex.fetch_add(1, Ordering::Relaxed);
         Ok(TextureId::new(idx, 1))
+    }
+    fn resolve_texture(&self, list: CommandListId, resolve: &TextureResolve) -> GpuResult<()> {
+        if !self.features.transfer_clears_and_resolve {
+            return Err(GpuError::Unsupported("transfer clears and resolve"));
+        }
+        let kind = *self
+            .command_list_kinds
+            .lock()
+            .unwrap()
+            .get(&list)
+            .expect("resolve_texture command list kind");
+        self.resolve_cmd_kinds.lock().unwrap().push(kind);
+        self.resolves.lock().unwrap().push(*resolve);
+        Ok(())
+    }
+    fn fill_buffer(&self, _list: CommandListId, fill: &BufferFill) -> GpuResult<()> {
+        if !self.features.transfer_clears_and_resolve {
+            return Err(GpuError::Unsupported("transfer clears and resolve"));
+        }
+        self.buffer_fills.lock().unwrap().push(*fill);
+        Ok(())
+    }
+    fn clear_color_texture(
+        &self,
+        _list: CommandListId,
+        texture: TextureId,
+        subresource: SubresourceRange,
+        color: ClearColor,
+    ) -> GpuResult<()> {
+        if !self.features.transfer_clears_and_resolve {
+            return Err(GpuError::Unsupported("transfer clears and resolve"));
+        }
+        self.color_texture_clears
+            .lock()
+            .unwrap()
+            .push((texture, subresource, color));
+        Ok(())
     }
 }
 
@@ -2208,4 +2267,848 @@ fn clear_uav_wait_idle_failure_preserves_scratch_buffers_on_reset_and_drop() {
     *host.fail_wait_idle.lock().unwrap() = None;
     release_com(buf);
     release_com(desc_heap);
+}
+
+#[test]
+fn resolve_subresource_uses_hardware_resolve_when_enabled() {
+    // Enabled host exercises RFC 0025 resolve_texture path.
+    let host = Arc::new(RecordingHost::new(true).with_transfer_clears_and_resolve(true));
+    let dev = create_device(Arc::clone(&host) as Arc<dyn HostGpu>);
+
+    let tex1_desc = tex2d_desc1(16, 16, 2, 2, DXGI_FORMAT_R8G8B8A8_UNORM, 1, 0).prefix();
+    let src1 = create_committed_res(&dev, &tex1_desc, D3D12_RESOURCE_STATE_COMMON);
+    let dst1 = create_committed_res(&dev, &tex1_desc, D3D12_RESOURCE_STATE_COMMON);
+
+    let msaa_desc = tex2d_desc1(16, 16, 2, 1, DXGI_FORMAT_R8G8B8A8_UNORM, 4, 0).prefix();
+    let src_msaa = create_committed_res(&dev, &msaa_desc, D3D12_RESOURCE_STATE_COMMON);
+    // Single-sample dst has 32x32 with 2 mips so mip 1 matches src_msaa's 16x16 mip 0.
+    let dst_1x_desc = tex2d_desc1(32, 32, 2, 2, DXGI_FORMAT_R8G8B8A8_UNORM, 1, 0).prefix();
+    let dst_1x = create_committed_res(&dev, &dst_1x_desc, D3D12_RESOURCE_STATE_COMMON);
+
+    let srgb_1x_desc = tex2d_desc1(16, 16, 2, 1, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, 1, 0).prefix();
+    let dst_srgb = create_committed_res(&dev, &srgb_1x_desc, D3D12_RESOURCE_STATE_COMMON);
+
+    let cl = create_cmd_list(&dev, D3D12_COMMAND_LIST_TYPE_DIRECT);
+    let cvt = unsafe { &*(*(cl as *const nyxia_d3d12::cmdlist::ID3D12GraphicsCommandList)).vtbl };
+
+    // 4 -> 1 MSAA resolve from mip 0, layer 1 (subresource 1) to mip 1, layer 1 (subresource 3)
+    // emits resolve_texture (not copy_texture).
+    host.clear_logs();
+    unsafe {
+        (cvt.resolve_subresource)(cl, dst_1x, 3, src_msaa, 1, DXGI_FORMAT_R8G8B8A8_UNORM);
+    }
+    let resolves = host.resolves.lock().unwrap().clone();
+    assert_eq!(resolves.len(), 1);
+    assert!(host.texture_copies.lock().unwrap().is_empty());
+    assert!(host.barriers.lock().unwrap().is_empty());
+    assert_eq!(
+        *host.resolve_cmd_kinds.lock().unwrap(),
+        vec![CommandListKind::Graphics]
+    );
+    assert_eq!(resolves[0].src.subresource.aspect, TextureAspect::Color);
+    assert_eq!(resolves[0].src.subresource.base_mip, 0);
+    assert_eq!(resolves[0].src.subresource.mip_count, 1);
+    assert_eq!(resolves[0].src.subresource.base_layer, 1);
+    assert_eq!(resolves[0].src.subresource.layer_count, 1);
+    assert_eq!(resolves[0].src.offset, Offset3::ZERO);
+    assert_eq!(resolves[0].dst.subresource.aspect, TextureAspect::Color);
+    assert_eq!(resolves[0].dst.subresource.base_mip, 1);
+    assert_eq!(resolves[0].dst.subresource.mip_count, 1);
+    assert_eq!(resolves[0].dst.subresource.base_layer, 1);
+    assert_eq!(resolves[0].dst.subresource.layer_count, 1);
+    assert_eq!(resolves[0].dst.offset, Offset3::ZERO);
+    assert_eq!(resolves[0].extent, Extent3::new(16, 16, 1));
+
+    // Format mismatch (UNORM vs UNORM_SRGB) and explicit mismatched format skip cleanly.
+    host.clear_logs();
+    unsafe {
+        (cvt.resolve_subresource)(cl, dst_srgb, 0, src_msaa, 0, DXGI_FORMAT_UNKNOWN);
+        (cvt.resolve_subresource)(cl, dst_1x, 1, src_msaa, 0, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB);
+    }
+    assert!(host.resolves.lock().unwrap().is_empty());
+    assert!(host.texture_copies.lock().unwrap().is_empty());
+
+    // Single-sample (1 -> 1) still lowers to copy_texture.
+    host.clear_logs();
+    unsafe {
+        (cvt.resolve_subresource)(cl, dst1, 3, src1, 3, DXGI_FORMAT_R8G8B8A8_UNORM);
+    }
+    assert!(host.resolves.lock().unwrap().is_empty());
+    assert_eq!(host.texture_copies.lock().unwrap().len(), 1);
+
+    assert_eq!(unsafe { (cvt.close)(cl) }, S_OK);
+    release_com(cl);
+
+    // DIRECT command list after a Dispatch switches back to a Graphics segment for resolve_texture.
+    // Run on a dedicated list because MockHost::dispatch rejects calls without a bound compute PSO.
+    let cl_switch = create_cmd_list(&dev, D3D12_COMMAND_LIST_TYPE_DIRECT);
+    let cvt_switch =
+        unsafe { &*(*(cl_switch as *const nyxia_d3d12::cmdlist::ID3D12GraphicsCommandList)).vtbl };
+    host.clear_logs();
+    unsafe {
+        (cvt_switch.dispatch)(cl_switch, 1, 1, 1);
+        assert!(
+            host.command_list_kinds
+                .lock()
+                .unwrap()
+                .values()
+                .any(|&k| k == CommandListKind::Compute)
+        );
+        (cvt_switch.resolve_subresource)(cl_switch, dst_1x, 1, src_msaa, 0, DXGI_FORMAT_UNKNOWN);
+    }
+    assert_eq!(host.resolves.lock().unwrap().len(), 1);
+    assert_eq!(
+        *host.resolve_cmd_kinds.lock().unwrap(),
+        vec![CommandListKind::Graphics]
+    );
+    release_com(cl_switch);
+
+    // Compute command list skips MSAA resolve_texture.
+    let compute_cl = create_cmd_list(&dev, D3D12_COMMAND_LIST_TYPE_COMPUTE);
+    let compute_cvt =
+        unsafe { &*(*(compute_cl as *const nyxia_d3d12::cmdlist::ID3D12GraphicsCommandList)).vtbl };
+    host.clear_logs();
+    unsafe {
+        (compute_cvt.resolve_subresource)(
+            compute_cl,
+            dst_1x,
+            1,
+            src_msaa,
+            0,
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+        );
+    }
+    assert!(host.resolves.lock().unwrap().is_empty());
+    assert!(host.texture_copies.lock().unwrap().is_empty());
+    assert_eq!(unsafe { (compute_cvt.close)(compute_cl) }, S_OK);
+    release_com(compute_cl);
+
+    release_com(dst_srgb);
+    release_com(dst_1x);
+    release_com(src_msaa);
+    release_com(dst1);
+    release_com(src1);
+
+    // Disabled host skips MSAA resolve without poisoning Close().
+    let host_off = Arc::new(RecordingHost::new(true));
+    let dev_off = create_device(Arc::clone(&host_off) as Arc<dyn HostGpu>);
+    let src_off = create_committed_res(&dev_off, &msaa_desc, D3D12_RESOURCE_STATE_COMMON);
+    let dst_off = create_committed_res(&dev_off, &dst_1x_desc, D3D12_RESOURCE_STATE_COMMON);
+    let cl_off = create_cmd_list(&dev_off, D3D12_COMMAND_LIST_TYPE_DIRECT);
+    let cvt_off =
+        unsafe { &*(*(cl_off as *const nyxia_d3d12::cmdlist::ID3D12GraphicsCommandList)).vtbl };
+    host_off.clear_logs();
+    unsafe {
+        (cvt_off.resolve_subresource)(cl_off, dst_off, 1, src_off, 0, DXGI_FORMAT_R8G8B8A8_UNORM);
+    }
+    assert!(host_off.resolves.lock().unwrap().is_empty());
+    assert!(host_off.texture_copies.lock().unwrap().is_empty());
+    assert_eq!(unsafe { (cvt_off.close)(cl_off) }, S_OK);
+    release_com(cl_off);
+    release_com(dst_off);
+    release_com(src_off);
+}
+
+#[test]
+fn clear_uav_buffer_uses_zero_staging_fill_buffer_when_enabled() {
+    let host = Arc::new(RecordingHost::new(true).with_transfer_clears_and_resolve(true));
+    let dev = create_device(Arc::clone(&host) as Arc<dyn HostGpu>);
+    let dp = dev.as_void_ptr();
+    let dvt = unsafe { &*dev.vtbl };
+
+    let desc_heap = create_desc_heap(
+        &dev,
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        4,
+        D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+    );
+    let cpu = |idx: usize| D3D12_CPU_DESCRIPTOR_HANDLE {
+        ptr: heap_cpu_start(desc_heap).ptr + idx * 32,
+    };
+    let gpu = heap_gpu_start(desc_heap);
+
+    let big_size = 600 * 1024u64;
+    let big_desc = buffer_desc1(big_size, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS).prefix();
+    let big_buf = create_committed_res(&dev, &big_desc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    let raw_uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        format: DXGI_FORMAT_UNKNOWN,
+        view_dimension: D3D12_UAV_DIMENSION_BUFFER,
+        first_element_or_mip: 0,
+        num_elements_or_plane: (big_size / 4) as u32,
+        structure_byte_stride: 0,
+    };
+    unsafe {
+        (dvt.create_unordered_access_view)(dp, big_buf, std::ptr::null_mut(), &raw_uav, cpu(0));
+    }
+
+    let small_desc = buffer_desc1(256, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS).prefix();
+    let small_buf = create_committed_res(&dev, &small_desc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    let r32_uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        format: DXGI_FORMAT_R32_UINT,
+        view_dimension: D3D12_UAV_DIMENSION_BUFFER,
+        first_element_or_mip: 0,
+        num_elements_or_plane: 64,
+        structure_byte_stride: 0,
+    };
+    let struct_uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        format: DXGI_FORMAT_UNKNOWN,
+        view_dimension: D3D12_UAV_DIMENSION_BUFFER,
+        first_element_or_mip: 0,
+        num_elements_or_plane: 16,
+        structure_byte_stride: 16,
+    };
+    let typed16_uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        format: DXGI_FORMAT_R32G32B32A32_UINT,
+        view_dimension: D3D12_UAV_DIMENSION_BUFFER,
+        first_element_or_mip: 0,
+        num_elements_or_plane: 16,
+        structure_byte_stride: 0,
+    };
+    unsafe {
+        (dvt.create_unordered_access_view)(dp, small_buf, std::ptr::null_mut(), &r32_uav, cpu(1));
+        (dvt.create_unordered_access_view)(
+            dp,
+            small_buf,
+            std::ptr::null_mut(),
+            &struct_uav,
+            cpu(2),
+        );
+        (dvt.create_unordered_access_view)(
+            dp,
+            small_buf,
+            std::ptr::null_mut(),
+            &typed16_uav,
+            cpu(3),
+        );
+    }
+
+    let cl = create_cmd_list(&dev, D3D12_COMMAND_LIST_TYPE_DIRECT);
+    let cvt = unsafe { &*(*(cl as *const nyxia_d3d12::cmdlist::ID3D12GraphicsCommandList)).vtbl };
+
+    // Copy list remains a no-op.
+    let copy_cl = create_cmd_list(&dev, D3D12_COMMAND_LIST_TYPE_COPY);
+    let copy_cvt =
+        unsafe { &*(*(copy_cl as *const nyxia_d3d12::cmdlist::ID3D12GraphicsCommandList)).vtbl };
+    let val = [0xDEAD_BEEFu32, 1, 2, 3];
+    host.clear_logs();
+    let created_before = host.created_buffers.lock().unwrap().len();
+    unsafe {
+        (copy_cvt.clear_unordered_access_view_uint)(
+            copy_cl,
+            gpu,
+            cpu(0),
+            big_buf,
+            &val,
+            0,
+            std::ptr::null(),
+        );
+    }
+    assert!(host.buffer_fills.lock().unwrap().is_empty());
+    assert_eq!(host.created_buffers.lock().unwrap().len(), created_before);
+    release_com(copy_cl);
+
+    // Large raw buffer (> 256 KiB) clears in a single fill_buffer with zero staging buffers.
+    host.clear_logs();
+    let val_f = [1.5f32, 0.0, 0.0, 0.0];
+    unsafe {
+        (cvt.clear_unordered_access_view_float)(
+            cl,
+            gpu,
+            cpu(0),
+            big_buf,
+            &val_f,
+            0,
+            std::ptr::null(),
+        );
+    }
+    let fills = host.buffer_fills.lock().unwrap().clone();
+    assert_eq!(fills.len(), 1);
+    assert_eq!(fills[0].offset, 0);
+    assert_eq!(fills[0].size, big_size);
+    assert_eq!(fills[0].data, 1.5f32.to_bits());
+    assert_eq!(host.created_buffers.lock().unwrap().len(), created_before);
+    assert!(host.buffer_copies.lock().unwrap().is_empty());
+    let barriers = host.barriers.lock().unwrap().clone();
+    assert_eq!(barriers.len(), 2);
+    assert_eq!(barriers[0].before, ResourceState::UnorderedAccess);
+    assert_eq!(barriers[0].after, ResourceState::CopyDest);
+    assert_eq!(barriers[1].before, ResourceState::CopyDest);
+    assert_eq!(barriers[1].after, ResourceState::UnorderedAccess);
+
+    // R32_UINT rect subrange [2, 6) -> offset 8, size 16, zero staging.
+    let rect = D3D12_RECT {
+        left: 2,
+        top: 0,
+        right: 6,
+        bottom: 1,
+    };
+    host.clear_logs();
+    unsafe {
+        (cvt.clear_unordered_access_view_uint)(cl, gpu, cpu(1), small_buf, &val, 1, &rect);
+    }
+    let fills = host.buffer_fills.lock().unwrap().clone();
+    assert_eq!(fills.len(), 1);
+    assert_eq!(fills[0].offset, 8);
+    assert_eq!(fills[0].size, 16);
+    assert_eq!(fills[0].data, val[0]);
+    assert_eq!(host.created_buffers.lock().unwrap().len(), created_before);
+
+    // Full-view structured buffer uses fill_buffer; structured buffer with rects fails closed.
+    host.clear_logs();
+    unsafe {
+        (cvt.clear_unordered_access_view_uint)(cl, gpu, cpu(2), small_buf, &val, 1, &rect);
+    }
+    assert!(host.buffer_fills.lock().unwrap().is_empty());
+    assert_eq!(host.created_buffers.lock().unwrap().len(), created_before);
+    unsafe {
+        (cvt.clear_unordered_access_view_uint)(
+            cl,
+            gpu,
+            cpu(2),
+            small_buf,
+            &val,
+            0,
+            std::ptr::null(),
+        );
+    }
+    let fills = host.buffer_fills.lock().unwrap().clone();
+    assert_eq!(fills.len(), 1);
+    assert_eq!(fills[0].offset, 0);
+    assert_eq!(fills[0].size, 256);
+    assert_eq!(fills[0].data, val[0]);
+    assert_eq!(host.created_buffers.lock().unwrap().len(), created_before);
+
+    // Zero-staging clears must not call wait_idle on Reset or Drop.
+    assert_eq!(unsafe { (cvt.close)(cl) }, S_OK);
+    let waits_before = host.wait_idle_calls.load(Ordering::Relaxed);
+    assert_eq!(
+        unsafe { (cvt.reset)(cl, std::ptr::null_mut(), std::ptr::null_mut()) },
+        S_OK
+    );
+    assert_eq!(host.wait_idle_calls.load(Ordering::Relaxed), waits_before);
+
+    // Typed 16-byte format (R32G32B32A32_UINT) falls back to staging copy_buffer.
+    host.clear_logs();
+    let created_before_fb = host.created_buffers.lock().unwrap().len();
+    unsafe {
+        (cvt.clear_unordered_access_view_uint)(
+            cl,
+            gpu,
+            cpu(3),
+            small_buf,
+            &val,
+            0,
+            std::ptr::null(),
+        );
+    }
+    assert!(host.buffer_fills.lock().unwrap().is_empty());
+    assert_eq!(host.buffer_copies.lock().unwrap().len(), 1);
+    assert_eq!(
+        host.created_buffers.lock().unwrap().len(),
+        created_before_fb + 1
+    );
+
+    // Reset/Drop after zero-staging list also skips wait_idle.
+    assert_eq!(unsafe { (cvt.close)(cl) }, S_OK);
+    release_com(cl);
+    let cl2 = create_cmd_list(&dev, D3D12_COMMAND_LIST_TYPE_DIRECT);
+    let cvt2 = unsafe { &*(*(cl2 as *const nyxia_d3d12::cmdlist::ID3D12GraphicsCommandList)).vtbl };
+    unsafe {
+        (cvt2.clear_unordered_access_view_uint)(
+            cl2,
+            gpu,
+            cpu(1),
+            small_buf,
+            &val,
+            0,
+            std::ptr::null(),
+        );
+        assert_eq!((cvt2.close)(cl2), S_OK);
+    }
+    let waits_before_drop = host.wait_idle_calls.load(Ordering::Relaxed);
+    release_com(cl2);
+    assert_eq!(
+        host.wait_idle_calls.load(Ordering::Relaxed),
+        waits_before_drop
+    );
+
+    release_com(small_buf);
+    release_com(big_buf);
+    release_com(desc_heap);
+
+    // Disabled host falls back to staging copy_buffer (0 fill_buffer).
+    let host_off = Arc::new(RecordingHost::new(true));
+    let dev_off = create_device(Arc::clone(&host_off) as Arc<dyn HostGpu>);
+    let dp_off = dev_off.as_void_ptr();
+    let dvt_off = unsafe { &*dev_off.vtbl };
+    let heap_off = create_desc_heap(
+        &dev_off,
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        1,
+        D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+    );
+    let buf_off =
+        create_committed_res(&dev_off, &small_desc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    unsafe {
+        (dvt_off.create_unordered_access_view)(
+            dp_off,
+            buf_off,
+            std::ptr::null_mut(),
+            &r32_uav,
+            heap_cpu_start(heap_off),
+        );
+    }
+    let cl_off = create_cmd_list(&dev_off, D3D12_COMMAND_LIST_TYPE_DIRECT);
+    let cvt_off =
+        unsafe { &*(*(cl_off as *const nyxia_d3d12::cmdlist::ID3D12GraphicsCommandList)).vtbl };
+    host_off.clear_logs();
+    unsafe {
+        (cvt_off.clear_unordered_access_view_uint)(
+            cl_off,
+            heap_gpu_start(heap_off),
+            heap_cpu_start(heap_off),
+            buf_off,
+            &val,
+            0,
+            std::ptr::null(),
+        );
+    }
+    assert!(host_off.buffer_fills.lock().unwrap().is_empty());
+    assert_eq!(host_off.buffer_copies.lock().unwrap().len(), 1);
+    release_com(cl_off);
+    release_com(buf_off);
+    release_com(heap_off);
+}
+
+#[test]
+fn clear_uav_texture_uses_zero_staging_clear_color_texture_when_enabled() {
+    let host = Arc::new(RecordingHost::new(true).with_transfer_clears_and_resolve(true));
+    let dev = create_device(Arc::clone(&host) as Arc<dyn HostGpu>);
+    let dp = dev.as_void_ptr();
+    let dvt = unsafe { &*dev.vtbl };
+
+    let desc_heap = create_desc_heap(
+        &dev,
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        7,
+        D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+    );
+    let cpu = |idx: usize| D3D12_CPU_DESCRIPTOR_HANDLE {
+        ptr: heap_cpu_start(desc_heap).ptr + idx * 32,
+    };
+    let gpu = heap_gpu_start(desc_heap);
+
+    let f16_desc = tex2d_desc1(
+        4,
+        4,
+        1,
+        1,
+        DXGI_FORMAT_R16G16B16A16_FLOAT,
+        1,
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    )
+    .prefix();
+    let f16_tex = create_committed_res(&dev, &f16_desc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    let uav_f16 = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        format: DXGI_FORMAT_R16G16B16A16_FLOAT,
+        view_dimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+        first_element_or_mip: 0,
+        num_elements_or_plane: 0,
+        structure_byte_stride: 0,
+    };
+
+    let rt_desc = tex2d_desc1(
+        4,
+        4,
+        1,
+        1,
+        DXGI_FORMAT_R32G32B32A32_FLOAT,
+        1,
+        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    )
+    .prefix();
+    let rt_tex = create_committed_res(&dev, &rt_desc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    let uav_rt = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+        view_dimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+        first_element_or_mip: 0,
+        num_elements_or_plane: 0,
+        structure_byte_stride: 0,
+    };
+
+    let r32u_desc = tex2d_desc1(
+        4,
+        4,
+        1,
+        1,
+        DXGI_FORMAT_R32_UINT,
+        1,
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    )
+    .prefix();
+    let r32u_tex = create_committed_res(&dev, &r32u_desc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    let uav_r32u = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        format: DXGI_FORMAT_R32_UINT,
+        view_dimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+        first_element_or_mip: 0,
+        num_elements_or_plane: 0,
+        structure_byte_stride: 0,
+    };
+
+    let r32s_desc = tex2d_desc1(
+        4,
+        4,
+        1,
+        1,
+        DXGI_FORMAT_R32_SINT,
+        1,
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    )
+    .prefix();
+    let r32s_tex = create_committed_res(&dev, &r32s_desc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    let uav_r32s = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        format: DXGI_FORMAT_R32_SINT,
+        view_dimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+        first_element_or_mip: 0,
+        num_elements_or_plane: 0,
+        structure_byte_stride: 0,
+    };
+
+    let arr_desc = tex2d_desc1(
+        16,
+        16,
+        2,
+        2,
+        DXGI_FORMAT_R32G32B32A32_UINT,
+        1,
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    )
+    .prefix();
+    let arr_tex = create_committed_res(&dev, &arr_desc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    let uav_arr = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        format: DXGI_FORMAT_R32G32B32A32_UINT,
+        view_dimension: D3D12_UAV_DIMENSION_TEXTURE2DARRAY,
+        first_element_or_mip: 1u64 | (1u64 << 32),
+        num_elements_or_plane: 1,
+        structure_byte_stride: 0,
+    };
+
+    let rgba_unorm_desc = tex2d_desc1(
+        4,
+        4,
+        1,
+        1,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        1,
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    )
+    .prefix();
+    let rgba_unorm_tex = create_committed_res(
+        &dev,
+        &rgba_unorm_desc,
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+    );
+    let uav_rgba_unorm = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        view_dimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+        first_element_or_mip: 0,
+        num_elements_or_plane: 0,
+        structure_byte_stride: 0,
+    };
+
+    unsafe {
+        (dvt.create_unordered_access_view)(dp, f16_tex, std::ptr::null_mut(), &uav_f16, cpu(0));
+        (dvt.create_unordered_access_view)(dp, rt_tex, std::ptr::null_mut(), &uav_rt, cpu(1));
+        (dvt.create_unordered_access_view)(dp, r32u_tex, std::ptr::null_mut(), &uav_r32u, cpu(2));
+        (dvt.create_unordered_access_view)(dp, r32s_tex, std::ptr::null_mut(), &uav_r32s, cpu(3));
+        (dvt.create_unordered_access_view)(dp, arr_tex, std::ptr::null_mut(), &uav_arr, cpu(4));
+        (dvt.create_unordered_access_view)(
+            dp,
+            rgba_unorm_tex,
+            std::ptr::null_mut(),
+            &uav_rgba_unorm,
+            cpu(5),
+        );
+    }
+
+    let cl = create_cmd_list(&dev, D3D12_COMMAND_LIST_TYPE_DIRECT);
+    let cvt = unsafe { &*(*(cl as *const nyxia_d3d12::cmdlist::ID3D12GraphicsCommandList)).vtbl };
+    let created_before = host.created_buffers.lock().unwrap().len();
+
+    // Non-RT float texture uses clear_color_texture (0 staging, 0 rt_clears).
+    let fcolor = [0.25f32, 0.5, 0.75, 1.0];
+    host.clear_logs();
+    unsafe {
+        (cvt.clear_unordered_access_view_float)(
+            cl,
+            gpu,
+            cpu(0),
+            f16_tex,
+            &fcolor,
+            0,
+            std::ptr::null(),
+        );
+    }
+    let clears = host.color_texture_clears.lock().unwrap().clone();
+    assert_eq!(clears.len(), 1);
+    assert_eq!(clears[0].2, ClearColor::Float(fcolor));
+    assert_eq!(host.created_buffers.lock().unwrap().len(), created_before);
+    assert!(host.buffer_to_texture_copies.lock().unwrap().is_empty());
+    assert!(host.rt_clears.lock().unwrap().is_empty());
+    let barriers = host.barriers.lock().unwrap().clone();
+    assert_eq!(barriers.len(), 2);
+    assert_eq!(barriers[0].before, ResourceState::UnorderedAccess);
+    assert_eq!(barriers[0].after, ResourceState::CopyDest);
+    assert_eq!(barriers[1].before, ResourceState::CopyDest);
+    assert_eq!(barriers[1].after, ResourceState::UnorderedAccess);
+
+    // RT-capable float texture prefers clear_color_texture over clear_render_target.
+    host.clear_logs();
+    unsafe {
+        (cvt.clear_unordered_access_view_float)(
+            cl,
+            gpu,
+            cpu(1),
+            rt_tex,
+            &fcolor,
+            0,
+            std::ptr::null(),
+        );
+    }
+    let clears = host.color_texture_clears.lock().unwrap().clone();
+    assert_eq!(clears.len(), 1);
+    assert_eq!(clears[0].2, ClearColor::Float(fcolor));
+    assert!(host.rt_clears.lock().unwrap().is_empty());
+    assert_eq!(host.created_buffers.lock().unwrap().len(), created_before);
+
+    // R32_UINT clear > 2^24 preserves all bits via ClearColor::Uint.
+    let big_u = [0x0102_0304u32, 0x0506_0708, 0x090A_0B0C, 0x0D0E_0F10];
+    host.clear_logs();
+    unsafe {
+        (cvt.clear_unordered_access_view_uint)(
+            cl,
+            gpu,
+            cpu(2),
+            r32u_tex,
+            &big_u,
+            0,
+            std::ptr::null(),
+        );
+    }
+    let clears = host.color_texture_clears.lock().unwrap().clone();
+    assert_eq!(clears.len(), 1);
+    assert_eq!(clears[0].2, ClearColor::Uint(big_u));
+    assert_eq!(host.created_buffers.lock().unwrap().len(), created_before);
+
+    // R32_SINT clear via ClearUnorderedAccessViewUint preserves sign/high bits via ClearColor::Int.
+    let sint_bits = [0x8123_4567u32, 0xFFFF_FFFF, 0x7FFF_FFFF, 0x0000_0000];
+    host.clear_logs();
+    unsafe {
+        (cvt.clear_unordered_access_view_uint)(
+            cl,
+            gpu,
+            cpu(3),
+            r32s_tex,
+            &sint_bits,
+            0,
+            std::ptr::null(),
+        );
+    }
+    let clears = host.color_texture_clears.lock().unwrap().clone();
+    assert_eq!(clears.len(), 1);
+    assert_eq!(
+        clears[0].2,
+        ClearColor::Int([
+            sint_bits[0] as i32,
+            sint_bits[1] as i32,
+            sint_bits[2] as i32,
+            sint_bits[3] as i32,
+        ])
+    );
+    assert_eq!(host.created_buffers.lock().unwrap().len(), created_before);
+
+    // Mip 1 / layer 1 2D array UAV targets exact SubresourceRange on clear and barriers.
+    host.clear_logs();
+    unsafe {
+        (cvt.clear_unordered_access_view_uint)(
+            cl,
+            gpu,
+            cpu(4),
+            arr_tex,
+            &big_u,
+            0,
+            std::ptr::null(),
+        );
+    }
+    let clears = host.color_texture_clears.lock().unwrap().clone();
+    assert_eq!(clears.len(), 1);
+    assert_eq!(
+        clears[0].1,
+        SubresourceRange {
+            aspect: TextureAspect::Color,
+            base_mip: 1,
+            mip_count: 1,
+            base_layer: 1,
+            layer_count: 1,
+        }
+    );
+    assert_eq!(clears[0].2, ClearColor::Uint(big_u));
+    let barriers = host.barriers.lock().unwrap().clone();
+    assert_eq!(barriers.len(), 2);
+    for b in barriers {
+        match b.target {
+            gantry_host_api::command::BarrierTarget::Texture { subresource, .. } => {
+                assert_eq!(subresource.base_mip, 1);
+                assert_eq!(subresource.mip_count, 1);
+                assert_eq!(subresource.base_layer, 1);
+                assert_eq!(subresource.layer_count, 1);
+            }
+            _ => panic!("expected texture barrier"),
+        }
+    }
+
+    // Partial clear (num_rects > 0) falls back to staging copy_buffer_to_texture.
+    let rect = D3D12_RECT {
+        left: 0,
+        top: 0,
+        right: 2,
+        bottom: 2,
+    };
+    host.clear_logs();
+    unsafe {
+        (cvt.clear_unordered_access_view_uint)(cl, gpu, cpu(4), arr_tex, &big_u, 1, &rect);
+    }
+    assert!(host.color_texture_clears.lock().unwrap().is_empty());
+    assert_eq!(host.buffer_to_texture_copies.lock().unwrap().len(), 1);
+
+    // Uint clear on non-integer R8G8B8A8_UNORM falls back to byte-packing staging path.
+    let unorm_u = [128u32, 64, 32, 255];
+    host.clear_logs();
+    unsafe {
+        (cvt.clear_unordered_access_view_uint)(
+            cl,
+            gpu,
+            cpu(5),
+            rgba_unorm_tex,
+            &unorm_u,
+            0,
+            std::ptr::null(),
+        );
+    }
+    assert!(host.color_texture_clears.lock().unwrap().is_empty());
+    assert_eq!(host.buffer_to_texture_copies.lock().unwrap().len(), 1);
+
+    // Float clear on integer R32_UINT emits neither clear_color_texture nor staging.
+    host.clear_logs();
+    let created_before_noop = host.created_buffers.lock().unwrap().len();
+    unsafe {
+        (cvt.clear_unordered_access_view_float)(
+            cl,
+            gpu,
+            cpu(2),
+            r32u_tex,
+            &fcolor,
+            0,
+            std::ptr::null(),
+        );
+    }
+    assert!(host.color_texture_clears.lock().unwrap().is_empty());
+    assert!(host.buffer_to_texture_copies.lock().unwrap().is_empty());
+    assert_eq!(
+        host.created_buffers.lock().unwrap().len(),
+        created_before_noop
+    );
+
+    assert_eq!(unsafe { (cvt.close)(cl) }, S_OK);
+    release_com(cl);
+    release_com(rgba_unorm_tex);
+    release_com(arr_tex);
+    release_com(r32s_tex);
+    release_com(r32u_tex);
+    release_com(rt_tex);
+    release_com(f16_tex);
+    release_com(desc_heap);
+
+    // Disabled host keeps RT clear for RT-capable float and staging for non-RT float / uint.
+    let host_off = Arc::new(RecordingHost::new(true));
+    let dev_off = create_device(Arc::clone(&host_off) as Arc<dyn HostGpu>);
+    let dp_off = dev_off.as_void_ptr();
+    let dvt_off = unsafe { &*dev_off.vtbl };
+    let heap_off = create_desc_heap(
+        &dev_off,
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        3,
+        D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+    );
+    let cpu_off = |idx: usize| D3D12_CPU_DESCRIPTOR_HANDLE {
+        ptr: heap_cpu_start(heap_off).ptr + idx * 32,
+    };
+    let rt_off = create_committed_res(&dev_off, &rt_desc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    let f16_off = create_committed_res(&dev_off, &f16_desc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    let r32u_off =
+        create_committed_res(&dev_off, &r32u_desc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    unsafe {
+        (dvt_off.create_unordered_access_view)(
+            dp_off,
+            rt_off,
+            std::ptr::null_mut(),
+            &uav_rt,
+            cpu_off(0),
+        );
+        (dvt_off.create_unordered_access_view)(
+            dp_off,
+            f16_off,
+            std::ptr::null_mut(),
+            &uav_f16,
+            cpu_off(1),
+        );
+        (dvt_off.create_unordered_access_view)(
+            dp_off,
+            r32u_off,
+            std::ptr::null_mut(),
+            &uav_r32u,
+            cpu_off(2),
+        );
+    }
+    let cl_off = create_cmd_list(&dev_off, D3D12_COMMAND_LIST_TYPE_DIRECT);
+    let cvt_off =
+        unsafe { &*(*(cl_off as *const nyxia_d3d12::cmdlist::ID3D12GraphicsCommandList)).vtbl };
+    host_off.clear_logs();
+    unsafe {
+        (cvt_off.clear_unordered_access_view_float)(
+            cl_off,
+            heap_gpu_start(heap_off),
+            cpu_off(0),
+            rt_off,
+            &fcolor,
+            0,
+            std::ptr::null(),
+        );
+        (cvt_off.clear_unordered_access_view_float)(
+            cl_off,
+            heap_gpu_start(heap_off),
+            cpu_off(1),
+            f16_off,
+            &fcolor,
+            0,
+            std::ptr::null(),
+        );
+        (cvt_off.clear_unordered_access_view_uint)(
+            cl_off,
+            heap_gpu_start(heap_off),
+            cpu_off(2),
+            r32u_off,
+            &big_u,
+            0,
+            std::ptr::null(),
+        );
+    }
+    assert!(host_off.color_texture_clears.lock().unwrap().is_empty());
+    assert_eq!(host_off.rt_clears.lock().unwrap().len(), 1);
+    assert_eq!(host_off.buffer_to_texture_copies.lock().unwrap().len(), 2);
+    release_com(cl_off);
+    release_com(r32u_off);
+    release_com(f16_off);
+    release_com(rt_off);
+    release_com(heap_off);
 }
