@@ -76,11 +76,23 @@ pub const S_ENDPGM: u32 = 0xBF81_0000;
 /// GFX10.3 `s_code_end` instruction padding encoding.
 pub const S_CODE_END: u32 = 0xBF9F_0000;
 
+/// GFX10.3 `s_nop 0` instruction encoding.
+const S_NOP_0: u32 = 0xBF80_0000;
+
 /// Fixed byte length of the `DxilProgramHeader` preceding extension/bitcode bytes.
 const DXIL_PROGRAM_HEADER_BYTES: usize = 24;
 
 /// First non-general-purpose scalar operand code (`vcc_lo`).
 const FIRST_SPECIAL_SGPR: u8 = 106;
+
+/// Hardware `m0` scalar register code used for `v_interp_*` primitive masks.
+const M0_SGPR: u8 = 124;
+
+/// Fixed byte length of the `FSSM` v0x101 code-block preamble preceding ISA.
+const FSSM_CODE_PREAMBLE_BYTES: usize = 0x28;
+
+/// Upper 16-bit tag identifying each 12-byte metadata record in the preamble.
+const FSSM_PREAMBLE_RECORD_TAG: u32 = 0xD580;
 
 /// Decoded `FSSM` metadata and trimmed GFX10.3 ISA extracted from a stripped
 /// `NOBC` -> `XBCH` v3 -> `zlib` -> `FSSM` v0x101 `DXIL` chunk.
@@ -322,12 +334,13 @@ fn parse_fssm_image(raw: &[u8]) -> Result<ParsedFssmHeader, ShaderBridgeError> {
         return Err(ShaderBridgeError::Malformed("FSSM ISA out of bounds"));
     }
 
-    let isa = trim_trailing_code_end(&raw[code_off..code_end]);
-    if isa.is_empty() {
+    let trimmed = trim_trailing_code_end(&raw[code_off..code_end]);
+    if trimmed.is_empty() {
         return Err(ShaderBridgeError::Malformed(
             "FSSM ISA contains only s_code_end padding",
         ));
     }
+    let isa = strip_fssm_code_preamble(trimmed);
 
     Ok(ParsedFssmHeader {
         version,
@@ -338,6 +351,26 @@ fn parse_fssm_image(raw: &[u8]) -> Result<ParsedFssmHeader, ShaderBridgeError> {
         code_end,
         isa: isa.to_vec(),
     })
+}
+
+fn strip_fssm_code_preamble(code: &[u8]) -> &[u8] {
+    if code.len() > FSSM_CODE_PREAMBLE_BYTES {
+        let hdr = [
+            read_u32_le(code, 0x00),
+            read_u32_le(code, 0x04),
+            read_u32_le(code, 0x08),
+            read_u32_le(code, 0x0C),
+        ];
+        let dw4 = read_u32_le(code, 0x10);
+        let dw7 = read_u32_le(code, 0x1C);
+        if matches!(hdr, [0, 0, 0, 0] | [1, 1, 0, 0])
+            && (dw4 >> 16) == FSSM_PREAMBLE_RECORD_TAG
+            && (dw7 >> 16) == FSSM_PREAMBLE_RECORD_TAG
+        {
+            return &code[FSSM_CODE_PREAMBLE_BYTES..];
+        }
+    }
+    code
 }
 
 fn trim_trailing_code_end(code: &[u8]) -> &[u8] {
@@ -392,15 +425,36 @@ pub fn compile_nobc_fssm_to_spirv(
 
     // Validate raw decoding upfront and build wave32 SSA IR.
     let _decoded = gfx10::decode(&unpacked.isa)?;
-    let program = ir::build(&unpacked.isa, false, 256)?;
+    let mut program = ir::build(&unpacked.isa, false, 256)?;
 
     validate_stage_exports(&program, expected_stage)?;
 
-    let (real_vgpr_reads, real_sgpr_reads) = collect_real_source_reads(&program);
+    let (real_vgpr_reads, real_sgpr_reads, prim_mask_m0_inits) =
+        collect_real_source_reads(&program, expected_stage);
     if !real_sgpr_reads.is_empty() {
         return Err(ShaderBridgeError::Unsupported(
             "NOBC FSSM user SGPR binding layout unavailable",
         ));
+    }
+
+    // `gfx10-spv` ignores `m0` when lowering `v_interp_*`, yet rejects
+    // `s_mov_b32 m0, s<N>` when `s<N>` has no root-block binding. Once analysis
+    // proves `m0` is used solely for `Fields::Vintrp` in a fragment shader and
+    // `s<N>` has no other reads, replace those exact 4-byte prolog copies with
+    // `s_nop 0` (preserving all byte offsets) and rebuild the IR so `io_inputs`
+    // matches the module emitted below.
+    if !prim_mask_m0_inits.is_empty() {
+        let mut patched_isa = unpacked.isa.clone();
+        for off in prim_mask_m0_inits {
+            let end = off
+                .checked_add(4)
+                .filter(|&e| e <= patched_isa.len())
+                .ok_or(ShaderBridgeError::Malformed(
+                    "NOBC FSSM instruction offset out of bounds",
+                ))?;
+            patched_isa[off..end].copy_from_slice(&S_NOP_0.to_le_bytes());
+        }
+        program = ir::build(&patched_isa, false, 256)?;
     }
 
     let io_inputs = derive_stage_inputs(&program, container, expected_stage, &real_vgpr_reads)?;
@@ -584,8 +638,18 @@ fn derive_stage_inputs(
 /// as source operands before being overwritten. This avoids rejecting registers
 /// that appear in `program.inputs` solely as inactive-lane old values of a
 /// destination write (e.g. `v_mov_b32 v0, 1.0`).
-fn collect_real_source_reads(program: &ir::Program) -> (BTreeSet<u8>, BTreeSet<u8>) {
+fn collect_real_source_reads(
+    program: &ir::Program,
+    stage: ShaderStage,
+) -> (BTreeSet<u8>, BTreeSet<u8>, Vec<usize>) {
     use std::collections::HashMap;
+
+    // In GFX10.3 fragment shaders, the hardware passes `PRIM_MASK` in an entry
+    // SGPR and the prolog copies it into `m0` solely for `v_interp_*`.
+    let m0_only_for_vintrp = stage == ShaderStage::Fragment
+        && !program.blocks.iter().flat_map(|b| &b.insts).any(|inst| {
+            inst.read(Reg::S(M0_SGPR)).is_some() && !matches!(inst.fields, Fields::Vintrp { .. })
+        });
 
     let mut entry_vgprs: HashMap<Value, u8> = HashMap::new();
     let mut entry_sgprs: HashMap<Value, u8> = HashMap::new();
@@ -610,6 +674,7 @@ fn collect_real_source_reads(program: &ir::Program) -> (BTreeSet<u8>, BTreeSet<u
 
     let mut read_vgprs = BTreeSet::new();
     let mut read_sgprs = BTreeSet::new();
+    let mut prim_mask_m0_inits = Vec::new();
     let mut visited: HashSet<Value> = HashSet::new();
     let mut worklist: Vec<Value> = Vec::new();
     let mark_operand = |inst: &ir::Inst, op: Operand, wl: &mut Vec<Value>| match op {
@@ -650,6 +715,23 @@ fn collect_real_source_reads(program: &ir::Program) -> (BTreeSet<u8>, BTreeSet<u
             let name = inst.name();
             match &inst.fields {
                 Fields::Sop { dst, src, .. } => {
+                    let is_prim_mask_m0_init = m0_only_for_vintrp
+                        && name == "s_mov_b32"
+                        && inst.machine.words.len() == 1
+                        && matches!(
+                            (dst, src.as_slice()),
+                            (
+                                Some(Operand::Scalar {
+                                    code: M0_SGPR,
+                                    dwords: 1
+                                }),
+                                [Operand::Scalar { code, dwords: 1 }]
+                            ) if *code < FIRST_SPECIAL_SGPR
+                        );
+                    if is_prim_mask_m0_init {
+                        prim_mask_m0_inits.push(inst.machine.offset);
+                        continue;
+                    }
                     for &op in src {
                         mark_operand(inst, op, &mut worklist);
                     }
@@ -803,5 +885,5 @@ fn collect_real_source_reads(program: &ir::Program) -> (BTreeSet<u8>, BTreeSet<u
         }
     }
 
-    (read_vgprs, read_sgprs)
+    (read_vgprs, read_sgprs, prim_mask_m0_inits)
 }
