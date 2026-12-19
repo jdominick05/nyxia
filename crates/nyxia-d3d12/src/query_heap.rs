@@ -25,7 +25,8 @@ use crate::types::{
     D3D12_QUERY_HEAP_TYPE_TIMESTAMP, D3D12_QUERY_HEAP_TYPE_VIDEO_DECODE_STATISTICS,
 };
 
-/// Maximum query count accepted in one `CreateQueryHeap` call.
+/// Nyxia-local defensive bound on query count accepted in one `CreateQueryHeap` call
+/// (not a Windows SDK limit).
 pub const MAX_QUERY_HEAP_COUNT: u32 = 1_048_576;
 
 /// Returns `true` when `ty` is a valid public `D3D12_QUERY_HEAP_TYPE` discriminant.

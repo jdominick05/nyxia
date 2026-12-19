@@ -23,7 +23,7 @@ use nyxia_d3d12::device::{ID3D12Device, ID3D12DeviceVtbl, create_device};
 use nyxia_d3d12::query_heap::{
     ID3D12QueryHeap, ID3D12QueryHeapVtbl, MAX_QUERY_HEAP_COUNT, is_live_query_heap,
 };
-use nyxia_d3d12::root_sig::{NyrsRootSignature, RootParamMeta};
+use nyxia_d3d12::root_sig::{NyrsRootSignature, RootParamMeta, is_live_root_signature};
 use nyxia_d3d12::trace::{
     format_create_command_signature_trace, format_create_query_heap_trace, iid_name,
     trace_create_command_signature, trace_create_query_heap,
@@ -317,8 +317,9 @@ fn command_signature_com_lifecycle_and_get_device() {
     assert_eq!(release_com(sig), 0);
     assert!(!is_live_command_signature(sig));
     assert_eq!(dev.ref_count(), 1);
-    assert_eq!(add_ref_com(sig), 0);
-    assert_eq!(release_com(sig), 0);
+    // Call through the saved static vtable pointer so freed `sig` is never dereferenced.
+    assert_eq!(unsafe { ((*vtbl).unknown.add_ref)(sig) }, 0);
+    assert_eq!(unsafe { ((*vtbl).unknown.release)(sig) }, 0);
 }
 
 #[test]
@@ -788,7 +789,69 @@ fn create_command_signature_negative_validation() {
         rs,
     );
 
+    assert!(is_live_root_signature(rs));
+
+    // Bogus aligned pointer and wrong-type live COM object must be rejected in BOTH branches
+    // (root-modifying args present and absent) without dereferencing.
+    let qdesc = D3D12_QUERY_HEAP_DESC {
+        ty: D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
+        count: 4,
+        node_mask: 0,
+    };
+    let mut wrong_obj: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            ((*dev.vtbl).create_query_heap)(
+                dev.as_void_ptr(),
+                &qdesc,
+                &IID_ID3D12QUERY_HEAP,
+                &mut wrong_obj,
+            )
+        },
+        S_OK
+    );
+    let bogus_aligned = 0x1000_0000usize as *mut c_void;
+    let const_draw = [
+        arg_constant(0, 0, 1),
+        arg_simple(D3D12_INDIRECT_ARGUMENT_TYPE_DRAW),
+    ];
+    for (label, args, bad_rs) in [
+        (
+            "root-arg + bogus aligned ptr",
+            &const_draw[..],
+            bogus_aligned,
+        ),
+        (
+            "root-arg + wrong-type live COM obj",
+            &const_draw[..],
+            wrong_obj,
+        ),
+        (
+            "no-root-arg + bogus aligned ptr",
+            &dispatch[..],
+            bogus_aligned,
+        ),
+        (
+            "no-root-arg + wrong-type live COM obj",
+            &dispatch[..],
+            wrong_obj,
+        ),
+    ] {
+        fail_case(
+            label,
+            &D3D12_COMMAND_SIGNATURE_DESC {
+                byte_stride: 64,
+                num_argument_descs: args.len() as u32,
+                p_argument_descs: args.as_ptr(),
+                node_mask: 0,
+            },
+            bad_rs,
+        );
+    }
+    assert_eq!(release_com(wrong_obj), 0);
+
     assert_eq!(release_com(rs), 0);
+    assert!(!is_live_root_signature(rs));
 }
 
 #[test]

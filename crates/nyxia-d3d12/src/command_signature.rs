@@ -11,7 +11,7 @@
 
 use std::collections::HashSet;
 use std::ffi::c_void;
-use std::mem::{align_of, size_of};
+use std::mem::size_of;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{OnceLock, RwLock};
 
@@ -21,7 +21,7 @@ use crate::com::{
     IUnknownVtbl, S_OK,
 };
 use crate::device::ID3D12Device;
-use crate::root_sig::{ID3D12RootSignature, RootParamMeta};
+use crate::root_sig::{ID3D12RootSignature, RootParamMeta, is_live_root_signature};
 use crate::types::{
     D3D12_COMMAND_SIGNATURE_DESC, D3D12_INDIRECT_ARGUMENT_DESC,
     D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT, D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT_BUFFER_VIEW,
@@ -34,7 +34,8 @@ use crate::types::{
     D3D12_INDIRECT_ARGUMENT_TYPE_VERTEX_BUFFER_VIEW,
 };
 
-/// Maximum number of indirect argument descriptors accepted in one command signature.
+/// Nyxia-local defensive bound on indirect argument descriptors accepted in one command signature
+/// (not a Windows SDK limit).
 pub const MAX_COMMAND_SIGNATURE_ARGS: u32 = 64;
 
 /// Byte size of `D3D12_DRAW_ARGUMENTS` (`4 * u32`).
@@ -280,13 +281,11 @@ pub(crate) unsafe fn parse_and_validate_desc(
     }
 
     let root_signature = if needs_root_sig {
-        if p_root_signature.is_null() {
+        if !is_live_root_signature(p_root_signature) {
             return Err(E_INVALIDARG);
         }
-        if !(p_root_signature as usize).is_multiple_of(align_of::<ID3D12RootSignature>()) {
-            return Err(E_INVALIDARG);
-        }
-        // SAFETY: Caller guarantees non-null `p_root_signature` is a live `ID3D12RootSignature`.
+        // SAFETY: `is_live_root_signature` confirmed `p_root_signature` is a live
+        // `ID3D12RootSignature`.
         let rs = unsafe { ID3D12RootSignature::from_raw(p_root_signature) }.ok_or(E_INVALIDARG)?;
         for arg in &arguments {
             match *arg {
@@ -353,13 +352,15 @@ pub(crate) unsafe fn parse_and_validate_desc(
                 _ => {}
             }
         }
-        // SAFETY: `p_root_signature` was just validated as a live `ID3D12RootSignature`.
+        // SAFETY: `is_live_root_signature` confirmed `p_root_signature` is a live
+        // `ID3D12RootSignature`.
         unsafe { ComPtr::from_raw_addref(p_root_signature as *mut ID3D12RootSignature) }
     } else if !p_root_signature.is_null() {
-        if !(p_root_signature as usize).is_multiple_of(align_of::<ID3D12RootSignature>()) {
+        if !is_live_root_signature(p_root_signature) {
             return Err(E_INVALIDARG);
         }
-        // SAFETY: Caller guarantees non-null `p_root_signature` is a live `ID3D12RootSignature`.
+        // SAFETY: `is_live_root_signature` confirmed `p_root_signature` is a live
+        // `ID3D12RootSignature`.
         unsafe { ComPtr::from_raw_addref(p_root_signature as *mut ID3D12RootSignature) }
     } else {
         None
