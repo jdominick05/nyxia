@@ -287,6 +287,7 @@ const OP_F_REM: u16 = 140;
 const OP_DOT: u16 = 148;
 pub(crate) const OP_I_ADD_CARRY: u16 = 149;
 const OP_I_SUB_BORROW: u16 = 150;
+const OP_LOGICAL_NOT_EQUAL: u16 = 165;
 pub(crate) const OP_LOGICAL_OR: u16 = 166;
 pub(crate) const OP_LOGICAL_AND: u16 = 167;
 pub(crate) const OP_SELECT: u16 = 169;
@@ -9879,6 +9880,7 @@ fn emit_dxil_spirv(
                         (9, false) => OP_SHIFT_RIGHT_ARITHMETIC,
                         (10, false) if target_s == SpirvScalarTy::Bool => OP_LOGICAL_AND,
                         (11, false) if target_s == SpirvScalarTy::Bool => OP_LOGICAL_OR,
+                        (12, false) if target_s == SpirvScalarTy::Bool => OP_LOGICAL_NOT_EQUAL,
                         (10, false) => OP_BITWISE_AND,
                         (11, false) => OP_BITWISE_OR,
                         (12, false) => OP_BITWISE_XOR,
@@ -12760,12 +12762,15 @@ fn emit_dxil_spirv(
                             };
                             reject_u64_dxop(idx_s)?;
                             let idx_u = coerce_scalar(&mut b, idx_id, idx_s, SpirvScalarTy::U32)?;
-                            let handle_stride = match h {
-                                DxilVal::Handle { stride, .. }
-                                | DxilVal::HeapHandle { stride, .. } => stride,
-                                _ => 0,
+                            let (handle_kind, handle_stride) = match h {
+                                DxilVal::Handle { kind, stride, .. }
+                                | DxilVal::HeapHandle { kind, stride, .. } => (kind, stride),
+                                _ => (0, 0),
                             };
-                            let byte_off = if dxop == DXOP_RAW_BUFFER_LOAD || handle_stride > 0 {
+                            let byte_off = if dxop == DXOP_RAW_BUFFER_LOAD
+                                || handle_kind == 11
+                                || handle_stride > 0
+                            {
                                 let elem_off_vid = args.get(3).copied();
                                 let elem_is_undef = elem_off_vid.is_none_or(|ev| {
                                     matches!(
@@ -12775,7 +12780,7 @@ fn emit_dxil_spirv(
                                         Some(LlvmConst::Undef(_))
                                     )
                                 });
-                                let scaled = if handle_stride > 0 {
+                                let scaled = if handle_kind != 11 && handle_stride > 0 {
                                     let sc = get_u32_const(&mut b, &mut u32_consts, handle_stride);
                                     let o = b.alloc();
                                     SpvBuilder::emit(
@@ -12916,12 +12921,13 @@ fn emit_dxil_spirv(
                             };
                             reject_u64_dxop(idx_s)?;
                             let idx_u = coerce_scalar(&mut b, idx_id, idx_s, SpirvScalarTy::U32)?;
-                            let handle_stride = match h {
-                                DxilVal::Handle { stride, .. }
-                                | DxilVal::HeapHandle { stride, .. } => stride,
-                                _ => 0,
+                            let (handle_kind, handle_stride) = match h {
+                                DxilVal::Handle { kind, stride, .. }
+                                | DxilVal::HeapHandle { kind, stride, .. } => (kind, stride),
+                                _ => (0, 0),
                             };
                             let base_byte_off = if dxop == DXOP_RAW_BUFFER_STORE
+                                || handle_kind == 11
                                 || handle_stride > 0
                             {
                                 let elem_off_vid = args.get(3).copied();
@@ -12933,7 +12939,7 @@ fn emit_dxil_spirv(
                                         Some(LlvmConst::Undef(_))
                                     )
                                 });
-                                let scaled = if handle_stride > 0 {
+                                let scaled = if handle_kind != 11 && handle_stride > 0 {
                                     let sc = get_u32_const(&mut b, &mut u32_consts, handle_stride);
                                     let o = b.alloc();
                                     SpvBuilder::emit(
