@@ -348,12 +348,18 @@ pub fn compile_nobc_fssm_to_spirv(
     _root_sig: Option<&NyrsRootSignature>,
 ) -> Result<Vec<u32>, ShaderBridgeError> {
     let unpacked = unpack_nobc_fssm(dxil_bytes)?;
-    if let Some(hdr_stage) = unpacked.stage
-        && hdr_stage != expected_stage
-    {
-        return Err(ShaderBridgeError::Malformed(
-            "NOBC FSSM shader stage does not match pipeline stage",
-        ));
+    match unpacked.stage {
+        Some(hdr_stage) if hdr_stage == expected_stage => {}
+        Some(_) => {
+            return Err(ShaderBridgeError::Malformed(
+                "NOBC FSSM shader stage does not match pipeline stage",
+            ));
+        }
+        None => {
+            return Err(ShaderBridgeError::Unsupported(
+                "NOBC FSSM header has unsupported shader stage",
+            ));
+        }
     }
     if !matches!(expected_stage, ShaderStage::Vertex | ShaderStage::Fragment) {
         return Err(ShaderBridgeError::Unsupported(
@@ -415,9 +421,10 @@ fn validate_stage_exports(
             }
             if let Fields::Exp { target, .. } = inst.fields {
                 let valid = match stage {
-                    ShaderStage::Vertex => {
-                        target == 9 || (12..=15).contains(&target) || (32..=63).contains(&target)
-                    }
+                    // Under `ParamWidths::default()`, `gfx10-spv` accepts `pos0` (12)
+                    // and `param0..31` (32..=63); reject `null` (9) and aux `pos1..3` (13..=15)
+                    // here rather than leaking an opaque emitter error.
+                    ShaderStage::Vertex => target == 12 || (32..=63).contains(&target),
                     ShaderStage::Fragment => (0..=9).contains(&target),
                     _ => false,
                 };
@@ -504,6 +511,9 @@ fn derive_stage_inputs(
                     "NOBC FSSM multiple barycentric pairs require SPI_PS_INPUT_ADDR",
                 ));
             }
+            // Stage 1 assumption: without decoded `SPI_PS_INPUT_ADDR` metadata from
+            // `FSSM`, a single observed `(i, j)` barycentric register pair is assumed
+            // to be `PerspectiveCenter`. Multi-pair shaders fail closed above.
             let mut mapped_bary = BTreeSet::new();
             if let Some(&i_reg) = bary_i.iter().next() {
                 if let Some(val) = find_input(Reg::V(i_reg)) {
@@ -579,12 +589,12 @@ fn collect_real_source_reads(program: &ir::Program) -> (BTreeSet<u8>, BTreeSet<u
     let mut read_sgprs = BTreeSet::new();
     let mut visited: HashSet<Value> = HashSet::new();
     let mut worklist: Vec<Value> = Vec::new();
-    let mut mark_operand = |inst: &ir::Inst, op: Operand| match op {
+    let mark_operand = |inst: &ir::Inst, op: Operand, wl: &mut Vec<Value>| match op {
         Operand::Vector { reg, dwords } => {
             for d in 0..dwords {
                 let r = reg.saturating_add(d);
                 if let Some(val) = inst.read(Reg::V(r)) {
-                    worklist.push(val);
+                    wl.push(val);
                 }
             }
         }
@@ -594,19 +604,39 @@ fn collect_real_source_reads(program: &ir::Program) -> (BTreeSet<u8>, BTreeSet<u
                 if c < FIRST_SPECIAL_SGPR
                     && let Some(val) = inst.read(Reg::S(c))
                 {
-                    worklist.push(val);
+                    wl.push(val);
                 }
             }
         }
         _ => {}
     };
+    let mark_indexed_vgprs = |inst: &ir::Inst, op: Operand, wl: &mut Vec<Value>| {
+        if let Operand::Vector { reg, .. } = op {
+            let start = u16::from(reg);
+            let end = program.vgprs.min(u16::from(u8::MAX) + 1);
+            for r in start..end {
+                if let Some(val) = inst.read(Reg::V(r as u8)) {
+                    wl.push(val);
+                }
+            }
+        }
+    };
 
     for block in &program.blocks {
         for inst in &block.insts {
+            let name = inst.name();
             match &inst.fields {
-                Fields::Sop { src, .. } => {
+                Fields::Sop { dst, src, .. } => {
                     for &op in src {
-                        mark_operand(inst, op);
+                        mark_operand(inst, op, &mut worklist);
+                    }
+                    // Mirror `gfx10_spv::ir::effects()` RMW scalar ops that read `dst`.
+                    if let Some(d) = *dst
+                        && (name.starts_with("s_bitset")
+                            || name.starts_with("s_cmov")
+                            || matches!(name, "s_addk_i32" | "s_mulk_i32"))
+                    {
+                        mark_operand(inst, d, &mut worklist);
                     }
                 }
                 Fields::Sopp { .. } => {}
@@ -617,27 +647,62 @@ fn collect_real_source_reads(program: &ir::Program) -> (BTreeSet<u8>, BTreeSet<u
                     ..
                 } => {
                     if let Some(op) = *data
-                        && is_store_like(inst.name())
+                        && name.contains("_store_")
                     {
-                        mark_operand(inst, op);
+                        mark_operand(inst, op, &mut worklist);
                     }
-                    mark_operand(inst, *base);
-                    mark_operand(inst, *soffset);
+                    mark_operand(inst, *base, &mut worklist);
+                    mark_operand(inst, *soffset, &mut worklist);
                 }
                 Fields::Valu(v) => {
-                    for &op in &v.src {
-                        mark_operand(inst, op);
+                    let (src_indexed, dst_indexed) = match name {
+                        "v_movrels_b32" => (true, false),
+                        "v_movreld_b32" => (false, true),
+                        "v_movrelsd_b32" | "v_movrelsd_2_b32" | "v_swaprel_b32" => (true, true),
+                        _ => (false, false),
+                    };
+                    for (i, &op) in v.src.iter().enumerate() {
+                        if i == 0 && src_indexed {
+                            mark_indexed_vgprs(inst, op, &mut worklist);
+                        } else {
+                            mark_operand(inst, op, &mut worklist);
+                        }
+                    }
+                    // Mirror `gfx10_spv::ir::effects()` special VGPR reads.
+                    if name == "v_movrels_b32"
+                        && let Some(val) = inst.read(Reg::V(0))
+                    {
+                        worklist.push(val);
+                    }
+                    if name == "v_swap_b32"
+                        && let Some(d) = v.dst
+                    {
+                        mark_operand(inst, d, &mut worklist);
+                    }
+                    if name == "v_swaprel_b32"
+                        && let Some(d) = v.dst
+                    {
+                        mark_indexed_vgprs(inst, d, &mut worklist);
+                    }
+                    // `v_movreld_b32` and other `dst_indexed` ops can leave lanes
+                    // unmodified across the indexed window; conservatively treat
+                    // any `dst_indexed` register window as potentially read.
+                    if dst_indexed
+                        && name != "v_swaprel_b32"
+                        && let Some(d) = v.dst
+                    {
+                        mark_indexed_vgprs(inst, d, &mut worklist);
                     }
                 }
                 Fields::Vintrp { src, .. } => {
-                    mark_operand(inst, *src);
+                    mark_operand(inst, *src, &mut worklist);
                 }
                 Fields::Ds { addr, data, .. } => {
                     if let Some(op) = *addr {
-                        mark_operand(inst, op);
+                        mark_operand(inst, op, &mut worklist);
                     }
                     for &op in data {
-                        mark_operand(inst, op);
+                        mark_operand(inst, op, &mut worklist);
                     }
                 }
                 Fields::Buffer {
@@ -645,16 +710,20 @@ fn collect_real_source_reads(program: &ir::Program) -> (BTreeSet<u8>, BTreeSet<u
                     addr,
                     rsrc,
                     soffset,
+                    offen,
+                    idxen,
                     ..
                 } => {
-                    if let Some(op) = *data
-                        && is_store_like(inst.name())
-                    {
-                        mark_operand(inst, op);
+                    if *offen || *idxen {
+                        mark_operand(inst, *addr, &mut worklist);
                     }
-                    mark_operand(inst, *addr);
-                    mark_operand(inst, *rsrc);
-                    mark_operand(inst, *soffset);
+                    if let Some(op) = *data
+                        && (name.contains("_store_") || name.contains("_atomic_"))
+                    {
+                        mark_operand(inst, op, &mut worklist);
+                    }
+                    mark_operand(inst, *rsrc, &mut worklist);
+                    mark_operand(inst, *soffset, &mut worklist);
                 }
                 Fields::Image {
                     data,
@@ -663,35 +732,33 @@ fn collect_real_source_reads(program: &ir::Program) -> (BTreeSet<u8>, BTreeSet<u
                     sampler,
                     ..
                 } => {
-                    if is_store_like(inst.name()) {
-                        mark_operand(inst, *data);
+                    if name.contains("_store") || name.contains("_atomic_") {
+                        mark_operand(inst, *data, &mut worklist);
                     }
                     for &op in addr {
-                        mark_operand(inst, op);
+                        mark_operand(inst, op, &mut worklist);
                     }
-                    mark_operand(inst, *rsrc);
+                    mark_operand(inst, *rsrc, &mut worklist);
                     if let Some(op) = *sampler {
-                        mark_operand(inst, op);
+                        mark_operand(inst, op, &mut worklist);
                     }
                 }
                 Fields::Flat {
                     addr, data, saddr, ..
                 } => {
                     if let Some(op) = *addr {
-                        mark_operand(inst, op);
+                        mark_operand(inst, op, &mut worklist);
                     }
-                    if let Some(op) = *data
-                        && is_store_like(inst.name())
-                    {
-                        mark_operand(inst, op);
+                    if let Some(op) = *data {
+                        mark_operand(inst, op, &mut worklist);
                     }
                     if let Some(op) = *saddr {
-                        mark_operand(inst, op);
+                        mark_operand(inst, op, &mut worklist);
                     }
                 }
                 Fields::Exp { src, .. } => {
                     for op in src.iter().flatten() {
-                        mark_operand(inst, *op);
+                        mark_operand(inst, *op, &mut worklist);
                     }
                 }
             }
@@ -714,8 +781,4 @@ fn collect_real_source_reads(program: &ir::Program) -> (BTreeSet<u8>, BTreeSet<u
     }
 
     (read_vgprs, read_sgprs)
-}
-
-fn is_store_like(name: &str) -> bool {
-    name.contains("store") || name.contains("atomic") || name.contains("cmpswap")
 }

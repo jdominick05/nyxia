@@ -622,4 +622,102 @@ fn compile_fails_closed_on_stage_mismatch_compute_and_unmapped_inputs() {
         compile_nobc_fssm_to_spirv(&bad_ps_container, &bad_ps_dxil, ShaderStage::Fragment, None),
         Err(ShaderBridgeError::Unsupported(_))
     ));
+
+    // Header with unsupported shader kind (GS -> stage = None) fails closed instead of defaulting.
+    let gs_dxil = build_dxil_with_fssm(2, &minimal_ps_isa(), &[]);
+    let gs_dxbc = build_dxbc_container(&[(b"DXIL", &gs_dxil)]);
+    let gs_container = parse_dxbc_container(&gs_dxbc).unwrap();
+    assert!(matches!(
+        compile_nobc_fssm_to_spirv(&gs_container, &gs_dxil, ShaderStage::Fragment, None),
+        Err(ShaderBridgeError::Unsupported(_))
+    ));
+
+    // Vertex shader with `exp null` (9) or aux `pos1` (13) fails closed under ParamWidths::default().
+    for bad_target in [9u32, 13u32] {
+        let mut bad_vs = exp_inst(bad_target, 0xF, 0, 0, 0, 0, false, true, false).to_vec();
+        bad_vs.push(S_ENDPGM);
+        let bad_vs_dxil = build_dxil_with_fssm(1, &bad_vs, &[]);
+        let bad_vs_dxbc = build_dxbc_container(&[(b"DXIL", &bad_vs_dxil)]);
+        let bad_vs_container = parse_dxbc_container(&bad_vs_dxbc).unwrap();
+        let err =
+            compile_nobc_fssm_to_spirv(&bad_vs_container, &bad_vs_dxil, ShaderStage::Vertex, None)
+                .expect_err("expected Unsupported for disallowed VS exp target");
+        assert!(
+            matches!(
+                err,
+                ShaderBridgeError::Unsupported("NOBC FSSM unsupported exp target for stage")
+            ),
+            "unexpected error for target {bad_target}: {err:?}"
+        );
+    }
+
+    // RMW scalar op `s_addk_i32 s0, 4` reading entry user SGPR s0 fails closed.
+    let mut rmw_sgpr = vec![
+        0xB780_0004u32, // s_addk_i32 s0, 4
+        vop1(1, 0, 0xF2),
+    ];
+    rmw_sgpr.extend_from_slice(&exp_inst(0, 0x1, 0, 0, 0, 0, false, true, false));
+    rmw_sgpr.push(S_ENDPGM);
+    let rmw_sgpr_dxil = build_dxil_with_fssm(0, &rmw_sgpr, &[]);
+    let rmw_sgpr_dxbc = build_dxbc_container(&[(b"DXIL", &rmw_sgpr_dxil)]);
+    let rmw_sgpr_container = parse_dxbc_container(&rmw_sgpr_dxbc).unwrap();
+    let err = compile_nobc_fssm_to_spirv(
+        &rmw_sgpr_container,
+        &rmw_sgpr_dxil,
+        ShaderStage::Fragment,
+        None,
+    )
+    .expect_err("expected Unsupported for s_addk_i32 entry SGPR read");
+    assert!(
+        matches!(
+            err,
+            ShaderBridgeError::Unsupported("NOBC FSSM user SGPR binding layout unavailable")
+        ),
+        "unexpected error for s_addk_i32: {err:?}"
+    );
+
+    // `v_swap_b32 v2, v3` reads its destination `v2` even when `v3` is freshly written.
+    let mut swap_vgpr = vec![
+        vop1(1, 3, 0xF2),         // v_mov_b32 v3, 1.0
+        vop1(0x65, 2, 0x100 + 3), // v_swap_b32 v2, v3 (reads entry v2 via dst)
+    ];
+    swap_vgpr.extend_from_slice(&exp_inst(0, 0x1, 3, 0, 0, 0, false, true, false));
+    swap_vgpr.push(S_ENDPGM);
+    let swap_dxil = build_dxil_with_fssm(0, &swap_vgpr, &[]);
+    let swap_dxbc = build_dxbc_container(&[(b"DXIL", &swap_dxil)]);
+    let swap_container = parse_dxbc_container(&swap_dxbc).unwrap();
+    let err = compile_nobc_fssm_to_spirv(&swap_container, &swap_dxil, ShaderStage::Fragment, None)
+        .expect_err("expected Unsupported for v_swap_b32 entry dst read");
+    assert!(
+        matches!(
+            err,
+            ShaderBridgeError::Unsupported("NOBC FSSM fragment VGPR input mapping unavailable")
+        ),
+        "unexpected error for v_swap_b32: {err:?}"
+    );
+
+    // `v_movrels_b32 v4, v2` implicitly reads VGPR0 (and indexed window v[2..vgprs]).
+    let mut movrels_vgpr = vec![
+        vop1(1, 2, 0xF2),         // v_mov_b32 v2, 1.0
+        vop1(0x43, 4, 0x100 + 2), // v_movrels_b32 v4, v2 (reads v0 + v[2..vgprs])
+    ];
+    movrels_vgpr.extend_from_slice(&exp_inst(0, 0x1, 4, 0, 0, 0, false, true, false));
+    movrels_vgpr.push(S_ENDPGM);
+    let movrels_dxil = build_dxil_with_fssm(0, &movrels_vgpr, &[]);
+    let movrels_dxbc = build_dxbc_container(&[(b"DXIL", &movrels_dxil)]);
+    let movrels_container = parse_dxbc_container(&movrels_dxbc).unwrap();
+    let err = compile_nobc_fssm_to_spirv(
+        &movrels_container,
+        &movrels_dxil,
+        ShaderStage::Fragment,
+        None,
+    )
+    .expect_err("expected Unsupported for v_movrels_b32 implicit entry VGPR read");
+    assert!(
+        matches!(
+            err,
+            ShaderBridgeError::Unsupported("NOBC FSSM fragment VGPR input mapping unavailable")
+        ),
+        "unexpected error for v_movrels_b32: {err:?}"
+    );
 }
