@@ -12,8 +12,9 @@
 //! `crates/nyxia-d3d12/src` and `crates/nyxia-hle/src`, strips comments and string
 //! literals (preserving only ABI strings immediately following `extern`), locates every
 //! `struct <Name>` containing `Vtbl` and every `union <Name>` containing `Slot`, and
-//! validates the return type of every `extern "win64" fn` slot (including slots defined
-//! through same-file `type Alias = unsafe extern "win64" fn(...)` declarations).
+//! validates the return type of every `extern "win64" fn` slot — including inline
+//! signatures, `Option<...>` wrappers, array-of-alias fields (`[Alias; N]`), qualified-path
+//! aliases (`crate::...::Alias`), and aliases resolved across all scanned files.
 
 use std::collections::HashMap;
 use std::ffi::{c_int, c_uint, c_void};
@@ -34,7 +35,8 @@ const MIN_EXPECTED_CONTAINERS: usize = 30;
 const MIN_EXPECTED_SLOTS: usize = 200;
 
 /// Strict allowlist of non-pointer scalar / `<= 8`-byte `#[repr(C)]` return types
-/// permitted in Win64 COM vtable slots.
+/// permitted in Win64 COM vtable slots. Every entry is backed by an explicit
+/// `assert!(size_of::<T>() <= 8)` check in [`allowlisted_types_are_at_most_eight_bytes`].
 const ALLOWED_SCALAR_AND_SMALL_STRUCT_RETURNS: &[&str] = &[
     "()",
     // Rust primitives (<= 8 bytes).
@@ -51,19 +53,11 @@ const ALLOWED_SCALAR_AND_SMALL_STRUCT_RETURNS: &[&str] = &[
     "isize",
     "f32",
     "f64",
-    // Standard C / Win64 FFI scalars (<= 8 bytes on Win64).
+    // Standard C / nyxia-d3d12 FFI scalars (<= 8 bytes).
     "HRESULT",
     "c_int",
     "c_uint",
     "c_void",
-    "NTSTATUS",
-    "BOOL",
-    "DWORD",
-    "UINT",
-    "ULONG",
-    "LONG",
-    "HANDLE",
-    "SIZE_T",
     // Verified <= 8-byte nyxia-d3d12 scalar aliases and #[repr(C)] handles.
     "D3D12_COMMAND_LIST_TYPE",
     "D3D12_GPU_VIRTUAL_ADDRESS",
@@ -613,6 +607,109 @@ fn unwrap_option_type(ty: &str) -> Option<&str> {
     inner.strip_suffix('>')
 }
 
+/// If `ty` is an array type `[Elem; Len]`, return `Elem`.
+fn unwrap_array_type(ty: &str) -> Option<&str> {
+    let inner = ty.trim().strip_prefix('[')?.strip_suffix(']')?;
+    let bytes = inner.as_bytes();
+    let mut i = 0usize;
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut brace = 0usize;
+    let mut angle = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        let prev = if i > 0 { bytes[i - 1] } else { 0 };
+        match b {
+            b'(' => paren += 1,
+            b')' => paren = paren.saturating_sub(1),
+            b'[' => bracket += 1,
+            b']' => bracket = bracket.saturating_sub(1),
+            b'{' => brace += 1,
+            b'}' => brace = brace.saturating_sub(1),
+            b'<' => angle += 1,
+            b'>' if prev != b'-' => angle = angle.saturating_sub(1),
+            b';' if paren == 0 && bracket == 0 && brace == 0 && angle == 0 => {
+                return Some(inner[..i].trim());
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Repeatedly unwrap `Option<...>` and fixed-size array `[Elem; Len]` wrappers.
+fn unwrap_field_type(ty: &str) -> &str {
+    let mut cur = ty.trim();
+    loop {
+        if let Some(inner) = unwrap_option_type(cur) {
+            cur = inner.trim();
+        } else if let Some(elem) = unwrap_array_type(cur) {
+            cur = elem.trim();
+        } else {
+            return cur;
+        }
+    }
+}
+
+/// Return true if `file_label` corresponds to module stem `mod_name` (`<mod>.rs` or `<mod>/mod.rs`).
+fn file_matches_module(file_label: &str, mod_name: &str) -> bool {
+    let suffix_file = format!("/{mod_name}.rs");
+    let suffix_mod = format!("/{mod_name}/mod.rs");
+    file_label == format!("{mod_name}.rs")
+        || file_label == format!("{mod_name}/mod.rs")
+        || file_label.ends_with(&suffix_file)
+        || file_label.ends_with(&suffix_mod)
+}
+
+/// Resolve an alias candidate (bare name or qualified path like `crate::mod::Alias`)
+/// against per-file aliases and the cross-file alias table. If multiple cross-file
+/// entries share the same name, prefer any disallowed return type so a benign alias
+/// cannot mask a violating definition.
+fn resolve_alias(
+    candidate: &str,
+    local_aliases: &HashMap<String, String>,
+    global_aliases: &HashMap<String, Vec<(String, String)>>,
+) -> Option<(String, String)> {
+    let norm = normalize_type(candidate);
+    let segments: Vec<&str> = norm.split("::").filter(|s| !s.is_empty()).collect();
+    let leaf = *segments.last()?;
+    if !read_ident(leaf, 0).is_some_and(|(id, end)| id == leaf && end == leaf.len()) {
+        return None;
+    }
+
+    if segments.len() == 1
+        && let Some(ret) = local_aliases.get(leaf)
+    {
+        return Some((ret.clone(), norm));
+    }
+
+    let entries = global_aliases.get(leaf)?;
+    let chosen = if segments.len() >= 2 {
+        let mod_hint = segments[segments.len() - 2];
+        let hint_matches: Vec<&(String, String)> = entries
+            .iter()
+            .filter(|(file, _)| file_matches_module(file, mod_hint))
+            .collect();
+        let pool: Vec<&(String, String)> = if !hint_matches.is_empty() {
+            hint_matches
+        } else {
+            entries.iter().collect()
+        };
+        pool.iter()
+            .find(|(_, ret)| !is_allowed_return_type(ret))
+            .copied()
+            .or_else(|| pool.first().copied())?
+    } else {
+        entries
+            .iter()
+            .find(|(_, ret)| !is_allowed_return_type(ret))
+            .or_else(|| entries.first())?
+    };
+
+    Some((chosen.1.clone(), norm))
+}
+
 /// Return true if a normalized return type is guaranteed safe for Win64 COM `extern "win64" fn`.
 fn is_allowed_return_type(ret_ty: &str) -> bool {
     let norm = normalize_type(ret_ty);
@@ -625,10 +722,42 @@ fn is_allowed_return_type(ret_ty: &str) -> bool {
     ALLOWED_SCALAR_AND_SMALL_STRUCT_RETURNS.contains(&norm.as_str())
 }
 
+/// Scan one or more `(file_label, raw_src)` pairs in two passes so aliases defined in
+/// any scanned file can be resolved across files.
+fn scan_sources(sources: &[(&str, &str)], report: &mut ScanReport) {
+    let mut preprocessed: Vec<(&str, String, HashMap<String, String>)> =
+        Vec::with_capacity(sources.len());
+    let mut global_aliases: HashMap<String, Vec<(String, String)>> = HashMap::new();
+
+    for &(file_label, raw_src) in sources {
+        let clean = strip_comments_and_strings(raw_src);
+        let local_aliases = collect_win64_fn_aliases(&clean);
+        for (name, ret) in &local_aliases {
+            global_aliases
+                .entry(name.clone())
+                .or_default()
+                .push((file_label.to_owned(), ret.clone()));
+        }
+        preprocessed.push((file_label, clean, local_aliases));
+    }
+
+    for (file_label, clean, local_aliases) in &preprocessed {
+        scan_preprocessed_source(file_label, clean, local_aliases, &global_aliases, report);
+    }
+}
+
 /// Scan a single Rust source file (raw text) and append findings to `report`.
 fn scan_source(file_label: &str, raw_src: &str, report: &mut ScanReport) {
-    let clean = strip_comments_and_strings(raw_src);
-    let aliases = collect_win64_fn_aliases(&clean);
+    scan_sources(&[(file_label, raw_src)], report);
+}
+
+fn scan_preprocessed_source(
+    file_label: &str,
+    clean: &str,
+    local_aliases: &HashMap<String, String>,
+    global_aliases: &HashMap<String, Vec<(String, String)>>,
+    report: &mut ScanReport,
+) {
     let bytes = clean.as_bytes();
     let mut i = 0usize;
 
@@ -637,7 +766,7 @@ fn scan_source(file_label: &str, raw_src: &str, report: &mut ScanReport) {
             i += 1;
             continue;
         }
-        let Some((kw, after_kw)) = read_ident(&clean, i) else {
+        let Some((kw, after_kw)) = read_ident(clean, i) else {
             i += 1;
             continue;
         };
@@ -646,25 +775,25 @@ fn scan_source(file_label: &str, raw_src: &str, report: &mut ScanReport) {
             continue;
         }
 
-        let name_pos = skip_ws(&clean, after_kw);
-        let Some((item_name, after_name)) = read_ident(&clean, name_pos) else {
+        let name_pos = skip_ws(clean, after_kw);
+        let Some((item_name, after_name)) = read_ident(clean, name_pos) else {
             i = after_kw;
             continue;
         };
 
-        let mut body_pos = skip_ws(&clean, after_name);
+        let mut body_pos = skip_ws(clean, after_name);
         // Skip optional generic parameters `<...>`.
         if bytes.get(body_pos) == Some(&b'<')
-            && let Some(after_gen) = find_matching_delim(&clean, body_pos, b'<', b'>')
+            && let Some(after_gen) = find_matching_delim(clean, body_pos, b'<', b'>')
         {
-            body_pos = skip_ws(&clean, after_gen);
+            body_pos = skip_ws(clean, after_gen);
         }
         if bytes.get(body_pos) != Some(&b'{') {
             i = after_name;
             continue;
         }
 
-        let Some(after_body) = find_matching_delim(&clean, body_pos, b'{', b'}') else {
+        let Some(after_body) = find_matching_delim(clean, body_pos, b'{', b'}') else {
             panic!("unbalanced braces in {file_label} while scanning {kw} {item_name}");
         };
 
@@ -686,9 +815,11 @@ fn scan_source(file_label: &str, raw_src: &str, report: &mut ScanReport) {
             let (ret_ty, via_alias) = if let Some(ret) = find_win64_fn_return_type(field_ty) {
                 (ret, None)
             } else {
-                let candidate = unwrap_option_type(field_ty).unwrap_or(field_ty).trim();
-                if let Some(ret) = aliases.get(candidate) {
-                    (ret.clone(), Some(candidate.to_owned()))
+                let candidate = unwrap_field_type(field_ty);
+                if let Some((ret, alias_name)) =
+                    resolve_alias(candidate, local_aliases, global_aliases)
+                {
+                    (ret, Some(alias_name))
                 } else {
                     continue;
                 }
@@ -824,6 +955,7 @@ fn com_vtables_have_no_large_by_value_returns() {
     }
     assert!(!files.is_empty(), "expected Rust source files to scan");
 
+    let mut loaded_files: Vec<(String, String)> = Vec::with_capacity(files.len());
     for path in &files {
         let rel = path
             .strip_prefix(crates_root)
@@ -832,8 +964,13 @@ fn com_vtables_have_no_large_by_value_returns() {
             .replace('\\', "/");
         let src = fs::read_to_string(path)
             .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
-        scan_source(&rel, &src, &mut report);
+        loaded_files.push((rel, src));
     }
+    let sources: Vec<(&str, &str)> = loaded_files
+        .iter()
+        .map(|(rel, src)| (rel.as_str(), src.as_str()))
+        .collect();
+    scan_sources(&sources, &mut report);
 
     assert!(
         report.containers_found >= MIN_EXPECTED_CONTAINERS,
@@ -998,4 +1135,68 @@ pub union ExampleSlot {
     assert_eq!(report.violations[0].via_alias.as_deref(), Some("BadSlotFn"));
     assert_eq!(report.violations[1].field, "opt_bad");
     assert_eq!(report.violations[1].return_type, "D3D12_HEAP_DESC");
+}
+
+#[test]
+fn self_test_checks_array_and_qualified_and_cross_file_aliases() {
+    let mut report = ScanReport::default();
+    let defs_src = r#"
+pub type BadArrayFn = unsafe extern "win64" fn(*mut c_void) -> D3D12_RESOURCE_DESC;
+pub type GoodArrayFn = unsafe extern "win64" fn(*mut c_void) -> HRESULT;
+pub type BadQualifiedFn = unsafe extern "win64" fn(*mut c_void) -> D3D12_HEAP_DESC;
+pub type SameNameFn = unsafe extern "win64" fn(*mut c_void) -> D3D12_RESOURCE_DESC;
+"#;
+    let use_src = r#"
+pub type SameNameFn = unsafe extern "win64" fn(*mut c_void) -> HRESULT;
+
+#[repr(C)]
+pub struct CrossFileVtbl {
+    pub bad_array: [BadArrayFn; 4],
+    pub good_array: [GoodArrayFn; 4],
+    pub opt_bad_array: Option<[BadArrayFn; 2]>,
+    pub bad_qualified: crate::defs::BadQualifiedFn,
+    pub masked_qualified: crate::defs::SameNameFn,
+    pub local_good: SameNameFn,
+}
+"#;
+    scan_sources(
+        &[
+            ("synthetic/defs.rs", defs_src),
+            ("synthetic/use_file.rs", use_src),
+        ],
+        &mut report,
+    );
+    assert_eq!(report.containers_found, 1);
+    assert_eq!(report.slots.len(), 6);
+    let bad_fields: Vec<&str> = report.violations.iter().map(|v| v.field.as_str()).collect();
+    assert_eq!(
+        bad_fields,
+        vec![
+            "bad_array",
+            "opt_bad_array",
+            "bad_qualified",
+            "masked_qualified"
+        ]
+    );
+    assert_eq!(
+        report.violations[0].via_alias.as_deref(),
+        Some("BadArrayFn")
+    );
+    assert_eq!(
+        report.violations[2].via_alias.as_deref(),
+        Some("crate::defs::BadQualifiedFn")
+    );
+    assert_eq!(
+        report.violations[3].via_alias.as_deref(),
+        Some("crate::defs::SameNameFn")
+    );
+    // Ensure removed unverified Win32 spellings are not accepted without a size_of assert.
+    for removed in [
+        "NTSTATUS", "BOOL", "DWORD", "UINT", "ULONG", "LONG", "HANDLE", "SIZE_T",
+    ] {
+        assert!(
+            !is_allowed_return_type(removed),
+            "unverified alias {removed} must not be allowlisted without a size_of check"
+        );
+    }
 }
