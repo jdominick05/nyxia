@@ -2009,7 +2009,7 @@ fn unsupported_buffer_suffixes_and_raw_load_i64_validation() {
             "unsupported rawBufferLoad element type in DXIL",
         ),
         (
-            "dx.op.rawBufferStore.i64",
+            "dx.op.rawBufferStore.f64",
             140i64,
             "unsupported rawBufferStore element type in DXIL",
         ),

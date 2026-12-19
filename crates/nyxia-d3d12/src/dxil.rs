@@ -243,7 +243,7 @@ const OP_TYPE_SAMPLER: u16 = 26;
 const OP_TYPE_SAMPLED_IMAGE: u16 = 27;
 const OP_TYPE_ARRAY: u16 = 28;
 const OP_TYPE_RUNTIME_ARRAY: u16 = 29;
-const OP_TYPE_STRUCT: u16 = 30;
+pub(crate) const OP_TYPE_STRUCT: u16 = 30;
 const OP_TYPE_POINTER: u16 = 32;
 const OP_TYPE_FUNCTION: u16 = 33;
 pub(crate) const OP_CONSTANT: u16 = 43;
@@ -252,7 +252,7 @@ const OP_FUNCTION: u16 = 54;
 const OP_FUNCTION_END: u16 = 56;
 pub(crate) const OP_VARIABLE: u16 = 59;
 pub(crate) const OP_LOAD: u16 = 61;
-const OP_STORE: u16 = 62;
+pub(crate) const OP_STORE: u16 = 62;
 const OP_ACCESS_CHAIN: u16 = 65;
 pub(crate) const OP_DECORATE: u16 = 71;
 const OP_MEMBER_DECORATE: u16 = 72;
@@ -274,7 +274,7 @@ pub(crate) const OP_I_ADD: u16 = 128;
 const OP_F_ADD: u16 = 129;
 pub(crate) const OP_I_SUB: u16 = 130;
 const OP_F_SUB: u16 = 131;
-const OP_I_MUL: u16 = 132;
+pub(crate) const OP_I_MUL: u16 = 132;
 const OP_F_MUL: u16 = 133;
 const OP_U_DIV: u16 = 134;
 const OP_S_DIV: u16 = 135;
@@ -283,10 +283,10 @@ const OP_U_MOD: u16 = 138;
 const OP_S_REM: u16 = 139;
 const OP_F_REM: u16 = 140;
 const OP_DOT: u16 = 148;
-const OP_I_ADD_CARRY: u16 = 149;
+pub(crate) const OP_I_ADD_CARRY: u16 = 149;
 const OP_I_SUB_BORROW: u16 = 150;
-const OP_LOGICAL_OR: u16 = 166;
-const OP_LOGICAL_AND: u16 = 167;
+pub(crate) const OP_LOGICAL_OR: u16 = 166;
+pub(crate) const OP_LOGICAL_AND: u16 = 167;
 pub(crate) const OP_SELECT: u16 = 169;
 pub(crate) const OP_I_EQUAL: u16 = 170;
 const OP_I_NOT_EQUAL: u16 = 171;
@@ -302,9 +302,9 @@ const OP_F_ORD_EQUAL: u16 = 180;
 const OP_F_UNORD_EQUAL: u16 = 181;
 const OP_F_ORD_NOT_EQUAL: u16 = 182;
 const OP_F_UNORD_NOT_EQUAL: u16 = 183;
-const OP_F_ORD_LESS_THAN: u16 = 184;
+pub(crate) const OP_F_ORD_LESS_THAN: u16 = 184;
 const OP_F_UNORD_LESS_THAN: u16 = 185;
-const OP_F_ORD_GREATER_THAN: u16 = 186;
+pub(crate) const OP_F_ORD_GREATER_THAN: u16 = 186;
 const OP_F_UNORD_GREATER_THAN: u16 = 187;
 const OP_F_ORD_LESS_THAN_EQUAL: u16 = 188;
 const OP_F_UNORD_LESS_THAN_EQUAL: u16 = 189;
@@ -317,22 +317,22 @@ pub(crate) const OP_BITWISE_OR: u16 = 197;
 pub(crate) const OP_BITWISE_XOR: u16 = 198;
 pub(crate) const OP_BITWISE_AND: u16 = 199;
 const OP_CONTROL_BARRIER: u16 = 224;
-const OP_ATOMIC_EXCHANGE: u16 = 229;
-const OP_ATOMIC_COMPARE_EXCHANGE: u16 = 230;
-const OP_ATOMIC_I_ADD: u16 = 234;
-const OP_ATOMIC_S_MIN: u16 = 236;
-const OP_ATOMIC_U_MIN: u16 = 237;
-const OP_ATOMIC_S_MAX: u16 = 238;
-const OP_ATOMIC_U_MAX: u16 = 239;
-const OP_ATOMIC_AND: u16 = 240;
-const OP_ATOMIC_OR: u16 = 241;
-const OP_ATOMIC_XOR: u16 = 242;
-const OP_PHI: u16 = 245;
-const OP_LOOP_MERGE: u16 = 246;
+pub(crate) const OP_ATOMIC_EXCHANGE: u16 = 229;
+pub(crate) const OP_ATOMIC_COMPARE_EXCHANGE: u16 = 230;
+pub(crate) const OP_ATOMIC_I_ADD: u16 = 234;
+pub(crate) const OP_ATOMIC_S_MIN: u16 = 236;
+pub(crate) const OP_ATOMIC_U_MIN: u16 = 237;
+pub(crate) const OP_ATOMIC_S_MAX: u16 = 238;
+pub(crate) const OP_ATOMIC_U_MAX: u16 = 239;
+pub(crate) const OP_ATOMIC_AND: u16 = 240;
+pub(crate) const OP_ATOMIC_OR: u16 = 241;
+pub(crate) const OP_ATOMIC_XOR: u16 = 242;
+pub(crate) const OP_PHI: u16 = 245;
+pub(crate) const OP_LOOP_MERGE: u16 = 246;
 const OP_SELECTION_MERGE: u16 = 247;
-const OP_LABEL: u16 = 248;
-const OP_BRANCH: u16 = 249;
-const OP_BRANCH_CONDITIONAL: u16 = 250;
+pub(crate) const OP_LABEL: u16 = 248;
+pub(crate) const OP_BRANCH: u16 = 249;
+pub(crate) const OP_BRANCH_CONDITIONAL: u16 = 250;
 const OP_RETURN: u16 = 253;
 const OP_UNREACHABLE: u16 = 255;
 const OP_GROUP_NON_UNIFORM_ALL: u16 = 334;
@@ -386,7 +386,7 @@ const CAP_SAMPLED_IMAGE_ARRAY_NON_UNIFORM: u32 = 5307;
 const CAP_STORAGE_IMAGE_ARRAY_NON_UNIFORM: u32 = 5308;
 const CAP_PHYSICAL_STORAGE_BUFFER_ADDRESSES: u32 = 5347;
 const IMG_OPERAND_LOD: u32 = 0x02;
-const MEM_ACCESS_ALIGNED: u32 = 0x02;
+pub(crate) const MEM_ACCESS_ALIGNED: u32 = 0x02;
 const EXEC_MODEL_VERTEX: u32 = 0;
 const EXEC_MODEL_FRAGMENT: u32 = 4;
 const EXEC_MODEL_GLCOMPUTE: u32 = 5;
@@ -895,6 +895,16 @@ pub(crate) enum LlvmInst {
         ptr: usize,
         val: usize,
     },
+    AtomicRmw {
+        res_id: usize,
+        ty: usize,
+        ptr: usize,
+        val: usize,
+        op_code: u64,
+        volatile: bool,
+        ordering: u64,
+        synch_scope: u64,
+    },
     Call {
         res_id: usize,
         ty: usize,
@@ -1010,7 +1020,7 @@ impl DxilModule {
             .and_then(|idx| self.functions.get(idx))
     }
 
-    fn function_name(&self, val_id: usize) -> Option<&str> {
+    pub(crate) fn function_name(&self, val_id: usize) -> Option<&str> {
         self.function_by_val(val_id).and_then(|f| f.name.as_deref())
     }
 
@@ -3013,8 +3023,66 @@ fn parse_dxil_bitcode_inner(
                                     ));
                                 }
                             }
+                            FUNC_CODE_INST_ATOMICRMW => {
+                                require_func(&mut active_func)?;
+                                let mut slot = 0usize;
+                                let (ptr, ptr_ty) = {
+                                    let f = active_func.as_ref().ok_or(
+                                        ShaderBridgeError::Malformed(
+                                            "DXIL instruction outside function block",
+                                        ),
+                                    )?;
+                                    parse_value_type_pair(
+                                        &ops,
+                                        &mut slot,
+                                        func_next_val,
+                                        &f.val_types,
+                                        &types,
+                                        "truncated DXIL ATOMICRMW record",
+                                        "DXIL ATOMICRMW pointer type is invalid",
+                                        "DXIL ATOMICRMW pointer value is invalid",
+                                    )?
+                                };
+                                if ops.len() < slot + 5 {
+                                    return Err(ShaderBridgeError::Malformed(
+                                        "truncated DXIL ATOMICRMW record",
+                                    ));
+                                }
+                                let val = decode_rel(ops[slot], func_next_val);
+                                let op_code = ops[slot + 1];
+                                let volatile = ops[slot + 2] != 0;
+                                let ordering = ops[slot + 3];
+                                let synch_scope = ops[slot + 4];
+                                let ty = match types.get(ptr_ty) {
+                                    Some(LlvmType::Pointer(inner)) => *inner,
+                                    _ => {
+                                        return Err(ShaderBridgeError::Malformed(
+                                            "DXIL ATOMICRMW pointer type is invalid",
+                                        ));
+                                    }
+                                };
+                                let f =
+                                    active_func.as_mut().ok_or(ShaderBridgeError::Malformed(
+                                        "DXIL instruction outside function block",
+                                    ))?;
+                                let res_id = func_next_val;
+                                func_next_val += 1;
+                                f.val_types.push(ty);
+                                f.push_inst(
+                                    LlvmInst::AtomicRmw {
+                                        res_id,
+                                        ty,
+                                        ptr,
+                                        val,
+                                        op_code,
+                                        volatile,
+                                        ordering,
+                                        synch_scope,
+                                    },
+                                    false,
+                                );
+                            }
                             FUNC_CODE_INST_CMPXCHG_OLD
-                            | FUNC_CODE_INST_ATOMICRMW
                             | FUNC_CODE_INST_LOADATOMIC
                             | FUNC_CODE_INST_STOREATOMIC_OLD
                             | FUNC_CODE_INST_STOREATOMIC
@@ -3416,6 +3484,7 @@ enum CalleeClass {
     ConsoleGlobalStore(ConsoleGlobalStoreKind),
     ConsoleGlobalLoad(ConsoleGlobalLoadKind),
     ConsoleAlu(crate::dxil_console_alu::ConsoleAluKind),
+    ConsoleMem(crate::dxil_console_mem::ConsoleMemIntrinsic),
     Helper(usize),
 }
 
@@ -3732,6 +3801,14 @@ fn classify_callee(
         if let Some(kind) = crate::dxil_console_alu::console_alu_kind(name) {
             if f.is_proto && f.blocks.is_empty() {
                 return Ok(CalleeClass::ConsoleAlu(kind));
+            }
+            return Err(ShaderBridgeError::UnsupportedDxil(
+                "defined console intrinsic in DXIL",
+            ));
+        }
+        if let Some(kind) = crate::dxil_console_mem::console_mem_kind(name) {
+            if f.is_proto && f.blocks.is_empty() {
+                return Ok(CalleeClass::ConsoleMem(kind));
             }
             return Err(ShaderBridgeError::UnsupportedDxil(
                 "defined console intrinsic in DXIL",
@@ -4171,6 +4248,14 @@ fn validate_function(module: &DxilModule, idx: usize) -> Result<Vec<usize>, Shad
                             module, f, *res_id, *ty, *fnty, args, cidx, kind,
                         )?;
                     }
+                    CalleeClass::ConsoleMem(kind) => {
+                        let cidx = module
+                            .function_index(*callee)
+                            .ok_or(ShaderBridgeError::Malformed("DXIL unresolved callee"))?;
+                        crate::dxil_console_mem::validate_console_mem_call(
+                            module, f, *res_id, *ty, *fnty, args, cidx, kind,
+                        )?;
+                    }
                     CalleeClass::Helper(hidx) => {
                         validate_helper_call(module, f, *res_id, *ty, *fnty, args, hidx)?;
                         helper_targets.push(hidx);
@@ -4324,6 +4409,7 @@ fn instruction_result_id(inst: &LlvmInst) -> Option<usize> {
         | LlvmInst::Alloca { res_id, .. }
         | LlvmInst::Gep { res_id, .. }
         | LlvmInst::Load { res_id, .. }
+        | LlvmInst::AtomicRmw { res_id, .. }
         | LlvmInst::Phi { res_id, .. } => Some(*res_id),
         LlvmInst::Call { res_id, .. } if *res_id != usize::MAX => Some(*res_id),
         LlvmInst::AuditPlaceholder { res_id } => *res_id,
@@ -4366,7 +4452,7 @@ fn substitute_value_in_inst(inst: &mut LlvmInst, from: usize, to: usize) {
             }
         }
         LlvmInst::Load { ptr, .. } => replace(ptr),
-        LlvmInst::Store { ptr, val } => {
+        LlvmInst::Store { ptr, val } | LlvmInst::AtomicRmw { ptr, val, .. } => {
             replace(ptr);
             replace(val);
         }
@@ -4768,6 +4854,25 @@ fn inline_entry_calls(module: &DxilModule) -> Result<LlvmFunction, ShaderBridgeE
                     LlvmInst::Store { ptr, val } => cloned.push(LlvmInst::Store {
                         ptr: remap_v(*ptr)?,
                         val: remap_v(*val)?,
+                    }),
+                    LlvmInst::AtomicRmw {
+                        res_id,
+                        ty,
+                        ptr,
+                        val,
+                        op_code,
+                        volatile,
+                        ordering,
+                        synch_scope,
+                    } => cloned.push(LlvmInst::AtomicRmw {
+                        res_id: remap_helper_result(*res_id, &value_map)?,
+                        ty: *ty,
+                        ptr: remap_v(*ptr)?,
+                        val: remap_v(*val)?,
+                        op_code: *op_code,
+                        volatile: *volatile,
+                        ordering: *ordering,
+                        synch_scope: *synch_scope,
                     }),
                     LlvmInst::Call {
                         res_id,
@@ -5888,7 +5993,15 @@ impl DxilCfg {
             .any(|&node| node == NodeId::Real(bb))
     }
 
+    #[cfg(test)]
     fn analyze(blocks: &[Vec<LlvmInst>]) -> Result<Self, ShaderBridgeError> {
+        Self::analyze_with_cas_blocks(blocks, &[])
+    }
+
+    fn analyze_with_cas_blocks(
+        blocks: &[Vec<LlvmInst>],
+        block_has_cas: &[bool],
+    ) -> Result<Self, ShaderBridgeError> {
         use std::cmp::Reverse;
         use std::collections::HashSet;
 
@@ -6143,13 +6256,17 @@ impl DxilCfg {
         let mut loop_hdr_split: HashSet<usize> = HashSet::new();
         for &h in &loop_headers_rpo {
             let m = loop_exit[&h];
-            if let Some(LlvmInst::BrCond {
-                true_bb, false_bb, ..
-            }) = blocks[h].last()
-            {
-                if true_bb != false_bb && *true_bb != m && *false_bb != m {
+            let cas_in_h = block_has_cas.get(h).copied().unwrap_or(false);
+            match blocks[h].last() {
+                Some(LlvmInst::BrCond {
+                    true_bb, false_bb, ..
+                }) if true_bb != false_bb && ((*true_bb != m && *false_bb != m) || cas_in_h) => {
                     loop_hdr_split.insert(h);
                 }
+                Some(LlvmInst::Br { .. }) if cas_in_h => {
+                    loop_hdr_split.insert(h);
+                }
+                _ => {}
             }
         }
 
@@ -6200,12 +6317,14 @@ impl DxilCfg {
             let latch_in_inner_loop = loop_body.iter().any(|(&h_in, body)| {
                 h_in != h && rpo_pos[h_in] > rpo_pos[h] && body.contains(&latches[0])
             });
+            let latch_has_cas = block_has_cas.get(latches[0]).copied().unwrap_or(false);
             let needs_synth_cont = latches.len() > 1
                 || latches[0] == h
                 || latch_is_br_cond
                 || latch_is_loop_hdr
                 || latch_is_other_loop_exit
-                || latch_in_inner_loop;
+                || latch_in_inner_loop
+                || latch_has_cas;
             if needs_synth_cont {
                 ensure_synth_cont(
                     h,
@@ -6862,6 +6981,7 @@ fn emit_dxil_spirv(
                 }
             } else if console_global_store_kind(cname).is_some()
                 || console_global_load_kind(cname).is_some()
+                || crate::dxil_console_mem::console_mem_kind(cname).is_some()
             {
                 uses_global_mem = true;
             }
@@ -7454,7 +7574,12 @@ fn emit_dxil_spirv(
         _ => {}
     }
 
-    let cfg = DxilCfg::analyze(&func.blocks)?;
+    let block_has_cas: Vec<bool> = func
+        .blocks
+        .iter()
+        .map(|blk| crate::dxil_console_mem::block_may_emit_cas_loop(module, func, blk))
+        .collect();
+    let cfg = DxilCfg::analyze_with_cas_blocks(&func.blocks, &block_has_cas)?;
 
     SpvBuilder::emit(&mut b.body, OP_FUNCTION, &[ty_void, main_fn, 0, ty_fn_void]);
     let fn_header = std::mem::take(&mut b.body);
@@ -7477,12 +7602,7 @@ fn emit_dxil_spirv(
             NodeId::Synth(si) => synth_lbls[si],
         }
     };
-    let outgoing_lbl = |node: NodeId| -> u32 {
-        match node {
-            NodeId::Real(bb) => loop_hdr_body_lbl.get(&bb).copied().unwrap_or(bb_lbls[bb]),
-            NodeId::Synth(si) => synth_lbls[si],
-        }
-    };
+    let mut bb_exit_lbl: HashMap<usize, u32> = HashMap::new();
 
     let mut u32_consts: HashMap<u32, u32> = HashMap::new();
     u32_consts.insert(0, c_u32_0);
@@ -7588,6 +7708,22 @@ fn emit_dxil_spirv(
         c_f32_0,
         c_bool_false,
         c_v2u32_0,
+    };
+    let console_mem_types = crate::dxil_console_mem::ConsoleMemTypes {
+        ty_bool,
+        ty_u32,
+        ty_i32,
+        ty_f32,
+        ty_v2u32,
+        ty_v2f32,
+        ptr_psb_u32,
+        ptr_psb_f32,
+        glsl_ext,
+        c_u32_0,
+        c_i32_0,
+        c_f32_0,
+        c_v2u32_0,
+        use_psb64,
     };
 
     // Materialize constants on demand
@@ -8210,6 +8346,8 @@ fn emit_dxil_spirv(
 
     for &bb in &cfg.rpo {
         b.body.clear();
+        let initial_block_lbl = loop_hdr_body_lbl.get(&bb).copied().unwrap_or(bb_lbls[bb]);
+        let mut cur_block_lbl = initial_block_lbl;
         let mut terminated = false;
         for inst in &func.blocks[bb] {
             match inst {
@@ -9905,6 +10043,124 @@ fn emit_dxil_spirv(
                     };
                     SpvBuilder::emit(&mut b.body, OP_STORE, &[access_ptr, v_coerced]);
                 }
+                LlvmInst::AtomicRmw {
+                    res_id,
+                    ty,
+                    ptr,
+                    val,
+                    op_code,
+                    ordering,
+                    ..
+                } => {
+                    if !matches!(module.types.get(*ty), Some(LlvmType::Integer(32))) {
+                        return Err(ShaderBridgeError::UnsupportedDxil(
+                            "unsupported atomicrmw type in DXIL",
+                        ));
+                    }
+                    let resolved_gep = gep_targets.get(ptr).copied().or_else(|| {
+                        match func
+                            .consts
+                            .get(ptr)
+                            .or_else(|| module.global_consts.get(ptr))
+                        {
+                            Some(LlvmConst::CeGep {
+                                ptr: base_ptr,
+                                indices,
+                                ..
+                            }) if indices.len() == 2 => Some((*base_ptr, indices[1])),
+                            _ => None,
+                        }
+                    });
+                    let tgsm_gv_id = resolved_gep
+                        .map(|(gv, _)| gv)
+                        .or_else(|| module.global_var_metas.contains_key(ptr).then_some(*ptr))
+                        .filter(|gv| {
+                            module
+                                .global_var_metas
+                                .get(gv)
+                                .is_some_and(|m| m.addrspace == 3)
+                        });
+                    let (spv_ptr, ptr_elem_scalar, is_workgroup) = if let Some(gv_id) = tgsm_gv_id {
+                        let (spv_var, ptr_wg_elem, elem_s, _) = ensure_workgroup_var(
+                            gv_id,
+                            &mut b,
+                            &mut workgroup_vars,
+                            &mut ptr_sc_scalar_tys,
+                            &mut u32_consts,
+                            &mut iface_vars,
+                        )?;
+                        if !matches!(elem_s, SpirvScalarTy::I32 | SpirvScalarTy::U32) {
+                            return Err(ShaderBridgeError::UnsupportedDxil(
+                                "unsupported atomicrmw type in DXIL",
+                            ));
+                        }
+                        let access_ptr = if let Some((_, idx_vid)) = resolved_gep {
+                            let DxilVal::Scalar(idx_id, idx_s) = resolve_val(
+                                idx_vid,
+                                &mut vals,
+                                &mut b,
+                                &mut u32_consts,
+                                &mut i32_consts,
+                                &mut f32_consts,
+                                &mut u64_consts,
+                            )?
+                            else {
+                                return Err(ShaderBridgeError::Malformed("non-scalar GEP index"));
+                            };
+                            let idx_u32 = coerce_scalar(&mut b, idx_id, idx_s, SpirvScalarTy::U32)?;
+                            let ep = b.alloc();
+                            SpvBuilder::emit(
+                                &mut b.body,
+                                OP_ACCESS_CHAIN,
+                                &[ptr_wg_elem, ep, spv_var, idx_u32],
+                            );
+                            ep
+                        } else {
+                            spv_var
+                        };
+                        (access_ptr, elem_s, true)
+                    } else if use_psb64
+                        && let Some(&DxilVal::Scalar(addr_uvec2, SpirvScalarTy::U64)) =
+                            vals.get(ptr)
+                    {
+                        let psb_ptr = b.alloc();
+                        SpvBuilder::emit(
+                            &mut b.body,
+                            OP_BITCAST,
+                            &[ptr_psb_u32, psb_ptr, addr_uvec2],
+                        );
+                        (psb_ptr, SpirvScalarTy::U32, false)
+                    } else {
+                        return Err(ShaderBridgeError::UnsupportedDxil(
+                            "unsupported atomicrmw pointer in DXIL",
+                        ));
+                    };
+                    let mut ctx = crate::dxil_console_mem::ConsoleMemCtx {
+                        b: &mut b,
+                        vals: &mut vals,
+                        u32_consts: &mut u32_consts,
+                        i32_consts: &mut i32_consts,
+                        f32_consts: &mut f32_consts,
+                        u64_consts: &mut u64_consts,
+                        ty_carry_struct: &ty_carry_struct,
+                        cur_block_lbl: &mut cur_block_lbl,
+                        module,
+                        func,
+                        types: console_mem_types,
+                        op_types: &dxil_op_types,
+                    };
+                    crate::dxil_console_mem::emit_atomic_rmw(
+                        &mut ctx,
+                        *res_id,
+                        *ty,
+                        spv_ptr,
+                        ptr_elem_scalar,
+                        is_workgroup,
+                        *val,
+                        *op_code,
+                        *ordering,
+                    )?;
+                }
                 LlvmInst::Call {
                     res_id,
                     ty,
@@ -10108,6 +10364,66 @@ fn emit_dxil_spirv(
                         crate::dxil_console_alu::emit_console_alu(
                             &mut ctx, kind, *res_id, *ty, args,
                         )?;
+                        continue;
+                    }
+                    if let Some(kind) = crate::dxil_console_mem::console_mem_kind(cname) {
+                        if matches!(
+                            kind,
+                            crate::dxil_console_mem::ConsoleMemIntrinsic::TypedLoadI32
+                        ) {
+                            let h_vid = *args.get(1).ok_or(ShaderBridgeError::Malformed(
+                                "TypedLoad.i32 missing handle",
+                            ))?;
+                            let h = vals
+                                .get(&h_vid)
+                                .cloned()
+                                .ok_or(ShaderBridgeError::Malformed("TypedLoad.i32 bad handle"))?;
+                            let base_va = load_handle_base_va(&mut b, &h, false, &mut u32_consts)?;
+                            let handle_stride = match h {
+                                DxilVal::Handle { stride, .. }
+                                | DxilVal::HeapHandle { stride, .. } => stride,
+                                _ => 0,
+                            };
+                            let mut ctx = crate::dxil_console_mem::ConsoleMemCtx {
+                                b: &mut b,
+                                vals: &mut vals,
+                                u32_consts: &mut u32_consts,
+                                i32_consts: &mut i32_consts,
+                                f32_consts: &mut f32_consts,
+                                u64_consts: &mut u64_consts,
+                                ty_carry_struct: &ty_carry_struct,
+                                cur_block_lbl: &mut cur_block_lbl,
+                                module,
+                                func,
+                                types: console_mem_types,
+                                op_types: &dxil_op_types,
+                            };
+                            crate::dxil_console_mem::emit_typed_load_i32(
+                                &mut ctx,
+                                *res_id,
+                                args,
+                                base_va,
+                                handle_stride,
+                            )?;
+                        } else {
+                            let mut ctx = crate::dxil_console_mem::ConsoleMemCtx {
+                                b: &mut b,
+                                vals: &mut vals,
+                                u32_consts: &mut u32_consts,
+                                i32_consts: &mut i32_consts,
+                                f32_consts: &mut f32_consts,
+                                u64_consts: &mut u64_consts,
+                                ty_carry_struct: &ty_carry_struct,
+                                cur_block_lbl: &mut cur_block_lbl,
+                                module,
+                                func,
+                                types: console_mem_types,
+                                op_types: &dxil_op_types,
+                            };
+                            crate::dxil_console_mem::emit_console_mem_intrinsic(
+                                &mut ctx, kind, *res_id, args,
+                            )?;
+                        }
                         continue;
                     }
                     if let Some(kind) = crate::dxil_ops::llvm_intrinsic_kind(cname) {
@@ -10980,57 +11296,25 @@ fn emit_dxil_spirv(
                             SpvBuilder::emit(&mut b.body, OP_IMAGE_WRITE, &[img, coord, val_vec]);
                         }
                         DXOP_RAW_BUFFER_LOAD | DXOP_BUFFER_LOAD => {
-                            enum RawLoadElemTy {
-                                U32,
-                                F32,
-                                I64,
-                            }
-                            let elem_kind = if dxop == DXOP_RAW_BUFFER_LOAD {
-                                if cname.ends_with(".i64") {
-                                    RawLoadElemTy::I64
-                                } else if cname.ends_with(".f32") {
-                                    RawLoadElemTy::F32
-                                } else if cname.ends_with(".i32") || cname.ends_with(".u32") {
-                                    RawLoadElemTy::U32
-                                } else {
+                            let raw_elem = if dxop == DXOP_RAW_BUFFER_LOAD {
+                                Some(
+                                    crate::dxil_console_mem::RawBufferElemTy::from_symbol(cname)
+                                        .ok_or(ShaderBridgeError::UnsupportedDxil(
+                                            "unsupported rawBufferLoad element type in DXIL",
+                                        ))?,
+                                )
+                            } else {
+                                if cname.ends_with(".i64")
+                                    || cname.ends_with(".f64")
+                                    || cname.ends_with(".i16")
+                                    || cname.ends_with(".f16")
+                                {
                                     return Err(ShaderBridgeError::UnsupportedDxil(
-                                        "unsupported rawBufferLoad element type in DXIL",
+                                        "unsupported bufferLoad element type in DXIL",
                                     ));
                                 }
-                            } else if cname.ends_with(".i64")
-                                || cname.ends_with(".f64")
-                                || cname.ends_with(".i16")
-                                || cname.ends_with(".f16")
-                            {
-                                return Err(ShaderBridgeError::UnsupportedDxil(
-                                    "unsupported bufferLoad element type in DXIL",
-                                ));
-                            } else if cname.ends_with(".f32") {
-                                RawLoadElemTy::F32
-                            } else {
-                                RawLoadElemTy::U32
+                                None
                             };
-                            if matches!(elem_kind, RawLoadElemTy::I64) {
-                                match module.types.get(*ty) {
-                                    Some(LlvmType::Struct(fields))
-                                        if fields.len() == 5
-                                            && fields[0..4].iter().all(|&ft| {
-                                                matches!(
-                                                    module.types.get(ft),
-                                                    Some(LlvmType::Integer(64))
-                                                )
-                                            })
-                                            && matches!(
-                                                module.types.get(fields[4]),
-                                                Some(LlvmType::Integer(32))
-                                            ) => {}
-                                    _ => {
-                                        return Err(ShaderBridgeError::Malformed(
-                                            "rawBufferLoad.i64 result type mismatch",
-                                        ));
-                                    }
-                                }
-                            }
                             let h_vid = *args
                                 .get(1)
                                 .ok_or(ShaderBridgeError::Malformed("bufferLoad missing handle"))?;
@@ -11117,110 +11401,27 @@ fn emit_dxil_spirv(
                                     "typed bufferLoad requires known element stride",
                                 ));
                             };
-                            if matches!(elem_kind, RawLoadElemTy::I64) {
-                                let mask = args
-                                    .get(4)
-                                    .and_then(|&a| get_const_u32(a))
-                                    .filter(|&m| m <= 0xF)
-                                    .ok_or(ShaderBridgeError::UnsupportedDxil(
-                                        "unsupported rawBufferLoad.i64 mask in DXIL",
-                                    ))?;
-                                if let Some(&align_vid) = args.get(5) {
-                                    let align_const = func
-                                        .consts
-                                        .get(&align_vid)
-                                        .or_else(|| module.global_consts.get(&align_vid));
-                                    match align_const {
-                                        Some(LlvmConst::Undef(_)) | Some(LlvmConst::Null(_)) => {}
-                                        Some(LlvmConst::Int(_, v)) => {
-                                            let ok = *v == 0
-                                                || (*v >= 4
-                                                    && u32::try_from(*v)
-                                                        .is_ok_and(u32::is_power_of_two));
-                                            if !ok {
-                                                return Err(ShaderBridgeError::UnsupportedDxil(
-                                                    "unsupported rawBufferLoad.i64 alignment in DXIL",
-                                                ));
-                                            }
-                                        }
-                                        _ => {
-                                            return Err(ShaderBridgeError::UnsupportedDxil(
-                                                "unsupported rawBufferLoad.i64 alignment in DXIL",
-                                            ));
-                                        }
-                                    }
-                                }
-                                let mut fields = Vec::with_capacity(5);
-                                for ch in 0..4u32 {
-                                    if (mask & (1 << ch)) == 0 {
-                                        fields.push(DxilAggElem::Scalar(
-                                            c_v2u32_0,
-                                            SpirvScalarTy::U64,
-                                        ));
-                                        continue;
-                                    }
-                                    let lo_addr = if ch == 0 {
-                                        add_u64_offset(&mut b, base_va, byte_off)
-                                    } else {
-                                        let ch_off = get_u32_const(&mut b, &mut u32_consts, ch * 8);
-                                        let total_off = b.alloc();
-                                        SpvBuilder::emit(
-                                            &mut b.body,
-                                            OP_I_ADD,
-                                            &[ty_u32, total_off, byte_off, ch_off],
-                                        );
-                                        add_u64_offset(&mut b, base_va, total_off)
-                                    };
-                                    let hi_ch_off =
-                                        get_u32_const(&mut b, &mut u32_consts, ch * 8 + 4);
-                                    let hi_total_off = b.alloc();
-                                    SpvBuilder::emit(
-                                        &mut b.body,
-                                        OP_I_ADD,
-                                        &[ty_u32, hi_total_off, byte_off, hi_ch_off],
-                                    );
-                                    let hi_addr = add_u64_offset(&mut b, base_va, hi_total_off);
-                                    let lo_ptr = b.alloc();
-                                    SpvBuilder::emit(
-                                        &mut b.body,
-                                        OP_BITCAST,
-                                        &[ptr_psb_u32, lo_ptr, lo_addr],
-                                    );
-                                    let lo_word = b.alloc();
-                                    SpvBuilder::emit(
-                                        &mut b.body,
-                                        OP_LOAD,
-                                        &[ty_u32, lo_word, lo_ptr, MEM_ACCESS_ALIGNED, 4],
-                                    );
-                                    let hi_ptr = b.alloc();
-                                    SpvBuilder::emit(
-                                        &mut b.body,
-                                        OP_BITCAST,
-                                        &[ptr_psb_u32, hi_ptr, hi_addr],
-                                    );
-                                    let hi_word = b.alloc();
-                                    SpvBuilder::emit(
-                                        &mut b.body,
-                                        OP_LOAD,
-                                        &[ty_u32, hi_word, hi_ptr, MEM_ACCESS_ALIGNED, 4],
-                                    );
-                                    let val64 = b.alloc();
-                                    SpvBuilder::emit(
-                                        &mut b.body,
-                                        OP_COMPOSITE_CONSTRUCT,
-                                        &[ty_v2u32, val64, lo_word, hi_word],
-                                    );
-                                    fields.push(DxilAggElem::Scalar(val64, SpirvScalarTy::U64));
-                                }
-                                fields.push(DxilAggElem::Scalar(c_i32_0, SpirvScalarTy::I32));
-                                vals.insert(*res_id, DxilVal::Aggregate(fields));
-                            } else {
-                                let is_f32 = matches!(elem_kind, RawLoadElemTy::F32);
-                                let mask = if dxop == DXOP_RAW_BUFFER_LOAD {
-                                    args.get(4).and_then(|&a| get_const_u32(a)).unwrap_or(1)
-                                } else {
-                                    0xF
+                            if let Some(elem_kind) = raw_elem {
+                                let mut ctx = crate::dxil_console_mem::ConsoleMemCtx {
+                                    b: &mut b,
+                                    vals: &mut vals,
+                                    u32_consts: &mut u32_consts,
+                                    i32_consts: &mut i32_consts,
+                                    f32_consts: &mut f32_consts,
+                                    u64_consts: &mut u64_consts,
+                                    ty_carry_struct: &ty_carry_struct,
+                                    cur_block_lbl: &mut cur_block_lbl,
+                                    module,
+                                    func,
+                                    types: console_mem_types,
+                                    op_types: &dxil_op_types,
                                 };
+                                let loaded = crate::dxil_console_mem::emit_raw_buffer_load(
+                                    &mut ctx, elem_kind, *ty, args, base_va, byte_off,
+                                )?;
+                                vals.insert(*res_id, loaded);
+                            } else {
+                                let is_f32 = cname.ends_with(".f32");
                                 let (ptr_ty, elem_ty, scalar_ty, zero_id) = if is_f32 {
                                     (ptr_psb_f32, ty_f32, SpirvScalarTy::F32, c_f32_0)
                                 } else {
@@ -11228,10 +11429,6 @@ fn emit_dxil_spirv(
                                 };
                                 let mut fields = Vec::with_capacity(5);
                                 for ch in 0..4u32 {
-                                    if (mask & (1 << ch)) == 0 {
-                                        fields.push((zero_id, scalar_ty));
-                                        continue;
-                                    }
                                     let addr = if ch == 0 {
                                         add_u64_offset(&mut b, base_va, byte_off)
                                     } else {
@@ -11258,21 +11455,22 @@ fn emit_dxil_spirv(
                                     );
                                     fields.push((loaded, scalar_ty));
                                 }
+                                let _ = zero_id;
                                 fields.push((c_i32_0, SpirvScalarTy::I32));
                                 vals.insert(*res_id, DxilVal::scalar_aggregate(fields));
                             }
                         }
                         DXOP_RAW_BUFFER_STORE | DXOP_BUFFER_STORE => {
-                            if dxop == DXOP_RAW_BUFFER_STORE
-                                && (cname.ends_with(".i64")
-                                    || cname.ends_with(".f64")
-                                    || cname.ends_with(".i16")
-                                    || cname.ends_with(".f16"))
-                            {
-                                return Err(ShaderBridgeError::UnsupportedDxil(
-                                    "unsupported rawBufferStore element type in DXIL",
-                                ));
-                            }
+                            let raw_elem = if dxop == DXOP_RAW_BUFFER_STORE {
+                                Some(
+                                    crate::dxil_console_mem::RawBufferElemTy::from_symbol(cname)
+                                        .ok_or(ShaderBridgeError::UnsupportedDxil(
+                                            "unsupported rawBufferStore element type in DXIL",
+                                        ))?,
+                                )
+                            } else {
+                                None
+                            };
                             let h_vid = *args.get(1).ok_or(ShaderBridgeError::Malformed(
                                 "bufferStore missing handle",
                             ))?;
@@ -11361,53 +11559,77 @@ fn emit_dxil_spirv(
                                     "typed bufferStore requires known element stride",
                                 ));
                             };
-                            let mask = args.get(8).and_then(|&a| get_const_u32(a)).unwrap_or(1);
-                            for ch in 0..4u32 {
-                                if (mask & (1 << ch)) == 0 {
-                                    continue;
-                                }
-                                let val_vid = *args.get(4 + ch as usize).ok_or(
-                                    ShaderBridgeError::Malformed("bufferStore missing value"),
-                                )?;
-                                let DxilVal::Scalar(v_id, v_s) = resolve_val(
-                                    val_vid,
-                                    &mut vals,
-                                    &mut b,
-                                    &mut u32_consts,
-                                    &mut i32_consts,
-                                    &mut f32_consts,
-                                    &mut u64_consts,
-                                )?
-                                else {
-                                    return Err(ShaderBridgeError::Malformed(
-                                        "bufferStore non-scalar value",
-                                    ));
+                            if let Some(elem_kind) = raw_elem {
+                                let mut ctx = crate::dxil_console_mem::ConsoleMemCtx {
+                                    b: &mut b,
+                                    vals: &mut vals,
+                                    u32_consts: &mut u32_consts,
+                                    i32_consts: &mut i32_consts,
+                                    f32_consts: &mut f32_consts,
+                                    u64_consts: &mut u64_consts,
+                                    ty_carry_struct: &ty_carry_struct,
+                                    cur_block_lbl: &mut cur_block_lbl,
+                                    module,
+                                    func,
+                                    types: console_mem_types,
+                                    op_types: &dxil_op_types,
                                 };
-                                reject_u64_dxop(v_s)?;
-                                let v_u = coerce_scalar(&mut b, v_id, v_s, SpirvScalarTy::U32)?;
-                                let addr = if ch == 0 {
-                                    add_u64_offset(&mut b, base_va, base_byte_off)
-                                } else {
-                                    let ch_off = get_u32_const(&mut b, &mut u32_consts, ch * 4);
-                                    let total_off = b.alloc();
+                                crate::dxil_console_mem::emit_raw_buffer_store(
+                                    &mut ctx,
+                                    elem_kind,
+                                    args,
+                                    base_va,
+                                    base_byte_off,
+                                )?;
+                            } else {
+                                let mask = args.get(8).and_then(|&a| get_const_u32(a)).unwrap_or(1);
+                                for ch in 0..4u32 {
+                                    if (mask & (1 << ch)) == 0 {
+                                        continue;
+                                    }
+                                    let val_vid = *args.get(4 + ch as usize).ok_or(
+                                        ShaderBridgeError::Malformed("bufferStore missing value"),
+                                    )?;
+                                    let DxilVal::Scalar(v_id, v_s) = resolve_val(
+                                        val_vid,
+                                        &mut vals,
+                                        &mut b,
+                                        &mut u32_consts,
+                                        &mut i32_consts,
+                                        &mut f32_consts,
+                                        &mut u64_consts,
+                                    )?
+                                    else {
+                                        return Err(ShaderBridgeError::Malformed(
+                                            "bufferStore non-scalar value",
+                                        ));
+                                    };
+                                    reject_u64_dxop(v_s)?;
+                                    let v_u = coerce_scalar(&mut b, v_id, v_s, SpirvScalarTy::U32)?;
+                                    let addr = if ch == 0 {
+                                        add_u64_offset(&mut b, base_va, base_byte_off)
+                                    } else {
+                                        let ch_off = get_u32_const(&mut b, &mut u32_consts, ch * 4);
+                                        let total_off = b.alloc();
+                                        SpvBuilder::emit(
+                                            &mut b.body,
+                                            OP_I_ADD,
+                                            &[ty_u32, total_off, base_byte_off, ch_off],
+                                        );
+                                        add_u64_offset(&mut b, base_va, total_off)
+                                    };
+                                    let ptr = b.alloc();
                                     SpvBuilder::emit(
                                         &mut b.body,
-                                        OP_I_ADD,
-                                        &[ty_u32, total_off, base_byte_off, ch_off],
+                                        OP_BITCAST,
+                                        &[ptr_psb_u32, ptr, addr],
                                     );
-                                    add_u64_offset(&mut b, base_va, total_off)
-                                };
-                                let ptr = b.alloc();
-                                SpvBuilder::emit(
-                                    &mut b.body,
-                                    OP_BITCAST,
-                                    &[ptr_psb_u32, ptr, addr],
-                                );
-                                SpvBuilder::emit(
-                                    &mut b.body,
-                                    OP_STORE,
-                                    &[ptr, v_u, MEM_ACCESS_ALIGNED, 4],
-                                );
+                                    SpvBuilder::emit(
+                                        &mut b.body,
+                                        OP_STORE,
+                                        &[ptr, v_u, MEM_ACCESS_ALIGNED, 4],
+                                    );
+                                }
                             }
                         }
                         DXOP_THREAD_ID | DXOP_GROUP_ID | DXOP_THREAD_ID_IN_GROUP => {
@@ -12329,11 +12551,25 @@ fn emit_dxil_spirv(
             SpvBuilder::emit(&mut bb_hdr_term[bb], OP_LOOP_MERGE, &[m_lbl, c_lbl, 0]);
             SpvBuilder::emit(&mut bb_hdr_term[bb], OP_BRANCH, &[loop_hdr_body_lbl[&bb]]);
         }
+        if cur_block_lbl != initial_block_lbl {
+            bb_exit_lbl.insert(bb, cur_block_lbl);
+        }
         bb_insts[bb] = std::mem::take(&mut b.body);
         if !terminated {
             SpvBuilder::emit(&mut bb_term[bb], OP_RETURN, &[]);
         }
     }
+
+    let outgoing_lbl = |node: NodeId| -> u32 {
+        match node {
+            NodeId::Real(bb) => bb_exit_lbl
+                .get(&bb)
+                .copied()
+                .or_else(|| loop_hdr_body_lbl.get(&bb).copied())
+                .unwrap_or(bb_lbls[bb]),
+            NodeId::Synth(si) => synth_lbls[si],
+        }
+    };
 
     // Unified bottom-up OpPhi resolution across split headers and synthetic trampoline chains.
     let mut synth_phis: Vec<Vec<u32>> = vec![Vec::new(); cfg.synth_blocks.len()];
@@ -12722,6 +12958,7 @@ pub(crate) fn collect_dxil_ir_audit_with_desync(
         if console_global_store_kind(name).is_some()
             || console_global_load_kind(name).is_some()
             || crate::dxil_console_alu::console_alu_kind(name).is_some()
+            || crate::dxil_console_mem::console_mem_kind(name).is_some()
             || crate::dxil_ops::llvm_intrinsic_kind(name).is_some()
         {
             continue;
@@ -12856,6 +13093,12 @@ pub(crate) fn collect_dxil_ir_audit_with_desync(
                         LlvmInst::Load { res_id, ptr, .. } => {
                             (Some(*res_id), tainted_vals.contains(ptr))
                         }
+                        LlvmInst::AtomicRmw {
+                            res_id, ptr, val, ..
+                        } => (
+                            Some(*res_id),
+                            tainted_vals.contains(ptr) || tainted_vals.contains(val),
+                        ),
                         LlvmInst::Phi {
                             res_id, incoming, ..
                         } => (
@@ -13269,6 +13512,55 @@ pub(crate) fn collect_dxil_ir_audit_with_desync(
                             }
                         }
                     }
+                    LlvmInst::AtomicRmw {
+                        ty,
+                        ptr,
+                        val,
+                        op_code,
+                        ordering,
+                        ..
+                    } => {
+                        if *op_code > 10 {
+                            facts.unsupported_insts.push(DxilInstIssue {
+                                key: "atomicrmw_unsupported_op",
+                            });
+                        }
+                        if !is_i32_ty(*ty) || val_ty_if_clean(*val).is_some_and(|vt| !is_i32_ty(vt))
+                        {
+                            facts.unsupported_insts.push(DxilInstIssue {
+                                key: "atomicrmw_unsupported_type",
+                            });
+                        }
+                        if !matches!(*ordering, 2..=6) {
+                            facts.unsupported_insts.push(DxilInstIssue {
+                                key: "atomicrmw_bad_ordering",
+                            });
+                        }
+                        let root_ptr = gep_targets
+                            .get(ptr)
+                            .copied()
+                            .or_else(|| match get_const(module, f, *ptr) {
+                                Some(LlvmConst::CeGep {
+                                    ptr: base_ptr,
+                                    indices,
+                                    ..
+                                }) if indices.len() == 2 => Some(*base_ptr),
+                                _ => None,
+                            })
+                            .unwrap_or(*ptr);
+                        if !tainted_vals.contains(&root_ptr) {
+                            let is_tgsm = module
+                                .global_var_metas
+                                .get(&root_ptr)
+                                .is_some_and(|m| m.addrspace == 3);
+                            let is_psb_ptr = val_ty_if_clean(*ptr).is_some_and(is_i64_ty);
+                            if !is_tgsm && !is_psb_ptr {
+                                facts.unsupported_insts.push(DxilInstIssue {
+                                    key: "atomicrmw_unsupported_pointer",
+                                });
+                            }
+                        }
+                    }
                     LlvmInst::Call {
                         res_id,
                         ty,
@@ -13375,37 +13667,36 @@ pub(crate) fn collect_dxil_ir_audit_with_desync(
                                         }
                                     }
                                     DXOP_RAW_BUFFER_LOAD => {
-                                        if cname.ends_with(".i64") {
-                                            if let Some(mask) =
-                                                args.get(4).and_then(|&a| get_const_u32(f, a))
-                                                && mask > 0xF
-                                            {
-                                                facts.unsupported_dxop_variants.push(
-                                                    DxilVariantHit {
-                                                        opcode: dxop,
-                                                        detail: "i64_mask_gt_0xf",
-                                                    },
-                                                );
+                                        let get_const_align = |a: usize| -> Option<Option<u32>> {
+                                            match get_const(module, f, a) {
+                                                Some(LlvmConst::Undef(_))
+                                                | Some(LlvmConst::Null(_)) => Some(None),
+                                                Some(LlvmConst::Int(_, v)) => {
+                                                    Some(u32::try_from(*v).ok())
+                                                }
+                                                _ => None,
                                             }
-                                            if let Some(align) =
-                                                args.get(5).and_then(|&a| get_const_u32(f, a))
-                                                && align != 0
-                                                && (align < 4 || !align.is_power_of_two())
-                                            {
-                                                facts.unsupported_dxop_variants.push(
-                                                    DxilVariantHit {
-                                                        opcode: dxop,
-                                                        detail: "i64_bad_alignment",
-                                                    },
-                                                );
-                                            }
-                                        } else if !(cname.ends_with(".f32")
-                                            || cname.ends_with(".i32")
-                                            || cname.ends_with(".u32"))
+                                        };
+                                        let is_undef_or_null = |a: usize| -> bool {
+                                            matches!(
+                                                get_const(module, f, a),
+                                                Some(LlvmConst::Undef(_))
+                                                    | Some(LlvmConst::Null(_))
+                                            )
+                                        };
+                                        if let Some(detail) =
+                                            crate::dxil_console_mem::audit_raw_buffer_variant(
+                                                false,
+                                                cname,
+                                                args,
+                                                |a| get_const_u32(f, a),
+                                                get_const_align,
+                                                is_undef_or_null,
+                                            )
                                         {
                                             facts.unsupported_dxop_variants.push(DxilVariantHit {
                                                 opcode: dxop,
-                                                detail: "unsupported_elem_type",
+                                                detail,
                                             });
                                         }
                                     }
@@ -13422,14 +13713,36 @@ pub(crate) fn collect_dxil_ir_audit_with_desync(
                                         }
                                     }
                                     DXOP_RAW_BUFFER_STORE => {
-                                        if cname.ends_with(".i64")
-                                            || cname.ends_with(".f64")
-                                            || cname.ends_with(".i16")
-                                            || cname.ends_with(".f16")
+                                        let get_const_align = |a: usize| -> Option<Option<u32>> {
+                                            match get_const(module, f, a) {
+                                                Some(LlvmConst::Undef(_))
+                                                | Some(LlvmConst::Null(_)) => Some(None),
+                                                Some(LlvmConst::Int(_, v)) => {
+                                                    Some(u32::try_from(*v).ok())
+                                                }
+                                                _ => None,
+                                            }
+                                        };
+                                        let is_undef_or_null = |a: usize| -> bool {
+                                            matches!(
+                                                get_const(module, f, a),
+                                                Some(LlvmConst::Undef(_))
+                                                    | Some(LlvmConst::Null(_))
+                                            )
+                                        };
+                                        if let Some(detail) =
+                                            crate::dxil_console_mem::audit_raw_buffer_variant(
+                                                true,
+                                                cname,
+                                                args,
+                                                |a| get_const_u32(f, a),
+                                                get_const_align,
+                                                is_undef_or_null,
+                                            )
                                         {
                                             facts.unsupported_dxop_variants.push(DxilVariantHit {
                                                 opcode: dxop,
-                                                detail: "unsupported_elem_type",
+                                                detail,
                                             });
                                         }
                                     }
@@ -13620,6 +13933,34 @@ pub(crate) fn collect_dxil_ir_audit_with_desync(
                                     }
                                 }
                             }
+                            Ok(CalleeClass::ConsoleMem(kind)) => {
+                                let has_tainted_arg = args.iter().any(|a| tainted_vals.contains(a));
+                                if !has_tainted_arg
+                                    && let Some(cidx) = module.function_index(*callee)
+                                    && let Err(e) =
+                                        crate::dxil_console_mem::validate_console_mem_call(
+                                            module, f, *res_id, *ty, *fnty, args, cidx, kind,
+                                        )
+                                {
+                                    let sym = symbol_for_val(*callee);
+                                    let issue_kind = match e {
+                                        ShaderBridgeError::UnsupportedDxil(m)
+                                            if m.contains("varargs") =>
+                                        {
+                                            "varargs"
+                                        }
+                                        _ => "bad_signature",
+                                    };
+                                    facts.unsupported_intrinsics.push(DxilIntrinsicHit {
+                                        symbol: sym.clone(),
+                                        kind: issue_kind,
+                                    });
+                                    facts.call_issues.push(DxilCallIssue {
+                                        symbol: sym,
+                                        kind: issue_kind,
+                                    });
+                                }
+                            }
                             Ok(CalleeClass::Helper(hidx)) => {
                                 call_edges[func_idx].push(hidx);
                                 let has_tainted_arg = args.iter().any(|a| tainted_vals.contains(a));
@@ -13730,26 +14071,30 @@ pub(crate) fn collect_dxil_ir_audit_with_desync(
         }
 
         // 3. Per-function CFG analysis (skipped only if this function had switch/invoke/indirectbr/resume/OOB branch).
-        if !has_unsupported_term_or_oob
-            && !f.blocks.is_empty()
-            && let Err(e) = DxilCfg::analyze(&f.blocks)
-        {
-            let reason = match e {
-                ShaderBridgeError::UnsupportedDxil("irreducible control flow in DXIL") => {
-                    "irreducible_cfg"
-                }
-                ShaderBridgeError::UnsupportedDxil("loop without structured exit in DXIL") => {
-                    "loop_without_structured_exit"
-                }
-                ShaderBridgeError::UnsupportedDxil(
-                    "branch without structured merge block in DXIL",
-                ) => "branch_without_structured_merge",
-                ShaderBridgeError::Malformed("DXIL branch target out of bounds") => {
-                    "branch_target_oob"
-                }
-                _ => "cfg_analyze_error",
-            };
-            facts.cfg_failures.push(DxilCfgIssue { reason });
+        if !has_unsupported_term_or_oob && !f.blocks.is_empty() {
+            let block_has_cas: Vec<bool> = f
+                .blocks
+                .iter()
+                .map(|blk| crate::dxil_console_mem::block_may_emit_cas_loop(module, f, blk))
+                .collect();
+            if let Err(e) = DxilCfg::analyze_with_cas_blocks(&f.blocks, &block_has_cas) {
+                let reason = match e {
+                    ShaderBridgeError::UnsupportedDxil("irreducible control flow in DXIL") => {
+                        "irreducible_cfg"
+                    }
+                    ShaderBridgeError::UnsupportedDxil("loop without structured exit in DXIL") => {
+                        "loop_without_structured_exit"
+                    }
+                    ShaderBridgeError::UnsupportedDxil(
+                        "branch without structured merge block in DXIL",
+                    ) => "branch_without_structured_merge",
+                    ShaderBridgeError::Malformed("DXIL branch target out of bounds") => {
+                        "branch_target_oob"
+                    }
+                    _ => "cfg_analyze_error",
+                };
+                facts.cfg_failures.push(DxilCfgIssue { reason });
+            }
         }
     }
 
