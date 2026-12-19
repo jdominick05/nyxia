@@ -339,8 +339,15 @@ const SC_INPUT: u32 = 1;
 const SC_PRIVATE: u32 = 6;
 const SC_OUTPUT: u32 = 3;
 const SC_WORKGROUP: u32 = 4;
+const SC_FUNCTION: u32 = 7;
 const SC_PUSH_CONSTANT: u32 = 9;
 const SC_PHYSICAL_STORAGE_BUFFER: u32 = 5349;
+
+const MAX_ALLOCA_ELEMS: u64 = 1024;
+const ALLOCA_ALIGN_MASK: u64 = 0x1F;
+const ALLOCA_INALLOCA_BIT: u64 = 1 << 5;
+const ALLOCA_EXPLICIT_TY_BIT: u64 = 1 << 6;
+const ALLOCA_SWIFTERROR_BIT: u64 = 1 << 7;
 
 const DEC_BLOCK: u32 = 2;
 const DEC_BUILTIN: u32 = 11;
@@ -752,6 +759,10 @@ enum LlvmInst {
         val: usize,
         indices: Vec<usize>,
     },
+    Alloca {
+        res_id: usize,
+        elem_ty: usize,
+    },
     Gep {
         res_id: usize,
         ptr: usize,
@@ -883,6 +894,19 @@ impl DxilModule {
 
     fn entry_function(&self) -> Option<&LlvmFunction> {
         self.entry_val.and_then(|v| self.function_by_val(v))
+    }
+}
+
+fn ensure_ptr_type(types: &mut Vec<LlvmType>, pointee: usize) -> usize {
+    if let Some(idx) = types
+        .iter()
+        .position(|t| matches!(t, LlvmType::Pointer(inner) if *inner == pointee))
+    {
+        idx
+    } else {
+        let idx = types.len();
+        types.push(LlvmType::Pointer(pointee));
+        idx
     }
 }
 
@@ -1107,10 +1131,7 @@ pub fn parse_dxil_bitcode(
                             let is_explicit_ty = (flags & 2) != 0;
                             let addrspace = (flags >> 2) as u32;
                             let (ptr_ty, val_ty) = if is_explicit_ty {
-                                let pt = types
-                                    .iter()
-                                    .position(|t| matches!(t, LlvmType::Pointer(inner) if *inner == raw_ty))
-                                    .unwrap_or(raw_ty);
+                                let pt = ensure_ptr_type(&mut types, raw_ty);
                                 (pt, raw_ty)
                             } else {
                                 let vt = match types.get(raw_ty) {
@@ -1682,10 +1703,7 @@ pub fn parse_dxil_bitcode(
                                     }
                                     _ => pointee_ty,
                                 };
-                                let ptr_ty = types
-                                    .iter()
-                                    .position(|t| matches!(t, LlvmType::Pointer(inner) if *inner == elem_ty))
-                                    .unwrap_or(0);
+                                let ptr_ty = ensure_ptr_type(&mut types, elem_ty);
                                 let f =
                                     active_func.as_mut().ok_or(ShaderBridgeError::Malformed(
                                         "DXIL instruction outside function block",
@@ -1944,9 +1962,106 @@ pub fn parse_dxil_bitcode(
                                 ));
                             }
                             FUNC_CODE_INST_ALLOCA => {
-                                return Err(ShaderBridgeError::UnsupportedDxil(
-                                    "unsupported ALLOCA record in DXIL",
-                                ));
+                                require_func(&mut active_func)?;
+                                if ops.len() < 4 {
+                                    return Err(ShaderBridgeError::Malformed(
+                                        "truncated DXIL ALLOCA record",
+                                    ));
+                                }
+                                if ops.len() > 4 {
+                                    return Err(ShaderBridgeError::Malformed(
+                                        "invalid DXIL ALLOCA record",
+                                    ));
+                                }
+                                let inst_ty_id = usize::try_from(ops[0]).map_err(|_| {
+                                    ShaderBridgeError::Malformed("invalid DXIL ALLOCA type")
+                                })?;
+                                let size_ty_id = usize::try_from(ops[1]).map_err(|_| {
+                                    ShaderBridgeError::Malformed("invalid DXIL ALLOCA size type")
+                                })?;
+                                // LLVM 3.7 ALLOCA encodes Record[2] as an absolute value ID, not relative.
+                                let size_val_id = usize::try_from(ops[2]).map_err(|_| {
+                                    ShaderBridgeError::UnsupportedDxil(
+                                        "dynamic or non-unit ALLOCA count in DXIL",
+                                    )
+                                })?;
+                                let align_field = ops[3];
+                                if types.get(inst_ty_id).is_none() {
+                                    return Err(ShaderBridgeError::Malformed(
+                                        "invalid DXIL ALLOCA type",
+                                    ));
+                                }
+                                if !matches!(types.get(size_ty_id), Some(LlvmType::Integer(_))) {
+                                    return Err(ShaderBridgeError::Malformed(
+                                        "invalid DXIL ALLOCA size type",
+                                    ));
+                                }
+                                if (align_field & (ALLOCA_INALLOCA_BIT | ALLOCA_SWIFTERROR_BIT))
+                                    != 0
+                                    || (align_field & !0xFF) != 0
+                                {
+                                    return Err(ShaderBridgeError::UnsupportedDxil(
+                                        "unsupported ALLOCA flags in DXIL",
+                                    ));
+                                }
+                                let _align_enc = align_field & ALLOCA_ALIGN_MASK;
+                                let explicit_type = (align_field & ALLOCA_EXPLICIT_TY_BIT) != 0;
+                                let is_unit_count = {
+                                    let f = active_func.as_ref().ok_or(
+                                        ShaderBridgeError::Malformed(
+                                            "DXIL instruction outside function block",
+                                        ),
+                                    )?;
+                                    matches!(
+                                        f.consts
+                                            .get(&size_val_id)
+                                            .or_else(|| global_consts.get(&size_val_id)),
+                                        Some(LlvmConst::Int(cty, 1))
+                                            if matches!(types.get(*cty), Some(LlvmType::Integer(_)))
+                                    )
+                                };
+                                if !is_unit_count {
+                                    return Err(ShaderBridgeError::UnsupportedDxil(
+                                        "dynamic or non-unit ALLOCA count in DXIL",
+                                    ));
+                                }
+                                let (elem_ty, ptr_ty) = if explicit_type {
+                                    let pt = ensure_ptr_type(&mut types, inst_ty_id);
+                                    (inst_ty_id, pt)
+                                } else {
+                                    let Some(LlvmType::Pointer(inner)) = types.get(inst_ty_id)
+                                    else {
+                                        return Err(ShaderBridgeError::Malformed(
+                                            "invalid DXIL ALLOCA pointer type",
+                                        ));
+                                    };
+                                    (*inner, inst_ty_id)
+                                };
+                                let elem_ok = match types.get(elem_ty) {
+                                    Some(LlvmType::Float | LlvmType::Integer(32)) => true,
+                                    Some(LlvmType::Array(inner_ty, count)) => {
+                                        1 <= *count
+                                            && *count <= MAX_ALLOCA_ELEMS
+                                            && matches!(
+                                                types.get(*inner_ty),
+                                                Some(LlvmType::Float | LlvmType::Integer(32))
+                                            )
+                                    }
+                                    _ => false,
+                                };
+                                if !elem_ok {
+                                    return Err(ShaderBridgeError::UnsupportedDxil(
+                                        "unsupported ALLOCA type in DXIL",
+                                    ));
+                                }
+                                let f =
+                                    active_func.as_mut().ok_or(ShaderBridgeError::Malformed(
+                                        "DXIL instruction outside function block",
+                                    ))?;
+                                let res_id = func_next_val;
+                                func_next_val += 1;
+                                f.val_types.push(ptr_ty);
+                                f.push_inst(LlvmInst::Alloca { res_id, elem_ty }, false);
                             }
                             FUNC_CODE_INST_VAARG => {
                                 return Err(ShaderBridgeError::UnsupportedDxil(
@@ -2193,6 +2308,10 @@ const MAX_AGGREGATE_DEPTH: usize = 64;
 const MAX_AGGREGATE_LEAVES: usize = 256;
 const CONSOLE_GLOBAL_STORE_DWORD: &str = "xbox.global_store_dword_with_cache";
 const CONSOLE_GLOBAL_STORE_DWORDX4: &str = "xbox.global_store_dwordx4_with_cache";
+const CONSOLE_GLOBAL_LOAD_DWORD: &str = "xbox.global_load_dword_with_cache";
+const CONSOLE_GLOBAL_LOAD_DWORDX2: &str = "xbox.global_load_dwordx2_with_cache";
+const CONSOLE_GLOBAL_LOAD_DWORDX3: &str = "xbox.global_load_dwordx3_with_cache";
+const CONSOLE_GLOBAL_LOAD_DWORDX4: &str = "xbox.global_load_dwordx4_with_cache";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ConsoleGlobalStoreKind {
@@ -2201,9 +2320,29 @@ enum ConsoleGlobalStoreKind {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ConsoleGlobalLoadKind {
+    Dword,
+    DwordX2,
+    DwordX3,
+    DwordX4,
+}
+
+impl ConsoleGlobalLoadKind {
+    const fn dword_count(self) -> usize {
+        match self {
+            Self::Dword => 1,
+            Self::DwordX2 => 2,
+            Self::DwordX3 => 3,
+            Self::DwordX4 => 4,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CalleeClass {
     Intrinsic,
     ConsoleGlobalStore(ConsoleGlobalStoreKind),
+    ConsoleGlobalLoad(ConsoleGlobalLoadKind),
     Helper(usize),
 }
 
@@ -2211,6 +2350,16 @@ fn console_global_store_kind(name: &str) -> Option<ConsoleGlobalStoreKind> {
     match name {
         CONSOLE_GLOBAL_STORE_DWORD => Some(ConsoleGlobalStoreKind::Dword),
         CONSOLE_GLOBAL_STORE_DWORDX4 => Some(ConsoleGlobalStoreKind::DwordX4),
+        _ => None,
+    }
+}
+
+fn console_global_load_kind(name: &str) -> Option<ConsoleGlobalLoadKind> {
+    match name {
+        CONSOLE_GLOBAL_LOAD_DWORD => Some(ConsoleGlobalLoadKind::Dword),
+        CONSOLE_GLOBAL_LOAD_DWORDX2 => Some(ConsoleGlobalLoadKind::DwordX2),
+        CONSOLE_GLOBAL_LOAD_DWORDX3 => Some(ConsoleGlobalLoadKind::DwordX3),
+        CONSOLE_GLOBAL_LOAD_DWORDX4 => Some(ConsoleGlobalLoadKind::DwordX4),
         _ => None,
     }
 }
@@ -2475,6 +2624,14 @@ fn classify_callee(
                 "defined console intrinsic in DXIL",
             ));
         }
+        if let Some(kind) = console_global_load_kind(name) {
+            if f.is_proto && f.blocks.is_empty() {
+                return Ok(CalleeClass::ConsoleGlobalLoad(kind));
+            }
+            return Err(ShaderBridgeError::UnsupportedDxil(
+                "defined console intrinsic in DXIL",
+            ));
+        }
         if f.is_proto || f.blocks.is_empty() {
             return Err(ShaderBridgeError::UnsupportedDxil(
                 "call to function without a body in DXIL",
@@ -2580,6 +2737,100 @@ fn validate_console_global_store_call(
         || !is_i32(params[3])
         || !is_i32(params[4])
     {
+        return Err(ShaderBridgeError::UnsupportedDxil(
+            "unsupported console intrinsic signature in DXIL",
+        ));
+    }
+    for (&arg, &param) in args.iter().zip(params.iter()) {
+        let Some(&arg_ty) = caller.val_types.get(arg) else {
+            return Err(ShaderBridgeError::Malformed(
+                "missing call argument type in DXIL",
+            ));
+        };
+        if !types_compatible(module, arg_ty, param) {
+            return Err(ShaderBridgeError::UnsupportedDxil(
+                "unsupported console intrinsic signature in DXIL",
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_console_global_load_call(
+    module: &DxilModule,
+    caller: &LlvmFunction,
+    res_id: usize,
+    call_ty: usize,
+    fnty: Option<usize>,
+    args: &[usize],
+    callee_idx: usize,
+    kind: ConsoleGlobalLoadKind,
+) -> Result<(), ShaderBridgeError> {
+    let callee_fn = module
+        .functions
+        .get(callee_idx)
+        .ok_or(ShaderBridgeError::Malformed("DXIL unresolved callee"))?;
+    let (ret, params, vararg) = llvm_function_type(module, callee_fn.ty_id)?;
+    if vararg {
+        return Err(ShaderBridgeError::UnsupportedDxil(
+            "varargs function call in DXIL",
+        ));
+    }
+    if let Some(fid) = fnty {
+        let (fret, fparams, fvararg) = llvm_function_type(module, fid)?;
+        if module.types.get(fret).is_none()
+            || fparams.iter().any(|&p| module.types.get(p).is_none())
+        {
+            return Err(ShaderBridgeError::Malformed(
+                "missing DXIL type in callable signature",
+            ));
+        }
+        if fvararg {
+            return Err(ShaderBridgeError::UnsupportedDxil(
+                "varargs function call in DXIL",
+            ));
+        }
+        if !types_compatible(module, fret, ret)
+            || fparams.len() != params.len()
+            || fparams
+                .iter()
+                .zip(params.iter())
+                .any(|(&a, &b)| !types_compatible(module, a, b))
+        {
+            return Err(ShaderBridgeError::UnsupportedDxil(
+                "unsupported console intrinsic signature in DXIL",
+            ));
+        }
+    }
+    if res_id == usize::MAX {
+        return Err(ShaderBridgeError::UnsupportedDxil(
+            "unsupported console intrinsic signature in DXIL",
+        ));
+    }
+    let is_i32 = |tid: usize| matches!(module.types.get(tid), Some(LlvmType::Integer(32)));
+    let is_i64 = |tid: usize| matches!(module.types.get(tid), Some(LlvmType::Integer(64)));
+    let ret_matches = |tid: usize| match kind {
+        ConsoleGlobalLoadKind::Dword => is_i32(tid),
+        ConsoleGlobalLoadKind::DwordX2
+        | ConsoleGlobalLoadKind::DwordX3
+        | ConsoleGlobalLoadKind::DwordX4 => matches!(
+            module.types.get(tid),
+            Some(LlvmType::Struct(fields))
+                if fields.len() == kind.dword_count() && fields.iter().all(|&ft| is_i32(ft))
+        ),
+    };
+    if !ret_matches(ret) || !ret_matches(call_ty) {
+        return Err(ShaderBridgeError::UnsupportedDxil(
+            "unsupported console intrinsic signature in DXIL",
+        ));
+    }
+    if params.len() != 4 || args.len() != 4 {
+        return Err(ShaderBridgeError::UnsupportedDxil(
+            "unsupported console intrinsic signature in DXIL",
+        ));
+    }
+    if !is_i32(params[0]) || !is_i64(params[1]) || !is_i32(params[2]) || !is_i32(params[3]) {
         return Err(ShaderBridgeError::UnsupportedDxil(
             "unsupported console intrinsic signature in DXIL",
         ));
@@ -2783,6 +3034,14 @@ fn validate_function(module: &DxilModule, idx: usize) -> Result<Vec<usize>, Shad
                             module, f, *res_id, *ty, *fnty, args, cidx, kind,
                         )?;
                     }
+                    CalleeClass::ConsoleGlobalLoad(kind) => {
+                        let cidx = module
+                            .function_index(*callee)
+                            .ok_or(ShaderBridgeError::Malformed("DXIL unresolved callee"))?;
+                        validate_console_global_load_call(
+                            module, f, *res_id, *ty, *fnty, args, cidx, kind,
+                        )?;
+                    }
                     CalleeClass::Helper(hidx) => {
                         validate_helper_call(module, f, *res_id, *ty, *fnty, args, hidx)?;
                         helper_targets.push(hidx);
@@ -2933,6 +3192,7 @@ fn instruction_result_id(inst: &LlvmInst) -> Option<usize> {
         | LlvmInst::Select { res_id, .. }
         | LlvmInst::ExtractVal { res_id, .. }
         | LlvmInst::InsertVal { res_id, .. }
+        | LlvmInst::Alloca { res_id, .. }
         | LlvmInst::Gep { res_id, .. }
         | LlvmInst::Load { res_id, .. }
         | LlvmInst::Phi { res_id, .. } => Some(*res_id),
@@ -2991,7 +3251,10 @@ fn substitute_value_in_inst(inst: &mut LlvmInst, from: usize, to: usize) {
                 replace(v);
             }
         }
-        LlvmInst::Br { .. } | LlvmInst::Unreachable | LlvmInst::UnsupportedSwitch => {}
+        LlvmInst::Alloca { .. }
+        | LlvmInst::Br { .. }
+        | LlvmInst::Unreachable
+        | LlvmInst::UnsupportedSwitch => {}
         LlvmInst::BrCond { cond, .. } => replace(cond),
         LlvmInst::Ret(opt) => {
             if let Some(v) = opt {
@@ -3345,6 +3608,10 @@ fn inline_entry_calls(module: &DxilModule) -> Result<LlvmFunction, ShaderBridgeE
                             indices: indices.clone(),
                         });
                     }
+                    LlvmInst::Alloca { res_id, elem_ty } => cloned.push(LlvmInst::Alloca {
+                        res_id: remap_helper_result(*res_id, &value_map)?,
+                        elem_ty: *elem_ty,
+                    }),
                     LlvmInst::Gep {
                         res_id,
                         ptr,
@@ -3528,7 +3795,7 @@ enum SamplerSource {
     TableSlot { member_idx: usize, byte_offset: u32 },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum SpirvScalarTy {
     Void,
     Bool,
@@ -3544,10 +3811,35 @@ enum DxilAggElem {
     Aggregate(Vec<DxilAggElem>),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DxilPtrKind {
+    Function,
+    Private,
+    Workgroup,
+}
+
+impl DxilPtrKind {
+    const fn storage_class(self) -> u32 {
+        match self {
+            Self::Function => SC_FUNCTION,
+            Self::Private => SC_PRIVATE,
+            Self::Workgroup => SC_WORKGROUP,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 enum DxilVal {
     Scalar(u32, SpirvScalarTy),
     Aggregate(Vec<DxilAggElem>),
+    Ptr {
+        spv_ptr_id: u32,
+        backing_scalar_ty: SpirvScalarTy,
+        view_scalar_ty: SpirvScalarTy,
+        is_array_root: bool,
+        array_len: Option<u32>,
+        kind: DxilPtrKind,
+    },
     Handle {
         class: u8,
         register: u32,
@@ -4379,7 +4671,7 @@ fn emit_dxil_spirv(
     let mut uses_srv_tex = false;
     let mut uses_uav_tex = false;
     let mut uses_sampler = false;
-    let mut uses_global_store = false;
+    let mut uses_global_mem = false;
 
     let get_const_u32 = |vid: usize| -> Option<u32> {
         func.consts
@@ -4434,8 +4726,10 @@ fn emit_dxil_spirv(
                     }
                     _ => {}
                 }
-            } else if console_global_store_kind(cname).is_some() {
-                uses_global_store = true;
+            } else if console_global_store_kind(cname).is_some()
+                || console_global_load_kind(cname).is_some()
+            {
+                uses_global_mem = true;
             }
         }
     }
@@ -4538,7 +4832,7 @@ fn emit_dxil_spirv(
         }
     }
 
-    let use_psb64 = root_sig.is_some() || uses_global_store;
+    let use_psb64 = root_sig.is_some() || uses_global_mem;
     if use_psb64 {
         SpvBuilder::emit(
             &mut b.caps,
@@ -5241,8 +5535,12 @@ fn emit_dxil_spirv(
     };
 
     let mut gep_targets: HashMap<usize, (usize, usize)> = HashMap::new();
-    let mut global_spv_arrays: HashMap<usize, (u32, u32)> = HashMap::new();
-    let mut workgroup_vars: HashMap<usize, (u32, u32, SpirvScalarTy)> = HashMap::new();
+    let mut global_spv_arrays: HashMap<usize, (u32, u32, SpirvScalarTy, Option<u32>)> =
+        HashMap::new();
+    let mut workgroup_vars: HashMap<usize, (u32, u32, SpirvScalarTy, Option<u32>)> = HashMap::new();
+    let mut fn_allocas: Vec<u32> = Vec::new();
+    let mut ptr_sc_scalar_tys: HashMap<(u32, SpirvScalarTy), u32> = HashMap::new();
+    let mut fn_array_tys: HashMap<(SpirvScalarTy, u32), (u32, u32)> = HashMap::new();
     let mut subgroup_lane_var: Option<u32> = None;
     let mut subgroup_size_var: Option<u32> = None;
     let add_u64_offset = |b: &mut SpvBuilder, base_uvec2: u32, offset_id: u32| -> u32 {
@@ -5563,6 +5861,253 @@ fn emit_dxil_spirv(
     let mut bb_insts: Vec<Vec<u32>> = vec![Vec::new(); func.blocks.len()];
     let mut bb_term: Vec<Vec<u32>> = vec![Vec::new(); func.blocks.len()];
     let mut pending_phis: Vec<(usize, u32, SpirvScalarTy, &Vec<(usize, usize)>)> = Vec::new();
+
+    let scalar_view_matches = |a: SpirvScalarTy, b: SpirvScalarTy| -> bool {
+        a == b
+            || matches!(
+                (a, b),
+                (SpirvScalarTy::I32, SpirvScalarTy::U32) | (SpirvScalarTy::U32, SpirvScalarTy::I32)
+            )
+    };
+    let is_const_zero = |vid: usize| -> bool {
+        match module
+            .global_consts
+            .get(&vid)
+            .or_else(|| func.consts.get(&vid))
+        {
+            Some(LlvmConst::Null(_)) | Some(LlvmConst::Int(_, 0)) => true,
+            _ => false,
+        }
+    };
+    let ensure_sc_scalar_ptr = |b: &mut SpvBuilder,
+                                map: &mut HashMap<(u32, SpirvScalarTy), u32>,
+                                sc: u32,
+                                scalar_ty: SpirvScalarTy|
+     -> u32 {
+        if let Some(&id) = map.get(&(sc, scalar_ty)) {
+            id
+        } else {
+            let spv_ty = spv_ty_for_scalar(scalar_ty);
+            let id = b.alloc();
+            SpvBuilder::emit(&mut b.types_consts, OP_TYPE_POINTER, &[id, sc, spv_ty]);
+            map.insert((sc, scalar_ty), id);
+            id
+        }
+    };
+    let ensure_fn_array_ty = |b: &mut SpvBuilder,
+                              map: &mut HashMap<(SpirvScalarTy, u32), (u32, u32)>,
+                              u32_consts: &mut HashMap<u32, u32>,
+                              scalar_ty: SpirvScalarTy,
+                              len: u32|
+     -> (u32, u32) {
+        if let Some(&pair) = map.get(&(scalar_ty, len)) {
+            pair
+        } else {
+            let spv_elem_ty = spv_ty_for_scalar(scalar_ty);
+            let len_c = get_u32_const(b, u32_consts, len);
+            let arr_ty = b.alloc();
+            SpvBuilder::emit(
+                &mut b.types_consts,
+                OP_TYPE_ARRAY,
+                &[arr_ty, spv_elem_ty, len_c],
+            );
+            let ptr_arr_ty = b.alloc();
+            SpvBuilder::emit(
+                &mut b.types_consts,
+                OP_TYPE_POINTER,
+                &[ptr_arr_ty, SC_FUNCTION, arr_ty],
+            );
+            map.insert((scalar_ty, len), (arr_ty, ptr_arr_ty));
+            (arr_ty, ptr_arr_ty)
+        }
+    };
+    let ensure_workgroup_var =
+        |gv_id: usize,
+         b: &mut SpvBuilder,
+         workgroup_vars: &mut HashMap<usize, (u32, u32, SpirvScalarTy, Option<u32>)>,
+         ptr_sc_scalar_tys: &mut HashMap<(u32, SpirvScalarTy), u32>,
+         u32_consts: &mut HashMap<u32, u32>,
+         iface_vars: &mut Vec<u32>|
+         -> Result<(u32, u32, SpirvScalarTy, Option<u32>), ShaderBridgeError> {
+            if let Some(&cached) = workgroup_vars.get(&gv_id) {
+                return Ok(cached);
+            }
+            let meta = module.global_var_metas[&gv_id];
+            let (elem_ty_id, arr_len) = match module.types.get(meta.ty_id) {
+                Some(LlvmType::Array(et, len)) => (*et, Some(*len as u32)),
+                _ => (meta.ty_id, None),
+            };
+            let elem_s = llvm_ty_to_scalar(elem_ty_id);
+            if elem_s == SpirvScalarTy::U64 {
+                return Err(ShaderBridgeError::UnsupportedDxil(
+                    "unsupported 64-bit integer load/store in DXIL",
+                ));
+            }
+            let spv_elem_ty = match elem_s {
+                SpirvScalarTy::F32 => ty_f32,
+                SpirvScalarTy::I32 => ty_i32,
+                SpirvScalarTy::U32 => ty_u32,
+                SpirvScalarTy::Bool => ty_bool,
+                SpirvScalarTy::Void => ty_u32,
+                SpirvScalarTy::U64 => {
+                    return Err(ShaderBridgeError::UnsupportedDxil(
+                        "unsupported 64-bit integer load/store in DXIL",
+                    ));
+                }
+            };
+            let ptr_wg_elem = if elem_s == SpirvScalarTy::Void {
+                let p = b.alloc();
+                SpvBuilder::emit(
+                    &mut b.types_consts,
+                    OP_TYPE_POINTER,
+                    &[p, SC_WORKGROUP, spv_elem_ty],
+                );
+                p
+            } else {
+                ensure_sc_scalar_ptr(b, ptr_sc_scalar_tys, SC_WORKGROUP, elem_s)
+            };
+            let spv_var = b.alloc();
+            if let Some(len) = arr_len {
+                let len_c = get_u32_const(b, u32_consts, len);
+                let arr_ty = b.alloc();
+                SpvBuilder::emit(
+                    &mut b.types_consts,
+                    OP_TYPE_ARRAY,
+                    &[arr_ty, spv_elem_ty, len_c],
+                );
+                let ptr_wg_arr = b.alloc();
+                SpvBuilder::emit(
+                    &mut b.types_consts,
+                    OP_TYPE_POINTER,
+                    &[ptr_wg_arr, SC_WORKGROUP, arr_ty],
+                );
+                SpvBuilder::emit(
+                    &mut b.types_consts,
+                    OP_VARIABLE,
+                    &[ptr_wg_arr, spv_var, SC_WORKGROUP],
+                );
+            } else {
+                SpvBuilder::emit(
+                    &mut b.types_consts,
+                    OP_VARIABLE,
+                    &[ptr_wg_elem, spv_var, SC_WORKGROUP],
+                );
+            }
+            iface_vars.push(spv_var);
+            let entry = (spv_var, ptr_wg_elem, elem_s, arr_len);
+            workgroup_vars.insert(gv_id, entry);
+            Ok(entry)
+        };
+    let ensure_private_array =
+        |gv_id: usize,
+         b: &mut SpvBuilder,
+         global_spv_arrays: &mut HashMap<usize, (u32, u32, SpirvScalarTy, Option<u32>)>,
+         ptr_sc_scalar_tys: &mut HashMap<(u32, SpirvScalarTy), u32>,
+         u32_consts: &mut HashMap<u32, u32>,
+         i32_consts: &mut HashMap<i32, u32>,
+         f32_consts: &mut HashMap<u32, u32>,
+         iface_vars: &mut Vec<u32>|
+         -> Result<(u32, u32, SpirvScalarTy, Option<u32>), ShaderBridgeError> {
+            if let Some(&cached) = global_spv_arrays.get(&gv_id) {
+                return Ok(cached);
+            }
+            let init_id =
+                *module
+                    .global_vars
+                    .get(&gv_id)
+                    .ok_or(ShaderBridgeError::UnsupportedDxil(
+                        "load from uninitialized global in DXIL",
+                    ))?;
+            let init_c =
+                module
+                    .global_consts
+                    .get(&init_id)
+                    .ok_or(ShaderBridgeError::UnsupportedDxil(
+                        "missing global initializer constant",
+                    ))?;
+            let backing_s = match module
+                .global_var_metas
+                .get(&gv_id)
+                .and_then(|m| module.types.get(m.ty_id))
+            {
+                Some(LlvmType::Array(inner, _)) => match module.types.get(*inner) {
+                    Some(LlvmType::Integer(32)) => SpirvScalarTy::I32,
+                    _ => SpirvScalarTy::F32,
+                },
+                _ => SpirvScalarTy::F32,
+            };
+            let raw_words: Vec<u32> = match init_c {
+                LlvmConst::Data(raw) => raw.iter().map(|&v| v as u32).collect(),
+                LlvmConst::Aggregate(elem_ids) => {
+                    let mut out = Vec::with_capacity(elem_ids.len());
+                    for eid in elem_ids {
+                        match (backing_s, module.global_consts.get(eid)) {
+                            (SpirvScalarTy::F32, Some(LlvmConst::Float(bits))) => out.push(*bits),
+                            (SpirvScalarTy::I32, Some(LlvmConst::Int(_, v))) => out.push(*v as u32),
+                            (_, Some(LlvmConst::Null(_))) => out.push(0),
+                            (SpirvScalarTy::F32, _) => {
+                                return Err(ShaderBridgeError::UnsupportedDxil(
+                                    "non-float element in global array initializer",
+                                ));
+                            }
+                            _ => {
+                                return Err(ShaderBridgeError::UnsupportedDxil(
+                                    "unsupported global array initializer",
+                                ));
+                            }
+                        }
+                    }
+                    out
+                }
+                _ => {
+                    return Err(ShaderBridgeError::UnsupportedDxil(
+                        "unsupported global array initializer",
+                    ));
+                }
+            };
+            if raw_words.is_empty() {
+                return Err(ShaderBridgeError::Malformed("empty global array"));
+            }
+            let arr_len = raw_words.len() as u32;
+            let spv_elem_ty = spv_ty_for_scalar(backing_s);
+            let len_c = get_u32_const(b, u32_consts, arr_len);
+            let arr_ty = b.alloc();
+            SpvBuilder::emit(
+                &mut b.types_consts,
+                OP_TYPE_ARRAY,
+                &[arr_ty, spv_elem_ty, len_c],
+            );
+            let mut elem_consts = Vec::with_capacity(raw_words.len() + 2);
+            let comp_id = b.alloc();
+            elem_consts.push(arr_ty);
+            elem_consts.push(comp_id);
+            for bits in raw_words {
+                let cid = if backing_s == SpirvScalarTy::I32 {
+                    get_i32_const(b, i32_consts, bits as i32)
+                } else {
+                    get_f32_const(b, f32_consts, bits)
+                };
+                elem_consts.push(cid);
+            }
+            SpvBuilder::emit(&mut b.types_consts, OP_CONSTANT_COMPOSITE, &elem_consts);
+            let ptr_priv_arr = b.alloc();
+            SpvBuilder::emit(
+                &mut b.types_consts,
+                OP_TYPE_POINTER,
+                &[ptr_priv_arr, SC_PRIVATE, arr_ty],
+            );
+            let ptr_priv_elem = ensure_sc_scalar_ptr(b, ptr_sc_scalar_tys, SC_PRIVATE, backing_s);
+            let var_id = b.alloc();
+            SpvBuilder::emit(
+                &mut b.types_consts,
+                OP_VARIABLE,
+                &[ptr_priv_arr, var_id, SC_PRIVATE, comp_id],
+            );
+            iface_vars.push(var_id);
+            let entry = (var_id, ptr_priv_elem, backing_s, Some(arr_len));
+            global_spv_arrays.insert(gv_id, entry);
+            Ok(entry)
+        };
 
     // Pre-allocate SPIR-V IDs for all reachable OpPhi instructions so forward/back-edge
     // references inside loop bodies resolve to the right ID.
@@ -5984,6 +6529,259 @@ fn emit_dxil_spirv(
                     val,
                     opcode,
                 } => {
+                    let src_llvm = func.val_types.get(*val).and_then(|&t| module.types.get(t));
+                    let dst_llvm = module.types.get(*ty);
+                    let val_is_ptr = matches!(vals.get(val), Some(DxilVal::Ptr { .. }));
+                    let src_is_ptr_ty =
+                        val_is_ptr || matches!(src_llvm, Some(LlvmType::Pointer(_)));
+                    let dst_is_ptr_ty = matches!(dst_llvm, Some(LlvmType::Pointer(_)));
+                    let is_known_global_ptr = gep_targets.contains_key(val)
+                        || module.global_var_metas.contains_key(val)
+                        || module.global_vars.contains_key(val)
+                        || matches!(
+                            func.consts
+                                .get(val)
+                                .or_else(|| module.global_consts.get(val)),
+                            Some(LlvmConst::CeGep { .. })
+                        );
+                    if *opcode == 9 && (src_is_ptr_ty || is_known_global_ptr) {
+                        return Err(ShaderBridgeError::UnsupportedDxil(
+                            "unsupported pointer cast in DXIL",
+                        ));
+                    }
+                    if *opcode == 10 && (src_is_ptr_ty || dst_is_ptr_ty) {
+                        return Err(ShaderBridgeError::UnsupportedDxil(
+                            "unsupported pointer cast in DXIL",
+                        ));
+                    }
+                    if *opcode == 11 && (val_is_ptr || src_is_ptr_ty || dst_is_ptr_ty) {
+                        let (
+                            Some(LlvmType::Pointer(src_inner)),
+                            Some(LlvmType::Pointer(dst_inner)),
+                        ) = (src_llvm, dst_llvm)
+                        else {
+                            return Err(ShaderBridgeError::UnsupportedDxil(
+                                "unsupported pointer bitcast in DXIL",
+                            ));
+                        };
+                        let src_ptr = if let Some(&DxilVal::Ptr {
+                            spv_ptr_id,
+                            backing_scalar_ty,
+                            view_scalar_ty,
+                            is_array_root,
+                            array_len,
+                            kind,
+                        }) = vals.get(val)
+                        {
+                            (
+                                spv_ptr_id,
+                                backing_scalar_ty,
+                                view_scalar_ty,
+                                is_array_root,
+                                array_len,
+                                kind,
+                            )
+                        } else {
+                            let resolved_gep = gep_targets.get(val).copied().or_else(|| match func
+                                .consts
+                                .get(val)
+                                .or_else(|| module.global_consts.get(val))
+                            {
+                                Some(LlvmConst::CeGep {
+                                    ptr: base_ptr,
+                                    indices,
+                                }) if indices.len() == 2 && is_const_zero(indices[0]) => {
+                                    Some((*base_ptr, indices[1]))
+                                }
+                                _ => None,
+                            });
+                            let gv_id = resolved_gep
+                                .map(|(gv, _)| gv)
+                                .or_else(|| {
+                                    (module.global_var_metas.contains_key(val)
+                                        || module.global_vars.contains_key(val))
+                                    .then_some(*val)
+                                })
+                                .ok_or(ShaderBridgeError::UnsupportedDxil(
+                                    "unsupported pointer bitcast in DXIL",
+                                ))?;
+                            let is_tgsm = module
+                                .global_var_metas
+                                .get(&gv_id)
+                                .is_some_and(|m| m.addrspace == 3);
+                            let (spv_var, ptr_elem, backing_s, arr_len, kind) = if is_tgsm {
+                                let (sv, pe, bs, al) = ensure_workgroup_var(
+                                    gv_id,
+                                    &mut b,
+                                    &mut workgroup_vars,
+                                    &mut ptr_sc_scalar_tys,
+                                    &mut u32_consts,
+                                    &mut iface_vars,
+                                )?;
+                                (sv, pe, bs, al, DxilPtrKind::Workgroup)
+                            } else if module.global_vars.contains_key(&gv_id) {
+                                let (sv, pe, bs, al) = ensure_private_array(
+                                    gv_id,
+                                    &mut b,
+                                    &mut global_spv_arrays,
+                                    &mut ptr_sc_scalar_tys,
+                                    &mut u32_consts,
+                                    &mut i32_consts,
+                                    &mut f32_consts,
+                                    &mut iface_vars,
+                                )?;
+                                (sv, pe, bs, al, DxilPtrKind::Private)
+                            } else {
+                                return Err(ShaderBridgeError::UnsupportedDxil(
+                                    "unsupported pointer bitcast in DXIL",
+                                ));
+                            };
+                            if !matches!(
+                                backing_s,
+                                SpirvScalarTy::F32 | SpirvScalarTy::I32 | SpirvScalarTy::U32
+                            ) {
+                                return Err(ShaderBridgeError::UnsupportedDxil(
+                                    "unsupported pointer bitcast in DXIL",
+                                ));
+                            }
+                            if let Some((_, idx_vid)) = resolved_gep {
+                                if let Some(LlvmConst::Int(_, c)) = func
+                                    .consts
+                                    .get(&idx_vid)
+                                    .or_else(|| module.global_consts.get(&idx_vid))
+                                {
+                                    if *c < 0
+                                        || arr_len.is_some_and(|l| (*c as u64) >= u64::from(l))
+                                    {
+                                        return Err(ShaderBridgeError::Malformed(
+                                            "DXIL GEP index out of range",
+                                        ));
+                                    }
+                                }
+                                let DxilVal::Scalar(idx_id, idx_s) = resolve_val(
+                                    idx_vid,
+                                    &mut vals,
+                                    &mut b,
+                                    &mut u32_consts,
+                                    &mut i32_consts,
+                                    &mut f32_consts,
+                                    &mut u64_consts,
+                                )?
+                                else {
+                                    return Err(ShaderBridgeError::Malformed(
+                                        "non-scalar GEP index",
+                                    ));
+                                };
+                                if !matches!(idx_s, SpirvScalarTy::I32 | SpirvScalarTy::U32) {
+                                    return Err(ShaderBridgeError::UnsupportedDxil(
+                                        "unsupported GEP index type in DXIL",
+                                    ));
+                                }
+                                let idx_u32 =
+                                    coerce_scalar(&mut b, idx_id, idx_s, SpirvScalarTy::U32)?;
+                                let ep = b.alloc();
+                                SpvBuilder::emit(
+                                    &mut b.body,
+                                    OP_ACCESS_CHAIN,
+                                    &[ptr_elem, ep, spv_var, idx_u32],
+                                );
+                                (ep, backing_s, backing_s, false, None, kind)
+                            } else {
+                                (
+                                    spv_var,
+                                    backing_s,
+                                    backing_s,
+                                    arr_len.is_some(),
+                                    arr_len,
+                                    kind,
+                                )
+                            }
+                        };
+                        let (spv_ptr_id, backing_scalar_ty, _old_view, src_is_arr, _src_len, kind) =
+                            src_ptr;
+                        let scalar_32 = |tid: usize| -> Option<SpirvScalarTy> {
+                            match module.types.get(tid) {
+                                Some(LlvmType::Float) => Some(SpirvScalarTy::F32),
+                                Some(LlvmType::Integer(32)) => Some(SpirvScalarTy::I32),
+                                _ => None,
+                            }
+                        };
+                        let dst_ptr =
+                            match (module.types.get(*src_inner), module.types.get(*dst_inner)) {
+                                (
+                                    Some(LlvmType::Float | LlvmType::Integer(32)),
+                                    Some(LlvmType::Float | LlvmType::Integer(32)),
+                                ) if !src_is_arr => {
+                                    let dst_view = scalar_32(*dst_inner).ok_or(
+                                        ShaderBridgeError::UnsupportedDxil(
+                                            "unsupported pointer bitcast in DXIL",
+                                        ),
+                                    )?;
+                                    DxilVal::Ptr {
+                                        spv_ptr_id,
+                                        backing_scalar_ty,
+                                        view_scalar_ty: dst_view,
+                                        is_array_root: false,
+                                        array_len: None,
+                                        kind,
+                                    }
+                                }
+                                (Some(LlvmType::Array(s1, n1)), Some(LlvmType::Array(s2, n2)))
+                                    if src_is_arr && n1 == n2 && scalar_32(*s1).is_some() =>
+                                {
+                                    let dst_view = scalar_32(*s2).ok_or(
+                                        ShaderBridgeError::UnsupportedDxil(
+                                            "unsupported pointer bitcast in DXIL",
+                                        ),
+                                    )?;
+                                    DxilVal::Ptr {
+                                        spv_ptr_id,
+                                        backing_scalar_ty,
+                                        view_scalar_ty: dst_view,
+                                        is_array_root: true,
+                                        array_len: Some(*n2 as u32),
+                                        kind,
+                                    }
+                                }
+                                (
+                                    Some(LlvmType::Array(s1, _)),
+                                    Some(LlvmType::Float | LlvmType::Integer(32)),
+                                ) if src_is_arr && scalar_32(*s1).is_some() => {
+                                    let dst_view = scalar_32(*dst_inner).ok_or(
+                                        ShaderBridgeError::UnsupportedDxil(
+                                            "unsupported pointer bitcast in DXIL",
+                                        ),
+                                    )?;
+                                    let ptr_sc_backing = ensure_sc_scalar_ptr(
+                                        &mut b,
+                                        &mut ptr_sc_scalar_tys,
+                                        kind.storage_class(),
+                                        backing_scalar_ty,
+                                    );
+                                    let ep = b.alloc();
+                                    SpvBuilder::emit(
+                                        &mut b.body,
+                                        OP_ACCESS_CHAIN,
+                                        &[ptr_sc_backing, ep, spv_ptr_id, c_u32_0],
+                                    );
+                                    DxilVal::Ptr {
+                                        spv_ptr_id: ep,
+                                        backing_scalar_ty,
+                                        view_scalar_ty: dst_view,
+                                        is_array_root: false,
+                                        array_len: None,
+                                        kind,
+                                    }
+                                }
+                                _ => {
+                                    return Err(ShaderBridgeError::UnsupportedDxil(
+                                        "unsupported pointer bitcast in DXIL",
+                                    ));
+                                }
+                            };
+                        vals.insert(*res_id, dst_ptr);
+                        continue;
+                    }
                     let sv = resolve_val(
                         *val,
                         &mut vals,
@@ -6475,7 +7273,9 @@ fn emit_dxil_spirv(
                     let new_elem = match iv {
                         DxilVal::Scalar(id, s) => DxilAggElem::Scalar(id, s),
                         DxilVal::Aggregate(elems) => DxilAggElem::Aggregate(elems),
-                        DxilVal::Handle { .. } | DxilVal::HeapHandle { .. } => {
+                        DxilVal::Handle { .. }
+                        | DxilVal::HeapHandle { .. }
+                        | DxilVal::Ptr { .. } => {
                             return Err(ShaderBridgeError::UnsupportedDxil(
                                 "unsupported INSERTVAL element value in DXIL",
                             ));
@@ -6512,25 +7312,199 @@ fn emit_dxil_spirv(
                     }
                     vals.insert(*res_id, DxilVal::Aggregate(updated_fields));
                 }
+                LlvmInst::Alloca { res_id, elem_ty } => {
+                    let ptr_val = match module.types.get(*elem_ty) {
+                        Some(LlvmType::Float) => {
+                            let ptr_ty = ensure_sc_scalar_ptr(
+                                &mut b,
+                                &mut ptr_sc_scalar_tys,
+                                SC_FUNCTION,
+                                SpirvScalarTy::F32,
+                            );
+                            let var_id = b.alloc();
+                            SpvBuilder::emit(
+                                &mut fn_allocas,
+                                OP_VARIABLE,
+                                &[ptr_ty, var_id, SC_FUNCTION],
+                            );
+                            DxilVal::Ptr {
+                                spv_ptr_id: var_id,
+                                backing_scalar_ty: SpirvScalarTy::F32,
+                                view_scalar_ty: SpirvScalarTy::F32,
+                                is_array_root: false,
+                                array_len: None,
+                                kind: DxilPtrKind::Function,
+                            }
+                        }
+                        Some(LlvmType::Integer(32)) => {
+                            let ptr_ty = ensure_sc_scalar_ptr(
+                                &mut b,
+                                &mut ptr_sc_scalar_tys,
+                                SC_FUNCTION,
+                                SpirvScalarTy::I32,
+                            );
+                            let var_id = b.alloc();
+                            SpvBuilder::emit(
+                                &mut fn_allocas,
+                                OP_VARIABLE,
+                                &[ptr_ty, var_id, SC_FUNCTION],
+                            );
+                            DxilVal::Ptr {
+                                spv_ptr_id: var_id,
+                                backing_scalar_ty: SpirvScalarTy::I32,
+                                view_scalar_ty: SpirvScalarTy::I32,
+                                is_array_root: false,
+                                array_len: None,
+                                kind: DxilPtrKind::Function,
+                            }
+                        }
+                        Some(LlvmType::Array(inner_ty, count))
+                            if 1 <= *count && *count <= MAX_ALLOCA_ELEMS =>
+                        {
+                            let backing = match module.types.get(*inner_ty) {
+                                Some(LlvmType::Float) => SpirvScalarTy::F32,
+                                Some(LlvmType::Integer(32)) => SpirvScalarTy::I32,
+                                _ => {
+                                    return Err(ShaderBridgeError::UnsupportedDxil(
+                                        "unsupported ALLOCA type in DXIL",
+                                    ));
+                                }
+                            };
+                            let arr_len = *count as u32;
+                            let (_arr_ty, ptr_arr_ty) = ensure_fn_array_ty(
+                                &mut b,
+                                &mut fn_array_tys,
+                                &mut u32_consts,
+                                backing,
+                                arr_len,
+                            );
+                            let var_id = b.alloc();
+                            SpvBuilder::emit(
+                                &mut fn_allocas,
+                                OP_VARIABLE,
+                                &[ptr_arr_ty, var_id, SC_FUNCTION],
+                            );
+                            DxilVal::Ptr {
+                                spv_ptr_id: var_id,
+                                backing_scalar_ty: backing,
+                                view_scalar_ty: backing,
+                                is_array_root: true,
+                                array_len: Some(arr_len),
+                                kind: DxilPtrKind::Function,
+                            }
+                        }
+                        _ => {
+                            return Err(ShaderBridgeError::UnsupportedDxil(
+                                "unsupported ALLOCA type in DXIL",
+                            ));
+                        }
+                    };
+                    vals.insert(*res_id, ptr_val);
+                }
                 LlvmInst::Gep {
                     res_id,
                     ptr,
                     indices,
                 } => {
+                    if let Some(&DxilVal::Ptr {
+                        spv_ptr_id,
+                        backing_scalar_ty,
+                        view_scalar_ty,
+                        is_array_root,
+                        array_len,
+                        kind,
+                    }) = vals.get(ptr)
+                    {
+                        if is_array_root {
+                            if indices.len() != 2 {
+                                return Err(ShaderBridgeError::UnsupportedDxil(
+                                    "only 2-index GEP [0, i] into global arrays is supported in DXIL",
+                                ));
+                            }
+                            if !is_const_zero(indices[0]) {
+                                return Err(ShaderBridgeError::UnsupportedDxil(
+                                    "non-zero base GEP index is not supported in DXIL",
+                                ));
+                            }
+                            if let Some(LlvmConst::Int(_, idx_c)) = func
+                                .consts
+                                .get(&indices[1])
+                                .or_else(|| module.global_consts.get(&indices[1]))
+                            {
+                                if *idx_c < 0
+                                    || array_len.is_some_and(|l| (*idx_c as u64) >= u64::from(l))
+                                {
+                                    return Err(ShaderBridgeError::Malformed(
+                                        "DXIL GEP index out of range",
+                                    ));
+                                }
+                            }
+                            let DxilVal::Scalar(idx_id, idx_s) = resolve_val(
+                                indices[1],
+                                &mut vals,
+                                &mut b,
+                                &mut u32_consts,
+                                &mut i32_consts,
+                                &mut f32_consts,
+                                &mut u64_consts,
+                            )?
+                            else {
+                                return Err(ShaderBridgeError::Malformed("non-scalar GEP index"));
+                            };
+                            if !matches!(idx_s, SpirvScalarTy::I32 | SpirvScalarTy::U32) {
+                                return Err(ShaderBridgeError::UnsupportedDxil(
+                                    "unsupported GEP index type in DXIL",
+                                ));
+                            }
+                            let idx_u32 = coerce_scalar(&mut b, idx_id, idx_s, SpirvScalarTy::U32)?;
+                            let ptr_sc_backing = ensure_sc_scalar_ptr(
+                                &mut b,
+                                &mut ptr_sc_scalar_tys,
+                                kind.storage_class(),
+                                backing_scalar_ty,
+                            );
+                            let ep = b.alloc();
+                            SpvBuilder::emit(
+                                &mut b.body,
+                                OP_ACCESS_CHAIN,
+                                &[ptr_sc_backing, ep, spv_ptr_id, idx_u32],
+                            );
+                            vals.insert(
+                                *res_id,
+                                DxilVal::Ptr {
+                                    spv_ptr_id: ep,
+                                    backing_scalar_ty,
+                                    view_scalar_ty,
+                                    is_array_root: false,
+                                    array_len: None,
+                                    kind,
+                                },
+                            );
+                        } else if indices.len() == 1 && is_const_zero(indices[0]) {
+                            vals.insert(
+                                *res_id,
+                                DxilVal::Ptr {
+                                    spv_ptr_id,
+                                    backing_scalar_ty,
+                                    view_scalar_ty,
+                                    is_array_root: false,
+                                    array_len: None,
+                                    kind,
+                                },
+                            );
+                        } else {
+                            return Err(ShaderBridgeError::UnsupportedDxil(
+                                "unsupported GEP on scalar pointer in DXIL",
+                            ));
+                        }
+                        continue;
+                    }
                     if indices.len() != 2 {
                         return Err(ShaderBridgeError::UnsupportedDxil(
                             "only 2-index GEP [0, i] into global arrays is supported in DXIL",
                         ));
                     }
-                    let first_zero = match module.global_consts.get(&indices[0]) {
-                        Some(LlvmConst::Null(_)) | Some(LlvmConst::Int(_, 0)) => true,
-                        Some(_) => false,
-                        None => matches!(
-                            func.consts.get(&indices[0]),
-                            Some(LlvmConst::Null(_)) | Some(LlvmConst::Int(_, 0))
-                        ),
-                    };
-                    if !first_zero {
+                    if !is_const_zero(indices[0]) {
                         return Err(ShaderBridgeError::UnsupportedDxil(
                             "non-zero base GEP index is not supported in DXIL",
                         ));
@@ -6538,6 +7512,44 @@ fn emit_dxil_spirv(
                     gep_targets.insert(*res_id, (*ptr, indices[1]));
                 }
                 LlvmInst::Load { res_id, ty, ptr } => {
+                    if let Some(&DxilVal::Ptr {
+                        spv_ptr_id,
+                        backing_scalar_ty,
+                        view_scalar_ty,
+                        is_array_root,
+                        ..
+                    }) = vals.get(ptr)
+                    {
+                        if is_array_root {
+                            return Err(ShaderBridgeError::UnsupportedDxil(
+                                "unsupported aggregate load from alloca in DXIL",
+                            ));
+                        }
+                        if !matches!(
+                            module.types.get(*ty),
+                            Some(LlvmType::Float | LlvmType::Integer(32))
+                        ) {
+                            return Err(ShaderBridgeError::UnsupportedDxil(
+                                "unsupported pointer load type in DXIL",
+                            ));
+                        }
+                        let dst_s = llvm_ty_to_scalar(*ty);
+                        if !scalar_view_matches(dst_s, view_scalar_ty) {
+                            return Err(ShaderBridgeError::Malformed(
+                                "mismatched pointer load type in DXIL",
+                            ));
+                        }
+                        let backing_spv_ty = spv_ty_for_scalar(backing_scalar_ty);
+                        let loaded = b.alloc();
+                        SpvBuilder::emit(
+                            &mut b.body,
+                            OP_LOAD,
+                            &[backing_spv_ty, loaded, spv_ptr_id],
+                        );
+                        let final_id = coerce_scalar(&mut b, loaded, backing_scalar_ty, dst_s)?;
+                        vals.insert(*res_id, DxilVal::Scalar(final_id, dst_s));
+                        continue;
+                    }
                     // Check if `ptr` targets an `addrspace(3)` (`groupshared` TGSM) global
                     let resolved_gep = gep_targets.get(ptr).copied().or_else(|| {
                         match func
@@ -6563,70 +7575,14 @@ fn emit_dxil_spirv(
                                 .is_some_and(|m| m.addrspace == 3)
                         });
                     if let Some(gv_id) = tgsm_gv_id {
-                        let (spv_var, ptr_wg_elem, elem_s) =
-                            if let Some(&cached) = workgroup_vars.get(&gv_id) {
-                                cached
-                            } else {
-                                let meta = module.global_var_metas[&gv_id];
-                                let (elem_ty_id, arr_len) = match module.types.get(meta.ty_id) {
-                                    Some(LlvmType::Array(et, len)) => (*et, Some(*len)),
-                                    _ => (meta.ty_id, None),
-                                };
-                                let elem_s = llvm_ty_to_scalar(elem_ty_id);
-                                if elem_s == SpirvScalarTy::U64 {
-                                    return Err(ShaderBridgeError::UnsupportedDxil(
-                                        "unsupported 64-bit integer load/store in DXIL",
-                                    ));
-                                }
-                                let spv_elem_ty = match elem_s {
-                                    SpirvScalarTy::F32 => ty_f32,
-                                    SpirvScalarTy::I32 => ty_i32,
-                                    SpirvScalarTy::U32 => ty_u32,
-                                    SpirvScalarTy::Bool => ty_bool,
-                                    SpirvScalarTy::Void => ty_u32,
-                                    SpirvScalarTy::U64 => {
-                                        return Err(ShaderBridgeError::UnsupportedDxil(
-                                            "unsupported 64-bit integer load/store in DXIL",
-                                        ));
-                                    }
-                                };
-                                let ptr_wg_elem = b.alloc();
-                                SpvBuilder::emit(
-                                    &mut b.types_consts,
-                                    OP_TYPE_POINTER,
-                                    &[ptr_wg_elem, SC_WORKGROUP, spv_elem_ty],
-                                );
-                                let spv_var = b.alloc();
-                                if let Some(len) = arr_len {
-                                    let len_c = get_u32_const(&mut b, &mut u32_consts, len as u32);
-                                    let arr_ty = b.alloc();
-                                    SpvBuilder::emit(
-                                        &mut b.types_consts,
-                                        OP_TYPE_ARRAY,
-                                        &[arr_ty, spv_elem_ty, len_c],
-                                    );
-                                    let ptr_wg_arr = b.alloc();
-                                    SpvBuilder::emit(
-                                        &mut b.types_consts,
-                                        OP_TYPE_POINTER,
-                                        &[ptr_wg_arr, SC_WORKGROUP, arr_ty],
-                                    );
-                                    SpvBuilder::emit(
-                                        &mut b.types_consts,
-                                        OP_VARIABLE,
-                                        &[ptr_wg_arr, spv_var, SC_WORKGROUP],
-                                    );
-                                } else {
-                                    SpvBuilder::emit(
-                                        &mut b.types_consts,
-                                        OP_VARIABLE,
-                                        &[ptr_wg_elem, spv_var, SC_WORKGROUP],
-                                    );
-                                }
-                                iface_vars.push(spv_var);
-                                workgroup_vars.insert(gv_id, (spv_var, ptr_wg_elem, elem_s));
-                                (spv_var, ptr_wg_elem, elem_s)
-                            };
+                        let (spv_var, ptr_wg_elem, elem_s, _) = ensure_workgroup_var(
+                            gv_id,
+                            &mut b,
+                            &mut workgroup_vars,
+                            &mut ptr_sc_scalar_tys,
+                            &mut u32_consts,
+                            &mut iface_vars,
+                        )?;
                         let elem_spv_ty = match elem_s {
                             SpirvScalarTy::F32 => ty_f32,
                             SpirvScalarTy::I32 => ty_i32,
@@ -6692,84 +7648,16 @@ fn emit_dxil_spirv(
                             .ok_or(ShaderBridgeError::UnsupportedDxil(
                                 "unsupported load pointer in DXIL",
                             ))?;
-                    let (spv_var_id, ptr_priv_elem) = if let Some(&cached) =
-                        global_spv_arrays.get(&gv_id)
-                    {
-                        cached
-                    } else {
-                        let init_id = *module.global_vars.get(&gv_id).ok_or(
-                            ShaderBridgeError::UnsupportedDxil(
-                                "load from uninitialized global in DXIL",
-                            ),
-                        )?;
-                        let init_c = module.global_consts.get(&init_id).ok_or(
-                            ShaderBridgeError::UnsupportedDxil(
-                                "missing global initializer constant",
-                            ),
-                        )?;
-                        let f32_bits: Vec<u32> = match init_c {
-                            LlvmConst::Data(raw) => raw.iter().map(|&v| v as u32).collect(),
-                            LlvmConst::Aggregate(elem_ids) => {
-                                let mut out = Vec::with_capacity(elem_ids.len());
-                                for eid in elem_ids {
-                                    match module.global_consts.get(eid) {
-                                        Some(LlvmConst::Float(bits)) => out.push(*bits),
-                                        Some(LlvmConst::Null(_)) => out.push(0),
-                                        _ => {
-                                            return Err(ShaderBridgeError::UnsupportedDxil(
-                                                "non-float element in global array initializer",
-                                            ));
-                                        }
-                                    }
-                                }
-                                out
-                            }
-                            _ => {
-                                return Err(ShaderBridgeError::UnsupportedDxil(
-                                    "unsupported global array initializer",
-                                ));
-                            }
-                        };
-                        if f32_bits.is_empty() {
-                            return Err(ShaderBridgeError::Malformed("empty global array"));
-                        }
-                        let len_c = get_u32_const(&mut b, &mut u32_consts, f32_bits.len() as u32);
-                        let arr_ty = b.alloc();
-                        SpvBuilder::emit(
-                            &mut b.types_consts,
-                            OP_TYPE_ARRAY,
-                            &[arr_ty, ty_f32, len_c],
-                        );
-                        let mut elem_consts = Vec::with_capacity(f32_bits.len() + 2);
-                        let comp_id = b.alloc();
-                        elem_consts.push(arr_ty);
-                        elem_consts.push(comp_id);
-                        for bits in f32_bits {
-                            elem_consts.push(get_f32_const(&mut b, &mut f32_consts, bits));
-                        }
-                        SpvBuilder::emit(&mut b.types_consts, OP_CONSTANT_COMPOSITE, &elem_consts);
-                        let ptr_priv_arr = b.alloc();
-                        SpvBuilder::emit(
-                            &mut b.types_consts,
-                            OP_TYPE_POINTER,
-                            &[ptr_priv_arr, SC_PRIVATE, arr_ty],
-                        );
-                        let ptr_priv_f32 = b.alloc();
-                        SpvBuilder::emit(
-                            &mut b.types_consts,
-                            OP_TYPE_POINTER,
-                            &[ptr_priv_f32, SC_PRIVATE, ty_f32],
-                        );
-                        let var_id = b.alloc();
-                        SpvBuilder::emit(
-                            &mut b.types_consts,
-                            OP_VARIABLE,
-                            &[ptr_priv_arr, var_id, SC_PRIVATE, comp_id],
-                        );
-                        iface_vars.push(var_id);
-                        global_spv_arrays.insert(gv_id, (var_id, ptr_priv_f32));
-                        (var_id, ptr_priv_f32)
-                    };
+                    let (spv_var_id, ptr_priv_elem, backing_s, _) = ensure_private_array(
+                        gv_id,
+                        &mut b,
+                        &mut global_spv_arrays,
+                        &mut ptr_sc_scalar_tys,
+                        &mut u32_consts,
+                        &mut i32_consts,
+                        &mut f32_consts,
+                        &mut iface_vars,
+                    )?;
                     let idx_v = resolve_val(
                         idx_vid,
                         &mut vals,
@@ -6789,13 +7677,73 @@ fn emit_dxil_spirv(
                         OP_ACCESS_CHAIN,
                         &[ptr_priv_elem, elem_ptr, spv_var_id, idx_u32],
                     );
+                    let backing_spv_ty = spv_ty_for_scalar(backing_s);
                     let loaded = b.alloc();
-                    SpvBuilder::emit(&mut b.body, OP_LOAD, &[ty_f32, loaded, elem_ptr]);
+                    SpvBuilder::emit(&mut b.body, OP_LOAD, &[backing_spv_ty, loaded, elem_ptr]);
                     let dst_s = llvm_ty_to_scalar(*ty);
-                    let final_id = coerce_scalar(&mut b, loaded, SpirvScalarTy::F32, dst_s)?;
+                    let final_id = coerce_scalar(&mut b, loaded, backing_s, dst_s)?;
                     vals.insert(*res_id, DxilVal::Scalar(final_id, dst_s));
                 }
                 LlvmInst::Store { ptr, val } => {
+                    if let Some(&DxilVal::Ptr {
+                        spv_ptr_id,
+                        backing_scalar_ty,
+                        view_scalar_ty,
+                        is_array_root,
+                        kind,
+                        ..
+                    }) = vals.get(ptr)
+                    {
+                        if is_array_root {
+                            return Err(ShaderBridgeError::UnsupportedDxil(
+                                "unsupported aggregate store to alloca in DXIL",
+                            ));
+                        }
+                        if kind == DxilPtrKind::Private {
+                            return Err(ShaderBridgeError::UnsupportedDxil(
+                                "store to read-only global pointer in DXIL",
+                            ));
+                        }
+                        let DxilVal::Scalar(v_id, v_s) = resolve_val(
+                            *val,
+                            &mut vals,
+                            &mut b,
+                            &mut u32_consts,
+                            &mut i32_consts,
+                            &mut f32_consts,
+                            &mut u64_consts,
+                        )?
+                        else {
+                            return Err(ShaderBridgeError::Malformed(
+                                "non-scalar pointer store value",
+                            ));
+                        };
+                        if !matches!(
+                            v_s,
+                            SpirvScalarTy::F32 | SpirvScalarTy::I32 | SpirvScalarTy::U32
+                        ) {
+                            return Err(ShaderBridgeError::UnsupportedDxil(
+                                "unsupported pointer store value type in DXIL",
+                            ));
+                        }
+                        if let Some(vt) =
+                            func.val_types.get(*val).and_then(|&t| module.types.get(t))
+                        {
+                            if !matches!(vt, LlvmType::Float | LlvmType::Integer(32)) {
+                                return Err(ShaderBridgeError::UnsupportedDxil(
+                                    "unsupported pointer store value type in DXIL",
+                                ));
+                            }
+                        }
+                        if !scalar_view_matches(v_s, view_scalar_ty) {
+                            return Err(ShaderBridgeError::Malformed(
+                                "mismatched pointer store type in DXIL",
+                            ));
+                        }
+                        let v_coerced = coerce_scalar(&mut b, v_id, v_s, backing_scalar_ty)?;
+                        SpvBuilder::emit(&mut b.body, OP_STORE, &[spv_ptr_id, v_coerced]);
+                        continue;
+                    }
                     let resolved_gep = gep_targets.get(ptr).copied().or_else(|| {
                         match func
                             .consts
@@ -6824,69 +7772,14 @@ fn emit_dxil_spirv(
                             "only addrspace(3) TGSM stores are supported in DXIL",
                         ));
                     }
-                    let (spv_var, ptr_wg_elem, elem_s) =
-                        if let Some(&cached) = workgroup_vars.get(&gv_id) {
-                            cached
-                        } else {
-                            let (elem_ty_id, arr_len) = match module.types.get(meta.ty_id) {
-                                Some(LlvmType::Array(et, len)) => (*et, Some(*len)),
-                                _ => (meta.ty_id, None),
-                            };
-                            let elem_s = llvm_ty_to_scalar(elem_ty_id);
-                            if elem_s == SpirvScalarTy::U64 {
-                                return Err(ShaderBridgeError::UnsupportedDxil(
-                                    "unsupported 64-bit integer load/store in DXIL",
-                                ));
-                            }
-                            let spv_elem_ty = match elem_s {
-                                SpirvScalarTy::F32 => ty_f32,
-                                SpirvScalarTy::I32 => ty_i32,
-                                SpirvScalarTy::U32 => ty_u32,
-                                SpirvScalarTy::Bool => ty_bool,
-                                SpirvScalarTy::Void => ty_u32,
-                                SpirvScalarTy::U64 => {
-                                    return Err(ShaderBridgeError::UnsupportedDxil(
-                                        "unsupported 64-bit integer load/store in DXIL",
-                                    ));
-                                }
-                            };
-                            let ptr_wg_elem = b.alloc();
-                            SpvBuilder::emit(
-                                &mut b.types_consts,
-                                OP_TYPE_POINTER,
-                                &[ptr_wg_elem, SC_WORKGROUP, spv_elem_ty],
-                            );
-                            let spv_var = b.alloc();
-                            if let Some(len) = arr_len {
-                                let len_c = get_u32_const(&mut b, &mut u32_consts, len as u32);
-                                let arr_ty = b.alloc();
-                                SpvBuilder::emit(
-                                    &mut b.types_consts,
-                                    OP_TYPE_ARRAY,
-                                    &[arr_ty, spv_elem_ty, len_c],
-                                );
-                                let ptr_wg_arr = b.alloc();
-                                SpvBuilder::emit(
-                                    &mut b.types_consts,
-                                    OP_TYPE_POINTER,
-                                    &[ptr_wg_arr, SC_WORKGROUP, arr_ty],
-                                );
-                                SpvBuilder::emit(
-                                    &mut b.types_consts,
-                                    OP_VARIABLE,
-                                    &[ptr_wg_arr, spv_var, SC_WORKGROUP],
-                                );
-                            } else {
-                                SpvBuilder::emit(
-                                    &mut b.types_consts,
-                                    OP_VARIABLE,
-                                    &[ptr_wg_elem, spv_var, SC_WORKGROUP],
-                                );
-                            }
-                            iface_vars.push(spv_var);
-                            workgroup_vars.insert(gv_id, (spv_var, ptr_wg_elem, elem_s));
-                            (spv_var, ptr_wg_elem, elem_s)
-                        };
+                    let (spv_var, ptr_wg_elem, elem_s, _) = ensure_workgroup_var(
+                        gv_id,
+                        &mut b,
+                        &mut workgroup_vars,
+                        &mut ptr_sc_scalar_tys,
+                        &mut u32_consts,
+                        &mut iface_vars,
+                    )?;
                     let DxilVal::Scalar(v_id, v_s) = resolve_val(
                         *val,
                         &mut vals,
@@ -7047,6 +7940,71 @@ fn emit_dxil_spirv(
                                 }
                             }
                         }
+                        continue;
+                    }
+                    if let Some(kind) = console_global_load_kind(cname) {
+                        if *res_id == usize::MAX || args.len() != 4 {
+                            return Err(ShaderBridgeError::UnsupportedDxil(
+                                "unsupported console intrinsic signature in DXIL",
+                            ));
+                        }
+                        if !use_psb64 {
+                            return Err(ShaderBridgeError::Malformed(
+                                "PSB64 not enabled for console global load",
+                            ));
+                        }
+                        // args[0], args[2], args[3] are opaque selector/cache hints: validated as
+                        // i32 by validate_console_global_load_call and NEVER dereferenced here.
+                        let addr_val = resolve_val(
+                            args[1],
+                            &mut vals,
+                            &mut b,
+                            &mut u32_consts,
+                            &mut i32_consts,
+                            &mut f32_consts,
+                            &mut u64_consts,
+                        )?;
+                        let DxilVal::Scalar(addr_uvec2, SpirvScalarTy::U64) = addr_val else {
+                            return Err(ShaderBridgeError::Malformed(
+                                "console global load address must be i64",
+                            ));
+                        };
+                        let count = kind.dword_count();
+                        let mut words = Vec::with_capacity(count);
+                        for k in 0..count {
+                            let elem_addr = if k == 0 {
+                                addr_uvec2
+                            } else {
+                                let off = get_u32_const(&mut b, &mut u32_consts, (k * 4) as u32);
+                                add_u64_offset(&mut b, addr_uvec2, off)
+                            };
+                            let ptr = b.alloc();
+                            SpvBuilder::emit(
+                                &mut b.body,
+                                OP_BITCAST,
+                                &[ptr_psb_u32, ptr, elem_addr],
+                            );
+                            let w_u32 = b.alloc();
+                            SpvBuilder::emit(
+                                &mut b.body,
+                                OP_LOAD,
+                                &[ty_u32, w_u32, ptr, MEM_ACCESS_ALIGNED, 4],
+                            );
+                            let w_i32 = b.alloc();
+                            SpvBuilder::emit(&mut b.body, OP_BITCAST, &[ty_i32, w_i32, w_u32]);
+                            words.push(w_i32);
+                        }
+                        let result = if count == 1 {
+                            DxilVal::Scalar(words[0], SpirvScalarTy::I32)
+                        } else {
+                            DxilVal::scalar_aggregate(
+                                words
+                                    .into_iter()
+                                    .map(|id| (id, SpirvScalarTy::I32))
+                                    .collect(),
+                            )
+                        };
+                        vals.insert(*res_id, result);
                         continue;
                     }
                     if !cname.starts_with("dx.op.") {
@@ -9154,8 +10112,11 @@ fn emit_dxil_spirv(
     }
 
     b.body = fn_header;
-    for &bb in &cfg.rpo {
+    for (pos, &bb) in cfg.rpo.iter().enumerate() {
         SpvBuilder::emit(&mut b.body, OP_LABEL, &[bb_lbls[bb]]);
+        if pos == 0 {
+            b.body.extend_from_slice(&fn_allocas);
+        }
         b.body.extend_from_slice(&bb_phis[bb]);
         b.body.extend_from_slice(&bb_insts[bb]);
         b.body.extend_from_slice(&bb_term[bb]);
