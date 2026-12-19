@@ -1319,13 +1319,15 @@ pub fn compile_nobc_fssm_to_spirv(
     }
 
     // Validate raw decoding upfront and build wave32 SSA IR.
-    let _decoded = gfx10::decode(&unpacked.isa)?;
+    let decoded = gfx10::decode(&unpacked.isa)?;
     let mut program = ir::build(&unpacked.isa, false, 256)?;
 
     validate_stage_exports(&program, expected_stage)?;
 
+    let elided_swappcs =
+        collect_elidable_vs_prolog_swappcs(&program, &decoded, unpacked.isa.len(), expected_stage);
     let (real_vgpr_reads, real_sgpr_reads, prim_mask_m0_inits) =
-        collect_real_source_reads(&program, expected_stage);
+        collect_real_source_reads(&program, expected_stage, &elided_swappcs);
     let diag_ctx = FssmSgprDiagCtx {
         stage: expected_stage,
         program: &program,
@@ -1334,15 +1336,15 @@ pub fn compile_nobc_fssm_to_spirv(
     let (root_block, bindings) =
         build_root_layout_and_bindings(&real_sgpr_reads, &unpacked.user_data, root_sig, &diag_ctx)?;
 
-    // `gfx10-spv` ignores `m0` when lowering `v_interp_*`, yet rejects
-    // `s_mov_b32 m0, s<N>` when `s<N>` has no root-block binding. Once analysis
-    // proves `m0` is used solely for `Fields::Vintrp` in a fragment shader and
-    // `s<N>` has no other reads, replace those exact 4-byte prolog copies with
-    // `s_nop 0` (preserving all byte offsets) and rebuild the IR so `io_inputs`
-    // matches the module emitted below.
-    if !prim_mask_m0_inits.is_empty() {
+    // Patch proved-dead 4-byte prolog instructions to `s_nop 0` (preserving all
+    // byte offsets) and rebuild the IR once so `io_inputs` matches the module
+    // emitted below:
+    // - Fragment `s_mov_b32 m0, s<N>` when `m0` is used solely for `v_interp_*`.
+    // - Vertex entry-block `s_swappc_b64 s[dst:dst+1], s[src:src+1]` when its
+    //   return-PC pair has zero uses and its entry SGPR source pair has no other reads.
+    if !prim_mask_m0_inits.is_empty() || !elided_swappcs.is_empty() {
         let mut patched_isa = unpacked.isa.clone();
-        for off in prim_mask_m0_inits {
+        for off in prim_mask_m0_inits.into_iter().chain(elided_swappcs) {
             let end = off
                 .checked_add(4)
                 .filter(|&e| e <= patched_isa.len())
@@ -1764,6 +1766,184 @@ fn derive_stage_inputs(
     Ok(io_inputs)
 }
 
+fn is_control_flow_name(name: &str) -> bool {
+    name.starts_with("s_branch")
+        || name.starts_with("s_cbranch")
+        || name.starts_with("s_setpc")
+        || name.starts_with("s_call")
+        || name.starts_with("s_rfe")
+        || name.starts_with("s_endpgm")
+}
+
+/// Identify dead prolog vertex fetch-shader `s_swappc_b64 s[dst:dst+1], s[src:src+1]`
+/// instructions in entry block 0 that may be safely patched to `s_nop 0`.
+///
+/// Returns an empty vector (failing closed) unless ALL soundness invariants hold:
+/// 1. `stage == ShaderStage::Vertex`, entry block 0 exists with no predecessors
+///    (not a loop header, no block exit targets block 0), and no `s_swappc_b64`
+///    appears in any non-entry block or after a control-flow instruction.
+/// 2. Each candidate instruction is decoded at its exact byte offset in `decoded`
+///    as `s_swappc_b64` with `words.len() == 1` (4 bytes, no literal) and
+///    `[offset..offset+4]` in bounds of `isa_len`.
+/// 3. Source is an even-aligned entry-level general-purpose SGPR pair
+///    `s[src:src+1]` (`src % 2 == 0`, `src + 1 < FIRST_SPECIAL_SGPR`, present in
+///    `program.inputs`), disjoint from the destination pair, and neither `s[src]`
+///    nor `s[src+1]` has any other read anywhere in the program (instructions or
+///    `phi.args`).
+/// 4. Destination return-PC SGPR pair `s[dst:dst+1]` (all SSA values written by
+///    the instruction) has zero uses anywhere in the program (instructions or
+///    `phi.args`).
+fn collect_elidable_vs_prolog_swappcs(
+    program: &ir::Program,
+    decoded: &[gfx10::Instruction],
+    isa_len: usize,
+    stage: ShaderStage,
+) -> Vec<usize> {
+    if stage != ShaderStage::Vertex {
+        return Vec::new();
+    }
+    let Some(entry) = program.blocks.first() else {
+        return Vec::new();
+    };
+    if !entry.preds.is_empty()
+        || !entry.phis.is_empty()
+        || program
+            .blocks
+            .iter()
+            .any(|b| b.exit.successors().contains(&0))
+    {
+        return Vec::new();
+    }
+    // Fail closed if any `s_swappc_b64` appears outside the entry block.
+    if program.blocks[1..]
+        .iter()
+        .flat_map(|b| &b.insts)
+        .any(|inst| inst.name() == "s_swappc_b64")
+    {
+        return Vec::new();
+    }
+
+    let mut entry_sgprs: HashMap<Value, u8> = HashMap::new();
+    for &(reg, val) in &program.inputs {
+        if let Reg::S(c) = reg
+            && c < FIRST_SPECIAL_SGPR
+        {
+            entry_sgprs.insert(val, c);
+        }
+    }
+
+    // Count all SSA value uses across every instruction read and phi argument.
+    let mut use_counts: HashMap<Value, usize> = HashMap::new();
+    for block in &program.blocks {
+        for phi in &block.phis {
+            for &arg in &phi.args {
+                *use_counts.entry(arg).or_insert(0) += 1;
+            }
+        }
+        for inst in &block.insts {
+            for &(_, val) in &inst.reads {
+                *use_counts.entry(val).or_insert(0) += 1;
+            }
+        }
+    }
+
+    let mut decoded_by_off: HashMap<usize, &gfx10::Instruction> = HashMap::new();
+    for d in decoded {
+        decoded_by_off.insert(d.offset, d);
+    }
+
+    let mut elided = Vec::new();
+    let mut seen_offsets = HashSet::new();
+    let mut seen_control_flow = false;
+    for inst in &entry.insts {
+        let name = inst.name();
+        if name != "s_swappc_b64" {
+            if is_control_flow_name(name) {
+                seen_control_flow = true;
+            }
+            continue;
+        }
+        if seen_control_flow {
+            return Vec::new();
+        }
+        let off = inst.machine.offset;
+        if off % 4 != 0
+            || inst.machine.words.len() != 1
+            || off.checked_add(4).is_none_or(|end| end > isa_len)
+            || !seen_offsets.insert(off)
+        {
+            return Vec::new();
+        }
+        let Some(dec) = decoded_by_off.get(&off) else {
+            return Vec::new();
+        };
+        if dec.name() != Some("s_swappc_b64") || dec.words.len() != 1 {
+            return Vec::new();
+        }
+        let Fields::Sop {
+            dst:
+                Some(Operand::Scalar {
+                    code: dst,
+                    dwords: 2,
+                }),
+            src,
+            imm: None,
+        } = &inst.fields
+        else {
+            return Vec::new();
+        };
+        let [
+            Operand::Scalar {
+                code: src,
+                dwords: 2,
+            },
+        ] = src.as_slice()
+        else {
+            return Vec::new();
+        };
+        let (dst, src) = (*dst, *src);
+        if dst % 2 != 0
+            || src % 2 != 0
+            || dst.checked_add(1).is_none_or(|hi| hi >= FIRST_SPECIAL_SGPR)
+            || src.checked_add(1).is_none_or(|hi| hi >= FIRST_SPECIAL_SGPR)
+            || dst == src
+        {
+            return Vec::new();
+        }
+        if inst.reads.len() != 2 || inst.writes.len() != 2 {
+            return Vec::new();
+        }
+        let (Some(src_lo), Some(src_hi)) = (inst.read(Reg::S(src)), inst.read(Reg::S(src + 1)))
+        else {
+            return Vec::new();
+        };
+        if entry_sgprs.get(&src_lo) != Some(&src) || entry_sgprs.get(&src_hi) != Some(&(src + 1)) {
+            return Vec::new();
+        }
+        // Source entry SGPR pair must have zero other reads anywhere (including
+        // other `s_swappc_b64` instructions and `phi.args`).
+        if use_counts.get(&src_lo).copied().unwrap_or(0) != 1
+            || use_counts.get(&src_hi).copied().unwrap_or(0) != 1
+        {
+            return Vec::new();
+        }
+        // Destination return-PC pair must have zero uses anywhere in the program.
+        if inst.write(Reg::S(dst)).is_none() || inst.write(Reg::S(dst + 1)).is_none() {
+            return Vec::new();
+        }
+        if inst
+            .writes
+            .iter()
+            .any(|&(_, val)| use_counts.get(&val).copied().unwrap_or(0) != 0)
+        {
+            return Vec::new();
+        }
+        elided.push(off);
+    }
+
+    elided
+}
+
 /// Identify entry input VGPRs and user SGPRs (`s0..s105`) that are actually read
 /// as source operands before being overwritten. This avoids rejecting registers
 /// that appear in `program.inputs` solely as inactive-lane old values of a
@@ -1771,6 +1951,7 @@ fn derive_stage_inputs(
 fn collect_real_source_reads(
     program: &ir::Program,
     stage: ShaderStage,
+    elided_swappcs: &[usize],
 ) -> (BTreeSet<u8>, BTreeSet<u8>, Vec<usize>) {
     use std::collections::HashMap;
 
@@ -1853,6 +2034,9 @@ fn collect_real_source_reads(
             let name = inst.name();
             match &inst.fields {
                 Fields::Sop { dst, src, .. } => {
+                    if name == "s_swappc_b64" && elided_swappcs.contains(&inst.machine.offset) {
+                        continue;
+                    }
                     let is_prim_mask_m0_init = m0_only_for_vintrp
                         && name == "s_mov_b32"
                         && inst.machine.words.len() == 1
