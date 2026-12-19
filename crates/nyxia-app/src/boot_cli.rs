@@ -16,10 +16,12 @@ use anyhow::{Result, bail};
 use gantry_host::context::Context as GantryContext;
 use gantry_host::vkhost::VkHost;
 use gantry_host_api::HostGpu;
-use nyxia_d3d12::{D3D12RuntimeContext, FrameSink, PresentedFrame, d3d12_export_table};
+use nyxia_d3d12::{
+    D3D12RuntimeContext, FrameSink, PresentedFrame, SessionHostGpu, d3d12_export_table,
+};
 use nyxia_hle::{
-    BootOptions, ExportRegistry, KernelContext, LaunchPlan, LoadOptions, ModuleManager,
-    lookup_module_base_for_pc,
+    BootOptions, ExportRegistry, GuestEntryOutcome, KernelContext, LaunchPlan, LoadOptions,
+    ModuleManager, lookup_module_base_for_pc,
 };
 use nyxia_os::{HostClock, HostMemory, default_clock, default_memory};
 use nyxia_vfs::{SzvdReader, TitleVfs, VfsNodeKind, normalize_path};
@@ -413,10 +415,44 @@ fn append_thread_summary(out: &mut String, summary: &nyxia_hle::handles::ThreadS
     }
 }
 
+struct SessionHostShutdownGuard {
+    host: Option<Arc<SessionHostGpu>>,
+    quiesce: bool,
+}
+
+impl SessionHostShutdownGuard {
+    fn shutdown_now(&mut self, quiesce: bool) {
+        if let Some(host) = self.host.take() {
+            host.shutdown_quiesce(quiesce);
+        }
+    }
+}
+
+impl Drop for SessionHostShutdownGuard {
+    fn drop(&mut self) {
+        self.shutdown_now(self.quiesce);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn fault_exception_name(code: u32) -> &'static str {
+    match code {
+        nyxia_hle::EXCEPTION_ACCESS_VIOLATION => "EXCEPTION_ACCESS_VIOLATION",
+        nyxia_hle::EXCEPTION_ILLEGAL_INSTRUCTION => "EXCEPTION_ILLEGAL_INSTRUCTION",
+        nyxia_hle::EXCEPTION_INT_DIVIDE_BY_ZERO => "EXCEPTION_INT_DIVIDE_BY_ZERO",
+        nyxia_hle::EXCEPTION_PRIV_INSTRUCTION => "EXCEPTION_PRIV_INSTRUCTION",
+        nyxia_hle::EXCEPTION_STACK_OVERFLOW => "EXCEPTION_STACK_OVERFLOW",
+        nyxia_hle::EXCEPTION_BREAKPOINT => "EXCEPTION_BREAKPOINT",
+        nyxia_hle::EXCEPTION_SINGLE_STEP => "EXCEPTION_SINGLE_STEP",
+        _ => "UNKNOWN_EXCEPTION",
+    }
+}
+
 /// Structured facts collected alongside the human-readable boot-probe report.
 pub(crate) struct BootProbeFacts {
     status: BootProbeStatus,
     exit_code: Option<i32>,
+    fault_exception_code: Option<u32>,
     entry: String,
     gpu_runtime: GpuRuntimeKind,
     faults: BootFaultSummary,
@@ -500,6 +536,37 @@ fn run_boot_probe_with_facts_and_dump(
     dump_first_frame: Option<&Path>,
     dump_outcome: &mut FirstFrameDumpOutcome,
 ) -> Result<(String, BootProbeFacts)> {
+    run_boot_probe_with_facts_and_dump_inner(
+        path,
+        entry_override,
+        stage,
+        timeout_ms,
+        device,
+        validation,
+        trace_hle,
+        dump_first_frame,
+        dump_outcome,
+        #[cfg(test)]
+        None,
+        #[cfg(test)]
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_boot_probe_with_facts_and_dump_inner(
+    path: &Path,
+    entry_override: Option<&str>,
+    stage: BootStage,
+    timeout_ms: u64,
+    device: Option<usize>,
+    validation: bool,
+    trace_hle: bool,
+    dump_first_frame: Option<&Path>,
+    dump_outcome: &mut FirstFrameDumpOutcome,
+    #[cfg(test)] injected_host: Option<Arc<dyn HostGpu>>,
+    #[cfg(test)] injected_frame_sink: Option<Arc<FrameSink>>,
+) -> Result<(String, BootProbeFacts)> {
     if timeout_ms == 0 {
         bail!("--timeout-ms must be greater than 0");
     }
@@ -509,6 +576,7 @@ fn run_boot_probe_with_facts_and_dump(
     let _trace_guard = HleTraceStderrGuard::new(trace_hle);
     let status: BootProbeStatus;
     let mut exit_code: Option<i32> = None;
+    let mut fault_exception_code: Option<u32> = None;
     let mut gpu_runtime = if matches!(stage, BootStage::Map) {
         GpuRuntimeKind::SkippedMapStage
     } else {
@@ -538,27 +606,61 @@ fn run_boot_probe_with_facts_and_dump(
     let _kernel_guard = KernelContext::enter(&ctx);
 
     let mut gpu_note = String::new();
-    let d3d_ctx: Option<Arc<D3D12RuntimeContext>> =
-        if matches!(stage, BootStage::Init | BootStage::Entry) {
-            nyxia_d3d12::set_com_vtable_slot_wrapper(nyxia_hle::tls_bridge::wrap_host_thunk);
+    let (d3d_ctx, session_host): (
+        Option<Arc<D3D12RuntimeContext>>,
+        Option<Arc<SessionHostGpu>>,
+    ) = if matches!(stage, BootStage::Init | BootStage::Entry) {
+        nyxia_d3d12::set_com_vtable_slot_wrapper(nyxia_hle::tls_bridge::wrap_host_thunk);
+        #[cfg(test)]
+        if let Some(mock_host) = injected_host {
+            let frame_sink = injected_frame_sink.unwrap_or_else(|| Arc::new(FrameSink::new()));
+            let (runtime_ctx, session_host, adapter_name) =
+                build_runtime_with_session_host(&ctx, mock_host, frame_sink);
+            gpu_note = format!("GPU Runtime: Vulkan 1.3 ({adapter_name})\n");
+            gpu_runtime = GpuRuntimeKind::Vulkan13;
+            (Some(runtime_ctx), Some(session_host))
+        } else {
             let explicit_gpu = device.is_some() || validation;
             match init_d3d12_runtime(&ctx, device, validation) {
-                Ok((runtime_ctx, adapter_name)) => {
+                Ok((runtime_ctx, session_host, adapter_name)) => {
                     gpu_note = format!("GPU Runtime: Vulkan 1.3 ({adapter_name})\n");
                     gpu_runtime = GpuRuntimeKind::Vulkan13;
-                    Some(runtime_ctx)
+                    (Some(runtime_ctx), Some(session_host))
                 }
                 Err(err) if explicit_gpu => return Err(err),
                 Err(err) => {
                     gpu_note =
                         format!("GPU Runtime: CPU-only HLE mode (Vulkan unavailable: {err})\n");
                     gpu_runtime = GpuRuntimeKind::CpuOnlyHle;
-                    None
+                    (None, None)
                 }
             }
-        } else {
-            None
-        };
+        }
+        #[cfg(not(test))]
+        {
+            let explicit_gpu = device.is_some() || validation;
+            match init_d3d12_runtime(&ctx, device, validation) {
+                Ok((runtime_ctx, session_host, adapter_name)) => {
+                    gpu_note = format!("GPU Runtime: Vulkan 1.3 ({adapter_name})\n");
+                    gpu_runtime = GpuRuntimeKind::Vulkan13;
+                    (Some(runtime_ctx), Some(session_host))
+                }
+                Err(err) if explicit_gpu => return Err(err),
+                Err(err) => {
+                    gpu_note =
+                        format!("GPU Runtime: CPU-only HLE mode (Vulkan unavailable: {err})\n");
+                    gpu_runtime = GpuRuntimeKind::CpuOnlyHle;
+                    (None, None)
+                }
+            }
+        }
+    } else {
+        (None, None)
+    };
+    let mut session_host_guard = SessionHostShutdownGuard {
+        host: session_host,
+        quiesce: true,
+    };
     let frame_sink = d3d_ctx.as_ref().map(|c| Arc::clone(&c.frame_sink));
     let first_frame_dumper = match (frame_sink.as_ref(), dump_first_frame) {
         (Some(sink), Some(out_path)) => {
@@ -745,15 +847,24 @@ fn run_boot_probe_with_facts_and_dump(
                 out.push_str(&gpu_note);
                 let _ = writeln!(out, "Entry Executable: {entry_path}");
 
-                struct EntryWorkerResult {
-                    entry_va: usize,
-                    pdata_count: usize,
-                    exit_code: i32,
+                enum EntryWorkerOutcome {
+                    Exited {
+                        entry_va: usize,
+                        pdata_count: usize,
+                        exit_code: i32,
+                    },
+                    Faulted {
+                        entry_va: usize,
+                        pdata_count: usize,
+                        exception_code: u32,
+                        fault_rva: Option<usize>,
+                        thread_summary: nyxia_hle::handles::ThreadSummary,
+                    },
                 }
 
                 let (meta_tx, meta_rx) = std::sync::mpsc::channel::<(usize, usize)>();
                 let (tx, rx) =
-                    std::sync::mpsc::channel::<Result<EntryWorkerResult, anyhow::Error>>();
+                    std::sync::mpsc::channel::<Result<EntryWorkerOutcome, anyhow::Error>>();
                 let worker_ctx = Arc::clone(&ctx);
                 let worker_d3d = d3d_ctx.clone();
                 let worker_entry_path = entry_path.clone();
@@ -823,19 +934,51 @@ fn run_boot_probe_with_facts_and_dump(
 
                         let entry_base = entry_image.base() as u64;
                         // SAFETY: `entry_image` is mapped and its `AddressOfEntryPoint` is valid Win64 code.
-                        // `call_entry_u64` installs the `run_guest_entry` landing pad for `ExitProcess`
-                        // and passes `entry_base` in RCX per Win64 entry convention.
-                        let res = unsafe { entry_image.call_entry_u64(entry_base) }
-                            .map(|code| EntryWorkerResult {
-                                entry_va,
-                                pdata_count,
-                                exit_code: code as i32,
-                            })
-                            .map_err(|e| anyhow::anyhow!("guest entry invocation failed: {e}"));
-
-                        // SAFETY: `call_entry_u64` has returned on this thread; detach and unload all
-                        // modules on this same thread before `_tls_guard` drops.
-                        unsafe { worker_ctx.unload_modules() };
+                        // `call_entry_u64_catching_faults` installs the `run_guest_entry_catching_faults`
+                        // landing pad for `ExitProcess` and opt-in unhandled guest-fault recovery, and
+                        // passes `entry_base` in RCX per Win64 entry convention.
+                        let res = match unsafe { entry_image.call_entry_u64_catching_faults(entry_base) } {
+                            Ok(GuestEntryOutcome::Exited(code)) => {
+                                // SAFETY: `call_entry_u64_catching_faults` returned cleanly on this thread;
+                                // detach and unload all modules on this same thread before `_tls_guard` drops.
+                                unsafe { worker_ctx.unload_modules() };
+                                Ok(EntryWorkerOutcome::Exited {
+                                    entry_va,
+                                    pdata_count,
+                                    exit_code: code as i32,
+                                })
+                            }
+                            Ok(GuestEntryOutcome::Faulted {
+                                exception_code,
+                                rip,
+                            }) => {
+                                let fault_rva = lookup_module_base_for_pc(rip)
+                                    .map(|base| rip.saturating_sub(base));
+                                let thread_summary = worker_ctx.handles().try_thread_summary();
+                                let has_live_threads = thread_summary.table_contended
+                                    || thread_summary.running > 0
+                                    || thread_summary.suspended > 0
+                                    || thread_summary.unknown > 0
+                                    || thread_summary.created > thread_summary.exited as u64;
+                                if !has_live_threads {
+                                    // Never invoke `DllMain(DLL_PROCESS_DETACH)` or TLS detach callbacks
+                                    // after an unhandled guest fault; unregister `.pdata` and unmap safely.
+                                    worker_ctx.unload_without_detach();
+                                }
+                                Ok(EntryWorkerOutcome::Faulted {
+                                    entry_va,
+                                    pdata_count,
+                                    exception_code,
+                                    fault_rva,
+                                    thread_summary,
+                                })
+                            }
+                            Err(e) => {
+                                // SAFETY: Worker thread owns module lifecycle; clean up after invocation failure.
+                                unsafe { worker_ctx.unload_modules() };
+                                Err(anyhow::anyhow!("guest entry invocation failed: {e}"))
+                            }
+                        };
                         let _ = tx.send(res);
                     }) {
                     Ok(handle) => handle,
@@ -847,14 +990,65 @@ fn run_boot_probe_with_facts_and_dump(
                 #[cfg(test)]
                 let timeout_started = std::time::Instant::now();
                 match rx.recv_timeout(Duration::from_millis(timeout_ms)) {
-                    Ok(Ok(res)) => {
+                    Ok(Ok(EntryWorkerOutcome::Exited {
+                        entry_va,
+                        pdata_count,
+                        exit_code: code,
+                    })) => {
                         let _ = handle.join();
-                        let _ = writeln!(out, "Entry Point VA: 0x{:016X}", res.entry_va);
-                        let _ = writeln!(out, "Registered .pdata Entries: {}", res.pdata_count);
-                        let _ = writeln!(out, "Entry Exit Code: {}", res.exit_code);
+                        let _ = writeln!(out, "Entry Point VA: 0x{entry_va:016X}");
+                        let _ = writeln!(out, "Registered .pdata Entries: {pdata_count}");
+                        let _ = writeln!(out, "Entry Exit Code: {code}");
                         let _ = writeln!(out, "Status: EXITED");
                         status = BootProbeStatus::Exited;
-                        exit_code = Some(res.exit_code);
+                        exit_code = Some(code);
+                    }
+                    Ok(Ok(EntryWorkerOutcome::Faulted {
+                        entry_va,
+                        pdata_count,
+                        exception_code,
+                        fault_rva,
+                        thread_summary,
+                    })) => {
+                        let _ = handle.join();
+                        let _ = writeln!(out, "Entry Point VA: 0x{entry_va:016X}");
+                        let _ = writeln!(out, "Registered .pdata Entries: {pdata_count}");
+                        let name = fault_exception_name(exception_code);
+                        match fault_rva {
+                            Some(rva) => {
+                                let _ = writeln!(
+                                    out,
+                                    "Status: FAULTED (exception=0x{exception_code:08X} [{name}], rva=0x{rva:X})"
+                                );
+                            }
+                            None => {
+                                let _ = writeln!(
+                                    out,
+                                    "Status: FAULTED (exception=0x{exception_code:08X} [{name}])"
+                                );
+                            }
+                        }
+                        append_thread_summary(&mut out, &thread_summary);
+                        append_recent_hle_calls(&mut out);
+                        recent_calls_appended = true;
+                        status = BootProbeStatus::Faulted;
+                        exit_code = None;
+                        fault_exception_code = Some(exception_code);
+                        let has_live_threads = thread_summary.table_contended
+                            || thread_summary.running > 0
+                            || thread_summary.suspended > 0
+                            || thread_summary.unknown > 0
+                            || thread_summary.created > thread_summary.exited as u64;
+                        if has_live_threads {
+                            session_host_guard.shutdown_now(false);
+                            std::mem::forget(_d3d_guard);
+                            drop(_kernel_guard);
+                            std::mem::forget(ctx);
+                            dump_guard.finalize();
+                        } else {
+                            dump_guard.finalize();
+                            session_host_guard.shutdown_now(true);
+                        }
                     }
                     Ok(Err(err)) => {
                         let _ = handle.join();
@@ -875,6 +1069,7 @@ fn run_boot_probe_with_facts_and_dump(
                         // are not unmapped under the worker and teardown never blocks on
                         // process-global runtime locks.
                         // Do NOT call `ctx.unload_modules()` here: the live worker thread owns it.
+                        session_host_guard.shutdown_now(false);
                         std::mem::forget(_d3d_guard);
                         drop(_kernel_guard);
                         std::mem::forget(ctx);
@@ -929,6 +1124,7 @@ fn run_boot_probe_with_facts_and_dump(
     let facts = BootProbeFacts {
         status,
         exit_code,
+        fault_exception_code,
         entry: entry_path,
         gpu_runtime,
         faults,
@@ -942,9 +1138,25 @@ pub(crate) fn run_boot_probe_cli<W: std::io::Write>(
     opts: &BootProbeCliOptions<'_>,
     out: &mut W,
 ) -> Result<()> {
+    run_boot_probe_cli_inner(
+        opts,
+        out,
+        #[cfg(test)]
+        None,
+        #[cfg(test)]
+        None,
+    )
+}
+
+fn run_boot_probe_cli_inner<W: std::io::Write>(
+    opts: &BootProbeCliOptions<'_>,
+    out: &mut W,
+    #[cfg(test)] injected_host: Option<Arc<dyn HostGpu>>,
+    #[cfg(test)] injected_frame_sink: Option<Arc<FrameSink>>,
+) -> Result<()> {
     let started = std::time::Instant::now();
     let mut dump_outcome = FirstFrameDumpOutcome::default();
-    match run_boot_probe_with_facts_and_dump(
+    match run_boot_probe_with_facts_and_dump_inner(
         opts.path,
         opts.entry,
         opts.stage,
@@ -954,6 +1166,10 @@ pub(crate) fn run_boot_probe_cli<W: std::io::Write>(
         opts.trace_hle,
         opts.dump_first_frame,
         &mut dump_outcome,
+        #[cfg(test)]
+        injected_host,
+        #[cfg(test)]
+        injected_frame_sink,
     ) {
         Ok((report, facts)) => {
             let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -988,6 +1204,10 @@ pub(crate) fn run_boot_probe_cli<W: std::io::Write>(
             }
             let rendered = render_boot_probe_stdout(&report, &summary, opts.verbosity);
             crate::write_report_and_flush(&mut *out, &rendered)?;
+            if facts.status == BootProbeStatus::Faulted {
+                let code = facts.fault_exception_code.unwrap_or(0);
+                bail!("guest faulted during boot-probe entry (exception=0x{code:08X})");
+            }
             Ok(())
         }
         Err(err) => {
@@ -1036,28 +1256,41 @@ fn build_boot_d3d12_context(
     crate::runtime::build_d3d12_runtime_context(host, frame_sink, event_signaler, kernel)
 }
 
-fn init_d3d12_runtime(
+fn build_runtime_with_session_host(
     kernel: &Arc<KernelContext>,
-    device: Option<usize>,
-    validation: bool,
-) -> Result<(Arc<D3D12RuntimeContext>, String)> {
-    let vk_ctx = GantryContext::new(validation, device, None)
-        .map_err(|e| anyhow::anyhow!("Vulkan 1.3 initialization failed: {e}"))?;
-    let host: Arc<dyn HostGpu> = Arc::new(
-        VkHost::new(vk_ctx).map_err(|e| anyhow::anyhow!("Gantry VkHost creation failed: {e}"))?,
-    );
-    let adapter_name = host.adapter_info().name.clone();
+    raw_host: Arc<dyn HostGpu>,
+    frame_sink: Arc<FrameSink>,
+) -> (Arc<D3D12RuntimeContext>, Arc<SessionHostGpu>, String) {
+    let session_host = Arc::new(SessionHostGpu::new(raw_host));
+    let adapter_name = session_host.adapter_info().name.clone();
     let kernel_for_events = Arc::clone(kernel);
     let event_signaler = Arc::new(move |handle_val: u64| {
         let _ = kernel_for_events.set_event(handle_val);
     });
     let d3d_ctx = build_boot_d3d12_context(
-        host,
-        Arc::new(FrameSink::new()),
+        Arc::clone(&session_host) as Arc<dyn HostGpu>,
+        frame_sink,
         Some(event_signaler),
         kernel,
     );
-    Ok((d3d_ctx, adapter_name))
+    (d3d_ctx, session_host, adapter_name)
+}
+
+fn init_d3d12_runtime(
+    kernel: &Arc<KernelContext>,
+    device: Option<usize>,
+    validation: bool,
+) -> Result<(Arc<D3D12RuntimeContext>, Arc<SessionHostGpu>, String)> {
+    let vk_ctx = GantryContext::new(validation, device, None)
+        .map_err(|e| anyhow::anyhow!("Vulkan 1.3 initialization failed: {e}"))?;
+    let host: Arc<dyn HostGpu> = Arc::new(
+        VkHost::new(vk_ctx).map_err(|e| anyhow::anyhow!("Gantry VkHost creation failed: {e}"))?,
+    );
+    Ok(build_runtime_with_session_host(
+        kernel,
+        host,
+        Arc::new(FrameSink::new()),
+    ))
 }
 
 /// Format a [`LaunchPlan`] into a structured human-readable report.
@@ -3794,6 +4027,459 @@ mod tests {
 
         assert!(elapsed < Duration::from_secs(1), "slow drop: {elapsed:?}");
         assert!(!out_path.exists());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    fn boot_probe_entry_guest_int3_recovers_tears_down_host_writes_summary_and_dumps_first_frame() {
+        use gantry_host_api::command::{
+            Barrier, BufferCopy, BufferTextureCopy, CommandListKind, DescriptorTable, DispatchArgs,
+            DrawArgs, DrawIndexedArgs, IndexBufferView, RenderPassDesc, RootConstants,
+            RootDescriptor, ScissorRect, SubmitDesc, TextureCopy, VertexBufferView, Viewport,
+        };
+        use gantry_host_api::descriptor::{
+            Descriptor, DescriptorCopy, DescriptorHeapDesc, DescriptorRange,
+        };
+        use gantry_host_api::device::{AdapterInfo, Api, DeviceInfo, Features};
+        use gantry_host_api::pipeline::{
+            ComputePipelineDesc, GraphicsPipelineDesc, RootSignatureDesc,
+        };
+        use gantry_host_api::resource::{
+            BufferDesc, GpuAddress, MappedRange, TextureDesc, TextureViewDesc,
+        };
+        use gantry_host_api::swapchain::{
+            AcquiredImage, PresentResult, SwapchainDesc, SwapchainInfo,
+        };
+        use gantry_host_api::{
+            BufferId, CommandListId, ComputePipelineId, DescriptorHeapId, FenceId, GpuError,
+            GpuResult, GraphicsPipelineId, RootSignatureId, SwapchainId, TextureId, TextureViewId,
+        };
+
+        struct MockBootHost {
+            adapter: AdapterInfo,
+            features: Features,
+            device_info: DeviceInfo,
+            wait_idle_calls: Arc<std::sync::atomic::AtomicUsize>,
+            dropped: Arc<AtomicBool>,
+        }
+
+        impl Drop for MockBootHost {
+            fn drop(&mut self) {
+                self.dropped.store(true, Ordering::Release);
+            }
+        }
+
+        impl HostGpu for MockBootHost {
+            fn adapter_info(&self) -> &AdapterInfo {
+                &self.adapter
+            }
+            fn device_info(&self) -> DeviceInfo {
+                self.device_info
+            }
+            fn features(&self) -> &Features {
+                &self.features
+            }
+            fn create_buffer(&self, _desc: &BufferDesc) -> GpuResult<BufferId> {
+                Ok(BufferId::new(1, 0))
+            }
+            fn destroy_buffer(&self, _buffer: BufferId) {}
+            fn buffer_desc(&self, _buffer: BufferId) -> GpuResult<BufferDesc> {
+                Err(GpuError::InvalidHandle)
+            }
+            fn buffer_address(&self, _buffer: BufferId) -> GpuResult<GpuAddress> {
+                Ok(0x1000)
+            }
+            fn map_buffer(
+                &self,
+                _buffer: BufferId,
+                _offset: u64,
+                _size: u64,
+            ) -> GpuResult<MappedRange<'_>> {
+                Err(GpuError::Unsupported("mock"))
+            }
+            fn unmap_buffer(&self, _range: MappedRange<'_>) {}
+            fn create_texture(&self, _desc: &TextureDesc) -> GpuResult<TextureId> {
+                Ok(TextureId::new(1, 0))
+            }
+            fn destroy_texture(&self, _texture: TextureId) {}
+            fn texture_desc(&self, _texture: TextureId) -> GpuResult<TextureDesc> {
+                Err(GpuError::InvalidHandle)
+            }
+            fn create_texture_view(&self, _desc: &TextureViewDesc) -> GpuResult<TextureViewId> {
+                Ok(TextureViewId::new(1, 0))
+            }
+            fn destroy_texture_view(&self, _view: TextureViewId) {}
+            fn create_descriptor_heap(
+                &self,
+                _desc: &DescriptorHeapDesc,
+            ) -> GpuResult<DescriptorHeapId> {
+                Ok(DescriptorHeapId::new(1, 0))
+            }
+            fn destroy_descriptor_heap(&self, _heap: DescriptorHeapId) {}
+            fn write_descriptors(
+                &self,
+                _heap: DescriptorHeapId,
+                _first: u32,
+                _descriptors: &[Descriptor],
+            ) -> GpuResult<()> {
+                Ok(())
+            }
+            fn copy_descriptors(&self, _copies: &[DescriptorCopy]) -> GpuResult<()> {
+                Ok(())
+            }
+            fn descriptors_written(&self, _range: DescriptorRange) {}
+            fn create_root_signature(
+                &self,
+                _desc: &RootSignatureDesc<'_>,
+            ) -> GpuResult<RootSignatureId> {
+                Ok(RootSignatureId::new(1, 0))
+            }
+            fn destroy_root_signature(&self, _signature: RootSignatureId) {}
+            fn create_graphics_pipeline(
+                &self,
+                _desc: &GraphicsPipelineDesc<'_>,
+            ) -> GpuResult<GraphicsPipelineId> {
+                Ok(GraphicsPipelineId::new(1, 0))
+            }
+            fn destroy_graphics_pipeline(&self, _pipeline: GraphicsPipelineId) {}
+            fn create_compute_pipeline(
+                &self,
+                _desc: &ComputePipelineDesc<'_>,
+            ) -> GpuResult<ComputePipelineId> {
+                Ok(ComputePipelineId::new(1, 0))
+            }
+            fn destroy_compute_pipeline(&self, _pipeline: ComputePipelineId) {}
+            fn create_command_list(&self, _kind: CommandListKind) -> GpuResult<CommandListId> {
+                Ok(CommandListId::new(1, 0))
+            }
+            fn destroy_command_list(&self, _list: CommandListId) {}
+            fn begin_command_list(&self, _list: CommandListId) -> GpuResult<()> {
+                Ok(())
+            }
+            fn end_command_list(&self, _list: CommandListId) -> GpuResult<()> {
+                Ok(())
+            }
+            fn reset_command_list(&self, _list: CommandListId) -> GpuResult<()> {
+                Ok(())
+            }
+            fn barriers(&self, _list: CommandListId, _barriers: &[Barrier]) -> GpuResult<()> {
+                Ok(())
+            }
+            fn copy_buffer(&self, _list: CommandListId, _copy: &BufferCopy) -> GpuResult<()> {
+                Ok(())
+            }
+            fn copy_texture(&self, _list: CommandListId, _copy: &TextureCopy) -> GpuResult<()> {
+                Ok(())
+            }
+            fn copy_buffer_to_texture(
+                &self,
+                _list: CommandListId,
+                _copy: &BufferTextureCopy,
+            ) -> GpuResult<()> {
+                Ok(())
+            }
+            fn copy_texture_to_buffer(
+                &self,
+                _list: CommandListId,
+                _copy: &BufferTextureCopy,
+            ) -> GpuResult<()> {
+                Ok(())
+            }
+            fn clear_render_target(
+                &self,
+                _list: CommandListId,
+                _view: TextureViewId,
+                _color: [f32; 4],
+            ) -> GpuResult<()> {
+                Ok(())
+            }
+            fn clear_depth_stencil(
+                &self,
+                _list: CommandListId,
+                _view: TextureViewId,
+                _depth: f32,
+                _stencil: u8,
+            ) -> GpuResult<()> {
+                Ok(())
+            }
+            fn begin_render_pass(
+                &self,
+                _list: CommandListId,
+                _desc: &RenderPassDesc<'_>,
+            ) -> GpuResult<()> {
+                Ok(())
+            }
+            fn end_render_pass(&self, _list: CommandListId) -> GpuResult<()> {
+                Ok(())
+            }
+            fn set_viewports(
+                &self,
+                _list: CommandListId,
+                _viewports: &[Viewport],
+            ) -> GpuResult<()> {
+                Ok(())
+            }
+            fn set_scissors(
+                &self,
+                _list: CommandListId,
+                _scissors: &[ScissorRect],
+            ) -> GpuResult<()> {
+                Ok(())
+            }
+            fn bind_graphics_pipeline(
+                &self,
+                _list: CommandListId,
+                _pipeline: GraphicsPipelineId,
+            ) -> GpuResult<()> {
+                Ok(())
+            }
+            fn bind_compute_pipeline(
+                &self,
+                _list: CommandListId,
+                _pipeline: ComputePipelineId,
+            ) -> GpuResult<()> {
+                Ok(())
+            }
+            fn set_root_constants(
+                &self,
+                _list: CommandListId,
+                _constants: RootConstants<'_>,
+            ) -> GpuResult<()> {
+                Ok(())
+            }
+            fn set_root_descriptor(
+                &self,
+                _list: CommandListId,
+                _descriptor: RootDescriptor,
+            ) -> GpuResult<()> {
+                Ok(())
+            }
+            fn set_descriptor_table(
+                &self,
+                _list: CommandListId,
+                _table: DescriptorTable<'_>,
+            ) -> GpuResult<()> {
+                Ok(())
+            }
+            fn set_vertex_buffers(
+                &self,
+                _list: CommandListId,
+                _first_slot: u32,
+                _views: &[VertexBufferView],
+            ) -> GpuResult<()> {
+                Ok(())
+            }
+            fn set_index_buffer(
+                &self,
+                _list: CommandListId,
+                _view: IndexBufferView,
+            ) -> GpuResult<()> {
+                Ok(())
+            }
+            fn draw(&self, _list: CommandListId, _args: DrawArgs) -> GpuResult<()> {
+                Ok(())
+            }
+            fn draw_indexed(&self, _list: CommandListId, _args: DrawIndexedArgs) -> GpuResult<()> {
+                Ok(())
+            }
+            fn dispatch(&self, _list: CommandListId, _args: DispatchArgs) -> GpuResult<()> {
+                Ok(())
+            }
+            fn create_fence(&self, _initial_value: u64) -> GpuResult<FenceId> {
+                Ok(FenceId::new(1, 0))
+            }
+            fn destroy_fence(&self, _fence: FenceId) {}
+            fn fence_value(&self, _fence: FenceId) -> GpuResult<u64> {
+                Ok(0)
+            }
+            fn submit(&self, _desc: &SubmitDesc<'_>) -> GpuResult<()> {
+                Ok(())
+            }
+            fn wait_fence(
+                &self,
+                _fence: FenceId,
+                _value: u64,
+                _timeout_ns: Option<u64>,
+            ) -> GpuResult<()> {
+                Ok(())
+            }
+            fn wait_idle(&self) -> GpuResult<()> {
+                self.wait_idle_calls.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+            fn create_swapchain(&self, _desc: &SwapchainDesc) -> GpuResult<SwapchainId> {
+                Ok(SwapchainId::new(1, 0))
+            }
+            fn destroy_swapchain(&self, _swapchain: SwapchainId) {}
+            fn swapchain_info(&self, _swapchain: SwapchainId) -> GpuResult<SwapchainInfo> {
+                Err(GpuError::InvalidHandle)
+            }
+            fn acquire_next_image(
+                &self,
+                _swapchain: SwapchainId,
+                _timeout_ns: Option<u64>,
+            ) -> GpuResult<AcquiredImage> {
+                Err(GpuError::InvalidHandle)
+            }
+            fn present(
+                &self,
+                _swapchain: SwapchainId,
+                _image: AcquiredImage,
+            ) -> GpuResult<PresentResult> {
+                Ok(PresentResult {
+                    out_of_date: false,
+                    suboptimal: false,
+                })
+            }
+            fn resize_swapchain(
+                &self,
+                _swapchain: SwapchainId,
+                _width: u32,
+                _height: u32,
+            ) -> GpuResult<SwapchainInfo> {
+                Err(GpuError::InvalidHandle)
+            }
+        }
+
+        let _trace_lock = TRACE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        static DETACH_CALLED: AtomicBool = AtomicBool::new(false);
+        DETACH_CALLED.store(false, Ordering::SeqCst);
+
+        let tmp = std::env::temp_dir().join(format!(
+            "nyxia-boot-probe-fault-test-{}",
+            std::process::id()
+        ));
+        let src_dir = tmp.join("src");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&src_dir).unwrap();
+
+        // Companion DLL whose DllMain(DLL_PROCESS_DETACH) sets DETACH_CALLED.
+        let mut dll = build_synthetic_pe(true, &["probe_noop"], &[], &[], 0);
+        dll[0x98 + 24..0x98 + 32].copy_from_slice(&0x0000_0002_2010_0000u64.to_le_bytes());
+        let detach_ptr = (&raw const DETACH_CALLED) as u64;
+        let mut dll_code = Vec::new();
+        dll_code.extend_from_slice(&[0x85, 0xD2, 0x75, 0x0D, 0x48, 0xB8]);
+        dll_code.extend_from_slice(&detach_ptr.to_le_bytes());
+        dll_code.extend_from_slice(&[0xC6, 0x00, 0x01, 0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3]);
+        dll[0x200..0x200 + dll_code.len()].copy_from_slice(&dll_code);
+
+        // EXE that imports probe_dep.dll!probe_noop and KERNEL32.dll!GetModuleHandleW,
+        // calls GetModuleHandleW(NULL), and then executes INT 3 (0xCC).
+        let mut exe = build_synthetic_pe(
+            false,
+            &[],
+            &[
+                ("probe_dep.dll", &["probe_noop"]),
+                ("KERNEL32.dll", &["GetModuleHandleW"]),
+            ],
+            &[],
+            1,
+        );
+        exe[0x98 + 24..0x98 + 32].copy_from_slice(&0x0000_0002_2000_0000u64.to_le_bytes());
+        let imp_dd_off = 0x98 + 112 + IMAGE_DIRECTORY_ENTRY_IMPORT * 8;
+        let desc_rva = u32::from_le_bytes(exe[imp_dd_off..imp_dd_off + 4].try_into().unwrap());
+        // Descriptor 1 (KERNEL32.dll) sits 20 bytes after descriptor 0 (probe_dep.dll).
+        let k32_desc_off = 0x400 + (desc_rva - 0x2000) as usize + 20;
+        let k32_iat_rva = u32::from_le_bytes(
+            exe[k32_desc_off + 16..k32_desc_off + 20]
+                .try_into()
+                .unwrap(),
+        );
+        let disp = (k32_iat_rva as i32) - 0x100C;
+        exe[0x200..0x208].copy_from_slice(&[0x48, 0x83, 0xEC, 0x28, 0x31, 0xC9, 0xFF, 0x15]);
+        exe[0x208..0x20C].copy_from_slice(&disp.to_le_bytes());
+        // Restore rsp before INT 3 so Win64 leaf-unwind reaches the Rust landing pad cleanly.
+        exe[0x20C..0x210].copy_from_slice(&[0x48, 0x83, 0xC4, 0x28]);
+        exe[0x210] = 0xCC; // int 3
+
+        std::fs::write(src_dir.join("probe_dep.dll"), &dll).unwrap();
+        std::fs::write(src_dir.join("fault_app.exe"), &exe).unwrap();
+        let szvd_path = tmp.join("fault_probe.szvd");
+        SzvdWriter::pack_dir(&src_dir, &szvd_path, SzvdOptions::default()).unwrap();
+
+        let summary_path = tmp.join("fault_summary.json");
+        let dump_path = tmp.join("frame0.png");
+
+        let wait_idle_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let dropped = Arc::new(AtomicBool::new(false));
+        let mock_host: Arc<dyn HostGpu> = Arc::new(MockBootHost {
+            adapter: AdapterInfo::new("Synthetic Fault Test Adapter", 0x1002, 0x73DF, Api::Vulkan),
+            features: Features::default(),
+            device_info: DeviceInfo {
+                api_version: (1, 3),
+                driver_version: (1, 0),
+                unified_memory: false,
+                memory_budget: 1024 * 1024,
+            },
+            wait_idle_calls: Arc::clone(&wait_idle_calls),
+            dropped: Arc::clone(&dropped),
+        });
+
+        let frame_sink = Arc::new(FrameSink::new());
+        frame_sink.enable_first_frame_capture();
+        frame_sink.publish(PresentedFrame {
+            width: 2,
+            height: 2,
+            rgba8: vec![
+                255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255,
+            ],
+            frame_index: 0,
+            elapsed_ms: 1.0,
+        });
+
+        let opts = BootProbeCliOptions {
+            path: &szvd_path,
+            entry: Some("fault_app.exe"),
+            stage: BootStage::Entry,
+            timeout_ms: 2000,
+            device: None,
+            validation: false,
+            trace_hle: true,
+            verbosity: BootVerbosity::Normal,
+            summary_json: Some(&summary_path),
+            d3d12_trace_enabled: false,
+            dump_first_frame: Some(&dump_path),
+        };
+        let mut captured = Vec::<u8>::new();
+        let err = run_boot_probe_cli_inner(&opts, &mut captured, Some(mock_host), Some(frame_sink))
+            .expect_err("FAULTED boot probe must return non-zero CLI error");
+        assert!(err.to_string().contains("0x80000003"), "{err:#}");
+
+        let report = String::from_utf8(captured).unwrap();
+        assert!(report.contains("Status: FAULTED"), "{report}");
+        assert!(report.contains("EXCEPTION_BREAKPOINT"), "{report}");
+        assert!(report.contains("0x80000003"), "{report}");
+        assert!(report.contains("Recent HLE Calls:"), "{report}");
+        assert!(report.contains("GetModuleHandleW("), "{report}");
+        assert!(report.contains("Thread Summary:"), "{report}");
+        assert!(report.contains("First Frame Dump: SAVED"), "{report}");
+
+        let raw_json = std::fs::read_to_string(&summary_path).unwrap();
+        let summary: serde_json::Value = serde_json::from_str(&raw_json).unwrap();
+        assert_eq!(summary["schema_version"], 1);
+        assert_eq!(summary["stage"], "entry");
+        assert_eq!(summary["status"], "FAULTED");
+        assert!(summary["exit_code"].is_null());
+        assert_eq!(summary["entry"], "fault_app.exe");
+        assert!(summary["faults"]["guest_faults"].as_u64().unwrap() >= 1);
+        assert!(summary["faults"]["guest_breakpoints"].as_u64().unwrap() >= 1);
+        assert!(summary["frames_presented"].as_u64().unwrap() >= 1);
+        assert_eq!(summary["first_frame_dumped"], true);
+        assert_eq!(summary["first_frame_dimensions"], serde_json::json!([2, 2]));
+        assert!(!raw_json.contains(&tmp.to_string_lossy().to_string()));
+        assert!(!raw_json.contains("0x0000"));
+
+        let png_bytes = std::fs::read(&dump_path).unwrap();
+        let decoded = image::load_from_memory_with_format(&png_bytes, image::ImageFormat::Png)
+            .expect("valid PNG")
+            .to_rgba8();
+        assert_eq!(decoded.dimensions(), (2, 2));
+
+        assert!(!DETACH_CALLED.load(Ordering::SeqCst));
+        assert_eq!(wait_idle_calls.load(Ordering::Relaxed), 1);
+        assert!(dropped.load(Ordering::Acquire));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
