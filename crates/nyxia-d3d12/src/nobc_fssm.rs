@@ -137,8 +137,20 @@ const FSSM_HDR_WINDOW_START: usize = 0xC0;
 /// Inclusive offset of the final dword in the `fssm_hdr_diag` window (`0xC0..0x104`).
 const FSSM_HDR_WINDOW_END_INCLUSIVE: usize = 0x100;
 
+/// Start offset of the extended `FSSM` header dword window (`0x100..0x130`).
+const FSSM_HDR_EXT_WINDOW_START: usize = 0x100;
+
+/// Exclusive end offset of the extended `FSSM` header dword window (`0x100..0x130`).
+const FSSM_HDR_EXT_WINDOW_END: usize = 0x130;
+
+/// Offset of the `FSSM` Table 1 entry count field (`u32` LE).
+const FSSM_T1_COUNT_OFFSET: usize = 0xF8;
+
+/// Maximum number of sample dwords read from Table 1 starting at `code_end`.
+const FSSM_T1_SAMPLE_MAX_DWORDS: usize = 10;
+
 /// Maximum number of sample dwords read at `user_data_off` in `fssm_hdr_diag`.
-const FSSM_UD_SAMPLE_MAX_DWORDS: usize = 10;
+const FSSM_UD_SAMPLE_MAX_DWORDS: usize = 20;
 
 /// Structural `FSSM` header metadata formatted by `NYXIA_TRACE_D3D12` diagnostics.
 ///
@@ -535,6 +547,105 @@ pub fn collect_uncovered_sgpr_insts_from_isa(
     Ok(collect_uncovered_sgpr_insts(&program, uncovered))
 }
 
+struct FssmExtDiag {
+    hdr_100_130: String,
+    t1_cnt: u32,
+    t1_sample: String,
+    valid_code_range: bool,
+}
+
+fn format_bounded_dword_window(raw: &[u8], start: usize, end_limit: usize) -> String {
+    let mut out = String::new();
+    let mut off = start;
+    while let Some(next) = off.checked_add(4) {
+        if next > end_limit {
+            break;
+        }
+        if !out.is_empty() {
+            out.push(',');
+        }
+        let _ = write!(out, "0x{:08x}", read_u32_le(raw, off));
+        off = next;
+    }
+    out
+}
+
+/// Returns `true` only when `[hdr.code_off, hdr.code_end)` is strictly in bounds
+/// of `raw`, non-empty, starts at or after the `0xF0` minimum header, and matches
+/// the raw header's `code_off` (`+0xC0`), `code_size` (`+0xC8`), and `code_end` (`+0xE8`).
+fn is_code_range_consistent(hdr: FssmDiagHeader, raw: &[u8]) -> bool {
+    if hdr.code_off < FSSM_MIN_HEADER_BYTES
+        || hdr.code_end <= hdr.code_off
+        || hdr.code_end > raw.len()
+        || raw.len() < FSSM_MIN_HEADER_BYTES
+    {
+        return false;
+    }
+    let raw_code_off = read_u32_le(raw, 0xC0) as usize;
+    let raw_code_size = read_u32_le(raw, 0xC8) as usize;
+    let raw_code_end = read_u32_le(raw, 0xE8) as usize;
+    raw_code_off == hdr.code_off
+        && raw_code_end == hdr.code_end
+        && hdr.code_off.checked_add(raw_code_size) == Some(hdr.code_end)
+}
+
+fn read_fssm_t1_count(hdr: FssmDiagHeader, raw: &[u8]) -> u32 {
+    if raw.len().min(hdr.code_off) >= FSSM_T1_COUNT_OFFSET + 4 {
+        read_u32_le(raw, FSSM_T1_COUNT_OFFSET)
+    } else {
+        0
+    }
+}
+
+fn extract_fssm_ext_diag(hdr: FssmDiagHeader, raw: &[u8]) -> FssmExtDiag {
+    let hdr_100_130_limit = raw.len().min(hdr.code_off).min(FSSM_HDR_EXT_WINDOW_END);
+    let hdr_100_130 =
+        format_bounded_dword_window(raw, FSSM_HDR_EXT_WINDOW_START, hdr_100_130_limit);
+
+    let t1_cnt = read_fssm_t1_count(hdr, raw);
+    let valid_code_range = is_code_range_consistent(hdr, raw);
+
+    let mut t1_sample = String::new();
+    if t1_cnt > 0 && valid_code_range {
+        let t1_bytes = (t1_cnt as usize).saturating_mul(FSSM_USER_DATA_ENTRY_BYTES);
+        let t1_byte_end = hdr.code_end.saturating_add(t1_bytes);
+        let ud_off_cap = match hdr.user_data_off {
+            Some(ud_off)
+                if ud_off != FSSM_NO_USER_DATA_OFFSET && (ud_off as usize) >= hdr.code_end =>
+            {
+                ud_off as usize
+            }
+            _ => raw.len(),
+        };
+        let t1_limit = raw.len().min(t1_byte_end).min(ud_off_cap);
+        for i in 0..FSSM_T1_SAMPLE_MAX_DWORDS {
+            let Some(pos) = hdr.code_end.checked_add(i * 4) else {
+                break;
+            };
+            let Some(end) = pos.checked_add(4) else {
+                break;
+            };
+            if end > t1_limit {
+                break;
+            }
+            if pos < hdr.code_end && end > hdr.code_off {
+                break;
+            }
+            if !t1_sample.is_empty() {
+                t1_sample.push(',');
+            }
+            let _ = write!(t1_sample, "0x{:08x}", read_u32_le(raw, pos));
+        }
+    }
+
+    FssmExtDiag {
+        hdr_100_130,
+        t1_cnt,
+        t1_sample,
+        valid_code_range,
+    }
+}
+
 /// Format a single-line, privacy-safe `fssm_sgpr_diag` trace record.
 #[must_use]
 #[allow(clippy::too_many_arguments)]
@@ -547,13 +658,15 @@ pub fn format_fssm_sgpr_diag(
     root_sig: Option<&NyrsRootSignature>,
     insts: &[String],
     hdr: FssmDiagHeader,
+    raw: &[u8],
 ) -> String {
     let read_vec: Vec<u8> = read.iter().copied().collect();
     let mut ud_off = String::new();
     write_opt_hex(&mut ud_off, hdr.user_data_off);
     let insts_slice = &insts[..insts.len().min(MAX_FSSM_DIAG_INSTS)];
+    let ext = extract_fssm_ext_diag(hdr, raw);
     format!(
-        "[nyxia-d3d12] fssm_sgpr_diag stage={} reason={} uncovered=[{}] read=[{}] ud=[{}] rs={} insts=[{}] hdr={{sec={},code_off=0x{:x},ud_off={},ud_cnt={}}}",
+        "[nyxia-d3d12] fssm_sgpr_diag stage={} reason={} uncovered=[{}] read=[{}] ud=[{}] rs={} insts=[{}] hdr={{sec={},code_off=0x{:x},ud_off={},ud_cnt={}}} hdr_100_130=[{}] t1_cnt={} t1_sample=[{}]",
         stage_label(Some(stage)),
         reason,
         format_sgpr_list(uncovered),
@@ -565,6 +678,9 @@ pub fn format_fssm_sgpr_diag(
         hdr.code_off,
         ud_off,
         hdr.user_data_count,
+        ext.hdr_100_130,
+        ext.t1_cnt,
+        ext.t1_sample,
     )
 }
 
@@ -579,24 +695,12 @@ pub fn format_fssm_hdr_diag(
     let mut ud_off_str = String::new();
     write_opt_hex(&mut ud_off_str, hdr.user_data_off);
 
-    let mut hdr_words = String::new();
-    if hdr.code_off >= FSSM_HDR_WINDOW_START {
-        let hdr_limit = raw
-            .len()
-            .min(hdr.code_off)
-            .min(FSSM_HDR_WINDOW_END_INCLUSIVE + 4);
-        let mut off = FSSM_HDR_WINDOW_START;
-        while let Some(end) = off.checked_add(4) {
-            if end > hdr_limit {
-                break;
-            }
-            if !hdr_words.is_empty() {
-                hdr_words.push(',');
-            }
-            let _ = write!(hdr_words, "0x{:08x}", read_u32_le(raw, off));
-            off = end;
-        }
-    }
+    let hdr_limit = raw
+        .len()
+        .min(hdr.code_off)
+        .min(FSSM_HDR_WINDOW_END_INCLUSIVE + 4);
+    let hdr_words = format_bounded_dword_window(raw, FSSM_HDR_WINDOW_START, hdr_limit);
+    let ext = extract_fssm_ext_diag(hdr, raw);
 
     let mut ud_sample = String::new();
     if hdr.user_data_count > 0
@@ -604,12 +708,14 @@ pub fn format_fssm_hdr_diag(
         && ud_off != FSSM_NO_USER_DATA_OFFSET
     {
         let isa_start = hdr.code_off;
-        let isa_end = if hdr.code_end > hdr.code_off {
+        let isa_end = if ext.valid_code_range {
             hdr.code_end
         } else {
             raw.len()
         };
         let base = ud_off as usize;
+        let ud_bytes = (hdr.user_data_count as usize).saturating_mul(FSSM_USER_DATA_ENTRY_BYTES);
+        let ud_limit = raw.len().min(base.saturating_add(ud_bytes));
         for i in 0..FSSM_UD_SAMPLE_MAX_DWORDS {
             let Some(pos) = base.checked_add(i * 4) else {
                 break;
@@ -617,7 +723,7 @@ pub fn format_fssm_hdr_diag(
             let Some(end) = pos.checked_add(4) else {
                 break;
             };
-            if end > raw.len() {
+            if end > ud_limit {
                 break;
             }
             if pos < isa_end && end > isa_start {
@@ -631,7 +737,7 @@ pub fn format_fssm_hdr_diag(
     }
 
     format!(
-        "[nyxia-d3d12] fssm_hdr_diag stage={} reason={} hdr={{sec={},code_off=0x{:x},code_end=0x{:x},ud_off={},ud_cnt={}}} hdr_c0_104=[{}] ud_sample=[{}]",
+        "[nyxia-d3d12] fssm_hdr_diag stage={} reason={} hdr={{sec={},code_off=0x{:x},code_end=0x{:x},ud_off={},ud_cnt={}}} hdr_c0_104=[{}] hdr_100_130=[{}] t1_cnt={} t1_sample=[{}] ud_sample=[{}]",
         stage_label(stage),
         reason,
         hdr.section_count,
@@ -640,6 +746,9 @@ pub fn format_fssm_hdr_diag(
         ud_off_str,
         hdr.user_data_count,
         hdr_words,
+        ext.hdr_100_130,
+        ext.t1_cnt,
+        ext.t1_sample,
         ud_sample,
     )
 }
@@ -686,6 +795,7 @@ fn maybe_emit_fssm_sgpr_diag(
             root_sig,
             &insts,
             hdr,
+            &ctx.unpacked.raw,
         )
     );
 }
@@ -2021,5 +2131,61 @@ mod tests {
         }
         let insts = collect_uncovered_sgpr_insts_from_isa(&isa, &[0]).expect("decode phi cfg");
         assert_eq!(insts, vec!["s_add_u32(s0)".to_string()]);
+    }
+
+    #[test]
+    fn extract_fssm_ext_diag_enforces_isa_exclusion_and_bounds() {
+        let code_off = 0x130usize;
+        let code_size = 0x08usize;
+        let code_end = code_off + code_size;
+        let t1_cnt = 3u32;
+        let ud_off = code_end + (t1_cnt as usize) * FSSM_USER_DATA_ENTRY_BYTES;
+        let mut raw = vec![0u8; ud_off + 20];
+        raw[0xC0..0xC4].copy_from_slice(&(code_off as u32).to_le_bytes());
+        raw[0xC8..0xCC].copy_from_slice(&(code_size as u32).to_le_bytes());
+        raw[0xE8..0xEC].copy_from_slice(&(code_end as u32).to_le_bytes());
+        raw[0xF0..0xF4].copy_from_slice(&(ud_off as u32).to_le_bytes());
+        raw[0xF8..0xFC].copy_from_slice(&t1_cnt.to_le_bytes());
+        raw[0xFC..0x100].copy_from_slice(&1u32.to_le_bytes());
+        for i in 0..12u32 {
+            let off = 0x100 + (i as usize) * 4;
+            raw[off..off + 4].copy_from_slice(&(0x2000 + i).to_le_bytes());
+        }
+        // ISA sentinel words inside [code_off, code_end).
+        raw[code_off..code_off + 4].copy_from_slice(&0xDEAD_C0DEu32.to_le_bytes());
+        raw[code_off + 4..code_end].copy_from_slice(&0xBADC_0DE0u32.to_le_bytes());
+        for i in 0..15u32 {
+            let off = code_end + (i as usize) * 4;
+            raw[off..off + 4].copy_from_slice(&(0x3000 + i).to_le_bytes());
+        }
+
+        let hdr = FssmDiagHeader::from_raw(&raw, 9, code_off, code_end);
+        let ext = extract_fssm_ext_diag(hdr, &raw);
+        assert!(ext.valid_code_range);
+        assert_eq!(ext.t1_cnt, 3);
+        let h_words: Vec<&str> = ext.hdr_100_130.split(',').collect();
+        assert_eq!(h_words.len(), 12);
+        assert_eq!(h_words[0], "0x00002000");
+        assert_eq!(h_words[11], "0x0000200b");
+        let t1_words: Vec<&str> = ext.t1_sample.split(',').collect();
+        assert_eq!(t1_words.len(), FSSM_T1_SAMPLE_MAX_DWORDS);
+        assert_eq!(t1_words[0], "0x00003000");
+        assert_eq!(t1_words[9], "0x00003009");
+        assert!(!ext.hdr_100_130.contains("0xdeadc0de"));
+        assert!(!ext.t1_sample.contains("0xdeadc0de"));
+
+        // Mismatched code_size suppresses t1_sample and invalidates code range.
+        let mut mismatch_raw = raw.clone();
+        mismatch_raw[0xC8..0xCC].copy_from_slice(&((code_size + 4) as u32).to_le_bytes());
+        let mismatch_ext = extract_fssm_ext_diag(hdr, &mismatch_raw);
+        assert!(!mismatch_ext.valid_code_range);
+        assert!(mismatch_ext.t1_sample.is_empty());
+
+        // code_off == 0x100 yields empty hdr_100_130 and excludes ISA at 0x100.
+        let hdr_100 = FssmDiagHeader::from_raw(&raw, 9, 0x100, 0x108);
+        let ext_100 = extract_fssm_ext_diag(hdr_100, &raw);
+        assert!(ext_100.hdr_100_130.is_empty());
+        assert!(!ext_100.valid_code_range);
+        assert!(ext_100.t1_sample.is_empty());
     }
 }
