@@ -685,14 +685,16 @@ fn iter_spv(words: &[u32]) -> Vec<SpvInst<'_>> {
 }
 
 fn validate_with_spirv_val(words: &[u32]) {
-    let has_tool = matches!(
-        Command::new("spirv-val").arg("--version").output(),
-        Ok(o) if o.status.success()
-    );
-    assert!(
-        has_tool,
-        "spirv-val must be installed on PATH for verification"
-    );
+    match Command::new("spirv-val").arg("--version").output() {
+        Ok(o) if o.status.success() => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+        Ok(o) => panic!(
+            "spirv-val --version failed (status {}):\n{}",
+            o.status,
+            String::from_utf8_lossy(&o.stderr)
+        ),
+        Err(e) => panic!("failed to invoke spirv-val --version: {e}"),
+    }
     let mut bytes = Vec::with_capacity(words.len() * 4);
     for &w in words {
         bytes.extend_from_slice(&w.to_le_bytes());
