@@ -700,19 +700,28 @@ impl CommandListState {
         Some(guard.segments.iter().map(|s| s.id).collect())
     }
 
-    /// Collect closed [`CommandListId`] segments for `ExecuteCommandLists`, returning whether
-    /// this command list had already been submitted since creation or its last `Reset`.
+    /// Collect closed [`CommandListId`] segments for `ExecuteCommandLists` together with
+    /// whether this command list had already been handed to `HostGpu::submit` since creation or
+    /// its last `Reset`.
+    ///
+    /// Does not mutate `submitted_since_reset`; callers must invoke [`Self::mark_submitted`]
+    /// only after the entire submission batch has been validated and is being submitted.
     pub fn collect_closed_segments_with_resubmit(&self) -> Option<(Vec<CommandListId>, bool)> {
-        let mut guard = self.recording.lock().unwrap_or_else(|p| p.into_inner());
+        let guard = self.recording.lock().unwrap_or_else(|p| p.into_inner());
         if !guard.closed {
             return None;
         }
-        let was_already_submitted = guard.submitted_since_reset;
-        guard.submitted_since_reset = true;
         Some((
             guard.segments.iter().map(|s| s.id).collect(),
-            was_already_submitted,
+            guard.submitted_since_reset,
         ))
+    }
+
+    /// Record that this command list has been handed to `HostGpu::submit` since creation or
+    /// its last `Reset`.
+    pub fn mark_submitted(&self) {
+        let mut guard = self.recording.lock().unwrap_or_else(|p| p.into_inner());
+        guard.submitted_since_reset = true;
     }
 
     /// Return a read-only snapshot of tracked Xbox extension slot 131/132 state.

@@ -1107,6 +1107,7 @@ unsafe extern "win64" fn queue_execute_command_lists(
     // SAFETY: Caller passes `num_command_lists` valid `ID3D12GraphicsCommandList` pointers.
     let slice = unsafe { std::slice::from_raw_parts(command_lists, num_command_lists as usize) };
     let mut ids = Vec::new();
+    let mut validated_lists: Vec<&ID3D12GraphicsCommandList> = Vec::with_capacity(slice.len());
     let mut any_resubmitted = false;
     for (idx, &ptr) in slice.iter().enumerate() {
         // SAFETY: Valid `ID3D12GraphicsCommandList` pointer.
@@ -1122,10 +1123,15 @@ unsafe extern "win64" fn queue_execute_command_lists(
             crate::trace::trace_queue_cmdlist_skipped("not_closed", idx as u32, num_command_lists);
             return;
         };
-        any_resubmitted |= resubmitted;
+        let dup_in_batch = validated_lists.iter().any(|prev| std::ptr::eq(*prev, cl));
+        any_resubmitted |= resubmitted || dup_in_batch;
+        validated_lists.push(cl);
         ids.extend(segs);
     }
     if !ids.is_empty() {
+        for cl in validated_lists {
+            cl.state.mark_submitted();
+        }
         crate::trace::record_command_list_submission();
         match obj.state.host.submit(&SubmitDesc::new(&ids)) {
             Ok(()) => {

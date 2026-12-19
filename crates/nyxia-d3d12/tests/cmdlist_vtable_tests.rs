@@ -1149,6 +1149,7 @@ struct TelemetryFaultHost {
     fail_create_cmdlist: AtomicBool,
     fail_begin_cmdlist: AtomicBool,
     fail_clear_rt: AtomicBool,
+    fail_submit: AtomicBool,
 }
 
 impl HostGpu for TelemetryFaultHost {
@@ -1394,6 +1395,9 @@ impl HostGpu for TelemetryFaultHost {
         self.inner.fence_value(fence)
     }
     fn submit(&self, desc: &SubmitDesc<'_>) -> GpuResult<()> {
+        if self.fail_submit.load(Ordering::Acquire) {
+            return Err(GpuError::Unsupported("synthetic submit failure"));
+        }
         self.inner.submit(desc)
     }
     fn wait_fence(&self, fence: FenceId, value: u64, timeout_ns: Option<u64>) -> GpuResult<()> {
@@ -1710,7 +1714,7 @@ fn collect_closed_segments_with_resubmit_tracks_first_repeat_and_reset() {
         .expect("closed command list");
     assert!(!compat_ids.is_empty());
 
-    // First submit marks the command list submitted and reports resubmitted=false.
+    // First collect is read-only and reports resubmitted=false until mark_submitted is called.
     let (first_ids, first_resubmit) = cl
         .state
         .collect_closed_segments_with_resubmit()
@@ -1718,7 +1722,16 @@ fn collect_closed_segments_with_resubmit_tracks_first_repeat_and_reset() {
     assert_eq!(first_ids, compat_ids);
     assert!(!first_resubmit);
 
-    // Repeat submits before Reset report resubmitted=true.
+    // Collecting again before mark_submitted still reports resubmitted=false.
+    let (unmarked_ids, unmarked_resubmit) = cl
+        .state
+        .collect_closed_segments_with_resubmit()
+        .expect("unmarked collect");
+    assert_eq!(unmarked_ids, first_ids);
+    assert!(!unmarked_resubmit);
+
+    // After mark_submitted, repeat submits before Reset report resubmitted=true.
+    cl.state.mark_submitted();
     let (second_ids, second_resubmit) = cl
         .state
         .collect_closed_segments_with_resubmit()
@@ -1894,7 +1907,7 @@ fn om_set_rt_and_clear_rejection_paths_preserve_state() {
     let zero = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: 0 };
     let unresolved = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: 0xDEAD_BEEF };
     let color = [0.1f32, 0.2, 0.3, 1.0];
-    let mut misaligned_buf = [0u8; 32];
+    let misaligned_buf = [0u8; 32];
     let misaligned_rtv =
         unsafe { misaligned_buf.as_ptr().add(1) } as *const D3D12_CPU_DESCRIPTOR_HANDLE;
 
@@ -2005,4 +2018,101 @@ fn om_set_rt_and_clear_rejection_paths_preserve_state() {
         release(dsv_heap);
         release(rtv_heap);
     }
+}
+
+const RESUBMIT_CHILD_ENV: &str = "NYXIA_RESUBMIT_CHILD_TEST";
+
+#[test]
+fn rejected_batch_child_does_not_mark_closed_list_submitted() {
+    if std::env::var_os(RESUBMIT_CHILD_ENV).is_none() {
+        return;
+    }
+    let host_impl = Arc::new(TelemetryFaultHost {
+        fail_submit: AtomicBool::new(true),
+        ..Default::default()
+    });
+    let host: Arc<dyn HostGpu> = host_impl.clone();
+    let tracker = Arc::new(nyxia_d3d12::resource::UploadTracker::default());
+    let queue_desc = nyxia_d3d12::types::D3D12_COMMAND_QUEUE_DESC {
+        ty: D3D12_COMMAND_LIST_TYPE_DIRECT,
+        priority: 0,
+        flags: 0,
+        node_mask: 0,
+    };
+    let queue = nyxia_d3d12::queue::new_command_queue(Arc::clone(&host), tracker, queue_desc);
+    let q_vt = unsafe { &*queue.vtbl };
+
+    let closed_cl = new_command_list(
+        Arc::clone(&host),
+        Arc::new(DescriptorRegistry::new()),
+        Arc::new(BufferAddressRegistry::default()),
+        D3D12_COMMAND_LIST_TYPE_DIRECT,
+        std::ptr::null_mut(),
+    )
+    .expect("closed list");
+    let open_cl = new_command_list(
+        Arc::clone(&host),
+        Arc::new(DescriptorRegistry::new()),
+        Arc::new(BufferAddressRegistry::default()),
+        D3D12_COMMAND_LIST_TYPE_DIRECT,
+        std::ptr::null_mut(),
+    )
+    .expect("open list");
+    let cl_vt = unsafe { &*closed_cl.vtbl };
+    assert_eq!(unsafe { (cl_vt.close)(closed_cl.as_void_ptr()) }, S_OK);
+
+    // Rejected batch [closed, open] must not mark `closed_cl` submitted or call host.submit.
+    let mixed = [closed_cl.as_void_ptr(), open_cl.as_void_ptr()];
+    unsafe { (q_vt.execute_command_lists)(queue.as_void_ptr(), 2, mixed.as_ptr()) };
+    assert_eq!(host_impl.inner.submissions(), 0);
+    assert_eq!(
+        closed_cl
+            .state
+            .collect_closed_segments_with_resubmit()
+            .expect("closed")
+            .1,
+        false
+    );
+
+    // First failing submit must report resubmitted=false; repeat must report resubmitted=true.
+    let single = [closed_cl.as_void_ptr()];
+    unsafe { (q_vt.execute_command_lists)(queue.as_void_ptr(), 1, single.as_ptr()) };
+    unsafe { (q_vt.execute_command_lists)(queue.as_void_ptr(), 1, single.as_ptr()) };
+    println!("RESUBMIT_CHILD_DONE");
+}
+
+#[test]
+fn rejected_mixed_batch_preserves_resubmitted_false_on_first_failing_submit() {
+    let exe = std::env::current_exe().expect("current_exe");
+    let out = std::process::Command::new(exe)
+        .args([
+            "--exact",
+            "rejected_batch_child_does_not_mark_closed_list_submitted",
+            "--nocapture",
+        ])
+        .env(RESUBMIT_CHILD_ENV, "1")
+        .output()
+        .expect("spawn child test");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "child failed:\nstdout={stdout}\nstderr={stderr}"
+    );
+    assert!(stdout.contains("RESUBMIT_CHILD_DONE"), "stdout={stdout}");
+    let lines: Vec<&str> = stderr
+        .lines()
+        .filter(|l| l.contains("ID3D12CommandQueue::ExecuteCommandLists submit failed:"))
+        .collect();
+    assert_eq!(lines.len(), 2, "expected 2 submit failure lines:\n{stderr}");
+    assert!(
+        lines[0].contains("resubmitted=false"),
+        "first failing submit must report resubmitted=false: {}",
+        lines[0]
+    );
+    assert!(
+        lines[1].contains("resubmitted=true"),
+        "repeat failing submit must report resubmitted=true: {}",
+        lines[1]
+    );
 }
