@@ -938,6 +938,21 @@ unsafe extern "system" {
         filter: Option<HostUnhandledFilterCallback>,
     ) -> Option<HostUnhandledFilterCallback>;
     fn GetCurrentThreadId() -> u32;
+    fn SetThreadStackGuarantee(stack_size_in_bytes: *mut u32) -> i32;
+}
+
+/// Reserve at least 20 KiB of stack headroom on the calling thread for
+/// vectored exception handling (Windows x86-64 only; no-op elsewhere).
+pub(crate) fn ensure_thread_stack_guarantee() {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    {
+        const STACK_GUARANTEE_BYTES: u32 = 20_480;
+        let mut guarantee = STACK_GUARANTEE_BYTES;
+        // SAFETY: `guarantee` is a valid mutable `u32` (`PULONG`) out-parameter.
+        unsafe {
+            let _ = SetThreadStackGuarantee(&mut guarantee);
+        }
+    }
 }
 
 #[cfg(all(windows, target_arch = "x86_64"))]
