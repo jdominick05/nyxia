@@ -819,6 +819,45 @@ fn run_session_thread_with_init<F>(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn teardown_after_fault<G>(
+    has_live_threads: bool,
+    session_host_guard: &mut SessionHostShutdownGuard,
+    tls_guard: nyxia_hle::GuestStaticTlsGuard,
+    d3d_guard: G,
+    kernel_guard: nyxia_hle::KernelGuard,
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    guest_exception_dispatch: nyxia_hle::HostExceptionDispatchGuard,
+    loaded: Arc<nyxia_hle::LoadedImage>,
+    d3d_ctx: Arc<D3D12RuntimeContext>,
+    kernel: Arc<KernelContext>,
+) {
+    if has_live_threads {
+        session_host_guard.shutdown_now(false);
+        drop(tls_guard);
+        std::mem::forget(d3d_guard);
+        drop(kernel_guard);
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        std::mem::forget(guest_exception_dispatch);
+        std::mem::forget(loaded);
+        std::mem::forget(d3d_ctx);
+        std::mem::forget(kernel);
+    } else {
+        // Never invoke `DllMain(DLL_PROCESS_DETACH)` or TLS detach callbacks
+        // after an unhandled guest fault; unregister `.pdata` and unmap safely.
+        kernel.unload_without_detach();
+        drop(loaded);
+        drop(tls_guard);
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        drop(guest_exception_dispatch);
+        drop(d3d_guard);
+        drop(kernel_guard);
+        drop(d3d_ctx);
+        drop(kernel);
+        session_host_guard.shutdown_now(true);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_session_inner<F>(
     title_path: Option<PathBuf>,
     init_host: F,
@@ -952,6 +991,8 @@ where
 
     #[cfg(all(windows, target_arch = "x86_64"))]
     let guest_exception_dispatch = nyxia_hle::HostExceptionDispatchGuard::install();
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    kernel.set_worker_fault_recovery(true);
 
     let _tls_guard = kernel
         .modules()
@@ -988,9 +1029,45 @@ where
     // unhandled guest-fault recovery, passing `entry_base` in RCX per Win64 convention.
     match unsafe { loaded.call_entry_u64_catching_faults(entry_base) } {
         Ok(GuestEntryOutcome::Exited(code)) => {
-            // SAFETY: Guest entry returned cleanly on this thread; detach and unload
-            // all modules before `_tls_guard` drops.
-            unsafe { kernel.unload_modules() };
+            let worker_fault_count = kernel.worker_fault_count();
+            if worker_fault_count > 0 {
+                if let Some(wf) = kernel.first_worker_fault() {
+                    push_log(
+                        logs,
+                        crate::boot_cli::format_worker_fault_line(worker_fault_count, wf),
+                    );
+                }
+                let thread_summary = kernel.handles().try_thread_summary();
+                let has_live_threads =
+                    crate::boot_cli::thread_summary_has_live_threads(&thread_summary);
+                push_log(
+                    logs,
+                    format!(
+                        "Thread summary: created={} running={} suspended={} exited={} table_contended={}",
+                        thread_summary.created,
+                        thread_summary.running,
+                        thread_summary.suspended,
+                        thread_summary.exited,
+                        thread_summary.table_contended,
+                    ),
+                );
+                teardown_after_fault(
+                    has_live_threads,
+                    &mut session_host_guard,
+                    _tls_guard,
+                    _d3d_guard,
+                    _kernel_guard,
+                    #[cfg(all(windows, target_arch = "x86_64"))]
+                    guest_exception_dispatch,
+                    loaded,
+                    d3d_ctx,
+                    kernel,
+                );
+            } else {
+                // SAFETY: Guest entry returned cleanly on this thread with zero worker faults;
+                // detach and unload all modules before `_tls_guard` drops.
+                unsafe { kernel.unload_modules() };
+            }
             push_log(logs, format!("Guest returned exit code {code}"));
             Ok(())
         }
@@ -1000,11 +1077,8 @@ where
         }) => {
             let fault_rva = lookup_module_base_for_pc(rip).map(|base| rip.saturating_sub(base));
             let thread_summary = kernel.handles().try_thread_summary();
-            let has_live_threads = thread_summary.table_contended
-                || thread_summary.running > 0
-                || thread_summary.suspended > 0
-                || thread_summary.unknown > 0
-                || thread_summary.created > thread_summary.exited as u64;
+            let has_live_threads =
+                crate::boot_cli::thread_summary_has_live_threads(&thread_summary);
             let exc_name = crate::boot_cli::fault_exception_name(exception_code);
             let fault_msg = match fault_rva {
                 Some(rva) => format!(
@@ -1013,6 +1087,15 @@ where
                 None => format!("Guest faulted (exception=0x{exception_code:08X} [{exc_name}])"),
             };
             push_log(logs, fault_msg.clone());
+            let worker_fault_count = kernel.worker_fault_count();
+            if worker_fault_count > 0
+                && let Some(wf) = kernel.first_worker_fault()
+            {
+                push_log(
+                    logs,
+                    crate::boot_cli::format_worker_fault_line(worker_fault_count, wf),
+                );
+            }
             push_log(
                 logs,
                 format!(
@@ -1024,30 +1107,18 @@ where
                     thread_summary.table_contended,
                 ),
             );
-            if has_live_threads {
-                session_host_guard.shutdown_now(false);
-                drop(_tls_guard);
-                std::mem::forget(_d3d_guard);
-                drop(_kernel_guard);
+            teardown_after_fault(
+                has_live_threads,
+                &mut session_host_guard,
+                _tls_guard,
+                _d3d_guard,
+                _kernel_guard,
                 #[cfg(all(windows, target_arch = "x86_64"))]
-                std::mem::forget(guest_exception_dispatch);
-                std::mem::forget(loaded);
-                std::mem::forget(d3d_ctx);
-                std::mem::forget(kernel);
-            } else {
-                // Never invoke `DllMain(DLL_PROCESS_DETACH)` or TLS detach callbacks
-                // after an unhandled guest fault; unregister `.pdata` and unmap safely.
-                kernel.unload_without_detach();
-                drop(loaded);
-                drop(_tls_guard);
-                #[cfg(all(windows, target_arch = "x86_64"))]
-                drop(guest_exception_dispatch);
-                drop(_d3d_guard);
-                drop(_kernel_guard);
-                drop(d3d_ctx);
-                drop(kernel);
-                session_host_guard.shutdown_now(true);
-            }
+                guest_exception_dispatch,
+                loaded,
+                d3d_ctx,
+                kernel,
+            );
             Err(anyhow!("{fault_msg}"))
         }
         Err(e) => {

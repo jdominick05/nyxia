@@ -453,6 +453,31 @@ pub(crate) fn fault_exception_name(_code: u32) -> &'static str {
     "UNKNOWN_EXCEPTION"
 }
 
+pub(crate) fn format_worker_fault_line(
+    count: u64,
+    fault: nyxia_hle::kernel::GuestFaultInfo,
+) -> String {
+    let name = fault_exception_name(fault.exception_code);
+    match lookup_module_base_for_pc(fault.rip).map(|base| fault.rip.saturating_sub(base)) {
+        Some(rva) => format!(
+            "Worker Faults Recovered: count={count} first_tid={} exception=0x{:08X} [{name}] rva=0x{rva:X}",
+            fault.thread_id, fault.exception_code
+        ),
+        None => format!(
+            "Worker Faults Recovered: count={count} first_tid={} exception=0x{:08X} [{name}]",
+            fault.thread_id, fault.exception_code
+        ),
+    }
+}
+
+pub(crate) fn thread_summary_has_live_threads(summary: &nyxia_hle::handles::ThreadSummary) -> bool {
+    summary.table_contended
+        || summary.running > 0
+        || summary.suspended > 0
+        || summary.unknown > 0
+        || summary.created > summary.exited as u64
+}
+
 /// Structured facts collected alongside the human-readable boot-probe report.
 pub(crate) struct BootProbeFacts {
     status: BootProbeStatus,
@@ -838,6 +863,8 @@ fn run_boot_probe_with_facts_and_dump_inner(
             // Tail VEH registration after the diagnostic First VEH; drops before `_veh`.
             #[cfg(all(windows, target_arch = "x86_64"))]
             let _guest_exception_dispatch = HostExceptionDispatchGuard::install();
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            ctx.set_worker_fault_recovery(true);
 
             let load_opts = LoadOptions {
                 resolve_delay_imports: true,
@@ -880,10 +907,33 @@ fn run_boot_probe_with_facts_and_dump_inner(
                     );
                 }
             }
-            // SAFETY: Guest modules were loaded on `ctx` above and no guest entry thread is running.
-            unsafe { ctx.unload_modules() };
-            let _ = writeln!(out, "Status: INIT_OK (clean detach)");
-            status = BootProbeStatus::InitOk;
+            let worker_fault_count = ctx.worker_fault_count();
+            if worker_fault_count > 0 {
+                if let Some(wf) = ctx.first_worker_fault() {
+                    let _ = writeln!(out, "{}", format_worker_fault_line(worker_fault_count, wf));
+                }
+                let thread_summary = ctx.handles().try_thread_summary();
+                append_thread_summary(&mut out, &thread_summary);
+                append_recent_hle_calls(&mut out);
+                recent_calls_appended = true;
+                let _ = writeln!(out, "Status: INIT_OK (worker fault recovered)");
+                status = BootProbeStatus::InitOk;
+                if thread_summary_has_live_threads(&thread_summary) {
+                    session_host_guard.shutdown_now(false);
+                    std::mem::forget(_d3d_guard);
+                    drop(_kernel_guard);
+                    std::mem::forget(ctx);
+                    dump_guard.finalize();
+                } else {
+                    // Never invoke `DllMain(DLL_PROCESS_DETACH)` after a recovered worker fault.
+                    ctx.unload_without_detach();
+                }
+            } else {
+                // SAFETY: Guest modules were loaded on `ctx` above and no guest entry thread is running.
+                unsafe { ctx.unload_modules() };
+                let _ = writeln!(out, "Status: INIT_OK (clean detach)");
+                status = BootProbeStatus::InitOk;
+            }
         }
         BootStage::Entry => {
             #[cfg(not(target_arch = "x86_64"))]
@@ -899,6 +949,8 @@ fn run_boot_probe_with_facts_and_dump_inner(
                 // Tail VEH registration after the diagnostic First VEH; drops before `_veh`.
                 #[cfg(all(windows, target_arch = "x86_64"))]
                 let _guest_exception_dispatch = HostExceptionDispatchGuard::install();
+                #[cfg(all(windows, target_arch = "x86_64"))]
+                ctx.set_worker_fault_recovery(true);
 
                 let _ = writeln!(out, "Boot Probe (Stage: entry):");
                 out.push_str(&gpu_note);
@@ -909,6 +961,7 @@ fn run_boot_probe_with_facts_and_dump_inner(
                         entry_va: usize,
                         pdata_count: usize,
                         exit_code: i32,
+                        thread_summary: Option<nyxia_hle::handles::ThreadSummary>,
                     },
                     Faulted {
                         entry_va: usize,
@@ -996,13 +1049,25 @@ fn run_boot_probe_with_facts_and_dump_inner(
                         // passes `entry_base` in RCX per Win64 entry convention.
                         let res = match unsafe { entry_image.call_entry_u64_catching_faults(entry_base) } {
                             Ok(GuestEntryOutcome::Exited(code)) => {
-                                // SAFETY: `call_entry_u64_catching_faults` returned cleanly on this thread;
-                                // detach and unload all modules on this same thread before `_tls_guard` drops.
-                                unsafe { worker_ctx.unload_modules() };
+                                let thread_summary = if worker_ctx.worker_fault_count() > 0 {
+                                    let summary = worker_ctx.handles().try_thread_summary();
+                                    if !thread_summary_has_live_threads(&summary) {
+                                        // Never invoke `DllMain(DLL_PROCESS_DETACH)` or TLS detach callbacks
+                                        // after a recovered worker fault; unregister `.pdata` and unmap safely.
+                                        worker_ctx.unload_without_detach();
+                                    }
+                                    Some(summary)
+                                } else {
+                                    // SAFETY: `call_entry_u64_catching_faults` returned cleanly on this thread
+                                    // with zero worker faults; detach and unload all modules before `_tls_guard` drops.
+                                    unsafe { worker_ctx.unload_modules() };
+                                    None
+                                };
                                 Ok(EntryWorkerOutcome::Exited {
                                     entry_va,
                                     pdata_count,
                                     exit_code: code as i32,
+                                    thread_summary,
                                 })
                             }
                             Ok(GuestEntryOutcome::Faulted {
@@ -1012,12 +1077,7 @@ fn run_boot_probe_with_facts_and_dump_inner(
                                 let fault_rva = lookup_module_base_for_pc(rip)
                                     .map(|base| rip.saturating_sub(base));
                                 let thread_summary = worker_ctx.handles().try_thread_summary();
-                                let has_live_threads = thread_summary.table_contended
-                                    || thread_summary.running > 0
-                                    || thread_summary.suspended > 0
-                                    || thread_summary.unknown > 0
-                                    || thread_summary.created > thread_summary.exited as u64;
-                                if !has_live_threads {
+                                if !thread_summary_has_live_threads(&thread_summary) {
                                     // Never invoke `DllMain(DLL_PROCESS_DETACH)` or TLS detach callbacks
                                     // after an unhandled guest fault; unregister `.pdata` and unmap safely.
                                     worker_ctx.unload_without_detach();
@@ -1051,6 +1111,7 @@ fn run_boot_probe_with_facts_and_dump_inner(
                         entry_va,
                         pdata_count,
                         exit_code: code,
+                        thread_summary,
                     })) => {
                         let _ = handle.join();
                         let _ = writeln!(out, "Entry Point VA: 0x{entry_va:016X}");
@@ -1059,6 +1120,31 @@ fn run_boot_probe_with_facts_and_dump_inner(
                         let _ = writeln!(out, "Status: EXITED");
                         status = BootProbeStatus::Exited;
                         exit_code = Some(code);
+                        if let Some(summary) = thread_summary {
+                            let worker_fault_count = ctx.worker_fault_count();
+                            if worker_fault_count > 0
+                                && let Some(wf) = ctx.first_worker_fault()
+                            {
+                                let _ = writeln!(
+                                    out,
+                                    "{}",
+                                    format_worker_fault_line(worker_fault_count, wf)
+                                );
+                            }
+                            append_thread_summary(&mut out, &summary);
+                            append_recent_hle_calls(&mut out);
+                            recent_calls_appended = true;
+                            if thread_summary_has_live_threads(&summary) {
+                                session_host_guard.shutdown_now(false);
+                                std::mem::forget(_d3d_guard);
+                                drop(_kernel_guard);
+                                std::mem::forget(ctx);
+                                dump_guard.finalize();
+                            } else {
+                                dump_guard.finalize();
+                                session_host_guard.shutdown_now(true);
+                            }
+                        }
                     }
                     Ok(Ok(EntryWorkerOutcome::Faulted {
                         entry_va,
@@ -1085,18 +1171,23 @@ fn run_boot_probe_with_facts_and_dump_inner(
                                 );
                             }
                         }
+                        let worker_fault_count = ctx.worker_fault_count();
+                        if worker_fault_count > 0
+                            && let Some(wf) = ctx.first_worker_fault()
+                        {
+                            let _ = writeln!(
+                                out,
+                                "{}",
+                                format_worker_fault_line(worker_fault_count, wf)
+                            );
+                        }
                         append_thread_summary(&mut out, &thread_summary);
                         append_recent_hle_calls(&mut out);
                         recent_calls_appended = true;
                         status = BootProbeStatus::Faulted;
                         exit_code = None;
                         fault_exception_code = Some(exception_code);
-                        let has_live_threads = thread_summary.table_contended
-                            || thread_summary.running > 0
-                            || thread_summary.suspended > 0
-                            || thread_summary.unknown > 0
-                            || thread_summary.created > thread_summary.exited as u64;
-                        if has_live_threads {
+                        if thread_summary_has_live_threads(&thread_summary) {
                             session_host_guard.shutdown_now(false);
                             std::mem::forget(_d3d_guard);
                             drop(_kernel_guard);
@@ -1117,6 +1208,16 @@ fn run_boot_probe_with_facts_and_dump_inner(
                             let _ = writeln!(out, "Registered .pdata Entries: {pdata_count}");
                         }
                         let _ = writeln!(out, "Status: TIMEOUT after {timeout_ms} ms");
+                        let worker_fault_count = ctx.worker_fault_count();
+                        if worker_fault_count > 0
+                            && let Some(wf) = ctx.first_worker_fault()
+                        {
+                            let _ = writeln!(
+                                out,
+                                "{}",
+                                format_worker_fault_line(worker_fault_count, wf)
+                            );
+                        }
                         append_thread_summary(&mut out, &ctx.handles().try_thread_summary());
                         append_recent_hle_calls(&mut out);
                         recent_calls_appended = true;
@@ -1142,6 +1243,15 @@ fn run_boot_probe_with_facts_and_dump_inner(
                         if let Ok((entry_va, pdata_count)) = meta_rx.try_recv() {
                             let _ = writeln!(out, "Entry Point VA: 0x{entry_va:016X}");
                             let _ = writeln!(out, "Registered .pdata Entries: {pdata_count}");
+                        }
+                        let worker_fault_count = ctx.worker_fault_count();
+                        if worker_fault_count > 0
+                            && let Some(wf) = ctx.first_worker_fault()
+                        {
+                            bail!(
+                                "guest entry worker thread terminated unexpectedly without returning an exit code ({})",
+                                format_worker_fault_line(worker_fault_count, wf)
+                            );
                         }
                         bail!(
                             "guest entry worker thread terminated unexpectedly without returning an exit code"

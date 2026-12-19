@@ -8,9 +8,88 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::exports::ExportRegistry;
 use crate::kernel::{
-    ERROR_INVALID_PARAMETER, ERROR_SUCCESS, KernelContext, WAIT_OBJECT_0, WAIT_TIMEOUT,
-    WorkerContextGuard, set_last_error,
+    ERROR_INVALID_PARAMETER, ERROR_SUCCESS, GuestEntryOutcome, KernelContext, WAIT_OBJECT_0,
+    WAIT_TIMEOUT, WorkerContextGuard, run_guest_entry_catching_faults, set_last_error,
 };
+
+struct InFlightGuard<'a> {
+    in_flight: &'a Mutex<usize>,
+    cv: &'a Condvar,
+}
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        let mut count = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+        *count = count.saturating_sub(1);
+        self.cv.notify_all();
+    }
+}
+
+fn enter_tp_worker_ctx(
+    parent_ctx: Option<&Arc<KernelContext>>,
+    catch_faults: bool,
+) -> Option<WorkerContextGuard> {
+    parent_ctx.map(|ctx| {
+        if catch_faults {
+            WorkerContextGuard::enter_without_tls_notify(ctx)
+        } else {
+            WorkerContextGuard::enter(ctx)
+        }
+    })
+}
+
+fn invoke_tp_callback(
+    parent_ctx: Option<&Arc<KernelContext>>,
+    worker_ctx: Option<&mut WorkerContextGuard>,
+    catch_faults: bool,
+    notify_tls_attach: bool,
+    label: &'static str,
+    invoke: impl FnOnce(),
+) -> bool {
+    if catch_faults {
+        crate::exception_dispatch::ensure_thread_stack_guarantee();
+        let outcome = run_guest_entry_catching_faults(|| {
+            if notify_tls_attach && let Some(ctx) = parent_ctx {
+                // SAFETY: Called after entering KernelContext and static TLS.
+                unsafe { ctx.modules().notify_thread_tls(true) };
+            }
+            invoke();
+            0
+        });
+        match outcome {
+            GuestEntryOutcome::Exited(_) => false,
+            GuestEntryOutcome::Faulted {
+                exception_code,
+                rip,
+            } => {
+                if let Some(guard) = worker_ctx {
+                    guard.skip_tls_detach();
+                }
+                if let Some(ctx) = parent_ctx {
+                    let tid = nyxia_os::current_thread_id() as u32;
+                    ctx.record_worker_fault(tid, exception_code, rip);
+                }
+                if crate::trace::should_trace_capped(crate::trace::HleTraceCategory::Exception) {
+                    let rva = crate::seh::lookup_module_base_for_pc(rip)
+                        .map(|base| rip.saturating_sub(base));
+                    match rva {
+                        Some(rva) => crate::trace::record_hle_call(format!(
+                            "{label} fault recovered (code={exception_code:#x}, rva={rva:#x})"
+                        )),
+                        None => crate::trace::record_hle_call(format!(
+                            "{label} fault recovered (code={exception_code:#x})"
+                        )),
+                    }
+                }
+                true
+            }
+        }
+    } else {
+        let _exec_scope = crate::tls_bridge::GuestTlsExecScope::enter();
+        invoke();
+        false
+    }
+}
 
 const FILETIME_UNIX_DIFF_100NS: u64 = 116_444_736_000_000_000;
 
@@ -142,20 +221,30 @@ pub extern "win64" fn win64_submit_threadpool_work(pwk: usize) {
         ));
     }
     let parent_ctx = KernelContext::current();
+    let catch_faults = parent_ctx
+        .as_deref()
+        .is_some_and(KernelContext::should_catch_worker_faults);
     std::thread::spawn(move || {
+        let _in_flight = InFlightGuard {
+            in_flight: &state.in_flight,
+            cv: &state.cv,
+        };
         if !state.cancelled.load(Ordering::Acquire)
             && state.generation.load(Ordering::Acquire) == generation
         {
-            let _worker_ctx = parent_ctx.as_ref().map(WorkerContextGuard::enter);
+            let mut worker_ctx = enter_tp_worker_ctx(parent_ctx.as_ref(), catch_faults);
             // SAFETY: `state.callback` is a guest `PTP_WORK_CALLBACK`.
             let cb: unsafe extern "win64" fn(usize, usize, usize) =
                 unsafe { std::mem::transmute(state.callback) };
-            let _exec_scope = crate::tls_bridge::GuestTlsExecScope::enter();
-            unsafe { cb(0, state.context, state.handle) };
+            let _ = invoke_tp_callback(
+                parent_ctx.as_ref(),
+                worker_ctx.as_mut(),
+                catch_faults,
+                true,
+                "Threadpool work callback",
+                || unsafe { cb(0, state.context, state.handle) },
+            );
         }
-        let mut count = state.in_flight.lock().unwrap_or_else(|e| e.into_inner());
-        *count = count.saturating_sub(1);
-        state.cv.notify_all();
     });
 }
 
@@ -255,6 +344,9 @@ pub unsafe extern "win64" fn win64_set_threadpool_timer(
     }
     let initial_delay = due_time_to_duration(due_100ns);
     let parent_ctx = KernelContext::current();
+    let catch_faults = parent_ctx
+        .as_deref()
+        .is_some_and(KernelContext::should_catch_worker_faults);
     std::thread::spawn(move || {
         if sleep_interruptible(
             initial_delay,
@@ -262,7 +354,8 @@ pub unsafe extern "win64" fn win64_set_threadpool_timer(
             &state.generation,
             generation,
         ) {
-            let _worker_ctx = parent_ctx.as_ref().map(WorkerContextGuard::enter);
+            let mut worker_ctx: Option<WorkerContextGuard> = None;
+            let mut tls_attached = !catch_faults;
             loop {
                 if state.cancelled.load(Ordering::Acquire)
                     || state.generation.load(Ordering::Acquire) != generation
@@ -273,24 +366,34 @@ pub unsafe extern "win64" fn win64_set_threadpool_timer(
                     let mut count = state.in_flight.lock().unwrap_or_else(|e| e.into_inner());
                     *count += 1;
                 }
-                {
-                    if let Some(ref c) = parent_ctx {
-                        c.modules().sync_active_guest_static_tls();
-                    }
-                    // SAFETY: `state.callback` is a guest `PTP_TIMER_CALLBACK`.
-                    let cb: unsafe extern "win64" fn(usize, usize, usize) =
-                        unsafe { std::mem::transmute(state.callback) };
-                    let _exec_scope = crate::tls_bridge::GuestTlsExecScope::enter();
-                    unsafe { cb(0, state.context, state.handle) };
+                let _in_flight = InFlightGuard {
+                    in_flight: &state.in_flight,
+                    cv: &state.cv,
+                };
+                if worker_ctx.is_none() {
+                    worker_ctx = enter_tp_worker_ctx(parent_ctx.as_ref(), catch_faults);
                 }
-                {
-                    let mut count = state.in_flight.lock().unwrap_or_else(|e| e.into_inner());
-                    *count = count.saturating_sub(1);
-                    state.cv.notify_all();
+                if let Some(ref c) = parent_ctx {
+                    c.modules().sync_active_guest_static_tls();
                 }
-                if ms_period == 0 {
+                // SAFETY: `state.callback` is a guest `PTP_TIMER_CALLBACK`.
+                let cb: unsafe extern "win64" fn(usize, usize, usize) =
+                    unsafe { std::mem::transmute(state.callback) };
+                let notify_tls_attach = !tls_attached;
+                tls_attached = true;
+                let faulted = invoke_tp_callback(
+                    parent_ctx.as_ref(),
+                    worker_ctx.as_mut(),
+                    catch_faults,
+                    notify_tls_attach,
+                    "Threadpool timer callback",
+                    || unsafe { cb(0, state.context, state.handle) },
+                );
+                if faulted || ms_period == 0 {
+                    drop(worker_ctx.take());
                     break;
                 }
+                drop(_in_flight);
                 if !sleep_interruptible(
                     Duration::from_millis(u64::from(ms_period)),
                     &state.cancelled,
@@ -401,7 +504,14 @@ pub unsafe extern "win64" fn win64_set_threadpool_wait(
         *count += 1;
     }
     let parent_ctx = KernelContext::current();
+    let catch_faults = parent_ctx
+        .as_deref()
+        .is_some_and(KernelContext::should_catch_worker_faults);
     std::thread::spawn(move || {
+        let _in_flight = InFlightGuard {
+            in_flight: &state.in_flight,
+            cv: &state.cv,
+        };
         let deadline = timeout.map(|d| Instant::now() + d);
         let wait_result = if let Some(ref c) = parent_ctx {
             loop {
@@ -436,16 +546,19 @@ pub unsafe extern "win64" fn win64_set_threadpool_wait(
         if !state.cancelled.load(Ordering::Acquire)
             && state.generation.load(Ordering::Acquire) == generation
         {
-            let _worker_ctx = parent_ctx.as_ref().map(WorkerContextGuard::enter);
+            let mut worker_ctx = enter_tp_worker_ctx(parent_ctx.as_ref(), catch_faults);
             // SAFETY: `state.callback` is a guest `PTP_WAIT_CALLBACK`.
             let cb: unsafe extern "win64" fn(usize, usize, usize, u32) =
                 unsafe { std::mem::transmute(state.callback) };
-            let _exec_scope = crate::tls_bridge::GuestTlsExecScope::enter();
-            unsafe { cb(0, state.context, state.handle, wait_result) };
+            let _ = invoke_tp_callback(
+                parent_ctx.as_ref(),
+                worker_ctx.as_mut(),
+                catch_faults,
+                true,
+                "Threadpool wait callback",
+                || unsafe { cb(0, state.context, state.handle, wait_result) },
+            );
         }
-        let mut count = state.in_flight.lock().unwrap_or_else(|e| e.into_inner());
-        *count = count.saturating_sub(1);
-        state.cv.notify_all();
     });
 }
 
@@ -511,12 +624,23 @@ pub extern "win64" fn win64_queue_user_work_item(
         ));
     }
     let parent_ctx = KernelContext::current();
+    let catch_faults = parent_ctx
+        .as_deref()
+        .is_some_and(KernelContext::should_catch_worker_faults);
     std::thread::spawn(move || {
-        let _worker_ctx = parent_ctx.as_ref().map(WorkerContextGuard::enter);
+        let mut worker_ctx = enter_tp_worker_ctx(parent_ctx.as_ref(), catch_faults);
         // SAFETY: `function` is a guest `LPTHREAD_START_ROUTINE`.
         let cb: unsafe extern "win64" fn(usize) -> u32 = unsafe { std::mem::transmute(function) };
-        let _exec_scope = crate::tls_bridge::GuestTlsExecScope::enter();
-        let _ = unsafe { cb(context) };
+        let _ = invoke_tp_callback(
+            parent_ctx.as_ref(),
+            worker_ctx.as_mut(),
+            catch_faults,
+            true,
+            "QueueUserWorkItem callback",
+            || {
+                let _ = unsafe { cb(context) };
+            },
+        );
     });
     set_last_error(ERROR_SUCCESS);
     1
