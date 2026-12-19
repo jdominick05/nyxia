@@ -160,6 +160,8 @@ pub struct DxbcContainer<'a> {
     pub has_priv: bool,
     /// Raw `DXIL` chunk bytes (SM 6.x program header + LLVM 3.7 bitcode) if present.
     pub dxil_bytes: Option<&'a [u8]>,
+    /// Raw `PRIV` chunk bytes (opaque private payload) if present.
+    pub priv_bytes: Option<&'a [u8]>,
     /// Resource definition chunk (`RDEF`) if present.
     pub rdef_bytes: Option<&'a [u8]>,
 }
@@ -192,6 +194,7 @@ pub fn parse_dxbc_container(bytes: &[u8]) -> Result<DxbcContainer<'_>, ShaderBri
         has_dxil: false,
         has_priv: false,
         dxil_bytes: None,
+        priv_bytes: None,
         rdef_bytes: None,
     };
 
@@ -231,7 +234,10 @@ pub fn parse_dxbc_container(bytes: &[u8]) -> Result<DxbcContainer<'_>, ShaderBri
                 container.has_dxil = true;
                 container.dxil_bytes = Some(payload);
             }
-            b"PRIV" => container.has_priv = true,
+            b"PRIV" => {
+                container.has_priv = true;
+                container.priv_bytes = Some(payload);
+            }
             b"RDEF" => container.rdef_bytes = Some(payload),
             _ => {}
         }
@@ -815,6 +821,14 @@ pub fn compile_dxbc_to_spirv_with_root(
 ) -> Result<Vec<u32>, ShaderBridgeError> {
     let container = parse_dxbc_container(bytes)?;
     if let Some(dxil_bytes) = container.dxil_bytes {
+        if crate::nobc_fssm::is_nobc_dxil(dxil_bytes) {
+            return crate::nobc_fssm::compile_nobc_fssm_to_spirv(
+                &container,
+                dxil_bytes,
+                expected_stage,
+                root_sig,
+            );
+        }
         return crate::dxil::compile_dxil_to_spirv_with_container(
             &container,
             dxil_bytes,

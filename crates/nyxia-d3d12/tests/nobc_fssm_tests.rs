@@ -1,0 +1,723 @@
+//! Clean-room tests for stripped `NOBC` -> `XBCH` v3 -> `zlib` -> `FSSM` v0x101
+//! unpacking, `gfx10-spv` compilation, `ShaderCache` routing, and `DxilScanner` telemetry.
+
+use std::io::Write;
+use std::process::{Command, Stdio};
+
+use flate2::Compression;
+use flate2::write::ZlibEncoder;
+use gantry_host_api::pipeline::ShaderStage;
+use nyxia_d3d12::dxbc::parse_dxbc_container;
+use nyxia_d3d12::dxil_scan::{DxilScanOptions, DxilScanner};
+use nyxia_d3d12::nobc_fssm::{
+    FSSM_MAGIC, FSSM_MIN_HEADER_BYTES, FSSM_VERSION, MAX_FSSM_UNCOMPRESSED_BYTES, NOBC_MAGIC,
+    S_CODE_END, S_ENDPGM, XBCH_HEADER_BYTES, XBCH_MAGIC, XBCH_VERSION, compile_nobc_fssm_to_spirv,
+    has_xbch_tail, is_nobc_dxil, unpack_nobc_fssm, unpack_nobc_fssm_with_limit,
+};
+use nyxia_d3d12::shader::{SPIRV_MAGIC, ShaderBridgeError, ShaderCache};
+
+const fn vop1(op: u32, vdst: u32, src0: u32) -> u32 {
+    0x7E00_0000 | (vdst << 17) | (op << 9) | src0
+}
+
+const fn sop2(op: u32, sdst: u32, ssrc0: u32, ssrc1: u32) -> u32 {
+    0x8000_0000 | (op << 23) | (sdst << 16) | (ssrc1 << 8) | ssrc0
+}
+
+const fn vintrp(op: u32, vdst: u32, attr: u32, chan: u32, vsrc: u32) -> u32 {
+    0xC800_0000 | (vdst << 18) | (op << 16) | (attr << 10) | (chan << 8) | vsrc
+}
+
+const fn exp_inst(
+    target: u32,
+    en: u32,
+    v0: u32,
+    v1: u32,
+    v2: u32,
+    v3: u32,
+    compr: bool,
+    done: bool,
+    vm: bool,
+) -> [u32; 2] {
+    let w0 = 0xF800_0000
+        | ((vm as u32) << 12)
+        | ((done as u32) << 11)
+        | ((compr as u32) << 10)
+        | (target << 4)
+        | en;
+    let w1 = (v3 << 24) | (v2 << 16) | (v1 << 8) | v0;
+    [w0, w1]
+}
+
+fn words_to_bytes(words: &[u32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(words.len() * 4);
+    for &w in words {
+        out.extend_from_slice(&w.to_le_bytes());
+    }
+    out
+}
+
+fn build_fssm_image(isa_words: &[u32], section_count: u32) -> Vec<u8> {
+    let isa = words_to_bytes(isa_words);
+    let code_off = FSSM_MIN_HEADER_BYTES;
+    let code_size = isa.len();
+    let code_end = code_off + code_size;
+    let mut raw = vec![0u8; code_end];
+    raw[0x00..0x04].copy_from_slice(&FSSM_MAGIC);
+    raw[0x04..0x08].copy_from_slice(&FSSM_VERSION.to_le_bytes());
+    raw[0x08..0x0C].copy_from_slice(&((code_end - 16) as u32).to_le_bytes());
+    raw[0x10..0x14].copy_from_slice(&section_count.to_le_bytes());
+    raw[0xC0..0xC4].copy_from_slice(&(code_off as u32).to_le_bytes());
+    raw[0xC8..0xCC].copy_from_slice(&(code_size as u32).to_le_bytes());
+    raw[0xE8..0xEC].copy_from_slice(&(code_end as u32).to_le_bytes());
+    raw[code_off..code_end].copy_from_slice(&isa);
+    raw
+}
+
+fn zlib_compress(data: &[u8]) -> Vec<u8> {
+    let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(data).expect("zlib write");
+    enc.finish().expect("zlib finish")
+}
+
+fn build_xbch_envelope(version: u32, compressed: &[u8], uncompressed_size: u32) -> Vec<u8> {
+    let mut out = vec![0u8; XBCH_HEADER_BYTES + compressed.len()];
+    out[0x00..0x04].copy_from_slice(&XBCH_MAGIC);
+    out[0x04..0x08].copy_from_slice(&version.to_le_bytes());
+    out[0x08..0x0C].copy_from_slice(&(compressed.len() as u32).to_le_bytes());
+    out[0x10..0x14].copy_from_slice(&uncompressed_size.to_le_bytes());
+    out[XBCH_HEADER_BYTES..].copy_from_slice(compressed);
+    out
+}
+
+fn build_nobc_dxil_chunk(stage_kind: u16, major: u8, minor: u8, tail: &[u8]) -> Vec<u8> {
+    let program_version =
+        (u32::from(stage_kind) << 16) | (u32::from(major) << 4) | u32::from(minor);
+    let bitcode_offset: u32 = 16; // starts at byte 24 (8 + 16)
+    let bitcode_size: u32 = NOBC_MAGIC.len() as u32;
+    let total_len = 24 + NOBC_MAGIC.len() + tail.len();
+    let mut out = Vec::with_capacity(total_len);
+    out.extend_from_slice(&program_version.to_le_bytes());
+    out.extend_from_slice(&((total_len.div_ceil(4)) as u32).to_le_bytes());
+    out.extend_from_slice(b"DXIL");
+    out.extend_from_slice(&0x0001_0000u32.to_le_bytes());
+    out.extend_from_slice(&bitcode_offset.to_le_bytes());
+    out.extend_from_slice(&bitcode_size.to_le_bytes());
+    out.extend_from_slice(&NOBC_MAGIC);
+    out.extend_from_slice(tail);
+    out
+}
+
+fn build_dxil_with_fssm(stage_kind: u16, isa_words: &[u32], xdat_prefix: &[u8]) -> Vec<u8> {
+    let fssm = build_fssm_image(isa_words, 3);
+    let comp = zlib_compress(&fssm);
+    let mut tail = Vec::with_capacity(xdat_prefix.len() + XBCH_HEADER_BYTES + comp.len());
+    tail.extend_from_slice(xdat_prefix);
+    tail.extend_from_slice(&build_xbch_envelope(XBCH_VERSION, &comp, fssm.len() as u32));
+    build_nobc_dxil_chunk(stage_kind, 6, 0, &tail)
+}
+
+fn build_sig1_chunk(elements: &[(&str, u32, u32, u32, u32, u8)]) -> Vec<u8> {
+    let stride = 32usize;
+    let mut payload = vec![0u8; 8 + elements.len() * stride];
+    payload[0..4].copy_from_slice(&(elements.len() as u32).to_le_bytes());
+    payload[4..8].copy_from_slice(&8u32.to_le_bytes());
+    for (i, &(name, sem_idx, sys_val, comp_ty, reg, mask)) in elements.iter().enumerate() {
+        let name_off = payload.len() as u32;
+        payload.extend_from_slice(name.as_bytes());
+        payload.push(0);
+        let base = 8 + i * stride;
+        payload[base + 4..base + 8].copy_from_slice(&name_off.to_le_bytes());
+        payload[base + 8..base + 12].copy_from_slice(&sem_idx.to_le_bytes());
+        payload[base + 12..base + 16].copy_from_slice(&sys_val.to_le_bytes());
+        payload[base + 16..base + 20].copy_from_slice(&comp_ty.to_le_bytes());
+        payload[base + 20..base + 24].copy_from_slice(&reg.to_le_bytes());
+        payload[base + 24] = mask & 0xF;
+        payload[base + 25] = mask & 0xF;
+    }
+    payload
+}
+
+fn build_dxbc_container(chunks: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
+    let table_end = 32 + chunks.len() * 4;
+    let mut total_size = table_end;
+    for &(_, payload) in chunks {
+        total_size += 8 + payload.len();
+    }
+    let mut out = vec![0u8; 32];
+    out[0..4].copy_from_slice(b"DXBC");
+    out[24..28].copy_from_slice(&(total_size as u32).to_le_bytes());
+    out[28..32].copy_from_slice(&(chunks.len() as u32).to_le_bytes());
+
+    let mut offset = table_end;
+    let mut body = Vec::with_capacity(total_size - table_end);
+    for &(fourcc, payload) in chunks {
+        out.extend_from_slice(&(offset as u32).to_le_bytes());
+        body.extend_from_slice(fourcc);
+        body.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        body.extend_from_slice(payload);
+        offset += 8 + payload.len();
+    }
+    out.extend_from_slice(&body);
+    out
+}
+
+fn validate_with_spirv_val(words: &[u32]) -> Option<String> {
+    let bytes = words_to_bytes(words);
+    let mut child = match Command::new("spirv-val")
+        .args(["--target-env", "vulkan1.3", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(e) => panic!("failed to launch spirv-val: {e}"),
+    };
+    child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(&bytes)
+        .expect("write spirv bytes");
+    let out = child.wait_with_output().expect("wait spirv-val");
+    if out.status.success() {
+        None
+    } else {
+        Some(String::from_utf8_lossy(&out.stderr).into_owned())
+    }
+}
+
+fn minimal_vs_isa() -> Vec<u32> {
+    // v1 = 0.0, v2 = 0.5, v3 = 1.0
+    // exp pos0 v1, v2, v1, v3 (done)
+    // exp param0 v0 (VertexId), off, off, off
+    // s_endpgm ; s_code_end ; s_code_end
+    let mut words = vec![
+        vop1(1, 1, 0x80), // v_mov_b32 v1, 0
+        vop1(1, 2, 0xF0), // v_mov_b32 v2, 0.5
+        vop1(1, 3, 0xF2), // v_mov_b32 v3, 1.0
+    ];
+    words.extend_from_slice(&exp_inst(12, 0xF, 1, 2, 1, 3, false, true, false));
+    words.extend_from_slice(&exp_inst(32, 0x1, 0, 0, 0, 0, false, false, false));
+    words.push(S_ENDPGM);
+    words.push(S_CODE_END);
+    words.push(S_CODE_END);
+    words
+}
+
+fn minimal_ps_isa() -> Vec<u32> {
+    // v0 = 1.0, v1 = 0.5, v2 = 0.0, v3 = 1.0
+    // exp mrt0 v0, v1, v2, v3 (done)
+    // s_endpgm ; s_code_end
+    let mut words = vec![
+        vop1(1, 0, 0xF2), // v_mov_b32 v0, 1.0
+        vop1(1, 1, 0xF0), // v_mov_b32 v1, 0.5
+        vop1(1, 2, 0x80), // v_mov_b32 v2, 0.0
+        vop1(1, 3, 0xF2), // v_mov_b32 v3, 1.0
+    ];
+    words.extend_from_slice(&exp_inst(0, 0xF, 0, 1, 2, 3, false, true, false));
+    words.push(S_ENDPGM);
+    words.push(S_CODE_END);
+    words
+}
+
+fn interpolated_ps_isa() -> Vec<u32> {
+    // v0, v1 = PerspectiveCenter i, j
+    // v_interp_p1_f32 v2, v0, attr0.x
+    // v_interp_p2_f32 v2, v1, attr0.x
+    // v_interp_p1_f32 v3, v0, attr0.y
+    // v_interp_p2_f32 v3, v1, attr0.y
+    // v_mov_b32 v4, 0.0
+    // v_mov_b32 v5, 1.0
+    // exp mrt0 v2, v3, v4, v5 (done)
+    let mut words = vec![
+        vintrp(0, 2, 0, 0, 0),
+        vintrp(1, 2, 0, 0, 1),
+        vintrp(0, 3, 0, 1, 0),
+        vintrp(1, 3, 0, 1, 1),
+        vop1(1, 4, 0x80),
+        vop1(1, 5, 0xF2),
+    ];
+    words.extend_from_slice(&exp_inst(0, 0xF, 2, 3, 4, 5, false, true, false));
+    words.push(S_ENDPGM);
+    words.push(S_CODE_END);
+    words
+}
+
+#[test]
+fn unpack_trims_trailing_code_end_and_handles_xdat_prefix() {
+    let xdat_prefix = b"XDAT\x03\x00\x00\x00\x10\x00\x00\x00\x00\x00\x00\x00";
+    let isa = minimal_vs_isa();
+    let dxil = build_dxil_with_fssm(1, &isa, xdat_prefix);
+
+    assert!(is_nobc_dxil(&dxil));
+    assert!(has_xbch_tail(&dxil));
+
+    let unpacked = unpack_nobc_fssm(&dxil).expect("unpack succeeds");
+    assert_eq!(unpacked.stage, Some(ShaderStage::Vertex));
+    assert_eq!(unpacked.xbch_version, XBCH_VERSION);
+    assert_eq!(unpacked.fssm_version, FSSM_VERSION);
+    assert_eq!(unpacked.section_count, 3);
+    assert_eq!(unpacked.code_off, FSSM_MIN_HEADER_BYTES);
+    assert_eq!(unpacked.code_size, isa.len() * 4);
+    assert_eq!(unpacked.code_end, FSSM_MIN_HEADER_BYTES + isa.len() * 4);
+    // Trailing 2 s_code_end words trimmed while s_endpgm remains.
+    assert_eq!(unpacked.isa.len(), (isa.len() - 2) * 4);
+    assert!(unpacked.isa.ends_with(&S_ENDPGM.to_le_bytes()));
+}
+
+#[test]
+fn vertex_and_fragment_nobc_fssm_compile_and_validate() {
+    let vs_isg = build_sig1_chunk(&[("SV_VertexID", 0, 6, 1, 0, 0x1)]);
+    let vs_osg = build_sig1_chunk(&[
+        ("SV_Position", 0, 1, 3, 0, 0xF),
+        ("TEXCOORD", 0, 0, 3, 1, 0x1),
+    ]);
+    let vs_dxil = build_dxil_with_fssm(1, &minimal_vs_isa(), b"XDAT\x00\x00\x00\x00");
+    let vs_dxbc = build_dxbc_container(&[
+        (b"ISG1", &vs_isg),
+        (b"OSG1", &vs_osg),
+        (b"DXIL", &vs_dxil),
+        (b"PRIV", b"synthetic-vs-priv"),
+    ]);
+
+    let ps_isg = build_sig1_chunk(&[("TEXCOORD", 0, 0, 3, 0, 0x3)]);
+    let ps_osg = build_sig1_chunk(&[("SV_Target", 0, 0, 3, 0, 0xF)]);
+    let ps_const_dxil = build_dxil_with_fssm(0, &minimal_ps_isa(), &[]);
+    let ps_const_dxbc = build_dxbc_container(&[
+        (b"ISG1", &ps_isg),
+        (b"OSG1", &ps_osg),
+        (b"DXIL", &ps_const_dxil),
+        (b"PRIV", b"synthetic-ps-priv"),
+    ]);
+
+    let ps_interp_dxil = build_dxil_with_fssm(0, &interpolated_ps_isa(), &[]);
+    let ps_interp_dxbc = build_dxbc_container(&[
+        (b"ISG1", &ps_isg),
+        (b"OSG1", &ps_osg),
+        (b"DXIL", &ps_interp_dxil),
+    ]);
+
+    let vs_container = parse_dxbc_container(&vs_dxbc).expect("parse VS DXBC");
+    assert_eq!(vs_container.priv_bytes, Some(&b"synthetic-vs-priv"[..]));
+    let ps_container = parse_dxbc_container(&ps_const_dxbc).expect("parse PS DXBC");
+    assert_eq!(ps_container.priv_bytes, Some(&b"synthetic-ps-priv"[..]));
+    assert!(
+        parse_dxbc_container(&ps_interp_dxbc)
+            .unwrap()
+            .priv_bytes
+            .is_none()
+    );
+
+    let vs_spv = compile_nobc_fssm_to_spirv(&vs_container, &vs_dxil, ShaderStage::Vertex, None)
+        .expect("compile VS");
+    assert_eq!(vs_spv[0], SPIRV_MAGIC);
+    assert_eq!(validate_with_spirv_val(&vs_spv), None, "VS spirv-val");
+
+    let ps_spv =
+        compile_nobc_fssm_to_spirv(&ps_container, &ps_const_dxil, ShaderStage::Fragment, None)
+            .expect("compile const PS");
+    assert_eq!(ps_spv[0], SPIRV_MAGIC);
+    assert_eq!(validate_with_spirv_val(&ps_spv), None, "const PS spirv-val");
+
+    let ps_interp_container = parse_dxbc_container(&ps_interp_dxbc).unwrap();
+    let ps_interp_spv = compile_nobc_fssm_to_spirv(
+        &ps_interp_container,
+        &ps_interp_dxil,
+        ShaderStage::Fragment,
+        None,
+    )
+    .expect("compile interp PS");
+    assert_eq!(ps_interp_spv[0], SPIRV_MAGIC);
+    assert_eq!(
+        validate_with_spirv_val(&ps_interp_spv),
+        None,
+        "interp PS spirv-val"
+    );
+
+    // End-to-end ShaderCache path + cache hit check.
+    let cache = ShaderCache::new();
+    let r1 = cache
+        .get_or_compile_with_root_info(&vs_dxbc, ShaderStage::Vertex, None)
+        .expect("ShaderCache VS miss");
+    assert!(!r1.cache_hit);
+    assert_eq!(*r1.words, vs_spv);
+    let r2 = cache
+        .get_or_compile_with_root_info(&vs_dxbc, ShaderStage::Vertex, None)
+        .expect("ShaderCache VS hit");
+    assert!(r2.cache_hit);
+
+    let p1 = cache
+        .get_or_compile_with_root_info(&ps_const_dxbc, ShaderStage::Fragment, None)
+        .expect("ShaderCache PS miss");
+    assert!(!p1.cache_hit);
+    assert_eq!(*p1.words, ps_spv);
+    let p2 = cache
+        .get_or_compile_with_root_info(&ps_const_dxbc, ShaderStage::Fragment, None)
+        .expect("ShaderCache PS hit");
+    assert!(p2.cache_hit);
+}
+
+#[test]
+fn scanner_preserves_stripped_nobc_and_reports_fssm_telemetry() {
+    let vs_isg = build_sig1_chunk(&[("SV_VertexID", 0, 6, 1, 0, 0x1)]);
+    let vs_dxil = build_dxil_with_fssm(1, &minimal_vs_isa(), &[]);
+    let vs_dxbc = build_dxbc_container(&[(b"ISG1", &vs_isg), (b"DXIL", &vs_dxil), (b"PRIV", b"p")]);
+
+    let ps_dxil = build_dxil_with_fssm(0, &minimal_ps_isa(), &[]);
+    let ps_dxbc = build_dxbc_container(&[(b"DXIL", &ps_dxil)]);
+
+    // Valid FSSM that fails closed because it reads user SGPRs s0, s1.
+    let sgpr_isa = [sop2(0, 2, 0, 1), vop1(1, 0, 2), S_ENDPGM];
+    let sgpr_dxil = build_dxil_with_fssm(0, &sgpr_isa, &[]);
+    let sgpr_dxbc = build_dxbc_container(&[(b"DXIL", &sgpr_dxil), (b"PRIV", b"p")]);
+
+    let mut scanner = DxilScanner::new(DxilScanOptions {
+        max_containers: None,
+        spirv_val_requested: true,
+    });
+    scanner.set_spirv_val_available(true);
+    let mut validator = |words: &[u32]| validate_with_spirv_val(words).map(|_| "invalid_spv");
+    for c in [&vs_dxbc, &vs_dxbc, &ps_dxbc, &sgpr_dxbc] {
+        scanner.scan_container_with_validator(c, &mut validator);
+    }
+    let sum = scanner.finish();
+
+    // Backwards-compatible stripped_nobc counters remain unchanged.
+    assert_eq!(sum.compile_outcomes_unique.stripped_nobc, 3);
+    assert_eq!(sum.compile_outcomes_unique.stripped_nobc_with_priv, 2);
+    assert_eq!(sum.compile_outcomes.stripped_nobc, 4);
+    assert_eq!(sum.compile_outcomes.stripped_nobc_with_priv, 3);
+
+    // New additive nobc_fssm telemetry.
+    assert_eq!(sum.nobc_fssm.unpacked_unique, 3);
+    assert_eq!(sum.nobc_fssm.compiled_ok_unique, 2);
+    assert_eq!(sum.nobc_fssm.compiled_failed_unique, 1);
+    assert_eq!(sum.nobc_fssm.spirv_val_passed_unique, 2);
+    assert_eq!(sum.nobc_fssm.spirv_val_failed_unique, 0);
+    assert_eq!(sum.nobc_fssm.failure_reasons.len(), 1);
+    assert_eq!(
+        sum.nobc_fssm.failure_reasons[0].reason,
+        "NOBC FSSM user SGPR binding layout unavailable"
+    );
+    assert_eq!(sum.nobc_fssm.failure_reasons[0].unique, 1);
+    assert_eq!(sum.nobc_fssm.failure_reasons[0].total, 1);
+}
+
+#[test]
+fn unpack_rejects_malformed_xbch_and_fssm_inputs() {
+    let fssm = build_fssm_image(&minimal_ps_isa(), 1);
+    let comp = zlib_compress(&fssm);
+
+    // Missing XBCH header.
+    let missing_xbch = build_nobc_dxil_chunk(0, 6, 0, b"XDAT\x00\x00\x00\x00");
+    assert!(!has_xbch_tail(&missing_xbch));
+    assert!(matches!(
+        unpack_nobc_fssm(&missing_xbch),
+        Err(ShaderBridgeError::Malformed(_))
+    ));
+
+    // Bad XBCH version.
+    let bad_ver = build_nobc_dxil_chunk(0, 6, 0, &build_xbch_envelope(2, &comp, fssm.len() as u32));
+    assert!(matches!(
+        unpack_nobc_fssm(&bad_ver),
+        Err(ShaderBridgeError::Unsupported(_))
+    ));
+
+    // Corrupt zlib stream.
+    let corrupt_zlib = build_nobc_dxil_chunk(
+        0,
+        6,
+        0,
+        &build_xbch_envelope(XBCH_VERSION, b"\x78\x9c\xff\xff\xff", fssm.len() as u32),
+    );
+    assert!(matches!(
+        unpack_nobc_fssm(&corrupt_zlib),
+        Err(ShaderBridgeError::Malformed(_))
+    ));
+
+    // Zip bomb: declared uncompressed_size exceeds 16 MiB cap.
+    let bomb_default = build_nobc_dxil_chunk(
+        0,
+        6,
+        0,
+        &build_xbch_envelope(
+            XBCH_VERSION,
+            &comp,
+            (MAX_FSSM_UNCOMPRESSED_BYTES as u32) + 4,
+        ),
+    );
+    assert!(matches!(
+        unpack_nobc_fssm(&bomb_default),
+        Err(ShaderBridgeError::Malformed(_))
+    ));
+
+    // Decompressed payload exceeds explicit small limit.
+    let over_small_limit = build_nobc_dxil_chunk(
+        0,
+        6,
+        0,
+        &build_xbch_envelope(XBCH_VERSION, &comp, fssm.len() as u32),
+    );
+    assert!(matches!(
+        unpack_nobc_fssm_with_limit(&over_small_limit, 64),
+        Err(ShaderBridgeError::Malformed(_))
+    ));
+
+    // Uncompressed size mismatch.
+    let mismatch = build_nobc_dxil_chunk(
+        0,
+        6,
+        0,
+        &build_xbch_envelope(XBCH_VERSION, &comp, (fssm.len() + 4) as u32),
+    );
+    assert!(matches!(
+        unpack_nobc_fssm(&mismatch),
+        Err(ShaderBridgeError::Malformed(_))
+    ));
+
+    // Truncated compressed stream.
+    let mut trunc_env = build_xbch_envelope(XBCH_VERSION, &comp, fssm.len() as u32);
+    trunc_env.truncate(trunc_env.len() - 2);
+    let trunc_dxil = build_nobc_dxil_chunk(0, 6, 0, &trunc_env);
+    assert!(matches!(
+        unpack_nobc_fssm(&trunc_dxil),
+        Err(ShaderBridgeError::Malformed(_))
+    ));
+
+    // Bad FSSM magic.
+    let mut bad_magic_fssm = fssm.clone();
+    bad_magic_fssm[0..4].copy_from_slice(b"NOPE");
+    let bad_magic_dxil = build_nobc_dxil_chunk(
+        0,
+        6,
+        0,
+        &build_xbch_envelope(
+            XBCH_VERSION,
+            &zlib_compress(&bad_magic_fssm),
+            bad_magic_fssm.len() as u32,
+        ),
+    );
+    assert!(matches!(
+        unpack_nobc_fssm(&bad_magic_dxil),
+        Err(ShaderBridgeError::Malformed(_))
+    ));
+
+    // Bad FSSM version.
+    let mut bad_fssm_ver = fssm.clone();
+    bad_fssm_ver[0x04..0x08].copy_from_slice(&0x200u32.to_le_bytes());
+    let bad_fssm_ver_dxil = build_nobc_dxil_chunk(
+        0,
+        6,
+        0,
+        &build_xbch_envelope(
+            XBCH_VERSION,
+            &zlib_compress(&bad_fssm_ver),
+            bad_fssm_ver.len() as u32,
+        ),
+    );
+    assert!(matches!(
+        unpack_nobc_fssm(&bad_fssm_ver_dxil),
+        Err(ShaderBridgeError::Unsupported(_))
+    ));
+
+    // Misaligned code_off.
+    let mut misaligned = fssm.clone();
+    let misaligned_len = misaligned.len() as u32;
+    misaligned[0xC0..0xC4].copy_from_slice(&((FSSM_MIN_HEADER_BYTES + 2) as u32).to_le_bytes());
+    misaligned[0xE8..0xEC].copy_from_slice(&misaligned_len.to_le_bytes());
+    let misaligned_dxil = build_nobc_dxil_chunk(
+        0,
+        6,
+        0,
+        &build_xbch_envelope(
+            XBCH_VERSION,
+            &zlib_compress(&misaligned),
+            misaligned.len() as u32,
+        ),
+    );
+    assert!(matches!(
+        unpack_nobc_fssm(&misaligned_dxil),
+        Err(ShaderBridgeError::Malformed(_))
+    ));
+
+    // code_off + code_size != code_end.
+    let mut bad_end = fssm.clone();
+    let bad_end_val = (bad_end.len() - 4) as u32;
+    bad_end[0xE8..0xEC].copy_from_slice(&bad_end_val.to_le_bytes());
+    let bad_end_dxil = build_nobc_dxil_chunk(
+        0,
+        6,
+        0,
+        &build_xbch_envelope(XBCH_VERSION, &zlib_compress(&bad_end), bad_end.len() as u32),
+    );
+    assert!(matches!(
+        unpack_nobc_fssm(&bad_end_dxil),
+        Err(ShaderBridgeError::Malformed(_))
+    ));
+
+    // Truncated FSSM header (< 0xF0 bytes).
+    let short_fssm = vec![0u8; 64];
+    let short_dxil = build_nobc_dxil_chunk(
+        0,
+        6,
+        0,
+        &build_xbch_envelope(
+            XBCH_VERSION,
+            &zlib_compress(&short_fssm),
+            short_fssm.len() as u32,
+        ),
+    );
+    assert!(matches!(
+        unpack_nobc_fssm(&short_dxil),
+        Err(ShaderBridgeError::Malformed(_))
+    ));
+
+    // ISA containing only s_code_end padding.
+    let pad_only_dxil = build_dxil_with_fssm(0, &[S_CODE_END, S_CODE_END], &[]);
+    assert!(matches!(
+        unpack_nobc_fssm(&pad_only_dxil),
+        Err(ShaderBridgeError::Malformed(_))
+    ));
+}
+
+#[test]
+fn compile_fails_closed_on_stage_mismatch_compute_and_unmapped_inputs() {
+    let ps_dxil = build_dxil_with_fssm(0, &minimal_ps_isa(), &[]);
+    let ps_dxbc = build_dxbc_container(&[(b"DXIL", &ps_dxil)]);
+    let ps_container = parse_dxbc_container(&ps_dxbc).unwrap();
+    assert!(matches!(
+        compile_nobc_fssm_to_spirv(&ps_container, &ps_dxil, ShaderStage::Vertex, None),
+        Err(ShaderBridgeError::Malformed(_))
+    ));
+
+    // Compute stage metadata unavailable -> fails closed.
+    let cs_dxil = build_dxil_with_fssm(5, &[S_ENDPGM], &[]);
+    let cs_dxbc = build_dxbc_container(&[(b"DXIL", &cs_dxil)]);
+    let cs_container = parse_dxbc_container(&cs_dxbc).unwrap();
+    assert!(matches!(
+        compile_nobc_fssm_to_spirv(&cs_container, &cs_dxil, ShaderStage::Compute, None),
+        Err(ShaderBridgeError::Unsupported(_))
+    ));
+
+    // Vertex shader with generic attribute in ISG1 reading v0 -> fails closed.
+    let vs_attr_isg = build_sig1_chunk(&[("POSITION", 0, 0, 3, 0, 0xF)]);
+    let vs_dxil = build_dxil_with_fssm(1, &minimal_vs_isa(), &[]);
+    let vs_attr_dxbc = build_dxbc_container(&[(b"ISG1", &vs_attr_isg), (b"DXIL", &vs_dxil)]);
+    let vs_attr_container = parse_dxbc_container(&vs_attr_dxbc).unwrap();
+    assert!(matches!(
+        compile_nobc_fssm_to_spirv(&vs_attr_container, &vs_dxil, ShaderStage::Vertex, None),
+        Err(ShaderBridgeError::Unsupported(_))
+    ));
+
+    // Fragment shader reading unmapped VGPR v2 (not barycentric) -> fails closed.
+    let mut bad_ps = exp_inst(0, 0x1, 2, 0, 0, 0, false, true, false).to_vec();
+    bad_ps.push(S_ENDPGM);
+    let bad_ps_dxil = build_dxil_with_fssm(0, &bad_ps, &[]);
+    let bad_ps_dxbc = build_dxbc_container(&[(b"DXIL", &bad_ps_dxil)]);
+    let bad_ps_container = parse_dxbc_container(&bad_ps_dxbc).unwrap();
+    assert!(matches!(
+        compile_nobc_fssm_to_spirv(&bad_ps_container, &bad_ps_dxil, ShaderStage::Fragment, None),
+        Err(ShaderBridgeError::Unsupported(_))
+    ));
+
+    // Header with unsupported shader kind (GS -> stage = None) fails closed instead of defaulting.
+    let gs_dxil = build_dxil_with_fssm(2, &minimal_ps_isa(), &[]);
+    let gs_dxbc = build_dxbc_container(&[(b"DXIL", &gs_dxil)]);
+    let gs_container = parse_dxbc_container(&gs_dxbc).unwrap();
+    assert!(matches!(
+        compile_nobc_fssm_to_spirv(&gs_container, &gs_dxil, ShaderStage::Fragment, None),
+        Err(ShaderBridgeError::Unsupported(_))
+    ));
+
+    // Vertex shader with `exp null` (9) or aux `pos1` (13) fails closed under ParamWidths::default().
+    for bad_target in [9u32, 13u32] {
+        let mut bad_vs = exp_inst(bad_target, 0xF, 0, 0, 0, 0, false, true, false).to_vec();
+        bad_vs.push(S_ENDPGM);
+        let bad_vs_dxil = build_dxil_with_fssm(1, &bad_vs, &[]);
+        let bad_vs_dxbc = build_dxbc_container(&[(b"DXIL", &bad_vs_dxil)]);
+        let bad_vs_container = parse_dxbc_container(&bad_vs_dxbc).unwrap();
+        let err =
+            compile_nobc_fssm_to_spirv(&bad_vs_container, &bad_vs_dxil, ShaderStage::Vertex, None)
+                .expect_err("expected Unsupported for disallowed VS exp target");
+        assert!(
+            matches!(
+                err,
+                ShaderBridgeError::Unsupported("NOBC FSSM unsupported exp target for stage")
+            ),
+            "unexpected error for target {bad_target}: {err:?}"
+        );
+    }
+
+    // RMW scalar op `s_addk_i32 s0, 4` reading entry user SGPR s0 fails closed.
+    let mut rmw_sgpr = vec![
+        0xB780_0004u32, // s_addk_i32 s0, 4
+        vop1(1, 0, 0xF2),
+    ];
+    rmw_sgpr.extend_from_slice(&exp_inst(0, 0x1, 0, 0, 0, 0, false, true, false));
+    rmw_sgpr.push(S_ENDPGM);
+    let rmw_sgpr_dxil = build_dxil_with_fssm(0, &rmw_sgpr, &[]);
+    let rmw_sgpr_dxbc = build_dxbc_container(&[(b"DXIL", &rmw_sgpr_dxil)]);
+    let rmw_sgpr_container = parse_dxbc_container(&rmw_sgpr_dxbc).unwrap();
+    let err = compile_nobc_fssm_to_spirv(
+        &rmw_sgpr_container,
+        &rmw_sgpr_dxil,
+        ShaderStage::Fragment,
+        None,
+    )
+    .expect_err("expected Unsupported for s_addk_i32 entry SGPR read");
+    assert!(
+        matches!(
+            err,
+            ShaderBridgeError::Unsupported("NOBC FSSM user SGPR binding layout unavailable")
+        ),
+        "unexpected error for s_addk_i32: {err:?}"
+    );
+
+    // `v_swap_b32 v2, v3` reads its destination `v2` even when `v3` is freshly written.
+    let mut swap_vgpr = vec![
+        vop1(1, 3, 0xF2),         // v_mov_b32 v3, 1.0
+        vop1(0x65, 2, 0x100 + 3), // v_swap_b32 v2, v3 (reads entry v2 via dst)
+    ];
+    swap_vgpr.extend_from_slice(&exp_inst(0, 0x1, 3, 0, 0, 0, false, true, false));
+    swap_vgpr.push(S_ENDPGM);
+    let swap_dxil = build_dxil_with_fssm(0, &swap_vgpr, &[]);
+    let swap_dxbc = build_dxbc_container(&[(b"DXIL", &swap_dxil)]);
+    let swap_container = parse_dxbc_container(&swap_dxbc).unwrap();
+    let err = compile_nobc_fssm_to_spirv(&swap_container, &swap_dxil, ShaderStage::Fragment, None)
+        .expect_err("expected Unsupported for v_swap_b32 entry dst read");
+    assert!(
+        matches!(
+            err,
+            ShaderBridgeError::Unsupported("NOBC FSSM fragment VGPR input mapping unavailable")
+        ),
+        "unexpected error for v_swap_b32: {err:?}"
+    );
+
+    // `v_movrels_b32 v4, v2` implicitly reads VGPR0 (and indexed window v[2..vgprs]).
+    let mut movrels_vgpr = vec![
+        vop1(1, 2, 0xF2),         // v_mov_b32 v2, 1.0
+        vop1(0x43, 4, 0x100 + 2), // v_movrels_b32 v4, v2 (reads v0 + v[2..vgprs])
+    ];
+    movrels_vgpr.extend_from_slice(&exp_inst(0, 0x1, 4, 0, 0, 0, false, true, false));
+    movrels_vgpr.push(S_ENDPGM);
+    let movrels_dxil = build_dxil_with_fssm(0, &movrels_vgpr, &[]);
+    let movrels_dxbc = build_dxbc_container(&[(b"DXIL", &movrels_dxil)]);
+    let movrels_container = parse_dxbc_container(&movrels_dxbc).unwrap();
+    let err = compile_nobc_fssm_to_spirv(
+        &movrels_container,
+        &movrels_dxil,
+        ShaderStage::Fragment,
+        None,
+    )
+    .expect_err("expected Unsupported for v_movrels_b32 implicit entry VGPR read");
+    assert!(
+        matches!(
+            err,
+            ShaderBridgeError::Unsupported("NOBC FSSM fragment VGPR input mapping unavailable")
+        ),
+        "unexpected error for v_movrels_b32: {err:?}"
+    );
+}

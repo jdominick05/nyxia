@@ -28,6 +28,7 @@ pub mod dxil_scan;
 pub mod exports;
 pub mod fence;
 pub mod heap;
+pub mod nobc_fssm;
 pub mod pipeline;
 mod placement;
 pub mod queue;

@@ -133,6 +133,22 @@ struct TopBlockerJson {
     total: u64,
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+struct NobcFssmJson {
+    #[serde(default)]
+    unpacked_unique: u64,
+    #[serde(default)]
+    compiled_ok_unique: u64,
+    #[serde(default)]
+    compiled_failed_unique: u64,
+    #[serde(default)]
+    spirv_val_passed_unique: u64,
+    #[serde(default)]
+    spirv_val_failed_unique: u64,
+    #[serde(default)]
+    failure_reasons: Vec<ReasonCountJson>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 struct DxilScanSummaryJson {
     schema_version: u32,
@@ -148,6 +164,8 @@ struct DxilScanSummaryJson {
     compile_outcomes: CompileOutcomesJson,
     compile_outcomes_unique: CompileOutcomesJson,
     spirv_val: SpirvValJson,
+    #[serde(default)]
+    nobc_fssm: NobcFssmJson,
     shader_models: Vec<ShaderModelJson>,
     #[serde(default)]
     stripped_nobc_shader_models: Vec<ShaderModelJson>,
@@ -208,6 +226,23 @@ impl From<&DxilScanSummary> for DxilScanSummaryJson {
                 failure_categories: s
                     .spirv_val
                     .failure_categories
+                    .iter()
+                    .map(|r| ReasonCountJson {
+                        reason: r.reason.clone(),
+                        unique: r.unique,
+                        total: r.total,
+                    })
+                    .collect(),
+            },
+            nobc_fssm: NobcFssmJson {
+                unpacked_unique: s.nobc_fssm.unpacked_unique,
+                compiled_ok_unique: s.nobc_fssm.compiled_ok_unique,
+                compiled_failed_unique: s.nobc_fssm.compiled_failed_unique,
+                spirv_val_passed_unique: s.nobc_fssm.spirv_val_passed_unique,
+                spirv_val_failed_unique: s.nobc_fssm.spirv_val_failed_unique,
+                failure_reasons: s
+                    .nobc_fssm
+                    .failure_reasons
                     .iter()
                     .map(|r| ReasonCountJson {
                         reason: r.reason.clone(),
@@ -577,6 +612,17 @@ pub(crate) fn render_text_report(summary: &DxilScanSummary) -> String {
         out.push_str(&format!(
             "Stripped NOBC Shader Models: {}\n",
             format_shader_models(&summary.stripped_nobc_shader_models)
+        ));
+    }
+    if summary.nobc_fssm.unpacked_unique > 0 || !summary.nobc_fssm.failure_reasons.is_empty() {
+        let nf = &summary.nobc_fssm;
+        out.push_str(&format!(
+            "NOBC FSSM (unique): unpacked={} compiled_ok={} compiled_failed={} spirv_val_passed={} spirv_val_failed={}\n",
+            nf.unpacked_unique,
+            nf.compiled_ok_unique,
+            nf.compiled_failed_unique,
+            nf.spirv_val_passed_unique,
+            nf.spirv_val_failed_unique
         ));
     }
     if !summary.spirv_val.requested {
@@ -1549,6 +1595,7 @@ mod tests {
                 skipped_non_dxil: 0,
             },
             spirv_val,
+            nobc_fssm: NobcFssmJson::default(),
             shader_models: Vec::new(),
             stripped_nobc_shader_models: Vec::new(),
             unsupported_dxops: Vec::new(),

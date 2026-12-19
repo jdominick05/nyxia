@@ -2081,6 +2081,7 @@ name = "nyxia-d3d12"
 version = "0.1.0-alpha.1"
 dependencies = [
  "blake3",
+ "flate2",
  "gantry-host",
  "gantry-host-api",
  "gfx10-spv",
