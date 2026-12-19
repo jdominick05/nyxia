@@ -12,17 +12,28 @@ use gantry_host_api::mock::MockHost;
 use nyxia_d3d12::cmdlist::ID3D12GraphicsCommandList;
 use nyxia_d3d12::com::{
     ComPtr, E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, E_POINTER, GUID, HRESULT,
-    IID_ID3D12COMMAND_ALLOCATOR, IID_ID3D12COMMAND_QUEUE, IID_ID3D12DEVICE_CHILD, IID_ID3D12FENCE,
-    IID_ID3D12GRAPHICS_COMMAND_LIST, IID_ID3D12OBJECT, IID_ID3D12PAGEABLE, IID_IUNKNOWN, S_OK,
+    IID_ID3D12COMMAND_ALLOCATOR, IID_ID3D12COMMAND_QUEUE, IID_ID3D12DEVICE_CHILD,
+    IID_ID3D12DEVICE11, IID_ID3D12FENCE, IID_ID3D12GRAPHICS_COMMAND_LIST, IID_ID3D12OBJECT,
+    IID_ID3D12PAGEABLE, IID_IUNKNOWN, S_OK,
 };
-use nyxia_d3d12::device::create_device;
+use nyxia_d3d12::device::{DeviceOrigin, create_device};
+use nyxia_d3d12::dxgi::FrameSink;
+use nyxia_d3d12::exports::{
+    D3D12RuntimeContext, win64_d3d12_create_device, win64_d3d12_xbox_create_device,
+};
 use nyxia_d3d12::queue::{
     ID3D12CommandQueue, ID3D12CommandQueueVtbl, ID3D12CommandQueueXboxDiscoveryVtbl,
     PUBLIC_QUEUE_SLOT_COUNT, QUEUE_TIMESTAMP_FREQUENCY_HZ, XBOX_QUEUE_EXT_BASE_SLOT,
-    XBOX_QUEUE_EXT_SLOT_COUNT, XBOX_QUEUE_PRESENT_X_DISCOVERY_INDEX, XBOX_QUEUE_PRESENT_X_SLOT,
-    discovery_vtbl, new_command_queue,
+    XBOX_QUEUE_EXT_SLOT_COUNT, XBOX_QUEUE_GET_CLOCK_CALIBRATION_DISCOVERY_INDEX,
+    XBOX_QUEUE_GET_CLOCK_CALIBRATION_SLOT, XBOX_QUEUE_GET_DESC_DISCOVERY_INDEX,
+    XBOX_QUEUE_GET_DESC_SLOT, XBOX_QUEUE_GET_TIMESTAMP_FREQUENCY_SLOT,
+    XBOX_QUEUE_PRESENT_X_DISCOVERY_INDEX, XBOX_QUEUE_PRESENT_X_SLOT,
+    XBOX_QUEUE_RESUME_X_DISCOVERY_INDEX, XBOX_QUEUE_RESUME_X_SLOT,
+    XBOX_QUEUE_SUSPEND_X_DISCOVERY_INDEX, XBOX_QUEUE_SUSPEND_X_SLOT, discovery_vtbl,
+    discovery_vtbl_xbox, is_active_queue, new_command_queue, new_command_queue_for_origin,
 };
 use nyxia_d3d12::resource::UploadTracker;
+use nyxia_d3d12::trace::guid_to_bytes;
 use nyxia_d3d12::types::{
     D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_DESC,
     D3D12_FENCE_FLAG_NONE,
@@ -173,12 +184,9 @@ fn queue_vtable_layout_offsets_and_non_null_handlers() {
     assert_eq!(unsafe { *raw.add(13) }, q_vt.end_event as usize);
     assert_eq!(unsafe { *raw.add(14) }, q_vt.signal as usize);
     assert_eq!(unsafe { *raw.add(15) }, q_vt.wait as usize);
-    assert_eq!(
-        unsafe { *raw.add(16) },
-        q_vt.get_timestamp_frequency as usize
-    );
-    assert_eq!(unsafe { *raw.add(17) }, q_vt.get_clock_calibration as usize);
-    assert_eq!(unsafe { *raw.add(18) }, q_vt.get_desc as usize);
+    assert_eq!(unsafe { *raw.add(16) }, q_vt.get_timestamp_frequency.addr());
+    assert_eq!(unsafe { *raw.add(17) }, q_vt.get_clock_calibration.addr());
+    assert_eq!(unsafe { *raw.add(18) }, q_vt.get_desc.addr());
 
     // Linker ICF may legitimately merge identical stub bodies in optimized builds, so
     // address distinctness is not guaranteed; assert non-null raw slots and exact mapping
@@ -188,8 +196,8 @@ fn queue_vtable_layout_offsets_and_non_null_handlers() {
         let slot = XBOX_QUEUE_EXT_BASE_SLOT as usize + index;
         let ptr = unsafe { *raw.add(slot) };
         assert_ne!(ptr, 0, "discovery slot {slot} is null");
-        assert_eq!(ptr, q_vt.xbox_discovery.slots[index] as usize);
-        assert_eq!(ptr, built_discovery.slots[index] as usize);
+        assert_eq!(ptr, q_vt.xbox_discovery.slot_addr(index));
+        assert_eq!(ptr, built_discovery.slot_addr(index));
     }
 }
 
@@ -293,7 +301,7 @@ fn queue_get_desc_round_trip() {
         node_mask: 0xDEAD_BEEF,
     };
     let mut out_msvc = sentinel;
-    let ret = unsafe { (q_vt.get_desc)(qp, std::ptr::from_mut(&mut out_msvc).cast()) };
+    let ret = unsafe { (q_vt.get_desc.get_desc)(qp, std::ptr::from_mut(&mut out_msvc).cast()) };
     assert_eq!(ret, std::ptr::from_mut(&mut out_msvc));
     assert_eq!(out_msvc, desc);
     assert_eq!(unsafe { *(qp as *const usize) }, header_before);
@@ -311,7 +319,7 @@ fn queue_get_desc_round_trip() {
     let mut untouched = sentinel;
     assert!(
         unsafe {
-            (q_vt.get_desc)(
+            (q_vt.get_desc.get_desc)(
                 std::ptr::null_mut(),
                 std::ptr::from_mut(&mut untouched).cast(),
             )
@@ -329,20 +337,20 @@ fn queue_get_desc_round_trip() {
         .is_null()
     );
     assert_eq!(untouched, sentinel);
-    assert!(unsafe { (q_vt.get_desc)(qp, std::ptr::null_mut()) }.is_null());
+    assert!(unsafe { (q_vt.get_desc.get_desc)(qp, std::ptr::null_mut()) }.is_null());
     assert!(unsafe { raw_get_desc(std::ptr::null_mut(), qp) }.is_null());
 
     // Misaligned output buffer is rejected without writing.
     let mut buf = [0xA5u8; std::mem::size_of::<D3D12_COMMAND_QUEUE_DESC>() + 8];
     let misaligned = unsafe { buf.as_mut_ptr().add(1) };
-    assert!(unsafe { (q_vt.get_desc)(qp, misaligned.cast()) }.is_null());
+    assert!(unsafe { (q_vt.get_desc.get_desc)(qp, misaligned.cast()) }.is_null());
     assert!(unsafe { raw_get_desc(misaligned.cast(), qp) }.is_null());
     assert!(buf.iter().all(|&b| b == 0xA5));
 
     // Self-alias and two live queues are rejected without corrupting either object.
-    assert!(unsafe { (q_vt.get_desc)(qp, qp) }.is_null());
-    assert!(unsafe { (q_vt.get_desc)(qp, qp2) }.is_null());
-    assert!(unsafe { (q_vt.get_desc)(qp2, qp) }.is_null());
+    assert!(unsafe { (q_vt.get_desc.get_desc)(qp, qp) }.is_null());
+    assert!(unsafe { (q_vt.get_desc.get_desc)(qp, qp2) }.is_null());
+    assert!(unsafe { (q_vt.get_desc.get_desc)(qp2, qp) }.is_null());
     assert_eq!(unsafe { *(qp as *const usize) }, header_before);
     assert_eq!(unsafe { *(qp2 as *const usize) }, header2_before);
     assert_eq!(queue.ref_count(), 1);
@@ -351,8 +359,14 @@ fn queue_get_desc_round_trip() {
     // Dropped queue is unregistered and refused.
     drop(queue2);
     let mut stale_out = sentinel;
-    assert!(unsafe { (q_vt.get_desc)(qp2, std::ptr::from_mut(&mut stale_out).cast()) }.is_null());
-    assert!(unsafe { (q_vt.get_desc)(std::ptr::from_mut(&mut stale_out).cast(), qp2) }.is_null());
+    assert!(
+        unsafe { (q_vt.get_desc.get_desc)(qp2, std::ptr::from_mut(&mut stale_out).cast()) }
+            .is_null()
+    );
+    assert!(
+        unsafe { (q_vt.get_desc.get_desc)(std::ptr::from_mut(&mut stale_out).cast(), qp2) }
+            .is_null()
+    );
     assert_eq!(stale_out, sentinel);
 
     assert_eq!(unsafe { *(qp as *const usize) }, header_before);
@@ -930,7 +944,7 @@ fn queue_discovery_tail_is_safe_e_notimpl() {
         let slot = XBOX_QUEUE_EXT_BASE_SLOT as usize + index;
         let ptr = unsafe { *raw.add(slot) };
         assert_ne!(ptr, 0, "discovery slot {slot} is null");
-        assert_eq!(ptr, q_vt.xbox_discovery.slots[index] as usize);
+        assert_eq!(ptr, q_vt.xbox_discovery.slot_addr(index));
         let tail = slot_fn!(raw, slot, TailFn);
 
         if index == XBOX_QUEUE_PRESENT_X_DISCOVERY_INDEX {
@@ -1114,4 +1128,391 @@ fn queue_discovery_trace_child_process_first_hit_and_disabled() {
     assert!(disabled_text.contains("QUEUE_TRACE_CHILD_RAN"));
     assert!(!disabled_text.contains("ID3D12CommandQueue.ext_slot["));
     assert!(!disabled_text.contains("ID3D12CommandQueue::PresentX"));
+}
+
+fn create_xbox_test_queue(desc: D3D12_COMMAND_QUEUE_DESC) -> ComPtr<ID3D12CommandQueue> {
+    new_command_queue_for_origin(
+        Arc::new(MockHost::new()),
+        Arc::new(UploadTracker::default()),
+        desc,
+        DeviceOrigin::Xbox,
+    )
+}
+
+#[test]
+fn xbox_queue_vtable_layout_and_discovery_bindings() {
+    assert_eq!(XBOX_QUEUE_GET_TIMESTAMP_FREQUENCY_SLOT, 18);
+    assert_eq!(XBOX_QUEUE_GET_CLOCK_CALIBRATION_SLOT, 19);
+    assert_eq!(XBOX_QUEUE_GET_CLOCK_CALIBRATION_DISCOVERY_INDEX, 0);
+    assert_eq!(XBOX_QUEUE_GET_DESC_SLOT, 20);
+    assert_eq!(XBOX_QUEUE_GET_DESC_DISCOVERY_INDEX, 1);
+    assert_eq!(XBOX_QUEUE_SUSPEND_X_SLOT, 23);
+    assert_eq!(XBOX_QUEUE_SUSPEND_X_DISCOVERY_INDEX, 4);
+    assert_eq!(XBOX_QUEUE_RESUME_X_SLOT, 24);
+    assert_eq!(XBOX_QUEUE_RESUME_X_DISCOVERY_INDEX, 5);
+    assert_eq!(XBOX_QUEUE_PRESENT_X_SLOT, 32);
+    assert_eq!(XBOX_QUEUE_PRESENT_X_DISCOVERY_INDEX, 13);
+
+    let queue = create_xbox_test_queue(non_default_desc());
+    assert_eq!(queue.state.device_origin, DeviceOrigin::Xbox);
+    let qp = queue.as_void_ptr();
+    let q_vt = unsafe { &*queue.vtbl };
+    let raw = unsafe { *(qp as *const *const usize) };
+    let built_xbox = discovery_vtbl_xbox();
+    let win_queue = create_test_queue();
+    let win_raw = unsafe { *(win_queue.as_void_ptr() as *const *const usize) };
+
+    for slot in 0..(PUBLIC_QUEUE_SLOT_COUNT as usize + XBOX_QUEUE_EXT_SLOT_COUNT) {
+        assert_ne!(
+            unsafe { *raw.add(slot) },
+            0,
+            "xbox slot {slot} must be non-null"
+        );
+    }
+
+    // Slots 0..=15 match Windows-origin.
+    for slot in 0..16usize {
+        assert_eq!(unsafe { *raw.add(slot) }, unsafe { *win_raw.add(slot) });
+    }
+
+    // Shifted Xbox slots match the Windows handlers at their new offsets.
+    assert_eq!(unsafe { *raw.add(18) }, unsafe { *win_raw.add(16) });
+    assert_eq!(unsafe { *raw.add(19) }, unsafe { *win_raw.add(17) });
+    assert_eq!(unsafe { *raw.add(20) }, unsafe { *win_raw.add(18) });
+    assert_eq!(unsafe { *raw.add(32) }, unsafe { *win_raw.add(32) });
+
+    // Discovery tail matches `discovery_vtbl_xbox()`.
+    for index in 0..XBOX_QUEUE_EXT_SLOT_COUNT {
+        let slot = XBOX_QUEUE_EXT_BASE_SLOT as usize + index;
+        assert_eq!(
+            unsafe { *raw.add(slot) },
+            q_vt.xbox_discovery.slot_addr(index)
+        );
+        assert_eq!(unsafe { *raw.add(slot) }, built_xbox.slot_addr(index));
+    }
+}
+
+#[test]
+fn xbox_queue_slot18_writes_only_eight_bytes_preserving_adjacent_sentinel() {
+    let queue = create_xbox_test_queue(non_default_desc());
+    let qp = queue.as_void_ptr();
+    let raw = unsafe { *(qp as *const *const usize) };
+    let header_before = unsafe { *(qp as *const usize) };
+
+    type GetTimestampFrequencyFn = unsafe extern "win64" fn(*mut c_void, *mut u64) -> HRESULT;
+    let get_freq = slot_fn!(raw, 18usize, GetTimestampFrequencyFn);
+
+    let mut out = [0u64, 0xDEAD_BEEF_CAFE_BABE];
+    assert_eq!(unsafe { get_freq(qp, out.as_mut_ptr()) }, S_OK);
+    assert_eq!(out[0], QUEUE_TIMESTAMP_FREQUENCY_HZ);
+    assert_eq!(
+        out[1], 0xDEAD_BEEF_CAFE_BABE,
+        "slot 18 must write only 8 bytes on Xbox-origin queue"
+    );
+    assert_eq!(unsafe { *(qp as *const usize) }, header_before);
+    assert_eq!(queue.ref_count(), 1);
+
+    // Null and misaligned output pointers are rejected with E_INVALIDARG.
+    assert_eq!(unsafe { get_freq(qp, std::ptr::null_mut()) }, E_INVALIDARG);
+    let mut storage = [0xA5A5_A5A5_A5A5_A5A5u64; 4];
+    let storage_before = storage;
+    let misaligned = unsafe { storage.as_mut_ptr().cast::<u8>().add(1) } as *mut u64;
+    assert_eq!(unsafe { get_freq(qp, misaligned) }, E_INVALIDARG);
+    assert_eq!(storage, storage_before);
+}
+
+#[test]
+fn xbox_queue_slot19_clock_calibration_writes_both_timestamps() {
+    let queue = create_xbox_test_queue(non_default_desc());
+    let qp = queue.as_void_ptr();
+    let raw = unsafe { *(qp as *const *const usize) };
+
+    type GetClockCalibrationFn =
+        unsafe extern "win64" fn(*mut c_void, *mut u64, *mut u64) -> HRESULT;
+    let get_cal = slot_fn!(raw, 19usize, GetClockCalibrationFn);
+
+    let mut gpu1 = 0x1111_1111_1111_1111u64;
+    let mut cpu1 = 0x2222_2222_2222_2222u64;
+    assert_eq!(unsafe { get_cal(qp, &mut gpu1, &mut cpu1) }, S_OK);
+    assert_eq!(gpu1, cpu1);
+    assert_ne!(gpu1, 0x1111_1111_1111_1111u64);
+
+    let mut gpu2 = 0u64;
+    let mut cpu2 = 0u64;
+    assert_eq!(unsafe { get_cal(qp, &mut gpu2, &mut cpu2) }, S_OK);
+    assert_eq!(gpu2, cpu2);
+    assert!(gpu2 >= gpu1);
+
+    assert_eq!(
+        unsafe { get_cal(qp, std::ptr::null_mut(), &mut cpu2) },
+        E_INVALIDARG
+    );
+    assert_eq!(
+        unsafe { get_cal(qp, &mut gpu2, std::ptr::null_mut()) },
+        E_INVALIDARG
+    );
+}
+
+#[test]
+fn xbox_queue_slot20_get_desc_dual_convention_sret_and_refusals() {
+    let desc = non_default_desc();
+    let host: Arc<dyn HostGpu> = Arc::new(MockHost::new());
+    let tracker = Arc::new(UploadTracker::default());
+    let queue = new_command_queue_for_origin(
+        Arc::clone(&host),
+        Arc::clone(&tracker),
+        desc,
+        DeviceOrigin::Xbox,
+    );
+    let queue2 = new_command_queue_for_origin(
+        host,
+        tracker,
+        D3D12_COMMAND_QUEUE_DESC {
+            ty: 2,
+            priority: 100,
+            flags: 1,
+            node_mask: 0x3,
+        },
+        DeviceOrigin::Xbox,
+    );
+    let qp = queue.as_void_ptr();
+    let qp2 = queue2.as_void_ptr();
+    let raw = unsafe { *(qp as *const *const usize) };
+    let header_before = unsafe { *(qp as *const usize) };
+    let header2_before = unsafe { *(qp2 as *const usize) };
+
+    type GetDescFn =
+        unsafe extern "win64" fn(*mut c_void, *mut c_void) -> *mut D3D12_COMMAND_QUEUE_DESC;
+    let get_desc = slot_fn!(raw, 20usize, GetDescFn);
+
+    let sentinel = D3D12_COMMAND_QUEUE_DESC {
+        ty: 0x5A5A_5A5A,
+        priority: -1,
+        flags: 0xA5A5_A5A5,
+        node_mask: 0xDEAD_BEEF,
+    };
+
+    // MSVC convention: (this, out).
+    let mut out_msvc = sentinel;
+    let ret = unsafe { get_desc(qp, std::ptr::from_mut(&mut out_msvc).cast()) };
+    assert_eq!(ret, std::ptr::from_mut(&mut out_msvc));
+    assert_eq!(out_msvc, desc);
+    assert_eq!(unsafe { *(qp as *const usize) }, header_before);
+    assert_eq!(queue.ref_count(), 1);
+
+    // sret-first convention: (out, this).
+    let mut out_sret = sentinel;
+    let ret = unsafe { get_desc(std::ptr::from_mut(&mut out_sret).cast(), qp) };
+    assert_eq!(ret, std::ptr::from_mut(&mut out_sret));
+    assert_eq!(out_sret, desc);
+    assert_eq!(unsafe { *(qp as *const usize) }, header_before);
+    assert_eq!(queue.ref_count(), 1);
+
+    // Refusals: null, misaligned, self-alias, two live queues, dropped queue.
+    let mut untouched = sentinel;
+    assert!(
+        unsafe {
+            get_desc(
+                std::ptr::null_mut(),
+                std::ptr::from_mut(&mut untouched).cast(),
+            )
+        }
+        .is_null()
+    );
+    assert_eq!(untouched, sentinel);
+    assert!(unsafe { get_desc(qp, std::ptr::null_mut()) }.is_null());
+    let mut buf = [0xA5u8; size_of::<D3D12_COMMAND_QUEUE_DESC>() + 8];
+    let misaligned = unsafe { buf.as_mut_ptr().add(1) };
+    assert!(unsafe { get_desc(qp, misaligned.cast()) }.is_null());
+    assert!(buf.iter().all(|&b| b == 0xA5));
+    assert!(unsafe { get_desc(qp, qp) }.is_null());
+    assert!(unsafe { get_desc(qp, qp2) }.is_null());
+    assert_eq!(unsafe { *(qp as *const usize) }, header_before);
+    assert_eq!(unsafe { *(qp2 as *const usize) }, header2_before);
+    drop(queue2);
+    assert!(unsafe { get_desc(qp2, std::ptr::from_mut(&mut untouched).cast()) }.is_null());
+    assert_eq!(untouched, sentinel);
+}
+
+#[test]
+fn xbox_queue_slots_16_17_and_unbound_tail_return_notimpl_safely() {
+    let queue = create_xbox_test_queue(non_default_desc());
+    let qp = queue.as_void_ptr();
+    let raw = unsafe { *(qp as *const *const usize) };
+    type TailFn = unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> i32;
+
+    let mut guard = [0xA5u8; 32];
+    let guard_before = guard;
+    let guard_arg = guard.as_mut_ptr() as usize;
+    let bogus_this = 0xDEAD_BEEFusize as *mut c_void;
+
+    for slot in [
+        16usize, 17, 21, 22, 25, 26, 27, 28, 29, 30, 31, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42,
+        43, 44, 45, 46, 47, 48, 49, 50,
+    ] {
+        let f = slot_fn!(raw, slot, TailFn);
+        assert_eq!(
+            unsafe { f(std::ptr::null_mut(), 0, 0, 0) },
+            E_NOTIMPL,
+            "xbox slot {slot} must return E_NOTIMPL on null this"
+        );
+        assert_eq!(
+            unsafe { f(bogus_this, guard_arg, guard_arg, guard_arg) },
+            E_NOTIMPL,
+            "xbox slot {slot} must not dereference bogus this or args"
+        );
+        assert_eq!(
+            unsafe { f(qp, guard_arg, 0xDEAD_BEEF, usize::MAX) },
+            E_NOTIMPL,
+            "xbox slot {slot} must return E_NOTIMPL on live queue"
+        );
+    }
+    assert_eq!(guard, guard_before);
+}
+
+#[test]
+fn xbox_queue_suspend_x_and_resume_x_validate_active_queue() {
+    let queue = create_xbox_test_queue(non_default_desc());
+    let qp = queue.as_void_ptr();
+    let raw = unsafe { *(qp as *const *const usize) };
+    type TailFn = unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> i32;
+
+    let suspend_x = slot_fn!(raw, 23usize, TailFn);
+    let resume_x = slot_fn!(raw, 24usize, TailFn);
+    let bogus = 0xDEAD_BEEFusize as *mut c_void;
+
+    assert!(is_active_queue(qp));
+    assert_eq!(unsafe { suspend_x(qp, 0, 0, 0) }, S_OK);
+    assert_eq!(unsafe { suspend_x(qp, 0x1234, 0, 0) }, S_OK);
+    assert_eq!(unsafe { resume_x(qp, 0, 0, 0) }, S_OK);
+
+    assert_eq!(
+        unsafe { suspend_x(std::ptr::null_mut(), 0, 0, 0) },
+        E_INVALIDARG
+    );
+    assert_eq!(unsafe { suspend_x(bogus, 0, 0, 0) }, E_INVALIDARG);
+    assert_eq!(
+        unsafe { resume_x(std::ptr::null_mut(), 0, 0, 0) },
+        E_INVALIDARG
+    );
+    assert_eq!(unsafe { resume_x(bogus, 0, 0, 0) }, E_INVALIDARG);
+
+    drop(queue);
+    assert!(!is_active_queue(qp));
+    assert_eq!(unsafe { suspend_x(qp, 0, 0, 0) }, E_INVALIDARG);
+    assert_eq!(unsafe { resume_x(qp, 0, 0, 0) }, E_INVALIDARG);
+}
+
+#[test]
+fn device_create_command_queue_selects_vtable_by_origin() {
+    let host: Arc<dyn HostGpu> = Arc::new(MockHost::new());
+    let ctx = D3D12RuntimeContext::new(host, Arc::new(FrameSink::new()), None);
+    let _guard = ctx.enter();
+    let desc = non_default_desc();
+    type GetTimestampFrequencyFn = unsafe extern "win64" fn(*mut c_void, *mut u64) -> HRESULT;
+    type CreateQueueFn = unsafe extern "win64" fn(
+        *mut c_void,
+        *const D3D12_COMMAND_QUEUE_DESC,
+        *const GUID,
+        *mut *mut c_void,
+    ) -> HRESULT;
+    type CreateQueueXFn = unsafe extern "win64" fn(
+        *mut c_void,
+        *const c_void,
+        *const GUID,
+        *mut *mut c_void,
+    ) -> HRESULT;
+
+    // Windows-origin device: CreateCommandQueue (slot 8) returns Windows-origin queue
+    // (slot 16 = GetTimestampFrequency writing 8 bytes).
+    {
+        let mut dp: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                win64_d3d12_create_device(
+                    std::ptr::null_mut(),
+                    0xB000,
+                    &IID_ID3D12DEVICE11,
+                    &mut dp,
+                )
+            },
+            S_OK
+        );
+        let dev_raw = unsafe { *(dp as *const *const usize) };
+        let create_q = slot_fn!(dev_raw, 8usize, CreateQueueFn);
+        let mut qp: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { create_q(dp, &desc, &IID_ID3D12COMMAND_QUEUE, &mut qp) },
+            S_OK
+        );
+        let q_obj = unsafe { &*(qp as *const ID3D12CommandQueue) };
+        assert_eq!(q_obj.state.device_origin, DeviceOrigin::Windows);
+        let raw = unsafe { *(qp as *const *const usize) };
+        let get_freq_slot16 = slot_fn!(raw, 16usize, GetTimestampFrequencyFn);
+        let mut out = [0u64, 0xDEAD_BEEF_CAFE_BABE];
+        assert_eq!(unsafe { get_freq_slot16(qp, out.as_mut_ptr()) }, S_OK);
+        assert_eq!(out[0], QUEUE_TIMESTAMP_FREQUENCY_HZ);
+        assert_eq!(out[1], 0xDEAD_BEEF_CAFE_BABE);
+        assert_eq!(unsafe { com_release(qp) }, 0);
+        assert_eq!(unsafe { com_release(dp) }, 0);
+    }
+
+    // Xbox-origin device: CreateCommandQueue (slot 8) and CreateCommandQueueX (slot 48) both
+    // return Xbox-origin queues (slot 18 = GetTimestampFrequency writing only 8 bytes).
+    {
+        let riid = guid_to_bytes(&IID_ID3D12DEVICE11);
+        let mut dp: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                win64_d3d12_xbox_create_device(
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    &riid,
+                    &mut dp,
+                )
+            },
+            S_OK
+        );
+        let dev_raw = unsafe { *(dp as *const *const usize) };
+        let create_q = slot_fn!(dev_raw, 8usize, CreateQueueFn);
+
+        let mut q8: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { create_q(dp, &desc, &IID_ID3D12COMMAND_QUEUE, &mut q8) },
+            S_OK
+        );
+        let q8_obj = unsafe { &*(q8 as *const ID3D12CommandQueue) };
+        assert_eq!(q8_obj.state.device_origin, DeviceOrigin::Xbox);
+        let raw8 = unsafe { *(q8 as *const *const usize) };
+        let get_freq_slot18 = slot_fn!(raw8, 18usize, GetTimestampFrequencyFn);
+        let mut out8 = [0u64, 0xDEAD_BEEF_CAFE_BABE];
+        assert_eq!(unsafe { get_freq_slot18(q8, out8.as_mut_ptr()) }, S_OK);
+        assert_eq!(out8[0], QUEUE_TIMESTAMP_FREQUENCY_HZ);
+        assert_eq!(out8[1], 0xDEAD_BEEF_CAFE_BABE);
+        assert_eq!(unsafe { com_release(q8) }, 0);
+
+        let create_q_x = slot_fn!(dev_raw, 48usize, CreateQueueXFn);
+        let mut q48: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                create_q_x(
+                    dp,
+                    std::ptr::from_ref(&desc).cast(),
+                    &IID_ID3D12COMMAND_QUEUE,
+                    &mut q48,
+                )
+            },
+            S_OK
+        );
+        let q48_obj = unsafe { &*(q48 as *const ID3D12CommandQueue) };
+        assert_eq!(q48_obj.state.device_origin, DeviceOrigin::Xbox);
+        let raw48 = unsafe { *(q48 as *const *const usize) };
+        let get_freq_slot18_x = slot_fn!(raw48, 18usize, GetTimestampFrequencyFn);
+        let mut out48 = [0u64, 0xDEAD_BEEF_CAFE_BABE];
+        assert_eq!(unsafe { get_freq_slot18_x(q48, out48.as_mut_ptr()) }, S_OK);
+        assert_eq!(out48[0], QUEUE_TIMESTAMP_FREQUENCY_HZ);
+        assert_eq!(out48[1], 0xDEAD_BEEF_CAFE_BABE);
+        assert_eq!(unsafe { com_release(q48) }, 0);
+        assert_eq!(unsafe { com_release(dp) }, 0);
+    }
 }

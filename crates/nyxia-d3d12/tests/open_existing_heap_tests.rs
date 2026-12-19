@@ -33,9 +33,9 @@ use nyxia_d3d12::com::{
     IID_ID3D12COMMAND_QUEUE, IID_ID3D12DEVICE11, IID_ID3D12HEAP, IID_ID3D12RESOURCE, IID_IUNKNOWN,
     IUnknownVtbl, S_OK,
 };
-use nyxia_d3d12::device::{ID3D12Device, create_device};
+use nyxia_d3d12::device::{DeviceOrigin, ID3D12Device, create_device};
 use nyxia_d3d12::heap::ID3D12Heap;
-use nyxia_d3d12::queue::ID3D12CommandQueue;
+use nyxia_d3d12::queue::{ID3D12CommandQueue, XBOX_QUEUE_GET_DESC_DISCOVERY_INDEX};
 use nyxia_d3d12::resource::ID3D12Resource;
 use nyxia_d3d12::trace::guid_to_bytes;
 use nyxia_d3d12::types::{
@@ -185,7 +185,13 @@ fn queue_desc(queue_ptr: *mut c_void) -> D3D12_COMMAND_QUEUE_DESC {
     // SAFETY: `queue_ptr` is a live `ID3D12CommandQueue` COM pointer.
     let queue = unsafe { &*(queue_ptr as *const ID3D12CommandQueue) };
     let mut desc = D3D12_COMMAND_QUEUE_DESC::default();
-    let ret = unsafe { ((*queue.vtbl).get_desc)(queue_ptr, std::ptr::from_mut(&mut desc).cast()) };
+    let get_desc = match queue.state.device_origin {
+        DeviceOrigin::Windows => unsafe { (*queue.vtbl).get_desc.get_desc },
+        DeviceOrigin::Xbox => unsafe {
+            (*queue.vtbl).xbox_discovery.slots[XBOX_QUEUE_GET_DESC_DISCOVERY_INDEX].get_desc
+        },
+    };
+    let ret = unsafe { get_desc(queue_ptr, std::ptr::from_mut(&mut desc).cast()) };
     assert_eq!(ret, std::ptr::from_mut(&mut desc));
     desc
 }
