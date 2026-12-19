@@ -4237,13 +4237,65 @@ fn materialize_const_elem(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum NodeId {
+    Real(usize),
+    Synth(usize),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum SynthKind {
+    /// Selection-merge trampoline (emits first for equal owner RPO position).
+    SelMerge = 0,
+    /// Loop synthetic continue block (sole back-edge block to `H_hdr`).
+    Continue = 1,
+    /// Loop-merge trampoline when the natural exit is shared or non-dominated.
+    LoopMerge = 2,
+}
+
+#[derive(Clone, Debug)]
+struct SynthBlock {
+    kind: SynthKind,
+    /// DXIL block whose RPO position governs emission ordering among sibling trampolines.
+    owner: usize,
+    /// Real DXIL block after which this synthetic block is emitted.
+    anchor: usize,
+    /// Ultimate real DXIL destination block (for bottom-up `OpPhi` resolution).
+    ultimate_dest: usize,
+    /// Next emitted node, or `None` for unreachable `OpUnreachable` merge blocks.
+    target: Option<NodeId>,
+}
+
 struct DxilCfg {
     rpo: Vec<usize>,
+    rpo_pos: Vec<usize>,
     reachable: Vec<bool>,
-    loop_merge: HashMap<usize, usize>,
+    #[allow(dead_code)]
+    idom: Vec<usize>,
+    /// DFS entry/exit times on the dominator tree for O(1) dominance queries.
+    dom_tin: Vec<usize>,
+    dom_tout: Vec<usize>,
+    #[allow(dead_code)]
     loop_latches: HashMap<usize, Vec<usize>>,
-    sel_merge: HashMap<usize, usize>,
-    sel_merge_synth: HashMap<usize, usize>,
+    #[allow(dead_code)]
+    loop_body: HashMap<usize, std::collections::HashSet<usize>>,
+    /// Logical natural exit block per loop header (pre-trampoline).
+    #[allow(dead_code)]
+    loop_exit: HashMap<usize, usize>,
+    /// Emitted `OpLoopMerge` merge target node per loop header.
+    loop_merge_node: HashMap<usize, NodeId>,
+    /// Emitted `OpLoopMerge` continue target node per loop header.
+    loop_cont_node: HashMap<usize, NodeId>,
+    /// Loop headers split into `H_hdr` (`OpLoopMerge` + `OpBranch`) and `H_body`.
+    loop_hdr_split: std::collections::HashSet<usize>,
+    /// Emitted `OpSelectionMerge` target node per selection header block (or split `H_body`).
+    sel_merge_node: HashMap<usize, NodeId>,
+    /// Synthetic blocks (`SelMerge`, `Continue`, `LoopMerge`) and their emission metadata.
+    synth_blocks: Vec<SynthBlock>,
+    /// Anchor real block -> ordered list of `SynthBlock` indices to emit immediately after it.
+    synth_after: HashMap<usize, Vec<usize>>,
+    /// Effective emitted target for every original CFG edge `(u, v)`.
+    edge_target: HashMap<(usize, usize), NodeId>,
 }
 
 impl DxilCfg {
@@ -4291,20 +4343,141 @@ impl DxilCfg {
         idom
     }
 
-    fn dominates(idom: &[usize], entry: usize, a: usize, b: usize) -> bool {
-        let mut cur = b;
-        loop {
-            if cur == a {
-                return true;
+    #[inline]
+    fn dominates_ts(
+        reachable: &[bool],
+        dom_tin: &[usize],
+        dom_tout: &[usize],
+        a: usize,
+        b: usize,
+    ) -> bool {
+        a < reachable.len()
+            && b < reachable.len()
+            && reachable[a]
+            && reachable[b]
+            && dom_tin[a] <= dom_tin[b]
+            && dom_tout[b] <= dom_tout[a]
+    }
+
+    #[allow(dead_code)]
+    fn dominates(&self, a: usize, b: usize) -> bool {
+        Self::dominates_ts(&self.reachable, &self.dom_tin, &self.dom_tout, a, b)
+    }
+
+    fn compute_forward_ipdom(
+        n: usize,
+        rpo: &[usize],
+        succs: &[Vec<usize>],
+        reachable: &[bool],
+        dom_tin: &[usize],
+        dom_tout: &[usize],
+    ) -> Vec<usize> {
+        let vexit = n;
+        let mut rev_succs = vec![Vec::new(); n + 1];
+        let mut rev_preds = vec![Vec::new(); n + 1];
+        for &u in rpo {
+            let mut has_fwd = false;
+            for &v in &succs[u] {
+                if !Self::dominates_ts(reachable, dom_tin, dom_tout, v, u) {
+                    rev_succs[v].push(u);
+                    rev_preds[u].push(v);
+                    has_fwd = true;
+                }
             }
-            if cur == entry || idom[cur] == cur || idom[cur] == usize::MAX {
-                return false;
+            if !has_fwd {
+                rev_succs[vexit].push(u);
+                rev_preds[u].push(vexit);
             }
-            cur = idom[cur];
         }
+
+        let mut rev_visited = vec![false; n + 1];
+        let mut rev_post = Vec::with_capacity(n + 1);
+        let mut rev_stack: Vec<(usize, usize)> = vec![(vexit, 0)];
+        rev_visited[vexit] = true;
+        while let Some((u, idx)) = rev_stack.last_mut() {
+            let u = *u;
+            if *idx < rev_succs[u].len() {
+                let v = rev_succs[u][*idx];
+                *idx += 1;
+                if !rev_visited[v] {
+                    rev_visited[v] = true;
+                    rev_stack.push((v, 0));
+                }
+            } else {
+                rev_post.push(u);
+                rev_stack.pop();
+            }
+        }
+        let rev_rpo: Vec<usize> = rev_post.into_iter().rev().collect();
+        let mut rev_rpo_pos = vec![usize::MAX; n + 1];
+        for (pos, &b) in rev_rpo.iter().enumerate() {
+            rev_rpo_pos[b] = pos;
+        }
+        Self::compute_idom(n + 1, vexit, &rev_rpo, &rev_rpo_pos, &rev_preds)
+    }
+
+    fn compute_loop_ipdom(
+        n: usize,
+        body: &std::collections::HashSet<usize>,
+        succs: &[Vec<usize>],
+        reachable: &[bool],
+        dom_tin: &[usize],
+        dom_tout: &[usize],
+    ) -> Vec<usize> {
+        let vexit = n;
+        let mut rev_succs = vec![Vec::new(); n + 1];
+        let mut rev_preds = vec![Vec::new(); n + 1];
+        for &u in body {
+            let mut has_fwd = false;
+            for &v in &succs[u] {
+                if body.contains(&v) && !Self::dominates_ts(reachable, dom_tin, dom_tout, v, u) {
+                    rev_succs[v].push(u);
+                    rev_preds[u].push(v);
+                    has_fwd = true;
+                }
+            }
+            if !has_fwd {
+                rev_succs[vexit].push(u);
+                rev_preds[u].push(vexit);
+            }
+        }
+
+        let mut rev_visited = vec![false; n + 1];
+        let mut rev_post = Vec::with_capacity(body.len() + 1);
+        let mut rev_stack: Vec<(usize, usize)> = vec![(vexit, 0)];
+        rev_visited[vexit] = true;
+        while let Some((u, idx)) = rev_stack.last_mut() {
+            let u = *u;
+            if *idx < rev_succs[u].len() {
+                let v = rev_succs[u][*idx];
+                *idx += 1;
+                if !rev_visited[v] {
+                    rev_visited[v] = true;
+                    rev_stack.push((v, 0));
+                }
+            } else {
+                rev_post.push(u);
+                rev_stack.pop();
+            }
+        }
+        let rev_rpo: Vec<usize> = rev_post.into_iter().rev().collect();
+        let mut rev_rpo_pos = vec![usize::MAX; n + 1];
+        for (pos, &b) in rev_rpo.iter().enumerate() {
+            rev_rpo_pos[b] = pos;
+        }
+        Self::compute_idom(n + 1, vexit, &rev_rpo, &rev_rpo_pos, &rev_preds)
+    }
+
+    fn is_unredirected_cont(bb: usize, loop_cont_node: &HashMap<usize, NodeId>) -> bool {
+        loop_cont_node
+            .values()
+            .any(|&node| node == NodeId::Real(bb))
     }
 
     fn analyze(blocks: &[Vec<LlvmInst>]) -> Result<Self, ShaderBridgeError> {
+        use std::cmp::Reverse;
+        use std::collections::HashSet;
+
         let n = blocks.len();
         if n == 0 {
             return Err(ShaderBridgeError::Malformed(
@@ -4312,6 +4485,7 @@ impl DxilCfg {
             ));
         }
 
+        // Pass 1: CFG build, reachability, RPO, dominators, and O(1) dominance timestamps.
         let mut succs: Vec<Vec<usize>> = vec![Vec::new(); n];
         for (i, bb) in blocks.iter().enumerate() {
             match bb.last() {
@@ -4345,7 +4519,6 @@ impl DxilCfg {
             }
         }
 
-        // Reachability & RPO from block 0
         let mut reachable = vec![false; n];
         let mut postorder = Vec::with_capacity(n);
         let mut stack: Vec<(usize, usize)> = vec![(0, 0)];
@@ -4381,19 +4554,80 @@ impl DxilCfg {
 
         let idom = Self::compute_idom(n, 0, &rpo, &rpo_pos, &preds);
 
-        // Natural loop headers and latches
-        let mut loop_latches: HashMap<usize, Vec<usize>> = HashMap::new();
-        for &u in &rpo {
-            for &h in &succs[u] {
-                if Self::dominates(&idom, 0, h, u) {
-                    loop_latches.entry(h).or_default().push(u);
-                }
+        let mut dom_children: Vec<Vec<usize>> = vec![Vec::new(); n];
+        for &b in &rpo {
+            if b != 0 && idom[b] != usize::MAX {
+                dom_children[idom[b]].push(b);
+            }
+        }
+        let mut dom_tin = vec![usize::MAX; n];
+        let mut dom_tout = vec![0; n];
+        let mut timer = 0usize;
+        let mut dstack: Vec<(usize, usize)> = vec![(0, 0)];
+        dom_tin[0] = timer;
+        timer += 1;
+        while let Some((u, idx)) = dstack.last_mut() {
+            let u = *u;
+            if *idx < dom_children[u].len() {
+                let c = dom_children[u][*idx];
+                *idx += 1;
+                dom_tin[c] = timer;
+                timer += 1;
+                dstack.push((c, 0));
+            } else {
+                dom_tout[u] = timer;
+                dstack.pop();
             }
         }
 
-        let mut loop_merge: HashMap<usize, usize> = HashMap::new();
+        let mut edge_target: HashMap<(usize, usize), NodeId> = HashMap::new();
+        for &u in &rpo {
+            for &v in &succs[u] {
+                edge_target.insert((u, v), NodeId::Real(v));
+            }
+        }
+
+        // Pass 2: Iterative DFS reducibility check & natural loop discovery.
+        let mut dfs_state = vec![0u8; n]; // 0 = unvisited, 1 = active, 2 = finished
+        let mut loop_latches: HashMap<usize, Vec<usize>> = HashMap::new();
+        let mut rstack: Vec<(usize, usize)> = vec![(0, 0)];
+        dfs_state[0] = 1;
+        while let Some((u, idx)) = rstack.last_mut() {
+            let u = *u;
+            if *idx < succs[u].len() {
+                let v = succs[u][*idx];
+                *idx += 1;
+                match dfs_state[v] {
+                    0 => {
+                        dfs_state[v] = 1;
+                        rstack.push((v, 0));
+                    }
+                    1 => {
+                        if !Self::dominates_ts(&reachable, &dom_tin, &dom_tout, v, u) {
+                            return Err(ShaderBridgeError::UnsupportedDxil(
+                                "irreducible control flow in DXIL",
+                            ));
+                        }
+                        let latches = loop_latches.entry(v).or_default();
+                        if !latches.contains(&u) {
+                            latches.push(u);
+                        }
+                    }
+                    _ => {}
+                }
+            } else {
+                dfs_state[u] = 2;
+                rstack.pop();
+            }
+        }
+
+        for latches in loop_latches.values_mut() {
+            latches.sort_by_key(|&l| rpo_pos[l]);
+        }
+
+        let mut loop_body: HashMap<usize, HashSet<usize>> = HashMap::new();
         for (&h, latches) in &loop_latches {
-            let mut body: std::collections::HashSet<usize> = std::collections::HashSet::new();
+            let mut body: HashSet<usize> = HashSet::new();
             body.insert(h);
             let mut wl = Vec::new();
             for &l in latches {
@@ -4408,8 +4642,32 @@ impl DxilCfg {
                     }
                 }
             }
+            loop_body.insert(h, body);
+        }
+
+        // Strictly enclosing loop for each block (`h != b`).
+        let mut enclosing_loop: Vec<Option<usize>> = vec![None; n];
+        for &b in &rpo {
+            enclosing_loop[b] = loop_body
+                .iter()
+                .filter(|&(&h, body)| h != b && body.contains(&b))
+                .max_by_key(|&(&h, _)| rpo_pos[h])
+                .map(|(&h, _)| h);
+        }
+
+        // Pass 3: Global forward post-dominators (lazy per-loop post-dominators cached below).
+        let ipdom = Self::compute_forward_ipdom(n, &rpo, &succs, &reachable, &dom_tin, &dom_tout);
+        let mut loop_ipdom_cache: HashMap<usize, Vec<usize>> = HashMap::new();
+
+        // Pass 4: Loop exit resolution (outermost-to-innermost).
+        let mut loop_headers_rpo: Vec<usize> = loop_latches.keys().copied().collect();
+        loop_headers_rpo.sort_by_key(|&h| rpo_pos[h]);
+
+        let mut loop_exit: HashMap<usize, usize> = HashMap::new();
+        for &h in &loop_headers_rpo {
+            let body = &loop_body[&h];
             let mut exits = Vec::new();
-            for &u in &body {
+            for &u in body {
                 for &v in &succs[u] {
                     if !body.contains(&v) && !exits.contains(&v) {
                         exits.push(v);
@@ -4417,130 +4675,549 @@ impl DxilCfg {
                 }
             }
             if exits.len() == 1 {
-                loop_merge.insert(h, exits[0]);
-            }
-        }
-
-        // Post-dominators on forward CFG (excluding back-edges)
-        let vexit = n;
-        let mut rev_succs = vec![Vec::new(); n + 1];
-        let mut rev_preds = vec![Vec::new(); n + 1];
-        for &u in &rpo {
-            let mut has_fwd = false;
-            for &v in &succs[u] {
-                if !Self::dominates(&idom, 0, v, u) {
-                    rev_succs[v].push(u);
-                    rev_preds[u].push(v);
-                    has_fwd = true;
-                }
-            }
-            if !has_fwd {
-                rev_succs[vexit].push(u);
-                rev_preds[u].push(vexit);
-            }
-        }
-
-        let mut rev_visited = vec![false; n + 1];
-        let mut rev_post = Vec::with_capacity(n + 1);
-        let mut rev_stack: Vec<(usize, usize)> = vec![(vexit, 0)];
-        rev_visited[vexit] = true;
-        while let Some((u, idx)) = rev_stack.last_mut() {
-            let u = *u;
-            if *idx < rev_succs[u].len() {
-                let v = rev_succs[u][*idx];
-                *idx += 1;
-                if !rev_visited[v] {
-                    rev_visited[v] = true;
-                    rev_stack.push((v, 0));
+                loop_exit.insert(h, exits[0]);
+            } else if exits.is_empty() {
+                let m = ipdom[h];
+                if m < n && !body.contains(&m) {
+                    loop_exit.insert(h, m);
+                } else {
+                    return Err(ShaderBridgeError::UnsupportedDxil(
+                        "loop without structured exit in DXIL",
+                    ));
                 }
             } else {
-                rev_post.push(u);
-                rev_stack.pop();
+                return Err(ShaderBridgeError::UnsupportedDxil(
+                    "loop without structured exit in DXIL",
+                ));
             }
         }
-        let rev_rpo: Vec<usize> = rev_post.into_iter().rev().collect();
-        let mut rev_rpo_pos = vec![usize::MAX; n + 1];
-        for (pos, &b) in rev_rpo.iter().enumerate() {
-            rev_rpo_pos[b] = pos;
-        }
-        let ipdom = Self::compute_idom(n + 1, vexit, &rev_rpo, &rev_rpo_pos, &rev_preds);
 
-        let mut sel_merge: HashMap<usize, usize> = HashMap::new();
-        let mut sel_merge_synth: HashMap<usize, usize> = HashMap::new();
-        for &b in &rpo {
+        // Enforce single-level loop exit: an inner loop may not exit directly outside its
+        // enclosing loop's body (e.g. direct multi-level break to an outer loop's merge block).
+        for &h in &loop_headers_rpo {
+            if let Some(h_out) = enclosing_loop[h] {
+                let ex = loop_exit[&h];
+                if !loop_body[&h_out].contains(&ex) {
+                    return Err(ShaderBridgeError::UnsupportedDxil(
+                        "loop without structured exit in DXIL",
+                    ));
+                }
+            }
+        }
+
+        // Pass 5: Header split detection (Shape B) & initial synthetic continue blocks (Shape A1).
+        let mut loop_hdr_split: HashSet<usize> = HashSet::new();
+        for &h in &loop_headers_rpo {
+            let m = loop_exit[&h];
             if let Some(LlvmInst::BrCond {
                 true_bb, false_bb, ..
-            }) = blocks[b].last()
+            }) = blocks[h].last()
             {
-                if true_bb != false_bb {
-                    if loop_latches.contains_key(&b) {
-                        if !loop_merge.contains_key(&b) {
-                            let m = ipdom[b];
-                            if m < n {
-                                loop_merge.insert(b, m);
-                            } else {
-                                return Err(ShaderBridgeError::UnsupportedDxil(
-                                    "loop without structured exit in DXIL",
-                                ));
-                            }
+                if true_bb != false_bb && *true_bb != m && *false_bb != m {
+                    loop_hdr_split.insert(h);
+                }
+            }
+        }
+
+        let mut synth_blocks: Vec<SynthBlock> = Vec::new();
+        let mut loop_cont_node: HashMap<usize, NodeId> = HashMap::new();
+
+        let ensure_synth_cont = |h: usize,
+                                 loop_latches: &HashMap<usize, Vec<usize>>,
+                                 rpo_pos: &[usize],
+                                 synth_blocks: &mut Vec<SynthBlock>,
+                                 loop_cont_node: &mut HashMap<usize, NodeId>,
+                                 edge_target: &mut HashMap<(usize, usize), NodeId>|
+         -> usize {
+            if let Some(&NodeId::Synth(cid)) = loop_cont_node.get(&h) {
+                return cid;
+            }
+            let latches = &loop_latches[&h];
+            let anchor = latches
+                .iter()
+                .copied()
+                .max_by_key(|&l| rpo_pos[l])
+                .unwrap_or(h);
+            let cid = synth_blocks.len();
+            synth_blocks.push(SynthBlock {
+                kind: SynthKind::Continue,
+                owner: h,
+                anchor,
+                ultimate_dest: h,
+                target: Some(NodeId::Real(h)),
+            });
+            loop_cont_node.insert(h, NodeId::Synth(cid));
+            for &l in latches {
+                edge_target.insert((l, h), NodeId::Synth(cid));
+            }
+            cid
+        };
+
+        for &h in &loop_headers_rpo {
+            let latches = &loop_latches[&h];
+            let latch_is_br_cond = matches!(
+                blocks[latches[0]].last(),
+                Some(LlvmInst::BrCond {
+                    true_bb, false_bb, ..
+                }) if true_bb != false_bb
+            );
+            let latch_is_loop_hdr = loop_latches.contains_key(&latches[0]);
+            let latch_is_other_loop_exit = loop_exit.values().any(|&ex| ex == latches[0]);
+            let latch_in_inner_loop = loop_body.iter().any(|(&h_in, body)| {
+                h_in != h && rpo_pos[h_in] > rpo_pos[h] && body.contains(&latches[0])
+            });
+            let needs_synth_cont = latches.len() > 1
+                || latches[0] == h
+                || latch_is_br_cond
+                || latch_is_loop_hdr
+                || latch_is_other_loop_exit
+                || latch_in_inner_loop;
+            if needs_synth_cont {
+                ensure_synth_cont(
+                    h,
+                    &loop_latches,
+                    &rpo_pos,
+                    &mut synth_blocks,
+                    &mut loop_cont_node,
+                    &mut edge_target,
+                );
+            } else {
+                loop_cont_node.insert(h, NodeId::Real(latches[0]));
+            }
+        }
+
+        // Pass 6: Outermost-to-innermost merge claiming & trampoline synthesis.
+        let mut claimed_real_merges: HashSet<usize> = HashSet::new();
+        let mut loop_merge_node: HashMap<usize, NodeId> = HashMap::new();
+        let mut sel_merge_node: HashMap<usize, NodeId> = HashMap::new();
+
+        let arm_is_staying = |h: usize,
+                              s: usize,
+                              loop_cont_node: &HashMap<usize, NodeId>,
+                              loop_body: &HashMap<usize, HashSet<usize>>|
+         -> bool {
+            (s == h && matches!(loop_cont_node.get(&h), Some(NodeId::Synth(_))))
+                || loop_body[&h].contains(&s)
+        };
+
+        let emit_sel_merge_for_target =
+            |b: usize,
+             m: usize,
+             encl: Option<usize>,
+             lmerge_node_opt: Option<NodeId>,
+             rpo: &[usize],
+             rpo_pos: &[usize],
+             succs: &[Vec<usize>],
+             reachable: &[bool],
+             dom_tin: &[usize],
+             dom_tout: &[usize],
+             loop_latches: &HashMap<usize, Vec<usize>>,
+             loop_cont_node: &mut HashMap<usize, NodeId>,
+             claimed_real_merges: &mut HashSet<usize>,
+             synth_blocks: &mut Vec<SynthBlock>,
+             edge_target: &mut HashMap<(usize, usize), NodeId>,
+             sel_merge_node: &mut HashMap<usize, NodeId>| {
+                let mut dom_m_sources = Vec::new();
+                for &u in rpo {
+                    if Self::dominates_ts(reachable, dom_tin, dom_tout, b, u)
+                        && succs[u].contains(&m)
+                    {
+                        dom_m_sources.push(u);
+                    }
+                }
+                let eff_m = dom_m_sources
+                    .first()
+                    .map(|&u| edge_target[&(u, m)])
+                    .unwrap_or(NodeId::Real(m));
+                let all_share_eff = dom_m_sources.iter().all(|&u| edge_target[&(u, m)] == eff_m);
+
+                let can_claim_directly = all_share_eff
+                    && eff_m == NodeId::Real(m)
+                    && b != m
+                    && Self::dominates_ts(reachable, dom_tin, dom_tout, b, m)
+                    && !claimed_real_merges.contains(&m)
+                    && !loop_latches.contains_key(&m)
+                    && Some(NodeId::Real(m)) != lmerge_node_opt;
+
+                if can_claim_directly {
+                    let unredir_owner = loop_cont_node
+                        .iter()
+                        .find(|&(_, &node)| node == NodeId::Real(m))
+                        .map(|(&lh, _)| lh);
+                    if let Some(h2) = unredir_owner {
+                        if encl == Some(h2) {
+                            ensure_synth_cont(
+                                h2,
+                                loop_latches,
+                                rpo_pos,
+                                synth_blocks,
+                                loop_cont_node,
+                                edge_target,
+                            );
+                            claimed_real_merges.insert(m);
+                            sel_merge_node.insert(b, NodeId::Real(m));
+                            return Ok(());
                         }
                     } else {
-                        let m = ipdom[b];
-                        if m < n {
-                            sel_merge.insert(b, m);
-                        } else {
-                            // If all forward-CFG leaves reachable from `b` are latches of an
-                            // enclosing loop `h`, the loop's synthetic continue block acts as
-                            // the selection merge target.
-                            let mut fwd_leaves = Vec::new();
-                            let mut seen = vec![false; n];
-                            let mut stack = vec![b];
-                            seen[b] = true;
-                            while let Some(cur) = stack.pop() {
-                                let mut any_fwd = false;
-                                for &v in &succs[cur] {
-                                    if !Self::dominates(&idom, 0, v, cur) {
-                                        any_fwd = true;
-                                        if !seen[v] {
-                                            seen[v] = true;
-                                            stack.push(v);
-                                        }
-                                    }
-                                }
-                                if !any_fwd {
-                                    fwd_leaves.push(cur);
-                                }
-                            }
-                            let enclosing_h = loop_latches
-                                .iter()
-                                .filter(|&(&h, latches)| {
-                                    h != b
-                                        && Self::dominates(&idom, 0, h, b)
-                                        && !fwd_leaves.is_empty()
-                                        && fwd_leaves.iter().all(|leaf| latches.contains(leaf))
-                                })
-                                .max_by_key(|&(&h, _)| rpo_pos[h])
-                                .map(|(&h, _)| h);
-                            if let Some(h) = enclosing_h {
-                                sel_merge_synth.insert(b, h);
-                            } else {
-                                return Err(ShaderBridgeError::UnsupportedDxil(
-                                    "branch without structured merge block in DXIL",
-                                ));
-                            }
+                        claimed_real_merges.insert(m);
+                        sel_merge_node.insert(b, NodeId::Real(m));
+                        return Ok(());
+                    }
+                }
+
+                // Shape D (or shared / non-dominated / loop-header / unrelated-continue merge):
+                // synthesize a dedicated selection-merge trampoline anchored at the latest
+                // redirected source block in RPO.
+                let mut redir_edges: Vec<(usize, usize)> = Vec::new();
+                for &u in rpo {
+                    if !Self::dominates_ts(reachable, dom_tin, dom_tout, b, u) {
+                        continue;
+                    }
+                    for &v in &succs[u] {
+                        let cur = edge_target[&(u, v)];
+                        if cur == eff_m && Some(cur) != lmerge_node_opt {
+                            redir_edges.push((u, v));
                         }
                     }
                 }
+                if redir_edges.is_empty() {
+                    return Err(ShaderBridgeError::UnsupportedDxil(
+                        "branch without structured merge block in DXIL",
+                    ));
+                }
+                let anchor = redir_edges
+                    .iter()
+                    .map(|&(u, _)| u)
+                    .max_by_key(|&u| rpo_pos[u])
+                    .unwrap_or(b);
+                let sid = synth_blocks.len();
+                synth_blocks.push(SynthBlock {
+                    kind: SynthKind::SelMerge,
+                    owner: b,
+                    anchor,
+                    ultimate_dest: m,
+                    target: Some(eff_m),
+                });
+                sel_merge_node.insert(b, NodeId::Synth(sid));
+                for (u, v) in redir_edges {
+                    edge_target.insert((u, v), NodeId::Synth(sid));
+                }
+                Ok(())
+            };
+
+        for &b in &rpo {
+            // 1. If `b` is a loop header, claim or synthesize its `OpLoopMerge` target.
+            if let Some(&ex) = loop_exit.get(&b) {
+                let body = &loop_body[&b];
+                let mut exit_sources: Vec<usize> = Vec::new();
+                for &u in body {
+                    if succs[u].contains(&ex) {
+                        exit_sources.push(u);
+                    }
+                }
+                exit_sources.sort_by_key(|&u| rpo_pos[u]);
+                let eff_exit = exit_sources
+                    .first()
+                    .map(|&u| edge_target[&(u, ex)])
+                    .unwrap_or(NodeId::Real(ex));
+                let all_share_eff = exit_sources
+                    .iter()
+                    .all(|&u| edge_target[&(u, ex)] == eff_exit);
+
+                let can_claim_loop_merge = all_share_eff
+                    && eff_exit == NodeId::Real(ex)
+                    && Self::dominates_ts(&reachable, &dom_tin, &dom_tout, b, ex)
+                    && b != ex
+                    && !claimed_real_merges.contains(&ex)
+                    && !Self::is_unredirected_cont(ex, &loop_cont_node)
+                    && !loop_latches.contains_key(&ex);
+
+                if can_claim_loop_merge {
+                    claimed_real_merges.insert(ex);
+                    loop_merge_node.insert(b, NodeId::Real(ex));
+                } else {
+                    let anchor = exit_sources
+                        .iter()
+                        .copied()
+                        .max_by_key(|&u| rpo_pos[u])
+                        .unwrap_or_else(|| {
+                            body.iter()
+                                .copied()
+                                .max_by_key(|&u| rpo_pos[u])
+                                .unwrap_or(b)
+                        });
+                    let mid = synth_blocks.len();
+                    synth_blocks.push(SynthBlock {
+                        kind: SynthKind::LoopMerge,
+                        owner: b,
+                        anchor,
+                        ultimate_dest: ex,
+                        target: Some(eff_exit),
+                    });
+                    loop_merge_node.insert(b, NodeId::Synth(mid));
+                    for u in exit_sources {
+                        edge_target.insert((u, ex), NodeId::Synth(mid));
+                    }
+                }
             }
+
+            // 2. If `b` needs `OpSelectionMerge`, resolve its merge target.
+            let Some(LlvmInst::BrCond {
+                true_bb, false_bb, ..
+            }) = blocks[b].last()
+            else {
+                continue;
+            };
+            if true_bb == false_bb {
+                continue;
+            }
+            if loop_latches.contains_key(&b) && !loop_hdr_split.contains(&b) {
+                continue;
+            }
+
+            let t = *true_bb;
+            let f = *false_bb;
+            let encl = if loop_hdr_split.contains(&b) {
+                Some(b)
+            } else {
+                enclosing_loop[b]
+            };
+            let lmerge_opt = encl.map(|h| loop_exit[&h]);
+            let lmerge_node_opt = encl.map(|h| loop_merge_node[&h]);
+
+            // Priority 1: Global forward post-dominator (when not colliding with loop exit).
+            let mut skip_p1 = false;
+            if let Some(h) = encl {
+                let t_stay = arm_is_staying(h, t, &loop_cont_node, &loop_body);
+                let f_stay = arm_is_staying(h, f, &loop_cont_node, &loop_body);
+                if t_stay != f_stay || (!t_stay && !f_stay) {
+                    skip_p1 = true;
+                }
+            }
+
+            let m_global = ipdom[b];
+            if !skip_p1
+                && m_global < n
+                && (encl.is_none()
+                    || (Some(m_global) != lmerge_opt
+                        && encl.is_some_and(|h| loop_body[&h].contains(&m_global))))
+            {
+                emit_sel_merge_for_target(
+                    b,
+                    m_global,
+                    encl,
+                    lmerge_node_opt,
+                    &rpo,
+                    &rpo_pos,
+                    &succs,
+                    &reachable,
+                    &dom_tin,
+                    &dom_tout,
+                    &loop_latches,
+                    &mut loop_cont_node,
+                    &mut claimed_real_merges,
+                    &mut synth_blocks,
+                    &mut edge_target,
+                    &mut sel_merge_node,
+                )?;
+                continue;
+            }
+
+            // Priority 2: Loop-scoped break/continue/local selection merge.
+            if let Some(h) = encl {
+                let t_stay = arm_is_staying(h, t, &loop_cont_node, &loop_body);
+                let f_stay = arm_is_staying(h, f, &loop_cont_node, &loop_body);
+                if t_stay != f_stay {
+                    // Case 2a: One break/exit arm, one continuing/staying arm.
+                    let cont_arm = if t_stay { t } else { f };
+                    let cont_eff = edge_target[&(b, cont_arm)];
+                    let cont_is_clean = cont_eff == NodeId::Real(cont_arm)
+                        && cont_arm != h
+                        && cont_arm != b
+                        && Self::dominates_ts(&reachable, &dom_tin, &dom_tout, b, cont_arm)
+                        && !claimed_real_merges.contains(&cont_arm)
+                        && !Self::is_unredirected_cont(cont_arm, &loop_cont_node)
+                        && !loop_latches.contains_key(&cont_arm)
+                        && Some(NodeId::Real(cont_arm)) != lmerge_node_opt;
+                    if cont_is_clean {
+                        claimed_real_merges.insert(cont_arm);
+                        sel_merge_node.insert(b, NodeId::Real(cont_arm));
+                    } else {
+                        let sid = synth_blocks.len();
+                        synth_blocks.push(SynthBlock {
+                            kind: SynthKind::SelMerge,
+                            owner: b,
+                            anchor: b,
+                            ultimate_dest: cont_arm,
+                            target: Some(cont_eff),
+                        });
+                        sel_merge_node.insert(b, NodeId::Synth(sid));
+                        edge_target.insert((b, cont_arm), NodeId::Synth(sid));
+                    }
+                    continue;
+                } else if !t_stay && !f_stay {
+                    // Case 2b: Both arms exit/break out of the loop.
+                    let sid = synth_blocks.len();
+                    synth_blocks.push(SynthBlock {
+                        kind: SynthKind::SelMerge,
+                        owner: b,
+                        anchor: b,
+                        ultimate_dest: usize::MAX,
+                        target: None,
+                    });
+                    sel_merge_node.insert(b, NodeId::Synth(sid));
+                    continue;
+                } else {
+                    // Case 2c: Both arms stay inside loop `h`.
+                    let body = &loop_body[&h];
+                    let ipdom_h = loop_ipdom_cache.entry(h).or_insert_with(|| {
+                        Self::compute_loop_ipdom(n, body, &succs, &reachable, &dom_tin, &dom_tout)
+                    });
+                    let m_h = ipdom_h[b];
+                    if m_h < n && body.contains(&m_h) {
+                        emit_sel_merge_for_target(
+                            b,
+                            m_h,
+                            encl,
+                            lmerge_node_opt,
+                            &rpo,
+                            &rpo_pos,
+                            &succs,
+                            &reachable,
+                            &dom_tin,
+                            &dom_tout,
+                            &loop_latches,
+                            &mut loop_cont_node,
+                            &mut claimed_real_merges,
+                            &mut synth_blocks,
+                            &mut edge_target,
+                            &mut sel_merge_node,
+                        )?;
+                        continue;
+                    }
+
+                    // Generalized per-branch `sel_merge_synth` when all forward leaves inside
+                    // `loop_body[h]` reachable from `b` are latches of `h`.
+                    let mut fwd_leaves = Vec::new();
+                    let mut seen = vec![false; n];
+                    let mut fstack = vec![b];
+                    seen[b] = true;
+                    while let Some(cur) = fstack.pop() {
+                        let mut any_fwd = false;
+                        for &v in &succs[cur] {
+                            if body.contains(&v)
+                                && !Self::dominates_ts(&reachable, &dom_tin, &dom_tout, v, cur)
+                            {
+                                any_fwd = true;
+                                if !seen[v] {
+                                    seen[v] = true;
+                                    fstack.push(v);
+                                }
+                            }
+                        }
+                        if !any_fwd {
+                            fwd_leaves.push(cur);
+                        }
+                    }
+
+                    let latches = &loop_latches[&h];
+                    if !fwd_leaves.is_empty()
+                        && fwd_leaves.iter().all(|leaf| latches.contains(leaf))
+                    {
+                        ensure_synth_cont(
+                            h,
+                            &loop_latches,
+                            &rpo_pos,
+                            &mut synth_blocks,
+                            &mut loop_cont_node,
+                            &mut edge_target,
+                        );
+                        let latch_sources: Vec<usize> = latches
+                            .iter()
+                            .copied()
+                            .filter(|&l| Self::dominates_ts(&reachable, &dom_tin, &dom_tout, b, l))
+                            .collect();
+                        if latch_sources.is_empty() {
+                            return Err(ShaderBridgeError::UnsupportedDxil(
+                                "branch without structured merge block in DXIL",
+                            ));
+                        }
+                        let eff_cont = edge_target[&(latch_sources[0], h)];
+                        if latch_sources
+                            .iter()
+                            .any(|&l| edge_target[&(l, h)] != eff_cont)
+                        {
+                            return Err(ShaderBridgeError::UnsupportedDxil(
+                                "branch without structured merge block in DXIL",
+                            ));
+                        }
+                        let anchor = latch_sources
+                            .iter()
+                            .copied()
+                            .max_by_key(|&l| rpo_pos[l])
+                            .unwrap_or(b);
+                        let sid = synth_blocks.len();
+                        synth_blocks.push(SynthBlock {
+                            kind: SynthKind::SelMerge,
+                            owner: b,
+                            anchor,
+                            ultimate_dest: h,
+                            target: Some(eff_cont),
+                        });
+                        sel_merge_node.insert(b, NodeId::Synth(sid));
+                        for l in latch_sources {
+                            edge_target.insert((l, h), NodeId::Synth(sid));
+                        }
+                        continue;
+                    }
+
+                    return Err(ShaderBridgeError::UnsupportedDxil(
+                        "branch without structured merge block in DXIL",
+                    ));
+                }
+            }
+
+            // Priority 3: Outside any loop and no forward post-dominator (both arms terminate).
+            let sid = synth_blocks.len();
+            synth_blocks.push(SynthBlock {
+                kind: SynthKind::SelMerge,
+                owner: b,
+                anchor: b,
+                ultimate_dest: usize::MAX,
+                target: None,
+            });
+            sel_merge_node.insert(b, NodeId::Synth(sid));
+        }
+
+        // Pass 7: Placement ordering per anchor block.
+        let mut synth_after: HashMap<usize, Vec<usize>> = HashMap::new();
+        for (si, sb) in synth_blocks.iter().enumerate() {
+            synth_after.entry(sb.anchor).or_default().push(si);
+        }
+        for list in synth_after.values_mut() {
+            list.sort_by_key(|&si| {
+                let sb = &synth_blocks[si];
+                (Reverse(rpo_pos[sb.owner]), sb.kind as u8)
+            });
         }
 
         Ok(Self {
             rpo,
+            rpo_pos,
             reachable,
-            loop_merge,
+            idom,
+            dom_tin,
+            dom_tout,
             loop_latches,
-            sel_merge,
-            sel_merge_synth,
+            loop_body,
+            loop_exit,
+            loop_merge_node,
+            loop_cont_node,
+            loop_hdr_split,
+            sel_merge_node,
+            synth_blocks,
+            synth_after,
+            edge_target,
         })
     }
 }
@@ -5301,28 +5978,26 @@ fn emit_dxil_spirv(
     for &bb in &cfg.rpo {
         bb_lbls[bb] = b.alloc();
     }
-
-    // Synthetic continue blocks for self-loops (latch == header), multi-latch loops,
-    // or single-latch loops whose latch is also a selection-merge target.
-    let mut synth_cont_lbl: HashMap<usize, u32> = HashMap::new();
-    let mut synth_pre_cont_lbl: HashMap<usize, u32> = HashMap::new();
-    let mut latch_redirect: HashMap<(usize, usize), usize> = HashMap::new();
-    for (&h, latches) in &cfg.loop_latches {
-        let is_sel_merge_target = latches
-            .iter()
-            .any(|&l| cfg.sel_merge.values().any(|&m| m == l));
-        let has_sel_merge_synth = cfg.sel_merge_synth.values().any(|&sh| sh == h);
-        if latches.len() > 1 || latches[0] == h || is_sel_merge_target || has_sel_merge_synth {
-            let clbl = b.alloc();
-            synth_cont_lbl.insert(h, clbl);
-            if has_sel_merge_synth {
-                synth_pre_cont_lbl.insert(h, b.alloc());
-            }
-            for &l in latches {
-                latch_redirect.insert((l, h), h);
-            }
-        }
+    let mut loop_hdr_body_lbl: HashMap<usize, u32> = HashMap::new();
+    for &h in &cfg.loop_hdr_split {
+        loop_hdr_body_lbl.insert(h, b.alloc());
     }
+    let mut synth_lbls: Vec<u32> = Vec::with_capacity(cfg.synth_blocks.len());
+    for _ in 0..cfg.synth_blocks.len() {
+        synth_lbls.push(b.alloc());
+    }
+    let node_lbl = |node: NodeId| -> u32 {
+        match node {
+            NodeId::Real(bb) => bb_lbls[bb],
+            NodeId::Synth(si) => synth_lbls[si],
+        }
+    };
+    let outgoing_lbl = |node: NodeId| -> u32 {
+        match node {
+            NodeId::Real(bb) => loop_hdr_body_lbl.get(&bb).copied().unwrap_or(bb_lbls[bb]),
+            NodeId::Synth(si) => synth_lbls[si],
+        }
+    };
 
     let mut u32_consts: HashMap<u32, u32> = HashMap::new();
     u32_consts.insert(0, c_u32_0);
@@ -5858,6 +6533,7 @@ fn emit_dxil_spirv(
     };
 
     let mut bb_phis: Vec<Vec<u32>> = vec![Vec::new(); func.blocks.len()];
+    let mut bb_hdr_term: Vec<Vec<u32>> = vec![Vec::new(); func.blocks.len()];
     let mut bb_insts: Vec<Vec<u32>> = vec![Vec::new(); func.blocks.len()];
     let mut bb_term: Vec<Vec<u32>> = vec![Vec::new(); func.blocks.len()];
     let mut pending_phis: Vec<(usize, u32, SpirvScalarTy, &Vec<(usize, usize)>)> = Vec::new();
@@ -9895,25 +10571,11 @@ fn emit_dxil_spirv(
                 }
                 LlvmInst::Phi { .. } => {}
                 LlvmInst::Br { dest } => {
-                    let target_lbl = if latch_redirect.contains_key(&(bb, *dest)) {
-                        synth_pre_cont_lbl
-                            .get(dest)
-                            .copied()
-                            .unwrap_or(synth_cont_lbl[dest])
-                    } else {
-                        bb_lbls[*dest]
-                    };
-                    if let Some(&merge_bb) = cfg.loop_merge.get(&bb) {
-                        let cont_lbl = if let Some(&cl) = synth_cont_lbl.get(&bb) {
-                            cl
-                        } else {
-                            bb_lbls[cfg.loop_latches[&bb][0]]
-                        };
-                        SpvBuilder::emit(
-                            &mut bb_term[bb],
-                            OP_LOOP_MERGE,
-                            &[bb_lbls[merge_bb], cont_lbl, 0],
-                        );
+                    let target_lbl = node_lbl(cfg.edge_target[&(bb, *dest)]);
+                    if cfg.loop_merge_node.contains_key(&bb) && !cfg.loop_hdr_split.contains(&bb) {
+                        let m_lbl = node_lbl(cfg.loop_merge_node[&bb]);
+                        let c_lbl = node_lbl(cfg.loop_cont_node[&bb]);
+                        SpvBuilder::emit(&mut bb_term[bb], OP_LOOP_MERGE, &[m_lbl, c_lbl, 0]);
                     }
                     SpvBuilder::emit(&mut bb_term[bb], OP_BRANCH, &[target_lbl]);
                     terminated = true;
@@ -9947,57 +10609,24 @@ fn emit_dxil_spirv(
                         );
                         b_id
                     };
-                    if *true_bb == *false_bb {
-                        let target_lbl = if latch_redirect.contains_key(&(bb, *true_bb)) {
-                            synth_pre_cont_lbl
-                                .get(true_bb)
-                                .copied()
-                                .unwrap_or(synth_cont_lbl[true_bb])
-                        } else {
-                            bb_lbls[*true_bb]
-                        };
-                        SpvBuilder::emit(&mut bb_term[bb], OP_BRANCH, &[target_lbl]);
+                    let t_lbl = node_lbl(cfg.edge_target[&(bb, *true_bb)]);
+                    let f_lbl = node_lbl(cfg.edge_target[&(bb, *false_bb)]);
+                    if t_lbl == f_lbl {
+                        SpvBuilder::emit(&mut bb_term[bb], OP_BRANCH, &[t_lbl]);
                     } else {
-                        if let Some(&merge_bb) = cfg.loop_merge.get(&bb) {
-                            let cont_lbl = if let Some(&cl) = synth_cont_lbl.get(&bb) {
-                                cl
-                            } else {
-                                bb_lbls[cfg.loop_latches[&bb][0]]
-                            };
-                            SpvBuilder::emit(
-                                &mut bb_term[bb],
-                                OP_LOOP_MERGE,
-                                &[bb_lbls[merge_bb], cont_lbl, 0],
-                            );
-                        } else if let Some(&merge_bb) = cfg.sel_merge.get(&bb) {
+                        if cfg.loop_merge_node.contains_key(&bb)
+                            && !cfg.loop_hdr_split.contains(&bb)
+                        {
+                            let m_lbl = node_lbl(cfg.loop_merge_node[&bb]);
+                            let c_lbl = node_lbl(cfg.loop_cont_node[&bb]);
+                            SpvBuilder::emit(&mut bb_term[bb], OP_LOOP_MERGE, &[m_lbl, c_lbl, 0]);
+                        } else if let Some(&s_node) = cfg.sel_merge_node.get(&bb) {
                             SpvBuilder::emit(
                                 &mut bb_term[bb],
                                 OP_SELECTION_MERGE,
-                                &[bb_lbls[merge_bb], 0],
-                            );
-                        } else if let Some(&loop_h) = cfg.sel_merge_synth.get(&bb) {
-                            SpvBuilder::emit(
-                                &mut bb_term[bb],
-                                OP_SELECTION_MERGE,
-                                &[synth_pre_cont_lbl[&loop_h], 0],
+                                &[node_lbl(s_node), 0],
                             );
                         }
-                        let t_lbl = if latch_redirect.contains_key(&(bb, *true_bb)) {
-                            synth_pre_cont_lbl
-                                .get(true_bb)
-                                .copied()
-                                .unwrap_or(synth_cont_lbl[true_bb])
-                        } else {
-                            bb_lbls[*true_bb]
-                        };
-                        let f_lbl = if latch_redirect.contains_key(&(bb, *false_bb)) {
-                            synth_pre_cont_lbl
-                                .get(false_bb)
-                                .copied()
-                                .unwrap_or(synth_cont_lbl[false_bb])
-                        } else {
-                            bb_lbls[*false_bb]
-                        };
                         SpvBuilder::emit(
                             &mut bb_term[bb],
                             OP_BRANCH_CONDITIONAL,
@@ -10026,23 +10655,71 @@ fn emit_dxil_spirv(
                 }
             }
         }
+        if cfg.loop_hdr_split.contains(&bb) {
+            let m_lbl = node_lbl(cfg.loop_merge_node[&bb]);
+            let c_lbl = node_lbl(cfg.loop_cont_node[&bb]);
+            SpvBuilder::emit(&mut bb_hdr_term[bb], OP_LOOP_MERGE, &[m_lbl, c_lbl, 0]);
+            SpvBuilder::emit(&mut bb_hdr_term[bb], OP_BRANCH, &[loop_hdr_body_lbl[&bb]]);
+        }
         bb_insts[bb] = std::mem::take(&mut b.body);
         if !terminated {
             SpvBuilder::emit(&mut bb_term[bb], OP_RETURN, &[]);
         }
     }
 
-    // Resolve OpPhi instructions now that all block SSA values (including loop back-edges)
-    // have been emitted.
-    let mut synth_cont_phis: HashMap<usize, Vec<u32>> = HashMap::new();
-    for (bb, phi_id, dst_s, incoming) in pending_phis {
+    // Unified bottom-up OpPhi resolution across split headers and synthetic trampoline chains.
+    let mut synth_phis: Vec<Vec<u32>> = vec![Vec::new(); cfg.synth_blocks.len()];
+    let mut synth_by_dest: HashMap<usize, Vec<usize>> = HashMap::new();
+    for (si, sb) in cfg.synth_blocks.iter().enumerate() {
+        if sb.ultimate_dest != usize::MAX {
+            synth_by_dest.entry(sb.ultimate_dest).or_default().push(si);
+        }
+    }
+    for list in synth_by_dest.values_mut() {
+        use std::cmp::Reverse;
+        list.sort_by_key(|&si| {
+            let sb = &cfg.synth_blocks[si];
+            (Reverse(cfg.rpo_pos[sb.owner]), sb.kind as u8)
+        });
+        // Topological refinement in case of equal-sort edge chaining.
+        let mut ordered = Vec::with_capacity(list.len());
+        let mut indeg: HashMap<usize, usize> = list.iter().map(|&si| (si, 0usize)).collect();
+        for &si in list.iter() {
+            if let Some(NodeId::Synth(t_si)) = cfg.synth_blocks[si].target {
+                if let Some(d) = indeg.get_mut(&t_si) {
+                    *d += 1;
+                }
+            }
+        }
+        let mut ready: Vec<usize> = list.iter().copied().filter(|&si| indeg[&si] == 0).collect();
+        while !ready.is_empty() {
+            let cur = ready.remove(0);
+            ordered.push(cur);
+            if let Some(NodeId::Synth(t_si)) = cfg.synth_blocks[cur].target {
+                if let Some(d) = indeg.get_mut(&t_si) {
+                    *d -= 1;
+                    if *d == 0 {
+                        ready.push(t_si);
+                    }
+                }
+            }
+        }
+        if ordered.len() == list.len() {
+            *list = ordered;
+        }
+    }
+
+    for (v, phi_id, dst_s, incoming) in pending_phis {
         let spv_ty = spv_ty_for_scalar(dst_s);
-        let mut phi_ops = vec![spv_ty, phi_id];
-        let mut latch_pairs: Vec<(u32, usize)> = Vec::new();
-        let mut seen_preds: std::collections::HashSet<usize> = std::collections::HashSet::new();
+        let mut real_val: HashMap<usize, u32> = HashMap::new();
+        let mut real_order: Vec<usize> = Vec::new();
+        let mut val_from_node: HashMap<NodeId, u32> = HashMap::new();
 
         for &(val_id, pred_bb) in incoming {
             if pred_bb >= func.blocks.len() || !cfg.reachable[pred_bb] {
+                continue;
+            }
+            if real_val.contains_key(&pred_bb) {
                 continue;
             }
             let dv = resolve_val(
@@ -10065,50 +10742,78 @@ fn emit_dxil_spirv(
                 bb_insts[pred_bb] = std::mem::take(&mut b.body);
                 c
             };
-            if latch_redirect.contains_key(&(pred_bb, bb)) {
-                latch_pairs.push((coerced, pred_bb));
-            } else if seen_preds.insert(pred_bb) {
-                phi_ops.push(coerced);
-                phi_ops.push(bb_lbls[pred_bb]);
-            }
+            real_val.insert(pred_bb, coerced);
+            real_order.push(pred_bb);
+            val_from_node.insert(NodeId::Real(pred_bb), coerced);
         }
 
-        if !latch_pairs.is_empty() {
-            let clbl = synth_cont_lbl[&bb];
-            if latch_pairs.len() == 1 {
-                phi_ops.push(latch_pairs[0].0);
-                phi_ops.push(clbl);
-            } else {
-                let tmp_id = b.alloc();
-                let mut c_ops = vec![spv_ty, tmp_id];
-                for (cid, pbb) in latch_pairs {
-                    c_ops.push(cid);
-                    c_ops.push(bb_lbls[pbb]);
+        let empty_synths: Vec<usize> = Vec::new();
+        let synths = synth_by_dest.get(&v).unwrap_or(&empty_synths);
+
+        for &si in synths {
+            let mut pairs: Vec<(u32, NodeId)> = Vec::new();
+            let mut seen_lbls: std::collections::HashSet<u32> = std::collections::HashSet::new();
+
+            for &pred_bb in &real_order {
+                if cfg.edge_target.get(&(pred_bb, v)) == Some(&NodeId::Synth(si)) {
+                    let lbl = outgoing_lbl(NodeId::Real(pred_bb));
+                    if seen_lbls.insert(lbl) {
+                        pairs.push((real_val[&pred_bb], NodeId::Real(pred_bb)));
+                    }
                 }
-                SpvBuilder::emit(synth_cont_phis.entry(bb).or_default(), OP_PHI, &c_ops);
-                phi_ops.push(tmp_id);
-                phi_ops.push(clbl);
+            }
+            for &p_si in synths {
+                if cfg.synth_blocks[p_si].target == Some(NodeId::Synth(si)) {
+                    if let Some(&val) = val_from_node.get(&NodeId::Synth(p_si)) {
+                        let lbl = outgoing_lbl(NodeId::Synth(p_si));
+                        if seen_lbls.insert(lbl) {
+                            pairs.push((val, NodeId::Synth(p_si)));
+                        }
+                    }
+                }
+            }
+
+            match pairs.len() {
+                0 => {}
+                1 => {
+                    val_from_node.insert(NodeId::Synth(si), pairs[0].0);
+                }
+                _ => {
+                    let tmp_id = b.alloc();
+                    let mut c_ops = vec![spv_ty, tmp_id];
+                    for (cid, pred_node) in pairs {
+                        c_ops.push(cid);
+                        c_ops.push(outgoing_lbl(pred_node));
+                    }
+                    SpvBuilder::emit(&mut synth_phis[si], OP_PHI, &c_ops);
+                    val_from_node.insert(NodeId::Synth(si), tmp_id);
+                }
             }
         }
 
-        SpvBuilder::emit(&mut bb_phis[bb], OP_PHI, &phi_ops);
-    }
-
-    let mut rpo_pos = vec![usize::MAX; func.blocks.len()];
-    for (pos, &bb) in cfg.rpo.iter().enumerate() {
-        rpo_pos[bb] = pos;
-    }
-    let mut synth_after_bb: HashMap<usize, Vec<usize>> = HashMap::new();
-    for &h in synth_cont_lbl.keys() {
-        let last_latch = cfg.loop_latches[&h]
-            .iter()
-            .copied()
-            .max_by_key(|&l| rpo_pos[l])
-            .unwrap_or(h);
-        synth_after_bb.entry(last_latch).or_default().push(h);
-    }
-    for headers in synth_after_bb.values_mut() {
-        headers.sort_by_key(|&h| rpo_pos[h]);
+        let mut phi_ops = vec![spv_ty, phi_id];
+        let mut seen_lbls: std::collections::HashSet<u32> = std::collections::HashSet::new();
+        for &pred_bb in &real_order {
+            if cfg.edge_target.get(&(pred_bb, v)) == Some(&NodeId::Real(v)) {
+                let lbl = outgoing_lbl(NodeId::Real(pred_bb));
+                if seen_lbls.insert(lbl) {
+                    phi_ops.push(real_val[&pred_bb]);
+                    phi_ops.push(lbl);
+                }
+            }
+        }
+        for &si in synths {
+            if cfg.synth_blocks[si].target == Some(NodeId::Real(v)) {
+                if let Some(&val) = val_from_node.get(&NodeId::Synth(si)) {
+                    let lbl = outgoing_lbl(NodeId::Synth(si));
+                    if seen_lbls.insert(lbl) {
+                        phi_ops.push(val);
+                        phi_ops.push(lbl);
+                    }
+                }
+            }
+        }
+        SpvBuilder::emit(&mut bb_phis[v], OP_PHI, &phi_ops);
     }
 
     b.body = fn_header;
@@ -10118,25 +10823,20 @@ fn emit_dxil_spirv(
             b.body.extend_from_slice(&fn_allocas);
         }
         b.body.extend_from_slice(&bb_phis[bb]);
+        if cfg.loop_hdr_split.contains(&bb) {
+            b.body.extend_from_slice(&bb_hdr_term[bb]);
+            SpvBuilder::emit(&mut b.body, OP_LABEL, &[loop_hdr_body_lbl[&bb]]);
+        }
         b.body.extend_from_slice(&bb_insts[bb]);
         b.body.extend_from_slice(&bb_term[bb]);
-        if let Some(headers) = synth_after_bb.get(&bb) {
-            for &h in headers {
-                let clbl = synth_cont_lbl[&h];
-                if let Some(&pre_lbl) = synth_pre_cont_lbl.get(&h) {
-                    SpvBuilder::emit(&mut b.body, OP_LABEL, &[pre_lbl]);
-                    if let Some(cphis) = synth_cont_phis.get(&h) {
-                        b.body.extend_from_slice(cphis);
-                    }
-                    SpvBuilder::emit(&mut b.body, OP_BRANCH, &[clbl]);
-                    SpvBuilder::emit(&mut b.body, OP_LABEL, &[clbl]);
-                    SpvBuilder::emit(&mut b.body, OP_BRANCH, &[bb_lbls[h]]);
+        if let Some(synth_list) = cfg.synth_after.get(&bb) {
+            for &si in synth_list {
+                SpvBuilder::emit(&mut b.body, OP_LABEL, &[synth_lbls[si]]);
+                b.body.extend_from_slice(&synth_phis[si]);
+                if let Some(target) = cfg.synth_blocks[si].target {
+                    SpvBuilder::emit(&mut b.body, OP_BRANCH, &[node_lbl(target)]);
                 } else {
-                    SpvBuilder::emit(&mut b.body, OP_LABEL, &[clbl]);
-                    if let Some(cphis) = synth_cont_phis.get(&h) {
-                        b.body.extend_from_slice(cphis);
-                    }
-                    SpvBuilder::emit(&mut b.body, OP_BRANCH, &[bb_lbls[h]]);
+                    SpvBuilder::emit(&mut b.body, OP_UNREACHABLE, &[]);
                 }
             }
         }
@@ -10683,6 +11383,174 @@ mod dxil_unit_tests {
             inline_entry_calls(&m),
             Err(ShaderBridgeError::UnsupportedDxil(
                 "DXIL inlining expansion limit exceeded"
+            ))
+        ));
+    }
+}
+
+#[cfg(test)]
+mod dxil_cfg_unit_tests {
+    use super::*;
+
+    fn br(dest: usize) -> Vec<LlvmInst> {
+        vec![LlvmInst::Br { dest }]
+    }
+
+    fn br_cond(true_bb: usize, false_bb: usize) -> Vec<LlvmInst> {
+        vec![LlvmInst::BrCond {
+            cond: 0,
+            true_bb,
+            false_bb,
+        }]
+    }
+
+    fn ret() -> Vec<LlvmInst> {
+        vec![LlvmInst::Ret(None)]
+    }
+
+    fn assert_unique_merges(cfg: &DxilCfg) {
+        let mut seen: std::collections::HashSet<NodeId> = std::collections::HashSet::new();
+        for (&h, &m) in &cfg.loop_merge_node {
+            assert!(seen.insert(m), "duplicate loop merge {m:?} for header {h}");
+            assert_ne!(
+                m, cfg.loop_cont_node[&h],
+                "loop header {h} merge equals continue target"
+            );
+        }
+        for (&b, &m) in &cfg.sel_merge_node {
+            assert!(
+                seen.insert(m),
+                "duplicate selection merge {m:?} for branch {b}"
+            );
+            for (&h, &c) in &cfg.loop_cont_node {
+                assert_ne!(
+                    m, c,
+                    "selection merge {m:?} for branch {b} collides with continue of loop {h}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cfg_unit_shape_a1_and_a2_do_while_latches() {
+        // Shape A1: 0 -> 1 -> 2 -> {3, 1}, 3: ret
+        let a1 = vec![br(1), br(2), br_cond(3, 1), ret()];
+        let cfg = DxilCfg::analyze(&a1).expect("Shape A1");
+        assert!(cfg.dominates(0, 1) && cfg.dominates(1, 2) && cfg.dominates(2, 3));
+        assert!(matches!(cfg.loop_cont_node[&1], NodeId::Synth(_)));
+        assert_eq!(cfg.loop_merge_node[&1], NodeId::Real(3));
+        assert!(matches!(cfg.sel_merge_node[&2], NodeId::Synth(_)));
+        assert_unique_merges(&cfg);
+
+        // Shape A2: 0 -> 1 -> 2 -> {4, 3}, 3 -> 1, 4: ret
+        let a2 = vec![br(1), br(2), br_cond(4, 3), br(1), ret()];
+        let cfg = DxilCfg::analyze(&a2).expect("Shape A2");
+        assert_eq!(cfg.loop_cont_node[&1], NodeId::Real(3));
+        assert_eq!(cfg.loop_merge_node[&1], NodeId::Real(4));
+        assert!(matches!(cfg.sel_merge_node[&2], NodeId::Synth(_)));
+        assert_unique_merges(&cfg);
+    }
+
+    #[test]
+    fn cfg_unit_shape_b_header_split_and_shape_c_shared_join() {
+        // Shape C:
+        // 0 -> 1 (H_out, split) -> {2, 4}
+        // 2 -> 3 (H_in1) -> {4 (J), 3}
+        // 4 -> 5 (H_in2) -> {6, 5}
+        // 6 (L_out) -> {7 (exit), 1}
+        // 7: ret
+        let blocks = vec![
+            br(1),         // 0
+            br_cond(2, 4), // 1: H_out (split!)
+            br(3),         // 2
+            br_cond(4, 3), // 3: H_in1 (self-loop, exits to J=4)
+            br(5),         // 4: J
+            br_cond(6, 5), // 5: H_in2 (self-loop, exits to L_out=6)
+            br_cond(7, 1), // 6: L_out
+            ret(),         // 7: exit
+        ];
+        let cfg = DxilCfg::analyze(&blocks).expect("Shape C");
+        assert!(cfg.loop_hdr_split.contains(&1));
+        assert_eq!(cfg.loop_merge_node[&1], NodeId::Real(7));
+        assert_eq!(cfg.sel_merge_node[&1], NodeId::Real(4));
+        assert!(matches!(cfg.loop_merge_node[&3], NodeId::Synth(_)));
+        assert_eq!(cfg.loop_merge_node[&5], NodeId::Real(6));
+        assert_unique_merges(&cfg);
+
+        // Verify emission ordering inside synth_after[3] and synth_after[6].
+        for list in cfg.synth_after.values() {
+            for w in list.windows(2) {
+                let sa = &cfg.synth_blocks[w[0]];
+                let sb = &cfg.synth_blocks[w[1]];
+                let ka = (std::cmp::Reverse(cfg.rpo_pos[sa.owner]), sa.kind as u8);
+                let kb = (std::cmp::Reverse(cfg.rpo_pos[sb.owner]), sb.kind as u8);
+                assert!(ka <= kb, "synth_after out of order: {sa:?} before {sb:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn cfg_unit_shape_d_and_multiple_sel_merge_synth() {
+        // Shape D: 0 -> {1, 4}, 1 -> {2, 4}, 2 -> {3, 4}, 3 -> 4, 4: ret
+        let d = vec![br_cond(1, 4), br_cond(2, 4), br_cond(3, 4), br(4), ret()];
+        let cfg = DxilCfg::analyze(&d).expect("Shape D");
+        assert_eq!(cfg.sel_merge_node[&0], NodeId::Real(4));
+        assert!(matches!(cfg.sel_merge_node[&1], NodeId::Synth(_)));
+        assert!(matches!(cfg.sel_merge_node[&2], NodeId::Synth(_)));
+        assert_unique_merges(&cfg);
+
+        // Multiple sel_merge_synth in one loop:
+        // 0 -> 1, 1 -> {2, 3}, 2 -> {4, 5}, 3 -> {6, 7}, 4,5,6,7 -> 1
+        let m = vec![
+            br(1),
+            br_cond(2, 3),
+            br_cond(4, 5),
+            br_cond(6, 7),
+            br(1),
+            br(1),
+            br(1),
+            br(1),
+        ];
+        // Wait: add an exit edge so loop 1 has a structured exit.
+        let mut m_with_exit = m;
+        m_with_exit[7] = br_cond(8, 1);
+        m_with_exit.push(ret());
+        let cfg_m = DxilCfg::analyze(&m_with_exit).expect("multi sel_merge_synth");
+        assert_unique_merges(&cfg_m);
+    }
+
+    #[test]
+    fn cfg_unit_rejects_irreducible_multi_exit_and_multilevel_break() {
+        // Irreducible: 0 -> {1, 2}, 1 -> {2, 3}, 2 -> {1, 3}, 3: ret
+        let irred = vec![br_cond(1, 2), br_cond(2, 3), br_cond(1, 3), ret()];
+        assert!(matches!(
+            DxilCfg::analyze(&irred),
+            Err(ShaderBridgeError::UnsupportedDxil(
+                "irreducible control flow in DXIL"
+            ))
+        ));
+
+        // Multi-exit: 0 -> 1, 1 -> {2, 3}, 2 -> {1, 4}, 3: ret, 4: ret
+        let multi_exit = vec![br(1), br_cond(2, 3), br_cond(1, 4), ret(), ret()];
+        assert!(matches!(
+            DxilCfg::analyze(&multi_exit),
+            Err(ShaderBridgeError::UnsupportedDxil(
+                "loop without structured exit in DXIL"
+            ))
+        ));
+
+        // Multi-level break: outer 1 exits to 4; inner 2 exits directly to 4.
+        let multilevel = vec![
+            br(1),         // 0
+            br(2),         // 1: outer
+            br_cond(3, 4), // 2: inner exits straight to outer exit 4
+            br_cond(2, 1), // 3: inner latch or outer latch
+            ret(),         // 4
+        ];
+        assert!(matches!(
+            DxilCfg::analyze(&multilevel),
+            Err(ShaderBridgeError::UnsupportedDxil(
+                "loop without structured exit in DXIL"
             ))
         ));
     }
