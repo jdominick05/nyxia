@@ -15,7 +15,7 @@ use gantry_host_api::command::{
     ScissorRect, SubmitDesc, TextureCopy, VertexBufferView, Viewport,
 };
 use gantry_host_api::descriptor::{
-    Descriptor, DescriptorCopy, DescriptorHeapDesc, DescriptorKind, DescriptorRange,
+    BufferView, Descriptor, DescriptorCopy, DescriptorHeapDesc, DescriptorKind, DescriptorRange,
 };
 use gantry_host_api::device::{AdapterInfo, DeviceInfo, Features};
 use gantry_host_api::error::{GpuError, GpuResult};
@@ -33,7 +33,9 @@ use gantry_host_api::resource::{
 };
 use gantry_host_api::swapchain::{AcquiredImage, PresentResult, SwapchainDesc, SwapchainInfo};
 
-use nyxia_d3d12::cmdlist::ID3D12GraphicsCommandList;
+use nyxia_d3d12::cmdlist::{
+    BufferAddressRegistry, ID3D12GraphicsCommandList, ID3D12XboxGraphicsCommandListVtbl,
+};
 use nyxia_d3d12::com::{
     ComPtr, E_FAIL, E_INVALIDARG, E_NOINTERFACE, E_OUTOFMEMORY, GUID, HRESULT,
     IID_ID3D12COMMAND_ALLOCATOR, IID_ID3D12DESCRIPTOR_HEAP, IID_ID3D12DEVICE_CHILD,
@@ -48,6 +50,7 @@ use nyxia_d3d12::heap::{
 use nyxia_d3d12::resource::{ID3D12Resource, ResourceHandle};
 use nyxia_d3d12::root_sig::{NyrsRootSignature, RootParamMeta};
 use nyxia_d3d12::types::{
+    D3D12_BARRIER_LAYOUT_UNDEFINED, D3D12_BUFFER_SRV_FLAG_RAW, D3D12_BUFFER_UAV_FLAG_RAW,
     D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_CONSTANT_BUFFER_VIEW_DESC, D3D12_CPU_DESCRIPTOR_HANDLE,
     D3D12_DEPTH_STENCIL_VIEW_DESC, D3D12_DESCRIPTOR_HEAP_DESC, D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
     D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
@@ -57,11 +60,12 @@ use nyxia_d3d12::types::{
     D3D12_HEAP_TYPE_DEFAULT, D3D12_RECT, D3D12_RENDER_TARGET_VIEW_DESC, D3D12_RESOURCE_BARRIER,
     D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_DESC,
     D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
-    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON,
-    D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_SAMPLER_DESC,
-    D3D12_SAMPLER_DESC2, D3D12_SHADER_RESOURCE_VIEW_DESC, D3D12_UNORDERED_ACCESS_VIEW_DESC,
-    D3D12_VERTEX_BUFFER_VIEW, D3D12_VIEWPORT, DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_R8G8B8A8_UNORM,
-    DXGI_FORMAT_UNKNOWN,
+    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_NONE,
+    D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_DEPTH_WRITE,
+    D3D12_SAMPLER_DESC, D3D12_SAMPLER_DESC2, D3D12_SHADER_RESOURCE_VIEW_DESC,
+    D3D12_SHADER_RESOURCE_VIEW_DESC_X, D3D12_SRV_DIMENSION_BUFFER, D3D12_UAV_DIMENSION_BUFFER,
+    D3D12_UNORDERED_ACCESS_VIEW_DESC, D3D12_UNORDERED_ACCESS_VIEW_DESC_X, D3D12_VERTEX_BUFFER_VIEW,
+    D3D12_VIEWPORT, DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_UNKNOWN,
 };
 
 // ---------------------------------------------------------------------------
@@ -114,6 +118,8 @@ struct RecordingHost {
     fail_write: Mutex<Option<GpuError>>,
     fail_copy: Mutex<Option<GpuError>>,
     fail_view_at: Mutex<Option<usize>>,
+    bda_override: Mutex<Option<u64>>,
+    bda_error: Mutex<Option<GpuError>>,
     view_create_calls: Mutex<Vec<TextureViewDesc>>,
     view_destroy_calls: Mutex<Vec<TextureViewId>>,
 }
@@ -150,6 +156,8 @@ impl RecordingHost {
             fail_write: Mutex::new(None),
             fail_copy: Mutex::new(None),
             fail_view_at: Mutex::new(None),
+            bda_override: Mutex::new(None),
+            bda_error: Mutex::new(None),
             view_create_calls: Mutex::new(Vec::new()),
             view_destroy_calls: Mutex::new(Vec::new()),
         }
@@ -183,6 +191,18 @@ impl RecordingHost {
 
     fn set_fail_view_at(&self, call_index: Option<usize>) {
         *self.fail_view_at.lock().unwrap() = call_index;
+    }
+
+    fn set_bda_override(&self, address: Option<u64>) {
+        *self.bda_override.lock().unwrap() = address;
+    }
+
+    fn set_bda_error(&self, error: Option<GpuError>) {
+        *self.bda_error.lock().unwrap() = error;
+    }
+
+    fn clear_root_descriptor_calls(&self) {
+        self.root_descriptor_calls.lock().unwrap().clear();
     }
 
     fn created_heaps(&self) -> Vec<DescriptorHeapDesc> {
@@ -302,10 +322,6 @@ macro_rules! forward_hostgpu_rest {
 
         fn buffer_desc(&self, buffer: BufferId) -> GpuResult<BufferDesc> {
             self.inner.buffer_desc(buffer)
-        }
-
-        fn buffer_address(&self, buffer: BufferId) -> GpuResult<GpuAddress> {
-            self.inner.buffer_address(buffer)
         }
 
         fn map_buffer(
@@ -519,6 +535,16 @@ impl HostGpu for RecordingHost {
 
     fn features(&self) -> &Features {
         &self.features
+    }
+
+    fn buffer_address(&self, buffer: BufferId) -> GpuResult<GpuAddress> {
+        if let Some(error) = *self.bda_error.lock().unwrap() {
+            return Err(error);
+        }
+        if let Some(addr) = *self.bda_override.lock().unwrap() {
+            return Ok(addr);
+        }
+        self.inner.buffer_address(buffer)
     }
 
     fn create_buffer(&self, desc: &BufferDesc) -> GpuResult<BufferId> {
@@ -7256,5 +7282,511 @@ mod windows_placed_tests {
         // Two recorded create attempts failed in the host and never owned a heap.
         assert_eq!(host.destroyed_heaps().len(), created_total - 2);
         assert_pattern(&pages, 1024);
+    }
+}
+
+#[test]
+fn xbox_va_to_bda_all_six_paths_and_fail_closed() {
+    use nyxia_d3d12::com::IID_ID3D12DEVICE11;
+    use nyxia_d3d12::trace::guid_to_bytes;
+    use nyxia_d3d12::xbox_device::XboxDeviceExtensionFn;
+    use nyxia_d3d12::{D3D12RuntimeContext, FrameSink, win64_d3d12_xbox_create_device};
+
+    const GUEST_VA: u64 = 0x0000_0400_0000_0000;
+    const UNMAPPED_GUEST_VA: u64 = 0x0000_0500_0000_0000;
+    const HOST_BDA: u64 = 0x0000_0002_0000_0000;
+    const BUF_SIZE: u64 = 4096;
+
+    let host = Arc::new(RecordingHost::new());
+    host.set_bda_override(Some(HOST_BDA));
+    let ctx = D3D12RuntimeContext::new(
+        Arc::clone(&host) as Arc<dyn HostGpu>,
+        Arc::new(FrameSink::new()),
+        None,
+    );
+    let _guard = ctx.enter();
+    let riid = guid_to_bytes(&IID_ID3D12DEVICE11);
+    let mut dp: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            win64_d3d12_xbox_create_device(std::ptr::null_mut(), std::ptr::null(), &riid, &mut dp)
+        },
+        S_OK
+    );
+    assert!(!dp.is_null());
+    let dev = unsafe { &*(dp as *const ID3D12Device) };
+    let dvt = unsafe { &*dev.vtbl };
+    let dev_vtbl_raw = unsafe { *(dp as *const *const usize) };
+
+    let read_slot = |heap: *mut c_void, slot: usize| -> CpuDescriptorSlot {
+        let obj = unsafe { &*(heap as *const ID3D12DescriptorHeap) };
+        obj.state.entry.slots.read().expect("slots lock")[slot]
+    };
+    let heap_cpu_start = |heap: *mut c_void| -> D3D12_CPU_DESCRIPTOR_HANDLE {
+        let obj = unsafe { &*(heap as *const ID3D12DescriptorHeap) };
+        unsafe { ((*obj.vtbl).get_cpu_handle)(heap) }
+    };
+    let make_cmdlist = || -> (*mut c_void, *mut c_void) {
+        let mut allocator: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                (dvt.create_command_allocator)(
+                    dp,
+                    D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    &IID_ID3D12COMMAND_ALLOCATOR,
+                    &mut allocator,
+                )
+            },
+            S_OK
+        );
+        let mut list: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                (dvt.create_command_list)(
+                    dp,
+                    0,
+                    D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    allocator,
+                    std::ptr::null_mut(),
+                    &IID_ID3D12GRAPHICS_COMMAND_LIST,
+                    &mut list,
+                )
+            },
+            S_OK
+        );
+        (allocator, list)
+    };
+
+    // Create a placed buffer on Xbox (slot 133: CreatePlacedResourceX) at GUEST_VA.
+    let res_desc = D3D12_RESOURCE_DESC::buffer(BUF_SIZE, D3D12_RESOURCE_FLAG_NONE);
+    let slot133: XboxDeviceExtensionFn =
+        unsafe { transmute::<usize, XboxDeviceExtensionFn>(*dev_vtbl_raw.add(133)) };
+    let mut placed_res: *mut c_void = std::ptr::null_mut();
+    let hr = unsafe {
+        slot133(
+            dp,
+            GUEST_VA as usize,
+            std::ptr::from_ref(&res_desc) as usize,
+            D3D12_BARRIER_LAYOUT_UNDEFINED as usize,
+            0,
+            std::ptr::from_ref(&IID_ID3D12RESOURCE) as usize,
+            std::ptr::from_mut(&mut placed_res) as usize,
+            0,
+            0,
+            0,
+            0,
+        )
+    };
+    assert_eq!(hr, S_OK);
+    assert!(!placed_res.is_null());
+    // Confirm the placed resource stores guest VA while the host reports HOST_BDA.
+    let placed_obj = unsafe { &*(placed_res as *const ID3D12Resource) };
+    assert_eq!(placed_obj.state.inner.gpu_address, GUEST_VA);
+    let ResourceHandle::Buffer(placed_buf_id) = placed_obj.state.inner.handle else {
+        panic!("expected placed buffer handle");
+    };
+    assert_eq!(host.buffer_address(placed_buf_id).unwrap(), HOST_BDA);
+
+    // Direct helper edge-case checks: unregistered, zero BDA, host error, overflow.
+    assert_eq!(
+        dev.state
+            .buffer_addrs
+            .resolve_host_address(&*host, GUEST_VA + 64),
+        Some((HOST_BDA + 64, BUF_SIZE - 64))
+    );
+    assert_eq!(
+        dev.state
+            .buffer_addrs
+            .resolve_host_address(&*host, UNMAPPED_GUEST_VA),
+        None
+    );
+    host.set_bda_override(Some(0));
+    assert_eq!(
+        dev.state
+            .buffer_addrs
+            .resolve_host_address(&*host, GUEST_VA),
+        None
+    );
+    host.set_bda_error(Some(GpuError::DeviceLost));
+    assert_eq!(
+        dev.state
+            .buffer_addrs
+            .resolve_host_address(&*host, GUEST_VA),
+        None
+    );
+    host.set_bda_error(None);
+    host.set_bda_override(Some(u64::MAX - 8));
+    let overflow_reg = BufferAddressRegistry::default();
+    overflow_reg.insert(GUEST_VA, 64, placed_buf_id);
+    assert_eq!(
+        overflow_reg.resolve_host_address(&*host, GUEST_VA + 16),
+        None
+    );
+    host.set_bda_override(Some(HOST_BDA));
+
+    let heap_desc = D3D12_DESCRIPTOR_HEAP_DESC {
+        ty: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        num_descriptors: 16,
+        flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+        node_mask: 0,
+    };
+    let mut heap: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            (dvt.create_descriptor_heap)(dp, &heap_desc, &IID_ID3D12DESCRIPTOR_HEAP, &mut heap)
+        },
+        S_OK
+    );
+    let cpu0 = heap_cpu_start(heap);
+    host.clear_write_calls();
+
+    // (1) CreateConstantBufferView: translates GUEST_VA + 64 -> HOST_BDA + 64 and clamps size.
+    let cbv_desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
+        buffer_location: GUEST_VA + 64,
+        size_in_bytes: 256,
+    };
+    unsafe { (dvt.create_constant_buffer_view)(dp, &cbv_desc, cpu_at(cpu0, 0)) };
+    assert_eq!(
+        read_slot(heap, 0),
+        CpuDescriptorSlot::Shader(Descriptor::Buffer(BufferView::raw(HOST_BDA + 64, 256)))
+    );
+    let cbv_clamp = D3D12_CONSTANT_BUFFER_VIEW_DESC {
+        buffer_location: GUEST_VA + BUF_SIZE - 32,
+        size_in_bytes: 256,
+    };
+    unsafe { (dvt.create_constant_buffer_view)(dp, &cbv_clamp, cpu_at(cpu0, 1)) };
+    assert_eq!(
+        read_slot(heap, 1),
+        CpuDescriptorSlot::Shader(Descriptor::Buffer(BufferView::raw(
+            HOST_BDA + BUF_SIZE - 32,
+            32
+        )))
+    );
+
+    // (2) CreateShaderResourceView on placed ID3D12Resource: emits HOST_BDA + 16 (not GUEST_VA).
+    let srv_desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        format: DXGI_FORMAT_UNKNOWN,
+        view_dimension: D3D12_SRV_DIMENSION_BUFFER,
+        shader_4_component_mapping: 0x1688,
+        first_element_or_mip: 4,
+        num_elements_or_mips: 16,
+        structure_byte_stride: 0,
+    };
+    unsafe {
+        (dvt.create_shader_resource_view)(dp, placed_res, &srv_desc, cpu_at(cpu0, 2));
+    }
+    assert_eq!(
+        read_slot(heap, 2),
+        CpuDescriptorSlot::Shader(Descriptor::Buffer(BufferView::raw(HOST_BDA + 16, 64)))
+    );
+
+    // (3) CreateUnorderedAccessView on placed ID3D12Resource: emits HOST_BDA + 32 (not GUEST_VA).
+    let uav_desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        format: DXGI_FORMAT_UNKNOWN,
+        view_dimension: D3D12_UAV_DIMENSION_BUFFER,
+        first_element_or_mip: 8,
+        num_elements_or_plane: 12,
+        structure_byte_stride: 0,
+    };
+    unsafe {
+        (dvt.create_unordered_access_view)(
+            dp,
+            placed_res,
+            std::ptr::null_mut(),
+            &uav_desc,
+            cpu_at(cpu0, 3),
+        );
+    }
+    assert_eq!(
+        read_slot(heap, 3),
+        CpuDescriptorSlot::Shader(Descriptor::Buffer(BufferView::raw(HOST_BDA + 32, 48)))
+    );
+
+    // (4) CreateShaderResourceViewX (slot 70): translates GUEST_VA + 16 -> HOST_BDA + 16 and clamps.
+    type Slot70Fn = unsafe extern "win64" fn(
+        *mut c_void,
+        *const c_void,
+        u64,
+        *const c_void,
+        usize,
+        *const c_void,
+        *const GUID,
+        *mut *mut c_void,
+    ) -> HRESULT;
+    let slot70: Slot70Fn = unsafe { transmute::<usize, Slot70Fn>(*dev_vtbl_raw.add(70)) };
+    let srv_x = D3D12_SHADER_RESOURCE_VIEW_DESC_X {
+        format: DXGI_FORMAT_UNKNOWN,
+        view_dimension: D3D12_SRV_DIMENSION_BUFFER,
+        first_element_or_mip: 4,
+        num_elements_or_mips: 16,
+        flags: D3D12_BUFFER_SRV_FLAG_RAW,
+        gpu_virtual_address: GUEST_VA,
+        ..Default::default()
+    };
+    let hr = unsafe {
+        slot70(
+            dp,
+            std::ptr::from_ref(&res_desc).cast(),
+            std::ptr::from_ref(&srv_x) as u64,
+            cpu_at(cpu0, 4).ptr as *const c_void,
+            0,
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null_mut(),
+        )
+    };
+    assert_eq!(hr, S_OK);
+    assert_eq!(
+        read_slot(heap, 4),
+        CpuDescriptorSlot::Shader(Descriptor::Buffer(BufferView::raw(HOST_BDA + 16, 64)))
+    );
+    let srv_x_clamp = D3D12_SHADER_RESOURCE_VIEW_DESC_X {
+        first_element_or_mip: (BUF_SIZE - 16) / 4,
+        num_elements_or_mips: 64,
+        ..srv_x
+    };
+    assert_eq!(
+        unsafe {
+            slot70(
+                dp,
+                std::ptr::from_ref(&res_desc).cast(),
+                std::ptr::from_ref(&srv_x_clamp) as u64,
+                cpu_at(cpu0, 5).ptr as *const c_void,
+                0,
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null_mut(),
+            )
+        },
+        S_OK
+    );
+    assert_eq!(
+        read_slot(heap, 5),
+        CpuDescriptorSlot::Shader(Descriptor::Buffer(BufferView::raw(
+            HOST_BDA + BUF_SIZE - 16,
+            16
+        )))
+    );
+
+    // (5) CreateUnorderedAccessViewX (slot 71): translates GUEST_VA + 32 -> HOST_BDA + 32.
+    type Slot71Fn = unsafe extern "win64" fn(
+        *mut c_void,
+        *const c_void,
+        *const c_void,
+        D3D12_CPU_DESCRIPTOR_HANDLE,
+    );
+    let slot71: Slot71Fn = unsafe { transmute::<usize, Slot71Fn>(*dev_vtbl_raw.add(71)) };
+    let uav_x = D3D12_UNORDERED_ACCESS_VIEW_DESC_X {
+        format: DXGI_FORMAT_UNKNOWN,
+        view_dimension: D3D12_UAV_DIMENSION_BUFFER,
+        first_element_or_mip: 8,
+        num_elements_or_plane: 12,
+        flags: D3D12_BUFFER_UAV_FLAG_RAW,
+        gpu_virtual_address: GUEST_VA,
+        ..Default::default()
+    };
+    unsafe {
+        slot71(
+            dp,
+            std::ptr::from_ref(&res_desc).cast(),
+            std::ptr::from_ref(&uav_x).cast(),
+            cpu_at(cpu0, 6),
+        );
+    }
+    assert_eq!(
+        read_slot(heap, 6),
+        CpuDescriptorSlot::Shader(Descriptor::Buffer(BufferView::raw(HOST_BDA + 32, 48)))
+    );
+
+    // Fail-closed descriptor writes on Xbox for unmapped and zero guest VAs.
+    let writes_before_fail = host.write_calls().len();
+    for (slot_idx, bad_va) in [(7, UNMAPPED_GUEST_VA), (8, 0)] {
+        let bad_cbv = D3D12_CONSTANT_BUFFER_VIEW_DESC {
+            buffer_location: bad_va,
+            size_in_bytes: 256,
+        };
+        unsafe { (dvt.create_constant_buffer_view)(dp, &bad_cbv, cpu_at(cpu0, slot_idx)) };
+        assert_eq!(read_slot(heap, slot_idx), CpuDescriptorSlot::Empty);
+    }
+    for (slot_idx, bad_va) in [(9, UNMAPPED_GUEST_VA), (10, 0)] {
+        let bad_srv = D3D12_SHADER_RESOURCE_VIEW_DESC_X {
+            gpu_virtual_address: bad_va,
+            ..srv_x
+        };
+        assert_eq!(
+            unsafe {
+                slot70(
+                    dp,
+                    std::ptr::from_ref(&res_desc).cast(),
+                    std::ptr::from_ref(&bad_srv) as u64,
+                    cpu_at(cpu0, slot_idx).ptr as *const c_void,
+                    0,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                )
+            },
+            S_OK
+        );
+        assert_eq!(read_slot(heap, slot_idx), CpuDescriptorSlot::Empty);
+    }
+    for (slot_idx, bad_va) in [(11, UNMAPPED_GUEST_VA), (12, 0)] {
+        let bad_uav = D3D12_UNORDERED_ACCESS_VIEW_DESC_X {
+            gpu_virtual_address: bad_va,
+            ..uav_x
+        };
+        unsafe {
+            slot71(
+                dp,
+                std::ptr::from_ref(&res_desc).cast(),
+                std::ptr::from_ref(&bad_uav).cast(),
+                cpu_at(cpu0, slot_idx),
+            );
+        }
+        assert_eq!(read_slot(heap, slot_idx), CpuDescriptorSlot::Empty);
+    }
+    assert_eq!(host.write_calls().len(), writes_before_fail);
+
+    // (6) Xbox command-list root descriptor setters (all 6 variants) translate GUEST_VA -> HOST_BDA
+    // and fail closed on unmapped/zero guest VAs.
+    let nyrs = NyrsRootSignature {
+        parameters: vec![
+            RootParamMeta::Cbv {
+                shader_register: 0,
+                register_space: 0,
+            },
+            RootParamMeta::Srv {
+                shader_register: 1,
+                register_space: 0,
+            },
+            RootParamMeta::Uav {
+                shader_register: 2,
+                register_space: 0,
+            },
+        ],
+        static_samplers: Vec::new(),
+    }
+    .encode();
+    let mut rs: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            (dvt.create_root_signature)(
+                dp,
+                0,
+                nyrs.as_ptr().cast(),
+                nyrs.len(),
+                &IID_ID3D12ROOT_SIGNATURE,
+                &mut rs,
+            )
+        },
+        S_OK
+    );
+    let (allocator, list) = make_cmdlist();
+    let xvt = unsafe { &**(list as *const *const ID3D12XboxGraphicsCommandListVtbl) };
+
+    host.clear_root_descriptor_calls();
+    unsafe {
+        (xvt.set_graphics_root_signature)(list, rs);
+        (xvt.set_compute_root_signature)(list, rs);
+        (xvt.set_graphics_root_constant_buffer_view)(list, 0, GUEST_VA + 64);
+        (xvt.set_graphics_root_shader_resource_view)(list, 1, GUEST_VA + 128);
+        (xvt.set_graphics_root_unordered_access_view)(list, 2, GUEST_VA + 192);
+        (xvt.draw_instanced)(list, 1, 1, 0, 0);
+    }
+    let mut gfx_calls = host.root_descriptor_calls();
+    gfx_calls.sort_by_key(|d| d.parameter);
+    assert_eq!(
+        gfx_calls,
+        vec![
+            RootDescriptor {
+                parameter: 0,
+                address: HOST_BDA + 64,
+                size: BUF_SIZE - 64,
+            },
+            RootDescriptor {
+                parameter: 1,
+                address: HOST_BDA + 128,
+                size: BUF_SIZE - 128,
+            },
+            RootDescriptor {
+                parameter: 2,
+                address: HOST_BDA + 192,
+                size: BUF_SIZE - 192,
+            },
+        ]
+    );
+
+    host.clear_root_descriptor_calls();
+    unsafe {
+        (xvt.set_compute_root_constant_buffer_view)(list, 0, GUEST_VA + 64);
+        (xvt.set_compute_root_shader_resource_view)(list, 1, GUEST_VA + 128);
+        (xvt.set_compute_root_unordered_access_view)(list, 2, GUEST_VA + 192);
+        (xvt.dispatch)(list, 1, 1, 1);
+    }
+    let mut cs_calls = host.root_descriptor_calls();
+    cs_calls.sort_by_key(|d| d.parameter);
+    assert_eq!(
+        cs_calls,
+        vec![
+            RootDescriptor {
+                parameter: 0,
+                address: HOST_BDA + 64,
+                size: BUF_SIZE - 64,
+            },
+            RootDescriptor {
+                parameter: 1,
+                address: HOST_BDA + 128,
+                size: BUF_SIZE - 128,
+            },
+            RootDescriptor {
+                parameter: 2,
+                address: HOST_BDA + 192,
+                size: BUF_SIZE - 192,
+            },
+        ]
+    );
+
+    // Unmapped / zero guest VAs on Xbox command list must fail closed (whole-call no-op).
+    let (allocator2, list2) = make_cmdlist();
+    let xvt2 = unsafe { &**(list2 as *const *const ID3D12XboxGraphicsCommandListVtbl) };
+    host.clear_root_descriptor_calls();
+    unsafe {
+        (xvt2.set_graphics_root_signature)(list2, rs);
+        (xvt2.set_compute_root_signature)(list2, rs);
+        for bad_va in [UNMAPPED_GUEST_VA, 0] {
+            (xvt2.set_graphics_root_constant_buffer_view)(list2, 0, bad_va);
+            (xvt2.set_graphics_root_shader_resource_view)(list2, 1, bad_va);
+            (xvt2.set_graphics_root_unordered_access_view)(list2, 2, bad_va);
+            (xvt2.set_compute_root_constant_buffer_view)(list2, 0, bad_va);
+            (xvt2.set_compute_root_shader_resource_view)(list2, 1, bad_va);
+            (xvt2.set_compute_root_unordered_access_view)(list2, 2, bad_va);
+        }
+        (xvt2.draw_instanced)(list2, 1, 1, 0, 0);
+        (xvt2.dispatch)(list2, 1, 1, 1);
+    }
+    assert!(host.root_descriptor_calls().is_empty());
+
+    // Final sweep: no recorded BufferView anywhere contains GUEST_VA or UNMAPPED_GUEST_VA.
+    for (_, _, descs) in host.write_calls() {
+        for desc in descs {
+            if let Descriptor::Buffer(bv) = desc {
+                assert!(
+                    bv.address < GUEST_VA,
+                    "raw guest VA leaked to host BufferView: {:#x}",
+                    bv.address
+                );
+            }
+        }
+    }
+
+    unsafe {
+        assert_eq!(com_release(list2), 0);
+        assert_eq!(com_release(allocator2), 0);
+        assert_eq!(com_release(list), 0);
+        assert_eq!(com_release(allocator), 0);
+        assert_eq!(com_release(rs), 0);
+        assert_eq!(com_release(heap), 0);
+        assert_eq!(com_release(placed_res), 0);
+        assert_eq!(com_release(dp), 0);
     }
 }

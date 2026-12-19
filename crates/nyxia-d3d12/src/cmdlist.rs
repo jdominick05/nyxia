@@ -35,7 +35,7 @@ use crate::heap::{
 use crate::pipeline::{GraphicsPipelineTemplate, ID3D12PipelineState, PipelineKind};
 use crate::resource::{ID3D12Resource, ResourceHandle};
 use crate::root_sig::{ID3D12RootSignature, RootParamMeta};
-use crate::trace::d3d12_trace_enabled;
+use crate::trace::{d3d12_trace_enabled, trace_va_translate_miss};
 use crate::types::{
     D3D_PRIMITIVE_TOPOLOGY, D3D12_BOX, D3D12_CLEAR_FLAG_DEPTH, D3D12_CLEAR_FLAG_STENCIL,
     D3D12_CLEAR_FLAGS, D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_LIST_TYPE_COMPUTE,
@@ -81,6 +81,17 @@ impl BufferAddressRegistry {
             }
         }
         None
+    }
+
+    /// Resolve a guest GPU virtual address to its live host buffer device address and remaining
+    /// byte count.
+    ///
+    /// Returns `None` if `gpu_va` is unregistered, the host reports an error or zero device
+    /// address for the backing buffer, or `base + offset` overflows.
+    pub fn resolve_host_address(&self, host: &dyn HostGpu, gpu_va: u64) -> Option<(u64, u64)> {
+        let (buf_id, offset, rem) = self.resolve(gpu_va)?;
+        let base = host.buffer_address(buf_id).ok().filter(|&b| b != 0)?;
+        base.checked_add(offset).map(|addr| (addr, rem))
     }
 }
 
@@ -969,6 +980,8 @@ pub struct CommandListState {
     pub descriptors: Arc<DescriptorRegistry>,
     /// Buffer VA registry.
     pub buffer_addrs: Arc<BufferAddressRegistry>,
+    /// True for Xbox-origin command lists (fail-closed guest-VA translation).
+    is_xbox: bool,
     recording: Mutex<Recording>,
     /// Exact COM object address of this instance (zero before registration).
     com_this: AtomicUsize,
@@ -1241,6 +1254,7 @@ pub fn new_command_list(
         buffer_addrs,
         list_type,
         initial_pso,
+        false,
     )
 }
 
@@ -1271,6 +1285,7 @@ pub fn new_xbox_command_list(
         buffer_addrs,
         list_type,
         initial_pso,
+        true,
     )
 }
 
@@ -1281,6 +1296,7 @@ fn new_command_list_with_vtbl(
     buffer_addrs: Arc<BufferAddressRegistry>,
     list_type: D3D12_COMMAND_LIST_TYPE,
     initial_pso: *mut c_void,
+    is_xbox: bool,
 ) -> GpuResult<ComPtr<ID3D12GraphicsCommandList>> {
     let kind = default_kind_for_type(list_type);
     let id = host.create_command_list(kind)?;
@@ -1325,6 +1341,7 @@ fn new_command_list_with_vtbl(
             host,
             descriptors,
             buffer_addrs,
+            is_xbox,
             recording: Mutex::new(rec),
             com_this: AtomicUsize::new(0),
         },
@@ -2756,12 +2773,10 @@ fn record_root_descriptor(
     gpu_va: D3D12_GPU_VIRTUAL_ADDRESS,
     kind: RootDescriptorKind,
 ) {
-    let size = obj
+    let translated = obj
         .state
         .buffer_addrs
-        .resolve(gpu_va)
-        .map(|(_, _, rem)| rem)
-        .unwrap_or(256);
+        .resolve_host_address(&*obj.state.host, gpu_va);
     let mut rec = obj
         .state
         .recording
@@ -2778,7 +2793,21 @@ fn record_root_descriptor(
     if !kind.matches(meta) {
         return;
     }
-    phase.descriptors.insert(param_index, (gpu_va, size));
+    let (addr, size) = if let Some((host_addr, rem)) = translated {
+        (host_addr, rem)
+    } else if obj.state.is_xbox {
+        drop(rec);
+        let reason = if gpu_va == 0 {
+            "zero_va"
+        } else {
+            "unmapped_va"
+        };
+        trace_va_translate_miss("SetRootDescriptor", reason);
+        return;
+    } else {
+        (gpu_va, 256)
+    };
+    phase.descriptors.insert(param_index, (addr, size));
     phase.dirty = true;
 }
 

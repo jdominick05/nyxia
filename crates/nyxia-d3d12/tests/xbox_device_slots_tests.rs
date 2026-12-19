@@ -17,7 +17,8 @@ use gantry_host_api::resource::Format;
 
 use nyxia_d3d12::com::{
     E_INVALIDARG, E_NOTIMPL, E_POINTER, GUID, HRESULT, IID_ID3D12DESCRIPTOR_HEAP,
-    IID_ID3D12DEVICE11, IID_ID3D12PIPELINE_STATE, IID_ID3D12ROOT_SIGNATURE, IUnknownVtbl, S_OK,
+    IID_ID3D12DEVICE11, IID_ID3D12PIPELINE_STATE, IID_ID3D12RESOURCE, IID_ID3D12ROOT_SIGNATURE,
+    IUnknownVtbl, S_OK,
 };
 use nyxia_d3d12::device::{ID3D12Device, XboxVirtualMemoryMapping};
 use nyxia_d3d12::heap::{CpuDescriptorSlot, ID3D12DescriptorHeap};
@@ -31,8 +32,8 @@ use nyxia_d3d12::trace::{
     guid_to_bytes,
 };
 use nyxia_d3d12::types::{
-    D3D12_BUFFER_SRV_FLAG_RAW, D3D12_BUFFER_UAV_FLAG_RAW, D3D12_CPU_DESCRIPTOR_HANDLE,
-    D3D12_DESCRIPTOR_HEAP_DESC, D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+    D3D12_BARRIER_LAYOUT_UNDEFINED, D3D12_BUFFER_SRV_FLAG_RAW, D3D12_BUFFER_UAV_FLAG_RAW,
+    D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_DESCRIPTOR_HEAP_DESC, D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
     D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
     D3D12_PIPELINE_STATE_STREAM_DESC, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE,
     D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS,
@@ -150,6 +151,45 @@ fn read_heap_slot(heap_ptr: *mut c_void, slot: usize) -> CpuDescriptorSlot {
     let heap = unsafe { &*(heap_ptr as *const ID3D12DescriptorHeap) };
     let slots = heap.state.entry.slots.read().expect("slots lock");
     slots[slot]
+}
+
+fn create_placed_buffer_x(
+    dev_ptr: *mut c_void,
+    guest_va: u64,
+    res_desc: &D3D12_RESOURCE_DESC,
+) -> (*mut c_void, u64) {
+    let slot133 = slot_fn!(dev_ptr, 133, XboxDeviceExtensionFn);
+    let mut res_ptr: *mut c_void = std::ptr::null_mut();
+    let hr = unsafe {
+        slot133(
+            dev_ptr,
+            guest_va as usize,
+            std::ptr::from_ref(res_desc) as usize,
+            D3D12_BARRIER_LAYOUT_UNDEFINED as usize,
+            0,
+            std::ptr::from_ref(&IID_ID3D12RESOURCE) as usize,
+            std::ptr::from_mut(&mut res_ptr) as usize,
+            0,
+            0,
+            0,
+            0,
+        )
+    };
+    assert_eq!(hr, S_OK);
+    assert!(!res_ptr.is_null());
+    // SAFETY: `dev_ptr` and `res_ptr` are live COM objects created above.
+    let dev = unsafe { &*(dev_ptr as *const ID3D12Device) };
+    let res = unsafe { &*(res_ptr as *const nyxia_d3d12::resource::ID3D12Resource) };
+    let nyxia_d3d12::resource::ResourceHandle::Buffer(buf_id) = res.state.inner.handle else {
+        panic!("expected buffer resource");
+    };
+    let host_bda = dev
+        .state
+        .host
+        .buffer_address(buf_id)
+        .expect("host buffer address");
+    assert_ne!(host_bda, 0);
+    (res_ptr, host_bda)
 }
 
 #[test]
@@ -735,6 +775,10 @@ fn xbox_slot70_creates_buffer_srvs_copies_and_ignores_stack_garbage() {
         let dst0 = heap_cpu_start(dst_heap);
         let smp0 = heap_cpu_start(smp_heap);
         let res_desc = D3D12_RESOURCE_DESC::buffer(4096, D3D12_RESOURCE_FLAG_NONE);
+        let (buf1, bda1) = create_placed_buffer_x(dev_ptr, 0x1000_0000, &res_desc);
+        let (buf2, bda2) = create_placed_buffer_x(dev_ptr, 0x2000_0000, &res_desc);
+        let (buf3, bda3) = create_placed_buffer_x(dev_ptr, 0x3000_0000, &res_desc);
+        let (buf4, bda4) = create_placed_buffer_x(dev_ptr, 0x4000_0000, &res_desc);
 
         // Pass non-canonical/sentinel values in stack args 5..8 to prove they are never dereferenced.
         let call_slot70 = |rdesc: *const D3D12_RESOURCE_DESC,
@@ -767,7 +811,7 @@ fn xbox_slot70_creates_buffer_srvs_copies_and_ignores_stack_garbage() {
         let slot0_handle = src0;
         assert_eq!(call_slot70(&res_desc, &raw_srv, slot0_handle), S_OK);
         let expected_raw = BufferView {
-            address: 0x1000_0010,
+            address: bda1 + 16,
             size: 64,
             stride: 0,
             format: None,
@@ -793,7 +837,7 @@ fn xbox_slot70_creates_buffer_srvs_copies_and_ignores_stack_garbage() {
         assert_eq!(
             read_heap_slot(src_heap, 1),
             CpuDescriptorSlot::Shader(Descriptor::Buffer(BufferView {
-                address: 0x2000_0020,
+                address: bda2 + 32,
                 size: 80,
                 stride: 16,
                 format: None,
@@ -816,7 +860,7 @@ fn xbox_slot70_creates_buffer_srvs_copies_and_ignores_stack_garbage() {
         assert_eq!(
             read_heap_slot(src_heap, 2),
             CpuDescriptorSlot::Shader(Descriptor::Buffer(BufferView {
-                address: 0x3000_0010,
+                address: bda3 + 16,
                 size: 64,
                 stride: 0,
                 format: Some(Format::R32G32B32A32Float),
@@ -839,7 +883,7 @@ fn xbox_slot70_creates_buffer_srvs_copies_and_ignores_stack_garbage() {
         assert_eq!(
             read_heap_slot(src_heap, 3),
             CpuDescriptorSlot::Shader(Descriptor::Buffer(BufferView {
-                address: 0x4000_0000,
+                address: bda4,
                 size: 4096,
                 stride: 0,
                 format: None,
@@ -891,6 +935,17 @@ fn xbox_slot70_creates_buffer_srvs_copies_and_ignores_stack_garbage() {
         assert_eq!(call_slot70(&res_desc, &tex_srv, slot6_handle), S_OK);
         assert_eq!(read_heap_slot(src_heap, 6), CpuDescriptorSlot::Empty);
 
+        // 5c. Unregistered guest VA fails closed without writing a raw VA.
+        let unmapped_srv = D3D12_SHADER_RESOURCE_VIEW_DESC_X {
+            gpu_virtual_address: 0x9000_0000,
+            ..raw_srv
+        };
+        let slot7_handle = D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: src0.ptr + 224,
+        };
+        assert_eq!(call_slot70(&res_desc, &unmapped_srv, slot7_handle), S_OK);
+        assert_eq!(read_heap_slot(src_heap, 7), CpuDescriptorSlot::Empty);
+
         // Null / invalid args safely rejected without clobbering slot 0.
         assert_eq!(
             call_slot70(std::ptr::null(), &raw_srv, slot0_handle),
@@ -907,6 +962,10 @@ fn xbox_slot70_creates_buffer_srvs_copies_and_ignores_stack_garbage() {
         );
 
         unsafe {
+            assert_eq!(com_release(buf4), 0);
+            assert_eq!(com_release(buf3), 0);
+            assert_eq!(com_release(buf2), 0);
+            assert_eq!(com_release(buf1), 0);
             assert_eq!(com_release(smp_heap), 0);
             assert_eq!(com_release(dst_heap), 0);
             assert_eq!(com_release(src_heap), 0);
@@ -925,6 +984,10 @@ fn xbox_slot71_creates_buffer_uavs_and_validates_inputs() {
         let dst0 = heap_cpu_start(dst_heap);
         let smp0 = heap_cpu_start(smp_heap);
         let res_desc = D3D12_RESOURCE_DESC::buffer(2048, D3D12_RESOURCE_FLAG_NONE);
+        let (buf5, bda5) = create_placed_buffer_x(dev_ptr, 0x5000_0000, &res_desc);
+        let (buf6, bda6) = create_placed_buffer_x(dev_ptr, 0x6000_0000, &res_desc);
+        let (buf7, bda7) = create_placed_buffer_x(dev_ptr, 0x7000_0000, &res_desc);
+        let (buf8, bda8) = create_placed_buffer_x(dev_ptr, 0x8000_0000, &res_desc);
 
         // 1. Raw buffer UAV.
         let raw_uav = D3D12_UNORDERED_ACCESS_VIEW_DESC_X {
@@ -946,7 +1009,7 @@ fn xbox_slot71_creates_buffer_uavs_and_validates_inputs() {
             );
         }
         let expected_raw = BufferView {
-            address: 0x5000_000C,
+            address: bda5 + 12,
             size: 40,
             stride: 0,
             format: None,
@@ -980,7 +1043,7 @@ fn xbox_slot71_creates_buffer_uavs_and_validates_inputs() {
         assert_eq!(
             read_heap_slot(src_heap, 1),
             CpuDescriptorSlot::Shader(Descriptor::Buffer(BufferView {
-                address: 0x6000_0030,
+                address: bda6 + 48,
                 size: 144,
                 stride: 24,
                 format: None,
@@ -1010,7 +1073,7 @@ fn xbox_slot71_creates_buffer_uavs_and_validates_inputs() {
         assert_eq!(
             read_heap_slot(src_heap, 2),
             CpuDescriptorSlot::Shader(Descriptor::Buffer(BufferView {
-                address: 0x7000_0010,
+                address: bda7 + 16,
                 size: 48,
                 stride: 0,
                 format: Some(Format::R32G32B32A32Float),
@@ -1040,7 +1103,7 @@ fn xbox_slot71_creates_buffer_uavs_and_validates_inputs() {
         assert_eq!(
             read_heap_slot(src_heap, 3),
             CpuDescriptorSlot::Shader(Descriptor::Buffer(BufferView {
-                address: 0x8000_0000,
+                address: bda8,
                 size: 2048,
                 stride: 0,
                 format: None,
@@ -1111,6 +1174,24 @@ fn xbox_slot71_creates_buffer_uavs_and_validates_inputs() {
         assert_eq!(read_heap_slot(src_heap, 5), CpuDescriptorSlot::Empty);
         assert_eq!(read_heap_slot(src_heap, 6), CpuDescriptorSlot::Empty);
 
+        // 5c. Unregistered guest VA fails closed without writing a raw VA.
+        let unmapped_uav = D3D12_UNORDERED_ACCESS_VIEW_DESC_X {
+            gpu_virtual_address: 0x9000_0000,
+            ..raw_uav
+        };
+        let slot7 = D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: src0.ptr + 224,
+        };
+        unsafe {
+            slot71(
+                dev_ptr,
+                std::ptr::from_ref(&res_desc).cast(),
+                std::ptr::from_ref(&unmapped_uav).cast(),
+                slot7,
+            );
+        }
+        assert_eq!(read_heap_slot(src_heap, 7), CpuDescriptorSlot::Empty);
+
         // Null / invalid args safely ignored without clobbering slot 0.
         unsafe {
             slot71(
@@ -1138,6 +1219,10 @@ fn xbox_slot71_creates_buffer_uavs_and_validates_inputs() {
         );
 
         unsafe {
+            assert_eq!(com_release(buf8), 0);
+            assert_eq!(com_release(buf7), 0);
+            assert_eq!(com_release(buf6), 0);
+            assert_eq!(com_release(buf5), 0);
             assert_eq!(com_release(smp_heap), 0);
             assert_eq!(com_release(dst_heap), 0);
             assert_eq!(com_release(src_heap), 0);
