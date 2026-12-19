@@ -7177,25 +7177,77 @@ impl DxilCfg {
                     });
                     let m_h = ipdom_h[b];
                     if m_h < n && body.contains(&m_h) {
-                        emit_sel_merge_for_target(
-                            b,
-                            m_h,
-                            encl,
-                            lmerge_node_opt,
-                            &rpo,
-                            &rpo_pos,
-                            &succs,
-                            &reachable,
-                            &dom_tin,
-                            &dom_tout,
-                            &loop_latches,
-                            &mut loop_cont_node,
-                            &mut claimed_real_merges,
-                            &mut synth_blocks,
-                            &mut edge_target,
-                            &mut sel_merge_node,
-                        )?;
-                        continue;
+                        // `compute_loop_ipdom` skips backedges to `h`. If a block reachable
+                        // from `b` inside `body` before `m_h` has a backedge to `h` already
+                        // redirected to a synthetic trampoline owned outside `b`'s domination
+                        // subtree (e.g. `Synth(sel_h)` created by a `loop_hdr_split` header),
+                        // claiming `m_h` would leave that arm exiting `b`'s selection to a
+                        // non-dominated outer block. Fall through to the `fwd_leaves`
+                        // synthetic selection-merge path so those latch edges chain cleanly
+                        // into `Synth(sel_h)`.
+                        let mut valid_m_h = true;
+                        let mut seen_chk = vec![false; n];
+                        let mut cstack = vec![b];
+                        seen_chk[b] = true;
+                        while let Some(cur) = cstack.pop() {
+                            if cur == m_h {
+                                continue;
+                            }
+                            for &v in &succs[cur] {
+                                if !body.contains(&v) {
+                                    continue;
+                                }
+                                if v == h
+                                    && Self::dominates_ts(&reachable, &dom_tin, &dom_tout, h, cur)
+                                {
+                                    if let Some(&NodeId::Synth(sid)) = edge_target.get(&(cur, h))
+                                        && loop_cont_node.get(&h) != Some(&NodeId::Synth(sid))
+                                        && !Self::dominates_ts(
+                                            &reachable,
+                                            &dom_tin,
+                                            &dom_tout,
+                                            b,
+                                            synth_blocks[sid].owner,
+                                        )
+                                    {
+                                        valid_m_h = false;
+                                        break;
+                                    }
+                                    continue;
+                                }
+                                if Self::dominates_ts(&reachable, &dom_tin, &dom_tout, v, cur) {
+                                    continue;
+                                }
+                                if !seen_chk[v] {
+                                    seen_chk[v] = true;
+                                    cstack.push(v);
+                                }
+                            }
+                            if !valid_m_h {
+                                break;
+                            }
+                        }
+                        if valid_m_h {
+                            emit_sel_merge_for_target(
+                                b,
+                                m_h,
+                                encl,
+                                lmerge_node_opt,
+                                &rpo,
+                                &rpo_pos,
+                                &succs,
+                                &reachable,
+                                &dom_tin,
+                                &dom_tout,
+                                &loop_latches,
+                                &mut loop_cont_node,
+                                &mut claimed_real_merges,
+                                &mut synth_blocks,
+                                &mut edge_target,
+                                &mut sel_merge_node,
+                            )?;
+                            continue;
+                        }
                     }
 
                     // Generalized per-branch `sel_merge_synth` when all forward leaves inside
