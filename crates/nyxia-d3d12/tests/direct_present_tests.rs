@@ -1,0 +1,1221 @@
+//! Clean-room synthetic CPU-only tests for direct-resource `FrameSink` presentation
+//! on `ID3D12CommandQueue` and the shared `StagingReadback` helper.
+
+use std::collections::{HashMap, VecDeque};
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use gantry_host_api::command::{
+    Barrier, BufferCopy, BufferTextureCopy, CommandListKind, DescriptorTable, DispatchArgs,
+    DrawArgs, DrawIndexedArgs, IndexBufferView, RenderPassDesc, RootConstants, RootDescriptor,
+    ScissorRect, SubmitDesc, TextureCopy, VertexBufferView, Viewport,
+};
+use gantry_host_api::descriptor::{
+    Descriptor, DescriptorCopy, DescriptorHeapDesc, DescriptorRange,
+};
+use gantry_host_api::device::{AdapterInfo, DeviceInfo, Features};
+use gantry_host_api::handle::{
+    BufferId, CommandListId, ComputePipelineId, DescriptorHeapId, FenceId, GraphicsPipelineId,
+    RootSignatureId, SwapchainId, TextureId, TextureViewId,
+};
+use gantry_host_api::mock::MockHost;
+use gantry_host_api::pipeline::{ComputePipelineDesc, GraphicsPipelineDesc, RootSignatureDesc};
+use gantry_host_api::resource::{
+    BufferDesc, BufferUsage, Format, GpuAddress, MappedRange, MemoryClass, ResourceState,
+    TextureDesc, TextureUsage, TextureViewDesc,
+};
+use gantry_host_api::swapchain::{AcquiredImage, PresentResult, SwapchainDesc, SwapchainInfo};
+use gantry_host_api::{GpuError, GpuResult, HostGpu};
+
+use nyxia_d3d12::com::{ComPtr, DXGI_ERROR_DEVICE_REMOVED, E_FAIL, E_INVALIDARG, S_OK};
+use nyxia_d3d12::dxgi::FrameSink;
+use nyxia_d3d12::exports::D3D12RuntimeContext;
+use nyxia_d3d12::queue::{ID3D12CommandQueue, new_command_queue};
+use nyxia_d3d12::resource::{ID3D12Resource, ResourceHandle, UploadTracker, new_resource};
+use nyxia_d3d12::types::{
+    D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_DESC, D3D12_HEAP_FLAG_NONE,
+    D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC,
+    D3D12_RESOURCE_DIMENSION_TEXTURE1D, D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+    D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+    D3D12_RESOURCE_FLAG_NONE, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT, DXGI_FORMAT,
+    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, DXGI_FORMAT_BC1_UNORM,
+    DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+    DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32_FLOAT,
+};
+
+/// Serialize tests that observe the process-wide `D3D12RuntimeContext` stack.
+static CONTEXT_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+const TEST_QUEUE_DESC: D3D12_COMMAND_QUEUE_DESC = D3D12_COMMAND_QUEUE_DESC {
+    ty: D3D12_COMMAND_LIST_TYPE_DIRECT,
+    priority: 0,
+    flags: 0,
+    node_mask: 1,
+};
+
+const PADDING_SENTINEL: u8 = 0xDE;
+
+/// Synthetic fault queues popped in FIFO order by [`RecordingReadbackHost`].
+#[derive(Default)]
+struct ReadbackFaults {
+    create_command_list: VecDeque<GpuError>,
+    create_fence: VecDeque<GpuError>,
+    create_buffer: VecDeque<GpuError>,
+    begin_command_list: VecDeque<GpuError>,
+    copy_texture_to_buffer: VecDeque<GpuError>,
+    submit: VecDeque<GpuError>,
+    wait_fence: VecDeque<GpuError>,
+}
+
+/// Synthetic texture pixels stored per `TextureId` for readback simulation.
+struct SyntheticTextureData {
+    row_bytes: usize,
+    height: usize,
+    packed_rows: Vec<u8>,
+}
+
+/// Forwarding `HostGpu` wrapper around `MockHost` that records handle lifetimes,
+/// simulates row-pitch-aligned texture readback with `0xDE` padding tails, and
+/// injects synthetic `GpuError` faults on selected operations.
+struct RecordingReadbackHost {
+    inner: MockHost,
+    faults: Mutex<ReadbackFaults>,
+    textures: Mutex<HashMap<TextureId, SyntheticTextureData>>,
+    recorded_row_pitches: Mutex<Vec<u32>>,
+    buffers_created: AtomicUsize,
+    buffers_destroyed: AtomicUsize,
+    cmd_lists_created: AtomicUsize,
+    cmd_lists_destroyed: AtomicUsize,
+    fences_created: AtomicUsize,
+    fences_destroyed: AtomicUsize,
+    maps: AtomicUsize,
+    unmaps: AtomicUsize,
+}
+
+impl RecordingReadbackHost {
+    fn new(faults: ReadbackFaults) -> Self {
+        Self {
+            inner: MockHost::new(),
+            faults: Mutex::new(faults),
+            textures: Mutex::new(HashMap::new()),
+            recorded_row_pitches: Mutex::new(Vec::new()),
+            buffers_created: AtomicUsize::new(0),
+            buffers_destroyed: AtomicUsize::new(0),
+            cmd_lists_created: AtomicUsize::new(0),
+            cmd_lists_destroyed: AtomicUsize::new(0),
+            fences_created: AtomicUsize::new(0),
+            fences_destroyed: AtomicUsize::new(0),
+            maps: AtomicUsize::new(0),
+            unmaps: AtomicUsize::new(0),
+        }
+    }
+
+    fn set_texture_bytes(&self, id: TextureId, row_bytes: usize, height: usize, bytes: Vec<u8>) {
+        assert_eq!(bytes.len(), row_bytes * height);
+        self.textures.lock().expect("textures lock").insert(
+            id,
+            SyntheticTextureData {
+                row_bytes,
+                height,
+                packed_rows: bytes,
+            },
+        );
+    }
+
+    fn assert_balanced_handles(&self) {
+        assert_eq!(
+            self.buffers_created.load(Ordering::SeqCst),
+            self.buffers_destroyed.load(Ordering::SeqCst),
+            "buffer create/destroy mismatch"
+        );
+        assert_eq!(
+            self.cmd_lists_created.load(Ordering::SeqCst),
+            self.cmd_lists_destroyed.load(Ordering::SeqCst),
+            "command list create/destroy mismatch"
+        );
+        assert_eq!(
+            self.fences_created.load(Ordering::SeqCst),
+            self.fences_destroyed.load(Ordering::SeqCst),
+            "fence create/destroy mismatch"
+        );
+        assert_eq!(
+            self.maps.load(Ordering::SeqCst),
+            self.unmaps.load(Ordering::SeqCst),
+            "map/unmap mismatch"
+        );
+    }
+
+    fn total_readback_allocations(&self) -> usize {
+        self.buffers_created.load(Ordering::SeqCst)
+            + self.cmd_lists_created.load(Ordering::SeqCst)
+            + self.fences_created.load(Ordering::SeqCst)
+    }
+
+    fn recorded_row_pitches(&self) -> Vec<u32> {
+        self.recorded_row_pitches
+            .lock()
+            .expect("row pitches lock")
+            .clone()
+    }
+}
+
+impl HostGpu for RecordingReadbackHost {
+    fn adapter_info(&self) -> &AdapterInfo {
+        self.inner.adapter_info()
+    }
+
+    fn device_info(&self) -> DeviceInfo {
+        self.inner.device_info()
+    }
+
+    fn features(&self) -> &Features {
+        self.inner.features()
+    }
+
+    fn create_buffer(&self, desc: &BufferDesc) -> GpuResult<BufferId> {
+        if let Some(err) = self
+            .faults
+            .lock()
+            .expect("faults lock")
+            .create_buffer
+            .pop_front()
+        {
+            return Err(err);
+        }
+        let id = self.inner.create_buffer(desc)?;
+        self.buffers_created.fetch_add(1, Ordering::SeqCst);
+        Ok(id)
+    }
+
+    fn destroy_buffer(&self, buffer: BufferId) {
+        self.buffers_destroyed.fetch_add(1, Ordering::SeqCst);
+        self.inner.destroy_buffer(buffer);
+    }
+
+    fn buffer_desc(&self, buffer: BufferId) -> GpuResult<BufferDesc> {
+        self.inner.buffer_desc(buffer)
+    }
+
+    fn buffer_address(&self, buffer: BufferId) -> GpuResult<GpuAddress> {
+        self.inner.buffer_address(buffer)
+    }
+
+    fn map_buffer(&self, buffer: BufferId, offset: u64, size: u64) -> GpuResult<MappedRange<'_>> {
+        let range = self.inner.map_buffer(buffer, offset, size)?;
+        self.maps.fetch_add(1, Ordering::SeqCst);
+        Ok(range)
+    }
+
+    fn unmap_buffer(&self, range: MappedRange<'_>) {
+        self.unmaps.fetch_add(1, Ordering::SeqCst);
+        self.inner.unmap_buffer(range);
+    }
+
+    fn create_texture(&self, desc: &TextureDesc) -> GpuResult<TextureId> {
+        self.inner.create_texture(desc)
+    }
+
+    fn destroy_texture(&self, texture: TextureId) {
+        self.inner.destroy_texture(texture);
+    }
+
+    fn texture_desc(&self, texture: TextureId) -> GpuResult<TextureDesc> {
+        self.inner.texture_desc(texture)
+    }
+
+    fn create_texture_view(&self, desc: &TextureViewDesc) -> GpuResult<TextureViewId> {
+        self.inner.create_texture_view(desc)
+    }
+
+    fn destroy_texture_view(&self, view: TextureViewId) {
+        self.inner.destroy_texture_view(view);
+    }
+
+    fn create_descriptor_heap(&self, desc: &DescriptorHeapDesc) -> GpuResult<DescriptorHeapId> {
+        self.inner.create_descriptor_heap(desc)
+    }
+
+    fn destroy_descriptor_heap(&self, heap: DescriptorHeapId) {
+        self.inner.destroy_descriptor_heap(heap);
+    }
+
+    fn write_descriptors(
+        &self,
+        heap: DescriptorHeapId,
+        first: u32,
+        descriptors: &[Descriptor],
+    ) -> GpuResult<()> {
+        self.inner.write_descriptors(heap, first, descriptors)
+    }
+
+    fn copy_descriptors(&self, copies: &[DescriptorCopy]) -> GpuResult<()> {
+        self.inner.copy_descriptors(copies)
+    }
+
+    fn descriptors_written(&self, range: DescriptorRange) {
+        self.inner.descriptors_written(range);
+    }
+
+    fn create_root_signature(&self, desc: &RootSignatureDesc<'_>) -> GpuResult<RootSignatureId> {
+        self.inner.create_root_signature(desc)
+    }
+
+    fn destroy_root_signature(&self, signature: RootSignatureId) {
+        self.inner.destroy_root_signature(signature);
+    }
+
+    fn create_graphics_pipeline(
+        &self,
+        desc: &GraphicsPipelineDesc<'_>,
+    ) -> GpuResult<GraphicsPipelineId> {
+        self.inner.create_graphics_pipeline(desc)
+    }
+
+    fn destroy_graphics_pipeline(&self, pipeline: GraphicsPipelineId) {
+        self.inner.destroy_graphics_pipeline(pipeline);
+    }
+
+    fn create_compute_pipeline(
+        &self,
+        desc: &ComputePipelineDesc<'_>,
+    ) -> GpuResult<ComputePipelineId> {
+        self.inner.create_compute_pipeline(desc)
+    }
+
+    fn destroy_compute_pipeline(&self, pipeline: ComputePipelineId) {
+        self.inner.destroy_compute_pipeline(pipeline);
+    }
+
+    fn create_command_list(&self, kind: CommandListKind) -> GpuResult<CommandListId> {
+        if let Some(err) = self
+            .faults
+            .lock()
+            .expect("faults lock")
+            .create_command_list
+            .pop_front()
+        {
+            return Err(err);
+        }
+        let id = self.inner.create_command_list(kind)?;
+        self.cmd_lists_created.fetch_add(1, Ordering::SeqCst);
+        Ok(id)
+    }
+
+    fn destroy_command_list(&self, list: CommandListId) {
+        self.cmd_lists_destroyed.fetch_add(1, Ordering::SeqCst);
+        self.inner.destroy_command_list(list);
+    }
+
+    fn begin_command_list(&self, list: CommandListId) -> GpuResult<()> {
+        if let Some(err) = self
+            .faults
+            .lock()
+            .expect("faults lock")
+            .begin_command_list
+            .pop_front()
+        {
+            return Err(err);
+        }
+        self.inner.begin_command_list(list)
+    }
+
+    fn end_command_list(&self, list: CommandListId) -> GpuResult<()> {
+        self.inner.end_command_list(list)
+    }
+
+    fn reset_command_list(&self, list: CommandListId) -> GpuResult<()> {
+        self.inner.reset_command_list(list)
+    }
+
+    fn barriers(&self, list: CommandListId, barriers: &[Barrier]) -> GpuResult<()> {
+        self.inner.barriers(list, barriers)
+    }
+
+    fn copy_buffer(&self, list: CommandListId, copy: &BufferCopy) -> GpuResult<()> {
+        self.inner.copy_buffer(list, copy)
+    }
+
+    fn copy_texture(&self, list: CommandListId, copy: &TextureCopy) -> GpuResult<()> {
+        self.inner.copy_texture(list, copy)
+    }
+
+    fn copy_buffer_to_texture(
+        &self,
+        list: CommandListId,
+        copy: &BufferTextureCopy,
+    ) -> GpuResult<()> {
+        self.inner.copy_buffer_to_texture(list, copy)
+    }
+
+    fn copy_texture_to_buffer(
+        &self,
+        list: CommandListId,
+        copy: &BufferTextureCopy,
+    ) -> GpuResult<()> {
+        self.recorded_row_pitches
+            .lock()
+            .expect("row pitches lock")
+            .push(copy.row_pitch);
+        if let Some(err) = self
+            .faults
+            .lock()
+            .expect("faults lock")
+            .copy_texture_to_buffer
+            .pop_front()
+        {
+            return Err(err);
+        }
+        self.inner.copy_texture_to_buffer(list, copy)?;
+
+        let tex_id = copy.texture.texture;
+        let maybe_data = {
+            let guard = self.textures.lock().expect("textures lock");
+            guard
+                .get(&tex_id)
+                .map(|d| (d.row_bytes, d.height, d.packed_rows.clone()))
+        };
+        if let Some((row_bytes, height, packed_rows)) = maybe_data {
+            let pitch = copy.row_pitch as usize;
+            let total_size = u64::from(copy.row_pitch) * height as u64;
+            let mut staged = vec![PADDING_SENTINEL; total_size as usize];
+            for y in 0..height {
+                let src_start = y * row_bytes;
+                let dst_start = y * pitch;
+                staged[dst_start..dst_start + row_bytes]
+                    .copy_from_slice(&packed_rows[src_start..src_start + row_bytes]);
+            }
+            let mut mapped = self
+                .inner
+                .map_buffer(copy.buffer, copy.buffer_offset, total_size)?;
+            let write_res = mapped.write(0, &staged);
+            self.inner.unmap_buffer(mapped);
+            write_res?;
+        }
+        Ok(())
+    }
+
+    fn clear_render_target(
+        &self,
+        list: CommandListId,
+        view: TextureViewId,
+        color: [f32; 4],
+    ) -> GpuResult<()> {
+        self.inner.clear_render_target(list, view, color)
+    }
+
+    fn clear_depth_stencil(
+        &self,
+        list: CommandListId,
+        view: TextureViewId,
+        depth: f32,
+        stencil: u8,
+    ) -> GpuResult<()> {
+        self.inner.clear_depth_stencil(list, view, depth, stencil)
+    }
+
+    fn begin_render_pass(&self, list: CommandListId, desc: &RenderPassDesc<'_>) -> GpuResult<()> {
+        self.inner.begin_render_pass(list, desc)
+    }
+
+    fn end_render_pass(&self, list: CommandListId) -> GpuResult<()> {
+        self.inner.end_render_pass(list)
+    }
+
+    fn set_viewports(&self, list: CommandListId, viewports: &[Viewport]) -> GpuResult<()> {
+        self.inner.set_viewports(list, viewports)
+    }
+
+    fn set_scissors(&self, list: CommandListId, scissors: &[ScissorRect]) -> GpuResult<()> {
+        self.inner.set_scissors(list, scissors)
+    }
+
+    fn bind_graphics_pipeline(
+        &self,
+        list: CommandListId,
+        pipeline: GraphicsPipelineId,
+    ) -> GpuResult<()> {
+        self.inner.bind_graphics_pipeline(list, pipeline)
+    }
+
+    fn bind_compute_pipeline(
+        &self,
+        list: CommandListId,
+        pipeline: ComputePipelineId,
+    ) -> GpuResult<()> {
+        self.inner.bind_compute_pipeline(list, pipeline)
+    }
+
+    fn set_root_constants(
+        &self,
+        list: CommandListId,
+        constants: RootConstants<'_>,
+    ) -> GpuResult<()> {
+        self.inner.set_root_constants(list, constants)
+    }
+
+    fn set_root_descriptor(
+        &self,
+        list: CommandListId,
+        descriptor: RootDescriptor,
+    ) -> GpuResult<()> {
+        self.inner.set_root_descriptor(list, descriptor)
+    }
+
+    fn set_descriptor_table(
+        &self,
+        list: CommandListId,
+        table: DescriptorTable<'_>,
+    ) -> GpuResult<()> {
+        self.inner.set_descriptor_table(list, table)
+    }
+
+    fn set_vertex_buffers(
+        &self,
+        list: CommandListId,
+        first_slot: u32,
+        views: &[VertexBufferView],
+    ) -> GpuResult<()> {
+        self.inner.set_vertex_buffers(list, first_slot, views)
+    }
+
+    fn set_index_buffer(&self, list: CommandListId, view: IndexBufferView) -> GpuResult<()> {
+        self.inner.set_index_buffer(list, view)
+    }
+
+    fn draw(&self, list: CommandListId, args: DrawArgs) -> GpuResult<()> {
+        self.inner.draw(list, args)
+    }
+
+    fn draw_indexed(&self, list: CommandListId, args: DrawIndexedArgs) -> GpuResult<()> {
+        self.inner.draw_indexed(list, args)
+    }
+
+    fn dispatch(&self, list: CommandListId, args: DispatchArgs) -> GpuResult<()> {
+        self.inner.dispatch(list, args)
+    }
+
+    fn create_fence(&self, initial_value: u64) -> GpuResult<FenceId> {
+        if let Some(err) = self
+            .faults
+            .lock()
+            .expect("faults lock")
+            .create_fence
+            .pop_front()
+        {
+            return Err(err);
+        }
+        let id = self.inner.create_fence(initial_value)?;
+        self.fences_created.fetch_add(1, Ordering::SeqCst);
+        Ok(id)
+    }
+
+    fn destroy_fence(&self, fence: FenceId) {
+        self.fences_destroyed.fetch_add(1, Ordering::SeqCst);
+        self.inner.destroy_fence(fence);
+    }
+
+    fn fence_value(&self, fence: FenceId) -> GpuResult<u64> {
+        self.inner.fence_value(fence)
+    }
+
+    fn submit(&self, desc: &SubmitDesc<'_>) -> GpuResult<()> {
+        if let Some(err) = self.faults.lock().expect("faults lock").submit.pop_front() {
+            return Err(err);
+        }
+        self.inner.submit(desc)
+    }
+
+    fn wait_fence(&self, fence: FenceId, value: u64, timeout_ns: Option<u64>) -> GpuResult<()> {
+        if let Some(err) = self
+            .faults
+            .lock()
+            .expect("faults lock")
+            .wait_fence
+            .pop_front()
+        {
+            return Err(err);
+        }
+        self.inner.wait_fence(fence, value, timeout_ns)
+    }
+
+    fn wait_idle(&self) -> GpuResult<()> {
+        self.inner.wait_idle()
+    }
+
+    fn create_swapchain(&self, desc: &SwapchainDesc) -> GpuResult<SwapchainId> {
+        self.inner.create_swapchain(desc)
+    }
+
+    fn destroy_swapchain(&self, swapchain: SwapchainId) {
+        self.inner.destroy_swapchain(swapchain);
+    }
+
+    fn swapchain_info(&self, swapchain: SwapchainId) -> GpuResult<SwapchainInfo> {
+        self.inner.swapchain_info(swapchain)
+    }
+
+    fn acquire_next_image(
+        &self,
+        swapchain: SwapchainId,
+        timeout_ns: Option<u64>,
+    ) -> GpuResult<AcquiredImage> {
+        self.inner.acquire_next_image(swapchain, timeout_ns)
+    }
+
+    fn present(&self, swapchain: SwapchainId, image: AcquiredImage) -> GpuResult<PresentResult> {
+        self.inner.present(swapchain, image)
+    }
+
+    fn resize_swapchain(
+        &self,
+        swapchain: SwapchainId,
+        width: u32,
+        height: u32,
+    ) -> GpuResult<SwapchainInfo> {
+        self.inner.resize_swapchain(swapchain, width, height)
+    }
+}
+
+fn host_pair(faults: ReadbackFaults) -> (Arc<RecordingReadbackHost>, Arc<dyn HostGpu>) {
+    let host = Arc::new(RecordingReadbackHost::new(faults));
+    let dyn_host: Arc<dyn HostGpu> = host.clone();
+    (host, dyn_host)
+}
+
+fn make_queue(host: Arc<dyn HostGpu>) -> ComPtr<ID3D12CommandQueue> {
+    new_command_queue(host, Arc::new(UploadTracker::default()), TEST_QUEUE_DESC)
+}
+
+fn make_texture_resource(
+    host: &Arc<RecordingReadbackHost>,
+    dyn_host: &Arc<dyn HostGpu>,
+    width: u32,
+    height: u32,
+    format: Format,
+    dxgi_format: DXGI_FORMAT,
+    d3d_flags: u32,
+    sample_count: u32,
+    dimension: u32,
+    bytes: Option<Vec<u8>>,
+) -> ComPtr<ID3D12Resource> {
+    let tex_desc = TextureDesc::texture_2d(
+        width.max(1),
+        height.max(1),
+        format,
+        TextureUsage {
+            sampled: false,
+            unordered_access: false,
+            render_target: (d3d_flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) != 0,
+            depth_stencil: (d3d_flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0,
+            copy_source: true,
+            copy_dest: true,
+        },
+    )
+    .in_memory(MemoryClass::Device)
+    .starting_in(ResourceState::Common);
+    let tex_id = dyn_host
+        .create_texture(&tex_desc)
+        .expect("create synthetic texture");
+    if let Some(raw) = bytes {
+        host.set_texture_bytes(tex_id, (width as usize) * 4, height as usize, raw);
+    }
+    let mut d3d_desc =
+        D3D12_RESOURCE_DESC::texture_2d(dxgi_format, u64::from(width), height, d3d_flags);
+    d3d_desc.sample_desc.count = sample_count;
+    d3d_desc.dimension = dimension;
+    let tracker = UploadTracker::default();
+    new_resource(
+        Arc::clone(dyn_host),
+        ResourceHandle::Texture { id: tex_id, format },
+        d3d_desc,
+        D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT),
+        D3D12_HEAP_FLAG_NONE,
+        MemoryClass::Device,
+        0,
+        &tracker,
+    )
+}
+
+fn make_buffer_resource(dyn_host: &Arc<dyn HostGpu>, size: u64) -> ComPtr<ID3D12Resource> {
+    let buf_desc = BufferDesc::new(
+        size,
+        BufferUsage {
+            copy_source: true,
+            copy_dest: true,
+            ..Default::default()
+        },
+    )
+    .in_memory(MemoryClass::Device);
+    let buf_id = dyn_host
+        .create_buffer(&buf_desc)
+        .expect("create synthetic buffer");
+    let tracker = UploadTracker::default();
+    new_resource(
+        Arc::clone(dyn_host),
+        ResourceHandle::Buffer(buf_id),
+        D3D12_RESOURCE_DESC::buffer(size, D3D12_RESOURCE_FLAG_NONE),
+        D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT),
+        D3D12_HEAP_FLAG_NONE,
+        MemoryClass::Device,
+        0,
+        &tracker,
+    )
+}
+
+#[test]
+fn direct_present_rgba8_unaligned_width_unpads_rows() {
+    let (host, dyn_host) = host_pair(ReadbackFaults::default());
+    let sink = Arc::new(FrameSink::new());
+    let queue = make_queue(Arc::clone(&dyn_host));
+    queue.set_frame_sink(Some(Arc::clone(&sink)));
+
+    let width = 5u32;
+    let height = 3u32;
+    let mut pixels = Vec::with_capacity((width * height * 4) as usize);
+    for y in 0..height {
+        for x in 0..width {
+            pixels.extend_from_slice(&[(x * 40) as u8, (y * 80) as u8, (x + y * 10) as u8, 0xFF]);
+        }
+    }
+
+    for (fmt, dxgi) in [
+        (Format::R8G8B8A8Unorm, DXGI_FORMAT_R8G8B8A8_UNORM),
+        (Format::R8G8B8A8UnormSrgb, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB),
+    ] {
+        let res = make_texture_resource(
+            &host,
+            &dyn_host,
+            width,
+            height,
+            fmt,
+            dxgi,
+            D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            1,
+            3,
+            Some(pixels.clone()),
+        );
+        let hr = queue.present_resource(&res);
+        assert_eq!(hr, S_OK, "present_resource failed for {fmt:?}");
+        let frame = sink.latest_frame().expect("frame published");
+        assert_eq!(frame.width, width);
+        assert_eq!(frame.height, height);
+        assert_eq!(frame.rgba8, pixels);
+    }
+
+    assert_eq!(queue.presented_frame_count(), 2);
+    assert_eq!(sink.frame_count(), 2);
+    assert_eq!(sink.latest_frame().expect("latest").frame_index, 1);
+    assert_eq!(
+        host.recorded_row_pitches(),
+        vec![
+            D3D12_TEXTURE_DATA_PITCH_ALIGNMENT,
+            D3D12_TEXTURE_DATA_PITCH_ALIGNMENT
+        ]
+    );
+    drop(queue);
+    host.assert_balanced_handles();
+}
+
+#[test]
+fn direct_present_bgra8_swizzles_and_unpads() {
+    let (host, dyn_host) = host_pair(ReadbackFaults::default());
+    let sink = Arc::new(FrameSink::new());
+    let queue = make_queue(Arc::clone(&dyn_host));
+    queue.set_frame_sink(Some(Arc::clone(&sink)));
+
+    let width = 3u32;
+    let height = 4u32;
+    let mut bgra = Vec::with_capacity((width * height * 4) as usize);
+    let mut expected_rgba = Vec::with_capacity((width * height * 4) as usize);
+    for y in 0..height {
+        for x in 0..width {
+            let b = (x * 17 + 5) as u8;
+            let g = (y * 53 + 11) as u8;
+            let r = (x * 31 + y * 29) as u8;
+            let a = (200 + x) as u8;
+            bgra.extend_from_slice(&[b, g, r, a]);
+            expected_rgba.extend_from_slice(&[r, g, b, a]);
+        }
+    }
+
+    for (fmt, dxgi) in [
+        (Format::B8G8R8A8Unorm, DXGI_FORMAT_B8G8R8A8_UNORM),
+        (Format::B8G8R8A8UnormSrgb, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB),
+    ] {
+        let res = make_texture_resource(
+            &host,
+            &dyn_host,
+            width,
+            height,
+            fmt,
+            dxgi,
+            D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            1,
+            3,
+            Some(bgra.clone()),
+        );
+        assert_eq!(queue.present_resource(&res), S_OK, "format {fmt:?}");
+        let frame = sink.latest_frame().expect("frame published");
+        assert_eq!(frame.width, width);
+        assert_eq!(frame.height, height);
+        assert_eq!(frame.rgba8.len(), (width * height * 4) as usize);
+        assert_eq!(frame.rgba8, expected_rgba);
+    }
+
+    drop(queue);
+    host.assert_balanced_handles();
+}
+
+#[test]
+fn direct_present_r10g10b10a2_unpacks_to_rgba8() {
+    let (host, dyn_host) = host_pair(ReadbackFaults::default());
+    let sink = Arc::new(FrameSink::new());
+    let queue = make_queue(Arc::clone(&dyn_host));
+    queue.set_frame_sink(Some(Arc::clone(&sink)));
+
+    let pack = |r: u32, g: u32, b: u32, a: u32| -> [u8; 4] {
+        (r | (g << 10) | (b << 20) | (a << 30)).to_le_bytes()
+    };
+
+    let cases: [([u8; 4], [u8; 4]); 5] = [
+        (pack(0, 0, 0, 0), [0, 0, 0, 0]),
+        (pack(512, 512, 512, 1), [128, 128, 128, 85]),
+        (pack(1023, 1023, 1023, 2), [255, 255, 255, 170]),
+        (pack(1023, 0, 512, 3), [255, 0, 128, 255]),
+        (pack(0, 1023, 0, 1), [0, 255, 0, 85]),
+    ];
+
+    let mut raw = Vec::with_capacity(cases.len() * 4);
+    let mut expected = Vec::with_capacity(cases.len() * 4);
+    for (src, dst) in cases {
+        raw.extend_from_slice(&src);
+        expected.extend_from_slice(&dst);
+    }
+
+    let res = make_texture_resource(
+        &host,
+        &dyn_host,
+        cases.len() as u32,
+        1,
+        Format::R10G10B10A2Unorm,
+        DXGI_FORMAT_R10G10B10A2_UNORM,
+        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        1,
+        3,
+        Some(raw),
+    );
+    assert_eq!(queue.present_resource(&res), S_OK);
+    let frame = sink.latest_frame().expect("frame published");
+    assert_eq!(frame.width, cases.len() as u32);
+    assert_eq!(frame.height, 1);
+    assert_eq!(frame.rgba8, expected);
+
+    drop(queue);
+    host.assert_balanced_handles();
+}
+
+#[test]
+fn direct_present_falls_back_to_runtime_context_sink() {
+    let _guard = CONTEXT_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let (host, dyn_host) = host_pair(ReadbackFaults::default());
+    let ctx_sink = Arc::new(FrameSink::new());
+    let override_sink = Arc::new(FrameSink::new());
+    let ctx = D3D12RuntimeContext::new(Arc::clone(&dyn_host), Arc::clone(&ctx_sink), None);
+    let _ctx_guard = ctx.enter();
+
+    let queue = make_queue(Arc::clone(&dyn_host));
+    assert!(queue.state.frame_sink().is_none());
+
+    let pixels = vec![10, 20, 30, 40, 50, 60, 70, 80];
+    let res = make_texture_resource(
+        &host,
+        &dyn_host,
+        2,
+        1,
+        Format::R8G8B8A8Unorm,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        1,
+        3,
+        Some(pixels.clone()),
+    );
+
+    assert_eq!(queue.present_resource(&res), S_OK);
+    assert_eq!(ctx_sink.frame_count(), 1);
+    assert_eq!(ctx_sink.latest_frame().expect("ctx frame").rgba8, pixels);
+    assert_eq!(override_sink.frame_count(), 0);
+
+    queue.set_frame_sink(Some(Arc::clone(&override_sink)));
+    assert_eq!(queue.present_resource(&res), S_OK);
+    assert_eq!(ctx_sink.frame_count(), 1);
+    assert_eq!(override_sink.frame_count(), 1);
+    assert_eq!(
+        override_sink.latest_frame().expect("override frame").rgba8,
+        pixels
+    );
+
+    drop(queue);
+    host.assert_balanced_handles();
+}
+
+#[test]
+fn direct_present_headless_validates_and_skips_allocations() {
+    let _guard = CONTEXT_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let (host, dyn_host) = host_pair(ReadbackFaults::default());
+    let queue = make_queue(Arc::clone(&dyn_host));
+
+    let res = make_texture_resource(
+        &host,
+        &dyn_host,
+        4,
+        4,
+        Format::R8G8B8A8Unorm,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        1,
+        3,
+        None,
+    );
+    assert_eq!(queue.present_resource(&res), S_OK);
+    assert_eq!(queue.present_resource(&res), S_OK);
+    assert_eq!(queue.presented_frame_count(), 2);
+    assert_eq!(host.total_readback_allocations(), 0);
+}
+
+#[test]
+fn direct_present_stop_requested_returns_device_removed() {
+    let (host, dyn_host) = host_pair(ReadbackFaults::default());
+    let sink = Arc::new(FrameSink::new());
+    sink.request_stop();
+
+    let queue = make_queue(Arc::clone(&dyn_host));
+    queue.set_frame_sink(Some(Arc::clone(&sink)));
+
+    let res = make_texture_resource(
+        &host,
+        &dyn_host,
+        4,
+        4,
+        Format::R8G8B8A8Unorm,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        1,
+        3,
+        None,
+    );
+    assert_eq!(queue.present_resource(&res), DXGI_ERROR_DEVICE_REMOVED);
+    assert_eq!(sink.frame_count(), 0);
+    assert_eq!(queue.presented_frame_count(), 0);
+    assert_eq!(host.total_readback_allocations(), 0);
+}
+
+#[test]
+fn direct_present_rejects_invalid_resources() {
+    let (host, dyn_host) = host_pair(ReadbackFaults::default());
+    let sink = Arc::new(FrameSink::new());
+    let queue = make_queue(Arc::clone(&dyn_host));
+    queue.set_frame_sink(Some(Arc::clone(&sink)));
+
+    // SAFETY: Null pointer is rejected before dereferencing.
+    assert_eq!(
+        unsafe { queue.present_resource_ptr(std::ptr::null_mut()) },
+        E_INVALIDARG
+    );
+    // SAFETY: Misaligned non-null pointer is rejected before dereferencing.
+    assert_eq!(
+        unsafe { queue.present_resource_ptr(std::ptr::without_provenance_mut::<c_void>(1)) },
+        E_INVALIDARG
+    );
+
+    let buffer = make_buffer_resource(&dyn_host, 256);
+    assert_eq!(queue.present_resource(&buffer), E_INVALIDARG);
+    drop(buffer);
+
+    let tex1d = make_texture_resource(
+        &host,
+        &dyn_host,
+        4,
+        1,
+        Format::R8G8B8A8Unorm,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        D3D12_RESOURCE_FLAG_NONE,
+        1,
+        D3D12_RESOURCE_DIMENSION_TEXTURE1D,
+        None,
+    );
+    assert_eq!(queue.present_resource(&tex1d), E_INVALIDARG);
+
+    let tex3d = make_texture_resource(
+        &host,
+        &dyn_host,
+        4,
+        4,
+        Format::R8G8B8A8Unorm,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        D3D12_RESOURCE_FLAG_NONE,
+        1,
+        D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+        None,
+    );
+    assert_eq!(queue.present_resource(&tex3d), E_INVALIDARG);
+
+    let zero_w = make_texture_resource(
+        &host,
+        &dyn_host,
+        0,
+        4,
+        Format::R8G8B8A8Unorm,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        1,
+        3,
+        None,
+    );
+    assert_eq!(queue.present_resource(&zero_w), E_INVALIDARG);
+
+    let zero_h = make_texture_resource(
+        &host,
+        &dyn_host,
+        4,
+        0,
+        Format::R8G8B8A8Unorm,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        1,
+        3,
+        None,
+    );
+    assert_eq!(queue.present_resource(&zero_h), E_INVALIDARG);
+
+    let msaa = make_texture_resource(
+        &host,
+        &dyn_host,
+        4,
+        4,
+        Format::R8G8B8A8Unorm,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        4,
+        3,
+        None,
+    );
+    assert_eq!(queue.present_resource(&msaa), E_INVALIDARG);
+
+    let depth_flag = make_texture_resource(
+        &host,
+        &dyn_host,
+        4,
+        4,
+        Format::R8G8B8A8Unorm,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+        1,
+        3,
+        None,
+    );
+    assert_eq!(queue.present_resource(&depth_flag), E_INVALIDARG);
+
+    for (fmt, dxgi) in [
+        (Format::Bc1Unorm, DXGI_FORMAT_BC1_UNORM),
+        (Format::D32Float, DXGI_FORMAT_D32_FLOAT),
+        (Format::R32Float, DXGI_FORMAT_R32_FLOAT),
+        (Format::R16G16B16A16Float, DXGI_FORMAT_R16G16B16A16_FLOAT),
+    ] {
+        let unsupported = make_texture_resource(
+            &host,
+            &dyn_host,
+            4,
+            4,
+            fmt,
+            dxgi,
+            D3D12_RESOURCE_FLAG_NONE,
+            1,
+            3,
+            None,
+        );
+        assert_eq!(
+            queue.present_resource(&unsupported),
+            E_INVALIDARG,
+            "expected E_INVALIDARG for {fmt:?}"
+        );
+    }
+
+    assert_eq!(sink.frame_count(), 0);
+    assert_eq!(queue.presented_frame_count(), 0);
+}
+
+#[test]
+fn direct_present_staging_growth_and_zero_leaks() {
+    let (host, dyn_host) = host_pair(ReadbackFaults::default());
+    let sink = Arc::new(FrameSink::new());
+    let queue = make_queue(Arc::clone(&dyn_host));
+    queue.set_frame_sink(Some(Arc::clone(&sink)));
+
+    let small = make_texture_resource(
+        &host,
+        &dyn_host,
+        5,
+        3,
+        Format::R8G8B8A8Unorm,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        1,
+        3,
+        Some(vec![0x11; 5 * 3 * 4]),
+    );
+    assert_eq!(queue.present_resource(&small), S_OK);
+    assert_eq!(host.buffers_created.load(Ordering::SeqCst), 1);
+    assert_eq!(host.buffers_destroyed.load(Ordering::SeqCst), 0);
+
+    let large = make_texture_resource(
+        &host,
+        &dyn_host,
+        128,
+        16,
+        Format::R8G8B8A8Unorm,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        1,
+        3,
+        Some(vec![0x22; 128 * 16 * 4]),
+    );
+    assert_eq!(queue.present_resource(&large), S_OK);
+    assert_eq!(host.buffers_created.load(Ordering::SeqCst), 2);
+    assert_eq!(host.buffers_destroyed.load(Ordering::SeqCst), 1);
+
+    // Re-presenting small reuses the larger staging buffer.
+    assert_eq!(queue.present_resource(&small), S_OK);
+    assert_eq!(host.buffers_created.load(Ordering::SeqCst), 2);
+    assert_eq!(host.buffers_destroyed.load(Ordering::SeqCst), 1);
+
+    drop(queue);
+    host.assert_balanced_handles();
+}
+
+#[test]
+fn direct_present_error_paths_return_efail_and_do_not_leak() {
+    let make_fault_case = |faults: ReadbackFaults, label: &str| {
+        let (host, dyn_host) = host_pair(faults);
+        let sink = Arc::new(FrameSink::new());
+        let queue = make_queue(Arc::clone(&dyn_host));
+        queue.set_frame_sink(Some(Arc::clone(&sink)));
+
+        let res = make_texture_resource(
+            &host,
+            &dyn_host,
+            4,
+            2,
+            Format::R8G8B8A8Unorm,
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            1,
+            3,
+            Some(vec![0x55; 4 * 2 * 4]),
+        );
+
+        assert_eq!(queue.present_resource(&res), E_FAIL, "fault case: {label}");
+        assert_eq!(sink.frame_count(), 0, "fault case: {label}");
+        assert_eq!(queue.presented_frame_count(), 0, "fault case: {label}");
+
+        drop(queue);
+        host.assert_balanced_handles();
+    };
+
+    make_fault_case(
+        ReadbackFaults {
+            create_command_list: VecDeque::from([GpuError::OutOfMemory]),
+            ..Default::default()
+        },
+        "create_command_list",
+    );
+    make_fault_case(
+        ReadbackFaults {
+            create_fence: VecDeque::from([GpuError::OutOfMemory]),
+            ..Default::default()
+        },
+        "create_fence",
+    );
+    make_fault_case(
+        ReadbackFaults {
+            create_buffer: VecDeque::from([GpuError::OutOfMemory]),
+            ..Default::default()
+        },
+        "create_buffer",
+    );
+    make_fault_case(
+        ReadbackFaults {
+            begin_command_list: VecDeque::from([GpuError::DeviceLost]),
+            ..Default::default()
+        },
+        "begin_command_list",
+    );
+    make_fault_case(
+        ReadbackFaults {
+            copy_texture_to_buffer: VecDeque::from([GpuError::DeviceLost]),
+            ..Default::default()
+        },
+        "copy_texture_to_buffer",
+    );
+    make_fault_case(
+        ReadbackFaults {
+            submit: VecDeque::from([GpuError::DeviceLost]),
+            ..Default::default()
+        },
+        "submit",
+    );
+    make_fault_case(
+        ReadbackFaults {
+            wait_fence: VecDeque::from([GpuError::DeviceLost]),
+            ..Default::default()
+        },
+        "wait_fence",
+    );
+
+    // Grow failure after an initial successful present must destroy the old staging buffer
+    // and leave no stale handle behind.
+    let (host, dyn_host) = host_pair(ReadbackFaults::default());
+    let sink = Arc::new(FrameSink::new());
+    let queue = make_queue(Arc::clone(&dyn_host));
+    queue.set_frame_sink(Some(Arc::clone(&sink)));
+
+    let small = make_texture_resource(
+        &host,
+        &dyn_host,
+        4,
+        2,
+        Format::R8G8B8A8Unorm,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        1,
+        3,
+        Some(vec![0x77; 4 * 2 * 4]),
+    );
+    assert_eq!(queue.present_resource(&small), S_OK);
+    assert_eq!(sink.frame_count(), 1);
+    assert_eq!(queue.presented_frame_count(), 1);
+
+    host.faults
+        .lock()
+        .expect("faults lock")
+        .create_buffer
+        .push_back(GpuError::OutOfMemory);
+    let large = make_texture_resource(
+        &host,
+        &dyn_host,
+        128,
+        8,
+        Format::R8G8B8A8Unorm,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        1,
+        3,
+        Some(vec![0x88; 128 * 8 * 4]),
+    );
+    assert_eq!(queue.present_resource(&large), E_FAIL);
+    assert_eq!(sink.frame_count(), 1);
+    assert_eq!(queue.presented_frame_count(), 1);
+
+    drop(queue);
+    host.assert_balanced_handles();
+}
