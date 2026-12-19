@@ -3467,3 +3467,316 @@ fn fssm_diag_trace_enabled_dedups_and_caps_and_disabled_emits_nothing() {
         hdr_lines.join("\n")
     );
 }
+
+const fn s_swappc_b64(sdst: u32, ssrc: u32) -> u32 {
+    0xBE80_2100 | (sdst << 16) | ssrc
+}
+
+const fn s_cbranch_scc1(simm16: i16) -> u32 {
+    0xBF85_0000 | (simm16 as u16 as u32)
+}
+
+const fn s_nop(imm: u16) -> u32 {
+    0xBF80_0000 | (imm as u32)
+}
+
+fn compile_vs_words(
+    isa_words: &[u32],
+    user_data: &[FssmUserDataEntry],
+) -> Result<Vec<u32>, ShaderBridgeError> {
+    let vs_isg = build_sig1_chunk(&[("SV_VertexID", 0, 6, 1, 0, 0x1)]);
+    let vs_osg = build_sig1_chunk(&[("SV_Position", 0, 1, 3, 0, 0xF)]);
+    let fssm = if user_data.is_empty() {
+        build_fssm_image(isa_words, 3)
+    } else {
+        build_fssm_image_with_user_data(isa_words, 3, None, None, user_data)
+    };
+    let dxil = wrap_fssm_in_nobc_dxil(1, &fssm);
+    let dxbc = build_dxbc_container(&[(b"ISG1", &vs_isg), (b"OSG1", &vs_osg), (b"DXIL", &dxil)]);
+    let container = parse_dxbc_container(&dxbc).expect("parse VS DXBC");
+    compile_nobc_fssm_to_spirv(&container, &dxil, ShaderStage::Vertex, None)
+}
+
+fn vs_pos_tail(extra_prefix: &[u32]) -> Vec<u32> {
+    let mut words = extra_prefix.to_vec();
+    words.push(vop1(1, 1, 0x80)); // v_mov_b32 v1, 0.0
+    words.push(vop1(1, 2, 0xF0)); // v_mov_b32 v2, 0.5
+    words.push(vop1(1, 3, 0xF2)); // v_mov_b32 v3, 1.0
+    words.extend_from_slice(&exp_inst(12, 0xF, 1, 2, 1, 3, false, true, false));
+    words.push(S_ENDPGM);
+    words
+}
+
+#[test]
+fn vs_prolog_swappc_dead_pair_compiles_and_validates() {
+    for (dst, src) in [(30u32, 4u32), (28u32, 6u32)] {
+        let isa = vs_pos_tail(&[s_swappc_b64(dst, src)]);
+        let spv = compile_vs_words(&isa, &[]).unwrap_or_else(|e| {
+            panic!(
+                "s_swappc_b64 s[{dst}:{}], s[{src}:{}] failed: {e:?}",
+                dst + 1,
+                src + 1
+            )
+        });
+        assert_eq!(spv[0], SPIRV_MAGIC);
+        assert_eq!(
+            validate_with_spirv_val(&spv),
+            None,
+            "spirv-val failed for s_swappc_b64 s[{dst}:{}], s[{src}:{}]",
+            dst + 1,
+            src + 1
+        );
+    }
+
+    // Dead prolog s_swappc_b64 preceded by s_nop and followed by overwriting dst
+    // (without reading dst) still satisfies zero-use invariant.
+    let isa = vs_pos_tail(&[
+        s_nop(0),
+        s_swappc_b64(30, 4),
+        s_mov_b32(30, 0x80),
+        s_mov_b32(31, 0x80),
+    ]);
+    let spv = compile_vs_words(&isa, &[]).expect("dead swappc with overwrite compiles");
+    assert_eq!(spv[0], SPIRV_MAGIC);
+    assert_eq!(validate_with_spirv_val(&spv), None, "overwrite spirv-val");
+}
+
+#[test]
+fn vs_prolog_swappc_fails_closed_when_dst_read() {
+    for dst_read in [30u32, 31u32] {
+        let isa = vs_pos_tail(&[
+            s_swappc_b64(30, 4),
+            vop1(1, 1, dst_read), // reads return-PC sgpr
+        ]);
+        assert!(
+            compile_vs_words(&isa, &[]).is_err(),
+            "expected failure when s{dst_read} is read"
+        );
+    }
+
+    // Even when user_data covers s[4:5], reading s30 must stop elision so the
+    // emitter rejects `s_swappc_b64` rather than silently dropping a live return PC.
+    let ud_cover_s4_s5 = [FssmUserDataEntry {
+        param_index: 0,
+        dword_count: 2,
+        root_dword_offset: 0,
+        sgpr_start: 4,
+        flags: 0,
+    }];
+    let isa = vs_pos_tail(&[s_swappc_b64(30, 4), vop1(1, 1, 30)]);
+    let err = compile_vs_words(&isa, &ud_cover_s4_s5)
+        .expect_err("live dst with covered src must fail closed");
+    assert!(
+        format!("{err:?}").contains("s_swappc_b64"),
+        "expected gfx10-spv rejection of s_swappc_b64, got {err:?}"
+    );
+}
+
+#[test]
+fn vs_prolog_swappc_fails_closed_when_src_read_elsewhere() {
+    for src_read in [4u32, 5u32] {
+        let isa = vs_pos_tail(&[
+            s_swappc_b64(30, 4),
+            vop1(1, 1, src_read), // reads source sgpr elsewhere
+        ]);
+        assert!(
+            compile_vs_words(&isa, &[]).is_err(),
+            "expected failure when s{src_read} is read elsewhere"
+        );
+    }
+
+    // Two s_swappc_b64 instructions sharing the same entry source pair s[4:5].
+    let dup_src = vs_pos_tail(&[s_swappc_b64(30, 4), s_swappc_b64(28, 4)]);
+    assert!(
+        compile_vs_words(&dup_src, &[]).is_err(),
+        "expected failure when two s_swappc_b64 share s[4:5]"
+    );
+
+    // Entry source s4 referenced via a phi merge after a branch.
+    let phi_src = [
+        s_swappc_b64(30, 4),
+        s_cbranch_scc1(2), // skip overwrite
+        s_mov_b32(4, 0x81),
+        s_nop(0),
+        vop1(1, 1, 4), // reads phi(1, entry s4)
+        vop1(1, 2, 0xF0),
+        vop1(1, 3, 0xF2),
+        exp_inst(12, 0xF, 1, 2, 1, 3, false, true, false)[0],
+        exp_inst(12, 0xF, 1, 2, 1, 3, false, true, false)[1],
+        S_ENDPGM,
+    ];
+    assert!(
+        compile_vs_words(&phi_src, &[]).is_err(),
+        "expected failure when entry s4 flows into phi read"
+    );
+}
+
+#[test]
+fn fragment_prolog_swappc_fails_closed() {
+    let mut isa = vec![s_swappc_b64(30, 4)];
+    isa.extend_from_slice(&minimal_ps_isa());
+    let ps_dxil = build_dxil_with_fssm(0, &isa, &[]);
+    let ps_dxbc = build_dxbc_container(&[(b"DXIL", &ps_dxil)]);
+    let ps_container = parse_dxbc_container(&ps_dxbc).expect("parse PS DXBC");
+    assert!(
+        compile_nobc_fssm_to_spirv(&ps_container, &ps_dxil, ShaderStage::Fragment, None).is_err(),
+        "fragment s_swappc_b64 must fail closed"
+    );
+}
+
+#[test]
+fn vs_swappc_fails_closed_in_non_entry_or_looped_block() {
+    // Non-entry block after conditional branch.
+    let mut non_entry = vec![s_cbranch_scc1(1), s_nop(0), s_swappc_b64(30, 4)];
+    non_entry.extend_from_slice(&vs_pos_tail(&[]));
+    assert!(
+        compile_vs_words(&non_entry, &[]).is_err(),
+        "s_swappc_b64 in non-entry block must fail closed"
+    );
+
+    // Looped entry block (back-edge jumping to offset 0).
+    let mut looped = vec![
+        s_swappc_b64(30, 4),
+        s_cbranch_scc1(-2), // target offset 0
+    ];
+    looped.extend_from_slice(&vs_pos_tail(&[]));
+    assert!(
+        compile_vs_words(&looped, &[]).is_err(),
+        "s_swappc_b64 in looped entry block must fail closed"
+    );
+
+    // Both entry block 0 and non-entry block 1 contain s_swappc_b64.
+    let mut both = vec![
+        s_swappc_b64(30, 4),
+        s_cbranch_scc1(1),
+        s_nop(0),
+        s_swappc_b64(28, 6),
+    ];
+    both.extend_from_slice(&vs_pos_tail(&[]));
+    assert!(
+        compile_vs_words(&both, &[]).is_err(),
+        "entry s_swappc_b64 must not be elided when another appears in block 1"
+    );
+}
+
+#[test]
+fn vs_prolog_swappc_fails_closed_on_overlap_literal_odd_or_non_entry_src() {
+    // Overlapping dst and src pair.
+    assert!(
+        compile_vs_words(&vs_pos_tail(&[s_swappc_b64(4, 4)]), &[]).is_err(),
+        "overlapping s_swappc_b64 must fail closed"
+    );
+
+    // Non-4-byte encoding with 32-bit literal operand (src0 = 255).
+    assert!(
+        compile_vs_words(&vs_pos_tail(&[s_swappc_b64(30, 255), 0x1234_5678]), &[]).is_err(),
+        "8-byte literal s_swappc_b64 must fail closed"
+    );
+
+    // Odd-aligned source SGPR pair.
+    assert!(
+        compile_vs_words(&vs_pos_tail(&[s_swappc_b64(30, 5)]), &[]).is_err(),
+        "odd-aligned src s_swappc_b64 must fail closed"
+    );
+
+    // Source SGPRs overwritten before s_swappc_b64 (not entry-level values).
+    let non_entry_src = vs_pos_tail(&[s_mov_b32(4, 0x80), s_mov_b32(5, 0x80), s_swappc_b64(30, 4)]);
+    assert!(
+        compile_vs_words(&non_entry_src, &[]).is_err(),
+        "non-entry src s_swappc_b64 must fail closed"
+    );
+}
+
+#[test]
+fn vs_prolog_swappc_elided_diag_child_runner() {
+    if std::env::var_os(FSSM_DIAG_CHILD_ENV).is_some() {
+        let ud_cover_s0 = [FssmUserDataEntry {
+            param_index: 0,
+            dword_count: 1,
+            root_dword_offset: 0,
+            sgpr_start: 0,
+            flags: 0,
+        }];
+        // s_load_dwordx4 s[12:15], s[8:9], 0x0 (SMEM op 0x02, sdata=12, sbase=8, soffset=NULL/125)
+        let isa = vs_pos_tail(&[
+            s_swappc_b64(30, 4),
+            0xF400_0000u32 | (0x02 << 18) | (12 << 6) | (8 >> 1),
+            125u32 << 25,
+        ]);
+        assert!(compile_vs_words(&isa, &ud_cover_s0).is_err());
+    }
+}
+
+#[test]
+fn vs_prolog_swappc_elided_diag_reports_only_remaining_uncovered_sgpr() {
+    let stderr = run_fssm_diag_child("vs_prolog_swappc_elided_diag_child_runner", Some("1"));
+    let sgpr_lines: Vec<&str> = stderr
+        .lines()
+        .filter(|l| l.starts_with("[nyxia-d3d12] fssm_sgpr_diag "))
+        .collect();
+    assert_eq!(sgpr_lines.len(), 1, "expected 1 diag line, got:\n{stderr}");
+    let line = sgpr_lines[0];
+    assert_diag_privacy_invariants(line, "[nyxia-d3d12] fssm_sgpr_diag ");
+    assert!(
+        line.contains("stage=vertex reason=uncovered_sgpr uncovered=[s8,s9] read=[s8,s9] "),
+        "unexpected diag line (expected s4,s5 elided):\n{line}"
+    );
+    assert!(
+        line.contains("insts=[s_load_dwordx4(s[8:9])] "),
+        "unexpected insts in diag line:\n{line}"
+    );
+}
+
+#[test]
+fn vs_prolog_swappc_elided_with_sv_vertex_id_compiles_and_validates() {
+    let vs_isg = build_sig1_chunk(&[("SV_VertexID", 0, 6, 1, 0, 0x1)]);
+    let vs_osg = build_sig1_chunk(&[
+        ("SV_Position", 0, 1, 3, 0, 0xF),
+        ("TEXCOORD", 0, 0, 3, 1, 0x1),
+    ]);
+    let mut isa = vec![s_swappc_b64(30, 4)];
+    isa.extend_from_slice(&minimal_vs_isa()); // reads entry v0 (SV_VertexID) via exp param0
+    let dxil = wrap_fssm_in_nobc_dxil(1, &build_fssm_image(&isa, 3));
+    let dxbc = build_dxbc_container(&[(b"ISG1", &vs_isg), (b"OSG1", &vs_osg), (b"DXIL", &dxil)]);
+    let container = parse_dxbc_container(&dxbc).expect("parse VS DXBC");
+    let spv = compile_nobc_fssm_to_spirv(&container, &dxil, ShaderStage::Vertex, None)
+        .expect("elided swappc VS reading SV_VertexID v0 must compile");
+    assert_eq!(spv[0], SPIRV_MAGIC);
+    assert_eq!(
+        validate_with_spirv_val(&spv),
+        None,
+        "spirv-val failed for elided swappc VS reading v0"
+    );
+}
+
+#[test]
+fn vs_prolog_swappc_elided_still_fails_closed_on_callee_vgpr_read() {
+    // Even after eliding dead s_swappc_b64, reading entry v1 (a callee-loaded
+    // attribute VGPR) must still fail closed in derive_stage_inputs.
+    let mut isa = vec![
+        s_swappc_b64(30, 4),
+        vop1(1, 2, 0x100 + 1), // v_mov_b32 v2, v1 (reads entry v1)
+        vop1(1, 3, 0xF2),
+    ];
+    isa.extend_from_slice(&exp_inst(12, 0xF, 2, 2, 2, 3, false, true, false));
+    isa.push(S_ENDPGM);
+    let err = compile_vs_words(&isa, &[]).expect_err("entry v1 read must fail closed");
+    assert!(
+        matches!(
+            err,
+            ShaderBridgeError::Unsupported("NOBC FSSM vertex VGPR input mapping unavailable")
+        ),
+        "unexpected error for entry v1 read: {err:?}"
+    );
+}
+
+#[test]
+fn vs_prolog_swappc_fails_closed_on_duplicate_dst_pair() {
+    // Two s_swappc_b64 candidates with distinct sources (s[4:5], s[6:7]) sharing
+    // the same destination return-PC pair s[30:31] must fail closed.
+    let dup_dst = vs_pos_tail(&[s_swappc_b64(30, 4), s_swappc_b64(30, 6)]);
+    assert!(
+        compile_vs_words(&dup_dst, &[]).is_err(),
+        "expected failure when two s_swappc_b64 share dst s[30:31]"
+    );
+}
