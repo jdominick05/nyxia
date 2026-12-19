@@ -155,6 +155,14 @@ struct Cli {
     /// Stop --scan-dxil after scanning at most N validated containers (including duplicates).
     #[arg(long = "max-containers", value_name = "N")]
     max_containers: Option<usize>,
+
+    /// Compare --scan-dxil results against a previously saved schema v1 --json-report file.
+    #[arg(long = "baseline-json", value_name = "PATH")]
+    baseline_json: Option<PathBuf>,
+
+    /// Fail --scan-dxil with a non-zero exit code on regression vs --baseline-json (assumes the same input corpus).
+    #[arg(long = "fail-on-regression")]
+    fail_on_regression: bool,
 }
 
 fn main() -> Result<()> {
@@ -250,6 +258,8 @@ fn main() -> Result<()> {
             cli.spirv_val,
             cli.max_containers,
             cli.json_report.as_deref(),
+            cli.baseline_json.as_deref(),
+            cli.fail_on_regression,
         );
     }
 
@@ -308,7 +318,7 @@ fn validate_cli(cli: &Cli) -> Result<()> {
     if cli.scan_dxil.is_some()
         && let Some(path) = &cli.json_report
     {
-        validate_output_file_path(path, "--json-report")?;
+        validate_file_path(path, "--json-report")?;
     }
 
     if cli.spirv_val && cli.scan_dxil.is_none() {
@@ -322,6 +332,18 @@ fn validate_cli(cli: &Cli) -> Result<()> {
         if n == 0 {
             bail!("--max-containers must be greater than 0");
         }
+    }
+
+    if cli.baseline_json.is_some() && cli.scan_dxil.is_none() {
+        bail!("--baseline-json requires --scan-dxil");
+    }
+
+    if let Some(path) = &cli.baseline_json {
+        validate_file_path(path, "--baseline-json")?;
+    }
+
+    if cli.fail_on_regression && cli.baseline_json.is_none() {
+        bail!("--fail-on-regression requires --baseline-json");
     }
 
     if cli.entry.is_some() && cli.dry_run_boot.is_none() && cli.boot_probe.is_none() {
@@ -374,13 +396,13 @@ fn validate_cli(cli: &Cli) -> Result<()> {
     }
 
     if let Some(path) = &cli.dump_first_frame {
-        validate_output_file_path(path, "--dump-first-frame")?;
+        validate_file_path(path, "--dump-first-frame")?;
     }
 
     Ok(())
 }
 
-fn validate_output_file_path(path: &std::path::Path, flag: &str) -> Result<()> {
+fn validate_file_path(path: &std::path::Path, flag: &str) -> Result<()> {
     if path.as_os_str().is_empty()
         || boot_summary::ends_with_path_separator(path)
         || path
@@ -722,6 +744,8 @@ mod tests {
         assert!(text.contains("--scan-dxil"), "{text}");
         assert!(text.contains("--spirv-val"), "{text}");
         assert!(text.contains("--max-containers"), "{text}");
+        assert!(text.contains("--baseline-json"), "{text}");
+        assert!(text.contains("--fail-on-regression"), "{text}");
     }
 
     #[test]
@@ -773,6 +797,66 @@ mod tests {
         let mut cli = Cli::parse_from(["nyxia-app", "--scan-dxil", "in.szvd"]);
         cli.json_report = Some(PathBuf::from(""));
         assert!(validate_cli(&cli).is_err());
+
+        // --baseline-json and --fail-on-regression validation
+        let cli = Cli::parse_from(["nyxia-app", "--baseline-json", "base.json"]);
+        assert_eq!(
+            validate_cli(&cli).unwrap_err().to_string(),
+            "--baseline-json requires --scan-dxil"
+        );
+        let cli = Cli::parse_from(["nyxia-app", "--fail-on-regression"]);
+        assert_eq!(
+            validate_cli(&cli).unwrap_err().to_string(),
+            "--fail-on-regression requires --baseline-json"
+        );
+        let cli = Cli::parse_from([
+            "nyxia-app",
+            "--scan-dxil",
+            "in.szvd",
+            "--fail-on-regression",
+        ]);
+        assert_eq!(
+            validate_cli(&cli).unwrap_err().to_string(),
+            "--fail-on-regression requires --baseline-json"
+        );
+        let cli = Cli::parse_from([
+            "nyxia-app",
+            "--bench",
+            "--baseline-json",
+            "base.json",
+            "--fail-on-regression",
+        ]);
+        assert_eq!(
+            validate_cli(&cli).unwrap_err().to_string(),
+            "--baseline-json requires --scan-dxil"
+        );
+        assert!(
+            Cli::try_parse_from(["nyxia-app", "--scan-dxil", "in.szvd", "--baseline-json"])
+                .is_err()
+        );
+        let mut cli = Cli::parse_from(["nyxia-app", "--scan-dxil", "in.szvd"]);
+        cli.baseline_json = Some(PathBuf::from(""));
+        assert_eq!(
+            validate_cli(&cli).unwrap_err().to_string(),
+            "--baseline-json path must name a file"
+        );
+        let cli = Cli::parse_from([
+            "nyxia-app",
+            "--scan-dxil",
+            "in.szvd",
+            "--baseline-json",
+            "base.json",
+        ]);
+        assert!(validate_cli(&cli).is_ok());
+        let cli = Cli::parse_from([
+            "nyxia-app",
+            "--scan-dxil",
+            "in.szvd",
+            "--baseline-json",
+            "base.json",
+            "--fail-on-regression",
+        ]);
+        assert!(validate_cli(&cli).is_ok());
 
         // Mutual exclusion with other modes
         for other in [
