@@ -136,6 +136,30 @@ pub(crate) struct BootGpuMilestonesSummary {
     pub(crate) completed_gpu_submissions: u64,
     /// Frames presented via `IDXGISwapChain3::Present`/`Present1` or `CommandQueueState::present_resource`.
     pub(crate) presented_frames: u64,
+    /// Number of `DrawInstanced` / `DrawIndexedInstanced` calls entered.
+    #[serde(default)]
+    pub(crate) draw_calls_attempted: u64,
+    /// Number of `DrawInstanced` / `DrawIndexedInstanced` calls rejected or returning a host error.
+    #[serde(default)]
+    pub(crate) draw_calls_rejected: u64,
+    /// Number of `Dispatch` calls entered.
+    #[serde(default)]
+    pub(crate) compute_dispatches_attempted: u64,
+    /// Number of `Dispatch` calls rejected or returning a host error.
+    #[serde(default)]
+    pub(crate) compute_dispatches_rejected: u64,
+    /// Number of `ExecuteIndirect` calls entered.
+    #[serde(default)]
+    pub(crate) execute_indirect_calls: u64,
+    /// Number of `ClearRenderTargetView` calls that succeeded on the host command list.
+    #[serde(default)]
+    pub(crate) render_target_clears: u64,
+    /// Number of command-list `Close` calls that returned `E_INVALIDARG` or `E_FAIL`.
+    #[serde(default)]
+    pub(crate) cmdlist_close_errors: u64,
+    /// Number of command-list `Reset` / `ResetX` calls that returned `E_INVALIDARG` or `E_FAIL`.
+    #[serde(default)]
+    pub(crate) cmdlist_reset_errors: u64,
 }
 
 /// Deterministic, privacy-safe summary written by `--probe-summary-json <PATH>` (schema v1).
@@ -586,6 +610,14 @@ mod tests {
             assert_eq!(value["gpu_milestones"]["command_list_submissions"], 0);
             assert_eq!(value["gpu_milestones"]["completed_gpu_submissions"], 0);
             assert_eq!(value["gpu_milestones"]["presented_frames"], 0);
+            assert_eq!(value["gpu_milestones"]["draw_calls_attempted"], 0);
+            assert_eq!(value["gpu_milestones"]["draw_calls_rejected"], 0);
+            assert_eq!(value["gpu_milestones"]["compute_dispatches_attempted"], 0);
+            assert_eq!(value["gpu_milestones"]["compute_dispatches_rejected"], 0);
+            assert_eq!(value["gpu_milestones"]["execute_indirect_calls"], 0);
+            assert_eq!(value["gpu_milestones"]["render_target_clears"], 0);
+            assert_eq!(value["gpu_milestones"]["cmdlist_close_errors"], 0);
+            assert_eq!(value["gpu_milestones"]["cmdlist_reset_errors"], 0);
             assert_eq!(
                 sorted_object_keys(&value),
                 vec![
@@ -612,11 +644,19 @@ mod tests {
             assert_eq!(
                 sorted_object_keys(&value["gpu_milestones"]),
                 vec![
+                    "cmdlist_close_errors",
+                    "cmdlist_reset_errors",
                     "command_list_submissions",
                     "completed_gpu_submissions",
                     "compute_dispatches",
+                    "compute_dispatches_attempted",
+                    "compute_dispatches_rejected",
                     "draw_calls",
+                    "draw_calls_attempted",
+                    "draw_calls_rejected",
+                    "execute_indirect_calls",
                     "presented_frames",
+                    "render_target_clears",
                     "successful_compute_psos",
                     "successful_graphics_psos",
                 ]
@@ -696,6 +736,82 @@ mod tests {
         assert_eq!(legacy.first_nonblack_frame_dimensions, None);
         assert_eq!(legacy.first_nonblack_frame_index, None);
         assert_eq!(legacy.gpu_milestones, BootGpuMilestonesSummary::default());
+
+        // Legacy v1 JSON with the original 7 gpu_milestones fields still deserializes cleanly.
+        let legacy_milestones_json = r#"{
+  "schema_version": 1,
+  "stage": "entry",
+  "status": "EXITED",
+  "exit_code": 0,
+  "timeout_ms": 5000,
+  "elapsed_ms": 12,
+  "entry": "app.exe",
+  "gpu_runtime": "cpu_only_hle",
+  "faults": {
+    "host_fault_logs": 0,
+    "guest_faults": 0,
+    "guest_breakpoints": 0
+  },
+  "hle": {
+    "trace_requested": false,
+    "recent_calls_retained": 0
+  },
+  "d3d12": {
+    "trace_enabled": false
+  },
+  "gpu_milestones": {
+    "successful_compute_psos": 1,
+    "successful_graphics_psos": 2,
+    "compute_dispatches": 3,
+    "draw_calls": 4,
+    "command_list_submissions": 5,
+    "completed_gpu_submissions": 5,
+    "presented_frames": 6
+  }
+}
+"#;
+        let legacy_m: BootProbeSummary = serde_json::from_str(legacy_milestones_json).unwrap();
+        assert_eq!(
+            legacy_m.gpu_milestones,
+            BootGpuMilestonesSummary {
+                successful_compute_psos: 1,
+                successful_graphics_psos: 2,
+                compute_dispatches: 3,
+                draw_calls: 4,
+                command_list_submissions: 5,
+                completed_gpu_submissions: 5,
+                presented_frames: 6,
+                ..BootGpuMilestonesSummary::default()
+            }
+        );
+
+        // Non-zero values for all 8 new gpu_milestones fields round-trip cleanly.
+        let mut rich = sample_summary(
+            BootStage::Entry,
+            BootProbeStatus::Exited,
+            Some(0),
+            Some("app.exe"),
+        );
+        rich.gpu_milestones = BootGpuMilestonesSummary {
+            successful_compute_psos: 1,
+            successful_graphics_psos: 2,
+            compute_dispatches: 3,
+            draw_calls: 4,
+            command_list_submissions: 5,
+            completed_gpu_submissions: 6,
+            presented_frames: 7,
+            draw_calls_attempted: 8,
+            draw_calls_rejected: 9,
+            compute_dispatches_attempted: 10,
+            compute_dispatches_rejected: 11,
+            execute_indirect_calls: 12,
+            render_target_clears: 13,
+            cmdlist_close_errors: 14,
+            cmdlist_reset_errors: 15,
+        };
+        let rich_json = render_boot_summary_json(&rich).unwrap();
+        let rich_decoded: BootProbeSummary = serde_json::from_str(&rich_json).unwrap();
+        assert_eq!(rich_decoded.gpu_milestones, rich.gpu_milestones);
 
         // All GPU runtime enum tokens serialize exactly.
         for (kind, token) in [

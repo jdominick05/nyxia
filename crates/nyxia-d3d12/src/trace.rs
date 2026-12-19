@@ -1841,7 +1841,7 @@ pub fn classify_host_pipeline_error(err: &gantry_host_api::GpuError) -> &'static
     }
 }
 
-/// Thread-safe atomic counters for the 7 GPU execution milestones.
+/// Thread-safe atomic counters for the 15 GPU execution milestones.
 ///
 /// Always active (independent of `NYXIA_TRACE_D3D12`) so `--probe-summary-json` reports accurate
 /// counts without requiring trace stderr output.
@@ -1860,6 +1860,14 @@ pub struct GpuExecutionMilestones {
     /// deliberately excluded so `completed_gpu_submissions <= command_list_submissions` holds.
     pub completed_gpu_submissions: AtomicU64,
     pub presented_frames: AtomicU64,
+    pub draw_calls_attempted: AtomicU64,
+    pub draw_calls_rejected: AtomicU64,
+    pub compute_dispatches_attempted: AtomicU64,
+    pub compute_dispatches_rejected: AtomicU64,
+    pub execute_indirect_calls: AtomicU64,
+    pub render_target_clears: AtomicU64,
+    pub cmdlist_close_errors: AtomicU64,
+    pub cmdlist_reset_errors: AtomicU64,
 }
 
 /// Plain-data snapshot of [`GpuExecutionMilestones`].
@@ -1875,6 +1883,14 @@ pub struct GpuExecutionMilestonesSnapshot {
     /// so `completed_gpu_submissions <= command_list_submissions` holds.
     pub completed_gpu_submissions: u64,
     pub presented_frames: u64,
+    pub draw_calls_attempted: u64,
+    pub draw_calls_rejected: u64,
+    pub compute_dispatches_attempted: u64,
+    pub compute_dispatches_rejected: u64,
+    pub execute_indirect_calls: u64,
+    pub render_target_clears: u64,
+    pub cmdlist_close_errors: u64,
+    pub cmdlist_reset_errors: u64,
 }
 
 impl GpuExecutionMilestonesSnapshot {
@@ -1910,6 +1926,30 @@ impl GpuExecutionMilestonesSnapshot {
             presented_frames: self
                 .presented_frames
                 .saturating_sub(baseline.presented_frames),
+            draw_calls_attempted: self
+                .draw_calls_attempted
+                .saturating_sub(baseline.draw_calls_attempted),
+            draw_calls_rejected: self
+                .draw_calls_rejected
+                .saturating_sub(baseline.draw_calls_rejected),
+            compute_dispatches_attempted: self
+                .compute_dispatches_attempted
+                .saturating_sub(baseline.compute_dispatches_attempted),
+            compute_dispatches_rejected: self
+                .compute_dispatches_rejected
+                .saturating_sub(baseline.compute_dispatches_rejected),
+            execute_indirect_calls: self
+                .execute_indirect_calls
+                .saturating_sub(baseline.execute_indirect_calls),
+            render_target_clears: self
+                .render_target_clears
+                .saturating_sub(baseline.render_target_clears),
+            cmdlist_close_errors: self
+                .cmdlist_close_errors
+                .saturating_sub(baseline.cmdlist_close_errors),
+            cmdlist_reset_errors: self
+                .cmdlist_reset_errors
+                .saturating_sub(baseline.cmdlist_reset_errors),
         }
     }
 }
@@ -1926,10 +1966,18 @@ impl GpuExecutionMilestones {
             command_list_submissions: AtomicU64::new(0),
             completed_gpu_submissions: AtomicU64::new(0),
             presented_frames: AtomicU64::new(0),
+            draw_calls_attempted: AtomicU64::new(0),
+            draw_calls_rejected: AtomicU64::new(0),
+            compute_dispatches_attempted: AtomicU64::new(0),
+            compute_dispatches_rejected: AtomicU64::new(0),
+            execute_indirect_calls: AtomicU64::new(0),
+            render_target_clears: AtomicU64::new(0),
+            cmdlist_close_errors: AtomicU64::new(0),
+            cmdlist_reset_errors: AtomicU64::new(0),
         }
     }
 
-    /// Capture a plain-data snapshot of all 7 counters.
+    /// Capture a plain-data snapshot of all 15 counters.
     #[must_use]
     pub fn snapshot(&self) -> GpuExecutionMilestonesSnapshot {
         GpuExecutionMilestonesSnapshot {
@@ -1940,10 +1988,18 @@ impl GpuExecutionMilestones {
             command_list_submissions: self.command_list_submissions.load(Ordering::Acquire),
             completed_gpu_submissions: self.completed_gpu_submissions.load(Ordering::Acquire),
             presented_frames: self.presented_frames.load(Ordering::Acquire),
+            draw_calls_attempted: self.draw_calls_attempted.load(Ordering::Acquire),
+            draw_calls_rejected: self.draw_calls_rejected.load(Ordering::Acquire),
+            compute_dispatches_attempted: self.compute_dispatches_attempted.load(Ordering::Acquire),
+            compute_dispatches_rejected: self.compute_dispatches_rejected.load(Ordering::Acquire),
+            execute_indirect_calls: self.execute_indirect_calls.load(Ordering::Acquire),
+            render_target_clears: self.render_target_clears.load(Ordering::Acquire),
+            cmdlist_close_errors: self.cmdlist_close_errors.load(Ordering::Acquire),
+            cmdlist_reset_errors: self.cmdlist_reset_errors.load(Ordering::Acquire),
         }
     }
 
-    /// Reset all 7 counters to zero.
+    /// Reset all 15 counters to zero.
     pub fn reset(&self) {
         self.successful_compute_psos.store(0, Ordering::Release);
         self.successful_graphics_psos.store(0, Ordering::Release);
@@ -1952,6 +2008,15 @@ impl GpuExecutionMilestones {
         self.command_list_submissions.store(0, Ordering::Release);
         self.completed_gpu_submissions.store(0, Ordering::Release);
         self.presented_frames.store(0, Ordering::Release);
+        self.draw_calls_attempted.store(0, Ordering::Release);
+        self.draw_calls_rejected.store(0, Ordering::Release);
+        self.compute_dispatches_attempted
+            .store(0, Ordering::Release);
+        self.compute_dispatches_rejected.store(0, Ordering::Release);
+        self.execute_indirect_calls.store(0, Ordering::Release);
+        self.render_target_clears.store(0, Ordering::Release);
+        self.cmdlist_close_errors.store(0, Ordering::Release);
+        self.cmdlist_reset_errors.store(0, Ordering::Release);
     }
 }
 
@@ -2031,6 +2096,173 @@ pub fn record_presented_frame() {
     GPU_MILESTONES
         .presented_frames
         .fetch_add(1, Ordering::Relaxed);
+}
+
+/// Increment `draw_calls_attempted`.
+pub fn record_draw_call_attempted() {
+    GPU_MILESTONES
+        .draw_calls_attempted
+        .fetch_add(1, Ordering::Relaxed);
+}
+
+/// Increment `draw_calls_rejected`.
+pub fn record_draw_call_rejected() {
+    GPU_MILESTONES
+        .draw_calls_rejected
+        .fetch_add(1, Ordering::Relaxed);
+}
+
+/// Increment `compute_dispatches_attempted`.
+pub fn record_compute_dispatch_attempted() {
+    GPU_MILESTONES
+        .compute_dispatches_attempted
+        .fetch_add(1, Ordering::Relaxed);
+}
+
+/// Increment `compute_dispatches_rejected`.
+pub fn record_compute_dispatch_rejected() {
+    GPU_MILESTONES
+        .compute_dispatches_rejected
+        .fetch_add(1, Ordering::Relaxed);
+}
+
+/// Increment `execute_indirect_calls`.
+pub fn record_execute_indirect_call() {
+    GPU_MILESTONES
+        .execute_indirect_calls
+        .fetch_add(1, Ordering::Relaxed);
+}
+
+/// Increment `render_target_clears`.
+pub fn record_render_target_clear() {
+    GPU_MILESTONES
+        .render_target_clears
+        .fetch_add(1, Ordering::Relaxed);
+}
+
+/// Increment `cmdlist_close_errors`.
+pub fn record_cmdlist_close_error() {
+    GPU_MILESTONES
+        .cmdlist_close_errors
+        .fetch_add(1, Ordering::Relaxed);
+}
+
+/// Increment `cmdlist_reset_errors`.
+pub fn record_cmdlist_reset_error() {
+    GPU_MILESTONES
+        .cmdlist_reset_errors
+        .fetch_add(1, Ordering::Relaxed);
+}
+
+/// Per-category cap for command-list diagnostic trace lines.
+const CMDLIST_TRACE_CAP: u32 = 16;
+
+/// Pure formatter for a rejected draw call trace line.
+#[must_use]
+pub fn format_cmdlist_draw_rejected_trace(kind: &'static str, reason: &'static str) -> String {
+    format!("[nyxia-d3d12] cmdlist_draw_rejected kind={kind} reason={reason}")
+}
+
+/// Emit one rejected draw call trace line (capped at 16 per process).
+///
+/// The disabled path returns before formatting, touching atomics, or allocating.
+pub fn trace_cmdlist_draw_rejected(kind: &'static str, reason: &'static str) {
+    if !d3d12_trace_enabled() {
+        return;
+    }
+    static EMITTED: AtomicU32 = AtomicU32::new(0);
+    if EMITTED.fetch_add(1, Ordering::Relaxed) >= CMDLIST_TRACE_CAP {
+        return;
+    }
+    eprintln!("{}", format_cmdlist_draw_rejected_trace(kind, reason));
+}
+
+/// Pure formatter for a rejected compute dispatch trace line.
+#[must_use]
+pub fn format_cmdlist_dispatch_rejected_trace(reason: &'static str) -> String {
+    format!("[nyxia-d3d12] cmdlist_dispatch_rejected reason={reason}")
+}
+
+/// Emit one rejected compute dispatch trace line (capped at 16 per process).
+///
+/// The disabled path returns before formatting, touching atomics, or allocating.
+pub fn trace_cmdlist_dispatch_rejected(reason: &'static str) {
+    if !d3d12_trace_enabled() {
+        return;
+    }
+    static EMITTED: AtomicU32 = AtomicU32::new(0);
+    if EMITTED.fetch_add(1, Ordering::Relaxed) >= CMDLIST_TRACE_CAP {
+        return;
+    }
+    eprintln!("{}", format_cmdlist_dispatch_rejected_trace(reason));
+}
+
+/// Pure formatter for an `ExecuteIndirect` call trace line.
+#[must_use]
+pub fn format_cmdlist_execute_indirect_trace(
+    max_command_count: u32,
+    has_count_buffer: bool,
+) -> String {
+    format!(
+        "[nyxia-d3d12] cmdlist_execute_indirect max_command_count={max_command_count} has_count_buffer={has_count_buffer}"
+    )
+}
+
+/// Emit one `ExecuteIndirect` call trace line (capped at 16 per process).
+///
+/// The disabled path returns before formatting, touching atomics, or allocating.
+pub fn trace_cmdlist_execute_indirect(max_command_count: u32, has_count_buffer: bool) {
+    if !d3d12_trace_enabled() {
+        return;
+    }
+    static EMITTED: AtomicU32 = AtomicU32::new(0);
+    if EMITTED.fetch_add(1, Ordering::Relaxed) >= CMDLIST_TRACE_CAP {
+        return;
+    }
+    eprintln!(
+        "{}",
+        format_cmdlist_execute_indirect_trace(max_command_count, has_count_buffer)
+    );
+}
+
+/// Pure formatter for a command-list lifecycle (`Close`/`Reset`) error trace line.
+#[must_use]
+pub fn format_cmdlist_lifecycle_error_trace(op: &'static str, reason: &'static str) -> String {
+    format!("[nyxia-d3d12] cmdlist_lifecycle_error op={op} reason={reason}")
+}
+
+/// Emit one command-list lifecycle error trace line (capped at 16 per process).
+///
+/// The disabled path returns before formatting, touching atomics, or allocating.
+pub fn trace_cmdlist_lifecycle_error(op: &'static str, reason: &'static str) {
+    if !d3d12_trace_enabled() {
+        return;
+    }
+    static EMITTED: AtomicU32 = AtomicU32::new(0);
+    if EMITTED.fetch_add(1, Ordering::Relaxed) >= CMDLIST_TRACE_CAP {
+        return;
+    }
+    eprintln!("{}", format_cmdlist_lifecycle_error_trace(op, reason));
+}
+
+/// Pure formatter for a render-target lifecycle event trace line.
+#[must_use]
+pub fn format_cmdlist_rt_event_trace(op: &'static str, count: u32, has_dsv: bool) -> String {
+    format!("[nyxia-d3d12] cmdlist_rt_event op={op} count={count} has_dsv={has_dsv}")
+}
+
+/// Emit one render-target lifecycle event trace line (capped at 16 per process).
+///
+/// The disabled path returns before formatting, touching atomics, or allocating.
+pub fn trace_cmdlist_rt_event(op: &'static str, count: u32, has_dsv: bool) {
+    if !d3d12_trace_enabled() {
+        return;
+    }
+    static EMITTED: AtomicU32 = AtomicU32::new(0);
+    if EMITTED.fetch_add(1, Ordering::Relaxed) >= CMDLIST_TRACE_CAP {
+        return;
+    }
+    eprintln!("{}", format_cmdlist_rt_event_trace(op, count, has_dsv));
 }
 
 #[cfg(test)]
@@ -3044,6 +3276,16 @@ mod tests {
         m.command_list_submissions.fetch_add(5, Ordering::Relaxed);
         m.completed_gpu_submissions.fetch_add(6, Ordering::Relaxed);
         m.presented_frames.fetch_add(7, Ordering::Relaxed);
+        m.draw_calls_attempted.fetch_add(8, Ordering::Relaxed);
+        m.draw_calls_rejected.fetch_add(9, Ordering::Relaxed);
+        m.compute_dispatches_attempted
+            .fetch_add(10, Ordering::Relaxed);
+        m.compute_dispatches_rejected
+            .fetch_add(11, Ordering::Relaxed);
+        m.execute_indirect_calls.fetch_add(12, Ordering::Relaxed);
+        m.render_target_clears.fetch_add(13, Ordering::Relaxed);
+        m.cmdlist_close_errors.fetch_add(14, Ordering::Relaxed);
+        m.cmdlist_reset_errors.fetch_add(15, Ordering::Relaxed);
 
         let base = m.snapshot();
         assert_eq!(base.total_successful_psos(), 3);
@@ -3054,6 +3296,14 @@ mod tests {
         assert_eq!(base.command_list_submissions, 5);
         assert_eq!(base.completed_gpu_submissions, 6);
         assert_eq!(base.presented_frames, 7);
+        assert_eq!(base.draw_calls_attempted, 8);
+        assert_eq!(base.draw_calls_rejected, 9);
+        assert_eq!(base.compute_dispatches_attempted, 10);
+        assert_eq!(base.compute_dispatches_rejected, 11);
+        assert_eq!(base.execute_indirect_calls, 12);
+        assert_eq!(base.render_target_clears, 13);
+        assert_eq!(base.cmdlist_close_errors, 14);
+        assert_eq!(base.cmdlist_reset_errors, 15);
 
         m.successful_compute_psos.fetch_add(10, Ordering::Relaxed);
         m.successful_graphics_psos.fetch_add(20, Ordering::Relaxed);
@@ -3062,6 +3312,16 @@ mod tests {
         m.command_list_submissions.fetch_add(50, Ordering::Relaxed);
         m.completed_gpu_submissions.fetch_add(60, Ordering::Relaxed);
         m.presented_frames.fetch_add(70, Ordering::Relaxed);
+        m.draw_calls_attempted.fetch_add(80, Ordering::Relaxed);
+        m.draw_calls_rejected.fetch_add(90, Ordering::Relaxed);
+        m.compute_dispatches_attempted
+            .fetch_add(100, Ordering::Relaxed);
+        m.compute_dispatches_rejected
+            .fetch_add(110, Ordering::Relaxed);
+        m.execute_indirect_calls.fetch_add(120, Ordering::Relaxed);
+        m.render_target_clears.fetch_add(130, Ordering::Relaxed);
+        m.cmdlist_close_errors.fetch_add(140, Ordering::Relaxed);
+        m.cmdlist_reset_errors.fetch_add(150, Ordering::Relaxed);
 
         let delta = m.snapshot().saturating_sub(base);
         assert_eq!(
@@ -3074,6 +3334,14 @@ mod tests {
                 command_list_submissions: 50,
                 completed_gpu_submissions: 60,
                 presented_frames: 70,
+                draw_calls_attempted: 80,
+                draw_calls_rejected: 90,
+                compute_dispatches_attempted: 100,
+                compute_dispatches_rejected: 110,
+                execute_indirect_calls: 120,
+                render_target_clears: 130,
+                cmdlist_close_errors: 140,
+                cmdlist_reset_errors: 150,
             }
         );
         assert_eq!(delta.total_successful_psos(), 30);
@@ -3086,6 +3354,62 @@ mod tests {
 
         m.reset();
         assert_eq!(m.snapshot(), GpuExecutionMilestonesSnapshot::default());
+    }
+
+    #[test]
+    fn cmdlist_telemetry_trace_formatters_and_disabled_emitters() {
+        let draw_line = format_cmdlist_draw_rejected_trace("DrawInstanced", "closed");
+        assert_eq!(
+            draw_line,
+            "[nyxia-d3d12] cmdlist_draw_rejected kind=DrawInstanced reason=closed"
+        );
+        assert_eq!(
+            format_cmdlist_draw_rejected_trace("DrawIndexedInstanced", "null_this"),
+            "[nyxia-d3d12] cmdlist_draw_rejected kind=DrawIndexedInstanced reason=null_this"
+        );
+        assert_eq!(
+            format_cmdlist_dispatch_rejected_trace("ensure_segment_failed"),
+            "[nyxia-d3d12] cmdlist_dispatch_rejected reason=ensure_segment_failed"
+        );
+        assert_eq!(
+            format_cmdlist_execute_indirect_trace(4, true),
+            "[nyxia-d3d12] cmdlist_execute_indirect max_command_count=4 has_count_buffer=true"
+        );
+        assert_eq!(
+            format_cmdlist_lifecycle_error_trace("Close", "already_closed"),
+            "[nyxia-d3d12] cmdlist_lifecycle_error op=Close reason=already_closed"
+        );
+        assert_eq!(
+            format_cmdlist_lifecycle_error_trace("Reset", "begin_failed"),
+            "[nyxia-d3d12] cmdlist_lifecycle_error op=Reset reason=begin_failed"
+        );
+        assert_eq!(
+            format_cmdlist_rt_event_trace("OMSetRenderTargets", 2, true),
+            "[nyxia-d3d12] cmdlist_rt_event op=OMSetRenderTargets count=2 has_dsv=true"
+        );
+        assert_eq!(
+            format_cmdlist_rt_event_trace("ClearRenderTargetView", 1, false),
+            "[nyxia-d3d12] cmdlist_rt_event op=ClearRenderTargetView count=1 has_dsv=false"
+        );
+
+        for line in [
+            draw_line,
+            format_cmdlist_dispatch_rejected_trace("closed"),
+            format_cmdlist_execute_indirect_trace(1, false),
+            format_cmdlist_lifecycle_error_trace("Close", "null_this"),
+            format_cmdlist_rt_event_trace("ClearRenderTargetView", 1, false),
+        ] {
+            assert!(!line.contains("0x"), "unexpected address token: {line}");
+            assert!(!line.contains('\\'), "unexpected path separator: {line}");
+            assert!(!line.contains('/'), "unexpected path separator: {line}");
+        }
+
+        // Emitters are safe no-ops when tracing is disabled.
+        trace_cmdlist_draw_rejected("DrawInstanced", "closed");
+        trace_cmdlist_dispatch_rejected("closed");
+        trace_cmdlist_execute_indirect(2, true);
+        trace_cmdlist_lifecycle_error("Close", "already_closed");
+        trace_cmdlist_rt_event("OMSetRenderTargets", 1, false);
     }
 
     #[test]
