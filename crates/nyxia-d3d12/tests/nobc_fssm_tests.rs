@@ -439,7 +439,7 @@ fn scanner_preserves_stripped_nobc_and_reports_fssm_telemetry() {
     assert_eq!(sum.nobc_fssm.failure_reasons.len(), 1);
     assert_eq!(
         sum.nobc_fssm.failure_reasons[0].reason,
-        "NOBC FSSM user SGPR binding layout unavailable"
+        "NOBC FSSM user SGPR binding layout unavailable: missing user-data table"
     );
     assert_eq!(sum.nobc_fssm.failure_reasons[0].unique, 1);
     assert_eq!(sum.nobc_fssm.failure_reasons[0].total, 1);
@@ -710,7 +710,9 @@ fn compile_fails_closed_on_stage_mismatch_compute_and_unmapped_inputs() {
     assert!(
         matches!(
             err,
-            ShaderBridgeError::Unsupported("NOBC FSSM user SGPR binding layout unavailable")
+            ShaderBridgeError::Unsupported(
+                "NOBC FSSM user SGPR binding layout unavailable: missing user-data table"
+            )
         ),
         "unexpected error for s_addk_i32: {err:?}"
     );
@@ -1021,7 +1023,9 @@ fn prim_mask_m0_exception_fails_closed_when_reused_or_non_vintrp_or_non_fragment
     assert!(
         matches!(
             err,
-            ShaderBridgeError::Unsupported("NOBC FSSM user SGPR binding layout unavailable")
+            ShaderBridgeError::Unsupported(
+                "NOBC FSSM user SGPR binding layout unavailable: missing user-data table"
+            )
         ),
         "unexpected error for reused s10: {err:?}"
     );
@@ -1067,7 +1071,9 @@ fn prim_mask_m0_exception_fails_closed_when_reused_or_non_vintrp_or_non_fragment
     assert!(
         matches!(
             err,
-            ShaderBridgeError::Unsupported("NOBC FSSM user SGPR binding layout unavailable")
+            ShaderBridgeError::Unsupported(
+                "NOBC FSSM user SGPR binding layout unavailable: missing user-data table"
+            )
         ),
         "unexpected error for VS s_mov_b32 m0, s10: {err:?}"
     );
@@ -1330,7 +1336,7 @@ fn fssm_user_data_table_fails_closed_on_missing_partial_malformed_and_mismatched
     assert!(matches!(
         compile_nobc_fssm_to_spirv(&no_tbl_container, &no_tbl_dxil, ShaderStage::Vertex, None),
         Err(ShaderBridgeError::Unsupported(
-            "NOBC FSSM user SGPR binding layout unavailable"
+            "NOBC FSSM user SGPR binding layout unavailable: missing user-data table"
         ))
     ));
 
@@ -1355,7 +1361,7 @@ fn fssm_user_data_table_fails_closed_on_missing_partial_malformed_and_mismatched
     assert!(matches!(
         compile_nobc_fssm_to_spirv(&partial_container, &partial_dxil, ShaderStage::Vertex, None),
         Err(ShaderBridgeError::Unsupported(
-            "NOBC FSSM user SGPR binding layout unavailable"
+            "NOBC FSSM user SGPR binding layout unavailable: uncovered SGPR read"
         ))
     ));
 
@@ -1436,23 +1442,41 @@ fn fssm_user_data_table_fails_closed_on_missing_partial_malformed_and_mismatched
             Some(&empty_rs),
         ),
         Err(ShaderBridgeError::Unsupported(
-            "NOBC FSSM user SGPR binding layout unavailable"
+            "NOBC FSSM user SGPR binding layout unavailable: param_index out of bounds"
         ))
     ));
 
-    let mismatched_rs = NyrsRootSignature {
+    // Non-zero root_dword_offset on ResourceHeap -> unsupported parameter entry shape.
+    let nonzero_heap_entry = FssmUserDataEntry {
+        param_index: 0,
+        dword_count: 2,
+        root_dword_offset: 1,
+        sgpr_start: 8,
+        flags: 0,
+    };
+    let nonzero_heap_dxil = wrap_fssm_in_nobc_dxil(
+        1,
+        &build_fssm_image_with_user_data(&isa, 4, None, None, &[nonzero_heap_entry]),
+    );
+    let nonzero_heap_dxbc = build_dxbc_container(&[
+        (b"ISG1", &vs_isg),
+        (b"OSG1", &vs_osg),
+        (b"DXIL", &nonzero_heap_dxil),
+    ]);
+    let nonzero_heap_container = parse_dxbc_container(&nonzero_heap_dxbc).unwrap();
+    let heap_rs = NyrsRootSignature {
         parameters: vec![RootParamMeta::ResourceHeap],
         static_samplers: Vec::new(),
     };
     assert!(matches!(
         compile_nobc_fssm_to_spirv(
-            &valid_container,
-            &valid_dxil,
+            &nonzero_heap_container,
+            &nonzero_heap_dxil,
             ShaderStage::Vertex,
-            Some(&mismatched_rs),
+            Some(&heap_rs),
         ),
         Err(ShaderBridgeError::Unsupported(
-            "NOBC FSSM user SGPR binding layout unavailable"
+            "NOBC FSSM user SGPR binding layout unavailable: unsupported parameter entry shape"
         ))
     ));
 
@@ -1472,7 +1496,7 @@ fn fssm_user_data_table_fails_closed_on_missing_partial_malformed_and_mismatched
             Some(&short_const_rs),
         ),
         Err(ShaderBridgeError::Unsupported(
-            "NOBC FSSM user SGPR binding layout unavailable"
+            "NOBC FSSM user SGPR binding layout unavailable: unsupported parameter entry shape"
         ))
     ));
 
@@ -1508,7 +1532,7 @@ fn fssm_user_data_table_fails_closed_on_missing_partial_malformed_and_mismatched
             Some(&srv_rs),
         ),
         Err(ShaderBridgeError::Unsupported(
-            "NOBC FSSM user SGPR binding layout unavailable"
+            "NOBC FSSM user SGPR binding layout unavailable: unsupported parameter entry shape"
         ))
     ));
 }
@@ -1871,7 +1895,7 @@ fn zero_sgpr_ps_emits_root_block_matching_root_signature_and_keeps_offline_minim
             Some(&zero_const_rs),
         ),
         Err(ShaderBridgeError::Unsupported(
-            "NOBC FSSM user SGPR binding layout unavailable"
+            "NOBC FSSM user SGPR binding layout unavailable: empty root constants"
         ))
     ));
     let empty_table_rs = NyrsRootSignature {
@@ -1890,7 +1914,7 @@ fn zero_sgpr_ps_emits_root_block_matching_root_signature_and_keeps_offline_minim
             Some(&empty_table_rs),
         ),
         Err(ShaderBridgeError::Unsupported(
-            "NOBC FSSM user SGPR binding layout unavailable"
+            "NOBC FSSM user SGPR binding layout unavailable: empty descriptor table"
         ))
     ));
 }
@@ -2338,5 +2362,422 @@ fn create_graphics_pipeline_state_pairs_sgpr_vs_and_zero_sgpr_ps_with_shared_roo
         ((*pso_vtbl).release)(pso_ptr);
         let rs_vtbl = *(rs_ptr as *const *const IUnknownVtbl);
         ((*rs_vtbl).release)(rs_ptr);
+    }
+}
+
+const fn s_load_dword(sdata: u32, sbase: u32, offset: u32) -> [u32; 2] {
+    [
+        0xF400_0000 | (sdata << 6) | (sbase >> 1),
+        (125u32 << 25) | (offset & 0x001F_FFFF),
+    ]
+}
+
+fn read_single_sgpr_ps_isa(src_sgpr: u32) -> Vec<u32> {
+    let mut words = vec![
+        s_mov_b32(src_sgpr + 1, 0x80), // high dword = 0 for 32-bit pointer form
+    ];
+    words.extend_from_slice(&s_load_dword(0, src_sgpr, 0));
+    words.push(vop1(1, 0, 0)); // v_mov_b32 v0, s0
+    words.push(vop1(1, 1, 0xF2)); // v_mov_b32 v1, 1.0
+    words.extend_from_slice(&exp_inst(0, 0xF, 0, 1, 1, 1, false, true, false));
+    words.push(S_ENDPGM);
+    words.push(S_CODE_END);
+    words
+}
+
+fn read_pair_sgpr_ps_isa(src_sgpr: u32) -> Vec<u32> {
+    let mut words = Vec::new();
+    words.extend_from_slice(&s_load_dword(0, src_sgpr, 0));
+    words.push(vop1(1, 0, 0)); // v_mov_b32 v0, s0
+    words.push(vop1(1, 1, 0xF2)); // v_mov_b32 v1, 1.0
+    words.extend_from_slice(&exp_inst(0, 0xF, 0, 1, 1, 1, false, true, false));
+    words.push(S_ENDPGM);
+    words.push(S_CODE_END);
+    words
+}
+
+/// Extract sorted, deduplicated member indices passed as the first index of
+/// any `OpAccessChain` whose base is a `PushConstant` `OpVariable`.
+fn extract_push_constant_member_indices(words: &[u32]) -> Vec<u32> {
+    use std::collections::{BTreeSet, HashMap, HashSet};
+
+    const OP_TYPE_INT: u16 = 21;
+    const OP_CONSTANT: u16 = 43;
+    const OP_VARIABLE: u16 = 59;
+    const OP_ACCESS_CHAIN: u16 = 65;
+    const SC_PUSH_CONSTANT: u32 = 9;
+
+    let mut int32_types = HashSet::new();
+    let mut int32_consts = HashMap::new();
+    let mut push_vars = HashSet::new();
+    let mut member_indices = BTreeSet::new();
+
+    let mut i = 5usize;
+    while i < words.len() {
+        let word = words[i];
+        let wc = (word >> 16) as usize;
+        let op = (word & 0xFFFF) as u16;
+        assert!(
+            wc >= 1 && i + wc <= words.len(),
+            "malformed SPIR-V word count"
+        );
+        let ops = &words[i + 1..i + wc];
+        match op {
+            OP_TYPE_INT if ops.len() >= 3 && ops[1] == 32 => {
+                int32_types.insert(ops[0]);
+            }
+            OP_CONSTANT if ops.len() >= 3 && int32_types.contains(&ops[0]) => {
+                int32_consts.insert(ops[1], ops[2]);
+            }
+            OP_VARIABLE if ops.len() >= 3 && ops[2] == SC_PUSH_CONSTANT => {
+                push_vars.insert(ops[1]);
+            }
+            OP_ACCESS_CHAIN if ops.len() >= 4 && push_vars.contains(&ops[2]) => {
+                if let Some(&member_idx) = int32_consts.get(&ops[3]) {
+                    member_indices.insert(member_idx);
+                }
+            }
+            _ => {}
+        }
+        i += wc;
+    }
+
+    member_indices.into_iter().collect()
+}
+
+#[test]
+fn table_and_heap_user_data_bindings_compile_and_validate() {
+    let ps_isg = build_sig1_chunk(&[("TEXCOORD", 0, 0, 3, 0, 0xF)]);
+    let ps_osg = build_sig1_chunk(&[("SV_Target", 0, 0, 3, 0, 0xF)]);
+
+    let table_rs = NyrsRootSignature {
+        parameters: vec![RootParamMeta::Table {
+            shader_register: 0,
+            register_space: 0,
+            ranges: vec![
+                TableRange::new(DescriptorKind::ShaderResourceView, 4),
+                TableRange::new(DescriptorKind::UnorderedAccessView, 2),
+            ],
+        }],
+        static_samplers: Vec::new(),
+    };
+    let expected_table_layout = vec![vec![
+        (0, PushMemberKind::UVec2), // range 0
+        (8, PushMemberKind::UVec2), // range 1
+    ]];
+
+    // 1. Table 1-SGPR TablePtr32 (range 0 @ offset 0, range 1 @ offset 2).
+    let mut ptr32_modules = Vec::new();
+    for (range, offset) in [(0u32, 0u32), (1u32, 2u32)] {
+        let entry = FssmUserDataEntry {
+            param_index: 0,
+            dword_count: 1,
+            root_dword_offset: offset,
+            sgpr_start: 8,
+            flags: 0,
+        };
+        let dxil = wrap_fssm_in_nobc_dxil(
+            0,
+            &build_fssm_image_with_user_data(&read_single_sgpr_ps_isa(8), 4, None, None, &[entry]),
+        );
+        let dxbc =
+            build_dxbc_container(&[(b"ISG1", &ps_isg), (b"OSG1", &ps_osg), (b"DXIL", &dxil)]);
+        let container = parse_dxbc_container(&dxbc).unwrap();
+        let spv =
+            compile_nobc_fssm_to_spirv(&container, &dxil, ShaderStage::Fragment, Some(&table_rs))
+                .unwrap_or_else(|e| panic!("TablePtr32 range {range} failed: {e:?}"));
+        assert_eq!(spv[0], SPIRV_MAGIC);
+        assert_eq!(
+            validate_with_spirv_val(&spv),
+            None,
+            "TablePtr32 range {range} spirv-val"
+        );
+        assert_eq!(extract_push_constant_blocks(&spv), expected_table_layout);
+        assert_eq!(
+            extract_push_constant_member_indices(&spv),
+            vec![range],
+            "TablePtr32 range {range} should access push-constant member {range}"
+        );
+        ptr32_modules.push(spv);
+    }
+    assert_ne!(
+        ptr32_modules[0], ptr32_modules[1],
+        "TablePtr32 range 0 and range 1 should emit distinct SPIR-V modules"
+    );
+
+    // 2. Table 2-SGPR TableLo/TableHi (range 0 @ offset 0, range 1 @ offset 2).
+    let mut lohi_modules = Vec::new();
+    for (range, offset) in [(0u32, 0u32), (1u32, 2u32)] {
+        let entry = FssmUserDataEntry {
+            param_index: 0,
+            dword_count: 2,
+            root_dword_offset: offset,
+            sgpr_start: 8,
+            flags: 0,
+        };
+        let dxil = wrap_fssm_in_nobc_dxil(
+            0,
+            &build_fssm_image_with_user_data(&read_pair_sgpr_ps_isa(8), 4, None, None, &[entry]),
+        );
+        let dxbc =
+            build_dxbc_container(&[(b"ISG1", &ps_isg), (b"OSG1", &ps_osg), (b"DXIL", &dxil)]);
+        let container = parse_dxbc_container(&dxbc).unwrap();
+        let spv =
+            compile_nobc_fssm_to_spirv(&container, &dxil, ShaderStage::Fragment, Some(&table_rs))
+                .unwrap_or_else(|e| panic!("TableLo/Hi range {range} failed: {e:?}"));
+        assert_eq!(spv[0], SPIRV_MAGIC);
+        assert_eq!(
+            validate_with_spirv_val(&spv),
+            None,
+            "TableLo/Hi range {range} spirv-val"
+        );
+        assert_eq!(extract_push_constant_blocks(&spv), expected_table_layout);
+        assert_eq!(
+            extract_push_constant_member_indices(&spv),
+            vec![range],
+            "TableLo/Hi range {range} should access push-constant member {range}"
+        );
+        lohi_modules.push(spv);
+    }
+    assert_ne!(
+        lohi_modules[0], lohi_modules[1],
+        "TableLo/Hi range 0 and range 1 should emit distinct SPIR-V modules"
+    );
+
+    // 3. ResourceHeap & SamplerHeap: 1-SGPR Ptr32 and 2-SGPR Lo/Hi.
+    for (label, param) in [
+        ("ResourceHeap", RootParamMeta::ResourceHeap),
+        ("SamplerHeap", RootParamMeta::SamplerHeap),
+    ] {
+        let heap_rs = NyrsRootSignature {
+            parameters: vec![param],
+            static_samplers: Vec::new(),
+        };
+        let expected_heap_layout = vec![vec![(0, PushMemberKind::UVec4)]];
+
+        let entry_ptr32 = FssmUserDataEntry {
+            param_index: 0,
+            dword_count: 1,
+            root_dword_offset: 0,
+            sgpr_start: 8,
+            flags: 0,
+        };
+        let dxil_32 = wrap_fssm_in_nobc_dxil(
+            0,
+            &build_fssm_image_with_user_data(
+                &read_single_sgpr_ps_isa(8),
+                4,
+                None,
+                None,
+                &[entry_ptr32],
+            ),
+        );
+        let dxbc_32 =
+            build_dxbc_container(&[(b"ISG1", &ps_isg), (b"OSG1", &ps_osg), (b"DXIL", &dxil_32)]);
+        let container_32 = parse_dxbc_container(&dxbc_32).unwrap();
+        let spv_32 = compile_nobc_fssm_to_spirv(
+            &container_32,
+            &dxil_32,
+            ShaderStage::Fragment,
+            Some(&heap_rs),
+        )
+        .unwrap_or_else(|e| panic!("{label} Ptr32 failed: {e:?}"));
+        assert_eq!(spv_32[0], SPIRV_MAGIC);
+        assert_eq!(
+            validate_with_spirv_val(&spv_32),
+            None,
+            "{label} Ptr32 spirv-val"
+        );
+        assert_eq!(extract_push_constant_blocks(&spv_32), expected_heap_layout);
+
+        let entry_64 = FssmUserDataEntry {
+            param_index: 0,
+            dword_count: 2,
+            root_dword_offset: 0,
+            sgpr_start: 8,
+            flags: 0,
+        };
+        let dxil_64 = wrap_fssm_in_nobc_dxil(
+            0,
+            &build_fssm_image_with_user_data(&read_pair_sgpr_ps_isa(8), 4, None, None, &[entry_64]),
+        );
+        let dxbc_64 =
+            build_dxbc_container(&[(b"ISG1", &ps_isg), (b"OSG1", &ps_osg), (b"DXIL", &dxil_64)]);
+        let container_64 = parse_dxbc_container(&dxbc_64).unwrap();
+        let spv_64 = compile_nobc_fssm_to_spirv(
+            &container_64,
+            &dxil_64,
+            ShaderStage::Fragment,
+            Some(&heap_rs),
+        )
+        .unwrap_or_else(|e| panic!("{label} Lo/Hi failed: {e:?}"));
+        assert_eq!(spv_64[0], SPIRV_MAGIC);
+        assert_eq!(
+            validate_with_spirv_val(&spv_64),
+            None,
+            "{label} Lo/Hi spirv-val"
+        );
+        assert_eq!(extract_push_constant_blocks(&spv_64), expected_heap_layout);
+    }
+}
+
+#[test]
+fn table_and_heap_reject_invalid_user_data_shapes_with_specific_diagnostics() {
+    let ps_isg = build_sig1_chunk(&[("TEXCOORD", 0, 0, 3, 0, 0xF)]);
+    let ps_osg = build_sig1_chunk(&[("SV_Target", 0, 0, 3, 0, 0xF)]);
+
+    let table_rs = NyrsRootSignature {
+        parameters: vec![RootParamMeta::Table {
+            shader_register: 0,
+            register_space: 0,
+            ranges: vec![
+                TableRange::new(DescriptorKind::ShaderResourceView, 4),
+                TableRange::new(DescriptorKind::UnorderedAccessView, 2),
+            ],
+        }],
+        static_samplers: Vec::new(),
+    };
+
+    let bad_table_cases = [
+        (
+            "TablePtr32 odd root_dword_offset",
+            read_single_sgpr_ps_isa(8),
+            FssmUserDataEntry {
+                param_index: 0,
+                dword_count: 1,
+                root_dword_offset: 1,
+                sgpr_start: 8,
+                flags: 0,
+            },
+        ),
+        (
+            "TablePtr32 range out of bounds",
+            read_single_sgpr_ps_isa(8),
+            FssmUserDataEntry {
+                param_index: 0,
+                dword_count: 1,
+                root_dword_offset: 4,
+                sgpr_start: 8,
+                flags: 0,
+            },
+        ),
+        (
+            "TableLo/Hi odd root_dword_offset",
+            read_pair_sgpr_ps_isa(8),
+            FssmUserDataEntry {
+                param_index: 0,
+                dword_count: 2,
+                root_dword_offset: 1,
+                sgpr_start: 8,
+                flags: 0,
+            },
+        ),
+        (
+            "TableLo/Hi range out of bounds",
+            read_pair_sgpr_ps_isa(8),
+            FssmUserDataEntry {
+                param_index: 0,
+                dword_count: 2,
+                root_dword_offset: 4,
+                sgpr_start: 8,
+                flags: 0,
+            },
+        ),
+        (
+            "Table unsupported dword_count 4",
+            read_single_sgpr_ps_isa(8),
+            FssmUserDataEntry {
+                param_index: 0,
+                dword_count: 4,
+                root_dword_offset: 0,
+                sgpr_start: 8,
+                flags: 0,
+            },
+        ),
+    ];
+
+    for (label, isa, entry) in bad_table_cases {
+        let dxil = wrap_fssm_in_nobc_dxil(
+            0,
+            &build_fssm_image_with_user_data(&isa, 4, None, None, &[entry]),
+        );
+        let dxbc =
+            build_dxbc_container(&[(b"ISG1", &ps_isg), (b"OSG1", &ps_osg), (b"DXIL", &dxil)]);
+        let container = parse_dxbc_container(&dxbc).unwrap();
+        let err =
+            compile_nobc_fssm_to_spirv(&container, &dxil, ShaderStage::Fragment, Some(&table_rs))
+                .expect_err(label);
+        assert!(
+            matches!(
+                err,
+                ShaderBridgeError::Unsupported(
+                    "NOBC FSSM user SGPR binding layout unavailable: unsupported parameter entry shape"
+                )
+            ),
+            "{label}: unexpected error {err:?}"
+        );
+    }
+
+    for (label, param) in [
+        ("ResourceHeap", RootParamMeta::ResourceHeap),
+        ("SamplerHeap", RootParamMeta::SamplerHeap),
+    ] {
+        let heap_rs = NyrsRootSignature {
+            parameters: vec![param],
+            static_samplers: Vec::new(),
+        };
+        let bad_heap_cases = [
+            (
+                "nonzero offset",
+                FssmUserDataEntry {
+                    param_index: 0,
+                    dword_count: 1,
+                    root_dword_offset: 1,
+                    sgpr_start: 8,
+                    flags: 0,
+                },
+            ),
+            (
+                "dword_count 4",
+                FssmUserDataEntry {
+                    param_index: 0,
+                    dword_count: 4,
+                    root_dword_offset: 0,
+                    sgpr_start: 8,
+                    flags: 0,
+                },
+            ),
+        ];
+        for (case, entry) in bad_heap_cases {
+            let dxil = wrap_fssm_in_nobc_dxil(
+                0,
+                &build_fssm_image_with_user_data(
+                    &read_single_sgpr_ps_isa(8),
+                    4,
+                    None,
+                    None,
+                    &[entry],
+                ),
+            );
+            let dxbc =
+                build_dxbc_container(&[(b"ISG1", &ps_isg), (b"OSG1", &ps_osg), (b"DXIL", &dxil)]);
+            let container = parse_dxbc_container(&dxbc).unwrap();
+            let err = compile_nobc_fssm_to_spirv(
+                &container,
+                &dxil,
+                ShaderStage::Fragment,
+                Some(&heap_rs),
+            )
+            .expect_err(&format!("{label} {case}"));
+            assert!(
+                matches!(
+                    err,
+                    ShaderBridgeError::Unsupported(
+                        "NOBC FSSM user SGPR binding layout unavailable: unsupported parameter entry shape"
+                    )
+                ),
+                "{label} {case}: unexpected error {err:?}"
+            );
+        }
     }
 }
