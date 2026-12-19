@@ -1708,7 +1708,7 @@ fn alloca_malformed_and_unsupported_records() {
         let bad_ty = match selector {
             0 => m.ty_i1(),
             1 => m.ty_i8(),
-            2 => m.ty_i64(),
+            2 => m.ty_i16(),
             3 => m.ty_half(),
             4 => m.ty_f64(),
             5 => m.ty_struct(vec![i32_ty]),
