@@ -1732,29 +1732,42 @@ fn has_fssm_table1_layout(
     code_end: usize,
     user_data_off: u32,
     t1_cnt: u32,
-) -> Option<(usize, usize)> {
+) -> Result<Option<(usize, usize)>, ShaderBridgeError> {
     if t1_cnt == 0 {
-        return None;
+        return Ok(None);
     }
-    let cnt = t1_cnt as usize;
-    if cnt > MAX_FSSM_TABLE1_ENTRIES {
-        return None;
-    }
-    let t1_bytes = cnt.checked_mul(FSSM_USER_DATA_ENTRY_BYTES)?;
-    let t1_base = code_end.checked_add(FSSM_TABLE1_CODE_END_BYTES)?;
-    let t1_end = t1_base.checked_add(t1_bytes)?;
-    if t1_end > raw.len() {
-        return None;
+    let Some(t1_base) = code_end.checked_add(FSSM_TABLE1_CODE_END_BYTES) else {
+        return Ok(None);
+    };
+    if t1_base > raw.len() {
+        return Ok(None);
     }
     let has_code_end_pad = (0..4).all(|i| read_u32_le(raw, code_end + i * 4) == S_CODE_END);
     if !has_code_end_pad {
-        return None;
+        return Ok(None);
     }
-    let body_t2_off = code_end.checked_add(t1_bytes)?;
+    let cnt = t1_cnt as usize;
+    if cnt > MAX_FSSM_TABLE1_ENTRIES {
+        return Err(ShaderBridgeError::Malformed(
+            "FSSM Table 1 entry count exceeds cap",
+        ));
+    }
+    let t1_bytes = cnt
+        .checked_mul(FSSM_USER_DATA_ENTRY_BYTES)
+        .ok_or(ShaderBridgeError::Malformed("FSSM Table 1 size overflow"))?;
+    let body_t2_off = code_end
+        .checked_add(t1_bytes)
+        .ok_or(ShaderBridgeError::Malformed("FSSM Table 1 offset overflow"))?;
     if user_data_off != FSSM_NO_USER_DATA_OFFSET && (user_data_off as usize) != body_t2_off {
-        return None;
+        return Ok(None);
     }
-    Some((t1_base, cnt))
+    let t1_end = t1_base
+        .checked_add(t1_bytes)
+        .ok_or(ShaderBridgeError::Malformed("FSSM Table 1 end overflow"))?;
+    if t1_end > raw.len() {
+        return Err(ShaderBridgeError::Malformed("FSSM Table 1 out of bounds"));
+    }
+    Ok(Some((t1_base, cnt)))
 }
 
 fn parse_fssm_user_data_inner(
@@ -1770,7 +1783,7 @@ fn parse_fssm_user_data_inner(
 
     let user_data_off = read_u32_le(raw, 0xF0);
     let t1_cnt = read_u32_le(raw, FSSM_T1_COUNT_OFFSET);
-    if let Some((t1_base, cnt)) = has_fssm_table1_layout(raw, code_end, user_data_off, t1_cnt) {
+    if let Some((t1_base, cnt)) = has_fssm_table1_layout(raw, code_end, user_data_off, t1_cnt)? {
         return parse_fssm_table1(raw, t1_base, cnt).map(FssmUserDataSource::Table1);
     }
 
@@ -2477,6 +2490,22 @@ fn build_root_layout_and_bindings_table1(
                         );
                         return Err(ShaderBridgeError::Unsupported(
                             "NOBC FSSM user SGPR binding layout unavailable: empty descriptor table",
+                        ));
+                    }
+                    if ranges.len() > 1 {
+                        // In `gfx10-spv`, `TablePtr32`/`TableLo`/`TableHi` tag provenance
+                        // per `(field, range)`. Fail closed rather than silently tagging
+                        // range >= 1 descriptors as range 0.
+                        maybe_emit_fssm_sgpr_diag(
+                            diag_ctx,
+                            "multi_range_table",
+                            &[],
+                            real_sgpr_reads,
+                            &[],
+                            root_sig,
+                        );
+                        return Err(ShaderBridgeError::Unsupported(
+                            "NOBC FSSM Table 1 multi-range descriptor table unsupported",
                         ));
                     }
                     let field = param_index as usize;

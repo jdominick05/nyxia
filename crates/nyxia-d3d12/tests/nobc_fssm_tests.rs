@@ -4297,14 +4297,11 @@ fn s_load_dwordx4(sdata: u32, sbase: u32, offset: u32) -> [u32; 2] {
 fn mixed_table1_root_sig() -> NyrsRootSignature {
     NyrsRootSignature {
         parameters: vec![
-            // param 0: descriptor table with 2 ranges (Table(2))
+            // param 0: single-range descriptor table (Table(1))
             RootParamMeta::Table {
                 shader_register: 0,
                 register_space: 0,
-                ranges: vec![
-                    TableRange::new(DescriptorKind::ShaderResourceView, 4),
-                    TableRange::new(DescriptorKind::UnorderedAccessView, 2),
-                ],
+                ranges: vec![TableRange::new(DescriptorKind::ShaderResourceView, 4)],
             },
             // param 1: root constants (4 dwords)
             RootParamMeta::Constants {
@@ -4764,5 +4761,82 @@ fn table1_uncovered_sgpr_diag_includes_table1_summary() {
     assert!(
         line.contains(" t1=[t(p=0,dw=1,off=0x0,s=8),ss(2),rh(p=0,dw=1,s=11)]"),
         "missing t1 summary in diag line:\n{line}"
+    );
+}
+
+#[test]
+fn table1_rejects_multi_range_table_and_malformed_table1_bounds() {
+    let vs_osg = build_sig1_chunk(&[("SV_Position", 0, 1, 3, 0, 0xF)]);
+
+    // 1. Multi-range RootParamMeta::Table (ranges.len() == 2) fails closed rather
+    //    than silently tagging all descriptors in the table as range 0.
+    let multi_range_rs = NyrsRootSignature {
+        parameters: vec![RootParamMeta::Table {
+            shader_register: 0,
+            register_space: 0,
+            ranges: vec![
+                TableRange::new(DescriptorKind::ShaderResourceView, 4),
+                TableRange::new(DescriptorKind::UnorderedAccessView, 2),
+            ],
+        }],
+        static_samplers: Vec::new(),
+    };
+    let mut isa = vec![s_mov_b32(9, 0x80)]; // s9 = 0
+    isa.extend_from_slice(&s_load_dwordx4(12, 8, 0));
+    isa.push(vop1(1, 0, 12));
+    isa.push(vop1(1, 1, 13));
+    isa.push(vop1(1, 2, 14));
+    isa.push(vop1(1, 3, 15));
+    isa.extend_from_slice(&exp_inst(12, 0xF, 0, 1, 2, 3, false, true, false));
+    isa.push(S_ENDPGM);
+    let dxil = wrap_fssm_in_nobc_dxil(
+        1,
+        &build_fssm_image_with_table1(&isa, 3, &[[3, 0x00, 1, 0, 8]], None, None, None),
+    );
+    let dxbc = build_dxbc_container(&[(b"OSG1", &vs_osg), (b"DXIL", &dxil)]);
+    let c = parse_dxbc_container(&dxbc).unwrap();
+    let err = compile_nobc_fssm_to_spirv(&c, &dxil, ShaderStage::Vertex, Some(&multi_range_rs))
+        .expect_err("multi-range Table 1 descriptor table must fail closed");
+    assert!(
+        matches!(
+            err,
+            ShaderBridgeError::Unsupported(
+                "NOBC FSSM Table 1 multi-range descriptor table unsupported"
+            )
+        ),
+        "unexpected error for multi-range table: {err:?}"
+    );
+
+    // 2. 4x S_CODE_END signature with t1_cnt > MAX_FSSM_TABLE1_ENTRIES (128) fails
+    //    explicitly instead of falling through to legacy ud_off parsing.
+    let mut over_cap = build_fssm_image_with_table1(&[S_ENDPGM], 2, &[], None, None, None);
+    over_cap[0xF8..0xFC].copy_from_slice(&129u32.to_le_bytes());
+    let over_cap_dxil = wrap_fssm_in_nobc_dxil(1, &over_cap);
+    let err_cap = unpack_nobc_fssm(&over_cap_dxil).expect_err("t1_cnt > 128 must fail");
+    assert!(
+        matches!(
+            err_cap,
+            ShaderBridgeError::Malformed("FSSM Table 1 entry count exceeds cap")
+        ),
+        "unexpected error for over-cap t1_cnt: {err_cap:?}"
+    );
+
+    // 3. 4x S_CODE_END signature with ud_off == code_end + t1_cnt * 20 and truncated
+    //    Table 1 bytes fails explicitly instead of falling through to legacy ud_off parsing.
+    let mut trunc =
+        build_fssm_image_with_table1(&[S_ENDPGM], 2, &[[4, 0, 0, 0, 0]], None, None, None);
+    let code_end = u32::from_le_bytes(trunc[0xE8..0xEC].try_into().unwrap());
+    let t1_cnt = 2u32;
+    let ud_off = code_end + t1_cnt * 20;
+    trunc[0xF0..0xF4].copy_from_slice(&ud_off.to_le_bytes());
+    trunc[0xF8..0xFC].copy_from_slice(&t1_cnt.to_le_bytes());
+    let trunc_dxil = wrap_fssm_in_nobc_dxil(1, &trunc);
+    let err_trunc = unpack_nobc_fssm(&trunc_dxil).expect_err("truncated Table 1 must fail");
+    assert!(
+        matches!(
+            err_trunc,
+            ShaderBridgeError::Malformed("FSSM Table 1 out of bounds")
+        ),
+        "unexpected error for truncated Table 1: {err_trunc:?}"
     );
 }
