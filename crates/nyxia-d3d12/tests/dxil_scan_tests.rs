@@ -539,13 +539,29 @@ fn cfg_audit_reports_irreducible_and_multi_exit_and_multiple_functions() {
     w.unabbrev_record(4, 12, &[(0x4B5u64 << 16) | 1, 0, 0]);
     w.end_block(4, fb0);
 
-    // Function 1: irreducible CFG (entry -> bb1 | bb2; bb1 -> bb2; bb2 -> bb1)
+    // Function 1: 17-entry irreducible SCC exceeding MAX_IRRED_ENTRIES (16),
+    // which must still fail closed as `irreducible_cfg`.
     let fb1 = w.enter_subblock(4, 12, 4);
-    w.unabbrev_record(4, 1, &[3]);
+    let n_entries: u64 = 17;
+    let disp_base = 1u64;
+    let entry_base = disp_base + (n_entries - 2);
+    let exit_bb = entry_base + n_entries;
+    w.unabbrev_record(4, 1, &[exit_bb + 1]);
     // next_val = 4, val 3 has rel = 1
-    w.unabbrev_record(4, 11, &[1, 2, 1]); // bb0: brcond true, bb1, bb2
-    w.unabbrev_record(4, 11, &[2]); // bb1: br bb2
-    w.unabbrev_record(4, 11, &[1]); // bb2: br bb1
+    w.unabbrev_record(4, 11, &[entry_base, disp_base, 1]); // bb0: brcond true, E_0, D_1
+    for i in 1..n_entries - 1 {
+        let false_bb = if i + 2 == n_entries {
+            entry_base + n_entries - 1
+        } else {
+            disp_base + i
+        };
+        w.unabbrev_record(4, 11, &[entry_base + i, false_bb, 1]);
+    }
+    for i in 0..n_entries {
+        let next_e = entry_base + ((i + 1) % n_entries);
+        w.unabbrev_record(4, 11, &[next_e, exit_bb, 1]);
+    }
+    w.unabbrev_record(4, 10, &[]); // exit_bb: ret void
     w.end_block(4, fb1);
 
     // Function 2: multi-exit loop with non-dominated non-leaf exit (cannot be cloned)
