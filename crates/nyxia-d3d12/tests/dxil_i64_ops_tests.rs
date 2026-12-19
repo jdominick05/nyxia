@@ -2025,14 +2025,14 @@ fn i64_alloca_and_tgsm_scalar_and_array_load_store() {
         );
     }
 
-    // Negative: addrspace(0) private global i64 load & store refused and flagged by audit.
+    // Negative: addrspace(5) global i64 load & store refused and flagged by audit.
     {
         let mut m = ModuleBuilder::new();
         let void_ty = m.ty_void();
         let i64_ty = m.ty_i64();
         let ptr_i64 = m.ty_ptr(i64_ty);
         let void_fn = m.ty_fn(void_ty, &[]);
-        let gv = m.add_global_var(ptr_i64, 0, 0);
+        let gv = m.add_global_var(ptr_i64, 5, 0);
         let main = m.add_function(void_fn, false, Some("main"));
         let c_val = m.add_const_u64(i64_ty, 42);
         let mut mb = m.begin_body(main, 1);
@@ -2043,7 +2043,7 @@ fn i64_alloca_and_tgsm_scalar_and_array_load_store() {
 
         let dxbc = m.finish_compute();
         let err = compile_dxil_to_spirv(&dxbc, ShaderStage::Compute, None).unwrap_err();
-        expect_unsupported(err, "unsupported 64-bit integer load/store in DXIL");
+        expect_unsupported(err, "unsupported global address space in DXIL");
         let summary = audit_dxbc_summary(&dxbc);
         assert!(
             summary
