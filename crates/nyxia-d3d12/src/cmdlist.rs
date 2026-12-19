@@ -707,14 +707,21 @@ impl Drop for CommandListState {
             let pending: Vec<BufferId> = guard.scratch_buffers.drain(..).collect();
             (segs, pending, guard.closed)
         };
-        if was_closed && !pending.is_empty() {
-            let _ = self.host.wait_idle();
-        }
+        let quiesced = if was_closed && !pending.is_empty() {
+            self.host.wait_idle().is_ok()
+        } else {
+            true
+        };
         for seg in segs {
             self.host.destroy_command_list(seg.id);
         }
-        for buf_id in pending {
-            self.host.destroy_buffer(buf_id);
+        // Only destroy scratch buffers once GPU quiescence is confirmed; on `wait_idle()` failure
+        // (e.g. device loss) intentionally skip `destroy_buffer` rather than freeing potentially
+        // in-flight GPU memory.
+        if quiesced {
+            for buf_id in pending {
+                self.host.destroy_buffer(buf_id);
+            }
         }
     }
 }
@@ -924,8 +931,11 @@ unsafe extern "win64" fn cmd_reset(
     };
     if should_wait {
         // Wait for GPU quiescence before resetting/destroying scratch buffers referenced by a
-        // previously closed (and potentially submitted) command list.
-        let _ = obj.state.host.wait_idle();
+        // previously closed (and potentially submitted) command list. On failure, leave
+        // `scratch_buffers` intact and fail the reset.
+        if obj.state.host.wait_idle().is_err() {
+            return E_FAIL;
+        }
     }
     {
         let mut rec = obj

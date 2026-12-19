@@ -28,7 +28,7 @@ use gantry_host_api::{
 };
 
 use nyxia_d3d12::com::{
-    E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, GUID, HRESULT, IID_ID3D12GRAPHICS_COMMAND_LIST,
+    E_FAIL, E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, GUID, HRESULT, IID_ID3D12GRAPHICS_COMMAND_LIST,
     IID_ID3D12HEAP, IID_ID3D12RESOURCE, S_FALSE, S_OK,
 };
 use nyxia_d3d12::device::{ID3D12Device, create_device};
@@ -82,6 +82,7 @@ struct RecordingHost {
     texture_copies: Mutex<Vec<TextureCopy>>,
     rt_clears: Mutex<Vec<(TextureViewId, [f32; 4])>>,
     wait_idle_calls: AtomicU32,
+    fail_wait_idle: Mutex<Option<GpuError>>,
     lifecycle_events: Mutex<Vec<String>>,
 }
 
@@ -108,6 +109,7 @@ impl RecordingHost {
             texture_copies: Mutex::new(Vec::new()),
             rt_clears: Mutex::new(Vec::new()),
             wait_idle_calls: AtomicU32::new(0),
+            fail_wait_idle: Mutex::new(None),
             lifecycle_events: Mutex::new(Vec::new()),
         }
     }
@@ -383,6 +385,9 @@ impl HostGpu for RecordingHost {
             .lock()
             .unwrap()
             .push("wait_idle".to_string());
+        if let Some(err) = *self.fail_wait_idle.lock().unwrap() {
+            return Err(err);
+        }
         self.inner.wait_idle()
     }
     fn create_swapchain(&self, desc: &SwapchainDesc) -> GpuResult<SwapchainId> {
@@ -2139,4 +2144,68 @@ fn resolve_subresource_handles_single_sample_msaa_and_invalid_cases() {
     release_com(src_msaa);
     release_com(dst1);
     release_com(src1);
+}
+
+#[test]
+fn clear_uav_wait_idle_failure_preserves_scratch_buffers_on_reset_and_drop() {
+    let host = Arc::new(RecordingHost::new(true));
+    let dev = create_device(Arc::clone(&host) as Arc<dyn HostGpu>);
+    let dp = dev.as_void_ptr();
+    let dvt = unsafe { &*dev.vtbl };
+
+    let desc_heap = create_desc_heap(
+        &dev,
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        1,
+        D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+    );
+    let cpu = heap_cpu_start(desc_heap);
+    let gpu = heap_gpu_start(desc_heap);
+
+    let buf_desc = buffer_desc1(64, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS).prefix();
+    let buf = create_committed_res(&dev, &buf_desc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    let uav_desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        format: DXGI_FORMAT_UNKNOWN,
+        view_dimension: D3D12_UAV_DIMENSION_BUFFER,
+        first_element_or_mip: 0,
+        num_elements_or_plane: 16,
+        structure_byte_stride: 0,
+    };
+    unsafe { (dvt.create_unordered_access_view)(dp, buf, std::ptr::null_mut(), &uav_desc, cpu) };
+
+    let cl = create_cmd_list(&dev, D3D12_COMMAND_LIST_TYPE_DIRECT);
+    let cvt = unsafe { &*(*(cl as *const nyxia_d3d12::cmdlist::ID3D12GraphicsCommandList)).vtbl };
+    let val = [0xCAFE_BABEu32, 0, 0, 0];
+    unsafe {
+        (cvt.clear_unordered_access_view_uint)(cl, gpu, cpu, buf, &val, 0, std::ptr::null());
+    }
+    let staging_id = host.buffer_copies.lock().unwrap()[0].src.buffer;
+    assert_eq!(unsafe { (cvt.close)(cl) }, S_OK);
+
+    // Inject wait_idle() failure: Reset must return E_FAIL without destroying staging_id.
+    *host.fail_wait_idle.lock().unwrap() = Some(GpuError::DeviceLost);
+    host.clear_logs();
+    let waits_before = host.wait_idle_calls.load(Ordering::Relaxed);
+    assert_eq!(
+        unsafe { (cvt.reset)(cl, std::ptr::null_mut(), std::ptr::null_mut()) },
+        E_FAIL
+    );
+    assert_eq!(
+        host.wait_idle_calls.load(Ordering::Relaxed),
+        waits_before + 1
+    );
+    assert!(!host.destroyed_buffers.lock().unwrap().contains(&staging_id));
+
+    // Dropping the closed list while wait_idle() fails must also skip destroy_buffer(staging_id).
+    let waits_before_drop = host.wait_idle_calls.load(Ordering::Relaxed);
+    release_com(cl);
+    assert_eq!(
+        host.wait_idle_calls.load(Ordering::Relaxed),
+        waits_before_drop + 1
+    );
+    assert!(!host.destroyed_buffers.lock().unwrap().contains(&staging_id));
+
+    *host.fail_wait_idle.lock().unwrap() = None;
+    release_com(buf);
+    release_com(desc_heap);
 }
