@@ -939,3 +939,30 @@ fn cfg_rejects_multi_exit_and_multilevel_break() {
         ));
     }
 }
+
+#[test]
+fn cfg_rejects_shared_join_diamond_without_dominated_merge() {
+    // 0 -> {1, 4}, 1 -> {2, 3}, 2 -> 5, 3 -> 6, 4 -> {5, 6}, 5 -> 7, 6 -> 7, 7: ret
+    // Block 1 has ipdom 7 but dominates no predecessor of 7, so it must fail closed
+    // rather than synthesizing an unreachable orphan SelMerge trampoline.
+    let mut cs = SynthCs::new(8);
+    let tid = cs.thread_id();
+    let c0 = cs.cmp(tid, cs.c0, 32);
+    let c1 = cs.cmp(tid, cs.c1, 32);
+    let c2 = cs.cmp(tid, cs.c2, 32);
+    cs.br_cond(c0, 1, 4); // BB 0
+    cs.br_cond(c1, 2, 3); // BB 1
+    cs.br(5); // BB 2
+    cs.br(6); // BB 3
+    cs.br_cond(c2, 5, 6); // BB 4
+    cs.br(7); // BB 5
+    cs.br(7); // BB 6
+    cs.ret_void(); // BB 7
+
+    let err = compile_dxil_to_spirv(&cs.finish_dxbc(), ShaderStage::Compute, None)
+        .expect_err("shared-join diamond without dominated merge must fail");
+    assert!(matches!(
+        err,
+        ShaderBridgeError::UnsupportedDxil("branch without structured merge block in DXIL")
+    ));
+}

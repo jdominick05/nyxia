@@ -4856,12 +4856,12 @@ impl DxilCfg {
                             );
                             claimed_real_merges.insert(m);
                             sel_merge_node.insert(b, NodeId::Real(m));
-                            return;
+                            return Ok(());
                         }
                     } else {
                         claimed_real_merges.insert(m);
                         sel_merge_node.insert(b, NodeId::Real(m));
-                        return;
+                        return Ok(());
                     }
                 }
 
@@ -4880,6 +4880,11 @@ impl DxilCfg {
                         }
                     }
                 }
+                if redir_edges.is_empty() {
+                    return Err(ShaderBridgeError::UnsupportedDxil(
+                        "branch without structured merge block in DXIL",
+                    ));
+                }
                 let anchor = redir_edges
                     .iter()
                     .map(|&(u, _)| u)
@@ -4897,6 +4902,7 @@ impl DxilCfg {
                 for (u, v) in redir_edges {
                     edge_target.insert((u, v), NodeId::Synth(sid));
                 }
+                Ok(())
             };
 
         for &b in &rpo {
@@ -5013,7 +5019,7 @@ impl DxilCfg {
                     &mut synth_blocks,
                     &mut edge_target,
                     &mut sel_merge_node,
-                );
+                )?;
                 continue;
             }
 
@@ -5086,7 +5092,7 @@ impl DxilCfg {
                             &mut synth_blocks,
                             &mut edge_target,
                             &mut sel_merge_node,
-                        );
+                        )?;
                         continue;
                     }
 
