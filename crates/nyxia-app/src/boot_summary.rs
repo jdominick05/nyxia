@@ -40,6 +40,8 @@ pub(crate) enum BootProbeStatus {
     Exited,
     /// `--stage entry` timed out before the guest worker returned an exit code.
     Timeout,
+    /// `--stage entry` recovered from an unhandled OS exception on a guest RIP.
+    Faulted,
     /// The probe returned an error before reaching a completed terminal state.
     Error,
 }
@@ -52,6 +54,7 @@ impl BootProbeStatus {
             BootProbeStatus::InitOk => "INIT_OK",
             BootProbeStatus::Exited => "EXITED",
             BootProbeStatus::Timeout => "TIMEOUT",
+            BootProbeStatus::Faulted => "FAULTED",
             BootProbeStatus::Error => "ERROR",
         }
     }
@@ -485,6 +488,14 @@ mod tests {
                 "entry",
                 "TIMEOUT",
             ),
+            (
+                BootStage::Entry,
+                BootProbeStatus::Faulted,
+                None,
+                Some("fault_app.exe"),
+                "entry",
+                "FAULTED",
+            ),
         ];
         for (stage, status, exit_code, entry, expected_stage, expected_status) in cases {
             let summary = sample_summary(stage, status, exit_code, entry);
@@ -715,6 +726,16 @@ mod tests {
         assert_eq!(
             render_boot_probe_stdout("body", &timeout, BootVerbosity::Quiet),
             "[nyxia-boot] stage=entry status=TIMEOUT timeout_ms=5000 elapsed_ms=17\n"
+        );
+        let faulted = sample_summary(
+            BootStage::Entry,
+            BootProbeStatus::Faulted,
+            None,
+            Some("fault_app.exe"),
+        );
+        assert_eq!(
+            render_boot_probe_stdout("body", &faulted, BootVerbosity::Quiet),
+            "[nyxia-boot] stage=entry status=FAULTED timeout_ms=5000 elapsed_ms=17\n"
         );
         let map_ok = sample_summary(
             BootStage::Map,

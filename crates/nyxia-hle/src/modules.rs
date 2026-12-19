@@ -1212,11 +1212,24 @@ impl ModuleManager {
             }
         }
 
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        guard.load_order.clear();
-        guard.modules.clear();
-        guard.primary_module = None;
-        guard.combined_exports = guard.base_exports.clone();
+        self.unload_without_detach();
+    }
+
+    /// Unregister `.pdata` spans and unmap all loaded modules without invoking
+    /// `DllMain(DLL_PROCESS_DETACH)` or static TLS detach callbacks.
+    ///
+    /// Safe to call after an unhandled guest fault when no secondary guest threads remain
+    /// live: releases `self.state` before dropping module records, whose field order drops
+    /// `_seh_guard` (`RtlDeleteFunctionTable`) before `image` (`VirtualFree`).
+    pub fn unload_without_detach(&self) {
+        let drained: Vec<_> = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.load_order.clear();
+            guard.primary_module = None;
+            guard.combined_exports = guard.base_exports.clone();
+            guard.modules.drain().collect()
+        };
+        drop(drained);
     }
 }
 

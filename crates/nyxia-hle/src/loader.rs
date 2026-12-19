@@ -203,6 +203,35 @@ impl LoadedImage {
         self.page_protections.get(page_idx).copied()
     }
 
+    fn enter_entry_tls_guard(&self) -> HleResult<Option<crate::tls::GuestStaticTlsGuard>> {
+        if let Some(ctx) = crate::kernel::KernelContext::current() {
+            Ok(Some(ctx.modules().enter_guest_static_tls()?))
+        } else if let Some(tpl) = &self.static_tls_template {
+            let slot_idx = unsafe {
+                std::ptr::read_unaligned((self.base() + tpl.address_of_index_rva) as *const u32)
+            };
+            let assigned = self
+                .has_assigned_static_tls_index
+                .load(std::sync::atomic::Ordering::Acquire);
+            let min_idx = if assigned && crate::tls_bridge::slot0_bridge_available() {
+                0
+            } else {
+                crate::tls::GUEST_STATIC_TLS_BASE_INDEX
+            };
+            if slot_idx < min_idx || (slot_idx as usize) >= crate::tls::MAX_STATIC_TLS_SLOTS {
+                return Err(HleError::BoundsViolation(format!(
+                    "unassigned or out-of-range static TLS index ({slot_idx}) without active KernelContext"
+                )));
+            }
+            Ok(Some(crate::tls::GuestStaticTlsGuard::enter(&[(
+                slot_idx,
+                tpl.clone(),
+            )])?))
+        } else {
+            Ok(None)
+        }
+    }
+
     /// Execute the mapped PE32+ entry point using the Win64 calling convention
     /// (`extern "win64" fn(u64) -> u64`).
     ///
@@ -227,35 +256,38 @@ impl LoadedImage {
             ));
         }
         let ptr = self.entry_point_ptr();
-        let _tls_guard = if let Some(ctx) = crate::kernel::KernelContext::current() {
-            Some(ctx.modules().enter_guest_static_tls()?)
-        } else if let Some(tpl) = &self.static_tls_template {
-            let slot_idx = unsafe {
-                std::ptr::read_unaligned((self.base() + tpl.address_of_index_rva) as *const u32)
-            };
-            let assigned = self
-                .has_assigned_static_tls_index
-                .load(std::sync::atomic::Ordering::Acquire);
-            let min_idx = if assigned && crate::tls_bridge::slot0_bridge_available() {
-                0
-            } else {
-                crate::tls::GUEST_STATIC_TLS_BASE_INDEX
-            };
-            if slot_idx < min_idx || (slot_idx as usize) >= crate::tls::MAX_STATIC_TLS_SLOTS {
-                return Err(HleError::BoundsViolation(format!(
-                    "unassigned or out-of-range static TLS index ({slot_idx}) without active KernelContext"
-                )));
-            }
-            Some(crate::tls::GuestStaticTlsGuard::enter(&[(
-                slot_idx,
-                tpl.clone(),
-            )])?)
-        } else {
-            None
-        };
+        let _tls_guard = self.enter_entry_tls_guard()?;
         // SAFETY: caller guarantees `entry_point_ptr()` points to valid executable Win64 code.
         let entry: unsafe extern "win64" fn(u64) -> u64 = unsafe { std::mem::transmute(ptr) };
         Ok(crate::kernel::run_guest_entry(|| unsafe { entry(arg) }))
+    }
+
+    /// Execute the mapped PE32+ entry point with opt-in unhandled guest-fault recovery.
+    ///
+    /// Mirrors [`call_entry_u64`](Self::call_entry_u64), except it runs inside
+    /// [`crate::kernel::run_guest_entry_catching_faults`] so unhandled continuable OS
+    /// exceptions on guest RIPs recover cleanly back to the landing pad with host TLS
+    /// restored.
+    ///
+    /// # Safety
+    ///
+    /// Same preconditions as [`call_entry_u64`](Self::call_entry_u64).
+    pub unsafe fn call_entry_u64_catching_faults(
+        &self,
+        arg: u64,
+    ) -> HleResult<crate::kernel::GuestEntryOutcome> {
+        if self.entry_point_rva() == 0 {
+            return Err(HleError::InvalidPe(
+                "image has no entry point (RVA 0)".into(),
+            ));
+        }
+        let ptr = self.entry_point_ptr();
+        let _tls_guard = self.enter_entry_tls_guard()?;
+        // SAFETY: caller guarantees `entry_point_ptr()` points to valid executable Win64 code.
+        let entry: unsafe extern "win64" fn(u64) -> u64 = unsafe { std::mem::transmute(ptr) };
+        Ok(crate::kernel::run_guest_entry_catching_faults(|| unsafe {
+            entry(arg)
+        }))
     }
 
     /// Execute a mapped DLL's `DllMain(hinstDLL, fdwReason, lpvReserved)` entry point.

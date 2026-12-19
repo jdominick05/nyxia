@@ -57,9 +57,10 @@ pub use handles::{
 };
 pub use heap::{HEAP_ALIGNMENT, HEAP_ZERO_MEMORY, HeapManager};
 pub use kernel::{
-    KernelContext, KernelGuard, UnhandledExceptionFilterState, VirtualAllocationInfo,
-    XInputCapabilities, XInputGamepad, XInputState, XInputVibration,
-    active_unhandled_exception_filter_state, register_kernel_exports, translate_guest_path,
+    GuestEntryOutcome, KernelContext, KernelGuard, UnhandledExceptionFilterState,
+    VirtualAllocationInfo, XInputCapabilities, XInputGamepad, XInputState, XInputVibration,
+    active_unhandled_exception_filter_state, register_kernel_exports,
+    run_guest_entry_catching_faults, translate_guest_path,
 };
 pub use loader::{LoadOptions, LoadedImage, PeLoader};
 pub use media::register_media_exports;

@@ -27,6 +27,7 @@ mod placement;
 pub mod queue;
 pub mod resource;
 pub mod root_sig;
+pub mod session_host;
 pub mod shader;
 pub mod shader_cache;
 pub mod trace;
@@ -49,6 +50,7 @@ pub use exports::{
     win64_d3d12_serialize_root_signature, win64_d3d12_serialize_versioned_root_signature,
     win64_d3d12_xbox_create_device,
 };
+pub use session_host::SessionHostGpu;
 pub use shader::{
     NYXS_MAGIC, NYXS_VERSION, NyxsExport, NyxsExportTarget, NyxsInput, NyxsInputKind,
     NyxsRootShape, NyxsSgprBinding, NyxsShaderPackage, SPIRV_MAGIC, ShaderBridgeError, ShaderCache,

@@ -774,6 +774,35 @@ struct GuestJumpBuf {
     mxcsr: u32,
 }
 
+const _: () = {
+    assert!(std::mem::offset_of!(GuestJumpBuf, rbx) == 0);
+    assert!(std::mem::offset_of!(GuestJumpBuf, rbp) == 8);
+    assert!(std::mem::offset_of!(GuestJumpBuf, rdi) == 16);
+    assert!(std::mem::offset_of!(GuestJumpBuf, rsi) == 24);
+    assert!(std::mem::offset_of!(GuestJumpBuf, r12) == 32);
+    assert!(std::mem::offset_of!(GuestJumpBuf, r13) == 40);
+    assert!(std::mem::offset_of!(GuestJumpBuf, r14) == 48);
+    assert!(std::mem::offset_of!(GuestJumpBuf, r15) == 56);
+    assert!(std::mem::offset_of!(GuestJumpBuf, rsp) == 64);
+    assert!(std::mem::offset_of!(GuestJumpBuf, rip) == 72);
+    assert!(std::mem::offset_of!(GuestJumpBuf, xmm) == 80);
+    assert!(std::mem::offset_of!(GuestJumpBuf, mxcsr) == 240);
+};
+
+/// Outcome of executing a guest entry point with opt-in unhandled-fault recovery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuestEntryOutcome {
+    /// Guest returned normally or exited via `ExitProcess`.
+    Exited(u64),
+    /// Guest hit an unhandled OS exception on a guest RIP and recovered to the landing pad.
+    Faulted {
+        /// OS exception code (e.g. `EXCEPTION_BREAKPOINT` or `EXCEPTION_ACCESS_VIOLATION`).
+        exception_code: u32,
+        /// Faulting instruction pointer (`CONTEXT.Rip`).
+        rip: usize,
+    },
+}
+
 #[cfg(target_arch = "x86_64")]
 macro_rules! define_guest_jump_asm {
     ($setjmp:literal, $longjmp:literal) => {
@@ -853,21 +882,36 @@ thread_local! {
     static GUEST_EXIT_ENV: std::cell::Cell<*mut GuestJumpBuf> =
         const { std::cell::Cell::new(std::ptr::null_mut()) };
     static GUEST_EXIT_CODE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    static GUEST_FAULT_RECOVERY_ARMED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static GUEST_FAULT_INFO: std::cell::Cell<Option<(u32, usize)>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// Run a guest entry closure inside an `ExitProcess` non-unwinding landing pad.
+///
+/// Clears (and restores on exit) any enclosing opt-in unhandled-fault recovery scope
+/// so nested `run_guest_entry` calls (for example `DllMain` invoked during a dynamic
+/// `LoadLibrary`) never mis-recover into the inner landing pad as an `ExitProcess`.
 pub fn run_guest_entry<F: FnOnce() -> u64>(f: F) -> u64 {
     #[cfg(target_arch = "x86_64")]
     {
-        struct ResetGuard(*mut GuestJumpBuf);
+        struct ResetGuard {
+            prev_env: *mut GuestJumpBuf,
+            prev_armed: bool,
+        }
         impl Drop for ResetGuard {
             fn drop(&mut self) {
-                GUEST_EXIT_ENV.with(|c| c.set(self.0));
+                GUEST_EXIT_ENV.with(|c| c.set(self.prev_env));
+                GUEST_FAULT_RECOVERY_ARMED.with(|c| c.set(self.prev_armed));
             }
         }
         let mut buf = GuestJumpBuf::default();
-        let prev = GUEST_EXIT_ENV.with(|c| c.replace(&mut buf as *mut GuestJumpBuf));
-        let _guard = ResetGuard(prev);
+        let prev_env = GUEST_EXIT_ENV.with(|c| c.replace(&mut buf as *mut GuestJumpBuf));
+        let prev_armed = GUEST_FAULT_RECOVERY_ARMED.with(|c| c.replace(false));
+        let _guard = ResetGuard {
+            prev_env,
+            prev_armed,
+        };
         let res = {
             let _exec_scope = crate::tls_bridge::GuestTlsExecScope::enter();
             // SAFETY: `buf` is stack-pinned for the duration of `run_guest_entry` and
@@ -883,6 +927,156 @@ pub fn run_guest_entry<F: FnOnce() -> u64>(f: F) -> u64 {
     #[cfg(not(target_arch = "x86_64"))]
     {
         f()
+    }
+}
+
+/// Execute `f` inside an `ExitProcess` + opt-in unhandled-guest-fault landing pad.
+///
+/// When an unhandled continuable OS exception occurs on a registered guest RIP while
+/// this scope is active (and not nested inside a default [`run_guest_entry`]),
+/// [`crate::exception_dispatch::dispatch_unhandled_exception_filter`] redirects the
+/// Win64 `CONTEXT` back to this landing pad, restores host TLS, and returns
+/// [`GuestEntryOutcome::Faulted`].
+pub fn run_guest_entry_catching_faults<F: FnOnce() -> u64>(f: F) -> GuestEntryOutcome {
+    #[cfg(target_arch = "x86_64")]
+    {
+        struct ResetGuard {
+            prev_env: *mut GuestJumpBuf,
+            prev_armed: bool,
+            prev_fault_info: Option<(u32, usize)>,
+        }
+        impl Drop for ResetGuard {
+            fn drop(&mut self) {
+                GUEST_EXIT_ENV.with(|c| c.set(self.prev_env));
+                GUEST_FAULT_RECOVERY_ARMED.with(|c| c.set(self.prev_armed));
+                GUEST_FAULT_INFO.with(|c| c.set(self.prev_fault_info));
+            }
+        }
+        let mut buf = GuestJumpBuf::default();
+        let prev_env = GUEST_EXIT_ENV.with(|c| c.replace(&mut buf as *mut GuestJumpBuf));
+        let prev_armed = GUEST_FAULT_RECOVERY_ARMED.with(|c| c.replace(true));
+        let prev_fault_info = GUEST_FAULT_INFO.with(|c| c.replace(None));
+        let _guard = ResetGuard {
+            prev_env,
+            prev_armed,
+            prev_fault_info,
+        };
+        let res = {
+            let _exec_scope = crate::tls_bridge::GuestTlsExecScope::enter();
+            // SAFETY: `buf` is stack-pinned for the duration of `run_guest_entry_catching_faults`
+            // and `nyxia_hle_setjmp` returns 0 on initial setup and 1 when resumed by `ExitProcess`
+            // or `try_recover_unhandled_guest_fault`.
+            if unsafe { nyxia_hle_setjmp(&mut buf) } == 0 {
+                Some(f())
+            } else {
+                None
+            }
+        };
+        // `_exec_scope` has dropped above, restoring host TLS before reading TLS state.
+        match res {
+            Some(code) => GuestEntryOutcome::Exited(code),
+            None => match GUEST_FAULT_INFO.with(|c| c.get()) {
+                Some((exception_code, rip)) => GuestEntryOutcome::Faulted {
+                    exception_code,
+                    rip,
+                },
+                None => GuestEntryOutcome::Exited(u64::from(GUEST_EXIT_CODE.with(|c| c.get()))),
+            },
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        GuestEntryOutcome::Exited(f())
+    }
+}
+
+/// Panic-free attempt to redirect an unhandled guest exception back to the active
+/// [`run_guest_entry_catching_faults`] landing pad via `context_ptr`.
+///
+/// Returns `true` only when opt-in recovery is armed, a landing pad buffer is active,
+/// and [`crate::exception_dispatch::write_guest_exit_context`] validated and wrote the
+/// Win64 `CONTEXT`.
+///
+/// # Safety
+///
+/// On non-Windows targets, `context_ptr` must be null or writable for its declared
+/// `ContextFlags` layout.
+pub(crate) unsafe fn try_recover_unhandled_guest_fault(
+    exception_code: u32,
+    rip: usize,
+    context_ptr: *mut std::ffi::c_void,
+) -> bool {
+    let armed = GUEST_FAULT_RECOVERY_ARMED
+        .try_with(|c| c.get())
+        .unwrap_or(false);
+    if !armed {
+        return false;
+    }
+    let env_ptr = GUEST_EXIT_ENV
+        .try_with(|c| c.get())
+        .unwrap_or(std::ptr::null_mut());
+    if env_ptr.is_null() {
+        return false;
+    }
+    // SAFETY: `env_ptr` points to a live stack-pinned `GuestJumpBuf` inside the enclosing
+    // `run_guest_entry_catching_faults` call on this thread.
+    let (rbx, rbp, rdi, rsi, r12, r13, r14, r15, rsp, saved_rip, mxcsr, xmm) = unsafe {
+        let buf = &*env_ptr;
+        (
+            buf.rbx, buf.rbp, buf.rdi, buf.rsi, buf.r12, buf.r13, buf.r14, buf.r15, buf.rsp,
+            buf.rip, buf.mxcsr, buf.xmm,
+        )
+    };
+    // SAFETY: `write_guest_exit_context` validates alignment, writability, and flags on
+    // Windows x86-64 before mutating any byte; caller upholds contract on other targets.
+    let wrote = unsafe {
+        crate::exception_dispatch::write_guest_exit_context(
+            context_ptr,
+            rbx,
+            rbp,
+            rdi,
+            rsi,
+            r12,
+            r13,
+            r14,
+            r15,
+            rsp,
+            saved_rip,
+            mxcsr,
+            xmm,
+        )
+    };
+    if !wrote {
+        return false;
+    }
+    let _ = GUEST_FAULT_INFO.try_with(|c| c.set(Some((exception_code, rip))));
+    true
+}
+
+#[cfg(test)]
+pub(crate) fn active_guest_fault_info() -> Option<(u32, usize)> {
+    GUEST_FAULT_INFO.with(|c| c.get())
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+mod fault_recovery_isolation_tests {
+    use super::*;
+
+    #[test]
+    fn nested_run_guest_entry_disarms_and_restores_fault_recovery() {
+        assert!(!GUEST_FAULT_RECOVERY_ARMED.with(|c| c.get()));
+        let outcome = run_guest_entry_catching_faults(|| {
+            assert!(GUEST_FAULT_RECOVERY_ARMED.with(|c| c.get()));
+            let inner = run_guest_entry(|| {
+                assert!(!GUEST_FAULT_RECOVERY_ARMED.with(|c| c.get()));
+                123
+            });
+            assert_eq!(inner, 123);
+            assert!(GUEST_FAULT_RECOVERY_ARMED.with(|c| c.get()));
+            456
+        });
+        assert_eq!(outcome, GuestEntryOutcome::Exited(456));
+        assert!(!GUEST_FAULT_RECOVERY_ARMED.with(|c| c.get()));
     }
 }
 
@@ -1062,6 +1256,12 @@ impl KernelContext {
     pub unsafe fn unload_modules(&self) {
         // SAFETY: caller guarantees mapped guest teardown code is valid Win64 code.
         unsafe { self.modules.detach_all() };
+    }
+
+    /// Unregister `.pdata` spans and unmap all loaded modules without invoking
+    /// `DllMain(DLL_PROCESS_DETACH)` or static TLS detach callbacks.
+    pub fn unload_without_detach(&self) {
+        self.modules.unload_without_detach();
     }
 
     /// Bind `ctx` as the active thread-local context for `extern "win64"` HLE thunks
