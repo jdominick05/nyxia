@@ -18,8 +18,8 @@ use gantry_host_api::device::{AdapterInfo, DeviceInfo, Features};
 use gantry_host_api::mock::MockHost;
 use gantry_host_api::pipeline::{ComputePipelineDesc, GraphicsPipelineDesc, RootSignatureDesc};
 use gantry_host_api::resource::{
-    BufferDesc, GpuAddress, MappedRange, MemoryHeapDesc, ResourceState, TextureAspect, TextureDesc,
-    TextureViewDesc,
+    BufferDesc, GpuAddress, MappedRange, MemoryHeapDesc, MemoryRequirements, ResourceState,
+    TextureAspect, TextureDesc, TextureViewDesc,
 };
 use gantry_host_api::swapchain::{AcquiredImage, PresentResult, SwapchainDesc, SwapchainInfo};
 use gantry_host_api::{
@@ -55,6 +55,7 @@ use nyxia_d3d12::types::{
 
 const D3D12_UAV_DIMENSION_BUFFER: u32 = 1;
 const D3D12_UAV_DIMENSION_TEXTURE2D: u32 = 4;
+const D3D12_UAV_DIMENSION_TEXTURE2DARRAY: u32 = 5;
 
 macro_rules! slot_fn {
     ($vtbl:expr, $slot:expr, $ty:ty) => {
@@ -80,6 +81,8 @@ struct RecordingHost {
     buffer_to_texture_copies: Mutex<Vec<BufferTextureCopy>>,
     texture_copies: Mutex<Vec<TextureCopy>>,
     rt_clears: Mutex<Vec<(TextureViewId, [f32; 4])>>,
+    wait_idle_calls: AtomicU32,
+    lifecycle_events: Mutex<Vec<String>>,
 }
 
 impl RecordingHost {
@@ -104,6 +107,8 @@ impl RecordingHost {
             buffer_to_texture_copies: Mutex::new(Vec::new()),
             texture_copies: Mutex::new(Vec::new()),
             rt_clears: Mutex::new(Vec::new()),
+            wait_idle_calls: AtomicU32::new(0),
+            lifecycle_events: Mutex::new(Vec::new()),
         }
     }
 
@@ -113,6 +118,7 @@ impl RecordingHost {
         self.buffer_to_texture_copies.lock().unwrap().clear();
         self.texture_copies.lock().unwrap().clear();
         self.rt_clears.lock().unwrap().clear();
+        self.lifecycle_events.lock().unwrap().clear();
     }
 
     fn read_staging_bytes(&self, id: BufferId, size: u64) -> Vec<u8> {
@@ -140,6 +146,10 @@ impl HostGpu for RecordingHost {
         Ok(id)
     }
     fn destroy_buffer(&self, buffer: BufferId) {
+        self.lifecycle_events
+            .lock()
+            .unwrap()
+            .push(format!("destroy:{:?}", buffer));
         self.destroyed_buffers.lock().unwrap().push(buffer);
         if self
             .placed_buf_addrs
@@ -368,6 +378,11 @@ impl HostGpu for RecordingHost {
         self.inner.wait_fence(fence, value, timeout_ns)
     }
     fn wait_idle(&self) -> GpuResult<()> {
+        self.wait_idle_calls.fetch_add(1, Ordering::Relaxed);
+        self.lifecycle_events
+            .lock()
+            .unwrap()
+            .push("wait_idle".to_string());
         self.inner.wait_idle()
     }
     fn create_swapchain(&self, desc: &SwapchainDesc) -> GpuResult<SwapchainId> {
@@ -408,6 +423,25 @@ impl HostGpu for RecordingHost {
         ))
     }
     fn destroy_heap(&self, _heap: HeapId) {}
+    fn buffer_memory_requirements(&self, desc: &BufferDesc) -> GpuResult<MemoryRequirements> {
+        if !self.features.placed_resources {
+            return Err(GpuError::Unsupported("placed_resources disabled"));
+        }
+        Ok(MemoryRequirements {
+            size: desc.size.max(256),
+            alignment: 65536,
+        })
+    }
+    fn texture_memory_requirements(&self, desc: &TextureDesc) -> GpuResult<MemoryRequirements> {
+        if !self.features.placed_resources {
+            return Err(GpuError::Unsupported("placed_resources disabled"));
+        }
+        let bpp = u64::from(desc.format.bytes_per_pixel().unwrap_or(4));
+        Ok(MemoryRequirements {
+            size: (u64::from(desc.width) * u64::from(desc.height) * bpp).max(65536),
+            alignment: 65536,
+        })
+    }
     fn create_placed_buffer(
         &self,
         heap: HeapId,
@@ -620,10 +654,17 @@ fn make_resident_and_evict_validate_batches_without_dereferencing() {
                 // Zero count ignores pp_objects (null or sentinel).
                 assert_eq!(f(dp, 0, std::ptr::null()), S_OK);
                 assert_eq!(f(dp, 0, 0xDEAD_BEEFusize as *const *mut c_void), S_OK);
-                // Null / misaligned / overflow count.
+                // Null / misaligned / over-cap counts (never read pp_objects on oversized counts).
                 assert_eq!(f(dp, 1, std::ptr::null()), E_INVALIDARG);
                 assert_eq!(f(dp, 1, misaligned), E_INVALIDARG);
-                assert_eq!(f(dp, u32::MAX, sentinels.as_ptr()), E_INVALIDARG);
+                assert_eq!(
+                    f(dp, 65_537, 0x1000usize as *const *mut c_void),
+                    E_INVALIDARG
+                );
+                assert_eq!(
+                    f(dp, u32::MAX, 0x1000usize as *const *mut c_void),
+                    E_INVALIDARG
+                );
                 // Array containing a null entry fails.
                 assert_eq!(f(dp, 2, with_null.as_ptr()), E_INVALIDARG);
                 // Non-null entries are never dereferenced.
@@ -739,14 +780,14 @@ fn create_heap1_validates_protected_session_probe_and_delegates() {
     assert_eq!(heap.state.desc.size_in_bytes, 64 * 1024);
     release_com(out);
 
-    // Disabled host probe returns E_NOTIMPL.
+    // Disabled host checks placed_resources before validating heap properties.
     let host_off = Arc::new(RecordingHost::new(false));
     let dev_off = create_device(host_off);
     assert_eq!(
         unsafe {
             ((*dev_off.vtbl).create_heap1)(
                 dev_off.as_void_ptr(),
-                &hd,
+                &bad_hd,
                 std::ptr::null_mut(),
                 &IID_ID3D12HEAP,
                 std::ptr::null_mut(),
@@ -1188,13 +1229,58 @@ fn create_placed_resource1_and_2_validate_and_track_buffer_addrs_on_s_ok_only() 
         E_NOTIMPL
     );
 
-    // Capability probe returns S_FALSE with zero host calls.
+    // Capability probe validates heap_offset alignment and bounds before returning S_FALSE.
     assert_eq!(
         unsafe {
             (dvt.create_placed_resource1)(
                 dp,
                 heap_ptr,
-                0,
+                1,
+                &buf_d1,
+                D3D12_RESOURCE_STATE_COMMON,
+                std::ptr::null(),
+                &IID_ID3D12RESOURCE,
+                std::ptr::null_mut(),
+            )
+        },
+        E_INVALIDARG
+    );
+    assert_eq!(
+        unsafe {
+            (dvt.create_placed_resource1)(
+                dp,
+                heap_ptr,
+                1024 * 1024,
+                &buf_d1,
+                D3D12_RESOURCE_STATE_COMMON,
+                std::ptr::null(),
+                &IID_ID3D12RESOURCE,
+                std::ptr::null_mut(),
+            )
+        },
+        E_INVALIDARG
+    );
+    assert_eq!(
+        unsafe {
+            (dvt.create_placed_resource1)(
+                dp,
+                heap_ptr,
+                u64::MAX,
+                &buf_d1,
+                D3D12_RESOURCE_STATE_COMMON,
+                std::ptr::null(),
+                &IID_ID3D12RESOURCE,
+                std::ptr::null_mut(),
+            )
+        },
+        E_INVALIDARG
+    );
+    assert_eq!(
+        unsafe {
+            (dvt.create_placed_resource1)(
+                dp,
+                heap_ptr,
+                65536,
                 &buf_d1,
                 D3D12_RESOURCE_STATE_COMMON,
                 std::ptr::null(),
@@ -1283,25 +1369,34 @@ fn create_placed_resource1_and_2_validate_and_track_buffer_addrs_on_s_ok_only() 
     assert_eq!(resource_desc_of(out), tex_d1.prefix());
     assert_eq!(host.created_placed_textures.lock().unwrap().len(), 1);
     release_com(out);
-    release_com(heap_ptr);
 
-    // Host without placed_resources returns E_NOTIMPL even on probe.
+    // Host without placed_resources checks the feature gate before desc/layout validation.
     let host_off = Arc::new(RecordingHost::new(false));
     let dev_off = create_device(Arc::clone(&host_off) as Arc<dyn HostGpu>);
-    // Borrow a heap object constructed against enabled host? Create with dummy probe check via IID_ID3D12DEVICE fail path:
-    // Verify device with placed_resources == false rejects CreateHeap1 probe with E_NOTIMPL.
+    let mut bad_desc1 = buf_d1;
+    bad_desc1.sampler_feedback_mip_region = D3D12_MIP_REGION {
+        width: 4,
+        height: 4,
+        depth: 1,
+    };
     assert_eq!(
         unsafe {
-            ((*dev_off.vtbl).create_heap1)(
+            ((*dev_off.vtbl).create_placed_resource2)(
                 dev_off.as_void_ptr(),
-                &hd,
-                std::ptr::null_mut(),
-                &IID_ID3D12HEAP,
+                heap_ptr,
+                0,
+                &bad_desc1,
+                31,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                &IID_ID3D12RESOURCE,
                 std::ptr::null_mut(),
             )
         },
         E_NOTIMPL
     );
+    release_com(heap_ptr);
 }
 
 #[test]
@@ -1434,13 +1529,25 @@ fn clear_uav_buffer_writes_exact_pattern_chunks_and_defers_staging_destroy() {
     assert_eq!(barriers[1].before, ResourceState::CopyDest);
     assert_eq!(barriers[1].after, ResourceState::UnorderedAccess);
 
-    // Staging buffer must remain alive across Close and be destroyed only on Reset.
+    // Staging buffer must remain alive across Close, and Reset must call wait_idle before
+    // destroying it.
     assert_eq!(unsafe { (cvt.close)(cl) }, S_OK);
     assert!(!host.destroyed_buffers.lock().unwrap().contains(&staging_id));
+    host.clear_logs();
+    let waits_before = host.wait_idle_calls.load(Ordering::Relaxed);
     assert_eq!(
         unsafe { (cvt.reset)(cl, std::ptr::null_mut(), std::ptr::null_mut()) },
         S_OK
     );
+    assert_eq!(
+        host.wait_idle_calls.load(Ordering::Relaxed),
+        waits_before + 1
+    );
+    let events = host.lifecycle_events.lock().unwrap().clone();
+    let wait_pos = events.iter().position(|e| e == "wait_idle").unwrap();
+    let destroy_tag = format!("destroy:{:?}", staging_id);
+    let destroy_pos = events.iter().position(|e| e == &destroy_tag).unwrap();
+    assert!(wait_pos < destroy_pos);
     assert!(host.destroyed_buffers.lock().unwrap().contains(&staging_id));
 
     // Chunked clear (> 256 KiB) reuses a single staging buffer.
@@ -1448,7 +1555,8 @@ fn clear_uav_buffer_writes_exact_pattern_chunks_and_defers_staging_destroy() {
     let big_desc = buffer_desc1(big_size, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS).prefix();
     let big_buf = create_committed_res(&dev, &big_desc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     let big_uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
-        format: DXGI_FORMAT_R32_UINT,
+        // Raw buffer view (DXGI_FORMAT_UNKNOWN) cleared via ClearUnorderedAccessViewFloat.
+        format: DXGI_FORMAT_UNKNOWN,
         view_dimension: D3D12_UAV_DIMENSION_BUFFER,
         first_element_or_mip: 0,
         num_elements_or_plane: (big_size / 4) as u32,
@@ -1482,8 +1590,23 @@ fn clear_uav_buffer_writes_exact_pattern_chunks_and_defers_staging_destroy() {
     assert_eq!(chunk_copies[1].src.buffer, chunk_staging);
     assert_eq!(chunk_copies[2].src.buffer, chunk_staging);
 
-    // Dropping the command list destroys its retained staging buffer.
+    // Dropping a closed command list waits for GPU quiescence before destroying its scratch buffer.
+    assert_eq!(unsafe { (cvt.close)(cl) }, S_OK);
+    host.clear_logs();
+    let waits_before_drop = host.wait_idle_calls.load(Ordering::Relaxed);
     release_com(cl);
+    assert_eq!(
+        host.wait_idle_calls.load(Ordering::Relaxed),
+        waits_before_drop + 1
+    );
+    let drop_events = host.lifecycle_events.lock().unwrap().clone();
+    let drop_wait_pos = drop_events.iter().position(|e| e == "wait_idle").unwrap();
+    let drop_destroy_tag = format!("destroy:{:?}", chunk_staging);
+    let drop_destroy_pos = drop_events
+        .iter()
+        .position(|e| e == &drop_destroy_tag)
+        .unwrap();
+    assert!(drop_wait_pos < drop_destroy_pos);
     assert!(
         host.destroyed_buffers
             .lock()
@@ -1721,6 +1844,223 @@ fn clear_uav_texture_paths_cover_rt_fast_path_staging_rects_and_unsupported_form
     release_com(f16_tex);
     release_com(uint_tex);
     release_com(rt_tex);
+    release_com(desc_heap);
+}
+
+#[test]
+fn clear_uav_typed_and_structured_buffers_and_subresource_targeting() {
+    let host = Arc::new(RecordingHost::new(true));
+    let dev = create_device(Arc::clone(&host) as Arc<dyn HostGpu>);
+    let dp = dev.as_void_ptr();
+    let dvt = unsafe { &*dev.vtbl };
+
+    let desc_heap = create_desc_heap(
+        &dev,
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        6,
+        D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+    );
+    let cpu = |idx: usize| D3D12_CPU_DESCRIPTOR_HANDLE {
+        ptr: heap_cpu_start(desc_heap).ptr + idx * 32,
+    };
+    let gpu = heap_gpu_start(desc_heap);
+
+    // 1. Typed R32G32B32A32_UINT buffer UAV: rect [2, 6) scales by 16 bytes -> offset 32, len 64.
+    let typed_desc = buffer_desc1(256, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS).prefix();
+    let typed_buf = create_committed_res(&dev, &typed_desc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    let typed_uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        format: DXGI_FORMAT_R32G32B32A32_UINT,
+        view_dimension: D3D12_UAV_DIMENSION_BUFFER,
+        first_element_or_mip: 0,
+        num_elements_or_plane: 16,
+        structure_byte_stride: 0,
+    };
+    unsafe {
+        (dvt.create_unordered_access_view)(dp, typed_buf, std::ptr::null_mut(), &typed_uav, cpu(0));
+    }
+
+    // 2. Structured buffer UAV (stride 16): full-view repeats v[0]; rects fail closed.
+    let struct_uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        format: DXGI_FORMAT_UNKNOWN,
+        view_dimension: D3D12_UAV_DIMENSION_BUFFER,
+        first_element_or_mip: 0,
+        num_elements_or_plane: 16,
+        structure_byte_stride: 16,
+    };
+    unsafe {
+        (dvt.create_unordered_access_view)(
+            dp,
+            typed_buf,
+            std::ptr::null_mut(),
+            &struct_uav,
+            cpu(1),
+        );
+    }
+
+    // 3. Mipmapped 2D array texture UAV targeting mip 1 / array slice 1.
+    let arr_desc = tex2d_desc1(
+        16,
+        16,
+        2,
+        2,
+        DXGI_FORMAT_R32G32B32A32_UINT,
+        1,
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    )
+    .prefix();
+    let arr_tex = create_committed_res(&dev, &arr_desc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    let arr_single_uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        format: DXGI_FORMAT_R32G32B32A32_UINT,
+        view_dimension: D3D12_UAV_DIMENSION_TEXTURE2DARRAY,
+        // Low 32 = MipSlice (1), High 32 = FirstArraySlice (1).
+        first_element_or_mip: 1u64 | (1u64 << 32),
+        num_elements_or_plane: 1,
+        structure_byte_stride: 0,
+    };
+    let arr_multi_uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        format: DXGI_FORMAT_R32G32B32A32_UINT,
+        view_dimension: D3D12_UAV_DIMENSION_TEXTURE2DARRAY,
+        first_element_or_mip: 0,
+        num_elements_or_plane: 2,
+        structure_byte_stride: 0,
+    };
+    unsafe {
+        (dvt.create_unordered_access_view)(
+            dp,
+            arr_tex,
+            std::ptr::null_mut(),
+            &arr_single_uav,
+            cpu(2),
+        );
+        (dvt.create_unordered_access_view)(
+            dp,
+            arr_tex,
+            std::ptr::null_mut(),
+            &arr_multi_uav,
+            cpu(3),
+        );
+    }
+
+    let cl = create_cmd_list(&dev, D3D12_COMMAND_LIST_TYPE_DIRECT);
+    let cvt = unsafe { &*(*(cl as *const nyxia_d3d12::cmdlist::ID3D12GraphicsCommandList)).vtbl };
+    let val = [0x1111_2222, 0x3333_4444, 0x5555_6666, 0x7777_8888];
+
+    // Typed buffer rect [2, 6).
+    let rect = D3D12_RECT {
+        left: 2,
+        top: 0,
+        right: 6,
+        bottom: 1,
+    };
+    host.clear_logs();
+    unsafe {
+        (cvt.clear_unordered_access_view_uint)(cl, gpu, cpu(0), typed_buf, &val, 1, &rect);
+    }
+    let copies = host.buffer_copies.lock().unwrap().clone();
+    assert_eq!(copies.len(), 1);
+    assert_eq!(copies[0].dst_offset, 32);
+    assert_eq!(copies[0].src.size, 64);
+    let bytes = host.read_staging_bytes(copies[0].src.buffer, 64);
+    let mut expected_texel = Vec::with_capacity(16);
+    for w in val {
+        expected_texel.extend_from_slice(&w.to_le_bytes());
+    }
+    assert_eq!(bytes, expected_texel.repeat(4));
+
+    // Structured buffer with rect fails closed.
+    host.clear_logs();
+    let created_before = host.created_buffers.lock().unwrap().len();
+    unsafe {
+        (cvt.clear_unordered_access_view_uint)(cl, gpu, cpu(1), typed_buf, &val, 1, &rect);
+    }
+    assert_eq!(host.created_buffers.lock().unwrap().len(), created_before);
+    assert!(host.buffer_copies.lock().unwrap().is_empty());
+
+    // Structured buffer full-view repeats v[0].
+    host.clear_logs();
+    unsafe {
+        (cvt.clear_unordered_access_view_uint)(
+            cl,
+            gpu,
+            cpu(1),
+            typed_buf,
+            &val,
+            0,
+            std::ptr::null(),
+        );
+    }
+    let copies = host.buffer_copies.lock().unwrap().clone();
+    assert_eq!(copies.len(), 1);
+    assert_eq!(copies[0].dst_offset, 0);
+    assert_eq!(copies[0].src.size, 256);
+    let sbytes = host.read_staging_bytes(copies[0].src.buffer, 16);
+    assert_eq!(sbytes, val[0].to_le_bytes().repeat(4));
+
+    // Texture array single-layer view targets exact mip 1 / layer 1 and mip-scaled 8x8 extent.
+    host.clear_logs();
+    unsafe {
+        (cvt.clear_unordered_access_view_uint)(cl, gpu, cpu(2), arr_tex, &val, 0, std::ptr::null());
+    }
+    let tcopies = host.buffer_to_texture_copies.lock().unwrap().clone();
+    assert_eq!(tcopies.len(), 1);
+    assert_eq!(tcopies[0].texture.subresource.base_mip, 1);
+    assert_eq!(tcopies[0].texture.subresource.base_layer, 1);
+    assert_eq!(tcopies[0].texture.subresource.layer_count, 1);
+    assert_eq!(tcopies[0].extent, Extent3::texture_2d(8, 8));
+    let barriers = host.barriers.lock().unwrap().clone();
+    assert_eq!(barriers.len(), 2);
+    for b in barriers {
+        match b.target {
+            gantry_host_api::command::BarrierTarget::Texture { subresource, .. } => {
+                assert_eq!(subresource.base_mip, 1);
+                assert_eq!(subresource.base_layer, 1);
+                assert_eq!(subresource.layer_count, 1);
+            }
+            _ => panic!("expected texture barrier"),
+        }
+    }
+
+    // Multi-layer texture array view fails closed.
+    host.clear_logs();
+    unsafe {
+        (cvt.clear_unordered_access_view_uint)(cl, gpu, cpu(3), arr_tex, &val, 0, std::ptr::null());
+    }
+    assert!(host.buffer_to_texture_copies.lock().unwrap().is_empty());
+    assert!(host.barriers.lock().unwrap().is_empty());
+
+    // CopyDescriptorsSimple from a CPU-only heap preserves UAV subresource metadata.
+    let cpu_heap = create_desc_heap(&dev, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1, 0);
+    let src_cpu = heap_cpu_start(cpu_heap);
+    unsafe {
+        (dvt.create_unordered_access_view)(
+            dp,
+            arr_tex,
+            std::ptr::null_mut(),
+            &arr_single_uav,
+            src_cpu,
+        );
+        (dvt.copy_descriptors_simple)(
+            dp,
+            1,
+            cpu(4),
+            src_cpu,
+            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        );
+    }
+    host.clear_logs();
+    unsafe {
+        (cvt.clear_unordered_access_view_uint)(cl, gpu, cpu(4), arr_tex, &val, 0, std::ptr::null());
+    }
+    let copied_tcopies = host.buffer_to_texture_copies.lock().unwrap().clone();
+    assert_eq!(copied_tcopies.len(), 1);
+    assert_eq!(copied_tcopies[0].texture.subresource.base_mip, 1);
+    assert_eq!(copied_tcopies[0].texture.subresource.base_layer, 1);
+    assert_eq!(copied_tcopies[0].extent, Extent3::texture_2d(8, 8));
+
+    release_com(cl);
+    release_com(cpu_heap);
+    release_com(arr_tex);
+    release_com(typed_buf);
     release_com(desc_heap);
 }
 

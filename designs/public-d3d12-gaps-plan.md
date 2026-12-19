@@ -475,3 +475,15 @@ Every file under `crates/nyxia-d3d12/src/` and `crates/nyxia-d3d12/tests/` was a
 - [ ] No `buffer_addrs` entry is inserted on failed `QueryInterface` or capability-probe calls.
 - [ ] Zero title names, raw logs, machine paths, session IDs, or pinned test counts in code, docs, or tests.
 - [ ] Verification gate for author slice: `cargo fmt --all -- --check`, `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`, `cargo check --workspace --all-targets`, `cargo test --workspace`, smoke test with `--validation`, and `python3 -I tools/privacy_scan.py .` reporting `0 hit(s)`.
+
+---
+
+## 8. Post-Review Addendum (PR #196)
+
+Pullfrog review (`Refs #192` — scoping `ResolveSubresource` to `1 -> 1` single-sample resolves while keeping #192 open for upstream Gantry `HostGpu::resolve_texture`) led to the following tightened invariants:
+
+1. **Scratch buffer GPU lifetime (`cmdlist.rs`):** Both `cmd_reset` and `CommandListState::drop` release the `recording` lock and call `host.wait_idle()` when `closed && !scratch_buffers.is_empty()` before resetting the command list or destroying staging buffers.
+2. **Texture `ClearUAV` subresource targeting (`heap.rs`, `device.rs`, `cmdlist.rs`):** Added a sparse `uav_subresources: RwLock<HashMap<u32, UavTextureSubresource>>` side table on `HeapEntry` (preserving `CpuDescriptorSlot::Shader` matches and zero overhead on non-UAV heaps). `dev_create_unordered_access_view` records `(base_mip, base_layer, layer_count)` for `TEXTURE2D` and `TEXTURE2DARRAY`, `write_shader_descriptor` / `dev_create_sampler2` clear it on overwrite, and `copy_shader_descriptor_chunks` copies it. `record_clear_uav` computes mip-scaled `(tex_w, tex_h)`, targets that exact `SubresourceRange` in both fast-path and staging barriers/copies, and fails closed for non-2D or multi-layer views.
+3. **Buffer `ClearUAV` typed/raw/structured sizing (`device.rs`, `cmdlist.rs`):** `dev_create_unordered_access_view` populates `BufferView::format` for typed buffer UAVs (`structure_byte_stride == 0 && format != DXGI_FORMAT_UNKNOWN`). `record_clear_uav` scales typed-buffer rects by `fmt.bytes_per_pixel()` with `pack_uav_clear_texel_uint`/`float`, keeps 4-byte `v[0]` repeats for raw buffers, and repeats `v[0]` on full-view structured buffers while failing closed on structured-buffer rects.
+4. **Placed probe validation & feature-gate ordering (`device.rs`):** `dev_create_heap1` and `create_placed_resource_public_inner` check `host.features().placed_resources` before desc/layout/memory-class validation (matching slots 28/29). On capability probes (`ppv_resource == null`), `create_placed_resource_public_inner` queries `buffer_memory_requirements` / `texture_memory_requirements` and validates `heap_offset` alignment and bounds before returning `S_FALSE`.
+5. **Bounded residency batch (`device_stubs.rs`):** `validate_residency_batch` enforces `MAX_RESIDENCY_BATCH = 65_536`, rejecting oversized counts (e.g. `u32::MAX`) with `E_INVALIDARG` before reading `pp_objects`.

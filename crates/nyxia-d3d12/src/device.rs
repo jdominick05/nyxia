@@ -16,7 +16,7 @@ use gantry_host_api::pipeline::{
 };
 use gantry_host_api::resource::{
     BufferDesc, BufferUsage, Format, MemoryClass, MemoryHeapDesc, MemoryRequirements,
-    ResourceState, TextureDesc, TextureUsage, TextureViewDesc,
+    ResourceState, TextureDesc, TextureUsage, TextureViewDesc, TextureViewDimension,
 };
 use gantry_host_api::{
     BufferId, DescriptorHeapId, GpuError, HostGpu, RootSignatureId, TextureId, TextureViewId,
@@ -56,9 +56,9 @@ use crate::fence::{FenceEventSignaler, new_fence};
 use crate::heap::{
     CpuDescriptorSlot, DESCRIPTOR_HANDLE_INCREMENT, DescriptorRegistry, HeapCpuBacking, HeapEntry,
     ID3D12Heap, MAX_DESCRIPTOR_HEAP_DESCRIPTORS, RegistryInsertError, ResolvedCpuDescriptor,
-    new_descriptor_heap, new_memory_heap, try_alloc_descriptor_heap_backing_or_release,
-    try_alloc_descriptor_heap_mirror, try_alloc_descriptor_heap_storage,
-    try_alloc_descriptor_heap_storage_or_release,
+    UavTextureSubresource, new_descriptor_heap, new_memory_heap,
+    try_alloc_descriptor_heap_backing_or_release, try_alloc_descriptor_heap_mirror,
+    try_alloc_descriptor_heap_storage, try_alloc_descriptor_heap_storage_or_release,
 };
 use crate::pipeline::{
     GraphicsPipelineTemplate, ID3D12PipelineState, new_compute_pipeline, new_graphics_pipeline,
@@ -2090,23 +2090,36 @@ unsafe extern "win64" fn dev_create_unordered_access_view(
     };
     match res.state.inner.handle {
         ResourceHandle::Buffer(_) => {
-            let (offset, size, stride) = if desc.is_null() {
-                (0u64, res.state.inner.desc.width, 0u32)
+            let (offset, size, stride, buf_fmt) = if desc.is_null() {
+                (0u64, res.state.inner.desc.width, 0u32, None)
             } else {
                 // SAFETY: Checked non-null.
                 let d = unsafe { &*desc };
                 let stride = d.structure_byte_stride;
-                let elem_bytes = if stride > 0 { u64::from(stride) } else { 4 };
+                let typed_fmt = if stride == 0 && d.format != DXGI_FORMAT_UNKNOWN {
+                    dxgi_to_format(d.format)
+                } else {
+                    None
+                };
+                let elem_bytes = if stride > 0 {
+                    u64::from(stride)
+                } else if let Some(fmt) = typed_fmt {
+                    u64::from(fmt.bytes_per_pixel().unwrap_or(4))
+                } else {
+                    4
+                };
                 (
-                    d.first_element_or_mip * elem_bytes,
-                    u64::from(d.num_elements_or_plane) * elem_bytes,
+                    d.first_element_or_mip.saturating_mul(elem_bytes),
+                    u64::from(d.num_elements_or_plane).saturating_mul(elem_bytes),
                     stride,
+                    typed_fmt,
                 )
             };
-            let bv = if stride > 0 {
-                BufferView::structured(res.state.inner.gpu_address + offset, size, stride)
-            } else {
-                BufferView::raw(res.state.inner.gpu_address + offset, size)
+            let bv = BufferView {
+                address: res.state.inner.gpu_address + offset,
+                size,
+                stride,
+                format: buf_fmt,
             };
             let _ = write_shader_descriptor(
                 &*dev.state.host,
@@ -2116,8 +2129,18 @@ unsafe extern "win64" fn dev_create_unordered_access_view(
             );
         }
         ResourceHandle::Texture { id, format } => {
-            let (view_fmt, base_mip) = if desc.is_null() {
-                (format, 0)
+            let res_dim = res.state.inner.desc.dimension;
+            let total_layers = u32::from(res.state.inner.desc.depth_or_array_size).max(1);
+            let (view_fmt, base_mip, base_layer, layer_count, is_array, uav_sub) = if desc.is_null()
+            {
+                let sub = (res_dim == D3D12_RESOURCE_DIMENSION_TEXTURE2D).then_some(
+                    UavTextureSubresource {
+                        base_mip: 0,
+                        base_layer: 0,
+                        layer_count: total_layers,
+                    },
+                );
+                (format, 0, 0, total_layers, total_layers > 1, sub)
             } else {
                 // SAFETY: Checked non-null.
                 let d = unsafe { &*desc };
@@ -2126,16 +2149,50 @@ unsafe extern "win64" fn dev_create_unordered_access_view(
                 } else {
                     dxgi_to_format(d.format).unwrap_or(format)
                 };
-                (fmt, d.first_element_or_mip as u32)
+                let mip_slice = (d.first_element_or_mip & 0xFFFF_FFFF) as u32;
+                match d.view_dimension {
+                    4 if res_dim == D3D12_RESOURCE_DIMENSION_TEXTURE2D => {
+                        let sub = UavTextureSubresource {
+                            base_mip: mip_slice,
+                            base_layer: 0,
+                            layer_count: 1,
+                        };
+                        (fmt, mip_slice, 0, 1, false, Some(sub))
+                    }
+                    5 if res_dim == D3D12_RESOURCE_DIMENSION_TEXTURE2D => {
+                        let first_layer = (d.first_element_or_mip >> 32) as u32;
+                        let count = if d.num_elements_or_plane == u32::MAX
+                            || d.num_elements_or_plane == 0
+                        {
+                            total_layers.saturating_sub(first_layer).max(1)
+                        } else {
+                            d.num_elements_or_plane
+                        };
+                        let sub = UavTextureSubresource {
+                            base_mip: mip_slice,
+                            base_layer: first_layer,
+                            layer_count: count,
+                        };
+                        (fmt, mip_slice, first_layer, count, true, Some(sub))
+                    }
+                    _ => (fmt, mip_slice, 0, 1, false, None),
+                }
             };
-            let view_desc = TextureViewDesc::level_zero(id, view_fmt).with_mips(base_mip, 1);
+            let mut view_desc = TextureViewDesc::level_zero(id, view_fmt).with_mips(base_mip, 1);
+            view_desc.base_layer = base_layer;
+            view_desc.layer_count = layer_count;
+            if is_array {
+                view_desc.dimension = TextureViewDimension::D2Array;
+            }
             if let Ok(view_id) = dev.state.host.create_texture_view(&view_desc) {
-                if !write_shader_descriptor(
+                if write_shader_descriptor(
                     &*dev.state.host,
                     &resolved.entry,
                     resolved.slot,
                     Descriptor::StorageTexture(view_id),
                 ) {
+                    resolved.entry.set_uav_subresource(resolved.slot, uav_sub);
+                } else {
                     dev.state.host.destroy_texture_view(view_id);
                 }
             }
@@ -2334,6 +2391,7 @@ fn write_shader_descriptor(
     let mut slots = heap.slots.write().unwrap_or_else(|p| p.into_inner());
     if let Some(target) = slots.get_mut(slot as usize) {
         *target = CpuDescriptorSlot::Shader(desc);
+        heap.set_uav_subresource(slot, None);
         true
     } else {
         false
@@ -2590,6 +2648,13 @@ fn copy_host_descriptor_chunks(
             return false;
         };
         dst_slice.copy_from_slice(src_slice);
+        drop(dst_slots);
+        chunk.dst_entry.copy_uav_subresources_from(
+            &chunk.src_entry,
+            chunk.src_slot,
+            chunk.dst_slot,
+            chunk.count,
+        );
         cursor = slice_end;
     }
     cursor == snapshot.len()
@@ -2991,6 +3056,7 @@ unsafe fn sampler2_inner(
             let mut slots = heap.slots.write().unwrap_or_else(|p| p.into_inner());
             if let Some(target) = slots.get_mut(slot as usize) {
                 *target = CpuDescriptorSlot::Shader(descriptor);
+                heap.set_uav_subresource(slot, None);
             }
             trace.status = "written";
         }
@@ -4021,14 +4087,14 @@ unsafe extern "win64" fn dev_create_heap1(
     if !p_protected_session.is_null() {
         return E_NOTIMPL;
     }
+    if !dev.state.host.features().placed_resources {
+        return E_NOTIMPL;
+    }
     if ppv_heap.is_null() {
         // SAFETY: `p_desc` is non-null; copied once with an unaligned read.
         let hd = unsafe { std::ptr::read_unaligned(p_desc) };
         if hd.properties.to_memory_class().is_none() {
             return E_INVALIDARG;
-        }
-        if !dev.state.host.features().placed_resources {
-            return E_NOTIMPL;
         }
         return S_FALSE;
     }
@@ -4350,6 +4416,9 @@ unsafe fn create_placed_resource_public_inner(
     if p_desc.is_null() {
         return E_INVALIDARG;
     }
+    if !dev.state.host.features().placed_resources {
+        return E_NOTIMPL;
+    }
     // SAFETY: Non-null public `D3D12_RESOURCE_DESC1` pointer.
     let rd = match unsafe { read_and_validate_desc1(p_desc) } {
         Ok(desc) => desc,
@@ -4388,10 +4457,27 @@ unsafe fn create_placed_resource_public_inner(
             Ok(desc) => desc,
             Err(hr) => return hr,
         };
-    if !dev.state.host.features().placed_resources {
-        return E_NOTIMPL;
-    }
     if ppv_resource.is_null() {
+        let req = match &gantry_desc {
+            GantryResourceDesc::Buffer(buf_desc) => {
+                dev.state.host.buffer_memory_requirements(buf_desc)
+            }
+            GantryResourceDesc::Texture(tex_desc, _) => {
+                dev.state.host.texture_memory_requirements(tex_desc)
+            }
+        };
+        let req = match req {
+            Ok(r) => r,
+            Err(error) => return map_resource_host_error(error),
+        };
+        if req.alignment == 0
+            || !heap_offset.is_multiple_of(req.alignment)
+            || heap_offset
+                .checked_add(req.size)
+                .is_none_or(|end| end > heap.state.desc.size_in_bytes)
+        {
+            return E_INVALIDARG;
+        }
         return S_FALSE;
     }
     let riid_copy: Option<GUID> = if riid.is_null() {

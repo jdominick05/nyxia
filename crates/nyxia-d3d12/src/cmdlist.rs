@@ -27,7 +27,9 @@ use crate::com::{
     IID_ID3D12COMMAND_LIST, IID_ID3D12DEVICE_CHILD, IID_ID3D12GRAPHICS_COMMAND_LIST,
     IID_ID3D12OBJECT, IUnknownVtbl, S_OK, unknown_vtbl,
 };
-use crate::heap::{CpuDescriptorSlot, DescriptorRegistry, decode_gpu_handle};
+use crate::heap::{
+    CpuDescriptorSlot, DescriptorRegistry, UavTextureSubresource, decode_gpu_handle,
+};
 use crate::pipeline::{GraphicsPipelineTemplate, ID3D12PipelineState, PipelineKind};
 use crate::resource::{ID3D12Resource, ResourceHandle};
 use crate::root_sig::{ID3D12RootSignature, RootParamMeta};
@@ -699,11 +701,19 @@ impl Drop for CommandListState {
         if this != 0 {
             unregister_cmdlist(this as *mut c_void);
         }
-        let mut guard = self.recording.lock().unwrap_or_else(|p| p.into_inner());
-        for seg in guard.segments.drain(..) {
+        let (segs, pending, was_closed) = {
+            let mut guard = self.recording.lock().unwrap_or_else(|p| p.into_inner());
+            let segs: Vec<Segment> = guard.segments.drain(..).collect();
+            let pending: Vec<BufferId> = guard.scratch_buffers.drain(..).collect();
+            (segs, pending, guard.closed)
+        };
+        if was_closed && !pending.is_empty() {
+            let _ = self.host.wait_idle();
+        }
+        for seg in segs {
             self.host.destroy_command_list(seg.id);
         }
-        for buf_id in guard.scratch_buffers.drain(..) {
+        for buf_id in pending {
             self.host.destroy_buffer(buf_id);
         }
     }
@@ -904,6 +914,19 @@ unsafe extern "win64" fn cmd_reset(
     let Some(obj) = (unsafe { ID3D12GraphicsCommandList::from_raw(this) }) else {
         return E_INVALIDARG;
     };
+    let should_wait = {
+        let rec = obj
+            .state
+            .recording
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        rec.closed && !rec.scratch_buffers.is_empty()
+    };
+    if should_wait {
+        // Wait for GPU quiescence before resetting/destroying scratch buffers referenced by a
+        // previously closed (and potentially submitted) command list.
+        let _ = obj.state.host.wait_idle();
+    }
     {
         let mut rec = obj
             .state
@@ -912,9 +935,6 @@ unsafe extern "win64" fn cmd_reset(
             .unwrap_or_else(|p| p.into_inner());
         for seg in rec.segments.drain(1..) {
             obj.state.host.destroy_command_list(seg.id);
-        }
-        for buf_id in rec.scratch_buffers.drain(..) {
-            obj.state.host.destroy_buffer(buf_id);
         }
         let wanted = default_kind_for_type(rec.list_type);
         let seg_id = if let Some(seg) = rec.segments.first_mut() {
@@ -932,6 +952,9 @@ unsafe extern "win64" fn cmd_reset(
             });
             id
         };
+        for buf_id in rec.scratch_buffers.drain(..) {
+            obj.state.host.destroy_buffer(buf_id);
+        }
         if obj.state.host.begin_command_list(seg_id).is_err() {
             return E_FAIL;
         }
@@ -3047,7 +3070,10 @@ enum UavClearValue {
 #[derive(Clone, Copy)]
 enum UavSlot {
     Buffer(BufferView),
-    StorageTexture(TextureViewId),
+    StorageTexture {
+        view_id: TextureViewId,
+        subresource: Option<UavTextureSubresource>,
+    },
 }
 
 /// Shared implementation for `ClearUnorderedAccessViewUint` (slot 49) and
@@ -3089,7 +3115,10 @@ unsafe fn record_clear_uav(
         match slots.get(resolved.slot as usize) {
             Some(CpuDescriptorSlot::Shader(Descriptor::Buffer(bv))) => UavSlot::Buffer(*bv),
             Some(CpuDescriptorSlot::Shader(Descriptor::StorageTexture(view_id))) => {
-                UavSlot::StorageTexture(*view_id)
+                UavSlot::StorageTexture {
+                    view_id: *view_id,
+                    subresource: resolved.entry.get_uav_subresource(resolved.slot),
+                }
             }
             _ => return,
         }
@@ -3152,21 +3181,44 @@ unsafe fn record_clear_uav(
             if view_len == 0 {
                 return;
             }
-            let fill_word = match value {
-                UavClearValue::Uint(v) => v[0].to_le_bytes(),
-                UavClearValue::Float(v) => v[0].to_bits().to_le_bytes(),
+            let (fill_bytes, elem_size): ([u8; 16], usize) = if let Some(fmt) = bv.format {
+                if fmt.is_block_compressed() {
+                    return;
+                }
+                let Some(packed) = (match value {
+                    UavClearValue::Uint(v) => pack_uav_clear_texel_uint(fmt, v),
+                    UavClearValue::Float(v) => pack_uav_clear_texel_float(fmt, v),
+                }) else {
+                    return;
+                };
+                packed
+            } else if bv.stride > 4 && !rects.is_empty() {
+                // Public D3D12 leaves structured-buffer ClearUAV rect units ambiguous; fail closed.
+                return;
+            } else {
+                let mut word = [0u8; 16];
+                let w = match value {
+                    UavClearValue::Uint(v) => v[0].to_le_bytes(),
+                    UavClearValue::Float(v) => v[0].to_bits().to_le_bytes(),
+                };
+                word[0..4].copy_from_slice(&w);
+                (word, 4)
             };
+            let elem_size_u64 = elem_size as u64;
             let spans: Vec<(u64, u64)> = if rects.is_empty() {
                 vec![(view_off, view_len)]
             } else {
-                let elem_count = (view_len / 4) as i64;
+                let elem_count = (view_len / elem_size_u64) as i64;
                 let mut out = Vec::with_capacity(rects.len());
                 for r in &rects {
                     if r.top <= 0 && r.bottom >= 1 {
                         let x0 = i64::from(r.left).max(0);
                         let x1 = i64::from(r.right).min(elem_count);
                         if x0 < x1 {
-                            out.push((view_off + (x0 as u64) * 4, ((x1 - x0) as u64) * 4));
+                            out.push((
+                                view_off + (x0 as u64) * elem_size_u64,
+                                ((x1 - x0) as u64) * elem_size_u64,
+                            ));
                         }
                     }
                 }
@@ -3178,7 +3230,11 @@ unsafe fn record_clear_uav(
             if max_span_len == 0 {
                 return;
             }
-            let chunk_bytes = max_span_len.min(UAV_BUFFER_CLEAR_CHUNK_BYTES);
+            // Keep the staging chunk size an exact multiple of `elem_size` when splitting large
+            // clears so every chunk starts cleanly on an element boundary.
+            let chunk_cap =
+                UAV_BUFFER_CLEAR_CHUNK_BYTES - (UAV_BUFFER_CLEAR_CHUNK_BYTES % elem_size_u64);
+            let chunk_bytes = max_span_len.min(chunk_cap.max(elem_size_u64));
             let staging_desc = BufferDesc::new(
                 chunk_bytes,
                 BufferUsage {
@@ -3197,7 +3253,7 @@ unsafe fn record_clear_uav(
             let chunk_len = chunk_bytes as usize;
             let mut pattern = vec![0u8; chunk_len];
             for (i, byte) in pattern.iter_mut().enumerate() {
-                *byte = fill_word[i % 4];
+                *byte = fill_bytes[i % elem_size];
             }
             let fill_res = obj
                 .state
@@ -3252,21 +3308,44 @@ unsafe fn record_clear_uav(
             );
             rec.record_err(r);
         }
-        (UavSlot::StorageTexture(view_id), ResourceHandle::Texture { id: tex_id, format }) => {
+        (
+            UavSlot::StorageTexture {
+                view_id,
+                subresource,
+            },
+            ResourceHandle::Texture { id: tex_id, format },
+        ) => {
             if res.state.inner.desc.dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
                 || format.is_block_compressed()
             {
                 return;
             }
+            let Some(sub) = subresource else {
+                return;
+            };
+            if sub.layer_count != 1 {
+                return;
+            }
+            let mip_levels = u32::from(res.state.inner.desc.mip_levels).max(1);
+            let array_layers = u32::from(res.state.inner.desc.depth_or_array_size).max(1);
+            if sub.base_mip >= mip_levels || sub.base_layer >= array_layers {
+                return;
+            }
             let Some(bpp) = format.bytes_per_pixel() else {
                 return;
+            };
+            let range = SubresourceRange {
+                aspect: format.aspect(),
+                base_mip: sub.base_mip,
+                mip_count: 1,
+                base_layer: sub.base_layer,
+                layer_count: 1,
             };
             // Fast path: full-view float clear on an RT-capable texture.
             if rects.is_empty()
                 && (res.state.inner.desc.flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) != 0
                 && let UavClearValue::Float(color) = value
             {
-                let range = SubresourceRange::single(format.aspect());
                 rec.end_pass_if_active(&*obj.state.host);
                 let Some(seg) = rec.active_segment() else {
                     return;
@@ -3303,11 +3382,19 @@ unsafe fn record_clear_uav(
             }) else {
                 return;
             };
-            let Ok(tex_w) = u32::try_from(res.state.inner.desc.width) else {
+            let Ok(base_w) = u32::try_from(res.state.inner.desc.width) else {
                 return;
             };
-            let tex_h = res.state.inner.desc.height;
-            if tex_w == 0 || tex_h == 0 {
+            let tex_w = base_w.checked_shr(sub.base_mip).unwrap_or(0).max(1);
+            let tex_h = res
+                .state
+                .inner
+                .desc
+                .height
+                .checked_shr(sub.base_mip)
+                .unwrap_or(0)
+                .max(1);
+            if base_w == 0 || res.state.inner.desc.height == 0 {
                 return;
             }
             struct PreparedRect {
@@ -3412,7 +3499,6 @@ unsafe fn record_clear_uav(
             if prepared.is_empty() {
                 return;
             }
-            let range = SubresourceRange::single(format.aspect());
             rec.end_pass_if_active(&*obj.state.host);
             let Some(seg) = rec.active_segment() else {
                 return;
@@ -3434,8 +3520,11 @@ unsafe fn record_clear_uav(
                     buffer_offset: 0,
                     row_pitch: rect.row_pitch,
                     slice_pitch: rect.slice_pitch,
-                    texture: TextureSubresource::whole(tex_id, format.aspect())
-                        .at(Offset3::new(rect.x0, rect.y0, 0)),
+                    texture: TextureSubresource {
+                        texture: tex_id,
+                        subresource: range,
+                        offset: Offset3::new(rect.x0, rect.y0, 0),
+                    },
                     extent: Extent3::texture_2d(rect.w, rect.h),
                 };
                 let r = obj.state.host.copy_buffer_to_texture(cmd, &copy);
@@ -3510,9 +3599,11 @@ unsafe extern "win64" fn cmd_clear_unordered_access_view_float(
 
 /// `ID3D12GraphicsCommandList::ResolveSubresource` (public slot 19).
 ///
-/// Single-sample resolves (`1 -> 1`) lower directly to `HostGpu::copy_texture`. True MSAA resolves
-/// (`src_samples > 1 -> 1`) emit a one-shot trace diagnostic when `NYXIA_TRACE_D3D12` is set and
-/// return without calling `copy_texture` (pinned `HostGpu` has no `resolve_texture` method).
+/// This slice scopes `ResolveSubresource` to single-sample (`1 -> 1`) resolves, lowered directly
+/// to `HostGpu::copy_texture`. True MSAA resolves (`src_samples > 1 -> 1`) remain tracked under
+/// issue #192 pending an upstream Gantry `HostGpu::resolve_texture` method; they emit a one-shot
+/// diagnostic when `NYXIA_TRACE_D3D12` is set and return without calling `copy_texture` or
+/// poisoning `rec.last_error`.
 unsafe extern "win64" fn cmd_resolve_subresource(
     this: *mut c_void,
     p_dst_resource: *mut c_void,

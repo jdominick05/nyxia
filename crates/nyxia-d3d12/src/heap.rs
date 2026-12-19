@@ -228,6 +228,20 @@ pub(crate) enum HeapCpuBacking {
     Placed(PlacementBacking),
 }
 
+/// Subresource metadata recorded for a `TEXTURE2D` / `TEXTURE2DARRAY` UAV descriptor slot.
+///
+/// Stored in a sparse side table on [`HeapEntry`] so existing [`CpuDescriptorSlot::Shader`]
+/// matches remain unchanged and non-UAV heaps incur zero extra slot allocation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UavTextureSubresource {
+    /// First mip level addressed by the view.
+    pub base_mip: u32,
+    /// First array slice addressed by the view.
+    pub base_layer: u32,
+    /// Number of array slices addressed by the view.
+    pub layer_count: u32,
+}
+
 /// Per-heap backing entry stored in [`DescriptorRegistry`].
 pub struct HeapEntry {
     /// Heap description.
@@ -236,11 +250,78 @@ pub struct HeapEntry {
     pub host_heap: Option<DescriptorHeapId>,
     /// CPU-side slot mirror (used for RTV/DSV and descriptor validation).
     pub slots: RwLock<Vec<CpuDescriptorSlot>>,
+    /// Sparse per-slot subresource metadata for `TEXTURE2D` / `TEXTURE2DARRAY` UAV views.
+    uav_subresources: RwLock<HashMap<u32, UavTextureSubresource>>,
     cpu_backing: HeapCpuBacking,
     com_ptr: AtomicUsize,
 }
 
 impl HeapEntry {
+    /// Record or clear subresource metadata for a UAV descriptor slot.
+    pub fn set_uav_subresource(&self, slot: u32, sub: Option<UavTextureSubresource>) {
+        let mut map = self
+            .uav_subresources
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        match sub {
+            Some(meta) => {
+                map.insert(slot, meta);
+            }
+            None => {
+                map.remove(&slot);
+            }
+        }
+    }
+
+    /// Look up subresource metadata for a UAV descriptor slot, if present.
+    #[must_use]
+    pub fn get_uav_subresource(&self, slot: u32) -> Option<UavTextureSubresource> {
+        self.uav_subresources
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&slot)
+            .copied()
+    }
+
+    /// Copy UAV subresource metadata from `[src_start..src_start + count)` in `src` to
+    /// `[dst_start..dst_start + count)` in `self`, clearing destination entries whose source
+    /// slot has no metadata.
+    pub fn copy_uav_subresources_from(
+        &self,
+        src: &HeapEntry,
+        src_start: u32,
+        dst_start: u32,
+        count: u32,
+    ) {
+        if count == 0 {
+            return;
+        }
+        let snapshot: Vec<Option<UavTextureSubresource>> = {
+            let src_map = src
+                .uav_subresources
+                .read()
+                .unwrap_or_else(|p| p.into_inner());
+            (0..count)
+                .map(|i| src_map.get(&(src_start + i)).copied())
+                .collect()
+        };
+        let mut dst_map = self
+            .uav_subresources
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        for (i, meta) in snapshot.into_iter().enumerate() {
+            let dst_slot = dst_start + i as u32;
+            match meta {
+                Some(m) => {
+                    dst_map.insert(dst_slot, m);
+                }
+                None => {
+                    dst_map.remove(&dst_slot);
+                }
+            }
+        }
+    }
+
     /// Address of the first CPU descriptor slot in this heap's backing storage.
     ///
     /// For an owned heap this is the host-allocated 32-byte-aligned slot storage pointer; for
@@ -701,6 +782,7 @@ pub(crate) fn new_descriptor_heap(
         desc,
         host_heap,
         slots: RwLock::new(slots),
+        uav_subresources: RwLock::new(HashMap::new()),
         cpu_backing,
         com_ptr: AtomicUsize::new(0),
     });
@@ -915,6 +997,7 @@ mod tests {
             },
             host_heap: None,
             slots: RwLock::new(slots),
+            uav_subresources: RwLock::new(HashMap::new()),
             cpu_backing: HeapCpuBacking::Owned(storage),
             com_ptr: AtomicUsize::new(0),
         })
@@ -931,6 +1014,7 @@ mod tests {
             },
             host_heap: None,
             slots: RwLock::new(slots),
+            uav_subresources: RwLock::new(HashMap::new()),
             cpu_backing: HeapCpuBacking::Placed(PlacementBacking {
                 address,
                 byte_len: count as usize * DESCRIPTOR_HANDLE_INCREMENT,
@@ -1359,6 +1443,7 @@ mod tests {
                 },
                 host_heap: None,
                 slots: RwLock::new(vec![CpuDescriptorSlot::Empty; 4]),
+                uav_subresources: RwLock::new(HashMap::new()),
                 cpu_backing: HeapCpuBacking::Placed(PlacementBacking { address, byte_len }),
                 com_ptr: AtomicUsize::new(0),
             })

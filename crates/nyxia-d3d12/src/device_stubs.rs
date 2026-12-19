@@ -81,10 +81,15 @@ hresult_notimpl_stub!(dev_create_reserved_resource, 30, "CreateReservedResource"
 hresult_notimpl_stub!(dev_create_shared_handle, 31, "CreateSharedHandle");
 hresult_notimpl_stub!(dev_open_shared_handle, 32, "OpenSharedHandle");
 hresult_notimpl_stub!(dev_open_shared_handle_by_name, 33, "OpenSharedHandleByName");
+/// Maximum object pointers inspected in a single `MakeResident` / `Evict` batch.
+///
+/// Rejects oversized counts (such as `u32::MAX`) before reading `pp_objects`.
+const MAX_RESIDENCY_BATCH: u32 = 65_536;
+
 /// Validate a `MakeResident` / `Evict` batch call without dereferencing any object entry.
 ///
-/// Gantry manages GPU residency internally, so after validating `this`, the pointer-array
-/// layout, and that every element is non-null, both methods succeed with `S_OK`.
+/// Gantry manages GPU residency internally, so after validating `this`, the bounded count, the
+/// pointer-array layout, and that every element is non-null, both methods succeed with `S_OK`.
 unsafe fn validate_residency_batch(
     slot: u32,
     method: &'static str,
@@ -98,6 +103,9 @@ unsafe fn validate_residency_batch(
     }
     if num_objects == 0 {
         return S_OK;
+    }
+    if num_objects > MAX_RESIDENCY_BATCH {
+        return E_INVALIDARG;
     }
     if pp_objects.is_null() {
         return E_INVALIDARG;
