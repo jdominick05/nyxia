@@ -3,6 +3,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
+use std::mem::{align_of, offset_of, size_of};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -31,7 +32,11 @@ use gantry_host_api::{GpuError, GpuResult, HostGpu};
 use nyxia_d3d12::com::{ComPtr, DXGI_ERROR_DEVICE_REMOVED, E_FAIL, E_INVALIDARG, S_OK};
 use nyxia_d3d12::dxgi::{DXGI_SWAP_CHAIN_DESC1, FrameSink, IDXGISwapChain3, create_dxgi_factory4};
 use nyxia_d3d12::exports::D3D12RuntimeContext;
-use nyxia_d3d12::queue::{ID3D12CommandQueue, new_command_queue};
+use nyxia_d3d12::queue::{
+    D3D12XBOX_PRESENT_PLANE_PARAMETERS, ID3D12CommandQueue, ID3D12CommandQueueVtbl,
+    XBOX_QUEUE_PRESENT_X_DISCOVERY_INDEX, XBOX_QUEUE_PRESENT_X_SLOT, XboxQueueExtensionFn,
+    is_active_queue, new_command_queue,
+};
 use nyxia_d3d12::resource::{ID3D12Resource, ResourceHandle, UploadTracker, new_resource};
 use nyxia_d3d12::types::{
     D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_DESC, D3D12_HEAP_FLAG_NONE,
@@ -1315,4 +1320,379 @@ fn swap_chain_present_recovers_after_mid_record_error() {
     drop(sc);
     drop(factory);
     host.assert_balanced_handles();
+}
+
+unsafe fn call_present_x(
+    queue_ptr: *mut c_void,
+    vtbl: &ID3D12CommandQueueVtbl,
+    plane_count: usize,
+    p_plane_params: usize,
+    p_present_params: usize,
+) -> i32 {
+    let slot_fn: XboxQueueExtensionFn =
+        vtbl.xbox_discovery.slots[XBOX_QUEUE_PRESENT_X_DISCOVERY_INDEX];
+    // SAFETY: Caller supplies arguments matching the `PresentX` test contract.
+    unsafe { slot_fn(queue_ptr, plane_count, p_plane_params, p_present_params) }
+}
+
+#[test]
+fn present_x_struct_layout_and_slot32_offset() {
+    assert_eq!(size_of::<D3D12XBOX_PRESENT_PLANE_PARAMETERS>(), 0x48);
+    assert_eq!(align_of::<D3D12XBOX_PRESENT_PLANE_PARAMETERS>(), 8);
+    assert_eq!(offset_of!(D3D12XBOX_PRESENT_PLANE_PARAMETERS, token), 0x00);
+    assert_eq!(
+        offset_of!(D3D12XBOX_PRESENT_PLANE_PARAMETERS, resource_count),
+        0x08
+    );
+    assert_eq!(offset_of!(D3D12XBOX_PRESENT_PLANE_PARAMETERS, _pad0), 0x0C);
+    assert_eq!(
+        offset_of!(D3D12XBOX_PRESENT_PLANE_PARAMETERS, pp_resources),
+        0x10
+    );
+    assert_eq!(
+        offset_of!(D3D12XBOX_PRESENT_PLANE_PARAMETERS, p_source_rects),
+        0x18
+    );
+    assert_eq!(
+        offset_of!(D3D12XBOX_PRESENT_PLANE_PARAMETERS, p_destination_rects),
+        0x20
+    );
+    assert_eq!(
+        offset_of!(D3D12XBOX_PRESENT_PLANE_PARAMETERS, color_space),
+        0x28
+    );
+    assert_eq!(
+        offset_of!(D3D12XBOX_PRESENT_PLANE_PARAMETERS, _reserved),
+        0x2C
+    );
+    assert_eq!(XBOX_QUEUE_PRESENT_X_SLOT, 32);
+    assert_eq!(XBOX_QUEUE_PRESENT_X_DISCOVERY_INDEX, 13);
+    assert_eq!(
+        offset_of!(ID3D12CommandQueueVtbl, xbox_discovery)
+            + XBOX_QUEUE_PRESENT_X_DISCOVERY_INDEX * size_of::<XboxQueueExtensionFn>(),
+        0x100
+    );
+
+    let default_params = D3D12XBOX_PRESENT_PLANE_PARAMETERS::default();
+    assert_eq!(default_params.token, 0);
+    assert_eq!(default_params.resource_count, 0);
+    assert_eq!(default_params._pad0, 0);
+    assert!(default_params.pp_resources.is_null());
+    assert!(default_params.p_source_rects.is_null());
+    assert!(default_params.p_destination_rects.is_null());
+    assert_eq!(default_params.color_space, 0);
+    assert_eq!(default_params._reserved, [0; 7]);
+}
+
+#[test]
+fn present_x_publishes_frame_and_supports_headless_mode() {
+    let _guard = CONTEXT_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let (host, dyn_host) = host_pair(ReadbackFaults::default());
+    let sink = Arc::new(FrameSink::new());
+    let queue = make_queue(Arc::clone(&dyn_host));
+    let qp = queue.as_void_ptr();
+    assert!(is_active_queue(qp));
+    // SAFETY: `queue` is live and owns a static vtable.
+    let vtbl = unsafe { &*queue.vtbl };
+
+    let width = 3u32;
+    let height = 2u32;
+    let mut pixels = Vec::with_capacity((width * height * 4) as usize);
+    for y in 0..height {
+        for x in 0..width {
+            pixels.extend_from_slice(&[(x * 50) as u8, (y * 90) as u8, 0x33, 0xFF]);
+        }
+    }
+    let res = make_texture_resource(
+        &host,
+        &dyn_host,
+        width,
+        height,
+        Format::R8G8B8A8Unorm,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        1,
+        3,
+        Some(pixels.clone()),
+    );
+    let resources = [res.as_void_ptr()];
+    let plane0 = D3D12XBOX_PRESENT_PLANE_PARAMETERS {
+        token: 42,
+        resource_count: 1,
+        pp_resources: resources.as_ptr(),
+        ..Default::default()
+    };
+
+    // Live FrameSink path (including upper 32 bits set in plane_count register).
+    queue.set_frame_sink(Some(Arc::clone(&sink)));
+    let plane_count_with_high_bits = (0xDEAD_BEEF_usize << 32) | 1;
+    // SAFETY: `queue`, `plane0`, and `resources` are live and valid.
+    let hr = unsafe {
+        call_present_x(
+            qp,
+            vtbl,
+            plane_count_with_high_bits,
+            (&plane0 as *const D3D12XBOX_PRESENT_PLANE_PARAMETERS) as usize,
+            0,
+        )
+    };
+    assert_eq!(hr, S_OK);
+    assert_eq!(queue.presented_frame_count(), 1);
+    assert_eq!(sink.frame_count(), 1);
+    let frame = sink.latest_frame().expect("PresentX published frame");
+    assert_eq!(frame.width, width);
+    assert_eq!(frame.height, height);
+    assert_eq!(frame.rgba8, pixels);
+    assert_eq!(frame.frame_index, 0);
+
+    // Unaligned `p_plane_params` and `pp_resources` are read via `read_unaligned`.
+    let mut unaligned_res_buf = vec![0u8; size_of::<*mut c_void>() + 1];
+    let unaligned_res_ptr = unsafe { unaligned_res_buf.as_mut_ptr().add(1) };
+    // SAFETY: `unaligned_res_ptr` has room for one pointer.
+    unsafe {
+        std::ptr::write_unaligned(unaligned_res_ptr.cast::<*mut c_void>(), res.as_void_ptr());
+    }
+    let plane0_unaligned_res = D3D12XBOX_PRESENT_PLANE_PARAMETERS {
+        token: 77,
+        resource_count: 1,
+        pp_resources: unaligned_res_ptr.cast::<*mut c_void>(),
+        ..Default::default()
+    };
+    let mut unaligned_plane_buf = vec![0u8; size_of::<D3D12XBOX_PRESENT_PLANE_PARAMETERS>() + 1];
+    let unaligned_plane_ptr = unsafe { unaligned_plane_buf.as_mut_ptr().add(1) };
+    // SAFETY: `unaligned_plane_ptr` has room for one `D3D12XBOX_PRESENT_PLANE_PARAMETERS`.
+    unsafe {
+        std::ptr::write_unaligned(
+            unaligned_plane_ptr.cast::<D3D12XBOX_PRESENT_PLANE_PARAMETERS>(),
+            plane0_unaligned_res,
+        );
+    }
+    // SAFETY: `queue` and unaligned buffers remain live for the duration of the call.
+    let hr = unsafe { call_present_x(qp, vtbl, 1, unaligned_plane_ptr as usize, 0) };
+    assert_eq!(hr, S_OK);
+    assert_eq!(queue.presented_frame_count(), 2);
+    assert_eq!(sink.frame_count(), 2);
+    assert_eq!(sink.latest_frame().expect("unaligned frame").rgba8, pixels);
+
+    // Headless mode (no per-queue or runtime-context FrameSink).
+    let (hl_host, hl_dyn_host) = host_pair(ReadbackFaults::default());
+    let hl_queue = make_queue(Arc::clone(&hl_dyn_host));
+    let hl_res = make_texture_resource(
+        &hl_host,
+        &hl_dyn_host,
+        4,
+        4,
+        Format::R8G8B8A8Unorm,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        1,
+        3,
+        None,
+    );
+    let hl_resources = [hl_res.as_void_ptr()];
+    let hl_plane0 = D3D12XBOX_PRESENT_PLANE_PARAMETERS {
+        token: 99,
+        resource_count: 1,
+        pp_resources: hl_resources.as_ptr(),
+        ..Default::default()
+    };
+    // SAFETY: `hl_queue`, `hl_plane0`, and `hl_resources` are live and valid.
+    let hl_hr = unsafe {
+        call_present_x(
+            hl_queue.as_void_ptr(),
+            &*hl_queue.vtbl,
+            1,
+            (&hl_plane0 as *const D3D12XBOX_PRESENT_PLANE_PARAMETERS) as usize,
+            0,
+        )
+    };
+    assert_eq!(hl_hr, S_OK);
+    assert_eq!(hl_queue.presented_frame_count(), 1);
+    assert_eq!(hl_host.total_readback_allocations(), 0);
+
+    drop(queue);
+    assert!(!is_active_queue(qp));
+    host.assert_balanced_handles();
+    drop(hl_queue);
+    hl_host.assert_balanced_handles();
+}
+
+#[test]
+fn present_x_stop_requested_returns_device_removed() {
+    let (host, dyn_host) = host_pair(ReadbackFaults::default());
+    let sink = Arc::new(FrameSink::new());
+    sink.request_stop();
+
+    let queue = make_queue(Arc::clone(&dyn_host));
+    queue.set_frame_sink(Some(Arc::clone(&sink)));
+    let res = make_texture_resource(
+        &host,
+        &dyn_host,
+        4,
+        4,
+        Format::R8G8B8A8Unorm,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        1,
+        3,
+        None,
+    );
+    let resources = [res.as_void_ptr()];
+    let plane0 = D3D12XBOX_PRESENT_PLANE_PARAMETERS {
+        token: 5,
+        resource_count: 1,
+        pp_resources: resources.as_ptr(),
+        ..Default::default()
+    };
+
+    // SAFETY: `queue`, `plane0`, and `resources` are live and valid.
+    let hr = unsafe {
+        call_present_x(
+            queue.as_void_ptr(),
+            &*queue.vtbl,
+            1,
+            (&plane0 as *const D3D12XBOX_PRESENT_PLANE_PARAMETERS) as usize,
+            0,
+        )
+    };
+    assert_eq!(hr, DXGI_ERROR_DEVICE_REMOVED);
+    assert_eq!(sink.frame_count(), 0);
+    assert_eq!(queue.presented_frame_count(), 0);
+    assert_eq!(host.total_readback_allocations(), 0);
+}
+
+#[test]
+fn present_x_rejects_invalid_arguments_without_incrementing_count() {
+    let (host, dyn_host) = host_pair(ReadbackFaults::default());
+    let sink = Arc::new(FrameSink::new());
+    let queue = make_queue(Arc::clone(&dyn_host));
+    queue.set_frame_sink(Some(Arc::clone(&sink)));
+    let qp = queue.as_void_ptr();
+    // SAFETY: `queue` is live and owns a static vtable.
+    let vtbl = unsafe { &*queue.vtbl };
+
+    let res = make_texture_resource(
+        &host,
+        &dyn_host,
+        4,
+        4,
+        Format::R8G8B8A8Unorm,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        1,
+        3,
+        None,
+    );
+    let valid_resources = [res.as_void_ptr()];
+    let valid_plane = D3D12XBOX_PRESENT_PLANE_PARAMETERS {
+        token: 1,
+        resource_count: 1,
+        pp_resources: valid_resources.as_ptr(),
+        ..Default::default()
+    };
+    let valid_plane_addr = (&valid_plane as *const D3D12XBOX_PRESENT_PLANE_PARAMETERS) as usize;
+
+    // Invalid `this`: null and unregistered/bogus.
+    assert_eq!(
+        unsafe { call_present_x(std::ptr::null_mut(), vtbl, 1, valid_plane_addr, 0) },
+        E_INVALIDARG
+    );
+    let bogus_this = std::ptr::without_provenance_mut::<c_void>(0xDEAD_BEEF);
+    assert_eq!(
+        unsafe { call_present_x(bogus_this, vtbl, 1, valid_plane_addr, 0) },
+        E_INVALIDARG
+    );
+
+    // Invalid `plane_count`: 0, > 4, and low 32 bits equal to 0.
+    for bad_plane_count in [0usize, 5, u32::MAX as usize, 1usize << 32] {
+        assert_eq!(
+            unsafe { call_present_x(qp, vtbl, bad_plane_count, valid_plane_addr, 0) },
+            E_INVALIDARG,
+            "expected E_INVALIDARG for plane_count={bad_plane_count:#x}"
+        );
+    }
+
+    // Null `p_plane_params`.
+    assert_eq!(unsafe { call_present_x(qp, vtbl, 1, 0, 0) }, E_INVALIDARG);
+
+    // `resource_count == 0`.
+    let zero_res_count = D3D12XBOX_PRESENT_PLANE_PARAMETERS {
+        token: 2,
+        resource_count: 0,
+        pp_resources: valid_resources.as_ptr(),
+        ..Default::default()
+    };
+    assert_eq!(
+        unsafe {
+            call_present_x(
+                qp,
+                vtbl,
+                1,
+                (&zero_res_count as *const D3D12XBOX_PRESENT_PLANE_PARAMETERS) as usize,
+                0,
+            )
+        },
+        E_INVALIDARG
+    );
+
+    // Null `pp_resources`.
+    let null_pp_resources = D3D12XBOX_PRESENT_PLANE_PARAMETERS {
+        token: 3,
+        resource_count: 1,
+        pp_resources: std::ptr::null(),
+        ..Default::default()
+    };
+    assert_eq!(
+        unsafe {
+            call_present_x(
+                qp,
+                vtbl,
+                1,
+                (&null_pp_resources as *const D3D12XBOX_PRESENT_PLANE_PARAMETERS) as usize,
+                0,
+            )
+        },
+        E_INVALIDARG
+    );
+
+    // Null resource pointer inside `pp_resources`.
+    let null_res_array = [std::ptr::null_mut::<c_void>()];
+    let null_res_entry = D3D12XBOX_PRESENT_PLANE_PARAMETERS {
+        token: 4,
+        resource_count: 1,
+        pp_resources: null_res_array.as_ptr(),
+        ..Default::default()
+    };
+    assert_eq!(
+        unsafe {
+            call_present_x(
+                qp,
+                vtbl,
+                1,
+                (&null_res_entry as *const D3D12XBOX_PRESENT_PLANE_PARAMETERS) as usize,
+                0,
+            )
+        },
+        E_INVALIDARG
+    );
+
+    assert_eq!(sink.frame_count(), 0);
+    assert_eq!(queue.presented_frame_count(), 0);
+    assert_eq!(host.total_readback_allocations(), 0);
+
+    // Dropped `this` must be unregistered and rejected before dereferencing.
+    let dropped_queue = make_queue(Arc::clone(&dyn_host));
+    let dropped_ptr = dropped_queue.as_void_ptr();
+    let dropped_vtbl = dropped_queue.vtbl;
+    assert!(is_active_queue(dropped_ptr));
+    drop(dropped_queue);
+    assert!(!is_active_queue(dropped_ptr));
+    // SAFETY: `dropped_vtbl` points to the static `QUEUE_VTBL`; `dropped_ptr` is rejected by
+    // `is_active_queue` before dereferencing.
+    assert_eq!(
+        unsafe { call_present_x(dropped_ptr, &*dropped_vtbl, 1, valid_plane_addr, 0) },
+        E_INVALIDARG
+    );
+    assert_eq!(sink.frame_count(), 0);
+    assert_eq!(queue.presented_frame_count(), 0);
 }

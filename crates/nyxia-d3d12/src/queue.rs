@@ -3,13 +3,14 @@
 //! [`ID3D12CommandQueueVtbl`] mirrors the canonical 19-slot public `ID3D12CommandQueue`
 //! prefix (slots `0..=18`) from the public Windows SDK `um/d3d12.h` header, followed by a
 //! bounded, nyxia-owned 32-slot Xbox queue-extension discovery tail (slots `19..=50`,
-//! mirroring [`crate::xbox_device`]). No official Xbox method name or slot mapping is claimed
-//! for the discovery tail; see [`XBOX_QUEUE_EXT_BASE_SLOT`].
+//! mirroring [`crate::xbox_device`]). Slot `32` (discovery index `13`, byte offset `0x100`)
+//! is wired to `PresentX`; the remaining 31 discovery slots are traced `E_NOTIMPL` stubs.
 
+use std::collections::HashSet;
 use std::ffi::c_void;
-use std::mem::align_of;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::mem::{align_of, offset_of, size_of};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Instant;
 
 use gantry_host_api::command::SubmitDesc;
@@ -37,11 +38,126 @@ pub const PUBLIC_QUEUE_SLOT_COUNT: u32 = 19;
 /// First vtable slot index of the nyxia-owned Xbox queue discovery region (byte offset 152).
 pub const XBOX_QUEUE_EXT_BASE_SLOT: u32 = 19;
 
-/// Number of distinct traced discovery slots (slots `19..=50`, byte offsets `152..408`).
+/// Number of distinct discovery slots (slots `19..=50`, byte offsets `152..408`).
 pub const XBOX_QUEUE_EXT_SLOT_COUNT: usize = 32;
+
+/// Vtable slot index of Xbox `ID3D12CommandQueue::PresentX` (byte offset `0x100`).
+pub const XBOX_QUEUE_PRESENT_X_SLOT: u32 = 32;
+
+/// Discovery-tail array index corresponding to [`XBOX_QUEUE_PRESENT_X_SLOT`].
+pub const XBOX_QUEUE_PRESENT_X_DISCOVERY_INDEX: usize =
+    (XBOX_QUEUE_PRESENT_X_SLOT - XBOX_QUEUE_EXT_BASE_SLOT) as usize;
+
+/// Maximum plane count accepted by Xbox `PresentX`.
+const XBOX_QUEUE_PRESENT_X_MAX_PLANES: u32 = 4;
+
+/// Process-wide cap on `NYXIA_TRACE_D3D12`-gated `PresentX` trace lines.
+const QUEUE_PRESENT_X_TRACE_CAP: u32 = 64;
 
 /// Synthetic GPU/CPU timestamp clock frequency in ticks per second (1 GHz virtual clock).
 pub const QUEUE_TIMESTAMP_FREQUENCY_HZ: u64 = 1_000_000_000;
+
+/// Win64 ABI `D3D12XBOX_PRESENT_PLANE_PARAMETERS` (72 bytes, `0x48` stride, align 8).
+#[repr(C)]
+#[allow(non_camel_case_types)]
+#[derive(Clone, Copy, Debug)]
+pub struct D3D12XBOX_PRESENT_PLANE_PARAMETERS {
+    /// `+0x00`: `D3D12XBOX_FRAME_PIPELINE_TOKEN` for this plane.
+    pub token: u64,
+    /// `+0x08`: Number of resource pointers in `pp_resources`.
+    pub resource_count: u32,
+    /// `+0x0C`: Padding before `pp_resources`.
+    pub _pad0: u32,
+    /// `+0x10`: Pointer to an array of `resource_count` `ID3D12Resource*` pointers.
+    pub pp_resources: *const *mut c_void,
+    /// `+0x18`: Optional pointer to source rectangles.
+    pub p_source_rects: *const c_void,
+    /// `+0x20`: Optional pointer to destination rectangles.
+    pub p_destination_rects: *const c_void,
+    /// `+0x28`: Color space enum value.
+    pub color_space: u32,
+    /// `+0x2C`: Trailing optional color and HDR fields.
+    pub _reserved: [u32; 7],
+}
+
+impl Default for D3D12XBOX_PRESENT_PLANE_PARAMETERS {
+    fn default() -> Self {
+        Self {
+            token: 0,
+            resource_count: 0,
+            _pad0: 0,
+            pp_resources: std::ptr::null(),
+            p_source_rects: std::ptr::null(),
+            p_destination_rects: std::ptr::null(),
+            color_space: 0,
+            _reserved: [0; 7],
+        }
+    }
+}
+
+const _: () = {
+    assert!(size_of::<D3D12XBOX_PRESENT_PLANE_PARAMETERS>() == 0x48);
+    assert!(align_of::<D3D12XBOX_PRESENT_PLANE_PARAMETERS>() == 8);
+    assert!(offset_of!(D3D12XBOX_PRESENT_PLANE_PARAMETERS, token) == 0x00);
+    assert!(offset_of!(D3D12XBOX_PRESENT_PLANE_PARAMETERS, resource_count) == 0x08);
+    assert!(offset_of!(D3D12XBOX_PRESENT_PLANE_PARAMETERS, _pad0) == 0x0C);
+    assert!(offset_of!(D3D12XBOX_PRESENT_PLANE_PARAMETERS, pp_resources) == 0x10);
+    assert!(offset_of!(D3D12XBOX_PRESENT_PLANE_PARAMETERS, p_source_rects) == 0x18);
+    assert!(offset_of!(D3D12XBOX_PRESENT_PLANE_PARAMETERS, p_destination_rects) == 0x20);
+    assert!(offset_of!(D3D12XBOX_PRESENT_PLANE_PARAMETERS, color_space) == 0x28);
+    assert!(offset_of!(D3D12XBOX_PRESENT_PLANE_PARAMETERS, _reserved) == 0x2C);
+    assert!(XBOX_QUEUE_PRESENT_X_SLOT == 32);
+    assert!(XBOX_QUEUE_PRESENT_X_DISCOVERY_INDEX == 13);
+    assert!(
+        offset_of!(ID3D12CommandQueueVtbl, xbox_discovery)
+            + XBOX_QUEUE_PRESENT_X_DISCOVERY_INDEX * size_of::<XboxQueueExtensionFn>()
+            == 0x100
+    );
+};
+
+/// Process-wide registry of live `ID3D12CommandQueue` COM object pointers.
+///
+/// Stores only integer addresses; pointers are never dereferenced while the lock is held.
+static ACTIVE_QUEUES: OnceLock<RwLock<HashSet<usize>>> = OnceLock::new();
+
+fn active_queues() -> &'static RwLock<HashSet<usize>> {
+    ACTIVE_QUEUES.get_or_init(|| RwLock::new(HashSet::new()))
+}
+
+fn register_queue(this: *mut c_void) {
+    let key = this as usize;
+    if key == 0 {
+        return;
+    }
+    active_queues()
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key);
+}
+
+fn unregister_queue(this: *mut c_void) {
+    let key = this as usize;
+    if key == 0 {
+        return;
+    }
+    active_queues()
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&key);
+}
+
+/// Return `true` if `this` currently refers to a live registered `ID3D12CommandQueue`.
+#[must_use]
+pub fn is_active_queue(this: *const c_void) -> bool {
+    let key = this as usize;
+    if key == 0 {
+        return false;
+    }
+    active_queues()
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&key)
+}
 
 /// Win64 ABI signature shared by every Xbox queue discovery slot stub.
 ///
@@ -49,15 +165,14 @@ pub const QUEUE_TIMESTAMP_FREQUENCY_HZ: u64 = 1_000_000_000;
 /// they are never dereferenced.
 pub type XboxQueueExtensionFn = unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> i32;
 
-/// Trailing nyxia-owned Xbox queue discovery vtable region (32 distinct function pointers).
+/// Trailing nyxia-owned Xbox queue discovery vtable region (32 function pointers).
 ///
 /// Appended after the 19 public `ID3D12CommandQueue` slots in [`ID3D12CommandQueueVtbl`];
-/// byte offset 152, size 256 bytes. Every slot is a distinct traced `E_NOTIMPL` stub; no
-/// official Xbox method name or slot mapping is asserted.
+/// byte offset 152, size 256 bytes. Slot `32` (index `13`, byte offset `0x100`) is bound
+/// to `PresentX`; the other 31 slots are distinct traced `E_NOTIMPL` stubs.
 #[repr(C)]
 pub struct ID3D12CommandQueueXboxDiscoveryVtbl {
-    /// Distinct traced `E_NOTIMPL` stubs for slots `19..=50`, offset by
-    /// [`XBOX_QUEUE_EXT_BASE_SLOT`].
+    /// Discovery-tail entries for slots `19..=50`, offset by [`XBOX_QUEUE_EXT_BASE_SLOT`].
     pub slots: [XboxQueueExtensionFn; XBOX_QUEUE_EXT_SLOT_COUNT],
 }
 
@@ -142,6 +257,17 @@ pub struct CommandQueueState {
     presented_frames: AtomicU64,
     /// Creation timestamp used for `PresentedFrame::elapsed_ms`.
     created_at: Instant,
+    /// Registered COM object pointer cleared from `ACTIVE_QUEUES` on drop.
+    com_this: AtomicUsize,
+}
+
+impl Drop for CommandQueueState {
+    fn drop(&mut self) {
+        let this = self.com_this.load(Ordering::Acquire);
+        if this != 0 {
+            unregister_queue(this as *mut c_void);
+        }
+    }
 }
 
 impl CommandQueueState {
@@ -371,7 +497,7 @@ pub fn new_command_queue(
     upload_tracker: Arc<UploadTracker>,
     desc: D3D12_COMMAND_QUEUE_DESC,
 ) -> ComPtr<ID3D12CommandQueue> {
-    ComObject::new(
+    let ptr = ComObject::new(
         &QUEUE_VTBL,
         CommandQueueState {
             host,
@@ -381,8 +507,13 @@ pub fn new_command_queue(
             readback: Mutex::new(None),
             presented_frames: AtomicU64::new(0),
             created_at: Instant::now(),
+            com_this: AtomicUsize::new(0),
         },
-    )
+    );
+    let this = ptr.as_void_ptr();
+    ptr.state.com_this.store(this as usize, Ordering::Release);
+    register_queue(this);
+    ptr
 }
 
 macro_rules! queue_xbox_discovery_stub {
@@ -413,7 +544,6 @@ queue_xbox_discovery_stub!(queue_xbox_ext_slot_09, 9);
 queue_xbox_discovery_stub!(queue_xbox_ext_slot_10, 10);
 queue_xbox_discovery_stub!(queue_xbox_ext_slot_11, 11);
 queue_xbox_discovery_stub!(queue_xbox_ext_slot_12, 12);
-queue_xbox_discovery_stub!(queue_xbox_ext_slot_13, 13);
 queue_xbox_discovery_stub!(queue_xbox_ext_slot_14, 14);
 queue_xbox_discovery_stub!(queue_xbox_ext_slot_15, 15);
 queue_xbox_discovery_stub!(queue_xbox_ext_slot_16, 16);
@@ -433,10 +563,54 @@ queue_xbox_discovery_stub!(queue_xbox_ext_slot_29, 29);
 queue_xbox_discovery_stub!(queue_xbox_ext_slot_30, 30);
 queue_xbox_discovery_stub!(queue_xbox_ext_slot_31, 31);
 
+/// Xbox `ID3D12CommandQueue::PresentX` handler (vtable slot `32`, discovery index `13`,
+/// byte offset `0x100`).
+///
+/// Validates the active queue pointer, plane count (`1..=4`), and plane 0 resource pointer,
+/// then delegates direct presentation to [`CommandQueueState::present_resource_ptr`].
+unsafe extern "win64" fn xbox_queue_present_x(
+    this: *mut c_void,
+    plane_count: usize,
+    p_plane_params: usize,
+    _p_present_params: usize,
+) -> i32 {
+    if !is_active_queue(this) {
+        trace_present_x(0, 0, 0, E_INVALIDARG);
+        return E_INVALIDARG;
+    }
+    let planes = plane_count as u32;
+    if !(1..=XBOX_QUEUE_PRESENT_X_MAX_PLANES).contains(&planes) || p_plane_params == 0 {
+        trace_present_x(planes, 0, 0, E_INVALIDARG);
+        return E_INVALIDARG;
+    }
+    // SAFETY: Caller passes a readable array of at least `planes` elements of
+    // `D3D12XBOX_PRESENT_PLANE_PARAMETERS`; `read_unaligned` tolerates arbitrary alignment.
+    let plane0 = unsafe {
+        std::ptr::read_unaligned(p_plane_params as *const D3D12XBOX_PRESENT_PLANE_PARAMETERS)
+    };
+    if plane0.resource_count == 0 || plane0.pp_resources.is_null() {
+        trace_present_x(planes, plane0.token, plane0.resource_count, E_INVALIDARG);
+        return E_INVALIDARG;
+    }
+    // SAFETY: `plane0.pp_resources` was checked non-null and `plane0.resource_count > 0`;
+    // `read_unaligned` tolerates arbitrary alignment.
+    let res_ptr = unsafe { std::ptr::read_unaligned(plane0.pp_resources) };
+    // SAFETY: `this` is registered in `ACTIVE_QUEUES`, so it refers to a live
+    // `ID3D12CommandQueue` COM object for the duration of this call.
+    let Some(queue) = (unsafe { ID3D12CommandQueue::from_raw(this) }) else {
+        trace_present_x(planes, plane0.token, plane0.resource_count, E_INVALIDARG);
+        return E_INVALIDARG;
+    };
+    // SAFETY: `present_resource_ptr` rejects null and misaligned resource pointers.
+    let hr = unsafe { queue.state.present_resource_ptr(res_ptr) };
+    trace_present_x(planes, plane0.token, plane0.resource_count, hr);
+    hr
+}
+
 /// Build the nyxia-owned discovery vtable for slots `19..=50`.
 ///
-/// Every slot points at a distinct traced `E_NOTIMPL` stub; the value initializes the trailing
-/// `xbox_discovery` field of the static [`ID3D12CommandQueueVtbl`].
+/// Slot `32` (index `13`, byte offset `0x100`) points at `xbox_queue_present_x`; every
+/// other slot points at a distinct traced `E_NOTIMPL` stub.
 #[must_use]
 pub const fn discovery_vtbl() -> ID3D12CommandQueueXboxDiscoveryVtbl {
     ID3D12CommandQueueXboxDiscoveryVtbl {
@@ -454,7 +628,7 @@ pub const fn discovery_vtbl() -> ID3D12CommandQueueXboxDiscoveryVtbl {
             queue_xbox_ext_slot_10,
             queue_xbox_ext_slot_11,
             queue_xbox_ext_slot_12,
-            queue_xbox_ext_slot_13,
+            xbox_queue_present_x,
             queue_xbox_ext_slot_14,
             queue_xbox_ext_slot_15,
             queue_xbox_ext_slot_16,
@@ -1017,6 +1191,40 @@ fn sanitize_diag_text(text: &str, max_chars: usize) -> String {
 fn emit_queue_diag_line(line: &str) {
     use std::io::Write as _;
     let _ = writeln!(std::io::stderr().lock(), "{line}");
+}
+
+/// Process-wide `PresentX` trace counter; touched only when `NYXIA_TRACE_D3D12` is set.
+static QUEUE_PRESENT_X_TRACE_STATE: AtomicU32 = AtomicU32::new(0);
+
+fn format_present_x_trace(
+    plane_count: u32,
+    token: u64,
+    resource_count: u32,
+    hr: HRESULT,
+) -> String {
+    format!(
+        "[nyxia-d3d12] ID3D12CommandQueue::PresentX (plane_count={plane_count}, token={token}, resource_count={resource_count}) -> hr={}",
+        crate::trace::format_hr(hr)
+    )
+}
+
+fn trace_present_x(plane_count: u32, token: u64, resource_count: u32, hr: HRESULT) {
+    if !crate::trace::d3d12_trace_enabled() {
+        return;
+    }
+    if !claim_queue_trace_slot(
+        &QUEUE_PRESENT_X_TRACE_STATE,
+        true,
+        QUEUE_PRESENT_X_TRACE_CAP,
+    ) {
+        return;
+    }
+    emit_queue_diag_line(&format_present_x_trace(
+        plane_count,
+        token,
+        resource_count,
+        hr,
+    ));
 }
 
 /// Process-wide failure warning counter; touched only on failure paths.
