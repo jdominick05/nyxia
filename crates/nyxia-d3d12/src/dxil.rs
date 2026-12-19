@@ -7062,7 +7062,7 @@ impl DxilCfg {
             });
         }
 
-        Ok(Self {
+        let cfg = Self {
             rpo,
             rpo_pos,
             reachable,
@@ -7079,7 +7079,96 @@ impl DxilCfg {
             synth_blocks,
             synth_after,
             edge_target,
-        })
+        };
+        cfg.verify_structured_selection_exits(blocks)?;
+        Ok(cfg)
+    }
+
+    /// Post-analysis invariant check: no selection construct may exit to a block
+    /// it does not dominate except via its own `sel_merge_node` or an enclosing
+    /// loop's merge/continue target.
+    fn verify_structured_selection_exits(
+        &self,
+        blocks: &[Vec<LlvmInst>],
+    ) -> Result<(), ShaderBridgeError> {
+        use std::collections::HashSet;
+
+        for (&s, &sel_merge) in &self.sel_merge_node {
+            let mut allowed_loop_nodes: HashSet<NodeId> = HashSet::new();
+            for (&lh, body) in &self.loop_body {
+                if (lh == s && self.loop_hdr_split.contains(&s)) || (lh != s && body.contains(&s)) {
+                    if let Some(&lm) = self.loop_merge_node.get(&lh) {
+                        allowed_loop_nodes.insert(lm);
+                    }
+                    if let Some(&lc) = self.loop_cont_node.get(&lh) {
+                        allowed_loop_nodes.insert(lc);
+                    }
+                    allowed_loop_nodes.insert(NodeId::Real(lh));
+                }
+            }
+
+            let mut seen_real: HashSet<usize> = HashSet::new();
+            let mut seen_synth: HashSet<usize> = HashSet::new();
+            seen_real.insert(s);
+            let mut wl = vec![s];
+
+            while let Some(u) = wl.pop() {
+                let targets: [Option<usize>; 2] = match blocks[u].last() {
+                    Some(LlvmInst::Br { dest }) => [Some(*dest), None],
+                    Some(LlvmInst::BrCond {
+                        true_bb, false_bb, ..
+                    }) => {
+                        if true_bb == false_bb {
+                            [Some(*true_bb), None]
+                        } else {
+                            [Some(*true_bb), Some(*false_bb)]
+                        }
+                    }
+                    _ => [None, None],
+                };
+                for v in targets.into_iter().flatten() {
+                    let Some(&start_node) = self.edge_target.get(&(u, v)) else {
+                        continue;
+                    };
+                    let mut node = start_node;
+                    loop {
+                        if node == sel_merge || allowed_loop_nodes.contains(&node) {
+                            break;
+                        }
+                        match node {
+                            NodeId::Real(w) => {
+                                if !self.dominates(s, w) {
+                                    return Err(ShaderBridgeError::UnsupportedDxil(
+                                        "branch without structured merge block in DXIL",
+                                    ));
+                                }
+                                if seen_real.insert(w) {
+                                    wl.push(w);
+                                }
+                                break;
+                            }
+                            NodeId::Synth(sid) => {
+                                if !seen_synth.insert(sid) {
+                                    break;
+                                }
+                                let sb = &self.synth_blocks[sid];
+                                if !self.dominates(s, sb.owner) {
+                                    return Err(ShaderBridgeError::UnsupportedDxil(
+                                        "branch without structured merge block in DXIL",
+                                    ));
+                                }
+                                if let Some(next) = sb.target {
+                                    node = next;
+                                } else {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -15586,5 +15675,19 @@ mod dxil_cfg_unit_tests {
         assert_eq!(cfg_ms.loop_cont_node[&2], NodeId::Real(3));
         assert!(matches!(cfg_ms.loop_merge_node[&2], NodeId::Synth(_)));
         assert_unique_merges(&cfg_ms);
+    }
+
+    #[test]
+    fn cfg_unit_post_analysis_rejects_unnormalized_overlapping_selection() {
+        // Unnormalized Shape 1: 0 -> {2, 1}, 1 -> {2, 3}, 2 -> 3, 3: ret
+        // Direct DxilCfg::analyze (bypassing normalize_cfg) must fail closed via
+        // verify_structured_selection_exits.
+        let shape1 = vec![br_cond(2, 1), br_cond(2, 3), br(3), ret()];
+        assert!(matches!(
+            DxilCfg::analyze(&shape1),
+            Err(ShaderBridgeError::UnsupportedDxil(
+                "branch without structured merge block in DXIL"
+            ))
+        ));
     }
 }
