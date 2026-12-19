@@ -1903,7 +1903,7 @@ fn unsupported_i64_ops_and_vbr_overflow_are_refused() {
         let _ = main;
     }
 
-    // add i64
+    // mul i64 (unsupported 64-bit integer arithmetic)
     {
         let mut m = ModuleBuilder::new();
         let void_ty = m.ty_void();
@@ -1913,7 +1913,7 @@ fn unsupported_i64_ops_and_vbr_overflow_are_refused() {
         let c1 = m.add_const_i64(i64_ty, 1);
         let c2 = m.add_const_i64(i64_ty, 2);
         let mut mb = m.begin_body(main, 1);
-        mb.binop(c1, c2, 0);
+        mb.binop(c1, c2, 2);
         mb.ret_void();
         m.attach(main, mb);
         let err =
@@ -1921,17 +1921,17 @@ fn unsupported_i64_ops_and_vbr_overflow_are_refused() {
         expect_unsupported(err, "unsupported 64-bit integer operation in DXIL");
     }
 
-    // trunc i64 to i32
+    // sitofp i64 to f32 (unsupported 64-bit integer cast)
     {
         let mut m = ModuleBuilder::new();
         let void_ty = m.ty_void();
-        let i32_ty = m.ty_i32();
+        let f32_ty = m.ty_f32();
         let i64_ty = m.ty_i64();
         let void_fn = m.ty_fn(void_ty, &[]);
         let main = m.add_function(void_fn, false, Some("main"));
         let c1 = m.add_const_i64(i64_ty, 1);
         let mut mb = m.begin_body(main, 1);
-        mb.cast(c1, i32_ty, 0);
+        mb.cast(c1, f32_ty, 6);
         mb.ret_void();
         m.attach(main, mb);
         let err =
@@ -1939,7 +1939,7 @@ fn unsupported_i64_ops_and_vbr_overflow_are_refused() {
         expect_unsupported(err, "unsupported 64-bit integer cast in DXIL");
     }
 
-    // icmp eq i64
+    // unsupported icmp predicate on i64
     {
         let mut m = ModuleBuilder::new();
         let void_ty = m.ty_void();
@@ -1949,7 +1949,7 @@ fn unsupported_i64_ops_and_vbr_overflow_are_refused() {
         let c1 = m.add_const_i64(i64_ty, 1);
         let c2 = m.add_const_i64(i64_ty, 2);
         let mut mb = m.begin_body(main, 1);
-        mb.cmp(c1, c2, 32);
+        mb.cmp(c1, c2, 42);
         mb.ret_void();
         m.attach(main, mb);
         let err =

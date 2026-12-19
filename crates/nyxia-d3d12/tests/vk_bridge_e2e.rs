@@ -6511,3 +6511,684 @@ fn real_dxc_sm6_wave_tgsm_atomic_rs11_e2e() {
     );
     assert_eq!(errs, 0, "expected 0 Vulkan validation errors, got {errs}");
 }
+
+const I64_E2E_WORD3_TAG: u32 = 0x5A40_0000;
+const I64_E2E_WORD3_EXPECTED: u32 = I64_E2E_WORD3_TAG | 0x001F_FFFF;
+
+fn build_e2e_dxil_cs_i64_ops() -> Vec<u8> {
+    let mut bw = DxilBitWriter::new();
+    bw.enter_subblock(8, 4); // MODULE_BLOCK_ID
+
+    // TYPE_BLOCK_ID_NEW
+    bw.enter_subblock(17, 4);
+    let ty_void = 0u64;
+    let ty_i32 = 1u64;
+    let ty_i8 = 2u64;
+    let ty_i1 = 3u64;
+    let ty_i64 = 4u64;
+    let ty_handle = 5u64;
+    let ty_raw_i64 = 6u64;
+    let ty_d4 = 7u64;
+    let ty_main = 8u64;
+    let ty_tid = 9u64;
+    let ty_ch = 10u64;
+    let ty_raw = 11u64;
+    let ty_gstore = 12u64;
+
+    bw.unabbrev(2, &[]); // 0: void
+    bw.unabbrev(7, &[32]); // 1: i32
+    bw.unabbrev(7, &[8]); // 2: i8
+    bw.unabbrev(7, &[1]); // 3: i1
+    bw.unabbrev(7, &[64]); // 4: i64
+    bw.unabbrev(6, &[]); // 5: handle
+    bw.unabbrev(18, &[0, ty_i64, ty_i64, ty_i64, ty_i64, ty_i32]); // 6: rawBufferLoad.i64 ret
+    bw.unabbrev(18, &[0, ty_i32, ty_i32, ty_i32, ty_i32]); // 7: { i32, i32, i32, i32 }
+    bw.unabbrev(21, &[0, ty_void]); // 8: void()
+    bw.unabbrev(21, &[0, ty_i32, ty_i32, ty_i32]); // 9: threadId
+    bw.unabbrev(21, &[0, ty_handle, ty_i32, ty_i8, ty_i32, ty_i32, ty_i1]); // 10: createHandle
+    bw.unabbrev(
+        21,
+        &[
+            0, ty_raw_i64, ty_i32, ty_handle, ty_i32, ty_i32, ty_i8, ty_i32,
+        ],
+    ); // 11: rawBufferLoad.i64
+    bw.unabbrev(21, &[0, ty_void, ty_i32, ty_i64, ty_d4, ty_i32, ty_i32]); // 12: global_store_dwordx4_with_cache
+    bw.end_block();
+
+    // Functions (values 0..5)
+    let fn_main = 0u64;
+    let fn_tid = 1u64;
+    let fn_ch = 2u64;
+    let fn_raw = 3u64;
+    let fn_gstore = 4u64;
+    bw.unabbrev(8, &[ty_main, 0, 0, 0]);
+    bw.unabbrev(8, &[ty_tid, 0, 1, 0]);
+    bw.unabbrev(8, &[ty_ch, 0, 1, 0]);
+    bw.unabbrev(8, &[ty_raw, 0, 1, 0]);
+    bw.unabbrev(8, &[ty_gstore, 0, 1, 0]);
+
+    // Constants (values 5..)
+    const VAL_CROSS: u64 = 0x1234_5678_9ABC_DEF1;
+    const VAL_NEG_CROSS: i64 = 0x8000_0001_0000_0002u64 as i64;
+    const VAL_NEG_LO_HI_BIT: i64 = 0xFFFF_FFFF_8000_0000u64 as i64;
+    const VAL_NEG_LO_MAX_POS: i64 = 0xFFFF_FFFF_7FFF_FFFFu64 as i64;
+
+    bw.enter_subblock(11, 4);
+    let mut nc = 5u64;
+    let mut push_c = |bw: &mut DxilBitWriter, raw_vbr: u64| -> u64 {
+        let id = nc;
+        nc += 1;
+        bw.unabbrev(4, &[raw_vbr]);
+        id
+    };
+
+    bw.unabbrev(1, &[ty_i32]);
+    let c_i32_0 = push_c(&mut bw, dxil_sign_rot(0));
+    let c_i32_1 = push_c(&mut bw, dxil_sign_rot(1));
+    let c_i32_4 = push_c(&mut bw, dxil_sign_rot(4));
+    let c_i32_8 = push_c(&mut bw, dxil_sign_rot(8));
+    let c_i32_16 = push_c(&mut bw, dxil_sign_rot(16));
+    let c_op_ch = push_c(&mut bw, dxil_sign_rot(57));
+    let c_op_tid = push_c(&mut bw, dxil_sign_rot(93));
+    let c_op_raw = push_c(&mut bw, dxil_sign_rot(139));
+    let c_word3_tag = push_c(&mut bw, dxil_sign_rot(i64::from(I64_E2E_WORD3_TAG)));
+    let c_bits: Vec<u64> = (0u32..21)
+        .map(|bit| push_c(&mut bw, dxil_sign_rot(i64::from(1u32 << bit))))
+        .collect();
+
+    bw.unabbrev(1, &[ty_i8]);
+    let c_i8_srv = push_c(&mut bw, dxil_sign_rot(0));
+    let c_i8_mask3 = push_c(&mut bw, dxil_sign_rot(3));
+
+    bw.unabbrev(1, &[ty_i1]);
+    let c_i1_false = push_c(&mut bw, dxil_sign_rot(0));
+
+    bw.unabbrev(1, &[ty_i64]);
+    let c_i64_0 = push_c(&mut bw, dxil_sign_rot(0));
+    let c_i64_1 = push_c(&mut bw, dxil_sign_rot(1));
+    let c_i64_13 = push_c(&mut bw, dxil_sign_rot(13));
+    let c_i64_32 = push_c(&mut bw, dxil_sign_rot(32));
+    let c_i64_63 = push_c(&mut bw, dxil_sign_rot(63));
+    let c_i64_neg1 = push_c(&mut bw, dxil_sign_rot(-1));
+    let c_i64_neg2 = push_c(&mut bw, dxil_sign_rot(-2));
+    let c_i64_lo_max = push_c(&mut bw, dxil_sign_rot(0x0000_0000_FFFF_FFFF));
+    let c_i64_hi_one = push_c(&mut bw, dxil_sign_rot(0x0000_0001_0000_0000));
+    let c_i64_min = push_c(&mut bw, 1); // i64::MIN in LLVM sign-rotated encoding
+    let c_val_cross = push_c(&mut bw, dxil_sign_rot(VAL_CROSS as i64));
+    let c_val_cross_shl1 = push_c(&mut bw, dxil_sign_rot(VAL_CROSS.wrapping_shl(1) as i64));
+    let c_val_cross_shl13 = push_c(&mut bw, dxil_sign_rot(VAL_CROSS.wrapping_shl(13) as i64));
+    let c_val_cross_lshr1 = push_c(&mut bw, dxil_sign_rot(VAL_CROSS.wrapping_shr(1) as i64));
+    let c_val_cross_lshr13 = push_c(&mut bw, dxil_sign_rot(VAL_CROSS.wrapping_shr(13) as i64));
+    let c_val_neg_cross = push_c(&mut bw, dxil_sign_rot(VAL_NEG_CROSS));
+    let c_val_neg_cross_ashr1 = push_c(&mut bw, dxil_sign_rot(VAL_NEG_CROSS >> 1));
+    let c_val_neg_cross_ashr13 = push_c(&mut bw, dxil_sign_rot(VAL_NEG_CROSS >> 13));
+    let c_val_neg_lo_hi_bit = push_c(&mut bw, dxil_sign_rot(VAL_NEG_LO_HI_BIT));
+    let c_val_neg_lo_max_pos = push_c(&mut bw, dxil_sign_rot(VAL_NEG_LO_MAX_POS));
+
+    bw.unabbrev(1, &[ty_d4]);
+    let c_undef_d4 = nc;
+    nc += 1;
+    bw.unabbrev(3, &[]);
+    bw.end_block();
+
+    // VALUE_SYMTAB_BLOCK_ID
+    bw.enter_subblock(14, 4);
+    bw.unabbrev_str(1, &[fn_main], "main");
+    bw.unabbrev_str(1, &[fn_tid], "dx.op.threadId.i32");
+    bw.unabbrev_str(1, &[fn_ch], "dx.op.createHandle");
+    bw.unabbrev_str(1, &[fn_raw], "dx.op.rawBufferLoad.i64");
+    bw.unabbrev_str(1, &[fn_gstore], "xbox.global_store_dwordx4_with_cache");
+    bw.end_block();
+
+    // METADATA_BLOCK_ID
+    bw.enter_subblock(15, 4);
+    bw.unabbrev_str(1, &[], "srv0"); // md 0
+    bw.unabbrev(2, &[1, c_i32_0]); // md 1: 0
+    bw.unabbrev(2, &[1, c_i32_1]); // md 2: 1
+    bw.unabbrev(2, &[1, c_i32_4]); // md 3: 4 (numThreads tag)
+    bw.unabbrev(2, &[1, c_i32_16]); // md 4: 16 (numThreads.x)
+    bw.unabbrev(3, &[2, 0, 1, 2, 2, 3]); // md 5: (range=0, undef, "srv0", space=0, reg=0, count=1)
+    bw.unabbrev(3, &[6]); // md 6: srv list
+    bw.unabbrev(3, &[7, 0, 0, 0]); // md 7: dx.resources
+    bw.unabbrev(3, &[5, 3, 3]); // md 8: [16, 1, 1]
+    bw.unabbrev(3, &[4, 9]); // md 9: props
+    bw.unabbrev(3, &[0, 0, 0, 0, 10]); // md 10: entryPoint
+    bw.unabbrev_str(4, &[], "dx.resources");
+    bw.unabbrev(10, &[7]);
+    bw.unabbrev_str(4, &[], "dx.entryPoints");
+    bw.unabbrev(10, &[10]);
+    bw.end_block();
+
+    // FUNCTION_BLOCK_ID for main
+    bw.enter_subblock(12, 4);
+    bw.unabbrev(1, &[1]); // 1 block
+    let mut nv = nc;
+    let rel = |t: u64, c: u64| c - t;
+
+    let tid = nv;
+    bw.unabbrev(
+        34,
+        &[0, 0, rel(fn_tid, nv), rel(c_op_tid, nv), rel(c_i32_0, nv)],
+    );
+    nv += 1;
+
+    let handle = nv;
+    bw.unabbrev(
+        34,
+        &[
+            0,
+            0,
+            rel(fn_ch, nv),
+            rel(c_op_ch, nv),
+            rel(c_i8_srv, nv),
+            rel(c_i32_0, nv),
+            rel(c_i32_0, nv),
+            rel(c_i1_false, nv),
+        ],
+    );
+    nv += 1;
+
+    // rawBufferLoad.i64(opcode=139, handle, index=0, elemOff=0, mask=3, align=8)
+    let loaded = nv;
+    bw.unabbrev(
+        34,
+        &[
+            0,
+            0,
+            rel(fn_raw, nv),
+            rel(c_op_raw, nv),
+            rel(handle, nv),
+            rel(c_i32_0, nv),
+            rel(c_i32_0, nv),
+            rel(c_i8_mask3, nv),
+            rel(c_i32_8, nv),
+        ],
+    );
+    nv += 1;
+
+    let base = nv;
+    bw.unabbrev(26, &[rel(loaded, nv), 0]); // extractvalue srv[0]
+    nv += 1;
+    let delta = nv;
+    bw.unabbrev(26, &[rel(loaded, nv), 1]); // extractvalue srv[1]
+    nv += 1;
+
+    let tid_bytes = nv;
+    bw.unabbrev(2, &[rel(tid, nv), rel(c_i32_16, nv), 2]); // tid * 16
+    nv += 1;
+    let tid_bytes_64 = nv;
+    bw.unabbrev(3, &[rel(tid_bytes, nv), ty_i64, 1]); // zext i32 -> i64
+    nv += 1;
+
+    // addr = (base + delta) + zext(tid * 16) — crosses 32-bit carry boundary!
+    let addr0 = nv;
+    bw.unabbrev(2, &[rel(base, nv), rel(delta, nv), 0]); // add i64
+    nv += 1;
+    let addr = nv;
+    bw.unabbrev(2, &[rel(addr0, nv), rel(tid_bytes_64, nv), 0]); // add i64
+    nv += 1;
+
+    // Word 0 & Word 1: carry_sum = 0x0000_0000_FFFF_FFFF + zext(tid + 1)
+    let tid_p1 = nv;
+    bw.unabbrev(2, &[rel(tid, nv), rel(c_i32_1, nv), 0]); // add i32
+    nv += 1;
+    let tid_p1_64 = nv;
+    bw.unabbrev(3, &[rel(tid_p1, nv), ty_i64, 1]); // zext i32 -> i64
+    nv += 1;
+    let carry_sum = nv;
+    bw.unabbrev(2, &[rel(c_i64_lo_max, nv), rel(tid_p1_64, nv), 0]); // add i64
+    nv += 1;
+    let word0 = nv;
+    bw.unabbrev(3, &[rel(carry_sum, nv), ty_i32, 0]); // trunc -> i32 (expect tid)
+    nv += 1;
+    let carry_hi = nv;
+    bw.unabbrev(2, &[rel(carry_sum, nv), rel(c_i64_32, nv), 8]); // lshr 32
+    nv += 1;
+    let word1 = nv;
+    bw.unabbrev(3, &[rel(carry_hi, nv), ty_i32, 0]); // trunc -> i32 (expect 1)
+    nv += 1;
+
+    // Word 2: ((0x1_0000_0000 - 1) & lshr(ashr(i64::MIN, 32), 32)) ^ shl(1, 0) == 0xFFFF_FFFE
+    let borrow_diff = nv;
+    bw.unabbrev(2, &[rel(c_i64_hi_one, nv), rel(c_i64_1, nv), 1]); // sub i64
+    nv += 1;
+    let neg_sign = nv;
+    bw.unabbrev(2, &[rel(c_i64_min, nv), rel(c_i64_32, nv), 9]); // ashr 32
+    nv += 1;
+    let neg_hi = nv;
+    bw.unabbrev(2, &[rel(neg_sign, nv), rel(c_i64_32, nv), 8]); // lshr 32
+    nv += 1;
+    let masked = nv;
+    bw.unabbrev(2, &[rel(borrow_diff, nv), rel(neg_hi, nv), 10]); // and i64
+    nv += 1;
+    let shl0 = nv;
+    bw.unabbrev(2, &[rel(c_i64_1, nv), rel(c_i64_0, nv), 7]); // shl 0
+    nv += 1;
+    let xored = nv;
+    bw.unabbrev(2, &[rel(masked, nv), rel(shl0, nv), 12]); // xor i64
+    nv += 1;
+    let word2 = nv;
+    bw.unabbrev(3, &[rel(xored, nv), ty_i32, 0]); // trunc -> i32 (expect 0xFFFF_FFFE)
+    nv += 1;
+
+    // Word 3: 21-bit semantic check mask OR'd with WORD3_TAG (expect 0x5A5F_FFFF).
+    let emit_binop = |bw: &mut DxilBitWriter, nv: &mut u64, lhs: u64, rhs: u64, op: u64| -> u64 {
+        let id = *nv;
+        bw.unabbrev(2, &[rel(lhs, id), rel(rhs, id), op]);
+        *nv += 1;
+        id
+    };
+    let emit_cmp = |bw: &mut DxilBitWriter, nv: &mut u64, lhs: u64, rhs: u64, pred: u64| -> u64 {
+        let id = *nv;
+        bw.unabbrev(28, &[rel(lhs, id), rel(rhs, id), pred]);
+        *nv += 1;
+        id
+    };
+    let mut accum = c_word3_tag;
+    let acc_flag = |bw: &mut DxilBitWriter,
+                    nv: &mut u64,
+                    acc: &mut u64,
+                    cond: u64,
+                    bit_idx: usize,
+                    expect_true: bool| {
+        let (t_val, f_val) = if expect_true {
+            (c_bits[bit_idx], c_i32_0)
+        } else {
+            (c_i32_0, c_bits[bit_idx])
+        };
+        let sel = *nv;
+        bw.unabbrev(29, &[rel(t_val, sel), rel(f_val, sel), rel(cond, sel)]);
+        *nv += 1;
+        let next_acc = *nv;
+        bw.unabbrev(2, &[rel(*acc, next_acc), rel(sel, next_acc), 11]); // or i32
+        *nv += 1;
+        *acc = next_acc;
+    };
+
+    // Signed & unsigned icmp predicates (including equal-hi/different-lo tie-breaks).
+    let c0 = emit_cmp(&mut bw, &mut nv, c_i64_neg1, c_i64_0, 40); // slt: -1 <s 0 (true)
+    acc_flag(&mut bw, &mut nv, &mut accum, c0, 0, true);
+    let c1 = emit_cmp(&mut bw, &mut nv, c_i64_neg1, c_i64_neg2, 38); // sgt: -1 >s -2 (true)
+    acc_flag(&mut bw, &mut nv, &mut accum, c1, 1, true);
+    let c2 = emit_cmp(&mut bw, &mut nv, c_i64_neg2, c_i64_neg2, 39); // sge: -2 >=s -2 (true)
+    acc_flag(&mut bw, &mut nv, &mut accum, c2, 2, true);
+    let c3 = emit_cmp(&mut bw, &mut nv, c_i64_neg2, c_i64_neg1, 41); // sle: -2 <=s -1 (true)
+    acc_flag(&mut bw, &mut nv, &mut accum, c3, 3, true);
+    let c4 = emit_cmp(
+        &mut bw,
+        &mut nv,
+        c_val_neg_lo_hi_bit,
+        c_val_neg_lo_max_pos,
+        38,
+    ); // sgt: unsigned lo
+    acc_flag(&mut bw, &mut nv, &mut accum, c4, 4, true);
+    let c5 = emit_cmp(&mut bw, &mut nv, c_i64_lo_max, c_i64_hi_one, 36); // ult: hi-word compare
+    acc_flag(&mut bw, &mut nv, &mut accum, c5, 5, true);
+    let c6 = emit_cmp(&mut bw, &mut nv, c_i64_neg1, c_i64_0, 34); // ugt: u64::MAX >u 0
+    acc_flag(&mut bw, &mut nv, &mut accum, c6, 6, true);
+    let c7 = emit_cmp(&mut bw, &mut nv, c_val_cross, c_val_cross, 32); // eq: identical
+    acc_flag(&mut bw, &mut nv, &mut accum, c7, 7, true);
+    let c8 = emit_cmp(&mut bw, &mut nv, c_i64_neg2, c_i64_neg1, 33); // ne: different lo
+    acc_flag(&mut bw, &mut nv, &mut accum, c8, 8, true);
+
+    // <32 cross-word shifts and shift-63 ashr sign-fill.
+    let s_shl1 = emit_binop(&mut bw, &mut nv, c_val_cross, c_i64_1, 7);
+    let c9 = emit_cmp(&mut bw, &mut nv, s_shl1, c_val_cross_shl1, 32);
+    acc_flag(&mut bw, &mut nv, &mut accum, c9, 9, true);
+    let s_shl13 = emit_binop(&mut bw, &mut nv, c_val_cross, c_i64_13, 7);
+    let c10 = emit_cmp(&mut bw, &mut nv, s_shl13, c_val_cross_shl13, 32);
+    acc_flag(&mut bw, &mut nv, &mut accum, c10, 10, true);
+    let s_lshr1 = emit_binop(&mut bw, &mut nv, c_val_cross, c_i64_1, 8);
+    let c11 = emit_cmp(&mut bw, &mut nv, s_lshr1, c_val_cross_lshr1, 32);
+    acc_flag(&mut bw, &mut nv, &mut accum, c11, 11, true);
+    let s_lshr13 = emit_binop(&mut bw, &mut nv, c_val_cross, c_i64_13, 8);
+    let c12 = emit_cmp(&mut bw, &mut nv, s_lshr13, c_val_cross_lshr13, 32);
+    acc_flag(&mut bw, &mut nv, &mut accum, c12, 12, true);
+    let s_ashr1 = emit_binop(&mut bw, &mut nv, c_val_neg_cross, c_i64_1, 9);
+    let c13 = emit_cmp(&mut bw, &mut nv, s_ashr1, c_val_neg_cross_ashr1, 32);
+    acc_flag(&mut bw, &mut nv, &mut accum, c13, 13, true);
+    let s_ashr13 = emit_binop(&mut bw, &mut nv, c_val_neg_cross, c_i64_13, 9);
+    let c14 = emit_cmp(&mut bw, &mut nv, s_ashr13, c_val_neg_cross_ashr13, 32);
+    acc_flag(&mut bw, &mut nv, &mut accum, c14, 14, true);
+    let s_ashr63_neg = emit_binop(&mut bw, &mut nv, c_val_neg_cross, c_i64_63, 9);
+    let c15 = emit_cmp(&mut bw, &mut nv, s_ashr63_neg, c_i64_neg1, 32);
+    acc_flag(&mut bw, &mut nv, &mut accum, c15, 15, true);
+    let s_ashr63_pos = emit_binop(&mut bw, &mut nv, c_val_cross, c_i64_63, 9);
+    let c16 = emit_cmp(&mut bw, &mut nv, s_ashr63_pos, c_i64_0, 32);
+    acc_flag(&mut bw, &mut nv, &mut accum, c16, 16, true);
+
+    // Negated checks (must evaluate false).
+    let c17 = emit_cmp(&mut bw, &mut nv, c_i64_neg1, c_i64_neg2, 32); // eq: false (diff lo)
+    acc_flag(&mut bw, &mut nv, &mut accum, c17, 17, false);
+    let c18 = emit_cmp(&mut bw, &mut nv, c_val_cross, c_val_cross, 33); // ne: false (equal)
+    acc_flag(&mut bw, &mut nv, &mut accum, c18, 18, false);
+    let c19 = emit_cmp(&mut bw, &mut nv, c_i64_neg1, c_i64_neg2, 40); // slt: false (equal-hi)
+    acc_flag(&mut bw, &mut nv, &mut accum, c19, 19, false);
+    let c20 = emit_cmp(&mut bw, &mut nv, c_i64_neg1, c_i64_0, 36); // ult: false (u64::MAX !< 0)
+    acc_flag(&mut bw, &mut nv, &mut accum, c20, 20, false);
+
+    let word3 = accum;
+
+    let agg0 = nv;
+    bw.unabbrev(27, &[rel(c_undef_d4, nv), rel(word0, nv), 0]);
+    nv += 1;
+    let agg1 = nv;
+    bw.unabbrev(27, &[rel(agg0, nv), rel(word1, nv), 1]);
+    nv += 1;
+    let agg2 = nv;
+    bw.unabbrev(27, &[rel(agg1, nv), rel(word2, nv), 2]);
+    nv += 1;
+    let agg3 = nv;
+    bw.unabbrev(27, &[rel(agg2, nv), rel(word3, nv), 3]);
+    nv += 1;
+
+    bw.unabbrev(
+        34,
+        &[
+            0,
+            0,
+            rel(fn_gstore, nv),
+            rel(c_i32_0, nv),
+            rel(addr, nv),
+            rel(agg3, nv),
+            rel(c_i32_0, nv),
+            rel(c_i32_0, nv),
+        ],
+    );
+    bw.unabbrev(10, &[]); // ret void
+    bw.end_block();
+    bw.end_block();
+
+    let dxil = build_dxil_program_chunk(5, &bw.finish());
+    build_dxbc_blob(&[(b"DXIL", &dxil)])
+}
+
+#[test]
+#[ignore = "requires Vulkan 1.3 ICD (run via ci linux-lavapipe or local GPU with --ignored)"]
+fn dxil_sm6_i64_ops_global_store_e2e() {
+    let baseline = validation_errors();
+    let ctx = Context::new(true, None, None).expect("Vulkan context with validation");
+    let host: Arc<dyn HostGpu> = Arc::new(VkHost::new(ctx).expect("VkHost"));
+    let adapter_name = host.adapter_info().name.clone();
+    let dev = create_device(Arc::clone(&host));
+
+    const LANES: usize = 16;
+    const SRV_BYTES: u64 = 16; // 2 * u64
+    const UAV_BYTES: u64 = (LANES as u64) * 16; // 16 * dwordx4
+
+    unsafe {
+        let dvt = &*dev.vtbl;
+        let dp = dev.as_void_ptr();
+
+        let mut queue_ptr: *mut c_void = std::ptr::null_mut();
+        let qdesc = D3D12_COMMAND_QUEUE_DESC {
+            ty: D3D12_COMMAND_LIST_TYPE_COMPUTE,
+            ..Default::default()
+        };
+        assert_eq!(
+            (dvt.create_command_queue)(dp, &qdesc, &IID_ID3D12COMMAND_QUEUE, &mut queue_ptr),
+            S_OK
+        );
+        let mut alloc_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_command_allocator)(
+                dp,
+                D3D12_COMMAND_LIST_TYPE_COMPUTE,
+                &IID_ID3D12COMMAND_ALLOCATOR,
+                &mut alloc_ptr
+            ),
+            S_OK
+        );
+        let mut cl_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_command_list)(
+                dp,
+                0,
+                D3D12_COMMAND_LIST_TYPE_COMPUTE,
+                alloc_ptr,
+                std::ptr::null_mut(),
+                &IID_ID3D12GRAPHICS_COMMAND_LIST,
+                &mut cl_ptr
+            ),
+            S_OK
+        );
+        let mut fence_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_fence)(
+                dp,
+                0,
+                D3D12_FENCE_FLAG_NONE,
+                &IID_ID3D12FENCE,
+                &mut fence_ptr
+            ),
+            S_OK
+        );
+
+        let upload_hp = D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_UPLOAD);
+        let default_hp = D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT);
+        let readback_hp = D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_READBACK);
+
+        let mut upload_ptr: *mut c_void = std::ptr::null_mut();
+        let mut srv_ptr: *mut c_void = std::ptr::null_mut();
+        let mut uav_ptr: *mut c_void = std::ptr::null_mut();
+        let mut readback_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_committed_resource)(
+                dp,
+                &upload_hp,
+                D3D12_HEAP_FLAG_NONE,
+                &D3D12_RESOURCE_DESC::buffer(SRV_BYTES, 0),
+                D3D12_RESOURCE_STATE_GENERIC_READ,
+                std::ptr::null(),
+                &IID_ID3D12RESOURCE,
+                &mut upload_ptr
+            ),
+            S_OK
+        );
+        assert_eq!(
+            (dvt.create_committed_resource)(
+                dp,
+                &default_hp,
+                D3D12_HEAP_FLAG_NONE,
+                &D3D12_RESOURCE_DESC::buffer(SRV_BYTES, 0),
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                std::ptr::null(),
+                &IID_ID3D12RESOURCE,
+                &mut srv_ptr
+            ),
+            S_OK
+        );
+        assert_eq!(
+            (dvt.create_committed_resource)(
+                dp,
+                &default_hp,
+                D3D12_HEAP_FLAG_NONE,
+                &D3D12_RESOURCE_DESC::buffer(UAV_BYTES, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
+                D3D12_RESOURCE_STATE_COMMON,
+                std::ptr::null(),
+                &IID_ID3D12RESOURCE,
+                &mut uav_ptr
+            ),
+            S_OK
+        );
+        assert_eq!(
+            (dvt.create_committed_resource)(
+                dp,
+                &readback_hp,
+                D3D12_HEAP_FLAG_NONE,
+                &D3D12_RESOURCE_DESC::buffer(UAV_BYTES, 0),
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                std::ptr::null(),
+                &IID_ID3D12RESOURCE,
+                &mut readback_ptr
+            ),
+            S_OK
+        );
+
+        let srv_vt = &*(*(srv_ptr as *const nyxia_d3d12::resource::ID3D12Resource)).vtbl;
+        let uav_vt = &*(*(uav_ptr as *const nyxia_d3d12::resource::ID3D12Resource)).vtbl;
+        let srv_va = (srv_vt.get_gpu_virtual_address)(srv_ptr);
+        let uav_va = (uav_vt.get_gpu_virtual_address)(uav_ptr);
+
+        // Choose a carry_delta that always forces a low-to-high 32-bit carry
+        // when added to base = uav_va.wrapping_sub(carry_delta), for any uav_va.
+        let uav_va_lo = uav_va as u32;
+        let carry_delta = if uav_va_lo != u32::MAX {
+            u64::from(uav_va_lo) + 1
+        } else {
+            0
+        };
+        let base_va = uav_va.wrapping_sub(carry_delta);
+        assert_eq!(base_va.wrapping_add(carry_delta), uav_va);
+        if uav_va_lo != u32::MAX {
+            assert_eq!(base_va as u32, u32::MAX);
+            assert!(
+                (base_va as u32).checked_add(carry_delta as u32).is_none(),
+                "carry_delta must force a 32-bit carry boundary"
+            );
+        }
+
+        let up_vt = &*(*(upload_ptr as *const nyxia_d3d12::resource::ID3D12Resource)).vtbl;
+        let mut up_map: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (up_vt.map)(upload_ptr, 0, std::ptr::null(), &mut up_map),
+            S_OK
+        );
+        let init_vals = [base_va, carry_delta];
+        std::ptr::copy_nonoverlapping(
+            init_vals.as_ptr() as *const u8,
+            up_map as *mut u8,
+            SRV_BYTES as usize,
+        );
+        (up_vt.unmap)(upload_ptr, 0, std::ptr::null());
+
+        let nyrs = NyrsRootSignature {
+            parameters: vec![RootParamMeta::Srv {
+                shader_register: 0,
+                register_space: 0,
+            }],
+            static_samplers: Vec::new(),
+        }
+        .encode();
+        let mut rs_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_root_signature)(
+                dp,
+                0,
+                nyrs.as_ptr() as *const c_void,
+                nyrs.len(),
+                &IID_ID3D12ROOT_SIGNATURE,
+                &mut rs_ptr
+            ),
+            S_OK
+        );
+
+        let cs_dxbc = build_e2e_dxil_cs_i64_ops();
+        let pso_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            root_signature: rs_ptr,
+            cs: D3D12_SHADER_BYTECODE {
+                shader_bytecode: cs_dxbc.as_ptr() as *const c_void,
+                byte_length: cs_dxbc.len(),
+            },
+            node_mask: 0,
+            cached_pso: std::ptr::null(),
+            cached_pso_size: 0,
+            flags: 0,
+        };
+        let mut pso_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_compute_pipeline_state)(
+                dp,
+                &pso_desc,
+                &IID_ID3D12PIPELINE_STATE,
+                &mut pso_ptr
+            ),
+            S_OK
+        );
+
+        let cl_vt = &*(*(cl_ptr as *const nyxia_d3d12::cmdlist::ID3D12GraphicsCommandList)).vtbl;
+        (cl_vt.copy_buffer_region)(cl_ptr, srv_ptr, 0, upload_ptr, 0, SRV_BYTES);
+        let b_prep = [
+            D3D12_RESOURCE_BARRIER::transition(
+                srv_ptr,
+                D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            ),
+            D3D12_RESOURCE_BARRIER::transition(
+                uav_ptr,
+                D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            ),
+        ];
+        (cl_vt.resource_barrier)(cl_ptr, b_prep.len() as u32, b_prep.as_ptr());
+
+        (cl_vt.set_pipeline_state)(cl_ptr, pso_ptr);
+        (cl_vt.set_compute_root_signature)(cl_ptr, rs_ptr);
+        (cl_vt.set_compute_root_shader_resource_view)(cl_ptr, 0, srv_va);
+        (cl_vt.dispatch)(cl_ptr, 1, 1, 1);
+
+        let b_readback = [D3D12_RESOURCE_BARRIER::transition(
+            uav_ptr,
+            D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_COPY_SOURCE,
+        )];
+        (cl_vt.resource_barrier)(cl_ptr, 1, b_readback.as_ptr());
+        (cl_vt.copy_buffer_region)(cl_ptr, readback_ptr, 0, uav_ptr, 0, UAV_BYTES);
+        assert_eq!((cl_vt.close)(cl_ptr), S_OK);
+
+        let q_vt = &*(*(queue_ptr as *const nyxia_d3d12::queue::ID3D12CommandQueue)).vtbl;
+        let lists = [cl_ptr];
+        (q_vt.execute_command_lists)(queue_ptr, 1, lists.as_ptr());
+        assert_eq!((q_vt.signal)(queue_ptr, fence_ptr, 1), S_OK);
+        let f_vt = &*(*(fence_ptr as *const nyxia_d3d12::fence::ID3D12Fence)).vtbl;
+        assert_eq!(
+            (f_vt.set_event_on_completion)(fence_ptr, 1, std::ptr::null_mut()),
+            S_OK
+        );
+
+        let rb_vt = &*(*(readback_ptr as *const nyxia_d3d12::resource::ID3D12Resource)).vtbl;
+        let mut rb_map: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (rb_vt.map)(readback_ptr, 0, std::ptr::null(), &mut rb_map),
+            S_OK
+        );
+        let mut got = [0u32; LANES * 4];
+        std::ptr::copy_nonoverlapping(
+            rb_map as *const u8,
+            got.as_mut_ptr() as *mut u8,
+            UAV_BYTES as usize,
+        );
+        (rb_vt.unmap)(readback_ptr, 0, std::ptr::null());
+
+        for lane in 0..LANES {
+            let expected = [lane as u32, 1u32, 0xFFFF_FFFEu32, I64_E2E_WORD3_EXPECTED];
+            assert_eq!(
+                &got[lane * 4..lane * 4 + 4],
+                &expected,
+                "lane {lane} i64 ops global_store readback mismatch"
+            );
+        }
+
+        com_release(pso_ptr);
+        com_release(rs_ptr);
+        com_release(readback_ptr);
+        com_release(uav_ptr);
+        com_release(srv_ptr);
+        com_release(upload_ptr);
+        com_release(fence_ptr);
+        com_release(cl_ptr);
+        com_release(alloc_ptr);
+        com_release(queue_ptr);
+    }
+
+    drop(dev);
+    drop(host);
+    let errs = validation_errors().saturating_sub(baseline);
+    println!(
+        "dxil_sm6_i64_ops_global_store_e2e PASS: adapter={adapter_name} | validation_errors={errs}"
+    );
+    assert_eq!(errs, 0, "expected 0 Vulkan validation errors, got {errs}");
+}
