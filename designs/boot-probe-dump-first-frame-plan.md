@@ -20,7 +20,7 @@
   - `wait_for_frame(&self, min_frame_count: u64, timeout: Duration) -> Option<PresentedFrame>` waits on `cv` until `guard.count >= min_frame_count`, `stop_requested` is set, or `timeout` expires. When `guard.count >= min_frame_count`, it returns `guard.latest.clone()` even if `stop_requested` is already `true`.
   - `request_stop(&self)` sets `stop_requested = true` **and** causes `IDXGISwapChain3::Present` to return `DXGI_ERROR_DEVICE_REMOVED`.
 - `D3D12RuntimeContext` (`crates/nyxia-d3d12/src/exports.rs`) exposes `pub frame_sink: Arc<FrameSink>`.
-- **Design implication:** The capture watcher must use its **own** `Arc<AtomicBool>` stop flag paired with short `wait_for_frame(1, Duration::from_millis(25))` slices rather than calling `frame_sink.request_stop()`. That gives instant wake on frame publish (via `cv.notify_all()`), `<= 25 ms` clean shutdown on exit/timeout/error, zero changes to `crates/nyxia-d3d12/**`, and zero interference with swapchain `Present` (especially on the `Timeout` path where a detached guest worker may still be running).
+- **Design implication:** The capture watcher must use its **own** `Arc<AtomicBool>` stop flag paired with short `wait_for_frame(1, Duration::from_millis(25))` slices rather than calling `frame_sink.request_stop()`. That gives instant wake on frame publish (via `cv.notify_all()`), `<= 25 ms` clean shutdown on exit/timeout/error, and zero interference with swapchain `Present` (especially on the `Timeout` path where a detached guest worker may still be running). *(Post-review update: see §9 for the coordinator-approved addition of opt-in immutable `first_frame` retention on `FrameSink` in `crates/nyxia-d3d12/src/dxgi.rs`.)*
 
 ### 1.2 Existing PNG encoder and decoder in `nyxia-app`
 
@@ -166,7 +166,7 @@ Lifecycle and concurrency design:
 - **`finish(&mut self) -> FirstFrameDumpOutcome`** (idempotent):
   1. Sets `self.stop.store(true, Ordering::Release)`.
   2. If `let Some(handle) = self.worker.take()`, joins it cleanly (`let _ = handle.join()`).
-  3. Checks current `outcome`: if `!outcome.first_frame_dumped && outcome.error.is_none()`, performs **one final synchronous check** `if let Some(frame) = self.frame_sink.latest_frame()` and calls `record_first_frame_attempt(...)`. This eliminates the race where frame #0 was published in the window between the watcher's last timeout return and `stop.store(true)`.
+  3. Checks current `outcome`: if `!outcome.first_frame_dumped && outcome.error.is_none()`, performs **one final synchronous check** `if let Some(frame) = self.frame_sink.first_frame()` and calls `record_first_frame_attempt(...)`. This eliminates the race where frame #0 was published in the window between the watcher's last timeout return and `stop.store(true)` (and still retains frame #0 even when frame #1 arrives back-to-back; see §9).
   4. Refreshes `outcome.frames_presented = self.frame_sink.frame_count()` so it reflects all frames presented up to probe finish/timeout.
   5. Returns a cloned `FirstFrameDumpOutcome`.
 - **`impl Drop for FirstFrameDumper`**:
@@ -271,7 +271,7 @@ Keep `BOOT_SUMMARY_SCHEMA_VERSION = 1` and append three privacy-safe additive fi
 | `crates/nyxia-app/src/boot_summary.rs` | Modified | Extract `write_bytes_atomic` (with optional `sync_all` + trailing-separator check), add 3 additive `#[serde(default)]` fields to `BootProbeSummary`, update `verbose_diagnostic_line`, update schema/footer tests, add `write_bytes_atomic` sync/error tests. |
 | `crates/nyxia-app/src/boot_cli.rs` | Modified | Add `FirstFrameDumpOutcome`, `write_frame_png_atomic`, RAII `FirstFrameDumper` (25 ms `wait_for_frame`, private stop flag, `finish()` final snapshot check, idempotent `Drop`), `run_boot_probe_with_facts_and_dump`, report/summary/stderr error integration, update `BootProbeCliOptions` test sites & verbose assertions, add unit tests. |
 | `crates/nyxia-app/tests/boot_probe_cli.rs` | Modified | Add child-process tests for `--dump-first-frame` validation rejections and `--stage map --dump-first-frame <PATH>` (no file created, JSON fields `0`/`false`/`null`). |
-| `crates/nyxia-d3d12/**` | **Untouched** | Read-only inspection only; parallel D3D12 work in progress. |
+| `crates/nyxia-d3d12/src/dxgi.rs` | Modified (post-review) | Opt-in immutable `first_frame` retention (`enable_first_frame_capture`, `first_frame`) on `FrameSink` plus unit test; see §9. (Rest of `crates/nyxia-d3d12/**` untouched.) |
 | `crates/nyxia-app/src/headless_png.rs` | **Untouched** | Reuses existing `encode_rgba_png` as-is. |
 | `crates/nyxia-hle/**` | **Untouched** | No changes required. |
 | `Cargo.toml`, `Cargo.lock`, `crates/nyxia-app/Cargo.toml`, `THIRD_PARTY.md` | **Untouched** | Zero new dependencies (`image` PNG decode + `headless_png::encode_rgba_png` already present). |
@@ -362,3 +362,13 @@ Keep `BOOT_SUMMARY_SCHEMA_VERSION = 1` and append three privacy-safe additive fi
   - `cargo test --workspace`
   - `python3 -I tools/privacy_scan.py --self-test`
   - `python3 -I tools/privacy_scan.py .`
+
+---
+
+## 9. Post-Review Addendum (Pullfrog P1/P2 Fixes)
+
+The original plan avoided modifying `crates/nyxia-d3d12/**` and used `frame_sink.latest_frame()` as the fallback snapshot. During PR review, three refinements were applied with explicit coordinator approval:
+
+1. **Opt-in immutable frame #0 retention (`crates/nyxia-d3d12/src/dxgi.rs` + `crates/nyxia-app/src/boot_cli.rs`):** Added `FrameSink::enable_first_frame_capture(&self)` and `FrameSink::first_frame(&self) -> Option<Arc<PresentedFrame>>`, capturing frame #0 immutably on the `0 -> 1` publish transition only when opted in (default disabled keeps GUI memory footprint unchanged). `FirstFrameDumper` enables capture before guest execution and reads `first_frame()` in both the watcher and `finish()`, guaranteeing frame #0 is persisted even if frame #1 is published back-to-back.
+2. **Sanitized dump error strings (`crates/nyxia-app/src/boot_cli.rs`):** `sanitize_dump_error` maps dump failures to allowlisted privacy-safe categories (`--dump-first-frame I/O error (<ErrorKind>)` or fixed validation/collision strings) so raw host file and temp sibling paths never appear in `First Frame Dump: ERROR (...)` stdout lines, Quiet stderr warnings, or error context.
+3. **Accurate `NONE` counter (`crates/nyxia-app/src/boot_cli.rs`):** Extracted `format_first_frame_dump_line` so the `NONE` fallback prints the actual `frames_presented` count instead of a hardcoded `0`.
