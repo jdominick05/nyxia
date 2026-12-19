@@ -2052,17 +2052,18 @@ fn dxil_undefined_defined_intrinsic_alias_and_indirect_calls_are_refused() {
     let err = compile_compute(&m.finish_dxbc(5, 6, 0), None).expect_err("indirect local callee");
     expect_unsupported(err, "indirect or non-function call in DXIL");
 
-    // Dangling local callee value id -> Malformed.
+    // Dangling local callee value id (LLVM 3.7 forward-ref value-type pair) -> Malformed.
     let mut m = ModuleBuilder::new();
     let void_ty = m.ty_void();
     let void_fn = m.ty_fn(void_ty, &[]);
+    let void_fn_ptr = m.ty_ptr(void_fn);
     let main = m.add_function(void_fn, false, Some("main"));
     let mut mb = m.begin_body(main, 1);
-    mb.raw(34, &[0, 0, 0]);
+    mb.raw(34, &[0, 0, 0, void_fn_ptr as u64]);
     mb.ret_void();
     m.attach(main, mb);
     let err = compile_compute(&m.finish_dxbc(5, 6, 0), None).expect_err("dangling local callee");
-    expect_malformed(err, "callee value is not a function");
+    expect_malformed(err, "DXIL call callee value out of bounds");
 }
 
 #[test]

@@ -1453,6 +1453,8 @@ fn parse_dxil_bitcode_inner(
     let mut active_func_idx: Option<usize> = None;
     let mut func_next_val = 0usize;
     let mut audit_tainted_vals: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    let mut pending_fwd_vals: Vec<(usize, &'static str)> = Vec::new();
+    let mut pending_switch_conds: Vec<(usize, u32)> = Vec::new();
 
     while r.bit_pos < r.total_bits {
         if let Some(top) = stack.last() {
@@ -1472,6 +1474,31 @@ fn parse_dxil_bitcode_inner(
                     let f = active_func.take().ok_or(ShaderBridgeError::Malformed(
                         "DXIL function block without body",
                     ))?;
+                    if audit.is_none() {
+                        for (val, err) in pending_fwd_vals.drain(..) {
+                            if val >= f.val_types.len() {
+                                return Err(ShaderBridgeError::Malformed(err));
+                            }
+                        }
+                        for (cond, width) in pending_switch_conds.drain(..) {
+                            match f.val_types.get(cond).and_then(|&t| types.get(t)) {
+                                Some(LlvmType::Integer(cw)) if *cw == width => {}
+                                Some(_) => {
+                                    return Err(ShaderBridgeError::Malformed(
+                                        "DXIL switch condition type mismatch",
+                                    ));
+                                }
+                                None => {
+                                    return Err(ShaderBridgeError::Malformed(
+                                        "DXIL switch condition value out of bounds",
+                                    ));
+                                }
+                            }
+                        }
+                    } else {
+                        pending_fwd_vals.clear();
+                        pending_switch_conds.clear();
+                    }
                     let idx = active_func_idx.take().ok_or(ShaderBridgeError::Malformed(
                         "DXIL function block without body",
                     ))?;
@@ -1538,6 +1565,8 @@ fn parse_dxil_bitcode_inner(
                     }
                     func_next_val = f.val_types.len();
                     audit_tainted_vals.clear();
+                    pending_fwd_vals.clear();
+                    pending_switch_conds.clear();
                     func_bodies_parsed[idx] = true;
                     active_func = Some(f);
                     active_func_idx = Some(idx);
@@ -1923,14 +1952,20 @@ fn parse_dxil_bitcode_inner(
                         _ => {}
                     },
                     FUNCTION_BLOCK_ID => {
-                        let decode_rel = |enc: u64, next_id: usize| -> usize {
-                            let e = enc as usize;
-                            if e <= next_id {
-                                next_id - e
-                            } else {
-                                next_id.saturating_add(e)
-                            }
-                        };
+                        let decode_rel =
+                            |enc: u64, next_id: usize| -> Result<usize, ShaderBridgeError> {
+                                let enc_u32 = u32::try_from(enc).map_err(|_| {
+                                    ShaderBridgeError::Malformed(
+                                        "DXIL relative value ID exceeds u32 range",
+                                    )
+                                })?;
+                                let next_u32 = u32::try_from(next_id).map_err(|_| {
+                                    ShaderBridgeError::Malformed(
+                                        "DXIL value table index exceeds u32 range",
+                                    )
+                                })?;
+                                Ok(next_u32.wrapping_sub(enc_u32) as usize)
+                            };
                         let require_func =
                             |active: &mut Option<LlvmFunction>| -> Result<(), ShaderBridgeError> {
                                 if active.is_none() {
@@ -1957,18 +1992,43 @@ fn parse_dxil_bitcode_inner(
                             }
                             FUNC_CODE_INST_BINOP => {
                                 require_func(&mut active_func)?;
-                                if ops.len() < 3 {
+                                let mut slot = 0usize;
+                                let (lhs, ty) = {
+                                    let f = active_func.as_ref().ok_or(
+                                        ShaderBridgeError::Malformed(
+                                            "DXIL instruction outside function block",
+                                        ),
+                                    )?;
+                                    parse_value_type_pair(
+                                        &ops,
+                                        &mut slot,
+                                        func_next_val,
+                                        &f.val_types,
+                                        &types,
+                                        "truncated DXIL BINOP record",
+                                        "invalid DXIL BINOP forward type",
+                                        "invalid DXIL BINOP operand",
+                                    )?
+                                };
+                                if ops.len() < slot + 2 {
                                     return Err(ShaderBridgeError::Malformed(
                                         "truncated DXIL BINOP record",
                                     ));
                                 }
-                                let lhs = decode_rel(ops[0], func_next_val);
-                                let rhs = decode_rel(ops[1], func_next_val);
+                                let rhs = decode_rel(ops[slot], func_next_val)?;
+                                let opcode = ops[slot + 1];
+                                if lhs >= func_next_val {
+                                    pending_fwd_vals
+                                        .push((lhs, "DXIL BINOP operand value out of bounds"));
+                                }
+                                if rhs >= func_next_val {
+                                    pending_fwd_vals
+                                        .push((rhs, "DXIL BINOP operand value out of bounds"));
+                                }
                                 let f =
                                     active_func.as_mut().ok_or(ShaderBridgeError::Malformed(
                                         "DXIL instruction outside function block",
                                     ))?;
-                                let ty = f.val_types.get(lhs).copied().unwrap_or(0);
                                 let res_id = func_next_val;
                                 func_next_val += 1;
                                 f.val_types.push(ty);
@@ -1978,20 +2038,46 @@ fn parse_dxil_bitcode_inner(
                                         ty,
                                         lhs,
                                         rhs,
-                                        opcode: ops[2],
+                                        opcode,
                                     },
                                     false,
                                 );
                             }
                             FUNC_CODE_INST_CAST => {
                                 require_func(&mut active_func)?;
-                                if ops.len() < 3 {
+                                let mut slot = 0usize;
+                                let (val, _src_ty) = {
+                                    let f = active_func.as_ref().ok_or(
+                                        ShaderBridgeError::Malformed(
+                                            "DXIL instruction outside function block",
+                                        ),
+                                    )?;
+                                    parse_value_type_pair(
+                                        &ops,
+                                        &mut slot,
+                                        func_next_val,
+                                        &f.val_types,
+                                        &types,
+                                        "truncated DXIL CAST record",
+                                        "invalid DXIL CAST forward type",
+                                        "invalid DXIL CAST operand",
+                                    )?
+                                };
+                                if ops.len() < slot + 2 {
                                     return Err(ShaderBridgeError::Malformed(
                                         "truncated DXIL CAST record",
                                     ));
                                 }
-                                let val = decode_rel(ops[0], func_next_val);
-                                let ty = ops[1] as usize;
+                                let ty = usize::try_from(ops[slot]).map_err(|_| {
+                                    ShaderBridgeError::Malformed(
+                                        "invalid DXIL CAST destination type",
+                                    )
+                                })?;
+                                let opcode = ops[slot + 1];
+                                if val >= func_next_val {
+                                    pending_fwd_vals
+                                        .push((val, "DXIL CAST operand value out of bounds"));
+                                }
                                 let f =
                                     active_func.as_mut().ok_or(ShaderBridgeError::Malformed(
                                         "DXIL instruction outside function block",
@@ -2004,20 +2090,46 @@ fn parse_dxil_bitcode_inner(
                                         res_id,
                                         ty,
                                         val,
-                                        opcode: ops[2],
+                                        opcode,
                                     },
                                     false,
                                 );
                             }
                             FUNC_CODE_INST_CMP2 => {
                                 require_func(&mut active_func)?;
-                                if ops.len() < 3 {
+                                let mut slot = 0usize;
+                                let (lhs, _lhs_ty) = {
+                                    let f = active_func.as_ref().ok_or(
+                                        ShaderBridgeError::Malformed(
+                                            "DXIL instruction outside function block",
+                                        ),
+                                    )?;
+                                    parse_value_type_pair(
+                                        &ops,
+                                        &mut slot,
+                                        func_next_val,
+                                        &f.val_types,
+                                        &types,
+                                        "truncated DXIL CMP record",
+                                        "invalid DXIL CMP forward type",
+                                        "invalid DXIL CMP operand",
+                                    )?
+                                };
+                                if ops.len() < slot + 2 {
                                     return Err(ShaderBridgeError::Malformed(
                                         "truncated DXIL CMP record",
                                     ));
                                 }
-                                let lhs = decode_rel(ops[0], func_next_val);
-                                let rhs = decode_rel(ops[1], func_next_val);
+                                let rhs = decode_rel(ops[slot], func_next_val)?;
+                                let pred = ops[slot + 1];
+                                if lhs >= func_next_val {
+                                    pending_fwd_vals
+                                        .push((lhs, "DXIL CMP operand value out of bounds"));
+                                }
+                                if rhs >= func_next_val {
+                                    pending_fwd_vals
+                                        .push((rhs, "DXIL CMP operand value out of bounds"));
+                                }
                                 let ty_i1 = types
                                     .iter()
                                     .position(|t| matches!(t, LlvmType::Integer(1)))
@@ -2034,26 +2146,69 @@ fn parse_dxil_bitcode_inner(
                                         res_id,
                                         lhs,
                                         rhs,
-                                        pred: ops[2],
+                                        pred,
                                     },
                                     false,
                                 );
                             }
                             FUNC_CODE_INST_VSELECT => {
                                 require_func(&mut active_func)?;
-                                if ops.len() < 3 {
-                                    return Err(ShaderBridgeError::Malformed(
+                                let mut slot = 0usize;
+                                let (t_val, ty) = {
+                                    let f = active_func.as_ref().ok_or(
+                                        ShaderBridgeError::Malformed(
+                                            "DXIL instruction outside function block",
+                                        ),
+                                    )?;
+                                    parse_value_type_pair(
+                                        &ops,
+                                        &mut slot,
+                                        func_next_val,
+                                        &f.val_types,
+                                        &types,
                                         "truncated DXIL SELECT record",
-                                    ));
+                                        "invalid DXIL SELECT forward type",
+                                        "invalid DXIL SELECT operand",
+                                    )?
+                                };
+                                let f_val_enc = *ops.get(slot).ok_or(
+                                    ShaderBridgeError::Malformed("truncated DXIL SELECT record"),
+                                )?;
+                                slot += 1;
+                                let f_val = decode_rel(f_val_enc, func_next_val)?;
+                                let (cond, _cond_ty) = {
+                                    let f = active_func.as_ref().ok_or(
+                                        ShaderBridgeError::Malformed(
+                                            "DXIL instruction outside function block",
+                                        ),
+                                    )?;
+                                    parse_value_type_pair(
+                                        &ops,
+                                        &mut slot,
+                                        func_next_val,
+                                        &f.val_types,
+                                        &types,
+                                        "truncated DXIL SELECT record",
+                                        "invalid DXIL SELECT condition forward type",
+                                        "invalid DXIL SELECT condition operand",
+                                    )?
+                                };
+                                if t_val >= func_next_val {
+                                    pending_fwd_vals
+                                        .push((t_val, "DXIL SELECT operand value out of bounds"));
                                 }
-                                let t_val = decode_rel(ops[0], func_next_val);
-                                let f_val = decode_rel(ops[1], func_next_val);
-                                let cond = decode_rel(ops[2], func_next_val);
+                                if f_val >= func_next_val {
+                                    pending_fwd_vals
+                                        .push((f_val, "DXIL SELECT operand value out of bounds"));
+                                }
+                                if cond >= func_next_val {
+                                    pending_fwd_vals
+                                        .push((cond, "DXIL SELECT condition value out of bounds"));
+                                }
                                 let f =
                                     active_func.as_mut().ok_or(ShaderBridgeError::Malformed(
                                         "DXIL instruction outside function block",
                                     ))?;
-                                let ty = f.val_types.get(t_val).copied().unwrap_or(0);
                                 let res_id = func_next_val;
                                 func_next_val += 1;
                                 f.val_types.push(ty);
@@ -2092,8 +2247,9 @@ fn parse_dxil_bitcode_inner(
                                         Err(e)
                                             if audit.is_some()
                                                 && ops.first().is_some_and(|&raw| {
-                                                    let vid = decode_rel(raw, func_next_val);
-                                                    audit_tainted_vals.contains(&vid)
+                                                    decode_rel(raw, func_next_val).is_ok_and(
+                                                        |vid| audit_tainted_vals.contains(&vid),
+                                                    )
                                                 }) =>
                                         {
                                             let f = active_func.as_mut().ok_or(
@@ -2267,8 +2423,9 @@ fn parse_dxil_bitcode_inner(
                                         "invalid DXIL INSERTVAL forward type",
                                         "invalid DXIL INSERTVAL operand",
                                     );
-                                    let agg_val =
-                                        ops.first().map(|&r| decode_rel(r, func_next_val));
+                                    let agg_val = ops
+                                        .first()
+                                        .and_then(|&r| decode_rel(r, func_next_val).ok());
                                     let (agg, agg_ty) = match agg_pair {
                                         Ok(pair) => pair,
                                         Err(_)
@@ -2312,8 +2469,9 @@ fn parse_dxil_bitcode_inner(
                                         Err(_)
                                             if audit.is_some()
                                                 && ops.get(val_slot_start).is_some_and(|&r| {
-                                                    audit_tainted_vals
-                                                        .contains(&decode_rel(r, func_next_val))
+                                                    decode_rel(r, func_next_val).is_ok_and(|v| {
+                                                        audit_tainted_vals.contains(&v)
+                                                    })
                                                 }) =>
                                         {
                                             let f = active_func.as_mut().ok_or(
@@ -2496,12 +2654,57 @@ fn parse_dxil_bitcode_inner(
                                         "truncated DXIL GEP record",
                                     ));
                                 }
-                                let pointee_ty = ops[1] as usize;
-                                let ptr = decode_rel(ops[2], func_next_val);
-                                let indices: Vec<usize> = ops[3..]
-                                    .iter()
-                                    .map(|&a| decode_rel(a, func_next_val))
-                                    .collect();
+                                let pointee_ty = usize::try_from(ops[1]).map_err(|_| {
+                                    ShaderBridgeError::Malformed("invalid DXIL GEP pointee type")
+                                })?;
+                                let mut slot = 2usize;
+                                let (ptr, indices) = {
+                                    let f = active_func.as_ref().ok_or(
+                                        ShaderBridgeError::Malformed(
+                                            "DXIL instruction outside function block",
+                                        ),
+                                    )?;
+                                    let (ptr, _ptr_ty) = parse_value_type_pair(
+                                        &ops,
+                                        &mut slot,
+                                        func_next_val,
+                                        &f.val_types,
+                                        &types,
+                                        "truncated DXIL GEP record",
+                                        "invalid DXIL GEP pointer forward type",
+                                        "invalid DXIL GEP pointer operand",
+                                    )?;
+                                    let mut indices = Vec::new();
+                                    while slot < ops.len() {
+                                        let (idx, _idx_ty) = parse_value_type_pair(
+                                            &ops,
+                                            &mut slot,
+                                            func_next_val,
+                                            &f.val_types,
+                                            &types,
+                                            "truncated DXIL GEP record",
+                                            "invalid DXIL GEP index forward type",
+                                            "invalid DXIL GEP index operand",
+                                        )?;
+                                        indices.push(idx);
+                                    }
+                                    if indices.is_empty() {
+                                        return Err(ShaderBridgeError::Malformed(
+                                            "truncated DXIL GEP record",
+                                        ));
+                                    }
+                                    (ptr, indices)
+                                };
+                                if ptr >= func_next_val {
+                                    pending_fwd_vals
+                                        .push((ptr, "DXIL GEP pointer value out of bounds"));
+                                }
+                                for &idx in &indices {
+                                    if idx >= func_next_val {
+                                        pending_fwd_vals
+                                            .push((idx, "DXIL GEP index value out of bounds"));
+                                    }
+                                }
                                 let elem_ty = match types.get(pointee_ty) {
                                     Some(LlvmType::Array(et, _)) | Some(LlvmType::Vector(et)) => {
                                         *et
@@ -2527,25 +2730,48 @@ fn parse_dxil_bitcode_inner(
                             }
                             FUNC_CODE_INST_LOAD => {
                                 require_func(&mut active_func)?;
-                                if ops.len() < 3 {
+                                let mut slot = 0usize;
+                                let (ptr, ptr_ty) = {
+                                    let f = active_func.as_ref().ok_or(
+                                        ShaderBridgeError::Malformed(
+                                            "DXIL instruction outside function block",
+                                        ),
+                                    )?;
+                                    parse_value_type_pair(
+                                        &ops,
+                                        &mut slot,
+                                        func_next_val,
+                                        &f.val_types,
+                                        &types,
+                                        "truncated DXIL LOAD record",
+                                        "invalid DXIL LOAD forward type",
+                                        "invalid DXIL LOAD operand",
+                                    )?
+                                };
+                                let remaining = ops.len() - slot;
+                                if remaining < 2 {
                                     return Err(ShaderBridgeError::Malformed(
                                         "truncated DXIL LOAD record",
                                     ));
                                 }
-                                let ptr = decode_rel(ops[0], func_next_val);
-                                let f =
-                                    active_func.as_mut().ok_or(ShaderBridgeError::Malformed(
-                                        "DXIL instruction outside function block",
-                                    ))?;
-                                let ty = if ops.len() >= 4 {
-                                    ops[1] as usize
+                                let ty = if remaining >= 3 {
+                                    usize::try_from(ops[slot]).map_err(|_| {
+                                        ShaderBridgeError::Malformed("invalid DXIL LOAD type")
+                                    })?
                                 } else {
-                                    let ptr_ty = f.val_types.get(ptr).copied().unwrap_or(0);
                                     match types.get(ptr_ty) {
                                         Some(LlvmType::Pointer(inner)) => *inner,
                                         _ => 0,
                                     }
                                 };
+                                if ptr >= func_next_val {
+                                    pending_fwd_vals
+                                        .push((ptr, "DXIL LOAD pointer value out of bounds"));
+                                }
+                                let f =
+                                    active_func.as_mut().ok_or(ShaderBridgeError::Malformed(
+                                        "DXIL instruction outside function block",
+                                    ))?;
                                 let res_id = func_next_val;
                                 func_next_val += 1;
                                 f.val_types.push(ty);
@@ -2553,13 +2779,51 @@ fn parse_dxil_bitcode_inner(
                             }
                             FUNC_CODE_INST_STORE | FUNC_CODE_INST_STORE_OLD => {
                                 require_func(&mut active_func)?;
-                                if ops.len() < 2 {
-                                    return Err(ShaderBridgeError::Malformed(
+                                let mut slot = 0usize;
+                                let (ptr, val) = {
+                                    let f = active_func.as_ref().ok_or(
+                                        ShaderBridgeError::Malformed(
+                                            "DXIL instruction outside function block",
+                                        ),
+                                    )?;
+                                    let (ptr, _ptr_ty) = parse_value_type_pair(
+                                        &ops,
+                                        &mut slot,
+                                        func_next_val,
+                                        &f.val_types,
+                                        &types,
                                         "truncated DXIL STORE record",
-                                    ));
+                                        "invalid DXIL STORE pointer forward type",
+                                        "invalid DXIL STORE pointer operand",
+                                    )?;
+                                    let val = if code == FUNC_CODE_INST_STORE {
+                                        let (v, _val_ty) = parse_value_type_pair(
+                                            &ops,
+                                            &mut slot,
+                                            func_next_val,
+                                            &f.val_types,
+                                            &types,
+                                            "truncated DXIL STORE record",
+                                            "invalid DXIL STORE value forward type",
+                                            "invalid DXIL STORE value operand",
+                                        )?;
+                                        v
+                                    } else {
+                                        let enc =
+                                            *ops.get(slot).ok_or(ShaderBridgeError::Malformed(
+                                                "truncated DXIL STORE record",
+                                            ))?;
+                                        decode_rel(enc, func_next_val)?
+                                    };
+                                    (ptr, val)
+                                };
+                                if ptr >= func_next_val {
+                                    pending_fwd_vals
+                                        .push((ptr, "DXIL STORE pointer value out of bounds"));
                                 }
-                                let ptr = decode_rel(ops[0], func_next_val);
-                                let val = decode_rel(ops[1], func_next_val);
+                                if val >= func_next_val {
+                                    pending_fwd_vals.push((val, "DXIL STORE value out of bounds"));
+                                }
                                 let f =
                                     active_func.as_mut().ok_or(ShaderBridgeError::Malformed(
                                         "DXIL instruction outside function block",
@@ -2575,8 +2839,8 @@ fn parse_dxil_bitcode_inner(
                                 }
                                 let ccinfo = ops[1];
                                 let has_fnty = ((ccinfo >> 15) & 1) != 0;
-                                let callee_pos = if has_fnty { 3 } else { 2 };
-                                if ops.len() <= callee_pos {
+                                let mut slot = if has_fnty { 3 } else { 2 };
+                                if ops.len() <= slot {
                                     return Err(ShaderBridgeError::Malformed(
                                         "truncated DXIL call record",
                                     ));
@@ -2594,28 +2858,53 @@ fn parse_dxil_bitcode_inner(
                                 } else {
                                     None
                                 };
-                                let callee = decode_rel(ops[callee_pos], func_next_val);
-                                let f =
-                                    active_func.as_mut().ok_or(ShaderBridgeError::Malformed(
-                                        "DXIL instruction outside function block",
-                                    ))?;
+                                let (callee, callee_ptr_ty) = {
+                                    let f = active_func.as_ref().ok_or(
+                                        ShaderBridgeError::Malformed(
+                                            "DXIL instruction outside function block",
+                                        ),
+                                    )?;
+                                    parse_value_type_pair(
+                                        &ops,
+                                        &mut slot,
+                                        func_next_val,
+                                        &f.val_types,
+                                        &types,
+                                        "truncated DXIL call record",
+                                        "invalid DXIL call callee forward type",
+                                        "invalid DXIL call callee operand",
+                                    )?
+                                };
                                 let fn_ty_id = if let Some(id) = fnty {
                                     id
                                 } else {
-                                    let ptr_ty = f.val_types.get(callee).copied().unwrap_or(0);
-                                    match types.get(ptr_ty) {
+                                    match types.get(callee_ptr_ty) {
                                         Some(LlvmType::Pointer(inner)) => *inner,
-                                        _ => ptr_ty,
+                                        _ => callee_ptr_ty,
                                     }
                                 };
                                 let ret_ty = match types.get(fn_ty_id) {
                                     Some(LlvmType::Function { ret, .. }) => *ret,
                                     _ => 0,
                                 };
-                                let args: Vec<usize> = ops[callee_pos + 1..]
-                                    .iter()
-                                    .map(|&a| decode_rel(a, func_next_val))
-                                    .collect();
+                                let mut args = Vec::with_capacity(ops.len() - slot);
+                                for &a in &ops[slot..] {
+                                    args.push(decode_rel(a, func_next_val)?);
+                                }
+                                if callee >= func_next_val {
+                                    pending_fwd_vals
+                                        .push((callee, "DXIL call callee value out of bounds"));
+                                }
+                                for &arg in &args {
+                                    if arg >= func_next_val {
+                                        pending_fwd_vals
+                                            .push((arg, "DXIL call argument value out of bounds"));
+                                    }
+                                }
+                                let f =
+                                    active_func.as_mut().ok_or(ShaderBridgeError::Malformed(
+                                        "DXIL instruction outside function block",
+                                    ))?;
                                 let is_void = matches!(types.get(ret_ty), Some(LlvmType::Void));
                                 let res_id = if is_void {
                                     usize::MAX
@@ -2690,7 +2979,13 @@ fn parse_dxil_bitcode_inner(
                                 } else if ops.len() >= 3 {
                                     let true_bb = ops[0] as usize;
                                     let false_bb = ops[1] as usize;
-                                    let cond = decode_rel(ops[2], func_next_val);
+                                    let cond = decode_rel(ops[2], func_next_val)?;
+                                    if cond >= func_next_val {
+                                        pending_fwd_vals.push((
+                                            cond,
+                                            "DXIL branch condition value out of bounds",
+                                        ));
+                                    }
                                     if let Some(f) = active_func.as_mut() {
                                         f.push_inst(
                                             LlvmInst::BrCond {
@@ -2717,7 +3012,12 @@ fn parse_dxil_bitcode_inner(
                                 let ret_val = if ops.is_empty() {
                                     None
                                 } else {
-                                    Some(decode_rel(ops[1], func_next_val))
+                                    let v = decode_rel(ops[1], func_next_val)?;
+                                    if v >= func_next_val {
+                                        pending_fwd_vals
+                                            .push((v, "DXIL return value out of bounds"));
+                                    }
+                                    Some(v)
                                 };
                                 if let Some(f) = active_func.as_mut() {
                                     f.push_inst(LlvmInst::Ret(ret_val), true);
@@ -2731,7 +3031,10 @@ fn parse_dxil_bitcode_inner(
                             }
                             FUNC_CODE_INST_SWITCH => {
                                 require_func(&mut active_func)?;
-                                let decode_res: Result<LlvmInst, ShaderBridgeError> = (|| {
+                                let decode_res: Result<
+                                    (LlvmInst, Option<(usize, u32)>),
+                                    ShaderBridgeError,
+                                > = (|| {
                                     // Historical SWITCH_INST_MAGIC case-range header (0x4B5 in bits 16..31).
                                     if !ops.is_empty() && (ops[0] >> 16) == 0x4B5 {
                                         return Err(ShaderBridgeError::UnsupportedDxil(
@@ -2763,25 +3066,25 @@ fn parse_dxil_bitcode_inner(
                                         ),
                                     )?;
                                     let rel_cond = ops[1];
-                                    if rel_cond == 0 || rel_cond as usize > func_next_val {
-                                        return Err(ShaderBridgeError::Malformed(
-                                            "DXIL switch condition value out of bounds",
-                                        ));
-                                    }
-                                    let cond = decode_rel(rel_cond, func_next_val);
-                                    match f_ref.val_types.get(cond).and_then(|&t| types.get(t)) {
-                                        Some(LlvmType::Integer(cw)) if *cw == width => {}
-                                        Some(_) => {
-                                            return Err(ShaderBridgeError::Malformed(
-                                                "DXIL switch condition type mismatch",
-                                            ));
+                                    let cond = decode_rel(rel_cond, func_next_val)?;
+                                    let pending_cond = if cond < f_ref.val_types.len() {
+                                        match f_ref.val_types.get(cond).and_then(|&t| types.get(t))
+                                        {
+                                            Some(LlvmType::Integer(cw)) if *cw == width => None,
+                                            Some(_) => {
+                                                return Err(ShaderBridgeError::Malformed(
+                                                    "DXIL switch condition type mismatch",
+                                                ));
+                                            }
+                                            None => {
+                                                return Err(ShaderBridgeError::Malformed(
+                                                    "DXIL switch condition value out of bounds",
+                                                ));
+                                            }
                                         }
-                                        None => {
-                                            return Err(ShaderBridgeError::Malformed(
-                                                "DXIL switch condition value out of bounds",
-                                            ));
-                                        }
-                                    }
+                                    } else {
+                                        Some((cond, width))
+                                    };
                                     let default_bb = ops[2] as usize;
                                     let num_cases = (ops.len() - 3) / 2;
                                     if num_cases > crate::dxil_cfg::MAX_SWITCH_CASES {
@@ -2833,16 +3136,21 @@ fn parse_dxil_bitcode_inner(
                                         }
                                         cases.push((lit, case_bb));
                                     }
-                                    Ok(LlvmInst::Switch {
-                                        cond,
-                                        cond_ty,
-                                        default_bb,
-                                        cases,
-                                    })
-                                })(
-                                );
+                                    Ok((
+                                        LlvmInst::Switch {
+                                            cond,
+                                            cond_ty,
+                                            default_bb,
+                                            cases,
+                                        },
+                                        pending_cond,
+                                    ))
+                                })();
                                 match decode_res {
-                                    Ok(inst) => {
+                                    Ok((inst, pending_cond)) => {
+                                        if let Some(pc) = pending_cond {
+                                            pending_switch_conds.push(pc);
+                                        }
                                         if let Some(f) = active_func.as_mut() {
                                             f.push_inst(inst, true);
                                         }
@@ -3091,13 +3399,13 @@ fn parse_dxil_bitcode_inner(
                                         let fn_ty_id = if has_fnty {
                                             ops.get(2).copied().map(|v| v as usize)
                                         } else {
-                                            ops.get(callee_pos).copied().map(|c| {
-                                                let callee = decode_rel(c, func_next_val);
+                                            ops.get(callee_pos).copied().and_then(|c| {
+                                                let callee = decode_rel(c, func_next_val).ok()?;
                                                 let ptr_ty =
                                                     f.val_types.get(callee).copied().unwrap_or(0);
                                                 match types.get(ptr_ty) {
-                                                    Some(LlvmType::Pointer(inner)) => *inner,
-                                                    _ => ptr_ty,
+                                                    Some(LlvmType::Pointer(inner)) => Some(*inner),
+                                                    _ => Some(ptr_ty),
                                                 }
                                             })
                                         };
@@ -3534,7 +3842,15 @@ fn parse_dxil_bitcode_inner(
                                         "truncated DXIL ATOMICRMW record",
                                     ));
                                 }
-                                let val = decode_rel(ops[slot], func_next_val);
+                                let val = decode_rel(ops[slot], func_next_val)?;
+                                if ptr >= func_next_val {
+                                    pending_fwd_vals
+                                        .push((ptr, "DXIL ATOMICRMW pointer value out of bounds"));
+                                }
+                                if val >= func_next_val {
+                                    pending_fwd_vals
+                                        .push((val, "DXIL ATOMICRMW value out of bounds"));
+                                }
                                 let op_code = ops[slot + 1];
                                 let volatile = ops[slot + 2] != 0;
                                 let ordering = ops[slot + 3];
@@ -9073,6 +9389,84 @@ fn emit_dxil_spirv(
         global_spv_arrays.insert(gv_id, info.clone());
         Ok(info)
     };
+
+    // Verify SSA dominance for reachable non-phi instruction uses so a forward-referenced
+    // value defined in a sibling block cannot pass emission simply because DFS RPO happened
+    // to visit the sibling first.
+    {
+        let mut def_loc: HashMap<usize, (usize, usize)> = HashMap::new();
+        for &bb in &cfg.rpo {
+            for (inst_idx, inst) in func.blocks[bb].iter().enumerate() {
+                if let Some(res_id) = instruction_result_id(inst) {
+                    def_loc.insert(res_id, (bb, inst_idx));
+                }
+            }
+        }
+        let check_use =
+            |vid: usize, use_bb: usize, use_idx: usize| -> Result<(), ShaderBridgeError> {
+                if let Some(&(def_bb, def_idx)) = def_loc.get(&vid) {
+                    let ok = if def_bb == use_bb {
+                        def_idx < use_idx
+                    } else {
+                        cfg.dominates(def_bb, use_bb)
+                    };
+                    if !ok {
+                        return Err(ShaderBridgeError::Malformed("unresolved DXIL SSA value"));
+                    }
+                }
+                Ok(())
+            };
+        for &bb in &cfg.rpo {
+            for (inst_idx, inst) in func.blocks[bb].iter().enumerate() {
+                match inst {
+                    LlvmInst::BinOp { lhs, rhs, .. } | LlvmInst::Cmp { lhs, rhs, .. } => {
+                        check_use(*lhs, bb, inst_idx)?;
+                        check_use(*rhs, bb, inst_idx)?;
+                    }
+                    LlvmInst::Cast { val, .. } => check_use(*val, bb, inst_idx)?,
+                    LlvmInst::Select {
+                        cond, t_val, f_val, ..
+                    } => {
+                        check_use(*cond, bb, inst_idx)?;
+                        check_use(*t_val, bb, inst_idx)?;
+                        check_use(*f_val, bb, inst_idx)?;
+                    }
+                    LlvmInst::ExtractVal { agg, .. } => check_use(*agg, bb, inst_idx)?,
+                    LlvmInst::InsertVal { agg, val, .. } => {
+                        check_use(*agg, bb, inst_idx)?;
+                        check_use(*val, bb, inst_idx)?;
+                    }
+                    LlvmInst::Gep { ptr, indices, .. } => {
+                        check_use(*ptr, bb, inst_idx)?;
+                        for &idx in indices {
+                            check_use(idx, bb, inst_idx)?;
+                        }
+                    }
+                    LlvmInst::Load { ptr, .. } => check_use(*ptr, bb, inst_idx)?,
+                    LlvmInst::Store { ptr, val } | LlvmInst::AtomicRmw { ptr, val, .. } => {
+                        check_use(*ptr, bb, inst_idx)?;
+                        check_use(*val, bb, inst_idx)?;
+                    }
+                    LlvmInst::Call { args, .. } => {
+                        for &arg in args {
+                            check_use(arg, bb, inst_idx)?;
+                        }
+                    }
+                    LlvmInst::BrCond { cond, .. } | LlvmInst::Switch { cond, .. } => {
+                        check_use(*cond, bb, inst_idx)?;
+                    }
+                    LlvmInst::Ret(Some(val)) => check_use(*val, bb, inst_idx)?,
+                    LlvmInst::Alloca { .. }
+                    | LlvmInst::Phi { .. }
+                    | LlvmInst::Br { .. }
+                    | LlvmInst::Ret(None)
+                    | LlvmInst::Unreachable
+                    | LlvmInst::UnsupportedTerminator(_)
+                    | LlvmInst::AuditPlaceholder { .. } => {}
+                }
+            }
+        }
+    }
 
     // Pre-allocate SPIR-V IDs for all reachable OpPhi instructions so forward/back-edge
     // references inside loop bodies resolve to the right ID.
