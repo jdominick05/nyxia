@@ -4087,9 +4087,36 @@ mod tests {
             line,
             "[nyxia-d3d12] va_translate_miss op=CreateConstantBufferView reason=unmapped_va"
         );
-        assert!(!line.contains("0x"), "unexpected address token: {line}");
-        assert!(!line.contains('\\'), "unexpected path separator: {line}");
-        assert!(!line.contains('/'), "unexpected path separator: {line}");
+        for reason in [
+            "zero_va",
+            "no_query",
+            "unmapped_va",
+            "uncommitted",
+            "unreadable",
+            "no_pinner",
+            "no_import_align",
+            "unaligned",
+            "pin_failed",
+            "import_failed",
+        ] {
+            let formatted = format_va_translate_miss_trace("CreateConstantBufferView", reason);
+            assert!(
+                formatted.ends_with(&format!("reason={reason}")),
+                "unexpected miss trace line: {formatted}"
+            );
+            assert!(
+                !formatted.contains("0x"),
+                "unexpected address token: {formatted}"
+            );
+            assert!(
+                !formatted.contains('\\'),
+                "unexpected path separator: {formatted}"
+            );
+            assert!(
+                !formatted.contains('/'),
+                "unexpected path separator: {formatted}"
+            );
+        }
 
         let cap = AtomicU32::new(0);
         for _ in 0..VA_TRANSLATE_MISS_TRACE_CAP {

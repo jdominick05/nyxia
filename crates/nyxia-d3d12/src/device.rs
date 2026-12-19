@@ -2874,36 +2874,140 @@ fn resolve_descriptor_destination(
     Some(resolved)
 }
 
-fn resolve_or_auto_import_xbox_host_address(
-    dev: &DeviceState,
-    guest_va: u64,
-) -> Option<(u64, u64)> {
-    if let Some(res) = dev.buffer_addrs.resolve_host_address(&*dev.host, guest_va) {
-        return Some(res);
+/// Maximum default byte span of a bounded Xbox UMA auto-import subrange window (16 MiB).
+const MAX_UMA_AUTO_IMPORT_WINDOW: u64 = 16 * 1024 * 1024;
+/// Default alignment granularity for bounded Xbox UMA auto-import subrange windows (64 KiB).
+const UMA_AUTO_IMPORT_GRANULARITY: u64 = 64 * 1024;
+
+#[inline]
+fn align_down_u64(val: u64, align: u64) -> u64 {
+    (val / align) * align
+}
+
+#[inline]
+fn align_up_u64(val: u64, align: u64) -> Option<u64> {
+    let rem = val % align;
+    if rem == 0 {
+        Some(val)
+    } else {
+        val.checked_add(align - rem)
     }
-    if dev.device_origin != DeviceOrigin::Xbox || guest_va == 0 {
+}
+
+/// Compute a bounded, host-import-aligned `(win_start, win_size)` subrange window inside
+/// `[region_base .. region_base + region_size)` covering `guest_va` (and up to `min_span` bytes).
+///
+/// For normal regions `<= MAX_UMA_AUTO_IMPORT_WINDOW` whose base and size are already multiples of
+/// `align`, the full region is returned directly. For larger coalesced arenas or unaligned region
+/// bounds, a bounded window aligned to at least `max(align, 64 KiB)` (and always an exact multiple
+/// of `align`) is returned, expanded up to 16 MiB within the region so neighboring views reuse the
+/// cached import without importing an entire multi-hundred-MiB arena.
+pub(crate) fn compute_uma_auto_import_window(
+    guest_va: u64,
+    min_span: u64,
+    region_base: u64,
+    region_size: u64,
+    align: u64,
+) -> Option<(u64, u64)> {
+    if guest_va == 0 || region_base == 0 || region_size == 0 || align == 0 {
         return None;
     }
-    let query = dev.virtual_allocation_query.as_ref()?;
-    let pinner = dev.memory_pinner.as_ref()?;
-    let guest_va_usize = usize::try_from(guest_va).ok()?;
-    let info = query(guest_va_usize)?;
-    if !info.committed
-        || !is_readable_page_protection(info.protection)
-        || info.region_base == 0
-        || info.region_size == 0
+    let region_end = region_base.checked_add(region_size)?;
+    if guest_va < region_base || guest_va >= region_end {
+        return None;
+    }
+    if region_size <= MAX_UMA_AUTO_IMPORT_WINDOW
+        && region_base % align == 0
+        && region_size % align == 0
+    {
+        return Some((region_base, region_size));
+    }
+
+    let region_base_up = align_up_u64(region_base, align)?;
+    let region_end_down = align_down_u64(region_end, align);
+    if region_base_up >= region_end_down || guest_va < region_base_up || guest_va >= region_end_down
     {
         return None;
     }
-    let region_base_u64 = info.region_base as u64;
-    let region_size_u64 = info.region_size as u64;
-    let region_end_u64 = region_base_u64.checked_add(region_size_u64)?;
-    if guest_va < region_base_u64 || guest_va >= region_end_u64 {
+
+    // Ensure `gran` is at least 64 KiB (when representable) and always an exact multiple of `align`.
+    let gran = align_up_u64(UMA_AUTO_IMPORT_GRANULARITY, align).unwrap_or(align);
+    let win_start = align_down_u64(guest_va, gran).max(region_base_up);
+    if win_start > guest_va || win_start % align != 0 {
         return None;
     }
-    let align = dev.host.host_memory_import_alignment()?;
-    if align == 0 || region_base_u64 % align != 0 || region_size_u64 % align != 0 {
+
+    let req_span = min_span.max(1);
+    let req_end = guest_va.saturating_add(req_span).min(region_end_down);
+    let req_span_aligned = align_up_u64(req_end.saturating_sub(win_start), align)
+        .unwrap_or(region_end_down - win_start);
+    let default_cap = align_down_u64(MAX_UMA_AUTO_IMPORT_WINDOW, align).max(gran);
+    let max_span = default_cap.max(req_span_aligned);
+    let win_end = align_down_u64(
+        win_start.saturating_add(max_span).min(region_end_down),
+        align,
+    );
+    let win_size = win_end.checked_sub(win_start)?;
+    if win_size == 0 || win_size % align != 0 || guest_va >= win_end {
         return None;
+    }
+    Some((win_start, win_size))
+}
+
+fn resolve_or_auto_import_xbox_host_address(
+    dev: &DeviceState,
+    guest_va: u64,
+    min_span_bytes: u64,
+) -> Result<(u64, u64), &'static str> {
+    if let Some(res) = dev.buffer_addrs.resolve_host_address(&*dev.host, guest_va) {
+        return Ok(res);
+    }
+    if guest_va == 0 {
+        return Err("zero_va");
+    }
+    if dev.device_origin != DeviceOrigin::Xbox {
+        return Err("unmapped_va");
+    }
+    let Some(query) = dev.virtual_allocation_query.as_ref() else {
+        return Err("no_query");
+    };
+    let Ok(guest_va_usize) = usize::try_from(guest_va) else {
+        return Err("unmapped_va");
+    };
+    let Some(info) = query(guest_va_usize) else {
+        return Err("unmapped_va");
+    };
+    if !info.committed {
+        return Err("uncommitted");
+    }
+    if !is_readable_page_protection(info.protection) {
+        return Err("unreadable");
+    }
+    if info.region_base == 0 || info.region_size == 0 {
+        return Err("unmapped_va");
+    }
+    let Some(pinner) = dev.memory_pinner.as_ref() else {
+        return Err("no_pinner");
+    };
+    let Some(align) = dev.host.host_memory_import_alignment().filter(|&a| a != 0) else {
+        return Err("no_import_align");
+    };
+    let Some((win_start, win_size)) = compute_uma_auto_import_window(
+        guest_va,
+        min_span_bytes,
+        info.region_base as u64,
+        info.region_size as u64,
+        align,
+    ) else {
+        return Err("unaligned");
+    };
+    let (Ok(win_start_usize), Ok(win_size_usize)) =
+        (usize::try_from(win_start), usize::try_from(win_size))
+    else {
+        return Err("unaligned");
+    };
+    if !is_committed_readable_guest_range(query, win_start, win_size) {
+        return Err("unreadable");
     }
     let mut imported = dev
         .uma_imported_regions
@@ -2911,11 +3015,13 @@ fn resolve_or_auto_import_xbox_host_address(
         .unwrap_or_else(|p| p.into_inner());
     // Double-checked locking prevents duplicate concurrent imports of the same region.
     if let Some(res) = dev.buffer_addrs.resolve_host_address(&*dev.host, guest_va) {
-        return Some(res);
+        return Ok(res);
     }
-    let pin = pinner.pin_readable(info.region_base, info.region_size)?;
+    let Some(pin) = pinner.pin_readable(win_start_usize, win_size_usize) else {
+        return Err("pin_failed");
+    };
     let desc = BufferDesc::new(
-        region_size_u64,
+        win_size,
         BufferUsage {
             copy_source: true,
             copy_dest: true,
@@ -2928,23 +3034,24 @@ fn resolve_or_auto_import_xbox_host_address(
         },
     )
     .in_memory(MemoryClass::Upload);
-    // SAFETY: `pin` guarantees that `[info.region_base .. info.region_base + info.region_size)`
-    // stays committed and CPU-readable against release, decommit, and unreadable protection
-    // changes until after `wait_idle()` and `destroy_buffer()` in `DeviceState::drop` (or is
-    // leaked via `mem::forget` if `wait_idle()` fails), and both base and size are multiples of
-    // `host_memory_import_alignment()`.
-    let buf_id = match unsafe { dev.host.import_host_buffer(&desc, info.region_base) } {
+    // SAFETY: `is_committed_readable_guest_range` verified coverage and `pin` guarantees that
+    // `[win_start .. win_start + win_size)` stays committed and CPU-readable against release,
+    // decommit, and unreadable protection changes until after `wait_idle()` and
+    // `destroy_buffer()` in `DeviceState::drop` (or is leaked via `mem::forget` if `wait_idle()`
+    // fails), and both base and size are multiples of `host_memory_import_alignment()`.
+    let buf_id = match unsafe { dev.host.import_host_buffer(&desc, win_start_usize) } {
         Ok(id) => id,
         Err(_) => {
             drop(pin);
-            return None;
+            return Err("import_failed");
         }
     };
     imported.push((buf_id, pin));
-    dev.buffer_addrs
-        .insert(region_base_u64, region_size_u64, buf_id);
+    dev.buffer_addrs.insert(win_start, win_size, buf_id);
     drop(imported);
-    dev.buffer_addrs.resolve_host_address(&*dev.host, guest_va)
+    dev.buffer_addrs
+        .resolve_host_address(&*dev.host, guest_va)
+        .ok_or("import_failed")
 }
 
 unsafe extern "win64" fn dev_create_constant_buffer_view(
@@ -2967,24 +3074,23 @@ unsafe extern "win64" fn dev_create_constant_buffer_view(
     };
     // SAFETY: Checked non-null.
     let d = unsafe { *desc };
-    let (address, size) = if let Some((host_addr, rem)) =
-        resolve_or_auto_import_xbox_host_address(&dev.state, d.buffer_location)
-    {
-        let clamped = u64::from(d.size_in_bytes).min(rem);
-        if clamped == 0 && dev.state.device_origin == DeviceOrigin::Xbox {
+    let (address, size) = match resolve_or_auto_import_xbox_host_address(
+        &dev.state,
+        d.buffer_location,
+        u64::from(d.size_in_bytes).max(1),
+    ) {
+        Ok((host_addr, rem)) => {
+            let clamped = u64::from(d.size_in_bytes).min(rem);
+            if clamped == 0 && dev.state.device_origin == DeviceOrigin::Xbox {
+                return;
+            }
+            (host_addr, clamped)
+        }
+        Err(reason) if dev.state.device_origin == DeviceOrigin::Xbox => {
+            trace_va_translate_miss("CreateConstantBufferView", reason);
             return;
         }
-        (host_addr, clamped)
-    } else if dev.state.device_origin == DeviceOrigin::Xbox {
-        let reason = if d.buffer_location == 0 {
-            "zero_va"
-        } else {
-            "unmapped_va"
-        };
-        trace_va_translate_miss("CreateConstantBufferView", reason);
-        return;
-    } else {
-        (d.buffer_location, u64::from(d.size_in_bytes))
+        Err(_) => (d.buffer_location, u64::from(d.size_in_bytes)),
     };
     let view = Descriptor::Buffer(BufferView::raw(address, size));
     let _ = write_shader_descriptor(&*dev.state.host, &resolved.entry, resolved.slot, view);
@@ -3034,14 +3140,18 @@ unsafe extern "win64" fn dev_create_shader_resource_view(
             {
                 addr
             } else if dev.state.device_origin == DeviceOrigin::Xbox {
-                let Some((addr, _)) = resolve_or_auto_import_xbox_host_address(
+                let min_span = offset.saturating_add(size).max(1);
+                match resolve_or_auto_import_xbox_host_address(
                     &dev.state,
                     res.state.inner.gpu_address,
-                ) else {
-                    trace_va_translate_miss("CreateShaderResourceView", "unmapped_va");
-                    return;
-                };
-                addr
+                    min_span,
+                ) {
+                    Ok((addr, _)) => addr,
+                    Err(reason) => {
+                        trace_va_translate_miss("CreateShaderResourceView", reason);
+                        return;
+                    }
+                }
             } else {
                 res.state.inner.gpu_address
             };
@@ -3150,14 +3260,18 @@ unsafe extern "win64" fn dev_create_unordered_access_view(
             {
                 addr
             } else if dev.state.device_origin == DeviceOrigin::Xbox {
-                let Some((addr, _)) = resolve_or_auto_import_xbox_host_address(
+                let min_span = offset.saturating_add(size).max(1);
+                match resolve_or_auto_import_xbox_host_address(
                     &dev.state,
                     res.state.inner.gpu_address,
-                ) else {
-                    trace_va_translate_miss("CreateUnorderedAccessView", "unmapped_va");
-                    return;
-                };
-                addr
+                    min_span,
+                ) {
+                    Ok((addr, _)) => addr,
+                    Err(reason) => {
+                        trace_va_translate_miss("CreateUnorderedAccessView", reason);
+                        return;
+                    }
+                }
             } else {
                 res.state.inner.gpu_address
             };
@@ -6764,11 +6878,17 @@ unsafe fn xbox_create_shader_resource_view_x_inner(
             trace.status = "unmapped-va";
             return S_OK;
         };
-        let Some((address, rem)) = resolve_or_auto_import_xbox_host_address(&dev.state, guest_addr)
-        else {
-            trace_va_translate_miss("CreateShaderResourceViewX", "unmapped_va");
-            trace.status = "unmapped-va";
-            return S_OK;
+        let (address, rem) = match resolve_or_auto_import_xbox_host_address(
+            &dev.state,
+            guest_addr,
+            requested_size.max(1),
+        ) {
+            Ok(res) => res,
+            Err(reason) => {
+                trace_va_translate_miss("CreateShaderResourceViewX", reason);
+                trace.status = "unmapped-va";
+                return S_OK;
+            }
         };
         let size = requested_size.min(rem);
         if size == 0 {
@@ -6910,11 +7030,17 @@ unsafe fn xbox_create_unordered_access_view_x_inner(
             trace.status = "unmapped-va";
             return;
         };
-        let Some((address, rem)) = resolve_or_auto_import_xbox_host_address(&dev.state, guest_addr)
-        else {
-            trace_va_translate_miss("CreateUnorderedAccessViewX", "unmapped_va");
-            trace.status = "unmapped-va";
-            return;
+        let (address, rem) = match resolve_or_auto_import_xbox_host_address(
+            &dev.state,
+            guest_addr,
+            requested_size.max(1),
+        ) {
+            Ok(res) => res,
+            Err(reason) => {
+                trace_va_translate_miss("CreateUnorderedAccessViewX", reason);
+                trace.status = "unmapped-va";
+                return;
+            }
         };
         let size = requested_size.min(rem);
         if size == 0 {
@@ -10208,5 +10334,454 @@ mod tests {
         let counter = AtomicU64::new(u64::MAX);
         assert_eq!(allocate_frame_pipeline_token(&counter), 1);
         assert_eq!(allocate_frame_pipeline_token(&counter), 2);
+    }
+
+    #[test]
+    fn compute_uma_auto_import_window_boundaries() {
+        const MIB: u64 = 1024 * 1024;
+        const KIB: u64 = 1024;
+        const BASE: u64 = 0x0000_0600_0000_0000;
+
+        // Normal aligned region <= 16 MiB returns the full region directly.
+        assert_eq!(
+            compute_uma_auto_import_window(BASE + 128, 256, BASE, 8 * KIB, 4 * KIB),
+            Some((BASE, 8 * KIB))
+        );
+        assert_eq!(
+            compute_uma_auto_import_window(BASE + 128, 256, BASE, 16 * MIB, 4 * KIB),
+            Some((BASE, 16 * MIB))
+        );
+
+        // Large 64 MiB coalesced arena returns a bounded 16 MiB window aligned down to 64 KiB.
+        assert_eq!(
+            compute_uma_auto_import_window(BASE + 12 * MIB + 0x1234, 256, BASE, 64 * MIB, 4 * KIB),
+            Some((BASE + 12 * MIB, 16 * MIB))
+        );
+
+        // View near the end of a 64 MiB arena clamps to region_end_down.
+        assert_eq!(
+            compute_uma_auto_import_window(BASE + 64 * MIB - 512, 256, BASE, 64 * MIB, 4 * KIB),
+            Some((BASE + 64 * MIB - 64 * KIB, 64 * KIB))
+        );
+
+        // View explicitly larger than 16 MiB expands to cover the full requested span aligned.
+        assert_eq!(
+            compute_uma_auto_import_window(BASE + 4 * KIB, 20 * MIB, BASE, 64 * MIB, 4 * KIB),
+            Some((BASE, 20 * MIB + 4 * KIB))
+        );
+
+        // Unaligned region base and end are trimmed inward to `align`; VA outside returns None.
+        let unaligned_base = BASE + 16;
+        let unaligned_size = 4 * 4 * KIB;
+        assert_eq!(
+            compute_uma_auto_import_window(
+                BASE + 2 * 4 * KIB,
+                256,
+                unaligned_base,
+                unaligned_size,
+                4 * KIB
+            ),
+            Some((BASE + 4 * KIB, 3 * 4 * KIB))
+        );
+        assert_eq!(
+            compute_uma_auto_import_window(
+                unaligned_base,
+                256,
+                unaligned_base,
+                unaligned_size,
+                4 * KIB
+            ),
+            None
+        );
+        assert_eq!(
+            compute_uma_auto_import_window(
+                BASE + unaligned_size,
+                256,
+                unaligned_base,
+                unaligned_size,
+                4 * KIB
+            ),
+            None
+        );
+
+        // Non-power-of-two import alignment keeps both start and size exact multiples of `align`.
+        let npo2_align = 24 * KIB;
+        let npo2_base = 0x0000_0700_0000_0000 + 3 * npo2_align;
+        let (ws, wz) = compute_uma_auto_import_window(
+            npo2_base + 500 * KIB,
+            1024,
+            npo2_base,
+            32 * MIB,
+            npo2_align,
+        )
+        .expect("non-pow2 window");
+        assert_eq!(ws % npo2_align, 0);
+        assert_eq!(wz % npo2_align, 0);
+        assert!(ws <= npo2_base + 500 * KIB);
+        assert!(npo2_base + 500 * KIB + 1024 <= ws + wz);
+        assert!(wz <= MAX_UMA_AUTO_IMPORT_WINDOW);
+
+        // Region smaller than `align` has no aligned interior.
+        assert_eq!(
+            compute_uma_auto_import_window(BASE + 4 * KIB, 64, BASE + 4 * KIB, 4 * KIB, 64 * KIB),
+            None
+        );
+
+        // Zero/out-of-range/overflow guards.
+        assert_eq!(
+            compute_uma_auto_import_window(0, 64, BASE, 64 * KIB, 4 * KIB),
+            None
+        );
+        assert_eq!(
+            compute_uma_auto_import_window(BASE, 64, 0, 64 * KIB, 4 * KIB),
+            None
+        );
+        assert_eq!(
+            compute_uma_auto_import_window(BASE, 64, BASE, 0, 4 * KIB),
+            None
+        );
+        assert_eq!(
+            compute_uma_auto_import_window(BASE, 64, BASE, 64 * KIB, 0),
+            None
+        );
+        assert_eq!(
+            compute_uma_auto_import_window(BASE - 1, 64, BASE, 64 * KIB, 4 * KIB),
+            None
+        );
+        assert_eq!(
+            compute_uma_auto_import_window(BASE + 64 * KIB, 64, BASE, 64 * KIB, 4 * KIB),
+            None
+        );
+        assert_eq!(
+            compute_uma_auto_import_window(u64::MAX - 0x800, 64, u64::MAX - 0xFFF, 0x2000, 4 * KIB),
+            None
+        );
+        // Exact 2^64 end overflows `u64` and is rejected cleanly.
+        assert_eq!(
+            compute_uma_auto_import_window(
+                u64::MAX - 0x000F_FFFF,
+                64,
+                u64::MAX - 0x00FF_FFFF,
+                0x0100_0000,
+                4 * KIB
+            ),
+            None
+        );
+        let high_base = u64::MAX - 0x0100_0000; // ends at u64::MAX (inclusive)
+        let (hws, hwz) = compute_uma_auto_import_window(
+            high_base + 0x00F0_0000,
+            64,
+            high_base,
+            0x0100_0000,
+            4 * KIB,
+        )
+        .expect("high address clamping without overflow");
+        assert_eq!(hws % (4 * KIB), 0);
+        assert_eq!(hwz % (4 * KIB), 0);
+        assert!(hws.checked_add(hwz).is_some());
+    }
+
+    #[test]
+    fn resolve_or_auto_import_xbox_host_address_reports_granular_miss_reasons() {
+        use crate::exports::{GuestMemoryPin, GuestMemoryPinner, GuestVirtualAllocation};
+
+        struct DummyPin;
+        impl GuestMemoryPin for DummyPin {}
+        struct TestPinner(bool);
+        impl GuestMemoryPinner for TestPinner {
+            fn pin_readable(&self, _addr: usize, _size: usize) -> Option<Box<dyn GuestMemoryPin>> {
+                self.0
+                    .then(|| Box::new(DummyPin) as Box<dyn GuestMemoryPin>)
+            }
+        }
+        struct AlignHost {
+            inner: MockHost,
+            align: Option<u64>,
+            fail_import: bool,
+        }
+        impl HostGpu for AlignHost {
+            forward_hostgpu_rest!();
+            fn features(&self) -> &Features {
+                self.inner.features()
+            }
+            fn create_buffer(&self, desc: &BufferDesc) -> GpuResult<BufferId> {
+                self.inner.create_buffer(desc)
+            }
+            fn destroy_buffer(&self, buffer: BufferId) {
+                self.inner.destroy_buffer(buffer);
+            }
+            fn create_texture(&self, desc: &TextureDesc) -> GpuResult<TextureId> {
+                self.inner.create_texture(desc)
+            }
+            fn destroy_texture(&self, texture: TextureId) {
+                self.inner.destroy_texture(texture);
+            }
+            fn create_texture_view(&self, desc: &TextureViewDesc) -> GpuResult<TextureViewId> {
+                self.inner.create_texture_view(desc)
+            }
+            fn destroy_texture_view(&self, view: TextureViewId) {
+                self.inner.destroy_texture_view(view);
+            }
+            fn create_descriptor_heap(
+                &self,
+                desc: &DescriptorHeapDesc,
+            ) -> GpuResult<DescriptorHeapId> {
+                self.inner.create_descriptor_heap(desc)
+            }
+            fn destroy_descriptor_heap(&self, heap: DescriptorHeapId) {
+                self.inner.destroy_descriptor_heap(heap);
+            }
+            fn write_descriptors(
+                &self,
+                heap: DescriptorHeapId,
+                start: u32,
+                descriptors: &[Descriptor],
+            ) -> GpuResult<()> {
+                self.inner.write_descriptors(heap, start, descriptors)
+            }
+            fn copy_descriptors(&self, copies: &[DescriptorCopy]) -> GpuResult<()> {
+                self.inner.copy_descriptors(copies)
+            }
+            fn descriptors_written(&self, range: DescriptorRange) {
+                self.inner.descriptors_written(range);
+            }
+            fn barriers(&self, list: CommandListId, barriers: &[Barrier]) -> GpuResult<()> {
+                self.inner.barriers(list, barriers)
+            }
+            fn clear_render_target(
+                &self,
+                list: CommandListId,
+                view: TextureViewId,
+                color: [f32; 4],
+            ) -> GpuResult<()> {
+                self.inner.clear_render_target(list, view, color)
+            }
+            fn clear_depth_stencil(
+                &self,
+                list: CommandListId,
+                view: TextureViewId,
+                depth: f32,
+                stencil: u8,
+            ) -> GpuResult<()> {
+                self.inner.clear_depth_stencil(list, view, depth, stencil)
+            }
+            fn begin_render_pass(
+                &self,
+                list: CommandListId,
+                desc: &RenderPassDesc<'_>,
+            ) -> GpuResult<()> {
+                self.inner.begin_render_pass(list, desc)
+            }
+            fn end_render_pass(&self, list: CommandListId) -> GpuResult<()> {
+                self.inner.end_render_pass(list)
+            }
+            fn set_viewports(&self, list: CommandListId, viewports: &[Viewport]) -> GpuResult<()> {
+                self.inner.set_viewports(list, viewports)
+            }
+            fn set_scissors(&self, list: CommandListId, scissors: &[ScissorRect]) -> GpuResult<()> {
+                self.inner.set_scissors(list, scissors)
+            }
+            fn set_root_constants(
+                &self,
+                list: CommandListId,
+                constants: RootConstants<'_>,
+            ) -> GpuResult<()> {
+                self.inner.set_root_constants(list, constants)
+            }
+            fn set_root_descriptor(
+                &self,
+                list: CommandListId,
+                descriptor: RootDescriptor,
+            ) -> GpuResult<()> {
+                self.inner.set_root_descriptor(list, descriptor)
+            }
+            fn set_descriptor_table(
+                &self,
+                list: CommandListId,
+                table: DescriptorTable<'_>,
+            ) -> GpuResult<()> {
+                self.inner.set_descriptor_table(list, table)
+            }
+            fn set_vertex_buffers(
+                &self,
+                list: CommandListId,
+                first_slot: u32,
+                views: &[VertexBufferView],
+            ) -> GpuResult<()> {
+                self.inner.set_vertex_buffers(list, first_slot, views)
+            }
+            fn host_memory_import_alignment(&self) -> Option<u64> {
+                self.align
+            }
+            unsafe fn import_host_buffer(
+                &self,
+                desc: &BufferDesc,
+                host_ptr: usize,
+            ) -> GpuResult<BufferId> {
+                if self.fail_import {
+                    return Err(GpuError::OutOfMemory);
+                }
+                // SAFETY: forwarded to `MockHost`.
+                unsafe { self.inner.import_host_buffer(desc, host_ptr) }
+            }
+        }
+
+        const BASE: u64 = 0x0000_0620_0000_0000;
+        const PAGE: usize = 4096;
+        const PAGE_NOACCESS: u32 = 0x01;
+        const PAGE_READWRITE: u32 = 0x04;
+        const UNCOMMITTED_VA: u64 = BASE + 0x10_0000;
+        const UNREADABLE_VA: u64 = BASE + 0x20_0000;
+        const SMALL_UNALIGNED_VA: u64 = BASE + 0x30_0010;
+        const MISSING_VA: u64 = BASE + 0x40_0000;
+
+        let query: crate::exports::VirtualAllocationQueryCallback = Arc::new(|addr: usize| {
+            let va = addr as u64;
+            if (BASE..BASE + 8192).contains(&va) {
+                Some(GuestVirtualAllocation {
+                    allocation_base: BASE as usize,
+                    allocation_size: 8192,
+                    region_base: BASE as usize,
+                    region_size: 8192,
+                    committed: true,
+                    protection: PAGE_READWRITE,
+                })
+            } else if va == UNCOMMITTED_VA {
+                Some(GuestVirtualAllocation {
+                    allocation_base: addr,
+                    allocation_size: PAGE,
+                    region_base: addr,
+                    region_size: PAGE,
+                    committed: false,
+                    protection: PAGE_READWRITE,
+                })
+            } else if va == UNREADABLE_VA {
+                Some(GuestVirtualAllocation {
+                    allocation_base: addr,
+                    allocation_size: PAGE,
+                    region_base: addr,
+                    region_size: PAGE,
+                    committed: true,
+                    protection: PAGE_NOACCESS,
+                })
+            } else if va == SMALL_UNALIGNED_VA {
+                Some(GuestVirtualAllocation {
+                    allocation_base: addr,
+                    allocation_size: 128,
+                    region_base: addr,
+                    region_size: 128,
+                    committed: true,
+                    protection: PAGE_READWRITE,
+                })
+            } else {
+                None
+            }
+        });
+
+        let make_state =
+            |host: Arc<dyn HostGpu>,
+             query: Option<crate::exports::VirtualAllocationQueryCallback>,
+             pinner: Option<Arc<dyn GuestMemoryPinner>>| DeviceState {
+                host,
+                shader_cache: Arc::new(ShaderCache::new()),
+                descriptors: Arc::new(DescriptorRegistry::default()),
+                upload_tracker: Arc::new(UploadTracker::default()),
+                buffer_addrs: Arc::new(BufferAddressRegistry::default()),
+                event_signaler: None,
+                virtual_allocation_query: query,
+                resource_allocator: None,
+                memory_pinner: pinner,
+                device_origin: DeviceOrigin::Xbox,
+                xbox_frame_interval_us: AtomicU32::new(0),
+                xbox_frame_latency: AtomicU32::new(0),
+                xbox_frame_event_count: AtomicU32::new(0),
+                frame_pipeline_token: AtomicU64::new(0),
+                xbox_virtual_mappings: Mutex::new(Vec::new()),
+                uma_imported_regions: Mutex::new(Vec::new()),
+                com_this: AtomicUsize::new(0),
+            };
+
+        let host_ok: Arc<dyn HostGpu> = Arc::new(AlignHost {
+            inner: MockHost::new(),
+            align: Some(PAGE as u64),
+            fail_import: false,
+        });
+        let st_no_query = make_state(Arc::clone(&host_ok), None, None);
+        assert_eq!(
+            resolve_or_auto_import_xbox_host_address(&st_no_query, 0, 256),
+            Err("zero_va")
+        );
+        assert_eq!(
+            resolve_or_auto_import_xbox_host_address(&st_no_query, BASE, 256),
+            Err("no_query")
+        );
+
+        let st_no_pinner = make_state(Arc::clone(&host_ok), Some(Arc::clone(&query)), None);
+        assert_eq!(
+            resolve_or_auto_import_xbox_host_address(&st_no_pinner, MISSING_VA, 256),
+            Err("unmapped_va")
+        );
+        assert_eq!(
+            resolve_or_auto_import_xbox_host_address(&st_no_pinner, UNCOMMITTED_VA, 256),
+            Err("uncommitted")
+        );
+        assert_eq!(
+            resolve_or_auto_import_xbox_host_address(&st_no_pinner, UNREADABLE_VA, 256),
+            Err("unreadable")
+        );
+        assert_eq!(
+            resolve_or_auto_import_xbox_host_address(&st_no_pinner, BASE, 256),
+            Err("no_pinner")
+        );
+
+        let host_no_align: Arc<dyn HostGpu> = Arc::new(AlignHost {
+            inner: MockHost::new(),
+            align: None,
+            fail_import: false,
+        });
+        let st_no_align = make_state(
+            host_no_align,
+            Some(Arc::clone(&query)),
+            Some(Arc::new(TestPinner(true))),
+        );
+        assert_eq!(
+            resolve_or_auto_import_xbox_host_address(&st_no_align, BASE, 256),
+            Err("no_import_align")
+        );
+
+        let st_unaligned = make_state(
+            Arc::clone(&host_ok),
+            Some(Arc::clone(&query)),
+            Some(Arc::new(TestPinner(true))),
+        );
+        assert_eq!(
+            resolve_or_auto_import_xbox_host_address(&st_unaligned, SMALL_UNALIGNED_VA, 64),
+            Err("unaligned")
+        );
+
+        let st_pin_fail = make_state(
+            Arc::clone(&host_ok),
+            Some(Arc::clone(&query)),
+            Some(Arc::new(TestPinner(false))),
+        );
+        assert_eq!(
+            resolve_or_auto_import_xbox_host_address(&st_pin_fail, BASE, 256),
+            Err("pin_failed")
+        );
+
+        let host_fail_import: Arc<dyn HostGpu> = Arc::new(AlignHost {
+            inner: MockHost::new(),
+            align: Some(PAGE as u64),
+            fail_import: true,
+        });
+        let st_import_fail = make_state(
+            host_fail_import,
+            Some(query),
+            Some(Arc::new(TestPinner(true))),
+        );
+        assert_eq!(
+            resolve_or_auto_import_xbox_host_address(&st_import_fail, BASE, 256),
+            Err("import_failed")
+        );
     }
 }
