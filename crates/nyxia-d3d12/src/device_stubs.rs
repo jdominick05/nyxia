@@ -9,9 +9,10 @@
 //! return that pointer in `rax`, and never dereference `this`.
 
 use std::ffi::c_void;
-use std::mem::align_of;
+use std::mem::{align_of, size_of};
 
-use crate::com::{E_NOTIMPL, HRESULT, S_OK};
+use crate::com::{E_INVALIDARG, E_NOTIMPL, HRESULT, S_OK};
+use crate::device::is_active_device;
 use crate::device_registry::resolve_sret_call;
 use crate::dxgi::LUID;
 use crate::trace::trace_device_slot;
@@ -80,8 +81,77 @@ hresult_notimpl_stub!(dev_create_reserved_resource, 30, "CreateReservedResource"
 hresult_notimpl_stub!(dev_create_shared_handle, 31, "CreateSharedHandle");
 hresult_notimpl_stub!(dev_open_shared_handle, 32, "OpenSharedHandle");
 hresult_notimpl_stub!(dev_open_shared_handle_by_name, 33, "OpenSharedHandleByName");
-hresult_notimpl_stub!(dev_make_resident, 34, "MakeResident");
-hresult_notimpl_stub!(dev_evict, 35, "Evict");
+/// Maximum object pointers inspected in a single `MakeResident` / `Evict` batch.
+///
+/// Rejects oversized counts (such as `u32::MAX`) before reading `pp_objects`.
+const MAX_RESIDENCY_BATCH: u32 = 65_536;
+
+/// Validate a `MakeResident` / `Evict` batch call without dereferencing any object entry.
+///
+/// Gantry manages GPU residency internally, so after validating `this`, the bounded count, the
+/// pointer-array layout, and that every element is non-null, both methods succeed with `S_OK`.
+unsafe fn validate_residency_batch(
+    slot: u32,
+    method: &'static str,
+    this: *mut c_void,
+    num_objects: u32,
+    pp_objects: *const *mut c_void,
+) -> HRESULT {
+    trace_device_slot(slot, method, this);
+    if !is_active_device(this) {
+        return E_INVALIDARG;
+    }
+    if num_objects == 0 {
+        return S_OK;
+    }
+    if num_objects > MAX_RESIDENCY_BATCH {
+        return E_INVALIDARG;
+    }
+    if pp_objects.is_null() {
+        return E_INVALIDARG;
+    }
+    if !(pp_objects as usize).is_multiple_of(align_of::<*mut c_void>()) {
+        return E_INVALIDARG;
+    }
+    let Some(bytes) = (num_objects as usize).checked_mul(size_of::<*mut c_void>()) else {
+        return E_INVALIDARG;
+    };
+    if bytes > isize::MAX as usize {
+        return E_INVALIDARG;
+    }
+    for i in 0..num_objects as usize {
+        // SAFETY: `pp_objects` is non-null, pointer-aligned, and
+        // `num_objects * size_of::<*mut c_void>()` fits within `isize::MAX`; caller guarantees
+        // `num_objects` readable slots. Each element is only tested for null and never dereferenced.
+        let entry = unsafe { pp_objects.add(i).read() };
+        if entry.is_null() {
+            return E_INVALIDARG;
+        }
+    }
+    S_OK
+}
+
+/// `ID3D12Device::MakeResident` (slot 34): validate the object batch and return `S_OK`.
+pub(crate) unsafe extern "win64" fn dev_make_resident(
+    this: *mut c_void,
+    num_objects: u32,
+    pp_objects: *const *mut c_void,
+) -> HRESULT {
+    // SAFETY: Caller passes Win64 `MakeResident` arguments; `validate_residency_batch` checks
+    // `this` and `pp_objects` layout and never dereferences any element.
+    unsafe { validate_residency_batch(34, "MakeResident", this, num_objects, pp_objects) }
+}
+
+/// `ID3D12Device::Evict` (slot 35): validate the object batch and return `S_OK`.
+pub(crate) unsafe extern "win64" fn dev_evict(
+    this: *mut c_void,
+    num_objects: u32,
+    pp_objects: *const *mut c_void,
+) -> HRESULT {
+    // SAFETY: Caller passes Win64 `Evict` arguments; `validate_residency_batch` checks
+    // `this` and `pp_objects` layout and never dereferences any element.
+    unsafe { validate_residency_batch(35, "Evict", this, num_objects, pp_objects) }
+}
 
 /// `ID3D12Device::GetDeviceRemovedReason` (slot 37): the synthetic device is never removed.
 pub(crate) unsafe extern "win64" fn dev_get_device_removed_reason(this: *mut c_void) -> HRESULT {
@@ -145,7 +215,6 @@ hresult_notimpl_stub!(
     53,
     "CreateCommittedResource1"
 );
-hresult_notimpl_stub!(dev_create_heap1, 54, "CreateHeap1");
 hresult_notimpl_stub!(dev_create_reserved_resource1, 55, "CreateReservedResource1");
 
 /// `ID3D12Device4::GetResourceAllocationInfo1` (slot 56): invalid-desc sentinel, no out writes.
@@ -278,13 +347,6 @@ pub(crate) unsafe extern "win64" fn dev_get_resource_allocation_info2(
     result
 }
 
-hresult_notimpl_stub!(
-    dev_create_committed_resource2,
-    69,
-    "CreateCommittedResource2"
-);
-hresult_notimpl_stub!(dev_create_placed_resource1, 70, "CreatePlacedResource1");
-
 pub(crate) unsafe extern "win64" fn dev_create_sampler_feedback_unordered_access_view(
     this: *mut c_void,
     _targeted_resource: *mut c_void,
@@ -310,9 +372,3 @@ pub(crate) unsafe extern "win64" fn dev_get_copyable_footprints1(
 
 hresult_notimpl_stub!(dev_shader_cache_control, 74, "ShaderCacheControl");
 hresult_notimpl_stub!(dev_create_command_queue1, 75, "CreateCommandQueue1");
-hresult_notimpl_stub!(
-    dev_create_committed_resource3,
-    76,
-    "CreateCommittedResource3"
-);
-hresult_notimpl_stub!(dev_create_placed_resource2, 77, "CreatePlacedResource2");

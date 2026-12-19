@@ -310,13 +310,6 @@ fn new_public_void_stubs_do_not_dereference_arguments() {
     let this_sentinel = 0xDEAD_BEEFusize as *mut c_void;
     let ptr_sentinel = 0xFFFF_FFFFusize as *mut c_void;
     let cptr_sentinel = 0xFFFF_FFFFusize as *const c_void;
-    let values_u32_sentinel = 0xFFFF_FFFFusize as *const [u32; 4];
-    let values_f32_sentinel = 0xFFFF_FFFFusize as *const [f32; 4];
-    let rect_sentinel = 0xFFFF_FFFFusize as *const D3D12_RECT;
-    let gpu_handle_sentinel = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: u64::MAX };
-    let cpu_handle_sentinel = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: usize::MAX };
-    let gpu_handle_zero = D3D12_GPU_DESCRIPTOR_HANDLE::default();
-    let cpu_handle_zero = D3D12_CPU_DESCRIPTOR_HANDLE::default();
 
     // Slot 18: CopyTiles.
     type CopyTilesFn = unsafe extern "win64" fn(
@@ -370,40 +363,6 @@ fn new_public_void_stubs_do_not_dereference_arguments() {
         }
     }
 
-    // Slot 19: ResolveSubresource.
-    type ResolveSubresourceFn =
-        unsafe extern "win64" fn(*mut c_void, *mut c_void, u32, *mut c_void, u32, u32);
-    let resolve_subresource = slot_fn!(vtbl, 19usize, ResolveSubresourceFn);
-    for f in [dvt.resolve_subresource, resolve_subresource] {
-        unsafe {
-            f(
-                this_sentinel,
-                ptr_sentinel,
-                u32::MAX,
-                ptr_sentinel,
-                u32::MAX,
-                u32::MAX,
-            );
-            f(
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                0,
-                std::ptr::null_mut(),
-                0,
-                0,
-            );
-            f(
-                list,
-                ptr_sentinel,
-                u32::MAX,
-                ptr_sentinel,
-                u32::MAX,
-                u32::MAX,
-            );
-            f(list, std::ptr::null_mut(), 0, std::ptr::null_mut(), 0, 0);
-        }
-    }
-
     // Slot 27: ExecuteBundle.
     type ExecuteBundleFn = unsafe extern "win64" fn(*mut c_void, *mut c_void);
     let execute_bundle = slot_fn!(vtbl, 27usize, ExecuteBundleFn);
@@ -425,110 +384,6 @@ fn new_public_void_stubs_do_not_dereference_arguments() {
             f(std::ptr::null_mut(), 0, 0, std::ptr::null());
             f(list, u32::MAX, u32::MAX, cptr_sentinel);
             f(list, 0, 0, std::ptr::null());
-        }
-    }
-
-    // Slot 49: ClearUnorderedAccessViewUint.
-    type ClearUavUintFn = unsafe extern "win64" fn(
-        *mut c_void,
-        D3D12_GPU_DESCRIPTOR_HANDLE,
-        D3D12_CPU_DESCRIPTOR_HANDLE,
-        *mut c_void,
-        *const [u32; 4],
-        u32,
-        *const D3D12_RECT,
-    );
-    let clear_uav_uint = slot_fn!(vtbl, 49usize, ClearUavUintFn);
-    for f in [dvt.clear_unordered_access_view_uint, clear_uav_uint] {
-        unsafe {
-            f(
-                this_sentinel,
-                gpu_handle_sentinel,
-                cpu_handle_sentinel,
-                ptr_sentinel,
-                values_u32_sentinel,
-                u32::MAX,
-                rect_sentinel,
-            );
-            f(
-                std::ptr::null_mut(),
-                gpu_handle_zero,
-                cpu_handle_zero,
-                std::ptr::null_mut(),
-                std::ptr::null(),
-                0,
-                std::ptr::null(),
-            );
-            f(
-                list,
-                gpu_handle_sentinel,
-                cpu_handle_sentinel,
-                ptr_sentinel,
-                values_u32_sentinel,
-                u32::MAX,
-                rect_sentinel,
-            );
-            f(
-                list,
-                gpu_handle_zero,
-                cpu_handle_zero,
-                std::ptr::null_mut(),
-                std::ptr::null(),
-                0,
-                std::ptr::null(),
-            );
-        }
-    }
-
-    // Slot 50: ClearUnorderedAccessViewFloat.
-    type ClearUavFloatFn = unsafe extern "win64" fn(
-        *mut c_void,
-        D3D12_GPU_DESCRIPTOR_HANDLE,
-        D3D12_CPU_DESCRIPTOR_HANDLE,
-        *mut c_void,
-        *const [f32; 4],
-        u32,
-        *const D3D12_RECT,
-    );
-    let clear_uav_float = slot_fn!(vtbl, 50usize, ClearUavFloatFn);
-    for f in [dvt.clear_unordered_access_view_float, clear_uav_float] {
-        unsafe {
-            f(
-                this_sentinel,
-                gpu_handle_sentinel,
-                cpu_handle_sentinel,
-                ptr_sentinel,
-                values_f32_sentinel,
-                u32::MAX,
-                rect_sentinel,
-            );
-            f(
-                std::ptr::null_mut(),
-                gpu_handle_zero,
-                cpu_handle_zero,
-                std::ptr::null_mut(),
-                std::ptr::null(),
-                0,
-                std::ptr::null(),
-            );
-            f(
-                list,
-                gpu_handle_sentinel,
-                cpu_handle_sentinel,
-                ptr_sentinel,
-                values_f32_sentinel,
-                u32::MAX,
-                rect_sentinel,
-            );
-            f(
-                list,
-                gpu_handle_zero,
-                cpu_handle_zero,
-                std::ptr::null_mut(),
-                std::ptr::null(),
-                0,
-                std::ptr::null(),
-            );
         }
     }
 
@@ -812,6 +667,157 @@ fn representative_existing_handlers_on_null_and_minimal_args() {
         (dvt.clear_render_target_view)(list, zero_cpu, std::ptr::null(), 0, std::ptr::null());
         (dvt.om_set_render_targets)(list, 0, std::ptr::null(), 0, std::ptr::null());
     }
+
+    // Slots 19, 49, and 50: implemented handlers reject null, unregistered, and sentinel arguments
+    // without dereferencing.
+    let this_sentinel = 0xDEAD_BEEFusize as *mut c_void;
+    let ptr_sentinel = 0xFFFF_FFFFusize as *mut c_void;
+    let values_u32_sentinel = 0xFFFF_FFFFusize as *const [u32; 4];
+    let values_f32_sentinel = 0xFFFF_FFFFusize as *const [f32; 4];
+    let rect_sentinel = 0xFFFF_FFFFusize as *const D3D12_RECT;
+    let gpu_sentinel = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: u64::MAX };
+    let cpu_sentinel = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: usize::MAX };
+
+    let cl2 = new_direct_list();
+    let dvt2 = unsafe { &*cl2.vtbl };
+    let vtbl2 = unsafe { *(cl2.as_void_ptr() as *const *const usize) };
+    let list2 = cl2.as_void_ptr();
+
+    type ResolveSubresourceFn =
+        unsafe extern "win64" fn(*mut c_void, *mut c_void, u32, *mut c_void, u32, u32);
+    let resolve_raw = slot_fn!(vtbl2, 19usize, ResolveSubresourceFn);
+    for f in [dvt2.resolve_subresource, resolve_raw] {
+        unsafe {
+            f(
+                this_sentinel,
+                ptr_sentinel,
+                u32::MAX,
+                ptr_sentinel,
+                u32::MAX,
+                u32::MAX,
+            );
+            f(
+                null_this,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut(),
+                0,
+                0,
+            );
+            f(
+                list2,
+                ptr_sentinel,
+                u32::MAX,
+                ptr_sentinel,
+                u32::MAX,
+                u32::MAX,
+            );
+            f(list2, std::ptr::null_mut(), 0, std::ptr::null_mut(), 0, 0);
+        }
+    }
+
+    type ClearUavUintFn = unsafe extern "win64" fn(
+        *mut c_void,
+        D3D12_GPU_DESCRIPTOR_HANDLE,
+        D3D12_CPU_DESCRIPTOR_HANDLE,
+        *mut c_void,
+        *const [u32; 4],
+        u32,
+        *const D3D12_RECT,
+    );
+    let clear_uav_uint_raw = slot_fn!(vtbl2, 49usize, ClearUavUintFn);
+    for f in [dvt2.clear_unordered_access_view_uint, clear_uav_uint_raw] {
+        unsafe {
+            f(
+                this_sentinel,
+                gpu_sentinel,
+                cpu_sentinel,
+                ptr_sentinel,
+                values_u32_sentinel,
+                u32::MAX,
+                rect_sentinel,
+            );
+            f(
+                null_this,
+                zero_gpu,
+                zero_cpu,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+            );
+            f(
+                list2,
+                gpu_sentinel,
+                cpu_sentinel,
+                ptr_sentinel,
+                values_u32_sentinel,
+                u32::MAX,
+                rect_sentinel,
+            );
+            f(
+                list2,
+                zero_gpu,
+                zero_cpu,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+            );
+        }
+    }
+
+    type ClearUavFloatFn = unsafe extern "win64" fn(
+        *mut c_void,
+        D3D12_GPU_DESCRIPTOR_HANDLE,
+        D3D12_CPU_DESCRIPTOR_HANDLE,
+        *mut c_void,
+        *const [f32; 4],
+        u32,
+        *const D3D12_RECT,
+    );
+    let clear_uav_float_raw = slot_fn!(vtbl2, 50usize, ClearUavFloatFn);
+    for f in [dvt2.clear_unordered_access_view_float, clear_uav_float_raw] {
+        unsafe {
+            f(
+                this_sentinel,
+                gpu_sentinel,
+                cpu_sentinel,
+                ptr_sentinel,
+                values_f32_sentinel,
+                u32::MAX,
+                rect_sentinel,
+            );
+            f(
+                null_this,
+                zero_gpu,
+                zero_cpu,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+            );
+            f(
+                list2,
+                gpu_sentinel,
+                cpu_sentinel,
+                ptr_sentinel,
+                values_f32_sentinel,
+                u32::MAX,
+                rect_sentinel,
+            );
+            f(
+                list2,
+                zero_gpu,
+                zero_cpu,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+            );
+        }
+    }
+    assert_eq!(unsafe { (dvt2.close)(list2) }, S_OK);
 }
 
 #[test]

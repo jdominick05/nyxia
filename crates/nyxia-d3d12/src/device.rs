@@ -16,7 +16,7 @@ use gantry_host_api::pipeline::{
 };
 use gantry_host_api::resource::{
     BufferDesc, BufferUsage, Format, MemoryClass, MemoryHeapDesc, MemoryRequirements,
-    ResourceState, TextureDesc, TextureUsage, TextureViewDesc,
+    ResourceState, TextureDesc, TextureUsage, TextureViewDesc, TextureViewDimension,
 };
 use gantry_host_api::{
     BufferId, DescriptorHeapId, GpuError, HostGpu, RootSignatureId, TextureId, TextureViewId,
@@ -36,18 +36,16 @@ use crate::device_registry;
 use crate::device_stubs::{
     dev_add_to_state_object, dev_check_driver_matching_identifier, dev_create_command_list1,
     dev_create_command_queue1, dev_create_command_signature, dev_create_committed_resource1,
-    dev_create_committed_resource2, dev_create_committed_resource3, dev_create_heap1,
     dev_create_lifetime_tracker, dev_create_meta_command, dev_create_pipeline_library,
-    dev_create_pipeline_state, dev_create_placed_resource1, dev_create_placed_resource2,
-    dev_create_protected_resource_session, dev_create_protected_resource_session1,
-    dev_create_query_heap, dev_create_reserved_resource, dev_create_reserved_resource1,
-    dev_create_sampler_feedback_unordered_access_view, dev_create_shared_handle,
-    dev_create_state_object, dev_enqueue_make_resident, dev_enumerate_meta_command_parameters,
-    dev_enumerate_meta_commands, dev_evict, dev_get_adapter_luid, dev_get_copyable_footprints1,
-    dev_get_custom_heap_properties, dev_get_device_removed_reason,
-    dev_get_raytracing_acceleration_structure_prebuild_info, dev_get_resource_allocation_info1,
-    dev_get_resource_allocation_info2, dev_get_resource_tiling, dev_make_resident,
-    dev_open_existing_heap_from_file_mapping, dev_open_shared_handle,
+    dev_create_pipeline_state, dev_create_protected_resource_session,
+    dev_create_protected_resource_session1, dev_create_query_heap, dev_create_reserved_resource,
+    dev_create_reserved_resource1, dev_create_sampler_feedback_unordered_access_view,
+    dev_create_shared_handle, dev_create_state_object, dev_enqueue_make_resident,
+    dev_enumerate_meta_command_parameters, dev_enumerate_meta_commands, dev_evict,
+    dev_get_adapter_luid, dev_get_copyable_footprints1, dev_get_custom_heap_properties,
+    dev_get_device_removed_reason, dev_get_raytracing_acceleration_structure_prebuild_info,
+    dev_get_resource_allocation_info1, dev_get_resource_allocation_info2, dev_get_resource_tiling,
+    dev_make_resident, dev_open_existing_heap_from_file_mapping, dev_open_shared_handle,
     dev_open_shared_handle_by_name, dev_remove_device, dev_set_background_processing_mode,
     dev_set_event_on_multiple_fence_completion, dev_set_residency_priority,
     dev_set_stable_power_state, dev_shader_cache_control,
@@ -58,9 +56,9 @@ use crate::fence::{FenceEventSignaler, new_fence};
 use crate::heap::{
     CpuDescriptorSlot, DESCRIPTOR_HANDLE_INCREMENT, DescriptorRegistry, HeapCpuBacking, HeapEntry,
     ID3D12Heap, MAX_DESCRIPTOR_HEAP_DESCRIPTORS, RegistryInsertError, ResolvedCpuDescriptor,
-    new_descriptor_heap, new_memory_heap, try_alloc_descriptor_heap_backing_or_release,
-    try_alloc_descriptor_heap_mirror, try_alloc_descriptor_heap_storage,
-    try_alloc_descriptor_heap_storage_or_release,
+    UavTextureSubresource, new_descriptor_heap, new_memory_heap,
+    try_alloc_descriptor_heap_backing_or_release, try_alloc_descriptor_heap_mirror,
+    try_alloc_descriptor_heap_storage, try_alloc_descriptor_heap_storage_or_release,
 };
 use crate::pipeline::{
     GraphicsPipelineTemplate, ID3D12PipelineState, new_compute_pipeline, new_graphics_pipeline,
@@ -131,7 +129,7 @@ use crate::types::{
     D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE, D3D12_HEAP_TYPE_CUSTOM, D3D12_HEAP_TYPE_DEFAULT,
     D3D12_MEMORY_POOL_L0, D3D12_MEMORY_POOL_UNKNOWN, D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
     D3D12_RENDER_TARGET_VIEW_DESC, D3D12_RESOURCE_ALLOCATION_INFO, D3D12_RESOURCE_DESC,
-    D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_DIMENSION_TEXTURE1D,
+    D3D12_RESOURCE_DESC1, D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_DIMENSION_TEXTURE1D,
     D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_DIMENSION_TEXTURE3D,
     D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
     D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS,
@@ -424,10 +422,10 @@ pub struct ID3D12DeviceVtbl {
     /// `ID3D12Device::OpenSharedHandleByName` (slot 33, `E_NOTIMPL` stub).
     pub open_shared_handle_by_name:
         unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> HRESULT,
-    /// `ID3D12Device::MakeResident` (slot 34, `E_NOTIMPL` stub).
-    pub make_resident: unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> HRESULT,
-    /// `ID3D12Device::Evict` (slot 35, `E_NOTIMPL` stub).
-    pub evict: unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> HRESULT,
+    /// `ID3D12Device::MakeResident` (slot 34).
+    pub make_resident: unsafe extern "win64" fn(*mut c_void, u32, *const *mut c_void) -> HRESULT,
+    /// `ID3D12Device::Evict` (slot 35).
+    pub evict: unsafe extern "win64" fn(*mut c_void, u32, *const *mut c_void) -> HRESULT,
     /// `ID3D12Device::CreateFence` (slot 36).
     pub create_fence: unsafe extern "win64" fn(
         *mut c_void,
@@ -504,8 +502,14 @@ pub struct ID3D12DeviceVtbl {
     /// `ID3D12Device4::CreateCommittedResource1` (slot 53, `E_NOTIMPL` stub).
     pub create_committed_resource1:
         unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> HRESULT,
-    /// `ID3D12Device4::CreateHeap1` (slot 54, `E_NOTIMPL` stub).
-    pub create_heap1: unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> HRESULT,
+    /// `ID3D12Device4::CreateHeap1` (slot 54).
+    pub create_heap1: unsafe extern "win64" fn(
+        *mut c_void,
+        *const D3D12_HEAP_DESC,
+        *mut c_void,
+        *const GUID,
+        *mut *mut c_void,
+    ) -> HRESULT,
     /// `ID3D12Device4::CreateReservedResource1` (slot 55, `E_NOTIMPL` stub).
     pub create_reserved_resource1:
         unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> HRESULT,
@@ -561,12 +565,29 @@ pub struct ID3D12DeviceVtbl {
             *const c_void,
             *mut c_void,
         ) -> *mut D3D12_RESOURCE_ALLOCATION_INFO,
-    /// `ID3D12Device8::CreateCommittedResource2` (slot 69, `E_NOTIMPL` stub).
-    pub create_committed_resource2:
-        unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> HRESULT,
-    /// `ID3D12Device8::CreatePlacedResource1` (slot 70, `E_NOTIMPL` stub).
-    pub create_placed_resource1:
-        unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> HRESULT,
+    /// `ID3D12Device8::CreateCommittedResource2` (slot 69).
+    pub create_committed_resource2: unsafe extern "win64" fn(
+        *mut c_void,
+        *const D3D12_HEAP_PROPERTIES,
+        D3D12_HEAP_FLAGS,
+        *const D3D12_RESOURCE_DESC1,
+        D3D12_RESOURCE_STATES,
+        *const c_void,
+        *mut c_void,
+        *const GUID,
+        *mut *mut c_void,
+    ) -> HRESULT,
+    /// `ID3D12Device8::CreatePlacedResource1` (slot 70).
+    pub create_placed_resource1: unsafe extern "win64" fn(
+        *mut c_void,
+        *mut c_void,
+        u64,
+        *const D3D12_RESOURCE_DESC1,
+        D3D12_RESOURCE_STATES,
+        *const c_void,
+        *const GUID,
+        *mut *mut c_void,
+    ) -> HRESULT,
     /// `ID3D12Device8::CreateSamplerFeedbackUnorderedAccessView` (slot 71, void no-op).
     pub create_sampler_feedback_unordered_access_view: unsafe extern "win64" fn(
         *mut c_void,
@@ -594,12 +615,33 @@ pub struct ID3D12DeviceVtbl {
     /// `ID3D12Device9::CreateCommandQueue1` (slot 75, `E_NOTIMPL` stub).
     pub create_command_queue1:
         unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> HRESULT,
-    /// `ID3D12Device10::CreateCommittedResource3` (slot 76, `E_NOTIMPL` stub).
-    pub create_committed_resource3:
-        unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> HRESULT,
-    /// `ID3D12Device10::CreatePlacedResource2` (slot 77, `E_NOTIMPL` stub).
-    pub create_placed_resource2:
-        unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> HRESULT,
+    /// `ID3D12Device10::CreateCommittedResource3` (slot 76).
+    pub create_committed_resource3: unsafe extern "win64" fn(
+        *mut c_void,
+        *const D3D12_HEAP_PROPERTIES,
+        D3D12_HEAP_FLAGS,
+        *const D3D12_RESOURCE_DESC1,
+        D3D12_BARRIER_LAYOUT,
+        *const c_void,
+        *mut c_void,
+        u32,
+        *const DXGI_FORMAT,
+        *const GUID,
+        *mut *mut c_void,
+    ) -> HRESULT,
+    /// `ID3D12Device10::CreatePlacedResource2` (slot 77).
+    pub create_placed_resource2: unsafe extern "win64" fn(
+        *mut c_void,
+        *mut c_void,
+        u64,
+        *const D3D12_RESOURCE_DESC1,
+        D3D12_BARRIER_LAYOUT,
+        *const c_void,
+        u32,
+        *const DXGI_FORMAT,
+        *const GUID,
+        *mut *mut c_void,
+    ) -> HRESULT,
     /// Slot 78: Windows-origin `ID3D12Device10::CreateReservedResource2` /
     /// Xbox-origin observed console `SetFrameIntervalX` (ABI-widened word signature).
     pub create_reserved_resource2: ID3D12DeviceSlot78Fn,
@@ -2048,23 +2090,36 @@ unsafe extern "win64" fn dev_create_unordered_access_view(
     };
     match res.state.inner.handle {
         ResourceHandle::Buffer(_) => {
-            let (offset, size, stride) = if desc.is_null() {
-                (0u64, res.state.inner.desc.width, 0u32)
+            let (offset, size, stride, buf_fmt) = if desc.is_null() {
+                (0u64, res.state.inner.desc.width, 0u32, None)
             } else {
                 // SAFETY: Checked non-null.
                 let d = unsafe { &*desc };
                 let stride = d.structure_byte_stride;
-                let elem_bytes = if stride > 0 { u64::from(stride) } else { 4 };
+                let typed_fmt = if stride == 0 && d.format != DXGI_FORMAT_UNKNOWN {
+                    dxgi_to_format(d.format)
+                } else {
+                    None
+                };
+                let elem_bytes = if stride > 0 {
+                    u64::from(stride)
+                } else if let Some(fmt) = typed_fmt {
+                    u64::from(fmt.bytes_per_pixel().unwrap_or(4))
+                } else {
+                    4
+                };
                 (
-                    d.first_element_or_mip * elem_bytes,
-                    u64::from(d.num_elements_or_plane) * elem_bytes,
+                    d.first_element_or_mip.saturating_mul(elem_bytes),
+                    u64::from(d.num_elements_or_plane).saturating_mul(elem_bytes),
                     stride,
+                    typed_fmt,
                 )
             };
-            let bv = if stride > 0 {
-                BufferView::structured(res.state.inner.gpu_address + offset, size, stride)
-            } else {
-                BufferView::raw(res.state.inner.gpu_address + offset, size)
+            let bv = BufferView {
+                address: res.state.inner.gpu_address + offset,
+                size,
+                stride,
+                format: buf_fmt,
             };
             let _ = write_shader_descriptor(
                 &*dev.state.host,
@@ -2074,8 +2129,18 @@ unsafe extern "win64" fn dev_create_unordered_access_view(
             );
         }
         ResourceHandle::Texture { id, format } => {
-            let (view_fmt, base_mip) = if desc.is_null() {
-                (format, 0)
+            let res_dim = res.state.inner.desc.dimension;
+            let total_layers = u32::from(res.state.inner.desc.depth_or_array_size).max(1);
+            let (view_fmt, base_mip, base_layer, layer_count, is_array, uav_sub) = if desc.is_null()
+            {
+                let sub = (res_dim == D3D12_RESOURCE_DIMENSION_TEXTURE2D).then_some(
+                    UavTextureSubresource {
+                        base_mip: 0,
+                        base_layer: 0,
+                        layer_count: total_layers,
+                    },
+                );
+                (format, 0, 0, total_layers, total_layers > 1, sub)
             } else {
                 // SAFETY: Checked non-null.
                 let d = unsafe { &*desc };
@@ -2084,16 +2149,50 @@ unsafe extern "win64" fn dev_create_unordered_access_view(
                 } else {
                     dxgi_to_format(d.format).unwrap_or(format)
                 };
-                (fmt, d.first_element_or_mip as u32)
+                let mip_slice = (d.first_element_or_mip & 0xFFFF_FFFF) as u32;
+                match d.view_dimension {
+                    4 if res_dim == D3D12_RESOURCE_DIMENSION_TEXTURE2D => {
+                        let sub = UavTextureSubresource {
+                            base_mip: mip_slice,
+                            base_layer: 0,
+                            layer_count: 1,
+                        };
+                        (fmt, mip_slice, 0, 1, false, Some(sub))
+                    }
+                    5 if res_dim == D3D12_RESOURCE_DIMENSION_TEXTURE2D => {
+                        let first_layer = (d.first_element_or_mip >> 32) as u32;
+                        let count = if d.num_elements_or_plane == u32::MAX
+                            || d.num_elements_or_plane == 0
+                        {
+                            total_layers.saturating_sub(first_layer).max(1)
+                        } else {
+                            d.num_elements_or_plane
+                        };
+                        let sub = UavTextureSubresource {
+                            base_mip: mip_slice,
+                            base_layer: first_layer,
+                            layer_count: count,
+                        };
+                        (fmt, mip_slice, first_layer, count, true, Some(sub))
+                    }
+                    _ => (fmt, mip_slice, 0, 1, false, None),
+                }
             };
-            let view_desc = TextureViewDesc::level_zero(id, view_fmt).with_mips(base_mip, 1);
+            let mut view_desc = TextureViewDesc::level_zero(id, view_fmt).with_mips(base_mip, 1);
+            view_desc.base_layer = base_layer;
+            view_desc.layer_count = layer_count;
+            if is_array {
+                view_desc.dimension = TextureViewDimension::D2Array;
+            }
             if let Ok(view_id) = dev.state.host.create_texture_view(&view_desc) {
-                if !write_shader_descriptor(
+                if write_shader_descriptor(
                     &*dev.state.host,
                     &resolved.entry,
                     resolved.slot,
                     Descriptor::StorageTexture(view_id),
                 ) {
+                    resolved.entry.set_uav_subresource(resolved.slot, uav_sub);
+                } else {
                     dev.state.host.destroy_texture_view(view_id);
                 }
             }
@@ -2292,6 +2391,7 @@ fn write_shader_descriptor(
     let mut slots = heap.slots.write().unwrap_or_else(|p| p.into_inner());
     if let Some(target) = slots.get_mut(slot as usize) {
         *target = CpuDescriptorSlot::Shader(desc);
+        heap.set_uav_subresource(slot, None);
         true
     } else {
         false
@@ -2548,6 +2648,13 @@ fn copy_host_descriptor_chunks(
             return false;
         };
         dst_slice.copy_from_slice(src_slice);
+        drop(dst_slots);
+        chunk.dst_entry.copy_uav_subresources_from(
+            &chunk.src_entry,
+            chunk.src_slot,
+            chunk.dst_slot,
+            chunk.count,
+        );
         cursor = slice_end;
     }
     cursor == snapshot.len()
@@ -2949,6 +3056,7 @@ unsafe fn sampler2_inner(
             let mut slots = heap.slots.write().unwrap_or_else(|p| p.into_inner());
             if let Some(target) = slots.get_mut(slot as usize) {
                 *target = CpuDescriptorSlot::Shader(descriptor);
+                heap.set_uav_subresource(slot, None);
             }
             trace.status = "written";
         }
@@ -3922,6 +4030,512 @@ unsafe extern "win64" fn dev_create_placed_resource(
         &dev.state.upload_tracker,
     );
     return_com_interface(res, riid, ppv_resource)
+}
+
+/// Initial state or enhanced-barrier layout supplied to public `ResourceDesc1` creation methods.
+enum InitialResourceSpec {
+    State(D3D12_RESOURCE_STATES),
+    Layout(D3D12_BARRIER_LAYOUT),
+}
+
+/// Read a full 64-byte public `D3D12_RESOURCE_DESC1` and refuse non-zero sampler-feedback regions.
+///
+/// Only public slots 69, 70, 76, and 77 call this helper. Xbox slot 127 intentionally keeps
+/// [`read_resource_desc_prefix`] so console callers passing 56-byte descriptors never read bytes
+/// `52..64`.
+///
+/// # Safety
+/// `p_desc` must point to readable storage covering the full 64-byte `D3D12_RESOURCE_DESC1`.
+unsafe fn read_and_validate_desc1(
+    p_desc: *const D3D12_RESOURCE_DESC1,
+) -> Result<D3D12_RESOURCE_DESC, HRESULT> {
+    // SAFETY: Caller guarantees `p_desc` is non-null and readable for `size_of::<D3D12_RESOURCE_DESC1>()`.
+    let desc1 = unsafe { std::ptr::read_unaligned(p_desc) };
+    let region = desc1.sampler_feedback_mip_region;
+    if region.width != 0 || region.height != 0 || region.depth != 0 {
+        return Err(E_NOTIMPL);
+    }
+    Ok(desc1.prefix())
+}
+
+/// `ID3D12Device4::CreateHeap1` (slot 54).
+unsafe extern "win64" fn dev_create_heap1(
+    this: *mut c_void,
+    p_desc: *const D3D12_HEAP_DESC,
+    p_protected_session: *mut c_void,
+    riid: *const GUID,
+    ppv_heap: *mut *mut c_void,
+) -> HRESULT {
+    trace_device_slot(54, "CreateHeap1", this);
+    if !ppv_heap.is_null() {
+        if !(ppv_heap as usize).is_multiple_of(align_of::<*mut c_void>()) {
+            return E_INVALIDARG;
+        }
+        // SAFETY: Non-null, aligned out pointer; zeroed before fallible validation.
+        unsafe { *ppv_heap = std::ptr::null_mut() };
+    }
+    if !is_active_device(this) {
+        return E_INVALIDARG;
+    }
+    // SAFETY: `is_active_device(this)` confirmed a live registered `ID3D12Device` pointer.
+    let Some(dev) = (unsafe { ID3D12Device::from_raw(this) }) else {
+        return E_INVALIDARG;
+    };
+    if p_desc.is_null() {
+        return E_INVALIDARG;
+    }
+    if !p_protected_session.is_null() {
+        return E_NOTIMPL;
+    }
+    if !dev.state.host.features().placed_resources {
+        return E_NOTIMPL;
+    }
+    if ppv_heap.is_null() {
+        // SAFETY: `p_desc` is non-null; copied once with an unaligned read.
+        let hd = unsafe { std::ptr::read_unaligned(p_desc) };
+        if hd.properties.to_memory_class().is_none() {
+            return E_INVALIDARG;
+        }
+        return S_FALSE;
+    }
+    // SAFETY: Protected session is null and `ppv_heap` is non-null and aligned; delegate to slot 28.
+    unsafe { dev_create_heap(this, p_desc, riid, ppv_heap) }
+}
+
+/// `ID3D12Device8::CreateCommittedResource2` (slot 69).
+unsafe extern "win64" fn dev_create_committed_resource2(
+    this: *mut c_void,
+    p_heap_properties: *const D3D12_HEAP_PROPERTIES,
+    heap_flags: D3D12_HEAP_FLAGS,
+    p_desc: *const D3D12_RESOURCE_DESC1,
+    initial_resource_state: D3D12_RESOURCE_STATES,
+    p_optimized_clear_value: *const c_void,
+    p_protected_session: *mut c_void,
+    riid_resource: *const GUID,
+    ppv_resource: *mut *mut c_void,
+) -> HRESULT {
+    trace_device_slot(69, "CreateCommittedResource2", this);
+    // SAFETY: Caller passes public Win64 `CreateCommittedResource2` arguments.
+    unsafe {
+        create_committed_resource_public_inner(
+            this,
+            p_heap_properties,
+            heap_flags,
+            p_desc,
+            InitialResourceSpec::State(initial_resource_state),
+            p_optimized_clear_value,
+            p_protected_session,
+            0,
+            std::ptr::null(),
+            riid_resource,
+            ppv_resource,
+        )
+    }
+}
+
+/// `ID3D12Device10::CreateCommittedResource3` (slot 76).
+unsafe extern "win64" fn dev_create_committed_resource3(
+    this: *mut c_void,
+    p_heap_properties: *const D3D12_HEAP_PROPERTIES,
+    heap_flags: D3D12_HEAP_FLAGS,
+    p_desc: *const D3D12_RESOURCE_DESC1,
+    initial_layout: D3D12_BARRIER_LAYOUT,
+    p_optimized_clear_value: *const c_void,
+    p_protected_session: *mut c_void,
+    num_castable_formats: u32,
+    p_castable_formats: *const DXGI_FORMAT,
+    riid_resource: *const GUID,
+    ppv_resource: *mut *mut c_void,
+) -> HRESULT {
+    trace_device_slot(76, "CreateCommittedResource3", this);
+    // SAFETY: Caller passes public Win64 `CreateCommittedResource3` arguments.
+    unsafe {
+        create_committed_resource_public_inner(
+            this,
+            p_heap_properties,
+            heap_flags,
+            p_desc,
+            InitialResourceSpec::Layout(initial_layout),
+            p_optimized_clear_value,
+            p_protected_session,
+            num_castable_formats,
+            p_castable_formats,
+            riid_resource,
+            ppv_resource,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn create_committed_resource_public_inner(
+    this: *mut c_void,
+    p_heap_properties: *const D3D12_HEAP_PROPERTIES,
+    heap_flags: D3D12_HEAP_FLAGS,
+    p_desc: *const D3D12_RESOURCE_DESC1,
+    initial: InitialResourceSpec,
+    p_optimized_clear_value: *const c_void,
+    p_protected_session: *mut c_void,
+    num_castable_formats: u32,
+    p_castable_formats: *const DXGI_FORMAT,
+    riid: *const GUID,
+    ppv_resource: *mut *mut c_void,
+) -> HRESULT {
+    if !ppv_resource.is_null() {
+        if !(ppv_resource as usize).is_multiple_of(align_of::<*mut c_void>()) {
+            return E_INVALIDARG;
+        }
+        // SAFETY: Non-null, aligned out pointer; zeroed once before any fallible validation.
+        unsafe { *ppv_resource = std::ptr::null_mut() };
+    }
+    if !is_active_device(this) {
+        return E_INVALIDARG;
+    }
+    // SAFETY: `is_active_device(this)` confirmed a live registered `ID3D12Device` pointer.
+    let Some(dev) = (unsafe { ID3D12Device::from_raw(this) }) else {
+        return E_INVALIDARG;
+    };
+    if p_heap_properties.is_null() || p_desc.is_null() {
+        return E_INVALIDARG;
+    }
+    // SAFETY: Non-null guest heap-properties pointer; copied once with an unaligned read.
+    let hp = unsafe { std::ptr::read_unaligned(p_heap_properties) };
+    // SAFETY: Non-null public `D3D12_RESOURCE_DESC1` pointer.
+    let rd = match unsafe { read_and_validate_desc1(p_desc) } {
+        Ok(desc) => desc,
+        Err(hr) => return hr,
+    };
+    let memory_class = match validate_committed_heap_properties(&hp) {
+        Ok(class) => class,
+        Err(hr) => return hr,
+    };
+    if let Err(hr) = classify_committed_heap_flags(heap_flags) {
+        return hr;
+    }
+    // Public slots 69 and 76 strictly forbid console-only resource flag bits.
+    if let Err(hr) =
+        validate_committed_resource_shape(&rd, heap_flags, memory_class, D3D12_RESOURCE_FLAG_NONE)
+    {
+        return hr;
+    }
+    let initial_state = match initial {
+        InitialResourceSpec::State(state) => d3d12_state_to_gantry(state),
+        InitialResourceSpec::Layout(layout) => {
+            match validate_resource_barrier_layout(&rd, layout) {
+                Ok(state) => state,
+                Err(hr) => return hr,
+            }
+        }
+    };
+    if rd.dimension == D3D12_RESOURCE_DIMENSION_BUFFER && !p_optimized_clear_value.is_null() {
+        return E_INVALIDARG;
+    }
+    if !p_protected_session.is_null() {
+        return E_NOTIMPL;
+    }
+    if num_castable_formats != 0 {
+        if p_castable_formats.is_null() {
+            return E_INVALIDARG;
+        }
+        return E_NOTIMPL;
+    }
+    let gantry_desc =
+        match d3d12_resource_desc_to_gantry_with_state(&rd, memory_class, initial_state) {
+            Ok(desc) => desc,
+            Err(hr) => return hr,
+        };
+    if ppv_resource.is_null() {
+        return S_FALSE;
+    }
+    let riid_copy: Option<GUID> = if riid.is_null() {
+        None
+    } else {
+        // SAFETY: Caller passes a readable GUID when `riid` is non-null.
+        Some(unsafe { std::ptr::read_unaligned(riid) })
+    };
+    let riid_ptr: *const GUID = match riid_copy.as_ref() {
+        Some(guid) => guid as *const GUID,
+        None => std::ptr::null(),
+    };
+    let Some(footprint) = d3d12_committed_resource_footprint(&rd) else {
+        return E_OUTOFMEMORY;
+    };
+    let attributes = d3d12_guest_committed_resource_attributes(footprint);
+    let allocator = dev.state.resource_allocator.as_ref();
+    let (handle, gpu_address, buffer_registration, guest_allocation) = match gantry_desc {
+        GantryResourceDesc::Buffer(buf_desc) => match create_committed_buffer_with_guest(
+            &dev.state.host,
+            allocator,
+            &buf_desc,
+            footprint,
+            attributes,
+        ) {
+            Ok((buf_id, guest)) => {
+                let addr = dev.state.host.buffer_address(buf_id).unwrap_or(0);
+                (
+                    ResourceHandle::Buffer(buf_id),
+                    addr,
+                    Some((addr, rd.width, buf_id)),
+                    guest,
+                )
+            }
+            Err(CommittedBackingError::OutOfMemory) => return E_OUTOFMEMORY,
+            Err(CommittedBackingError::Host(error)) => return map_resource_host_error(error),
+        },
+        GantryResourceDesc::Texture(tex_desc, format) => match create_committed_texture_with_guest(
+            &dev.state.host,
+            allocator,
+            &tex_desc,
+            footprint,
+            attributes,
+        ) {
+            Ok((tex_id, guest)) => (
+                ResourceHandle::Texture { id: tex_id, format },
+                0,
+                None,
+                guest,
+            ),
+            Err(CommittedBackingError::OutOfMemory) => return E_OUTOFMEMORY,
+            Err(CommittedBackingError::Host(error)) => return map_resource_host_error(error),
+        },
+    };
+    let res = new_resource_with_guest_allocation(
+        Arc::clone(&dev.state.host),
+        handle,
+        rd,
+        hp,
+        heap_flags,
+        memory_class,
+        gpu_address,
+        &dev.state.upload_tracker,
+        false,
+        guest_allocation,
+    );
+    let hr = return_com_interface(res, riid_ptr, ppv_resource);
+    if hr == S_OK
+        && let Some((addr, size, buf_id)) = buffer_registration
+    {
+        dev.state.buffer_addrs.insert(addr, size, buf_id);
+    }
+    hr
+}
+
+/// `ID3D12Device8::CreatePlacedResource1` (slot 70).
+unsafe extern "win64" fn dev_create_placed_resource1(
+    this: *mut c_void,
+    p_heap: *mut c_void,
+    heap_offset: u64,
+    p_desc: *const D3D12_RESOURCE_DESC1,
+    initial_state: D3D12_RESOURCE_STATES,
+    p_optimized_clear_value: *const c_void,
+    riid: *const GUID,
+    ppv_resource: *mut *mut c_void,
+) -> HRESULT {
+    trace_device_slot(70, "CreatePlacedResource1", this);
+    // SAFETY: Caller passes public Win64 `CreatePlacedResource1` arguments.
+    unsafe {
+        create_placed_resource_public_inner(
+            this,
+            p_heap,
+            heap_offset,
+            p_desc,
+            InitialResourceSpec::State(initial_state),
+            p_optimized_clear_value,
+            0,
+            std::ptr::null(),
+            riid,
+            ppv_resource,
+        )
+    }
+}
+
+/// `ID3D12Device10::CreatePlacedResource2` (slot 77).
+unsafe extern "win64" fn dev_create_placed_resource2(
+    this: *mut c_void,
+    p_heap: *mut c_void,
+    heap_offset: u64,
+    p_desc: *const D3D12_RESOURCE_DESC1,
+    initial_layout: D3D12_BARRIER_LAYOUT,
+    p_optimized_clear_value: *const c_void,
+    num_castable_formats: u32,
+    p_castable_formats: *const DXGI_FORMAT,
+    riid: *const GUID,
+    ppv_resource: *mut *mut c_void,
+) -> HRESULT {
+    trace_device_slot(77, "CreatePlacedResource2", this);
+    // SAFETY: Caller passes public Win64 `CreatePlacedResource2` arguments.
+    unsafe {
+        create_placed_resource_public_inner(
+            this,
+            p_heap,
+            heap_offset,
+            p_desc,
+            InitialResourceSpec::Layout(initial_layout),
+            p_optimized_clear_value,
+            num_castable_formats,
+            p_castable_formats,
+            riid,
+            ppv_resource,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn create_placed_resource_public_inner(
+    this: *mut c_void,
+    p_heap: *mut c_void,
+    heap_offset: u64,
+    p_desc: *const D3D12_RESOURCE_DESC1,
+    initial: InitialResourceSpec,
+    p_optimized_clear_value: *const c_void,
+    num_castable_formats: u32,
+    p_castable_formats: *const DXGI_FORMAT,
+    riid: *const GUID,
+    ppv_resource: *mut *mut c_void,
+) -> HRESULT {
+    if !ppv_resource.is_null() {
+        if !(ppv_resource as usize).is_multiple_of(align_of::<*mut c_void>()) {
+            return E_INVALIDARG;
+        }
+        // SAFETY: Non-null, aligned out pointer; zeroed once before any fallible validation.
+        unsafe { *ppv_resource = std::ptr::null_mut() };
+    }
+    if !is_active_device(this) {
+        return E_INVALIDARG;
+    }
+    // SAFETY: `is_active_device(this)` confirmed a live registered `ID3D12Device` pointer.
+    let Some(dev) = (unsafe { ID3D12Device::from_raw(this) }) else {
+        return E_INVALIDARG;
+    };
+    if p_heap.is_null() || !(p_heap as usize).is_multiple_of(align_of::<ID3D12Heap>()) {
+        return E_INVALIDARG;
+    }
+    // SAFETY: `p_heap` is non-null and aligned to `ID3D12Heap`.
+    let Some(heap) = (unsafe { ID3D12Heap::from_raw(p_heap) }) else {
+        return E_INVALIDARG;
+    };
+    if p_desc.is_null() {
+        return E_INVALIDARG;
+    }
+    if !dev.state.host.features().placed_resources {
+        return E_NOTIMPL;
+    }
+    // SAFETY: Non-null public `D3D12_RESOURCE_DESC1` pointer.
+    let rd = match unsafe { read_and_validate_desc1(p_desc) } {
+        Ok(desc) => desc,
+        Err(hr) => return hr,
+    };
+    // Public slots 70 and 77 strictly forbid console-only resource flag bits.
+    if let Err(hr) = validate_committed_resource_shape(
+        &rd,
+        heap.state.desc.flags,
+        heap.state.memory_class,
+        D3D12_RESOURCE_FLAG_NONE,
+    ) {
+        return hr;
+    }
+    let initial_state = match initial {
+        InitialResourceSpec::State(state) => d3d12_state_to_gantry(state),
+        InitialResourceSpec::Layout(layout) => {
+            match validate_resource_barrier_layout(&rd, layout) {
+                Ok(state) => state,
+                Err(hr) => return hr,
+            }
+        }
+    };
+    if rd.dimension == D3D12_RESOURCE_DIMENSION_BUFFER && !p_optimized_clear_value.is_null() {
+        return E_INVALIDARG;
+    }
+    if num_castable_formats != 0 {
+        if p_castable_formats.is_null() {
+            return E_INVALIDARG;
+        }
+        return E_NOTIMPL;
+    }
+    let gantry_desc =
+        match d3d12_resource_desc_to_gantry_with_state(&rd, heap.state.memory_class, initial_state)
+        {
+            Ok(desc) => desc,
+            Err(hr) => return hr,
+        };
+    if ppv_resource.is_null() {
+        let req = match &gantry_desc {
+            GantryResourceDesc::Buffer(buf_desc) => {
+                dev.state.host.buffer_memory_requirements(buf_desc)
+            }
+            GantryResourceDesc::Texture(tex_desc, _) => {
+                dev.state.host.texture_memory_requirements(tex_desc)
+            }
+        };
+        let req = match req {
+            Ok(r) => r,
+            Err(error) => return map_resource_host_error(error),
+        };
+        if req.alignment == 0
+            || !heap_offset.is_multiple_of(req.alignment)
+            || heap_offset
+                .checked_add(req.size)
+                .is_none_or(|end| end > heap.state.desc.size_in_bytes)
+        {
+            return E_INVALIDARG;
+        }
+        return S_FALSE;
+    }
+    let riid_copy: Option<GUID> = if riid.is_null() {
+        None
+    } else {
+        // SAFETY: Caller passes a readable GUID when `riid` is non-null.
+        Some(unsafe { std::ptr::read_unaligned(riid) })
+    };
+    let riid_ptr: *const GUID = match riid_copy.as_ref() {
+        Some(guid) => guid as *const GUID,
+        None => std::ptr::null(),
+    };
+    let (handle, gpu_address, buffer_registration) = match gantry_desc {
+        GantryResourceDesc::Buffer(buf_desc) => {
+            let buf_id = match dev.state.host.create_placed_buffer(
+                heap.state.heap_id,
+                heap_offset,
+                &buf_desc,
+            ) {
+                Ok(id) => id,
+                Err(error) => return map_resource_host_error(error),
+            };
+            let addr = dev.state.host.buffer_address(buf_id).unwrap_or(0);
+            (
+                ResourceHandle::Buffer(buf_id),
+                addr,
+                Some((addr, rd.width, buf_id)),
+            )
+        }
+        GantryResourceDesc::Texture(tex_desc, format) => {
+            let tex_id = match dev.state.host.create_placed_texture(
+                heap.state.heap_id,
+                heap_offset,
+                &tex_desc,
+            ) {
+                Ok(id) => id,
+                Err(error) => return map_resource_host_error(error),
+            };
+            (ResourceHandle::Texture { id: tex_id, format }, 0, None)
+        }
+    };
+    let res = new_resource(
+        Arc::clone(&dev.state.host),
+        handle,
+        rd,
+        heap.state.desc.properties,
+        heap.state.desc.flags,
+        heap.state.memory_class,
+        gpu_address,
+        &dev.state.upload_tracker,
+    );
+    let hr = return_com_interface(res, riid_ptr, ppv_resource);
+    if hr == S_OK
+        && let Some((addr, size, buf_id)) = buffer_registration
+    {
+        dev.state.buffer_addrs.insert(addr, size, buf_id);
+    }
+    hr
 }
 
 struct OpenExistingHeapTrace {

@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::mem::{align_of, size_of};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use gantry_host_api::command::{
@@ -12,9 +12,11 @@ use gantry_host_api::command::{
     IndexBufferView, LoadOp, Offset3, RenderPassDesc, RootConstants, RootDescriptor, ScissorRect,
     StoreOp, TextureCopy, TextureSubresource, VertexBufferView, Viewport,
 };
-use gantry_host_api::descriptor::{DescriptorKind, DescriptorRange};
+use gantry_host_api::descriptor::{BufferView, Descriptor, DescriptorKind, DescriptorRange};
 use gantry_host_api::pipeline::PrimitiveTopology;
-use gantry_host_api::resource::{ResourceState, SubresourceRange};
+use gantry_host_api::resource::{
+    BufferDesc, BufferUsage, Format, MemoryClass, ResourceState, SubresourceRange, copy_compatible,
+};
 use gantry_host_api::{
     BufferId, CommandListId, ComputePipelineId, DescriptorHeapId, GpuResult, GraphicsPipelineId,
     HostGpu, TextureViewId,
@@ -25,10 +27,13 @@ use crate::com::{
     IID_ID3D12COMMAND_LIST, IID_ID3D12DEVICE_CHILD, IID_ID3D12GRAPHICS_COMMAND_LIST,
     IID_ID3D12OBJECT, IUnknownVtbl, S_OK, unknown_vtbl,
 };
-use crate::heap::{CpuDescriptorSlot, DescriptorRegistry, decode_gpu_handle};
+use crate::heap::{
+    CpuDescriptorSlot, DescriptorRegistry, UavTextureSubresource, decode_gpu_handle,
+};
 use crate::pipeline::{GraphicsPipelineTemplate, ID3D12PipelineState, PipelineKind};
 use crate::resource::{ID3D12Resource, ResourceHandle};
 use crate::root_sig::{ID3D12RootSignature, RootParamMeta};
+use crate::trace::d3d12_trace_enabled;
 use crate::types::{
     D3D_PRIMITIVE_TOPOLOGY, D3D12_BOX, D3D12_CLEAR_FLAG_DEPTH, D3D12_CLEAR_FLAG_STENCIL,
     D3D12_CLEAR_FLAGS, D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_LIST_TYPE_COMPUTE,
@@ -38,10 +43,12 @@ use crate::types::{
     D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, D3D12_GPU_DESCRIPTOR_HANDLE, D3D12_GPU_VIRTUAL_ADDRESS,
     D3D12_INDEX_BUFFER_VIEW, D3D12_RECT, D3D12_RESOURCE_BARRIER,
     D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
-    D3D12_RESOURCE_BARRIER_TYPE_UAV, D3D12_TEXTURE_COPY_LOCATION,
-    D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-    D3D12_VERTEX_BUFFER_VIEW, D3D12_VIEWPORT, DXGI_FORMAT, d3d_topology_to_gantry,
-    d3d12_state_to_gantry, dxgi_to_format, dxgi_to_index_format,
+    D3D12_RESOURCE_BARRIER_TYPE_UAV, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+    D3D12_RESOURCE_DIMENSION_TEXTURE3D, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+    D3D12_TEXTURE_COPY_LOCATION, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+    D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, D3D12_VERTEX_BUFFER_VIEW, D3D12_VIEWPORT,
+    DXGI_FORMAT, DXGI_FORMAT_UNKNOWN, d3d_topology_to_gantry, d3d12_state_to_gantry,
+    dxgi_to_format, dxgi_to_index_format,
 };
 
 /// Registry of live buffer GPU virtual address ranges for `IASetVertexBuffers`,
@@ -421,6 +428,11 @@ impl PhaseRootState {
 struct Recording {
     list_type: D3D12_COMMAND_LIST_TYPE,
     segments: Vec<Segment>,
+    /// Temporary upload staging buffers referenced by recorded commands (e.g. `ClearUAV`).
+    ///
+    /// Kept alive until `Reset` or `Drop` so `VkHost` never invalidates the command buffer
+    /// while a recorded copy still references the staging handle.
+    scratch_buffers: Vec<BufferId>,
     closed: bool,
     in_pass: bool,
     bound_rtvs: Vec<TextureViewId>,
@@ -689,9 +701,27 @@ impl Drop for CommandListState {
         if this != 0 {
             unregister_cmdlist(this as *mut c_void);
         }
-        let mut guard = self.recording.lock().unwrap_or_else(|p| p.into_inner());
-        for seg in guard.segments.drain(..) {
+        let (segs, pending, was_closed) = {
+            let mut guard = self.recording.lock().unwrap_or_else(|p| p.into_inner());
+            let segs: Vec<Segment> = guard.segments.drain(..).collect();
+            let pending: Vec<BufferId> = guard.scratch_buffers.drain(..).collect();
+            (segs, pending, guard.closed)
+        };
+        let quiesced = if was_closed && !pending.is_empty() {
+            self.host.wait_idle().is_ok()
+        } else {
+            true
+        };
+        for seg in segs {
             self.host.destroy_command_list(seg.id);
+        }
+        // Only destroy scratch buffers once GPU quiescence is confirmed; on `wait_idle()` failure
+        // (e.g. device loss) intentionally skip `destroy_buffer` rather than freeing potentially
+        // in-flight GPU memory.
+        if quiesced {
+            for buf_id in pending {
+                self.host.destroy_buffer(buf_id);
+            }
         }
     }
 }
@@ -726,7 +756,7 @@ static CMDLIST_VTBL: ID3D12GraphicsCommandListVtbl = ID3D12GraphicsCommandListVt
     copy_texture_region: cmd_copy_texture_region,
     copy_resource: cmd_copy_resource,
     copy_tiles: stub_copy_tiles,
-    resolve_subresource: stub_resolve_subresource,
+    resolve_subresource: cmd_resolve_subresource,
     ia_set_primitive_topology: cmd_ia_set_primitive_topology,
     rs_set_viewports: cmd_rs_set_viewports,
     rs_set_scissor_rects: cmd_rs_set_scissor_rects,
@@ -756,8 +786,8 @@ static CMDLIST_VTBL: ID3D12GraphicsCommandListVtbl = ID3D12GraphicsCommandListVt
     om_set_render_targets: cmd_om_set_render_targets,
     clear_depth_stencil_view: cmd_clear_depth_stencil_view,
     clear_render_target_view: cmd_clear_render_target_view,
-    clear_unordered_access_view_uint: stub_clear_unordered_access_view_uint,
-    clear_unordered_access_view_float: stub_clear_unordered_access_view_float,
+    clear_unordered_access_view_uint: cmd_clear_unordered_access_view_uint,
+    clear_unordered_access_view_float: cmd_clear_unordered_access_view_float,
     discard_resource: stub_discard_resource,
     begin_query: stub_begin_query,
     end_query: stub_end_query,
@@ -799,6 +829,7 @@ pub fn new_command_list(
             kind,
             ended: false,
         }],
+        scratch_buffers: Vec::new(),
         closed: false,
         in_pass: false,
         bound_rtvs: Vec::new(),
@@ -890,6 +921,22 @@ unsafe extern "win64" fn cmd_reset(
     let Some(obj) = (unsafe { ID3D12GraphicsCommandList::from_raw(this) }) else {
         return E_INVALIDARG;
     };
+    let should_wait = {
+        let rec = obj
+            .state
+            .recording
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        rec.closed && !rec.scratch_buffers.is_empty()
+    };
+    if should_wait {
+        // Wait for GPU quiescence before resetting/destroying scratch buffers referenced by a
+        // previously closed (and potentially submitted) command list. On failure, leave
+        // `scratch_buffers` intact and fail the reset.
+        if obj.state.host.wait_idle().is_err() {
+            return E_FAIL;
+        }
+    }
     {
         let mut rec = obj
             .state
@@ -915,6 +962,9 @@ unsafe extern "win64" fn cmd_reset(
             });
             id
         };
+        for buf_id in rec.scratch_buffers.drain(..) {
+            obj.state.host.destroy_buffer(buf_id);
+        }
         if obj.state.host.begin_command_list(seg_id).is_err() {
             return E_FAIL;
         }
@@ -2601,8 +2651,1125 @@ unsafe extern "win64" fn stub_get_device(
     E_NOTIMPL
 }
 
-// Keep `dxgi_to_format` imported/used for future placed footprint overrides.
-const _: fn(u32) -> Option<gantry_host_api::resource::Format> = dxgi_to_format;
+/// Hard cap on per-call staging allocation size for texture `ClearUAV` lowering (64 MiB).
+const MAX_UAV_CLEAR_STAGING_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Reusable upload staging buffer size for chunked buffer `ClearUAV` lowering (256 KiB).
+const UAV_BUFFER_CLEAR_CHUNK_BYTES: u64 = 256 * 1024;
+
+fn align_up_u64(val: u64, align: u64) -> Option<u64> {
+    let rem = val % align;
+    if rem == 0 {
+        Some(val)
+    } else {
+        val.checked_add(align - rem)
+    }
+}
+
+/// Convert an IEEE-754 `f32` to `f16` bits using round-to-nearest-even.
+fn f32_to_f16_bits(f: f32) -> u16 {
+    let bits = f.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xFF) as i32;
+    let mant = bits & 0x007F_FFFF;
+
+    if exp == 0xFF {
+        if mant == 0 {
+            return sign | 0x7C00;
+        }
+        let nan_mant = (mant >> 13).max(1) as u16;
+        return sign | 0x7C00 | nan_mant;
+    }
+    if exp == 0 {
+        return sign;
+    }
+
+    let unbiased = exp - 127;
+    if unbiased > 15 {
+        return sign | 0x7C00;
+    }
+    if unbiased >= -14 {
+        let half_exp = ((unbiased + 15) as u32) << 10;
+        let round_bit = 0x0000_1000;
+        let sticky = mant & 0x0000_0FFF;
+        let half_mant = mant >> 13;
+        let mut res = half_exp | half_mant;
+        if (mant & round_bit) != 0 && (sticky != 0 || (half_mant & 1) != 0) {
+            res += 1;
+            if res >= 0x7C00 {
+                return sign | 0x7C00;
+            }
+        }
+        return sign | (res as u16);
+    }
+    if unbiased >= -25 {
+        let shift = (-14 - unbiased) as u32;
+        let sig = mant | 0x0080_0000;
+        let right = shift + 13;
+        let half_mant = sig >> right;
+        let rem_mask = (1u32 << right) - 1;
+        let rem = sig & rem_mask;
+        let halfway = 1u32 << (right - 1);
+        let mut res = half_mant;
+        if rem > halfway || (rem == halfway && (half_mant & 1) != 0) {
+            res += 1;
+        }
+        return sign | (res as u16);
+    }
+    sign
+}
+
+/// Convert a non-negative `f32` to an unsigned float with a 5-bit exponent (bias 15) and
+/// `mant_bits` mantissa bits (6 for `R11G11B10Float` R/G, 5 for B).
+fn f32_to_ufloat_bits(f: f32, mant_bits: u32) -> u32 {
+    if f.is_nan() {
+        return (0x1F << mant_bits) | 1;
+    }
+    if f <= 0.0 {
+        return 0;
+    }
+    let bits = f.to_bits();
+    let exp = ((bits >> 23) & 0xFF) as i32;
+    let mant = bits & 0x007F_FFFF;
+    if exp == 0xFF {
+        return 0x1F << mant_bits;
+    }
+    if exp == 0 {
+        return 0;
+    }
+    let unbiased = exp - 127;
+    if unbiased > 15 {
+        return 0x1F << mant_bits;
+    }
+    let shift = 23 - mant_bits;
+    if unbiased >= -14 {
+        let u_exp = ((unbiased + 15) as u32) << mant_bits;
+        let u_mant = mant >> shift;
+        let rem_mask = (1u32 << shift) - 1;
+        let rem = mant & rem_mask;
+        let halfway = 1u32 << (shift - 1);
+        let mut res = u_exp | u_mant;
+        if rem > halfway || (rem == halfway && (u_mant & 1) != 0) {
+            res += 1;
+            if res >= (0x1F << mant_bits) {
+                return 0x1F << mant_bits;
+            }
+        }
+        return res;
+    }
+    let right = (-14 - unbiased) as u32 + shift;
+    if right >= 25 {
+        return 0;
+    }
+    let sig = mant | 0x0080_0000;
+    let u_mant = sig >> right;
+    let rem_mask = (1u32 << right) - 1;
+    let rem = sig & rem_mask;
+    let halfway = 1u32 << (right - 1);
+    let mut res = u_mant;
+    if rem > halfway || (rem == halfway && (u_mant & 1) != 0) {
+        res += 1;
+    }
+    res
+}
+
+fn float_to_unorm(f: f32, max_val: u32) -> u32 {
+    if f.is_nan() || f <= 0.0 {
+        0
+    } else if f >= 1.0 {
+        max_val
+    } else {
+        (f * max_val as f32 + 0.5).floor() as u32
+    }
+}
+
+fn linear_to_srgb(f: f32) -> f32 {
+    if f.is_nan() || f <= 0.0 {
+        0.0
+    } else if f >= 1.0 {
+        1.0
+    } else if f <= 0.003_130_8 {
+        f * 12.92
+    } else {
+        1.055 * f.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+fn float_to_snorm(f: f32, max_mag: i32) -> i32 {
+    if f.is_nan() || f == 0.0 {
+        0
+    } else if f >= 1.0 {
+        max_mag
+    } else if f <= -1.0 {
+        -max_mag
+    } else {
+        let scaled = f * max_mag as f32;
+        if scaled >= 0.0 {
+            (scaled + 0.5).floor() as i32
+        } else {
+            (scaled - 0.5).ceil() as i32
+        }
+    }
+}
+
+/// Pack a `ClearUnorderedAccessViewUint` color value into one little-endian texel.
+///
+/// Returns `None` for depth/stencil, block-compressed, shared-exponent, or unmapped formats.
+fn pack_uav_clear_texel_uint(format: Format, v: [u32; 4]) -> Option<([u8; 16], usize)> {
+    let mut out = [0u8; 16];
+    let len = match format {
+        Format::R32G32B32A32Float | Format::R32G32B32A32Uint | Format::R32G32B32A32Sint => {
+            out[0..4].copy_from_slice(&v[0].to_le_bytes());
+            out[4..8].copy_from_slice(&v[1].to_le_bytes());
+            out[8..12].copy_from_slice(&v[2].to_le_bytes());
+            out[12..16].copy_from_slice(&v[3].to_le_bytes());
+            16
+        }
+        Format::R32G32B32Float => {
+            out[0..4].copy_from_slice(&v[0].to_le_bytes());
+            out[4..8].copy_from_slice(&v[1].to_le_bytes());
+            out[8..12].copy_from_slice(&v[2].to_le_bytes());
+            12
+        }
+        Format::R32G32Float | Format::R32G32Uint | Format::R32G32Sint => {
+            out[0..4].copy_from_slice(&v[0].to_le_bytes());
+            out[4..8].copy_from_slice(&v[1].to_le_bytes());
+            8
+        }
+        Format::R32Float | Format::R32Uint | Format::R32Sint => {
+            out[0..4].copy_from_slice(&v[0].to_le_bytes());
+            4
+        }
+        Format::R16G16B16A16Float
+        | Format::R16G16B16A16Unorm
+        | Format::R16G16B16A16Snorm
+        | Format::R16G16B16A16Uint
+        | Format::R16G16B16A16Sint => {
+            out[0..2].copy_from_slice(&(v[0] as u16).to_le_bytes());
+            out[2..4].copy_from_slice(&(v[1] as u16).to_le_bytes());
+            out[4..6].copy_from_slice(&(v[2] as u16).to_le_bytes());
+            out[6..8].copy_from_slice(&(v[3] as u16).to_le_bytes());
+            8
+        }
+        Format::R16G16Float
+        | Format::R16G16Unorm
+        | Format::R16G16Snorm
+        | Format::R16G16Uint
+        | Format::R16G16Sint => {
+            out[0..2].copy_from_slice(&(v[0] as u16).to_le_bytes());
+            out[2..4].copy_from_slice(&(v[1] as u16).to_le_bytes());
+            4
+        }
+        Format::R16Float
+        | Format::R16Unorm
+        | Format::R16Snorm
+        | Format::R16Uint
+        | Format::R16Sint => {
+            out[0..2].copy_from_slice(&(v[0] as u16).to_le_bytes());
+            2
+        }
+        Format::R8G8B8A8Unorm
+        | Format::R8G8B8A8UnormSrgb
+        | Format::R8G8B8A8Snorm
+        | Format::R8G8B8A8Uint
+        | Format::R8G8B8A8Sint => {
+            out[0] = v[0] as u8;
+            out[1] = v[1] as u8;
+            out[2] = v[2] as u8;
+            out[3] = v[3] as u8;
+            4
+        }
+        Format::B8G8R8A8Unorm | Format::B8G8R8A8UnormSrgb => {
+            out[0] = v[2] as u8;
+            out[1] = v[1] as u8;
+            out[2] = v[0] as u8;
+            out[3] = v[3] as u8;
+            4
+        }
+        Format::R8G8Unorm | Format::R8G8Snorm | Format::R8G8Uint | Format::R8G8Sint => {
+            out[0] = v[0] as u8;
+            out[1] = v[1] as u8;
+            2
+        }
+        Format::R8Unorm | Format::R8Snorm | Format::R8Uint | Format::R8Sint => {
+            out[0] = v[0] as u8;
+            1
+        }
+        Format::A8Unorm => {
+            out[0] = v[3] as u8;
+            1
+        }
+        Format::R10G10B10A2Unorm | Format::R10G10B10A2Uint => {
+            let packed = (v[0] & 0x3FF)
+                | ((v[1] & 0x3FF) << 10)
+                | ((v[2] & 0x3FF) << 20)
+                | ((v[3] & 0x3) << 30);
+            out[0..4].copy_from_slice(&packed.to_le_bytes());
+            4
+        }
+        Format::R11G11B10Float => {
+            let packed = (v[0] & 0x7FF) | ((v[1] & 0x7FF) << 11) | ((v[2] & 0x3FF) << 22);
+            out[0..4].copy_from_slice(&packed.to_le_bytes());
+            4
+        }
+        _ => return None,
+    };
+    Some((out, len))
+}
+
+/// Pack a `ClearUnorderedAccessViewFloat` color value into one little-endian texel.
+///
+/// Returns `None` for integer, depth/stencil, block-compressed, shared-exponent, or unmapped
+/// formats.
+fn pack_uav_clear_texel_float(format: Format, v: [f32; 4]) -> Option<([u8; 16], usize)> {
+    let mut out = [0u8; 16];
+    let len = match format {
+        Format::R32G32B32A32Float => {
+            out[0..4].copy_from_slice(&v[0].to_bits().to_le_bytes());
+            out[4..8].copy_from_slice(&v[1].to_bits().to_le_bytes());
+            out[8..12].copy_from_slice(&v[2].to_bits().to_le_bytes());
+            out[12..16].copy_from_slice(&v[3].to_bits().to_le_bytes());
+            16
+        }
+        Format::R32G32B32Float => {
+            out[0..4].copy_from_slice(&v[0].to_bits().to_le_bytes());
+            out[4..8].copy_from_slice(&v[1].to_bits().to_le_bytes());
+            out[8..12].copy_from_slice(&v[2].to_bits().to_le_bytes());
+            12
+        }
+        Format::R32G32Float => {
+            out[0..4].copy_from_slice(&v[0].to_bits().to_le_bytes());
+            out[4..8].copy_from_slice(&v[1].to_bits().to_le_bytes());
+            8
+        }
+        Format::R32Float => {
+            out[0..4].copy_from_slice(&v[0].to_bits().to_le_bytes());
+            4
+        }
+        Format::R16G16B16A16Float => {
+            out[0..2].copy_from_slice(&f32_to_f16_bits(v[0]).to_le_bytes());
+            out[2..4].copy_from_slice(&f32_to_f16_bits(v[1]).to_le_bytes());
+            out[4..6].copy_from_slice(&f32_to_f16_bits(v[2]).to_le_bytes());
+            out[6..8].copy_from_slice(&f32_to_f16_bits(v[3]).to_le_bytes());
+            8
+        }
+        Format::R16G16Float => {
+            out[0..2].copy_from_slice(&f32_to_f16_bits(v[0]).to_le_bytes());
+            out[2..4].copy_from_slice(&f32_to_f16_bits(v[1]).to_le_bytes());
+            4
+        }
+        Format::R16Float => {
+            out[0..2].copy_from_slice(&f32_to_f16_bits(v[0]).to_le_bytes());
+            2
+        }
+        Format::R16G16B16A16Unorm => {
+            out[0..2].copy_from_slice(&(float_to_unorm(v[0], 65535) as u16).to_le_bytes());
+            out[2..4].copy_from_slice(&(float_to_unorm(v[1], 65535) as u16).to_le_bytes());
+            out[4..6].copy_from_slice(&(float_to_unorm(v[2], 65535) as u16).to_le_bytes());
+            out[6..8].copy_from_slice(&(float_to_unorm(v[3], 65535) as u16).to_le_bytes());
+            8
+        }
+        Format::R16G16Unorm => {
+            out[0..2].copy_from_slice(&(float_to_unorm(v[0], 65535) as u16).to_le_bytes());
+            out[2..4].copy_from_slice(&(float_to_unorm(v[1], 65535) as u16).to_le_bytes());
+            4
+        }
+        Format::R16Unorm => {
+            out[0..2].copy_from_slice(&(float_to_unorm(v[0], 65535) as u16).to_le_bytes());
+            2
+        }
+        Format::R16G16B16A16Snorm => {
+            out[0..2].copy_from_slice(&(float_to_snorm(v[0], 32767) as i16).to_le_bytes());
+            out[2..4].copy_from_slice(&(float_to_snorm(v[1], 32767) as i16).to_le_bytes());
+            out[4..6].copy_from_slice(&(float_to_snorm(v[2], 32767) as i16).to_le_bytes());
+            out[6..8].copy_from_slice(&(float_to_snorm(v[3], 32767) as i16).to_le_bytes());
+            8
+        }
+        Format::R16G16Snorm => {
+            out[0..2].copy_from_slice(&(float_to_snorm(v[0], 32767) as i16).to_le_bytes());
+            out[2..4].copy_from_slice(&(float_to_snorm(v[1], 32767) as i16).to_le_bytes());
+            4
+        }
+        Format::R16Snorm => {
+            out[0..2].copy_from_slice(&(float_to_snorm(v[0], 32767) as i16).to_le_bytes());
+            2
+        }
+        Format::R8G8B8A8Unorm => {
+            out[0] = float_to_unorm(v[0], 255) as u8;
+            out[1] = float_to_unorm(v[1], 255) as u8;
+            out[2] = float_to_unorm(v[2], 255) as u8;
+            out[3] = float_to_unorm(v[3], 255) as u8;
+            4
+        }
+        Format::R8G8B8A8UnormSrgb => {
+            out[0] = float_to_unorm(linear_to_srgb(v[0]), 255) as u8;
+            out[1] = float_to_unorm(linear_to_srgb(v[1]), 255) as u8;
+            out[2] = float_to_unorm(linear_to_srgb(v[2]), 255) as u8;
+            out[3] = float_to_unorm(v[3], 255) as u8;
+            4
+        }
+        Format::B8G8R8A8Unorm => {
+            out[0] = float_to_unorm(v[2], 255) as u8;
+            out[1] = float_to_unorm(v[1], 255) as u8;
+            out[2] = float_to_unorm(v[0], 255) as u8;
+            out[3] = float_to_unorm(v[3], 255) as u8;
+            4
+        }
+        Format::B8G8R8A8UnormSrgb => {
+            out[0] = float_to_unorm(linear_to_srgb(v[2]), 255) as u8;
+            out[1] = float_to_unorm(linear_to_srgb(v[1]), 255) as u8;
+            out[2] = float_to_unorm(linear_to_srgb(v[0]), 255) as u8;
+            out[3] = float_to_unorm(v[3], 255) as u8;
+            4
+        }
+        Format::R8G8Unorm => {
+            out[0] = float_to_unorm(v[0], 255) as u8;
+            out[1] = float_to_unorm(v[1], 255) as u8;
+            2
+        }
+        Format::R8Unorm => {
+            out[0] = float_to_unorm(v[0], 255) as u8;
+            1
+        }
+        Format::A8Unorm => {
+            out[0] = float_to_unorm(v[3], 255) as u8;
+            1
+        }
+        Format::R8G8B8A8Snorm => {
+            out[0] = (float_to_snorm(v[0], 127) as i8) as u8;
+            out[1] = (float_to_snorm(v[1], 127) as i8) as u8;
+            out[2] = (float_to_snorm(v[2], 127) as i8) as u8;
+            out[3] = (float_to_snorm(v[3], 127) as i8) as u8;
+            4
+        }
+        Format::R8G8Snorm => {
+            out[0] = (float_to_snorm(v[0], 127) as i8) as u8;
+            out[1] = (float_to_snorm(v[1], 127) as i8) as u8;
+            2
+        }
+        Format::R8Snorm => {
+            out[0] = (float_to_snorm(v[0], 127) as i8) as u8;
+            1
+        }
+        Format::R10G10B10A2Unorm => {
+            let packed = float_to_unorm(v[0], 1023)
+                | (float_to_unorm(v[1], 1023) << 10)
+                | (float_to_unorm(v[2], 1023) << 20)
+                | (float_to_unorm(v[3], 3) << 30);
+            out[0..4].copy_from_slice(&packed.to_le_bytes());
+            4
+        }
+        Format::R11G11B10Float => {
+            let packed = f32_to_ufloat_bits(v[0], 6)
+                | (f32_to_ufloat_bits(v[1], 6) << 11)
+                | (f32_to_ufloat_bits(v[2], 5) << 22);
+            out[0..4].copy_from_slice(&packed.to_le_bytes());
+            4
+        }
+        _ => return None,
+    };
+    Some((out, len))
+}
+
+#[derive(Clone, Copy)]
+enum UavClearValue {
+    Uint([u32; 4]),
+    Float([f32; 4]),
+}
+
+#[derive(Clone, Copy)]
+enum UavSlot {
+    Buffer(BufferView),
+    StorageTexture {
+        view_id: TextureViewId,
+        subresource: Option<UavTextureSubresource>,
+    },
+}
+
+/// Shared implementation for `ClearUnorderedAccessViewUint` (slot 49) and
+/// `ClearUnorderedAccessViewFloat` (slot 50).
+///
+/// Validates `this`, CPU/GPU descriptor handles, `p_resource` alignment, `values` non-null, and
+/// `p_rects` layout before reading `values`, `p_rects`, or `p_resource`.
+#[allow(clippy::too_many_arguments)]
+unsafe fn record_clear_uav(
+    this: *mut c_void,
+    view_gpu_handle: D3D12_GPU_DESCRIPTOR_HANDLE,
+    view_cpu_handle: D3D12_CPU_DESCRIPTOR_HANDLE,
+    p_resource: *mut c_void,
+    values_non_null: bool,
+    read_value: impl FnOnce() -> UavClearValue,
+    num_rects: u32,
+    p_rects: *const D3D12_RECT,
+) {
+    if !is_active_cmdlist(this) {
+        return;
+    }
+    // SAFETY: `is_active_cmdlist(this)` confirmed a live command list pointer.
+    let Some(obj) = (unsafe { ID3D12GraphicsCommandList::from_raw(this) }) else {
+        return;
+    };
+    // Validate CPU descriptor handle, heap type, and slot kind before reading `p_resource` or `values`.
+    let Some(resolved) = obj.state.descriptors.resolve_cpu_handle(view_cpu_handle) else {
+        return;
+    };
+    if resolved.entry.desc.ty != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV {
+        return;
+    }
+    let uav_slot = {
+        let slots = resolved
+            .entry
+            .slots
+            .read()
+            .unwrap_or_else(|p| p.into_inner());
+        match slots.get(resolved.slot as usize) {
+            Some(CpuDescriptorSlot::Shader(Descriptor::Buffer(bv))) => UavSlot::Buffer(*bv),
+            Some(CpuDescriptorSlot::Shader(Descriptor::StorageTexture(view_id))) => {
+                UavSlot::StorageTexture {
+                    view_id: *view_id,
+                    subresource: resolved.entry.get_uav_subresource(resolved.slot),
+                }
+            }
+            _ => return,
+        }
+    };
+    // Validate GPU descriptor handle against a live shader-visible CBV_SRV_UAV heap.
+    let Some((gpu_heap_id, gpu_slot)) = decode_gpu_handle(view_gpu_handle) else {
+        return;
+    };
+    let Some(gpu_heap) = obj.state.descriptors.get(gpu_heap_id) else {
+        return;
+    };
+    if gpu_heap.desc.flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE == 0
+        || gpu_heap.desc.ty != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV
+        || gpu_slot >= gpu_heap.desc.num_descriptors
+    {
+        return;
+    }
+    if p_resource.is_null() || !(p_resource as usize).is_multiple_of(align_of::<ID3D12Resource>()) {
+        return;
+    }
+    if !values_non_null {
+        return;
+    }
+    let rects: Vec<D3D12_RECT> = if num_rects > 0 {
+        // SAFETY: `ffi_array` checks non-null, alignment, and byte-size overflow before reading.
+        let Some(slice) = (unsafe { ffi_array(p_rects, num_rects, u32::MAX) }) else {
+            return;
+        };
+        slice.to_vec()
+    } else {
+        Vec::new()
+    };
+    let value = read_value();
+    // SAFETY: `p_resource` was checked non-null and aligned to `ID3D12Resource`.
+    let Some(res) = (unsafe { ID3D12Resource::from_raw(p_resource) }) else {
+        return;
+    };
+
+    let mut rec = obj
+        .state
+        .recording
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    if rec.closed || rec.list_type == D3D12_COMMAND_LIST_TYPE_COPY {
+        return;
+    }
+
+    match (uav_slot, res.state.inner.handle) {
+        (UavSlot::Buffer(bv), ResourceHandle::Buffer(dst_buf)) => {
+            if res.state.inner.memory_class != MemoryClass::Device {
+                return;
+            }
+            let buf_size = res.state.inner.desc.width;
+            let (view_off, view_len) = if bv.size > 0 && bv.address >= res.state.inner.gpu_address {
+                let off = bv.address - res.state.inner.gpu_address;
+                (off, bv.size.min(buf_size.saturating_sub(off)))
+            } else {
+                (0, buf_size)
+            };
+            if view_len == 0 {
+                return;
+            }
+            let (fill_bytes, elem_size): ([u8; 16], usize) = if let Some(fmt) = bv.format {
+                if fmt.is_block_compressed() {
+                    return;
+                }
+                let Some(packed) = (match value {
+                    UavClearValue::Uint(v) => pack_uav_clear_texel_uint(fmt, v),
+                    UavClearValue::Float(v) => pack_uav_clear_texel_float(fmt, v),
+                }) else {
+                    return;
+                };
+                packed
+            } else if bv.stride > 4 && !rects.is_empty() {
+                // Public D3D12 leaves structured-buffer ClearUAV rect units ambiguous; fail closed.
+                return;
+            } else {
+                let mut word = [0u8; 16];
+                let w = match value {
+                    UavClearValue::Uint(v) => v[0].to_le_bytes(),
+                    UavClearValue::Float(v) => v[0].to_bits().to_le_bytes(),
+                };
+                word[0..4].copy_from_slice(&w);
+                (word, 4)
+            };
+            let elem_size_u64 = elem_size as u64;
+            let spans: Vec<(u64, u64)> = if rects.is_empty() {
+                vec![(view_off, view_len)]
+            } else {
+                let elem_count = (view_len / elem_size_u64) as i64;
+                let mut out = Vec::with_capacity(rects.len());
+                for r in &rects {
+                    if r.top <= 0 && r.bottom >= 1 {
+                        let x0 = i64::from(r.left).max(0);
+                        let x1 = i64::from(r.right).min(elem_count);
+                        if x0 < x1 {
+                            out.push((
+                                view_off + (x0 as u64) * elem_size_u64,
+                                ((x1 - x0) as u64) * elem_size_u64,
+                            ));
+                        }
+                    }
+                }
+                out
+            };
+            let Some(max_span_len) = spans.iter().map(|&(_, len)| len).max() else {
+                return;
+            };
+            if max_span_len == 0 {
+                return;
+            }
+            // Keep the staging chunk size an exact multiple of `elem_size` when splitting large
+            // clears so every chunk starts cleanly on an element boundary.
+            let chunk_cap =
+                UAV_BUFFER_CLEAR_CHUNK_BYTES - (UAV_BUFFER_CLEAR_CHUNK_BYTES % elem_size_u64);
+            let chunk_bytes = max_span_len.min(chunk_cap.max(elem_size_u64));
+            let staging_desc = BufferDesc::new(
+                chunk_bytes,
+                BufferUsage {
+                    copy_source: true,
+                    ..BufferUsage::NONE
+                },
+            )
+            .in_memory(MemoryClass::Upload);
+            let staging_id = match obj.state.host.create_buffer(&staging_desc) {
+                Ok(id) => id,
+                Err(e) => {
+                    rec.record_err(Err(e));
+                    return;
+                }
+            };
+            let chunk_len = chunk_bytes as usize;
+            let mut pattern = vec![0u8; chunk_len];
+            for (i, byte) in pattern.iter_mut().enumerate() {
+                *byte = fill_bytes[i % elem_size];
+            }
+            let fill_res = obj
+                .state
+                .host
+                .map_buffer(staging_id, 0, chunk_bytes)
+                .and_then(|mut mapped| {
+                    let write_res = mapped.write(0, &pattern);
+                    obj.state.host.unmap_buffer(mapped);
+                    write_res
+                });
+            if let Err(e) = fill_res {
+                obj.state.host.destroy_buffer(staging_id);
+                rec.record_err(Err(e));
+                return;
+            }
+            rec.scratch_buffers.push(staging_id);
+            rec.end_pass_if_active(&*obj.state.host);
+            let Some(seg) = rec.active_segment() else {
+                return;
+            };
+            let cmd = seg.id;
+            let r = obj.state.host.barriers(
+                cmd,
+                &[Barrier::buffer(
+                    dst_buf,
+                    ResourceState::UnorderedAccess,
+                    ResourceState::CopyDest,
+                )],
+            );
+            rec.record_err(r);
+            for (off, len) in spans {
+                let mut cursor = off;
+                let mut remaining = len;
+                while remaining > 0 {
+                    let take = remaining.min(chunk_bytes);
+                    let r = obj.state.host.copy_buffer(
+                        cmd,
+                        &BufferCopy::new(BufferRange::new(staging_id, 0, take), dst_buf, cursor),
+                    );
+                    rec.record_err(r);
+                    cursor += take;
+                    remaining -= take;
+                }
+            }
+            let r = obj.state.host.barriers(
+                cmd,
+                &[Barrier::buffer(
+                    dst_buf,
+                    ResourceState::CopyDest,
+                    ResourceState::UnorderedAccess,
+                )],
+            );
+            rec.record_err(r);
+        }
+        (
+            UavSlot::StorageTexture {
+                view_id,
+                subresource,
+            },
+            ResourceHandle::Texture { id: tex_id, format },
+        ) => {
+            if res.state.inner.desc.dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                || format.is_block_compressed()
+            {
+                return;
+            }
+            let Some(sub) = subresource else {
+                return;
+            };
+            if sub.layer_count != 1 {
+                return;
+            }
+            let mip_levels = u32::from(res.state.inner.desc.mip_levels).max(1);
+            let array_layers = u32::from(res.state.inner.desc.depth_or_array_size).max(1);
+            if sub.base_mip >= mip_levels || sub.base_layer >= array_layers {
+                return;
+            }
+            let Some(bpp) = format.bytes_per_pixel() else {
+                return;
+            };
+            let range = SubresourceRange {
+                aspect: format.aspect(),
+                base_mip: sub.base_mip,
+                mip_count: 1,
+                base_layer: sub.base_layer,
+                layer_count: 1,
+            };
+            // Fast path: full-view float clear on an RT-capable texture.
+            if rects.is_empty()
+                && (res.state.inner.desc.flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) != 0
+                && let UavClearValue::Float(color) = value
+            {
+                rec.end_pass_if_active(&*obj.state.host);
+                let Some(seg) = rec.active_segment() else {
+                    return;
+                };
+                let cmd = seg.id;
+                let r = obj.state.host.barriers(
+                    cmd,
+                    &[Barrier::texture(
+                        tex_id,
+                        range,
+                        ResourceState::UnorderedAccess,
+                        ResourceState::RenderTarget,
+                    )],
+                );
+                rec.record_err(r);
+                let r = obj.state.host.clear_render_target(cmd, view_id, color);
+                rec.record_err(r);
+                let r = obj.state.host.barriers(
+                    cmd,
+                    &[Barrier::texture(
+                        tex_id,
+                        range,
+                        ResourceState::RenderTarget,
+                        ResourceState::UnorderedAccess,
+                    )],
+                );
+                rec.record_err(r);
+                return;
+            }
+            // Exact staging path (all Uint clears, non-RT textures, and rect clears).
+            let Some((texel, texel_len)) = (match value {
+                UavClearValue::Uint(v) => pack_uav_clear_texel_uint(format, v),
+                UavClearValue::Float(v) => pack_uav_clear_texel_float(format, v),
+            }) else {
+                return;
+            };
+            let Ok(base_w) = u32::try_from(res.state.inner.desc.width) else {
+                return;
+            };
+            let tex_w = base_w.checked_shr(sub.base_mip).unwrap_or(0).max(1);
+            let tex_h = res
+                .state
+                .inner
+                .desc
+                .height
+                .checked_shr(sub.base_mip)
+                .unwrap_or(0)
+                .max(1);
+            if base_w == 0 || res.state.inner.desc.height == 0 {
+                return;
+            }
+            struct PreparedRect {
+                x0: u32,
+                y0: u32,
+                w: u32,
+                h: u32,
+                row_pitch: u32,
+                slice_pitch: u32,
+                buffer: BufferId,
+            }
+            let raw_rects: Vec<(u32, u32, u32, u32)> = if rects.is_empty() {
+                vec![(0, 0, tex_w, tex_h)]
+            } else {
+                let mut out = Vec::with_capacity(rects.len());
+                for r in &rects {
+                    let x0 = i64::from(r.left).clamp(0, i64::from(tex_w)) as u32;
+                    let y0 = i64::from(r.top).clamp(0, i64::from(tex_h)) as u32;
+                    let x1 = i64::from(r.right).clamp(0, i64::from(tex_w)) as u32;
+                    let y1 = i64::from(r.bottom).clamp(0, i64::from(tex_h)) as u32;
+                    if x0 < x1 && y0 < y1 {
+                        out.push((x0, y0, x1 - x0, y1 - y0));
+                    }
+                }
+                out
+            };
+            let mut prepared: Vec<PreparedRect> = Vec::with_capacity(raw_rects.len());
+            for (x0, y0, w, h) in raw_rects {
+                let Some(row_bytes_u64) = u64::from(w).checked_mul(u64::from(bpp)) else {
+                    continue;
+                };
+                let Some(row_pitch_u64) = align_up_u64(row_bytes_u64, 256) else {
+                    continue;
+                };
+                let Ok(row_pitch) = u32::try_from(row_pitch_u64) else {
+                    continue;
+                };
+                let Some(staging_size) = row_pitch_u64.checked_mul(u64::from(h)) else {
+                    continue;
+                };
+                if staging_size == 0 || staging_size > MAX_UAV_CLEAR_STAGING_BYTES {
+                    continue;
+                }
+                let Ok(slice_pitch) = u32::try_from(staging_size) else {
+                    continue;
+                };
+                let staging_desc = BufferDesc::new(
+                    staging_size,
+                    BufferUsage {
+                        copy_source: true,
+                        ..BufferUsage::NONE
+                    },
+                )
+                .in_memory(MemoryClass::Upload);
+                let staging_id = match obj.state.host.create_buffer(&staging_desc) {
+                    Ok(id) => id,
+                    Err(e) => {
+                        rec.record_err(Err(e));
+                        continue;
+                    }
+                };
+                let mut row = vec![0u8; row_pitch as usize];
+                let row_bytes = row_bytes_u64 as usize;
+                for px in 0..(w as usize) {
+                    let start = px * texel_len;
+                    let end = start + texel_len;
+                    if end <= row_bytes {
+                        row[start..end].copy_from_slice(&texel[..texel_len]);
+                    }
+                }
+                let fill_res = obj
+                    .state
+                    .host
+                    .map_buffer(staging_id, 0, staging_size)
+                    .and_then(|mut mapped| {
+                        let mut write_res = Ok(());
+                        for y in 0..u64::from(h) {
+                            if let Err(e) = mapped.write(y * row_pitch_u64, &row) {
+                                write_res = Err(e);
+                                break;
+                            }
+                        }
+                        obj.state.host.unmap_buffer(mapped);
+                        write_res
+                    });
+                if let Err(e) = fill_res {
+                    obj.state.host.destroy_buffer(staging_id);
+                    rec.record_err(Err(e));
+                    continue;
+                }
+                rec.scratch_buffers.push(staging_id);
+                prepared.push(PreparedRect {
+                    x0,
+                    y0,
+                    w,
+                    h,
+                    row_pitch,
+                    slice_pitch,
+                    buffer: staging_id,
+                });
+            }
+            if prepared.is_empty() {
+                return;
+            }
+            rec.end_pass_if_active(&*obj.state.host);
+            let Some(seg) = rec.active_segment() else {
+                return;
+            };
+            let cmd = seg.id;
+            let r = obj.state.host.barriers(
+                cmd,
+                &[Barrier::texture(
+                    tex_id,
+                    range,
+                    ResourceState::UnorderedAccess,
+                    ResourceState::CopyDest,
+                )],
+            );
+            rec.record_err(r);
+            for rect in prepared {
+                let copy = BufferTextureCopy {
+                    buffer: rect.buffer,
+                    buffer_offset: 0,
+                    row_pitch: rect.row_pitch,
+                    slice_pitch: rect.slice_pitch,
+                    texture: TextureSubresource {
+                        texture: tex_id,
+                        subresource: range,
+                        offset: Offset3::new(rect.x0, rect.y0, 0),
+                    },
+                    extent: Extent3::texture_2d(rect.w, rect.h),
+                };
+                let r = obj.state.host.copy_buffer_to_texture(cmd, &copy);
+                rec.record_err(r);
+            }
+            let r = obj.state.host.barriers(
+                cmd,
+                &[Barrier::texture(
+                    tex_id,
+                    range,
+                    ResourceState::CopyDest,
+                    ResourceState::UnorderedAccess,
+                )],
+            );
+            rec.record_err(r);
+        }
+        _ => {}
+    }
+}
+
+/// `ID3D12GraphicsCommandList::ClearUnorderedAccessViewUint` (public slot 49).
+unsafe extern "win64" fn cmd_clear_unordered_access_view_uint(
+    this: *mut c_void,
+    view_gpu_handle: D3D12_GPU_DESCRIPTOR_HANDLE,
+    view_cpu_handle: D3D12_CPU_DESCRIPTOR_HANDLE,
+    p_resource: *mut c_void,
+    values: *const [u32; 4],
+    num_rects: u32,
+    p_rects: *const D3D12_RECT,
+) {
+    // SAFETY: `record_clear_uav` validates `this`, handles, resource alignment, `values` non-null,
+    // and `p_rects` layout before invoking the closure to read `values`.
+    unsafe {
+        record_clear_uav(
+            this,
+            view_gpu_handle,
+            view_cpu_handle,
+            p_resource,
+            !values.is_null(),
+            || UavClearValue::Uint(std::ptr::read_unaligned(values)),
+            num_rects,
+            p_rects,
+        );
+    }
+}
+
+/// `ID3D12GraphicsCommandList::ClearUnorderedAccessViewFloat` (public slot 50).
+unsafe extern "win64" fn cmd_clear_unordered_access_view_float(
+    this: *mut c_void,
+    view_gpu_handle: D3D12_GPU_DESCRIPTOR_HANDLE,
+    view_cpu_handle: D3D12_CPU_DESCRIPTOR_HANDLE,
+    p_resource: *mut c_void,
+    values: *const [f32; 4],
+    num_rects: u32,
+    p_rects: *const D3D12_RECT,
+) {
+    // SAFETY: `record_clear_uav` validates `this`, handles, resource alignment, `values` non-null,
+    // and `p_rects` layout before invoking the closure to read `values`.
+    unsafe {
+        record_clear_uav(
+            this,
+            view_gpu_handle,
+            view_cpu_handle,
+            p_resource,
+            !values.is_null(),
+            || UavClearValue::Float(std::ptr::read_unaligned(values)),
+            num_rects,
+            p_rects,
+        );
+    }
+}
+
+/// `ID3D12GraphicsCommandList::ResolveSubresource` (public slot 19).
+///
+/// This slice scopes `ResolveSubresource` to single-sample (`1 -> 1`) resolves, lowered directly
+/// to `HostGpu::copy_texture`. True MSAA resolves (`src_samples > 1 -> 1`) remain tracked under
+/// issue #192 pending an upstream Gantry `HostGpu::resolve_texture` method; they emit a one-shot
+/// diagnostic when `NYXIA_TRACE_D3D12` is set and return without calling `copy_texture` or
+/// poisoning `rec.last_error`.
+unsafe extern "win64" fn cmd_resolve_subresource(
+    this: *mut c_void,
+    p_dst_resource: *mut c_void,
+    dst_subresource: u32,
+    p_src_resource: *mut c_void,
+    src_subresource: u32,
+    format: DXGI_FORMAT,
+) {
+    if !is_active_cmdlist(this) {
+        return;
+    }
+    // SAFETY: `is_active_cmdlist(this)` confirmed a live command list pointer.
+    let Some(obj) = (unsafe { ID3D12GraphicsCommandList::from_raw(this) }) else {
+        return;
+    };
+    if p_dst_resource.is_null()
+        || p_src_resource.is_null()
+        || !(p_dst_resource as usize).is_multiple_of(align_of::<ID3D12Resource>())
+        || !(p_src_resource as usize).is_multiple_of(align_of::<ID3D12Resource>())
+    {
+        return;
+    }
+    // SAFETY: Both resource pointers were checked non-null and aligned to `ID3D12Resource`.
+    let (Some(dst), Some(src)) = (
+        unsafe { ID3D12Resource::from_raw(p_dst_resource) },
+        unsafe { ID3D12Resource::from_raw(p_src_resource) },
+    ) else {
+        return;
+    };
+    let (
+        ResourceHandle::Texture {
+            id: dst_tex,
+            format: dst_fmt,
+        },
+        ResourceHandle::Texture {
+            id: src_tex,
+            format: src_fmt,
+        },
+    ) = (dst.state.inner.handle, src.state.inner.handle)
+    else {
+        return;
+    };
+    if format != DXGI_FORMAT_UNKNOWN {
+        let Some(resolve_fmt) = dxgi_to_format(format) else {
+            return;
+        };
+        if resolve_fmt.aspect() != src_fmt.aspect()
+            || resolve_fmt.aspect() != dst_fmt.aspect()
+            || !copy_compatible(src_fmt, resolve_fmt)
+            || !copy_compatible(resolve_fmt, dst_fmt)
+        {
+            return;
+        }
+    }
+    if !copy_compatible(src_fmt, dst_fmt) {
+        return;
+    }
+    let src_desc = &src.state.inner.desc;
+    let dst_desc = &dst.state.inner.desc;
+    if src_desc.dimension != dst_desc.dimension {
+        return;
+    }
+    let decode_subresource = |desc: &crate::types::D3D12_RESOURCE_DESC, idx: u32| {
+        let mip_levels = u32::from(desc.mip_levels).max(1);
+        let array_layers = if desc.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+            1
+        } else {
+            u32::from(desc.depth_or_array_size).max(1)
+        };
+        let total = mip_levels.checked_mul(array_layers)?;
+        if idx >= total {
+            return None;
+        }
+        Some((idx % mip_levels, idx / mip_levels))
+    };
+    let (Some((src_mip, src_layer)), Some((dst_mip, dst_layer))) = (
+        decode_subresource(src_desc, src_subresource),
+        decode_subresource(dst_desc, dst_subresource),
+    ) else {
+        return;
+    };
+    if dst_tex.is(src_tex) && dst_subresource == src_subresource {
+        return;
+    }
+    let mip_extent = |desc: &crate::types::D3D12_RESOURCE_DESC, mip: u32| {
+        let w = u32::try_from(desc.width).unwrap_or(u32::MAX);
+        let sw = w.checked_shr(mip).unwrap_or(0).max(1);
+        let sh = desc.height.checked_shr(mip).unwrap_or(0).max(1);
+        let sd = if desc.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+            u32::from(desc.depth_or_array_size)
+                .checked_shr(mip)
+                .unwrap_or(0)
+                .max(1)
+        } else {
+            1
+        };
+        Extent3::new(sw, sh, sd)
+    };
+    let src_ext = mip_extent(src_desc, src_mip);
+    let dst_ext = mip_extent(dst_desc, dst_mip);
+    if src_ext != dst_ext {
+        return;
+    }
+
+    let mut rec = obj
+        .state
+        .recording
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    if rec.closed || rec.list_type == D3D12_COMMAND_LIST_TYPE_COPY {
+        return;
+    }
+    let src_samples = src_desc.sample_desc.count.max(1);
+    let dst_samples = dst_desc.sample_desc.count.max(1);
+    if src_samples == 1 && dst_samples == 1 {
+        rec.end_pass_if_active(&*obj.state.host);
+        let Some(seg) = rec.active_segment() else {
+            return;
+        };
+        let cmd = seg.id;
+        let copy = TextureCopy {
+            src: TextureSubresource {
+                texture: src_tex,
+                subresource: SubresourceRange {
+                    aspect: src_fmt.aspect(),
+                    base_mip: src_mip,
+                    mip_count: 1,
+                    base_layer: src_layer,
+                    layer_count: 1,
+                },
+                offset: Offset3::ZERO,
+            },
+            dst: TextureSubresource {
+                texture: dst_tex,
+                subresource: SubresourceRange {
+                    aspect: dst_fmt.aspect(),
+                    base_mip: dst_mip,
+                    mip_count: 1,
+                    base_layer: dst_layer,
+                    layer_count: 1,
+                },
+                offset: Offset3::ZERO,
+            },
+            extent: src_ext,
+        };
+        let r = obj.state.host.copy_texture(cmd, &copy);
+        rec.record_err(r);
+    } else if src_samples > 1 && dst_samples == 1 {
+        static LOGGED: AtomicBool = AtomicBool::new(false);
+        if d3d12_trace_enabled() && !LOGGED.swap(true, Ordering::Relaxed) {
+            eprintln!(
+                "[nyxia-d3d12] ResolveSubresource: MSAA resolve ({src_samples}->{dst_samples}) unsupported on pinned HostGpu; skipping"
+            );
+        }
+    }
+}
 
 unsafe extern "win64" fn stub_copy_tiles(
     _this: *mut c_void,
@@ -2615,16 +3782,6 @@ unsafe extern "win64" fn stub_copy_tiles(
 ) {
 }
 
-unsafe extern "win64" fn stub_resolve_subresource(
-    _this: *mut c_void,
-    _dst_resource: *mut c_void,
-    _dst_subresource: u32,
-    _src_resource: *mut c_void,
-    _src_subresource: u32,
-    _format: DXGI_FORMAT,
-) {
-}
-
 unsafe extern "win64" fn stub_execute_bundle(_this: *mut c_void, _command_list: *mut c_void) {}
 
 unsafe extern "win64" fn stub_so_set_targets(
@@ -2632,28 +3789,6 @@ unsafe extern "win64" fn stub_so_set_targets(
     _start_slot: u32,
     _num_views: u32,
     _views: *const c_void,
-) {
-}
-
-unsafe extern "win64" fn stub_clear_unordered_access_view_uint(
-    _this: *mut c_void,
-    _view_gpu_handle: D3D12_GPU_DESCRIPTOR_HANDLE,
-    _view_cpu_handle: D3D12_CPU_DESCRIPTOR_HANDLE,
-    _resource: *mut c_void,
-    _values: *const [u32; 4],
-    _num_rects: u32,
-    _rects: *const D3D12_RECT,
-) {
-}
-
-unsafe extern "win64" fn stub_clear_unordered_access_view_float(
-    _this: *mut c_void,
-    _view_gpu_handle: D3D12_GPU_DESCRIPTOR_HANDLE,
-    _view_cpu_handle: D3D12_CPU_DESCRIPTOR_HANDLE,
-    _resource: *mut c_void,
-    _values: *const [f32; 4],
-    _num_rects: u32,
-    _rects: *const D3D12_RECT,
 ) {
 }
 
@@ -3817,5 +4952,117 @@ mod tests {
                 assert_eq!(kind.matches(meta), expected);
             }
         }
+    }
+
+    #[test]
+    fn f32_to_f16_bits_handles_special_normal_and_subnormal_values() {
+        assert_eq!(f32_to_f16_bits(0.0), 0x0000);
+        assert_eq!(f32_to_f16_bits(-0.0), 0x8000);
+        assert_eq!(f32_to_f16_bits(1.0), 0x3C00);
+        assert_eq!(f32_to_f16_bits(-2.0), 0xC000);
+        assert_eq!(f32_to_f16_bits(0.5), 0x3800);
+        assert_eq!(f32_to_f16_bits(f32::INFINITY), 0x7C00);
+        assert_eq!(f32_to_f16_bits(f32::NEG_INFINITY), 0xFC00);
+        let nan_bits = f32_to_f16_bits(f32::NAN);
+        assert_eq!(nan_bits & 0x7C00, 0x7C00);
+        assert_ne!(nan_bits & 0x03FF, 0);
+        // Overflow to +Inf.
+        assert_eq!(f32_to_f16_bits(100_000.0), 0x7C00);
+        // Smallest positive f16 subnormal (2^-24).
+        assert_eq!(f32_to_f16_bits(2.0f32.powi(-24)), 0x0001);
+        // Underflow to signed zero.
+        assert_eq!(f32_to_f16_bits(2.0f32.powi(-30)), 0x0000);
+        assert_eq!(f32_to_f16_bits(-(2.0f32.powi(-30))), 0x8000);
+        // Round-to-nearest-even tie: 1.0 + 2^-11 ties between 0x3C00 (even) and 0x3C01 (odd).
+        assert_eq!(f32_to_f16_bits(1.0 + 2.0f32.powi(-11)), 0x3C00);
+        // 1.0 + 3 * 2^-11 ties between 0x3C01 (odd) and 0x3C02 (even).
+        assert_eq!(f32_to_f16_bits(1.0 + 3.0 * 2.0f32.powi(-11)), 0x3C02);
+    }
+
+    #[test]
+    fn f32_to_ufloat_bits_clamps_and_rounds() {
+        assert_eq!(f32_to_ufloat_bits(0.0, 6), 0);
+        assert_eq!(f32_to_ufloat_bits(-1.0, 6), 0);
+        assert_eq!(f32_to_ufloat_bits(1.0, 6), 15 << 6);
+        assert_eq!(f32_to_ufloat_bits(1.0, 5), 15 << 5);
+        assert_eq!(f32_to_ufloat_bits(f32::INFINITY, 6), 0x1F << 6);
+        assert_eq!(f32_to_ufloat_bits(f32::NAN, 5), (0x1F << 5) | 1);
+    }
+
+    #[test]
+    fn pack_uav_clear_texel_uint_preserves_full_precision_and_masks_channels() {
+        // Values > 2^24 must be preserved bit-for-bit in R32G32B32A32Uint.
+        let big = [0x0102_0304, 0xFEDC_BA98, 0xDEAD_BEEF, 0x1234_5678];
+        let (bytes, len) = pack_uav_clear_texel_uint(Format::R32G32B32A32Uint, big).unwrap();
+        assert_eq!(len, 16);
+        assert_eq!(u32::from_le_bytes(bytes[0..4].try_into().unwrap()), big[0]);
+        assert_eq!(u32::from_le_bytes(bytes[4..8].try_into().unwrap()), big[1]);
+        assert_eq!(u32::from_le_bytes(bytes[8..12].try_into().unwrap()), big[2]);
+        assert_eq!(
+            u32::from_le_bytes(bytes[12..16].try_into().unwrap()),
+            big[3]
+        );
+
+        let (bytes, len) =
+            pack_uav_clear_texel_uint(Format::R16G16Uint, [0x1_00AB, 0x2_CDEF, 0, 0]).unwrap();
+        assert_eq!(len, 4);
+        assert_eq!(&bytes[..4], &[0xAB, 0x00, 0xEF, 0xCD]);
+
+        let (bytes, len) =
+            pack_uav_clear_texel_uint(Format::B8G8R8A8Unorm, [0x11, 0x22, 0x33, 0x44]).unwrap();
+        assert_eq!(len, 4);
+        assert_eq!(&bytes[..4], &[0x33, 0x22, 0x11, 0x44]);
+
+        let (bytes, len) = pack_uav_clear_texel_uint(Format::A8Unorm, [1, 2, 3, 0x7A]).unwrap();
+        assert_eq!(len, 1);
+        assert_eq!(bytes[0], 0x7A);
+
+        let (bytes, len) =
+            pack_uav_clear_texel_uint(Format::R10G10B10A2Uint, [0x3FF, 1, 2, 3]).unwrap();
+        assert_eq!(len, 4);
+        let packed = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
+        assert_eq!(packed, 0x3FF | (1 << 10) | (2 << 20) | (3 << 30));
+
+        // Depth, BCn, and shared-exponent formats return None.
+        assert!(pack_uav_clear_texel_uint(Format::D32Float, [0; 4]).is_none());
+        assert!(pack_uav_clear_texel_uint(Format::Bc1Unorm, [0; 4]).is_none());
+        assert!(pack_uav_clear_texel_uint(Format::R9G9B9E5Ufloat, [0; 4]).is_none());
+    }
+
+    #[test]
+    fn pack_uav_clear_texel_float_handles_float_unorm_snorm_and_refuses_int() {
+        let (bytes, len) =
+            pack_uav_clear_texel_float(Format::R16G16B16A16Float, [1.0, 0.5, -2.0, 0.0]).unwrap();
+        assert_eq!(len, 8);
+        assert_eq!(u16::from_le_bytes([bytes[0], bytes[1]]), 0x3C00);
+        assert_eq!(u16::from_le_bytes([bytes[2], bytes[3]]), 0x3800);
+        assert_eq!(u16::from_le_bytes([bytes[4], bytes[5]]), 0xC000);
+        assert_eq!(u16::from_le_bytes([bytes[6], bytes[7]]), 0x0000);
+
+        let (bytes, len) =
+            pack_uav_clear_texel_float(Format::R8G8B8A8Unorm, [0.0, 1.0, 2.0, -0.5]).unwrap();
+        assert_eq!(len, 4);
+        assert_eq!(&bytes[..4], &[0, 255, 255, 0]);
+
+        let (bytes, len) =
+            pack_uav_clear_texel_float(Format::B8G8R8A8Unorm, [1.0, 0.0, 0.5, 1.0]).unwrap();
+        assert_eq!(len, 4);
+        assert_eq!(&bytes[..4], &[128, 0, 255, 255]);
+
+        let (bytes, len) =
+            pack_uav_clear_texel_float(Format::R8Snorm, [-1.0, 0.0, 0.0, 0.0]).unwrap();
+        assert_eq!(len, 1);
+        assert_eq!(bytes[0] as i8, -127);
+
+        let (bytes, len) =
+            pack_uav_clear_texel_float(Format::R11G11B10Float, [1.0, 1.0, 1.0, 0.0]).unwrap();
+        assert_eq!(len, 4);
+        let packed = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
+        assert_eq!(packed, (15 << 6) | ((15 << 6) << 11) | ((15 << 5) << 22));
+
+        // Integer, depth, and BCn formats return None.
+        assert!(pack_uav_clear_texel_float(Format::R32Uint, [0.0; 4]).is_none());
+        assert!(pack_uav_clear_texel_float(Format::D24UnormS8Uint, [0.0; 4]).is_none());
+        assert!(pack_uav_clear_texel_float(Format::Bc7Unorm, [0.0; 4]).is_none());
     }
 }
