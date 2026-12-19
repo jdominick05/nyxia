@@ -6512,6 +6512,9 @@ fn real_dxc_sm6_wave_tgsm_atomic_rs11_e2e() {
     assert_eq!(errs, 0, "expected 0 Vulkan validation errors, got {errs}");
 }
 
+const I64_E2E_WORD3_TAG: u32 = 0x5A40_0000;
+const I64_E2E_WORD3_EXPECTED: u32 = I64_E2E_WORD3_TAG | 0x001F_FFFF;
+
 fn build_e2e_dxil_cs_i64_ops() -> Vec<u8> {
     let mut bw = DxilBitWriter::new();
     bw.enter_subblock(8, 4); // MODULE_BLOCK_ID
@@ -6565,57 +6568,66 @@ fn build_e2e_dxil_cs_i64_ops() -> Vec<u8> {
     bw.unabbrev(8, &[ty_gstore, 0, 1, 0]);
 
     // Constants (values 5..)
+    const VAL_CROSS: u64 = 0x1234_5678_9ABC_DEF1;
+    const VAL_NEG_CROSS: i64 = 0x8000_0001_0000_0002u64 as i64;
+    const VAL_NEG_LO_HI_BIT: i64 = 0xFFFF_FFFF_8000_0000u64 as i64;
+    const VAL_NEG_LO_MAX_POS: i64 = 0xFFFF_FFFF_7FFF_FFFFu64 as i64;
+
     bw.enter_subblock(11, 4);
+    let mut nc = 5u64;
+    let mut push_c = |bw: &mut DxilBitWriter, raw_vbr: u64| -> u64 {
+        let id = nc;
+        nc += 1;
+        bw.unabbrev(4, &[raw_vbr]);
+        id
+    };
+
     bw.unabbrev(1, &[ty_i32]);
-    let c_i32_0 = 5u64;
-    bw.unabbrev(4, &[dxil_sign_rot(0)]);
-    let c_i32_1 = 6u64;
-    bw.unabbrev(4, &[dxil_sign_rot(1)]);
-    let c_i32_4 = 7u64;
-    bw.unabbrev(4, &[dxil_sign_rot(4)]);
-    let c_i32_8 = 8u64;
-    bw.unabbrev(4, &[dxil_sign_rot(8)]);
-    let c_i32_16 = 9u64;
-    bw.unabbrev(4, &[dxil_sign_rot(16)]);
-    let c_op_ch = 10u64;
-    bw.unabbrev(4, &[dxil_sign_rot(57)]);
-    let c_op_tid = 11u64;
-    bw.unabbrev(4, &[dxil_sign_rot(93)]);
-    let c_op_raw = 12u64;
-    bw.unabbrev(4, &[dxil_sign_rot(139)]);
-    let c_sent_true = 13u64;
-    bw.unabbrev(4, &[dxil_sign_rot(0x5A5A_0001)]);
-    let c_sent_false = 14u64;
-    bw.unabbrev(4, &[dxil_sign_rot((0xDEAD_BEEFu32 as i32) as i64)]);
+    let c_i32_0 = push_c(&mut bw, dxil_sign_rot(0));
+    let c_i32_1 = push_c(&mut bw, dxil_sign_rot(1));
+    let c_i32_4 = push_c(&mut bw, dxil_sign_rot(4));
+    let c_i32_8 = push_c(&mut bw, dxil_sign_rot(8));
+    let c_i32_16 = push_c(&mut bw, dxil_sign_rot(16));
+    let c_op_ch = push_c(&mut bw, dxil_sign_rot(57));
+    let c_op_tid = push_c(&mut bw, dxil_sign_rot(93));
+    let c_op_raw = push_c(&mut bw, dxil_sign_rot(139));
+    let c_word3_tag = push_c(&mut bw, dxil_sign_rot(i64::from(I64_E2E_WORD3_TAG)));
+    let c_bits: Vec<u64> = (0u32..21)
+        .map(|bit| push_c(&mut bw, dxil_sign_rot(i64::from(1u32 << bit))))
+        .collect();
 
     bw.unabbrev(1, &[ty_i8]);
-    let c_i8_srv = 15u64;
-    bw.unabbrev(4, &[dxil_sign_rot(0)]);
-    let c_i8_mask3 = 16u64;
-    bw.unabbrev(4, &[dxil_sign_rot(3)]);
+    let c_i8_srv = push_c(&mut bw, dxil_sign_rot(0));
+    let c_i8_mask3 = push_c(&mut bw, dxil_sign_rot(3));
 
     bw.unabbrev(1, &[ty_i1]);
-    let c_i1_false = 17u64;
-    bw.unabbrev(4, &[dxil_sign_rot(0)]);
+    let c_i1_false = push_c(&mut bw, dxil_sign_rot(0));
 
     bw.unabbrev(1, &[ty_i64]);
-    let c_i64_0 = 18u64;
-    bw.unabbrev(4, &[dxil_sign_rot(0)]);
-    let c_i64_1 = 19u64;
-    bw.unabbrev(4, &[dxil_sign_rot(1)]);
-    let c_i64_32 = 20u64;
-    bw.unabbrev(4, &[dxil_sign_rot(32)]);
-    let c_i64_neg1 = 21u64;
-    bw.unabbrev(4, &[dxil_sign_rot(-1)]);
-    let c_i64_lo_max = 22u64;
-    bw.unabbrev(4, &[dxil_sign_rot(0x0000_0000_FFFF_FFFF)]);
-    let c_i64_hi_one = 23u64;
-    bw.unabbrev(4, &[dxil_sign_rot(0x0000_0001_0000_0000)]);
-    let c_i64_min = 24u64;
-    bw.unabbrev(4, &[1]); // i64::MIN in LLVM sign-rotated encoding
+    let c_i64_0 = push_c(&mut bw, dxil_sign_rot(0));
+    let c_i64_1 = push_c(&mut bw, dxil_sign_rot(1));
+    let c_i64_13 = push_c(&mut bw, dxil_sign_rot(13));
+    let c_i64_32 = push_c(&mut bw, dxil_sign_rot(32));
+    let c_i64_63 = push_c(&mut bw, dxil_sign_rot(63));
+    let c_i64_neg1 = push_c(&mut bw, dxil_sign_rot(-1));
+    let c_i64_neg2 = push_c(&mut bw, dxil_sign_rot(-2));
+    let c_i64_lo_max = push_c(&mut bw, dxil_sign_rot(0x0000_0000_FFFF_FFFF));
+    let c_i64_hi_one = push_c(&mut bw, dxil_sign_rot(0x0000_0001_0000_0000));
+    let c_i64_min = push_c(&mut bw, 1); // i64::MIN in LLVM sign-rotated encoding
+    let c_val_cross = push_c(&mut bw, dxil_sign_rot(VAL_CROSS as i64));
+    let c_val_cross_shl1 = push_c(&mut bw, dxil_sign_rot(VAL_CROSS.wrapping_shl(1) as i64));
+    let c_val_cross_shl13 = push_c(&mut bw, dxil_sign_rot(VAL_CROSS.wrapping_shl(13) as i64));
+    let c_val_cross_lshr1 = push_c(&mut bw, dxil_sign_rot(VAL_CROSS.wrapping_shr(1) as i64));
+    let c_val_cross_lshr13 = push_c(&mut bw, dxil_sign_rot(VAL_CROSS.wrapping_shr(13) as i64));
+    let c_val_neg_cross = push_c(&mut bw, dxil_sign_rot(VAL_NEG_CROSS));
+    let c_val_neg_cross_ashr1 = push_c(&mut bw, dxil_sign_rot(VAL_NEG_CROSS >> 1));
+    let c_val_neg_cross_ashr13 = push_c(&mut bw, dxil_sign_rot(VAL_NEG_CROSS >> 13));
+    let c_val_neg_lo_hi_bit = push_c(&mut bw, dxil_sign_rot(VAL_NEG_LO_HI_BIT));
+    let c_val_neg_lo_max_pos = push_c(&mut bw, dxil_sign_rot(VAL_NEG_LO_MAX_POS));
 
     bw.unabbrev(1, &[ty_d4]);
-    let c_undef_d4 = 25u64;
+    let c_undef_d4 = nc;
+    nc += 1;
     bw.unabbrev(3, &[]);
     bw.end_block();
 
@@ -6650,7 +6662,7 @@ fn build_e2e_dxil_cs_i64_ops() -> Vec<u8> {
     // FUNCTION_BLOCK_ID for main
     bw.enter_subblock(12, 4);
     bw.unabbrev(1, &[1]); // 1 block
-    let mut nv = 26u64;
+    let mut nv = nc;
     let rel = |t: u64, c: u64| c - t;
 
     let tid = nv;
@@ -6759,16 +6771,103 @@ fn build_e2e_dxil_cs_i64_ops() -> Vec<u8> {
     bw.unabbrev(3, &[rel(xored, nv), ty_i32, 0]); // trunc -> i32 (expect 0xFFFF_FFFE)
     nv += 1;
 
-    // Word 3: select(icmp slt i64 (-1, 0), 0x5A5A_0001, 0xDEAD_BEEF)
-    let is_lt = nv;
-    bw.unabbrev(28, &[rel(c_i64_neg1, nv), rel(c_i64_0, nv), 40]); // icmp slt
-    nv += 1;
-    let word3 = nv;
-    bw.unabbrev(
-        29,
-        &[rel(c_sent_true, nv), rel(c_sent_false, nv), rel(is_lt, nv)],
-    );
-    nv += 1;
+    // Word 3: 21-bit semantic check mask OR'd with WORD3_TAG (expect 0x5A5F_FFFF).
+    let emit_binop = |bw: &mut DxilBitWriter, nv: &mut u64, lhs: u64, rhs: u64, op: u64| -> u64 {
+        let id = *nv;
+        bw.unabbrev(2, &[rel(lhs, id), rel(rhs, id), op]);
+        *nv += 1;
+        id
+    };
+    let emit_cmp = |bw: &mut DxilBitWriter, nv: &mut u64, lhs: u64, rhs: u64, pred: u64| -> u64 {
+        let id = *nv;
+        bw.unabbrev(28, &[rel(lhs, id), rel(rhs, id), pred]);
+        *nv += 1;
+        id
+    };
+    let mut accum = c_word3_tag;
+    let acc_flag = |bw: &mut DxilBitWriter,
+                    nv: &mut u64,
+                    acc: &mut u64,
+                    cond: u64,
+                    bit_idx: usize,
+                    expect_true: bool| {
+        let (t_val, f_val) = if expect_true {
+            (c_bits[bit_idx], c_i32_0)
+        } else {
+            (c_i32_0, c_bits[bit_idx])
+        };
+        let sel = *nv;
+        bw.unabbrev(29, &[rel(t_val, sel), rel(f_val, sel), rel(cond, sel)]);
+        *nv += 1;
+        let next_acc = *nv;
+        bw.unabbrev(2, &[rel(*acc, next_acc), rel(sel, next_acc), 11]); // or i32
+        *nv += 1;
+        *acc = next_acc;
+    };
+
+    // Signed & unsigned icmp predicates (including equal-hi/different-lo tie-breaks).
+    let c0 = emit_cmp(&mut bw, &mut nv, c_i64_neg1, c_i64_0, 40); // slt: -1 <s 0 (true)
+    acc_flag(&mut bw, &mut nv, &mut accum, c0, 0, true);
+    let c1 = emit_cmp(&mut bw, &mut nv, c_i64_neg1, c_i64_neg2, 38); // sgt: -1 >s -2 (true)
+    acc_flag(&mut bw, &mut nv, &mut accum, c1, 1, true);
+    let c2 = emit_cmp(&mut bw, &mut nv, c_i64_neg2, c_i64_neg2, 39); // sge: -2 >=s -2 (true)
+    acc_flag(&mut bw, &mut nv, &mut accum, c2, 2, true);
+    let c3 = emit_cmp(&mut bw, &mut nv, c_i64_neg2, c_i64_neg1, 41); // sle: -2 <=s -1 (true)
+    acc_flag(&mut bw, &mut nv, &mut accum, c3, 3, true);
+    let c4 = emit_cmp(
+        &mut bw,
+        &mut nv,
+        c_val_neg_lo_hi_bit,
+        c_val_neg_lo_max_pos,
+        38,
+    ); // sgt: unsigned lo
+    acc_flag(&mut bw, &mut nv, &mut accum, c4, 4, true);
+    let c5 = emit_cmp(&mut bw, &mut nv, c_i64_lo_max, c_i64_hi_one, 36); // ult: hi-word compare
+    acc_flag(&mut bw, &mut nv, &mut accum, c5, 5, true);
+    let c6 = emit_cmp(&mut bw, &mut nv, c_i64_neg1, c_i64_0, 34); // ugt: u64::MAX >u 0
+    acc_flag(&mut bw, &mut nv, &mut accum, c6, 6, true);
+    let c7 = emit_cmp(&mut bw, &mut nv, c_val_cross, c_val_cross, 32); // eq: identical
+    acc_flag(&mut bw, &mut nv, &mut accum, c7, 7, true);
+    let c8 = emit_cmp(&mut bw, &mut nv, c_i64_neg2, c_i64_neg1, 33); // ne: different lo
+    acc_flag(&mut bw, &mut nv, &mut accum, c8, 8, true);
+
+    // <32 cross-word shifts and shift-63 ashr sign-fill.
+    let s_shl1 = emit_binop(&mut bw, &mut nv, c_val_cross, c_i64_1, 7);
+    let c9 = emit_cmp(&mut bw, &mut nv, s_shl1, c_val_cross_shl1, 32);
+    acc_flag(&mut bw, &mut nv, &mut accum, c9, 9, true);
+    let s_shl13 = emit_binop(&mut bw, &mut nv, c_val_cross, c_i64_13, 7);
+    let c10 = emit_cmp(&mut bw, &mut nv, s_shl13, c_val_cross_shl13, 32);
+    acc_flag(&mut bw, &mut nv, &mut accum, c10, 10, true);
+    let s_lshr1 = emit_binop(&mut bw, &mut nv, c_val_cross, c_i64_1, 8);
+    let c11 = emit_cmp(&mut bw, &mut nv, s_lshr1, c_val_cross_lshr1, 32);
+    acc_flag(&mut bw, &mut nv, &mut accum, c11, 11, true);
+    let s_lshr13 = emit_binop(&mut bw, &mut nv, c_val_cross, c_i64_13, 8);
+    let c12 = emit_cmp(&mut bw, &mut nv, s_lshr13, c_val_cross_lshr13, 32);
+    acc_flag(&mut bw, &mut nv, &mut accum, c12, 12, true);
+    let s_ashr1 = emit_binop(&mut bw, &mut nv, c_val_neg_cross, c_i64_1, 9);
+    let c13 = emit_cmp(&mut bw, &mut nv, s_ashr1, c_val_neg_cross_ashr1, 32);
+    acc_flag(&mut bw, &mut nv, &mut accum, c13, 13, true);
+    let s_ashr13 = emit_binop(&mut bw, &mut nv, c_val_neg_cross, c_i64_13, 9);
+    let c14 = emit_cmp(&mut bw, &mut nv, s_ashr13, c_val_neg_cross_ashr13, 32);
+    acc_flag(&mut bw, &mut nv, &mut accum, c14, 14, true);
+    let s_ashr63_neg = emit_binop(&mut bw, &mut nv, c_val_neg_cross, c_i64_63, 9);
+    let c15 = emit_cmp(&mut bw, &mut nv, s_ashr63_neg, c_i64_neg1, 32);
+    acc_flag(&mut bw, &mut nv, &mut accum, c15, 15, true);
+    let s_ashr63_pos = emit_binop(&mut bw, &mut nv, c_val_cross, c_i64_63, 9);
+    let c16 = emit_cmp(&mut bw, &mut nv, s_ashr63_pos, c_i64_0, 32);
+    acc_flag(&mut bw, &mut nv, &mut accum, c16, 16, true);
+
+    // Negated checks (must evaluate false).
+    let c17 = emit_cmp(&mut bw, &mut nv, c_i64_neg1, c_i64_neg2, 32); // eq: false (diff lo)
+    acc_flag(&mut bw, &mut nv, &mut accum, c17, 17, false);
+    let c18 = emit_cmp(&mut bw, &mut nv, c_val_cross, c_val_cross, 33); // ne: false (equal)
+    acc_flag(&mut bw, &mut nv, &mut accum, c18, 18, false);
+    let c19 = emit_cmp(&mut bw, &mut nv, c_i64_neg1, c_i64_neg2, 40); // slt: false (equal-hi)
+    acc_flag(&mut bw, &mut nv, &mut accum, c19, 19, false);
+    let c20 = emit_cmp(&mut bw, &mut nv, c_i64_neg1, c_i64_0, 36); // ult: false (u64::MAX !< 0)
+    acc_flag(&mut bw, &mut nv, &mut accum, c20, 20, false);
+
+    let word3 = accum;
 
     let agg0 = nv;
     bw.unabbrev(27, &[rel(c_undef_d4, nv), rel(word0, nv), 0]);
@@ -7065,7 +7164,7 @@ fn dxil_sm6_i64_ops_global_store_e2e() {
         (rb_vt.unmap)(readback_ptr, 0, std::ptr::null());
 
         for lane in 0..LANES {
-            let expected = [lane as u32, 1u32, 0xFFFF_FFFEu32, 0x5A5A_0001u32];
+            let expected = [lane as u32, 1u32, 0xFFFF_FFFEu32, I64_E2E_WORD3_EXPECTED];
             assert_eq!(
                 &got[lane * 4..lane * 4 + 4],
                 &expected,

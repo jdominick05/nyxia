@@ -1263,6 +1263,11 @@ pub fn parse_dxil_bitcode(
                                     LlvmConst::Int(cur_const_ty, v)
                                 }
                                 CST_CODE_WIDE_INTEGER => {
+                                    // DXC emits <= 64-bit integer constants via CST_CODE_INTEGER.
+                                    // Accepting 1-word <= 64-bit CST_CODE_WIDE_INTEGER here is
+                                    // defensive LLVM bitcode reader parity (matching LLVM's
+                                    // per-word decodeSignRotatedValue); wider/multi-word records
+                                    // stay explicitly refused.
                                     if ops.is_empty() {
                                         return Err(ShaderBridgeError::Malformed(
                                             "truncated DXIL WIDE_INTEGER constant",

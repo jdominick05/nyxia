@@ -977,6 +977,8 @@ fn i64_constants_and_wide_integer_preserve_all_64_bits() {
     let c_neg1 = m.add_const_int(i64_ty, -1);
     let c_neg_big = m.add_const_int(i64_ty, -0x1_0000_0001);
     let c_pos_hi = m.add_const_u64(i64_ty, 0x3A5A_0000_1234_5678);
+    // DXC emits <= 64-bit integer constants via CST_CODE_INTEGER; this tests
+    // defensive 1-word CST_CODE_WIDE_INTEGER LLVM bitcode reader parity.
     let c_wide = m.add_const_wide_int(i64_ty, vec![encode_sign_rotated(0x1234_5678_9ABC_DEF0)]);
 
     let mut mb = m.begin_body(main, 1);
