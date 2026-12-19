@@ -191,7 +191,8 @@ xbox_discovery_stub!(xbox_ext_slot_63, 63);
 
 /// Build the Xbox-origin discovery vtable for slots `80..=143`.
 ///
-/// Slot 86 (discovery index 6) is bound to the observed `CreatePipelineState` stream handler,
+/// Slot 80 (discovery index 0, vtable byte offset `0x280`) is bound to `WaitFrameEventX`,
+/// slot 86 (discovery index 6) is bound to the observed `CreatePipelineState` stream handler,
 /// slot 108 (discovery index 28) is bound to the observed `GetResourceAllocationInfo1` `sret`
 /// handler, slot 127 (discovery index 47, vtable byte offset `0x3f8`) is bound to the observed
 /// `CreateCommittedResource3`-style committed-resource handler, and slot 133 (discovery
@@ -200,6 +201,9 @@ xbox_discovery_stub!(xbox_ext_slot_63, 63);
 #[must_use]
 pub const fn discovery_vtbl_xbox() -> ID3D12DeviceXboxDiscoveryVtbl {
     let mut vtbl = discovery_vtbl();
+    vtbl.slots[(80 - XBOX_DEVICE_EXT_BASE_SLOT as usize) as usize] = XboxDeviceDiscoverySlot {
+        ext: crate::device::dev_xbox_wait_frame_event_x,
+    };
     vtbl.slots[(86 - XBOX_DEVICE_EXT_BASE_SLOT as usize) as usize] = XboxDeviceDiscoverySlot {
         ext: crate::device::dev_xbox_create_pipeline_state,
     };

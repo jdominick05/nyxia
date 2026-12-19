@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::mem::align_of;
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use gantry_host_api::descriptor::{
@@ -759,6 +759,8 @@ pub struct DeviceState {
     pub xbox_frame_latency: AtomicU32,
     /// Accepted Xbox-origin slot-79 `ScheduleFrameEventX` calls recorded on this device.
     pub xbox_frame_event_count: AtomicU32,
+    /// Monotonic counter backing Xbox-origin slot-80 `WaitFrameEventX` pipeline tokens.
+    pub(crate) frame_pipeline_token: AtomicU64,
     /// Virtual memory ranges registered via Xbox-origin slot 74.
     pub xbox_virtual_mappings: Mutex<Vec<XboxVirtualMemoryMapping>>,
     /// Exact heap address of this COM object as registered in the live-device registry.
@@ -972,6 +974,7 @@ pub(crate) fn create_device_with_callbacks_and_origin(
             xbox_frame_interval_us: AtomicU32::new(0),
             xbox_frame_latency: AtomicU32::new(0),
             xbox_frame_event_count: AtomicU32::new(0),
+            frame_pipeline_token: AtomicU64::new(0),
             xbox_virtual_mappings: Mutex::new(Vec::new()),
             com_this: AtomicUsize::new(0),
         },
@@ -6084,6 +6087,117 @@ unsafe fn xbox_schedule_frame_event_x_inner(
     S_OK
 }
 
+/// Cap on stderr trace lines emitted by Xbox-origin slot-80 `WaitFrameEventX`.
+const XBOX_WAIT_FRAME_EVENT_X_TRACE_CAP: u32 = 8;
+
+/// Allocate the next monotonically increasing non-zero frame pipeline token.
+fn allocate_frame_pipeline_token(counter: &AtomicU64) -> u64 {
+    loop {
+        let next = counter.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+        if next != 0 {
+            return next;
+        }
+    }
+}
+
+fn trace_xbox_wait_frame_event_x(
+    event: u32,
+    timeout_ms: u32,
+    flags: u32,
+    token_out_present: bool,
+    token: Option<u64>,
+    hr: HRESULT,
+) {
+    static COUNT: AtomicU32 = AtomicU32::new(0);
+    if !d3d12_trace_enabled() {
+        return;
+    }
+    if COUNT.load(Ordering::Relaxed) >= XBOX_WAIT_FRAME_EVENT_X_TRACE_CAP {
+        return;
+    }
+    if COUNT.fetch_add(1, Ordering::Relaxed) >= XBOX_WAIT_FRAME_EVENT_X_TRACE_CAP {
+        return;
+    }
+    let token_out_label = if token_out_present { "present" } else { "null" };
+    let hr_str = crate::trace::format_hr(hr);
+    match token {
+        Some(value) => eprintln!(
+            "[nyxia-d3d12] WaitFrameEventX(slot=80, event={event}, timeout_ms={timeout_ms}, flags={flags:#x}, token_out={token_out_label}, token={value}) -> hr={hr_str}"
+        ),
+        None => eprintln!(
+            "[nyxia-d3d12] WaitFrameEventX(slot=80, event={event}, timeout_ms={timeout_ms}, flags={flags:#x}, token_out={token_out_label}, token=none) -> hr={hr_str}"
+        ),
+    }
+}
+
+/// Console-origin slot-80 `WaitFrameEventX` (discovery index 0, byte offset `0x280`).
+///
+/// Matches the public Microsoft GDK `ID3D12Device::WaitFrameEventX` call shape:
+/// `rcx = this`, `edx = Event`, `r8d = TimeoutInMilliseconds`, `r9 = pOpt` (opaque, ignored),
+/// `[rsp+0x28] = Flags`, `[rsp+0x30] = pOutToken` (`*mut u64`, optional); trailing words of the
+/// 11-word [`crate::xbox_device::XboxDeviceExtensionFn`] signature are ignored.
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe extern "win64" fn dev_xbox_wait_frame_event_x(
+    this: *mut c_void,
+    event: usize,
+    timeout_ms: usize,
+    _p_opt: usize,
+    flags: usize,
+    p_out_token: usize,
+    _a6: usize,
+    _a7: usize,
+    _a8: usize,
+    _a9: usize,
+    _a10: usize,
+) -> i32 {
+    let event_u32 = event as u32;
+    let timeout_u32 = timeout_ms as u32;
+    let flags_u32 = flags as u32;
+    let token_out_present = p_out_token != 0;
+    // SAFETY: Caller follows the Win64 `XboxDeviceExtensionFn` ABI; `p_out_token` is only
+    // written after checking non-null and 8-byte alignment.
+    let (hr, token) = unsafe { xbox_wait_frame_event_x_inner(this, p_out_token) };
+    trace_xbox_wait_frame_event_x(
+        event_u32,
+        timeout_u32,
+        flags_u32,
+        token_out_present,
+        token,
+        hr,
+    );
+    hr
+}
+
+unsafe fn xbox_wait_frame_event_x_inner(
+    this: *mut c_void,
+    p_out_token: usize,
+) -> (HRESULT, Option<u64>) {
+    if !is_active_device(this) {
+        return (E_INVALIDARG, None);
+    }
+    // SAFETY: `is_active_device(this)` confirmed a live registered `ID3D12Device` pointer.
+    let Some(dev) = (unsafe { ID3D12Device::from_raw(this) }) else {
+        return (E_INVALIDARG, None);
+    };
+    if dev.state.device_origin != DeviceOrigin::Xbox {
+        return (E_NOTIMPL, None);
+    }
+    let token = if p_out_token != 0 {
+        if !p_out_token.is_multiple_of(align_of::<u64>()) {
+            return (E_INVALIDARG, None);
+        }
+        let allocated = allocate_frame_pipeline_token(&dev.state.frame_pipeline_token);
+        // SAFETY: `p_out_token` is non-null and 8-byte aligned; caller owns the output slot.
+        unsafe {
+            *(p_out_token as *mut u64) = allocated;
+        }
+        Some(allocated)
+    } else {
+        None
+    };
+    (S_OK, token)
+}
+
 /// Page size in bytes assumed by Xbox-origin slot-74 virtual memory mappings (`64 KiB`).
 const XBOX_VIRTUAL_PAGE_SIZE: u64 = 65_536;
 
@@ -9634,4 +9748,11 @@ mod tests {
     }
 
     static GPU_MILESTONE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn frame_pipeline_token_skips_zero_on_wrap() {
+        let counter = AtomicU64::new(u64::MAX);
+        assert_eq!(allocate_frame_pipeline_token(&counter), 1);
+        assert_eq!(allocate_frame_pipeline_token(&counter), 2);
+    }
 }

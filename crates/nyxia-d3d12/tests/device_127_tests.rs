@@ -1192,16 +1192,20 @@ fn slot127_binding_origin_preserves_slot133_slot76_and_feature_reporting() {
     }
     assert_eq!(generic_ptrs.len(), 64);
     for i in 0..XBOX_DEVICE_EXT_SLOT_COUNT {
-        if i == 6 || i == 28 || i == 47 || i == 53 {
+        if i == 0 || i == 6 || i == 28 || i == 47 || i == 53 {
             assert_ne!(xbox.slot_addr(i), generic.slot_addr(i));
         } else {
             assert_eq!(
                 xbox.slot_addr(i),
                 generic.slot_addr(i),
-                "only slots 86, 108, 127, and 133 may be bound in the Xbox discovery tail"
+                "only slots 80, 86, 108, 127, and 133 may be bound in the Xbox discovery tail"
             );
         }
     }
+    assert_ne!(xbox.slot_addr(0), xbox.slot_addr(6));
+    assert_ne!(xbox.slot_addr(0), xbox.slot_addr(28));
+    assert_ne!(xbox.slot_addr(0), xbox.slot_addr(47));
+    assert_ne!(xbox.slot_addr(0), xbox.slot_addr(53));
     assert_ne!(xbox.slot_addr(47), xbox.slot_addr(53));
     assert_ne!(xbox.slot_addr(6), xbox.slot_addr(47));
     assert_ne!(xbox.slot_addr(6), xbox.slot_addr(53));
@@ -1215,6 +1219,7 @@ fn slot127_binding_origin_preserves_slot133_slot76_and_feature_reporting() {
             let dev = unsafe { &*(dev_ptr as *const ID3D12Device) };
             assert_eq!(dev.state.device_origin, DeviceOrigin::Xbox);
             let vtbl = unsafe { *(dev_ptr as *const *const usize) };
+            assert_eq!(unsafe { *vtbl.add(80) }, xbox.slot_addr(0));
             assert_eq!(unsafe { *vtbl.add(86) }, xbox.slot_addr(6));
             assert_eq!(unsafe { *vtbl.add(108) }, xbox.slot_addr(28));
             assert_eq!(unsafe { *vtbl.add(127) }, xbox.slot_addr(47));
@@ -1222,7 +1227,7 @@ fn slot127_binding_origin_preserves_slot133_slot76_and_feature_reporting() {
             assert_eq!(unsafe { *vtbl.add(127) }, f127 as usize);
             for i in 0..XBOX_DEVICE_EXT_SLOT_COUNT {
                 let slot = XBOX_DEVICE_EXT_BASE_SLOT as usize + i;
-                if slot != 86 && slot != 108 && slot != 127 && slot != 133 {
+                if slot != 80 && slot != 86 && slot != 108 && slot != 127 && slot != 133 {
                     assert_eq!(
                         unsafe { *vtbl.add(slot) },
                         generic.slot_addr(i),
