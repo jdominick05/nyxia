@@ -63,6 +63,7 @@ const OP_CAPABILITY: u16 = 17;
 const OP_LOAD: u16 = 61;
 const OP_STORE: u16 = 62;
 const OP_I_SUB: u16 = 130;
+const OP_I_MUL: u16 = 132;
 const OP_IS_NAN: u16 = 156;
 const OP_F_ORD_LESS_THAN: u16 = 184;
 const OP_F_ORD_GREATER_THAN: u16 = 186;
@@ -1146,6 +1147,63 @@ fn console_typed_load_i32_accepts_opaque_and_named_struct_handle() {
             ),
             "expected unknown stride error, got {err:?}"
         );
+    }
+}
+
+#[test]
+fn console_typed_load_i32_accepts_raw_buffer_unscaled_byte_offset() {
+    for use_struct_handle in [false, true] {
+        let mut m = ModuleBuilder::new();
+        let void_ty = m.add_type(TypeSpec::Void);
+        let i8_ty = m.add_type(TypeSpec::Int(8));
+        let i8_ptr_ty = m.add_type(TypeSpec::Pointer(i8_ty, 0));
+        let i32_ty = m.add_type(TypeSpec::Int(32));
+        let handle_ty = if use_struct_handle {
+            m.add_type(TypeSpec::Struct(vec![i8_ptr_ty]))
+        } else {
+            m.add_type(TypeSpec::Opaque)
+        };
+        let resret_ty = m.add_type(TypeSpec::Struct(vec![
+            i32_ty, i32_ty, i32_ty, i32_ty, i32_ty,
+        ]));
+        let main_fn_ty = m.add_fn_type(void_ty, &[], false);
+        let ch_fn_ty = m.add_fn_type(handle_ty, &[i32_ty, i8_ty, i32_ty, i32_ty, i32_ty], false);
+        let tload_ty = m.add_fn_type(resret_ty, &[i32_ty, handle_ty, i32_ty, i32_ty], false);
+        let ch_fn = m.add_function(ch_fn_ty, true, Some("dx.op.createHandle"));
+        let tload = m.add_function(tload_ty, true, Some("xbox.TypedLoad.i32"));
+        let main = m.add_function(main_fn_ty, false, Some("main"));
+        m.set_entry_metadata(i32_ty, main.val_id, [1, 1, 1]);
+        // SRV RawBuffer (kind == 11) with stride == 0 at t0.
+        m.set_resources_metadata(i32_ty, &[(0, "raw_src", 0, 0, 0, 1, 11)]);
+        let mut body = m.begin_body(main, 1);
+        let c57 = body.local_const(i32_ty, ConstSpec::Int(DXOP_CREATE_HANDLE as i64));
+        let c0_i8 = body.local_const(i8_ty, ConstSpec::Int(0));
+        let c0 = body.local_const(i32_ty, ConstSpec::Int(0));
+        let c16 = body.local_const(i32_ty, ConstSpec::Int(16));
+        let h = body
+            .call(ch_fn.val_id, &[c57, c0_i8, c0, c0, c0], true, None)
+            .unwrap();
+        let res = body
+            .call(tload.val_id, &[c0, h, c16, c0], true, None)
+            .unwrap();
+        let _x = body.extractval(res, 0);
+        body.ret_void();
+        m.attach(main, body);
+        let rs = NyrsRootSignature {
+            parameters: vec![RootParamMeta::Srv {
+                shader_register: 0,
+                register_space: 0,
+            }],
+            static_samplers: Vec::new(),
+        };
+        let spv = compile_ok(&m.finish_compute(), Some(&rs));
+        let insts = iter_spv(&spv);
+        assert!(has_cap(&insts, CAP_PSB_ADDRESSES));
+        assert!(!has_cap(&insts, CAP_INT64));
+        // 1 descriptor base-VA load + 4 buffer channel loads.
+        assert_eq!(count_op(&insts, OP_LOAD), 5);
+        // RawBuffer index is already a byte offset: must NOT scale by stride.
+        assert_eq!(count_op(&insts, OP_I_MUL), 0);
     }
 }
 

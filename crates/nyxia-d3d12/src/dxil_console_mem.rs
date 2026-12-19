@@ -1192,12 +1192,16 @@ pub(crate) fn emit_console_mem_intrinsic(
 
 /// Lowers `xbox.TypedLoad.i32(opcode, handle, index, flags) -> %dx.types.ResRet.i32`.
 /// Reuses `load_handle_base_va` from `dxil.rs` and loads 4 consecutive `i32`
-/// words at `index * (handle_stride | 4) + ch * 4` with status `0`.
+/// words at `byte_off + ch * 4` with status `0`. For `RawBuffer` handles
+/// (`handle_kind == 11`), `index` is used directly as `byte_off` without stride
+/// scaling; for strided buffers (`handle_stride > 0`), `byte_off` is
+/// `index * handle_stride`. Other zero-stride handles fail closed.
 pub(crate) fn emit_typed_load_i32(
     ctx: &mut ConsoleMemCtx<'_>,
     res_id: usize,
     args: &[usize],
     base_va: u32,
+    handle_kind: u32,
     handle_stride: u32,
 ) -> Result<(), ShaderBridgeError> {
     if !ctx.types.use_psb64 {
@@ -1217,18 +1221,22 @@ pub(crate) fn emit_typed_load_i32(
     };
     reject_u64_dxop(idx_s)?;
     let idx_u = ctx.coerce_32bit(idx_id, idx_s, SpirvScalarTy::U32)?;
-    if handle_stride == 0 {
+    let byte_off = if handle_kind == 11 {
+        idx_u
+    } else if handle_stride > 0 {
+        let stride_c = ctx.get_u32_const(handle_stride);
+        let scaled = ctx.b.alloc();
+        SpvBuilder::emit(
+            &mut ctx.b.body,
+            OP_I_MUL,
+            &[ctx.types.ty_u32, scaled, idx_u, stride_c],
+        );
+        scaled
+    } else {
         return Err(ShaderBridgeError::UnsupportedDxil(
             "typed bufferLoad requires known element stride",
         ));
-    }
-    let stride_c = ctx.get_u32_const(handle_stride);
-    let byte_off = ctx.b.alloc();
-    SpvBuilder::emit(
-        &mut ctx.b.body,
-        OP_I_MUL,
-        &[ctx.types.ty_u32, byte_off, idx_u, stride_c],
-    );
+    };
     let mut fields = Vec::with_capacity(5);
     for ch in 0..4u32 {
         let addr = if ch == 0 {
