@@ -7118,15 +7118,58 @@ fn normalize_pow2_align(align: u64) -> Option<u64> {
     }
 }
 
+fn xbox_fallback_format_block_info(fmt: DXGI_FORMAT) -> Option<(u64, u64)> {
+    if let Some((dim, bytes)) = dxgi_format_block_info(fmt) {
+        return Some((u64::from(dim), u64::from(bytes)));
+    }
+    match fmt {
+        // Standard typeless DXGI formats not covered by `dxgi_format_block_info`.
+        1 => Some((1, 16)), // DXGI_FORMAT_R32G32B32A32_TYPELESS
+        5 => Some((1, 12)), // DXGI_FORMAT_R32G32B32_TYPELESS
+        9 => Some((1, 8)),  // DXGI_FORMAT_R16G16B16A16_TYPELESS
+        15 => Some((1, 8)), // DXGI_FORMAT_R32G32_TYPELESS
+        19 => Some((1, 8)), // DXGI_FORMAT_R32G8X24_TYPELESS
+        23 => Some((1, 4)), // DXGI_FORMAT_R10G10B10A2_TYPELESS
+        27 => Some((1, 4)), // DXGI_FORMAT_R8G8B8A8_TYPELESS
+        33 => Some((1, 4)), // DXGI_FORMAT_R16G16_TYPELESS
+        39 => Some((1, 4)), // DXGI_FORMAT_R32_TYPELESS
+        44 => Some((1, 4)), // DXGI_FORMAT_R24G8_TYPELESS
+        48 => Some((1, 2)), // DXGI_FORMAT_R8G8_TYPELESS
+        53 => Some((1, 2)), // DXGI_FORMAT_R16_TYPELESS
+        60 => Some((1, 1)), // DXGI_FORMAT_R8_TYPELESS
+        90 => Some((1, 4)), // DXGI_FORMAT_B8G8R8A8_TYPELESS
+        92 => Some((1, 4)), // DXGI_FORMAT_B8G8R8X8_TYPELESS
+        0 => None,
+        _ => Some((1, 4)),
+    }
+}
+
+fn expanded_mip_count(rd: &D3D12_RESOURCE_DESC) -> u64 {
+    if rd.mip_levels != 0 {
+        return u64::from(rd.mip_levels);
+    }
+    let is_1d = rd.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D;
+    let is_3d = rd.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+    let base_w = rd.width.max(1);
+    let base_h = if is_1d {
+        1
+    } else {
+        u64::from(rd.height).max(1)
+    };
+    let base_d = if is_3d {
+        u64::from(rd.depth_or_array_size).max(1)
+    } else {
+        1
+    };
+    let max_dim = base_w.max(base_h).max(base_d);
+    64 - u64::from(max_dim.leading_zeros())
+}
+
 fn estimate_texture_size(rd: &D3D12_RESOURCE_DESC) -> Option<u64> {
     if rd.width == 0 {
         return None;
     }
-    let (block_dim, block_bytes) = match dxgi_format_block_info(rd.format) {
-        Some((dim, bytes)) => (u64::from(dim), u64::from(bytes)),
-        None if rd.format != 0 => (1, 4),
-        None => return None,
-    };
+    let (block_dim, block_bytes) = xbox_fallback_format_block_info(rd.format)?;
     let is_1d = rd.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D;
     let is_3d = rd.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
     let base_w = rd.width;
@@ -7145,12 +7188,7 @@ fn estimate_texture_size(rd: &D3D12_RESOURCE_DESC) -> Option<u64> {
     } else {
         u64::from(rd.depth_or_array_size).max(1)
     };
-    let mip_count = if rd.mip_levels == 0 {
-        let max_dim = base_w.max(base_h).max(base_d);
-        64 - u64::from(max_dim.leading_zeros())
-    } else {
-        u64::from(rd.mip_levels)
-    };
+    let mip_count = expanded_mip_count(rd);
     let samples = u64::from(rd.sample_desc.count).max(1);
     let mut total = 0u64;
     for mip in 0..mip_count {
@@ -7213,7 +7251,11 @@ fn xbox_alloc_info1_for_desc(host: &dyn HostGpu, rd: &D3D12_RESOURCE_DESC) -> Op
     }
 
     let is_msaa = rd.sample_desc.count > 1;
-    let host_req = d3d12_resource_desc_to_gantry(rd, MemoryClass::Device, 0)
+    let mut gantry_rd = *rd;
+    if gantry_rd.mip_levels == 0 {
+        gantry_rd.mip_levels = expanded_mip_count(rd).min(u64::from(u16::MAX)) as u16;
+    }
+    let host_req = d3d12_resource_desc_to_gantry(&gantry_rd, MemoryClass::Device, 0)
         .ok()
         .and_then(|g| match g {
             GantryResourceDesc::Texture(tex_desc, _) => {
@@ -7222,9 +7264,13 @@ fn xbox_alloc_info1_for_desc(host: &dyn HostGpu, rd: &D3D12_RESOURCE_DESC) -> Op
             GantryResourceDesc::Buffer(_) => None,
         });
 
+    let est_size = estimate_texture_size(rd);
     let (raw_size, host_align) = match host_req {
-        Some(req) if req.size > 0 => (req.size, req.alignment),
-        _ => (estimate_texture_size(rd)?, 0),
+        Some(req) if req.size > 0 => (
+            est_size.map_or(req.size, |s| req.size.max(s)),
+            req.alignment,
+        ),
+        _ => (est_size?, 0),
     };
 
     let want_small =

@@ -1995,3 +1995,64 @@ fn xbox_slot108_trace_formatter_matches_contract() {
         "[nyxia-d3d12] GetResourceAllocationInfo1(slot=108, this=0x0, count=0, info1=null) -> size=0x0, align=0x0"
     );
 }
+
+#[test]
+fn xbox_slot108_handles_non_4byte_typeless_formats() {
+    const DXGI_FORMAT_R32G32B32A32_TYPELESS: u32 = 1;
+    const DXGI_FORMAT_R8_TYPELESS: u32 = 60;
+
+    with_xbox_device(|dev_ptr| {
+        let f108 = slot_fn!(dev_ptr, 108, XboxDeviceSretAllocInfo1Fn);
+
+        // 16-byte/texel: 64x64 * 16 = 65536 (0x10000); 128x128 * 16 = 262144 (0x40000).
+        let mut rgba32_typeless = D3D12_RESOURCE_DESC::texture_2d(
+            DXGI_FORMAT_R32G32B32A32_TYPELESS,
+            128,
+            128,
+            D3D12_RESOURCE_FLAG_NONE,
+        );
+        rgba32_typeless.alignment = 0x1000;
+
+        // 1-byte/texel: 64x64 * 1 = 4096 (0x1000), honors 4 KiB small alignment.
+        let mut r8_typeless = D3D12_RESOURCE_DESC::texture_2d(
+            DXGI_FORMAT_R8_TYPELESS,
+            64,
+            64,
+            D3D12_RESOURCE_FLAG_NONE,
+        );
+        r8_typeless.alignment = 0x1000;
+
+        let descs = [rgba32_typeless, r8_typeless];
+        let mut out = D3D12_RESOURCE_ALLOCATION_INFO::default();
+        let mut info1 = [D3D12_RESOURCE_ALLOCATION_INFO1::default(); 2];
+        let ret = unsafe {
+            f108(
+                dev_ptr,
+                std::ptr::from_mut(&mut out).cast(),
+                0,
+                descs.len() as u32,
+                descs.as_ptr(),
+                info1.as_mut_ptr(),
+            )
+        };
+        assert_eq!(ret, std::ptr::from_mut(&mut out));
+        assert_eq!(
+            info1[0],
+            D3D12_RESOURCE_ALLOCATION_INFO1 {
+                offset: 0,
+                alignment: 0x10000,
+                size_in_bytes: 0x40000,
+            }
+        );
+        assert_eq!(
+            info1[1],
+            D3D12_RESOURCE_ALLOCATION_INFO1 {
+                offset: 0x40000,
+                alignment: 0x1000,
+                size_in_bytes: 0x1000,
+            }
+        );
+        assert_eq!(out.alignment, 0x10000);
+        assert_eq!(out.size_in_bytes, 0x41000);
+    });
+}
