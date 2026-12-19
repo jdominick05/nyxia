@@ -1026,6 +1026,10 @@ pub const D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT: D3D12_RESOURCE_STATES = 0x200;
 pub const D3D12_RESOURCE_STATE_COPY_DEST: D3D12_RESOURCE_STATES = 0x400;
 /// Copy source.
 pub const D3D12_RESOURCE_STATE_COPY_SOURCE: D3D12_RESOURCE_STATES = 0x800;
+/// Resolve destination.
+pub const D3D12_RESOURCE_STATE_RESOLVE_DEST: D3D12_RESOURCE_STATES = 0x1000;
+/// Resolve source.
+pub const D3D12_RESOURCE_STATE_RESOLVE_SOURCE: D3D12_RESOURCE_STATES = 0x2000;
 /// Generic read (`0x1 | 0x2 | 0x40 | 0x80 | 0x200 | 0x800`).
 pub const D3D12_RESOURCE_STATE_GENERIC_READ: D3D12_RESOURCE_STATES = 0xAC3;
 /// Present.
@@ -1043,9 +1047,10 @@ pub const fn d3d12_state_to_gantry(state: D3D12_RESOURCE_STATES) -> ResourceStat
         ResourceState::DepthStencilWrite
     } else if state & D3D12_RESOURCE_STATE_DEPTH_READ != 0 {
         ResourceState::DepthStencilRead
-    } else if state & D3D12_RESOURCE_STATE_COPY_DEST != 0 {
+    } else if state & (D3D12_RESOURCE_STATE_COPY_DEST | D3D12_RESOURCE_STATE_RESOLVE_DEST) != 0 {
         ResourceState::CopyDest
-    } else if state & D3D12_RESOURCE_STATE_COPY_SOURCE != 0 {
+    } else if state & (D3D12_RESOURCE_STATE_COPY_SOURCE | D3D12_RESOURCE_STATE_RESOLVE_SOURCE) != 0
+    {
         ResourceState::CopySource
     } else if state & D3D12_RESOURCE_STATE_INDEX_BUFFER != 0 {
         ResourceState::IndexBuffer
@@ -1135,9 +1140,9 @@ pub const D3D12_BARRIER_LAYOUT_VIDEO_QUEUE_COMMON: D3D12_BARRIER_LAYOUT = 30;
 
 /// Map a supported public [`D3D12_BARRIER_LAYOUT`] to the nearest Gantry [`ResourceState`].
 ///
-/// Documented-but-unsupported layouts (`RESOLVE_*`, `SHADING_RATE_SOURCE`, video and
-/// queue-specific layouts) and unknown numeric values return `None`; handlers distinguish
-/// `E_NOTIMPL` from `E_INVALIDARG` separately.
+/// Documented-but-unsupported layouts (`SHADING_RATE_SOURCE`, video and queue-specific layouts)
+/// and unknown numeric values return `None`; handlers distinguish `E_NOTIMPL` from `E_INVALIDARG`
+/// separately.
 pub const fn d3d12_barrier_layout_to_gantry(layout: D3D12_BARRIER_LAYOUT) -> Option<ResourceState> {
     match layout {
         D3D12_BARRIER_LAYOUT_UNDEFINED => Some(ResourceState::Undefined),
@@ -1148,8 +1153,12 @@ pub const fn d3d12_barrier_layout_to_gantry(layout: D3D12_BARRIER_LAYOUT) -> Opt
         D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE => Some(ResourceState::DepthStencilWrite),
         D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_READ => Some(ResourceState::DepthStencilRead),
         D3D12_BARRIER_LAYOUT_SHADER_RESOURCE => Some(ResourceState::ShaderResource),
-        D3D12_BARRIER_LAYOUT_COPY_SOURCE => Some(ResourceState::CopySource),
-        D3D12_BARRIER_LAYOUT_COPY_DEST => Some(ResourceState::CopyDest),
+        D3D12_BARRIER_LAYOUT_COPY_SOURCE | D3D12_BARRIER_LAYOUT_RESOLVE_SOURCE => {
+            Some(ResourceState::CopySource)
+        }
+        D3D12_BARRIER_LAYOUT_COPY_DEST | D3D12_BARRIER_LAYOUT_RESOLVE_DEST => {
+            Some(ResourceState::CopyDest)
+        }
         _ => None,
     }
 }

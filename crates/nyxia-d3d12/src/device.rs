@@ -3345,8 +3345,8 @@ fn validate_resource_barrier_layout(
     }
     match d3d12_barrier_layout_to_gantry(layout) {
         Some(state) => Ok(state),
-        // Documented D3D12_BARRIER_LAYOUT_RESOLVE_SOURCE (9) through VIDEO_QUEUE_COMMON (30).
-        None if matches!(layout, 9..=30) => Err(E_NOTIMPL),
+        // Documented D3D12_BARRIER_LAYOUT_SHADING_RATE_SOURCE (11) through VIDEO_QUEUE_COMMON (30).
+        None if matches!(layout, 11..=30) => Err(E_NOTIMPL),
         None => Err(E_INVALIDARG),
     }
 }

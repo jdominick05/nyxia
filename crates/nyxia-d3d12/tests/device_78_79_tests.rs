@@ -1377,7 +1377,15 @@ fn sampler_desc2_layout_flags_and_conversion() {
         d3d12_barrier_layout_to_gantry(D3D12_BARRIER_LAYOUT_COPY_DEST),
         Some(ResourceState::CopyDest)
     );
-    for unsupported in 9..=30u32 {
+    assert_eq!(
+        d3d12_barrier_layout_to_gantry(D3D12_BARRIER_LAYOUT_RESOLVE_SOURCE),
+        Some(ResourceState::CopySource)
+    );
+    assert_eq!(
+        d3d12_barrier_layout_to_gantry(D3D12_BARRIER_LAYOUT_RESOLVE_DEST),
+        Some(ResourceState::CopyDest)
+    );
+    for unsupported in 11..=30u32 {
         assert_eq!(d3d12_barrier_layout_to_gantry(unsupported), None);
     }
     assert_eq!(d3d12_barrier_layout_to_gantry(0x1234), None);
@@ -1950,8 +1958,6 @@ fn create_reserved_resource2_validation_errors_and_output_contract() {
             assert!(out.is_null());
         }
         for unsupported_layout in [
-            D3D12_BARRIER_LAYOUT_RESOLVE_SOURCE,
-            D3D12_BARRIER_LAYOUT_RESOLVE_DEST,
             D3D12_BARRIER_LAYOUT_SHADING_RATE_SOURCE,
             D3D12_BARRIER_LAYOUT_VIDEO_QUEUE_COMMON,
         ] {
