@@ -880,3 +880,192 @@ fn pre_bitcode_xbch_rejects_stream_crossing_nobc_boundary_and_short_offset() {
         ))
     ));
 }
+
+const S_INST_PREFETCH_3: u32 = 0xBFA0_0003;
+const S_MOV_B32_M0_S10: u32 = 0xBEFC_030A; // s_mov_b32 m0, s10
+
+const fn vop2(op: u32, vdst: u32, vsrc1: u32, src0: u32) -> u32 {
+    (op << 25) | (vdst << 17) | (vsrc1 << 9) | src0
+}
+
+fn fssm_code_preamble(header: [u32; 4]) -> [u32; 10] {
+    [
+        header[0],
+        header[1],
+        header[2],
+        header[3],
+        0xD580_0001,
+        0x0000_0000,
+        0x0000_0000,
+        0xD580_0002,
+        0x0000_0000,
+        0x0000_0000,
+    ]
+}
+
+fn build_pre_bitcode_dxil_with_preamble(
+    stage_kind: u16,
+    header: [u32; 4],
+    isa_words: &[u32],
+) -> Vec<u8> {
+    let mut words = fssm_code_preamble(header).to_vec();
+    words.extend_from_slice(isa_words);
+    build_pre_bitcode_dxil_with_fssm(stage_kind, &words, b"XDAT\x00\x00\x00\x00")
+}
+
+#[test]
+fn fssm_code_preamble_is_stripped_while_preserving_header_offsets() {
+    let isa = [S_INST_PREFETCH_3, S_ENDPGM, S_CODE_END];
+    let gfx_dxil = build_pre_bitcode_dxil_with_preamble(0, [0, 0, 0, 0], &isa);
+    let gfx = unpack_nobc_fssm(&gfx_dxil).expect("unpack graphics FSSM with preamble");
+    assert_eq!(gfx.code_off, FSSM_MIN_HEADER_BYTES);
+    assert_eq!(gfx.code_size, (10 + isa.len()) * 4);
+    assert_eq!(gfx.code_end, FSSM_MIN_HEADER_BYTES + (10 + isa.len()) * 4);
+    assert_eq!(
+        gfx.isa,
+        words_to_bytes(&[S_INST_PREFETCH_3, S_ENDPGM]),
+        "graphics preamble and trailing s_code_end should be stripped"
+    );
+
+    let cs_dxil = build_pre_bitcode_dxil_with_preamble(5, [1, 1, 0, 0], &isa);
+    let cs = unpack_nobc_fssm(&cs_dxil).expect("unpack compute FSSM with preamble");
+    assert_eq!(cs.stage, Some(ShaderStage::Compute));
+    assert_eq!(cs.code_size, (10 + isa.len()) * 4);
+    assert_eq!(
+        cs.isa,
+        words_to_bytes(&[S_INST_PREFETCH_3, S_ENDPGM]),
+        "compute preamble and trailing s_code_end should be stripped"
+    );
+}
+
+#[test]
+fn preamble_fragment_prim_mask_interp_mov_and_compressed_mrt_compile_and_validate() {
+    let ps_isg = build_sig1_chunk(&[("TEXCOORD", 0, 0, 3, 0, 0xF)]);
+    let ps_osg = build_sig1_chunk(&[("SV_Target", 0, 0, 3, 0, 0xF)]);
+
+    // 1-channel v_interp_mov_f32 + v_cvt_pkrtz_f16_f32 + exp mrt0 compr done vm
+    let mut ps1 = vec![
+        S_INST_PREFETCH_3,
+        S_MOV_B32_M0_S10,
+        vintrp(2, 0, 0, 0, 2),   // v_interp_mov_f32 v0, p0, attr0.x
+        vop2(0x2F, 0, 0, 0x100), // v_cvt_pkrtz_f16_f32 v0, v0, v0
+    ];
+    ps1.extend_from_slice(&exp_inst(0, 0xF, 0, 0, 0, 0, true, true, true));
+    ps1.push(S_ENDPGM);
+    ps1.push(S_CODE_END);
+
+    let ps1_dxil = build_pre_bitcode_dxil_with_preamble(0, [0, 0, 0, 0], &ps1);
+    let ps1_dxbc =
+        build_dxbc_container(&[(b"ISG1", &ps_isg), (b"OSG1", &ps_osg), (b"DXIL", &ps1_dxil)]);
+    let ps1_container = parse_dxbc_container(&ps1_dxbc).expect("parse PS1 DXBC");
+    let ps1_spv =
+        compile_nobc_fssm_to_spirv(&ps1_container, &ps1_dxil, ShaderStage::Fragment, None)
+            .expect("compile 1-channel v_interp_mov_f32 PS");
+    assert_eq!(ps1_spv[0], SPIRV_MAGIC);
+    assert_eq!(validate_with_spirv_val(&ps1_spv), None, "PS1 spirv-val");
+
+    // 4-channel v_interp_mov_f32 (attr0.xyzw) + 2x v_cvt_pkrtz_f16_f32 + exp mrt0 compr done vm
+    let mut ps4 = vec![
+        S_INST_PREFETCH_3,
+        S_MOV_B32_M0_S10,
+        vintrp(2, 0, 0, 0, 2),       // v_interp_mov_f32 v0, p0, attr0.x
+        vintrp(2, 1, 0, 1, 2),       // v_interp_mov_f32 v1, p0, attr0.y
+        vintrp(2, 2, 0, 2, 2),       // v_interp_mov_f32 v2, p0, attr0.z
+        vintrp(2, 3, 0, 3, 2),       // v_interp_mov_f32 v3, p0, attr0.w
+        vop2(0x2F, 0, 1, 0x100),     // v_cvt_pkrtz_f16_f32 v0, v0, v1
+        vop2(0x2F, 1, 3, 0x100 + 2), // v_cvt_pkrtz_f16_f32 v1, v2, v3
+    ];
+    ps4.extend_from_slice(&exp_inst(0, 0xF, 0, 0, 1, 1, true, true, true));
+    ps4.push(S_ENDPGM);
+    ps4.push(S_CODE_END);
+
+    let ps4_dxil = build_pre_bitcode_dxil_with_preamble(0, [0, 0, 0, 0], &ps4);
+    let ps4_dxbc =
+        build_dxbc_container(&[(b"ISG1", &ps_isg), (b"OSG1", &ps_osg), (b"DXIL", &ps4_dxil)]);
+    let ps4_container = parse_dxbc_container(&ps4_dxbc).expect("parse PS4 DXBC");
+    let ps4_spv =
+        compile_nobc_fssm_to_spirv(&ps4_container, &ps4_dxil, ShaderStage::Fragment, None)
+            .expect("compile 4-channel v_interp_mov_f32 PS");
+    assert_eq!(ps4_spv[0], SPIRV_MAGIC);
+    assert_eq!(validate_with_spirv_val(&ps4_spv), None, "PS4 spirv-val");
+}
+
+#[test]
+fn prim_mask_m0_exception_fails_closed_when_reused_or_non_vintrp_or_non_fragment() {
+    let ps_isg = build_sig1_chunk(&[("TEXCOORD", 0, 0, 3, 0, 0x1)]);
+    let ps_osg = build_sig1_chunk(&[("SV_Target", 0, 0, 3, 0, 0xF)]);
+
+    // 1. s10 used in BOTH s_mov_b32 m0, s10 AND s_add_u32 -> MUST fail with user SGPR error.
+    let mut reused = vec![
+        S_INST_PREFETCH_3,
+        S_MOV_B32_M0_S10,
+        sop2(0, 11, 10, 0x81), // s_add_u32 s11, s10, 1
+        vintrp(2, 0, 0, 0, 2),
+        vop1(1, 0, 11), // v_mov_b32 v0, s11
+    ];
+    reused.extend_from_slice(&exp_inst(0, 0x1, 0, 0, 0, 0, false, true, false));
+    reused.push(S_ENDPGM);
+    let reused_dxil = build_pre_bitcode_dxil_with_preamble(0, [0, 0, 0, 0], &reused);
+    let reused_dxbc = build_dxbc_container(&[
+        (b"ISG1", &ps_isg),
+        (b"OSG1", &ps_osg),
+        (b"DXIL", &reused_dxil),
+    ]);
+    let reused_container = parse_dxbc_container(&reused_dxbc).unwrap();
+    let err =
+        compile_nobc_fssm_to_spirv(&reused_container, &reused_dxil, ShaderStage::Fragment, None)
+            .expect_err("reused s10 must fail closed");
+    assert!(
+        matches!(
+            err,
+            ShaderBridgeError::Unsupported("NOBC FSSM user SGPR binding layout unavailable")
+        ),
+        "unexpected error for reused s10: {err:?}"
+    );
+
+    // 2. s_mov_b32 m0, s10 followed by v_movrels_b32 reading m0 -> MUST fail closed.
+    let mut movrel = vec![
+        S_INST_PREFETCH_3,
+        S_MOV_B32_M0_S10,
+        vop1(1, 2, 0xF2),         // v_mov_b32 v2, 1.0
+        vop1(0x43, 4, 0x100 + 2), // v_movrels_b32 v4, v2 (reads m0)
+    ];
+    movrel.extend_from_slice(&exp_inst(0, 0x1, 4, 0, 0, 0, false, true, false));
+    movrel.push(S_ENDPGM);
+    let movrel_dxil = build_pre_bitcode_dxil_with_preamble(0, [0, 0, 0, 0], &movrel);
+    let movrel_dxbc = build_dxbc_container(&[(b"DXIL", &movrel_dxil)]);
+    let movrel_container = parse_dxbc_container(&movrel_dxbc).unwrap();
+    let err =
+        compile_nobc_fssm_to_spirv(&movrel_container, &movrel_dxil, ShaderStage::Fragment, None)
+            .expect_err("v_movrels_b32 reading m0 must fail closed");
+    assert!(
+        matches!(err, ShaderBridgeError::Unsupported(_)),
+        "unexpected error for v_movrels_b32 with m0: {err:?}"
+    );
+
+    // 3. Vertex shader with s_mov_b32 m0, s10 -> MUST still fail closed.
+    let vs_isg = build_sig1_chunk(&[("SV_VertexID", 0, 6, 1, 0, 0x1)]);
+    let vs_osg = build_sig1_chunk(&[("SV_Position", 0, 1, 3, 0, 0xF)]);
+    let mut vs_m0 = vec![
+        S_INST_PREFETCH_3,
+        S_MOV_B32_M0_S10,
+        vop1(1, 1, 0x80),
+        vop1(1, 2, 0xF0),
+        vop1(1, 3, 0xF2),
+    ];
+    vs_m0.extend_from_slice(&exp_inst(12, 0xF, 1, 2, 1, 3, false, true, false));
+    vs_m0.push(S_ENDPGM);
+    let vs_dxil = build_pre_bitcode_dxil_with_preamble(1, [0, 0, 0, 0], &vs_m0);
+    let vs_dxbc =
+        build_dxbc_container(&[(b"ISG1", &vs_isg), (b"OSG1", &vs_osg), (b"DXIL", &vs_dxil)]);
+    let vs_container = parse_dxbc_container(&vs_dxbc).unwrap();
+    let err = compile_nobc_fssm_to_spirv(&vs_container, &vs_dxil, ShaderStage::Vertex, None)
+        .expect_err("vertex shader with s_mov_b32 m0, s10 must fail closed");
+    assert!(
+        matches!(
+            err,
+            ShaderBridgeError::Unsupported("NOBC FSSM user SGPR binding layout unavailable")
+        ),
+        "unexpected error for VS s_mov_b32 m0, s10: {err:?}"
+    );
+}
