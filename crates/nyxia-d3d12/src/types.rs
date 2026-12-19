@@ -2259,6 +2259,156 @@ pub fn d3d12_sampler_desc2_to_gantry(desc: &D3D12_SAMPLER_DESC2) -> Option<Sampl
     Some(ex)
 }
 
+/// Xbox-origin extended sampler descriptor (`ID3D12Device` slot 61).
+///
+/// Covers offsets `0x00..0x54` (84 bytes, `#[repr(C)]`, alignment 4).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct D3D12_SAMPLER_DESC_X {
+    /// Reserved / flags (`+0x00`).
+    pub flags: u32,
+    /// Minification filter (`+0x04`: `0` = point, `1` = linear, `2`/`3` = aniso/other).
+    pub min_filter: u32,
+    /// Magnification filter (`+0x08`: `0` = point, `1` = linear, `2`/`3` = aniso/other).
+    pub mag_filter: u32,
+    /// Mip filter (`+0x0C`: `0` = point, `1` = linear, `2`/`3` = aniso/other).
+    pub mip_filter: u32,
+    /// Reduction mode (`+0x10`: `0` = standard, `1` = comparison, others sanitized).
+    pub reduction: u32,
+    /// Filter mode flags (`+0x14`).
+    pub filter_mode_flags: u32,
+    /// Texture address mode U (`+0x18`: `1` = Wrap, `2` = Mirror, `3` = Clamp, `4` = Border, `5` = MirrorOnce).
+    pub address_u: u32,
+    /// Texture address mode V (`+0x1C`).
+    pub address_v: u32,
+    /// Texture address mode W (`+0x20`).
+    pub address_w: u32,
+    /// Minimum LOD (`+0x24`).
+    pub min_lod: f32,
+    /// Maximum LOD (`+0x28`).
+    pub max_lod: f32,
+    /// Reserved / padding (`+0x2C`).
+    pub reserved0: u32,
+    /// Mip LOD bias (`+0x30`).
+    pub mip_lod_bias: f32,
+    /// Maximum anisotropy (`+0x34`, clamped to `1..=16` when anisotropic).
+    pub max_anisotropy: u32,
+    /// Reserved / padding (`+0x38..+0x40`).
+    pub reserved1: [u32; 2],
+    /// Comparison function (`+0x40`: `1..=8`).
+    pub comparison_func: u32,
+    /// Border color RGBA (`+0x44`).
+    pub border_color: [f32; 4],
+}
+
+impl Default for D3D12_SAMPLER_DESC_X {
+    fn default() -> Self {
+        Self {
+            flags: 0,
+            min_filter: 1,
+            mag_filter: 1,
+            mip_filter: 1,
+            reduction: 0,
+            filter_mode_flags: 0,
+            address_u: 1,
+            address_v: 1,
+            address_w: 1,
+            min_lod: 0.0,
+            max_lod: f32::MAX,
+            reserved0: 0,
+            mip_lod_bias: 0.0,
+            max_anisotropy: 1,
+            reserved1: [0, 0],
+            comparison_func: 8,
+            border_color: [0.0, 0.0, 0.0, 0.0],
+        }
+    }
+}
+
+/// Convert an Xbox-origin [`D3D12_SAMPLER_DESC_X`] into a Gantry [`SamplerDesc`].
+///
+/// Unknown enum values are sanitized to safe defaults (`Filter::Linear`, `AddressMode::Clamp`,
+/// `CompareOp::Never`). Anisotropy is enabled when any filter stage encodes `2` or `3` and is
+/// clamped to `1..=16`; non-anisotropic filters normalize `max_anisotropy` to `1`. Non-finite
+/// LOD bias/bounds and inverted or negative LOD ranges are sanitized to finite ordered values.
+#[must_use]
+pub fn d3d12_sampler_x_to_gantry(desc: &D3D12_SAMPLER_DESC_X) -> SamplerDesc {
+    let min_linear = desc.min_filter != 0;
+    let mag_linear = desc.mag_filter != 0;
+    let mip_linear = desc.mip_filter != 0;
+    let filter = if min_linear || mag_linear {
+        Filter::Linear
+    } else {
+        Filter::Nearest
+    };
+    let mip_filter = if mip_linear {
+        Filter::Linear
+    } else {
+        Filter::Nearest
+    };
+    let is_aniso = matches!(desc.min_filter, 2 | 3)
+        || matches!(desc.mag_filter, 2 | 3)
+        || matches!(desc.mip_filter, 2 | 3);
+    let max_anisotropy = if is_aniso {
+        desc.max_anisotropy.clamp(1, 16)
+    } else {
+        1
+    };
+    let map_address = |v: u32| -> AddressMode {
+        match v {
+            1 => AddressMode::Wrap,
+            2 => AddressMode::Mirror,
+            3 => AddressMode::Clamp,
+            4 => AddressMode::Border,
+            5 => AddressMode::MirrorOnce,
+            _ => AddressMode::Clamp,
+        }
+    };
+    let compare = if desc.reduction == 1 {
+        Some(match desc.comparison_func {
+            1..=8 => d3d12_compare_op(desc.comparison_func),
+            _ => CompareOp::Never,
+        })
+    } else {
+        None
+    };
+    let border_color = if desc.border_color == [1.0, 1.0, 1.0, 1.0] {
+        BorderColor::OpaqueWhite
+    } else if desc.border_color == [0.0, 0.0, 0.0, 1.0] {
+        BorderColor::OpaqueBlack
+    } else {
+        BorderColor::TransparentBlack
+    };
+    let mip_lod_bias = if desc.mip_lod_bias.is_finite() {
+        desc.mip_lod_bias
+    } else {
+        0.0
+    };
+    let min_lod = if desc.min_lod.is_finite() && desc.min_lod >= 0.0 {
+        desc.min_lod
+    } else {
+        0.0
+    };
+    let max_lod = if desc.max_lod.is_finite() {
+        desc.max_lod.max(min_lod)
+    } else {
+        f32::MAX
+    };
+    SamplerDesc {
+        filter,
+        mip_filter,
+        address_u: map_address(desc.address_u),
+        address_v: map_address(desc.address_v),
+        address_w: map_address(desc.address_w),
+        mip_lod_bias,
+        max_anisotropy,
+        compare,
+        min_lod,
+        max_lod,
+        border_color,
+    }
+}
+
 /// Convert D3D12 sampler filter / address mode defaults into Gantry [`SamplerDesc`].
 pub const fn default_sampler_desc() -> SamplerDesc {
     SamplerDesc {

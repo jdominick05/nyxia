@@ -89,7 +89,8 @@ use crate::trace::{
     trace_device_slot, trace_open_existing_heap_from_address, trace_pso_diag,
     trace_xbox_create_command_list, trace_xbox_create_command_queue,
     trace_xbox_create_committed_resource3, trace_xbox_create_compute_pipeline_state_x,
-    trace_xbox_create_placed_resource_x, trace_xbox_schedule_frame_event_x,
+    trace_xbox_create_placed_resource_x, trace_xbox_create_sampler_x,
+    trace_xbox_map_virtual_memory_x, trace_xbox_schedule_frame_event_x,
     trace_xbox_set_frame_interval_x,
 };
 use crate::types::{
@@ -175,9 +176,10 @@ use crate::types::{
     D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE,
     D3D12_RESOURCE_FLAG_VIDEO_DECODE_REFERENCE_ONLY,
     D3D12_RESOURCE_FLAG_VIDEO_ENCODE_REFERENCE_ONLY, D3D12_RESOURCE_FLAGS, D3D12_RESOURCE_STATES,
-    D3D12_RT_FORMAT_ARRAY, D3D12_SAMPLER_DESC, D3D12_SAMPLER_DESC2, D3D12_SHADER_BYTECODE,
-    D3D12_SHADER_CACHE_FLAG_DRIVER_VERSIONED, D3D12_SHADER_CACHE_FLAG_USE_WORKING_DIR,
-    D3D12_SHADER_CACHE_MODE_DISK, D3D12_SHADER_CACHE_MODE_MEMORY, D3D12_SHADER_CACHE_SESSION_DESC,
+    D3D12_RT_FORMAT_ARRAY, D3D12_SAMPLER_DESC, D3D12_SAMPLER_DESC_X, D3D12_SAMPLER_DESC2,
+    D3D12_SHADER_BYTECODE, D3D12_SHADER_CACHE_FLAG_DRIVER_VERSIONED,
+    D3D12_SHADER_CACHE_FLAG_USE_WORKING_DIR, D3D12_SHADER_CACHE_MODE_DISK,
+    D3D12_SHADER_CACHE_MODE_MEMORY, D3D12_SHADER_CACHE_SESSION_DESC,
     D3D12_SHADER_CACHE_SUPPORT_SHADER_SESSION_DELETE, D3D12_SHADER_RESOURCE_VIEW_DESC,
     D3D12_TEXTURE_DATA_PITCH_ALIGNMENT, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT,
     D3D12_TEXTURE_LAYOUT_64KB_STANDARD_SWIZZLE, D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE,
@@ -193,9 +195,9 @@ use crate::types::{
     DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC, XBOX_CONSOLE_RESOURCE_FLAGS_MASK,
     d3d12_barrier_layout_to_gantry, d3d12_committed_resource_footprint, d3d12_depth_to_gantry,
     d3d12_guest_committed_resource_attributes, d3d12_raster_to_gantry, d3d12_rt_blend_to_gantry,
-    d3d12_sampler_desc2_to_gantry, d3d12_sampler_to_gantry, d3d12_state_to_gantry,
-    d3d12_topology_type_to_gantry, dxgi_format_block_info, dxgi_to_format, dxgi_to_vertex_format,
-    vertex_format_byte_size,
+    d3d12_sampler_desc2_to_gantry, d3d12_sampler_to_gantry, d3d12_sampler_x_to_gantry,
+    d3d12_state_to_gantry, d3d12_topology_type_to_gantry, dxgi_format_block_info, dxgi_to_format,
+    dxgi_to_vertex_format, vertex_format_byte_size,
 };
 
 /// Slot-73 `ID3D12Device` vtable entry for both device origins.
@@ -587,7 +589,8 @@ pub struct ID3D12DeviceVtbl {
     /// `ID3D12Device5::EnumerateMetaCommandParameters` (slot 60, `E_NOTIMPL` stub).
     pub enumerate_meta_command_parameters:
         unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> HRESULT,
-    /// `ID3D12Device5::CreateMetaCommand` (slot 61, `E_NOTIMPL` stub).
+    /// Slot 61: Windows-origin `ID3D12Device5::CreateMetaCommand` (`E_NOTIMPL` stub) /
+    /// Xbox-origin observed console `CreateSamplerX`.
     pub create_meta_command: unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> HRESULT,
     /// Slot 62: Windows-origin `ID3D12Device5::CreateStateObject` (`E_NOTIMPL` stub) /
     /// Xbox-origin observed console `CreateComputePipelineStateX` (ABI-widened word signature).
@@ -662,7 +665,8 @@ pub struct ID3D12DeviceVtbl {
     /// `ID3D12Device9::CreateShaderCacheSession` (slot 73, Windows origin) /
     /// observed console command-list extension (slot 73, Xbox origin).
     pub create_shader_cache_session: ID3D12DeviceSlot73Fn,
-    /// `ID3D12Device9::ShaderCacheControl` (slot 74, `E_NOTIMPL` stub).
+    /// Slot 74: Windows-origin `ID3D12Device9::ShaderCacheControl` (`E_NOTIMPL` stub) /
+    /// Xbox-origin virtual memory GPU page mapping extension.
     pub shader_cache_control: unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> HRESULT,
     /// `ID3D12Device9::CreateCommandQueue1` (slot 75, `E_NOTIMPL` stub).
     pub create_command_queue1:
@@ -713,6 +717,17 @@ pub enum DeviceOrigin {
     Xbox,
 }
 
+/// Recorded Xbox-origin slot-74 virtual memory GPU page mapping.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct XboxVirtualMemoryMapping {
+    /// Guest virtual base address passed to slot 74.
+    pub va: u64,
+    /// Number of 64 KiB pages requested.
+    pub num_pages: u32,
+    /// Mapped byte length (`u64::from(num_pages) * 65536`).
+    pub byte_len: u64,
+}
+
 /// Inner state of `ID3D12Device`.
 pub struct DeviceState {
     /// Backing Gantry `HostGpu`.
@@ -731,7 +746,7 @@ pub struct DeviceState {
     pub virtual_allocation_query: Option<crate::exports::VirtualAllocationQueryCallback>,
     /// Optional guest allocator for committed-resource creation (slots 27 and 127).
     pub resource_allocator: Option<Arc<dyn GuestResourceAllocator>>,
-    /// Origin of this device; selects Windows vs Xbox slot-48/73/78/79 semantics.
+    /// Origin of this device; selects Windows vs Xbox slot-48/61/73/74/78/79 semantics.
     pub device_origin: DeviceOrigin,
     /// Last Xbox-origin slot-78 `SetFrameIntervalX` period in microseconds (`0` before first call).
     pub xbox_frame_interval_us: AtomicU32,
@@ -739,6 +754,8 @@ pub struct DeviceState {
     pub xbox_frame_latency: AtomicU32,
     /// Accepted Xbox-origin slot-79 `ScheduleFrameEventX` calls recorded on this device.
     pub xbox_frame_event_count: AtomicU32,
+    /// Virtual memory ranges registered via Xbox-origin slot 74.
+    pub xbox_virtual_mappings: Mutex<Vec<XboxVirtualMemoryMapping>>,
     /// Exact heap address of this COM object as registered in the live-device registry.
     ///
     /// Kept private so registration cannot be bypassed by external literal construction.
@@ -776,7 +793,7 @@ impl ComImpl for DeviceState {
 pub type ID3D12Device = ComObject<ID3D12DeviceVtbl, DeviceState>;
 
 macro_rules! device_vtbl {
-    ($slot48:ident, $slot62:ident, $slot73:ident, $slot78:ident, $slot79:ident, $discovery:expr) => {
+    ($slot48:ident, $slot61:ident, $slot62:ident, $slot73:ident, $slot74:ident, $slot78:ident, $slot79:ident, $discovery:expr) => {
         ID3D12DeviceVtbl {
             unknown: unknown_vtbl::<ID3D12DeviceVtbl, DeviceState>(),
             get_private_data: stub_get_private_data,
@@ -837,7 +854,7 @@ macro_rules! device_vtbl {
             remove_device: dev_remove_device,
             enumerate_meta_commands: dev_enumerate_meta_commands,
             enumerate_meta_command_parameters: dev_enumerate_meta_command_parameters,
-            create_meta_command: dev_create_meta_command,
+            create_meta_command: $slot61,
             create_state_object: $slot62,
             get_raytracing_acceleration_structure_prebuild_info:
                 dev_get_raytracing_acceleration_structure_prebuild_info,
@@ -852,7 +869,7 @@ macro_rules! device_vtbl {
                 dev_create_sampler_feedback_unordered_access_view,
             get_copyable_footprints1: dev_get_copyable_footprints1,
             create_shader_cache_session: $slot73,
-            shader_cache_control: dev_shader_cache_control,
+            shader_cache_control: $slot74,
             create_command_queue1: dev_create_command_queue1,
             create_committed_resource3: dev_create_committed_resource3,
             create_placed_resource2: dev_create_placed_resource2,
@@ -865,16 +882,20 @@ macro_rules! device_vtbl {
 
 static DEVICE_VTBL: ID3D12DeviceVtbl = device_vtbl!(
     dev_open_existing_heap_from_address,
+    dev_create_meta_command,
     dev_create_state_object,
     dev_create_shader_cache_session,
+    dev_shader_cache_control,
     dev_create_reserved_resource2,
     dev_create_sampler2,
     crate::xbox_device::discovery_vtbl()
 );
 static XBOX_DEVICE_VTBL: ID3D12DeviceVtbl = device_vtbl!(
     dev_xbox_create_command_queue_x,
+    dev_xbox_create_sampler_x,
     dev_xbox_create_compute_pipeline_state_x,
     dev_xbox_create_command_list_x,
+    dev_xbox_map_virtual_memory_x,
     dev_xbox_set_frame_interval_x,
     dev_xbox_schedule_frame_event_x,
     crate::xbox_device::discovery_vtbl_xbox()
@@ -943,6 +964,7 @@ pub(crate) fn create_device_with_callbacks_and_origin(
             xbox_frame_interval_us: AtomicU32::new(0),
             xbox_frame_latency: AtomicU32::new(0),
             xbox_frame_event_count: AtomicU32::new(0),
+            xbox_virtual_mappings: Mutex::new(Vec::new()),
             com_this: AtomicUsize::new(0),
         },
     );
@@ -5971,6 +5993,168 @@ unsafe fn xbox_schedule_frame_event_x_inner(
         .xbox_frame_event_count
         .fetch_add(1, Ordering::Relaxed);
     S_OK
+}
+
+/// Page size in bytes assumed by Xbox-origin slot-74 virtual memory mappings (`64 KiB`).
+const XBOX_VIRTUAL_PAGE_SIZE: u64 = 65_536;
+
+/// Console-origin slot-74 virtual memory GPU page mapping (`MapVirtualMemoryX`).
+///
+/// Observed Win64 call shape: `rcx = this`, `rdx = virtual_address`,
+/// `r8d = num_pages`, `r9 = p_out` (`*mut u64`); returns `HRESULT`.
+unsafe extern "win64" fn dev_xbox_map_virtual_memory_x(
+    this: *mut c_void,
+    a1: usize,
+    a2: usize,
+    a3: usize,
+) -> HRESULT {
+    let va = a1 as u64;
+    let num_pages = a2 as u32;
+    let p_out = a3 as *mut u64;
+    let mut byte_len = 0u64;
+    let mut out_va = 0u64;
+    // SAFETY: Validation of `this` and `p_out` happens inside the inner helper.
+    let hr = unsafe {
+        xbox_map_virtual_memory_x_inner(
+            this,
+            a1 as *const c_void,
+            num_pages,
+            p_out,
+            &mut byte_len,
+            &mut out_va,
+        )
+    };
+    trace_xbox_map_virtual_memory_x(this, va, num_pages, byte_len, out_va, hr);
+    hr
+}
+
+unsafe fn xbox_map_virtual_memory_x_inner(
+    this: *mut c_void,
+    virtual_address: *const c_void,
+    num_pages: u32,
+    p_out: *mut u64,
+    out_byte_len: &mut u64,
+    out_va: &mut u64,
+) -> HRESULT {
+    trace_device_slot(74, "MapVirtualMemoryX", this);
+    if p_out.is_null() {
+        return E_POINTER;
+    }
+    if !(p_out as usize).is_multiple_of(align_of::<u64>()) {
+        return E_INVALIDARG;
+    }
+    // SAFETY: `p_out` was checked non-null and 8-byte aligned; zeroed before validation failures.
+    unsafe { *p_out = 0 };
+    if !is_active_device(this) {
+        return E_INVALIDARG;
+    }
+    // SAFETY: `is_active_device(this)` confirmed a live registered `ID3D12Device` pointer.
+    let Some(dev) = (unsafe { ID3D12Device::from_raw(this) }) else {
+        return E_INVALIDARG;
+    };
+    if dev.state.device_origin != DeviceOrigin::Xbox {
+        return E_INVALIDARG;
+    }
+    if virtual_address.is_null() || num_pages == 0 {
+        return E_INVALIDARG;
+    }
+    let Some(byte_len) = u64::from(num_pages).checked_mul(XBOX_VIRTUAL_PAGE_SIZE) else {
+        return E_INVALIDARG;
+    };
+    let va = virtual_address as u64;
+    let mut mappings = dev
+        .state
+        .xbox_virtual_mappings
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    mappings.push(XboxVirtualMemoryMapping {
+        va,
+        num_pages,
+        byte_len,
+    });
+    // SAFETY: `p_out` was checked non-null and 8-byte aligned.
+    unsafe { *p_out = va };
+    *out_byte_len = byte_len;
+    *out_va = va;
+    S_OK
+}
+
+struct XboxCreateSamplerXTrace {
+    desc: Option<D3D12_SAMPLER_DESC_X>,
+    status: &'static str,
+}
+
+/// Console-origin slot-61 extended sampler descriptor creation (`CreateSamplerX`).
+///
+/// Observed Win64 call shape: `rcx = this`, `rdx = p_desc` (`*const D3D12_SAMPLER_DESC_X`),
+/// `r8 = dest_descriptor` (8-byte `D3D12_CPU_DESCRIPTOR_HANDLE` value); trailing register word
+/// is unread. Returns `S_OK` on success (zero in `rax` for void-like callers) or `E_INVALIDARG`
+/// / `E_FAIL` on invalid arguments or write failure.
+unsafe extern "win64" fn dev_xbox_create_sampler_x(
+    this: *mut c_void,
+    a1: usize,
+    a2: usize,
+    _a3: usize,
+) -> HRESULT {
+    let dest = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: a2 };
+    let mut trace = XboxCreateSamplerXTrace {
+        desc: None,
+        status: "skipped-invalid-device",
+    };
+    // SAFETY: Validation of `this`, `dest`, and `p_desc` happens inside the inner helper.
+    let hr = unsafe {
+        xbox_create_sampler_x_inner(this, a1 as *const D3D12_SAMPLER_DESC_X, dest, &mut trace)
+    };
+    trace_xbox_create_sampler_x(this, trace.desc.as_ref(), dest, trace.status, hr);
+    hr
+}
+
+unsafe fn xbox_create_sampler_x_inner(
+    this: *mut c_void,
+    p_desc: *const D3D12_SAMPLER_DESC_X,
+    dest: D3D12_CPU_DESCRIPTOR_HANDLE,
+    trace: &mut XboxCreateSamplerXTrace,
+) -> HRESULT {
+    trace_device_slot(61, "CreateSamplerX", this);
+    if !is_active_device(this) {
+        trace.status = "skipped-invalid-device";
+        return E_INVALIDARG;
+    }
+    // SAFETY: `is_active_device(this)` confirmed a live registered `ID3D12Device` pointer.
+    let Some(dev) = (unsafe { ID3D12Device::from_raw(this) }) else {
+        trace.status = "skipped-invalid-device";
+        return E_INVALIDARG;
+    };
+    if dev.state.device_origin != DeviceOrigin::Xbox {
+        trace.status = "skipped-wrong-origin";
+        return E_INVALIDARG;
+    }
+    if p_desc.is_null() {
+        trace.status = "skipped-null-desc";
+        return E_INVALIDARG;
+    }
+    let Some(resolved) =
+        resolve_descriptor_destination(dev, dest, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER)
+    else {
+        trace.status = "skipped-invalid-handle";
+        return E_INVALIDARG;
+    };
+    // SAFETY: `p_desc` was checked non-null; copied once with an unaligned 84-byte read.
+    let desc = unsafe { std::ptr::read_unaligned(p_desc) };
+    trace.desc = Some(desc);
+    let sampler = d3d12_sampler_x_to_gantry(&desc);
+    if write_shader_descriptor(
+        &*dev.state.host,
+        &resolved.entry,
+        resolved.slot,
+        Descriptor::Sampler(sampler),
+    ) {
+        trace.status = "written";
+        S_OK
+    } else {
+        trace.status = "host-write-failed";
+        E_FAIL
+    }
 }
 
 struct XboxCreatePlacedResourceXTrace {

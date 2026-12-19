@@ -1594,11 +1594,12 @@ fn check_feature_support_shader_cache_and_remaining_slot74_stub() {
     let raw_vtbl = raw_dev_vtbl(dev_ptr);
     type HrSlotFn = unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> HRESULT;
     let slot74: HrSlotFn = unsafe { transmute(*raw_vtbl.add(74)) };
+    // Xbox-origin slot 74 now maps virtual memory ranges instead of stubbing `ShaderCacheControl`.
     assert_eq!(
         unsafe { slot74(dev_ptr, usize::MAX, usize::MAX - 1, 0x7FFF_FFFF_FFFF_FFFF) },
-        E_NOTIMPL
+        E_INVALIDARG
     );
-    assert_eq!(unsafe { slot74(std::ptr::null_mut(), 0, 0, 0) }, E_NOTIMPL);
+    assert_eq!(unsafe { slot74(std::ptr::null_mut(), 0, 0, 0) }, E_POINTER);
     assert_eq!(unsafe { com_release(dev_ptr) }, 0);
 }
 

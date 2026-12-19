@@ -31,8 +31,8 @@ use crate::types::{
     D3D12_BARRIER_LAYOUT, D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_QUEUE_DESC,
     D3D12_COMMAND_SIGNATURE_DESC, D3D12_COMPUTE_PIPELINE_STATE_DESC, D3D12_CPU_DESCRIPTOR_HANDLE,
     D3D12_DESCRIPTOR_HEAP_DESC, D3D12_GPU_DESCRIPTOR_HANDLE, D3D12_HEAP_DESC, D3D12_HEAP_FLAGS,
-    D3D12_HEAP_PROPERTIES, D3D12_QUERY_HEAP_DESC, D3D12_RESOURCE_DESC, D3D12_SAMPLER_DESC2,
-    D3D12_SHADER_CACHE_SESSION_DESC,
+    D3D12_HEAP_PROPERTIES, D3D12_QUERY_HEAP_DESC, D3D12_RESOURCE_DESC, D3D12_SAMPLER_DESC_X,
+    D3D12_SAMPLER_DESC2, D3D12_SHADER_CACHE_SESSION_DESC,
 };
 
 /// Number of public `ID3D12Device11` vtable slots (0..=79).
@@ -837,6 +837,100 @@ pub fn trace_xbox_schedule_frame_event_x(
     eprintln!(
         "{}",
         format_xbox_schedule_frame_event_x_trace(this, event, delay_us, handle_present, flags, hr)
+    );
+}
+
+/// Format one Xbox-origin slot-74 virtual memory mapping trace line.
+#[must_use]
+pub fn format_xbox_map_virtual_memory_x_trace(
+    this: *mut c_void,
+    va: u64,
+    num_pages: u32,
+    byte_len: u64,
+    out_va: u64,
+    hr: HRESULT,
+) -> String {
+    format!(
+        "[nyxia-d3d12] MapVirtualMemoryX(slot=74, this={this:p}, va={va:#x}, numPages={num_pages}, bytes={byte_len}, out={out_va:#x}) -> hr={}",
+        format_hr(hr)
+    )
+}
+
+/// Emit one Xbox-origin slot-74 virtual memory mapping trace line (capped at 64 per process).
+///
+/// The disabled path returns before formatting, touching atomics, or allocating.
+pub fn trace_xbox_map_virtual_memory_x(
+    this: *mut c_void,
+    va: u64,
+    num_pages: u32,
+    byte_len: u64,
+    out_va: u64,
+    hr: HRESULT,
+) {
+    if !d3d12_trace_enabled() {
+        return;
+    }
+    static EMITTED: AtomicU32 = AtomicU32::new(0);
+    if EMITTED.fetch_add(1, Ordering::Relaxed) >= 64 {
+        return;
+    }
+    eprintln!(
+        "{}",
+        format_xbox_map_virtual_memory_x_trace(this, va, num_pages, byte_len, out_va, hr)
+    );
+}
+
+/// Format one Xbox-origin slot-61 `CreateSamplerX` trace line.
+#[must_use]
+pub fn format_xbox_create_sampler_x_trace(
+    this: *mut c_void,
+    desc: Option<&D3D12_SAMPLER_DESC_X>,
+    dest: D3D12_CPU_DESCRIPTOR_HANDLE,
+    status: &str,
+    hr: HRESULT,
+) -> String {
+    match desc {
+        Some(d) => format!(
+            "[nyxia-d3d12] CreateSamplerX(slot=61, this={this:p}, dest={:#x}, filter=({},{},{}), reduction={}, addr=({},{},{}), aniso={}, status={status}) -> hr={}",
+            dest.ptr,
+            d.min_filter,
+            d.mag_filter,
+            d.mip_filter,
+            d.reduction,
+            d.address_u,
+            d.address_v,
+            d.address_w,
+            d.max_anisotropy,
+            format_hr(hr)
+        ),
+        None => format!(
+            "[nyxia-d3d12] CreateSamplerX(slot=61, this={this:p}, dest={:#x}, desc=none, status={status}) -> hr={}",
+            dest.ptr,
+            format_hr(hr)
+        ),
+    }
+}
+
+/// Emit one Xbox-origin slot-61 `CreateSamplerX` trace line (capped at 64 per process).
+///
+/// The disabled path returns before formatting, touching atomics, or allocating.
+pub fn trace_xbox_create_sampler_x(
+    this: *mut c_void,
+    desc: Option<&D3D12_SAMPLER_DESC_X>,
+    dest: D3D12_CPU_DESCRIPTOR_HANDLE,
+    status: &str,
+    hr: HRESULT,
+) {
+    if !d3d12_trace_enabled() {
+        return;
+    }
+    static EMITTED: AtomicU32 = AtomicU32::new(0);
+    if EMITTED.fetch_add(1, Ordering::Relaxed) >= 64 {
+        return;
+    }
+    eprintln!(
+        "{}",
+        format_xbox_create_sampler_x_trace(this, desc, dest, status, hr)
     );
 }
 
