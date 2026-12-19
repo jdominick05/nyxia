@@ -19,6 +19,7 @@ mod device_stubs;
 pub mod dxbc;
 pub mod dxgi;
 pub mod dxil;
+mod dxil_cfg;
 mod dxil_console_alu;
 mod dxil_console_mem;
 mod dxil_ops;

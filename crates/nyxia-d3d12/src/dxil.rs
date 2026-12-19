@@ -835,6 +835,7 @@ pub(crate) enum AuditTermKind {
     IndirectBr,
     Invoke,
     Resume,
+    Switch,
 }
 
 #[derive(Clone, Debug)]
@@ -926,7 +927,12 @@ pub(crate) enum LlvmInst {
         false_bb: usize,
     },
     Unreachable,
-    UnsupportedSwitch,
+    Switch {
+        cond: usize,
+        cond_ty: usize,
+        default_bb: usize,
+        cases: Vec<(u64, usize)>,
+    },
     UnsupportedTerminator(AuditTermKind),
     AuditPlaceholder {
         res_id: Option<usize>,
@@ -2381,8 +2387,136 @@ fn parse_dxil_bitcode_inner(
                             }
                             FUNC_CODE_INST_SWITCH => {
                                 require_func(&mut active_func)?;
-                                if let Some(f) = active_func.as_mut() {
-                                    f.push_inst(LlvmInst::UnsupportedSwitch, true);
+                                let decode_res: Result<LlvmInst, ShaderBridgeError> = (|| {
+                                    // Historical SWITCH_INST_MAGIC case-range header (0x4B5 in bits 16..31).
+                                    if !ops.is_empty() && (ops[0] >> 16) == 0x4B5 {
+                                        return Err(ShaderBridgeError::UnsupportedDxil(
+                                            "switch case-range format is not supported in DXIL",
+                                        ));
+                                    }
+                                    if ops.len() < 3 || (ops.len() - 3) % 2 != 0 {
+                                        return Err(ShaderBridgeError::Malformed(
+                                            "truncated DXIL switch record",
+                                        ));
+                                    }
+                                    let cond_ty = ops[0] as usize;
+                                    let width = match types.get(cond_ty) {
+                                        Some(LlvmType::Integer(w)) if (1..=64).contains(w) => *w,
+                                        Some(_) => {
+                                            return Err(ShaderBridgeError::UnsupportedDxil(
+                                                "non-integer switch condition type in DXIL",
+                                            ));
+                                        }
+                                        None => {
+                                            return Err(ShaderBridgeError::Malformed(
+                                                "DXIL switch condition type out of bounds",
+                                            ));
+                                        }
+                                    };
+                                    let f_ref = active_func.as_ref().ok_or(
+                                        ShaderBridgeError::Malformed(
+                                            "DXIL instruction outside function block",
+                                        ),
+                                    )?;
+                                    let rel_cond = ops[1];
+                                    if rel_cond == 0 || rel_cond as usize > func_next_val {
+                                        return Err(ShaderBridgeError::Malformed(
+                                            "DXIL switch condition value out of bounds",
+                                        ));
+                                    }
+                                    let cond = decode_rel(rel_cond, func_next_val);
+                                    match f_ref.val_types.get(cond).and_then(|&t| types.get(t)) {
+                                        Some(LlvmType::Integer(cw)) if *cw == width => {}
+                                        Some(_) => {
+                                            return Err(ShaderBridgeError::Malformed(
+                                                "DXIL switch condition type mismatch",
+                                            ));
+                                        }
+                                        None => {
+                                            return Err(ShaderBridgeError::Malformed(
+                                                "DXIL switch condition value out of bounds",
+                                            ));
+                                        }
+                                    }
+                                    let default_bb = ops[2] as usize;
+                                    let num_cases = (ops.len() - 3) / 2;
+                                    if num_cases > crate::dxil_cfg::MAX_SWITCH_CASES {
+                                        return Err(ShaderBridgeError::UnsupportedDxil(
+                                            "switch case count exceeds limit in DXIL",
+                                        ));
+                                    }
+                                    let mask = if width == 64 {
+                                        u64::MAX
+                                    } else {
+                                        (1u64 << width) - 1
+                                    };
+                                    let mut cases = Vec::with_capacity(num_cases);
+                                    let mut seen_lits =
+                                        std::collections::HashSet::with_capacity(num_cases);
+                                    for k in 0..num_cases {
+                                        // ops[3 + 2*k] is an ABSOLUTE value ID (not relative).
+                                        let case_val_abs_id = ops[3 + 2 * k] as usize;
+                                        let case_bb = ops[3 + 2 * k + 1] as usize;
+                                        let c = f_ref
+                                            .consts
+                                            .get(&case_val_abs_id)
+                                            .or_else(|| global_consts.get(&case_val_abs_id))
+                                            .ok_or(ShaderBridgeError::Malformed(
+                                                "non-constant DXIL switch case value",
+                                            ))?;
+                                        let (c_ty, raw_bits) = match c {
+                                            LlvmConst::Int(ty, v) => (*ty, *v as u64),
+                                            LlvmConst::Null(ty) => (*ty, 0u64),
+                                            _ => {
+                                                return Err(ShaderBridgeError::Malformed(
+                                                    "invalid DXIL switch case constant",
+                                                ));
+                                            }
+                                        };
+                                        match types.get(c_ty) {
+                                            Some(LlvmType::Integer(cw)) if *cw == width => {}
+                                            _ => {
+                                                return Err(ShaderBridgeError::Malformed(
+                                                    "DXIL switch case type mismatch",
+                                                ));
+                                            }
+                                        }
+                                        let lit = raw_bits & mask;
+                                        if !seen_lits.insert(lit) {
+                                            return Err(ShaderBridgeError::Malformed(
+                                                "duplicate DXIL switch case literal",
+                                            ));
+                                        }
+                                        cases.push((lit, case_bb));
+                                    }
+                                    Ok(LlvmInst::Switch {
+                                        cond,
+                                        cond_ty,
+                                        default_bb,
+                                        cases,
+                                    })
+                                })(
+                                );
+                                match decode_res {
+                                    Ok(inst) => {
+                                        if let Some(f) = active_func.as_mut() {
+                                            f.push_inst(inst, true);
+                                        }
+                                    }
+                                    Err(e) => {
+                                        if audit.is_some() {
+                                            if let Some(f) = active_func.as_mut() {
+                                                f.push_inst(
+                                                    LlvmInst::UnsupportedTerminator(
+                                                        AuditTermKind::Switch,
+                                                    ),
+                                                    true,
+                                                );
+                                            }
+                                        } else {
+                                            return Err(e);
+                                        }
+                                    }
                                 }
                             }
                             FUNC_CODE_DEBUG_LOC | FUNC_CODE_DEBUG_LOC_AGAIN => {}
@@ -4398,7 +4532,7 @@ fn remap_helper_const(
     })
 }
 
-fn instruction_result_id(inst: &LlvmInst) -> Option<usize> {
+pub(crate) fn instruction_result_id(inst: &LlvmInst) -> Option<usize> {
     match inst {
         LlvmInst::BinOp { res_id, .. }
         | LlvmInst::Cast { res_id, .. }
@@ -4417,7 +4551,7 @@ fn instruction_result_id(inst: &LlvmInst) -> Option<usize> {
     }
 }
 
-fn substitute_value_in_inst(inst: &mut LlvmInst, from: usize, to: usize) {
+pub(crate) fn substitute_value_in_inst(inst: &mut LlvmInst, from: usize, to: usize) {
     let replace = |v: &mut usize| {
         if *v == from {
             *v = to;
@@ -4470,10 +4604,9 @@ fn substitute_value_in_inst(inst: &mut LlvmInst, from: usize, to: usize) {
         LlvmInst::Alloca { .. }
         | LlvmInst::Br { .. }
         | LlvmInst::Unreachable
-        | LlvmInst::UnsupportedSwitch
         | LlvmInst::UnsupportedTerminator(_)
         | LlvmInst::AuditPlaceholder { .. } => {}
-        LlvmInst::BrCond { cond, .. } => replace(cond),
+        LlvmInst::BrCond { cond, .. } | LlvmInst::Switch { cond, .. } => replace(cond),
         LlvmInst::Ret(opt) => {
             if let Some(v) = opt {
                 replace(v);
@@ -4595,7 +4728,7 @@ fn inline_entry_calls(module: &DxilModule) -> Result<LlvmFunction, ShaderBridgeE
                         | LlvmInst::BrCond { .. }
                         | LlvmInst::Ret(_)
                         | LlvmInst::Unreachable
-                        | LlvmInst::UnsupportedSwitch
+                        | LlvmInst::Switch { .. }
                         | LlvmInst::UnsupportedTerminator(_)
                 )
             )
@@ -4928,7 +5061,23 @@ fn inline_entry_calls(module: &DxilModule) -> Result<LlvmFunction, ShaderBridgeE
                         false_bb: remap_b(*false_bb)?,
                     }),
                     LlvmInst::Unreachable => cloned.push(LlvmInst::Unreachable),
-                    LlvmInst::UnsupportedSwitch => cloned.push(LlvmInst::UnsupportedSwitch),
+                    LlvmInst::Switch {
+                        cond,
+                        cond_ty,
+                        default_bb,
+                        cases,
+                    } => {
+                        let mut new_cases = Vec::with_capacity(cases.len());
+                        for &(lit, bb) in cases {
+                            new_cases.push((lit, remap_b(bb)?));
+                        }
+                        cloned.push(LlvmInst::Switch {
+                            cond: remap_v(*cond)?,
+                            cond_ty: *cond_ty,
+                            default_bb: remap_b(*default_bb)?,
+                            cases: new_cases,
+                        });
+                    }
                     LlvmInst::UnsupportedTerminator(k) => {
                         cloned.push(LlvmInst::UnsupportedTerminator(*k));
                     }
@@ -5022,9 +5171,10 @@ pub(crate) fn compile_dxil_to_spirv_with_container(
             "DXIL shader stage does not match pipeline stage",
         ));
     }
-    let module = parse_dxil_bitcode(header, bitcode)?;
-    let inlined = inline_entry_calls(&module)?;
-    emit_dxil_spirv(container, &module, &inlined, root_sig)
+    let mut module = parse_dxil_bitcode(header, bitcode)?;
+    let mut inlined = inline_entry_calls(&module)?;
+    let cfg_meta = crate::dxil_cfg::normalize_cfg(&mut module.types, &mut inlined)?;
+    emit_dxil_spirv(container, &module, &inlined, &cfg_meta, root_sig)
 }
 
 #[derive(Clone, Copy)]
@@ -5993,13 +6143,32 @@ impl DxilCfg {
             .any(|&node| node == NodeId::Real(bb))
     }
 
-    #[cfg(test)]
+    #[allow(dead_code)]
     fn analyze(blocks: &[Vec<LlvmInst>]) -> Result<Self, ShaderBridgeError> {
-        Self::analyze_with_cas_blocks(blocks, &[])
+        let empty = crate::dxil_cfg::NormalizedCfgMeta::default();
+        Self::analyze_with_meta_and_cas(blocks, &empty, &[])
     }
 
+    #[allow(dead_code)]
+    fn analyze_with_meta(
+        blocks: &[Vec<LlvmInst>],
+        meta: &crate::dxil_cfg::NormalizedCfgMeta,
+    ) -> Result<Self, ShaderBridgeError> {
+        Self::analyze_with_meta_and_cas(blocks, meta, &[])
+    }
+
+    #[allow(dead_code)]
     fn analyze_with_cas_blocks(
         blocks: &[Vec<LlvmInst>],
+        block_has_cas: &[bool],
+    ) -> Result<Self, ShaderBridgeError> {
+        let empty = crate::dxil_cfg::NormalizedCfgMeta::default();
+        Self::analyze_with_meta_and_cas(blocks, &empty, block_has_cas)
+    }
+
+    fn analyze_with_meta_and_cas(
+        blocks: &[Vec<LlvmInst>],
+        meta: &crate::dxil_cfg::NormalizedCfgMeta,
         block_has_cas: &[bool],
     ) -> Result<Self, ShaderBridgeError> {
         use std::cmp::Reverse;
@@ -6037,9 +6206,9 @@ impl DxilCfg {
                         succs[i].push(*false_bb);
                     }
                 }
-                Some(LlvmInst::UnsupportedSwitch) => {
-                    return Err(ShaderBridgeError::UnsupportedDxil(
-                        "switch control flow is not supported in DXIL",
+                Some(LlvmInst::Switch { .. }) => {
+                    return Err(ShaderBridgeError::Malformed(
+                        "unnormalized switch terminator reached DxilCfg::analyze",
                     ));
                 }
                 Some(LlvmInst::UnsupportedTerminator(_)) => {
@@ -6157,6 +6326,7 @@ impl DxilCfg {
             latches.sort_by_key(|&l| rpo_pos[l]);
         }
 
+        let mut core_loop_body: HashMap<usize, HashSet<usize>> = HashMap::new();
         let mut loop_body: HashMap<usize, HashSet<usize>> = HashMap::new();
         for (&h, latches) in &loop_latches {
             let mut body: HashSet<usize> = HashSet::new();
@@ -6171,6 +6341,14 @@ impl DxilCfg {
                 for &p in &preds[cur] {
                     if reachable[p] && body.insert(p) {
                         wl.push(p);
+                    }
+                }
+            }
+            core_loop_body.insert(h, body.clone());
+            if let Some(extras) = meta.extra_loop_body.get(&h) {
+                for &e in extras {
+                    if e < n && reachable[e] {
+                        body.insert(e);
                     }
                 }
             }
@@ -6221,11 +6399,9 @@ impl DxilCfg {
                 let m = fallback[h];
                 if m < n && !body.contains(&m) {
                     loop_exit.insert(h, m);
-                } else {
-                    return Err(ShaderBridgeError::UnsupportedDxil(
-                        "loop without structured exit in DXIL",
-                    ));
                 }
+                // Otherwise leave `loop_exit` absent: Pass 6 synthesizes an `OpUnreachable`
+                // `LoopMerge` for return-only / unreachable-only / infinite loops.
             } else {
                 return Err(ShaderBridgeError::UnsupportedDxil(
                     "loop without structured exit in DXIL",
@@ -6236,13 +6412,13 @@ impl DxilCfg {
         // Enforce single-level loop exit: an inner loop may not exit directly outside its
         // enclosing loop's body (e.g. direct multi-level break to an outer loop's merge block).
         for &h in &loop_headers_rpo {
-            if let Some(h_out) = enclosing_loop[h] {
-                let ex = loop_exit[&h];
-                if !loop_body[&h_out].contains(&ex) {
-                    return Err(ShaderBridgeError::UnsupportedDxil(
-                        "loop without structured exit in DXIL",
-                    ));
-                }
+            if let Some(h_out) = enclosing_loop[h]
+                && let Some(&ex) = loop_exit.get(&h)
+                && !loop_body[&h_out].contains(&ex)
+            {
+                return Err(ShaderBridgeError::UnsupportedDxil(
+                    "loop without structured exit in DXIL",
+                ));
             }
         }
 
@@ -6255,12 +6431,14 @@ impl DxilCfg {
         // Pass 5: Header split detection (Shape B) & initial synthetic continue blocks (Shape A1).
         let mut loop_hdr_split: HashSet<usize> = HashSet::new();
         for &h in &loop_headers_rpo {
-            let m = loop_exit[&h];
+            let m_opt = loop_exit.get(&h).copied();
             let cas_in_h = block_has_cas.get(h).copied().unwrap_or(false);
             match blocks[h].last() {
                 Some(LlvmInst::BrCond {
                     true_bb, false_bb, ..
-                }) if true_bb != false_bb && ((*true_bb != m && *false_bb != m) || cas_in_h) => {
+                }) if true_bb != false_bb
+                    && ((Some(*true_bb) != m_opt && Some(*false_bb) != m_opt) || cas_in_h) =>
+                {
                     loop_hdr_split.insert(h);
                 }
                 Some(LlvmInst::Br { .. }) if cas_in_h => {
@@ -6347,10 +6525,10 @@ impl DxilCfg {
         let arm_is_staying = |h: usize,
                               s: usize,
                               loop_cont_node: &HashMap<usize, NodeId>,
-                              loop_body: &HashMap<usize, HashSet<usize>>|
+                              core_loop_body: &HashMap<usize, HashSet<usize>>|
          -> bool {
             (s == h && matches!(loop_cont_node.get(&h), Some(NodeId::Synth(_))))
-                || loop_body[&h].contains(&s)
+                || core_loop_body[&h].contains(&s)
         };
 
         let emit_sel_merge_for_target =
@@ -6512,6 +6690,22 @@ impl DxilCfg {
                         edge_target.insert((u, ex), NodeId::Synth(mid));
                     }
                 }
+            } else if loop_latches.contains_key(&b) {
+                let body = &loop_body[&b];
+                let anchor = body
+                    .iter()
+                    .copied()
+                    .max_by_key(|&u| rpo_pos[u])
+                    .unwrap_or(b);
+                let mid = synth_blocks.len();
+                synth_blocks.push(SynthBlock {
+                    kind: SynthKind::LoopMerge,
+                    owner: b,
+                    anchor,
+                    ultimate_dest: usize::MAX,
+                    target: None,
+                });
+                loop_merge_node.insert(b, NodeId::Synth(mid));
             }
 
             // 2. If `b` needs `OpSelectionMerge`, resolve its merge target.
@@ -6535,14 +6729,14 @@ impl DxilCfg {
             } else {
                 enclosing_loop[b]
             };
-            let lmerge_opt = encl.map(|h| loop_exit[&h]);
+            let lmerge_opt = encl.and_then(|h| loop_exit.get(&h).copied());
             let lmerge_node_opt = encl.map(|h| loop_merge_node[&h]);
 
             // Priority 1: Global forward post-dominator (when not colliding with loop exit).
             let mut skip_p1 = false;
             if let Some(h) = encl {
-                let t_stay = arm_is_staying(h, t, &loop_cont_node, &loop_body);
-                let f_stay = arm_is_staying(h, f, &loop_cont_node, &loop_body);
+                let t_stay = arm_is_staying(h, t, &loop_cont_node, &core_loop_body);
+                let f_stay = arm_is_staying(h, f, &loop_cont_node, &core_loop_body);
                 if t_stay != f_stay || (!t_stay && !f_stay) {
                     skip_p1 = true;
                 }
@@ -6578,8 +6772,8 @@ impl DxilCfg {
 
             // Priority 2: Loop-scoped break/continue/local selection merge.
             if let Some(h) = encl {
-                let t_stay = arm_is_staying(h, t, &loop_cont_node, &loop_body);
-                let f_stay = arm_is_staying(h, f, &loop_cont_node, &loop_body);
+                let t_stay = arm_is_staying(h, t, &loop_cont_node, &core_loop_body);
+                let f_stay = arm_is_staying(h, f, &loop_cont_node, &core_loop_body);
                 if t_stay != f_stay {
                     // Case 2a: One break/exit arm, one continuing/staying arm.
                     let cont_arm = if t_stay { t } else { f };
@@ -6622,7 +6816,7 @@ impl DxilCfg {
                     continue;
                 } else {
                     // Case 2c: Both arms stay inside loop `h`.
-                    let body = &loop_body[&h];
+                    let body = &core_loop_body[&h];
                     let ipdom_h = loop_ipdom_cache.entry(h).or_insert_with(|| {
                         Self::compute_loop_ipdom(
                             n, h, body, &succs, &loop_exit, &reachable, &dom_tin, &dom_tout,
@@ -6752,7 +6946,91 @@ impl DxilCfg {
                 }
             }
 
-            // Priority 3: Outside any loop and no forward post-dominator (both arms terminate).
+            // Priority 3: Outside any loop and no forward post-dominator.
+            // Trap 4c: distinguish a private early-return arm (`preds.len() == 1`) from a
+            // shared terminating merge block (`preds.len() > 1` reached from the other arm).
+            let reaches_node = |start: usize, goal: usize| -> bool {
+                let mut seen = HashSet::new();
+                let mut st = vec![start];
+                while let Some(u) = st.pop() {
+                    if !seen.insert(u) {
+                        continue;
+                    }
+                    if u == goal {
+                        return true;
+                    }
+                    for &v in &succs[u] {
+                        st.push(v);
+                    }
+                }
+                false
+            };
+            let is_direct_term = |x: usize| -> bool {
+                matches!(
+                    blocks[x].last(),
+                    Some(LlvmInst::Ret(_) | LlvmInst::Unreachable)
+                )
+            };
+            let is_private_term = |x: usize| {
+                !claimed_real_merges.contains(&x) && preds[x].len() == 1 && is_direct_term(x)
+            };
+
+            // Case 3b: Shared terminating merge block reachable from the opposite arm.
+            let t_shared_merge = is_direct_term(t) && preds[t].len() > 1 && reaches_node(f, t);
+            let f_shared_merge = is_direct_term(f) && preds[f].len() > 1 && reaches_node(t, f);
+            if t_shared_merge != f_shared_merge {
+                let m_shared = if t_shared_merge { t } else { f };
+                emit_sel_merge_for_target(
+                    b,
+                    m_shared,
+                    encl,
+                    lmerge_node_opt,
+                    &rpo,
+                    &rpo_pos,
+                    &succs,
+                    &reachable,
+                    &dom_tin,
+                    &dom_tout,
+                    &loop_latches,
+                    &mut loop_cont_node,
+                    &mut claimed_real_merges,
+                    &mut synth_blocks,
+                    &mut edge_target,
+                    &mut sel_merge_node,
+                )?;
+                continue;
+            }
+
+            // Case 3a: One private terminating arm, one continuing arm.
+            let t_priv = is_private_term(t);
+            let f_priv = is_private_term(f);
+            if t_priv != f_priv {
+                let cont = if f_priv { t } else { f };
+                let cont_eff = edge_target[&(b, cont)];
+                let cont_is_clean = cont_eff == NodeId::Real(cont)
+                    && cont != b
+                    && Self::dominates_ts(&reachable, &dom_tin, &dom_tout, b, cont)
+                    && !claimed_real_merges.contains(&cont)
+                    && !Self::is_unredirected_cont(cont, &loop_cont_node)
+                    && !loop_latches.contains_key(&cont);
+                if cont_is_clean {
+                    claimed_real_merges.insert(cont);
+                    sel_merge_node.insert(b, NodeId::Real(cont));
+                } else {
+                    let sid = synth_blocks.len();
+                    synth_blocks.push(SynthBlock {
+                        kind: SynthKind::SelMerge,
+                        owner: b,
+                        anchor: b,
+                        ultimate_dest: cont,
+                        target: Some(cont_eff),
+                    });
+                    sel_merge_node.insert(b, NodeId::Synth(sid));
+                    edge_target.insert((b, cont), NodeId::Synth(sid));
+                }
+                continue;
+            }
+
             let sid = synth_blocks.len();
             synth_blocks.push(SynthBlock {
                 kind: SynthKind::SelMerge,
@@ -6801,6 +7079,7 @@ fn emit_dxil_spirv(
     container: &DxbcContainer<'_>,
     module: &DxilModule,
     func: &LlvmFunction,
+    cfg_meta: &crate::dxil_cfg::NormalizedCfgMeta,
     root_sig: Option<&NyrsRootSignature>,
 ) -> Result<Vec<u32>, ShaderBridgeError> {
     let mut b = SpvBuilder::new();
@@ -7579,7 +7858,7 @@ fn emit_dxil_spirv(
         .iter()
         .map(|blk| crate::dxil_console_mem::block_may_emit_cas_loop(module, func, blk))
         .collect();
-    let cfg = DxilCfg::analyze_with_cas_blocks(&func.blocks, &block_has_cas)?;
+    let cfg = DxilCfg::analyze_with_meta_and_cas(&func.blocks, cfg_meta, &block_has_cas)?;
 
     SpvBuilder::emit(&mut b.body, OP_FUNCTION, &[ty_void, main_fn, 0, ty_fn_void]);
     let fn_header = std::mem::take(&mut b.body);
@@ -8729,6 +9008,8 @@ fn emit_dxil_spirv(
                         (7, false) => OP_SHIFT_LEFT_LOGICAL,
                         (8, false) => OP_SHIFT_RIGHT_LOGICAL,
                         (9, false) => OP_SHIFT_RIGHT_ARITHMETIC,
+                        (10, false) if target_s == SpirvScalarTy::Bool => OP_LOGICAL_AND,
+                        (11, false) if target_s == SpirvScalarTy::Bool => OP_LOGICAL_OR,
                         (10, false) => OP_BITWISE_AND,
                         (11, false) => OP_BITWISE_OR,
                         (12, false) => OP_BITWISE_XOR,
@@ -12519,9 +12800,9 @@ fn emit_dxil_spirv(
                     SpvBuilder::emit(&mut bb_term[bb], OP_UNREACHABLE, &[]);
                     terminated = true;
                 }
-                LlvmInst::UnsupportedSwitch => {
-                    return Err(ShaderBridgeError::UnsupportedDxil(
-                        "switch control flow is not supported in DXIL",
+                LlvmInst::Switch { .. } => {
+                    return Err(ShaderBridgeError::Malformed(
+                        "unnormalized switch terminator reached SPIR-V emit",
                     ));
                 }
                 LlvmInst::UnsupportedTerminator(_) => {
@@ -14025,7 +14306,19 @@ pub(crate) fn collect_dxil_ir_audit_with_desync(
                             }
                         }
                     }
-                    LlvmInst::UnsupportedSwitch => {
+                    LlvmInst::Switch {
+                        default_bb, cases, ..
+                    } => {
+                        if *default_bb >= f.blocks.len()
+                            || cases.iter().any(|&(_, bb)| bb >= f.blocks.len())
+                        {
+                            has_unsupported_term_or_oob = true;
+                            facts.cfg_failures.push(DxilCfgIssue {
+                                reason: "branch_target_oob",
+                            });
+                        }
+                    }
+                    LlvmInst::UnsupportedTerminator(AuditTermKind::Switch) => {
                         has_unsupported_term_or_oob = true;
                         facts.cfg_failures.push(DxilCfgIssue {
                             reason: "switch_terminator",
@@ -14070,14 +14363,23 @@ pub(crate) fn collect_dxil_ir_audit_with_desync(
             }
         }
 
-        // 3. Per-function CFG analysis (skipped only if this function had switch/invoke/indirectbr/resume/OOB branch).
+        // 3. Per-function CFG normalization + CAS-aware analysis (skipped only if this function
+        // had unsupported terminators or OOB branches).
         if !has_unsupported_term_or_oob && !f.blocks.is_empty() {
-            let block_has_cas: Vec<bool> = f
-                .blocks
-                .iter()
-                .map(|blk| crate::dxil_console_mem::block_may_emit_cas_loop(module, f, blk))
-                .collect();
-            if let Err(e) = DxilCfg::analyze_with_cas_blocks(&f.blocks, &block_has_cas) {
+            let mut tmp_types = module.types.clone();
+            let mut tmp_func = f.clone();
+            let audit_res =
+                crate::dxil_cfg::normalize_cfg(&mut tmp_types, &mut tmp_func).and_then(|meta| {
+                    let block_has_cas: Vec<bool> = tmp_func
+                        .blocks
+                        .iter()
+                        .map(|blk| {
+                            crate::dxil_console_mem::block_may_emit_cas_loop(module, &tmp_func, blk)
+                        })
+                        .collect();
+                    DxilCfg::analyze_with_meta_and_cas(&tmp_func.blocks, &meta, &block_has_cas)
+                });
+            if let Err(e) = audit_res {
                 let reason = match e {
                     ShaderBridgeError::UnsupportedDxil("irreducible control flow in DXIL") => {
                         "irreducible_cfg"
@@ -14088,6 +14390,9 @@ pub(crate) fn collect_dxil_ir_audit_with_desync(
                     ShaderBridgeError::UnsupportedDxil(
                         "branch without structured merge block in DXIL",
                     ) => "branch_without_structured_merge",
+                    ShaderBridgeError::UnsupportedDxil(msg) if msg.contains("switch") => {
+                        "switch_terminator"
+                    }
                     ShaderBridgeError::Malformed("DXIL branch target out of bounds") => {
                         "branch_target_oob"
                     }
@@ -14847,28 +15152,45 @@ mod dxil_cfg_unit_tests {
         ));
 
         // Multi-exit: 0 -> 1, 1 -> {2, 3}, 2 -> {1, 4}, 3: ret, 4: ret
-        let multi_exit = vec![br(1), br_cond(2, 3), br_cond(1, 4), ret(), ret()];
-        assert!(matches!(
-            DxilCfg::analyze(&multi_exit),
-            Err(ShaderBridgeError::UnsupportedDxil(
-                "loop without structured exit in DXIL"
-            ))
-        ));
+        let mut multi_types = vec![LlvmType::Void, LlvmType::Integer(32)];
+        let mut multi_func = LlvmFunction {
+            name: None,
+            ty_id: 0,
+            is_proto: false,
+            val_id: 0,
+            blocks: vec![br(1), br_cond(2, 3), br_cond(1, 4), ret(), ret()],
+            cur_bb: 5,
+            val_types: vec![1],
+            consts: HashMap::new(),
+        };
+        let multi_meta =
+            crate::dxil_cfg::normalize_cfg(&mut multi_types, &mut multi_func).expect("multi_exit");
+        let multi_cfg =
+            DxilCfg::analyze_with_meta(&multi_func.blocks, &multi_meta).expect("multi_exit cfg");
+        assert_unique_merges(&multi_cfg);
 
         // Multi-level break: outer 1 exits to 4; inner 2 exits directly to 4.
-        let multilevel = vec![
-            br(1),         // 0
-            br(2),         // 1: outer
-            br_cond(3, 4), // 2: inner exits straight to outer exit 4
-            br_cond(2, 1), // 3: inner latch or outer latch
-            ret(),         // 4
-        ];
-        assert!(matches!(
-            DxilCfg::analyze(&multilevel),
-            Err(ShaderBridgeError::UnsupportedDxil(
-                "loop without structured exit in DXIL"
-            ))
-        ));
+        let mut ml_types = vec![LlvmType::Void, LlvmType::Integer(32)];
+        let mut ml_func = LlvmFunction {
+            name: None,
+            ty_id: 0,
+            is_proto: false,
+            val_id: 0,
+            blocks: vec![
+                br(1),         // 0
+                br(2),         // 1: outer
+                br_cond(3, 4), // 2: inner exits straight to outer exit 4
+                br_cond(2, 1), // 3: inner latch or outer latch
+                ret(),         // 4
+            ],
+            cur_bb: 5,
+            val_types: vec![1],
+            consts: HashMap::new(),
+        };
+        let ml_meta =
+            crate::dxil_cfg::normalize_cfg(&mut ml_types, &mut ml_func).expect("multilevel");
+        let ml_cfg = DxilCfg::analyze_with_meta(&ml_func.blocks, &ml_meta).expect("multilevel cfg");
+        assert_unique_merges(&ml_cfg);
     }
 
     #[test]

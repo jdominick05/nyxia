@@ -831,10 +831,10 @@ fn dxil_blockinfo_define_abbrev_distinct_md_and_branch_rejection() {
     bw.unabbrev(10, &[6]);
     bw.end_block();
 
-    // FUNCTION_BLOCK_ID (12) with switch (opcode 12 -> unsupported control flow)
+    // FUNCTION_BLOCK_ID (12) with valid degenerate switch (folds to br 1)
     bw.enter_subblock(12, 4);
     bw.unabbrev(1, &[2]); // DECLAREBLOCKS 2
-    bw.unabbrev(12, &[1, 1, 1]); // SWITCH (unsupported)
+    bw.unabbrev(12, &[1, 1, 1]); // valid switch -> br 1
     bw.unabbrev(10, &[]);
     bw.end_block();
 
@@ -849,7 +849,26 @@ fn dxil_blockinfo_define_abbrev_distinct_md_and_branch_rejection() {
     assert_eq!(module.resources[0].name, "cb_distinct");
 
     let dxbc = build_dxbc_container(&[(b"DXIL", &dxil)]);
-    let err = compile_dxil_to_spirv(&dxbc, ShaderStage::Vertex, None).unwrap_err();
+    compile_dxil_to_spirv(&dxbc, ShaderStage::Vertex, None).expect("valid switch compiles");
+
+    // Unsupported historical SWITCH_INST_MAGIC (0x4B5 << 16) header still fails closed.
+    let mut bw_magic = BitWriter::new();
+    bw_magic.enter_subblock(8, 4);
+    bw_magic.enter_subblock(17, 4);
+    bw_magic.unabbrev(2, &[]);
+    bw_magic.unabbrev(7, &[32]);
+    bw_magic.unabbrev(21, &[0, 0]);
+    bw_magic.end_block();
+    bw_magic.unabbrev(8, &[2, 0, 0, 0]);
+    bw_magic.enter_subblock(12, 4);
+    bw_magic.unabbrev(1, &[2]);
+    bw_magic.unabbrev(12, &[(0x4B5u64 << 16) | 1, 1, 1]);
+    bw_magic.unabbrev(10, &[]);
+    bw_magic.end_block();
+    bw_magic.end_block();
+    let dxbc_magic =
+        build_dxbc_container(&[(b"DXIL", &build_dxil_chunk(1, 6, 0, &bw_magic.finish()))]);
+    let err = compile_dxil_to_spirv(&dxbc_magic, ShaderStage::Vertex, None).unwrap_err();
     assert!(matches!(err, ShaderBridgeError::UnsupportedDxil(_)));
 }
 
