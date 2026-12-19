@@ -723,6 +723,9 @@ pub struct KernelContext {
     fls_values: Mutex<HashMap<(std::thread::ThreadId, u32), usize>>,
     unhandled_exception_filter: std::sync::atomic::AtomicUsize,
     unhandled_exception_filter_configured: AtomicBool,
+    first_worker_fault: Mutex<Option<GuestFaultInfo>>,
+    worker_fault_count: AtomicU64,
+    worker_fault_recovery: AtomicBool,
 }
 
 /// Snapshot of the active [`KernelContext`]'s top-level unhandled-exception filter state.
@@ -801,6 +804,17 @@ pub enum GuestEntryOutcome {
         /// Faulting instruction pointer (`CONTEXT.Rip`).
         rip: usize,
     },
+}
+
+/// Metadata recorded when a guest worker thread recovers from an unhandled exception.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GuestFaultInfo {
+    /// Thread ID where the unhandled exception occurred.
+    pub thread_id: u32,
+    /// OS exception code (e.g. `EXCEPTION_BREAKPOINT` or `EXCEPTION_ACCESS_VIOLATION`).
+    pub exception_code: u32,
+    /// Faulting instruction pointer (`CONTEXT.Rip`).
+    pub rip: usize,
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -1146,6 +1160,9 @@ impl KernelContext {
             fls_values: Mutex::new(HashMap::new()),
             unhandled_exception_filter: std::sync::atomic::AtomicUsize::new(0),
             unhandled_exception_filter_configured: AtomicBool::new(false),
+            first_worker_fault: Mutex::new(None),
+            worker_fault_count: AtomicU64::new(0),
+            worker_fault_recovery: AtomicBool::new(false),
         })
     }
 
@@ -1159,6 +1176,49 @@ impl KernelContext {
     #[must_use]
     pub fn exit_code(&self) -> Option<u32> {
         *self.exit_code.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Enable or disable context-level unhandled-fault recovery for newly spawned
+    /// `CreateThread` worker threads.
+    pub fn set_worker_fault_recovery(&self, enabled: bool) {
+        self.worker_fault_recovery.store(enabled, Ordering::Release);
+    }
+
+    /// Whether context-level unhandled-fault recovery is enabled for newly spawned
+    /// `CreateThread` worker threads.
+    #[must_use]
+    pub fn worker_fault_recovery(&self) -> bool {
+        self.worker_fault_recovery.load(Ordering::Acquire)
+    }
+
+    /// Metadata for the first unhandled guest worker thread fault recorded on this context.
+    #[must_use]
+    pub fn first_worker_fault(&self) -> Option<GuestFaultInfo> {
+        *self
+            .first_worker_fault
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Total number of unhandled guest worker thread faults recovered on this context.
+    #[must_use]
+    pub fn worker_fault_count(&self) -> u64 {
+        self.worker_fault_count.load(Ordering::Acquire)
+    }
+
+    fn record_worker_fault(&self, thread_id: u32, exception_code: u32, rip: usize) {
+        let mut slot = self
+            .first_worker_fault
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if slot.is_none() {
+            *slot = Some(GuestFaultInfo {
+                thread_id,
+                exception_code,
+                rip,
+            });
+        }
+        self.worker_fault_count.fetch_add(1, Ordering::Release);
     }
 
     /// Captured guest stdout bytes written via `WriteFile`/`WriteConsoleA`/`WriteConsoleW`.
@@ -2286,18 +2346,26 @@ impl KernelContext {
             join_handle: Mutex::new(None),
         });
 
+        let catch_faults = self.worker_fault_recovery.load(Ordering::Acquire)
+            || GUEST_FAULT_RECOVERY_ARMED
+                .try_with(|c| c.get())
+                .unwrap_or(false);
+
         let ctx_child = Arc::clone(self);
         let state_child = Arc::clone(&state);
 
         struct ThreadCleanup {
             ctx: Arc<KernelContext>,
             state: Arc<ThreadHandleState>,
+            skip_tls_detach: bool,
         }
         impl Drop for ThreadCleanup {
             fn drop(&mut self) {
-                self.ctx.modules.sync_active_guest_static_tls();
-                // SAFETY: `notify_thread_tls` runs on thread exit with active KernelContext.
-                unsafe { self.ctx.modules.notify_thread_tls(false) };
+                if !self.skip_tls_detach {
+                    self.ctx.modules.sync_active_guest_static_tls();
+                    // SAFETY: `notify_thread_tls` runs on thread exit with active KernelContext.
+                    unsafe { self.ctx.modules.notify_thread_tls(false) };
+                }
                 self.state.finished.store(true, Ordering::Release);
                 self.state.done_event.set();
             }
@@ -2317,21 +2385,57 @@ impl KernelContext {
                     // Snapshots static-TLS modules loaded at thread start; modules loaded later
                     // require a nested `enter_guest_static_tls` guard on the accessing thread.
                     let _tls_guard = ctx_child.modules.enter_guest_static_tls().ok();
-                    let _cleanup = ThreadCleanup {
+                    let mut cleanup = ThreadCleanup {
                         ctx: Arc::clone(&ctx_child),
                         state: Arc::clone(&state_child),
+                        skip_tls_detach: false,
                     };
                     if let Some(gate) = &start_gate {
                         let _ = gate.wait();
                     }
+                    if catch_faults {
+                        crate::exception_dispatch::ensure_thread_stack_guarantee();
+                    }
                     ctx_child.modules.sync_active_guest_static_tls();
-                    // SAFETY: caller guarantees mapped TLS callbacks are valid Win64 code.
-                    unsafe { ctx_child.modules.notify_thread_tls(true) };
                     // SAFETY: caller guarantees `start_address` is valid `extern "win64" fn(usize) -> u32`.
                     let entry: unsafe extern "win64" fn(usize) -> u32 =
                         unsafe { std::mem::transmute(start_address) };
-                    let code = run_guest_entry(|| u64::from(unsafe { entry(parameter) })) as u32;
-                    state_child.exit_code.store(code, Ordering::Release);
+                    if catch_faults {
+                        match run_guest_entry_catching_faults(|| {
+                            // SAFETY: caller guarantees mapped TLS callbacks are valid Win64 code.
+                            unsafe { ctx_child.modules.notify_thread_tls(true) };
+                            u64::from(unsafe { entry(parameter) })
+                        }) {
+                            GuestEntryOutcome::Exited(code) => {
+                                state_child.exit_code.store(code as u32, Ordering::Release);
+                            }
+                            GuestEntryOutcome::Faulted {
+                                exception_code,
+                                rip,
+                            } => {
+                                // Skip DLL_THREAD_DETACH callbacks after an unhandled fault so
+                                // potentially corrupted guest TLS/lock state is never executed.
+                                cleanup.skip_tls_detach = true;
+                                let tid = current_thread_id() as u32;
+                                ctx_child.record_worker_fault(tid, exception_code, rip);
+                                state_child
+                                    .exit_code
+                                    .store(exception_code, Ordering::Release);
+                                if crate::trace::should_trace_capped(
+                                    crate::trace::HleTraceCategory::Exception,
+                                ) {
+                                    crate::trace::record_hle_call(format!(
+                                        "CreateThread worker fault recovered (tid={tid}, code={exception_code:#x}, rip={rip:#x})"
+                                    ));
+                                }
+                            }
+                        }
+                    } else {
+                        // SAFETY: caller guarantees mapped TLS callbacks are valid Win64 code.
+                        unsafe { ctx_child.modules.notify_thread_tls(true) };
+                        let code = run_guest_entry(|| u64::from(unsafe { entry(parameter) })) as u32;
+                        state_child.exit_code.store(code, Ordering::Release);
+                    }
                 }),
             )
             .inspect_err(|_| set_last_error(ERROR_NOT_ENOUGH_MEMORY))?;
