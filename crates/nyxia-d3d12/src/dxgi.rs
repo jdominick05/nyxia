@@ -1250,7 +1250,7 @@ struct BackBuffer {
 struct SwapChainBuffers {
     desc: DXGI_SWAP_CHAIN_DESC1,
     buffers: Vec<BackBuffer>,
-    readback: StagingReadback,
+    readback: Option<StagingReadback>,
 }
 
 /// Inner state of `IDXGISwapChain3`.
@@ -1390,7 +1390,7 @@ fn new_swap_chain(
             inner: Mutex::new(SwapChainBuffers {
                 desc,
                 buffers,
-                readback,
+                readback: Some(readback),
             }),
             current_index: AtomicU32::new(0),
             frame_counter: AtomicU64::new(0),
@@ -1423,12 +1423,25 @@ unsafe extern "win64" fn swap_chain_present(
         let width = guard.desc.width.max(1);
         let height = guard.desc.height.max(1);
         let format = format_from_dxgi(guard.desc.format);
-        let rgba8 = match guard
-            .readback
-            .readback_texture_rgba8(tex_id, width, height, format)
-        {
+        if guard.readback.is_none() {
+            let readback = match StagingReadback::new(Arc::clone(&sc.state.host)) {
+                Ok(rb) => rb,
+                Err(_) => return E_FAIL,
+            };
+            guard.readback = Some(readback);
+        }
+        let Some(readback) = guard.readback.as_mut() else {
+            return E_FAIL;
+        };
+        let rgba8 = match readback.readback_texture_rgba8(tex_id, width, height, format) {
             Ok(pixels) => pixels,
-            Err(_) => return E_FAIL,
+            Err(_) => {
+                // `wait_fence` uses an infinite timeout, so an error indicates device loss,
+                // an invalid handle, or a mid-record failure. Drop the context so subsequent
+                // `Present` calls reinitialize cleanly and all host handles clean up once.
+                let _ = guard.readback.take();
+                return E_FAIL;
+            }
         };
         (rgba8, width, height, idx, count)
     };

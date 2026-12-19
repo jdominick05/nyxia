@@ -29,7 +29,7 @@ use gantry_host_api::swapchain::{AcquiredImage, PresentResult, SwapchainDesc, Sw
 use gantry_host_api::{GpuError, GpuResult, HostGpu};
 
 use nyxia_d3d12::com::{ComPtr, DXGI_ERROR_DEVICE_REMOVED, E_FAIL, E_INVALIDARG, S_OK};
-use nyxia_d3d12::dxgi::FrameSink;
+use nyxia_d3d12::dxgi::{DXGI_SWAP_CHAIN_DESC1, FrameSink, IDXGISwapChain3, create_dxgi_factory4};
 use nyxia_d3d12::exports::D3D12RuntimeContext;
 use nyxia_d3d12::queue::{ID3D12CommandQueue, new_command_queue};
 use nyxia_d3d12::resource::{ID3D12Resource, ResourceHandle, UploadTracker, new_resource};
@@ -1217,5 +1217,102 @@ fn direct_present_error_paths_return_efail_and_do_not_leak() {
     assert_eq!(queue.presented_frame_count(), 1);
 
     drop(queue);
+    host.assert_balanced_handles();
+}
+
+#[test]
+fn direct_present_rejects_cross_device_resource() {
+    let (host_a, dyn_host_a) = host_pair(ReadbackFaults::default());
+    let (host_b, dyn_host_b) = host_pair(ReadbackFaults::default());
+    let sink = Arc::new(FrameSink::new());
+    let queue = make_queue(Arc::clone(&dyn_host_a));
+    queue.set_frame_sink(Some(Arc::clone(&sink)));
+
+    let foreign_res = make_texture_resource(
+        &host_b,
+        &dyn_host_b,
+        4,
+        4,
+        Format::R8G8B8A8Unorm,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        1,
+        3,
+        None,
+    );
+
+    assert_eq!(queue.present_resource(&foreign_res), E_INVALIDARG);
+    assert_eq!(sink.frame_count(), 0);
+    assert_eq!(queue.presented_frame_count(), 0);
+    assert_eq!(host_a.total_readback_allocations(), 0);
+    assert_eq!(host_b.total_readback_allocations(), 0);
+
+    drop(foreign_res);
+    drop(queue);
+    host_a.assert_balanced_handles();
+    host_b.assert_balanced_handles();
+}
+
+#[test]
+fn swap_chain_present_recovers_after_mid_record_error() {
+    let (host, dyn_host) = host_pair(ReadbackFaults::default());
+    let sink = Arc::new(FrameSink::new());
+    let factory = create_dxgi_factory4(Arc::clone(&dyn_host), Arc::clone(&sink), 0);
+
+    let sc_desc = DXGI_SWAP_CHAIN_DESC1 {
+        width: 4,
+        height: 2,
+        format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        buffer_count: 2,
+        ..Default::default()
+    };
+    let mut sc_raw: *mut c_void = std::ptr::null_mut();
+    let fake_device = std::ptr::without_provenance_mut::<c_void>(0x1000);
+    // SAFETY: `factory` is a valid live `IDXGIFactory4`; `create_swap_chain_for_hwnd` only checks
+    // `p_device` is non-null.
+    let hr = unsafe {
+        ((*factory.vtbl).create_swap_chain_for_hwnd)(
+            factory.as_void_ptr(),
+            fake_device,
+            std::ptr::null_mut(),
+            &sc_desc,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            &mut sc_raw,
+        )
+    };
+    assert_eq!(hr, S_OK);
+    assert!(!sc_raw.is_null());
+
+    // SAFETY: `sc_raw` was just created with refcount 1 by `create_swap_chain_for_hwnd`.
+    let sc = unsafe { ComPtr::<IDXGISwapChain3>::from_raw_owned(sc_raw.cast::<IDXGISwapChain3>()) };
+
+    // Inject a mid-record error on the first Present.
+    host.faults
+        .lock()
+        .expect("faults lock")
+        .copy_texture_to_buffer
+        .push_back(GpuError::DeviceLost);
+    // SAFETY: `sc` is a valid live `IDXGISwapChain3`.
+    assert_eq!(
+        unsafe { ((*sc.vtbl).present)(sc.as_void_ptr(), 0, 0) },
+        E_FAIL
+    );
+    assert_eq!(sink.frame_count(), 0);
+
+    // Subsequent Present must reinitialize the readback context and succeed cleanly.
+    // SAFETY: `sc` is a valid live `IDXGISwapChain3`.
+    assert_eq!(
+        unsafe { ((*sc.vtbl).present)(sc.as_void_ptr(), 0, 0) },
+        S_OK
+    );
+    assert_eq!(sink.frame_count(), 1);
+    let frame = sink.latest_frame().expect("recovered frame");
+    assert_eq!(frame.width, 4);
+    assert_eq!(frame.height, 2);
+    assert_eq!(frame.rgba8.len(), 4 * 2 * 4);
+
+    drop(sc);
+    drop(factory);
     host.assert_balanced_handles();
 }

@@ -186,10 +186,11 @@ impl CommandQueueState {
     /// during readback and must be created with `TextureUsage::copy_source = true` on backends
     /// that enforce usage flags.
     pub fn present_resource(&self, resource: &ID3D12Resource) -> HRESULT {
-        let (tex_id, width, height, format) = match validate_presentable_resource(resource) {
-            Ok(info) => info,
-            Err(hr) => return hr,
-        };
+        let (tex_id, width, height, format) =
+            match validate_presentable_resource(&self.host, resource) {
+                Ok(info) => info,
+                Err(hr) => return hr,
+            };
 
         let Some(sink) = self.resolve_frame_sink() else {
             self.presented_frames.fetch_add(1, Ordering::AcqRel);
@@ -269,8 +270,12 @@ pub(crate) const fn is_direct_present_format_supported(format: Format) -> bool {
 }
 
 fn validate_presentable_resource(
+    expected_host: &Arc<dyn HostGpu>,
     resource: &ID3D12Resource,
 ) -> Result<(TextureId, u32, u32, Format), HRESULT> {
+    if !Arc::ptr_eq(&resource.state.inner.host, expected_host) {
+        return Err(E_INVALIDARG);
+    }
     let desc = resource.state.inner.desc;
     if desc.dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D {
         return Err(E_INVALIDARG);
