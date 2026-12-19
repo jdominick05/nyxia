@@ -4765,18 +4765,266 @@ fn table1_uncovered_sgpr_diag_includes_table1_summary() {
 }
 
 #[test]
-fn table1_rejects_multi_range_table_and_malformed_table1_bounds() {
+fn table1_root_descriptor_kind1_compiles_and_validates() {
+    let vs_osg = build_sig1_chunk(&[("SV_Position", 0, 1, 3, 0, 0xF)]);
+    let rs = NyrsRootSignature {
+        parameters: vec![RootParamMeta::Srv {
+            shader_register: 0,
+            register_space: 0,
+        }],
+        static_samplers: Vec::new(),
+    };
+
+    // 1. dw2 = 2 (64-bit GPU VA root descriptor in s[8:9]).
+    let t1_dw2 = [[1, 0, 2, 0, (0 << 8) | 8]];
+    let mut isa_dw2 = Vec::new();
+    isa_dw2.extend_from_slice(&s_load_dwordx4(12, 8, 0));
+    isa_dw2.push(vop1(1, 0, 12));
+    isa_dw2.push(vop1(1, 1, 13));
+    isa_dw2.push(vop1(1, 2, 14));
+    isa_dw2.push(vop1(1, 3, 15));
+    isa_dw2.extend_from_slice(&exp_inst(12, 0xF, 0, 1, 2, 3, false, true, false));
+    isa_dw2.push(S_ENDPGM);
+    let dxil_dw2 = wrap_fssm_in_nobc_dxil(
+        1,
+        &build_fssm_image_with_table1(&isa_dw2, 3, &t1_dw2, None, None, None),
+    );
+    let unpacked_dw2 = unpack_nobc_fssm(&dxil_dw2).expect("unpack kind=1 dw2=2");
+    assert_eq!(
+        unpacked_dw2.table1,
+        vec![FssmTable1Entry::Descriptor {
+            root_dword_offset: 0,
+            dword_count: 2,
+            param_index: 0,
+            sgpr_start: 8,
+        }]
+    );
+    let dxbc_dw2 = build_dxbc_container(&[(b"OSG1", &vs_osg), (b"DXIL", &dxil_dw2)]);
+    let c_dw2 = parse_dxbc_container(&dxbc_dw2).unwrap();
+    let spv_dw2 = compile_nobc_fssm_to_spirv(&c_dw2, &dxil_dw2, ShaderStage::Vertex, Some(&rs))
+        .expect("kind=1 dw2=2 compiles with rs=[Srv]");
+    assert_eq!(spv_dw2[0], SPIRV_MAGIC);
+    assert_eq!(
+        validate_with_spirv_val(&spv_dw2),
+        None,
+        "kind=1 dw2=2 spirv-val"
+    );
+    // Offline synthesis path (root_sig = None) synthesizes RootShape::Descriptor.
+    let spv_dw2_none = compile_nobc_fssm_to_spirv(&c_dw2, &dxil_dw2, ShaderStage::Vertex, None)
+        .expect("kind=1 dw2=2 compiles with root_sig=None");
+    assert_eq!(spv_dw2_none[0], SPIRV_MAGIC);
+    assert_eq!(
+        validate_with_spirv_val(&spv_dw2_none),
+        None,
+        "kind=1 dw2=2 root_sig=None spirv-val"
+    );
+
+    // 2. dw2 = 4 (4-dword V# root descriptor in s[8:11], read via s_buffer_load_dwordx4).
+    let t1_dw4 = [[1, 0, 4, 0, (0 << 8) | 8]];
+    let s_buffer_load_dwordx4 = |sdata: u32, sbase: u32, offset: u32| -> [u32; 2] {
+        [
+            0xF400_0000 | (0x0A << 18) | (sdata << 6) | (sbase >> 1),
+            (125u32 << 25) | (offset & 0x001F_FFFF),
+        ]
+    };
+    let mut isa_dw4 = Vec::new();
+    isa_dw4.extend_from_slice(&s_buffer_load_dwordx4(12, 8, 0));
+    isa_dw4.push(vop1(1, 0, 12));
+    isa_dw4.push(vop1(1, 1, 13));
+    isa_dw4.push(vop1(1, 2, 14));
+    isa_dw4.push(vop1(1, 3, 15));
+    isa_dw4.extend_from_slice(&exp_inst(12, 0xF, 0, 1, 2, 3, false, true, false));
+    isa_dw4.push(S_ENDPGM);
+    let dxil_dw4 = wrap_fssm_in_nobc_dxil(
+        1,
+        &build_fssm_image_with_table1(&isa_dw4, 3, &t1_dw4, None, None, None),
+    );
+    let unpacked_dw4 = unpack_nobc_fssm(&dxil_dw4).expect("unpack kind=1 dw2=4");
+    assert_eq!(
+        unpacked_dw4.table1,
+        vec![FssmTable1Entry::Descriptor {
+            root_dword_offset: 0,
+            dword_count: 4,
+            param_index: 0,
+            sgpr_start: 8,
+        }]
+    );
+    let dxbc_dw4 = build_dxbc_container(&[(b"OSG1", &vs_osg), (b"DXIL", &dxil_dw4)]);
+    let c_dw4 = parse_dxbc_container(&dxbc_dw4).unwrap();
+    let spv_dw4 = compile_nobc_fssm_to_spirv(&c_dw4, &dxil_dw4, ShaderStage::Vertex, Some(&rs))
+        .expect("kind=1 dw2=4 compiles with rs=[Srv]");
+    assert_eq!(spv_dw4[0], SPIRV_MAGIC);
+    assert_eq!(
+        validate_with_spirv_val(&spv_dw4),
+        None,
+        "kind=1 dw2=4 spirv-val"
+    );
+    let spv_dw4_none = compile_nobc_fssm_to_spirv(&c_dw4, &dxil_dw4, ShaderStage::Vertex, None)
+        .expect("kind=1 dw2=4 compiles with root_sig=None");
+    assert_eq!(spv_dw4_none[0], SPIRV_MAGIC);
+    assert_eq!(
+        validate_with_spirv_val(&spv_dw4_none),
+        None,
+        "kind=1 dw2=4 root_sig=None spirv-val"
+    );
+
+    // 3. Malformed kind=1 records fail closed.
+    let bad_off_dxil = wrap_fssm_in_nobc_dxil(
+        1,
+        &build_fssm_image_with_table1(&[S_ENDPGM], 2, &[[1, 4, 2, 0, 8]], None, None, None),
+    );
+    assert!(matches!(
+        unpack_nobc_fssm(&bad_off_dxil),
+        Err(ShaderBridgeError::Malformed(
+            "FSSM Table 1 descriptor entry has non-zero dword offset"
+        ))
+    ));
+    for bad_dw in [0u32, 1, 3, 5] {
+        let bad_dw_dxil = wrap_fssm_in_nobc_dxil(
+            1,
+            &build_fssm_image_with_table1(
+                &[S_ENDPGM],
+                2,
+                &[[1, 0, bad_dw, 0, 8]],
+                None,
+                None,
+                None,
+            ),
+        );
+        assert!(matches!(
+            unpack_nobc_fssm(&bad_dw_dxil),
+            Err(ShaderBridgeError::Malformed(
+                "FSSM Table 1 descriptor entry has invalid dword_count"
+            ))
+        ));
+    }
+    let const_rs = NyrsRootSignature {
+        parameters: vec![RootParamMeta::Constants {
+            shader_register: 0,
+            register_space: 0,
+            dword_count: 4,
+        }],
+        static_samplers: Vec::new(),
+    };
+    assert!(matches!(
+        compile_nobc_fssm_to_spirv(&c_dw2, &dxil_dw2, ShaderStage::Vertex, Some(&const_rs)),
+        Err(ShaderBridgeError::Unsupported(
+            "NOBC FSSM user SGPR binding layout unavailable: unsupported parameter entry shape"
+        ))
+    ));
+}
+
+#[test]
+fn table1_contiguous_multi_range_table_compiles_and_validates() {
+    let vs_osg = build_sig1_chunk(&[("SV_Position", 0, 1, 3, 0, 0xF)]);
+    let rs = NyrsRootSignature {
+        parameters: vec![
+            // param 0: contiguous 2-range CBV/SRV/UAV table
+            RootParamMeta::Table {
+                shader_register: 0,
+                register_space: 0,
+                ranges: vec![
+                    TableRange::new(DescriptorKind::ShaderResourceView, 1),
+                    TableRange::new(DescriptorKind::UnorderedAccessView, 2),
+                ],
+            },
+            // param 1: root constants
+            RootParamMeta::Constants {
+                shader_register: 0,
+                register_space: 0,
+                dword_count: 2,
+            },
+            // param 2: sampler heap
+            RootParamMeta::SamplerHeap,
+        ],
+        static_samplers: Vec::new(),
+    };
+
+    // Vertex ISA reads descriptors from BOTH range 0 (offset=0) AND range 1
+    // (offset=32 and offset=64) via s8 = TablePtr32 { field: 0, range: 0 }.
+    let t1_records = [
+        [3, 0x00, 1, 0, (0 << 8) | 8],
+        [3, 0x20, 1, 0, (0 << 8) | 8], // deduplicated
+        [3, 0x40, 1, 0, (0 << 8) | 8], // deduplicated
+        [0, 0, 2, 0, (1 << 8) | 10],
+        [6, 0, 1, 0, 12],
+    ];
+    let mut isa = vec![s_mov_b32(9, 0x80)]; // s9 = 0 for 32-bit TablePtr32 s[8:9]
+    isa.extend_from_slice(&s_load_dwordx4(16, 8, 0)); // range 0, offset 0
+    isa.extend_from_slice(&s_load_dwordx4(20, 8, 32)); // range 1, offset 32
+    isa.extend_from_slice(&s_load_dwordx4(24, 8, 64)); // range 1, offset 64
+    isa.push(vop1(1, 0, 16));
+    isa.push(vop1(1, 1, 20));
+    isa.push(vop1(1, 2, 24));
+    isa.push(vop1(1, 3, 10));
+    isa.extend_from_slice(&exp_inst(12, 0xF, 0, 1, 2, 3, false, true, false));
+    isa.push(S_ENDPGM);
+    let dxil = wrap_fssm_in_nobc_dxil(
+        1,
+        &build_fssm_image_with_table1(&isa, 5, &t1_records, None, None, None),
+    );
+    let dxbc = build_dxbc_container(&[(b"OSG1", &vs_osg), (b"DXIL", &dxil)]);
+    let c = parse_dxbc_container(&dxbc).unwrap();
+    let spv = compile_nobc_fssm_to_spirv(&c, &dxil, ShaderStage::Vertex, Some(&rs))
+        .expect("contiguous multi-range CBV/SRV/UAV table compiles");
+    assert_eq!(spv[0], SPIRV_MAGIC);
+    assert_eq!(
+        validate_with_spirv_val(&spv),
+        None,
+        "contiguous multi-range table spirv-val"
+    );
+
+    // All-Sampler multi-range Table(2) is also valid (same heap family).
+    let sampler_rs = NyrsRootSignature {
+        parameters: vec![RootParamMeta::Table {
+            shader_register: 0,
+            register_space: 0,
+            ranges: vec![
+                TableRange::new(DescriptorKind::Sampler, 2),
+                TableRange::new(DescriptorKind::Sampler, 4),
+            ],
+        }],
+        static_samplers: Vec::new(),
+    };
+    let mut samp_isa = vec![s_mov_b32(9, 0x80)];
+    samp_isa.extend_from_slice(&s_load_dwordx4(16, 8, 0));
+    samp_isa.extend_from_slice(&s_load_dwordx4(20, 8, 32));
+    samp_isa.push(vop1(1, 0, 16));
+    samp_isa.push(vop1(1, 1, 20));
+    samp_isa.push(vop1(1, 2, 17));
+    samp_isa.push(vop1(1, 3, 21));
+    samp_isa.extend_from_slice(&exp_inst(12, 0xF, 0, 1, 2, 3, false, true, false));
+    samp_isa.push(S_ENDPGM);
+    let samp_dxil = wrap_fssm_in_nobc_dxil(
+        1,
+        &build_fssm_image_with_table1(&samp_isa, 3, &[[3, 0, 1, 0, 8]], None, None, None),
+    );
+    let samp_dxbc = build_dxbc_container(&[(b"OSG1", &vs_osg), (b"DXIL", &samp_dxil)]);
+    let samp_c = parse_dxbc_container(&samp_dxbc).unwrap();
+    let samp_spv =
+        compile_nobc_fssm_to_spirv(&samp_c, &samp_dxil, ShaderStage::Vertex, Some(&sampler_rs))
+            .expect("contiguous multi-range Sampler table compiles");
+    assert_eq!(samp_spv[0], SPIRV_MAGIC);
+    assert_eq!(
+        validate_with_spirv_val(&samp_spv),
+        None,
+        "contiguous multi-range sampler table spirv-val"
+    );
+}
+
+#[test]
+fn table1_rejects_mixed_heap_table_and_enforces_512_entry_cap() {
     let vs_osg = build_sig1_chunk(&[("SV_Position", 0, 1, 3, 0, 0xF)]);
 
-    // 1. Multi-range RootParamMeta::Table (ranges.len() == 2) fails closed rather
-    //    than silently tagging all descriptors in the table as range 0.
-    let multi_range_rs = NyrsRootSignature {
+    // 1. Mixed Sampler + ShaderResourceView ranges in one RootParamMeta::Table
+    //    must still fail closed.
+    let mixed_range_rs = NyrsRootSignature {
         parameters: vec![RootParamMeta::Table {
             shader_register: 0,
             register_space: 0,
             ranges: vec![
                 TableRange::new(DescriptorKind::ShaderResourceView, 4),
-                TableRange::new(DescriptorKind::UnorderedAccessView, 2),
+                TableRange::new(DescriptorKind::Sampler, 2),
             ],
         }],
         static_samplers: Vec::new(),
@@ -4795,24 +5043,31 @@ fn table1_rejects_multi_range_table_and_malformed_table1_bounds() {
     );
     let dxbc = build_dxbc_container(&[(b"OSG1", &vs_osg), (b"DXIL", &dxil)]);
     let c = parse_dxbc_container(&dxbc).unwrap();
-    let err = compile_nobc_fssm_to_spirv(&c, &dxil, ShaderStage::Vertex, Some(&multi_range_rs))
-        .expect_err("multi-range Table 1 descriptor table must fail closed");
+    let err = compile_nobc_fssm_to_spirv(&c, &dxil, ShaderStage::Vertex, Some(&mixed_range_rs))
+        .expect_err("mixed-heap Table 1 descriptor table must fail closed");
     assert!(
         matches!(
             err,
             ShaderBridgeError::Unsupported(
-                "NOBC FSSM Table 1 multi-range descriptor table unsupported"
+                "NOBC FSSM Table 1 mixed descriptor-table heap kinds unsupported"
             )
         ),
-        "unexpected error for multi-range table: {err:?}"
+        "unexpected error for mixed-heap table: {err:?}"
     );
 
-    // 2. 4x S_CODE_END signature with t1_cnt > MAX_FSSM_TABLE1_ENTRIES (128) fails
-    //    explicitly instead of falling through to legacy ud_off parsing.
+    // 2. t1_cnt = 261 (large live shader count) unpacks cleanly.
+    let recs_261: Vec<[u32; 5]> = (0..261u32).map(|i| [4, 0, 0, 0, i << 8]).collect();
+    let fssm_261 = build_fssm_image_with_table1(&[S_ENDPGM], 2, &recs_261, None, None, None);
+    let dxil_261 = wrap_fssm_in_nobc_dxil(1, &fssm_261);
+    let unpacked_261 = unpack_nobc_fssm(&dxil_261).expect("t1_cnt = 261 must succeed");
+    assert_eq!(unpacked_261.table1.len(), 261);
+
+    // 3. 4x S_CODE_END signature with t1_cnt = 513 (> MAX_FSSM_TABLE1_ENTRIES = 512)
+    //    fails explicitly instead of falling through to legacy ud_off parsing.
     let mut over_cap = build_fssm_image_with_table1(&[S_ENDPGM], 2, &[], None, None, None);
-    over_cap[0xF8..0xFC].copy_from_slice(&129u32.to_le_bytes());
+    over_cap[0xF8..0xFC].copy_from_slice(&513u32.to_le_bytes());
     let over_cap_dxil = wrap_fssm_in_nobc_dxil(1, &over_cap);
-    let err_cap = unpack_nobc_fssm(&over_cap_dxil).expect_err("t1_cnt > 128 must fail");
+    let err_cap = unpack_nobc_fssm(&over_cap_dxil).expect_err("t1_cnt > 512 must fail");
     assert!(
         matches!(
             err_cap,
@@ -4821,7 +5076,7 @@ fn table1_rejects_multi_range_table_and_malformed_table1_bounds() {
         "unexpected error for over-cap t1_cnt: {err_cap:?}"
     );
 
-    // 3. 4x S_CODE_END signature with ud_off == code_end + t1_cnt * 20 and truncated
+    // 4. 4x S_CODE_END signature with ud_off == code_end + t1_cnt * 20 and truncated
     //    Table 1 bytes fails explicitly instead of falling through to legacy ud_off parsing.
     let mut trunc =
         build_fssm_image_with_table1(&[S_ENDPGM], 2, &[[4, 0, 0, 0, 0]], None, None, None);
@@ -4838,5 +5093,52 @@ fn table1_rejects_multi_range_table_and_malformed_table1_bounds() {
             ShaderBridgeError::Malformed("FSSM Table 1 out of bounds")
         ),
         "unexpected error for truncated Table 1: {err_trunc:?}"
+    );
+}
+
+#[test]
+fn fragment_m0_other_and_sop_dst_diag_child_runner() {
+    if std::env::var_os(FSSM_DIAG_CHILD_ENV).is_none() {
+        return;
+    }
+    let ps_osg = build_sig1_chunk(&[("SV_Target", 0, 0, 3, 0, 0xF)]);
+    let t1_records = [[1, 0, 2, 0, (0 << 8) | 12]];
+    let mut isa = vec![
+        s_mov_b32(124, 9),        // s_mov_b32 m0, s9 (uncovered s9)
+        vop1(1, 2, 0xF2),         // v_mov_b32 v2, 1.0
+        vop1(0x43, 4, 0x100 + 2), // v_movrels_b32 v4, v2 (non-v_interp m0 reader)
+    ];
+    isa.extend_from_slice(&exp_inst(0, 0x1, 4, 0, 0, 0, false, true, false));
+    isa.push(S_ENDPGM);
+    let dxil = wrap_fssm_in_nobc_dxil(
+        0,
+        &build_fssm_image_with_table1(&isa, 3, &t1_records, None, None, None),
+    );
+    let dxbc = build_dxbc_container(&[(b"OSG1", &ps_osg), (b"DXIL", &dxil)]);
+    let c = parse_dxbc_container(&dxbc).unwrap();
+    assert!(compile_nobc_fssm_to_spirv(&c, &dxil, ShaderStage::Fragment, None).is_err());
+}
+
+#[test]
+fn fragment_m0_other_and_sop_dst_diag_reports_m0_owner_and_target() {
+    let stderr = run_fssm_diag_child("fragment_m0_other_and_sop_dst_diag_child_runner", Some("1"));
+    let sgpr_lines: Vec<&str> = stderr
+        .lines()
+        .filter(|l| l.starts_with("[nyxia-d3d12] fssm_sgpr_diag "))
+        .collect();
+    assert_eq!(sgpr_lines.len(), 1, "expected 1 diag line, got:\n{stderr}");
+    let line = sgpr_lines[0];
+    assert_diag_privacy_invariants(line, "[nyxia-d3d12] fssm_sgpr_diag ");
+    assert!(
+        line.contains("insts=[s_mov_b32(m0<-s9)] "),
+        "missing s_mov_b32(m0<-s9) in diag line:\n{line}"
+    );
+    assert!(
+        line.contains(" t1=[d(p=0,dw=2,s=12)]"),
+        "missing d(p=0,dw=2,s=12) summary in diag line:\n{line}"
+    );
+    assert!(
+        line.ends_with(" m0_other=v_movrels_b32"),
+        "missing m0_other=v_movrels_b32 in diag line:\n{line}"
     );
 }

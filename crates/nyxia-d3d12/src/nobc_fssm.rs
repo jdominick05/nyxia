@@ -41,13 +41,14 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use flate2::read::ZlibDecoder;
+use gantry_host_api::descriptor::DescriptorKind;
 use gantry_host_api::pipeline::ShaderStage;
 use gfx10_spv::gfx10::{self, Fields, Operand};
 use gfx10_spv::io::{Barycentric, Input, Io};
 use gfx10_spv::ir::{self, Reg, Value};
 use gfx10_spv::spirv::{
-    HeapBinding, HeapKind, ParamWidths, RootBlock, RootShape, SgprBinding, VertexOptions,
-    emit_fragment_root_with, emit_vertex_root_with,
+    EmitOptions, HeapBinding, HeapKind, ParamWidths, RootBlock, RootShape, SgprBinding,
+    VertexOptions, emit_fragment_root_with, emit_vertex_root_with,
 };
 
 use crate::dxbc::{DxbcContainer, DxbcSignatureElement};
@@ -89,8 +90,9 @@ const FSSM_USER_DATA_ENTRY_BYTES: usize = 20;
 /// Maximum accepted number of entries in an `FSSM` user-data table.
 const MAX_FSSM_USER_DATA_ENTRIES: usize = 64;
 
-/// Maximum accepted number of entries in an `FSSM` v0x101 Table 1 binding list.
-const MAX_FSSM_TABLE1_ENTRIES: usize = 128;
+/// Maximum accepted number of entries in an `FSSM` v0x101 Table 1 binding list
+/// (`512 * 20 = 10,240` bytes).
+const MAX_FSSM_TABLE1_ENTRIES: usize = 512;
 
 /// Byte length of the 4 `s_code_end` dwords separating ISA from Table 1.
 const FSSM_TABLE1_CODE_END_BYTES: usize = 16;
@@ -259,6 +261,7 @@ type SgprDiagKey = (
     String,
     String,
     Option<&'static str>,
+    Option<&'static str>,
 );
 type HdrDiagKey = (
     &'static str,
@@ -280,6 +283,7 @@ struct FssmSgprDiagCtx<'a> {
     program: &'a ir::Program,
     unpacked: &'a UnpackedFssm,
     swappc_skip: Option<&'static str>,
+    m0_other: Option<&'static str>,
 }
 
 fn stage_label(stage: Option<ShaderStage>) -> &'static str {
@@ -375,6 +379,14 @@ fn format_table1_summary(table1: &[FssmTable1Entry]) -> String {
                     "c(p={param_index},dw={dword_count},off={root_dword_offset},s={sgpr_start})"
                 );
             }
+            FssmTable1Entry::Descriptor {
+                dword_count,
+                param_index,
+                sgpr_start,
+                ..
+            } => {
+                let _ = write!(out, "d(p={param_index},dw={dword_count},s={sgpr_start})");
+            }
             FssmTable1Entry::Table {
                 table_byte_offset,
                 dword_count,
@@ -461,11 +473,31 @@ fn format_root_sig_summary(root_sig: Option<&NyrsRootSignature>) -> String {
 }
 
 fn format_scalar_operand(code: u8, dwords: u8) -> String {
-    if dwords <= 1 {
-        format!("s{code}")
-    } else {
-        let end = code.saturating_add(dwords - 1);
-        format!("s[{code}:{end}]")
+    match (code, dwords) {
+        (106, 1) => "vcc_lo".to_string(),
+        (106, 2) => "vcc".to_string(),
+        (107, 1) => "vcc_hi".to_string(),
+        (M0_SGPR, 1) => "m0".to_string(),
+        (125, 1) => "null".to_string(),
+        (126, 1) => "exec_lo".to_string(),
+        (126, 2) => "exec".to_string(),
+        (127, 1) => "exec_hi".to_string(),
+        _ if dwords <= 1 => format!("s{code}"),
+        _ => {
+            let end = code.saturating_add(dwords - 1);
+            format!("s[{code}:{end}]")
+        }
+    }
+}
+
+fn format_diag_operand(op: Operand) -> String {
+    match op {
+        Operand::Scalar { code, dwords } => format_scalar_operand(code, dwords),
+        Operand::Vector { reg, dwords } if dwords <= 1 => format!("v{reg}"),
+        Operand::Vector { reg, dwords } => {
+            format!("v[{reg}:{}]", reg.saturating_add(dwords - 1))
+        }
+        _ => "?".to_string(),
     }
 }
 
@@ -551,8 +583,10 @@ fn collect_uncovered_sgpr_insts(program: &ir::Program, uncovered: &[u8]) -> Vec<
         for inst in &block.insts {
             let name = inst.name();
             let mut labels = Vec::new();
+            let mut sop_dst = None;
             match &inst.fields {
                 Fields::Sop { dst, src, .. } => {
+                    sop_dst = *dst;
                     for &op in src {
                         check_op(inst, op, &mut labels);
                     }
@@ -653,7 +687,11 @@ fn collect_uncovered_sgpr_insts(program: &ir::Program, uncovered: &[u8]) -> Vec<
                 }
             }
             if !labels.is_empty() {
-                let entry = format!("{name}({})", labels.join(","));
+                let entry = if let Some(d) = sop_dst {
+                    format!("{name}({}<-{})", format_diag_operand(d), labels.join(","))
+                } else {
+                    format!("{name}({})", labels.join(","))
+                };
                 if seen.insert(entry.clone()) {
                     out.push(entry);
                     if out.len() >= MAX_FSSM_DIAG_INSTS {
@@ -861,6 +899,7 @@ pub fn format_fssm_sgpr_diag(
         hdr,
         raw,
         swappc_skip,
+        None,
     )
 }
 
@@ -877,6 +916,7 @@ fn format_fssm_sgpr_diag_with_table1(
     hdr: FssmDiagHeader,
     raw: &[u8],
     swappc_skip: Option<&str>,
+    m0_other: Option<&str>,
 ) -> String {
     let read_vec: Vec<u8> = read.iter().copied().collect();
     let mut ud_off = String::new();
@@ -908,6 +948,9 @@ fn format_fssm_sgpr_diag_with_table1(
     }
     if let Some(skip) = swappc_skip {
         let _ = write!(line, " swappc_skip={skip}");
+    }
+    if let Some(m0) = m0_other {
+        let _ = write!(line, " m0_other={m0}");
     }
     line
 }
@@ -1005,6 +1048,7 @@ fn maybe_emit_fssm_sgpr_diag(
         covered_summary,
         root_sig_summary,
         ctx.swappc_skip,
+        ctx.m0_other,
     );
     if !SGPR_DIAG_DEDUPER.try_acquire(key) {
         return;
@@ -1030,6 +1074,7 @@ fn maybe_emit_fssm_sgpr_diag(
             hdr,
             &ctx.unpacked.raw,
             ctx.swappc_skip,
+            ctx.m0_other,
         )
     );
 }
@@ -1130,6 +1175,17 @@ pub enum FssmTable1Entry {
         /// First hardware user-data SGPR index (`dw4 & 0xFF`).
         sgpr_start: u8,
     },
+    /// Root descriptor (`dw0 == 1`, CBV/SRV/UAV).
+    Descriptor {
+        /// Starting dword offset within the root descriptor (`dw1`, must be `0`).
+        root_dword_offset: u32,
+        /// Number of consecutive 32-bit dwords / SGPRs (`2` or `4`; `dw2`).
+        dword_count: u32,
+        /// Root parameter index (`(dw4 >> 8) & 0xFF`).
+        param_index: u8,
+        /// First hardware user-data SGPR index (`dw4 & 0xFF`).
+        sgpr_start: u8,
+    },
     /// Descriptor table base pointer (`dw0 == 3`).
     Table {
         /// Byte offset within the descriptor table (`dw1`).
@@ -1172,6 +1228,11 @@ impl FssmTable1Entry {
     fn sgpr_span(self) -> Option<(u8, u32)> {
         match self {
             Self::Constants {
+                sgpr_start,
+                dword_count,
+                ..
+            }
+            | Self::Descriptor {
                 sgpr_start,
                 dword_count,
                 ..
@@ -1557,6 +1618,11 @@ fn parse_fssm_table1(
             sgpr_start: u8,
             dword_count: u32,
         },
+        Descriptor {
+            param_index: u8,
+            sgpr_start: u8,
+            dword_count: u32,
+        },
         Table {
             param_index: u8,
             sgpr_start: u8,
@@ -1607,6 +1673,36 @@ fn parse_fssm_table1(
                         sgpr_start,
                     },
                     SgprOwner::Constants {
+                        param_index,
+                        sgpr_start,
+                        dword_count: dw2,
+                    },
+                    sgpr_start as usize,
+                    sgpr_end,
+                    false,
+                )
+            }
+            1 => {
+                if dw1 != 0 {
+                    return Err(ShaderBridgeError::Malformed(
+                        "FSSM Table 1 descriptor entry has non-zero dword offset",
+                    ));
+                }
+                if !matches!(dw2, 2 | 4) {
+                    return Err(ShaderBridgeError::Malformed(
+                        "FSSM Table 1 descriptor entry has invalid dword_count",
+                    ));
+                }
+                let (sgpr_start, param_index) = unpack_table1_sgpr_param(dw4)?;
+                let sgpr_end = validate_table1_sgpr_span(sgpr_start, dw2)?;
+                (
+                    FssmTable1Entry::Descriptor {
+                        root_dword_offset: dw1,
+                        dword_count: dw2,
+                        param_index,
+                        sgpr_start,
+                    },
+                    SgprOwner::Descriptor {
                         param_index,
                         sgpr_start,
                         dword_count: dw2,
@@ -1968,13 +2064,14 @@ pub fn compile_nobc_fssm_to_spirv(
 
     let (elided_swappcs, swappc_skip) =
         collect_elidable_vs_prolog_swappcs(&program, &decoded, unpacked.isa.len(), expected_stage);
-    let (real_vgpr_reads, real_sgpr_reads, prim_mask_m0_inits) =
+    let (real_vgpr_reads, real_sgpr_reads, prim_mask_m0_inits, m0_other) =
         collect_real_source_reads(&program, expected_stage, &elided_swappcs);
     let diag_ctx = FssmSgprDiagCtx {
         stage: expected_stage,
         program: &program,
         unpacked: &unpacked,
         swappc_skip,
+        m0_other,
     };
     let (root_block, bindings) = build_root_layout_and_bindings(
         &real_sgpr_reads,
@@ -2447,6 +2544,53 @@ fn build_root_layout_and_bindings_table1(
                         ));
                     }
                 }
+                FssmTable1Entry::Descriptor {
+                    root_dword_offset,
+                    dword_count,
+                    param_index,
+                    sgpr_start,
+                } => {
+                    let Some(param) = rs.parameters.get(param_index as usize) else {
+                        maybe_emit_fssm_sgpr_diag(
+                            diag_ctx,
+                            "param_oob",
+                            &[],
+                            real_sgpr_reads,
+                            &[],
+                            root_sig,
+                        );
+                        return Err(ShaderBridgeError::Unsupported(
+                            "NOBC FSSM user SGPR binding layout unavailable: param_index out of bounds",
+                        ));
+                    };
+                    if !matches!(
+                        param,
+                        RootParamMeta::Cbv { .. }
+                            | RootParamMeta::Srv { .. }
+                            | RootParamMeta::Uav { .. }
+                    ) || root_dword_offset != 0
+                        || !matches!(dword_count, 2 | 4)
+                    {
+                        maybe_emit_fssm_sgpr_diag(
+                            diag_ctx,
+                            "unsupported_shape",
+                            &[],
+                            real_sgpr_reads,
+                            &[],
+                            root_sig,
+                        );
+                        return Err(ShaderBridgeError::Unsupported(
+                            "NOBC FSSM user SGPR binding layout unavailable: unsupported parameter entry shape",
+                        ));
+                    }
+                    let field = param_index as usize;
+                    for i in 0..dword_count {
+                        bindings.push((
+                            sgpr_start + i as u8,
+                            SgprBinding::Descriptor { field, dword: i },
+                        ));
+                    }
+                }
                 FssmTable1Entry::Table {
                     dword_count,
                     param_index,
@@ -2492,22 +2636,36 @@ fn build_root_layout_and_bindings_table1(
                             "NOBC FSSM user SGPR binding layout unavailable: empty descriptor table",
                         ));
                     }
-                    if ranges.len() > 1 {
-                        // In `gfx10-spv`, `TablePtr32`/`TableLo`/`TableHi` tag provenance
-                        // per `(field, range)`. Fail closed rather than silently tagging
-                        // range >= 1 descriptors as range 0.
+                    let all_samplers = ranges
+                        .iter()
+                        .all(|r| matches!(r.kind, DescriptorKind::Sampler));
+                    let no_samplers = ranges
+                        .iter()
+                        .all(|r| !matches!(r.kind, DescriptorKind::Sampler));
+                    if !all_samplers && !no_samplers {
                         maybe_emit_fssm_sgpr_diag(
                             diag_ctx,
-                            "multi_range_table",
+                            "mixed_table_heap_kinds",
                             &[],
                             real_sgpr_reads,
                             &[],
                             root_sig,
                         );
                         return Err(ShaderBridgeError::Unsupported(
-                            "NOBC FSSM Table 1 multi-range descriptor table unsupported",
+                            "NOBC FSSM Table 1 mixed descriptor-table heap kinds unsupported",
                         ));
                     }
+                    // Architectural invariant: D3D12 lays out all ranges of a single
+                    // `DescriptorTable` parameter contiguously in one heap starting at
+                    // `start_slot` (`cmdlist.rs::record_root_table`). `VkHost::set_table_now`
+                    // writes `range[0]`'s base address as the unclamped contiguous heap BDA
+                    // (`heap_bda + start_slot * stride`), hardware GFX10.3 shaders receive
+                    // that single contiguous base pointer in one SGPR (or SGPR pair) and
+                    // index ranges `0..N` by positive byte offsets, and `nobc_fssm.rs` uses
+                    // `EmitOptions::default()` (`readonly_resources: &[]`, since
+                    // `emit_vertex_root_with`/`emit_fragment_root_with` supply defaults), so
+                    // no per-range `ReadOnlyResource::TableRange` annotations are lost.
+                    debug_assert!(EmitOptions::default().readonly_resources().is_empty());
                     let field = param_index as usize;
                     if dword_count == 1 {
                         bindings.push((sgpr_start, SgprBinding::TablePtr32 { field, range: 0 }));
@@ -2580,16 +2738,34 @@ fn build_root_layout_and_bindings_table1(
             if !entry_is_read(entry) {
                 continue;
             }
-            let Some((sgpr_start, dword_count)) = entry.sgpr_span() else {
-                continue;
-            };
-            let field = shapes.len();
-            shapes.push(RootShape::Constants(dword_count));
-            for i in 0..dword_count {
-                bindings.push((
-                    sgpr_start + i as u8,
-                    SgprBinding::Constant { field, dword: i },
-                ));
+            match entry {
+                FssmTable1Entry::Descriptor {
+                    dword_count,
+                    sgpr_start,
+                    ..
+                } => {
+                    let field = shapes.len();
+                    shapes.push(RootShape::Descriptor);
+                    for i in 0..dword_count {
+                        bindings.push((
+                            sgpr_start + i as u8,
+                            SgprBinding::Descriptor { field, dword: i },
+                        ));
+                    }
+                }
+                _ => {
+                    let Some((sgpr_start, dword_count)) = entry.sgpr_span() else {
+                        continue;
+                    };
+                    let field = shapes.len();
+                    shapes.push(RootShape::Constants(dword_count));
+                    for i in 0..dword_count {
+                        bindings.push((
+                            sgpr_start + i as u8,
+                            SgprBinding::Constant { field, dword: i },
+                        ));
+                    }
+                }
             }
         }
         let root_block = RootBlock::layout(&shapes, false)?;
@@ -3021,23 +3197,32 @@ fn collect_real_source_reads(
     program: &ir::Program,
     stage: ShaderStage,
     elided_swappcs: &[usize],
-) -> (BTreeSet<u8>, BTreeSet<u8>, Vec<usize>) {
+) -> (BTreeSet<u8>, BTreeSet<u8>, Vec<usize>, Option<&'static str>) {
     use std::collections::HashMap;
 
     // In GFX10.3 fragment shaders, the hardware passes `PRIM_MASK` in an entry
     // SGPR and the prolog copies it into `m0` solely for `v_interp_*`.
-    let m0_only_for_vintrp = stage == ShaderStage::Fragment
-        && !program.blocks.iter().flat_map(|b| &b.insts).any(|inst| {
-            inst.read(Reg::S(M0_SGPR)).is_some()
-                && !matches!(inst.fields, Fields::Vintrp { .. })
-                && !matches!(
-                    (&inst.fields, inst.name()),
-                    (
-                        Fields::Valu(_),
-                        "v_interp_p1ll_f16" | "v_interp_p1lv_f16" | "v_interp_p2_f16"
+    let m0_other = if stage == ShaderStage::Fragment {
+        program
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .find(|inst| {
+                inst.read(Reg::S(M0_SGPR)).is_some()
+                    && !matches!(inst.fields, Fields::Vintrp { .. })
+                    && !matches!(
+                        (&inst.fields, inst.name()),
+                        (
+                            Fields::Valu(_),
+                            "v_interp_p1ll_f16" | "v_interp_p1lv_f16" | "v_interp_p2_f16"
+                        )
                     )
-                )
-        });
+            })
+            .map(|inst| inst.name())
+    } else {
+        None
+    };
+    let m0_only_for_vintrp = stage == ShaderStage::Fragment && m0_other.is_none();
 
     let mut entry_vgprs: HashMap<Value, u8> = HashMap::new();
     let mut entry_sgprs: HashMap<Value, u8> = HashMap::new();
@@ -3276,7 +3461,7 @@ fn collect_real_source_reads(
         }
     }
 
-    (read_vgprs, read_sgprs, prim_mask_m0_inits)
+    (read_vgprs, read_sgprs, prim_mask_m0_inits, m0_other)
 }
 
 #[cfg(test)]
@@ -3320,11 +3505,13 @@ mod tests {
     fn collect_uncovered_sgpr_insts_reports_unique_mnemonics_and_operands() {
         // s_load_dwordx4 s[4:7], s[0:1], 0x0  (SMEM op 0x02, sdata=4, sbase=0, soffset=NULL/125)
         // s_add_u32 s8, s2, s3
-        // s_add_u32 s9, s2, s3 (duplicate mnemonic+operands -> deduplicated)
+        // s_add_u32 s8, s2, s3 (duplicate mnemonic+dst+operands -> deduplicated)
+        // s_add_u32 s9, s2, s3 (distinct dst -> reported separately)
         // s_endpgm
         let words = [
             0xF400_0000u32 | (0x02 << 18) | (4 << 6),
             125u32 << 25,
+            0x8000_0000u32 | (8 << 16) | (3 << 8) | 2,
             0x8000_0000u32 | (8 << 16) | (3 << 8) | 2,
             0x8000_0000u32 | (9 << 16) | (3 << 8) | 2,
             S_ENDPGM,
@@ -3339,7 +3526,8 @@ mod tests {
             insts,
             vec![
                 "s_load_dwordx4(s[0:1])".to_string(),
-                "s_add_u32(s2,s3)".to_string(),
+                "s_add_u32(s8<-s2,s3)".to_string(),
+                "s_add_u32(s9<-s2,s3)".to_string(),
             ]
         );
         // Empty uncovered slice returns immediately with no entries.
@@ -3362,11 +3550,11 @@ mod tests {
         let insts = collect_uncovered_sgpr_insts_from_isa(&isa, &[0, 1, 2, 3, 4, 5, 6, 7])
             .expect("decode and analyze");
         assert_eq!(insts.len(), MAX_FSSM_DIAG_INSTS);
-        assert_eq!(insts[0], "s_mov_b32(s0)");
-        assert_eq!(insts[5], "s_mov_b32(s5)");
+        assert_eq!(insts[0], "s_mov_b32(s16<-s0)");
+        assert_eq!(insts[5], "s_mov_b32(s21<-s5)");
 
         let rmw_insts = collect_uncovered_sgpr_insts_from_isa(&isa, &[7]).expect("decode rmw");
-        assert_eq!(rmw_insts, vec!["s_addk_i32(s7)".to_string()]);
+        assert_eq!(rmw_insts, vec!["s_addk_i32(s7<-s7)".to_string()]);
     }
 
     #[test]
@@ -3392,7 +3580,7 @@ mod tests {
             isa.extend_from_slice(&w.to_le_bytes());
         }
         let insts = collect_uncovered_sgpr_insts_from_isa(&isa, &[0]).expect("decode phi cfg");
-        assert_eq!(insts, vec!["s_add_u32(s0)".to_string()]);
+        assert_eq!(insts, vec!["s_add_u32(s3<-s0)".to_string()]);
     }
 
     #[test]
