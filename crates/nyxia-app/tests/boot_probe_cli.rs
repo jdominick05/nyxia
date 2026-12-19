@@ -122,6 +122,25 @@ fn child_process_boot_probe_cli_flags_verbosity_env_and_summary_json() {
     assert_eq!(value0["first_nonblack_frame_dumped"], false);
     assert!(value0["first_nonblack_frame_dimensions"].is_null());
     assert!(value0["first_nonblack_frame_index"].is_null());
+    for key in [
+        "successful_compute_psos",
+        "successful_graphics_psos",
+        "compute_dispatches",
+        "draw_calls",
+        "command_list_submissions",
+        "completed_gpu_submissions",
+        "presented_frames",
+        "draw_calls_attempted",
+        "draw_calls_rejected",
+        "compute_dispatches_attempted",
+        "compute_dispatches_rejected",
+        "execute_indirect_calls",
+        "render_target_clears",
+        "cmdlist_close_errors",
+        "cmdlist_reset_errors",
+    ] {
+        assert_eq!(value0["gpu_milestones"][key], 0, "unexpected {key}");
+    }
     assert!(!raw0.contains(&tmp_display));
     assert!(!raw0.contains(".szvd"));
     assert!(!raw0.contains("bench.szvd"));

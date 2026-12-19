@@ -912,6 +912,8 @@ unsafe extern "win64" fn cmd_get_type(this: *mut c_void) -> D3D12_COMMAND_LIST_T
 unsafe extern "win64" fn cmd_close(this: *mut c_void) -> HRESULT {
     // SAFETY: Valid command list pointer.
     let Some(obj) = (unsafe { ID3D12GraphicsCommandList::from_raw(this) }) else {
+        crate::trace::record_cmdlist_close_error();
+        crate::trace::trace_cmdlist_lifecycle_error("Close", "null_this");
         return E_INVALIDARG;
     };
     let mut rec = obj
@@ -920,6 +922,8 @@ unsafe extern "win64" fn cmd_close(this: *mut c_void) -> HRESULT {
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     if rec.closed {
+        crate::trace::record_cmdlist_close_error();
+        crate::trace::trace_cmdlist_lifecycle_error("Close", "already_closed");
         return E_INVALIDARG;
     }
     rec.end_pass_if_active(&*obj.state.host);
@@ -931,7 +935,12 @@ unsafe extern "win64" fn cmd_close(this: *mut c_void) -> HRESULT {
         }
     }
     rec.closed = true;
-    if rec.last_error.is_some() {
+    if let Some(err) = rec.last_error.as_ref() {
+        crate::trace::record_cmdlist_close_error();
+        crate::trace::trace_cmdlist_lifecycle_error(
+            "Close",
+            crate::trace::classify_host_pipeline_error(err),
+        );
         E_FAIL
     } else {
         S_OK
@@ -947,6 +956,8 @@ unsafe fn cmd_reset_inner(
 ) -> HRESULT {
     // SAFETY: Valid command list pointer.
     let Some(obj) = (unsafe { ID3D12GraphicsCommandList::from_raw(this) }) else {
+        crate::trace::record_cmdlist_reset_error();
+        crate::trace::trace_cmdlist_lifecycle_error("Reset", "null_this");
         return E_INVALIDARG;
     };
     let should_wait = {
@@ -962,6 +973,8 @@ unsafe fn cmd_reset_inner(
         // previously closed (and potentially submitted) command list. On failure, leave
         // `scratch_buffers` intact and fail the reset.
         if obj.state.host.wait_idle().is_err() {
+            crate::trace::record_cmdlist_reset_error();
+            crate::trace::trace_cmdlist_lifecycle_error("Reset", "wait_idle_failed");
             return E_FAIL;
         }
     }
@@ -981,6 +994,8 @@ unsafe fn cmd_reset_inner(
             seg.id
         } else {
             let Ok(id) = obj.state.host.create_command_list(wanted) else {
+                crate::trace::record_cmdlist_reset_error();
+                crate::trace::trace_cmdlist_lifecycle_error("Reset", "create_segment_failed");
                 return E_FAIL;
             };
             rec.segments.push(Segment {
@@ -994,6 +1009,8 @@ unsafe fn cmd_reset_inner(
             obj.state.host.destroy_buffer(buf_id);
         }
         if obj.state.host.begin_command_list(seg_id).is_err() {
+            crate::trace::record_cmdlist_reset_error();
+            crate::trace::trace_cmdlist_lifecycle_error("Reset", "begin_failed");
             return E_FAIL;
         }
         rec.closed = false;
@@ -1076,8 +1093,11 @@ unsafe extern "win64" fn cmd_draw_instanced(
     start_vertex_location: u32,
     start_instance_location: u32,
 ) {
+    crate::trace::record_draw_call_attempted();
     // SAFETY: Valid command list pointer.
     let Some(obj) = (unsafe { ID3D12GraphicsCommandList::from_raw(this) }) else {
+        crate::trace::record_draw_call_rejected();
+        crate::trace::trace_cmdlist_draw_rejected("DrawInstanced", "null_this");
         return;
     };
     let mut rec = obj
@@ -1085,7 +1105,14 @@ unsafe extern "win64" fn cmd_draw_instanced(
         .recording
         .lock()
         .unwrap_or_else(|p| p.into_inner());
+    if rec.closed {
+        crate::trace::record_draw_call_rejected();
+        crate::trace::trace_cmdlist_draw_rejected("DrawInstanced", "closed");
+        return;
+    }
     let Some(cmd) = rec.ensure_pass_open(&*obj.state.host) else {
+        crate::trace::record_draw_call_rejected();
+        crate::trace::trace_cmdlist_draw_rejected("DrawInstanced", "ensure_pass_open_failed");
         return;
     };
     let args = DrawArgs {
@@ -1095,8 +1122,15 @@ unsafe extern "win64" fn cmd_draw_instanced(
         first_instance: start_instance_location,
     };
     let r = obj.state.host.draw(cmd, args);
-    if r.is_ok() {
-        crate::trace::record_draw_call();
+    match &r {
+        Ok(()) => crate::trace::record_draw_call(),
+        Err(e) => {
+            crate::trace::record_draw_call_rejected();
+            crate::trace::trace_cmdlist_draw_rejected(
+                "DrawInstanced",
+                crate::trace::classify_host_pipeline_error(e),
+            );
+        }
     }
     rec.record_err(r);
 }
@@ -1109,8 +1143,11 @@ unsafe extern "win64" fn cmd_draw_indexed_instanced(
     base_vertex_location: i32,
     start_instance_location: u32,
 ) {
+    crate::trace::record_draw_call_attempted();
     // SAFETY: Valid command list pointer.
     let Some(obj) = (unsafe { ID3D12GraphicsCommandList::from_raw(this) }) else {
+        crate::trace::record_draw_call_rejected();
+        crate::trace::trace_cmdlist_draw_rejected("DrawIndexedInstanced", "null_this");
         return;
     };
     let mut rec = obj
@@ -1118,7 +1155,17 @@ unsafe extern "win64" fn cmd_draw_indexed_instanced(
         .recording
         .lock()
         .unwrap_or_else(|p| p.into_inner());
+    if rec.closed {
+        crate::trace::record_draw_call_rejected();
+        crate::trace::trace_cmdlist_draw_rejected("DrawIndexedInstanced", "closed");
+        return;
+    }
     let Some(cmd) = rec.ensure_pass_open(&*obj.state.host) else {
+        crate::trace::record_draw_call_rejected();
+        crate::trace::trace_cmdlist_draw_rejected(
+            "DrawIndexedInstanced",
+            "ensure_pass_open_failed",
+        );
         return;
     };
     let args = DrawIndexedArgs {
@@ -1129,15 +1176,25 @@ unsafe extern "win64" fn cmd_draw_indexed_instanced(
         first_instance: start_instance_location,
     };
     let r = obj.state.host.draw_indexed(cmd, args);
-    if r.is_ok() {
-        crate::trace::record_draw_call();
+    match &r {
+        Ok(()) => crate::trace::record_draw_call(),
+        Err(e) => {
+            crate::trace::record_draw_call_rejected();
+            crate::trace::trace_cmdlist_draw_rejected(
+                "DrawIndexedInstanced",
+                crate::trace::classify_host_pipeline_error(e),
+            );
+        }
     }
     rec.record_err(r);
 }
 
 unsafe extern "win64" fn cmd_dispatch(this: *mut c_void, x: u32, y: u32, z: u32) {
+    crate::trace::record_compute_dispatch_attempted();
     // SAFETY: Valid command list pointer.
     let Some(obj) = (unsafe { ID3D12GraphicsCommandList::from_raw(this) }) else {
+        crate::trace::record_compute_dispatch_rejected();
+        crate::trace::trace_cmdlist_dispatch_rejected("null_this");
         return;
     };
     let mut rec = obj
@@ -1145,13 +1202,26 @@ unsafe extern "win64" fn cmd_dispatch(this: *mut c_void, x: u32, y: u32, z: u32)
         .recording
         .lock()
         .unwrap_or_else(|p| p.into_inner());
+    if rec.closed {
+        crate::trace::record_compute_dispatch_rejected();
+        crate::trace::trace_cmdlist_dispatch_rejected("closed");
+        return;
+    }
     rec.end_pass_if_active(&*obj.state.host);
     let Some(cmd) = rec.ensure_segment_kind(&*obj.state.host, CommandListKind::Compute) else {
+        crate::trace::record_compute_dispatch_rejected();
+        crate::trace::trace_cmdlist_dispatch_rejected("ensure_segment_failed");
         return;
     };
     let r = obj.state.host.dispatch(cmd, DispatchArgs::new(x, y, z));
-    if r.is_ok() {
-        crate::trace::record_compute_dispatch();
+    match &r {
+        Ok(()) => crate::trace::record_compute_dispatch(),
+        Err(e) => {
+            crate::trace::record_compute_dispatch_rejected();
+            crate::trace::trace_cmdlist_dispatch_rejected(
+                crate::trace::classify_host_pipeline_error(e),
+            );
+        }
     }
     rec.record_err(r);
 }
@@ -2548,6 +2618,11 @@ unsafe extern "win64" fn cmd_om_set_render_targets(
     rec.end_pass_if_active(&*obj.state.host);
     rec.bound_rtvs = rtvs;
     rec.bound_dsv = dsv;
+    crate::trace::trace_cmdlist_rt_event(
+        "OMSetRenderTargets",
+        rec.bound_rtvs.len() as u32,
+        rec.bound_dsv.is_some(),
+    );
 }
 
 unsafe extern "win64" fn cmd_clear_depth_stencil_view(
@@ -2654,6 +2729,10 @@ unsafe extern "win64" fn cmd_clear_render_target_view(
     };
     let cmd = seg.id;
     let r = obj.state.host.clear_render_target(cmd, view, color);
+    if r.is_ok() {
+        crate::trace::record_render_target_clear();
+        crate::trace::trace_cmdlist_rt_event("ClearRenderTargetView", 1, false);
+    }
     rec.record_err(r);
 }
 
@@ -4056,12 +4135,14 @@ unsafe extern "win64" fn stub_end_event(_this: *mut c_void) {}
 unsafe extern "win64" fn stub_execute_indirect(
     _this: *mut c_void,
     _command_signature: *mut c_void,
-    _max_command_count: u32,
+    max_command_count: u32,
     _argument_buffer: *mut c_void,
     _argument_buffer_offset: u64,
-    _count_buffer: *mut c_void,
+    count_buffer: *mut c_void,
     _count_buffer_offset: u64,
 ) {
+    crate::trace::record_execute_indirect_call();
+    crate::trace::trace_cmdlist_execute_indirect(max_command_count, !count_buffer.is_null());
 }
 
 /// Classification of the observed `this` pointer for slot 131/132/139 handler tracing.

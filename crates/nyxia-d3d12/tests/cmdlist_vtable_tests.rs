@@ -5,10 +5,28 @@
 use std::collections::HashSet;
 use std::ffi::c_void;
 use std::mem::{align_of, offset_of, size_of};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock};
 
-use gantry_host_api::HostGpu;
+use gantry_host_api::command::{
+    Barrier, BufferCopy, BufferTextureCopy, CommandListKind, DescriptorTable, DispatchArgs,
+    DrawArgs, DrawIndexedArgs, IndexBufferView, RenderPassDesc, RootConstants, RootDescriptor,
+    ScissorRect, SubmitDesc, TextureCopy, VertexBufferView, Viewport,
+};
+use gantry_host_api::descriptor::{
+    Descriptor, DescriptorCopy, DescriptorHeapDesc, DescriptorRange,
+};
+use gantry_host_api::device::{AdapterInfo, DeviceInfo, Features};
 use gantry_host_api::mock::MockHost;
+use gantry_host_api::pipeline::{ComputePipelineDesc, GraphicsPipelineDesc, RootSignatureDesc};
+use gantry_host_api::resource::{
+    BufferDesc, GpuAddress, MappedRange, TextureDesc, TextureViewDesc,
+};
+use gantry_host_api::swapchain::{AcquiredImage, PresentResult, SwapchainDesc, SwapchainInfo};
+use gantry_host_api::{
+    BufferId, CommandListId, ComputePipelineId, DescriptorHeapId, FenceId, GpuError, GpuResult,
+    GraphicsPipelineId, HostGpu, RootSignatureId, SwapchainId, TextureId, TextureViewId,
+};
 
 use nyxia_d3d12::cmdlist::{
     BufferAddressRegistry, CommandListState, ID3D12GraphicsCommandList,
@@ -16,17 +34,29 @@ use nyxia_d3d12::cmdlist::{
     XboxGraphicsCommandListExtensionFn, format_xbox_cmdlist_ext_slot_trace, new_command_list,
 };
 use nyxia_d3d12::com::{
-    ComImpl, ComPtr, E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, E_POINTER, GUID, HRESULT,
+    ComImpl, ComPtr, E_FAIL, E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, E_POINTER, GUID, HRESULT,
     IID_ID3D12COMMAND_LIST, IID_ID3D12DEVICE_CHILD, IID_ID3D12GRAPHICS_COMMAND_LIST,
     IID_ID3D12OBJECT, IID_IUNKNOWN, IUnknownVtbl, S_OK,
 };
+use nyxia_d3d12::device::create_device;
 use nyxia_d3d12::heap::DescriptorRegistry;
-use nyxia_d3d12::trace::format_hr;
+use nyxia_d3d12::trace::{
+    GpuExecutionMilestonesSnapshot, format_hr, snapshot_gpu_execution_milestones,
+};
 use nyxia_d3d12::types::{
     D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_LIST_TYPE_BUNDLE, D3D12_COMMAND_LIST_TYPE_COMPUTE,
     D3D12_COMMAND_LIST_TYPE_COPY, D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_CPU_DESCRIPTOR_HANDLE,
-    D3D12_GPU_DESCRIPTOR_HANDLE, D3D12_RECT,
+    D3D12_DESCRIPTOR_HEAP_DESC, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+    D3D12_GPU_DESCRIPTOR_HANDLE, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES,
+    D3D12_HEAP_TYPE_DEFAULT, D3D12_RECT, D3D12_RENDER_TARGET_VIEW_DESC, D3D12_RESOURCE_DESC,
+    D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+    D3D12_RESOURCE_STATE_COMMON, D3D12_TEXTURE_LAYOUT_UNKNOWN, DXGI_FORMAT_R8G8B8A8_UNORM,
+    DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
 };
+
+/// Serializes exact-delta global milestone assertions against sibling tests in this binary that
+/// exercise draw/dispatch/execute_indirect/close/reset paths.
+static TELEMETRY_LOCK: RwLock<()> = RwLock::new(());
 
 fn new_list(list_type: D3D12_COMMAND_LIST_TYPE) -> ComPtr<ID3D12GraphicsCommandList> {
     let host: Arc<dyn HostGpu> = Arc::new(MockHost::new());
@@ -303,6 +333,7 @@ fn base_object_and_device_child_slots_have_expected_safe_results() {
 
 #[test]
 fn new_public_void_stubs_do_not_dereference_arguments() {
+    let _telemetry_guard = TELEMETRY_LOCK.read().unwrap_or_else(|p| p.into_inner());
     let cl = new_direct_list();
     let dvt = unsafe { &*cl.vtbl };
     let vtbl = unsafe { *(cl.as_void_ptr() as *const *const usize) };
@@ -556,6 +587,7 @@ fn new_public_void_stubs_do_not_dereference_arguments() {
 
 #[test]
 fn representative_existing_handlers_on_null_and_minimal_args() {
+    let _telemetry_guard = TELEMETRY_LOCK.read().unwrap_or_else(|p| p.into_inner());
     let cl = new_direct_list();
     let dvt = unsafe { &*cl.vtbl };
     let vtbl = unsafe { *(cl.as_void_ptr() as *const *const usize) };
@@ -1106,4 +1138,554 @@ fn inline_header_scratch_writes_are_isolated_and_rezeroed_on_reset_and_clear_sta
     unsafe { (dvt.clear_state)(list, std::ptr::null_mut()) };
     unsafe { assert_inline_header_zeroed(base) };
     assert_eq!(unsafe { (dvt.close)(list) }, S_OK);
+}
+
+#[derive(Default)]
+struct TelemetryFaultHost {
+    inner: MockHost,
+    fail_draw: AtomicBool,
+    fail_dispatch: AtomicBool,
+    fail_begin_render_pass: AtomicBool,
+    fail_create_cmdlist: AtomicBool,
+    fail_begin_cmdlist: AtomicBool,
+    fail_clear_rt: AtomicBool,
+}
+
+impl HostGpu for TelemetryFaultHost {
+    fn adapter_info(&self) -> &AdapterInfo {
+        self.inner.adapter_info()
+    }
+    fn features(&self) -> &Features {
+        self.inner.features()
+    }
+    fn device_info(&self) -> DeviceInfo {
+        self.inner.device_info()
+    }
+    fn create_buffer(&self, desc: &BufferDesc) -> GpuResult<BufferId> {
+        self.inner.create_buffer(desc)
+    }
+    fn destroy_buffer(&self, buffer: BufferId) {
+        self.inner.destroy_buffer(buffer);
+    }
+    fn buffer_desc(&self, buffer: BufferId) -> GpuResult<BufferDesc> {
+        self.inner.buffer_desc(buffer)
+    }
+    fn buffer_address(&self, buffer: BufferId) -> GpuResult<GpuAddress> {
+        self.inner.buffer_address(buffer)
+    }
+    fn map_buffer(&self, buffer: BufferId, offset: u64, size: u64) -> GpuResult<MappedRange<'_>> {
+        self.inner.map_buffer(buffer, offset, size)
+    }
+    fn unmap_buffer(&self, range: MappedRange<'_>) {
+        self.inner.unmap_buffer(range);
+    }
+    fn create_texture(&self, desc: &TextureDesc) -> GpuResult<TextureId> {
+        self.inner.create_texture(desc)
+    }
+    fn destroy_texture(&self, texture: TextureId) {
+        self.inner.destroy_texture(texture);
+    }
+    fn texture_desc(&self, texture: TextureId) -> GpuResult<TextureDesc> {
+        self.inner.texture_desc(texture)
+    }
+    fn create_texture_view(&self, desc: &TextureViewDesc) -> GpuResult<TextureViewId> {
+        self.inner.create_texture_view(desc)
+    }
+    fn destroy_texture_view(&self, view: TextureViewId) {
+        self.inner.destroy_texture_view(view);
+    }
+    fn create_descriptor_heap(&self, desc: &DescriptorHeapDesc) -> GpuResult<DescriptorHeapId> {
+        self.inner.create_descriptor_heap(desc)
+    }
+    fn destroy_descriptor_heap(&self, heap: DescriptorHeapId) {
+        self.inner.destroy_descriptor_heap(heap);
+    }
+    fn write_descriptors(
+        &self,
+        heap: DescriptorHeapId,
+        first_slot: u32,
+        descriptors: &[Descriptor],
+    ) -> GpuResult<()> {
+        self.inner.write_descriptors(heap, first_slot, descriptors)
+    }
+    fn descriptors_written(&self, range: DescriptorRange) {
+        self.inner.descriptors_written(range);
+    }
+    fn copy_descriptors(&self, copies: &[DescriptorCopy]) -> GpuResult<()> {
+        self.inner.copy_descriptors(copies)
+    }
+    fn create_root_signature(&self, desc: &RootSignatureDesc<'_>) -> GpuResult<RootSignatureId> {
+        self.inner.create_root_signature(desc)
+    }
+    fn destroy_root_signature(&self, signature: RootSignatureId) {
+        self.inner.destroy_root_signature(signature);
+    }
+    fn create_graphics_pipeline(
+        &self,
+        desc: &GraphicsPipelineDesc<'_>,
+    ) -> GpuResult<GraphicsPipelineId> {
+        self.inner.create_graphics_pipeline(desc)
+    }
+    fn destroy_graphics_pipeline(&self, pipeline: GraphicsPipelineId) {
+        self.inner.destroy_graphics_pipeline(pipeline);
+    }
+    fn create_compute_pipeline(
+        &self,
+        desc: &ComputePipelineDesc<'_>,
+    ) -> GpuResult<ComputePipelineId> {
+        self.inner.create_compute_pipeline(desc)
+    }
+    fn destroy_compute_pipeline(&self, pipeline: ComputePipelineId) {
+        self.inner.destroy_compute_pipeline(pipeline);
+    }
+    fn create_command_list(&self, kind: CommandListKind) -> GpuResult<CommandListId> {
+        if self.fail_create_cmdlist.load(Ordering::Acquire) {
+            return Err(GpuError::OutOfMemory);
+        }
+        self.inner.create_command_list(kind)
+    }
+    fn destroy_command_list(&self, list: CommandListId) {
+        self.inner.destroy_command_list(list);
+    }
+    fn begin_command_list(&self, list: CommandListId) -> GpuResult<()> {
+        if self.fail_begin_cmdlist.load(Ordering::Acquire) {
+            return Err(GpuError::DeviceLost);
+        }
+        self.inner.begin_command_list(list)
+    }
+    fn end_command_list(&self, list: CommandListId) -> GpuResult<()> {
+        self.inner.end_command_list(list)
+    }
+    fn reset_command_list(&self, list: CommandListId) -> GpuResult<()> {
+        self.inner.reset_command_list(list)
+    }
+    fn barriers(&self, list: CommandListId, barriers: &[Barrier]) -> GpuResult<()> {
+        self.inner.barriers(list, barriers)
+    }
+    fn copy_buffer(&self, list: CommandListId, copy: &BufferCopy) -> GpuResult<()> {
+        self.inner.copy_buffer(list, copy)
+    }
+    fn copy_texture(&self, list: CommandListId, copy: &TextureCopy) -> GpuResult<()> {
+        self.inner.copy_texture(list, copy)
+    }
+    fn copy_buffer_to_texture(
+        &self,
+        list: CommandListId,
+        copy: &BufferTextureCopy,
+    ) -> GpuResult<()> {
+        self.inner.copy_buffer_to_texture(list, copy)
+    }
+    fn copy_texture_to_buffer(
+        &self,
+        list: CommandListId,
+        copy: &BufferTextureCopy,
+    ) -> GpuResult<()> {
+        self.inner.copy_texture_to_buffer(list, copy)
+    }
+    fn clear_render_target(
+        &self,
+        list: CommandListId,
+        view: TextureViewId,
+        color: [f32; 4],
+    ) -> GpuResult<()> {
+        if self.fail_clear_rt.load(Ordering::Acquire) {
+            return Err(GpuError::DeviceLost);
+        }
+        self.inner.clear_render_target(list, view, color)
+    }
+    fn clear_depth_stencil(
+        &self,
+        list: CommandListId,
+        view: TextureViewId,
+        depth: f32,
+        stencil: u8,
+    ) -> GpuResult<()> {
+        self.inner.clear_depth_stencil(list, view, depth, stencil)
+    }
+    fn begin_render_pass(&self, list: CommandListId, desc: &RenderPassDesc<'_>) -> GpuResult<()> {
+        if self.fail_begin_render_pass.load(Ordering::Acquire) {
+            return Err(GpuError::InvalidArgument("pass_failed"));
+        }
+        self.inner.begin_render_pass(list, desc)
+    }
+    fn end_render_pass(&self, list: CommandListId) -> GpuResult<()> {
+        self.inner.end_render_pass(list)
+    }
+    fn set_viewports(&self, list: CommandListId, viewports: &[Viewport]) -> GpuResult<()> {
+        self.inner.set_viewports(list, viewports)
+    }
+    fn set_scissors(&self, list: CommandListId, scissors: &[ScissorRect]) -> GpuResult<()> {
+        self.inner.set_scissors(list, scissors)
+    }
+    fn bind_graphics_pipeline(
+        &self,
+        list: CommandListId,
+        pipeline: GraphicsPipelineId,
+    ) -> GpuResult<()> {
+        self.inner.bind_graphics_pipeline(list, pipeline)
+    }
+    fn bind_compute_pipeline(
+        &self,
+        list: CommandListId,
+        pipeline: ComputePipelineId,
+    ) -> GpuResult<()> {
+        self.inner.bind_compute_pipeline(list, pipeline)
+    }
+    fn set_root_constants(
+        &self,
+        list: CommandListId,
+        constants: RootConstants<'_>,
+    ) -> GpuResult<()> {
+        self.inner.set_root_constants(list, constants)
+    }
+    fn set_root_descriptor(
+        &self,
+        list: CommandListId,
+        descriptor: RootDescriptor,
+    ) -> GpuResult<()> {
+        self.inner.set_root_descriptor(list, descriptor)
+    }
+    fn set_descriptor_table(
+        &self,
+        list: CommandListId,
+        table: DescriptorTable<'_>,
+    ) -> GpuResult<()> {
+        self.inner.set_descriptor_table(list, table)
+    }
+    fn set_vertex_buffers(
+        &self,
+        list: CommandListId,
+        first_slot: u32,
+        views: &[VertexBufferView],
+    ) -> GpuResult<()> {
+        self.inner.set_vertex_buffers(list, first_slot, views)
+    }
+    fn set_index_buffer(&self, list: CommandListId, view: IndexBufferView) -> GpuResult<()> {
+        self.inner.set_index_buffer(list, view)
+    }
+    fn draw(&self, _list: CommandListId, _args: DrawArgs) -> GpuResult<()> {
+        if self.fail_draw.load(Ordering::Acquire) {
+            Err(GpuError::DeviceLost)
+        } else {
+            Ok(())
+        }
+    }
+    fn draw_indexed(&self, _list: CommandListId, _args: DrawIndexedArgs) -> GpuResult<()> {
+        if self.fail_draw.load(Ordering::Acquire) {
+            Err(GpuError::DeviceLost)
+        } else {
+            Ok(())
+        }
+    }
+    fn dispatch(&self, _list: CommandListId, _args: DispatchArgs) -> GpuResult<()> {
+        if self.fail_dispatch.load(Ordering::Acquire) {
+            Err(GpuError::OutOfMemory)
+        } else {
+            Ok(())
+        }
+    }
+    fn create_fence(&self, initial_value: u64) -> GpuResult<FenceId> {
+        self.inner.create_fence(initial_value)
+    }
+    fn destroy_fence(&self, fence: FenceId) {
+        self.inner.destroy_fence(fence);
+    }
+    fn fence_value(&self, fence: FenceId) -> GpuResult<u64> {
+        self.inner.fence_value(fence)
+    }
+    fn submit(&self, desc: &SubmitDesc<'_>) -> GpuResult<()> {
+        self.inner.submit(desc)
+    }
+    fn wait_fence(&self, fence: FenceId, value: u64, timeout_ns: Option<u64>) -> GpuResult<()> {
+        self.inner.wait_fence(fence, value, timeout_ns)
+    }
+    fn wait_idle(&self) -> GpuResult<()> {
+        self.inner.wait_idle()
+    }
+    fn create_swapchain(&self, desc: &SwapchainDesc) -> GpuResult<SwapchainId> {
+        self.inner.create_swapchain(desc)
+    }
+    fn destroy_swapchain(&self, swapchain: SwapchainId) {
+        self.inner.destroy_swapchain(swapchain);
+    }
+    fn swapchain_info(&self, swapchain: SwapchainId) -> GpuResult<SwapchainInfo> {
+        self.inner.swapchain_info(swapchain)
+    }
+    fn acquire_next_image(
+        &self,
+        swapchain: SwapchainId,
+        timeout_ns: Option<u64>,
+    ) -> GpuResult<AcquiredImage> {
+        self.inner.acquire_next_image(swapchain, timeout_ns)
+    }
+    fn present(&self, swapchain: SwapchainId, image: AcquiredImage) -> GpuResult<PresentResult> {
+        self.inner.present(swapchain, image)
+    }
+    fn resize_swapchain(
+        &self,
+        swapchain: SwapchainId,
+        width: u32,
+        height: u32,
+    ) -> GpuResult<SwapchainInfo> {
+        self.inner.resize_swapchain(swapchain, width, height)
+    }
+}
+
+#[test]
+fn cmdlist_telemetry_counts_attempted_rejected_succeeded_indirect_clear_and_lifecycle_errors() {
+    let _telemetry_guard = TELEMETRY_LOCK.write().unwrap_or_else(|p| p.into_inner());
+
+    let host = Arc::new(TelemetryFaultHost::default());
+    let host_dyn: Arc<dyn HostGpu> = host.clone();
+    let dev = create_device(host_dyn);
+    let dev_vtbl = unsafe { &*dev.vtbl };
+
+    // Create an RTV heap and render-target texture so OMSetRenderTargets and
+    // ClearRenderTargetView hit their live host paths.
+    let heap_desc = D3D12_DESCRIPTOR_HEAP_DESC {
+        ty: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+        num_descriptors: 1,
+        flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+        node_mask: 0,
+    };
+    let mut rtv_heap: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            (dev_vtbl.create_descriptor_heap)(
+                dev.as_void_ptr(),
+                &heap_desc,
+                &IID_ID3D12OBJECT,
+                &mut rtv_heap,
+            )
+        },
+        S_OK
+    );
+    let heap_props = D3D12_HEAP_PROPERTIES {
+        ty: D3D12_HEAP_TYPE_DEFAULT,
+        cpu_page_property: 0,
+        memory_pool_preference: 0,
+        creation_node_mask: 1,
+        visible_node_mask: 1,
+    };
+    let tex_desc = D3D12_RESOURCE_DESC {
+        dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        alignment: 0,
+        width: 4,
+        height: 4,
+        depth_or_array_size: 1,
+        mip_levels: 1,
+        format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        sample_desc: DXGI_SAMPLE_DESC {
+            count: 1,
+            quality: 0,
+        },
+        layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+        flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+    };
+    let mut rt_tex: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            (dev_vtbl.create_committed_resource)(
+                dev.as_void_ptr(),
+                &heap_props,
+                D3D12_HEAP_FLAG_NONE,
+                &tex_desc,
+                D3D12_RESOURCE_STATE_COMMON,
+                std::ptr::null(),
+                &IID_ID3D12OBJECT,
+                &mut rt_tex,
+            )
+        },
+        S_OK
+    );
+    let rtv_cpu = {
+        let heap = rtv_heap.cast::<nyxia_d3d12::heap::ID3D12DescriptorHeap>();
+        unsafe { ((*(*heap).vtbl).get_cpu_handle)(rtv_heap) }
+    };
+    let rtv_desc = D3D12_RENDER_TARGET_VIEW_DESC {
+        format: DXGI_FORMAT_UNKNOWN,
+        view_dimension: 4,
+        mip_slice: 0,
+        plane_slice: 0,
+    };
+    unsafe {
+        (dev_vtbl.create_render_target_view)(dev.as_void_ptr(), rt_tex, &rtv_desc, rtv_cpu);
+    }
+
+    let mut alloc: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            (dev_vtbl.create_command_allocator)(
+                dev.as_void_ptr(),
+                D3D12_COMMAND_LIST_TYPE_DIRECT,
+                &IID_ID3D12OBJECT,
+                &mut alloc,
+            )
+        },
+        S_OK
+    );
+    let mut cl_ptr: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            (dev_vtbl.create_command_list)(
+                dev.as_void_ptr(),
+                0,
+                D3D12_COMMAND_LIST_TYPE_DIRECT,
+                alloc,
+                std::ptr::null_mut(),
+                &IID_ID3D12GRAPHICS_COMMAND_LIST,
+                &mut cl_ptr,
+            )
+        },
+        S_OK
+    );
+    let cl = cl_ptr.cast::<ID3D12GraphicsCommandList>();
+    let dvt = unsafe { &*(*cl).vtbl };
+    let color = [0.2f32, 0.4, 0.6, 1.0];
+
+    let before = snapshot_gpu_execution_milestones();
+
+    // 1. Null-this rejections for draw, draw_indexed, dispatch, close, reset.
+    unsafe {
+        (dvt.draw_instanced)(std::ptr::null_mut(), 3, 1, 0, 0);
+        (dvt.draw_indexed_instanced)(std::ptr::null_mut(), 3, 1, 0, 0, 0);
+        (dvt.dispatch)(std::ptr::null_mut(), 1, 1, 1);
+        assert_eq!((dvt.close)(std::ptr::null_mut()), E_INVALIDARG);
+        assert_eq!(
+            (dvt.reset)(
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut()
+            ),
+            E_INVALIDARG
+        );
+    }
+
+    // 2. Succeeded draws (2) and succeeded ClearRenderTargetView (1).
+    unsafe {
+        (dvt.om_set_render_targets)(cl_ptr, 1, &rtv_cpu, 0, std::ptr::null());
+        (dvt.draw_instanced)(cl_ptr, 3, 1, 0, 0);
+        (dvt.draw_indexed_instanced)(cl_ptr, 3, 1, 0, 0, 0);
+        (dvt.clear_render_target_view)(cl_ptr, rtv_cpu, &color, 0, std::ptr::null());
+    }
+
+    // 3. Invalid ClearRenderTargetView (null color) and host-failed clear do not increment.
+    host.fail_clear_rt.store(true, Ordering::Release);
+    unsafe {
+        (dvt.clear_render_target_view)(cl_ptr, rtv_cpu, std::ptr::null(), 0, std::ptr::null());
+        (dvt.clear_render_target_view)(cl_ptr, rtv_cpu, &color, 0, std::ptr::null());
+    }
+    host.fail_clear_rt.store(false, Ordering::Release);
+
+    // 4. Reset clears last_error; test ensure_pass_open_failed for both draw variants.
+    assert_eq!(unsafe { (dvt.close)(cl_ptr) }, E_FAIL); // from fail_clear_rt
+    assert_eq!(unsafe { (dvt.close)(cl_ptr) }, E_INVALIDARG); // already_closed
+    // Calls while closed increment attempted + rejected.
+    unsafe {
+        (dvt.draw_instanced)(cl_ptr, 3, 1, 0, 0);
+        (dvt.draw_indexed_instanced)(cl_ptr, 3, 1, 0, 0, 0);
+        (dvt.dispatch)(cl_ptr, 1, 1, 1);
+    }
+    assert_eq!(
+        unsafe { (dvt.reset)(cl_ptr, alloc, std::ptr::null_mut()) },
+        S_OK
+    );
+
+    host.fail_begin_render_pass.store(true, Ordering::Release);
+    unsafe {
+        (dvt.om_set_render_targets)(cl_ptr, 1, &rtv_cpu, 0, std::ptr::null());
+        (dvt.draw_instanced)(cl_ptr, 3, 1, 0, 0);
+        (dvt.draw_indexed_instanced)(cl_ptr, 3, 1, 0, 0, 0);
+    }
+    host.fail_begin_render_pass.store(false, Ordering::Release);
+
+    // 5. Host draw / draw_indexed errors.
+    host.fail_draw.store(true, Ordering::Release);
+    unsafe {
+        (dvt.draw_instanced)(cl_ptr, 3, 1, 0, 0);
+        (dvt.draw_indexed_instanced)(cl_ptr, 3, 1, 0, 0, 0);
+    }
+    host.fail_draw.store(false, Ordering::Release);
+
+    // 6. Dispatch: ensure_segment_failed, host error, and success.
+    host.fail_create_cmdlist.store(true, Ordering::Release);
+    unsafe { (dvt.dispatch)(cl_ptr, 1, 1, 1) };
+    host.fail_create_cmdlist.store(false, Ordering::Release);
+
+    host.fail_dispatch.store(true, Ordering::Release);
+    unsafe { (dvt.dispatch)(cl_ptr, 1, 1, 1) };
+    host.fail_dispatch.store(false, Ordering::Release);
+
+    unsafe { (dvt.dispatch)(cl_ptr, 1, 1, 1) };
+
+    // 7. ExecuteIndirect calls (null and non-null sentinel count buffer, never dereferenced).
+    unsafe {
+        (dvt.execute_indirect)(
+            cl_ptr,
+            std::ptr::null_mut(),
+            4,
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+            0,
+        );
+        (dvt.execute_indirect)(
+            cl_ptr,
+            0xDEADusize as *mut c_void,
+            8,
+            0xBEEFusize as *mut c_void,
+            16,
+            0xCAFEusize as *mut c_void,
+            32,
+        );
+    }
+
+    // Close fails due to prior errors, then Reset fails due to begin_command_list failure.
+    assert_eq!(unsafe { (dvt.close)(cl_ptr) }, E_FAIL);
+    host.fail_begin_cmdlist.store(true, Ordering::Release);
+    assert_eq!(
+        unsafe { (dvt.reset)(cl_ptr, alloc, std::ptr::null_mut()) },
+        E_FAIL
+    );
+    host.fail_begin_cmdlist.store(false, Ordering::Release);
+
+    let delta = snapshot_gpu_execution_milestones().saturating_sub(before);
+    assert_eq!(
+        delta,
+        GpuExecutionMilestonesSnapshot {
+            successful_compute_psos: 0,
+            successful_graphics_psos: 0,
+            compute_dispatches: 1,
+            draw_calls: 2,
+            command_list_submissions: 0,
+            completed_gpu_submissions: 0,
+            presented_frames: 0,
+            // null(2) + ok(2) + closed(2) + pass_fail(2) + host_err(2) = 10
+            draw_calls_attempted: 10,
+            // null(2) + closed(2) + pass_fail(2) + host_err(2) = 8
+            draw_calls_rejected: 8,
+            // null(1) + closed(1) + seg_fail(1) + host_err(1) + ok(1) = 5
+            compute_dispatches_attempted: 5,
+            // null(1) + closed(1) + seg_fail(1) + host_err(1) = 4
+            compute_dispatches_rejected: 4,
+            execute_indirect_calls: 2,
+            render_target_clears: 1,
+            // null(1) + fail_clear_rt(1) + already_closed(1) + final E_FAIL(1) = 4
+            cmdlist_close_errors: 4,
+            // null(1) + begin_failed(1) = 2
+            cmdlist_reset_errors: 2,
+        }
+    );
+
+    // Release COM objects created through the device.
+    unsafe {
+        let release = |p: *mut c_void| {
+            let vtbl = &*(*p.cast::<ID3D12GraphicsCommandList>()).vtbl;
+            (vtbl.unknown.release)(p);
+        };
+        release(cl_ptr);
+        release(alloc);
+        release(rt_tex);
+        release(rtv_heap);
+    }
 }

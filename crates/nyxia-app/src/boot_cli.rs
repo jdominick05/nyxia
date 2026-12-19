@@ -663,6 +663,14 @@ fn milestones_summary_from_snapshot(
         command_list_submissions: snapshot.command_list_submissions,
         completed_gpu_submissions: snapshot.completed_gpu_submissions,
         presented_frames: snapshot.presented_frames,
+        draw_calls_attempted: snapshot.draw_calls_attempted,
+        draw_calls_rejected: snapshot.draw_calls_rejected,
+        compute_dispatches_attempted: snapshot.compute_dispatches_attempted,
+        compute_dispatches_rejected: snapshot.compute_dispatches_rejected,
+        execute_indirect_calls: snapshot.execute_indirect_calls,
+        render_target_clears: snapshot.render_target_clears,
+        cmdlist_close_errors: snapshot.cmdlist_close_errors,
+        cmdlist_reset_errors: snapshot.cmdlist_reset_errors,
     }
 }
 
@@ -3219,6 +3227,14 @@ mod tests {
         assert_eq!(value["gpu_milestones"]["command_list_submissions"], 0);
         assert_eq!(value["gpu_milestones"]["completed_gpu_submissions"], 0);
         assert_eq!(value["gpu_milestones"]["presented_frames"], 0);
+        assert_eq!(value["gpu_milestones"]["draw_calls_attempted"], 0);
+        assert_eq!(value["gpu_milestones"]["draw_calls_rejected"], 0);
+        assert_eq!(value["gpu_milestones"]["compute_dispatches_attempted"], 0);
+        assert_eq!(value["gpu_milestones"]["compute_dispatches_rejected"], 0);
+        assert_eq!(value["gpu_milestones"]["execute_indirect_calls"], 0);
+        assert_eq!(value["gpu_milestones"]["render_target_clears"], 0);
+        assert_eq!(value["gpu_milestones"]["cmdlist_close_errors"], 0);
+        assert_eq!(value["gpu_milestones"]["cmdlist_reset_errors"], 0);
         let tmp_str = tmp.to_string_lossy();
         assert!(!raw_json.contains(tmp_str.as_ref()));
         assert!(!raw_json.contains("map_cli.szvd"));
@@ -3523,6 +3539,14 @@ mod tests {
             "command_list_submissions",
             "completed_gpu_submissions",
             "presented_frames",
+            "draw_calls_attempted",
+            "draw_calls_rejected",
+            "compute_dispatches_attempted",
+            "compute_dispatches_rejected",
+            "execute_indirect_calls",
+            "render_target_clears",
+            "cmdlist_close_errors",
+            "cmdlist_reset_errors",
         ] {
             assert!(value["gpu_milestones"][key].is_u64(), "missing {key}");
         }
@@ -4114,6 +4138,14 @@ mod tests {
             "command_list_submissions",
             "completed_gpu_submissions",
             "presented_frames",
+            "draw_calls_attempted",
+            "draw_calls_rejected",
+            "compute_dispatches_attempted",
+            "compute_dispatches_rejected",
+            "execute_indirect_calls",
+            "render_target_clears",
+            "cmdlist_close_errors",
+            "cmdlist_reset_errors",
         ] {
             assert!(summary["gpu_milestones"][key].is_u64(), "missing {key}");
         }
@@ -5133,6 +5165,14 @@ mod tests {
             "command_list_submissions",
             "completed_gpu_submissions",
             "presented_frames",
+            "draw_calls_attempted",
+            "draw_calls_rejected",
+            "compute_dispatches_attempted",
+            "compute_dispatches_rejected",
+            "execute_indirect_calls",
+            "render_target_clears",
+            "cmdlist_close_errors",
+            "cmdlist_reset_errors",
         ] {
             assert!(summary["gpu_milestones"][key].is_u64(), "missing {key}");
         }
