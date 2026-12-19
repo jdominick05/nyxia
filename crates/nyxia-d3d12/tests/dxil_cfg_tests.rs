@@ -913,7 +913,7 @@ fn cfg_dual_return_branch_unreachable_merge() {
 }
 
 #[test]
-fn cfg_rejects_irreducible_cfg() {
+fn cfg_normalizes_two_entry_irreducible_cfg() {
     let mut cs = SynthCs::new(4);
     let tid = cs.thread_id();
     let c = cs.cmp(tid, cs.c0, 32);
@@ -922,12 +922,10 @@ fn cfg_rejects_irreducible_cfg() {
     cs.br_cond(c, 1, 3);
     cs.ret_void();
 
-    let err = compile_dxil_to_spirv(&cs.finish_dxbc(), ShaderStage::Compute, None)
-        .expect_err("irreducible CFG must fail");
-    assert!(matches!(
-        err,
-        ShaderBridgeError::UnsupportedDxil("irreducible control flow in DXIL")
-    ));
+    let spv = compile_dxil_to_spirv(&cs.finish_dxbc(), ShaderStage::Compute, None)
+        .expect("2-entry irreducible CFG must normalize and compile");
+    assert_structured_spirv_invariants("irred_2_entry_basic", &spv);
+    assert_phi_predecessors_complete("irred_2_entry_basic", &spv);
 }
 
 #[test]
@@ -2470,7 +2468,7 @@ fn loop_nested_break_with_switch() {
 
 #[test]
 fn loop_rejects_irreducible_and_complex_non_dominated_exit() {
-    // 1. Irreducible 2-entry loop stays fail-closed.
+    // 1. Simple irreducible 2-entry loop now normalizes, compiles, and passes spirv-val.
     {
         let mut cs = SynthCs::new(4);
         let tid = cs.thread_id();
@@ -2479,12 +2477,10 @@ fn loop_rejects_irreducible_and_complex_non_dominated_exit() {
         cs.br_cond(c, 2, 3);
         cs.br_cond(c, 1, 3);
         cs.ret_void();
-        assert!(matches!(
-            compile_dxil_to_spirv(&cs.finish_dxbc(), ShaderStage::Compute, None),
-            Err(ShaderBridgeError::UnsupportedDxil(
-                "irreducible control flow in DXIL"
-            ))
-        ));
+        let spv = compile_dxil_to_spirv(&cs.finish_dxbc(), ShaderStage::Compute, None)
+            .expect("2-entry irreducible loop must normalize");
+        assert_structured_spirv_invariants("loop_irred_2_entry", &spv);
+        assert_phi_predecessors_complete("loop_irred_2_entry", &spv);
     }
 
     // 2. Non-dominated non-leaf exit (cannot be cloned) fails closed.
@@ -3940,4 +3936,775 @@ fn cfg_overlapping_diamonds_vk_e2e() {
         pack(11, 32, 53), // 7: 111
     ];
     run_vk_uav8_e2e("cfg_overlapping_diamonds_vk_e2e", &dxbc, expected);
+}
+
+#[test]
+fn cfg_irreducible_two_entry_with_phis_and_multi_exit() {
+    // 0 -> {1(A), 2(B)}
+    // 1(A): a = phi [0: 1, 2: next_b]; va = a + 2; br_cond (va < tid), 2(B), 3(exit1)
+    // 2(B): b = phi [0: 3, 1: va]; next_b = b + 1; br_cond (next_b < tid), 1(A), 4(exit2)
+    // 3(exit1): ret
+    // 4(exit2): ret
+    let mut cs = SynthCs::new(5);
+    let tid = cs.thread_id();
+    let enter_a = cs.cmp(tid, cs.c0, 32); // == 0
+    cs.br_cond(enter_a, 1, 2);
+
+    // BB 1 (A): next_b will be ID 15 (let's verify with assert_eq!).
+    let a = cs.phi_i32(&[(cs.c1, 0), (15, 2)]);
+    let va = cs.binop(a, cs.c2, 0);
+    let ca = cs.cmp(va, tid, 36);
+    cs.br_cond(ca, 2, 3);
+
+    // BB 2 (B)
+    let b = cs.phi_i32(&[(cs.c3, 0), (va, 1)]);
+    let next_b = cs.binop(b, cs.c1, 0);
+    assert_eq!(next_b, 15);
+    let cb = cs.cmp(next_b, tid, 36);
+    cs.br_cond(cb, 1, 4);
+
+    // BB 3, 4 (distinct exits -> tests normalize_irreducible_cfgs + normalize_multi_exit_loops)
+    cs.ret_void();
+    cs.ret_void();
+
+    let spv = compile_dxil_to_spirv(&cs.finish_dxbc(), ShaderStage::Compute, None)
+        .expect("2-entry irreducible loop with phis & multi-exit");
+    assert_structured_spirv_invariants("irred_2_entry_phis_multi_exit", &spv);
+    assert_phi_predecessors_complete("irred_2_entry_phis_multi_exit", &spv);
+}
+
+#[test]
+fn cfg_irreducible_three_entry_loop_with_phis() {
+    // 0 -> {1(A), 6(disp)}
+    // 6 -> {2(B), 3(C)}
+    // 1(A): pa = phi [0: 1, 2: vb, 3: vc]; va = pa + 1; br_cond (va < tid), 2(B), 4(exit)
+    // 2(B): pb = phi [6: 2, 1: va, 3: vc]; vb = pb + 2; br_cond (vb < tid), 3(C), 1(A)
+    // 3(C): pc = phi [6: 3, 2: vb]; vc = pc + 3; br_cond (vc < tid), 1(A), 4(exit)
+    // 4(exit): ret
+    let mut cs = SynthCs::new(6);
+    let tid = cs.thread_id();
+    let b0 = cs.binop(tid, cs.c1, 10);
+    let c0 = cs.trunc_i1(b0);
+    let b1 = cs.binop(tid, cs.c2, 10);
+    let c1 = cs.trunc_i1(b1);
+    cs.br_cond(c0, 1, 5);
+
+    // BB 1 (A): vb=18, vc=21
+    let pa = cs.phi_i32(&[(cs.c1, 0), (18, 2), (21, 3)]);
+    let va = cs.binop(pa, cs.c1, 0);
+    let ca = cs.cmp(va, tid, 36);
+    cs.br_cond(ca, 2, 4);
+
+    // BB 2 (B)
+    let pb = cs.phi_i32(&[(cs.c2, 5), (va, 1), (21, 3)]);
+    let vb = cs.binop(pb, cs.c2, 0);
+    assert_eq!(vb, 18);
+    let cb = cs.cmp(vb, tid, 36);
+    cs.br_cond(cb, 3, 1);
+
+    // BB 3 (C)
+    let pc = cs.phi_i32(&[(cs.c3, 5), (vb, 2)]);
+    let vc = cs.binop(pc, cs.c3, 0);
+    assert_eq!(vc, 21);
+    let cc = cs.cmp(vc, tid, 36);
+    cs.br_cond(cc, 1, 4);
+
+    // BB 4 (exit)
+    cs.ret_void();
+
+    // BB 5 (disp -> B or C)
+    cs.br_cond(c1, 2, 3);
+
+    let spv = compile_dxil_to_spirv(&cs.finish_dxbc(), ShaderStage::Compute, None)
+        .expect("3-entry irreducible loop with phis");
+    assert_structured_spirv_invariants("irred_3_entry_phis", &spv);
+    assert_phi_predecessors_complete("irred_3_entry_phis", &spv);
+}
+
+#[test]
+fn cfg_irreducible_nested_in_reducible_outer_loop() {
+    // Outer reducible loop header H(1) containing inner irreducible SCC {A(2), B(3)}.
+    // 0 -> 1(H)
+    // 1(H): oi = phi [0: 0, 2: va, 3: vb]; br_cond (oi & 1), 2(A), 3(B)
+    // 2(A): pa = phi [1: oi, 3: vb]; va = pa + 1; br_cond (va < tid), 3(B), 4(outer_latch)
+    // 3(B): pb = phi [1: oi, 2: va]; vb = pb + 2; br_cond (vb < tid), 2(A), 1(H) (outer continue!)
+    // 4(outer_latch): br_cond (va < 8), 1(H), 5(exit) (outer break!)
+    // 5(exit): out = phi [4: va]; ret
+    let mut cs = SynthCs::new(6);
+    let tid = cs.thread_id();
+    cs.br(1);
+
+    // BB 1 (H): va=14, vb=17
+    let oi = cs.phi_i32(&[(cs.c0, 0), (17, 3), (14, 4)]);
+    let tmp = cs.binop(oi, cs.c1, 10);
+    let sel = cs.trunc_i1(tmp);
+    cs.br_cond(sel, 2, 3);
+
+    // BB 2 (A)
+    let pa = cs.phi_i32(&[(oi, 1), (17, 3)]);
+    let va = cs.binop(pa, cs.c1, 0);
+    assert_eq!(va, 14);
+    let ca = cs.cmp(va, tid, 36);
+    cs.br_cond(ca, 3, 4);
+
+    // BB 3 (B) — backedge to H(1) is an outer continue from inside the irreducible SCC!
+    let pb = cs.phi_i32(&[(oi, 1), (va, 2)]);
+    let vb = cs.binop(pb, cs.c2, 0);
+    assert_eq!(vb, 17);
+    let cb = cs.cmp(vb, tid, 36);
+    cs.br_cond(cb, 2, 1);
+
+    // BB 4 (outer latch)
+    let cl = cs.cmp(va, cs.c8, 36);
+    cs.br_cond(cl, 1, 5);
+
+    // BB 5 (exit)
+    let _out = cs.phi_i32(&[(va, 4)]);
+    cs.ret_void();
+
+    let spv = compile_dxil_to_spirv(&cs.finish_dxbc(), ShaderStage::Compute, None)
+        .expect("irreducible loop nested inside reducible outer loop");
+    assert_structured_spirv_invariants("irred_nested_outer_loop", &spv);
+    assert_phi_predecessors_complete("irred_nested_outer_loop", &spv);
+}
+
+#[test]
+fn cfg_irreducible_self_loop_and_dual_entry_edge() {
+    // 0 -> {1(A), 2(B)}
+    // 1(A): pa = phi [0: 0, 1: va, 2: vb]; va = pa + 1; br_cond (va < tid), 1(A), 2(B)
+    //       (A has a self-loop AND edge to B — two entry targets from A!)
+    // 2(B): pb = phi [0: 1, 1: va]; vb = pb + 2; br_cond (vb < tid), 1(A), 3(exit)
+    // 3(exit): ret
+    let mut cs = SynthCs::new(4);
+    let tid = cs.thread_id();
+    let c = cs.cmp(tid, cs.c0, 32);
+    cs.br_cond(c, 1, 2);
+
+    let pa = cs.phi_i32(&[(cs.c0, 0), (12, 1), (15, 2)]);
+    let va = cs.binop(pa, cs.c1, 0);
+    assert_eq!(va, 12);
+    let ca = cs.cmp(va, tid, 36);
+    cs.br_cond(ca, 1, 2);
+
+    let pb = cs.phi_i32(&[(cs.c1, 0), (va, 1)]);
+    let vb = cs.binop(pb, cs.c2, 0);
+    assert_eq!(vb, 15);
+    let cb = cs.cmp(vb, tid, 36);
+    cs.br_cond(cb, 1, 3);
+
+    cs.ret_void();
+
+    let spv = compile_dxil_to_spirv(&cs.finish_dxbc(), ShaderStage::Compute, None)
+        .expect("irreducible loop with self-loop and dual-entry branch");
+    assert_structured_spirv_invariants("irred_self_loop_dual", &spv);
+    assert_phi_predecessors_complete("irred_self_loop_dual", &spv);
+}
+
+#[test]
+fn cfg_irreducible_cross_entry_i64_f32_i32_phis() {
+    // Tests i64, f32, and i32 OpPhis lifted across an irreducible 2-entry SCC
+    // (including cross-entry value flow: def in A used in B's phi, def in B used in A's phi).
+    let mut bw = BitWriter::new();
+    bw.enter_subblock(8, 4); // MODULE_BLOCK_ID
+    bw.enter_subblock(17, 4); // TYPE_BLOCK_ID_NEW
+    bw.unabbrev(2, &[]); // 0: void
+    bw.unabbrev(7, &[32]); // 1: i32
+    bw.unabbrev(7, &[64]); // 2: i64
+    bw.unabbrev(3, &[]); // 3: float (f32)
+    bw.unabbrev(7, &[1]); // 4: i1
+    bw.unabbrev(21, &[0, 0]); // 5: void()
+    bw.unabbrev(21, &[0, 1, 1, 1]); // 6: i32(i32, i32)
+    bw.end_block();
+
+    bw.unabbrev(8, &[5, 0, 0, 0]); // 0: main
+    bw.unabbrev(8, &[6, 0, 1, 0]); // 1: dx.op.threadId.i32
+
+    bw.enter_subblock(11, 4); // CONSTANTS_BLOCK_ID
+    bw.unabbrev(1, &[1]); // i32
+    let c0 = 2u64;
+    bw.unabbrev(4, &[encode_sign_rotated(0)]);
+    let c1 = 3u64;
+    bw.unabbrev(4, &[encode_sign_rotated(1)]);
+    let c93 = 4u64;
+    bw.unabbrev(4, &[encode_sign_rotated(93)]);
+    bw.unabbrev(1, &[2]); // i64
+    let c0_64 = 5u64;
+    bw.unabbrev(4, &[encode_sign_rotated(0)]);
+    let c1_64 = 6u64;
+    bw.unabbrev(4, &[encode_sign_rotated(1)]);
+    bw.unabbrev(1, &[3]); // f32
+    let c1_f32 = 7u64;
+    bw.unabbrev(6, &[1.0f32.to_bits() as u64]);
+    let c2_f32 = 8u64;
+    bw.unabbrev(6, &[2.0f32.to_bits() as u64]);
+    bw.end_block();
+
+    bw.enter_subblock(14, 4); // VALUE_SYMTAB_BLOCK_ID
+    bw.unabbrev_str(1, &[0], "main");
+    bw.unabbrev_str(1, &[1], "dx.op.threadId.i32");
+    bw.end_block();
+
+    bw.enter_subblock(12, 4); // FUNCTION_BLOCK_ID
+    bw.unabbrev(1, &[4]); // 0: entry, 1: A, 2: B, 3: exit
+    let mut nv = 9u64;
+    let rel = |t: u64, c: u64| c - t;
+
+    // BB 0: tid, cond, br_cond 1, 2
+    let tid = nv;
+    bw.unabbrev(34, &[0, 0, rel(1, nv), rel(c93, nv), rel(c0, nv)]);
+    nv += 1;
+    let cond = nv;
+    bw.unabbrev(28, &[rel(tid, nv), rel(c0, nv), 32]);
+    nv += 1;
+    bw.unabbrev(11, &[1, 2, rel(cond, nv)]);
+
+    // BB 1 (A): i32, i64, f32 phis; forward ids for B: next_i32=19, next_i64=20, next_f32=21
+    let a_i32 = nv;
+    bw.phi(1, nv, &[(c0, 0), (19, 2)]);
+    nv += 1;
+    let a_i64 = nv;
+    bw.phi(2, nv, &[(c0_64, 0), (20, 2)]);
+    nv += 1;
+    let a_f32 = nv;
+    bw.phi(3, nv, &[(c1_f32, 0), (21, 2)]);
+    nv += 1;
+    let va_i32 = nv;
+    bw.unabbrev(2, &[rel(a_i32, nv), rel(c1, nv), 0]);
+    nv += 1;
+    let ca = nv;
+    bw.unabbrev(28, &[rel(va_i32, nv), rel(tid, nv), 36]);
+    nv += 1;
+    bw.unabbrev(11, &[2, 3, rel(ca, nv)]);
+
+    // BB 2 (B): cross-entry uses of a_i64, a_f32, va_i32
+    let b_i32 = nv;
+    bw.phi(1, nv, &[(c1, 0), (va_i32, 1)]);
+    nv += 1;
+    let b_i64 = nv;
+    bw.phi(2, nv, &[(c1_64, 0), (a_i64, 1)]);
+    nv += 1;
+    let b_f32 = nv;
+    bw.phi(3, nv, &[(c2_f32, 0), (a_f32, 1)]);
+    nv += 1;
+    let next_i32 = nv;
+    assert_eq!(next_i32, 19);
+    bw.unabbrev(2, &[rel(b_i32, nv), rel(c1, nv), 0]);
+    nv += 1;
+    let next_i64 = nv;
+    assert_eq!(next_i64, 20);
+    bw.unabbrev(2, &[rel(b_i64, nv), rel(c1_64, nv), 0]);
+    nv += 1;
+    let next_f32 = nv;
+    assert_eq!(next_f32, 21);
+    bw.unabbrev(2, &[rel(b_f32, nv), rel(c1_f32, nv), 0]);
+    nv += 1;
+    let cb = nv;
+    bw.unabbrev(28, &[rel(next_i32, nv), rel(tid, nv), 36]);
+    nv += 1;
+    bw.unabbrev(11, &[1, 3, rel(cb, nv)]);
+
+    // BB 3 (exit)
+    bw.unabbrev(10, &[]);
+    bw.end_block();
+    bw.end_block();
+
+    let dxbc = build_dxbc_container(&[(b"DXIL", &build_dxil_chunk(5, 6, 0, &bw.finish()))]);
+    let spv = compile_dxil_to_spirv(&dxbc, ShaderStage::Compute, None)
+        .expect("cross-entry i64/f32/i32 phis in irreducible loop");
+    assert_structured_spirv_invariants("irred_cross_entry_i64_f32_i32", &spv);
+    assert_phi_predecessors_complete("irred_cross_entry_i64_f32_i32", &spv);
+}
+
+#[test]
+fn cfg_irreducible_exceeds_max_entries_fails_closed() {
+    // Build a 17-entry irreducible SCC (> MAX_IRRED_ENTRIES = 16):
+    // Entry cascade: 0 -> {E_0, D_1}, D_1 -> {E_1, D_2}, ..., D_15 -> {E_15, E_16}.
+    // Cycle: E_0 -> {E_1, exit}, E_1 -> {E_2, exit}, ..., E_16 -> {E_0, exit}.
+    let n_entries: u64 = 17;
+    let num_blocks = 1 + (n_entries - 2) + n_entries + 1;
+    let disp_base = 1u64;
+    let entry_base = disp_base + (n_entries - 2);
+    let exit_bb = entry_base + n_entries;
+    let mut cs = SynthCs::new(num_blocks);
+    let tid = cs.thread_id();
+    let c = cs.cmp(tid, cs.c0, 32);
+
+    // BB 0 -> E_0 or D_1
+    cs.br_cond(c, entry_base, disp_base);
+    // Dispatch chain D_1..D_15 -> E_i or next
+    for i in 1..n_entries - 1 {
+        let false_bb = if i + 2 == n_entries {
+            entry_base + n_entries - 1
+        } else {
+            disp_base + i
+        };
+        cs.br_cond(c, entry_base + i, false_bb);
+    }
+    // Cycle E_0 -> E_1 -> ... -> E_16 -> E_0, each also exiting to exit_bb
+    for i in 0..n_entries {
+        let next_e = entry_base + ((i + 1) % n_entries);
+        cs.br_cond(c, next_e, exit_bb);
+    }
+    cs.ret_void();
+
+    let err = compile_dxil_to_spirv(&cs.finish_dxbc(), ShaderStage::Compute, None)
+        .expect_err("17-entry irreducible SCC must fail closed");
+    assert!(matches!(
+        err,
+        ShaderBridgeError::UnsupportedDxil("irreducible control flow in DXIL")
+    ));
+}
+
+/// Build an SM 6.0 compute shader exercising BOTH a 2-entry irreducible loop
+/// (across both entry paths) AND a 3-entry irreducible loop (across all 3 entry
+/// paths and varying iteration counts), packing `(r2 | (r3 << 16))` to `u0[tid]`.
+fn build_irreducible_cfg_vk_dxbc() -> Vec<u8> {
+    let mut bw = BitWriter::new();
+    bw.enter_subblock(8, 4);
+    bw.enter_subblock(17, 4);
+    bw.unabbrev(2, &[]); // 0: void
+    bw.unabbrev(7, &[32]); // 1: i32
+    bw.unabbrev(7, &[8]); // 2: i8
+    bw.unabbrev(7, &[1]); // 3: i1
+    bw.unabbrev(18, &[1, 0]); // 4: handle
+    bw.unabbrev(21, &[0, 0]); // 5: void()
+    bw.unabbrev(21, &[0, 1, 1, 1]); // 6: tid
+    bw.unabbrev(21, &[0, 4, 1, 2, 1, 1, 3]); // 7: createHandle
+    bw.unabbrev(21, &[0, 0, 1, 4, 1, 1, 1, 1, 1, 1, 1, 2]); // 8: rawBufferStore.i32
+    bw.end_block();
+
+    bw.unabbrev(8, &[5, 0, 0, 0]);
+    bw.unabbrev(8, &[6, 0, 1, 0]);
+    bw.unabbrev(8, &[7, 0, 1, 0]);
+    bw.unabbrev(8, &[8, 0, 1, 0]);
+
+    bw.enter_subblock(11, 4);
+    bw.unabbrev(1, &[1]); // i32
+    let mut nc = 4u64;
+    let mut ci32 = |bw: &mut BitWriter, v: i64| {
+        let id = nc;
+        bw.unabbrev(4, &[encode_sign_rotated(v)]);
+        nc += 1;
+        id
+    };
+    let c0 = ci32(&mut bw, 0);
+    let c1 = ci32(&mut bw, 1);
+    let c2 = ci32(&mut bw, 2);
+    let c3 = ci32(&mut bw, 3);
+    let c5 = ci32(&mut bw, 5);
+    let c10 = ci32(&mut bw, 10);
+    let c16 = ci32(&mut bw, 16);
+    let c_op_tid = ci32(&mut bw, 93);
+    let c_op_ch = ci32(&mut bw, 57);
+    let c_op_st = ci32(&mut bw, 140);
+    let c_undef = nc;
+    bw.unabbrev(3, &[]);
+    nc += 1;
+    bw.unabbrev(1, &[2]); // i8
+    let c_i8_uav = nc;
+    bw.unabbrev(4, &[encode_sign_rotated(1)]);
+    nc += 1;
+    let c_i8_mask = nc;
+    bw.unabbrev(4, &[encode_sign_rotated(1)]);
+    nc += 1;
+    bw.unabbrev(1, &[3]); // i1
+    let c_i1_false = nc;
+    bw.unabbrev(4, &[encode_sign_rotated(0)]);
+    nc += 1;
+    bw.end_block();
+
+    bw.enter_subblock(14, 4);
+    bw.unabbrev_str(1, &[0], "main");
+    bw.unabbrev_str(1, &[1], "dx.op.threadId.i32");
+    bw.unabbrev_str(1, &[2], "dx.op.createHandle");
+    bw.unabbrev_str(1, &[3], "dx.op.rawBufferStore.i32");
+    bw.end_block();
+
+    // 10 blocks:
+    //   0: entry -> (tid & 1) == 0 ? 1(A2) : 2(B2)
+    //   1(A2): a2 = phi [0: 1, 2: next_b2]; va2 = a2 + 2; br (va2 < tid + 3), 2(B2), 3(M2)
+    //   2(B2): b2 = phi [0: 3, 1: va2]; next_b2 = b2 + 1; br (next_b2 < tid + 3), 1(A2), 3(M2)
+    //   3(M2): r2 = phi [1: va2, 2: next_b2];
+    //          mode3 = tid % 3 (via select/cmp for small tid 0..7);
+    //          br (mode3 == 0), 4(A3), 5(Disp3)
+    //   5(Disp3): br (mode3 == 1), 6(B3), 7(C3)
+    //   4(A3): a3 = phi [3: 10, 6: vb3, 7: vc3]; va3 = a3 + 1; br (va3 < limit3), 6(B3), 8(M3)
+    //   6(B3): b3 = phi [5: 20, 4: va3]; vb3 = b3 + 2; br (vb3 < limit3), 7(C3), 8(M3)
+    //   7(C3): c3 = phi [5: 30, 6: vb3]; vc3 = c3 + 3; br (vc3 < limit3), 4(A3), 8(M3)
+    //   8(M3): r3 = phi [4: va3, 6: vb3, 7: vc3]; store (r2 | (r3 << 16)) to u0[tid]; ret
+    // Wait: let's keep block numbering clean & exact:
+    //   0: entry
+    //   1: A2
+    //   2: B2
+    //   3: M2
+    //   4: Disp3
+    //   5: A3
+    //   6: B3
+    //   7: C3
+    //   8: M3
+    bw.enter_subblock(12, 4);
+    bw.unabbrev(1, &[9]);
+    let mut nv = nc;
+    let rel = |t: u64, c: u64| c - t;
+
+    // BB 0: tid, h_uav, limit2 = tid + 3, enter_a2 = (tid & 1) == 0, br enter_a2, 1, 2
+    let tid = nv;
+    bw.unabbrev(34, &[0, 0, rel(1, nv), rel(c_op_tid, nv), rel(c0, nv)]);
+    nv += 1;
+    let h_uav = nv;
+    bw.unabbrev(
+        34,
+        &[
+            0,
+            0,
+            rel(2, nv),
+            rel(c_op_ch, nv),
+            rel(c_i8_uav, nv),
+            rel(c0, nv),
+            rel(c0, nv),
+            rel(c_i1_false, nv),
+        ],
+    );
+    nv += 1;
+    let limit2 = nv;
+    bw.unabbrev(2, &[rel(tid, nv), rel(c3, nv), 0]); // tid + 3
+    nv += 1;
+    let b0 = nv;
+    bw.unabbrev(2, &[rel(tid, nv), rel(c1, nv), 10]); // tid & 1
+    nv += 1;
+    let enter_a2 = nv;
+    bw.unabbrev(28, &[rel(b0, nv), rel(c0, nv), 32]); // == 0
+    nv += 1;
+    bw.unabbrev(11, &[1, 2, rel(enter_a2, nv)]);
+
+    // BB 1 (A2): next_b2 will be nv + 4
+    let next_b2_fwd = nv + 4;
+    let a2 = nv;
+    bw.phi(1, nv, &[(c1, 0), (next_b2_fwd, 2)]);
+    nv += 1;
+    let va2 = nv;
+    bw.unabbrev(2, &[rel(a2, nv), rel(c2, nv), 0]); // a2 + 2
+    nv += 1;
+    let ca2 = nv;
+    bw.unabbrev(28, &[rel(va2, nv), rel(limit2, nv), 36]); // ult limit2
+    nv += 1;
+    bw.unabbrev(11, &[2, 3, rel(ca2, nv)]);
+
+    // BB 2 (B2)
+    let b2 = nv;
+    bw.phi(1, nv, &[(c3, 0), (va2, 1)]);
+    nv += 1;
+    let next_b2 = nv;
+    assert_eq!(next_b2, next_b2_fwd);
+    bw.unabbrev(2, &[rel(b2, nv), rel(c1, nv), 0]); // b2 + 1
+    nv += 1;
+    let cb2 = nv;
+    bw.unabbrev(28, &[rel(next_b2, nv), rel(limit2, nv), 36]); // ult limit2
+    nv += 1;
+    bw.unabbrev(11, &[1, 3, rel(cb2, nv)]);
+
+    // BB 3 (M2): r2, mode3 = tid % 3 (urem opcode 5), limit3 = tid + 10
+    let r2 = nv;
+    bw.phi(1, nv, &[(va2, 1), (next_b2, 2)]);
+    nv += 1;
+    let mode3 = nv;
+    bw.unabbrev(2, &[rel(tid, nv), rel(c3, nv), 5]); // tid urem 3
+    nv += 1;
+    let limit3 = nv;
+    bw.unabbrev(2, &[rel(tid, nv), rel(c10, nv), 0]); // tid + 10
+    nv += 1;
+    let is_m0 = nv;
+    bw.unabbrev(28, &[rel(mode3, nv), rel(c0, nv), 32]); // == 0
+    nv += 1;
+    bw.unabbrev(11, &[5, 4, rel(is_m0, nv)]);
+
+    // BB 4 (Disp3): br (mode3 == 1), 6(B3), 7(C3)
+    let is_m1 = nv;
+    bw.unabbrev(28, &[rel(mode3, nv), rel(c1, nv), 32]); // == 1
+    nv += 1;
+    bw.unabbrev(11, &[6, 7, rel(is_m1, nv)]);
+
+    // BB 5 (A3): a3 = phi [3: 0, 6: vb3, 7: vc3]; va3 = a3 + 1; br (va3 < limit3), 6, 8
+    //   vb3 = nv + 4, vc3 = nv + 7
+    let vb3_fwd = nv + 4;
+    let vc3_fwd = nv + 7;
+    let a3 = nv;
+    bw.phi(1, nv, &[(c0, 3), (vb3_fwd, 6), (vc3_fwd, 7)]);
+    nv += 1;
+    let va3 = nv;
+    bw.unabbrev(2, &[rel(a3, nv), rel(c1, nv), 0]); // a3 + 1
+    nv += 1;
+    let ca3 = nv;
+    bw.unabbrev(28, &[rel(va3, nv), rel(limit3, nv), 36]);
+    nv += 1;
+    bw.unabbrev(11, &[6, 8, rel(ca3, nv)]);
+
+    // BB 6 (B3): b3 = phi [4: 2, 5: va3]; vb3 = b3 + 2; br (vb3 < limit3), 7, 8
+    let b3 = nv;
+    bw.phi(1, nv, &[(c2, 4), (va3, 5)]);
+    nv += 1;
+    let vb3 = nv;
+    assert_eq!(vb3, vb3_fwd);
+    bw.unabbrev(2, &[rel(b3, nv), rel(c2, nv), 0]); // b3 + 2
+    nv += 1;
+    let cb3 = nv;
+    bw.unabbrev(28, &[rel(vb3, nv), rel(limit3, nv), 36]);
+    nv += 1;
+    bw.unabbrev(11, &[7, 8, rel(cb3, nv)]);
+
+    // BB 7 (C3): c3 = phi [4: 5, 6: vb3]; vc3 = c3 + 3; br (vc3 < limit3), 5, 8
+    let c3_phi = nv;
+    bw.phi(1, nv, &[(c5, 4), (vb3, 6)]);
+    nv += 1;
+    let vc3 = nv;
+    assert_eq!(vc3, vc3_fwd);
+    bw.unabbrev(2, &[rel(c3_phi, nv), rel(c3, nv), 0]); // c3 + 3
+    nv += 1;
+    let cc3 = nv;
+    bw.unabbrev(28, &[rel(vc3, nv), rel(limit3, nv), 36]);
+    nv += 1;
+    bw.unabbrev(11, &[5, 8, rel(cc3, nv)]);
+
+    // BB 8 (M3): r3 = phi [5: va3, 6: vb3, 7: vc3]; pack = r2 | (r3 << 16); store; ret
+    let r3 = nv;
+    bw.phi(1, nv, &[(va3, 5), (vb3, 6), (vc3, 7)]);
+    nv += 1;
+    let sh = nv;
+    bw.unabbrev(2, &[rel(r3, nv), rel(c16, nv), 7]); // shl
+    nv += 1;
+    let packed = nv;
+    bw.unabbrev(2, &[rel(r2, nv), rel(sh, nv), 11]); // or
+    nv += 1;
+    let off = nv;
+    bw.unabbrev(2, &[rel(tid, nv), rel(c2, nv), 7]); // tid << 2
+    nv += 1;
+    bw.unabbrev(
+        34,
+        &[
+            0,
+            0,
+            rel(3, nv),
+            rel(c_op_st, nv),
+            rel(h_uav, nv),
+            rel(off, nv),
+            rel(c0, nv),
+            rel(packed, nv),
+            rel(c_undef, nv),
+            rel(c_undef, nv),
+            rel(c_undef, nv),
+            rel(c_i8_mask, nv),
+        ],
+    );
+    bw.unabbrev(10, &[]);
+    bw.end_block();
+    bw.end_block();
+    build_dxbc_container(&[(b"DXIL", &build_dxil_chunk(5, 6, 0, &bw.finish()))])
+}
+
+#[test]
+fn cfg_irreducible_doubly_nested_scc() {
+    // Outer irreducible SCC {1(A), 2(B), 3(C), 4(D)} with entries {1, 2}.
+    // After wrapping {1, 2, 3, 4} with dispatch header D1, stripping D1 reveals
+    // inner irreducible SCC {3(C), 4(D)} with entries {3, 4} (entered from 1 and 2).
+    // Requires 2 iterations of normalize_irreducible_cfgs!
+    //   0 -> {1, 2}
+    //   1 -> {2, 3}
+    //   2 -> {1, 4}
+    //   3 -> {4, 5(exit)}
+    //   4 -> {3, 1}
+    //   5: ret
+    let mut cs = SynthCs::new(6);
+    let tid = cs.thread_id();
+    let c = cs.cmp(tid, cs.c0, 32);
+    cs.br_cond(c, 1, 2);
+    cs.br_cond(c, 2, 3); // 1
+    cs.br_cond(c, 1, 4); // 2
+    cs.br_cond(c, 4, 5); // 3
+    cs.br_cond(c, 3, 1); // 4
+    cs.ret_void(); // 5
+
+    let spv = compile_dxil_to_spirv(&cs.finish_dxbc(), ShaderStage::Compute, None)
+        .expect("doubly nested irreducible SCC must normalize in 2 iterations");
+    assert_structured_spirv_invariants("irred_doubly_nested", &spv);
+    assert_phi_predecessors_complete("irred_doubly_nested", &spv);
+}
+
+#[test]
+fn cfg_irreducible_non_scalar_handle_phi_fails_closed() {
+    // Entry block 1 of an irreducible 2-entry loop has a non-scalar Handle OpPhi.
+    // Must fail closed with UnsupportedDxil("irreducible control flow in DXIL").
+    let mut bw = BitWriter::new();
+    bw.enter_subblock(8, 4);
+    bw.enter_subblock(17, 4);
+    bw.unabbrev(2, &[]); // 0: void
+    bw.unabbrev(7, &[32]); // 1: i32
+    bw.unabbrev(7, &[8]); // 2: i8
+    bw.unabbrev(7, &[1]); // 3: i1
+    bw.unabbrev(18, &[1, 0]); // 4: handle
+    bw.unabbrev(21, &[0, 0]); // 5: void()
+    bw.unabbrev(21, &[0, 1, 1, 1]); // 6: tid
+    bw.unabbrev(21, &[0, 4, 1, 2, 1, 1, 3]); // 7: createHandle
+    bw.end_block();
+
+    bw.unabbrev(8, &[5, 0, 0, 0]);
+    bw.unabbrev(8, &[6, 0, 1, 0]);
+    bw.unabbrev(8, &[7, 0, 1, 0]);
+
+    bw.enter_subblock(11, 4);
+    bw.unabbrev(1, &[1]); // i32
+    let c0 = 3u64;
+    bw.unabbrev(4, &[encode_sign_rotated(0)]);
+    let c_op_tid = 4u64;
+    bw.unabbrev(4, &[encode_sign_rotated(93)]);
+    let c_op_ch = 5u64;
+    bw.unabbrev(4, &[encode_sign_rotated(57)]);
+    bw.unabbrev(1, &[2]); // i8
+    let c_i8_uav = 6u64;
+    bw.unabbrev(4, &[encode_sign_rotated(1)]);
+    bw.unabbrev(1, &[3]); // i1
+    let c_i1_false = 7u64;
+    bw.unabbrev(4, &[encode_sign_rotated(0)]);
+    bw.end_block();
+
+    bw.enter_subblock(14, 4);
+    bw.unabbrev_str(1, &[0], "main");
+    bw.unabbrev_str(1, &[1], "dx.op.threadId.i32");
+    bw.unabbrev_str(1, &[2], "dx.op.createHandle");
+    bw.end_block();
+
+    bw.enter_subblock(12, 4);
+    bw.unabbrev(1, &[4]);
+    let mut nv = 8u64;
+    let rel = |t: u64, c: u64| c - t;
+    let tid = nv;
+    bw.unabbrev(34, &[0, 0, rel(1, nv), rel(c_op_tid, nv), rel(c0, nv)]);
+    nv += 1;
+    let h0 = nv;
+    bw.unabbrev(
+        34,
+        &[
+            0,
+            0,
+            rel(2, nv),
+            rel(c_op_ch, nv),
+            rel(c_i8_uav, nv),
+            rel(c0, nv),
+            rel(c0, nv),
+            rel(c_i1_false, nv),
+        ],
+    );
+    nv += 1;
+    let c = nv;
+    bw.unabbrev(28, &[rel(tid, nv), rel(c0, nv), 32]);
+    nv += 1;
+    bw.unabbrev(11, &[1, 2, rel(c, nv)]);
+
+    // BB 1: handle phi!
+    let _hp = nv;
+    bw.phi(4, nv, &[(h0, 0), (h0, 2)]);
+    nv += 1;
+    bw.unabbrev(11, &[2, 3, rel(c, nv)]);
+    // BB 2
+    bw.unabbrev(11, &[1, 3, rel(c, nv)]);
+    // BB 3
+    bw.unabbrev(10, &[]);
+    bw.end_block();
+    bw.end_block();
+
+    let dxbc = build_dxbc_container(&[(b"DXIL", &build_dxil_chunk(5, 6, 0, &bw.finish()))]);
+    let err = compile_dxil_to_spirv(&dxbc, ShaderStage::Compute, None)
+        .expect_err("non-scalar Handle phi in irreducible entry must fail closed");
+    assert!(
+        matches!(
+            err,
+            ShaderBridgeError::UnsupportedDxil("irreducible control flow in DXIL")
+        ),
+        "unexpected error: {err:?}"
+    );
+}
+
+#[test]
+fn cfg_irreducible_vk_shader_validates() {
+    use nyxia_d3d12::root_sig::{NyrsRootSignature, RootParamMeta};
+    let nyrs_meta = NyrsRootSignature {
+        parameters: vec![RootParamMeta::Uav {
+            shader_register: 0,
+            register_space: 0,
+        }],
+        static_samplers: Vec::new(),
+    };
+    let dxbc = build_irreducible_cfg_vk_dxbc();
+    let spv = compile_dxil_to_spirv(&dxbc, ShaderStage::Compute, Some(&nyrs_meta))
+        .expect("compile irreducible VK E2E shader");
+    assert_structured_spirv_invariants("irred_vk_e2e_shader", &spv);
+    assert_phi_predecessors_complete("irred_vk_e2e_shader", &spv);
+}
+
+#[test]
+#[ignore = "requires Vulkan 1.3 ICD"]
+fn cfg_irreducible_vk_e2e() {
+    let dxbc = build_irreducible_cfg_vk_dxbc();
+    let sim = |tid: u32| -> u32 {
+        // 2-entry loop
+        let limit2 = tid + 3;
+        let mut cur2 = if (tid & 1) == 0 { (0, 1u32) } else { (1, 3u32) };
+        let r2 = loop {
+            match cur2.0 {
+                0 => {
+                    let v = cur2.1 + 2;
+                    if v < limit2 {
+                        cur2 = (1, v);
+                    } else {
+                        break v;
+                    }
+                }
+                _ => {
+                    let v = cur2.1 + 1;
+                    if v < limit2 {
+                        cur2 = (0, v);
+                    } else {
+                        break v;
+                    }
+                }
+            }
+        };
+        // 3-entry loop
+        let limit3 = tid + 10;
+        let mut cur3 = match tid % 3 {
+            0 => (0, 0u32),
+            1 => (1, 2u32),
+            _ => (2, 5u32),
+        };
+        let r3 = loop {
+            match cur3.0 {
+                0 => {
+                    let v = cur3.1 + 1;
+                    if v < limit3 {
+                        cur3 = (1, v);
+                    } else {
+                        break v;
+                    }
+                }
+                1 => {
+                    let v = cur3.1 + 2;
+                    if v < limit3 {
+                        cur3 = (2, v);
+                    } else {
+                        break v;
+                    }
+                }
+                _ => {
+                    let v = cur3.1 + 3;
+                    if v < limit3 {
+                        cur3 = (0, v);
+                    } else {
+                        break v;
+                    }
+                }
+            }
+        };
+        r2 | (r3 << 16)
+    };
+    let expected: [u32; 8] = std::array::from_fn(|i| sim(i as u32));
+    run_vk_uav8_e2e("cfg_irreducible_vk_e2e", &dxbc, expected);
 }
