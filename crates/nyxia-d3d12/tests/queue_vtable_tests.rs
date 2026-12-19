@@ -19,7 +19,8 @@ use nyxia_d3d12::device::create_device;
 use nyxia_d3d12::queue::{
     ID3D12CommandQueue, ID3D12CommandQueueVtbl, ID3D12CommandQueueXboxDiscoveryVtbl,
     PUBLIC_QUEUE_SLOT_COUNT, QUEUE_TIMESTAMP_FREQUENCY_HZ, XBOX_QUEUE_EXT_BASE_SLOT,
-    XBOX_QUEUE_EXT_SLOT_COUNT, discovery_vtbl, new_command_queue,
+    XBOX_QUEUE_EXT_SLOT_COUNT, XBOX_QUEUE_PRESENT_X_DISCOVERY_INDEX, XBOX_QUEUE_PRESENT_X_SLOT,
+    discovery_vtbl, new_command_queue,
 };
 use nyxia_d3d12::resource::UploadTracker;
 use nyxia_d3d12::types::{
@@ -31,11 +32,18 @@ const _: () = {
     assert!(PUBLIC_QUEUE_SLOT_COUNT == 19);
     assert!(XBOX_QUEUE_EXT_BASE_SLOT == 19);
     assert!(XBOX_QUEUE_EXT_SLOT_COUNT == 32);
+    assert!(XBOX_QUEUE_PRESENT_X_SLOT == 32);
+    assert!(XBOX_QUEUE_PRESENT_X_DISCOVERY_INDEX == 13);
     assert!(size_of::<ID3D12CommandQueueVtbl>() == 408);
     assert!(align_of::<ID3D12CommandQueueVtbl>() == 8);
     assert!(size_of::<ID3D12CommandQueueXboxDiscoveryVtbl>() == 256);
     assert!(align_of::<ID3D12CommandQueueXboxDiscoveryVtbl>() == 8);
     assert!(offset_of!(ID3D12CommandQueueVtbl, xbox_discovery) == 152);
+    assert!(
+        offset_of!(ID3D12CommandQueueVtbl, xbox_discovery)
+            + XBOX_QUEUE_PRESENT_X_DISCOVERY_INDEX * 8
+            == 0x100
+    );
     assert!(offset_of!(ID3D12CommandQueueVtbl, unknown) == 0);
     assert!(offset_of!(ID3D12CommandQueueVtbl, get_private_data) == 24);
     assert!(offset_of!(ID3D12CommandQueueVtbl, set_private_data) == 32);
@@ -854,6 +862,29 @@ fn queue_discovery_tail_is_safe_e_notimpl() {
         assert_eq!(ptr, q_vt.xbox_discovery.slots[index] as usize);
         let tail = slot_fn!(raw, slot, TailFn);
 
+        if index == XBOX_QUEUE_PRESENT_X_DISCOVERY_INDEX {
+            // Slot 32 is bound to PresentX and rejects invalid `this` / parameters without
+            // dereferencing `guard`.
+            assert_eq!(unsafe { tail(std::ptr::null_mut(), 0, 0, 0) }, E_INVALIDARG);
+            assert_eq!(
+                unsafe {
+                    tail(
+                        sentinel_this,
+                        usize::MAX,
+                        usize::MAX - 1,
+                        0x7FFF_FFFF_FFFF_FFFF,
+                    )
+                },
+                E_INVALIDARG
+            );
+            assert_eq!(unsafe { tail(qp, 1, 0, 0) }, E_INVALIDARG);
+            assert_eq!(
+                unsafe { tail(guard_ptr.cast::<c_void>(), guard_arg, guard_arg, guard_arg) },
+                E_INVALIDARG
+            );
+            continue;
+        }
+
         assert_eq!(unsafe { tail(std::ptr::null_mut(), 0, 0, 0) }, E_NOTIMPL);
         assert_eq!(
             unsafe {
@@ -887,13 +918,18 @@ fn queue_trace_child_mode() {
     type TailFn = unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> i32;
 
     // Invoke every discovery slot once with deterministic arguments; repeat slot 19 to
-    // verify first-hit suppression. Each slot must trace its own absolute slot index.
+    // verify first-hit suppression. Slot 32 is bound to PresentX (a1=96 is out of range,
+    // so p_plane_params is never dereferenced), while the other 31 slots trace E_NOTIMPL.
     for index in 0..XBOX_QUEUE_EXT_SLOT_COUNT {
         let slot = XBOX_QUEUE_EXT_BASE_SLOT as usize + index;
         let tail = slot_fn!(raw, slot, TailFn);
         let a1 = slot * 3;
         let a2 = slot * 5;
         let a3 = slot * 7;
+        if index == XBOX_QUEUE_PRESENT_X_DISCOVERY_INDEX {
+            assert_eq!(unsafe { tail(qp, a1, a2, a3) }, E_INVALIDARG);
+            continue;
+        }
         assert_eq!(unsafe { tail(qp, a1, a2, a3) }, E_NOTIMPL);
         if index == 0 {
             assert_eq!(unsafe { tail(qp, 0xDEAD, 0xBEEF, 0xCAFE) }, E_NOTIMPL);
@@ -925,12 +961,42 @@ fn queue_discovery_trace_child_process_first_hit_and_disabled() {
     assert!(enabled_text.contains("QUEUE_TRACE_CHILD_RAN"));
     assert_eq!(
         enabled_text.matches("ID3D12CommandQueue.ext_slot[").count(),
-        XBOX_QUEUE_EXT_SLOT_COUNT
+        XBOX_QUEUE_EXT_SLOT_COUNT - 1
     );
     for slot in (XBOX_QUEUE_EXT_BASE_SLOT as usize)
         ..(XBOX_QUEUE_EXT_BASE_SLOT as usize + XBOX_QUEUE_EXT_SLOT_COUNT)
     {
         let marker = format!("ID3D12CommandQueue.ext_slot[{slot}]");
+        if slot == XBOX_QUEUE_PRESENT_X_SLOT as usize {
+            assert_eq!(
+                enabled_text.matches(&marker).count(),
+                0,
+                "slot 32 is PresentX and must not emit generic ext_slot trace"
+            );
+            let px_marker = "ID3D12CommandQueue::PresentX";
+            assert_eq!(
+                enabled_text.matches(px_marker).count(),
+                1,
+                "expected one PresentX trace line"
+            );
+            let px_line = enabled_text
+                .lines()
+                .find(|line| line.contains(px_marker))
+                .expect("PresentX trace line present");
+            assert!(
+                px_line.contains("plane_count=96, token=0, resource_count=0"),
+                "PresentX trace line missing expected fields: {px_line}"
+            );
+            assert!(
+                px_line.contains("-> hr=0x80070057 (E_INVALIDARG)"),
+                "PresentX trace line missing HRESULT: {px_line}"
+            );
+            assert!(
+                !px_line.contains("this=0x"),
+                "PresentX trace line must not log raw pointer addresses: {px_line}"
+            );
+            continue;
+        }
         assert_eq!(
             enabled_text.matches(&marker).count(),
             1,
@@ -976,4 +1042,5 @@ fn queue_discovery_trace_child_process_first_hit_and_disabled() {
     );
     assert!(disabled_text.contains("QUEUE_TRACE_CHILD_RAN"));
     assert!(!disabled_text.contains("ID3D12CommandQueue.ext_slot["));
+    assert!(!disabled_text.contains("ID3D12CommandQueue::PresentX"));
 }
