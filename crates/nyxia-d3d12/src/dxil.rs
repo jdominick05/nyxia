@@ -167,6 +167,64 @@ const DXOP_ANNOTATE_HANDLE: u32 = 216;
 const DXOP_CREATE_HANDLE_FROM_BINDING: u32 = 217;
 const DXOP_CREATE_HANDLE_FROM_HEAP: u32 = 218;
 
+/// Returns true if `opcode` is handled by `emit_dxil_spirv`'s `DXOP_*` match.
+pub(crate) fn is_supported_dxop(opcode: u32) -> bool {
+    matches!(
+        opcode,
+        DXOP_LOAD_INPUT
+            | DXOP_STORE_OUTPUT
+            | DXOP_FABS
+            | DXOP_SATURATE
+            | DXOP_COS
+            | DXOP_SIN
+            | DXOP_EXP
+            | DXOP_FRC
+            | DXOP_LOG
+            | DXOP_SQRT
+            | DXOP_RSQRT
+            | DXOP_FLOOR
+            | DXOP_CEIL
+            | DXOP_FMAX
+            | DXOP_FMIN
+            | DXOP_IMAX
+            | DXOP_IMIN
+            | DXOP_UMAX
+            | DXOP_UMIN
+            | DXOP_FMAD
+            | DXOP_DOT2
+            | DXOP_DOT3
+            | DXOP_DOT4
+            | DXOP_CREATE_HANDLE
+            | DXOP_CBUFFER_LOAD_LEGACY
+            | DXOP_SAMPLE
+            | DXOP_SAMPLE_LEVEL
+            | DXOP_TEXTURE_LOAD
+            | DXOP_TEXTURE_STORE
+            | DXOP_BUFFER_LOAD
+            | DXOP_BUFFER_STORE
+            | DXOP_ATOMIC_BIN_OP
+            | DXOP_ATOMIC_COMPARE_EXCHANGE
+            | DXOP_BARRIER
+            | DXOP_THREAD_ID
+            | DXOP_GROUP_ID
+            | DXOP_THREAD_ID_IN_GROUP
+            | DXOP_WAVE_GET_LANE_INDEX
+            | DXOP_WAVE_GET_LANE_COUNT
+            | DXOP_WAVE_ACTIVE_ANY_TRUE
+            | DXOP_WAVE_ACTIVE_ALL_TRUE
+            | DXOP_WAVE_READ_LANE_AT
+            | DXOP_WAVE_READ_LANE_FIRST
+            | DXOP_WAVE_ACTIVE_OP
+            | DXOP_WAVE_ACTIVE_BIT
+            | DXOP_RAW_BUFFER_LOAD
+            | DXOP_RAW_BUFFER_STORE
+            | DXOP_CREATE_HANDLE_FOR_LIB
+            | DXOP_ANNOTATE_HANDLE
+            | DXOP_CREATE_HANDLE_FROM_BINDING
+            | DXOP_CREATE_HANDLE_FROM_HEAP
+    )
+}
+
 // SPIR-V opcodes & constants
 const OP_EXTENSION: u16 = 10;
 const OP_CAPABILITY: u16 = 17;
@@ -388,10 +446,41 @@ pub struct DxilProgramHeader {
     pub bitcode_size: u32,
 }
 
-/// Parse a `DxilProgramHeader` and return `(header, bitcode_slice)`.
-pub fn parse_dxil_program_header(
+/// Parsed DXIL program header preserving raw shader kind for offline auditing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DxilRawHeader {
+    pub(crate) kind: u16,
+    pub(crate) stage: Option<ShaderStage>,
+    pub(crate) major: u8,
+    pub(crate) minor: u8,
+    pub(crate) size_in_uint32: u32,
+    pub(crate) dxil_magic: u32,
+    pub(crate) dxil_version: u32,
+    pub(crate) bitcode_offset: u32,
+    pub(crate) bitcode_size: u32,
+}
+
+impl DxilRawHeader {
+    /// Returns a `DxilProgramHeader` using `stage.unwrap_or(ShaderStage::Compute)`
+    /// solely so the bitcode parser can inspect unsupported shader kinds.
+    pub(crate) fn header_for_audit(self) -> DxilProgramHeader {
+        DxilProgramHeader {
+            stage: self.stage.unwrap_or(ShaderStage::Compute),
+            major: self.major,
+            minor: self.minor,
+            size_in_uint32: self.size_in_uint32,
+            dxil_magic: self.dxil_magic,
+            dxil_version: self.dxil_version,
+            bitcode_offset: self.bitcode_offset,
+            bitcode_size: self.bitcode_size,
+        }
+    }
+}
+
+/// Parse a DXIL program header without rejecting unsupported shader kinds.
+pub(crate) fn parse_dxil_program_header_raw(
     dxil_bytes: &[u8],
-) -> Result<(DxilProgramHeader, &[u8]), ShaderBridgeError> {
+) -> Result<(DxilRawHeader, &[u8]), ShaderBridgeError> {
     if dxil_bytes.len() < 24 {
         return Err(ShaderBridgeError::Malformed(
             "truncated DXIL program header",
@@ -408,14 +497,10 @@ pub fn parse_dxil_program_header(
     let program_version = read_u32(0);
     let kind = (program_version >> 16) as u16;
     let stage = match kind {
-        0 => ShaderStage::Fragment,
-        1 => ShaderStage::Vertex,
-        5 => ShaderStage::Compute,
-        _ => {
-            return Err(ShaderBridgeError::UnsupportedDxil(
-                "unsupported DXIL shader kind",
-            ));
-        }
+        0 => Some(ShaderStage::Fragment),
+        1 => Some(ShaderStage::Vertex),
+        5 => Some(ShaderStage::Compute),
+        _ => None,
     };
     let major = ((program_version >> 4) & 0xF) as u8;
     let minor = (program_version & 0xF) as u8;
@@ -441,7 +526,8 @@ pub fn parse_dxil_program_header(
     }
 
     Ok((
-        DxilProgramHeader {
+        DxilRawHeader {
+            kind,
             stage,
             major,
             minor,
@@ -452,6 +538,29 @@ pub fn parse_dxil_program_header(
             bitcode_size,
         },
         &dxil_bytes[bc_start..bc_end],
+    ))
+}
+
+/// Parse a `DxilProgramHeader` and return `(header, bitcode_slice)`.
+pub fn parse_dxil_program_header(
+    dxil_bytes: &[u8],
+) -> Result<(DxilProgramHeader, &[u8]), ShaderBridgeError> {
+    let (raw, bitcode) = parse_dxil_program_header_raw(dxil_bytes)?;
+    let stage = raw.stage.ok_or(ShaderBridgeError::UnsupportedDxil(
+        "unsupported DXIL shader kind",
+    ))?;
+    Ok((
+        DxilProgramHeader {
+            stage,
+            major: raw.major,
+            minor: raw.minor,
+            size_in_uint32: raw.size_in_uint32,
+            dxil_magic: raw.dxil_magic,
+            dxil_version: raw.dxil_version,
+            bitcode_offset: raw.bitcode_offset,
+            bitcode_size: raw.bitcode_size,
+        },
+        bitcode,
     ))
 }
 
@@ -720,6 +829,13 @@ enum MetadataItem {
     Node(Vec<Option<usize>>),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AuditTermKind {
+    IndirectBr,
+    Invoke,
+    Resume,
+}
+
 #[derive(Clone, Debug)]
 enum LlvmInst {
     BinOp {
@@ -800,6 +916,10 @@ enum LlvmInst {
     },
     Unreachable,
     UnsupportedSwitch,
+    UnsupportedTerminator(AuditTermKind),
+    AuditPlaceholder {
+        res_id: Option<usize>,
+    },
     Ret(Option<usize>),
 }
 
@@ -924,6 +1044,26 @@ pub fn parse_dxil_bitcode(
     header: DxilProgramHeader,
     bitcode: &[u8],
 ) -> Result<DxilModule, ShaderBridgeError> {
+    parse_dxil_bitcode_inner(header, bitcode, None)
+}
+
+/// Non-short-circuiting parser entry point for the offline compatibility scanner.
+/// Structural framing errors (`ShaderBridgeError::Malformed`) still fail closed;
+/// unsupported feature/record conditions are collected into the returned `Vec`.
+pub(crate) fn parse_dxil_bitcode_for_audit(
+    header: DxilProgramHeader,
+    bitcode: &[u8],
+) -> Result<(DxilModule, Vec<DxilAuditIssue>), ShaderBridgeError> {
+    let mut issues = Vec::new();
+    let module = parse_dxil_bitcode_inner(header, bitcode, Some(&mut issues))?;
+    Ok((module, issues))
+}
+
+fn parse_dxil_bitcode_inner(
+    header: DxilProgramHeader,
+    bitcode: &[u8],
+    mut audit: Option<&mut Vec<DxilAuditIssue>>,
+) -> Result<DxilModule, ShaderBridgeError> {
     if bitcode.len() < 4 || bitcode[..4] != LLVM_BITCODE_MAGIC {
         return Err(ShaderBridgeError::Malformed("invalid LLVM bitcode magic"));
     }
@@ -953,6 +1093,7 @@ pub fn parse_dxil_bitcode(
     let mut active_func: Option<LlvmFunction> = None;
     let mut active_func_idx: Option<usize> = None;
     let mut func_next_val = 0usize;
+    let mut audit_tainted_vals: std::collections::HashSet<usize> = std::collections::HashSet::new();
 
     while r.bit_pos < r.total_bits {
         if let Some(top) = stack.last() {
@@ -1037,6 +1178,7 @@ pub fn parse_dxil_bitcode(
                         f.val_types.push(p);
                     }
                     func_next_val = f.val_types.len();
+                    audit_tainted_vals.clear();
                     func_bodies_parsed[idx] = true;
                     active_func = Some(f);
                     active_func_idx = Some(idx);
@@ -1210,9 +1352,16 @@ pub fn parse_dxil_bitcode(
                             aliases.insert(val_id, aliasee);
                         }
                         MODULE_CODE_PURGEVALS => {
-                            return Err(ShaderBridgeError::UnsupportedDxil(
-                                "module value purge record is not supported in DXIL",
-                            ));
+                            if let Some(issues) = audit.as_deref_mut() {
+                                issues.push(DxilAuditIssue::UnsupportedModuleRecord {
+                                    code,
+                                    reason: "module value purge record is not supported in DXIL",
+                                });
+                            } else {
+                                return Err(ShaderBridgeError::UnsupportedDxil(
+                                    "module value purge record is not supported in DXIL",
+                                ));
+                            }
                         }
                         _ => {}
                     },
@@ -1301,6 +1450,12 @@ pub fn parse_dxil_bitcode(
                                         )
                                     {
                                         LlvmConst::Int(cur_const_ty, decode_sign_rotated(ops[0]))
+                                    } else if let Some(issues) = audit.as_deref_mut() {
+                                        issues.push(DxilAuditIssue::UnsupportedConstRecord {
+                                            code,
+                                            reason: "unsupported wide integer constant in DXIL",
+                                        });
+                                        LlvmConst::Undef(cur_const_ty)
                                     } else {
                                         return Err(ShaderBridgeError::UnsupportedDxil(
                                             "unsupported wide integer constant in DXIL",
@@ -1553,7 +1708,7 @@ pub fn parse_dxil_bitcode(
                                             "DXIL instruction outside function block",
                                         ),
                                     )?;
-                                    parse_value_type_pair(
+                                    let res = parse_value_type_pair(
                                         &ops,
                                         &mut slot,
                                         func_next_val,
@@ -1562,7 +1717,36 @@ pub fn parse_dxil_bitcode(
                                         "truncated DXIL EXTRACTVAL record",
                                         "invalid DXIL EXTRACTVAL forward type",
                                         "invalid DXIL EXTRACTVAL operand",
-                                    )?
+                                    );
+                                    match res {
+                                        Ok(pair) => pair,
+                                        Err(e)
+                                            if audit.is_some()
+                                                && ops.first().is_some_and(|&raw| {
+                                                    let vid = decode_rel(raw, func_next_val);
+                                                    audit_tainted_vals.contains(&vid)
+                                                }) =>
+                                        {
+                                            let f = active_func.as_mut().ok_or(
+                                                ShaderBridgeError::Malformed(
+                                                    "DXIL instruction outside function block",
+                                                ),
+                                            )?;
+                                            let res_id = func_next_val;
+                                            func_next_val += 1;
+                                            f.val_types.push(0);
+                                            audit_tainted_vals.insert(res_id);
+                                            f.push_inst(
+                                                LlvmInst::AuditPlaceholder {
+                                                    res_id: Some(res_id),
+                                                },
+                                                false,
+                                            );
+                                            let _ = e;
+                                            continue;
+                                        }
+                                        Err(e) => return Err(e),
+                                    }
                                 };
                                 let raw_indices = &ops[slot..];
                                 if raw_indices.is_empty() {
@@ -1570,7 +1754,59 @@ pub fn parse_dxil_bitcode(
                                         "truncated DXIL EXTRACTVAL record",
                                     ));
                                 }
+                                if audit.is_some() && audit_tainted_vals.contains(&agg) {
+                                    let f = active_func.as_mut().ok_or(
+                                        ShaderBridgeError::Malformed(
+                                            "DXIL instruction outside function block",
+                                        ),
+                                    )?;
+                                    let res_id = func_next_val;
+                                    func_next_val += 1;
+                                    f.val_types.push(0);
+                                    audit_tainted_vals.insert(res_id);
+                                    f.push_inst(
+                                        LlvmInst::AuditPlaceholder {
+                                            res_id: Some(res_id),
+                                        },
+                                        false,
+                                    );
+                                    continue;
+                                }
                                 if raw_indices.len() > MAX_AGGREGATE_DEPTH {
+                                    if let Some(issues) = audit.as_deref_mut() {
+                                        let function_index = active_func_idx.unwrap_or(0);
+                                        let (function_name, block_index) = {
+                                            let f = active_func.as_mut().ok_or(
+                                                ShaderBridgeError::Malformed(
+                                                    "DXIL instruction outside function block",
+                                                ),
+                                            )?;
+                                            let name = f
+                                                .name
+                                                .clone()
+                                                .or_else(|| value_names.get(&f.val_id).cloned());
+                                            let bb = f.cur_bb;
+                                            let res_id = func_next_val;
+                                            func_next_val += 1;
+                                            f.val_types.push(0);
+                                            audit_tainted_vals.insert(res_id);
+                                            f.push_inst(
+                                                LlvmInst::AuditPlaceholder {
+                                                    res_id: Some(res_id),
+                                                },
+                                                false,
+                                            );
+                                            (name, bb)
+                                        };
+                                        issues.push(DxilAuditIssue::UnsupportedAggregateOp {
+                                            code,
+                                            reason: "aggregate nesting depth exceeded in DXIL",
+                                            function_index,
+                                            function_name,
+                                            block_index,
+                                        });
+                                        continue;
+                                    }
                                     return Err(ShaderBridgeError::UnsupportedDxil(
                                         "aggregate nesting depth exceeded in DXIL",
                                     ));
@@ -1583,8 +1819,50 @@ pub fn parse_dxil_bitcode(
                                         )
                                     })?);
                                 }
-                                let elem_ty =
-                                    resolve_aggregate_index_path(&types, agg_ty, &indices, false)?;
+                                let elem_ty = match resolve_aggregate_index_path(
+                                    &types, agg_ty, &indices, false,
+                                ) {
+                                    Ok(t) => t,
+                                    Err(ShaderBridgeError::UnsupportedDxil(reason))
+                                        if audit.is_some() =>
+                                    {
+                                        let function_index = active_func_idx.unwrap_or(0);
+                                        let (function_name, block_index) = {
+                                            let f = active_func.as_mut().ok_or(
+                                                ShaderBridgeError::Malformed(
+                                                    "DXIL instruction outside function block",
+                                                ),
+                                            )?;
+                                            let name = f
+                                                .name
+                                                .clone()
+                                                .or_else(|| value_names.get(&f.val_id).cloned());
+                                            let bb = f.cur_bb;
+                                            let res_id = func_next_val;
+                                            func_next_val += 1;
+                                            f.val_types.push(0);
+                                            audit_tainted_vals.insert(res_id);
+                                            f.push_inst(
+                                                LlvmInst::AuditPlaceholder {
+                                                    res_id: Some(res_id),
+                                                },
+                                                false,
+                                            );
+                                            (name, bb)
+                                        };
+                                        if let Some(issues) = audit.as_deref_mut() {
+                                            issues.push(DxilAuditIssue::UnsupportedAggregateOp {
+                                                code,
+                                                reason,
+                                                function_index,
+                                                function_name,
+                                                block_index,
+                                            });
+                                        }
+                                        continue;
+                                    }
+                                    Err(e) => return Err(e),
+                                };
                                 let f =
                                     active_func.as_mut().ok_or(ShaderBridgeError::Malformed(
                                         "DXIL instruction outside function block",
@@ -1610,7 +1888,7 @@ pub fn parse_dxil_bitcode(
                                             "DXIL instruction outside function block",
                                         ),
                                     )?;
-                                    let (agg, agg_ty) = parse_value_type_pair(
+                                    let agg_pair = parse_value_type_pair(
                                         &ops,
                                         &mut slot,
                                         func_next_val,
@@ -1619,8 +1897,38 @@ pub fn parse_dxil_bitcode(
                                         "truncated DXIL INSERTVAL record",
                                         "invalid DXIL INSERTVAL forward type",
                                         "invalid DXIL INSERTVAL operand",
-                                    )?;
-                                    let (val, val_ty) = parse_value_type_pair(
+                                    );
+                                    let agg_val =
+                                        ops.first().map(|&r| decode_rel(r, func_next_val));
+                                    let (agg, agg_ty) = match agg_pair {
+                                        Ok(pair) => pair,
+                                        Err(_)
+                                            if audit.is_some()
+                                                && agg_val.is_some_and(|v| {
+                                                    audit_tainted_vals.contains(&v)
+                                                }) =>
+                                        {
+                                            let f = active_func.as_mut().ok_or(
+                                                ShaderBridgeError::Malformed(
+                                                    "DXIL instruction outside function block",
+                                                ),
+                                            )?;
+                                            let res_id = func_next_val;
+                                            func_next_val += 1;
+                                            f.val_types.push(0);
+                                            audit_tainted_vals.insert(res_id);
+                                            f.push_inst(
+                                                LlvmInst::AuditPlaceholder {
+                                                    res_id: Some(res_id),
+                                                },
+                                                false,
+                                            );
+                                            continue;
+                                        }
+                                        Err(e) => return Err(e),
+                                    };
+                                    let val_slot_start = slot;
+                                    let val_pair = parse_value_type_pair(
                                         &ops,
                                         &mut slot,
                                         func_next_val,
@@ -1629,7 +1937,35 @@ pub fn parse_dxil_bitcode(
                                         "truncated DXIL INSERTVAL record",
                                         "invalid DXIL INSERTVAL forward type",
                                         "invalid DXIL INSERTVAL operand",
-                                    )?;
+                                    );
+                                    let (val, val_ty) = match val_pair {
+                                        Ok(pair) => pair,
+                                        Err(_)
+                                            if audit.is_some()
+                                                && ops.get(val_slot_start).is_some_and(|&r| {
+                                                    audit_tainted_vals
+                                                        .contains(&decode_rel(r, func_next_val))
+                                                }) =>
+                                        {
+                                            let f = active_func.as_mut().ok_or(
+                                                ShaderBridgeError::Malformed(
+                                                    "DXIL instruction outside function block",
+                                                ),
+                                            )?;
+                                            let res_id = func_next_val;
+                                            func_next_val += 1;
+                                            f.val_types.push(agg_ty);
+                                            audit_tainted_vals.insert(res_id);
+                                            f.push_inst(
+                                                LlvmInst::AuditPlaceholder {
+                                                    res_id: Some(res_id),
+                                                },
+                                                false,
+                                            );
+                                            continue;
+                                        }
+                                        Err(e) => return Err(e),
+                                    };
                                     (agg, agg_ty, val, val_ty)
                                 };
                                 let raw_indices = &ops[slot..];
@@ -1638,7 +1974,62 @@ pub fn parse_dxil_bitcode(
                                         "truncated DXIL INSERTVAL record",
                                     ));
                                 }
+                                if audit.is_some()
+                                    && (audit_tainted_vals.contains(&agg)
+                                        || audit_tainted_vals.contains(&val))
+                                {
+                                    let f = active_func.as_mut().ok_or(
+                                        ShaderBridgeError::Malformed(
+                                            "DXIL instruction outside function block",
+                                        ),
+                                    )?;
+                                    let res_id = func_next_val;
+                                    func_next_val += 1;
+                                    f.val_types.push(agg_ty);
+                                    audit_tainted_vals.insert(res_id);
+                                    f.push_inst(
+                                        LlvmInst::AuditPlaceholder {
+                                            res_id: Some(res_id),
+                                        },
+                                        false,
+                                    );
+                                    continue;
+                                }
                                 if raw_indices.len() > MAX_AGGREGATE_DEPTH {
+                                    if let Some(issues) = audit.as_deref_mut() {
+                                        let function_index = active_func_idx.unwrap_or(0);
+                                        let (function_name, block_index) = {
+                                            let f = active_func.as_mut().ok_or(
+                                                ShaderBridgeError::Malformed(
+                                                    "DXIL instruction outside function block",
+                                                ),
+                                            )?;
+                                            let name = f
+                                                .name
+                                                .clone()
+                                                .or_else(|| value_names.get(&f.val_id).cloned());
+                                            let bb = f.cur_bb;
+                                            let res_id = func_next_val;
+                                            func_next_val += 1;
+                                            f.val_types.push(agg_ty);
+                                            audit_tainted_vals.insert(res_id);
+                                            f.push_inst(
+                                                LlvmInst::AuditPlaceholder {
+                                                    res_id: Some(res_id),
+                                                },
+                                                false,
+                                            );
+                                            (name, bb)
+                                        };
+                                        issues.push(DxilAuditIssue::UnsupportedAggregateOp {
+                                            code,
+                                            reason: "aggregate nesting depth exceeded in DXIL",
+                                            function_index,
+                                            function_name,
+                                            block_index,
+                                        });
+                                        continue;
+                                    }
                                     return Err(ShaderBridgeError::UnsupportedDxil(
                                         "aggregate nesting depth exceeded in DXIL",
                                     ));
@@ -1651,17 +2042,61 @@ pub fn parse_dxil_bitcode(
                                         )
                                     })?);
                                 }
-                                let target_ty =
-                                    resolve_aggregate_index_path(&types, agg_ty, &indices, true)?;
-                                if matches!(
-                                    types.get(target_ty),
-                                    Some(
-                                        LlvmType::Void
-                                            | LlvmType::Label
-                                            | LlvmType::Metadata
-                                            | LlvmType::Function { .. }
-                                    ) | None
-                                ) || !types_compatible_in(&types, val_ty, target_ty)
+                                let target_ty = match resolve_aggregate_index_path(
+                                    &types, agg_ty, &indices, true,
+                                ) {
+                                    Ok(t) => t,
+                                    Err(ShaderBridgeError::UnsupportedDxil(reason))
+                                        if audit.is_some() =>
+                                    {
+                                        let function_index = active_func_idx.unwrap_or(0);
+                                        let (function_name, block_index) = {
+                                            let f = active_func.as_mut().ok_or(
+                                                ShaderBridgeError::Malformed(
+                                                    "DXIL instruction outside function block",
+                                                ),
+                                            )?;
+                                            let name = f
+                                                .name
+                                                .clone()
+                                                .or_else(|| value_names.get(&f.val_id).cloned());
+                                            let bb = f.cur_bb;
+                                            let res_id = func_next_val;
+                                            func_next_val += 1;
+                                            f.val_types.push(agg_ty);
+                                            audit_tainted_vals.insert(res_id);
+                                            f.push_inst(
+                                                LlvmInst::AuditPlaceholder {
+                                                    res_id: Some(res_id),
+                                                },
+                                                false,
+                                            );
+                                            (name, bb)
+                                        };
+                                        if let Some(issues) = audit.as_deref_mut() {
+                                            issues.push(DxilAuditIssue::UnsupportedAggregateOp {
+                                                code,
+                                                reason,
+                                                function_index,
+                                                function_name,
+                                                block_index,
+                                            });
+                                        }
+                                        continue;
+                                    }
+                                    Err(e) => return Err(e),
+                                };
+                                let tainted = audit.is_some() && (agg_ty == 0 || val_ty == 0);
+                                if !tainted
+                                    && (matches!(
+                                        types.get(target_ty),
+                                        Some(
+                                            LlvmType::Void
+                                                | LlvmType::Label
+                                                | LlvmType::Metadata
+                                                | LlvmType::Function { .. }
+                                        ) | None
+                                    ) || !types_compatible_in(&types, val_ty, target_ty))
                                 {
                                     return Err(ShaderBridgeError::Malformed(
                                         "DXIL INSERTVAL value type mismatch",
@@ -1933,34 +2368,281 @@ pub fn parse_dxil_bitcode(
                             }
                             FUNC_CODE_DEBUG_LOC | FUNC_CODE_DEBUG_LOC_AGAIN => {}
                             FUNC_CODE_INST_GEP_OLD | FUNC_CODE_INST_INBOUNDS_GEP_OLD => {
-                                return Err(ShaderBridgeError::UnsupportedDxil(
-                                    "unsupported GEP record in DXIL",
-                                ));
+                                if let Some(issues) = audit.as_deref_mut() {
+                                    require_func(&mut active_func)?;
+                                    let function_index = active_func_idx.unwrap_or(0);
+                                    let (function_name, block_index) = {
+                                        let f = active_func.as_mut().ok_or(
+                                            ShaderBridgeError::Malformed(
+                                                "DXIL instruction outside function block",
+                                            ),
+                                        )?;
+                                        let name = f
+                                            .name
+                                            .clone()
+                                            .or_else(|| value_names.get(&f.val_id).cloned());
+                                        let bb = f.cur_bb;
+                                        let res_id = func_next_val;
+                                        func_next_val += 1;
+                                        f.val_types.push(0);
+                                        audit_tainted_vals.insert(res_id);
+                                        f.push_inst(
+                                            LlvmInst::AuditPlaceholder {
+                                                res_id: Some(res_id),
+                                            },
+                                            false,
+                                        );
+                                        (name, bb)
+                                    };
+                                    issues.push(DxilAuditIssue::UnsupportedFuncRecord {
+                                        code,
+                                        reason: "unsupported GEP record in DXIL",
+                                        function_index,
+                                        function_name,
+                                        block_index,
+                                        may_desync_values: false,
+                                    });
+                                } else {
+                                    return Err(ShaderBridgeError::UnsupportedDxil(
+                                        "unsupported GEP record in DXIL",
+                                    ));
+                                }
                             }
                             FUNC_CODE_INST_SELECT => {
-                                return Err(ShaderBridgeError::UnsupportedDxil(
-                                    "unsupported SELECT record in DXIL",
-                                ));
+                                if let Some(issues) = audit.as_deref_mut() {
+                                    require_func(&mut active_func)?;
+                                    let function_index = active_func_idx.unwrap_or(0);
+                                    let (function_name, block_index) = {
+                                        let f = active_func.as_mut().ok_or(
+                                            ShaderBridgeError::Malformed(
+                                                "DXIL instruction outside function block",
+                                            ),
+                                        )?;
+                                        let name = f
+                                            .name
+                                            .clone()
+                                            .or_else(|| value_names.get(&f.val_id).cloned());
+                                        let bb = f.cur_bb;
+                                        let res_id = func_next_val;
+                                        func_next_val += 1;
+                                        f.val_types.push(0);
+                                        audit_tainted_vals.insert(res_id);
+                                        f.push_inst(
+                                            LlvmInst::AuditPlaceholder {
+                                                res_id: Some(res_id),
+                                            },
+                                            false,
+                                        );
+                                        (name, bb)
+                                    };
+                                    issues.push(DxilAuditIssue::UnsupportedFuncRecord {
+                                        code,
+                                        reason: "unsupported SELECT record in DXIL",
+                                        function_index,
+                                        function_name,
+                                        block_index,
+                                        may_desync_values: false,
+                                    });
+                                } else {
+                                    return Err(ShaderBridgeError::UnsupportedDxil(
+                                        "unsupported SELECT record in DXIL",
+                                    ));
+                                }
                             }
                             FUNC_CODE_INST_EXTRACTELT | FUNC_CODE_INST_INSERTELT => {
-                                return Err(ShaderBridgeError::UnsupportedDxil(
-                                    "unsupported vector element record in DXIL",
-                                ));
+                                if let Some(issues) = audit.as_deref_mut() {
+                                    require_func(&mut active_func)?;
+                                    let function_index = active_func_idx.unwrap_or(0);
+                                    let (function_name, block_index) = {
+                                        let f = active_func.as_mut().ok_or(
+                                            ShaderBridgeError::Malformed(
+                                                "DXIL instruction outside function block",
+                                            ),
+                                        )?;
+                                        let name = f
+                                            .name
+                                            .clone()
+                                            .or_else(|| value_names.get(&f.val_id).cloned());
+                                        let bb = f.cur_bb;
+                                        let res_id = func_next_val;
+                                        func_next_val += 1;
+                                        f.val_types.push(0);
+                                        audit_tainted_vals.insert(res_id);
+                                        f.push_inst(
+                                            LlvmInst::AuditPlaceholder {
+                                                res_id: Some(res_id),
+                                            },
+                                            false,
+                                        );
+                                        (name, bb)
+                                    };
+                                    issues.push(DxilAuditIssue::UnsupportedFuncRecord {
+                                        code,
+                                        reason: "unsupported vector element record in DXIL",
+                                        function_index,
+                                        function_name,
+                                        block_index,
+                                        may_desync_values: false,
+                                    });
+                                } else {
+                                    return Err(ShaderBridgeError::UnsupportedDxil(
+                                        "unsupported vector element record in DXIL",
+                                    ));
+                                }
                             }
                             FUNC_CODE_INST_SHUFFLEVEC => {
-                                return Err(ShaderBridgeError::UnsupportedDxil(
-                                    "unsupported vector shuffle record in DXIL",
-                                ));
+                                if let Some(issues) = audit.as_deref_mut() {
+                                    require_func(&mut active_func)?;
+                                    let function_index = active_func_idx.unwrap_or(0);
+                                    let (function_name, block_index) = {
+                                        let f = active_func.as_mut().ok_or(
+                                            ShaderBridgeError::Malformed(
+                                                "DXIL instruction outside function block",
+                                            ),
+                                        )?;
+                                        let name = f
+                                            .name
+                                            .clone()
+                                            .or_else(|| value_names.get(&f.val_id).cloned());
+                                        let bb = f.cur_bb;
+                                        let res_id = func_next_val;
+                                        func_next_val += 1;
+                                        f.val_types.push(0);
+                                        audit_tainted_vals.insert(res_id);
+                                        f.push_inst(
+                                            LlvmInst::AuditPlaceholder {
+                                                res_id: Some(res_id),
+                                            },
+                                            false,
+                                        );
+                                        (name, bb)
+                                    };
+                                    issues.push(DxilAuditIssue::UnsupportedFuncRecord {
+                                        code,
+                                        reason: "unsupported vector shuffle record in DXIL",
+                                        function_index,
+                                        function_name,
+                                        block_index,
+                                        may_desync_values: false,
+                                    });
+                                } else {
+                                    return Err(ShaderBridgeError::UnsupportedDxil(
+                                        "unsupported vector shuffle record in DXIL",
+                                    ));
+                                }
                             }
                             FUNC_CODE_INST_CMP => {
-                                return Err(ShaderBridgeError::UnsupportedDxil(
-                                    "unsupported CMP record in DXIL",
-                                ));
+                                if let Some(issues) = audit.as_deref_mut() {
+                                    require_func(&mut active_func)?;
+                                    let function_index = active_func_idx.unwrap_or(0);
+                                    let (function_name, block_index) = {
+                                        let f = active_func.as_mut().ok_or(
+                                            ShaderBridgeError::Malformed(
+                                                "DXIL instruction outside function block",
+                                            ),
+                                        )?;
+                                        let name = f
+                                            .name
+                                            .clone()
+                                            .or_else(|| value_names.get(&f.val_id).cloned());
+                                        let bb = f.cur_bb;
+                                        let res_id = func_next_val;
+                                        func_next_val += 1;
+                                        f.val_types.push(0);
+                                        audit_tainted_vals.insert(res_id);
+                                        f.push_inst(
+                                            LlvmInst::AuditPlaceholder {
+                                                res_id: Some(res_id),
+                                            },
+                                            false,
+                                        );
+                                        (name, bb)
+                                    };
+                                    issues.push(DxilAuditIssue::UnsupportedFuncRecord {
+                                        code,
+                                        reason: "unsupported CMP record in DXIL",
+                                        function_index,
+                                        function_name,
+                                        block_index,
+                                        may_desync_values: false,
+                                    });
+                                } else {
+                                    return Err(ShaderBridgeError::UnsupportedDxil(
+                                        "unsupported CMP record in DXIL",
+                                    ));
+                                }
                             }
                             FUNC_CODE_INST_INVOKE => {
-                                return Err(ShaderBridgeError::UnsupportedDxil(
-                                    "unsupported INVOKE record in DXIL",
-                                ));
+                                if let Some(issues) = audit.as_deref_mut() {
+                                    require_func(&mut active_func)?;
+                                    let function_index = active_func_idx.unwrap_or(0);
+                                    let (function_name, block_index, may_desync) = {
+                                        let f = active_func.as_mut().ok_or(
+                                            ShaderBridgeError::Malformed(
+                                                "DXIL instruction outside function block",
+                                            ),
+                                        )?;
+                                        let name = f
+                                            .name
+                                            .clone()
+                                            .or_else(|| value_names.get(&f.val_id).cloned());
+                                        let bb = f.cur_bb;
+                                        // Best-effort decode ccinfo/fnty/callee return type.
+                                        let ccinfo = ops.get(1).copied().unwrap_or(0);
+                                        let has_fnty = ((ccinfo >> 15) & 1) != 0;
+                                        let callee_pos = if has_fnty { 3 } else { 2 };
+                                        let fn_ty_id = if has_fnty {
+                                            ops.get(2).copied().map(|v| v as usize)
+                                        } else {
+                                            ops.get(callee_pos).copied().map(|c| {
+                                                let callee = decode_rel(c, func_next_val);
+                                                let ptr_ty =
+                                                    f.val_types.get(callee).copied().unwrap_or(0);
+                                                match types.get(ptr_ty) {
+                                                    Some(LlvmType::Pointer(inner)) => *inner,
+                                                    _ => ptr_ty,
+                                                }
+                                            })
+                                        };
+                                        let resolved_fn_ty = fn_ty_id.filter(|&id| {
+                                            matches!(types.get(id), Some(LlvmType::Function { .. }))
+                                        });
+                                        let may_desync = resolved_fn_ty.is_none();
+                                        let ret_ty = resolved_fn_ty
+                                            .and_then(|id| match types.get(id) {
+                                                Some(LlvmType::Function { ret, .. }) => Some(*ret),
+                                                _ => None,
+                                            })
+                                            .unwrap_or(0);
+                                        let is_void =
+                                            matches!(types.get(ret_ty), Some(LlvmType::Void));
+                                        if !is_void {
+                                            let res_id = func_next_val;
+                                            func_next_val += 1;
+                                            f.val_types.push(ret_ty);
+                                            if may_desync {
+                                                audit_tainted_vals.insert(res_id);
+                                            }
+                                        }
+                                        f.push_inst(
+                                            LlvmInst::UnsupportedTerminator(AuditTermKind::Invoke),
+                                            true,
+                                        );
+                                        (name, bb, may_desync)
+                                    };
+                                    issues.push(DxilAuditIssue::UnsupportedTerminator {
+                                        code,
+                                        reason: "unsupported INVOKE record in DXIL",
+                                        function_index,
+                                        function_name,
+                                        block_index,
+                                        may_desync_values: may_desync,
+                                    });
+                                } else {
+                                    return Err(ShaderBridgeError::UnsupportedDxil(
+                                        "unsupported INVOKE record in DXIL",
+                                    ));
+                                }
                             }
                             FUNC_CODE_INST_ALLOCA => {
                                 require_func(&mut active_func)?;
@@ -1981,11 +2663,49 @@ pub fn parse_dxil_bitcode(
                                     ShaderBridgeError::Malformed("invalid DXIL ALLOCA size type")
                                 })?;
                                 // LLVM 3.7 ALLOCA encodes Record[2] as an absolute value ID, not relative.
-                                let size_val_id = usize::try_from(ops[2]).map_err(|_| {
-                                    ShaderBridgeError::UnsupportedDxil(
-                                        "dynamic or non-unit ALLOCA count in DXIL",
-                                    )
-                                })?;
+                                let size_val_id = match usize::try_from(ops[2]) {
+                                    Ok(v) => v,
+                                    Err(_) if audit.is_some() => {
+                                        let function_index = active_func_idx.unwrap_or(0);
+                                        let (function_name, block_index) = {
+                                            let f = active_func.as_mut().ok_or(
+                                                ShaderBridgeError::Malformed(
+                                                    "DXIL instruction outside function block",
+                                                ),
+                                            )?;
+                                            let name = f
+                                                .name
+                                                .clone()
+                                                .or_else(|| value_names.get(&f.val_id).cloned());
+                                            let bb = f.cur_bb;
+                                            let res_id = func_next_val;
+                                            func_next_val += 1;
+                                            f.val_types.push(0);
+                                            audit_tainted_vals.insert(res_id);
+                                            f.push_inst(
+                                                LlvmInst::AuditPlaceholder {
+                                                    res_id: Some(res_id),
+                                                },
+                                                false,
+                                            );
+                                            (name, bb)
+                                        };
+                                        if let Some(issues) = audit.as_deref_mut() {
+                                            issues.push(DxilAuditIssue::UnsupportedAlloca {
+                                                reason: "dynamic or non-unit ALLOCA count in DXIL",
+                                                function_index,
+                                                function_name,
+                                                block_index,
+                                            });
+                                        }
+                                        continue;
+                                    }
+                                    Err(_) => {
+                                        return Err(ShaderBridgeError::UnsupportedDxil(
+                                            "dynamic or non-unit ALLOCA count in DXIL",
+                                        ));
+                                    }
+                                };
                                 let align_field = ops[3];
                                 if types.get(inst_ty_id).is_none() {
                                     return Err(ShaderBridgeError::Malformed(
@@ -1997,9 +2717,51 @@ pub fn parse_dxil_bitcode(
                                         "invalid DXIL ALLOCA size type",
                                     ));
                                 }
-                                if (align_field & (ALLOCA_INALLOCA_BIT | ALLOCA_RESERVED_BIT7)) != 0
-                                    || (align_field & !0xFF) != 0
-                                {
+                                let bad_flags = (align_field
+                                    & (ALLOCA_INALLOCA_BIT | ALLOCA_RESERVED_BIT7))
+                                    != 0
+                                    || (align_field & !0xFF) != 0;
+                                if bad_flags {
+                                    if let Some(issues) = audit.as_deref_mut() {
+                                        let function_index = active_func_idx.unwrap_or(0);
+                                        let explicit_type =
+                                            (align_field & ALLOCA_EXPLICIT_TY_BIT) != 0;
+                                        let ptr_ty = if explicit_type {
+                                            ensure_ptr_type(&mut types, inst_ty_id)
+                                        } else {
+                                            inst_ty_id
+                                        };
+                                        let (function_name, block_index) = {
+                                            let f = active_func.as_mut().ok_or(
+                                                ShaderBridgeError::Malformed(
+                                                    "DXIL instruction outside function block",
+                                                ),
+                                            )?;
+                                            let name = f
+                                                .name
+                                                .clone()
+                                                .or_else(|| value_names.get(&f.val_id).cloned());
+                                            let bb = f.cur_bb;
+                                            let res_id = func_next_val;
+                                            func_next_val += 1;
+                                            f.val_types.push(ptr_ty);
+                                            audit_tainted_vals.insert(res_id);
+                                            f.push_inst(
+                                                LlvmInst::AuditPlaceholder {
+                                                    res_id: Some(res_id),
+                                                },
+                                                false,
+                                            );
+                                            (name, bb)
+                                        };
+                                        issues.push(DxilAuditIssue::UnsupportedAlloca {
+                                            reason: "unsupported ALLOCA flags in DXIL",
+                                            function_index,
+                                            function_name,
+                                            block_index,
+                                        });
+                                        continue;
+                                    }
                                     return Err(ShaderBridgeError::UnsupportedDxil(
                                         "unsupported ALLOCA flags in DXIL",
                                     ));
@@ -2021,6 +2783,44 @@ pub fn parse_dxil_bitcode(
                                     )
                                 };
                                 if !is_unit_count {
+                                    if let Some(issues) = audit.as_deref_mut() {
+                                        let function_index = active_func_idx.unwrap_or(0);
+                                        let ptr_ty = if explicit_type {
+                                            ensure_ptr_type(&mut types, inst_ty_id)
+                                        } else {
+                                            inst_ty_id
+                                        };
+                                        let (function_name, block_index) = {
+                                            let f = active_func.as_mut().ok_or(
+                                                ShaderBridgeError::Malformed(
+                                                    "DXIL instruction outside function block",
+                                                ),
+                                            )?;
+                                            let name = f
+                                                .name
+                                                .clone()
+                                                .or_else(|| value_names.get(&f.val_id).cloned());
+                                            let bb = f.cur_bb;
+                                            let res_id = func_next_val;
+                                            func_next_val += 1;
+                                            f.val_types.push(ptr_ty);
+                                            audit_tainted_vals.insert(res_id);
+                                            f.push_inst(
+                                                LlvmInst::AuditPlaceholder {
+                                                    res_id: Some(res_id),
+                                                },
+                                                false,
+                                            );
+                                            (name, bb)
+                                        };
+                                        issues.push(DxilAuditIssue::UnsupportedAlloca {
+                                            reason: "dynamic or non-unit ALLOCA count in DXIL",
+                                            function_index,
+                                            function_name,
+                                            block_index,
+                                        });
+                                        continue;
+                                    }
                                     return Err(ShaderBridgeError::UnsupportedDxil(
                                         "dynamic or non-unit ALLOCA count in DXIL",
                                     ));
@@ -2050,6 +2850,39 @@ pub fn parse_dxil_bitcode(
                                     _ => false,
                                 };
                                 if !elem_ok {
+                                    if let Some(issues) = audit.as_deref_mut() {
+                                        let function_index = active_func_idx.unwrap_or(0);
+                                        let (function_name, block_index) = {
+                                            let f = active_func.as_mut().ok_or(
+                                                ShaderBridgeError::Malformed(
+                                                    "DXIL instruction outside function block",
+                                                ),
+                                            )?;
+                                            let name = f
+                                                .name
+                                                .clone()
+                                                .or_else(|| value_names.get(&f.val_id).cloned());
+                                            let bb = f.cur_bb;
+                                            let res_id = func_next_val;
+                                            func_next_val += 1;
+                                            f.val_types.push(ptr_ty);
+                                            audit_tainted_vals.insert(res_id);
+                                            f.push_inst(
+                                                LlvmInst::AuditPlaceholder {
+                                                    res_id: Some(res_id),
+                                                },
+                                                false,
+                                            );
+                                            (name, bb)
+                                        };
+                                        issues.push(DxilAuditIssue::UnsupportedAlloca {
+                                            reason: "unsupported ALLOCA type in DXIL",
+                                            function_index,
+                                            function_name,
+                                            block_index,
+                                        });
+                                        continue;
+                                    }
                                     return Err(ShaderBridgeError::UnsupportedDxil(
                                         "unsupported ALLOCA type in DXIL",
                                     ));
@@ -2064,19 +2897,112 @@ pub fn parse_dxil_bitcode(
                                 f.push_inst(LlvmInst::Alloca { res_id, elem_ty }, false);
                             }
                             FUNC_CODE_INST_VAARG => {
-                                return Err(ShaderBridgeError::UnsupportedDxil(
-                                    "unsupported VAARG record in DXIL",
-                                ));
+                                if let Some(issues) = audit.as_deref_mut() {
+                                    require_func(&mut active_func)?;
+                                    let function_index = active_func_idx.unwrap_or(0);
+                                    let (function_name, block_index) = {
+                                        let f = active_func.as_mut().ok_or(
+                                            ShaderBridgeError::Malformed(
+                                                "DXIL instruction outside function block",
+                                            ),
+                                        )?;
+                                        let name = f
+                                            .name
+                                            .clone()
+                                            .or_else(|| value_names.get(&f.val_id).cloned());
+                                        let bb = f.cur_bb;
+                                        let res_id = func_next_val;
+                                        func_next_val += 1;
+                                        f.val_types.push(0);
+                                        audit_tainted_vals.insert(res_id);
+                                        f.push_inst(
+                                            LlvmInst::AuditPlaceholder {
+                                                res_id: Some(res_id),
+                                            },
+                                            false,
+                                        );
+                                        (name, bb)
+                                    };
+                                    issues.push(DxilAuditIssue::UnsupportedFuncRecord {
+                                        code,
+                                        reason: "unsupported VAARG record in DXIL",
+                                        function_index,
+                                        function_name,
+                                        block_index,
+                                        may_desync_values: false,
+                                    });
+                                } else {
+                                    return Err(ShaderBridgeError::UnsupportedDxil(
+                                        "unsupported VAARG record in DXIL",
+                                    ));
+                                }
                             }
                             FUNC_CODE_INST_INDIRECTBR => {
-                                return Err(ShaderBridgeError::UnsupportedDxil(
-                                    "unsupported INDIRECTBR record in DXIL",
-                                ));
+                                if let Some(issues) = audit.as_deref_mut() {
+                                    require_func(&mut active_func)?;
+                                    let function_index = active_func_idx.unwrap_or(0);
+                                    let (function_name, block_index) = {
+                                        let f = active_func.as_mut().ok_or(
+                                            ShaderBridgeError::Malformed(
+                                                "DXIL instruction outside function block",
+                                            ),
+                                        )?;
+                                        let name = f
+                                            .name
+                                            .clone()
+                                            .or_else(|| value_names.get(&f.val_id).cloned());
+                                        let bb = f.cur_bb;
+                                        f.push_inst(
+                                            LlvmInst::UnsupportedTerminator(
+                                                AuditTermKind::IndirectBr,
+                                            ),
+                                            true,
+                                        );
+                                        (name, bb)
+                                    };
+                                    issues.push(DxilAuditIssue::UnsupportedTerminator {
+                                        code,
+                                        reason: "unsupported INDIRECTBR record in DXIL",
+                                        function_index,
+                                        function_name,
+                                        block_index,
+                                        may_desync_values: false,
+                                    });
+                                } else {
+                                    return Err(ShaderBridgeError::UnsupportedDxil(
+                                        "unsupported INDIRECTBR record in DXIL",
+                                    ));
+                                }
                             }
                             FUNC_CODE_INST_FENCE => {
-                                return Err(ShaderBridgeError::UnsupportedDxil(
-                                    "unsupported FENCE record in DXIL",
-                                ));
+                                if let Some(issues) = audit.as_deref_mut() {
+                                    require_func(&mut active_func)?;
+                                    let function_index = active_func_idx.unwrap_or(0);
+                                    let (function_name, block_index) = {
+                                        let f = active_func.as_ref().ok_or(
+                                            ShaderBridgeError::Malformed(
+                                                "DXIL instruction outside function block",
+                                            ),
+                                        )?;
+                                        let name = f
+                                            .name
+                                            .clone()
+                                            .or_else(|| value_names.get(&f.val_id).cloned());
+                                        (name, f.cur_bb)
+                                    };
+                                    issues.push(DxilAuditIssue::UnsupportedFuncRecord {
+                                        code,
+                                        reason: "unsupported FENCE record in DXIL",
+                                        function_index,
+                                        function_name,
+                                        block_index,
+                                        may_desync_values: false,
+                                    });
+                                } else {
+                                    return Err(ShaderBridgeError::UnsupportedDxil(
+                                        "unsupported FENCE record in DXIL",
+                                    ));
+                                }
                             }
                             FUNC_CODE_INST_CMPXCHG_OLD
                             | FUNC_CODE_INST_ATOMICRMW
@@ -2084,21 +3010,157 @@ pub fn parse_dxil_bitcode(
                             | FUNC_CODE_INST_STOREATOMIC_OLD
                             | FUNC_CODE_INST_STOREATOMIC
                             | FUNC_CODE_INST_CMPXCHG => {
-                                return Err(ShaderBridgeError::UnsupportedDxil(
-                                    "unsupported atomic record in DXIL",
-                                ));
+                                if let Some(issues) = audit.as_deref_mut() {
+                                    require_func(&mut active_func)?;
+                                    let produces_val = !matches!(
+                                        code,
+                                        FUNC_CODE_INST_STOREATOMIC_OLD | FUNC_CODE_INST_STOREATOMIC
+                                    );
+                                    let function_index = active_func_idx.unwrap_or(0);
+                                    let (function_name, block_index) = {
+                                        let f = active_func.as_mut().ok_or(
+                                            ShaderBridgeError::Malformed(
+                                                "DXIL instruction outside function block",
+                                            ),
+                                        )?;
+                                        let name = f
+                                            .name
+                                            .clone()
+                                            .or_else(|| value_names.get(&f.val_id).cloned());
+                                        let bb = f.cur_bb;
+                                        if produces_val {
+                                            let res_id = func_next_val;
+                                            func_next_val += 1;
+                                            f.val_types.push(0);
+                                            audit_tainted_vals.insert(res_id);
+                                            f.push_inst(
+                                                LlvmInst::AuditPlaceholder {
+                                                    res_id: Some(res_id),
+                                                },
+                                                false,
+                                            );
+                                        }
+                                        (name, bb)
+                                    };
+                                    issues.push(DxilAuditIssue::UnsupportedFuncRecord {
+                                        code,
+                                        reason: "unsupported atomic record in DXIL",
+                                        function_index,
+                                        function_name,
+                                        block_index,
+                                        may_desync_values: false,
+                                    });
+                                } else {
+                                    return Err(ShaderBridgeError::UnsupportedDxil(
+                                        "unsupported atomic record in DXIL",
+                                    ));
+                                }
                             }
-                            FUNC_CODE_INST_RESUME
-                            | FUNC_CODE_INST_LANDINGPAD_OLD
-                            | FUNC_CODE_INST_LANDINGPAD => {
-                                return Err(ShaderBridgeError::UnsupportedDxil(
-                                    "unsupported exception record in DXIL",
-                                ));
+                            FUNC_CODE_INST_RESUME => {
+                                if let Some(issues) = audit.as_deref_mut() {
+                                    require_func(&mut active_func)?;
+                                    let function_index = active_func_idx.unwrap_or(0);
+                                    let (function_name, block_index) = {
+                                        let f = active_func.as_mut().ok_or(
+                                            ShaderBridgeError::Malformed(
+                                                "DXIL instruction outside function block",
+                                            ),
+                                        )?;
+                                        let name = f
+                                            .name
+                                            .clone()
+                                            .or_else(|| value_names.get(&f.val_id).cloned());
+                                        let bb = f.cur_bb;
+                                        f.push_inst(
+                                            LlvmInst::UnsupportedTerminator(AuditTermKind::Resume),
+                                            true,
+                                        );
+                                        (name, bb)
+                                    };
+                                    issues.push(DxilAuditIssue::UnsupportedTerminator {
+                                        code,
+                                        reason: "unsupported exception record in DXIL",
+                                        function_index,
+                                        function_name,
+                                        block_index,
+                                        may_desync_values: false,
+                                    });
+                                } else {
+                                    return Err(ShaderBridgeError::UnsupportedDxil(
+                                        "unsupported exception record in DXIL",
+                                    ));
+                                }
+                            }
+                            FUNC_CODE_INST_LANDINGPAD_OLD | FUNC_CODE_INST_LANDINGPAD => {
+                                if let Some(issues) = audit.as_deref_mut() {
+                                    require_func(&mut active_func)?;
+                                    let function_index = active_func_idx.unwrap_or(0);
+                                    let (function_name, block_index) = {
+                                        let f = active_func.as_mut().ok_or(
+                                            ShaderBridgeError::Malformed(
+                                                "DXIL instruction outside function block",
+                                            ),
+                                        )?;
+                                        let name = f
+                                            .name
+                                            .clone()
+                                            .or_else(|| value_names.get(&f.val_id).cloned());
+                                        let bb = f.cur_bb;
+                                        let res_id = func_next_val;
+                                        func_next_val += 1;
+                                        f.val_types.push(0);
+                                        audit_tainted_vals.insert(res_id);
+                                        f.push_inst(
+                                            LlvmInst::AuditPlaceholder {
+                                                res_id: Some(res_id),
+                                            },
+                                            false,
+                                        );
+                                        (name, bb)
+                                    };
+                                    issues.push(DxilAuditIssue::UnsupportedFuncRecord {
+                                        code,
+                                        reason: "unsupported exception record in DXIL",
+                                        function_index,
+                                        function_name,
+                                        block_index,
+                                        may_desync_values: false,
+                                    });
+                                } else {
+                                    return Err(ShaderBridgeError::UnsupportedDxil(
+                                        "unsupported exception record in DXIL",
+                                    ));
+                                }
                             }
                             _ => {
-                                return Err(ShaderBridgeError::UnsupportedDxil(
-                                    "unsupported DXIL function record",
-                                ));
+                                if let Some(issues) = audit.as_deref_mut() {
+                                    require_func(&mut active_func)?;
+                                    let function_index = active_func_idx.unwrap_or(0);
+                                    let (function_name, block_index) = {
+                                        let f = active_func.as_ref().ok_or(
+                                            ShaderBridgeError::Malformed(
+                                                "DXIL instruction outside function block",
+                                            ),
+                                        )?;
+                                        let name = f
+                                            .name
+                                            .clone()
+                                            .or_else(|| value_names.get(&f.val_id).cloned());
+                                        (name, f.cur_bb)
+                                    };
+                                    issues.push(DxilAuditIssue::UnsupportedFuncRecord {
+                                        code,
+                                        reason: "unsupported DXIL function record",
+                                        function_index,
+                                        function_name,
+                                        block_index,
+                                        may_desync_values: true,
+                                    });
+                                } else {
+                                    return Err(ShaderBridgeError::UnsupportedDxil(
+                                        "unsupported DXIL function record",
+                                    ));
+                                }
                             }
                         }
                     }
@@ -3197,6 +4259,7 @@ fn instruction_result_id(inst: &LlvmInst) -> Option<usize> {
         | LlvmInst::Load { res_id, .. }
         | LlvmInst::Phi { res_id, .. } => Some(*res_id),
         LlvmInst::Call { res_id, .. } if *res_id != usize::MAX => Some(*res_id),
+        LlvmInst::AuditPlaceholder { res_id } => *res_id,
         _ => None,
     }
 }
@@ -3254,7 +4317,9 @@ fn substitute_value_in_inst(inst: &mut LlvmInst, from: usize, to: usize) {
         LlvmInst::Alloca { .. }
         | LlvmInst::Br { .. }
         | LlvmInst::Unreachable
-        | LlvmInst::UnsupportedSwitch => {}
+        | LlvmInst::UnsupportedSwitch
+        | LlvmInst::UnsupportedTerminator(_)
+        | LlvmInst::AuditPlaceholder { .. } => {}
         LlvmInst::BrCond { cond, .. } => replace(cond),
         LlvmInst::Ret(opt) => {
             if let Some(v) = opt {
@@ -3378,6 +4443,7 @@ fn inline_entry_calls(module: &DxilModule) -> Result<LlvmFunction, ShaderBridgeE
                         | LlvmInst::Ret(_)
                         | LlvmInst::Unreachable
                         | LlvmInst::UnsupportedSwitch
+                        | LlvmInst::UnsupportedTerminator(_)
                 )
             )
         }) {
@@ -3691,6 +4757,12 @@ fn inline_entry_calls(module: &DxilModule) -> Result<LlvmFunction, ShaderBridgeE
                     }),
                     LlvmInst::Unreachable => cloned.push(LlvmInst::Unreachable),
                     LlvmInst::UnsupportedSwitch => cloned.push(LlvmInst::UnsupportedSwitch),
+                    LlvmInst::UnsupportedTerminator(k) => {
+                        cloned.push(LlvmInst::UnsupportedTerminator(*k));
+                    }
+                    LlvmInst::AuditPlaceholder { res_id } => {
+                        cloned.push(LlvmInst::AuditPlaceholder { res_id: *res_id });
+                    }
                 }
             }
             func.blocks[new_bb] = cloned;
@@ -4595,6 +5667,11 @@ impl DxilCfg {
                 Some(LlvmInst::UnsupportedSwitch) => {
                     return Err(ShaderBridgeError::UnsupportedDxil(
                         "switch control flow is not supported in DXIL",
+                    ));
+                }
+                Some(LlvmInst::UnsupportedTerminator(_)) => {
+                    return Err(ShaderBridgeError::UnsupportedDxil(
+                        "unsupported terminator in DXIL",
                     ));
                 }
                 _ => {}
@@ -10983,6 +12060,16 @@ fn emit_dxil_spirv(
                         "switch control flow is not supported in DXIL",
                     ));
                 }
+                LlvmInst::UnsupportedTerminator(_) => {
+                    return Err(ShaderBridgeError::UnsupportedDxil(
+                        "unsupported terminator in DXIL",
+                    ));
+                }
+                LlvmInst::AuditPlaceholder { .. } => {
+                    return Err(ShaderBridgeError::UnsupportedDxil(
+                        "audit placeholder encountered in strict DXIL emit",
+                    ));
+                }
                 LlvmInst::Ret(ret_val) => {
                     if ret_val.is_some() {
                         return Err(ShaderBridgeError::UnsupportedDxil(
@@ -11192,6 +12279,1220 @@ fn emit_dxil_spirv(
 
     let _ = (OP_F_NEGATE, ptr_in_f32);
     Ok(b.finish(use_psb64))
+}
+
+// ---------------------------------------------------------------------------
+// Offline DXIL compatibility scanner audit types & collector
+// ---------------------------------------------------------------------------
+
+/// Typed diagnostic emitted during non-short-circuiting bitcode parsing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(clippy::enum_variant_names)]
+pub(crate) enum DxilAuditIssue {
+    UnsupportedModuleRecord {
+        code: u64,
+        reason: &'static str,
+    },
+    UnsupportedConstRecord {
+        code: u64,
+        reason: &'static str,
+    },
+    UnsupportedFuncRecord {
+        code: u64,
+        reason: &'static str,
+        function_index: usize,
+        function_name: Option<String>,
+        block_index: usize,
+        may_desync_values: bool,
+    },
+    UnsupportedAlloca {
+        reason: &'static str,
+        function_index: usize,
+        function_name: Option<String>,
+        block_index: usize,
+    },
+    UnsupportedTerminator {
+        code: u64,
+        reason: &'static str,
+        function_index: usize,
+        function_name: Option<String>,
+        block_index: usize,
+        may_desync_values: bool,
+    },
+    UnsupportedAggregateOp {
+        code: u64,
+        reason: &'static str,
+        function_index: usize,
+        function_name: Option<String>,
+        block_index: usize,
+    },
+}
+
+/// One unsupported `dx.op.*` hit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DxilOpcodeHit {
+    pub(crate) opcode: u32,
+    pub(crate) dynamic_or_missing: bool,
+    pub(crate) callee_name: Option<String>,
+}
+
+/// One unsupported `dx.op.*` variant/constraint hit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DxilVariantHit {
+    pub(crate) opcode: u32,
+    pub(crate) detail: &'static str,
+}
+
+/// One unsupported bodyless/external/console intrinsic symbol hit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DxilIntrinsicHit {
+    pub(crate) symbol: String,
+    pub(crate) kind: &'static str,
+}
+
+/// One IR-level instruction incompatibility hit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DxilInstIssue {
+    pub(crate) key: &'static str,
+}
+
+/// One call-site validation issue hit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DxilCallIssue {
+    pub(crate) symbol: String,
+    pub(crate) kind: &'static str,
+}
+
+/// One control-flow incompatibility hit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DxilCfgIssue {
+    pub(crate) reason: &'static str,
+}
+
+/// Static audit facts collected directly from a [`DxilModule`] without
+/// exposing private IR types outside `dxil.rs`.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct DxilIrAuditFacts {
+    pub(crate) uses_resource_heap: bool,
+    pub(crate) uses_sampler_heap: bool,
+    pub(crate) declared_external_symbols: Vec<String>,
+    pub(crate) unsupported_dxops: Vec<DxilOpcodeHit>,
+    pub(crate) unsupported_dxop_variants: Vec<DxilVariantHit>,
+    pub(crate) unsupported_intrinsics: Vec<DxilIntrinsicHit>,
+    pub(crate) unsupported_insts: Vec<DxilInstIssue>,
+    pub(crate) call_issues: Vec<DxilCallIssue>,
+    pub(crate) cfg_failures: Vec<DxilCfgIssue>,
+    pub(crate) module_issues: Vec<&'static str>,
+    pub(crate) reachable_functions: usize,
+    pub(crate) total_defined_functions: usize,
+    pub(crate) desynced_functions: Vec<usize>,
+}
+
+/// Perform a non-short-circuiting static IR, call-graph, and CFG audit of `module`.
+#[allow(dead_code)]
+pub(crate) fn collect_dxil_ir_audit(module: &DxilModule) -> DxilIrAuditFacts {
+    let empty = std::collections::HashSet::new();
+    collect_dxil_ir_audit_with_desync(module, &empty)
+}
+
+/// Perform a non-short-circuiting static IR, call-graph, and CFG audit of `module`,
+/// suppressing IR/CFG checks for any function indices known to have desynced value IDs.
+pub(crate) fn collect_dxil_ir_audit_with_desync(
+    module: &DxilModule,
+    desynced_funcs: &std::collections::HashSet<usize>,
+) -> DxilIrAuditFacts {
+    use std::collections::HashSet;
+
+    let mut facts = DxilIrAuditFacts::default();
+
+    fn get_const<'a>(
+        module: &'a DxilModule,
+        f: &'a LlvmFunction,
+        vid: usize,
+    ) -> Option<&'a LlvmConst> {
+        f.consts
+            .get(&vid)
+            .or_else(|| module.global_consts.get(&vid))
+    }
+
+    let get_const_u32 = |f: &LlvmFunction, vid: usize| -> Option<u32> {
+        match get_const(module, f, vid) {
+            Some(LlvmConst::Int(_, v)) => Some(*v as u32),
+            Some(LlvmConst::Null(_)) => Some(0),
+            _ => None,
+        }
+    };
+
+    let get_const_i64 = |f: &LlvmFunction, vid: usize| -> Option<i64> {
+        match get_const(module, f, vid) {
+            Some(LlvmConst::Int(_, v)) => Some(*v),
+            Some(LlvmConst::Null(_)) => Some(0),
+            _ => None,
+        }
+    };
+
+    let is_scalar_llvm_ty = |tid: usize| -> bool {
+        !matches!(
+            module.types.get(tid),
+            Some(
+                LlvmType::Vector(_)
+                    | LlvmType::Array(_, _)
+                    | LlvmType::Struct(_)
+                    | LlvmType::Void
+                    | LlvmType::Label
+                    | LlvmType::Metadata
+                    | LlvmType::Function { .. }
+            )
+        )
+    };
+
+    let is_i64_ty =
+        |tid: usize| -> bool { matches!(module.types.get(tid), Some(LlvmType::Integer(64))) };
+    let is_i32_ty =
+        |tid: usize| -> bool { matches!(module.types.get(tid), Some(LlvmType::Integer(32))) };
+    let is_f32_ty = |tid: usize| -> bool { matches!(module.types.get(tid), Some(LlvmType::Float)) };
+    let is_i1_ty =
+        |tid: usize| -> bool { matches!(module.types.get(tid), Some(LlvmType::Integer(1))) };
+
+    let symbol_for_val = |val_id: usize| -> String {
+        if let Some(name) = module.function_name(val_id) {
+            return name.to_string();
+        }
+        if let Some(name) = module.value_names.get(&val_id) {
+            return name.clone();
+        }
+        "<unnamed>".to_string()
+    };
+
+    // 1. Inventory all declared bodyless external symbols.
+    for f in &module.functions {
+        if !f.is_proto {
+            facts.total_defined_functions += 1;
+            continue;
+        }
+        if !f.blocks.is_empty() {
+            continue;
+        }
+        let name = f.name.as_deref().unwrap_or("");
+        if name.starts_with("dx.op.") {
+            continue;
+        }
+        if console_global_store_kind(name).is_some() || console_global_load_kind(name).is_some() {
+            continue;
+        }
+        let sym = if name.is_empty() {
+            "<unnamed>".to_string()
+        } else {
+            name.to_string()
+        };
+        facts.declared_external_symbols.push(sym.clone());
+        facts.unsupported_intrinsics.push(DxilIntrinsicHit {
+            symbol: sym,
+            kind: "external_bodyless",
+        });
+    }
+
+    // Check entry function signature.
+    if let Some(entry_fn) = module.entry_function() {
+        if let Ok((ret_ty, params, vararg)) = llvm_function_type(module, entry_fn.ty_id) {
+            if vararg {
+                facts.module_issues.push("entry_varargs");
+            }
+            if !matches!(module.types.get(ret_ty), Some(LlvmType::Void)) {
+                facts.module_issues.push("non_void_entry");
+            }
+            if !params.is_empty() {
+                facts.module_issues.push("parameterized_entry");
+            }
+        }
+    } else {
+        facts.module_issues.push("missing_entry_function");
+    }
+
+    // Build adjacency list for call-graph cycle & reachability checks.
+    let n_funcs = module.functions.len();
+    let mut call_edges: Vec<Vec<usize>> = vec![Vec::new(); n_funcs];
+
+    // 2. Audit every defined function without short-circuiting.
+    for (func_idx, f) in module.functions.iter().enumerate() {
+        if f.is_proto {
+            continue;
+        }
+        if desynced_funcs.contains(&func_idx) {
+            facts.desynced_functions.push(func_idx);
+            continue;
+        }
+        if let Ok((_, _, vararg)) = llvm_function_type(module, f.ty_id)
+            && vararg
+        {
+            let sym = f.name.clone().unwrap_or_else(|| "<unnamed>".to_string());
+            facts.unsupported_intrinsics.push(DxilIntrinsicHit {
+                symbol: sym.clone(),
+                kind: "varargs",
+            });
+            facts.call_issues.push(DxilCallIssue {
+                symbol: sym,
+                kind: "varargs",
+            });
+        }
+
+        let mut tainted_vals: HashSet<usize> = HashSet::new();
+        let mut alloca_vals: HashSet<usize> = HashSet::new();
+        let mut gep_targets: HashMap<usize, usize> = HashMap::new();
+        for block in &f.blocks {
+            for inst in block {
+                match inst {
+                    LlvmInst::AuditPlaceholder { res_id: Some(id) } => {
+                        tainted_vals.insert(*id);
+                    }
+                    LlvmInst::Alloca { res_id, .. } => {
+                        alloca_vals.insert(*res_id);
+                    }
+                    LlvmInst::Gep { res_id, ptr, .. } => {
+                        gep_targets.insert(*res_id, *ptr);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // Propagate placeholder taint transitively through dependent SSA results.
+        let mut taint_changed = true;
+        while taint_changed {
+            taint_changed = false;
+            for block in &f.blocks {
+                for inst in block {
+                    let (res_id, is_tainted) = match inst {
+                        LlvmInst::BinOp {
+                            res_id, lhs, rhs, ..
+                        } => (
+                            Some(*res_id),
+                            tainted_vals.contains(lhs) || tainted_vals.contains(rhs),
+                        ),
+                        LlvmInst::Cast { res_id, val, .. } => {
+                            (Some(*res_id), tainted_vals.contains(val))
+                        }
+                        LlvmInst::Cmp {
+                            res_id, lhs, rhs, ..
+                        } => (
+                            Some(*res_id),
+                            tainted_vals.contains(lhs) || tainted_vals.contains(rhs),
+                        ),
+                        LlvmInst::Select {
+                            res_id,
+                            cond,
+                            t_val,
+                            f_val,
+                            ..
+                        } => (
+                            Some(*res_id),
+                            tainted_vals.contains(cond)
+                                || tainted_vals.contains(t_val)
+                                || tainted_vals.contains(f_val),
+                        ),
+                        LlvmInst::ExtractVal { res_id, agg, .. } => {
+                            (Some(*res_id), tainted_vals.contains(agg))
+                        }
+                        LlvmInst::InsertVal {
+                            res_id, agg, val, ..
+                        } => (
+                            Some(*res_id),
+                            tainted_vals.contains(agg) || tainted_vals.contains(val),
+                        ),
+                        LlvmInst::Gep {
+                            res_id,
+                            ptr,
+                            indices,
+                        } => (
+                            Some(*res_id),
+                            tainted_vals.contains(ptr)
+                                || indices.iter().any(|i| tainted_vals.contains(i)),
+                        ),
+                        LlvmInst::Load { res_id, ptr, .. } => {
+                            (Some(*res_id), tainted_vals.contains(ptr))
+                        }
+                        LlvmInst::Phi {
+                            res_id, incoming, ..
+                        } => (
+                            Some(*res_id),
+                            incoming.iter().any(|(v, _)| tainted_vals.contains(v)),
+                        ),
+                        LlvmInst::Call {
+                            res_id,
+                            callee,
+                            args,
+                            ..
+                        } if *res_id != usize::MAX => (
+                            Some(*res_id),
+                            tainted_vals.contains(callee)
+                                || args.iter().any(|a| tainted_vals.contains(a)),
+                        ),
+                        _ => (None, false),
+                    };
+                    if let Some(id) = res_id
+                        && is_tainted
+                        && tainted_vals.insert(id)
+                    {
+                        taint_changed = true;
+                    }
+                }
+            }
+        }
+
+        let val_ty_if_clean = |vid: usize| -> Option<usize> {
+            if tainted_vals.contains(&vid) {
+                return None;
+            }
+            f.val_types.get(vid).copied()
+        };
+
+        let check_const_use = |vid: usize, facts: &mut DxilIrAuditFacts| {
+            if let Some(c) = get_const(module, f, vid) {
+                match c {
+                    LlvmConst::Data(_) => {
+                        facts.unsupported_insts.push(DxilInstIssue {
+                            key: "const_data_materialization",
+                        });
+                    }
+                    LlvmConst::CeGep { .. } => {
+                        facts.unsupported_insts.push(DxilInstIssue {
+                            key: "const_ce_gep_unsupported",
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        };
+
+        let mut has_unsupported_term_or_oob = false;
+
+        for block in &f.blocks {
+            for inst in block {
+                match inst {
+                    LlvmInst::AuditPlaceholder { .. } => {}
+                    LlvmInst::BinOp {
+                        ty,
+                        lhs,
+                        rhs,
+                        opcode,
+                        ..
+                    } => {
+                        if let (Some(lt), Some(rt)) = (val_ty_if_clean(*lhs), val_ty_if_clean(*rhs))
+                        {
+                            if !is_scalar_llvm_ty(lt)
+                                || !is_scalar_llvm_ty(rt)
+                                || !is_scalar_llvm_ty(*ty)
+                            {
+                                facts.unsupported_insts.push(DxilInstIssue {
+                                    key: "binop_non_scalar",
+                                });
+                            } else if is_i64_ty(lt) || is_i64_ty(rt) {
+                                if is_i64_ty(lt) != is_i64_ty(rt) {
+                                    facts.unsupported_insts.push(DxilInstIssue {
+                                        key: "binop_mixed_i64",
+                                    });
+                                } else if !matches!(*opcode, 0 | 1 | 7 | 8 | 9 | 10 | 11 | 12) {
+                                    facts.unsupported_insts.push(DxilInstIssue {
+                                        key: "binop_unsupported_i64",
+                                    });
+                                }
+                            } else if is_f32_ty(*ty) || is_f32_ty(lt) {
+                                if !matches!(*opcode, 0 | 1 | 2 | 4 | 6) {
+                                    facts.unsupported_insts.push(DxilInstIssue {
+                                        key: "binop_unsupported_float",
+                                    });
+                                }
+                            } else if *opcode > 12 {
+                                facts.unsupported_insts.push(DxilInstIssue {
+                                    key: "binop_unsupported_int",
+                                });
+                            }
+                        }
+                    }
+                    LlvmInst::Cast {
+                        ty, val, opcode, ..
+                    } => {
+                        if let Some(src_tid) = val_ty_if_clean(*val) {
+                            let src_llvm = module.types.get(src_tid);
+                            let dst_llvm = module.types.get(*ty);
+                            let src_is_ptr = matches!(src_llvm, Some(LlvmType::Pointer(_)));
+                            let dst_is_ptr = matches!(dst_llvm, Some(LlvmType::Pointer(_)));
+                            let is_known_global_ptr = gep_targets.contains_key(val)
+                                || module.global_var_metas.contains_key(val)
+                                || module.global_vars.contains_key(val)
+                                || matches!(
+                                    get_const(module, f, *val),
+                                    Some(LlvmConst::CeGep { .. })
+                                );
+
+                            if *opcode == 12 {
+                                facts.unsupported_insts.push(DxilInstIssue {
+                                    key: "cast_addrspacecast",
+                                });
+                            } else if *opcode == 9 && (src_is_ptr || is_known_global_ptr) {
+                                facts.unsupported_insts.push(DxilInstIssue {
+                                    key: "cast_ptrtoint",
+                                });
+                            } else if *opcode == 10 && (src_is_ptr || dst_is_ptr) {
+                                facts.unsupported_insts.push(DxilInstIssue {
+                                    key: "cast_inttoptr",
+                                });
+                            } else if *opcode == 11 && (src_is_ptr || dst_is_ptr) {
+                                let ok = match (src_llvm, dst_llvm) {
+                                    (Some(LlvmType::Pointer(si)), Some(LlvmType::Pointer(di))) => {
+                                        match (module.types.get(*si), module.types.get(*di)) {
+                                            (
+                                                Some(LlvmType::Float | LlvmType::Integer(32)),
+                                                Some(LlvmType::Float | LlvmType::Integer(32)),
+                                            ) => true,
+                                            (
+                                                Some(LlvmType::Array(se, sn)),
+                                                Some(LlvmType::Array(de, dn)),
+                                            ) => {
+                                                sn == dn
+                                                    && matches!(
+                                                        module.types.get(*se),
+                                                        Some(
+                                                            LlvmType::Float | LlvmType::Integer(32)
+                                                        )
+                                                    )
+                                                    && matches!(
+                                                        module.types.get(*de),
+                                                        Some(
+                                                            LlvmType::Float | LlvmType::Integer(32)
+                                                        )
+                                                    )
+                                            }
+                                            _ => false,
+                                        }
+                                    }
+                                    _ => false,
+                                };
+                                if !ok {
+                                    facts.unsupported_insts.push(DxilInstIssue {
+                                        key: "cast_unsupported_ptr_bitcast",
+                                    });
+                                }
+                            } else if !is_scalar_llvm_ty(src_tid) || !is_scalar_llvm_ty(*ty) {
+                                facts.unsupported_insts.push(DxilInstIssue {
+                                    key: "cast_non_scalar",
+                                });
+                            } else if is_i64_ty(src_tid) || is_i64_ty(*ty) {
+                                let ok_i64 =
+                                    matches!(
+                                        (*opcode, src_llvm, dst_llvm),
+                                        (
+                                            1,
+                                            Some(LlvmType::Integer(1)),
+                                            Some(LlvmType::Integer(64))
+                                        ) | (
+                                            1,
+                                            Some(LlvmType::Integer(32)),
+                                            Some(LlvmType::Integer(64))
+                                        ) | (
+                                            2,
+                                            Some(LlvmType::Integer(1)),
+                                            Some(LlvmType::Integer(64))
+                                        ) | (
+                                            2,
+                                            Some(LlvmType::Integer(32)),
+                                            Some(LlvmType::Integer(64))
+                                        ) | (
+                                            0,
+                                            Some(LlvmType::Integer(64)),
+                                            Some(LlvmType::Integer(32))
+                                        ) | (
+                                            0,
+                                            Some(LlvmType::Integer(64)),
+                                            Some(LlvmType::Integer(1))
+                                        ) | (
+                                            11,
+                                            Some(LlvmType::Integer(64)),
+                                            Some(LlvmType::Integer(64))
+                                        )
+                                    );
+                                if !ok_i64 {
+                                    facts.unsupported_insts.push(DxilInstIssue {
+                                        key: "cast_unsupported_i64",
+                                    });
+                                }
+                            } else if !matches!(*opcode, 0..=8 | 11) {
+                                facts.unsupported_insts.push(DxilInstIssue {
+                                    key: "cast_unsupported_opcode",
+                                });
+                            }
+                        }
+                    }
+                    LlvmInst::Cmp { lhs, rhs, pred, .. } => {
+                        if let (Some(lt), Some(rt)) = (val_ty_if_clean(*lhs), val_ty_if_clean(*rhs))
+                        {
+                            if !is_scalar_llvm_ty(lt) || !is_scalar_llvm_ty(rt) {
+                                facts.unsupported_insts.push(DxilInstIssue {
+                                    key: "cmp_non_scalar",
+                                });
+                            } else if is_i64_ty(lt) || is_i64_ty(rt) {
+                                if is_i64_ty(lt) != is_i64_ty(rt) {
+                                    facts.unsupported_insts.push(DxilInstIssue {
+                                        key: "cmp_mixed_i64",
+                                    });
+                                } else if !matches!(*pred, 32..=41) {
+                                    facts.unsupported_insts.push(DxilInstIssue {
+                                        key: "cmp_unsupported_i64_pred",
+                                    });
+                                }
+                            } else if !matches!(*pred, 1..=6 | 9..=14 | 32..=41) {
+                                facts.unsupported_insts.push(DxilInstIssue {
+                                    key: "cmp_unsupported_pred",
+                                });
+                            }
+                        }
+                    }
+                    LlvmInst::Select {
+                        ty,
+                        cond,
+                        t_val,
+                        f_val,
+                        ..
+                    } => {
+                        if let (Some(ct), Some(tt), Some(ft)) = (
+                            val_ty_if_clean(*cond),
+                            val_ty_if_clean(*t_val),
+                            val_ty_if_clean(*f_val),
+                        ) && (!is_scalar_llvm_ty(ct)
+                            || !is_scalar_llvm_ty(tt)
+                            || !is_scalar_llvm_ty(ft)
+                            || !is_scalar_llvm_ty(*ty))
+                        {
+                            facts.unsupported_insts.push(DxilInstIssue {
+                                key: "select_non_scalar",
+                            });
+                        }
+                    }
+                    LlvmInst::Phi { ty, .. } => {
+                        if !is_scalar_llvm_ty(*ty) {
+                            facts.unsupported_insts.push(DxilInstIssue {
+                                key: "phi_non_scalar",
+                            });
+                        }
+                    }
+                    LlvmInst::InsertVal { val, .. } => {
+                        if let Some(vt) = val_ty_if_clean(*val)
+                            && matches!(module.types.get(vt), Some(LlvmType::Pointer(_)))
+                        {
+                            facts.unsupported_insts.push(DxilInstIssue {
+                                key: "insertval_pointer_elem",
+                            });
+                        }
+                    }
+                    LlvmInst::Gep { ptr, indices, .. } => {
+                        if let Some(pt) = val_ty_if_clean(*ptr) {
+                            let is_array_ptr = matches!(
+                                module.types.get(pt),
+                                Some(LlvmType::Pointer(inner))
+                                    if matches!(module.types.get(*inner), Some(LlvmType::Array(_, _)))
+                            );
+                            if is_array_ptr {
+                                if indices.len() != 2 {
+                                    facts.unsupported_insts.push(DxilInstIssue {
+                                        key: "gep_non_2_index_array",
+                                    });
+                                } else if get_const_i64(f, indices[0]).is_some_and(|v| v != 0) {
+                                    facts.unsupported_insts.push(DxilInstIssue {
+                                        key: "gep_nonzero_base_index",
+                                    });
+                                }
+                            } else if !(indices.len() == 1
+                                && get_const_i64(f, indices[0]) == Some(0))
+                            {
+                                facts.unsupported_insts.push(DxilInstIssue {
+                                    key: "gep_unsupported_scalar_ptr",
+                                });
+                            }
+                            for &idx_vid in indices {
+                                if let Some(it) = val_ty_if_clean(idx_vid)
+                                    && !is_i32_ty(it)
+                                    && !is_i1_ty(it)
+                                    && !matches!(
+                                        module.types.get(it),
+                                        Some(LlvmType::Integer(w)) if *w == 32
+                                    )
+                                {
+                                    facts.unsupported_insts.push(DxilInstIssue {
+                                        key: "gep_unsupported_index_type",
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    LlvmInst::Load { ty, ptr, .. } => {
+                        if is_i64_ty(*ty) {
+                            facts
+                                .unsupported_insts
+                                .push(DxilInstIssue { key: "load_i64" });
+                        }
+                        if matches!(
+                            module.types.get(*ty),
+                            Some(LlvmType::Array(_, _) | LlvmType::Struct(_) | LlvmType::Vector(_))
+                        ) && (alloca_vals.contains(ptr)
+                            || gep_targets
+                                .get(ptr)
+                                .is_some_and(|base| alloca_vals.contains(base)))
+                        {
+                            facts.unsupported_insts.push(DxilInstIssue {
+                                key: "load_aggregate_from_alloca",
+                            });
+                        } else if !is_f32_ty(*ty) && !is_i32_ty(*ty) && !is_i64_ty(*ty) {
+                            facts.unsupported_insts.push(DxilInstIssue {
+                                key: "load_unsupported_type",
+                            });
+                        }
+                        let root_ptr = gep_targets.get(ptr).copied().unwrap_or(*ptr);
+                        if !tainted_vals.contains(&root_ptr) && !alloca_vals.contains(&root_ptr) {
+                            if let Some(meta) = module.global_var_metas.get(&root_ptr) {
+                                if meta.addrspace != 3
+                                    && !module.global_vars.contains_key(&root_ptr)
+                                {
+                                    facts.unsupported_insts.push(DxilInstIssue {
+                                        key: "load_unsupported_addrspace",
+                                    });
+                                } else if meta.addrspace != 3
+                                    && module.global_vars.contains_key(&root_ptr)
+                                    && !is_f32_ty(*ty)
+                                {
+                                    facts.unsupported_insts.push(DxilInstIssue {
+                                        key: "load_non_f32_private_global",
+                                    });
+                                }
+                            } else if !module.global_vars.contains_key(&root_ptr) {
+                                facts.unsupported_insts.push(DxilInstIssue {
+                                    key: "load_unsupported_pointer",
+                                });
+                            }
+                        }
+                    }
+                    LlvmInst::Store { ptr, val } => {
+                        check_const_use(*val, &mut facts);
+                        if let Some(vt) = val_ty_if_clean(*val) {
+                            if is_i64_ty(vt) {
+                                facts
+                                    .unsupported_insts
+                                    .push(DxilInstIssue { key: "store_i64" });
+                            }
+                            if matches!(
+                                module.types.get(vt),
+                                Some(
+                                    LlvmType::Array(_, _)
+                                        | LlvmType::Struct(_)
+                                        | LlvmType::Vector(_)
+                                )
+                            ) && (alloca_vals.contains(ptr)
+                                || gep_targets
+                                    .get(ptr)
+                                    .is_some_and(|base| alloca_vals.contains(base)))
+                            {
+                                facts.unsupported_insts.push(DxilInstIssue {
+                                    key: "store_aggregate_to_alloca",
+                                });
+                            } else if !is_f32_ty(vt) && !is_i32_ty(vt) && !is_i64_ty(vt) {
+                                facts.unsupported_insts.push(DxilInstIssue {
+                                    key: "store_unsupported_type",
+                                });
+                            }
+                        }
+                        let root_ptr = gep_targets.get(ptr).copied().unwrap_or(*ptr);
+                        if !tainted_vals.contains(&root_ptr) && !alloca_vals.contains(&root_ptr) {
+                            if let Some(meta) = module.global_var_metas.get(&root_ptr) {
+                                if meta.addrspace != 3 {
+                                    if module.global_vars.contains_key(&root_ptr) {
+                                        facts.unsupported_insts.push(DxilInstIssue {
+                                            key: "store_readonly_private_global",
+                                        });
+                                    } else {
+                                        facts.unsupported_insts.push(DxilInstIssue {
+                                            key: "store_non_tgsm_global",
+                                        });
+                                    }
+                                }
+                            } else if module.global_vars.contains_key(&root_ptr) {
+                                facts.unsupported_insts.push(DxilInstIssue {
+                                    key: "store_readonly_private_global",
+                                });
+                            } else {
+                                facts.unsupported_insts.push(DxilInstIssue {
+                                    key: "store_non_tgsm_global",
+                                });
+                            }
+                        }
+                    }
+                    LlvmInst::Call {
+                        res_id,
+                        ty,
+                        callee,
+                        args,
+                        fnty,
+                    } => {
+                        for &a in args {
+                            if !tainted_vals.contains(&a) {
+                                check_const_use(a, &mut facts);
+                            }
+                        }
+                        if tainted_vals.contains(callee) {
+                            continue;
+                        }
+                        match classify_callee(module, f, *callee) {
+                            Ok(CalleeClass::Intrinsic) => {
+                                let cname = module.function_name(*callee).unwrap_or("");
+                                let Some(dxop) = args.first().and_then(|&a| get_const_u32(f, a))
+                                else {
+                                    facts.unsupported_dxops.push(DxilOpcodeHit {
+                                        opcode: u32::MAX,
+                                        dynamic_or_missing: true,
+                                        callee_name: (!cname.is_empty()).then(|| cname.to_string()),
+                                    });
+                                    continue;
+                                };
+                                if !is_supported_dxop(dxop) {
+                                    facts.unsupported_dxops.push(DxilOpcodeHit {
+                                        opcode: dxop,
+                                        dynamic_or_missing: false,
+                                        callee_name: (!cname.is_empty()).then(|| cname.to_string()),
+                                    });
+                                    continue;
+                                }
+                                // Check sub-constraints for supported DXOPs.
+                                match dxop {
+                                    DXOP_CREATE_HANDLE_FROM_HEAP => {
+                                        let is_sampler = args
+                                            .get(2)
+                                            .and_then(|&a| get_const_u32(f, a))
+                                            .unwrap_or(0)
+                                            != 0;
+                                        if is_sampler {
+                                            facts.uses_sampler_heap = true;
+                                        } else {
+                                            facts.uses_resource_heap = true;
+                                        }
+                                    }
+                                    DXOP_CREATE_HANDLE_FROM_BINDING => {
+                                        let is_const = args
+                                            .get(2)
+                                            .and_then(|&a| get_const_u32(f, a))
+                                            .is_some();
+                                        if !is_const {
+                                            facts.unsupported_dxop_variants.push(DxilVariantHit {
+                                                opcode: dxop,
+                                                detail: "dynamic_index",
+                                            });
+                                        }
+                                    }
+                                    DXOP_CREATE_HANDLE_FOR_LIB => {
+                                        if let Some(&h_vid) = args.get(1)
+                                            && (module.global_vars.contains_key(&h_vid)
+                                                || module.global_var_metas.contains_key(&h_vid))
+                                        {
+                                            facts.unsupported_dxop_variants.push(DxilVariantHit {
+                                                opcode: dxop,
+                                                detail: "lib_global_handle",
+                                            });
+                                        }
+                                    }
+                                    DXOP_WAVE_ACTIVE_OP => {
+                                        if let Some(op_kind) =
+                                            args.get(2).and_then(|&a| get_const_u32(f, a))
+                                            && op_kind > 3
+                                        {
+                                            facts.unsupported_dxop_variants.push(DxilVariantHit {
+                                                opcode: dxop,
+                                                detail: "op_kind_gt_3",
+                                            });
+                                        }
+                                    }
+                                    DXOP_WAVE_ACTIVE_BIT => {
+                                        if let Some(op_kind) =
+                                            args.get(2).and_then(|&a| get_const_u32(f, a))
+                                            && op_kind > 2
+                                        {
+                                            facts.unsupported_dxop_variants.push(DxilVariantHit {
+                                                opcode: dxop,
+                                                detail: "op_kind_gt_2",
+                                            });
+                                        }
+                                    }
+                                    DXOP_ATOMIC_BIN_OP => {
+                                        if let Some(bin_op) =
+                                            args.get(2).and_then(|&a| get_const_u32(f, a))
+                                            && bin_op > 8
+                                        {
+                                            facts.unsupported_dxop_variants.push(DxilVariantHit {
+                                                opcode: dxop,
+                                                detail: "bin_op_gt_8",
+                                            });
+                                        }
+                                    }
+                                    DXOP_RAW_BUFFER_LOAD => {
+                                        if cname.ends_with(".i64") {
+                                            if let Some(mask) =
+                                                args.get(4).and_then(|&a| get_const_u32(f, a))
+                                                && mask > 0xF
+                                            {
+                                                facts.unsupported_dxop_variants.push(
+                                                    DxilVariantHit {
+                                                        opcode: dxop,
+                                                        detail: "i64_mask_gt_0xf",
+                                                    },
+                                                );
+                                            }
+                                            if let Some(align) =
+                                                args.get(5).and_then(|&a| get_const_u32(f, a))
+                                                && align != 0
+                                                && (align < 4 || !align.is_power_of_two())
+                                            {
+                                                facts.unsupported_dxop_variants.push(
+                                                    DxilVariantHit {
+                                                        opcode: dxop,
+                                                        detail: "i64_bad_alignment",
+                                                    },
+                                                );
+                                            }
+                                        } else if !(cname.ends_with(".f32")
+                                            || cname.ends_with(".i32")
+                                            || cname.ends_with(".u32"))
+                                        {
+                                            facts.unsupported_dxop_variants.push(DxilVariantHit {
+                                                opcode: dxop,
+                                                detail: "unsupported_elem_type",
+                                            });
+                                        }
+                                    }
+                                    DXOP_BUFFER_LOAD => {
+                                        if cname.ends_with(".i64")
+                                            || cname.ends_with(".f64")
+                                            || cname.ends_with(".i16")
+                                            || cname.ends_with(".f16")
+                                        {
+                                            facts.unsupported_dxop_variants.push(DxilVariantHit {
+                                                opcode: dxop,
+                                                detail: "unsupported_elem_type",
+                                            });
+                                        }
+                                    }
+                                    DXOP_RAW_BUFFER_STORE => {
+                                        if cname.ends_with(".i64")
+                                            || cname.ends_with(".f64")
+                                            || cname.ends_with(".i16")
+                                            || cname.ends_with(".f16")
+                                        {
+                                            facts.unsupported_dxop_variants.push(DxilVariantHit {
+                                                opcode: dxop,
+                                                detail: "unsupported_elem_type",
+                                            });
+                                        }
+                                    }
+                                    DXOP_CBUFFER_LOAD_LEGACY
+                                        if !cname.is_empty()
+                                            && !(cname.ends_with(".f32")
+                                                || cname.ends_with(".i32")
+                                                || cname.ends_with(".u32")
+                                                || cname.ends_with(".i64")) =>
+                                    {
+                                        facts.unsupported_dxop_variants.push(DxilVariantHit {
+                                            opcode: dxop,
+                                            detail: "unsupported_elem_type",
+                                        });
+                                    }
+                                    _ => {}
+                                }
+                                // Reject i64 scalar operands/results on dx.ops that do not support them.
+                                let allows_i64_sig = matches!(
+                                    dxop,
+                                    DXOP_RAW_BUFFER_LOAD
+                                        | DXOP_BUFFER_LOAD
+                                        | DXOP_RAW_BUFFER_STORE
+                                        | DXOP_BUFFER_STORE
+                                        | DXOP_CBUFFER_LOAD_LEGACY
+                                        | DXOP_CREATE_HANDLE
+                                        | DXOP_CREATE_HANDLE_FROM_BINDING
+                                        | DXOP_CREATE_HANDLE_FROM_HEAP
+                                        | DXOP_CREATE_HANDLE_FOR_LIB
+                                        | DXOP_ANNOTATE_HANDLE
+                                        | DXOP_THREAD_ID
+                                        | DXOP_GROUP_ID
+                                        | DXOP_THREAD_ID_IN_GROUP
+                                        | DXOP_WAVE_GET_LANE_INDEX
+                                        | DXOP_WAVE_GET_LANE_COUNT
+                                        | DXOP_BARRIER
+                                );
+                                if !allows_i64_sig {
+                                    let ret_i64 = *res_id != usize::MAX && is_i64_ty(*ty);
+                                    let arg_i64 = args
+                                        .iter()
+                                        .skip(1)
+                                        .any(|&a| val_ty_if_clean(a).is_some_and(is_i64_ty));
+                                    if ret_i64 || arg_i64 {
+                                        facts.unsupported_dxop_variants.push(DxilVariantHit {
+                                            opcode: dxop,
+                                            detail: "i64_operand_or_result",
+                                        });
+                                    }
+                                }
+                            }
+                            Ok(CalleeClass::ConsoleGlobalStore(kind)) => {
+                                let has_tainted_arg = args.iter().any(|a| tainted_vals.contains(a));
+                                if !has_tainted_arg
+                                    && let Some(cidx) = module.function_index(*callee)
+                                    && let Err(e) = validate_console_global_store_call(
+                                        module, f, *res_id, *ty, *fnty, args, cidx, kind,
+                                    )
+                                {
+                                    let sym = symbol_for_val(*callee);
+                                    let issue_kind = match e {
+                                        ShaderBridgeError::UnsupportedDxil(m)
+                                            if m.contains("varargs") =>
+                                        {
+                                            "varargs"
+                                        }
+                                        _ => "bad_signature",
+                                    };
+                                    facts.unsupported_intrinsics.push(DxilIntrinsicHit {
+                                        symbol: sym.clone(),
+                                        kind: issue_kind,
+                                    });
+                                    facts.call_issues.push(DxilCallIssue {
+                                        symbol: sym,
+                                        kind: issue_kind,
+                                    });
+                                }
+                            }
+                            Ok(CalleeClass::ConsoleGlobalLoad(kind)) => {
+                                let has_tainted_arg = args.iter().any(|a| tainted_vals.contains(a));
+                                if !has_tainted_arg
+                                    && let Some(cidx) = module.function_index(*callee)
+                                    && let Err(e) = validate_console_global_load_call(
+                                        module, f, *res_id, *ty, *fnty, args, cidx, kind,
+                                    )
+                                {
+                                    let sym = symbol_for_val(*callee);
+                                    let issue_kind = match e {
+                                        ShaderBridgeError::UnsupportedDxil(m)
+                                            if m.contains("varargs") =>
+                                        {
+                                            "varargs"
+                                        }
+                                        _ => "bad_signature",
+                                    };
+                                    facts.unsupported_intrinsics.push(DxilIntrinsicHit {
+                                        symbol: sym.clone(),
+                                        kind: issue_kind,
+                                    });
+                                    facts.call_issues.push(DxilCallIssue {
+                                        symbol: sym,
+                                        kind: issue_kind,
+                                    });
+                                }
+                            }
+                            Ok(CalleeClass::Helper(hidx)) => {
+                                call_edges[func_idx].push(hidx);
+                                let has_tainted_arg = args.iter().any(|a| tainted_vals.contains(a));
+                                if !has_tainted_arg
+                                    && let Err(e) = validate_helper_call(
+                                        module, f, *res_id, *ty, *fnty, args, hidx,
+                                    )
+                                {
+                                    let sym = symbol_for_val(*callee);
+                                    let issue_kind = match e {
+                                        ShaderBridgeError::UnsupportedDxil(m)
+                                            if m.contains("varargs") =>
+                                        {
+                                            "varargs"
+                                        }
+                                        _ => "helper_sig",
+                                    };
+                                    facts.call_issues.push(DxilCallIssue {
+                                        symbol: sym.clone(),
+                                        kind: issue_kind,
+                                    });
+                                    facts.unsupported_intrinsics.push(DxilIntrinsicHit {
+                                        symbol: sym,
+                                        kind: issue_kind,
+                                    });
+                                }
+                            }
+                            Err(ShaderBridgeError::UnsupportedDxil(msg)) => {
+                                let sym = symbol_for_val(*callee);
+                                let issue_kind = if msg.contains("aliased") {
+                                    "aliased"
+                                } else if msg.contains("indirect") {
+                                    "indirect"
+                                } else if msg.contains("defined dx.op")
+                                    || msg.contains("defined console")
+                                {
+                                    "defined_intrinsic"
+                                } else if msg.contains("without a body") {
+                                    "external_bodyless"
+                                } else {
+                                    "bad_signature"
+                                };
+                                facts.call_issues.push(DxilCallIssue {
+                                    symbol: sym.clone(),
+                                    kind: issue_kind,
+                                });
+                                if issue_kind != "external_bodyless"
+                                    || !facts.declared_external_symbols.contains(&sym)
+                                {
+                                    facts.unsupported_intrinsics.push(DxilIntrinsicHit {
+                                        symbol: sym,
+                                        kind: issue_kind,
+                                    });
+                                }
+                            }
+                            Err(_) => {
+                                let sym = symbol_for_val(*callee);
+                                facts.call_issues.push(DxilCallIssue {
+                                    symbol: sym,
+                                    kind: "indirect",
+                                });
+                            }
+                        }
+                    }
+                    LlvmInst::UnsupportedSwitch => {
+                        has_unsupported_term_or_oob = true;
+                        facts.cfg_failures.push(DxilCfgIssue {
+                            reason: "switch_terminator",
+                        });
+                    }
+                    LlvmInst::UnsupportedTerminator(AuditTermKind::IndirectBr) => {
+                        has_unsupported_term_or_oob = true;
+                        facts.cfg_failures.push(DxilCfgIssue {
+                            reason: "indirectbr_terminator",
+                        });
+                    }
+                    LlvmInst::UnsupportedTerminator(AuditTermKind::Invoke) => {
+                        has_unsupported_term_or_oob = true;
+                        facts.cfg_failures.push(DxilCfgIssue {
+                            reason: "invoke_terminator",
+                        });
+                    }
+                    LlvmInst::UnsupportedTerminator(AuditTermKind::Resume) => {
+                        has_unsupported_term_or_oob = true;
+                        facts.cfg_failures.push(DxilCfgIssue {
+                            reason: "resume_terminator",
+                        });
+                    }
+                    LlvmInst::Br { dest } => {
+                        if *dest >= f.blocks.len() {
+                            has_unsupported_term_or_oob = true;
+                            facts.cfg_failures.push(DxilCfgIssue {
+                                reason: "branch_target_oob",
+                            });
+                        }
+                    }
+                    LlvmInst::BrCond {
+                        true_bb, false_bb, ..
+                    } if *true_bb >= f.blocks.len() || *false_bb >= f.blocks.len() => {
+                        has_unsupported_term_or_oob = true;
+                        facts.cfg_failures.push(DxilCfgIssue {
+                            reason: "branch_target_oob",
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // 3. Per-function CFG analysis (skipped only if this function had switch/invoke/indirectbr/resume/OOB branch).
+        if !has_unsupported_term_or_oob
+            && !f.blocks.is_empty()
+            && let Err(e) = DxilCfg::analyze(&f.blocks)
+        {
+            let reason = match e {
+                ShaderBridgeError::UnsupportedDxil("irreducible control flow in DXIL") => {
+                    "irreducible_cfg"
+                }
+                ShaderBridgeError::UnsupportedDxil("loop without structured exit in DXIL") => {
+                    "loop_without_structured_exit"
+                }
+                ShaderBridgeError::UnsupportedDxil(
+                    "branch without structured merge block in DXIL",
+                ) => "branch_without_structured_merge",
+                ShaderBridgeError::Malformed("DXIL branch target out of bounds") => {
+                    "branch_target_oob"
+                }
+                _ => "cfg_analyze_error",
+            };
+            facts.cfg_failures.push(DxilCfgIssue { reason });
+        }
+    }
+
+    // 4. Iterative DFS call-graph cycle & reachability check from entry (and catch cycles in all functions).
+    if let Some(entry_val) = module.entry_val
+        && let Some(entry_idx) = module.function_index(entry_val)
+    {
+        let mut state = vec![0u8; n_funcs];
+        let mut reachable = 0usize;
+        let mut saw_cycle = false;
+        let mut stack: Vec<(usize, usize)> = vec![(entry_idx, 0)];
+        state[entry_idx] = 1;
+        reachable += 1;
+        while let Some((u, next_i)) = stack.last_mut() {
+            let u = *u;
+            if *next_i < call_edges[u].len() {
+                let v = call_edges[u][*next_i];
+                *next_i += 1;
+                if v >= n_funcs {
+                    continue;
+                }
+                match state[v] {
+                    0 => {
+                        state[v] = 1;
+                        reachable += 1;
+                        stack.push((v, 0));
+                    }
+                    1 => {
+                        saw_cycle = true;
+                    }
+                    _ => {}
+                }
+            } else {
+                state[u] = 2;
+                stack.pop();
+            }
+        }
+        facts.reachable_functions = reachable;
+        if saw_cycle {
+            let sym = module
+                .functions
+                .get(entry_idx)
+                .and_then(|f| f.name.clone())
+                .unwrap_or_else(|| "<entry>".to_string());
+            facts.call_issues.push(DxilCallIssue {
+                symbol: sym.clone(),
+                kind: "recursion",
+            });
+            facts.unsupported_intrinsics.push(DxilIntrinsicHit {
+                symbol: sym,
+                kind: "recursion",
+            });
+        }
+    }
+
+    // Also run the strict inline_entry_calls budget check if no structural/recursive blockers already fired.
+    if desynced_funcs.is_empty()
+        && facts.call_issues.is_empty()
+        && facts.cfg_failures.is_empty()
+        && facts.module_issues.is_empty()
+        && let Err(ShaderBridgeError::UnsupportedDxil(m)) = inline_entry_calls(module)
+        && m.contains("inlining expansion limit")
+    {
+        facts.call_issues.push(DxilCallIssue {
+            symbol: "<entry>".to_string(),
+            kind: "inline_limit",
+        });
+        facts.unsupported_intrinsics.push(DxilIntrinsicHit {
+            symbol: "<entry>".to_string(),
+            kind: "inline_limit",
+        });
+    }
+
+    facts
 }
 
 #[cfg(test)]
