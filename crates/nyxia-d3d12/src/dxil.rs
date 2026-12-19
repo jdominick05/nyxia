@@ -347,7 +347,8 @@ const MAX_ALLOCA_ELEMS: u64 = 1024;
 const ALLOCA_ALIGN_MASK: u64 = 0x1F;
 const ALLOCA_INALLOCA_BIT: u64 = 1 << 5;
 const ALLOCA_EXPLICIT_TY_BIT: u64 = 1 << 6;
-const ALLOCA_SWIFTERROR_BIT: u64 = 1 << 7;
+// Bit 7 is reserved/unset in LLVM 3.7 DXIL streams (later assigned in LLVM 3.9+); fail closed.
+const ALLOCA_RESERVED_BIT7: u64 = 1 << 7;
 
 const DEC_BLOCK: u32 = 2;
 const DEC_BUILTIN: u32 = 11;
@@ -1996,8 +1997,7 @@ pub fn parse_dxil_bitcode(
                                         "invalid DXIL ALLOCA size type",
                                     ));
                                 }
-                                if (align_field & (ALLOCA_INALLOCA_BIT | ALLOCA_SWIFTERROR_BIT))
-                                    != 0
+                                if (align_field & (ALLOCA_INALLOCA_BIT | ALLOCA_RESERVED_BIT7)) != 0
                                     || (align_field & !0xFF) != 0
                                 {
                                     return Err(ShaderBridgeError::UnsupportedDxil(

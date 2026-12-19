@@ -51,7 +51,7 @@ In scope:
 
 Out of scope (fail closed with `UnsupportedDxil`):
 - Dynamic or non-unit `alloca` element counts (`count != 1`, `undef`, SSA instruction counts).
-- `alloca` with `inalloca` (bit 5), `swifterror` (bit 7), or unknown flag bits (`ops[3] & !0xFF`).
+- `alloca` with `inalloca` (bit 5), reserved bit 7 (`ALLOCA_RESERVED_BIT7`, later assigned in LLVM 3.9+), or unknown flag bits (`ops[3] & !0xFF`).
 - `alloca` of `i1`, `i8`, `i16`, `i64`, `half`, `double`, structs, vectors, pointers, nested
   arrays, zero-length arrays (`N == 0`), or arrays exceeding `MAX_ALLOCA_ELEMS` (1024).
 - Non-32-bit or mismatched-width pointer bitcasts (`i64*`, `i8*`, `i16*`, `half*`, `double*`,
@@ -154,7 +154,7 @@ const MAX_ALLOCA_ELEMS: u64 = 1024;
 const ALLOCA_ALIGN_MASK: u64 = 0x1F;      // bits 0..=4: 0 = default, 1..=30 => 1 << (v - 1)
 const ALLOCA_INALLOCA_BIT: u64 = 1 << 5;  // 0x20: refused
 const ALLOCA_EXPLICIT_TY_BIT: u64 = 1 << 6; // 0x40: ops[0] is allocated element T
-const ALLOCA_SWIFTERROR_BIT: u64 = 1 << 7;  // 0x80: LLVM 3.9+, refused
+const ALLOCA_RESERVED_BIT7: u64 = 1 << 7;  // 0x80: reserved in LLVM 3.7 (later assigned in LLVM 3.9+), refused
 ```
 
 IR representation:
@@ -179,7 +179,7 @@ Exact LLVM 3.7 record layout `[inst_ty_id, size_ty_id, size_val_id, align_and_fl
      `ValueList.getValueFwdRef(Record[2], SizeTy)` directly on the unencoded slot ID).
    - `align_field = ops[3]`.
 4. Validate `align_and_flags`:
-   - If `(align_field & (ALLOCA_INALLOCA_BIT | ALLOCA_SWIFTERROR_BIT)) != 0` or
+   - If `(align_field & (ALLOCA_INALLOCA_BIT | ALLOCA_RESERVED_BIT7)) != 0` or
      `(align_field & !0xFF) != 0`, return
      `Err(ShaderBridgeError::UnsupportedDxil("unsupported ALLOCA flags in DXIL"))`.
    - `let _align_enc = align_field & ALLOCA_ALIGN_MASK;` (note: implicit natural alignment on
@@ -528,7 +528,7 @@ Positive tests:
 
 Negative / fail-closed tests:
 8. `alloca_malformed_and_unsupported_records`: truncated (`< 4`), over-long (`> 4`), dynamic/non-1
-   counts (`0`, `2`, `undef`, SSA instruction), disallowed flags (`inalloca` bit 5, `swifterror`
+   counts (`0`, `2`, `undef`, SSA instruction), disallowed flags (`inalloca` bit 5, reserved bit 7,
    bit 7, reserved upper bit), disallowed types (`i1`, `i8`, `i64`, `half`, `double`, struct,
    nested array, `[0 x float]`, `[1025 x float]`), and `explicit_type = 0` with non-pointer
    `ops[0]`.

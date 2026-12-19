@@ -27,7 +27,8 @@ const LOAD_DWORDX4: &str = "xbox.global_load_dwordx4_with_cache";
 
 const ALLOCA_EXPLICIT_TY_BIT: u64 = 1 << 6;
 const ALLOCA_INALLOCA_BIT: u64 = 1 << 5;
-const ALLOCA_SWIFTERROR_BIT: u64 = 1 << 7;
+// Bit 7 is reserved/unset in LLVM 3.7 DXIL streams (later assigned in LLVM 3.9+); fail closed.
+const ALLOCA_RESERVED_BIT7: u64 = 1 << 7;
 
 // SPIR-V opcodes & constants used in assertions.
 const OP_EXTENSION: u16 = 10;
@@ -1637,8 +1638,8 @@ fn alloca_malformed_and_unsupported_records() {
         expect_malformed(compile_compute(&m.finish_compute(), None).unwrap_err(), msg);
     }
 
-    // Disallowed flags (inalloca bit 5, swifterror bit 7, reserved upper bit).
-    for flag in [ALLOCA_INALLOCA_BIT, ALLOCA_SWIFTERROR_BIT, 1 << 8] {
+    // Disallowed flags (inalloca bit 5, reserved bit 7, reserved upper bit).
+    for flag in [ALLOCA_INALLOCA_BIT, ALLOCA_RESERVED_BIT7, 1 << 8] {
         let mut m = ModuleBuilder::new();
         let void_ty = m.ty_void();
         let i32_ty = m.ty_i32();
