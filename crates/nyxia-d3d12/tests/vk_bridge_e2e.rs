@@ -8829,3 +8829,151 @@ fn dxil_cfg_nested_do_while_header_if_e2e() {
     );
     assert_eq!(errs, 0, "expected 0 Vulkan validation errors, got {errs}");
 }
+
+#[test]
+#[ignore = "requires Vulkan 1.3 ICD (run via ci linux-lavapipe or local GPU with --ignored)"]
+fn xbox_slot_133_sampled_depth_stencil_shader_resource_e2e() {
+    use nyxia_d3d12::com::{GUID, IID_ID3D12DEVICE11};
+    use nyxia_d3d12::trace::guid_to_bytes;
+    use nyxia_d3d12::types::{
+        D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE,
+        D3D12_BARRIER_LAYOUT_UNDEFINED, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+        D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE, D3D12_RESOURCE_FLAG_NONE,
+        DXGI_FORMAT_R32G8X24_TYPELESS,
+    };
+    use nyxia_d3d12::{D3D12RuntimeContext, FrameSink, win64_d3d12_xbox_create_device};
+
+    type Slot133Fn = unsafe extern "win64" fn(
+        *mut c_void,
+        usize,
+        usize,
+        usize,
+        usize,
+        usize,
+        usize,
+        usize,
+        usize,
+        usize,
+        usize,
+    ) -> i32;
+
+    let baseline = validation_errors();
+    let vk_ctx = Context::new(true, None, None).expect("Vulkan context with validation");
+    let host: Arc<dyn HostGpu> = Arc::new(VkHost::new(vk_ctx).expect("VkHost"));
+    let adapter_name = host.adapter_info().name.clone();
+    let rt_ctx = D3D12RuntimeContext::new(host, Arc::new(FrameSink::new()), None);
+    let _guard = rt_ctx.enter();
+
+    let dev_riid = guid_to_bytes(&IID_ID3D12DEVICE11);
+    let mut dev_ptr: *mut c_void = std::ptr::null_mut();
+    // SAFETY: `dev_riid` is a valid 16-byte IID and `dev_ptr` is a writable out pointer.
+    let hr = unsafe {
+        win64_d3d12_xbox_create_device(
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            &dev_riid,
+            &mut dev_ptr,
+        )
+    };
+    assert_eq!(hr, S_OK);
+    assert!(!dev_ptr.is_null());
+
+    // SAFETY: Xbox-origin device vtable carries discovery slot 133.
+    let f133: Slot133Fn = unsafe {
+        let vtbl = *(dev_ptr as *const *const usize);
+        let raw = *vtbl.add(133);
+        assert_ne!(raw, 0);
+        std::mem::transmute::<usize, Slot133Fn>(raw)
+    };
+    let riid = (&IID_ID3D12RESOURCE as *const GUID) as usize;
+
+    // 1. Sampleable R32G8X24_TYPELESS depth-stencil texture in D3D12_BARRIER_LAYOUT_SHADER_RESOURCE.
+    let sampled_ds = D3D12_RESOURCE_DESC::texture_2d(
+        DXGI_FORMAT_R32G8X24_TYPELESS,
+        64,
+        64,
+        D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+    );
+    let mut sampled_out: *mut c_void = std::ptr::null_mut();
+    let hr = unsafe {
+        f133(
+            dev_ptr,
+            0x6000_0000,
+            (&sampled_ds as *const D3D12_RESOURCE_DESC) as usize,
+            D3D12_BARRIER_LAYOUT_SHADER_RESOURCE as usize,
+            0,
+            riid,
+            (&mut sampled_out as *mut *mut c_void) as usize,
+            0,
+            0,
+            0,
+            0,
+        )
+    };
+    assert_eq!(
+        hr, S_OK,
+        "sampled DS in SHADER_RESOURCE layout must succeed"
+    );
+    assert!(!sampled_out.is_null());
+
+    // 2. Non-sampleable depth-stencil texture (DENY_SHADER_RESOURCE) in DEPTH_STENCIL_WRITE.
+    let denied_ds = D3D12_RESOURCE_DESC::texture_2d(
+        DXGI_FORMAT_R32G8X24_TYPELESS,
+        64,
+        64,
+        D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL | D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE,
+    );
+    let mut denied_out: *mut c_void = std::ptr::null_mut();
+    let hr = unsafe {
+        f133(
+            dev_ptr,
+            0x6100_0000,
+            (&denied_ds as *const D3D12_RESOURCE_DESC) as usize,
+            D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE as usize,
+            0,
+            riid,
+            (&mut denied_out as *mut *mut c_void) as usize,
+            0,
+            0,
+            0,
+            0,
+        )
+    };
+    assert_eq!(hr, S_OK, "DENY_SHADER_RESOURCE DS must succeed");
+    assert!(!denied_out.is_null());
+
+    // 3. Buffer with D3D12_BARRIER_LAYOUT_UNDEFINED.
+    let buf_desc = D3D12_RESOURCE_DESC::buffer(0x1000, D3D12_RESOURCE_FLAG_NONE);
+    let mut buf_out: *mut c_void = std::ptr::null_mut();
+    let hr = unsafe {
+        f133(
+            dev_ptr,
+            0x6200_0000,
+            (&buf_desc as *const D3D12_RESOURCE_DESC) as usize,
+            D3D12_BARRIER_LAYOUT_UNDEFINED as usize,
+            0,
+            riid,
+            (&mut buf_out as *mut *mut c_void) as usize,
+            0,
+            0,
+            0,
+            0,
+        )
+    };
+    assert_eq!(hr, S_OK, "buffer with UNDEFINED layout must succeed");
+    assert!(!buf_out.is_null());
+
+    unsafe {
+        com_release(buf_out);
+        com_release(denied_out);
+        com_release(sampled_out);
+        com_release(dev_ptr);
+    }
+    drop(_guard);
+    drop(rt_ctx);
+    let errs = validation_errors().saturating_sub(baseline);
+    println!(
+        "xbox_slot_133_sampled_depth_stencil_shader_resource_e2e PASS: adapter={adapter_name} | validation_errors={errs}"
+    );
+    assert_eq!(errs, 0, "expected 0 Vulkan validation errors, got {errs}");
+}
