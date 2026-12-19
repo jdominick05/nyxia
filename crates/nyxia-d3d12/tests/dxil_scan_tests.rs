@@ -384,8 +384,8 @@ fn multi_defect_single_shader_reports_all_blockers_without_short_circuiting() {
     // Actually use val 6 (f32 const) as callee => rel = 10 - 6 = 4 -> indirect/non-function
     // Better: use explicit fnty (ccinfo = 1 << 15 = 32768) pointing to type 4 (void()), callee val 4 (global const)
     w.unabbrev_record(4, 34, &[0, 1 << 15, 4, 6]);
-    // SWITCH terminator (12) ends block 0
-    w.unabbrev_record(4, 12, &[1, 0, 1]);
+    // Unsupported SWITCH_INST_MAGIC (0x4B5 << 16) header terminator (12) ends block 0
+    w.unabbrev_record(4, 12, &[(0x4B5u64 << 16) | 1, 0, 1]);
     // Block 1:
     // INDIRECTBR terminator (31) ends block 1
     w.unabbrev_record(4, 31, &[0]);
@@ -533,10 +533,10 @@ fn cfg_audit_reports_irreducible_and_multi_exit_and_multiple_functions() {
     w.unabbrev_record(4, 4, &[2]); // val 3: i1 true
     w.end_block(4, cb);
 
-    // Function 0: switch terminator
+    // Function 0: unsupported historical SWITCH_INST_MAGIC (0x4B5 << 16) terminator
     let fb0 = w.enter_subblock(4, 12, 4);
     w.unabbrev_record(4, 1, &[1]);
-    w.unabbrev_record(4, 12, &[1, 0, 0]);
+    w.unabbrev_record(4, 12, &[(0x4B5u64 << 16) | 1, 0, 0]);
     w.end_block(4, fb0);
 
     // Function 1: irreducible CFG (entry -> bb1 | bb2; bb1 -> bb2; bb2 -> bb1)
@@ -548,14 +548,16 @@ fn cfg_audit_reports_irreducible_and_multi_exit_and_multiple_functions() {
     w.unabbrev_record(4, 11, &[1]); // bb2: br bb1
     w.end_block(4, fb1);
 
-    // Function 2: loop with 2 distinct exit blocks (bb1 -> bb2 (loop) | bb3 (exit1); bb2 -> bb1 | bb4 (exit2))
+    // Function 2: multi-exit loop with non-dominated non-leaf exit (cannot be cloned)
+    // bb0 -> {bb1, bb3}; bb1 -> {bb2, bb3}; bb2 -> {bb1, bb4}; bb3 -> {bb5, bb5}; bb4: ret; bb5: ret
     let fb2 = w.enter_subblock(4, 12, 4);
-    w.unabbrev_record(4, 1, &[5]);
-    w.unabbrev_record(4, 11, &[1]); // bb0: br bb1
+    w.unabbrev_record(4, 1, &[6]);
+    w.unabbrev_record(4, 11, &[1, 3, 1]); // bb0: brcond true, bb1, bb3
     w.unabbrev_record(4, 11, &[2, 3, 1]); // bb1: brcond true, bb2, bb3
     w.unabbrev_record(4, 11, &[1, 4, 1]); // bb2: brcond true, bb1, bb4
-    w.unabbrev_record(4, 10, &[]); // bb3: ret void
+    w.unabbrev_record(4, 11, &[5, 5, 1]); // bb3: brcond true, bb5, bb5 (non-leaf)
     w.unabbrev_record(4, 10, &[]); // bb4: ret void
+    w.unabbrev_record(4, 10, &[]); // bb5: ret void
     w.end_block(4, fb2);
 
     let vst = w.enter_subblock(4, 14, 4);

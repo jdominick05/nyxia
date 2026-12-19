@@ -290,6 +290,18 @@ impl SynthCs {
         self.bw.unabbrev(10, &[]);
     }
 
+    fn switch(&mut self, cond_ty: u64, cond: u64, default_bb: u64, cases: &[(u64, u64)]) {
+        let mut ops = Vec::with_capacity(3 + cases.len() * 2);
+        ops.push(cond_ty);
+        ops.push(self.nv - cond);
+        ops.push(default_bb);
+        for &(val_abs_id, bb) in cases {
+            ops.push(val_abs_id); // ABSOLUTE value ID (not relative!)
+            ops.push(bb);
+        }
+        self.bw.unabbrev(12, &ops);
+    }
+
     fn finish_dxbc(mut self) -> Vec<u8> {
         self.bw.end_block(); // FUNCTION_BLOCK_ID
         self.bw.end_block(); // MODULE_BLOCK_ID
@@ -433,29 +445,41 @@ fn assert_structured_spirv_invariants(name: &str, spv: &[u32]) -> Vec<BlockSumma
     }
 
     // Run Khronos spirv-val --target-env vulkan1.3 if available.
-    if let Ok(status) = std::process::Command::new("spirv-val")
-        .arg("--version")
-        .status()
-    {
-        if status.success() {
-            let path = std::env::temp_dir().join(format!("nyxia_cfg_{name}.spv"));
-            let bytes: Vec<u8> = spv.iter().flat_map(|w| w.to_le_bytes()).collect();
-            std::fs::write(&path, bytes).expect("write spv");
-            let out = std::process::Command::new("spirv-val")
-                .arg("--target-env")
-                .arg("vulkan1.3")
-                .arg(&path)
-                .output()
-                .expect("run spirv-val");
-            assert!(
-                out.status.success(),
-                "spirv-val failed for {name}:\n{}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-        }
-    }
+    validate_with_spirv_val(name, spv);
 
     blocks
+}
+
+fn validate_with_spirv_val(name: &str, spv: &[u32]) {
+    let version_out = match std::process::Command::new("spirv-val")
+        .arg("--version")
+        .output()
+    {
+        Ok(out) => out,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+        Err(err) => panic!("failed to probe spirv-val for {name}: {err}"),
+    };
+    if !version_out.status.success() {
+        return;
+    }
+    let path = std::env::temp_dir().join(format!("nyxia_cfg_{name}.spv"));
+    let bytes: Vec<u8> = spv.iter().flat_map(|w| w.to_le_bytes()).collect();
+    std::fs::write(&path, bytes).expect("write spv");
+    let out = match std::process::Command::new("spirv-val")
+        .arg("--target-env")
+        .arg("vulkan1.3")
+        .arg(&path)
+        .output()
+    {
+        Ok(out) => out,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+        Err(err) => panic!("run spirv-val for {name}: {err}"),
+    };
+    assert!(
+        out.status.success(),
+        "spirv-val failed for {name}:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 #[test]
@@ -900,7 +924,7 @@ fn cfg_rejects_irreducible_cfg() {
 }
 
 #[test]
-fn cfg_rejects_multi_exit_and_multilevel_break() {
+fn cfg_accepts_multi_exit_and_multilevel_break() {
     // Multi-exit loop: 0 -> 1; 1 -> {2, 3}; 2 -> {1, 4}; 3: ret; 4: ret
     {
         let mut cs = SynthCs::new(5);
@@ -912,12 +936,9 @@ fn cfg_rejects_multi_exit_and_multilevel_break() {
         cs.ret_void();
         cs.ret_void();
 
-        let err = compile_dxil_to_spirv(&cs.finish_dxbc(), ShaderStage::Compute, None)
-            .expect_err("multi-exit loop must fail");
-        assert!(matches!(
-            err,
-            ShaderBridgeError::UnsupportedDxil("loop without structured exit in DXIL")
-        ));
+        let spv = compile_dxil_to_spirv(&cs.finish_dxbc(), ShaderStage::Compute, None)
+            .expect("multi-exit loop should compile");
+        assert_structured_spirv_invariants("multi_exit_basic", &spv);
     }
 
     // Multi-level break: outer 1 exits to 4; inner 2 exits straight to 4.
@@ -931,12 +952,9 @@ fn cfg_rejects_multi_exit_and_multilevel_break() {
         cs.br_cond(c, 2, 1);
         cs.ret_void();
 
-        let err = compile_dxil_to_spirv(&cs.finish_dxbc(), ShaderStage::Compute, None)
-            .expect_err("multi-level break must fail");
-        assert!(matches!(
-            err,
-            ShaderBridgeError::UnsupportedDxil("loop without structured exit in DXIL")
-        ));
+        let spv = compile_dxil_to_spirv(&cs.finish_dxbc(), ShaderStage::Compute, None)
+            .expect("multi-level break should compile");
+        assert_structured_spirv_invariants("multilevel_break_basic", &spv);
     }
 }
 
@@ -1691,4 +1709,1739 @@ fn cfg_chained_early_exits_nested_loops_vk_e2e() {
         "cfg_chained_early_exits_nested_loops_vk_e2e PASS: adapter={adapter_name} | validation_errors={errs}"
     );
     assert_eq!(errs, 0, "expected 0 Vulkan validation errors, got {errs}");
+}
+
+// ============================================================================
+// Issue #225: DXIL switch terminators & multi-exit structured loop test suite
+// ============================================================================
+
+fn build_switch_with_constants_dxbc(
+    cond_width: u32,
+    num_blocks: u64,
+    case_consts: &[i64],
+    build_body: impl FnOnce(&mut BitWriter, u64, u64, u64, &[u64], u64),
+) -> Vec<u8> {
+    let mut bw = BitWriter::new();
+    bw.enter_subblock(8, 4); // MODULE_BLOCK_ID
+    bw.enter_subblock(17, 4); // TYPE_BLOCK_ID_NEW
+    bw.unabbrev(2, &[]); // 0: void
+    bw.unabbrev(7, &[32]); // 1: i32
+    bw.unabbrev(7, &[1]); // 2: i1
+    bw.unabbrev(21, &[0, 0]); // 3: void()
+    bw.unabbrev(21, &[0, 1, 1, 1]); // 4: i32(i32, i32)
+    let ty_cond = if cond_width == 32 {
+        1
+    } else if cond_width == 1 {
+        2
+    } else {
+        bw.unabbrev(7, &[u64::from(cond_width)]);
+        5
+    };
+    bw.end_block();
+
+    bw.unabbrev(8, &[3, 0, 0, 0]); // 0: main
+    bw.unabbrev(8, &[4, 0, 1, 0]); // 1: dx.op.threadId.i32
+
+    bw.enter_subblock(11, 4); // CONSTANTS_BLOCK_ID
+    bw.unabbrev(1, &[1]); // i32
+    bw.unabbrev(4, &[encode_sign_rotated(0)]); // 2: i32 0
+    bw.unabbrev(4, &[encode_sign_rotated(93)]); // 3: i32 93 (THREAD_ID)
+    let mut next_val = 4u64;
+    if cond_width != 32 {
+        bw.unabbrev(1, &[ty_cond]);
+    }
+    let mut c_ids = Vec::with_capacity(case_consts.len());
+    for &cv in case_consts {
+        bw.unabbrev(4, &[encode_sign_rotated(cv)]);
+        c_ids.push(next_val);
+        next_val += 1;
+    }
+    bw.end_block();
+
+    bw.enter_subblock(14, 4); // VALUE_SYMTAB_BLOCK_ID
+    bw.unabbrev_str(1, &[0], "main");
+    bw.unabbrev_str(1, &[1], "dx.op.threadId.i32");
+    bw.end_block();
+
+    bw.enter_subblock(12, 4); // FUNCTION_BLOCK_ID
+    bw.unabbrev(1, &[num_blocks]);
+    build_body(
+        &mut bw, ty_cond, 1, /* fn_tid */
+        3, /* c93 */
+        &c_ids, next_val,
+    );
+    bw.end_block();
+    bw.end_block();
+    build_dxbc_container(&[(b"DXIL", &build_dxil_chunk(5, 6, 0, &bw.finish()))])
+}
+
+fn emit_switch_rec(
+    bw: &mut BitWriter,
+    nv: u64,
+    ty: u64,
+    cond: u64,
+    def_bb: u64,
+    cases: &[(u64, u64)],
+) {
+    let mut ops = Vec::with_capacity(3 + cases.len() * 2);
+    ops.push(ty);
+    ops.push(nv - cond);
+    ops.push(def_bb);
+    for &(abs_val_id, bb) in cases {
+        ops.push(abs_val_id);
+        ops.push(bb);
+    }
+    bw.unabbrev(12, &ops);
+}
+
+#[test]
+fn switch_decode_standard_and_legacy_magic_rejected() {
+    // Standard format: relative cond ID vs ABSOLUTE case_val ID.
+    let dxbc =
+        build_switch_with_constants_dxbc(32, 3, &[7, 42], |bw, ty_i32, fn_tid, c93, cs, mut nv| {
+            let tid = nv;
+            bw.unabbrev(34, &[0, 0, nv - fn_tid, nv - c93, nv - 2]);
+            nv += 1;
+            // Case values are absolute IDs cs[0]=4, cs[1]=5 (NOT nv-4 / nv-5).
+            emit_switch_rec(bw, nv, ty_i32, tid, 2, &[(cs[0], 1), (cs[1], 2)]);
+            bw.unabbrev(11, &[2]); // 1 -> 2
+            bw.unabbrev(10, &[]); // 2: ret
+        });
+    let spv = compile_dxil_to_spirv(&dxbc, ShaderStage::Compute, None).expect("standard switch");
+    assert_structured_spirv_invariants("switch_decode_std", &spv);
+
+    // Historical SWITCH_INST_MAGIC (0x4B5 << 16) header fails closed.
+    let dxbc_magic =
+        build_switch_with_constants_dxbc(32, 1, &[], |bw, ty_i32, fn_tid, c93, _, mut nv| {
+            let tid = nv;
+            bw.unabbrev(34, &[0, 0, nv - fn_tid, nv - c93, nv - 2]);
+            nv += 1;
+            bw.unabbrev(12, &[(0x4B5u64 << 16) | ty_i32, nv - tid, 0]);
+        });
+    let err = compile_dxil_to_spirv(&dxbc_magic, ShaderStage::Compute, None)
+        .expect_err("magic switch must fail");
+    assert!(matches!(
+        err,
+        ShaderBridgeError::UnsupportedDxil("switch case-range format is not supported in DXIL")
+    ));
+}
+
+#[test]
+fn switch_malformed_and_cap_rejected() {
+    // 1. Truncated (ops.len() < 3)
+    {
+        let dxbc = build_switch_with_constants_dxbc(32, 1, &[], |bw, ty_i32, _, _, _, _| {
+            bw.unabbrev(12, &[ty_i32, 0]);
+        });
+        assert!(matches!(
+            compile_dxil_to_spirv(&dxbc, ShaderStage::Compute, None),
+            Err(ShaderBridgeError::Malformed("truncated DXIL switch record"))
+        ));
+    }
+    // 2. Odd operand count (4 operands)
+    {
+        let dxbc = build_switch_with_constants_dxbc(32, 1, &[1], |bw, ty_i32, _, _, cs, _| {
+            bw.unabbrev(12, &[ty_i32, 0, 0, cs[0]]);
+        });
+        assert!(matches!(
+            compile_dxil_to_spirv(&dxbc, ShaderStage::Compute, None),
+            Err(ShaderBridgeError::Malformed("truncated DXIL switch record"))
+        ));
+    }
+    // 3. OOB default_bb
+    {
+        let dxbc =
+            build_switch_with_constants_dxbc(32, 1, &[], |bw, ty_i32, fn_tid, c93, _, mut nv| {
+                let tid = nv;
+                bw.unabbrev(34, &[0, 0, nv - fn_tid, nv - c93, nv - 2]);
+                nv += 1;
+                emit_switch_rec(bw, nv, ty_i32, tid, 99, &[]);
+            });
+        assert!(matches!(
+            compile_dxil_to_spirv(&dxbc, ShaderStage::Compute, None),
+            Err(ShaderBridgeError::Malformed(
+                "DXIL branch target out of bounds"
+            ))
+        ));
+    }
+    // 4. OOB case_bb
+    {
+        let dxbc =
+            build_switch_with_constants_dxbc(32, 2, &[1], |bw, ty_i32, fn_tid, c93, cs, mut nv| {
+                let tid = nv;
+                bw.unabbrev(34, &[0, 0, nv - fn_tid, nv - c93, nv - 2]);
+                nv += 1;
+                emit_switch_rec(bw, nv, ty_i32, tid, 1, &[(cs[0], 99)]);
+                bw.unabbrev(10, &[]);
+            });
+        assert!(matches!(
+            compile_dxil_to_spirv(&dxbc, ShaderStage::Compute, None),
+            Err(ShaderBridgeError::Malformed(
+                "DXIL branch target out of bounds"
+            ))
+        ));
+    }
+    // 5. Non-integer cond_ty (void = 0)
+    {
+        let dxbc = build_switch_with_constants_dxbc(32, 1, &[], |bw, _, _, _, _, _| {
+            bw.unabbrev(12, &[0, 0, 0]);
+        });
+        assert!(matches!(
+            compile_dxil_to_spirv(&dxbc, ShaderStage::Compute, None),
+            Err(ShaderBridgeError::UnsupportedDxil(
+                "non-integer switch condition type in DXIL"
+            ))
+        ));
+    }
+    // 6. Non-constant case_val (pointing at `tid` instruction)
+    {
+        let dxbc =
+            build_switch_with_constants_dxbc(32, 2, &[], |bw, ty_i32, fn_tid, c93, _, mut nv| {
+                let tid = nv;
+                bw.unabbrev(34, &[0, 0, nv - fn_tid, nv - c93, nv - 2]);
+                nv += 1;
+                emit_switch_rec(bw, nv, ty_i32, tid, 1, &[(tid, 1)]);
+                bw.unabbrev(10, &[]);
+            });
+        assert!(matches!(
+            compile_dxil_to_spirv(&dxbc, ShaderStage::Compute, None),
+            Err(ShaderBridgeError::Malformed(
+                "non-constant DXIL switch case value"
+            ))
+        ));
+    }
+    // 7. Duplicate case literal
+    {
+        let dxbc = build_switch_with_constants_dxbc(
+            32,
+            2,
+            &[5, 5],
+            |bw, ty_i32, fn_tid, c93, cs, mut nv| {
+                let tid = nv;
+                bw.unabbrev(34, &[0, 0, nv - fn_tid, nv - c93, nv - 2]);
+                nv += 1;
+                emit_switch_rec(bw, nv, ty_i32, tid, 1, &[(cs[0], 1), (cs[1], 1)]);
+                bw.unabbrev(10, &[]);
+            },
+        );
+        assert!(matches!(
+            compile_dxil_to_spirv(&dxbc, ShaderStage::Compute, None),
+            Err(ShaderBridgeError::Malformed(
+                "duplicate DXIL switch case literal"
+            ))
+        ));
+    }
+    // 8. Over-cap cases (> 256)
+    {
+        let vals: Vec<i64> = (0..257).collect();
+        let dxbc = build_switch_with_constants_dxbc(
+            32,
+            2,
+            &vals,
+            |bw, ty_i32, fn_tid, c93, cs, mut nv| {
+                let tid = nv;
+                bw.unabbrev(34, &[0, 0, nv - fn_tid, nv - c93, nv - 2]);
+                nv += 1;
+                let cases: Vec<(u64, u64)> = cs.iter().map(|&c| (c, 1)).collect();
+                emit_switch_rec(bw, nv, ty_i32, tid, 1, &cases);
+                bw.unabbrev(10, &[]);
+            },
+        );
+        assert!(matches!(
+            compile_dxil_to_spirv(&dxbc, ShaderStage::Compute, None),
+            Err(ShaderBridgeError::UnsupportedDxil(
+                "switch case count exceeds limit in DXIL"
+            ))
+        ));
+    }
+}
+
+#[test]
+fn switch_basic_disjoint_with_phis() {
+    let mut cs = SynthCs::new(5);
+    let tid = cs.thread_id();
+    cs.switch(cs.ty_i32, tid, 3, &[(cs.c0, 1), (cs.c1, 2), (cs.c2, 3)]);
+    let v1 = cs.binop(tid, cs.c1, 0);
+    cs.br(4); // 1
+    let v2 = cs.binop(tid, cs.c2, 0);
+    cs.br(4); // 2
+    let v3 = cs.binop(tid, cs.c3, 0);
+    cs.br(4); // 3
+    let _p = cs.phi_i32(&[(v1, 1), (v2, 2), (v3, 3)]);
+    cs.ret_void(); // 4
+
+    let spv = compile_dxil_to_spirv(&cs.finish_dxbc(), ShaderStage::Compute, None)
+        .expect("4-way disjoint switch with phi");
+    let blocks = assert_structured_spirv_invariants("switch_basic_disjoint_phis", &spv);
+    assert!(blocks.iter().all(|b| b.terminator != OP_UNREACHABLE));
+}
+
+#[test]
+fn switch_duplicate_targets_and_default_to_merge() {
+    // 1. Multiple cases targeting same block + case targeting default_bb + default_bb == merge_bb.
+    {
+        let mut cs = SynthCs::new(4);
+        let tid = cs.thread_id();
+        cs.switch(
+            cs.ty_i32,
+            tid,
+            3,
+            &[(cs.c0, 1), (cs.c1, 1), (cs.c2, 2), (cs.c3, 3)],
+        );
+        let v1 = cs.binop(tid, cs.c8, 0);
+        cs.br(3); // 1
+        let v2 = cs.binop(tid, cs.c4, 0);
+        cs.br(3); // 2
+        let _p = cs.phi_i32(&[(v1, 1), (v2, 2), (tid, 0)]);
+        cs.ret_void(); // 3
+
+        let spv = compile_dxil_to_spirv(&cs.finish_dxbc(), ShaderStage::Compute, None)
+            .expect("dup targets + default==merge");
+        assert_structured_spirv_invariants("switch_dup_def_merge", &spv);
+    }
+
+    // 2. Degenerate switch: all cases target default_bb -> folds to Br.
+    {
+        let mut cs = SynthCs::new(2);
+        let tid = cs.thread_id();
+        cs.switch(cs.ty_i32, tid, 1, &[(cs.c0, 1), (cs.c1, 1)]);
+        let _p = cs.phi_i32(&[(tid, 0)]);
+        cs.ret_void();
+
+        let spv = compile_dxil_to_spirv(&cs.finish_dxbc(), ShaderStage::Compute, None)
+            .expect("degenerate switch folds to Br");
+        assert_structured_spirv_invariants("switch_degenerate_br", &spv);
+    }
+}
+
+#[test]
+fn switch_i8_i16_and_i64_selectors() {
+    for width in [1u32, 8, 16, 64] {
+        let lits: &[i64] = if width == 1 { &[0, 1] } else { &[0, 1, 2] };
+        let dxbc = build_switch_with_constants_dxbc(
+            width,
+            4,
+            lits,
+            |bw, ty_cond, fn_tid, c93, cs, mut nv| {
+                let tid = nv;
+                bw.unabbrev(34, &[0, 0, nv - fn_tid, nv - c93, nv - 2]);
+                nv += 1;
+                // Cast i32 -> ty_cond (trunc for <=16, zext for 64).
+                let cast_op = if width == 64 { 2 } else { 0 };
+                let cond = nv;
+                bw.unabbrev(3, &[nv - tid, ty_cond, cast_op]);
+                nv += 1;
+                let mut cases = vec![(cs[0], 1), (cs[1], 2)];
+                if cs.len() > 2 {
+                    cases.push((cs[2], 3));
+                }
+                emit_switch_rec(bw, nv, ty_cond, cond, 3, &cases);
+                bw.unabbrev(11, &[3]); // 1 -> 3
+                bw.unabbrev(11, &[3]); // 2 -> 3
+                bw.unabbrev(10, &[]); // 3: ret
+            },
+        );
+        let spv = compile_dxil_to_spirv(&dxbc, ShaderStage::Compute, None)
+            .unwrap_or_else(|e| panic!("switch i{width} failed: {e:?}"));
+        assert_structured_spirv_invariants(&format!("switch_i{width}"), &spv);
+    }
+}
+
+#[test]
+fn switch_negative_and_wide_case_values() {
+    let vals = [-1i64, i32::MIN as i64, u32::MAX as i64];
+    let dxbc = build_switch_with_constants_dxbc(
+        32,
+        4,
+        &[-1, i32::MIN as i64],
+        |bw, ty_i32, fn_tid, c93, cs, mut nv| {
+            let tid = nv;
+            bw.unabbrev(34, &[0, 0, nv - fn_tid, nv - c93, nv - 2]);
+            nv += 1;
+            emit_switch_rec(bw, nv, ty_i32, tid, 3, &[(cs[0], 1), (cs[1], 2)]);
+            bw.unabbrev(11, &[3]);
+            bw.unabbrev(11, &[3]);
+            bw.unabbrev(10, &[]);
+        },
+    );
+    let spv = compile_dxil_to_spirv(&dxbc, ShaderStage::Compute, None)
+        .expect("negative and i32::MIN switch");
+    assert_structured_spirv_invariants("switch_neg_min", &spv);
+
+    // Distinct u32::MAX & -1 masked to 32 bits must be detected as duplicate!
+    let _ = vals;
+    let dxbc_dup = build_switch_with_constants_dxbc(
+        32,
+        2,
+        &[-1, u32::MAX as i64],
+        |bw, ty_i32, fn_tid, c93, cs, mut nv| {
+            let tid = nv;
+            bw.unabbrev(34, &[0, 0, nv - fn_tid, nv - c93, nv - 2]);
+            nv += 1;
+            emit_switch_rec(bw, nv, ty_i32, tid, 1, &[(cs[0], 1), (cs[1], 1)]);
+            bw.unabbrev(10, &[]);
+        },
+    );
+    assert!(matches!(
+        compile_dxil_to_spirv(&dxbc_dup, ShaderStage::Compute, None),
+        Err(ShaderBridgeError::Malformed(
+            "duplicate DXIL switch case literal"
+        ))
+    ));
+}
+
+#[test]
+fn switch_acyclic_and_conditional_fallthrough() {
+    // 1. Linear fallthrough: case 0 -> A(1) -> B(2), case 1 -> B(2), default -> M(3), with phi in B.
+    {
+        let mut cs = SynthCs::new(4);
+        let tid = cs.thread_id();
+        cs.switch(cs.ty_i32, tid, 3, &[(cs.c0, 1), (cs.c1, 2)]);
+        let va = cs.binop(tid, cs.c2, 0);
+        cs.br(2); // 1 (A -> B)
+        let _pb = cs.phi_i32(&[(tid, 0), (va, 1)]);
+        cs.br(3); // 2 (B -> M)
+        cs.ret_void(); // 3 (M)
+
+        let spv = compile_dxil_to_spirv(&cs.finish_dxbc(), ShaderStage::Compute, None)
+            .expect("linear fallthrough switch");
+        assert_structured_spirv_invariants("switch_linear_ft", &spv);
+    }
+
+    // 2. Conditional fallthrough: case 0 -> A(1) -> {B(2), M(3)}, case 1 -> B(2), default -> M(3).
+    {
+        let mut cs = SynthCs::new(4);
+        let tid = cs.thread_id();
+        let flag = cs.trunc_i1(tid);
+        cs.switch(cs.ty_i32, tid, 3, &[(cs.c0, 1), (cs.c1, 2)]);
+        let va = cs.binop(tid, cs.c4, 0);
+        cs.br_cond(flag, 2, 3); // 1 (A -> {B, M})
+        let pb = cs.phi_i32(&[(tid, 0), (va, 1)]);
+        cs.br(3); // 2 (B -> M)
+        let _pm = cs.phi_i32(&[(tid, 0), (va, 1), (pb, 2)]);
+        cs.ret_void(); // 3 (M)
+
+        let spv = compile_dxil_to_spirv(&cs.finish_dxbc(), ShaderStage::Compute, None)
+            .expect("conditional fallthrough switch");
+        assert_structured_spirv_invariants("switch_cond_ft", &spv);
+    }
+}
+
+#[test]
+fn switch_cyclic_fallthrough_rejected_as_irreducible() {
+    // case 0 -> A(1), case 1 -> B(2), A -> B, B -> A (irreducible mutual cycle).
+    let mut cs = SynthCs::new(4);
+    let tid = cs.thread_id();
+    let flag = cs.trunc_i1(tid);
+    cs.switch(cs.ty_i32, tid, 3, &[(cs.c0, 1), (cs.c1, 2)]);
+    cs.br_cond(flag, 2, 3); // 1 (A -> {B, M})
+    cs.br_cond(flag, 1, 3); // 2 (B -> {A, M})
+    cs.ret_void(); // 3 (M)
+
+    let err = compile_dxil_to_spirv(&cs.finish_dxbc(), ShaderStage::Compute, None)
+        .expect_err("cyclic switch fallthrough must fail");
+    assert!(matches!(
+        err,
+        ShaderBridgeError::UnsupportedDxil("irreducible control flow in DXIL")
+    ));
+}
+
+#[test]
+fn switch_inside_loop_mixed_arms_and_header() {
+    // 1. Switch inside loop mixing stay(2), continue(3), break(4), early-ret(5).
+    {
+        let mut cs = SynthCs::new(6);
+        let tid = cs.thread_id();
+        cs.br(1); // 0
+        cs.switch(cs.ty_i32, tid, 2, &[(cs.c0, 3), (cs.c1, 4), (cs.c2, 5)]); // 1 (loop header)
+        cs.br(3); // 2 (stay)
+        cs.br(1); // 3 (continue latch)
+        cs.ret_void(); // 4 (break/exit 1)
+        cs.ret_void(); // 5 (early ret/exit 2)
+
+        let spv = compile_dxil_to_spirv(&cs.finish_dxbc(), ShaderStage::Compute, None)
+            .expect("switch as loop header with mixed arms");
+        assert_structured_spirv_invariants("switch_loop_hdr_mixed", &spv);
+    }
+
+    // 2. Large disjoint switch (> 8 targets) exercises balanced BST path.
+    {
+        let vals: Vec<i64> = (0..12).collect();
+        let dxbc = build_switch_with_constants_dxbc(
+            32,
+            14,
+            &vals,
+            |bw, ty_i32, fn_tid, c93, cs, mut nv| {
+                let tid = nv;
+                bw.unabbrev(34, &[0, 0, nv - fn_tid, nv - c93, nv - 2]);
+                nv += 1;
+                let cases: Vec<(u64, u64)> = cs
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &c)| (c, (i + 1) as u64))
+                    .collect();
+                emit_switch_rec(bw, nv, ty_i32, tid, 13, &cases);
+                for _ in 1..=12 {
+                    bw.unabbrev(11, &[13]);
+                }
+                bw.unabbrev(10, &[]); // 13: merge/ret
+            },
+        );
+        let spv = compile_dxil_to_spirv(&dxbc, ShaderStage::Compute, None)
+            .expect("12-way disjoint BST switch");
+        assert_structured_spirv_invariants("switch_disjoint_bst_12", &spv);
+    }
+}
+
+#[test]
+fn switch_in_inlined_helper() {
+    let mut bw = BitWriter::new();
+    bw.enter_subblock(8, 4);
+    bw.enter_subblock(17, 4);
+    bw.unabbrev(2, &[]); // 0: void
+    bw.unabbrev(7, &[32]); // 1: i32
+    bw.unabbrev(7, &[1]); // 2: i1
+    bw.unabbrev(21, &[0, 0]); // 3: void()
+    bw.unabbrev(21, &[0, 1]); // 4: i32()
+    bw.unabbrev(21, &[0, 1, 1]); // 5: i32(i32)
+    bw.unabbrev(21, &[0, 1, 1, 1]); // 6: i32(i32, i32)
+    bw.end_block();
+
+    bw.unabbrev(8, &[3, 0, 0, 0]); // 0: main
+    bw.unabbrev(8, &[5, 0, 0, 0]); // 1: helper(i32) -> i32
+    bw.unabbrev(8, &[6, 0, 1, 0]); // 2: dx.op.threadId.i32
+
+    bw.enter_subblock(11, 4);
+    bw.unabbrev(1, &[1]);
+    bw.unabbrev(4, &[encode_sign_rotated(0)]); // 3: 0
+    bw.unabbrev(4, &[encode_sign_rotated(1)]); // 4: 1
+    bw.unabbrev(4, &[encode_sign_rotated(2)]); // 5: 2
+    bw.unabbrev(4, &[encode_sign_rotated(93)]); // 6: 93
+    bw.end_block();
+
+    bw.enter_subblock(14, 4);
+    bw.unabbrev_str(1, &[0], "main");
+    bw.unabbrev_str(1, &[1], "helper_sw");
+    bw.unabbrev_str(1, &[2], "dx.op.threadId.i32");
+    bw.end_block();
+
+    // main: calls helper_sw(tid)
+    bw.enter_subblock(12, 4);
+    bw.unabbrev(1, &[1]);
+    let mut nv = 7u64;
+    let tid = nv;
+    bw.unabbrev(34, &[0, 0, nv - 2, nv - 6, nv - 3]);
+    nv += 1;
+    let _res = nv;
+    bw.unabbrev(34, &[0, 0, nv - 1, nv - tid]);
+    nv += 1;
+    let _ = nv;
+    bw.unabbrev(10, &[]);
+    bw.end_block();
+
+    // helper_sw(x): switch(x) { 0 -> 1, 1 -> 2, default -> 3 }, phi merge at 3
+    bw.enter_subblock(12, 4);
+    bw.unabbrev(1, &[4]);
+    let x = 7u64;
+    let mut hnv = 8u64;
+    emit_switch_rec(&mut bw, hnv, 1, x, 3, &[(3, 1), (4, 2)]);
+    let v1 = hnv;
+    bw.unabbrev(2, &[hnv - x, hnv - 4, 0]);
+    hnv += 1;
+    bw.unabbrev(11, &[3]); // 1
+    let v2 = hnv;
+    bw.unabbrev(2, &[hnv - x, hnv - 5, 0]);
+    hnv += 1;
+    bw.unabbrev(11, &[3]); // 2
+    let p = hnv;
+    bw.phi(1, hnv, &[(v1, 1), (v2, 2), (x, 0)]);
+    hnv += 1;
+    bw.unabbrev(10, &[0, hnv - p]); // 3: ret i32 p
+    bw.end_block();
+
+    bw.end_block();
+    let dxbc = build_dxbc_container(&[(b"DXIL", &build_dxil_chunk(5, 6, 0, &bw.finish()))]);
+    let spv =
+        compile_dxil_to_spirv(&dxbc, ShaderStage::Compute, None).expect("switch in inlined helper");
+    assert_structured_spirv_invariants("switch_inlined_helper", &spv);
+}
+
+#[test]
+fn loop_multi_exit_distinct_returns_with_phis() {
+    // 3-exit loop with OpPhi values defined inside non-dominating inner-loop branches (Trap 4a).
+    let mut cs = SynthCs::new(7);
+    let tid = cs.thread_id();
+    cs.br(1); // 0
+    let c0 = cs.cmp(tid, cs.c0, 32);
+    cs.br_cond(c0, 2, 4); // 1: header -> body(2) or exit0(4)
+    let inner_v = cs.binop(tid, cs.c2, 0);
+    let c1 = cs.cmp(inner_v, cs.c3, 32);
+    cs.br_cond(c1, 3, 5); // 2 -> latch(3) or exit1(5)
+    let latch_v = cs.binop(inner_v, cs.c1, 0);
+    let c2 = cs.cmp(latch_v, cs.c8, 36);
+    cs.br_cond(c2, 1, 6); // 3 -> header(1) or exit2(6)
+    let _p4 = cs.phi_i32(&[(tid, 1)]);
+    cs.ret_void(); // 4: exit0
+    let _p5 = cs.phi_i32(&[(inner_v, 2)]);
+    cs.ret_void(); // 5: exit1
+    let _p6 = cs.phi_i32(&[(latch_v, 3)]);
+    cs.ret_void(); // 6: exit2
+
+    let spv = compile_dxil_to_spirv(&cs.finish_dxbc(), ShaderStage::Compute, None)
+        .expect("3-exit loop with non-dominating inner-loop phis");
+    assert_structured_spirv_invariants("loop_3exit_phis", &spv);
+}
+
+#[test]
+fn loop_multi_exit_reconverging_post_loop() {
+    // 0 -> 1; 1 -> {2, 3}; 2 -> {1, 4}; 3 -> 5; 4 -> 5; 5: phi + ret.
+    let mut cs = SynthCs::new(6);
+    let tid = cs.thread_id();
+    cs.br(1); // 0
+    let c0 = cs.cmp(tid, cs.c0, 32);
+    cs.br_cond(c0, 2, 3); // 1
+    let v2 = cs.binop(tid, cs.c1, 0);
+    let c1 = cs.cmp(v2, cs.c4, 36);
+    cs.br_cond(c1, 1, 4); // 2
+    let v3 = cs.binop(tid, cs.c2, 0);
+    cs.br(5); // 3
+    let v4 = cs.binop(v2, cs.c3, 0);
+    cs.br(5); // 4
+    let _p5 = cs.phi_i32(&[(v3, 3), (v4, 4)]);
+    cs.ret_void(); // 5
+
+    let spv = compile_dxil_to_spirv(&cs.finish_dxbc(), ShaderStage::Compute, None)
+        .expect("reconverging multi-exit loop");
+    assert_structured_spirv_invariants("loop_multi_exit_reconv", &spv);
+}
+
+#[test]
+fn loop_multi_exit_fallthrough_e0_to_e1() {
+    // Trap 4d: E0(3) -> E1(4) -> ret.
+    let mut cs = SynthCs::new(5);
+    let tid = cs.thread_id();
+    cs.br(1); // 0
+    let c0 = cs.cmp(tid, cs.c0, 32);
+    cs.br_cond(c0, 2, 3); // 1
+    let v2 = cs.binop(tid, cs.c1, 0);
+    let c1 = cs.cmp(v2, cs.c4, 36);
+    cs.br_cond(c1, 1, 4); // 2
+    let v3 = cs.binop(tid, cs.c3, 0);
+    cs.br(4); // 3 (E0 -> E1)
+    let _p4 = cs.phi_i32(&[(v2, 2), (v3, 3)]);
+    cs.ret_void(); // 4 (E1)
+
+    let spv = compile_dxil_to_spirv(&cs.finish_dxbc(), ShaderStage::Compute, None)
+        .expect("multi-exit fallthrough E0 -> E1");
+    assert_structured_spirv_invariants("loop_multi_exit_e0_e1", &spv);
+}
+
+#[test]
+fn loop_multi_exit_normal_plus_ret_inside_outer_if() {
+    // Trap 4c: 0 -> {1, 5}, 1 -> {2, 3(ret)}, 2 -> {1, 4}, 3: ret, 4 -> 5, 5: ret.
+    let mut cs = SynthCs::new(6);
+    let tid = cs.thread_id();
+    let c0 = cs.cmp(tid, cs.c0, 32);
+    cs.br_cond(c0, 1, 5); // 0
+    let c1 = cs.cmp(tid, cs.c1, 32);
+    cs.br_cond(c1, 2, 3); // 1
+    let c2 = cs.cmp(tid, cs.c2, 32);
+    cs.br_cond(c2, 1, 4); // 2
+    cs.ret_void(); // 3
+    cs.br(5); // 4
+    cs.ret_void(); // 5
+
+    let spv = compile_dxil_to_spirv(&cs.finish_dxbc(), ShaderStage::Compute, None)
+        .expect("Trap 4c outer-if multi-exit loop");
+    assert_structured_spirv_invariants("loop_trap_4c", &spv);
+}
+
+#[test]
+fn loop_multi_exit_shared_external_leaf_exit() {
+    // Trap 4b: 0 -> {1, E0(3)}, 1 -> {2, E0(3)}, 2 -> {1, E1(4)}, 3: ret, 4: ret.
+    let mut cs = SynthCs::new(5);
+    let tid = cs.thread_id();
+    let c0 = cs.cmp(tid, cs.c0, 32);
+    cs.br_cond(c0, 1, 3); // 0
+    let c1 = cs.cmp(tid, cs.c1, 32);
+    cs.br_cond(c1, 2, 3); // 1
+    let c2 = cs.cmp(tid, cs.c2, 32);
+    cs.br_cond(c2, 1, 4); // 2
+    let _p3 = cs.phi_i32(&[(tid, 0), (tid, 1)]);
+    cs.ret_void(); // 3 (shared leaf exit)
+    cs.ret_void(); // 4
+
+    let spv = compile_dxil_to_spirv(&cs.finish_dxbc(), ShaderStage::Compute, None)
+        .expect("Trap 4b shared external leaf exit");
+    assert_structured_spirv_invariants("loop_trap_4b_leaf", &spv);
+}
+
+#[test]
+fn loop_return_only_and_infinite_merge() {
+    // 1. Top-level return-only loop: 0 -> 1; 1 -> {1, 2}; 2: ret (Wait: infinite = 0 -> 1; 1 -> 1).
+    {
+        let mut cs = SynthCs::new(2);
+        let _tid = cs.thread_id();
+        cs.br(1); // 0
+        cs.br(1); // 1 (pure infinite loop)
+
+        let spv = compile_dxil_to_spirv(&cs.finish_dxbc(), ShaderStage::Compute, None)
+            .expect("top-level infinite loop");
+        assert_structured_spirv_invariants("loop_infinite_top", &spv);
+    }
+
+    // 2. Nested infinite loop inside outer loop.
+    {
+        let mut cs = SynthCs::new(4);
+        let tid = cs.thread_id();
+        let c = cs.cmp(tid, cs.c0, 32);
+        cs.br(1); // 0
+        cs.br_cond(c, 2, 3); // 1 (outer header)
+        cs.br(2); // 2 (inner infinite loop)
+        cs.br(1); // 3 (outer latch)
+
+        let spv = compile_dxil_to_spirv(&cs.finish_dxbc(), ShaderStage::Compute, None)
+            .expect("nested infinite loop");
+        assert_structured_spirv_invariants("loop_infinite_nested", &spv);
+    }
+}
+
+#[test]
+fn loop_nested_multilevel_break_and_continue() {
+    // 1. 2-level nested loop: inner has both local exit (4) and direct outer exit (5).
+    {
+        let mut cs = SynthCs::new(6);
+        let tid = cs.thread_id();
+        let c0 = cs.cmp(tid, cs.c0, 32);
+        let c1 = cs.cmp(tid, cs.c1, 32);
+        let c2 = cs.cmp(tid, cs.c2, 32);
+        cs.br(1); // 0
+        cs.br(2); // 1 (outer header)
+        cs.br_cond(c0, 3, 5); // 2 (inner header -> body or direct outer exit 5!)
+        cs.br_cond(c1, 2, 4); // 3 (inner latch or local exit 4)
+        cs.br_cond(c2, 1, 5); // 4 (outer latch or outer exit 5)
+        cs.ret_void(); // 5
+
+        let spv = compile_dxil_to_spirv(&cs.finish_dxbc(), ShaderStage::Compute, None)
+            .expect("2-level mixed local + outer break");
+        assert_structured_spirv_invariants("loop_2lvl_break", &spv);
+    }
+
+    // 2. 3-level nested loop: innermost (3) breaks straight to outermost exit (5).
+    {
+        let mut cs = SynthCs::new(6);
+        let tid = cs.thread_id();
+        let c0 = cs.cmp(tid, cs.c0, 32);
+        let c1 = cs.cmp(tid, cs.c1, 32);
+        cs.br(1); // 0
+        cs.br(2); // 1 (outermost)
+        cs.br(3); // 2 (middle)
+        cs.br_cond(c0, 4, 5); // 3 (innermost -> body or straight to outermost exit 5!)
+        cs.br_cond(c1, 3, 2); // 4 (inner or middle latch)
+        cs.ret_void(); // 5
+
+        let spv = compile_dxil_to_spirv(&cs.finish_dxbc(), ShaderStage::Compute, None)
+            .expect("3-level direct outer break");
+        assert_structured_spirv_invariants("loop_3lvl_break", &spv);
+    }
+}
+
+#[test]
+fn loop_nested_break_with_switch() {
+    // Switch inside inner loop targeting inner body(3), outer continue(4), and outer exit(5).
+    let mut cs = SynthCs::new(6);
+    let tid = cs.thread_id();
+    let c0 = cs.cmp(tid, cs.c0, 32);
+    cs.br(1); // 0
+    cs.br(2); // 1 (outer)
+    cs.switch(cs.ty_i32, tid, 3, &[(cs.c0, 4), (cs.c1, 5)]); // 2 (inner header switch)
+    cs.br(2); // 3 (inner continue)
+    cs.br_cond(c0, 1, 5); // 4 (outer continue or exit)
+    cs.ret_void(); // 5 (outer exit)
+
+    let spv = compile_dxil_to_spirv(&cs.finish_dxbc(), ShaderStage::Compute, None)
+        .expect("switch inside nested loop multi-level break");
+    assert_structured_spirv_invariants("loop_nested_switch_break", &spv);
+}
+
+#[test]
+fn loop_rejects_irreducible_and_complex_non_dominated_exit() {
+    // 1. Irreducible 2-entry loop stays fail-closed.
+    {
+        let mut cs = SynthCs::new(4);
+        let tid = cs.thread_id();
+        let c = cs.cmp(tid, cs.c0, 32);
+        cs.br_cond(c, 1, 2);
+        cs.br_cond(c, 2, 3);
+        cs.br_cond(c, 1, 3);
+        cs.ret_void();
+        assert!(matches!(
+            compile_dxil_to_spirv(&cs.finish_dxbc(), ShaderStage::Compute, None),
+            Err(ShaderBridgeError::UnsupportedDxil(
+                "irreducible control flow in DXIL"
+            ))
+        ));
+    }
+
+    // 2. Non-dominated non-leaf exit (cannot be cloned) fails closed.
+    {
+        let mut cs = SynthCs::new(6);
+        let tid = cs.thread_id();
+        let c = cs.cmp(tid, cs.c0, 32);
+        cs.br_cond(c, 1, 3); // 0 -> {1, 3}
+        cs.br_cond(c, 2, 3); // 1 -> {2, 3}
+        cs.br_cond(c, 1, 4); // 2 -> {1, 4}
+        cs.br_cond(c, 5, 5); // 3: non-leaf (BrCond)
+        cs.ret_void(); // 4
+        cs.ret_void(); // 5
+        assert!(matches!(
+            compile_dxil_to_spirv(&cs.finish_dxbc(), ShaderStage::Compute, None),
+            Err(ShaderBridgeError::UnsupportedDxil(
+                "loop without structured exit in DXIL"
+            ))
+        ));
+    }
+
+    // 3. Over-cap loop exits (> MAX_LOOP_EXITS = 64) fails closed.
+    {
+        let n_exits: u64 = 65;
+        let num_blocks = 1 + n_exits + n_exits;
+        let mut cs = SynthCs::new(num_blocks);
+        let tid = cs.thread_id();
+        let c = cs.cmp(tid, cs.c0, 32);
+        cs.br(1); // 0 -> 1
+        for i in 0..n_exits {
+            let hdr = 1 + i;
+            let exit_bb = 1 + n_exits + i;
+            let next_hdr = if i + 1 < n_exits { 1 + i + 1 } else { 1 };
+            cs.br_cond(c, next_hdr, exit_bb);
+            let _ = hdr;
+        }
+        for _ in 0..n_exits {
+            cs.ret_void();
+        }
+        assert!(matches!(
+            compile_dxil_to_spirv(&cs.finish_dxbc(), ShaderStage::Compute, None),
+            Err(ShaderBridgeError::UnsupportedDxil(
+                "loop without structured exit in DXIL"
+            ))
+        ));
+    }
+}
+
+/// Shared Vulkan 1.3 compute E2E runner (8 lanes, 1 RW UAV at `u0`, zero validation errors).
+fn run_vk_uav8_e2e(name: &str, cs_dxbc: &[u8], expected: [u32; 8]) {
+    use std::ffi::c_void;
+    use std::sync::Arc;
+
+    use gantry_host::context::{Context, validation_errors};
+    use gantry_host::vkhost::VkHost;
+    use gantry_host_api::HostGpu;
+    use nyxia_d3d12::com::{
+        IID_ID3D12COMMAND_ALLOCATOR, IID_ID3D12COMMAND_QUEUE, IID_ID3D12FENCE,
+        IID_ID3D12GRAPHICS_COMMAND_LIST, IID_ID3D12PIPELINE_STATE, IID_ID3D12RESOURCE,
+        IID_ID3D12ROOT_SIGNATURE, IUnknownVtbl, S_OK,
+    };
+    use nyxia_d3d12::create_device;
+    use nyxia_d3d12::root_sig::{NyrsRootSignature, RootParamMeta};
+    use nyxia_d3d12::types::{
+        D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_QUEUE_DESC,
+        D3D12_COMPUTE_PIPELINE_STATE_DESC, D3D12_FENCE_FLAG_NONE, D3D12_HEAP_FLAG_NONE,
+        D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_TYPE_READBACK,
+        D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_DESC,
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST,
+        D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        D3D12_SHADER_BYTECODE,
+    };
+
+    unsafe fn com_release(ptr: *mut c_void) {
+        let vt = unsafe { &*(*(ptr as *const *const IUnknownVtbl)) };
+        unsafe { (vt.release)(ptr) };
+    }
+
+    let nyrs_meta = NyrsRootSignature {
+        parameters: vec![RootParamMeta::Uav {
+            shader_register: 0,
+            register_space: 0,
+        }],
+        static_samplers: Vec::new(),
+    };
+    let spv = compile_dxil_to_spirv(cs_dxbc, ShaderStage::Compute, Some(&nyrs_meta))
+        .unwrap_or_else(|e| panic!("compile {name}: {e:?}"));
+    let blocks = assert_structured_spirv_invariants(name, &spv);
+    assert!(
+        blocks.iter().all(|b| b.terminator != OP_UNREACHABLE),
+        "{name}: E2E shader must not emit OpUnreachable blocks"
+    );
+
+    let baseline = validation_errors();
+    let ctx = Context::new(true, None, None).expect("Vulkan context with validation");
+    let host: Arc<dyn HostGpu> = Arc::new(VkHost::new(ctx).expect("VkHost"));
+    let adapter_name = host.adapter_info().name.clone();
+    let dev = create_device(Arc::clone(&host));
+
+    const LANES: usize = 8;
+    const UAV_BYTES: u64 = (LANES * 4) as u64;
+
+    unsafe {
+        let dvt = &*dev.vtbl;
+        let dp = dev.as_void_ptr();
+
+        let mut queue_ptr: *mut c_void = std::ptr::null_mut();
+        let qdesc = D3D12_COMMAND_QUEUE_DESC {
+            ty: D3D12_COMMAND_LIST_TYPE_COMPUTE,
+            ..Default::default()
+        };
+        assert_eq!(
+            (dvt.create_command_queue)(dp, &qdesc, &IID_ID3D12COMMAND_QUEUE, &mut queue_ptr),
+            S_OK
+        );
+        let mut alloc_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_command_allocator)(
+                dp,
+                D3D12_COMMAND_LIST_TYPE_COMPUTE,
+                &IID_ID3D12COMMAND_ALLOCATOR,
+                &mut alloc_ptr
+            ),
+            S_OK
+        );
+        let mut cl_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_command_list)(
+                dp,
+                0,
+                D3D12_COMMAND_LIST_TYPE_COMPUTE,
+                alloc_ptr,
+                std::ptr::null_mut(),
+                &IID_ID3D12GRAPHICS_COMMAND_LIST,
+                &mut cl_ptr
+            ),
+            S_OK
+        );
+        let mut fence_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_fence)(
+                dp,
+                0,
+                D3D12_FENCE_FLAG_NONE,
+                &IID_ID3D12FENCE,
+                &mut fence_ptr
+            ),
+            S_OK
+        );
+
+        let default_hp = D3D12_HEAP_PROPERTIES {
+            ty: D3D12_HEAP_TYPE_DEFAULT,
+            ..Default::default()
+        };
+        let readback_hp = D3D12_HEAP_PROPERTIES {
+            ty: D3D12_HEAP_TYPE_READBACK,
+            ..Default::default()
+        };
+        let mut uav_ptr: *mut c_void = std::ptr::null_mut();
+        let mut readback_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_committed_resource)(
+                dp,
+                &default_hp,
+                D3D12_HEAP_FLAG_NONE,
+                &D3D12_RESOURCE_DESC::buffer(UAV_BYTES, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                std::ptr::null(),
+                &IID_ID3D12RESOURCE,
+                &mut uav_ptr
+            ),
+            S_OK
+        );
+        assert_eq!(
+            (dvt.create_committed_resource)(
+                dp,
+                &readback_hp,
+                D3D12_HEAP_FLAG_NONE,
+                &D3D12_RESOURCE_DESC::buffer(UAV_BYTES, 0),
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                std::ptr::null(),
+                &IID_ID3D12RESOURCE,
+                &mut readback_ptr
+            ),
+            S_OK
+        );
+
+        let uav_vt = &*(*(uav_ptr as *const nyxia_d3d12::resource::ID3D12Resource)).vtbl;
+        let uav_va = (uav_vt.get_gpu_virtual_address)(uav_ptr);
+
+        let nyrs = nyrs_meta.encode();
+        let mut rs_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_root_signature)(
+                dp,
+                0,
+                nyrs.as_ptr() as *const c_void,
+                nyrs.len(),
+                &IID_ID3D12ROOT_SIGNATURE,
+                &mut rs_ptr
+            ),
+            S_OK
+        );
+
+        let pso_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            root_signature: rs_ptr,
+            cs: D3D12_SHADER_BYTECODE {
+                shader_bytecode: cs_dxbc.as_ptr() as *const c_void,
+                byte_length: cs_dxbc.len(),
+            },
+            node_mask: 0,
+            cached_pso: std::ptr::null(),
+            cached_pso_size: 0,
+            flags: 0,
+        };
+        let mut pso_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_compute_pipeline_state)(
+                dp,
+                &pso_desc,
+                &IID_ID3D12PIPELINE_STATE,
+                &mut pso_ptr
+            ),
+            S_OK
+        );
+
+        let cl_vt = &*(*(cl_ptr as *const nyxia_d3d12::cmdlist::ID3D12GraphicsCommandList)).vtbl;
+        (cl_vt.set_pipeline_state)(cl_ptr, pso_ptr);
+        (cl_vt.set_compute_root_signature)(cl_ptr, rs_ptr);
+        (cl_vt.set_compute_root_unordered_access_view)(cl_ptr, 0, uav_va);
+        (cl_vt.dispatch)(cl_ptr, LANES as u32, 1, 1);
+
+        let b_readback = [D3D12_RESOURCE_BARRIER::transition(
+            uav_ptr,
+            D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_COPY_SOURCE,
+        )];
+        (cl_vt.resource_barrier)(cl_ptr, 1, b_readback.as_ptr());
+        (cl_vt.copy_buffer_region)(cl_ptr, readback_ptr, 0, uav_ptr, 0, UAV_BYTES);
+        assert_eq!((cl_vt.close)(cl_ptr), S_OK);
+
+        let q_vt = &*(*(queue_ptr as *const nyxia_d3d12::queue::ID3D12CommandQueue)).vtbl;
+        let lists = [cl_ptr];
+        (q_vt.execute_command_lists)(queue_ptr, 1, lists.as_ptr());
+        assert_eq!((q_vt.signal)(queue_ptr, fence_ptr, 1), S_OK);
+        let f_vt = &*(*(fence_ptr as *const nyxia_d3d12::fence::ID3D12Fence)).vtbl;
+        assert_eq!(
+            (f_vt.set_event_on_completion)(fence_ptr, 1, std::ptr::null_mut()),
+            S_OK
+        );
+
+        let rb_vt = &*(*(readback_ptr as *const nyxia_d3d12::resource::ID3D12Resource)).vtbl;
+        let mut rb_map: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (rb_vt.map)(readback_ptr, 0, std::ptr::null(), &mut rb_map),
+            S_OK
+        );
+        let mut got = [0u32; LANES];
+        std::ptr::copy_nonoverlapping(
+            rb_map as *const u8,
+            got.as_mut_ptr() as *mut u8,
+            UAV_BYTES as usize,
+        );
+        (rb_vt.unmap)(readback_ptr, 0, std::ptr::null());
+
+        assert_eq!(got, expected, "readback mismatch for {name}");
+
+        com_release(pso_ptr);
+        com_release(rs_ptr);
+        com_release(readback_ptr);
+        com_release(uav_ptr);
+        com_release(fence_ptr);
+        com_release(cl_ptr);
+        com_release(alloc_ptr);
+        com_release(queue_ptr);
+    }
+
+    drop(dev);
+    drop(host);
+    let errs = validation_errors().saturating_sub(baseline);
+    println!("{name} PASS: adapter={adapter_name} | validation_errors={errs}");
+    assert_eq!(errs, 0, "expected 0 Vulkan validation errors, got {errs}");
+}
+
+/// Build an SM 6.0 compute shader with `u0` RawBuffer UAV and 8-lane `switch` + fallthrough.
+fn build_switch_and_fallthrough_vk_dxbc() -> Vec<u8> {
+    let mut bw = BitWriter::new();
+    bw.enter_subblock(8, 4);
+    bw.enter_subblock(17, 4);
+    bw.unabbrev(2, &[]); // 0: void
+    bw.unabbrev(7, &[32]); // 1: i32
+    bw.unabbrev(7, &[8]); // 2: i8
+    bw.unabbrev(7, &[1]); // 3: i1
+    let ty_handle = 4;
+    bw.unabbrev(18, &[1, 0]);
+    bw.unabbrev(21, &[0, 0]); // 5: void()
+    bw.unabbrev(21, &[0, 1, 1, 1]); // 6: tid
+    bw.unabbrev(21, &[0, 4, 1, 2, 1, 1, 3]); // 7: createHandle
+    bw.unabbrev(21, &[0, 0, 1, 4, 1, 1, 1, 1, 1, 1, 1, 2]); // 8: rawBufferStore.i32
+    bw.end_block();
+
+    bw.unabbrev(8, &[5, 0, 0, 0]); // 0: main
+    bw.unabbrev(8, &[6, 0, 1, 0]); // 1: tid
+    bw.unabbrev(8, &[7, 0, 1, 0]); // 2: createHandle
+    bw.unabbrev(8, &[8, 0, 1, 0]); // 3: rawBufferStore
+
+    bw.enter_subblock(11, 4);
+    let mut nc = 4u64;
+    let mut push_c = |bw: &mut BitWriter, v: i64| -> u64 {
+        let id = nc;
+        nc += 1;
+        bw.unabbrev(4, &[encode_sign_rotated(v)]);
+        id
+    };
+    bw.unabbrev(1, &[1]);
+    let c0 = push_c(&mut bw, 0);
+    let c1 = push_c(&mut bw, 1);
+    let c2 = push_c(&mut bw, 2);
+    let c3 = push_c(&mut bw, 3);
+    let c4 = push_c(&mut bw, 4);
+    let c5 = push_c(&mut bw, 5);
+    let c6 = push_c(&mut bw, 6);
+    let c10 = push_c(&mut bw, 10);
+    let c11 = push_c(&mut bw, 11);
+    let c20 = push_c(&mut bw, 20);
+    let c30 = push_c(&mut bw, 30);
+    let c40 = push_c(&mut bw, 40);
+    let c99 = push_c(&mut bw, 99);
+    let c_op_ch = push_c(&mut bw, 57);
+    let c_op_tid = push_c(&mut bw, 93);
+    let c_op_st = push_c(&mut bw, 140);
+    bw.unabbrev(1, &[2]);
+    let c_i8_uav = push_c(&mut bw, 1);
+    let c_i8_mask = push_c(&mut bw, 1);
+    bw.unabbrev(1, &[3]);
+    let c_i1_false = push_c(&mut bw, 0);
+    drop(push_c);
+    bw.unabbrev(1, &[1]);
+    let c_undef = nc;
+    nc += 1;
+    bw.unabbrev(3, &[]);
+    bw.end_block();
+
+    bw.enter_subblock(14, 4);
+    bw.unabbrev_str(1, &[0], "main");
+    bw.unabbrev_str(1, &[1], "dx.op.threadId.i32");
+    bw.unabbrev_str(1, &[2], "dx.op.createHandle");
+    bw.unabbrev_str(1, &[3], "dx.op.rawBufferStore.i32");
+    bw.end_block();
+
+    bw.enter_subblock(15, 4);
+    bw.unabbrev_str(1, &[], "u0");
+    bw.unabbrev(2, &[1, c0]);
+    bw.unabbrev(2, &[1, c1]);
+    bw.unabbrev(2, &[1, c4]);
+    bw.unabbrev(2, &[1, c10]);
+    bw.unabbrev(2, &[1, c11]);
+    bw.unabbrev(3, &[2, 0, 1, 2, 2, 3, 6]);
+    bw.unabbrev(3, &[7]);
+    bw.unabbrev(3, &[0, 8, 0, 0]);
+    bw.unabbrev(3, &[3, 3, 3]);
+    bw.unabbrev(3, &[4, 10]);
+    bw.unabbrev(3, &[0, 0, 0, 0, 11]);
+    bw.unabbrev_str(4, &[], "dx.resources");
+    bw.unabbrev(10, &[8]);
+    bw.unabbrev_str(4, &[], "dx.entryPoints");
+    bw.unabbrev(10, &[11]);
+    bw.end_block();
+
+    // 7 blocks:
+    //   0: switch(tid):
+    //        0       -> 1 (unique: +10) -> 6
+    //        1, 2    -> 2 (dup target: +20) -> 6
+    //        3       -> 3 (linear fallthrough -> 4!)
+    //        4       -> 4 (phi(tid, 3) + 30) -> 6
+    //        5       -> 5 (cond fallthrough: if odd -> 4 else -> 6 with 40)
+    //        6       -> 4 (cond target sharing 4!)
+    //        default -> 6 (99)
+    // Wait: let's make lane 5 conditional fallthrough to 4, lane 6 non-fallthrough, lane 7 default!
+    // Actually:
+    //   case 0 -> 1: 10 -> 6
+    //   case 1, 2 -> 2: 20 -> 6
+    //   case 3 -> 3: v3 = 30 -> falls through to 4!
+    //   case 4 -> 4: p4 = phi [0: 11, 3: v3, 5: 40]; out = p4 + 1 -> 6
+    //   case 5, 6 -> 5: if (tid == 5) -> 4 else -> 6 (with 40)
+    //   default -> 6 (99)
+    // Expected:
+    //   lane 0: 10
+    //   lane 1: 20
+    //   lane 2: 20
+    //   lane 3: 30 + 1 = 31
+    //   lane 4: 11 + 1 = 12
+    //   lane 5: 40 + 1 = 41
+    //   lane 6: 40
+    //   lane 7: 99
+    bw.enter_subblock(12, 4);
+    bw.unabbrev(1, &[7]);
+    let mut nv = nc;
+    let rel = |t: u64, c: u64| c - t;
+
+    let tid = nv;
+    bw.unabbrev(34, &[0, 0, rel(1, nv), rel(c_op_tid, nv), rel(c0, nv)]);
+    nv += 1;
+    let h_uav = nv;
+    bw.unabbrev(
+        34,
+        &[
+            0,
+            0,
+            rel(2, nv),
+            rel(c_op_ch, nv),
+            rel(c_i8_uav, nv),
+            rel(c0, nv),
+            rel(c0, nv),
+            rel(c_i1_false, nv),
+        ],
+    );
+    nv += 1;
+    emit_switch_rec(
+        &mut bw,
+        nv,
+        1,
+        tid,
+        6,
+        &[
+            (c0, 1),
+            (c1, 2),
+            (c2, 2),
+            (c3, 3),
+            (c4, 4),
+            (c5, 5),
+            (c6, 5),
+        ],
+    );
+
+    // BB 1: unique case 0 -> 10
+    bw.unabbrev(11, &[6]);
+    // BB 2: dup case 1,2 -> 20
+    bw.unabbrev(11, &[6]);
+    // BB 3: linear fallthrough -> 4 (supplies c30)
+    bw.unabbrev(11, &[4]);
+    // BB 5: wait — blocks are emitted sequentially: BB 3 -> BB 4 -> BB 5 -> BB 6!
+    // Emit BB 4 first:
+    //   p4 = phi [0: c11, 3: c30, 5: c40]
+    //   v4 = p4 + 1
+    //   br 6
+    let p4 = nv;
+    bw.phi(1, nv, &[(c11, 0), (c30, 3), (c40, 5)]);
+    nv += 1;
+    let v4 = nv;
+    bw.unabbrev(2, &[rel(p4, nv), rel(c1, nv), 0]);
+    nv += 1;
+    bw.unabbrev(11, &[6]);
+
+    // BB 5: if tid == 5 -> 4 else -> 6 (with c40)
+    let is_5 = nv;
+    bw.unabbrev(28, &[rel(tid, nv), rel(c5, nv), 32]);
+    nv += 1;
+    bw.unabbrev(11, &[4, 6, rel(is_5, nv)]);
+
+    // BB 6: merge + rawBufferStore(h_uav, tid * 4, 0, res, ...)
+    let res = nv;
+    bw.phi(1, nv, &[(c99, 0), (c10, 1), (c20, 2), (v4, 4), (c40, 5)]);
+    nv += 1;
+    let off = nv;
+    bw.unabbrev(2, &[rel(tid, nv), rel(c2, nv), 7]); // tid << 2
+    nv += 1;
+    bw.unabbrev(
+        34,
+        &[
+            0,
+            0,
+            rel(3, nv),
+            rel(c_op_st, nv),
+            rel(h_uav, nv),
+            rel(off, nv),
+            rel(c0, nv),
+            rel(res, nv),
+            rel(c_undef, nv),
+            rel(c_undef, nv),
+            rel(c_undef, nv),
+            rel(c_i8_mask, nv),
+        ],
+    );
+    let _ = ty_handle;
+    bw.unabbrev(10, &[]);
+    bw.end_block();
+    bw.end_block();
+    build_dxbc_container(&[(b"DXIL", &build_dxil_chunk(5, 6, 0, &bw.finish()))])
+}
+
+#[test]
+#[ignore = "requires Vulkan 1.3 ICD"]
+fn cfg_switch_and_fallthrough_vk_e2e() {
+    let dxbc = build_switch_and_fallthrough_vk_dxbc();
+    run_vk_uav8_e2e(
+        "cfg_switch_and_fallthrough_vk_e2e",
+        &dxbc,
+        [10, 20, 20, 31, 12, 41, 40, 99],
+    );
+}
+
+/// Build an SM 6.0 compute shader exercising a 3-exit loop (early return with
+/// non-dominating inner-loop OpPhi, mid-loop break into post-loop add, normal
+/// completion) plus a nested inner loop performing a direct multi-level break.
+fn build_multi_exit_nested_loop_vk_dxbc() -> Vec<u8> {
+    let mut bw = BitWriter::new();
+    bw.enter_subblock(8, 4);
+    bw.enter_subblock(17, 4);
+    bw.unabbrev(2, &[]); // 0: void
+    bw.unabbrev(7, &[32]); // 1: i32
+    bw.unabbrev(7, &[8]); // 2: i8
+    bw.unabbrev(7, &[1]); // 3: i1
+    bw.unabbrev(18, &[1, 0]); // 4: handle
+    bw.unabbrev(21, &[0, 0]); // 5: void()
+    bw.unabbrev(21, &[0, 1, 1, 1]); // 6: tid
+    bw.unabbrev(21, &[0, 4, 1, 2, 1, 1, 3]); // 7: createHandle
+    bw.unabbrev(21, &[0, 0, 1, 4, 1, 1, 1, 1, 1, 1, 1, 2]); // 8: rawBufferStore.i32
+    bw.end_block();
+
+    bw.unabbrev(8, &[5, 0, 0, 0]);
+    bw.unabbrev(8, &[6, 0, 1, 0]);
+    bw.unabbrev(8, &[7, 0, 1, 0]);
+    bw.unabbrev(8, &[8, 0, 1, 0]);
+
+    bw.enter_subblock(11, 4);
+    let mut nc = 4u64;
+    let mut push_c = |bw: &mut BitWriter, v: i64| -> u64 {
+        let id = nc;
+        nc += 1;
+        bw.unabbrev(4, &[encode_sign_rotated(v)]);
+        id
+    };
+    bw.unabbrev(1, &[1]);
+    let c0 = push_c(&mut bw, 0);
+    let c1 = push_c(&mut bw, 1);
+    let c2 = push_c(&mut bw, 2);
+    let c3 = push_c(&mut bw, 3);
+    let c4 = push_c(&mut bw, 4);
+    let c5 = push_c(&mut bw, 5);
+    let c6 = push_c(&mut bw, 6);
+    let c10 = push_c(&mut bw, 10);
+    let c11 = push_c(&mut bw, 11);
+    let c100 = push_c(&mut bw, 100);
+    let c200 = push_c(&mut bw, 200);
+    let c300 = push_c(&mut bw, 300);
+    let c400 = push_c(&mut bw, 400);
+    let c_op_ch = push_c(&mut bw, 57);
+    let c_op_tid = push_c(&mut bw, 93);
+    let c_op_st = push_c(&mut bw, 140);
+    bw.unabbrev(1, &[2]);
+    let c_i8_uav = push_c(&mut bw, 1);
+    let c_i8_mask = push_c(&mut bw, 1);
+    bw.unabbrev(1, &[3]);
+    let c_i1_false = push_c(&mut bw, 0);
+    drop(push_c);
+    bw.unabbrev(1, &[1]);
+    let c_undef = nc;
+    nc += 1;
+    bw.unabbrev(3, &[]);
+    bw.end_block();
+
+    bw.enter_subblock(14, 4);
+    bw.unabbrev_str(1, &[0], "main");
+    bw.unabbrev_str(1, &[1], "dx.op.threadId.i32");
+    bw.unabbrev_str(1, &[2], "dx.op.createHandle");
+    bw.unabbrev_str(1, &[3], "dx.op.rawBufferStore.i32");
+    bw.end_block();
+
+    bw.enter_subblock(15, 4);
+    bw.unabbrev_str(1, &[], "u0");
+    bw.unabbrev(2, &[1, c0]);
+    bw.unabbrev(2, &[1, c1]);
+    bw.unabbrev(2, &[1, c4]);
+    bw.unabbrev(2, &[1, c10]);
+    bw.unabbrev(2, &[1, c11]);
+    bw.unabbrev(3, &[2, 0, 1, 2, 2, 3, 6]);
+    bw.unabbrev(3, &[7]);
+    bw.unabbrev(3, &[0, 8, 0, 0]);
+    bw.unabbrev(3, &[3, 3, 3]);
+    bw.unabbrev(3, &[4, 10]);
+    bw.unabbrev(3, &[0, 0, 0, 0, 11]);
+    bw.unabbrev_str(4, &[], "dx.resources");
+    bw.unabbrev(10, &[8]);
+    bw.unabbrev_str(4, &[], "dx.entryPoints");
+    bw.unabbrev(10, &[11]);
+    bw.end_block();
+
+    // CFG (10 blocks):
+    //   0: tid, h_uav, off; if tid < 5 -> 1 (3-exit loop) else -> 7 (nested multilevel break)
+    //   1 (outer 3-exit loop): i = phi [0: 0, 3: i_next]; acc = phi [0: 0, 3: acc_next]
+    //      if tid == 0 -> 4 (exit 0: store 100+tid; ret)
+    //      else -> 2
+    //   2: inner_v = tid * 2 + i; if tid == 1 && i == 1 -> 5 (exit 1: store 200+inner_v; ret)
+    //      else -> 3
+    //   3: i_next = i + 1; acc_next = acc + inner_v; if i_next < 3 -> 1 else -> 6 (exit 2: store 300+acc_next; ret)
+    //   4: store 100; ret
+    //   5: store 200 + phi_5; ret
+    //   6: store 300 + phi_6; ret
+    //   7 (outer loop): k = phi [0: 0, 9: k1]; if k >= 3 -> 9b? Let's keep 10 blocks:
+    //      0 -> {1, 7}
+    //      1 -> {2, 4}   (exit 0: tid == 0 -> 100)
+    //      2 -> {3, 5}   (exit 1: tid == 1 -> 200 + inner_v; tid == 2 & i==1 -> 200 + inner_v)
+    //      3 -> {1, 6}   (exit 2: i_next == 3 -> 300 + acc_next)
+    //      4: store 100, ret
+    //      5: store 200 + p5, ret
+    //      6: store 300 + p6, ret
+    //      7 (outer hdr): k = phi [0: 0, 8: k1]; br 8
+    //      8 (inner hdr): if tid == 6 -> 9 (direct multi-level break to outer exit 9!) else -> 9? Wait:
+    //         need loop backedge on 8!
+    //         8: j = phi [7: 0, 8: j1]; j1 = j+1; if tid == 5 && j==1 -> 9 (multi-level break!); else if j < 2 -> 8 else -> 9
+    //   Actually cleaner: 10 blocks:
+    //      7 (outer): k = phi [0: 0, 9: k1]; br 8
+    //      8 (inner): if tid == 5 -> 10 (direct multi-level break out of 7!); else -> 9
+    //      9 (outer latch): k1 = k + 1; if k1 < tid - 4 -> 7 else -> 10
+    //     10: store 400 + k, ret!
+    // Wait: let's compute expected for all 8 lanes:
+    //   lane 0: exits at bb1 -> 100
+    //   lane 1: i=0 -> inner_v=2, exits at bb2 (if tid==1) -> 200 + 2 = 202
+    //   lane 2: i=0 (iv=4), i=1 (iv=5 -> exits bb2 if tid==2 && i==1!) -> 200 + 5 = 205
+    //   lane 3: i=0 (iv=6), i=1 (iv=7), i=2 (iv=8), acc=21 -> exits bb3 -> 321
+    //   lane 4: i=0 (iv=8), i=1 (iv=9), i=2 (iv=10), acc=27 -> exits bb3 -> 327
+    //   lane 5: outer k=0 -> inner breaks straight out to 10! -> 400 + 0 = 400
+    //   lane 6: outer k=0 (k1=1 < 2 -> loop!), k=1 (k1=2 >= 2 -> exit!) -> 400 + 2 = 402
+    //   lane 7: outer k=0 (1<3), k=1 (2<3), k=2 (3>=3 -> exit!) -> 400 + 3 = 403
+    bw.enter_subblock(12, 4);
+    bw.unabbrev(1, &[13]);
+    let mut nv = nc;
+    let rel = |t: u64, c: u64| c - t;
+
+    let emit_store = |bw: &mut BitWriter, nv: &mut u64, h: u64, off: u64, val: u64| {
+        bw.unabbrev(
+            34,
+            &[
+                0,
+                0,
+                rel(3, *nv),
+                rel(c_op_st, *nv),
+                rel(h, *nv),
+                rel(off, *nv),
+                rel(c0, *nv),
+                rel(val, *nv),
+                rel(c_undef, *nv),
+                rel(c_undef, *nv),
+                rel(c_undef, *nv),
+                rel(c_i8_mask, *nv),
+            ],
+        );
+        // void call does not increment nv
+    };
+
+    // BB 0
+    let tid = nv;
+    bw.unabbrev(34, &[0, 0, rel(1, nv), rel(c_op_tid, nv), rel(c0, nv)]);
+    nv += 1;
+    let h_uav = nv;
+    bw.unabbrev(
+        34,
+        &[
+            0,
+            0,
+            rel(2, nv),
+            rel(c_op_ch, nv),
+            rel(c_i8_uav, nv),
+            rel(c0, nv),
+            rel(c0, nv),
+            rel(c_i1_false, nv),
+        ],
+    );
+    nv += 1;
+    let off = nv;
+    bw.unabbrev(2, &[rel(tid, nv), rel(c2, nv), 7]); // tid << 2
+    nv += 1;
+    let lt5 = nv;
+    bw.unabbrev(28, &[rel(tid, nv), rel(c5, nv), 36]); // ult 5
+    nv += 1;
+    bw.unabbrev(11, &[1, 7, rel(lt5, nv)]);
+
+    // BB 1: loop hdr (3-exit loop)
+    let i_phi = nv;
+    //   bb1: i_phi, acc_phi, is0 (3 IDs)
+    //   bb2: tid2, iv, is1, is2, i_is1, t2_i1, ex1 (7 IDs)
+    //   bb3: i_next (+10), acc_next (+11)
+    let i_next_id = i_phi + 10;
+    let acc_next_id = i_phi + 11;
+    bw.phi(1, nv, &[(c0, 0), (i_next_id, 3)]);
+    nv += 1;
+    let acc_phi = nv;
+    bw.phi(1, nv, &[(c0, 0), (acc_next_id, 3)]);
+    nv += 1;
+    let is0 = nv;
+    bw.unabbrev(28, &[rel(tid, nv), rel(c0, nv), 32]);
+    nv += 1;
+    bw.unabbrev(11, &[4, 2, rel(is0, nv)]);
+
+    // BB 2
+    let tid2 = nv;
+    bw.unabbrev(2, &[rel(tid, nv), rel(c1, nv), 7]); // tid * 2
+    nv += 1;
+    let iv = nv;
+    bw.unabbrev(2, &[rel(tid2, nv), rel(i_phi, nv), 0]); // tid*2 + i
+    nv += 1;
+    let is1 = nv;
+    bw.unabbrev(28, &[rel(tid, nv), rel(c1, nv), 32]);
+    nv += 1;
+    let is2 = nv;
+    bw.unabbrev(28, &[rel(tid, nv), rel(c2, nv), 32]);
+    nv += 1;
+    let i_is1 = nv;
+    bw.unabbrev(28, &[rel(i_phi, nv), rel(c1, nv), 32]);
+    nv += 1;
+    let t2_i1 = nv;
+    bw.unabbrev(2, &[rel(is2, nv), rel(i_is1, nv), 10]); // AND
+    nv += 1;
+    let ex1 = nv;
+    bw.unabbrev(2, &[rel(is1, nv), rel(t2_i1, nv), 11]); // OR
+    nv += 1;
+    bw.unabbrev(11, &[5, 3, rel(ex1, nv)]);
+
+    // BB 3
+    let i_next = nv;
+    assert_eq!(i_next, i_next_id);
+    bw.unabbrev(2, &[rel(i_phi, nv), rel(c1, nv), 0]);
+    nv += 1;
+    let acc_next = nv;
+    assert_eq!(acc_next, acc_next_id);
+    bw.unabbrev(2, &[rel(acc_phi, nv), rel(iv, nv), 0]);
+    nv += 1;
+    let i_lt3 = nv;
+    bw.unabbrev(28, &[rel(i_next, nv), rel(c3, nv), 36]);
+    nv += 1;
+    bw.unabbrev(11, &[1, 6, rel(i_lt3, nv)]);
+
+    // BB 4 (exit 0: lane 0 -> 100)
+    emit_store(&mut bw, &mut nv, h_uav, off, c100);
+    bw.unabbrev(11, &[12]);
+
+    // BB 5 (exit 1: lane 1 -> 202, lane 2 -> 205)
+    let p5 = nv;
+    bw.phi(1, nv, &[(iv, 2)]);
+    nv += 1;
+    let v5 = nv;
+    bw.unabbrev(2, &[rel(p5, nv), rel(c200, nv), 0]);
+    nv += 1;
+    emit_store(&mut bw, &mut nv, h_uav, off, v5);
+    bw.unabbrev(11, &[12]);
+
+    // BB 6 (exit 2: lane 3 -> 321, lane 4 -> 327)
+    let p6 = nv;
+    bw.phi(1, nv, &[(acc_next, 3)]);
+    nv += 1;
+    let v6 = nv;
+    bw.unabbrev(2, &[rel(p6, nv), rel(c300, nv), 0]);
+    nv += 1;
+    emit_store(&mut bw, &mut nv, h_uav, off, v6);
+    bw.unabbrev(11, &[12]);
+
+    // BB 7 (outer loop hdr for lanes 5..7)
+    //   bb7: k_phi, br 8
+    //   bb8 (inner loop hdr): j_phi, is5, br_cond (lane 5 -> direct multi-level break to 11!)
+    //   bb9 (inner latch): j1, j_lt2, br_cond -> 8 | 10
+    //   bb10 (outer latch): k1, lim, k_lt, br_cond -> 7 | 11
+    let k_phi = nv;
+    let k1_id = k_phi + 5; // bb8: j_phi, is5; bb9: j1, j_lt2; bb10: k1
+    bw.phi(1, nv, &[(c0, 0), (k1_id, 10)]);
+    nv += 1;
+    bw.unabbrev(11, &[8]);
+
+    // BB 8 (inner loop hdr: genuine nested inner loop with direct outer exit to 11 on lane 5)
+    let j_phi = nv;
+    let j1_id = j_phi + 2; // bb8: is5; bb9: j1
+    bw.phi(1, nv, &[(c0, 7), (j1_id, 9)]);
+    nv += 1;
+    let is5 = nv;
+    bw.unabbrev(28, &[rel(tid, nv), rel(c5, nv), 32]);
+    nv += 1;
+    bw.unabbrev(11, &[11, 9, rel(is5, nv)]);
+
+    // BB 9 (inner loop body/latch: run 2 inner iterations, then exit to outer latch 10)
+    let j1 = nv;
+    assert_eq!(j1, j1_id);
+    bw.unabbrev(2, &[rel(j_phi, nv), rel(c1, nv), 0]);
+    nv += 1;
+    let j_lt2 = nv;
+    bw.unabbrev(28, &[rel(j1, nv), rel(c2, nv), 36]);
+    nv += 1;
+    bw.unabbrev(11, &[8, 10, rel(j_lt2, nv)]);
+
+    // BB 10 (outer latch: k1 = k + 1; if k1 < tid - 4 -> 7 else -> 11)
+    let k1 = nv;
+    assert_eq!(k1, k1_id);
+    bw.unabbrev(2, &[rel(k_phi, nv), rel(c1, nv), 0]);
+    nv += 1;
+    let lim = nv;
+    bw.unabbrev(2, &[rel(tid, nv), rel(c4, nv), 1]); // tid - 4
+    nv += 1;
+    let k_lt = nv;
+    bw.unabbrev(28, &[rel(k1, nv), rel(lim, nv), 36]);
+    nv += 1;
+    bw.unabbrev(11, &[7, 11, rel(k_lt, nv)]);
+
+    // BB 11 (outer exit: 400 + k)
+    let p11 = nv;
+    bw.phi(1, nv, &[(k_phi, 8), (k1, 10)]);
+    nv += 1;
+    let v11 = nv;
+    bw.unabbrev(2, &[rel(p11, nv), rel(c400, nv), 0]);
+    nv += 1;
+    emit_store(&mut bw, &mut nv, h_uav, off, v11);
+    bw.unabbrev(11, &[12]);
+
+    // BB 12 (shared exit)
+    bw.unabbrev(10, &[]);
+
+    let _ = c6;
+    bw.end_block();
+    bw.end_block();
+    build_dxbc_container(&[(b"DXIL", &build_dxil_chunk(5, 6, 0, &bw.finish()))])
+}
+
+#[test]
+#[ignore = "requires Vulkan 1.3 ICD"]
+fn cfg_multi_exit_nested_loop_vk_e2e() {
+    let dxbc = build_multi_exit_nested_loop_vk_dxbc();
+    run_vk_uav8_e2e(
+        "cfg_multi_exit_nested_loop_vk_e2e",
+        &dxbc,
+        [100, 202, 205, 321, 327, 400, 402, 403],
+    );
+}
+
+fn assert_phi_predecessors_complete(name: &str, spv: &[u32]) {
+    let mut preds_by_lbl: HashMap<u32, HashSet<u32>> = HashMap::new();
+    let mut cur_lbl = 0u32;
+    for inst in parse_spv(spv) {
+        match inst.op {
+            OP_LABEL => cur_lbl = inst.ops[0],
+            OP_BRANCH => {
+                preds_by_lbl.entry(inst.ops[0]).or_default().insert(cur_lbl);
+            }
+            OP_BRANCH_CONDITIONAL => {
+                preds_by_lbl.entry(inst.ops[1]).or_default().insert(cur_lbl);
+                preds_by_lbl.entry(inst.ops[2]).or_default().insert(cur_lbl);
+            }
+            _ => {}
+        }
+    }
+    cur_lbl = 0;
+    for inst in parse_spv(spv) {
+        if inst.op == OP_LABEL {
+            cur_lbl = inst.ops[0];
+        } else if inst.op == OP_PHI {
+            let expected = preds_by_lbl.get(&cur_lbl).cloned().unwrap_or_default();
+            let got: HashSet<u32> = inst.ops[2..].chunks_exact(2).map(|p| p[1]).collect();
+            assert_eq!(
+                got, expected,
+                "{name}: OpPhi in block %{cur_lbl} has mismatched predecessors: got={got:?}, expected={expected:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn switch_case_b_target_is_loop_header_with_latch_phi() {
+    // 0 (switch_bb): switch(tid) { 0 -> 1(A), 1 -> 2(B), default -> 4(M) }
+    // 1 (A): va = tid + 2; br 2(B)
+    // 2 (B, loop hdr): p = phi [0: tid, 1: va, 3: v_latch]; br_cond (p < 8), 3(L), 4(M)
+    // 3 (L, latch in region[1]): v_latch = p + 1; br 2(B)
+    // 4 (M): ret
+    let mut cs = SynthCs::new(5);
+    let tid = cs.thread_id();
+    cs.switch(cs.ty_i32, tid, 4, &[(cs.c0, 1), (cs.c1, 2)]);
+    let va = cs.binop(tid, cs.c2, 0);
+    cs.br(2); // 1 (A -> B)
+    let p = cs.nv;
+    let v_latch_id = p + 2; // bb2: p, cmp; bb3: v_latch
+    cs.phi_i32(&[(tid, 0), (va, 1), (v_latch_id, 3)]);
+    let lt8 = cs.cmp(p, cs.c8, 36);
+    cs.br_cond(lt8, 3, 4); // 2 (B)
+    let v_latch = cs.binop(p, cs.c1, 0);
+    assert_eq!(v_latch, v_latch_id);
+    cs.br(2); // 3 (L -> B backedge)
+    cs.ret_void(); // 4 (M)
+
+    let spv = compile_dxil_to_spirv(&cs.finish_dxbc(), ShaderStage::Compute, None)
+        .expect("Case B target loop header with latch-fed phi");
+    assert_structured_spirv_invariants("switch_case_b_loop_hdr_phi", &spv);
+    assert_phi_predecessors_complete("switch_case_b_loop_hdr_phi", &spv);
+}
+
+#[test]
+fn switch_case_b_multi_exit_with_outer_loop_header_boundary() {
+    // Inner loop (2, 3) has 3 exits: 1 (outer loop header continue), 4 (E1), 5 (E2),
+    // with E1 -> E2 fallthrough AND E1 -> 1 (backedge to outer header, overlapping D_2 target).
+    let mut cs = SynthCs::new(6);
+    let tid = cs.thread_id();
+    let c1 = cs.cmp(tid, cs.c1, 32);
+    let c2 = cs.cmp(tid, cs.c2, 32);
+    cs.br(1); // 0
+    // bb1: p1 = phi [0: tid, 2: tid, 4: v4]
+    let p1 = cs.nv;
+    let v4_id = p1 + 1; // bb2: no val; bb3: no val; bb4: v4
+    cs.phi_i32(&[(tid, 0), (tid, 2), (v4_id, 4)]);
+    cs.br(2); // 1 (outer header)
+    cs.switch(cs.ty_i32, tid, 1, &[(cs.c0, 3), (cs.c1, 4), (cs.c2, 5)]); // 2 (inner header)
+    cs.br_cond(c1, 2, 4); // 3 (inner latch or E1)
+    let v4 = cs.binop(p1, cs.c1, 0);
+    assert_eq!(v4, v4_id);
+    cs.br_cond(c2, 5, 1); // 4 (E1 -> E2 or back to outer header 1!)
+    cs.ret_void(); // 5 (E2)
+
+    let spv = compile_dxil_to_spirv(&cs.finish_dxbc(), ShaderStage::Compute, None)
+        .expect("Case B multi-exit dispatch with outer loop header target/boundary");
+    assert_structured_spirv_invariants("switch_case_b_outer_hdr_boundary", &spv);
+    assert_phi_predecessors_complete("switch_case_b_outer_hdr_boundary", &spv);
+}
+
+#[test]
+fn switch_malformed_cond_rejected() {
+    // 1. Relative cond encoding 0 (points to unallocated func_next_val).
+    {
+        let dxbc = build_switch_with_constants_dxbc(32, 1, &[], |bw, ty_i32, _, _, _, _| {
+            bw.unabbrev(12, &[ty_i32, 0, 0]);
+        });
+        assert!(matches!(
+            compile_dxil_to_spirv(&dxbc, ShaderStage::Compute, None),
+            Err(ShaderBridgeError::Malformed(
+                "DXIL switch condition value out of bounds"
+            ))
+        ));
+    }
+    // 2. Relative cond encoding > func_next_val.
+    {
+        let dxbc = build_switch_with_constants_dxbc(32, 1, &[], |bw, ty_i32, _, _, _, _| {
+            bw.unabbrev(12, &[ty_i32, 999, 0]);
+        });
+        assert!(matches!(
+            compile_dxil_to_spirv(&dxbc, ShaderStage::Compute, None),
+            Err(ShaderBridgeError::Malformed(
+                "DXIL switch condition value out of bounds"
+            ))
+        ));
+    }
+    // 3. Condition value type mismatch (`cond_ty = i32`, `cond` is `i1`).
+    {
+        let dxbc =
+            build_switch_with_constants_dxbc(32, 1, &[], |bw, ty_i32, fn_tid, c93, _, mut nv| {
+                let tid = nv;
+                bw.unabbrev(34, &[0, 0, nv - fn_tid, nv - c93, nv - 2]);
+                nv += 1;
+                let is_zero = nv;
+                bw.unabbrev(28, &[nv - tid, nv - 2, 32]); // i1
+                nv += 1;
+                emit_switch_rec(bw, nv, ty_i32, is_zero, 0, &[]);
+            });
+        assert!(matches!(
+            compile_dxil_to_spirv(&dxbc, ShaderStage::Compute, None),
+            Err(ShaderBridgeError::Malformed(
+                "DXIL switch condition type mismatch"
+            ))
+        ));
+    }
 }

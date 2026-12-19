@@ -2664,7 +2664,7 @@ fn dxil_malformed_parser_and_unsupported_records_never_panic() {
         expect_unsupported(err, expected);
     }
 
-    // Switch record remains an explicit switch-control-flow refusal.
+    // Truncated switch record fails closed as Malformed.
     let mut m = ModuleBuilder::new();
     let void_ty = m.ty_void();
     let void_fn = m.ty_fn(void_ty, &[]);
@@ -2673,8 +2673,27 @@ fn dxil_malformed_parser_and_unsupported_records_never_panic() {
     mb.raw(12, &[0, 0]);
     mb.ret_void();
     m.attach(main, mb);
-    let err = compile_compute(&m.finish_dxbc(5, 6, 0), None).expect_err("switch record");
-    expect_unsupported(err, "switch control flow is not supported in DXIL");
+    let err = compile_compute(&m.finish_dxbc(5, 6, 0), None).expect_err("truncated switch record");
+    assert!(
+        matches!(
+            err,
+            ShaderBridgeError::Malformed("truncated DXIL switch record")
+        ),
+        "expected truncated switch Malformed, got: {err:?}"
+    );
+
+    // Historical SWITCH_INST_MAGIC (0x4B5 << 16) case-range header fails closed as UnsupportedDxil.
+    let mut m = ModuleBuilder::new();
+    let void_ty = m.ty_void();
+    let i32_ty = m.ty_i32();
+    let void_fn = m.ty_fn(void_ty, &[]);
+    let main = m.add_function(void_fn, false, Some("main"));
+    let mut mb = m.begin_body(main, 1);
+    mb.raw(12, &[(0x4B5u64 << 16) | i32_ty as u64, 0, 0]);
+    mb.ret_void();
+    m.attach(main, mb);
+    let err = compile_compute(&m.finish_dxbc(5, 6, 0), None).expect_err("magic switch record");
+    expect_unsupported(err, "switch case-range format is not supported in DXIL");
 
     // Harmless DEBUG_LOC records are ignored without shifting value numbering.
     let mut m = ModuleBuilder::new();
