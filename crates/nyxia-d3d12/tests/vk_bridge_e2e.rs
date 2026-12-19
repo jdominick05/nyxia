@@ -970,10 +970,11 @@ fn vk_bridge_dxbc_triangle_placed_resources_e2e_zero_validation_errors() {
             S_OK
         );
         let heap_vt = &*(*(dev_heap as *const ID3D12Heap)).vtbl;
-        assert_eq!(
-            (heap_vt.get_desc)(dev_heap).size_in_bytes,
-            dev_heap_desc.size_in_bytes
-        );
+        let mut got_heap_desc = D3D12_HEAP_DESC::default();
+        let got_heap_desc_ret =
+            (heap_vt.get_desc)(dev_heap, std::ptr::from_mut(&mut got_heap_desc).cast());
+        assert_eq!(got_heap_desc_ret, std::ptr::from_mut(&mut got_heap_desc));
+        assert_eq!(got_heap_desc.size_in_bytes, dev_heap_desc.size_in_bytes);
 
         let up_heap_desc = D3D12_HEAP_DESC {
             size_in_bytes: 64 * 1024,

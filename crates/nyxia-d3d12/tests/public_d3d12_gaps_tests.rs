@@ -686,7 +686,10 @@ fn create_cmd_list(dev: &ID3D12Device, list_type: u32) -> *mut c_void {
 
 fn resource_desc_of(res_ptr: *mut c_void) -> D3D12_RESOURCE_DESC {
     let res = unsafe { &*(res_ptr as *const ID3D12Resource) };
-    unsafe { ((*res.vtbl).get_desc)(res_ptr) }
+    let mut desc = D3D12_RESOURCE_DESC::buffer(0, 0);
+    let ret = unsafe { ((*res.vtbl).get_desc)(res_ptr, std::ptr::from_mut(&mut desc).cast()) };
+    assert_eq!(ret, std::ptr::from_mut(&mut desc));
+    desc
 }
 
 fn resource_heap_props_of(res_ptr: *mut c_void) -> (D3D12_HEAP_PROPERTIES, u32) {

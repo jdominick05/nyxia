@@ -869,7 +869,10 @@ fn create_heap_ok(
 fn heap_desc(heap: *mut c_void) -> D3D12_DESCRIPTOR_HEAP_DESC {
     // SAFETY: `heap` is a live ID3D12DescriptorHeap COM pointer.
     let obj = unsafe { &*(heap as *const ID3D12DescriptorHeap) };
-    unsafe { ((*obj.vtbl).get_desc)(heap) }
+    let mut desc = D3D12_DESCRIPTOR_HEAP_DESC::default();
+    let ret = unsafe { ((*obj.vtbl).get_desc)(heap, std::ptr::from_mut(&mut desc).cast()) };
+    assert_eq!(ret, std::ptr::from_mut(&mut desc));
+    desc
 }
 
 fn heap_cpu_handle(heap: *mut c_void) -> D3D12_CPU_DESCRIPTOR_HANDLE {
@@ -4133,7 +4136,12 @@ fn forged_and_destroyed_heap_pointers_are_pointer_validated() {
         node_mask: 0,
     };
     unsafe {
-        assert_eq!(((*vtbl_ptr).get_desc)(heap), expected_desc);
+        let mut out_desc = D3D12_DESCRIPTOR_HEAP_DESC::default();
+        assert_eq!(
+            ((*vtbl_ptr).get_desc)(heap, std::ptr::from_mut(&mut out_desc).cast()),
+            std::ptr::from_mut(&mut out_desc)
+        );
+        assert_eq!(out_desc, expected_desc);
         assert_ne!(((*vtbl_ptr).get_cpu_handle)(heap).ptr, 0);
         assert_ne!(((*vtbl_ptr).get_gpu_handle)(heap).ptr, 0);
     }
@@ -4141,10 +4149,14 @@ fn forged_and_destroyed_heap_pointers_are_pointer_validated() {
     let null_this = std::ptr::null_mut();
     for bad in [forged, null_this] {
         unsafe {
-            assert_eq!(
-                ((*vtbl_ptr).get_desc)(bad),
-                D3D12_DESCRIPTOR_HEAP_DESC::default()
+            let mut out_desc = D3D12_DESCRIPTOR_HEAP_DESC::default();
+            assert!(
+                ((*vtbl_ptr).get_desc)(bad, std::ptr::from_mut(&mut out_desc).cast()).is_null()
             );
+            assert!(
+                ((*vtbl_ptr).get_desc)(std::ptr::from_mut(&mut out_desc).cast(), bad).is_null()
+            );
+            assert_eq!(out_desc, D3D12_DESCRIPTOR_HEAP_DESC::default());
             assert_eq!(((*vtbl_ptr).get_cpu_handle)(bad).ptr, 0);
             assert_eq!(((*vtbl_ptr).get_gpu_handle)(bad).ptr, 0);
             let mut out = 0x1234usize as *mut c_void;
@@ -4160,10 +4172,10 @@ fn forged_and_destroyed_heap_pointers_are_pointer_validated() {
     assert_eq!(heap_ref_count(heap), 1);
     assert_eq!(unsafe { com_release(heap) }, 0);
     unsafe {
-        assert_eq!(
-            ((*vtbl_ptr).get_desc)(heap),
-            D3D12_DESCRIPTOR_HEAP_DESC::default()
-        );
+        let mut out_desc = D3D12_DESCRIPTOR_HEAP_DESC::default();
+        assert!(((*vtbl_ptr).get_desc)(heap, std::ptr::from_mut(&mut out_desc).cast()).is_null());
+        assert!(((*vtbl_ptr).get_desc)(std::ptr::from_mut(&mut out_desc).cast(), heap).is_null());
+        assert_eq!(out_desc, D3D12_DESCRIPTOR_HEAP_DESC::default());
         assert_eq!(((*vtbl_ptr).get_cpu_handle)(heap).ptr, 0);
         assert_eq!(((*vtbl_ptr).get_gpu_handle)(heap).ptr, 0);
         let mut out = 0x1234usize as *mut c_void;
@@ -4174,6 +4186,89 @@ fn forged_and_destroyed_heap_pointers_are_pointer_validated() {
         assert!(out.is_null());
         assert_eq!(((*vtbl_ptr).unknown.add_ref)(heap), 0);
         assert_eq!(((*vtbl_ptr).unknown.release)(heap), 0);
+    }
+}
+
+#[test]
+fn descriptor_heap_get_desc_dual_convention_sret_and_refusals() {
+    let host = Arc::new(RecordingHost::new());
+    let dev = make_device(&host);
+    let heap1 = create_heap_ok(
+        &dev,
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        7,
+        D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+        1,
+    );
+    let heap2 = create_heap_ok(
+        &dev,
+        D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
+        3,
+        D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+        0,
+    );
+    let expected1 = D3D12_DESCRIPTOR_HEAP_DESC {
+        ty: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        num_descriptors: 7,
+        flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+        node_mask: 1,
+    };
+    let vtbl_ptr = unsafe { (*(heap1 as *const ID3D12DescriptorHeap)).vtbl };
+    let vtbl1_before = unsafe { *(heap1 as *const usize) };
+    let vtbl2_before = unsafe { *(heap2 as *const usize) };
+    let sentinel = D3D12_DESCRIPTOR_HEAP_DESC {
+        ty: 0x5A5A_5A5A,
+        num_descriptors: 0xA5A5_A5A5,
+        flags: 0xDEAD_BEEF,
+        node_mask: 0x1234_5678,
+    };
+
+    unsafe {
+        // MSVC C++ member convention: (this, out).
+        let mut out_msvc = sentinel;
+        let ret = ((*vtbl_ptr).get_desc)(heap1, std::ptr::from_mut(&mut out_msvc).cast());
+        assert_eq!(ret, std::ptr::from_mut(&mut out_msvc));
+        assert_eq!(out_msvc, expected1);
+        assert_eq!(*(heap1 as *const usize), vtbl1_before);
+        assert_eq!(heap_ref_count(heap1), 1);
+
+        // C/Rust sret-first convention: (out, this).
+        let mut out_sret = sentinel;
+        let ret = ((*vtbl_ptr).get_desc)(std::ptr::from_mut(&mut out_sret).cast(), heap1);
+        assert_eq!(ret, std::ptr::from_mut(&mut out_sret));
+        assert_eq!(out_sret, expected1);
+        assert_eq!(*(heap1 as *const usize), vtbl1_before);
+        assert_eq!(heap_ref_count(heap1), 1);
+
+        // Null, misaligned, self-alias, and two live heaps are rejected without mutation.
+        let mut untouched = sentinel;
+        assert!(
+            ((*vtbl_ptr).get_desc)(
+                std::ptr::null_mut(),
+                std::ptr::from_mut(&mut untouched).cast()
+            )
+            .is_null()
+        );
+        assert_eq!(untouched, sentinel);
+        assert!(((*vtbl_ptr).get_desc)(heap1, std::ptr::null_mut()).is_null());
+        assert!(((*vtbl_ptr).get_desc)(std::ptr::null_mut(), heap1).is_null());
+
+        let mut buf = [0xA5u8; std::mem::size_of::<D3D12_DESCRIPTOR_HEAP_DESC>() + 8];
+        let misaligned = buf.as_mut_ptr().add(1);
+        assert!(((*vtbl_ptr).get_desc)(heap1, misaligned.cast()).is_null());
+        assert!(((*vtbl_ptr).get_desc)(misaligned.cast(), heap1).is_null());
+        assert!(buf.iter().all(|&b| b == 0xA5));
+
+        assert!(((*vtbl_ptr).get_desc)(heap1, heap1).is_null());
+        assert!(((*vtbl_ptr).get_desc)(heap1, heap2).is_null());
+        assert!(((*vtbl_ptr).get_desc)(heap2, heap1).is_null());
+        assert_eq!(*(heap1 as *const usize), vtbl1_before);
+        assert_eq!(*(heap2 as *const usize), vtbl2_before);
+        assert_eq!(heap_ref_count(heap1), 1);
+        assert_eq!(heap_ref_count(heap2), 1);
+
+        assert_eq!(com_release(heap2), 0);
+        assert_eq!(com_release(heap1), 0);
     }
 }
 

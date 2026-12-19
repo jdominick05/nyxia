@@ -1,6 +1,6 @@
 //! `ID3D12DescriptorHeap` COM object and device CPU/GPU descriptor handle tables.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::mem::{align_of, size_of};
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
@@ -593,8 +593,12 @@ pub struct ID3D12DescriptorHeapVtbl {
     pub set_name: unsafe extern "win64" fn(*mut c_void, *const u16) -> HRESULT,
     /// `ID3D12DeviceChild::GetDevice`.
     pub get_device: unsafe extern "win64" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
-    /// `ID3D12DescriptorHeap::GetDesc`.
-    pub get_desc: unsafe extern "win64" fn(*mut c_void) -> D3D12_DESCRIPTOR_HEAP_DESC,
+    /// `ID3D12DescriptorHeap::GetDesc` (dual-convention sret).
+    ///
+    /// Accepts both `(this, result)` (MSVC member order) and `(result, this)` (guest sret-first
+    /// order) on live descriptor heaps, resolving roles by live-heap registry membership.
+    pub get_desc:
+        unsafe extern "win64" fn(*mut c_void, *mut c_void) -> *mut D3D12_DESCRIPTOR_HEAP_DESC,
     /// `ID3D12DescriptorHeap::GetCPUDescriptorHandleForHeapStart`.
     pub get_cpu_handle: unsafe extern "win64" fn(*mut c_void) -> D3D12_CPU_DESCRIPTOR_HANDLE,
     /// `ID3D12DescriptorHeap::GetGPUDescriptorHandleForHeapStart`.
@@ -812,14 +816,84 @@ pub(crate) fn new_descriptor_heap(
     Ok(heap)
 }
 
-unsafe extern "win64" fn heap_get_desc(this: *mut c_void) -> D3D12_DESCRIPTOR_HEAP_DESC {
-    let Some((_heap_id, entry)) = lookup_live_heap(this) else {
-        crate::trace::trace_heap_get_desc(this, None);
-        return D3D12_DESCRIPTOR_HEAP_DESC::default();
+#[derive(Clone)]
+struct ResolvedDescriptorHeapSret {
+    this: *mut c_void,
+    result: *mut c_void,
+    entry: Option<Arc<HeapEntry>>,
+    result_refused_heap: bool,
+}
+
+fn resolve_descriptor_heap_sret(
+    arg1: *mut c_void,
+    arg2: *mut c_void,
+) -> ResolvedDescriptorHeapSret {
+    let a1 = arg1 as usize;
+    let a2 = arg2 as usize;
+    let (a1_entry, a2_entry) = {
+        let live = live_heap_objects()
+            .read()
+            .unwrap_or_else(|p| p.into_inner());
+        (
+            (a1 != 0)
+                .then(|| live.get(&a1).map(|record| Arc::clone(&record.entry)))
+                .flatten(),
+            (a2 != 0)
+                .then(|| live.get(&a2).map(|record| Arc::clone(&record.entry)))
+                .flatten(),
+        )
     };
+    match (a1_entry, a2_entry) {
+        (Some(_), Some(_)) => ResolvedDescriptorHeapSret {
+            this: arg1,
+            result: std::ptr::null_mut(),
+            entry: None,
+            result_refused_heap: true,
+        },
+        (Some(entry), None) => ResolvedDescriptorHeapSret {
+            this: arg1,
+            result: arg2,
+            entry: Some(entry),
+            result_refused_heap: false,
+        },
+        (None, Some(entry)) => ResolvedDescriptorHeapSret {
+            this: arg2,
+            result: arg1,
+            entry: Some(entry),
+            result_refused_heap: false,
+        },
+        (None, None) => ResolvedDescriptorHeapSret {
+            this: arg1,
+            result: std::ptr::null_mut(),
+            entry: None,
+            result_refused_heap: false,
+        },
+    }
+}
+
+unsafe extern "win64" fn heap_get_desc(
+    arg1: *mut c_void,
+    arg2: *mut c_void,
+) -> *mut D3D12_DESCRIPTOR_HEAP_DESC {
+    let call = resolve_descriptor_heap_sret(arg1, arg2);
+    let Some(entry) = call.entry else {
+        crate::trace::trace_heap_get_desc(call.this, None);
+        return std::ptr::null_mut();
+    };
+    if call.result_refused_heap
+        || call.result.is_null()
+        || (call.result as usize) % align_of::<D3D12_DESCRIPTOR_HEAP_DESC>() != 0
+    {
+        crate::trace::trace_heap_get_desc(call.this, None);
+        return std::ptr::null_mut();
+    }
     let desc = entry.desc;
-    crate::trace::trace_heap_get_desc(this, Some(desc));
-    desc
+    let result = call.result.cast::<D3D12_DESCRIPTOR_HEAP_DESC>();
+    // SAFETY: `result` is a non-null, aligned out pointer that is not a registered live
+    // descriptor heap pointer; the caller provides writable storage for one descriptor.
+    unsafe { std::ptr::write(result, desc) };
+    crate::trace::trace_heap_get_desc(call.this, Some(desc));
+    result
 }
 
 unsafe extern "win64" fn heap_get_cpu_handle(this: *mut c_void) -> D3D12_CPU_DESCRIPTOR_HANDLE {
@@ -894,6 +968,50 @@ unsafe extern "win64" fn stub_get_device(
     E_NOTIMPL
 }
 
+/// Process-wide registry of live `ID3D12Heap` COM object pointers.
+///
+/// Stores only integer addresses; pointers are never dereferenced while the lock is held.
+static ACTIVE_MEMORY_HEAPS: OnceLock<RwLock<HashSet<usize>>> = OnceLock::new();
+
+fn active_memory_heaps() -> &'static RwLock<HashSet<usize>> {
+    ACTIVE_MEMORY_HEAPS.get_or_init(|| RwLock::new(HashSet::new()))
+}
+
+fn register_memory_heap(this: *mut c_void) {
+    let key = this as usize;
+    if key == 0 {
+        return;
+    }
+    active_memory_heaps()
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key);
+}
+
+fn unregister_memory_heap(this: *mut c_void) {
+    let key = this as usize;
+    if key == 0 {
+        return;
+    }
+    active_memory_heaps()
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&key);
+}
+
+/// Return `true` if `this` currently refers to a live registered `ID3D12Heap`.
+#[must_use]
+pub fn is_active_memory_heap(this: *const c_void) -> bool {
+    let key = this as usize;
+    if key == 0 {
+        return false;
+    }
+    active_memory_heaps()
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&key)
+}
+
 /// `ID3D12Heap` Win64 COM vtable.
 #[repr(C)]
 pub struct ID3D12HeapVtbl {
@@ -912,8 +1030,11 @@ pub struct ID3D12HeapVtbl {
     pub set_name: unsafe extern "win64" fn(*mut c_void, *const u16) -> HRESULT,
     /// `ID3D12DeviceChild::GetDevice`.
     pub get_device: unsafe extern "win64" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
-    /// `ID3D12Heap::GetDesc`.
-    pub get_desc: unsafe extern "win64" fn(*mut c_void) -> D3D12_HEAP_DESC,
+    /// `ID3D12Heap::GetDesc` (dual-convention sret).
+    ///
+    /// Accepts both `(this, result)` (MSVC member order) and `(result, this)` (guest sret-first
+    /// order) on live heaps, resolving roles by live-heap registry membership.
+    pub get_desc: unsafe extern "win64" fn(*mut c_void, *mut c_void) -> *mut D3D12_HEAP_DESC,
 }
 
 /// Inner state of `ID3D12Heap`.
@@ -926,10 +1047,16 @@ pub struct MemoryHeapState {
     pub desc: D3D12_HEAP_DESC,
     /// Resolved Gantry memory class.
     pub memory_class: MemoryClass,
+    /// Registered COM object pointer cleared from `ACTIVE_MEMORY_HEAPS` on drop.
+    com_this: AtomicUsize,
 }
 
 impl Drop for MemoryHeapState {
     fn drop(&mut self) {
+        let this = self.com_this.load(Ordering::Acquire);
+        if this != 0 {
+            unregister_memory_heap(this as *mut c_void);
+        }
         self.host.destroy_heap(self.heap_id);
     }
 }
@@ -963,23 +1090,96 @@ pub fn new_memory_heap(
     desc: D3D12_HEAP_DESC,
     memory_class: MemoryClass,
 ) -> ComPtr<ID3D12Heap> {
-    ComObject::new(
+    let ptr = ComObject::new(
         &MEMORY_HEAP_VTBL,
         MemoryHeapState {
             host,
             heap_id,
             desc,
             memory_class,
+            com_this: AtomicUsize::new(0),
         },
-    )
+    );
+    let this = ptr.as_void_ptr();
+    ptr.state.com_this.store(this as usize, Ordering::Release);
+    register_memory_heap(this);
+    ptr
 }
 
-unsafe extern "win64" fn memory_heap_get_desc(this: *mut c_void) -> D3D12_HEAP_DESC {
-    // SAFETY: Caller passes a valid `ID3D12Heap`.
-    let Some(obj) = (unsafe { ID3D12Heap::from_raw(this) }) else {
-        return D3D12_HEAP_DESC::default();
+#[derive(Clone, Copy, Debug)]
+struct ResolvedMemoryHeapSret {
+    this: *mut c_void,
+    result: *mut c_void,
+    this_is_heap: bool,
+    result_refused_heap: bool,
+}
+
+fn resolve_memory_heap_sret(arg1: *mut c_void, arg2: *mut c_void) -> ResolvedMemoryHeapSret {
+    let a1 = arg1 as usize;
+    let a2 = arg2 as usize;
+    let (a1_is_heap, a2_is_heap) = {
+        let guard = active_memory_heaps()
+            .read()
+            .unwrap_or_else(|p| p.into_inner());
+        (
+            a1 != 0 && guard.contains(&a1),
+            a2 != 0 && guard.contains(&a2),
+        )
     };
-    obj.state.desc
+    if a1_is_heap {
+        if a2_is_heap {
+            ResolvedMemoryHeapSret {
+                this: arg1,
+                result: std::ptr::null_mut(),
+                this_is_heap: true,
+                result_refused_heap: true,
+            }
+        } else {
+            ResolvedMemoryHeapSret {
+                this: arg1,
+                result: arg2,
+                this_is_heap: true,
+                result_refused_heap: false,
+            }
+        }
+    } else if a2_is_heap {
+        ResolvedMemoryHeapSret {
+            this: arg2,
+            result: arg1,
+            this_is_heap: true,
+            result_refused_heap: false,
+        }
+    } else {
+        ResolvedMemoryHeapSret {
+            this: arg2,
+            result: arg1,
+            this_is_heap: false,
+            result_refused_heap: false,
+        }
+    }
+}
+
+unsafe extern "win64" fn memory_heap_get_desc(
+    arg1: *mut c_void,
+    arg2: *mut c_void,
+) -> *mut D3D12_HEAP_DESC {
+    let call = resolve_memory_heap_sret(arg1, arg2);
+    if !call.this_is_heap
+        || call.result_refused_heap
+        || call.result.is_null()
+        || (call.result as usize) % align_of::<D3D12_HEAP_DESC>() != 0
+    {
+        return std::ptr::null_mut();
+    }
+    // SAFETY: `this_is_heap` was confirmed by live-heap registry membership above.
+    let Some(obj) = (unsafe { ID3D12Heap::from_raw(call.this) }) else {
+        return std::ptr::null_mut();
+    };
+    let result = call.result.cast::<D3D12_HEAP_DESC>();
+    // SAFETY: `result` is a non-null, aligned out pointer that is not a registered live heap
+    // pointer; the caller provides writable storage for one descriptor.
+    unsafe { std::ptr::write(result, obj.state.desc) };
+    result
 }
 
 #[cfg(test)]

@@ -184,7 +184,10 @@ fn heap_ref_count(ptr: *mut c_void) -> u32 {
 fn queue_desc(queue_ptr: *mut c_void) -> D3D12_COMMAND_QUEUE_DESC {
     // SAFETY: `queue_ptr` is a live `ID3D12CommandQueue` COM pointer.
     let queue = unsafe { &*(queue_ptr as *const ID3D12CommandQueue) };
-    unsafe { ((*queue.vtbl).get_desc)(queue_ptr) }
+    let mut desc = D3D12_COMMAND_QUEUE_DESC::default();
+    let ret = unsafe { ((*queue.vtbl).get_desc)(queue_ptr, std::ptr::from_mut(&mut desc).cast()) };
+    assert_eq!(ret, std::ptr::from_mut(&mut desc));
+    desc
 }
 
 fn check_existing_heaps(
@@ -248,10 +251,12 @@ fn open_existing_heap_from_address_returns_tracked_heap_and_destroys_once() {
     assert_ne!(heap_ptr, 0x1234usize as *mut c_void);
 
     // ID3D12Heap::GetDesc returns the constructed diagnostic system-memory descriptor.
-    let heap_desc = unsafe {
+    let mut heap_desc = D3D12_HEAP_DESC::default();
+    let heap_desc_ret = unsafe {
         let heap = &*(heap_ptr as *const ID3D12Heap);
-        ((*heap.vtbl).get_desc)(heap_ptr)
+        ((*heap.vtbl).get_desc)(heap_ptr, std::ptr::from_mut(&mut heap_desc).cast())
     };
+    assert_eq!(heap_desc_ret, std::ptr::from_mut(&mut heap_desc));
     assert_eq!(heap_desc, expected_heap_desc());
     assert_eq!(
         *host.created.lock().unwrap(),
@@ -340,10 +345,12 @@ fn open_existing_heap_null_riid_returns_raw_heap_pointer() {
     };
     assert_eq!(hr, S_OK);
     assert!(!heap_ptr.is_null());
-    let heap_desc = unsafe {
+    let mut heap_desc = D3D12_HEAP_DESC::default();
+    let heap_desc_ret = unsafe {
         let heap = &*(heap_ptr as *const ID3D12Heap);
-        ((*heap.vtbl).get_desc)(heap_ptr)
+        ((*heap.vtbl).get_desc)(heap_ptr, std::ptr::from_mut(&mut heap_desc).cast())
     };
+    assert_eq!(heap_desc_ret, std::ptr::from_mut(&mut heap_desc));
     assert_eq!(heap_desc, expected_heap_desc());
     assert_eq!(unsafe { com_release(heap_ptr) }, 0);
     assert_eq!(
@@ -351,6 +358,220 @@ fn open_existing_heap_null_riid_returns_raw_heap_pointer() {
         host.created_ids.lock().unwrap().clone()
     );
     assert_eq!(unsafe { com_release(dev_ptr) }, 0);
+}
+
+#[test]
+fn heap_and_resource_get_desc_dual_convention_sret_and_refusals() {
+    let host = Arc::new(HeapTestHost::new(true));
+    let ctx = make_ctx(
+        host_dyn(&host),
+        Some(query_for(TEST_ADDRESS, Some(full_geometry()))),
+    );
+    let _guard = ctx.enter();
+    let dev_ptr = create_runtime_device_ptr(&ctx);
+    let open = open_existing_heap_fn(dev_ptr);
+
+    let mut heap1 = std::ptr::null_mut();
+    let mut heap2 = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            open(
+                dev_ptr,
+                TEST_ADDRESS as *const c_void,
+                &IID_ID3D12HEAP,
+                &mut heap1,
+            )
+        },
+        S_OK
+    );
+    assert_eq!(
+        unsafe {
+            open(
+                dev_ptr,
+                TEST_ADDRESS as *const c_void,
+                &IID_ID3D12HEAP,
+                &mut heap2,
+            )
+        },
+        S_OK
+    );
+
+    let heap_vtbl = unsafe { (*(heap1 as *const ID3D12Heap)).vtbl };
+    let heap1_vtbl_word = unsafe { *(heap1 as *const usize) };
+    let heap2_vtbl_word = unsafe { *(heap2 as *const usize) };
+    let heap_sentinel = D3D12_HEAP_DESC {
+        size_in_bytes: 0xA5A5_A5A5_A5A5_A5A5,
+        properties: D3D12_HEAP_PROPERTIES {
+            ty: 0x5A,
+            cpu_page_property: 0x5B,
+            memory_pool_preference: 0x5C,
+            creation_node_mask: 0x5D,
+            visible_node_mask: 0x5E,
+        },
+        alignment: 0xDEAD_BEEF_CAFE_BABE,
+        flags: 0x1234_5678,
+    };
+
+    unsafe {
+        // ID3D12Heap MSVC C++ member convention: (this, out).
+        let mut out_msvc = heap_sentinel;
+        let ret = ((*heap_vtbl).get_desc)(heap1, std::ptr::from_mut(&mut out_msvc).cast());
+        assert_eq!(ret, std::ptr::from_mut(&mut out_msvc));
+        assert_eq!(out_msvc, expected_heap_desc());
+        assert_eq!(*(heap1 as *const usize), heap1_vtbl_word);
+        assert_eq!(heap_ref_count(heap1), 1);
+
+        // ID3D12Heap C/Rust sret-first convention: (out, this).
+        let mut out_sret = heap_sentinel;
+        let ret = ((*heap_vtbl).get_desc)(std::ptr::from_mut(&mut out_sret).cast(), heap1);
+        assert_eq!(ret, std::ptr::from_mut(&mut out_sret));
+        assert_eq!(out_sret, expected_heap_desc());
+        assert_eq!(*(heap1 as *const usize), heap1_vtbl_word);
+        assert_eq!(heap_ref_count(heap1), 1);
+
+        // ID3D12Heap refusals.
+        let mut untouched = heap_sentinel;
+        assert!(
+            ((*heap_vtbl).get_desc)(
+                std::ptr::null_mut(),
+                std::ptr::from_mut(&mut untouched).cast()
+            )
+            .is_null()
+        );
+        assert_eq!(untouched, heap_sentinel);
+        assert!(((*heap_vtbl).get_desc)(heap1, std::ptr::null_mut()).is_null());
+        assert!(((*heap_vtbl).get_desc)(std::ptr::null_mut(), heap1).is_null());
+
+        let mut buf = [0xA5u8; size_of::<D3D12_HEAP_DESC>() + 8];
+        let misaligned = buf.as_mut_ptr().add(1);
+        assert!(((*heap_vtbl).get_desc)(heap1, misaligned.cast()).is_null());
+        assert!(((*heap_vtbl).get_desc)(misaligned.cast(), heap1).is_null());
+        assert!(buf.iter().all(|&b| b == 0xA5));
+
+        assert!(((*heap_vtbl).get_desc)(heap1, heap1).is_null());
+        assert!(((*heap_vtbl).get_desc)(heap1, heap2).is_null());
+        assert!(((*heap_vtbl).get_desc)(heap2, heap1).is_null());
+        assert_eq!(*(heap1 as *const usize), heap1_vtbl_word);
+        assert_eq!(*(heap2 as *const usize), heap2_vtbl_word);
+        assert_eq!(heap_ref_count(heap1), 1);
+        assert_eq!(heap_ref_count(heap2), 1);
+    }
+
+    // Create two placed ID3D12Resources and test ID3D12Resource::GetDesc dual-convention sret.
+    let res1_desc = D3D12_RESOURCE_DESC::buffer(256, D3D12_RESOURCE_FLAG_NONE);
+    let res2_desc = D3D12_RESOURCE_DESC::buffer(512, D3D12_RESOURCE_FLAG_NONE);
+    let dev = unsafe { &*(dev_ptr as *const ID3D12Device) };
+    let mut res1 = std::ptr::null_mut();
+    let mut res2 = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            ((*dev.vtbl).create_placed_resource)(
+                dev_ptr,
+                heap1,
+                0,
+                &res1_desc,
+                D3D12_RESOURCE_STATE_GENERIC_READ,
+                std::ptr::null(),
+                &IID_ID3D12RESOURCE,
+                &mut res1,
+            )
+        },
+        S_OK
+    );
+    assert_eq!(
+        unsafe {
+            ((*dev.vtbl).create_placed_resource)(
+                dev_ptr,
+                heap2,
+                0,
+                &res2_desc,
+                D3D12_RESOURCE_STATE_GENERIC_READ,
+                std::ptr::null(),
+                &IID_ID3D12RESOURCE,
+                &mut res2,
+            )
+        },
+        S_OK
+    );
+
+    let res_vtbl = unsafe { (*(res1 as *const ID3D12Resource)).vtbl };
+    let res1_vtbl_word = unsafe { *(res1 as *const usize) };
+    let res2_vtbl_word = unsafe { *(res2 as *const usize) };
+    let res1_rc = unsafe { (*(res1 as *const ID3D12Resource)).ref_count() };
+    let res2_rc = unsafe { (*(res2 as *const ID3D12Resource)).ref_count() };
+    let res_sentinel = D3D12_RESOURCE_DESC::buffer(0xA5A5_A5A5, 0x5A5A);
+
+    unsafe {
+        // ID3D12Resource MSVC C++ member convention: (this, out).
+        let mut out_msvc = res_sentinel;
+        let ret = ((*res_vtbl).get_desc)(res1, std::ptr::from_mut(&mut out_msvc).cast());
+        assert_eq!(ret, std::ptr::from_mut(&mut out_msvc));
+        assert_eq!(out_msvc, res1_desc);
+        assert_eq!(*(res1 as *const usize), res1_vtbl_word);
+        assert_eq!((*(res1 as *const ID3D12Resource)).ref_count(), res1_rc);
+
+        // ID3D12Resource C/Rust sret-first convention: (out, this).
+        let mut out_sret = res_sentinel;
+        let ret = ((*res_vtbl).get_desc)(std::ptr::from_mut(&mut out_sret).cast(), res1);
+        assert_eq!(ret, std::ptr::from_mut(&mut out_sret));
+        assert_eq!(out_sret, res1_desc);
+        assert_eq!(*(res1 as *const usize), res1_vtbl_word);
+        assert_eq!((*(res1 as *const ID3D12Resource)).ref_count(), res1_rc);
+
+        // ID3D12Resource refusals.
+        let mut untouched = res_sentinel;
+        assert!(
+            ((*res_vtbl).get_desc)(
+                std::ptr::null_mut(),
+                std::ptr::from_mut(&mut untouched).cast()
+            )
+            .is_null()
+        );
+        assert_eq!(untouched, res_sentinel);
+        assert!(((*res_vtbl).get_desc)(res1, std::ptr::null_mut()).is_null());
+        assert!(((*res_vtbl).get_desc)(std::ptr::null_mut(), res1).is_null());
+
+        let mut buf = [0xA5u8; size_of::<D3D12_RESOURCE_DESC>() + 8];
+        let misaligned = buf.as_mut_ptr().add(1);
+        assert!(((*res_vtbl).get_desc)(res1, misaligned.cast()).is_null());
+        assert!(((*res_vtbl).get_desc)(misaligned.cast(), res1).is_null());
+        assert!(buf.iter().all(|&b| b == 0xA5));
+
+        assert!(((*res_vtbl).get_desc)(res1, res1).is_null());
+        assert!(((*res_vtbl).get_desc)(res1, res2).is_null());
+        assert!(((*res_vtbl).get_desc)(res2, res1).is_null());
+        assert_eq!(*(res1 as *const usize), res1_vtbl_word);
+        assert_eq!(*(res2 as *const usize), res2_vtbl_word);
+        assert_eq!((*(res1 as *const ID3D12Resource)).ref_count(), res1_rc);
+        assert_eq!((*(res2 as *const ID3D12Resource)).ref_count(), res2_rc);
+
+        // Dropped objects are unregistered and refused.
+        assert_eq!(com_release(res2), 0);
+        let mut stale_res_out = res_sentinel;
+        assert!(
+            ((*res_vtbl).get_desc)(res2, std::ptr::from_mut(&mut stale_res_out).cast()).is_null()
+        );
+        assert!(
+            ((*res_vtbl).get_desc)(std::ptr::from_mut(&mut stale_res_out).cast(), res2).is_null()
+        );
+        assert_eq!(stale_res_out, res_sentinel);
+
+        assert_eq!(com_release(res1), 0);
+        assert_eq!(com_release(heap2), 0);
+        let mut stale_heap_out = heap_sentinel;
+        assert!(
+            ((*heap_vtbl).get_desc)(heap2, std::ptr::from_mut(&mut stale_heap_out).cast())
+                .is_null()
+        );
+        assert!(
+            ((*heap_vtbl).get_desc)(std::ptr::from_mut(&mut stale_heap_out).cast(), heap2)
+                .is_null()
+        );
+        assert_eq!(stale_heap_out, heap_sentinel);
+
+        assert_eq!(com_release(heap1), 0);
+        assert_eq!(com_release(dev_ptr), 0);
+    }
 }
 
 #[test]
@@ -756,7 +977,10 @@ fn open_existing_heap_supports_placed_buffers() {
 
     // SAFETY: `res_ptr` is a live `ID3D12Resource` COM pointer.
     let res = unsafe { &*(res_ptr as *const ID3D12Resource) };
-    let got_desc = unsafe { ((*res.vtbl).get_desc)(res_ptr) };
+    let mut got_desc = D3D12_RESOURCE_DESC::buffer(0, 0);
+    let got_desc_ret =
+        unsafe { ((*res.vtbl).get_desc)(res_ptr, std::ptr::from_mut(&mut got_desc).cast()) };
+    assert_eq!(got_desc_ret, std::ptr::from_mut(&mut got_desc));
     assert_eq!(got_desc, res_desc);
 
     let mut props = D3D12_HEAP_PROPERTIES::default();
