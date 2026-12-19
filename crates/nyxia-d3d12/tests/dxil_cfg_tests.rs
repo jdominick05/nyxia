@@ -4799,19 +4799,51 @@ fn cfg_cyclic_switch_state_machine_with_phis() {
 
 #[test]
 fn cfg_switch_inside_irreducible_loop() {
-    // Switch directly inside an irreducible 2-entry loop {1(A), 2(B)} with OpPhis:
+    // Switch directly inside an irreducible 2-entry loop {1(A), 2(B)} with OpPhis,
+    // where `case 0` jumps directly to the other SCC-entry block `2(B)` while
+    // `case 1` stays forward in the loop via `3(C) -> 2(B)` and `default` exits:
     //   0: br (tid == 0), 1(A), 2(B)
     //   1(A): a = phi [0: 1, 2: vb]; va = a + 1;
-    //         switch (va & 3) { 0 -> 3(C), 1 -> 5(E), default -> 4(M) }
-    //   2(B): b = phi [0: 2, 3: va, 5: ve]; vb = b + 2; br (vb < limit), 1(A), 4(M)
-    //   3(C): br 2(B)
+    //         switch (va & 3) { 0 -> 2(B), 1 -> 3(C), default -> 4(M) }
+    //   2(B): b = phi [0: 2, 1: va, 3: vc]; vb = b + 2; br (vb < limit), 1(A), 4(M)
+    //   3(C): vc = va + 3; br 2(B)
     //   4(M): _r = phi [1: va, 2: vb]; ret
-    //   5(E): ve = va + 3; br 2(B)
-    //
-    // Note: routing `case 0` via `3(C) -> 2(B)` avoids a separate pre-existing
-    // `DxilCfg::verify_structured_selection_exits` limitation (dxil.rs:7442/7502)
-    // when a `loop_hdr_split` body block has a direct edge to the loop header
-    // alongside a forward block in the same loop.
+    let mut cs = SynthCs::new(5);
+    let tid = cs.thread_id();
+    let enter_a = cs.cmp(tid, cs.c0, 32);
+    let limit = cs.binop(tid, cs.c8, 0);
+    cs.br_cond(enter_a, 1, 2);
+
+    let vb_fwd = cs.nv + 4;
+    let vc_fwd = cs.nv + 6;
+    let a = cs.phi_i32(&[(cs.c1, 0), (vb_fwd, 2)]); // BB 1
+    let va = cs.binop(a, cs.c1, 0);
+    let sel = cs.binop(va, cs.c3, 10);
+    cs.switch(cs.ty_i32, sel, 4, &[(cs.c0, 2), (cs.c1, 3)]);
+
+    let b = cs.phi_i32(&[(cs.c2, 0), (va, 1), (vc_fwd, 3)]); // BB 2
+    let vb = cs.binop(b, cs.c2, 0);
+    assert_eq!(vb, vb_fwd);
+    let cb = cs.cmp(vb, limit, 36);
+    cs.br_cond(cb, 1, 4);
+
+    let vc = cs.binop(va, cs.c3, 0); // BB 3
+    assert_eq!(vc, vc_fwd);
+    cs.br(2);
+
+    let _r = cs.phi_i32(&[(va, 1), (vb, 2)]); // BB 4
+    cs.ret_void();
+
+    let spv = compile_dxil_to_spirv(&cs.finish_dxbc(), ShaderStage::Compute, None)
+        .expect("switch inside irreducible loop with direct case-to-entry must compile");
+    assert_structured_spirv_invariants("switch_inside_irred_loop", &spv);
+    assert_phi_predecessors_complete("switch_inside_irred_loop", &spv);
+}
+
+#[test]
+fn cfg_switch_inside_irreducible_loop_via_trampoline() {
+    // Variant routing `case 0` via an intermediate block `3(C) -> 2(B)` instead of
+    // jumping directly to the other SCC entry.
     let mut cs = SynthCs::new(6);
     let tid = cs.thread_id();
     let enter_a = cs.cmp(tid, cs.c0, 32);
@@ -4841,9 +4873,9 @@ fn cfg_switch_inside_irreducible_loop() {
     cs.br(2);
 
     let spv = compile_dxil_to_spirv(&cs.finish_dxbc(), ShaderStage::Compute, None)
-        .expect("switch inside irreducible loop must compile");
-    assert_structured_spirv_invariants("switch_inside_irred_loop", &spv);
-    assert_phi_predecessors_complete("switch_inside_irred_loop", &spv);
+        .expect("switch inside irreducible loop via trampoline must compile");
+    assert_structured_spirv_invariants("switch_inside_irred_loop_trampoline", &spv);
+    assert_phi_predecessors_complete("switch_inside_irred_loop_trampoline", &spv);
 }
 
 #[test]
@@ -5322,4 +5354,226 @@ fn cfg_switch_irred_vk_e2e() {
     };
     let expected: [u32; 8] = std::array::from_fn(|i| sim(i as u32));
     run_vk_uav8_e2e("cfg_switch_irred_vk_e2e", &dxbc, expected);
+}
+
+/// Synthetic DXIL compute shader containing a `switch` directly inside a
+/// 2-entry irreducible loop `{1(A), 2(B)}`, where `case 0` jumps directly to
+/// entry `2(B)`, `case 1` stays forward via `3(C) -> 2(B)`, and `default`
+/// exits to `4(M)`. Stores the resulting `OpPhi` value to `u0[tid]`.
+fn build_direct_switch_irred_vk_dxbc() -> Vec<u8> {
+    let mut bw = BitWriter::new();
+    bw.enter_subblock(8, 4);
+    bw.enter_subblock(17, 4);
+    bw.unabbrev(2, &[]); // 0: void
+    bw.unabbrev(7, &[32]); // 1: i32
+    bw.unabbrev(7, &[8]); // 2: i8
+    bw.unabbrev(7, &[1]); // 3: i1
+    bw.unabbrev(18, &[1, 0]); // 4: handle
+    bw.unabbrev(21, &[0, 0]); // 5: void()
+    bw.unabbrev(21, &[0, 1, 1, 1]); // 6: tid
+    bw.unabbrev(21, &[0, 4, 1, 2, 1, 1, 3]); // 7: createHandle
+    bw.unabbrev(21, &[0, 0, 1, 4, 1, 1, 1, 1, 1, 1, 1, 2]); // 8: rawBufferStore.i32
+    bw.end_block();
+
+    bw.unabbrev(8, &[5, 0, 0, 0]);
+    bw.unabbrev(8, &[6, 0, 1, 0]);
+    bw.unabbrev(8, &[7, 0, 1, 0]);
+    bw.unabbrev(8, &[8, 0, 1, 0]);
+
+    bw.enter_subblock(11, 4);
+    bw.unabbrev(1, &[1]); // i32
+    let mut nc = 4u64;
+    let mut ci32 = |bw: &mut BitWriter, v: i64| {
+        let id = nc;
+        bw.unabbrev(4, &[encode_sign_rotated(v)]);
+        nc += 1;
+        id
+    };
+    let c0 = ci32(&mut bw, 0);
+    let c1 = ci32(&mut bw, 1);
+    let c2 = ci32(&mut bw, 2);
+    let c3 = ci32(&mut bw, 3);
+    let c8 = ci32(&mut bw, 8);
+    let c_op_tid = ci32(&mut bw, 93);
+    let c_op_ch = ci32(&mut bw, 57);
+    let c_op_st = ci32(&mut bw, 140);
+    let c_undef = nc;
+    bw.unabbrev(3, &[]);
+    nc += 1;
+    bw.unabbrev(1, &[2]); // i8
+    let c_i8_uav = nc;
+    bw.unabbrev(4, &[encode_sign_rotated(1)]);
+    nc += 1;
+    let c_i8_mask = nc;
+    bw.unabbrev(4, &[encode_sign_rotated(1)]);
+    nc += 1;
+    bw.unabbrev(1, &[3]); // i1
+    let c_i1_false = nc;
+    bw.unabbrev(4, &[encode_sign_rotated(0)]);
+    nc += 1;
+    bw.end_block();
+
+    bw.enter_subblock(14, 4);
+    bw.unabbrev_str(1, &[0], "main");
+    bw.unabbrev_str(1, &[1], "dx.op.threadId.i32");
+    bw.unabbrev_str(1, &[2], "dx.op.createHandle");
+    bw.unabbrev_str(1, &[3], "dx.op.rawBufferStore.i32");
+    bw.end_block();
+
+    // Blocks:
+    //   0: br ((tid & 1) == 0), 1(A), 2(B)
+    //   1(A): a = phi [0: 1, 2: vb]; va = a + 1;
+    //         switch (va & 3) { 0 -> 2(B), 1 -> 3(C), default -> 4(M) }
+    //   2(B): b = phi [0: 2, 1: va, 3: vc]; vb = b + 2; br (vb < limit), 1(A), 4(M)
+    //   3(C): vc = va + 3; br 2(B)
+    //   4(M): r = phi [1: va, 2: vb]; store r to u0[tid]; ret
+    bw.enter_subblock(12, 4);
+    bw.unabbrev(1, &[5]);
+    let mut nv = nc;
+    let rel = |t: u64, c: u64| c - t;
+
+    let tid = nv;
+    bw.unabbrev(34, &[0, 0, rel(1, nv), rel(c_op_tid, nv), rel(c0, nv)]);
+    nv += 1;
+    let h_uav = nv;
+    bw.unabbrev(
+        34,
+        &[
+            0,
+            0,
+            rel(2, nv),
+            rel(c_op_ch, nv),
+            rel(c_i8_uav, nv),
+            rel(c0, nv),
+            rel(c0, nv),
+            rel(c_i1_false, nv),
+        ],
+    );
+    nv += 1;
+    let bit0 = nv;
+    bw.unabbrev(2, &[rel(tid, nv), rel(c1, nv), 10]); // tid & 1
+    nv += 1;
+    let enter_a = nv;
+    bw.unabbrev(28, &[rel(bit0, nv), rel(c0, nv), 32]); // == 0
+    nv += 1;
+    let limit = nv;
+    bw.unabbrev(2, &[rel(tid, nv), rel(c8, nv), 0]); // tid + 8
+    nv += 1;
+    bw.unabbrev(11, &[1, 2, rel(enter_a, nv)]);
+
+    // BB 1 (A)
+    let vb_fwd = nv + 4;
+    let vc_fwd = nv + 6;
+    let a = nv;
+    bw.phi(1, nv, &[(c1, 0), (vb_fwd, 2)]);
+    nv += 1;
+    let va = nv;
+    bw.unabbrev(2, &[rel(a, nv), rel(c1, nv), 0]); // a + 1
+    nv += 1;
+    let sel = nv;
+    bw.unabbrev(2, &[rel(va, nv), rel(c3, nv), 10]); // va & 3
+    nv += 1;
+    bw.unabbrev(12, &[1, nv - sel, 4, c0, 2, c1, 3]);
+
+    // BB 2 (B)
+    let b = nv;
+    bw.phi(1, nv, &[(c2, 0), (va, 1), (vc_fwd, 3)]);
+    nv += 1;
+    let vb = nv;
+    assert_eq!(vb, vb_fwd);
+    bw.unabbrev(2, &[rel(b, nv), rel(c2, nv), 0]); // b + 2
+    nv += 1;
+    let cb = nv;
+    bw.unabbrev(28, &[rel(vb, nv), rel(limit, nv), 36]); // vb < limit
+    nv += 1;
+    bw.unabbrev(11, &[1, 4, rel(cb, nv)]);
+
+    // BB 3 (C)
+    let vc = nv;
+    assert_eq!(vc, vc_fwd);
+    bw.unabbrev(2, &[rel(va, nv), rel(c3, nv), 0]); // va + 3
+    nv += 1;
+    bw.unabbrev(11, &[2]);
+
+    // BB 4 (M)
+    let r = nv;
+    bw.phi(1, nv, &[(va, 1), (vb, 2)]);
+    nv += 1;
+    let off = nv;
+    bw.unabbrev(2, &[rel(tid, nv), rel(c2, nv), 7]); // tid << 2
+    nv += 1;
+    bw.unabbrev(
+        34,
+        &[
+            0,
+            0,
+            rel(3, nv),
+            rel(c_op_st, nv),
+            rel(h_uav, nv),
+            rel(off, nv),
+            rel(c0, nv),
+            rel(r, nv),
+            rel(c_undef, nv),
+            rel(c_undef, nv),
+            rel(c_undef, nv),
+            rel(c_i8_mask, nv),
+        ],
+    );
+    bw.unabbrev(10, &[]);
+    bw.end_block();
+    bw.end_block();
+    build_dxbc_container(&[(b"DXIL", &build_dxil_chunk(5, 6, 0, &bw.finish()))])
+}
+
+#[test]
+fn cfg_direct_switch_irred_vk_shader_validates() {
+    use nyxia_d3d12::root_sig::{NyrsRootSignature, RootParamMeta};
+    let nyrs_meta = NyrsRootSignature {
+        parameters: vec![RootParamMeta::Uav {
+            shader_register: 0,
+            register_space: 0,
+        }],
+        static_samplers: Vec::new(),
+    };
+    let dxbc = build_direct_switch_irred_vk_dxbc();
+    let spv = compile_dxil_to_spirv(&dxbc, ShaderStage::Compute, Some(&nyrs_meta))
+        .expect("compile direct case-to-entry switch in irreducible loop shader");
+    assert_structured_spirv_invariants("direct_switch_irred_vk_e2e_shader", &spv);
+    assert_phi_predecessors_complete("direct_switch_irred_vk_e2e_shader", &spv);
+}
+
+#[test]
+#[ignore = "requires Vulkan 1.3 ICD"]
+fn cfg_direct_switch_irred_vk_e2e() {
+    let dxbc = build_direct_switch_irred_vk_dxbc();
+    let sim = |tid: u32| -> u32 {
+        let limit = tid + 8;
+        let mut state = if (tid & 1) == 0 {
+            (0u32, 1u32)
+        } else {
+            (1u32, 2u32)
+        };
+        loop {
+            match state.0 {
+                0 => {
+                    let va = state.1 + 1;
+                    match va & 3 {
+                        0 => state = (1, va),
+                        1 => state = (1, va + 3),
+                        _ => break va,
+                    }
+                }
+                _ => {
+                    let vb = state.1 + 2;
+                    if vb < limit {
+                        state = (0, vb);
+                    } else {
+                        break vb;
+                    }
+                }
+            }
+        }
+    };
+    let expected: [u32; 8] = std::array::from_fn(|i| sim(i as u32));
+    run_vk_uav8_e2e("cfg_direct_switch_irred_vk_e2e", &dxbc, expected);
 }
