@@ -139,7 +139,7 @@ pub const XBOX_CMDLIST_EXT_SLOT_COUNT: usize = 80;
 
 /// Win64 ABI signature shared by every Xbox graphics-command-list tail entry.
 ///
-/// Used by the 78 generic discovery stubs and the observed slot 131/132 handlers. The array
+/// Used by the 77 generic discovery stubs and the observed slot 131/132/139 handlers. The array
 /// container passes `this` and three register words; the real handlers decode only the consumed
 /// register positions proven by live observation and never dereference raw argument words.
 pub type XboxGraphicsCommandListExtensionFn =
@@ -151,10 +151,10 @@ pub type XboxGraphicsCommandListExtensionFn =
 /// Windows SDK 10.0.26100.0 `um/d3d12.h`: `IUnknown` (`0..=2`), `ID3D12Object` (`3..=6`),
 /// `ID3D12DeviceChild` (`7`), `ID3D12CommandList` (`8`), and
 /// `ID3D12GraphicsCommandList` (`9..=59`, `Close` through `ExecuteIndirect`). Slots `60..=139`
-/// are a nyxia-owned tail (not a Microsoft/Xbox ABI claim): 78 distinct non-dereferencing
-/// `E_NOTIMPL` discovery stubs traced once per slot under `NYXIA_TRACE_D3D12`, plus two observed
-/// console-origin handlers for slots `131` and `132` that validate live `this` and bounded scalar
-/// arguments without dereferencing raw argument words.
+/// are a nyxia-owned tail (not a Microsoft/Xbox ABI claim): 77 distinct non-dereferencing
+/// `E_NOTIMPL` discovery stubs traced once per slot under `NYXIA_TRACE_D3D12`, plus three observed
+/// console-origin handlers for slots `131`, `132`, and `139` (`ResetX`) that validate live `this`
+/// and bounded scalar/pointer-presence arguments without dereferencing raw argument words.
 #[repr(C)]
 pub struct ID3D12GraphicsCommandListVtbl {
     /// `IUnknown` base (slots `0..=2`).
@@ -378,9 +378,9 @@ pub struct ID3D12GraphicsCommandListVtbl {
         unsafe extern "win64" fn(*mut c_void, *mut c_void, u32, *mut c_void, u64, *mut c_void, u64),
     /// Nyxia-owned tail for slots `60..=139` (offset 480, 640 bytes).
     ///
-    /// 78 distinct traced `E_NOTIMPL` discovery stubs plus the observed console-origin handlers
-    /// at slots `131` (index 71) and `132` (index 72); no slot is attributed to an official Xbox
-    /// method name or IID.
+    /// 77 distinct traced `E_NOTIMPL` discovery stubs plus the observed console-origin handlers
+    /// at slots `131` (index 71), `132` (index 72), and `139` (index 79, `ResetX`); slots
+    /// `60..=138` outside `131`/`132` are not attributed to an official Xbox method name or IID.
     pub xbox_discovery: [XboxGraphicsCommandListExtensionFn; XBOX_CMDLIST_EXT_SLOT_COUNT],
 }
 
@@ -914,7 +914,9 @@ unsafe extern "win64" fn cmd_close(this: *mut c_void) -> HRESULT {
     }
 }
 
-unsafe extern "win64" fn cmd_reset(
+/// Shared reset implementation for standard `ID3D12GraphicsCommandList::Reset` (slot 10) and
+/// Xbox `ResetX` (slot 139).
+unsafe fn cmd_reset_inner(
     this: *mut c_void,
     _allocator: *mut c_void,
     initial_pso: *mut c_void,
@@ -996,6 +998,15 @@ unsafe extern "win64" fn cmd_reset(
         unsafe { cmd_set_pipeline_state(this, initial_pso) };
     }
     S_OK
+}
+
+unsafe extern "win64" fn cmd_reset(
+    this: *mut c_void,
+    allocator: *mut c_void,
+    initial_pso: *mut c_void,
+) -> HRESULT {
+    // SAFETY: Caller passes a valid command list pointer and optional PSO pointer.
+    unsafe { cmd_reset_inner(this, allocator, initial_pso) }
 }
 
 unsafe extern "win64" fn cmd_clear_state(this: *mut c_void, pso: *mut c_void) {
@@ -4027,7 +4038,7 @@ unsafe extern "win64" fn stub_execute_indirect(
 ) {
 }
 
-/// Classification of the observed `this` pointer for slot 131/132 handler tracing.
+/// Classification of the observed `this` pointer for slot 131/132/139 handler tracing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum XboxCmdlistExtThisClass {
     /// Registered live command-list pointer.
@@ -4038,10 +4049,11 @@ enum XboxCmdlistExtThisClass {
     Unregistered,
 }
 
-/// Parsed bounded argument view used only by the slot 131/132 trace formatter.
+/// Parsed bounded argument view used only by the slot 131/132/139 trace formatter.
 ///
 /// Out-of-width consumed words are represented as `None` so raw pointer-shaped values are never
-/// formatted; unconsumed trailing registers are not represented at all.
+/// formatted; pointer parameters are recorded only as presence booleans and unconsumed trailing
+/// registers are not represented at all.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum XboxCmdlistExtTraceArgs {
     /// Refusal before any consumed scalar argument was decoded (null/unregistered `this`).
@@ -4050,13 +4062,19 @@ enum XboxCmdlistExtTraceArgs {
     Slot131 { a1: Option<u32>, a2: Option<u32> },
     /// Slot 132 consumed word; `None` means the raw register did not fit in `u32`.
     Slot132 { a1: Option<u32> },
+    /// Slot 139 (`ResetX`) argument presence and low 32-bit `UINT` flags (never logs raw pointers).
+    Slot139 {
+        allocator_present: bool,
+        initial_state_present: bool,
+        flags: u32,
+    },
 }
 
-/// Format one bounded slot 131/132 handler trace line from parsed, privacy-safe fields.
+/// Format one bounded slot 131/132/139 handler trace line from parsed, privacy-safe fields.
 ///
 /// Pure and allocation-bounded to the returned `String`: no environment read, no atomic access,
 /// no stderr write, no pointer dereference, and no raw pointer/address formatting. Returns
-/// `None` for slots outside `131..=132` or when the argument variant does not match the slot.
+/// `None` for slots outside `{131, 132, 139}` or when the argument variant does not match the slot.
 #[must_use]
 fn format_xbox_cmdlist_ext_handler_trace(
     slot: u32,
@@ -4065,9 +4083,10 @@ fn format_xbox_cmdlist_ext_handler_trace(
     hr: HRESULT,
 ) -> Option<String> {
     match (slot, args) {
-        (131 | 132, XboxCmdlistExtTraceArgs::NotDecoded)
+        (131 | 132 | 139, XboxCmdlistExtTraceArgs::NotDecoded)
         | (131, XboxCmdlistExtTraceArgs::Slot131 { .. })
-        | (132, XboxCmdlistExtTraceArgs::Slot132 { .. }) => {}
+        | (132, XboxCmdlistExtTraceArgs::Slot132 { .. })
+        | (139, XboxCmdlistExtTraceArgs::Slot139 { .. }) => {}
         _ => return None,
     }
     let this_label = match this {
@@ -4092,6 +4111,19 @@ fn format_xbox_cmdlist_ext_handler_trace(
             Some(v) => format!(", a1={v:#010x}"),
             None => ", a1=invalid".to_string(),
         },
+        XboxCmdlistExtTraceArgs::Slot139 {
+            allocator_present,
+            initial_state_present,
+            flags,
+        } => {
+            let alloc_label = if allocator_present { "present" } else { "null" };
+            let state_label = if initial_state_present {
+                "present"
+            } else {
+                "null"
+            };
+            format!(", allocator={alloc_label}, initial_state={state_label}, flags={flags:#010x}")
+        }
     };
     Some(format!(
         "[nyxia-d3d12] ID3D12GraphicsCommandListX.ext_slot[{slot}] (this={this_label}{fields}) -> hr={}",
@@ -4099,7 +4131,7 @@ fn format_xbox_cmdlist_ext_handler_trace(
     ))
 }
 
-/// Dependency-injected capped trace helper used by the slot 131/132 handlers and unit tests.
+/// Dependency-injected capped trace helper used by the slot 131/132/139 handlers and unit tests.
 ///
 /// When `enabled` is `false`, returns `None` before any atomic RMW or formatting. When enabled,
 /// the first call per slot always produces a line via the per-slot bit in `first_hit_mask`;
@@ -4113,7 +4145,7 @@ fn trace_xbox_cmdlist_ext_handler_with(
     hr: HRESULT,
     enabled: bool,
     first_hit_mask: &AtomicU64,
-    refusal_counts: &[AtomicU64; 2],
+    refusal_counts: &[AtomicU64; 3],
 ) -> Option<String> {
     if !enabled {
         return None;
@@ -4121,6 +4153,7 @@ fn trace_xbox_cmdlist_ext_handler_with(
     let index = match slot {
         131 => 0usize,
         132 => 1usize,
+        139 => 2usize,
         _ => return None,
     };
     let bit = 1u64 << index;
@@ -4137,7 +4170,7 @@ fn trace_xbox_cmdlist_ext_handler_with(
     format_xbox_cmdlist_ext_handler_trace(slot, this, args, hr)
 }
 
-/// Emit a bounded trace line for observed extension slots 131/132.
+/// Emit a bounded trace line for observed extension slots 131/132/139.
 ///
 /// The disabled fast path returns after one cached gate check with no formatting, atomic RMW, or
 /// stderr write. At most one first-hit line per slot is emitted, and refusal/error lines are
@@ -4149,7 +4182,8 @@ fn trace_xbox_cmdlist_ext_handler(
     hr: HRESULT,
 ) {
     static FIRST_HIT_MASK: AtomicU64 = AtomicU64::new(0);
-    static REFUSAL_COUNTS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+    static REFUSAL_COUNTS: [AtomicU64; 3] =
+        [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
     if !crate::trace::d3d12_trace_enabled() {
         return;
     }
@@ -4310,6 +4344,66 @@ unsafe extern "win64" fn xbox_cmdlist_ext_slot_132(
     S_OK
 }
 
+/// Console-origin `ID3D12GraphicsCommandList::ResetX` handler for vtable slot 139.
+///
+/// Discovery index 79, byte offset 1112 (`0x458`). On Win64 `rcx = this`, `rdx = pAllocator`,
+/// `r8 = pInitialState`, and `r9 = flags` (low 32-bit `UINT`; upper 32 bits may contain caller
+/// residue and are ignored). Validates that `this` is a live registered command list and that
+/// `allocator` is non-null before delegating to [`cmd_reset_inner`]. Emits a capped,
+/// address-free trace line under `NYXIA_TRACE_D3D12`.
+unsafe extern "win64" fn xbox_cmdlist_ext_slot_139(
+    this: *mut c_void,
+    allocator: usize,
+    initial_state: usize,
+    flags: usize,
+) -> HRESULT {
+    if !is_active_cmdlist(this) {
+        let this_class = if this.is_null() {
+            XboxCmdlistExtThisClass::Null
+        } else {
+            XboxCmdlistExtThisClass::Unregistered
+        };
+        trace_xbox_cmdlist_ext_handler(
+            139,
+            this_class,
+            XboxCmdlistExtTraceArgs::NotDecoded,
+            E_INVALIDARG,
+        );
+        return E_INVALIDARG;
+    }
+    let reset_flags = flags as u32;
+    let initial_state_present = initial_state != 0;
+    if allocator == 0 {
+        trace_xbox_cmdlist_ext_handler(
+            139,
+            XboxCmdlistExtThisClass::Live,
+            XboxCmdlistExtTraceArgs::Slot139 {
+                allocator_present: false,
+                initial_state_present,
+                flags: reset_flags,
+            },
+            E_INVALIDARG,
+        );
+        return E_INVALIDARG;
+    }
+    // SAFETY: `is_active_cmdlist(this)` confirmed a live registered command list pointer.
+    // `allocator` is confirmed non-null (and is not dereferenced by `cmd_reset_inner`), and
+    // `initial_state` is either null or a caller-supplied `ID3D12PipelineState`.
+    let hr =
+        unsafe { cmd_reset_inner(this, allocator as *mut c_void, initial_state as *mut c_void) };
+    trace_xbox_cmdlist_ext_handler(
+        139,
+        XboxCmdlistExtThisClass::Live,
+        XboxCmdlistExtTraceArgs::Slot139 {
+            allocator_present: true,
+            initial_state_present,
+            flags: reset_flags,
+        },
+        hr,
+    );
+    hr
+}
+
 macro_rules! xbox_cmdlist_discovery_stub {
     ($name:ident, $index:expr) => {
         /// Traced `E_NOTIMPL` discovery stub that never dereferences its arguments.
@@ -4408,13 +4502,13 @@ xbox_cmdlist_discovery_stub!(xbox_ext_slot_75, 75);
 xbox_cmdlist_discovery_stub!(xbox_ext_slot_76, 76);
 xbox_cmdlist_discovery_stub!(xbox_ext_slot_77, 77);
 xbox_cmdlist_discovery_stub!(xbox_ext_slot_78, 78);
-xbox_cmdlist_discovery_stub!(xbox_ext_slot_79, 79);
 
 /// Build the nyxia-owned tail for slots `60..=139`.
 ///
-/// Discovery indices `0..=70` and `73..=79` point at distinct traced `E_NOTIMPL` stubs; indices
-/// `71` and `72` (slots `131` and `132`) point at the observed console-origin handlers. The
-/// value initializes the trailing `xbox_discovery` field of the static `CMDLIST_VTBL`.
+/// Discovery indices `0..=70` and `73..=78` point at distinct traced `E_NOTIMPL` stubs; indices
+/// `71`, `72`, and `79` (slots `131`, `132`, and `139`) point at the observed console-origin
+/// handlers. The value initializes the trailing `xbox_discovery` field of the static
+/// `CMDLIST_VTBL`.
 const fn xbox_discovery_slots() -> [XboxGraphicsCommandListExtensionFn; XBOX_CMDLIST_EXT_SLOT_COUNT]
 {
     [
@@ -4497,7 +4591,7 @@ const fn xbox_discovery_slots() -> [XboxGraphicsCommandListExtensionFn; XBOX_CMD
         xbox_ext_slot_76,
         xbox_ext_slot_77,
         xbox_ext_slot_78,
-        xbox_ext_slot_79,
+        xbox_cmdlist_ext_slot_139,
     ]
 }
 
@@ -4762,9 +4856,43 @@ mod tests {
             invalid_132,
             "[nyxia-d3d12] ID3D12GraphicsCommandListX.ext_slot[132] (this=live, a1=invalid) -> hr=0x80070057 (E_INVALIDARG)"
         );
+        let slot139 = format_xbox_cmdlist_ext_handler_trace(
+            139,
+            XboxCmdlistExtThisClass::Live,
+            XboxCmdlistExtTraceArgs::Slot139 {
+                allocator_present: true,
+                initial_state_present: true,
+                flags: 0x0000_0001,
+            },
+            S_OK,
+        )
+        .expect("slot 139 accepted line");
+        assert_eq!(
+            slot139,
+            "[nyxia-d3d12] ID3D12GraphicsCommandListX.ext_slot[139] (this=live, allocator=present, initial_state=present, flags=0x00000001) -> hr=0x00000000 (S_OK)"
+        );
+
+        let slot139_null_alloc = format_xbox_cmdlist_ext_handler_trace(
+            139,
+            XboxCmdlistExtThisClass::Live,
+            XboxCmdlistExtTraceArgs::Slot139 {
+                allocator_present: false,
+                initial_state_present: false,
+                flags: 0,
+            },
+            E_INVALIDARG,
+        )
+        .expect("slot 139 null allocator line");
+        assert_eq!(
+            slot139_null_alloc,
+            "[nyxia-d3d12] ID3D12GraphicsCommandListX.ext_slot[139] (this=live, allocator=null, initial_state=null, flags=0x00000000) -> hr=0x80070057 (E_INVALIDARG)"
+        );
+
         for line in [
             &slot131,
             &slot132,
+            &slot139,
+            &slot139_null_alloc,
             &null_line,
             &unregistered_line,
             &invalid_131,
@@ -4776,7 +4904,7 @@ mod tests {
             assert!(!line.contains("pointer"));
         }
 
-        for slot in [0u32, 59, 60, 130, 133, 140, u32::MAX] {
+        for slot in [0u32, 59, 60, 130, 133, 138, 140, u32::MAX] {
             assert!(
                 format_xbox_cmdlist_ext_handler_trace(
                     slot,
@@ -4808,12 +4936,34 @@ mod tests {
             )
             .is_none()
         );
+        assert!(
+            format_xbox_cmdlist_ext_handler_trace(
+                139,
+                XboxCmdlistExtThisClass::Live,
+                XboxCmdlistExtTraceArgs::Slot132 { a1: Some(1) },
+                S_OK,
+            )
+            .is_none()
+        );
+        assert!(
+            format_xbox_cmdlist_ext_handler_trace(
+                131,
+                XboxCmdlistExtThisClass::Live,
+                XboxCmdlistExtTraceArgs::Slot139 {
+                    allocator_present: true,
+                    initial_state_present: false,
+                    flags: 0,
+                },
+                S_OK,
+            )
+            .is_none()
+        );
     }
 
     #[test]
     fn xbox_cmdlist_ext_handler_trace_gating_first_hit_and_error_cap() {
         let mask = AtomicU64::new(0);
-        let counts = [AtomicU64::new(0), AtomicU64::new(0)];
+        let counts = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
         let ok131 = XboxCmdlistExtTraceArgs::Slot131 {
             a1: Some(0x12),
             a2: Some(0x34),
@@ -4835,9 +4985,10 @@ mod tests {
         assert_eq!(mask.load(Ordering::Relaxed), 0);
         assert_eq!(counts[0].load(Ordering::Relaxed), 0);
         assert_eq!(counts[1].load(Ordering::Relaxed), 0);
+        assert_eq!(counts[2].load(Ordering::Relaxed), 0);
 
         // Out-of-range slots do not touch the mask or counters.
-        for slot in [0u32, 59, 60, 130, 133, 140, u32::MAX] {
+        for slot in [0u32, 59, 60, 130, 133, 138, 140, u32::MAX] {
             assert!(
                 trace_xbox_cmdlist_ext_handler_with(
                     slot,
@@ -4854,6 +5005,7 @@ mod tests {
         assert_eq!(mask.load(Ordering::Relaxed), 0);
         assert_eq!(counts[0].load(Ordering::Relaxed), 0);
         assert_eq!(counts[1].load(Ordering::Relaxed), 0);
+        assert_eq!(counts[2].load(Ordering::Relaxed), 0);
 
         // First hit emits once; repeated successful calls are suppressed.
         let first = trace_xbox_cmdlist_ext_handler_with(
@@ -4904,6 +5056,7 @@ mod tests {
         assert_eq!(emitted_131, 16);
         assert_eq!(counts[0].load(Ordering::Relaxed), 20);
         assert_eq!(counts[1].load(Ordering::Relaxed), 0);
+        assert_eq!(counts[2].load(Ordering::Relaxed), 0);
 
         // Slot 132 has its own first-hit bit and refusal counter, unaffected by slot 131.
         let first_132 = trace_xbox_cmdlist_ext_handler_with(
@@ -4949,11 +5102,66 @@ mod tests {
         }
         assert_eq!(emitted_132, 16);
         assert_eq!(counts[1].load(Ordering::Relaxed), 20);
+        assert_eq!(counts[2].load(Ordering::Relaxed), 0);
         assert_eq!(mask.load(Ordering::Relaxed), 0b11);
+
+        // Slot 139 has its own first-hit bit and refusal counter, unaffected by slots 131/132.
+        let first_139 = trace_xbox_cmdlist_ext_handler_with(
+            139,
+            XboxCmdlistExtThisClass::Live,
+            XboxCmdlistExtTraceArgs::Slot139 {
+                allocator_present: true,
+                initial_state_present: false,
+                flags: 1,
+            },
+            S_OK,
+            true,
+            &mask,
+            &counts,
+        )
+        .expect("first slot 139 hit");
+        assert!(first_139.contains("ID3D12GraphicsCommandListX.ext_slot[139]"));
+        assert_eq!(mask.load(Ordering::Relaxed), 0b111);
+        assert_eq!(counts[2].load(Ordering::Relaxed), 0);
+        assert!(
+            trace_xbox_cmdlist_ext_handler_with(
+                139,
+                XboxCmdlistExtThisClass::Live,
+                XboxCmdlistExtTraceArgs::Slot139 {
+                    allocator_present: true,
+                    initial_state_present: false,
+                    flags: 1,
+                },
+                S_OK,
+                true,
+                &mask,
+                &counts,
+            )
+            .is_none()
+        );
+        let mut emitted_139 = 0usize;
+        for _ in 0..20 {
+            if trace_xbox_cmdlist_ext_handler_with(
+                139,
+                XboxCmdlistExtThisClass::Null,
+                XboxCmdlistExtTraceArgs::NotDecoded,
+                E_INVALIDARG,
+                true,
+                &mask,
+                &counts,
+            )
+            .is_some()
+            {
+                emitted_139 += 1;
+            }
+        }
+        assert_eq!(emitted_139, 16);
+        assert_eq!(counts[2].load(Ordering::Relaxed), 20);
+        assert_eq!(mask.load(Ordering::Relaxed), 0b111);
 
         // A first hit that is itself a refusal is still visible and counts toward the cap.
         let fresh_mask = AtomicU64::new(0);
-        let fresh_counts = [AtomicU64::new(0), AtomicU64::new(0)];
+        let fresh_counts = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
         assert!(
             trace_xbox_cmdlist_ext_handler_with(
                 132,
@@ -4968,6 +5176,7 @@ mod tests {
         );
         assert_eq!(fresh_counts[1].load(Ordering::Relaxed), 1);
         assert_eq!(fresh_counts[0].load(Ordering::Relaxed), 0);
+        assert_eq!(fresh_counts[2].load(Ordering::Relaxed), 0);
     }
 
     #[test]

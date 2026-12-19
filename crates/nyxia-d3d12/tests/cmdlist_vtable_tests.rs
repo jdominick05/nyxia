@@ -910,8 +910,8 @@ fn xbox_discovery_region_is_safe_bounded_e_notimpl() {
             !public.contains(&raw),
             "discovery slot {slot} must be disjoint from public slots"
         );
-        if slot == 131 || slot == 132 {
-            // Slots 131/132 are observed console-origin handlers exercised by
+        if slot == 131 || slot == 132 || slot == 139 {
+            // Slots 131/132/139 are observed console-origin handlers exercised by
             // cmdlist_ext_slots_tests.rs; remaining discovery slots stay generic E_NOTIMPL.
             continue;
         }
@@ -960,7 +960,7 @@ fn xbox_discovery_trace_formatter_is_bounded_and_pure() {
     for slot in [59u32, 140, u32::MAX] {
         assert!(format_xbox_cmdlist_ext_slot_trace(slot, this, 0, 0, 0).is_none());
     }
-    for slot in [60u32, 123, 139] {
+    for slot in [60u32, 123, 138] {
         let first = format_xbox_cmdlist_ext_slot_trace(slot, this, 0x1234, 0x5678, 0x9abc)
             .unwrap_or_else(|| panic!("slot {slot} must format"));
         let second = format_xbox_cmdlist_ext_slot_trace(slot, this, 0x1234, 0x5678, 0x9abc)
