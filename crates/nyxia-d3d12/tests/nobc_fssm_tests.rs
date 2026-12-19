@@ -2396,6 +2396,55 @@ fn read_pair_sgpr_ps_isa(src_sgpr: u32) -> Vec<u32> {
     words
 }
 
+/// Extract sorted, deduplicated member indices passed as the first index of
+/// any `OpAccessChain` whose base is a `PushConstant` `OpVariable`.
+fn extract_push_constant_member_indices(words: &[u32]) -> Vec<u32> {
+    use std::collections::{BTreeSet, HashMap, HashSet};
+
+    const OP_TYPE_INT: u16 = 21;
+    const OP_CONSTANT: u16 = 43;
+    const OP_VARIABLE: u16 = 59;
+    const OP_ACCESS_CHAIN: u16 = 65;
+    const SC_PUSH_CONSTANT: u32 = 9;
+
+    let mut int32_types = HashSet::new();
+    let mut int32_consts = HashMap::new();
+    let mut push_vars = HashSet::new();
+    let mut member_indices = BTreeSet::new();
+
+    let mut i = 5usize;
+    while i < words.len() {
+        let word = words[i];
+        let wc = (word >> 16) as usize;
+        let op = (word & 0xFFFF) as u16;
+        assert!(
+            wc >= 1 && i + wc <= words.len(),
+            "malformed SPIR-V word count"
+        );
+        let ops = &words[i + 1..i + wc];
+        match op {
+            OP_TYPE_INT if ops.len() >= 3 && ops[1] == 32 => {
+                int32_types.insert(ops[0]);
+            }
+            OP_CONSTANT if ops.len() >= 3 && int32_types.contains(&ops[0]) => {
+                int32_consts.insert(ops[1], ops[2]);
+            }
+            OP_VARIABLE if ops.len() >= 3 && ops[2] == SC_PUSH_CONSTANT => {
+                push_vars.insert(ops[1]);
+            }
+            OP_ACCESS_CHAIN if ops.len() >= 4 && push_vars.contains(&ops[2]) => {
+                if let Some(&member_idx) = int32_consts.get(&ops[3]) {
+                    member_indices.insert(member_idx);
+                }
+            }
+            _ => {}
+        }
+        i += wc;
+    }
+
+    member_indices.into_iter().collect()
+}
+
 #[test]
 fn table_and_heap_user_data_bindings_compile_and_validate() {
     let ps_isg = build_sig1_chunk(&[("TEXCOORD", 0, 0, 3, 0, 0xF)]);
@@ -2417,12 +2466,13 @@ fn table_and_heap_user_data_bindings_compile_and_validate() {
         (8, PushMemberKind::UVec2), // range 1
     ]];
 
-    // 1. Table 1-SGPR TablePtr32 (range 0 and range 1).
-    for range in [0u32, 1u32] {
+    // 1. Table 1-SGPR TablePtr32 (range 0 @ offset 0, range 1 @ offset 2).
+    let mut ptr32_modules = Vec::new();
+    for (range, offset) in [(0u32, 0u32), (1u32, 2u32)] {
         let entry = FssmUserDataEntry {
             param_index: 0,
             dword_count: 1,
-            root_dword_offset: range,
+            root_dword_offset: offset,
             sgpr_start: 8,
             flags: 0,
         };
@@ -2443,9 +2493,20 @@ fn table_and_heap_user_data_bindings_compile_and_validate() {
             "TablePtr32 range {range} spirv-val"
         );
         assert_eq!(extract_push_constant_blocks(&spv), expected_table_layout);
+        assert_eq!(
+            extract_push_constant_member_indices(&spv),
+            vec![range],
+            "TablePtr32 range {range} should access push-constant member {range}"
+        );
+        ptr32_modules.push(spv);
     }
+    assert_ne!(
+        ptr32_modules[0], ptr32_modules[1],
+        "TablePtr32 range 0 and range 1 should emit distinct SPIR-V modules"
+    );
 
     // 2. Table 2-SGPR TableLo/TableHi (range 0 @ offset 0, range 1 @ offset 2).
+    let mut lohi_modules = Vec::new();
     for (range, offset) in [(0u32, 0u32), (1u32, 2u32)] {
         let entry = FssmUserDataEntry {
             param_index: 0,
@@ -2471,7 +2532,17 @@ fn table_and_heap_user_data_bindings_compile_and_validate() {
             "TableLo/Hi range {range} spirv-val"
         );
         assert_eq!(extract_push_constant_blocks(&spv), expected_table_layout);
+        assert_eq!(
+            extract_push_constant_member_indices(&spv),
+            vec![range],
+            "TableLo/Hi range {range} should access push-constant member {range}"
+        );
+        lohi_modules.push(spv);
     }
+    assert_ne!(
+        lohi_modules[0], lohi_modules[1],
+        "TableLo/Hi range 0 and range 1 should emit distinct SPIR-V modules"
+    );
 
     // 3. ResourceHeap & SamplerHeap: 1-SGPR Ptr32 and 2-SGPR Lo/Hi.
     for (label, param) in [
@@ -2569,12 +2640,23 @@ fn table_and_heap_reject_invalid_user_data_shapes_with_specific_diagnostics() {
 
     let bad_table_cases = [
         (
+            "TablePtr32 odd root_dword_offset",
+            read_single_sgpr_ps_isa(8),
+            FssmUserDataEntry {
+                param_index: 0,
+                dword_count: 1,
+                root_dword_offset: 1,
+                sgpr_start: 8,
+                flags: 0,
+            },
+        ),
+        (
             "TablePtr32 range out of bounds",
             read_single_sgpr_ps_isa(8),
             FssmUserDataEntry {
                 param_index: 0,
                 dword_count: 1,
-                root_dword_offset: 2,
+                root_dword_offset: 4,
                 sgpr_start: 8,
                 flags: 0,
             },

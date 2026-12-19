@@ -741,13 +741,14 @@ fn build_root_layout_and_bindings(
                 }
                 RootParamMeta::Table { ranges, .. }
                     if entry.dword_count == 1
-                        && (entry.root_dword_offset as usize) < ranges.len() =>
+                        && entry.root_dword_offset % 2 == 0
+                        && ((entry.root_dword_offset / 2) as usize) < ranges.len() =>
                 {
                     bindings.push((
                         entry.sgpr_start as u8,
                         SgprBinding::TablePtr32 {
                             field,
-                            range: entry.root_dword_offset,
+                            range: entry.root_dword_offset / 2,
                         },
                     ));
                 }
