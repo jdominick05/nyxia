@@ -235,8 +235,12 @@ pub struct ID3D12CommandQueueVtbl {
     pub get_timestamp_frequency: unsafe extern "win64" fn(*mut c_void, *mut u64) -> HRESULT,
     /// `ID3D12CommandQueue::GetClockCalibration` (slot 17).
     pub get_clock_calibration: unsafe extern "win64" fn(*mut c_void, *mut u64, *mut u64) -> HRESULT,
-    /// `ID3D12CommandQueue::GetDesc` (slot 18).
-    pub get_desc: unsafe extern "win64" fn(*mut c_void) -> D3D12_COMMAND_QUEUE_DESC,
+    /// `ID3D12CommandQueue::GetDesc` (slot 18, dual-convention sret).
+    ///
+    /// Accepts both `(this, result)` (MSVC member order) and `(result, this)` (guest sret-first
+    /// order) on live queues, resolving roles by live-queue registry membership.
+    pub get_desc:
+        unsafe extern "win64" fn(*mut c_void, *mut c_void) -> *mut D3D12_COMMAND_QUEUE_DESC,
     /// Nyxia-owned Xbox queue discovery region (slots 19..=50, byte offset 152).
     pub xbox_discovery: ID3D12CommandQueueXboxDiscoveryVtbl,
 }
@@ -862,12 +866,78 @@ unsafe extern "win64" fn queue_wait(
     }
 }
 
-unsafe extern "win64" fn queue_get_desc(this: *mut c_void) -> D3D12_COMMAND_QUEUE_DESC {
-    // SAFETY: Valid `ID3D12CommandQueue` pointer.
-    let Some(obj) = (unsafe { ID3D12CommandQueue::from_raw(this) }) else {
-        return D3D12_COMMAND_QUEUE_DESC::default();
+#[derive(Clone, Copy, Debug)]
+struct ResolvedQueueSret {
+    this: *mut c_void,
+    result: *mut c_void,
+    this_is_queue: bool,
+    result_refused_queue: bool,
+}
+
+fn resolve_queue_sret(arg1: *mut c_void, arg2: *mut c_void) -> ResolvedQueueSret {
+    let a1 = arg1 as usize;
+    let a2 = arg2 as usize;
+    let (a1_is_queue, a2_is_queue) = {
+        let guard = active_queues().read().unwrap_or_else(|p| p.into_inner());
+        (
+            a1 != 0 && guard.contains(&a1),
+            a2 != 0 && guard.contains(&a2),
+        )
     };
-    obj.state.desc
+    if a1_is_queue {
+        if a2_is_queue {
+            ResolvedQueueSret {
+                this: arg1,
+                result: std::ptr::null_mut(),
+                this_is_queue: true,
+                result_refused_queue: true,
+            }
+        } else {
+            ResolvedQueueSret {
+                this: arg1,
+                result: arg2,
+                this_is_queue: true,
+                result_refused_queue: false,
+            }
+        }
+    } else if a2_is_queue {
+        ResolvedQueueSret {
+            this: arg2,
+            result: arg1,
+            this_is_queue: true,
+            result_refused_queue: false,
+        }
+    } else {
+        ResolvedQueueSret {
+            this: arg2,
+            result: arg1,
+            this_is_queue: false,
+            result_refused_queue: false,
+        }
+    }
+}
+
+unsafe extern "win64" fn queue_get_desc(
+    arg1: *mut c_void,
+    arg2: *mut c_void,
+) -> *mut D3D12_COMMAND_QUEUE_DESC {
+    let call = resolve_queue_sret(arg1, arg2);
+    if !call.this_is_queue
+        || call.result_refused_queue
+        || call.result.is_null()
+        || (call.result as usize) % align_of::<D3D12_COMMAND_QUEUE_DESC>() != 0
+    {
+        return std::ptr::null_mut();
+    }
+    // SAFETY: `this_is_queue` was confirmed by live-queue registry membership above.
+    let Some(obj) = (unsafe { ID3D12CommandQueue::from_raw(call.this) }) else {
+        return std::ptr::null_mut();
+    };
+    let result = call.result.cast::<D3D12_COMMAND_QUEUE_DESC>();
+    // SAFETY: `result` is a non-null, aligned out pointer that is not a registered live queue
+    // pointer; the caller provides writable storage for one descriptor.
+    unsafe { std::ptr::write(result, obj.state.desc) };
+    result
 }
 
 unsafe extern "win64" fn queue_get_timestamp_frequency(

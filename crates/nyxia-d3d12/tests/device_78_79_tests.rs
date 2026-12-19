@@ -184,7 +184,10 @@ fn resource_ref_count(ptr: *mut c_void) -> u32 {
 fn resource_desc(ptr: *mut c_void) -> D3D12_RESOURCE_DESC {
     // SAFETY: `ptr` is a live ID3D12Resource COM pointer.
     let res = unsafe { &*(ptr as *const ID3D12Resource) };
-    unsafe { ((*res.vtbl).get_desc)(ptr) }
+    let mut desc = D3D12_RESOURCE_DESC::buffer(0, 0);
+    let ret = unsafe { ((*res.vtbl).get_desc)(ptr, std::ptr::from_mut(&mut desc).cast()) };
+    assert_eq!(ret, std::ptr::from_mut(&mut desc));
+    desc
 }
 
 fn resource_gpu_va(ptr: *mut c_void) -> u64 {

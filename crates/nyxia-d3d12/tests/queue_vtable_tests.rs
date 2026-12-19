@@ -205,7 +205,8 @@ fn queue_query_interface_refcount_and_lifecycle() {
     type QueryInterfaceFn =
         unsafe extern "win64" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT;
     type ReleaseFn = unsafe extern "win64" fn(*mut c_void) -> u32;
-    type GetDescFn = unsafe extern "win64" fn(*mut c_void) -> D3D12_COMMAND_QUEUE_DESC;
+    type GetDescFn =
+        unsafe extern "win64" fn(*mut c_void, *mut c_void) -> *mut D3D12_COMMAND_QUEUE_DESC;
     type SetMarkerFn = unsafe extern "win64" fn(*mut c_void, u32, *const c_void, u32);
     type TailFn = unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> i32;
 
@@ -248,7 +249,10 @@ fn queue_query_interface_refcount_and_lifecycle() {
     let get_desc = slot_fn!(raw, 18usize, GetDescFn);
     let set_marker = slot_fn!(raw, 11usize, SetMarkerFn);
     let discovery_slot = slot_fn!(raw, XBOX_QUEUE_EXT_BASE_SLOT as usize, TailFn);
-    assert_eq!(unsafe { get_desc(qp) }, non_default_desc());
+    let mut out_desc = D3D12_COMMAND_QUEUE_DESC::default();
+    let ret = unsafe { get_desc(qp, std::ptr::from_mut(&mut out_desc).cast()) };
+    assert_eq!(ret, std::ptr::from_mut(&mut out_desc));
+    assert_eq!(out_desc, non_default_desc());
     unsafe { set_marker(qp, 0, std::ptr::null(), 0) };
     assert_eq!(unsafe { discovery_slot(qp, 0, 0, 0) }, E_NOTIMPL);
 
@@ -260,33 +264,100 @@ fn queue_query_interface_refcount_and_lifecycle() {
 #[test]
 fn queue_get_desc_round_trip() {
     let desc = non_default_desc();
-    let queue = new_command_queue(
-        Arc::new(MockHost::new()),
-        Arc::new(UploadTracker::default()),
-        desc,
-    );
+    let desc2 = D3D12_COMMAND_QUEUE_DESC {
+        ty: 2,
+        priority: 100,
+        flags: 1,
+        node_mask: 0x3,
+    };
+    let host: Arc<dyn HostGpu> = Arc::new(MockHost::new());
+    let tracker = Arc::new(UploadTracker::default());
+    let queue = new_command_queue(Arc::clone(&host), Arc::clone(&tracker), desc);
+    let queue2 = new_command_queue(host, tracker, desc2);
     let qp = queue.as_void_ptr();
+    let qp2 = queue2.as_void_ptr();
     let q_vt = unsafe { &*queue.vtbl };
     let raw = unsafe { *(qp as *const *const usize) };
     let header_before = unsafe { *(qp as *const usize) };
+    let header2_before = unsafe { *(qp2 as *const usize) };
 
-    assert_eq!(unsafe { (q_vt.get_desc)(qp) }, desc);
-    assert_eq!(
-        unsafe { (q_vt.get_desc)(std::ptr::null_mut()) },
-        D3D12_COMMAND_QUEUE_DESC::default()
-    );
-
-    type GetDescFn = unsafe extern "win64" fn(*mut c_void) -> D3D12_COMMAND_QUEUE_DESC;
+    type GetDescFn =
+        unsafe extern "win64" fn(*mut c_void, *mut c_void) -> *mut D3D12_COMMAND_QUEUE_DESC;
     let raw_get_desc = slot_fn!(raw, 18usize, GetDescFn);
-    assert_eq!(unsafe { raw_get_desc(qp) }, desc);
-    assert_eq!(
-        unsafe { raw_get_desc(std::ptr::null_mut()) },
-        D3D12_COMMAND_QUEUE_DESC::default()
-    );
-    assert_eq!(unsafe { (q_vt.get_desc)(qp) }, desc);
+
+    // MSVC C++ member convention: (this, out).
+    let sentinel = D3D12_COMMAND_QUEUE_DESC {
+        ty: 0x5A5A_5A5A,
+        priority: -1,
+        flags: 0xA5A5_A5A5,
+        node_mask: 0xDEAD_BEEF,
+    };
+    let mut out_msvc = sentinel;
+    let ret = unsafe { (q_vt.get_desc)(qp, std::ptr::from_mut(&mut out_msvc).cast()) };
+    assert_eq!(ret, std::ptr::from_mut(&mut out_msvc));
+    assert_eq!(out_msvc, desc);
+    assert_eq!(unsafe { *(qp as *const usize) }, header_before);
     assert_eq!(queue.ref_count(), 1);
+
+    // C/Rust sret-first convention: (out, this).
+    let mut out_sret = sentinel;
+    let ret = unsafe { raw_get_desc(std::ptr::from_mut(&mut out_sret).cast(), qp) };
+    assert_eq!(ret, std::ptr::from_mut(&mut out_sret));
+    assert_eq!(out_sret, desc);
+    assert_eq!(unsafe { *(qp as *const usize) }, header_before);
+    assert_eq!(queue.ref_count(), 1);
+
+    // Invalid / ambiguous calls refuse without writing or mutating live objects.
+    let mut untouched = sentinel;
+    assert!(
+        unsafe {
+            (q_vt.get_desc)(
+                std::ptr::null_mut(),
+                std::ptr::from_mut(&mut untouched).cast(),
+            )
+        }
+        .is_null()
+    );
+    assert_eq!(untouched, sentinel);
+    assert!(
+        unsafe {
+            raw_get_desc(
+                std::ptr::from_mut(&mut untouched).cast(),
+                std::ptr::null_mut(),
+            )
+        }
+        .is_null()
+    );
+    assert_eq!(untouched, sentinel);
+    assert!(unsafe { (q_vt.get_desc)(qp, std::ptr::null_mut()) }.is_null());
+    assert!(unsafe { raw_get_desc(std::ptr::null_mut(), qp) }.is_null());
+
+    // Misaligned output buffer is rejected without writing.
+    let mut buf = [0xA5u8; std::mem::size_of::<D3D12_COMMAND_QUEUE_DESC>() + 8];
+    let misaligned = unsafe { buf.as_mut_ptr().add(1) };
+    assert!(unsafe { (q_vt.get_desc)(qp, misaligned.cast()) }.is_null());
+    assert!(unsafe { raw_get_desc(misaligned.cast(), qp) }.is_null());
+    assert!(buf.iter().all(|&b| b == 0xA5));
+
+    // Self-alias and two live queues are rejected without corrupting either object.
+    assert!(unsafe { (q_vt.get_desc)(qp, qp) }.is_null());
+    assert!(unsafe { (q_vt.get_desc)(qp, qp2) }.is_null());
+    assert!(unsafe { (q_vt.get_desc)(qp2, qp) }.is_null());
+    assert_eq!(unsafe { *(qp as *const usize) }, header_before);
+    assert_eq!(unsafe { *(qp2 as *const usize) }, header2_before);
+    assert_eq!(queue.ref_count(), 1);
+    assert_eq!(queue2.ref_count(), 1);
+
+    // Dropped queue is unregistered and refused.
+    drop(queue2);
+    let mut stale_out = sentinel;
+    assert!(unsafe { (q_vt.get_desc)(qp2, std::ptr::from_mut(&mut stale_out).cast()) }.is_null());
+    assert!(unsafe { (q_vt.get_desc)(std::ptr::from_mut(&mut stale_out).cast(), qp2) }.is_null());
+    assert_eq!(stale_out, sentinel);
+
     assert_eq!(unsafe { *(qp as *const usize) }, header_before);
     assert_eq!(unsafe { *(qp as *const usize) }, queue.vtbl as usize);
+    assert_eq!(queue.ref_count(), 1);
 }
 
 #[test]

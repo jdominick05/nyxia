@@ -1,8 +1,10 @@
 //! `ID3D12Resource` COM object and sound `Map`/`Unmap` shadow-buffer staging.
 
+use std::collections::HashSet;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::mem::align_of;
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 
 use gantry_host_api::resource::{Format, MemoryClass};
 use gantry_host_api::{BufferId, GpuResult, HostGpu, TextureId};
@@ -275,6 +277,50 @@ impl UploadTracker {
     }
 }
 
+/// Process-wide registry of live `ID3D12Resource` COM object pointers.
+///
+/// Stores only integer addresses; pointers are never dereferenced while the lock is held.
+static ACTIVE_RESOURCES: OnceLock<RwLock<HashSet<usize>>> = OnceLock::new();
+
+fn active_resources() -> &'static RwLock<HashSet<usize>> {
+    ACTIVE_RESOURCES.get_or_init(|| RwLock::new(HashSet::new()))
+}
+
+fn register_resource(this: *mut c_void) {
+    let key = this as usize;
+    if key == 0 {
+        return;
+    }
+    active_resources()
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key);
+}
+
+fn unregister_resource(this: *mut c_void) {
+    let key = this as usize;
+    if key == 0 {
+        return;
+    }
+    active_resources()
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&key);
+}
+
+/// Return `true` if `this` currently refers to a live registered `ID3D12Resource`.
+#[must_use]
+pub fn is_active_resource(this: *const c_void) -> bool {
+    let key = this as usize;
+    if key == 0 {
+        return false;
+    }
+    active_resources()
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&key)
+}
+
 /// `ID3D12Resource` Win64 COM vtable.
 #[repr(C)]
 pub struct ID3D12ResourceVtbl {
@@ -298,8 +344,11 @@ pub struct ID3D12ResourceVtbl {
         unsafe extern "win64" fn(*mut c_void, u32, *const D3D12_RANGE, *mut *mut c_void) -> HRESULT,
     /// `ID3D12Resource::Unmap`.
     pub unmap: unsafe extern "win64" fn(*mut c_void, u32, *const D3D12_RANGE),
-    /// `ID3D12Resource::GetDesc`.
-    pub get_desc: unsafe extern "win64" fn(*mut c_void) -> D3D12_RESOURCE_DESC,
+    /// `ID3D12Resource::GetDesc` (dual-convention sret).
+    ///
+    /// Accepts both `(this, result)` (MSVC member order) and `(result, this)` (guest sret-first
+    /// order) on live resources, resolving roles by live-resource registry membership.
+    pub get_desc: unsafe extern "win64" fn(*mut c_void, *mut c_void) -> *mut D3D12_RESOURCE_DESC,
     /// `ID3D12Resource::GetGPUVirtualAddress`.
     pub get_gpu_virtual_address: unsafe extern "win64" fn(*mut c_void) -> D3D12_GPU_VIRTUAL_ADDRESS,
     /// `ID3D12Resource::WriteToSubresource`.
@@ -323,6 +372,17 @@ pub struct ID3D12ResourceVtbl {
 pub struct ResourceState {
     /// Shared resource payload.
     pub inner: Arc<ResourceInner>,
+    /// Registered COM object pointer cleared from `ACTIVE_RESOURCES` on drop.
+    com_this: AtomicUsize,
+}
+
+impl Drop for ResourceState {
+    fn drop(&mut self) {
+        let this = self.com_this.load(Ordering::Acquire);
+        if this != 0 {
+            unregister_resource(this as *mut c_void);
+        }
+    }
 }
 
 impl ComImpl for ResourceState {
@@ -461,7 +521,17 @@ fn new_resource_inner(
         guest_allocation,
     });
     upload_tracker.register(&inner);
-    ComObject::new(&RESOURCE_VTBL, ResourceState { inner })
+    let ptr = ComObject::new(
+        &RESOURCE_VTBL,
+        ResourceState {
+            inner,
+            com_this: AtomicUsize::new(0),
+        },
+    );
+    let this = ptr.as_void_ptr();
+    ptr.state.com_this.store(this as usize, Ordering::Release);
+    register_resource(this);
+    ptr
 }
 
 unsafe extern "win64" fn resource_map(
@@ -489,12 +559,78 @@ unsafe extern "win64" fn resource_unmap(
     obj.state.inner.unmap();
 }
 
-unsafe extern "win64" fn resource_get_desc(this: *mut c_void) -> D3D12_RESOURCE_DESC {
-    // SAFETY: Caller passes a valid `ID3D12Resource`.
-    let Some(obj) = (unsafe { ID3D12Resource::from_raw(this) }) else {
-        return D3D12_RESOURCE_DESC::buffer(0, 0);
+#[derive(Clone, Copy, Debug)]
+struct ResolvedResourceSret {
+    this: *mut c_void,
+    result: *mut c_void,
+    this_is_resource: bool,
+    result_refused_resource: bool,
+}
+
+fn resolve_resource_sret(arg1: *mut c_void, arg2: *mut c_void) -> ResolvedResourceSret {
+    let a1 = arg1 as usize;
+    let a2 = arg2 as usize;
+    let (a1_is_resource, a2_is_resource) = {
+        let guard = active_resources().read().unwrap_or_else(|p| p.into_inner());
+        (
+            a1 != 0 && guard.contains(&a1),
+            a2 != 0 && guard.contains(&a2),
+        )
     };
-    obj.state.inner.desc
+    if a1_is_resource {
+        if a2_is_resource {
+            ResolvedResourceSret {
+                this: arg1,
+                result: std::ptr::null_mut(),
+                this_is_resource: true,
+                result_refused_resource: true,
+            }
+        } else {
+            ResolvedResourceSret {
+                this: arg1,
+                result: arg2,
+                this_is_resource: true,
+                result_refused_resource: false,
+            }
+        }
+    } else if a2_is_resource {
+        ResolvedResourceSret {
+            this: arg2,
+            result: arg1,
+            this_is_resource: true,
+            result_refused_resource: false,
+        }
+    } else {
+        ResolvedResourceSret {
+            this: arg2,
+            result: arg1,
+            this_is_resource: false,
+            result_refused_resource: false,
+        }
+    }
+}
+
+unsafe extern "win64" fn resource_get_desc(
+    arg1: *mut c_void,
+    arg2: *mut c_void,
+) -> *mut D3D12_RESOURCE_DESC {
+    let call = resolve_resource_sret(arg1, arg2);
+    if !call.this_is_resource
+        || call.result_refused_resource
+        || call.result.is_null()
+        || (call.result as usize) % align_of::<D3D12_RESOURCE_DESC>() != 0
+    {
+        return std::ptr::null_mut();
+    }
+    // SAFETY: `this_is_resource` was confirmed by live-resource registry membership above.
+    let Some(obj) = (unsafe { ID3D12Resource::from_raw(call.this) }) else {
+        return std::ptr::null_mut();
+    };
+    let result = call.result.cast::<D3D12_RESOURCE_DESC>();
+    // SAFETY: `result` is a non-null, aligned out pointer that is not a registered live resource
+    // pointer; the caller provides writable storage for one descriptor.
+    unsafe { std::ptr::write(result, obj.state.inner.desc) };
+    result
 }
 
 unsafe extern "win64" fn resource_get_gpu_virtual_address(
