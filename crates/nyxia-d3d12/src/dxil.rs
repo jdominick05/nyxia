@@ -4364,10 +4364,42 @@ impl DxilCfg {
         Self::dominates_ts(&self.reachable, &self.dom_tin, &self.dom_tout, a, b)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn contract_backedge_target(
+        u: usize,
+        target: usize,
+        loop_exit: &HashMap<usize, usize>,
+        stop_header: Option<usize>,
+        scope: Option<&std::collections::HashSet<usize>>,
+        reachable: &[bool],
+        dom_tin: &[usize],
+        dom_tout: &[usize],
+    ) -> Option<usize> {
+        let mut cur = target;
+        while Self::dominates_ts(reachable, dom_tin, dom_tout, cur, u) {
+            if Some(cur) == stop_header {
+                return None;
+            }
+            let &ex = loop_exit.get(&cur)?;
+            if ex == cur {
+                return None;
+            }
+            if scope.is_some_and(|body| !body.contains(&ex)) {
+                return None;
+            }
+            cur = ex;
+        }
+        if scope.is_some_and(|body| !body.contains(&cur)) {
+            return None;
+        }
+        Some(cur)
+    }
+
     fn compute_forward_ipdom(
         n: usize,
         rpo: &[usize],
         succs: &[Vec<usize>],
+        loop_exit: &HashMap<usize, usize>,
         reachable: &[bool],
         dom_tin: &[usize],
         dom_tout: &[usize],
@@ -4378,9 +4410,18 @@ impl DxilCfg {
         for &u in rpo {
             let mut has_fwd = false;
             for &v in &succs[u] {
-                if !Self::dominates_ts(reachable, dom_tin, dom_tout, v, u) {
-                    rev_succs[v].push(u);
-                    rev_preds[u].push(v);
+                let dest = if Self::dominates_ts(reachable, dom_tin, dom_tout, v, u) {
+                    Self::contract_backedge_target(
+                        u, v, loop_exit, None, None, reachable, dom_tin, dom_tout,
+                    )
+                } else {
+                    Some(v)
+                };
+                if let Some(d) = dest {
+                    if !rev_preds[u].contains(&d) {
+                        rev_succs[d].push(u);
+                        rev_preds[u].push(d);
+                    }
                     has_fwd = true;
                 }
             }
@@ -4416,10 +4457,13 @@ impl DxilCfg {
         Self::compute_idom(n + 1, vexit, &rev_rpo, &rev_rpo_pos, &rev_preds)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn compute_loop_ipdom(
         n: usize,
+        header: usize,
         body: &std::collections::HashSet<usize>,
         succs: &[Vec<usize>],
+        loop_exit: &HashMap<usize, usize>,
         reachable: &[bool],
         dom_tin: &[usize],
         dom_tout: &[usize],
@@ -4430,9 +4474,32 @@ impl DxilCfg {
         for &u in body {
             let mut has_fwd = false;
             for &v in &succs[u] {
-                if body.contains(&v) && !Self::dominates_ts(reachable, dom_tin, dom_tout, v, u) {
-                    rev_succs[v].push(u);
-                    rev_preds[u].push(v);
+                if !body.contains(&v) {
+                    continue;
+                }
+                let dest = if Self::dominates_ts(reachable, dom_tin, dom_tout, v, u) {
+                    if v == header {
+                        None
+                    } else {
+                        Self::contract_backedge_target(
+                            u,
+                            v,
+                            loop_exit,
+                            Some(header),
+                            Some(body),
+                            reachable,
+                            dom_tin,
+                            dom_tout,
+                        )
+                    }
+                } else {
+                    Some(v)
+                };
+                if let Some(d) = dest {
+                    if !rev_preds[u].contains(&d) {
+                        rev_succs[d].push(u);
+                        rev_preds[u].push(d);
+                    }
                     has_fwd = true;
                 }
             }
@@ -4655,14 +4722,11 @@ impl DxilCfg {
                 .map(|(&h, _)| h);
         }
 
-        // Pass 3: Global forward post-dominators (lazy per-loop post-dominators cached below).
-        let ipdom = Self::compute_forward_ipdom(n, &rpo, &succs, &reachable, &dom_tin, &dom_tout);
-        let mut loop_ipdom_cache: HashMap<usize, Vec<usize>> = HashMap::new();
-
-        // Pass 4: Loop exit resolution (outermost-to-innermost).
+        // Pass 3: Loop exit resolution (outermost-to-innermost).
         let mut loop_headers_rpo: Vec<usize> = loop_latches.keys().copied().collect();
         loop_headers_rpo.sort_by_key(|&h| rpo_pos[h]);
 
+        let mut pre_exit_ipdom: Option<Vec<usize>> = None;
         let mut loop_exit: HashMap<usize, usize> = HashMap::new();
         for &h in &loop_headers_rpo {
             let body = &loop_body[&h];
@@ -4677,7 +4741,19 @@ impl DxilCfg {
             if exits.len() == 1 {
                 loop_exit.insert(h, exits[0]);
             } else if exits.is_empty() {
-                let m = ipdom[h];
+                let empty_exits = HashMap::new();
+                let fallback = pre_exit_ipdom.get_or_insert_with(|| {
+                    Self::compute_forward_ipdom(
+                        n,
+                        &rpo,
+                        &succs,
+                        &empty_exits,
+                        &reachable,
+                        &dom_tin,
+                        &dom_tout,
+                    )
+                });
+                let m = fallback[h];
                 if m < n && !body.contains(&m) {
                     loop_exit.insert(h, m);
                 } else {
@@ -4704,6 +4780,12 @@ impl DxilCfg {
                 }
             }
         }
+
+        // Pass 4: Global forward post-dominators (lazy per-loop post-dominators cached below).
+        let ipdom = Self::compute_forward_ipdom(
+            n, &rpo, &succs, &loop_exit, &reachable, &dom_tin, &dom_tout,
+        );
+        let mut loop_ipdom_cache: HashMap<usize, Vec<usize>> = HashMap::new();
 
         // Pass 5: Header split detection (Shape B) & initial synthetic continue blocks (Shape A1).
         let mut loop_hdr_split: HashSet<usize> = HashSet::new();
@@ -5071,7 +5153,9 @@ impl DxilCfg {
                     // Case 2c: Both arms stay inside loop `h`.
                     let body = &loop_body[&h];
                     let ipdom_h = loop_ipdom_cache.entry(h).or_insert_with(|| {
-                        Self::compute_loop_ipdom(n, body, &succs, &reachable, &dom_tin, &dom_tout)
+                        Self::compute_loop_ipdom(
+                            n, h, body, &succs, &loop_exit, &reachable, &dom_tin, &dom_tout,
+                        )
                     });
                     let m_h = ipdom_h[b];
                     if m_h < n && body.contains(&m_h) {
@@ -5105,13 +5189,33 @@ impl DxilCfg {
                     while let Some(cur) = fstack.pop() {
                         let mut any_fwd = false;
                         for &v in &succs[cur] {
-                            if body.contains(&v)
-                                && !Self::dominates_ts(&reachable, &dom_tin, &dom_tout, v, cur)
-                            {
+                            if !body.contains(&v) {
+                                continue;
+                            }
+                            let dest =
+                                if Self::dominates_ts(&reachable, &dom_tin, &dom_tout, v, cur) {
+                                    if v == h {
+                                        None
+                                    } else {
+                                        Self::contract_backedge_target(
+                                            cur,
+                                            v,
+                                            &loop_exit,
+                                            Some(h),
+                                            Some(body),
+                                            &reachable,
+                                            &dom_tin,
+                                            &dom_tout,
+                                        )
+                                    }
+                                } else {
+                                    Some(v)
+                                };
+                            if let Some(d) = dest {
                                 any_fwd = true;
-                                if !seen[v] {
-                                    seen[v] = true;
-                                    fstack.push(v);
+                                if !seen[d] {
+                                    seen[d] = true;
+                                    fstack.push(d);
                                 }
                             }
                         }
@@ -11553,5 +11657,112 @@ mod dxil_cfg_unit_tests {
                 "loop without structured exit in DXIL"
             ))
         ));
+    }
+
+    #[test]
+    fn cfg_unit_backedge_contraction_topologies_and_multistep() {
+        // Topology 1: outer if around loop with dedicated continue block.
+        // 0 -> {1, 4}, 1 -> 2, 2 -> {4, 3}, 3 -> 1, 4: ret
+        let t1 = vec![br_cond(1, 4), br(2), br_cond(4, 3), br(1), ret()];
+        let cfg1 = DxilCfg::analyze(&t1).expect("outer if + dedicated continue");
+        assert_eq!(cfg1.sel_merge_node[&0], NodeId::Real(4));
+        assert!(matches!(cfg1.loop_merge_node[&1], NodeId::Synth(_)));
+        assert_eq!(cfg1.loop_cont_node[&1], NodeId::Real(3));
+        assert_unique_merges(&cfg1);
+
+        // Topology 2: chained early exits before nested bottom-tested loops with dedicated continues.
+        let t2 = vec![
+            br_cond(1, 10), // 0: B0
+            br_cond(10, 2), // 1: B1
+            br_cond(3, 6),  // 2: H_out (split)
+            br(4),          // 3: B_pre1
+            br_cond(6, 5),  // 4: H_in1
+            br(4),          // 5: C_in1
+            br(7),          // 6: J
+            br_cond(9, 8),  // 7: H_in2
+            br(7),          // 8: C_in2
+            br_cond(10, 2), // 9: L_out
+            ret(),          // 10: Exit
+        ];
+        let cfg2 = DxilCfg::analyze(&t2).expect("chained exits + nested dedicated continues");
+        assert!(cfg2.loop_hdr_split.contains(&2));
+        assert_eq!(cfg2.sel_merge_node[&0], NodeId::Real(10));
+        assert!(matches!(cfg2.sel_merge_node[&1], NodeId::Synth(_)));
+        assert!(matches!(cfg2.loop_merge_node[&2], NodeId::Synth(_)));
+        assert_eq!(cfg2.sel_merge_node[&2], NodeId::Real(6));
+        assert!(matches!(cfg2.loop_merge_node[&4], NodeId::Synth(_)));
+        assert_eq!(cfg2.loop_cont_node[&4], NodeId::Real(5));
+        assert_eq!(cfg2.loop_merge_node[&7], NodeId::Real(9));
+        assert_eq!(cfg2.loop_cont_node[&7], NodeId::Real(8));
+        assert!(matches!(cfg2.sel_merge_node[&9], NodeId::Synth(_)));
+        assert_unique_merges(&cfg2);
+
+        // Topology 3: outer loop with header if, inner loop with dedicated continue, fwd_leaves.
+        // 0 -> 1, 1 -> {2, 5}, 2 -> {4, 3}, 3 -> 2, 4 -> 1, 5 -> {6, 1}, 6: ret
+        let t3 = vec![
+            br(1),         // 0
+            br_cond(2, 5), // 1: H_out (split)
+            br_cond(4, 3), // 2: H_in
+            br(2),         // 3: C_in
+            br(1),         // 4: L1
+            br_cond(6, 1), // 5: L2
+            ret(),         // 6: Exit
+        ];
+        let cfg3 = DxilCfg::analyze(&t3).expect("outer loop if + inner dedicated continue");
+        assert!(cfg3.loop_hdr_split.contains(&1));
+        assert_eq!(cfg3.loop_merge_node[&1], NodeId::Real(6));
+        assert_eq!(cfg3.loop_cont_node[&2], NodeId::Real(3));
+        assert_eq!(cfg3.loop_merge_node[&2], NodeId::Real(4));
+        assert!(matches!(cfg3.sel_merge_node[&1], NodeId::Synth(_)));
+        assert_unique_merges(&cfg3);
+
+        // Multi-step contraction: inner loop exits directly to enclosing loop header `h_out`.
+        // 0 -> {1, 4}, 1 (h_out) -> {2, 4}, 2 (h_in) -> {1, 3}, 3 (c_in) -> 2, 4: exit
+        // Here loop_body[2] = {2, 3}, loop_exit[2] = 1 (h_out), loop_exit[1] = 4.
+        // For u = 3 -> v = 2: both 2 and 1 dominate 3!
+        // Single-step contraction 3 -> 1 would leave a cycle; multi-step resolves 3 -> 1 -> 4.
+        let multistep = vec![
+            br_cond(1, 4), // 0: outer if
+            br_cond(2, 4), // 1: h_out (exits to 4)
+            br_cond(1, 3), // 2: h_in (exits directly to h_out = 1)
+            br(2),         // 3: c_in (dedicated continue backedge to 2)
+            ret(),         // 4: exit
+        ];
+        // Directly verify contract_backedge_target multi-step walk & stop_header guard.
+        let mut loop_exit = HashMap::new();
+        loop_exit.insert(2, 1);
+        loop_exit.insert(1, 4);
+        // Dominance timestamps for 0 -> 1 -> 2 -> 3, 0 -> 4:
+        let reachable = vec![true, true, true, true, true];
+        let dom_tin = vec![0, 1, 2, 3, 4];
+        let dom_tout = vec![5, 4, 4, 4, 5];
+        let outer_body: std::collections::HashSet<usize> = [1, 2, 3].into_iter().collect();
+        // Global contraction walks 2 -> 1 -> 4.
+        assert_eq!(
+            DxilCfg::contract_backedge_target(
+                3, 2, &loop_exit, None, None, &reachable, &dom_tin, &dom_tout
+            ),
+            Some(4)
+        );
+        // Inside h_out scope with stop_header = Some(1), walking 2 -> 1 stops cleanly with None.
+        assert_eq!(
+            DxilCfg::contract_backedge_target(
+                3,
+                2,
+                &loop_exit,
+                Some(1),
+                Some(&outer_body),
+                &reachable,
+                &dom_tin,
+                &dom_tout
+            ),
+            None
+        );
+        // Ensure full analyze handles or rejects cleanly without hanging/cycling.
+        let res = DxilCfg::analyze(&multistep);
+        assert!(res.is_ok() || matches!(res, Err(ShaderBridgeError::UnsupportedDxil(_))));
+        if let Ok(cfg) = res {
+            assert_unique_merges(&cfg);
+        }
     }
 }
