@@ -89,12 +89,13 @@ use crate::trace::{
     trace_create_descriptor_heap, trace_create_pipeline_state, trace_create_pipeline_state_slot,
     trace_create_query_heap, trace_create_reserved_resource2, trace_create_sampler2,
     trace_create_shader_cache_session, trace_device_slot, trace_open_existing_heap_from_address,
-    trace_pso_diag, trace_xbox_create_command_list, trace_xbox_create_command_queue,
-    trace_xbox_create_committed_resource3, trace_xbox_create_compute_pipeline_state_x,
-    trace_xbox_create_placed_resource_x, trace_xbox_create_sampler_x,
-    trace_xbox_create_shader_resource_view_x, trace_xbox_create_unordered_access_view_x,
-    trace_xbox_get_resource_allocation_info1, trace_xbox_map_virtual_memory_x,
-    trace_xbox_schedule_frame_event_x, trace_xbox_set_frame_interval_x,
+    trace_pso_diag, trace_rtv_dsv_create, trace_xbox_create_command_list,
+    trace_xbox_create_command_queue, trace_xbox_create_committed_resource3,
+    trace_xbox_create_compute_pipeline_state_x, trace_xbox_create_placed_resource_x,
+    trace_xbox_create_sampler_x, trace_xbox_create_shader_resource_view_x,
+    trace_xbox_create_unordered_access_view_x, trace_xbox_get_resource_allocation_info1,
+    trace_xbox_map_virtual_memory_x, trace_xbox_schedule_frame_event_x,
+    trace_xbox_set_frame_interval_x,
 };
 use crate::types::{
     D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_12_2, D3D_ROOT_SIGNATURE_VERSION_1_1,
@@ -3071,6 +3072,76 @@ unsafe extern "win64" fn dev_create_unordered_access_view(
     }
 }
 
+/// Return a static privacy-safe name for a Gantry [`Format`].
+const fn format_name(fmt: Format) -> &'static str {
+    match fmt {
+        Format::R32G32B32A32Float => "R32G32B32A32Float",
+        Format::R32G32B32A32Uint => "R32G32B32A32Uint",
+        Format::R32G32B32A32Sint => "R32G32B32A32Sint",
+        Format::R32G32B32Float => "R32G32B32Float",
+        Format::R16G16B16A16Float => "R16G16B16A16Float",
+        Format::R16G16B16A16Unorm => "R16G16B16A16Unorm",
+        Format::R16G16B16A16Uint => "R16G16B16A16Uint",
+        Format::R16G16B16A16Snorm => "R16G16B16A16Snorm",
+        Format::R16G16B16A16Sint => "R16G16B16A16Sint",
+        Format::R32G32Float => "R32G32Float",
+        Format::R32G32Uint => "R32G32Uint",
+        Format::R32G32Sint => "R32G32Sint",
+        Format::D32FloatS8Uint => "D32FloatS8Uint",
+        Format::R10G10B10A2Unorm => "R10G10B10A2Unorm",
+        Format::R10G10B10A2Uint => "R10G10B10A2Uint",
+        Format::R11G11B10Float => "R11G11B10Float",
+        Format::R8G8B8A8Unorm => "R8G8B8A8Unorm",
+        Format::R8G8B8A8UnormSrgb => "R8G8B8A8UnormSrgb",
+        Format::R8G8B8A8Uint => "R8G8B8A8Uint",
+        Format::R8G8B8A8Snorm => "R8G8B8A8Snorm",
+        Format::R8G8B8A8Sint => "R8G8B8A8Sint",
+        Format::R16G16Float => "R16G16Float",
+        Format::R16G16Unorm => "R16G16Unorm",
+        Format::R16G16Uint => "R16G16Uint",
+        Format::R16G16Snorm => "R16G16Snorm",
+        Format::R16G16Sint => "R16G16Sint",
+        Format::D32Float => "D32Float",
+        Format::R32Float => "R32Float",
+        Format::R32Uint => "R32Uint",
+        Format::R32Sint => "R32Sint",
+        Format::D24UnormS8Uint => "D24UnormS8Uint",
+        Format::R8G8Unorm => "R8G8Unorm",
+        Format::R8G8Uint => "R8G8Uint",
+        Format::R8G8Snorm => "R8G8Snorm",
+        Format::R8G8Sint => "R8G8Sint",
+        Format::R16Float => "R16Float",
+        Format::D16Unorm => "D16Unorm",
+        Format::R16Unorm => "R16Unorm",
+        Format::R16Uint => "R16Uint",
+        Format::R16Snorm => "R16Snorm",
+        Format::R16Sint => "R16Sint",
+        Format::R8Unorm => "R8Unorm",
+        Format::R8Uint => "R8Uint",
+        Format::R8Snorm => "R8Snorm",
+        Format::R8Sint => "R8Sint",
+        Format::A8Unorm => "A8Unorm",
+        Format::R9G9B9E5Ufloat => "R9G9B9E5Ufloat",
+        Format::Bc1Unorm => "Bc1Unorm",
+        Format::Bc1UnormSrgb => "Bc1UnormSrgb",
+        Format::Bc2Unorm => "Bc2Unorm",
+        Format::Bc2UnormSrgb => "Bc2UnormSrgb",
+        Format::Bc3Unorm => "Bc3Unorm",
+        Format::Bc3UnormSrgb => "Bc3UnormSrgb",
+        Format::Bc4Unorm => "Bc4Unorm",
+        Format::Bc4Snorm => "Bc4Snorm",
+        Format::Bc5Unorm => "Bc5Unorm",
+        Format::Bc5Snorm => "Bc5Snorm",
+        Format::B8G8R8A8Unorm => "B8G8R8A8Unorm",
+        Format::B8G8R8A8UnormSrgb => "B8G8R8A8UnormSrgb",
+        Format::Bc6hUfloat => "Bc6hUfloat",
+        Format::Bc6hSfloat => "Bc6hSfloat",
+        Format::Bc7Unorm => "Bc7Unorm",
+        Format::Bc7UnormSrgb => "Bc7UnormSrgb",
+        _ => "Unknown",
+    }
+}
+
 unsafe extern "win64" fn dev_create_render_target_view(
     this: *mut c_void,
     resource: *mut c_void,
@@ -3080,21 +3151,26 @@ unsafe extern "win64" fn dev_create_render_target_view(
     trace_device_slot(20, "CreateRenderTargetView", this);
     // SAFETY: Valid `ID3D12Device`.
     let Some(dev) = (unsafe { ID3D12Device::from_raw(this) }) else {
+        trace_rtv_dsv_create("RTV", "null_dev", "none", "none", 0, 0);
         return;
     };
     // SAFETY: Valid `ID3D12Resource`.
     let Some(res) = (unsafe { ID3D12Resource::from_raw(resource) }) else {
+        trace_rtv_dsv_create("RTV", "null_res", "none", "none", 0, 0);
         return;
     };
     let ResourceHandle::Texture { id, format } = res.state.inner.handle else {
+        trace_rtv_dsv_create("RTV", "not_texture", "none", "none", 0, 0);
         return;
     };
+    let tex_fmt = format_name(format);
     let Some(resolved) = resolve_descriptor_destination(dev, dest, D3D12_DESCRIPTOR_HEAP_TYPE_RTV)
     else {
+        trace_rtv_dsv_create("RTV", "bad_dest", tex_fmt, "none", 0, 0);
         return;
     };
-    let (view_fmt, base_mip) = if desc.is_null() {
-        (format, 0)
+    let (view_fmt, dim, base_mip) = if desc.is_null() {
+        (format, 0, 0)
     } else {
         // SAFETY: Checked non-null.
         let d = unsafe { &*desc };
@@ -3103,14 +3179,26 @@ unsafe extern "win64" fn dev_create_render_target_view(
         } else {
             dxgi_to_format(d.format).unwrap_or(format)
         };
-        (fmt, d.mip_slice)
+        (fmt, d.view_dimension, d.mip_slice)
     };
-    let Ok(view_id) = dev
+    let view_fmt_name = format_name(view_fmt);
+    let view_id = match dev
         .state
         .host
         .create_texture_view(&TextureViewDesc::level_zero(id, view_fmt).with_mips(base_mip, 1))
-    else {
-        return;
+    {
+        Ok(view_id) => view_id,
+        Err(err) => {
+            trace_rtv_dsv_create(
+                "RTV",
+                classify_host_pipeline_error(&err),
+                tex_fmt,
+                view_fmt_name,
+                dim,
+                base_mip,
+            );
+            return;
+        }
     };
     let old_view = {
         let mut slots = resolved
@@ -3121,6 +3209,7 @@ unsafe extern "win64" fn dev_create_render_target_view(
         let Some(target) = slots.get_mut(resolved.slot as usize) else {
             drop(slots);
             dev.state.host.destroy_texture_view(view_id);
+            trace_rtv_dsv_create("RTV", "slot_oob", tex_fmt, view_fmt_name, dim, base_mip);
             return;
         };
         let old = match *target {
@@ -3142,6 +3231,7 @@ unsafe extern "win64" fn dev_create_render_target_view(
             dev.state.host.destroy_texture_view(old);
         }
     }
+    trace_rtv_dsv_create("RTV", "ok", tex_fmt, view_fmt_name, dim, base_mip);
 }
 
 unsafe extern "win64" fn dev_create_depth_stencil_view(
@@ -3153,21 +3243,26 @@ unsafe extern "win64" fn dev_create_depth_stencil_view(
     trace_device_slot(21, "CreateDepthStencilView", this);
     // SAFETY: Valid `ID3D12Device`.
     let Some(dev) = (unsafe { ID3D12Device::from_raw(this) }) else {
+        trace_rtv_dsv_create("DSV", "null_dev", "none", "none", 0, 0);
         return;
     };
     // SAFETY: Valid `ID3D12Resource`.
     let Some(res) = (unsafe { ID3D12Resource::from_raw(resource) }) else {
+        trace_rtv_dsv_create("DSV", "null_res", "none", "none", 0, 0);
         return;
     };
     let ResourceHandle::Texture { id, format } = res.state.inner.handle else {
+        trace_rtv_dsv_create("DSV", "not_texture", "none", "none", 0, 0);
         return;
     };
+    let tex_fmt = format_name(format);
     let Some(resolved) = resolve_descriptor_destination(dev, dest, D3D12_DESCRIPTOR_HEAP_TYPE_DSV)
     else {
+        trace_rtv_dsv_create("DSV", "bad_dest", tex_fmt, "none", 0, 0);
         return;
     };
-    let (view_fmt, base_mip) = if desc.is_null() {
-        (format, 0)
+    let (view_fmt, dim, base_mip) = if desc.is_null() {
+        (format, 0, 0)
     } else {
         // SAFETY: Checked non-null.
         let d = unsafe { &*desc };
@@ -3176,14 +3271,26 @@ unsafe extern "win64" fn dev_create_depth_stencil_view(
         } else {
             dxgi_to_format(d.format).unwrap_or(format)
         };
-        (fmt, d.mip_slice)
+        (fmt, d.view_dimension, d.mip_slice)
     };
-    let Ok(view_id) = dev
+    let view_fmt_name = format_name(view_fmt);
+    let view_id = match dev
         .state
         .host
         .create_texture_view(&TextureViewDesc::level_zero(id, view_fmt).with_mips(base_mip, 1))
-    else {
-        return;
+    {
+        Ok(view_id) => view_id,
+        Err(err) => {
+            trace_rtv_dsv_create(
+                "DSV",
+                classify_host_pipeline_error(&err),
+                tex_fmt,
+                view_fmt_name,
+                dim,
+                base_mip,
+            );
+            return;
+        }
     };
     let old_view = {
         let mut slots = resolved
@@ -3194,6 +3301,7 @@ unsafe extern "win64" fn dev_create_depth_stencil_view(
         let Some(target) = slots.get_mut(resolved.slot as usize) else {
             drop(slots);
             dev.state.host.destroy_texture_view(view_id);
+            trace_rtv_dsv_create("DSV", "slot_oob", tex_fmt, view_fmt_name, dim, base_mip);
             return;
         };
         let old = match *target {
@@ -3213,6 +3321,7 @@ unsafe extern "win64" fn dev_create_depth_stencil_view(
             dev.state.host.destroy_texture_view(old);
         }
     }
+    trace_rtv_dsv_create("DSV", "ok", tex_fmt, view_fmt_name, dim, base_mip);
 }
 
 unsafe extern "win64" fn dev_create_sampler(

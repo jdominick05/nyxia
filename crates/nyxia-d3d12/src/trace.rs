@@ -2265,6 +2265,162 @@ pub fn trace_cmdlist_rt_event(op: &'static str, count: u32, has_dsv: bool) {
     eprintln!("{}", format_cmdlist_rt_event_trace(op, count, has_dsv));
 }
 
+/// Process-wide cap on RTV/DSV view-creation trace lines.
+const RTV_DSV_CREATE_TRACE_CAP: u32 = 32;
+
+/// Per-operation cap on `cmdlist_rt_rejected` trace lines.
+const CMDLIST_RT_REJECTED_PER_OP_CAP: u32 = 16;
+
+/// Process-wide total cap on `cmdlist_rt_rejected` trace lines across all operations.
+const CMDLIST_RT_REJECTED_TOTAL_CAP: u32 = 48;
+
+/// Process-wide cap on `queue_cmdlist_skipped` trace lines.
+const QUEUE_CMDLIST_SKIPPED_TRACE_CAP: u32 = 16;
+
+/// Saturating bounded trace-budget claim.
+///
+/// Stops modifying `counter` once `limit` is reached so it can never wrap.
+fn take_saturating_trace_budget(counter: &AtomicU32, limit: u32) -> bool {
+    let mut current = counter.load(Ordering::Relaxed);
+    loop {
+        if current >= limit {
+            return false;
+        }
+        match counter.compare_exchange_weak(
+            current,
+            current + 1,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => return true,
+            Err(actual) => current = actual,
+        }
+    }
+}
+
+/// Pure per-op and total budget gate for `cmdlist_rt_rejected` traces.
+fn take_cmdlist_rt_rejected_budget(op_counter: &AtomicU32, total_counter: &AtomicU32) -> bool {
+    if !take_saturating_trace_budget(op_counter, CMDLIST_RT_REJECTED_PER_OP_CAP) {
+        return false;
+    }
+    take_saturating_trace_budget(total_counter, CMDLIST_RT_REJECTED_TOTAL_CAP)
+}
+
+/// Pure formatter for an RTV/DSV view-creation trace line.
+///
+/// Accepts only static token strings and scalar integers; never formats pointers or paths.
+#[must_use]
+pub fn format_rtv_dsv_create_trace(
+    kind: &'static str,
+    status: &'static str,
+    tex_fmt: &'static str,
+    view_fmt: &'static str,
+    dim: u32,
+    mip_slice: u32,
+) -> String {
+    format!(
+        "[nyxia-d3d12] create_view kind={kind} status={status} tex_fmt={tex_fmt} view_fmt={view_fmt} dim={dim} mip={mip_slice}"
+    )
+}
+
+/// Emit one RTV/DSV view-creation trace line (capped at 32 per process).
+///
+/// The disabled path returns before formatting, touching atomics, or allocating.
+pub fn trace_rtv_dsv_create(
+    kind: &'static str,
+    status: &'static str,
+    tex_fmt: &'static str,
+    view_fmt: &'static str,
+    dim: u32,
+    mip_slice: u32,
+) {
+    if !d3d12_trace_enabled() {
+        return;
+    }
+    static EMITTED: AtomicU32 = AtomicU32::new(0);
+    if !take_saturating_trace_budget(&EMITTED, RTV_DSV_CREATE_TRACE_CAP) {
+        return;
+    }
+    eprintln!(
+        "{}",
+        format_rtv_dsv_create_trace(kind, status, tex_fmt, view_fmt, dim, mip_slice)
+    );
+}
+
+/// Pure formatter for a rejected render-target bind/clear trace line.
+///
+/// Accepts only static token strings and scalar values; never formats pointers or paths.
+#[must_use]
+pub fn format_cmdlist_rt_rejected_trace(
+    op: &'static str,
+    reason: &'static str,
+    count: u32,
+    single_range: bool,
+    has_dsv_ptr: bool,
+) -> String {
+    format!(
+        "[nyxia-d3d12] cmdlist_rt_rejected op={op} reason={reason} count={count} single_range={single_range} has_dsv_ptr={has_dsv_ptr}"
+    )
+}
+
+/// Emit one rejected render-target bind/clear trace line (capped at 16 per op / 48 total).
+///
+/// The disabled path returns before formatting, touching atomics, or allocating.
+pub fn trace_cmdlist_rt_rejected(
+    op: &'static str,
+    reason: &'static str,
+    count: u32,
+    single_range: bool,
+    has_dsv_ptr: bool,
+) {
+    if !d3d12_trace_enabled() {
+        return;
+    }
+    static OM_EMITTED: AtomicU32 = AtomicU32::new(0);
+    static CLEAR_RTV_EMITTED: AtomicU32 = AtomicU32::new(0);
+    static CLEAR_DSV_EMITTED: AtomicU32 = AtomicU32::new(0);
+    static OTHER_EMITTED: AtomicU32 = AtomicU32::new(0);
+    static TOTAL_EMITTED: AtomicU32 = AtomicU32::new(0);
+    let op_counter = match op {
+        "OMSetRenderTargets" => &OM_EMITTED,
+        "ClearRenderTargetView" => &CLEAR_RTV_EMITTED,
+        "ClearDepthStencilView" => &CLEAR_DSV_EMITTED,
+        _ => &OTHER_EMITTED,
+    };
+    if !take_cmdlist_rt_rejected_budget(op_counter, &TOTAL_EMITTED) {
+        return;
+    }
+    eprintln!(
+        "{}",
+        format_cmdlist_rt_rejected_trace(op, reason, count, single_range, has_dsv_ptr)
+    );
+}
+
+/// Pure formatter for a skipped command-list submission trace line.
+///
+/// Accepts only a static reason string and scalar counts; never formats pointers or paths.
+#[must_use]
+pub fn format_queue_cmdlist_skipped_trace(reason: &'static str, index: u32, count: u32) -> String {
+    format!("[nyxia-d3d12] queue_cmdlist_skipped reason={reason} index={index} count={count}")
+}
+
+/// Emit one skipped command-list submission trace line (capped at 16 per process).
+///
+/// The disabled path returns before formatting, touching atomics, or allocating.
+pub fn trace_queue_cmdlist_skipped(reason: &'static str, index: u32, count: u32) {
+    if !d3d12_trace_enabled() {
+        return;
+    }
+    static EMITTED: AtomicU32 = AtomicU32::new(0);
+    if !take_saturating_trace_budget(&EMITTED, QUEUE_CMDLIST_SKIPPED_TRACE_CAP) {
+        return;
+    }
+    eprintln!(
+        "{}",
+        format_queue_cmdlist_skipped_trace(reason, index, count)
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3460,5 +3616,104 @@ mod tests {
             true,
             S_OK,
         );
+    }
+
+    #[test]
+    fn rt_bind_diag_trace_formatters_caps_and_privacy() {
+        let rtv_line =
+            format_rtv_dsv_create_trace("RTV", "ok", "R8G8B8A8Unorm", "R8G8B8A8UnormSrgb", 4, 0);
+        assert_eq!(
+            rtv_line,
+            "[nyxia-d3d12] create_view kind=RTV status=ok tex_fmt=R8G8B8A8Unorm view_fmt=R8G8B8A8UnormSrgb dim=4 mip=0"
+        );
+        let dsv_line = format_rtv_dsv_create_trace("DSV", "bad_dest", "D32Float", "none", 0, 0);
+        assert_eq!(
+            dsv_line,
+            "[nyxia-d3d12] create_view kind=DSV status=bad_dest tex_fmt=D32Float view_fmt=none dim=0 mip=0"
+        );
+
+        let rej_line = format_cmdlist_rt_rejected_trace(
+            "OMSetRenderTargets",
+            "rtv_zero_handle",
+            2,
+            true,
+            false,
+        );
+        assert_eq!(
+            rej_line,
+            "[nyxia-d3d12] cmdlist_rt_rejected op=OMSetRenderTargets reason=rtv_zero_handle count=2 single_range=true has_dsv_ptr=false"
+        );
+        let clr_line =
+            format_cmdlist_rt_rejected_trace("ClearDepthStencilView", "slot_empty", 1, false, true);
+        assert_eq!(
+            clr_line,
+            "[nyxia-d3d12] cmdlist_rt_rejected op=ClearDepthStencilView reason=slot_empty count=1 single_range=false has_dsv_ptr=true"
+        );
+
+        let skip_line = format_queue_cmdlist_skipped_trace("not_closed", 1, 3);
+        assert_eq!(
+            skip_line,
+            "[nyxia-d3d12] queue_cmdlist_skipped reason=not_closed index=1 count=3"
+        );
+
+        for line in [rtv_line, dsv_line, rej_line, clr_line, skip_line] {
+            assert!(!line.contains("0x"), "unexpected address token: {line}");
+            assert!(!line.contains('\\'), "unexpected path separator: {line}");
+            assert!(!line.contains('/'), "unexpected path separator: {line}");
+        }
+
+        // Verify per-process saturating cap helper.
+        let single_cap = AtomicU32::new(0);
+        for _ in 0..RTV_DSV_CREATE_TRACE_CAP {
+            assert!(take_saturating_trace_budget(
+                &single_cap,
+                RTV_DSV_CREATE_TRACE_CAP
+            ));
+        }
+        assert!(!take_saturating_trace_budget(
+            &single_cap,
+            RTV_DSV_CREATE_TRACE_CAP
+        ));
+        assert_eq!(single_cap.load(Ordering::Relaxed), RTV_DSV_CREATE_TRACE_CAP);
+
+        let saturated = AtomicU32::new(u32::MAX);
+        assert!(!take_saturating_trace_budget(
+            &saturated,
+            QUEUE_CMDLIST_SKIPPED_TRACE_CAP
+        ));
+        assert_eq!(saturated.load(Ordering::Relaxed), u32::MAX);
+
+        // Verify per-op cap (16) and total cap (48) without burning total on rejected op calls.
+        let op_a = AtomicU32::new(0);
+        let op_b = AtomicU32::new(0);
+        let op_c = AtomicU32::new(0);
+        let op_d = AtomicU32::new(0);
+        let total = AtomicU32::new(0);
+        for _ in 0..CMDLIST_RT_REJECTED_PER_OP_CAP {
+            assert!(take_cmdlist_rt_rejected_budget(&op_a, &total));
+        }
+        // Extra calls to op_a must not consume total budget.
+        assert!(!take_cmdlist_rt_rejected_budget(&op_a, &total));
+        assert!(!take_cmdlist_rt_rejected_budget(&op_a, &total));
+        assert_eq!(
+            total.load(Ordering::Relaxed),
+            CMDLIST_RT_REJECTED_PER_OP_CAP
+        );
+
+        for _ in 0..CMDLIST_RT_REJECTED_PER_OP_CAP {
+            assert!(take_cmdlist_rt_rejected_budget(&op_b, &total));
+        }
+        for _ in 0..CMDLIST_RT_REJECTED_PER_OP_CAP {
+            assert!(take_cmdlist_rt_rejected_budget(&op_c, &total));
+        }
+        assert_eq!(total.load(Ordering::Relaxed), CMDLIST_RT_REJECTED_TOTAL_CAP);
+        // Fourth op is blocked by the 48 total cap.
+        assert!(!take_cmdlist_rt_rejected_budget(&op_d, &total));
+        assert_eq!(total.load(Ordering::Relaxed), CMDLIST_RT_REJECTED_TOTAL_CAP);
+
+        // Disabled emitters must be safe zero-work no-ops.
+        trace_rtv_dsv_create("RTV", "null_dev", "none", "none", 0, 0);
+        trace_cmdlist_rt_rejected("OMSetRenderTargets", "null_this", 0, false, false);
+        trace_queue_cmdlist_skipped("null_or_invalid_cmdlist", 0, 1);
     }
 }

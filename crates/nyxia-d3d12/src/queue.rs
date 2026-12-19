@@ -1099,6 +1099,7 @@ unsafe extern "win64" fn queue_execute_command_lists(
             num_command_lists,
             0,
             None,
+            None,
             &error,
         );
         return;
@@ -1106,14 +1107,22 @@ unsafe extern "win64" fn queue_execute_command_lists(
     // SAFETY: Caller passes `num_command_lists` valid `ID3D12GraphicsCommandList` pointers.
     let slice = unsafe { std::slice::from_raw_parts(command_lists, num_command_lists as usize) };
     let mut ids = Vec::new();
-    for &ptr in slice {
+    let mut any_resubmitted = false;
+    for (idx, &ptr) in slice.iter().enumerate() {
         // SAFETY: Valid `ID3D12GraphicsCommandList` pointer.
         let Some(cl) = (unsafe { ID3D12GraphicsCommandList::from_raw(ptr) }) else {
+            crate::trace::trace_queue_cmdlist_skipped(
+                "null_or_invalid_cmdlist",
+                idx as u32,
+                num_command_lists,
+            );
             return;
         };
-        let Some(segs) = cl.state.collect_closed_segments() else {
+        let Some((segs, resubmitted)) = cl.state.collect_closed_segments_with_resubmit() else {
+            crate::trace::trace_queue_cmdlist_skipped("not_closed", idx as u32, num_command_lists);
             return;
         };
+        any_resubmitted |= resubmitted;
         ids.extend(segs);
     }
     if !ids.is_empty() {
@@ -1139,6 +1148,7 @@ unsafe extern "win64" fn queue_execute_command_lists(
                 num_command_lists,
                 ids.len(),
                 None,
+                Some(any_resubmitted),
                 &error,
             ),
         }
@@ -1174,6 +1184,7 @@ unsafe extern "win64" fn queue_signal(
                 0,
                 0,
                 Some(value),
+                None,
                 &error,
             );
             return E_FAIL;
@@ -1214,6 +1225,7 @@ unsafe extern "win64" fn queue_signal(
                 1,
                 1,
                 Some(value),
+                None,
                 &error,
             );
             // Fallback: if value <= already scheduled, advance CPU mark only if needed.
@@ -1250,6 +1262,7 @@ unsafe extern "win64" fn queue_wait(
                 0,
                 0,
                 Some(value),
+                None,
                 &error,
             );
             return E_FAIL;
@@ -1283,6 +1296,7 @@ unsafe extern "win64" fn queue_wait(
                 1,
                 1,
                 Some(value),
+                None,
                 &error,
             );
             E_FAIL
@@ -1607,15 +1621,20 @@ fn format_queue_submit_diag(
     command_lists: u32,
     segments: usize,
     fence_value: Option<u64>,
+    resubmitted: Option<bool>,
     outcome: QueueDiagOutcome<'_>,
 ) -> String {
     let fence = match fence_value {
         Some(value) => format!(", fence_value={value}"),
         None => String::new(),
     };
+    let resubmit = match resubmitted {
+        Some(value) => format!(", resubmitted={value}"),
+        None => String::new(),
+    };
     match outcome {
         QueueDiagOutcome::Ok => format!(
-            "[nyxia-d3d12] ID3D12CommandQueue::{} {} ok: queue={{type={}, priority={}, flags={:#x}, node_mask={:#x}}}{fence}, command_lists={command_lists}, segments={segments}",
+            "[nyxia-d3d12] ID3D12CommandQueue::{} {} ok: queue={{type={}, priority={}, flags={:#x}, node_mask={:#x}}}{fence}, command_lists={command_lists}, segments={segments}{resubmit}",
             operation.label(),
             stage.label(),
             desc.ty,
@@ -1624,7 +1643,7 @@ fn format_queue_submit_diag(
             desc.node_mask,
         ),
         QueueDiagOutcome::Failed(error) => format!(
-            "[nyxia-d3d12] ID3D12CommandQueue::{} {} failed: queue={{type={}, priority={}, flags={:#x}, node_mask={:#x}}}{fence}, command_lists={command_lists}, segments={segments}, error={}",
+            "[nyxia-d3d12] ID3D12CommandQueue::{} {} failed: queue={{type={}, priority={}, flags={:#x}, node_mask={:#x}}}{fence}, command_lists={command_lists}, segments={segments}{resubmit}, error={}",
             operation.label(),
             stage.label(),
             desc.ty,
@@ -1869,6 +1888,7 @@ fn report_queue_diag_failure(
     command_lists: u32,
     segments: usize,
     fence_value: Option<u64>,
+    resubmitted: Option<bool>,
     error: &GpuError,
 ) {
     match claim_queue_diag_slot(&QUEUE_SUBMIT_WARN_STATE, QUEUE_SUBMIT_WARN_CAP) {
@@ -1880,6 +1900,7 @@ fn report_queue_diag_failure(
                 command_lists,
                 segments,
                 fence_value,
+                resubmitted,
                 QueueDiagOutcome::Failed(error),
             );
             emit_queue_diag_line(&line);
@@ -1916,6 +1937,7 @@ fn trace_queue_submit_ok(
         command_lists,
         segments,
         fence_value,
+        None,
         QueueDiagOutcome::Ok,
     );
     emit_queue_diag_line(&line);
@@ -1999,14 +2021,30 @@ mod tests {
             2,
             3,
             None,
+            Some(true),
             QueueDiagOutcome::Failed(&GpuError::Unsupported("synthetic submit")),
         );
         assert_eq!(
             execute,
-            "[nyxia-d3d12] ID3D12CommandQueue::ExecuteCommandLists submit failed: queue={type=2, priority=7, flags=0x40, node_mask=0x5}, command_lists=2, segments=3, error=Unsupported(\"synthetic submit\") (unsupported: synthetic submit)"
+            "[nyxia-d3d12] ID3D12CommandQueue::ExecuteCommandLists submit failed: queue={type=2, priority=7, flags=0x40, node_mask=0x5}, command_lists=2, segments=3, resubmitted=true, error=Unsupported(\"synthetic submit\") (unsupported: synthetic submit)"
         );
         assert!(!execute.contains("fence_value"));
         assert!(!execute.contains('\n'));
+
+        let execute_first = format_queue_submit_diag(
+            QueueDiagOperation::ExecuteCommandLists,
+            QueueDiagStage::Submit,
+            desc,
+            2,
+            3,
+            None,
+            Some(false),
+            QueueDiagOutcome::Failed(&GpuError::Unsupported("synthetic submit")),
+        );
+        assert_eq!(
+            execute_first,
+            "[nyxia-d3d12] ID3D12CommandQueue::ExecuteCommandLists submit failed: queue={type=2, priority=7, flags=0x40, node_mask=0x5}, command_lists=2, segments=3, resubmitted=false, error=Unsupported(\"synthetic submit\") (unsupported: synthetic submit)"
+        );
 
         let flush = format_queue_submit_diag(
             QueueDiagOperation::ExecuteCommandLists,
@@ -2014,6 +2052,7 @@ mod tests {
             desc,
             2,
             0,
+            None,
             None,
             QueueDiagOutcome::Failed(&GpuError::DeviceLost),
         );
@@ -2029,6 +2068,7 @@ mod tests {
             1,
             1,
             Some(7),
+            None,
             QueueDiagOutcome::Failed(&GpuError::OutOfMemory),
         );
         assert_eq!(
@@ -2043,6 +2083,7 @@ mod tests {
             0,
             0,
             Some(9),
+            None,
             QueueDiagOutcome::Failed(&GpuError::DeviceLost),
         );
         assert_eq!(
@@ -2062,6 +2103,7 @@ mod tests {
                 1,
                 1,
                 Some(7),
+                None,
                 QueueDiagOutcome::Failed(&GpuError::OutOfMemory),
             );
             assert!(
@@ -2077,6 +2119,7 @@ mod tests {
                 1,
                 1,
                 Some(9),
+                None,
                 QueueDiagOutcome::Failed(&GpuError::DeviceLost),
             );
             assert!(
@@ -2094,6 +2137,7 @@ mod tests {
             1,
             1,
             None,
+            None,
             QueueDiagOutcome::Ok,
         );
         assert_eq!(
@@ -2110,6 +2154,7 @@ mod tests {
             1,
             1,
             Some(7),
+            None,
             QueueDiagOutcome::Ok,
         );
         assert_eq!(
@@ -2134,6 +2179,7 @@ mod tests {
             submit_diag_test_desc(),
             1,
             1,
+            None,
             None,
             QueueDiagOutcome::Failed(&GpuError::Unsupported(raw)),
         );
@@ -2171,6 +2217,7 @@ mod tests {
             1,
             1,
             Some(7),
+            None,
             QueueDiagOutcome::Failed(&GpuError::Unsupported(long_reason)),
         );
         assert_eq!(long_line.lines().count(), 1);
