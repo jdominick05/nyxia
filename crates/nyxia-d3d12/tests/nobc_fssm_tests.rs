@@ -1512,3 +1512,831 @@ fn fssm_user_data_table_fails_closed_on_missing_partial_malformed_and_mismatched
         ))
     ));
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PushMemberKind {
+    U32,
+    UVec2,
+    UVec4,
+}
+
+/// Extract the `(byte_offset, member_type)` layout of every `PushConstant`
+/// `OpVariable` block struct declared in `words`.
+fn extract_push_constant_blocks(words: &[u32]) -> Vec<Vec<(u32, PushMemberKind)>> {
+    use std::collections::{HashMap, HashSet};
+
+    assert!(words.len() >= 5, "SPIR-V module shorter than header");
+    assert_eq!(words[0], SPIRV_MAGIC, "invalid SPIR-V magic");
+
+    const OP_TYPE_INT: u16 = 21;
+    const OP_TYPE_VECTOR: u16 = 23;
+    const OP_TYPE_STRUCT: u16 = 30;
+    const OP_TYPE_POINTER: u16 = 32;
+    const OP_VARIABLE: u16 = 59;
+    const OP_DECORATE: u16 = 71;
+    const OP_MEMBER_DECORATE: u16 = 72;
+    const SC_PUSH_CONSTANT: u32 = 9;
+    const DEC_BLOCK: u32 = 2;
+    const DEC_OFFSET: u32 = 35;
+
+    let mut int32_ids: HashSet<u32> = HashSet::new();
+    let mut member_types: HashMap<u32, PushMemberKind> = HashMap::new();
+    let mut struct_members: HashMap<u32, Vec<u32>> = HashMap::new();
+    let mut block_structs: HashSet<u32> = HashSet::new();
+    let mut member_offsets: HashMap<(u32, u32), u32> = HashMap::new();
+    let mut push_ptr_pointees: HashMap<u32, u32> = HashMap::new();
+    let mut push_vars: Vec<u32> = Vec::new();
+
+    let mut i = 5usize;
+    while i < words.len() {
+        let word = words[i];
+        let wc = (word >> 16) as usize;
+        let op = (word & 0xFFFF) as u16;
+        assert!(
+            wc >= 1 && i + wc <= words.len(),
+            "malformed SPIR-V word count"
+        );
+        let ops = &words[i + 1..i + wc];
+        match op {
+            OP_TYPE_INT if ops.len() >= 3 && ops[1] == 32 => {
+                int32_ids.insert(ops[0]);
+                member_types.insert(ops[0], PushMemberKind::U32);
+            }
+            OP_TYPE_VECTOR if ops.len() >= 3 && int32_ids.contains(&ops[1]) => match ops[2] {
+                2 => {
+                    member_types.insert(ops[0], PushMemberKind::UVec2);
+                }
+                4 => {
+                    member_types.insert(ops[0], PushMemberKind::UVec4);
+                }
+                _ => {}
+            },
+            OP_TYPE_STRUCT if !ops.is_empty() => {
+                struct_members.insert(ops[0], ops[1..].to_vec());
+            }
+            OP_TYPE_POINTER if ops.len() >= 3 && ops[1] == SC_PUSH_CONSTANT => {
+                push_ptr_pointees.insert(ops[0], ops[2]);
+            }
+            OP_VARIABLE if ops.len() >= 3 && ops[2] == SC_PUSH_CONSTANT => {
+                push_vars.push(ops[0]);
+            }
+            OP_DECORATE if ops.len() >= 2 && ops[1] == DEC_BLOCK => {
+                block_structs.insert(ops[0]);
+            }
+            OP_MEMBER_DECORATE if ops.len() >= 4 && ops[2] == DEC_OFFSET => {
+                member_offsets.insert((ops[0], ops[1]), ops[3]);
+            }
+            _ => {}
+        }
+        i += wc;
+    }
+
+    push_vars
+        .into_iter()
+        .map(|ptr_ty| {
+            let struct_id = *push_ptr_pointees
+                .get(&ptr_ty)
+                .expect("PushConstant OpVariable type must be OpTypePointer PushConstant");
+            assert!(
+                block_structs.contains(&struct_id),
+                "PushConstant struct %{struct_id} missing Block decoration"
+            );
+            let fields = struct_members
+                .get(&struct_id)
+                .expect("PushConstant pointee must be OpTypeStruct");
+            let mut out = Vec::with_capacity(fields.len());
+            for (idx, &ty_id) in fields.iter().enumerate() {
+                let offset = *member_offsets
+                    .get(&(struct_id, idx as u32))
+                    .expect("PushConstant struct member missing Offset decoration");
+                let kind = *member_types
+                    .get(&ty_id)
+                    .expect("PushConstant struct member must be u32/uvec2/uvec4");
+                out.push((offset, kind));
+            }
+            out.sort_by_key(|&(off, _)| off);
+            out
+        })
+        .collect()
+}
+
+fn synthetic_static_sampler(shader_register: u32) -> gantry_host_api::pipeline::StaticSampler {
+    use gantry_host_api::descriptor::{AddressMode, BorderColor, Filter, SamplerDesc};
+    gantry_host_api::pipeline::StaticSampler {
+        shader_register,
+        register_space: 0,
+        desc: SamplerDesc {
+            filter: Filter::Linear,
+            mip_filter: Filter::Linear,
+            address_u: AddressMode::Clamp,
+            address_v: AddressMode::Clamp,
+            address_w: AddressMode::Clamp,
+            mip_lod_bias: 0.0,
+            max_anisotropy: 1,
+            compare: None,
+            min_lod: 0.0,
+            max_lod: 0.0,
+            border_color: BorderColor::TransparentBlack,
+        },
+    }
+}
+
+fn shared_mixed_root_sig() -> NyrsRootSignature {
+    NyrsRootSignature {
+        parameters: vec![
+            RootParamMeta::Srv {
+                shader_register: 0,
+                register_space: 0,
+            },
+            RootParamMeta::Constants {
+                shader_register: 0,
+                register_space: 0,
+                dword_count: 3,
+            },
+            RootParamMeta::Table {
+                shader_register: 1,
+                register_space: 0,
+                ranges: vec![
+                    TableRange::new(DescriptorKind::ShaderResourceView, 4),
+                    TableRange::new(DescriptorKind::UnorderedAccessView, 2),
+                ],
+            },
+        ],
+        static_samplers: vec![synthetic_static_sampler(0)],
+    }
+}
+
+#[test]
+fn zero_sgpr_ps_emits_root_block_matching_root_signature_and_keeps_offline_minimal() {
+    let ps_isg = build_sig1_chunk(&[("TEXCOORD", 0, 0, 3, 0, 0xF)]);
+    let ps_osg = build_sig1_chunk(&[("SV_Target", 0, 0, 3, 0, 0xF)]);
+    let ps_dxil = build_dxil_with_fssm(0, &minimal_ps_isa(), &[]);
+    let ps_dxbc =
+        build_dxbc_container(&[(b"ISG1", &ps_isg), (b"OSG1", &ps_osg), (b"DXIL", &ps_dxil)]);
+    let ps_container = parse_dxbc_container(&ps_dxbc).expect("parse PS DXBC");
+
+    // 1. Offline mode (`root_sig = None`): unchanged minimal [(0, U32)] push block.
+    let spv_none = compile_nobc_fssm_to_spirv(&ps_container, &ps_dxil, ShaderStage::Fragment, None)
+        .expect("compile zero-SGPR PS with root_sig=None");
+    assert_eq!(
+        validate_with_spirv_val(&spv_none),
+        None,
+        "PS None spirv-val"
+    );
+    assert_eq!(
+        extract_push_constant_blocks(&spv_none),
+        vec![vec![(0, PushMemberKind::U32)]]
+    );
+
+    // 2. Empty `root_sig = Some(default)`: [(0, U32)].
+    let empty_rs = NyrsRootSignature::default();
+    let spv_empty = compile_nobc_fssm_to_spirv(
+        &ps_container,
+        &ps_dxil,
+        ShaderStage::Fragment,
+        Some(&empty_rs),
+    )
+    .expect("compile zero-SGPR PS with empty root_sig");
+    assert_eq!(
+        validate_with_spirv_val(&spv_empty),
+        None,
+        "PS empty rs spirv-val"
+    );
+    assert_eq!(
+        extract_push_constant_blocks(&spv_empty),
+        vec![vec![(0, PushMemberKind::U32)]]
+    );
+
+    // 3. Shared root sig (`Srv` + `Constants(3)` + `Table(2)` + static sampler).
+    let mixed_rs = shared_mixed_root_sig();
+    let expected_mixed = vec![
+        (0, PushMemberKind::UVec4),  // Srv @ dword 0
+        (16, PushMemberKind::U32),   // Constants[0] @ dword 4
+        (20, PushMemberKind::U32),   // Constants[1] @ dword 5
+        (24, PushMemberKind::U32),   // Constants[2] @ dword 6
+        (32, PushMemberKind::UVec2), // Table range 0 @ dword 8 (aligned to 2)
+        (40, PushMemberKind::UVec2), // Table range 1 @ dword 10
+        (48, PushMemberKind::UVec2), // Static sampler table @ dword 12
+    ];
+    let spv_ps_mixed = compile_nobc_fssm_to_spirv(
+        &ps_container,
+        &ps_dxil,
+        ShaderStage::Fragment,
+        Some(&mixed_rs),
+    )
+    .expect("compile zero-SGPR PS with mixed root_sig");
+    assert_eq!(
+        validate_with_spirv_val(&spv_ps_mixed),
+        None,
+        "PS mixed rs spirv-val"
+    );
+    assert_eq!(
+        extract_push_constant_blocks(&spv_ps_mixed),
+        vec![expected_mixed.clone()]
+    );
+
+    // Verify stripped VS reading `s[8:9]` with the same root sig emits the exact same layout.
+    let vs_isg = build_sig1_chunk(&[("SV_VertexID", 0, 6, 1, 0, 0x1)]);
+    let vs_osg = build_sig1_chunk(&[
+        ("SV_Position", 0, 1, 3, 0, 0xF),
+        ("TEXCOORD", 0, 0, 3, 1, 0xF),
+    ]);
+    let vs_entry = FssmUserDataEntry {
+        param_index: 0,
+        dword_count: 2,
+        root_dword_offset: 0,
+        sgpr_start: 8,
+        flags: 0,
+    };
+    let vs_dxil = wrap_fssm_in_nobc_dxil(
+        1,
+        &build_fssm_image_with_user_data(&descriptor_vs_isa(), 4, None, None, &[vs_entry]),
+    );
+    let vs_dxbc =
+        build_dxbc_container(&[(b"ISG1", &vs_isg), (b"OSG1", &vs_osg), (b"DXIL", &vs_dxil)]);
+    let vs_container = parse_dxbc_container(&vs_dxbc).expect("parse VS DXBC");
+    let spv_vs_mixed = compile_nobc_fssm_to_spirv(
+        &vs_container,
+        &vs_dxil,
+        ShaderStage::Vertex,
+        Some(&mixed_rs),
+    )
+    .expect("compile VS with mixed root_sig");
+    assert_eq!(
+        validate_with_spirv_val(&spv_vs_mixed),
+        None,
+        "VS mixed rs spirv-val"
+    );
+    assert_eq!(
+        extract_push_constant_blocks(&spv_vs_mixed),
+        vec![expected_mixed.clone()]
+    );
+
+    // 4. All remaining root parameter variants + alignment padding (`Constants(1)` + `Cbv` +
+    //    `Uav` + `ResourceHeap` + `SamplerHeap` + static sampler).
+    let all_rs = NyrsRootSignature {
+        parameters: vec![
+            RootParamMeta::Constants {
+                shader_register: 0,
+                register_space: 0,
+                dword_count: 1,
+            },
+            RootParamMeta::Cbv {
+                shader_register: 1,
+                register_space: 0,
+            },
+            RootParamMeta::Uav {
+                shader_register: 0,
+                register_space: 0,
+            },
+            RootParamMeta::ResourceHeap,
+            RootParamMeta::SamplerHeap,
+        ],
+        static_samplers: vec![synthetic_static_sampler(0)],
+    };
+    let expected_all = vec![
+        (0, PushMemberKind::U32),    // Constants[0] @ dword 0
+        (16, PushMemberKind::UVec4), // Cbv @ dword 4 (aligned to 4)
+        (32, PushMemberKind::UVec4), // Uav @ dword 8
+        (48, PushMemberKind::UVec4), // ResourceHeap @ dword 12
+        (64, PushMemberKind::UVec4), // SamplerHeap @ dword 16
+        (80, PushMemberKind::UVec2), // Static sampler table @ dword 20
+    ];
+    let spv_ps_all = compile_nobc_fssm_to_spirv(
+        &ps_container,
+        &ps_dxil,
+        ShaderStage::Fragment,
+        Some(&all_rs),
+    )
+    .expect("compile zero-SGPR PS with all root param variants");
+    assert_eq!(
+        validate_with_spirv_val(&spv_ps_all),
+        None,
+        "PS all variants rs spirv-val"
+    );
+    assert_eq!(
+        extract_push_constant_blocks(&spv_ps_all),
+        vec![expected_all]
+    );
+
+    // 5. Preamble PS whose only SGPR reference is `s_mov_b32 m0, s10` (so `real_sgpr_reads`
+    //    is empty after stripping `prim_mask_m0_inits`) still emits the root signature block.
+    let mut ps_m0 = vec![
+        S_INST_PREFETCH_3,
+        S_MOV_B32_M0_S10,
+        vintrp(2, 0, 0, 0, 2),
+        vop2(0x2F, 0, 0, 0x100),
+    ];
+    ps_m0.extend_from_slice(&exp_inst(0, 0xF, 0, 0, 0, 0, true, true, true));
+    ps_m0.push(S_ENDPGM);
+    ps_m0.push(S_CODE_END);
+    let ps_m0_dxil = build_pre_bitcode_dxil_with_preamble(0, [0, 0, 0, 0], &ps_m0);
+    let ps_m0_dxbc = build_dxbc_container(&[
+        (b"ISG1", &ps_isg),
+        (b"OSG1", &ps_osg),
+        (b"DXIL", &ps_m0_dxil),
+    ]);
+    let ps_m0_container = parse_dxbc_container(&ps_m0_dxbc).expect("parse PS m0 DXBC");
+    let spv_ps_m0 = compile_nobc_fssm_to_spirv(
+        &ps_m0_container,
+        &ps_m0_dxil,
+        ShaderStage::Fragment,
+        Some(&mixed_rs),
+    )
+    .expect("compile preamble m0 PS with mixed root_sig");
+    assert_eq!(
+        validate_with_spirv_val(&spv_ps_m0),
+        None,
+        "PS m0 mixed rs spirv-val"
+    );
+    assert_eq!(
+        extract_push_constant_blocks(&spv_ps_m0),
+        vec![expected_mixed]
+    );
+
+    // 6. Malformed root signatures still fail closed even when `real_sgpr_reads` is empty.
+    let zero_const_rs = NyrsRootSignature {
+        parameters: vec![RootParamMeta::Constants {
+            shader_register: 0,
+            register_space: 0,
+            dword_count: 0,
+        }],
+        static_samplers: Vec::new(),
+    };
+    assert!(matches!(
+        compile_nobc_fssm_to_spirv(
+            &ps_container,
+            &ps_dxil,
+            ShaderStage::Fragment,
+            Some(&zero_const_rs),
+        ),
+        Err(ShaderBridgeError::Unsupported(
+            "NOBC FSSM user SGPR binding layout unavailable"
+        ))
+    ));
+    let empty_table_rs = NyrsRootSignature {
+        parameters: vec![RootParamMeta::Table {
+            shader_register: 0,
+            register_space: 0,
+            ranges: Vec::new(),
+        }],
+        static_samplers: Vec::new(),
+    };
+    assert!(matches!(
+        compile_nobc_fssm_to_spirv(
+            &ps_container,
+            &ps_dxil,
+            ShaderStage::Fragment,
+            Some(&empty_table_rs),
+        ),
+        Err(ShaderBridgeError::Unsupported(
+            "NOBC FSSM user SGPR binding layout unavailable"
+        ))
+    ));
+}
+
+#[test]
+fn create_graphics_pipeline_state_pairs_sgpr_vs_and_zero_sgpr_ps_with_shared_root_sig() {
+    use std::ffi::c_void;
+    use std::sync::{Arc, Mutex};
+
+    use gantry_host_api::HostGpu;
+    use gantry_host_api::command::{
+        Barrier, BufferCopy, BufferTextureCopy, CommandListKind, DescriptorTable, DispatchArgs,
+        DrawArgs, DrawIndexedArgs, IndexBufferView, RenderPassDesc, RootConstants, RootDescriptor,
+        ScissorRect, SubmitDesc, TextureCopy, VertexBufferView, Viewport,
+    };
+    use gantry_host_api::descriptor::{
+        Descriptor, DescriptorCopy, DescriptorHeapDesc, DescriptorRange,
+    };
+    use gantry_host_api::device::{AdapterInfo, DeviceInfo, Features};
+    use gantry_host_api::error::GpuResult;
+    use gantry_host_api::handle::{
+        BufferId, CommandListId, ComputePipelineId, DescriptorHeapId, FenceId, GraphicsPipelineId,
+        HeapId, RootSignatureId, SwapchainId, TextureId, TextureViewId,
+    };
+    use gantry_host_api::mock::MockHost;
+    use gantry_host_api::pipeline::{
+        ComputePipelineDesc, GraphicsPipelineDesc, RootSignatureDesc, ShaderCode,
+    };
+    use gantry_host_api::resource::{
+        BufferDesc, GpuAddress, MappedRange, MemoryHeapDesc, TextureDesc, TextureViewDesc,
+    };
+    use gantry_host_api::swapchain::{AcquiredImage, PresentResult, SwapchainDesc, SwapchainInfo};
+    use nyxia_d3d12::com::{
+        IID_ID3D12PIPELINE_STATE, IID_ID3D12ROOT_SIGNATURE, IUnknownVtbl, S_OK,
+    };
+    use nyxia_d3d12::device::create_device;
+    use nyxia_d3d12::types::{
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC, D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+        D3D12_SHADER_BYTECODE, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC,
+    };
+
+    struct CapturingHost {
+        inner: MockHost,
+        captured: Mutex<Vec<(Vec<u32>, Vec<u32>)>>,
+    }
+
+    impl CapturingHost {
+        fn new() -> Self {
+            Self {
+                inner: MockHost::new(),
+                captured: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl HostGpu for CapturingHost {
+        fn adapter_info(&self) -> &AdapterInfo {
+            self.inner.adapter_info()
+        }
+        fn device_info(&self) -> DeviceInfo {
+            self.inner.device_info()
+        }
+        fn features(&self) -> &Features {
+            self.inner.features()
+        }
+        fn create_descriptor_heap(&self, desc: &DescriptorHeapDesc) -> GpuResult<DescriptorHeapId> {
+            self.inner.create_descriptor_heap(desc)
+        }
+        fn destroy_descriptor_heap(&self, heap: DescriptorHeapId) {
+            self.inner.destroy_descriptor_heap(heap);
+        }
+        fn create_buffer(&self, desc: &BufferDesc) -> GpuResult<BufferId> {
+            self.inner.create_buffer(desc)
+        }
+        fn destroy_buffer(&self, buffer: BufferId) {
+            self.inner.destroy_buffer(buffer);
+        }
+        fn buffer_desc(&self, buffer: BufferId) -> GpuResult<BufferDesc> {
+            self.inner.buffer_desc(buffer)
+        }
+        fn buffer_address(&self, buffer: BufferId) -> GpuResult<GpuAddress> {
+            self.inner.buffer_address(buffer)
+        }
+        fn map_buffer(
+            &self,
+            buffer: BufferId,
+            offset: u64,
+            size: u64,
+        ) -> GpuResult<MappedRange<'_>> {
+            self.inner.map_buffer(buffer, offset, size)
+        }
+        fn unmap_buffer(&self, range: MappedRange<'_>) {
+            self.inner.unmap_buffer(range);
+        }
+        fn create_texture(&self, desc: &TextureDesc) -> GpuResult<TextureId> {
+            self.inner.create_texture(desc)
+        }
+        fn destroy_texture(&self, texture: TextureId) {
+            self.inner.destroy_texture(texture);
+        }
+        fn texture_desc(&self, texture: TextureId) -> GpuResult<TextureDesc> {
+            self.inner.texture_desc(texture)
+        }
+        fn create_texture_view(&self, desc: &TextureViewDesc) -> GpuResult<TextureViewId> {
+            self.inner.create_texture_view(desc)
+        }
+        fn destroy_texture_view(&self, view: TextureViewId) {
+            self.inner.destroy_texture_view(view);
+        }
+        fn write_descriptors(
+            &self,
+            heap: DescriptorHeapId,
+            first: u32,
+            descriptors: &[Descriptor],
+        ) -> GpuResult<()> {
+            self.inner.write_descriptors(heap, first, descriptors)
+        }
+        fn copy_descriptors(&self, copies: &[DescriptorCopy]) -> GpuResult<()> {
+            self.inner.copy_descriptors(copies)
+        }
+        fn descriptors_written(&self, range: DescriptorRange) {
+            self.inner.descriptors_written(range);
+        }
+        fn create_root_signature(
+            &self,
+            desc: &RootSignatureDesc<'_>,
+        ) -> GpuResult<RootSignatureId> {
+            self.inner.create_root_signature(desc)
+        }
+        fn destroy_root_signature(&self, signature: RootSignatureId) {
+            self.inner.destroy_root_signature(signature);
+        }
+        fn create_graphics_pipeline(
+            &self,
+            desc: &GraphicsPipelineDesc<'_>,
+        ) -> GpuResult<GraphicsPipelineId> {
+            let vs = match desc.vertex.code {
+                ShaderCode::Spirv(words) => words.to_vec(),
+                other => panic!("expected SPIR-V VS, got {:?}", other.format()),
+            };
+            let ps = match desc.fragment.code {
+                ShaderCode::Spirv(words) => words.to_vec(),
+                other => panic!("expected SPIR-V PS, got {:?}", other.format()),
+            };
+            self.captured.lock().unwrap().push((vs, ps));
+            self.inner.create_graphics_pipeline(desc)
+        }
+        fn destroy_graphics_pipeline(&self, pipeline: GraphicsPipelineId) {
+            self.inner.destroy_graphics_pipeline(pipeline);
+        }
+        fn create_compute_pipeline(
+            &self,
+            desc: &ComputePipelineDesc<'_>,
+        ) -> GpuResult<ComputePipelineId> {
+            self.inner.create_compute_pipeline(desc)
+        }
+        fn destroy_compute_pipeline(&self, pipeline: ComputePipelineId) {
+            self.inner.destroy_compute_pipeline(pipeline);
+        }
+        fn create_command_list(&self, kind: CommandListKind) -> GpuResult<CommandListId> {
+            self.inner.create_command_list(kind)
+        }
+        fn destroy_command_list(&self, list: CommandListId) {
+            self.inner.destroy_command_list(list);
+        }
+        fn begin_command_list(&self, list: CommandListId) -> GpuResult<()> {
+            self.inner.begin_command_list(list)
+        }
+        fn end_command_list(&self, list: CommandListId) -> GpuResult<()> {
+            self.inner.end_command_list(list)
+        }
+        fn reset_command_list(&self, list: CommandListId) -> GpuResult<()> {
+            self.inner.reset_command_list(list)
+        }
+        fn barriers(&self, list: CommandListId, barriers: &[Barrier]) -> GpuResult<()> {
+            self.inner.barriers(list, barriers)
+        }
+        fn copy_buffer(&self, list: CommandListId, copy: &BufferCopy) -> GpuResult<()> {
+            self.inner.copy_buffer(list, copy)
+        }
+        fn copy_texture(&self, list: CommandListId, copy: &TextureCopy) -> GpuResult<()> {
+            self.inner.copy_texture(list, copy)
+        }
+        fn copy_buffer_to_texture(
+            &self,
+            list: CommandListId,
+            copy: &BufferTextureCopy,
+        ) -> GpuResult<()> {
+            self.inner.copy_buffer_to_texture(list, copy)
+        }
+        fn copy_texture_to_buffer(
+            &self,
+            list: CommandListId,
+            copy: &BufferTextureCopy,
+        ) -> GpuResult<()> {
+            self.inner.copy_texture_to_buffer(list, copy)
+        }
+        fn clear_render_target(
+            &self,
+            list: CommandListId,
+            view: TextureViewId,
+            color: [f32; 4],
+        ) -> GpuResult<()> {
+            self.inner.clear_render_target(list, view, color)
+        }
+        fn clear_depth_stencil(
+            &self,
+            list: CommandListId,
+            view: TextureViewId,
+            depth: f32,
+            stencil: u8,
+        ) -> GpuResult<()> {
+            self.inner.clear_depth_stencil(list, view, depth, stencil)
+        }
+        fn begin_render_pass(
+            &self,
+            list: CommandListId,
+            desc: &RenderPassDesc<'_>,
+        ) -> GpuResult<()> {
+            self.inner.begin_render_pass(list, desc)
+        }
+        fn end_render_pass(&self, list: CommandListId) -> GpuResult<()> {
+            self.inner.end_render_pass(list)
+        }
+        fn set_viewports(&self, list: CommandListId, viewports: &[Viewport]) -> GpuResult<()> {
+            self.inner.set_viewports(list, viewports)
+        }
+        fn set_scissors(&self, list: CommandListId, scissors: &[ScissorRect]) -> GpuResult<()> {
+            self.inner.set_scissors(list, scissors)
+        }
+        fn bind_graphics_pipeline(
+            &self,
+            list: CommandListId,
+            pipeline: GraphicsPipelineId,
+        ) -> GpuResult<()> {
+            self.inner.bind_graphics_pipeline(list, pipeline)
+        }
+        fn bind_compute_pipeline(
+            &self,
+            list: CommandListId,
+            pipeline: ComputePipelineId,
+        ) -> GpuResult<()> {
+            self.inner.bind_compute_pipeline(list, pipeline)
+        }
+        fn set_root_constants(
+            &self,
+            list: CommandListId,
+            constants: RootConstants<'_>,
+        ) -> GpuResult<()> {
+            self.inner.set_root_constants(list, constants)
+        }
+        fn set_root_descriptor(
+            &self,
+            list: CommandListId,
+            descriptor: RootDescriptor,
+        ) -> GpuResult<()> {
+            self.inner.set_root_descriptor(list, descriptor)
+        }
+        fn set_descriptor_table(
+            &self,
+            list: CommandListId,
+            table: DescriptorTable<'_>,
+        ) -> GpuResult<()> {
+            self.inner.set_descriptor_table(list, table)
+        }
+        fn set_vertex_buffers(
+            &self,
+            list: CommandListId,
+            first_slot: u32,
+            views: &[VertexBufferView],
+        ) -> GpuResult<()> {
+            self.inner.set_vertex_buffers(list, first_slot, views)
+        }
+        fn set_index_buffer(&self, list: CommandListId, view: IndexBufferView) -> GpuResult<()> {
+            self.inner.set_index_buffer(list, view)
+        }
+        fn draw(&self, list: CommandListId, args: DrawArgs) -> GpuResult<()> {
+            self.inner.draw(list, args)
+        }
+        fn draw_indexed(&self, list: CommandListId, args: DrawIndexedArgs) -> GpuResult<()> {
+            self.inner.draw_indexed(list, args)
+        }
+        fn dispatch(&self, list: CommandListId, args: DispatchArgs) -> GpuResult<()> {
+            self.inner.dispatch(list, args)
+        }
+        fn create_fence(&self, initial_value: u64) -> GpuResult<FenceId> {
+            self.inner.create_fence(initial_value)
+        }
+        fn destroy_fence(&self, fence: FenceId) {
+            self.inner.destroy_fence(fence);
+        }
+        fn fence_value(&self, fence: FenceId) -> GpuResult<u64> {
+            self.inner.fence_value(fence)
+        }
+        fn submit(&self, desc: &SubmitDesc<'_>) -> GpuResult<()> {
+            self.inner.submit(desc)
+        }
+        fn wait_fence(&self, fence: FenceId, value: u64, timeout_ns: Option<u64>) -> GpuResult<()> {
+            self.inner.wait_fence(fence, value, timeout_ns)
+        }
+        fn wait_idle(&self) -> GpuResult<()> {
+            self.inner.wait_idle()
+        }
+        fn create_swapchain(&self, desc: &SwapchainDesc) -> GpuResult<SwapchainId> {
+            self.inner.create_swapchain(desc)
+        }
+        fn destroy_swapchain(&self, swapchain: SwapchainId) {
+            self.inner.destroy_swapchain(swapchain);
+        }
+        fn swapchain_info(&self, swapchain: SwapchainId) -> GpuResult<SwapchainInfo> {
+            self.inner.swapchain_info(swapchain)
+        }
+        fn acquire_next_image(
+            &self,
+            swapchain: SwapchainId,
+            timeout_ns: Option<u64>,
+        ) -> GpuResult<AcquiredImage> {
+            self.inner.acquire_next_image(swapchain, timeout_ns)
+        }
+        fn present(
+            &self,
+            swapchain: SwapchainId,
+            image: AcquiredImage,
+        ) -> GpuResult<PresentResult> {
+            self.inner.present(swapchain, image)
+        }
+        fn resize_swapchain(
+            &self,
+            swapchain: SwapchainId,
+            width: u32,
+            height: u32,
+        ) -> GpuResult<SwapchainInfo> {
+            self.inner.resize_swapchain(swapchain, width, height)
+        }
+        fn create_heap(&self, desc: &MemoryHeapDesc) -> GpuResult<HeapId> {
+            self.inner.create_heap(desc)
+        }
+        fn destroy_heap(&self, heap: HeapId) {
+            self.inner.destroy_heap(heap);
+        }
+        fn create_placed_buffer(
+            &self,
+            heap: HeapId,
+            offset: u64,
+            desc: &BufferDesc,
+        ) -> GpuResult<BufferId> {
+            self.inner.create_placed_buffer(heap, offset, desc)
+        }
+    }
+
+    let vs_isg = build_sig1_chunk(&[("SV_VertexID", 0, 6, 1, 0, 0x1)]);
+    let vs_osg = build_sig1_chunk(&[
+        ("SV_Position", 0, 1, 3, 0, 0xF),
+        ("TEXCOORD", 0, 0, 3, 1, 0xF),
+    ]);
+    let vs_entry = FssmUserDataEntry {
+        param_index: 0,
+        dword_count: 2,
+        root_dword_offset: 0,
+        sgpr_start: 8,
+        flags: 0,
+    };
+    let vs_dxil = wrap_fssm_in_nobc_dxil(
+        1,
+        &build_fssm_image_with_user_data(&descriptor_vs_isa(), 4, None, None, &[vs_entry]),
+    );
+    let vs_dxbc =
+        build_dxbc_container(&[(b"ISG1", &vs_isg), (b"OSG1", &vs_osg), (b"DXIL", &vs_dxil)]);
+
+    let ps_isg = build_sig1_chunk(&[("TEXCOORD", 0, 0, 3, 0, 0xF)]);
+    let ps_osg = build_sig1_chunk(&[("SV_Target", 0, 0, 3, 0, 0xF)]);
+    let ps_dxil = build_dxil_with_fssm(0, &minimal_ps_isa(), &[]);
+    let ps_dxbc =
+        build_dxbc_container(&[(b"ISG1", &ps_isg), (b"OSG1", &ps_osg), (b"DXIL", &ps_dxil)]);
+
+    let host = Arc::new(CapturingHost::new());
+    let dev = create_device(host.clone());
+    let dvt = unsafe { &*dev.vtbl };
+
+    let rs_blob = shared_mixed_root_sig().encode();
+    let mut rs_ptr: *mut c_void = std::ptr::null_mut();
+    let hr = unsafe {
+        (dvt.create_root_signature)(
+            dev.as_void_ptr(),
+            0,
+            rs_blob.as_ptr() as *const c_void,
+            rs_blob.len(),
+            &IID_ID3D12ROOT_SIGNATURE,
+            &mut rs_ptr,
+        )
+    };
+    assert_eq!(hr, S_OK);
+    assert!(!rs_ptr.is_null());
+
+    let mut desc: D3D12_GRAPHICS_PIPELINE_STATE_DESC = unsafe { std::mem::zeroed() };
+    desc.root_signature = rs_ptr;
+    desc.vs = D3D12_SHADER_BYTECODE {
+        shader_bytecode: vs_dxbc.as_ptr() as *const c_void,
+        byte_length: vs_dxbc.len(),
+    };
+    desc.ps = D3D12_SHADER_BYTECODE {
+        shader_bytecode: ps_dxbc.as_ptr() as *const c_void,
+        byte_length: ps_dxbc.len(),
+    };
+    desc.num_render_targets = 1;
+    desc.rtv_formats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+    desc.primitive_topology_type = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    desc.sample_desc = DXGI_SAMPLE_DESC {
+        count: 1,
+        quality: 0,
+    };
+
+    let mut pso_ptr: *mut c_void = std::ptr::null_mut();
+    let hr = unsafe {
+        (dvt.create_graphics_pipeline_state)(
+            dev.as_void_ptr(),
+            &desc,
+            &IID_ID3D12PIPELINE_STATE,
+            &mut pso_ptr,
+        )
+    };
+    assert_eq!(hr, S_OK);
+    assert!(!pso_ptr.is_null());
+
+    let captured = host.captured.lock().unwrap();
+    assert_eq!(captured.len(), 1);
+    let (vs_words, ps_words) = &captured[0];
+    assert_eq!(validate_with_spirv_val(vs_words), None, "PSO VS spirv-val");
+    assert_eq!(validate_with_spirv_val(ps_words), None, "PSO PS spirv-val");
+
+    let expected_layout = vec![vec![
+        (0, PushMemberKind::UVec4),
+        (16, PushMemberKind::U32),
+        (20, PushMemberKind::U32),
+        (24, PushMemberKind::U32),
+        (32, PushMemberKind::UVec2),
+        (40, PushMemberKind::UVec2),
+        (48, PushMemberKind::UVec2),
+    ]];
+    assert_eq!(extract_push_constant_blocks(vs_words), expected_layout);
+    assert_eq!(extract_push_constant_blocks(ps_words), expected_layout);
+
+    unsafe {
+        let pso_vtbl = *(pso_ptr as *const *const IUnknownVtbl);
+        ((*pso_vtbl).release)(pso_ptr);
+        let rs_vtbl = *(rs_ptr as *const *const IUnknownVtbl);
+        ((*rs_vtbl).release)(rs_ptr);
+    }
+}
