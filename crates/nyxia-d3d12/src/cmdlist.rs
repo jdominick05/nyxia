@@ -628,7 +628,6 @@ impl PhaseRootState {
         cmd: CommandListId,
         phase_name: &'static str,
     ) -> GpuResult<()> {
-        self.dirty = false;
         let mut first_err: Option<gantry_host_api::GpuError> = None;
         for (&param, words) in &self.constants {
             if let Err(e) = host.set_root_constants(cmd, RootConstants::new(param, words)) {
@@ -678,7 +677,10 @@ impl PhaseRootState {
         }
         match first_err {
             Some(e) => Err(e),
-            None => Ok(()),
+            None => {
+                self.dirty = false;
+                Ok(())
+            }
         }
     }
 }
@@ -731,17 +733,39 @@ impl Recording {
         }
     }
 
-    fn flush_graphics_root(&mut self, host: &dyn HostGpu, cmd: CommandListId) {
-        if self.graphics_root.dirty {
-            let r = self.graphics_root.replay(host, cmd, "graphics");
-            self.record_err(r);
+    fn flush_graphics_root(
+        &mut self,
+        host: &dyn HostGpu,
+        cmd: CommandListId,
+    ) -> Result<(), &'static str> {
+        if !self.graphics_root.dirty {
+            return Ok(());
+        }
+        match self.graphics_root.replay(host, cmd, "graphics") {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                let reason = crate::trace::classify_host_pipeline_error(&e);
+                self.record_err(Err(e));
+                Err(reason)
+            }
         }
     }
 
-    fn flush_compute_root(&mut self, host: &dyn HostGpu, cmd: CommandListId) {
-        if self.compute_root.dirty {
-            let r = self.compute_root.replay(host, cmd, "compute");
-            self.record_err(r);
+    fn flush_compute_root(
+        &mut self,
+        host: &dyn HostGpu,
+        cmd: CommandListId,
+    ) -> Result<(), &'static str> {
+        if !self.compute_root.dirty {
+            return Ok(());
+        }
+        match self.compute_root.replay(host, cmd, "compute") {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                let reason = crate::trace::classify_host_pipeline_error(&e);
+                self.record_err(Err(e));
+                Err(reason)
+            }
         }
     }
 
@@ -1534,7 +1558,11 @@ unsafe extern "win64" fn cmd_draw_instanced(
         crate::trace::trace_cmdlist_draw_rejected("DrawInstanced", "ensure_pass_open_failed");
         return;
     };
-    rec.flush_graphics_root(&*obj.state.host, cmd);
+    if let Err(reason) = rec.flush_graphics_root(&*obj.state.host, cmd) {
+        crate::trace::record_draw_call_rejected();
+        crate::trace::trace_cmdlist_draw_rejected("DrawInstanced", reason);
+        return;
+    }
     let args = DrawArgs {
         vertex_count: vertex_count_per_instance,
         instance_count,
@@ -1588,7 +1616,11 @@ unsafe extern "win64" fn cmd_draw_indexed_instanced(
         );
         return;
     };
-    rec.flush_graphics_root(&*obj.state.host, cmd);
+    if let Err(reason) = rec.flush_graphics_root(&*obj.state.host, cmd) {
+        crate::trace::record_draw_call_rejected();
+        crate::trace::trace_cmdlist_draw_rejected("DrawIndexedInstanced", reason);
+        return;
+    }
     let args = DrawIndexedArgs {
         index_count: index_count_per_instance,
         instance_count,
@@ -1634,7 +1666,11 @@ unsafe extern "win64" fn cmd_dispatch(this: *mut c_void, x: u32, y: u32, z: u32)
         crate::trace::trace_cmdlist_dispatch_rejected("ensure_segment_failed");
         return;
     };
-    rec.flush_compute_root(&*obj.state.host, cmd);
+    if let Err(reason) = rec.flush_compute_root(&*obj.state.host, cmd) {
+        crate::trace::record_compute_dispatch_rejected();
+        crate::trace::trace_cmdlist_dispatch_rejected(reason);
+        return;
+    }
     let r = obj.state.host.dispatch(cmd, DispatchArgs::new(x, y, z));
     match &r {
         Ok(()) => crate::trace::record_compute_dispatch(),
@@ -2057,17 +2093,24 @@ unsafe extern "win64" fn cmd_set_pipeline_state(this: *mut c_void, pso_ptr: *mut
     match &pso.state.kind {
         PipelineKind::Compute(id) => {
             let id = *id;
-            rec.compute_pso = Some(id);
-            rec.compute_root.dirty = true;
+            if rec.compute_pso != Some(id) {
+                rec.compute_pso = Some(id);
+                rec.compute_root.dirty = true;
+            }
             if let Some(cmd) = rec.ensure_segment_kind(&*obj.state.host, CommandListKind::Compute) {
                 let r = obj.state.host.bind_compute_pipeline(cmd, id);
                 rec.record_err(r);
             }
         }
         PipelineKind::Graphics(tmpl) => {
-            rec.graphics_pso = Some(Arc::clone(tmpl));
-            rec.bound_graphics_variant = None;
-            rec.graphics_root.dirty = true;
+            let changed = !rec
+                .graphics_pso
+                .as_ref()
+                .is_some_and(|cur| Arc::ptr_eq(cur, tmpl));
+            if changed {
+                rec.graphics_pso = Some(Arc::clone(tmpl));
+                rec.bound_graphics_variant = None;
+            }
             if let Some(cmd) = rec.ensure_segment_kind(&*obj.state.host, CommandListKind::Graphics)
             {
                 rec.ensure_graphics_variant(&*obj.state.host, cmd);

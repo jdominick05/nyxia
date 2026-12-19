@@ -3238,6 +3238,8 @@ struct StrictLazyRootHost {
     gfx_pipe_a: std::sync::atomic::AtomicU64,
     gfx_pipe_b: std::sync::atomic::AtomicU64,
     cs_pipe: std::sync::atomic::AtomicU64,
+    constants_attempts: std::sync::atomic::AtomicUsize,
+    descriptor_attempts: std::sync::atomic::AtomicUsize,
     next_gfx_pipe: std::sync::atomic::AtomicU64,
     next_cs_pipe: std::sync::atomic::AtomicU64,
     next_rs: std::sync::atomic::AtomicU64,
@@ -3258,6 +3260,8 @@ impl StrictLazyRootHost {
             gfx_pipe_a: std::sync::atomic::AtomicU64::new(0),
             gfx_pipe_b: std::sync::atomic::AtomicU64::new(0),
             cs_pipe: std::sync::atomic::AtomicU64::new(0),
+            constants_attempts: std::sync::atomic::AtomicUsize::new(0),
+            descriptor_attempts: std::sync::atomic::AtomicUsize::new(0),
             next_gfx_pipe: std::sync::atomic::AtomicU64::new(100),
             next_cs_pipe: std::sync::atomic::AtomicU64::new(200),
             next_rs: std::sync::atomic::AtomicU64::new(10),
@@ -3484,6 +3488,7 @@ impl HostGpu for StrictLazyRootHost {
         _list: CommandListId,
         constants: RootConstants<'_>,
     ) -> GpuResult<()> {
+        self.constants_attempts.fetch_add(1, Ordering::Relaxed);
         let mut st = self.state.lock().unwrap();
         let pipe_a = self.gfx_pipe_a.load(Ordering::Acquire);
         let cs_pipe = self.cs_pipe.load(Ordering::Acquire);
@@ -3507,6 +3512,7 @@ impl HostGpu for StrictLazyRootHost {
         _list: CommandListId,
         descriptor: RootDescriptor,
     ) -> GpuResult<()> {
+        self.descriptor_attempts.fetch_add(1, Ordering::Relaxed);
         let mut st = self.state.lock().unwrap();
         let cs_pipe = self.cs_pipe.load(Ordering::Acquire);
         if !st.bound_cs.is_some_and(|p| u64::from(p.index()) == cs_pipe) {
@@ -3947,4 +3953,163 @@ fn lazy_root_flush_stages_compute_roots_before_first_pso_and_dispatch() {
         );
         assert_eq!((v.close)(cl.as_void_ptr()), S_OK);
     }
+}
+
+#[test]
+fn lazy_root_flush_failure_fails_closed_retries_and_fails_close() {
+    use nyxia_d3d12::pipeline::new_compute_pipeline;
+    use nyxia_d3d12::root_sig::{RootParamMeta, new_root_signature};
+
+    let _telemetry_guard = TELEMETRY_LOCK.write().unwrap_or_else(|p| p.into_inner());
+    let host_impl = Arc::new(StrictLazyRootHost::new());
+    let host: Arc<dyn HostGpu> = host_impl.clone();
+
+    let rs_const_id = host_impl.alloc_rs_id();
+    let rs_const = new_root_signature(
+        Arc::clone(&host),
+        rs_const_id,
+        vec![RootParamMeta::Constants {
+            shader_register: 0,
+            register_space: 0,
+            dword_count: 1,
+        }],
+        Vec::new(),
+    );
+    let (pso_a, pipe_a) = make_test_gfx_pso(Arc::clone(&host_impl), rs_const_id, true);
+    let (pso_b, pipe_b) = make_test_gfx_pso(Arc::clone(&host_impl), rs_const_id, false);
+
+    // Graphics: constants staged against pipe_b (which rejects constants) must fail closed
+    // without calling host.draw, keep dirty=true so a subsequent bare draw retries, and fail
+    // Close() with E_FAIL.
+    let gfx_cl = new_command_list(
+        Arc::clone(&host),
+        Arc::new(DescriptorRegistry::default()),
+        Arc::new(BufferAddressRegistry::default()),
+        D3D12_COMMAND_LIST_TYPE_DIRECT,
+        std::ptr::null_mut(),
+    )
+    .expect("create graphics command list");
+    let gv = unsafe { &*gfx_cl.vtbl };
+    let before_gfx = snapshot_gpu_execution_milestones();
+    unsafe {
+        (gv.set_graphics_root_signature)(gfx_cl.as_void_ptr(), rs_const.as_void_ptr());
+        (gv.set_graphics_root_32bit_constant)(gfx_cl.as_void_ptr(), 0, 0xCAFE, 0);
+        (gv.set_pipeline_state)(gfx_cl.as_void_ptr(), pso_b.as_void_ptr());
+        assert_eq!(
+            host_impl.take_events(),
+            vec![LazyRootEvent::BindGfx(pipe_b)]
+        );
+
+        // First draw: flush fails -> draw is NOT invoked.
+        (gv.draw_instanced)(gfx_cl.as_void_ptr(), 3, 1, 0, 0);
+        assert_eq!(host_impl.events_len(), 0);
+        assert_eq!(host_impl.constants_attempts.load(Ordering::Relaxed), 1);
+
+        // Second bare draw (no new root/PSO calls): retries flush and still fails closed.
+        (gv.draw_instanced)(gfx_cl.as_void_ptr(), 3, 1, 0, 0);
+        assert_eq!(host_impl.events_len(), 0);
+        assert_eq!(host_impl.constants_attempts.load(Ordering::Relaxed), 2);
+
+        // Rebinding the same mismatched PSO is a no-op on bound_graphics_variant/dirty; binding
+        // the matching PSO lets the retained dirty constants flush and draw succeed.
+        (gv.set_pipeline_state)(gfx_cl.as_void_ptr(), pso_b.as_void_ptr());
+        assert_eq!(host_impl.events_len(), 0);
+        (gv.set_pipeline_state)(gfx_cl.as_void_ptr(), pso_a.as_void_ptr());
+        assert_eq!(
+            host_impl.take_events(),
+            vec![LazyRootEvent::BindGfx(pipe_a)]
+        );
+        (gv.draw_instanced)(gfx_cl.as_void_ptr(), 3, 1, 0, 0);
+        assert_eq!(host_impl.constants_attempts.load(Ordering::Relaxed), 3);
+        assert_eq!(
+            host_impl.take_events(),
+            vec![
+                LazyRootEvent::Constants {
+                    gfx: Some(pipe_a),
+                    cs: None,
+                    param: 0,
+                    words: vec![0xCAFE],
+                },
+                LazyRootEvent::Draw,
+            ]
+        );
+        assert_eq!((gv.close)(gfx_cl.as_void_ptr()), E_FAIL);
+    }
+    let gfx_delta = snapshot_gpu_execution_milestones().saturating_sub(before_gfx);
+    assert_eq!(gfx_delta.draw_calls_attempted, 3);
+    assert_eq!(gfx_delta.draw_calls_rejected, 2);
+    assert_eq!(gfx_delta.draw_calls, 1);
+
+    // Compute: descriptor staged without matching cs_pipe bound must fail closed on dispatch,
+    // keep dirty=true so a second bare dispatch retries, and fail Close() with E_FAIL.
+    let cs_host_impl = Arc::new(StrictLazyRootHost::new());
+    let cs_host: Arc<dyn HostGpu> = cs_host_impl.clone();
+    let rs_cs_id = cs_host_impl.alloc_rs_id();
+    let rs_cs = new_root_signature(
+        Arc::clone(&cs_host),
+        rs_cs_id,
+        vec![RootParamMeta::Cbv {
+            shader_register: 0,
+            register_space: 0,
+        }],
+        Vec::new(),
+    );
+    let cs_pipe_ok = cs_host_impl.alloc_cs_pipe_id();
+    cs_host_impl.register_cs_expect(cs_pipe_ok);
+    let pso_cs_ok = new_compute_pipeline(Arc::clone(&cs_host), cs_pipe_ok);
+    let cs_pipe_bad = cs_host_impl.alloc_cs_pipe_id();
+    let pso_cs_bad = new_compute_pipeline(Arc::clone(&cs_host), cs_pipe_bad);
+
+    let cs_cl = new_command_list(
+        Arc::clone(&cs_host),
+        Arc::new(DescriptorRegistry::default()),
+        Arc::new(BufferAddressRegistry::default()),
+        D3D12_COMMAND_LIST_TYPE_COMPUTE,
+        std::ptr::null_mut(),
+    )
+    .expect("create compute command list");
+    let cv = unsafe { &*cs_cl.vtbl };
+    let before_cs = snapshot_gpu_execution_milestones();
+    unsafe {
+        (cv.set_compute_root_signature)(cs_cl.as_void_ptr(), rs_cs.as_void_ptr());
+        (cv.set_compute_root_constant_buffer_view)(cs_cl.as_void_ptr(), 0, 0x4000);
+        (cv.set_pipeline_state)(cs_cl.as_void_ptr(), pso_cs_bad.as_void_ptr());
+        assert_eq!(
+            cs_host_impl.take_events(),
+            vec![LazyRootEvent::BindCs(cs_pipe_bad)]
+        );
+
+        (cv.dispatch)(cs_cl.as_void_ptr(), 1, 1, 1);
+        assert_eq!(cs_host_impl.events_len(), 0);
+        assert_eq!(cs_host_impl.descriptor_attempts.load(Ordering::Relaxed), 1);
+        (cv.dispatch)(cs_cl.as_void_ptr(), 1, 1, 1);
+        assert_eq!(cs_host_impl.events_len(), 0);
+        assert_eq!(cs_host_impl.descriptor_attempts.load(Ordering::Relaxed), 2);
+
+        // Switching to matching compute PSO retries the still-dirty descriptor and dispatches.
+        (cv.set_pipeline_state)(cs_cl.as_void_ptr(), pso_cs_ok.as_void_ptr());
+        assert_eq!(
+            cs_host_impl.take_events(),
+            vec![LazyRootEvent::BindCs(cs_pipe_ok)]
+        );
+        (cv.dispatch)(cs_cl.as_void_ptr(), 1, 1, 1);
+        assert_eq!(cs_host_impl.descriptor_attempts.load(Ordering::Relaxed), 3);
+        assert_eq!(
+            cs_host_impl.take_events(),
+            vec![
+                LazyRootEvent::Descriptor {
+                    gfx: None,
+                    cs: Some(cs_pipe_ok),
+                    param: 0,
+                    address: 0x4000,
+                },
+                LazyRootEvent::Dispatch,
+            ]
+        );
+        assert_eq!((cv.close)(cs_cl.as_void_ptr()), E_FAIL);
+    }
+    let cs_delta = snapshot_gpu_execution_milestones().saturating_sub(before_cs);
+    assert_eq!(cs_delta.compute_dispatches_attempted, 3);
+    assert_eq!(cs_delta.compute_dispatches_rejected, 2);
+    assert_eq!(cs_delta.compute_dispatches, 1);
 }
