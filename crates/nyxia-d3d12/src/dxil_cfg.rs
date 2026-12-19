@@ -729,14 +729,76 @@ fn lower_switches(
         }
 
         let extra_empty = HashMap::new();
-        let loops = find_natural_loops(&succs, &dom, &extra_empty)?;
-        let scope = loops.enclosing_loop[switch_bb].map(|h| &loops.loop_body[&h]);
-
-        lower_single_switch(
-            types, func, switch_bb, cond, cond_ty, width, mask, default_bb, cases, &succs, &dom,
-            scope,
-        )?;
+        match find_natural_loops(&succs, &dom, &extra_empty) {
+            Ok(loops) => {
+                let scope = loops.enclosing_loop[switch_bb].map(|h| &loops.loop_body[&h]);
+                lower_single_switch(
+                    types, func, switch_bb, cond, cond_ty, width, mask, default_bb, cases, &succs,
+                    &dom, scope,
+                )?;
+            }
+            Err(ShaderBridgeError::UnsupportedDxil("irreducible control flow in DXIL")) => {
+                let groups = group_switch_cases(cases, default_bb, mask);
+                lower_switch_plain_dispatch(
+                    types, func, switch_bb, cond, cond_ty, width, default_bb, &groups,
+                )?;
+            }
+            Err(e) => return Err(e),
+        }
     }
+}
+
+/// Deduplicate and group explicit switch cases by target block, masking literals
+/// to `width` and dropping cases that target `default_bb`.
+fn group_switch_cases(
+    cases: Vec<(u64, usize)>,
+    default_bb: usize,
+    mask: u64,
+) -> Vec<(usize, Vec<u64>)> {
+    let mut group_idx: HashMap<usize, usize> = HashMap::new();
+    let mut groups: Vec<(usize, Vec<u64>)> = Vec::new();
+    for (raw_lit, bb) in cases {
+        let lit = raw_lit & mask;
+        if bb == default_bb {
+            continue;
+        }
+        if let Some(&gi) = group_idx.get(&bb) {
+            groups[gi].1.push(lit);
+        } else {
+            group_idx.insert(bb, groups.len());
+            groups.push((bb, vec![lit]));
+        }
+    }
+    groups
+}
+
+/// Lower a `switch` terminator directly to plain `Br` / `BrCond` dispatch
+/// (all-default fold, `i1` direct branch, linear cascade, or balanced BST) with
+/// exact `OpPhi` predecessor remapping and zero `find_natural_loops` or
+/// acyclicity requirements.
+///
+/// Used when the enclosing CFG is irreducible or Case B detects cyclic
+/// fallthrough so subsequent normalization passes can structure the resulting
+/// plain branch CFG.
+#[allow(clippy::too_many_arguments)]
+fn lower_switch_plain_dispatch(
+    types: &mut Vec<LlvmType>,
+    func: &mut LlvmFunction,
+    switch_bb: usize,
+    cond: usize,
+    cond_ty: usize,
+    width: u32,
+    default_bb: usize,
+    groups: &[(usize, Vec<u64>)],
+) -> Result<Vec<usize>, ShaderBridgeError> {
+    if groups.is_empty() {
+        func.blocks[switch_bb].pop();
+        func.blocks[switch_bb].push(LlvmInst::Br { dest: default_bb });
+        return Ok(Vec::new());
+    }
+    emit_case_a_disjoint(
+        types, func, switch_bb, cond, cond_ty, width, default_bb, groups,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -755,26 +817,13 @@ fn lower_single_switch(
     scope: Option<&HashSet<usize>>,
 ) -> Result<Vec<usize>, ShaderBridgeError> {
     // 1. Deduplicate and group cases by target block (dropping cases == default_bb).
-    let mut group_idx: HashMap<usize, usize> = HashMap::new();
-    let mut groups: Vec<(usize, Vec<u64>)> = Vec::new();
-    for (raw_lit, bb) in cases {
-        let lit = raw_lit & mask;
-        if bb == default_bb {
-            continue;
-        }
-        if let Some(&gi) = group_idx.get(&bb) {
-            groups[gi].1.push(lit);
-        } else {
-            group_idx.insert(bb, groups.len());
-            groups.push((bb, vec![lit]));
-        }
-    }
+    let groups = group_switch_cases(cases, default_bb, mask);
 
     // Degenerate switch: all cases target default_bb.
     if groups.is_empty() {
-        func.blocks[switch_bb].pop();
-        func.blocks[switch_bb].push(LlvmInst::Br { dest: default_bb });
-        return Ok(Vec::new());
+        return lower_switch_plain_dispatch(
+            types, func, switch_bb, cond, cond_ty, width, default_bb, &groups,
+        );
     }
 
     // 2. Detect fallthrough among non-default targets and default_bb.
@@ -1126,9 +1175,9 @@ fn emit_case_b_fallthrough(
         }
     }
     if order.len() != cand_targets.len() {
-        return Err(ShaderBridgeError::UnsupportedDxil(
-            "irreducible control flow in DXIL",
-        ));
+        return lower_switch_plain_dispatch(
+            types, func, switch_bb, cond, cond_ty, width, default_bb, groups,
+        );
     }
 
     let r = order.len();
@@ -1178,13 +1227,13 @@ fn emit_case_b_fallthrough(
         regions.push(reg);
     }
 
-    // Ensure no forward target in `order` also appears in `exit_boundaries` (e.g., an edge
-    // leaving a later region jumping back into an earlier target): fail closed rather than
-    // dropping `OpPhi` predecessors or emitting a cross-construct jump from `after_bb`.
+    // If a forward target in `order` also appears in `exit_boundaries` (e.g., an edge
+    // leaving a later region jumping back into an earlier target), fall back to plain
+    // dispatch so `normalize_irreducible_cfgs` can normalize the cycle cleanly.
     if order.iter().any(|t| exit_set.contains(t)) {
-        return Err(ShaderBridgeError::UnsupportedDxil(
-            "irreducible control flow in DXIL",
-        ));
+        return lower_switch_plain_dispatch(
+            types, func, switch_bb, cond, cond_ty, width, default_bb, groups,
+        );
     }
     for &bt in &backedge_targets {
         if exit_set.insert(bt) {
@@ -3354,38 +3403,45 @@ fn tarjan_sccs(nodes: &HashSet<usize>, succs: &[Vec<usize>]) -> Vec<HashSet<usiz
     sccs
 }
 
-/// Recursively locate an irreducible multi-entry SCC within `nodes`.
+/// Iteratively locate an irreducible multi-entry SCC within `nodes` using an
+/// explicit heap worklist.
 ///
 /// For each non-trivial SCC (`|C| >= 2`), compute its entry nodes against all
 /// reachable predecessors (`dom.preds`). If `|E| >= 2`, return `(C, E)`.
-/// Otherwise strip the unique entry header and recurse into `C \ {h}` to
-/// detect nested irreducible sub-SCCs inside reducible outer loops.
+/// Otherwise strip the unique entry header and push `C \ {h}` onto the worklist
+/// to detect nested irreducible sub-SCCs inside reducible outer loops.
 fn find_irreducible_scc(
     nodes: &HashSet<usize>,
     succs: &[Vec<usize>],
     dom: &DomInfo,
 ) -> Option<(HashSet<usize>, Vec<usize>)> {
-    let sccs = tarjan_sccs(nodes, succs);
-    for scc in sccs {
-        if scc.len() < 2 {
-            continue;
-        }
-        let mut entries: Vec<usize> = scc
-            .iter()
-            .copied()
-            .filter(|&b| b == 0 || dom.preds[b].iter().any(|p| !scc.contains(p)))
-            .collect();
-        entries.sort_by_key(|&b| (dom.rpo_pos[b], b));
-        if entries.len() >= 2 {
-            return Some((scc, entries));
-        }
-        if let Some(&unique_entry) = entries.first() {
-            let mut inner = scc;
-            inner.remove(&unique_entry);
-            if let Some(found) = find_irreducible_scc(&inner, succs, dom) {
-                return Some(found);
+    let mut worklist: Vec<HashSet<usize>> = vec![nodes.clone()];
+    while let Some(cur_nodes) = worklist.pop() {
+        let sccs = tarjan_sccs(&cur_nodes, succs);
+        let mut nested: Vec<HashSet<usize>> = Vec::new();
+        for scc in sccs {
+            if scc.len() < 2 {
+                continue;
+            }
+            let mut entries: Vec<usize> = scc
+                .iter()
+                .copied()
+                .filter(|&b| b == 0 || dom.preds[b].iter().any(|p| !scc.contains(p)))
+                .collect();
+            entries.sort_by_key(|&b| (dom.rpo_pos[b], b));
+            if entries.len() >= 2 {
+                return Some((scc, entries));
+            }
+            if let Some(&unique_entry) = entries.first() {
+                let mut inner = scc;
+                inner.remove(&unique_entry);
+                if inner.len() >= 2 {
+                    nested.push(inner);
+                }
             }
         }
+        // Push in reverse so the first nested sub-SCC is popped first.
+        worklist.extend(nested.into_iter().rev());
     }
     None
 }
@@ -3764,7 +3820,7 @@ fn rewrite_irreducible_scc(
 
 /// Normalize irreducible multi-entry SCCs (including those nested inside
 /// reducible outer loops) into single-entry controlled dispatch loops using
-/// recursive Tarjan SCC decomposition within bounded iteration/entry/block caps.
+/// iterative Tarjan SCC decomposition within bounded iteration/entry/block caps.
 fn normalize_irreducible_cfgs(
     types: &mut Vec<LlvmType>,
     func: &mut LlvmFunction,
@@ -3782,6 +3838,20 @@ fn normalize_irreducible_cfgs(
             return Ok(());
         };
         rewrite_irreducible_scc(types, func, &dom, &scc, &entries)?;
+    }
+
+    // Re-check reducibility after the MAX_IRRED_ITERS-th rewrite so an
+    // exactly-at-cap function succeeds instead of spuriously failing.
+    if func.blocks.len() > MAX_IRRED_BLOCKS {
+        return Err(ShaderBridgeError::UnsupportedDxil(
+            "irreducible control flow in DXIL",
+        ));
+    }
+    let succs = build_succs(&func.blocks)?;
+    let dom = DomInfo::compute(&succs);
+    let reachable_nodes: HashSet<usize> = dom.rpo.iter().copied().collect();
+    if find_irreducible_scc(&reachable_nodes, &succs, &dom).is_none() {
+        return Ok(());
     }
 
     Err(ShaderBridgeError::UnsupportedDxil(
