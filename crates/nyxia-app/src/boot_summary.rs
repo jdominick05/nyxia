@@ -142,6 +142,15 @@ pub(crate) struct BootProbeSummary {
     pub(crate) hle: BootHleSummary,
     /// D3D12 trace summary.
     pub(crate) d3d12: BootD3d12Summary,
+    /// Total frames presented to the DXGI frame sink during the probe.
+    #[serde(default)]
+    pub(crate) frames_presented: u64,
+    /// Whether `--dump-first-frame` successfully persisted frame #0 as a valid PNG.
+    #[serde(default)]
+    pub(crate) first_frame_dumped: bool,
+    /// Pixel dimensions `[width, height]` of the dumped first frame, or `null` if none was dumped.
+    #[serde(default)]
+    pub(crate) first_frame_dimensions: Option<[u32; 2]>,
 }
 
 impl BootProbeSummary {
@@ -170,6 +179,9 @@ impl BootProbeSummary {
             d3d12: BootD3d12Summary {
                 trace_enabled: d3d12_trace_enabled,
             },
+            frames_presented: 0,
+            first_frame_dumped: false,
+            first_frame_dimensions: None,
         }
     }
 }
@@ -220,8 +232,12 @@ pub(crate) fn quiet_summary_line(summary: &BootProbeSummary) -> String {
 
 /// Render the verbose diagnostic footer line.
 pub(crate) fn verbose_diagnostic_line(summary: &BootProbeSummary) -> String {
+    let dims_suffix = match summary.first_frame_dimensions {
+        Some([w, h]) => format!(" first_frame_dims={w}x{h}"),
+        None => String::new(),
+    };
     format!(
-        "{BOOT_SUMMARY_TAG} diagnostic stage={} status={}{} timeout_ms={} elapsed_ms={} gpu_runtime={} host_fault_logs={} guest_faults={} guest_breakpoints={} d3d12_trace_enabled={} hle_trace_requested={} hle_recent_calls_retained={}\n",
+        "{BOOT_SUMMARY_TAG} diagnostic stage={} status={}{} timeout_ms={} elapsed_ms={} gpu_runtime={} host_fault_logs={} guest_faults={} guest_breakpoints={} d3d12_trace_enabled={} hle_trace_requested={} hle_recent_calls_retained={} frames_presented={} first_frame_dumped={}{dims_suffix}\n",
         summary.stage.as_str(),
         summary.status.as_str(),
         exit_code_suffix(summary),
@@ -233,7 +249,9 @@ pub(crate) fn verbose_diagnostic_line(summary: &BootProbeSummary) -> String {
         summary.faults.guest_breakpoints,
         summary.d3d12.trace_enabled,
         summary.hle.trace_requested,
-        summary.hle.recent_calls_retained
+        summary.hle.recent_calls_retained,
+        summary.frames_presented,
+        summary.first_frame_dumped
     )
 }
 
@@ -265,9 +283,20 @@ fn render_boot_summary_json(summary: &BootProbeSummary) -> Result<String> {
 }
 
 /// Maximum number of same-directory temp sibling names tried before giving up on collisions.
-const MAX_SUMMARY_TEMP_ATTEMPTS: u32 = 32;
+const MAX_TEMP_ATTEMPTS: u32 = 32;
 
-fn summary_temp_sibling_path(path: &Path, file_name: &OsStr, attempt: u32) -> PathBuf {
+/// Return `true` when `path` ends with a literal `/` or `\` separator byte.
+///
+/// Rust's `Path::file_name()` strips trailing separators, so callers validating output file paths
+/// should also reject trailing separators explicitly.
+pub(crate) fn ends_with_path_separator(path: &Path) -> bool {
+    path.as_os_str()
+        .as_encoded_bytes()
+        .last()
+        .is_some_and(|&byte| byte == b'/' || byte == b'\\')
+}
+
+fn temp_sibling_path(path: &Path, file_name: &OsStr, attempt: u32) -> PathBuf {
     let mut tmp_name = OsString::from(".");
     tmp_name.push(file_name);
     if attempt == 0 {
@@ -279,9 +308,13 @@ fn summary_temp_sibling_path(path: &Path, file_name: &OsStr, attempt: u32) -> Pa
 }
 
 /// Exclusively create a fresh temp sibling without following or overwriting existing files/symlinks.
-fn open_unique_summary_temp(path: &Path, file_name: &OsStr) -> Result<(fs::File, PathBuf)> {
-    for attempt in 0..MAX_SUMMARY_TEMP_ATTEMPTS {
-        let tmp_path = summary_temp_sibling_path(path, file_name, attempt);
+fn open_unique_temp(
+    path: &Path,
+    file_name: &OsStr,
+    flag_name: &str,
+) -> Result<(fs::File, PathBuf)> {
+    for attempt in 0..MAX_TEMP_ATTEMPTS {
+        let tmp_path = temp_sibling_path(path, file_name, attempt);
         match OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -291,18 +324,72 @@ fn open_unique_summary_temp(path: &Path, file_name: &OsStr) -> Result<(fs::File,
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(err) => {
                 return Err(err).with_context(|| {
-                    format!(
-                        "create --probe-summary-json temp file '{}'",
-                        tmp_path.display()
-                    )
+                    format!("create {flag_name} temp file '{}'", tmp_path.display())
                 });
             }
         }
     }
     bail!(
-        "could not create a unique --probe-summary-json temp file next to '{}' after {MAX_SUMMARY_TEMP_ATTEMPTS} attempts",
+        "could not create a unique {flag_name} temp file next to '{}' after {MAX_TEMP_ATTEMPTS} attempts",
         path.display()
     )
+}
+
+/// Atomically write `bytes` to `path` via a same-directory temp sibling and rename.
+///
+/// Validates that `path` names a file (not empty, no trailing separator, non-empty `file_name`),
+/// creates missing non-empty parent directories, exclusively creates a unique temp sibling
+/// (`create_new`), optionally calls `sync_all` before renaming, and removes the temp file
+/// best-effort on any failure.
+pub(crate) fn write_bytes_atomic(
+    path: &Path,
+    bytes: &[u8],
+    flag_name: &str,
+    sync_before_rename: bool,
+) -> Result<()> {
+    if path.as_os_str().is_empty() || ends_with_path_separator(path) {
+        bail!("{flag_name} path must name a file");
+    }
+    let Some(file_name) = path.file_name().filter(|name| !name.is_empty()) else {
+        bail!("{flag_name} path must name a file");
+    };
+    let parent = path.parent();
+    if let Some(parent) = parent
+        && !parent.as_os_str().is_empty()
+        && !parent.exists()
+    {
+        fs::create_dir_all(parent).with_context(|| {
+            format!(
+                "create parent directory for {flag_name} '{}'",
+                path.display()
+            )
+        })?;
+    }
+    let (mut tmp_file, tmp_path) = open_unique_temp(path, file_name, flag_name)?;
+    if let Err(err) = tmp_file.write_all(bytes) {
+        drop(tmp_file);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err)
+            .with_context(|| format!("write {flag_name} temp file '{}'", tmp_path.display()));
+    }
+    if sync_before_rename && let Err(err) = tmp_file.sync_all() {
+        drop(tmp_file);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err)
+            .with_context(|| format!("sync {flag_name} temp file '{}'", tmp_path.display()));
+    }
+    drop(tmp_file);
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err).with_context(|| {
+            format!(
+                "rename {flag_name} temp file '{}' to '{}'",
+                tmp_path.display(),
+                path.display()
+            )
+        });
+    }
+    Ok(())
 }
 
 /// Atomically write the summary JSON to `path` (creating non-empty parent directories).
@@ -312,44 +399,7 @@ fn open_unique_summary_temp(path: &Path, file_name: &OsStr) -> Result<(fs::File,
 /// the temp file is removed best-effort.
 pub(crate) fn write_summary_json(path: &Path, summary: &BootProbeSummary) -> Result<()> {
     let json = render_boot_summary_json(summary)?;
-    let Some(file_name) = path.file_name().filter(|name| !name.is_empty()) else {
-        bail!("--probe-summary-json path must name a file");
-    };
-    let parent = path.parent();
-    if let Some(parent) = parent
-        && !parent.as_os_str().is_empty()
-        && !parent.exists()
-    {
-        fs::create_dir_all(parent).with_context(|| {
-            format!(
-                "create parent directory for --probe-summary-json '{}'",
-                path.display()
-            )
-        })?;
-    }
-    let (mut tmp_file, tmp_path) = open_unique_summary_temp(path, file_name)?;
-    if let Err(err) = tmp_file.write_all(json.as_bytes()) {
-        drop(tmp_file);
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err).with_context(|| {
-            format!(
-                "write --probe-summary-json temp file '{}'",
-                tmp_path.display()
-            )
-        });
-    }
-    drop(tmp_file);
-    if let Err(err) = fs::rename(&tmp_path, path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err).with_context(|| {
-            format!(
-                "rename --probe-summary-json temp file '{}' to '{}'",
-                tmp_path.display(),
-                path.display()
-            )
-        });
-    }
-    Ok(())
+    write_bytes_atomic(path, json.as_bytes(), "--probe-summary-json", false)
 }
 
 #[cfg(test)]
@@ -383,6 +433,9 @@ mod tests {
             d3d12: BootD3d12Summary {
                 trace_enabled: true,
             },
+            frames_presented: 0,
+            first_frame_dumped: false,
+            first_frame_dimensions: None,
         }
     }
 
@@ -455,6 +508,9 @@ mod tests {
             assert_eq!(value["hle"]["trace_requested"], true);
             assert_eq!(value["hle"]["recent_calls_retained"], 5);
             assert_eq!(value["d3d12"]["trace_enabled"], true);
+            assert_eq!(value["frames_presented"], 0);
+            assert_eq!(value["first_frame_dumped"], false);
+            assert!(value["first_frame_dimensions"].is_null());
             assert_eq!(
                 sorted_object_keys(&value),
                 vec![
@@ -463,6 +519,9 @@ mod tests {
                     "entry",
                     "exit_code",
                     "faults",
+                    "first_frame_dimensions",
+                    "first_frame_dumped",
+                    "frames_presented",
                     "gpu_runtime",
                     "hle",
                     "schema_version",
@@ -500,6 +559,38 @@ mod tests {
         assert_eq!(err_value["hle"]["trace_requested"], true);
         assert_eq!(err_value["hle"]["recent_calls_retained"], 0);
         assert_eq!(err_value["d3d12"]["trace_enabled"], true);
+        assert_eq!(err_value["frames_presented"], 0);
+        assert_eq!(err_value["first_frame_dumped"], false);
+        assert!(err_value["first_frame_dimensions"].is_null());
+
+        // Legacy v1 JSON lacking the three additive frame fields still deserializes cleanly.
+        let legacy_json = r#"{
+  "schema_version": 1,
+  "stage": "map",
+  "status": "MAP_OK",
+  "exit_code": null,
+  "timeout_ms": 5000,
+  "elapsed_ms": 12,
+  "entry": "app.exe",
+  "gpu_runtime": "skipped_map_stage",
+  "faults": {
+    "host_fault_logs": 0,
+    "guest_faults": 0,
+    "guest_breakpoints": 0
+  },
+  "hle": {
+    "trace_requested": false,
+    "recent_calls_retained": 0
+  },
+  "d3d12": {
+    "trace_enabled": false
+  }
+}
+"#;
+        let legacy: BootProbeSummary = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(legacy.frames_presented, 0);
+        assert!(!legacy.first_frame_dumped);
+        assert_eq!(legacy.first_frame_dimensions, None);
 
         // All GPU runtime enum tokens serialize exactly.
         for (kind, token) in [
@@ -532,6 +623,9 @@ mod tests {
             "faults",
             "hle",
             "d3d12",
+            "frames_presented",
+            "first_frame_dumped",
+            "first_frame_dimensions",
         ]
         .iter()
         .map(|key| fixed.find(&format!("  \"{key}\":")).unwrap())
@@ -587,7 +681,7 @@ mod tests {
             render_boot_probe_stdout(report_with_newline, &exited, BootVerbosity::Quiet),
             "[nyxia-boot] stage=entry status=EXITED exit_code=42 timeout_ms=5000 elapsed_ms=17\n"
         );
-        let footer = "[nyxia-boot] diagnostic stage=entry status=EXITED exit_code=42 timeout_ms=5000 elapsed_ms=17 gpu_runtime=cpu_only_hle host_fault_logs=1 guest_faults=2 guest_breakpoints=3 d3d12_trace_enabled=true hle_trace_requested=true hle_recent_calls_retained=5\n";
+        let footer = "[nyxia-boot] diagnostic stage=entry status=EXITED exit_code=42 timeout_ms=5000 elapsed_ms=17 gpu_runtime=cpu_only_hle host_fault_logs=1 guest_faults=2 guest_breakpoints=3 d3d12_trace_enabled=true hle_trace_requested=true hle_recent_calls_retained=5 frames_presented=0 first_frame_dumped=false\n";
         assert_eq!(
             render_boot_probe_stdout(report_with_newline, &exited, BootVerbosity::Verbose),
             format!("{report_with_newline}{footer}")
@@ -599,6 +693,16 @@ mod tests {
         assert_eq!(
             render_boot_probe_stdout("", &exited, BootVerbosity::Verbose),
             footer
+        );
+
+        let mut dumped = exited.clone();
+        dumped.frames_presented = 3;
+        dumped.first_frame_dumped = true;
+        dumped.first_frame_dimensions = Some([64, 32]);
+        let dumped_footer = "[nyxia-boot] diagnostic stage=entry status=EXITED exit_code=42 timeout_ms=5000 elapsed_ms=17 gpu_runtime=cpu_only_hle host_fault_logs=1 guest_faults=2 guest_breakpoints=3 d3d12_trace_enabled=true hle_trace_requested=true hle_recent_calls_retained=5 frames_presented=3 first_frame_dumped=true first_frame_dims=64x32\n";
+        assert_eq!(
+            render_boot_probe_stdout("", &dumped, BootVerbosity::Verbose),
+            dumped_footer
         );
 
         // Timeout/Map omit exit_code and render exact field order.
@@ -729,8 +833,8 @@ mod tests {
         fs::create_dir_all(&tmp).unwrap();
         let target = tmp.join("out.json");
         let file_name = target.file_name().unwrap();
-        let planted = summary_temp_sibling_path(&target, file_name, 0);
-        let planted_retry = summary_temp_sibling_path(&target, file_name, 1);
+        let planted = temp_sibling_path(&target, file_name, 0);
+        let planted_retry = temp_sibling_path(&target, file_name, 1);
         fs::write(&planted, b"pre-planted collision").unwrap();
         fs::write(&planted_retry, b"pre-planted retry collision").unwrap();
 
@@ -769,20 +873,15 @@ mod tests {
         // Exhausting the bounded retry range fails closed without overwriting planted files.
         let exhausted_target = tmp.join("exhaust.json");
         let exhaust_name = exhausted_target.file_name().unwrap();
-        for attempt in 0..MAX_SUMMARY_TEMP_ATTEMPTS {
-            let path = summary_temp_sibling_path(&exhausted_target, exhaust_name, attempt);
+        for attempt in 0..MAX_TEMP_ATTEMPTS {
+            let path = temp_sibling_path(&exhausted_target, exhaust_name, attempt);
             fs::write(&path, format!("planted-{attempt}")).unwrap();
         }
         let err = write_summary_json(&exhausted_target, &summary).unwrap_err();
         assert!(err.to_string().contains("after 32 attempts"), "{err}");
         assert!(!exhausted_target.exists());
         assert_eq!(
-            fs::read(summary_temp_sibling_path(
-                &exhausted_target,
-                exhaust_name,
-                0
-            ))
-            .unwrap(),
+            fs::read(temp_sibling_path(&exhausted_target, exhaust_name, 0)).unwrap(),
             b"planted-0"
         );
 
@@ -803,7 +902,7 @@ mod tests {
         let target = tmp.join("out.json");
         let victim = tmp.join("victim.txt");
         fs::write(&victim, b"victim original").unwrap();
-        let planted = summary_temp_sibling_path(&target, target.file_name().unwrap(), 0);
+        let planted = temp_sibling_path(&target, target.file_name().unwrap(), 0);
         symlink(&victim, &planted).unwrap();
 
         let summary = sample_summary(
@@ -843,6 +942,54 @@ mod tests {
             Some(("NYXIA_TRACE_D3D12", "1"))
         );
         assert_eq!(D3D12_TRACE_ENV, "NYXIA_TRACE_D3D12");
+    }
+
+    #[test]
+    fn write_bytes_atomic_syncs_rejects_trailing_separators_and_cleans_up() {
+        let tmp = std::env::temp_dir().join(format!(
+            "nyxia-write-bytes-atomic-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        for bad in ["", "out/dir/", "out\\dir\\", "/"] {
+            let err =
+                write_bytes_atomic(Path::new(bad), b"abc", "--dump-first-frame", true).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("--dump-first-frame path must name a file"),
+                "for {bad:?}: {err}"
+            );
+        }
+
+        let target = tmp.join("nested").join("payload.bin");
+        write_bytes_atomic(&target, b"frame-bytes", "--dump-first-frame", true).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"frame-bytes");
+        let parent = target.parent().unwrap();
+        assert!(fs::read_dir(parent).unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".payload.bin.tmp-")
+        }));
+
+        let dir_target = tmp.join("existing_dir");
+        fs::create_dir_all(&dir_target).unwrap();
+        let err = write_bytes_atomic(&dir_target, b"frame-bytes", "--dump-first-frame", true)
+            .unwrap_err();
+        assert!(!err.to_string().is_empty());
+        assert!(dir_target.is_dir());
+        assert!(fs::read_dir(&tmp).unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".existing_dir.tmp-")
+        }));
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]
