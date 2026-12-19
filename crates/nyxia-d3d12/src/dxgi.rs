@@ -13,7 +13,7 @@ use gantry_host_api::resource::{
     BufferDesc, BufferUsage, Format, MemoryClass, ResourceState, SubresourceRange, TextureAspect,
     TextureDesc, TextureUsage,
 };
-use gantry_host_api::{BufferId, CommandListId, FenceId, HostGpu, TextureId};
+use gantry_host_api::{BufferId, CommandListId, FenceId, GpuError, GpuResult, HostGpu, TextureId};
 
 use crate::com::{
     ComImpl, ComObject, ComPtr, DXGI_ERROR_DEVICE_REMOVED, E_FAIL, E_INVALIDARG, E_NOTIMPL,
@@ -25,8 +25,8 @@ use crate::com::{
 use crate::resource::{ResourceHandle, UploadTracker, new_resource};
 use crate::types::{
     D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC,
-    D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, DXGI_FORMAT, DXGI_FORMAT_R8G8B8A8_UNORM,
-    DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC, dxgi_to_format,
+    D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT, DXGI_FORMAT,
+    DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC, dxgi_to_format,
 };
 
 /// `DXGI_ERROR_NOT_FOUND` (`0x887A0002`).
@@ -981,6 +981,267 @@ pub struct IDXGISwapChain3Vtbl {
     ) -> HRESULT,
 }
 
+/// Reusable staging buffer, command list, and timeline fence for 2D texture readback.
+///
+/// Shared by `IDXGISwapChain3::Present` and direct `ID3D12CommandQueue` presentation so both
+/// paths enforce identical layout checks, row unpadding, format conversion, and teardown.
+pub(crate) struct StagingReadback {
+    host: Arc<dyn HostGpu>,
+    staging_buffer: Option<(BufferId, u64)>,
+    cmd: CommandListId,
+    fence: FenceId,
+    fence_value: u64,
+}
+
+impl StagingReadback {
+    /// Allocate a copy command list and timeline fence for texture readback.
+    ///
+    /// Destroys the command list before returning `Err` if `create_fence` fails.
+    pub(crate) fn new(host: Arc<dyn HostGpu>) -> GpuResult<Self> {
+        let cmd = host.create_command_list(CommandListKind::Copy)?;
+        let fence = match host.create_fence(0) {
+            Ok(fence) => fence,
+            Err(err) => {
+                host.destroy_command_list(cmd);
+                return Err(err);
+            }
+        };
+        Ok(Self {
+            host,
+            staging_buffer: None,
+            cmd,
+            fence,
+            fence_value: 0,
+        })
+    }
+
+    /// Copy a 2D color texture into a reusable readback staging buffer, wait on the
+    /// readback fence, unpad rows, convert supported formats into tightly-packed RGBA8,
+    /// and return `width * height * 4` bytes.
+    pub(crate) fn readback_texture_rgba8(
+        &mut self,
+        tex_id: TextureId,
+        width: u32,
+        height: u32,
+        format: Format,
+    ) -> GpuResult<Vec<u8>> {
+        if width == 0 || height == 0 {
+            return Err(GpuError::InvalidArgument(
+                "readback texture dimensions must be non-zero",
+            ));
+        }
+        let bpp = readback_bytes_per_pixel(format);
+        let (row_bytes, row_pitch, slice_pitch) = compute_readback_layout(width, height, bpp)?;
+        let slice_pitch_u32 = u32::try_from(slice_pitch)
+            .map_err(|_| GpuError::InvalidArgument("readback slice pitch exceeds u32::MAX"))?;
+        let raw_len = usize::try_from(slice_pitch)
+            .map_err(|_| GpuError::InvalidArgument("readback slice pitch exceeds usize::MAX"))?;
+
+        let recreate_staging = match self.staging_buffer {
+            Some((_, cached_size)) => cached_size < slice_pitch,
+            None => true,
+        };
+        if recreate_staging {
+            if let Some((old_id, _)) = self.staging_buffer.take() {
+                self.host.destroy_buffer(old_id);
+            }
+            let buf_desc = BufferDesc::new(
+                slice_pitch,
+                BufferUsage {
+                    copy_dest: true,
+                    ..Default::default()
+                },
+            )
+            .in_memory(MemoryClass::Readback);
+            let buf_id = self.host.create_buffer(&buf_desc)?;
+            self.staging_buffer = Some((buf_id, slice_pitch));
+        }
+        let Some((staging_buf_id, _)) = self.staging_buffer else {
+            return Err(GpuError::InvalidArgument("staging buffer unavailable"));
+        };
+
+        let next_val = self
+            .fence_value
+            .checked_add(1)
+            .ok_or(GpuError::InvalidArgument("readback fence value overflow"))?;
+        self.fence_value = next_val;
+
+        let copy = BufferTextureCopy {
+            buffer: staging_buf_id,
+            buffer_offset: 0,
+            row_pitch,
+            slice_pitch: slice_pitch_u32,
+            texture: TextureSubresource::whole(tex_id, TextureAspect::Color),
+            extent: Extent3::new(width, height, 1),
+        };
+        let range = SubresourceRange::whole(TextureAspect::Color, 1, 1);
+
+        self.host.begin_command_list(self.cmd)?;
+        self.host.barriers(
+            self.cmd,
+            &[Barrier::texture(
+                tex_id,
+                range,
+                ResourceState::Common,
+                ResourceState::CopySource,
+            )],
+        )?;
+        self.host.copy_texture_to_buffer(self.cmd, &copy)?;
+        self.host.barriers(
+            self.cmd,
+            &[Barrier::texture(
+                tex_id,
+                range,
+                ResourceState::CopySource,
+                ResourceState::Common,
+            )],
+        )?;
+        self.host.end_command_list(self.cmd)?;
+        self.host
+            .submit(&SubmitDesc::new(&[self.cmd]).signalling(self.fence, next_val))?;
+        self.host.wait_fence(self.fence, next_val, None)?;
+
+        let mut mapped = self.host.map_buffer(staging_buf_id, 0, slice_pitch)?;
+        let mut raw = vec![0u8; raw_len];
+        let read_res = mapped.read(0, &mut raw);
+        self.host.unmap_buffer(mapped);
+        read_res?;
+
+        Ok(unpack_rows_to_rgba8(
+            &raw,
+            width,
+            height,
+            format,
+            bpp,
+            row_bytes,
+            row_pitch as usize,
+        ))
+    }
+}
+
+impl Drop for StagingReadback {
+    fn drop(&mut self) {
+        if let Some((buf_id, _)) = self.staging_buffer.take() {
+            self.host.destroy_buffer(buf_id);
+        }
+        self.host.destroy_command_list(self.cmd);
+        self.host.destroy_fence(self.fence);
+    }
+}
+
+/// Checked alignment helper reusing [`D3D12_TEXTURE_DATA_PITCH_ALIGNMENT`] (`256`).
+#[inline]
+const fn align_up_u32_checked(val: u32, align: u32) -> Option<u32> {
+    if align == 0 || !align.is_power_of_two() {
+        return None;
+    }
+    let mask = align - 1;
+    match val.checked_add(mask) {
+        Some(sum) => Some(sum & !mask),
+        None => None,
+    }
+}
+
+/// Bytes per texel used by the shared readback helper.
+///
+/// Preserves existing swapchain support (4 for 32bpp, 8 for RGBA16, 16 for RGBA32F).
+const fn readback_bytes_per_pixel(format: Format) -> u32 {
+    match format {
+        Format::R16G16B16A16Float | Format::R16G16B16A16Unorm => 8,
+        Format::R32G32B32A32Float => 16,
+        _ => 4,
+    }
+}
+
+/// Compute `(unaligned_row_bytes, aligned_row_pitch, slice_pitch_u64)` with overflow checks.
+///
+/// Also verifies `slice_pitch_u64 <= u32::MAX` for [`BufferTextureCopy::slice_pitch`] and
+/// fit in `usize` for CPU staging allocation.
+pub(crate) fn compute_readback_layout(
+    width: u32,
+    height: u32,
+    bpp: u32,
+) -> GpuResult<(usize, u32, u64)> {
+    if width == 0 || height == 0 || bpp == 0 {
+        return Err(GpuError::InvalidArgument(
+            "readback texture dimensions and bpp must be non-zero",
+        ));
+    }
+    let unaligned_row_bytes = width
+        .checked_mul(bpp)
+        .ok_or(GpuError::InvalidArgument("readback row byte size overflow"))?;
+    let row_pitch = align_up_u32_checked(unaligned_row_bytes, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT)
+        .ok_or(GpuError::InvalidArgument("readback row pitch overflow"))?;
+    let slice_pitch = u64::from(row_pitch)
+        .checked_mul(u64::from(height))
+        .ok_or(GpuError::InvalidArgument("readback slice pitch overflow"))?;
+    if slice_pitch > u64::from(u32::MAX) {
+        return Err(GpuError::InvalidArgument(
+            "readback slice pitch exceeds u32::MAX",
+        ));
+    }
+    if usize::try_from(slice_pitch).is_err() {
+        return Err(GpuError::InvalidArgument(
+            "readback slice pitch exceeds usize::MAX",
+        ));
+    }
+    let row_bytes = usize::try_from(unaligned_row_bytes)
+        .map_err(|_| GpuError::InvalidArgument("readback row byte size exceeds usize::MAX"))?;
+    Ok((row_bytes, row_pitch, slice_pitch))
+}
+
+/// Unpad `row_pitch`-aligned rows from `raw` and convert pixels to tightly-packed RGBA8.
+fn unpack_rows_to_rgba8(
+    raw: &[u8],
+    width: u32,
+    height: u32,
+    format: Format,
+    bpp: u32,
+    row_bytes: usize,
+    row_pitch: usize,
+) -> Vec<u8> {
+    let mut rgba8 = Vec::with_capacity(
+        (width as usize)
+            .saturating_mul(height as usize)
+            .saturating_mul(4),
+    );
+    for y in 0..(height as usize) {
+        let start = y * row_pitch;
+        let row = &raw[start..start + row_bytes];
+        match format {
+            Format::B8G8R8A8Unorm | Format::B8G8R8A8UnormSrgb => {
+                for px in row.chunks_exact(4) {
+                    rgba8.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
+                }
+            }
+            Format::R10G10B10A2Unorm => {
+                for px in row.chunks_exact(4) {
+                    let word = u32::from_le_bytes([px[0], px[1], px[2], px[3]]);
+                    let r10 = word & 0x3FF;
+                    let g10 = (word >> 10) & 0x3FF;
+                    let b10 = (word >> 20) & 0x3FF;
+                    let a2 = (word >> 30) & 0x3;
+                    let r8 = ((r10 * 255 + 511) / 1023) as u8;
+                    let g8 = ((g10 * 255 + 511) / 1023) as u8;
+                    let b8 = ((b10 * 255 + 511) / 1023) as u8;
+                    let a8 = (a2 * 85) as u8;
+                    rgba8.extend_from_slice(&[r8, g8, b8, a8]);
+                }
+            }
+            _ if bpp == 4 => {
+                rgba8.extend_from_slice(row);
+            }
+            _ => {
+                // Fallback for >32bpp swapchain formats: copy leading 4 bytes per pixel.
+                for px in row.chunks_exact(bpp as usize) {
+                    rgba8.extend_from_slice(&px[..4]);
+                }
+            }
+        }
+    }
+    rgba8
+}
+
 struct BackBuffer {
     resource: ComPtr<crate::resource::ID3D12Resource>,
     texture_id: TextureId,
@@ -989,7 +1250,7 @@ struct BackBuffer {
 struct SwapChainBuffers {
     desc: DXGI_SWAP_CHAIN_DESC1,
     buffers: Vec<BackBuffer>,
-    staging_buffer: Option<(BufferId, u64)>,
+    readback: Option<StagingReadback>,
 }
 
 /// Inner state of `IDXGISwapChain3`.
@@ -1000,22 +1261,7 @@ pub struct SwapChainState {
     inner: Mutex<SwapChainBuffers>,
     current_index: AtomicU32,
     frame_counter: AtomicU64,
-    readback_cmd: CommandListId,
-    readback_fence: FenceId,
-    fence_value: AtomicU64,
     created_at: Instant,
-}
-
-impl Drop for SwapChainState {
-    fn drop(&mut self) {
-        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some((buf_id, _)) = guard.staging_buffer.take() {
-            self.host.destroy_buffer(buf_id);
-        }
-        guard.buffers.clear();
-        self.host.destroy_command_list(self.readback_cmd);
-        self.host.destroy_fence(self.readback_fence);
-    }
 }
 
 impl ComImpl for SwapChainState {
@@ -1133,10 +1379,7 @@ fn new_swap_chain(
 ) -> Result<ComPtr<IDXGISwapChain3>, ()> {
     let upload_tracker = Arc::new(UploadTracker::default());
     let buffers = allocate_back_buffers(&host, &upload_tracker, &desc)?;
-    let readback_cmd = host
-        .create_command_list(CommandListKind::Copy)
-        .map_err(|_| ())?;
-    let readback_fence = host.create_fence(0).map_err(|_| ())?;
+    let readback = StagingReadback::new(Arc::clone(&host)).map_err(|_| ())?;
 
     Ok(ComObject::new(
         &SWAP_CHAIN_VTBL,
@@ -1147,21 +1390,13 @@ fn new_swap_chain(
             inner: Mutex::new(SwapChainBuffers {
                 desc,
                 buffers,
-                staging_buffer: None,
+                readback: Some(readback),
             }),
             current_index: AtomicU32::new(0),
             frame_counter: AtomicU64::new(0),
-            readback_cmd,
-            readback_fence,
-            fence_value: AtomicU64::new(0),
             created_at: Instant::now(),
         },
     ))
-}
-
-#[inline]
-const fn align_up_u32(val: u32, align: u32) -> u32 {
-    (val + (align - 1)) & !(align - 1)
 }
 
 unsafe extern "win64" fn swap_chain_present(
@@ -1177,130 +1412,38 @@ unsafe extern "win64" fn swap_chain_present(
         return DXGI_ERROR_DEVICE_REMOVED;
     }
 
-    let mut guard = sc.state.inner.lock().unwrap_or_else(|p| p.into_inner());
-    let count = guard.buffers.len() as u32;
-    if count == 0 {
-        return DXGI_ERROR_DEVICE_REMOVED;
-    }
-    let idx = sc.state.current_index.load(Ordering::Acquire) % count;
-    let tex_id = guard.buffers[idx as usize].texture_id;
-    let width = guard.desc.width.max(1);
-    let height = guard.desc.height.max(1);
-    let dxgi_fmt = guard.desc.format;
-    let bpp: u32 = match format_from_dxgi(dxgi_fmt) {
-        Format::R16G16B16A16Float | Format::R16G16B16A16Unorm => 8,
-        Format::R32G32B32A32Float => 16,
-        _ => 4,
-    };
-
-    let unaligned_row_bytes = width.saturating_mul(bpp);
-    let row_pitch = align_up_u32(unaligned_row_bytes, 256);
-    let slice_pitch = u64::from(row_pitch).saturating_mul(u64::from(height));
-
-    let recreate_staging = match guard.staging_buffer {
-        Some((_, size)) => size < slice_pitch,
-        None => true,
-    };
-    if recreate_staging {
-        if let Some((old_id, _)) = guard.staging_buffer.take() {
-            sc.state.host.destroy_buffer(old_id);
+    let (rgba8, width, height, idx, count) = {
+        let mut guard = sc.state.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let count = guard.buffers.len() as u32;
+        if count == 0 {
+            return DXGI_ERROR_DEVICE_REMOVED;
         }
-        let buf_desc = BufferDesc::new(
-            slice_pitch,
-            BufferUsage {
-                copy_dest: true,
-                ..Default::default()
-            },
-        )
-        .in_memory(MemoryClass::Readback);
-        let Ok(buf_id) = sc.state.host.create_buffer(&buf_desc) else {
+        let idx = sc.state.current_index.load(Ordering::Acquire) % count;
+        let tex_id = guard.buffers[idx as usize].texture_id;
+        let width = guard.desc.width.max(1);
+        let height = guard.desc.height.max(1);
+        let format = format_from_dxgi(guard.desc.format);
+        if guard.readback.is_none() {
+            let readback = match StagingReadback::new(Arc::clone(&sc.state.host)) {
+                Ok(rb) => rb,
+                Err(_) => return E_FAIL,
+            };
+            guard.readback = Some(readback);
+        }
+        let Some(readback) = guard.readback.as_mut() else {
             return E_FAIL;
         };
-        guard.staging_buffer = Some((buf_id, slice_pitch));
-    }
-    let Some((staging_buf_id, _)) = guard.staging_buffer else {
-        return E_FAIL;
-    };
-
-    let cmd = sc.state.readback_cmd;
-    let fence = sc.state.readback_fence;
-    let next_val = sc.state.fence_value.fetch_add(1, Ordering::AcqRel) + 1;
-
-    let copy = BufferTextureCopy {
-        buffer: staging_buf_id,
-        buffer_offset: 0,
-        row_pitch,
-        slice_pitch: slice_pitch as u32,
-        texture: TextureSubresource::whole(tex_id, TextureAspect::Color),
-        extent: Extent3::new(width, height, 1),
-    };
-
-    let gpu_res = (|| {
-        let range = SubresourceRange::whole(TextureAspect::Color, 1, 1);
-        sc.state.host.begin_command_list(cmd)?;
-        sc.state.host.barriers(
-            cmd,
-            &[Barrier::texture(
-                tex_id,
-                range,
-                ResourceState::Common,
-                ResourceState::CopySource,
-            )],
-        )?;
-        sc.state.host.copy_texture_to_buffer(cmd, &copy)?;
-        sc.state.host.barriers(
-            cmd,
-            &[Barrier::texture(
-                tex_id,
-                range,
-                ResourceState::CopySource,
-                ResourceState::Common,
-            )],
-        )?;
-        sc.state.host.end_command_list(cmd)?;
-        sc.state
-            .host
-            .submit(&SubmitDesc::new(&[cmd]).signalling(fence, next_val))?;
-        sc.state.host.wait_fence(fence, next_val, None)?;
-
-        let mut mapped = sc.state.host.map_buffer(staging_buf_id, 0, slice_pitch)?;
-        let mut raw = vec![0u8; slice_pitch as usize];
-        let read_res = mapped.read(0, &mut raw);
-        sc.state.host.unmap_buffer(mapped);
-        read_res?;
-
-        let row_bytes = unaligned_row_bytes as usize;
-        let pitch_bytes = row_pitch as usize;
-        let is_bgra = matches!(
-            format_from_dxgi(dxgi_fmt),
-            Format::B8G8R8A8Unorm | Format::B8G8R8A8UnormSrgb
-        );
-        let mut rgba8 = Vec::with_capacity(
-            (width as usize)
-                .saturating_mul(height as usize)
-                .saturating_mul(4),
-        );
-        for y in 0..(height as usize) {
-            let start = y * pitch_bytes;
-            let row = &raw[start..start + row_bytes];
-            if is_bgra {
-                for px in row.chunks_exact(4) {
-                    rgba8.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
-                }
-            } else if bpp == 4 {
-                rgba8.extend_from_slice(row);
-            } else {
-                // Fallback for >32bpp formats: copy leading 4 bytes per pixel
-                for px in row.chunks_exact(bpp as usize) {
-                    rgba8.extend_from_slice(&px[..4]);
-                }
+        let rgba8 = match readback.readback_texture_rgba8(tex_id, width, height, format) {
+            Ok(pixels) => pixels,
+            Err(_) => {
+                // `wait_fence` uses an infinite timeout, so an error indicates device loss,
+                // an invalid handle, or a mid-record failure. Drop the context so subsequent
+                // `Present` calls reinitialize cleanly and all host handles clean up once.
+                let _ = guard.readback.take();
+                return E_FAIL;
             }
-        }
-        Ok::<Vec<u8>, gantry_host_api::GpuError>(rgba8)
-    })();
-
-    let Ok(rgba8) = gpu_res else {
-        return E_FAIL;
+        };
+        (rgba8, width, height, idx, count)
     };
 
     let frame_index = sc.state.frame_counter.fetch_add(1, Ordering::AcqRel);

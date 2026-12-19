@@ -9,22 +9,27 @@
 use std::ffi::c_void;
 use std::mem::align_of;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
-use gantry_host_api::GpuError;
-use gantry_host_api::HostGpu;
 use gantry_host_api::command::SubmitDesc;
+use gantry_host_api::resource::Format;
+use gantry_host_api::{GpuError, HostGpu, TextureId};
 
 use crate::cmdlist::ID3D12GraphicsCommandList;
 use crate::com::{
-    ComImpl, ComObject, ComPtr, E_FAIL, E_INVALIDARG, E_NOTIMPL, GUID, HRESULT,
-    IID_ID3D12COMMAND_QUEUE, IID_ID3D12DEVICE_CHILD, IID_ID3D12OBJECT, IID_ID3D12PAGEABLE,
+    ComImpl, ComObject, ComPtr, DXGI_ERROR_DEVICE_REMOVED, E_FAIL, E_INVALIDARG, E_NOTIMPL, GUID,
+    HRESULT, IID_ID3D12COMMAND_QUEUE, IID_ID3D12DEVICE_CHILD, IID_ID3D12OBJECT, IID_ID3D12PAGEABLE,
     IUnknownVtbl, S_OK, unknown_vtbl,
 };
+use crate::dxgi::{FrameSink, PresentedFrame, StagingReadback, compute_readback_layout};
+use crate::exports::D3D12RuntimeContext;
 use crate::fence::ID3D12Fence;
-use crate::resource::UploadTracker;
-use crate::types::D3D12_COMMAND_QUEUE_DESC;
+use crate::resource::{ID3D12Resource, ResourceHandle, UploadTracker};
+use crate::types::{
+    D3D12_COMMAND_QUEUE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+    D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+};
 
 /// Number of canonical public `ID3D12CommandQueue` vtable slots (`0..=18`).
 pub const PUBLIC_QUEUE_SLOT_COUNT: u32 = 19;
@@ -129,6 +134,173 @@ pub struct CommandQueueState {
     pub upload_tracker: Arc<UploadTracker>,
     /// Queue description.
     pub desc: D3D12_COMMAND_QUEUE_DESC,
+    /// Optional per-queue frame sink overriding `D3D12RuntimeContext::current()`.
+    frame_sink: Mutex<Option<Arc<FrameSink>>>,
+    /// Lazily initialized texture readback context (never allocated in headless mode).
+    readback: Mutex<Option<StagingReadback>>,
+    /// Count of validated direct-present calls (both published and headless).
+    presented_frames: AtomicU64,
+    /// Creation timestamp used for `PresentedFrame::elapsed_ms`.
+    created_at: Instant,
+}
+
+impl CommandQueueState {
+    /// Attach or clear a per-queue [`FrameSink`].
+    ///
+    /// When `None`, direct presentation falls back to `D3D12RuntimeContext::current()`.
+    pub fn set_frame_sink(&self, sink: Option<Arc<FrameSink>>) {
+        *self.frame_sink.lock().unwrap_or_else(|p| p.into_inner()) = sink;
+    }
+
+    /// Return the currently attached per-queue [`FrameSink`], if any.
+    #[must_use]
+    pub fn frame_sink(&self) -> Option<Arc<FrameSink>> {
+        self.frame_sink
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    /// Total number of direct-resource presentations that passed validation
+    /// (headless or published).
+    #[must_use]
+    pub fn presented_frame_count(&self) -> u64 {
+        self.presented_frames.load(Ordering::Acquire)
+    }
+
+    fn resolve_frame_sink(&self) -> Option<Arc<FrameSink>> {
+        let per_queue = self
+            .frame_sink
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        if per_queue.is_some() {
+            return per_queue;
+        }
+        D3D12RuntimeContext::current().map(|ctx| Arc::clone(&ctx.frame_sink))
+    }
+
+    /// Validate and present a live [`ID3D12Resource`] directly to the effective [`FrameSink`].
+    ///
+    /// Presentable textures are transitioned `ResourceState::Common -> CopySource -> Common`
+    /// during readback and must be created with `TextureUsage::copy_source = true` on backends
+    /// that enforce usage flags.
+    pub fn present_resource(&self, resource: &ID3D12Resource) -> HRESULT {
+        let (tex_id, width, height, format) =
+            match validate_presentable_resource(&self.host, resource) {
+                Ok(info) => info,
+                Err(hr) => return hr,
+            };
+
+        let Some(sink) = self.resolve_frame_sink() else {
+            self.presented_frames.fetch_add(1, Ordering::AcqRel);
+            return S_OK;
+        };
+
+        if sink.is_stop_requested() {
+            return DXGI_ERROR_DEVICE_REMOVED;
+        }
+
+        let rgba8 = {
+            let mut guard = self.readback.lock().unwrap_or_else(|p| p.into_inner());
+            if guard.is_none() {
+                let readback = match StagingReadback::new(Arc::clone(&self.host)) {
+                    Ok(rb) => rb,
+                    Err(_) => return E_FAIL,
+                };
+                *guard = Some(readback);
+            }
+            let Some(readback) = guard.as_mut() else {
+                return E_FAIL;
+            };
+            match readback.readback_texture_rgba8(tex_id, width, height, format) {
+                Ok(pixels) => pixels,
+                Err(_) => {
+                    // `wait_fence` uses an infinite timeout, so an error indicates device loss
+                    // or an invalid handle (or submit never succeeded). Drop the context so no
+                    // stale/poisoned command list is reused and all host handles clean up once.
+                    let _ = guard.take();
+                    return E_FAIL;
+                }
+            }
+        };
+
+        let frame_index = self.presented_frames.fetch_add(1, Ordering::AcqRel);
+        let elapsed_ms = self.created_at.elapsed().as_secs_f64() * 1000.0;
+        sink.publish(PresentedFrame {
+            width,
+            height,
+            rgba8,
+            frame_index,
+            elapsed_ms,
+        });
+        S_OK
+    }
+
+    /// Raw-pointer wrapper around [`Self::present_resource`].
+    ///
+    /// Rejects null or misaligned pointers with `E_INVALIDARG`.
+    ///
+    /// # Safety
+    /// Any non-null, properly aligned `resource` pointer must refer to a live
+    /// `ID3D12Resource` COM object for the duration of this call.
+    pub unsafe fn present_resource_ptr(&self, resource: *mut c_void) -> HRESULT {
+        if resource.is_null() || (resource as usize) % align_of::<ID3D12Resource>() != 0 {
+            return E_INVALIDARG;
+        }
+        // SAFETY: Caller guarantees any non-null, properly aligned pointer refers to a live
+        // `ID3D12Resource` COM object for the duration of this call.
+        let Some(res) = (unsafe { ID3D12Resource::from_raw(resource) }) else {
+            return E_INVALIDARG;
+        };
+        self.present_resource(res)
+    }
+}
+
+/// Returns `true` if `format` is supported by direct queue presentation.
+pub(crate) const fn is_direct_present_format_supported(format: Format) -> bool {
+    matches!(
+        format,
+        Format::R8G8B8A8Unorm
+            | Format::R8G8B8A8UnormSrgb
+            | Format::B8G8R8A8Unorm
+            | Format::B8G8R8A8UnormSrgb
+            | Format::R10G10B10A2Unorm
+    )
+}
+
+fn validate_presentable_resource(
+    expected_host: &Arc<dyn HostGpu>,
+    resource: &ID3D12Resource,
+) -> Result<(TextureId, u32, u32, Format), HRESULT> {
+    if !Arc::ptr_eq(&resource.state.inner.host, expected_host) {
+        return Err(E_INVALIDARG);
+    }
+    let desc = resource.state.inner.desc;
+    if desc.dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D {
+        return Err(E_INVALIDARG);
+    }
+    let ResourceHandle::Texture { id, format } = resource.state.inner.handle else {
+        return Err(E_INVALIDARG);
+    };
+    if desc.width == 0 || desc.height == 0 || desc.width > u64::from(u32::MAX) {
+        return Err(E_INVALIDARG);
+    }
+    if desc.sample_desc.count > 1 {
+        return Err(E_INVALIDARG);
+    }
+    if desc.flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL != 0 {
+        return Err(E_INVALIDARG);
+    }
+    if !is_direct_present_format_supported(format) {
+        return Err(E_INVALIDARG);
+    }
+    let width = desc.width as u32;
+    let height = desc.height;
+    if compute_readback_layout(width, height, 4).is_err() {
+        return Err(E_INVALIDARG);
+    }
+    Ok((id, width, height, format))
 }
 
 impl ComImpl for CommandQueueState {
@@ -142,6 +314,33 @@ impl ComImpl for CommandQueueState {
 
 /// `ID3D12CommandQueue` COM object type.
 pub type ID3D12CommandQueue = ComObject<ID3D12CommandQueueVtbl, CommandQueueState>;
+
+impl ID3D12CommandQueue {
+    /// Delegate to [`CommandQueueState::set_frame_sink`].
+    pub fn set_frame_sink(&self, sink: Option<Arc<FrameSink>>) {
+        self.state.set_frame_sink(sink);
+    }
+
+    /// Delegate to [`CommandQueueState::presented_frame_count`].
+    #[must_use]
+    pub fn presented_frame_count(&self) -> u64 {
+        self.state.presented_frame_count()
+    }
+
+    /// Delegate to [`CommandQueueState::present_resource`].
+    pub fn present_resource(&self, resource: &ID3D12Resource) -> HRESULT {
+        self.state.present_resource(resource)
+    }
+
+    /// Delegate to [`CommandQueueState::present_resource_ptr`].
+    ///
+    /// # Safety
+    /// Same safety contract as [`CommandQueueState::present_resource_ptr`].
+    pub unsafe fn present_resource_ptr(&self, resource: *mut c_void) -> HRESULT {
+        // SAFETY: Caller upholds the `CommandQueueState::present_resource_ptr` contract.
+        unsafe { self.state.present_resource_ptr(resource) }
+    }
+}
 
 static QUEUE_VTBL: ID3D12CommandQueueVtbl = ID3D12CommandQueueVtbl {
     unknown: unknown_vtbl::<ID3D12CommandQueueVtbl, CommandQueueState>(),
@@ -176,6 +375,10 @@ pub fn new_command_queue(
             host,
             upload_tracker,
             desc,
+            frame_sink: Mutex::new(None),
+            readback: Mutex::new(None),
+            presented_frames: AtomicU64::new(0),
+            created_at: Instant::now(),
         },
     )
 }
