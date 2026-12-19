@@ -191,11 +191,35 @@ pub struct PresentedFrame {
     pub elapsed_ms: f64,
 }
 
+/// Returns `true` if any 4-byte RGBA pixel in `rgba` has a non-zero RGB channel (`r`, `g`, or `b`).
+///
+/// Alpha is ignored, so both `[0, 0, 0, 0]` and `[0, 0, 0, 255]` count as black. Trailing bytes
+/// that do not form a complete 4-byte pixel are ignored.
+#[must_use]
+pub fn frame_has_nonblack_rgb(rgba: &[u8]) -> bool {
+    const RGB_PAIR_MASK: u64 = 0x00FF_FFFF_00FF_FFFF;
+    let mut chunks = rgba.chunks_exact(8);
+    if chunks.any(|chunk| {
+        let pair = u64::from_le_bytes([
+            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+        ]);
+        (pair & RGB_PAIR_MASK) != 0
+    }) {
+        return true;
+    }
+    chunks
+        .remainder()
+        .chunks_exact(4)
+        .any(|px| (px[0] | px[1] | px[2]) != 0)
+}
+
 struct FrameSinkInner {
     latest: Option<PresentedFrame>,
     count: u64,
     retain_first_frame: bool,
     first_frame: Option<Arc<PresentedFrame>>,
+    retain_first_nonblack_frame: bool,
+    first_nonblack_frame: Option<(u64, Arc<PresentedFrame>)>,
 }
 
 /// Thread-safe cross-platform frame sink receiving presented swapchain frames.
@@ -221,6 +245,8 @@ impl FrameSink {
                 count: 0,
                 retain_first_frame: false,
                 first_frame: None,
+                retain_first_nonblack_frame: false,
+                first_nonblack_frame: None,
             }),
             cv: Condvar::new(),
             stop_requested: std::sync::atomic::AtomicBool::new(false),
@@ -245,6 +271,51 @@ impl FrameSink {
             .clone()
     }
 
+    /// Opt in to retaining the first published frame with any non-black RGB pixel (`r | g | b != 0`),
+    /// along with its 0-based presented frame index. Disabled by default for zero overhead.
+    pub fn enable_first_nonblack_frame_capture(&self) {
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        guard.retain_first_nonblack_frame = true;
+    }
+
+    /// Return the immutably retained first non-black published frame and its 0-based presented
+    /// frame index, if capture was enabled before it was published and one has been received.
+    #[must_use]
+    pub fn first_nonblack_frame(&self) -> Option<(u64, Arc<PresentedFrame>)> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .first_nonblack_frame
+            .clone()
+    }
+
+    /// Block until a non-black frame has been latched (with
+    /// [`Self::enable_first_nonblack_frame_capture`] enabled), `request_stop` is called, or
+    /// `timeout` expires.
+    #[must_use]
+    pub fn wait_for_first_nonblack_frame(
+        &self,
+        timeout: Duration,
+    ) -> Option<(u64, Arc<PresentedFrame>)> {
+        let deadline = Instant::now() + timeout;
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        while guard.first_nonblack_frame.is_none() && !self.stop_requested.load(Ordering::Acquire) {
+            let now = Instant::now();
+            if now >= deadline {
+                return None;
+            }
+            let (next_guard, res) = self
+                .cv
+                .wait_timeout(guard, deadline.saturating_duration_since(now))
+                .unwrap_or_else(|p| p.into_inner());
+            guard = next_guard;
+            if res.timed_out() && guard.first_nonblack_frame.is_none() {
+                return None;
+            }
+        }
+        guard.first_nonblack_frame.clone()
+    }
+
     /// Signal the swapchain to stop presenting (`Present` returns `DXGI_ERROR_DEVICE_REMOVED`).
     pub fn request_stop(&self) {
         self.stop_requested.store(true, Ordering::Release);
@@ -260,11 +331,22 @@ impl FrameSink {
     /// Publish a newly presented frame and wake any waiting consumers.
     pub fn publish(&self, frame: PresentedFrame) {
         let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        if guard.retain_first_frame && guard.count == 0 && guard.first_frame.is_none() {
-            guard.first_frame = Some(Arc::new(frame.clone()));
+        let prev_count = guard.count;
+        let mut captured: Option<Arc<PresentedFrame>> = None;
+        if guard.retain_first_frame && prev_count == 0 && guard.first_frame.is_none() {
+            let arc = Arc::new(frame.clone());
+            guard.first_frame = Some(Arc::clone(&arc));
+            captured = Some(arc);
+        }
+        if guard.retain_first_nonblack_frame
+            && guard.first_nonblack_frame.is_none()
+            && frame_has_nonblack_rgb(&frame.rgba8)
+        {
+            let arc = captured.unwrap_or_else(|| Arc::new(frame.clone()));
+            guard.first_nonblack_frame = Some((prev_count, arc));
         }
         guard.latest = Some(frame);
-        guard.count = guard.count.saturating_add(1);
+        guard.count = prev_count.saturating_add(1);
         self.cv.notify_all();
     }
 
@@ -1906,5 +1988,83 @@ mod tests {
         let captured = enabled.first_frame().expect("frame #0 retained");
         assert_eq!(*captured, frame0);
         assert_eq!(enabled.latest_frame().unwrap(), frame2);
+    }
+
+    #[test]
+    fn frame_has_nonblack_rgb_ignores_alpha_and_handles_odd_pixel_counts() {
+        assert!(!frame_has_nonblack_rgb(&[]));
+        assert!(!frame_has_nonblack_rgb(&[0, 0, 0, 0]));
+        assert!(!frame_has_nonblack_rgb(&[0, 0, 0, 255]));
+        assert!(!frame_has_nonblack_rgb(&[0, 0, 0, 0, 0, 0, 0, 255]));
+        assert!(!frame_has_nonblack_rgb(&[
+            0, 0, 0, 128, 0, 0, 0, 255, 0, 0, 0, 64
+        ]));
+        // Trailing incomplete bytes are ignored.
+        assert!(!frame_has_nonblack_rgb(&[0, 0, 0, 255, 1, 2, 3]));
+        // Any non-zero RGB channel in even or odd pixel positions triggers true.
+        assert!(frame_has_nonblack_rgb(&[1, 0, 0, 0]));
+        assert!(frame_has_nonblack_rgb(&[0, 1, 0, 0]));
+        assert!(frame_has_nonblack_rgb(&[0, 0, 1, 0]));
+        assert!(frame_has_nonblack_rgb(&[0, 0, 0, 255, 0, 0, 1, 0]));
+        assert!(frame_has_nonblack_rgb(&[
+            0, 0, 0, 0, 0, 0, 0, 255, 0, 2, 0, 0
+        ]));
+    }
+
+    #[test]
+    fn frame_sink_first_nonblack_frame_capture_skips_black_and_latches_index() {
+        // Disabled by default: never retains non-black frames.
+        let disabled = FrameSink::new();
+        disabled.publish(sample_frame(0, [10, 20, 30, 255]));
+        assert!(disabled.first_nonblack_frame().is_none());
+
+        // Enabled: skips transparent black (0) and opaque black (1), latches frame 2.
+        let enabled = FrameSink::new();
+        enabled.enable_first_frame_capture();
+        enabled.enable_first_nonblack_frame_capture();
+        let f0 = sample_frame(0, [0, 0, 0, 0]);
+        let f1 = sample_frame(1, [0, 0, 0, 255]);
+        let f2 = sample_frame(2, [0, 1, 0, 255]);
+        let f3 = sample_frame(3, [200, 100, 50, 255]);
+        enabled.publish(f0.clone());
+        assert!(enabled.first_nonblack_frame().is_none());
+        assert_eq!(*enabled.first_frame().unwrap(), f0);
+
+        enabled.publish(f1);
+        assert!(enabled.first_nonblack_frame().is_none());
+
+        enabled.publish(f2.clone());
+        enabled.publish(f3.clone());
+        let (idx, nb) = enabled
+            .first_nonblack_frame()
+            .expect("frame #2 latched as first non-black");
+        assert_eq!(idx, 2);
+        assert_eq!(*nb, f2);
+        assert_eq!(*enabled.first_frame().unwrap(), f0);
+        assert_eq!(enabled.latest_frame().unwrap(), f3);
+        assert_eq!(enabled.frame_count(), 4);
+
+        // When frame 0 is already non-black, both latches point to frame 0 with index 0.
+        let both_zero = FrameSink::new();
+        both_zero.enable_first_frame_capture();
+        both_zero.enable_first_nonblack_frame_capture();
+        let z0 = sample_frame(0, [5, 0, 0, 0]);
+        both_zero.publish(z0.clone());
+        let (z_idx, z_nb) = both_zero.first_nonblack_frame().unwrap();
+        assert_eq!(z_idx, 0);
+        assert_eq!(*z_nb, z0);
+        assert_eq!(*both_zero.first_frame().unwrap(), z0);
+
+        // wait_for_first_nonblack_frame returns immediately when already latched and times out when absent.
+        let (w_idx, w_nb) = both_zero
+            .wait_for_first_nonblack_frame(Duration::from_millis(50))
+            .unwrap();
+        assert_eq!(w_idx, 0);
+        assert_eq!(*w_nb, z0);
+        assert!(
+            disabled
+                .wait_for_first_nonblack_frame(Duration::from_millis(10))
+                .is_none()
+        );
     }
 }

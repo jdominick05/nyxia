@@ -144,6 +144,10 @@ struct Cli {
     #[arg(long = "dump-first-frame", value_name = "PATH")]
     dump_first_frame: Option<PathBuf>,
 
+    /// Save the first presented non-black RGBA8 frame from --boot-probe as a PNG (persisted immediately on present).
+    #[arg(long = "dump-first-nonblack-frame", value_name = "PATH")]
+    dump_first_nonblack_frame: Option<PathBuf>,
+
     /// Offline DXIL compatibility scanner for a file, directory, or .szvd virtual disk.
     #[arg(long = "scan-dxil", value_name = "PATH")]
     scan_dxil: Option<PathBuf>,
@@ -246,6 +250,7 @@ fn main() -> Result<()> {
             summary_json: cli.probe_summary_json.as_deref(),
             d3d12_trace_enabled,
             dump_first_frame: cli.dump_first_frame.as_deref(),
+            dump_first_nonblack_frame: cli.dump_first_nonblack_frame.as_deref(),
         };
         let stdout = std::io::stdout();
         let mut lock = stdout.lock();
@@ -397,6 +402,14 @@ fn validate_cli(cli: &Cli) -> Result<()> {
 
     if let Some(path) = &cli.dump_first_frame {
         validate_file_path(path, "--dump-first-frame")?;
+    }
+
+    if cli.dump_first_nonblack_frame.is_some() && cli.boot_probe.is_none() {
+        bail!("--dump-first-nonblack-frame requires --boot-probe");
+    }
+
+    if let Some(path) = &cli.dump_first_nonblack_frame {
+        validate_file_path(path, "--dump-first-nonblack-frame")?;
     }
 
     Ok(())
@@ -741,6 +754,7 @@ mod tests {
         assert!(text.contains("--quiet"), "{text}");
         assert!(text.contains("--probe-summary-json"), "{text}");
         assert!(text.contains("--dump-first-frame"), "{text}");
+        assert!(text.contains("--dump-first-nonblack-frame"), "{text}");
         assert!(text.contains("--scan-dxil"), "{text}");
         assert!(text.contains("--spirv-val"), "{text}");
         assert!(text.contains("--max-containers"), "{text}");
@@ -886,6 +900,7 @@ mod tests {
             vec!["--quiet"],
             vec!["--probe-summary-json", "p.json"],
             vec!["--dump-first-frame", "f.png"],
+            vec!["--dump-first-nonblack-frame", "nb.png"],
         ] {
             let mut args = vec!["nyxia-app", "--scan-dxil", "in.szvd"];
             args.extend(bad);
@@ -954,6 +969,94 @@ mod tests {
             ]);
             assert!(validate_cli(&cli).is_ok(), "stage={stage}");
             assert_eq!(cli.dump_first_frame, Some(PathBuf::from("frame0.png")));
+        }
+    }
+
+    #[test]
+    fn cli_validates_dump_first_nonblack_frame_flag() {
+        for args in [
+            vec!["nyxia-app", "--dump-first-nonblack-frame", "nonblack.png"],
+            vec![
+                "nyxia-app",
+                "--dry-run-boot",
+                "title.szvd",
+                "--dump-first-nonblack-frame",
+                "nonblack.png",
+            ],
+            vec![
+                "nyxia-app",
+                "--bench",
+                "--dump-first-nonblack-frame",
+                "nonblack.png",
+            ],
+        ] {
+            let cli = Cli::parse_from(args);
+            assert_eq!(
+                validate_cli(&cli).unwrap_err().to_string(),
+                "--dump-first-nonblack-frame requires --boot-probe"
+            );
+        }
+
+        // Missing value rejected by clap just like --dump-first-frame.
+        assert!(
+            Cli::try_parse_from([
+                "nyxia-app",
+                "--boot-probe",
+                "title.szvd",
+                "--dump-first-nonblack-frame",
+            ])
+            .is_err()
+        );
+
+        let root = std::path::MAIN_SEPARATOR.to_string();
+        for bad in ["", root.as_str(), "out/dir/", "out\\dir\\", "/", "."] {
+            let mut cli = Cli::parse_from(["nyxia-app", "--boot-probe", "title.szvd"]);
+            cli.dump_first_nonblack_frame = Some(PathBuf::from(bad));
+            assert_eq!(
+                validate_cli(&cli).unwrap_err().to_string(),
+                "--dump-first-nonblack-frame path must name a file",
+                "for {bad:?}"
+            );
+        }
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "nyxia-cli-dump-nonblack-dir-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let cli = Cli::parse_from([
+            "nyxia-app",
+            "--boot-probe",
+            "title.szvd",
+            "--dump-first-nonblack-frame",
+            tmp_dir.to_str().unwrap(),
+        ]);
+        assert_eq!(
+            validate_cli(&cli).unwrap_err().to_string(),
+            "--dump-first-nonblack-frame path must name a file, not a directory"
+        );
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+
+        // Both flags allowed simultaneously across all stages.
+        for stage in ["map", "init", "entry"] {
+            let cli = Cli::parse_from([
+                "nyxia-app",
+                "--boot-probe",
+                "title.szvd",
+                "--stage",
+                stage,
+                "--dump-first-frame",
+                "frame0.png",
+                "--dump-first-nonblack-frame",
+                "nonblack.png",
+            ]);
+            assert!(validate_cli(&cli).is_ok(), "stage={stage}");
+            assert_eq!(cli.dump_first_frame, Some(PathBuf::from("frame0.png")));
+            assert_eq!(
+                cli.dump_first_nonblack_frame,
+                Some(PathBuf::from("nonblack.png"))
+            );
         }
     }
 

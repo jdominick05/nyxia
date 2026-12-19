@@ -119,6 +119,9 @@ fn child_process_boot_probe_cli_flags_verbosity_env_and_summary_json() {
     assert_eq!(value0["frames_presented"], 0);
     assert_eq!(value0["first_frame_dumped"], false);
     assert!(value0["first_frame_dimensions"].is_null());
+    assert_eq!(value0["first_nonblack_frame_dumped"], false);
+    assert!(value0["first_nonblack_frame_dimensions"].is_null());
+    assert!(value0["first_nonblack_frame_index"].is_null());
     assert!(!raw0.contains(&tmp_display));
     assert!(!raw0.contains(".szvd"));
     assert!(!raw0.contains("bench.szvd"));
@@ -399,6 +402,116 @@ fn child_process_dump_first_frame_validation_and_map_stage() {
     assert_eq!(value["frames_presented"], 0);
     assert_eq!(value["first_frame_dumped"], false);
     assert!(value["first_frame_dimensions"].is_null());
+    assert_eq!(value["first_nonblack_frame_dumped"], false);
+    assert!(value["first_nonblack_frame_dimensions"].is_null());
+    assert!(value["first_nonblack_frame_index"].is_null());
     assert!(!raw.contains(&tmp_display));
     assert!(!raw.contains("frame0.png"));
+}
+
+#[test]
+fn child_process_dump_first_nonblack_frame_validation_and_map_stage() {
+    let tmp = TempDir::new("dump-first-nonblack-frame");
+    let archive = tmp.path().join("bench.szvd");
+    let tmp_display = tmp.path().to_string_lossy().into_owned();
+
+    let export = app_command()
+        .arg("--export-bench")
+        .arg(&archive)
+        .output()
+        .unwrap();
+    assert!(
+        export.status.success(),
+        "export-bench failed: {}",
+        stderr_text(&export)
+    );
+
+    // 1. --dump-first-nonblack-frame without --boot-probe exits nonzero with exact error.
+    let no_probe = app_command()
+        .args(["--dump-first-nonblack-frame", "nonblack.png"])
+        .output()
+        .unwrap();
+    assert!(!no_probe.status.success());
+    assert!(stdout_text(&no_probe).is_empty());
+    let no_probe_stderr = stderr_text(&no_probe);
+    assert!(
+        no_probe_stderr.contains("--dump-first-nonblack-frame requires --boot-probe"),
+        "{no_probe_stderr}"
+    );
+    assert!(!no_probe_stderr.contains("panicked"), "{no_probe_stderr}");
+
+    // 2. --dump-first-nonblack-frame without a path argument exits nonzero cleanly.
+    let missing_arg = app_command()
+        .arg("--boot-probe")
+        .arg(&archive)
+        .arg("--dump-first-nonblack-frame")
+        .output()
+        .unwrap();
+    assert!(!missing_arg.status.success());
+    assert!(stdout_text(&missing_arg).is_empty());
+    let missing_arg_stderr = stderr_text(&missing_arg);
+    assert!(
+        missing_arg_stderr.contains("--dump-first-nonblack-frame"),
+        "{missing_arg_stderr}"
+    );
+    assert!(
+        !missing_arg_stderr.contains("panicked"),
+        "{missing_arg_stderr}"
+    );
+
+    // 3. --dump-first-nonblack-frame pointing at an existing directory exits nonzero without panicking.
+    let existing_dir = tmp.path().join("existing_dir");
+    fs::create_dir_all(&existing_dir).unwrap();
+    let dir_err = app_command()
+        .arg("--boot-probe")
+        .arg(&archive)
+        .arg("--dump-first-nonblack-frame")
+        .arg(&existing_dir)
+        .output()
+        .unwrap();
+    assert!(!dir_err.status.success());
+    assert!(stdout_text(&dir_err).is_empty());
+    let dir_err_stderr = stderr_text(&dir_err);
+    assert!(
+        dir_err_stderr
+            .contains("--dump-first-nonblack-frame path must name a file, not a directory"),
+        "{dir_err_stderr}"
+    );
+    assert!(!dir_err_stderr.contains("panicked"), "{dir_err_stderr}");
+
+    // 4. --stage map with both flags creates no dir/files and records false/null for both.
+    let absent_dir = tmp.path().join("absent");
+    let frame0_path = absent_dir.join("frame0.png");
+    let nonblack_path = absent_dir.join("nonblack.png");
+    let summary_path = tmp.path().join("map_both_summary.json");
+    let map_run = app_command()
+        .arg("--boot-probe")
+        .arg(&archive)
+        .args(["--stage", "map", "--dump-first-frame"])
+        .arg(&frame0_path)
+        .arg("--dump-first-nonblack-frame")
+        .arg(&nonblack_path)
+        .arg("--probe-summary-json")
+        .arg(&summary_path)
+        .output()
+        .unwrap();
+    assert!(
+        map_run.status.success(),
+        "map probe with both dump flags failed: {}",
+        stderr_text(&map_run)
+    );
+    assert!(!frame0_path.exists());
+    assert!(!nonblack_path.exists());
+    assert!(!absent_dir.exists());
+    let (raw, value) = parse_summary_json(&summary_path);
+    assert_eq!(value["status"], "MAP_OK");
+    assert_eq!(value["frames_presented"], 0);
+    assert_eq!(value["first_frame_dumped"], false);
+    assert!(value["first_frame_dimensions"].is_null());
+    assert_eq!(value["first_nonblack_frame_dumped"], false);
+    assert!(value["first_nonblack_frame_dimensions"].is_null());
+    assert!(value["first_nonblack_frame_index"].is_null());
+    assert!(!raw.contains(&tmp_display));
+    assert!(!raw.contains("frame0.png"));
+    assert!(!raw.contains("nonblack.png"));
 }

@@ -41,29 +41,45 @@ pub(crate) struct FirstFrameDumpOutcome {
     pub(crate) error: Option<String>,
 }
 
+/// Result of optional `--dump-first-nonblack-frame` capture for a boot probe.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct FirstNonBlackFrameDumpOutcome {
+    pub(crate) frames_presented: u64,
+    pub(crate) first_nonblack_frame_dumped: bool,
+    pub(crate) first_nonblack_frame_dimensions: Option<[u32; 2]>,
+    pub(crate) first_nonblack_frame_index: Option<u64>,
+    /// Sanitized non-fatal dump error category (never contains host paths or serialized into JSON).
+    pub(crate) error: Option<String>,
+}
+
 /// Map a dump error to a privacy-safe category string that never includes host or temp paths.
-fn sanitize_dump_error(err: &anyhow::Error) -> String {
+fn sanitize_dump_error_for(err: &anyhow::Error, flag: &str) -> String {
     for cause in err.chain() {
         if let Some(io_err) = cause.downcast_ref::<std::io::Error>() {
-            return format!("--dump-first-frame I/O error ({:?})", io_err.kind());
+            return format!("{flag} I/O error ({:?})", io_err.kind());
         }
     }
     let msg = format!("{err:#}");
     if msg.contains("temp file") && msg.contains("attempts") {
-        "--dump-first-frame temp file collision limit exceeded".to_string()
+        format!("{flag} temp file collision limit exceeded")
     } else if msg.contains("path must name a file") {
-        "--dump-first-frame path must name a file".to_string()
+        format!("{flag} path must name a file")
     } else if msg.contains("zero dimension") {
         "presented frame has zero dimension".to_string()
     } else if msg.contains("dimensions overflow") {
         "presented frame dimensions overflow".to_string()
     } else if msg.contains("RGBA8 length mismatch") || msg.contains("RGBA length mismatch") {
         "presented frame RGBA8 length mismatch".to_string()
-    } else if msg.contains("spawn first-frame dump watcher thread") {
-        "--dump-first-frame watcher spawn failed".to_string()
+    } else if msg.contains("dump watcher thread") {
+        format!("{flag} watcher spawn failed")
     } else {
-        "--dump-first-frame failed".to_string()
+        format!("{flag} failed")
     }
+}
+
+/// Map a `--dump-first-frame` error to a privacy-safe category string.
+fn sanitize_dump_error(err: &anyhow::Error) -> String {
+    sanitize_dump_error_for(err, "--dump-first-frame")
 }
 
 fn format_first_frame_dump_line(outcome: &FirstFrameDumpOutcome) -> String {
@@ -84,8 +100,27 @@ fn format_first_frame_dump_line(outcome: &FirstFrameDumpOutcome) -> String {
     }
 }
 
+fn format_first_nonblack_frame_dump_line(outcome: &FirstNonBlackFrameDumpOutcome) -> String {
+    if let Some([w, h]) = outcome.first_nonblack_frame_dimensions
+        && let Some(idx) = outcome.first_nonblack_frame_index
+        && outcome.first_nonblack_frame_dumped
+    {
+        format!(
+            "First Non-Black Frame Dump: SAVED ({w}x{h}, frame_index={idx}, frames_presented={})\n",
+            outcome.frames_presented
+        )
+    } else if let Some(err) = &outcome.error {
+        format!("First Non-Black Frame Dump: ERROR ({err})\n")
+    } else {
+        format!(
+            "First Non-Black Frame Dump: NONE ({} frames presented)\n",
+            outcome.frames_presented
+        )
+    }
+}
+
 /// Validate, encode, and atomically persist a single `PresentedFrame` as an 8-bit RGBA PNG.
-pub(crate) fn write_frame_png_atomic(path: &Path, frame: &PresentedFrame) -> Result<[u32; 2]> {
+fn write_frame_png_atomic_for(path: &Path, frame: &PresentedFrame, flag: &str) -> Result<[u32; 2]> {
     anyhow::ensure!(
         frame.width > 0 && frame.height > 0,
         "presented frame has zero dimension ({}x{})",
@@ -112,7 +147,7 @@ pub(crate) fn write_frame_png_atomic(path: &Path, frame: &PresentedFrame) -> Res
         frame.height as usize,
         &frame.rgba8,
     )?;
-    write_bytes_atomic(path, &png, "--dump-first-frame", true)?;
+    write_bytes_atomic(path, &png, flag, true)?;
     Ok([frame.width, frame.height])
 }
 
@@ -122,7 +157,7 @@ fn record_first_frame_attempt(
     frame: &PresentedFrame,
     state: &Mutex<FirstFrameDumpOutcome>,
 ) {
-    let result = write_frame_png_atomic(path, frame);
+    let result = write_frame_png_atomic_for(path, frame, "--dump-first-frame");
     let frames_presented = sink.frame_count();
     let mut guard = state.lock().unwrap_or_else(|p| p.into_inner());
     guard.frames_presented = frames_presented;
@@ -136,6 +171,33 @@ fn record_first_frame_attempt(
             guard.first_frame_dumped = false;
             guard.first_frame_dimensions = None;
             guard.error = Some(sanitize_dump_error(&err));
+        }
+    }
+}
+
+fn record_first_nonblack_frame_attempt(
+    path: &Path,
+    sink: &FrameSink,
+    frame_index: u64,
+    frame: &PresentedFrame,
+    state: &Mutex<FirstNonBlackFrameDumpOutcome>,
+) {
+    let result = write_frame_png_atomic_for(path, frame, "--dump-first-nonblack-frame");
+    let frames_presented = sink.frame_count();
+    let mut guard = state.lock().unwrap_or_else(|p| p.into_inner());
+    guard.frames_presented = frames_presented;
+    match result {
+        Ok(dims) => {
+            guard.first_nonblack_frame_dumped = true;
+            guard.first_nonblack_frame_dimensions = Some(dims);
+            guard.first_nonblack_frame_index = Some(frame_index);
+            guard.error = None;
+        }
+        Err(err) => {
+            guard.first_nonblack_frame_dumped = false;
+            guard.first_nonblack_frame_dimensions = None;
+            guard.first_nonblack_frame_index = None;
+            guard.error = Some(sanitize_dump_error_for(&err, "--dump-first-nonblack-frame"));
         }
     }
 }
@@ -221,10 +283,100 @@ impl Drop for FirstFrameDumper {
     }
 }
 
+/// RAII background watcher that persists the first non-black presented frame immediately on publish.
+///
+/// Uses a private stop flag with short `wait_for_first_nonblack_frame` slices rather than
+/// `frame_sink.request_stop()` so swapchain `Present` is never disturbed.
+pub(crate) struct FirstNonBlackFrameDumper {
+    frame_sink: Arc<FrameSink>,
+    output_path: PathBuf,
+    stop: Arc<AtomicBool>,
+    state: Arc<Mutex<FirstNonBlackFrameDumpOutcome>>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl FirstNonBlackFrameDumper {
+    pub(crate) fn spawn(frame_sink: Arc<FrameSink>, output_path: PathBuf) -> Result<Self> {
+        frame_sink.enable_first_nonblack_frame_capture();
+        let stop = Arc::new(AtomicBool::new(false));
+        let state = Arc::new(Mutex::new(FirstNonBlackFrameDumpOutcome::default()));
+        let worker_sink = Arc::clone(&frame_sink);
+        let worker_path = output_path.clone();
+        let worker_stop = Arc::clone(&stop);
+        let worker_state = Arc::clone(&state);
+        let worker = std::thread::Builder::new()
+            .name("nyxia-first-nonblack-frame-dump".to_string())
+            .spawn(move || {
+                loop {
+                    if let Some((index, frame)) =
+                        worker_sink.wait_for_first_nonblack_frame(FIRST_FRAME_POLL_SLICE)
+                    {
+                        record_first_nonblack_frame_attempt(
+                            &worker_path,
+                            &worker_sink,
+                            index,
+                            &frame,
+                            &worker_state,
+                        );
+                        return;
+                    }
+                    if worker_stop.load(Ordering::Acquire) {
+                        return;
+                    }
+                }
+            })
+            .map_err(|e| {
+                anyhow::Error::new(e).context("spawn first-nonblack-frame dump watcher thread")
+            })?;
+        Ok(Self {
+            frame_sink,
+            output_path,
+            stop,
+            state,
+            worker: Some(worker),
+        })
+    }
+
+    pub(crate) fn finish(&mut self) -> FirstNonBlackFrameDumpOutcome {
+        self.stop.store(true, Ordering::Release);
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+        let needs_final_attempt = {
+            let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            !guard.first_nonblack_frame_dumped && guard.error.is_none()
+        };
+        if needs_final_attempt && let Some((index, frame)) = self.frame_sink.first_nonblack_frame()
+        {
+            record_first_nonblack_frame_attempt(
+                &self.output_path,
+                &self.frame_sink,
+                index,
+                &frame,
+                &self.state,
+            );
+        }
+        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        guard.frames_presented = self.frame_sink.frame_count();
+        guard.clone()
+    }
+}
+
+impl Drop for FirstNonBlackFrameDumper {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 struct DumpFinalizeGuard<'a> {
     dumper: Option<FirstFrameDumper>,
+    nonblack_dumper: Option<FirstNonBlackFrameDumper>,
     frame_sink: Option<Arc<FrameSink>>,
     outcome: &'a mut FirstFrameDumpOutcome,
+    nonblack_outcome: &'a mut FirstNonBlackFrameDumpOutcome,
     finalized: bool,
 }
 
@@ -243,6 +395,16 @@ impl DumpFinalizeGuard<'_> {
             *self.outcome = result;
         } else if let Some(sink) = self.frame_sink.as_ref() {
             self.outcome.frames_presented = sink.frame_count();
+        }
+        if let Some(mut dumper) = self.nonblack_dumper.take() {
+            let spawn_error = self.nonblack_outcome.error.clone();
+            let mut result = dumper.finish();
+            if result.error.is_none() {
+                result.error = spawn_error;
+            }
+            *self.nonblack_outcome = result;
+        } else if let Some(sink) = self.frame_sink.as_ref() {
+            self.nonblack_outcome.frames_presented = sink.frame_count();
         }
     }
 }
@@ -543,6 +705,7 @@ pub(crate) struct BootProbeCliOptions<'a> {
     pub(crate) summary_json: Option<&'a Path>,
     pub(crate) d3d12_trace_enabled: bool,
     pub(crate) dump_first_frame: Option<&'a Path>,
+    pub(crate) dump_first_nonblack_frame: Option<&'a Path>,
 }
 
 /// Run a staged live multi-module Win64 boot probe on a `.szvd` virtual disk.
@@ -582,6 +745,7 @@ pub(crate) fn run_boot_probe_with_facts(
     trace_hle: bool,
 ) -> Result<(String, BootProbeFacts)> {
     let mut dump_outcome = FirstFrameDumpOutcome::default();
+    let mut nonblack_dump_outcome = FirstNonBlackFrameDumpOutcome::default();
     let mut milestones_outcome = BootGpuMilestonesSummary::default();
     run_boot_probe_with_facts_and_dump(
         path,
@@ -592,7 +756,9 @@ pub(crate) fn run_boot_probe_with_facts(
         validation,
         trace_hle,
         None,
+        None,
         &mut dump_outcome,
+        &mut nonblack_dump_outcome,
         &mut milestones_outcome,
     )
 }
@@ -607,7 +773,9 @@ fn run_boot_probe_with_facts_and_dump(
     validation: bool,
     trace_hle: bool,
     dump_first_frame: Option<&Path>,
+    dump_first_nonblack_frame: Option<&Path>,
     dump_outcome: &mut FirstFrameDumpOutcome,
+    nonblack_dump_outcome: &mut FirstNonBlackFrameDumpOutcome,
     milestones_outcome: &mut BootGpuMilestonesSummary,
 ) -> Result<(String, BootProbeFacts)> {
     run_boot_probe_with_facts_and_dump_inner(
@@ -619,7 +787,9 @@ fn run_boot_probe_with_facts_and_dump(
         validation,
         trace_hle,
         dump_first_frame,
+        dump_first_nonblack_frame,
         dump_outcome,
+        nonblack_dump_outcome,
         milestones_outcome,
         #[cfg(test)]
         None,
@@ -638,7 +808,9 @@ fn run_boot_probe_with_facts_and_dump_inner(
     validation: bool,
     trace_hle: bool,
     dump_first_frame: Option<&Path>,
+    dump_first_nonblack_frame: Option<&Path>,
     dump_outcome: &mut FirstFrameDumpOutcome,
+    nonblack_dump_outcome: &mut FirstNonBlackFrameDumpOutcome,
     milestones_outcome: &mut BootGpuMilestonesSummary,
     #[cfg(test)] injected_host: Option<Arc<dyn HostGpu>>,
     #[cfg(test)] injected_frame_sink: Option<Arc<FrameSink>>,
@@ -750,10 +922,25 @@ fn run_boot_probe_with_facts_and_dump_inner(
         }
         _ => None,
     };
+    let first_nonblack_dumper = match (frame_sink.as_ref(), dump_first_nonblack_frame) {
+        (Some(sink), Some(out_path)) => {
+            match FirstNonBlackFrameDumper::spawn(Arc::clone(sink), out_path.to_path_buf()) {
+                Ok(dumper) => Some(dumper),
+                Err(err) => {
+                    nonblack_dump_outcome.error =
+                        Some(sanitize_dump_error_for(&err, "--dump-first-nonblack-frame"));
+                    None
+                }
+            }
+        }
+        _ => None,
+    };
     let mut dump_guard = DumpFinalizeGuard {
         dumper: first_frame_dumper,
+        nonblack_dumper: first_nonblack_dumper,
         frame_sink: frame_sink.clone(),
         outcome: dump_outcome,
+        nonblack_outcome: nonblack_dump_outcome,
         finalized: false,
     };
     let _d3d_guard = d3d_ctx.as_ref().map(|c| c.enter());
@@ -1266,6 +1453,11 @@ fn run_boot_probe_with_facts_and_dump_inner(
     if dump_first_frame.is_some() && matches!(stage, BootStage::Init | BootStage::Entry) {
         out.push_str(&format_first_frame_dump_line(dump_outcome));
     }
+    if dump_first_nonblack_frame.is_some() && matches!(stage, BootStage::Init | BootStage::Entry) {
+        out.push_str(&format_first_nonblack_frame_dump_line(
+            nonblack_dump_outcome,
+        ));
+    }
 
     if trace_hle && !recent_calls_appended && matches!(stage, BootStage::Init | BootStage::Entry) {
         append_recent_hle_calls(&mut out);
@@ -1325,6 +1517,7 @@ fn run_boot_probe_cli_inner<W: std::io::Write>(
 ) -> Result<()> {
     let started = std::time::Instant::now();
     let mut dump_outcome = FirstFrameDumpOutcome::default();
+    let mut nonblack_dump_outcome = FirstNonBlackFrameDumpOutcome::default();
     let mut milestones_outcome = BootGpuMilestonesSummary::default();
     match run_boot_probe_with_facts_and_dump_inner(
         opts.path,
@@ -1335,7 +1528,9 @@ fn run_boot_probe_cli_inner<W: std::io::Write>(
         opts.validation,
         opts.trace_hle,
         opts.dump_first_frame,
+        opts.dump_first_nonblack_frame,
         &mut dump_outcome,
+        &mut nonblack_dump_outcome,
         &mut milestones_outcome,
         #[cfg(test)]
         injected_host,
@@ -1364,6 +1559,10 @@ fn run_boot_probe_cli_inner<W: std::io::Write>(
                 frames_presented: dump_outcome.frames_presented,
                 first_frame_dumped: dump_outcome.first_frame_dumped,
                 first_frame_dimensions: dump_outcome.first_frame_dimensions,
+                first_nonblack_frame_dumped: nonblack_dump_outcome.first_nonblack_frame_dumped,
+                first_nonblack_frame_dimensions: nonblack_dump_outcome
+                    .first_nonblack_frame_dimensions,
+                first_nonblack_frame_index: nonblack_dump_outcome.first_nonblack_frame_index,
                 gpu_milestones: facts.gpu_milestones,
             };
             if let Some(path) = opts.summary_json {
@@ -1373,6 +1572,11 @@ fn run_boot_probe_cli_inner<W: std::io::Write>(
                 && let Some(dump_err) = &dump_outcome.error
             {
                 eprintln!("[nyxia-boot] warning: --dump-first-frame failed: {dump_err}");
+            }
+            if matches!(opts.verbosity, BootVerbosity::Quiet)
+                && let Some(dump_err) = &nonblack_dump_outcome.error
+            {
+                eprintln!("[nyxia-boot] warning: --dump-first-nonblack-frame failed: {dump_err}");
             }
             let rendered = render_boot_probe_stdout(&report, &summary, opts.verbosity);
             crate::write_report_and_flush(&mut *out, &rendered)?;
@@ -1394,10 +1598,19 @@ fn run_boot_probe_cli_inner<W: std::io::Write>(
             summary.frames_presented = dump_outcome.frames_presented;
             summary.first_frame_dumped = dump_outcome.first_frame_dumped;
             summary.first_frame_dimensions = dump_outcome.first_frame_dimensions;
+            summary.first_nonblack_frame_dumped = nonblack_dump_outcome.first_nonblack_frame_dumped;
+            summary.first_nonblack_frame_dimensions =
+                nonblack_dump_outcome.first_nonblack_frame_dimensions;
+            summary.first_nonblack_frame_index = nonblack_dump_outcome.first_nonblack_frame_index;
             summary.gpu_milestones = milestones_outcome;
             let mut err = err;
             if let Some(dump_err) = &dump_outcome.error {
                 err = err.context(format!("non-fatal --dump-first-frame error: {dump_err}"));
+            }
+            if let Some(dump_err) = &nonblack_dump_outcome.error {
+                err = err.context(format!(
+                    "non-fatal --dump-first-nonblack-frame error: {dump_err}"
+                ));
             }
             if let Some(path) = opts.summary_json
                 && let Err(write_err) = write_summary_json(path, &summary)
@@ -2938,6 +3151,7 @@ mod tests {
             summary_json,
             d3d12_trace_enabled,
             dump_first_frame: None,
+            dump_first_nonblack_frame: None,
         }
     }
 
@@ -3124,6 +3338,7 @@ mod tests {
             summary_json: Some(&bad_json_path),
             d3d12_trace_enabled: false,
             dump_first_frame: None,
+            dump_first_nonblack_frame: None,
         };
         let mut out = Vec::<u8>::new();
         let err = run_boot_probe_cli(&opts, &mut out).unwrap_err();
@@ -3185,6 +3400,7 @@ mod tests {
             summary_json: None,
             d3d12_trace_enabled: false,
             dump_first_frame: None,
+            dump_first_nonblack_frame: None,
         };
         let mut writer = FailingWriter;
         let err = run_boot_probe_cli(&opts, &mut writer).unwrap_err();
@@ -3252,6 +3468,7 @@ mod tests {
             summary_json: Some(&summary_path),
             d3d12_trace_enabled: false,
             dump_first_frame: None,
+            dump_first_nonblack_frame: None,
         };
         let mut out = Vec::<u8>::new();
         run_boot_probe_cli(&opts, &mut out).unwrap();
@@ -3345,6 +3562,9 @@ mod tests {
             frames_presented: 0,
             first_frame_dumped: false,
             first_frame_dimensions: None,
+            first_nonblack_frame_dumped: false,
+            first_nonblack_frame_dimensions: None,
+            first_nonblack_frame_index: None,
             gpu_milestones: BootGpuMilestonesSummary::default(),
         };
 
@@ -3815,6 +4035,7 @@ mod tests {
             summary_json: Some(&summary_path),
             d3d12_trace_enabled: false,
             dump_first_frame: None,
+            dump_first_nonblack_frame: None,
         };
         LAST_TIMEOUT_PHASE_MS.store(u64::MAX, std::sync::atomic::Ordering::Relaxed);
         let started = std::time::Instant::now();
@@ -4234,6 +4455,230 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
+    #[test]
+    fn first_nonblack_frame_dumper_skips_black_and_persists_exact_rgba_png_with_index() {
+        let tmp = std::env::temp_dir().join(format!(
+            "nyxia-first-nonblack-dumper-capture-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let frame0_path = tmp.join("frames").join("frame0.png");
+        let nonblack_path = tmp.join("frames").join("nonblack.png");
+
+        let sink = Arc::new(FrameSink::new());
+        let mut first_dumper =
+            FirstFrameDumper::spawn(Arc::clone(&sink), frame0_path.clone()).unwrap();
+        let mut nb_dumper =
+            FirstNonBlackFrameDumper::spawn(Arc::clone(&sink), nonblack_path.clone()).unwrap();
+
+        let width = 3u32;
+        let height = 2u32;
+        let transparent_black = vec![0u8; (width * height * 4) as usize];
+        let mut opaque_black = vec![0u8; (width * height * 4) as usize];
+        for px in opaque_black.chunks_exact_mut(4) {
+            px[3] = 255;
+        }
+        let mut nonblack = opaque_black.clone();
+        // Set a single pixel's blue channel to 1 near the end.
+        let last = nonblack.len() - 4;
+        nonblack[last + 2] = 1;
+        nonblack[last + 3] = 200;
+        let later = vec![0x77u8; (width * height * 4) as usize];
+
+        // Publish transparent black (0) and opaque black (1); non-black output must not exist yet.
+        sink.publish(PresentedFrame {
+            width,
+            height,
+            rgba8: transparent_black.clone(),
+            frame_index: 0,
+            elapsed_ms: 1.0,
+        });
+        sink.publish(PresentedFrame {
+            width,
+            height,
+            rgba8: opaque_black,
+            frame_index: 1,
+            elapsed_ms: 16.0,
+        });
+        std::thread::sleep(Duration::from_millis(40));
+        assert!(!nonblack_path.exists());
+
+        // Publish non-black frame (2); verify it flushes promptly before finish() or frame 3.
+        sink.publish(PresentedFrame {
+            width,
+            height,
+            rgba8: nonblack.clone(),
+            frame_index: 2,
+            elapsed_ms: 32.0,
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !nonblack_path.exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "first non-black PNG was not persisted promptly before finish()"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        sink.publish(PresentedFrame {
+            width,
+            height,
+            rgba8: later,
+            frame_index: 3,
+            elapsed_ms: 48.0,
+        });
+
+        let first_outcome = first_dumper.finish();
+        let nb_outcome = nb_dumper.finish();
+
+        assert_eq!(first_outcome.frames_presented, 4);
+        assert!(first_outcome.first_frame_dumped);
+        assert_eq!(first_outcome.first_frame_dimensions, Some([width, height]));
+        assert!(first_outcome.error.is_none(), "{:?}", first_outcome.error);
+
+        assert_eq!(nb_outcome.frames_presented, 4);
+        assert!(nb_outcome.first_nonblack_frame_dumped);
+        assert_eq!(
+            nb_outcome.first_nonblack_frame_dimensions,
+            Some([width, height])
+        );
+        assert_eq!(nb_outcome.first_nonblack_frame_index, Some(2));
+        assert!(nb_outcome.error.is_none(), "{:?}", nb_outcome.error);
+
+        let f0_bytes = std::fs::read(&frame0_path).unwrap();
+        let f0_img = image::load_from_memory_with_format(&f0_bytes, image::ImageFormat::Png)
+            .unwrap()
+            .to_rgba8();
+        assert_eq!(f0_img.dimensions(), (width, height));
+        assert_eq!(f0_img.as_raw(), &transparent_black);
+
+        let nb_bytes = std::fs::read(&nonblack_path).unwrap();
+        let nb_img = image::load_from_memory_with_format(&nb_bytes, image::ImageFormat::Png)
+            .unwrap()
+            .to_rgba8();
+        assert_eq!(nb_img.dimensions(), (width, height));
+        assert_eq!(nb_img.as_raw(), &nonblack);
+
+        assert_eq!(
+            format_first_nonblack_frame_dump_line(&nb_outcome),
+            "First Non-Black Frame Dump: SAVED (3x2, frame_index=2, frames_presented=4)\n"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn first_nonblack_frame_dumper_all_black_and_zero_frames_create_no_file() {
+        let tmp = std::env::temp_dir().join(format!(
+            "nyxia-first-nonblack-dumper-none-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        // Zero frames.
+        let zero_dir = tmp.join("never_zero");
+        let zero_path = zero_dir.join("nb.png");
+        let sink = Arc::new(FrameSink::new());
+        let mut dumper =
+            FirstNonBlackFrameDumper::spawn(Arc::clone(&sink), zero_path.clone()).unwrap();
+        let zero_outcome = dumper.finish();
+        assert_eq!(zero_outcome.frames_presented, 0);
+        assert!(!zero_outcome.first_nonblack_frame_dumped);
+        assert_eq!(zero_outcome.first_nonblack_frame_dimensions, None);
+        assert_eq!(zero_outcome.first_nonblack_frame_index, None);
+        assert!(zero_outcome.error.is_none());
+        assert!(!zero_path.exists());
+        assert!(!zero_dir.exists());
+
+        // Only transparent black and opaque black frames.
+        let black_dir = tmp.join("never_black");
+        let black_path = black_dir.join("nb.png");
+        let sink = Arc::new(FrameSink::new());
+        let mut dumper =
+            FirstNonBlackFrameDumper::spawn(Arc::clone(&sink), black_path.clone()).unwrap();
+        sink.publish(PresentedFrame {
+            width: 2,
+            height: 2,
+            rgba8: vec![0u8; 16],
+            frame_index: 0,
+            elapsed_ms: 0.0,
+        });
+        sink.publish(PresentedFrame {
+            width: 2,
+            height: 2,
+            rgba8: [0, 0, 0, 255].repeat(4),
+            frame_index: 1,
+            elapsed_ms: 16.0,
+        });
+        let black_outcome = dumper.finish();
+        assert_eq!(black_outcome.frames_presented, 2);
+        assert!(!black_outcome.first_nonblack_frame_dumped);
+        assert_eq!(black_outcome.first_nonblack_frame_dimensions, None);
+        assert_eq!(black_outcome.first_nonblack_frame_index, None);
+        assert!(black_outcome.error.is_none());
+        assert!(!black_path.exists());
+        assert!(!black_dir.exists());
+        assert_eq!(
+            format_first_nonblack_frame_dump_line(&black_outcome),
+            "First Non-Black Frame Dump: NONE (2 frames presented)\n"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn first_nonblack_frame_dump_error_and_drop_sanitize_host_paths() {
+        let tmp = std::env::temp_dir().join(format!(
+            "nyxia-first-nonblack-sanitize-secret-dir-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let tmp_str = tmp.to_string_lossy().into_owned();
+
+        let dir_target = tmp.join("secret_nb_dir");
+        std::fs::create_dir_all(&dir_target).unwrap();
+        let sink = Arc::new(FrameSink::new());
+        let mut dumper =
+            FirstNonBlackFrameDumper::spawn(Arc::clone(&sink), dir_target.clone()).unwrap();
+        sink.publish(PresentedFrame {
+            width: 1,
+            height: 1,
+            rgba8: vec![1, 2, 3, 255],
+            frame_index: 0,
+            elapsed_ms: 0.0,
+        });
+        let outcome = dumper.finish();
+        assert!(!outcome.first_nonblack_frame_dumped);
+        assert_eq!(outcome.first_nonblack_frame_index, None);
+        let err_msg = outcome.error.as_deref().expect("expected sanitized error");
+        assert!(
+            err_msg.contains("--dump-first-nonblack-frame I/O error"),
+            "{err_msg}"
+        );
+        assert!(!err_msg.contains(&tmp_str), "host path leaked: {err_msg}");
+        assert!(!err_msg.contains("secret_nb_dir"), "{err_msg}");
+        let err_line = format_first_nonblack_frame_dump_line(&outcome);
+        assert!(
+            err_line.starts_with("First Non-Black Frame Dump: ERROR ("),
+            "{err_line}"
+        );
+        assert!(!err_line.contains(&tmp_str), "{err_line}");
+
+        // Drop without finish() joins promptly and writes nothing.
+        let drop_path = tmp.join("drop_nb.png");
+        let sink = Arc::new(FrameSink::new());
+        let dumper = FirstNonBlackFrameDumper::spawn(Arc::clone(&sink), drop_path.clone()).unwrap();
+        let started = std::time::Instant::now();
+        drop(dumper);
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(!drop_path.exists());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
     #[cfg(all(windows, target_arch = "x86_64"))]
     #[test]
     fn boot_probe_entry_guest_int3_recovers_tears_down_host_writes_summary_and_dumps_first_frame() {
@@ -4644,10 +5089,16 @@ mod tests {
             summary_json: Some(&summary_path),
             d3d12_trace_enabled: false,
             dump_first_frame: Some(&dump_path),
+            dump_first_nonblack_frame: None,
         };
         let mut captured = Vec::<u8>::new();
-        let err = run_boot_probe_cli_inner(&opts, &mut captured, Some(mock_host), Some(frame_sink))
-            .expect_err("FAULTED boot probe must return non-zero CLI error");
+        let err = run_boot_probe_cli_inner(
+            &opts,
+            &mut captured,
+            Some(Arc::clone(&mock_host)),
+            Some(frame_sink),
+        )
+        .expect_err("FAULTED boot probe must return non-zero CLI error");
         assert!(err.to_string().contains("0x80000003"), "{err:#}");
 
         let report = String::from_utf8(captured).unwrap();
@@ -4671,6 +5122,9 @@ mod tests {
         assert!(summary["frames_presented"].as_u64().unwrap() >= 1);
         assert_eq!(summary["first_frame_dumped"], true);
         assert_eq!(summary["first_frame_dimensions"], serde_json::json!([2, 2]));
+        assert_eq!(summary["first_nonblack_frame_dumped"], false);
+        assert!(summary["first_nonblack_frame_dimensions"].is_null());
+        assert!(summary["first_nonblack_frame_index"].is_null());
         for key in [
             "successful_compute_psos",
             "successful_graphics_psos",
@@ -4693,6 +5147,100 @@ mod tests {
 
         assert!(!DETACH_CALLED.load(Ordering::SeqCst));
         assert_eq!(wait_idle_calls.load(Ordering::Relaxed), 1);
+
+        // Combined test: pass both --dump-first-frame and --dump-first-nonblack-frame with
+        // frame 0 (transparent black), frame 1 (opaque black), and frame 2 (non-black).
+        let dump_f0_both = tmp.join("both_frame0.png");
+        let dump_nb_both = tmp.join("both_nonblack.png");
+        let summary_both_path = tmp.join("both_summary.json");
+        let frame_sink_both = Arc::new(FrameSink::new());
+        frame_sink_both.enable_first_frame_capture();
+        frame_sink_both.enable_first_nonblack_frame_capture();
+        let black_rgba = vec![0u8; 16];
+        let opaque_black_rgba = [0, 0, 0, 255].repeat(4);
+        let color_rgba = vec![0, 0, 0, 255, 0, 0, 0, 255, 12, 34, 56, 255, 0, 0, 0, 255];
+        frame_sink_both.publish(PresentedFrame {
+            width: 2,
+            height: 2,
+            rgba8: black_rgba.clone(),
+            frame_index: 0,
+            elapsed_ms: 1.0,
+        });
+        frame_sink_both.publish(PresentedFrame {
+            width: 2,
+            height: 2,
+            rgba8: opaque_black_rgba,
+            frame_index: 1,
+            elapsed_ms: 16.0,
+        });
+        frame_sink_both.publish(PresentedFrame {
+            width: 2,
+            height: 2,
+            rgba8: color_rgba.clone(),
+            frame_index: 2,
+            elapsed_ms: 32.0,
+        });
+        let opts_both = BootProbeCliOptions {
+            path: &szvd_path,
+            entry: Some("fault_app.exe"),
+            stage: BootStage::Entry,
+            timeout_ms: 2000,
+            device: None,
+            validation: false,
+            trace_hle: true,
+            verbosity: BootVerbosity::Verbose,
+            summary_json: Some(&summary_both_path),
+            d3d12_trace_enabled: false,
+            dump_first_frame: Some(&dump_f0_both),
+            dump_first_nonblack_frame: Some(&dump_nb_both),
+        };
+        let mut captured_both = Vec::<u8>::new();
+        let err_both = run_boot_probe_cli_inner(
+            &opts_both,
+            &mut captured_both,
+            Some(mock_host),
+            Some(frame_sink_both),
+        )
+        .expect_err("FAULTED boot probe must return non-zero CLI error");
+        assert!(err_both.to_string().contains("0x80000003"), "{err_both:#}");
+        let report_both = String::from_utf8(captured_both).unwrap();
+        assert!(
+            report_both.contains("First Frame Dump: SAVED"),
+            "{report_both}"
+        );
+        assert!(
+            report_both.contains("First Non-Black Frame Dump: SAVED (2x2, frame_index=2,"),
+            "{report_both}"
+        );
+        let summary_both: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&summary_both_path).unwrap()).unwrap();
+        assert_eq!(summary_both["first_frame_dumped"], true);
+        assert_eq!(
+            summary_both["first_frame_dimensions"],
+            serde_json::json!([2, 2])
+        );
+        assert_eq!(summary_both["first_nonblack_frame_dumped"], true);
+        assert_eq!(
+            summary_both["first_nonblack_frame_dimensions"],
+            serde_json::json!([2, 2])
+        );
+        assert_eq!(summary_both["first_nonblack_frame_index"], 2);
+        let f0_img = image::load_from_memory_with_format(
+            &std::fs::read(&dump_f0_both).unwrap(),
+            image::ImageFormat::Png,
+        )
+        .unwrap()
+        .to_rgba8();
+        assert_eq!(f0_img.as_raw(), &black_rgba);
+        let nb_img = image::load_from_memory_with_format(
+            &std::fs::read(&dump_nb_both).unwrap(),
+            image::ImageFormat::Png,
+        )
+        .unwrap()
+        .to_rgba8();
+        assert_eq!(nb_img.as_raw(), &color_rgba);
+        assert!(!DETACH_CALLED.load(Ordering::SeqCst));
+        assert_eq!(wait_idle_calls.load(Ordering::Relaxed), 2);
         assert!(dropped.load(Ordering::Acquire));
 
         let _ = std::fs::remove_dir_all(&tmp);
