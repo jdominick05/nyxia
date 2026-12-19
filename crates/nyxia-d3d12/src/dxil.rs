@@ -4376,7 +4376,12 @@ impl DxilCfg {
         dom_tout: &[usize],
     ) -> Option<usize> {
         let mut cur = target;
+        let mut steps = 0usize;
         while Self::dominates_ts(reachable, dom_tin, dom_tout, cur, u) {
+            if steps >= loop_exit.len() {
+                return None;
+            }
+            steps += 1;
             if Some(cur) == stop_header {
                 return None;
             }
@@ -11758,11 +11763,29 @@ mod dxil_cfg_unit_tests {
             ),
             None
         );
-        // Ensure full analyze handles or rejects cleanly without hanging/cycling.
-        let res = DxilCfg::analyze(&multistep);
-        assert!(res.is_ok() || matches!(res, Err(ShaderBridgeError::UnsupportedDxil(_))));
-        if let Ok(cfg) = res {
-            assert_unique_merges(&cfg);
-        }
+        // Fail-safe: a synthetic cyclic `loop_exit` map must terminate and return None.
+        let mut cyclic_exit = HashMap::new();
+        cyclic_exit.insert(2, 1);
+        cyclic_exit.insert(1, 2);
+        assert_eq!(
+            DxilCfg::contract_backedge_target(
+                3,
+                2,
+                &cyclic_exit,
+                None,
+                None,
+                &reachable,
+                &dom_tin,
+                &dom_tout
+            ),
+            None
+        );
+        // Full analyze succeeds cleanly with unique merges and no cycles.
+        let cfg_ms = DxilCfg::analyze(&multistep).expect("multi-step contraction CFG");
+        assert_eq!(cfg_ms.sel_merge_node[&0], NodeId::Real(4));
+        assert!(matches!(cfg_ms.loop_merge_node[&1], NodeId::Synth(_)));
+        assert_eq!(cfg_ms.loop_cont_node[&2], NodeId::Real(3));
+        assert!(matches!(cfg_ms.loop_merge_node[&2], NodeId::Synth(_)));
+        assert_unique_merges(&cfg_ms);
     }
 }
