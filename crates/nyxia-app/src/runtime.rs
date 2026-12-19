@@ -2333,10 +2333,15 @@ mod tests {
         assert!(query(reserved).is_some());
     }
 
+    static HOMEBREW_IMAGE_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn homebrew_pe_executes_on_mock_host() {
         use gantry_host_api::mock::MockHost;
 
+        let _hb_lock = HOMEBREW_IMAGE_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let tmp = TempDir::new("mock-hb").unwrap();
         let szvd_path = tmp.path().join("hb.szvd");
         build_homebrew_szvd(&szvd_path).unwrap();
@@ -3636,6 +3641,9 @@ mod tests {
 
     #[test]
     fn homebrew_runs_via_run_session_with_host_and_quiesces() {
+        let _hb_lock = HOMEBREW_IMAGE_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let (mock_host, wait_idle_calls, dropped) = CountingMockHost::create();
         let frame_sink = Arc::new(FrameSink::new());
         let input_target = Arc::new(Mutex::new(None));
