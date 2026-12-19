@@ -1262,6 +1262,68 @@ fn xbox_discovery_region_is_safe_e_notimpl() {
 }
 
 #[test]
+fn xbox_discovery_slot80_bound_only_on_xbox_origin() {
+    use nyxia_d3d12::xbox_device::{XboxDeviceExtensionFn, discovery_vtbl, discovery_vtbl_xbox};
+
+    assert_eq!(offset_of!(ID3D12DeviceVtbl, xbox_discovery), 0x280);
+    let generic = discovery_vtbl();
+    let xbox = discovery_vtbl_xbox();
+    assert_ne!(xbox.slot_addr(0), generic.slot_addr(0));
+
+    // Windows-origin keeps slot 80 bound to the generic E_NOTIMPL stub.
+    let win_dev = create_device(Arc::new(MockHost::new()));
+    let win_vtbl = unsafe { *(win_dev.as_void_ptr() as *const *const usize) };
+    assert_eq!(unsafe { *win_vtbl.add(80) }, generic.slot_addr(0));
+    let win_slot80 = slot_fn!(win_vtbl, 80usize, XboxDeviceExtensionFn);
+    assert_eq!(
+        unsafe { win_slot80(win_dev.as_void_ptr(), 1, 0, 0, 0, 0, 0, 0, 0, 0, 0) },
+        E_NOTIMPL
+    );
+    drop(win_dev);
+
+    // Xbox-origin binds slot 80 (offset 0x280) to WaitFrameEventX.
+    let ctx = D3D12RuntimeContext::new(Arc::new(MockHost::new()), Arc::new(FrameSink::new()), None);
+    let _guard = ctx.enter();
+    let riid = guid_to_bytes(&IID_ID3D12DEVICE11);
+    let mut dev_ptr: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            win64_d3d12_xbox_create_device(
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                &riid,
+                &mut dev_ptr,
+            )
+        },
+        S_OK
+    );
+    let x_vtbl = unsafe { *(dev_ptr as *const *const usize) };
+    assert_eq!(unsafe { *x_vtbl.add(80) }, xbox.slot_addr(0));
+    let x_slot80 = slot_fn!(x_vtbl, 80usize, XboxDeviceExtensionFn);
+    let mut token = 0u64;
+    assert_eq!(
+        unsafe {
+            x_slot80(
+                dev_ptr,
+                1,
+                0,
+                0,
+                0,
+                std::ptr::from_mut(&mut token) as usize,
+                0,
+                0,
+                0,
+                0,
+                0,
+            )
+        },
+        S_OK
+    );
+    assert_eq!(token, 1);
+    assert_eq!(unsafe { com_release(dev_ptr) }, 0);
+}
+
+#[test]
 fn struct_returning_slots_dual_convention_and_preserve_device_header() {
     let host: Arc<dyn HostGpu> = Arc::new(MockHost::new());
     let dev = create_device(host);

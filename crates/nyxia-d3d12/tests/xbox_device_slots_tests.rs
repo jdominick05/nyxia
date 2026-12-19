@@ -2327,3 +2327,174 @@ fn slot25_handles_typeless_depth_stencil_small_align_unaligned_and_invalid_descs
         );
     });
 }
+
+#[test]
+fn xbox_slot80_wait_frame_event_x_layout_tokens_and_validation() {
+    assert_eq!(
+        offset_of!(nyxia_d3d12::device::ID3D12DeviceVtbl, xbox_discovery),
+        0x280
+    );
+    assert_ne!(
+        discovery_vtbl_xbox().slot_addr(0),
+        discovery_vtbl().slot_addr(0)
+    );
+
+    let xbox_f80 = with_xbox_device(|dev_ptr| {
+        let f80 = slot_fn!(dev_ptr, 80, XboxDeviceExtensionFn);
+
+        // Exact slot 80 byte offset 0x280 matches the discovery index 0 entry.
+        let vtbl = unsafe { *(dev_ptr as *const *const usize) };
+        let slot80_addr = unsafe { *(vtbl.cast::<u8>().add(0x280).cast::<usize>()) };
+        assert_eq!(slot80_addr, f80 as usize);
+        assert_eq!(slot80_addr, discovery_vtbl_xbox().slot_addr(0));
+
+        // Monotonic non-zero tokens (1, 2, 3), ignoring upper 32 bits of UINT args and opaque
+        // p_opt/trailing words.
+        let mut t1 = 0xDEAD_BEEF_u64;
+        let mut t2 = 0xDEAD_BEEF_u64;
+        let mut t3 = 0xDEAD_BEEF_u64;
+        assert_eq!(
+            unsafe {
+                f80(
+                    dev_ptr,
+                    0xAAAA_0000_0000_0001usize,
+                    0xBBBB_0000_0000_0010usize,
+                    0xDEAD_BEEFusize,
+                    0xCCCC_0000_0000_0002usize,
+                    std::ptr::from_mut(&mut t1) as usize,
+                    0x1111,
+                    0x2222,
+                    0x3333,
+                    0x4444,
+                    0x5555,
+                )
+            },
+            S_OK
+        );
+        assert_eq!(t1, 1);
+
+        // Null p_out_token succeeds with S_OK without advancing the token counter.
+        assert_eq!(unsafe { f80(dev_ptr, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0) }, S_OK);
+
+        // Misaligned p_out_token returns E_INVALIDARG without advancing the token counter.
+        assert_eq!(
+            unsafe { f80(dev_ptr, 1, 0, 0, 0, 0x1001, 0, 0, 0, 0, 0) },
+            E_INVALIDARG
+        );
+
+        // Null and unregistered `this` return E_INVALIDARG without advancing the counter.
+        let mut bad_token = 0xCAFE_BABE_u64;
+        assert_eq!(
+            unsafe {
+                f80(
+                    std::ptr::null_mut(),
+                    1,
+                    0,
+                    0,
+                    0,
+                    std::ptr::from_mut(&mut bad_token) as usize,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                )
+            },
+            E_INVALIDARG
+        );
+        assert_eq!(bad_token, 0xCAFE_BABE_u64);
+        assert_eq!(
+            unsafe {
+                f80(
+                    0xDEAD_BEEFusize as *mut c_void,
+                    1,
+                    0,
+                    0,
+                    0,
+                    std::ptr::from_mut(&mut bad_token) as usize,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                )
+            },
+            E_INVALIDARG
+        );
+        assert_eq!(bad_token, 0xCAFE_BABE_u64);
+
+        // Next valid calls receive 2 and 3.
+        assert_eq!(
+            unsafe {
+                f80(
+                    dev_ptr,
+                    1,
+                    100,
+                    0,
+                    0,
+                    std::ptr::from_mut(&mut t2) as usize,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                )
+            },
+            S_OK
+        );
+        assert_eq!(t2, 2);
+
+        assert_eq!(
+            unsafe {
+                f80(
+                    dev_ptr,
+                    2,
+                    u32::MAX as usize,
+                    0,
+                    1,
+                    std::ptr::from_mut(&mut t3) as usize,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                )
+            },
+            S_OK
+        );
+        assert_eq!(t3, 3);
+
+        f80
+    });
+
+    // Windows-origin device slot 80 remains E_NOTIMPL stub and Xbox thunk refuses it.
+    with_windows_device(|win_dev| {
+        let win_f80 = slot_fn!(win_dev, 80, XboxDeviceExtensionFn);
+        assert_ne!(win_f80 as usize, xbox_f80 as usize);
+        assert_eq!(
+            unsafe { win_f80(win_dev, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0) },
+            E_NOTIMPL
+        );
+
+        let mut token = 0x5555_u64;
+        assert_eq!(
+            unsafe {
+                xbox_f80(
+                    win_dev,
+                    1,
+                    0,
+                    0,
+                    0,
+                    std::ptr::from_mut(&mut token) as usize,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                )
+            },
+            E_NOTIMPL
+        );
+        assert_eq!(token, 0x5555_u64);
+    });
+}
