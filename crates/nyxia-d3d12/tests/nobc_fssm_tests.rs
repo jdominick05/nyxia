@@ -2882,14 +2882,32 @@ fn format_fssm_sgpr_diag_formats_all_fields_and_preserves_privacy() {
         &insts,
         hdr,
         &raw,
+        None,
     );
     assert_diag_privacy_invariants(&line, "[nyxia-d3d12] fssm_sgpr_diag ");
+    assert!(!line.contains("swappc_skip="));
     assert_eq!(
         line,
         format!(
             "[nyxia-d3d12] fssm_sgpr_diag stage=fragment reason=uncovered_sgpr uncovered=[s0,s1] read=[s0,s1,s2,s3] ud=[(p=0,dw=2,off=0,s=2,f=0x10)] rs=[Const(4),Table(2),Cbv,ResHeap]+ss=0 insts=[s_load_dwordx4(s[0:1])] hdr={{sec=5,code_off=0x110,ud_off=0x{ud_off:x},ud_cnt=1}} hdr_100_130=[0x00001100,0x00001101,0x00001102,0x00001103] t1_cnt=1 t1_sample=[0x00002200,0x00002201,0x00002202,0x00002203,0x00002204]"
         )
     );
+
+    // When `swappc_skip` is `Some(reason)`, append ` swappc_skip=<reason>`.
+    let line_skip = format_fssm_sgpr_diag(
+        ShaderStage::Vertex,
+        "uncovered_sgpr",
+        &[0, 1],
+        &read,
+        &user_data,
+        Some(&root_sig),
+        &insts,
+        hdr,
+        &raw,
+        Some("live_dst"),
+    );
+    assert_diag_privacy_invariants(&line_skip, "[nyxia-d3d12] fssm_sgpr_diag ");
+    assert!(line_skip.ends_with(" swappc_skip=live_dst"));
 
     // Without root signature, and with >16 user-data entries and >6 insts, bounds are enforced.
     let many_ud: Vec<FssmUserDataEntry> = (0..18u32)
@@ -2921,6 +2939,7 @@ fn format_fssm_sgpr_diag_formats_all_fields_and_preserves_privacy() {
         &many_insts,
         minimal_hdr,
         &min_raw,
+        None,
     );
     assert_diag_privacy_invariants(&line_none, "[nyxia-d3d12] fssm_sgpr_diag ");
     assert!(line_none.contains("stage=vertex "));
@@ -3227,6 +3246,7 @@ fn format_fssm_hdr_diag_isa_exclusion_and_table1_boundaries() {
         &[],
         mismatch_hdr,
         &mismatch_raw,
+        None,
     );
     assert_diag_privacy_invariants(&mismatch_sgpr, "[nyxia-d3d12] fssm_sgpr_diag ");
     assert!(mismatch_sgpr.ends_with("t1_cnt=1 t1_sample=[]"));
@@ -3660,13 +3680,7 @@ fn vs_swappc_fails_closed_in_non_entry_or_looped_block() {
 }
 
 #[test]
-fn vs_prolog_swappc_fails_closed_on_overlap_literal_odd_or_non_entry_src() {
-    // Overlapping dst and src pair.
-    assert!(
-        compile_vs_words(&vs_pos_tail(&[s_swappc_b64(4, 4)]), &[]).is_err(),
-        "overlapping s_swappc_b64 must fail closed"
-    );
-
+fn vs_prolog_swappc_fails_closed_on_literal_odd_or_non_entry_src() {
     // Non-4-byte encoding with 32-bit literal operand (src0 = 255).
     assert!(
         compile_vs_words(&vs_pos_tail(&[s_swappc_b64(30, 255), 0x1234_5678]), &[]).is_err(),
@@ -3684,6 +3698,139 @@ fn vs_prolog_swappc_fails_closed_on_overlap_literal_odd_or_non_entry_src() {
     assert!(
         compile_vs_words(&non_entry_src, &[]).is_err(),
         "non-entry src s_swappc_b64 must fail closed"
+    );
+}
+
+#[test]
+fn vs_prolog_swappc_inplace_compiles_and_validates() {
+    // Canonical in-place `s_swappc_b64 s[N:N+1], s[N:N+1]` with constant tail.
+    for pair in [4u32, 6u32] {
+        let isa = vs_pos_tail(&[s_swappc_b64(pair, pair)]);
+        let spv = compile_vs_words(&isa, &[]).unwrap_or_else(|e| {
+            panic!(
+                "in-place s_swappc_b64 s[{pair}:{}], s[{pair}:{}] failed: {e:?}",
+                pair + 1,
+                pair + 1
+            )
+        });
+        assert_eq!(spv[0], SPIRV_MAGIC);
+        assert_eq!(
+            validate_with_spirv_val(&spv),
+            None,
+            "spirv-val failed for in-place s_swappc_b64 s[{pair}:{}], s[{pair}:{}]",
+            pair + 1,
+            pair + 1
+        );
+    }
+
+    // In-place `s_swappc_b64 s[4:5], s[4:5]` with overwrite of s[4:5] afterwards
+    // (zero uses of return-PC SSA values).
+    let overwrite_isa = vs_pos_tail(&[
+        s_nop(0),
+        s_swappc_b64(4, 4),
+        s_mov_b32(4, 0x80),
+        s_mov_b32(5, 0x80),
+    ]);
+    let spv = compile_vs_words(&overwrite_isa, &[]).expect("in-place swappc with overwrite");
+    assert_eq!(spv[0], SPIRV_MAGIC);
+    assert_eq!(validate_with_spirv_val(&spv), None, "overwrite spirv-val");
+
+    // In-place `s_swappc_b64 s[4:5], s[4:5]` with SV_VertexID (v0) read.
+    let vs_isg = build_sig1_chunk(&[("SV_VertexID", 0, 6, 1, 0, 0x1)]);
+    let vs_osg = build_sig1_chunk(&[
+        ("SV_Position", 0, 1, 3, 0, 0xF),
+        ("TEXCOORD", 0, 0, 3, 1, 0x1),
+    ]);
+    let mut vid_isa = vec![s_swappc_b64(4, 4)];
+    vid_isa.extend_from_slice(&minimal_vs_isa());
+    let dxil = wrap_fssm_in_nobc_dxil(1, &build_fssm_image(&vid_isa, 3));
+    let dxbc = build_dxbc_container(&[(b"ISG1", &vs_isg), (b"OSG1", &vs_osg), (b"DXIL", &dxil)]);
+    let container = parse_dxbc_container(&dxbc).expect("parse VS DXBC");
+    let vid_spv = compile_nobc_fssm_to_spirv(&container, &dxil, ShaderStage::Vertex, None)
+        .expect("in-place swappc VS reading SV_VertexID v0 must compile");
+    assert_eq!(vid_spv[0], SPIRV_MAGIC);
+    assert_eq!(
+        validate_with_spirv_val(&vid_spv),
+        None,
+        "spirv-val failed for in-place swappc VS reading v0"
+    );
+}
+
+#[test]
+fn vs_prolog_swappc_inplace_fails_closed_when_dst_read() {
+    for dst_read in [4u32, 5u32] {
+        let isa = vs_pos_tail(&[
+            s_swappc_b64(4, 4),
+            vop1(1, 1, dst_read), // reads post-call return-PC sgpr
+        ]);
+        assert!(
+            compile_vs_words(&isa, &[]).is_err(),
+            "expected failure when post-call s{dst_read} is read"
+        );
+    }
+
+    // Even when user_data covers s[4:5], reading post-call s4 must stop elision
+    // so gfx10-spv rejects `s_swappc_b64` rather than silently dropping a live return PC.
+    let ud_cover_s4_s5 = [FssmUserDataEntry {
+        param_index: 0,
+        dword_count: 2,
+        root_dword_offset: 0,
+        sgpr_start: 4,
+        flags: 0,
+    }];
+    let isa = vs_pos_tail(&[s_swappc_b64(4, 4), vop1(1, 1, 4)]);
+    let err = compile_vs_words(&isa, &ud_cover_s4_s5)
+        .expect_err("live in-place dst with covered src must fail closed");
+    assert!(
+        format!("{err:?}").contains("s_swappc_b64"),
+        "expected gfx10-spv rejection of s_swappc_b64, got {err:?}"
+    );
+}
+
+#[test]
+fn vs_prolog_swappc_skip_diag_child_runner() {
+    if std::env::var_os(FSSM_DIAG_CHILD_ENV).is_some() {
+        // Case 1: in-place `s_swappc_b64 s[4:5], s[4:5]` with live post-call read of s4.
+        let isa_live = vs_pos_tail(&[s_swappc_b64(4, 4), vop1(1, 1, 4)]);
+        assert!(compile_vs_words(&isa_live, &[]).is_err());
+
+        // Case 2: disjoint `s_swappc_b64 s[30:31], s[4:5]` with reused entry s4.
+        let isa_reused = vs_pos_tail(&[s_swappc_b64(30, 4), vop1(1, 1, 4)]);
+        let ud_cover_s0 = [FssmUserDataEntry {
+            param_index: 0,
+            dword_count: 1,
+            root_dword_offset: 0,
+            sgpr_start: 0,
+            flags: 0,
+        }];
+        assert!(compile_vs_words(&isa_reused, &ud_cover_s0).is_err());
+    }
+}
+
+#[test]
+fn vs_prolog_swappc_skip_diag_reports_reason_when_rejected() {
+    let stderr = run_fssm_diag_child("vs_prolog_swappc_skip_diag_child_runner", Some("1"));
+    let sgpr_lines: Vec<&str> = stderr
+        .lines()
+        .filter(|l| l.starts_with("[nyxia-d3d12] fssm_sgpr_diag "))
+        .collect();
+    assert_eq!(sgpr_lines.len(), 2, "expected 2 diag lines, got:\n{stderr}");
+    for line in &sgpr_lines {
+        assert_diag_privacy_invariants(line, "[nyxia-d3d12] fssm_sgpr_diag ");
+    }
+    assert!(
+        sgpr_lines
+            .iter()
+            .any(|l| l.contains("stage=vertex ") && l.ends_with(" swappc_skip=live_dst")),
+        "missing swappc_skip=live_dst:\n{}",
+        sgpr_lines.join("\n")
+    );
+    assert!(
+        sgpr_lines
+            .iter()
+            .any(|l| l.contains("stage=vertex ") && l.ends_with(" swappc_skip=reused_src")),
+        "missing swappc_skip=reused_src:\n{}",
+        sgpr_lines.join("\n")
     );
 }
 
@@ -3724,6 +3871,10 @@ fn vs_prolog_swappc_elided_diag_reports_only_remaining_uncovered_sgpr() {
     assert!(
         line.contains("insts=[s_load_dwordx4(s[8:9])] "),
         "unexpected insts in diag line:\n{line}"
+    );
+    assert!(
+        !line.contains("swappc_skip="),
+        "elided swappc must not emit swappc_skip:\n{line}"
     );
 }
 

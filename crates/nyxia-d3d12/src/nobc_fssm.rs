@@ -237,7 +237,14 @@ impl<K: Eq + Hash> DiagDeduper<K> {
     }
 }
 
-type SgprDiagKey = (&'static str, &'static str, Vec<u8>, String, String);
+type SgprDiagKey = (
+    &'static str,
+    &'static str,
+    Vec<u8>,
+    String,
+    String,
+    Option<&'static str>,
+);
 type HdrDiagKey = (&'static str, &'static str, u32, usize, Option<u32>, u32);
 
 static SGPR_DIAG_DEDUPER: DiagDeduper<SgprDiagKey> = DiagDeduper::new(MAX_FSSM_SGPR_DIAG_LINES);
@@ -247,6 +254,7 @@ struct FssmSgprDiagCtx<'a> {
     stage: ShaderStage,
     program: &'a ir::Program,
     unpacked: &'a UnpackedFssm,
+    swappc_skip: Option<&'static str>,
 }
 
 fn stage_label(stage: Option<ShaderStage>) -> &'static str {
@@ -659,13 +667,14 @@ pub fn format_fssm_sgpr_diag(
     insts: &[String],
     hdr: FssmDiagHeader,
     raw: &[u8],
+    swappc_skip: Option<&str>,
 ) -> String {
     let read_vec: Vec<u8> = read.iter().copied().collect();
     let mut ud_off = String::new();
     write_opt_hex(&mut ud_off, hdr.user_data_off);
     let insts_slice = &insts[..insts.len().min(MAX_FSSM_DIAG_INSTS)];
     let ext = extract_fssm_ext_diag(hdr, raw);
-    format!(
+    let mut line = format!(
         "[nyxia-d3d12] fssm_sgpr_diag stage={} reason={} uncovered=[{}] read=[{}] ud=[{}] rs={} insts=[{}] hdr={{sec={},code_off=0x{:x},ud_off={},ud_cnt={}}} hdr_100_130=[{}] t1_cnt={} t1_sample=[{}]",
         stage_label(Some(stage)),
         reason,
@@ -681,7 +690,11 @@ pub fn format_fssm_sgpr_diag(
         ext.hdr_100_130,
         ext.t1_cnt,
         ext.t1_sample,
-    )
+    );
+    if let Some(skip) = swappc_skip {
+        let _ = write!(line, " swappc_skip={skip}");
+    }
+    line
 }
 
 /// Format a single-line, privacy-safe `fssm_hdr_diag` trace record.
@@ -773,6 +786,7 @@ fn maybe_emit_fssm_sgpr_diag(
         uncovered.to_vec(),
         covered_summary,
         root_sig_summary,
+        ctx.swappc_skip,
     );
     if !SGPR_DIAG_DEDUPER.try_acquire(key) {
         return;
@@ -796,6 +810,7 @@ fn maybe_emit_fssm_sgpr_diag(
             &insts,
             hdr,
             &ctx.unpacked.raw,
+            ctx.swappc_skip,
         )
     );
 }
@@ -1324,7 +1339,7 @@ pub fn compile_nobc_fssm_to_spirv(
 
     validate_stage_exports(&program, expected_stage)?;
 
-    let elided_swappcs =
+    let (elided_swappcs, swappc_skip) =
         collect_elidable_vs_prolog_swappcs(&program, &decoded, unpacked.isa.len(), expected_stage);
     let (real_vgpr_reads, real_sgpr_reads, prim_mask_m0_inits) =
         collect_real_source_reads(&program, expected_stage, &elided_swappcs);
@@ -1332,6 +1347,7 @@ pub fn compile_nobc_fssm_to_spirv(
         stage: expected_stage,
         program: &program,
         unpacked: &unpacked,
+        swappc_skip,
     };
     let (root_block, bindings) =
         build_root_layout_and_bindings(&real_sgpr_reads, &unpacked.user_data, root_sig, &diag_ctx)?;
@@ -1791,7 +1807,8 @@ fn is_control_flow_name(name: &str) -> bool {
 ///   attribute) or any vertex shader with user attributes in `ISG1`.
 /// - `build_root_layout_and_bindings` rejects any uncovered entry SGPR read.
 ///
-/// Returns an empty vector (failing closed) unless ALL invariants hold:
+/// Returns `(elided_offsets, skip_reason)`, failing closed (empty vector)
+/// unless ALL invariants hold:
 /// 1. `stage == ShaderStage::Vertex`, entry block 0 exists with no predecessors
 ///    (not a loop header, no block exit targets block 0), and no `s_swappc_b64`
 ///    appears in any non-entry block or after a control-flow instruction.
@@ -1800,23 +1817,41 @@ fn is_control_flow_name(name: &str) -> bool {
 ///    `[offset..offset+4]` in bounds of `isa_len`.
 /// 3. Source is an even-aligned entry-level general-purpose SGPR pair
 ///    `s[src:src+1]` (`src % 2 == 0`, `src + 1 < FIRST_SPECIAL_SGPR`, present in
-///    `program.inputs`), disjoint from the destination pair, and neither `s[src]`
-///    nor `s[src+1]` has any other read anywhere in the program (instructions or
-///    `phi.args`).
+///    `program.inputs`), and neither `s[src]` nor `s[src+1]` has any other read
+///    anywhere in the program (instructions or `phi.args`). Because both pairs
+///    are even-aligned, `dst` and `src` are either disjoint or identical
+///    in-place `s_swappc_b64 s[N:N+1], s[N:N+1]`, where SSA produces distinct
+///    new destination values while reading the entry source values.
 /// 4. Destination return-PC SGPR pair `s[dst:dst+1]` (all SSA values written by
-///    the instruction) has zero uses anywhere in the program (instructions or
-///    `phi.args`), and no two candidates share any destination SGPR.
+///    the instruction) is distinct from the source SSA values, has zero uses
+///    anywhere in the program (instructions or `phi.args`), and no two candidates
+///    share any destination SGPR.
+///
+/// When at least one `s_swappc_b64` exists and elision is rejected, `skip_reason`
+/// carries a static, privacy-safe token explaining why; otherwise it is `None`.
 fn collect_elidable_vs_prolog_swappcs(
     program: &ir::Program,
     decoded: &[gfx10::Instruction],
     isa_len: usize,
     stage: ShaderStage,
-) -> Vec<usize> {
+) -> (Vec<usize>, Option<&'static str>) {
+    let any_swappc = || {
+        program
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .any(|inst| inst.name() == "s_swappc_b64")
+    };
     if stage != ShaderStage::Vertex {
-        return Vec::new();
+        let reason = if any_swappc() {
+            Some("non_vertex")
+        } else {
+            None
+        };
+        return (Vec::new(), reason);
     }
     let Some(entry) = program.blocks.first() else {
-        return Vec::new();
+        return (Vec::new(), None);
     };
     if !entry.preds.is_empty()
         || !entry.phis.is_empty()
@@ -1825,7 +1860,12 @@ fn collect_elidable_vs_prolog_swappcs(
             .iter()
             .any(|b| b.exit.successors().contains(&0))
     {
-        return Vec::new();
+        let reason = if any_swappc() {
+            Some("entry_has_preds")
+        } else {
+            None
+        };
+        return (Vec::new(), reason);
     }
     // Fail closed if any `s_swappc_b64` appears outside the entry block.
     if program.blocks[1..]
@@ -1833,7 +1873,7 @@ fn collect_elidable_vs_prolog_swappcs(
         .flat_map(|b| &b.insts)
         .any(|inst| inst.name() == "s_swappc_b64")
     {
-        return Vec::new();
+        return (Vec::new(), Some("outside_entry_block"));
     }
 
     let mut entry_sgprs: HashMap<Value, u8> = HashMap::new();
@@ -1878,7 +1918,7 @@ fn collect_elidable_vs_prolog_swappcs(
             continue;
         }
         if seen_control_flow {
-            return Vec::new();
+            return (Vec::new(), Some("after_control_flow"));
         }
         let off = inst.machine.offset;
         if off % 4 != 0
@@ -1886,13 +1926,13 @@ fn collect_elidable_vs_prolog_swappcs(
             || off.checked_add(4).is_none_or(|end| end > isa_len)
             || !seen_offsets.insert(off)
         {
-            return Vec::new();
+            return (Vec::new(), Some("non_4byte_or_oob"));
         }
         let Some(dec) = decoded_by_off.get(&off) else {
-            return Vec::new();
+            return (Vec::new(), Some("non_4byte_or_oob"));
         };
         if dec.name() != Some("s_swappc_b64") || dec.words.len() != 1 {
-            return Vec::new();
+            return (Vec::new(), Some("non_4byte_or_oob"));
         }
         let Fields::Sop {
             dst:
@@ -1904,7 +1944,7 @@ fn collect_elidable_vs_prolog_swappcs(
             imm: None,
         } = &inst.fields
         else {
-            return Vec::new();
+            return (Vec::new(), Some("bad_operands"));
         };
         let [
             Operand::Scalar {
@@ -1913,53 +1953,57 @@ fn collect_elidable_vs_prolog_swappcs(
             },
         ] = src.as_slice()
         else {
-            return Vec::new();
+            return (Vec::new(), Some("bad_operands"));
         };
         let (dst, src) = (*dst, *src);
         if dst % 2 != 0
             || src % 2 != 0
             || dst.checked_add(1).is_none_or(|hi| hi >= FIRST_SPECIAL_SGPR)
             || src.checked_add(1).is_none_or(|hi| hi >= FIRST_SPECIAL_SGPR)
-            || dst == src
         {
-            return Vec::new();
+            return (Vec::new(), Some("odd_or_special_sgpr"));
         }
         if inst.reads.len() != 2 || inst.writes.len() != 2 {
-            return Vec::new();
+            return (Vec::new(), Some("bad_operands"));
         }
         let (Some(src_lo), Some(src_hi)) = (inst.read(Reg::S(src)), inst.read(Reg::S(src + 1)))
         else {
-            return Vec::new();
+            return (Vec::new(), Some("bad_operands"));
         };
         if entry_sgprs.get(&src_lo) != Some(&src) || entry_sgprs.get(&src_hi) != Some(&(src + 1)) {
-            return Vec::new();
+            return (Vec::new(), Some("non_entry_src"));
         }
         // Source entry SGPR pair must have zero other reads anywhere (including
         // other `s_swappc_b64` instructions and `phi.args`).
         if use_counts.get(&src_lo).copied().unwrap_or(0) != 1
             || use_counts.get(&src_hi).copied().unwrap_or(0) != 1
         {
-            return Vec::new();
+            return (Vec::new(), Some("reused_src"));
         }
-        // Destination return-PC pair must be unique across candidates and have
-        // zero uses anywhere in the program.
+        // Destination return-PC pair must be unique across candidates, carry
+        // fresh SSA values distinct from the entry source pair, and have zero
+        // uses anywhere in the program.
         if !seen_dsts.insert(dst) || !seen_dsts.insert(dst + 1) {
-            return Vec::new();
+            return (Vec::new(), Some("dup_dst"));
         }
-        if inst.write(Reg::S(dst)).is_none() || inst.write(Reg::S(dst + 1)).is_none() {
-            return Vec::new();
+        let (Some(dst_lo), Some(dst_hi)) = (inst.write(Reg::S(dst)), inst.write(Reg::S(dst + 1)))
+        else {
+            return (Vec::new(), Some("bad_operands"));
+        };
+        if dst_lo == src_lo || dst_lo == src_hi || dst_hi == src_lo || dst_hi == src_hi {
+            return (Vec::new(), Some("bad_operands"));
         }
         if inst
             .writes
             .iter()
             .any(|&(_, val)| use_counts.get(&val).copied().unwrap_or(0) != 0)
         {
-            return Vec::new();
+            return (Vec::new(), Some("live_dst"));
         }
         elided.push(off);
     }
 
-    elided
+    (elided, None)
 }
 
 /// Identify entry input VGPRs and user SGPRs (`s0..s105`) that are actually read
@@ -2389,5 +2433,185 @@ mod tests {
         assert!(ext_100.hdr_100_130.is_empty());
         assert!(!ext_100.valid_code_range);
         assert!(ext_100.t1_sample.is_empty());
+    }
+
+    #[test]
+    fn swappc_inplace_ssa_values_are_distinct_and_skip_reason_is_reported() {
+        let s_swappc = |dst: u32, src: u32| -> u32 { 0xBE80_2100 | (dst << 16) | src };
+        let v_mov_sgpr = |vdst: u32, ssrc: u32| -> u32 { 0x7E00_0200 | (vdst << 17) | ssrc };
+        let to_bytes = |words: &[u32]| -> Vec<u8> {
+            let mut out = Vec::with_capacity(words.len() * 4);
+            for &w in words {
+                out.extend_from_slice(&w.to_le_bytes());
+            }
+            out
+        };
+
+        // 1. Canonical in-place `s_swappc_b64 s[4:5], s[4:5]` reads entry SSA
+        //    values for s4/s5 and writes distinct fresh SSA values.
+        let isa_ok = to_bytes(&[s_swappc(4, 4), S_ENDPGM]);
+        let decoded_ok = gfx10::decode(&isa_ok).expect("decode inplace swappc");
+        let program_ok = ir::build(&isa_ok, false, 256).expect("build ir");
+        let inst = &program_ok.blocks[0].insts[0];
+        assert_eq!(inst.name(), "s_swappc_b64");
+        assert_eq!(inst.reads.len(), 2);
+        assert_eq!(inst.writes.len(), 2);
+        let src_lo = inst.read(Reg::S(4)).expect("src s4");
+        let src_hi = inst.read(Reg::S(5)).expect("src s5");
+        let dst_lo = inst.write(Reg::S(4)).expect("dst s4");
+        let dst_hi = inst.write(Reg::S(5)).expect("dst s5");
+        assert!(program_ok.inputs.contains(&(Reg::S(4), src_lo)));
+        assert!(program_ok.inputs.contains(&(Reg::S(5), src_hi)));
+        assert_ne!(dst_lo, src_lo);
+        assert_ne!(dst_lo, src_hi);
+        assert_ne!(dst_hi, src_lo);
+        assert_ne!(dst_hi, src_hi);
+        assert_ne!(dst_lo, dst_hi);
+        assert_eq!(
+            collect_elidable_vs_prolog_swappcs(
+                &program_ok,
+                &decoded_ok,
+                isa_ok.len(),
+                ShaderStage::Vertex
+            ),
+            (vec![0], None)
+        );
+        // Non-vertex with `s_swappc_b64` reports `non_vertex`.
+        assert_eq!(
+            collect_elidable_vs_prolog_swappcs(
+                &program_ok,
+                &decoded_ok,
+                isa_ok.len(),
+                ShaderStage::Fragment
+            ),
+            (Vec::new(), Some("non_vertex"))
+        );
+
+        // 2. Post-call read of s4 reports `live_dst`.
+        let isa_live = to_bytes(&[s_swappc(4, 4), v_mov_sgpr(1, 4), S_ENDPGM]);
+        let decoded_live = gfx10::decode(&isa_live).expect("decode live_dst");
+        let program_live = ir::build(&isa_live, false, 256).expect("build ir live_dst");
+        assert_eq!(
+            collect_elidable_vs_prolog_swappcs(
+                &program_live,
+                &decoded_live,
+                isa_live.len(),
+                ShaderStage::Vertex
+            ),
+            (Vec::new(), Some("live_dst"))
+        );
+
+        // 3. Reused entry source s4 with disjoint dst reports `reused_src`.
+        let isa_reused = to_bytes(&[s_swappc(30, 4), v_mov_sgpr(1, 4), S_ENDPGM]);
+        let decoded_reused = gfx10::decode(&isa_reused).expect("decode reused_src");
+        let program_reused = ir::build(&isa_reused, false, 256).expect("build ir reused_src");
+        assert_eq!(
+            collect_elidable_vs_prolog_swappcs(
+                &program_reused,
+                &decoded_reused,
+                isa_reused.len(),
+                ShaderStage::Vertex
+            ),
+            (Vec::new(), Some("reused_src"))
+        );
+
+        // 4. Shader without `s_swappc_b64` returns `(vec![], None)` on any stage.
+        let isa_plain = to_bytes(&[S_ENDPGM]);
+        let decoded_plain = gfx10::decode(&isa_plain).expect("decode plain");
+        let program_plain = ir::build(&isa_plain, false, 256).expect("build ir plain");
+        assert_eq!(
+            collect_elidable_vs_prolog_swappcs(
+                &program_plain,
+                &decoded_plain,
+                isa_plain.len(),
+                ShaderStage::Fragment
+            ),
+            (Vec::new(), None)
+        );
+
+        // 5. Additional skip reasons: outside_entry_block, entry_has_preds,
+        //    after_control_flow, non_4byte_or_oob, odd_or_special_sgpr,
+        //    non_entry_src, dup_dst.
+        let isa_outside = to_bytes(&[0xBF85_0001, S_NOP_0, s_swappc(4, 4), S_ENDPGM]);
+        let dec_outside = gfx10::decode(&isa_outside).expect("decode outside");
+        let prog_outside = ir::build(&isa_outside, false, 256).expect("ir outside");
+        assert_eq!(
+            collect_elidable_vs_prolog_swappcs(
+                &prog_outside,
+                &dec_outside,
+                isa_outside.len(),
+                ShaderStage::Vertex
+            ),
+            (Vec::new(), Some("outside_entry_block"))
+        );
+
+        let mut prog_entry_pred = ir::build(&isa_ok, false, 256).expect("ir entry pred");
+        prog_entry_pred.blocks[0].preds.push(0);
+        assert_eq!(
+            collect_elidable_vs_prolog_swappcs(
+                &prog_entry_pred,
+                &decoded_ok,
+                isa_ok.len(),
+                ShaderStage::Vertex
+            ),
+            (Vec::new(), Some("entry_has_preds"))
+        );
+
+        let isa_lit = to_bytes(&[s_swappc(30, 255), 0x1234_5678, S_ENDPGM]);
+        let dec_lit = gfx10::decode(&isa_lit).expect("decode lit");
+        let prog_lit = ir::build(&isa_lit, false, 256).expect("ir lit");
+        assert_eq!(
+            collect_elidable_vs_prolog_swappcs(
+                &prog_lit,
+                &dec_lit,
+                isa_lit.len(),
+                ShaderStage::Vertex
+            ),
+            (Vec::new(), Some("non_4byte_or_oob"))
+        );
+
+        let isa_odd = to_bytes(&[s_swappc(30, 5), S_ENDPGM]);
+        let dec_odd = gfx10::decode(&isa_odd).expect("decode odd");
+        let prog_odd = ir::build(&isa_odd, false, 256).expect("ir odd");
+        assert_eq!(
+            collect_elidable_vs_prolog_swappcs(
+                &prog_odd,
+                &dec_odd,
+                isa_odd.len(),
+                ShaderStage::Vertex
+            ),
+            (Vec::new(), Some("odd_or_special_sgpr"))
+        );
+
+        let isa_non_entry = to_bytes(&[
+            0xBE80_0300 | (4 << 16) | 0x80,
+            0xBE80_0300 | (5 << 16) | 0x80,
+            s_swappc(30, 4),
+            S_ENDPGM,
+        ]);
+        let dec_non_entry = gfx10::decode(&isa_non_entry).expect("decode non_entry");
+        let prog_non_entry = ir::build(&isa_non_entry, false, 256).expect("ir non_entry");
+        assert_eq!(
+            collect_elidable_vs_prolog_swappcs(
+                &prog_non_entry,
+                &dec_non_entry,
+                isa_non_entry.len(),
+                ShaderStage::Vertex
+            ),
+            (Vec::new(), Some("non_entry_src"))
+        );
+
+        let isa_dup_dst = to_bytes(&[s_swappc(30, 4), s_swappc(30, 6), S_ENDPGM]);
+        let dec_dup_dst = gfx10::decode(&isa_dup_dst).expect("decode dup_dst");
+        let prog_dup_dst = ir::build(&isa_dup_dst, false, 256).expect("ir dup_dst");
+        assert_eq!(
+            collect_elidable_vs_prolog_swappcs(
+                &prog_dup_dst,
+                &dec_dup_dst,
+                isa_dup_dst.len(),
+                ShaderStage::Vertex
+            ),
+            (Vec::new(), Some("dup_dst"))
+        );
     }
 }
