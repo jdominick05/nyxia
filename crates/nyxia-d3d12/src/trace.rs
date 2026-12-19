@@ -2500,6 +2500,31 @@ pub fn trace_cmdlist_clear_rt_color(rgb_nonzero: bool, alpha_nonzero: bool) {
     );
 }
 
+/// Cap on `va_translate_miss` diagnostic lines emitted per process.
+const VA_TRANSLATE_MISS_TRACE_CAP: u32 = 32;
+
+/// Pure formatter for a guest-VA-to-host-BDA translation miss trace line.
+///
+/// Emits only static operation and reason tokens; never formats raw addresses, pointers, or paths.
+#[must_use]
+pub fn format_va_translate_miss_trace(op: &'static str, reason: &'static str) -> String {
+    format!("[nyxia-d3d12] va_translate_miss op={op} reason={reason}")
+}
+
+/// Emit one guest-VA-to-host-BDA translation miss trace line (capped at 32 total per process).
+///
+/// The disabled path returns before formatting, touching atomics, or allocating.
+pub fn trace_va_translate_miss(op: &'static str, reason: &'static str) {
+    if !d3d12_trace_enabled() {
+        return;
+    }
+    static EMITTED: AtomicU32 = AtomicU32::new(0);
+    if !take_saturating_trace_budget(&EMITTED, VA_TRANSLATE_MISS_TRACE_CAP) {
+        return;
+    }
+    eprintln!("{}", format_va_translate_miss_trace(op, reason));
+}
+
 /// Pure per-op and total budget gate for `cmdlist_bind` traces.
 fn take_cmdlist_bind_budget(op_counter: &AtomicU32, total_counter: &AtomicU32) -> bool {
     if !take_saturating_trace_budget(op_counter, CMDLIST_BIND_TRACE_PER_OP_CAP) {
@@ -4053,5 +4078,33 @@ mod tests {
         // Disabled emitters must be safe zero-work no-ops.
         trace_cmdlist_root_flush_err("graphics", "descriptor", 1, "bad_layout");
         trace_cmdlist_clear_rt_color(false, true);
+    }
+
+    #[test]
+    fn va_translate_miss_trace_formatter_and_cap() {
+        let line = format_va_translate_miss_trace("CreateConstantBufferView", "unmapped_va");
+        assert_eq!(
+            line,
+            "[nyxia-d3d12] va_translate_miss op=CreateConstantBufferView reason=unmapped_va"
+        );
+        assert!(!line.contains("0x"), "unexpected address token: {line}");
+        assert!(!line.contains('\\'), "unexpected path separator: {line}");
+        assert!(!line.contains('/'), "unexpected path separator: {line}");
+
+        let cap = AtomicU32::new(0);
+        for _ in 0..VA_TRANSLATE_MISS_TRACE_CAP {
+            assert!(take_saturating_trace_budget(
+                &cap,
+                VA_TRANSLATE_MISS_TRACE_CAP
+            ));
+        }
+        assert!(!take_saturating_trace_budget(
+            &cap,
+            VA_TRANSLATE_MISS_TRACE_CAP
+        ));
+        assert_eq!(cap.load(Ordering::Relaxed), VA_TRANSLATE_MISS_TRACE_CAP);
+
+        // Disabled emitter must be a safe zero-work no-op.
+        trace_va_translate_miss("SetRootDescriptor", "zero_va");
     }
 }

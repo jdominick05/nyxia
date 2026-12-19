@@ -89,7 +89,7 @@ use crate::trace::{
     trace_create_descriptor_heap, trace_create_pipeline_state, trace_create_pipeline_state_slot,
     trace_create_query_heap, trace_create_reserved_resource2, trace_create_sampler2,
     trace_create_shader_cache_session, trace_device_slot, trace_open_existing_heap_from_address,
-    trace_pso_diag, trace_rtv_dsv_create, trace_xbox_create_command_list,
+    trace_pso_diag, trace_rtv_dsv_create, trace_va_translate_miss, trace_xbox_create_command_list,
     trace_xbox_create_command_queue, trace_xbox_create_committed_resource3,
     trace_xbox_create_compute_pipeline_state_x, trace_xbox_create_placed_resource_x,
     trace_xbox_create_sampler_x, trace_xbox_create_shader_resource_view_x,
@@ -2862,10 +2862,28 @@ unsafe extern "win64" fn dev_create_constant_buffer_view(
     };
     // SAFETY: Checked non-null.
     let d = unsafe { *desc };
-    let view = Descriptor::Buffer(BufferView::raw(
-        d.buffer_location,
-        u64::from(d.size_in_bytes),
-    ));
+    let (address, size) = if let Some((host_addr, rem)) = dev
+        .state
+        .buffer_addrs
+        .resolve_host_address(&*dev.state.host, d.buffer_location)
+    {
+        let clamped = u64::from(d.size_in_bytes).min(rem);
+        if clamped == 0 && dev.state.device_origin == DeviceOrigin::Xbox {
+            return;
+        }
+        (host_addr, clamped)
+    } else if dev.state.device_origin == DeviceOrigin::Xbox {
+        let reason = if d.buffer_location == 0 {
+            "zero_va"
+        } else {
+            "unmapped_va"
+        };
+        trace_va_translate_miss("CreateConstantBufferView", reason);
+        return;
+    } else {
+        (d.buffer_location, u64::from(d.size_in_bytes))
+    };
+    let view = Descriptor::Buffer(BufferView::raw(address, size));
     let _ = write_shader_descriptor(&*dev.state.host, &resolved.entry, resolved.slot, view);
 }
 
@@ -2890,7 +2908,7 @@ unsafe extern "win64" fn dev_create_shader_resource_view(
         return;
     };
     match res.state.inner.handle {
-        ResourceHandle::Buffer(_) => {
+        ResourceHandle::Buffer(buf_id) => {
             let (offset, size, stride) = if desc.is_null() {
                 (0u64, res.state.inner.desc.width, 0u32)
             } else {
@@ -2899,15 +2917,25 @@ unsafe extern "win64" fn dev_create_shader_resource_view(
                 let stride = d.structure_byte_stride;
                 let elem_bytes = if stride > 0 { u64::from(stride) } else { 4 };
                 (
-                    d.first_element_or_mip * elem_bytes,
-                    u64::from(d.num_elements_or_mips) * elem_bytes,
+                    d.first_element_or_mip.saturating_mul(elem_bytes),
+                    u64::from(d.num_elements_or_mips).saturating_mul(elem_bytes),
                     stride,
                 )
             };
+            let base = dev
+                .state
+                .host
+                .buffer_address(buf_id)
+                .ok()
+                .filter(|&b| b != 0)
+                .unwrap_or(res.state.inner.gpu_address);
+            let Some(address) = base.checked_add(offset) else {
+                return;
+            };
             let bv = if stride > 0 {
-                BufferView::structured(res.state.inner.gpu_address + offset, size, stride)
+                BufferView::structured(address, size, stride)
             } else {
-                BufferView::raw(res.state.inner.gpu_address + offset, size)
+                BufferView::raw(address, size)
             };
             let _ = write_shader_descriptor(
                 &*dev.state.host,
@@ -2971,7 +2999,7 @@ unsafe extern "win64" fn dev_create_unordered_access_view(
         return;
     };
     match res.state.inner.handle {
-        ResourceHandle::Buffer(_) => {
+        ResourceHandle::Buffer(buf_id) => {
             let (offset, size, stride, buf_fmt) = if desc.is_null() {
                 (0u64, res.state.inner.desc.width, 0u32, None)
             } else {
@@ -2997,8 +3025,18 @@ unsafe extern "win64" fn dev_create_unordered_access_view(
                     typed_fmt,
                 )
             };
+            let base = dev
+                .state
+                .host
+                .buffer_address(buf_id)
+                .ok()
+                .filter(|&b| b != 0)
+                .unwrap_or(res.state.inner.gpu_address);
+            let Some(address) = base.checked_add(offset) else {
+                return;
+            };
             let bv = BufferView {
-                address: res.state.inner.gpu_address + offset,
+                address,
                 size,
                 stride,
                 format: buf_fmt,
@@ -6582,12 +6620,36 @@ unsafe fn xbox_create_shader_resource_view_x_inner(
             4
         };
         let offset = srv_desc.first_element_or_mip.saturating_mul(elem_bytes);
-        let size = if srv_desc.num_elements_or_mips > 0 {
+        let requested_size = if srv_desc.num_elements_or_mips > 0 {
             u64::from(srv_desc.num_elements_or_mips).saturating_mul(elem_bytes)
         } else {
             res_desc.width
         };
-        let address = srv_desc.gpu_virtual_address.saturating_add(offset);
+        if srv_desc.gpu_virtual_address == 0 {
+            trace_va_translate_miss("CreateShaderResourceViewX", "zero_va");
+            trace.status = "unmapped-va";
+            return S_OK;
+        }
+        let Some(guest_addr) = srv_desc.gpu_virtual_address.checked_add(offset) else {
+            trace_va_translate_miss("CreateShaderResourceViewX", "overflow");
+            trace.status = "unmapped-va";
+            return S_OK;
+        };
+        let Some((address, rem)) = dev
+            .state
+            .buffer_addrs
+            .resolve_host_address(&*dev.state.host, guest_addr)
+        else {
+            trace_va_translate_miss("CreateShaderResourceViewX", "unmapped_va");
+            trace.status = "unmapped-va";
+            return S_OK;
+        };
+        let size = requested_size.min(rem);
+        if size == 0 {
+            trace_va_translate_miss("CreateShaderResourceViewX", "empty_range");
+            trace.status = "unmapped-va";
+            return S_OK;
+        }
         let bv = BufferView {
             address,
             size,
@@ -6707,12 +6769,36 @@ unsafe fn xbox_create_unordered_access_view_x_inner(
             4
         };
         let offset = uav_desc.first_element_or_mip.saturating_mul(elem_bytes);
-        let size = if uav_desc.num_elements_or_plane > 0 {
+        let requested_size = if uav_desc.num_elements_or_plane > 0 {
             u64::from(uav_desc.num_elements_or_plane).saturating_mul(elem_bytes)
         } else {
             res_desc.width
         };
-        let address = uav_desc.gpu_virtual_address.saturating_add(offset);
+        if uav_desc.gpu_virtual_address == 0 {
+            trace_va_translate_miss("CreateUnorderedAccessViewX", "zero_va");
+            trace.status = "unmapped-va";
+            return;
+        }
+        let Some(guest_addr) = uav_desc.gpu_virtual_address.checked_add(offset) else {
+            trace_va_translate_miss("CreateUnorderedAccessViewX", "overflow");
+            trace.status = "unmapped-va";
+            return;
+        };
+        let Some((address, rem)) = dev
+            .state
+            .buffer_addrs
+            .resolve_host_address(&*dev.state.host, guest_addr)
+        else {
+            trace_va_translate_miss("CreateUnorderedAccessViewX", "unmapped_va");
+            trace.status = "unmapped-va";
+            return;
+        };
+        let size = requested_size.min(rem);
+        if size == 0 {
+            trace_va_translate_miss("CreateUnorderedAccessViewX", "empty_range");
+            trace.status = "unmapped-va";
+            return;
+        }
         let bv = BufferView {
             address,
             size,
