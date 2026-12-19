@@ -22,7 +22,9 @@ use gantry_host_api::{
     BufferId, DescriptorHeapId, GpuError, HostGpu, RootSignatureId, TextureId, TextureViewId,
 };
 
+#[cfg(test)]
 use crate::allocator::new_command_allocator;
+use crate::allocator::new_command_allocator_for_origin;
 use crate::cmdlist::{BufferAddressRegistry, new_command_list};
 use crate::com::{
     ComImpl, ComObject, ComPtr, E_FAIL, E_INVALIDARG, E_NOTIMPL, E_OUTOFMEMORY, E_POINTER, GUID,
@@ -1069,10 +1071,10 @@ unsafe extern "win64" fn dev_create_command_allocator(
     // SAFETY: Checked non-null.
     unsafe { *pp_allocator = std::ptr::null_mut() };
     // SAFETY: Valid `ID3D12Device`.
-    let Some(_dev) = (unsafe { ID3D12Device::from_raw(this) }) else {
+    let Some(dev) = (unsafe { ID3D12Device::from_raw(this) }) else {
         return E_INVALIDARG;
     };
-    let alloc = new_command_allocator(ty);
+    let alloc = new_command_allocator_for_origin(ty, dev.state.device_origin);
     return_com_interface(alloc, riid, pp_allocator)
 }
 
