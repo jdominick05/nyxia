@@ -1097,7 +1097,7 @@ unsafe extern "win64" fn win64_stdio_common_vfwprintf(
     utf16.len() as i32
 }
 
-unsafe fn scan_inputs(input: &str, fmt: &str, mut args: *const usize) -> i32 {
+unsafe fn scan_inputs(input: &str, fmt: &str, mut args: *const usize, default_wide: bool) -> i32 {
     let in_bytes = input.as_bytes();
     let fmt_bytes = fmt.as_bytes();
     let mut ii = 0usize;
@@ -1148,13 +1148,73 @@ unsafe fn scan_inputs(input: &str, fmt: &str, mut args: *const usize) -> i32 {
             suppress = true;
             fi += 1;
         }
-        let mut is_long_long = false;
-        while fi < fmt_bytes.len() && (fmt_bytes[fi] == b'l' || fmt_bytes[fi] == b'h') {
-            if fmt_bytes[fi] == b'l' && fi + 1 < fmt_bytes.len() && fmt_bytes[fi + 1] == b'l' {
-                is_long_long = true;
-                fi += 2;
-            } else {
+        let mut max_width: Option<usize> = None;
+        if fi < fmt_bytes.len() && fmt_bytes[fi].is_ascii_digit() {
+            let mut w = 0usize;
+            while fi < fmt_bytes.len() && fmt_bytes[fi].is_ascii_digit() {
+                w = w
+                    .saturating_mul(10)
+                    .saturating_add((fmt_bytes[fi] - b'0') as usize);
                 fi += 1;
+            }
+            max_width = Some(w);
+        }
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum ScanIntSize {
+            Char,
+            Short,
+            Int,
+            LongLong,
+        }
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum ScanCharSize {
+            Default,
+            Narrow,
+            Wide,
+        }
+        let mut int_size = ScanIntSize::Int;
+        let mut char_size = ScanCharSize::Default;
+        if fi < fmt_bytes.len() {
+            match fmt_bytes[fi] {
+                b'l' => {
+                    fi += 1;
+                    if fi < fmt_bytes.len() && fmt_bytes[fi] == b'l' {
+                        int_size = ScanIntSize::LongLong;
+                        fi += 1;
+                    } else {
+                        // On Win64, `long` is 32-bit; for `%lc`/`%ls`, `l` selects wide `u16`.
+                        int_size = ScanIntSize::Int;
+                        char_size = ScanCharSize::Wide;
+                    }
+                }
+                b'h' => {
+                    fi += 1;
+                    char_size = ScanCharSize::Narrow;
+                    if fi < fmt_bytes.len() && fmt_bytes[fi] == b'h' {
+                        int_size = ScanIntSize::Char;
+                        fi += 1;
+                    } else {
+                        int_size = ScanIntSize::Short;
+                    }
+                }
+                b'I' => {
+                    if fmt_bytes[fi..].starts_with(b"I64") {
+                        int_size = ScanIntSize::LongLong;
+                        fi += 3;
+                    } else if fmt_bytes[fi..].starts_with(b"I32") {
+                        int_size = ScanIntSize::Int;
+                        fi += 3;
+                    } else {
+                        // Bare `%I` is pointer-sized (`size_t` / `ptrdiff_t`).
+                        int_size = ScanIntSize::LongLong;
+                        fi += 1;
+                    }
+                }
+                b'z' | b't' | b'j' => {
+                    int_size = ScanIntSize::LongLong;
+                    fi += 1;
+                }
+                _ => {}
             }
         }
         if fi >= fmt_bytes.len() {
@@ -1163,92 +1223,290 @@ unsafe fn scan_inputs(input: &str, fmt: &str, mut args: *const usize) -> i32 {
         let spec = fmt_bytes[fi];
         fi += 1;
 
-        while ii < in_bytes.len() && in_bytes[ii].is_ascii_whitespace() {
-            ii += 1;
-        }
         match spec {
-            b'd' | b'i' | b'u' | b'x' | b'X' => {
-                let start = ii;
+            b'd' | b'i' | b'u' | b'o' | b'x' | b'X' => {
+                while ii < in_bytes.len() && in_bytes[ii].is_ascii_whitespace() {
+                    ii += 1;
+                }
+                let end = ii
+                    .saturating_add(max_width.unwrap_or(usize::MAX))
+                    .min(in_bytes.len());
                 let mut neg = false;
-                if ii < in_bytes.len() && (in_bytes[ii] == b'-' || in_bytes[ii] == b'+') {
+                if ii < end && (in_bytes[ii] == b'-' || in_bytes[ii] == b'+') {
                     neg = in_bytes[ii] == b'-';
                     ii += 1;
                 }
+                let has_hex_prefix = ii + 2 < end
+                    && in_bytes[ii] == b'0'
+                    && (in_bytes[ii + 1] == b'x' || in_bytes[ii + 1] == b'X')
+                    && in_bytes[ii + 2].is_ascii_hexdigit();
                 let radix = if spec == b'x' || spec == b'X' {
-                    if ii + 1 < in_bytes.len()
-                        && in_bytes[ii] == b'0'
-                        && (in_bytes[ii + 1] == b'x' || in_bytes[ii + 1] == b'X')
-                    {
+                    if has_hex_prefix {
                         ii += 2;
                     }
                     16
                 } else if spec == b'i' {
-                    if ii + 1 < in_bytes.len()
-                        && in_bytes[ii] == b'0'
-                        && (in_bytes[ii + 1] == b'x' || in_bytes[ii + 1] == b'X')
-                    {
+                    if has_hex_prefix {
                         ii += 2;
                         16
-                    } else if ii < in_bytes.len() && in_bytes[ii] == b'0' {
+                    } else if ii < end && in_bytes[ii] == b'0' {
                         8
                     } else {
                         10
                     }
+                } else if spec == b'o' {
+                    8
                 } else {
                     10
                 };
                 let digit_start = ii;
-                while ii < in_bytes.len() && (in_bytes[ii] as char).is_digit(radix) {
+                let mut val: u64 = 0;
+                let mut overflow = false;
+                while ii < end {
+                    let Some(d) = (in_bytes[ii] as char).to_digit(radix) else {
+                        break;
+                    };
+                    match val
+                        .checked_mul(radix as u64)
+                        .and_then(|v| v.checked_add(d as u64))
+                    {
+                        Some(next) => val = next,
+                        None => overflow = true,
+                    }
                     ii += 1;
                 }
                 if ii == digit_start {
                     break;
                 }
                 if !suppress {
-                    let digits = std::str::from_utf8(&in_bytes[digit_start..ii]).unwrap_or("0");
                     let ptr = next_arg();
                     if ptr != 0 {
-                        let mag = u64::from_str_radix(digits, radix).unwrap_or(0);
-                        let val_u64 = if neg { mag.wrapping_neg() } else { mag };
-                        if spec == b'u' || spec == b'x' || spec == b'X' {
-                            if is_long_long {
-                                // SAFETY: caller guarantees writable `u64*`.
-                                unsafe { *(ptr as *mut u64) = val_u64 };
+                        if matches!(spec, b'u' | b'o' | b'x' | b'X') {
+                            let val_u64 = if overflow {
+                                u64::MAX
+                            } else if neg {
+                                val.wrapping_neg()
                             } else {
-                                // SAFETY: caller guarantees writable `u32*`.
-                                unsafe { *(ptr as *mut u32) = val_u64 as u32 };
+                                val
+                            };
+                            match int_size {
+                                // SAFETY: caller guarantees writable integer destination.
+                                ScanIntSize::Char => unsafe { *(ptr as *mut u8) = val_u64 as u8 },
+                                ScanIntSize::Short => unsafe {
+                                    *(ptr as *mut u16) = val_u64 as u16;
+                                },
+                                ScanIntSize::Int => unsafe { *(ptr as *mut u32) = val_u64 as u32 },
+                                ScanIntSize::LongLong => unsafe { *(ptr as *mut u64) = val_u64 },
                             }
                         } else {
-                            let val_i64 = val_u64 as i64;
-                            if is_long_long {
-                                // SAFETY: caller guarantees writable `i64*`.
-                                unsafe { *(ptr as *mut i64) = val_i64 };
+                            let val_i64 = if overflow {
+                                if neg { i64::MIN } else { i64::MAX }
+                            } else if neg {
+                                val.wrapping_neg() as i64
                             } else {
-                                // SAFETY: caller guarantees writable `i32*`.
-                                unsafe { *(ptr as *mut i32) = val_i64 as i32 };
+                                val as i64
+                            };
+                            match int_size {
+                                // SAFETY: caller guarantees writable integer destination.
+                                ScanIntSize::Char => unsafe { *(ptr as *mut i8) = val_i64 as i8 },
+                                ScanIntSize::Short => unsafe {
+                                    *(ptr as *mut i16) = val_i64 as i16;
+                                },
+                                ScanIntSize::Int => unsafe { *(ptr as *mut i32) = val_i64 as i32 },
+                                ScanIntSize::LongLong => unsafe { *(ptr as *mut i64) = val_i64 },
                             }
                         }
                         assigned += 1;
                     }
                 }
-                let _ = start;
             }
-            b's' => {
-                let start = ii;
-                while ii < in_bytes.len() && !in_bytes[ii].is_ascii_whitespace() {
+            b'p' => {
+                while ii < in_bytes.len() && in_bytes[ii].is_ascii_whitespace() {
                     ii += 1;
+                }
+                let end = ii
+                    .saturating_add(max_width.unwrap_or(usize::MAX))
+                    .min(in_bytes.len());
+                if ii + 2 < end
+                    && in_bytes[ii] == b'0'
+                    && (in_bytes[ii + 1] == b'x' || in_bytes[ii + 1] == b'X')
+                    && in_bytes[ii + 2].is_ascii_hexdigit()
+                {
+                    ii += 2;
+                }
+                let digit_start = ii;
+                let mut val: u64 = 0;
+                let mut overflow = false;
+                while ii < end {
+                    let Some(d) = (in_bytes[ii] as char).to_digit(16) else {
+                        break;
+                    };
+                    match val.checked_mul(16).and_then(|v| v.checked_add(d as u64)) {
+                        Some(next) => val = next,
+                        None => overflow = true,
+                    }
+                    ii += 1;
+                }
+                if ii == digit_start {
+                    break;
+                }
+                if overflow {
+                    val = u64::MAX;
+                }
+                if !suppress {
+                    let ptr = next_arg();
+                    if ptr != 0 {
+                        // SAFETY: caller guarantees writable `usize*`.
+                        unsafe { *(ptr as *mut usize) = val as usize };
+                        assigned += 1;
+                    }
+                }
+            }
+            b's' | b'S' => {
+                while ii < in_bytes.len() && in_bytes[ii].is_ascii_whitespace() {
+                    ii += 1;
+                }
+                let dest_wide = match char_size {
+                    ScanCharSize::Narrow => false,
+                    ScanCharSize::Wide => true,
+                    ScanCharSize::Default => {
+                        if spec == b's' {
+                            default_wide
+                        } else {
+                            !default_wide
+                        }
+                    }
+                };
+                let start = ii;
+                let limit = max_width.unwrap_or(usize::MAX);
+                let mut units_used = 0usize;
+                let mut utf16_out = Vec::new();
+                for ch in input[start..].chars() {
+                    if ch.is_ascii_whitespace() {
+                        break;
+                    }
+                    if dest_wide {
+                        let mut enc = [0u16; 2];
+                        let units = ch.encode_utf16(&mut enc);
+                        if units_used.saturating_add(units.len()) > limit {
+                            break;
+                        }
+                        units_used += units.len();
+                        if !suppress {
+                            utf16_out.extend_from_slice(units);
+                        }
+                    } else {
+                        let ch_bytes = ch.len_utf8();
+                        if units_used.saturating_add(ch_bytes) > limit {
+                            break;
+                        }
+                        units_used += ch_bytes;
+                    }
+                    ii += ch.len_utf8();
                 }
                 if ii == start {
                     break;
                 }
                 if !suppress {
-                    let ptr = next_arg() as *mut u8;
-                    if !ptr.is_null() {
-                        let len = ii - start;
-                        // SAFETY: caller guarantees writable buffer.
-                        unsafe {
-                            std::ptr::copy_nonoverlapping(in_bytes[start..ii].as_ptr(), ptr, len);
-                            *ptr.add(len) = 0;
+                    let ptr = next_arg();
+                    if ptr != 0 {
+                        if dest_wide {
+                            let dst = ptr as *mut u16;
+                            // SAFETY: caller guarantees writable wide buffer.
+                            unsafe {
+                                std::ptr::copy_nonoverlapping(
+                                    utf16_out.as_ptr(),
+                                    dst,
+                                    utf16_out.len(),
+                                );
+                                *dst.add(utf16_out.len()) = 0;
+                            }
+                        } else {
+                            let dst = ptr as *mut u8;
+                            let len = ii - start;
+                            // SAFETY: caller guarantees writable narrow buffer.
+                            unsafe {
+                                std::ptr::copy_nonoverlapping(
+                                    in_bytes[start..ii].as_ptr(),
+                                    dst,
+                                    len,
+                                );
+                                *dst.add(len) = 0;
+                            }
+                        }
+                        assigned += 1;
+                    }
+                }
+            }
+            b'c' | b'C' => {
+                let dest_wide = match char_size {
+                    ScanCharSize::Narrow => false,
+                    ScanCharSize::Wide => true,
+                    ScanCharSize::Default => {
+                        if spec == b'c' {
+                            default_wide
+                        } else {
+                            !default_wide
+                        }
+                    }
+                };
+                let count = max_width.unwrap_or(1);
+                if count == 0 {
+                    break;
+                }
+                let start = ii;
+                let mut units_used = 0usize;
+                let mut utf16_out = Vec::new();
+                for ch in input[start..].chars() {
+                    if dest_wide {
+                        let mut enc = [0u16; 2];
+                        let units = ch.encode_utf16(&mut enc);
+                        if units_used.saturating_add(units.len()) > count {
+                            break;
+                        }
+                        units_used += units.len();
+                        if !suppress {
+                            utf16_out.extend_from_slice(units);
+                        }
+                    } else {
+                        let ch_bytes = ch.len_utf8();
+                        if units_used.saturating_add(ch_bytes) > count {
+                            break;
+                        }
+                        units_used += ch_bytes;
+                    }
+                    ii += ch.len_utf8();
+                    if units_used == count {
+                        break;
+                    }
+                }
+                if units_used != count {
+                    break;
+                }
+                if !suppress {
+                    let ptr = next_arg();
+                    if ptr != 0 {
+                        if dest_wide {
+                            let dst = ptr as *mut u16;
+                            // SAFETY: caller guarantees writable wide buffer of at least `count` `u16`s.
+                            unsafe {
+                                std::ptr::copy_nonoverlapping(
+                                    utf16_out.as_ptr(),
+                                    dst,
+                                    utf16_out.len(),
+                                );
+                            }
+                        } else {
+                            let dst = ptr as *mut u8;
+                            let len = ii - start;
+                            // SAFETY: caller guarantees writable narrow buffer of at least `count` bytes.
+                            unsafe {
+                                std::ptr::copy_nonoverlapping(
+                                    in_bytes[start..ii].as_ptr(),
+                                    dst,
+                                    len,
+                                );
+                            }
                         }
                         assigned += 1;
                     }
@@ -1286,7 +1544,7 @@ unsafe extern "win64" fn win64_stdio_common_vsscanf(
     // SAFETY: caller guarantees NUL-terminated `format`.
     let fmt = unsafe { read_cstr(format) };
     // SAFETY: `arglist` is a Win64 `va_list`.
-    unsafe { scan_inputs(&input, &fmt, arglist) }
+    unsafe { scan_inputs(&input, &fmt, arglist, false) }
 }
 
 unsafe extern "win64" fn win64_stdio_common_vswscanf(
@@ -1315,7 +1573,7 @@ unsafe extern "win64" fn win64_stdio_common_vswscanf(
     // SAFETY: caller guarantees NUL-terminated `format`.
     let fmt = unsafe { read_wstr(format) };
     // SAFETY: `arglist` is a Win64 `va_list`.
-    unsafe { scan_inputs(&input, &fmt, arglist) }
+    unsafe { scan_inputs(&input, &fmt, arglist, true) }
 }
 
 // --- Filesystem (`crt-filesystem`) ---

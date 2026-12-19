@@ -2258,3 +2258,689 @@ fn xmem_virtual_alloc_five_arg_abi_and_placeholder_lifecycle() {
         assert_eq!(ctx.allocation_count(), 0);
     }
 }
+
+#[test]
+fn ucrt_vsscanf_and_vswscanf_pointer_width_and_length_modifiers() {
+    let reg = make_registry();
+    let resolve = |dll: &str, name: &str| {
+        reg.resolve(
+            dll,
+            &ImportSymbol::Name {
+                hint: 0,
+                name: name.to_string(),
+            },
+        )
+        .unwrap_or_else(|| panic!("missing {dll}!{name}"))
+    };
+
+    let vsnprintf_s: unsafe extern "win64" fn(
+        u64,
+        *mut u8,
+        usize,
+        usize,
+        *const u8,
+        usize,
+        *const usize,
+    ) -> i32 = unsafe { std::mem::transmute(resolve("ucrtbase", "__stdio_common_vsnprintf_s")) };
+    let vsprintf: unsafe extern "win64" fn(
+        u64,
+        *mut u8,
+        usize,
+        *const u8,
+        usize,
+        *const usize,
+    ) -> i32 = unsafe { std::mem::transmute(resolve("ucrtbase", "__stdio_common_vsprintf")) };
+    let vsscanf: unsafe extern "win64" fn(
+        u64,
+        *const u8,
+        usize,
+        *const u8,
+        usize,
+        *const usize,
+    ) -> i32 = unsafe { std::mem::transmute(resolve("ucrtbase", "__stdio_common_vsscanf")) };
+    let vswscanf: unsafe extern "win64" fn(
+        u64,
+        *const u16,
+        usize,
+        *const u16,
+        usize,
+        *const usize,
+    ) -> i32 = unsafe { std::mem::transmute(resolve("ucrtbase", "__stdio_common_vswscanf")) };
+
+    unsafe {
+        // 1. %p round-trip via __stdio_common_vsnprintf_s and __stdio_common_vsprintf.
+        let original_ptr: usize = 0x0000_007F_CAFE_BABE;
+        let fmt_args = [original_ptr];
+        let mut pbuf = [0u8; 64];
+        let n_sn = vsnprintf_s(
+            0,
+            pbuf.as_mut_ptr(),
+            pbuf.len(),
+            usize::MAX,
+            b"%p\0".as_ptr(),
+            0,
+            fmt_args.as_ptr(),
+        );
+        assert_eq!(n_sn, 16);
+        assert_eq!(&pbuf[..16], b"0000007FCAFEBABE");
+        let mut scanned_ptr: usize = 0;
+        let out = [(&raw mut scanned_ptr) as usize];
+        assert_eq!(
+            vsscanf(
+                0,
+                pbuf.as_ptr(),
+                pbuf.len(),
+                b"%p\0".as_ptr(),
+                0,
+                out.as_ptr()
+            ),
+            1
+        );
+        assert_eq!(scanned_ptr, original_ptr);
+
+        let mut pbuf2 = [0u8; 64];
+        let n_sp = vsprintf(
+            0,
+            pbuf2.as_mut_ptr(),
+            pbuf2.len(),
+            b"%p\0".as_ptr(),
+            0,
+            fmt_args.as_ptr(),
+        );
+        assert_eq!(n_sp, 16);
+        scanned_ptr = 0;
+        assert_eq!(
+            vsscanf(
+                0,
+                pbuf2.as_ptr(),
+                usize::MAX,
+                b"%p\0".as_ptr(),
+                0,
+                out.as_ptr()
+            ),
+            1
+        );
+        assert_eq!(scanned_ptr, original_ptr);
+
+        // 2. %p with trailing delimiter (both standalone and multi-field).
+        let delimited = b"0000007FCAFEBABE,14532,0:tag\0";
+        scanned_ptr = 0;
+        assert_eq!(
+            vsscanf(
+                0,
+                delimited.as_ptr(),
+                usize::MAX,
+                b"%p\0".as_ptr(),
+                0,
+                out.as_ptr()
+            ),
+            1
+        );
+        assert_eq!(scanned_ptr, original_ptr);
+
+        scanned_ptr = 0;
+        let mut f1 = -1i32;
+        let mut f2 = -1i32;
+        let mut tag = [0xAAu8; 16];
+        let multi_args = [
+            (&raw mut scanned_ptr) as usize,
+            (&raw mut f1) as usize,
+            (&raw mut f2) as usize,
+            tag.as_mut_ptr() as usize,
+        ];
+        assert_eq!(
+            vsscanf(
+                0,
+                delimited.as_ptr(),
+                usize::MAX,
+                b"%p,%d,%d:%s\0".as_ptr(),
+                0,
+                multi_args.as_ptr()
+            ),
+            4
+        );
+        assert_eq!(scanned_ptr, original_ptr);
+        assert_eq!(f1, 14532);
+        assert_eq!(f2, 0);
+        assert_eq!(&tag[..4], b"tag\0");
+
+        // 3. Prefixes (0x/0X), mixed hex case, leading whitespace, "0", and "0x" edge cases.
+        for (input, expected) in [
+            (&b"   0x1234abCD\0"[..], 0x1234_ABCDusize),
+            (&b"\t0XdeadBEEF\0"[..], 0xDEAD_BEEFusize),
+            (&b"0\0"[..], 0usize),
+        ] {
+            scanned_ptr = 0x5555;
+            assert_eq!(
+                vsscanf(
+                    0,
+                    input.as_ptr(),
+                    usize::MAX,
+                    b"%p\0".as_ptr(),
+                    0,
+                    out.as_ptr()
+                ),
+                1
+            );
+            assert_eq!(scanned_ptr, expected);
+        }
+
+        // "0x" / "0xG" / "0X" without following hex digit must match 0 and leave 'x'/'X' unconsumed.
+        for (input, expected_ch) in [
+            (&b"0x\0"[..], b'x'),
+            (&b"0xG\0"[..], b'x'),
+            (&b"0X\0"[..], b'X'),
+        ] {
+            scanned_ptr = 0x9999;
+            let mut ch = 0u8;
+            let pair = [(&raw mut scanned_ptr) as usize, (&raw mut ch) as usize];
+            assert_eq!(
+                vsscanf(
+                    0,
+                    input.as_ptr(),
+                    usize::MAX,
+                    b"%p%c\0".as_ptr(),
+                    0,
+                    pair.as_ptr()
+                ),
+                2
+            );
+            assert_eq!(scanned_ptr, 0);
+            assert_eq!(ch, expected_ch);
+        }
+
+        // 4. >16 hex digits must not silently become 0; leading zeros still parse accurately.
+        scanned_ptr = 0;
+        assert_eq!(
+            vsscanf(
+                0,
+                b"10000000000000000\0".as_ptr(),
+                usize::MAX,
+                b"%p\0".as_ptr(),
+                0,
+                out.as_ptr()
+            ),
+            1
+        );
+        assert_eq!(scanned_ptr, usize::MAX);
+
+        scanned_ptr = 0;
+        assert_eq!(
+            vsscanf(
+                0,
+                b"0000000000000000ABCD\0".as_ptr(),
+                usize::MAX,
+                b"%p\0".as_ptr(),
+                0,
+                out.as_ptr()
+            ),
+            1
+        );
+        assert_eq!(scanned_ptr, 0xABCD);
+
+        // 5. Assignment suppression (%*p).
+        scanned_ptr = 0;
+        assert_eq!(
+            vsscanf(
+                0,
+                b"0xDEAD 0xBEEF\0".as_ptr(),
+                usize::MAX,
+                b"%*p %p\0".as_ptr(),
+                0,
+                out.as_ptr()
+            ),
+            1
+        );
+        assert_eq!(scanned_ptr, 0xBEEF);
+
+        // 6. Malformed non-hex / empty / signed pointer input returns 0 without clobbering.
+        let sentinel: usize = 0x1122_3344_5566_7788;
+        for bad in [&b"not_a_ptr\0"[..], &b"\0"[..], &b"-1\0"[..]] {
+            scanned_ptr = sentinel;
+            assert_eq!(
+                vsscanf(
+                    0,
+                    bad.as_ptr(),
+                    usize::MAX,
+                    b"%p\0".as_ptr(),
+                    0,
+                    out.as_ptr()
+                ),
+                0
+            );
+            assert_eq!(scanned_ptr, sentinel);
+        }
+
+        // 7. Wide __stdio_common_vswscanf with L"%p".
+        let w_input: Vec<u16> = "0000007FCAFEBABE,77\0".encode_utf16().collect();
+        let w_fmt: Vec<u16> = "%p,%d\0".encode_utf16().collect();
+        scanned_ptr = 0;
+        let mut w_num = 0i32;
+        let w_args = [(&raw mut scanned_ptr) as usize, (&raw mut w_num) as usize];
+        assert_eq!(
+            vswscanf(
+                0,
+                w_input.as_ptr(),
+                usize::MAX,
+                w_fmt.as_ptr(),
+                0,
+                w_args.as_ptr()
+            ),
+            2
+        );
+        assert_eq!(scanned_ptr, original_ptr);
+        assert_eq!(w_num, 77);
+
+        let w_prefixed: Vec<u16> = "  0X1234abcd\0".encode_utf16().collect();
+        let w_fmt_p: Vec<u16> = "%p\0".encode_utf16().collect();
+        scanned_ptr = 0;
+        assert_eq!(
+            vswscanf(
+                0,
+                w_prefixed.as_ptr(),
+                usize::MAX,
+                w_fmt_p.as_ptr(),
+                0,
+                out.as_ptr()
+            ),
+            1
+        );
+        assert_eq!(scanned_ptr, 0x1234_ABCD);
+
+        // 8. Field widths (%4x, %2x, %2p, %3s, %8p, %4d).
+        let mut hx1 = 0u32;
+        let mut hx2 = 0u32;
+        let hx_args = [(&raw mut hx1) as usize, (&raw mut hx2) as usize];
+        assert_eq!(
+            vsscanf(
+                0,
+                b"0x123456\0".as_ptr(),
+                usize::MAX,
+                b"%4x%x\0".as_ptr(),
+                0,
+                hx_args.as_ptr()
+            ),
+            2
+        );
+        assert_eq!(hx1, 0x12);
+        assert_eq!(hx2, 0x3456);
+
+        let mut hx0 = 99u32;
+        let mut leftover = 0u8;
+        let hx2_args = [(&raw mut hx0) as usize, (&raw mut leftover) as usize];
+        assert_eq!(
+            vsscanf(
+                0,
+                b"0x1234\0".as_ptr(),
+                usize::MAX,
+                b"%2x%c\0".as_ptr(),
+                0,
+                hx2_args.as_ptr()
+            ),
+            2
+        );
+        assert_eq!(hx0, 0);
+        assert_eq!(leftover, b'x');
+
+        scanned_ptr = 99;
+        leftover = 0;
+        let p2_args = [
+            (&raw mut scanned_ptr) as usize,
+            (&raw mut leftover) as usize,
+        ];
+        assert_eq!(
+            vsscanf(
+                0,
+                b"0x1234\0".as_ptr(),
+                usize::MAX,
+                b"%2p%c\0".as_ptr(),
+                0,
+                p2_args.as_ptr()
+            ),
+            2
+        );
+        assert_eq!(scanned_ptr, 0);
+        assert_eq!(leftover, b'x');
+
+        let mut s1 = [0xAAu8; 8];
+        let mut s2 = [0xAAu8; 8];
+        let s_args = [s1.as_mut_ptr() as usize, s2.as_mut_ptr() as usize];
+        assert_eq!(
+            vsscanf(
+                0,
+                b"abcdef\0".as_ptr(),
+                usize::MAX,
+                b"%3s%s\0".as_ptr(),
+                0,
+                s_args.as_ptr()
+            ),
+            2
+        );
+        assert_eq!(&s1[..4], b"abc\0");
+        assert_eq!(&s2[..4], b"def\0");
+
+        let mut p_hi: usize = 0;
+        let mut p_lo: usize = 0;
+        let wp_args = [(&raw mut p_hi) as usize, (&raw mut p_lo) as usize];
+        assert_eq!(
+            vsscanf(
+                0,
+                b"0011223344556677\0".as_ptr(),
+                usize::MAX,
+                b"%8p%8p\0".as_ptr(),
+                0,
+                wp_args.as_ptr()
+            ),
+            2
+        );
+        assert_eq!(p_hi, 0x0011_2233);
+        assert_eq!(p_lo, 0x4455_6677);
+
+        let mut d1 = 0i32;
+        let mut d2 = 0i32;
+        let d_args = [(&raw mut d1) as usize, (&raw mut d2) as usize];
+        assert_eq!(
+            vsscanf(
+                0,
+                b"-12345\0".as_ptr(),
+                usize::MAX,
+                b"%4d%d\0".as_ptr(),
+                0,
+                d_args.as_ptr()
+            ),
+            2
+        );
+        assert_eq!(d1, -123);
+        assert_eq!(d2, 45);
+
+        // 9. Length modifiers: I64, I32, I, ll, l, h, hh, z, t, j.
+        let mut v_i64 = 0i64;
+        let mut v_u64 = 0u64;
+        let mut v_x64 = 0u64;
+        let mut v_i32_slot = 0xDEAD_BEEF_0000_0000u64;
+        let mut v_l_slot = 0xCAFE_BABE_0000_0000u64;
+        let mut v_ip = 0u64;
+        let mut v_z = 0u64;
+        let mut v_t = 0i64;
+        let mut v_j = 0u64;
+        let mut v_h_slot = 0xAABB_0000u32;
+        let mut v_hh_slot = 0xCCDD_EE00u32;
+        let lm_args = [
+            (&raw mut v_i64) as usize,
+            (&raw mut v_u64) as usize,
+            (&raw mut v_x64) as usize,
+            (&raw mut v_i32_slot) as usize,
+            (&raw mut v_l_slot) as usize,
+            (&raw mut v_ip) as usize,
+            (&raw mut v_z) as usize,
+            (&raw mut v_t) as usize,
+            (&raw mut v_j) as usize,
+            (&raw mut v_h_slot) as usize,
+            (&raw mut v_hh_slot) as usize,
+        ];
+        assert_eq!(
+            vsscanf(
+                0,
+                b"-9223372036854775808 18446744073709551615 0x123456789ABCDEF0 42 77 123456789012 9876543210 -5555555555 0xFEDCBA9876543210 513 255\0".as_ptr(),
+                usize::MAX,
+                b"%I64d %llu %I64x %I32u %lu %Iu %zu %td %jx %hu %hhu\0".as_ptr(),
+                0,
+                lm_args.as_ptr()
+            ),
+            11
+        );
+        assert_eq!(v_i64, i64::MIN);
+        assert_eq!(v_u64, u64::MAX);
+        assert_eq!(v_x64, 0x1234_5678_9ABC_DEF0);
+        // Verify 32-bit, 16-bit, and 8-bit writes do not overwrite upper sentinel bytes.
+        assert_eq!(v_i32_slot, 0xDEAD_BEEF_0000_002A);
+        assert_eq!(v_l_slot, 0xCAFE_BABE_0000_004D);
+        assert_eq!(v_ip, 123_456_789_012);
+        assert_eq!(v_z, 9_876_543_210);
+        assert_eq!(v_t, -5_555_555_555);
+        assert_eq!(v_j, 0xFEDC_BA98_7654_3210);
+        assert_eq!(v_h_slot, 0xAABB_0201);
+        assert_eq!(v_hh_slot, 0xCCDD_EEFF);
+
+        // 10. %o (octal) and %c (preserves leading whitespace, no NUL terminator, exact count).
+        let mut oct1 = 0u32;
+        let mut oct2 = 0u16;
+        let mut oct3 = 0u32;
+        let oct_args = [
+            (&raw mut oct1) as usize,
+            (&raw mut oct2) as usize,
+            (&raw mut oct3) as usize,
+        ];
+        assert_eq!(
+            vsscanf(
+                0,
+                b"0755 10 -1\0".as_ptr(),
+                usize::MAX,
+                b"%o %ho %o\0".as_ptr(),
+                0,
+                oct_args.as_ptr()
+            ),
+            3
+        );
+        assert_eq!(oct1, 0o755);
+        assert_eq!(oct2, 0o10);
+        assert_eq!(oct3, u32::MAX);
+
+        let mut c0 = 0u8;
+        let mut c4 = [0x5Au8; 5];
+        let c_args = [(&raw mut c0) as usize, c4.as_mut_ptr() as usize];
+        assert_eq!(
+            vsscanf(
+                0,
+                b" abcd\0".as_ptr(),
+                usize::MAX,
+                b"%c%4c\0".as_ptr(),
+                0,
+                c_args.as_ptr()
+            ),
+            2
+        );
+        assert_eq!(c0, b' ');
+        assert_eq!(&c4, b"abcdZ");
+
+        let mut c3 = [0x77u8; 3];
+        let c3_args = [c3.as_mut_ptr() as usize];
+        assert_eq!(
+            vsscanf(
+                0,
+                b"ab\0".as_ptr(),
+                usize::MAX,
+                b"%3c\0".as_ptr(),
+                0,
+                c3_args.as_ptr()
+            ),
+            0
+        );
+        assert_eq!(c3, [0x77u8; 3]);
+
+        // 11. %i, %x, %X "0x" prefix without digits and integer overflow clamping.
+        for (input, fmt, expected_ch) in [
+            (&b"0x\0"[..], &b"%i%c\0"[..], b'x'),
+            (&b"0xG\0"[..], &b"%x%c\0"[..], b'x'),
+            (&b"0X\0"[..], &b"%X%c\0"[..], b'X'),
+        ] {
+            let mut val = 99u32;
+            let mut ch = 0u8;
+            let pair = [(&raw mut val) as usize, (&raw mut ch) as usize];
+            assert_eq!(
+                vsscanf(
+                    0,
+                    input.as_ptr(),
+                    usize::MAX,
+                    fmt.as_ptr(),
+                    0,
+                    pair.as_ptr()
+                ),
+                2
+            );
+            assert_eq!(val, 0);
+            assert_eq!(ch, expected_ch);
+        }
+
+        let mut ov_u = 0u64;
+        let mut ov_neg = 0i64;
+        let mut ov_pos = 0i64;
+        let ov_args = [
+            (&raw mut ov_u) as usize,
+            (&raw mut ov_neg) as usize,
+            (&raw mut ov_pos) as usize,
+        ];
+        assert_eq!(
+            vsscanf(
+                0,
+                b"0x10000000000000000 -99999999999999999999 99999999999999999999\0".as_ptr(),
+                usize::MAX,
+                b"%llx %lld %lld\0".as_ptr(),
+                0,
+                ov_args.as_ptr()
+            ),
+            3
+        );
+        assert_eq!(ov_u, u64::MAX);
+        assert_eq!(ov_neg, i64::MIN);
+        assert_eq!(ov_pos, i64::MAX);
+
+        // 12. Wide/narrow %c/%s/%C/%S destination semantics per UCRT rules.
+        // vswscanf default: %c and %s write UTF-16 (`u16`) with wide NUL only for %s.
+        let w_cs_in: Vec<u16> = "ab wide\0".encode_utf16().collect();
+        let w_cs_fmt: Vec<u16> = "%2c %s\0".encode_utf16().collect();
+        let mut wc2 = [0xBEEFu16; 3];
+        let mut ws = [0xDEADu16; 8];
+        let wcs_args = [wc2.as_mut_ptr() as usize, ws.as_mut_ptr() as usize];
+        assert_eq!(
+            vswscanf(
+                0,
+                w_cs_in.as_ptr(),
+                usize::MAX,
+                w_cs_fmt.as_ptr(),
+                0,
+                wcs_args.as_ptr()
+            ),
+            2
+        );
+        assert_eq!(wc2, [b'a' as u16, b'b' as u16, 0xBEEF]);
+        assert_eq!(
+            &ws[..5],
+            &[b'w' as u16, b'i' as u16, b'd' as u16, b'e' as u16, 0]
+        );
+        assert_eq!(ws[5], 0xDEAD);
+
+        // vsscanf with %lc and %ls writes UTF-16 (`u16`).
+        let mut n_wc = [0xBEEFu16; 2];
+        let mut n_ws = [0xDEADu16; 8];
+        let n_lcs_args = [n_wc.as_mut_ptr() as usize, n_ws.as_mut_ptr() as usize];
+        assert_eq!(
+            vsscanf(
+                0,
+                b"X hi\0".as_ptr(),
+                usize::MAX,
+                b"%lc %ls\0".as_ptr(),
+                0,
+                n_lcs_args.as_ptr()
+            ),
+            2
+        );
+        assert_eq!(n_wc, [b'X' as u16, 0xBEEF]);
+        assert_eq!(&n_ws[..3], &[b'h' as u16, b'i' as u16, 0]);
+        assert_eq!(n_ws[3], 0xDEAD);
+
+        // vswscanf with %hc and %hs writes narrow bytes (`u8`).
+        let w_hcs_in: Vec<u16> = "Z ok\0".encode_utf16().collect();
+        let w_hcs_fmt: Vec<u16> = "%hc %hs\0".encode_utf16().collect();
+        let mut w_nc = [0xAAu8; 2];
+        let mut w_ns = [0xBBu8; 8];
+        let w_hcs_args = [w_nc.as_mut_ptr() as usize, w_ns.as_mut_ptr() as usize];
+        assert_eq!(
+            vswscanf(
+                0,
+                w_hcs_in.as_ptr(),
+                usize::MAX,
+                w_hcs_fmt.as_ptr(),
+                0,
+                w_hcs_args.as_ptr()
+            ),
+            2
+        );
+        assert_eq!(w_nc, [b'Z', 0xAA]);
+        assert_eq!(&w_ns[..3], b"ok\0");
+        assert_eq!(w_ns[3], 0xBB);
+
+        // %C / %S invert default width.
+        let mut inv_wc = [0xBEEFu16; 2];
+        let mut inv_ws = [0xDEADu16; 4];
+        let inv_n_args = [inv_wc.as_mut_ptr() as usize, inv_ws.as_mut_ptr() as usize];
+        assert_eq!(
+            vsscanf(
+                0,
+                b"Q ok\0".as_ptr(),
+                usize::MAX,
+                b"%C %S\0".as_ptr(),
+                0,
+                inv_n_args.as_ptr()
+            ),
+            2
+        );
+        assert_eq!(inv_wc, [b'Q' as u16, 0xBEEF]);
+        assert_eq!(&inv_ws[..3], &[b'o' as u16, b'k' as u16, 0]);
+
+        let w_inv_in: Vec<u16> = "R no\0".encode_utf16().collect();
+        let w_inv_fmt: Vec<u16> = "%C %S\0".encode_utf16().collect();
+        let mut inv_nc = [0xCCu8; 2];
+        let mut inv_ns = [0xDDu8; 4];
+        let inv_w_args = [inv_nc.as_mut_ptr() as usize, inv_ns.as_mut_ptr() as usize];
+        assert_eq!(
+            vswscanf(
+                0,
+                w_inv_in.as_ptr(),
+                usize::MAX,
+                w_inv_fmt.as_ptr(),
+                0,
+                inv_w_args.as_ptr()
+            ),
+            2
+        );
+        assert_eq!(inv_nc, [b'R', 0xCC]);
+        assert_eq!(&inv_ns[..3], b"no\0");
+
+        // Non-ASCII UTF-8 / UTF-16 boundary safety with field widths.
+        let mut utf8_trunc = [0xEEu8; 8];
+        let utf8_args = [utf8_trunc.as_mut_ptr() as usize];
+        assert_eq!(
+            vsscanf(
+                0,
+                "caf\u{00E9}\0".as_ptr(),
+                usize::MAX,
+                b"%4s\0".as_ptr(),
+                0,
+                utf8_args.as_ptr()
+            ),
+            1
+        );
+        assert_eq!(&utf8_trunc[..4], b"caf\0");
+
+        let w_utf16_in: Vec<u16> = "caf\u{00E9}\0".encode_utf16().collect();
+        let w_utf16_fmt: Vec<u16> = "%4s\0".encode_utf16().collect();
+        let mut utf16_out = [0x9999u16; 8];
+        let utf16_args = [utf16_out.as_mut_ptr() as usize];
+        assert_eq!(
+            vswscanf(
+                0,
+                w_utf16_in.as_ptr(),
+                usize::MAX,
+                w_utf16_fmt.as_ptr(),
+                0,
+                utf16_args.as_ptr()
+            ),
+            1
+        );
+        assert_eq!(
+            &utf16_out[..5],
+            &[b'c' as u16, b'a' as u16, b'f' as u16, 0x00E9, 0]
+        );
+    }
+}
