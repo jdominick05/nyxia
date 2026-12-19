@@ -435,7 +435,7 @@ impl Drop for SessionHostShutdownGuard {
 }
 
 #[cfg(target_arch = "x86_64")]
-fn fault_exception_name(code: u32) -> &'static str {
+pub(crate) fn fault_exception_name(code: u32) -> &'static str {
     match code {
         nyxia_hle::EXCEPTION_ACCESS_VIOLATION => "EXCEPTION_ACCESS_VIOLATION",
         nyxia_hle::EXCEPTION_ILLEGAL_INSTRUCTION => "EXCEPTION_ILLEGAL_INSTRUCTION",
@@ -446,6 +446,11 @@ fn fault_exception_name(code: u32) -> &'static str {
         nyxia_hle::EXCEPTION_SINGLE_STEP => "EXCEPTION_SINGLE_STEP",
         _ => "UNKNOWN_EXCEPTION",
     }
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+pub(crate) fn fault_exception_name(_code: u32) -> &'static str {
+    "UNKNOWN_EXCEPTION"
 }
 
 /// Structured facts collected alongside the human-readable boot-probe report.
@@ -1402,7 +1407,7 @@ pub(crate) fn format_launch_plan(plan: &LaunchPlan) -> String {
     out
 }
 
-fn collect_vfs_files_sorted(vfs: &dyn TitleVfs) -> Result<Vec<String>> {
+pub(crate) fn collect_vfs_files_sorted(vfs: &dyn TitleVfs) -> Result<Vec<String>> {
     let mut files = Vec::new();
     let mut stack = vec![String::new()];
     while let Some(dir) = stack.pop() {
@@ -1448,7 +1453,7 @@ fn read_vfs_text(vfs: &dyn TitleVfs, path: &str) -> Result<String> {
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
-fn resolve_entry_executable(
+pub(crate) fn resolve_entry_executable(
     vfs: &dyn TitleVfs,
     all_files: &[String],
     entry_override: Option<&str>,
@@ -1605,7 +1610,7 @@ fn extract_xml_attr(attrs: &str, target_name: &str) -> Option<String> {
     None
 }
 
-fn parent_dir(path: &str) -> &str {
+pub(crate) fn parent_dir(path: &str) -> &str {
     path.rsplit_once('/').map(|(dir, _)| dir).unwrap_or("")
 }
 
@@ -1623,7 +1628,7 @@ fn join_relative_vfs_path(base_dir: &str, rel: &str) -> String {
     }
 }
 
-fn collect_search_dirs(entry_path: &str) -> Vec<String> {
+pub(crate) fn collect_search_dirs(entry_path: &str) -> Vec<String> {
     let entry_dir = parent_dir(entry_path);
     if entry_dir.is_empty() {
         Vec::new()

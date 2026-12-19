@@ -45,18 +45,18 @@ use nyxia_d3d12::types::{
 };
 use nyxia_d3d12::{
     D3D12RuntimeContext, EventSignalerCallback, FrameSink, GuestAllocationOutcome,
-    GuestResourceAllocator, GuestVirtualAllocation, VirtualAllocationQueryCallback,
+    GuestResourceAllocator, GuestVirtualAllocation, SessionHostGpu, VirtualAllocationQueryCallback,
     d3d12_export_table,
 };
 use nyxia_d3d12::{allocator::ID3D12CommandAllocatorVtbl, cmdlist::ID3D12GraphicsCommandListVtbl};
 use nyxia_hle::pe::{
-    IMAGE_DIRECTORY_ENTRY_IAT, IMAGE_DIRECTORY_ENTRY_IMPORT, IMAGE_FILE_MACHINE_AMD64,
-    IMAGE_NT_OPTIONAL_HDR64_MAGIC, IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ, IMAGE_SCN_MEM_WRITE,
-    ImportSymbol, PeImage,
+    IMAGE_DIRECTORY_ENTRY_BASERELOC, IMAGE_DIRECTORY_ENTRY_IAT, IMAGE_DIRECTORY_ENTRY_IMPORT,
+    IMAGE_FILE_MACHINE_AMD64, IMAGE_NT_OPTIONAL_HDR64_MAGIC, IMAGE_SCN_MEM_EXECUTE,
+    IMAGE_SCN_MEM_READ, IMAGE_SCN_MEM_WRITE, ImportSymbol, PeImage,
 };
 use nyxia_hle::{
-    ExportRegistry, KernelContext, XMemTitleHookAllocOutcome, register_kernel_exports,
-    xmem_alloc_through_title_hooks, xmem_free_guest,
+    ExportRegistry, GuestEntryOutcome, KernelContext, LoadOptions, XMemTitleHookAllocOutcome,
+    lookup_module_base_for_pc, xmem_alloc_through_title_hooks, xmem_free_guest,
 };
 use nyxia_os::{
     AudioPlaybackStream, HostClock, HostMemory, RingBufferAudio, VirtualInput, default_clock,
@@ -171,6 +171,7 @@ pub struct LaunchSession {
     pub bench_settings: Option<Arc<Mutex<BenchSessionSettings>>>,
     pub bench_paused: Option<Arc<AtomicBool>>,
     pub audio_muted: Arc<AtomicBool>,
+    session_host: Arc<Mutex<Option<Arc<SessionHostGpu>>>>,
     audio_stream: Option<AudioPlaybackStream>,
     join_handle: Option<JoinHandle<()>>,
 }
@@ -243,6 +244,7 @@ impl LaunchSession {
             bench_settings: None,
             bench_paused: None,
             audio_muted: Arc::new(AtomicBool::new(false)),
+            session_host: Arc::new(Mutex::new(None)),
             audio_stream: None,
             join_handle: Some(handle),
         }
@@ -311,6 +313,7 @@ impl LaunchSession {
             bench_settings: Some(settings),
             bench_paused: Some(pause_flag),
             audio_muted,
+            session_host: Arc::new(Mutex::new(None)),
             audio_stream,
             join_handle: Some(handle),
         }
@@ -380,6 +383,7 @@ impl LaunchSession {
         let state = Arc::new(Mutex::new(RuntimeState::Starting));
         let val_errs = Arc::new(AtomicUsize::new(0));
         let frame_cap = Arc::new(AtomicU8::new(frame_cap_to_u8(frame_cap_mode)));
+        let session_host = Arc::new(Mutex::new(None));
 
         let sink_bg = Arc::clone(&frame_sink);
         let input_bg = Arc::clone(&input_target);
@@ -387,13 +391,24 @@ impl LaunchSession {
         let state_bg = Arc::clone(&state);
         let val_bg = Arc::clone(&val_errs);
         let cap_bg = Arc::clone(&frame_cap);
+        let session_host_bg = Arc::clone(&session_host);
 
         let handle = std::thread::Builder::new()
             .name("nyxia-guest-runtime".to_string())
+            .stack_size(8 * 1024 * 1024)
             .spawn(move || {
+                ensure_guest_stack_guarantee();
                 run_session_thread(
-                    title_path, device, validation, sink_bg, input_bg, logs_bg, state_bg, val_bg,
+                    title_path,
+                    device,
+                    validation,
+                    sink_bg,
+                    input_bg,
+                    logs_bg,
+                    state_bg,
+                    val_bg,
                     cap_bg,
+                    session_host_bg,
                 );
             })
             .expect("spawn guest runtime thread");
@@ -410,6 +425,7 @@ impl LaunchSession {
             bench_settings: None,
             bench_paused: None,
             audio_muted: Arc::new(AtomicBool::new(false)),
+            session_host,
             audio_stream: None,
             join_handle: Some(handle),
         }
@@ -417,13 +433,22 @@ impl LaunchSession {
 
     /// Request a clean cooperative guest exit without blocking the UI thread.
     ///
-    /// Spawns a lightweight reaper thread to join the guest runtime thread once it observes
-    /// `FrameSink::is_stop_requested()`.
+    /// Immediately revokes any active [`SessionHostGpu`] without waiting on the GPU
+    /// (`shutdown_quiesce(false)`), then spawns a lightweight reaper thread to drop
+    /// host audio and join the guest runtime thread once it exits.
     pub fn stop(&mut self) {
         self.frame_sink.request_stop();
         self.audio_muted.store(true, Ordering::Release);
         if let Some(stream) = &self.audio_stream {
             stream.request_stop();
+        }
+        let session_host = self
+            .session_host
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        if let Some(host) = session_host {
+            host.shutdown_quiesce(false);
         }
         let audio_stream = self.audio_stream.take();
         let join_handle = self.join_handle.take();
@@ -550,6 +575,46 @@ impl Drop for TempDir {
     }
 }
 
+struct SessionHostShutdownGuard {
+    host: Option<Arc<SessionHostGpu>>,
+    slot: Arc<Mutex<Option<Arc<SessionHostGpu>>>>,
+    quiesce: bool,
+}
+
+impl SessionHostShutdownGuard {
+    fn shutdown_now(&mut self, quiesce: bool) {
+        if let Some(host) = self.host.take() {
+            host.shutdown_quiesce(quiesce);
+            let mut slot = self.slot.lock().unwrap_or_else(|p| p.into_inner());
+            if slot.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &host)) {
+                *slot = None;
+            }
+        }
+    }
+}
+
+impl Drop for SessionHostShutdownGuard {
+    fn drop(&mut self) {
+        self.shutdown_now(self.quiesce);
+    }
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn ensure_guest_stack_guarantee() {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetThreadStackGuarantee(stack_size_in_bytes: *mut u32) -> i32;
+    }
+    let mut guarantee: u32 = 20_480;
+    // SAFETY: `guarantee` is a valid mutable `u32` out-parameter reserving stack headroom for VEH handling.
+    unsafe {
+        let _ = SetThreadStackGuarantee(&mut guarantee);
+    }
+}
+
+#[cfg(not(all(windows, target_arch = "x86_64")))]
+fn ensure_guest_stack_guarantee() {}
+
 /// Run the built-in clean-room D3D12 + GFX10.3 homebrew demo headlessly for CLI / CI.
 pub fn run_homebrew_demo_cli(
     device: Option<usize>,
@@ -571,11 +636,23 @@ pub fn run_homebrew_demo_cli(
     let val_bg = Arc::clone(&val_errs);
 
     let cap = Arc::new(AtomicU8::new(frame_cap_to_u8(FrameCapMode::Uncapped)));
+    let session_host = Arc::new(Mutex::new(None));
     let handle = std::thread::Builder::new()
         .name("nyxia-homebrew-cli".to_string())
+        .stack_size(8 * 1024 * 1024)
         .spawn(move || {
+            ensure_guest_stack_guarantee();
             run_session_thread(
-                None, device, validation, sink_bg, input_bg, logs_bg, state_bg, val_bg, cap,
+                None,
+                device,
+                validation,
+                sink_bg,
+                input_bg,
+                logs_bg,
+                state_bg,
+                val_bg,
+                cap,
+                session_host,
             );
         })
         .context("spawn headless homebrew thread")?;
@@ -647,17 +724,78 @@ fn run_session_thread(
     state: Arc<Mutex<RuntimeState>>,
     val_errs: Arc<AtomicUsize>,
     frame_cap: Arc<AtomicU8>,
+    session_host_slot: Arc<Mutex<Option<Arc<SessionHostGpu>>>>,
 ) {
+    run_session_thread_with_init(
+        title_path,
+        move || {
+            let vk_ctx = GantryContext::new(validation, device, None)
+                .map_err(|e| anyhow!("Vulkan 1.3 initialization failed: {e}"))?;
+            let host: Arc<dyn HostGpu> = Arc::new(
+                VkHost::new(vk_ctx).map_err(|e| anyhow!("Gantry VkHost creation failed: {e}"))?,
+            );
+            Ok(host)
+        },
+        frame_sink,
+        input_target,
+        logs,
+        state,
+        val_errs,
+        frame_cap,
+        session_host_slot,
+    );
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn run_session_with_host(
+    title_path: Option<PathBuf>,
+    raw_host: Arc<dyn HostGpu>,
+    frame_sink: Arc<FrameSink>,
+    input_target: Arc<Mutex<Option<Arc<VirtualInput>>>>,
+    logs: Arc<Mutex<Vec<String>>>,
+    state: Arc<Mutex<RuntimeState>>,
+    val_errs: Arc<AtomicUsize>,
+    frame_cap: Arc<AtomicU8>,
+    session_host_slot: Arc<Mutex<Option<Arc<SessionHostGpu>>>>,
+) {
+    run_session_thread_with_init(
+        title_path,
+        move || Ok(raw_host),
+        frame_sink,
+        input_target,
+        logs,
+        state,
+        val_errs,
+        frame_cap,
+        session_host_slot,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_session_thread_with_init<F>(
+    title_path: Option<PathBuf>,
+    init_host: F,
+    frame_sink: Arc<FrameSink>,
+    input_target: Arc<Mutex<Option<Arc<VirtualInput>>>>,
+    logs: Arc<Mutex<Vec<String>>>,
+    state: Arc<Mutex<RuntimeState>>,
+    val_errs: Arc<AtomicUsize>,
+    frame_cap: Arc<AtomicU8>,
+    session_host_slot: Arc<Mutex<Option<Arc<SessionHostGpu>>>>,
+) where
+    F: FnOnce() -> Result<Arc<dyn HostGpu>>,
+{
     let baseline = validation_errors();
     let res = run_session_inner(
         title_path,
-        device,
-        validation,
+        init_host,
         &frame_sink,
         &input_target,
         &logs,
         &state,
         &frame_cap,
+        &session_host_slot,
     );
     let errs = validation_errors().saturating_sub(baseline);
     val_errs.store(errs, Ordering::Release);
@@ -681,16 +819,19 @@ fn run_session_thread(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_session_inner(
+fn run_session_inner<F>(
     title_path: Option<PathBuf>,
-    device: Option<usize>,
-    validation: bool,
+    init_host: F,
     frame_sink: &Arc<FrameSink>,
     input_target: &Mutex<Option<Arc<VirtualInput>>>,
     logs: &Arc<Mutex<Vec<String>>>,
     state: &Arc<Mutex<RuntimeState>>,
     frame_cap: &Arc<AtomicU8>,
-) -> Result<()> {
+    session_host_slot: &Arc<Mutex<Option<Arc<SessionHostGpu>>>>,
+) -> Result<()>
+where
+    F: FnOnce() -> Result<Arc<dyn HostGpu>>,
+{
     let is_homebrew = title_path.is_none();
     let _temp_guard: Option<TempDir>;
     let vfs: Arc<LayeredVfs> = if let Some(path) = title_path {
@@ -724,18 +865,16 @@ fn run_session_inner(
     let exe_bytes = read_vfs_all(&*vfs, &exe_vfs_path)
         .with_context(|| format!("read {exe_vfs_path} from VFS"))?;
 
-    let mut registry = ExportRegistry::new();
-    register_kernel_exports(&mut registry);
-    for &(module, symbol, addr) in d3d12_export_table() {
-        registry.register_fn(module, symbol, addr);
-    }
+    let registry = crate::boot_cli::build_full_hle_registry();
 
-    // Check PE32+ imports before loading so unsupported retail titles get rich diagnostics.
-    if let Some(diag) = inspect_unresolved_imports(&exe_vfs_path, &exe_bytes, &registry, &*vfs)? {
+    // Check full PE32+ load plan before initializing Vulkan so unsupported retail titles get rich diagnostics.
+    if let Some(diag) =
+        inspect_unresolved_imports(&exe_vfs_path, &exe_bytes, &registry, &*vfs, logs)?
+    {
         push_log(
             logs,
             format!(
-                "PE32+ diagnostics: {} unresolved import(s) across {} DLL(s)",
+                "PE32+ diagnostics: {} unresolved eager import(s) across {} DLL(s)",
                 diag.unresolved.len(),
                 diag.imported_dlls.len()
             ),
@@ -744,12 +883,19 @@ fn run_session_inner(
         return Ok(());
     }
 
-    push_log(logs, "Initializing Gantry VkHost (Vulkan 1.3)...");
-    let vk_ctx = GantryContext::new(validation, device, None)
-        .map_err(|e| anyhow!("Vulkan 1.3 initialization failed: {e}"))?;
-    let host: Arc<dyn HostGpu> =
-        Arc::new(VkHost::new(vk_ctx).map_err(|e| anyhow!("Gantry VkHost creation failed: {e}"))?);
-    let adapter_name = host.adapter_info().name.clone();
+    nyxia_d3d12::set_com_vtable_slot_wrapper(nyxia_hle::tls_bridge::wrap_host_thunk);
+
+    push_log(logs, "Initializing GPU host...");
+    let raw_host = init_host()?;
+    let session_host = Arc::new(SessionHostGpu::new(raw_host));
+    *session_host_slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(Arc::clone(&session_host));
+    let mut session_host_guard = SessionHostShutdownGuard {
+        host: Some(Arc::clone(&session_host)),
+        slot: Arc::clone(session_host_slot),
+        quiesce: true,
+    };
+
+    let adapter_name = session_host.adapter_info().name.clone();
     push_log(logs, format!("GPU adapter ready: {adapter_name}"));
     *state.lock().unwrap_or_else(|p| p.into_inner()) = RuntimeState::Running { adapter_name };
 
@@ -770,6 +916,13 @@ fn run_session_inner(
             guest_paced_sleep as *const () as usize,
         );
     }
+    let entry_dir = crate::boot_cli::parent_dir(&exe_vfs_path);
+    if !entry_dir.is_empty() {
+        kernel
+            .modules()
+            .add_search_dir(entry_dir)
+            .map_err(|e| anyhow!("add module search dir '{entry_dir}': {e}"))?;
+    }
     PACED_CLOCK.with(|slot| {
         *slot.borrow_mut() = Some((Arc::clone(&clock), Arc::clone(frame_cap), clock.now_nanos()));
     });
@@ -788,7 +941,7 @@ fn run_session_inner(
     });
 
     let d3d_ctx = build_d3d12_runtime_context(
-        Arc::clone(&host),
+        Arc::clone(&session_host) as Arc<dyn HostGpu>,
         Arc::clone(frame_sink),
         Some(event_signaler),
         &kernel,
@@ -797,16 +950,112 @@ fn run_session_inner(
     let _kernel_guard = KernelContext::enter(&kernel);
     let _d3d_guard = d3d_ctx.enter();
 
-    // SAFETY: Guest PE32+ image is validated and bound to active KernelContext + D3D12RuntimeContext.
-    let loaded = unsafe { kernel.load_module(&exe_vfs_path, None) }
-        .with_context(|| format!("load PE32+ executable {exe_vfs_path}"))?;
-    push_log(logs, "Executing native Win64 guest entry point...");
-    // SAFETY: Entry point is a valid Win64 function inside the loaded PE32+ image.
-    let exit_code =
-        unsafe { loaded.call_entry_u64(0) }.with_context(|| format!("execute {exe_vfs_path}"))?;
-    push_log(logs, format!("Guest returned exit code {exit_code}"));
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    let guest_exception_dispatch = nyxia_hle::HostExceptionDispatchGuard::install();
 
-    Ok(())
+    let _tls_guard = kernel
+        .modules()
+        .enter_guest_static_tls()
+        .with_context(|| format!("enter guest static TLS for '{exe_vfs_path}'"))?;
+
+    let load_opts = LoadOptions {
+        resolve_delay_imports: true,
+        ..LoadOptions::default()
+    };
+    // SAFETY: Guest PE32+ image is validated and bound to active KernelContext, D3D12RuntimeContext,
+    // static TLS guard, and (on Windows x86-64) HostExceptionDispatchGuard.
+    let loaded = match unsafe { kernel.load_module(&exe_vfs_path, Some(load_opts)) } {
+        Ok(img) => img,
+        Err(e) => {
+            // SAFETY: This thread owns module lifecycle; clean up any partially loaded modules.
+            unsafe { kernel.unload_modules() };
+            return Err(e).with_context(|| format!("load PE32+ executable {exe_vfs_path}"));
+        }
+    };
+
+    if loaded.entry_point_rva() == 0 {
+        // SAFETY: This thread owns module lifecycle; no guest entry point will run.
+        unsafe { kernel.unload_modules() };
+        return Err(anyhow!(
+            "entry executable '{exe_vfs_path}' has no entry point (AddressOfEntryPoint == 0)"
+        ));
+    }
+
+    push_log(logs, "Executing native Win64 guest entry point...");
+    let entry_base = loaded.base() as u64;
+    // SAFETY: Entry point is a valid Win64 function inside the loaded PE32+ image;
+    // `call_entry_u64_catching_faults` installs the landing pad for `ExitProcess` and
+    // unhandled guest-fault recovery, passing `entry_base` in RCX per Win64 convention.
+    match unsafe { loaded.call_entry_u64_catching_faults(entry_base) } {
+        Ok(GuestEntryOutcome::Exited(code)) => {
+            // SAFETY: Guest entry returned cleanly on this thread; detach and unload
+            // all modules before `_tls_guard` drops.
+            unsafe { kernel.unload_modules() };
+            push_log(logs, format!("Guest returned exit code {code}"));
+            Ok(())
+        }
+        Ok(GuestEntryOutcome::Faulted {
+            exception_code,
+            rip,
+        }) => {
+            let fault_rva = lookup_module_base_for_pc(rip).map(|base| rip.saturating_sub(base));
+            let thread_summary = kernel.handles().try_thread_summary();
+            let has_live_threads = thread_summary.table_contended
+                || thread_summary.running > 0
+                || thread_summary.suspended > 0
+                || thread_summary.unknown > 0
+                || thread_summary.created > thread_summary.exited as u64;
+            let exc_name = crate::boot_cli::fault_exception_name(exception_code);
+            let fault_msg = match fault_rva {
+                Some(rva) => format!(
+                    "Guest faulted (exception=0x{exception_code:08X} [{exc_name}], rva=0x{rva:X})"
+                ),
+                None => format!("Guest faulted (exception=0x{exception_code:08X} [{exc_name}])"),
+            };
+            push_log(logs, fault_msg.clone());
+            push_log(
+                logs,
+                format!(
+                    "Thread summary: created={} running={} suspended={} exited={} table_contended={}",
+                    thread_summary.created,
+                    thread_summary.running,
+                    thread_summary.suspended,
+                    thread_summary.exited,
+                    thread_summary.table_contended,
+                ),
+            );
+            if has_live_threads {
+                session_host_guard.shutdown_now(false);
+                drop(_tls_guard);
+                std::mem::forget(_d3d_guard);
+                drop(_kernel_guard);
+                #[cfg(all(windows, target_arch = "x86_64"))]
+                std::mem::forget(guest_exception_dispatch);
+                std::mem::forget(loaded);
+                std::mem::forget(d3d_ctx);
+                std::mem::forget(kernel);
+            } else {
+                // Never invoke `DllMain(DLL_PROCESS_DETACH)` or TLS detach callbacks
+                // after an unhandled guest fault; unregister `.pdata` and unmap safely.
+                kernel.unload_without_detach();
+                drop(loaded);
+                drop(_tls_guard);
+                #[cfg(all(windows, target_arch = "x86_64"))]
+                drop(guest_exception_dispatch);
+                drop(_d3d_guard);
+                drop(_kernel_guard);
+                drop(d3d_ctx);
+                drop(kernel);
+                session_host_guard.shutdown_now(true);
+            }
+            Err(anyhow!("{fault_msg}"))
+        }
+        Err(e) => {
+            // SAFETY: This thread owns module lifecycle; clean up after invocation failure.
+            unsafe { kernel.unload_modules() };
+            Err(e).with_context(|| format!("execute {exe_vfs_path}"))
+        }
+    }
 }
 
 fn read_vfs_all(vfs: &dyn TitleVfs, path: &str) -> Result<Vec<u8>> {
@@ -826,52 +1075,8 @@ fn read_vfs_all(vfs: &dyn TitleVfs, path: &str) -> Result<Vec<u8>> {
 }
 
 fn resolve_guest_executable(vfs: &dyn TitleVfs) -> Result<String> {
-    if let Ok(cfg_bytes) = read_vfs_all(vfs, "MicrosoftGame.config")
-        && let Ok(cfg_text) = std::str::from_utf8(&cfg_bytes)
-        && let Some(exe) = parse_executable_from_config(cfg_text)
-    {
-        return Ok(exe);
-    }
-
-    for entry in vfs.read_dir("")? {
-        if entry.name.to_ascii_lowercase().ends_with(".exe") {
-            return Ok(entry.name);
-        }
-    }
-
-    Err(anyhow!("no guest .exe found in title root"))
-}
-
-fn parse_executable_from_config(xml: &str) -> Option<String> {
-    let lower = xml.to_ascii_lowercase();
-    let mut search_from = 0usize;
-    let tag_idx = loop {
-        let rel = lower[search_from..].find("<executable")?;
-        let idx = search_from + rel;
-        let after = lower.as_bytes().get(idx + "<executable".len()).copied();
-        if matches!(after, Some(b' ' | b'\t' | b'\r' | b'\n')) {
-            break idx;
-        }
-        search_from = idx + "<executable".len();
-    };
-    let rest = &xml[tag_idx..];
-    let end_idx = rest.find('>')?;
-    let tag = &rest[..end_idx];
-    let tag_lower = tag.to_ascii_lowercase();
-    let name_pos = tag_lower.find("name=")?;
-    let after_eq = &tag[name_pos + 5..].trim_start();
-    let quote = after_eq.chars().next()?;
-    if quote != '"' && quote != '\'' {
-        return None;
-    }
-    let inner = &after_eq[1..];
-    let close = inner.find(quote)?;
-    let val = inner[..close].trim();
-    if val.is_empty() {
-        None
-    } else {
-        Some(val.replace('\\', "/"))
-    }
+    let all_files = crate::boot_cli::collect_vfs_files_sorted(vfs)?;
+    crate::boot_cli::resolve_entry_executable(vfs, &all_files, None)
 }
 
 fn inspect_unresolved_imports(
@@ -879,41 +1084,57 @@ fn inspect_unresolved_imports(
     exe_bytes: &[u8],
     registry: &ExportRegistry,
     vfs: &dyn TitleVfs,
+    logs: &Mutex<Vec<String>>,
 ) -> Result<Option<PeImportDiagnostics>> {
+    let search_dirs = crate::boot_cli::collect_search_dirs(exe_path);
+    let plan = nyxia_hle::dry_run_load_plan_from_vfs(vfs, exe_path, registry, &search_dirs)?;
     let pe = PeImage::parse(exe_bytes)?;
     let sections = pe
         .sections
         .iter()
         .map(|s| (s.name.clone(), s.virtual_address, s.virtual_size))
         .collect();
+    let imported_dlls = pe
+        .imports
+        .iter()
+        .map(|module| {
+            let syms = module
+                .entries
+                .iter()
+                .map(|entry| match &entry.symbol {
+                    ImportSymbol::Name { name, .. } => name.clone(),
+                    ImportSymbol::Ordinal(ord) => format!("#{ord}"),
+                })
+                .collect();
+            (module.name.clone(), syms)
+        })
+        .collect();
 
-    let mut imported_dlls = Vec::new();
-    let mut unresolved = Vec::new();
-
-    let exe_dir = exe_path.rsplit_once('/').map(|(dir, _)| dir);
-
-    for module in &pe.imports {
-        let mut syms = Vec::new();
-        let has_vfs_dll = vfs.stat(&module.name).is_ok()
-            || exe_dir
-                .map(|dir| vfs.stat(&format!("{dir}/{}", module.name)).is_ok())
-                .unwrap_or(false);
-        for entry in &module.entries {
-            let sym_label = match &entry.symbol {
-                ImportSymbol::Name { name, .. } => name.clone(),
-                ImportSymbol::Ordinal(ord) => format!("#{ord}"),
-            };
-            syms.push(sym_label.clone());
-            if !has_vfs_dll && registry.resolve(&module.name, &entry.symbol).is_none() {
-                unresolved.push((module.name.clone(), sym_label));
-            }
-        }
-        imported_dlls.push((module.name.clone(), syms));
+    if plan.delay_missing_count > 0 {
+        push_log(
+            logs,
+            format!(
+                "Note: {} missing delay-load import(s) (non-fatal)",
+                plan.delay_missing_count
+            ),
+        );
     }
 
-    if unresolved.is_empty() {
+    if plan.is_ready() {
         Ok(None)
     } else {
+        let unresolved = plan
+            .missing_eager_imports
+            .into_iter()
+            .map(|(importer, dll, symbol)| {
+                let label = if importer == plan.entry_module_name {
+                    dll
+                } else {
+                    format!("{dll} (via {importer})")
+                };
+                (label, symbol)
+            })
+            .collect();
         Ok(Some(PeImportDiagnostics {
             executable_path: exe_path.to_string(),
             entry_point_rva: pe.optional.address_of_entry_point,
@@ -1371,6 +1592,13 @@ pub fn build_homebrew_guest_pe() -> Vec<u8> {
     push_align(&mut cursor, 8);
     let nyxs_rva = push_bytes(&mut rdata, &mut cursor, &nyxs);
     let nyxs_len = nyxs.len() as u32;
+    // Minimal 0-entry base relocation block so PeLoader allows relocation when ImageBase is occupied.
+    push_align(&mut cursor, 4);
+    let mut reloc_block = [0u8; 8];
+    reloc_block[0..4].copy_from_slice(&TEXT_RVA.to_le_bytes());
+    reloc_block[4..8].copy_from_slice(&8u32.to_le_bytes());
+    let reloc_rva = push_bytes(&mut rdata, &mut cursor, &reloc_block);
+    assert!(cursor <= 0x2000, ".rdata exceeded 0x2000 bytes");
     rdata.truncate(0x2000);
 
     // Build `.text` (Win64 ABI native x86-64)
@@ -1947,13 +2175,17 @@ pub fn build_homebrew_guest_pe() -> Vec<u8> {
     pe[opt + 56..opt + 60].copy_from_slice(&IMAGE_SIZE.to_le_bytes());
     pe[opt + 60..opt + 64].copy_from_slice(&HEADERS_RAW.to_le_bytes());
     pe[opt + 68..opt + 70].copy_from_slice(&3u16.to_le_bytes()); // Windows CUI
-    pe[opt + 70..opt + 72].copy_from_slice(&0x0160u16.to_le_bytes()); // NX_COMPAT | HIGH_ENTROPY_VA
+    pe[opt + 70..opt + 72].copy_from_slice(&0x0160u16.to_le_bytes()); // HIGH_ENTROPY_VA | DYNAMIC_BASE | NX_COMPAT
     pe[opt + 108..opt + 112].copy_from_slice(&16u32.to_le_bytes()); // NumberOfRvaAndSizes
 
     let dd = opt + 112;
     let imp_off = dd + IMAGE_DIRECTORY_ENTRY_IMPORT * 8;
     pe[imp_off..imp_off + 4].copy_from_slice(&RDATA_RVA.to_le_bytes());
     pe[imp_off + 4..imp_off + 8].copy_from_slice(&100u32.to_le_bytes());
+
+    let reloc_dir_off = dd + IMAGE_DIRECTORY_ENTRY_BASERELOC * 8;
+    pe[reloc_dir_off..reloc_dir_off + 4].copy_from_slice(&reloc_rva.to_le_bytes());
+    pe[reloc_dir_off + 4..reloc_dir_off + 8].copy_from_slice(&8u32.to_le_bytes());
 
     let iat_dir_off = dd + IMAGE_DIRECTORY_ENTRY_IAT * 8;
     pe[iat_dir_off..iat_dir_off + 4].copy_from_slice(&RDATA_RVA.to_le_bytes());
@@ -2048,11 +2280,13 @@ mod tests {
 
     #[test]
     fn parses_microsoft_game_config_executable() {
+        let tmp = TempDir::new("cfg-parse").unwrap();
         let xml = r#"<Game><ExecutableList><Executable Name="Game\MyTitle.exe"/></ExecutableList></Game>"#;
-        assert_eq!(
-            parse_executable_from_config(xml).as_deref(),
-            Some("Game/MyTitle.exe")
-        );
+        fs::create_dir_all(tmp.path().join("Game")).unwrap();
+        fs::write(tmp.path().join("MicrosoftGame.config"), xml).unwrap();
+        fs::write(tmp.path().join("Game").join("MyTitle.exe"), b"MZ").unwrap();
+        let vfs = LooseDirVfs::open(tmp.path()).unwrap();
+        assert_eq!(resolve_guest_executable(&vfs).unwrap(), "Game/MyTitle.exe");
     }
 
     #[test]
@@ -2152,6 +2386,10 @@ mod tests {
         let frame = sink.latest_frame().expect("frame 0");
         assert_eq!(frame.width, DEMO_WIDTH);
         assert_eq!(frame.height, DEMO_HEIGHT);
+        drop(loaded);
+        // SAFETY: Guest entry returned cleanly on this thread; unmap so subsequent tests
+        // in the same process can reuse the synthetic homebrew ImageBase.
+        unsafe { kernel.unload_modules() };
     }
 
     // -----------------------------------------------------------------------
@@ -2537,5 +2775,924 @@ mod tests {
         assert_eq!(allocs_final, allocs_after);
         assert_eq!(frees_final, frees_after);
         app_test_reset(0);
+    }
+
+    // -----------------------------------------------------------------------
+    // GUI LaunchSession parity tests (zero GPU, clean-room synthetic fixtures)
+    // -----------------------------------------------------------------------
+
+    struct CountingMockHost {
+        inner: gantry_host_api::mock::MockHost,
+        wait_idle_calls: Arc<AtomicUsize>,
+        dropped: Arc<AtomicBool>,
+    }
+
+    impl CountingMockHost {
+        fn create() -> (Arc<dyn HostGpu>, Arc<AtomicUsize>, Arc<AtomicBool>) {
+            let wait_idle_calls = Arc::new(AtomicUsize::new(0));
+            let dropped = Arc::new(AtomicBool::new(false));
+            let host: Arc<dyn HostGpu> = Arc::new(Self {
+                inner: gantry_host_api::mock::MockHost::new(),
+                wait_idle_calls: Arc::clone(&wait_idle_calls),
+                dropped: Arc::clone(&dropped),
+            });
+            (host, wait_idle_calls, dropped)
+        }
+    }
+
+    impl Drop for CountingMockHost {
+        fn drop(&mut self) {
+            self.dropped.store(true, Ordering::Release);
+        }
+    }
+
+    impl HostGpu for CountingMockHost {
+        fn adapter_info(&self) -> &gantry_host_api::device::AdapterInfo {
+            self.inner.adapter_info()
+        }
+        fn device_info(&self) -> gantry_host_api::device::DeviceInfo {
+            self.inner.device_info()
+        }
+        fn features(&self) -> &gantry_host_api::device::Features {
+            self.inner.features()
+        }
+        fn create_buffer(
+            &self,
+            desc: &gantry_host_api::resource::BufferDesc,
+        ) -> gantry_host_api::GpuResult<gantry_host_api::BufferId> {
+            self.inner.create_buffer(desc)
+        }
+        fn destroy_buffer(&self, buffer: gantry_host_api::BufferId) {
+            self.inner.destroy_buffer(buffer);
+        }
+        fn buffer_desc(
+            &self,
+            buffer: gantry_host_api::BufferId,
+        ) -> gantry_host_api::GpuResult<gantry_host_api::resource::BufferDesc> {
+            self.inner.buffer_desc(buffer)
+        }
+        fn buffer_address(
+            &self,
+            buffer: gantry_host_api::BufferId,
+        ) -> gantry_host_api::GpuResult<gantry_host_api::resource::GpuAddress> {
+            self.inner.buffer_address(buffer)
+        }
+        fn map_buffer(
+            &self,
+            buffer: gantry_host_api::BufferId,
+            offset: u64,
+            size: u64,
+        ) -> gantry_host_api::GpuResult<gantry_host_api::resource::MappedRange<'_>> {
+            self.inner.map_buffer(buffer, offset, size)
+        }
+        fn unmap_buffer(&self, range: gantry_host_api::resource::MappedRange<'_>) {
+            self.inner.unmap_buffer(range);
+        }
+        fn create_texture(
+            &self,
+            desc: &gantry_host_api::resource::TextureDesc,
+        ) -> gantry_host_api::GpuResult<gantry_host_api::TextureId> {
+            self.inner.create_texture(desc)
+        }
+        fn destroy_texture(&self, texture: gantry_host_api::TextureId) {
+            self.inner.destroy_texture(texture);
+        }
+        fn texture_desc(
+            &self,
+            texture: gantry_host_api::TextureId,
+        ) -> gantry_host_api::GpuResult<gantry_host_api::resource::TextureDesc> {
+            self.inner.texture_desc(texture)
+        }
+        fn create_texture_view(
+            &self,
+            desc: &gantry_host_api::resource::TextureViewDesc,
+        ) -> gantry_host_api::GpuResult<gantry_host_api::TextureViewId> {
+            self.inner.create_texture_view(desc)
+        }
+        fn destroy_texture_view(&self, view: gantry_host_api::TextureViewId) {
+            self.inner.destroy_texture_view(view);
+        }
+        fn create_descriptor_heap(
+            &self,
+            desc: &gantry_host_api::descriptor::DescriptorHeapDesc,
+        ) -> gantry_host_api::GpuResult<gantry_host_api::DescriptorHeapId> {
+            self.inner.create_descriptor_heap(desc)
+        }
+        fn destroy_descriptor_heap(&self, heap: gantry_host_api::DescriptorHeapId) {
+            self.inner.destroy_descriptor_heap(heap);
+        }
+        fn write_descriptors(
+            &self,
+            heap: gantry_host_api::DescriptorHeapId,
+            first: u32,
+            descriptors: &[gantry_host_api::descriptor::Descriptor],
+        ) -> gantry_host_api::GpuResult<()> {
+            self.inner.write_descriptors(heap, first, descriptors)
+        }
+        fn copy_descriptors(
+            &self,
+            copies: &[gantry_host_api::descriptor::DescriptorCopy],
+        ) -> gantry_host_api::GpuResult<()> {
+            self.inner.copy_descriptors(copies)
+        }
+        fn descriptors_written(&self, range: gantry_host_api::descriptor::DescriptorRange) {
+            self.inner.descriptors_written(range);
+        }
+        fn create_root_signature(
+            &self,
+            desc: &gantry_host_api::pipeline::RootSignatureDesc<'_>,
+        ) -> gantry_host_api::GpuResult<gantry_host_api::RootSignatureId> {
+            self.inner.create_root_signature(desc)
+        }
+        fn destroy_root_signature(&self, signature: gantry_host_api::RootSignatureId) {
+            self.inner.destroy_root_signature(signature);
+        }
+        fn create_graphics_pipeline(
+            &self,
+            desc: &gantry_host_api::pipeline::GraphicsPipelineDesc<'_>,
+        ) -> gantry_host_api::GpuResult<gantry_host_api::GraphicsPipelineId> {
+            self.inner.create_graphics_pipeline(desc)
+        }
+        fn destroy_graphics_pipeline(&self, pipeline: gantry_host_api::GraphicsPipelineId) {
+            self.inner.destroy_graphics_pipeline(pipeline);
+        }
+        fn create_compute_pipeline(
+            &self,
+            desc: &gantry_host_api::pipeline::ComputePipelineDesc<'_>,
+        ) -> gantry_host_api::GpuResult<gantry_host_api::ComputePipelineId> {
+            self.inner.create_compute_pipeline(desc)
+        }
+        fn destroy_compute_pipeline(&self, pipeline: gantry_host_api::ComputePipelineId) {
+            self.inner.destroy_compute_pipeline(pipeline);
+        }
+        fn create_command_list(
+            &self,
+            kind: gantry_host_api::command::CommandListKind,
+        ) -> gantry_host_api::GpuResult<gantry_host_api::CommandListId> {
+            self.inner.create_command_list(kind)
+        }
+        fn destroy_command_list(&self, list: gantry_host_api::CommandListId) {
+            self.inner.destroy_command_list(list);
+        }
+        fn begin_command_list(
+            &self,
+            list: gantry_host_api::CommandListId,
+        ) -> gantry_host_api::GpuResult<()> {
+            self.inner.begin_command_list(list)
+        }
+        fn end_command_list(
+            &self,
+            list: gantry_host_api::CommandListId,
+        ) -> gantry_host_api::GpuResult<()> {
+            self.inner.end_command_list(list)
+        }
+        fn reset_command_list(
+            &self,
+            list: gantry_host_api::CommandListId,
+        ) -> gantry_host_api::GpuResult<()> {
+            self.inner.reset_command_list(list)
+        }
+        fn barriers(
+            &self,
+            list: gantry_host_api::CommandListId,
+            barriers: &[gantry_host_api::command::Barrier],
+        ) -> gantry_host_api::GpuResult<()> {
+            self.inner.barriers(list, barriers)
+        }
+        fn copy_buffer(
+            &self,
+            list: gantry_host_api::CommandListId,
+            copy: &gantry_host_api::command::BufferCopy,
+        ) -> gantry_host_api::GpuResult<()> {
+            self.inner.copy_buffer(list, copy)
+        }
+        fn copy_texture(
+            &self,
+            list: gantry_host_api::CommandListId,
+            copy: &gantry_host_api::command::TextureCopy,
+        ) -> gantry_host_api::GpuResult<()> {
+            self.inner.copy_texture(list, copy)
+        }
+        fn copy_buffer_to_texture(
+            &self,
+            list: gantry_host_api::CommandListId,
+            copy: &gantry_host_api::command::BufferTextureCopy,
+        ) -> gantry_host_api::GpuResult<()> {
+            self.inner.copy_buffer_to_texture(list, copy)
+        }
+        fn copy_texture_to_buffer(
+            &self,
+            list: gantry_host_api::CommandListId,
+            copy: &gantry_host_api::command::BufferTextureCopy,
+        ) -> gantry_host_api::GpuResult<()> {
+            self.inner.copy_texture_to_buffer(list, copy)
+        }
+        fn clear_render_target(
+            &self,
+            list: gantry_host_api::CommandListId,
+            view: gantry_host_api::TextureViewId,
+            color: [f32; 4],
+        ) -> gantry_host_api::GpuResult<()> {
+            self.inner.clear_render_target(list, view, color)
+        }
+        fn clear_depth_stencil(
+            &self,
+            list: gantry_host_api::CommandListId,
+            view: gantry_host_api::TextureViewId,
+            depth: f32,
+            stencil: u8,
+        ) -> gantry_host_api::GpuResult<()> {
+            self.inner.clear_depth_stencil(list, view, depth, stencil)
+        }
+        fn begin_render_pass(
+            &self,
+            list: gantry_host_api::CommandListId,
+            desc: &gantry_host_api::command::RenderPassDesc<'_>,
+        ) -> gantry_host_api::GpuResult<()> {
+            self.inner.begin_render_pass(list, desc)
+        }
+        fn end_render_pass(
+            &self,
+            list: gantry_host_api::CommandListId,
+        ) -> gantry_host_api::GpuResult<()> {
+            self.inner.end_render_pass(list)
+        }
+        fn set_viewports(
+            &self,
+            list: gantry_host_api::CommandListId,
+            viewports: &[gantry_host_api::command::Viewport],
+        ) -> gantry_host_api::GpuResult<()> {
+            self.inner.set_viewports(list, viewports)
+        }
+        fn set_scissors(
+            &self,
+            list: gantry_host_api::CommandListId,
+            scissors: &[gantry_host_api::command::ScissorRect],
+        ) -> gantry_host_api::GpuResult<()> {
+            self.inner.set_scissors(list, scissors)
+        }
+        fn bind_graphics_pipeline(
+            &self,
+            list: gantry_host_api::CommandListId,
+            pipeline: gantry_host_api::GraphicsPipelineId,
+        ) -> gantry_host_api::GpuResult<()> {
+            self.inner.bind_graphics_pipeline(list, pipeline)
+        }
+        fn bind_compute_pipeline(
+            &self,
+            list: gantry_host_api::CommandListId,
+            pipeline: gantry_host_api::ComputePipelineId,
+        ) -> gantry_host_api::GpuResult<()> {
+            self.inner.bind_compute_pipeline(list, pipeline)
+        }
+        fn set_root_constants(
+            &self,
+            list: gantry_host_api::CommandListId,
+            constants: gantry_host_api::command::RootConstants<'_>,
+        ) -> gantry_host_api::GpuResult<()> {
+            self.inner.set_root_constants(list, constants)
+        }
+        fn set_root_descriptor(
+            &self,
+            list: gantry_host_api::CommandListId,
+            descriptor: gantry_host_api::command::RootDescriptor,
+        ) -> gantry_host_api::GpuResult<()> {
+            self.inner.set_root_descriptor(list, descriptor)
+        }
+        fn set_descriptor_table(
+            &self,
+            list: gantry_host_api::CommandListId,
+            table: gantry_host_api::command::DescriptorTable<'_>,
+        ) -> gantry_host_api::GpuResult<()> {
+            self.inner.set_descriptor_table(list, table)
+        }
+        fn set_vertex_buffers(
+            &self,
+            list: gantry_host_api::CommandListId,
+            first_slot: u32,
+            views: &[gantry_host_api::command::VertexBufferView],
+        ) -> gantry_host_api::GpuResult<()> {
+            self.inner.set_vertex_buffers(list, first_slot, views)
+        }
+        fn set_index_buffer(
+            &self,
+            list: gantry_host_api::CommandListId,
+            view: gantry_host_api::command::IndexBufferView,
+        ) -> gantry_host_api::GpuResult<()> {
+            self.inner.set_index_buffer(list, view)
+        }
+        fn draw(
+            &self,
+            list: gantry_host_api::CommandListId,
+            args: gantry_host_api::command::DrawArgs,
+        ) -> gantry_host_api::GpuResult<()> {
+            self.inner.draw(list, args)
+        }
+        fn draw_indexed(
+            &self,
+            list: gantry_host_api::CommandListId,
+            args: gantry_host_api::command::DrawIndexedArgs,
+        ) -> gantry_host_api::GpuResult<()> {
+            self.inner.draw_indexed(list, args)
+        }
+        fn dispatch(
+            &self,
+            list: gantry_host_api::CommandListId,
+            args: gantry_host_api::command::DispatchArgs,
+        ) -> gantry_host_api::GpuResult<()> {
+            self.inner.dispatch(list, args)
+        }
+        fn create_fence(
+            &self,
+            initial_value: u64,
+        ) -> gantry_host_api::GpuResult<gantry_host_api::FenceId> {
+            self.inner.create_fence(initial_value)
+        }
+        fn destroy_fence(&self, fence: gantry_host_api::FenceId) {
+            self.inner.destroy_fence(fence);
+        }
+        fn fence_value(&self, fence: gantry_host_api::FenceId) -> gantry_host_api::GpuResult<u64> {
+            self.inner.fence_value(fence)
+        }
+        fn submit(
+            &self,
+            desc: &gantry_host_api::command::SubmitDesc<'_>,
+        ) -> gantry_host_api::GpuResult<()> {
+            self.inner.submit(desc)
+        }
+        fn wait_fence(
+            &self,
+            fence: gantry_host_api::FenceId,
+            value: u64,
+            timeout_ns: Option<u64>,
+        ) -> gantry_host_api::GpuResult<()> {
+            self.inner.wait_fence(fence, value, timeout_ns)
+        }
+        fn wait_idle(&self) -> gantry_host_api::GpuResult<()> {
+            self.wait_idle_calls.fetch_add(1, Ordering::Relaxed);
+            self.inner.wait_idle()
+        }
+        fn create_swapchain(
+            &self,
+            desc: &gantry_host_api::swapchain::SwapchainDesc,
+        ) -> gantry_host_api::GpuResult<gantry_host_api::SwapchainId> {
+            self.inner.create_swapchain(desc)
+        }
+        fn destroy_swapchain(&self, swapchain: gantry_host_api::SwapchainId) {
+            self.inner.destroy_swapchain(swapchain);
+        }
+        fn swapchain_info(
+            &self,
+            swapchain: gantry_host_api::SwapchainId,
+        ) -> gantry_host_api::GpuResult<gantry_host_api::swapchain::SwapchainInfo> {
+            self.inner.swapchain_info(swapchain)
+        }
+        fn acquire_next_image(
+            &self,
+            swapchain: gantry_host_api::SwapchainId,
+            timeout_ns: Option<u64>,
+        ) -> gantry_host_api::GpuResult<gantry_host_api::swapchain::AcquiredImage> {
+            self.inner.acquire_next_image(swapchain, timeout_ns)
+        }
+        fn present(
+            &self,
+            swapchain: gantry_host_api::SwapchainId,
+            image: gantry_host_api::swapchain::AcquiredImage,
+        ) -> gantry_host_api::GpuResult<gantry_host_api::swapchain::PresentResult> {
+            self.inner.present(swapchain, image)
+        }
+        fn resize_swapchain(
+            &self,
+            swapchain: gantry_host_api::SwapchainId,
+            width: u32,
+            height: u32,
+        ) -> gantry_host_api::GpuResult<gantry_host_api::swapchain::SwapchainInfo> {
+            self.inner.resize_swapchain(swapchain, width, height)
+        }
+    }
+
+    fn build_test_pe_image(
+        image_base: u64,
+        is_dll: bool,
+        text_code: &[u8],
+        exports: &[&str],
+        imports: &[(&str, &[&str])],
+        delay_imports: &[(&str, &[&str])],
+    ) -> Vec<u8> {
+        use nyxia_hle::pe::{IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT, IMAGE_DIRECTORY_ENTRY_EXPORT};
+
+        const TEXT_RVA: u32 = 0x1000;
+        const RDATA_RVA: u32 = 0x2000;
+        const SEC_SIZE: u32 = 0x1000;
+        const TEXT_RAW: usize = 0x200;
+        const RDATA_RAW: usize = 0x1200;
+        const IMAGE_SIZE: u32 = 0x3000;
+
+        let mut pe = vec![0u8; RDATA_RAW + SEC_SIZE as usize];
+        pe[0..2].copy_from_slice(b"MZ");
+        let pe_off = 0x80usize;
+        pe[0x3C..0x40].copy_from_slice(&(pe_off as u32).to_le_bytes());
+        pe[pe_off..pe_off + 4].copy_from_slice(b"PE\0\0");
+
+        let coff = pe_off + 4;
+        pe[coff..coff + 2].copy_from_slice(&IMAGE_FILE_MACHINE_AMD64.to_le_bytes());
+        pe[coff + 2..coff + 4].copy_from_slice(&2u16.to_le_bytes());
+        pe[coff + 16..coff + 18].copy_from_slice(&240u16.to_le_bytes());
+        let chars: u16 = if is_dll { 0x2022 } else { 0x0022 };
+        pe[coff + 18..coff + 20].copy_from_slice(&chars.to_le_bytes());
+
+        let opt = coff + 20;
+        pe[opt..opt + 2].copy_from_slice(&IMAGE_NT_OPTIONAL_HDR64_MAGIC.to_le_bytes());
+        pe[opt + 16..opt + 20].copy_from_slice(&TEXT_RVA.to_le_bytes());
+        pe[opt + 24..opt + 32].copy_from_slice(&image_base.to_le_bytes());
+        pe[opt + 32..opt + 36].copy_from_slice(&0x1000u32.to_le_bytes());
+        pe[opt + 36..opt + 40].copy_from_slice(&0x200u32.to_le_bytes());
+        pe[opt + 56..opt + 60].copy_from_slice(&IMAGE_SIZE.to_le_bytes());
+        pe[opt + 60..opt + 64].copy_from_slice(&0x200u32.to_le_bytes());
+        pe[opt + 68..opt + 70].copy_from_slice(&3u16.to_le_bytes());
+        pe[opt + 108..opt + 112].copy_from_slice(&16u32.to_le_bytes());
+
+        let sec = opt + 240;
+        let write_sec =
+            |buf: &mut [u8], idx: usize, name: &[u8; 8], rva: u32, roff: u32, ch: u32| {
+                let off = sec + idx * 40;
+                buf[off..off + 8].copy_from_slice(name);
+                buf[off + 8..off + 12].copy_from_slice(&SEC_SIZE.to_le_bytes());
+                buf[off + 12..off + 16].copy_from_slice(&rva.to_le_bytes());
+                buf[off + 16..off + 20].copy_from_slice(&SEC_SIZE.to_le_bytes());
+                buf[off + 20..off + 24].copy_from_slice(&roff.to_le_bytes());
+                buf[off + 36..off + 40].copy_from_slice(&ch.to_le_bytes());
+            };
+        write_sec(
+            &mut pe,
+            0,
+            b".text\0\0\0",
+            TEXT_RVA,
+            TEXT_RAW as u32,
+            IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ,
+        );
+        write_sec(
+            &mut pe,
+            1,
+            b".rdata\0\0",
+            RDATA_RVA,
+            RDATA_RAW as u32,
+            IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE,
+        );
+
+        assert!(text_code.len() <= SEC_SIZE as usize);
+        pe[TEXT_RAW..TEXT_RAW + text_code.len()].copy_from_slice(text_code);
+
+        let rdata = &mut pe[RDATA_RAW..RDATA_RAW + SEC_SIZE as usize];
+        let mut cur = 0usize;
+        let align = |c: &mut usize, a: usize| {
+            *c = (*c + a - 1) & !(a - 1);
+        };
+        let push_bytes = |buf: &mut [u8], c: &mut usize, data: &[u8]| -> u32 {
+            let start = *c;
+            buf[start..start + data.len()].copy_from_slice(data);
+            *c += data.len();
+            RDATA_RVA + start as u32
+        };
+
+        let dd = opt + 112;
+        let mut export_dir_spec = None;
+        if !exports.is_empty() {
+            let dir_off = cur;
+            cur += 40;
+            let count = exports.len();
+            let eat_off = cur;
+            cur += count * 4;
+            let ent_off = cur;
+            cur += count * 4;
+            let eot_off = cur;
+            cur += count * 2;
+            align(&mut cur, 4);
+            let dll_name_rva = push_bytes(rdata, &mut cur, b"synthetic.dll\0");
+            for (i, name) in exports.iter().enumerate() {
+                let mut bytes = name.as_bytes().to_vec();
+                bytes.push(0);
+                let name_rva = push_bytes(rdata, &mut cur, &bytes);
+                rdata[eat_off + i * 4..eat_off + i * 4 + 4]
+                    .copy_from_slice(&TEXT_RVA.to_le_bytes());
+                rdata[ent_off + i * 4..ent_off + i * 4 + 4]
+                    .copy_from_slice(&name_rva.to_le_bytes());
+                rdata[eot_off + i * 2..eot_off + i * 2 + 2]
+                    .copy_from_slice(&(i as u16).to_le_bytes());
+            }
+            rdata[dir_off + 12..dir_off + 16].copy_from_slice(&dll_name_rva.to_le_bytes());
+            rdata[dir_off + 16..dir_off + 20].copy_from_slice(&1u32.to_le_bytes());
+            rdata[dir_off + 20..dir_off + 24].copy_from_slice(&(count as u32).to_le_bytes());
+            rdata[dir_off + 24..dir_off + 28].copy_from_slice(&(count as u32).to_le_bytes());
+            rdata[dir_off + 28..dir_off + 32]
+                .copy_from_slice(&(RDATA_RVA + eat_off as u32).to_le_bytes());
+            rdata[dir_off + 32..dir_off + 36]
+                .copy_from_slice(&(RDATA_RVA + ent_off as u32).to_le_bytes());
+            rdata[dir_off + 36..dir_off + 40]
+                .copy_from_slice(&(RDATA_RVA + eot_off as u32).to_le_bytes());
+            export_dir_spec = Some((RDATA_RVA + dir_off as u32, (cur - dir_off) as u32));
+        }
+
+        let mut import_dir_spec = None;
+        if !imports.is_empty() {
+            align(&mut cur, 4);
+            let dir_off = cur;
+            cur += (imports.len() + 1) * 20;
+            for (idx, (dll, syms)) in imports.iter().enumerate() {
+                let mut dll_bytes = dll.as_bytes().to_vec();
+                dll_bytes.push(0);
+                let dll_name_rva = push_bytes(rdata, &mut cur, &dll_bytes);
+                align(&mut cur, 8);
+                let int_off = cur;
+                cur += (syms.len() + 1) * 8;
+                let iat_off = cur;
+                cur += (syms.len() + 1) * 8;
+                for (si, sym) in syms.iter().enumerate() {
+                    align(&mut cur, 2);
+                    let hn_rva = RDATA_RVA + cur as u32;
+                    rdata[cur..cur + 2].copy_from_slice(&0u16.to_le_bytes());
+                    cur += 2;
+                    rdata[cur..cur + sym.len()].copy_from_slice(sym.as_bytes());
+                    cur += sym.len();
+                    rdata[cur] = 0;
+                    cur += 1;
+                    rdata[int_off + si * 8..int_off + si * 8 + 8]
+                        .copy_from_slice(&u64::from(hn_rva).to_le_bytes());
+                    rdata[iat_off + si * 8..iat_off + si * 8 + 8]
+                        .copy_from_slice(&u64::from(hn_rva).to_le_bytes());
+                }
+                let d = dir_off + idx * 20;
+                rdata[d..d + 4].copy_from_slice(&(RDATA_RVA + int_off as u32).to_le_bytes());
+                rdata[d + 12..d + 16].copy_from_slice(&dll_name_rva.to_le_bytes());
+                rdata[d + 16..d + 20].copy_from_slice(&(RDATA_RVA + iat_off as u32).to_le_bytes());
+            }
+            import_dir_spec = Some((
+                RDATA_RVA + dir_off as u32,
+                ((imports.len() + 1) * 20) as u32,
+            ));
+        }
+
+        let mut delay_dir_spec = None;
+        if !delay_imports.is_empty() {
+            align(&mut cur, 4);
+            let dir_off = cur;
+            cur += (delay_imports.len() + 1) * 32;
+            for (idx, (dll, syms)) in delay_imports.iter().enumerate() {
+                let mut dll_bytes = dll.as_bytes().to_vec();
+                dll_bytes.push(0);
+                let dll_name_rva = push_bytes(rdata, &mut cur, &dll_bytes);
+                align(&mut cur, 8);
+                let hmod_rva = RDATA_RVA + cur as u32;
+                cur += 8;
+                let int_off = cur;
+                cur += (syms.len() + 1) * 8;
+                let iat_off = cur;
+                cur += (syms.len() + 1) * 8;
+                for (si, sym) in syms.iter().enumerate() {
+                    align(&mut cur, 2);
+                    let hn_rva = RDATA_RVA + cur as u32;
+                    rdata[cur..cur + 2].copy_from_slice(&0u16.to_le_bytes());
+                    cur += 2;
+                    rdata[cur..cur + sym.len()].copy_from_slice(sym.as_bytes());
+                    cur += sym.len();
+                    rdata[cur] = 0;
+                    cur += 1;
+                    rdata[int_off + si * 8..int_off + si * 8 + 8]
+                        .copy_from_slice(&u64::from(hn_rva).to_le_bytes());
+                    rdata[iat_off + si * 8..iat_off + si * 8 + 8]
+                        .copy_from_slice(&u64::from(hn_rva).to_le_bytes());
+                }
+                let d = dir_off + idx * 32;
+                rdata[d..d + 4].copy_from_slice(&1u32.to_le_bytes()); // RVA-based
+                rdata[d + 4..d + 8].copy_from_slice(&dll_name_rva.to_le_bytes());
+                rdata[d + 8..d + 12].copy_from_slice(&hmod_rva.to_le_bytes());
+                rdata[d + 12..d + 16].copy_from_slice(&(RDATA_RVA + iat_off as u32).to_le_bytes());
+                rdata[d + 16..d + 20].copy_from_slice(&(RDATA_RVA + int_off as u32).to_le_bytes());
+            }
+            delay_dir_spec = Some((
+                RDATA_RVA + dir_off as u32,
+                ((delay_imports.len() + 1) * 32) as u32,
+            ));
+        }
+
+        if let Some((rva, size)) = export_dir_spec {
+            let off = dd + IMAGE_DIRECTORY_ENTRY_EXPORT * 8;
+            pe[off..off + 4].copy_from_slice(&rva.to_le_bytes());
+            pe[off + 4..off + 8].copy_from_slice(&size.to_le_bytes());
+        }
+        if let Some((rva, size)) = import_dir_spec {
+            let off = dd + IMAGE_DIRECTORY_ENTRY_IMPORT * 8;
+            pe[off..off + 4].copy_from_slice(&rva.to_le_bytes());
+            pe[off + 4..off + 8].copy_from_slice(&size.to_le_bytes());
+        }
+        if let Some((rva, size)) = delay_dir_spec {
+            let off = dd + IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT * 8;
+            pe[off..off + 4].copy_from_slice(&rva.to_le_bytes());
+            pe[off + 4..off + 8].copy_from_slice(&size.to_le_bytes());
+        }
+        assert!(cur <= SEC_SIZE as usize);
+        pe
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    fn fault_transitions_to_failed_skips_detach_and_quiesces_host() {
+        use std::sync::atomic::AtomicU32;
+
+        static ATTACH_COUNT: AtomicU32 = AtomicU32::new(0);
+        static DETACH_COUNT: AtomicU32 = AtomicU32::new(0);
+        ATTACH_COUNT.store(0, Ordering::SeqCst);
+        DETACH_COUNT.store(0, Ordering::SeqCst);
+
+        let attach_ptr = (&raw const ATTACH_COUNT) as u64;
+        let detach_ptr = (&raw const DETACH_COUNT) as u64;
+        let mut dll_code = Vec::new();
+        dll_code.extend_from_slice(&[0x83, 0xFA, 0x01, 0x75, 0x10, 0x48, 0xB8]); // cmp edx, 1; jne +16; mov rax, attach_ptr
+        dll_code.extend_from_slice(&attach_ptr.to_le_bytes());
+        dll_code.extend_from_slice(&[0xF0, 0x83, 0x00, 0x01, 0xEB, 0x12]); // lock add [rax], 1; jmp +18
+        dll_code.extend_from_slice(&[0x85, 0xD2, 0x75, 0x0E, 0x48, 0xB8]); // test edx, edx; jne +14; mov rax, detach_ptr
+        dll_code.extend_from_slice(&detach_ptr.to_le_bytes());
+        dll_code.extend_from_slice(&[0xF0, 0x83, 0x00, 0x01]); // lock add [rax], 1
+        dll_code.extend_from_slice(&[0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3]); // mov eax, 1; ret
+
+        let dll = build_test_pe_image(
+            0x0000_0002_3010_0000,
+            true,
+            &dll_code,
+            &["fault_noop"],
+            &[],
+            &[],
+        );
+        // Leaf INT 3 so Win64 unwind reaches the fault-catching landing pad cleanly.
+        let exe = build_test_pe_image(
+            0x0000_0002_3000_0000,
+            false,
+            &[0xCC, 0xC3],
+            &[],
+            &[("fault_dep.dll", &["fault_noop"])],
+            &[],
+        );
+
+        let tmp = TempDir::new("rt-fault").unwrap();
+        let src_dir = tmp.path().join("src");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::write(src_dir.join("fault_dep.dll"), dll).unwrap();
+        fs::write(src_dir.join("fault_app.exe"), exe).unwrap();
+        let szvd_path = tmp.path().join("fault.szvd");
+        SzvdWriter::pack_dir(&src_dir, &szvd_path, SzvdOptions::default()).unwrap();
+
+        let (mock_host, wait_idle_calls, dropped) = CountingMockHost::create();
+        let frame_sink = Arc::new(FrameSink::new());
+        let input_target = Arc::new(Mutex::new(None));
+        let logs = Arc::new(Mutex::new(Vec::new()));
+        let state = Arc::new(Mutex::new(RuntimeState::Starting));
+        let val_errs = Arc::new(AtomicUsize::new(0));
+        let frame_cap = Arc::new(AtomicU8::new(frame_cap_to_u8(FrameCapMode::Uncapped)));
+        let session_host_slot = Arc::new(Mutex::new(None));
+
+        let sink_bg = Arc::clone(&frame_sink);
+        let input_bg = Arc::clone(&input_target);
+        let logs_bg = Arc::clone(&logs);
+        let state_bg = Arc::clone(&state);
+        let val_bg = Arc::clone(&val_errs);
+        let cap_bg = Arc::clone(&frame_cap);
+        let slot_bg = Arc::clone(&session_host_slot);
+
+        std::thread::Builder::new()
+            .name("nyxia-rt-fault-test".to_string())
+            .stack_size(8 * 1024 * 1024)
+            .spawn(move || {
+                ensure_guest_stack_guarantee();
+                run_session_with_host(
+                    Some(szvd_path),
+                    mock_host,
+                    sink_bg,
+                    input_bg,
+                    logs_bg,
+                    state_bg,
+                    val_bg,
+                    cap_bg,
+                    slot_bg,
+                );
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+
+        assert_eq!(ATTACH_COUNT.load(Ordering::SeqCst), 1);
+        assert_eq!(DETACH_COUNT.load(Ordering::SeqCst), 0);
+
+        let st = state.lock().unwrap().clone();
+        match st {
+            RuntimeState::Failed(msg) => {
+                assert!(msg.contains("EXCEPTION_BREAKPOINT"), "{msg}");
+                assert!(msg.contains("rva="), "{msg}");
+                assert!(!msg.contains("0x0000"), "{msg}");
+            }
+            other => panic!("expected RuntimeState::Failed, got {other:?}"),
+        }
+        assert!(frame_sink.is_stop_requested());
+        assert!(session_host_slot.lock().unwrap().is_none());
+        assert_eq!(wait_idle_calls.load(Ordering::Relaxed), 1);
+        assert!(dropped.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn launch_session_stop_revokes_session_host_without_blocking() {
+        let (mock_host, wait_idle_calls, dropped) = CountingMockHost::create();
+        let session_host = Arc::new(SessionHostGpu::new(mock_host));
+        let frame_sink = Arc::new(FrameSink::new());
+        let state = Arc::new(Mutex::new(RuntimeState::Running {
+            adapter_name: "Synthetic Mock Adapter".to_string(),
+        }));
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let sink_worker = Arc::clone(&frame_sink);
+        let join_handle = std::thread::spawn(move || {
+            let _ = started_tx.send(());
+            while !sink_worker.is_stop_requested() {
+                let _ = sink_worker.wait_for_frame(999, Duration::from_millis(50));
+            }
+        });
+        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        let slot = Arc::new(Mutex::new(Some(Arc::clone(&session_host))));
+        let mut session = LaunchSession {
+            title_name: "Synthetic Stop Test".to_string(),
+            frame_sink: Arc::clone(&frame_sink),
+            input_target: Arc::new(Mutex::new(None)),
+            logs: Arc::new(Mutex::new(Vec::new())),
+            state: Arc::clone(&state),
+            validation_errors: Arc::new(AtomicUsize::new(0)),
+            frame_cap: Arc::new(AtomicU8::new(frame_cap_to_u8(FrameCapMode::Fps60))),
+            demo3d_settings: None,
+            bench_settings: None,
+            bench_paused: None,
+            audio_muted: Arc::new(AtomicBool::new(false)),
+            session_host: Arc::clone(&slot),
+            audio_stream: None,
+            join_handle: Some(join_handle),
+        };
+
+        let start = Instant::now();
+        session.stop();
+        assert!(start.elapsed() < Duration::from_secs(1));
+        assert!(session_host.is_revoked());
+        assert_eq!(wait_idle_calls.load(Ordering::Relaxed), 0);
+        assert!(dropped.load(Ordering::Acquire));
+        assert!(slot.lock().unwrap().is_none());
+        assert!(frame_sink.is_stop_requested());
+        assert_eq!(*state.lock().unwrap(), RuntimeState::Stopped);
+    }
+
+    #[test]
+    fn subdir_config_and_sibling_vfs_dll_pass_import_precheck() {
+        let tmp = TempDir::new("rt-subdir-precheck").unwrap();
+        let bin_dir = tmp.path().join("Content").join("Bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let config_xml = concat!(
+            "<Game><ExecutableList>\n",
+            "  <!-- <Executable Name=\"Bin\\ignored.exe\"/> -->\n",
+            "  <Executable Name=\"Bin\\app.exe\"/>\n",
+            "</ExecutableList></Game>\n",
+        );
+        fs::write(
+            tmp.path().join("Content").join("MicrosoftGame.config"),
+            config_xml,
+        )
+        .unwrap();
+
+        let app_bytes = build_test_pe_image(
+            0x0000_0002_4000_0000,
+            false,
+            &[0x31, 0xC0, 0xC3],
+            &[],
+            &[("sibling.dll", &["sibling_fn"])],
+            &[("optional_missing.dll", &["optional_fn"])],
+        );
+        let sibling_ok = build_test_pe_image(
+            0x0000_0002_4010_0000,
+            true,
+            &[0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3],
+            &["sibling_fn"],
+            &[],
+            &[],
+        );
+        fs::write(bin_dir.join("app.exe"), &app_bytes).unwrap();
+        fs::write(bin_dir.join("sibling.dll"), sibling_ok).unwrap();
+
+        let registry = crate::boot_cli::build_full_hle_registry();
+        let logs = Mutex::new(Vec::new());
+        let vfs = LooseDirVfs::open(tmp.path()).unwrap();
+        let resolved = resolve_guest_executable(&vfs).unwrap();
+        assert_eq!(resolved, "Content/Bin/app.exe");
+        let diag =
+            inspect_unresolved_imports(&resolved, &app_bytes, &registry, &vfs, &logs).unwrap();
+        assert!(diag.is_none(), "expected ready plan, got {diag:?}");
+        assert!(
+            logs.lock()
+                .unwrap()
+                .iter()
+                .any(|line| line.contains("delay-load")),
+            "expected non-fatal delay-load note in logs"
+        );
+
+        // Sub-case: sibling DLL exists in VFS but omits the eagerly imported symbol.
+        let sibling_missing_export = build_test_pe_image(
+            0x0000_0002_4010_0000,
+            true,
+            &[0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3],
+            &["other_fn"],
+            &[],
+            &[],
+        );
+        fs::write(bin_dir.join("sibling.dll"), sibling_missing_export).unwrap();
+        let vfs_bad = LooseDirVfs::open(tmp.path()).unwrap();
+        let diag_bad =
+            inspect_unresolved_imports(&resolved, &app_bytes, &registry, &vfs_bad, &logs)
+                .unwrap()
+                .expect("missing sibling export must produce diagnostics");
+        assert!(
+            diag_bad
+                .unresolved
+                .iter()
+                .any(|(dll, sym)| dll == "sibling.dll" && sym == "sibling_fn"),
+            "{:?}",
+            diag_bad.unresolved
+        );
+
+        // Sub-case: sibling DLL exports the symbol but transitively imports a missing DLL.
+        let sibling_bad_dep = build_test_pe_image(
+            0x0000_0002_4010_0000,
+            true,
+            &[0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3],
+            &["sibling_fn"],
+            &[("missing_leaf.dll", &["leaf_fn"])],
+            &[],
+        );
+        fs::write(bin_dir.join("sibling.dll"), sibling_bad_dep).unwrap();
+        let vfs_trans = LooseDirVfs::open(tmp.path()).unwrap();
+        let diag_trans =
+            inspect_unresolved_imports(&resolved, &app_bytes, &registry, &vfs_trans, &logs)
+                .unwrap()
+                .expect("missing transitive eager import must produce diagnostics");
+        assert!(
+            diag_trans
+                .unresolved
+                .iter()
+                .any(|(dll, sym)| dll == "missing_leaf.dll (via sibling)" && sym == "leaf_fn"),
+            "{:?}",
+            diag_trans.unresolved
+        );
+    }
+
+    #[test]
+    fn homebrew_runs_via_run_session_with_host_and_quiesces() {
+        let (mock_host, wait_idle_calls, dropped) = CountingMockHost::create();
+        let frame_sink = Arc::new(FrameSink::new());
+        let input_target = Arc::new(Mutex::new(None));
+        let logs = Arc::new(Mutex::new(Vec::new()));
+        let state = Arc::new(Mutex::new(RuntimeState::Starting));
+        let val_errs = Arc::new(AtomicUsize::new(0));
+        let frame_cap = Arc::new(AtomicU8::new(frame_cap_to_u8(FrameCapMode::Uncapped)));
+        let session_host_slot = Arc::new(Mutex::new(None));
+
+        let sink_bg = Arc::clone(&frame_sink);
+        let input_bg = Arc::clone(&input_target);
+        let logs_bg = Arc::clone(&logs);
+        let state_bg = Arc::clone(&state);
+        let val_bg = Arc::clone(&val_errs);
+        let cap_bg = Arc::clone(&frame_cap);
+        let slot_bg = Arc::clone(&session_host_slot);
+
+        let handle = std::thread::Builder::new()
+            .name("nyxia-rt-hb-test".to_string())
+            .stack_size(8 * 1024 * 1024)
+            .spawn(move || {
+                ensure_guest_stack_guarantee();
+                run_session_with_host(
+                    None, mock_host, sink_bg, input_bg, logs_bg, state_bg, val_bg, cap_bg, slot_bg,
+                );
+            })
+            .unwrap();
+
+        let frame = frame_sink
+            .wait_for_frame(1, Duration::from_secs(5))
+            .unwrap_or_else(|| {
+                let st = state.lock().unwrap().clone();
+                let log_dump = logs.lock().unwrap().join("\n");
+                panic!("frame 0 from homebrew missing; state={st:?}\nlogs:\n{log_dump}");
+            });
+        assert_eq!(frame.width, DEMO_WIDTH);
+        assert_eq!(frame.height, DEMO_HEIGHT);
+        assert!(matches!(
+            *state.lock().unwrap(),
+            RuntimeState::Running { .. }
+        ));
+        frame_sink.request_stop();
+        handle.join().unwrap();
+
+        assert!(session_host_slot.lock().unwrap().is_none());
+        assert_eq!(wait_idle_calls.load(Ordering::Relaxed), 1);
+        assert!(dropped.load(Ordering::Acquire));
     }
 }
