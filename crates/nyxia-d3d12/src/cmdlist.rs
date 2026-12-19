@@ -437,6 +437,7 @@ struct Recording {
     /// while a recorded copy still references the staging handle.
     scratch_buffers: Vec<BufferId>,
     closed: bool,
+    submitted_since_reset: bool,
     in_pass: bool,
     bound_rtvs: Vec<TextureViewId>,
     bound_dsv: Option<TextureViewId>,
@@ -699,6 +700,30 @@ impl CommandListState {
         Some(guard.segments.iter().map(|s| s.id).collect())
     }
 
+    /// Collect closed [`CommandListId`] segments for `ExecuteCommandLists` together with
+    /// whether this command list had already been handed to `HostGpu::submit` since creation or
+    /// its last `Reset`.
+    ///
+    /// Does not mutate `submitted_since_reset`; callers must invoke [`Self::mark_submitted`]
+    /// only after the entire submission batch has been validated and is being submitted.
+    pub fn collect_closed_segments_with_resubmit(&self) -> Option<(Vec<CommandListId>, bool)> {
+        let guard = self.recording.lock().unwrap_or_else(|p| p.into_inner());
+        if !guard.closed {
+            return None;
+        }
+        Some((
+            guard.segments.iter().map(|s| s.id).collect(),
+            guard.submitted_since_reset,
+        ))
+    }
+
+    /// Record that this command list has been handed to `HostGpu::submit` since creation or
+    /// its last `Reset`.
+    pub fn mark_submitted(&self) {
+        let mut guard = self.recording.lock().unwrap_or_else(|p| p.into_inner());
+        guard.submitted_since_reset = true;
+    }
+
     /// Return a read-only snapshot of tracked Xbox extension slot 131/132 state.
     #[must_use]
     pub fn xbox_ext_state_snapshot(&self) -> XboxCmdlistExtStateSnapshot {
@@ -856,6 +881,7 @@ pub fn new_command_list(
         }],
         scratch_buffers: Vec::new(),
         closed: false,
+        submitted_since_reset: false,
         in_pass: false,
         bound_rtvs: Vec::new(),
         bound_dsv: None,
@@ -1014,6 +1040,7 @@ unsafe fn cmd_reset_inner(
             return E_FAIL;
         }
         rec.closed = false;
+        rec.submitted_since_reset = false;
         rec.in_pass = false;
         rec.bound_rtvs.clear();
         rec.bound_dsv = None;
@@ -2519,27 +2546,69 @@ unsafe extern "win64" fn cmd_om_set_render_targets(
     rts_single_handle_to_descriptor_range: i32,
     dsv_descriptor: *const D3D12_CPU_DESCRIPTOR_HANDLE,
 ) {
+    let single_range = rts_single_handle_to_descriptor_range != 0;
+    let has_dsv_ptr = !dsv_descriptor.is_null();
     // SAFETY: Valid command list pointer.
     let Some(obj) = (unsafe { ID3D12GraphicsCommandList::from_raw(this) }) else {
+        crate::trace::trace_cmdlist_rt_rejected(
+            "OMSetRenderTargets",
+            "null_this",
+            num_rtvs,
+            single_range,
+            has_dsv_ptr,
+        );
         return;
     };
     // Validate every RTV/DSV handle and the aggregate RTV array pointer before taking the
     // recording lock, so invalid calls are whole-call no-ops preserving prior bindings.
     if num_rtvs > 8 {
+        crate::trace::trace_cmdlist_rt_rejected(
+            "OMSetRenderTargets",
+            "num_rtvs_oob",
+            num_rtvs,
+            single_range,
+            has_dsv_ptr,
+        );
         return;
     }
     let mut rtvs = Vec::with_capacity(num_rtvs as usize);
     if num_rtvs > 0 {
         if rtv_descriptors.is_null() {
+            crate::trace::trace_cmdlist_rt_rejected(
+                "OMSetRenderTargets",
+                "null_rtv_ptr",
+                num_rtvs,
+                single_range,
+                has_dsv_ptr,
+            );
             return;
         }
-        if rts_single_handle_to_descriptor_range != 0 {
+        if single_range {
             // SAFETY: Single contiguous descriptor handle.
             let base = unsafe { std::ptr::read_unaligned(rtv_descriptors) };
             let Some(resolved) = obj.state.descriptors.resolve_cpu_handle(base) else {
+                let reason = if base.ptr == 0 {
+                    "rtv_zero_handle"
+                } else {
+                    "rtv_unresolved"
+                };
+                crate::trace::trace_cmdlist_rt_rejected(
+                    "OMSetRenderTargets",
+                    reason,
+                    num_rtvs,
+                    single_range,
+                    has_dsv_ptr,
+                );
                 return;
             };
             if resolved.entry.desc.ty != D3D12_DESCRIPTOR_HEAP_TYPE_RTV {
+                crate::trace::trace_cmdlist_rt_rejected(
+                    "OMSetRenderTargets",
+                    "rtv_wrong_heap",
+                    num_rtvs,
+                    single_range,
+                    has_dsv_ptr,
+                );
                 return;
             }
             let slots = resolved
@@ -2549,20 +2618,50 @@ unsafe extern "win64" fn cmd_om_set_render_targets(
                 .unwrap_or_else(|p| p.into_inner());
             for i in 0..num_rtvs {
                 let Some(slot_index) = resolved.slot.checked_add(i) else {
+                    crate::trace::trace_cmdlist_rt_rejected(
+                        "OMSetRenderTargets",
+                        "rtv_slot_oob",
+                        num_rtvs,
+                        single_range,
+                        has_dsv_ptr,
+                    );
                     return;
                 };
                 if slot_index >= resolved.entry.desc.num_descriptors {
+                    crate::trace::trace_cmdlist_rt_rejected(
+                        "OMSetRenderTargets",
+                        "rtv_slot_oob",
+                        num_rtvs,
+                        single_range,
+                        has_dsv_ptr,
+                    );
                     return;
                 }
                 match slots.get(slot_index as usize) {
                     Some(CpuDescriptorSlot::Rtv { view, .. }) => rtvs.push(*view),
-                    _ => return,
+                    _ => {
+                        crate::trace::trace_cmdlist_rt_rejected(
+                            "OMSetRenderTargets",
+                            "rtv_slot_empty",
+                            num_rtvs,
+                            single_range,
+                            has_dsv_ptr,
+                        );
+                        return;
+                    }
                 }
             }
         } else {
             // Reject a misaligned non-null array pointer before reading any typed handle.
             if !(rtv_descriptors as usize).is_multiple_of(align_of::<D3D12_CPU_DESCRIPTOR_HANDLE>())
             {
+                crate::trace::trace_cmdlist_rt_rejected(
+                    "OMSetRenderTargets",
+                    "unaligned_rtv_ptr",
+                    num_rtvs,
+                    single_range,
+                    has_dsv_ptr,
+                );
                 return;
             }
             for index in 0..num_rtvs as usize {
@@ -2570,9 +2669,28 @@ unsafe extern "win64" fn cmd_om_set_render_targets(
                 // `num_rtvs` is bounded by the public maximum of 8 handles.
                 let h = unsafe { *rtv_descriptors.add(index) };
                 let Some(resolved) = obj.state.descriptors.resolve_cpu_handle(h) else {
+                    let reason = if h.ptr == 0 {
+                        "rtv_zero_handle"
+                    } else {
+                        "rtv_unresolved"
+                    };
+                    crate::trace::trace_cmdlist_rt_rejected(
+                        "OMSetRenderTargets",
+                        reason,
+                        num_rtvs,
+                        single_range,
+                        has_dsv_ptr,
+                    );
                     return;
                 };
                 if resolved.entry.desc.ty != D3D12_DESCRIPTOR_HEAP_TYPE_RTV {
+                    crate::trace::trace_cmdlist_rt_rejected(
+                        "OMSetRenderTargets",
+                        "rtv_wrong_heap",
+                        num_rtvs,
+                        single_range,
+                        has_dsv_ptr,
+                    );
                     return;
                 }
                 let slots = resolved
@@ -2582,7 +2700,16 @@ unsafe extern "win64" fn cmd_om_set_render_targets(
                     .unwrap_or_else(|p| p.into_inner());
                 match slots.get(resolved.slot as usize) {
                     Some(CpuDescriptorSlot::Rtv { view, .. }) => rtvs.push(*view),
-                    _ => return,
+                    _ => {
+                        crate::trace::trace_cmdlist_rt_rejected(
+                            "OMSetRenderTargets",
+                            "rtv_slot_empty",
+                            num_rtvs,
+                            single_range,
+                            has_dsv_ptr,
+                        );
+                        return;
+                    }
                 }
             }
         }
@@ -2594,9 +2721,28 @@ unsafe extern "win64" fn cmd_om_set_render_targets(
         // SAFETY: Checked non-null.
         let h = unsafe { std::ptr::read_unaligned(dsv_descriptor) };
         let Some(resolved) = obj.state.descriptors.resolve_cpu_handle(h) else {
+            let reason = if h.ptr == 0 {
+                "dsv_zero_handle"
+            } else {
+                "dsv_unresolved"
+            };
+            crate::trace::trace_cmdlist_rt_rejected(
+                "OMSetRenderTargets",
+                reason,
+                num_rtvs,
+                single_range,
+                has_dsv_ptr,
+            );
             return;
         };
         if resolved.entry.desc.ty != D3D12_DESCRIPTOR_HEAP_TYPE_DSV {
+            crate::trace::trace_cmdlist_rt_rejected(
+                "OMSetRenderTargets",
+                "dsv_wrong_heap",
+                num_rtvs,
+                single_range,
+                has_dsv_ptr,
+            );
             return;
         }
         let slots = resolved
@@ -2606,7 +2752,16 @@ unsafe extern "win64" fn cmd_om_set_render_targets(
             .unwrap_or_else(|p| p.into_inner());
         match slots.get(resolved.slot as usize) {
             Some(CpuDescriptorSlot::Dsv { view, .. }) => Some(*view),
-            _ => return,
+            _ => {
+                crate::trace::trace_cmdlist_rt_rejected(
+                    "OMSetRenderTargets",
+                    "dsv_slot_empty",
+                    num_rtvs,
+                    single_range,
+                    has_dsv_ptr,
+                );
+                return;
+            }
         }
     };
 
@@ -2636,12 +2791,32 @@ unsafe extern "win64" fn cmd_clear_depth_stencil_view(
 ) {
     // SAFETY: Valid command list pointer.
     let Some(obj) = (unsafe { ID3D12GraphicsCommandList::from_raw(this) }) else {
+        crate::trace::trace_cmdlist_rt_rejected(
+            "ClearDepthStencilView",
+            "null_this",
+            1,
+            false,
+            true,
+        );
         return;
     };
     let Some(resolved) = obj.state.descriptors.resolve_cpu_handle(dsv) else {
+        let reason = if dsv.ptr == 0 {
+            "zero_handle"
+        } else {
+            "unresolved"
+        };
+        crate::trace::trace_cmdlist_rt_rejected("ClearDepthStencilView", reason, 1, false, true);
         return;
     };
     if resolved.entry.desc.ty != D3D12_DESCRIPTOR_HEAP_TYPE_DSV {
+        crate::trace::trace_cmdlist_rt_rejected(
+            "ClearDepthStencilView",
+            "wrong_heap",
+            1,
+            false,
+            true,
+        );
         return;
     }
     let view = {
@@ -2652,7 +2827,16 @@ unsafe extern "win64" fn cmd_clear_depth_stencil_view(
             .unwrap_or_else(|p| p.into_inner());
         match slots.get(resolved.slot as usize) {
             Some(CpuDescriptorSlot::Dsv { view, .. }) => *view,
-            _ => return,
+            _ => {
+                crate::trace::trace_cmdlist_rt_rejected(
+                    "ClearDepthStencilView",
+                    "slot_empty",
+                    1,
+                    false,
+                    true,
+                );
+                return;
+            }
         }
     };
     let mut rec = obj
@@ -2662,26 +2846,40 @@ unsafe extern "win64" fn cmd_clear_depth_stencil_view(
         .unwrap_or_else(|p| p.into_inner());
     rec.end_pass_if_active(&*obj.state.host);
     let Some(seg) = rec.active_segment() else {
+        crate::trace::trace_cmdlist_rt_rejected(
+            "ClearDepthStencilView",
+            "no_segment",
+            1,
+            false,
+            true,
+        );
         return;
     };
     let cmd = seg.id;
     let clear_d = (clear_flags & D3D12_CLEAR_FLAG_DEPTH) != 0;
     let clear_s = (clear_flags & D3D12_CLEAR_FLAG_STENCIL) != 0;
-    if obj.state.host.features().selective_depth_stencil_clears && (clear_d != clear_s) {
-        let r = obj.state.host.clear_depth_stencil_planes(
+    let r = if obj.state.host.features().selective_depth_stencil_clears && (clear_d != clear_s) {
+        obj.state.host.clear_depth_stencil_planes(
             cmd,
             view,
             clear_d.then_some(depth),
             clear_s.then_some(stencil),
-        );
-        rec.record_err(r);
+        )
     } else {
-        let r = obj
-            .state
+        obj.state
             .host
-            .clear_depth_stencil(cmd, view, depth, stencil);
-        rec.record_err(r);
+            .clear_depth_stencil(cmd, view, depth, stencil)
+    };
+    if let Err(e) = &r {
+        crate::trace::trace_cmdlist_rt_rejected(
+            "ClearDepthStencilView",
+            crate::trace::classify_host_pipeline_error(e),
+            1,
+            false,
+            true,
+        );
     }
+    rec.record_err(r);
 }
 
 unsafe extern "win64" fn cmd_clear_render_target_view(
@@ -2693,15 +2891,42 @@ unsafe extern "win64" fn cmd_clear_render_target_view(
 ) {
     // SAFETY: Valid command list pointer.
     let Some(obj) = (unsafe { ID3D12GraphicsCommandList::from_raw(this) }) else {
+        crate::trace::trace_cmdlist_rt_rejected(
+            "ClearRenderTargetView",
+            "null_this",
+            1,
+            false,
+            false,
+        );
         return;
     };
     if color_rgba.is_null() {
+        crate::trace::trace_cmdlist_rt_rejected(
+            "ClearRenderTargetView",
+            "null_color",
+            1,
+            false,
+            false,
+        );
         return;
     }
     let Some(resolved) = obj.state.descriptors.resolve_cpu_handle(rtv) else {
+        let reason = if rtv.ptr == 0 {
+            "zero_handle"
+        } else {
+            "unresolved"
+        };
+        crate::trace::trace_cmdlist_rt_rejected("ClearRenderTargetView", reason, 1, false, false);
         return;
     };
     if resolved.entry.desc.ty != D3D12_DESCRIPTOR_HEAP_TYPE_RTV {
+        crate::trace::trace_cmdlist_rt_rejected(
+            "ClearRenderTargetView",
+            "wrong_heap",
+            1,
+            false,
+            false,
+        );
         return;
     }
     let view = {
@@ -2712,7 +2937,16 @@ unsafe extern "win64" fn cmd_clear_render_target_view(
             .unwrap_or_else(|p| p.into_inner());
         match slots.get(resolved.slot as usize) {
             Some(CpuDescriptorSlot::Rtv { view, .. }) => *view,
-            _ => return,
+            _ => {
+                crate::trace::trace_cmdlist_rt_rejected(
+                    "ClearRenderTargetView",
+                    "slot_empty",
+                    1,
+                    false,
+                    false,
+                );
+                return;
+            }
         }
     };
     // SAFETY: Checked non-null; the fixed four-float scalar color is read once with an unaligned
@@ -2725,13 +2959,31 @@ unsafe extern "win64" fn cmd_clear_render_target_view(
         .unwrap_or_else(|p| p.into_inner());
     rec.end_pass_if_active(&*obj.state.host);
     let Some(seg) = rec.active_segment() else {
+        crate::trace::trace_cmdlist_rt_rejected(
+            "ClearRenderTargetView",
+            "no_segment",
+            1,
+            false,
+            false,
+        );
         return;
     };
     let cmd = seg.id;
     let r = obj.state.host.clear_render_target(cmd, view, color);
-    if r.is_ok() {
-        crate::trace::record_render_target_clear();
-        crate::trace::trace_cmdlist_rt_event("ClearRenderTargetView", 1, false);
+    match &r {
+        Ok(()) => {
+            crate::trace::record_render_target_clear();
+            crate::trace::trace_cmdlist_rt_event("ClearRenderTargetView", 1, false);
+        }
+        Err(e) => {
+            crate::trace::trace_cmdlist_rt_rejected(
+                "ClearRenderTargetView",
+                crate::trace::classify_host_pipeline_error(e),
+                1,
+                false,
+                false,
+            );
+        }
     }
     rec.record_err(r);
 }

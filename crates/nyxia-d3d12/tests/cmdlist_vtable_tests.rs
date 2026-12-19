@@ -1149,6 +1149,7 @@ struct TelemetryFaultHost {
     fail_create_cmdlist: AtomicBool,
     fail_begin_cmdlist: AtomicBool,
     fail_clear_rt: AtomicBool,
+    fail_submit: AtomicBool,
 }
 
 impl HostGpu for TelemetryFaultHost {
@@ -1394,6 +1395,9 @@ impl HostGpu for TelemetryFaultHost {
         self.inner.fence_value(fence)
     }
     fn submit(&self, desc: &SubmitDesc<'_>) -> GpuResult<()> {
+        if self.fail_submit.load(Ordering::Acquire) {
+            return Err(GpuError::Unsupported("synthetic submit failure"));
+        }
         self.inner.submit(desc)
     }
     fn wait_fence(&self, fence: FenceId, value: u64, timeout_ns: Option<u64>) -> GpuResult<()> {
@@ -1688,4 +1692,427 @@ fn cmdlist_telemetry_counts_attempted_rejected_succeeded_indirect_clear_and_life
         release(rt_tex);
         release(rtv_heap);
     }
+}
+
+#[test]
+fn collect_closed_segments_with_resubmit_tracks_first_repeat_and_reset() {
+    let _telemetry_guard = TELEMETRY_LOCK.read().unwrap_or_else(|p| p.into_inner());
+    let cl = new_direct_list();
+    let dvt = unsafe { &*cl.vtbl };
+    let list = cl.as_void_ptr();
+
+    // Open command list cannot be collected.
+    assert!(cl.state.collect_closed_segments().is_none());
+    assert!(cl.state.collect_closed_segments_with_resubmit().is_none());
+
+    assert_eq!(unsafe { (dvt.close)(list) }, S_OK);
+
+    // Compatibility helper reads segments without marking submitted.
+    let compat_ids = cl
+        .state
+        .collect_closed_segments()
+        .expect("closed command list");
+    assert!(!compat_ids.is_empty());
+
+    // First collect is read-only and reports resubmitted=false until mark_submitted is called.
+    let (first_ids, first_resubmit) = cl
+        .state
+        .collect_closed_segments_with_resubmit()
+        .expect("first collect");
+    assert_eq!(first_ids, compat_ids);
+    assert!(!first_resubmit);
+
+    // Collecting again before mark_submitted still reports resubmitted=false.
+    let (unmarked_ids, unmarked_resubmit) = cl
+        .state
+        .collect_closed_segments_with_resubmit()
+        .expect("unmarked collect");
+    assert_eq!(unmarked_ids, first_ids);
+    assert!(!unmarked_resubmit);
+
+    // After mark_submitted, repeat submits before Reset report resubmitted=true.
+    cl.state.mark_submitted();
+    let (second_ids, second_resubmit) = cl
+        .state
+        .collect_closed_segments_with_resubmit()
+        .expect("second collect");
+    assert_eq!(second_ids, first_ids);
+    assert!(second_resubmit);
+    let (_, third_resubmit) = cl
+        .state
+        .collect_closed_segments_with_resubmit()
+        .expect("third collect");
+    assert!(third_resubmit);
+
+    // Reset clears closed and submitted_since_reset.
+    assert_eq!(
+        unsafe { (dvt.reset)(list, std::ptr::null_mut(), std::ptr::null_mut()) },
+        S_OK
+    );
+    assert!(cl.state.collect_closed_segments_with_resubmit().is_none());
+
+    assert_eq!(unsafe { (dvt.close)(list) }, S_OK);
+    let (after_reset_ids, after_reset_resubmit) = cl
+        .state
+        .collect_closed_segments_with_resubmit()
+        .expect("collect after reset");
+    assert!(!after_reset_ids.is_empty());
+    assert!(!after_reset_resubmit);
+}
+
+#[test]
+fn om_set_rt_and_clear_rejection_paths_preserve_state() {
+    use nyxia_d3d12::types::{
+        D3D12_CLEAR_FLAG_DEPTH, D3D12_DEPTH_STENCIL_VIEW_DESC, D3D12_DESCRIPTOR_HEAP_TYPE_DSV,
+        D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, DXGI_FORMAT_D32_FLOAT,
+    };
+
+    let _telemetry_guard = TELEMETRY_LOCK.read().unwrap_or_else(|p| p.into_inner());
+    let host: Arc<dyn HostGpu> = Arc::new(MockHost::new());
+    let dev = create_device(host);
+    let dev_vtbl = unsafe { &*dev.vtbl };
+
+    let make_heap = |ty: u32, count: u32| -> (*mut c_void, D3D12_CPU_DESCRIPTOR_HANDLE) {
+        let desc = D3D12_DESCRIPTOR_HEAP_DESC {
+            ty,
+            num_descriptors: count,
+            flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+            node_mask: 0,
+        };
+        let mut heap_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                (dev_vtbl.create_descriptor_heap)(
+                    dev.as_void_ptr(),
+                    &desc,
+                    &IID_ID3D12OBJECT,
+                    &mut heap_ptr,
+                )
+            },
+            S_OK
+        );
+        let cpu = unsafe {
+            let h = heap_ptr.cast::<nyxia_d3d12::heap::ID3D12DescriptorHeap>();
+            ((*(*h).vtbl).get_cpu_handle)(heap_ptr)
+        };
+        (heap_ptr, cpu)
+    };
+
+    let (rtv_heap, rtv_base) = make_heap(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 2);
+    let (dsv_heap, dsv_base) = make_heap(D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 2);
+    let rtv_empty = D3D12_CPU_DESCRIPTOR_HANDLE {
+        ptr: rtv_base.ptr + nyxia_d3d12::heap::DESCRIPTOR_HANDLE_INCREMENT as usize,
+    };
+    let dsv_empty = D3D12_CPU_DESCRIPTOR_HANDLE {
+        ptr: dsv_base.ptr + nyxia_d3d12::heap::DESCRIPTOR_HANDLE_INCREMENT as usize,
+    };
+
+    let heap_props = D3D12_HEAP_PROPERTIES {
+        ty: D3D12_HEAP_TYPE_DEFAULT,
+        cpu_page_property: 0,
+        memory_pool_preference: 0,
+        creation_node_mask: 1,
+        visible_node_mask: 1,
+    };
+    let make_tex = |fmt: u32, flags: u32| -> *mut c_void {
+        let desc = D3D12_RESOURCE_DESC {
+            dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            alignment: 0,
+            width: 4,
+            height: 4,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: fmt,
+            sample_desc: DXGI_SAMPLE_DESC {
+                count: 1,
+                quality: 0,
+            },
+            layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            flags,
+        };
+        let mut tex: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                (dev_vtbl.create_committed_resource)(
+                    dev.as_void_ptr(),
+                    &heap_props,
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    std::ptr::null(),
+                    &IID_ID3D12OBJECT,
+                    &mut tex,
+                )
+            },
+            S_OK
+        );
+        tex
+    };
+
+    let rt_tex = make_tex(
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+    );
+    let ds_tex = make_tex(
+        DXGI_FORMAT_D32_FLOAT,
+        D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+    );
+
+    let rtv_desc = D3D12_RENDER_TARGET_VIEW_DESC {
+        format: DXGI_FORMAT_UNKNOWN,
+        view_dimension: 4,
+        mip_slice: 0,
+        plane_slice: 0,
+    };
+    let dsv_desc = D3D12_DEPTH_STENCIL_VIEW_DESC {
+        format: DXGI_FORMAT_D32_FLOAT,
+        view_dimension: 4,
+        flags: 0,
+        mip_slice: 0,
+    };
+    unsafe {
+        (dev_vtbl.create_render_target_view)(dev.as_void_ptr(), rt_tex, &rtv_desc, rtv_base);
+        (dev_vtbl.create_depth_stencil_view)(dev.as_void_ptr(), ds_tex, &dsv_desc, dsv_base);
+    }
+
+    let mut alloc: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            (dev_vtbl.create_command_allocator)(
+                dev.as_void_ptr(),
+                D3D12_COMMAND_LIST_TYPE_DIRECT,
+                &IID_ID3D12OBJECT,
+                &mut alloc,
+            )
+        },
+        S_OK
+    );
+    let mut cl_ptr: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            (dev_vtbl.create_command_list)(
+                dev.as_void_ptr(),
+                0,
+                D3D12_COMMAND_LIST_TYPE_DIRECT,
+                alloc,
+                std::ptr::null_mut(),
+                &IID_ID3D12GRAPHICS_COMMAND_LIST,
+                &mut cl_ptr,
+            )
+        },
+        S_OK
+    );
+    let cl = cl_ptr.cast::<ID3D12GraphicsCommandList>();
+    let dvt = unsafe { &*(*cl).vtbl };
+    let zero = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: 0 };
+    let unresolved = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: 0xDEAD_BEEF };
+    let color = [0.1f32, 0.2, 0.3, 1.0];
+    let misaligned_buf = [0u8; 32];
+    let misaligned_rtv =
+        unsafe { misaligned_buf.as_ptr().add(1) } as *const D3D12_CPU_DESCRIPTOR_HANDLE;
+
+    unsafe {
+        // Exercise every OMSetRenderTargets rejection reason.
+        (dvt.om_set_render_targets)(
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+        );
+        (dvt.om_set_render_targets)(cl_ptr, 9, std::ptr::null(), 0, std::ptr::null());
+        (dvt.om_set_render_targets)(cl_ptr, 1, std::ptr::null(), 0, std::ptr::null());
+        (dvt.om_set_render_targets)(cl_ptr, 1, misaligned_rtv, 0, std::ptr::null());
+        (dvt.om_set_render_targets)(cl_ptr, 1, &zero, 1, std::ptr::null());
+        (dvt.om_set_render_targets)(cl_ptr, 1, &unresolved, 1, std::ptr::null());
+        (dvt.om_set_render_targets)(cl_ptr, 1, &dsv_base, 1, std::ptr::null());
+        (dvt.om_set_render_targets)(cl_ptr, 3, &rtv_base, 1, std::ptr::null()); // rtv_slot_oob
+        (dvt.om_set_render_targets)(cl_ptr, 2, &rtv_base, 1, std::ptr::null()); // rtv_slot_empty
+        (dvt.om_set_render_targets)(cl_ptr, 1, &zero, 0, std::ptr::null());
+        (dvt.om_set_render_targets)(cl_ptr, 1, &unresolved, 0, std::ptr::null());
+        (dvt.om_set_render_targets)(cl_ptr, 1, &dsv_base, 0, std::ptr::null());
+        (dvt.om_set_render_targets)(cl_ptr, 1, &rtv_empty, 0, std::ptr::null());
+        (dvt.om_set_render_targets)(cl_ptr, 0, std::ptr::null(), 0, &zero);
+        (dvt.om_set_render_targets)(cl_ptr, 0, std::ptr::null(), 0, &unresolved);
+        (dvt.om_set_render_targets)(cl_ptr, 0, std::ptr::null(), 0, &rtv_base);
+        (dvt.om_set_render_targets)(cl_ptr, 0, std::ptr::null(), 0, &dsv_empty);
+
+        // Exercise every ClearRenderTargetView and ClearDepthStencilView rejection reason.
+        (dvt.clear_render_target_view)(std::ptr::null_mut(), rtv_base, &color, 0, std::ptr::null());
+        (dvt.clear_render_target_view)(cl_ptr, rtv_base, std::ptr::null(), 0, std::ptr::null());
+        (dvt.clear_render_target_view)(cl_ptr, zero, &color, 0, std::ptr::null());
+        (dvt.clear_render_target_view)(cl_ptr, unresolved, &color, 0, std::ptr::null());
+        (dvt.clear_render_target_view)(cl_ptr, dsv_base, &color, 0, std::ptr::null());
+        (dvt.clear_render_target_view)(cl_ptr, rtv_empty, &color, 0, std::ptr::null());
+
+        (dvt.clear_depth_stencil_view)(
+            std::ptr::null_mut(),
+            dsv_base,
+            D3D12_CLEAR_FLAG_DEPTH,
+            1.0,
+            0,
+            0,
+            std::ptr::null(),
+        );
+        (dvt.clear_depth_stencil_view)(
+            cl_ptr,
+            zero,
+            D3D12_CLEAR_FLAG_DEPTH,
+            1.0,
+            0,
+            0,
+            std::ptr::null(),
+        );
+        (dvt.clear_depth_stencil_view)(
+            cl_ptr,
+            unresolved,
+            D3D12_CLEAR_FLAG_DEPTH,
+            1.0,
+            0,
+            0,
+            std::ptr::null(),
+        );
+        (dvt.clear_depth_stencil_view)(
+            cl_ptr,
+            rtv_base,
+            D3D12_CLEAR_FLAG_DEPTH,
+            1.0,
+            0,
+            0,
+            std::ptr::null(),
+        );
+        (dvt.clear_depth_stencil_view)(
+            cl_ptr,
+            dsv_empty,
+            D3D12_CLEAR_FLAG_DEPTH,
+            1.0,
+            0,
+            0,
+            std::ptr::null(),
+        );
+
+        // Valid bind/clear still succeed after all rejections, and Close returns S_OK.
+        (dvt.om_set_render_targets)(cl_ptr, 1, &rtv_base, 0, &dsv_base);
+        (dvt.clear_render_target_view)(cl_ptr, rtv_base, &color, 0, std::ptr::null());
+        (dvt.clear_depth_stencil_view)(
+            cl_ptr,
+            dsv_base,
+            D3D12_CLEAR_FLAG_DEPTH,
+            1.0,
+            0,
+            0,
+            std::ptr::null(),
+        );
+        assert_eq!((dvt.close)(cl_ptr), S_OK);
+    }
+
+    unsafe {
+        let release = |p: *mut c_void| {
+            let vtbl = &*(*p.cast::<ID3D12GraphicsCommandList>()).vtbl;
+            (vtbl.unknown.release)(p);
+        };
+        release(cl_ptr);
+        release(alloc);
+        release(ds_tex);
+        release(rt_tex);
+        release(dsv_heap);
+        release(rtv_heap);
+    }
+}
+
+const RESUBMIT_CHILD_ENV: &str = "NYXIA_RESUBMIT_CHILD_TEST";
+
+#[test]
+fn rejected_batch_child_does_not_mark_closed_list_submitted() {
+    if std::env::var_os(RESUBMIT_CHILD_ENV).is_none() {
+        return;
+    }
+    let host_impl = Arc::new(TelemetryFaultHost {
+        fail_submit: AtomicBool::new(true),
+        ..Default::default()
+    });
+    let host: Arc<dyn HostGpu> = host_impl.clone();
+    let tracker = Arc::new(nyxia_d3d12::resource::UploadTracker::default());
+    let queue_desc = nyxia_d3d12::types::D3D12_COMMAND_QUEUE_DESC {
+        ty: D3D12_COMMAND_LIST_TYPE_DIRECT,
+        priority: 0,
+        flags: 0,
+        node_mask: 0,
+    };
+    let queue = nyxia_d3d12::queue::new_command_queue(Arc::clone(&host), tracker, queue_desc);
+    let q_vt = unsafe { &*queue.vtbl };
+
+    let closed_cl = new_command_list(
+        Arc::clone(&host),
+        Arc::new(DescriptorRegistry::new()),
+        Arc::new(BufferAddressRegistry::default()),
+        D3D12_COMMAND_LIST_TYPE_DIRECT,
+        std::ptr::null_mut(),
+    )
+    .expect("closed list");
+    let open_cl = new_command_list(
+        Arc::clone(&host),
+        Arc::new(DescriptorRegistry::new()),
+        Arc::new(BufferAddressRegistry::default()),
+        D3D12_COMMAND_LIST_TYPE_DIRECT,
+        std::ptr::null_mut(),
+    )
+    .expect("open list");
+    let cl_vt = unsafe { &*closed_cl.vtbl };
+    assert_eq!(unsafe { (cl_vt.close)(closed_cl.as_void_ptr()) }, S_OK);
+
+    // Rejected batch [closed, open] must not mark `closed_cl` submitted or call host.submit.
+    let mixed = [closed_cl.as_void_ptr(), open_cl.as_void_ptr()];
+    unsafe { (q_vt.execute_command_lists)(queue.as_void_ptr(), 2, mixed.as_ptr()) };
+    assert_eq!(host_impl.inner.submissions(), 0);
+    assert_eq!(
+        closed_cl
+            .state
+            .collect_closed_segments_with_resubmit()
+            .expect("closed")
+            .1,
+        false
+    );
+
+    // First failing submit must report resubmitted=false; repeat must report resubmitted=true.
+    let single = [closed_cl.as_void_ptr()];
+    unsafe { (q_vt.execute_command_lists)(queue.as_void_ptr(), 1, single.as_ptr()) };
+    unsafe { (q_vt.execute_command_lists)(queue.as_void_ptr(), 1, single.as_ptr()) };
+    println!("RESUBMIT_CHILD_DONE");
+}
+
+#[test]
+fn rejected_mixed_batch_preserves_resubmitted_false_on_first_failing_submit() {
+    let exe = std::env::current_exe().expect("current_exe");
+    let out = std::process::Command::new(exe)
+        .args([
+            "--exact",
+            "rejected_batch_child_does_not_mark_closed_list_submitted",
+            "--nocapture",
+        ])
+        .env(RESUBMIT_CHILD_ENV, "1")
+        .output()
+        .expect("spawn child test");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "child failed:\nstdout={stdout}\nstderr={stderr}"
+    );
+    assert!(stdout.contains("RESUBMIT_CHILD_DONE"), "stdout={stdout}");
+    let lines: Vec<&str> = stderr
+        .lines()
+        .filter(|l| l.contains("ID3D12CommandQueue::ExecuteCommandLists submit failed:"))
+        .collect();
+    assert_eq!(lines.len(), 2, "expected 2 submit failure lines:\n{stderr}");
+    assert!(
+        lines[0].contains("resubmitted=false"),
+        "first failing submit must report resubmitted=false: {}",
+        lines[0]
+    );
+    assert!(
+        lines[1].contains("resubmitted=true"),
+        "repeat failing submit must report resubmitted=true: {}",
+        lines[1]
+    );
 }
