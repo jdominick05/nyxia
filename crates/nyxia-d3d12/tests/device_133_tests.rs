@@ -142,13 +142,13 @@ fn xbox_slot_133_binding_and_windows_tail_behavior() {
         assert_eq!(dev.state.device_origin, DeviceOrigin::Xbox);
         let vtbl = unsafe { *(dev_ptr as *const *const usize) };
         let raw133 = unsafe { *vtbl.add(133) };
-        let generic = discovery_vtbl().slots[(133 - 80) as usize] as usize;
-        let xbox = discovery_vtbl_xbox().slots[(133 - 80) as usize] as usize;
+        let generic = discovery_vtbl().slot_addr((133 - 80) as usize);
+        let xbox = discovery_vtbl_xbox().slot_addr((133 - 80) as usize);
         assert_eq!(raw133, xbox);
         assert_ne!(raw133, generic);
         // Other discovery slots remain generic E_NOTIMPL stubs.
         let raw132 = unsafe { *vtbl.add(132) };
-        assert_eq!(raw132, discovery_vtbl().slots[(132 - 80) as usize] as usize);
+        assert_eq!(raw132, discovery_vtbl().slot_addr((132 - 80) as usize));
         // Invalid device pointer fails validation.
         assert_eq!(
             unsafe {

@@ -28,8 +28,8 @@ use gantry_host_api::handle::{
 use gantry_host_api::mock::MockHost;
 use gantry_host_api::pipeline::{ComputePipelineDesc, GraphicsPipelineDesc, RootSignatureDesc};
 use gantry_host_api::resource::{
-    BufferDesc, BufferUsage, GpuAddress, MappedRange, MemoryClass, MemoryHeapDesc, ResourceState,
-    TextureDesc, TextureUsage, TextureViewDesc,
+    BufferDesc, BufferUsage, GpuAddress, MappedRange, MemoryClass, MemoryHeapDesc,
+    MemoryRequirements, ResourceState, TextureDesc, TextureUsage, TextureViewDesc,
 };
 use gantry_host_api::swapchain::{AcquiredImage, PresentResult, SwapchainDesc, SwapchainInfo};
 
@@ -62,7 +62,8 @@ use nyxia_d3d12::types::{
     D3D12_HEAP_FLAG_TOOLS_USE_MANUAL_WRITE_TRACKING, D3D12_HEAP_FLAGS_ACCEPTED_MASK,
     D3D12_HEAP_FLAGS_DOCUMENTED_MASK, D3D12_HEAP_FLAGS_REFUSED_MASK, D3D12_HEAP_PROPERTIES,
     D3D12_HEAP_TYPE_CUSTOM, D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_TYPE_READBACK,
-    D3D12_HEAP_TYPE_UPLOAD, D3D12_MIP_REGION, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DESC1,
+    D3D12_HEAP_TYPE_UPLOAD, D3D12_MIP_REGION, D3D12_RESOURCE_ALLOCATION_INFO,
+    D3D12_RESOURCE_ALLOCATION_INFO1, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DESC1,
     D3D12_RESOURCE_DIMENSION_TEXTURE1D, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
     D3D12_RESOURCE_DIMENSION_TEXTURE3D, D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER,
     D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
@@ -78,7 +79,7 @@ use nyxia_d3d12::types::{
 };
 use nyxia_d3d12::xbox_device::{
     ID3D12DeviceXboxDiscoveryVtbl, XBOX_DEVICE_EXT_BASE_SLOT, XBOX_DEVICE_EXT_SLOT_COUNT,
-    XboxDeviceExtensionFn, discovery_vtbl, discovery_vtbl_xbox,
+    XboxDeviceExtensionFn, XboxDeviceSretAllocInfo1Fn, discovery_vtbl, discovery_vtbl_xbox,
 };
 use nyxia_d3d12::{
     D3D12RuntimeContext, FrameSink, win64_d3d12_create_device, win64_d3d12_xbox_create_device,
@@ -218,8 +219,7 @@ fn slot127_fn(dev_ptr: *mut c_void) -> XboxDeviceExtensionFn {
 }
 
 fn xbox_slot127_handler() -> XboxDeviceExtensionFn {
-    let raw =
-        discovery_vtbl_xbox().slots[(127 - XBOX_DEVICE_EXT_BASE_SLOT as usize) as usize] as usize;
+    let raw = discovery_vtbl_xbox().slot_addr((127 - XBOX_DEVICE_EXT_BASE_SLOT as usize) as usize);
     // SAFETY: The Xbox discovery table binds slot 127 to the widened handler.
     unsafe { transmute::<usize, XboxDeviceExtensionFn>(raw) }
 }
@@ -881,6 +881,141 @@ impl HostGpu for RecordingHost {
     }
 }
 
+struct Slot108ReqHost {
+    inner: MockHost,
+    queried_textures: Mutex<Vec<TextureDesc>>,
+    return_size: u64,
+    return_align: u64,
+}
+
+impl Slot108ReqHost {
+    fn new(return_size: u64, return_align: u64) -> Self {
+        Self {
+            inner: MockHost::new(),
+            queried_textures: Mutex::new(Vec::new()),
+            return_size,
+            return_align,
+        }
+    }
+}
+
+impl HostGpu for Slot108ReqHost {
+    forward_hostgpu_rest!();
+
+    fn features(&self) -> &Features {
+        self.inner.features()
+    }
+
+    fn create_descriptor_heap(&self, desc: &DescriptorHeapDesc) -> GpuResult<DescriptorHeapId> {
+        self.inner.create_descriptor_heap(desc)
+    }
+
+    fn destroy_descriptor_heap(&self, heap: DescriptorHeapId) {
+        self.inner.destroy_descriptor_heap(heap);
+    }
+
+    fn create_buffer(&self, desc: &BufferDesc) -> GpuResult<BufferId> {
+        self.inner.create_buffer(desc)
+    }
+
+    fn destroy_buffer(&self, buffer: BufferId) {
+        self.inner.destroy_buffer(buffer);
+    }
+
+    fn buffer_address(&self, buffer: BufferId) -> GpuResult<GpuAddress> {
+        self.inner.buffer_address(buffer)
+    }
+
+    fn create_texture(&self, desc: &TextureDesc) -> GpuResult<TextureId> {
+        self.inner.create_texture(desc)
+    }
+
+    fn destroy_texture(&self, texture: TextureId) {
+        self.inner.destroy_texture(texture);
+    }
+
+    fn create_reserved_buffer(&self, desc: &BufferDesc) -> GpuResult<BufferId> {
+        self.inner.create_reserved_buffer(desc)
+    }
+
+    fn create_reserved_texture(&self, desc: &TextureDesc) -> GpuResult<TextureId> {
+        self.inner.create_reserved_texture(desc)
+    }
+
+    fn write_descriptors(
+        &self,
+        heap: DescriptorHeapId,
+        first: u32,
+        descriptors: &[Descriptor],
+    ) -> GpuResult<()> {
+        self.inner.write_descriptors(heap, first, descriptors)
+    }
+
+    fn descriptors_written(&self, range: DescriptorRange) {
+        self.inner.descriptors_written(range);
+    }
+
+    fn texture_memory_requirements(&self, desc: &TextureDesc) -> GpuResult<MemoryRequirements> {
+        self.queried_textures.lock().unwrap().push(*desc);
+        Ok(MemoryRequirements {
+            size: self.return_size,
+            alignment: self.return_align,
+        })
+    }
+}
+
+#[test]
+fn slot108_expands_full_mip_chain_for_host_and_takes_max_size() {
+    // Deliberately return base-mip-only size (64 KiB) with 4 KiB alignment to verify
+    // both expanded mip_levels passed to the host AND max(req.size, est_size).
+    let host = Arc::new(Slot108ReqHost::new(0x10000, 0x1000));
+    let dyn_host: Arc<dyn HostGpu> = host.clone();
+    with_xbox_device(dyn_host, |dev_ptr, _, _| {
+        let vtbl = unsafe { *(dev_ptr as *const *const usize) };
+        let f108 = unsafe { transmute::<usize, XboxDeviceSretAllocInfo1Fn>(*vtbl.add(108)) };
+        let mut desc = D3D12_RESOURCE_DESC::texture_2d(
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            128,
+            128,
+            D3D12_RESOURCE_FLAG_NONE,
+        );
+        desc.mip_levels = 0;
+        desc.alignment = 0x1000;
+
+        let mut out = D3D12_RESOURCE_ALLOCATION_INFO::default();
+        let mut info1 = [D3D12_RESOURCE_ALLOCATION_INFO1::default()];
+        let ret = unsafe {
+            f108(
+                dev_ptr,
+                std::ptr::from_mut(&mut out).cast(),
+                0,
+                1,
+                std::ptr::from_ref(&desc),
+                info1.as_mut_ptr(),
+            )
+        };
+        assert_eq!(ret, std::ptr::from_mut(&mut out));
+
+        let queried = host.queried_textures.lock().unwrap();
+        assert_eq!(queried.len(), 1);
+        // 128x128 full mip chain: 128, 64, 32, 16, 8, 4, 2, 1 => 8 mip levels.
+        assert_eq!(queried[0].mip_levels, 8);
+
+        // Full chain RGBA8 size is 87,380 bytes (> 64 KiB), so alignment promotes to 64 KiB
+        // and size rounds up to 0x20000 rather than trusting the under-reported 0x10000.
+        assert_eq!(out.alignment, 0x10000);
+        assert_eq!(out.size_in_bytes, 0x20000);
+        assert_eq!(
+            info1[0],
+            D3D12_RESOURCE_ALLOCATION_INFO1 {
+                offset: 0,
+                alignment: 0x10000,
+                size_in_bytes: 0x20000,
+            }
+        );
+    });
+}
+
 // ---------------------------------------------------------------------------
 // ABI/layout, constants, binding, origin, feature reporting
 // ---------------------------------------------------------------------------
@@ -1001,24 +1136,28 @@ fn slot127_binding_origin_preserves_slot133_slot76_and_feature_reporting() {
     let mut generic_ptrs = std::collections::HashSet::new();
     for i in 0..XBOX_DEVICE_EXT_SLOT_COUNT {
         assert!(
-            generic_ptrs.insert(generic.slots[i] as usize),
+            generic_ptrs.insert(generic.slot_addr(i)),
             "generic discovery slots must be pairwise distinct"
         );
     }
     assert_eq!(generic_ptrs.len(), 64);
     for i in 0..XBOX_DEVICE_EXT_SLOT_COUNT {
-        if i == 6 || i == 47 || i == 53 {
-            assert_ne!(xbox.slots[i] as usize, generic.slots[i] as usize);
+        if i == 6 || i == 28 || i == 47 || i == 53 {
+            assert_ne!(xbox.slot_addr(i), generic.slot_addr(i));
         } else {
             assert_eq!(
-                xbox.slots[i] as usize, generic.slots[i] as usize,
-                "only slots 86, 127, and 133 may be bound in the Xbox discovery tail"
+                xbox.slot_addr(i),
+                generic.slot_addr(i),
+                "only slots 86, 108, 127, and 133 may be bound in the Xbox discovery tail"
             );
         }
     }
-    assert_ne!(xbox.slots[47] as usize, xbox.slots[53] as usize);
-    assert_ne!(xbox.slots[6] as usize, xbox.slots[47] as usize);
-    assert_ne!(xbox.slots[6] as usize, xbox.slots[53] as usize);
+    assert_ne!(xbox.slot_addr(47), xbox.slot_addr(53));
+    assert_ne!(xbox.slot_addr(6), xbox.slot_addr(47));
+    assert_ne!(xbox.slot_addr(6), xbox.slot_addr(53));
+    assert_ne!(xbox.slot_addr(28), xbox.slot_addr(6));
+    assert_ne!(xbox.slot_addr(28), xbox.slot_addr(47));
+    assert_ne!(xbox.slot_addr(28), xbox.slot_addr(53));
 
     with_xbox_device(
         Arc::new(RecordingHost::new()) as Arc<dyn HostGpu>,
@@ -1026,16 +1165,17 @@ fn slot127_binding_origin_preserves_slot133_slot76_and_feature_reporting() {
             let dev = unsafe { &*(dev_ptr as *const ID3D12Device) };
             assert_eq!(dev.state.device_origin, DeviceOrigin::Xbox);
             let vtbl = unsafe { *(dev_ptr as *const *const usize) };
-            assert_eq!(unsafe { *vtbl.add(86) }, xbox.slots[6] as usize);
-            assert_eq!(unsafe { *vtbl.add(127) }, xbox.slots[47] as usize);
-            assert_eq!(unsafe { *vtbl.add(133) }, xbox.slots[53] as usize);
+            assert_eq!(unsafe { *vtbl.add(86) }, xbox.slot_addr(6));
+            assert_eq!(unsafe { *vtbl.add(108) }, xbox.slot_addr(28));
+            assert_eq!(unsafe { *vtbl.add(127) }, xbox.slot_addr(47));
+            assert_eq!(unsafe { *vtbl.add(133) }, xbox.slot_addr(53));
             assert_eq!(unsafe { *vtbl.add(127) }, f127 as usize);
             for i in 0..XBOX_DEVICE_EXT_SLOT_COUNT {
                 let slot = XBOX_DEVICE_EXT_BASE_SLOT as usize + i;
-                if slot != 86 && slot != 127 && slot != 133 {
+                if slot != 86 && slot != 108 && slot != 127 && slot != 133 {
                     assert_eq!(
                         unsafe { *vtbl.add(slot) },
-                        generic.slots[i] as usize,
+                        generic.slot_addr(i),
                         "Xbox discovery slot {slot} must remain the generic stub"
                     );
                 }
@@ -1095,8 +1235,8 @@ fn slot127_binding_origin_preserves_slot133_slot76_and_feature_reporting() {
             let dev = unsafe { &*(window_dev_ptr as *const ID3D12Device) };
             assert_eq!(dev.state.device_origin, DeviceOrigin::Windows);
             let vtbl = unsafe { *(window_dev_ptr as *const *const usize) };
-            assert_eq!(unsafe { *vtbl.add(127) }, generic.slots[47] as usize);
-            assert_ne!(unsafe { *vtbl.add(127) }, xbox.slots[47] as usize);
+            assert_eq!(unsafe { *vtbl.add(127) }, generic.slot_addr(47));
+            assert_ne!(unsafe { *vtbl.add(127) }, xbox.slot_addr(47));
             // Windows-origin slot 127 stays the generic E_NOTIMPL stub without dereferencing.
             let wf127 = slot127_fn(window_dev_ptr);
             let mut out: *mut c_void = 0xDEAD_BEEFusize as *mut c_void;

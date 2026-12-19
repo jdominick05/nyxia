@@ -760,6 +760,18 @@ pub struct D3D12_RESOURCE_ALLOCATION_INFO {
     pub alignment: u64,
 }
 
+/// `D3D12_RESOURCE_ALLOCATION_INFO1`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct D3D12_RESOURCE_ALLOCATION_INFO1 {
+    /// Byte offset from the start of the combined allocation.
+    pub offset: u64,
+    /// Required alignment in bytes.
+    pub alignment: u64,
+    /// Required size in bytes.
+    pub size_in_bytes: u64,
+}
+
 /// `D3D12_RESOURCE_DIMENSION`.
 pub type D3D12_RESOURCE_DIMENSION = u32;
 /// Unknown.

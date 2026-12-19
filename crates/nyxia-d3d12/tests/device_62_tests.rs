@@ -948,7 +948,7 @@ fn vtable_layout_and_origin_dispatch_invariants() {
         let discovery: std::collections::HashSet<usize> = discovery_vtbl_xbox()
             .slots
             .iter()
-            .map(|&f| f as usize)
+            .map(|f| f.addr())
             .collect();
         assert_eq!(discovery.len(), 64);
         assert!(!discovery.contains(&0));
@@ -957,11 +957,11 @@ fn vtable_layout_and_origin_dispatch_invariants() {
         // Discovery-region bindings are unchanged: slots 127/133 stay Xbox-specific.
         assert_eq!(
             raw_slot(xdev, 127),
-            discovery_vtbl_xbox().slots[(127 - 80) as usize] as usize
+            discovery_vtbl_xbox().slot_addr((127 - 80) as usize)
         );
         assert_eq!(
             raw_slot(xdev, 133),
-            discovery_vtbl_xbox().slots[(133 - 80) as usize] as usize
+            discovery_vtbl_xbox().slot_addr((133 - 80) as usize)
         );
 
         // Observed-shape success through the Xbox-origin raw slot 62.
@@ -1003,11 +1003,11 @@ fn vtable_layout_and_origin_dispatch_invariants() {
         // Windows discovery region retains generic bindings at 127/133.
         assert_eq!(
             raw_slot(wdev, 127),
-            discovery_vtbl().slots[(127 - 80) as usize] as usize
+            discovery_vtbl().slot_addr((127 - 80) as usize)
         );
         assert_eq!(
             raw_slot(wdev, 133),
-            discovery_vtbl().slots[(133 - 80) as usize] as usize
+            discovery_vtbl().slot_addr((133 - 80) as usize)
         );
 
         let f62 = slot62_fn(wdev);
