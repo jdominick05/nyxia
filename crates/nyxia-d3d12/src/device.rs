@@ -56,7 +56,9 @@ use crate::device_stubs::{
     dev_set_stable_power_state, dev_shader_cache_control,
 };
 use crate::dxgi::LUID;
-use crate::exports::{GuestAllocationOutcome, GuestResourceAllocator};
+use crate::exports::{
+    GuestAllocationOutcome, GuestMemoryPin, GuestMemoryPinner, GuestResourceAllocator,
+};
 use crate::fence::{FenceEventSignaler, new_fence_with_flags};
 use crate::heap::{
     CpuDescriptorSlot, DESCRIPTOR_HANDLE_INCREMENT, DescriptorRegistry, HeapCpuBacking, HeapEntry,
@@ -75,8 +77,10 @@ use crate::placement::{
 use crate::query_heap::{new_query_heap, validate_query_heap_desc};
 use crate::queue::new_command_queue_for_origin;
 use crate::resource::{
-    GuestAllocation, ID3D12Resource, ResourceHandle, UploadTracker, new_reserved_resource,
-    new_resource, new_resource_with_guest_allocation,
+    GuestAllocation, GuestVaSync, ID3D12Resource, ResourceHandle, UploadTracker,
+    is_committed_readable_guest_range, is_readable_page_protection, new_reserved_resource,
+    new_resource, new_resource_with_external_host_import, new_resource_with_guest_allocation,
+    new_resource_with_guest_va_sync,
 };
 use crate::root_sig::{ID3D12RootSignature, NyrsRootSignature, new_root_signature};
 use crate::shader::ShaderCache;
@@ -752,6 +756,8 @@ pub struct DeviceState {
     pub virtual_allocation_query: Option<crate::exports::VirtualAllocationQueryCallback>,
     /// Optional guest allocator for committed-resource creation (slots 27 and 127).
     pub resource_allocator: Option<Arc<dyn GuestResourceAllocator>>,
+    /// Optional guest virtual-memory pinner gating zero-copy host buffer imports.
+    pub memory_pinner: Option<Arc<dyn GuestMemoryPinner>>,
     /// Origin of this device; selects Windows vs Xbox slot-48/61/73/74/78/79 semantics.
     pub device_origin: DeviceOrigin,
     /// Last Xbox-origin slot-78 `SetFrameIntervalX` period in microseconds (`0` before first call).
@@ -764,6 +770,12 @@ pub struct DeviceState {
     pub(crate) frame_pipeline_token: AtomicU64,
     /// Virtual memory ranges registered via Xbox-origin slot 74.
     pub xbox_virtual_mappings: Mutex<Vec<XboxVirtualMemoryMapping>>,
+    /// Host buffers auto-imported from committed guest UMA regions on Xbox VA miss, paired
+    /// with their lifetime pins keeping each guest range alive until after `wait_idle()` and
+    /// `destroy_buffer()`.
+    ///
+    /// Also serializes concurrent auto-imports so a region is imported at most once.
+    pub(crate) uma_imported_regions: Mutex<Vec<(BufferId, Box<dyn GuestMemoryPin>)>>,
     /// Exact heap address of this COM object as registered in the live-device registry.
     ///
     /// Kept private so registration cannot be bypassed by external literal construction.
@@ -775,6 +787,22 @@ impl Drop for DeviceState {
         let this = self.com_this.load(Ordering::Acquire);
         if this != 0 {
             device_registry::unregister_device(this as *mut c_void);
+        }
+        let imported = self
+            .uma_imported_regions
+            .get_mut()
+            .unwrap_or_else(|p| p.into_inner());
+        if !imported.is_empty() {
+            if self.host.wait_idle().is_ok() {
+                for (id, pin) in imported.drain(..) {
+                    self.host.destroy_buffer(id);
+                    drop(pin);
+                }
+            } else {
+                for (_id, pin) in imported.drain(..) {
+                    std::mem::forget(pin);
+                }
+            }
         }
     }
 }
@@ -939,6 +967,7 @@ pub fn create_device_with_callbacks(
         event_signaler,
         virtual_allocation_query,
         None,
+        None,
         DeviceOrigin::Windows,
     )
 }
@@ -954,6 +983,7 @@ pub(crate) fn create_device_with_callbacks_and_origin(
     event_signaler: Option<FenceEventSignaler>,
     virtual_allocation_query: Option<crate::exports::VirtualAllocationQueryCallback>,
     resource_allocator: Option<Arc<dyn GuestResourceAllocator>>,
+    memory_pinner: Option<Arc<dyn GuestMemoryPinner>>,
     device_origin: DeviceOrigin,
 ) -> ComPtr<ID3D12Device> {
     let vtbl: &'static ID3D12DeviceVtbl = match device_origin {
@@ -971,12 +1001,14 @@ pub(crate) fn create_device_with_callbacks_and_origin(
             event_signaler,
             virtual_allocation_query,
             resource_allocator,
+            memory_pinner,
             device_origin,
             xbox_frame_interval_us: AtomicU32::new(0),
             xbox_frame_latency: AtomicU32::new(0),
             xbox_frame_event_count: AtomicU32::new(0),
             frame_pipeline_token: AtomicU64::new(0),
             xbox_virtual_mappings: Mutex::new(Vec::new()),
+            uma_imported_regions: Mutex::new(Vec::new()),
             com_this: AtomicUsize::new(0),
         },
     );
@@ -2842,6 +2874,79 @@ fn resolve_descriptor_destination(
     Some(resolved)
 }
 
+fn resolve_or_auto_import_xbox_host_address(
+    dev: &DeviceState,
+    guest_va: u64,
+) -> Option<(u64, u64)> {
+    if let Some(res) = dev.buffer_addrs.resolve_host_address(&*dev.host, guest_va) {
+        return Some(res);
+    }
+    if dev.device_origin != DeviceOrigin::Xbox || guest_va == 0 {
+        return None;
+    }
+    let query = dev.virtual_allocation_query.as_ref()?;
+    let pinner = dev.memory_pinner.as_ref()?;
+    let guest_va_usize = usize::try_from(guest_va).ok()?;
+    let info = query(guest_va_usize)?;
+    if !info.committed
+        || !is_readable_page_protection(info.protection)
+        || info.region_base == 0
+        || info.region_size == 0
+    {
+        return None;
+    }
+    let region_base_u64 = info.region_base as u64;
+    let region_size_u64 = info.region_size as u64;
+    let region_end_u64 = region_base_u64.checked_add(region_size_u64)?;
+    if guest_va < region_base_u64 || guest_va >= region_end_u64 {
+        return None;
+    }
+    let align = dev.host.host_memory_import_alignment()?;
+    if align == 0 || region_base_u64 % align != 0 || region_size_u64 % align != 0 {
+        return None;
+    }
+    let mut imported = dev
+        .uma_imported_regions
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    // Double-checked locking prevents duplicate concurrent imports of the same region.
+    if let Some(res) = dev.buffer_addrs.resolve_host_address(&*dev.host, guest_va) {
+        return Some(res);
+    }
+    let pin = pinner.pin_readable(info.region_base, info.region_size)?;
+    let desc = BufferDesc::new(
+        region_size_u64,
+        BufferUsage {
+            copy_source: true,
+            copy_dest: true,
+            vertex: true,
+            index: true,
+            constant: true,
+            shader_read: true,
+            unordered_access: true,
+            indirect: true,
+        },
+    )
+    .in_memory(MemoryClass::Upload);
+    // SAFETY: `pin` guarantees that `[info.region_base .. info.region_base + info.region_size)`
+    // stays committed and CPU-readable against release, decommit, and unreadable protection
+    // changes until after `wait_idle()` and `destroy_buffer()` in `DeviceState::drop` (or is
+    // leaked via `mem::forget` if `wait_idle()` fails), and both base and size are multiples of
+    // `host_memory_import_alignment()`.
+    let buf_id = match unsafe { dev.host.import_host_buffer(&desc, info.region_base) } {
+        Ok(id) => id,
+        Err(_) => {
+            drop(pin);
+            return None;
+        }
+    };
+    imported.push((buf_id, pin));
+    dev.buffer_addrs
+        .insert(region_base_u64, region_size_u64, buf_id);
+    drop(imported);
+    dev.buffer_addrs.resolve_host_address(&*dev.host, guest_va)
+}
+
 unsafe extern "win64" fn dev_create_constant_buffer_view(
     this: *mut c_void,
     desc: *const D3D12_CONSTANT_BUFFER_VIEW_DESC,
@@ -2862,10 +2967,8 @@ unsafe extern "win64" fn dev_create_constant_buffer_view(
     };
     // SAFETY: Checked non-null.
     let d = unsafe { *desc };
-    let (address, size) = if let Some((host_addr, rem)) = dev
-        .state
-        .buffer_addrs
-        .resolve_host_address(&*dev.state.host, d.buffer_location)
+    let (address, size) = if let Some((host_addr, rem)) =
+        resolve_or_auto_import_xbox_host_address(&dev.state, d.buffer_location)
     {
         let clamped = u64::from(d.size_in_bytes).min(rem);
         if clamped == 0 && dev.state.device_origin == DeviceOrigin::Xbox {
@@ -2922,13 +3025,26 @@ unsafe extern "win64" fn dev_create_shader_resource_view(
                     stride,
                 )
             };
-            let base = dev
+            let base = if let Some(addr) = dev
                 .state
                 .host
                 .buffer_address(buf_id)
                 .ok()
                 .filter(|&b| b != 0)
-                .unwrap_or(res.state.inner.gpu_address);
+            {
+                addr
+            } else if dev.state.device_origin == DeviceOrigin::Xbox {
+                let Some((addr, _)) = resolve_or_auto_import_xbox_host_address(
+                    &dev.state,
+                    res.state.inner.gpu_address,
+                ) else {
+                    trace_va_translate_miss("CreateShaderResourceView", "unmapped_va");
+                    return;
+                };
+                addr
+            } else {
+                res.state.inner.gpu_address
+            };
             let Some(address) = base.checked_add(offset) else {
                 return;
             };
@@ -3025,13 +3141,26 @@ unsafe extern "win64" fn dev_create_unordered_access_view(
                     typed_fmt,
                 )
             };
-            let base = dev
+            let base = if let Some(addr) = dev
                 .state
                 .host
                 .buffer_address(buf_id)
                 .ok()
                 .filter(|&b| b != 0)
-                .unwrap_or(res.state.inner.gpu_address);
+            {
+                addr
+            } else if dev.state.device_origin == DeviceOrigin::Xbox {
+                let Some((addr, _)) = resolve_or_auto_import_xbox_host_address(
+                    &dev.state,
+                    res.state.inner.gpu_address,
+                ) else {
+                    trace_va_translate_miss("CreateUnorderedAccessView", "unmapped_va");
+                    return;
+                };
+                addr
+            } else {
+                res.state.inner.gpu_address
+            };
             let Some(address) = base.checked_add(offset) else {
                 return;
             };
@@ -6635,10 +6764,7 @@ unsafe fn xbox_create_shader_resource_view_x_inner(
             trace.status = "unmapped-va";
             return S_OK;
         };
-        let Some((address, rem)) = dev
-            .state
-            .buffer_addrs
-            .resolve_host_address(&*dev.state.host, guest_addr)
+        let Some((address, rem)) = resolve_or_auto_import_xbox_host_address(&dev.state, guest_addr)
         else {
             trace_va_translate_miss("CreateShaderResourceViewX", "unmapped_va");
             trace.status = "unmapped-va";
@@ -6784,10 +6910,7 @@ unsafe fn xbox_create_unordered_access_view_x_inner(
             trace.status = "unmapped-va";
             return;
         };
-        let Some((address, rem)) = dev
-            .state
-            .buffer_addrs
-            .resolve_host_address(&*dev.state.host, guest_addr)
+        let Some((address, rem)) = resolve_or_auto_import_xbox_host_address(&dev.state, guest_addr)
         else {
             trace_va_translate_miss("CreateUnorderedAccessViewX", "unmapped_va");
             trace.status = "unmapped-va";
@@ -6941,20 +7064,144 @@ unsafe fn xbox_create_placed_resource_x_inner(
         Some(guid) => guid as *const GUID,
         None => std::ptr::null(),
     };
-    let (handle, gpu_address) = match gantry_desc {
+    let res = match gantry_desc {
         GantryResourceDesc::Buffer(buf_desc) => {
-            let buf_id = match dev.state.host.create_buffer(&buf_desc) {
-                Ok(id) => id,
-                Err(error) => {
-                    trace.backing = "none";
-                    return map_resource_host_error(error);
+            if let Some(query) = dev
+                .state
+                .virtual_allocation_query
+                .as_ref()
+                .cloned()
+                .filter(|q| is_committed_readable_guest_range(q, resource_location, rd.width))
+            {
+                let upload_buf_desc = BufferDesc {
+                    memory: MemoryClass::Upload,
+                    ..buf_desc
+                };
+                let import_aligned =
+                    dev.state
+                        .host
+                        .host_memory_import_alignment()
+                        .is_some_and(|align| {
+                            align > 0 && resource_location % align == 0 && rd.width % align == 0
+                        });
+                let imported_pair = if import_aligned {
+                    if let Some(pin) =
+                        dev.state.memory_pinner.as_ref().and_then(|p| {
+                            p.pin_readable(resource_location as usize, rd.width as usize)
+                        })
+                    {
+                        // SAFETY: `is_committed_readable_guest_range` verified coverage and `pin`
+                        // prevents release, decommit, or readability revocation until after
+                        // `wait_idle()` and `destroy_buffer()` in `ResourceInner::drop` (or is
+                        // leaked via `mem::forget` if `wait_idle()` fails); base and size are
+                        // multiples of `host_memory_import_alignment()`.
+                        match unsafe {
+                            dev.state
+                                .host
+                                .import_host_buffer(&upload_buf_desc, resource_location as usize)
+                        } {
+                            Ok(buf_id) => Some((buf_id, pin)),
+                            Err(_) => {
+                                drop(pin);
+                                None
+                            }
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some((buf_id, pin)) = imported_pair {
+                    dev.state
+                        .buffer_addrs
+                        .insert(resource_location, rd.width, buf_id);
+                    trace.backing = "buffer-imported";
+                    new_resource_with_external_host_import(
+                        Arc::clone(&dev.state.host),
+                        ResourceHandle::Buffer(buf_id),
+                        rd,
+                        D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT),
+                        D3D12_HEAP_FLAG_NONE,
+                        MemoryClass::Upload,
+                        resource_location,
+                        &dev.state.upload_tracker,
+                        resource_location as usize,
+                        pin,
+                    )
+                } else {
+                    let buf_id = match dev.state.host.create_buffer(&upload_buf_desc) {
+                        Ok(id) => id,
+                        Err(error) => {
+                            trace.backing = "none";
+                            return map_resource_host_error(error);
+                        }
+                    };
+                    if is_committed_readable_guest_range(&query, resource_location, rd.width) {
+                        let mut mapped = match dev.state.host.map_buffer(buf_id, 0, rd.width) {
+                            Ok(m) => m,
+                            Err(error) => {
+                                dev.state.host.destroy_buffer(buf_id);
+                                trace.backing = "none";
+                                return map_resource_host_error(error);
+                            }
+                        };
+                        // SAFETY: `is_committed_readable_guest_range` verified that
+                        // `[resource_location .. resource_location + rd.width)` is committed,
+                        // CPU-readable, and fits in `usize`.
+                        let src = unsafe {
+                            std::slice::from_raw_parts(
+                                resource_location as usize as *const u8,
+                                rd.width as usize,
+                            )
+                        };
+                        let write_res = mapped.write(0, src);
+                        dev.state.host.unmap_buffer(mapped);
+                        if let Err(error) = write_res {
+                            dev.state.host.destroy_buffer(buf_id);
+                            trace.backing = "none";
+                            return map_resource_host_error(error);
+                        }
+                    }
+                    dev.state
+                        .buffer_addrs
+                        .insert(resource_location, rd.width, buf_id);
+                    trace.backing = "buffer-upload-sync";
+                    new_resource_with_guest_va_sync(
+                        Arc::clone(&dev.state.host),
+                        ResourceHandle::Buffer(buf_id),
+                        rd,
+                        D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT),
+                        D3D12_HEAP_FLAG_NONE,
+                        MemoryClass::Upload,
+                        resource_location,
+                        &dev.state.upload_tracker,
+                        GuestVaSync::new(resource_location as usize, rd.width as usize, query),
+                    )
                 }
-            };
-            dev.state
-                .buffer_addrs
-                .insert(resource_location, rd.width, buf_id);
-            trace.backing = "buffer";
-            (ResourceHandle::Buffer(buf_id), resource_location)
+            } else {
+                let buf_id = match dev.state.host.create_buffer(&buf_desc) {
+                    Ok(id) => id,
+                    Err(error) => {
+                        trace.backing = "none";
+                        return map_resource_host_error(error);
+                    }
+                };
+                dev.state
+                    .buffer_addrs
+                    .insert(resource_location, rd.width, buf_id);
+                trace.backing = "buffer";
+                new_resource(
+                    Arc::clone(&dev.state.host),
+                    ResourceHandle::Buffer(buf_id),
+                    rd,
+                    D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT),
+                    D3D12_HEAP_FLAG_NONE,
+                    MemoryClass::Device,
+                    resource_location,
+                    &dev.state.upload_tracker,
+                )
+            }
         }
         GantryResourceDesc::Texture(tex_desc, format) => {
             let tex_id = match dev.state.host.create_texture(&tex_desc) {
@@ -6965,19 +7212,18 @@ unsafe fn xbox_create_placed_resource_x_inner(
                 }
             };
             trace.backing = "texture";
-            (ResourceHandle::Texture { id: tex_id, format }, 0)
+            new_resource(
+                Arc::clone(&dev.state.host),
+                ResourceHandle::Texture { id: tex_id, format },
+                rd,
+                D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT),
+                D3D12_HEAP_FLAG_NONE,
+                MemoryClass::Device,
+                0,
+                &dev.state.upload_tracker,
+            )
         }
     };
-    let res = new_resource(
-        Arc::clone(&dev.state.host),
-        handle,
-        rd,
-        D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT),
-        D3D12_HEAP_FLAG_NONE,
-        MemoryClass::Device,
-        gpu_address,
-        &dev.state.upload_tracker,
-    );
     return_com_interface(res, riid_ptr, ppv_resource)
 }
 

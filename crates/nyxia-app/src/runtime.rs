@@ -44,9 +44,9 @@ use nyxia_d3d12::types::{
     DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC,
 };
 use nyxia_d3d12::{
-    D3D12RuntimeContext, EventSignalerCallback, FrameSink, GuestAllocationOutcome,
-    GuestResourceAllocator, GuestVirtualAllocation, SessionHostGpu, VirtualAllocationQueryCallback,
-    d3d12_export_table,
+    D3D12RuntimeContext, EventSignalerCallback, FrameSink, GuestAllocationOutcome, GuestMemoryPin,
+    GuestMemoryPinner, GuestResourceAllocator, GuestVirtualAllocation, SessionHostGpu,
+    VirtualAllocationQueryCallback, d3d12_export_table,
 };
 use nyxia_d3d12::{allocator::ID3D12CommandAllocatorVtbl, cmdlist::ID3D12GraphicsCommandListVtbl};
 use nyxia_hle::pe::{
@@ -537,8 +537,34 @@ pub(crate) fn kernel_guest_resource_allocator(
     })
 }
 
-/// Build a D3D12 runtime context with both the guest virtual-allocation query and the
-/// HLE-backed committed-resource guest allocator installed.
+struct KernelGuestMemoryPin(#[allow(dead_code)] nyxia_hle::kernel::VirtualRangePin);
+
+impl GuestMemoryPin for KernelGuestMemoryPin {}
+
+struct KernelGuestMemoryPinner {
+    kernel: Arc<KernelContext>,
+}
+
+impl GuestMemoryPinner for KernelGuestMemoryPinner {
+    fn pin_readable(&self, addr: usize, size: usize) -> Option<Box<dyn GuestMemoryPin>> {
+        self.kernel
+            .pin_virtual_range(addr, size)
+            .map(|pin| Box::new(KernelGuestMemoryPin(pin)) as Box<dyn GuestMemoryPin>)
+    }
+}
+
+/// Adapt `KernelContext`'s tracked guest virtual-memory pinning to the `nyxia-d3d12` pinner
+/// interface gating zero-copy host buffer imports.
+pub(crate) fn kernel_guest_memory_pinner(
+    kernel: &Arc<KernelContext>,
+) -> Arc<dyn GuestMemoryPinner> {
+    Arc::new(KernelGuestMemoryPinner {
+        kernel: Arc::clone(kernel),
+    })
+}
+
+/// Build a D3D12 runtime context with the guest virtual-allocation query, the HLE-backed
+/// committed-resource guest allocator, and the guest virtual-memory pinner installed.
 pub(crate) fn build_d3d12_runtime_context(
     host: Arc<dyn HostGpu>,
     frame_sink: Arc<FrameSink>,
@@ -548,6 +574,7 @@ pub(crate) fn build_d3d12_runtime_context(
     D3D12RuntimeContext::new(host, frame_sink, event_signaler)
         .with_virtual_allocation_query(kernel_virtual_allocation_query(kernel))
         .with_guest_resource_allocator(kernel_guest_resource_allocator(kernel))
+        .with_guest_memory_pinner(kernel_guest_memory_pinner(kernel))
 }
 
 struct TempDir(PathBuf);

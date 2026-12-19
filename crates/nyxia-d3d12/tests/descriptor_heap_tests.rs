@@ -120,6 +120,12 @@ struct RecordingHost {
     fail_view_at: Mutex<Option<usize>>,
     bda_override: Mutex<Option<u64>>,
     bda_error: Mutex<Option<GpuError>>,
+    import_alignment: Mutex<Option<u64>>,
+    import_calls: Mutex<Vec<(BufferDesc, usize)>>,
+    imported_buffers: Mutex<BTreeMap<BufferId, u64>>,
+    destroyed_buffers: Mutex<Vec<BufferId>>,
+    lifecycle_events: Mutex<Vec<String>>,
+    next_import_id: Mutex<u32>,
     view_create_calls: Mutex<Vec<TextureViewDesc>>,
     view_destroy_calls: Mutex<Vec<TextureViewId>>,
 }
@@ -158,6 +164,12 @@ impl RecordingHost {
             fail_view_at: Mutex::new(None),
             bda_override: Mutex::new(None),
             bda_error: Mutex::new(None),
+            import_alignment: Mutex::new(None),
+            import_calls: Mutex::new(Vec::new()),
+            imported_buffers: Mutex::new(BTreeMap::new()),
+            destroyed_buffers: Mutex::new(Vec::new()),
+            lifecycle_events: Mutex::new(Vec::new()),
+            next_import_id: Mutex::new(500),
             view_create_calls: Mutex::new(Vec::new()),
             view_destroy_calls: Mutex::new(Vec::new()),
         }
@@ -199,6 +211,26 @@ impl RecordingHost {
 
     fn set_bda_error(&self, error: Option<GpuError>) {
         *self.bda_error.lock().unwrap() = error;
+    }
+
+    fn set_import_alignment(&self, align: Option<u64>) {
+        *self.import_alignment.lock().unwrap() = align;
+    }
+
+    fn import_calls(&self) -> Vec<(BufferDesc, usize)> {
+        self.import_calls.lock().unwrap().clone()
+    }
+
+    fn destroyed_buffers(&self) -> Vec<BufferId> {
+        self.destroyed_buffers.lock().unwrap().clone()
+    }
+
+    fn lifecycle_events(&self) -> Vec<String> {
+        self.lifecycle_events.lock().unwrap().clone()
+    }
+
+    fn clear_lifecycle_events(&self) {
+        self.lifecycle_events.lock().unwrap().clear();
     }
 
     fn clear_root_descriptor_calls(&self) {
@@ -471,6 +503,10 @@ macro_rules! forward_hostgpu_rest {
         }
 
         fn wait_idle(&self) -> GpuResult<()> {
+            self.lifecycle_events
+                .lock()
+                .unwrap()
+                .push("wait_idle".to_string());
             self.inner.wait_idle()
         }
 
@@ -544,7 +580,29 @@ impl HostGpu for RecordingHost {
         if let Some(addr) = *self.bda_override.lock().unwrap() {
             return Ok(addr);
         }
+        if let Some(&addr) = self.imported_buffers.lock().unwrap().get(&buffer) {
+            return Ok(addr);
+        }
         self.inner.buffer_address(buffer)
+    }
+
+    fn host_memory_import_alignment(&self) -> Option<u64> {
+        *self.import_alignment.lock().unwrap()
+    }
+
+    unsafe fn import_host_buffer(&self, desc: &BufferDesc, host_ptr: usize) -> GpuResult<BufferId> {
+        self.import_calls.lock().unwrap().push((*desc, host_ptr));
+        let mut next = self.next_import_id.lock().unwrap();
+        let idx = *next;
+        *next += 1;
+        let id = BufferId::new(idx, 1);
+        let bda = 0x0000_0004_0000_0000 + u64::from(idx) * 0x10_0000;
+        self.imported_buffers.lock().unwrap().insert(id, bda);
+        self.lifecycle_events
+            .lock()
+            .unwrap()
+            .push(format!("import:{idx}"));
+        Ok(id)
     }
 
     fn create_buffer(&self, desc: &BufferDesc) -> GpuResult<BufferId> {
@@ -552,6 +610,20 @@ impl HostGpu for RecordingHost {
     }
 
     fn destroy_buffer(&self, buffer: BufferId) {
+        self.destroyed_buffers.lock().unwrap().push(buffer);
+        self.lifecycle_events
+            .lock()
+            .unwrap()
+            .push(format!("destroy:{}", buffer.index()));
+        if self
+            .imported_buffers
+            .lock()
+            .unwrap()
+            .remove(&buffer)
+            .is_some()
+        {
+            return;
+        }
         self.inner.destroy_buffer(buffer);
     }
 
@@ -7789,4 +7861,325 @@ fn xbox_va_to_bda_all_six_paths_and_fail_closed() {
         assert_eq!(com_release(placed_res), 0);
         assert_eq!(com_release(dp), 0);
     }
+}
+
+#[test]
+fn xbox_uma_auto_import_on_view_va_miss_and_cleanup() {
+    use gantry_host_api::resource::MemoryClass;
+    use nyxia_d3d12::com::IID_ID3D12DEVICE11;
+    use nyxia_d3d12::exports::{
+        GuestMemoryPin, GuestMemoryPinner, GuestVirtualAllocation, VirtualAllocationQueryCallback,
+    };
+    use nyxia_d3d12::trace::guid_to_bytes;
+    use nyxia_d3d12::{D3D12RuntimeContext, FrameSink, win64_d3d12_xbox_create_device};
+    use std::alloc::{Layout, alloc_zeroed, dealloc};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct TestPin(Arc<AtomicBool>);
+    impl GuestMemoryPin for TestPin {}
+    impl Drop for TestPin {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+    struct TestPinner {
+        allow: bool,
+        dropped: Arc<AtomicBool>,
+    }
+    impl GuestMemoryPinner for TestPinner {
+        fn pin_readable(&self, _addr: usize, _size: usize) -> Option<Box<dyn GuestMemoryPin>> {
+            self.allow
+                .then(|| Box::new(TestPin(Arc::clone(&self.dropped))) as Box<dyn GuestMemoryPin>)
+        }
+    }
+
+    const PAGE_ALIGN: usize = 4096;
+    const REGION_SIZE: usize = 8192;
+    const PAGE_NOACCESS: u32 = 0x01;
+    const PAGE_READWRITE: u32 = 0x04;
+    const PAGE_GUARD: u32 = 0x100;
+    const UNCOMMITTED_VA: u64 = 0x0000_0500_0000_0000;
+    const GUARDED_VA: u64 = 0x0000_0500_0001_0000;
+    const NOACCESS_VA: u64 = 0x0000_0500_0002_0000;
+    const UNALIGNED_REGION_VA: u64 = 0x0000_0500_0003_0010;
+
+    let layout = Layout::from_size_align(REGION_SIZE, PAGE_ALIGN).unwrap();
+    let ptr = unsafe { alloc_zeroed(layout) };
+    assert!(!ptr.is_null());
+    let base = ptr as usize;
+
+    let query: VirtualAllocationQueryCallback = Arc::new(move |addr: usize| {
+        if addr >= base && addr < base + REGION_SIZE {
+            Some(GuestVirtualAllocation {
+                allocation_base: base,
+                allocation_size: REGION_SIZE,
+                region_base: base,
+                region_size: REGION_SIZE,
+                committed: true,
+                protection: PAGE_READWRITE,
+            })
+        } else if addr == UNCOMMITTED_VA as usize {
+            Some(GuestVirtualAllocation {
+                allocation_base: addr,
+                allocation_size: PAGE_ALIGN,
+                region_base: addr,
+                region_size: PAGE_ALIGN,
+                committed: false,
+                protection: PAGE_READWRITE,
+            })
+        } else if addr == GUARDED_VA as usize {
+            Some(GuestVirtualAllocation {
+                allocation_base: addr,
+                allocation_size: PAGE_ALIGN,
+                region_base: addr,
+                region_size: PAGE_ALIGN,
+                committed: true,
+                protection: PAGE_READWRITE | PAGE_GUARD,
+            })
+        } else if addr == NOACCESS_VA as usize {
+            Some(GuestVirtualAllocation {
+                allocation_base: addr,
+                allocation_size: PAGE_ALIGN,
+                region_base: addr,
+                region_size: PAGE_ALIGN,
+                committed: true,
+                protection: PAGE_NOACCESS,
+            })
+        } else if addr == UNALIGNED_REGION_VA as usize {
+            Some(GuestVirtualAllocation {
+                allocation_base: addr,
+                allocation_size: PAGE_ALIGN,
+                region_base: addr,
+                region_size: PAGE_ALIGN,
+                committed: true,
+                protection: PAGE_READWRITE,
+            })
+        } else {
+            None
+        }
+    });
+
+    let pin_dropped = Arc::new(AtomicBool::new(false));
+    let host = Arc::new(RecordingHost::new());
+    host.set_import_alignment(Some(PAGE_ALIGN as u64));
+    let ctx = D3D12RuntimeContext::new(
+        Arc::clone(&host) as Arc<dyn HostGpu>,
+        Arc::new(FrameSink::new()),
+        None,
+    )
+    .with_virtual_allocation_query(Arc::clone(&query))
+    .with_guest_memory_pinner(Arc::new(TestPinner {
+        allow: true,
+        dropped: Arc::clone(&pin_dropped),
+    }));
+    let _guard = ctx.enter();
+
+    let riid = guid_to_bytes(&IID_ID3D12DEVICE11);
+    let mut dp: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            win64_d3d12_xbox_create_device(std::ptr::null_mut(), std::ptr::null(), &riid, &mut dp)
+        },
+        S_OK
+    );
+    let dev = unsafe { &*(dp as *const ID3D12Device) };
+    let dvt = unsafe { &*dev.vtbl };
+    let dev_vtbl_raw = unsafe { *(dp as *const *const usize) };
+
+    let heap_desc = D3D12_DESCRIPTOR_HEAP_DESC {
+        ty: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        num_descriptors: 16,
+        flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+        node_mask: 0,
+    };
+    let mut heap: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            (dvt.create_descriptor_heap)(dp, &heap_desc, &IID_ID3D12DESCRIPTOR_HEAP, &mut heap)
+        },
+        S_OK
+    );
+    let cpu0 = {
+        let obj = unsafe { &*(heap as *const ID3D12DescriptorHeap) };
+        unsafe { ((*obj.vtbl).get_cpu_handle)(heap) }
+    };
+    let read_slot = |slot: usize| -> CpuDescriptorSlot {
+        let obj = unsafe { &*(heap as *const ID3D12DescriptorHeap) };
+        obj.state.entry.slots.read().expect("slots lock")[slot]
+    };
+
+    type Slot70Fn = unsafe extern "win64" fn(
+        *mut c_void,
+        *const c_void,
+        u64,
+        *const c_void,
+        usize,
+        *const c_void,
+        *const GUID,
+        *mut *mut c_void,
+    ) -> HRESULT;
+    let slot70: Slot70Fn = unsafe { transmute::<usize, Slot70Fn>(*dev_vtbl_raw.add(70)) };
+    type Slot71Fn = unsafe extern "win64" fn(
+        *mut c_void,
+        *const c_void,
+        *const c_void,
+        D3D12_CPU_DESCRIPTOR_HANDLE,
+    );
+    let slot71: Slot71Fn = unsafe { transmute::<usize, Slot71Fn>(*dev_vtbl_raw.add(71)) };
+
+    let res_desc = D3D12_RESOURCE_DESC::buffer(REGION_SIZE as u64, D3D12_RESOURCE_FLAG_NONE);
+    let srv_x = D3D12_SHADER_RESOURCE_VIEW_DESC_X {
+        format: DXGI_FORMAT_UNKNOWN,
+        view_dimension: D3D12_SRV_DIMENSION_BUFFER,
+        first_element_or_mip: 16,
+        num_elements_or_mips: 32,
+        flags: D3D12_BUFFER_SRV_FLAG_RAW,
+        gpu_virtual_address: base as u64,
+        ..Default::default()
+    };
+    // First view triggers single auto-import of the committed aligned region.
+    assert_eq!(
+        unsafe {
+            slot70(
+                dp,
+                std::ptr::from_ref(&res_desc).cast(),
+                std::ptr::from_ref(&srv_x) as u64,
+                cpu_at(cpu0, 0).ptr as *const c_void,
+                0,
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null_mut(),
+            )
+        },
+        S_OK
+    );
+    let imports = host.import_calls();
+    assert_eq!(imports.len(), 1);
+    assert_eq!(imports[0].1, base);
+    assert_eq!(imports[0].0.size, REGION_SIZE as u64);
+    assert_eq!(imports[0].0.memory, MemoryClass::Upload);
+    assert!(imports[0].0.usage.copy_source);
+    assert!(imports[0].0.usage.copy_dest);
+    assert!(imports[0].0.usage.vertex);
+    assert!(imports[0].0.usage.index);
+    assert!(imports[0].0.usage.constant);
+    assert!(imports[0].0.usage.shader_read);
+    assert!(imports[0].0.usage.unordered_access);
+    assert!(imports[0].0.usage.indirect);
+
+    let expected_bda = 0x0000_0004_0000_0000 + 500u64 * 0x10_0000;
+    assert_eq!(
+        read_slot(0),
+        CpuDescriptorSlot::Shader(Descriptor::Buffer(BufferView::raw(expected_bda + 64, 128)))
+    );
+
+    // Second view (CBV) and third view (UAV_X) reuse the single imported region.
+    let cbv_desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
+        buffer_location: base as u64 + 128,
+        size_in_bytes: 256,
+    };
+    unsafe { (dvt.create_constant_buffer_view)(dp, &cbv_desc, cpu_at(cpu0, 1)) };
+    assert_eq!(
+        read_slot(1),
+        CpuDescriptorSlot::Shader(Descriptor::Buffer(BufferView::raw(expected_bda + 128, 256)))
+    );
+    let uav_x = D3D12_UNORDERED_ACCESS_VIEW_DESC_X {
+        format: DXGI_FORMAT_UNKNOWN,
+        view_dimension: D3D12_UAV_DIMENSION_BUFFER,
+        first_element_or_mip: 48,
+        num_elements_or_plane: 16,
+        flags: D3D12_BUFFER_UAV_FLAG_RAW,
+        gpu_virtual_address: base as u64,
+        ..Default::default()
+    };
+    unsafe {
+        slot71(
+            dp,
+            std::ptr::from_ref(&res_desc).cast(),
+            std::ptr::from_ref(&uav_x).cast(),
+            cpu_at(cpu0, 2),
+        );
+    }
+    assert_eq!(
+        read_slot(2),
+        CpuDescriptorSlot::Shader(Descriptor::Buffer(BufferView::raw(expected_bda + 192, 64)))
+    );
+    assert_eq!(host.import_calls().len(), 1);
+
+    // Uncommitted, guarded, no-access, unaligned, and zero VAs still fail closed.
+    for (idx, bad_va) in [
+        (3, 0),
+        (4, UNCOMMITTED_VA),
+        (5, GUARDED_VA),
+        (6, NOACCESS_VA),
+        (7, UNALIGNED_REGION_VA),
+    ] {
+        let bad_cbv = D3D12_CONSTANT_BUFFER_VIEW_DESC {
+            buffer_location: bad_va,
+            size_in_bytes: 256,
+        };
+        unsafe { (dvt.create_constant_buffer_view)(dp, &bad_cbv, cpu_at(cpu0, idx)) };
+        assert_eq!(read_slot(idx), CpuDescriptorSlot::Empty);
+    }
+    assert_eq!(host.import_calls().len(), 1);
+
+    // Dropping the device quiesces via wait_idle and destroys the auto-imported buffer before
+    // dropping the guest memory pin.
+    assert!(!pin_dropped.load(Ordering::Acquire));
+    host.clear_lifecycle_events();
+    unsafe {
+        assert_eq!(com_release(heap), 0);
+        assert_eq!(com_release(dp), 0);
+    }
+    assert_eq!(host.lifecycle_events(), vec!["wait_idle", "destroy:500"]);
+    assert_eq!(host.destroyed_buffers(), vec![BufferId::new(500, 1)]);
+    assert!(pin_dropped.load(Ordering::Acquire));
+
+    // Without a GuestMemoryPinner, auto-import must fail closed.
+    let host_no_pin = Arc::new(RecordingHost::new());
+    host_no_pin.set_import_alignment(Some(PAGE_ALIGN as u64));
+    let ctx_no_pin = D3D12RuntimeContext::new(
+        Arc::clone(&host_no_pin) as Arc<dyn HostGpu>,
+        Arc::new(FrameSink::new()),
+        None,
+    )
+    .with_virtual_allocation_query(query);
+    let _guard_no_pin = ctx_no_pin.enter();
+    let mut dp2: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            win64_d3d12_xbox_create_device(std::ptr::null_mut(), std::ptr::null(), &riid, &mut dp2)
+        },
+        S_OK
+    );
+    let dev2 = unsafe { &*(dp2 as *const ID3D12Device) };
+    let dvt2 = unsafe { &*dev2.vtbl };
+    let mut heap2: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            (dvt2.create_descriptor_heap)(dp2, &heap_desc, &IID_ID3D12DESCRIPTOR_HEAP, &mut heap2)
+        },
+        S_OK
+    );
+    let cpu2 = {
+        let obj = unsafe { &*(heap2 as *const ID3D12DescriptorHeap) };
+        unsafe { ((*obj.vtbl).get_cpu_handle)(heap2) }
+    };
+    let cbv2 = D3D12_CONSTANT_BUFFER_VIEW_DESC {
+        buffer_location: base as u64 + 128,
+        size_in_bytes: 256,
+    };
+    unsafe { (dvt2.create_constant_buffer_view)(dp2, &cbv2, cpu_at(cpu2, 0)) };
+    let slot0_no_pin = {
+        let obj = unsafe { &*(heap2 as *const ID3D12DescriptorHeap) };
+        obj.state.entry.slots.read().expect("slots lock")[0]
+    };
+    assert_eq!(slot0_no_pin, CpuDescriptorSlot::Empty);
+    assert!(host_no_pin.import_calls().is_empty());
+    unsafe {
+        assert_eq!(com_release(heap2), 0);
+        assert_eq!(com_release(dp2), 0);
+    }
+
+    unsafe { dealloc(ptr, layout) };
 }
