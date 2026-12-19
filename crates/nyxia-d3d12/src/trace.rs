@@ -1000,6 +1000,73 @@ pub fn trace_xbox_create_compute_pipeline_state_x(
     );
 }
 
+static CREATE_PIPELINE_STATE_TRACE_COUNT: AtomicU32 = AtomicU32::new(0);
+
+/// Format one `ID3D12Device2::CreatePipelineState` (slot 47) trace line.
+///
+/// Only opaque `this`, presence booleans, pipeline kind token, subobject count/bitmask, `riid`,
+/// and `HRESULT` are formatted; stream buffer pointers, bytecode pointers/lengths, cached PSO
+/// pointers/sizes, and host filesystem paths are never read or printed.
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub fn format_create_pipeline_state_trace(
+    this: *mut c_void,
+    stream_present: bool,
+    kind: &'static str,
+    subobject_count: u32,
+    subobject_mask: u32,
+    riid: Option<&GUID>,
+    pp_pipeline_state_present: bool,
+    hr: HRESULT,
+) -> String {
+    format!(
+        "[nyxia-d3d12] CreatePipelineState(slot=47, this={this:p}, stream={}, kind={kind}, subobjects={subobject_count}, mask={subobject_mask:#x}, riid={}, ppPipelineState={}) -> hr={}",
+        if stream_present { "present" } else { "null" },
+        format_iid(riid),
+        if pp_pipeline_state_present {
+            "present"
+        } else {
+            "null"
+        },
+        format_hr(hr)
+    )
+}
+
+/// Emit one `ID3D12Device2::CreatePipelineState` (slot 47) trace line (capped at 64 per process).
+///
+/// The disabled path returns before formatting, touching atomics, or allocating.
+#[allow(clippy::too_many_arguments)]
+pub fn trace_create_pipeline_state(
+    this: *mut c_void,
+    stream_present: bool,
+    kind: &'static str,
+    subobject_count: u32,
+    subobject_mask: u32,
+    riid: Option<&GUID>,
+    pp_pipeline_state_present: bool,
+    hr: HRESULT,
+) {
+    if !d3d12_trace_enabled() {
+        return;
+    }
+    if !take_trace_budget(&CREATE_PIPELINE_STATE_TRACE_COUNT, 64) {
+        return;
+    }
+    eprintln!(
+        "{}",
+        format_create_pipeline_state_trace(
+            this,
+            stream_present,
+            kind,
+            subobject_count,
+            subobject_mask,
+            riid,
+            pp_pipeline_state_present,
+            hr
+        )
+    );
+}
+
 /// Emit the first-hit trace line for a nyxia-owned discovery slot (`80..=143`).
 ///
 /// Each discovery slot is logged at most once per process; the bitmask has exactly one bit per
@@ -2577,5 +2644,55 @@ mod tests {
 
         m.reset();
         assert_eq!(m.snapshot(), GpuExecutionMilestonesSnapshot::default());
+    }
+
+    #[test]
+    fn create_pipeline_state_trace_formats_and_enforces_privacy() {
+        let this = 0x2000usize as *mut c_void;
+        let line = format_create_pipeline_state_trace(
+            this,
+            true,
+            "compute",
+            2,
+            0x41,
+            Some(&IID_ID3D12PIPELINE_STATE),
+            true,
+            S_OK,
+        );
+        assert_eq!(
+            line,
+            "[nyxia-d3d12] CreatePipelineState(slot=47, this=0x2000, stream=present, kind=compute, subobjects=2, mask=0x41, riid=ID3D12PipelineState {765a30f3-f624-4c6f-a828-ace948622445}, ppPipelineState=present) -> hr=0x00000000 (S_OK)"
+        );
+        assert!(!line.contains("bytes="));
+        assert!(!line.contains("cachedPso="));
+        assert!(!line.contains('\\'));
+        assert!(!line.contains('/'));
+
+        let null_line = format_create_pipeline_state_trace(
+            std::ptr::null_mut(),
+            false,
+            "none",
+            0,
+            0,
+            None,
+            false,
+            E_POINTER,
+        );
+        assert_eq!(
+            null_line,
+            "[nyxia-d3d12] CreatePipelineState(slot=47, this=0x0, stream=null, kind=none, subobjects=0, mask=0x0, riid=null, ppPipelineState=null) -> hr=0x80004003 (E_POINTER)"
+        );
+
+        // Emitter is a safe no-op while tracing is disabled.
+        trace_create_pipeline_state(
+            this,
+            true,
+            "graphics",
+            4,
+            0x8007,
+            Some(&IID_ID3D12PIPELINE_STATE),
+            true,
+            S_OK,
+        );
     }
 }
