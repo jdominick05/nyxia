@@ -15,8 +15,8 @@ use gantry_host_api::pipeline::{
     ShaderStage, VertexElement,
 };
 use gantry_host_api::resource::{
-    BufferDesc, BufferUsage, Format, MemoryClass, MemoryHeapDesc, MemoryRequirements,
-    ResourceState, TextureDesc, TextureUsage, TextureViewDesc, TextureViewDimension,
+    BufferDesc, BufferUsage, Format, MemoryClass, MemoryHeapDesc, ResourceState, TextureDesc,
+    TextureUsage, TextureViewDesc, TextureViewDimension,
 };
 use gantry_host_api::{
     BufferId, DescriptorHeapId, GpuError, HostGpu, RootSignatureId, TextureId, TextureViewId,
@@ -7019,7 +7019,8 @@ unsafe fn xbox_create_compute_pipeline_state_x_inner(
 /// member form (`this = arg1`, `result = arg2`); otherwise it is the guest sret-first form
 /// (`result = arg1`, `this = arg2`). When both are registered devices the write is refused. The
 /// aggregate is written only through a non-null, aligned, non-device `result`, which is returned
-/// in `rax`; an unregistered `this` never dereferences device state.
+/// in `rax`; an unregistered `this` never dereferences device state. Per-descriptor sizing is
+/// shared with Xbox discovery slot 108 via [`resource_alloc_info_for_desc`].
 unsafe extern "win64" fn dev_get_resource_allocation_info(
     arg1: *mut c_void,
     arg2: *mut c_void,
@@ -7052,48 +7053,40 @@ unsafe extern "win64" fn dev_get_resource_allocation_info(
         unsafe { *result = D3D12_RESOURCE_ALLOCATION_INFO::default() };
         return result;
     }
-    // SAFETY: Caller guarantees `num_resource_descs` valid elements at `resource_descs`.
-    let descs = unsafe { std::slice::from_raw_parts(resource_descs, num_resource_descs as usize) };
+    let write_invalid = || {
+        // SAFETY: `result` was checked non-null and is caller-provided writable out storage.
+        unsafe {
+            *result = D3D12_RESOURCE_ALLOCATION_INFO {
+                size_in_bytes: u64::MAX,
+                alignment: 0,
+            };
+        }
+        result
+    };
+    let count = num_resource_descs as usize;
+    let Some(desc_bytes) = count.checked_mul(std::mem::size_of::<D3D12_RESOURCE_DESC>()) else {
+        return write_invalid();
+    };
+    if desc_bytes > isize::MAX as usize {
+        return write_invalid();
+    }
     let mut total_size = 0u64;
     let mut max_align = 1u64;
-    for rd in descs {
-        let req = match d3d12_resource_desc_to_gantry(rd, MemoryClass::Device, 0) {
-            Ok(GantryResourceDesc::Buffer(buf_desc)) => dev
-                .state
-                .host
-                .buffer_memory_requirements(&buf_desc)
-                .unwrap_or(MemoryRequirements {
-                    size: rd.width.max(1),
-                    alignment: rd.alignment.max(MemoryHeapDesc::DEFAULT_ALIGNMENT),
-                }),
-            Ok(GantryResourceDesc::Texture(tex_desc, _)) => dev
-                .state
-                .host
-                .texture_memory_requirements(&tex_desc)
-                .unwrap_or(MemoryRequirements {
-                    size: rd
-                        .width
-                        .saturating_mul(u64::from(rd.height).max(1))
-                        .saturating_mul(u64::from(rd.depth_or_array_size).max(1))
-                        .saturating_mul(4)
-                        .max(MemoryHeapDesc::DEFAULT_ALIGNMENT),
-                    alignment: rd.alignment.max(MemoryHeapDesc::DEFAULT_ALIGNMENT),
-                }),
-            Err(_) => {
-                // SAFETY: `result` was checked non-null and is caller-provided writable out storage.
-                unsafe {
-                    *result = D3D12_RESOURCE_ALLOCATION_INFO {
-                        size_in_bytes: u64::MAX,
-                        alignment: 0,
-                    };
-                }
-                return result;
-            }
+    for i in 0..count {
+        // SAFETY: `resource_descs` is non-null, `count * size_of::<D3D12_RESOURCE_DESC>()` fits
+        // in `isize`, and the caller supplies `num_resource_descs` readable descriptors.
+        let rd = unsafe { std::ptr::read_unaligned(resource_descs.add(i)) };
+        let Some((size, align)) = resource_alloc_info_for_desc(dev.state.host.as_ref(), &rd) else {
+            return write_invalid();
         };
-        let align = req.alignment.max(1);
+        let Some(aligned_offset) = align_up_checked(total_size, align) else {
+            return write_invalid();
+        };
+        let Some(next_total) = aligned_offset.checked_add(size) else {
+            return write_invalid();
+        };
+        total_size = next_total;
         max_align = max_align.max(align);
-        let aligned_offset = (total_size + align - 1) & !(align - 1);
-        total_size = aligned_offset.saturating_add(req.size);
     }
     // SAFETY: `result` was checked non-null and is caller-provided writable out storage.
     unsafe {
@@ -7123,17 +7116,22 @@ fn xbox_fallback_format_block_info(fmt: DXGI_FORMAT) -> Option<(u64, u64)> {
         return Some((u64::from(dim), u64::from(bytes)));
     }
     match fmt {
-        // Standard typeless DXGI formats not covered by `dxgi_format_block_info`.
+        // Standard typeless and depth/stencil view DXGI formats not covered by
+        // `dxgi_format_block_info`.
         1 => Some((1, 16)), // DXGI_FORMAT_R32G32B32A32_TYPELESS
         5 => Some((1, 12)), // DXGI_FORMAT_R32G32B32_TYPELESS
         9 => Some((1, 8)),  // DXGI_FORMAT_R16G16B16A16_TYPELESS
         15 => Some((1, 8)), // DXGI_FORMAT_R32G32_TYPELESS
         19 => Some((1, 8)), // DXGI_FORMAT_R32G8X24_TYPELESS
+        21 => Some((1, 8)), // DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS
+        22 => Some((1, 8)), // DXGI_FORMAT_X32_TYPELESS_G8X24_UINT
         23 => Some((1, 4)), // DXGI_FORMAT_R10G10B10A2_TYPELESS
         27 => Some((1, 4)), // DXGI_FORMAT_R8G8B8A8_TYPELESS
         33 => Some((1, 4)), // DXGI_FORMAT_R16G16_TYPELESS
         39 => Some((1, 4)), // DXGI_FORMAT_R32_TYPELESS
         44 => Some((1, 4)), // DXGI_FORMAT_R24G8_TYPELESS
+        46 => Some((1, 4)), // DXGI_FORMAT_R24_UNORM_X8_TYPELESS
+        47 => Some((1, 4)), // DXGI_FORMAT_X24_TYPELESS_G8_UINT
         48 => Some((1, 2)), // DXGI_FORMAT_R8G8_TYPELESS
         53 => Some((1, 2)), // DXGI_FORMAT_R16_TYPELESS
         60 => Some((1, 1)), // DXGI_FORMAT_R8_TYPELESS
@@ -7213,7 +7211,10 @@ fn estimate_texture_size(rd: &D3D12_RESOURCE_DESC) -> Option<u64> {
     total.checked_mul(array)
 }
 
-fn xbox_alloc_info1_for_desc(host: &dyn HostGpu, rd: &D3D12_RESOURCE_DESC) -> Option<(u64, u64)> {
+fn resource_alloc_info_for_desc(
+    host: &dyn HostGpu,
+    rd: &D3D12_RESOURCE_DESC,
+) -> Option<(u64, u64)> {
     const D3D12_SMALL_ALIGNMENT: u64 = 0x1000;
     const D3D12_DEFAULT_ALIGNMENT: u64 = MemoryHeapDesc::DEFAULT_ALIGNMENT;
     const D3D12_DEFAULT_MSAA_ALIGNMENT: u64 = 0x40_0000;
@@ -7379,7 +7380,7 @@ pub(crate) unsafe extern "win64" fn dev_xbox_get_resource_allocation_info1(
         // SAFETY: `p_resource_descs` is non-null, `count * size_of::<D3D12_RESOURCE_DESC>()`
         // fits in `isize`, and the caller supplies `num_resource_descs` readable descriptors.
         let rd = unsafe { std::ptr::read_unaligned(p_resource_descs.add(i)) };
-        let Some((size, align)) = xbox_alloc_info1_for_desc(dev.state.host.as_ref(), &rd) else {
+        let Some((size, align)) = resource_alloc_info_for_desc(dev.state.host.as_ref(), &rd) else {
             return write_fail(u64::MAX, 0);
         };
         let Some(aligned_offset) = align_up_checked(total_size, align) else {

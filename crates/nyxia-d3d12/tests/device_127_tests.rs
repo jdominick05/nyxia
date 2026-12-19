@@ -1016,6 +1016,56 @@ fn slot108_expands_full_mip_chain_for_host_and_takes_max_size() {
     });
 }
 
+#[test]
+fn slot25_expands_full_mip_chain_for_host_and_takes_max_size() {
+    type Slot25Fn = unsafe extern "win64" fn(
+        *mut c_void,
+        *mut c_void,
+        u32,
+        u32,
+        *const D3D12_RESOURCE_DESC,
+    ) -> *mut D3D12_RESOURCE_ALLOCATION_INFO;
+
+    // Deliberately return base-mip-only size (64 KiB) with 4 KiB alignment to verify
+    // both expanded mip_levels passed to the host AND max(req.size, est_size).
+    let host = Arc::new(Slot108ReqHost::new(0x10000, 0x1000));
+    let dyn_host: Arc<dyn HostGpu> = host.clone();
+    with_xbox_device(dyn_host, |dev_ptr, _, _| {
+        let vtbl = unsafe { *(dev_ptr as *const *const usize) };
+        let f25 = unsafe { transmute::<usize, Slot25Fn>(*vtbl.add(25)) };
+        let mut desc = D3D12_RESOURCE_DESC::texture_2d(
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            128,
+            128,
+            D3D12_RESOURCE_FLAG_NONE,
+        );
+        desc.mip_levels = 0;
+        desc.alignment = 0x1000;
+
+        let mut out = D3D12_RESOURCE_ALLOCATION_INFO::default();
+        let ret = unsafe {
+            f25(
+                dev_ptr,
+                std::ptr::from_mut(&mut out).cast(),
+                0,
+                1,
+                std::ptr::from_ref(&desc),
+            )
+        };
+        assert_eq!(ret, std::ptr::from_mut(&mut out));
+
+        let queried = host.queried_textures.lock().unwrap();
+        assert_eq!(queried.len(), 1);
+        // 128x128 full mip chain: 128, 64, 32, 16, 8, 4, 2, 1 => 8 mip levels.
+        assert_eq!(queried[0].mip_levels, 8);
+
+        // Full chain RGBA8 size is 87,380 bytes (> 64 KiB), so alignment promotes to 64 KiB
+        // and size rounds up to 0x20000 rather than trusting the under-reported 0x10000.
+        assert_eq!(out.alignment, 0x10000);
+        assert_eq!(out.size_in_bytes, 0x20000);
+    });
+}
+
 // ---------------------------------------------------------------------------
 // ABI/layout, constants, binding, origin, feature reporting
 // ---------------------------------------------------------------------------
