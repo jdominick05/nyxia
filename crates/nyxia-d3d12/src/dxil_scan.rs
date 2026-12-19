@@ -403,7 +403,7 @@ fn pread_some(file: &std::fs::File, mut offset: u64, mut buf: &mut [u8]) -> io::
     use std::os::unix::fs::FileExt;
     let mut total = 0usize;
     while !buf.is_empty() {
-        match file.read_at(buf, offset) {
+        match FileExt::read_at(file, buf, offset) {
             Ok(0) => break,
             Ok(n) => {
                 total += n;
