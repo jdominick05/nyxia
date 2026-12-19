@@ -7,15 +7,17 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use gantry_host_api::command::{
-    Barrier, BufferCopy, BufferRange, BufferTextureCopy, ColorAttachment, CommandListKind,
-    DepthAttachment, DescriptorTable, DispatchArgs, DrawArgs, DrawIndexedArgs, Extent3,
-    IndexBufferView, LoadOp, Offset3, RenderPassDesc, RootConstants, RootDescriptor, ScissorRect,
-    StoreOp, TextureCopy, TextureSubresource, VertexBufferView, Viewport,
+    Barrier, BufferCopy, BufferFill, BufferRange, BufferTextureCopy, ClearColor, ColorAttachment,
+    CommandListKind, DepthAttachment, DescriptorTable, DispatchArgs, DrawArgs, DrawIndexedArgs,
+    Extent3, IndexBufferView, LoadOp, Offset3, RenderPassDesc, RootConstants, RootDescriptor,
+    ScissorRect, StoreOp, TextureCopy, TextureResolve, TextureSubresource, VertexBufferView,
+    Viewport,
 };
 use gantry_host_api::descriptor::{BufferView, Descriptor, DescriptorKind, DescriptorRange};
 use gantry_host_api::pipeline::PrimitiveTopology;
 use gantry_host_api::resource::{
-    BufferDesc, BufferUsage, Format, MemoryClass, ResourceState, SubresourceRange, copy_compatible,
+    BufferDesc, BufferUsage, Format, MemoryClass, ResourceState, SubresourceRange, TextureAspect,
+    copy_compatible,
 };
 use gantry_host_api::{
     BufferId, CommandListId, ComputePipelineId, DescriptorHeapId, GpuResult, GraphicsPipelineId,
@@ -3240,6 +3242,55 @@ unsafe fn record_clear_uav(
             if max_span_len == 0 {
                 return;
             }
+            // Zero-staging fast path via RFC 0025 `fill_buffer` when the host supports it and
+            // every span is a non-empty 4-byte-aligned slice of a 4-byte-repeating pattern.
+            let can_fill_buffer = obj.state.host.features().transfer_clears_and_resolve
+                && elem_size == 4
+                && spans.iter().all(|&(off, len)| {
+                    off.is_multiple_of(4)
+                        && len > 0
+                        && len.is_multiple_of(4)
+                        && off.checked_add(len).is_some_and(|end| end <= buf_size)
+                });
+            if can_fill_buffer {
+                let word = u32::from_le_bytes([
+                    fill_bytes[0],
+                    fill_bytes[1],
+                    fill_bytes[2],
+                    fill_bytes[3],
+                ]);
+                rec.end_pass_if_active(&*obj.state.host);
+                let Some(seg) = rec.active_segment() else {
+                    return;
+                };
+                let cmd = seg.id;
+                let r = obj.state.host.barriers(
+                    cmd,
+                    &[Barrier::buffer(
+                        dst_buf,
+                        ResourceState::UnorderedAccess,
+                        ResourceState::CopyDest,
+                    )],
+                );
+                rec.record_err(r);
+                for (off, len) in spans {
+                    let r = obj
+                        .state
+                        .host
+                        .fill_buffer(cmd, &BufferFill::new(dst_buf, off, len, word));
+                    rec.record_err(r);
+                }
+                let r = obj.state.host.barriers(
+                    cmd,
+                    &[Barrier::buffer(
+                        dst_buf,
+                        ResourceState::CopyDest,
+                        ResourceState::UnorderedAccess,
+                    )],
+                );
+                rec.record_err(r);
+                return;
+            }
             // Keep the staging chunk size an exact multiple of `elem_size` when splitting large
             // clears so every chunk starts cleanly on an element boundary.
             let chunk_cap =
@@ -3351,6 +3402,64 @@ unsafe fn record_clear_uav(
                 base_layer: sub.base_layer,
                 layer_count: 1,
             };
+            // Zero-staging fast path via RFC 0025 `clear_color_texture` (takes precedence over
+            // `clear_render_target` so any uncompressed color UAV texture clears without a render
+            // pass and with full 32-bit precision for integer formats).
+            if rects.is_empty()
+                && obj.state.host.features().transfer_clears_and_resolve
+                && format.aspect() == TextureAspect::Color
+                && !format.is_depth()
+                && !format.is_block_compressed()
+            {
+                let clear_color = match value {
+                    UavClearValue::Uint(v) if format.is_unsigned_integer() => {
+                        Some(ClearColor::Uint(v))
+                    }
+                    UavClearValue::Uint(v) if format.is_signed_integer() => {
+                        Some(ClearColor::Int([
+                            v[0] as i32,
+                            v[1] as i32,
+                            v[2] as i32,
+                            v[3] as i32,
+                        ]))
+                    }
+                    UavClearValue::Float(v) if !format.is_integer() => Some(ClearColor::Float(v)),
+                    _ => None,
+                };
+                if let Some(color) = clear_color {
+                    rec.end_pass_if_active(&*obj.state.host);
+                    let Some(seg) = rec.active_segment() else {
+                        return;
+                    };
+                    let cmd = seg.id;
+                    let r = obj.state.host.barriers(
+                        cmd,
+                        &[Barrier::texture(
+                            tex_id,
+                            range,
+                            ResourceState::UnorderedAccess,
+                            ResourceState::CopyDest,
+                        )],
+                    );
+                    rec.record_err(r);
+                    let r = obj
+                        .state
+                        .host
+                        .clear_color_texture(cmd, tex_id, range, color);
+                    rec.record_err(r);
+                    let r = obj.state.host.barriers(
+                        cmd,
+                        &[Barrier::texture(
+                            tex_id,
+                            range,
+                            ResourceState::CopyDest,
+                            ResourceState::UnorderedAccess,
+                        )],
+                    );
+                    rec.record_err(r);
+                    return;
+                }
+            }
             // Fast path: full-view float clear on an RT-capable texture.
             if rects.is_empty()
                 && (res.state.inner.desc.flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) != 0
@@ -3609,11 +3718,12 @@ unsafe extern "win64" fn cmd_clear_unordered_access_view_float(
 
 /// `ID3D12GraphicsCommandList::ResolveSubresource` (public slot 19).
 ///
-/// This slice scopes `ResolveSubresource` to single-sample (`1 -> 1`) resolves, lowered directly
-/// to `HostGpu::copy_texture`. True MSAA resolves (`src_samples > 1 -> 1`) remain tracked under
-/// issue #192 pending an upstream Gantry `HostGpu::resolve_texture` method; they emit a one-shot
-/// diagnostic when `NYXIA_TRACE_D3D12` is set and return without calling `copy_texture` or
-/// poisoning `rec.last_error`.
+/// Single-sample (`1 -> 1`) resolves lower directly to `HostGpu::copy_texture`. True MSAA resolves
+/// (`src_samples > 1 -> 1`) lower to RFC 0025 `HostGpu::resolve_texture` on `Graphics` lists when
+/// `Features::transfer_clears_and_resolve` is enabled and formats match RFC 0025 constraints
+/// (exact format match, uncompressed color aspect). When the feature is disabled, MSAA resolves
+/// emit a one-shot diagnostic under `NYXIA_TRACE_D3D12` and return without calling `copy_texture`
+/// or poisoning `rec.last_error`.
 unsafe extern "win64" fn cmd_resolve_subresource(
     this: *mut c_void,
     p_dst_resource: *mut c_void,
@@ -3762,6 +3872,51 @@ unsafe extern "win64" fn cmd_resolve_subresource(
         let r = obj.state.host.copy_texture(cmd, &copy);
         rec.record_err(r);
     } else if src_samples > 1 && dst_samples == 1 {
+        if obj.state.host.features().transfer_clears_and_resolve {
+            if default_kind_for_type(rec.list_type) != CommandListKind::Graphics {
+                return;
+            }
+            if src_fmt != dst_fmt
+                || src_fmt.aspect() != TextureAspect::Color
+                || src_fmt.is_block_compressed()
+                || (format != DXGI_FORMAT_UNKNOWN && dxgi_to_format(format) != Some(src_fmt))
+            {
+                return;
+            }
+            rec.end_pass_if_active(&*obj.state.host);
+            let Some(cmd) = rec.ensure_segment_kind(&*obj.state.host, CommandListKind::Graphics)
+            else {
+                return;
+            };
+            let resolve = TextureResolve::new(
+                TextureSubresource {
+                    texture: src_tex,
+                    subresource: SubresourceRange {
+                        aspect: TextureAspect::Color,
+                        base_mip: src_mip,
+                        mip_count: 1,
+                        base_layer: src_layer,
+                        layer_count: 1,
+                    },
+                    offset: Offset3::ZERO,
+                },
+                TextureSubresource {
+                    texture: dst_tex,
+                    subresource: SubresourceRange {
+                        aspect: TextureAspect::Color,
+                        base_mip: dst_mip,
+                        mip_count: 1,
+                        base_layer: dst_layer,
+                        layer_count: 1,
+                    },
+                    offset: Offset3::ZERO,
+                },
+                src_ext,
+            );
+            let r = obj.state.host.resolve_texture(cmd, &resolve);
+            rec.record_err(r);
+            return;
+        }
         static LOGGED: AtomicBool = AtomicBool::new(false);
         if d3d12_trace_enabled() && !LOGGED.swap(true, Ordering::Relaxed) {
             eprintln!(
