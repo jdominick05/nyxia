@@ -34,8 +34,9 @@ use nyxia_d3d12::types::{
     D3D12_DESCRIPTOR_HEAP_DESC, D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
     D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
     D3D12_PIPELINE_STATE_STREAM_DESC, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE,
-    D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DS,
-    D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_HS,
+    D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS,
+    D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DS, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS,
+    D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_HS, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS,
     D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS,
     D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS,
     D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS,
@@ -872,6 +873,18 @@ fn xbox_slot70_creates_buffer_srvs_copies_and_ignores_stack_garbage() {
         assert_eq!(read_heap_slot(dst_heap, 1), read_heap_slot(src_heap, 1));
         assert_eq!(read_heap_slot(dst_heap, 2), read_heap_slot(src_heap, 2));
 
+        // 5b. Mismatched resource/view dimensions fail closed without writing.
+        let slot5_handle = D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: src0.ptr + 160,
+        };
+        assert_eq!(call_slot70(&tex_desc, &raw_srv, slot5_handle), S_OK);
+        assert_eq!(read_heap_slot(src_heap, 5), CpuDescriptorSlot::Empty);
+        let slot6_handle = D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: src0.ptr + 192,
+        };
+        assert_eq!(call_slot70(&res_desc, &tex_srv, slot6_handle), S_OK);
+        assert_eq!(read_heap_slot(src_heap, 6), CpuDescriptorSlot::Empty);
+
         // Null / invalid args safely rejected without clobbering slot 0.
         assert_eq!(
             call_slot70(std::ptr::null(), &raw_srv, slot0_handle),
@@ -1067,6 +1080,30 @@ fn xbox_slot71_creates_buffer_uavs_and_validates_inputs() {
         assert_eq!(read_heap_slot(dst_heap, 0), read_heap_slot(src_heap, 0));
         assert_eq!(read_heap_slot(dst_heap, 1), read_heap_slot(src_heap, 1));
         assert_eq!(read_heap_slot(dst_heap, 2), read_heap_slot(src_heap, 2));
+
+        // 5b. Mismatched resource/view dimensions fail closed without writing.
+        let slot5 = D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: src0.ptr + 160,
+        };
+        let slot6 = D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: src0.ptr + 192,
+        };
+        unsafe {
+            slot71(
+                dev_ptr,
+                std::ptr::from_ref(&tex_desc).cast(),
+                std::ptr::from_ref(&raw_uav).cast(),
+                slot5,
+            );
+            slot71(
+                dev_ptr,
+                std::ptr::from_ref(&res_desc).cast(),
+                std::ptr::from_ref(&tex_uav).cast(),
+                slot6,
+            );
+        }
+        assert_eq!(read_heap_slot(src_heap, 5), CpuDescriptorSlot::Empty);
+        assert_eq!(read_heap_slot(src_heap, 6), CpuDescriptorSlot::Empty);
 
         // Null / invalid args safely ignored without clobbering slot 0.
         unsafe {
@@ -1337,6 +1374,52 @@ fn xbox_slot86_creates_compute_and_graphics_psos_and_checks_optional_stages() {
         let obj = unsafe { &*(cs_pso as *const ID3D12PipelineState) };
         assert!(matches!(obj.state.kind, PipelineKind::Compute(_)));
         unsafe { assert_eq!(com_release(cs_pso), 0) };
+
+        // 1b. Compute PSO with empty { null, 0 } optional shader stages succeeds via slot 86.
+        let mut cs_empty_opt = StreamBuilder::new();
+        cs_empty_opt
+            .push_subobject(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, cs_rs)
+            .push_subobject(
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS,
+                D3D12_SHADER_BYTECODE {
+                    shader_bytecode: FILL_CS_DXIL.as_ptr().cast(),
+                    byte_length: FILL_CS_DXIL.len(),
+                },
+            )
+            .push_subobject(
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DS,
+                D3D12_SHADER_BYTECODE::default(),
+            )
+            .push_subobject(
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_HS,
+                D3D12_SHADER_BYTECODE::default(),
+            )
+            .push_subobject(
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS,
+                D3D12_SHADER_BYTECODE::default(),
+            )
+            .push_subobject(
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS,
+                D3D12_SHADER_BYTECODE::default(),
+            )
+            .push_subobject(
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS,
+                D3D12_SHADER_BYTECODE::default(),
+            );
+        let cs_empty_opt_desc = cs_empty_opt.desc();
+        let mut cs_empty_opt_pso: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            call_slot86(
+                &cs_empty_opt_desc,
+                &IID_ID3D12PIPELINE_STATE,
+                &mut cs_empty_opt_pso
+            ),
+            S_OK
+        );
+        assert!(!cs_empty_opt_pso.is_null());
+        let obj = unsafe { &*(cs_empty_opt_pso as *const ID3D12PipelineState) };
+        assert!(matches!(obj.state.kind, PipelineKind::Compute(_)));
+        unsafe { assert_eq!(com_release(cs_empty_opt_pso), 0) };
 
         // 2. Graphics PSO with empty { null, 0 } DS/HS/GS subobjects.
         let rts = D3D12_RT_FORMAT_ARRAY {

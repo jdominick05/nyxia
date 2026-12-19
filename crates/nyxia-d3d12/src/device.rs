@@ -2336,6 +2336,7 @@ struct CreatePipelineStateTrace {
 
 struct ParsedPipelineStateStream {
     seen_mask: u32,
+    effective_shader_mask: u32,
     saw_unsupported: bool,
     root_signature: Option<*mut c_void>,
     vs: Option<D3D12_SHADER_BYTECODE>,
@@ -2370,6 +2371,7 @@ unsafe fn parse_pipeline_state_stream(
 
     let mut out = ParsedPipelineStateStream {
         seen_mask: 0,
+        effective_shader_mask: 0,
         saw_unsupported: false,
         root_signature: None,
         vs: None,
@@ -2438,16 +2440,19 @@ unsafe fn parse_pipeline_state_stream(
                     out.vs = Some(std::ptr::read_unaligned(
                         ptr.cast::<D3D12_SHADER_BYTECODE>(),
                     ));
+                    out.effective_shader_mask |= bit;
                 }
                 D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS => {
                     out.ps = Some(std::ptr::read_unaligned(
                         ptr.cast::<D3D12_SHADER_BYTECODE>(),
                     ));
+                    out.effective_shader_mask |= bit;
                 }
                 D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS => {
                     out.cs = Some(std::ptr::read_unaligned(
                         ptr.cast::<D3D12_SHADER_BYTECODE>(),
                     ));
+                    out.effective_shader_mask |= bit;
                 }
                 D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND => {
                     out.blend = Some(std::ptr::read_unaligned(ptr.cast::<D3D12_BLEND_DESC>()));
@@ -2539,6 +2544,7 @@ unsafe fn parse_pipeline_state_stream(
                         return Err(E_INVALIDARG);
                     }
                     if bc.byte_length != 0 {
+                        out.effective_shader_mask |= bit;
                         out.saw_unsupported = true;
                     }
                 }
@@ -2644,7 +2650,7 @@ unsafe fn create_pipeline_state_inner(
         };
 
     let has_cs = parsed.seen_mask & (1 << D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS) != 0;
-    let has_gfx_shader = parsed.seen_mask & GFX_SHADER_MASK != 0;
+    let has_gfx_shader = parsed.effective_shader_mask & GFX_SHADER_MASK != 0;
     let has_gfx_only_state = parsed.seen_mask & GFX_ONLY_STATE_MASK != 0;
 
     if has_cs && (has_gfx_shader || has_gfx_only_state) {
@@ -6305,7 +6311,7 @@ unsafe fn xbox_create_shader_resource_view_x_inner(
     trace.desc = Some(srv_desc);
 
     if res_desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER
-        || srv_desc.view_dimension == D3D12_SRV_DIMENSION_BUFFER
+        && srv_desc.view_dimension == D3D12_SRV_DIMENSION_BUFFER
     {
         let is_raw = (srv_desc.flags & D3D12_BUFFER_SRV_FLAG_RAW) != 0;
         let stride = if is_raw {
@@ -6430,7 +6436,7 @@ unsafe fn xbox_create_unordered_access_view_x_inner(
     trace.desc = Some(uav_desc);
 
     if res_desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER
-        || uav_desc.view_dimension == D3D12_UAV_DIMENSION_BUFFER
+        && uav_desc.view_dimension == D3D12_UAV_DIMENSION_BUFFER
     {
         let is_raw = (uav_desc.flags & D3D12_BUFFER_UAV_FLAG_RAW) != 0;
         let stride = if is_raw {
