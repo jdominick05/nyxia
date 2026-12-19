@@ -2277,6 +2277,14 @@ const CMDLIST_RT_REJECTED_TOTAL_CAP: u32 = 48;
 /// Process-wide cap on `queue_cmdlist_skipped` trace lines.
 const QUEUE_CMDLIST_SKIPPED_TRACE_CAP: u32 = 16;
 
+/// Per-operation cap on `cmdlist_bind` trace lines.
+const CMDLIST_BIND_TRACE_PER_OP_CAP: u32 = 16;
+
+/// Process-wide total cap on `cmdlist_bind` trace lines across all binding ops.
+const CMDLIST_BIND_TRACE_TOTAL_CAP: u32 = 64;
+
+static CMDLIST_BIND_TOTAL_EMITTED: AtomicU32 = AtomicU32::new(0);
+
 /// Saturating bounded trace-budget claim.
 ///
 /// Stops modifying `counter` once `limit` is reached so it can never wrap.
@@ -2418,6 +2426,133 @@ pub fn trace_queue_cmdlist_skipped(reason: &'static str, index: u32, count: u32)
     eprintln!(
         "{}",
         format_queue_cmdlist_skipped_trace(reason, index, count)
+    );
+}
+
+/// Pure per-op and total budget gate for `cmdlist_bind` traces.
+fn take_cmdlist_bind_budget(op_counter: &AtomicU32, total_counter: &AtomicU32) -> bool {
+    if !take_saturating_trace_budget(op_counter, CMDLIST_BIND_TRACE_PER_OP_CAP) {
+        return false;
+    }
+    take_saturating_trace_budget(total_counter, CMDLIST_BIND_TRACE_TOTAL_CAP)
+}
+
+/// Pure formatter for a `SetDescriptorHeaps` binding trace line.
+///
+/// Accepts only scalar counts; never formats pointers or paths.
+#[must_use]
+pub fn format_cmdlist_set_descriptor_heaps_trace(count: u32, resolved: u32) -> String {
+    format!("[nyxia-d3d12] cmdlist_bind op=SetDescriptorHeaps count={count} resolved={resolved}")
+}
+
+/// Emit one `SetDescriptorHeaps` binding trace line (capped at 16 per op / 64 total).
+///
+/// The disabled path returns before formatting, touching atomics, or allocating.
+pub fn trace_cmdlist_set_descriptor_heaps(count: u32, resolved: u32) {
+    if !d3d12_trace_enabled() {
+        return;
+    }
+    static EMITTED: AtomicU32 = AtomicU32::new(0);
+    if !take_cmdlist_bind_budget(&EMITTED, &CMDLIST_BIND_TOTAL_EMITTED) {
+        return;
+    }
+    eprintln!(
+        "{}",
+        format_cmdlist_set_descriptor_heaps_trace(count, resolved)
+    );
+}
+
+/// Pure formatter for a `SetGraphicsRootSignature` / `SetComputeRootSignature` trace line.
+///
+/// Accepts only a static op token and scalar parameter count; never formats pointers or paths.
+#[must_use]
+pub fn format_cmdlist_set_root_signature_trace(op: &'static str, param_count: u32) -> String {
+    format!("[nyxia-d3d12] cmdlist_bind op={op} param_count={param_count}")
+}
+
+/// Emit one root-signature binding trace line (capped at 16 per op / 64 total).
+///
+/// The disabled path returns before formatting, touching atomics, or allocating.
+pub fn trace_cmdlist_set_root_signature(op: &'static str, param_count: u32) {
+    if !d3d12_trace_enabled() {
+        return;
+    }
+    static GFX_EMITTED: AtomicU32 = AtomicU32::new(0);
+    static CS_EMITTED: AtomicU32 = AtomicU32::new(0);
+    static OTHER_EMITTED: AtomicU32 = AtomicU32::new(0);
+    let op_counter = match op {
+        "SetGraphicsRootSignature" => &GFX_EMITTED,
+        "SetComputeRootSignature" => &CS_EMITTED,
+        _ => &OTHER_EMITTED,
+    };
+    if !take_cmdlist_bind_budget(op_counter, &CMDLIST_BIND_TOTAL_EMITTED) {
+        return;
+    }
+    eprintln!(
+        "{}",
+        format_cmdlist_set_root_signature_trace(op, param_count)
+    );
+}
+
+/// Pure formatter for an `IASetVertexBuffers` binding trace line.
+///
+/// Accepts only scalar counts; never formats pointers or paths.
+#[must_use]
+pub fn format_cmdlist_ia_set_vertex_buffers_trace(
+    start_slot: u32,
+    num_views: u32,
+    resolved: u32,
+) -> String {
+    format!(
+        "[nyxia-d3d12] cmdlist_bind op=IASetVertexBuffers start_slot={start_slot} num_views={num_views} resolved={resolved}"
+    )
+}
+
+/// Emit one `IASetVertexBuffers` binding trace line (capped at 16 per op / 64 total).
+///
+/// The disabled path returns before formatting, touching atomics, or allocating.
+pub fn trace_cmdlist_ia_set_vertex_buffers(start_slot: u32, num_views: u32, resolved: u32) {
+    if !d3d12_trace_enabled() {
+        return;
+    }
+    static EMITTED: AtomicU32 = AtomicU32::new(0);
+    if !take_cmdlist_bind_budget(&EMITTED, &CMDLIST_BIND_TOTAL_EMITTED) {
+        return;
+    }
+    eprintln!(
+        "{}",
+        format_cmdlist_ia_set_vertex_buffers_trace(start_slot, num_views, resolved)
+    );
+}
+
+/// Pure formatter for an `IASetIndexBuffer` binding trace line.
+///
+/// Accepts only booleans and a DXGI format scalar; never formats pointers or paths.
+#[must_use]
+pub fn format_cmdlist_ia_set_index_buffer_trace(
+    present: bool,
+    format: u32,
+    resolved: bool,
+) -> String {
+    format!(
+        "[nyxia-d3d12] cmdlist_bind op=IASetIndexBuffer present={present} format={format} resolved={resolved}"
+    )
+}
+
+/// Emit one `IASetIndexBuffer` binding trace line (capped at 16 per op / 64 total).
+///
+/// The disabled path returns before formatting, touching atomics, or allocating.
+pub fn trace_cmdlist_ia_set_index_buffer(present: bool, format: u32, resolved: bool) {
+    if !d3d12_trace_enabled() {
+        return;
+    }
+    static EMITTED: AtomicU32 = AtomicU32::new(0);
+    if !take_cmdlist_bind_budget(&EMITTED, &CMDLIST_BIND_TOTAL_EMITTED) {
+        return;
+    }
+    eprintln!(
+        "{}",
+        format_cmdlist_ia_set_index_buffer_trace(present, format, resolved)
     );
 }
 
@@ -3715,5 +3850,70 @@ mod tests {
         trace_rtv_dsv_create("RTV", "null_dev", "none", "none", 0, 0);
         trace_cmdlist_rt_rejected("OMSetRenderTargets", "null_this", 0, false, false);
         trace_queue_cmdlist_skipped("null_or_invalid_cmdlist", 0, 1);
+    }
+
+    #[test]
+    fn cmdlist_bind_trace_formatters_caps_and_privacy() {
+        let heaps_line = format_cmdlist_set_descriptor_heaps_trace(2, 2);
+        assert_eq!(
+            heaps_line,
+            "[nyxia-d3d12] cmdlist_bind op=SetDescriptorHeaps count=2 resolved=2"
+        );
+        let rs_gfx = format_cmdlist_set_root_signature_trace("SetGraphicsRootSignature", 6);
+        assert_eq!(
+            rs_gfx,
+            "[nyxia-d3d12] cmdlist_bind op=SetGraphicsRootSignature param_count=6"
+        );
+        let rs_cs = format_cmdlist_set_root_signature_trace("SetComputeRootSignature", 3);
+        assert_eq!(
+            rs_cs,
+            "[nyxia-d3d12] cmdlist_bind op=SetComputeRootSignature param_count=3"
+        );
+        let vb_line = format_cmdlist_ia_set_vertex_buffers_trace(1, 2, 1);
+        assert_eq!(
+            vb_line,
+            "[nyxia-d3d12] cmdlist_bind op=IASetVertexBuffers start_slot=1 num_views=2 resolved=1"
+        );
+        let ib_present = format_cmdlist_ia_set_index_buffer_trace(true, 42, true);
+        assert_eq!(
+            ib_present,
+            "[nyxia-d3d12] cmdlist_bind op=IASetIndexBuffer present=true format=42 resolved=true"
+        );
+        let ib_null = format_cmdlist_ia_set_index_buffer_trace(false, 0, false);
+        assert_eq!(
+            ib_null,
+            "[nyxia-d3d12] cmdlist_bind op=IASetIndexBuffer present=false format=0 resolved=false"
+        );
+
+        for line in [heaps_line, rs_gfx, rs_cs, vb_line, ib_present, ib_null] {
+            assert!(!line.contains("0x"), "unexpected address token: {line}");
+            assert!(!line.contains('\\'), "unexpected path separator: {line}");
+            assert!(!line.contains('/'), "unexpected path separator: {line}");
+        }
+
+        let op_counters: [AtomicU32; 5] = [
+            AtomicU32::new(0),
+            AtomicU32::new(0),
+            AtomicU32::new(0),
+            AtomicU32::new(0),
+            AtomicU32::new(0),
+        ];
+        let total = AtomicU32::new(0);
+        for counter in &op_counters[..4] {
+            for _ in 0..CMDLIST_BIND_TRACE_PER_OP_CAP {
+                assert!(take_cmdlist_bind_budget(counter, &total));
+            }
+            assert!(!take_cmdlist_bind_budget(counter, &total));
+        }
+        assert_eq!(total.load(Ordering::Relaxed), CMDLIST_BIND_TRACE_TOTAL_CAP);
+        assert!(!take_cmdlist_bind_budget(&op_counters[4], &total));
+        assert_eq!(total.load(Ordering::Relaxed), CMDLIST_BIND_TRACE_TOTAL_CAP);
+
+        // Disabled emitters must be safe zero-work no-ops.
+        trace_cmdlist_set_descriptor_heaps(1, 1);
+        trace_cmdlist_set_root_signature("SetGraphicsRootSignature", 4);
+        trace_cmdlist_set_root_signature("SetComputeRootSignature", 2);
+        trace_cmdlist_ia_set_vertex_buffers(0, 1, 1);
+        trace_cmdlist_ia_set_index_buffer(true, 57, true);
     }
 }

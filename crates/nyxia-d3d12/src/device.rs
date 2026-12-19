@@ -25,7 +25,7 @@ use gantry_host_api::{
 #[cfg(test)]
 use crate::allocator::new_command_allocator;
 use crate::allocator::new_command_allocator_for_origin;
-use crate::cmdlist::{BufferAddressRegistry, new_command_list};
+use crate::cmdlist::{BufferAddressRegistry, new_command_list, new_xbox_command_list};
 use crate::com::{
     ComImpl, ComObject, ComPtr, E_FAIL, E_INVALIDARG, E_NOTIMPL, E_OUTOFMEMORY, E_POINTER, GUID,
     HRESULT, IID_ID3D12_XBOX_GRAPHICS_COMMAND_LIST, IID_ID3D12DEVICE, IID_ID3D12DEVICE1,
@@ -1102,13 +1102,23 @@ unsafe extern "win64" fn dev_create_command_list(
     let Some(dev) = (unsafe { ID3D12Device::from_raw(this) }) else {
         return E_INVALIDARG;
     };
-    let Ok(cl) = new_command_list(
-        Arc::clone(&dev.state.host),
-        Arc::clone(&dev.state.descriptors),
-        Arc::clone(&dev.state.buffer_addrs),
-        ty,
-        initial_state,
-    ) else {
+    let cl_res = match dev.state.device_origin {
+        DeviceOrigin::Windows => new_command_list(
+            Arc::clone(&dev.state.host),
+            Arc::clone(&dev.state.descriptors),
+            Arc::clone(&dev.state.buffer_addrs),
+            ty,
+            initial_state,
+        ),
+        DeviceOrigin::Xbox => new_xbox_command_list(
+            Arc::clone(&dev.state.host),
+            Arc::clone(&dev.state.descriptors),
+            Arc::clone(&dev.state.buffer_addrs),
+            ty,
+            initial_state,
+        ),
+    };
+    let Ok(cl) = cl_res else {
         return E_FAIL;
     };
     return_com_interface(cl, riid, pp_command_list)
@@ -5930,7 +5940,7 @@ unsafe fn xbox_create_command_list_x_inner(
         Some(unsafe { std::ptr::read_unaligned(riid) })
     };
     trace.riid = riid_copy;
-    let Ok(command_list) = new_command_list(
+    let Ok(command_list) = new_xbox_command_list(
         Arc::clone(&dev.state.host),
         Arc::clone(&dev.state.descriptors),
         Arc::clone(&dev.state.buffer_addrs),

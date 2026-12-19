@@ -30,8 +30,11 @@ use gantry_host_api::{
 
 use nyxia_d3d12::cmdlist::{
     BufferAddressRegistry, CommandListState, ID3D12GraphicsCommandList,
-    ID3D12GraphicsCommandListVtbl, XBOX_CMDLIST_EXT_BASE_SLOT, XBOX_CMDLIST_EXT_SLOT_COUNT,
-    XboxGraphicsCommandListExtensionFn, format_xbox_cmdlist_ext_slot_trace, new_command_list,
+    ID3D12GraphicsCommandListVtbl, ID3D12XboxGraphicsCommandListVtbl, XBOX_CMDLIST_EXT_BASE_SLOT,
+    XBOX_CMDLIST_EXT_SLOT_COUNT, XBOX_CMDLIST_PRE_HEAPS_BASE_SLOT,
+    XBOX_CMDLIST_PRE_HEAPS_SLOT_COUNT, XBOX_CMDLIST_TAIL_BASE_SLOT, XBOX_CMDLIST_TAIL_SLOT_COUNT,
+    XboxGraphicsCommandListExtensionFn, format_xbox_cmdlist_ext_slot_trace,
+    format_xbox_cmdlist_pre_heaps_slot_trace, new_command_list, new_xbox_command_list,
 };
 use nyxia_d3d12::com::{
     ComImpl, ComPtr, E_FAIL, E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, E_POINTER, GUID, HRESULT,
@@ -2115,4 +2118,1087 @@ fn rejected_mixed_batch_preserves_resubmitted_false_on_first_failing_submit() {
         "repeat failing submit must report resubmitted=true: {}",
         lines[1]
     );
+}
+
+struct RoutingCountHost {
+    inner: MockHost,
+    features: Features,
+    begin_render_pass_calls: std::sync::atomic::AtomicU32,
+    draw_calls: std::sync::atomic::AtomicU32,
+    clear_rt_calls: std::sync::atomic::AtomicU32,
+    set_vb_calls: std::sync::atomic::AtomicU32,
+    set_ib_calls: std::sync::atomic::AtomicU32,
+    set_heaps_calls: std::sync::atomic::AtomicU32,
+}
+
+impl RoutingCountHost {
+    fn new() -> Self {
+        let inner = MockHost::new();
+        let mut features = *inner.features();
+        features.descriptor_heap_roots = true;
+        Self {
+            inner,
+            features,
+            begin_render_pass_calls: std::sync::atomic::AtomicU32::new(0),
+            draw_calls: std::sync::atomic::AtomicU32::new(0),
+            clear_rt_calls: std::sync::atomic::AtomicU32::new(0),
+            set_vb_calls: std::sync::atomic::AtomicU32::new(0),
+            set_ib_calls: std::sync::atomic::AtomicU32::new(0),
+            set_heaps_calls: std::sync::atomic::AtomicU32::new(0),
+        }
+    }
+}
+
+impl HostGpu for RoutingCountHost {
+    fn adapter_info(&self) -> &AdapterInfo {
+        self.inner.adapter_info()
+    }
+    fn features(&self) -> &Features {
+        &self.features
+    }
+    fn device_info(&self) -> DeviceInfo {
+        self.inner.device_info()
+    }
+    fn create_buffer(&self, desc: &BufferDesc) -> GpuResult<BufferId> {
+        self.inner.create_buffer(desc)
+    }
+    fn destroy_buffer(&self, buffer: BufferId) {
+        self.inner.destroy_buffer(buffer);
+    }
+    fn buffer_desc(&self, buffer: BufferId) -> GpuResult<BufferDesc> {
+        self.inner.buffer_desc(buffer)
+    }
+    fn buffer_address(&self, buffer: BufferId) -> GpuResult<GpuAddress> {
+        self.inner.buffer_address(buffer)
+    }
+    fn map_buffer(&self, buffer: BufferId, offset: u64, size: u64) -> GpuResult<MappedRange<'_>> {
+        self.inner.map_buffer(buffer, offset, size)
+    }
+    fn unmap_buffer(&self, range: MappedRange<'_>) {
+        self.inner.unmap_buffer(range);
+    }
+    fn create_texture(&self, desc: &TextureDesc) -> GpuResult<TextureId> {
+        self.inner.create_texture(desc)
+    }
+    fn destroy_texture(&self, texture: TextureId) {
+        self.inner.destroy_texture(texture);
+    }
+    fn texture_desc(&self, texture: TextureId) -> GpuResult<TextureDesc> {
+        self.inner.texture_desc(texture)
+    }
+    fn create_texture_view(&self, desc: &TextureViewDesc) -> GpuResult<TextureViewId> {
+        self.inner.create_texture_view(desc)
+    }
+    fn destroy_texture_view(&self, view: TextureViewId) {
+        self.inner.destroy_texture_view(view);
+    }
+    fn create_descriptor_heap(&self, desc: &DescriptorHeapDesc) -> GpuResult<DescriptorHeapId> {
+        self.inner.create_descriptor_heap(desc)
+    }
+    fn destroy_descriptor_heap(&self, heap: DescriptorHeapId) {
+        self.inner.destroy_descriptor_heap(heap);
+    }
+    fn write_descriptors(
+        &self,
+        heap: DescriptorHeapId,
+        first_slot: u32,
+        descriptors: &[Descriptor],
+    ) -> GpuResult<()> {
+        self.inner.write_descriptors(heap, first_slot, descriptors)
+    }
+    fn descriptors_written(&self, range: DescriptorRange) {
+        self.inner.descriptors_written(range);
+    }
+    fn copy_descriptors(&self, copies: &[DescriptorCopy]) -> GpuResult<()> {
+        self.inner.copy_descriptors(copies)
+    }
+    fn create_root_signature(&self, desc: &RootSignatureDesc<'_>) -> GpuResult<RootSignatureId> {
+        self.inner.create_root_signature(desc)
+    }
+    fn destroy_root_signature(&self, signature: RootSignatureId) {
+        self.inner.destroy_root_signature(signature);
+    }
+    fn create_graphics_pipeline(
+        &self,
+        desc: &GraphicsPipelineDesc<'_>,
+    ) -> GpuResult<GraphicsPipelineId> {
+        self.inner.create_graphics_pipeline(desc)
+    }
+    fn destroy_graphics_pipeline(&self, pipeline: GraphicsPipelineId) {
+        self.inner.destroy_graphics_pipeline(pipeline);
+    }
+    fn create_compute_pipeline(
+        &self,
+        desc: &ComputePipelineDesc<'_>,
+    ) -> GpuResult<ComputePipelineId> {
+        self.inner.create_compute_pipeline(desc)
+    }
+    fn destroy_compute_pipeline(&self, pipeline: ComputePipelineId) {
+        self.inner.destroy_compute_pipeline(pipeline);
+    }
+    fn create_command_list(&self, kind: CommandListKind) -> GpuResult<CommandListId> {
+        self.inner.create_command_list(kind)
+    }
+    fn destroy_command_list(&self, list: CommandListId) {
+        self.inner.destroy_command_list(list);
+    }
+    fn begin_command_list(&self, list: CommandListId) -> GpuResult<()> {
+        self.inner.begin_command_list(list)
+    }
+    fn end_command_list(&self, list: CommandListId) -> GpuResult<()> {
+        self.inner.end_command_list(list)
+    }
+    fn reset_command_list(&self, list: CommandListId) -> GpuResult<()> {
+        self.inner.reset_command_list(list)
+    }
+    fn barriers(&self, list: CommandListId, barriers: &[Barrier]) -> GpuResult<()> {
+        self.inner.barriers(list, barriers)
+    }
+    fn copy_buffer(&self, list: CommandListId, copy: &BufferCopy) -> GpuResult<()> {
+        self.inner.copy_buffer(list, copy)
+    }
+    fn copy_texture(&self, list: CommandListId, copy: &TextureCopy) -> GpuResult<()> {
+        self.inner.copy_texture(list, copy)
+    }
+    fn copy_buffer_to_texture(
+        &self,
+        list: CommandListId,
+        copy: &BufferTextureCopy,
+    ) -> GpuResult<()> {
+        self.inner.copy_buffer_to_texture(list, copy)
+    }
+    fn copy_texture_to_buffer(
+        &self,
+        list: CommandListId,
+        copy: &BufferTextureCopy,
+    ) -> GpuResult<()> {
+        self.inner.copy_texture_to_buffer(list, copy)
+    }
+    fn clear_render_target(
+        &self,
+        list: CommandListId,
+        view: TextureViewId,
+        color: [f32; 4],
+    ) -> GpuResult<()> {
+        self.clear_rt_calls.fetch_add(1, Ordering::Relaxed);
+        self.inner.clear_render_target(list, view, color)
+    }
+    fn clear_depth_stencil(
+        &self,
+        list: CommandListId,
+        view: TextureViewId,
+        depth: f32,
+        stencil: u8,
+    ) -> GpuResult<()> {
+        self.inner.clear_depth_stencil(list, view, depth, stencil)
+    }
+    fn begin_render_pass(&self, list: CommandListId, desc: &RenderPassDesc<'_>) -> GpuResult<()> {
+        self.begin_render_pass_calls.fetch_add(1, Ordering::Relaxed);
+        self.inner.begin_render_pass(list, desc)
+    }
+    fn end_render_pass(&self, list: CommandListId) -> GpuResult<()> {
+        self.inner.end_render_pass(list)
+    }
+    fn set_viewports(&self, list: CommandListId, viewports: &[Viewport]) -> GpuResult<()> {
+        self.inner.set_viewports(list, viewports)
+    }
+    fn set_scissors(&self, list: CommandListId, scissors: &[ScissorRect]) -> GpuResult<()> {
+        self.inner.set_scissors(list, scissors)
+    }
+    fn bind_graphics_pipeline(
+        &self,
+        list: CommandListId,
+        pipeline: GraphicsPipelineId,
+    ) -> GpuResult<()> {
+        self.inner.bind_graphics_pipeline(list, pipeline)
+    }
+    fn bind_compute_pipeline(
+        &self,
+        list: CommandListId,
+        pipeline: ComputePipelineId,
+    ) -> GpuResult<()> {
+        self.inner.bind_compute_pipeline(list, pipeline)
+    }
+    fn set_descriptor_heaps(
+        &self,
+        list: CommandListId,
+        heaps: &[DescriptorHeapId],
+    ) -> GpuResult<()> {
+        self.set_heaps_calls.fetch_add(1, Ordering::Relaxed);
+        self.inner.set_descriptor_heaps(list, heaps)
+    }
+    fn set_root_constants(
+        &self,
+        list: CommandListId,
+        constants: RootConstants<'_>,
+    ) -> GpuResult<()> {
+        self.inner.set_root_constants(list, constants)
+    }
+    fn set_root_descriptor(
+        &self,
+        list: CommandListId,
+        descriptor: RootDescriptor,
+    ) -> GpuResult<()> {
+        self.inner.set_root_descriptor(list, descriptor)
+    }
+    fn set_descriptor_table(
+        &self,
+        list: CommandListId,
+        table: DescriptorTable<'_>,
+    ) -> GpuResult<()> {
+        self.inner.set_descriptor_table(list, table)
+    }
+    fn set_vertex_buffers(
+        &self,
+        list: CommandListId,
+        first_slot: u32,
+        views: &[VertexBufferView],
+    ) -> GpuResult<()> {
+        self.set_vb_calls.fetch_add(1, Ordering::Relaxed);
+        self.inner.set_vertex_buffers(list, first_slot, views)
+    }
+    fn set_index_buffer(&self, list: CommandListId, view: IndexBufferView) -> GpuResult<()> {
+        self.set_ib_calls.fetch_add(1, Ordering::Relaxed);
+        self.inner.set_index_buffer(list, view)
+    }
+    fn draw(&self, _list: CommandListId, _args: DrawArgs) -> GpuResult<()> {
+        self.draw_calls.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+    fn draw_indexed(&self, _list: CommandListId, _args: DrawIndexedArgs) -> GpuResult<()> {
+        self.draw_calls.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+    fn dispatch(&self, _list: CommandListId, _args: DispatchArgs) -> GpuResult<()> {
+        Ok(())
+    }
+    fn create_fence(&self, initial_value: u64) -> GpuResult<FenceId> {
+        self.inner.create_fence(initial_value)
+    }
+    fn destroy_fence(&self, fence: FenceId) {
+        self.inner.destroy_fence(fence);
+    }
+    fn fence_value(&self, fence: FenceId) -> GpuResult<u64> {
+        self.inner.fence_value(fence)
+    }
+    fn submit(&self, desc: &SubmitDesc<'_>) -> GpuResult<()> {
+        self.inner.submit(desc)
+    }
+    fn wait_fence(&self, fence: FenceId, value: u64, timeout_ns: Option<u64>) -> GpuResult<()> {
+        self.inner.wait_fence(fence, value, timeout_ns)
+    }
+    fn wait_idle(&self) -> GpuResult<()> {
+        self.inner.wait_idle()
+    }
+    fn create_swapchain(&self, desc: &SwapchainDesc) -> GpuResult<SwapchainId> {
+        self.inner.create_swapchain(desc)
+    }
+    fn destroy_swapchain(&self, swapchain: SwapchainId) {
+        self.inner.destroy_swapchain(swapchain);
+    }
+    fn swapchain_info(&self, swapchain: SwapchainId) -> GpuResult<SwapchainInfo> {
+        self.inner.swapchain_info(swapchain)
+    }
+    fn acquire_next_image(
+        &self,
+        swapchain: SwapchainId,
+        timeout_ns: Option<u64>,
+    ) -> GpuResult<AcquiredImage> {
+        self.inner.acquire_next_image(swapchain, timeout_ns)
+    }
+    fn present(&self, swapchain: SwapchainId, image: AcquiredImage) -> GpuResult<PresentResult> {
+        self.inner.present(swapchain, image)
+    }
+    fn resize_swapchain(
+        &self,
+        swapchain: SwapchainId,
+        width: u32,
+        height: u32,
+    ) -> GpuResult<SwapchainInfo> {
+        self.inner.resize_swapchain(swapchain, width, height)
+    }
+}
+
+#[test]
+fn xbox_and_desktop_vtable_offsets_and_discovery_stubs_match_contract() {
+    assert_eq!(
+        size_of::<ID3D12XboxGraphicsCommandListVtbl>(),
+        size_of::<ID3D12GraphicsCommandListVtbl>()
+    );
+    assert_eq!(size_of::<ID3D12XboxGraphicsCommandListVtbl>(), 256 * 8);
+    assert_eq!(align_of::<ID3D12XboxGraphicsCommandListVtbl>(), 8);
+    assert_eq!(XBOX_CMDLIST_PRE_HEAPS_BASE_SLOT, 27);
+    assert_eq!(XBOX_CMDLIST_PRE_HEAPS_SLOT_COUNT, 5);
+    assert_eq!(XBOX_CMDLIST_TAIL_BASE_SLOT, 62);
+    assert_eq!(XBOX_CMDLIST_TAIL_SLOT_COUNT, 194);
+
+    // Desktop key slot offsets remain untouched.
+    assert_eq!(
+        offset_of!(ID3D12GraphicsCommandListVtbl, set_descriptor_heaps),
+        28 * 8
+    );
+    assert_eq!(
+        offset_of!(ID3D12GraphicsCommandListVtbl, set_graphics_root_signature),
+        30 * 8
+    );
+    assert_eq!(
+        offset_of!(ID3D12GraphicsCommandListVtbl, ia_set_index_buffer),
+        43 * 8
+    );
+    assert_eq!(
+        offset_of!(ID3D12GraphicsCommandListVtbl, ia_set_vertex_buffers),
+        44 * 8
+    );
+    assert_eq!(
+        offset_of!(ID3D12GraphicsCommandListVtbl, om_set_render_targets),
+        46 * 8
+    );
+    assert_eq!(
+        offset_of!(ID3D12GraphicsCommandListVtbl, execute_indirect),
+        59 * 8
+    );
+
+    // Xbox key slot offsets match the +4 shift and slot-61 ExecuteIndirect layout.
+    assert_eq!(offset_of!(ID3D12XboxGraphicsCommandListVtbl, unknown), 0);
+    assert_eq!(
+        offset_of!(ID3D12XboxGraphicsCommandListVtbl, draw_instanced),
+        12 * 8
+    );
+    assert_eq!(
+        offset_of!(ID3D12XboxGraphicsCommandListVtbl, resource_barrier),
+        26 * 8
+    );
+    assert_eq!(
+        offset_of!(ID3D12XboxGraphicsCommandListVtbl, xbox_pre_heaps_discovery),
+        27 * 8
+    );
+    assert_eq!(
+        offset_of!(ID3D12XboxGraphicsCommandListVtbl, set_descriptor_heaps),
+        32 * 8
+    );
+    assert_eq!(
+        offset_of!(
+            ID3D12XboxGraphicsCommandListVtbl,
+            set_compute_root_signature
+        ),
+        33 * 8
+    );
+    assert_eq!(
+        offset_of!(
+            ID3D12XboxGraphicsCommandListVtbl,
+            set_graphics_root_signature
+        ),
+        34 * 8
+    );
+    assert_eq!(
+        offset_of!(
+            ID3D12XboxGraphicsCommandListVtbl,
+            set_graphics_root_descriptor_table
+        ),
+        36 * 8
+    );
+    assert_eq!(
+        offset_of!(
+            ID3D12XboxGraphicsCommandListVtbl,
+            set_graphics_root_32bit_constants
+        ),
+        40 * 8
+    );
+    assert_eq!(
+        offset_of!(ID3D12XboxGraphicsCommandListVtbl, ia_set_index_buffer),
+        47 * 8
+    );
+    assert_eq!(
+        offset_of!(ID3D12XboxGraphicsCommandListVtbl, ia_set_vertex_buffers),
+        48 * 8
+    );
+    assert_eq!(
+        offset_of!(ID3D12XboxGraphicsCommandListVtbl, so_set_targets),
+        49 * 8
+    );
+    assert_eq!(
+        offset_of!(ID3D12XboxGraphicsCommandListVtbl, om_set_render_targets),
+        50 * 8
+    );
+    assert_eq!(
+        offset_of!(ID3D12XboxGraphicsCommandListVtbl, clear_depth_stencil_view),
+        51 * 8
+    );
+    assert_eq!(
+        offset_of!(ID3D12XboxGraphicsCommandListVtbl, clear_render_target_view),
+        52 * 8
+    );
+    assert_eq!(
+        offset_of!(
+            ID3D12XboxGraphicsCommandListVtbl,
+            clear_unordered_access_view_uint
+        ),
+        53 * 8
+    );
+    assert_eq!(
+        offset_of!(
+            ID3D12XboxGraphicsCommandListVtbl,
+            clear_unordered_access_view_float
+        ),
+        54 * 8
+    );
+    assert_eq!(
+        offset_of!(ID3D12XboxGraphicsCommandListVtbl, discard_resource),
+        55 * 8
+    );
+    assert_eq!(
+        offset_of!(ID3D12XboxGraphicsCommandListVtbl, begin_query),
+        56 * 8
+    );
+    assert_eq!(
+        offset_of!(ID3D12XboxGraphicsCommandListVtbl, end_query),
+        57 * 8
+    );
+    assert_eq!(
+        offset_of!(ID3D12XboxGraphicsCommandListVtbl, resolve_query_data),
+        58 * 8
+    );
+    assert_eq!(
+        offset_of!(ID3D12XboxGraphicsCommandListVtbl, set_predication),
+        59 * 8
+    );
+    assert_eq!(
+        offset_of!(ID3D12XboxGraphicsCommandListVtbl, xbox_slot_60_discovery),
+        60 * 8
+    );
+    assert_eq!(
+        offset_of!(ID3D12XboxGraphicsCommandListVtbl, execute_indirect),
+        61 * 8
+    );
+    assert_eq!(
+        offset_of!(ID3D12XboxGraphicsCommandListVtbl, xbox_discovery),
+        62 * 8
+    );
+
+    let host: Arc<dyn HostGpu> = Arc::new(MockHost::new());
+    let desktop_cl = new_command_list(
+        Arc::clone(&host),
+        Arc::new(DescriptorRegistry::new()),
+        Arc::new(BufferAddressRegistry::default()),
+        D3D12_COMMAND_LIST_TYPE_DIRECT,
+        std::ptr::null_mut(),
+    )
+    .expect("desktop cmdlist");
+    let xbox_cl = new_xbox_command_list(
+        host,
+        Arc::new(DescriptorRegistry::new()),
+        Arc::new(BufferAddressRegistry::default()),
+        D3D12_COMMAND_LIST_TYPE_DIRECT,
+        std::ptr::null_mut(),
+    )
+    .expect("xbox cmdlist");
+
+    let d_vtbl = unsafe { *(desktop_cl.as_void_ptr() as *const *const usize) };
+    let x_vtbl = unsafe { *(xbox_cl.as_void_ptr() as *const *const usize) };
+
+    // Slots 0..=26 are identical between desktop and Xbox.
+    for slot in 0..=26 {
+        assert_eq!(
+            unsafe { *x_vtbl.add(slot) },
+            unsafe { *d_vtbl.add(slot) },
+            "slot {slot} must match desktop"
+        );
+    }
+    // Slots 32..=59 on Xbox match desktop slots 28..=55 (+4 shift).
+    for offset in 0..=27 {
+        assert_eq!(
+            unsafe { *x_vtbl.add(32 + offset) },
+            unsafe { *d_vtbl.add(28 + offset) },
+            "Xbox slot {} must match desktop slot {}",
+            32 + offset,
+            28 + offset
+        );
+    }
+    // ExecuteIndirect is at Xbox slot 61 matching desktop slot 59.
+    assert_eq!(unsafe { *x_vtbl.add(61) }, unsafe { *d_vtbl.add(59) });
+    // Tail slots 62..=255 (including 131, 132, 139) match desktop tail slots 62..=255 verbatim.
+    for slot in 62..=255 {
+        assert_eq!(
+            unsafe { *x_vtbl.add(slot) },
+            unsafe { *d_vtbl.add(slot) },
+            "tail slot {slot} must match"
+        );
+    }
+
+    // Slots 27..=31 and 60 are distinct non-dereferencing E_NOTIMPL discovery stubs.
+    type XboxStubFn = unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> i32;
+    let mut discovery_ptrs = HashSet::new();
+    for slot in [27usize, 28, 29, 30, 31, 60] {
+        let raw = unsafe { *x_vtbl.add(slot) };
+        assert_ne!(raw, 0, "Xbox discovery slot {slot} must be non-null");
+        assert!(
+            discovery_ptrs.insert(raw),
+            "Xbox discovery slot {slot} must be distinct"
+        );
+        let f = slot_fn!(x_vtbl, slot, XboxStubFn);
+        for this in [
+            xbox_cl.as_void_ptr(),
+            std::ptr::null_mut(),
+            0xDEAD_BEEFusize as *mut c_void,
+        ] {
+            assert_eq!(
+                unsafe { f(this, usize::MAX, usize::MAX - 1, 0x7FFF_FFFF_FFFF_FFFF) },
+                E_NOTIMPL
+            );
+        }
+    }
+    assert_eq!(discovery_ptrs.len(), 6);
+
+    // Pre-heaps formatter covers strictly 27..=31.
+    let sentinel = 0xDEAD_BEEFusize as *mut c_void;
+    assert!(format_xbox_cmdlist_pre_heaps_slot_trace(26, sentinel, 0, 0, 0).is_none());
+    assert!(format_xbox_cmdlist_pre_heaps_slot_trace(32, sentinel, 0, 0, 0).is_none());
+    for slot in 27..=31u32 {
+        let line = format_xbox_cmdlist_pre_heaps_slot_trace(slot, sentinel, 1, 2, 3)
+            .expect("pre-heaps slot formats");
+        assert!(line.contains(&format!("ID3D12GraphicsCommandList.ext_slot[{slot}]")));
+        assert!(line.contains("0x80004001 (E_NOTIMPL)"));
+    }
+}
+
+#[test]
+fn xbox_and_desktop_devices_route_command_list_slots_end_to_end() {
+    use nyxia_d3d12::trace::guid_to_bytes;
+    use nyxia_d3d12::types::{
+        D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        D3D12_HEAP_TYPE_UPLOAD, D3D12_INDEX_BUFFER_VIEW, D3D12_RESOURCE_DIMENSION_BUFFER,
+        D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ,
+        D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_VERTEX_BUFFER_VIEW, DXGI_FORMAT_R32_UINT,
+    };
+    use nyxia_d3d12::{
+        D3D12RuntimeContext, FrameSink, win64_d3d12_create_device, win64_d3d12_xbox_create_device,
+    };
+
+    type ReleaseFn = unsafe extern "win64" fn(*mut c_void) -> u32;
+    type CreateCmdListXFn = unsafe extern "win64" fn(
+        *mut c_void,
+        *const c_void,
+        *const c_void,
+        *mut c_void,
+        *const GUID,
+        *mut *mut c_void,
+    ) -> HRESULT;
+    type CloseFn = unsafe extern "win64" fn(*mut c_void) -> HRESULT;
+    type ResetXFn = unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> HRESULT;
+    type DrawInstancedFn = unsafe extern "win64" fn(*mut c_void, u32, u32, u32, u32);
+    type SetDescriptorHeapsFn = unsafe extern "win64" fn(*mut c_void, u32, *const *mut c_void);
+    type SetRootSigFn = unsafe extern "win64" fn(*mut c_void, *mut c_void);
+    type IaSetIbFn = unsafe extern "win64" fn(*mut c_void, *const D3D12_INDEX_BUFFER_VIEW);
+    type IaSetVbFn =
+        unsafe extern "win64" fn(*mut c_void, u32, u32, *const D3D12_VERTEX_BUFFER_VIEW);
+    type OmSetRtFn = unsafe extern "win64" fn(
+        *mut c_void,
+        u32,
+        *const D3D12_CPU_DESCRIPTOR_HANDLE,
+        i32,
+        *const D3D12_CPU_DESCRIPTOR_HANDLE,
+    );
+    type ClearRtvFn = unsafe extern "win64" fn(
+        *mut c_void,
+        D3D12_CPU_DESCRIPTOR_HANDLE,
+        *const [f32; 4],
+        u32,
+        *const D3D12_RECT,
+    );
+    type ExecuteIndirectFn =
+        unsafe extern "win64" fn(*mut c_void, *mut c_void, u32, *mut c_void, u64, *mut c_void, u64);
+    type GetGpuVaFn = unsafe extern "win64" fn(*mut c_void) -> u64;
+
+    let _telemetry_guard = TELEMETRY_LOCK.write().unwrap_or_else(|p| p.into_inner());
+
+    let run_xbox_exercise = |via_create_cmd_list_x: bool| {
+        let host_impl = Arc::new(RoutingCountHost::new());
+        let host: Arc<dyn HostGpu> = host_impl.clone();
+        let ctx = D3D12RuntimeContext::new(host, Arc::new(FrameSink::new()), None);
+        let _guard = ctx.enter();
+
+        let riid = guid_to_bytes(&IID_ID3D12GRAPHICS_COMMAND_LIST);
+        let dev_riid = guid_to_bytes(&nyxia_d3d12::com::IID_ID3D12DEVICE11);
+        let mut dev_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                win64_d3d12_xbox_create_device(
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    &dev_riid,
+                    &mut dev_ptr,
+                )
+            },
+            S_OK
+        );
+        let dev_vtbl = unsafe { &*(*dev_ptr.cast::<nyxia_d3d12::device::ID3D12Device>()).vtbl };
+
+        // RTV heap + RT texture + RTV.
+        let rtv_heap_desc = D3D12_DESCRIPTOR_HEAP_DESC {
+            ty: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+            num_descriptors: 1,
+            flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+            node_mask: 0,
+        };
+        let mut rtv_heap: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                (dev_vtbl.create_descriptor_heap)(
+                    dev_ptr,
+                    &rtv_heap_desc,
+                    &IID_ID3D12OBJECT,
+                    &mut rtv_heap,
+                )
+            },
+            S_OK
+        );
+        let rtv_cpu = unsafe {
+            let h = rtv_heap.cast::<nyxia_d3d12::heap::ID3D12DescriptorHeap>();
+            ((*(*h).vtbl).get_cpu_handle)(rtv_heap)
+        };
+
+        let srv_heap_desc = D3D12_DESCRIPTOR_HEAP_DESC {
+            ty: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            num_descriptors: 4,
+            flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+            node_mask: 0,
+        };
+        let mut srv_heap: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                (dev_vtbl.create_descriptor_heap)(
+                    dev_ptr,
+                    &srv_heap_desc,
+                    &IID_ID3D12OBJECT,
+                    &mut srv_heap,
+                )
+            },
+            S_OK
+        );
+
+        let default_props = D3D12_HEAP_PROPERTIES {
+            ty: D3D12_HEAP_TYPE_DEFAULT,
+            cpu_page_property: 0,
+            memory_pool_preference: 0,
+            creation_node_mask: 1,
+            visible_node_mask: 1,
+        };
+        let tex_desc = D3D12_RESOURCE_DESC {
+            dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            alignment: 0,
+            width: 8,
+            height: 8,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            sample_desc: DXGI_SAMPLE_DESC {
+                count: 1,
+                quality: 0,
+            },
+            layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        };
+        let mut rt_tex: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                (dev_vtbl.create_committed_resource)(
+                    dev_ptr,
+                    &default_props,
+                    D3D12_HEAP_FLAG_NONE,
+                    &tex_desc,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    std::ptr::null(),
+                    &IID_ID3D12OBJECT,
+                    &mut rt_tex,
+                )
+            },
+            S_OK
+        );
+        let rtv_desc = D3D12_RENDER_TARGET_VIEW_DESC {
+            format: DXGI_FORMAT_UNKNOWN,
+            view_dimension: 4,
+            mip_slice: 0,
+            plane_slice: 0,
+        };
+        unsafe { (dev_vtbl.create_render_target_view)(dev_ptr, rt_tex, &rtv_desc, rtv_cpu) };
+
+        let upload_props = D3D12_HEAP_PROPERTIES {
+            ty: D3D12_HEAP_TYPE_UPLOAD,
+            cpu_page_property: 0,
+            memory_pool_preference: 0,
+            creation_node_mask: 1,
+            visible_node_mask: 1,
+        };
+        let buf_desc = D3D12_RESOURCE_DESC {
+            dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            alignment: 0,
+            width: 256,
+            height: 1,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: DXGI_FORMAT_UNKNOWN,
+            sample_desc: DXGI_SAMPLE_DESC {
+                count: 1,
+                quality: 0,
+            },
+            layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            flags: D3D12_RESOURCE_FLAG_NONE,
+        };
+        let mut buf: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                (dev_vtbl.create_committed_resource)(
+                    dev_ptr,
+                    &upload_props,
+                    D3D12_HEAP_FLAG_NONE,
+                    &buf_desc,
+                    D3D12_RESOURCE_STATE_GENERIC_READ,
+                    std::ptr::null(),
+                    &IID_ID3D12OBJECT,
+                    &mut buf,
+                )
+            },
+            S_OK
+        );
+        let res_vtbl = unsafe { *(buf as *const *const usize) };
+        let get_gpu_va = slot_fn!(res_vtbl, 11usize, GetGpuVaFn);
+        let buf_va = unsafe { get_gpu_va(buf) };
+        assert_ne!(buf_va, 0);
+
+        let mut alloc: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                (dev_vtbl.create_command_allocator)(
+                    dev_ptr,
+                    D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    &IID_ID3D12OBJECT,
+                    &mut alloc,
+                )
+            },
+            S_OK
+        );
+
+        let mut cl_ptr: *mut c_void = std::ptr::null_mut();
+        if via_create_cmd_list_x {
+            let dev_raw_vtbl = unsafe { *(dev_ptr as *const *const usize) };
+            let create_cl_x = slot_fn!(dev_raw_vtbl, 73usize, CreateCmdListXFn);
+            let cl_type_word: u32 = D3D12_COMMAND_LIST_TYPE_DIRECT;
+            assert_eq!(
+                unsafe {
+                    create_cl_x(
+                        dev_ptr,
+                        std::ptr::from_ref(&cl_type_word).cast(),
+                        alloc,
+                        std::ptr::null_mut(),
+                        riid.as_ptr().cast(),
+                        &mut cl_ptr,
+                    )
+                },
+                S_OK
+            );
+        } else {
+            assert_eq!(
+                unsafe {
+                    (dev_vtbl.create_command_list)(
+                        dev_ptr,
+                        0,
+                        D3D12_COMMAND_LIST_TYPE_DIRECT,
+                        alloc,
+                        std::ptr::null_mut(),
+                        &IID_ID3D12GRAPHICS_COMMAND_LIST,
+                        &mut cl_ptr,
+                    )
+                },
+                S_OK
+            );
+        }
+        assert!(!cl_ptr.is_null());
+
+        let x_vtbl = unsafe { *(cl_ptr as *const *const usize) };
+        let before = snapshot_gpu_execution_milestones();
+
+        let set_heaps = slot_fn!(x_vtbl, 32usize, SetDescriptorHeapsFn);
+        let set_gfx_rs = slot_fn!(x_vtbl, 34usize, SetRootSigFn);
+        let ia_set_ib = slot_fn!(x_vtbl, 47usize, IaSetIbFn);
+        let ia_set_vb = slot_fn!(x_vtbl, 48usize, IaSetVbFn);
+        let om_set_rt = slot_fn!(x_vtbl, 50usize, OmSetRtFn);
+        let clear_rtv = slot_fn!(x_vtbl, 52usize, ClearRtvFn);
+        let draw_inst = slot_fn!(x_vtbl, 12usize, DrawInstancedFn);
+        let exec_ind = slot_fn!(x_vtbl, 61usize, ExecuteIndirectFn);
+        let reset_x = slot_fn!(x_vtbl, 139usize, ResetXFn);
+        let close = slot_fn!(x_vtbl, 9usize, CloseFn);
+
+        let heaps = [srv_heap];
+        let ib_view = D3D12_INDEX_BUFFER_VIEW {
+            buffer_location: buf_va,
+            size_in_bytes: 16,
+            format: DXGI_FORMAT_R32_UINT,
+        };
+        let vb_view = D3D12_VERTEX_BUFFER_VIEW {
+            buffer_location: buf_va,
+            size_in_bytes: 64,
+            stride_in_bytes: 16,
+        };
+        let clear_color = [0.25f32, 0.5, 0.75, 1.0];
+
+        unsafe {
+            set_heaps(cl_ptr, 1, heaps.as_ptr());
+            set_gfx_rs(cl_ptr, std::ptr::null_mut());
+            clear_rtv(cl_ptr, rtv_cpu, &clear_color, 0, std::ptr::null());
+            om_set_rt(cl_ptr, 1, &rtv_cpu, 0, std::ptr::null());
+            ia_set_ib(cl_ptr, &ib_view);
+            ia_set_vb(cl_ptr, 0, 1, &vb_view);
+            draw_inst(cl_ptr, 3, 1, 0, 0);
+            exec_ind(
+                cl_ptr,
+                std::ptr::null_mut(),
+                1,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut(),
+                0,
+            );
+            assert_eq!(close(cl_ptr), S_OK);
+            assert_eq!(reset_x(cl_ptr, alloc as usize, 0, 0), S_OK);
+            assert_eq!(close(cl_ptr), S_OK);
+        }
+
+        let delta = snapshot_gpu_execution_milestones().saturating_sub(before);
+        assert_eq!(delta.draw_calls, 1);
+        assert_eq!(delta.render_target_clears, 1);
+        assert_eq!(delta.execute_indirect_calls, 1);
+        assert_eq!(host_impl.begin_render_pass_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(host_impl.draw_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(host_impl.clear_rt_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(host_impl.set_vb_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(host_impl.set_ib_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(host_impl.set_heaps_calls.load(Ordering::Relaxed), 1);
+
+        let release = |p: *mut c_void| {
+            let v = unsafe { *(p as *const *const usize) };
+            let release_fn = slot_fn!(v, 2usize, ReleaseFn);
+            unsafe { release_fn(p) };
+        };
+        release(cl_ptr);
+        release(alloc);
+        release(buf);
+        release(rt_tex);
+        release(srv_heap);
+        release(rtv_heap);
+        release(dev_ptr);
+    };
+
+    run_xbox_exercise(true);
+    run_xbox_exercise(false);
+
+    // Desktop D3D12CreateDevice still routes through desktop slots 30, 43, 44, 46, and 59.
+    let host_impl = Arc::new(RoutingCountHost::new());
+    let host: Arc<dyn HostGpu> = host_impl.clone();
+    let ctx = D3D12RuntimeContext::new(host, Arc::new(FrameSink::new()), None);
+    let _guard = ctx.enter();
+    let mut dev_ptr: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            win64_d3d12_create_device(
+                std::ptr::null_mut(),
+                0xB000,
+                &nyxia_d3d12::com::IID_ID3D12DEVICE11,
+                &mut dev_ptr,
+            )
+        },
+        S_OK
+    );
+    let dev_vtbl = unsafe { &*(*dev_ptr.cast::<nyxia_d3d12::device::ID3D12Device>()).vtbl };
+
+    let rtv_heap_desc = D3D12_DESCRIPTOR_HEAP_DESC {
+        ty: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+        num_descriptors: 1,
+        flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+        node_mask: 0,
+    };
+    let mut rtv_heap: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            (dev_vtbl.create_descriptor_heap)(
+                dev_ptr,
+                &rtv_heap_desc,
+                &IID_ID3D12OBJECT,
+                &mut rtv_heap,
+            )
+        },
+        S_OK
+    );
+    let rtv_cpu = unsafe {
+        let h = rtv_heap.cast::<nyxia_d3d12::heap::ID3D12DescriptorHeap>();
+        ((*(*h).vtbl).get_cpu_handle)(rtv_heap)
+    };
+    let default_props = D3D12_HEAP_PROPERTIES {
+        ty: D3D12_HEAP_TYPE_DEFAULT,
+        cpu_page_property: 0,
+        memory_pool_preference: 0,
+        creation_node_mask: 1,
+        visible_node_mask: 1,
+    };
+    let tex_desc = D3D12_RESOURCE_DESC {
+        dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        alignment: 0,
+        width: 8,
+        height: 8,
+        depth_or_array_size: 1,
+        mip_levels: 1,
+        format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        sample_desc: DXGI_SAMPLE_DESC {
+            count: 1,
+            quality: 0,
+        },
+        layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+        flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+    };
+    let mut rt_tex: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            (dev_vtbl.create_committed_resource)(
+                dev_ptr,
+                &default_props,
+                D3D12_HEAP_FLAG_NONE,
+                &tex_desc,
+                D3D12_RESOURCE_STATE_COMMON,
+                std::ptr::null(),
+                &IID_ID3D12OBJECT,
+                &mut rt_tex,
+            )
+        },
+        S_OK
+    );
+    let rtv_desc = D3D12_RENDER_TARGET_VIEW_DESC {
+        format: DXGI_FORMAT_UNKNOWN,
+        view_dimension: 4,
+        mip_slice: 0,
+        plane_slice: 0,
+    };
+    unsafe { (dev_vtbl.create_render_target_view)(dev_ptr, rt_tex, &rtv_desc, rtv_cpu) };
+
+    let upload_props = D3D12_HEAP_PROPERTIES {
+        ty: D3D12_HEAP_TYPE_UPLOAD,
+        cpu_page_property: 0,
+        memory_pool_preference: 0,
+        creation_node_mask: 1,
+        visible_node_mask: 1,
+    };
+    let buf_desc = D3D12_RESOURCE_DESC {
+        dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        alignment: 0,
+        width: 256,
+        height: 1,
+        depth_or_array_size: 1,
+        mip_levels: 1,
+        format: DXGI_FORMAT_UNKNOWN,
+        sample_desc: DXGI_SAMPLE_DESC {
+            count: 1,
+            quality: 0,
+        },
+        layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        flags: D3D12_RESOURCE_FLAG_NONE,
+    };
+    let mut buf: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            (dev_vtbl.create_committed_resource)(
+                dev_ptr,
+                &upload_props,
+                D3D12_HEAP_FLAG_NONE,
+                &buf_desc,
+                D3D12_RESOURCE_STATE_GENERIC_READ,
+                std::ptr::null(),
+                &IID_ID3D12OBJECT,
+                &mut buf,
+            )
+        },
+        S_OK
+    );
+    let res_vtbl = unsafe { *(buf as *const *const usize) };
+    let get_gpu_va = slot_fn!(res_vtbl, 11usize, GetGpuVaFn);
+    let buf_va = unsafe { get_gpu_va(buf) };
+    let mut alloc: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            (dev_vtbl.create_command_allocator)(
+                dev_ptr,
+                D3D12_COMMAND_LIST_TYPE_DIRECT,
+                &IID_ID3D12OBJECT,
+                &mut alloc,
+            )
+        },
+        S_OK
+    );
+    let mut cl_ptr: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            (dev_vtbl.create_command_list)(
+                dev_ptr,
+                0,
+                D3D12_COMMAND_LIST_TYPE_DIRECT,
+                alloc,
+                std::ptr::null_mut(),
+                &IID_ID3D12GRAPHICS_COMMAND_LIST,
+                &mut cl_ptr,
+            )
+        },
+        S_OK
+    );
+    let d_vtbl = unsafe { *(cl_ptr as *const *const usize) };
+    let before = snapshot_gpu_execution_milestones();
+    let set_gfx_rs = slot_fn!(d_vtbl, 30usize, SetRootSigFn);
+    let ia_set_ib = slot_fn!(d_vtbl, 43usize, IaSetIbFn);
+    let ia_set_vb = slot_fn!(d_vtbl, 44usize, IaSetVbFn);
+    let om_set_rt = slot_fn!(d_vtbl, 46usize, OmSetRtFn);
+    let draw_inst = slot_fn!(d_vtbl, 12usize, DrawInstancedFn);
+    let exec_ind = slot_fn!(d_vtbl, 59usize, ExecuteIndirectFn);
+    let close = slot_fn!(d_vtbl, 9usize, CloseFn);
+    let ib_view = D3D12_INDEX_BUFFER_VIEW {
+        buffer_location: buf_va,
+        size_in_bytes: 16,
+        format: DXGI_FORMAT_R32_UINT,
+    };
+    let vb_view = D3D12_VERTEX_BUFFER_VIEW {
+        buffer_location: buf_va,
+        size_in_bytes: 64,
+        stride_in_bytes: 16,
+    };
+    unsafe {
+        set_gfx_rs(cl_ptr, std::ptr::null_mut());
+        om_set_rt(cl_ptr, 1, &rtv_cpu, 0, std::ptr::null());
+        ia_set_ib(cl_ptr, &ib_view);
+        ia_set_vb(cl_ptr, 0, 1, &vb_view);
+        draw_inst(cl_ptr, 3, 1, 0, 0);
+        exec_ind(
+            cl_ptr,
+            std::ptr::null_mut(),
+            1,
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+            0,
+        );
+        assert_eq!(close(cl_ptr), S_OK);
+    }
+    let delta = snapshot_gpu_execution_milestones().saturating_sub(before);
+    assert_eq!(delta.draw_calls, 1);
+    assert_eq!(delta.execute_indirect_calls, 1);
+    assert_eq!(host_impl.begin_render_pass_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(host_impl.draw_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(host_impl.set_vb_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(host_impl.set_ib_calls.load(Ordering::Relaxed), 1);
+
+    let release = |p: *mut c_void| {
+        let v = unsafe { *(p as *const *const usize) };
+        let release_fn = slot_fn!(v, 2usize, ReleaseFn);
+        unsafe { release_fn(p) };
+    };
+    release(cl_ptr);
+    release(alloc);
+    release(buf);
+    release(rt_tex);
+    release(rtv_heap);
+    release(dev_ptr);
 }
