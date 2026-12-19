@@ -11,9 +11,11 @@ use gantry_host_api::pipeline::{ShaderStage, TableRange};
 use nyxia_d3d12::dxbc::parse_dxbc_container;
 use nyxia_d3d12::dxil_scan::{DxilScanOptions, DxilScanner};
 use nyxia_d3d12::nobc_fssm::{
-    FSSM_MAGIC, FSSM_MIN_HEADER_BYTES, FSSM_VERSION, FssmUserDataEntry,
-    MAX_FSSM_UNCOMPRESSED_BYTES, NOBC_MAGIC, S_CODE_END, S_ENDPGM, XBCH_HEADER_BYTES, XBCH_MAGIC,
-    XBCH_VERSION, compile_nobc_fssm_to_spirv, has_xbch_tail, is_nobc_dxil, unpack_nobc_fssm,
+    FSSM_MAGIC, FSSM_MIN_HEADER_BYTES, FSSM_VERSION, FssmDiagHeader, FssmUserDataEntry,
+    MAX_FSSM_HDR_DIAG_LINES, MAX_FSSM_SGPR_DIAG_LINES, MAX_FSSM_UNCOMPRESSED_BYTES, NOBC_MAGIC,
+    S_CODE_END, S_ENDPGM, XBCH_HEADER_BYTES, XBCH_MAGIC, XBCH_VERSION,
+    collect_uncovered_sgpr_insts_from_isa, compile_nobc_fssm_to_spirv, format_fssm_hdr_diag,
+    format_fssm_sgpr_diag, has_xbch_tail, is_nobc_dxil, unpack_nobc_fssm,
     unpack_nobc_fssm_with_limit,
 };
 use nyxia_d3d12::root_sig::{NyrsRootSignature, RootParamMeta};
@@ -2780,4 +2782,496 @@ fn table_and_heap_reject_invalid_user_data_shapes_with_specific_diagnostics() {
             );
         }
     }
+}
+
+fn assert_diag_privacy_invariants(line: &str, expected_prefix: &str) {
+    assert!(
+        line.starts_with(expected_prefix),
+        "unexpected prefix: {line}"
+    );
+    assert!(
+        !line.contains('\n') && !line.contains('\r'),
+        "diagnostic must be single-line: {line}"
+    );
+    assert!(
+        !line.contains('/') && !line.contains('\\'),
+        "diagnostic must not contain path separators: {line}"
+    );
+    assert!(
+        !line.contains("byte_length") && !line.contains("code_size="),
+        "diagnostic must not expose dynamic byte lengths: {line}"
+    );
+    assert!(
+        !line.contains("0x00007f"),
+        "diagnostic must not contain raw host pointers: {line}"
+    );
+}
+
+#[test]
+fn format_fssm_sgpr_diag_formats_all_fields_and_preserves_privacy() {
+    let read: std::collections::BTreeSet<u8> = [0, 1, 2, 3].into_iter().collect();
+    let user_data = vec![FssmUserDataEntry {
+        param_index: 0,
+        dword_count: 2,
+        root_dword_offset: 0,
+        sgpr_start: 2,
+        flags: 0x10,
+    }];
+    let root_sig = NyrsRootSignature {
+        parameters: vec![
+            RootParamMeta::Constants {
+                shader_register: 0,
+                register_space: 0,
+                dword_count: 4,
+            },
+            RootParamMeta::Table {
+                shader_register: 0,
+                register_space: 0,
+                ranges: vec![
+                    TableRange::new(DescriptorKind::ShaderResourceView, 4),
+                    TableRange::new(DescriptorKind::UnorderedAccessView, 2),
+                ],
+            },
+            RootParamMeta::Cbv {
+                shader_register: 1,
+                register_space: 0,
+            },
+            RootParamMeta::ResourceHeap,
+        ],
+        static_samplers: Vec::new(),
+    };
+    let isa_words = [
+        0xF400_0000u32 | (0x02 << 18) | (4 << 6), // s_load_dwordx4 s[4:7], s[0:1], 0x0
+        125u32 << 25,
+        S_ENDPGM,
+    ];
+    let isa_bytes = words_to_bytes(&isa_words);
+    let insts = collect_uncovered_sgpr_insts_from_isa(&isa_bytes, &[0, 1]).expect("decode isa");
+    assert_eq!(insts, vec!["s_load_dwordx4(s[0:1])".to_string()]);
+
+    let hdr = FssmDiagHeader {
+        section_count: 5,
+        code_off: 0x100,
+        code_end: 0x10C,
+        user_data_off: Some(0x120),
+        user_data_count: 1,
+    };
+
+    let line = format_fssm_sgpr_diag(
+        ShaderStage::Fragment,
+        "uncovered_sgpr",
+        &[0, 1],
+        &read,
+        &user_data,
+        Some(&root_sig),
+        &insts,
+        hdr,
+    );
+    assert_diag_privacy_invariants(&line, "[nyxia-d3d12] fssm_sgpr_diag ");
+    assert_eq!(
+        line,
+        "[nyxia-d3d12] fssm_sgpr_diag stage=fragment reason=uncovered_sgpr uncovered=[s0,s1] read=[s0,s1,s2,s3] ud=[(p=0,dw=2,off=0,s=2,f=0x10)] rs=[Const(4),Table(2),Cbv,ResHeap]+ss=0 insts=[s_load_dwordx4(s[0:1])] hdr={sec=5,code_off=0x100,ud_off=0x120,ud_cnt=1}"
+    );
+
+    // Without root signature, and with >16 user-data entries and >6 insts, bounds are enforced.
+    let many_ud: Vec<FssmUserDataEntry> = (0..18u32)
+        .map(|i| FssmUserDataEntry {
+            param_index: i,
+            dword_count: 1,
+            root_dword_offset: 0,
+            sgpr_start: i,
+            flags: 0,
+        })
+        .collect();
+    let many_insts: Vec<String> = (0..8).map(|i| format!("s_mov_b32(s{i})")).collect();
+    let minimal_hdr = FssmDiagHeader {
+        section_count: 3,
+        code_off: 0xF0,
+        code_end: 0xF4,
+        user_data_off: None,
+        user_data_count: 0,
+    };
+    let line_none = format_fssm_sgpr_diag(
+        ShaderStage::Vertex,
+        "missing_user_data",
+        &[0],
+        &read,
+        &many_ud,
+        None,
+        &many_insts,
+        minimal_hdr,
+    );
+    assert_diag_privacy_invariants(&line_none, "[nyxia-d3d12] fssm_sgpr_diag ");
+    assert!(line_none.contains("stage=vertex "));
+    assert!(line_none.contains("rs=none "));
+    assert!(line_none.contains(",+2] rs=none"));
+    assert!(line_none.contains("insts=[s_mov_b32(s0),s_mov_b32(s1),s_mov_b32(s2),s_mov_b32(s3),s_mov_b32(s4),s_mov_b32(s5)] "));
+    assert!(line_none.contains("hdr={sec=3,code_off=0xf0,ud_off=none,ud_cnt=0}"));
+}
+
+#[test]
+fn format_fssm_hdr_diag_dumps_bounded_header_and_ud_sample() {
+    let code_off = 0x104usize;
+    let code_end = 0x10Cusize;
+    let ud_off = 0x10Cusize;
+    let mut raw = vec![0u8; ud_off + 12 * 4];
+    raw[0xC0..0xC4].copy_from_slice(&(code_off as u32).to_le_bytes());
+    raw[0xC8..0xCC].copy_from_slice(&0x008u32.to_le_bytes());
+    raw[0xE8..0xEC].copy_from_slice(&(code_end as u32).to_le_bytes());
+    raw[0xF0..0xF4].copy_from_slice(&(ud_off as u32).to_le_bytes());
+    raw[0xFC..0x100].copy_from_slice(&2u32.to_le_bytes());
+    raw[0x100..0x104].copy_from_slice(&0xCAFE_BABEu32.to_le_bytes());
+    // Sentinel ISA words inside [code_off, code_end) must never leak.
+    raw[code_off..code_off + 4].copy_from_slice(&0xBADC_0DE1u32.to_le_bytes());
+    raw[code_off + 4..code_end].copy_from_slice(&0xBADC_0DE2u32.to_le_bytes());
+    for i in 0..12u32 {
+        let pos = ud_off + (i as usize) * 4;
+        raw[pos..pos + 4].copy_from_slice(&(0x1000 + i).to_le_bytes());
+    }
+
+    let hdr = FssmDiagHeader::from_raw(&raw, 7, code_off, code_end);
+    assert_eq!(hdr.user_data_off, Some(ud_off as u32));
+    assert_eq!(hdr.user_data_count, 2);
+
+    let line = format_fssm_hdr_diag(
+        Some(ShaderStage::Compute),
+        "NOBC FSSM stage requires unavailable metadata",
+        hdr,
+        &raw,
+    );
+    assert_diag_privacy_invariants(&line, "[nyxia-d3d12] fssm_hdr_diag ");
+    assert!(line.contains("stage=compute "));
+    assert!(line.contains("reason=NOBC FSSM stage requires unavailable metadata "));
+    assert!(line.contains("hdr={sec=7,code_off=0x104,code_end=0x10c,ud_off=0x10c,ud_cnt=2}"));
+    // 17 dwords from 0xC0..0x104 inclusive because code_off >= 0x104.
+    let hdr_start = line.find("hdr_c0_104=[").expect("hdr_c0_104") + "hdr_c0_104=[".len();
+    let hdr_end = line[hdr_start..].find(']').expect("hdr close") + hdr_start;
+    let hdr_items: Vec<&str> = line[hdr_start..hdr_end].split(',').collect();
+    assert_eq!(hdr_items.len(), 17);
+    assert_eq!(hdr_items[0], "0x00000104");
+    assert_eq!(hdr_items[10], "0x0000010c");
+    assert_eq!(hdr_items[12], "0x0000010c");
+    assert_eq!(hdr_items[15], "0x00000002");
+    assert_eq!(hdr_items[16], "0xcafebabe");
+    assert!(!line.contains("0xbadc0de1") && !line.contains("0xbadc0de2"));
+
+    // ud_sample capped at 10 dwords even when 12 are available.
+    let ud_start = line.find("ud_sample=[").expect("ud_sample") + "ud_sample=[".len();
+    let ud_end = line[ud_start..].find(']').expect("ud close") + ud_start;
+    let ud_items: Vec<&str> = line[ud_start..ud_end].split(',').collect();
+    assert_eq!(ud_items.len(), 10);
+    assert_eq!(ud_items[0], "0x00001000");
+    assert_eq!(ud_items[9], "0x00001009");
+
+    // code_off == 0x100 stops hdr_c0_104 at 0xFC (16 dwords) and excludes ISA sentinel at 0x100.
+    let mut raw_100 = raw.clone();
+    raw_100[0x100..0x104].copy_from_slice(&0xDEAD_C0DEu32.to_le_bytes());
+    let hdr_100 = FssmDiagHeader::from_raw(&raw_100, 7, 0x100, 0x10C);
+    let line_100 = format_fssm_hdr_diag(
+        Some(ShaderStage::Compute),
+        "NOBC FSSM stage requires unavailable metadata",
+        hdr_100,
+        &raw_100,
+    );
+    assert_diag_privacy_invariants(&line_100, "[nyxia-d3d12] fssm_hdr_diag ");
+    let h100_start = line_100.find("hdr_c0_104=[").expect("hdr_c0_104") + "hdr_c0_104=[".len();
+    let h100_end = line_100[h100_start..].find(']').expect("hdr close") + h100_start;
+    let h100_items: Vec<&str> = line_100[h100_start..h100_end].split(',').collect();
+    assert_eq!(h100_items.len(), 16);
+    assert!(!line_100.contains("0xdeadc0de"));
+
+    // code_off < 0xC0 yields empty hdr_c0_104.
+    let hdr_low = FssmDiagHeader::from_raw(&raw_100, 1, 0xB8, 0xC0);
+    let line_low = format_fssm_hdr_diag(
+        Some(ShaderStage::Fragment),
+        "FSSM code_off + code_size != code_end",
+        hdr_low,
+        &raw_100,
+    );
+    assert_diag_privacy_invariants(&line_low, "[nyxia-d3d12] fssm_hdr_diag ");
+    assert!(line_low.contains("hdr_c0_104=[] "));
+
+    // Sentinel ud_off (0xDEAD_BEEF) yields empty ud_sample.
+    let mut absent_raw = raw.clone();
+    absent_raw[0xF0..0xF4].copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+    absent_raw[0xFC..0x100].copy_from_slice(&0u32.to_le_bytes());
+    let absent_hdr = FssmDiagHeader::from_raw(&absent_raw, 4, code_off, code_end);
+    let absent_line = format_fssm_hdr_diag(
+        None,
+        "FSSM code_off + code_size != code_end",
+        absent_hdr,
+        &absent_raw,
+    );
+    assert_diag_privacy_invariants(&absent_line, "[nyxia-d3d12] fssm_hdr_diag ");
+    assert!(absent_line.contains("stage=unknown "));
+    assert!(absent_line.contains("ud_off=0xdeadbeef,ud_cnt=0"));
+    assert!(absent_line.ends_with("ud_sample=[]"));
+
+    // user_data_count == 0 yields empty ud_sample even with an in-bounds user_data_off.
+    let zero_cnt_hdr = FssmDiagHeader {
+        section_count: 4,
+        code_off,
+        code_end,
+        user_data_off: Some(ud_off as u32),
+        user_data_count: 0,
+    };
+    let zero_cnt_line = format_fssm_hdr_diag(
+        Some(ShaderStage::Compute),
+        "NOBC FSSM stage requires unavailable metadata",
+        zero_cnt_hdr,
+        &raw,
+    );
+    assert_diag_privacy_invariants(&zero_cnt_line, "[nyxia-d3d12] fssm_hdr_diag ");
+    assert!(zero_cnt_line.ends_with("ud_sample=[]"));
+
+    // user_data_off pointing into [code_off, code_end) yields empty ud_sample and no ISA bytes.
+    let isa_ud_hdr = FssmDiagHeader {
+        section_count: 4,
+        code_off,
+        code_end,
+        user_data_off: Some(code_off as u32),
+        user_data_count: 2,
+    };
+    let isa_ud_line = format_fssm_hdr_diag(
+        Some(ShaderStage::Compute),
+        "FSSM user-data table overlaps ISA section",
+        isa_ud_hdr,
+        &raw,
+    );
+    assert_diag_privacy_invariants(&isa_ud_line, "[nyxia-d3d12] fssm_hdr_diag ");
+    assert!(isa_ud_line.ends_with("ud_sample=[]"));
+    assert!(!isa_ud_line.contains("0xbadc0de1") && !isa_ud_line.contains("0xbadc0de2"));
+
+    // ud_sample starting just before code_off stops at the ISA boundary without leaking ISA words.
+    let pre_isa_ud_hdr = FssmDiagHeader {
+        section_count: 4,
+        code_off,
+        code_end,
+        user_data_off: Some(0x100),
+        user_data_count: 2,
+    };
+    let pre_isa_ud_line = format_fssm_hdr_diag(
+        Some(ShaderStage::Compute),
+        "FSSM user-data table overlaps ISA section",
+        pre_isa_ud_hdr,
+        &raw,
+    );
+    assert_diag_privacy_invariants(&pre_isa_ud_line, "[nyxia-d3d12] fssm_hdr_diag ");
+    assert!(pre_isa_ud_line.ends_with("ud_sample=[0xcafebabe]"));
+    assert!(!pre_isa_ud_line.contains("0xbadc0de1"));
+
+    // Minimal 0xF0 header stops hdr_c0_104 at 0xEC (12 dwords) and excludes ISA bytes at 0xF0+.
+    let mut min_raw = build_fssm_image(&minimal_ps_isa(), 2);
+    min_raw[FSSM_MIN_HEADER_BYTES..FSSM_MIN_HEADER_BYTES + 4]
+        .copy_from_slice(&0xDEAD_F00Du32.to_le_bytes());
+    let min_hdr = FssmDiagHeader::from_raw(&min_raw, 2, FSSM_MIN_HEADER_BYTES, min_raw.len());
+    assert_eq!(min_hdr.user_data_off, None);
+    assert_eq!(min_hdr.user_data_count, 0);
+    let min_line = format_fssm_hdr_diag(
+        Some(ShaderStage::Fragment),
+        "FSSM code_off + code_size != code_end",
+        min_hdr,
+        &min_raw,
+    );
+    assert_diag_privacy_invariants(&min_line, "[nyxia-d3d12] fssm_hdr_diag ");
+    assert!(min_line.contains("ud_off=none,ud_cnt=0"));
+    assert!(min_line.ends_with("ud_sample=[]"));
+    let min_start = min_line.find("hdr_c0_104=[").expect("hdr_c0_104") + "hdr_c0_104=[".len();
+    let min_end = min_line[min_start..].find(']').expect("hdr close") + min_start;
+    let min_items: Vec<&str> = min_line[min_start..min_end].split(',').collect();
+    assert_eq!(min_items.len(), 12);
+    assert!(!min_line.contains("0xdeadf00d"));
+}
+
+const FSSM_DIAG_CHILD_ENV: &str = "NYXIA_FSSM_DIAG_CHILD";
+
+fn run_fssm_diag_child(test_name: &str, trace_env: Option<&str>) -> String {
+    let exe = std::env::current_exe().expect("current test executable");
+    let mut cmd = Command::new(exe);
+    cmd.args(["--exact", test_name, "--nocapture", "--test-threads=1"])
+        .env(FSSM_DIAG_CHILD_ENV, "1");
+    match trace_env {
+        Some(val) => {
+            cmd.env("NYXIA_TRACE_D3D12", val);
+        }
+        None => {
+            cmd.env_remove("NYXIA_TRACE_D3D12");
+        }
+    }
+    let out = cmd.output().expect("spawn child test");
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(
+        out.status.success(),
+        "child {test_name} failed:\nstdout:\n{}\nstderr:\n{stderr}",
+        String::from_utf8_lossy(&out.stdout),
+    );
+    stderr
+}
+
+fn trigger_fssm_diags_inner() {
+    let ps_isg = build_sig1_chunk(&[("TEXCOORD", 0, 0, 3, 0, 0xF)]);
+    let ps_osg = build_sig1_chunk(&[("SV_Target", 0, 0, 3, 0, 0xF)]);
+
+    // 1. Trigger uncovered_sgpr twice (identical) and verify dedup.
+    let ud_cover_s2 = [FssmUserDataEntry {
+        param_index: 0,
+        dword_count: 2,
+        root_dword_offset: 0,
+        sgpr_start: 2,
+        flags: 0,
+    }];
+    let sgpr_rs = NyrsRootSignature {
+        parameters: vec![RootParamMeta::Constants {
+            shader_register: 0,
+            register_space: 0,
+            dword_count: 4,
+        }],
+        static_samplers: Vec::new(),
+    };
+    let uncovered_isa = [sop2(0, 4, 0, 1), vop1(1, 0, 4), S_ENDPGM];
+    let uncovered_fssm =
+        build_fssm_image_with_user_data(&uncovered_isa, 3, None, None, &ud_cover_s2);
+    let uncovered_dxil = wrap_fssm_in_nobc_dxil(0, &uncovered_fssm);
+    let uncovered_dxbc = build_dxbc_container(&[
+        (b"ISG1", &ps_isg),
+        (b"OSG1", &ps_osg),
+        (b"DXIL", &uncovered_dxil),
+    ]);
+    let uncovered_container = parse_dxbc_container(&uncovered_dxbc).unwrap();
+    for _ in 0..2 {
+        assert!(
+            compile_nobc_fssm_to_spirv(
+                &uncovered_container,
+                &uncovered_dxil,
+                ShaderStage::Fragment,
+                Some(&sgpr_rs),
+            )
+            .is_err()
+        );
+    }
+
+    // 2. Trigger >64 distinct uncovered SGPR patterns to verify cap enforcement.
+    for s in 0..(MAX_FSSM_SGPR_DIAG_LINES + 6) {
+        let sgpr = (s % 60) as u32;
+        let sec = 10 + s;
+        let mut isa = vec![sop2(0, 80, sgpr, sgpr + 1), vop1(1, 0, 80), S_ENDPGM];
+        if s >= 60 {
+            // Distinct covered SGPR entry so key differs even when sgpr index wraps.
+            let extra_ud = [FssmUserDataEntry {
+                param_index: 0,
+                dword_count: 1,
+                root_dword_offset: 0,
+                sgpr_start: 70 + (s - 60),
+                flags: 0,
+            }];
+            let fssm = build_fssm_image_with_user_data(&isa, sec, None, None, &extra_ud);
+            let dxil = wrap_fssm_in_nobc_dxil(0, &fssm);
+            let dxbc = build_dxbc_container(&[(b"DXIL", &dxil)]);
+            let c = parse_dxbc_container(&dxbc).unwrap();
+            let _ = compile_nobc_fssm_to_spirv(&c, &dxil, ShaderStage::Fragment, Some(&sgpr_rs));
+        } else {
+            isa.push(S_CODE_END);
+            let fssm = build_fssm_image_with_user_data(&isa, sec, None, None, &ud_cover_s2);
+            let dxil = wrap_fssm_in_nobc_dxil(0, &fssm);
+            let dxbc = build_dxbc_container(&[(b"DXIL", &dxil)]);
+            let c = parse_dxbc_container(&dxbc).unwrap();
+            let _ = compile_nobc_fssm_to_spirv(&c, &dxil, ShaderStage::Fragment, Some(&sgpr_rs));
+        }
+    }
+
+    // 3. Trigger >48 distinct header failures (compute stage + parse_fssm_user_data error).
+    let cs_fssm = build_fssm_image_with_user_data(&[S_ENDPGM], 4, None, None, &[]);
+    let cs_dxil = wrap_fssm_in_nobc_dxil(5, &cs_fssm);
+    let cs_dxbc = build_dxbc_container(&[(b"DXIL", &cs_dxil)]);
+    let cs_container = parse_dxbc_container(&cs_dxbc).unwrap();
+    for _ in 0..2 {
+        assert!(
+            compile_nobc_fssm_to_spirv(&cs_container, &cs_dxil, ShaderStage::Compute, None)
+                .is_err()
+        );
+    }
+    for i in 0..(MAX_FSSM_HDR_DIAG_LINES + 5) {
+        let bad_fssm =
+            build_fssm_image_with_user_data(&[S_ENDPGM], 100 + i, Some(0xDEAD_BEEF), Some(1), &[]);
+        let bad_dxil = wrap_fssm_in_nobc_dxil(5, &bad_fssm);
+        assert!(unpack_nobc_fssm(&bad_dxil).is_err());
+    }
+}
+
+#[test]
+fn fssm_diag_child_runner() {
+    if std::env::var_os(FSSM_DIAG_CHILD_ENV).is_some() {
+        trigger_fssm_diags_inner();
+    }
+}
+
+#[test]
+fn fssm_diag_trace_enabled_dedups_and_caps_and_disabled_emits_nothing() {
+    let disabled_stderr = run_fssm_diag_child("fssm_diag_child_runner", None);
+    assert!(
+        !disabled_stderr.contains("[nyxia-d3d12] fssm_sgpr_diag"),
+        "disabled path emitted sgpr diag:\n{disabled_stderr}"
+    );
+    assert!(
+        !disabled_stderr.contains("[nyxia-d3d12] fssm_hdr_diag"),
+        "disabled path emitted hdr diag:\n{disabled_stderr}"
+    );
+
+    let enabled_stderr = run_fssm_diag_child("fssm_diag_child_runner", Some("1"));
+    let sgpr_lines: Vec<&str> = enabled_stderr
+        .lines()
+        .filter(|l| l.starts_with("[nyxia-d3d12] fssm_sgpr_diag "))
+        .collect();
+    let hdr_lines: Vec<&str> = enabled_stderr
+        .lines()
+        .filter(|l| l.starts_with("[nyxia-d3d12] fssm_hdr_diag "))
+        .collect();
+
+    assert_eq!(
+        sgpr_lines.len(),
+        MAX_FSSM_SGPR_DIAG_LINES as usize,
+        "expected exactly {MAX_FSSM_SGPR_DIAG_LINES} unique sgpr diag lines, got {}",
+        sgpr_lines.len()
+    );
+    assert_eq!(
+        hdr_lines.len(),
+        MAX_FSSM_HDR_DIAG_LINES as usize,
+        "expected exactly {MAX_FSSM_HDR_DIAG_LINES} unique hdr diag lines, got {}",
+        hdr_lines.len()
+    );
+    for line in &sgpr_lines {
+        assert_diag_privacy_invariants(line, "[nyxia-d3d12] fssm_sgpr_diag ");
+    }
+    for line in &hdr_lines {
+        assert_diag_privacy_invariants(line, "[nyxia-d3d12] fssm_hdr_diag ");
+    }
+    // First SGPR line must show our repeated uncovered_sgpr pattern exactly once.
+    let first_sgpr = sgpr_lines[0];
+    assert!(first_sgpr.contains("stage=fragment reason=uncovered_sgpr uncovered=[s0,s1] "));
+    assert!(first_sgpr.contains("rs=[Const(4)]+ss=0 "));
+    assert!(first_sgpr.contains("hdr={sec=3,code_off=0x100,"));
+    assert_eq!(
+        sgpr_lines
+            .iter()
+            .filter(|l| l.contains("hdr={sec=3,code_off=0x100,"))
+            .count(),
+        1,
+        "duplicate sgpr pattern should emit once"
+    );
+    // Compute header diag must label stage=compute and show hdr_c0_104.
+    assert!(
+        hdr_lines
+            .iter()
+            .any(|l| l
+                .contains("stage=compute reason=NOBC FSSM stage requires unavailable metadata ")),
+        "missing compute hdr diag:\n{}",
+        hdr_lines.join("\n")
+    );
+    assert!(
+        hdr_lines.iter().any(|l| l.contains(
+            "stage=compute reason=FSSM user-data table count non-zero with absent offset sentinel "
+        )),
+        "missing user-data parse hdr diag:\n{}",
+        hdr_lines.join("\n")
+    );
 }
