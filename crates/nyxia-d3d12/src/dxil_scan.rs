@@ -43,6 +43,10 @@ pub const MAX_SYNTH_TABLE_COUNT: u32 = 256;
 /// Maximum number of entries retained in [`DxilScanSummary::top_blockers`].
 pub const MAX_TOP_BLOCKERS: usize = 50;
 
+/// Sentinel 4-byte bitcode payload (`b"NOBC"`, little-endian `0x43424F4E`)
+/// present in stripped DXIL containers instead of LLVM `BC\xC0\xDE`.
+pub const DXIL_NOBC_MAGIC: [u8; 4] = *b"NOBC";
+
 /// Returns `true` if `opcode` is handled by Nyxia's DXIL → SPIR-V translator.
 #[must_use]
 pub fn is_supported_dxil_opcode(opcode: u32) -> bool {
@@ -769,6 +773,10 @@ pub struct CompileOutcomeCounts {
     pub skipped_unsupported_header: u64,
     /// Skipped compile because fallback root signature had unbounded/oversized ranges.
     pub skipped_root_sig_blocked: u64,
+    /// Skipped compile because DXIL bitcode payload is stripped (`b"NOBC"`).
+    pub stripped_nobc: u64,
+    /// Subset of `stripped_nobc` whose parent DXBC container also contains a `PRIV` chunk.
+    pub stripped_nobc_with_priv: u64,
     /// Skipped compile because container was non-DXIL.
     pub skipped_non_dxil: u64,
 }
@@ -927,6 +935,8 @@ pub struct DxilScanSummary {
     pub spirv_val: SpirvValSummary,
     /// Sorted shader model inventory.
     pub shader_models: Vec<ShaderModelCount>,
+    /// Sorted shader model inventory for stripped `NOBC` DXIL containers.
+    pub stripped_nobc_shader_models: Vec<ShaderModelCount>,
     /// Sorted unsupported `dx.op.*` opcodes.
     pub unsupported_dxops: Vec<DxopCount>,
     /// Sorted unsupported `dx.op.*` variant constraints.
@@ -963,6 +973,7 @@ enum CompileOutcomeKind {
     MalformedBitcode,
     SkippedUnsupportedHeader,
     SkippedRootSigBlocked,
+    SkippedStrippedNobc,
     SkippedNonDxil,
 }
 
@@ -1011,6 +1022,7 @@ enum BlockerKey {
 struct CachedScanResult {
     shader_model: Option<(String, u8, u8, bool)>,
     outcome: CompileOutcomeKind,
+    has_priv: bool,
     blockers: Vec<BlockerKey>,
 }
 
@@ -1032,6 +1044,7 @@ pub struct DxilScanner {
     spirv_val_failed_unique: u64,
     spirv_val_skipped_unique: u64,
     shader_models: BTreeMap<(String, u8, u8), (bool, CountPair)>,
+    stripped_nobc_shader_models: BTreeMap<(String, u8, u8), (bool, CountPair)>,
     unsupported_dxops: BTreeMap<(u32, String), CountPair>,
     unsupported_dxop_variants: BTreeMap<(u32, String, String), CountPair>,
     unsupported_llvm_records: BTreeMap<(u64, String), CountPair>,
@@ -1066,6 +1079,7 @@ impl DxilScanner {
             spirv_val_failed_unique: 0,
             spirv_val_skipped_unique: 0,
             shader_models: BTreeMap::new(),
+            stripped_nobc_shader_models: BTreeMap::new(),
             unsupported_dxops: BTreeMap::new(),
             unsupported_dxop_variants: BTreeMap::new(),
             unsupported_llvm_records: BTreeMap::new(),
@@ -1280,9 +1294,16 @@ impl DxilScanner {
             self.containers_total += 1;
             self.duplicates_skipped += 1;
             bump_outcome(&mut self.compile_outcomes, cached.outcome);
+            if cached.has_priv && cached.outcome == CompileOutcomeKind::SkippedStrippedNobc {
+                self.compile_outcomes.stripped_nobc_with_priv += 1;
+            }
             if let Some((kind, major, minor, supported)) = cached.shader_model {
-                let entry = self
-                    .shader_models
+                let target = if cached.outcome == CompileOutcomeKind::SkippedStrippedNobc {
+                    &mut self.stripped_nobc_shader_models
+                } else {
+                    &mut self.shader_models
+                };
+                let entry = target
                     .entry((kind, major, minor))
                     .or_insert((supported, CountPair::default()));
                 entry.1.total += 1;
@@ -1309,6 +1330,7 @@ impl DxilScanner {
                 CachedScanResult {
                     shader_model: None,
                     outcome,
+                    has_priv: false,
                     blockers: Vec::new(),
                 },
             );
@@ -1329,6 +1351,7 @@ impl DxilScanner {
                 CachedScanResult {
                     shader_model: None,
                     outcome,
+                    has_priv: false,
                     blockers: Vec::new(),
                 },
             );
@@ -1344,7 +1367,7 @@ impl DxilScanner {
                     reason: sanitize_emit_error(&e).to_string(),
                 });
                 outcome = CompileOutcomeKind::MalformedBitcode;
-                self.finalize_unique_container(digest, None, outcome, blocker_set);
+                self.finalize_unique_container(digest, None, outcome, false, blocker_set);
                 return;
             }
         };
@@ -1357,6 +1380,23 @@ impl DxilScanner {
             raw_hdr.minor,
             kind_supported,
         ));
+        if bitcode == DXIL_NOBC_MAGIC {
+            let entry = self
+                .stripped_nobc_shader_models
+                .entry((kind_name, raw_hdr.major, raw_hdr.minor))
+                .or_insert((kind_supported, CountPair::default()));
+            entry.1.unique += 1;
+            entry.1.total += 1;
+            outcome = CompileOutcomeKind::SkippedStrippedNobc;
+            self.finalize_unique_container(
+                digest,
+                shader_model,
+                outcome,
+                container.has_priv,
+                blocker_set,
+            );
+            return;
+        }
         {
             let entry = self
                 .shader_models
@@ -1381,7 +1421,7 @@ impl DxilScanner {
                     reason: sanitize_emit_error(&e).to_string(),
                 });
                 outcome = CompileOutcomeKind::MalformedBitcode;
-                self.finalize_unique_container(digest, shader_model, outcome, blocker_set);
+                self.finalize_unique_container(digest, shader_model, outcome, false, blocker_set);
                 return;
             }
         };
@@ -1540,7 +1580,13 @@ impl DxilScanner {
             outcome = CompileOutcomeKind::SkippedUnsupportedHeader;
         }
 
-        self.finalize_unique_container(digest, shader_model, outcome, blocker_set);
+        self.finalize_unique_container(
+            digest,
+            shader_model,
+            outcome,
+            container.has_priv,
+            blocker_set,
+        );
     }
 
     fn finalize_unique_container(
@@ -1548,10 +1594,15 @@ impl DxilScanner {
         digest: [u8; 32],
         shader_model: Option<(String, u8, u8, bool)>,
         outcome: CompileOutcomeKind,
+        has_priv: bool,
         blocker_set: BTreeSet<BlockerKey>,
     ) {
         bump_outcome(&mut self.compile_outcomes, outcome);
         bump_outcome(&mut self.compile_outcomes_unique, outcome);
+        if has_priv && outcome == CompileOutcomeKind::SkippedStrippedNobc {
+            self.compile_outcomes.stripped_nobc_with_priv += 1;
+            self.compile_outcomes_unique.stripped_nobc_with_priv += 1;
+        }
         let blockers: Vec<BlockerKey> = blocker_set.into_iter().collect();
         for b in &blockers {
             self.bump_blocker(b, true);
@@ -1561,6 +1612,7 @@ impl DxilScanner {
             CachedScanResult {
                 shader_model,
                 outcome,
+                has_priv,
                 blockers,
             },
         );
@@ -1610,24 +1662,8 @@ impl DxilScanner {
     /// Consume the scanner and produce a deterministically sorted [`DxilScanSummary`].
     #[must_use]
     pub fn finish(self) -> DxilScanSummary {
-        let mut shader_models: Vec<ShaderModelCount> = self
-            .shader_models
-            .into_iter()
-            .map(|((kind, major, minor), (supported, p))| ShaderModelCount {
-                kind,
-                major,
-                minor,
-                supported,
-                unique: p.unique,
-                total: p.total,
-            })
-            .collect();
-        shader_models.sort_by(|a, b| {
-            a.kind
-                .cmp(&b.kind)
-                .then(a.major.cmp(&b.major))
-                .then(a.minor.cmp(&b.minor))
-        });
+        let shader_models = sort_shader_models(self.shader_models);
+        let stripped_nobc_shader_models = sort_shader_models(self.stripped_nobc_shader_models);
 
         let mut unsupported_dxops: Vec<DxopCount> = self
             .unsupported_dxops
@@ -1841,6 +1877,7 @@ impl DxilScanner {
                 failure_categories: spirv_val_failure_categories,
             },
             shader_models,
+            stripped_nobc_shader_models,
             unsupported_dxops,
             unsupported_dxop_variants,
             unsupported_llvm_records,
@@ -1861,8 +1898,30 @@ fn bump_outcome(counts: &mut CompileOutcomeCounts, kind: CompileOutcomeKind) {
         CompileOutcomeKind::MalformedBitcode => counts.malformed_bitcode += 1,
         CompileOutcomeKind::SkippedUnsupportedHeader => counts.skipped_unsupported_header += 1,
         CompileOutcomeKind::SkippedRootSigBlocked => counts.skipped_root_sig_blocked += 1,
+        CompileOutcomeKind::SkippedStrippedNobc => counts.stripped_nobc += 1,
         CompileOutcomeKind::SkippedNonDxil => counts.skipped_non_dxil += 1,
     }
+}
+
+fn sort_shader_models(map: BTreeMap<(String, u8, u8), (bool, CountPair)>) -> Vec<ShaderModelCount> {
+    let mut models: Vec<ShaderModelCount> = map
+        .into_iter()
+        .map(|((kind, major, minor), (supported, p))| ShaderModelCount {
+            kind,
+            major,
+            minor,
+            supported,
+            unique: p.unique,
+            total: p.total,
+        })
+        .collect();
+    models.sort_by(|a, b| {
+        a.kind
+            .cmp(&b.kind)
+            .then(a.major.cmp(&b.major))
+            .then(a.minor.cmp(&b.minor))
+    });
+    models
 }
 
 fn sort_reason_counts(map: BTreeMap<String, CountPair>) -> Vec<ReasonCount> {

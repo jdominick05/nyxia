@@ -13,7 +13,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result};
-use nyxia_d3d12::dxil_scan::{DxilScanOptions, DxilScanSummary, DxilScanner, PositionalRead};
+use nyxia_d3d12::dxil_scan::{
+    DxilScanOptions, DxilScanSummary, DxilScanner, PositionalRead, ShaderModelCount,
+};
 use nyxia_vfs::{SzvdReader, TitleVfs, VfsFileHandle, VfsNodeKind};
 use serde::{Deserialize, Serialize};
 
@@ -48,6 +50,10 @@ struct CompileOutcomesJson {
     malformed_bitcode: u64,
     skipped_unsupported_header: u64,
     skipped_root_sig_blocked: u64,
+    #[serde(default)]
+    stripped_nobc: u64,
+    #[serde(default)]
+    stripped_nobc_with_priv: u64,
     skipped_non_dxil: u64,
 }
 
@@ -142,6 +148,8 @@ struct DxilScanSummaryJson {
     compile_outcomes_unique: CompileOutcomesJson,
     spirv_val: SpirvValJson,
     shader_models: Vec<ShaderModelJson>,
+    #[serde(default)]
+    stripped_nobc_shader_models: Vec<ShaderModelJson>,
     unsupported_dxops: Vec<DxopJson>,
     unsupported_dxop_variants: Vec<DxopVariantJson>,
     unsupported_llvm_records: Vec<LlvmRecordJson>,
@@ -176,6 +184,8 @@ impl From<&DxilScanSummary> for DxilScanSummaryJson {
                 malformed_bitcode: s.compile_outcomes.malformed_bitcode,
                 skipped_unsupported_header: s.compile_outcomes.skipped_unsupported_header,
                 skipped_root_sig_blocked: s.compile_outcomes.skipped_root_sig_blocked,
+                stripped_nobc: s.compile_outcomes.stripped_nobc,
+                stripped_nobc_with_priv: s.compile_outcomes.stripped_nobc_with_priv,
                 skipped_non_dxil: s.compile_outcomes.skipped_non_dxil,
             },
             compile_outcomes_unique: CompileOutcomesJson {
@@ -184,6 +194,8 @@ impl From<&DxilScanSummary> for DxilScanSummaryJson {
                 malformed_bitcode: s.compile_outcomes_unique.malformed_bitcode,
                 skipped_unsupported_header: s.compile_outcomes_unique.skipped_unsupported_header,
                 skipped_root_sig_blocked: s.compile_outcomes_unique.skipped_root_sig_blocked,
+                stripped_nobc: s.compile_outcomes_unique.stripped_nobc,
+                stripped_nobc_with_priv: s.compile_outcomes_unique.stripped_nobc_with_priv,
                 skipped_non_dxil: s.compile_outcomes_unique.skipped_non_dxil,
             },
             spirv_val: SpirvValJson {
@@ -203,18 +215,8 @@ impl From<&DxilScanSummary> for DxilScanSummaryJson {
                     })
                     .collect(),
             },
-            shader_models: s
-                .shader_models
-                .iter()
-                .map(|m| ShaderModelJson {
-                    kind: m.kind.clone(),
-                    major: m.major,
-                    minor: m.minor,
-                    supported: m.supported,
-                    unique: m.unique,
-                    total: m.total,
-                })
-                .collect(),
+            shader_models: shader_models_to_json(&s.shader_models),
+            stripped_nobc_shader_models: shader_models_to_json(&s.stripped_nobc_shader_models),
             unsupported_dxops: s
                 .unsupported_dxops
                 .iter()
@@ -489,6 +491,34 @@ fn scan_szvd_recursive<F>(
     }
 }
 
+fn shader_models_to_json(models: &[ShaderModelCount]) -> Vec<ShaderModelJson> {
+    models
+        .iter()
+        .map(|m| ShaderModelJson {
+            kind: m.kind.clone(),
+            major: m.major,
+            minor: m.minor,
+            supported: m.supported,
+            unique: m.unique,
+            total: m.total,
+        })
+        .collect()
+}
+
+fn format_shader_models(models: &[ShaderModelCount]) -> String {
+    models
+        .iter()
+        .map(|m| {
+            let mark = if m.supported { "" } else { "*" };
+            format!(
+                "{} {}.{}{mark} ({}u/{}t)",
+                m.kind, m.major, m.minor, m.unique, m.total
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// Render a deterministic, privacy-safe schema v1 JSON string.
 pub(crate) fn summary_to_json_string(summary: &DxilScanSummary) -> Result<String> {
     let payload = DxilScanSummaryJson::from(summary);
@@ -510,35 +540,43 @@ pub(crate) fn render_text_report(summary: &DxilScanSummary) -> String {
         "Files: scanned={} io_errors={} decoy_magics={}\n",
         summary.files_scanned, summary.files_failed_io, summary.decoy_magic_hits
     ));
+    let cu = &summary.compile_outcomes_unique;
+    let llvm_dxil = summary
+        .container_kinds
+        .dxil
+        .saturating_sub(cu.stripped_nobc);
     out.push_str(&format!(
-        "Kinds: dxil={} dxbc_sm45={} no_shader_chunk={} (unique)\n",
+        "Kinds: dxil={} (llvm_dxil={} stripped_nobc={} with_priv={}) dxbc_sm45={} no_shader_chunk={} (unique)\n",
         summary.container_kinds.dxil,
+        llvm_dxil,
+        cu.stripped_nobc,
+        cu.stripped_nobc_with_priv,
         summary.container_kinds.dxbc_sm45,
         summary.container_kinds.no_shader_chunk
     ));
-    let cu = &summary.compile_outcomes_unique;
     out.push_str(&format!(
-        "Compile (unique): ok={} failed={} malformed={} skipped_header={} skipped_rootsig={} skipped_non_dxil={}\n",
+        "Compile (unique): ok={}/{} failed={} malformed={} skipped_header={} skipped_rootsig={} stripped_nobc={} (with_priv={}) skipped_non_dxil={}\n",
         cu.compiled_ok,
+        llvm_dxil,
         cu.compiled_failed,
         cu.malformed_bitcode,
         cu.skipped_unsupported_header,
         cu.skipped_root_sig_blocked,
+        cu.stripped_nobc,
+        cu.stripped_nobc_with_priv,
         cu.skipped_non_dxil
     ));
     if !summary.shader_models.is_empty() {
-        let parts: Vec<String> = summary
-            .shader_models
-            .iter()
-            .map(|m| {
-                let mark = if m.supported { "" } else { "*" };
-                format!(
-                    "{} {}.{}{mark} ({}u/{}t)",
-                    m.kind, m.major, m.minor, m.unique, m.total
-                )
-            })
-            .collect();
-        out.push_str(&format!("Shader Models: {}\n", parts.join(", ")));
+        out.push_str(&format!(
+            "Shader Models: {}\n",
+            format_shader_models(&summary.shader_models)
+        ));
+    }
+    if !summary.stripped_nobc_shader_models.is_empty() {
+        out.push_str(&format!(
+            "Stripped NOBC Shader Models: {}\n",
+            format_shader_models(&summary.stripped_nobc_shader_models)
+        ));
     }
     if !summary.spirv_val.requested {
         out.push_str("SPIR-V Val: skipped (pass --spirv-val to enable)\n");
@@ -1026,6 +1064,118 @@ mod tests {
             "capability_or_extension"
         );
         assert_eq!(classify_spirv_val_stderr("mystery failure"), "other");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn stripped_nobc_json_and_text_report_and_legacy_v1_compat() {
+        let tmp =
+            std::env::temp_dir().join(format!("nyxia-dxil-scan-nobc-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let valid = build_minimal_valid_cs_dxbc();
+        let priv_marker = b"SYNTH_PRIV_MARKER_DO_NOT_EMIT";
+        let ps_nobc_dxil = build_dxil_chunk(0, 6, 0, &nyxia_d3d12::dxil_scan::DXIL_NOBC_MAGIC);
+        let ps_nobc_priv =
+            build_dxbc_container(&[(b"DXIL", &ps_nobc_dxil), (b"PRIV", priv_marker)]);
+        let cs_nobc_dxil = build_dxil_chunk(5, 6, 0, &nyxia_d3d12::dxil_scan::DXIL_NOBC_MAGIC);
+        let cs_nobc = build_dxbc_container(&[(b"DXIL", &cs_nobc_dxil)]);
+        let cs_nope_dxil = build_dxil_chunk(5, 6, 0, b"NOPE");
+        let cs_nope = build_dxbc_container(&[(b"DXIL", &cs_nope_dxil)]);
+
+        let mut blob = Vec::new();
+        blob.extend_from_slice(&valid);
+        blob.extend_from_slice(&ps_nobc_priv);
+        blob.extend_from_slice(&cs_nobc);
+        blob.extend_from_slice(&cs_nope);
+
+        let bin_path = tmp.join("mixed_nobc_secret.bin");
+        fs::write(&bin_path, &blob).unwrap();
+        let json_path = tmp.join("report.json");
+
+        let sum =
+            run_dxil_scan_with_probe(&bin_path, false, false, None, Some(&json_path)).unwrap();
+        assert_eq!(sum.container_kinds.dxil, 4);
+        assert_eq!(sum.compile_outcomes_unique.compiled_ok, 1);
+        assert_eq!(sum.compile_outcomes_unique.stripped_nobc, 2);
+        assert_eq!(sum.compile_outcomes_unique.stripped_nobc_with_priv, 1);
+        assert_eq!(sum.compile_outcomes_unique.malformed_bitcode, 1);
+
+        let json_text = fs::read_to_string(&json_path).unwrap();
+        assert!(!json_text.contains("SYNTH_PRIV_MARKER_DO_NOT_EMIT"));
+        assert!(!json_text.contains("mixed_nobc_secret"));
+        assert!(!json_text.contains(&tmp.to_string_lossy().to_string()));
+
+        let parsed: DxilScanSummaryJson = serde_json::from_str(&json_text).unwrap();
+        assert_eq!(parsed.schema_version, 1);
+        assert_eq!(parsed.compile_outcomes_unique.stripped_nobc, 2);
+        assert_eq!(parsed.compile_outcomes_unique.stripped_nobc_with_priv, 1);
+        assert_eq!(parsed.stripped_nobc_shader_models.len(), 2);
+
+        let text = render_text_report(&sum);
+        assert!(text.contains("llvm_dxil=2"), "unexpected text: {text}");
+        assert!(text.contains("ok=1/2"), "unexpected text: {text}");
+        assert!(text.contains("stripped_nobc=2"), "unexpected text: {text}");
+        assert!(text.contains("with_priv=1"), "unexpected text: {text}");
+        assert!(
+            text.contains("Stripped NOBC Shader Models:"),
+            "unexpected text: {text}"
+        );
+
+        let legacy_json = r#"{
+            "schema_version": 1,
+            "truncated": false,
+            "max_containers": null,
+            "files_scanned": 1,
+            "files_failed_io": 0,
+            "decoy_magic_hits": 0,
+            "containers_total": 1,
+            "containers_unique": 1,
+            "duplicates_skipped": 0,
+            "container_kinds": { "dxil": 1, "dxbc_sm45": 0, "no_shader_chunk": 0 },
+            "compile_outcomes": {
+                "compiled_ok": 1,
+                "compiled_failed": 0,
+                "malformed_bitcode": 0,
+                "skipped_unsupported_header": 0,
+                "skipped_root_sig_blocked": 0,
+                "skipped_non_dxil": 0
+            },
+            "compile_outcomes_unique": {
+                "compiled_ok": 1,
+                "compiled_failed": 0,
+                "malformed_bitcode": 0,
+                "skipped_unsupported_header": 0,
+                "skipped_root_sig_blocked": 0,
+                "skipped_non_dxil": 0
+            },
+            "spirv_val": {
+                "requested": false,
+                "available": false,
+                "passed_unique": 0,
+                "failed_unique": 0,
+                "skipped_unique": 0,
+                "failure_categories": []
+            },
+            "shader_models": [],
+            "unsupported_dxops": [],
+            "unsupported_dxop_variants": [],
+            "unsupported_llvm_records": [],
+            "unsupported_insts": [],
+            "unsupported_intrinsics": [],
+            "cfg_failures": [],
+            "root_sig_issues": [],
+            "emit_errors": [],
+            "top_blockers": []
+        }"#;
+        let legacy: DxilScanSummaryJson = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(legacy.compile_outcomes.stripped_nobc, 0);
+        assert_eq!(legacy.compile_outcomes.stripped_nobc_with_priv, 0);
+        assert_eq!(legacy.compile_outcomes_unique.stripped_nobc, 0);
+        assert_eq!(legacy.compile_outcomes_unique.stripped_nobc_with_priv, 0);
+        assert!(legacy.stripped_nobc_shader_models.is_empty());
 
         let _ = fs::remove_dir_all(&tmp);
     }

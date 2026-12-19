@@ -1,13 +1,14 @@
 //! Clean-room synthetic tests for the offline DXIL compatibility scanner (`dxil_scan`).
 
 use gantry_host_api::pipeline::ShaderStage;
+use nyxia_d3d12::dxbc::parse_dxbc_container;
 use nyxia_d3d12::dxil::{
     DXIL_MAGIC, DxilProgramHeader, DxilResourceBinding, LLVM_BITCODE_MAGIC, parse_dxil_bitcode,
     parse_dxil_program_header,
 };
 use nyxia_d3d12::dxil_scan::{
-    DxilScanOptions, DxilScanner, SCAN_CHUNK_BYTES, dxil_op_name, is_supported_dxil_opcode,
-    synthesize_root_signature,
+    DXIL_NOBC_MAGIC, DxilScanOptions, DxilScanner, SCAN_CHUNK_BYTES, dxil_op_name,
+    is_supported_dxil_opcode, synthesize_root_signature,
 };
 use nyxia_d3d12::root_sig::RootParamMeta;
 use nyxia_d3d12::shader::ShaderBridgeError;
@@ -1005,4 +1006,135 @@ fn carver_rejects_remote_decoy_table_without_full_container_read() {
         "decoy triggered oversized read: {}",
         spy.max_read_req.get()
     );
+}
+
+#[test]
+fn stripped_nobc_with_and_without_priv_classified_separately_from_malformed() {
+    // Container A: PS 6.0 stripped NOBC + synthetic PRIV chunk.
+    let ps_nobc_dxil = build_dxil_chunk(0, 6, 0, &DXIL_NOBC_MAGIC);
+    let container_a =
+        build_dxbc_container(&[(b"DXIL", &ps_nobc_dxil), (b"PRIV", b"synthetic-priv")]);
+
+    // Container B: CS 6.0 stripped NOBC without PRIV chunk.
+    let cs_nobc_dxil = build_dxil_chunk(5, 6, 0, &DXIL_NOBC_MAGIC);
+    let container_b = build_dxbc_container(&[(b"DXIL", &cs_nobc_dxil)]);
+
+    // Container C: duplicate of A.
+    let container_c = container_a.clone();
+
+    // Container D: VS 6.0 with bad bitcode magic b"NOPE".
+    let vs_nope_dxil = build_dxil_chunk(1, 6, 0, b"NOPE");
+    let container_d = build_dxbc_container(&[(b"DXIL", &vs_nope_dxil)]);
+
+    // Container E: CS 6.0 with 5-byte b"NOBC\0" (must NOT match exact 4-byte NOBC).
+    let cs_nobc5_dxil = build_dxil_chunk(5, 6, 0, b"NOBC\0");
+    let container_e = build_dxbc_container(&[(b"DXIL", &cs_nobc5_dxil)]);
+
+    // Container F: GS 6.0 (unsupported kind) stripped NOBC + PRIV chunk.
+    let gs_nobc_dxil = build_dxil_chunk(2, 6, 0, &DXIL_NOBC_MAGIC);
+    let container_f =
+        build_dxbc_container(&[(b"DXIL", &gs_nobc_dxil), (b"PRIV", b"synthetic-priv")]);
+
+    // Container G: valid CS 6.0 LLVM-DXIL container.
+    let container_g = build_valid_cs_dxbc();
+
+    // Direct container PRIV flag check.
+    assert!(parse_dxbc_container(&container_a).unwrap().has_priv);
+    assert!(!parse_dxbc_container(&container_b).unwrap().has_priv);
+
+    let mut scanner = DxilScanner::new(DxilScanOptions::default());
+    for c in [
+        &container_a,
+        &container_b,
+        &container_c,
+        &container_d,
+        &container_e,
+        &container_f,
+        &container_g,
+    ] {
+        scanner.scan_bytes(c);
+    }
+    let sum = scanner.finish();
+
+    assert_eq!(sum.containers_total, 7);
+    assert_eq!(sum.containers_unique, 6);
+    assert_eq!(sum.duplicates_skipped, 1);
+
+    assert_eq!(sum.container_kinds.dxil, 6);
+    assert_eq!(sum.container_kinds.dxbc_sm45, 0);
+    assert_eq!(sum.container_kinds.no_shader_chunk, 0);
+
+    let cu = &sum.compile_outcomes_unique;
+    assert_eq!(cu.compiled_ok, 1);
+    assert_eq!(cu.compiled_failed, 0);
+    assert_eq!(cu.malformed_bitcode, 2);
+    assert_eq!(cu.skipped_unsupported_header, 0);
+    assert_eq!(cu.skipped_root_sig_blocked, 0);
+    assert_eq!(cu.stripped_nobc, 3);
+    assert_eq!(cu.stripped_nobc_with_priv, 2);
+    assert_eq!(cu.skipped_non_dxil, 0);
+
+    let ct = &sum.compile_outcomes;
+    assert_eq!(ct.compiled_ok, 1);
+    assert_eq!(ct.compiled_failed, 0);
+    assert_eq!(ct.malformed_bitcode, 2);
+    assert_eq!(ct.skipped_unsupported_header, 0);
+    assert_eq!(ct.skipped_root_sig_blocked, 0);
+    assert_eq!(ct.stripped_nobc, 4);
+    assert_eq!(ct.stripped_nobc_with_priv, 3);
+    assert_eq!(ct.skipped_non_dxil, 0);
+
+    assert_eq!(sum.emit_errors.len(), 1);
+    assert_eq!(sum.emit_errors[0].reason, "invalid LLVM bitcode magic");
+    assert_eq!(sum.emit_errors[0].unique, 2);
+    assert_eq!(sum.emit_errors[0].total, 2);
+
+    assert_eq!(sum.shader_models.len(), 2);
+    assert_eq!(sum.shader_models[0].kind, "CS");
+    assert_eq!(sum.shader_models[0].major, 6);
+    assert_eq!(sum.shader_models[0].minor, 0);
+    assert!(sum.shader_models[0].supported);
+    assert_eq!(sum.shader_models[0].unique, 2);
+    assert_eq!(sum.shader_models[0].total, 2);
+    assert_eq!(sum.shader_models[1].kind, "VS");
+    assert_eq!(sum.shader_models[1].major, 6);
+    assert_eq!(sum.shader_models[1].minor, 0);
+    assert!(sum.shader_models[1].supported);
+    assert_eq!(sum.shader_models[1].unique, 1);
+    assert_eq!(sum.shader_models[1].total, 1);
+
+    assert_eq!(sum.stripped_nobc_shader_models.len(), 3);
+    assert_eq!(sum.stripped_nobc_shader_models[0].kind, "CS");
+    assert_eq!(sum.stripped_nobc_shader_models[0].major, 6);
+    assert_eq!(sum.stripped_nobc_shader_models[0].minor, 0);
+    assert!(sum.stripped_nobc_shader_models[0].supported);
+    assert_eq!(sum.stripped_nobc_shader_models[0].unique, 1);
+    assert_eq!(sum.stripped_nobc_shader_models[0].total, 1);
+    assert_eq!(sum.stripped_nobc_shader_models[1].kind, "GS");
+    assert_eq!(sum.stripped_nobc_shader_models[1].major, 6);
+    assert_eq!(sum.stripped_nobc_shader_models[1].minor, 0);
+    assert!(!sum.stripped_nobc_shader_models[1].supported);
+    assert_eq!(sum.stripped_nobc_shader_models[1].unique, 1);
+    assert_eq!(sum.stripped_nobc_shader_models[1].total, 1);
+    assert_eq!(sum.stripped_nobc_shader_models[2].kind, "PS");
+    assert_eq!(sum.stripped_nobc_shader_models[2].major, 6);
+    assert_eq!(sum.stripped_nobc_shader_models[2].minor, 0);
+    assert!(sum.stripped_nobc_shader_models[2].supported);
+    assert_eq!(sum.stripped_nobc_shader_models[2].unique, 1);
+    assert_eq!(sum.stripped_nobc_shader_models[2].total, 2);
+
+    assert_eq!(sum.top_blockers.len(), 1);
+    assert_eq!(sum.top_blockers[0].category, "emit_error");
+    assert_eq!(sum.top_blockers[0].key, "invalid LLVM bitcode magic");
+    assert_eq!(sum.top_blockers[0].unique, 2);
+    assert_eq!(sum.top_blockers[0].total, 2);
+
+    // Truncated DXIL program header (< 24 bytes) still classifies as malformed_bitcode.
+    let truncated_dxil = build_dxbc_container(&[(b"DXIL", &[0u8; 16])]);
+    let mut s2 = DxilScanner::new(DxilScanOptions::default());
+    s2.scan_bytes(&truncated_dxil);
+    let sum2 = s2.finish();
+    assert_eq!(sum2.compile_outcomes_unique.malformed_bitcode, 1);
+    assert_eq!(sum2.compile_outcomes_unique.stripped_nobc, 0);
+    assert_eq!(sum2.compile_outcomes_unique.stripped_nobc_with_priv, 0);
 }
