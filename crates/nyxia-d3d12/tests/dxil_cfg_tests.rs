@@ -278,6 +278,13 @@ impl SynthCs {
         id
     }
 
+    fn phi_i1(&mut self, incoming: &[(u64, u64)]) -> u64 {
+        let id = self.nv;
+        self.bw.phi(self.ty_i1, id, incoming);
+        self.nv += 1;
+        id
+    }
+
     fn br(&mut self, dest: u64) {
         self.bw.unabbrev(11, &[dest]);
     }
@@ -959,10 +966,9 @@ fn cfg_accepts_multi_exit_and_multilevel_break() {
 }
 
 #[test]
-fn cfg_rejects_shared_join_diamond_without_dominated_merge() {
+fn cfg_normalizes_shared_join_diamond_without_dominated_merge() {
     // 0 -> {1, 4}, 1 -> {2, 3}, 2 -> 5, 3 -> 6, 4 -> {5, 6}, 5 -> 7, 6 -> 7, 7: ret
-    // Block 1 has ipdom 7 but dominates no predecessor of 7, so it must fail closed
-    // rather than synthesizing an unreachable orphan SelMerge trampoline.
+    // Previously rejected; now normalized into nested structured selections.
     let mut cs = SynthCs::new(8);
     let tid = cs.thread_id();
     let c0 = cs.cmp(tid, cs.c0, 32);
@@ -977,12 +983,10 @@ fn cfg_rejects_shared_join_diamond_without_dominated_merge() {
     cs.br(7); // BB 6
     cs.ret_void(); // BB 7
 
-    let err = compile_dxil_to_spirv(&cs.finish_dxbc(), ShaderStage::Compute, None)
-        .expect_err("shared-join diamond without dominated merge must fail");
-    assert!(matches!(
-        err,
-        ShaderBridgeError::UnsupportedDxil("branch without structured merge block in DXIL")
-    ));
+    let spv = compile_dxil_to_spirv(&cs.finish_dxbc(), ShaderStage::Compute, None)
+        .expect("overlapping shared-join diamond should normalize cleanly");
+    assert_structured_spirv_invariants("shared_join_diamond_normalized", &spv);
+    assert_phi_predecessors_complete("shared_join_diamond_normalized", &spv);
 }
 
 #[test]
@@ -3444,4 +3448,496 @@ fn switch_malformed_cond_rejected() {
             ))
         ));
     }
+}
+
+// ============================================================================
+// Issue #235: Overlapping acyclic selection diamond normalization tests
+// ============================================================================
+
+#[test]
+fn cfg_overlapping_diamond_shape1_short_circuit_or() {
+    // if (c0 || c1) { T } else { M }
+    // 0 -> {T=2, B=1}, 1 -> {T=2, M=3}, 2 -> 3, 3: ret
+    let mut cs = SynthCs::new(4);
+    let tid = cs.thread_id();
+    let c0 = cs.cmp(tid, cs.c0, 32);
+    let c1 = cs.cmp(tid, cs.c1, 32);
+    cs.br_cond(c0, 2, 1); // BB 0 (H)
+    let vb = cs.binop(tid, cs.c2, 0);
+    cs.br_cond(c1, 2, 3); // BB 1 (B)
+    let pt = cs.phi_i32(&[(tid, 0), (vb, 1)]);
+    let vt = cs.binop(pt, cs.c1, 0);
+    cs.br(3); // BB 2 (T)
+    let _pm = cs.phi_i32(&[(vb, 1), (vt, 2)]);
+    cs.ret_void(); // BB 3 (M)
+
+    let spv = compile_dxil_to_spirv(&cs.finish_dxbc(), ShaderStage::Compute, None)
+        .expect("Shape 1 short-circuit OR should compile");
+    assert_structured_spirv_invariants("overlap_shape1_or", &spv);
+    assert_phi_predecessors_complete("overlap_shape1_or", &spv);
+}
+
+#[test]
+fn cfg_overlapping_diamond_shape2_nested_short_circuit() {
+    // if (c0 || (c1 && c2)) { T } else { M }
+    // 0 -> {T=3, B1=1}, 1 -> {B2=2, M=4}, 2 -> {M=4, T=3}, 3 -> 4, 4: ret
+    let mut cs = SynthCs::new(5);
+    let tid = cs.thread_id();
+    let c0 = cs.cmp(tid, cs.c0, 32);
+    let c1 = cs.cmp(tid, cs.c1, 32);
+    let c2 = cs.cmp(tid, cs.c2, 32);
+    cs.br_cond(c0, 3, 1); // BB 0 (H)
+    let v1 = cs.binop(tid, cs.c1, 0);
+    cs.br_cond(c1, 2, 4); // BB 1 (B1)
+    let v2 = cs.binop(v1, cs.c2, 0);
+    cs.br_cond(c2, 4, 3); // BB 2 (B2)
+    let pt = cs.phi_i32(&[(tid, 0), (v2, 2)]);
+    let vt = cs.binop(pt, cs.c3, 0);
+    cs.br(4); // BB 3 (T)
+    let _pm = cs.phi_i32(&[(v1, 1), (v2, 2), (vt, 3)]);
+    cs.ret_void(); // BB 4 (M)
+
+    let spv = compile_dxil_to_spirv(&cs.finish_dxbc(), ShaderStage::Compute, None)
+        .expect("Shape 2 nested short-circuit should compile");
+    assert_structured_spirv_invariants("overlap_shape2_nested", &spv);
+    assert_phi_predecessors_complete("overlap_shape2_nested", &spv);
+}
+
+#[test]
+fn cfg_overlapping_diamond_shape3_shared_tail_early_return() {
+    // if-else with shared tail + early-return bypass:
+    // 0 -> {Arm1=1, Arm2=3}, 1 -> S=2, 2 -> {T=4, Ret=5}, 3 -> T=4, 4 -> Ret=5, 5: ret
+    let mut cs = SynthCs::new(6);
+    let tid = cs.thread_id();
+    let c0 = cs.cmp(tid, cs.c0, 32);
+    let c1 = cs.cmp(tid, cs.c1, 32);
+    cs.br_cond(c0, 1, 3); // BB 0 (H)
+    let v1 = cs.binop(tid, cs.c2, 0);
+    cs.br(2); // BB 1 (Arm1)
+    let vs = cs.binop(v1, cs.c1, 0);
+    cs.br_cond(c1, 4, 5); // BB 2 (S)
+    let v2 = cs.binop(tid, cs.c3, 0);
+    cs.br(4); // BB 3 (Arm2)
+    let pt = cs.phi_i32(&[(vs, 2), (v2, 3)]);
+    let vt = cs.binop(pt, cs.c4, 0);
+    cs.br(5); // BB 4 (T)
+    let _pm = cs.phi_i32(&[(vs, 2), (vt, 4)]);
+    cs.ret_void(); // BB 5 (Ret)
+
+    let spv = compile_dxil_to_spirv(&cs.finish_dxbc(), ShaderStage::Compute, None)
+        .expect("Shape 3 shared-tail early-return bypass should compile");
+    assert_structured_spirv_invariants("overlap_shape3_bypass", &spv);
+    assert_phi_predecessors_complete("overlap_shape3_bypass", &spv);
+}
+
+#[test]
+fn cfg_overlapping_diamond_in_loop_with_break_and_continue() {
+    // Loop L (header BB 1, exit BB 8, continue BB 7):
+    //   0 -> 1
+    //   1 -> {H=2, LE=8}
+    //   2 -> {T=5, B1=3}
+    //   3 -> {B2=4, LE=8}  (structured break out of loop!)
+    //   4 -> {T=5, M=6}    (overlapping exit to T!)
+    //   5 -> {M=6, LC=7}   (structured continue inside T!)
+    //   6 -> 7
+    //   7 -> 1
+    //   8: ret
+    let mut cs = SynthCs::new(9);
+    let tid = cs.thread_id();
+    let c0 = cs.cmp(tid, cs.c0, 32);
+    let c1 = cs.cmp(tid, cs.c1, 32);
+    let c2 = cs.cmp(tid, cs.c2, 32);
+    let c3 = cs.cmp(tid, cs.c3, 32);
+    cs.br(1); // BB 0
+    // BB 1 (loop header): i = phi [0, 0], [next_i, 7]
+    let i_phi = cs.nv;
+    let next_i_id = i_phi + 8; // bb1:i,done; bb2:0; bb3:v3; bb4:v4; bb5:pt,vt; bb6:pm; bb7:lc_val,next_i
+    cs.phi_i32(&[(cs.c0, 0), (next_i_id, 7)]);
+    let done = cs.cmp(i_phi, cs.c8, 36);
+    cs.br_cond(done, 8, 2); // BB 1
+    cs.br_cond(c0, 5, 3); // BB 2 (H)
+    let v3 = cs.binop(i_phi, cs.c1, 0);
+    cs.br_cond(c1, 4, 8); // BB 3 (B1 -> break LE=8)
+    let v4 = cs.binop(v3, cs.c2, 0);
+    cs.br_cond(c2, 5, 6); // BB 4 (B2 -> overlapping T=5 or M=6)
+    let pt = cs.phi_i32(&[(i_phi, 2), (v4, 4)]);
+    let vt = cs.binop(pt, cs.c3, 0);
+    cs.br_cond(c3, 6, 7); // BB 5 (T -> M=6 or continue LC=7)
+    let pm = cs.phi_i32(&[(v4, 4), (vt, 5)]);
+    cs.br(7); // BB 6 (M)
+    let lc_val = cs.phi_i32(&[(vt, 5), (pm, 6)]);
+    let next_i = cs.binop(lc_val, cs.c1, 0);
+    assert_eq!(next_i, next_i_id);
+    cs.br(1); // BB 7 (LC)
+    let _le_val = cs.phi_i32(&[(i_phi, 1), (v3, 3)]);
+    cs.ret_void(); // BB 8 (LE)
+
+    let spv = compile_dxil_to_spirv(&cs.finish_dxbc(), ShaderStage::Compute, None)
+        .expect("overlapping diamond inside loop with break/continue should compile");
+    assert_structured_spirv_invariants("overlap_in_loop_break_cont", &spv);
+    assert_phi_predecessors_complete("overlap_in_loop_break_cont", &spv);
+}
+
+#[test]
+fn cfg_overlapping_diamond_nested_two_joins_sink_first() {
+    // Two overlapping joins where T reaches U (`T -> U`) and R reaches BOTH T and U:
+    // 0 -> {1, 2}, 1 -> {T=3, M=5}, 2 -> {T=3, U=4}, 3 -> 4, 4 -> 5, 5: ret
+    // Cutting T first without peeling U would create a cycle; sink-first must peel U then T.
+    let mut cs = SynthCs::new(6);
+    let tid = cs.thread_id();
+    let c0 = cs.cmp(tid, cs.c0, 32);
+    let c1 = cs.cmp(tid, cs.c1, 32);
+    let c2 = cs.cmp(tid, cs.c2, 32);
+    cs.br_cond(c0, 1, 2); // BB 0
+    let v1 = cs.binop(tid, cs.c1, 0);
+    cs.br_cond(c1, 3, 5); // BB 1
+    let v2 = cs.binop(tid, cs.c2, 0);
+    cs.br_cond(c2, 3, 4); // BB 2
+    let pt = cs.phi_i32(&[(v1, 1), (v2, 2)]);
+    let vt = cs.binop(pt, cs.c3, 0);
+    cs.br(4); // BB 3 (T)
+    let pu = cs.phi_i32(&[(v2, 2), (vt, 3)]);
+    let vu = cs.binop(pu, cs.c4, 0);
+    cs.br(5); // BB 4 (U)
+    let _pm = cs.phi_i32(&[(v1, 1), (vu, 4)]);
+    cs.ret_void(); // BB 5 (M)
+
+    let spv = compile_dxil_to_spirv(&cs.finish_dxbc(), ShaderStage::Compute, None)
+        .expect("nested two-join overlapping diamond (T -> U) should compile");
+    assert_structured_spirv_invariants("overlap_nested_two_joins", &spv);
+    assert_phi_predecessors_complete("overlap_nested_two_joins", &spv);
+}
+
+#[test]
+fn cfg_overlapping_diamond_with_i1_and_i32_phis() {
+    // Shape 1 with i1 and i32 phis across T and M.
+    let mut cs = SynthCs::new(4);
+    let tid = cs.thread_id();
+    let c0 = cs.cmp(tid, cs.c0, 32);
+    let c1 = cs.cmp(tid, cs.c1, 32);
+    let c2 = cs.cmp(tid, cs.c2, 32);
+    cs.br_cond(c0, 2, 1); // BB 0
+    let vb = cs.binop(tid, cs.c2, 0);
+    cs.br_cond(c1, 2, 3); // BB 1
+    let p_bool = cs.phi_i1(&[(c0, 0), (c2, 1)]);
+    let p_i32 = cs.phi_i32(&[(tid, 0), (vb, 1)]);
+    let vt = cs.binop(p_i32, cs.c1, 0);
+    cs.br(3); // BB 2 (T)
+    let _m_bool = cs.phi_i1(&[(c1, 1), (p_bool, 2)]);
+    let _m_i32 = cs.phi_i32(&[(vb, 1), (vt, 2)]);
+    cs.ret_void(); // BB 3 (M)
+
+    let spv = compile_dxil_to_spirv(&cs.finish_dxbc(), ShaderStage::Compute, None)
+        .expect("overlapping diamond with i1+i32 phis should compile");
+    assert_structured_spirv_invariants("overlap_i1_i32_phis", &spv);
+    assert_phi_predecessors_complete("overlap_i1_i32_phis", &spv);
+}
+
+#[test]
+fn cfg_overlapping_diamond_three_way_exit_dispatch() {
+    // Three-target pre_merge dispatch (`exits = [E1, T, M]`) where E1 and T are
+    // disjoint branches both converging to M = ipdom[0]:
+    //   0 -> {1, 2}, 1 -> {T=3, E1=4}, 2 -> {T=3, M=5}, 3 -> 5, 4 -> 5, 5: ret
+    let mut cs = SynthCs::new(6);
+    let tid = cs.thread_id();
+    let c0 = cs.cmp(tid, cs.c0, 32);
+    let c1 = cs.cmp(tid, cs.c1, 32);
+    let c2 = cs.cmp(tid, cs.c2, 32);
+    cs.br_cond(c0, 1, 2); // BB 0 (H)
+    let v1 = cs.binop(tid, cs.c1, 0);
+    cs.br_cond(c1, 3, 4); // BB 1
+    let v2 = cs.binop(tid, cs.c2, 0);
+    cs.br_cond(c2, 3, 5); // BB 2
+    let pt = cs.phi_i32(&[(v1, 1), (v2, 2)]);
+    let vt = cs.binop(pt, cs.c3, 0);
+    cs.br(5); // BB 3 (T)
+    let ve = cs.binop(v1, cs.c4, 0);
+    cs.br(5); // BB 4 (E1)
+    let _pm = cs.phi_i32(&[(v2, 2), (vt, 3), (ve, 4)]);
+    cs.ret_void(); // BB 5 (M)
+
+    let spv = compile_dxil_to_spirv(&cs.finish_dxbc(), ShaderStage::Compute, None)
+        .expect("three-way overlapping diamond dispatch should compile");
+    assert_structured_spirv_invariants("overlap_three_way_dispatch", &spv);
+    assert_phi_predecessors_complete("overlap_three_way_dispatch", &spv);
+}
+
+#[test]
+fn cfg_overlapping_diamond_target_is_loop_header_with_latch_phi() {
+    // Shape 1 where the shared join T (BB 2) is itself an inner loop header
+    // whose OpPhi receives both entry edges from R (BB 0, BB 1) and a backedge
+    // from its own latch (BB 3):
+    //   0 -> {T=2, B=1}, 1 -> {T=2, M=4}, 2 -> {L=3, M=4}, 3 -> 2, 4: ret
+    let mut cs = SynthCs::new(5);
+    let tid = cs.thread_id();
+    let c0 = cs.cmp(tid, cs.c0, 32);
+    let c1 = cs.cmp(tid, cs.c1, 32);
+    cs.br_cond(c0, 2, 1); // BB 0 (H)
+    let vb = cs.binop(tid, cs.c2, 0);
+    cs.br_cond(c1, 2, 4); // BB 1 (B)
+    let p_hdr = cs.nv;
+    let v_latch_id = p_hdr + 2; // bb2: p_hdr, cmp; bb3: v_latch
+    cs.phi_i32(&[(tid, 0), (vb, 1), (v_latch_id, 3)]);
+    let lt8 = cs.cmp(p_hdr, cs.c8, 36);
+    cs.br_cond(lt8, 3, 4); // BB 2 (T = loop header)
+    let v_latch = cs.binop(p_hdr, cs.c1, 0);
+    assert_eq!(v_latch, v_latch_id);
+    cs.br(2); // BB 3 (L -> backedge to T=2)
+    let _pm = cs.phi_i32(&[(vb, 1), (p_hdr, 2)]);
+    cs.ret_void(); // BB 4 (M)
+
+    let spv = compile_dxil_to_spirv(&cs.finish_dxbc(), ShaderStage::Compute, None)
+        .expect("overlapping diamond targeting loop header with latch phi should compile");
+    assert_structured_spirv_invariants("overlap_target_loop_hdr", &spv);
+    assert_phi_predecessors_complete("overlap_target_loop_hdr", &spv);
+}
+
+/// Build an SM 6.0 compute shader exercising all 3 overlapping acyclic selection
+/// diamond shapes sequentially over the full 8-row truth table `(c0, c1, c2)`
+/// derived from bits 0..2 of `tid`, packing `(r1 | (r2 << 8) | (r3 << 16))` to `u0[tid]`.
+fn build_overlapping_diamonds_vk_dxbc() -> Vec<u8> {
+    let mut bw = BitWriter::new();
+    bw.enter_subblock(8, 4);
+    bw.enter_subblock(17, 4);
+    bw.unabbrev(2, &[]); // 0: void
+    bw.unabbrev(7, &[32]); // 1: i32
+    bw.unabbrev(7, &[8]); // 2: i8
+    bw.unabbrev(7, &[1]); // 3: i1
+    bw.unabbrev(18, &[1, 0]); // 4: handle
+    bw.unabbrev(21, &[0, 0]); // 5: void()
+    bw.unabbrev(21, &[0, 1, 1, 1]); // 6: tid
+    bw.unabbrev(21, &[0, 4, 1, 2, 1, 1, 3]); // 7: createHandle
+    bw.unabbrev(21, &[0, 0, 1, 4, 1, 1, 1, 1, 1, 1, 1, 2]); // 8: rawBufferStore.i32
+    bw.end_block();
+
+    bw.unabbrev(8, &[5, 0, 0, 0]);
+    bw.unabbrev(8, &[6, 0, 1, 0]);
+    bw.unabbrev(8, &[7, 0, 1, 0]);
+    bw.unabbrev(8, &[8, 0, 1, 0]);
+
+    // Constants
+    bw.enter_subblock(11, 4);
+    bw.unabbrev(1, &[1]); // i32
+    let mut nc = 4u64;
+    let mut ci32 = |bw: &mut BitWriter, v: i64| {
+        let id = nc;
+        bw.unabbrev(4, &[encode_sign_rotated(v)]);
+        nc += 1;
+        id
+    };
+    let c0 = ci32(&mut bw, 0);
+    let c1 = ci32(&mut bw, 1);
+    let c2 = ci32(&mut bw, 2);
+    let c3 = ci32(&mut bw, 3);
+    let c4 = ci32(&mut bw, 4);
+    let c5 = ci32(&mut bw, 5);
+    let c6 = ci32(&mut bw, 6);
+    let c8 = ci32(&mut bw, 8);
+    let c10 = ci32(&mut bw, 10);
+    let c16 = ci32(&mut bw, 16);
+    let c20 = ci32(&mut bw, 20);
+    let c30 = ci32(&mut bw, 30);
+    let c40 = ci32(&mut bw, 40);
+    let c50 = ci32(&mut bw, 50);
+    let c60 = ci32(&mut bw, 60);
+    let c_op_tid = ci32(&mut bw, 93);
+    let c_op_ch = ci32(&mut bw, 57);
+    let c_op_st = ci32(&mut bw, 140);
+    let c_undef = nc;
+    bw.unabbrev(3, &[]);
+    nc += 1;
+    bw.unabbrev(1, &[2]); // i8
+    let c_i8_uav = nc;
+    bw.unabbrev(4, &[encode_sign_rotated(1)]);
+    nc += 1;
+    let c_i8_mask = nc;
+    bw.unabbrev(4, &[encode_sign_rotated(1)]);
+    nc += 1;
+    bw.unabbrev(1, &[3]); // i1
+    let c_i1_false = nc;
+    bw.unabbrev(4, &[encode_sign_rotated(0)]);
+    nc += 1;
+    bw.end_block();
+
+    bw.enter_subblock(14, 4);
+    bw.unabbrev_str(1, &[0], "main");
+    bw.unabbrev_str(1, &[1], "dx.op.threadId.i32");
+    bw.unabbrev_str(1, &[2], "dx.op.createHandle");
+    bw.unabbrev_str(1, &[3], "dx.op.rawBufferStore.i32");
+    bw.end_block();
+
+    // 16 blocks:
+    //   BB 0: entry + Shape 1 H (0 -> {T1=2, B1=1})
+    //   BB 1: Shape 1 B (1 -> {T1=2, M1=3})
+    //   BB 2: Shape 1 T (2 -> M1=3)
+    //   BB 3: M1 / Shape 2 H (3 -> {T2=6, B2a=4})
+    //   BB 4: Shape 2 B1 (4 -> {B2b=5, M2=7})
+    //   BB 5: Shape 2 B2 (5 -> {M2=7, T2=6})
+    //   BB 6: Shape 2 T (6 -> M2=7)
+    //   BB 7: M2 / Shape 3 H (7 -> {Arm1=8, Arm2=10})
+    //   BB 8: Shape 3 Arm1 (8 -> S3=9)
+    //   BB 9: Shape 3 S (9 -> {T3=11, M3=12})
+    //   BB 10: Shape 3 Arm2 (10 -> T3=11)
+    //   BB 11: Shape 3 T (11 -> M3=12)
+    //   BB 12: M3 + pack + rawBufferStore + ret
+    bw.enter_subblock(12, 4);
+    bw.unabbrev(1, &[13]);
+    let mut nv = nc;
+    let rel = |t: u64, c: u64| c - t;
+
+    // BB 0: tid, h_uav, c0, c1, c2, br c0, 2, 1
+    let tid = nv;
+    bw.unabbrev(34, &[0, 0, rel(1, nv), rel(c_op_tid, nv), rel(c0, nv)]);
+    nv += 1;
+    let h_uav = nv;
+    bw.unabbrev(
+        34,
+        &[
+            0,
+            0,
+            rel(2, nv),
+            rel(c_op_ch, nv),
+            rel(c_i8_uav, nv),
+            rel(c0, nv),
+            rel(c0, nv),
+            rel(c_i1_false, nv),
+        ],
+    );
+    nv += 1;
+    let b0 = nv;
+    bw.unabbrev(2, &[rel(tid, nv), rel(c1, nv), 10]); // tid & 1
+    nv += 1;
+    let cb0 = nv;
+    bw.unabbrev(28, &[rel(b0, nv), rel(c0, nv), 33]); // != 0
+    nv += 1;
+    let b1 = nv;
+    bw.unabbrev(2, &[rel(tid, nv), rel(c2, nv), 10]); // tid & 2
+    nv += 1;
+    let cb1 = nv;
+    bw.unabbrev(28, &[rel(b1, nv), rel(c0, nv), 33]); // != 0
+    nv += 1;
+    let b2 = nv;
+    bw.unabbrev(2, &[rel(tid, nv), rel(c4, nv), 10]); // tid & 4
+    nv += 1;
+    let cb2 = nv;
+    bw.unabbrev(28, &[rel(b2, nv), rel(c0, nv), 33]); // != 0
+    nv += 1;
+    bw.unabbrev(11, &[2, 1, rel(cb0, nv)]); // BB 0
+
+    // BB 1: br cb1, 2, 3
+    bw.unabbrev(11, &[2, 3, rel(cb1, nv)]);
+
+    // BB 2 (T1): t1 = phi [0: 10, 1: 20]; w1 = t1 + 1; br 3
+    let t1 = nv;
+    bw.phi(1, nv, &[(c10, 0), (c20, 1)]);
+    nv += 1;
+    let w1 = nv;
+    bw.unabbrev(2, &[rel(t1, nv), rel(c1, nv), 0]);
+    nv += 1;
+    bw.unabbrev(11, &[3]);
+
+    // BB 3 (M1 / Shape 2 H): r1 = phi [1: 3, 2: w1]; br cb0, 6, 4
+    let r1 = nv;
+    bw.phi(1, nv, &[(c3, 1), (w1, 2)]);
+    nv += 1;
+    bw.unabbrev(11, &[6, 4, rel(cb0, nv)]);
+
+    // BB 4 (Shape 2 B1): br cb1, 5, 7
+    bw.unabbrev(11, &[5, 7, rel(cb1, nv)]);
+
+    // BB 5 (Shape 2 B2): br cb2, 7, 6 (note: cb2 true -> M2 with 5, false -> T2 with 40? Match test!)
+    // Use br cb2, 6, 7 so c2=1 -> T2 (40+2=42), c2=0 -> M2 (5).
+    bw.unabbrev(11, &[6, 7, rel(cb2, nv)]);
+
+    // BB 6 (T2): t2 = phi [3: 30, 5: 40]; w2 = t2 + 2; br 7
+    let t2 = nv;
+    bw.phi(1, nv, &[(c30, 3), (c40, 5)]);
+    nv += 1;
+    let w2 = nv;
+    bw.unabbrev(2, &[rel(t2, nv), rel(c2, nv), 0]);
+    nv += 1;
+    bw.unabbrev(11, &[7]);
+
+    // BB 7 (M2 / Shape 3 H): r2 = phi [4: 4, 5: 5, 6: w2]; br cb0, 8, 10
+    let r2 = nv;
+    bw.phi(1, nv, &[(c4, 4), (c5, 5), (w2, 6)]);
+    nv += 1;
+    bw.unabbrev(11, &[8, 10, rel(cb0, nv)]);
+
+    // BB 8 (Arm1): br 9
+    bw.unabbrev(11, &[9]);
+
+    // BB 9 (S3): br cb1, 11, 12
+    bw.unabbrev(11, &[11, 12, rel(cb1, nv)]);
+
+    // BB 10 (Arm2): br 11
+    bw.unabbrev(11, &[11]);
+
+    // BB 11 (T3): t3 = phi [9: 50, 10: 60]; w3 = t3 + 3; br 12
+    let t3 = nv;
+    bw.phi(1, nv, &[(c50, 9), (c60, 10)]);
+    nv += 1;
+    let w3 = nv;
+    bw.unabbrev(2, &[rel(t3, nv), rel(c3, nv), 0]);
+    nv += 1;
+    bw.unabbrev(11, &[12]);
+
+    // BB 12 (M3): r3 = phi [9: 6, 11: w3]; pack = r1 | (r2 << 8) | (r3 << 16); store
+    let r3 = nv;
+    bw.phi(1, nv, &[(c6, 9), (w3, 11)]);
+    nv += 1;
+    let s2 = nv;
+    bw.unabbrev(2, &[rel(r2, nv), rel(c8, nv), 7]); // r2 << 8
+    nv += 1;
+    let s3 = nv;
+    bw.unabbrev(2, &[rel(r3, nv), rel(c16, nv), 7]); // r3 << 16
+    nv += 1;
+    let p12 = nv;
+    bw.unabbrev(2, &[rel(r1, nv), rel(s2, nv), 11]); // or
+    nv += 1;
+    let packed = nv;
+    bw.unabbrev(2, &[rel(p12, nv), rel(s3, nv), 11]); // or
+    nv += 1;
+    let off = nv;
+    bw.unabbrev(2, &[rel(tid, nv), rel(c2, nv), 7]); // tid << 2
+    nv += 1;
+    bw.unabbrev(
+        34,
+        &[
+            0,
+            0,
+            rel(3, nv),
+            rel(c_op_st, nv),
+            rel(h_uav, nv),
+            rel(off, nv),
+            rel(c0, nv),
+            rel(packed, nv),
+            rel(c_undef, nv),
+            rel(c_undef, nv),
+            rel(c_undef, nv),
+            rel(c_i8_mask, nv),
+        ],
+    );
+    bw.unabbrev(10, &[]);
+    bw.end_block();
+    bw.end_block();
+    build_dxbc_container(&[(b"DXIL", &build_dxil_chunk(5, 6, 0, &bw.finish()))])
+}
+
+#[test]
+#[ignore = "requires Vulkan 1.3 ICD"]
+fn cfg_overlapping_diamonds_vk_e2e() {
+    let dxbc = build_overlapping_diamonds_vk_dxbc();
+    let pack = |r1: u32, r2: u32, r3: u32| r1 | (r2 << 8) | (r3 << 16);
+    let expected = [
+        pack(3, 4, 63),   // 0: 000
+        pack(11, 32, 6),  // 1: 100
+        pack(21, 5, 63),  // 2: 010
+        pack(11, 32, 53), // 3: 110
+        pack(3, 4, 63),   // 4: 001
+        pack(11, 32, 6),  // 5: 101
+        pack(21, 42, 63), // 6: 011
+        pack(11, 32, 53), // 7: 111
+    ];
+    run_vk_uav8_e2e("cfg_overlapping_diamonds_vk_e2e", &dxbc, expected);
 }
