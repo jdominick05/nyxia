@@ -91,8 +91,8 @@ use crate::trace::{
     trace_xbox_create_committed_resource3, trace_xbox_create_compute_pipeline_state_x,
     trace_xbox_create_placed_resource_x, trace_xbox_create_sampler_x,
     trace_xbox_create_shader_resource_view_x, trace_xbox_create_unordered_access_view_x,
-    trace_xbox_map_virtual_memory_x, trace_xbox_schedule_frame_event_x,
-    trace_xbox_set_frame_interval_x,
+    trace_xbox_get_resource_allocation_info1, trace_xbox_map_virtual_memory_x,
+    trace_xbox_schedule_frame_event_x, trace_xbox_set_frame_interval_x,
 };
 use crate::types::{
     D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_12_2, D3D_ROOT_SIGNATURE_VERSION_1_1,
@@ -168,8 +168,8 @@ use crate::types::{
     D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE, D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH,
     D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT, D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
     D3D12_QUERY_HEAP_DESC, D3D12_RASTERIZER_DESC, D3D12_RENDER_TARGET_VIEW_DESC,
-    D3D12_RESOURCE_ALLOCATION_INFO, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DESC1,
-    D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_DIMENSION_TEXTURE1D,
+    D3D12_RESOURCE_ALLOCATION_INFO, D3D12_RESOURCE_ALLOCATION_INFO1, D3D12_RESOURCE_DESC,
+    D3D12_RESOURCE_DESC1, D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_DIMENSION_TEXTURE1D,
     D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_DIMENSION_TEXTURE3D,
     D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
     D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS,
@@ -7102,6 +7102,277 @@ unsafe extern "win64" fn dev_get_resource_allocation_info(
             alignment: max_align,
         };
     }
+    result
+}
+
+fn align_up_checked(value: u64, align: u64) -> Option<u64> {
+    debug_assert!(align.is_power_of_two());
+    value.checked_add(align - 1).map(|v| v & !(align - 1))
+}
+
+fn normalize_pow2_align(align: u64) -> Option<u64> {
+    if align.is_power_of_two() {
+        Some(align)
+    } else {
+        align.checked_next_power_of_two()
+    }
+}
+
+fn estimate_texture_size(rd: &D3D12_RESOURCE_DESC) -> Option<u64> {
+    if rd.width == 0 {
+        return None;
+    }
+    let (block_dim, block_bytes) = match dxgi_format_block_info(rd.format) {
+        Some((dim, bytes)) => (u64::from(dim), u64::from(bytes)),
+        None if rd.format != 0 => (1, 4),
+        None => return None,
+    };
+    let is_1d = rd.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D;
+    let is_3d = rd.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+    let base_w = rd.width;
+    let base_h = if is_1d {
+        1
+    } else {
+        u64::from(rd.height).max(1)
+    };
+    let base_d = if is_3d {
+        u64::from(rd.depth_or_array_size).max(1)
+    } else {
+        1
+    };
+    let array = if is_3d {
+        1
+    } else {
+        u64::from(rd.depth_or_array_size).max(1)
+    };
+    let mip_count = if rd.mip_levels == 0 {
+        let max_dim = base_w.max(base_h).max(base_d);
+        64 - u64::from(max_dim.leading_zeros())
+    } else {
+        u64::from(rd.mip_levels)
+    };
+    let samples = u64::from(rd.sample_desc.count).max(1);
+    let mut total = 0u64;
+    for mip in 0..mip_count {
+        let (w, h, d) = if mip >= 64 {
+            (1, 1, 1)
+        } else {
+            (
+                (base_w >> mip).max(1),
+                (base_h >> mip).max(1),
+                if is_3d { (base_d >> mip).max(1) } else { 1 },
+            )
+        };
+        let blocks_w = w.div_ceil(block_dim);
+        let blocks_h = h.div_ceil(block_dim);
+        let mip_bytes = blocks_w
+            .checked_mul(blocks_h)?
+            .checked_mul(block_bytes)?
+            .checked_mul(d)?
+            .checked_mul(samples)?;
+        total = total.checked_add(mip_bytes)?;
+    }
+    total.checked_mul(array)
+}
+
+fn xbox_alloc_info1_for_desc(host: &dyn HostGpu, rd: &D3D12_RESOURCE_DESC) -> Option<(u64, u64)> {
+    const D3D12_SMALL_ALIGNMENT: u64 = 0x1000;
+    const D3D12_DEFAULT_ALIGNMENT: u64 = MemoryHeapDesc::DEFAULT_ALIGNMENT;
+    const D3D12_DEFAULT_MSAA_ALIGNMENT: u64 = 0x40_0000;
+
+    if rd.dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
+        if rd.width == 0 {
+            return None;
+        }
+        let host_req = d3d12_resource_desc_to_gantry(rd, MemoryClass::Device, 0)
+            .ok()
+            .and_then(|g| match g {
+                GantryResourceDesc::Buffer(buf_desc) => {
+                    host.buffer_memory_requirements(&buf_desc).ok()
+                }
+                GantryResourceDesc::Texture(_, _) => None,
+            });
+        let (raw_size, host_align) = match host_req {
+            Some(req) => (req.size.max(rd.width), req.alignment),
+            None => (rd.width, 0),
+        };
+        let align =
+            normalize_pow2_align(host_align.max(rd.alignment).max(D3D12_DEFAULT_ALIGNMENT))?;
+        let size = align_up_checked(raw_size, align)?;
+        return Some((size, align));
+    }
+
+    if !matches!(
+        rd.dimension,
+        D3D12_RESOURCE_DIMENSION_TEXTURE1D
+            | D3D12_RESOURCE_DIMENSION_TEXTURE2D
+            | D3D12_RESOURCE_DIMENSION_TEXTURE3D
+    ) || rd.width == 0
+    {
+        return None;
+    }
+
+    let is_msaa = rd.sample_desc.count > 1;
+    let host_req = d3d12_resource_desc_to_gantry(rd, MemoryClass::Device, 0)
+        .ok()
+        .and_then(|g| match g {
+            GantryResourceDesc::Texture(tex_desc, _) => {
+                host.texture_memory_requirements(&tex_desc).ok()
+            }
+            GantryResourceDesc::Buffer(_) => None,
+        });
+
+    let (raw_size, host_align) = match host_req {
+        Some(req) if req.size > 0 => (req.size, req.alignment),
+        _ => (estimate_texture_size(rd)?, 0),
+    };
+
+    let want_small =
+        rd.alignment == D3D12_SMALL_ALIGNMENT && !is_msaa && raw_size <= D3D12_DEFAULT_ALIGNMENT;
+    let align = if want_small && host_align <= D3D12_SMALL_ALIGNMENT {
+        D3D12_SMALL_ALIGNMENT
+    } else {
+        let base_default = if is_msaa && rd.alignment >= D3D12_DEFAULT_MSAA_ALIGNMENT {
+            D3D12_DEFAULT_MSAA_ALIGNMENT
+        } else {
+            D3D12_DEFAULT_ALIGNMENT
+        };
+        normalize_pow2_align(host_align.max(rd.alignment).max(base_default))?
+    };
+    let size = align_up_checked(raw_size.max(1), align)?;
+    Some((size, align))
+}
+
+/// Xbox-origin discovery slot 108 (`GetResourceAllocationInfo1`) with dual-convention `sret`
+/// support returning the output pointer in `rax`.
+///
+/// Accepts both MSVC member form (`arg1 = this`, `arg2 = result`) and guest sret-first form
+/// (`arg1 = result`, `arg2 = this`) via [`device_registry::resolve_sret_call`]. Handles typeless
+/// and console-flagged textures via a deterministic mip/block-size fallback instead of failing
+/// with `u64::MAX`, and honors 4 KiB (`0x1000`) small-resource alignment for non-MSAA textures
+/// whose unaligned size is at most 64 KiB when the host allows it.
+pub(crate) unsafe extern "win64" fn dev_xbox_get_resource_allocation_info1(
+    arg1: *mut c_void,
+    arg2: *mut c_void,
+    _visible_mask: u32,
+    num_resource_descs: u32,
+    p_resource_descs: *const D3D12_RESOURCE_DESC,
+    p_resource_allocation_info1: *mut D3D12_RESOURCE_ALLOCATION_INFO1,
+) -> *mut D3D12_RESOURCE_ALLOCATION_INFO {
+    let info1_present = !p_resource_allocation_info1.is_null();
+    let call = device_registry::resolve_sret_call(arg1, arg2);
+    if call.result.is_null()
+        || call.result_refused_device
+        || (call.result as usize) % align_of::<D3D12_RESOURCE_ALLOCATION_INFO>() != 0
+    {
+        trace_xbox_get_resource_allocation_info1(
+            call.this,
+            num_resource_descs,
+            u64::MAX,
+            0,
+            info1_present,
+        );
+        return std::ptr::null_mut();
+    }
+    let result = call.result as *mut D3D12_RESOURCE_ALLOCATION_INFO;
+    let write_fail = |size: u64, align: u64| {
+        // SAFETY: `result` was verified non-null, non-device, and properly aligned above.
+        unsafe {
+            *result = D3D12_RESOURCE_ALLOCATION_INFO {
+                size_in_bytes: size,
+                alignment: align,
+            };
+        }
+        trace_xbox_get_resource_allocation_info1(
+            call.this,
+            num_resource_descs,
+            size,
+            align,
+            info1_present,
+        );
+        result
+    };
+    if !call.this_is_device {
+        return write_fail(u64::MAX, 0);
+    }
+    let Some(dev) = (unsafe { ID3D12Device::from_raw(call.this) }) else {
+        return write_fail(u64::MAX, 0);
+    };
+    if dev.state.device_origin != DeviceOrigin::Xbox {
+        return write_fail(u64::MAX, 0);
+    }
+    if num_resource_descs == 0 {
+        return write_fail(0, 0);
+    }
+    if p_resource_descs.is_null() {
+        return write_fail(u64::MAX, 0);
+    }
+    if info1_present
+        && (p_resource_allocation_info1 as usize) % align_of::<D3D12_RESOURCE_ALLOCATION_INFO1>()
+            != 0
+    {
+        return write_fail(u64::MAX, 0);
+    }
+    let count = num_resource_descs as usize;
+    let desc_bytes = count.checked_mul(std::mem::size_of::<D3D12_RESOURCE_DESC>());
+    let info1_bytes = if info1_present {
+        count.checked_mul(std::mem::size_of::<D3D12_RESOURCE_ALLOCATION_INFO1>())
+    } else {
+        Some(0)
+    };
+    let (Some(db), Some(ib)) = (desc_bytes, info1_bytes) else {
+        return write_fail(u64::MAX, 0);
+    };
+    if db > isize::MAX as usize || ib > isize::MAX as usize {
+        return write_fail(u64::MAX, 0);
+    }
+
+    let mut total_size = 0u64;
+    let mut max_align = 1u64;
+    for i in 0..count {
+        // SAFETY: `p_resource_descs` is non-null, `count * size_of::<D3D12_RESOURCE_DESC>()`
+        // fits in `isize`, and the caller supplies `num_resource_descs` readable descriptors.
+        let rd = unsafe { std::ptr::read_unaligned(p_resource_descs.add(i)) };
+        let Some((size, align)) = xbox_alloc_info1_for_desc(dev.state.host.as_ref(), &rd) else {
+            return write_fail(u64::MAX, 0);
+        };
+        let Some(aligned_offset) = align_up_checked(total_size, align) else {
+            return write_fail(u64::MAX, 0);
+        };
+        let Some(next_total) = aligned_offset.checked_add(size) else {
+            return write_fail(u64::MAX, 0);
+        };
+        if info1_present {
+            // SAFETY: `p_resource_allocation_info1` is non-null, aligned, and within `isize`
+            // bounds for `num_resource_descs` writable entries.
+            unsafe {
+                std::ptr::write(
+                    p_resource_allocation_info1.add(i),
+                    D3D12_RESOURCE_ALLOCATION_INFO1 {
+                        offset: aligned_offset,
+                        alignment: align,
+                        size_in_bytes: size,
+                    },
+                );
+            }
+        }
+        total_size = next_total;
+        max_align = max_align.max(align);
+    }
+    // SAFETY: `result` was verified non-null, non-device, and properly aligned above.
+    unsafe {
+        *result = D3D12_RESOURCE_ALLOCATION_INFO {
+            size_in_bytes: total_size,
+            alignment: max_align,
+        };
+    }
+    trace_xbox_get_resource_allocation_info1(
+        call.this,
+        num_resource_descs,
+        total_size,
+        max_align,
+        info1_present,
+    );
     result
 }
 

@@ -691,12 +691,7 @@ fn device_vtable_layout_matches_public_device11_prefix() {
 
     let public: HashSet<usize> = (0..80).map(|slot| unsafe { *vtbl.add(slot) }).collect();
     assert_eq!(public.len(), 80);
-    let discovery: HashSet<usize> = dvt
-        .xbox_discovery
-        .slots
-        .iter()
-        .map(|&f| f as usize)
-        .collect();
+    let discovery: HashSet<usize> = dvt.xbox_discovery.slots.iter().map(|f| f.addr()).collect();
     assert_eq!(discovery.len(), 64);
     assert!(!discovery.contains(&0));
     assert!(discovery.is_disjoint(&public));
@@ -1234,7 +1229,7 @@ fn xbox_discovery_region_is_safe_e_notimpl() {
         let slot = XBOX_DEVICE_EXT_BASE_SLOT as usize + i;
         let raw = unsafe { *vtbl.add(slot) };
         assert_ne!(raw, 0, "discovery slot {slot} is null");
-        assert_eq!(raw, dvt.xbox_discovery.slots[i] as usize);
+        assert_eq!(raw, dvt.xbox_discovery.slot_addr(i));
         assert!(
             seen.insert(raw),
             "discovery slot {slot} must be pairwise distinct"

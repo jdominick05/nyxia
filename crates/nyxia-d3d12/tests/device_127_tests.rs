@@ -218,8 +218,7 @@ fn slot127_fn(dev_ptr: *mut c_void) -> XboxDeviceExtensionFn {
 }
 
 fn xbox_slot127_handler() -> XboxDeviceExtensionFn {
-    let raw =
-        discovery_vtbl_xbox().slots[(127 - XBOX_DEVICE_EXT_BASE_SLOT as usize) as usize] as usize;
+    let raw = discovery_vtbl_xbox().slot_addr((127 - XBOX_DEVICE_EXT_BASE_SLOT as usize) as usize);
     // SAFETY: The Xbox discovery table binds slot 127 to the widened handler.
     unsafe { transmute::<usize, XboxDeviceExtensionFn>(raw) }
 }
@@ -1001,24 +1000,28 @@ fn slot127_binding_origin_preserves_slot133_slot76_and_feature_reporting() {
     let mut generic_ptrs = std::collections::HashSet::new();
     for i in 0..XBOX_DEVICE_EXT_SLOT_COUNT {
         assert!(
-            generic_ptrs.insert(generic.slots[i] as usize),
+            generic_ptrs.insert(generic.slot_addr(i)),
             "generic discovery slots must be pairwise distinct"
         );
     }
     assert_eq!(generic_ptrs.len(), 64);
     for i in 0..XBOX_DEVICE_EXT_SLOT_COUNT {
-        if i == 6 || i == 47 || i == 53 {
-            assert_ne!(xbox.slots[i] as usize, generic.slots[i] as usize);
+        if i == 6 || i == 28 || i == 47 || i == 53 {
+            assert_ne!(xbox.slot_addr(i), generic.slot_addr(i));
         } else {
             assert_eq!(
-                xbox.slots[i] as usize, generic.slots[i] as usize,
-                "only slots 86, 127, and 133 may be bound in the Xbox discovery tail"
+                xbox.slot_addr(i),
+                generic.slot_addr(i),
+                "only slots 86, 108, 127, and 133 may be bound in the Xbox discovery tail"
             );
         }
     }
-    assert_ne!(xbox.slots[47] as usize, xbox.slots[53] as usize);
-    assert_ne!(xbox.slots[6] as usize, xbox.slots[47] as usize);
-    assert_ne!(xbox.slots[6] as usize, xbox.slots[53] as usize);
+    assert_ne!(xbox.slot_addr(47), xbox.slot_addr(53));
+    assert_ne!(xbox.slot_addr(6), xbox.slot_addr(47));
+    assert_ne!(xbox.slot_addr(6), xbox.slot_addr(53));
+    assert_ne!(xbox.slot_addr(28), xbox.slot_addr(6));
+    assert_ne!(xbox.slot_addr(28), xbox.slot_addr(47));
+    assert_ne!(xbox.slot_addr(28), xbox.slot_addr(53));
 
     with_xbox_device(
         Arc::new(RecordingHost::new()) as Arc<dyn HostGpu>,
@@ -1026,16 +1029,17 @@ fn slot127_binding_origin_preserves_slot133_slot76_and_feature_reporting() {
             let dev = unsafe { &*(dev_ptr as *const ID3D12Device) };
             assert_eq!(dev.state.device_origin, DeviceOrigin::Xbox);
             let vtbl = unsafe { *(dev_ptr as *const *const usize) };
-            assert_eq!(unsafe { *vtbl.add(86) }, xbox.slots[6] as usize);
-            assert_eq!(unsafe { *vtbl.add(127) }, xbox.slots[47] as usize);
-            assert_eq!(unsafe { *vtbl.add(133) }, xbox.slots[53] as usize);
+            assert_eq!(unsafe { *vtbl.add(86) }, xbox.slot_addr(6));
+            assert_eq!(unsafe { *vtbl.add(108) }, xbox.slot_addr(28));
+            assert_eq!(unsafe { *vtbl.add(127) }, xbox.slot_addr(47));
+            assert_eq!(unsafe { *vtbl.add(133) }, xbox.slot_addr(53));
             assert_eq!(unsafe { *vtbl.add(127) }, f127 as usize);
             for i in 0..XBOX_DEVICE_EXT_SLOT_COUNT {
                 let slot = XBOX_DEVICE_EXT_BASE_SLOT as usize + i;
-                if slot != 86 && slot != 127 && slot != 133 {
+                if slot != 86 && slot != 108 && slot != 127 && slot != 133 {
                     assert_eq!(
                         unsafe { *vtbl.add(slot) },
-                        generic.slots[i] as usize,
+                        generic.slot_addr(i),
                         "Xbox discovery slot {slot} must remain the generic stub"
                     );
                 }
@@ -1095,8 +1099,8 @@ fn slot127_binding_origin_preserves_slot133_slot76_and_feature_reporting() {
             let dev = unsafe { &*(window_dev_ptr as *const ID3D12Device) };
             assert_eq!(dev.state.device_origin, DeviceOrigin::Windows);
             let vtbl = unsafe { *(window_dev_ptr as *const *const usize) };
-            assert_eq!(unsafe { *vtbl.add(127) }, generic.slots[47] as usize);
-            assert_ne!(unsafe { *vtbl.add(127) }, xbox.slots[47] as usize);
+            assert_eq!(unsafe { *vtbl.add(127) }, generic.slot_addr(47));
+            assert_ne!(unsafe { *vtbl.add(127) }, xbox.slot_addr(47));
             // Windows-origin slot 127 stays the generic E_NOTIMPL stub without dereferencing.
             let wf127 = slot127_fn(window_dev_ptr);
             let mut out: *mut c_void = 0xDEAD_BEEFusize as *mut c_void;

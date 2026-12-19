@@ -1081,6 +1081,50 @@ pub fn trace_device_slot(slot: u32, method: &'static str, this: *mut c_void) {
     eprintln!("[nyxia-d3d12] ID3D12Device.slot[{slot}] {method}(this={this:p})");
 }
 
+/// Emit one Xbox-origin slot-108 `GetResourceAllocationInfo1` trace line (capped at 64 per process).
+///
+/// The disabled path returns before formatting, touching atomics, or allocating.
+pub fn trace_xbox_get_resource_allocation_info1(
+    this: *mut c_void,
+    num_resource_descs: u32,
+    total_size: u64,
+    alignment: u64,
+    info1_present: bool,
+) {
+    if !d3d12_trace_enabled() {
+        return;
+    }
+    static EMITTED: AtomicU32 = AtomicU32::new(0);
+    if EMITTED.fetch_add(1, Ordering::Relaxed) >= 64 {
+        return;
+    }
+    eprintln!(
+        "{}",
+        format_xbox_get_resource_allocation_info1_trace(
+            this,
+            num_resource_descs,
+            total_size,
+            alignment,
+            info1_present,
+        )
+    );
+}
+
+/// Format one Xbox-origin slot-108 `GetResourceAllocationInfo1` trace line.
+#[must_use]
+pub fn format_xbox_get_resource_allocation_info1_trace(
+    this: *mut c_void,
+    num_resource_descs: u32,
+    total_size: u64,
+    alignment: u64,
+    info1_present: bool,
+) -> String {
+    format!(
+        "[nyxia-d3d12] GetResourceAllocationInfo1(slot=108, this={this:p}, count={num_resource_descs}, info1={}) -> size={total_size:#x}, align={alignment:#x}",
+        if info1_present { "present" } else { "null" }
+    )
+}
+
 /// Format one Xbox-origin slot-133 `CreatePlacedResourceX` trace line.
 #[must_use]
 pub fn format_xbox_create_placed_resource_x_trace(

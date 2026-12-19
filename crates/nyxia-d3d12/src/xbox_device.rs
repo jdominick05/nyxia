@@ -19,6 +19,9 @@ use std::ffi::c_void;
 
 use crate::com::E_NOTIMPL;
 use crate::trace::trace_xbox_ext_slot;
+use crate::types::{
+    D3D12_RESOURCE_ALLOCATION_INFO, D3D12_RESOURCE_ALLOCATION_INFO1, D3D12_RESOURCE_DESC,
+};
 
 /// First vtable slot index of the nyxia-owned Xbox device discovery region.
 pub const XBOX_DEVICE_EXT_BASE_SLOT: u32 = 80;
@@ -48,15 +51,54 @@ pub type XboxDeviceExtensionFn = unsafe extern "win64" fn(
     usize,
 ) -> i32;
 
+/// Win64 ABI signature for Xbox-origin slot 108 (`GetResourceAllocationInfo1`),
+/// using the COM `sret` convention returning the output pointer in `rax`.
+pub type XboxDeviceSretAllocInfo1Fn =
+    unsafe extern "win64" fn(
+        *mut c_void,
+        *mut c_void,
+        u32,
+        u32,
+        *const D3D12_RESOURCE_DESC,
+        *mut D3D12_RESOURCE_ALLOCATION_INFO1,
+    ) -> *mut D3D12_RESOURCE_ALLOCATION_INFO;
+
+/// One 8-byte vtable slot in [`ID3D12DeviceXboxDiscoveryVtbl`].
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub union XboxDeviceDiscoverySlot {
+    /// Generic 11-word `i32`-returning extension slot or traced `E_NOTIMPL` stub.
+    pub ext: XboxDeviceExtensionFn,
+    /// Slot 108 Win64 COM `sret` handler returning `*mut D3D12_RESOURCE_ALLOCATION_INFO`.
+    pub sret_alloc_info1: XboxDeviceSretAllocInfo1Fn,
+}
+
+impl XboxDeviceDiscoverySlot {
+    /// Return the raw code address stored in this vtable slot without calling it.
+    #[must_use]
+    pub fn addr(self) -> usize {
+        // SAFETY: Both union variants are non-null 8-byte Win64 function pointers.
+        unsafe { self.ext as usize }
+    }
+}
+
 /// Trailing nyxia-owned Xbox device discovery vtable region (64 distinct function pointers).
 ///
 /// Appended after the 80 public `ID3D12Device11` slots in
 /// [`crate::device::ID3D12DeviceVtbl`]; byte offset 640, size 512 bytes.
 #[repr(C)]
 pub struct ID3D12DeviceXboxDiscoveryVtbl {
-    /// Distinct traced `E_NOTIMPL` stubs for slots 80..=143, offset by
+    /// Distinct traced `E_NOTIMPL` stubs and bound handlers for slots 80..=143, offset by
     /// [`XBOX_DEVICE_EXT_BASE_SLOT`].
-    pub slots: [XboxDeviceExtensionFn; XBOX_DEVICE_EXT_SLOT_COUNT],
+    pub slots: [XboxDeviceDiscoverySlot; XBOX_DEVICE_EXT_SLOT_COUNT],
+}
+
+impl ID3D12DeviceXboxDiscoveryVtbl {
+    /// Return the raw code address of discovery slot `index` (`0..64`).
+    #[must_use]
+    pub fn slot_addr(&self, index: usize) -> usize {
+        self.slots[index].addr()
+    }
 }
 
 macro_rules! xbox_discovery_stub {
@@ -150,19 +192,26 @@ xbox_discovery_stub!(xbox_ext_slot_63, 63);
 /// Build the Xbox-origin discovery vtable for slots `80..=143`.
 ///
 /// Slot 86 (discovery index 6) is bound to the observed `CreatePipelineState` stream handler,
-/// slot 127 (discovery index 47, vtable byte offset `0x3f8`) is bound to the observed
+/// slot 108 (discovery index 28) is bound to the observed `GetResourceAllocationInfo1` `sret`
+/// handler, slot 127 (discovery index 47, vtable byte offset `0x3f8`) is bound to the observed
 /// `CreateCommittedResource3`-style committed-resource handler, and slot 133 (discovery
 /// index 53) is bound to the observed `CreatePlacedResourceX` handler. All other discovery
 /// slots remain distinct traced `E_NOTIMPL` stubs.
 #[must_use]
 pub const fn discovery_vtbl_xbox() -> ID3D12DeviceXboxDiscoveryVtbl {
     let mut vtbl = discovery_vtbl();
-    vtbl.slots[(86 - XBOX_DEVICE_EXT_BASE_SLOT as usize) as usize] =
-        crate::device::dev_xbox_create_pipeline_state;
-    vtbl.slots[(127 - XBOX_DEVICE_EXT_BASE_SLOT as usize) as usize] =
-        crate::device::dev_xbox_create_committed_resource3;
-    vtbl.slots[(133 - XBOX_DEVICE_EXT_BASE_SLOT as usize) as usize] =
-        crate::device::dev_xbox_create_placed_resource_x;
+    vtbl.slots[(86 - XBOX_DEVICE_EXT_BASE_SLOT as usize) as usize] = XboxDeviceDiscoverySlot {
+        ext: crate::device::dev_xbox_create_pipeline_state,
+    };
+    vtbl.slots[(108 - XBOX_DEVICE_EXT_BASE_SLOT as usize) as usize] = XboxDeviceDiscoverySlot {
+        sret_alloc_info1: crate::device::dev_xbox_get_resource_allocation_info1,
+    };
+    vtbl.slots[(127 - XBOX_DEVICE_EXT_BASE_SLOT as usize) as usize] = XboxDeviceDiscoverySlot {
+        ext: crate::device::dev_xbox_create_committed_resource3,
+    };
+    vtbl.slots[(133 - XBOX_DEVICE_EXT_BASE_SLOT as usize) as usize] = XboxDeviceDiscoverySlot {
+        ext: crate::device::dev_xbox_create_placed_resource_x,
+    };
     vtbl
 }
 
@@ -174,70 +223,198 @@ pub const fn discovery_vtbl_xbox() -> ID3D12DeviceXboxDiscoveryVtbl {
 pub const fn discovery_vtbl() -> ID3D12DeviceXboxDiscoveryVtbl {
     ID3D12DeviceXboxDiscoveryVtbl {
         slots: [
-            xbox_ext_slot_00,
-            xbox_ext_slot_01,
-            xbox_ext_slot_02,
-            xbox_ext_slot_03,
-            xbox_ext_slot_04,
-            xbox_ext_slot_05,
-            xbox_ext_slot_06,
-            xbox_ext_slot_07,
-            xbox_ext_slot_08,
-            xbox_ext_slot_09,
-            xbox_ext_slot_10,
-            xbox_ext_slot_11,
-            xbox_ext_slot_12,
-            xbox_ext_slot_13,
-            xbox_ext_slot_14,
-            xbox_ext_slot_15,
-            xbox_ext_slot_16,
-            xbox_ext_slot_17,
-            xbox_ext_slot_18,
-            xbox_ext_slot_19,
-            xbox_ext_slot_20,
-            xbox_ext_slot_21,
-            xbox_ext_slot_22,
-            xbox_ext_slot_23,
-            xbox_ext_slot_24,
-            xbox_ext_slot_25,
-            xbox_ext_slot_26,
-            xbox_ext_slot_27,
-            xbox_ext_slot_28,
-            xbox_ext_slot_29,
-            xbox_ext_slot_30,
-            xbox_ext_slot_31,
-            xbox_ext_slot_32,
-            xbox_ext_slot_33,
-            xbox_ext_slot_34,
-            xbox_ext_slot_35,
-            xbox_ext_slot_36,
-            xbox_ext_slot_37,
-            xbox_ext_slot_38,
-            xbox_ext_slot_39,
-            xbox_ext_slot_40,
-            xbox_ext_slot_41,
-            xbox_ext_slot_42,
-            xbox_ext_slot_43,
-            xbox_ext_slot_44,
-            xbox_ext_slot_45,
-            xbox_ext_slot_46,
-            xbox_ext_slot_47,
-            xbox_ext_slot_48,
-            xbox_ext_slot_49,
-            xbox_ext_slot_50,
-            xbox_ext_slot_51,
-            xbox_ext_slot_52,
-            xbox_ext_slot_53,
-            xbox_ext_slot_54,
-            xbox_ext_slot_55,
-            xbox_ext_slot_56,
-            xbox_ext_slot_57,
-            xbox_ext_slot_58,
-            xbox_ext_slot_59,
-            xbox_ext_slot_60,
-            xbox_ext_slot_61,
-            xbox_ext_slot_62,
-            xbox_ext_slot_63,
+            XboxDeviceDiscoverySlot {
+                ext: xbox_ext_slot_00,
+            },
+            XboxDeviceDiscoverySlot {
+                ext: xbox_ext_slot_01,
+            },
+            XboxDeviceDiscoverySlot {
+                ext: xbox_ext_slot_02,
+            },
+            XboxDeviceDiscoverySlot {
+                ext: xbox_ext_slot_03,
+            },
+            XboxDeviceDiscoverySlot {
+                ext: xbox_ext_slot_04,
+            },
+            XboxDeviceDiscoverySlot {
+                ext: xbox_ext_slot_05,
+            },
+            XboxDeviceDiscoverySlot {
+                ext: xbox_ext_slot_06,
+            },
+            XboxDeviceDiscoverySlot {
+                ext: xbox_ext_slot_07,
+            },
+            XboxDeviceDiscoverySlot {
+                ext: xbox_ext_slot_08,
+            },
+            XboxDeviceDiscoverySlot {
+                ext: xbox_ext_slot_09,
+            },
+            XboxDeviceDiscoverySlot {
+                ext: xbox_ext_slot_10,
+            },
+            XboxDeviceDiscoverySlot {
+                ext: xbox_ext_slot_11,
+            },
+            XboxDeviceDiscoverySlot {
+                ext: xbox_ext_slot_12,
+            },
+            XboxDeviceDiscoverySlot {
+                ext: xbox_ext_slot_13,
+            },
+            XboxDeviceDiscoverySlot {
+                ext: xbox_ext_slot_14,
+            },
+            XboxDeviceDiscoverySlot {
+                ext: xbox_ext_slot_15,
+            },
+            XboxDeviceDiscoverySlot {
+                ext: xbox_ext_slot_16,
+            },
+            XboxDeviceDiscoverySlot {
+                ext: xbox_ext_slot_17,
+            },
+            XboxDeviceDiscoverySlot {
+                ext: xbox_ext_slot_18,
+            },
+            XboxDeviceDiscoverySlot {
+                ext: xbox_ext_slot_19,
+            },
+            XboxDeviceDiscoverySlot {
+                ext: xbox_ext_slot_20,
+            },
+            XboxDeviceDiscoverySlot {
+                ext: xbox_ext_slot_21,
+            },
+            XboxDeviceDiscoverySlot {
+                ext: xbox_ext_slot_22,
+            },
+            XboxDeviceDiscoverySlot {
+                ext: xbox_ext_slot_23,
+            },
+            XboxDeviceDiscoverySlot {
+                ext: xbox_ext_slot_24,
+            },
+            XboxDeviceDiscoverySlot {
+                ext: xbox_ext_slot_25,
+            },
+            XboxDeviceDiscoverySlot {
+                ext: xbox_ext_slot_26,
+            },
+            XboxDeviceDiscoverySlot {
+                ext: xbox_ext_slot_27,
+            },
+            XboxDeviceDiscoverySlot {
+                ext: xbox_ext_slot_28,
+            },
+            XboxDeviceDiscoverySlot {
+                ext: xbox_ext_slot_29,
+            },
+            XboxDeviceDiscoverySlot {
+                ext: xbox_ext_slot_30,
+            },
+            XboxDeviceDiscoverySlot {
+                ext: xbox_ext_slot_31,
+            },
+            XboxDeviceDiscoverySlot {
+                ext: xbox_ext_slot_32,
+            },
+            XboxDeviceDiscoverySlot {
+                ext: xbox_ext_slot_33,
+            },
+            XboxDeviceDiscoverySlot {
+                ext: xbox_ext_slot_34,
+            },
+            XboxDeviceDiscoverySlot {
+                ext: xbox_ext_slot_35,
+            },
+            XboxDeviceDiscoverySlot {
+                ext: xbox_ext_slot_36,
+            },
+            XboxDeviceDiscoverySlot {
+                ext: xbox_ext_slot_37,
+            },
+            XboxDeviceDiscoverySlot {
+                ext: xbox_ext_slot_38,
+            },
+            XboxDeviceDiscoverySlot {
+                ext: xbox_ext_slot_39,
+            },
+            XboxDeviceDiscoverySlot {
+                ext: xbox_ext_slot_40,
+            },
+            XboxDeviceDiscoverySlot {
+                ext: xbox_ext_slot_41,
+            },
+            XboxDeviceDiscoverySlot {
+                ext: xbox_ext_slot_42,
+            },
+            XboxDeviceDiscoverySlot {
+                ext: xbox_ext_slot_43,
+            },
+            XboxDeviceDiscoverySlot {
+                ext: xbox_ext_slot_44,
+            },
+            XboxDeviceDiscoverySlot {
+                ext: xbox_ext_slot_45,
+            },
+            XboxDeviceDiscoverySlot {
+                ext: xbox_ext_slot_46,
+            },
+            XboxDeviceDiscoverySlot {
+                ext: xbox_ext_slot_47,
+            },
+            XboxDeviceDiscoverySlot {
+                ext: xbox_ext_slot_48,
+            },
+            XboxDeviceDiscoverySlot {
+                ext: xbox_ext_slot_49,
+            },
+            XboxDeviceDiscoverySlot {
+                ext: xbox_ext_slot_50,
+            },
+            XboxDeviceDiscoverySlot {
+                ext: xbox_ext_slot_51,
+            },
+            XboxDeviceDiscoverySlot {
+                ext: xbox_ext_slot_52,
+            },
+            XboxDeviceDiscoverySlot {
+                ext: xbox_ext_slot_53,
+            },
+            XboxDeviceDiscoverySlot {
+                ext: xbox_ext_slot_54,
+            },
+            XboxDeviceDiscoverySlot {
+                ext: xbox_ext_slot_55,
+            },
+            XboxDeviceDiscoverySlot {
+                ext: xbox_ext_slot_56,
+            },
+            XboxDeviceDiscoverySlot {
+                ext: xbox_ext_slot_57,
+            },
+            XboxDeviceDiscoverySlot {
+                ext: xbox_ext_slot_58,
+            },
+            XboxDeviceDiscoverySlot {
+                ext: xbox_ext_slot_59,
+            },
+            XboxDeviceDiscoverySlot {
+                ext: xbox_ext_slot_60,
+            },
+            XboxDeviceDiscoverySlot {
+                ext: xbox_ext_slot_61,
+            },
+            XboxDeviceDiscoverySlot {
+                ext: xbox_ext_slot_62,
+            },
+            XboxDeviceDiscoverySlot {
+                ext: xbox_ext_slot_63,
+            },
         ],
     }
 }

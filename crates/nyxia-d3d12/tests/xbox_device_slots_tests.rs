@@ -26,7 +26,8 @@ use nyxia_d3d12::root_sig::{NyrsRootSignature, RootParamMeta};
 use nyxia_d3d12::trace::{
     format_create_pipeline_state_slot_trace, format_xbox_create_sampler_x_trace,
     format_xbox_create_shader_resource_view_x_trace,
-    format_xbox_create_unordered_access_view_x_trace, format_xbox_map_virtual_memory_x_trace,
+    format_xbox_create_unordered_access_view_x_trace,
+    format_xbox_get_resource_allocation_info1_trace, format_xbox_map_virtual_memory_x_trace,
     guid_to_bytes,
 };
 use nyxia_d3d12::types::{
@@ -40,13 +41,18 @@ use nyxia_d3d12::types::{
     D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS,
     D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS,
     D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS,
-    D3D12_RESOURCE_DESC, D3D12_RESOURCE_FLAG_NONE, D3D12_RT_FORMAT_ARRAY, D3D12_SAMPLER_DESC_X,
-    D3D12_SHADER_BYTECODE, D3D12_SHADER_RESOURCE_VIEW_DESC, D3D12_SHADER_RESOURCE_VIEW_DESC_X,
-    D3D12_SRV_DIMENSION_BUFFER, D3D12_UAV_DIMENSION_BUFFER, D3D12_UNORDERED_ACCESS_VIEW_DESC,
-    D3D12_UNORDERED_ACCESS_VIEW_DESC_X, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R32G32B32A32_FLOAT,
-    DXGI_FORMAT_UNKNOWN, d3d12_sampler_x_to_gantry,
+    D3D12_RESOURCE_ALLOCATION_INFO, D3D12_RESOURCE_ALLOCATION_INFO1, D3D12_RESOURCE_DESC,
+    D3D12_RESOURCE_DIMENSION_TEXTURE3D, D3D12_RESOURCE_FLAG_NONE, D3D12_RT_FORMAT_ARRAY,
+    D3D12_SAMPLER_DESC_X, D3D12_SHADER_BYTECODE, D3D12_SHADER_RESOURCE_VIEW_DESC,
+    D3D12_SHADER_RESOURCE_VIEW_DESC_X, D3D12_SRV_DIMENSION_BUFFER, D3D12_UAV_DIMENSION_BUFFER,
+    D3D12_UNORDERED_ACCESS_VIEW_DESC, D3D12_UNORDERED_ACCESS_VIEW_DESC_X,
+    DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_UNKNOWN,
+    d3d12_sampler_x_to_gantry,
 };
-use nyxia_d3d12::xbox_device::XboxDeviceExtensionFn;
+use nyxia_d3d12::xbox_device::{
+    ID3D12DeviceXboxDiscoveryVtbl, XboxDeviceExtensionFn, XboxDeviceSretAllocInfo1Fn,
+    discovery_vtbl, discovery_vtbl_xbox,
+};
 use nyxia_d3d12::{
     D3D12RuntimeContext, FrameSink, win64_d3d12_create_device, win64_d3d12_xbox_create_device,
 };
@@ -1548,4 +1554,444 @@ fn windows_slot86_remains_notimpl_and_xbox_thunk_rejects_windows_origin() {
             E_NOTIMPL
         );
     });
+}
+
+#[test]
+fn resource_allocation_info1_layout_matches_contract() {
+    assert_eq!(size_of::<D3D12_RESOURCE_ALLOCATION_INFO1>(), 24);
+    assert_eq!(std::mem::align_of::<D3D12_RESOURCE_ALLOCATION_INFO1>(), 8);
+    assert_eq!(offset_of!(D3D12_RESOURCE_ALLOCATION_INFO1, offset), 0);
+    assert_eq!(offset_of!(D3D12_RESOURCE_ALLOCATION_INFO1, alignment), 8);
+    assert_eq!(
+        offset_of!(D3D12_RESOURCE_ALLOCATION_INFO1, size_in_bytes),
+        16
+    );
+    assert_eq!(size_of::<ID3D12DeviceXboxDiscoveryVtbl>(), 512);
+    assert_eq!(discovery_vtbl_xbox().slot_addr(28), unsafe {
+        discovery_vtbl_xbox().slots[28].sret_alloc_info1 as usize
+    });
+    assert_ne!(
+        discovery_vtbl_xbox().slot_addr(28),
+        discovery_vtbl().slot_addr(28)
+    );
+}
+
+#[test]
+fn xbox_slot108_dual_sret_buffer_and_alignment_rules() {
+    const DXGI_FORMAT_R8G8B8A8_TYPELESS: u32 = 27;
+    const DXGI_FORMAT_BC7_TYPELESS: u32 = 97;
+
+    with_xbox_device(|dev_ptr| {
+        let f108 = slot_fn!(dev_ptr, 108, XboxDeviceSretAllocInfo1Fn);
+
+        // 1. Buffer descriptor in MSVC `(this, sret)` order.
+        let buf = D3D12_RESOURCE_DESC::buffer(0x1234, D3D12_RESOURCE_FLAG_NONE);
+        let mut out = D3D12_RESOURCE_ALLOCATION_INFO::default();
+        let mut info1 = [D3D12_RESOURCE_ALLOCATION_INFO1 {
+            offset: 99,
+            alignment: 99,
+            size_in_bytes: 99,
+        }];
+        let ret = unsafe {
+            f108(
+                dev_ptr,
+                std::ptr::from_mut(&mut out).cast(),
+                0,
+                1,
+                std::ptr::from_ref(&buf),
+                info1.as_mut_ptr(),
+            )
+        };
+        assert_eq!(ret, std::ptr::from_mut(&mut out));
+        assert_eq!(out.size_in_bytes, 0x10000);
+        assert_eq!(out.alignment, 0x10000);
+        assert_eq!(
+            info1[0],
+            D3D12_RESOURCE_ALLOCATION_INFO1 {
+                offset: 0,
+                alignment: 0x10000,
+                size_in_bytes: 0x10000,
+            }
+        );
+
+        // 2. Small 2D texture with 4 KiB alignment in guest `(sret, this)` order.
+        let mut small_tex = D3D12_RESOURCE_DESC::texture_2d(
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            64,
+            64,
+            D3D12_RESOURCE_FLAG_NONE,
+        );
+        small_tex.alignment = 0x1000;
+        let mut out2 = D3D12_RESOURCE_ALLOCATION_INFO::default();
+        let mut info1_small = [D3D12_RESOURCE_ALLOCATION_INFO1::default()];
+        let ret2 = unsafe {
+            f108(
+                std::ptr::from_mut(&mut out2).cast(),
+                dev_ptr,
+                0,
+                1,
+                std::ptr::from_ref(&small_tex),
+                info1_small.as_mut_ptr(),
+            )
+        };
+        assert_eq!(ret2, std::ptr::from_mut(&mut out2));
+        assert_eq!(out2.alignment, 0x1000);
+        assert_eq!(out2.size_in_bytes, 0x4000);
+        assert_eq!(
+            info1_small[0],
+            D3D12_RESOURCE_ALLOCATION_INFO1 {
+                offset: 0,
+                alignment: 0x1000,
+                size_in_bytes: 0x4000,
+            }
+        );
+
+        // 3. Large 2D texture with requested 0x1000 alignment falls back to 64 KiB.
+        let mut large_tex = D3D12_RESOURCE_DESC::texture_2d(
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            256,
+            256,
+            D3D12_RESOURCE_FLAG_NONE,
+        );
+        large_tex.alignment = 0x1000;
+        let mut out_large = D3D12_RESOURCE_ALLOCATION_INFO::default();
+        let ret_large = unsafe {
+            f108(
+                dev_ptr,
+                std::ptr::from_mut(&mut out_large).cast(),
+                0,
+                1,
+                std::ptr::from_ref(&large_tex),
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(ret_large, std::ptr::from_mut(&mut out_large));
+        assert_eq!(out_large.alignment, 0x10000);
+        assert_eq!(out_large.size_in_bytes, 0x40000);
+
+        // 4. Typeless textures (uncompressed & BC7) succeed without u64::MAX.
+        let mut typeless_rgba = D3D12_RESOURCE_DESC::texture_2d(
+            DXGI_FORMAT_R8G8B8A8_TYPELESS,
+            64,
+            64,
+            D3D12_RESOURCE_FLAG_NONE,
+        );
+        typeless_rgba.alignment = 0x1000;
+        let typeless_bc7 = D3D12_RESOURCE_DESC::texture_2d(
+            DXGI_FORMAT_BC7_TYPELESS,
+            256,
+            256,
+            D3D12_RESOURCE_FLAG_NONE,
+        );
+        let mut out_t = D3D12_RESOURCE_ALLOCATION_INFO::default();
+        let mut info1_t = [D3D12_RESOURCE_ALLOCATION_INFO1::default(); 2];
+        let descs_t = [typeless_rgba, typeless_bc7];
+        let ret_t = unsafe {
+            f108(
+                dev_ptr,
+                std::ptr::from_mut(&mut out_t).cast(),
+                0,
+                descs_t.len() as u32,
+                descs_t.as_ptr(),
+                info1_t.as_mut_ptr(),
+            )
+        };
+        assert_eq!(ret_t, std::ptr::from_mut(&mut out_t));
+        assert_ne!(out_t.size_in_bytes, u64::MAX);
+        assert_eq!(
+            info1_t[0],
+            D3D12_RESOURCE_ALLOCATION_INFO1 {
+                offset: 0,
+                alignment: 0x1000,
+                size_in_bytes: 0x4000,
+            }
+        );
+        assert_eq!(
+            info1_t[1],
+            D3D12_RESOURCE_ALLOCATION_INFO1 {
+                offset: 0x10000,
+                alignment: 0x10000,
+                size_in_bytes: 0x10000,
+            }
+        );
+        assert_eq!(out_t.size_in_bytes, 0x20000);
+        assert_eq!(out_t.alignment, 0x10000);
+
+        // 5. Full mip chain (mip_levels = 0) and 3D texture.
+        let mut mip_tex = D3D12_RESOURCE_DESC::texture_2d(
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            128,
+            128,
+            D3D12_RESOURCE_FLAG_NONE,
+        );
+        mip_tex.mip_levels = 0;
+        let mut tex_3d = D3D12_RESOURCE_DESC::texture_2d(
+            DXGI_FORMAT_R8G8B8A8_TYPELESS,
+            32,
+            32,
+            D3D12_RESOURCE_FLAG_NONE,
+        );
+        tex_3d.dimension = D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+        tex_3d.depth_or_array_size = 8;
+        tex_3d.mip_levels = 0;
+        let mut out_m = D3D12_RESOURCE_ALLOCATION_INFO::default();
+        let mut info1_m = [D3D12_RESOURCE_ALLOCATION_INFO1::default(); 2];
+        let descs_m = [mip_tex, tex_3d];
+        let ret_m = unsafe {
+            f108(
+                dev_ptr,
+                std::ptr::from_mut(&mut out_m).cast(),
+                0,
+                2,
+                descs_m.as_ptr(),
+                info1_m.as_mut_ptr(),
+            )
+        };
+        assert_eq!(ret_m, std::ptr::from_mut(&mut out_m));
+        assert_eq!(info1_m[0].offset, 0);
+        assert_eq!(info1_m[0].size_in_bytes, 0x20000);
+        assert_eq!(info1_m[1].offset, 0x20000);
+        assert_eq!(info1_m[1].size_in_bytes, 0x10000);
+        assert_eq!(out_m.size_in_bytes, 0x30000);
+        assert_eq!(out_m.alignment, 0x10000);
+
+        // 6. MSAA texture ignores 0x1000 small-resource alignment.
+        let mut msaa_tex = D3D12_RESOURCE_DESC::texture_2d(
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            32,
+            32,
+            D3D12_RESOURCE_FLAG_NONE,
+        );
+        msaa_tex.alignment = 0x1000;
+        msaa_tex.sample_desc.count = 4;
+        let mut out_msaa = D3D12_RESOURCE_ALLOCATION_INFO::default();
+        let ret_msaa = unsafe {
+            f108(
+                dev_ptr,
+                std::ptr::from_mut(&mut out_msaa).cast(),
+                0,
+                1,
+                std::ptr::from_ref(&msaa_tex),
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(ret_msaa, std::ptr::from_mut(&mut out_msaa));
+        assert_eq!(out_msaa.alignment, 0x10000);
+        assert_eq!(out_msaa.size_in_bytes, 0x10000);
+    });
+}
+
+#[test]
+fn xbox_slot108_validates_invalid_args_and_preserves_windows_origin() {
+    let xbox_f108 = with_xbox_device(|dev_ptr| {
+        let f108 = slot_fn!(dev_ptr, 108, XboxDeviceSretAllocInfo1Fn);
+        let buf = D3D12_RESOURCE_DESC::buffer(0x1000, D3D12_RESOURCE_FLAG_NONE);
+
+        // Null sret -> null.
+        assert!(
+            unsafe {
+                f108(
+                    dev_ptr,
+                    std::ptr::null_mut(),
+                    0,
+                    1,
+                    std::ptr::from_ref(&buf),
+                    std::ptr::null_mut(),
+                )
+            }
+            .is_null()
+        );
+
+        // Misaligned sret -> null.
+        assert!(
+            unsafe {
+                f108(
+                    dev_ptr,
+                    0x1001usize as *mut c_void,
+                    0,
+                    1,
+                    std::ptr::from_ref(&buf),
+                    std::ptr::null_mut(),
+                )
+            }
+            .is_null()
+        );
+
+        // Both arguments registered device -> refused, returns null.
+        assert!(
+            unsafe {
+                f108(
+                    dev_ptr,
+                    dev_ptr,
+                    0,
+                    1,
+                    std::ptr::from_ref(&buf),
+                    std::ptr::null_mut(),
+                )
+            }
+            .is_null()
+        );
+
+        // num_resource_descs == 0 -> { 0, 0 }.
+        let mut out = D3D12_RESOURCE_ALLOCATION_INFO {
+            size_in_bytes: 7,
+            alignment: 7,
+        };
+        assert_eq!(
+            unsafe {
+                f108(
+                    dev_ptr,
+                    std::ptr::from_mut(&mut out).cast(),
+                    0,
+                    0,
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                )
+            },
+            std::ptr::from_mut(&mut out)
+        );
+        assert_eq!(
+            out,
+            D3D12_RESOURCE_ALLOCATION_INFO {
+                size_in_bytes: 0,
+                alignment: 0,
+            }
+        );
+
+        // Null p_resource_descs with count > 0 -> { u64::MAX, 0 }.
+        assert_eq!(
+            unsafe {
+                f108(
+                    dev_ptr,
+                    std::ptr::from_mut(&mut out).cast(),
+                    0,
+                    1,
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                )
+            },
+            std::ptr::from_mut(&mut out)
+        );
+        assert_eq!(out.size_in_bytes, u64::MAX);
+        assert_eq!(out.alignment, 0);
+
+        // Misaligned p_resource_allocation_info1 -> { u64::MAX, 0 }.
+        assert_eq!(
+            unsafe {
+                f108(
+                    dev_ptr,
+                    std::ptr::from_mut(&mut out).cast(),
+                    0,
+                    1,
+                    std::ptr::from_ref(&buf),
+                    0x2001usize as *mut D3D12_RESOURCE_ALLOCATION_INFO1,
+                )
+            },
+            std::ptr::from_mut(&mut out)
+        );
+        assert_eq!(out.size_in_bytes, u64::MAX);
+        assert_eq!(out.alignment, 0);
+
+        // Invalid dimension = 0, width = 0, texture format = 0, alignment = u64::MAX.
+        let mut bad_dim = buf;
+        bad_dim.dimension = 0;
+        let mut bad_width = buf;
+        bad_width.width = 0;
+        let bad_fmt =
+            D3D12_RESOURCE_DESC::texture_2d(DXGI_FORMAT_UNKNOWN, 16, 16, D3D12_RESOURCE_FLAG_NONE);
+        let mut bad_align = buf;
+        bad_align.alignment = u64::MAX;
+        for bad in [bad_dim, bad_width, bad_fmt, bad_align] {
+            out = D3D12_RESOURCE_ALLOCATION_INFO::default();
+            let ret = unsafe {
+                f108(
+                    dev_ptr,
+                    std::ptr::from_mut(&mut out).cast(),
+                    0,
+                    1,
+                    std::ptr::from_ref(&bad),
+                    std::ptr::null_mut(),
+                )
+            };
+            assert_eq!(ret, std::ptr::from_mut(&mut out));
+            assert_eq!(out.size_in_bytes, u64::MAX);
+            assert_eq!(out.alignment, 0);
+        }
+
+        // Unregistered `this` in guest `(sret, this)` order -> writes `{ u64::MAX, 0 }` to `sret`.
+        out = D3D12_RESOURCE_ALLOCATION_INFO::default();
+        let ret = unsafe {
+            f108(
+                std::ptr::from_mut(&mut out).cast(),
+                0xDEAD_BEEFusize as *mut c_void,
+                0,
+                1,
+                std::ptr::from_ref(&buf),
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(ret, std::ptr::from_mut(&mut out));
+        assert_eq!(out.size_in_bytes, u64::MAX);
+        assert_eq!(out.alignment, 0);
+
+        // When neither pointer is a registered device and `arg1` is misaligned, returns null
+        // without dereferencing either pointer.
+        assert!(
+            unsafe {
+                f108(
+                    0xDEAD_BEEFusize as *mut c_void,
+                    std::ptr::from_mut(&mut out).cast(),
+                    0,
+                    1,
+                    std::ptr::from_ref(&buf),
+                    std::ptr::null_mut(),
+                )
+            }
+            .is_null()
+        );
+
+        f108
+    });
+
+    // Windows-origin device slot 108 remains E_NOTIMPL stub and Xbox thunk rejects it.
+    with_windows_device(|win_dev| {
+        let win_slot108 = slot_fn!(win_dev, 108, XboxDeviceExtensionFn);
+        assert_ne!(win_slot108 as usize, xbox_f108 as usize);
+        assert_eq!(
+            unsafe { win_slot108(win_dev, 0x1000, 0x2000, 0x3000, 0, 0, 0, 0, 0, 0, 0) },
+            E_NOTIMPL
+        );
+
+        let buf = D3D12_RESOURCE_DESC::buffer(0x1000, D3D12_RESOURCE_FLAG_NONE);
+        let mut out = D3D12_RESOURCE_ALLOCATION_INFO::default();
+        let ret = unsafe {
+            xbox_f108(
+                win_dev,
+                std::ptr::from_mut(&mut out).cast(),
+                0,
+                1,
+                std::ptr::from_ref(&buf),
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(ret, std::ptr::from_mut(&mut out));
+        assert_eq!(out.size_in_bytes, u64::MAX);
+        assert_eq!(out.alignment, 0);
+    });
+}
+
+#[test]
+fn xbox_slot108_trace_formatter_matches_contract() {
+    let this = 0x1000usize as *mut c_void;
+    let line = format_xbox_get_resource_allocation_info1_trace(this, 2, 0x20000, 0x10000, true);
+    assert_eq!(
+        line,
+        "[nyxia-d3d12] GetResourceAllocationInfo1(slot=108, this=0x1000, count=2, info1=present) -> size=0x20000, align=0x10000"
+    );
+    let line_null =
+        format_xbox_get_resource_allocation_info1_trace(std::ptr::null_mut(), 0, 0, 0, false);
+    assert_eq!(
+        line_null,
+        "[nyxia-d3d12] GetResourceAllocationInfo1(slot=108, this=0x0, count=0, info1=null) -> size=0x0, align=0x0"
+    );
 }
