@@ -1991,6 +1991,10 @@ fn gpu_handles_and_root_descriptor_table_validation() {
         (vt.set_graphics_root_signature)(list, rs);
         (vt.set_graphics_root_descriptor_table)(list, 0, gpu_at(srv_gpu, 1));
     }
+    assert!(host.table_calls().is_empty());
+    unsafe {
+        (vt.draw_instanced)(list, 1, 1, 0, 0);
+    }
     let calls = host.table_calls();
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0].0, 0);
@@ -2131,6 +2135,10 @@ fn root_table_heap_type_parameter_and_replay_validation() {
         (vt.set_graphics_root_signature)(list, rs);
         (vt.set_graphics_root_descriptor_table)(list, 0, gpu_at(srv_gpu, 1));
     }
+    assert!(host.table_calls().is_empty());
+    unsafe {
+        (vt.draw_instanced)(list, 1, 1, 0, 0);
+    }
     let expected = vec![(0u32, vec![DescriptorRange::new(srv_host, 1, 2)])];
     let calls = host.table_calls();
     assert_eq!(calls, expected);
@@ -2219,6 +2227,10 @@ fn sampler_table_and_mixed_range_validation() {
     assert!(host.table_calls().is_empty());
     unsafe {
         (vt.set_graphics_root_descriptor_table)(list, 0, gpu_at(sampler_gpu, 1));
+    }
+    assert!(host.table_calls().is_empty());
+    unsafe {
+        (vt.draw_instanced)(list, 1, 1, 0, 0);
     }
     let expected = vec![(0u32, vec![DescriptorRange::new(sampler_host, 1, 2)])];
     let calls = host.table_calls();
@@ -3930,11 +3942,15 @@ fn root_constant_invalid_inputs_are_whole_call_noops_preserving_state() {
     let misaligned = unsafe { (aligned_words.as_ptr() as *const u8).add(1) as *const c_void };
     assert_ne!((misaligned as usize) % align_of::<u32>(), 0);
 
-    // Valid partial graphics write (offset 1, 2 words in a 4-dword parameter) sends the full
-    // metadata-sized block.
+    // Valid partial graphics write (offset 1, 2 words in a 4-dword parameter) stages the full
+    // metadata-sized block and flushes on draw.
     unsafe {
         (vt.set_graphics_root_signature)(list, rs);
         (vt.set_graphics_root_32bit_constants)(list, 0, 2, values.as_ptr() as *const c_void, 1);
+    }
+    assert!(host.root_constants_calls().is_empty());
+    unsafe {
+        (vt.draw_instanced)(list, 1, 1, 0, 0);
     }
     let graphics_block = vec![0u32, values[0], values[1], 0u32];
     let graphics_valid = vec![(0u32, graphics_block.clone())];
@@ -4070,9 +4086,10 @@ fn root_constant_invalid_inputs_are_whole_call_noops_preserving_state() {
     assert_eq!(after_draw[1], (0u32, compute_block));
     assert_eq!(after_draw[2], graphics_valid[0]);
 
-    // A valid later partial write preserves earlier dwords and still sends the full block.
+    // A valid later partial write preserves earlier dwords and flushes the full block on draw.
     unsafe {
         (vt.set_graphics_root_32bit_constant)(list, 0, 0x5A5A_5A5A, 3);
+        (vt.draw_instanced)(list, 1, 1, 0, 0);
     }
     let final_calls = host.root_constants_calls();
     assert_eq!(final_calls.len(), 4);
@@ -4099,6 +4116,10 @@ fn root_constant_setter_rejects_out_of_range_without_host_call() {
         (vt.set_graphics_root_signature)(list, rs);
         (vt.set_graphics_root_32bit_constants)(list, 0, 2, values.as_ptr() as *const c_void, 0);
     }
+    assert!(host.root_constants_calls().is_empty());
+    unsafe {
+        (vt.draw_instanced)(list, 1, 1, 0, 0);
+    }
     let calls = host.root_constants_calls();
     assert_eq!(calls, vec![(0, vec![0x1111_1111, 0x2222_2222])]);
     unsafe {
@@ -4108,6 +4129,7 @@ fn root_constant_setter_rejects_out_of_range_without_host_call() {
     assert_eq!(host.root_constants_calls(), calls);
     unsafe {
         (vt.set_graphics_root_32bit_constant)(list, 0, 0x3333_3333, 1);
+        (vt.draw_instanced)(list, 1, 1, 0, 0);
     }
     let calls = host.root_constants_calls();
     assert_eq!(calls.len(), 2);
@@ -4503,8 +4525,16 @@ fn root_descriptor_invalid_inputs_are_whole_call_noops_preserving_state() {
         (vt.set_graphics_root_shader_resource_view)(list, 3, 0x2000_0000);
         (vt.set_graphics_root_unordered_access_view)(list, 4, buf_va + 64);
     }
-    let graphics_valid = vec![registered, fallback, remaining];
-    assert_eq!(host.root_descriptor_calls(), graphics_valid);
+    assert!(host.root_descriptor_calls().is_empty());
+    unsafe {
+        (vt.draw_instanced)(list, 1, 1, 0, 0);
+    }
+    let mut graphics_expected = vec![registered, fallback, remaining];
+    graphics_expected.sort_by_key(|descriptor| descriptor.parameter);
+    let graphics_valid = host.root_descriptor_calls();
+    let mut graphics_sorted = graphics_valid.clone();
+    graphics_sorted.sort_by_key(|descriptor| descriptor.parameter);
+    assert_eq!(graphics_sorted, graphics_expected);
 
     // Invalid graphics calls on the active Graphics segment: Constants/Table parameters,
     // missing/out-of-range indices, and every cross-kind descriptor setter combination.
@@ -4588,7 +4618,7 @@ fn root_descriptor_invalid_inputs_are_whole_call_noops_preserving_state() {
     assert_eq!(after_second_dispatch[7], compute_expected);
 
     // A fresh list with valid and invalid root-descriptor calls records no host error, so Close
-    // still returns S_OK.
+    // still returns S_OK (and the staged root descriptors remain unflushed until draw/dispatch).
     let (allocator2, list2) = create_command_list(&dev);
     let vt2 = cmdlist_vtbl(list2);
     let calls_before_clean = host.root_descriptor_calls().len();
@@ -4600,12 +4630,28 @@ fn root_descriptor_invalid_inputs_are_whole_call_noops_preserving_state() {
         (vt2.set_graphics_root_constant_buffer_view)(list2, 99, 0xDEAD_0022);
         (vt2.set_graphics_root_shader_resource_view)(list2, 0, 0xDEAD_0023);
     }
+    assert_eq!(host.root_descriptor_calls().len(), calls_before_clean);
+    assert_eq!(unsafe { (vt2.close)(list2) }, S_OK);
+
+    // Flushing a fresh list via draw emits only the single valid staged descriptor.
+    let (allocator3, list3) = create_command_list(&dev);
+    let vt3 = cmdlist_vtbl(list3);
+    unsafe {
+        (vt3.set_graphics_root_signature)(list3, rs);
+        (vt3.set_graphics_root_constant_buffer_view)(list3, 2, buf_va);
+        (vt3.set_graphics_root_shader_resource_view)(list3, 1, 0xDEAD_0020);
+        (vt3.set_graphics_root_unordered_access_view)(list3, 3, 0xDEAD_0021);
+        (vt3.set_graphics_root_constant_buffer_view)(list3, 99, 0xDEAD_0022);
+        (vt3.set_graphics_root_shader_resource_view)(list3, 0, 0xDEAD_0023);
+        (vt3.draw_instanced)(list3, 1, 1, 0, 0);
+    }
     let after_clean = host.root_descriptor_calls();
     assert_eq!(after_clean.len(), calls_before_clean + 1);
     assert_eq!(after_clean[calls_before_clean], registered);
-    assert_eq!(unsafe { (vt2.close)(list2) }, S_OK);
 
-    for ptr in [list2, allocator2, list, allocator, buf, rs] {
+    for ptr in [
+        list3, allocator3, list2, allocator2, list, allocator, buf, rs,
+    ] {
         assert_eq!(unsafe { com_release(ptr) }, 0);
     }
 }
@@ -6789,6 +6835,10 @@ mod windows_placed_tests {
         unsafe {
             (vt.set_graphics_root_signature)(list, rs);
             (vt.set_graphics_root_descriptor_table)(list, 0, gpu_at(srv_gpu, 1));
+        }
+        assert!(host.table_calls().is_empty());
+        unsafe {
+            (vt.draw_instanced)(list, 1, 1, 0, 0);
         }
         let calls = host.table_calls();
         assert_eq!(calls.len(), 1);

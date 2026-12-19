@@ -3202,3 +3202,749 @@ fn xbox_and_desktop_devices_route_command_list_slots_end_to_end() {
     release(rtv_heap);
     release(dev_ptr);
 }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum LazyRootEvent {
+    BindGfx(GraphicsPipelineId),
+    BindCs(ComputePipelineId),
+    Constants {
+        gfx: Option<GraphicsPipelineId>,
+        cs: Option<ComputePipelineId>,
+        param: u32,
+        words: Vec<u32>,
+    },
+    Descriptor {
+        gfx: Option<GraphicsPipelineId>,
+        cs: Option<ComputePipelineId>,
+        param: u32,
+        address: u64,
+    },
+    Table {
+        gfx: Option<GraphicsPipelineId>,
+        cs: Option<ComputePipelineId>,
+        param: u32,
+        first_slot: u32,
+    },
+    Draw,
+    DrawIndexed,
+    Dispatch,
+}
+
+/// Strict mock host that rejects root bindings against a missing or mismatched pipeline,
+/// mirroring Gantry's `InvalidArgument("root parameter kind mismatch")` behavior.
+struct StrictLazyRootHost {
+    inner: MockHost,
+    state: std::sync::Mutex<StrictLazyRootState>,
+    gfx_pipe_a: std::sync::atomic::AtomicU64,
+    gfx_pipe_b: std::sync::atomic::AtomicU64,
+    cs_pipe: std::sync::atomic::AtomicU64,
+    next_gfx_pipe: std::sync::atomic::AtomicU64,
+    next_cs_pipe: std::sync::atomic::AtomicU64,
+    next_rs: std::sync::atomic::AtomicU64,
+}
+
+#[derive(Default)]
+struct StrictLazyRootState {
+    bound_gfx: Option<GraphicsPipelineId>,
+    bound_cs: Option<ComputePipelineId>,
+    events: Vec<LazyRootEvent>,
+}
+
+impl StrictLazyRootHost {
+    fn new() -> Self {
+        Self {
+            inner: MockHost::new(),
+            state: std::sync::Mutex::new(StrictLazyRootState::default()),
+            gfx_pipe_a: std::sync::atomic::AtomicU64::new(0),
+            gfx_pipe_b: std::sync::atomic::AtomicU64::new(0),
+            cs_pipe: std::sync::atomic::AtomicU64::new(0),
+            next_gfx_pipe: std::sync::atomic::AtomicU64::new(100),
+            next_cs_pipe: std::sync::atomic::AtomicU64::new(200),
+            next_rs: std::sync::atomic::AtomicU64::new(10),
+        }
+    }
+
+    fn alloc_rs_id(&self) -> RootSignatureId {
+        let idx = self.next_rs.fetch_add(1, Ordering::Relaxed) as u32;
+        RootSignatureId::new(idx, 1)
+    }
+
+    fn alloc_gfx_pipe_id(&self) -> GraphicsPipelineId {
+        let idx = self.next_gfx_pipe.fetch_add(1, Ordering::Relaxed) as u32;
+        GraphicsPipelineId::new(idx, 1)
+    }
+
+    fn alloc_cs_pipe_id(&self) -> ComputePipelineId {
+        let idx = self.next_cs_pipe.fetch_add(1, Ordering::Relaxed) as u32;
+        ComputePipelineId::new(idx, 1)
+    }
+
+    fn register_gfx_expect(&self, id: GraphicsPipelineId, is_a: bool) {
+        if is_a {
+            self.gfx_pipe_a
+                .store(u64::from(id.index()), Ordering::Release);
+        } else {
+            self.gfx_pipe_b
+                .store(u64::from(id.index()), Ordering::Release);
+        }
+    }
+
+    fn register_cs_expect(&self, id: ComputePipelineId) {
+        self.cs_pipe.store(u64::from(id.index()), Ordering::Release);
+    }
+
+    fn take_events(&self) -> Vec<LazyRootEvent> {
+        std::mem::take(&mut self.state.lock().unwrap().events)
+    }
+
+    fn events_len(&self) -> usize {
+        self.state.lock().unwrap().events.len()
+    }
+}
+
+impl HostGpu for StrictLazyRootHost {
+    fn adapter_info(&self) -> &AdapterInfo {
+        self.inner.adapter_info()
+    }
+    fn features(&self) -> &Features {
+        self.inner.features()
+    }
+    fn device_info(&self) -> DeviceInfo {
+        self.inner.device_info()
+    }
+    fn create_buffer(&self, desc: &BufferDesc) -> GpuResult<BufferId> {
+        self.inner.create_buffer(desc)
+    }
+    fn destroy_buffer(&self, buffer: BufferId) {
+        self.inner.destroy_buffer(buffer);
+    }
+    fn buffer_desc(&self, buffer: BufferId) -> GpuResult<BufferDesc> {
+        self.inner.buffer_desc(buffer)
+    }
+    fn buffer_address(&self, buffer: BufferId) -> GpuResult<GpuAddress> {
+        self.inner.buffer_address(buffer)
+    }
+    fn map_buffer(&self, buffer: BufferId, offset: u64, size: u64) -> GpuResult<MappedRange<'_>> {
+        self.inner.map_buffer(buffer, offset, size)
+    }
+    fn unmap_buffer(&self, range: MappedRange<'_>) {
+        self.inner.unmap_buffer(range);
+    }
+    fn create_texture(&self, desc: &TextureDesc) -> GpuResult<TextureId> {
+        self.inner.create_texture(desc)
+    }
+    fn destroy_texture(&self, texture: TextureId) {
+        self.inner.destroy_texture(texture);
+    }
+    fn texture_desc(&self, texture: TextureId) -> GpuResult<TextureDesc> {
+        self.inner.texture_desc(texture)
+    }
+    fn create_texture_view(&self, desc: &TextureViewDesc) -> GpuResult<TextureViewId> {
+        self.inner.create_texture_view(desc)
+    }
+    fn destroy_texture_view(&self, view: TextureViewId) {
+        self.inner.destroy_texture_view(view);
+    }
+    fn create_descriptor_heap(&self, desc: &DescriptorHeapDesc) -> GpuResult<DescriptorHeapId> {
+        self.inner.create_descriptor_heap(desc)
+    }
+    fn destroy_descriptor_heap(&self, heap: DescriptorHeapId) {
+        self.inner.destroy_descriptor_heap(heap);
+    }
+    fn write_descriptors(
+        &self,
+        heap: DescriptorHeapId,
+        first_slot: u32,
+        descriptors: &[Descriptor],
+    ) -> GpuResult<()> {
+        self.inner.write_descriptors(heap, first_slot, descriptors)
+    }
+    fn descriptors_written(&self, range: DescriptorRange) {
+        self.inner.descriptors_written(range);
+    }
+    fn copy_descriptors(&self, copies: &[DescriptorCopy]) -> GpuResult<()> {
+        self.inner.copy_descriptors(copies)
+    }
+    fn create_root_signature(&self, desc: &RootSignatureDesc<'_>) -> GpuResult<RootSignatureId> {
+        self.inner.create_root_signature(desc)
+    }
+    fn destroy_root_signature(&self, signature: RootSignatureId) {
+        self.inner.destroy_root_signature(signature);
+    }
+    fn create_graphics_pipeline(
+        &self,
+        _desc: &GraphicsPipelineDesc<'_>,
+    ) -> GpuResult<GraphicsPipelineId> {
+        Ok(self.alloc_gfx_pipe_id())
+    }
+    fn destroy_graphics_pipeline(&self, _pipeline: GraphicsPipelineId) {}
+    fn create_compute_pipeline(
+        &self,
+        _desc: &ComputePipelineDesc<'_>,
+    ) -> GpuResult<ComputePipelineId> {
+        Ok(self.alloc_cs_pipe_id())
+    }
+    fn destroy_compute_pipeline(&self, _pipeline: ComputePipelineId) {}
+    fn create_command_list(&self, kind: CommandListKind) -> GpuResult<CommandListId> {
+        self.inner.create_command_list(kind)
+    }
+    fn destroy_command_list(&self, list: CommandListId) {
+        self.inner.destroy_command_list(list);
+    }
+    fn reset_command_list(&self, list: CommandListId) -> GpuResult<()> {
+        self.inner.reset_command_list(list)
+    }
+    fn begin_command_list(&self, list: CommandListId) -> GpuResult<()> {
+        self.inner.begin_command_list(list)
+    }
+    fn end_command_list(&self, list: CommandListId) -> GpuResult<()> {
+        self.inner.end_command_list(list)
+    }
+    fn barriers(&self, list: CommandListId, barriers: &[Barrier]) -> GpuResult<()> {
+        self.inner.barriers(list, barriers)
+    }
+    fn copy_buffer(&self, list: CommandListId, copy: &BufferCopy) -> GpuResult<()> {
+        self.inner.copy_buffer(list, copy)
+    }
+    fn copy_texture(&self, list: CommandListId, copy: &TextureCopy) -> GpuResult<()> {
+        self.inner.copy_texture(list, copy)
+    }
+    fn copy_buffer_to_texture(
+        &self,
+        list: CommandListId,
+        copy: &BufferTextureCopy,
+    ) -> GpuResult<()> {
+        self.inner.copy_buffer_to_texture(list, copy)
+    }
+    fn copy_texture_to_buffer(
+        &self,
+        list: CommandListId,
+        copy: &BufferTextureCopy,
+    ) -> GpuResult<()> {
+        self.inner.copy_texture_to_buffer(list, copy)
+    }
+    fn clear_render_target(
+        &self,
+        list: CommandListId,
+        view: TextureViewId,
+        color: [f32; 4],
+    ) -> GpuResult<()> {
+        self.inner.clear_render_target(list, view, color)
+    }
+    fn clear_depth_stencil(
+        &self,
+        list: CommandListId,
+        view: TextureViewId,
+        depth: f32,
+        stencil: u8,
+    ) -> GpuResult<()> {
+        self.inner.clear_depth_stencil(list, view, depth, stencil)
+    }
+    fn begin_render_pass(&self, list: CommandListId, desc: &RenderPassDesc<'_>) -> GpuResult<()> {
+        self.inner.begin_render_pass(list, desc)
+    }
+    fn end_render_pass(&self, list: CommandListId) -> GpuResult<()> {
+        self.inner.end_render_pass(list)
+    }
+    fn set_viewports(&self, list: CommandListId, viewports: &[Viewport]) -> GpuResult<()> {
+        self.inner.set_viewports(list, viewports)
+    }
+    fn set_scissors(&self, list: CommandListId, scissors: &[ScissorRect]) -> GpuResult<()> {
+        self.inner.set_scissors(list, scissors)
+    }
+    fn bind_graphics_pipeline(
+        &self,
+        _list: CommandListId,
+        pipeline: GraphicsPipelineId,
+    ) -> GpuResult<()> {
+        let mut st = self.state.lock().unwrap();
+        st.bound_gfx = Some(pipeline);
+        st.events.push(LazyRootEvent::BindGfx(pipeline));
+        Ok(())
+    }
+    fn bind_compute_pipeline(
+        &self,
+        _list: CommandListId,
+        pipeline: ComputePipelineId,
+    ) -> GpuResult<()> {
+        let mut st = self.state.lock().unwrap();
+        st.bound_cs = Some(pipeline);
+        st.events.push(LazyRootEvent::BindCs(pipeline));
+        Ok(())
+    }
+    fn set_descriptor_heaps(
+        &self,
+        list: CommandListId,
+        heaps: &[DescriptorHeapId],
+    ) -> GpuResult<()> {
+        self.inner.set_descriptor_heaps(list, heaps)
+    }
+    fn set_root_constants(
+        &self,
+        _list: CommandListId,
+        constants: RootConstants<'_>,
+    ) -> GpuResult<()> {
+        let mut st = self.state.lock().unwrap();
+        let pipe_a = self.gfx_pipe_a.load(Ordering::Acquire);
+        let cs_pipe = self.cs_pipe.load(Ordering::Acquire);
+        let gfx_ok = st.bound_gfx.is_some_and(|p| u64::from(p.index()) == pipe_a);
+        let cs_ok = st.bound_cs.is_some_and(|p| u64::from(p.index()) == cs_pipe);
+        if !gfx_ok && !cs_ok {
+            return Err(GpuError::InvalidArgument("root parameter kind mismatch"));
+        }
+        let gfx = st.bound_gfx;
+        let cs = st.bound_cs;
+        st.events.push(LazyRootEvent::Constants {
+            gfx,
+            cs,
+            param: constants.parameter,
+            words: constants.data.to_vec(),
+        });
+        Ok(())
+    }
+    fn set_root_descriptor(
+        &self,
+        _list: CommandListId,
+        descriptor: RootDescriptor,
+    ) -> GpuResult<()> {
+        let mut st = self.state.lock().unwrap();
+        let cs_pipe = self.cs_pipe.load(Ordering::Acquire);
+        if !st.bound_cs.is_some_and(|p| u64::from(p.index()) == cs_pipe) {
+            return Err(GpuError::InvalidArgument("root parameter kind mismatch"));
+        }
+        let gfx = st.bound_gfx;
+        let cs = st.bound_cs;
+        st.events.push(LazyRootEvent::Descriptor {
+            gfx,
+            cs,
+            param: descriptor.parameter,
+            address: descriptor.address,
+        });
+        Ok(())
+    }
+    fn set_descriptor_table(
+        &self,
+        _list: CommandListId,
+        table: DescriptorTable<'_>,
+    ) -> GpuResult<()> {
+        let mut st = self.state.lock().unwrap();
+        let pipe_b = self.gfx_pipe_b.load(Ordering::Acquire);
+        if !st.bound_gfx.is_some_and(|p| u64::from(p.index()) == pipe_b) {
+            return Err(GpuError::InvalidArgument("root parameter kind mismatch"));
+        }
+        let gfx = st.bound_gfx;
+        let cs = st.bound_cs;
+        let first_slot = table.ranges.first().map(|r| r.first).unwrap_or(u32::MAX);
+        st.events.push(LazyRootEvent::Table {
+            gfx,
+            cs,
+            param: table.parameter,
+            first_slot,
+        });
+        Ok(())
+    }
+    fn set_vertex_buffers(
+        &self,
+        list: CommandListId,
+        first_slot: u32,
+        views: &[VertexBufferView],
+    ) -> GpuResult<()> {
+        self.inner.set_vertex_buffers(list, first_slot, views)
+    }
+    fn set_index_buffer(&self, list: CommandListId, view: IndexBufferView) -> GpuResult<()> {
+        self.inner.set_index_buffer(list, view)
+    }
+    fn draw(&self, _list: CommandListId, _args: DrawArgs) -> GpuResult<()> {
+        self.state.lock().unwrap().events.push(LazyRootEvent::Draw);
+        Ok(())
+    }
+    fn draw_indexed(&self, _list: CommandListId, _args: DrawIndexedArgs) -> GpuResult<()> {
+        self.state
+            .lock()
+            .unwrap()
+            .events
+            .push(LazyRootEvent::DrawIndexed);
+        Ok(())
+    }
+    fn dispatch(&self, _list: CommandListId, _args: DispatchArgs) -> GpuResult<()> {
+        self.state
+            .lock()
+            .unwrap()
+            .events
+            .push(LazyRootEvent::Dispatch);
+        Ok(())
+    }
+    fn create_fence(&self, initial_value: u64) -> GpuResult<FenceId> {
+        self.inner.create_fence(initial_value)
+    }
+    fn destroy_fence(&self, fence: FenceId) {
+        self.inner.destroy_fence(fence);
+    }
+    fn fence_value(&self, fence: FenceId) -> GpuResult<u64> {
+        self.inner.fence_value(fence)
+    }
+    fn submit(&self, desc: &SubmitDesc<'_>) -> GpuResult<()> {
+        self.inner.submit(desc)
+    }
+    fn wait_fence(&self, fence: FenceId, value: u64, timeout_ns: Option<u64>) -> GpuResult<()> {
+        self.inner.wait_fence(fence, value, timeout_ns)
+    }
+    fn wait_idle(&self) -> GpuResult<()> {
+        self.inner.wait_idle()
+    }
+    fn create_swapchain(&self, desc: &SwapchainDesc) -> GpuResult<SwapchainId> {
+        self.inner.create_swapchain(desc)
+    }
+    fn destroy_swapchain(&self, swapchain: SwapchainId) {
+        self.inner.destroy_swapchain(swapchain);
+    }
+    fn swapchain_info(&self, swapchain: SwapchainId) -> GpuResult<SwapchainInfo> {
+        self.inner.swapchain_info(swapchain)
+    }
+    fn acquire_next_image(
+        &self,
+        swapchain: SwapchainId,
+        timeout_ns: Option<u64>,
+    ) -> GpuResult<AcquiredImage> {
+        self.inner.acquire_next_image(swapchain, timeout_ns)
+    }
+    fn present(&self, swapchain: SwapchainId, image: AcquiredImage) -> GpuResult<PresentResult> {
+        self.inner.present(swapchain, image)
+    }
+    fn resize_swapchain(
+        &self,
+        swapchain: SwapchainId,
+        width: u32,
+        height: u32,
+    ) -> GpuResult<SwapchainInfo> {
+        self.inner.resize_swapchain(swapchain, width, height)
+    }
+}
+
+fn make_test_gfx_pso(
+    host: Arc<StrictLazyRootHost>,
+    rs_id: RootSignatureId,
+    is_a: bool,
+) -> (
+    ComPtr<nyxia_d3d12::pipeline::ID3D12PipelineState>,
+    GraphicsPipelineId,
+) {
+    use gantry_host_api::pipeline::{DepthState, PrimitiveTopology, RasterState};
+    let pipe_id = host.alloc_gfx_pipe_id();
+    host.register_gfx_expect(pipe_id, is_a);
+    let mut variants = std::collections::HashMap::new();
+    variants.insert(PrimitiveTopology::TriangleList, pipe_id);
+    let tmpl = nyxia_d3d12::pipeline::GraphicsPipelineTemplate {
+        root_signature: rs_id,
+        vs_words: Arc::new(Vec::new()),
+        ps_words: Arc::new(Vec::new()),
+        vertices: Vec::new(),
+        render_targets: Vec::new(),
+        depth_format: None,
+        depth: DepthState::default(),
+        raster: RasterState::default(),
+        sample_count: 1,
+        base_topology: PrimitiveTopology::TriangleList,
+        variants: std::sync::Mutex::new(variants),
+    };
+    let host_dyn: Arc<dyn HostGpu> = host;
+    (
+        nyxia_d3d12::pipeline::new_graphics_pipeline(host_dyn, tmpl),
+        pipe_id,
+    )
+}
+
+#[test]
+fn lazy_root_flush_switches_graphics_root_signatures_before_pso_without_mismatch() {
+    use gantry_host_api::descriptor::DescriptorKind;
+    use gantry_host_api::pipeline::TableRange;
+    use nyxia_d3d12::heap::{DESCRIPTOR_HANDLE_INCREMENT, ID3D12DescriptorHeap};
+    use nyxia_d3d12::root_sig::{RootParamMeta, new_root_signature};
+    use nyxia_d3d12::types::{
+        D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+    };
+
+    let _telemetry_guard = TELEMETRY_LOCK.read().unwrap_or_else(|p| p.into_inner());
+    let host_impl = Arc::new(StrictLazyRootHost::new());
+    let host: Arc<dyn HostGpu> = host_impl.clone();
+    let dev = create_device(Arc::clone(&host));
+    let dev_vtbl = unsafe { &*dev.vtbl };
+
+    let desc_heap_desc = D3D12_DESCRIPTOR_HEAP_DESC {
+        ty: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        num_descriptors: 8,
+        flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+        node_mask: 0,
+    };
+    let mut heap_ptr: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            (dev_vtbl.create_descriptor_heap)(
+                dev.as_void_ptr(),
+                &desc_heap_desc,
+                &IID_ID3D12OBJECT,
+                &mut heap_ptr,
+            )
+        },
+        S_OK
+    );
+    let gpu_start = unsafe {
+        let h = heap_ptr.cast::<ID3D12DescriptorHeap>();
+        ((*(*h).vtbl).get_gpu_handle)(heap_ptr)
+    };
+    let tbl_gpu = D3D12_GPU_DESCRIPTOR_HANDLE {
+        ptr: gpu_start.ptr + 3 * DESCRIPTOR_HANDLE_INCREMENT as u64,
+    };
+
+    let rs_a_id = host_impl.alloc_rs_id();
+    let rs_b_id = host_impl.alloc_rs_id();
+    let rs_a = new_root_signature(
+        Arc::clone(&host),
+        rs_a_id,
+        vec![RootParamMeta::Constants {
+            shader_register: 0,
+            register_space: 0,
+            dword_count: 2,
+        }],
+        Vec::new(),
+    );
+    let rs_b = new_root_signature(
+        Arc::clone(&host),
+        rs_b_id,
+        vec![RootParamMeta::Table {
+            shader_register: 0,
+            register_space: 0,
+            ranges: vec![TableRange::new(DescriptorKind::ShaderResourceView, 2)],
+        }],
+        Vec::new(),
+    );
+    let (pso_a, pipe_a) = make_test_gfx_pso(Arc::clone(&host_impl), rs_a_id, true);
+    let (pso_b, pipe_b) = make_test_gfx_pso(Arc::clone(&host_impl), rs_b_id, false);
+
+    let mut cl_ptr: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            (dev_vtbl.create_command_list)(
+                dev.as_void_ptr(),
+                0,
+                D3D12_COMMAND_LIST_TYPE_DIRECT,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &IID_ID3D12GRAPHICS_COMMAND_LIST,
+                &mut cl_ptr,
+            )
+        },
+        S_OK
+    );
+    let cl = cl_ptr.cast::<ID3D12GraphicsCommandList>();
+    let v = unsafe { &*(*cl).vtbl };
+    let words: [u32; 2] = [0x1122_3344, 0x5566_7788];
+
+    unsafe {
+        (v.set_graphics_root_signature)(cl_ptr, rs_a.as_void_ptr());
+        (v.set_pipeline_state)(cl_ptr, pso_a.as_void_ptr());
+        (v.set_graphics_root_32bit_constants)(cl_ptr, 0, 2, words.as_ptr().cast(), 0);
+        // Must not flush eagerly before draw.
+        assert_eq!(
+            host_impl.take_events(),
+            vec![LazyRootEvent::BindGfx(pipe_a)]
+        );
+
+        (v.draw_instanced)(cl_ptr, 3, 1, 0, 0);
+        // Switch root signature and stage descriptor table BEFORE binding PSO_B.
+        (v.set_graphics_root_signature)(cl_ptr, rs_b.as_void_ptr());
+        (v.set_graphics_root_descriptor_table)(cl_ptr, 0, tbl_gpu);
+        // Still must not flush against still-bound pipe_a!
+        assert_eq!(
+            host_impl.take_events(),
+            vec![
+                LazyRootEvent::Constants {
+                    gfx: Some(pipe_a),
+                    cs: None,
+                    param: 0,
+                    words: words.to_vec(),
+                },
+                LazyRootEvent::Draw,
+            ]
+        );
+
+        (v.set_pipeline_state)(cl_ptr, pso_b.as_void_ptr());
+        assert_eq!(
+            host_impl.take_events(),
+            vec![LazyRootEvent::BindGfx(pipe_b)]
+        );
+
+        (v.draw_instanced)(cl_ptr, 3, 1, 0, 0);
+        assert_eq!(
+            host_impl.take_events(),
+            vec![
+                LazyRootEvent::Table {
+                    gfx: Some(pipe_b),
+                    cs: None,
+                    param: 0,
+                    first_slot: 3,
+                },
+                LazyRootEvent::Draw,
+            ]
+        );
+        assert_eq!((v.close)(cl_ptr), S_OK);
+    }
+    type ReleaseFn = unsafe extern "win64" fn(*mut c_void) -> u32;
+    let cl_vtbl = unsafe { *(cl_ptr as *const *const usize) };
+    let release_cl = slot_fn!(cl_vtbl, 2usize, ReleaseFn);
+    unsafe { release_cl(cl_ptr) };
+    let h_vtbl = unsafe { *(heap_ptr as *const *const usize) };
+    let release_h = slot_fn!(h_vtbl, 2usize, ReleaseFn);
+    unsafe { release_h(heap_ptr) };
+}
+
+#[test]
+fn lazy_root_flush_stages_graphics_constants_before_first_pso_and_draw_indexed() {
+    use nyxia_d3d12::root_sig::{RootParamMeta, new_root_signature};
+
+    let _telemetry_guard = TELEMETRY_LOCK.read().unwrap_or_else(|p| p.into_inner());
+    let host_impl = Arc::new(StrictLazyRootHost::new());
+    let host: Arc<dyn HostGpu> = host_impl.clone();
+    let rs_a_id = host_impl.alloc_rs_id();
+    let rs_a = new_root_signature(
+        Arc::clone(&host),
+        rs_a_id,
+        vec![RootParamMeta::Constants {
+            shader_register: 0,
+            register_space: 0,
+            dword_count: 2,
+        }],
+        Vec::new(),
+    );
+    let (pso_a, pipe_a) = make_test_gfx_pso(Arc::clone(&host_impl), rs_a_id, true);
+
+    let cl = new_command_list(
+        Arc::clone(&host),
+        Arc::new(DescriptorRegistry::default()),
+        Arc::new(BufferAddressRegistry::default()),
+        D3D12_COMMAND_LIST_TYPE_DIRECT,
+        std::ptr::null_mut(),
+    )
+    .expect("create command list");
+    let v = unsafe { &*cl.vtbl };
+    let words: [u32; 2] = [7, 9];
+
+    unsafe {
+        (v.set_graphics_root_signature)(cl.as_void_ptr(), rs_a.as_void_ptr());
+        (v.set_graphics_root_32bit_constants)(cl.as_void_ptr(), 0, 2, words.as_ptr().cast(), 0);
+        // Nothing flushed before PSO or draw.
+        assert_eq!(host_impl.events_len(), 0);
+
+        (v.set_pipeline_state)(cl.as_void_ptr(), pso_a.as_void_ptr());
+        assert_eq!(
+            host_impl.take_events(),
+            vec![LazyRootEvent::BindGfx(pipe_a)]
+        );
+
+        (v.draw_indexed_instanced)(cl.as_void_ptr(), 3, 1, 0, 0, 0);
+        assert_eq!(
+            host_impl.take_events(),
+            vec![
+                LazyRootEvent::Constants {
+                    gfx: Some(pipe_a),
+                    cs: None,
+                    param: 0,
+                    words: words.to_vec(),
+                },
+                LazyRootEvent::DrawIndexed,
+            ]
+        );
+        assert_eq!((v.close)(cl.as_void_ptr()), S_OK);
+    }
+}
+
+#[test]
+fn lazy_root_flush_stages_compute_roots_before_first_pso_and_dispatch() {
+    use gantry_host_api::resource::{BufferUsage, MemoryClass, ResourceState};
+    use nyxia_d3d12::pipeline::new_compute_pipeline;
+    use nyxia_d3d12::root_sig::{RootParamMeta, new_root_signature};
+
+    let _telemetry_guard = TELEMETRY_LOCK.read().unwrap_or_else(|p| p.into_inner());
+    let host_impl = Arc::new(StrictLazyRootHost::new());
+    let host: Arc<dyn HostGpu> = host_impl.clone();
+    let buf_addrs = Arc::new(BufferAddressRegistry::default());
+    let usage = BufferUsage {
+        constant: true,
+        ..BufferUsage::NONE
+    };
+    let buf = host
+        .create_buffer(&BufferDesc {
+            size: 256,
+            usage,
+            memory: MemoryClass::Upload,
+            initial_state: ResourceState::Common,
+        })
+        .expect("create buffer");
+    let va = host.buffer_address(buf).expect("buffer address");
+    buf_addrs.insert(va, 256, buf);
+
+    let rs_cs_id = host_impl.alloc_rs_id();
+    let rs_cs = new_root_signature(
+        Arc::clone(&host),
+        rs_cs_id,
+        vec![
+            RootParamMeta::Constants {
+                shader_register: 0,
+                register_space: 0,
+                dword_count: 1,
+            },
+            RootParamMeta::Cbv {
+                shader_register: 1,
+                register_space: 0,
+            },
+        ],
+        Vec::new(),
+    );
+    let cs_pipe = host_impl.alloc_cs_pipe_id();
+    host_impl.register_cs_expect(cs_pipe);
+    let pso_cs = new_compute_pipeline(Arc::clone(&host), cs_pipe);
+
+    let cl = new_command_list(
+        Arc::clone(&host),
+        Arc::new(DescriptorRegistry::default()),
+        buf_addrs,
+        D3D12_COMMAND_LIST_TYPE_COMPUTE,
+        std::ptr::null_mut(),
+    )
+    .expect("create compute command list");
+    let v = unsafe { &*cl.vtbl };
+
+    unsafe {
+        (v.set_compute_root_signature)(cl.as_void_ptr(), rs_cs.as_void_ptr());
+        (v.set_compute_root_32bit_constant)(cl.as_void_ptr(), 0, 11, 0);
+        (v.set_compute_root_constant_buffer_view)(cl.as_void_ptr(), 1, va);
+        assert_eq!(host_impl.events_len(), 0);
+
+        (v.set_pipeline_state)(cl.as_void_ptr(), pso_cs.as_void_ptr());
+        assert_eq!(
+            host_impl.take_events(),
+            vec![LazyRootEvent::BindCs(cs_pipe)]
+        );
+
+        (v.dispatch)(cl.as_void_ptr(), 1, 1, 1);
+        assert_eq!(
+            host_impl.take_events(),
+            vec![
+                LazyRootEvent::Constants {
+                    gfx: None,
+                    cs: Some(cs_pipe),
+                    param: 0,
+                    words: vec![11],
+                },
+                LazyRootEvent::Descriptor {
+                    gfx: None,
+                    cs: Some(cs_pipe),
+                    param: 1,
+                    address: va,
+                },
+                LazyRootEvent::Dispatch,
+            ]
+        );
+        assert_eq!((v.close)(cl.as_void_ptr()), S_OK);
+    }
+}

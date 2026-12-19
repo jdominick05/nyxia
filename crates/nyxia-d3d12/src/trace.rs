@@ -2283,6 +2283,12 @@ const CMDLIST_BIND_TRACE_PER_OP_CAP: u32 = 16;
 /// Process-wide total cap on `cmdlist_bind` trace lines across all binding ops.
 const CMDLIST_BIND_TRACE_TOTAL_CAP: u32 = 64;
 
+/// Process-wide total cap on `cmdlist_root_flush_err` trace lines.
+const CMDLIST_ROOT_FLUSH_ERR_TRACE_CAP: u32 = 16;
+
+/// Process-wide total cap on `cmdlist_clear_rt_color` trace lines.
+const CMDLIST_CLEAR_RT_COLOR_TRACE_CAP: u32 = 8;
+
 static CMDLIST_BIND_TOTAL_EMITTED: AtomicU32 = AtomicU32::new(0);
 
 /// Saturating bounded trace-budget claim.
@@ -2426,6 +2432,71 @@ pub fn trace_queue_cmdlist_skipped(reason: &'static str, index: u32, count: u32)
     eprintln!(
         "{}",
         format_queue_cmdlist_skipped_trace(reason, index, count)
+    );
+}
+
+/// Pure formatter for a deferred root-flush error trace line.
+///
+/// Accepts only static phase/op/reason tokens and a scalar parameter index; never formats
+/// pointers, guest addresses, or paths.
+#[must_use]
+pub fn format_cmdlist_root_flush_err_trace(
+    phase: &'static str,
+    op: &'static str,
+    param: u32,
+    reason: &'static str,
+) -> String {
+    format!(
+        "[nyxia-d3d12] cmdlist_root_flush_err phase={phase} op={op} param={param} reason={reason}"
+    )
+}
+
+/// Emit one deferred root-flush error trace line (capped at 16 total per process).
+///
+/// The disabled path returns before formatting, touching atomics, or allocating.
+pub fn trace_cmdlist_root_flush_err(
+    phase: &'static str,
+    op: &'static str,
+    param: u32,
+    reason: &'static str,
+) {
+    if !d3d12_trace_enabled() {
+        return;
+    }
+    static EMITTED: AtomicU32 = AtomicU32::new(0);
+    if !take_saturating_trace_budget(&EMITTED, CMDLIST_ROOT_FLUSH_ERR_TRACE_CAP) {
+        return;
+    }
+    eprintln!(
+        "{}",
+        format_cmdlist_root_flush_err_trace(phase, op, param, reason)
+    );
+}
+
+/// Pure formatter for a `ClearRenderTargetView` non-zero channel summary trace line.
+///
+/// Emits only booleans; never formats raw float payloads, pointers, or paths.
+#[must_use]
+pub fn format_cmdlist_clear_rt_color_trace(rgb_nonzero: bool, alpha_nonzero: bool) -> String {
+    format!(
+        "[nyxia-d3d12] cmdlist_clear_rt_color rgb_nonzero={rgb_nonzero} alpha_nonzero={alpha_nonzero}"
+    )
+}
+
+/// Emit one `ClearRenderTargetView` non-zero channel summary trace line (capped at 8 total).
+///
+/// The disabled path returns before formatting, touching atomics, or allocating.
+pub fn trace_cmdlist_clear_rt_color(rgb_nonzero: bool, alpha_nonzero: bool) {
+    if !d3d12_trace_enabled() {
+        return;
+    }
+    static EMITTED: AtomicU32 = AtomicU32::new(0);
+    if !take_saturating_trace_budget(&EMITTED, CMDLIST_CLEAR_RT_COLOR_TRACE_CAP) {
+        return;
+    }
+    eprintln!(
+        "{}",
+        format_cmdlist_clear_rt_color_trace(rgb_nonzero, alpha_nonzero)
     );
 }
 
@@ -3915,5 +3986,72 @@ mod tests {
         trace_cmdlist_set_root_signature("SetComputeRootSignature", 2);
         trace_cmdlist_ia_set_vertex_buffers(0, 1, 1);
         trace_cmdlist_ia_set_index_buffer(true, 57, true);
+    }
+
+    #[test]
+    fn cmdlist_root_flush_err_and_clear_rt_color_trace_formatters_and_caps() {
+        let flush_gfx = format_cmdlist_root_flush_err_trace(
+            "graphics",
+            "table",
+            2,
+            "root parameter kind mismatch",
+        );
+        assert_eq!(
+            flush_gfx,
+            "[nyxia-d3d12] cmdlist_root_flush_err phase=graphics op=table param=2 reason=root parameter kind mismatch"
+        );
+        let flush_cs =
+            format_cmdlist_root_flush_err_trace("compute", "constants", 0, "device_lost");
+        assert_eq!(
+            flush_cs,
+            "[nyxia-d3d12] cmdlist_root_flush_err phase=compute op=constants param=0 reason=device_lost"
+        );
+        let clear_col = format_cmdlist_clear_rt_color_trace(true, false);
+        assert_eq!(
+            clear_col,
+            "[nyxia-d3d12] cmdlist_clear_rt_color rgb_nonzero=true alpha_nonzero=false"
+        );
+
+        for line in [flush_gfx, flush_cs, clear_col] {
+            assert!(!line.contains("0x"), "unexpected address token: {line}");
+            assert!(!line.contains('\\'), "unexpected path separator: {line}");
+            assert!(!line.contains('/'), "unexpected path separator: {line}");
+        }
+
+        let flush_cap = AtomicU32::new(0);
+        for _ in 0..CMDLIST_ROOT_FLUSH_ERR_TRACE_CAP {
+            assert!(take_saturating_trace_budget(
+                &flush_cap,
+                CMDLIST_ROOT_FLUSH_ERR_TRACE_CAP
+            ));
+        }
+        assert!(!take_saturating_trace_budget(
+            &flush_cap,
+            CMDLIST_ROOT_FLUSH_ERR_TRACE_CAP
+        ));
+        assert_eq!(
+            flush_cap.load(Ordering::Relaxed),
+            CMDLIST_ROOT_FLUSH_ERR_TRACE_CAP
+        );
+
+        let clear_cap = AtomicU32::new(0);
+        for _ in 0..CMDLIST_CLEAR_RT_COLOR_TRACE_CAP {
+            assert!(take_saturating_trace_budget(
+                &clear_cap,
+                CMDLIST_CLEAR_RT_COLOR_TRACE_CAP
+            ));
+        }
+        assert!(!take_saturating_trace_budget(
+            &clear_cap,
+            CMDLIST_CLEAR_RT_COLOR_TRACE_CAP
+        ));
+        assert_eq!(
+            clear_cap.load(Ordering::Relaxed),
+            CMDLIST_CLEAR_RT_COLOR_TRACE_CAP
+        );
+
+        // Disabled emitters must be safe zero-work no-ops.
+        trace_cmdlist_root_flush_err("graphics", "descriptor", 1, "bad_layout");
+        trace_cmdlist_clear_rt_color(false, true);
     }
 }

@@ -610,6 +610,7 @@ struct PhaseRootState {
     constants: HashMap<u32, Vec<u32>>,
     descriptors: HashMap<u32, (u64, u64)>,
     tables: HashMap<u32, Vec<DescriptorRange>>,
+    dirty: bool,
 }
 
 impl PhaseRootState {
@@ -618,26 +619,67 @@ impl PhaseRootState {
         self.constants.clear();
         self.descriptors.clear();
         self.tables.clear();
+        self.dirty = false;
     }
 
-    fn replay(&self, host: &dyn HostGpu, cmd: CommandListId) -> GpuResult<()> {
+    fn replay(
+        &mut self,
+        host: &dyn HostGpu,
+        cmd: CommandListId,
+        phase_name: &'static str,
+    ) -> GpuResult<()> {
+        self.dirty = false;
+        let mut first_err: Option<gantry_host_api::GpuError> = None;
         for (&param, words) in &self.constants {
-            host.set_root_constants(cmd, RootConstants::new(param, words))?;
+            if let Err(e) = host.set_root_constants(cmd, RootConstants::new(param, words)) {
+                crate::trace::trace_cmdlist_root_flush_err(
+                    phase_name,
+                    "constants",
+                    param,
+                    crate::trace::classify_host_pipeline_error(&e),
+                );
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
         }
         for (&param, &(address, size)) in &self.descriptors {
-            host.set_root_descriptor(
+            if let Err(e) = host.set_root_descriptor(
                 cmd,
                 RootDescriptor {
                     parameter: param,
                     address,
                     size,
                 },
-            )?;
+            ) {
+                crate::trace::trace_cmdlist_root_flush_err(
+                    phase_name,
+                    "descriptor",
+                    param,
+                    crate::trace::classify_host_pipeline_error(&e),
+                );
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
         }
         for (&param, ranges) in &self.tables {
-            host.set_descriptor_table(cmd, DescriptorTable::new(param, ranges))?;
+            if let Err(e) = host.set_descriptor_table(cmd, DescriptorTable::new(param, ranges)) {
+                crate::trace::trace_cmdlist_root_flush_err(
+                    phase_name,
+                    "table",
+                    param,
+                    crate::trace::classify_host_pipeline_error(&e),
+                );
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
         }
-        Ok(())
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 }
 
@@ -689,6 +731,20 @@ impl Recording {
         }
     }
 
+    fn flush_graphics_root(&mut self, host: &dyn HostGpu, cmd: CommandListId) {
+        if self.graphics_root.dirty {
+            let r = self.graphics_root.replay(host, cmd, "graphics");
+            self.record_err(r);
+        }
+    }
+
+    fn flush_compute_root(&mut self, host: &dyn HostGpu, cmd: CommandListId) {
+        if self.compute_root.dirty {
+            let r = self.compute_root.replay(host, cmd, "compute");
+            self.record_err(r);
+        }
+    }
+
     fn ensure_graphics_variant(&mut self, host: &dyn HostGpu, cmd: CommandListId) {
         let Some(tmpl) = &self.graphics_pso else {
             return;
@@ -700,6 +756,7 @@ impl Recording {
                     let r = host.bind_graphics_pipeline(cmd, pipe_id);
                     self.record_err(r);
                     self.bound_graphics_variant = Some(pipe_id);
+                    self.graphics_root.dirty = true;
                 }
             }
             Err(e) => self.record_err(Err(e)),
@@ -758,14 +815,12 @@ impl Recording {
                             let r = host.bind_compute_pipeline(id, pso);
                             self.record_err(r);
                         }
-                        let r = self.compute_root.replay(host, id);
-                        self.record_err(r);
+                        self.compute_root.dirty = true;
                     }
                     CommandListKind::Graphics => {
                         self.bound_graphics_variant = None;
                         self.ensure_graphics_variant(host, id);
-                        let r = self.graphics_root.replay(host, id);
-                        self.record_err(r);
+                        self.graphics_root.dirty = true;
                         if !self.viewports.is_empty() {
                             let r = host.set_viewports(id, &self.viewports);
                             self.record_err(r);
@@ -1479,6 +1534,7 @@ unsafe extern "win64" fn cmd_draw_instanced(
         crate::trace::trace_cmdlist_draw_rejected("DrawInstanced", "ensure_pass_open_failed");
         return;
     };
+    rec.flush_graphics_root(&*obj.state.host, cmd);
     let args = DrawArgs {
         vertex_count: vertex_count_per_instance,
         instance_count,
@@ -1532,6 +1588,7 @@ unsafe extern "win64" fn cmd_draw_indexed_instanced(
         );
         return;
     };
+    rec.flush_graphics_root(&*obj.state.host, cmd);
     let args = DrawIndexedArgs {
         index_count: index_count_per_instance,
         instance_count,
@@ -1577,6 +1634,7 @@ unsafe extern "win64" fn cmd_dispatch(this: *mut c_void, x: u32, y: u32, z: u32)
         crate::trace::trace_cmdlist_dispatch_rejected("ensure_segment_failed");
         return;
     };
+    rec.flush_compute_root(&*obj.state.host, cmd);
     let r = obj.state.host.dispatch(cmd, DispatchArgs::new(x, y, z));
     match &r {
         Ok(()) => crate::trace::record_compute_dispatch(),
@@ -2000,6 +2058,7 @@ unsafe extern "win64" fn cmd_set_pipeline_state(this: *mut c_void, pso_ptr: *mut
         PipelineKind::Compute(id) => {
             let id = *id;
             rec.compute_pso = Some(id);
+            rec.compute_root.dirty = true;
             if let Some(cmd) = rec.ensure_segment_kind(&*obj.state.host, CommandListKind::Compute) {
                 let r = obj.state.host.bind_compute_pipeline(cmd, id);
                 rec.record_err(r);
@@ -2008,6 +2067,7 @@ unsafe extern "win64" fn cmd_set_pipeline_state(this: *mut c_void, pso_ptr: *mut
         PipelineKind::Graphics(tmpl) => {
             rec.graphics_pso = Some(Arc::clone(tmpl));
             rec.bound_graphics_variant = None;
+            rec.graphics_root.dirty = true;
             if let Some(cmd) = rec.ensure_segment_kind(&*obj.state.host, CommandListKind::Graphics)
             {
                 rec.ensure_graphics_variant(&*obj.state.host, cmd);
@@ -2344,22 +2404,8 @@ fn record_root_table(
         desc_ranges.push(DescriptorRange::new(host_heap, cursor, r.count));
         cursor = next;
     }
-    phase.tables.insert(param_index, desc_ranges.clone());
-    let wanted_kind = if is_compute {
-        CommandListKind::Compute
-    } else {
-        CommandListKind::Graphics
-    };
-    if let Some(seg) = rec.active_segment() {
-        if seg.kind == wanted_kind && !seg.ended {
-            let cmd = seg.id;
-            let r = obj
-                .state
-                .host
-                .set_descriptor_table(cmd, DescriptorTable::new(param_index, &desc_ranges));
-            rec.record_err(r);
-        }
-    }
+    phase.tables.insert(param_index, desc_ranges);
+    phase.dirty = true;
 }
 
 unsafe extern "win64" fn cmd_set_compute_root_descriptor_table(
@@ -2533,22 +2579,7 @@ fn record_root_constants(
         return;
     };
     target.copy_from_slice(&words);
-    let data = shadow.clone();
-    let wanted_kind = if is_compute {
-        CommandListKind::Compute
-    } else {
-        CommandListKind::Graphics
-    };
-    if let Some(seg) = rec.active_segment() {
-        if seg.kind == wanted_kind && !seg.ended {
-            let cmd = seg.id;
-            let r = obj
-                .state
-                .host
-                .set_root_constants(cmd, RootConstants::new(param_index, &data));
-            rec.record_err(r);
-        }
-    }
+    phase.dirty = true;
 }
 
 unsafe extern "win64" fn cmd_set_compute_root_32bit_constant(
@@ -2705,25 +2736,7 @@ fn record_root_descriptor(
         return;
     }
     phase.descriptors.insert(param_index, (gpu_va, size));
-    let wanted_kind = if is_compute {
-        CommandListKind::Compute
-    } else {
-        CommandListKind::Graphics
-    };
-    if let Some(seg) = rec.active_segment() {
-        if seg.kind == wanted_kind && !seg.ended {
-            let cmd = seg.id;
-            let r = obj.state.host.set_root_descriptor(
-                cmd,
-                RootDescriptor {
-                    parameter: param_index,
-                    address: gpu_va,
-                    size,
-                },
-            );
-            rec.record_err(r);
-        }
-    }
+    phase.dirty = true;
 }
 
 unsafe extern "win64" fn cmd_set_compute_root_constant_buffer_view(
@@ -3346,6 +3359,10 @@ unsafe extern "win64" fn cmd_clear_render_target_view(
         Ok(()) => {
             crate::trace::record_render_target_clear();
             crate::trace::trace_cmdlist_rt_event("ClearRenderTargetView", 1, false);
+            crate::trace::trace_cmdlist_clear_rt_color(
+                color[0] != 0.0 || color[1] != 0.0 || color[2] != 0.0,
+                color[3] != 0.0,
+            );
         }
         Err(e) => {
             crate::trace::trace_cmdlist_rt_rejected(
