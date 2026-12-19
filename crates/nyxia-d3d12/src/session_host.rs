@@ -6,7 +6,7 @@
 //! (`vkDestroyDevice`) on every exit path — even if guest code leaks D3D12 COM
 //! objects that hold `Arc<SessionHostGpu>` references.
 
-use std::collections::HashMap;
+use std::collections::hash_map::{Entry, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -209,12 +209,26 @@ impl HostGpu for SessionHostGpu {
         };
         let inner_token = inner_range.host();
         let _ = inner_range;
-        {
+        let inserted = {
             let mut mappings = self
                 .active_mappings
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            mappings.insert(key, ActiveMapping { inner, inner_token });
+            match mappings.entry(key) {
+                Entry::Vacant(slot) => {
+                    slot.insert(ActiveMapping { inner, inner_token });
+                    None
+                }
+                Entry::Occupied(_) => Some(inner),
+            }
+        };
+        if let Some(dup_inner) = inserted {
+            // SAFETY: `dup_inner` just returned this exact range with `inner_token`.
+            let dup_range = unsafe {
+                MappedRange::new(key.buffer, key.offset, key.len, key.address, inner_token)
+            };
+            dup_inner.unmap_buffer(dup_range);
+            return Err(GpuError::InvalidArgument("duplicate active buffer mapping"));
         }
         // SAFETY: `ActiveMapping` retains `inner` until `unmap_buffer` removes `key`,
         // keeping `key.address..key.address + key.len` valid even across a concurrent
@@ -1546,6 +1560,43 @@ mod tests {
         session.unmap_buffer(range);
         assert_eq!(session.active_mapping_count(), 0);
         assert_eq!(unmap_calls.load(Ordering::Relaxed), 1);
+        assert!(dropped.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn session_host_rejects_duplicate_active_mapping_and_preserves_first() {
+        let wait_idle_calls = Arc::new(AtomicUsize::new(0));
+        let dropped = Arc::new(AtomicBool::new(false));
+        let mock = Arc::new(CountingMockHost::new(
+            HostToken::new(1),
+            Arc::clone(&wait_idle_calls),
+            Arc::clone(&dropped),
+        ));
+        let unmap_calls = Arc::clone(&mock.unmap_calls);
+        let session = Arc::new(SessionHostGpu::new(mock));
+
+        let buf = session.create_buffer(&test_buffer_desc()).unwrap();
+        let first = session.map_buffer(buf, 0, 16).unwrap();
+        assert_eq!(session.active_mapping_count(), 1);
+
+        // Second mapping with the exact same `(buffer, offset, len, address)` fails,
+        // unmaps the duplicate inner range, and keeps the first mapping active.
+        let err = session.map_buffer(buf, 0, 16).unwrap_err();
+        assert!(matches!(
+            err,
+            GpuError::InvalidArgument("duplicate active buffer mapping")
+        ));
+        assert_eq!(unmap_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(session.active_mapping_count(), 1);
+
+        // Shutdown does not drop `inner` while `first` remains live.
+        assert!(session.shutdown_quiesce(false));
+        assert!(!dropped.load(Ordering::Acquire));
+
+        // Unmapping `first` clears the table, calls inner `unmap_buffer`, and drops `inner`.
+        session.unmap_buffer(first);
+        assert_eq!(session.active_mapping_count(), 0);
+        assert_eq!(unmap_calls.load(Ordering::Relaxed), 2);
         assert!(dropped.load(Ordering::Acquire));
     }
 }
