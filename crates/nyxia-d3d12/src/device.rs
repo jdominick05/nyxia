@@ -199,8 +199,8 @@ use crate::types::{
     d3d12_committed_resource_footprint, d3d12_depth_to_gantry,
     d3d12_guest_committed_resource_attributes, d3d12_raster_to_gantry, d3d12_rt_blend_to_gantry,
     d3d12_sampler_desc2_to_gantry, d3d12_sampler_to_gantry, d3d12_sampler_x_to_gantry,
-    d3d12_state_to_gantry, d3d12_topology_type_to_gantry, dxgi_format_block_info, dxgi_to_format,
-    dxgi_to_vertex_format, vertex_format_byte_size,
+    d3d12_state_to_gantry, d3d12_topology_type_to_gantry, dxgi_format_block_info,
+    dxgi_resource_to_format, dxgi_to_format, dxgi_to_vertex_format, vertex_format_byte_size,
 };
 
 /// Slot-73 `ID3D12Device` vtable entry for both device origins.
@@ -3989,15 +3989,27 @@ fn d3d12_resource_desc_to_gantry_with_state(
         D3D12_RESOURCE_DIMENSION_TEXTURE1D
         | D3D12_RESOURCE_DIMENSION_TEXTURE2D
         | D3D12_RESOURCE_DIMENSION_TEXTURE3D => {
-            let Some(format) = dxgi_to_format(rd.format) else {
+            let Some(format) = dxgi_resource_to_format(rd.format, rd.flags) else {
                 return Err(E_INVALIDARG);
             };
             let is_ds = (rd.flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0;
+            let allow_rt = (rd.flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) != 0;
+            let allow_uav = (rd.flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0;
+            let is_ds_format = matches!(
+                format,
+                Format::D16Unorm
+                    | Format::D24UnormS8Uint
+                    | Format::D32Float
+                    | Format::D32FloatS8Uint
+            );
+            if is_ds_format && (allow_rt || allow_uav) {
+                return Err(E_INVALIDARG);
+            }
             let usage = TextureUsage {
                 sampled: !is_ds && (rd.flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) == 0,
-                render_target: (rd.flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) != 0,
+                render_target: allow_rt,
                 depth_stencil: is_ds,
-                unordered_access: (rd.flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0,
+                unordered_access: allow_uav,
                 copy_source: true,
                 copy_dest: true,
             };
@@ -4364,7 +4376,7 @@ fn validate_committed_resource_shape(
             if rd.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D && rd.height != 1 {
                 return Err(E_INVALIDARG);
             }
-            if dxgi_to_format(rd.format).is_none() {
+            if dxgi_resource_to_format(rd.format, rd.flags).is_none() {
                 return Err(E_INVALIDARG);
             }
             if rd.layout != D3D12_TEXTURE_LAYOUT_UNKNOWN {
@@ -4454,7 +4466,7 @@ fn validate_reserved_resource_shape(rd: &D3D12_RESOURCE_DESC) -> Result<(), HRES
             if rd.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D && rd.height != 1 {
                 return Err(E_INVALIDARG);
             }
-            if dxgi_to_format(rd.format).is_none() {
+            if dxgi_resource_to_format(rd.format, rd.flags).is_none() {
                 return Err(E_INVALIDARG);
             }
             if rd.layout != D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE {
