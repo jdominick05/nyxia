@@ -562,45 +562,64 @@ fn emit_firstbit_hi(
         .get(1)
         .ok_or(ShaderBridgeError::Malformed("firstbitHi missing value"))?;
     let (v_id, v_s) = ctx.resolve_scalar(val_vid, "firstbitHi non-scalar value")?;
-    require_int_ret(v_s, "unsupported firstbitHi operand type")?;
     let ret_s = ctx.llvm_ty_to_scalar(ret_ty);
     require_int_ret(ret_s, "unsupported firstbitHi return type")?;
-    let v_u32 = ctx.coerce_scalar(v_id, v_s, SpirvScalarTy::U32)?;
-    // GLSL FindUMsb is LSB-relative (0 -> -1, 1 -> 0, 0x8000_0000 -> 31),
-    // whereas DXIL firstbitHi is MSB-relative (0 -> -1, 1 -> 31, 0x8000_0000 -> 0).
-    let msb = ctx.b.alloc();
-    SpvBuilder::emit(
-        &mut ctx.b.body,
-        OP_EXT_INST,
-        &[
+    let res = if v_s == SpirvScalarTy::U64 {
+        let c_0 = ctx.u32_const(0);
+        let c_31 = ctx.u32_const(31);
+        let c_63 = ctx.u32_const(63);
+        let c_neg1 = ctx.u32_const(u32::MAX);
+        crate::dxil_i64::emit_firstbit_hi_u64(
+            ctx.b,
+            ctx.types.ty_bool,
             ctx.types.ty_u32,
-            msb,
             ctx.types.glsl_ext,
-            GLSL_FIND_U_MSB,
-            v_u32,
-        ],
-    );
-    let c_31 = ctx.u32_const(31);
-    let inv = ctx.b.alloc();
-    SpvBuilder::emit(
-        &mut ctx.b.body,
-        OP_I_SUB,
-        &[ctx.types.ty_u32, inv, c_31, msb],
-    );
-    let c_0 = ctx.u32_const(0);
-    let is_zero = ctx.b.alloc();
-    SpvBuilder::emit(
-        &mut ctx.b.body,
-        OP_I_EQUAL,
-        &[ctx.types.ty_bool, is_zero, v_u32, c_0],
-    );
-    let c_neg1 = ctx.u32_const(u32::MAX);
-    let res = ctx.b.alloc();
-    SpvBuilder::emit(
-        &mut ctx.b.body,
-        OP_SELECT,
-        &[ctx.types.ty_u32, res, is_zero, c_neg1, inv],
-    );
+            v_id,
+            c_0,
+            c_31,
+            c_63,
+            c_neg1,
+        )
+    } else {
+        require_int_ret(v_s, "unsupported firstbitHi operand type")?;
+        let v_u32 = ctx.coerce_scalar(v_id, v_s, SpirvScalarTy::U32)?;
+        // GLSL FindUMsb is LSB-relative (0 -> -1, 1 -> 0, 0x8000_0000 -> 31),
+        // whereas DXIL firstbitHi is MSB-relative (0 -> -1, 1 -> 31, 0x8000_0000 -> 0).
+        let msb = ctx.b.alloc();
+        SpvBuilder::emit(
+            &mut ctx.b.body,
+            OP_EXT_INST,
+            &[
+                ctx.types.ty_u32,
+                msb,
+                ctx.types.glsl_ext,
+                GLSL_FIND_U_MSB,
+                v_u32,
+            ],
+        );
+        let c_31 = ctx.u32_const(31);
+        let inv = ctx.b.alloc();
+        SpvBuilder::emit(
+            &mut ctx.b.body,
+            OP_I_SUB,
+            &[ctx.types.ty_u32, inv, c_31, msb],
+        );
+        let c_0 = ctx.u32_const(0);
+        let is_zero = ctx.b.alloc();
+        SpvBuilder::emit(
+            &mut ctx.b.body,
+            OP_I_EQUAL,
+            &[ctx.types.ty_bool, is_zero, v_u32, c_0],
+        );
+        let c_neg1 = ctx.u32_const(u32::MAX);
+        let sel = ctx.b.alloc();
+        SpvBuilder::emit(
+            &mut ctx.b.body,
+            OP_SELECT,
+            &[ctx.types.ty_u32, sel, is_zero, c_neg1, inv],
+        );
+        sel
+    };
     let out = ctx.coerce_scalar(res, SpirvScalarTy::U32, ret_s)?;
     ctx.vals.insert(res_id, DxilVal::Scalar(out, ret_s));
     Ok(())

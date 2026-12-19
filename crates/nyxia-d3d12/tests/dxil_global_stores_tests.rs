@@ -1903,7 +1903,7 @@ fn unsupported_i64_ops_and_vbr_overflow_are_refused() {
         let _ = main;
     }
 
-    // mul i64 (unsupported 64-bit integer arithmetic)
+    // udiv i64 (unsupported 64-bit integer arithmetic)
     {
         let mut m = ModuleBuilder::new();
         let void_ty = m.ty_void();
@@ -1913,7 +1913,7 @@ fn unsupported_i64_ops_and_vbr_overflow_are_refused() {
         let c1 = m.add_const_i64(i64_ty, 1);
         let c2 = m.add_const_i64(i64_ty, 2);
         let mut mb = m.begin_body(main, 1);
-        mb.binop(c1, c2, 2);
+        mb.binop(c1, c2, 3);
         mb.ret_void();
         m.attach(main, mb);
         let err =
@@ -1976,19 +1976,18 @@ fn unsupported_i64_ops_and_vbr_overflow_are_refused() {
         expect_unsupported(err, "unsupported scalar bitcast in DXIL");
     }
 
-    // TGSM Load/Store of i64.
+    // Non-TGSM (addrspace(0)) Load of i64.
     {
         let mut m = ModuleBuilder::new();
         let void_ty = m.ty_void();
         let i64_ty = m.ty_i64();
         let ptr_ty = m.ty_ptr(i64_ty);
         let void_fn = m.ty_fn(void_ty, &[]);
-        // flags: addrspace = 3 => (3 << 2) = 12
-        let gv = m.add_global_var(ptr_ty, 12, None);
+        // flags: addrspace = 0 (private read-only global)
+        let gv = m.add_global_var(ptr_ty, 0, None);
         let main = m.add_function(void_fn, false, Some("main"));
-        let c1 = m.add_const_i64(i64_ty, 1);
         let mut mb = m.begin_body(main, 1);
-        mb.store(gv, c1);
+        mb.load(gv, i64_ty);
         mb.ret_void();
         m.attach(main, mb);
         let err =
@@ -2230,14 +2229,14 @@ fn unsupported_buffer_suffixes_and_raw_load_i64_validation() {
         expect_unsupported(err, "unsupported rawBufferLoad.i64 alignment in DXIL");
     }
 
-    // dx.op scalar refusal on i64 operand (waveActiveOp.i64).
+    // dx.op scalar refusal on i64 operand (mixed waveActiveOp: i64 operand -> i32 result).
     {
         let mut m = ModuleBuilder::new();
         let void_ty = m.ty_void();
         let i32_ty = m.ty_i32();
         let i64_ty = m.ty_i64();
         let i8_ty = m.ty_i8();
-        let wave_fn_ty = m.ty_fn(i64_ty, &[i32_ty, i64_ty, i8_ty, i8_ty]);
+        let wave_fn_ty = m.ty_fn(i32_ty, &[i32_ty, i64_ty, i8_ty, i8_ty]);
         let void_fn = m.ty_fn(void_ty, &[]);
         let decl_wave = m.add_function(wave_fn_ty, true, Some("dx.op.waveActiveOp.i64"));
         let main = m.add_function(void_fn, false, Some("main"));
