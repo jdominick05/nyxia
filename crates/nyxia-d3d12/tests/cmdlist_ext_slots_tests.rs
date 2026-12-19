@@ -1,15 +1,35 @@
-//! Clean-room synthetic tests for observed console command-list extension slots 131/132 (M8L).
+//! Clean-room synthetic tests for observed console command-list extension slots 131/132/139
+//! (M8L, #282).
 //!
 //! Uses only `MockHost`, synthetic scalar/pointer sentinels, and public vtable/slot layouts.
 //! No test mutates process environment variables, touches guest memory, or requires a GPU.
 
 use std::ffi::c_void;
 use std::mem::{align_of, offset_of, size_of};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
-use gantry_host_api::HostGpu;
+use gantry_host_api::command::{
+    Barrier, BufferCopy, BufferTextureCopy, CommandListKind, DescriptorTable, DispatchArgs,
+    DrawArgs, DrawIndexedArgs, IndexBufferView, RenderPassDesc, RootConstants, RootDescriptor,
+    ScissorRect, SubmitDesc, TextureCopy, VertexBufferView, Viewport,
+};
+use gantry_host_api::descriptor::{
+    Descriptor, DescriptorCopy, DescriptorHeapDesc, DescriptorRange,
+};
+use gantry_host_api::device::{AdapterInfo, DeviceInfo, Features};
 use gantry_host_api::mock::MockHost;
+use gantry_host_api::pipeline::{ComputePipelineDesc, GraphicsPipelineDesc, RootSignatureDesc};
+use gantry_host_api::resource::{
+    BufferDesc, GpuAddress, MappedRange, TextureDesc, TextureViewDesc,
+};
+use gantry_host_api::swapchain::{AcquiredImage, PresentResult, SwapchainDesc, SwapchainInfo};
+use gantry_host_api::{
+    BufferId, CommandListId, ComputePipelineId, DescriptorHeapId, FenceId, GpuResult,
+    GraphicsPipelineId, HostGpu, RootSignatureId, SwapchainId, TextureId, TextureViewId,
+};
 
+use nyxia_d3d12::allocator::new_command_allocator;
 use nyxia_d3d12::cmdlist::{
     BufferAddressRegistry, ID3D12GraphicsCommandList, ID3D12GraphicsCommandListVtbl,
     XBOX_CMDLIST_EXT_BASE_SLOT, XBOX_CMDLIST_EXT_SLOT_COUNT, XboxCmdlistExtStateSnapshot,
@@ -19,6 +39,7 @@ use nyxia_d3d12::com::{
     ComPtr, E_INVALIDARG, E_NOTIMPL, HRESULT, IID_ID3D12GRAPHICS_COMMAND_LIST, IUnknownVtbl, S_OK,
 };
 use nyxia_d3d12::heap::DescriptorRegistry;
+use nyxia_d3d12::pipeline::new_compute_pipeline;
 use nyxia_d3d12::types::{
     D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_LIST_TYPE_COPY,
     D3D12_COMMAND_LIST_TYPE_DIRECT,
@@ -27,12 +48,300 @@ use nyxia_d3d12::types::{
 type CloseFn = unsafe extern "win64" fn(*mut c_void) -> HRESULT;
 type ResetFn = unsafe extern "win64" fn(*mut c_void, *mut c_void, *mut c_void) -> HRESULT;
 type ClearStateFn = unsafe extern "win64" fn(*mut c_void, *mut c_void);
+type DispatchFn = unsafe extern "win64" fn(*mut c_void, u32, u32, u32);
 type GetTypeFn = unsafe extern "win64" fn(*mut c_void) -> D3D12_COMMAND_LIST_TYPE;
+
+#[derive(Default)]
+struct RecordingHost {
+    inner: MockHost,
+    reset_calls: AtomicU64,
+    dispatch_calls: AtomicU64,
+    bound_compute_pipelines: Mutex<Vec<ComputePipelineId>>,
+}
+
+impl HostGpu for RecordingHost {
+    fn adapter_info(&self) -> &AdapterInfo {
+        self.inner.adapter_info()
+    }
+    fn features(&self) -> &Features {
+        self.inner.features()
+    }
+    fn device_info(&self) -> DeviceInfo {
+        self.inner.device_info()
+    }
+    fn create_buffer(&self, desc: &BufferDesc) -> GpuResult<BufferId> {
+        self.inner.create_buffer(desc)
+    }
+    fn destroy_buffer(&self, buffer: BufferId) {
+        self.inner.destroy_buffer(buffer);
+    }
+    fn buffer_desc(&self, buffer: BufferId) -> GpuResult<BufferDesc> {
+        self.inner.buffer_desc(buffer)
+    }
+    fn buffer_address(&self, buffer: BufferId) -> GpuResult<GpuAddress> {
+        self.inner.buffer_address(buffer)
+    }
+    fn map_buffer(&self, buffer: BufferId, offset: u64, size: u64) -> GpuResult<MappedRange<'_>> {
+        self.inner.map_buffer(buffer, offset, size)
+    }
+    fn unmap_buffer(&self, range: MappedRange<'_>) {
+        self.inner.unmap_buffer(range);
+    }
+    fn create_texture(&self, desc: &TextureDesc) -> GpuResult<TextureId> {
+        self.inner.create_texture(desc)
+    }
+    fn destroy_texture(&self, texture: TextureId) {
+        self.inner.destroy_texture(texture);
+    }
+    fn texture_desc(&self, texture: TextureId) -> GpuResult<TextureDesc> {
+        self.inner.texture_desc(texture)
+    }
+    fn create_texture_view(&self, desc: &TextureViewDesc) -> GpuResult<TextureViewId> {
+        self.inner.create_texture_view(desc)
+    }
+    fn destroy_texture_view(&self, view: TextureViewId) {
+        self.inner.destroy_texture_view(view);
+    }
+    fn create_descriptor_heap(&self, desc: &DescriptorHeapDesc) -> GpuResult<DescriptorHeapId> {
+        self.inner.create_descriptor_heap(desc)
+    }
+    fn destroy_descriptor_heap(&self, heap: DescriptorHeapId) {
+        self.inner.destroy_descriptor_heap(heap);
+    }
+    fn write_descriptors(
+        &self,
+        heap: DescriptorHeapId,
+        first_slot: u32,
+        descriptors: &[Descriptor],
+    ) -> GpuResult<()> {
+        self.inner.write_descriptors(heap, first_slot, descriptors)
+    }
+    fn descriptors_written(&self, range: DescriptorRange) {
+        self.inner.descriptors_written(range);
+    }
+    fn copy_descriptors(&self, copies: &[DescriptorCopy]) -> GpuResult<()> {
+        self.inner.copy_descriptors(copies)
+    }
+    fn create_root_signature(&self, desc: &RootSignatureDesc<'_>) -> GpuResult<RootSignatureId> {
+        self.inner.create_root_signature(desc)
+    }
+    fn destroy_root_signature(&self, signature: RootSignatureId) {
+        self.inner.destroy_root_signature(signature);
+    }
+    fn create_graphics_pipeline(
+        &self,
+        desc: &GraphicsPipelineDesc<'_>,
+    ) -> GpuResult<GraphicsPipelineId> {
+        self.inner.create_graphics_pipeline(desc)
+    }
+    fn destroy_graphics_pipeline(&self, pipeline: GraphicsPipelineId) {
+        self.inner.destroy_graphics_pipeline(pipeline);
+    }
+    fn create_compute_pipeline(
+        &self,
+        desc: &ComputePipelineDesc<'_>,
+    ) -> GpuResult<ComputePipelineId> {
+        self.inner.create_compute_pipeline(desc)
+    }
+    fn destroy_compute_pipeline(&self, pipeline: ComputePipelineId) {
+        self.inner.destroy_compute_pipeline(pipeline);
+    }
+    fn create_command_list(&self, kind: CommandListKind) -> GpuResult<CommandListId> {
+        self.inner.create_command_list(kind)
+    }
+    fn destroy_command_list(&self, list: CommandListId) {
+        self.inner.destroy_command_list(list);
+    }
+    fn begin_command_list(&self, list: CommandListId) -> GpuResult<()> {
+        self.inner.begin_command_list(list)
+    }
+    fn end_command_list(&self, list: CommandListId) -> GpuResult<()> {
+        self.inner.end_command_list(list)
+    }
+    fn reset_command_list(&self, list: CommandListId) -> GpuResult<()> {
+        self.reset_calls.fetch_add(1, Ordering::Relaxed);
+        self.inner.reset_command_list(list)
+    }
+    fn barriers(&self, list: CommandListId, barriers: &[Barrier]) -> GpuResult<()> {
+        self.inner.barriers(list, barriers)
+    }
+    fn copy_buffer(&self, list: CommandListId, copy: &BufferCopy) -> GpuResult<()> {
+        self.inner.copy_buffer(list, copy)
+    }
+    fn copy_texture(&self, list: CommandListId, copy: &TextureCopy) -> GpuResult<()> {
+        self.inner.copy_texture(list, copy)
+    }
+    fn copy_buffer_to_texture(
+        &self,
+        list: CommandListId,
+        copy: &BufferTextureCopy,
+    ) -> GpuResult<()> {
+        self.inner.copy_buffer_to_texture(list, copy)
+    }
+    fn copy_texture_to_buffer(
+        &self,
+        list: CommandListId,
+        copy: &BufferTextureCopy,
+    ) -> GpuResult<()> {
+        self.inner.copy_texture_to_buffer(list, copy)
+    }
+    fn clear_render_target(
+        &self,
+        list: CommandListId,
+        view: TextureViewId,
+        color: [f32; 4],
+    ) -> GpuResult<()> {
+        self.inner.clear_render_target(list, view, color)
+    }
+    fn clear_depth_stencil(
+        &self,
+        list: CommandListId,
+        view: TextureViewId,
+        depth: f32,
+        stencil: u8,
+    ) -> GpuResult<()> {
+        self.inner.clear_depth_stencil(list, view, depth, stencil)
+    }
+    fn begin_render_pass(&self, list: CommandListId, desc: &RenderPassDesc<'_>) -> GpuResult<()> {
+        self.inner.begin_render_pass(list, desc)
+    }
+    fn end_render_pass(&self, list: CommandListId) -> GpuResult<()> {
+        self.inner.end_render_pass(list)
+    }
+    fn set_viewports(&self, list: CommandListId, viewports: &[Viewport]) -> GpuResult<()> {
+        self.inner.set_viewports(list, viewports)
+    }
+    fn set_scissors(&self, list: CommandListId, scissors: &[ScissorRect]) -> GpuResult<()> {
+        self.inner.set_scissors(list, scissors)
+    }
+    fn bind_graphics_pipeline(
+        &self,
+        list: CommandListId,
+        pipeline: GraphicsPipelineId,
+    ) -> GpuResult<()> {
+        self.inner.bind_graphics_pipeline(list, pipeline)
+    }
+    fn bind_compute_pipeline(
+        &self,
+        _list: CommandListId,
+        pipeline: ComputePipelineId,
+    ) -> GpuResult<()> {
+        self.bound_compute_pipelines
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(pipeline);
+        Ok(())
+    }
+    fn set_root_constants(
+        &self,
+        list: CommandListId,
+        constants: RootConstants<'_>,
+    ) -> GpuResult<()> {
+        self.inner.set_root_constants(list, constants)
+    }
+    fn set_root_descriptor(
+        &self,
+        list: CommandListId,
+        descriptor: RootDescriptor,
+    ) -> GpuResult<()> {
+        self.inner.set_root_descriptor(list, descriptor)
+    }
+    fn set_descriptor_table(
+        &self,
+        list: CommandListId,
+        table: DescriptorTable<'_>,
+    ) -> GpuResult<()> {
+        self.inner.set_descriptor_table(list, table)
+    }
+    fn set_vertex_buffers(
+        &self,
+        list: CommandListId,
+        first_slot: u32,
+        views: &[VertexBufferView],
+    ) -> GpuResult<()> {
+        self.inner.set_vertex_buffers(list, first_slot, views)
+    }
+    fn set_index_buffer(&self, list: CommandListId, view: IndexBufferView) -> GpuResult<()> {
+        self.inner.set_index_buffer(list, view)
+    }
+    fn draw(&self, list: CommandListId, args: DrawArgs) -> GpuResult<()> {
+        self.inner.draw(list, args)
+    }
+    fn draw_indexed(&self, list: CommandListId, args: DrawIndexedArgs) -> GpuResult<()> {
+        self.inner.draw_indexed(list, args)
+    }
+    fn dispatch(&self, _list: CommandListId, _args: DispatchArgs) -> GpuResult<()> {
+        self.dispatch_calls.fetch_add(1, Ordering::Relaxed);
+        // Synthetic compute PSOs are intercepted in `bind_compute_pipeline` rather than created
+        // inside `self.inner`, so record the dispatch here without forwarding to `MockHost`.
+        Ok(())
+    }
+    fn create_fence(&self, initial_value: u64) -> GpuResult<FenceId> {
+        self.inner.create_fence(initial_value)
+    }
+    fn destroy_fence(&self, fence: FenceId) {
+        self.inner.destroy_fence(fence);
+    }
+    fn fence_value(&self, fence: FenceId) -> GpuResult<u64> {
+        self.inner.fence_value(fence)
+    }
+    fn submit(&self, desc: &SubmitDesc<'_>) -> GpuResult<()> {
+        self.inner.submit(desc)
+    }
+    fn wait_fence(&self, fence: FenceId, value: u64, timeout_ns: Option<u64>) -> GpuResult<()> {
+        self.inner.wait_fence(fence, value, timeout_ns)
+    }
+    fn wait_idle(&self) -> GpuResult<()> {
+        self.inner.wait_idle()
+    }
+    fn create_swapchain(&self, desc: &SwapchainDesc) -> GpuResult<SwapchainId> {
+        self.inner.create_swapchain(desc)
+    }
+    fn destroy_swapchain(&self, swapchain: SwapchainId) {
+        self.inner.destroy_swapchain(swapchain);
+    }
+    fn swapchain_info(&self, swapchain: SwapchainId) -> GpuResult<SwapchainInfo> {
+        self.inner.swapchain_info(swapchain)
+    }
+    fn acquire_next_image(
+        &self,
+        swapchain: SwapchainId,
+        timeout_ns: Option<u64>,
+    ) -> GpuResult<AcquiredImage> {
+        self.inner.acquire_next_image(swapchain, timeout_ns)
+    }
+    fn present(&self, swapchain: SwapchainId, image: AcquiredImage) -> GpuResult<PresentResult> {
+        self.inner.present(swapchain, image)
+    }
+    fn resize_swapchain(
+        &self,
+        swapchain: SwapchainId,
+        width: u32,
+        height: u32,
+    ) -> GpuResult<SwapchainInfo> {
+        self.inner.resize_swapchain(swapchain, width, height)
+    }
+}
 
 fn new_list(list_type: D3D12_COMMAND_LIST_TYPE) -> ComPtr<ID3D12GraphicsCommandList> {
     let host: Arc<dyn HostGpu> = Arc::new(MockHost::new());
     new_command_list(
         host,
+        Arc::new(DescriptorRegistry::new()),
+        Arc::new(BufferAddressRegistry::default()),
+        list_type,
+        std::ptr::null_mut(),
+    )
+    .expect("create command list")
+}
+
+fn new_list_with_host(
+    host: Arc<RecordingHost>,
+    list_type: D3D12_COMMAND_LIST_TYPE,
+) -> ComPtr<ID3D12GraphicsCommandList> {
+    let host_dyn: Arc<dyn HostGpu> = host;
+    new_command_list(
+        host_dyn,
         Arc::new(DescriptorRegistry::new()),
         Arc::new(BufferAddressRegistry::default()),
         list_type,
@@ -76,8 +385,11 @@ fn layout_keeps_public_prefix_and_maps_extension_slots() {
     let tail_offset = offset_of!(ID3D12GraphicsCommandListVtbl, xbox_discovery);
     assert_eq!(tail_offset + 71 * entry_size, 1048);
     assert_eq!(tail_offset + 72 * entry_size, 1056);
+    assert_eq!(tail_offset + 79 * entry_size, 0x458);
+    assert_eq!(139 * 8, 0x458);
     assert_eq!(XBOX_CMDLIST_EXT_BASE_SLOT as usize + 71, 131);
     assert_eq!(XBOX_CMDLIST_EXT_BASE_SLOT as usize + 72, 132);
+    assert_eq!(XBOX_CMDLIST_EXT_BASE_SLOT as usize + 79, 139);
 
     let cl = new_list(D3D12_COMMAND_LIST_TYPE_DIRECT);
     let dvt = unsafe { &*cl.vtbl };
@@ -177,6 +489,7 @@ fn layout_keeps_public_prefix_and_maps_extension_slots() {
 
     assert_eq!(unsafe { *vtbl.add(131) }, dvt.xbox_discovery[71] as usize);
     assert_eq!(unsafe { *vtbl.add(132) }, dvt.xbox_discovery[72] as usize);
+    assert_eq!(unsafe { *vtbl.add(139) }, dvt.xbox_discovery[79] as usize);
     for slot in 0..140 {
         assert_ne!(
             unsafe { *vtbl.add(slot) },
@@ -424,7 +737,7 @@ fn discovery_tail_remains_bounded_e_notimpl_for_other_slots() {
 
     let mut other_slots = 0usize;
     for i in 0..XBOX_CMDLIST_EXT_SLOT_COUNT {
-        if i == 71 || i == 72 {
+        if i == 71 || i == 72 || i == 79 {
             continue;
         }
         other_slots += 1;
@@ -452,20 +765,35 @@ fn discovery_tail_remains_bounded_e_notimpl_for_other_slots() {
             );
         }
     }
-    assert_eq!(other_slots, 78);
+    assert_eq!(other_slots, 77);
 
     let slot131 = slot_fn!(vtbl, 131usize, XboxGraphicsCommandListExtensionFn);
     let slot132 = slot_fn!(vtbl, 132usize, XboxGraphicsCommandListExtensionFn);
+    let slot139 = slot_fn!(vtbl, 139usize, XboxGraphicsCommandListExtensionFn);
+    let alloc = new_command_allocator(D3D12_COMMAND_LIST_TYPE_DIRECT);
     let list = cl.as_void_ptr();
     assert_eq!(unsafe { slot132(list, 0x11, 0, 0) }, S_OK);
     assert_eq!(unsafe { slot131(list, 0x12, 0x34, 0) }, S_OK);
+    assert_eq!(
+        unsafe { slot139(list, alloc.as_void_ptr() as usize, 0, 0) },
+        S_OK
+    );
     assert_ne!(unsafe { slot132(list, 0x11, 0, 0) }, E_NOTIMPL);
     assert_ne!(unsafe { slot131(list, 0x12, 0x34, 0) }, E_NOTIMPL);
+    assert_ne!(
+        unsafe { slot139(list, alloc.as_void_ptr() as usize, 0, 0) },
+        E_NOTIMPL
+    );
     assert_eq!(
         unsafe { slot132(std::ptr::null_mut(), 0, 0, 0) },
         E_INVALIDARG
     );
     assert_eq!(unsafe { slot131(this_sentinel, 0, 0, 0) }, E_INVALIDARG);
+    assert_eq!(
+        unsafe { slot139(std::ptr::null_mut(), alloc.as_void_ptr() as usize, 0, 0) },
+        E_INVALIDARG
+    );
+    assert_eq!(unsafe { slot139(list, 0, 0, 0) }, E_INVALIDARG);
 
     // Repeated generic discovery calls with varying garbage never change their E_NOTIMPL result
     // regardless of first-hit tracing state.
@@ -575,4 +903,158 @@ fn tracked_state_order_repeated_calls_reset_clear_and_close() {
     assert_eq!(snapshot(&cl).slot_132_a1, Some(0x0000_00bb));
     assert_eq!(snapshot(&cl).slot_132_accepted, 1);
     assert_eq!(snapshot(&cl).slot_131_accepted, 0);
+}
+
+#[test]
+fn slot_139_rejects_invalid_this_and_null_allocator_without_mutation() {
+    let host = Arc::new(RecordingHost::default());
+    let cl = new_list_with_host(Arc::clone(&host), D3D12_COMMAND_LIST_TYPE_DIRECT);
+    let alloc = new_command_allocator(D3D12_COMMAND_LIST_TYPE_DIRECT);
+    let list = cl.as_void_ptr();
+    let vtbl = raw_vtbl(&cl);
+    let dvt = unsafe { &*cl.vtbl };
+    let close = slot_fn!(vtbl, 9usize, CloseFn);
+    let slot131 = slot_fn!(vtbl, 131usize, XboxGraphicsCommandListExtensionFn);
+    let slot132 = slot_fn!(vtbl, 132usize, XboxGraphicsCommandListExtensionFn);
+    let slot139 = slot_fn!(vtbl, 139usize, XboxGraphicsCommandListExtensionFn);
+
+    assert_eq!(slot139 as usize, dvt.xbox_discovery[79] as usize);
+    assert_eq!(139 * size_of::<usize>(), 0x458);
+
+    // Record extension state and close the list so any accidental reset is immediately visible.
+    assert_eq!(unsafe { slot132(list, 0x55, 0, 0) }, S_OK);
+    assert_eq!(unsafe { slot131(list, 0x11, 0x22, 0) }, S_OK);
+    assert_eq!(unsafe { close(list) }, S_OK);
+    let before = snapshot(&cl);
+    assert!(cl.state.collect_closed_segments().is_some());
+    assert_eq!(host.reset_calls.load(Ordering::Relaxed), 0);
+
+    // Null, fabricated, and interior `this` pointers are refused without mutating state.
+    let alloc_ptr = alloc.as_void_ptr() as usize;
+    let fabricated = 0xDEAD_BEEFusize as *mut c_void;
+    let interior = (list as usize + 8) as *mut c_void;
+    for bad_this in [std::ptr::null_mut(), fabricated, interior] {
+        assert_eq!(unsafe { slot139(bad_this, alloc_ptr, 0, 0) }, E_INVALIDARG);
+        assert_eq!(unsafe { slot139(bad_this, 0, 0, 0) }, E_INVALIDARG);
+    }
+
+    // Null `allocator` is refused even with a live `this`, without resetting or clearing state.
+    assert_eq!(unsafe { slot139(list, 0, 0, 0) }, E_INVALIDARG);
+    assert_eq!(unsafe { slot139(list, 0, 0, 1) }, E_INVALIDARG);
+    assert_eq!(snapshot(&cl), before);
+    assert!(cl.state.collect_closed_segments().is_some());
+    assert_eq!(host.reset_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(cl.ref_count(), 1);
+
+    // Dropped/stale command-list pointer is refused without dereference.
+    let stale_addr: usize;
+    let stale_vtbl: *const usize;
+    {
+        let tmp = new_list(D3D12_COMMAND_LIST_TYPE_DIRECT);
+        stale_vtbl = raw_vtbl(&tmp);
+        stale_addr = tmp.as_void_ptr() as usize;
+    }
+    let stale_139 = slot_fn!(stale_vtbl, 139usize, XboxGraphicsCommandListExtensionFn);
+    assert_eq!(
+        unsafe { stale_139(stale_addr as *mut c_void, alloc_ptr, 0, 0) },
+        E_INVALIDARG
+    );
+}
+
+#[test]
+fn slot_139_resets_closed_list_clears_state_and_reopens_for_recording() {
+    let host = Arc::new(RecordingHost::default());
+    let host_dyn: Arc<dyn HostGpu> = Arc::clone(&host) as Arc<dyn HostGpu>;
+    let cl = new_list_with_host(Arc::clone(&host), D3D12_COMMAND_LIST_TYPE_DIRECT);
+    let alloc = new_command_allocator(D3D12_COMMAND_LIST_TYPE_DIRECT);
+    let pso = new_compute_pipeline(host_dyn, ComputePipelineId::new(7, 1));
+    let list = cl.as_void_ptr();
+    let vtbl = raw_vtbl(&cl);
+    let close = slot_fn!(vtbl, 9usize, CloseFn);
+    let dispatch = slot_fn!(vtbl, 14usize, DispatchFn);
+    let slot131 = slot_fn!(vtbl, 131usize, XboxGraphicsCommandListExtensionFn);
+    let slot132 = slot_fn!(vtbl, 132usize, XboxGraphicsCommandListExtensionFn);
+    let slot139 = slot_fn!(vtbl, 139usize, XboxGraphicsCommandListExtensionFn);
+
+    type SetPsoFn = unsafe extern "win64" fn(*mut c_void, *mut c_void);
+    let set_pso = slot_fn!(vtbl, 25usize, SetPsoFn);
+    unsafe { set_pso(list, pso.as_void_ptr()) };
+    unsafe { dispatch(list, 1, 1, 1) };
+    assert_eq!(unsafe { slot132(list, 0x77, 0, 0) }, S_OK);
+    assert_eq!(unsafe { slot131(list, 0x88, 0x99, 0) }, S_OK);
+    assert_eq!(unsafe { close(list) }, S_OK);
+    assert!(cl.state.collect_closed_segments().is_some());
+    assert_eq!(host.dispatch_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(host.reset_calls.load(Ordering::Relaxed), 0);
+
+    // Reset via slot 139 clears ext_slot_131/132 state, resets the host command list, and reopens.
+    assert_eq!(
+        unsafe { slot139(list, alloc.as_void_ptr() as usize, 0, 0) },
+        S_OK
+    );
+    assert_eq!(host.reset_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(snapshot(&cl), XboxCmdlistExtStateSnapshot::default());
+    assert!(cl.state.collect_closed_segments().is_none());
+    assert_eq!(cl.ref_count(), 1);
+
+    // Subsequent commands and Close() succeed cleanly.
+    unsafe { set_pso(list, pso.as_void_ptr()) };
+    unsafe { dispatch(list, 2, 1, 1) };
+    assert_eq!(host.dispatch_calls.load(Ordering::Relaxed), 2);
+    assert_eq!(unsafe { close(list) }, S_OK);
+    assert!(cl.state.collect_closed_segments().is_some());
+}
+
+#[test]
+fn slot_139_binds_initial_pso_and_accepts_flags_with_upper_residue() {
+    let host = Arc::new(RecordingHost::default());
+    let host_dyn: Arc<dyn HostGpu> = Arc::clone(&host) as Arc<dyn HostGpu>;
+    let cl = new_list_with_host(Arc::clone(&host), D3D12_COMMAND_LIST_TYPE_COMPUTE);
+    let alloc = new_command_allocator(D3D12_COMMAND_LIST_TYPE_COMPUTE);
+    let pso_id = ComputePipelineId::new(42, 1);
+    let pso = new_compute_pipeline(host_dyn, pso_id);
+    let list = cl.as_void_ptr();
+    let vtbl = raw_vtbl(&cl);
+    let close = slot_fn!(vtbl, 9usize, CloseFn);
+    let slot139 = slot_fn!(vtbl, 139usize, XboxGraphicsCommandListExtensionFn);
+
+    assert_eq!(unsafe { close(list) }, S_OK);
+    assert_eq!(
+        host.bound_compute_pipelines
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .len(),
+        0
+    );
+
+    // Non-null `initial_state` PSO binds after reset via slot 139.
+    assert_eq!(
+        unsafe {
+            slot139(
+                list,
+                alloc.as_void_ptr() as usize,
+                pso.as_void_ptr() as usize,
+                0,
+            )
+        },
+        S_OK
+    );
+    assert_eq!(
+        *host
+            .bound_compute_pipelines
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()),
+        vec![pso_id]
+    );
+    assert_eq!(unsafe { close(list) }, S_OK);
+
+    // Nonzero 32-bit flags and upper-32-bit residue in `r9` are accepted cleanly.
+    for flags in [1usize, 0xFFFF_FFFF_0000_0001usize, usize::MAX] {
+        assert_eq!(
+            unsafe { slot139(list, alloc.as_void_ptr() as usize, 0, flags) },
+            S_OK
+        );
+        assert_eq!(unsafe { close(list) }, S_OK);
+    }
+    assert_eq!(host.reset_calls.load(Ordering::Relaxed), 4);
 }
