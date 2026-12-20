@@ -13,10 +13,11 @@ use nyxia_d3d12::dxil_scan::{DxilScanOptions, DxilScanner};
 use nyxia_d3d12::nobc_fssm::{
     FSSM_MAGIC, FSSM_MIN_HEADER_BYTES, FSSM_VERSION, FssmDiagHeader, FssmTable1Entry,
     FssmUserDataEntry, MAX_FSSM_HDR_DIAG_LINES, MAX_FSSM_SGPR_DIAG_LINES,
-    MAX_FSSM_UNCOMPRESSED_BYTES, MAX_FSSM_VGPR_DIAG_LINES, NOBC_MAGIC, S_CODE_END, S_ENDPGM,
-    XBCH_HEADER_BYTES, XBCH_MAGIC, XBCH_VERSION, collect_uncovered_sgpr_insts_from_isa,
-    compile_nobc_fssm_to_spirv, format_fssm_compute_hdr_diag, format_fssm_hdr_diag,
-    format_fssm_sgpr_diag, format_fssm_vgpr_diag, has_xbch_tail, is_nobc_dxil, unpack_nobc_fssm,
+    MAX_FSSM_SPV_ERR_DIAG_LINES, MAX_FSSM_UNCOMPRESSED_BYTES, MAX_FSSM_VGPR_DIAG_LINES, NOBC_MAGIC,
+    S_CODE_END, S_ENDPGM, XBCH_HEADER_BYTES, XBCH_MAGIC, XBCH_VERSION,
+    collect_uncovered_sgpr_insts_from_isa, compile_nobc_fssm_to_spirv,
+    format_fssm_compute_hdr_diag, format_fssm_hdr_diag, format_fssm_sgpr_diag,
+    format_fssm_spv_err_diag, format_fssm_vgpr_diag, has_xbch_tail, is_nobc_dxil, unpack_nobc_fssm,
     unpack_nobc_fssm_with_limit,
 };
 use nyxia_d3d12::root_sig::{NyrsRootSignature, RootParamMeta};
@@ -5891,6 +5892,21 @@ fn format_fssm_compute_hdr_diag_includes_hdr_nz_table1_and_cs_io() {
         "unexpected tail_after_ud: {line}"
     );
     assert!(
+        line.contains(&format!(
+            "preamble={{len_ok=false,hdr_match=false,tag4_match=false,tag7_match=false,stripped=false,isa_len=0x{:x}}}",
+            isa_bytes.len()
+        )),
+        "unexpected preamble: {line}"
+    );
+    assert!(
+        line.contains("code_head=[s_add_u32@0x0,v_add_nc_u32@0x4,ds_read_b32@0x8,s_endpgm@0x10]"),
+        "unexpected mnemonic code_head: {line}"
+    );
+    assert!(
+        !line.contains("cs_io_post_preamble="),
+        "non-preamble compute shader should omit cs_io_post_preamble: {line}"
+    );
+    assert!(
         !line.contains("0xabcdef01,"),
         "word before 0x10 leaked into hdr_nz: {line}"
     );
@@ -5922,6 +5938,14 @@ fn format_fssm_compute_hdr_diag_includes_hdr_nz_table1_and_cs_io() {
     assert!(
         simple_line.contains("cs_io={w32=ok(vgprs=[v0,v1],sgprs=[],lds=false)}"),
         "unexpected simple cs_io: {simple_line}"
+    );
+    assert!(
+        simple_line.contains("code_head=[v_add_nc_u32@0x0,s_endpgm@0x4]"),
+        "expected mnemonic code_head: {simple_line}"
+    );
+    assert!(
+        !simple_line.contains("isa_head=["),
+        "raw isa_head must never be emitted: {simple_line}"
     );
 
     // Truncated/invalid ISA reports a sanitized decode_err without panicking or leaking raw words.
@@ -5967,9 +5991,13 @@ fn format_fssm_compute_hdr_diag_includes_hdr_nz_table1_and_cs_io() {
     assert_diag_privacy_invariants(&ir_err_line, "[nyxia-d3d12] fssm_hdr_diag ");
     assert!(
         ir_err_line.contains(
-            "cs_io={w32=err(GFX10 code at 0x0: s_movrels_b32 is not supported),w64=err(GFX10 code at 0x0: s_movrels_b32 is not supported)}"
+            "cs_io={w32=err(GFX10 code at 0x0: s_movrels_b32 is not supported),w64=err(GFX10 code at 0x0: s_movrels_b32 is not supported),first_op=s_movrels_b32@0x0}"
         ),
-        "expected w32 and w64 ir errors: {ir_err_line}"
+        "expected w32 and w64 ir errors with mnemonic-only first_op: {ir_err_line}"
+    );
+    assert!(
+        !ir_err_line.contains("0xbe802e01"),
+        "raw opcode dword must never leak into first_op: {ir_err_line}"
     );
 }
 
@@ -6056,6 +6084,10 @@ fn format_fssm_compute_hdr_diag_excludes_isa_and_caps_hdr_nz() {
     assert!(
         short_line.contains("tail_after_ud=[] "),
         "expected empty tail_after_ud: {short_line}"
+    );
+    assert!(
+        short_line.contains("code_head=[s_endpgm@0x0] "),
+        "expected decoded mnemonic code_head without raw ISA dwords: {short_line}"
     );
 }
 
@@ -6179,7 +6211,7 @@ fn format_fssm_compute_hdr_diag_logs_hdr_windows_and_tail_after_ud() {
     );
     assert!(
         !mid_line.contains("0xbadc0de7"),
-        "ISA bytes leaked into hdr_130_140: {mid_line}"
+        "ISA bytes leaked into hdr_130_140 or code_head: {mid_line}"
     );
 }
 
@@ -6246,4 +6278,259 @@ fn fssm_compute_hdr_diag_trace_emits_distinct_headers_and_fails_closed() {
     }
     assert!(hdr_lines[0].contains("0x2c:0x00000040"));
     assert!(hdr_lines[1].contains("0x2c:0x00000080"));
+}
+
+#[test]
+fn format_fssm_compute_hdr_diag_caps_code_head_and_reports_preamble_flags() {
+    // 1. 20 decoded instructions -> code_head emits at most 16 mnemonics and zero raw dwords.
+    let mut many_words: Vec<u32> = (0..19u32).map(|_| vop2(0x25, 3, 1, 0x100)).collect();
+    many_words.push(S_ENDPGM);
+    let many_bytes = words_to_bytes(&many_words);
+    let code_off = 0x100usize;
+    let code_end = code_off + many_bytes.len();
+    let mut raw = vec![0u8; code_end];
+    raw[0x00..0x04].copy_from_slice(&FSSM_MAGIC);
+    raw[0x04..0x08].copy_from_slice(&FSSM_VERSION.to_le_bytes());
+    raw[0xC0..0xC4].copy_from_slice(&(code_off as u32).to_le_bytes());
+    raw[0xC8..0xCC].copy_from_slice(&(many_bytes.len() as u32).to_le_bytes());
+    raw[0xE8..0xEC].copy_from_slice(&(code_end as u32).to_le_bytes());
+    raw[0xF0..0xF4].copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+    raw[code_off..code_end].copy_from_slice(&many_bytes);
+
+    let hdr = FssmDiagHeader::from_raw(&raw, 2, code_off, code_end);
+    let capped_line =
+        format_fssm_compute_hdr_diag("cap-test", hdr, &raw, &[], &many_bytes, &[], None);
+    assert_diag_privacy_invariants(&capped_line, "[nyxia-d3d12] fssm_hdr_diag ");
+    let ch_start = capped_line.find("code_head=[").expect("code_head") + "code_head=[".len();
+    let ch_end = capped_line[ch_start..].find(']').expect("code_head close") + ch_start;
+    let ch_items: Vec<&str> = capped_line[ch_start..ch_end].split(',').collect();
+    assert_eq!(ch_items.len(), 16, "expected 16 mnemonics: {ch_items:?}");
+    assert_eq!(ch_items[0], "v_add_nc_u32@0x0");
+    assert_eq!(ch_items[15], "v_add_nc_u32@0x3c");
+    assert!(!capped_line.contains(&format!("0x{:08x}", vop2(0x25, 3, 1, 0x100))));
+    assert!(!capped_line.contains(&format!("0x{S_ENDPGM:08x}")));
+
+    // 2. Recognized preamble (0x28 bytes): stripped=true, zero raw preamble dwords,
+    //    and no cs_io_post_preamble fallback needed.
+    let mut with_preamble = vec![
+        0x0000_0000u32,
+        0x0000_0000,
+        0x0000_0000,
+        0x0000_0000,
+        0xD580_0001,
+        0x0000_0002,
+        0x0000_0003,
+        0xD580_0004,
+        0x0000_0005,
+        0x0000_0006,
+    ];
+    let body_words = [vop2(0x25, 3, 1, 0x100), S_ENDPGM];
+    with_preamble.extend_from_slice(&body_words);
+    let fssm = build_fssm_image_with_user_data(&with_preamble, 3, None, None, &[]);
+    let dxil = wrap_fssm_in_nobc_dxil(5, &fssm);
+    let unpacked = unpack_nobc_fssm(&dxil).expect("unpack preamble CS");
+    let pre_hdr = FssmDiagHeader::from_raw(
+        &unpacked.raw,
+        unpacked.section_count,
+        unpacked.code_off,
+        unpacked.code_end,
+    );
+    let pre_line = format_fssm_compute_hdr_diag(
+        "preamble",
+        pre_hdr,
+        &unpacked.raw,
+        &unpacked.table1,
+        &unpacked.isa,
+        &unpacked.user_data,
+        None,
+    );
+    assert_diag_privacy_invariants(&pre_line, "[nyxia-d3d12] fssm_hdr_diag ");
+    assert!(
+        pre_line.contains(&format!(
+            "preamble={{len_ok=true,hdr_match=true,tag4_match=true,tag7_match=true,stripped=true,isa_len=0x{:x}}}",
+            body_words.len() * 4
+        )),
+        "expected recognized preamble flags: {pre_line}"
+    );
+    assert!(
+        pre_line.contains("code_head=[v_add_nc_u32@0x0,s_endpgm@0x4]"),
+        "expected post-preamble mnemonics: {pre_line}"
+    );
+    assert!(!pre_line.contains("0xd5800001"));
+    assert!(!pre_line.contains("cs_io_post_preamble="));
+
+    // 3. Unrecognized preamble header with matching tag4/tag7 records: stripped=false,
+    //    hdr_match=false, tag4_match=true, tag7_match=true, and appends cs_io_post_preamble.
+    let mut alt_preamble = vec![
+        0x0000_0002u32,
+        0x0000_0002,
+        0x0000_0000,
+        0x0000_0000,
+        0xD580_0001,
+        0x0000_0002,
+        0x0000_0003,
+        0xD580_0004,
+        0x0000_0005,
+        0x0000_0006,
+    ];
+    alt_preamble.extend_from_slice(&body_words);
+    let alt_fssm = build_fssm_image_with_user_data(&alt_preamble, 3, None, None, &[]);
+    let alt_dxil = wrap_fssm_in_nobc_dxil(5, &alt_fssm);
+    let alt_unpacked = unpack_nobc_fssm(&alt_dxil).expect("unpack alt preamble CS");
+    let alt_hdr = FssmDiagHeader::from_raw(
+        &alt_unpacked.raw,
+        alt_unpacked.section_count,
+        alt_unpacked.code_off,
+        alt_unpacked.code_end,
+    );
+    let alt_line = format_fssm_compute_hdr_diag(
+        "alt-preamble",
+        alt_hdr,
+        &alt_unpacked.raw,
+        &alt_unpacked.table1,
+        &alt_unpacked.isa,
+        &alt_unpacked.user_data,
+        None,
+    );
+    assert_diag_privacy_invariants(&alt_line, "[nyxia-d3d12] fssm_hdr_diag ");
+    assert!(
+        alt_line.contains(&format!(
+            "preamble={{len_ok=true,hdr_match=false,tag4_match=true,tag7_match=true,stripped=false,isa_len=0x{:x}}}",
+            alt_preamble.len() * 4
+        )),
+        "expected unmatched hdr preamble flags: {alt_line}"
+    );
+    assert!(
+        alt_line.contains("cs_io_post_preamble={w32=ok(vgprs=[v0,v1],sgprs=[],lds=false)}"),
+        "expected post-preamble IO probe: {alt_line}"
+    );
+    assert!(!alt_line.contains("0xd5800001"));
+
+    // 4. Inverted code_off >= code_end emits all-false preamble flags and empty code_head=[] safely.
+    let mut bad_hdr = hdr;
+    bad_hdr.code_off = code_end;
+    bad_hdr.code_end = code_off;
+    let empty_line = format_fssm_compute_hdr_diag("empty", bad_hdr, &raw, &[], &[], &[], None);
+    assert!(empty_line.contains(
+        "preamble={len_ok=false,hdr_match=false,tag4_match=false,tag7_match=false,stripped=false,isa_len=0x0}"
+    ));
+    assert!(empty_line.contains("code_head=[] "));
+}
+
+#[test]
+fn format_fssm_spv_err_diag_sanitizes_and_includes_header_fields() {
+    let code_off = 0x100usize;
+    let code_end = 0x120usize;
+    let mut raw = vec![0u8; code_end];
+    raw[0xF8..0xFC].copy_from_slice(&5u32.to_le_bytes());
+    raw[0xFC..0x100].copy_from_slice(&2u32.to_le_bytes());
+    let hdr = FssmDiagHeader::from_raw(&raw, 4, code_off, code_end);
+
+    let noisy = format!("  line1\n  C:\\path\\to/file\t\u{00e9} {}", "a".repeat(160));
+    let line = format_fssm_spv_err_diag(ShaderStage::Fragment, "emit_fragment", &noisy, hdr, &raw);
+    assert_diag_privacy_invariants(&line, "[nyxia-d3d12] fssm_spv_err_diag ");
+    assert!(line.contains("stage=fragment phase=emit_fragment "));
+    assert!(
+        line.contains("hdr={sec=4,code_off=0x100,code_end=0x120,ud_cnt=2,t1_cnt=5}"),
+        "unexpected hdr fields: {line}"
+    );
+    let err_start = line.find("err=").expect("err=") + "err=".len();
+    let err_end = line[err_start..].find(" hdr={").expect("hdr={") + err_start;
+    let err_val = &line[err_start..err_end];
+    assert_eq!(err_val.len(), 128, "expected 128-char cap: {err_val:?}");
+    assert!(err_val.starts_with("line1 C:_path_to_file ? "));
+    assert!(err_val.is_ascii());
+
+    // Short raw before +0xF8 reports t1_cnt=0 safely.
+    let short_raw = vec![0u8; 0x80];
+    let short_hdr = FssmDiagHeader::from_raw(&short_raw, 1, 0x80, 0x80);
+    let short_line = format_fssm_spv_err_diag(
+        ShaderStage::Vertex,
+        "decode",
+        "bad op",
+        short_hdr,
+        &short_raw,
+    );
+    assert_diag_privacy_invariants(&short_line, "[nyxia-d3d12] fssm_spv_err_diag ");
+    assert!(short_line.contains("hdr={sec=1,code_off=0x80,code_end=0x80,ud_cnt=0,t1_cnt=0}"));
+}
+
+const FSSM_SPV_ERR_CHILD_ENV: &str = "NYXIA_FSSM_SPV_ERR_CHILD";
+
+#[test]
+fn fssm_spv_err_diag_child_runner() {
+    if std::env::var_os(FSSM_SPV_ERR_CHILD_ENV).is_none() {
+        return;
+    }
+    assert_eq!(MAX_FSSM_SPV_ERR_DIAG_LINES, 64);
+
+    // Emit the same ir_build failure twice -> must deduplicate to 1 line.
+    let ir_isa = [0xBE80_2E01u32, S_ENDPGM]; // s_movrels_b32 s0, s1
+    let ir_fssm = build_fssm_image_with_user_data(&ir_isa, 3, None, None, &[]);
+    let ir_dxil = wrap_fssm_in_nobc_dxil(0, &ir_fssm);
+    let ir_dxbc = build_dxbc_container(&[(b"DXIL", &ir_dxil)]);
+    let ir_container = parse_dxbc_container(&ir_dxbc).unwrap();
+    for _ in 0..2 {
+        assert!(matches!(
+            compile_nobc_fssm_to_spirv(&ir_container, &ir_dxil, ShaderStage::Fragment, None),
+            Err(ShaderBridgeError::Gfx10Spv(_))
+        ));
+    }
+
+    // Emit a distinct decode failure (invalid/truncated multi-dword instruction).
+    let dec_isa = [0xD400_0000u32]; // VOP3P / 2-dword encoding truncated to 1 dword
+    let dec_fssm = build_fssm_image_with_user_data(&dec_isa, 3, None, None, &[]);
+    let dec_dxil = wrap_fssm_in_nobc_dxil(0, &dec_fssm);
+    let dec_dxbc = build_dxbc_container(&[(b"DXIL", &dec_dxil)]);
+    let dec_container = parse_dxbc_container(&dec_dxbc).unwrap();
+    for _ in 0..2 {
+        assert!(matches!(
+            compile_nobc_fssm_to_spirv(&dec_container, &dec_dxil, ShaderStage::Fragment, None),
+            Err(ShaderBridgeError::Gfx10Spv(_))
+        ));
+    }
+}
+
+#[test]
+fn fssm_spv_err_diag_trace_emits_deduped_sanitized_lines() {
+    let exe = std::env::current_exe().expect("current test executable");
+    let out = Command::new(exe)
+        .args([
+            "--exact",
+            "fssm_spv_err_diag_child_runner",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(FSSM_SPV_ERR_CHILD_ENV, "1")
+        .env("NYXIA_TRACE_D3D12", "1")
+        .output()
+        .expect("spawn child test");
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(
+        out.status.success(),
+        "child failed:\nstdout:\n{}\nstderr:\n{stderr}",
+        String::from_utf8_lossy(&out.stdout),
+    );
+    let err_lines: Vec<&str> = stderr
+        .lines()
+        .filter(|l| l.starts_with("[nyxia-d3d12] fssm_spv_err_diag "))
+        .collect();
+    assert_eq!(
+        err_lines.len(),
+        2,
+        "expected exactly 2 deduplicated fssm_spv_err_diag lines:\n{stderr}"
+    );
+    for line in &err_lines {
+        assert_diag_privacy_invariants(line, "[nyxia-d3d12] fssm_spv_err_diag ");
+    }
+    assert!(
+        err_lines[0].contains("stage=fragment phase=ir_build err=GFX10 code at 0x0: s_movrels_b32 is not supported hdr={"),
+        "unexpected ir_build line: {}",
+        err_lines[0]
+    );
+    assert!(
+        err_lines[1].contains("stage=fragment phase=decode err=GFX10 code at 0x0:"),
+        "unexpected decode line: {}",
+        err_lines[1]
+    );
 }
