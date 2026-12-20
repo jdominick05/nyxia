@@ -136,6 +136,9 @@ pub const MAX_FSSM_HDR_DIAG_LINES: u32 = 48;
 /// Maximum number of unique `fssm_vgpr_diag` lines emitted per process.
 pub const MAX_FSSM_VGPR_DIAG_LINES: u32 = 16;
 
+/// Maximum number of unique `fssm_spv_err_diag` lines emitted per process.
+pub const MAX_FSSM_SPV_ERR_DIAG_LINES: u32 = 64;
+
 /// Maximum number of `FssmUserDataEntry` items formatted in `fssm_sgpr_diag`.
 const MAX_FSSM_DIAG_UD_ENTRIES: usize = 16;
 
@@ -183,6 +186,12 @@ const FSSM_TAIL_AFTER_UD_MAX_DWORDS: usize = 24;
 
 /// Maximum length of a sanitized `gfx10-spv` error string in `cs_io={...}`.
 const MAX_FSSM_DIAG_ERR_CHARS: usize = 64;
+
+/// Maximum length of a sanitized `gfx10-spv` error string in `fssm_spv_err_diag`.
+const MAX_FSSM_SPV_ERR_CHARS: usize = 128;
+
+/// Maximum number of leading LE `u32` dwords formatted in `code_head=[...]`.
+const FSSM_CODE_HEAD_MAX_DWORDS: usize = 16;
 
 /// Maximum number of non-zero header dword entries formatted in `hdr_nz=[...]`.
 const MAX_FSSM_HDR_NZ_ENTRIES: usize = 32;
@@ -302,12 +311,16 @@ type HdrDiagKey = (
     String,
     String,
     String,
+    String,
 );
 type VgprDiagKey = (&'static str, &'static str, Vec<u8>, String, u32, usize);
+type SpvErrDiagKey = (&'static str, &'static str, String);
 
 static SGPR_DIAG_DEDUPER: DiagDeduper<SgprDiagKey> = DiagDeduper::new(MAX_FSSM_SGPR_DIAG_LINES);
 static HDR_DIAG_DEDUPER: DiagDeduper<HdrDiagKey> = DiagDeduper::new(MAX_FSSM_HDR_DIAG_LINES);
 static VGPR_DIAG_DEDUPER: DiagDeduper<VgprDiagKey> = DiagDeduper::new(MAX_FSSM_VGPR_DIAG_LINES);
+static SPV_ERR_DIAG_DEDUPER: DiagDeduper<SpvErrDiagKey> =
+    DiagDeduper::new(MAX_FSSM_SPV_ERR_DIAG_LINES);
 
 struct FssmSgprDiagCtx<'a> {
     stage: ShaderStage,
@@ -856,7 +869,19 @@ fn format_fssm_tail_after_ud(hdr: FssmDiagHeader, raw: &[u8]) -> String {
     out
 }
 
+fn format_fssm_code_head(hdr: FssmDiagHeader, raw: &[u8]) -> String {
+    let end_limit = raw
+        .len()
+        .min(hdr.code_end)
+        .min(hdr.code_off.saturating_add(FSSM_CODE_HEAD_MAX_DWORDS * 4));
+    format_bounded_dword_window(raw, hdr.code_off, end_limit)
+}
+
 fn sanitize_diag_error(err: &str) -> String {
+    sanitize_diag_error_with_cap(err, MAX_FSSM_DIAG_ERR_CHARS)
+}
+
+fn sanitize_diag_error_with_cap(err: &str, max_chars: usize) -> String {
     let mut out = String::new();
     let mut pending_space = false;
     for ch in err.chars() {
@@ -867,13 +892,13 @@ fn sanitize_diag_error(err: &str) -> String {
             continue;
         }
         if pending_space {
-            if out.len() >= MAX_FSSM_DIAG_ERR_CHARS {
+            if out.len() >= max_chars {
                 break;
             }
             out.push(' ');
             pending_space = false;
         }
-        if out.len() >= MAX_FSSM_DIAG_ERR_CHARS {
+        if out.len() >= max_chars {
             break;
         }
         let mapped = match ch {
@@ -941,6 +966,18 @@ fn format_fssm_io_from_builders<E32: std::fmt::Display, E64: std::fmt::Display>(
     }
 }
 
+fn format_first_decoded_op(isa: &[u8], decoded: &[gfx10::Instruction]) -> String {
+    if let Some(inst) = decoded.first() {
+        let name = inst.name().unwrap_or("unknown");
+        let w0 = inst.words.first().copied().unwrap_or(0);
+        format!("{name}@0x{:x}=0x{w0:08x}", inst.offset)
+    } else if isa.len() >= 4 {
+        format!("raw=0x{:08x}", read_u32_le(isa, 0))
+    } else {
+        "empty".to_string()
+    }
+}
+
 fn format_fssm_compute_io_summary(
     isa: &[u8],
     user_data: &[FssmUserDataEntry],
@@ -951,13 +988,21 @@ fn format_fssm_compute_io_summary(
         Err(e) => return format!("decode_err({})", sanitize_diag_error(&e.to_string())),
     };
     let covered_sgprs = compute_covered_sgprs(user_data, table1);
-    format_fssm_io_from_builders(
+    let summary = format_fssm_io_from_builders(
         isa.len(),
         &decoded,
         &covered_sgprs,
         ir::build(isa, false, 256),
         || ir::build(isa, true, 256),
-    )
+    );
+    if summary.contains("=ok(") {
+        summary
+    } else {
+        format!(
+            "{summary},first_op={}",
+            format_first_decoded_op(isa, &decoded)
+        )
+    }
 }
 
 /// Returns `true` only when `[hdr.code_off, hdr.code_end)` is strictly in bounds
@@ -1221,8 +1266,10 @@ pub fn format_fssm_hdr_diag(
 /// shader, appending bounded non-zero header register dwords (`hdr_nz=[...]`),
 /// fixed header windows (`hdr_04_10=[...]`, `hdr_130_140=[...]`), container length
 /// (`raw_len=0x...`), bounded post-user-data tail dwords (`tail_after_ud=[...]`),
-/// optional decoded Table 1 summary (`t1=[...]`), and lightweight Wave32/Wave64
-/// entry IO/LDS usage (`cs_io={...}`).
+/// bounded leading raw code dwords before preamble stripping (`code_head=[...]`),
+/// post-trim/preamble ISA length (`isa_len=0x...`), optional `isa_head=[...]` when
+/// `isa` does not start at `hdr.code_off`, optional decoded Table 1 summary
+/// (`t1=[...]`), and lightweight Wave32/Wave64 entry IO/LDS usage (`cs_io={...}`).
 ///
 /// Non-compute [`format_fssm_hdr_diag`] formatting is intentionally left unchanged.
 #[must_use]
@@ -1237,6 +1284,7 @@ pub fn format_fssm_compute_hdr_diag(
 ) -> String {
     let hdr_nz = format_fssm_hdr_nz_window(raw, hdr.code_off);
     let hdr_130_140 = format_fssm_hdr_130_140_window(raw, hdr.code_off);
+    let code_head = format_fssm_code_head(hdr, raw);
     let t1_summary = if table1.is_empty() {
         String::new()
     } else {
@@ -1248,6 +1296,7 @@ pub fn format_fssm_compute_hdr_diag(
         raw,
         &hdr_nz,
         &hdr_130_140,
+        &code_head,
         &t1_summary,
         isa,
         user_data,
@@ -1263,6 +1312,7 @@ fn format_fssm_compute_hdr_diag_with_parts(
     raw: &[u8],
     hdr_nz: &str,
     hdr_130_140: &str,
+    code_head: &str,
     t1_summary: &str,
     isa: &[u8],
     user_data: &[FssmUserDataEntry],
@@ -1275,15 +1325,48 @@ fn format_fssm_compute_hdr_diag_with_parts(
     let tail_after_ud = format_fssm_tail_after_ud(hdr, raw);
     let _ = write!(
         line,
-        " hdr_nz=[{hdr_nz}] hdr_04_10=[{hdr_04_10}] hdr_130_140=[{hdr_130_140}] raw_len=0x{:x} tail_after_ud=[{tail_after_ud}]",
+        " hdr_nz=[{hdr_nz}] hdr_04_10=[{hdr_04_10}] hdr_130_140=[{hdr_130_140}] raw_len=0x{:x} tail_after_ud=[{tail_after_ud}] code_head=[{code_head}] isa_len=0x{:x}",
         raw.len(),
+        isa.len(),
     );
+    let raw_code_slice = raw
+        .get(hdr.code_off..hdr.code_end.min(raw.len()))
+        .unwrap_or(&[]);
+    if !isa.is_empty() && !raw_code_slice.starts_with(isa) {
+        let isa_head_limit = isa.len().min(FSSM_CODE_HEAD_MAX_DWORDS * 4);
+        let isa_head = format_bounded_dword_window(isa, 0, isa_head_limit);
+        let _ = write!(line, " isa_head=[{isa_head}]");
+    }
     if !t1_summary.is_empty() {
         let _ = write!(line, " t1=[{t1_summary}]");
     }
     let cs_io = format_fssm_compute_io_summary(isa, user_data, table1);
     let _ = write!(line, " cs_io={{{cs_io}}}");
     line
+}
+
+/// Format a single-line, privacy-safe `fssm_spv_err_diag` trace record.
+#[must_use]
+pub fn format_fssm_spv_err_diag(
+    stage: ShaderStage,
+    phase: &str,
+    err: &str,
+    hdr: FssmDiagHeader,
+    raw: &[u8],
+) -> String {
+    let sanitized_err = sanitize_diag_error_with_cap(err, MAX_FSSM_SPV_ERR_CHARS);
+    let t1_cnt = read_fssm_t1_count(hdr, raw);
+    format!(
+        "[nyxia-d3d12] fssm_spv_err_diag stage={} phase={} err={} hdr={{sec={},code_off=0x{:x},code_end=0x{:x},ud_cnt={},t1_cnt={}}}",
+        stage_label(Some(stage)),
+        phase,
+        sanitized_err,
+        hdr.section_count,
+        hdr.code_off,
+        hdr.code_end,
+        hdr.user_data_count,
+        t1_cnt,
+    )
 }
 
 /// Format a single-line, privacy-safe `fssm_vgpr_diag` trace record.
@@ -1399,6 +1482,7 @@ fn maybe_emit_fssm_hdr_diag(
         String::new(),
         String::new(),
         String::new(),
+        String::new(),
     );
     if !HDR_DIAG_DEDUPER.try_acquire(key) {
         return;
@@ -1426,6 +1510,7 @@ fn maybe_emit_fssm_compute_hdr_diag(
     let root_sig_summary = format_root_sig_summary(root_sig);
     let hdr_nz = format_fssm_hdr_nz_window(&unpacked.raw, hdr.code_off);
     let hdr_130_140 = format_fssm_hdr_130_140_window(&unpacked.raw, hdr.code_off);
+    let code_head = format_fssm_code_head(hdr, &unpacked.raw);
     let t1_summary = if unpacked.table1.is_empty() {
         String::new()
     } else {
@@ -1441,6 +1526,7 @@ fn maybe_emit_fssm_compute_hdr_diag(
         root_sig_summary,
         hdr_nz.clone(),
         hdr_130_140.clone(),
+        code_head.clone(),
         t1_summary.clone(),
     );
     if !HDR_DIAG_DEDUPER.try_acquire(key) {
@@ -1454,12 +1540,40 @@ fn maybe_emit_fssm_compute_hdr_diag(
             &unpacked.raw,
             &hdr_nz,
             &hdr_130_140,
+            &code_head,
             &t1_summary,
             &unpacked.isa,
             &unpacked.user_data,
             &unpacked.table1,
             root_sig,
         )
+    );
+}
+
+fn maybe_emit_fssm_spv_err_diag(
+    stage: ShaderStage,
+    phase: &'static str,
+    err: &gfx10_spv::ShaderError,
+    unpacked: &UnpackedFssm,
+) {
+    if !crate::trace::d3d12_trace_enabled() || SPV_ERR_DIAG_DEDUPER.is_full() {
+        return;
+    }
+    let err_str = err.to_string();
+    let sanitized_err = sanitize_diag_error_with_cap(&err_str, MAX_FSSM_SPV_ERR_CHARS);
+    let key = (stage_label(Some(stage)), phase, sanitized_err);
+    if !SPV_ERR_DIAG_DEDUPER.try_acquire(key) {
+        return;
+    }
+    let hdr = FssmDiagHeader::from_raw(
+        &unpacked.raw,
+        unpacked.section_count,
+        unpacked.code_off,
+        unpacked.code_end,
+    );
+    eprintln!(
+        "{}",
+        format_fssm_spv_err_diag(stage, phase, &err_str, hdr, &unpacked.raw)
     );
 }
 
@@ -2416,9 +2530,14 @@ pub fn compile_nobc_fssm_to_spirv(
         ));
     }
 
+    let spv_err = |phase: &'static str, err: gfx10_spv::ShaderError| -> ShaderBridgeError {
+        maybe_emit_fssm_spv_err_diag(expected_stage, phase, &err, &unpacked);
+        ShaderBridgeError::Gfx10Spv(err)
+    };
+
     // Validate raw decoding upfront and build wave32 SSA IR.
-    let decoded = gfx10::decode(&unpacked.isa)?;
-    let mut program = ir::build(&unpacked.isa, false, 256)?;
+    let decoded = gfx10::decode(&unpacked.isa).map_err(|e| spv_err("decode", e))?;
+    let mut program = ir::build(&unpacked.isa, false, 256).map_err(|e| spv_err("ir_build", e))?;
 
     validate_stage_exports(&program, expected_stage)?;
 
@@ -2472,7 +2591,8 @@ pub fn compile_nobc_fssm_to_spirv(
                 ))?;
             patched_isa[off..end].copy_from_slice(&S_NOP_0.to_le_bytes());
         }
-        program = ir::build(&patched_isa, false, 256)?;
+        program =
+            ir::build(&patched_isa, false, 256).map_err(|e| spv_err("ir_build_patched", e))?;
     }
 
     let io_inputs = derive_stage_inputs(
@@ -2499,9 +2619,11 @@ pub fn compile_nobc_fssm_to_spirv(
             &bindings,
             VertexOptions::default(),
             &widths,
-        )?,
+        )
+        .map_err(|e| spv_err("emit_vertex", e))?,
         ShaderStage::Fragment => {
-            emit_fragment_root_with(&program, &io, &root_block, &bindings, &widths)?
+            emit_fragment_root_with(&program, &io, &root_block, &bindings, &widths)
+                .map_err(|e| spv_err("emit_fragment", e))?
         }
         _ => unreachable!("guarded above"),
     };
@@ -4404,6 +4526,15 @@ mod tests {
         assert!(vgpr_deduper.is_full());
         assert_eq!(vgpr_deduper.emitted_count(), MAX_FSSM_VGPR_DIAG_LINES);
         assert!(!vgpr_deduper.try_acquire(MAX_FSSM_VGPR_DIAG_LINES));
+
+        let spv_err_deduper: DiagDeduper<u32> = DiagDeduper::new(MAX_FSSM_SPV_ERR_DIAG_LINES);
+        for i in 0..MAX_FSSM_SPV_ERR_DIAG_LINES {
+            assert!(spv_err_deduper.try_acquire(i));
+            assert!(!spv_err_deduper.try_acquire(i));
+        }
+        assert!(spv_err_deduper.is_full());
+        assert_eq!(spv_err_deduper.emitted_count(), MAX_FSSM_SPV_ERR_DIAG_LINES);
+        assert!(!spv_err_deduper.try_acquire(MAX_FSSM_SPV_ERR_DIAG_LINES));
     }
 
     #[test]
