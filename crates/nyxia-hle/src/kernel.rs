@@ -1493,13 +1493,9 @@ impl KernelContext {
 
         match self.vfs.open(&norm) {
             Ok(vfs_handle) => {
-                let size = vfs_handle.size();
-                let handle = self.handles.insert_file(FileHandleState {
-                    vfs_handle,
-                    path: norm,
-                    cursor: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-                    size,
-                });
+                let handle = self
+                    .handles
+                    .insert_file(Arc::new(FileHandleState::new(vfs_handle, norm)));
                 let err = if creation_disposition == OPEN_ALWAYS {
                     ERROR_ALREADY_EXISTS
                 } else {
@@ -1522,17 +1518,17 @@ impl KernelContext {
     /// Read up to `buf.len()` bytes sequentially from file `handle`, advancing its cursor.
     pub fn read_file(&self, handle: u64, buf: &mut [u8]) -> HleResult<u32> {
         let h = HleHandle::from_raw(handle);
-        let read = self.handles.with_file_mut(h, |state| {
-            let cur = state.cursor.load(std::sync::atomic::Ordering::Acquire);
-            if buf.is_empty() || cur >= state.size {
-                return Ok(0u32);
-            }
-            let n = self.vfs.read_at(&state.vfs_handle, cur, buf)?;
-            state.cursor.store(
-                cur.saturating_add(n as u64),
-                std::sync::atomic::Ordering::Release,
-            );
-            u32::try_from(n).map_err(|_| HleError::InvalidArgument("read size exceeds u32".into()))
+        let read = self.handles.get_file(h).and_then(|state| {
+            state.with_cursor_mut(|cur| {
+                if buf.is_empty() || *cur >= state.size {
+                    return Ok(0u32);
+                }
+                let n = self.vfs.read_at(&state.vfs_handle, *cur, buf)?;
+                let bytes_read = u32::try_from(n)
+                    .map_err(|_| HleError::InvalidArgument("read size exceeds u32".into()))?;
+                *cur = cur.saturating_add(n as u64);
+                Ok(bytes_read)
+            })
         });
         match &read {
             Ok(_) => set_last_error(ERROR_SUCCESS),
@@ -1549,7 +1545,7 @@ impl KernelContext {
     /// and `!buf.is_empty()`.
     pub fn read_file_at(&self, handle: u64, offset: u64, buf: &mut [u8]) -> HleResult<(u32, bool)> {
         let h = HleHandle::from_raw(handle);
-        let read = self.handles.with_file_mut(h, |state| {
+        let read = self.handles.get_file(h).and_then(|state| {
             if buf.is_empty() {
                 return Ok((0u32, false));
             }
@@ -1578,27 +1574,27 @@ impl KernelContext {
         move_method: u32,
     ) -> HleResult<u64> {
         let h = HleHandle::from_raw(handle);
-        let res = self.handles.with_file_mut(h, |state| {
-            let anchor = match move_method {
-                FILE_BEGIN => 0i128,
-                FILE_CURRENT => i128::from(state.cursor.load(std::sync::atomic::Ordering::Acquire)),
-                FILE_END => i128::from(state.size),
-                _ => {
-                    return Err(HleError::InvalidArgument(format!(
-                        "unsupported move_method {move_method}"
-                    )));
+        let res = self.handles.get_file(h).and_then(|state| {
+            state.with_cursor_mut(|cur| {
+                let anchor = match move_method {
+                    FILE_BEGIN => 0i128,
+                    FILE_CURRENT => i128::from(*cur),
+                    FILE_END => i128::from(state.size),
+                    _ => {
+                        return Err(HleError::InvalidArgument(format!(
+                            "unsupported move_method {move_method}"
+                        )));
+                    }
+                };
+                let target = anchor + i128::from(distance);
+                if target < 0 {
+                    return Err(HleError::InvalidArgument("negative file seek".into()));
                 }
-            };
-            let target = anchor + i128::from(distance);
-            if target < 0 {
-                return Err(HleError::InvalidArgument("negative file seek".into()));
-            }
-            let next = u64::try_from(target)
-                .map_err(|_| HleError::InvalidArgument("file seek offset overflow".into()))?;
-            state
-                .cursor
-                .store(next, std::sync::atomic::Ordering::Release);
-            Ok(next)
+                let next = u64::try_from(target)
+                    .map_err(|_| HleError::InvalidArgument("file seek offset overflow".into()))?;
+                *cur = next;
+                Ok(next)
+            })
         });
         match &res {
             Ok(_) => set_last_error(ERROR_SUCCESS),
@@ -1614,7 +1610,7 @@ impl KernelContext {
     /// Query the byte length of opened file `handle`.
     pub fn get_file_size_ex(&self, handle: u64) -> HleResult<u64> {
         let h = HleHandle::from_raw(handle);
-        let res = self.handles.with_file_mut(h, |state| Ok(state.size));
+        let res = self.handles.get_file(h).map(|state| state.size);
         match &res {
             Ok(_) => set_last_error(ERROR_SUCCESS),
             Err(HleError::InvalidHandle(_)) => set_last_error(ERROR_INVALID_HANDLE),
@@ -3987,11 +3983,7 @@ pub mod abi {
             set_last_error(ERROR_INVALID_PARAMETER);
             return 0;
         }
-        if ctx
-            .handles()
-            .with_file_mut(HleHandle::from_raw(h_file), |_| Ok(()))
-            .is_err()
-        {
+        if ctx.handles().get_file(HleHandle::from_raw(h_file)).is_err() {
             set_last_error(ERROR_INVALID_HANDLE);
             if crate::trace::hle_trace_stderr_enabled() {
                 crate::trace::record_hle_call(format!(
@@ -5376,7 +5368,7 @@ pub mod abi {
             };
             if ctx
                 .handles
-                .with_file_mut(HleHandle::from_raw(h_file as u64), |_| Ok(()))
+                .get_file(HleHandle::from_raw(h_file as u64))
                 .is_ok()
             {
                 return 1; // FILE_TYPE_DISK

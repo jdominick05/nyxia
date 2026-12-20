@@ -31,16 +31,51 @@ impl HleHandle {
 }
 
 /// State associated with an opened read-only [`TitleVfs`](nyxia_vfs::TitleVfs) file handle.
-#[derive(Debug, Clone)]
+///
+/// Stored behind an `Arc` in [`HandleObject::File`] so [`HandleTable`] only clones the
+/// reference under its global mutex and releases that mutex before backing VFS I/O runs.
+#[derive(Debug)]
 pub struct FileHandleState {
     /// Underlying lock-free VFS file handle.
     pub vfs_handle: VfsFileHandle,
     /// Normalized VFS path used to open the file.
     pub path: String,
-    /// Shared sequential read cursor in bytes (shared across `DuplicateHandle`).
-    pub cursor: Arc<AtomicU64>,
+    /// Sequential read cursor in bytes, protected by a per-file mutex (shared across
+    /// `DuplicateHandle` via `Arc<FileHandleState>`).
+    ///
+    /// Positioned (`OVERLAPPED`) reads bypass this mutex and call
+    /// [`TitleVfs::read_at`](nyxia_vfs::TitleVfs::read_at) concurrently.
+    cursor: Mutex<u64>,
     /// Uncompressed byte length of the file.
     pub size: u64,
+}
+
+impl FileHandleState {
+    /// Construct a new open file handle state positioned at byte offset `0`.
+    #[must_use]
+    pub fn new(vfs_handle: VfsFileHandle, path: String) -> Self {
+        let size = vfs_handle.size();
+        Self {
+            vfs_handle,
+            path,
+            cursor: Mutex::new(0),
+            size,
+        }
+    }
+
+    /// Return the current sequential read cursor offset in bytes.
+    #[must_use]
+    pub fn cursor(&self) -> u64 {
+        *self.cursor.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Execute `f` with exclusive access to this file description's sequential cursor.
+    ///
+    /// Callers must not acquire [`HandleTable`]'s lock while inside `f`.
+    pub fn with_cursor_mut<R>(&self, f: impl FnOnce(&mut u64) -> HleResult<R>) -> HleResult<R> {
+        let mut guard = self.cursor.lock().unwrap_or_else(|e| e.into_inner());
+        f(&mut guard)
+    }
 }
 
 /// Runtime state for a guest thread handle created via `CreateThread`.
@@ -103,7 +138,7 @@ pub enum WaitableHandle {
 #[derive(Debug)]
 pub enum HandleObject {
     /// Read-only virtual filesystem file.
-    File(FileHandleState),
+    File(Arc<FileHandleState>),
     /// Synchronization event primitive.
     Event(Arc<HostEvent>),
     /// Counting semaphore primitive.
@@ -188,7 +223,7 @@ impl HandleTable {
     }
 
     /// Insert an opened file object and return its allocated [`HleHandle`].
-    pub fn insert_file(&self, state: FileHandleState) -> HleHandle {
+    pub fn insert_file(&self, state: Arc<FileHandleState>) -> HleHandle {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let id = Self::alloc_id(&mut guard);
         guard.entries.insert(id, HandleObject::File(state));
@@ -228,18 +263,14 @@ impl HandleTable {
         HleHandle(id)
     }
 
-    /// Access a file handle mutably while holding the handle-table lock.
-    pub fn with_file_mut<R>(
-        &self,
-        handle: HleHandle,
-        f: impl FnOnce(&mut FileHandleState) -> HleResult<R>,
-    ) -> HleResult<R> {
+    /// Clone the [`FileHandleState`] referenced by `handle` without holding the table lock during I/O.
+    pub fn get_file(&self, handle: HleHandle) -> HleResult<Arc<FileHandleState>> {
         if handle.0 == 0 || handle.0 == INVALID_HANDLE_VALUE {
             return Err(HleError::InvalidHandle(handle.0));
         }
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        match guard.entries.get_mut(&handle.0) {
-            Some(HandleObject::File(file)) => f(file),
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        match guard.entries.get(&handle.0) {
+            Some(HandleObject::File(file)) => Ok(Arc::clone(file)),
             _ => Err(HleError::InvalidHandle(handle.0)),
         }
     }
