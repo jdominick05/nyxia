@@ -295,6 +295,19 @@ struct HostReservation {
     piece_count: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PageState {
+    committed: bool,
+    protection: u32,
+}
+
+impl PageState {
+    const UNCOMMITTED: Self = Self {
+        committed: false,
+        protection: PAGE_NOACCESS,
+    };
+}
+
 #[derive(Debug)]
 struct GuestAllocation {
     region: VirtualRegion,
@@ -303,14 +316,23 @@ struct GuestAllocation {
     was_placeholder: bool,
     xmem_flags: u64,
     page_count: usize,
-    committed_bits: Vec<u64>,
-    page_protections: Vec<u32>,
+    /// Coalesced run-length map keyed by run start page index (`0 <= k < page_count`).
+    ///
+    /// Invariants:
+    /// - When `page_count == 0`, `runs` is empty.
+    /// - When `page_count > 0`, `0` is always a key, every key is `< page_count`,
+    ///   and no two adjacent entries share the same [`PageState`].
+    runs: BTreeMap<usize, PageState>,
     page_size: usize,
 }
 
 impl GuestAllocation {
-    fn new_committed_bits(page_count: usize) -> Vec<u64> {
-        vec![0u64; page_count.div_ceil(64)]
+    fn new_runs(page_count: usize, initial: PageState) -> BTreeMap<usize, PageState> {
+        let mut runs = BTreeMap::new();
+        if page_count > 0 {
+            runs.insert(0, initial);
+        }
+        runs
     }
 
     fn placeholder(
@@ -327,8 +349,7 @@ impl GuestAllocation {
             was_placeholder: false,
             xmem_flags,
             page_count,
-            committed_bits: Self::new_committed_bits(page_count),
-            page_protections: vec![PAGE_NOACCESS; page_count],
+            runs: Self::new_runs(page_count, PageState::UNCOMMITTED),
             page_size,
         }
     }
@@ -341,57 +362,114 @@ impl GuestAllocation {
         addr >= base && end <= base + self.region.size()
     }
 
-    fn is_page_committed(&self, idx: usize) -> bool {
-        debug_assert!(idx < self.page_count);
-        (self.committed_bits[idx / 64] & (1u64 << (idx % 64))) != 0
+    /// Return `(start_idx, end_idx, state)` for the coalesced run covering `page_idx` in O(log R).
+    fn run_at(&self, page_idx: usize) -> (usize, usize, PageState) {
+        debug_assert!(page_idx < self.page_count);
+        let (&start, &state) = self
+            .runs
+            .range(..=page_idx)
+            .next_back()
+            .expect("non-empty GuestAllocation must contain a run covering page_idx");
+        let end = self
+            .runs
+            .range((page_idx + 1)..)
+            .next()
+            .map_or(self.page_count, |(&next_start, _)| next_start);
+        (start, end, state)
     }
 
-    fn set_range_committed(&mut self, range: std::ops::Range<usize>, val: bool) {
+    /// Set every page in `range` to `state`, maintaining run coalescing invariants.
+    fn set_range_state(&mut self, range: std::ops::Range<usize>, state: PageState) {
         if range.start >= range.end {
             return;
         }
         debug_assert!(range.end <= self.page_count);
-        let start_word = range.start / 64;
-        let end_word = (range.end - 1) / 64;
-        if start_word == end_word {
-            let start_bit = range.start % 64;
-            let count = range.end - range.start;
-            let mask = if count == 64 {
-                u64::MAX
-            } else {
-                ((1u64 << count) - 1) << start_bit
-            };
-            if val {
-                self.committed_bits[start_word] |= mask;
-            } else {
-                self.committed_bits[start_word] &= !mask;
-            }
-            return;
+        if range.end < self.page_count {
+            let trailing_state = self.run_at(range.end).2;
+            self.runs.entry(range.end).or_insert(trailing_state);
         }
-        let start_bit = range.start % 64;
-        let head_mask = u64::MAX << start_bit;
-        if val {
-            self.committed_bits[start_word] |= head_mask;
-        } else {
-            self.committed_bits[start_word] &= !head_mask;
+        let to_remove: Vec<usize> = self
+            .runs
+            .range(range.start..range.end)
+            .map(|(&k, _)| k)
+            .collect();
+        for k in to_remove {
+            self.runs.remove(&k);
         }
-        let fill = if val { u64::MAX } else { 0 };
-        self.committed_bits[start_word + 1..end_word].fill(fill);
-        let tail_bits = range.end - end_word * 64;
-        let tail_mask = if tail_bits == 64 {
-            u64::MAX
-        } else {
-            (1u64 << tail_bits) - 1
-        };
-        if val {
-            self.committed_bits[end_word] |= tail_mask;
-        } else {
-            self.committed_bits[end_word] &= !tail_mask;
+        let pred_matches = self
+            .runs
+            .range(..range.start)
+            .next_back()
+            .is_some_and(|(_, &s)| s == state);
+        if !pred_matches {
+            self.runs.insert(range.start, state);
+        }
+        if range.end < self.page_count && self.runs.get(&range.end).copied() == Some(state) {
+            self.runs.remove(&range.end);
         }
     }
 
+    /// Update `protection` for every page in `range` while preserving each run's `committed` flag,
+    /// coalescing any newly identical adjacent runs, and returning the old protection at `range.start`.
+    fn set_range_protection(&mut self, range: std::ops::Range<usize>, protection: u32) -> u32 {
+        if range.start >= range.end {
+            return if range.start < self.page_count {
+                self.run_at(range.start).2.protection
+            } else {
+                PAGE_NOACCESS
+            };
+        }
+        debug_assert!(range.end <= self.page_count);
+        let old_start_state = self.run_at(range.start).2;
+        let old_protection = old_start_state.protection;
+        if range.end < self.page_count {
+            let trailing_state = self.run_at(range.end).2;
+            self.runs.entry(range.end).or_insert(trailing_state);
+        }
+        self.runs.entry(range.start).or_insert(old_start_state);
+
+        let mut prev_state = self.runs.range(..range.start).next_back().map(|(_, &s)| s);
+        let mut to_remove = Vec::new();
+        for (&k, state) in self.runs.range_mut(range.start..range.end) {
+            state.protection = protection;
+            if prev_state == Some(*state) {
+                to_remove.push(k);
+            } else {
+                prev_state = Some(*state);
+            }
+        }
+        for k in to_remove {
+            self.runs.remove(&k);
+        }
+        if range.end < self.page_count && prev_state == self.runs.get(&range.end).copied() {
+            self.runs.remove(&range.end);
+        }
+        old_protection
+    }
+
+    /// Verify every run overlapping `range` is committed and CPU-readable in O(log R + touched runs).
+    fn is_range_committed_and_readable(&self, range: std::ops::Range<usize>) -> bool {
+        if range.start >= range.end {
+            return true;
+        }
+        debug_assert!(range.end <= self.page_count);
+        let Some((_, &first_state)) = self.runs.range(..=range.start).next_back() else {
+            return false;
+        };
+        if !first_state.committed || !is_readable_win32_protection(first_state.protection) {
+            return false;
+        }
+        self.runs
+            .range((range.start + 1)..range.end)
+            .all(|(_, &state)| state.committed && is_readable_win32_protection(state.protection))
+    }
+
     fn has_committed_pages(&self) -> bool {
-        self.committed_bits.iter().any(|&word| word != 0)
+        self.runs.values().any(|s| s.committed)
+    }
+
+    fn reset_uncommitted(&mut self) {
+        self.runs = Self::new_runs(self.page_count, PageState::UNCOMMITTED);
     }
 }
 
@@ -1696,8 +1774,7 @@ impl KernelContext {
                 was_placeholder: false,
                 xmem_flags: 0,
                 page_count,
-                committed_bits: GuestAllocation::new_committed_bits(page_count),
-                page_protections: vec![PAGE_NOACCESS; page_count],
+                runs: GuestAllocation::new_runs(page_count, PageState::UNCOMMITTED),
                 page_size,
             };
 
@@ -1720,10 +1797,13 @@ impl KernelContext {
                     return 0;
                 }
                 let committed_pages = commit_size / page_size;
-                piece.set_range_committed(0..committed_pages, true);
-                for slot in &mut piece.page_protections[..committed_pages] {
-                    *slot = win32_protect;
-                }
+                piece.set_range_state(
+                    0..committed_pages,
+                    PageState {
+                        committed: true,
+                        protection: win32_protect,
+                    },
+                );
             }
 
             let mut guard = self
@@ -1781,10 +1861,13 @@ impl KernelContext {
         }
         let first_idx = page_start / alloc.page_size;
         let last_idx = page_end / alloc.page_size;
-        alloc.set_range_committed(first_idx..last_idx, true);
-        for slot in &mut alloc.page_protections[first_idx..last_idx] {
-            *slot = win32_protect;
-        }
+        alloc.set_range_state(
+            first_idx..last_idx,
+            PageState {
+                committed: true,
+                protection: win32_protect,
+            },
+        );
         set_last_error(ERROR_SUCCESS);
         target_base + page_start
     }
@@ -1880,10 +1963,13 @@ impl KernelContext {
                 return 0;
             }
             let pages = size / alloc.page_size;
-            alloc.set_range_committed(0..pages, true);
-            for slot in &mut alloc.page_protections[..pages] {
-                *slot = win32_protect;
-            }
+            alloc.set_range_state(
+                0..pages,
+                PageState {
+                    committed: true,
+                    protection: win32_protect,
+                },
+            );
         }
         alloc.is_placeholder = false;
         alloc.was_placeholder = true;
@@ -1905,25 +1991,16 @@ impl KernelContext {
         let alloc = guard.find_containing(addr, 1)?;
         let base = alloc.region.base();
         let page_idx = (addr - base) / alloc.page_size;
-        let is_committed = alloc.is_page_committed(page_idx);
-        let win32_protect = alloc.page_protections[page_idx];
-        let mut start_idx = page_idx;
-        while start_idx > 0
-            && alloc.is_page_committed(start_idx - 1) == is_committed
-            && alloc.page_protections[start_idx - 1] == win32_protect
-        {
-            start_idx -= 1;
-        }
-        let mut end_idx = page_idx + 1;
-        while end_idx < alloc.page_count
-            && alloc.is_page_committed(end_idx) == is_committed
-            && alloc.page_protections[end_idx] == win32_protect
-        {
-            end_idx += 1;
-        }
+        let (start_idx, end_idx, state) = alloc.run_at(page_idx);
         let region_base = base + start_idx * alloc.page_size;
         let region_size = (end_idx - start_idx) * alloc.page_size;
-        Some((region_base, base, region_size, is_committed, win32_protect))
+        Some((
+            region_base,
+            base,
+            region_size,
+            state.committed,
+            state.protection,
+        ))
     }
 
     /// Query the full tracked `VirtualAlloc` allocation containing `addr`.
@@ -1938,22 +2015,7 @@ impl KernelContext {
         let alloc = guard.find_containing(addr, 1)?;
         let base = alloc.region.base();
         let page_idx = (addr - base) / alloc.page_size;
-        let committed = alloc.is_page_committed(page_idx);
-        let protection = alloc.page_protections[page_idx];
-        let mut start_idx = page_idx;
-        while start_idx > 0
-            && alloc.is_page_committed(start_idx - 1) == committed
-            && alloc.page_protections[start_idx - 1] == protection
-        {
-            start_idx -= 1;
-        }
-        let mut end_idx = page_idx + 1;
-        while end_idx < alloc.page_count
-            && alloc.is_page_committed(end_idx) == committed
-            && alloc.page_protections[end_idx] == protection
-        {
-            end_idx += 1;
-        }
+        let (start_idx, end_idx, state) = alloc.run_at(page_idx);
         let region_base = base + start_idx * alloc.page_size;
         let region_size = (end_idx - start_idx) * alloc.page_size;
         Some(VirtualAllocationInfo {
@@ -1961,8 +2023,8 @@ impl KernelContext {
             allocation_size: alloc.region.size(),
             region_base,
             region_size,
-            committed,
-            protection,
+            committed: state.committed,
+            protection: state.protection,
         })
     }
 
@@ -1989,17 +2051,17 @@ impl KernelContext {
                 return None;
             }
             let base = alloc.region.base();
-            let page_idx = (cursor - base) / alloc.page_size;
-            if !alloc.is_page_committed(page_idx)
-                || !is_readable_win32_protection(alloc.page_protections[page_idx])
-            {
+            let alloc_end = base.checked_add(alloc.region.size())?;
+            let chunk_end = end.min(alloc_end);
+            let first_page = (cursor - base) / alloc.page_size;
+            let last_page = (chunk_end - base).div_ceil(alloc.page_size);
+            if !alloc.is_range_committed_and_readable(first_page..last_page) {
                 return None;
             }
-            let page_end = base.checked_add((page_idx + 1).checked_mul(alloc.page_size)?)?;
-            if page_end <= cursor {
+            if chunk_end <= cursor {
                 return None;
             }
-            cursor = page_end;
+            cursor = chunk_end;
         }
         guard.next_pin_id = guard.next_pin_id.wrapping_add(1);
         if guard.next_pin_id == 0 {
@@ -2074,10 +2136,7 @@ impl KernelContext {
             .protect(&alloc.region, page_start, page_end - page_start, prot)?;
         let first_idx = page_start / alloc.page_size;
         let last_idx = page_end / alloc.page_size;
-        let old = alloc.page_protections[first_idx];
-        for slot in &mut alloc.page_protections[first_idx..last_idx] {
-            *slot = new_protect;
-        }
+        let old = alloc.set_range_protection(first_idx..last_idx, new_protect);
         set_last_error(ERROR_SUCCESS);
         Ok(old)
     }
@@ -2145,38 +2204,26 @@ impl KernelContext {
                 let page_size = alloc.page_size;
                 let xmem_flags = alloc.xmem_flags;
                 let write_watch = alloc.region.is_write_watched();
-                let lower_pages = size / page_size;
-                let upper_pages = (total_size - size) / page_size;
                 let upper_base = addr + size;
 
                 guard.allocations.remove(&addr);
                 guard.allocations.insert(
                     addr,
-                    GuestAllocation {
-                        region: VirtualRegion::from_raw(addr, size, write_watch),
+                    GuestAllocation::placeholder(
+                        VirtualRegion::from_raw(addr, size, write_watch),
                         reservation_base,
-                        is_placeholder: true,
-                        was_placeholder: false,
-                        xmem_flags,
-                        page_count: lower_pages,
-                        committed_bits: GuestAllocation::new_committed_bits(lower_pages),
-                        page_protections: vec![PAGE_NOACCESS; lower_pages],
                         page_size,
-                    },
+                        xmem_flags,
+                    ),
                 );
                 guard.allocations.insert(
                     upper_base,
-                    GuestAllocation {
-                        region: VirtualRegion::from_raw(upper_base, total_size - size, write_watch),
+                    GuestAllocation::placeholder(
+                        VirtualRegion::from_raw(upper_base, total_size - size, write_watch),
                         reservation_base,
-                        is_placeholder: true,
-                        was_placeholder: false,
-                        xmem_flags,
-                        page_count: upper_pages,
-                        committed_bits: GuestAllocation::new_committed_bits(upper_pages),
-                        page_protections: vec![PAGE_NOACCESS; upper_pages],
                         page_size,
-                    },
+                        xmem_flags,
+                    ),
                 );
                 if let Some(reservation) = guard.reservations.get_mut(&reservation_base) {
                     reservation.piece_count = reservation.piece_count.saturating_add(1);
@@ -2198,8 +2245,7 @@ impl KernelContext {
                     return false;
                 }
                 if let Some(alloc_mut) = guard.allocations.get_mut(&addr) {
-                    alloc_mut.committed_bits.fill(0);
-                    alloc_mut.page_protections.fill(PAGE_NOACCESS);
+                    alloc_mut.reset_uncommitted();
                     alloc_mut.is_placeholder = true;
                     alloc_mut.was_placeholder = false;
                 }
@@ -2316,10 +2362,7 @@ impl KernelContext {
             }
             let first_idx = page_start / alloc.page_size;
             let last_idx = page_end / alloc.page_size;
-            alloc.set_range_committed(first_idx..last_idx, false);
-            for slot in &mut alloc.page_protections[first_idx..last_idx] {
-                *slot = PAGE_NOACCESS;
-            }
+            alloc.set_range_state(first_idx..last_idx, PageState::UNCOMMITTED);
             set_last_error(ERROR_SUCCESS);
             return true;
         }
@@ -6796,6 +6839,541 @@ mod pin_tests {
         assert!(kernel.virtual_free(base, 0, MEM_RELEASE));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod guest_allocation_runs_tests {
+    use super::*;
+    use nyxia_os::{default_clock, default_memory};
+    use nyxia_vfs::LooseDirVfs;
+    use std::path::PathBuf;
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(1);
+            let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir()
+                .join(format!("nyxia-vm-runs-{label}-{}-{id}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn make_synthetic_alloc(base: usize, page_count: usize, page_size: usize) -> GuestAllocation {
+        let size = page_count * page_size;
+        GuestAllocation::placeholder(
+            VirtualRegion::from_raw(base, size, false),
+            base,
+            page_size,
+            0,
+        )
+    }
+
+    fn assert_run_invariants(alloc: &GuestAllocation) {
+        if alloc.page_count == 0 {
+            assert!(
+                alloc.runs.is_empty(),
+                "zero-page allocation must have empty runs"
+            );
+            return;
+        }
+        assert!(
+            alloc.runs.contains_key(&0),
+            "non-empty allocation must have key 0"
+        );
+        let mut prev: Option<(usize, PageState)> = None;
+        for (&start, &state) in &alloc.runs {
+            assert!(
+                start < alloc.page_count,
+                "run start {start} must be < page_count {}",
+                alloc.page_count
+            );
+            if let Some((prev_start, prev_state)) = prev {
+                assert!(prev_start < start);
+                assert_ne!(
+                    prev_state, state,
+                    "adjacent runs at {prev_start} and {start} must be coalesced"
+                );
+            }
+            prev = Some((start, state));
+        }
+    }
+
+    #[test]
+    fn empty_allocation_invariants() {
+        let mut alloc = make_synthetic_alloc(0x1000_0000, 0, 4096);
+        assert_run_invariants(&alloc);
+        assert!(!alloc.has_committed_pages());
+        assert!(alloc.is_range_committed_and_readable(0..0));
+        alloc.set_range_state(
+            0..0,
+            PageState {
+                committed: true,
+                protection: PAGE_READWRITE,
+            },
+        );
+        assert_eq!(
+            alloc.set_range_protection(0..0, PAGE_READONLY),
+            PAGE_NOACCESS
+        );
+        alloc.reset_uncommitted();
+        assert_run_invariants(&alloc);
+    }
+
+    #[test]
+    fn split_merge_and_coalesce_state_and_protection() {
+        let rw = PageState {
+            committed: true,
+            protection: PAGE_READWRITE,
+        };
+        let ro = PageState {
+            committed: true,
+            protection: PAGE_READONLY,
+        };
+        let mut alloc = make_synthetic_alloc(0x2000_0000, 16, 4096);
+        assert_run_invariants(&alloc);
+        assert_eq!(alloc.runs.len(), 1);
+        assert_eq!(alloc.run_at(0), (0, 16, PageState::UNCOMMITTED));
+        assert_eq!(alloc.run_at(15), (0, 16, PageState::UNCOMMITTED));
+        assert!(!alloc.has_committed_pages());
+
+        // Partial commit in the middle splits into 3 runs.
+        alloc.set_range_state(4..8, rw);
+        assert_run_invariants(&alloc);
+        assert_eq!(alloc.runs.len(), 3);
+        assert_eq!(alloc.run_at(3), (0, 4, PageState::UNCOMMITTED));
+        assert_eq!(alloc.run_at(5), (4, 8, rw));
+        assert_eq!(alloc.run_at(8), (8, 16, PageState::UNCOMMITTED));
+        assert!(alloc.has_committed_pages());
+
+        // No-op commit inside an identical run keeps run count unchanged.
+        alloc.set_range_state(5..7, rw);
+        assert_run_invariants(&alloc);
+        assert_eq!(alloc.runs.len(), 3);
+
+        // Adjacent commit extends and coalesces on both sides.
+        alloc.set_range_state(2..4, rw);
+        alloc.set_range_state(8..10, rw);
+        assert_run_invariants(&alloc);
+        assert_eq!(alloc.runs.len(), 3);
+        assert_eq!(alloc.run_at(2), (2, 10, rw));
+
+        // Partial protect splits inside the committed run.
+        assert_eq!(
+            alloc.set_range_protection(4..6, PAGE_READONLY),
+            PAGE_READWRITE
+        );
+        assert_run_invariants(&alloc);
+        assert_eq!(alloc.runs.len(), 5);
+        assert_eq!(alloc.run_at(3), (2, 4, rw));
+        assert_eq!(alloc.run_at(4), (4, 6, ro));
+        assert_eq!(alloc.run_at(6), (6, 10, rw));
+
+        // Protect across mixed uncommitted + committed + uncommitted preserves committed flags
+        // and coalesces the internal committed runs (2..4 RW, 4..6 RO, 6..10 RW -> 2..10 RO).
+        assert_eq!(
+            alloc.set_range_protection(1..12, PAGE_READONLY),
+            PAGE_NOACCESS
+        );
+        assert_run_invariants(&alloc);
+        let uncomm_ro = PageState {
+            committed: false,
+            protection: PAGE_READONLY,
+        };
+        assert_eq!(alloc.run_at(0), (0, 1, PageState::UNCOMMITTED));
+        assert_eq!(alloc.run_at(1), (1, 2, uncomm_ro));
+        assert_eq!(alloc.run_at(2), (2, 10, ro));
+        assert_eq!(alloc.run_at(10), (10, 12, uncomm_ro));
+        assert_eq!(alloc.run_at(12), (12, 16, PageState::UNCOMMITTED));
+
+        // Protecting uncommitted sub-ranges back to NOACCESS coalesces with outer runs.
+        assert_eq!(
+            alloc.set_range_protection(0..2, PAGE_NOACCESS),
+            PAGE_NOACCESS
+        );
+        assert_eq!(
+            alloc.set_range_protection(10..16, PAGE_NOACCESS),
+            PAGE_READONLY
+        );
+        assert_run_invariants(&alloc);
+        assert_eq!(alloc.runs.len(), 3);
+        assert_eq!(alloc.run_at(0), (0, 2, PageState::UNCOMMITTED));
+        assert_eq!(alloc.run_at(5), (2, 10, ro));
+        assert_eq!(alloc.run_at(10), (10, 16, PageState::UNCOMMITTED));
+
+        // Partial decommit splits committed run; full decommit coalesces back to 1 run.
+        alloc.set_range_state(4..6, PageState::UNCOMMITTED);
+        assert_run_invariants(&alloc);
+        assert_eq!(alloc.runs.len(), 5);
+        alloc.set_range_state(2..10, PageState::UNCOMMITTED);
+        assert_run_invariants(&alloc);
+        assert_eq!(alloc.runs.len(), 1);
+        assert!(!alloc.has_committed_pages());
+    }
+
+    #[test]
+    fn differential_model_matches_run_map() {
+        let page_count = 64;
+        let mut alloc = make_synthetic_alloc(0x3000_0000, page_count, 4096);
+        let mut model = vec![PageState::UNCOMMITTED; page_count];
+        let prots = [
+            PAGE_NOACCESS,
+            PAGE_READONLY,
+            PAGE_READWRITE,
+            PAGE_EXECUTE,
+            PAGE_EXECUTE_READ,
+            PAGE_READWRITE | PAGE_GUARD,
+        ];
+
+        // Deterministic LCG for reproducible differential testing.
+        let mut seed: u64 = 0x51A7_C0DE_1234_5678;
+        let mut next_u64 = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            seed
+        };
+
+        for step in 0..500 {
+            let a = (next_u64() as usize) % page_count;
+            let b = (next_u64() as usize) % page_count;
+            let (start, end) = if a <= b { (a, b + 1) } else { (b, a + 1) };
+            let prot = prots[(next_u64() as usize) % prots.len()];
+
+            if step % 3 == 0 {
+                let committed = (next_u64() & 1) != 0;
+                let state = PageState {
+                    committed,
+                    protection: prot,
+                };
+                alloc.set_range_state(start..end, state);
+                model[start..end].fill(state);
+            } else if step % 3 == 1 {
+                let got_old = alloc.set_range_protection(start..end, prot);
+                let expected_old = model[start].protection;
+                assert_eq!(got_old, expected_old, "step {step} old protection mismatch");
+                for slot in &mut model[start..end] {
+                    slot.protection = prot;
+                }
+            } else {
+                alloc.reset_uncommitted();
+                model.fill(PageState::UNCOMMITTED);
+            }
+
+            assert_run_invariants(&alloc);
+            assert_eq!(
+                alloc.has_committed_pages(),
+                model.iter().any(|s| s.committed),
+                "step {step} has_committed_pages mismatch"
+            );
+
+            for idx in 0..page_count {
+                let expected = model[idx];
+                let mut exp_start = idx;
+                while exp_start > 0 && model[exp_start - 1] == expected {
+                    exp_start -= 1;
+                }
+                let mut exp_end = idx + 1;
+                while exp_end < page_count && model[exp_end] == expected {
+                    exp_end += 1;
+                }
+                assert_eq!(
+                    alloc.run_at(idx),
+                    (exp_start, exp_end, expected),
+                    "step {step} run_at({idx}) mismatch"
+                );
+            }
+
+            let qa = (next_u64() as usize) % page_count;
+            let qb = (next_u64() as usize) % page_count;
+            let (qs, qe) = if qa <= qb { (qa, qb + 1) } else { (qb, qa + 1) };
+            let exp_readable = model[qs..qe]
+                .iter()
+                .all(|s| s.committed && is_readable_win32_protection(s.protection));
+            assert_eq!(
+                alloc.is_range_committed_and_readable(qs..qe),
+                exp_readable,
+                "step {step} is_range_committed_and_readable({qs}..{qe}) mismatch"
+            );
+        }
+    }
+
+    #[test]
+    fn kernel_multi_run_query_protect_pin_and_placeholder_lifecycle() {
+        let temp = TempDir::new("kernel-vm-lifecycle");
+        let vfs = Arc::new(LooseDirVfs::open(&temp.0).unwrap());
+        let kernel = KernelContext::new(vfs, default_memory().into(), default_clock().into());
+        let page = default_memory().page_size();
+        let alloc_size = ALLOCATION_GRANULARITY * 2;
+        let pages_total = alloc_size / page;
+
+        // Reserve without commit -> single uncommitted run.
+        let base = kernel.virtual_alloc(0, alloc_size, MEM_RESERVE, PAGE_NOACCESS);
+        assert_ne!(base, 0);
+        assert_eq!(
+            kernel.query_virtual_region(base),
+            Some((base, base, alloc_size, false, PAGE_NOACCESS))
+        );
+        assert_eq!(
+            kernel.query_virtual_allocation(base + page),
+            Some(VirtualAllocationInfo {
+                allocation_base: base,
+                allocation_size: alloc_size,
+                region_base: base,
+                region_size: alloc_size,
+                committed: false,
+                protection: PAGE_NOACCESS,
+            })
+        );
+        assert!(kernel.query_virtual_allocation(base + alloc_size).is_none());
+
+        // Commit pages [2..5) RW and [5..8) RO.
+        assert_eq!(
+            kernel.virtual_alloc(base + 2 * page, 3 * page, MEM_COMMIT, PAGE_READWRITE),
+            base + 2 * page
+        );
+        assert_eq!(
+            kernel.virtual_alloc(base + 5 * page, 3 * page, MEM_COMMIT, PAGE_READONLY),
+            base + 5 * page
+        );
+
+        assert_eq!(
+            kernel.query_virtual_region(base),
+            Some((base, base, 2 * page, false, PAGE_NOACCESS))
+        );
+        assert_eq!(
+            kernel.query_virtual_region(base + 4 * page),
+            Some((base + 2 * page, base, 3 * page, true, PAGE_READWRITE))
+        );
+        assert_eq!(
+            kernel.query_virtual_region(base + 5 * page),
+            Some((base + 5 * page, base, 3 * page, true, PAGE_READONLY))
+        );
+        assert_eq!(
+            kernel.query_virtual_region(base + 8 * page),
+            Some((
+                base + 8 * page,
+                base,
+                (pages_total - 8) * page,
+                false,
+                PAGE_NOACCESS
+            ))
+        );
+
+        // Pin spanning two adjacent committed readable runs (RW + RO) succeeds.
+        let pin = kernel
+            .pin_virtual_range(base + 3 * page, 4 * page)
+            .expect("pin across adjacent RW and RO committed runs");
+        assert!(!kernel.virtual_free(base + 4 * page, 2 * page, MEM_DECOMMIT));
+        assert_eq!(get_last_error(), ERROR_INVALID_ADDRESS);
+        assert!(
+            kernel
+                .virtual_protect(base + 4 * page, 2 * page, PAGE_NOACCESS)
+                .is_err()
+        );
+        drop(pin);
+
+        // Pin overlapping uncommitted page fails.
+        assert!(kernel.pin_virtual_range(base + page, 3 * page).is_none());
+
+        // Protecting a range overlapping an uncommitted page fails closed without mutating runs.
+        assert!(
+            kernel
+                .virtual_protect(base + page, 6 * page, PAGE_READONLY)
+                .is_err()
+        );
+        assert_eq!(
+            kernel.query_virtual_region(base + page),
+            Some((base, base, 2 * page, false, PAGE_NOACCESS))
+        );
+        assert_eq!(
+            kernel.query_virtual_region(base + 2 * page),
+            Some((base + 2 * page, base, 3 * page, true, PAGE_READWRITE))
+        );
+
+        // VirtualProtect across committed RW [2..5) + RO [5..7) returns the old protection
+        // at the start page and coalesces the committed runs into [2..8) RO.
+        let old = kernel
+            .virtual_protect(base + 2 * page, 5 * page, PAGE_READONLY)
+            .expect("protect adjacent committed RW and RO runs");
+        assert_eq!(old, PAGE_READWRITE);
+        assert_eq!(
+            kernel.query_virtual_allocation(base + 2 * page),
+            Some(VirtualAllocationInfo {
+                allocation_base: base,
+                allocation_size: alloc_size,
+                region_base: base + 2 * page,
+                region_size: 6 * page,
+                committed: true,
+                protection: PAGE_READONLY,
+            })
+        );
+
+        // Execute-only and guard pages are not CPU-readable for pinning.
+        assert!(
+            kernel
+                .virtual_protect(base + 2 * page, page, PAGE_EXECUTE)
+                .is_ok()
+        );
+        assert!(kernel.pin_virtual_range(base + 2 * page, page).is_none());
+        assert!(
+            kernel
+                .virtual_protect(base + 3 * page, page, PAGE_READONLY | PAGE_GUARD)
+                .is_ok()
+        );
+        assert!(kernel.pin_virtual_range(base + 3 * page, page).is_none());
+
+        // Decommit middle and verify full coalescing back into a single uncommitted run.
+        assert!(kernel.virtual_free(base + 2 * page, 6 * page, MEM_DECOMMIT));
+        assert_eq!(
+            kernel.query_virtual_region(base + 4 * page),
+            Some((base, base, alloc_size, false, PAGE_NOACCESS))
+        );
+        assert!(kernel.virtual_free(base, 0, MEM_RELEASE));
+
+        // Placeholder split -> replace -> pin denied on placeholder -> revert -> coalesce -> release.
+        let ph = kernel.virtual_alloc_placeholder(0, alloc_size, 0);
+        assert_ne!(ph, 0);
+        assert!(kernel.virtual_free(
+            ph,
+            ALLOCATION_GRANULARITY,
+            MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER
+        ));
+        let ph_upper = ph + ALLOCATION_GRANULARITY;
+        assert_eq!(
+            kernel.virtual_replace_placeholder(
+                ph,
+                ALLOCATION_GRANULARITY,
+                MEM_COMMIT,
+                PAGE_READWRITE,
+                0
+            ),
+            ph
+        );
+        assert_eq!(
+            kernel.query_virtual_region(ph),
+            Some((ph, ph, ALLOCATION_GRANULARITY, true, PAGE_READWRITE))
+        );
+        assert_eq!(
+            kernel.query_virtual_region(ph_upper),
+            Some((
+                ph_upper,
+                ph_upper,
+                ALLOCATION_GRANULARITY,
+                false,
+                PAGE_NOACCESS
+            ))
+        );
+        assert!(
+            kernel
+                .pin_virtual_range(ph, ALLOCATION_GRANULARITY)
+                .is_some()
+        );
+        assert!(
+            kernel
+                .pin_virtual_range(ph_upper, ALLOCATION_GRANULARITY)
+                .is_none()
+        );
+
+        // Replace upper placeholder as well and verify pinning across adjacent allocations.
+        assert_eq!(
+            kernel.virtual_replace_placeholder(
+                ph_upper,
+                ALLOCATION_GRANULARITY,
+                MEM_COMMIT,
+                PAGE_READONLY,
+                0
+            ),
+            ph_upper
+        );
+        let cross_pin = kernel
+            .pin_virtual_range(ph_upper - page, 2 * page)
+            .expect("pin across adjacent committed allocations");
+        assert!(!kernel.virtual_free(ph_upper, 0, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER));
+        assert_eq!(get_last_error(), ERROR_INVALID_ADDRESS);
+        drop(cross_pin);
+
+        // Revert both committed replacements back to placeholders.
+        assert!(kernel.virtual_free(ph_upper, 0, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER));
+        assert!(kernel.virtual_free(ph, 0, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER));
+        assert_eq!(
+            kernel.query_virtual_region(ph),
+            Some((ph, ph, ALLOCATION_GRANULARITY, false, PAGE_NOACCESS))
+        );
+        assert!(
+            kernel
+                .pin_virtual_range(ph, ALLOCATION_GRANULARITY)
+                .is_none()
+        );
+
+        // Coalesce split placeholders back into a single allocation.
+        assert!(kernel.virtual_free(ph, alloc_size, MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS));
+        assert_eq!(
+            kernel.query_virtual_allocation(ph + ALLOCATION_GRANULARITY),
+            Some(VirtualAllocationInfo {
+                allocation_base: ph,
+                allocation_size: alloc_size,
+                region_base: ph,
+                region_size: alloc_size,
+                committed: false,
+                protection: PAGE_NOACCESS,
+            })
+        );
+        assert!(kernel.virtual_free(ph, 0, MEM_RELEASE));
+    }
+
+    #[test]
+    fn multi_million_page_reservation_queries_are_logarithmic() {
+        // 4,194,304 x 4 KiB pages = 16 GiB virtual reservation.
+        let page_count = 4 * 1024 * 1024;
+        let page_size = 4096;
+        let mut alloc = make_synthetic_alloc(0x1_0000_0000, page_count, page_size);
+        let rw = PageState {
+            committed: true,
+            protection: PAGE_READWRITE,
+        };
+        let ro = PageState {
+            committed: true,
+            protection: PAGE_READONLY,
+        };
+
+        alloc.set_range_state(1_000_000..1_001_024, rw);
+        alloc.set_range_state(2_500_000..2_504_096, ro);
+        alloc.set_range_state(4_000_000..4_000_512, rw);
+        assert_run_invariants(&alloc);
+        assert_eq!(alloc.runs.len(), 7);
+
+        let queries = 100_000usize;
+        let start = Instant::now();
+        for i in 0..queries {
+            let page_idx = (i * 2654435761usize) % page_count;
+            let (s, e, st) = alloc.run_at(page_idx);
+            assert!(s <= page_idx && page_idx < e);
+            if (1_000_000..1_001_024).contains(&page_idx) {
+                assert_eq!((s, e, st), (1_000_000, 1_001_024, rw));
+            } else if (2_500_000..2_504_096).contains(&page_idx) {
+                assert_eq!((s, e, st), (2_500_000, 2_504_096, ro));
+            } else if (4_000_000..4_000_512).contains(&page_idx) {
+                assert_eq!((s, e, st), (4_000_000, 4_000_512, rw));
+            } else {
+                assert!(!st.committed);
+            }
+        }
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "{queries} run_at queries over {page_count} pages took {elapsed:?}"
+        );
     }
 }
 
