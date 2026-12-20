@@ -954,6 +954,10 @@ fn valid_graphics_streams_defaults_explicit_ds1_and_tight_tail() {
                     D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS,
                     rts,
                 )
+                .push_subobject(
+                    D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT,
+                    DXGI_FORMAT_D24_UNORM_S8_UINT,
+                )
                 .push_unpadded_tail(
                     D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC,
                     DXGI_SAMPLE_DESC {

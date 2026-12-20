@@ -1116,6 +1116,8 @@ fn dummy_gfx_pso(host: &Arc<dyn HostGpu>) -> ComPtr<nyxia_d3d12::pipeline::ID3D1
         raster: RasterState::default(),
         sample_count: 1,
         base_topology: PrimitiveTopology::TriangleList,
+        vertex_subgroup_size: None,
+        fragment_subgroup_size: None,
         variants: std::sync::Mutex::new(variants),
     };
     nyxia_d3d12::pipeline::new_graphics_pipeline(Arc::clone(host), tmpl)

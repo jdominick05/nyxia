@@ -486,6 +486,8 @@ fn make_gfx_pso(
         raster: RasterState::default(),
         sample_count: 1,
         base_topology: PrimitiveTopology::TriangleList,
+        vertex_subgroup_size: None,
+        fragment_subgroup_size: None,
         variants: Mutex::new(variants),
     };
     (

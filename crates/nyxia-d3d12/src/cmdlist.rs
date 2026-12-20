@@ -7502,6 +7502,12 @@ mod tests {
         ) -> GpuResult<GraphicsPipelineId> {
             self.inner.create_graphics_pipeline(desc)
         }
+        fn create_graphics_pipeline_ex(
+            &self,
+            desc: &gantry_host_api::pipeline::GraphicsPipelineDescEx<'_>,
+        ) -> GpuResult<GraphicsPipelineId> {
+            self.inner.create_graphics_pipeline_ex(desc)
+        }
         fn destroy_graphics_pipeline(&self, pipeline: GraphicsPipelineId) {
             self.inner.destroy_graphics_pipeline(pipeline);
         }
@@ -7884,6 +7890,8 @@ mod tests {
             raster: gantry_host_api::pipeline::RasterState::default(),
             sample_count: 1,
             base_topology: PrimitiveTopology::TriangleList,
+            vertex_subgroup_size: None,
+            fragment_subgroup_size: None,
             variants: Mutex::new(HashMap::new()),
         };
         let pso = crate::pipeline::new_graphics_pipeline(Arc::clone(&host_dyn), tmpl);
