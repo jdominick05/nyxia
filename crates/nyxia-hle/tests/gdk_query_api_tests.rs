@@ -2,7 +2,7 @@ use std::ffi::c_void;
 use std::mem::{offset_of, size_of};
 use std::sync::Mutex;
 
-use nyxia_hle::dstorage::IID_IUNKNOWN;
+use nyxia_hle::dstorage::{E_NOTIMPL, IID_IUNKNOWN};
 use nyxia_hle::gdk::{
     E_INSUFFICIENT_BUFFER, E_INVALIDARG, E_NOINTERFACE, E_POINTER, IID_XGAME_PROVIDER,
     IID_XSYSTEM_PROVIDER, IXGameProviderVtbl, IXSystemProviderVtbl, PROVIDER_XGAME,
@@ -308,7 +308,7 @@ fn query_api_impl_xgame_provider_methods_and_com_lifetime() {
     // SAFETY: `obj` is a valid `XGame` provider returned by `win64_query_api_impl`.
     let vtbl = unsafe { &*(*(obj as *const ComObject<IXGameProviderVtbl>)).lp_vtbl };
 
-    // Slot 3: GetXboxTitleId & Slot 4: LaunchTitle (safe no-op)
+    // Slot 3: GetXboxTitleId & Slot 4: LaunchTitle (returns E_NOTIMPL)
     let mut title_id = 0u32;
     unsafe {
         assert_eq!(
@@ -323,8 +323,16 @@ fn query_api_impl_xgame_provider_methods_and_com_lifetime() {
         assert_eq!(title_id, SYNTHETIC_XBOX_TITLE_ID);
         assert_ne!(title_id, 0);
 
-        (vtbl.launch_title)(obj, 1, 2, 3);
-        (vtbl.launch_title)(std::ptr::null_mut(), 0, 0, 0);
+        nyxia_hle::clear_hle_trace();
+        assert_eq!((vtbl.launch_title)(obj, 1, 2, 3), E_NOTIMPL);
+        assert_eq!(
+            (vtbl.launch_title)(std::ptr::null_mut(), 0, 0, 0),
+            E_NOTIMPL
+        );
+        let launch_trace = nyxia_hle::recent_hle_calls(8);
+        assert!(launch_trace.iter().any(|line| {
+            line.contains("IXGameProvider::LaunchTitle(a1=0x1, a2=0x2, a3=0x3) -> E_NOTIMPL")
+        }));
     }
 
     // QueryInterface, AddRef, Release

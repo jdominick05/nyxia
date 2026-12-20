@@ -10,7 +10,7 @@ use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use crate::dstorage::IID_IUNKNOWN;
+use crate::dstorage::{E_NOTIMPL, IID_IUNKNOWN};
 use crate::exports::ExportRegistry;
 use crate::kernel::{KernelContext, WorkerContextGuard};
 
@@ -778,7 +778,8 @@ pub struct IXGameProviderVtbl {
     /// `GetXboxTitleId` (slot 3, `+0x18`).
     pub get_xbox_title_id: unsafe extern "win64" fn(this: *mut c_void, title_id: *mut u32) -> i32,
     /// `LaunchTitle` (slot 4, `+0x20`).
-    pub launch_title: unsafe extern "win64" fn(this: *mut c_void, a1: usize, a2: usize, a3: usize),
+    pub launch_title:
+        unsafe extern "win64" fn(this: *mut c_void, a1: usize, a2: usize, a3: usize) -> i32,
 }
 
 #[repr(C)]
@@ -1014,12 +1015,11 @@ unsafe extern "win64" fn xgame_provider_launch_title(
     a1: usize,
     a2: usize,
     a3: usize,
-) {
-    if crate::trace::hle_trace_stderr_enabled() {
-        crate::trace::record_hle_call(format!(
-            "IXGameProvider::LaunchTitle(a1={a1:#x}, a2={a2:#x}, a3={a3:#x}) -> noop"
-        ));
-    }
+) -> i32 {
+    crate::trace::record_hle_call(format!(
+        "IXGameProvider::LaunchTitle(a1={a1:#x}, a2={a2:#x}, a3={a3:#x}) -> E_NOTIMPL"
+    ));
+    E_NOTIMPL
 }
 
 fn xsystem_provider_vtbl() -> &'static IXSystemProviderVtbl {
