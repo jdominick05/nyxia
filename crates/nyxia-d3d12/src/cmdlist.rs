@@ -617,6 +617,7 @@ struct Segment {
 
 #[derive(Default)]
 struct PhaseRootState {
+    bound: bool,
     params: Vec<RootParamMeta>,
     constants: HashMap<u32, Vec<u32>>,
     descriptors: HashMap<u32, (u64, u64)>,
@@ -626,6 +627,7 @@ struct PhaseRootState {
 
 impl PhaseRootState {
     fn clear(&mut self) {
+        self.bound = false;
         self.params.clear();
         self.constants.clear();
         self.descriptors.clear();
@@ -708,6 +710,7 @@ struct Recording {
     submitted_since_reset: bool,
     in_pass: bool,
     bound_rtvs: Vec<TextureViewId>,
+    bound_rtv0_dims: Option<(u32, u32)>,
     bound_dsv: Option<TextureViewId>,
     compute_root: PhaseRootState,
     graphics_root: PhaseRootState,
@@ -943,6 +946,53 @@ impl Recording {
             }
         }
         Some(cmd)
+    }
+
+    fn vb_slot_mask(&self) -> u32 {
+        let mut mask = 0u32;
+        for (start_slot, views) in &self.vertex_buffers {
+            for i in 0..views.len() {
+                if let Some(slot) = start_slot.checked_add(i as u32) {
+                    if slot < 32 {
+                        mask |= 1u32 << slot;
+                    }
+                }
+            }
+        }
+        mask
+    }
+
+    fn draw_diag_info(
+        &self,
+        kind: &'static str,
+        ordinal: u64,
+        count: u32,
+        instance_count: u32,
+        first: u32,
+        base_vertex: i32,
+    ) -> crate::trace::DrawDiagInfo {
+        crate::trace::DrawDiagInfo {
+            kind,
+            ordinal,
+            count,
+            instance_count,
+            first,
+            base_vertex,
+            has_pipeline: self.graphics_pso.is_some(),
+            has_root_sig: self.graphics_root.bound,
+            rtv_count: u8::try_from(self.bound_rtvs.len()).unwrap_or(u8::MAX),
+            has_dsv: self.bound_dsv.is_some(),
+            vb_slot_mask: self.vb_slot_mask(),
+            has_ib: self.index_buffer.is_some(),
+            viewport_count: u8::try_from(self.viewports.len()).unwrap_or(u8::MAX),
+            scissor_count: u8::try_from(self.scissors.len()).unwrap_or(u8::MAX),
+            root_constants_count: u8::try_from(self.graphics_root.constants.len())
+                .unwrap_or(u8::MAX),
+            root_descriptors_count: u8::try_from(self.graphics_root.descriptors.len())
+                .unwrap_or(u8::MAX),
+            root_tables_count: u8::try_from(self.graphics_root.tables.len()).unwrap_or(u8::MAX),
+            first_rtv_dims: self.bound_rtv0_dims,
+        }
     }
 }
 
@@ -1316,6 +1366,7 @@ fn new_command_list_with_vtbl(
         submitted_since_reset: false,
         in_pass: false,
         bound_rtvs: Vec::new(),
+        bound_rtv0_dims: None,
         bound_dsv: None,
         compute_root: PhaseRootState::default(),
         graphics_root: PhaseRootState::default(),
@@ -1476,6 +1527,7 @@ unsafe fn cmd_reset_inner(
         rec.submitted_since_reset = false;
         rec.in_pass = false;
         rec.bound_rtvs.clear();
+        rec.bound_rtv0_dims = None;
         rec.bound_dsv = None;
         rec.compute_root.clear();
         rec.graphics_root.clear();
@@ -1524,6 +1576,7 @@ unsafe extern "win64" fn cmd_clear_state(this: *mut c_void, pso: *mut c_void) {
             .unwrap_or_else(|p| p.into_inner());
         rec.end_pass_if_active(&*obj.state.host);
         rec.bound_rtvs.clear();
+        rec.bound_rtv0_dims = None;
         rec.bound_dsv = None;
         rec.compute_root.clear();
         rec.graphics_root.clear();
@@ -1588,7 +1641,20 @@ unsafe extern "win64" fn cmd_draw_instanced(
     };
     let r = obj.state.host.draw(cmd, args);
     match &r {
-        Ok(()) => crate::trace::record_draw_call(),
+        Ok(()) => {
+            let ordinal = crate::trace::record_draw_call_with_ordinal();
+            if crate::trace::d3d12_trace_enabled() {
+                let info = rec.draw_diag_info(
+                    "instanced",
+                    ordinal,
+                    vertex_count_per_instance,
+                    instance_count,
+                    start_vertex_location,
+                    0,
+                );
+                crate::trace::trace_cmdlist_draw_diag(&info);
+            }
+        }
         Err(e) => {
             crate::trace::record_draw_call_rejected();
             crate::trace::trace_cmdlist_draw_rejected(
@@ -1647,7 +1713,20 @@ unsafe extern "win64" fn cmd_draw_indexed_instanced(
     };
     let r = obj.state.host.draw_indexed(cmd, args);
     match &r {
-        Ok(()) => crate::trace::record_draw_call(),
+        Ok(()) => {
+            let ordinal = crate::trace::record_draw_call_with_ordinal();
+            if crate::trace::d3d12_trace_enabled() {
+                let info = rec.draw_diag_info(
+                    "indexed",
+                    ordinal,
+                    index_count_per_instance,
+                    instance_count,
+                    start_index_location,
+                    base_vertex_location,
+                );
+                crate::trace::trace_cmdlist_draw_diag(&info);
+            }
+        }
         Err(e) => {
             crate::trace::record_draw_call_rejected();
             crate::trace::trace_cmdlist_draw_rejected(
@@ -2353,6 +2432,7 @@ unsafe extern "win64" fn cmd_set_compute_root_signature(this: *mut c_void, root_
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     rec.compute_root.clear();
+    rec.compute_root.bound = true;
     rec.compute_root.params = rs.state.parameters.clone();
     crate::trace::trace_cmdlist_set_root_signature("SetComputeRootSignature", param_count);
 }
@@ -2374,6 +2454,7 @@ unsafe extern "win64" fn cmd_set_graphics_root_signature(this: *mut c_void, root
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     rec.graphics_root.clear();
+    rec.graphics_root.bound = true;
     rec.graphics_root.params = rs.state.parameters.clone();
     crate::trace::trace_cmdlist_set_root_signature("SetGraphicsRootSignature", param_count);
 }
@@ -3029,6 +3110,7 @@ unsafe extern "win64" fn cmd_om_set_render_targets(
         return;
     }
     let mut rtvs = Vec::with_capacity(num_rtvs as usize);
+    let mut rtv0_dims: Option<(u32, u32)> = None;
     if num_rtvs > 0 {
         if rtv_descriptors.is_null() {
             crate::trace::trace_cmdlist_rt_rejected(
@@ -3095,7 +3177,17 @@ unsafe extern "win64" fn cmd_om_set_render_targets(
                     return;
                 }
                 match slots.get(slot_index as usize) {
-                    Some(CpuDescriptorSlot::Rtv { view, .. }) => rtvs.push(*view),
+                    Some(CpuDescriptorSlot::Rtv {
+                        view,
+                        width,
+                        height,
+                        ..
+                    }) => {
+                        if rtv0_dims.is_none() {
+                            rtv0_dims = Some((*width, *height));
+                        }
+                        rtvs.push(*view);
+                    }
                     _ => {
                         crate::trace::trace_cmdlist_rt_rejected(
                             "OMSetRenderTargets",
@@ -3156,7 +3248,17 @@ unsafe extern "win64" fn cmd_om_set_render_targets(
                     .read()
                     .unwrap_or_else(|p| p.into_inner());
                 match slots.get(resolved.slot as usize) {
-                    Some(CpuDescriptorSlot::Rtv { view, .. }) => rtvs.push(*view),
+                    Some(CpuDescriptorSlot::Rtv {
+                        view,
+                        width,
+                        height,
+                        ..
+                    }) => {
+                        if rtv0_dims.is_none() {
+                            rtv0_dims = Some((*width, *height));
+                        }
+                        rtvs.push(*view);
+                    }
                     _ => {
                         crate::trace::trace_cmdlist_rt_rejected(
                             "OMSetRenderTargets",
@@ -3229,6 +3331,7 @@ unsafe extern "win64" fn cmd_om_set_render_targets(
         .unwrap_or_else(|p| p.into_inner());
     rec.end_pass_if_active(&*obj.state.host);
     rec.bound_rtvs = rtvs;
+    rec.bound_rtv0_dims = rtv0_dims;
     rec.bound_dsv = dsv;
     crate::trace::trace_cmdlist_rt_event(
         "OMSetRenderTargets",
@@ -6609,5 +6712,129 @@ mod tests {
         assert!(pack_uav_clear_texel_float(Format::R32Uint, [0.0; 4]).is_none());
         assert!(pack_uav_clear_texel_float(Format::D24UnormS8Uint, [0.0; 4]).is_none());
         assert!(pack_uav_clear_texel_float(Format::Bc7Unorm, [0.0; 4]).is_none());
+    }
+
+    #[test]
+    fn recording_draw_diag_info_snapshots_bound_state() {
+        let mut rec = Recording {
+            list_type: 0,
+            segments: Vec::new(),
+            scratch_buffers: Vec::new(),
+            closed: false,
+            submitted_since_reset: false,
+            in_pass: false,
+            bound_rtvs: Vec::new(),
+            bound_rtv0_dims: None,
+            bound_dsv: None,
+            compute_root: PhaseRootState::default(),
+            graphics_root: PhaseRootState::default(),
+            compute_pso: None,
+            graphics_pso: None,
+            bound_graphics_variant: None,
+            topology: None,
+            descriptor_heaps: Vec::new(),
+            viewports: Vec::new(),
+            scissors: Vec::new(),
+            vertex_buffers: Vec::new(),
+            index_buffer: None,
+            last_error: None,
+            ext_slot_131: None,
+            ext_slot_132: None,
+            ext_slot_131_accepted: 0,
+            ext_slot_132_accepted: 0,
+        };
+
+        // Initially empty.
+        let empty = rec.draw_diag_info("instanced", 1, 3, 1, 0, 0);
+        assert_eq!(empty.kind, "instanced");
+        assert_eq!(empty.ordinal, 1);
+        assert_eq!(empty.count, 3);
+        assert_eq!(empty.instance_count, 1);
+        assert_eq!(empty.first, 0);
+        assert_eq!(empty.base_vertex, 0);
+        assert!(!empty.has_pipeline);
+        assert!(!empty.has_root_sig);
+        assert_eq!(empty.rtv_count, 0);
+        assert!(!empty.has_dsv);
+        assert_eq!(empty.vb_slot_mask, 0);
+        assert!(!empty.has_ib);
+        assert_eq!(empty.viewport_count, 0);
+        assert_eq!(empty.scissor_count, 0);
+        assert_eq!(empty.root_constants_count, 0);
+        assert_eq!(empty.root_descriptors_count, 0);
+        assert_eq!(empty.root_tables_count, 0);
+        assert_eq!(empty.first_rtv_dims, None);
+
+        // Populate bound state: root sig with zero params still reports has_root_sig = true.
+        rec.graphics_root.bound = true;
+        rec.graphics_root.constants.insert(0, vec![1, 2]);
+        rec.graphics_root.descriptors.insert(1, (0x1000, 64));
+        rec.graphics_root.descriptors.insert(2, (0x2000, 128));
+        rec.graphics_root.tables.insert(3, Vec::new());
+        rec.bound_rtvs.push(TextureViewId::new(1, 0));
+        rec.bound_rtvs.push(TextureViewId::new(2, 0));
+        rec.bound_rtv0_dims = Some((3840, 2160));
+        rec.bound_dsv = Some(TextureViewId::new(3, 0));
+        rec.viewports.push(Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: 3840.0,
+            height: 2160.0,
+            min_depth: 0.0,
+            max_depth: 1.0,
+        });
+        rec.scissors.push(ScissorRect {
+            x: 0,
+            y: 0,
+            width: 3840,
+            height: 2160,
+        });
+        rec.scissors.push(ScissorRect {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        });
+        let dummy_vb = VertexBufferView {
+            buffer: BufferId::new(1, 0),
+            offset: 0,
+            stride: 16,
+            size: 64,
+        };
+        rec.vertex_buffers.push((0, vec![dummy_vb, dummy_vb]));
+        rec.vertex_buffers.push((5, vec![dummy_vb]));
+        rec.vertex_buffers.push((32, vec![dummy_vb])); // out-of-range slot ignored
+        rec.index_buffer = Some(IndexBufferView {
+            buffer: BufferId::new(2, 0),
+            offset: 0,
+            size: 128,
+            format: gantry_host_api::command::IndexFormat::Uint32,
+        });
+
+        let indexed = rec.draw_diag_info("indexed", 7, 36, 4, 12, -3);
+        assert_eq!(indexed.kind, "indexed");
+        assert_eq!(indexed.ordinal, 7);
+        assert_eq!(indexed.count, 36);
+        assert_eq!(indexed.instance_count, 4);
+        assert_eq!(indexed.first, 12);
+        assert_eq!(indexed.base_vertex, -3);
+        assert!(!indexed.has_pipeline);
+        assert!(indexed.has_root_sig);
+        assert_eq!(indexed.rtv_count, 2);
+        assert!(indexed.has_dsv);
+        assert_eq!(indexed.vb_slot_mask, 0b10_0011);
+        assert!(indexed.has_ib);
+        assert_eq!(indexed.viewport_count, 1);
+        assert_eq!(indexed.scissor_count, 2);
+        assert_eq!(indexed.root_constants_count, 1);
+        assert_eq!(indexed.root_descriptors_count, 2);
+        assert_eq!(indexed.root_tables_count, 1);
+        assert_eq!(indexed.first_rtv_dims, Some((3840, 2160)));
+
+        let formatted = crate::trace::format_cmdlist_draw_diag(&indexed);
+        assert_eq!(
+            formatted,
+            "[nyxia-d3d12] cmdlist_draw ordinal=7 kind=indexed count=36 instances=4 first=12 base_vertex=-3 pso=false root_sig=true rtvs=2 dsv=true vbs=0x23 ib=true vp=1 sc=2 roots={const=1,desc=2,tbl=1} rtv0=3840x2160"
+        );
     }
 }
