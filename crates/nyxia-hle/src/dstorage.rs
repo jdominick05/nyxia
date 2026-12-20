@@ -1571,11 +1571,16 @@ unsafe extern "win64" fn queue_enqueue_request_xbox(
     let req = unsafe { *request };
     if crate::trace::hle_trace_stderr_enabled() {
         let opts = req.options;
-        let src_off = if opts.source_type() == 0 {
-            // SAFETY: `source.file` is active when `source_type == 0`.
+        let src_off = if opts.source_is_physical_pages() {
+            // SAFETY: `source.pages` is active when `source_is_physical_pages()` is set.
+            unsafe { u64::from(req.source.pages.source_page_offset) }
+        } else if opts.source_type() == 0 {
+            // SAFETY: `source.file` is active when `source_type == 0` and
+            // `!opts.source_is_physical_pages()`.
             unsafe { req.source.file.file_offset }
         } else {
-            // SAFETY: `source.source` is active when `source_type == 1`.
+            // SAFETY: `source.source` is active when `source_type == 1` and
+            // `!opts.source_is_physical_pages()`.
             unsafe { req.source.source as u64 }
         };
         crate::trace::record_hle_call(format!(

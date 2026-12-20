@@ -2,7 +2,7 @@ use std::ffi::c_void;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, RwLock};
 
 use nyxia_hle::dstorage::{
     ByHandleFileInformation, DSTORAGE_REQUEST_SOURCE_MEMORY, DStorageErrorRecord,
@@ -24,7 +24,7 @@ use nyxia_hle::{
 use nyxia_os::{default_clock, default_memory};
 use nyxia_vfs::{LooseDirVfs, TitleVfs};
 
-static TRACE_LOCK: Mutex<()> = Mutex::new(());
+static TRACE_LOCK: RwLock<()> = RwLock::new(());
 
 struct TraceGuard {
     prev: bool,
@@ -298,6 +298,7 @@ fn dstorage_x_struct_layouts_and_vtbl_slots_match_headers() {
 
 #[test]
 fn dstorage_factory_windows_vs_xbox_dispatch_and_methods() {
+    let _trace_r = TRACE_LOCK.read().unwrap_or_else(|e| e.into_inner());
     let temp = TempDir::new("factory-x");
     let (_ctx, _guard) = enter_temp_kernel(&temp);
 
@@ -572,7 +573,7 @@ fn dstorage_factory_windows_vs_xbox_dispatch_and_methods() {
 
 #[test]
 fn com_hle_tracing_zero_overhead_when_disabled_and_emits_when_enabled() {
-    let _lock = TRACE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _lock = TRACE_LOCK.write().unwrap_or_else(|e| e.into_inner());
     let temp = TempDir::new("trace");
     fs::write(temp.path().join("sample.bin"), b"hello-dstorage").unwrap();
     let (_ctx, _guard) = enter_temp_kernel(&temp);
@@ -858,6 +859,7 @@ fn com_hle_tracing_zero_overhead_when_disabled_and_emits_when_enabled() {
 
 #[test]
 fn dstorage_xbox_get_error_event_signals_on_failure_and_resets_on_retrieve() {
+    let _trace_r = TRACE_LOCK.read().unwrap_or_else(|e| e.into_inner());
     let temp = TempDir::new("error-event-1");
     let (ctx, _guard) = enter_temp_kernel(&temp);
 
@@ -930,6 +932,7 @@ fn dstorage_xbox_get_error_event_signals_on_failure_and_resets_on_retrieve() {
 
 #[test]
 fn dstorage_xbox_get_error_event_presignals_pending_error_and_handles_close() {
+    let _trace_r = TRACE_LOCK.read().unwrap_or_else(|e| e.into_inner());
     let temp = TempDir::new("error-event-2");
     let (ctx, _guard) = enter_temp_kernel(&temp);
 
@@ -1060,6 +1063,7 @@ fn dstorage_request_options_xbox_bitfield_roundtrip() {
 
 #[test]
 fn dstorage_xbox_file_and_memory_raw_and_zlib_end_to_end() {
+    let _trace_r = TRACE_LOCK.read().unwrap_or_else(|e| e.into_inner());
     let payload: Vec<u8> = (0..1024u32).map(|i| ((i * 37) ^ (i >> 2)) as u8).collect();
     let compressed = zlib_compress(&payload);
 
@@ -1274,6 +1278,7 @@ fn dstorage_xbox_file_and_memory_raw_and_zlib_end_to_end() {
 
 #[test]
 fn dstorage_xbox_corrupt_zlib_and_unsupported_flags_and_cancel() {
+    let _trace_r = TRACE_LOCK.read().unwrap_or_else(|e| e.into_inner());
     let payload = b"directstorage-xbox-zlib-failure-check-payload-0123456789";
     let valid_zlib = zlib_compress(payload);
     let mut bad_checksum = valid_zlib.clone();
