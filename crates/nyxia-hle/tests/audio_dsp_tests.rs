@@ -628,8 +628,11 @@ fn xdsp_connect_uses_six_arg_win64_abi_without_dereferencing_length() {
         );
 
         // Misaligned non-null pp_dsp is not written and still returns honest E_NOTIMPL cleanly.
-        let mut unaligned_buf = [0xAAu8; 16];
-        let misaligned = unaligned_buf.as_mut_ptr().add(1).cast::<*mut c_void>();
+        #[repr(align(8))]
+        struct AlignedBuf([u8; 16]);
+        let mut aligned_buf = AlignedBuf([0xAAu8; 16]);
+        let misaligned = aligned_buf.0.as_mut_ptr().add(1).cast::<*mut c_void>();
+        assert!(!misaligned.is_aligned());
         assert_eq!(
             win64_xdsp_connect_with_max_stream_limit(
                 ptr::null_mut(),
@@ -641,7 +644,7 @@ fn xdsp_connect_uses_six_arg_win64_abi_without_dereferencing_length() {
             ),
             E_NOTIMPL
         );
-        assert!(unaligned_buf.iter().all(|&b| b == 0xAA));
+        assert!(aligned_buf.0.iter().all(|&b| b == 0xAA));
 
         // Companion entry points never dereference sentinel pointers.
         let sentinel = 0x1000usize as *mut c_void;
