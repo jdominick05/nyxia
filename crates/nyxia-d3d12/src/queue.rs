@@ -2579,6 +2579,12 @@ mod tests {
         ) -> gantry_host_api::GpuResult<gantry_host_api::GraphicsPipelineId> {
             self.inner.create_graphics_pipeline(desc)
         }
+        fn create_graphics_pipeline_ex(
+            &self,
+            desc: &gantry_host_api::pipeline::GraphicsPipelineDescEx<'_>,
+        ) -> gantry_host_api::GpuResult<gantry_host_api::GraphicsPipelineId> {
+            self.inner.create_graphics_pipeline_ex(desc)
+        }
         fn destroy_graphics_pipeline(&self, pipeline: gantry_host_api::GraphicsPipelineId) {
             self.inner.destroy_graphics_pipeline(pipeline);
         }
