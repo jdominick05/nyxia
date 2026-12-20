@@ -4,8 +4,285 @@ use crate::exports::ExportRegistry;
 
 use super::{EILSEQ, EINVAL, ERANGE, STRUNCATE, set_errno_val};
 
-fn is_c_space(b: u8) -> bool {
+pub(super) fn is_c_space(b: u8) -> bool {
     matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0B | 0x0C)
+}
+
+/// Result of parsing a C99/UCRT floating-point prefix from a slice with leading whitespace stripped.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct ParsedFloat {
+    pub(super) value: f64,
+    pub(super) consumed: usize,
+    pub(super) overflow: bool,
+    pub(super) underflow: bool,
+}
+
+fn parse_signed_exp(bytes: &[u8]) -> Option<(i128, usize)> {
+    let mut i = 0usize;
+    let mut neg = false;
+    if i < bytes.len() {
+        if bytes[i] == b'-' {
+            neg = true;
+            i += 1;
+        } else if bytes[i] == b'+' {
+            i += 1;
+        }
+    }
+    let digit_start = i;
+    let mut exp: i128 = 0;
+    const EXP_CAP: i128 = 1_000_000_000;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        if exp < EXP_CAP {
+            exp = exp * 10 + (bytes[i] - b'0') as i128;
+        }
+        i += 1;
+    }
+    if i == digit_start {
+        return None;
+    }
+    Some((if neg { -exp } else { exp }, i))
+}
+
+/// Round `(sig + sticky) * 2^exp2` (with `sig != 0`, `sig < 2^60`) to IEEE-754 `f64`.
+fn round_binary_to_f64(sig: u64, exp2: i128, sticky: bool, negative: bool) -> (f64, bool, bool) {
+    let sign_bit: u64 = if negative { 1u64 << 63 } else { 0 };
+    let msb_pos = 63 - sig.leading_zeros();
+    let unbiased_exp = exp2 + msb_pos as i128;
+
+    if unbiased_exp > 1023 {
+        return (f64::from_bits(sign_bit | (0x7FFu64 << 52)), true, false);
+    }
+
+    if unbiased_exp >= -1022 {
+        let mut biased_exp = (unbiased_exp + 1023) as u64;
+        let shift_signed = msb_pos as i32 - 52;
+        let mut mant = if shift_signed <= 0 {
+            sig << (-shift_signed)
+        } else {
+            let shift = shift_signed as u32;
+            let mut m = sig >> shift;
+            let rem = sig & ((1u64 << shift) - 1);
+            let half = 1u64 << (shift - 1);
+            if rem > half || (rem == half && (sticky || (m & 1) != 0)) {
+                m += 1;
+            }
+            m
+        };
+        if mant == (1u64 << 53) {
+            mant >>= 1;
+            biased_exp += 1;
+        }
+        if biased_exp >= 0x7FF {
+            return (f64::from_bits(sign_bit | (0x7FFu64 << 52)), true, false);
+        }
+        let bits = sign_bit | (biased_exp << 52) | (mant & ((1u64 << 52) - 1));
+        return (f64::from_bits(bits), false, false);
+    }
+
+    // Subnormal / underflow range: bit 0 represents 2^-1074.
+    let shift: i128 = -1074 - exp2;
+    let mant = if shift < 0 {
+        sig << (-shift)
+    } else if shift > 60 {
+        return (f64::from_bits(sign_bit), false, true);
+    } else if shift == 0 {
+        sig
+    } else {
+        let s = shift as u32;
+        let mut m = sig >> s;
+        let rem = sig & ((1u64 << s) - 1);
+        let half = 1u64 << (s - 1);
+        if rem > half || (rem == half && (sticky || (m & 1) != 0)) {
+            m += 1;
+        }
+        m
+    };
+
+    if mant == 0 {
+        (f64::from_bits(sign_bit), false, true)
+    } else {
+        // When `mant == 1 << 52`, `sign_bit | mant` encodes the smallest normal `2^-1022`.
+        (f64::from_bits(sign_bit | mant), false, false)
+    }
+}
+
+fn parse_hex_float_body(bytes: &[u8], negative: bool) -> Option<ParsedFloat> {
+    let mut i = 0usize;
+    let mut seen_dot = false;
+    let mut has_digit = false;
+    let mut sig: u64 = 0;
+    let mut sticky = false;
+    let mut exp2_adj: i128 = 0;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'.' && !seen_dot {
+            seen_dot = true;
+            i += 1;
+            continue;
+        }
+        let Some(d) = (b as char).to_digit(16) else {
+            break;
+        };
+        has_digit = true;
+        if seen_dot {
+            exp2_adj -= 4;
+        }
+        if sig < (1u64 << 56) {
+            sig = (sig << 4) | (d as u64);
+        } else {
+            exp2_adj += 4;
+            if d != 0 {
+                sticky = true;
+            }
+        }
+        i += 1;
+    }
+
+    if !has_digit {
+        return None;
+    }
+
+    let mut parsed_exp: i128 = 0;
+    if i < bytes.len()
+        && (bytes[i] == b'p' || bytes[i] == b'P')
+        && let Some((e, adv)) = parse_signed_exp(&bytes[i + 1..])
+    {
+        parsed_exp = e;
+        i += 1 + adv;
+    }
+
+    if sig == 0 {
+        return Some(ParsedFloat {
+            value: if negative { -0.0 } else { 0.0 },
+            consumed: i,
+            overflow: false,
+            underflow: false,
+        });
+    }
+
+    let (value, overflow, underflow) =
+        round_binary_to_f64(sig, exp2_adj + parsed_exp, sticky, negative);
+    Some(ParsedFloat {
+        value,
+        consumed: i,
+        overflow,
+        underflow,
+    })
+}
+
+/// Parse a C99/UCRT floating-point token starting at `bytes[0]` (no leading whitespace skipped).
+pub(super) fn parse_c_float(bytes: &[u8]) -> Option<ParsedFloat> {
+    let mut i = 0usize;
+    let mut negative = false;
+    if i < bytes.len() {
+        if bytes[i] == b'-' {
+            negative = true;
+            i += 1;
+        } else if bytes[i] == b'+' {
+            i += 1;
+        }
+    }
+    if i >= bytes.len() {
+        return None;
+    }
+
+    let rem = &bytes[i..];
+    if rem.len() >= 3 && rem[..3].eq_ignore_ascii_case(b"inf") {
+        let adv = if rem.len() >= 8 && rem[..8].eq_ignore_ascii_case(b"infinity") {
+            8
+        } else {
+            3
+        };
+        return Some(ParsedFloat {
+            value: if negative {
+                f64::NEG_INFINITY
+            } else {
+                f64::INFINITY
+            },
+            consumed: i + adv,
+            overflow: false,
+            underflow: false,
+        });
+    }
+
+    if rem.len() >= 3 && rem[..3].eq_ignore_ascii_case(b"nan") {
+        let mut adv = 3;
+        if rem.len() > 3 && rem[3] == b'(' {
+            let mut j = 4usize;
+            while j < rem.len() && (rem[j].is_ascii_alphanumeric() || rem[j] == b'_') {
+                j += 1;
+            }
+            if j < rem.len() && rem[j] == b')' {
+                adv = j + 1;
+            }
+        }
+        let val = if negative {
+            f64::from_bits(f64::NAN.to_bits() | (1u64 << 63))
+        } else {
+            f64::NAN
+        };
+        return Some(ParsedFloat {
+            value: val,
+            consumed: i + adv,
+            overflow: false,
+            underflow: false,
+        });
+    }
+
+    if i + 1 < bytes.len()
+        && bytes[i] == b'0'
+        && (bytes[i + 1] == b'x' || bytes[i + 1] == b'X')
+        && let Some(hex_parsed) = parse_hex_float_body(&bytes[i + 2..], negative)
+    {
+        return Some(ParsedFloat {
+            value: hex_parsed.value,
+            consumed: i + 2 + hex_parsed.consumed,
+            overflow: hex_parsed.overflow,
+            underflow: hex_parsed.underflow,
+        });
+    }
+
+    let mut has_digits = false;
+    let mut has_nonzero = false;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        has_digits = true;
+        if bytes[i] != b'0' {
+            has_nonzero = true;
+        }
+        i += 1;
+    }
+    if i < bytes.len() && bytes[i] == b'.' {
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            has_digits = true;
+            if bytes[i] != b'0' {
+                has_nonzero = true;
+            }
+            i += 1;
+        }
+    }
+    if !has_digits {
+        return None;
+    }
+
+    if i < bytes.len()
+        && (bytes[i] == b'e' || bytes[i] == b'E')
+        && let Some((_, adv)) = parse_signed_exp(&bytes[i + 1..])
+    {
+        i += 1 + adv;
+    }
+
+    let slice = std::str::from_utf8(&bytes[..i]).unwrap_or("0");
+    let val = slice.parse::<f64>().unwrap_or(0.0);
+    let overflow = val.is_infinite();
+    let underflow = has_nonzero && val == 0.0;
+    Some(ParsedFloat {
+        value: val,
+        consumed: i,
+        overflow,
+        underflow,
+    })
 }
 
 unsafe fn read_cstr_bytes<'a>(s: *const u8) -> &'a [u8] {
@@ -230,85 +507,47 @@ unsafe extern "win64" fn win64_strtod(nptr: *const u8, endptr: *mut *mut u8) -> 
     while i < bytes.len() && is_c_space(bytes[i]) {
         i += 1;
     }
-    let start = i;
-    if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
-        i += 1;
-    }
-
-    // Check inf / nan
-    let rem = &bytes[i..];
-    if rem.len() >= 3 && rem[..3].eq_ignore_ascii_case(b"inf") {
-        let neg = bytes[start] == b'-';
-        let adv = if rem.len() >= 8 && rem[..8].eq_ignore_ascii_case(b"infinity") {
-            8
-        } else {
-            3
-        };
-        // SAFETY: `i + adv <= bytes.len()`.
-        unsafe { set_endptr(nptr, endptr, i + adv) };
-        return if neg {
-            f64::NEG_INFINITY
-        } else {
-            f64::INFINITY
-        };
-    }
-    if rem.len() >= 3 && rem[..3].eq_ignore_ascii_case(b"nan") {
-        // SAFETY: `i + 3 <= bytes.len()`.
-        unsafe { set_endptr(nptr, endptr, i + 3) };
-        return f64::NAN;
-    }
-
-    let mut has_digits = false;
-    while i < bytes.len() && bytes[i].is_ascii_digit() {
-        has_digits = true;
-        i += 1;
-    }
-    if i < bytes.len() && bytes[i] == b'.' {
-        i += 1;
-        while i < bytes.len() && bytes[i].is_ascii_digit() {
-            has_digits = true;
-            i += 1;
-        }
-    }
-    if !has_digits {
+    let Some(parsed) = parse_c_float(&bytes[i..]) else {
         // SAFETY: no valid number consumed.
         unsafe { set_endptr(nptr, endptr, 0) };
         return 0.0;
-    }
-    if i < bytes.len() && (bytes[i] == b'e' || bytes[i] == b'E') {
-        let exp_start = i;
-        i += 1;
-        if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
-            i += 1;
-        }
-        let mut has_exp_digits = false;
-        while i < bytes.len() && bytes[i].is_ascii_digit() {
-            has_exp_digits = true;
-            i += 1;
-        }
-        if !has_exp_digits {
-            i = exp_start;
-        }
-    }
-
-    let slice = std::str::from_utf8(&bytes[start..i]).unwrap_or("0");
-    let val = slice.parse::<f64>().unwrap_or(0.0);
-    if val.is_infinite() {
+    };
+    if parsed.overflow || parsed.underflow {
         set_errno_val(ERANGE);
     }
-    // SAFETY: `i <= bytes.len()`.
-    unsafe { set_endptr(nptr, endptr, i) };
-    val
+    // SAFETY: `i + parsed.consumed <= bytes.len()`.
+    unsafe { set_endptr(nptr, endptr, i + parsed.consumed) };
+    parsed.value
 }
 }
 
 nyxia_guest_fn! {
 unsafe extern "win64" fn win64_strtof(nptr: *const u8, endptr: *mut *mut u8) -> f32 {
-    // SAFETY: delegates to `strtod`.
-    let val = unsafe { win64_strtod(nptr, endptr) } as f32;
-    if val.is_infinite() {
+    if nptr.is_null() {
+        set_errno_val(EINVAL);
+        // SAFETY: `endptr` checked inside.
+        unsafe { set_endptr(nptr, endptr, 0) };
+        return 0.0;
+    }
+    // SAFETY: caller guarantees NUL-terminated `nptr`.
+    let bytes = unsafe { read_cstr_bytes(nptr) };
+    let mut i = 0usize;
+    while i < bytes.len() && is_c_space(bytes[i]) {
+        i += 1;
+    }
+    let Some(parsed) = parse_c_float(&bytes[i..]) else {
+        // SAFETY: no valid number consumed.
+        unsafe { set_endptr(nptr, endptr, 0) };
+        return 0.0;
+    };
+    let val = parsed.value as f32;
+    let overflow = parsed.overflow || (parsed.value.is_finite() && val.is_infinite());
+    let underflow = parsed.underflow || (parsed.value != 0.0 && val == 0.0);
+    if overflow || underflow {
         set_errno_val(ERANGE);
     }
+    // SAFETY: `i + parsed.consumed <= bytes.len()`.
+    unsafe { set_endptr(nptr, endptr, i + parsed.consumed) };
     val
 }
 }
