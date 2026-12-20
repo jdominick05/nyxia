@@ -370,6 +370,23 @@ impl HeapEntry {
     pub(crate) fn is_placed(&self) -> bool {
         matches!(self.cpu_backing, HeapCpuBacking::Placed(_))
     }
+
+    #[cfg(test)]
+    pub(crate) fn empty_for_test() -> Self {
+        Self {
+            desc: D3D12_DESCRIPTOR_HEAP_DESC {
+                ty: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                num_descriptors: 0,
+                flags: 0,
+                node_mask: 0,
+            },
+            host_heap: None,
+            slots: RwLock::new(Vec::new()),
+            uav_subresources: RwLock::new(HashMap::new()),
+            cpu_backing: HeapCpuBacking::Owned(Box::new([])),
+            com_ptr: AtomicUsize::new(0),
+        }
+    }
 }
 
 /// Authoritative insertion failure for [`DescriptorRegistry::try_insert`].
