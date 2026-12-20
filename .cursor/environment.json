@@ -1,0 +1,5 @@
+{
+  "platform": "macos",
+  "baseInstall": "export PATH=\"/opt/homebrew/bin:$HOME/.cargo/bin:$PATH\" && brew install molten-vk vulkan-loader vulkan-headers vulkan-validationlayers vulkan-tools spirv-tools glslang && rustup target add x86_64-apple-darwin",
+  "install": "export PATH=\"/opt/homebrew/bin:$HOME/.cargo/bin:$PATH\" && cargo fetch --locked"
+}
