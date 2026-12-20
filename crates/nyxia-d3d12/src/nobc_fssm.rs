@@ -47,9 +47,9 @@ use gfx10_spv::gfx10::{self, Fields, Operand};
 use gfx10_spv::io::{Barycentric, Input, Io};
 use gfx10_spv::ir::{self, Reg, Value};
 use gfx10_spv::spirv::{
-    EmitOptions, HeapBinding, HeapKind, HelperLanePolicy, ParamWidths, RootBlock, RootShape,
-    SgprBinding, VertexOptions, emit_compute_root_with, emit_fragment_root_with_options,
-    emit_vertex_root_with,
+    BvhMode, EmitOptions, HeapBinding, HeapKind, HelperLanePolicy, ParamWidths, RootBlock,
+    RootShape, SgprBinding, SpirvModule, VertexOptions, emit_compute_root_with,
+    emit_fragment_root_with_options, emit_vertex_root_with,
 };
 
 use crate::dxbc::{DxbcContainer, DxbcSignatureElement};
@@ -1997,17 +1997,80 @@ fn probe_compute_w64_emit(
     };
     let lds_bytes =
         compute_lds_bytes(w64_program, meta.rsrc2_lds_bytes).map_err(|e| e.to_string())?;
-    emit_compute_root_with(
+    emit_compute_with_fallback(
         w64_program,
         &io,
         &root_block,
         &bindings,
         meta.local_size,
         lds_bytes,
-        EmitOptions::default(),
     )
     .map(|_| ())
     .map_err(|e| e.to_string())
+}
+
+fn is_bvh_refusal(err: &gfx10_spv::ShaderError) -> bool {
+    matches!(
+        err,
+        gfx10_spv::ShaderError::Unsupported {
+            what: "image_bvh_intersect_ray" | "image_bvh64_intersect_ray",
+            ..
+        }
+    )
+}
+
+fn is_helper_lane_approx_refusal(err: &gfx10_spv::ShaderError) -> bool {
+    matches!(
+        err,
+        gfx10_spv::ShaderError::Unsupported {
+            what: "dpp helper lane"
+                | "masked image sample helper lane"
+                | "side effect in wqm"
+                | "helper lane mask ballot"
+                | "movrel in fragment"
+                | "permlane helper lane"
+                | "permlane unlaunched lane"
+                | "unlaunched mask bits"
+                | "old value is not defined"
+                | "pc pointer read as data",
+            ..
+        }
+    )
+}
+
+fn emit_compute_with_fallback(
+    program: &ir::Program,
+    io: &Io,
+    root_block: &RootBlock,
+    bindings: &[(u8, SgprBinding)],
+    local_size: [u32; 3],
+    lds_bytes: u32,
+) -> Result<SpirvModule, gfx10_spv::ShaderError> {
+    let mut opts = EmitOptions::default();
+    loop {
+        match emit_compute_root_with(
+            program,
+            io,
+            root_block,
+            bindings,
+            local_size,
+            lds_bytes,
+            opts.clone(),
+        ) {
+            Ok(module) => return Ok(module),
+            Err(err) => {
+                if is_bvh_refusal(&err) && opts.bvh_mode() == BvhMode::Refuse {
+                    opts = opts.with_bvh_mode(BvhMode::StubMiss);
+                } else if is_helper_lane_approx_refusal(&err)
+                    && opts.helper_lane_policy() == HelperLanePolicy::Strict
+                {
+                    opts = opts.with_helper_lane_policy(HelperLanePolicy::Approximate);
+                } else {
+                    return Err(err);
+                }
+            }
+        }
+    }
 }
 
 fn maybe_emit_fssm_spv_err_diag(
@@ -3548,6 +3611,7 @@ pub fn compile_nobc_fssm_to_spirv_with_meta(
                     )
                 })
             });
+            let frag_widths = ParamWidths::default().with_raw_barycentrics(true);
             let opts = if has_movrel {
                 // `gfx10-spv` refuses `v_movrel*` in Fragment under `Strict`
                 // because preserved window registers aren't tracked as
@@ -3557,20 +3621,41 @@ pub fn compile_nobc_fssm_to_spirv_with_meta(
             } else {
                 EmitOptions::default()
             };
-            emit_fragment_root_with_options(&program, &io, &root_block, &bindings, &widths, opts)
-                .map_err(|e| spv_err("emit_fragment", e))?
+            match emit_fragment_root_with_options(
+                &program,
+                &io,
+                &root_block,
+                &bindings,
+                &frag_widths,
+                opts,
+            ) {
+                Ok(module) => module,
+                Err(err) if !has_movrel && is_helper_lane_approx_refusal(&err) => {
+                    let approx_opts = EmitOptions::default()
+                        .with_helper_lane_policy(HelperLanePolicy::Approximate);
+                    emit_fragment_root_with_options(
+                        &program,
+                        &io,
+                        &root_block,
+                        &bindings,
+                        &frag_widths,
+                        approx_opts,
+                    )
+                    .map_err(|e| spv_err("emit_fragment", e))?
+                }
+                Err(err) => return Err(spv_err("emit_fragment", err)),
+            }
         }
         ShaderStage::Compute => {
             let meta = compute_meta.expect("compute metadata validated");
             let lds_bytes = compute_lds_bytes(&program, meta.rsrc2_lds_bytes)?;
-            emit_compute_root_with(
+            emit_compute_with_fallback(
                 &program,
                 &io,
                 &root_block,
                 &bindings,
                 meta.local_size,
                 lds_bytes,
-                EmitOptions::default(),
             )
             .map_err(|e| {
                 let probe_ctx = FssmComputeW64EmitCtx {

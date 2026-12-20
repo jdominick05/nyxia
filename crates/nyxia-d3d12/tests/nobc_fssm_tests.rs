@@ -7632,3 +7632,210 @@ fn fragment_movrel_indirect_write_tightened_fails_closed() {
         "unexpected result for isa_lower_base: {res_lower:?}"
     );
 }
+
+fn has_spirv_capability(words: &[u32], capability: u32) -> bool {
+    const OP_CAPABILITY: u16 = 17;
+    let mut i = 5usize;
+    while i < words.len() {
+        let op = (words[i] & 0xFFFF) as u16;
+        let count = (words[i] >> 16) as usize;
+        if count == 0 || i + count > words.len() {
+            break;
+        }
+        if op == OP_CAPABILITY && count >= 2 && words[i + 1] == capability {
+            return true;
+        }
+        i += count;
+    }
+    false
+}
+
+#[test]
+fn fragment_raw_barycentric_read_emits_fragment_barycentric_khr() {
+    const CAP_FRAGMENT_BARYCENTRIC_KHR: u32 = 5284;
+    let ps_isg = build_sig1_chunk_rw(&[("TEXCOORD", 0, 0, 3, 0, 0x3, 0x3)]);
+
+    // Interpolate attr0.x using (v0, v1) AND read raw v0/v1 directly into export.
+    let mut raw_bary_isa = vec![
+        vintrp(0, 2, 0, 0, 0), // v_interp_p1_f32 v2, v0, attr0.x
+        vintrp(1, 2, 0, 0, 1), // v_interp_p2_f32 v2, v1, attr0.x
+    ];
+    raw_bary_isa.extend_from_slice(&exp_inst(0, 0x7, 0, 1, 2, 0, false, true, false));
+    raw_bary_isa.push(S_ENDPGM);
+    let spv = compile_ps_with_isg(&ps_isg, &raw_bary_isa)
+        .expect("fragment raw barycentric read compiles with ParamWidths::with_raw_barycentrics");
+    assert_eq!(spv[0], SPIRV_MAGIC);
+    assert!(
+        has_spirv_capability(&spv, CAP_FRAGMENT_BARYCENTRIC_KHR),
+        "expected FragmentBarycentricKHR capability for raw barycentric read"
+    );
+    assert_eq!(
+        validate_with_spirv_val(&spv),
+        None,
+        "raw barycentric PS spirv-val"
+    );
+
+    // Non-raw-barycentric PS must NOT emit FragmentBarycentricKHR.
+    let mut plain_isa = vec![
+        vintrp(0, 2, 0, 0, 0), // v_interp_p1_f32 v2, v0, attr0.x
+        vintrp(1, 2, 0, 0, 1), // v_interp_p2_f32 v2, v1, attr0.x
+    ];
+    plain_isa.extend_from_slice(&exp_inst(0, 0x1, 2, 0, 0, 0, false, true, false));
+    plain_isa.push(S_ENDPGM);
+    let plain_spv =
+        compile_ps_with_isg(&ps_isg, &plain_isa).expect("plain interpolated PS compiles");
+    assert_eq!(plain_spv[0], SPIRV_MAGIC);
+    assert!(
+        !has_spirv_capability(&plain_spv, CAP_FRAGMENT_BARYCENTRIC_KHR),
+        "plain interpolated PS must not emit FragmentBarycentricKHR"
+    );
+    assert_eq!(
+        validate_with_spirv_val(&plain_spv),
+        None,
+        "plain interpolated PS spirv-val"
+    );
+}
+
+#[test]
+fn fragment_dpp_helper_lane_falls_back_to_approximate() {
+    // Cross-quad fi=0 DPP inside s_wqm triggers `"dpp helper lane"` under Strict,
+    // and compiles cleanly via the strict-first Approximate fallback.
+    let ps_isg = build_sig1_chunk_rw(&[("SV_Position", 0, 1, 3, 0, 0xF, 0x1)]);
+    let dpp16_row_shl1_fi0 = (0xFu32 << 28) | (0xFu32 << 24) | (0x101u32 << 8);
+    let mut isa = vec![
+        sop1(0x0A, 126, 126), // s_wqm_b64 exec, exec
+        vop1(0x01, 1, 0x80),  // v_mov_b32 v1, 0
+        0x7E02_02FA,          // v_mov_b32_dpp v1, v0 row_shl:1 fi:0
+        dpp16_row_shl1_fi0,
+    ];
+    isa.extend_from_slice(&exp_inst(0, 0xF, 1, 1, 1, 1, false, true, true));
+    isa.push(S_ENDPGM);
+    let spv = compile_ps_with_isg(&ps_isg, &isa)
+        .expect("fragment DPP helper lane compiles via Approximate fallback");
+    assert_eq!(spv[0], SPIRV_MAGIC);
+    assert!(
+        has_builtin_decoration(&spv, 23),
+        "expected HelperInvocation decoration under Approximate fallback"
+    );
+    assert_eq!(
+        validate_with_spirv_val(&spv),
+        None,
+        "fragment DPP Approximate fallback spirv-val"
+    );
+}
+
+#[test]
+fn compute_bvh64_intersect_ray_falls_back_to_stub_miss() {
+    let rs = NyrsRootSignature {
+        parameters: vec![RootParamMeta::Table {
+            shader_register: 0,
+            register_space: 0,
+            ranges: vec![TableRange::new(DescriptorKind::ShaderResourceView, 1)],
+        }],
+        static_samplers: Vec::new(),
+    };
+    // Table 1 entry: kind=3 descriptor table pointer (param=0, dw=1, sgpr=4).
+    let t1_records = [[3, 0x00, 1, 0, 4]];
+    let mut isa = vec![s_mov_b32(8, 4), s_mov_b32(9, 0x80)];
+    isa.extend_from_slice(&s_load_dwordx4(12, 8, 0));
+    for reg in 1..=9u32 {
+        isa.push(vop1(0x01, reg, 0x80)); // v_mov_b32 vN, 0
+    }
+    isa.push(0xF19C_9F01);
+    isa.push(0x4003_1001); // image_bvh64_intersect_ray v[16:19], v[1:9], s[12:15] dmask:0xf unorm r128 a16
+    isa.push(S_ENDPGM);
+    isa.push(S_CODE_END);
+
+    let fssm = build_compute_fssm_image(0x008A, 32, &isa, &t1_records);
+    let dxil = wrap_fssm_in_nobc_dxil(5, &fssm);
+    let dxbc = build_dxbc_container(&[(b"DXIL", &dxil)]);
+    let container = parse_dxbc_container(&dxbc).expect("parse BVH64 CS DXBC");
+
+    let spv = compile_nobc_fssm_to_spirv(&container, &dxil, ShaderStage::Compute, Some(&rs))
+        .expect("compute image_bvh64_intersect_ray compiles via StubMiss fallback");
+    assert_eq!(spv[0], SPIRV_MAGIC);
+    assert_eq!(
+        validate_with_spirv_val(&spv),
+        None,
+        "compute BVH64 StubMiss fallback spirv-val"
+    );
+}
+
+#[test]
+fn compute_permlane_unlaunched_lane_falls_back_to_approximate() {
+    // Partial wave (local_size=[16,1,1]) with s_or_saveexec_b64 + v_permlanex16_b32 fi:1
+    // refuses `"permlane unlaunched lane"` under Strict and compiles under Approximate.
+    let isa = [
+        0x7E00_0280u32, // v_mov_b32 v0, 0
+        0x7E02_0285,    // v_mov_b32 v1, 5
+        0xBE8E_25C1,    // s_or_saveexec_b64 s[14:15], -1
+        0xD778_0802,    // v_permlanex16_b32 v2, v1, 0, 0 fi:1
+        (128 << 18) | (128 << 9) | 257,
+        S_ENDPGM,
+        S_CODE_END,
+    ];
+    let fssm = build_compute_fssm_image(0x0000, 16, &isa, &[]);
+    let dxil = wrap_fssm_in_nobc_dxil(5, &fssm);
+    let dxbc = build_dxbc_container(&[(b"DXIL", &dxil)]);
+    let container = parse_dxbc_container(&dxbc).expect("parse permlane CS DXBC");
+
+    let spv = compile_nobc_fssm_to_spirv(&container, &dxil, ShaderStage::Compute, None)
+        .expect("compute permlane unlaunched lane compiles via Approximate fallback");
+    assert_eq!(spv[0], SPIRV_MAGIC);
+    assert_eq!(
+        validate_with_spirv_val(&spv),
+        None,
+        "compute permlane Approximate fallback spirv-val"
+    );
+}
+
+#[test]
+fn strict_passing_compute_and_fragment_stay_minimal_and_unsupported_fails_closed() {
+    // Strict-passing Fragment emits no HelperInvocation (23) and no FragmentBarycentricKHR (5284).
+    const BUILTIN_HELPER_INVOCATION: u32 = 23;
+    const CAP_FRAGMENT_BARYCENTRIC_KHR: u32 = 5284;
+    let ps_isg = build_sig1_chunk_rw(&[("TEXCOORD", 0, 0, 3, 0, 0x3, 0x3)]);
+    let mut ps_isa = vec![vintrp(0, 2, 0, 0, 0), vintrp(1, 2, 0, 0, 1)];
+    ps_isa.extend_from_slice(&exp_inst(0, 0x1, 2, 0, 0, 0, false, true, false));
+    ps_isa.push(S_ENDPGM);
+    let ps_spv = compile_ps_with_isg(&ps_isg, &ps_isa).expect("strict PS compiles");
+    assert_eq!(ps_spv[0], SPIRV_MAGIC);
+    assert!(
+        !has_builtin_decoration(&ps_spv, BUILTIN_HELPER_INVOCATION),
+        "strict PS must not gain HelperInvocation decoration"
+    );
+    assert!(
+        !has_spirv_capability(&ps_spv, CAP_FRAGMENT_BARYCENTRIC_KHR),
+        "strict PS must not gain FragmentBarycentricKHR capability"
+    );
+    assert_eq!(
+        validate_with_spirv_val(&ps_spv),
+        None,
+        "strict PS spirv-val"
+    );
+
+    // Genuinely unsupported emission error (invalid BVH dmask=0x1, which StubMiss still refuses)
+    // must fail closed with ShaderBridgeError::Gfx10Spv(_).
+    let mut bad_bvh_isa = vec![
+        s_mov_b32(12, 0x80),
+        s_mov_b32(13, 0x80),
+        s_mov_b32(14, 0x80),
+        s_mov_b32(15, 0xFF),
+        0x8000_0000, // TYPE = 8 (BVH) in T# dword 3
+    ];
+    for reg in 1..=9u32 {
+        bad_bvh_isa.push(vop1(0x01, reg, 0x80));
+    }
+    bad_bvh_isa.push(0xF19C_9101); // dmask:0x1 (invalid for BVH64)
+    bad_bvh_isa.push(0x4003_1001);
+    bad_bvh_isa.push(S_ENDPGM);
+    bad_bvh_isa.push(S_CODE_END);
+    let bad_fssm = build_compute_fssm_image(0x0000, 32, &bad_bvh_isa, &[]);
+    let bad_dxil = wrap_fssm_in_nobc_dxil(5, &bad_fssm);
+    let bad_dxbc = build_dxbc_container(&[(b"DXIL", &bad_dxil)]);
+    let bad_container = parse_dxbc_container(&bad_dxbc).expect("parse bad BVH64 CS DXBC");
+    assert!(matches!(
+        compile_nobc_fssm_to_spirv(&bad_container, &bad_dxil, ShaderStage::Compute, None),
+        Err(ShaderBridgeError::Gfx10Spv(_))
+    ));
+}
