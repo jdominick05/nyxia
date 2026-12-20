@@ -2073,6 +2073,11 @@ pub fn record_draw_call() {
     GPU_MILESTONES.draw_calls.fetch_add(1, Ordering::Relaxed);
 }
 
+/// Increment `draw_calls` and return the 1-based ordinal for this accepted draw.
+pub(crate) fn record_draw_call_with_ordinal() -> u64 {
+    GPU_MILESTONES.draw_calls.fetch_add(1, Ordering::Relaxed) + 1
+}
+
 /// Increment `command_list_submissions`.
 pub fn record_command_list_submission() {
     GPU_MILESTONES
@@ -2523,6 +2528,107 @@ pub fn trace_va_translate_miss(op: &'static str, reason: &'static str) {
         return;
     }
     eprintln!("{}", format_va_translate_miss_trace(op, reason));
+}
+
+/// Process-wide cap on accepted draw diagnostic trace lines (`cmdlist_draw`).
+pub(crate) const MAX_CMDLIST_DRAW_DIAG_LINES: usize = 64;
+
+/// Bounded, address-free diagnostic snapshot for an accepted graphics draw call.
+///
+/// Holds only static tokens, booleans, scalar counts, a 32-bit VB slot bitmask, and optional
+/// RTV0 dimensions; never stores guest pointers, raw buffer addresses, or host paths.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DrawDiagInfo {
+    /// Draw call kind (`"instanced"` or `"indexed"`).
+    pub(crate) kind: &'static str,
+    /// 1-based accepted draw ordinal from `GPU_MILESTONES.draw_calls`.
+    pub(crate) ordinal: u64,
+    /// `vertex_count_per_instance` or `index_count_per_instance`.
+    pub(crate) count: u32,
+    /// Instance count passed to the draw call.
+    pub(crate) instance_count: u32,
+    /// `start_vertex_location` or `start_index_location`.
+    pub(crate) first: u32,
+    /// `0` for instanced draws, `base_vertex_location` for indexed draws.
+    pub(crate) base_vertex: i32,
+    /// Whether a graphics pipeline state object is bound.
+    pub(crate) has_pipeline: bool,
+    /// Whether a graphics root signature is bound.
+    pub(crate) has_root_sig: bool,
+    /// Number of currently bound render target views.
+    pub(crate) rtv_count: u8,
+    /// Whether a depth-stencil view is currently bound.
+    pub(crate) has_dsv: bool,
+    /// Bitmask of currently bound vertex buffer slots (bits `0..=31`).
+    pub(crate) vb_slot_mask: u32,
+    /// Whether an index buffer is currently bound.
+    pub(crate) has_ib: bool,
+    /// Number of currently bound viewports.
+    pub(crate) viewport_count: u8,
+    /// Number of currently bound scissor rects.
+    pub(crate) scissor_count: u8,
+    /// Number of populated graphics root constant parameters.
+    pub(crate) root_constants_count: u8,
+    /// Number of populated graphics root descriptor parameters.
+    pub(crate) root_descriptors_count: u8,
+    /// Number of populated graphics root descriptor table parameters.
+    pub(crate) root_tables_count: u8,
+    /// Dimensions `(width, height)` in texels of RTV slot 0, if bound.
+    pub(crate) first_rtv_dims: Option<(u32, u32)>,
+}
+
+/// Pure formatter for an accepted draw-call diagnostic trace line.
+///
+/// Emits only static tokens, booleans, scalar counts, a 32-bit VB slot bitmask, and optional
+/// RTV0 dimensions; never formats guest pointers, buffer addresses, or host paths.
+#[must_use]
+pub(crate) fn format_cmdlist_draw_diag(info: &DrawDiagInfo) -> String {
+    let mut line = format!(
+        "[nyxia-d3d12] cmdlist_draw ordinal={} kind={} count={} instances={} first={} base_vertex={} pso={} root_sig={} rtvs={} dsv={} vbs=0x{:x} ib={} vp={} sc={} roots={{const={},desc={},tbl={}}}",
+        info.ordinal,
+        info.kind,
+        info.count,
+        info.instance_count,
+        info.first,
+        info.base_vertex,
+        info.has_pipeline,
+        info.has_root_sig,
+        info.rtv_count,
+        info.has_dsv,
+        info.vb_slot_mask,
+        info.has_ib,
+        info.viewport_count,
+        info.scissor_count,
+        info.root_constants_count,
+        info.root_descriptors_count,
+        info.root_tables_count,
+    );
+    if let Some((w, h)) = info.first_rtv_dims {
+        let _ = write!(&mut line, " rtv0={w}x{h}");
+    }
+    line
+}
+
+fn emit_cmdlist_draw_diag_with(
+    counter: &AtomicU32,
+    info: &DrawDiagInfo,
+    emit: impl FnOnce(String),
+) {
+    if !take_saturating_trace_budget(counter, MAX_CMDLIST_DRAW_DIAG_LINES as u32) {
+        return;
+    }
+    emit(format_cmdlist_draw_diag(info));
+}
+
+/// Emit one accepted draw-call diagnostic trace line (capped at 64 per process).
+///
+/// The disabled path returns before formatting, touching atomics, or allocating.
+pub(crate) fn trace_cmdlist_draw_diag(info: &DrawDiagInfo) {
+    if !d3d12_trace_enabled() {
+        return;
+    }
+    static EMITTED: AtomicU32 = AtomicU32::new(0);
+    emit_cmdlist_draw_diag_with(&EMITTED, info, |line| eprintln!("{line}"));
 }
 
 /// Pure per-op and total budget gate for `cmdlist_bind` traces.
@@ -4133,5 +4239,95 @@ mod tests {
 
         // Disabled emitter must be a safe zero-work no-op.
         trace_va_translate_miss("SetRootDescriptor", "zero_va");
+    }
+
+    #[test]
+    fn cmdlist_draw_diag_formatter_cap_and_privacy() {
+        let instanced = DrawDiagInfo {
+            kind: "instanced",
+            ordinal: 1,
+            count: 3,
+            instance_count: 1,
+            first: 0,
+            base_vertex: 0,
+            has_pipeline: true,
+            has_root_sig: true,
+            rtv_count: 1,
+            has_dsv: false,
+            vb_slot_mask: 0x0,
+            has_ib: false,
+            viewport_count: 1,
+            scissor_count: 1,
+            root_constants_count: 1,
+            root_descriptors_count: 2,
+            root_tables_count: 3,
+            first_rtv_dims: Some((1920, 1080)),
+        };
+        let inst_line = format_cmdlist_draw_diag(&instanced);
+        assert_eq!(
+            inst_line,
+            "[nyxia-d3d12] cmdlist_draw ordinal=1 kind=instanced count=3 instances=1 first=0 base_vertex=0 pso=true root_sig=true rtvs=1 dsv=false vbs=0x0 ib=false vp=1 sc=1 roots={const=1,desc=2,tbl=3} rtv0=1920x1080"
+        );
+
+        let indexed = DrawDiagInfo {
+            kind: "indexed",
+            ordinal: 42,
+            count: 36,
+            instance_count: 4,
+            first: 12,
+            base_vertex: -5,
+            has_pipeline: false,
+            has_root_sig: false,
+            rtv_count: 0,
+            has_dsv: true,
+            vb_slot_mask: 0x5,
+            has_ib: true,
+            viewport_count: 0,
+            scissor_count: 2,
+            root_constants_count: 0,
+            root_descriptors_count: 0,
+            root_tables_count: 0,
+            first_rtv_dims: None,
+        };
+        let idx_line = format_cmdlist_draw_diag(&indexed);
+        assert_eq!(
+            idx_line,
+            "[nyxia-d3d12] cmdlist_draw ordinal=42 kind=indexed count=36 instances=4 first=12 base_vertex=-5 pso=false root_sig=false rtvs=0 dsv=true vbs=0x5 ib=true vp=0 sc=2 roots={const=0,desc=0,tbl=0}"
+        );
+
+        for line in [&inst_line, &idx_line] {
+            assert!(!line.contains('\\'), "unexpected path separator: {line}");
+            assert!(!line.contains('/'), "unexpected path separator: {line}");
+            assert!(
+                line.split_whitespace()
+                    .all(|tok| tok.starts_with("vbs=0x") || !tok.starts_with("0x")),
+                "only vbs bitmask may use hex prefix: {line}"
+            );
+            assert!(
+                line.split_whitespace()
+                    .filter(|tok| tok.contains("=0x"))
+                    .all(|tok| tok.starts_with("vbs=0x")),
+                "only vbs bitmask may use =0x prefix: {line}"
+            );
+        }
+
+        // Verify emitter stops emitting after MAX_CMDLIST_DRAW_DIAG_LINES (64).
+        let counter = AtomicU32::new(0);
+        let mut emitted = Vec::new();
+        for i in 0..(MAX_CMDLIST_DRAW_DIAG_LINES + 16) {
+            let mut info = instanced;
+            info.ordinal = (i + 1) as u64;
+            emit_cmdlist_draw_diag_with(&counter, &info, |line| emitted.push(line));
+        }
+        assert_eq!(emitted.len(), MAX_CMDLIST_DRAW_DIAG_LINES);
+        assert_eq!(
+            counter.load(Ordering::Relaxed),
+            MAX_CMDLIST_DRAW_DIAG_LINES as u32
+        );
+        assert!(emitted[0].contains("ordinal=1 "));
+        assert!(emitted[MAX_CMDLIST_DRAW_DIAG_LINES - 1].contains("ordinal=64 "));
+
+        // Disabled emitter must be a safe zero-work no-op.
+        trace_cmdlist_draw_diag(&indexed);
     }
 }
