@@ -649,7 +649,7 @@ fn audio_dsp_apu_heap_and_honest_notimpl() {
 
         out = 0x1234usize as *mut c_void;
         assert_eq!(
-            win64_xdsp_connect_with_max_stream_limit(8, &mut out),
+            win64_xdsp_connect_with_max_stream_limit(ptr::null_mut(), 0x60000, 30, 8, 1, &mut out),
             E_NOTIMPL
         );
         assert!(out.is_null());

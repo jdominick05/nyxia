@@ -1167,33 +1167,83 @@ pub unsafe extern "win64" fn win64_xapu_get_result_count(
 // chad.dll — Xbox DSP HLE (honest E_NOTIMPL)
 // ============================================================================
 
-/// `XDspConnectWithMaximumStreamLimit(maxStreamLimit, ppDsp)` — honest `E_NOTIMPL`.
+/// `XDspConnectWithMaximumStreamLimit(baseBuffer, baseBufferLength, arg3, maxStreamLimit, flags, ppDsp)`
+/// — honest `E_NOTIMPL`.
+///
+/// Accepts the 6-argument Win64 ABI without ever dereferencing `_base_buffer`
+/// or `base_buffer_length`. If `pp_dsp` is non-null and aligned for
+/// `*mut c_void`, writes a null handle to `*pp_dsp`.
+///
+/// # Safety
+///
+/// If `pp_dsp` is non-null and aligned to `align_of::<*mut c_void>()`, it must
+/// be valid for writing a single `*mut c_void`. `_base_buffer` and
+/// `base_buffer_length` are never dereferenced.
 pub unsafe extern "win64" fn win64_xdsp_connect_with_max_stream_limit(
-    _max_stream_limit: u32,
+    _base_buffer: *mut c_void,
+    base_buffer_length: usize,
+    arg3: u32,
+    max_stream_limit: u32,
+    flags: u32,
     pp_dsp: *mut *mut c_void,
 ) -> i32 {
-    if !pp_dsp.is_null() {
+    let pp_dsp_present = !pp_dsp.is_null();
+    if pp_dsp_present && pp_dsp.is_aligned() {
+        // SAFETY: Non-null, aligned output pointer checked above.
         unsafe { *pp_dsp = ptr::null_mut() };
     }
+    crate::trace::record_hle_call(format!(
+        "XDspConnectWithMaximumStreamLimit(baseBufferLen={base_buffer_length:#x}, arg3={arg3}, maxStreamLimit={max_stream_limit}, flags={flags:#x}, ppDspPresent={pp_dsp_present}) -> {E_NOTIMPL:#x}"
+    ));
     E_NOTIMPL
 }
 
-/// `XDspDisconnect(pDsp)` — honest `E_NOTIMPL`.
+/// `XDspDisconnect(pDsp)` — honest `E_NOTIMPL` (never dereferences `_p_dsp`).
+///
+/// # Safety
+///
+/// Always safe with respect to `_p_dsp`; the pointer is never dereferenced.
 pub unsafe extern "win64" fn win64_xdsp_disconnect(_p_dsp: *mut c_void) -> i32 {
+    let dsp_present = !_p_dsp.is_null();
+    crate::trace::record_hle_call(format!(
+        "XDspDisconnect(dspPresent={dsp_present}) -> {E_NOTIMPL:#x}"
+    ));
     E_NOTIMPL
 }
 
-/// `XDspActivate(pDsp)` — honest `E_NOTIMPL`.
+/// `XDspActivate(pDsp)` — honest `E_NOTIMPL` (never dereferences `_p_dsp`).
+///
+/// # Safety
+///
+/// Always safe with respect to `_p_dsp`; the pointer is never dereferenced.
 pub unsafe extern "win64" fn win64_xdsp_activate(_p_dsp: *mut c_void) -> i32 {
+    let dsp_present = !_p_dsp.is_null();
+    crate::trace::record_hle_call(format!(
+        "XDspActivate(dspPresent={dsp_present}) -> {E_NOTIMPL:#x}"
+    ));
     E_NOTIMPL
 }
 
-/// `XDspDeactivate(pDsp)` — honest `E_NOTIMPL`.
+/// `XDspDeactivate(pDsp)` — honest `E_NOTIMPL` (never dereferences `_p_dsp`).
+///
+/// # Safety
+///
+/// Always safe with respect to `_p_dsp`; the pointer is never dereferenced.
 pub unsafe extern "win64" fn win64_xdsp_deactivate(_p_dsp: *mut c_void) -> i32 {
+    let dsp_present = !_p_dsp.is_null();
+    crate::trace::record_hle_call(format!(
+        "XDspDeactivate(dspPresent={dsp_present}) -> {E_NOTIMPL:#x}"
+    ));
     E_NOTIMPL
 }
 
-/// `XDspSubmitCommand(pDsp, pCommand, sizeInBytes)` — honest `E_NOTIMPL`.
+/// `XDspSubmitCommand(pDsp, pCommand, sizeInBytes)` — honest `E_NOTIMPL`
+/// (never dereferences any parameter).
+///
+/// # Safety
+///
+/// Always safe with respect to `_p_dsp` and `_p_command`; neither pointer is
+/// dereferenced.
 pub unsafe extern "win64" fn win64_xdsp_submit_command(
     _p_dsp: *mut c_void,
     _p_command: *const c_void,
