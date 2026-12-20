@@ -3024,15 +3024,7 @@ fn record_root_table(
     if end_slot > heap.desc.num_descriptors {
         return;
     }
-    let mut cursor = start_slot;
-    let mut desc_ranges: Vec<DescriptorRange> = Vec::with_capacity(ranges.len());
-    for r in ranges {
-        let Some(next) = cursor.checked_add(r.count) else {
-            return;
-        };
-        desc_ranges.push(DescriptorRange::new(host_heap, cursor, r.count));
-        cursor = next;
-    }
+    let desc_ranges = vec![DescriptorRange::new(host_heap, start_slot, total)];
     phase.tables.insert(
         param_index,
         BoundTable {
@@ -7359,6 +7351,7 @@ mod tests {
         wait_idle_calls: AtomicUsize,
         created_count: AtomicUsize,
         destroyed_count: AtomicUsize,
+        table_calls: Mutex<Vec<(CommandListId, u32, Vec<DescriptorRange>)>>,
     }
 
     impl ReplayTestHost {
@@ -7372,6 +7365,7 @@ mod tests {
                 wait_idle_calls: AtomicUsize::new(0),
                 created_count: AtomicUsize::new(0),
                 destroyed_count: AtomicUsize::new(0),
+                table_calls: Mutex::new(Vec::new()),
             }
         }
 
@@ -7677,6 +7671,10 @@ mod tests {
             table: DescriptorTable<'_>,
         ) -> GpuResult<()> {
             self.inner.set_descriptor_table(list, table)?;
+            self.table_calls
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push((list, table.parameter, table.ranges.to_vec()));
             self.record(list, "set_descriptor_table");
             Ok(())
         }
@@ -7970,5 +7968,102 @@ mod tests {
 
         drop(cl);
         assert_eq!(host.live_count(), 0);
+    }
+
+    #[test]
+    fn set_root_descriptor_table_coalesces_multi_range_graphics_and_compute() {
+        let host = Arc::new(ReplayTestHost::new());
+        let host_dyn: Arc<dyn HostGpu> = host.clone();
+        let descriptors = Arc::new(DescriptorRegistry::new());
+
+        let srv_ranges = vec![
+            gantry_host_api::pipeline::TableRange::new(DescriptorKind::ConstantBufferView, 2),
+            gantry_host_api::pipeline::TableRange::new(DescriptorKind::ShaderResourceView, 3),
+            gantry_host_api::pipeline::TableRange::new(DescriptorKind::UnorderedAccessView, 1),
+        ];
+        let rs_meta = crate::root_sig::NyrsRootSignature {
+            parameters: vec![RootParamMeta::Table {
+                shader_register: 0,
+                register_space: 0,
+                ranges: srv_ranges,
+            }],
+            static_samplers: Vec::new(),
+        };
+        let rs_id = rs_meta.create_on_host(&*host_dyn).expect("create root sig");
+        let rs_obj = crate::root_sig::new_root_signature(
+            Arc::clone(&host_dyn),
+            rs_id,
+            rs_meta.parameters,
+            rs_meta.static_samplers,
+        );
+
+        let host_heap = host
+            .create_descriptor_heap(&gantry_host_api::descriptor::DescriptorHeapDesc::new(
+                DescriptorKind::ShaderResourceView,
+                16,
+            ))
+            .expect("host heap");
+        let (storage, _) = crate::heap::try_alloc_descriptor_heap_storage(16).expect("storage");
+        let srv_heap = crate::heap::new_descriptor_heap(
+            Arc::clone(&host_dyn),
+            Arc::clone(&descriptors),
+            crate::types::D3D12_DESCRIPTOR_HEAP_DESC {
+                ty: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                num_descriptors: 16,
+                flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                node_mask: 0,
+            },
+            Some(host_heap),
+            crate::heap::HeapCpuBacking::Owned(storage),
+            vec![CpuDescriptorSlot::Empty; 16],
+        )
+        .expect("srv heap");
+        let start_slot = 3u32;
+        let gpu_handle = crate::heap::encode_gpu_handle(srv_heap.state.heap_id, start_slot);
+
+        let cl = new_command_list(
+            Arc::clone(&host_dyn),
+            Arc::clone(&descriptors),
+            Arc::new(BufferAddressRegistry::default()),
+            crate::types::D3D12_COMMAND_LIST_TYPE_DIRECT,
+            std::ptr::null_mut(),
+        )
+        .expect("new command list");
+
+        // Graphics table binding records 1 contiguous DescriptorRange(start_slot, 6).
+        unsafe {
+            cmd_set_graphics_root_signature(cl.as_void_ptr(), rs_obj.as_void_ptr());
+            cmd_set_graphics_root_descriptor_table(cl.as_void_ptr(), 0, gpu_handle);
+            cmd_set_compute_root_signature(cl.as_void_ptr(), rs_obj.as_void_ptr());
+            cmd_set_compute_root_descriptor_table(cl.as_void_ptr(), 0, gpu_handle);
+        }
+        {
+            let mut rec = cl.state.recording.lock().unwrap();
+            let g_bound = rec.graphics_root.tables.get(&0).expect("graphics table 0");
+            assert_eq!(g_bound.ranges, vec![DescriptorRange::new(host_heap, 3, 6)]);
+            let c_bound = rec.compute_root.tables.get(&0).expect("compute table 0");
+            assert_eq!(c_bound.ranges, vec![DescriptorRange::new(host_heap, 3, 6)]);
+
+            // Flushing graphics and compute root state submits the single coalesced range.
+            let cmd = rec.segments[0].id;
+            let mut g_ops = Vec::new();
+            rec.graphics_root
+                .replay(&*host_dyn, cmd, "graphics", &mut g_ops)
+                .expect("flush graphics root");
+            let mut c_ops = Vec::new();
+            rec.compute_root
+                .replay(&*host_dyn, cmd, "compute", &mut c_ops)
+                .expect("flush compute root");
+        }
+        let calls = host.table_calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].1, 0);
+        assert_eq!(calls[0].2, vec![DescriptorRange::new(host_heap, 3, 6)]);
+        assert_eq!(calls[1].1, 0);
+        assert_eq!(calls[1].2, vec![DescriptorRange::new(host_heap, 3, 6)]);
+
+        drop(cl);
+        drop(rs_obj);
+        drop(srv_heap);
     }
 }

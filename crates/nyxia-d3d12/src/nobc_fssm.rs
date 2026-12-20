@@ -3616,12 +3616,18 @@ fn root_block_from_nyrs(rs: &NyrsRootSignature) -> Result<RootBlock, ShaderBridg
                 RootShape::Descriptor
             }
             RootParamMeta::Table { ranges, .. } => {
-                let count = u32::try_from(ranges.len()).ok().filter(|&c| c > 0).ok_or(
-                    ShaderBridgeError::Unsupported(
+                if ranges.is_empty() || ranges.iter().any(|r| r.count == 0) {
+                    return Err(ShaderBridgeError::Unsupported(
                         "NOBC FSSM user SGPR binding layout unavailable: empty descriptor table",
-                    ),
-                )?;
-                RootShape::Table(count)
+                    ));
+                }
+                ranges
+                    .iter()
+                    .try_fold(0u32, |acc, r| acc.checked_add(r.count))
+                    .ok_or(ShaderBridgeError::Unsupported(
+                        "NOBC FSSM user SGPR binding layout unavailable: descriptor table count overflow",
+                    ))?;
+                RootShape::Table(1)
             }
             RootParamMeta::ResourceHeap => RootShape::Heap(HeapKind::Resource),
             RootParamMeta::SamplerHeap => RootShape::Heap(HeapKind::Sampler),
@@ -3781,31 +3787,27 @@ fn build_root_layout_and_bindings(
                     }
                 }
                 RootParamMeta::Table { ranges, .. }
-                    if entry.dword_count == 1
-                        && entry.root_dword_offset % 2 == 0
-                        && ((entry.root_dword_offset / 2) as usize) < ranges.len() =>
+                    if !ranges.is_empty()
+                        && entry.dword_count == 1
+                        && entry.root_dword_offset == 0 =>
                 {
                     bindings.push((
                         entry.sgpr_start as u8,
-                        SgprBinding::TablePtr32 {
-                            field,
-                            range: entry.root_dword_offset / 2,
-                        },
+                        SgprBinding::TablePtr32 { field, range: 0 },
                     ));
                 }
                 RootParamMeta::Table { ranges, .. }
-                    if entry.dword_count == 2
-                        && entry.root_dword_offset % 2 == 0
-                        && ((entry.root_dword_offset / 2) as usize) < ranges.len() =>
+                    if !ranges.is_empty()
+                        && entry.dword_count == 2
+                        && entry.root_dword_offset == 0 =>
                 {
-                    let range = entry.root_dword_offset / 2;
                     bindings.push((
                         entry.sgpr_start as u8,
-                        SgprBinding::TableLo { field, range },
+                        SgprBinding::TableLo { field, range: 0 },
                     ));
                     bindings.push((
                         (entry.sgpr_start + 1) as u8,
-                        SgprBinding::TableHi { field, range },
+                        SgprBinding::TableHi { field, range: 0 },
                     ));
                 }
                 RootParamMeta::ResourceHeap | RootParamMeta::SamplerHeap
