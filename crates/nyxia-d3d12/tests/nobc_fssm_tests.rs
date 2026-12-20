@@ -7084,7 +7084,7 @@ fn wave32_saveexec_b64_ignores_dead_high_half_and_fails_closed_on_live_scc() {
     assert!(matches!(
         compile_nobc_fssm_to_spirv(&c_cs, &dxil_cs, ShaderStage::Compute, None),
         Err(ShaderBridgeError::Unsupported(
-            "NOBC FSSM compute shader mixes hi-half Wave64 mask registers with Wave32-only mask operations"
+            "NOBC FSSM shader mixes hi-half Wave64 mask registers with Wave32-only mask operations"
         ))
     ));
 }
@@ -7318,4 +7318,188 @@ fn compute_v_movrels_compiles_and_validates() {
         None,
         "compute v_movrels_b32 spirv-val"
     );
+}
+
+// --- Issue #390: Wave64 fragment shaders, v2 SV_Position, scratch VGPRs, per-SSA m0 elision ---
+
+#[test]
+fn fragment_wave64_fssm_compiles_validates_and_sets_subgroup_64() {
+    let ps_isg = build_sig1_chunk_rw(&[("TEXCOORD", 0, 0, 3, 0, 0x3, 0x3)]);
+    let ps_osg = build_sig1_chunk(&[("SV_Target", 0, 0, 3, 0, 0xF)]);
+    // Wave64 fragment shader:
+    // - v_interp_p1/p2 v2 <- (v0, v1)
+    // - v_cmp_gt_u32 vcc, 4, v2
+    // - s_and_saveexec_b64 s[0:1], vcc
+    // - s_and_b64 s[2:3], s[0:1], vcc (sets live SCC, reads odd upper half s1)
+    // - s_cbranch_scc1 +1
+    // - v_mov_b32 v2, 1.0
+    // - s_mov_b64 exec, s[0:1]
+    // - exp mrt0 v2 (done)
+    // - s_endpgm
+    let mut isa = vec![
+        vintrp(0, 2, 0, 0, 0),
+        vintrp(1, 2, 0, 0, 1),
+        0x7D88_0484,            // v_cmp_gt_u32 vcc, 4, v2
+        sop1(0x24, 0, 0x6A),    // s_and_saveexec_b64 s[0:1], vcc
+        sop2(0x0F, 2, 0, 0x6A), // s_and_b64 s[2:3], s[0:1], vcc
+        0xBF85_0001,            // s_cbranch_scc1 +1
+        vop1(1, 2, 0xF2),       // v_mov_b32 v2, 1.0
+        sop1(0x04, 0x7E, 0),    // s_mov_b64 exec, s[0:1]
+    ];
+    isa.extend_from_slice(&exp_inst(0, 0x1, 2, 0, 0, 0, false, true, false));
+    isa.push(S_ENDPGM);
+    let dxil = wrap_fssm_in_nobc_dxil(0, &build_fssm_image(&isa, 3));
+    let dxbc = build_dxbc_container(&[(b"ISG1", &ps_isg), (b"OSG1", &ps_osg), (b"DXIL", &dxil)]);
+    let container = parse_dxbc_container(&dxbc).expect("parse W64 PS DXBC");
+
+    let compiled =
+        compile_nobc_fssm_to_spirv_with_meta(&container, &dxil, ShaderStage::Fragment, None)
+            .expect("Wave64 fragment shader compiles");
+    assert_eq!(compiled.words[0], SPIRV_MAGIC);
+    assert_eq!(compiled.required_subgroup_size, Some(64));
+    assert_eq!(
+        validate_with_spirv_val(&compiled.words),
+        None,
+        "Wave64 fragment spirv-val"
+    );
+}
+
+#[test]
+fn fragment_sv_position_at_v2_without_barycentrics_compiles_and_validates() {
+    const BUILTIN_FRAG_COORD: u32 = 15;
+    // SV_Position.xy (rw_mask=0x3), NO v_interp_p1/p2 barycentrics, reading (v2, v3).
+    let isg = build_sig1_chunk_rw(&[("SV_Position", 0, 1, 3, 0, 0xF, 0x3)]);
+    let mut isa = vec![
+        vop1(1, 6, 0x100 + 2), // v_mov_b32 v6, v2 (FragCoord.x)
+        vop1(1, 7, 0x100 + 3), // v_mov_b32 v7, v3 (FragCoord.y)
+    ];
+    isa.extend_from_slice(&exp_inst(0, 0x3, 6, 7, 0, 0, false, true, false));
+    isa.push(S_ENDPGM);
+    let spv =
+        compile_ps_with_isg(&isg, &isa).expect("no-bary SV_Position.xy at (v2, v3) must compile");
+    assert_eq!(spv[0], SPIRV_MAGIC);
+    assert!(has_builtin_decoration(&spv, BUILTIN_FRAG_COORD));
+    let idx = frag_coord_extract_indices(&spv);
+    assert!(idx.contains(&0), "expected FragCoord.x: {idx:?}");
+    assert!(idx.contains(&1), "expected FragCoord.y: {idx:?}");
+    assert_eq!(
+        validate_with_spirv_val(&spv),
+        None,
+        "no-bary SV_Position.xy at (v2, v3) spirv-val"
+    );
+}
+
+#[test]
+fn fragment_conditional_scratch_phi_and_v_movrel_compile_and_validate() {
+    let ps_isg = build_sig1_chunk_rw(&[("TEXCOORD", 0, 0, 3, 0, 0x3, 0x3)]);
+
+    // 1. Conditional write to scratch VGPR v12 merged through a phi.
+    let mut isa_phi = vec![
+        vintrp(0, 2, 0, 0, 0),
+        vintrp(1, 2, 0, 0, 1),
+        0x7D88_0484,         // v_cmp_gt_u32 vcc, 4, v2
+        sop1(0x3C, 0, 0x7E), // s_and_saveexec_b32 s0, exec_lo
+        0xBF88_0001,         // s_cbranch_execz +1
+        vop1(1, 12, 0xF2),   // v_mov_b32 v12, 1.0 (written only on taken branch)
+        sop1(0x03, 0x7E, 0), // s_mov_b32 exec_lo, s0
+        vop1(1, 4, 0x100 + 12),
+    ];
+    isa_phi.extend_from_slice(&exp_inst(0, 0x1, 4, 0, 0, 0, false, true, false));
+    isa_phi.push(S_ENDPGM);
+    let spv_phi = compile_ps_with_isg(&ps_isg, &isa_phi)
+        .expect("fragment shader with conditional scratch VGPR phi compiles");
+    assert_eq!(spv_phi[0], SPIRV_MAGIC);
+    assert_eq!(
+        validate_with_spirv_val(&spv_phi),
+        None,
+        "fragment conditional scratch phi spirv-val"
+    );
+
+    // 2. Indexed local array via v_movreld_b32 + v_movrels_b32 on v8..
+    let mut isa_movrel = vec![
+        vintrp(0, 2, 0, 0, 0),
+        vintrp(1, 2, 0, 0, 1),
+        vop1(1, 0, 0x80), // overwrite v0 after interp so v_movrels_b32 doesn't read raw bary
+        sop1(0x03, 124, 0x80), // s_mov_b32 m0, 0
+        vop1(1, 6, 0xF2), // v_mov_b32 v6, 1.0
+        vop1(1, 8, 0x80), // v_mov_b32 v8, 0
+        vop1(1, 9, 0xF0), // v_mov_b32 v9, 0.5
+        vop1(0x42, 8, 0x106), // v_movreld_b32 v8, v6
+        vop1(0x43, 4, 0x108), // v_movrels_b32 v4, v8
+    ];
+    isa_movrel.extend_from_slice(&exp_inst(0, 0x1, 4, 0, 0, 0, false, true, false));
+    isa_movrel.push(S_ENDPGM);
+    let spv_movrel = compile_ps_with_isg(&ps_isg, &isa_movrel)
+        .expect("fragment shader with v_movreld_b32 + v_movrels_b32 on v8.. compiles");
+    assert_eq!(spv_movrel[0], SPIRV_MAGIC);
+    assert_eq!(
+        validate_with_spirv_val(&spv_movrel),
+        None,
+        "fragment v_movreld/v_movrels spirv-val"
+    );
+}
+
+#[test]
+fn fragment_per_ssa_m0_elision_elides_vintrp_and_rejects_shared_movreld() {
+    let ps_isg = build_sig1_chunk_rw(&[("TEXCOORD", 0, 0, 3, 0, 0x3, 0x3)]);
+    let ps_osg = build_sig1_chunk(&[("SV_Target", 0, 0, 3, 0, 0xF)]);
+    let t1_records = [[0, 0, 1, 0, 0]]; // covers s0 only; s10 (PRIM_MASK) is uncovered
+
+    // Positive: entry `s_mov_b32 m0, s10` feeds only `v_interp_*`, while a
+    // distinct later `s_mov_b32 m0, 0` feeds `v_movreld_b32` + `v_movrels_b32`.
+    let mut isa_ok = vec![
+        s_mov_b32(124, 10), // m0_val_1 (PRIM_MASK, v_interp only -> elided)
+        vintrp(0, 2, 0, 0, 0),
+        vintrp(1, 2, 0, 0, 1),
+        vop1(1, 0, 0x80), // overwrite v0 after interp so v_movrels_b32 doesn't read raw bary
+        sop1(0x03, 124, 0x80), // m0_val_2 = 0 (v_movrel only -> kept)
+        vop1(1, 8, 0x80),
+        vop1(1, 9, 0xF0),
+        vop1(0x42, 8, 0x102), // v_movreld_b32 v8, v2
+        vop1(0x43, 4, 0x108), // v_movrels_b32 v4, v8
+    ];
+    isa_ok.extend_from_slice(&exp_inst(0, 0x1, 4, 0, 0, 0, false, true, false));
+    isa_ok.push(S_ENDPGM);
+    let dxil_ok = wrap_fssm_in_nobc_dxil(
+        0,
+        &build_fssm_image_with_table1(&isa_ok, 3, &t1_records, None, None, None),
+    );
+    let dxbc_ok =
+        build_dxbc_container(&[(b"ISG1", &ps_isg), (b"OSG1", &ps_osg), (b"DXIL", &dxil_ok)]);
+    let c_ok = parse_dxbc_container(&dxbc_ok).expect("parse per-SSA m0 PS DXBC");
+    let spv_ok = compile_nobc_fssm_to_spirv(&c_ok, &dxil_ok, ShaderStage::Fragment, None)
+        .expect("entry s_mov_b32 m0, s10 for v_interp must be elided despite later m0 overwrite");
+    assert_eq!(spv_ok[0], SPIRV_MAGIC);
+    assert_eq!(
+        validate_with_spirv_val(&spv_ok),
+        None,
+        "per-SSA m0 elision spirv-val"
+    );
+
+    // Negative: SAME `m0` SSA value flows into `v_movreld_b32` -> must fail closed.
+    let mut isa_bad = vec![
+        s_mov_b32(124, 10), // m0_val_1 (shared with v_movreld -> MUST NOT elide)
+        vintrp(0, 2, 0, 0, 0),
+        vintrp(1, 2, 0, 0, 1),
+        vop1(1, 0, 0x80),
+        vop1(1, 8, 0x80),
+        vop1(1, 9, 0xF0),
+        vop1(0x42, 8, 0x102), // v_movreld_b32 v8, v2 (reads m0_val_1!)
+        vop1(0x43, 4, 0x108), // v_movrels_b32 v4, v8
+    ];
+    isa_bad.extend_from_slice(&exp_inst(0, 0x1, 4, 0, 0, 0, false, true, false));
+    isa_bad.push(S_ENDPGM);
+    let dxil_bad = wrap_fssm_in_nobc_dxil(
+        0,
+        &build_fssm_image_with_table1(&isa_bad, 3, &t1_records, None, None, None),
+    );
+    let dxbc_bad =
+        build_dxbc_container(&[(b"ISG1", &ps_isg), (b"OSG1", &ps_osg), (b"DXIL", &dxil_bad)]);
+    let c_bad = parse_dxbc_container(&dxbc_bad).expect("parse shared m0 PS DXBC");
+    assert!(matches!(
+        compile_nobc_fssm_to_spirv(&c_bad, &dxil_bad, ShaderStage::Fragment, None),
+        Err(ShaderBridgeError::Unsupported(
+            "NOBC FSSM user SGPR binding layout unavailable: uncovered SGPR read"
+        ))
+    ));
 }
