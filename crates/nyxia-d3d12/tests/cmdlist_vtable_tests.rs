@@ -1323,17 +1323,17 @@ impl HostGpu for TelemetryFaultHost {
     }
     fn bind_graphics_pipeline(
         &self,
-        list: CommandListId,
-        pipeline: GraphicsPipelineId,
+        _list: CommandListId,
+        _pipeline: GraphicsPipelineId,
     ) -> GpuResult<()> {
-        self.inner.bind_graphics_pipeline(list, pipeline)
+        Ok(())
     }
     fn bind_compute_pipeline(
         &self,
-        list: CommandListId,
-        pipeline: ComputePipelineId,
+        _list: CommandListId,
+        _pipeline: ComputePipelineId,
     ) -> GpuResult<()> {
-        self.inner.bind_compute_pipeline(list, pipeline)
+        Ok(())
     }
     fn set_root_constants(
         &self,
@@ -1550,6 +1550,33 @@ fn cmdlist_telemetry_counts_attempted_rejected_succeeded_indirect_clear_and_life
     let dvt = unsafe { &*(*cl).vtbl };
     let color = [0.2f32, 0.4, 0.6, 1.0];
 
+    let cs_pso = nyxia_d3d12::pipeline::new_compute_pipeline(
+        Arc::clone(&host) as Arc<dyn HostGpu>,
+        ComputePipelineId::new(9001, 1),
+    );
+    let gfx_pso = {
+        use gantry_host_api::pipeline::{DepthState, PrimitiveTopology, RasterState};
+        let mut variants = std::collections::HashMap::new();
+        variants.insert(
+            PrimitiveTopology::TriangleList,
+            GraphicsPipelineId::new(9002, 1),
+        );
+        let tmpl = nyxia_d3d12::pipeline::GraphicsPipelineTemplate {
+            root_signature: RootSignatureId::new(1, 1),
+            vs_words: Arc::new(Vec::new()),
+            ps_words: Arc::new(Vec::new()),
+            vertices: Vec::new(),
+            render_targets: Vec::new(),
+            depth_format: None,
+            depth: DepthState::default(),
+            raster: RasterState::default(),
+            sample_count: 1,
+            base_topology: PrimitiveTopology::TriangleList,
+            variants: std::sync::Mutex::new(variants),
+        };
+        nyxia_d3d12::pipeline::new_graphics_pipeline(Arc::clone(&host) as Arc<dyn HostGpu>, tmpl)
+    };
+
     let before = snapshot_gpu_execution_milestones();
 
     // 1. Null-this rejections for draw, draw_indexed, dispatch, close, reset.
@@ -1570,6 +1597,7 @@ fn cmdlist_telemetry_counts_attempted_rejected_succeeded_indirect_clear_and_life
 
     // 2. Succeeded draws (2) and succeeded ClearRenderTargetView (1).
     unsafe {
+        (dvt.set_pipeline_state)(cl_ptr, gfx_pso.as_void_ptr());
         (dvt.om_set_render_targets)(cl_ptr, 1, &rtv_cpu, 0, std::ptr::null());
         (dvt.draw_instanced)(cl_ptr, 3, 1, 0, 0);
         (dvt.draw_indexed_instanced)(cl_ptr, 3, 1, 0, 0, 0);
@@ -1600,6 +1628,7 @@ fn cmdlist_telemetry_counts_attempted_rejected_succeeded_indirect_clear_and_life
 
     host.fail_begin_render_pass.store(true, Ordering::Release);
     unsafe {
+        (dvt.set_pipeline_state)(cl_ptr, gfx_pso.as_void_ptr());
         (dvt.om_set_render_targets)(cl_ptr, 1, &rtv_cpu, 0, std::ptr::null());
         (dvt.draw_instanced)(cl_ptr, 3, 1, 0, 0);
         (dvt.draw_indexed_instanced)(cl_ptr, 3, 1, 0, 0, 0);
@@ -1616,7 +1645,10 @@ fn cmdlist_telemetry_counts_attempted_rejected_succeeded_indirect_clear_and_life
 
     // 6. Dispatch: ensure_segment_failed, host error, and success.
     host.fail_create_cmdlist.store(true, Ordering::Release);
-    unsafe { (dvt.dispatch)(cl_ptr, 1, 1, 1) };
+    unsafe {
+        (dvt.set_pipeline_state)(cl_ptr, cs_pso.as_void_ptr());
+        (dvt.dispatch)(cl_ptr, 1, 1, 1);
+    }
     host.fail_create_cmdlist.store(false, Ordering::Release);
 
     host.fail_dispatch.store(true, Ordering::Release);
@@ -2307,17 +2339,17 @@ impl HostGpu for RoutingCountHost {
     }
     fn bind_graphics_pipeline(
         &self,
-        list: CommandListId,
-        pipeline: GraphicsPipelineId,
+        _list: CommandListId,
+        _pipeline: GraphicsPipelineId,
     ) -> GpuResult<()> {
-        self.inner.bind_graphics_pipeline(list, pipeline)
+        Ok(())
     }
     fn bind_compute_pipeline(
         &self,
-        list: CommandListId,
-        pipeline: ComputePipelineId,
+        _list: CommandListId,
+        _pipeline: ComputePipelineId,
     ) -> GpuResult<()> {
-        self.inner.bind_compute_pipeline(list, pipeline)
+        Ok(())
     }
     fn set_descriptor_heaps(
         &self,
@@ -2878,6 +2910,31 @@ fn xbox_and_desktop_devices_route_command_list_slots_end_to_end() {
             S_OK
         );
 
+        let gfx_pso = {
+            use gantry_host_api::pipeline::{DepthState, PrimitiveTopology, RasterState};
+            let mut variants = std::collections::HashMap::new();
+            variants.insert(
+                PrimitiveTopology::TriangleList,
+                GraphicsPipelineId::new(9101, 1),
+            );
+            let tmpl = nyxia_d3d12::pipeline::GraphicsPipelineTemplate {
+                root_signature: RootSignatureId::new(1, 1),
+                vs_words: Arc::new(Vec::new()),
+                ps_words: Arc::new(Vec::new()),
+                vertices: Vec::new(),
+                render_targets: Vec::new(),
+                depth_format: None,
+                depth: DepthState::default(),
+                raster: RasterState::default(),
+                sample_count: 1,
+                base_topology: PrimitiveTopology::TriangleList,
+                variants: std::sync::Mutex::new(variants),
+            };
+            nyxia_d3d12::pipeline::new_graphics_pipeline(
+                Arc::clone(&host_impl) as Arc<dyn HostGpu>,
+                tmpl,
+            )
+        };
         let mut cl_ptr: *mut c_void = std::ptr::null_mut();
         if via_create_cmd_list_x {
             let dev_raw_vtbl = unsafe { *(dev_ptr as *const *const usize) };
@@ -2889,7 +2946,7 @@ fn xbox_and_desktop_devices_route_command_list_slots_end_to_end() {
                         dev_ptr,
                         std::ptr::from_ref(&cl_type_word).cast(),
                         alloc,
-                        std::ptr::null_mut(),
+                        gfx_pso.as_void_ptr(),
                         riid.as_ptr().cast(),
                         &mut cl_ptr,
                     )
@@ -2904,7 +2961,7 @@ fn xbox_and_desktop_devices_route_command_list_slots_end_to_end() {
                         0,
                         D3D12_COMMAND_LIST_TYPE_DIRECT,
                         alloc,
-                        std::ptr::null_mut(),
+                        gfx_pso.as_void_ptr(),
                         &IID_ID3D12GRAPHICS_COMMAND_LIST,
                         &mut cl_ptr,
                     )
@@ -3131,6 +3188,31 @@ fn xbox_and_desktop_devices_route_command_list_slots_end_to_end() {
         },
         S_OK
     );
+    let gfx_pso = {
+        use gantry_host_api::pipeline::{DepthState, PrimitiveTopology, RasterState};
+        let mut variants = std::collections::HashMap::new();
+        variants.insert(
+            PrimitiveTopology::TriangleList,
+            GraphicsPipelineId::new(9102, 1),
+        );
+        let tmpl = nyxia_d3d12::pipeline::GraphicsPipelineTemplate {
+            root_signature: RootSignatureId::new(1, 1),
+            vs_words: Arc::new(Vec::new()),
+            ps_words: Arc::new(Vec::new()),
+            vertices: Vec::new(),
+            render_targets: Vec::new(),
+            depth_format: None,
+            depth: DepthState::default(),
+            raster: RasterState::default(),
+            sample_count: 1,
+            base_topology: PrimitiveTopology::TriangleList,
+            variants: std::sync::Mutex::new(variants),
+        };
+        nyxia_d3d12::pipeline::new_graphics_pipeline(
+            Arc::clone(&host_impl) as Arc<dyn HostGpu>,
+            tmpl,
+        )
+    };
     let mut cl_ptr: *mut c_void = std::ptr::null_mut();
     assert_eq!(
         unsafe {
@@ -3139,7 +3221,7 @@ fn xbox_and_desktop_devices_route_command_list_slots_end_to_end() {
                 0,
                 D3D12_COMMAND_LIST_TYPE_DIRECT,
                 alloc,
-                std::ptr::null_mut(),
+                gfx_pso.as_void_ptr(),
                 &IID_ID3D12GRAPHICS_COMMAND_LIST,
                 &mut cl_ptr,
             )

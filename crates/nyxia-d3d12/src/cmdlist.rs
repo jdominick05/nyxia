@@ -1049,6 +1049,9 @@ impl Recording {
         host: &dyn HostGpu,
         cmd: CommandListId,
     ) -> Result<(), &'static str> {
+        if self.graphics_pso.is_none() {
+            return Err("no_graphics_pipeline");
+        }
         if !self.graphics_root.dirty {
             return Ok(());
         }
@@ -1072,6 +1075,9 @@ impl Recording {
         host: &dyn HostGpu,
         cmd: CommandListId,
     ) -> Result<(), &'static str> {
+        if self.compute_pso.is_none() {
+            return Err("no_compute_pipeline");
+        }
         if !self.compute_root.dirty {
             return Ok(());
         }
@@ -2067,6 +2073,11 @@ unsafe extern "win64" fn cmd_draw_instanced(
         crate::trace::trace_cmdlist_draw_rejected("DrawInstanced", "closed");
         return;
     }
+    if rec.graphics_pso.is_none() {
+        crate::trace::record_draw_call_rejected();
+        crate::trace::trace_cmdlist_draw_rejected("DrawInstanced", "no_graphics_pipeline");
+        return;
+    }
     let Some(cmd) = rec.ensure_pass_open(&*obj.state.host) else {
         crate::trace::record_draw_call_rejected();
         crate::trace::trace_cmdlist_draw_rejected("DrawInstanced", "ensure_pass_open_failed");
@@ -2136,6 +2147,11 @@ unsafe extern "win64" fn cmd_draw_indexed_instanced(
         crate::trace::trace_cmdlist_draw_rejected("DrawIndexedInstanced", "closed");
         return;
     }
+    if rec.graphics_pso.is_none() {
+        crate::trace::record_draw_call_rejected();
+        crate::trace::trace_cmdlist_draw_rejected("DrawIndexedInstanced", "no_graphics_pipeline");
+        return;
+    }
     let Some(cmd) = rec.ensure_pass_open(&*obj.state.host) else {
         crate::trace::record_draw_call_rejected();
         crate::trace::trace_cmdlist_draw_rejected(
@@ -2200,6 +2216,11 @@ unsafe extern "win64" fn cmd_dispatch(this: *mut c_void, x: u32, y: u32, z: u32)
     if rec.closed {
         crate::trace::record_compute_dispatch_rejected();
         crate::trace::trace_cmdlist_dispatch_rejected("closed");
+        return;
+    }
+    if rec.compute_pso.is_none() {
+        crate::trace::record_compute_dispatch_rejected();
+        crate::trace::trace_cmdlist_dispatch_rejected("no_compute_pipeline");
         return;
     }
     rec.end_pass_if_active(&*obj.state.host);

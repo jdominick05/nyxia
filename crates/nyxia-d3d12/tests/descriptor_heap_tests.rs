@@ -454,18 +454,18 @@ macro_rules! forward_hostgpu_rest {
 
         fn bind_graphics_pipeline(
             &self,
-            list: CommandListId,
-            pipeline: GraphicsPipelineId,
+            _list: CommandListId,
+            _pipeline: GraphicsPipelineId,
         ) -> GpuResult<()> {
-            self.inner.bind_graphics_pipeline(list, pipeline)
+            Ok(())
         }
 
         fn bind_compute_pipeline(
             &self,
-            list: CommandListId,
-            pipeline: ComputePipelineId,
+            _list: CommandListId,
+            _pipeline: ComputePipelineId,
         ) -> GpuResult<()> {
-            self.inner.bind_compute_pipeline(list, pipeline)
+            Ok(())
         }
 
         fn set_index_buffer(&self, list: CommandListId, view: IndexBufferView) -> GpuResult<()> {
@@ -1098,6 +1098,41 @@ fn resource_gpu_va(ptr: *mut c_void) -> u64 {
     unsafe { ((*res.vtbl).get_gpu_virtual_address)(ptr) }
 }
 
+fn dummy_gfx_pso(host: &Arc<dyn HostGpu>) -> ComPtr<nyxia_d3d12::pipeline::ID3D12PipelineState> {
+    use gantry_host_api::pipeline::{DepthState, PrimitiveTopology, RasterState};
+    let mut variants = std::collections::HashMap::new();
+    variants.insert(
+        PrimitiveTopology::TriangleList,
+        GraphicsPipelineId::new(9002, 1),
+    );
+    let tmpl = nyxia_d3d12::pipeline::GraphicsPipelineTemplate {
+        root_signature: RootSignatureId::new(1, 1),
+        vs_words: Arc::new(Vec::new()),
+        ps_words: Arc::new(Vec::new()),
+        vertices: Vec::new(),
+        render_targets: Vec::new(),
+        depth_format: None,
+        depth: DepthState::default(),
+        raster: RasterState::default(),
+        sample_count: 1,
+        base_topology: PrimitiveTopology::TriangleList,
+        variants: std::sync::Mutex::new(variants),
+    };
+    nyxia_d3d12::pipeline::new_graphics_pipeline(Arc::clone(host), tmpl)
+}
+
+fn dummy_cs_pso(host: &Arc<dyn HostGpu>) -> ComPtr<nyxia_d3d12::pipeline::ID3D12PipelineState> {
+    nyxia_d3d12::pipeline::new_compute_pipeline(Arc::clone(host), ComputePipelineId::new(9001, 1))
+}
+
+fn bind_dummy_cs_pso(dev: &ComPtr<ID3D12Device>, list: *mut c_void) {
+    let cs_pso = dummy_cs_pso(&dev.state.host);
+    let vt = cmdlist_vtbl(list);
+    unsafe {
+        (vt.set_pipeline_state)(list, cs_pso.as_void_ptr());
+    }
+}
+
 fn create_command_list(dev: &ComPtr<ID3D12Device>) -> (*mut c_void, *mut c_void) {
     let mut allocator: *mut c_void = std::ptr::null_mut();
     let hr = unsafe {
@@ -1109,6 +1144,7 @@ fn create_command_list(dev: &ComPtr<ID3D12Device>) -> (*mut c_void, *mut c_void)
         )
     };
     assert_eq!(hr, S_OK);
+    let gfx_pso = dummy_gfx_pso(&dev.state.host);
     let mut list: *mut c_void = std::ptr::null_mut();
     let hr = unsafe {
         ((*dev.vtbl).create_command_list)(
@@ -1116,7 +1152,7 @@ fn create_command_list(dev: &ComPtr<ID3D12Device>) -> (*mut c_void, *mut c_void)
             0,
             D3D12_COMMAND_LIST_TYPE_DIRECT,
             allocator,
-            std::ptr::null_mut(),
+            gfx_pso.as_void_ptr(),
             &IID_ID3D12GRAPHICS_COMMAND_LIST,
             &mut list,
         )
@@ -2272,6 +2308,7 @@ fn root_table_heap_type_parameter_and_replay_validation() {
     assert_eq!(host.table_calls(), calls);
 
     // Graphics -> Compute -> Graphics replay keeps only the prior valid table for param 0.
+    bind_dummy_cs_pso(&dev, list);
     unsafe {
         (vt.dispatch)(list, 1, 1, 1);
         (vt.draw_instanced)(list, 1, 1, 0, 0);
@@ -2345,6 +2382,7 @@ fn sampler_table_and_mixed_range_validation() {
         (vt.set_graphics_root_descriptor_table)(list, 1, gpu_at(sampler_gpu, 0));
     }
     assert_eq!(host.table_calls(), calls);
+    bind_dummy_cs_pso(&dev, list);
     unsafe {
         (vt.dispatch)(list, 1, 1, 1);
         (vt.draw_instanced)(list, 1, 1, 0, 0);
@@ -3653,6 +3691,7 @@ fn set_descriptor_heaps_null_misaligned_and_replay_validation() {
     assert_eq!(host.descriptor_heap_bind_calls(), vec![valid_bind.clone()]);
 
     // Switching Graphics -> Compute -> Graphics replays the prior valid binding unchanged.
+    bind_dummy_cs_pso(&dev, list);
     unsafe {
         (vt.dispatch)(list, 1, 1, 1);
         (vt.draw_instanced)(list, 1, 1, 0, 0);
@@ -3673,6 +3712,7 @@ fn set_descriptor_heaps_null_misaligned_and_replay_validation() {
     assert!(binds[4].is_empty());
 
     // The clear replaced prior bindings: switching segments does not replay old heaps.
+    bind_dummy_cs_pso(&dev, list);
     unsafe {
         (vt.dispatch)(list, 1, 1, 1);
         (vt.draw_instanced)(list, 1, 1, 0, 0);
@@ -4159,6 +4199,7 @@ fn root_constant_invalid_inputs_are_whole_call_noops_preserving_state() {
     assert_eq!(host.root_constants_calls(), graphics_valid);
 
     // Switching to Compute replays only the genuinely recorded compute constants.
+    bind_dummy_cs_pso(&dev, list);
     unsafe {
         (vt.dispatch)(list, 1, 1, 1);
     }
@@ -4680,6 +4721,7 @@ fn root_descriptor_invalid_inputs_are_whole_call_noops_preserving_state() {
     assert_eq!(host.root_descriptor_calls(), graphics_valid);
 
     // Switch to Compute via dispatch: replays only the genuinely recorded compute descriptor.
+    bind_dummy_cs_pso(&dev, list);
     unsafe {
         (vt.dispatch)(list, 1, 1, 1);
     }
@@ -4713,6 +4755,7 @@ fn root_descriptor_invalid_inputs_are_whole_call_noops_preserving_state() {
     assert_eq!(replayed, expected);
 
     // Switch to Compute via dispatch again: only the retained compute descriptor replays.
+    bind_dummy_cs_pso(&dev, list);
     unsafe {
         (vt.dispatch)(list, 1, 1, 1);
     }
@@ -4821,6 +4864,7 @@ fn rs_set_viewports_invalid_arrays_preserve_state_replay_and_pass_reapplication(
 
     // Switch to Compute, issue invalid viewport calls, then return to Graphics via draw with a
     // bound RTV so replay and render-pass re-application both observe only the prior valid state.
+    bind_dummy_cs_pso(&dev, list);
     unsafe {
         (vt.dispatch)(list, 1, 1, 1);
         (vt.rs_set_viewports)(list, 1, std::ptr::null());
@@ -4924,6 +4968,7 @@ fn rs_set_scissor_rects_invalid_arrays_preserve_state_replay_and_pass_reapplicat
     }
     assert_eq!(host.scissor_calls(), vec![vec![expected]]);
 
+    bind_dummy_cs_pso(&dev, list);
     unsafe {
         (vt.dispatch)(list, 1, 1, 1);
         (vt.rs_set_scissor_rects)(list, 1, std::ptr::null());
@@ -5181,6 +5226,7 @@ fn ia_set_vertex_buffers_invalid_pointer_count_and_state_validation() {
 
     // Switch Graphics -> Compute -> Graphics; invalid calls while Compute is active must not
     // alter the retained slot-0 binding, so replay contains only the prior valid payload.
+    bind_dummy_cs_pso(&dev, list);
     unsafe {
         (vt.dispatch)(list, 1, 1, 1);
         (vt.ia_set_vertex_buffers)(list, 0, 1, std::ptr::null());
@@ -5207,6 +5253,7 @@ fn ia_set_vertex_buffers_invalid_pointer_count_and_state_validation() {
     let after_replace = host.vertex_buffer_calls();
     assert_eq!(after_replace.len(), 3);
     assert_eq!(after_replace[2], (0, vec![replacement_mapped]));
+    bind_dummy_cs_pso(&dev, list);
     unsafe {
         (vt.dispatch)(list, 1, 1, 1);
         (vt.draw_instanced)(list, 1, 1, 0, 0);
@@ -7416,6 +7463,7 @@ fn xbox_va_to_bda_all_six_paths_and_fail_closed() {
             },
             S_OK
         );
+        let gfx_pso = dummy_gfx_pso(&(Arc::clone(&host) as Arc<dyn HostGpu>));
         let mut list: *mut c_void = std::ptr::null_mut();
         assert_eq!(
             unsafe {
@@ -7424,7 +7472,7 @@ fn xbox_va_to_bda_all_six_paths_and_fail_closed() {
                     0,
                     D3D12_COMMAND_LIST_TYPE_DIRECT,
                     allocator,
-                    std::ptr::null_mut(),
+                    gfx_pso.as_void_ptr(),
                     &IID_ID3D12GRAPHICS_COMMAND_LIST,
                     &mut list,
                 )
@@ -7804,7 +7852,9 @@ fn xbox_va_to_bda_all_six_paths_and_fail_closed() {
     );
 
     host.clear_root_descriptor_calls();
+    let cs_pso = dummy_cs_pso(&(Arc::clone(&host) as Arc<dyn HostGpu>));
     unsafe {
+        (xvt.set_pipeline_state)(list, cs_pso.as_void_ptr());
         (xvt.set_compute_root_constant_buffer_view)(list, 0, GUEST_VA + 64);
         (xvt.set_compute_root_shader_resource_view)(list, 1, GUEST_VA + 128);
         (xvt.set_compute_root_unordered_access_view)(list, 2, GUEST_VA + 192);
@@ -7849,6 +7899,7 @@ fn xbox_va_to_bda_all_six_paths_and_fail_closed() {
             (xvt2.set_compute_root_unordered_access_view)(list2, 2, bad_va);
         }
         (xvt2.draw_instanced)(list2, 1, 1, 0, 0);
+        (xvt2.set_pipeline_state)(list2, cs_pso.as_void_ptr());
         (xvt2.dispatch)(list2, 1, 1, 1);
     }
     assert!(host.root_descriptor_calls().is_empty());
