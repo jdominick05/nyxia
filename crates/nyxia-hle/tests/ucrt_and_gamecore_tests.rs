@@ -2484,9 +2484,13 @@ fn ucrt_vsscanf_and_vswscanf_pointer_width_and_length_modifiers() {
         );
         assert_eq!(scanned_ptr, 0xBEEF);
 
-        // 6. Malformed non-hex / empty / signed pointer input returns 0 without clobbering.
+        // 6. Malformed non-hex / signed pointer input returns 0; empty input returns EOF (-1), without clobbering.
         let sentinel: usize = 0x1122_3344_5566_7788;
-        for bad in [&b"not_a_ptr\0"[..], &b"\0"[..], &b"-1\0"[..]] {
+        for (bad, expected_ret) in [
+            (&b"not_a_ptr\0"[..], 0),
+            (&b"\0"[..], -1),
+            (&b"-1\0"[..], 0),
+        ] {
             scanned_ptr = sentinel;
             assert_eq!(
                 vsscanf(
@@ -2497,7 +2501,7 @@ fn ucrt_vsscanf_and_vswscanf_pointer_width_and_length_modifiers() {
                     0,
                     out.as_ptr()
                 ),
-                0
+                expected_ret
             );
             assert_eq!(scanned_ptr, sentinel);
         }
@@ -2933,5 +2937,492 @@ fn ucrt_vsscanf_and_vswscanf_pointer_width_and_length_modifiers() {
             &utf16_out[..5],
             &[b'c' as u16, b'a' as u16, b'f' as u16, 0x00E9, 0]
         );
+    }
+}
+
+#[test]
+fn ucrt_vsscanf_float_scanset_percent_n_eof_and_strtod() {
+    let reg = make_registry();
+    let resolve = |dll: &str, name: &str| {
+        reg.resolve(
+            dll,
+            &ImportSymbol::Name {
+                hint: 0,
+                name: name.to_string(),
+            },
+        )
+        .unwrap_or_else(|| panic!("missing {dll}!{name}"))
+    };
+
+    let vsscanf: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(u64, *const u8, usize, *const u8, usize, *const usize) -> i32
+    ) = unsafe { std::mem::transmute(resolve("ucrtbase", "__stdio_common_vsscanf")) };
+    let vswscanf: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(u64, *const u16, usize, *const u16, usize, *const usize) -> i32
+    ) = unsafe { std::mem::transmute(resolve("ucrtbase", "__stdio_common_vswscanf")) };
+    let strtod: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*const u8, *mut *mut u8) -> f64) =
+        unsafe { std::mem::transmute(resolve("ucrtbase", "strtod")) };
+    let strtof: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*const u8, *mut *mut u8) -> f32) =
+        unsafe { std::mem::transmute(resolve("ucrtbase", "strtof")) };
+    let errno_fn: nyxia_guest_fn_ptr!(unsafe extern "win64" fn() -> *mut i32) =
+        unsafe { std::mem::transmute(resolve("ucrtbase", "_errno")) };
+
+    unsafe {
+        // 1. Tab-separated %f\t%f including negatives, scientific notation, zero, leading whitespace.
+        for (input, exp_a, exp_b) in [
+            (&b"1.5\t-2.25\0"[..], 1.5f32, -2.25f32),
+            (&b"  \x0b0.0\t+3.5e2\0"[..], 0.0f32, 350.0f32),
+            (&b"-0.0\t1.25E-2\0"[..], -0.0f32, 0.0125f32),
+            (&b".5\t2.\0"[..], 0.5f32, 2.0f32),
+        ] {
+            let mut a = f32::NAN;
+            let mut b = f32::NAN;
+            let args = [(&raw mut a) as usize, (&raw mut b) as usize];
+            assert_eq!(
+                vsscanf(
+                    0,
+                    input.as_ptr(),
+                    usize::MAX,
+                    b"%f\t%f\0".as_ptr(),
+                    0,
+                    args.as_ptr()
+                ),
+                2
+            );
+            assert_eq!(a.to_bits(), exp_a.to_bits());
+            assert_eq!(b.to_bits(), exp_b.to_bits());
+        }
+
+        // 2. %lf, %Lf, %F, %e, %E, %g, %G, %a, %A (decimal, hex floats, inf, -infinity, nan, nan(123)).
+        let mut d_lf = 0.0f64;
+        let mut d_big_l = 0.0f64;
+        let mut f_e = 0.0f32;
+        let mut f_g = 0.0f32;
+        let mut d_a = 0.0f64;
+        let mut f_inf = 0.0f32;
+        let mut d_neginf = 0.0f64;
+        let mut f_nan = 0.0f32;
+        let mut d_nan_payload = 0.0f64;
+        let mut d_neg_nan = 0.0f64;
+        let f_args = [
+            (&raw mut d_lf) as usize,
+            (&raw mut d_big_l) as usize,
+            (&raw mut f_e) as usize,
+            (&raw mut f_g) as usize,
+            (&raw mut d_a) as usize,
+            (&raw mut f_inf) as usize,
+            (&raw mut d_neginf) as usize,
+            (&raw mut f_nan) as usize,
+            (&raw mut d_nan_payload) as usize,
+            (&raw mut d_neg_nan) as usize,
+        ];
+        let input = b"3.141592653589793 2.718281828459045 1.5e-3 4.25E+1 0x1.fp+3 INF -infinity NaN nan(abc_123) -nan(1)\0";
+        assert_eq!(
+            vsscanf(
+                0,
+                input.as_ptr(),
+                usize::MAX,
+                b"%lf %Lf %e %G %la %F %lE %g %lA %lg\0".as_ptr(),
+                0,
+                f_args.as_ptr()
+            ),
+            10
+        );
+        assert_eq!(d_lf, std::f64::consts::PI);
+        assert_eq!(d_big_l, std::f64::consts::E);
+        assert_eq!(f_e, 1.5e-3f32);
+        assert_eq!(f_g, 42.5f32);
+        assert_eq!(d_a, 15.5f64);
+        assert!(f_inf.is_infinite() && f_inf.is_sign_positive());
+        assert!(d_neginf.is_infinite() && d_neginf.is_sign_negative());
+        assert!(f_nan.is_nan() && !f_nan.is_sign_negative());
+        assert!(d_nan_payload.is_nan() && !d_nan_payload.is_sign_negative());
+        assert!(d_neg_nan.is_nan() && d_neg_nan.is_sign_negative());
+
+        // 3. Width limits (%4f), leading whitespace before width, suppression (%*f %f),
+        //    trailing non-numeric text, and invalid exponent/hex backtracking.
+        let mut w1 = 0.0f32;
+        let mut w2 = 0.0f32;
+        let w_args = [(&raw mut w1) as usize, (&raw mut w2) as usize];
+        assert_eq!(
+            vsscanf(
+                0,
+                b"   12.34\0".as_ptr(),
+                usize::MAX,
+                b"%4f%f\0".as_ptr(),
+                0,
+                w_args.as_ptr()
+            ),
+            2
+        );
+        assert_eq!(w1, 12.3f32);
+        assert_eq!(w2, 4.0f32);
+
+        let mut sup_out = 0.0f32;
+        let sup_args = [(&raw mut sup_out) as usize];
+        assert_eq!(
+            vsscanf(
+                0,
+                b"9.99 4.5\0".as_ptr(),
+                usize::MAX,
+                b"%*f %f\0".as_ptr(),
+                0,
+                sup_args.as_ptr()
+            ),
+            1
+        );
+        assert_eq!(sup_out, 4.5f32);
+
+        let mut trail_f = 0.0f32;
+        let mut trail_s = [0u8; 16];
+        let trail_args = [(&raw mut trail_f) as usize, trail_s.as_mut_ptr() as usize];
+        assert_eq!(
+            vsscanf(
+                0,
+                b"1.5abc\0".as_ptr(),
+                usize::MAX,
+                b"%f%s\0".as_ptr(),
+                0,
+                trail_args.as_ptr()
+            ),
+            2
+        );
+        assert_eq!(trail_f, 1.5f32);
+        assert_eq!(&trail_s[..4], b"abc\0");
+
+        for (in_s, exp_f, exp_tail) in [
+            (&b"1.5e+xyz\0"[..], 1.5f32, &b"e+xyz\0"[..]),
+            (&b"1.5E\0"[..], 1.5f32, &b"E\0"[..]),
+            (&b"0x1.5p-\0"[..], 1.3125f32, &b"p-\0"[..]),
+            (&b"0xG\0"[..], 0.0f32, &b"xG\0"[..]),
+            (&b"nan(bad!\0"[..], f32::NAN, &b"(bad!\0"[..]),
+        ] {
+            let mut f = -1.0f32;
+            let mut tail = [0u8; 16];
+            let bt_args = [(&raw mut f) as usize, tail.as_mut_ptr() as usize];
+            assert_eq!(
+                vsscanf(
+                    0,
+                    in_s.as_ptr(),
+                    usize::MAX,
+                    b"%f%s\0".as_ptr(),
+                    0,
+                    bt_args.as_ptr()
+                ),
+                2
+            );
+            if exp_f.is_nan() {
+                assert!(f.is_nan());
+            } else {
+                assert_eq!(f, exp_f);
+            }
+            assert_eq!(&tail[..exp_tail.len()], exp_tail);
+        }
+
+        // 4. %n (narrow bytes, length modifiers, suppressed, does not increment assigned or fail on EOF).
+        let mut n_d = 0i32;
+        let mut n_pos_i32 = -1i32;
+        let mut n_pos_i16 = -1i16;
+        let mut n_pos_i8 = -1i8;
+        let mut n_pos_i64 = -1i64;
+        let mut n_s = [0u8; 16];
+        let n_args = [
+            (&raw mut n_d) as usize,
+            (&raw mut n_pos_i32) as usize,
+            (&raw mut n_pos_i16) as usize,
+            n_s.as_mut_ptr() as usize,
+            (&raw mut n_pos_i8) as usize,
+            (&raw mut n_pos_i64) as usize,
+        ];
+        assert_eq!(
+            vsscanf(
+                0,
+                b"42  hi\0".as_ptr(),
+                usize::MAX,
+                b"%d%n%hn %*n%s%hhn%lln\0".as_ptr(),
+                0,
+                n_args.as_ptr()
+            ),
+            2
+        );
+        assert_eq!(n_d, 42);
+        assert_eq!(n_pos_i32, 2);
+        assert_eq!(n_pos_i16, 2);
+        assert_eq!(&n_s[..3], b"hi\0");
+        assert_eq!(n_pos_i8, 6);
+        assert_eq!(n_pos_i64, 6);
+
+        let mut eof_n = -1i32;
+        let eof_n_args = [(&raw mut eof_n) as usize];
+        assert_eq!(
+            vsscanf(
+                0,
+                b"\0".as_ptr(),
+                usize::MAX,
+                b"%n\0".as_ptr(),
+                0,
+                eof_n_args.as_ptr()
+            ),
+            0
+        );
+        assert_eq!(eof_n, 0);
+
+        // 5. %[...] and %[^...] scansets (leading ], ranges, width, suppression, whitespace preserved).
+        let mut sc_lead = [0xAAu8; 16];
+        let mut sc_inv = [0xAAu8; 16];
+        let mut sc_w = [0xAAu8; 16];
+        let mut sc_after = [0xAAu8; 16];
+        let sc_args = [
+            sc_lead.as_mut_ptr() as usize,
+            sc_inv.as_mut_ptr() as usize,
+            sc_w.as_mut_ptr() as usize,
+            sc_after.as_mut_ptr() as usize,
+        ];
+        assert_eq!(
+            vsscanf(
+                0,
+                b"  ]a]b,xyz1234end\0".as_ptr(),
+                usize::MAX,
+                b"%[] a-b]%*[,]%[^0-9]%2[0-9]%*[0-9]%[a-z]\0".as_ptr(),
+                0,
+                sc_args.as_ptr()
+            ),
+            4
+        );
+        assert_eq!(&sc_lead[..7], b"  ]a]b\0");
+        assert_eq!(&sc_inv[..4], b"xyz\0");
+        assert_eq!(&sc_w[..3], b"12\0");
+        assert_eq!(&sc_after[..4], b"end\0");
+
+        let mut sc_inv_bracket = [0xAAu8; 16];
+        let sc_ib_args = [sc_inv_bracket.as_mut_ptr() as usize];
+        assert_eq!(
+            vsscanf(
+                0,
+                b"hello]world\0".as_ptr(),
+                usize::MAX,
+                b"%[^]]\0".as_ptr(),
+                0,
+                sc_ib_args.as_ptr()
+            ),
+            1
+        );
+        assert_eq!(&sc_inv_bracket[..6], b"hello\0");
+
+        // Unclosed scanset stops cleanly without assigning.
+        let mut sc_unclosed = [0xAAu8; 8];
+        let sc_u_args = [sc_unclosed.as_mut_ptr() as usize];
+        assert_eq!(
+            vsscanf(
+                0,
+                b"abc\0".as_ptr(),
+                usize::MAX,
+                b"%[a-z\0".as_ptr(),
+                0,
+                sc_u_args.as_ptr()
+            ),
+            0
+        );
+        assert_eq!(sc_unclosed[0], 0xAA);
+
+        // Literal '-' at start/end of scanset.
+        let mut sc_dash = [0xAAu8; 16];
+        let sc_d_args = [sc_dash.as_mut_ptr() as usize];
+        assert_eq!(
+            vsscanf(
+                0,
+                b"-a-b1\0".as_ptr(),
+                usize::MAX,
+                b"%[-ab]\0".as_ptr(),
+                0,
+                sc_d_args.as_ptr()
+            ),
+            1
+        );
+        assert_eq!(&sc_dash[..5], b"-a-b\0");
+
+        // 6. Wide __stdio_common_vswscanf with %f, %lf, %n (UTF-16 code units incl. surrogate pair), %[a-z].
+        let w_in: Vec<u16> = "\u{1F600} 1.25\t0x1.8p+2 abc123\0".encode_utf16().collect();
+        let w_fmt: Vec<u16> = "%*s %f\t%la %n%[a-z]\0".encode_utf16().collect();
+        let mut wf = 0.0f32;
+        let mut wd = 0.0f64;
+        let mut wn = -1i32;
+        let mut ws = [0xBEEFu16; 8];
+        let w_args = [
+            (&raw mut wf) as usize,
+            (&raw mut wd) as usize,
+            (&raw mut wn) as usize,
+            ws.as_mut_ptr() as usize,
+        ];
+        assert_eq!(
+            vswscanf(
+                0,
+                w_in.as_ptr(),
+                usize::MAX,
+                w_fmt.as_ptr(),
+                0,
+                w_args.as_ptr()
+            ),
+            3
+        );
+        assert_eq!(wf, 1.25f32);
+        assert_eq!(wd, 6.0f64);
+        // "\u{1F600}" (2 UTF-16 units) + " 1.25\t0x1.8p+2 " (15 UTF-16 units) = 17.
+        assert_eq!(wn, 17);
+        assert_eq!(&ws[..4], &[b'a' as u16, b'b' as u16, b'c' as u16, 0]);
+        assert_eq!(ws[4], 0xBEEF);
+
+        // 7. EOF (-1) vs matching failure (0) across all specifiers.
+        for (input, fmt, expected) in [
+            (&b"\0"[..], &b"%d\0"[..], -1),
+            (&b"   \t\r\n\x0b\0"[..], &b"%d\0"[..], -1),
+            (&b"abc\0"[..], &b"%d\0"[..], 0),
+            (&b"\0"[..], &b"%f\0"[..], -1),
+            (&b"   \0"[..], &b"%f\0"[..], -1),
+            (&b"abc\0"[..], &b"%f\0"[..], 0),
+            (&b"\0"[..], &b"%s\0"[..], -1),
+            (&b"  \0"[..], &b"%s\0"[..], -1),
+            (&b"\0"[..], &b"%c\0"[..], -1),
+            (&b"\0"[..], &b"%[a-z]\0"[..], -1),
+            (&b"123\0"[..], &b"%[a-z]\0"[..], 0),
+            (&b"123\0"[..], &b"%*d %d\0"[..], -1),
+        ] {
+            let mut dummy = [0u64; 8];
+            let d_args = [dummy.as_mut_ptr() as usize, dummy.as_mut_ptr() as usize];
+            assert_eq!(
+                vsscanf(
+                    0,
+                    input.as_ptr(),
+                    usize::MAX,
+                    fmt.as_ptr(),
+                    0,
+                    d_args.as_ptr()
+                ),
+                expected,
+                "input={:?} fmt={:?}",
+                std::str::from_utf8(input),
+                std::str::from_utf8(fmt)
+            );
+        }
+
+        // EOF after first assignment returns count (1), not -1.
+        let mut first_f = 0.0f32;
+        let mut second_f = 99.0f32;
+        let eof_after_args = [(&raw mut first_f) as usize, (&raw mut second_f) as usize];
+        assert_eq!(
+            vsscanf(
+                0,
+                b"2.5   \0".as_ptr(),
+                usize::MAX,
+                b"%f %f\0".as_ptr(),
+                0,
+                eof_after_args.as_ptr()
+            ),
+            1
+        );
+        assert_eq!(first_f, 2.5f32);
+        assert_eq!(second_f, 99.0f32);
+
+        // 8. strtod / strtof hex floats, nan(...), overflow/underflow ERANGE, and endptr.
+        let errno_p = errno_fn();
+        let mut end: *mut u8 = std::ptr::null_mut();
+
+        *errno_p = 0;
+        let hx = b"  0x1.8p+3z\0";
+        assert_eq!(strtod(hx.as_ptr(), &mut end), 12.0);
+        assert_eq!(end.offset_from(hx.as_ptr()), 10);
+        assert_eq!(*errno_p, 0);
+
+        *errno_p = 0;
+        let hx_sub = b"0x1p-1074\0";
+        assert_eq!(strtod(hx_sub.as_ptr(), &mut end).to_bits(), 1u64);
+        assert_eq!(end.offset_from(hx_sub.as_ptr()), 9);
+        assert_eq!(*errno_p, 0);
+
+        *errno_p = 0;
+        let hx_half_even = b"0x1p-1075\0";
+        assert_eq!(strtod(hx_half_even.as_ptr(), &mut end).to_bits(), 0u64);
+        assert_eq!(*errno_p, 34); // ERANGE
+
+        // Strictly above halfway between 0 and smallest subnormal rounds up to smallest subnormal.
+        *errno_p = 0;
+        let hx_above_half = b"0x1.1p-1075\0";
+        assert_eq!(strtod(hx_above_half.as_ptr(), &mut end).to_bits(), 1u64);
+        assert_eq!(*errno_p, 0);
+
+        // Largest normal and tie-to-even / sticky rounding.
+        *errno_p = 0;
+        let hx_max = b"0x1.fffffffffffffp1023\0";
+        assert_eq!(strtod(hx_max.as_ptr(), &mut end), f64::MAX);
+        assert_eq!(*errno_p, 0);
+
+        *errno_p = 0;
+        let hx_tie_even = b"0x1.00000000000008p0\0";
+        assert_eq!(
+            strtod(hx_tie_even.as_ptr(), &mut end).to_bits(),
+            1.0f64.to_bits()
+        );
+        assert_eq!(*errno_p, 0);
+
+        *errno_p = 0;
+        let hx_tie_sticky = b"0x1.0000000000000800001p0\0";
+        assert_eq!(
+            strtod(hx_tie_sticky.as_ptr(), &mut end).to_bits(),
+            1.0f64.to_bits() + 1
+        );
+        assert_eq!(*errno_p, 0);
+
+        // Subnormal rounding up into smallest normal.
+        *errno_p = 0;
+        let hx_sub_to_norm = b"0x1.fffffffffffffp-1023\0";
+        assert_eq!(strtod(hx_sub_to_norm.as_ptr(), &mut end), f64::MIN_POSITIVE);
+        assert_eq!(*errno_p, 0);
+
+        // Leading-dot hex float.
+        *errno_p = 0;
+        let hx_dot = b"0x.8p1\0";
+        assert_eq!(strtod(hx_dot.as_ptr(), &mut end), 1.0);
+        assert_eq!(*errno_p, 0);
+
+        *errno_p = 0;
+        let hx_ov = b"-0x1p1024\0";
+        assert_eq!(strtod(hx_ov.as_ptr(), &mut end), f64::NEG_INFINITY);
+        assert_eq!(*errno_p, 34); // ERANGE
+
+        *errno_p = 0;
+        let hx_zero_exp = b"-0x0p99999\0";
+        let zv = strtod(hx_zero_exp.as_ptr(), &mut end);
+        assert_eq!(zv.to_bits(), (-0.0f64).to_bits());
+        assert_eq!(*errno_p, 0);
+
+        *errno_p = 0;
+        let nan_s = b"-nan(tag_1)x\0";
+        let nv = strtod(nan_s.as_ptr(), &mut end);
+        assert!(nv.is_nan() && nv.is_sign_negative());
+        assert_eq!(end.offset_from(nan_s.as_ptr()), 11);
+        assert_eq!(*errno_p, 0);
+
+        *errno_p = 0;
+        let f_inf_s = b"inf\0";
+        assert_eq!(strtof(f_inf_s.as_ptr(), &mut end), f32::INFINITY);
+        assert_eq!(*errno_p, 0);
+
+        *errno_p = 0;
+        let f_ov_s = b"0x1p200\0";
+        assert_eq!(strtof(f_ov_s.as_ptr(), &mut end), f32::INFINITY);
+        assert_eq!(*errno_p, 34); // ERANGE
+
+        *errno_p = 0;
+        let f_uf_s = b"0x1p-200\0";
+        assert_eq!(strtof(f_uf_s.as_ptr(), &mut end).to_bits(), 0u32);
+        assert_eq!(*errno_p, 34); // ERANGE
+
+        *errno_p = 0;
+        let dec_uf_s = b"-1e-400\0";
+        assert_eq!(
+            strtod(dec_uf_s.as_ptr(), &mut end).to_bits(),
+            (-0.0f64).to_bits()
+        );
+        assert_eq!(*errno_p, 34); // ERANGE
     }
 }
