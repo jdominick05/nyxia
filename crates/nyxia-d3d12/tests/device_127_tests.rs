@@ -887,6 +887,7 @@ impl HostGpu for RecordingHost {
 
 struct Slot108ReqHost {
     inner: MockHost,
+    queried_buffers: Mutex<Vec<BufferDesc>>,
     queried_textures: Mutex<Vec<TextureDesc>>,
     return_size: u64,
     return_align: u64,
@@ -896,6 +897,7 @@ impl Slot108ReqHost {
     fn new(return_size: u64, return_align: u64) -> Self {
         Self {
             inner: MockHost::new(),
+            queried_buffers: Mutex::new(Vec::new()),
             queried_textures: Mutex::new(Vec::new()),
             return_size,
             return_align,
@@ -959,6 +961,14 @@ impl HostGpu for Slot108ReqHost {
         self.inner.descriptors_written(range);
     }
 
+    fn buffer_memory_requirements(&self, desc: &BufferDesc) -> GpuResult<MemoryRequirements> {
+        self.queried_buffers.lock().unwrap().push(*desc);
+        Ok(MemoryRequirements {
+            size: self.return_size,
+            alignment: self.return_align,
+        })
+    }
+
     fn texture_memory_requirements(&self, desc: &TextureDesc) -> GpuResult<MemoryRequirements> {
         self.queried_textures.lock().unwrap().push(*desc);
         Ok(MemoryRequirements {
@@ -969,10 +979,10 @@ impl HostGpu for Slot108ReqHost {
 }
 
 #[test]
-fn slot108_expands_full_mip_chain_for_host_and_takes_max_size() {
-    // Deliberately return base-mip-only size (64 KiB) with 4 KiB alignment to verify
-    // both expanded mip_levels passed to the host AND max(req.size, est_size).
-    let host = Arc::new(Slot108ReqHost::new(0x10000, 0x1000));
+fn slot108_uses_architectural_full_mip_chain_without_host_query() {
+    // Deliberately return base-mip-only size (64 KiB) with inflated 128 KiB alignment to verify
+    // Xbox-origin slot 108 skips host queries and computes architectural full-mip sizing.
+    let host = Arc::new(Slot108ReqHost::new(0x10000, 0x20000));
     let dyn_host: Arc<dyn HostGpu> = host.clone();
     with_xbox_device(dyn_host, |dev_ptr, _, _| {
         let vtbl = unsafe { *(dev_ptr as *const *const usize) };
@@ -1000,13 +1010,11 @@ fn slot108_expands_full_mip_chain_for_host_and_takes_max_size() {
         };
         assert_eq!(ret, std::ptr::from_mut(&mut out));
 
-        let queried = host.queried_textures.lock().unwrap();
-        assert_eq!(queried.len(), 1);
-        // 128x128 full mip chain: 128, 64, 32, 16, 8, 4, 2, 1 => 8 mip levels.
-        assert_eq!(queried[0].mip_levels, 8);
+        assert!(host.queried_textures.lock().unwrap().is_empty());
+        assert!(host.queried_buffers.lock().unwrap().is_empty());
 
         // Full chain RGBA8 size is 87,380 bytes (> 64 KiB), so alignment promotes to 64 KiB
-        // and size rounds up to 0x20000 rather than trusting the under-reported 0x10000.
+        // and size rounds up to 0x20000 without inheriting host 128 KiB alignment.
         assert_eq!(out.alignment, 0x10000);
         assert_eq!(out.size_in_bytes, 0x20000);
         assert_eq!(
@@ -1021,7 +1029,7 @@ fn slot108_expands_full_mip_chain_for_host_and_takes_max_size() {
 }
 
 #[test]
-fn slot25_expands_full_mip_chain_for_host_and_takes_max_size() {
+fn slot25_standard_expands_full_mip_chain_for_host_and_takes_max_size() {
     type Slot25Fn = nyxia_guest_fn_ptr!(
         unsafe extern "win64" fn(
             *mut c_void,
@@ -1033,10 +1041,11 @@ fn slot25_expands_full_mip_chain_for_host_and_takes_max_size() {
     );
 
     // Deliberately return base-mip-only size (64 KiB) with 4 KiB alignment to verify
-    // both expanded mip_levels passed to the host AND max(req.size, est_size).
+    // Standard-origin slot 25 still passes expanded mip_levels to the host AND takes
+    // max(req.size, est_size).
     let host = Arc::new(Slot108ReqHost::new(0x10000, 0x1000));
     let dyn_host: Arc<dyn HostGpu> = host.clone();
-    with_xbox_device(dyn_host, |dev_ptr, _, _| {
+    with_windows_device(dyn_host, |dev_ptr, _| {
         let vtbl = unsafe { *(dev_ptr as *const *const usize) };
         let f25 = unsafe { transmute::<usize, Slot25Fn>(*vtbl.add(25)) };
         let mut desc = D3D12_RESOURCE_DESC::texture_2d(
@@ -1069,6 +1078,185 @@ fn slot25_expands_full_mip_chain_for_host_and_takes_max_size() {
         // and size rounds up to 0x20000 rather than trusting the under-reported 0x10000.
         assert_eq!(out.alignment, 0x10000);
         assert_eq!(out.size_in_bytes, 0x20000);
+    });
+}
+
+#[test]
+fn alloc_info_xbox_uses_architectural_placement_while_standard_honors_inflated_host() {
+    type Slot25Fn = nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            *mut c_void,
+            *mut c_void,
+            u32,
+            u32,
+            *const D3D12_RESOURCE_DESC,
+        ) -> *mut D3D12_RESOURCE_ALLOCATION_INFO
+    );
+
+    const HOST_SIZE: u64 = 0x10_0000; // 1 MiB inflated host requirement
+    const HOST_ALIGN: u64 = 0x2_0000; // 128 KiB desktop Vulkan alignment
+
+    let non_msaa_tex = D3D12_RESOURCE_DESC::texture_2d(
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        128,
+        128,
+        D3D12_RESOURCE_FLAG_NONE,
+    );
+    let mut small_tex = D3D12_RESOURCE_DESC::texture_2d(
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        64,
+        64,
+        D3D12_RESOURCE_FLAG_NONE,
+    );
+    small_tex.alignment = 0x1000;
+    let mut msaa_tex = D3D12_RESOURCE_DESC::texture_2d(
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        64,
+        64,
+        D3D12_RESOURCE_FLAG_NONE,
+    );
+    msaa_tex.sample_desc.count = 4;
+    msaa_tex.alignment = 0x40_0000;
+    let buf = D3D12_RESOURCE_DESC::buffer(0x1000, D3D12_RESOURCE_FLAG_NONE);
+    let mut aligned_buf = D3D12_RESOURCE_DESC::buffer(0x1000, D3D12_RESOURCE_FLAG_NONE);
+    aligned_buf.alignment = 0x4_0000;
+
+    // Standard origin keeps querying host memory requirements and honors 128 KiB / 1 MiB.
+    let std_host = Arc::new(Slot108ReqHost::new(HOST_SIZE, HOST_ALIGN));
+    let std_dyn_host: Arc<dyn HostGpu> = std_host.clone();
+    with_windows_device(std_dyn_host, |dev_ptr, _| {
+        let vtbl = unsafe { *(dev_ptr as *const *const usize) };
+        let f25 = unsafe { transmute::<usize, Slot25Fn>(*vtbl.add(25)) };
+
+        for desc in [small_tex, buf] {
+            let mut out = D3D12_RESOURCE_ALLOCATION_INFO::default();
+            let ret = unsafe {
+                f25(
+                    dev_ptr,
+                    std::ptr::from_mut(&mut out).cast(),
+                    0,
+                    1,
+                    std::ptr::from_ref(&desc),
+                )
+            };
+            assert_eq!(ret, std::ptr::from_mut(&mut out));
+            assert_eq!(out.alignment, HOST_ALIGN);
+            assert_eq!(out.size_in_bytes, HOST_SIZE);
+        }
+
+        assert_eq!(std_host.queried_textures.lock().unwrap().len(), 1);
+        assert_eq!(std_host.queried_buffers.lock().unwrap().len(), 1);
+    });
+
+    // Xbox origin skips host queries and returns architectural D3D12 sizing on both slot 25 & 108.
+    let xbox_host = Arc::new(Slot108ReqHost::new(HOST_SIZE, HOST_ALIGN));
+    let xbox_dyn_host: Arc<dyn HostGpu> = xbox_host.clone();
+    with_xbox_device(xbox_dyn_host, |dev_ptr, _, _| {
+        let vtbl = unsafe { *(dev_ptr as *const *const usize) };
+        let f25 = unsafe { transmute::<usize, Slot25Fn>(*vtbl.add(25)) };
+        let f108 = unsafe { transmute::<usize, XboxDeviceSretAllocInfo1Fn>(*vtbl.add(108)) };
+
+        let cases = [
+            (non_msaa_tex, 0x1_0000u64, 0x1_0000u64),
+            (small_tex, 0x4000u64, 0x1000u64),
+            (msaa_tex, 0x40_0000u64, 0x40_0000u64),
+            (buf, 0x1_0000u64, 0x1_0000u64),
+            (aligned_buf, 0x4_0000u64, 0x4_0000u64),
+        ];
+        for (desc, expected_size, expected_align) in cases {
+            let mut out25 = D3D12_RESOURCE_ALLOCATION_INFO::default();
+            let ret25 = unsafe {
+                f25(
+                    dev_ptr,
+                    std::ptr::from_mut(&mut out25).cast(),
+                    0,
+                    1,
+                    std::ptr::from_ref(&desc),
+                )
+            };
+            assert_eq!(ret25, std::ptr::from_mut(&mut out25));
+            assert_eq!(
+                out25,
+                D3D12_RESOURCE_ALLOCATION_INFO {
+                    size_in_bytes: expected_size,
+                    alignment: expected_align,
+                }
+            );
+
+            let mut out108 = D3D12_RESOURCE_ALLOCATION_INFO::default();
+            let mut info1 = [D3D12_RESOURCE_ALLOCATION_INFO1::default()];
+            let ret108 = unsafe {
+                f108(
+                    dev_ptr,
+                    std::ptr::from_mut(&mut out108).cast(),
+                    0,
+                    1,
+                    std::ptr::from_ref(&desc),
+                    info1.as_mut_ptr(),
+                )
+            };
+            assert_eq!(ret108, std::ptr::from_mut(&mut out108));
+            assert_eq!(out108, out25);
+            assert_eq!(
+                info1[0],
+                D3D12_RESOURCE_ALLOCATION_INFO1 {
+                    offset: 0,
+                    alignment: expected_align,
+                    size_in_bytes: expected_size,
+                }
+            );
+        }
+
+        // Batch check on slot 108 ensures mixed small/default/MSAA/buffer offsets stay tight.
+        let batch = [small_tex, non_msaa_tex, buf, msaa_tex];
+        let mut batch_out = D3D12_RESOURCE_ALLOCATION_INFO::default();
+        let mut batch_info1 = [D3D12_RESOURCE_ALLOCATION_INFO1::default(); 4];
+        let batch_ret = unsafe {
+            f108(
+                dev_ptr,
+                std::ptr::from_mut(&mut batch_out).cast(),
+                0,
+                batch.len() as u32,
+                batch.as_ptr(),
+                batch_info1.as_mut_ptr(),
+            )
+        };
+        assert_eq!(batch_ret, std::ptr::from_mut(&mut batch_out));
+        assert_eq!(
+            batch_info1,
+            [
+                D3D12_RESOURCE_ALLOCATION_INFO1 {
+                    offset: 0,
+                    alignment: 0x1000,
+                    size_in_bytes: 0x4000,
+                },
+                D3D12_RESOURCE_ALLOCATION_INFO1 {
+                    offset: 0x1_0000,
+                    alignment: 0x1_0000,
+                    size_in_bytes: 0x1_0000,
+                },
+                D3D12_RESOURCE_ALLOCATION_INFO1 {
+                    offset: 0x2_0000,
+                    alignment: 0x1_0000,
+                    size_in_bytes: 0x1_0000,
+                },
+                D3D12_RESOURCE_ALLOCATION_INFO1 {
+                    offset: 0x40_0000,
+                    alignment: 0x40_0000,
+                    size_in_bytes: 0x40_0000,
+                },
+            ]
+        );
+        assert_eq!(
+            batch_out,
+            D3D12_RESOURCE_ALLOCATION_INFO {
+                size_in_bytes: 0x80_0000,
+                alignment: 0x40_0000,
+            }
+        );
+
+        assert!(xbox_host.queried_textures.lock().unwrap().is_empty());
+        assert!(xbox_host.queried_buffers.lock().unwrap().is_empty());
     });
 }
 
