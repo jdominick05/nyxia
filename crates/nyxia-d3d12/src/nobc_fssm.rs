@@ -2084,6 +2084,7 @@ pub fn compile_nobc_fssm_to_spirv(
 
     validate_stage_exports(&program, expected_stage)?;
 
+    let covered_sgprs = compute_covered_sgprs(&unpacked.user_data, &unpacked.table1);
     let (elided_swappcs, swappc_skip) =
         collect_elidable_vs_prolog_swappcs(&program, &decoded, unpacked.isa.len(), expected_stage);
     let (real_vgpr_reads, real_sgpr_reads, prim_mask_m0_inits, m0_other, prim_skips) =
@@ -2093,6 +2094,7 @@ pub fn compile_nobc_fssm_to_spirv(
             unpacked.isa.len(),
             expected_stage,
             &elided_swappcs,
+            &covered_sgprs,
         );
     let diag_ctx = FssmSgprDiagCtx {
         stage: expected_stage,
@@ -3323,6 +3325,37 @@ struct RealSourceReads {
     prim_skips: HashMap<u8, String>,
 }
 
+fn compute_covered_sgprs(
+    user_data: &[FssmUserDataEntry],
+    table1: &[FssmTable1Entry],
+) -> [bool; FIRST_SPECIAL_SGPR as usize] {
+    let mut covered = [false; FIRST_SPECIAL_SGPR as usize];
+    if !table1.is_empty() {
+        for &entry in table1 {
+            if let Some((sgpr_start, dword_count)) = entry.sgpr_span() {
+                let start = u32::from(sgpr_start);
+                let end = start
+                    .saturating_add(dword_count)
+                    .min(u32::from(FIRST_SPECIAL_SGPR));
+                for sgpr in start..end {
+                    covered[sgpr as usize] = true;
+                }
+            }
+        }
+    } else {
+        for entry in user_data {
+            let end = entry
+                .sgpr_start
+                .saturating_add(entry.dword_count)
+                .min(u32::from(FIRST_SPECIAL_SGPR));
+            for sgpr in entry.sgpr_start..end {
+                covered[sgpr as usize] = true;
+            }
+        }
+    }
+    covered
+}
+
 /// Identify entry input VGPRs and user SGPRs (`s0..s105`) that are actually read
 /// as source operands before being overwritten. This avoids rejecting registers
 /// that appear in `program.inputs` solely as inactive-lane old values of a
@@ -3333,6 +3366,7 @@ fn collect_real_source_reads(
     isa_len: usize,
     stage: ShaderStage,
     elided_swappcs: &[usize],
+    covered_sgprs: &[bool; FIRST_SPECIAL_SGPR as usize],
 ) -> (
     BTreeSet<u8>,
     BTreeSet<u8>,
@@ -3340,7 +3374,14 @@ fn collect_real_source_reads(
     Option<&'static str>,
     HashMap<u8, String>,
 ) {
-    let reads = collect_real_source_reads_inner(program, decoded, isa_len, stage, elided_swappcs);
+    let reads = collect_real_source_reads_inner(
+        program,
+        decoded,
+        isa_len,
+        stage,
+        elided_swappcs,
+        covered_sgprs,
+    );
     (
         reads.vgprs,
         reads.sgprs,
@@ -3356,6 +3397,7 @@ fn collect_real_source_reads_inner(
     isa_len: usize,
     stage: ShaderStage,
     elided_swappcs: &[usize],
+    covered_sgprs: &[bool; FIRST_SPECIAL_SGPR as usize],
 ) -> RealSourceReads {
     const MAX_PRIM_MASK_FIXPOINT_ITERS: usize = 16;
 
@@ -3779,34 +3821,51 @@ fn collect_real_source_reads_inner(
                     {
                         continue;
                     }
-                    // In Wave32, `*_b64` lane-mask ops targeting `vcc`/`exec` or an
-                    // even-aligned GP SGPR pair only consume the low 32-bit half
-                    // (lanes 0..31) when `scc` is dead; skip the unwritten upper
-                    // entry half when the low half is defined locally.
-                    // `gfx10-spv` still fails closed during SPIR-V emission if it
-                    // ever needs to materialize an unbound SGPR.
+                    // In Wave32, `*_b64` lane-mask ops targeting `vcc`/`exec` only
+                    // consume the low 32-bit half (lanes 0..31) when `scc` is dead;
+                    // skip the unwritten upper entry half when the low half is defined
+                    // locally. For even-aligned GP SGPR-pair destinations, only skip
+                    // an upper entry half that is NOT covered by `table1`/`user_data`
+                    // so genuine 64-bit data ops with bound upper halves remain in
+                    // `real_sgpr_reads` and get bound. `gfx10-spv` still fails closed
+                    // during SPIR-V emission if it ever needs to materialize an
+                    // unbound SGPR.
                     let scc_is_dead = inst
                         .write(Reg::Scc)
                         .is_none_or(|scc_val| use_counts.get(&scc_val).copied().unwrap_or(0) == 0);
+                    let is_vcc_exec_dst = matches!(
+                        dst,
+                        Some(Operand::Scalar { code: d, .. }) if *d == 106 || *d == 126
+                    );
+                    let is_gp_pair_dst = matches!(
+                        dst,
+                        Some(Operand::Scalar { code: d, dwords: 2 })
+                            if *d < FIRST_SPECIAL_SGPR && *d % 2 == 0
+                    );
                     let is_wave32_mask_dst = !program.wave64
                         && scc_is_dead
                         && is_wave32_lane_mask_b64_op(name)
-                        && matches!(
-                            dst,
-                            Some(Operand::Scalar { code: d, dwords })
-                                if (*d == 106 || *d == 126)
-                                    || (*d < FIRST_SPECIAL_SGPR && *d % 2 == 0 && *dwords == 2)
-                        );
+                        && (is_vcc_exec_dst || is_gp_pair_dst);
                     for &op in src {
-                        if is_wave32_mask_dst
+                        let skip_hi = if is_wave32_mask_dst
                             && let Operand::Scalar { code, dwords: 2 } = op
                             && code < FIRST_SPECIAL_SGPR
-                            && let (Some(lo_val), Some(hi_val)) = (
-                                inst.read(Reg::S(code)),
-                                inst.read(Reg::S(code.saturating_add(1))),
-                            )
-                            && !entry_sgprs.contains_key(&lo_val)
-                            && entry_sgprs.contains_key(&hi_val)
+                        {
+                            let hi_code = code.saturating_add(1);
+                            hi_code < FIRST_SPECIAL_SGPR
+                                && (is_vcc_exec_dst || !covered_sgprs[hi_code as usize])
+                                && inst
+                                    .read(Reg::S(code))
+                                    .is_some_and(|lo_val| !entry_sgprs.contains_key(&lo_val))
+                                && inst
+                                    .read(Reg::S(hi_code))
+                                    .is_some_and(|hi_val| entry_sgprs.contains_key(&hi_val))
+                        } else {
+                            false
+                        };
+                        if skip_hi
+                            && let Operand::Scalar { code, .. } = op
+                            && let Some(lo_val) = inst.read(Reg::S(code))
                         {
                             worklist.push(lo_val);
                         } else {
@@ -4436,6 +4495,8 @@ mod tests {
         };
         let s_mov = |dst: u32, src: u32| -> u32 { 0xBE80_0300 | (dst << 16) | src };
 
+        let none_covered = [false; FIRST_SPECIAL_SGPR as usize];
+
         // 1. Valid `s_mov_b32 m0, s9` elided when `decoded` matches at offset 0.
         let isa_direct = to_bytes(&[s_mov(M0_SGPR as u32, 9), S_ENDPGM]);
         let dec_direct = gfx10::decode(&isa_direct).expect("decode direct");
@@ -4446,6 +4507,7 @@ mod tests {
             isa_direct.len(),
             ShaderStage::Fragment,
             &[],
+            &none_covered,
         );
         assert_eq!(reads_ok.prim_mask_m0_inits, vec![0]);
         assert!(reads_ok.sgprs.is_empty());
@@ -4459,6 +4521,7 @@ mod tests {
             isa_direct.len(),
             ShaderStage::Fragment,
             &[],
+            &none_covered,
         );
         assert!(reads_unverified.prim_mask_m0_inits.is_empty());
         assert!(reads_unverified.sgprs.contains(&9));
@@ -4477,6 +4540,7 @@ mod tests {
             isa_dead.len(),
             ShaderStage::Fragment,
             &[],
+            &none_covered,
         );
         assert!(reads_dead.prim_mask_m0_inits.is_empty());
         assert!(reads_dead.sgprs.contains(&9));
@@ -4503,6 +4567,7 @@ mod tests {
             isa_loop.len(),
             ShaderStage::Fragment,
             &[],
+            &none_covered,
         );
         assert!(reads_loop.sgprs.contains(&9));
         assert_eq!(

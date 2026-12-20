@@ -5776,3 +5776,39 @@ fn fragment_unread_sv_is_front_face_with_sv_position_compiles() {
         "unread SV_IsFrontFace spirv-val"
     );
 }
+
+#[test]
+fn wave32_gp_pair_b64_keeps_bound_high_half_sgprs() {
+    let ps_isg = build_sig1_chunk_rw(&[("TEXCOORD", 0, 0, 3, 0, 0x3, 0x3)]);
+    let ps_osg = build_sig1_chunk(&[("SV_Target", 0, 0, 3, 0, 0xF)]);
+    // Genuine 64-bit GP-pair op: s0/s2 defined locally, s1/s3 bound in table1.
+    // Both halves of s[4:5] are exported so s1 and s3 MUST stay in real_sgpr_reads.
+    let mut isa = vec![
+        s_mov_b32(0, 0xC1),  // s_mov_b32 s0, -1 (local)
+        s_mov_b32(2, 0xC1),  // s_mov_b32 s2, -1 (local)
+        sop2(0x0F, 4, 0, 2), // s_and_b64 s[4:5], s[0:1], s[2:3] (scc dead)
+        vop1(1, 2, 4),       // v_mov_b32 v2, s4
+        vop1(1, 3, 5),       // v_mov_b32 v3, s5
+    ];
+    isa.extend_from_slice(&exp_inst(0, 0x3, 2, 3, 0, 0, false, true, false));
+    isa.push(S_ENDPGM);
+    // Cover s1 and s3 specifically (leaving s0 and s2 uncovered to confirm they are local).
+    let t1_records = [
+        [0, 0, 1, 0, 1], // param 0, dword 0 -> s1
+        [0, 1, 1, 0, 3], // param 0, dword 1 -> s3
+    ];
+    let dxil = wrap_fssm_in_nobc_dxil(
+        0,
+        &build_fssm_image_with_table1(&isa, 3, &t1_records, None, None, None),
+    );
+    let dxbc = build_dxbc_container(&[(b"ISG1", &ps_isg), (b"OSG1", &ps_osg), (b"DXIL", &dxil)]);
+    let c = parse_dxbc_container(&dxbc).unwrap();
+    let spv = compile_nobc_fssm_to_spirv(&c, &dxil, ShaderStage::Fragment, None)
+        .expect("Wave32 GP-pair s_and_b64 with bound s1/s3 must retain and bind high halves");
+    assert_eq!(spv[0], SPIRV_MAGIC);
+    assert_eq!(
+        validate_with_spirv_val(&spv),
+        None,
+        "Wave32 GP-pair s_and_b64 bound s1/s3 spirv-val"
+    );
+}
