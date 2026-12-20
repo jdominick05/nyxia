@@ -9,8 +9,9 @@ use std::time::Duration;
 
 use crate::boot_summary::{
     BOOT_SUMMARY_SCHEMA_VERSION, BootD3d12Summary, BootFaultSummary, BootGpuMilestonesSummary,
-    BootHleSummary, BootProbeStatus, BootProbeSummary, BootVerbosity, GpuRuntimeKind,
-    render_boot_probe_stdout, write_bytes_atomic, write_summary_json,
+    BootHleSummary, BootProbeStatus, BootProbeSummary, BootVerbosity, FssmShaderCompilationSummary,
+    GpuRuntimeKind, HostResourcesSummary, ResourceCounterSummary, render_boot_probe_stdout,
+    write_bytes_atomic, write_summary_json,
 };
 use crate::pipeline_cache::{PipelineCacheSaver, load_pipeline_cache_bytes};
 use anyhow::{Result, bail};
@@ -657,6 +658,109 @@ pub(crate) struct BootProbeFacts {
     faults: BootFaultSummary,
     hle_recent_calls_retained: usize,
     gpu_milestones: BootGpuMilestonesSummary,
+    host_resources: Option<HostResourcesSummary>,
+    fssm_shader_compilation: FssmShaderCompilationSummary,
+}
+
+fn counter_summary_from_snapshot(
+    snapshot: nyxia_d3d12::ResourceCounterSnapshot,
+) -> ResourceCounterSummary {
+    ResourceCounterSummary {
+        live: snapshot.live,
+        peak: snapshot.peak,
+        created: snapshot.created,
+        destroyed: snapshot.destroyed,
+    }
+}
+
+fn host_resources_summary_from_stats(
+    stats: nyxia_d3d12::SessionHostResourceStats,
+) -> HostResourcesSummary {
+    HostResourcesSummary {
+        command_lists: counter_summary_from_snapshot(stats.command_lists),
+        buffers: counter_summary_from_snapshot(stats.buffers),
+        textures: counter_summary_from_snapshot(stats.textures),
+        texture_views: counter_summary_from_snapshot(stats.texture_views),
+        graphics_pipelines: counter_summary_from_snapshot(stats.graphics_pipelines),
+        compute_pipelines: counter_summary_from_snapshot(stats.compute_pipelines),
+        heaps: counter_summary_from_snapshot(stats.heaps),
+        descriptor_heaps: counter_summary_from_snapshot(stats.descriptor_heaps),
+        fences: counter_summary_from_snapshot(stats.fences),
+        root_signatures: counter_summary_from_snapshot(stats.root_signatures),
+        live_buffer_bytes: stats.live_buffer_bytes,
+        peak_buffer_bytes: stats.peak_buffer_bytes,
+        live_texture_estimated_bytes: stats.live_texture_estimated_bytes,
+        peak_texture_estimated_bytes: stats.peak_texture_estimated_bytes,
+        live_heap_bytes: stats.live_heap_bytes,
+        peak_heap_bytes: stats.peak_heap_bytes,
+    }
+}
+
+fn fssm_summary_delta(
+    after: nyxia_d3d12::FssmEmitCounters,
+    before: nyxia_d3d12::FssmEmitCounters,
+) -> FssmShaderCompilationSummary {
+    FssmShaderCompilationSummary {
+        strict_ok: after.strict_ok.saturating_sub(before.strict_ok),
+        approx_fallback_ok: after
+            .approx_fallback_ok
+            .saturating_sub(before.approx_fallback_ok),
+        bvh_stub_fallback_ok: after
+            .bvh_stub_fallback_ok
+            .saturating_sub(before.bvh_stub_fallback_ok),
+        approx_and_bvh_stub_ok: after
+            .approx_and_bvh_stub_ok
+            .saturating_sub(before.approx_and_bvh_stub_ok),
+    }
+}
+
+struct HostResourcesSnapshotGuard<'a> {
+    host: Option<Arc<SessionHostGpu>>,
+    out: &'a mut Option<HostResourcesSummary>,
+    finalized: bool,
+}
+
+impl HostResourcesSnapshotGuard<'_> {
+    fn finalize(&mut self) -> Option<HostResourcesSummary> {
+        if !self.finalized {
+            self.finalized = true;
+            *self.out = self
+                .host
+                .as_ref()
+                .map(|host| host_resources_summary_from_stats(host.resource_stats()));
+        }
+        *self.out
+    }
+}
+
+impl Drop for HostResourcesSnapshotGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.finalize();
+    }
+}
+
+struct FssmEmitDeltaGuard<'a> {
+    before: Option<nyxia_d3d12::FssmEmitCounters>,
+    out: &'a mut FssmShaderCompilationSummary,
+    finalized: bool,
+}
+
+impl FssmEmitDeltaGuard<'_> {
+    fn finalize(&mut self) -> FssmShaderCompilationSummary {
+        if !self.finalized {
+            self.finalized = true;
+            if let Some(before) = self.before {
+                *self.out = fssm_summary_delta(nyxia_d3d12::fssm_emit_counters(), before);
+            }
+        }
+        *self.out
+    }
+}
+
+impl Drop for FssmEmitDeltaGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.finalize();
+    }
 }
 
 fn milestones_summary_from_snapshot(
@@ -763,6 +867,8 @@ pub(crate) fn run_boot_probe_with_facts(
     let mut dump_outcome = FirstFrameDumpOutcome::default();
     let mut nonblack_dump_outcome = FirstNonBlackFrameDumpOutcome::default();
     let mut milestones_outcome = BootGpuMilestonesSummary::default();
+    let mut host_resources_outcome = None;
+    let mut fssm_outcome = FssmShaderCompilationSummary::default();
     run_boot_probe_with_facts_and_dump(
         path,
         entry_override,
@@ -776,6 +882,8 @@ pub(crate) fn run_boot_probe_with_facts(
         &mut dump_outcome,
         &mut nonblack_dump_outcome,
         &mut milestones_outcome,
+        &mut host_resources_outcome,
+        &mut fssm_outcome,
     )
 }
 
@@ -793,6 +901,8 @@ fn run_boot_probe_with_facts_and_dump(
     dump_outcome: &mut FirstFrameDumpOutcome,
     nonblack_dump_outcome: &mut FirstNonBlackFrameDumpOutcome,
     milestones_outcome: &mut BootGpuMilestonesSummary,
+    host_resources_outcome: &mut Option<HostResourcesSummary>,
+    fssm_outcome: &mut FssmShaderCompilationSummary,
 ) -> Result<(String, BootProbeFacts)> {
     run_boot_probe_with_facts_and_dump_inner(
         path,
@@ -808,6 +918,8 @@ fn run_boot_probe_with_facts_and_dump(
         dump_outcome,
         nonblack_dump_outcome,
         milestones_outcome,
+        host_resources_outcome,
+        fssm_outcome,
         #[cfg(test)]
         None,
         #[cfg(test)]
@@ -830,6 +942,8 @@ fn run_boot_probe_with_facts_and_dump_inner(
     dump_outcome: &mut FirstFrameDumpOutcome,
     nonblack_dump_outcome: &mut FirstNonBlackFrameDumpOutcome,
     milestones_outcome: &mut BootGpuMilestonesSummary,
+    host_resources_outcome: &mut Option<HostResourcesSummary>,
+    fssm_outcome: &mut FssmShaderCompilationSummary,
     #[cfg(test)] injected_host: Option<Arc<dyn HostGpu>>,
     #[cfg(test)] injected_frame_sink: Option<Arc<FrameSink>>,
 ) -> Result<(String, BootProbeFacts)> {
@@ -943,10 +1057,16 @@ fn run_boot_probe_with_facts_and_dump_inner(
     } else {
         (None, None, None)
     };
+    let session_host_for_stats = session_host.clone();
     let mut session_host_guard = SessionHostShutdownGuard {
         host: session_host,
         pipeline_cache_saver,
         quiesce: true,
+    };
+    let mut host_resources_guard = HostResourcesSnapshotGuard {
+        host: session_host_for_stats,
+        out: host_resources_outcome,
+        finalized: false,
     };
     let frame_sink = d3d_ctx.as_ref().map(|c| Arc::clone(&c.frame_sink));
     let first_frame_dumper = match (frame_sink.as_ref(), dump_first_frame) {
@@ -987,6 +1107,12 @@ fn run_boot_probe_with_facts_and_dump_inner(
         before: matches!(stage, BootStage::Init | BootStage::Entry)
             .then(nyxia_d3d12::trace::snapshot_gpu_execution_milestones),
         out: milestones_outcome,
+        finalized: false,
+    };
+    let mut fssm_guard = FssmEmitDeltaGuard {
+        before: matches!(stage, BootStage::Init | BootStage::Entry)
+            .then(nyxia_d3d12::fssm_emit_counters),
+        out: fssm_outcome,
         finalized: false,
     };
 
@@ -1533,6 +1659,8 @@ fn run_boot_probe_with_facts_and_dump_inner(
         }
     };
     let gpu_milestones = milestones_guard.finalize();
+    let host_resources = host_resources_guard.finalize();
+    let fssm_shader_compilation = fssm_guard.finalize();
     let facts = BootProbeFacts {
         status,
         exit_code,
@@ -1542,6 +1670,8 @@ fn run_boot_probe_with_facts_and_dump_inner(
         faults,
         hle_recent_calls_retained: nyxia_hle::recent_hle_calls(usize::MAX).len(),
         gpu_milestones,
+        host_resources,
+        fssm_shader_compilation,
     };
     Ok((out, facts))
 }
@@ -1571,6 +1701,8 @@ fn run_boot_probe_cli_inner<W: std::io::Write>(
     let mut dump_outcome = FirstFrameDumpOutcome::default();
     let mut nonblack_dump_outcome = FirstNonBlackFrameDumpOutcome::default();
     let mut milestones_outcome = BootGpuMilestonesSummary::default();
+    let mut host_resources_outcome = None;
+    let mut fssm_outcome = FssmShaderCompilationSummary::default();
     match run_boot_probe_with_facts_and_dump_inner(
         opts.path,
         opts.entry,
@@ -1585,6 +1717,8 @@ fn run_boot_probe_cli_inner<W: std::io::Write>(
         &mut dump_outcome,
         &mut nonblack_dump_outcome,
         &mut milestones_outcome,
+        &mut host_resources_outcome,
+        &mut fssm_outcome,
         #[cfg(test)]
         injected_host,
         #[cfg(test)]
@@ -1617,6 +1751,8 @@ fn run_boot_probe_cli_inner<W: std::io::Write>(
                     .first_nonblack_frame_dimensions,
                 first_nonblack_frame_index: nonblack_dump_outcome.first_nonblack_frame_index,
                 gpu_milestones: facts.gpu_milestones,
+                host_resources: facts.host_resources,
+                fssm_shader_compilation: facts.fssm_shader_compilation,
             };
             if let Some(path) = opts.summary_json {
                 write_summary_json(path, &summary)?;
@@ -1656,6 +1792,8 @@ fn run_boot_probe_cli_inner<W: std::io::Write>(
                 nonblack_dump_outcome.first_nonblack_frame_dimensions;
             summary.first_nonblack_frame_index = nonblack_dump_outcome.first_nonblack_frame_index;
             summary.gpu_milestones = milestones_outcome;
+            summary.host_resources = host_resources_outcome;
+            summary.fssm_shader_compilation = fssm_outcome;
             let mut err = err;
             if let Some(dump_err) = &dump_outcome.error {
                 err = err.context(format!("non-fatal --dump-first-frame error: {dump_err}"));
@@ -3688,6 +3826,8 @@ mod tests {
             first_nonblack_frame_dimensions: None,
             first_nonblack_frame_index: None,
             gpu_milestones: BootGpuMilestonesSummary::default(),
+            host_resources: None,
+            fssm_shader_compilation: FssmShaderCompilationSummary::default(),
         };
 
         let init = build(
@@ -4247,6 +4387,55 @@ mod tests {
             "cmdlist_reset_errors",
         ] {
             assert!(summary["gpu_milestones"][key].is_u64(), "missing {key}");
+        }
+        assert!(summary.get("host_resources").is_some());
+        if gpu == "vulkan_1_3" {
+            assert!(summary["host_resources"].is_object());
+            for key in [
+                "command_lists",
+                "buffers",
+                "textures",
+                "texture_views",
+                "graphics_pipelines",
+                "compute_pipelines",
+                "heaps",
+                "descriptor_heaps",
+                "fences",
+                "root_signatures",
+            ] {
+                for field in ["live", "peak", "created", "destroyed"] {
+                    assert!(
+                        summary["host_resources"][key][field].is_u64(),
+                        "missing host_resources.{key}.{field}"
+                    );
+                }
+            }
+            for byte_key in [
+                "live_buffer_bytes",
+                "peak_buffer_bytes",
+                "live_texture_estimated_bytes",
+                "peak_texture_estimated_bytes",
+                "live_heap_bytes",
+                "peak_heap_bytes",
+            ] {
+                assert!(
+                    summary["host_resources"][byte_key].is_u64(),
+                    "missing host_resources.{byte_key}"
+                );
+            }
+        } else {
+            assert!(summary["host_resources"].is_null());
+        }
+        for key in [
+            "strict_ok",
+            "approx_fallback_ok",
+            "bvh_stub_fallback_ok",
+            "approx_and_bvh_stub_ok",
+        ] {
+            assert!(
+                summary["fssm_shader_compilation"][key].is_u64(),
+                "missing fssm_shader_compilation.{key}"
+            );
         }
 
         let _ = std::fs::remove_dir_all(&tmp);
@@ -5276,6 +5465,50 @@ mod tests {
         ] {
             assert!(summary["gpu_milestones"][key].is_u64(), "missing {key}");
         }
+        assert!(summary["host_resources"].is_object());
+        for key in [
+            "command_lists",
+            "buffers",
+            "textures",
+            "texture_views",
+            "graphics_pipelines",
+            "compute_pipelines",
+            "heaps",
+            "descriptor_heaps",
+            "fences",
+            "root_signatures",
+        ] {
+            for field in ["live", "peak", "created", "destroyed"] {
+                assert!(
+                    summary["host_resources"][key][field].is_u64(),
+                    "missing host_resources.{key}.{field}"
+                );
+            }
+        }
+        for byte_key in [
+            "live_buffer_bytes",
+            "peak_buffer_bytes",
+            "live_texture_estimated_bytes",
+            "peak_texture_estimated_bytes",
+            "live_heap_bytes",
+            "peak_heap_bytes",
+        ] {
+            assert!(
+                summary["host_resources"][byte_key].is_u64(),
+                "missing host_resources.{byte_key}"
+            );
+        }
+        for key in [
+            "strict_ok",
+            "approx_fallback_ok",
+            "bvh_stub_fallback_ok",
+            "approx_and_bvh_stub_ok",
+        ] {
+            assert!(
+                summary["fssm_shader_compilation"][key].is_u64(),
+                "missing fssm_shader_compilation.{key}"
+            );
+        }
         assert!(!raw_json.contains(&tmp.to_string_lossy().to_string()));
         assert!(!raw_json.contains("0x0000"));
 
@@ -5481,5 +5714,458 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn host_resources_and_fssm_telemetry_guards_and_delta_conversion() {
+        use gantry_host_api::command::CommandListKind;
+        use gantry_host_api::resource::{BufferDesc, BufferUsage, MemoryClass, ResourceState};
+
+        // `fssm_summary_delta` computes exact deltas and saturates cleanly.
+        let before = nyxia_d3d12::FssmEmitCounters {
+            strict_ok: 10,
+            approx_fallback_ok: 5,
+            bvh_stub_fallback_ok: 2,
+            approx_and_bvh_stub_ok: 1,
+        };
+        let after = nyxia_d3d12::FssmEmitCounters {
+            strict_ok: 14,
+            approx_fallback_ok: 7,
+            bvh_stub_fallback_ok: 1,
+            approx_and_bvh_stub_ok: 4,
+        };
+        assert_eq!(
+            fssm_summary_delta(after, before),
+            FssmShaderCompilationSummary {
+                strict_ok: 4,
+                approx_fallback_ok: 2,
+                bvh_stub_fallback_ok: 0,
+                approx_and_bvh_stub_ok: 3,
+            }
+        );
+
+        // `HostResourcesSnapshotGuard` yields `None` in CPU-only mode.
+        let mut cpu_out = None;
+        {
+            let mut guard = HostResourcesSnapshotGuard {
+                host: None,
+                out: &mut cpu_out,
+                finalized: false,
+            };
+            assert_eq!(guard.finalize(), None);
+        }
+        assert_eq!(cpu_out, None);
+
+        // Populated mode captures live/peak/bytes even after `shutdown()`.
+        struct MiniHost {
+            adapter: gantry_host_api::device::AdapterInfo,
+            features: gantry_host_api::device::Features,
+            device_info: gantry_host_api::device::DeviceInfo,
+        }
+        impl HostGpu for MiniHost {
+            fn adapter_info(&self) -> &gantry_host_api::device::AdapterInfo {
+                &self.adapter
+            }
+            fn device_info(&self) -> gantry_host_api::device::DeviceInfo {
+                self.device_info
+            }
+            fn features(&self) -> &gantry_host_api::device::Features {
+                &self.features
+            }
+            fn create_buffer(
+                &self,
+                _desc: &BufferDesc,
+            ) -> gantry_host_api::GpuResult<gantry_host_api::BufferId> {
+                Ok(gantry_host_api::BufferId::new(1, 0))
+            }
+            fn destroy_buffer(&self, _buffer: gantry_host_api::BufferId) {}
+            fn buffer_desc(
+                &self,
+                _buffer: gantry_host_api::BufferId,
+            ) -> gantry_host_api::GpuResult<BufferDesc> {
+                Err(gantry_host_api::GpuError::InvalidHandle)
+            }
+            fn buffer_address(
+                &self,
+                _buffer: gantry_host_api::BufferId,
+            ) -> gantry_host_api::GpuResult<gantry_host_api::resource::GpuAddress> {
+                Ok(0x1000)
+            }
+            fn map_buffer(
+                &self,
+                _buffer: gantry_host_api::BufferId,
+                _offset: u64,
+                _size: u64,
+            ) -> gantry_host_api::GpuResult<gantry_host_api::MappedRange<'_>> {
+                Err(gantry_host_api::GpuError::Unsupported("unused"))
+            }
+            fn unmap_buffer(&self, _range: gantry_host_api::MappedRange<'_>) {}
+            fn create_texture(
+                &self,
+                _desc: &gantry_host_api::resource::TextureDesc,
+            ) -> gantry_host_api::GpuResult<gantry_host_api::TextureId> {
+                Err(gantry_host_api::GpuError::Unsupported("unused"))
+            }
+            fn destroy_texture(&self, _texture: gantry_host_api::TextureId) {}
+            fn texture_desc(
+                &self,
+                _texture: gantry_host_api::TextureId,
+            ) -> gantry_host_api::GpuResult<gantry_host_api::resource::TextureDesc> {
+                Err(gantry_host_api::GpuError::InvalidHandle)
+            }
+            fn create_texture_view(
+                &self,
+                _desc: &gantry_host_api::resource::TextureViewDesc,
+            ) -> gantry_host_api::GpuResult<gantry_host_api::TextureViewId> {
+                Err(gantry_host_api::GpuError::Unsupported("unused"))
+            }
+            fn destroy_texture_view(&self, _view: gantry_host_api::TextureViewId) {}
+            fn create_descriptor_heap(
+                &self,
+                _desc: &gantry_host_api::descriptor::DescriptorHeapDesc,
+            ) -> gantry_host_api::GpuResult<gantry_host_api::DescriptorHeapId> {
+                Err(gantry_host_api::GpuError::Unsupported("unused"))
+            }
+            fn destroy_descriptor_heap(&self, _heap: gantry_host_api::DescriptorHeapId) {}
+            fn write_descriptors(
+                &self,
+                _heap: gantry_host_api::DescriptorHeapId,
+                _first: u32,
+                _descriptors: &[gantry_host_api::descriptor::Descriptor],
+            ) -> gantry_host_api::GpuResult<()> {
+                Ok(())
+            }
+            fn copy_descriptors(
+                &self,
+                _copies: &[gantry_host_api::descriptor::DescriptorCopy],
+            ) -> gantry_host_api::GpuResult<()> {
+                Ok(())
+            }
+            fn descriptors_written(&self, _range: gantry_host_api::descriptor::DescriptorRange) {}
+            fn create_root_signature(
+                &self,
+                _desc: &gantry_host_api::pipeline::RootSignatureDesc<'_>,
+            ) -> gantry_host_api::GpuResult<gantry_host_api::RootSignatureId> {
+                Err(gantry_host_api::GpuError::Unsupported("unused"))
+            }
+            fn destroy_root_signature(&self, _signature: gantry_host_api::RootSignatureId) {}
+            fn create_graphics_pipeline(
+                &self,
+                _desc: &gantry_host_api::pipeline::GraphicsPipelineDesc<'_>,
+            ) -> gantry_host_api::GpuResult<gantry_host_api::GraphicsPipelineId> {
+                Err(gantry_host_api::GpuError::Unsupported("unused"))
+            }
+            fn destroy_graphics_pipeline(&self, _pipeline: gantry_host_api::GraphicsPipelineId) {}
+            fn create_compute_pipeline(
+                &self,
+                _desc: &gantry_host_api::pipeline::ComputePipelineDesc<'_>,
+            ) -> gantry_host_api::GpuResult<gantry_host_api::ComputePipelineId> {
+                Err(gantry_host_api::GpuError::Unsupported("unused"))
+            }
+            fn destroy_compute_pipeline(&self, _pipeline: gantry_host_api::ComputePipelineId) {}
+            fn create_command_list(
+                &self,
+                _kind: CommandListKind,
+            ) -> gantry_host_api::GpuResult<gantry_host_api::CommandListId> {
+                Ok(gantry_host_api::CommandListId::new(1, 0))
+            }
+            fn destroy_command_list(&self, _list: gantry_host_api::CommandListId) {}
+            fn begin_command_list(
+                &self,
+                _list: gantry_host_api::CommandListId,
+            ) -> gantry_host_api::GpuResult<()> {
+                Ok(())
+            }
+            fn end_command_list(
+                &self,
+                _list: gantry_host_api::CommandListId,
+            ) -> gantry_host_api::GpuResult<()> {
+                Ok(())
+            }
+            fn reset_command_list(
+                &self,
+                _list: gantry_host_api::CommandListId,
+            ) -> gantry_host_api::GpuResult<()> {
+                Ok(())
+            }
+            fn barriers(
+                &self,
+                _list: gantry_host_api::CommandListId,
+                _barriers: &[gantry_host_api::command::Barrier],
+            ) -> gantry_host_api::GpuResult<()> {
+                Ok(())
+            }
+            fn copy_buffer(
+                &self,
+                _list: gantry_host_api::CommandListId,
+                _copy: &gantry_host_api::command::BufferCopy,
+            ) -> gantry_host_api::GpuResult<()> {
+                Ok(())
+            }
+            fn copy_texture(
+                &self,
+                _list: gantry_host_api::CommandListId,
+                _copy: &gantry_host_api::command::TextureCopy,
+            ) -> gantry_host_api::GpuResult<()> {
+                Ok(())
+            }
+            fn copy_buffer_to_texture(
+                &self,
+                _list: gantry_host_api::CommandListId,
+                _copy: &gantry_host_api::command::BufferTextureCopy,
+            ) -> gantry_host_api::GpuResult<()> {
+                Ok(())
+            }
+            fn copy_texture_to_buffer(
+                &self,
+                _list: gantry_host_api::CommandListId,
+                _copy: &gantry_host_api::command::BufferTextureCopy,
+            ) -> gantry_host_api::GpuResult<()> {
+                Ok(())
+            }
+            fn clear_render_target(
+                &self,
+                _list: gantry_host_api::CommandListId,
+                _view: gantry_host_api::TextureViewId,
+                _color: [f32; 4],
+            ) -> gantry_host_api::GpuResult<()> {
+                Ok(())
+            }
+            fn clear_depth_stencil(
+                &self,
+                _list: gantry_host_api::CommandListId,
+                _view: gantry_host_api::TextureViewId,
+                _depth: f32,
+                _stencil: u8,
+            ) -> gantry_host_api::GpuResult<()> {
+                Ok(())
+            }
+            fn begin_render_pass(
+                &self,
+                _list: gantry_host_api::CommandListId,
+                _desc: &gantry_host_api::command::RenderPassDesc<'_>,
+            ) -> gantry_host_api::GpuResult<()> {
+                Ok(())
+            }
+            fn end_render_pass(
+                &self,
+                _list: gantry_host_api::CommandListId,
+            ) -> gantry_host_api::GpuResult<()> {
+                Ok(())
+            }
+            fn set_viewports(
+                &self,
+                _list: gantry_host_api::CommandListId,
+                _viewports: &[gantry_host_api::command::Viewport],
+            ) -> gantry_host_api::GpuResult<()> {
+                Ok(())
+            }
+            fn set_scissors(
+                &self,
+                _list: gantry_host_api::CommandListId,
+                _scissors: &[gantry_host_api::command::ScissorRect],
+            ) -> gantry_host_api::GpuResult<()> {
+                Ok(())
+            }
+            fn bind_graphics_pipeline(
+                &self,
+                _list: gantry_host_api::CommandListId,
+                _pipeline: gantry_host_api::GraphicsPipelineId,
+            ) -> gantry_host_api::GpuResult<()> {
+                Ok(())
+            }
+            fn bind_compute_pipeline(
+                &self,
+                _list: gantry_host_api::CommandListId,
+                _pipeline: gantry_host_api::ComputePipelineId,
+            ) -> gantry_host_api::GpuResult<()> {
+                Ok(())
+            }
+            fn set_root_constants(
+                &self,
+                _list: gantry_host_api::CommandListId,
+                _constants: gantry_host_api::command::RootConstants<'_>,
+            ) -> gantry_host_api::GpuResult<()> {
+                Ok(())
+            }
+            fn set_root_descriptor(
+                &self,
+                _list: gantry_host_api::CommandListId,
+                _descriptor: gantry_host_api::command::RootDescriptor,
+            ) -> gantry_host_api::GpuResult<()> {
+                Ok(())
+            }
+            fn set_descriptor_table(
+                &self,
+                _list: gantry_host_api::CommandListId,
+                _table: gantry_host_api::command::DescriptorTable<'_>,
+            ) -> gantry_host_api::GpuResult<()> {
+                Ok(())
+            }
+            fn set_vertex_buffers(
+                &self,
+                _list: gantry_host_api::CommandListId,
+                _first_slot: u32,
+                _views: &[gantry_host_api::command::VertexBufferView],
+            ) -> gantry_host_api::GpuResult<()> {
+                Ok(())
+            }
+            fn set_index_buffer(
+                &self,
+                _list: gantry_host_api::CommandListId,
+                _view: gantry_host_api::command::IndexBufferView,
+            ) -> gantry_host_api::GpuResult<()> {
+                Ok(())
+            }
+            fn draw(
+                &self,
+                _list: gantry_host_api::CommandListId,
+                _args: gantry_host_api::command::DrawArgs,
+            ) -> gantry_host_api::GpuResult<()> {
+                Ok(())
+            }
+            fn draw_indexed(
+                &self,
+                _list: gantry_host_api::CommandListId,
+                _args: gantry_host_api::command::DrawIndexedArgs,
+            ) -> gantry_host_api::GpuResult<()> {
+                Ok(())
+            }
+            fn dispatch(
+                &self,
+                _list: gantry_host_api::CommandListId,
+                _args: gantry_host_api::command::DispatchArgs,
+            ) -> gantry_host_api::GpuResult<()> {
+                Ok(())
+            }
+            fn create_fence(
+                &self,
+                _initial_value: u64,
+            ) -> gantry_host_api::GpuResult<gantry_host_api::FenceId> {
+                Err(gantry_host_api::GpuError::Unsupported("unused"))
+            }
+            fn destroy_fence(&self, _fence: gantry_host_api::FenceId) {}
+            fn fence_value(
+                &self,
+                _fence: gantry_host_api::FenceId,
+            ) -> gantry_host_api::GpuResult<u64> {
+                Ok(0)
+            }
+            fn submit(
+                &self,
+                _desc: &gantry_host_api::command::SubmitDesc<'_>,
+            ) -> gantry_host_api::GpuResult<()> {
+                Ok(())
+            }
+            fn wait_fence(
+                &self,
+                _fence: gantry_host_api::FenceId,
+                _value: u64,
+                _timeout_ns: Option<u64>,
+            ) -> gantry_host_api::GpuResult<()> {
+                Ok(())
+            }
+            fn wait_idle(&self) -> gantry_host_api::GpuResult<()> {
+                Ok(())
+            }
+            fn create_swapchain(
+                &self,
+                _desc: &gantry_host_api::swapchain::SwapchainDesc,
+            ) -> gantry_host_api::GpuResult<gantry_host_api::SwapchainId> {
+                Err(gantry_host_api::GpuError::Unsupported("unused"))
+            }
+            fn destroy_swapchain(&self, _swapchain: gantry_host_api::SwapchainId) {}
+            fn swapchain_info(
+                &self,
+                _swapchain: gantry_host_api::SwapchainId,
+            ) -> gantry_host_api::GpuResult<gantry_host_api::swapchain::SwapchainInfo> {
+                Err(gantry_host_api::GpuError::InvalidHandle)
+            }
+            fn acquire_next_image(
+                &self,
+                _swapchain: gantry_host_api::SwapchainId,
+                _timeout_ns: Option<u64>,
+            ) -> gantry_host_api::GpuResult<gantry_host_api::swapchain::AcquiredImage> {
+                Err(gantry_host_api::GpuError::InvalidHandle)
+            }
+            fn present(
+                &self,
+                _swapchain: gantry_host_api::SwapchainId,
+                _image: gantry_host_api::swapchain::AcquiredImage,
+            ) -> gantry_host_api::GpuResult<gantry_host_api::swapchain::PresentResult> {
+                Ok(gantry_host_api::swapchain::PresentResult {
+                    out_of_date: false,
+                    suboptimal: false,
+                })
+            }
+            fn resize_swapchain(
+                &self,
+                _swapchain: gantry_host_api::SwapchainId,
+                _width: u32,
+                _height: u32,
+            ) -> gantry_host_api::GpuResult<gantry_host_api::swapchain::SwapchainInfo> {
+                Err(gantry_host_api::GpuError::InvalidHandle)
+            }
+        }
+        let session = Arc::new(SessionHostGpu::new(Arc::new(MiniHost {
+            adapter: gantry_host_api::device::AdapterInfo::new(
+                "Telemetry Test Adapter",
+                0x1002,
+                0x73DF,
+                gantry_host_api::device::Api::Vulkan,
+            ),
+            features: gantry_host_api::device::Features::default(),
+            device_info: gantry_host_api::device::DeviceInfo {
+                api_version: (1, 3),
+                driver_version: (1, 0),
+                unified_memory: false,
+                memory_budget: 1024 * 1024,
+            },
+        })));
+        let buf = session
+            .create_buffer(&BufferDesc {
+                size: 4096,
+                usage: BufferUsage::default(),
+                memory: MemoryClass::Device,
+                initial_state: ResourceState::Common,
+            })
+            .unwrap();
+        let cl = session
+            .create_command_list(CommandListKind::Graphics)
+            .unwrap();
+        session.destroy_buffer(buf);
+        session.shutdown();
+        let _ = cl;
+
+        let mut gpu_out = None;
+        {
+            let mut guard = HostResourcesSnapshotGuard {
+                host: Some(session),
+                out: &mut gpu_out,
+                finalized: false,
+            };
+            let _ = guard.finalize();
+        }
+        let summary = gpu_out.expect("host_resources populated");
+        assert_eq!(
+            summary.buffers,
+            ResourceCounterSummary {
+                live: 0,
+                peak: 1,
+                created: 1,
+                destroyed: 1,
+            }
+        );
+        assert_eq!(summary.live_buffer_bytes, 0);
+        assert_eq!(summary.peak_buffer_bytes, 4096);
+        assert_eq!(
+            summary.command_lists,
+            ResourceCounterSummary {
+                live: 1,
+                peak: 1,
+                created: 1,
+                destroyed: 0,
+            }
+        );
     }
 }

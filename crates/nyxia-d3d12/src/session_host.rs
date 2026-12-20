@@ -6,7 +6,9 @@
 //! (`vkDestroyDevice`) on every exit path — even if guest code leaks D3D12 COM
 //! objects that hold `Arc<SessionHostGpu>` references.
 
+use std::collections::HashSet;
 use std::collections::hash_map::{Entry, HashMap};
+use std::hash::Hash;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -53,6 +55,179 @@ struct ActiveMapping {
     inner_token: HostToken,
 }
 
+/// Live, peak, and cumulative lifecycle counters for a single host resource kind.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ResourceCounterSnapshot {
+    /// Currently live handles tracked by [`SessionHostGpu`].
+    pub live: u64,
+    /// High-water mark of simultaneously live handles.
+    pub peak: u64,
+    /// Cumulative successful creations tracked.
+    pub created: u64,
+    /// Cumulative destructions of tracked live handles.
+    pub destroyed: u64,
+}
+
+/// Snapshot of live, peak, and cumulative [`HostGpu`] resource counts and byte estimates
+/// tracked by [`SessionHostGpu`].
+///
+/// Byte totals:
+/// - `live_buffer_bytes` / `peak_buffer_bytes` sum `BufferDesc::size` for committed,
+///   imported, and reserved buffers; placed buffers record `0` dedicated bytes because
+///   their backing memory is already accounted for in `live_heap_bytes` / `peak_heap_bytes`.
+/// - `live_texture_estimated_bytes` / `peak_texture_estimated_bytes` sum estimated
+///   mip-chain bytes (including array layers, sample count, and 4x4 BC block sizing) for
+///   committed and reserved textures; placed textures record `0` dedicated bytes.
+/// - `live_heap_bytes` / `peak_heap_bytes` sum `MemoryHeapDesc::size` for explicit heaps.
+///
+/// Remains readable after [`SessionHostGpu::shutdown`] or [`SessionHostGpu::shutdown_quiesce`]
+/// so exit summaries can report the final pre-teardown live and peak counts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SessionHostResourceStats {
+    /// Tracked buffers (committed, imported, reserved, and placed).
+    pub buffers: ResourceCounterSnapshot,
+    /// Live dedicated/virtual buffer bytes (excluding placed buffers).
+    pub live_buffer_bytes: u64,
+    /// Peak dedicated/virtual buffer bytes (excluding placed buffers).
+    pub peak_buffer_bytes: u64,
+    /// Tracked textures (committed, reserved, and placed).
+    pub textures: ResourceCounterSnapshot,
+    /// Live estimated mip-chain texture bytes (excluding placed textures).
+    pub live_texture_estimated_bytes: u64,
+    /// Peak estimated mip-chain texture bytes (excluding placed textures).
+    pub peak_texture_estimated_bytes: u64,
+    /// Tracked texture views.
+    pub texture_views: ResourceCounterSnapshot,
+    /// Tracked command lists.
+    pub command_lists: ResourceCounterSnapshot,
+    /// Tracked graphics and mesh pipelines.
+    pub graphics_pipelines: ResourceCounterSnapshot,
+    /// Tracked compute pipelines.
+    pub compute_pipelines: ResourceCounterSnapshot,
+    /// Tracked explicit memory heaps.
+    pub heaps: ResourceCounterSnapshot,
+    /// Live explicit memory heap bytes.
+    pub live_heap_bytes: u64,
+    /// Peak explicit memory heap bytes.
+    pub peak_heap_bytes: u64,
+    /// Tracked descriptor heaps.
+    pub descriptor_heaps: ResourceCounterSnapshot,
+    /// Tracked fences.
+    pub fences: ResourceCounterSnapshot,
+    /// Tracked root signatures.
+    pub root_signatures: ResourceCounterSnapshot,
+}
+
+#[derive(Default)]
+struct ResourceTracker {
+    buffers: HashMap<BufferId, u64>,
+    textures: HashMap<TextureId, u64>,
+    texture_views: HashSet<TextureViewId>,
+    command_lists: HashSet<CommandListId>,
+    graphics_pipelines: HashSet<GraphicsPipelineId>,
+    compute_pipelines: HashSet<ComputePipelineId>,
+    heaps: HashMap<HeapId, u64>,
+    descriptor_heaps: HashSet<DescriptorHeapId>,
+    fences: HashSet<FenceId>,
+    root_signatures: HashSet<RootSignatureId>,
+    stats: SessionHostResourceStats,
+}
+
+impl ResourceTracker {
+    fn insert_sized<K: Copy + Eq + Hash>(
+        map: &mut HashMap<K, u64>,
+        counter: &mut ResourceCounterSnapshot,
+        live_bytes: &mut u64,
+        peak_bytes: &mut u64,
+        id: K,
+        bytes: u64,
+    ) {
+        if let Some(prev_bytes) = map.insert(id, bytes) {
+            *live_bytes = live_bytes.saturating_sub(prev_bytes).saturating_add(bytes);
+        } else {
+            counter.created = counter.created.saturating_add(1);
+            *live_bytes = live_bytes.saturating_add(bytes);
+        }
+        counter.live = map.len() as u64;
+        if counter.live > counter.peak {
+            counter.peak = counter.live;
+        }
+        if *live_bytes > *peak_bytes {
+            *peak_bytes = *live_bytes;
+        }
+    }
+
+    fn remove_sized<K: Copy + Eq + Hash>(
+        map: &mut HashMap<K, u64>,
+        counter: &mut ResourceCounterSnapshot,
+        live_bytes: &mut u64,
+        id: K,
+    ) {
+        if let Some(prev_bytes) = map.remove(&id) {
+            counter.destroyed = counter.destroyed.saturating_add(1);
+            *live_bytes = live_bytes.saturating_sub(prev_bytes);
+            counter.live = map.len() as u64;
+        }
+    }
+
+    fn insert_handle<K: Copy + Eq + Hash>(
+        set: &mut HashSet<K>,
+        counter: &mut ResourceCounterSnapshot,
+        id: K,
+    ) {
+        if set.insert(id) {
+            counter.created = counter.created.saturating_add(1);
+            counter.live = set.len() as u64;
+            if counter.live > counter.peak {
+                counter.peak = counter.live;
+            }
+        }
+    }
+
+    fn remove_handle<K: Copy + Eq + Hash>(
+        set: &mut HashSet<K>,
+        counter: &mut ResourceCounterSnapshot,
+        id: K,
+    ) {
+        if set.remove(&id) {
+            counter.destroyed = counter.destroyed.saturating_add(1);
+            counter.live = set.len() as u64;
+        }
+    }
+}
+
+fn estimate_texture_bytes(desc: &TextureDesc) -> u64 {
+    let Some(block_bytes) = desc.format.block_bytes() else {
+        return 0;
+    };
+    let block_bytes = u64::from(block_bytes);
+    let mips = desc.mip_levels.clamp(1, 32);
+    let layers = u64::from(desc.array_layers.max(1));
+    let samples = u64::from(desc.sample_count.max(1));
+    let is_bc = desc.format.is_block_compressed();
+    let mut per_layer_bytes = 0u64;
+    for mip in 0..mips {
+        let (w, h, d) = desc.mip_extent(mip);
+        let mip_bytes = if is_bc {
+            let bw = u64::from(w.div_ceil(4));
+            let bh = u64::from(h.div_ceil(4));
+            let bd = u64::from(d.max(1));
+            bw.saturating_mul(bh)
+                .saturating_mul(bd)
+                .saturating_mul(block_bytes)
+        } else {
+            u64::from(w.max(1))
+                .saturating_mul(u64::from(h.max(1)))
+                .saturating_mul(u64::from(d.max(1)))
+                .saturating_mul(block_bytes)
+        };
+        per_layer_bytes = per_layer_bytes.saturating_add(mip_bytes);
+    }
+    per_layer_bytes
+        .saturating_mul(layers)
+        .saturating_mul(samples)
+}
+
 /// Revocable wrapper around an `Arc<dyn HostGpu>`.
 ///
 /// While active, every [`HostGpu`] method forwards directly to the inner host
@@ -64,6 +239,8 @@ struct ActiveMapping {
 /// - `host_memory_import_alignment` returns `None`;
 /// - `destroy_*` and `descriptors_written` become no-ops;
 /// - every `GpuResult<T>` method returns `Err(GpuError::DeviceLost)`;
+/// - [`resource_stats`](Self::resource_stats) continues returning the final
+///   live, peak, and cumulative handle counters and byte estimates;
 /// - any previously returned [`MappedRange`] keeps its inner `Arc<dyn HostGpu>`
 ///   alive until `unmap_buffer` completes, preventing use-after-free across a
 ///   concurrent shutdown.
@@ -75,6 +252,7 @@ pub struct SessionHostGpu {
     cached_device_info: DeviceInfo,
     session_token: HostToken,
     active_mappings: Mutex<HashMap<MappingKey, ActiveMapping>>,
+    resources: Mutex<ResourceTracker>,
 }
 
 impl SessionHostGpu {
@@ -94,7 +272,29 @@ impl SessionHostGpu {
             cached_device_info,
             session_token,
             active_mappings: Mutex::new(HashMap::new()),
+            resources: Mutex::new(ResourceTracker::default()),
         }
+    }
+
+    /// Return a snapshot of live, peak, and cumulative host resource counters
+    /// and byte estimates tracked by this session.
+    ///
+    /// Remains readable after [`shutdown`](Self::shutdown) or
+    /// [`shutdown_quiesce`](Self::shutdown_quiesce).
+    #[must_use]
+    pub fn resource_stats(&self) -> SessionHostResourceStats {
+        self.resources
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .stats
+    }
+
+    fn track_resources<F>(&self, f: F)
+    where
+        F: FnOnce(&mut ResourceTracker),
+    {
+        let mut tracker = self.resources.lock().unwrap_or_else(|e| e.into_inner());
+        f(&mut tracker);
     }
 
     /// Returns `true` after [`shutdown`](Self::shutdown) or
@@ -181,12 +381,31 @@ impl HostGpu for SessionHostGpu {
     // ── buffers ─────────────────────────────────────────────────────────────
 
     fn create_buffer(&self, desc: &BufferDesc) -> GpuResult<BufferId> {
-        self.require_inner()?.create_buffer(desc)
+        let id = self.require_inner()?.create_buffer(desc)?;
+        self.track_resources(|t| {
+            ResourceTracker::insert_sized(
+                &mut t.buffers,
+                &mut t.stats.buffers,
+                &mut t.stats.live_buffer_bytes,
+                &mut t.stats.peak_buffer_bytes,
+                id,
+                desc.size,
+            );
+        });
+        Ok(id)
     }
 
     fn destroy_buffer(&self, buffer: BufferId) {
         if let Some(inner) = self.inner_arc() {
             inner.destroy_buffer(buffer);
+            self.track_resources(|t| {
+                ResourceTracker::remove_sized(
+                    &mut t.buffers,
+                    &mut t.stats.buffers,
+                    &mut t.stats.live_buffer_bytes,
+                    buffer,
+                );
+            });
         }
     }
 
@@ -282,12 +501,32 @@ impl HostGpu for SessionHostGpu {
     // ── textures and views ───────────────────────────────────────────────────
 
     fn create_texture(&self, desc: &TextureDesc) -> GpuResult<TextureId> {
-        self.require_inner()?.create_texture(desc)
+        let id = self.require_inner()?.create_texture(desc)?;
+        let estimated_bytes = estimate_texture_bytes(desc);
+        self.track_resources(|t| {
+            ResourceTracker::insert_sized(
+                &mut t.textures,
+                &mut t.stats.textures,
+                &mut t.stats.live_texture_estimated_bytes,
+                &mut t.stats.peak_texture_estimated_bytes,
+                id,
+                estimated_bytes,
+            );
+        });
+        Ok(id)
     }
 
     fn destroy_texture(&self, texture: TextureId) {
         if let Some(inner) = self.inner_arc() {
             inner.destroy_texture(texture);
+            self.track_resources(|t| {
+                ResourceTracker::remove_sized(
+                    &mut t.textures,
+                    &mut t.stats.textures,
+                    &mut t.stats.live_texture_estimated_bytes,
+                    texture,
+                );
+            });
         }
     }
 
@@ -296,24 +535,50 @@ impl HostGpu for SessionHostGpu {
     }
 
     fn create_texture_view(&self, desc: &TextureViewDesc) -> GpuResult<TextureViewId> {
-        self.require_inner()?.create_texture_view(desc)
+        let id = self.require_inner()?.create_texture_view(desc)?;
+        self.track_resources(|t| {
+            ResourceTracker::insert_handle(&mut t.texture_views, &mut t.stats.texture_views, id);
+        });
+        Ok(id)
     }
 
     fn destroy_texture_view(&self, view: TextureViewId) {
         if let Some(inner) = self.inner_arc() {
             inner.destroy_texture_view(view);
+            self.track_resources(|t| {
+                ResourceTracker::remove_handle(
+                    &mut t.texture_views,
+                    &mut t.stats.texture_views,
+                    view,
+                );
+            });
         }
     }
 
     // ── descriptors ──────────────────────────────────────────────────────────
 
     fn create_descriptor_heap(&self, desc: &DescriptorHeapDesc) -> GpuResult<DescriptorHeapId> {
-        self.require_inner()?.create_descriptor_heap(desc)
+        let id = self.require_inner()?.create_descriptor_heap(desc)?;
+        self.track_resources(|t| {
+            ResourceTracker::insert_handle(
+                &mut t.descriptor_heaps,
+                &mut t.stats.descriptor_heaps,
+                id,
+            );
+        });
+        Ok(id)
     }
 
     fn destroy_descriptor_heap(&self, heap: DescriptorHeapId) {
         if let Some(inner) = self.inner_arc() {
             inner.destroy_descriptor_heap(heap);
+            self.track_resources(|t| {
+                ResourceTracker::remove_handle(
+                    &mut t.descriptor_heaps,
+                    &mut t.stats.descriptor_heaps,
+                    heap,
+                );
+            });
         }
     }
 
@@ -340,12 +605,27 @@ impl HostGpu for SessionHostGpu {
     // ── pipelines ────────────────────────────────────────────────────────────
 
     fn create_root_signature(&self, desc: &RootSignatureDesc<'_>) -> GpuResult<RootSignatureId> {
-        self.require_inner()?.create_root_signature(desc)
+        let id = self.require_inner()?.create_root_signature(desc)?;
+        self.track_resources(|t| {
+            ResourceTracker::insert_handle(
+                &mut t.root_signatures,
+                &mut t.stats.root_signatures,
+                id,
+            );
+        });
+        Ok(id)
     }
 
     fn destroy_root_signature(&self, signature: RootSignatureId) {
         if let Some(inner) = self.inner_arc() {
             inner.destroy_root_signature(signature);
+            self.track_resources(|t| {
+                ResourceTracker::remove_handle(
+                    &mut t.root_signatures,
+                    &mut t.stats.root_signatures,
+                    signature,
+                );
+            });
         }
     }
 
@@ -353,12 +633,27 @@ impl HostGpu for SessionHostGpu {
         &self,
         desc: &GraphicsPipelineDesc<'_>,
     ) -> GpuResult<GraphicsPipelineId> {
-        self.require_inner()?.create_graphics_pipeline(desc)
+        let id = self.require_inner()?.create_graphics_pipeline(desc)?;
+        self.track_resources(|t| {
+            ResourceTracker::insert_handle(
+                &mut t.graphics_pipelines,
+                &mut t.stats.graphics_pipelines,
+                id,
+            );
+        });
+        Ok(id)
     }
 
     fn destroy_graphics_pipeline(&self, pipeline: GraphicsPipelineId) {
         if let Some(inner) = self.inner_arc() {
             inner.destroy_graphics_pipeline(pipeline);
+            self.track_resources(|t| {
+                ResourceTracker::remove_handle(
+                    &mut t.graphics_pipelines,
+                    &mut t.stats.graphics_pipelines,
+                    pipeline,
+                );
+            });
         }
     }
 
@@ -366,24 +661,50 @@ impl HostGpu for SessionHostGpu {
         &self,
         desc: &ComputePipelineDesc<'_>,
     ) -> GpuResult<ComputePipelineId> {
-        self.require_inner()?.create_compute_pipeline(desc)
+        let id = self.require_inner()?.create_compute_pipeline(desc)?;
+        self.track_resources(|t| {
+            ResourceTracker::insert_handle(
+                &mut t.compute_pipelines,
+                &mut t.stats.compute_pipelines,
+                id,
+            );
+        });
+        Ok(id)
     }
 
     fn destroy_compute_pipeline(&self, pipeline: ComputePipelineId) {
         if let Some(inner) = self.inner_arc() {
             inner.destroy_compute_pipeline(pipeline);
+            self.track_resources(|t| {
+                ResourceTracker::remove_handle(
+                    &mut t.compute_pipelines,
+                    &mut t.stats.compute_pipelines,
+                    pipeline,
+                );
+            });
         }
     }
 
     // ── command lists ────────────────────────────────────────────────────────
 
     fn create_command_list(&self, kind: CommandListKind) -> GpuResult<CommandListId> {
-        self.require_inner()?.create_command_list(kind)
+        let id = self.require_inner()?.create_command_list(kind)?;
+        self.track_resources(|t| {
+            ResourceTracker::insert_handle(&mut t.command_lists, &mut t.stats.command_lists, id);
+        });
+        Ok(id)
     }
 
     fn destroy_command_list(&self, list: CommandListId) {
         if let Some(inner) = self.inner_arc() {
             inner.destroy_command_list(list);
+            self.track_resources(|t| {
+                ResourceTracker::remove_handle(
+                    &mut t.command_lists,
+                    &mut t.stats.command_lists,
+                    list,
+                );
+            });
         }
     }
 
@@ -532,12 +853,19 @@ impl HostGpu for SessionHostGpu {
     // ── fences and submission ────────────────────────────────────────────────
 
     fn create_fence(&self, initial_value: u64) -> GpuResult<FenceId> {
-        self.require_inner()?.create_fence(initial_value)
+        let id = self.require_inner()?.create_fence(initial_value)?;
+        self.track_resources(|t| {
+            ResourceTracker::insert_handle(&mut t.fences, &mut t.stats.fences, id);
+        });
+        Ok(id)
     }
 
     fn destroy_fence(&self, fence: FenceId) {
         if let Some(inner) = self.inner_arc() {
             inner.destroy_fence(fence);
+            self.track_resources(|t| {
+                ResourceTracker::remove_handle(&mut t.fences, &mut t.stats.fences, fence);
+            });
         }
     }
 
@@ -651,7 +979,15 @@ impl HostGpu for SessionHostGpu {
     // ── mesh shaders (RFC 0009 / RFC 0014) ───────────────────────────────────
 
     fn create_mesh_pipeline(&self, desc: &MeshPipelineDesc<'_>) -> GpuResult<GraphicsPipelineId> {
-        self.require_inner()?.create_mesh_pipeline(desc)
+        let id = self.require_inner()?.create_mesh_pipeline(desc)?;
+        self.track_resources(|t| {
+            ResourceTracker::insert_handle(
+                &mut t.graphics_pipelines,
+                &mut t.stats.graphics_pipelines,
+                id,
+            );
+        });
+        Ok(id)
     }
 
     fn draw_mesh_tasks(&self, list: CommandListId, args: DispatchArgs) -> GpuResult<()> {
@@ -662,7 +998,15 @@ impl HostGpu for SessionHostGpu {
         &self,
         desc: &MeshPipelineDescEx<'_>,
     ) -> GpuResult<GraphicsPipelineId> {
-        self.require_inner()?.create_mesh_pipeline_ex(desc)
+        let id = self.require_inner()?.create_mesh_pipeline_ex(desc)?;
+        self.track_resources(|t| {
+            ResourceTracker::insert_handle(
+                &mut t.graphics_pipelines,
+                &mut t.stats.graphics_pipelines,
+                id,
+            );
+        });
+        Ok(id)
     }
 
     fn draw_mesh_tasks_indirect(&self, list: CommandListId, args: IndirectArgs) -> GpuResult<()> {
@@ -672,11 +1016,34 @@ impl HostGpu for SessionHostGpu {
     // ── sparse resources (RFC 0009) ──────────────────────────────────────────
 
     fn create_reserved_buffer(&self, desc: &BufferDesc) -> GpuResult<BufferId> {
-        self.require_inner()?.create_reserved_buffer(desc)
+        let id = self.require_inner()?.create_reserved_buffer(desc)?;
+        self.track_resources(|t| {
+            ResourceTracker::insert_sized(
+                &mut t.buffers,
+                &mut t.stats.buffers,
+                &mut t.stats.live_buffer_bytes,
+                &mut t.stats.peak_buffer_bytes,
+                id,
+                desc.size,
+            );
+        });
+        Ok(id)
     }
 
     fn create_reserved_texture(&self, desc: &TextureDesc) -> GpuResult<TextureId> {
-        self.require_inner()?.create_reserved_texture(desc)
+        let id = self.require_inner()?.create_reserved_texture(desc)?;
+        let estimated_bytes = estimate_texture_bytes(desc);
+        self.track_resources(|t| {
+            ResourceTracker::insert_sized(
+                &mut t.textures,
+                &mut t.stats.textures,
+                &mut t.stats.live_texture_estimated_bytes,
+                &mut t.stats.peak_texture_estimated_bytes,
+                id,
+                estimated_bytes,
+            );
+        });
+        Ok(id)
     }
 
     fn create_tile_pool(&self, desc: &TilePoolDesc) -> GpuResult<TilePoolId> {
@@ -734,7 +1101,15 @@ impl HostGpu for SessionHostGpu {
         &self,
         desc: &RootSignatureDescEx<'_>,
     ) -> GpuResult<RootSignatureId> {
-        self.require_inner()?.create_root_signature_ex(desc)
+        let id = self.require_inner()?.create_root_signature_ex(desc)?;
+        self.track_resources(|t| {
+            ResourceTracker::insert_handle(
+                &mut t.root_signatures,
+                &mut t.stats.root_signatures,
+                id,
+            );
+        });
+        Ok(id)
     }
 
     // ── descriptor heap roots (RFC 0013) ─────────────────────────────────────
@@ -771,7 +1146,15 @@ impl HostGpu for SessionHostGpu {
         &self,
         desc: &GraphicsPipelineDescEx<'_>,
     ) -> GpuResult<GraphicsPipelineId> {
-        self.require_inner()?.create_graphics_pipeline_ex(desc)
+        let id = self.require_inner()?.create_graphics_pipeline_ex(desc)?;
+        self.track_resources(|t| {
+            ResourceTracker::insert_handle(
+                &mut t.graphics_pipelines,
+                &mut t.stats.graphics_pipelines,
+                id,
+            );
+        });
+        Ok(id)
     }
 
     // ── blend factor, sparse render targets, multi/counted indirect dispatch ──
@@ -802,7 +1185,18 @@ impl HostGpu for SessionHostGpu {
     unsafe fn import_host_buffer(&self, desc: &BufferDesc, host_ptr: usize) -> GpuResult<BufferId> {
         let inner = self.require_inner()?;
         // SAFETY: caller upholds `HostGpu::import_host_buffer` preconditions.
-        unsafe { inner.import_host_buffer(desc, host_ptr) }
+        let id = unsafe { inner.import_host_buffer(desc, host_ptr)? };
+        self.track_resources(|t| {
+            ResourceTracker::insert_sized(
+                &mut t.buffers,
+                &mut t.stats.buffers,
+                &mut t.stats.live_buffer_bytes,
+                &mut t.stats.peak_buffer_bytes,
+                id,
+                desc.size,
+            );
+        });
+        Ok(id)
     }
 
     // ── placed resources & aliased heaps (RFC 0021) ──────────────────────────
@@ -816,12 +1210,31 @@ impl HostGpu for SessionHostGpu {
     }
 
     fn create_heap(&self, desc: &MemoryHeapDesc) -> GpuResult<HeapId> {
-        self.require_inner()?.create_heap(desc)
+        let id = self.require_inner()?.create_heap(desc)?;
+        self.track_resources(|t| {
+            ResourceTracker::insert_sized(
+                &mut t.heaps,
+                &mut t.stats.heaps,
+                &mut t.stats.live_heap_bytes,
+                &mut t.stats.peak_heap_bytes,
+                id,
+                desc.size,
+            );
+        });
+        Ok(id)
     }
 
     fn destroy_heap(&self, heap: HeapId) {
         if let Some(inner) = self.inner_arc() {
             inner.destroy_heap(heap);
+            self.track_resources(|t| {
+                ResourceTracker::remove_sized(
+                    &mut t.heaps,
+                    &mut t.stats.heaps,
+                    &mut t.stats.live_heap_bytes,
+                    heap,
+                );
+            });
         }
     }
 
@@ -831,8 +1244,21 @@ impl HostGpu for SessionHostGpu {
         offset: u64,
         desc: &BufferDesc,
     ) -> GpuResult<BufferId> {
-        self.require_inner()?
-            .create_placed_buffer(heap, offset, desc)
+        let id = self
+            .require_inner()?
+            .create_placed_buffer(heap, offset, desc)?;
+        // Placed buffers share backing memory with `heap` (already counted in `live_heap_bytes`).
+        self.track_resources(|t| {
+            ResourceTracker::insert_sized(
+                &mut t.buffers,
+                &mut t.stats.buffers,
+                &mut t.stats.live_buffer_bytes,
+                &mut t.stats.peak_buffer_bytes,
+                id,
+                0,
+            );
+        });
+        Ok(id)
     }
 
     fn create_placed_texture(
@@ -841,8 +1267,21 @@ impl HostGpu for SessionHostGpu {
         offset: u64,
         desc: &TextureDesc,
     ) -> GpuResult<TextureId> {
-        self.require_inner()?
-            .create_placed_texture(heap, offset, desc)
+        let id = self
+            .require_inner()?
+            .create_placed_texture(heap, offset, desc)?;
+        // Placed textures share backing memory with `heap` (already counted in `live_heap_bytes`).
+        self.track_resources(|t| {
+            ResourceTracker::insert_sized(
+                &mut t.textures,
+                &mut t.stats.textures,
+                &mut t.stats.live_texture_estimated_bytes,
+                &mut t.stats.peak_texture_estimated_bytes,
+                id,
+                0,
+            );
+        });
+        Ok(id)
     }
 
     // ── transfer clears and resolve ──────────────────────────────────────────
@@ -1598,5 +2037,783 @@ mod tests {
         assert_eq!(session.active_mapping_count(), 0);
         assert_eq!(unmap_calls.load(Ordering::Relaxed), 2);
         assert!(dropped.load(Ordering::Acquire));
+    }
+
+    struct TrackingMockHost {
+        adapter: AdapterInfo,
+        features: Features,
+        device_info: DeviceInfo,
+        next_id: std::sync::atomic::AtomicU32,
+        fail_creates: AtomicBool,
+        reuse_id: std::sync::atomic::AtomicU32,
+    }
+
+    impl TrackingMockHost {
+        fn new() -> Self {
+            Self {
+                adapter: AdapterInfo::new("Tracking Test Adapter", 0x1002, 0x73DF, Api::Vulkan),
+                features: Features::default(),
+                device_info: DeviceInfo {
+                    api_version: (1, 3),
+                    driver_version: (1, 0),
+                    unified_memory: false,
+                    memory_budget: 64 * 1024 * 1024,
+                },
+                next_id: std::sync::atomic::AtomicU32::new(1),
+                fail_creates: AtomicBool::new(false),
+                reuse_id: std::sync::atomic::AtomicU32::new(0),
+            }
+        }
+
+        fn alloc_id(&self) -> GpuResult<u32> {
+            if self.fail_creates.load(Ordering::Relaxed) {
+                return Err(GpuError::OutOfMemory);
+            }
+            let reused = self.reuse_id.load(Ordering::Relaxed);
+            if reused != 0 {
+                return Ok(reused);
+            }
+            Ok(self.next_id.fetch_add(1, Ordering::Relaxed))
+        }
+    }
+
+    impl HostGpu for TrackingMockHost {
+        fn adapter_info(&self) -> &AdapterInfo {
+            &self.adapter
+        }
+
+        fn device_info(&self) -> DeviceInfo {
+            self.device_info
+        }
+
+        fn features(&self) -> &Features {
+            &self.features
+        }
+
+        fn create_buffer(&self, _desc: &BufferDesc) -> GpuResult<BufferId> {
+            Ok(BufferId::new(self.alloc_id()?, 0))
+        }
+
+        fn destroy_buffer(&self, _buffer: BufferId) {}
+
+        fn buffer_desc(&self, _buffer: BufferId) -> GpuResult<BufferDesc> {
+            Err(GpuError::InvalidHandle)
+        }
+
+        fn buffer_address(&self, _buffer: BufferId) -> GpuResult<GpuAddress> {
+            Ok(0x1000)
+        }
+
+        fn map_buffer(
+            &self,
+            _buffer: BufferId,
+            _offset: u64,
+            _size: u64,
+        ) -> GpuResult<MappedRange<'_>> {
+            Err(GpuError::Unsupported("not used"))
+        }
+
+        fn unmap_buffer(&self, _range: MappedRange<'_>) {}
+
+        fn create_texture(&self, _desc: &TextureDesc) -> GpuResult<TextureId> {
+            Ok(TextureId::new(self.alloc_id()?, 0))
+        }
+
+        fn destroy_texture(&self, _texture: TextureId) {}
+
+        fn texture_desc(&self, _texture: TextureId) -> GpuResult<TextureDesc> {
+            Err(GpuError::InvalidHandle)
+        }
+
+        fn create_texture_view(&self, _desc: &TextureViewDesc) -> GpuResult<TextureViewId> {
+            Ok(TextureViewId::new(self.alloc_id()?, 0))
+        }
+
+        fn destroy_texture_view(&self, _view: TextureViewId) {}
+
+        fn create_descriptor_heap(
+            &self,
+            _desc: &DescriptorHeapDesc,
+        ) -> GpuResult<DescriptorHeapId> {
+            Ok(DescriptorHeapId::new(self.alloc_id()?, 0))
+        }
+
+        fn destroy_descriptor_heap(&self, _heap: DescriptorHeapId) {}
+
+        fn write_descriptors(
+            &self,
+            _heap: DescriptorHeapId,
+            _first: u32,
+            _descriptors: &[Descriptor],
+        ) -> GpuResult<()> {
+            Ok(())
+        }
+
+        fn copy_descriptors(&self, _copies: &[DescriptorCopy]) -> GpuResult<()> {
+            Ok(())
+        }
+
+        fn descriptors_written(&self, _range: DescriptorRange) {}
+
+        fn create_root_signature(
+            &self,
+            _desc: &RootSignatureDesc<'_>,
+        ) -> GpuResult<RootSignatureId> {
+            Ok(RootSignatureId::new(self.alloc_id()?, 0))
+        }
+
+        fn create_root_signature_ex(
+            &self,
+            _desc: &RootSignatureDescEx<'_>,
+        ) -> GpuResult<RootSignatureId> {
+            Ok(RootSignatureId::new(self.alloc_id()?, 0))
+        }
+
+        fn destroy_root_signature(&self, _signature: RootSignatureId) {}
+
+        fn create_graphics_pipeline(
+            &self,
+            _desc: &GraphicsPipelineDesc<'_>,
+        ) -> GpuResult<GraphicsPipelineId> {
+            Ok(GraphicsPipelineId::new(self.alloc_id()?, 0))
+        }
+
+        fn create_graphics_pipeline_ex(
+            &self,
+            _desc: &GraphicsPipelineDescEx<'_>,
+        ) -> GpuResult<GraphicsPipelineId> {
+            Ok(GraphicsPipelineId::new(self.alloc_id()?, 0))
+        }
+
+        fn create_mesh_pipeline(
+            &self,
+            _desc: &MeshPipelineDesc<'_>,
+        ) -> GpuResult<GraphicsPipelineId> {
+            Ok(GraphicsPipelineId::new(self.alloc_id()?, 0))
+        }
+
+        fn create_mesh_pipeline_ex(
+            &self,
+            _desc: &MeshPipelineDescEx<'_>,
+        ) -> GpuResult<GraphicsPipelineId> {
+            Ok(GraphicsPipelineId::new(self.alloc_id()?, 0))
+        }
+
+        fn destroy_graphics_pipeline(&self, _pipeline: GraphicsPipelineId) {}
+
+        fn create_compute_pipeline(
+            &self,
+            _desc: &ComputePipelineDesc<'_>,
+        ) -> GpuResult<ComputePipelineId> {
+            Ok(ComputePipelineId::new(self.alloc_id()?, 0))
+        }
+
+        fn destroy_compute_pipeline(&self, _pipeline: ComputePipelineId) {}
+
+        fn create_command_list(&self, _kind: CommandListKind) -> GpuResult<CommandListId> {
+            Ok(CommandListId::new(self.alloc_id()?, 0))
+        }
+
+        fn destroy_command_list(&self, _list: CommandListId) {}
+
+        fn begin_command_list(&self, _list: CommandListId) -> GpuResult<()> {
+            Ok(())
+        }
+
+        fn end_command_list(&self, _list: CommandListId) -> GpuResult<()> {
+            Ok(())
+        }
+
+        fn reset_command_list(&self, _list: CommandListId) -> GpuResult<()> {
+            Ok(())
+        }
+
+        fn barriers(&self, _list: CommandListId, _barriers: &[Barrier]) -> GpuResult<()> {
+            Ok(())
+        }
+
+        fn copy_buffer(&self, _list: CommandListId, _copy: &BufferCopy) -> GpuResult<()> {
+            Ok(())
+        }
+
+        fn copy_texture(&self, _list: CommandListId, _copy: &TextureCopy) -> GpuResult<()> {
+            Ok(())
+        }
+
+        fn copy_buffer_to_texture(
+            &self,
+            _list: CommandListId,
+            _copy: &BufferTextureCopy,
+        ) -> GpuResult<()> {
+            Ok(())
+        }
+
+        fn copy_texture_to_buffer(
+            &self,
+            _list: CommandListId,
+            _copy: &BufferTextureCopy,
+        ) -> GpuResult<()> {
+            Ok(())
+        }
+
+        fn clear_render_target(
+            &self,
+            _list: CommandListId,
+            _view: TextureViewId,
+            _color: [f32; 4],
+        ) -> GpuResult<()> {
+            Ok(())
+        }
+
+        fn clear_depth_stencil(
+            &self,
+            _list: CommandListId,
+            _view: TextureViewId,
+            _depth: f32,
+            _stencil: u8,
+        ) -> GpuResult<()> {
+            Ok(())
+        }
+
+        fn begin_render_pass(
+            &self,
+            _list: CommandListId,
+            _desc: &RenderPassDesc<'_>,
+        ) -> GpuResult<()> {
+            Ok(())
+        }
+
+        fn end_render_pass(&self, _list: CommandListId) -> GpuResult<()> {
+            Ok(())
+        }
+
+        fn set_viewports(&self, _list: CommandListId, _viewports: &[Viewport]) -> GpuResult<()> {
+            Ok(())
+        }
+
+        fn set_scissors(&self, _list: CommandListId, _scissors: &[ScissorRect]) -> GpuResult<()> {
+            Ok(())
+        }
+
+        fn bind_graphics_pipeline(
+            &self,
+            _list: CommandListId,
+            _pipeline: GraphicsPipelineId,
+        ) -> GpuResult<()> {
+            Ok(())
+        }
+
+        fn bind_compute_pipeline(
+            &self,
+            _list: CommandListId,
+            _pipeline: ComputePipelineId,
+        ) -> GpuResult<()> {
+            Ok(())
+        }
+
+        fn set_root_constants(
+            &self,
+            _list: CommandListId,
+            _constants: RootConstants<'_>,
+        ) -> GpuResult<()> {
+            Ok(())
+        }
+
+        fn set_root_descriptor(
+            &self,
+            _list: CommandListId,
+            _descriptor: RootDescriptor,
+        ) -> GpuResult<()> {
+            Ok(())
+        }
+
+        fn set_descriptor_table(
+            &self,
+            _list: CommandListId,
+            _table: DescriptorTable<'_>,
+        ) -> GpuResult<()> {
+            Ok(())
+        }
+
+        fn set_vertex_buffers(
+            &self,
+            _list: CommandListId,
+            _first_slot: u32,
+            _views: &[VertexBufferView],
+        ) -> GpuResult<()> {
+            Ok(())
+        }
+
+        fn set_index_buffer(&self, _list: CommandListId, _view: IndexBufferView) -> GpuResult<()> {
+            Ok(())
+        }
+
+        fn draw(&self, _list: CommandListId, _args: DrawArgs) -> GpuResult<()> {
+            Ok(())
+        }
+
+        fn draw_indexed(&self, _list: CommandListId, _args: DrawIndexedArgs) -> GpuResult<()> {
+            Ok(())
+        }
+
+        fn dispatch(&self, _list: CommandListId, _args: DispatchArgs) -> GpuResult<()> {
+            Ok(())
+        }
+
+        fn create_fence(&self, _initial_value: u64) -> GpuResult<FenceId> {
+            Ok(FenceId::new(self.alloc_id()?, 0))
+        }
+
+        fn destroy_fence(&self, _fence: FenceId) {}
+
+        fn fence_value(&self, _fence: FenceId) -> GpuResult<u64> {
+            Ok(0)
+        }
+
+        fn submit(&self, _desc: &SubmitDesc<'_>) -> GpuResult<()> {
+            Ok(())
+        }
+
+        fn wait_fence(
+            &self,
+            _fence: FenceId,
+            _value: u64,
+            _timeout_ns: Option<u64>,
+        ) -> GpuResult<()> {
+            Ok(())
+        }
+
+        fn wait_idle(&self) -> GpuResult<()> {
+            Ok(())
+        }
+
+        fn create_swapchain(&self, _desc: &SwapchainDesc) -> GpuResult<SwapchainId> {
+            Ok(SwapchainId::new(self.alloc_id()?, 0))
+        }
+
+        fn destroy_swapchain(&self, _swapchain: SwapchainId) {}
+
+        fn swapchain_info(&self, _swapchain: SwapchainId) -> GpuResult<SwapchainInfo> {
+            Err(GpuError::InvalidHandle)
+        }
+
+        fn acquire_next_image(
+            &self,
+            _swapchain: SwapchainId,
+            _timeout_ns: Option<u64>,
+        ) -> GpuResult<AcquiredImage> {
+            Err(GpuError::InvalidHandle)
+        }
+
+        fn present(
+            &self,
+            _swapchain: SwapchainId,
+            _image: AcquiredImage,
+        ) -> GpuResult<PresentResult> {
+            Ok(PresentResult {
+                out_of_date: false,
+                suboptimal: false,
+            })
+        }
+
+        fn resize_swapchain(
+            &self,
+            _swapchain: SwapchainId,
+            _width: u32,
+            _height: u32,
+        ) -> GpuResult<SwapchainInfo> {
+            Err(GpuError::InvalidHandle)
+        }
+
+        fn create_reserved_buffer(&self, _desc: &BufferDesc) -> GpuResult<BufferId> {
+            Ok(BufferId::new(self.alloc_id()?, 0))
+        }
+
+        fn create_reserved_texture(&self, _desc: &TextureDesc) -> GpuResult<TextureId> {
+            Ok(TextureId::new(self.alloc_id()?, 0))
+        }
+
+        fn create_heap(&self, _desc: &MemoryHeapDesc) -> GpuResult<HeapId> {
+            Ok(HeapId::new(self.alloc_id()?, 0))
+        }
+
+        fn destroy_heap(&self, _heap: HeapId) {}
+
+        fn create_placed_buffer(
+            &self,
+            _heap: HeapId,
+            _offset: u64,
+            _desc: &BufferDesc,
+        ) -> GpuResult<BufferId> {
+            Ok(BufferId::new(self.alloc_id()?, 0))
+        }
+
+        fn create_placed_texture(
+            &self,
+            _heap: HeapId,
+            _offset: u64,
+            _desc: &TextureDesc,
+        ) -> GpuResult<TextureId> {
+            Ok(TextureId::new(self.alloc_id()?, 0))
+        }
+
+        unsafe fn import_host_buffer(
+            &self,
+            _desc: &BufferDesc,
+            _host_ptr: usize,
+        ) -> GpuResult<BufferId> {
+            Ok(BufferId::new(self.alloc_id()?, 0))
+        }
+    }
+
+    #[test]
+    fn session_host_resource_stats_tracks_all_kinds_peaks_bytes_and_shutdown() {
+        use gantry_host_api::descriptor::DescriptorKind;
+        use gantry_host_api::pipeline::{
+            DepthBias, DepthState, MeshPipelineDesc, MeshPipelineDescEx, PrimitiveTopology,
+            RasterState, ShaderCode, ShaderDesc, ShaderStage,
+        };
+        use gantry_host_api::resource::{Format, TextureDimension, TextureUsage};
+
+        let mock = Arc::new(TrackingMockHost::new());
+        let session = SessionHostGpu::new(Arc::clone(&mock) as Arc<dyn HostGpu>);
+
+        assert_eq!(
+            session.resource_stats(),
+            SessionHostResourceStats::default()
+        );
+
+        // Buffers: committed (1024), imported (512), reserved (2048), placed (4096 -> 0 dedicated bytes).
+        let buf_desc = |size| BufferDesc {
+            size,
+            usage: BufferUsage::default(),
+            memory: MemoryClass::Device,
+            initial_state: ResourceState::Common,
+        };
+        let b1 = session.create_buffer(&buf_desc(1024)).unwrap();
+        let b2 = unsafe { session.import_host_buffer(&buf_desc(512), 0x1000) }.unwrap();
+        let b3 = session.create_reserved_buffer(&buf_desc(2048)).unwrap();
+        let heap = session
+            .create_heap(&MemoryHeapDesc {
+                size: 65536,
+                memory: MemoryClass::Device,
+                alignment: 65536,
+            })
+            .unwrap();
+        let b4 = session
+            .create_placed_buffer(heap, 0, &buf_desc(4096))
+            .unwrap();
+
+        let stats = session.resource_stats();
+        assert_eq!(
+            stats.buffers,
+            ResourceCounterSnapshot {
+                live: 4,
+                peak: 4,
+                created: 4,
+                destroyed: 0,
+            }
+        );
+        assert_eq!(stats.live_buffer_bytes, 1024 + 512 + 2048);
+        assert_eq!(stats.peak_buffer_bytes, 1024 + 512 + 2048);
+        assert_eq!(
+            stats.heaps,
+            ResourceCounterSnapshot {
+                live: 1,
+                peak: 1,
+                created: 1,
+                destroyed: 0,
+            }
+        );
+        assert_eq!(stats.live_heap_bytes, 65536);
+        assert_eq!(stats.peak_heap_bytes, 65536);
+
+        // Textures: committed 2D mip-chain (4x4, 3 mips, RGBA8, 2 layers, 4 samples),
+        // reserved BC7 (6x5, 2 mips), placed (0 dedicated bytes).
+        let tex_committed = TextureDesc {
+            dimension: TextureDimension::D2,
+            format: Format::R8G8B8A8Unorm,
+            width: 4,
+            height: 4,
+            depth: 1,
+            mip_levels: 3,
+            array_layers: 2,
+            sample_count: 4,
+            usage: TextureUsage::default(),
+            memory: MemoryClass::Device,
+            initial_state: ResourceState::Common,
+        };
+        let tex_committed_expected = (16 + 4 + 1) * 4 * 2 * 4;
+        let tex_bc7 = TextureDesc {
+            dimension: TextureDimension::D2,
+            format: Format::Bc7Unorm,
+            width: 6,
+            height: 5,
+            depth: 1,
+            mip_levels: 2,
+            array_layers: 1,
+            sample_count: 1,
+            usage: TextureUsage::default(),
+            memory: MemoryClass::Device,
+            initial_state: ResourceState::Common,
+        };
+        let tex_bc7_expected = (2 * 2 + 1) * 16;
+        let t1 = session.create_texture(&tex_committed).unwrap();
+        let t2 = session.create_reserved_texture(&tex_bc7).unwrap();
+        let t3 = session
+            .create_placed_texture(heap, 0, &tex_committed)
+            .unwrap();
+        let stats = session.resource_stats();
+        assert_eq!(
+            stats.textures,
+            ResourceCounterSnapshot {
+                live: 3,
+                peak: 3,
+                created: 3,
+                destroyed: 0,
+            }
+        );
+        assert_eq!(
+            stats.live_texture_estimated_bytes,
+            tex_committed_expected + tex_bc7_expected
+        );
+        assert_eq!(
+            stats.peak_texture_estimated_bytes,
+            tex_committed_expected + tex_bc7_expected
+        );
+
+        // Other handle kinds (including *_ex and mesh pipeline variants).
+        let view = session
+            .create_texture_view(&TextureViewDesc::level_zero(t1, Format::R8G8B8A8Unorm))
+            .unwrap();
+        let cl1 = session
+            .create_command_list(CommandListKind::Graphics)
+            .unwrap();
+        let cl2 = session.create_command_list(CommandListKind::Copy).unwrap();
+        let dh = session
+            .create_descriptor_heap(&DescriptorHeapDesc {
+                kind: DescriptorKind::ShaderResourceView,
+                count: 8,
+                shader_visible: true,
+            })
+            .unwrap();
+        let fence = session.create_fence(0).unwrap();
+        let rs1 = session
+            .create_root_signature(&RootSignatureDesc {
+                parameters: &[],
+                static_samplers: &[],
+            })
+            .unwrap();
+        let rs2 = session
+            .create_root_signature_ex(&RootSignatureDescEx {
+                parameters: &[],
+                static_samplers: &[],
+            })
+            .unwrap();
+        let vs = ShaderDesc::new(ShaderStage::Vertex, ShaderCode::Spirv(&[]), "main");
+        let ps = ShaderDesc::new(ShaderStage::Fragment, ShaderCode::Spirv(&[]), "main");
+        let ms = ShaderDesc::new(ShaderStage::Mesh, ShaderCode::Spirv(&[]), "main");
+        let cs = ShaderDesc::new(ShaderStage::Compute, ShaderCode::Spirv(&[]), "main");
+        let gfx_desc = GraphicsPipelineDesc {
+            root_signature: rs1,
+            vertex: vs,
+            fragment: ps,
+            vertices: &[],
+            topology: PrimitiveTopology::TriangleList,
+            render_targets: &[],
+            depth_format: None,
+            depth: DepthState::default(),
+            raster: RasterState::default(),
+            sample_count: 1,
+        };
+        let gp1 = session.create_graphics_pipeline(&gfx_desc).unwrap();
+        let gp2 = session
+            .create_graphics_pipeline_ex(&GraphicsPipelineDescEx::new(gfx_desc))
+            .unwrap();
+        let mesh_desc = MeshPipelineDesc {
+            root_signature: rs1,
+            task: None,
+            mesh: ms,
+            fragment: ps,
+            render_targets: &[],
+            depth_format: None,
+            depth: DepthState::default(),
+            raster: RasterState::default(),
+            sample_count: 1,
+        };
+        let gp3 = session.create_mesh_pipeline(&mesh_desc).unwrap();
+        let gp4 = session
+            .create_mesh_pipeline_ex(&MeshPipelineDescEx {
+                base: mesh_desc,
+                subgroup_size: None,
+                fragment_subgroup_size: None,
+                depth_bias: DepthBias::NONE,
+                render_target_slots: None,
+            })
+            .unwrap();
+        let cp = session
+            .create_compute_pipeline(&ComputePipelineDesc {
+                root_signature: rs1,
+                shader: cs,
+                subgroup_size: None,
+            })
+            .unwrap();
+
+        // Failed creates must NOT change counts, bytes, or peaks.
+        mock.fail_creates.store(true, Ordering::Relaxed);
+        assert!(session.create_buffer(&buf_desc(9999)).is_err());
+        assert!(session.create_texture(&tex_committed).is_err());
+        assert!(
+            session
+                .create_texture_view(&TextureViewDesc::level_zero(t1, Format::R8G8B8A8Unorm))
+                .is_err()
+        );
+        assert!(
+            session
+                .create_command_list(CommandListKind::Graphics)
+                .is_err()
+        );
+        assert!(
+            session
+                .create_descriptor_heap(&DescriptorHeapDesc {
+                    kind: DescriptorKind::ShaderResourceView,
+                    count: 4,
+                    shader_visible: false,
+                })
+                .is_err()
+        );
+        assert!(session.create_fence(0).is_err());
+        assert!(
+            session
+                .create_heap(&MemoryHeapDesc {
+                    size: 4096,
+                    memory: MemoryClass::Device,
+                    alignment: 4096,
+                })
+                .is_err()
+        );
+        assert!(
+            session
+                .create_root_signature(&RootSignatureDesc {
+                    parameters: &[],
+                    static_samplers: &[],
+                })
+                .is_err()
+        );
+        assert!(
+            session
+                .create_compute_pipeline(&ComputePipelineDesc {
+                    root_signature: rs1,
+                    shader: cs,
+                    subgroup_size: None,
+                })
+                .is_err()
+        );
+        mock.fail_creates.store(false, Ordering::Relaxed);
+
+        let stats = session.resource_stats();
+        assert_eq!(stats.buffers.created, 4);
+        assert_eq!(stats.buffers.peak, 4);
+        assert_eq!(stats.peak_buffer_bytes, 1024 + 512 + 2048);
+        assert_eq!(stats.textures.created, 3);
+        assert_eq!(stats.texture_views.live, 1);
+        assert_eq!(stats.command_lists.live, 2);
+        assert_eq!(stats.descriptor_heaps.live, 1);
+        assert_eq!(stats.fences.live, 1);
+        assert_eq!(stats.root_signatures.live, 2);
+        assert_eq!(stats.graphics_pipelines.live, 4);
+        assert_eq!(stats.compute_pipelines.live, 1);
+
+        // Destroying once decrements; double-destroy and unknown handles are ignored.
+        session.destroy_buffer(b1);
+        session.destroy_buffer(b1);
+        session.destroy_buffer(BufferId::new(9999, 0));
+        session.destroy_buffer(b4);
+        session.destroy_texture(t2);
+        session.destroy_texture(t2);
+        session.destroy_texture(t3);
+        session.destroy_texture_view(view);
+        session.destroy_texture_view(view);
+        session.destroy_command_list(cl1);
+        session.destroy_command_list(cl1);
+        session.destroy_graphics_pipeline(gp1);
+        session.destroy_graphics_pipeline(gp1);
+        session.destroy_graphics_pipeline(gp2);
+        session.destroy_graphics_pipeline(gp3);
+        session.destroy_graphics_pipeline(gp4);
+        session.destroy_compute_pipeline(cp);
+        session.destroy_compute_pipeline(cp);
+        session.destroy_heap(heap);
+        session.destroy_heap(heap);
+        session.destroy_descriptor_heap(dh);
+        session.destroy_descriptor_heap(dh);
+        session.destroy_fence(fence);
+        session.destroy_fence(fence);
+        session.destroy_root_signature(rs1);
+        session.destroy_root_signature(rs2);
+        session.destroy_root_signature(RootSignatureId::new(9999, 0));
+
+        let pre_shutdown = session.resource_stats();
+        assert_eq!(
+            pre_shutdown.buffers,
+            ResourceCounterSnapshot {
+                live: 2,
+                peak: 4,
+                created: 4,
+                destroyed: 2,
+            }
+        );
+        assert_eq!(pre_shutdown.live_buffer_bytes, 512 + 2048);
+        assert_eq!(pre_shutdown.peak_buffer_bytes, 1024 + 512 + 2048);
+        assert_eq!(
+            pre_shutdown.textures,
+            ResourceCounterSnapshot {
+                live: 1,
+                peak: 3,
+                created: 3,
+                destroyed: 2,
+            }
+        );
+        assert_eq!(
+            pre_shutdown.live_texture_estimated_bytes,
+            tex_committed_expected
+        );
+        assert_eq!(
+            pre_shutdown.peak_texture_estimated_bytes,
+            tex_committed_expected + tex_bc7_expected
+        );
+        assert_eq!(pre_shutdown.texture_views.live, 0);
+        assert_eq!(pre_shutdown.texture_views.peak, 1);
+        assert_eq!(pre_shutdown.command_lists.live, 1);
+        assert_eq!(pre_shutdown.command_lists.peak, 2);
+        assert_eq!(pre_shutdown.graphics_pipelines.live, 0);
+        assert_eq!(pre_shutdown.graphics_pipelines.peak, 4);
+        assert_eq!(pre_shutdown.compute_pipelines.live, 0);
+        assert_eq!(pre_shutdown.compute_pipelines.peak, 1);
+        assert_eq!(pre_shutdown.heaps.live, 0);
+        assert_eq!(pre_shutdown.heaps.peak, 1);
+        assert_eq!(pre_shutdown.live_heap_bytes, 0);
+        assert_eq!(pre_shutdown.peak_heap_bytes, 65536);
+        assert_eq!(pre_shutdown.descriptor_heaps.live, 0);
+        assert_eq!(pre_shutdown.fences.live, 0);
+        assert_eq!(pre_shutdown.root_signatures.live, 0);
+        assert_eq!(pre_shutdown.root_signatures.peak, 2);
+
+        // Duplicate live handle returned by host replaces byte total without drifting `created`.
+        mock.reuse_id.store(b2.index(), Ordering::Relaxed);
+        let b2_dup = session.create_buffer(&buf_desc(100)).unwrap();
+        assert_eq!(b2_dup, b2);
+        let dup_stats = session.resource_stats();
+        assert_eq!(dup_stats.buffers.live, 2);
+        assert_eq!(dup_stats.buffers.created, 4);
+        assert_eq!(dup_stats.live_buffer_bytes, 100 + 2048);
+        mock.reuse_id.store(0, Ordering::Relaxed);
+
+        // Post-shutdown: stats remain readable and destroy calls are no-ops.
+        assert!(session.shutdown());
+        session.destroy_buffer(b2);
+        session.destroy_buffer(b3);
+        session.destroy_command_list(cl2);
+        assert_eq!(session.resource_stats(), dup_stats);
     }
 }

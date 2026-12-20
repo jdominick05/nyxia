@@ -162,6 +162,69 @@ pub(crate) struct BootGpuMilestonesSummary {
     pub(crate) cmdlist_reset_errors: u64,
 }
 
+/// Live, peak, and cumulative lifecycle counters for a single host resource kind.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ResourceCounterSummary {
+    /// Currently live handles tracked by `SessionHostGpu`.
+    pub(crate) live: u64,
+    /// High-water mark of simultaneously live handles.
+    pub(crate) peak: u64,
+    /// Cumulative successful creations tracked.
+    pub(crate) created: u64,
+    /// Cumulative destructions of tracked live handles.
+    pub(crate) destroyed: u64,
+}
+
+/// Host GPU resource telemetry snapshot captured from `SessionHostGpu`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct HostResourcesSummary {
+    /// Tracked command lists.
+    pub(crate) command_lists: ResourceCounterSummary,
+    /// Tracked buffers (committed, imported, reserved, and placed).
+    pub(crate) buffers: ResourceCounterSummary,
+    /// Tracked textures (committed, reserved, and placed).
+    pub(crate) textures: ResourceCounterSummary,
+    /// Tracked texture views.
+    pub(crate) texture_views: ResourceCounterSummary,
+    /// Tracked graphics and mesh pipelines.
+    pub(crate) graphics_pipelines: ResourceCounterSummary,
+    /// Tracked compute pipelines.
+    pub(crate) compute_pipelines: ResourceCounterSummary,
+    /// Tracked explicit memory heaps.
+    pub(crate) heaps: ResourceCounterSummary,
+    /// Tracked descriptor heaps.
+    pub(crate) descriptor_heaps: ResourceCounterSummary,
+    /// Tracked fences.
+    pub(crate) fences: ResourceCounterSummary,
+    /// Tracked root signatures.
+    pub(crate) root_signatures: ResourceCounterSummary,
+    /// Live dedicated/virtual buffer bytes (excluding placed buffers).
+    pub(crate) live_buffer_bytes: u64,
+    /// Peak dedicated/virtual buffer bytes (excluding placed buffers).
+    pub(crate) peak_buffer_bytes: u64,
+    /// Live estimated mip-chain texture bytes (excluding placed textures).
+    pub(crate) live_texture_estimated_bytes: u64,
+    /// Peak estimated mip-chain texture bytes (excluding placed textures).
+    pub(crate) peak_texture_estimated_bytes: u64,
+    /// Live explicit memory heap bytes.
+    pub(crate) live_heap_bytes: u64,
+    /// Peak explicit memory heap bytes.
+    pub(crate) peak_heap_bytes: u64,
+}
+
+/// `NOBC+FSSM` shader emission counts by strict vs fallback policy during a boot probe.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct FssmShaderCompilationSummary {
+    /// Successful emissions under default `Strict` + `BvhMode::Refuse`.
+    pub(crate) strict_ok: u64,
+    /// Successful emissions that required `HelperLanePolicy::Approximate`.
+    pub(crate) approx_fallback_ok: u64,
+    /// Successful emissions that required `BvhMode::StubMiss`.
+    pub(crate) bvh_stub_fallback_ok: u64,
+    /// Successful emissions that required both `Approximate` and `BvhMode::StubMiss`.
+    pub(crate) approx_and_bvh_stub_ok: u64,
+}
+
 /// Deterministic, privacy-safe summary written by `--probe-summary-json <PATH>` (schema v1).
 ///
 /// Field declaration order is the JSON serialization order. The summary intentionally contains
@@ -212,6 +275,12 @@ pub(crate) struct BootProbeSummary {
     /// GPU execution milestone counters observed during the probe.
     #[serde(default)]
     pub(crate) gpu_milestones: BootGpuMilestonesSummary,
+    /// Live, peak, and cumulative host resource telemetry (`null` when no session host is active).
+    #[serde(default)]
+    pub(crate) host_resources: Option<HostResourcesSummary>,
+    /// `NOBC+FSSM` shader compilation counters by strict vs fallback policy during the probe.
+    #[serde(default)]
+    pub(crate) fssm_shader_compilation: FssmShaderCompilationSummary,
 }
 
 impl BootProbeSummary {
@@ -247,6 +316,8 @@ impl BootProbeSummary {
             first_nonblack_frame_dimensions: None,
             first_nonblack_frame_index: None,
             gpu_milestones: BootGpuMilestonesSummary::default(),
+            host_resources: None,
+            fssm_shader_compilation: FssmShaderCompilationSummary::default(),
         }
     }
 }
@@ -517,6 +588,8 @@ mod tests {
             first_nonblack_frame_dimensions: None,
             first_nonblack_frame_index: None,
             gpu_milestones: BootGpuMilestonesSummary::default(),
+            host_resources: None,
+            fssm_shader_compilation: FssmShaderCompilationSummary::default(),
         }
     }
 
@@ -618,6 +691,14 @@ mod tests {
             assert_eq!(value["gpu_milestones"]["render_target_clears"], 0);
             assert_eq!(value["gpu_milestones"]["cmdlist_close_errors"], 0);
             assert_eq!(value["gpu_milestones"]["cmdlist_reset_errors"], 0);
+            assert!(value["host_resources"].is_null());
+            assert_eq!(value["fssm_shader_compilation"]["strict_ok"], 0);
+            assert_eq!(value["fssm_shader_compilation"]["approx_fallback_ok"], 0);
+            assert_eq!(value["fssm_shader_compilation"]["bvh_stub_fallback_ok"], 0);
+            assert_eq!(
+                value["fssm_shader_compilation"]["approx_and_bvh_stub_ok"],
+                0
+            );
             assert_eq!(
                 sorted_object_keys(&value),
                 vec![
@@ -632,13 +713,24 @@ mod tests {
                     "first_nonblack_frame_dumped",
                     "first_nonblack_frame_index",
                     "frames_presented",
+                    "fssm_shader_compilation",
                     "gpu_milestones",
                     "gpu_runtime",
                     "hle",
+                    "host_resources",
                     "schema_version",
                     "stage",
                     "status",
                     "timeout_ms",
+                ]
+            );
+            assert_eq!(
+                sorted_object_keys(&value["fssm_shader_compilation"]),
+                vec![
+                    "approx_and_bvh_stub_ok",
+                    "approx_fallback_ok",
+                    "bvh_stub_fallback_ok",
+                    "strict_ok",
                 ]
             );
             assert_eq!(
@@ -703,6 +795,20 @@ mod tests {
         assert_eq!(err_value["gpu_milestones"]["command_list_submissions"], 0);
         assert_eq!(err_value["gpu_milestones"]["completed_gpu_submissions"], 0);
         assert_eq!(err_value["gpu_milestones"]["presented_frames"], 0);
+        assert!(err_value["host_resources"].is_null());
+        assert_eq!(err_value["fssm_shader_compilation"]["strict_ok"], 0);
+        assert_eq!(
+            err_value["fssm_shader_compilation"]["approx_fallback_ok"],
+            0
+        );
+        assert_eq!(
+            err_value["fssm_shader_compilation"]["bvh_stub_fallback_ok"],
+            0
+        );
+        assert_eq!(
+            err_value["fssm_shader_compilation"]["approx_and_bvh_stub_ok"],
+            0
+        );
 
         // Legacy v1 JSON lacking the three additive frame fields still deserializes cleanly.
         let legacy_json = r#"{
@@ -736,6 +842,11 @@ mod tests {
         assert_eq!(legacy.first_nonblack_frame_dimensions, None);
         assert_eq!(legacy.first_nonblack_frame_index, None);
         assert_eq!(legacy.gpu_milestones, BootGpuMilestonesSummary::default());
+        assert_eq!(legacy.host_resources, None);
+        assert_eq!(
+            legacy.fssm_shader_compilation,
+            FssmShaderCompilationSummary::default()
+        );
 
         // Legacy v1 JSON with the original 7 gpu_milestones fields still deserializes cleanly.
         let legacy_milestones_json = r#"{
@@ -851,6 +962,8 @@ mod tests {
             "first_nonblack_frame_dimensions",
             "first_nonblack_frame_index",
             "gpu_milestones",
+            "host_resources",
+            "fssm_shader_compilation",
         ]
         .iter()
         .map(|key| fixed.find(&format!("  \"{key}\":")).unwrap())
