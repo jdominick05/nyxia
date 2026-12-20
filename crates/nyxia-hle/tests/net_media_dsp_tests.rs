@@ -614,37 +614,36 @@ fn audio_dsp_apu_heap_and_honest_notimpl() {
         assert_eq!(win64_apu_map_virtual_address(virt), 0);
         assert!(win64_apu_map_apu_address(apu_addr).is_null());
 
-        // Honest E_NOTIMPL for ACP HAL, XAPU, and CHAD DSP
+        // Honest E_NOTIMPL for AcpHalCreate and CHAD DSP; clean-room validation
+        // for implemented ACP shape contexts and XAPU session lifecycle.
         let mut out: *mut c_void = 0x1234usize as *mut c_void;
         assert_eq!(win64_acp_hal_create(&mut out), E_NOTIMPL);
         assert!(out.is_null());
         assert_eq!(
-            win64_acp_hal_allocate_shape_contexts(ptr::null_mut(), ptr::null()),
-            E_NOTIMPL
+            win64_acp_hal_allocate_shape_contexts(ptr::null_mut()),
+            nyxia_hle::gdk::E_POINTER
         );
         assert_eq!(
             win64_acp_hal_release_shape_contexts(ptr::null_mut()),
-            E_NOTIMPL
+            nyxia_hle::gdk::E_POINTER
         );
 
         out = 0x1234usize as *mut c_void;
-        assert_eq!(win64_xapu_connect(0, &mut out), E_NOTIMPL);
-        assert!(out.is_null());
-        assert_eq!(win64_xapu_disconnect(ptr::null_mut()), E_NOTIMPL);
         assert_eq!(
-            win64_xapu_enqueue_command(ptr::null_mut(), ptr::null(), 0),
-            E_NOTIMPL
+            win64_xapu_connect(ptr::null(), ptr::null_mut(), &mut out),
+            S_OK
         );
-        assert_eq!(
-            win64_xapu_dequeue_result(ptr::null_mut(), ptr::null_mut(), 0),
-            E_NOTIMPL
-        );
+        assert!(!out.is_null());
+        assert_eq!(win64_xapu_enqueue_command(out, ptr::null(), 0), S_OK);
+        assert_eq!(win64_xapu_dequeue_result(out, ptr::null_mut(), 0), 1);
         let mut count = 7u32;
-        assert_eq!(
-            win64_xapu_get_result_count(ptr::null_mut(), &mut count),
-            E_NOTIMPL
-        );
+        assert_eq!(win64_xapu_get_result_count(out, &mut count), S_OK);
         assert_eq!(count, 0);
+        assert_eq!(win64_xapu_disconnect(out), S_OK);
+        assert_eq!(
+            win64_xapu_disconnect(ptr::null_mut()),
+            nyxia_hle::gdk::E_INVALIDARG
+        );
 
         out = 0x1234usize as *mut c_void;
         assert_eq!(
