@@ -7186,26 +7186,29 @@ mod guest_allocation_runs_tests {
         // Pin overlapping uncommitted page fails.
         assert!(kernel.pin_virtual_range(base + page, 3 * page).is_none());
 
-        // Protecting a range overlapping an uncommitted page fails closed without mutating runs.
-        assert!(
-            kernel
-                .virtual_protect(base + page, 6 * page, PAGE_READONLY)
-                .is_err()
-        );
-        assert_eq!(
-            kernel.query_virtual_region(base + page),
-            Some((base, base, 2 * page, false, PAGE_NOACCESS))
-        );
+        // VirtualProtect splits inside a committed run [2..5) RW -> [2..3) RW, [3..4) RO, [4..5) RW.
+        let old_mid = kernel
+            .virtual_protect(base + 3 * page, page, PAGE_READONLY)
+            .expect("split committed RW run with RO page");
+        assert_eq!(old_mid, PAGE_READWRITE);
         assert_eq!(
             kernel.query_virtual_region(base + 2 * page),
-            Some((base + 2 * page, base, 3 * page, true, PAGE_READWRITE))
+            Some((base + 2 * page, base, page, true, PAGE_READWRITE))
+        );
+        assert_eq!(
+            kernel.query_virtual_region(base + 3 * page),
+            Some((base + 3 * page, base, page, true, PAGE_READONLY))
+        );
+        assert_eq!(
+            kernel.query_virtual_region(base + 4 * page),
+            Some((base + 4 * page, base, page, true, PAGE_READWRITE))
         );
 
-        // VirtualProtect across committed RW [2..5) + RO [5..7) returns the old protection
-        // at the start page and coalesces the committed runs into [2..8) RO.
+        // VirtualProtect across committed [2..5) (RW, RO, RW) + [5..7) RO returns the old
+        // protection at the start page and coalesces the committed runs into [2..8) RO.
         let old = kernel
             .virtual_protect(base + 2 * page, 5 * page, PAGE_READONLY)
-            .expect("protect adjacent committed RW and RO runs");
+            .expect("protect adjacent committed runs");
         assert_eq!(old, PAGE_READWRITE);
         assert_eq!(
             kernel.query_virtual_allocation(base + 2 * page),
