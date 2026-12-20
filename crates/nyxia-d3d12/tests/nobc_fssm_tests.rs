@@ -8007,3 +8007,111 @@ fn fssm_fallback_diag_and_counters_track_strict_vs_fallback() {
             .any(|l| l.contains("stage=compute mode=approx+bvh_stub strict_err="))
     );
 }
+
+#[test]
+fn compute_masked_image_sample_initial_gate_retries_approximate() {
+    // Lane-varying mask stored inside the T# descriptor range triggers the
+    // initial `"masked image sample"` gate under Strict (image.rs:1131, NOT
+    // `"masked image sample helper lane"`). Retrying under Approximate must
+    // advance past `"masked image sample"` and reach the later `"raw mask read"`
+    // descriptor refusal (proving the fallback predicate matches the initial gate
+    // while still failing closed on a genuinely invalid mask descriptor).
+    let rs = NyrsRootSignature {
+        parameters: vec![RootParamMeta::Constants {
+            shader_register: 0,
+            register_space: 0,
+            dword_count: 16,
+        }],
+        static_samplers: Vec::new(),
+    };
+    // Table 1 entry: kind=0 root constants (param=0, dw=16, sgpr=4..=19).
+    let t1_records = [[0, 0, 16, 0, 4]];
+    let isa = [
+        0x7E08_0280u32, // v_mov_b32 v4, 0
+        0x7E0A_0280,    // v_mov_b32 v5, 0
+        0x7D88_0088,    // v_cmp_gt_u32 vcc, 8, v0
+        0xBE88_246A,    // s_and_saveexec_b64 s[8:9], vcc (lands in T# s[8:15])
+        0xF080_0F08,    // image_sample v[6:9], v[4:5], s[8:15], s[16:19] dmask:0xf dim:2D
+        0x0082_0604,
+        S_ENDPGM,
+        S_CODE_END,
+    ];
+    let fssm = build_compute_fssm_image(0x0000, 32, &isa, &t1_records);
+    let dxil = wrap_fssm_in_nobc_dxil(5, &fssm);
+    let dxbc = build_dxbc_container(&[(b"DXIL", &dxil)]);
+    let container = parse_dxbc_container(&dxbc).expect("parse masked sample CS DXBC");
+
+    let err = compile_nobc_fssm_to_spirv(&container, &dxil, ShaderStage::Compute, Some(&rs))
+        .expect_err("raw mask descriptor must still fail closed after bypassing initial gate");
+    assert!(
+        matches!(
+            err,
+            ShaderBridgeError::Gfx10Spv(gfx10_spv::ShaderError::Unsupported {
+                what: "raw mask read",
+                ..
+            })
+        ),
+        "expected Approximate retry to advance past 'masked image sample' to 'raw mask read', got {err:?}"
+    );
+}
+
+#[test]
+fn fragment_masked_image_sample_helper_lane_falls_back_to_approximate() {
+    // Unfaithful global_load_dword (with a global_store_dword in the same shader)
+    // feeding a narrowed-EXEC implicit image_sample triggers
+    // `"masked image sample helper lane"` under Strict and compiles cleanly via
+    // the strict-first Approximate fallback.
+    let ps_isg = build_sig1_chunk_rw(&[("SV_Position", 0, 1, 3, 0, 0xF, 0x1)]);
+    let ps_osg = build_sig1_chunk(&[("SV_Target", 0, 0, 3, 0, 0xF)]);
+    let rs = NyrsRootSignature {
+        parameters: vec![RootParamMeta::Constants {
+            shader_register: 0,
+            register_space: 0,
+            dword_count: 16,
+        }],
+        static_samplers: Vec::new(),
+    };
+    let ud_entries = [FssmUserDataEntry {
+        param_index: 0,
+        dword_count: 16,
+        root_dword_offset: 0,
+        sgpr_start: 0,
+        flags: 0,
+    }];
+    let mut isa = vec![
+        sop1(0x04, 12, 126),  // s_mov_b64 s[12:13], exec
+        sop1(0x0A, 126, 126), // s_wqm_b64 exec, exec
+        vop1(0x01, 2, 0x80),  // v_mov_b32 v2, 0
+        0xDC30_8000,          // global_load_dword v4, v2, s[14:15]
+        0x040E_0002,
+        vop1(0x01, 5, 0xF0),      // v_mov_b32 v5, 0.5
+        sop2(0x0F, 126, 126, 12), // s_and_b64 exec, exec, s[12:13]
+        0xDC70_8000,              // global_store_dword v2, v5, s[14:15]
+        0x000E_0502,
+        0x7C00_0000 | (0xD2 << 17) | (5 << 9) | 128, // v_cmpx_lt_f32 0, v5 (narrow EXEC)
+        0xF080_0F08, // image_sample v[6:9], v[4:5], s[0:7], s[8:11] dim:2D
+        0x0040_0604,
+    ];
+    isa.extend_from_slice(&exp_inst(0, 0xF, 6, 7, 8, 9, false, true, true));
+    isa.push(S_ENDPGM);
+
+    let fssm = build_fssm_image_with_user_data(&isa, 3, None, None, &ud_entries);
+    let dxil = wrap_fssm_in_nobc_dxil(0, &fssm);
+    let dxbc = build_dxbc_container(&[(b"ISG1", &ps_isg), (b"OSG1", &ps_osg), (b"DXIL", &dxil)]);
+    let container = parse_dxbc_container(&dxbc).expect("parse masked sample PS DXBC");
+
+    let before = fssm_emit_counters();
+    let spv = compile_nobc_fssm_to_spirv(&container, &dxil, ShaderStage::Fragment, Some(&rs))
+        .expect("fragment masked image sample compiles via Approximate fallback");
+    let after = fssm_emit_counters();
+    assert_eq!(spv[0], SPIRV_MAGIC);
+    assert!(
+        after.approx_fallback_ok > before.approx_fallback_ok,
+        "expected approx_fallback_ok to increment (before={before:?}, after={after:?})"
+    );
+    assert_eq!(
+        validate_with_spirv_val(&spv),
+        None,
+        "fragment masked image sample Approximate fallback spirv-val"
+    );
+}

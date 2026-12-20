@@ -2118,6 +2118,7 @@ fn is_helper_lane_approx_refusal(err: &gfx10_spv::ShaderError) -> bool {
         err,
         gfx10_spv::ShaderError::Unsupported {
             what: "dpp helper lane"
+                | "masked image sample"
                 | "masked image sample helper lane"
                 | "side effect in wqm"
                 | "helper lane mask ballot"
