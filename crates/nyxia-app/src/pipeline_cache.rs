@@ -12,8 +12,8 @@ use gantry_host_api::GpuResult;
 
 use crate::boot_summary::write_bytes_atomic;
 
-/// Maximum serialized `VkPipelineCache` size accepted on load (256 MiB).
-pub(crate) const MAX_PIPELINE_CACHE_BYTES: usize = 256 * 1024 * 1024;
+/// Maximum serialized `VkPipelineCache` size accepted on load and save (1 GiB).
+pub(crate) const MAX_PIPELINE_CACHE_BYTES: usize = 1024 * 1024 * 1024;
 
 /// Environment variable overriding (or disabling) the default GUI pipeline cache path.
 pub(crate) const PIPELINE_CACHE_ENV: &str = "NYXIA_PIPELINE_CACHE";
@@ -79,22 +79,47 @@ fn load_pipeline_cache_bytes_with_cap(
     Ok(bytes)
 }
 
-fn oversize_warning(max_bytes: usize) -> String {
-    if max_bytes == MAX_PIPELINE_CACHE_BYTES {
-        "pipeline cache exceeds 256 MiB limit; starting empty".to_string()
+fn cap_limit_label(max_bytes: usize) -> String {
+    const GIB: usize = 1024 * 1024 * 1024;
+    if max_bytes > 0 && max_bytes % GIB == 0 {
+        format!("{} GiB", max_bytes / GIB)
     } else {
-        format!("pipeline cache exceeds {max_bytes}-byte limit; starting empty")
+        format!("{max_bytes}-byte")
     }
 }
 
-/// Atomically persist serialized `VkPipelineCache` bytes to `path`.
+fn oversize_warning(max_bytes: usize) -> String {
+    format!(
+        "pipeline cache exceeds {} limit; starting empty",
+        cap_limit_label(max_bytes)
+    )
+}
+
+fn oversize_save_warning(max_bytes: usize) -> String {
+    format!(
+        "pipeline cache exceeds {} limit; skipping save",
+        cap_limit_label(max_bytes)
+    )
+}
+
+/// Atomically persist serialized `VkPipelineCache` bytes to `path`, capped at
+/// [`MAX_PIPELINE_CACHE_BYTES`].
 ///
 /// Empty slices are a no-op so an empty cache never clobbers an existing valid cache file.
+/// Slices exceeding [`MAX_PIPELINE_CACHE_BYTES`] return an error without writing or creating
+/// temp files so an existing valid cache file is never clobbered.
 /// Writes to a unique same-directory temp file (`create_new`), syncs to disk, and renames it
 /// over `path`, removing the temp file best-effort on failure.
 pub(crate) fn save_pipeline_cache_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    save_pipeline_cache_atomic_with_cap(path, bytes, MAX_PIPELINE_CACHE_BYTES)
+}
+
+fn save_pipeline_cache_atomic_with_cap(path: &Path, bytes: &[u8], max_bytes: usize) -> Result<()> {
     if bytes.is_empty() {
         return Ok(());
+    }
+    if bytes.len() > max_bytes {
+        anyhow::bail!("{}", oversize_save_warning(max_bytes));
     }
     write_bytes_atomic(path, bytes, "--pipeline-cache", true)
 }
@@ -198,6 +223,7 @@ fn default_platform_cache_path(
 /// after `SessionHostGpu` is revoked and before `vkDestroyPipelineCache` runs on final drop.
 pub(crate) struct PipelineCacheSaver {
     path: PathBuf,
+    max_bytes: usize,
     fetch_fn: Option<PipelineCacheFetchFn>,
     warn_fn: PipelineCacheWarnFn,
 }
@@ -219,6 +245,7 @@ impl PipelineCacheSaver {
     {
         Self {
             path,
+            max_bytes: MAX_PIPELINE_CACHE_BYTES,
             fetch_fn: Some(Box::new(move || vk_host.pipeline_cache_data())),
             warn_fn: Box::new(warn),
         }
@@ -230,8 +257,18 @@ impl PipelineCacheSaver {
         F: FnOnce() -> GpuResult<Vec<u8>> + Send + 'static,
         W: FnMut(&str) + Send + 'static,
     {
+        Self::with_fetcher_and_cap(path, MAX_PIPELINE_CACHE_BYTES, fetch, warn)
+    }
+
+    #[cfg(test)]
+    fn with_fetcher_and_cap<F, W>(path: PathBuf, max_bytes: usize, fetch: F, warn: W) -> Self
+    where
+        F: FnOnce() -> GpuResult<Vec<u8>> + Send + 'static,
+        W: FnMut(&str) + Send + 'static,
+    {
         Self {
             path,
+            max_bytes,
             fetch_fn: Some(Box::new(fetch)),
             warn_fn: Box::new(warn),
         }
@@ -255,7 +292,16 @@ impl PipelineCacheSaver {
         if bytes.is_empty() {
             return;
         }
-        if save_pipeline_cache_atomic(&self.path, &bytes).is_err() {
+        if bytes.len() > self.max_bytes {
+            (self.warn_fn)(&oversize_save_warning(self.max_bytes));
+            return;
+        }
+        let save_res = if self.max_bytes == MAX_PIPELINE_CACHE_BYTES {
+            save_pipeline_cache_atomic(&self.path, &bytes)
+        } else {
+            save_pipeline_cache_atomic_with_cap(&self.path, &bytes, self.max_bytes)
+        };
+        if save_res.is_err() {
             (self.warn_fn)("failed to save pipeline cache");
         }
     }
@@ -281,6 +327,129 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn pipeline_cache_cap_is_one_gib() {
+        assert_eq!(MAX_PIPELINE_CACHE_BYTES, 1024 * 1024 * 1024);
+        assert_eq!(
+            oversize_warning(MAX_PIPELINE_CACHE_BYTES),
+            "pipeline cache exceeds 1 GiB limit; starting empty"
+        );
+        assert_eq!(
+            oversize_save_warning(MAX_PIPELINE_CACHE_BYTES),
+            "pipeline cache exceeds 1 GiB limit; skipping save"
+        );
+    }
+
+    #[test]
+    fn save_rejects_oversize_bytes_without_clobbering_or_temp_leftovers() {
+        let dir = unique_temp_dir("save-oversize");
+        let path = dir.join("vk_cache.bin");
+
+        // Rejecting oversize bytes when no file exists must leave the directory empty.
+        let err_missing = save_pipeline_cache_atomic_with_cap(&path, &[0xABu8; 65], 64)
+            .unwrap_err()
+            .to_string();
+        assert!(err_missing.contains("exceeds"), "{err_missing}");
+        assert!(err_missing.contains("skipping save"), "{err_missing}");
+        assert!(
+            !err_missing.contains(&dir.to_string_lossy().to_string()),
+            "{err_missing}"
+        );
+        assert!(!path.exists());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+
+        // Existing valid cache file must be preserved byte-for-byte with no temp leftovers.
+        save_pipeline_cache_atomic_with_cap(&path, b"keep-me", 64).unwrap();
+        let err_existing = save_pipeline_cache_atomic_with_cap(&path, &[0xCDu8; 65], 64)
+            .unwrap_err()
+            .to_string();
+        assert!(err_existing.contains("exceeds"), "{err_existing}");
+        assert!(err_existing.contains("skipping save"), "{err_existing}");
+        assert!(
+            !err_existing.contains(&dir.to_string_lossy().to_string()),
+            "{err_existing}"
+        );
+        assert_eq!(
+            load_pipeline_cache_bytes_with_cap(&path, 64),
+            Ok(b"keep-me".to_vec())
+        );
+        let entries: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["vk_cache.bin"]);
+
+        // Exact cap succeeds.
+        save_pipeline_cache_atomic_with_cap(&path, &[0xEFu8; 64], 64).unwrap();
+        assert_eq!(
+            load_pipeline_cache_bytes_with_cap(&path, 64),
+            Ok(vec![0xEFu8; 64])
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saver_save_once_skips_oversize_with_privacy_safe_warning() {
+        let dir = unique_temp_dir("saver-oversize");
+        let path = dir.join("vk_cache.bin");
+        save_pipeline_cache_atomic_with_cap(&path, b"keep-me", 64).unwrap();
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let warnings = Arc::new(Mutex::new(Vec::<String>::new()));
+        let calls_bg = Arc::clone(&calls);
+        let warnings_bg = Arc::clone(&warnings);
+        let mut saver = PipelineCacheSaver::with_fetcher_and_cap(
+            path.clone(),
+            64,
+            move || {
+                calls_bg.fetch_add(1, Ordering::Relaxed);
+                Ok(vec![0xAAu8; 65])
+            },
+            move |msg| warnings_bg.lock().unwrap().push(msg.to_string()),
+        );
+        saver.save_once();
+        saver.save_once();
+
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        let recorded = warnings.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert!(recorded[0].contains("exceeds"), "{}", recorded[0]);
+        assert!(recorded[0].contains("skipping save"), "{}", recorded[0]);
+        assert!(
+            !recorded[0].contains(&dir.to_string_lossy().to_string()),
+            "{}",
+            recorded[0]
+        );
+        assert_eq!(
+            load_pipeline_cache_bytes_with_cap(&path, 64),
+            Ok(b"keep-me".to_vec())
+        );
+        let entries: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["vk_cache.bin"]);
+
+        // Exact cap succeeds silently via PipelineCacheSaver.
+        let ok_warnings = Arc::new(Mutex::new(Vec::<String>::new()));
+        let ok_warnings_bg = Arc::clone(&ok_warnings);
+        let mut ok_saver = PipelineCacheSaver::with_fetcher_and_cap(
+            path.clone(),
+            64,
+            || Ok(vec![0x42u8; 64]),
+            move |msg| ok_warnings_bg.lock().unwrap().push(msg.to_string()),
+        );
+        ok_saver.save_once();
+        assert!(ok_warnings.lock().unwrap().is_empty());
+        assert_eq!(
+            load_pipeline_cache_bytes_with_cap(&path, 64),
+            Ok(vec![0x42u8; 64])
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
