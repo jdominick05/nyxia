@@ -1,24 +1,217 @@
 //! `ID3D12Resource` COM object and sound `Map`/`Unmap` shadow-buffer staging.
 
-use std::collections::HashSet;
-use std::ffi::c_void;
+use std::collections::{HashMap, HashSet};
+use std::ffi::{OsStr, c_void};
 use std::mem::align_of;
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::ops::Range;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
+use std::time::Instant;
 
-use gantry_host_api::resource::{Format, MemoryClass};
-use gantry_host_api::{BufferId, GpuResult, HostGpu, TextureId};
+use gantry_host_api::command::Extent3;
+use gantry_host_api::resource::{
+    Format, MemoryClass, ResourceState as GpuResourceState, TextureDesc, TextureUsage,
+};
+use gantry_host_api::{BufferId, GpuError, GpuResult, HostGpu, TextureId};
 
 use crate::com::{
     ComImpl, ComObject, ComPtr, E_FAIL, E_INVALIDARG, E_NOTIMPL, GUID, HRESULT,
     IID_ID3D12DEVICE_CHILD, IID_ID3D12OBJECT, IID_ID3D12PAGEABLE, IID_ID3D12RESOURCE, IUnknownVtbl,
     S_OK, unknown_vtbl,
 };
-use crate::exports::{GuestMemoryPin, GuestResourceAllocator, VirtualAllocationQueryCallback};
+use crate::exports::{
+    DirtyPagePoll, DirtyPageTracker, GuestMemoryPin, GuestResourceAllocator,
+    VirtualAllocationQueryCallback, WatchedBufferMemory,
+};
 use crate::types::{
     D3D12_GPU_VIRTUAL_ADDRESS, D3D12_HEAP_FLAGS, D3D12_HEAP_PROPERTIES, D3D12_RANGE,
-    D3D12_RESOURCE_DESC,
+    D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE1D,
 };
+
+/// Coherence dirty state for one subresource of a dual depth+UAV texture pair.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DirtyState {
+    /// Both depth and storage companion backings match (or companion is not yet allocated).
+    Clean,
+    /// Primary depth texture holds newer data than the storage companion.
+    DepthDirty,
+    /// Storage companion texture holds newer data than the primary depth texture.
+    StorageDirty,
+}
+
+/// Per-subresource coherence and tracked host resource state for a dual depth+UAV pair.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SubresourceSync {
+    /// Which backing currently holds the latest contents.
+    pub dirty: DirtyState,
+    /// Last tracked host state for this subresource on the primary depth texture.
+    pub depth_state: GpuResourceState,
+    /// Last tracked host state for this subresource on the storage companion texture.
+    pub storage_state: GpuResourceState,
+}
+
+/// Shared registry mapping primary depth `TextureId`s to their [`DualDepthUavState`].
+pub type DualDepthUavRegistry = RwLock<HashMap<TextureId, Arc<DualDepthUavState>>>;
+
+/// Shared state linking a primary depth texture with its lazy, format-locked storage companion
+/// for Xbox-origin slot-133 depth+UAV placed resources.
+pub struct DualDepthUavState {
+    /// Primary depth texture ID (created without `unordered_access`).
+    pub depth_id: TextureId,
+    /// Primary depth format (`Format::D16Unorm` or `Format::D32Float`).
+    pub depth_format: Format,
+    /// Texture dimension (`D3D12_RESOURCE_DIMENSION_TEXTURE1D` or `TEXTURE2D`).
+    pub dimension: u32,
+    /// Texture width in texels.
+    pub width: u32,
+    /// Texture height in texels (`1` for 1D).
+    pub height: u32,
+    /// Array layer count (`>= 1`).
+    pub depth_or_array: u32,
+    /// Mip level count (`>= 1`).
+    pub mip_levels: u32,
+    /// Lazily created, format-locked storage companion texture `(id, format)`.
+    pub storage: Mutex<Option<(TextureId, Format)>>,
+    /// Whether at least one depth-format SRV has been written against `depth_id`.
+    pub has_depth_srv: AtomicBool,
+    /// Whether at least one color-format SRV has been written against `storage_id`.
+    pub has_storage_srv: AtomicBool,
+    /// Per-subresource coherence state indexed by `mip + layer * mip_levels`.
+    pub coherence: Mutex<Vec<SubresourceSync>>,
+}
+
+impl DualDepthUavState {
+    /// Construct initial dual depth+UAV state for a freshly created depth texture.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        depth_id: TextureId,
+        depth_format: Format,
+        dimension: u32,
+        width: u32,
+        height: u32,
+        depth_or_array: u32,
+        mip_levels: u32,
+        initial_state: GpuResourceState,
+    ) -> Self {
+        let layers = depth_or_array.max(1);
+        let mips = mip_levels.max(1);
+        let count = (layers as usize).saturating_mul(mips as usize);
+        let coherence = vec![
+            SubresourceSync {
+                dirty: DirtyState::Clean,
+                depth_state: initial_state,
+                storage_state: GpuResourceState::Common,
+            };
+            count
+        ];
+        Self {
+            depth_id,
+            depth_format,
+            dimension,
+            width: width.max(1),
+            height: if dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D {
+                1
+            } else {
+                height.max(1)
+            },
+            depth_or_array: layers,
+            mip_levels: mips,
+            storage: Mutex::new(None),
+            has_depth_srv: AtomicBool::new(false),
+            has_storage_srv: AtomicBool::new(false),
+            coherence: Mutex::new(coherence),
+        }
+    }
+
+    /// Return `true` when `requested` is a valid bit-compatible color companion format for
+    /// `depth_format`.
+    pub const fn compatible_storage_format(depth_format: Format, requested: Format) -> bool {
+        match depth_format {
+            Format::D16Unorm => matches!(
+                requested,
+                Format::R16Unorm | Format::R16Uint | Format::R16Float
+            ),
+            Format::D32Float => matches!(
+                requested,
+                Format::R32Float | Format::R32Uint | Format::R32Sint
+            ),
+            _ => false,
+        }
+    }
+
+    /// Return the currently locked storage companion `(TextureId, Format)`, if allocated.
+    pub fn storage_id(&self) -> Option<(TextureId, Format)> {
+        *self.storage.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Return the flat coherence table index for `(mip, layer)`.
+    pub fn subresource_index(&self, mip: u32, layer: u32) -> Option<usize> {
+        if mip >= self.mip_levels || layer >= self.depth_or_array {
+            return None;
+        }
+        Some((mip + layer * self.mip_levels) as usize)
+    }
+
+    /// Return the texel extent for one mip level.
+    pub fn mip_extent(&self, mip: u32) -> Extent3 {
+        Extent3::new(
+            (self.width >> mip).max(1),
+            if self.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D {
+                1
+            } else {
+                (self.height >> mip).max(1)
+            },
+            1,
+        )
+    }
+
+    /// Lazily create and lock the storage companion texture on first UAV or color-SRV view.
+    ///
+    /// Returns an explicit error string if `requested_fmt` is incompatible with `depth_format`,
+    /// conflicts with the already-locked companion format, or fails host creation.
+    pub fn ensure_storage(
+        &self,
+        host: &dyn HostGpu,
+        requested_fmt: Format,
+    ) -> Result<(TextureId, Format), &'static str> {
+        if !Self::compatible_storage_format(self.depth_format, requested_fmt) {
+            return Err("incompatible_storage_format");
+        }
+        let mut guard = self.storage.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some((id, locked_fmt)) = *guard {
+            if locked_fmt == requested_fmt {
+                return Ok((id, locked_fmt));
+            }
+            return Err("storage_format_conflict");
+        }
+        let usage = TextureUsage {
+            sampled: true,
+            render_target: false,
+            depth_stencil: false,
+            unordered_access: true,
+            copy_source: true,
+            copy_dest: true,
+        };
+        let tex_desc = if self.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D {
+            TextureDesc::texture_1d(self.width, requested_fmt, usage)
+        } else {
+            TextureDesc::texture_2d(self.width, self.height, requested_fmt, usage)
+        }
+        .with_layers(self.depth_or_array)
+        .with_mips(self.mip_levels)
+        .in_memory(MemoryClass::Device)
+        .starting_in(GpuResourceState::Common);
+        let id = host.create_texture(&tex_desc).map_err(|err| match err {
+            GpuError::InvalidArgument(_) => "host_invalid_arg",
+            GpuError::Unsupported(_) => "host_unsupported",
+            GpuError::OutOfMemory => "host_oom",
+            GpuError::DeviceLost => "host_device_lost",
+            _ => "host_create_storage_failed",
+        })?;
+        *guard = Some((id, requested_fmt));
+        Ok((id, requested_fmt))
+    }
+}
 
 /// Underlying Gantry resource handle.
 #[derive(Clone, Copy, Debug)]
@@ -34,9 +227,184 @@ pub enum ResourceHandle {
     },
 }
 
+/// Minimum shadow-buffer size (16 KiB) eligible for OS dirty-page write watching.
+pub const DIRTY_PAGE_WATCH_MIN_BYTES: usize = 16 * 1024;
+
+/// Parse the `NYXIA_UPLOAD_FORCE_FULL_FLUSH` kill-switch value (`"1"` enables full-range flushes).
+#[must_use]
+pub fn parse_force_full_flush_env(value: Option<&OsStr>) -> bool {
+    value == Some(OsStr::new("1"))
+}
+
+/// Returns `true` when `NYXIA_UPLOAD_FORCE_FULL_FLUSH=1` forces conservative full-range upload
+/// flushes for A/B bisection.
+#[must_use]
+pub fn upload_force_full_flush() -> bool {
+    static FORCE_FULL: OnceLock<bool> = OnceLock::new();
+    *FORCE_FULL.get_or_init(|| {
+        parse_force_full_flush_env(std::env::var_os("NYXIA_UPLOAD_FORCE_FULL_FLUSH").as_deref())
+    })
+}
+
+/// Normalize an optional `D3D12_RANGE` written range against `size`.
+///
+/// - `None` (null pointer) conservatively yields `Some(0..size)` (or `None` when `size == 0`).
+/// - `end <= begin` (including `{0, 0}`) or `begin >= size` yields `None` (0 bytes written).
+/// - Otherwise returns `Some(begin..end.min(size))`.
+pub(crate) fn normalize_written_range(
+    range: Option<D3D12_RANGE>,
+    size: usize,
+) -> Option<Range<usize>> {
+    if size == 0 {
+        return None;
+    }
+    let Some(r) = range else {
+        return Some(0..size);
+    };
+    if r.end <= r.begin || r.begin >= size {
+        return None;
+    }
+    let end = r.end.min(size);
+    (end > r.begin).then_some(r.begin..end)
+}
+
+fn union_range(a: Option<Range<usize>>, b: Option<Range<usize>>) -> Option<Range<usize>> {
+    match (a, b) {
+        (None, x) | (x, None) => x,
+        (Some(ra), Some(rb)) => Some(ra.start.min(rb.start)..ra.end.max(rb.end)),
+    }
+}
+
+/// Sort and merge overlapping or contiguous dirty byte-offset spans.
+fn merge_spans(spans: &mut Vec<Range<usize>>) {
+    if spans.len() <= 1 {
+        return;
+    }
+    spans.sort_unstable_by_key(|r| (r.start, r.end));
+    let mut write = 0usize;
+    for read in 1..spans.len() {
+        let next = spans[read].clone();
+        if next.start <= spans[write].end {
+            spans[write].end = spans[write].end.max(next.end);
+        } else {
+            write += 1;
+            spans[write] = next;
+        }
+    }
+    spans.truncate(write + 1);
+}
+
+/// Convert OS dirty page base virtual addresses into sorted, coalesced byte-offset spans clamped
+/// to `[0..logical_size)`.
+///
+/// Returns `None` if `page_size` is invalid or any reported address falls outside
+/// `[base_addr..base_addr + region_capacity)`, signalling the caller to fall back to a full flush.
+pub(crate) fn coalesce_dirty_pages(
+    dirty_addrs: &mut [usize],
+    base_addr: usize,
+    region_capacity: usize,
+    page_size: usize,
+    logical_size: usize,
+) -> Option<Vec<Range<usize>>> {
+    if logical_size == 0 {
+        return Some(Vec::new());
+    }
+    if page_size == 0 || !page_size.is_power_of_two() {
+        return None;
+    }
+    if dirty_addrs.is_empty() {
+        return Some(Vec::new());
+    }
+    let region_end = base_addr.checked_add(region_capacity)?;
+    dirty_addrs.sort_unstable();
+    let mut spans: Vec<Range<usize>> = Vec::new();
+    for &addr in dirty_addrs.iter() {
+        if addr < base_addr || addr >= region_end {
+            return None;
+        }
+        let offset = (addr - base_addr) & !(page_size - 1);
+        if offset >= logical_size {
+            continue;
+        }
+        let end = offset.saturating_add(page_size).min(logical_size);
+        if let Some(last) = spans.last_mut()
+            && offset <= last.end
+        {
+            last.end = last.end.max(end);
+            continue;
+        }
+        spans.push(offset..end);
+    }
+    Some(spans)
+}
+
+enum ShadowBacking {
+    Heap(Box<[u8]>),
+    Watched {
+        memory: Box<dyn WatchedBufferMemory>,
+        logical_size: usize,
+    },
+}
+
+impl ShadowBacking {
+    fn len(&self) -> usize {
+        match self {
+            ShadowBacking::Heap(data) => data.len(),
+            ShadowBacking::Watched { logical_size, .. } => *logical_size,
+        }
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            ShadowBacking::Heap(data) => data,
+            ShadowBacking::Watched {
+                memory,
+                logical_size,
+            } => {
+                if *logical_size == 0 {
+                    return &[];
+                }
+                // SAFETY: `WatchedBufferMemory` guarantees `[base_addr..base_addr + capacity)`
+                // is committed, readable, and `capacity >= logical_size` until dropped.
+                unsafe {
+                    std::slice::from_raw_parts(memory.base_addr() as *const u8, *logical_size)
+                }
+            }
+        }
+    }
+
+    fn as_mut_ptr(&mut self) -> *mut u8 {
+        match self {
+            ShadowBacking::Heap(data) => data.as_mut_ptr(),
+            ShadowBacking::Watched { memory, .. } => memory.base_addr() as *mut u8,
+        }
+    }
+}
+
 struct ShadowBuffer {
-    data: Box<[u8]>,
+    backing: ShadowBacking,
     map_count: u32,
+    pending_dirty: Option<Range<usize>>,
+}
+
+/// Per-resource outcome returned by [`ResourceInner::flush_upload_detailed`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct UploadFlushOutcome {
+    pub(crate) buffers: u64,
+    pub(crate) shadow_bytes: u64,
+    pub(crate) guest_va_sync_bytes: u64,
+    pub(crate) skipped_clean: u64,
+}
+
+impl UploadFlushOutcome {
+    const fn skipped_clean() -> Self {
+        Self {
+            buffers: 0,
+            shadow_bytes: 0,
+            guest_va_sync_bytes: 0,
+            skipped_clean: 1,
+        }
+    }
 }
 
 /// Owned guest allocation paired with the allocator that produced it.
@@ -181,6 +549,12 @@ pub struct ResourceInner {
     external_host_import_pin: Option<Box<dyn GuestMemoryPin>>,
     /// Optional guest-VA sync source for unaligned console placed upload buffers.
     guest_va_sync: Option<GuestVaSync>,
+    /// Optional dual depth+UAV companion state for Xbox-origin slot-133 depth+UAV resources.
+    pub dual_depth_uav: Option<Arc<DualDepthUavState>>,
+    /// Optional OS dirty-page tracker factory for shadow-buffered upload buffers `>= 16 KiB`.
+    dirty_page_tracker: Option<Arc<dyn DirtyPageTracker>>,
+    /// Shared kill-switch forcing conservative full-range upload flushes.
+    force_full_flush: Arc<AtomicBool>,
     /// Optional cleanup hook invoked before the host resource handle is destroyed on drop.
     on_drop: Option<Box<dyn FnOnce() + Send + Sync>>,
 }
@@ -194,17 +568,36 @@ impl ResourceInner {
                 .is_some_and(|allocation| allocation.imported)
     }
 
+    fn flush_span(&self, buf_id: BufferId, data: &[u8], span: Range<usize>) -> GpuResult<u64> {
+        let len = span.end.saturating_sub(span.start);
+        if len == 0 {
+            return Ok(0);
+        }
+        let mut mapped = self
+            .host
+            .map_buffer(buf_id, span.start as u64, len as u64)?;
+        let write_res = mapped.write(0, &data[span]);
+        self.host.unmap_buffer(mapped);
+        write_res?;
+        Ok(len as u64)
+    }
+
     /// Flush shadow buffer or guest-VA UMA contents to the host Upload buffer if active.
     pub fn flush_upload_if_mapped(&self) -> GpuResult<()> {
+        let _ = self.flush_upload_detailed()?;
+        Ok(())
+    }
+
+    pub(crate) fn flush_upload_detailed(&self) -> GpuResult<UploadFlushOutcome> {
         let ResourceHandle::Buffer(buf_id) = self.handle else {
-            return Ok(());
+            return Ok(UploadFlushOutcome::default());
         };
         if self.memory_class != MemoryClass::Upload {
-            return Ok(());
+            return Ok(UploadFlushOutcome::default());
         }
         if self.is_imported() {
             // Imported Upload memory is coherent; direct Map writes need no staging copy.
-            return Ok(());
+            return Ok(UploadFlushOutcome::default());
         }
         if let Some(sync) = self.guest_va_sync.as_ref() {
             // Console UMA writes directly to `resource_location` without `Map()`.
@@ -223,24 +616,94 @@ impl ResourceInner {
                 let write_res = mapped.write(0, src);
                 self.host.unmap_buffer(mapped);
                 write_res?;
+                return Ok(UploadFlushOutcome {
+                    buffers: 1,
+                    shadow_bytes: 0,
+                    guest_va_sync_bytes: sync.size as u64,
+                    skipped_clean: 0,
+                });
             }
-            return Ok(());
+            return Ok(UploadFlushOutcome::default());
         }
-        let guard = self.shadow.lock().unwrap_or_else(|p| p.into_inner());
-        let Some(shadow) = guard.as_ref() else {
-            return Ok(());
+        let mut guard = self.shadow.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(shadow) = guard.as_mut() else {
+            return Ok(UploadFlushOutcome::default());
         };
         if shadow.map_count == 0 {
-            return Ok(());
+            return Ok(UploadFlushOutcome::default());
         }
-        let size = shadow.data.len() as u64;
+        let size = shadow.backing.len();
         if size == 0 {
-            return Ok(());
+            return Ok(UploadFlushOutcome::default());
         }
-        let mut mapped = self.host.map_buffer(buf_id, 0, size)?;
-        mapped.write(0, &shadow.data)?;
-        self.host.unmap_buffer(mapped);
-        Ok(())
+        let force_full = self.force_full_flush.load(Ordering::Relaxed);
+        if force_full {
+            shadow.pending_dirty = None;
+            let bytes = self.flush_span(buf_id, shadow.backing.as_slice(), 0..size)?;
+            return Ok(UploadFlushOutcome {
+                buffers: 1,
+                shadow_bytes: bytes,
+                guest_va_sync_bytes: 0,
+                skipped_clean: 0,
+            });
+        }
+        let pending = shadow.pending_dirty.take();
+        match &shadow.backing {
+            ShadowBacking::Heap(data) => {
+                let bytes = self.flush_span(buf_id, data, 0..size)?;
+                Ok(UploadFlushOutcome {
+                    buffers: 1,
+                    shadow_bytes: bytes,
+                    guest_va_sync_bytes: 0,
+                    skipped_clean: 0,
+                })
+            }
+            ShadowBacking::Watched {
+                memory,
+                logical_size,
+            } => {
+                // Soundness invariant (reset-before-read): poll with reset=true BEFORE reading
+                // any bytes so concurrent guest CPU stores re-arm the dirty bit for next submit.
+                let poll = memory.poll_dirty_pages(true);
+                let maybe_spans = match poll {
+                    DirtyPagePoll::Pages(mut addrs) => coalesce_dirty_pages(
+                        &mut addrs,
+                        memory.base_addr(),
+                        memory.capacity(),
+                        memory.page_size(),
+                        *logical_size,
+                    ),
+                    DirtyPagePoll::Overflow => None,
+                };
+                let Some(mut spans) = maybe_spans else {
+                    let bytes = self.flush_span(buf_id, shadow.backing.as_slice(), 0..size)?;
+                    return Ok(UploadFlushOutcome {
+                        buffers: 1,
+                        shadow_bytes: bytes,
+                        guest_va_sync_bytes: 0,
+                        skipped_clean: 0,
+                    });
+                };
+                if let Some(p) = pending {
+                    spans.push(p);
+                    merge_spans(&mut spans);
+                }
+                if spans.is_empty() {
+                    return Ok(UploadFlushOutcome::skipped_clean());
+                }
+                let src = shadow.backing.as_slice();
+                let mut total_bytes = 0u64;
+                for span in spans {
+                    total_bytes = total_bytes.saturating_add(self.flush_span(buf_id, src, span)?);
+                }
+                Ok(UploadFlushOutcome {
+                    buffers: 1,
+                    shadow_bytes: total_bytes,
+                    guest_va_sync_bytes: 0,
+                    skipped_clean: 0,
+                })
+            }
+        }
     }
 
     fn map(&self, pp_data: *mut *mut c_void) -> HRESULT {
@@ -287,16 +750,45 @@ impl ResourceInner {
             return S_OK;
         }
         let size = self.desc.width;
+        let size_usize = size as usize;
         let mut guard = self.shadow.lock().unwrap_or_else(|p| p.into_inner());
-        let shadow = guard.get_or_insert_with(|| ShadowBuffer {
-            data: vec![0u8; size as usize].into_boxed_slice(),
-            map_count: 0,
+        let shadow = guard.get_or_insert_with(|| {
+            let backing = if self.memory_class == MemoryClass::Upload
+                && size_usize >= DIRTY_PAGE_WATCH_MIN_BYTES
+                && let Some(tracker) = self.dirty_page_tracker.as_ref()
+                && let Some(memory) = tracker.allocate_watched(size_usize)
+                && memory.capacity() >= size_usize
+            {
+                ShadowBacking::Watched {
+                    memory,
+                    logical_size: size_usize,
+                }
+            } else {
+                ShadowBacking::Heap(vec![0u8; size_usize].into_boxed_slice())
+            };
+            ShadowBuffer {
+                backing,
+                map_count: 0,
+                pending_dirty: None,
+            }
         });
         if self.memory_class == MemoryClass::Readback && shadow.map_count == 0 && size > 0 {
             let Ok(mut mapped) = self.host.map_buffer(buf_id, 0, size) else {
                 return E_FAIL;
             };
-            if mapped.read(0, &mut shadow.data).is_err() {
+            let dst = match &mut shadow.backing {
+                ShadowBacking::Heap(data) => data.as_mut(),
+                ShadowBacking::Watched {
+                    memory,
+                    logical_size,
+                } => {
+                    // SAFETY: `memory` is committed, writable, and has capacity >= logical_size.
+                    unsafe {
+                        std::slice::from_raw_parts_mut(memory.base_addr() as *mut u8, *logical_size)
+                    }
+                }
+            };
+            if mapped.read(0, dst).is_err() {
                 self.host.unmap_buffer(mapped);
                 return E_FAIL;
             }
@@ -304,14 +796,14 @@ impl ResourceInner {
         }
         shadow.map_count = shadow.map_count.saturating_add(1);
         if !pp_data.is_null() {
-            // SAFETY: Caller passed a valid output pointer; `shadow.data` is heap-allocated
-            // (`Box<[u8]>`) and stays at a stable address for the lifetime of `ResourceInner`.
-            unsafe { *pp_data = shadow.data.as_mut_ptr() as *mut c_void };
+            // SAFETY: Caller passed a valid output pointer; `shadow.backing` stays at a stable
+            // heap/virtual address for the lifetime of `ResourceInner`.
+            unsafe { *pp_data = shadow.backing.as_mut_ptr() as *mut c_void };
         }
         S_OK
     }
 
-    fn unmap(&self) {
+    fn unmap(&self, written_range: Option<D3D12_RANGE>) {
         let ResourceHandle::Buffer(buf_id) = self.handle else {
             return;
         };
@@ -332,9 +824,33 @@ impl ResourceInner {
                     .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
                         count.checked_sub(1)
                     });
-            let _ = self.flush_upload_if_mapped();
+            let started = Instant::now();
+            if let Ok(outcome) = self.flush_upload_detailed()
+                && (outcome.buffers > 0 || outcome.skipped_clean > 0)
+            {
+                let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+                crate::trace::upload_flush_stats().record_unmap_flush(
+                    outcome.buffers,
+                    outcome.shadow_bytes,
+                    outcome.guest_va_sync_bytes,
+                    elapsed_us,
+                    outcome.skipped_clean,
+                );
+                crate::trace::trace_upload_flush(
+                    "unmap",
+                    outcome.buffers,
+                    outcome
+                        .shadow_bytes
+                        .saturating_add(outcome.guest_va_sync_bytes),
+                    outcome.shadow_bytes,
+                    outcome.guest_va_sync_bytes,
+                    outcome.skipped_clean,
+                    elapsed_us,
+                );
+            }
             return;
         }
+        let started = Instant::now();
         let mut guard = self.shadow.lock().unwrap_or_else(|p| p.into_inner());
         let Some(shadow) = guard.as_mut() else {
             return;
@@ -343,13 +859,66 @@ impl ResourceInner {
             return;
         }
         shadow.map_count -= 1;
-        if self.memory_class == MemoryClass::Upload && !shadow.data.is_empty() {
-            let size = shadow.data.len() as u64;
-            if let Ok(mut mapped) = self.host.map_buffer(buf_id, 0, size) {
-                let _ = mapped.write(0, &shadow.data);
-                self.host.unmap_buffer(mapped);
-            }
+        if self.memory_class != MemoryClass::Upload {
+            return;
         }
+        let size = shadow.backing.len();
+        if size == 0 {
+            return;
+        }
+        if self.force_full_flush.load(Ordering::Relaxed) {
+            shadow.pending_dirty = None;
+            if let ShadowBacking::Watched { memory, .. } = &shadow.backing {
+                memory.reset_dirty_pages();
+            }
+            let bytes = self
+                .flush_span(buf_id, shadow.backing.as_slice(), 0..size)
+                .unwrap_or(0);
+            let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+            crate::trace::upload_flush_stats().record_unmap_flush(
+                u64::from(bytes > 0),
+                bytes,
+                0,
+                elapsed_us,
+                0,
+            );
+            crate::trace::trace_upload_flush(
+                "unmap",
+                u64::from(bytes > 0),
+                bytes,
+                bytes,
+                0,
+                0,
+                elapsed_us,
+            );
+            return;
+        }
+        let normalized = normalize_written_range(written_range, size);
+        shadow.pending_dirty = union_range(shadow.pending_dirty.take(), normalized);
+        if shadow.map_count > 0 {
+            // Preserve pending dirty bytes owed by remaining live mappings.
+            return;
+        }
+        let Some(span) = shadow.pending_dirty.take() else {
+            let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+            crate::trace::upload_flush_stats().record_unmap_flush(0, 0, 0, elapsed_us, 1);
+            crate::trace::trace_upload_flush("unmap", 0, 0, 0, 0, 1, elapsed_us);
+            return;
+        };
+        if span.start == 0
+            && span.end == size
+            && let ShadowBacking::Watched { memory, .. } = &shadow.backing
+        {
+            // Reset-before-read for full-buffer flush on final unmap.
+            memory.reset_dirty_pages();
+        }
+        let bytes = self
+            .flush_span(buf_id, shadow.backing.as_slice(), span)
+            .unwrap_or(0);
+        let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+        let buffers = u64::from(bytes > 0);
+        crate::trace::upload_flush_stats().record_unmap_flush(buffers, bytes, 0, elapsed_us, 0);
+        crate::trace::trace_upload_flush("unmap", buffers, bytes, bytes, 0, 0, elapsed_us);
     }
 }
 
@@ -382,6 +951,16 @@ impl Drop for ResourceInner {
                 if let Some(on_drop) = self.on_drop.take() {
                     on_drop();
                 }
+                if let Some(dual) = self.dual_depth_uav.take() {
+                    if let Some((storage_id, _)) = dual
+                        .storage
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .take()
+                    {
+                        self.host.destroy_texture(storage_id);
+                    }
+                }
                 self.host.destroy_texture(id);
                 if let Some(allocation) = self.guest_allocation.take() {
                     allocation.free();
@@ -392,12 +971,42 @@ impl Drop for ResourceInner {
 }
 
 /// Device-wide tracker of live Upload resources for persistent-map flushing on submit.
-#[derive(Default)]
 pub struct UploadTracker {
     uploads: Mutex<Vec<Weak<ResourceInner>>>,
+    dirty_page_tracker: Option<Arc<dyn DirtyPageTracker>>,
+    force_full_flush: Arc<AtomicBool>,
+}
+
+impl Default for UploadTracker {
+    fn default() -> Self {
+        Self::with_dirty_page_tracker(None)
+    }
 }
 
 impl UploadTracker {
+    /// Construct an [`UploadTracker`] with an optional OS dirty-page tracker factory.
+    #[must_use]
+    pub fn with_dirty_page_tracker(dirty_page_tracker: Option<Arc<dyn DirtyPageTracker>>) -> Self {
+        Self {
+            uploads: Mutex::new(Vec::new()),
+            dirty_page_tracker,
+            force_full_flush: Arc::new(AtomicBool::new(upload_force_full_flush())),
+        }
+    }
+
+    pub(crate) fn dirty_page_tracker(&self) -> Option<Arc<dyn DirtyPageTracker>> {
+        self.dirty_page_tracker.clone()
+    }
+
+    pub(crate) fn force_full_flush_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.force_full_flush)
+    }
+
+    /// Override the full-range flush kill-switch for this tracker (used in tests and benchmarks).
+    pub fn set_force_full_flush(&self, force: bool) {
+        self.force_full_flush.store(force, Ordering::Relaxed);
+    }
+
     /// Register an Upload resource.
     pub fn register(&self, res: &Arc<ResourceInner>) {
         if res.memory_class == MemoryClass::Upload {
@@ -409,17 +1018,69 @@ impl UploadTracker {
     }
 
     /// Flush all currently-mapped Upload resources to `HostGpu`.
+    ///
+    /// Snapshots alive `Arc<ResourceInner>` entries before dropping the `uploads` lock so host
+    /// calls never run under the mutex and a flush `Err` never discards remaining live entries.
     pub fn flush_all_mapped(&self) -> GpuResult<()> {
-        let mut guard = self.uploads.lock().unwrap_or_else(|p| p.into_inner());
-        let mut alive = Vec::with_capacity(guard.len());
-        for weak in guard.drain(..) {
-            if let Some(res) = weak.upgrade() {
-                res.flush_upload_if_mapped()?;
-                alive.push(weak);
+        let started = Instant::now();
+        let snapshot: Vec<Arc<ResourceInner>> = {
+            let mut guard = self.uploads.lock().unwrap_or_else(|p| p.into_inner());
+            let mut alive = Vec::with_capacity(guard.len());
+            guard.retain(|weak| {
+                if let Some(res) = weak.upgrade() {
+                    alive.push(res);
+                    true
+                } else {
+                    false
+                }
+            });
+            alive
+        };
+        let mut buffers = 0u64;
+        let mut shadow_bytes = 0u64;
+        let mut guest_va_sync_bytes = 0u64;
+        let mut skipped_clean = 0u64;
+        let mut first_err: Option<GpuError> = None;
+        for res in snapshot {
+            match res.flush_upload_detailed() {
+                Ok(outcome) => {
+                    buffers = buffers.saturating_add(outcome.buffers);
+                    shadow_bytes = shadow_bytes.saturating_add(outcome.shadow_bytes);
+                    guest_va_sync_bytes =
+                        guest_va_sync_bytes.saturating_add(outcome.guest_va_sync_bytes);
+                    skipped_clean = skipped_clean.saturating_add(outcome.skipped_clean);
+                }
+                Err(err) => {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
             }
         }
-        *guard = alive;
-        Ok(())
+        if buffers > 0 || skipped_clean > 0 {
+            let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+            let total_bytes = shadow_bytes.saturating_add(guest_va_sync_bytes);
+            crate::trace::upload_flush_stats().record_submit_batch(
+                buffers,
+                shadow_bytes,
+                guest_va_sync_bytes,
+                elapsed_us,
+                skipped_clean,
+            );
+            crate::trace::trace_upload_flush(
+                "submit",
+                buffers,
+                total_bytes,
+                shadow_bytes,
+                guest_va_sync_bytes,
+                skipped_clean,
+                elapsed_us,
+            );
+        }
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
     }
 }
 
@@ -598,6 +1259,7 @@ pub fn new_resource(
         None,
         None,
         None,
+        None,
     )
 }
 
@@ -628,6 +1290,40 @@ pub(crate) fn new_resource_with_drop_hook(
         None,
         None,
         None,
+        None,
+        Some(on_drop),
+    )
+}
+
+/// Create an `ID3D12Resource` COM object backed by a dual depth+UAV companion texture pair.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn new_resource_with_dual_depth_uav(
+    host: Arc<dyn HostGpu>,
+    handle: ResourceHandle,
+    desc: D3D12_RESOURCE_DESC,
+    heap_props: D3D12_HEAP_PROPERTIES,
+    heap_flags: D3D12_HEAP_FLAGS,
+    memory_class: MemoryClass,
+    gpu_address: D3D12_GPU_VIRTUAL_ADDRESS,
+    upload_tracker: &UploadTracker,
+    dual_depth_uav: Arc<DualDepthUavState>,
+    on_drop: Box<dyn FnOnce() + Send + Sync>,
+) -> ComPtr<ID3D12Resource> {
+    new_resource_inner(
+        host,
+        handle,
+        desc,
+        heap_props,
+        heap_flags,
+        memory_class,
+        gpu_address,
+        upload_tracker,
+        false,
+        None,
+        None,
+        None,
+        None,
+        Some(dual_depth_uav),
         Some(on_drop),
     )
 }
@@ -656,6 +1352,7 @@ pub fn new_reserved_resource(
         gpu_address,
         upload_tracker,
         true,
+        None,
         None,
         None,
         None,
@@ -693,6 +1390,7 @@ pub(crate) fn new_resource_with_guest_allocation(
         None,
         None,
         None,
+        None,
     )
 }
 
@@ -724,6 +1422,7 @@ pub(crate) fn new_resource_with_external_host_import(
         None,
         Some(host_import_addr),
         Some(host_import_pin),
+        None,
         None,
         None,
     )
@@ -758,6 +1457,7 @@ pub(crate) fn new_resource_with_guest_va_sync(
         None,
         Some(guest_va_sync),
         None,
+        None,
     )
 }
 
@@ -776,6 +1476,7 @@ fn new_resource_inner(
     external_host_import_addr: Option<usize>,
     external_host_import_pin: Option<Box<dyn GuestMemoryPin>>,
     guest_va_sync: Option<GuestVaSync>,
+    dual_depth_uav: Option<Arc<DualDepthUavState>>,
     on_drop: Option<Box<dyn FnOnce() + Send + Sync>>,
 ) -> ComPtr<ID3D12Resource> {
     let inner = Arc::new(ResourceInner {
@@ -793,6 +1494,9 @@ fn new_resource_inner(
         external_host_import_addr,
         external_host_import_pin,
         guest_va_sync,
+        dual_depth_uav,
+        dirty_page_tracker: upload_tracker.dirty_page_tracker(),
+        force_full_flush: upload_tracker.force_full_flush_flag(),
         on_drop,
     });
     upload_tracker.register(&inner);
@@ -828,13 +1532,19 @@ nyxia_guest_fn! {
 unsafe extern "win64" fn resource_unmap(
     this: *mut c_void,
     _subresource: u32,
-    _written_range: *const D3D12_RANGE,
+    written_range: *const D3D12_RANGE,
 ) {
     // SAFETY: Caller passes a valid `ID3D12Resource`.
     let Some(obj) = (unsafe { ID3D12Resource::from_raw(this) }) else {
         return;
     };
-    obj.state.inner.unmap();
+    // SAFETY: When non-null, caller guarantees `written_range` points to a readable `D3D12_RANGE`.
+    let range = if written_range.is_null() {
+        None
+    } else {
+        Some(unsafe { std::ptr::read(written_range) })
+    };
+    obj.state.inner.unmap(range);
 }
 }
 
@@ -1027,4 +1737,833 @@ unsafe extern "win64" fn stub_read_from_subresource(
 ) -> HRESULT {
     E_NOTIMPL
 }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+    use std::sync::{Arc, Mutex};
+
+    use gantry_host_api::command::{
+        Barrier, BufferCopy, BufferTextureCopy, CommandListKind, DescriptorTable, DispatchArgs,
+        DrawArgs, DrawIndexedArgs, IndexBufferView, RenderPassDesc, RootConstants, RootDescriptor,
+        ScissorRect, SubmitDesc, TextureCopy, VertexBufferView, Viewport,
+    };
+    use gantry_host_api::descriptor::{
+        Descriptor, DescriptorCopy, DescriptorHeapDesc, DescriptorRange,
+    };
+    use gantry_host_api::device::{AdapterInfo, DeviceInfo, Features};
+    use gantry_host_api::mock::MockHost;
+    use gantry_host_api::pipeline::{ComputePipelineDesc, GraphicsPipelineDesc, RootSignatureDesc};
+    use gantry_host_api::resource::{
+        BufferDesc, BufferUsage, GpuAddress, MappedRange, MemoryClass, MemoryHeapDesc,
+        ResourceState as GpuResourceState, TextureDesc, TextureViewDesc,
+    };
+    use gantry_host_api::swapchain::{AcquiredImage, PresentResult, SwapchainDesc, SwapchainInfo};
+    use gantry_host_api::{
+        BufferId, CommandListId, ComputePipelineId, DescriptorHeapId, FenceId, GpuError, GpuResult,
+        GraphicsPipelineId, HeapId, HostGpu, RootSignatureId, SwapchainId, TextureId,
+        TextureViewId,
+    };
+
+    use super::*;
+    use crate::exports::DirtyPagePoll;
+    use crate::types::{
+        D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_DESC, D3D12_HEAP_FLAG_NONE,
+        D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_UPLOAD, D3D12_RANGE, D3D12_RESOURCE_DESC,
+        D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, DXGI_FORMAT_UNKNOWN,
+        DXGI_SAMPLE_DESC,
+    };
+
+    #[derive(Default)]
+    struct RecordingState {
+        map_calls: Vec<(BufferId, u64, u64)>,
+        events: Vec<&'static str>,
+        fail_buffers: HashSet<BufferId>,
+    }
+
+    struct RecordingHost {
+        inner: MockHost,
+        state: Arc<Mutex<RecordingState>>,
+    }
+
+    impl RecordingHost {
+        fn new(events: Arc<Mutex<Vec<&'static str>>>) -> (Arc<Self>, Arc<Mutex<RecordingState>>) {
+            let state = Arc::new(Mutex::new(RecordingState::default()));
+            let host = Arc::new(Self {
+                inner: MockHost::new(),
+                state: Arc::clone(&state),
+            });
+            let _ = events;
+            (host, state)
+        }
+
+        fn with_shared_state(state: Arc<Mutex<RecordingState>>) -> Arc<Self> {
+            Arc::new(Self {
+                inner: MockHost::new(),
+                state,
+            })
+        }
+    }
+
+    impl HostGpu for RecordingHost {
+        fn adapter_info(&self) -> &AdapterInfo {
+            self.inner.adapter_info()
+        }
+        fn device_info(&self) -> DeviceInfo {
+            self.inner.device_info()
+        }
+        fn features(&self) -> &Features {
+            self.inner.features()
+        }
+        fn create_buffer(&self, desc: &BufferDesc) -> GpuResult<BufferId> {
+            self.inner.create_buffer(desc)
+        }
+        fn destroy_buffer(&self, buffer: BufferId) {
+            self.inner.destroy_buffer(buffer);
+        }
+        fn buffer_desc(&self, buffer: BufferId) -> GpuResult<BufferDesc> {
+            self.inner.buffer_desc(buffer)
+        }
+        fn buffer_address(&self, buffer: BufferId) -> GpuResult<GpuAddress> {
+            self.inner.buffer_address(buffer)
+        }
+        fn map_buffer(
+            &self,
+            buffer: BufferId,
+            offset: u64,
+            size: u64,
+        ) -> GpuResult<MappedRange<'_>> {
+            let mut st = self.state.lock().unwrap();
+            st.map_calls.push((buffer, offset, size));
+            st.events.push("host_map");
+            if st.fail_buffers.contains(&buffer) {
+                return Err(GpuError::DeviceLost);
+            }
+            drop(st);
+            self.inner.map_buffer(buffer, offset, size)
+        }
+        fn unmap_buffer(&self, range: MappedRange<'_>) {
+            self.inner.unmap_buffer(range);
+        }
+        fn create_texture(&self, desc: &TextureDesc) -> GpuResult<TextureId> {
+            self.inner.create_texture(desc)
+        }
+        fn destroy_texture(&self, texture: TextureId) {
+            self.inner.destroy_texture(texture);
+        }
+        fn texture_desc(&self, texture: TextureId) -> GpuResult<TextureDesc> {
+            self.inner.texture_desc(texture)
+        }
+        fn create_texture_view(&self, desc: &TextureViewDesc) -> GpuResult<TextureViewId> {
+            self.inner.create_texture_view(desc)
+        }
+        fn destroy_texture_view(&self, view: TextureViewId) {
+            self.inner.destroy_texture_view(view);
+        }
+        fn create_descriptor_heap(&self, desc: &DescriptorHeapDesc) -> GpuResult<DescriptorHeapId> {
+            self.inner.create_descriptor_heap(desc)
+        }
+        fn destroy_descriptor_heap(&self, heap: DescriptorHeapId) {
+            self.inner.destroy_descriptor_heap(heap);
+        }
+        fn write_descriptors(
+            &self,
+            heap: DescriptorHeapId,
+            first: u32,
+            descriptors: &[Descriptor],
+        ) -> GpuResult<()> {
+            self.inner.write_descriptors(heap, first, descriptors)
+        }
+        fn copy_descriptors(&self, copies: &[DescriptorCopy]) -> GpuResult<()> {
+            self.inner.copy_descriptors(copies)
+        }
+        fn descriptors_written(&self, range: DescriptorRange) {
+            self.inner.descriptors_written(range);
+        }
+        fn create_root_signature(
+            &self,
+            desc: &RootSignatureDesc<'_>,
+        ) -> GpuResult<RootSignatureId> {
+            self.inner.create_root_signature(desc)
+        }
+        fn destroy_root_signature(&self, signature: RootSignatureId) {
+            self.inner.destroy_root_signature(signature);
+        }
+        fn create_graphics_pipeline(
+            &self,
+            desc: &GraphicsPipelineDesc<'_>,
+        ) -> GpuResult<GraphicsPipelineId> {
+            self.inner.create_graphics_pipeline(desc)
+        }
+        fn destroy_graphics_pipeline(&self, pipeline: GraphicsPipelineId) {
+            self.inner.destroy_graphics_pipeline(pipeline);
+        }
+        fn create_compute_pipeline(
+            &self,
+            desc: &ComputePipelineDesc<'_>,
+        ) -> GpuResult<ComputePipelineId> {
+            self.inner.create_compute_pipeline(desc)
+        }
+        fn destroy_compute_pipeline(&self, pipeline: ComputePipelineId) {
+            self.inner.destroy_compute_pipeline(pipeline);
+        }
+        fn create_command_list(&self, kind: CommandListKind) -> GpuResult<CommandListId> {
+            self.inner.create_command_list(kind)
+        }
+        fn destroy_command_list(&self, list: CommandListId) {
+            self.inner.destroy_command_list(list);
+        }
+        fn begin_command_list(&self, list: CommandListId) -> GpuResult<()> {
+            self.inner.begin_command_list(list)
+        }
+        fn end_command_list(&self, list: CommandListId) -> GpuResult<()> {
+            self.inner.end_command_list(list)
+        }
+        fn reset_command_list(&self, list: CommandListId) -> GpuResult<()> {
+            self.inner.reset_command_list(list)
+        }
+        fn barriers(&self, list: CommandListId, barriers: &[Barrier]) -> GpuResult<()> {
+            self.inner.barriers(list, barriers)
+        }
+        fn copy_buffer(&self, list: CommandListId, copy: &BufferCopy) -> GpuResult<()> {
+            self.inner.copy_buffer(list, copy)
+        }
+        fn copy_texture(&self, list: CommandListId, copy: &TextureCopy) -> GpuResult<()> {
+            self.inner.copy_texture(list, copy)
+        }
+        fn copy_buffer_to_texture(
+            &self,
+            list: CommandListId,
+            copy: &BufferTextureCopy,
+        ) -> GpuResult<()> {
+            self.inner.copy_buffer_to_texture(list, copy)
+        }
+        fn copy_texture_to_buffer(
+            &self,
+            list: CommandListId,
+            copy: &BufferTextureCopy,
+        ) -> GpuResult<()> {
+            self.inner.copy_texture_to_buffer(list, copy)
+        }
+        fn clear_render_target(
+            &self,
+            list: CommandListId,
+            view: TextureViewId,
+            color: [f32; 4],
+        ) -> GpuResult<()> {
+            self.inner.clear_render_target(list, view, color)
+        }
+        fn clear_depth_stencil(
+            &self,
+            list: CommandListId,
+            view: TextureViewId,
+            depth: f32,
+            stencil: u8,
+        ) -> GpuResult<()> {
+            self.inner.clear_depth_stencil(list, view, depth, stencil)
+        }
+        fn begin_render_pass(
+            &self,
+            list: CommandListId,
+            desc: &RenderPassDesc<'_>,
+        ) -> GpuResult<()> {
+            self.inner.begin_render_pass(list, desc)
+        }
+        fn end_render_pass(&self, list: CommandListId) -> GpuResult<()> {
+            self.inner.end_render_pass(list)
+        }
+        fn set_viewports(&self, list: CommandListId, viewports: &[Viewport]) -> GpuResult<()> {
+            self.inner.set_viewports(list, viewports)
+        }
+        fn set_scissors(&self, list: CommandListId, scissors: &[ScissorRect]) -> GpuResult<()> {
+            self.inner.set_scissors(list, scissors)
+        }
+        fn bind_graphics_pipeline(
+            &self,
+            list: CommandListId,
+            pipeline: GraphicsPipelineId,
+        ) -> GpuResult<()> {
+            self.inner.bind_graphics_pipeline(list, pipeline)
+        }
+        fn bind_compute_pipeline(
+            &self,
+            list: CommandListId,
+            pipeline: ComputePipelineId,
+        ) -> GpuResult<()> {
+            self.inner.bind_compute_pipeline(list, pipeline)
+        }
+        fn set_root_constants(
+            &self,
+            list: CommandListId,
+            constants: RootConstants<'_>,
+        ) -> GpuResult<()> {
+            self.inner.set_root_constants(list, constants)
+        }
+        fn set_root_descriptor(
+            &self,
+            list: CommandListId,
+            descriptor: RootDescriptor,
+        ) -> GpuResult<()> {
+            self.inner.set_root_descriptor(list, descriptor)
+        }
+        fn set_descriptor_table(
+            &self,
+            list: CommandListId,
+            table: DescriptorTable<'_>,
+        ) -> GpuResult<()> {
+            self.inner.set_descriptor_table(list, table)
+        }
+        fn set_vertex_buffers(
+            &self,
+            list: CommandListId,
+            first_slot: u32,
+            views: &[VertexBufferView],
+        ) -> GpuResult<()> {
+            self.inner.set_vertex_buffers(list, first_slot, views)
+        }
+        fn set_index_buffer(&self, list: CommandListId, view: IndexBufferView) -> GpuResult<()> {
+            self.inner.set_index_buffer(list, view)
+        }
+        fn draw(&self, list: CommandListId, args: DrawArgs) -> GpuResult<()> {
+            self.inner.draw(list, args)
+        }
+        fn draw_indexed(&self, list: CommandListId, args: DrawIndexedArgs) -> GpuResult<()> {
+            self.inner.draw_indexed(list, args)
+        }
+        fn dispatch(&self, list: CommandListId, args: DispatchArgs) -> GpuResult<()> {
+            self.inner.dispatch(list, args)
+        }
+        fn create_fence(&self, initial_value: u64) -> GpuResult<FenceId> {
+            self.inner.create_fence(initial_value)
+        }
+        fn destroy_fence(&self, fence: FenceId) {
+            self.inner.destroy_fence(fence);
+        }
+        fn fence_value(&self, fence: FenceId) -> GpuResult<u64> {
+            self.inner.fence_value(fence)
+        }
+        fn submit(&self, desc: &SubmitDesc<'_>) -> GpuResult<()> {
+            self.inner.submit(desc)
+        }
+        fn wait_fence(&self, fence: FenceId, value: u64, timeout_ns: Option<u64>) -> GpuResult<()> {
+            self.inner.wait_fence(fence, value, timeout_ns)
+        }
+        fn wait_idle(&self) -> GpuResult<()> {
+            self.inner.wait_idle()
+        }
+        fn create_swapchain(&self, desc: &SwapchainDesc) -> GpuResult<SwapchainId> {
+            self.inner.create_swapchain(desc)
+        }
+        fn destroy_swapchain(&self, swapchain: SwapchainId) {
+            self.inner.destroy_swapchain(swapchain);
+        }
+        fn swapchain_info(&self, swapchain: SwapchainId) -> GpuResult<SwapchainInfo> {
+            self.inner.swapchain_info(swapchain)
+        }
+        fn acquire_next_image(
+            &self,
+            swapchain: SwapchainId,
+            timeout_ns: Option<u64>,
+        ) -> GpuResult<AcquiredImage> {
+            self.inner.acquire_next_image(swapchain, timeout_ns)
+        }
+        fn present(
+            &self,
+            swapchain: SwapchainId,
+            image: AcquiredImage,
+        ) -> GpuResult<PresentResult> {
+            self.inner.present(swapchain, image)
+        }
+        fn resize_swapchain(
+            &self,
+            swapchain: SwapchainId,
+            width: u32,
+            height: u32,
+        ) -> GpuResult<SwapchainInfo> {
+            self.inner.resize_swapchain(swapchain, width, height)
+        }
+        fn create_reserved_buffer(&self, desc: &BufferDesc) -> GpuResult<BufferId> {
+            self.inner.create_reserved_buffer(desc)
+        }
+        fn create_reserved_texture(&self, desc: &TextureDesc) -> GpuResult<TextureId> {
+            self.inner.create_reserved_texture(desc)
+        }
+        fn create_heap(&self, desc: &MemoryHeapDesc) -> GpuResult<HeapId> {
+            self.inner.create_heap(desc)
+        }
+        fn destroy_heap(&self, heap: HeapId) {
+            self.inner.destroy_heap(heap);
+        }
+        fn create_placed_buffer(
+            &self,
+            heap: HeapId,
+            offset: u64,
+            desc: &BufferDesc,
+        ) -> GpuResult<BufferId> {
+            self.inner.create_placed_buffer(heap, offset, desc)
+        }
+        fn create_placed_texture(
+            &self,
+            heap: HeapId,
+            offset: u64,
+            desc: &TextureDesc,
+        ) -> GpuResult<TextureId> {
+            self.inner.create_placed_texture(heap, offset, desc)
+        }
+    }
+
+    struct MockWatchedState {
+        next_dirty_pages: Vec<usize>,
+        overflow: bool,
+        reset_calls: usize,
+        poll_calls: Vec<bool>,
+    }
+
+    struct MockWatchedMemory {
+        data: Box<[u8]>,
+        page_size: usize,
+        mock_state: Arc<Mutex<MockWatchedState>>,
+        host_state: Arc<Mutex<RecordingState>>,
+    }
+
+    impl WatchedBufferMemory for MockWatchedMemory {
+        fn base_addr(&self) -> usize {
+            self.data.as_ptr() as usize
+        }
+        fn capacity(&self) -> usize {
+            self.data.len()
+        }
+        fn page_size(&self) -> usize {
+            self.page_size
+        }
+        fn poll_dirty_pages(&self, reset: bool) -> DirtyPagePoll {
+            self.host_state.lock().unwrap().events.push("poll_reset");
+            let mut st = self.mock_state.lock().unwrap();
+            st.poll_calls.push(reset);
+            if st.overflow {
+                return DirtyPagePoll::Overflow;
+            }
+            let pages: Vec<usize> = st
+                .next_dirty_pages
+                .drain(..)
+                .map(|p| self.base_addr() + p * self.page_size)
+                .collect();
+            DirtyPagePoll::Pages(pages)
+        }
+        fn reset_dirty_pages(&self) {
+            self.host_state.lock().unwrap().events.push("reset_only");
+            self.mock_state.lock().unwrap().reset_calls += 1;
+        }
+    }
+
+    struct MockDirtyTracker {
+        page_size: usize,
+        allocations: Mutex<Vec<usize>>,
+        mock_state: Arc<Mutex<MockWatchedState>>,
+        host_state: Arc<Mutex<RecordingState>>,
+    }
+
+    impl DirtyPageTracker for MockDirtyTracker {
+        fn allocate_watched(&self, min_size: usize) -> Option<Box<dyn WatchedBufferMemory>> {
+            self.allocations.lock().unwrap().push(min_size);
+            Some(Box::new(MockWatchedMemory {
+                data: vec![0u8; min_size].into_boxed_slice(),
+                page_size: self.page_size,
+                mock_state: Arc::clone(&self.mock_state),
+                host_state: Arc::clone(&self.host_state),
+            }))
+        }
+    }
+
+    fn make_upload_buffer(
+        host: Arc<dyn HostGpu>,
+        tracker: &UploadTracker,
+        size: u64,
+    ) -> (ComPtr<ID3D12Resource>, BufferId) {
+        let buf_desc = BufferDesc::new(
+            size,
+            BufferUsage {
+                constant: true,
+                ..BufferUsage::default()
+            },
+        )
+        .in_memory(MemoryClass::Upload)
+        .starting_in(GpuResourceState::Common);
+        let buf_id = host.create_buffer(&buf_desc).unwrap();
+        let rd = D3D12_RESOURCE_DESC {
+            dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            alignment: 0,
+            width: size,
+            height: 1,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: DXGI_FORMAT_UNKNOWN,
+            sample_desc: DXGI_SAMPLE_DESC {
+                count: 1,
+                quality: 0,
+            },
+            layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            flags: 0,
+        };
+        let res = new_resource(
+            host,
+            ResourceHandle::Buffer(buf_id),
+            rd,
+            D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_UPLOAD),
+            D3D12_HEAP_FLAG_NONE,
+            MemoryClass::Upload,
+            0x1000,
+            tracker,
+        );
+        (res, buf_id)
+    }
+
+    fn read_host_bytes(host: &RecordingHost, buf_id: BufferId, offset: u64, len: usize) -> Vec<u8> {
+        let mut mapped = host.inner.map_buffer(buf_id, offset, len as u64).unwrap();
+        let mut out = vec![0u8; len];
+        mapped.read(0, &mut out).unwrap();
+        host.inner.unmap_buffer(mapped);
+        out
+    }
+
+    #[test]
+    fn unmap_written_range_null_empty_subrange_and_clamp() {
+        let (_h, state) = RecordingHost::new(Arc::new(Mutex::new(Vec::new())));
+        let host = RecordingHost::with_shared_state(Arc::clone(&state));
+        let tracker = UploadTracker::default();
+        let (res, buf_id) =
+            make_upload_buffer(Arc::clone(&host) as Arc<dyn HostGpu>, &tracker, 1024);
+
+        let before = crate::trace::snapshot_upload_flush_stats();
+
+        // 1. Unmap({0, 0}) skips flush and increments skipped_clean.
+        let mut ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(res.state.inner.map(&mut ptr), S_OK);
+        let zero = D3D12_RANGE { begin: 0, end: 0 };
+        unsafe { resource_unmap(res.as_void_ptr(), 0, &zero) };
+        assert!(state.lock().unwrap().map_calls.is_empty());
+
+        // 2. Unmap(end <= begin) and Unmap(begin >= size) skip flush.
+        assert_eq!(res.state.inner.map(&mut ptr), S_OK);
+        let inverted = D3D12_RANGE {
+            begin: 200,
+            end: 100,
+        };
+        unsafe { resource_unmap(res.as_void_ptr(), 0, &inverted) };
+        assert_eq!(res.state.inner.map(&mut ptr), S_OK);
+        let past_end = D3D12_RANGE {
+            begin: 2048,
+            end: 4096,
+        };
+        unsafe { resource_unmap(res.as_void_ptr(), 0, &past_end) };
+        assert!(state.lock().unwrap().map_calls.is_empty());
+
+        // 3. Unmap({64, 192}) flushes exact subrange.
+        assert_eq!(res.state.inner.map(&mut ptr), S_OK);
+        unsafe {
+            let slice = std::slice::from_raw_parts_mut(ptr.cast::<u8>(), 1024);
+            slice[64..192].fill(0xAB);
+        }
+        let sub = D3D12_RANGE {
+            begin: 64,
+            end: 192,
+        };
+        unsafe { resource_unmap(res.as_void_ptr(), 0, &sub) };
+        assert_eq!(state.lock().unwrap().map_calls, vec![(buf_id, 64, 128)]);
+        assert_eq!(read_host_bytes(&host, buf_id, 64, 128), vec![0xAB; 128]);
+        assert_eq!(read_host_bytes(&host, buf_id, 0, 64), vec![0u8; 64]);
+
+        // 4. Unmap({900, 5000}) clamps end to size (1024).
+        state.lock().unwrap().map_calls.clear();
+        assert_eq!(res.state.inner.map(&mut ptr), S_OK);
+        unsafe {
+            let slice = std::slice::from_raw_parts_mut(ptr.cast::<u8>(), 1024);
+            slice[900..1024].fill(0xCD);
+        }
+        let unclamped = D3D12_RANGE {
+            begin: 900,
+            end: 5000,
+        };
+        unsafe { resource_unmap(res.as_void_ptr(), 0, &unclamped) };
+        assert_eq!(state.lock().unwrap().map_calls, vec![(buf_id, 900, 124)]);
+        assert_eq!(read_host_bytes(&host, buf_id, 900, 124), vec![0xCD; 124]);
+
+        // 5. Unmap(null) conservatively flushes full [0..size].
+        state.lock().unwrap().map_calls.clear();
+        assert_eq!(res.state.inner.map(&mut ptr), S_OK);
+        unsafe {
+            let slice = std::slice::from_raw_parts_mut(ptr.cast::<u8>(), 1024);
+            slice[0..16].fill(0xEF);
+        }
+        unsafe { resource_unmap(res.as_void_ptr(), 0, std::ptr::null()) };
+        assert_eq!(state.lock().unwrap().map_calls, vec![(buf_id, 0, 1024)]);
+        assert_eq!(read_host_bytes(&host, buf_id, 0, 16), vec![0xEF; 16]);
+
+        let delta = crate::trace::snapshot_upload_flush_stats().saturating_sub(before);
+        assert!(delta.unmap_flush_calls >= 6);
+        assert!(delta.upload_flush_skipped_clean >= 3);
+        assert!(delta.shadow_bytes >= 128 + 124 + 1024);
+    }
+
+    #[test]
+    fn nested_map_unmap_preserves_pending_dirty_bytes() {
+        let state = Arc::new(Mutex::new(RecordingState::default()));
+        let host = RecordingHost::with_shared_state(Arc::clone(&state));
+        let tracker = UploadTracker::default();
+        let (res, buf_id) =
+            make_upload_buffer(Arc::clone(&host) as Arc<dyn HostGpu>, &tracker, 1024);
+
+        let mut ptr1: *mut c_void = std::ptr::null_mut();
+        let mut ptr2: *mut c_void = std::ptr::null_mut();
+        assert_eq!(res.state.inner.map(&mut ptr1), S_OK);
+        assert_eq!(res.state.inner.map(&mut ptr2), S_OK);
+        assert_eq!(ptr1, ptr2);
+
+        unsafe {
+            let slice = std::slice::from_raw_parts_mut(ptr2.cast::<u8>(), 1024);
+            slice[128..256].fill(0x55);
+        }
+        // First unmap records [128..256] without flushing yet (map_count 2 -> 1).
+        let sub = D3D12_RANGE {
+            begin: 128,
+            end: 256,
+        };
+        unsafe { resource_unmap(res.as_void_ptr(), 0, &sub) };
+        assert!(state.lock().unwrap().map_calls.is_empty());
+
+        // Second unmap passes {0, 0}, but must STILL flush preserved [128..256].
+        let zero = D3D12_RANGE { begin: 0, end: 0 };
+        unsafe { resource_unmap(res.as_void_ptr(), 0, &zero) };
+        assert_eq!(state.lock().unwrap().map_calls, vec![(buf_id, 128, 128)]);
+        assert_eq!(read_host_bytes(&host, buf_id, 128, 128), vec![0x55; 128]);
+    }
+
+    #[test]
+    fn persistent_watched_buffer_reset_before_read_coalesce_overflow_and_kill_switch() {
+        let state = Arc::new(Mutex::new(RecordingState::default()));
+        let host = RecordingHost::with_shared_state(Arc::clone(&state));
+        let mock_state = Arc::new(Mutex::new(MockWatchedState {
+            next_dirty_pages: Vec::new(),
+            overflow: false,
+            reset_calls: 0,
+            poll_calls: Vec::new(),
+        }));
+        let dirty_tracker = Arc::new(MockDirtyTracker {
+            page_size: 4096,
+            allocations: Mutex::new(Vec::new()),
+            mock_state: Arc::clone(&mock_state),
+            host_state: Arc::clone(&state),
+        });
+        let tracker = UploadTracker::with_dirty_page_tracker(Some(dirty_tracker.clone()));
+
+        // Buffers < 16 KiB must NOT request OS write watch tracking.
+        let (small_res, _small_id) =
+            make_upload_buffer(Arc::clone(&host) as Arc<dyn HostGpu>, &tracker, 4096);
+        let mut small_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(small_res.state.inner.map(&mut small_ptr), S_OK);
+        assert!(dirty_tracker.allocations.lock().unwrap().is_empty());
+        drop(small_res);
+
+        // 40 KiB persistent upload buffer (10 pages of 4 KiB).
+        let size = 40 * 1024usize;
+        let (res, buf_id) =
+            make_upload_buffer(Arc::clone(&host) as Arc<dyn HostGpu>, &tracker, size as u64);
+        let mut ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(res.state.inner.map(&mut ptr), S_OK);
+        assert_eq!(*dirty_tracker.allocations.lock().unwrap(), vec![size]);
+
+        // 1. Clean submit -> 0 host writes, skipped_clean incremented.
+        let before_clean = crate::trace::snapshot_upload_flush_stats();
+        tracker.flush_all_mapped().unwrap();
+        assert!(state.lock().unwrap().map_calls.is_empty());
+        let after_clean = crate::trace::snapshot_upload_flush_stats().saturating_sub(before_clean);
+        assert!(after_clean.upload_flush_skipped_clean >= 1);
+
+        // 2. Sparse + contiguous dirty pages [1, 2, 3, 7, 8] -> 2 coalesced spans [1..4], [7..9]
+        // and strict reset-before-read ordering!
+        unsafe {
+            let slice = std::slice::from_raw_parts_mut(ptr.cast::<u8>(), size);
+            slice[4096..4 * 4096].fill(0x11);
+            slice[7 * 4096..9 * 4096].fill(0x22);
+        }
+        {
+            let mut st = state.lock().unwrap();
+            st.map_calls.clear();
+            st.events.clear();
+            mock_state.lock().unwrap().next_dirty_pages = vec![8, 3, 1, 7, 2];
+            mock_state.lock().unwrap().poll_calls.clear();
+        }
+        tracker.flush_all_mapped().unwrap();
+        assert_eq!(mock_state.lock().unwrap().poll_calls, vec![true]);
+        {
+            let st = state.lock().unwrap();
+            assert_eq!(st.events, vec!["poll_reset", "host_map", "host_map"]);
+            assert_eq!(
+                st.map_calls,
+                vec![(buf_id, 4096, 12288), (buf_id, 7 * 4096, 8192)]
+            );
+        }
+        assert_eq!(
+            read_host_bytes(&host, buf_id, 4096, 12288),
+            vec![0x11; 12288]
+        );
+        assert_eq!(
+            read_host_bytes(&host, buf_id, 7 * 4096, 8192),
+            vec![0x22; 8192]
+        );
+
+        // 3. Tracker overflow -> conservative full-range fallback.
+        {
+            let mut st = state.lock().unwrap();
+            st.map_calls.clear();
+            mock_state.lock().unwrap().overflow = true;
+        }
+        tracker.flush_all_mapped().unwrap();
+        assert_eq!(
+            state.lock().unwrap().map_calls,
+            vec![(buf_id, 0, size as u64)]
+        );
+        mock_state.lock().unwrap().overflow = false;
+
+        // 4. Nested map union with OS dirty pages on submit while map_count == 1.
+        let mut ptr2: *mut c_void = std::ptr::null_mut();
+        assert_eq!(res.state.inner.map(&mut ptr2), S_OK);
+        unsafe {
+            let slice = std::slice::from_raw_parts_mut(ptr2.cast::<u8>(), size);
+            slice[16..64].fill(0x77);
+            slice[5 * 4096..6 * 4096].fill(0x88);
+        }
+        let sub = D3D12_RANGE { begin: 16, end: 64 };
+        unsafe { resource_unmap(res.as_void_ptr(), 0, &sub) };
+        {
+            state.lock().unwrap().map_calls.clear();
+            mock_state.lock().unwrap().next_dirty_pages = vec![5];
+        }
+        tracker.flush_all_mapped().unwrap();
+        assert_eq!(
+            state.lock().unwrap().map_calls,
+            vec![(buf_id, 16, 48), (buf_id, 5 * 4096, 4096)]
+        );
+        assert_eq!(read_host_bytes(&host, buf_id, 16, 48), vec![0x77; 48]);
+        assert_eq!(
+            read_host_bytes(&host, buf_id, 5 * 4096, 4096),
+            vec![0x88; 4096]
+        );
+
+        // 5. NYXIA_UPLOAD_FORCE_FULL_FLUSH=1 kill-switch bypasses poll_dirty_pages & flushes full.
+        assert!(parse_force_full_flush_env(Some(OsStr::new("1"))));
+        assert!(!parse_force_full_flush_env(Some(OsStr::new("0"))));
+        assert!(!parse_force_full_flush_env(None));
+        tracker.set_force_full_flush(true);
+        {
+            let mut st = state.lock().unwrap();
+            st.map_calls.clear();
+            st.events.clear();
+            mock_state.lock().unwrap().poll_calls.clear();
+        }
+        tracker.flush_all_mapped().unwrap();
+        assert!(mock_state.lock().unwrap().poll_calls.is_empty());
+        assert_eq!(state.lock().unwrap().events, vec!["host_map"]);
+        assert_eq!(
+            state.lock().unwrap().map_calls,
+            vec![(buf_id, 0, size as u64)]
+        );
+    }
+
+    #[test]
+    fn flush_all_mapped_preserves_remaining_live_uploads_after_error() {
+        let state = Arc::new(Mutex::new(RecordingState::default()));
+        let host = RecordingHost::with_shared_state(Arc::clone(&state));
+        let tracker = UploadTracker::default();
+
+        let (res1, id1) = make_upload_buffer(Arc::clone(&host) as Arc<dyn HostGpu>, &tracker, 512);
+        let (res2, id2) = make_upload_buffer(Arc::clone(&host) as Arc<dyn HostGpu>, &tracker, 512);
+        let mut p1: *mut c_void = std::ptr::null_mut();
+        let mut p2: *mut c_void = std::ptr::null_mut();
+        assert_eq!(res1.state.inner.map(&mut p1), S_OK);
+        assert_eq!(res2.state.inner.map(&mut p2), S_OK);
+
+        // Fail the first buffer; second must stay tracked and recover on next flush.
+        state.lock().unwrap().fail_buffers.insert(id1);
+        let err = tracker.flush_all_mapped().unwrap_err();
+        assert!(matches!(err, GpuError::DeviceLost));
+        assert_eq!(tracker.uploads.lock().unwrap().len(), 2);
+
+        state.lock().unwrap().fail_buffers.clear();
+        state.lock().unwrap().map_calls.clear();
+        tracker.flush_all_mapped().unwrap();
+        assert_eq!(tracker.uploads.lock().unwrap().len(), 2);
+        assert_eq!(
+            state.lock().unwrap().map_calls,
+            vec![(id1, 0, 512), (id2, 0, 512)]
+        );
+
+        // Dropping res1 prunes only res1 on the next flush.
+        drop(res1);
+        state.lock().unwrap().map_calls.clear();
+        tracker.flush_all_mapped().unwrap();
+        assert_eq!(tracker.uploads.lock().unwrap().len(), 1);
+        assert_eq!(state.lock().unwrap().map_calls, vec![(id2, 0, 512)]);
+    }
+
+    #[test]
+    fn execute_command_lists_flushes_only_dirty_pages_from_watched_upload() {
+        let state = Arc::new(Mutex::new(RecordingState::default()));
+        let host = RecordingHost::with_shared_state(Arc::clone(&state));
+        let mock_state = Arc::new(Mutex::new(MockWatchedState {
+            next_dirty_pages: vec![2],
+            overflow: false,
+            reset_calls: 0,
+            poll_calls: Vec::new(),
+        }));
+        let dirty_tracker = Arc::new(MockDirtyTracker {
+            page_size: 4096,
+            allocations: Mutex::new(Vec::new()),
+            mock_state: Arc::clone(&mock_state),
+            host_state: Arc::clone(&state),
+        });
+        let tracker = Arc::new(UploadTracker::with_dirty_page_tracker(Some(dirty_tracker)));
+        let (res, buf_id) =
+            make_upload_buffer(Arc::clone(&host) as Arc<dyn HostGpu>, &tracker, 32 * 1024);
+        let mut ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(res.state.inner.map(&mut ptr), S_OK);
+        unsafe {
+            let slice = std::slice::from_raw_parts_mut(ptr.cast::<u8>(), 32 * 1024);
+            slice[2 * 4096..3 * 4096].fill(0x99);
+        }
+
+        let queue = crate::queue::new_command_queue(
+            Arc::clone(&host) as Arc<dyn HostGpu>,
+            Arc::clone(&tracker),
+            D3D12_COMMAND_QUEUE_DESC {
+                ty: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                priority: 0,
+                flags: 0,
+                node_mask: 0,
+            },
+        );
+        let descriptors = Arc::new(crate::heap::DescriptorRegistry::new());
+        let cl = crate::cmdlist::new_command_list(
+            Arc::clone(&host) as Arc<dyn HostGpu>,
+            descriptors,
+            Arc::new(crate::cmdlist::BufferAddressRegistry::default()),
+            D3D12_COMMAND_LIST_TYPE_DIRECT,
+            std::ptr::null_mut(),
+        )
+        .expect("create cl");
+        unsafe {
+            assert_eq!(((*cl.vtbl).close)(cl.as_void_ptr()), S_OK);
+            let lists = [cl.as_void_ptr()];
+            ((*queue.vtbl).execute_command_lists)(queue.as_void_ptr(), 1, lists.as_ptr());
+        }
+        assert_eq!(
+            state.lock().unwrap().map_calls,
+            vec![(buf_id, 2 * 4096, 4096)]
+        );
+        assert_eq!(
+            read_host_bytes(&host, buf_id, 2 * 4096, 4096),
+            vec![0x99; 4096]
+        );
+    }
 }

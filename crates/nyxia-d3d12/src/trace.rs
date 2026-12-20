@@ -2542,6 +2542,8 @@ pub struct DepthUavViewDiag {
     pub layer_count: u32,
     /// Static status token (`"ok"` or exact failure reason).
     pub status: &'static str,
+    /// Optional dual depth+UAV backing tag (`"depth"` or `"storage"`).
+    pub backing: Option<&'static str>,
 }
 
 /// Pure single-line, pointer-free formatter for `depth_uav_view` diagnostics.
@@ -2550,7 +2552,7 @@ pub struct DepthUavViewDiag {
 /// pointers, guest virtual addresses, or descriptor handles.
 #[must_use]
 pub fn format_depth_uav_view(diag: &DepthUavViewDiag) -> String {
-    format!(
+    let mut out = format!(
         "[nyxia-d3d12] depth_uav_view slot={} method={} res_dxgi_fmt={} res_flags={} res_dims={}x{}x{} mips={} view_dim={} view_dxgi_fmt={} resolved_fmt={} base_mip={} mip_count={} base_layer={} layer_count={} status={}",
         diag.slot,
         diag.method,
@@ -2568,7 +2570,11 @@ pub fn format_depth_uav_view(diag: &DepthUavViewDiag) -> String {
         diag.base_layer,
         diag.layer_count,
         diag.status,
-    )
+    );
+    if let Some(backing) = diag.backing {
+        let _ = write!(&mut out, " backing={backing}");
+    }
+    out
 }
 
 #[cfg(test)]
@@ -3093,6 +3099,293 @@ pub fn record_cmdlist_reset_error() {
     GPU_MILESTONES
         .cmdlist_reset_errors
         .fetch_add(1, Ordering::Relaxed);
+}
+
+/// Process-global always-on relaxed-atomic telemetry for mapped `Upload` buffer flushes.
+#[derive(Debug, Default)]
+pub struct UploadFlushStats {
+    /// Total upload flush calls (`submit_flush_calls + unmap_flush_calls`).
+    pub upload_flush_calls: AtomicU64,
+    /// Upload flush batch calls triggered by `ExecuteCommandLists`.
+    pub submit_flush_calls: AtomicU64,
+    /// Upload flush calls triggered by `ID3D12Resource::Unmap`.
+    pub unmap_flush_calls: AtomicU64,
+    /// Total individual buffer host writes performed.
+    pub upload_flush_buffers: AtomicU64,
+    /// Total bytes written to host upload buffers (`shadow_bytes + guest_va_sync_bytes`).
+    pub upload_flush_bytes: AtomicU64,
+    /// Bytes flushed from shadow-buffered `Upload` resources.
+    pub shadow_bytes: AtomicU64,
+    /// Bytes flushed from `GuestVaSync` UMA upload resources.
+    pub guest_va_sync_bytes: AtomicU64,
+    /// Cumulative wall microseconds spent flushing upload buffers.
+    pub upload_flush_us: AtomicU64,
+    /// Peak bytes flushed in a single `ExecuteCommandLists` submission.
+    pub max_submission_flush_bytes: AtomicU64,
+    /// Peak buffers flushed in a single `ExecuteCommandLists` submission.
+    pub max_submission_flush_buffers: AtomicU64,
+    /// Peak wall microseconds spent flushing in a single `ExecuteCommandLists` submission.
+    pub max_submission_flush_us: AtomicU64,
+    /// Upload buffers skipped because zero dirty bytes were pending.
+    pub upload_flush_skipped_clean: AtomicU64,
+}
+
+/// Plain-data snapshot of [`UploadFlushStats`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UploadFlushSnapshot {
+    pub upload_flush_calls: u64,
+    pub submit_flush_calls: u64,
+    pub unmap_flush_calls: u64,
+    pub upload_flush_buffers: u64,
+    pub upload_flush_bytes: u64,
+    pub shadow_bytes: u64,
+    pub guest_va_sync_bytes: u64,
+    pub upload_flush_us: u64,
+    pub max_submission_flush_bytes: u64,
+    pub max_submission_flush_buffers: u64,
+    pub max_submission_flush_us: u64,
+    pub upload_flush_skipped_clean: u64,
+}
+
+impl UploadFlushSnapshot {
+    /// Component-wise delta against `baseline`.
+    ///
+    /// Cumulative counters use saturating subtraction. Peak (`max_submission_*`) fields report
+    /// the observed peak when it strictly exceeded `baseline`, or `0` otherwise.
+    #[must_use]
+    pub const fn saturating_sub(self, baseline: Self) -> Self {
+        Self {
+            upload_flush_calls: self
+                .upload_flush_calls
+                .saturating_sub(baseline.upload_flush_calls),
+            submit_flush_calls: self
+                .submit_flush_calls
+                .saturating_sub(baseline.submit_flush_calls),
+            unmap_flush_calls: self
+                .unmap_flush_calls
+                .saturating_sub(baseline.unmap_flush_calls),
+            upload_flush_buffers: self
+                .upload_flush_buffers
+                .saturating_sub(baseline.upload_flush_buffers),
+            upload_flush_bytes: self
+                .upload_flush_bytes
+                .saturating_sub(baseline.upload_flush_bytes),
+            shadow_bytes: self.shadow_bytes.saturating_sub(baseline.shadow_bytes),
+            guest_va_sync_bytes: self
+                .guest_va_sync_bytes
+                .saturating_sub(baseline.guest_va_sync_bytes),
+            upload_flush_us: self
+                .upload_flush_us
+                .saturating_sub(baseline.upload_flush_us),
+            max_submission_flush_bytes: if self.max_submission_flush_bytes
+                > baseline.max_submission_flush_bytes
+            {
+                self.max_submission_flush_bytes
+            } else {
+                0
+            },
+            max_submission_flush_buffers: if self.max_submission_flush_buffers
+                > baseline.max_submission_flush_buffers
+            {
+                self.max_submission_flush_buffers
+            } else {
+                0
+            },
+            max_submission_flush_us: if self.max_submission_flush_us
+                > baseline.max_submission_flush_us
+            {
+                self.max_submission_flush_us
+            } else {
+                0
+            },
+            upload_flush_skipped_clean: self
+                .upload_flush_skipped_clean
+                .saturating_sub(baseline.upload_flush_skipped_clean),
+        }
+    }
+}
+
+impl UploadFlushStats {
+    /// Construct a zero-initialized upload flush counter set.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            upload_flush_calls: AtomicU64::new(0),
+            submit_flush_calls: AtomicU64::new(0),
+            unmap_flush_calls: AtomicU64::new(0),
+            upload_flush_buffers: AtomicU64::new(0),
+            upload_flush_bytes: AtomicU64::new(0),
+            shadow_bytes: AtomicU64::new(0),
+            guest_va_sync_bytes: AtomicU64::new(0),
+            upload_flush_us: AtomicU64::new(0),
+            max_submission_flush_bytes: AtomicU64::new(0),
+            max_submission_flush_buffers: AtomicU64::new(0),
+            max_submission_flush_us: AtomicU64::new(0),
+            upload_flush_skipped_clean: AtomicU64::new(0),
+        }
+    }
+
+    /// Capture a plain-data snapshot of all upload flush counters.
+    #[must_use]
+    pub fn snapshot(&self) -> UploadFlushSnapshot {
+        UploadFlushSnapshot {
+            upload_flush_calls: self.upload_flush_calls.load(Ordering::Relaxed),
+            submit_flush_calls: self.submit_flush_calls.load(Ordering::Relaxed),
+            unmap_flush_calls: self.unmap_flush_calls.load(Ordering::Relaxed),
+            upload_flush_buffers: self.upload_flush_buffers.load(Ordering::Relaxed),
+            upload_flush_bytes: self.upload_flush_bytes.load(Ordering::Relaxed),
+            shadow_bytes: self.shadow_bytes.load(Ordering::Relaxed),
+            guest_va_sync_bytes: self.guest_va_sync_bytes.load(Ordering::Relaxed),
+            upload_flush_us: self.upload_flush_us.load(Ordering::Relaxed),
+            max_submission_flush_bytes: self.max_submission_flush_bytes.load(Ordering::Relaxed),
+            max_submission_flush_buffers: self.max_submission_flush_buffers.load(Ordering::Relaxed),
+            max_submission_flush_us: self.max_submission_flush_us.load(Ordering::Relaxed),
+            upload_flush_skipped_clean: self.upload_flush_skipped_clean.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Reset all upload flush counters to zero.
+    pub fn reset(&self) {
+        self.upload_flush_calls.store(0, Ordering::Relaxed);
+        self.submit_flush_calls.store(0, Ordering::Relaxed);
+        self.unmap_flush_calls.store(0, Ordering::Relaxed);
+        self.upload_flush_buffers.store(0, Ordering::Relaxed);
+        self.upload_flush_bytes.store(0, Ordering::Relaxed);
+        self.shadow_bytes.store(0, Ordering::Relaxed);
+        self.guest_va_sync_bytes.store(0, Ordering::Relaxed);
+        self.upload_flush_us.store(0, Ordering::Relaxed);
+        self.max_submission_flush_bytes.store(0, Ordering::Relaxed);
+        self.max_submission_flush_buffers
+            .store(0, Ordering::Relaxed);
+        self.max_submission_flush_us.store(0, Ordering::Relaxed);
+        self.upload_flush_skipped_clean.store(0, Ordering::Relaxed);
+    }
+
+    /// Record one `ExecuteCommandLists` upload flush batch.
+    pub fn record_submit_batch(
+        &self,
+        buffers: u64,
+        shadow_bytes: u64,
+        guest_va_sync_bytes: u64,
+        elapsed_us: u64,
+        skipped_clean: u64,
+    ) {
+        let total_bytes = shadow_bytes.saturating_add(guest_va_sync_bytes);
+        self.upload_flush_calls.fetch_add(1, Ordering::Relaxed);
+        self.submit_flush_calls.fetch_add(1, Ordering::Relaxed);
+        self.upload_flush_buffers
+            .fetch_add(buffers, Ordering::Relaxed);
+        self.upload_flush_bytes
+            .fetch_add(total_bytes, Ordering::Relaxed);
+        self.shadow_bytes.fetch_add(shadow_bytes, Ordering::Relaxed);
+        self.guest_va_sync_bytes
+            .fetch_add(guest_va_sync_bytes, Ordering::Relaxed);
+        self.upload_flush_us
+            .fetch_add(elapsed_us, Ordering::Relaxed);
+        self.max_submission_flush_bytes
+            .fetch_max(total_bytes, Ordering::Relaxed);
+        self.max_submission_flush_buffers
+            .fetch_max(buffers, Ordering::Relaxed);
+        self.max_submission_flush_us
+            .fetch_max(elapsed_us, Ordering::Relaxed);
+        if skipped_clean > 0 {
+            self.upload_flush_skipped_clean
+                .fetch_add(skipped_clean, Ordering::Relaxed);
+        }
+    }
+
+    /// Record one `ID3D12Resource::Unmap` upload flush operation.
+    pub fn record_unmap_flush(
+        &self,
+        buffers: u64,
+        shadow_bytes: u64,
+        guest_va_sync_bytes: u64,
+        elapsed_us: u64,
+        skipped_clean: u64,
+    ) {
+        let total_bytes = shadow_bytes.saturating_add(guest_va_sync_bytes);
+        self.upload_flush_calls.fetch_add(1, Ordering::Relaxed);
+        self.unmap_flush_calls.fetch_add(1, Ordering::Relaxed);
+        self.upload_flush_buffers
+            .fetch_add(buffers, Ordering::Relaxed);
+        self.upload_flush_bytes
+            .fetch_add(total_bytes, Ordering::Relaxed);
+        self.shadow_bytes.fetch_add(shadow_bytes, Ordering::Relaxed);
+        self.guest_va_sync_bytes
+            .fetch_add(guest_va_sync_bytes, Ordering::Relaxed);
+        self.upload_flush_us
+            .fetch_add(elapsed_us, Ordering::Relaxed);
+        if skipped_clean > 0 {
+            self.upload_flush_skipped_clean
+                .fetch_add(skipped_clean, Ordering::Relaxed);
+        }
+    }
+}
+
+static UPLOAD_FLUSH_STATS: UploadFlushStats = UploadFlushStats::new();
+
+/// Access the process-global [`UploadFlushStats`] counters.
+#[must_use]
+pub fn upload_flush_stats() -> &'static UploadFlushStats {
+    &UPLOAD_FLUSH_STATS
+}
+
+/// Snapshot the process-global [`UploadFlushStats`] counters.
+#[must_use]
+pub fn snapshot_upload_flush_stats() -> UploadFlushSnapshot {
+    UPLOAD_FLUSH_STATS.snapshot()
+}
+
+/// Reset the process-global [`UploadFlushStats`] counters to zero.
+pub fn reset_upload_flush_stats() {
+    UPLOAD_FLUSH_STATS.reset();
+}
+
+/// Format a pointer-free, privacy-safe upload flush diagnostic line.
+#[must_use]
+pub fn format_upload_flush_trace(
+    kind: &str,
+    buffers: u64,
+    bytes: u64,
+    shadow_bytes: u64,
+    guest_va_sync_bytes: u64,
+    skipped_clean: u64,
+    elapsed_us: u64,
+) -> String {
+    format!(
+        "[nyxia-d3d12] upload_flush(kind={kind}, buffers={buffers}, bytes={bytes}, shadow_bytes={shadow_bytes}, guest_va_sync_bytes={guest_va_sync_bytes}, skipped_clean={skipped_clean}, us={elapsed_us})"
+    )
+}
+
+/// Emit one capped, pointer-free upload flush diagnostic line when `NYXIA_TRACE_D3D12` is set.
+pub fn trace_upload_flush(
+    kind: &str,
+    buffers: u64,
+    bytes: u64,
+    shadow_bytes: u64,
+    guest_va_sync_bytes: u64,
+    skipped_clean: u64,
+    elapsed_us: u64,
+) {
+    if !d3d12_trace_enabled() {
+        return;
+    }
+    static EMITTED: AtomicU32 = AtomicU32::new(0);
+    if EMITTED.fetch_add(1, Ordering::Relaxed) >= 64 {
+        return;
+    }
+    eprintln!(
+        "{}",
+        format_upload_flush_trace(
+            kind,
+            buffers,
+            bytes,
+            shadow_bytes,
+            guest_va_sync_bytes,
+            skipped_clean,
+            elapsed_us,
+        )
+    );
 }
 
 /// Per-category cap for command-list diagnostic trace lines.
@@ -4786,6 +5079,68 @@ mod tests {
     }
 
     #[test]
+    fn upload_flush_stats_accumulate_peak_delta_and_format() {
+        let stats = UploadFlushStats::new();
+        assert_eq!(stats.snapshot(), UploadFlushSnapshot::default());
+
+        stats.record_submit_batch(2, 4096, 1024, 15, 1);
+        stats.record_submit_batch(1, 0, 8192, 9, 3);
+        stats.record_unmap_flush(1, 256, 0, 4, 2);
+
+        let snap = stats.snapshot();
+        assert_eq!(snap.upload_flush_calls, 3);
+        assert_eq!(snap.submit_flush_calls, 2);
+        assert_eq!(snap.unmap_flush_calls, 1);
+        assert_eq!(snap.upload_flush_buffers, 4);
+        assert_eq!(snap.upload_flush_bytes, 13568);
+        assert_eq!(snap.shadow_bytes, 4352);
+        assert_eq!(snap.guest_va_sync_bytes, 9216);
+        assert_eq!(snap.upload_flush_us, 28);
+        assert_eq!(snap.max_submission_flush_bytes, 8192);
+        assert_eq!(snap.max_submission_flush_buffers, 2);
+        assert_eq!(snap.max_submission_flush_us, 15);
+        assert_eq!(snap.upload_flush_skipped_clean, 6);
+
+        let base = UploadFlushSnapshot {
+            upload_flush_calls: 1,
+            submit_flush_calls: 1,
+            unmap_flush_calls: 0,
+            upload_flush_buffers: 2,
+            upload_flush_bytes: 5120,
+            shadow_bytes: 4096,
+            guest_va_sync_bytes: 1024,
+            upload_flush_us: 15,
+            max_submission_flush_bytes: 5120,
+            max_submission_flush_buffers: 2,
+            max_submission_flush_us: 15,
+            upload_flush_skipped_clean: 1,
+        };
+        let delta = snap.saturating_sub(base);
+        assert_eq!(delta.upload_flush_calls, 2);
+        assert_eq!(delta.submit_flush_calls, 1);
+        assert_eq!(delta.unmap_flush_calls, 1);
+        assert_eq!(delta.upload_flush_buffers, 2);
+        assert_eq!(delta.upload_flush_bytes, 8448);
+        assert_eq!(delta.shadow_bytes, 256);
+        assert_eq!(delta.guest_va_sync_bytes, 8192);
+        assert_eq!(delta.upload_flush_us, 13);
+        assert_eq!(delta.max_submission_flush_bytes, 8192);
+        assert_eq!(delta.max_submission_flush_buffers, 0);
+        assert_eq!(delta.max_submission_flush_us, 0);
+        assert_eq!(delta.upload_flush_skipped_clean, 5);
+
+        let line = format_upload_flush_trace("submit", 2, 8192, 4096, 4096, 1, 7);
+        assert_eq!(
+            line,
+            "[nyxia-d3d12] upload_flush(kind=submit, buffers=2, bytes=8192, shadow_bytes=4096, guest_va_sync_bytes=4096, skipped_clean=1, us=7)"
+        );
+        assert!(!line.contains("0x"));
+
+        stats.reset();
+        assert_eq!(stats.snapshot(), UploadFlushSnapshot::default());
+    }
+
+    #[test]
     fn cmdlist_telemetry_trace_formatters_and_disabled_emitters() {
         let draw_line = format_cmdlist_draw_rejected_trace("DrawInstanced", "closed");
         assert_eq!(
@@ -5670,6 +6025,7 @@ mod tests {
             base_layer: 0,
             layer_count: 1,
             status: "ok",
+            backing: None,
         };
         let line = format_depth_uav_view(&diag);
         assert_eq!(
@@ -5903,6 +6259,7 @@ mod tests {
             base_layer: 0,
             layer_count: 1,
             status: "ok",
+            backing: None,
         };
         let sample_sync = DepthUavSyncDiag {
             op: "ResourceBarrierUav",

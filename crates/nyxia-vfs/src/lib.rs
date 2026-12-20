@@ -10,10 +10,12 @@ pub mod progress;
 pub mod szvd;
 pub mod vfs;
 
+mod chunk_cache;
 mod crc32c;
 mod szvd_pipeline;
 
 pub use adapter::{RawImageAdapter, XvdAdapter};
+pub use chunk_cache::{ChunkCacheStats, DEFAULT_CHUNK_CACHE_BYTES};
 pub use error::{VfsError, VfsResult};
 pub use layered::LayeredVfs;
 pub use loose::LooseDirVfs;
