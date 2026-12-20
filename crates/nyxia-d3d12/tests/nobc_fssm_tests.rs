@@ -5891,22 +5891,20 @@ fn format_fssm_compute_hdr_diag_includes_hdr_nz_table1_and_cs_io() {
         line.contains("tail_after_ud=[]"),
         "unexpected tail_after_ud: {line}"
     );
-    let expected_code_head = isa_words
-        .iter()
-        .map(|w| format!("0x{w:08x}"))
-        .collect::<Vec<_>>()
-        .join(",");
     assert!(
-        line.contains(&format!("code_head=[{expected_code_head}]")),
-        "unexpected code_head: {line}"
+        line.contains(&format!(
+            "preamble={{len_ok=false,hdr_match=false,tag4_match=false,tag7_match=false,stripped=false,isa_len=0x{:x}}}",
+            isa_bytes.len()
+        )),
+        "unexpected preamble: {line}"
     );
     assert!(
-        line.contains(&format!("isa_len=0x{:x}", isa_bytes.len())),
-        "unexpected isa_len: {line}"
+        line.contains("code_head=[s_add_u32@0x0,v_add_nc_u32@0x4,ds_read_b32@0x8,s_endpgm@0x10]"),
+        "unexpected mnemonic code_head: {line}"
     );
     assert!(
-        !line.contains(" isa_head=["),
-        "matching isa should omit isa_head: {line}"
+        !line.contains("cs_io_post_preamble="),
+        "non-preamble compute shader should omit cs_io_post_preamble: {line}"
     );
     assert!(
         !line.contains("0xabcdef01,"),
@@ -5942,12 +5940,12 @@ fn format_fssm_compute_hdr_diag_includes_hdr_nz_table1_and_cs_io() {
         "unexpected simple cs_io: {simple_line}"
     );
     assert!(
-        simple_line.contains(&format!(
-            "isa_head=[0x{:08x},0x{:08x}]",
-            vop2(0x25, 3, 1, 0x100),
-            S_ENDPGM
-        )),
-        "mismatched isa should include isa_head: {simple_line}"
+        simple_line.contains("code_head=[v_add_nc_u32@0x0,s_endpgm@0x4]"),
+        "expected mnemonic code_head: {simple_line}"
+    );
+    assert!(
+        !simple_line.contains("isa_head=["),
+        "raw isa_head must never be emitted: {simple_line}"
     );
 
     // Truncated/invalid ISA reports a sanitized decode_err without panicking or leaking raw words.
@@ -5993,9 +5991,13 @@ fn format_fssm_compute_hdr_diag_includes_hdr_nz_table1_and_cs_io() {
     assert_diag_privacy_invariants(&ir_err_line, "[nyxia-d3d12] fssm_hdr_diag ");
     assert!(
         ir_err_line.contains(
-            "cs_io={w32=err(GFX10 code at 0x0: s_movrels_b32 is not supported),w64=err(GFX10 code at 0x0: s_movrels_b32 is not supported),first_op=s_movrels_b32@0x0=0xbe802e01}"
+            "cs_io={w32=err(GFX10 code at 0x0: s_movrels_b32 is not supported),w64=err(GFX10 code at 0x0: s_movrels_b32 is not supported),first_op=s_movrels_b32@0x0}"
         ),
-        "expected w32 and w64 ir errors with first_op: {ir_err_line}"
+        "expected w32 and w64 ir errors with mnemonic-only first_op: {ir_err_line}"
+    );
+    assert!(
+        !ir_err_line.contains("0xbe802e01"),
+        "raw opcode dword must never leak into first_op: {ir_err_line}"
     );
 }
 
@@ -6025,12 +6027,8 @@ fn format_fssm_compute_hdr_diag_excludes_isa_and_caps_hdr_nz() {
         "unexpected overlap hdr_nz: {overlap_line}"
     );
     assert!(
-        overlap_line.contains("code_head=[0xbadc0de5] "),
-        "code_head should include dwords inside [code_off, code_end): {overlap_line}"
-    );
-    assert!(
-        !overlap_line.contains("0xbadc0de6"),
-        "bytes at/after code_end leaked into compute hdr diag: {overlap_line}"
+        !overlap_line.contains("0xbadc0de5") && !overlap_line.contains("0xbadc0de6"),
+        "ISA bytes leaked into compute hdr diag: {overlap_line}"
     );
 
     // 2. All 44 dwords in 0x10..0xC0 non-zero -> capped at 32 entries with ,+12 suffix.
@@ -6088,8 +6086,8 @@ fn format_fssm_compute_hdr_diag_excludes_isa_and_caps_hdr_nz() {
         "expected empty tail_after_ud: {short_line}"
     );
     assert!(
-        short_line.contains("code_head=[] "),
-        "expected empty code_head when code_end - code_off < 4: {short_line}"
+        short_line.contains("code_head=[s_endpgm@0x0] "),
+        "expected decoded mnemonic code_head without raw ISA dwords: {short_line}"
     );
 }
 
@@ -6212,8 +6210,8 @@ fn format_fssm_compute_hdr_diag_logs_hdr_windows_and_tail_after_ud() {
         "hdr_130_140 must stop at code_off: {mid_line}"
     );
     assert!(
-        mid_line.contains("code_head=[0xbadc0de7] "),
-        "code_head should start at code_off: {mid_line}"
+        !mid_line.contains("0xbadc0de7"),
+        "ISA bytes leaked into hdr_130_140 or code_head: {mid_line}"
     );
 }
 
@@ -6283,9 +6281,9 @@ fn fssm_compute_hdr_diag_trace_emits_distinct_headers_and_fails_closed() {
 }
 
 #[test]
-fn format_fssm_compute_hdr_diag_caps_code_head_and_reports_preamble() {
-    // 1. 20 dwords at code_off -> code_head emits exactly the first 16 LE dwords.
-    let mut many_words: Vec<u32> = (0..19u32).map(|i| 0xA000_0000 + i).collect();
+fn format_fssm_compute_hdr_diag_caps_code_head_and_reports_preamble_flags() {
+    // 1. 20 decoded instructions -> code_head emits at most 16 mnemonics and zero raw dwords.
+    let mut many_words: Vec<u32> = (0..19u32).map(|_| vop2(0x25, 3, 1, 0x100)).collect();
     many_words.push(S_ENDPGM);
     let many_bytes = words_to_bytes(&many_words);
     let code_off = 0x100usize;
@@ -6306,13 +6304,14 @@ fn format_fssm_compute_hdr_diag_caps_code_head_and_reports_preamble() {
     let ch_start = capped_line.find("code_head=[").expect("code_head") + "code_head=[".len();
     let ch_end = capped_line[ch_start..].find(']').expect("code_head close") + ch_start;
     let ch_items: Vec<&str> = capped_line[ch_start..ch_end].split(',').collect();
-    assert_eq!(ch_items.len(), 16, "expected 16 dwords: {ch_items:?}");
-    assert_eq!(ch_items[0], "0xa0000000");
-    assert_eq!(ch_items[15], "0xa000000f");
-    assert!(!capped_line.contains("0xa0000010"));
+    assert_eq!(ch_items.len(), 16, "expected 16 mnemonics: {ch_items:?}");
+    assert_eq!(ch_items[0], "v_add_nc_u32@0x0");
+    assert_eq!(ch_items[15], "v_add_nc_u32@0x3c");
+    assert!(!capped_line.contains(&format!("0x{:08x}", vop2(0x25, 3, 1, 0x100))));
+    assert!(!capped_line.contains(&format!("0x{S_ENDPGM:08x}")));
 
-    // 2. Preamble (0x28 bytes) before ISA: code_head shows raw preamble dwords,
-    //    isa_len shows post-preamble length, and isa_head shows post-preamble ISA.
+    // 2. Recognized preamble (0x28 bytes): stripped=true, zero raw preamble dwords,
+    //    and no cs_io_post_preamble fallback needed.
     let mut with_preamble = vec![
         0x0000_0000u32,
         0x0000_0000,
@@ -6347,26 +6346,74 @@ fn format_fssm_compute_hdr_diag_caps_code_head_and_reports_preamble() {
     );
     assert_diag_privacy_invariants(&pre_line, "[nyxia-d3d12] fssm_hdr_diag ");
     assert!(
-        pre_line.contains("code_head=[0x00000000,0x00000000,0x00000000,0x00000000,0xd5800001,"),
-        "expected raw preamble in code_head: {pre_line}"
-    );
-    assert!(
-        pre_line.contains(&format!("isa_len=0x{:x}", body_words.len() * 4)),
-        "expected post-preamble isa_len: {pre_line}"
-    );
-    assert!(
         pre_line.contains(&format!(
-            "isa_head=[0x{:08x},0x{:08x}]",
-            body_words[0], body_words[1]
+            "preamble={{len_ok=true,hdr_match=true,tag4_match=true,tag7_match=true,stripped=true,isa_len=0x{:x}}}",
+            body_words.len() * 4
         )),
-        "expected post-preamble isa_head: {pre_line}"
+        "expected recognized preamble flags: {pre_line}"
     );
+    assert!(
+        pre_line.contains("code_head=[v_add_nc_u32@0x0,s_endpgm@0x4]"),
+        "expected post-preamble mnemonics: {pre_line}"
+    );
+    assert!(!pre_line.contains("0xd5800001"));
+    assert!(!pre_line.contains("cs_io_post_preamble="));
 
-    // 3. Inverted code_off >= code_end emits empty code_head=[] safely.
+    // 3. Unrecognized preamble header with matching tag4/tag7 records: stripped=false,
+    //    hdr_match=false, tag4_match=true, tag7_match=true, and appends cs_io_post_preamble.
+    let mut alt_preamble = vec![
+        0x0000_0002u32,
+        0x0000_0002,
+        0x0000_0000,
+        0x0000_0000,
+        0xD580_0001,
+        0x0000_0002,
+        0x0000_0003,
+        0xD580_0004,
+        0x0000_0005,
+        0x0000_0006,
+    ];
+    alt_preamble.extend_from_slice(&body_words);
+    let alt_fssm = build_fssm_image_with_user_data(&alt_preamble, 3, None, None, &[]);
+    let alt_dxil = wrap_fssm_in_nobc_dxil(5, &alt_fssm);
+    let alt_unpacked = unpack_nobc_fssm(&alt_dxil).expect("unpack alt preamble CS");
+    let alt_hdr = FssmDiagHeader::from_raw(
+        &alt_unpacked.raw,
+        alt_unpacked.section_count,
+        alt_unpacked.code_off,
+        alt_unpacked.code_end,
+    );
+    let alt_line = format_fssm_compute_hdr_diag(
+        "alt-preamble",
+        alt_hdr,
+        &alt_unpacked.raw,
+        &alt_unpacked.table1,
+        &alt_unpacked.isa,
+        &alt_unpacked.user_data,
+        None,
+    );
+    assert_diag_privacy_invariants(&alt_line, "[nyxia-d3d12] fssm_hdr_diag ");
+    assert!(
+        alt_line.contains(&format!(
+            "preamble={{len_ok=true,hdr_match=false,tag4_match=true,tag7_match=true,stripped=false,isa_len=0x{:x}}}",
+            alt_preamble.len() * 4
+        )),
+        "expected unmatched hdr preamble flags: {alt_line}"
+    );
+    assert!(
+        alt_line.contains("cs_io_post_preamble={w32=ok(vgprs=[v0,v1],sgprs=[],lds=false)}"),
+        "expected post-preamble IO probe: {alt_line}"
+    );
+    assert!(!alt_line.contains("0xd5800001"));
+
+    // 4. Inverted code_off >= code_end emits all-false preamble flags and empty code_head=[] safely.
     let mut bad_hdr = hdr;
     bad_hdr.code_off = code_end;
     bad_hdr.code_end = code_off;
     let empty_line = format_fssm_compute_hdr_diag("empty", bad_hdr, &raw, &[], &[], &[], None);
+    assert!(empty_line.contains(
+        "preamble={len_ok=false,hdr_match=false,tag4_match=false,tag7_match=false,stripped=false,isa_len=0x0}"
+    ));
     assert!(empty_line.contains("code_head=[] "));
 }
 

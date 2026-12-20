@@ -190,8 +190,8 @@ const MAX_FSSM_DIAG_ERR_CHARS: usize = 64;
 /// Maximum length of a sanitized `gfx10-spv` error string in `fssm_spv_err_diag`.
 const MAX_FSSM_SPV_ERR_CHARS: usize = 128;
 
-/// Maximum number of leading LE `u32` dwords formatted in `code_head=[...]`.
-const FSSM_CODE_HEAD_MAX_DWORDS: usize = 16;
+/// Maximum number of decoded instruction mnemonics formatted in `code_head=[...]`.
+const MAX_FSSM_CODE_HEAD_INSTS: usize = 16;
 
 /// Maximum number of non-zero header dword entries formatted in `hdr_nz=[...]`.
 const MAX_FSSM_HDR_NZ_ENTRIES: usize = 32;
@@ -869,12 +869,87 @@ fn format_fssm_tail_after_ud(hdr: FssmDiagHeader, raw: &[u8]) -> String {
     out
 }
 
-fn format_fssm_code_head(hdr: FssmDiagHeader, raw: &[u8]) -> String {
-    let end_limit = raw
-        .len()
-        .min(hdr.code_end)
-        .min(hdr.code_off.saturating_add(FSSM_CODE_HEAD_MAX_DWORDS * 4));
-    format_bounded_dword_window(raw, hdr.code_off, end_limit)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FssmPreambleDiag {
+    len_ok: bool,
+    hdr_match: bool,
+    tag4_match: bool,
+    tag7_match: bool,
+    stripped: bool,
+}
+
+impl FssmPreambleDiag {
+    fn format(self, isa_len: usize) -> String {
+        format!(
+            "len_ok={},hdr_match={},tag4_match={},tag7_match={},stripped={},isa_len=0x{isa_len:x}",
+            self.len_ok, self.hdr_match, self.tag4_match, self.tag7_match, self.stripped,
+        )
+    }
+}
+
+fn inspect_fssm_code_preamble<'a>(
+    raw: &'a [u8],
+    hdr: FssmDiagHeader,
+    isa: &[u8],
+) -> (&'a [u8], FssmPreambleDiag) {
+    let trimmed = raw
+        .get(hdr.code_off..hdr.code_end.min(raw.len()))
+        .map(trim_trailing_code_end)
+        .unwrap_or(&[]);
+    let len_ok = trimmed.len() > FSSM_CODE_PREAMBLE_BYTES;
+    let (hdr_match, tag4_match, tag7_match) = if len_ok {
+        let pre_hdr = [
+            read_u32_le(trimmed, 0x00),
+            read_u32_le(trimmed, 0x04),
+            read_u32_le(trimmed, 0x08),
+            read_u32_le(trimmed, 0x0C),
+        ];
+        let dw4 = read_u32_le(trimmed, 0x10);
+        let dw7 = read_u32_le(trimmed, 0x1C);
+        (
+            matches!(pre_hdr, [0, 0, 0, 0] | [1, 1, 0, 0]),
+            (dw4 >> 16) == FSSM_PREAMBLE_RECORD_TAG,
+            (dw7 >> 16) == FSSM_PREAMBLE_RECORD_TAG,
+        )
+    } else {
+        (false, false, false)
+    };
+    let stripped = len_ok
+        && hdr_match
+        && tag4_match
+        && tag7_match
+        && isa == &trimmed[FSSM_CODE_PREAMBLE_BYTES..];
+    (
+        trimmed,
+        FssmPreambleDiag {
+            len_ok,
+            hdr_match,
+            tag4_match,
+            tag7_match,
+            stripped,
+        },
+    )
+}
+
+fn format_inst_mnemonic_or_tag(inst: &gfx10::Instruction) -> String {
+    match inst.name() {
+        Some(name) => format!("{name}@0x{:x}", inst.offset),
+        None => format!(
+            "{:?}:0x{:x}@0x{:x}",
+            inst.encoding, inst.opcode, inst.offset
+        ),
+    }
+}
+
+fn format_fssm_code_head_mnemonics(decoded: &[gfx10::Instruction]) -> String {
+    let mut out = String::new();
+    for (i, inst) in decoded.iter().take(MAX_FSSM_CODE_HEAD_INSTS).enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(&format_inst_mnemonic_or_tag(inst));
+    }
+    out
 }
 
 fn sanitize_diag_error(err: &str) -> String {
@@ -966,15 +1041,31 @@ fn format_fssm_io_from_builders<E32: std::fmt::Display, E64: std::fmt::Display>(
     }
 }
 
-fn format_first_decoded_op(isa: &[u8], decoded: &[gfx10::Instruction]) -> String {
-    if let Some(inst) = decoded.first() {
-        let name = inst.name().unwrap_or("unknown");
-        let w0 = inst.words.first().copied().unwrap_or(0);
-        format!("{name}@0x{:x}=0x{w0:08x}", inst.offset)
-    } else if isa.len() >= 4 {
-        format!("raw=0x{:08x}", read_u32_le(isa, 0))
+fn format_first_decoded_op(decoded: &[gfx10::Instruction]) -> String {
+    match decoded.first() {
+        Some(inst) => format_inst_mnemonic_or_tag(inst),
+        None => "none".to_string(),
+    }
+}
+
+fn format_fssm_compute_io_summary_decoded(
+    isa: &[u8],
+    decoded: &[gfx10::Instruction],
+    user_data: &[FssmUserDataEntry],
+    table1: &[FssmTable1Entry],
+) -> String {
+    let covered_sgprs = compute_covered_sgprs(user_data, table1);
+    let summary = format_fssm_io_from_builders(
+        isa.len(),
+        decoded,
+        &covered_sgprs,
+        ir::build(isa, false, 256),
+        || ir::build(isa, true, 256),
+    );
+    if summary.contains("=ok(") {
+        summary
     } else {
-        "empty".to_string()
+        format!("{summary},first_op={}", format_first_decoded_op(decoded))
     }
 }
 
@@ -987,22 +1078,7 @@ fn format_fssm_compute_io_summary(
         Ok(d) => d,
         Err(e) => return format!("decode_err({})", sanitize_diag_error(&e.to_string())),
     };
-    let covered_sgprs = compute_covered_sgprs(user_data, table1);
-    let summary = format_fssm_io_from_builders(
-        isa.len(),
-        &decoded,
-        &covered_sgprs,
-        ir::build(isa, false, 256),
-        || ir::build(isa, true, 256),
-    );
-    if summary.contains("=ok(") {
-        summary
-    } else {
-        format!(
-            "{summary},first_op={}",
-            format_first_decoded_op(isa, &decoded)
-        )
-    }
+    format_fssm_compute_io_summary_decoded(isa, &decoded, user_data, table1)
 }
 
 /// Returns `true` only when `[hdr.code_off, hdr.code_end)` is strictly in bounds
@@ -1266,10 +1342,11 @@ pub fn format_fssm_hdr_diag(
 /// shader, appending bounded non-zero header register dwords (`hdr_nz=[...]`),
 /// fixed header windows (`hdr_04_10=[...]`, `hdr_130_140=[...]`), container length
 /// (`raw_len=0x...`), bounded post-user-data tail dwords (`tail_after_ud=[...]`),
-/// bounded leading raw code dwords before preamble stripping (`code_head=[...]`),
-/// post-trim/preamble ISA length (`isa_len=0x...`), optional `isa_head=[...]` when
-/// `isa` does not start at `hdr.code_off`, optional decoded Table 1 summary
-/// (`t1=[...]`), and lightweight Wave32/Wave64 entry IO/LDS usage (`cs_io={...}`).
+/// structural preamble match flags (`preamble={...}`), bounded decoded instruction
+/// mnemonics without raw ISA dwords (`code_head=[...]`), optional decoded Table 1
+/// summary (`t1=[...]`), lightweight Wave32/Wave64 entry IO/LDS usage (`cs_io={...}`),
+/// and optional `cs_io_post_preamble={...}` when preamble record tags match without
+/// stripping.
 ///
 /// Non-compute [`format_fssm_hdr_diag`] formatting is intentionally left unchanged.
 #[must_use]
@@ -1284,7 +1361,12 @@ pub fn format_fssm_compute_hdr_diag(
 ) -> String {
     let hdr_nz = format_fssm_hdr_nz_window(raw, hdr.code_off);
     let hdr_130_140 = format_fssm_hdr_130_140_window(raw, hdr.code_off);
-    let code_head = format_fssm_code_head(hdr, raw);
+    let (trimmed, preamble) = inspect_fssm_code_preamble(raw, hdr, isa);
+    let decoded = gfx10::decode(isa);
+    let code_head = match &decoded {
+        Ok(insts) => format_fssm_code_head_mnemonics(insts),
+        Err(_) => String::new(),
+    };
     let t1_summary = if table1.is_empty() {
         String::new()
     } else {
@@ -1296,9 +1378,12 @@ pub fn format_fssm_compute_hdr_diag(
         raw,
         &hdr_nz,
         &hdr_130_140,
+        trimmed,
+        preamble,
         &code_head,
         &t1_summary,
         isa,
+        decoded,
         user_data,
         table1,
         root_sig,
@@ -1312,9 +1397,12 @@ fn format_fssm_compute_hdr_diag_with_parts(
     raw: &[u8],
     hdr_nz: &str,
     hdr_130_140: &str,
+    trimmed: &[u8],
+    preamble: FssmPreambleDiag,
     code_head: &str,
     t1_summary: &str,
     isa: &[u8],
+    decoded: Result<Vec<gfx10::Instruction>, gfx10_spv::ShaderError>,
     user_data: &[FssmUserDataEntry],
     table1: &[FssmTable1Entry],
     root_sig: Option<&NyrsRootSignature>,
@@ -1323,25 +1411,25 @@ fn format_fssm_compute_hdr_diag_with_parts(
     let hdr_04_10_limit = raw.len().min(hdr.code_off).min(FSSM_HDR_04_10_END);
     let hdr_04_10 = format_bounded_dword_window(raw, FSSM_HDR_04_10_START, hdr_04_10_limit);
     let tail_after_ud = format_fssm_tail_after_ud(hdr, raw);
+    let preamble_str = preamble.format(isa.len());
     let _ = write!(
         line,
-        " hdr_nz=[{hdr_nz}] hdr_04_10=[{hdr_04_10}] hdr_130_140=[{hdr_130_140}] raw_len=0x{:x} tail_after_ud=[{tail_after_ud}] code_head=[{code_head}] isa_len=0x{:x}",
+        " hdr_nz=[{hdr_nz}] hdr_04_10=[{hdr_04_10}] hdr_130_140=[{hdr_130_140}] raw_len=0x{:x} tail_after_ud=[{tail_after_ud}] preamble={{{preamble_str}}} code_head=[{code_head}]",
         raw.len(),
-        isa.len(),
     );
-    let raw_code_slice = raw
-        .get(hdr.code_off..hdr.code_end.min(raw.len()))
-        .unwrap_or(&[]);
-    if !isa.is_empty() && !raw_code_slice.starts_with(isa) {
-        let isa_head_limit = isa.len().min(FSSM_CODE_HEAD_MAX_DWORDS * 4);
-        let isa_head = format_bounded_dword_window(isa, 0, isa_head_limit);
-        let _ = write!(line, " isa_head=[{isa_head}]");
-    }
     if !t1_summary.is_empty() {
         let _ = write!(line, " t1=[{t1_summary}]");
     }
-    let cs_io = format_fssm_compute_io_summary(isa, user_data, table1);
+    let cs_io = match decoded {
+        Ok(insts) => format_fssm_compute_io_summary_decoded(isa, &insts, user_data, table1),
+        Err(e) => format!("decode_err({})", sanitize_diag_error(&e.to_string())),
+    };
     let _ = write!(line, " cs_io={{{cs_io}}}");
+    if !preamble.stripped && preamble.tag4_match && preamble.tag7_match && preamble.len_ok {
+        let post_io =
+            format_fssm_compute_io_summary(&trimmed[FSSM_CODE_PREAMBLE_BYTES..], user_data, table1);
+        let _ = write!(line, " cs_io_post_preamble={{{post_io}}}");
+    }
     line
 }
 
@@ -1510,12 +1598,18 @@ fn maybe_emit_fssm_compute_hdr_diag(
     let root_sig_summary = format_root_sig_summary(root_sig);
     let hdr_nz = format_fssm_hdr_nz_window(&unpacked.raw, hdr.code_off);
     let hdr_130_140 = format_fssm_hdr_130_140_window(&unpacked.raw, hdr.code_off);
-    let code_head = format_fssm_code_head(hdr, &unpacked.raw);
+    let (trimmed, preamble) = inspect_fssm_code_preamble(&unpacked.raw, hdr, &unpacked.isa);
+    let decoded = gfx10::decode(&unpacked.isa);
+    let code_head = match &decoded {
+        Ok(insts) => format_fssm_code_head_mnemonics(insts),
+        Err(_) => String::new(),
+    };
     let t1_summary = if unpacked.table1.is_empty() {
         String::new()
     } else {
         format_table1_summary(&unpacked.table1)
     };
+    let dedup_sig = format!("{}|{code_head}", preamble.format(unpacked.isa.len()));
     let key = (
         stage_label(Some(ShaderStage::Compute)),
         reason,
@@ -1526,7 +1620,7 @@ fn maybe_emit_fssm_compute_hdr_diag(
         root_sig_summary,
         hdr_nz.clone(),
         hdr_130_140.clone(),
-        code_head.clone(),
+        dedup_sig,
         t1_summary.clone(),
     );
     if !HDR_DIAG_DEDUPER.try_acquire(key) {
@@ -1540,9 +1634,12 @@ fn maybe_emit_fssm_compute_hdr_diag(
             &unpacked.raw,
             &hdr_nz,
             &hdr_130_140,
+            trimmed,
+            preamble,
             &code_head,
             &t1_summary,
             &unpacked.isa,
+            decoded,
             &unpacked.user_data,
             &unpacked.table1,
             root_sig,
