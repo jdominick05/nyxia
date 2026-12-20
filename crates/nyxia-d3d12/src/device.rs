@@ -87,15 +87,16 @@ use crate::root_sig::{ID3D12RootSignature, NyrsRootSignature, new_root_signature
 use crate::shader::ShaderCache;
 use crate::shader_cache::new_shader_cache_session;
 use crate::trace::{
-    CreateResourceFailureDiag, PsoDiagEvent, PsoFailureCategory, PsoTraceStage, ResourceHeapDiag,
-    ResourceInitialSpecDiag, classify_host_pipeline_error, classify_shader_bridge_error,
-    d3d12_trace_enabled, next_pso_ordinal, record_successful_compute_pso,
-    record_successful_graphics_pso, snapshot_gpu_execution_milestones,
-    trace_create_command_signature, trace_create_descriptor_heap, trace_create_pipeline_state,
-    trace_create_pipeline_state_slot, trace_create_query_heap, trace_create_reserved_resource2,
-    trace_create_resource_failure, trace_create_root_signature_failure, trace_create_sampler2,
-    trace_create_shader_cache_session, trace_device_slot, trace_open_existing_heap_from_address,
-    trace_pso_diag, trace_pso_slow_compile, trace_pso_spirv_budget_exceeded, trace_rtv_dsv_create,
+    CreateResourceFailureDiag, DepthUavViewDiag, PsoDiagEvent, PsoFailureCategory, PsoTraceStage,
+    ResourceHeapDiag, ResourceInitialSpecDiag, classify_host_pipeline_error,
+    classify_shader_bridge_error, d3d12_trace_enabled, is_depth_or_typeless_texture,
+    next_pso_ordinal, record_successful_compute_pso, record_successful_graphics_pso,
+    snapshot_gpu_execution_milestones, trace_create_command_signature,
+    trace_create_descriptor_heap, trace_create_pipeline_state, trace_create_pipeline_state_slot,
+    trace_create_query_heap, trace_create_reserved_resource2, trace_create_resource_failure,
+    trace_create_root_signature_failure, trace_create_sampler2, trace_create_shader_cache_session,
+    trace_depth_uav_view, trace_device_slot, trace_open_existing_heap_from_address, trace_pso_diag,
+    trace_pso_slow_compile, trace_pso_spirv_budget_exceeded, trace_rtv_dsv_create,
     trace_va_translate_miss, trace_xbox_create_command_list, trace_xbox_create_command_queue,
     trace_xbox_create_committed_resource3, trace_xbox_create_compute_pipeline_state_x,
     trace_xbox_create_placed_resource_x, trace_xbox_create_sampler_x,
@@ -3634,8 +3635,9 @@ unsafe extern "win64" fn dev_create_shader_resource_view(
             );
         }
         ResourceHandle::Texture { id, format } => {
-            let (view_fmt, base_mip, mip_count) = if desc.is_null() {
-                (format, 0, 1)
+            let rd = res.state.inner.desc;
+            let (view_fmt, view_dxgi_fmt, view_dim, base_mip, mip_count) = if desc.is_null() {
+                (format, DXGI_FORMAT_UNKNOWN, 0, 0, 1)
             } else {
                 // SAFETY: Checked non-null.
                 let d = unsafe { &*desc };
@@ -3646,21 +3648,51 @@ unsafe extern "win64" fn dev_create_shader_resource_view(
                 };
                 (
                     fmt,
+                    d.format,
+                    d.view_dimension,
                     d.first_element_or_mip as u32,
                     d.num_elements_or_mips.max(1),
                 )
             };
+            let should_trace =
+                is_depth_or_typeless_texture(rd.format, rd.flags) || format.is_depth();
             let view_desc =
                 TextureViewDesc::level_zero(id, view_fmt).with_mips(base_mip, mip_count);
-            if let Ok(view_id) = dev.state.host.create_texture_view(&view_desc) {
-                if !write_shader_descriptor(
-                    &*dev.state.host,
-                    &resolved.entry,
-                    resolved.slot,
-                    Descriptor::Texture(view_id),
-                ) {
-                    dev.state.host.destroy_texture_view(view_id);
+            let status = match dev.state.host.create_texture_view(&view_desc) {
+                Ok(view_id) => {
+                    if !write_shader_descriptor(
+                        &*dev.state.host,
+                        &resolved.entry,
+                        resolved.slot,
+                        Descriptor::Texture(view_id),
+                    ) {
+                        dev.state.host.destroy_texture_view(view_id);
+                        "host_write_failed"
+                    } else {
+                        "ok"
+                    }
                 }
+                Err(err) => classify_host_pipeline_error(&err),
+            };
+            if should_trace {
+                trace_depth_uav_view(&DepthUavViewDiag {
+                    slot: 18,
+                    method: "CreateShaderResourceView",
+                    res_dxgi_fmt: rd.format,
+                    res_flags: rd.flags,
+                    res_width: rd.width,
+                    res_height: rd.height,
+                    res_depth_or_array: rd.depth_or_array_size,
+                    res_mips: rd.mip_levels,
+                    view_dim,
+                    view_dxgi_fmt,
+                    resolved_fmt: format_name(view_fmt),
+                    base_mip,
+                    mip_count,
+                    base_layer: 0,
+                    layer_count: 1,
+                    status,
+                });
             }
         }
     }
@@ -3766,72 +3798,118 @@ unsafe extern "win64" fn dev_create_unordered_access_view(
             );
         }
         ResourceHandle::Texture { id, format } => {
-            let res_dim = res.state.inner.desc.dimension;
-            let total_layers = u32::from(res.state.inner.desc.depth_or_array_size).max(1);
-            let (view_fmt, base_mip, base_layer, layer_count, is_array, uav_sub) = if desc.is_null()
-            {
-                let sub = (res_dim == D3D12_RESOURCE_DIMENSION_TEXTURE2D).then_some(
-                    UavTextureSubresource {
-                        base_mip: 0,
-                        base_layer: 0,
-                        layer_count: total_layers,
-                    },
-                );
-                (format, 0, 0, total_layers, total_layers > 1, sub)
-            } else {
-                // SAFETY: Checked non-null.
-                let d = unsafe { &*desc };
-                let fmt = if d.format == DXGI_FORMAT_UNKNOWN {
-                    format
-                } else {
-                    dxgi_to_format(d.format).unwrap_or(format)
-                };
-                let mip_slice = (d.first_element_or_mip & 0xFFFF_FFFF) as u32;
-                match d.view_dimension {
-                    4 if res_dim == D3D12_RESOURCE_DIMENSION_TEXTURE2D => {
-                        let sub = UavTextureSubresource {
-                            base_mip: mip_slice,
+            let rd = res.state.inner.desc;
+            let res_dim = rd.dimension;
+            let total_layers = u32::from(rd.depth_or_array_size).max(1);
+            let (view_fmt, view_dxgi_fmt, view_dim, base_mip, base_layer, layer_count, is_array, uav_sub) =
+                if desc.is_null() {
+                    let sub = (res_dim == D3D12_RESOURCE_DIMENSION_TEXTURE2D).then_some(
+                        UavTextureSubresource {
+                            base_mip: 0,
                             base_layer: 0,
-                            layer_count: 1,
-                        };
-                        (fmt, mip_slice, 0, 1, false, Some(sub))
+                            layer_count: total_layers,
+                        },
+                    );
+                    (
+                        format,
+                        DXGI_FORMAT_UNKNOWN,
+                        0,
+                        0,
+                        0,
+                        total_layers,
+                        total_layers > 1,
+                        sub,
+                    )
+                } else {
+                    // SAFETY: Checked non-null.
+                    let d = unsafe { &*desc };
+                    let fmt = if d.format == DXGI_FORMAT_UNKNOWN {
+                        format
+                    } else {
+                        dxgi_to_format(d.format).unwrap_or(format)
+                    };
+                    let mip_slice = (d.first_element_or_mip & 0xFFFF_FFFF) as u32;
+                    match d.view_dimension {
+                        4 if res_dim == D3D12_RESOURCE_DIMENSION_TEXTURE2D => {
+                            let sub = UavTextureSubresource {
+                                base_mip: mip_slice,
+                                base_layer: 0,
+                                layer_count: 1,
+                            };
+                            (fmt, d.format, d.view_dimension, mip_slice, 0, 1, false, Some(sub))
+                        }
+                        5 if res_dim == D3D12_RESOURCE_DIMENSION_TEXTURE2D => {
+                            let first_layer = (d.first_element_or_mip >> 32) as u32;
+                            let count = if d.num_elements_or_plane == u32::MAX
+                                || d.num_elements_or_plane == 0
+                            {
+                                total_layers.saturating_sub(first_layer).max(1)
+                            } else {
+                                d.num_elements_or_plane
+                            };
+                            let sub = UavTextureSubresource {
+                                base_mip: mip_slice,
+                                base_layer: first_layer,
+                                layer_count: count,
+                            };
+                            (
+                                fmt,
+                                d.format,
+                                d.view_dimension,
+                                mip_slice,
+                                first_layer,
+                                count,
+                                true,
+                                Some(sub),
+                            )
+                        }
+                        _ => (fmt, d.format, d.view_dimension, mip_slice, 0, 1, false, None),
                     }
-                    5 if res_dim == D3D12_RESOURCE_DIMENSION_TEXTURE2D => {
-                        let first_layer = (d.first_element_or_mip >> 32) as u32;
-                        let count = if d.num_elements_or_plane == u32::MAX
-                            || d.num_elements_or_plane == 0
-                        {
-                            total_layers.saturating_sub(first_layer).max(1)
-                        } else {
-                            d.num_elements_or_plane
-                        };
-                        let sub = UavTextureSubresource {
-                            base_mip: mip_slice,
-                            base_layer: first_layer,
-                            layer_count: count,
-                        };
-                        (fmt, mip_slice, first_layer, count, true, Some(sub))
-                    }
-                    _ => (fmt, mip_slice, 0, 1, false, None),
-                }
-            };
+                };
+            let should_trace =
+                is_depth_or_typeless_texture(rd.format, rd.flags) || format.is_depth();
             let mut view_desc = TextureViewDesc::level_zero(id, view_fmt).with_mips(base_mip, 1);
             view_desc.base_layer = base_layer;
             view_desc.layer_count = layer_count;
             if is_array {
                 view_desc.dimension = TextureViewDimension::D2Array;
             }
-            if let Ok(view_id) = dev.state.host.create_texture_view(&view_desc) {
-                if write_shader_descriptor(
-                    &*dev.state.host,
-                    &resolved.entry,
-                    resolved.slot,
-                    Descriptor::StorageTexture(view_id),
-                ) {
-                    resolved.entry.set_uav_subresource(resolved.slot, uav_sub);
-                } else {
-                    dev.state.host.destroy_texture_view(view_id);
+            let status = match dev.state.host.create_texture_view(&view_desc) {
+                Ok(view_id) => {
+                    if write_shader_descriptor(
+                        &*dev.state.host,
+                        &resolved.entry,
+                        resolved.slot,
+                        Descriptor::StorageTexture(view_id),
+                    ) {
+                        resolved.entry.set_uav_subresource(resolved.slot, uav_sub);
+                        "ok"
+                    } else {
+                        dev.state.host.destroy_texture_view(view_id);
+                        "host_write_failed"
+                    }
                 }
+                Err(err) => classify_host_pipeline_error(&err),
+            };
+            if should_trace {
+                trace_depth_uav_view(&DepthUavViewDiag {
+                    slot: 19,
+                    method: "CreateUnorderedAccessView",
+                    res_dxgi_fmt: rd.format,
+                    res_flags: rd.flags,
+                    res_width: rd.width,
+                    res_height: rd.height,
+                    res_depth_or_array: rd.depth_or_array_size,
+                    res_mips: rd.mip_levels,
+                    view_dim,
+                    view_dxgi_fmt,
+                    resolved_fmt: format_name(view_fmt),
+                    base_mip,
+                    mip_count: 1,
+                    base_layer,
+                    layer_count,
+                    status,
+                });
             }
         }
     }
@@ -4026,14 +4104,36 @@ unsafe extern "win64" fn dev_create_depth_stencil_view(
         trace_rtv_dsv_create("DSV", "not_texture", "none", "none", 0, 0);
         return;
     };
+    let rd = res.state.inner.desc;
+    let should_trace = is_depth_or_typeless_texture(rd.format, rd.flags) || format.is_depth();
     let tex_fmt = format_name(format);
     let Some(resolved) = resolve_descriptor_destination(dev, dest, D3D12_DESCRIPTOR_HEAP_TYPE_DSV)
     else {
         trace_rtv_dsv_create("DSV", "bad_dest", tex_fmt, "none", 0, 0);
+        if should_trace {
+            trace_depth_uav_view(&DepthUavViewDiag {
+                slot: 21,
+                method: "CreateDepthStencilView",
+                res_dxgi_fmt: rd.format,
+                res_flags: rd.flags,
+                res_width: rd.width,
+                res_height: rd.height,
+                res_depth_or_array: rd.depth_or_array_size,
+                res_mips: rd.mip_levels,
+                view_dim: 0,
+                view_dxgi_fmt: DXGI_FORMAT_UNKNOWN,
+                resolved_fmt: "none",
+                base_mip: 0,
+                mip_count: 1,
+                base_layer: 0,
+                layer_count: 1,
+                status: "bad_dest",
+            });
+        }
         return;
     };
-    let (view_fmt, dim, base_mip) = if desc.is_null() {
-        (format, 0, 0)
+    let (view_fmt, view_dxgi_fmt, dim, base_mip) = if desc.is_null() {
+        (format, DXGI_FORMAT_UNKNOWN, 0, 0)
     } else {
         // SAFETY: Checked non-null.
         let d = unsafe { &*desc };
@@ -4042,7 +4142,7 @@ unsafe extern "win64" fn dev_create_depth_stencil_view(
         } else {
             dxgi_to_format(d.format).unwrap_or(format)
         };
-        (fmt, d.view_dimension, d.mip_slice)
+        (fmt, d.format, d.view_dimension, d.mip_slice)
     };
     let view_fmt_name = format_name(view_fmt);
     let view_id = match dev
@@ -4052,14 +4152,28 @@ unsafe extern "win64" fn dev_create_depth_stencil_view(
     {
         Ok(view_id) => view_id,
         Err(err) => {
-            trace_rtv_dsv_create(
-                "DSV",
-                classify_host_pipeline_error(&err),
-                tex_fmt,
-                view_fmt_name,
-                dim,
-                base_mip,
-            );
+            let status = classify_host_pipeline_error(&err);
+            trace_rtv_dsv_create("DSV", status, tex_fmt, view_fmt_name, dim, base_mip);
+            if should_trace {
+                trace_depth_uav_view(&DepthUavViewDiag {
+                    slot: 21,
+                    method: "CreateDepthStencilView",
+                    res_dxgi_fmt: rd.format,
+                    res_flags: rd.flags,
+                    res_width: rd.width,
+                    res_height: rd.height,
+                    res_depth_or_array: rd.depth_or_array_size,
+                    res_mips: rd.mip_levels,
+                    view_dim: dim,
+                    view_dxgi_fmt,
+                    resolved_fmt: view_fmt_name,
+                    base_mip,
+                    mip_count: 1,
+                    base_layer: 0,
+                    layer_count: 1,
+                    status,
+                });
+            }
             return;
         }
     };
@@ -4073,6 +4187,26 @@ unsafe extern "win64" fn dev_create_depth_stencil_view(
             drop(slots);
             dev.state.host.destroy_texture_view(view_id);
             trace_rtv_dsv_create("DSV", "slot_oob", tex_fmt, view_fmt_name, dim, base_mip);
+            if should_trace {
+                trace_depth_uav_view(&DepthUavViewDiag {
+                    slot: 21,
+                    method: "CreateDepthStencilView",
+                    res_dxgi_fmt: rd.format,
+                    res_flags: rd.flags,
+                    res_width: rd.width,
+                    res_height: rd.height,
+                    res_depth_or_array: rd.depth_or_array_size,
+                    res_mips: rd.mip_levels,
+                    view_dim: dim,
+                    view_dxgi_fmt,
+                    resolved_fmt: view_fmt_name,
+                    base_mip,
+                    mip_count: 1,
+                    base_layer: 0,
+                    layer_count: 1,
+                    status: "slot_oob",
+                });
+            }
             return;
         };
         let old = match *target {
@@ -4084,6 +4218,8 @@ unsafe extern "win64" fn dev_create_depth_stencil_view(
             texture: id,
             format: view_fmt,
             mip: base_mip,
+            res_dxgi_fmt: rd.format,
+            res_flags: rd.flags,
         };
         old
     };
@@ -4093,6 +4229,26 @@ unsafe extern "win64" fn dev_create_depth_stencil_view(
         }
     }
     trace_rtv_dsv_create("DSV", "ok", tex_fmt, view_fmt_name, dim, base_mip);
+    if should_trace {
+        trace_depth_uav_view(&DepthUavViewDiag {
+            slot: 21,
+            method: "CreateDepthStencilView",
+            res_dxgi_fmt: rd.format,
+            res_flags: rd.flags,
+            res_width: rd.width,
+            res_height: rd.height,
+            res_depth_or_array: rd.depth_or_array_size,
+            res_mips: rd.mip_levels,
+            view_dim: dim,
+            view_dxgi_fmt,
+            resolved_fmt: view_fmt_name,
+            base_mip,
+            mip_count: 1,
+            base_layer: 0,
+            layer_count: 1,
+            status: "ok",
+        });
+    }
 }
 }
 
@@ -4496,6 +4652,8 @@ fn copy_cpu_view_descriptor_chunks(
                     texture,
                     format,
                     mip,
+                    res_dxgi_fmt,
+                    res_flags,
                     ..
                 } if heaps_type == D3D12_DESCRIPTOR_HEAP_TYPE_DSV => {
                     let Ok(view) = host.create_texture_view(
@@ -4510,6 +4668,8 @@ fn copy_cpu_view_descriptor_chunks(
                         texture,
                         format,
                         mip,
+                        res_dxgi_fmt,
+                        res_flags,
                     }
                 }
                 _ => {
@@ -7685,6 +7845,37 @@ unsafe fn xbox_create_shader_resource_view_x_inner(
         }
         _ => None,
     } {
+        let should_trace_desc = is_depth_or_typeless_texture(res_desc.format, res_desc.flags);
+        let emit_trace = |entry_is_depth: bool,
+                          res_depth_or_array: u16,
+                          res_mips: u16,
+                          resolved_fmt: &'static str,
+                          base_mip: u32,
+                          mip_count: u32,
+                          base_layer: u32,
+                          layer_count: u32,
+                          status: &'static str| {
+            if should_trace_desc || entry_is_depth {
+                trace_depth_uav_view(&DepthUavViewDiag {
+                    slot: 70,
+                    method: "XboxCreateShaderResourceViewX",
+                    res_dxgi_fmt: res_desc.format,
+                    res_flags: res_desc.flags,
+                    res_width: res_desc.width,
+                    res_height: res_desc.height,
+                    res_depth_or_array,
+                    res_mips,
+                    view_dim: srv_desc.view_dimension,
+                    view_dxgi_fmt: srv_desc.format,
+                    resolved_fmt,
+                    base_mip,
+                    mip_count,
+                    base_layer,
+                    layer_count,
+                    status,
+                });
+            }
+        };
         if srv_desc.gpu_virtual_address == 0 {
             return if write_shader_descriptor(
                 &*dev.state.host,
@@ -7692,9 +7883,31 @@ unsafe fn xbox_create_shader_resource_view_x_inner(
                 resolved.slot,
                 Descriptor::Buffer(BufferView::raw(0, 0)),
             ) {
+                emit_trace(
+                    false,
+                    res_desc.depth_or_array_size,
+                    res_desc.mip_levels,
+                    "none",
+                    0,
+                    0,
+                    0,
+                    0,
+                    "null_written",
+                );
                 trace.status = "null-written";
                 S_OK
             } else {
+                emit_trace(
+                    false,
+                    res_desc.depth_or_array_size,
+                    res_desc.mip_levels,
+                    "none",
+                    0,
+                    0,
+                    0,
+                    0,
+                    "host_write_failed",
+                );
                 trace.status = "host-write-failed";
                 E_FAIL
             };
@@ -7708,18 +7921,42 @@ unsafe fn xbox_create_shader_resource_view_x_inner(
         ) {
             Ok(resolved_tex) => resolved_tex,
             Err(status) => {
+                emit_trace(
+                    false,
+                    res_desc.depth_or_array_size,
+                    res_desc.mip_levels,
+                    "none",
+                    0,
+                    0,
+                    0,
+                    0,
+                    status,
+                );
                 trace.status = status;
                 return S_OK;
             }
         };
+        let entry_is_depth = entry.format.is_depth();
         let view_fmt = if srv_desc.format == DXGI_FORMAT_UNKNOWN {
             entry.format
         } else if let Some(fmt) = dxgi_to_format(srv_desc.format) {
             fmt
         } else {
+            emit_trace(
+                entry_is_depth,
+                entry.depth_or_array,
+                entry.mip_levels,
+                "none",
+                0,
+                0,
+                0,
+                0,
+                "unsupported_format",
+            );
             trace.status = "unsupported_format";
             return S_OK;
         };
+        let view_fmt_name = format_name(view_fmt);
         let tex_mips = u32::from(entry.mip_levels).max(1);
         let tex_layers = if entry.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
             1
@@ -7729,6 +7966,17 @@ unsafe fn xbox_create_shader_resource_view_x_inner(
         let base_mip = (srv_desc.first_element_or_mip & 0xFFFF_FFFF) as u32;
         let raw_mip_levels = (srv_desc.first_element_or_mip >> 32) as u32;
         if base_mip >= tex_mips {
+            emit_trace(
+                entry_is_depth,
+                entry.depth_or_array,
+                entry.mip_levels,
+                view_fmt_name,
+                base_mip,
+                0,
+                0,
+                0,
+                "invalid_subresource",
+            );
             trace.status = "invalid-subresource";
             return S_OK;
         }
@@ -7747,6 +7995,17 @@ unsafe fn xbox_create_shader_resource_view_x_inner(
             TextureViewDimension::D2Array => {
                 let first = srv_desc.num_elements_or_mips;
                 if first >= tex_layers {
+                    emit_trace(
+                        entry_is_depth,
+                        entry.depth_or_array,
+                        entry.mip_levels,
+                        view_fmt_name,
+                        base_mip,
+                        mip_count,
+                        first,
+                        0,
+                        "invalid_subresource",
+                    );
                     trace.status = "invalid-subresource";
                     return S_OK;
                 }
@@ -7758,6 +8017,17 @@ unsafe fn xbox_create_shader_resource_view_x_inner(
                     raw_count.min(rem)
                 };
                 if count == 0 {
+                    emit_trace(
+                        entry_is_depth,
+                        entry.depth_or_array,
+                        entry.mip_levels,
+                        view_fmt_name,
+                        base_mip,
+                        mip_count,
+                        first,
+                        0,
+                        "invalid_subresource",
+                    );
                     trace.status = "invalid-subresource";
                     return S_OK;
                 }
@@ -7765,6 +8035,17 @@ unsafe fn xbox_create_shader_resource_view_x_inner(
             }
             TextureViewDimension::Cube => {
                 if tex_layers < 6 || entry.width != u64::from(entry.height) {
+                    emit_trace(
+                        entry_is_depth,
+                        entry.depth_or_array,
+                        entry.mip_levels,
+                        view_fmt_name,
+                        base_mip,
+                        mip_count,
+                        0,
+                        6,
+                        "invalid_subresource",
+                    );
                     trace.status = "invalid-subresource";
                     return S_OK;
                 }
@@ -7773,11 +8054,33 @@ unsafe fn xbox_create_shader_resource_view_x_inner(
             TextureViewDimension::CubeArray => {
                 let first = srv_desc.num_elements_or_mips;
                 if first % 6 != 0 || first >= tex_layers || entry.width != u64::from(entry.height) {
+                    emit_trace(
+                        entry_is_depth,
+                        entry.depth_or_array,
+                        entry.mip_levels,
+                        view_fmt_name,
+                        base_mip,
+                        mip_count,
+                        first,
+                        0,
+                        "invalid_subresource",
+                    );
                     trace.status = "invalid-subresource";
                     return S_OK;
                 }
                 let rem = tex_layers - first;
                 if rem < 6 {
+                    emit_trace(
+                        entry_is_depth,
+                        entry.depth_or_array,
+                        entry.mip_levels,
+                        view_fmt_name,
+                        base_mip,
+                        mip_count,
+                        first,
+                        0,
+                        "invalid_subresource",
+                    );
                     trace.status = "invalid-subresource";
                     return S_OK;
                 }
@@ -7788,18 +8091,51 @@ unsafe fn xbox_create_shader_resource_view_x_inner(
                     match raw_cubes.checked_mul(6) {
                         Some(n) if n <= rem => n,
                         _ => {
+                            emit_trace(
+                                entry_is_depth,
+                                entry.depth_or_array,
+                                entry.mip_levels,
+                                view_fmt_name,
+                                base_mip,
+                                mip_count,
+                                first,
+                                0,
+                                "invalid_subresource",
+                            );
                             trace.status = "invalid-subresource";
                             return S_OK;
                         }
                     }
                 };
                 if count == 0 {
+                    emit_trace(
+                        entry_is_depth,
+                        entry.depth_or_array,
+                        entry.mip_levels,
+                        view_fmt_name,
+                        base_mip,
+                        mip_count,
+                        first,
+                        0,
+                        "invalid_subresource",
+                    );
                     trace.status = "invalid-subresource";
                     return S_OK;
                 }
                 (first, count)
             }
             _ => {
+                emit_trace(
+                    entry_is_depth,
+                    entry.depth_or_array,
+                    entry.mip_levels,
+                    view_fmt_name,
+                    base_mip,
+                    mip_count,
+                    0,
+                    0,
+                    "unsupported_dimension",
+                );
                 trace.status = "unsupported_dimension";
                 return S_OK;
             }
@@ -7816,7 +8152,18 @@ unsafe fn xbox_create_shader_resource_view_x_inner(
         };
         let view_id = match dev.state.host.create_texture_view(&view_desc) {
             Ok(id) => id,
-            Err(_) => {
+            Err(err) => {
+                emit_trace(
+                    entry_is_depth,
+                    entry.depth_or_array,
+                    entry.mip_levels,
+                    view_fmt_name,
+                    base_mip,
+                    mip_count,
+                    base_layer,
+                    layer_count,
+                    classify_host_pipeline_error(&err),
+                );
                 trace.status = "host-view-failed";
                 return S_OK;
             }
@@ -7834,14 +8181,58 @@ unsafe fn xbox_create_shader_resource_view_x_inner(
                     .unwrap_or_else(|p| p.into_inner())
                     .push(view_id);
             }
+            emit_trace(
+                entry_is_depth,
+                entry.depth_or_array,
+                entry.mip_levels,
+                view_fmt_name,
+                base_mip,
+                mip_count,
+                base_layer,
+                layer_count,
+                "ok",
+            );
             trace.status = "written";
             S_OK
         } else {
             dev.state.host.destroy_texture_view(view_id);
+            emit_trace(
+                entry_is_depth,
+                entry.depth_or_array,
+                entry.mip_levels,
+                view_fmt_name,
+                base_mip,
+                mip_count,
+                base_layer,
+                layer_count,
+                "host_write_failed",
+            );
             trace.status = "host-write-failed";
             E_FAIL
         }
     } else {
+        if res_desc.dimension != D3D12_RESOURCE_DIMENSION_BUFFER
+            && is_depth_or_typeless_texture(res_desc.format, res_desc.flags)
+        {
+            trace_depth_uav_view(&DepthUavViewDiag {
+                slot: 70,
+                method: "XboxCreateShaderResourceViewX",
+                res_dxgi_fmt: res_desc.format,
+                res_flags: res_desc.flags,
+                res_width: res_desc.width,
+                res_height: res_desc.height,
+                res_depth_or_array: res_desc.depth_or_array_size,
+                res_mips: res_desc.mip_levels,
+                view_dim: srv_desc.view_dimension,
+                view_dxgi_fmt: srv_desc.format,
+                resolved_fmt: "none",
+                base_mip: 0,
+                mip_count: 0,
+                base_layer: 0,
+                layer_count: 0,
+                status: "unsupported_dimension",
+            });
+        }
         trace.status = "unsupported_dimension";
         S_OK
     }
@@ -8150,6 +8541,37 @@ unsafe fn xbox_create_unordered_access_view_x_inner(
         (D3D12_RESOURCE_DIMENSION_TEXTURE3D, 8) => Some(TextureViewDimension::D3),
         _ => None,
     } {
+        let should_trace_desc = is_depth_or_typeless_texture(res_desc.format, res_desc.flags);
+        let emit_trace = |entry_is_depth: bool,
+                          res_depth_or_array: u16,
+                          res_mips: u16,
+                          resolved_fmt: &'static str,
+                          base_mip: u32,
+                          mip_count: u32,
+                          base_layer: u32,
+                          layer_count: u32,
+                          status: &'static str| {
+            if should_trace_desc || entry_is_depth {
+                trace_depth_uav_view(&DepthUavViewDiag {
+                    slot: 71,
+                    method: "XboxCreateUnorderedAccessViewX",
+                    res_dxgi_fmt: res_desc.format,
+                    res_flags: res_desc.flags,
+                    res_width: res_desc.width,
+                    res_height: res_desc.height,
+                    res_depth_or_array,
+                    res_mips,
+                    view_dim: uav_desc.view_dimension,
+                    view_dxgi_fmt: uav_desc.format,
+                    resolved_fmt,
+                    base_mip,
+                    mip_count,
+                    base_layer,
+                    layer_count,
+                    status,
+                });
+            }
+        };
         if uav_desc.gpu_virtual_address == 0 {
             if write_shader_descriptor(
                 &*dev.state.host,
@@ -8157,8 +8579,30 @@ unsafe fn xbox_create_unordered_access_view_x_inner(
                 resolved.slot,
                 Descriptor::Buffer(BufferView::raw(0, 0)),
             ) {
+                emit_trace(
+                    false,
+                    res_desc.depth_or_array_size,
+                    res_desc.mip_levels,
+                    "none",
+                    0,
+                    0,
+                    0,
+                    0,
+                    "null_written",
+                );
                 trace.status = "null-written";
             } else {
+                emit_trace(
+                    false,
+                    res_desc.depth_or_array_size,
+                    res_desc.mip_levels,
+                    "none",
+                    0,
+                    0,
+                    0,
+                    0,
+                    "host_write_failed",
+                );
                 trace.status = "host-write-failed";
             }
             return;
@@ -8172,18 +8616,42 @@ unsafe fn xbox_create_unordered_access_view_x_inner(
         ) {
             Ok(resolved_tex) => resolved_tex,
             Err(status) => {
+                emit_trace(
+                    false,
+                    res_desc.depth_or_array_size,
+                    res_desc.mip_levels,
+                    "none",
+                    0,
+                    0,
+                    0,
+                    0,
+                    status,
+                );
                 trace.status = status;
                 return;
             }
         };
+        let entry_is_depth = entry.format.is_depth();
         let view_fmt = if uav_desc.format == DXGI_FORMAT_UNKNOWN {
             entry.format
         } else if let Some(fmt) = dxgi_to_format(uav_desc.format) {
             fmt
         } else {
+            emit_trace(
+                entry_is_depth,
+                entry.depth_or_array,
+                entry.mip_levels,
+                "none",
+                0,
+                0,
+                0,
+                0,
+                "unsupported_format",
+            );
             trace.status = "unsupported_format";
             return;
         };
+        let view_fmt_name = format_name(view_fmt);
         let tex_mips = u32::from(entry.mip_levels).max(1);
         let tex_layers = if entry.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
             1
@@ -8192,6 +8660,17 @@ unsafe fn xbox_create_unordered_access_view_x_inner(
         };
         let mip_slice = (uav_desc.first_element_or_mip & 0xFFFF_FFFF) as u32;
         if mip_slice >= tex_mips {
+            emit_trace(
+                entry_is_depth,
+                entry.depth_or_array,
+                entry.mip_levels,
+                view_fmt_name,
+                mip_slice,
+                1,
+                0,
+                0,
+                "invalid_subresource",
+            );
             trace.status = "invalid-subresource";
             return;
         }
@@ -8209,6 +8688,17 @@ unsafe fn xbox_create_unordered_access_view_x_inner(
             TextureViewDimension::D2Array => {
                 let first_layer = (uav_desc.first_element_or_mip >> 32) as u32;
                 if first_layer >= tex_layers {
+                    emit_trace(
+                        entry_is_depth,
+                        entry.depth_or_array,
+                        entry.mip_levels,
+                        view_fmt_name,
+                        mip_slice,
+                        1,
+                        first_layer,
+                        0,
+                        "invalid_subresource",
+                    );
                     trace.status = "invalid-subresource";
                     return;
                 }
@@ -8220,6 +8710,17 @@ unsafe fn xbox_create_unordered_access_view_x_inner(
                     raw_count.min(rem)
                 };
                 if count == 0 {
+                    emit_trace(
+                        entry_is_depth,
+                        entry.depth_or_array,
+                        entry.mip_levels,
+                        view_fmt_name,
+                        mip_slice,
+                        1,
+                        first_layer,
+                        0,
+                        "invalid_subresource",
+                    );
                     trace.status = "invalid-subresource";
                     return;
                 }
@@ -8234,6 +8735,17 @@ unsafe fn xbox_create_unordered_access_view_x_inner(
                 )
             }
             _ => {
+                emit_trace(
+                    entry_is_depth,
+                    entry.depth_or_array,
+                    entry.mip_levels,
+                    view_fmt_name,
+                    mip_slice,
+                    1,
+                    0,
+                    0,
+                    "unsupported_dimension",
+                );
                 trace.status = "unsupported_dimension";
                 return;
             }
@@ -8250,7 +8762,18 @@ unsafe fn xbox_create_unordered_access_view_x_inner(
         };
         let view_id = match dev.state.host.create_texture_view(&view_desc) {
             Ok(id) => id,
-            Err(_) => {
+            Err(err) => {
+                emit_trace(
+                    entry_is_depth,
+                    entry.depth_or_array,
+                    entry.mip_levels,
+                    view_fmt_name,
+                    mip_slice,
+                    1,
+                    base_layer,
+                    layer_count,
+                    classify_host_pipeline_error(&err),
+                );
                 trace.status = "host-view-failed";
                 return;
             }
@@ -8269,12 +8792,56 @@ unsafe fn xbox_create_unordered_access_view_x_inner(
                     .unwrap_or_else(|p| p.into_inner())
                     .push(view_id);
             }
+            emit_trace(
+                entry_is_depth,
+                entry.depth_or_array,
+                entry.mip_levels,
+                view_fmt_name,
+                mip_slice,
+                1,
+                base_layer,
+                layer_count,
+                "ok",
+            );
             trace.status = "written";
         } else {
             dev.state.host.destroy_texture_view(view_id);
+            emit_trace(
+                entry_is_depth,
+                entry.depth_or_array,
+                entry.mip_levels,
+                view_fmt_name,
+                mip_slice,
+                1,
+                base_layer,
+                layer_count,
+                "host_write_failed",
+            );
             trace.status = "host-write-failed";
         }
     } else {
+        if res_desc.dimension != D3D12_RESOURCE_DIMENSION_BUFFER
+            && is_depth_or_typeless_texture(res_desc.format, res_desc.flags)
+        {
+            trace_depth_uav_view(&DepthUavViewDiag {
+                slot: 71,
+                method: "XboxCreateUnorderedAccessViewX",
+                res_dxgi_fmt: res_desc.format,
+                res_flags: res_desc.flags,
+                res_width: res_desc.width,
+                res_height: res_desc.height,
+                res_depth_or_array: res_desc.depth_or_array_size,
+                res_mips: res_desc.mip_levels,
+                view_dim: uav_desc.view_dimension,
+                view_dxgi_fmt: uav_desc.format,
+                resolved_fmt: "none",
+                base_mip: 0,
+                mip_count: 0,
+                base_layer: 0,
+                layer_count: 0,
+                status: "unsupported_dimension",
+            });
+        }
         trace.status = "unsupported_dimension";
     }
 }
@@ -14332,5 +14899,562 @@ mod tests {
         );
         assert!(!formatted_x.contains("12345678"), "{formatted_x}");
         assert!(!formatted_x.contains("9abc"), "{formatted_x}");
+    }
+
+    #[test]
+    fn depth_uav_view_and_sync_trace_end_to_end() {
+        use crate::cmdlist::ID3D12GraphicsCommandList;
+        use crate::com::{
+            IID_ID3D12COMMAND_ALLOCATOR, IID_ID3D12DESCRIPTOR_HEAP,
+            IID_ID3D12GRAPHICS_COMMAND_LIST, IID_ID3D12RESOURCE,
+        };
+        use crate::heap::ID3D12DescriptorHeap;
+        use crate::trace::{
+            format_depth_uav_sync_op, format_depth_uav_view, with_captured_depth_uav_sync_ops,
+            with_captured_depth_uav_views,
+        };
+        use crate::types::{
+            D3D12_CLEAR_FLAG_DEPTH, D3D12_COMMAND_LIST_TYPE_DIRECT,
+            D3D12_DESCRIPTOR_HEAP_FLAG_NONE, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            D3D12_DESCRIPTOR_HEAP_TYPE_DSV, D3D12_GPU_DESCRIPTOR_HANDLE, D3D12_RESOURCE_BARRIER,
+            D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COMMON,
+            D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            D3D12_TEXTURE_COPY_LOCATION, DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_R8G8B8A8_UNORM,
+            DXGI_FORMAT_R16_FLOAT, DXGI_FORMAT_R16_TYPELESS, DXGI_FORMAT_R16_UNORM,
+            DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_TYPELESS,
+        };
+
+        let host = Arc::new(MockHost::new());
+        let dev = create_device(host.clone());
+        let dev_this = dev.as_ptr() as *mut c_void;
+
+        // Create CBV_SRV_UAV (shader-visible) and DSV descriptor heaps.
+        let mut srv_heap_ptr: *mut c_void = std::ptr::null_mut();
+        let srv_heap_desc = D3D12_DESCRIPTOR_HEAP_DESC {
+            ty: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            num_descriptors: 8,
+            flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+            node_mask: 0,
+        };
+        assert_eq!(
+            unsafe {
+                ((*dev.vtbl).create_descriptor_heap)(
+                    dev_this,
+                    &srv_heap_desc,
+                    &IID_ID3D12DESCRIPTOR_HEAP,
+                    &mut srv_heap_ptr,
+                )
+            },
+            S_OK
+        );
+        let srv_heap = unsafe { ID3D12DescriptorHeap::from_raw(srv_heap_ptr) }.unwrap();
+        let srv_cpu0 = unsafe { ((*srv_heap.vtbl).get_cpu_handle)(srv_heap_ptr) };
+        let srv_gpu0 = unsafe { ((*srv_heap.vtbl).get_gpu_handle)(srv_heap_ptr) };
+        let srv_inc = unsafe {
+            ((*dev.vtbl).get_descriptor_handle_increment_size)(
+                dev_this,
+                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            )
+        } as usize;
+
+        let mut dsv_heap_ptr: *mut c_void = std::ptr::null_mut();
+        let dsv_heap_desc = D3D12_DESCRIPTOR_HEAP_DESC {
+            ty: D3D12_DESCRIPTOR_HEAP_TYPE_DSV,
+            num_descriptors: 4,
+            flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+            node_mask: 0,
+        };
+        assert_eq!(
+            unsafe {
+                ((*dev.vtbl).create_descriptor_heap)(
+                    dev_this,
+                    &dsv_heap_desc,
+                    &IID_ID3D12DESCRIPTOR_HEAP,
+                    &mut dsv_heap_ptr,
+                )
+            },
+            S_OK
+        );
+        let dsv_heap = unsafe { ID3D12DescriptorHeap::from_raw(dsv_heap_ptr) }.unwrap();
+        let dsv_cpu0 = unsafe { ((*dsv_heap.vtbl).get_cpu_handle)(dsv_heap_ptr) };
+
+        let hp = D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT);
+
+        let mut r16_uav_desc = D3D12_RESOURCE_DESC::texture_2d(
+            DXGI_FORMAT_R16_TYPELESS,
+            128,
+            64,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        );
+        r16_uav_desc.mip_levels = 2;
+        let mut r16_res_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                ((*dev.vtbl).create_committed_resource)(
+                    dev_this,
+                    &hp,
+                    D3D12_HEAP_FLAG_NONE,
+                    &r16_uav_desc,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    std::ptr::null(),
+                    &IID_ID3D12RESOURCE,
+                    &mut r16_res_ptr,
+                )
+            },
+            S_OK
+        );
+
+        let r32_ds_desc = D3D12_RESOURCE_DESC::texture_2d(
+            DXGI_FORMAT_R32_TYPELESS,
+            256,
+            128,
+            D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+        );
+        let mut r32_res_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                ((*dev.vtbl).create_committed_resource)(
+                    dev_this,
+                    &hp,
+                    D3D12_HEAP_FLAG_NONE,
+                    &r32_ds_desc,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    std::ptr::null(),
+                    &IID_ID3D12RESOURCE,
+                    &mut r32_res_ptr,
+                )
+            },
+            S_OK
+        );
+
+        let color_desc = D3D12_RESOURCE_DESC::texture_2d(
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            64,
+            64,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        );
+        let mut color_res_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                ((*dev.vtbl).create_committed_resource)(
+                    dev_this,
+                    &hp,
+                    D3D12_HEAP_FLAG_NONE,
+                    &color_desc,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    std::ptr::null(),
+                    &IID_ID3D12RESOURCE,
+                    &mut color_res_ptr,
+                )
+            },
+            S_OK
+        );
+
+        // Xbox device + descriptor heap for slots 70/71.
+        let xbox_host = Arc::new(MockHost::new());
+        let xbox_dev = create_device_with_callbacks_and_origin(
+            xbox_host.clone(),
+            None,
+            None,
+            None,
+            None,
+            DeviceOrigin::Xbox,
+        );
+        let xbox_this = xbox_dev.as_ptr() as *mut c_void;
+        let mut x_heap_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                ((*xbox_dev.vtbl).create_descriptor_heap)(
+                    xbox_this,
+                    &srv_heap_desc,
+                    &IID_ID3D12DESCRIPTOR_HEAP,
+                    &mut x_heap_ptr,
+                )
+            },
+            S_OK
+        );
+        let x_heap = unsafe { ID3D12DescriptorHeap::from_raw(x_heap_ptr) }.unwrap();
+        let x_cpu0 = unsafe { ((*x_heap.vtbl).get_cpu_handle)(x_heap_ptr) };
+
+        let srv_r16_desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            format: DXGI_FORMAT_R16_FLOAT,
+            view_dimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            shader_4_component_mapping: 0x1688,
+            first_element_or_mip: 0,
+            num_elements_or_mips: 2,
+            structure_byte_stride: 0,
+        };
+        let srv_color_desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            view_dimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            shader_4_component_mapping: 0x1688,
+            first_element_or_mip: 0,
+            num_elements_or_mips: 1,
+            structure_byte_stride: 0,
+        };
+        let uav_r16_desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            format: DXGI_FORMAT_R16_FLOAT,
+            view_dimension: 4,
+            first_element_or_mip: 1,
+            num_elements_or_plane: 0,
+            structure_byte_stride: 0,
+        };
+        let dsv_r32_desc = D3D12_DEPTH_STENCIL_VIEW_DESC {
+            format: DXGI_FORMAT_D32_FLOAT,
+            view_dimension: 3,
+            flags: 0,
+            mip_slice: 0,
+        };
+        let srv_x_r32 = D3D12_SHADER_RESOURCE_VIEW_DESC_X {
+            format: DXGI_FORMAT_R32_FLOAT,
+            view_dimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            shader_4_component_mapping: 0x1688,
+            gpu_virtual_address: 0x1000_0000,
+            ..Default::default()
+        };
+        let uav_x_r16 = D3D12_UNORDERED_ACCESS_VIEW_DESC_X {
+            format: DXGI_FORMAT_R16_FLOAT,
+            view_dimension: 4,
+            gpu_virtual_address: 0x2000_0000,
+            ..Default::default()
+        };
+
+        let (_, views) = with_captured_depth_uav_views(|| {
+            // Slot 18: typeless R16 texture -> recorded.
+            unsafe {
+                ((*dev.vtbl).create_shader_resource_view)(
+                    dev_this,
+                    r16_res_ptr,
+                    &srv_r16_desc,
+                    srv_cpu0,
+                );
+            }
+            // Slot 18: color control texture -> NOT recorded.
+            unsafe {
+                ((*dev.vtbl).create_shader_resource_view)(
+                    dev_this,
+                    color_res_ptr,
+                    &srv_color_desc,
+                    D3D12_CPU_DESCRIPTOR_HANDLE {
+                        ptr: srv_cpu0.ptr + srv_inc,
+                    },
+                );
+            }
+            // Slot 19: typeless R16 texture -> recorded.
+            unsafe {
+                ((*dev.vtbl).create_unordered_access_view)(
+                    dev_this,
+                    r16_res_ptr,
+                    std::ptr::null_mut(),
+                    &uav_r16_desc,
+                    D3D12_CPU_DESCRIPTOR_HANDLE {
+                        ptr: srv_cpu0.ptr + srv_inc * 2,
+                    },
+                );
+            }
+            // Slot 21: typeless R32 texture -> recorded.
+            unsafe {
+                ((*dev.vtbl).create_depth_stencil_view)(
+                    dev_this,
+                    r32_res_ptr,
+                    &dsv_r32_desc,
+                    dsv_cpu0,
+                );
+            }
+            // Slot 21 on typeless R16 UAV texture (for ClearDepthStencilView sync trace).
+            let dsv_inc = unsafe {
+                ((*dev.vtbl).get_descriptor_handle_increment_size)(
+                    dev_this,
+                    D3D12_DESCRIPTOR_HEAP_TYPE_DSV,
+                )
+            } as usize;
+            let dsv_r16_desc = D3D12_DEPTH_STENCIL_VIEW_DESC {
+                format: DXGI_FORMAT_R16_FLOAT,
+                view_dimension: 3,
+                flags: 0,
+                mip_slice: 0,
+            };
+            unsafe {
+                ((*dev.vtbl).create_depth_stencil_view)(
+                    dev_this,
+                    r16_res_ptr,
+                    &dsv_r16_desc,
+                    D3D12_CPU_DESCRIPTOR_HANDLE {
+                        ptr: dsv_cpu0.ptr + dsv_inc,
+                    },
+                );
+            }
+            // Slot 70: Xbox typeless R32 texture -> recorded.
+            let hr70 = unsafe {
+                dev_xbox_create_shader_resource_view_x(
+                    xbox_this,
+                    &r32_ds_desc as *const D3D12_RESOURCE_DESC as *mut c_void,
+                    &srv_x_r32 as *const D3D12_SHADER_RESOURCE_VIEW_DESC_X as u64,
+                    x_cpu0.ptr as *const D3D12_RESOURCE_DESC1,
+                    0,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                )
+            };
+            assert_eq!(hr70, S_OK);
+            // Slot 71: Xbox typeless R16 texture -> recorded.
+            unsafe {
+                dev_xbox_create_unordered_access_view_x(
+                    xbox_this,
+                    &r16_uav_desc as *const D3D12_RESOURCE_DESC as *mut c_void,
+                    &uav_x_r16 as *const D3D12_UNORDERED_ACCESS_VIEW_DESC_X as *mut c_void,
+                    D3D12_CPU_DESCRIPTOR_HANDLE {
+                        ptr: x_cpu0.ptr + srv_inc,
+                    },
+                );
+            }
+            // Slot 18 incompatible view format exit -> records exact host error reason.
+            let srv_r16_mismatch = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                format: DXGI_FORMAT_R16_UNORM,
+                ..srv_r16_desc
+            };
+            unsafe {
+                ((*dev.vtbl).create_shader_resource_view)(
+                    dev_this,
+                    r16_res_ptr,
+                    &srv_r16_mismatch,
+                    D3D12_CPU_DESCRIPTOR_HANDLE {
+                        ptr: srv_cpu0.ptr + srv_inc * 3,
+                    },
+                );
+            }
+            // Slot 70 failure exit: null VA -> recorded with null_written.
+            let mut srv_x_null = srv_x_r32;
+            srv_x_null.gpu_virtual_address = 0;
+            let _ = unsafe {
+                dev_xbox_create_shader_resource_view_x(
+                    xbox_this,
+                    &r32_ds_desc as *const D3D12_RESOURCE_DESC as *mut c_void,
+                    &srv_x_null as *const D3D12_SHADER_RESOURCE_VIEW_DESC_X as u64,
+                    (x_cpu0.ptr + srv_inc * 2) as *const D3D12_RESOURCE_DESC1,
+                    0,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                )
+            };
+        });
+
+        assert_eq!(views.len(), 8, "captured views: {views:?}");
+        for v in &views {
+            let line = format_depth_uav_view(v);
+            assert!(!line.contains("0x"), "{line}");
+            assert!(!line.contains("this="), "{line}");
+            assert!(!line.contains("dest="), "{line}");
+            assert!(!line.contains("va="), "{line}");
+        }
+
+        // Slot 18
+        assert_eq!(views[0].slot, 18);
+        assert_eq!(views[0].method, "CreateShaderResourceView");
+        assert_eq!(views[0].res_dxgi_fmt, DXGI_FORMAT_R16_TYPELESS);
+        assert_eq!(
+            views[0].res_flags,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
+        );
+        assert_eq!(
+            (
+                views[0].res_width,
+                views[0].res_height,
+                views[0].res_depth_or_array,
+                views[0].res_mips
+            ),
+            (128, 64, 1, 2)
+        );
+        assert_eq!(views[0].view_dim, D3D12_SRV_DIMENSION_TEXTURE2D);
+        assert_eq!(views[0].view_dxgi_fmt, DXGI_FORMAT_R16_FLOAT);
+        assert_eq!(views[0].resolved_fmt, "R16Float");
+        assert_eq!(views[0].base_mip, 0);
+        assert_eq!(views[0].mip_count, 2);
+        assert_eq!(views[0].base_layer, 0);
+        assert_eq!(views[0].layer_count, 1);
+        assert_eq!(views[0].status, "ok");
+
+        // Slot 19
+        assert_eq!(views[1].slot, 19);
+        assert_eq!(views[1].method, "CreateUnorderedAccessView");
+        assert_eq!(views[1].res_dxgi_fmt, DXGI_FORMAT_R16_TYPELESS);
+        assert_eq!(views[1].view_dxgi_fmt, DXGI_FORMAT_R16_FLOAT);
+        assert_eq!(views[1].resolved_fmt, "R16Float");
+        assert_eq!(views[1].base_mip, 1);
+        assert_eq!(views[1].mip_count, 1);
+        assert_eq!(views[1].status, "ok");
+
+        // Slot 21 (R32_TYPELESS DS)
+        assert_eq!(views[2].slot, 21);
+        assert_eq!(views[2].method, "CreateDepthStencilView");
+        assert_eq!(views[2].res_dxgi_fmt, DXGI_FORMAT_R32_TYPELESS);
+        assert_eq!(views[2].res_flags, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
+        assert_eq!(views[2].view_dim, 3);
+        assert_eq!(views[2].view_dxgi_fmt, DXGI_FORMAT_D32_FLOAT);
+        assert_eq!(views[2].resolved_fmt, "D32Float");
+        assert_eq!(views[2].status, "ok");
+
+        // Slot 21 (R16_TYPELESS UAV)
+        assert_eq!(views[3].slot, 21);
+        assert_eq!(views[3].res_dxgi_fmt, DXGI_FORMAT_R16_TYPELESS);
+        assert_eq!(
+            views[3].res_flags,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
+        );
+        assert_eq!(views[3].status, "ok");
+
+        // Slot 70
+        assert_eq!(views[4].slot, 70);
+        assert_eq!(views[4].method, "XboxCreateShaderResourceViewX");
+        assert_eq!(views[4].res_dxgi_fmt, DXGI_FORMAT_R32_TYPELESS);
+        assert_eq!(views[4].view_dxgi_fmt, DXGI_FORMAT_R32_FLOAT);
+        assert_eq!(views[4].resolved_fmt, "R32Float");
+        assert_eq!(views[4].status, "ok");
+
+        // Slot 71
+        assert_eq!(views[5].slot, 71);
+        assert_eq!(views[5].method, "XboxCreateUnorderedAccessViewX");
+        assert_eq!(views[5].res_dxgi_fmt, DXGI_FORMAT_R16_TYPELESS);
+        assert_eq!(views[5].view_dxgi_fmt, DXGI_FORMAT_R16_FLOAT);
+        assert_eq!(views[5].resolved_fmt, "R16Float");
+        assert_eq!(views[5].status, "ok");
+
+        // Slot 18 incompatible view format exit
+        assert_eq!(views[6].slot, 18);
+        assert_eq!(views[6].view_dxgi_fmt, DXGI_FORMAT_R16_UNORM);
+        assert_eq!(views[6].resolved_fmt, "R16Unorm");
+        assert_eq!(
+            views[6].status,
+            "view format is incompatible with the texture"
+        );
+
+        // Slot 70 null VA exit
+        assert_eq!(views[7].slot, 70);
+        assert_eq!(views[7].status, "null_written");
+
+        // Now verify depth_uav_sync capture on command list operations.
+        let mut alloc_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                ((*dev.vtbl).create_command_allocator)(
+                    dev_this,
+                    D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    &IID_ID3D12COMMAND_ALLOCATOR,
+                    &mut alloc_ptr,
+                )
+            },
+            S_OK
+        );
+        let mut list_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                ((*dev.vtbl).create_command_list)(
+                    dev_this,
+                    0,
+                    D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    alloc_ptr,
+                    std::ptr::null_mut(),
+                    &IID_ID3D12GRAPHICS_COMMAND_LIST,
+                    &mut list_ptr,
+                )
+            },
+            S_OK
+        );
+        let list = unsafe { ID3D12GraphicsCommandList::from_raw(list_ptr) }.unwrap();
+        let barriers = [
+            D3D12_RESOURCE_BARRIER::transition(
+                r16_res_ptr,
+                D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                D3D12_RESOURCE_STATE_DEPTH_WRITE,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            ),
+            D3D12_RESOURCE_BARRIER::uav(r16_res_ptr),
+            // Control barrier on color texture -> NOT recorded.
+            D3D12_RESOURCE_BARRIER::uav(color_res_ptr),
+        ];
+        let uav_cpu = D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: srv_cpu0.ptr + srv_inc * 2,
+        };
+        let uav_gpu = D3D12_GPU_DESCRIPTOR_HANDLE {
+            ptr: srv_gpu0.ptr + (srv_inc * 2) as u64,
+        };
+        let clear_uint = [0u32; 4];
+        let src_loc = D3D12_TEXTURE_COPY_LOCATION::subresource(r16_res_ptr, 0);
+        let dst_loc = D3D12_TEXTURE_COPY_LOCATION::subresource(color_res_ptr, 0);
+
+        let dsv_inc = unsafe {
+            ((*dev.vtbl).get_descriptor_handle_increment_size)(
+                dev_this,
+                D3D12_DESCRIPTOR_HEAP_TYPE_DSV,
+            )
+        } as usize;
+        let dsv_r16_cpu = D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: dsv_cpu0.ptr + dsv_inc,
+        };
+        let (_, sync_ops) = with_captured_depth_uav_sync_ops(|| unsafe {
+            ((*list.vtbl).resource_barrier)(list_ptr, barriers.len() as u32, barriers.as_ptr());
+            ((*list.vtbl).clear_depth_stencil_view)(
+                list_ptr,
+                dsv_r16_cpu,
+                D3D12_CLEAR_FLAG_DEPTH,
+                1.0,
+                0,
+                0,
+                std::ptr::null(),
+            );
+            ((*list.vtbl).clear_unordered_access_view_uint)(
+                list_ptr,
+                uav_gpu,
+                uav_cpu,
+                r16_res_ptr,
+                &clear_uint,
+                0,
+                std::ptr::null(),
+            );
+            ((*list.vtbl).copy_texture_region)(
+                list_ptr,
+                &dst_loc,
+                0,
+                0,
+                0,
+                &src_loc,
+                std::ptr::null(),
+            );
+            ((*list.vtbl).copy_resource)(list_ptr, color_res_ptr, r16_res_ptr);
+        });
+
+        assert_eq!(sync_ops.len(), 6, "captured sync ops: {sync_ops:?}");
+        for s in &sync_ops {
+            let line = format_depth_uav_sync_op(s);
+            assert!(!line.contains("0x"), "{line}");
+        }
+        assert_eq!(sync_ops[0].op, "ResourceBarrierTransition");
+        assert_eq!(sync_ops[0].sync_dir, "depth_to_uav");
+        assert_eq!(sync_ops[1].op, "ResourceBarrierUav");
+        assert_eq!(sync_ops[1].sync_dir, "uav_barrier");
+        assert_eq!(sync_ops[2].op, "ClearDepthStencilView");
+        assert_eq!(sync_ops[2].sync_dir, "clear_dsv");
+        assert_eq!(sync_ops[3].op, "ClearUnorderedAccessViewUint");
+        assert_eq!(sync_ops[3].sync_dir, "clear_uav");
+        assert_eq!(sync_ops[4].op, "CopyTextureRegion");
+        assert_eq!(sync_ops[4].sync_dir, "copy_src");
+        assert_eq!(sync_ops[5].op, "CopyResource");
+        assert_eq!(sync_ops[5].sync_dir, "copy_src");
+
+        // Release COM objects through each object's own IUnknown vtable.
+        let release_com = |ptr: *mut c_void| unsafe {
+            let vtbl = *(ptr as *const *const crate::com::IUnknownVtbl);
+            ((*vtbl).release)(ptr);
+        };
+        release_com(list_ptr);
+        release_com(alloc_ptr);
+        release_com(color_res_ptr);
+        release_com(r32_res_ptr);
+        release_com(r16_res_ptr);
+        release_com(dsv_heap_ptr);
+        release_com(srv_heap_ptr);
+        release_com(x_heap_ptr);
     }
 }
