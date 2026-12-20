@@ -4050,4 +4050,190 @@ mod uma_placed_sync_tests {
         assert_eq!(unsafe { release_com(heap) }, 0);
         assert_eq!(unsafe { release_com(dev_ptr) }, 0);
     }
+
+    #[test]
+    fn packed16_formats_mapping_feature_support_resources_and_views() {
+        use super::{D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, Format};
+        use nyxia_d3d12::device::ID3D12DeviceVtbl;
+        use nyxia_d3d12::types::{
+            D3D12_BARRIER_LAYOUT_RENDER_TARGET, D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+            D3D12_FEATURE_DATA_FORMAT_SUPPORT, D3D12_FEATURE_FORMAT_SUPPORT,
+            D3D12_FORMAT_SUPPORT1_BLENDABLE, D3D12_FORMAT_SUPPORT1_BUFFER,
+            D3D12_FORMAT_SUPPORT1_DISPLAY, D3D12_FORMAT_SUPPORT1_MULTISAMPLE_RENDERTARGET,
+            D3D12_FORMAT_SUPPORT1_RENDER_TARGET, D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE,
+            D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW, D3D12_HEAP_FLAG_NONE,
+            D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RENDER_TARGET_VIEW_DESC,
+            D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET,
+            D3D12_SHADER_RESOURCE_VIEW_DESC, D3D12_SRV_DIMENSION_TEXTURE2D,
+            DXGI_FORMAT_B5G5R5A1_UNORM, DXGI_FORMAT_B5G6R5_UNORM,
+            d3d12_committed_resource_footprint, dxgi_format_block_info, dxgi_to_format,
+        };
+
+        let cases = [
+            (DXGI_FORMAT_B5G6R5_UNORM, 85u32, Format::B5G6R5Unorm),
+            (DXGI_FORMAT_B5G5R5A1_UNORM, 86u32, Format::B5G5R5A1Unorm),
+        ];
+
+        let host = Arc::new(UmaRecordingHost::new(None));
+        let dev_ptr = create_xbox_dev(Arc::clone(&host), None, None);
+        let dvt = unsafe { &*(*(dev_ptr as *const *const ID3D12DeviceVtbl)) };
+        let (rtv_heap, rtv_base) = create_heap(dev_ptr, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 8);
+        let (srv_heap, srv_base) = create_heap(dev_ptr, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 8);
+
+        let heap_props = D3D12_HEAP_PROPERTIES {
+            ty: D3D12_HEAP_TYPE_DEFAULT,
+            ..Default::default()
+        };
+
+        for (idx, (dxgi_fmt, raw_val, expected_fmt)) in cases.into_iter().enumerate() {
+            assert_eq!(dxgi_fmt, raw_val);
+            assert_eq!(dxgi_to_format(dxgi_fmt), Some(expected_fmt));
+            assert_eq!(dxgi_format_block_info(dxgi_fmt), Some((1, 2)));
+
+            let mut rd = D3D12_RESOURCE_DESC::texture_2d(
+                dxgi_fmt,
+                256,
+                128,
+                D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            );
+            rd.mip_levels = 1;
+            // 256 * 2 = 512 bytes per row (256-aligned), 128 rows = 65536 bytes (64 KiB aligned).
+            assert_eq!(d3d12_committed_resource_footprint(&rd), Some(65_536));
+
+            // CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT).
+            let mut fs = D3D12_FEATURE_DATA_FORMAT_SUPPORT {
+                format: dxgi_fmt,
+                support1: 0,
+                support2: 0,
+            };
+            assert_eq!(
+                unsafe {
+                    (dvt.check_feature_support)(
+                        dev_ptr,
+                        D3D12_FEATURE_FORMAT_SUPPORT,
+                        (&raw mut fs).cast(),
+                        std::mem::size_of::<D3D12_FEATURE_DATA_FORMAT_SUPPORT>() as u32,
+                    )
+                },
+                S_OK
+            );
+            let required_s1 = D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE
+                | D3D12_FORMAT_SUPPORT1_RENDER_TARGET
+                | D3D12_FORMAT_SUPPORT1_BLENDABLE
+                | D3D12_FORMAT_SUPPORT1_MULTISAMPLE_RENDERTARGET;
+            assert_eq!(fs.support1 & required_s1, required_s1);
+            assert_eq!(
+                fs.support1
+                    & (D3D12_FORMAT_SUPPORT1_BUFFER
+                        | D3D12_FORMAT_SUPPORT1_DISPLAY
+                        | D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW),
+                0
+            );
+            assert_eq!(fs.support2, 0);
+
+            // CreateCommittedResource with ALLOW_RENDER_TARGET and RENDER_TARGET state.
+            let mut committed: *mut c_void = std::ptr::null_mut();
+            let hr = unsafe {
+                (dvt.create_committed_resource)(
+                    dev_ptr,
+                    &heap_props,
+                    D3D12_HEAP_FLAG_NONE,
+                    &rd,
+                    D3D12_RESOURCE_STATE_RENDER_TARGET,
+                    std::ptr::null(),
+                    &IID_ID3D12RESOURCE,
+                    &mut committed,
+                )
+            };
+            assert_eq!(hr, S_OK);
+            assert!(!committed.is_null());
+            let committed_res = unsafe { &*(committed as *const ID3D12Resource) };
+            let ResourceHandle::Texture {
+                id: committed_id,
+                format: committed_fmt,
+            } = committed_res.state.inner.handle
+            else {
+                panic!("expected committed texture handle");
+            };
+            assert_eq!(committed_fmt, expected_fmt);
+
+            // Console CreatePlacedResourceX (slot 133) with initialLayout = RENDER_TARGET.
+            let guest_va = 0x0000_0800_0000_0000u64 + (idx as u64) * 0x0010_0000;
+            let vtbl = unsafe { *(dev_ptr as *const *const usize) };
+            let slot133 = unsafe { transmute::<usize, XboxDeviceExtensionFn>(*vtbl.add(133)) };
+            let mut placed: *mut c_void = std::ptr::null_mut();
+            let hr_placed = unsafe {
+                slot133(
+                    dev_ptr,
+                    guest_va as usize,
+                    std::ptr::from_ref(&rd) as usize,
+                    D3D12_BARRIER_LAYOUT_RENDER_TARGET as usize,
+                    0,
+                    std::ptr::from_ref(&IID_ID3D12RESOURCE) as usize,
+                    std::ptr::from_mut(&mut placed) as usize,
+                    0,
+                    0,
+                    0,
+                    0,
+                )
+            };
+            assert_eq!(hr_placed, S_OK);
+            assert!(!placed.is_null());
+            let placed_res = unsafe { &*(placed as *const ID3D12Resource) };
+            let ResourceHandle::Texture {
+                id: placed_id,
+                format: placed_fmt,
+            } = placed_res.state.inner.handle
+            else {
+                panic!("expected placed texture handle");
+            };
+            assert_eq!(placed_fmt, expected_fmt);
+
+            // CreateRenderTargetView & CreateShaderResourceView on both resources.
+            let rtv_desc = D3D12_RENDER_TARGET_VIEW_DESC {
+                format: dxgi_fmt,
+                view_dimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                mip_slice: 0,
+                plane_slice: 0,
+            };
+            let srv_desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                format: dxgi_fmt,
+                view_dimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                shader_4_component_mapping: 0x1688,
+                first_element_or_mip: 0,
+                num_elements_or_mips: 1,
+                structure_byte_stride: 0,
+            };
+            for (sub, (res_ptr, expected_id)) in [(committed, committed_id), (placed, placed_id)]
+                .into_iter()
+                .enumerate()
+            {
+                let slot_idx = idx * 2 + sub;
+                let rtv_handle = D3D12_CPU_DESCRIPTOR_HANDLE {
+                    ptr: rtv_base.ptr + slot_idx * 32,
+                };
+                let srv_handle = D3D12_CPU_DESCRIPTOR_HANDLE {
+                    ptr: srv_base.ptr + slot_idx * 32,
+                };
+                let before = host.tex_view_creates.lock().unwrap().len();
+                unsafe {
+                    (dvt.create_render_target_view)(dev_ptr, res_ptr, &rtv_desc, rtv_handle);
+                    (dvt.create_shader_resource_view)(dev_ptr, res_ptr, &srv_desc, srv_handle);
+                }
+                let views = host.tex_view_creates.lock().unwrap();
+                assert_eq!(views.len(), before + 2);
+                assert_eq!(views[before].1.texture, expected_id);
+                assert_eq!(views[before].1.format, expected_fmt);
+                assert_eq!(views[before + 1].1.texture, expected_id);
+                assert_eq!(views[before + 1].1.format, expected_fmt);
+            }
+
+            assert_eq!(unsafe { release_com(placed) }, 0);
+            assert_eq!(unsafe { release_com(committed) }, 0);
+        }
+
+        assert_eq!(unsafe { release_com(srv_heap) }, 0);
+        assert_eq!(unsafe { release_com(rtv_heap) }, 0);
+        assert_eq!(unsafe { release_com(dev_ptr) }, 0);
+    }
 }

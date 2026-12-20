@@ -265,6 +265,10 @@ pub const DXGI_FORMAT_BC5_TYPELESS: DXGI_FORMAT = 82;
 pub const DXGI_FORMAT_BC5_UNORM: DXGI_FORMAT = 83;
 /// `BC5_SNORM`.
 pub const DXGI_FORMAT_BC5_SNORM: DXGI_FORMAT = 84;
+/// `B5G6R5_UNORM`.
+pub const DXGI_FORMAT_B5G6R5_UNORM: DXGI_FORMAT = 85;
+/// `B5G5R5A1_UNORM`.
+pub const DXGI_FORMAT_B5G5R5A1_UNORM: DXGI_FORMAT = 86;
 /// `B8G8R8A8_UNORM`.
 pub const DXGI_FORMAT_B8G8R8A8_UNORM: DXGI_FORMAT = 87;
 /// `B8G8R8A8_TYPELESS`.
@@ -346,6 +350,8 @@ pub const fn dxgi_to_format(fmt: DXGI_FORMAT) -> Option<Format> {
         DXGI_FORMAT_BC4_SNORM => Format::Bc4Snorm,
         DXGI_FORMAT_BC5_UNORM => Format::Bc5Unorm,
         DXGI_FORMAT_BC5_SNORM => Format::Bc5Snorm,
+        DXGI_FORMAT_B5G6R5_UNORM => Format::B5G6R5Unorm,
+        DXGI_FORMAT_B5G5R5A1_UNORM => Format::B5G5R5A1Unorm,
         DXGI_FORMAT_B8G8R8A8_UNORM => Format::B8G8R8A8Unorm,
         DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => Format::B8G8R8A8UnormSrgb,
         DXGI_FORMAT_BC6H_UF16 => Format::Bc6hUfloat,
@@ -540,7 +546,9 @@ pub const fn dxgi_format_block_info(fmt: DXGI_FORMAT) -> Option<(u32, u32)> {
         | DXGI_FORMAT_R16_UNORM
         | DXGI_FORMAT_R16_UINT
         | DXGI_FORMAT_R16_SNORM
-        | DXGI_FORMAT_R16_SINT => (1, 2),
+        | DXGI_FORMAT_R16_SINT
+        | DXGI_FORMAT_B5G6R5_UNORM
+        | DXGI_FORMAT_B5G5R5A1_UNORM => (1, 2),
         DXGI_FORMAT_R8_TYPELESS
         | DXGI_FORMAT_R8_UNORM
         | DXGI_FORMAT_R8_UINT
