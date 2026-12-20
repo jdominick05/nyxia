@@ -6999,21 +6999,21 @@ fn compute_branch_phi_scratch_vgpr_compiles_and_validates() {
 
 #[test]
 fn wave32_saveexec_b64_ignores_dead_high_half_and_fails_closed_on_live_scc() {
-    // Positive: s0 locally defined as a Wave32 Bool lane mask, s1 unwritten.
+    let ps_isg = build_sig1_chunk_rw(&[("TEXCOORD", 0, 0, 3, 0, 0x3, 0x3)]);
+    let ps_osg = build_sig1_chunk(&[("SV_Target", 0, 0, 3, 0, 0xF)]);
+
+    // Positive (Wave32 Fragment): s0 locally defined as a Wave32 Bool lane mask, s1 unwritten.
     // `s_and_saveexec_b64 s[4:5], s[0:1]` and `s_or_saveexec_b64 s[6:7], s[4:5]`
     // with dead scc must skip the unwritten odd upper halves.
-    let isa_ok = [
+    let mut isa_ok = vec![
         sop1(0x3C, 0, 0x7E),  // s_and_saveexec_b32 s0, exec_lo (local s0; s1 unwritten)
         sop1(0x24, 4, 0),     // s_and_saveexec_b64 s[4:5], s[0:1] (scc dead)
         sop1(0x25, 6, 4),     // s_or_saveexec_b64 s[6:7], s[4:5] (scc dead)
         vop1(1, 2, 0x80 + 1), // v_mov_b32 v2, 1
-        S_ENDPGM,
     ];
-    let fssm_ok = build_compute_fssm_image(0x008A, 64, &isa_ok, &[]);
-    let dxil_ok = wrap_fssm_in_nobc_dxil(5, &fssm_ok);
-    let dxbc_ok = build_dxbc_container(&[(b"DXIL", &dxil_ok)]);
-    let c_ok = parse_dxbc_container(&dxbc_ok).unwrap();
-    let spv_ok = compile_nobc_fssm_to_spirv(&c_ok, &dxil_ok, ShaderStage::Compute, None)
+    isa_ok.extend_from_slice(&exp_inst(0, 0x1, 2, 0, 0, 0, false, true, false));
+    isa_ok.push(S_ENDPGM);
+    let spv_ok = compile_ps_with_isg(&ps_isg, &isa_ok)
         .expect("Wave32 saveexec_b64 with local low half and dead scc compiles");
     assert_eq!(spv_ok[0], SPIRV_MAGIC);
     assert_eq!(
@@ -7022,23 +7022,46 @@ fn wave32_saveexec_b64_ignores_dead_high_half_and_fails_closed_on_live_scc() {
         "Wave32 saveexec_b64 spirv-val"
     );
 
-    // Negative: s_and_saveexec_b64 s[4:5], s[0:1] where scc IS live (s_cbranch_scc1).
-    let isa_live = [
+    // Negative (Wave32 Fragment): s_and_saveexec_b64 s[4:5], s[0:1] where scc IS live.
+    let mut isa_live = vec![
         sop1(0x3C, 0, 0x7E), // s_and_saveexec_b32 s0, exec_lo (s1 unwritten)
         sop1(0x24, 4, 0),    // s_and_saveexec_b64 s[4:5], s[0:1] (scc LIVE!)
         0xBF85_0001,         // s_cbranch_scc1 +1
         vop1(1, 2, 0x80),
         vop1(1, 2, 0x80 + 1),
-        S_ENDPGM,
     ];
-    let fssm_live = build_compute_fssm_image(0x008A, 64, &isa_live, &[]);
-    let dxil_live = wrap_fssm_in_nobc_dxil(5, &fssm_live);
-    let dxbc_live = build_dxbc_container(&[(b"DXIL", &dxil_live)]);
+    isa_live.extend_from_slice(&exp_inst(0, 0x1, 2, 0, 0, 0, false, true, false));
+    isa_live.push(S_ENDPGM);
+    let dxil_live = wrap_fssm_in_nobc_dxil(0, &build_fssm_image(&isa_live, 3));
+    let dxbc_live = build_dxbc_container(&[
+        (b"ISG1", &ps_isg),
+        (b"OSG1", &ps_osg),
+        (b"DXIL", &dxil_live),
+    ]);
     let c_live = parse_dxbc_container(&dxbc_live).unwrap();
     assert!(matches!(
-        compile_nobc_fssm_to_spirv(&c_live, &dxil_live, ShaderStage::Compute, None),
+        compile_nobc_fssm_to_spirv(&c_live, &dxil_live, ShaderStage::Fragment, None),
         Err(ShaderBridgeError::Unsupported(
             "NOBC FSSM user SGPR binding layout unavailable: missing user-data table"
+        ))
+    ));
+
+    // Negative (Compute): mixing strong Wave32 (saveexec_b32) and strong Wave64
+    // (saveexec_b64) mask ops in a compute shader must fail closed.
+    let isa_mixed_cs = [
+        sop1(0x3C, 0, 0x7E),  // s_and_saveexec_b32 s0, exec_lo
+        sop1(0x24, 4, 0),     // s_and_saveexec_b64 s[4:5], s[0:1]
+        vop1(1, 2, 0x80 + 1), // v_mov_b32 v2, 1
+        S_ENDPGM,
+    ];
+    let fssm_cs = build_compute_fssm_image(0x008A, 64, &isa_mixed_cs, &[]);
+    let dxil_cs = wrap_fssm_in_nobc_dxil(5, &fssm_cs);
+    let dxbc_cs = build_dxbc_container(&[(b"DXIL", &dxil_cs)]);
+    let c_cs = parse_dxbc_container(&dxbc_cs).unwrap();
+    assert!(matches!(
+        compile_nobc_fssm_to_spirv(&c_cs, &dxil_cs, ShaderStage::Compute, None),
+        Err(ShaderBridgeError::Unsupported(
+            "NOBC FSSM compute shader mixes Wave32 and Wave64 mask operations"
         ))
     ));
 }
