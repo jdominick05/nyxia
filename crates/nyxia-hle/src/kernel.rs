@@ -82,6 +82,27 @@ pub struct Overlapped {
 pub const STILL_ACTIVE: u32 = 259;
 /// Win32 `CREATE_SUSPENDED` thread creation flag (`0x4`).
 pub const CREATE_SUSPENDED: u32 = 0x0000_0004;
+/// Minimum host stack reservation enforced for guest threads spawned via `CreateThread`.
+///
+/// Unlike Win32/Xbox where `dwStackSize` is only an initial commit by default and OS/subsystem
+/// calls switch to separate kernel stacks, Nyxia runs Rust HLE, host graphics calls, fault
+/// handler stack guarantees, and zlib decompression directly on the guest thread's host stack.
+/// `ThreadConfig::stack_size` caps the total host stack reservation, so honoring small guest
+/// values (e.g. 64 KiB) causes immediate stack overflow inside deep HLE paths.
+pub(crate) const MIN_GUEST_THREAD_STACK_BYTES: usize = 2 * 1024 * 1024;
+
+/// Computes the effective host stack reservation for a guest-requested `dwStackSize`.
+///
+/// Clamps `0` (meaning "use default") and any smaller request up to
+/// [`MIN_GUEST_THREAD_STACK_BYTES`], while preserving larger explicit requests.
+#[must_use]
+pub(crate) const fn effective_guest_thread_stack_size(requested: usize) -> usize {
+    if requested < MIN_GUEST_THREAD_STACK_BYTES {
+        MIN_GUEST_THREAD_STACK_BYTES
+    } else {
+        requested
+    }
+}
 /// Win32 `CONDITION_VARIABLE_LOCKMODE_SHARED` flag (`0x1`).
 pub const CONDITION_VARIABLE_LOCKMODE_SHARED: u32 = 0x0000_0001;
 /// Win32 `MAXIMUM_WAIT_OBJECTS` (`64`).
@@ -2532,7 +2553,7 @@ impl KernelContext {
         }
 
         let cfg = ThreadConfig {
-            stack_size: (stack_size != 0).then_some(stack_size),
+            stack_size: Some(effective_guest_thread_stack_size(stack_size)),
             ..Default::default()
         };
 
@@ -6478,5 +6499,175 @@ mod pin_tests {
         assert!(kernel.virtual_free(base, 0, MEM_RELEASE));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod stack_floor_tests {
+    use super::*;
+    use std::ffi::c_void;
+    use std::path::PathBuf;
+
+    use crate::dstorage::{
+        DStorageQueueDescXbox, DStorageRequestDestinationXbox, DStorageRequestOptionsXbox,
+        DStorageRequestSourceXbox, DStorageRequestXbox, IDStorageFactoryX2Vtbl,
+        IDStorageQueueX2Vtbl, IDStorageStatusArrayVtbl, win64_xcrdapi_dstorage_get_factory,
+    };
+    use crate::gdk::S_OK;
+    use nyxia_os::{default_clock, default_memory};
+    use nyxia_vfs::LooseDirVfs;
+
+    #[repr(C)]
+    struct ComObject<V> {
+        lp_vtbl: *const V,
+    }
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(1);
+            let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "nyxia-stack-floor-{label}-{}-{id}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn effective_guest_thread_stack_size_enforces_minimum_floor() {
+        assert_eq!(
+            effective_guest_thread_stack_size(0),
+            MIN_GUEST_THREAD_STACK_BYTES
+        );
+        assert_eq!(
+            effective_guest_thread_stack_size(64 * 1024),
+            MIN_GUEST_THREAD_STACK_BYTES
+        );
+        assert_eq!(
+            effective_guest_thread_stack_size(2 * 1024 * 1024),
+            2 * 1024 * 1024
+        );
+        assert_eq!(
+            effective_guest_thread_stack_size(4 * 1024 * 1024),
+            4 * 1024 * 1024
+        );
+    }
+
+    #[test]
+    fn small_requested_guest_stack_survives_dstorage_zlib_submit() {
+        use std::io::Write;
+
+        let payload: Vec<u8> = (0..4096u32).map(|i| ((i * 37) ^ (i >> 2)) as u8).collect();
+        let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        enc.write_all(&payload).unwrap();
+        let compressed = enc.finish().unwrap();
+
+        let temp = TempDir::new("dstorage-zlib");
+        let vfs = Arc::new(LooseDirVfs::open(&temp.0).unwrap());
+        let ctx = KernelContext::new(vfs, default_memory().into(), default_clock().into());
+
+        let cfg = ThreadConfig {
+            stack_size: Some(effective_guest_thread_stack_size(64 * 1024)),
+            ..Default::default()
+        };
+
+        let ctx_child = Arc::clone(&ctx);
+        let handle = default_thread()
+            .spawn(
+                cfg,
+                Box::new(move || {
+                    let _guard = KernelContext::enter(&ctx_child);
+
+                    let mut factory_ptr: *mut c_void = std::ptr::null_mut();
+                    // SAFETY: output pointer is valid and aligned.
+                    unsafe {
+                        assert_eq!(
+                            win64_xcrdapi_dstorage_get_factory(std::ptr::null(), &mut factory_ptr),
+                            S_OK
+                        );
+                    }
+                    let factory =
+                        // SAFETY: factory creation returned S_OK with a valid COM pointer.
+                        unsafe { &*(factory_ptr as *const ComObject<IDStorageFactoryX2Vtbl>) };
+                    let f_vtbl = unsafe { &*factory.lp_vtbl };
+
+                    let mut status_ptr: *mut c_void = std::ptr::null_mut();
+                    let mut queue_ptr: *mut c_void = std::ptr::null_mut();
+                    let desc_x = DStorageQueueDescXbox::default();
+                    unsafe {
+                        assert_eq!(
+                            (f_vtbl.create_status_array)(
+                                factory_ptr,
+                                4,
+                                std::ptr::null(),
+                                std::ptr::null(),
+                                &mut status_ptr
+                            ),
+                            S_OK
+                        );
+                        assert_eq!(
+                            (f_vtbl.create_queue)(
+                                factory_ptr,
+                                &desc_x,
+                                std::ptr::null(),
+                                &mut queue_ptr
+                            ),
+                            S_OK
+                        );
+                    }
+
+                    let q = unsafe { &*(queue_ptr as *const ComObject<IDStorageQueueX2Vtbl>) };
+                    let q_vtbl = unsafe { &*q.lp_vtbl };
+                    let st =
+                        unsafe { &*(status_ptr as *const ComObject<IDStorageStatusArrayVtbl>) };
+                    let st_vtbl = unsafe { &*st.lp_vtbl };
+
+                    let mut dst = vec![0u8; payload.len()];
+                    let req = DStorageRequestXbox {
+                        options: DStorageRequestOptionsXbox::new(1, true, 0, 0, false, false),
+                        destination: DStorageRequestDestinationXbox {
+                            destination: dst.as_mut_ptr() as *mut c_void,
+                        },
+                        destination_size: dst.len() as u32,
+                        source: DStorageRequestSourceXbox {
+                            source: compressed.as_ptr() as *const c_void,
+                        },
+                        source_size: compressed.len() as u32,
+                        intermediate_size: 0,
+                        cancellation_tag: 0x355,
+                        name: std::ptr::null(),
+                    };
+
+                    unsafe {
+                        (q_vtbl.enqueue_request)(queue_ptr, &req);
+                        (q_vtbl.enqueue_status)(queue_ptr, status_ptr, 0);
+                        (q_vtbl.submit)(queue_ptr);
+                        assert!((st_vtbl.is_complete)(status_ptr, 0));
+                        assert_eq!((st_vtbl.get_hresult)(status_ptr, 0), S_OK);
+                        assert_eq!(dst, payload);
+
+                        (st_vtbl.release)(status_ptr);
+                        (q_vtbl.close)(queue_ptr);
+                        (q_vtbl.release)(queue_ptr);
+                        (f_vtbl.release)(factory_ptr);
+                    }
+                }),
+            )
+            .expect("spawn guest-floor worker thread");
+
+        handle
+            .join()
+            .expect("worker thread completed without overflow");
     }
 }
