@@ -656,8 +656,14 @@ fn audio_dsp_apu_heap_and_honest_notimpl() {
         );
         assert!(!out.is_null());
         assert_eq!(win64_xdsp_activate(out, 0, 0, 0), S_OK);
-        assert_eq!(win64_xdsp_submit_command(out, ptr::null()), S_OK);
+        assert_eq!(
+            win64_xdsp_submit_command(out, ptr::null(), 16),
+            nyxia_hle::gdk::E_POINTER
+        );
+        assert_eq!(win64_xdsp_submit_command(out, ptr::null(), 0), S_OK);
+        assert_eq!(win64_xdsp_submit_command(out, base_sentinel, 16), S_OK);
         assert_eq!(win64_xdsp_deactivate(out), S_OK);
+        assert_eq!(win64_xdsp_deactivate(out), nyxia_hle::gdk::E_FAIL);
         assert_eq!(win64_xdsp_disconnect(out), S_OK);
         assert_eq!(win64_xdsp_disconnect(out), nyxia_hle::gdk::E_INVALIDARG);
         assert_eq!(
@@ -673,7 +679,7 @@ fn audio_dsp_apu_heap_and_honest_notimpl() {
             nyxia_hle::gdk::E_INVALIDARG
         );
         assert_eq!(
-            win64_xdsp_submit_command(ptr::null_mut(), ptr::null()),
+            win64_xdsp_submit_command(ptr::null_mut(), ptr::null(), 0),
             nyxia_hle::gdk::E_INVALIDARG
         );
     }

@@ -166,7 +166,7 @@ static XAPU_SESSIONS: LazyLock<Mutex<XApuSessionRegistry>> =
 struct XDspSessionState {
     max_stream_limit: u32,
     flags: u32,
-    active: bool,
+    active_count: u32,
     submitted_commands: u64,
 }
 
@@ -543,21 +543,7 @@ impl AcpHalObject {
 }
 
 fn should_trace_acp_hal_submit() -> bool {
-    let mut cur = ACP_HAL_SUBMIT_TRACE_COUNT.load(Ordering::Relaxed);
-    loop {
-        if cur >= ACP_HAL_SUBMIT_TRACE_LIMIT {
-            return false;
-        }
-        match ACP_HAL_SUBMIT_TRACE_COUNT.compare_exchange_weak(
-            cur,
-            cur + 1,
-            Ordering::Relaxed,
-            Ordering::Relaxed,
-        ) {
-            Ok(_) => return true,
-            Err(next) => cur = next,
-        }
-    }
+    should_trace_limited(&ACP_HAL_SUBMIT_TRACE_COUNT, ACP_HAL_SUBMIT_TRACE_LIMIT)
 }
 
 static ACP_HAL_VTBL: LazyLock<IAcpHalVtbl> = LazyLock::new(|| {
@@ -1276,7 +1262,7 @@ pub unsafe extern "win64" fn win64_xdsp_connect_with_max_stream_limit(
         reg.insert(XDspSessionState {
             max_stream_limit,
             flags,
-            active: false,
+            active_count: 0,
             submitted_commands: 0,
         })
     };
@@ -1313,8 +1299,8 @@ pub unsafe extern "win64" fn win64_xdsp_disconnect(p_dsp: *mut c_void) -> i32 {
         return E_INVALIDARG;
     };
     crate::trace::record_hle_call(format!(
-        "XDspDisconnect(handle={id:#x}, maxStreamLimit={}, flags={:#x}, active={}, submitted={}) -> {S_OK:#x}",
-        session.max_stream_limit, session.flags, session.active, session.submitted_commands
+        "XDspDisconnect(handle={id:#x}, maxStreamLimit={}, flags={:#x}, activeCount={}, submitted={}) -> {S_OK:#x}",
+        session.max_stream_limit, session.flags, session.active_count, session.submitted_commands
     ));
     S_OK
 }
@@ -1323,8 +1309,12 @@ pub unsafe extern "win64" fn win64_xdsp_disconnect(p_dsp: *mut c_void) -> i32 {
 ///
 /// Accepts up to 4 Win64 register parameters (`rcx`, `rdx`, `r8`, `r9`) without
 /// touching stack arguments or dereferencing `_arg2.._arg4`, safely serving
-/// both 1-argument and 4-argument callers. Marks the session active and returns
-/// `S_OK`, or `E_INVALIDARG` if `p_dsp` is null or unknown.
+/// both 1-argument and 4-argument callers.
+///
+/// Activation is reference-counted per connected session: each call on a live
+/// handle increments `active_count` (saturating at `u32::MAX`) so callers
+/// activating multiple streams or voices stay balanced with [`win64_xdsp_deactivate`].
+/// Returns `S_OK`, or `E_INVALIDARG` if `p_dsp` is null or unknown.
 ///
 /// # Safety
 ///
@@ -1342,26 +1332,23 @@ pub unsafe extern "win64" fn win64_xdsp_activate(
         return E_INVALIDARG;
     }
     let id = p_dsp as usize;
-    let found = {
+    let active_count = {
         let mut reg = XDSP_SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(session) = reg.sessions.get_mut(&id) {
-            session.active = true;
-            true
-        } else {
-            false
-        }
+        let Some(session) = reg.sessions.get_mut(&id) else {
+            drop(reg);
+            if should_trace_limited(&XDSP_ACTIVATE_TRACE_COUNT, XDSP_ACTIVATE_TRACE_LIMIT) {
+                crate::trace::record_hle_call(format!(
+                    "XDspActivate(handle={id:#x}) -> {E_INVALIDARG:#x}"
+                ));
+            }
+            return E_INVALIDARG;
+        };
+        session.active_count = session.active_count.saturating_add(1);
+        session.active_count
     };
-    if !found {
-        if should_trace_limited(&XDSP_ACTIVATE_TRACE_COUNT, XDSP_ACTIVATE_TRACE_LIMIT) {
-            crate::trace::record_hle_call(format!(
-                "XDspActivate(handle={id:#x}) -> {E_INVALIDARG:#x}"
-            ));
-        }
-        return E_INVALIDARG;
-    }
     if should_trace_limited(&XDSP_ACTIVATE_TRACE_COUNT, XDSP_ACTIVATE_TRACE_LIMIT) {
         crate::trace::record_hle_call(format!(
-            "XDspActivate(handle={id:#x}) -> {S_OK:#x} (silent-sink)"
+            "XDspActivate(handle={id:#x}, activeCount={active_count}) -> {S_OK:#x} (silent-sink)"
         ));
     }
     S_OK
@@ -1369,8 +1356,10 @@ pub unsafe extern "win64" fn win64_xdsp_activate(
 
 /// `XDspDeactivate(pDsp)`.
 ///
-/// Marks a live silent-DSP session inactive and returns `S_OK`, or
-/// `E_INVALIDARG` if `p_dsp` is null or unknown.
+/// Decrements the reference-counted `active_count` for a live silent-DSP
+/// session. Returns `E_INVALIDARG` if `p_dsp` is null or unknown, `E_FAIL` if
+/// `active_count == 0` (cannot deactivate an inactive session), and `S_OK`
+/// otherwise.
 ///
 /// # Safety
 ///
@@ -1381,33 +1370,52 @@ pub unsafe extern "win64" fn win64_xdsp_deactivate(p_dsp: *mut c_void) -> i32 {
         return E_INVALIDARG;
     }
     let id = p_dsp as usize;
-    let found = {
+    let result = {
         let mut reg = XDSP_SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(session) = reg.sessions.get_mut(&id) {
-            session.active = false;
-            true
+        let Some(session) = reg.sessions.get_mut(&id) else {
+            drop(reg);
+            crate::trace::record_hle_call(format!(
+                "XDspDeactivate(handle={id:#x}) -> {E_INVALIDARG:#x}"
+            ));
+            return E_INVALIDARG;
+        };
+        if session.active_count == 0 {
+            Err(())
         } else {
-            false
+            session.active_count -= 1;
+            Ok(session.active_count)
         }
     };
-    if !found {
-        crate::trace::record_hle_call(format!(
-            "XDspDeactivate(handle={id:#x}) -> {E_INVALIDARG:#x}"
-        ));
-        return E_INVALIDARG;
+    match result {
+        Ok(active_count) => {
+            crate::trace::record_hle_call(format!(
+                "XDspDeactivate(handle={id:#x}, activeCount={active_count}) -> {S_OK:#x} (silent-sink)"
+            ));
+            S_OK
+        }
+        Err(()) => {
+            crate::trace::record_hle_call(format!(
+                "XDspDeactivate(handle={id:#x}, activeCount=0) -> {E_FAIL:#x}"
+            ));
+            E_FAIL
+        }
     }
-    crate::trace::record_hle_call(format!(
-        "XDspDeactivate(handle={id:#x}) -> {S_OK:#x} (silent-sink)"
-    ));
-    S_OK
 }
 
-/// `XDspSubmitCommand(pDsp, pCommand)`.
+/// `XDspSubmitCommand(pDsp, pCommand, sizeInBytes)`.
 ///
-/// Uses the 2-argument Win64 register ABI and never dereferences `p_command`.
-/// Validates that `p_dsp` refers to a live silent-DSP session, increments the
-/// session command counter via saturating addition, and returns `S_OK` (or
-/// `E_INVALIDARG` if `p_dsp` is null or unknown).
+/// Uses the 3-argument Win64 register ABI without ever dereferencing
+/// `p_command`. Validates that `p_dsp` refers to a live silent-DSP session
+/// (`E_INVALIDARG` otherwise) and rejects a null `p_command` when
+/// `size_in_bytes > 0` (`E_POINTER`, matching [`win64_xapu_enqueue_command`]).
+/// When `p_command` is non-null, any `size_in_bytes` value is accepted so both
+/// 3-argument callers and 2-argument callers passing a non-null command pointer
+/// work safely.
+///
+/// Accepts control and setup commands on any connected session (matching
+/// `IAcpHal::SubmitCommand` immediately after `Connect`), increments the
+/// session command counter via saturating addition, rate-limits trace output,
+/// and returns `S_OK`.
 ///
 /// # Safety
 ///
@@ -1416,34 +1424,44 @@ pub unsafe extern "win64" fn win64_xdsp_deactivate(p_dsp: *mut c_void) -> i32 {
 pub unsafe extern "win64" fn win64_xdsp_submit_command(
     p_dsp: *mut c_void,
     p_command: *const c_void,
+    size_in_bytes: u32,
 ) -> i32 {
     if p_dsp.is_null() {
         if should_trace_limited(&XDSP_SUBMIT_TRACE_COUNT, XDSP_SUBMIT_TRACE_LIMIT) {
             crate::trace::record_hle_call(format!(
-                "XDspSubmitCommand(handle=0x0) -> {E_INVALIDARG:#x}"
+                "XDspSubmitCommand(handle=0x0, size={size_in_bytes}) -> {E_INVALIDARG:#x}"
             ));
         }
         return E_INVALIDARG;
     }
     let id = p_dsp as usize;
+    let has_data = !p_command.is_null();
     let seq = {
         let mut reg = XDSP_SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
         let Some(session) = reg.sessions.get_mut(&id) else {
             drop(reg);
             if should_trace_limited(&XDSP_SUBMIT_TRACE_COUNT, XDSP_SUBMIT_TRACE_LIMIT) {
                 crate::trace::record_hle_call(format!(
-                    "XDspSubmitCommand(handle={id:#x}) -> {E_INVALIDARG:#x}"
+                    "XDspSubmitCommand(handle={id:#x}, size={size_in_bytes}) -> {E_INVALIDARG:#x}"
                 ));
             }
             return E_INVALIDARG;
         };
+        if size_in_bytes > 0 && !has_data {
+            drop(reg);
+            if should_trace_limited(&XDSP_SUBMIT_TRACE_COUNT, XDSP_SUBMIT_TRACE_LIMIT) {
+                crate::trace::record_hle_call(format!(
+                    "XDspSubmitCommand(handle={id:#x}, size={size_in_bytes}, has_data=false) -> {E_POINTER:#x}"
+                ));
+            }
+            return E_POINTER;
+        }
         session.submitted_commands = session.submitted_commands.saturating_add(1);
         session.submitted_commands
     };
     if should_trace_limited(&XDSP_SUBMIT_TRACE_COUNT, XDSP_SUBMIT_TRACE_LIMIT) {
-        let cmd_present = !p_command.is_null();
         crate::trace::record_hle_call(format!(
-            "XDspSubmitCommand(handle={id:#x}, seq={seq}, cmdPresent={cmd_present}) -> {S_OK:#x} (silent-sink)"
+            "XDspSubmitCommand(handle={id:#x}, seq={seq}, size={size_in_bytes}, has_data={has_data}) -> {S_OK:#x} (silent-sink)"
         ));
     }
     S_OK

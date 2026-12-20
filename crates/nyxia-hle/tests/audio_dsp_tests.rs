@@ -675,7 +675,7 @@ fn xdsp_silent_dsp_session_lifecycle_and_validation() {
         for bad in [ptr::null_mut(), bogus] {
             assert_eq!(win64_xdsp_activate(bad, 0, 0, 0), E_INVALIDARG);
             assert_eq!(win64_xdsp_deactivate(bad), E_INVALIDARG);
-            assert_eq!(win64_xdsp_submit_command(bad, sentinel), E_INVALIDARG);
+            assert_eq!(win64_xdsp_submit_command(bad, sentinel, 16), E_INVALIDARG);
             assert_eq!(win64_xdsp_disconnect(bad), E_INVALIDARG);
         }
 
@@ -694,32 +694,41 @@ fn xdsp_silent_dsp_session_lifecycle_and_validation() {
         assert!(!h2.is_null());
         assert_ne!(h1, h2);
 
-        // Activate accepts up to 4 register args without dereferencing extra args.
-        assert_eq!(win64_xdsp_activate(h1, 0x2000, 0x3000, 0x4000), S_OK);
-        assert_eq!(win64_xdsp_activate(h2, 0, 0, 0), S_OK);
+        // Deactivate before Activate fails with E_FAIL (active_count == 0).
+        assert_eq!(win64_xdsp_deactivate(h1), E_FAIL);
 
-        // SubmitCommand uses the 2-arg ABI and never dereferences p_command.
-        assert_eq!(win64_xdsp_submit_command(h1, ptr::null()), S_OK);
-        assert_eq!(win64_xdsp_submit_command(h1, sentinel), S_OK);
+        // SubmitCommand accepts control/setup commands on any connected session,
+        // validates null p_command with non-zero size, and never dereferences p_command.
+        assert_eq!(win64_xdsp_submit_command(h1, ptr::null(), 16), E_POINTER);
+        assert_eq!(win64_xdsp_submit_command(h1, ptr::null(), 0), S_OK);
+        assert_eq!(win64_xdsp_submit_command(h1, sentinel, 16), S_OK);
+
+        // Activation is reference-counted: multiple Activate calls must be matched by Deactivate.
+        assert_eq!(win64_xdsp_activate(h1, 0x2000, 0x3000, 0x4000), S_OK);
+        assert_eq!(win64_xdsp_activate(h1, 0, 0, 0), S_OK);
+        assert_eq!(win64_xdsp_deactivate(h1), S_OK);
+        assert_eq!(win64_xdsp_deactivate(h1), S_OK);
+        assert_eq!(win64_xdsp_deactivate(h1), E_FAIL);
+
+        assert_eq!(win64_xdsp_activate(h2, 0, 0, 0), S_OK);
 
         // Exercise past the per-process trace limit (64) without failing.
         for _ in 0..70 {
             assert_eq!(win64_xdsp_activate(h1, 0, 0, 0), S_OK);
-            assert_eq!(win64_xdsp_submit_command(h1, sentinel), S_OK);
+            assert_eq!(win64_xdsp_submit_command(h1, sentinel, 16), S_OK);
         }
-
-        assert_eq!(win64_xdsp_deactivate(h1), S_OK);
 
         // Disconnecting h1 invalidates only h1; double-disconnect and post-disconnect calls fail.
         assert_eq!(win64_xdsp_disconnect(h1), S_OK);
         assert_eq!(win64_xdsp_disconnect(h1), E_INVALIDARG);
         assert_eq!(win64_xdsp_activate(h1, 0, 0, 0), E_INVALIDARG);
         assert_eq!(win64_xdsp_deactivate(h1), E_INVALIDARG);
-        assert_eq!(win64_xdsp_submit_command(h1, sentinel), E_INVALIDARG);
+        assert_eq!(win64_xdsp_submit_command(h1, sentinel, 16), E_INVALIDARG);
 
         // h2 remains live and usable until disconnected.
-        assert_eq!(win64_xdsp_submit_command(h2, sentinel), S_OK);
+        assert_eq!(win64_xdsp_submit_command(h2, sentinel, 16), S_OK);
         assert_eq!(win64_xdsp_deactivate(h2), S_OK);
+        assert_eq!(win64_xdsp_deactivate(h2), E_FAIL);
         assert_eq!(win64_xdsp_disconnect(h2), S_OK);
         assert_eq!(win64_xdsp_disconnect(h2), E_INVALIDARG);
     }
