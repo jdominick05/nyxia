@@ -63,7 +63,8 @@ pub use exports::{
     win64_d3d12_serialize_root_signature, win64_d3d12_serialize_versioned_root_signature,
     win64_d3d12_xbox_create_device,
 };
-pub use session_host::SessionHostGpu;
+pub use nobc_fssm::{FssmEmitCounters, fssm_emit_counters};
+pub use session_host::{ResourceCounterSnapshot, SessionHostGpu, SessionHostResourceStats};
 pub use shader::{
     NYXS_MAGIC, NYXS_VERSION, NyxsExport, NyxsExportTarget, NyxsInput, NyxsInputKind,
     NyxsRootShape, NyxsSgprBinding, NyxsShaderPackage, SPIRV_MAGIC, ShaderBridgeError, ShaderCache,
