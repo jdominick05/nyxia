@@ -6,8 +6,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use nyxia_hle::kernel::{
-    ERROR_ALREADY_EXISTS, ERROR_SUCCESS, FILE_BEGIN, FILE_CURRENT, FILE_END, GENERIC_READ,
-    GENERIC_WRITE, MEM_COMMIT, MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE, OPEN_ALWAYS, OPEN_EXISTING,
+    ERROR_ALREADY_EXISTS, ERROR_INVALID_ADDRESS, ERROR_SUCCESS, FILE_BEGIN, FILE_CURRENT, FILE_END,
+    GENERIC_READ, GENERIC_WRITE, MEM_COALESCE_PLACEHOLDERS, MEM_COMMIT, MEM_DECOMMIT,
+    MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_RESERVE, OPEN_ALWAYS, OPEN_EXISTING,
     PAGE_EXECUTE_READ, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, TRUNCATE_EXISTING,
     WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT, get_last_error,
 };
@@ -1252,4 +1253,198 @@ fn crt_kernel32_and_virtual_user32_hle_work_end_to_end() {
     assert_eq!(win64_translate_message(&msg), 1);
     unsafe { win64_dispatch_message_w(&msg) };
     assert_eq!(unsafe { win64_get_message_w(&mut msg, 0, 0, 0) }, 0); // WM_QUIT
+}
+
+#[test]
+fn virtual_allocation_btree_lookup_boundaries_split_and_coalesce() {
+    let tmp = TempDir::new("alloc-btree");
+    let vfs: Arc<dyn nyxia_vfs::TitleVfs> = Arc::new(LooseDirVfs::open(tmp.path()).unwrap());
+    let mem: Arc<dyn nyxia_os::HostMemory> = Arc::from(default_memory());
+    let clock: Arc<dyn nyxia_os::HostClock> = Arc::from(default_clock());
+    let ctx = KernelContext::new(vfs, mem, clock);
+
+    const ALLOC_COUNT: usize = 128;
+    const ALLOC_SIZE: usize = 64 * 1024;
+    const PAGE_SIZE: usize = 4 * 1024;
+
+    let mut bases = Vec::with_capacity(ALLOC_COUNT);
+    for _ in 0..ALLOC_COUNT {
+        let base = ctx.virtual_alloc(0, ALLOC_SIZE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        assert_ne!(base, 0);
+        bases.push(base);
+    }
+    bases.sort_unstable();
+
+    // Below lowest base returns None.
+    assert!(ctx.query_virtual_allocation(0).is_none());
+    assert!(ctx.query_virtual_allocation(bases[0] - 1).is_none());
+    assert!(ctx.query_virtual_region(bases[0] - 1).is_none());
+    assert!(
+        ctx.pin_virtual_range(bases[0] - PAGE_SIZE, PAGE_SIZE)
+            .is_none()
+    );
+
+    // Verify exact base, interior page, last byte, and cross-boundary size rejections.
+    for &base in &bases {
+        let end = base + ALLOC_SIZE;
+
+        for probe in [base, base + PAGE_SIZE * 5, end - 1] {
+            let info = ctx
+                .query_virtual_allocation(probe)
+                .expect("probe inside allocation must succeed");
+            assert_eq!(info.allocation_base, base);
+            assert_eq!(info.allocation_size, ALLOC_SIZE);
+            assert_eq!(info.region_base, base);
+            assert_eq!(info.region_size, ALLOC_SIZE);
+            assert!(info.committed);
+            assert_eq!(info.protection, PAGE_READWRITE);
+        }
+
+        // Cross-boundary operations extending past `end` must fail closed.
+        assert!(ctx.virtual_protect(end - 1, 2, PAGE_READONLY).is_err());
+        assert_eq!(get_last_error(), ERROR_INVALID_ADDRESS);
+        assert!(!ctx.virtual_free(end - PAGE_SIZE, PAGE_SIZE * 2, MEM_DECOMMIT));
+        assert_eq!(get_last_error(), ERROR_INVALID_ADDRESS);
+        assert_eq!(
+            ctx.virtual_alloc(end - PAGE_SIZE, PAGE_SIZE * 2, MEM_COMMIT, PAGE_READWRITE),
+            0
+        );
+        assert_eq!(get_last_error(), ERROR_INVALID_ADDRESS);
+    }
+
+    // Overflowing `addr + size` returns error / false / None.
+    let highest = *bases.last().unwrap();
+    let highest_end = highest + ALLOC_SIZE;
+    assert!(ctx.query_virtual_allocation(highest_end).is_none());
+    assert!(ctx.query_virtual_allocation(usize::MAX).is_none());
+    assert!(
+        ctx.virtual_protect(highest, usize::MAX, PAGE_READONLY)
+            .is_err()
+    );
+    assert!(ctx.pin_virtual_range(highest, usize::MAX).is_none());
+    assert!(!ctx.virtual_free(highest, usize::MAX, MEM_DECOMMIT));
+
+    // Exercise pin, protect, and decommit on interior allocations.
+    let sample = bases[ALLOC_COUNT / 2];
+    let pin = ctx
+        .pin_virtual_range(sample + PAGE_SIZE, PAGE_SIZE * 2)
+        .expect("committed readable interior range must pin");
+    assert!(
+        ctx.virtual_protect(sample + PAGE_SIZE, PAGE_SIZE, PAGE_NOACCESS)
+            .is_err()
+    );
+    assert!(!ctx.virtual_free(sample + PAGE_SIZE, PAGE_SIZE, MEM_DECOMMIT));
+    drop(pin);
+
+    let old_prot = ctx
+        .virtual_protect(sample + PAGE_SIZE, PAGE_SIZE, PAGE_READONLY)
+        .expect("unpinned protect should succeed");
+    assert_eq!(old_prot, PAGE_READWRITE);
+    assert!(ctx.virtual_free(sample + PAGE_SIZE, PAGE_SIZE, MEM_DECOMMIT));
+    let decommitted = ctx
+        .query_virtual_allocation(sample + PAGE_SIZE)
+        .expect("decommitted page remains in allocation");
+    assert!(!decommitted.committed);
+    assert_eq!(decommitted.protection, PAGE_NOACCESS);
+    assert_eq!(decommitted.allocation_base, sample);
+
+    // Release an interior allocation to guarantee a gap between live neighbors.
+    let gap_idx = ALLOC_COUNT / 3;
+    let gap_base = bases.remove(gap_idx);
+    let gap_end = gap_base + ALLOC_SIZE;
+    assert!(ctx.virtual_free(gap_base, 0, MEM_RELEASE));
+    for probe in [gap_base, gap_base + PAGE_SIZE, gap_end - 1] {
+        assert!(ctx.query_virtual_allocation(probe).is_none());
+        assert!(ctx.query_virtual_region(probe).is_none());
+        assert!(ctx.pin_virtual_range(probe, 1).is_none());
+        assert!(ctx.virtual_protect(probe, 1, PAGE_READONLY).is_err());
+        assert!(!ctx.virtual_free(probe, 1, MEM_DECOMMIT));
+    }
+    // Neighbors around the gap remain intact.
+    assert_eq!(
+        ctx.query_virtual_allocation(bases[gap_idx - 1])
+            .unwrap()
+            .allocation_base,
+        bases[gap_idx - 1]
+    );
+    assert_eq!(
+        ctx.query_virtual_allocation(bases[gap_idx])
+            .unwrap()
+            .allocation_base,
+        bases[gap_idx]
+    );
+    // Cross-boundary range starting at previous neighbor extending into the gap fails.
+    let prev_end = bases[gap_idx - 1] + ALLOC_SIZE;
+    if prev_end == gap_base {
+        assert!(ctx.query_virtual_allocation(prev_end).is_none());
+        assert!(
+            ctx.pin_virtual_range(prev_end - PAGE_SIZE, PAGE_SIZE * 2)
+                .is_none()
+        );
+    }
+
+    // Verify placeholder split, replace, boundary rejection, revert, and coalesce.
+    let ph_size = ALLOC_SIZE * 4;
+    let ph_base = ctx.virtual_alloc_placeholder(0, ph_size, 0);
+    assert_ne!(ph_base, 0);
+
+    // Split [0..4] -> [0..1] + [1..4]
+    assert!(ctx.virtual_free(ph_base, ALLOC_SIZE, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER));
+    // Split [1..4] -> [1..2] + [2..4]
+    let mid_base = ph_base + ALLOC_SIZE;
+    let tail_base = ph_base + ALLOC_SIZE * 2;
+    assert!(ctx.virtual_free(mid_base, ALLOC_SIZE, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER));
+
+    for (expected_base, expected_size) in [
+        (ph_base, ALLOC_SIZE),
+        (mid_base, ALLOC_SIZE),
+        (tail_base, ALLOC_SIZE * 2),
+    ] {
+        let end = expected_base + expected_size;
+        for probe in [expected_base, end - 1] {
+            let info = ctx
+                .query_virtual_allocation(probe)
+                .expect("split placeholder piece must be found");
+            assert_eq!(info.allocation_base, expected_base);
+            assert_eq!(info.allocation_size, expected_size);
+            assert!(!info.committed);
+            assert_eq!(info.protection, PAGE_NOACCESS);
+        }
+    }
+
+    // Replace the middle piece and confirm cross-boundary queries/ops reject crossing pieces.
+    assert_eq!(
+        ctx.virtual_replace_placeholder(mid_base, ALLOC_SIZE, MEM_COMMIT, PAGE_READWRITE, 0),
+        mid_base
+    );
+    assert!(ctx.pin_virtual_range(mid_base, ALLOC_SIZE).is_some());
+    assert!(
+        ctx.pin_virtual_range(mid_base, ALLOC_SIZE + PAGE_SIZE)
+            .is_none()
+    );
+    assert!(
+        ctx.virtual_protect(mid_base, ALLOC_SIZE + PAGE_SIZE, PAGE_READONLY)
+            .is_err()
+    );
+    assert!(!ctx.virtual_free(mid_base, ALLOC_SIZE + PAGE_SIZE, MEM_DECOMMIT));
+
+    // Revert replaced piece back to placeholder, then coalesce all 3 pieces back into one.
+    assert!(ctx.virtual_free(mid_base, 0, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER));
+    assert!(ctx.virtual_free(ph_base, ph_size, MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS));
+
+    for probe in [ph_base, mid_base, tail_base, ph_base + ph_size - 1] {
+        let info = ctx
+            .query_virtual_allocation(probe)
+            .expect("coalesced placeholder must be found");
+        assert_eq!(info.allocation_base, ph_base);
+        assert_eq!(info.allocation_size, ph_size);
+        assert!(!info.committed);
+    }
+    assert!(ctx.query_virtual_allocation(ph_base + ph_size).is_none());
+    assert!(ctx.virtual_free(ph_base, 0, MEM_RELEASE));
+    assert!(ctx.query_virtual_allocation(ph_base).is_none());
+
+    for base in bases {
+        assert!(ctx.virtual_free(base, 0, MEM_RELEASE));
+    }
 }

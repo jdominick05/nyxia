@@ -33,8 +33,10 @@ pub const E_INVALIDARG: i32 = 0x8007_0057u32 as i32;
 /// `HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER)` (`0x8007007A`).
 pub const E_INSUFFICIENT_BUFFER: i32 = 0x8007_007Au32 as i32;
 
-/// `XSystemDeviceType::XboxSeriesX` (`6`).
-pub const XSYSTEM_DEVICE_TYPE_XBOX_SERIES_X: u32 = 6;
+/// `XSystemDeviceType::XboxScarlettLockhart` (Xbox Series S, `6`).
+pub const XSYSTEM_DEVICE_TYPE_XBOX_SERIES_S: u32 = 6;
+/// `XSystemDeviceType::XboxScarlettAnaconda` (Xbox Series X, `7`).
+pub const XSYSTEM_DEVICE_TYPE_XBOX_SERIES_X: u32 = 7;
 /// `XUserState::SignedIn` (`0`).
 pub const XUSER_STATE_SIGNED_IN: u32 = 0;
 /// Synthetic offline Xbox Title ID (`"NYX1"`).

@@ -1,7 +1,7 @@
 //! Core clean-room Win64 kernel HLE context (`KernelContext`) and `extern "win64"` ABI thunks.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::CStr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -402,13 +402,23 @@ fn is_readable_win32_protection(protect: u32) -> bool {
 
 #[derive(Debug, Default)]
 struct VirtualMemoryState {
-    allocations: HashMap<usize, GuestAllocation>,
+    allocations: BTreeMap<usize, GuestAllocation>,
     reservations: HashMap<usize, HostReservation>,
     pinned_ranges: Vec<(u64, usize, usize)>,
     next_pin_id: u64,
 }
 
 impl VirtualMemoryState {
+    /// Locate the unique live allocation containing `[addr, addr + size)` in O(log N) time.
+    ///
+    /// Relies on the invariant that `allocations` is keyed by `alloc.region.base()` and all live
+    /// allocation regions are pairwise disjoint.
+    fn find_containing(&self, addr: usize, size: usize) -> Option<&GuestAllocation> {
+        let (&base, alloc) = self.allocations.range(..=addr).next_back()?;
+        debug_assert_eq!(base, alloc.region.base());
+        alloc.contains(addr, size).then_some(alloc)
+    }
+
     fn has_overlapping_pin(&self, start: usize, end: usize) -> bool {
         self.pinned_ranges
             .iter()
@@ -1731,7 +1741,7 @@ impl KernelContext {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let (target_base, page_start, page_end, is_placeholder) = {
-            let Some(alloc) = guard.allocations.values().find(|a| a.contains(addr, size)) else {
+            let Some(alloc) = guard.find_containing(addr, size) else {
                 set_last_error(ERROR_INVALID_ADDRESS);
                 return 0;
             };
@@ -1892,7 +1902,7 @@ impl KernelContext {
             .virtual_memory
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let alloc = guard.allocations.values().find(|a| a.contains(addr, 1))?;
+        let alloc = guard.find_containing(addr, 1)?;
         let base = alloc.region.base();
         let page_idx = (addr - base) / alloc.page_size;
         let is_committed = alloc.is_page_committed(page_idx);
@@ -1925,7 +1935,7 @@ impl KernelContext {
             .virtual_memory
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let alloc = guard.allocations.values().find(|a| a.contains(addr, 1))?;
+        let alloc = guard.find_containing(addr, 1)?;
         let base = alloc.region.base();
         let page_idx = (addr - base) / alloc.page_size;
         let committed = alloc.is_page_committed(page_idx);
@@ -1974,7 +1984,7 @@ impl KernelContext {
             .unwrap_or_else(|e| e.into_inner());
         let mut cursor = addr;
         while cursor < end {
-            let alloc = guard.allocations.values().find(|a| a.contains(cursor, 1))?;
+            let alloc = guard.find_containing(cursor, 1)?;
             if alloc.is_placeholder {
                 return None;
             }
@@ -2023,7 +2033,7 @@ impl KernelContext {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let (target_base, page_start, page_end, is_placeholder) = {
-            let Some(alloc) = guard.allocations.values().find(|a| a.contains(addr, size)) else {
+            let Some(alloc) = guard.find_containing(addr, size) else {
                 set_last_error(ERROR_INVALID_ADDRESS);
                 return Err(HleError::InvalidArgument(
                     "address range does not belong to any guest allocation".into(),
@@ -2272,11 +2282,8 @@ impl KernelContext {
                 set_last_error(ERROR_INVALID_PARAMETER);
                 return false;
             }
-            let Some((base, page_start, page_end, is_placeholder)) = guard
-                .allocations
-                .values()
-                .find(|a| a.contains(addr, size))
-                .and_then(|alloc| {
+            let Some((base, page_start, page_end, is_placeholder)) =
+                guard.find_containing(addr, size).and_then(|alloc| {
                     let base = alloc.region.base();
                     let page_start = align_down_usize(addr - base, alloc.page_size);
                     let page_end = align_up_usize((addr - base) + size, alloc.page_size)
