@@ -64,6 +64,7 @@ fn hstring_as_slice(hstr: usize) -> &'static [u16] {
     }
 }
 
+nyxia_guest_fn! {
 /// `WindowsCreateString(sourceString, length, string)`.
 ///
 /// # Safety
@@ -101,7 +102,9 @@ pub unsafe extern "win64" fn win64_windows_create_string(
     unsafe { *string = Box::into_raw(obj) as usize };
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 /// `WindowsCreateStringReference(sourceString, length, hstringHeader, string)`.
 ///
 /// # Safety
@@ -140,7 +143,9 @@ pub unsafe extern "win64" fn win64_windows_create_string_reference(
     }
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 /// `WindowsDeleteString(string)`.
 ///
 /// # Safety
@@ -161,7 +166,9 @@ pub unsafe extern "win64" fn win64_windows_delete_string(string: usize) -> i32 {
     }
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 /// `WindowsDuplicateString(string, newString)`.
 ///
 /// # Safety
@@ -196,12 +203,16 @@ pub unsafe extern "win64" fn win64_windows_duplicate_string(
     }
     E_INVALIDARG
 }
+}
 
+nyxia_guest_fn! {
 /// `WindowsGetStringLen(string)`.
 pub extern "win64" fn win64_windows_get_string_len(string: usize) -> u32 {
     hstring_as_slice(string).len() as u32
 }
+}
 
+nyxia_guest_fn! {
 /// `WindowsGetStringRawBuffer(string, length)`.
 ///
 /// # Safety
@@ -247,12 +258,16 @@ pub unsafe extern "win64" fn win64_windows_get_string_raw_buffer(
         EMPTY_WIDE_NUL.as_ptr()
     }
 }
+}
 
+nyxia_guest_fn! {
 /// `WindowsIsStringEmpty(string)`.
 pub extern "win64" fn win64_windows_is_string_empty(string: usize) -> i32 {
     i32::from(hstring_as_slice(string).is_empty())
 }
+}
 
+nyxia_guest_fn! {
 /// `WindowsStringHasEmbeddedNull(string, hasEmbedNull)`.
 ///
 /// # Safety
@@ -269,7 +284,9 @@ pub unsafe extern "win64" fn win64_windows_string_has_embedded_null(
     unsafe { *has_embed_null = i32::from(slice.contains(&0)) };
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 /// `WindowsCompareStringOrdinal(string1, string2, result)`.
 ///
 /// # Safety
@@ -293,19 +310,25 @@ pub unsafe extern "win64" fn win64_windows_compare_string_ordinal(
     unsafe { *result = cmp };
     S_OK
 }
+}
 
 // ============================================================================
 // WinRT Apartment & Activation (`combase`)
 // ============================================================================
 
+nyxia_guest_fn! {
 /// `RoInitialize(initType)`.
 pub extern "win64" fn win64_ro_initialize(_init_type: u32) -> i32 {
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 /// `RoUninitialize()`.
 pub extern "win64" fn win64_ro_uninitialize() {}
+}
 
+nyxia_guest_fn! {
 /// `RoGetApartmentIdentifier(apartmentIdentifier)`.
 ///
 /// # Safety
@@ -320,7 +343,9 @@ pub unsafe extern "win64" fn win64_ro_get_apartment_identifier(
     unsafe { *apartment_identifier = 1 };
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 /// `RoGetActivationFactory(activatableClassId, iid, factory)`.
 ///
 /// # Safety
@@ -336,7 +361,9 @@ pub unsafe extern "win64" fn win64_ro_get_activation_factory(
     }
     REGDB_E_CLASSNOTREG
 }
+}
 
+nyxia_guest_fn! {
 /// `RoRegisterActivationFactories(...)`.
 ///
 /// # Safety
@@ -353,10 +380,14 @@ pub unsafe extern "win64" fn win64_ro_register_activation_factories(
     }
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 /// `RoRevokeActivationFactories(cookie)`.
 pub extern "win64" fn win64_ro_revoke_activation_factories(_cookie: usize) {}
+}
 
+nyxia_guest_fn! {
 /// `RoRegisterForApartmentShutdown(callbackObject, apartmentIdentifier, regCookie)`.
 ///
 /// # Safety
@@ -376,17 +407,23 @@ pub unsafe extern "win64" fn win64_ro_register_for_apartment_shutdown(
     }
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 /// `RoUnregisterForApartmentShutdown(regCookie)`.
 pub extern "win64" fn win64_ro_unregister_for_apartment_shutdown(_reg_cookie: usize) -> i32 {
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 /// `RoOriginateError(error, message)`.
 pub extern "win64" fn win64_ro_originate_error(_error: i32, _message: usize) -> i32 {
     1
 }
+}
 
+nyxia_guest_fn! {
 /// `RoTransformError(oldError, newError, message)`.
 pub extern "win64" fn win64_ro_transform_error(
     old_error: i32,
@@ -395,7 +432,9 @@ pub extern "win64" fn win64_ro_transform_error(
 ) -> i32 {
     i32::from(old_error != new_error)
 }
+}
 
+nyxia_guest_fn! {
 /// `GetRestrictedErrorInfo(ppRestrictedErrorInfo)`.
 ///
 /// # Safety
@@ -409,23 +448,29 @@ pub unsafe extern "win64" fn win64_get_restricted_error_info(
     }
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 /// `SetRestrictedErrorInfo(pRestrictedErrorInfo)`.
 pub extern "win64" fn win64_set_restricted_error_info(
     _p_restricted_error_info: *mut c_void,
 ) -> i32 {
     S_OK
 }
+}
 
 // ============================================================================
 // COM (`ole32` & `combase`)
 // ============================================================================
 
+nyxia_guest_fn! {
 /// `CoAddRefServerProcess()`.
 pub extern "win64" fn win64_co_add_ref_server_process() -> u32 {
     SERVER_PROCESS_REFS.fetch_add(1, Ordering::Relaxed) + 1
 }
+}
 
+nyxia_guest_fn! {
 /// `CoReleaseServerProcess()`.
 pub extern "win64" fn win64_co_release_server_process() -> u32 {
     let prev = SERVER_PROCESS_REFS.load(Ordering::Acquire);
@@ -435,7 +480,9 @@ pub extern "win64" fn win64_co_release_server_process() -> u32 {
         SERVER_PROCESS_REFS.fetch_sub(1, Ordering::AcqRel) - 1
     }
 }
+}
 
+nyxia_guest_fn! {
 /// `CoCreateFreeThreadedMarshaler(punkOuter, ppunkMarshal)`.
 ///
 /// # Safety
@@ -450,7 +497,9 @@ pub unsafe extern "win64" fn win64_co_create_free_threaded_marshaler(
     }
     E_NOTIMPL
 }
+}
 
+nyxia_guest_fn! {
 /// `CoGetApartmentType(pAptType, pAptQualifier)`.
 ///
 /// # Safety
@@ -469,7 +518,9 @@ pub unsafe extern "win64" fn win64_co_get_apartment_type(
     }
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 /// `CoGetContextToken(pToken)`.
 ///
 /// # Safety
@@ -482,7 +533,9 @@ pub unsafe extern "win64" fn win64_co_get_context_token(p_token: *mut usize) -> 
     unsafe { *p_token = 1 };
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 /// `CoGetObjectContext(riid, ppv)`.
 ///
 /// # Safety
@@ -497,7 +550,9 @@ pub unsafe extern "win64" fn win64_co_get_object_context(
     }
     E_NOINTERFACE
 }
+}
 
+nyxia_guest_fn! {
 /// `CoMarshalInterThreadInterfaceInStream(riid, pUnk, ppStm)`.
 ///
 /// # Safety
@@ -513,7 +568,9 @@ pub unsafe extern "win64" fn win64_co_marshal_inter_thread_interface_in_stream(
     }
     E_NOTIMPL
 }
+}
 
+nyxia_guest_fn! {
 /// `CoGetInterfaceAndReleaseStream(pStm, riid, ppv)`.
 ///
 /// # Safety
@@ -529,16 +586,20 @@ pub unsafe extern "win64" fn win64_co_get_interface_and_release_stream(
     }
     E_NOTIMPL
 }
+}
 
+nyxia_guest_fn! {
 /// `CoTaskMemAlloc(cb)`.
 pub extern "win64" fn win64_co_task_mem_alloc(cb: usize) -> *mut c_void {
     abi::win64_heap_alloc(abi::win64_get_process_heap(), 0, cb.max(1)) as *mut c_void
+}
 }
 
 // ============================================================================
 // `oleaut32` BSTR (`SysAllocStringLen` / `Ordinal(#4)`, `SysFreeString` / `Ordinal(#6)`)
 // ============================================================================
 
+nyxia_guest_fn! {
 /// `SysAllocStringLen(strIn, ui)` / `oleaut32!Ordinal(#4)`.
 ///
 /// # Safety
@@ -565,7 +626,9 @@ pub unsafe extern "win64" fn win64_sys_alloc_string_len(str_in: *const u16, ui: 
         data
     }
 }
+}
 
+nyxia_guest_fn! {
 /// `SysFreeString(bstrString)` / `oleaut32!Ordinal(#6)`.
 ///
 /// # Safety
@@ -583,6 +646,7 @@ pub unsafe extern "win64" fn win64_sys_free_string(bstr_string: *mut u16) {
             dealloc(base, layout);
         }
     }
+}
 }
 
 /// Register WinRT (`combase`), COM (`ole32`/`combase`), and `oleaut32` exports.

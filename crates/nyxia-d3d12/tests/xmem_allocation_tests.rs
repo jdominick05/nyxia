@@ -5,6 +5,7 @@
 //! All fixtures, descriptors, pointers, allocators, and callbacks are synthetic; no game
 //! data or external binaries are used.
 
+use nyxia_d3d12::nyxia_guest_fn_ptr;
 use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
@@ -740,30 +741,34 @@ impl GuestResourceAllocator for RecordingAllocator {
 // Device/slot invocation helpers
 // ---------------------------------------------------------------------------
 
-type Slot27Fn = unsafe extern "win64" fn(
-    *mut c_void,
-    *const D3D12_HEAP_PROPERTIES,
-    D3D12_HEAP_FLAGS,
-    *const D3D12_RESOURCE_DESC,
-    D3D12_RESOURCE_STATES,
-    *const c_void,
-    *const GUID,
-    *mut *mut c_void,
-) -> HRESULT;
+type Slot27Fn = nyxia_guest_fn_ptr!(
+    unsafe extern "win64" fn(
+        *mut c_void,
+        *const D3D12_HEAP_PROPERTIES,
+        D3D12_HEAP_FLAGS,
+        *const D3D12_RESOURCE_DESC,
+        D3D12_RESOURCE_STATES,
+        *const c_void,
+        *const GUID,
+        *mut *mut c_void,
+    ) -> HRESULT
+);
 
-type Slot127Fn = unsafe extern "win64" fn(
-    *mut c_void,
-    usize,
-    usize,
-    usize,
-    usize,
-    usize,
-    usize,
-    usize,
-    usize,
-    usize,
-    usize,
-) -> i32;
+type Slot127Fn = nyxia_guest_fn_ptr!(
+    unsafe extern "win64" fn(
+        *mut c_void,
+        usize,
+        usize,
+        usize,
+        usize,
+        usize,
+        usize,
+        usize,
+        usize,
+        usize,
+        usize,
+    ) -> i32
+);
 
 fn create_device_ptr(
     host: Arc<RecordingHost>,
@@ -2169,13 +2174,15 @@ fn allocation_info_and_copyable_footprints_leave_guest_allocator_untouched() {
         let dev_ptr = create_device_ptr(host.clone(), Some(allocator.clone()), xbox);
 
         // Slot 25 GetResourceAllocationInfo (member form) does not invoke guest allocator.
-        type GetInfoFn = unsafe extern "win64" fn(
-            *mut c_void,
-            *mut c_void,
-            u32,
-            u32,
-            *const D3D12_RESOURCE_DESC,
-        ) -> *mut D3D12_RESOURCE_ALLOCATION_INFO;
+        type GetInfoFn = nyxia_guest_fn_ptr!(
+            unsafe extern "win64" fn(
+                *mut c_void,
+                *mut c_void,
+                u32,
+                u32,
+                *const D3D12_RESOURCE_DESC,
+            ) -> *mut D3D12_RESOURCE_ALLOCATION_INFO
+        );
         let vtbl = unsafe { *(dev_ptr as *const *const usize) };
         let get_info_raw = unsafe { *vtbl.add(25) };
         let get_info: GetInfoFn = unsafe { std::mem::transmute(get_info_raw) };
@@ -2194,16 +2201,18 @@ fn allocation_info_and_copyable_footprints_leave_guest_allocator_untouched() {
         assert!(info.size_in_bytes >= 4096);
 
         // Slot 38 GetCopyableFootprints does not invoke guest allocator.
-        type GetFootprintsFn = unsafe extern "win64" fn(
-            *mut c_void,
-            *const D3D12_RESOURCE_DESC,
-            u32,
-            u32,
-            u64,
-            *mut D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
-            *mut u32,
-            *mut u64,
-            *mut u64,
+        type GetFootprintsFn = nyxia_guest_fn_ptr!(
+            unsafe extern "win64" fn(
+                *mut c_void,
+                *const D3D12_RESOURCE_DESC,
+                u32,
+                u32,
+                u64,
+                *mut D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+                *mut u32,
+                *mut u64,
+                *mut u64,
+            )
         );
         let footprints_raw = unsafe { *vtbl.add(38) };
         let get_footprints: GetFootprintsFn = unsafe { std::mem::transmute(footprints_raw) };

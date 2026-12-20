@@ -1,6 +1,7 @@
 //! Clean-room synthetic tests for public D3D12 residency, `D3D12_RESOURCE_DESC1` creation,
 //! `ClearUnorderedAccessViewUint/Float`, and `ResolveSubresource` (#192).
 
+use nyxia_d3d12::nyxia_guest_fn_ptr;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -605,7 +606,7 @@ fn release_com(ptr: *mut c_void) {
     if ptr.is_null() {
         return;
     }
-    type ReleaseFn = unsafe extern "win64" fn(*mut c_void) -> u32;
+    type ReleaseFn = nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void) -> u32);
     let vtbl = unsafe { *(ptr as *const *const usize) };
     let release = slot_fn!(vtbl, 2usize, ReleaseFn);
     unsafe {
@@ -654,14 +655,16 @@ fn create_desc_heap(dev: &ID3D12Device, ty: u32, count: u32, flags: u32) -> *mut
 }
 
 fn heap_cpu_start(heap_ptr: *mut c_void) -> D3D12_CPU_DESCRIPTOR_HANDLE {
-    type Fn = unsafe extern "win64" fn(*mut c_void) -> D3D12_CPU_DESCRIPTOR_HANDLE;
+    type Fn =
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void) -> D3D12_CPU_DESCRIPTOR_HANDLE);
     let vtbl = unsafe { *(heap_ptr as *const *const usize) };
     let f = slot_fn!(vtbl, 9usize, Fn);
     unsafe { f(heap_ptr) }
 }
 
 fn heap_gpu_start(heap_ptr: *mut c_void) -> D3D12_GPU_DESCRIPTOR_HANDLE {
-    type Fn = unsafe extern "win64" fn(*mut c_void) -> D3D12_GPU_DESCRIPTOR_HANDLE;
+    type Fn =
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void) -> D3D12_GPU_DESCRIPTOR_HANDLE);
     let vtbl = unsafe { *(heap_ptr as *const *const usize) };
     let f = slot_fn!(vtbl, 10usize, Fn);
     unsafe { f(heap_ptr) }
@@ -709,7 +712,9 @@ fn make_resident_and_evict_validate_batches_without_dereferencing() {
     let dvt = unsafe { &*dev.vtbl };
     let vtbl = unsafe { *(dp as *const *const usize) };
 
-    type ResidencyFn = unsafe extern "win64" fn(*mut c_void, u32, *const *mut c_void) -> HRESULT;
+    type ResidencyFn = nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, u32, *const *mut c_void) -> HRESULT
+    );
     let raw_make = slot_fn!(vtbl, 34usize, ResidencyFn);
     let raw_evict = slot_fn!(vtbl, 35usize, ResidencyFn);
 

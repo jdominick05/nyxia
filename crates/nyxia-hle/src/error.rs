@@ -48,4 +48,40 @@ pub enum HleError {
     /// Base relocation failed due to missing/corrupt `.reloc` data or out-of-bounds offset.
     #[error("base relocation out of bounds or unsupported: {0}")]
     RelocationOutOfBounds(String),
+
+    /// Guest AMD64 code execution was requested on a non-x86_64 host.
+    #[error("native x86-64 guest execution requires an x86-64 host")]
+    GuestExecutionRequiresX86_64,
+}
+
+/// Returns `Ok(())` only on hosts that can execute guest AMD64/Win64 code in-process.
+pub fn require_x86_64_guest_execution() -> HleResult<()> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        Ok(())
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        Err(HleError::GuestExecutionRequiresX86_64)
+    }
+}
+
+/// Whether `addr` may be transmuted to a guest ABI function and called.
+///
+/// On x86_64 this is always allowed. On other hosts, addresses that fall inside a
+/// mapped guest PE32+ module are refused; host function pointers used by HLE tests
+/// remain callable through the compile-only C stand-in ABI.
+#[must_use]
+pub fn may_invoke_guest_callback(addr: usize) -> bool {
+    if addr == 0 {
+        return false;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        true
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        crate::seh::lookup_module_base_for_pc(addr).is_none()
+    }
 }

@@ -1,6 +1,7 @@
 //! Bundled 10-page clean-room `nyxia-bench.szvd` capability bench, headless
 //! CLI runner, and privacy-safe hardware compatibility report generator.
 
+use nyxia_hle::{nyxia_guest_fn, nyxia_guest_fn_ptr};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -3037,11 +3038,13 @@ fn exercise_xbox_gdk_diagnostics(vfs: &Arc<LayeredVfs>) -> XboxGdkDiagResult {
 
         if q_ok {
             let cb_ran = AtomicBool::new(false);
+            nyxia_guest_fn! {
             unsafe extern "win64" fn on_user_added(block: *mut XAsyncBlock) {
-                unsafe {
-                    let flag = &*((*block).context as *const AtomicBool);
-                    flag.store(true, Ordering::Release);
-                }
+                            unsafe {
+                                let flag = &*((*block).context as *const AtomicBool);
+                                flag.store(true, Ordering::Release);
+                            }
+                        }
             }
             let mut async_block = XAsyncBlock {
                 queue,
@@ -3100,15 +3103,17 @@ fn exercise_xbox_gdk_diagnostics(vfs: &Arc<LayeredVfs>) -> XboxGdkDiagResult {
                 hint: 0,
             },
         ) {
-            let dstorage_set_cfg: unsafe extern "win64" fn(*const DStorageConfiguration) -> i32 =
-                unsafe { std::mem::transmute(set_cfg_addr) };
+            let dstorage_set_cfg: nyxia_guest_fn_ptr!(
+                unsafe extern "win64" fn(*const DStorageConfiguration) -> i32
+            ) = unsafe { std::mem::transmute(set_cfg_addr) };
             let cfg = DStorageConfiguration::default();
             unsafe {
                 let _ = dstorage_set_cfg(&cfg);
             }
         }
-        let dstorage_get_factory: unsafe extern "win64" fn(*const u8, *mut *mut c_void) -> i32 =
-            unsafe { std::mem::transmute(get_factory_addr) };
+        let dstorage_get_factory: nyxia_guest_fn_ptr!(
+            unsafe extern "win64" fn(*const u8, *mut *mut c_void) -> i32
+        ) = unsafe { std::mem::transmute(get_factory_addr) };
         let mut factory_ptr: *mut c_void = std::ptr::null_mut();
         if unsafe { dstorage_get_factory(std::ptr::null(), &mut factory_ptr) } == S_OK
             && !factory_ptr.is_null()
@@ -3221,8 +3226,9 @@ fn exercise_xbox_gdk_diagnostics(vfs: &Arc<LayeredVfs>) -> XboxGdkDiagResult {
             hint: 0,
         },
     ) {
-        let xaudio2_create: unsafe extern "win64" fn(*mut *mut c_void, u32, u32) -> i32 =
-            unsafe { std::mem::transmute(create_addr) };
+        let xaudio2_create: nyxia_guest_fn_ptr!(
+            unsafe extern "win64" fn(*mut *mut c_void, u32, u32) -> i32
+        ) = unsafe { std::mem::transmute(create_addr) };
         let mut xa2_ptr: *mut c_void = std::ptr::null_mut();
         if unsafe { xaudio2_create(&mut xa2_ptr, 0, 0) } == S_OK && !xa2_ptr.is_null() {
             let xa2 = unsafe { &*(xa2_ptr as *const ComObject<IXAudio2Vtbl>) };

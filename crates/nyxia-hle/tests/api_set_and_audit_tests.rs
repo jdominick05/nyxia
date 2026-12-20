@@ -1,3 +1,4 @@
+use nyxia_hle::nyxia_guest_fn;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -225,8 +226,10 @@ fn build_pe32_plus_with_imports_and_exports(
     img
 }
 
+nyxia_guest_fn! {
 extern "win64" fn dummy_d3d12_create_device() -> i32 {
     0
+}
 }
 
 #[test]

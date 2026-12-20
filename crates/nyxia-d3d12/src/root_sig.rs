@@ -531,18 +531,23 @@ pub struct ID3D12RootSignatureVtbl {
     /// `IUnknown` base.
     pub unknown: IUnknownVtbl,
     /// `ID3D12Object::GetPrivateData`.
-    pub get_private_data:
-        unsafe extern "win64" fn(*mut c_void, *const GUID, *mut u32, *mut c_void) -> HRESULT,
+    pub get_private_data: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, *const GUID, *mut u32, *mut c_void) -> HRESULT
+    ),
     /// `ID3D12Object::SetPrivateData`.
-    pub set_private_data:
-        unsafe extern "win64" fn(*mut c_void, *const GUID, u32, *const c_void) -> HRESULT,
+    pub set_private_data: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, *const GUID, u32, *const c_void) -> HRESULT
+    ),
     /// `ID3D12Object::SetPrivateDataInterface`.
-    pub set_private_data_interface:
-        unsafe extern "win64" fn(*mut c_void, *const GUID, *const c_void) -> HRESULT,
+    pub set_private_data_interface: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, *const GUID, *const c_void) -> HRESULT
+    ),
     /// `ID3D12Object::SetName`.
-    pub set_name: unsafe extern "win64" fn(*mut c_void, *const u16) -> HRESULT,
+    pub set_name: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, *const u16) -> HRESULT),
     /// `ID3D12DeviceChild::GetDevice`.
-    pub get_device: unsafe extern "win64" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
+    pub get_device: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT
+    ),
 }
 
 /// Inner state of `ID3D12RootSignature`.
@@ -650,6 +655,7 @@ pub fn new_root_signature(
     rs
 }
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn stub_get_private_data(
     _this: *mut c_void,
     _guid: *const GUID,
@@ -658,7 +664,9 @@ unsafe extern "win64" fn stub_get_private_data(
 ) -> HRESULT {
     E_NOTIMPL
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn stub_set_private_data(
     _this: *mut c_void,
     _guid: *const GUID,
@@ -667,7 +675,9 @@ unsafe extern "win64" fn stub_set_private_data(
 ) -> HRESULT {
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn stub_set_private_data_interface(
     _this: *mut c_void,
     _guid: *const GUID,
@@ -675,11 +685,15 @@ unsafe extern "win64" fn stub_set_private_data_interface(
 ) -> HRESULT {
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn stub_set_name(_this: *mut c_void, _name: *const u16) -> HRESULT {
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn stub_get_device(
     _this: *mut c_void,
     _riid: *const GUID,
@@ -690,6 +704,7 @@ unsafe extern "win64" fn stub_get_device(
         unsafe { *ppv = std::ptr::null_mut() };
     }
     E_INVALIDARG
+}
 }
 
 // ============================================================================
@@ -710,8 +725,9 @@ pub struct ID3D12RootSignatureDeserializerVtbl {
     /// `IUnknown` base methods.
     pub unknown: IUnknownVtbl,
     /// `GetRootSignatureDesc`.
-    pub get_root_signature_desc:
-        unsafe extern "win64" fn(*mut c_void) -> *const D3D12_ROOT_SIGNATURE_DESC,
+    pub get_root_signature_desc: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void) -> *const D3D12_ROOT_SIGNATURE_DESC
+    ),
 }
 
 /// Owned state for `ID3D12RootSignatureDeserializer`.
@@ -743,6 +759,7 @@ static ROOT_SIG_DESER_VTBL: ID3D12RootSignatureDeserializerVtbl =
         get_root_signature_desc: root_sig_deser_get_desc,
     };
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn root_sig_deser_get_desc(
     this: *mut c_void,
 ) -> *const D3D12_ROOT_SIGNATURE_DESC {
@@ -752,6 +769,7 @@ unsafe extern "win64" fn root_sig_deser_get_desc(
     // SAFETY: `this` is a valid `ID3D12RootSignatureDeserializer` COM object.
     let obj = unsafe { &*(this as *const ID3D12RootSignatureDeserializer) };
     &raw const obj.state.desc
+}
 }
 
 fn descriptor_kind_to_d3d12(kind: DescriptorKind) -> u32 {
@@ -1011,14 +1029,17 @@ pub struct ID3D12VersionedRootSignatureDeserializerVtbl {
     /// `IUnknown` base methods.
     pub unknown: IUnknownVtbl,
     /// `GetRootSignatureDescAtVersion`.
-    pub get_root_signature_desc_at_version: unsafe extern "win64" fn(
-        *mut c_void,
-        D3D_ROOT_SIGNATURE_VERSION,
-        *mut *const D3D12_VERSIONED_ROOT_SIGNATURE_DESC,
-    ) -> HRESULT,
+    pub get_root_signature_desc_at_version: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            *mut c_void,
+            D3D_ROOT_SIGNATURE_VERSION,
+            *mut *const D3D12_VERSIONED_ROOT_SIGNATURE_DESC,
+        ) -> HRESULT
+    ),
     /// `GetUnconvertedRootSignatureDesc`.
-    pub get_unconverted_root_signature_desc:
-        unsafe extern "win64" fn(*mut c_void) -> *const D3D12_VERSIONED_ROOT_SIGNATURE_DESC,
+    pub get_unconverted_root_signature_desc: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void) -> *const D3D12_VERSIONED_ROOT_SIGNATURE_DESC
+    ),
 }
 
 /// Owned state for `ID3D12VersionedRootSignatureDeserializer`.
@@ -1059,6 +1080,7 @@ static VERSIONED_ROOT_SIG_DESER_VTBL: ID3D12VersionedRootSignatureDeserializerVt
         get_unconverted_root_signature_desc: versioned_root_sig_deser_get_unconverted_desc,
     };
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn versioned_root_sig_deser_get_desc_at_version(
     this: *mut c_void,
     convert_to_version: D3D_ROOT_SIGNATURE_VERSION,
@@ -1088,7 +1110,9 @@ unsafe extern "win64" fn versioned_root_sig_deser_get_desc_at_version(
         _ => E_INVALIDARG,
     }
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn versioned_root_sig_deser_get_unconverted_desc(
     this: *mut c_void,
 ) -> *const D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
@@ -1102,6 +1126,7 @@ unsafe extern "win64" fn versioned_root_sig_deser_get_unconverted_desc(
     } else {
         &raw const obj.state.desc_1_1
     }
+}
 }
 
 /// Deserialize a `NYRS` root signature byte blob into an

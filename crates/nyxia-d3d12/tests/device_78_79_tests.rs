@@ -4,6 +4,7 @@
 //!
 //! All descriptors, GUIDs, handles, and host values are synthetic; no live data is used.
 
+use nyxia_d3d12::nyxia_guest_fn_ptr;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::mem::{align_of, offset_of, size_of, transmute};
@@ -266,28 +267,33 @@ macro_rules! slot_fn {
     }};
 }
 
-type CreateReservedResource2Fn = unsafe extern "win64" fn(
-    *mut c_void,
-    *const D3D12_RESOURCE_DESC,
-    D3D12_BARRIER_LAYOUT,
-    *const c_void,
-    *mut c_void,
-    u32,
-    *const DXGI_FORMAT,
-    *const GUID,
-    *mut *mut c_void,
-) -> HRESULT;
+type CreateReservedResource2Fn = nyxia_guest_fn_ptr!(
+    unsafe extern "win64" fn(
+        *mut c_void,
+        *const D3D12_RESOURCE_DESC,
+        D3D12_BARRIER_LAYOUT,
+        *const c_void,
+        *mut c_void,
+        u32,
+        *const DXGI_FORMAT,
+        *const GUID,
+        *mut *mut c_void,
+    ) -> HRESULT
+);
 
-type CreateSampler2Fn =
-    unsafe extern "win64" fn(*mut c_void, *const D3D12_SAMPLER_DESC2, D3D12_CPU_DESCRIPTOR_HANDLE);
+type CreateSampler2Fn = nyxia_guest_fn_ptr!(
+    unsafe extern "win64" fn(*mut c_void, *const D3D12_SAMPLER_DESC2, D3D12_CPU_DESCRIPTOR_HANDLE)
+);
 
-type SetFrameIntervalXFn =
-    unsafe extern "win64" fn(*mut c_void, *const c_void, u32, u32, u32) -> HRESULT;
+type SetFrameIntervalXFn = nyxia_guest_fn_ptr!(
+    unsafe extern "win64" fn(*mut c_void, *const c_void, u32, u32, u32) -> HRESULT
+);
 
-type ScheduleFrameEventXFn =
-    unsafe extern "win64" fn(*mut c_void, u32, u32, *mut c_void, u32) -> HRESULT;
+type ScheduleFrameEventXFn = nyxia_guest_fn_ptr!(
+    unsafe extern "win64" fn(*mut c_void, u32, u32, *mut c_void, u32) -> HRESULT
+);
 
-type Slot15Fn = unsafe extern "win64" fn(*mut c_void, u32) -> u32;
+type Slot15Fn = nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, u32) -> u32);
 
 #[allow(clippy::too_many_arguments)]
 fn call_windows_reserved2(

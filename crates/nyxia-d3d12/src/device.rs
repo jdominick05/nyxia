@@ -221,14 +221,16 @@ use crate::types::{
 /// ABI (`this`, `pDesc`, `riid`, `ppvSession`); the trailing two stack parameters are unread.
 /// Xbox-origin devices use the observed console command-list extension call shape with two
 /// stack arguments (`riid`, `ppCommandList`).
-pub type ID3D12DeviceSlot73Fn = unsafe extern "win64" fn(
-    *mut c_void,
-    *const c_void,
-    *const c_void,
-    *mut c_void,
-    *const GUID,
-    *mut *mut c_void,
-) -> HRESULT;
+pub type ID3D12DeviceSlot73Fn = nyxia_guest_fn_ptr!(
+    unsafe extern "win64" fn(
+        *mut c_void,
+        *const c_void,
+        *const c_void,
+        *mut c_void,
+        *const GUID,
+        *mut *mut c_void,
+    ) -> HRESULT
+);
 
 /// ABI-widened slot-78 vtable entry covering both observed device origins.
 ///
@@ -243,17 +245,19 @@ pub type ID3D12DeviceSlot73Fn = unsafe extern "win64" fn(
 /// `r9d = MaxFrameLatency`, `[rsp+0x28] = Flags`; returns `HRESULT`. Trailing words are
 /// unread by the console handler. Both origins therefore share one raw Win64 word signature
 /// without casting between incompatible function-pointer types.
-pub type ID3D12DeviceSlot78Fn = unsafe extern "win64" fn(
-    *mut c_void,
-    usize,
-    usize,
-    usize,
-    usize,
-    usize,
-    usize,
-    usize,
-    usize,
-) -> HRESULT;
+pub type ID3D12DeviceSlot78Fn = nyxia_guest_fn_ptr!(
+    unsafe extern "win64" fn(
+        *mut c_void,
+        usize,
+        usize,
+        usize,
+        usize,
+        usize,
+        usize,
+        usize,
+        usize,
+    ) -> HRESULT
+);
 
 /// ABI-widened slot-79 vtable entry covering both observed device origins.
 ///
@@ -265,8 +269,9 @@ pub type ID3D12DeviceSlot78Fn = unsafe extern "win64" fn(
 /// Xbox-origin devices call the observed console `ScheduleFrameEventX` layout:
 /// `rcx = this`, `edx = Event`, `r8d = DelayMicroseconds`, `r9 = hEvent` (opaque),
 /// `[rsp+0x28] = Flags`; returns `HRESULT`.
-pub type ID3D12DeviceSlot79Fn =
-    unsafe extern "win64" fn(*mut c_void, usize, usize, usize, usize) -> HRESULT;
+pub type ID3D12DeviceSlot79Fn = nyxia_guest_fn_ptr!(
+    unsafe extern "win64" fn(*mut c_void, usize, usize, usize, usize) -> HRESULT
+);
 
 /// ABI-widened slot-62 vtable entry covering both device origins.
 ///
@@ -276,8 +281,9 @@ pub type ID3D12DeviceSlot79Fn =
 /// Xbox-origin devices call observed console `CreateComputePipelineStateX`:
 /// `rcx = this`, `rdx = desc`, `r8d = extension_count`, `r9 = extensions`,
 /// `[rsp+0x28] = riid`, `[rsp+0x30] = pp_pipeline_state`; returns `HRESULT`.
-pub type ID3D12DeviceSlot62Fn =
-    unsafe extern "win64" fn(*mut c_void, usize, usize, usize, usize, usize) -> HRESULT;
+pub type ID3D12DeviceSlot62Fn = nyxia_guest_fn_ptr!(
+    unsafe extern "win64" fn(*mut c_void, usize, usize, usize, usize, usize) -> HRESULT
+);
 
 /// `ID3D12Device` Win64 COM vtable: the canonical 80-slot public `ID3D12Device11` prefix
 /// (slots 0..=79) followed by the nyxia-owned 64-slot Xbox discovery region (slots 80..=143).
@@ -286,305 +292,374 @@ pub struct ID3D12DeviceVtbl {
     /// `IUnknown` base (slots 0..=2).
     pub unknown: IUnknownVtbl,
     /// `ID3D12Object::GetPrivateData` (slot 3).
-    pub get_private_data:
-        unsafe extern "win64" fn(*mut c_void, *const GUID, *mut u32, *mut c_void) -> HRESULT,
+    pub get_private_data: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, *const GUID, *mut u32, *mut c_void) -> HRESULT
+    ),
     /// `ID3D12Object::SetPrivateData` (slot 4).
-    pub set_private_data:
-        unsafe extern "win64" fn(*mut c_void, *const GUID, u32, *const c_void) -> HRESULT,
+    pub set_private_data: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, *const GUID, u32, *const c_void) -> HRESULT
+    ),
     /// `ID3D12Object::SetPrivateDataInterface` (slot 5).
-    pub set_private_data_interface:
-        unsafe extern "win64" fn(*mut c_void, *const GUID, *const c_void) -> HRESULT,
+    pub set_private_data_interface: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, *const GUID, *const c_void) -> HRESULT
+    ),
     /// `ID3D12Object::SetName` (slot 6).
-    pub set_name: unsafe extern "win64" fn(*mut c_void, *const u16) -> HRESULT,
+    pub set_name: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, *const u16) -> HRESULT),
     /// `ID3D12Device::GetNodeCount` (slot 7).
-    pub get_node_count: unsafe extern "win64" fn(*mut c_void) -> u32,
+    pub get_node_count: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void) -> u32),
     /// `ID3D12Device::CreateCommandQueue` (slot 8).
-    pub create_command_queue: unsafe extern "win64" fn(
-        *mut c_void,
-        *const D3D12_COMMAND_QUEUE_DESC,
-        *const GUID,
-        *mut *mut c_void,
-    ) -> HRESULT,
+    pub create_command_queue: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            *mut c_void,
+            *const D3D12_COMMAND_QUEUE_DESC,
+            *const GUID,
+            *mut *mut c_void,
+        ) -> HRESULT
+    ),
     /// `ID3D12Device::CreateCommandAllocator` (slot 9).
-    pub create_command_allocator: unsafe extern "win64" fn(
-        *mut c_void,
-        D3D12_COMMAND_LIST_TYPE,
-        *const GUID,
-        *mut *mut c_void,
-    ) -> HRESULT,
+    pub create_command_allocator: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            *mut c_void,
+            D3D12_COMMAND_LIST_TYPE,
+            *const GUID,
+            *mut *mut c_void,
+        ) -> HRESULT
+    ),
     /// `ID3D12Device::CreateGraphicsPipelineState` (slot 10).
-    pub create_graphics_pipeline_state: unsafe extern "win64" fn(
-        *mut c_void,
-        *const D3D12_GRAPHICS_PIPELINE_STATE_DESC,
-        *const GUID,
-        *mut *mut c_void,
-    ) -> HRESULT,
+    pub create_graphics_pipeline_state: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            *mut c_void,
+            *const D3D12_GRAPHICS_PIPELINE_STATE_DESC,
+            *const GUID,
+            *mut *mut c_void,
+        ) -> HRESULT
+    ),
     /// `ID3D12Device::CreateComputePipelineState` (slot 11).
-    pub create_compute_pipeline_state: unsafe extern "win64" fn(
-        *mut c_void,
-        *const D3D12_COMPUTE_PIPELINE_STATE_DESC,
-        *const GUID,
-        *mut *mut c_void,
-    ) -> HRESULT,
+    pub create_compute_pipeline_state: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            *mut c_void,
+            *const D3D12_COMPUTE_PIPELINE_STATE_DESC,
+            *const GUID,
+            *mut *mut c_void,
+        ) -> HRESULT
+    ),
     /// `ID3D12Device::CreateCommandList` (slot 12).
-    pub create_command_list: unsafe extern "win64" fn(
-        *mut c_void,
-        u32,
-        D3D12_COMMAND_LIST_TYPE,
-        *mut c_void,
-        *mut c_void,
-        *const GUID,
-        *mut *mut c_void,
-    ) -> HRESULT,
+    pub create_command_list: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            *mut c_void,
+            u32,
+            D3D12_COMMAND_LIST_TYPE,
+            *mut c_void,
+            *mut c_void,
+            *const GUID,
+            *mut *mut c_void,
+        ) -> HRESULT
+    ),
     /// `ID3D12Device::CheckFeatureSupport` (slot 13).
-    pub check_feature_support:
-        unsafe extern "win64" fn(*mut c_void, D3D12_FEATURE, *mut c_void, u32) -> HRESULT,
+    pub check_feature_support: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, D3D12_FEATURE, *mut c_void, u32) -> HRESULT
+    ),
     /// `ID3D12Device::CreateDescriptorHeap` (slot 14).
-    pub create_descriptor_heap: unsafe extern "win64" fn(
-        *mut c_void,
-        *const D3D12_DESCRIPTOR_HEAP_DESC,
-        *const GUID,
-        *mut *mut c_void,
-    ) -> HRESULT,
+    pub create_descriptor_heap: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            *mut c_void,
+            *const D3D12_DESCRIPTOR_HEAP_DESC,
+            *const GUID,
+            *mut *mut c_void,
+        ) -> HRESULT
+    ),
     /// `ID3D12Device::GetDescriptorHandleIncrementSize` (slot 15).
-    pub get_descriptor_handle_increment_size:
-        unsafe extern "win64" fn(*mut c_void, D3D12_DESCRIPTOR_HEAP_TYPE) -> u32,
+    pub get_descriptor_handle_increment_size: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, D3D12_DESCRIPTOR_HEAP_TYPE) -> u32
+    ),
     /// `ID3D12Device::CreateRootSignature` (slot 16).
-    pub create_root_signature: unsafe extern "win64" fn(
-        *mut c_void,
-        u32,
-        *const c_void,
-        usize,
-        *const GUID,
-        *mut *mut c_void,
-    ) -> HRESULT,
+    pub create_root_signature: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            *mut c_void,
+            u32,
+            *const c_void,
+            usize,
+            *const GUID,
+            *mut *mut c_void,
+        ) -> HRESULT
+    ),
     /// `ID3D12Device::CreateConstantBufferView` (slot 17).
-    pub create_constant_buffer_view: unsafe extern "win64" fn(
-        *mut c_void,
-        *const D3D12_CONSTANT_BUFFER_VIEW_DESC,
-        D3D12_CPU_DESCRIPTOR_HANDLE,
+    pub create_constant_buffer_view: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            *mut c_void,
+            *const D3D12_CONSTANT_BUFFER_VIEW_DESC,
+            D3D12_CPU_DESCRIPTOR_HANDLE,
+        )
     ),
     /// `ID3D12Device::CreateShaderResourceView` (slot 18).
-    pub create_shader_resource_view: unsafe extern "win64" fn(
-        *mut c_void,
-        *mut c_void,
-        *const D3D12_SHADER_RESOURCE_VIEW_DESC,
-        D3D12_CPU_DESCRIPTOR_HANDLE,
+    pub create_shader_resource_view: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            *mut c_void,
+            *mut c_void,
+            *const D3D12_SHADER_RESOURCE_VIEW_DESC,
+            D3D12_CPU_DESCRIPTOR_HANDLE,
+        )
     ),
     /// `ID3D12Device::CreateUnorderedAccessView` (slot 19).
-    pub create_unordered_access_view: unsafe extern "win64" fn(
-        *mut c_void,
-        *mut c_void,
-        *mut c_void,
-        *const D3D12_UNORDERED_ACCESS_VIEW_DESC,
-        D3D12_CPU_DESCRIPTOR_HANDLE,
+    pub create_unordered_access_view: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            *mut c_void,
+            *mut c_void,
+            *mut c_void,
+            *const D3D12_UNORDERED_ACCESS_VIEW_DESC,
+            D3D12_CPU_DESCRIPTOR_HANDLE,
+        )
     ),
     /// `ID3D12Device::CreateRenderTargetView` (slot 20).
-    pub create_render_target_view: unsafe extern "win64" fn(
-        *mut c_void,
-        *mut c_void,
-        *const D3D12_RENDER_TARGET_VIEW_DESC,
-        D3D12_CPU_DESCRIPTOR_HANDLE,
+    pub create_render_target_view: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            *mut c_void,
+            *mut c_void,
+            *const D3D12_RENDER_TARGET_VIEW_DESC,
+            D3D12_CPU_DESCRIPTOR_HANDLE,
+        )
     ),
     /// `ID3D12Device::CreateDepthStencilView` (slot 21).
-    pub create_depth_stencil_view: unsafe extern "win64" fn(
-        *mut c_void,
-        *mut c_void,
-        *const D3D12_DEPTH_STENCIL_VIEW_DESC,
-        D3D12_CPU_DESCRIPTOR_HANDLE,
+    pub create_depth_stencil_view: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            *mut c_void,
+            *mut c_void,
+            *const D3D12_DEPTH_STENCIL_VIEW_DESC,
+            D3D12_CPU_DESCRIPTOR_HANDLE,
+        )
     ),
     /// `ID3D12Device::CreateSampler` (slot 22).
-    pub create_sampler: unsafe extern "win64" fn(
-        *mut c_void,
-        *const D3D12_SAMPLER_DESC,
-        D3D12_CPU_DESCRIPTOR_HANDLE,
+    pub create_sampler: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            *mut c_void,
+            *const D3D12_SAMPLER_DESC,
+            D3D12_CPU_DESCRIPTOR_HANDLE,
+        )
     ),
     /// `ID3D12Device::CopyDescriptors` (slot 23, immediate CPU-timeline copy).
-    pub copy_descriptors: unsafe extern "win64" fn(
-        *mut c_void,
-        u32,
-        *const c_void,
-        *const u32,
-        u32,
-        *const c_void,
-        *const u32,
-        u32,
+    pub copy_descriptors: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            *mut c_void,
+            u32,
+            *const c_void,
+            *const u32,
+            u32,
+            *const c_void,
+            *const u32,
+            u32,
+        )
     ),
     /// `ID3D12Device::CopyDescriptorsSimple` (slot 24, immediate CPU-timeline copy).
-    pub copy_descriptors_simple: unsafe extern "win64" fn(
-        *mut c_void,
-        u32,
-        D3D12_CPU_DESCRIPTOR_HANDLE,
-        D3D12_CPU_DESCRIPTOR_HANDLE,
-        u32,
+    pub copy_descriptors_simple: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            *mut c_void,
+            u32,
+            D3D12_CPU_DESCRIPTOR_HANDLE,
+            D3D12_CPU_DESCRIPTOR_HANDLE,
+            u32,
+        )
     ),
     /// `ID3D12Device::GetResourceAllocationInfo` (slot 25, dual-convention sret: `arg1` is either
     /// the registered device `this` with `result` in `arg2`, or the guest result buffer with
     /// `this` in `arg2`).
-    pub get_resource_allocation_info:
+    pub get_resource_allocation_info: nyxia_guest_fn_ptr!(
         unsafe extern "win64" fn(
             *mut c_void,
             *mut c_void,
             u32,
             u32,
             *const D3D12_RESOURCE_DESC,
-        ) -> *mut D3D12_RESOURCE_ALLOCATION_INFO,
+        ) -> *mut D3D12_RESOURCE_ALLOCATION_INFO
+    ),
     /// `ID3D12Device::GetCustomHeapProperties` (slot 26, dual-convention sret: `arg1` is either
     /// the registered device `this` with `result` in `arg2`, or the guest result buffer with
     /// `this` in `arg2`).
-    pub get_custom_heap_properties: unsafe extern "win64" fn(
-        *mut c_void,
-        *mut c_void,
-        u32,
-        D3D12_HEAP_TYPE,
-    ) -> *mut D3D12_HEAP_PROPERTIES,
+    pub get_custom_heap_properties: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            *mut c_void,
+            *mut c_void,
+            u32,
+            D3D12_HEAP_TYPE,
+        ) -> *mut D3D12_HEAP_PROPERTIES
+    ),
     /// `ID3D12Device::CreateCommittedResource` (slot 27).
-    pub create_committed_resource: unsafe extern "win64" fn(
-        *mut c_void,
-        *const D3D12_HEAP_PROPERTIES,
-        D3D12_HEAP_FLAGS,
-        *const D3D12_RESOURCE_DESC,
-        D3D12_RESOURCE_STATES,
-        *const c_void,
-        *const GUID,
-        *mut *mut c_void,
-    ) -> HRESULT,
+    pub create_committed_resource: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            *mut c_void,
+            *const D3D12_HEAP_PROPERTIES,
+            D3D12_HEAP_FLAGS,
+            *const D3D12_RESOURCE_DESC,
+            D3D12_RESOURCE_STATES,
+            *const c_void,
+            *const GUID,
+            *mut *mut c_void,
+        ) -> HRESULT
+    ),
     /// `ID3D12Device::CreateHeap` (slot 28).
-    pub create_heap: unsafe extern "win64" fn(
-        *mut c_void,
-        *const D3D12_HEAP_DESC,
-        *const GUID,
-        *mut *mut c_void,
-    ) -> HRESULT,
+    pub create_heap: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            *mut c_void,
+            *const D3D12_HEAP_DESC,
+            *const GUID,
+            *mut *mut c_void,
+        ) -> HRESULT
+    ),
     /// `ID3D12Device::CreatePlacedResource` (slot 29).
-    pub create_placed_resource: unsafe extern "win64" fn(
-        *mut c_void,
-        *mut c_void,
-        u64,
-        *const D3D12_RESOURCE_DESC,
-        D3D12_RESOURCE_STATES,
-        *const c_void,
-        *const GUID,
-        *mut *mut c_void,
-    ) -> HRESULT,
+    pub create_placed_resource: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            *mut c_void,
+            *mut c_void,
+            u64,
+            *const D3D12_RESOURCE_DESC,
+            D3D12_RESOURCE_STATES,
+            *const c_void,
+            *const GUID,
+            *mut *mut c_void,
+        ) -> HRESULT
+    ),
     /// `ID3D12Device::CreateReservedResource` (slot 30, `E_NOTIMPL` stub).
     pub create_reserved_resource:
-        unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> HRESULT,
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> HRESULT),
     /// `ID3D12Device::CreateSharedHandle` (slot 31, `E_NOTIMPL` stub).
-    pub create_shared_handle: unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> HRESULT,
+    pub create_shared_handle:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> HRESULT),
     /// `ID3D12Device::OpenSharedHandle` (slot 32, `E_NOTIMPL` stub).
-    pub open_shared_handle: unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> HRESULT,
+    pub open_shared_handle:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> HRESULT),
     /// `ID3D12Device::OpenSharedHandleByName` (slot 33, `E_NOTIMPL` stub).
     pub open_shared_handle_by_name:
-        unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> HRESULT,
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> HRESULT),
     /// `ID3D12Device::MakeResident` (slot 34).
-    pub make_resident: unsafe extern "win64" fn(*mut c_void, u32, *const *mut c_void) -> HRESULT,
+    pub make_resident: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, u32, *const *mut c_void) -> HRESULT
+    ),
     /// `ID3D12Device::Evict` (slot 35).
-    pub evict: unsafe extern "win64" fn(*mut c_void, u32, *const *mut c_void) -> HRESULT,
+    pub evict: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, u32, *const *mut c_void) -> HRESULT
+    ),
     /// `ID3D12Device::CreateFence` (slot 36).
-    pub create_fence: unsafe extern "win64" fn(
-        *mut c_void,
-        u64,
-        D3D12_FENCE_FLAGS,
-        *const GUID,
-        *mut *mut c_void,
-    ) -> HRESULT,
+    pub create_fence: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            *mut c_void,
+            u64,
+            D3D12_FENCE_FLAGS,
+            *const GUID,
+            *mut *mut c_void,
+        ) -> HRESULT
+    ),
     /// `ID3D12Device::GetDeviceRemovedReason` (slot 37).
-    pub get_device_removed_reason: unsafe extern "win64" fn(*mut c_void) -> HRESULT,
+    pub get_device_removed_reason:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void) -> HRESULT),
     /// `ID3D12Device::GetCopyableFootprints` (slot 38).
-    pub get_copyable_footprints: unsafe extern "win64" fn(
-        *mut c_void,
-        *const D3D12_RESOURCE_DESC,
-        u32,
-        u32,
-        u64,
-        *mut D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
-        *mut u32,
-        *mut u64,
-        *mut u64,
+    pub get_copyable_footprints: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            *mut c_void,
+            *const D3D12_RESOURCE_DESC,
+            u32,
+            u32,
+            u64,
+            *mut D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+            *mut u32,
+            *mut u64,
+            *mut u64,
+        )
     ),
     /// `ID3D12Device::CreateQueryHeap` (slot 39).
-    pub create_query_heap: unsafe extern "win64" fn(
-        *mut c_void,
-        *const D3D12_QUERY_HEAP_DESC,
-        *const GUID,
-        *mut *mut c_void,
-    ) -> HRESULT,
+    pub create_query_heap: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            *mut c_void,
+            *const D3D12_QUERY_HEAP_DESC,
+            *const GUID,
+            *mut *mut c_void,
+        ) -> HRESULT
+    ),
     /// `ID3D12Device::SetStablePowerState` (slot 40, `E_NOTIMPL` stub).
     pub set_stable_power_state:
-        unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> HRESULT,
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> HRESULT),
     /// `ID3D12Device::CreateCommandSignature` (slot 41).
-    pub create_command_signature: unsafe extern "win64" fn(
-        *mut c_void,
-        *const D3D12_COMMAND_SIGNATURE_DESC,
-        *mut c_void,
-        *const GUID,
-        *mut *mut c_void,
-    ) -> HRESULT,
+    pub create_command_signature: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            *mut c_void,
+            *const D3D12_COMMAND_SIGNATURE_DESC,
+            *mut c_void,
+            *const GUID,
+            *mut *mut c_void,
+        ) -> HRESULT
+    ),
     /// `ID3D12Device::GetResourceTiling` (slot 42, void no-op).
-    pub get_resource_tiling: unsafe extern "win64" fn(
-        *mut c_void,
-        *mut c_void,
-        *mut u32,
-        *mut c_void,
-        *mut c_void,
-        *mut u32,
-        u32,
-        *mut c_void,
+    pub get_resource_tiling: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            *mut c_void,
+            *mut c_void,
+            *mut u32,
+            *mut c_void,
+            *mut c_void,
+            *mut u32,
+            u32,
+            *mut c_void,
+        )
     ),
     /// `ID3D12Device::GetAdapterLuid` (slot 43, Windows `LUID *` return branch).
-    pub get_adapter_luid: unsafe extern "win64" fn(*mut c_void, *mut LUID) -> *mut LUID,
+    pub get_adapter_luid:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, *mut LUID) -> *mut LUID),
     /// `ID3D12Device1::CreatePipelineLibrary` (slot 44, `E_NOTIMPL` stub).
     pub create_pipeline_library:
-        unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> HRESULT,
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> HRESULT),
     /// `ID3D12Device1::SetEventOnMultipleFenceCompletion` (slot 45, `E_NOTIMPL` stub).
     pub set_event_on_multiple_fence_completion:
-        unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> HRESULT,
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> HRESULT),
     /// `ID3D12Device1::SetResidencyPriority` (slot 46, `E_NOTIMPL` stub).
     pub set_residency_priority:
-        unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> HRESULT,
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> HRESULT),
     /// `ID3D12Device2::CreatePipelineState` (slot 47).
-    pub create_pipeline_state: unsafe extern "win64" fn(
-        *mut c_void,
-        *const D3D12_PIPELINE_STATE_STREAM_DESC,
-        *const GUID,
-        *mut *mut c_void,
-    ) -> HRESULT,
+    pub create_pipeline_state: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            *mut c_void,
+            *const D3D12_PIPELINE_STATE_STREAM_DESC,
+            *const GUID,
+            *mut *mut c_void,
+        ) -> HRESULT
+    ),
     /// `ID3D12Device3::OpenExistingHeapFromAddress` (slot 48).
-    pub open_existing_heap_from_address: unsafe extern "win64" fn(
-        *mut c_void,
-        *const c_void,
-        *const GUID,
-        *mut *mut c_void,
-    ) -> HRESULT,
+    pub open_existing_heap_from_address: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            *mut c_void,
+            *const c_void,
+            *const GUID,
+            *mut *mut c_void,
+        ) -> HRESULT
+    ),
     /// `ID3D12Device3::OpenExistingHeapFromFileMapping` (slot 49, `E_NOTIMPL` stub).
     pub open_existing_heap_from_file_mapping:
-        unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> HRESULT,
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> HRESULT),
     /// `ID3D12Device3::EnqueueMakeResident` (slot 50, `E_NOTIMPL` stub).
     pub enqueue_make_resident:
-        unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> HRESULT,
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> HRESULT),
     /// `ID3D12Device4::CreateCommandList1` (slot 51, `E_NOTIMPL` stub).
-    pub create_command_list1: unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> HRESULT,
+    pub create_command_list1:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> HRESULT),
     /// `ID3D12Device4::CreateProtectedResourceSession` (slot 52, `E_NOTIMPL` stub).
     pub create_protected_resource_session:
-        unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> HRESULT,
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> HRESULT),
     /// `ID3D12Device4::CreateCommittedResource1` (slot 53, `E_NOTIMPL` stub).
     pub create_committed_resource1:
-        unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> HRESULT,
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> HRESULT),
     /// `ID3D12Device4::CreateHeap1` (slot 54).
-    pub create_heap1: unsafe extern "win64" fn(
-        *mut c_void,
-        *const D3D12_HEAP_DESC,
-        *mut c_void,
-        *const GUID,
-        *mut *mut c_void,
-    ) -> HRESULT,
+    pub create_heap1: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            *mut c_void,
+            *const D3D12_HEAP_DESC,
+            *mut c_void,
+            *const GUID,
+            *mut *mut c_void,
+        ) -> HRESULT
+    ),
     /// `ID3D12Device4::CreateReservedResource1` (slot 55, `E_NOTIMPL` stub).
     pub create_reserved_resource1:
-        unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> HRESULT,
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> HRESULT),
     /// `ID3D12Device4::GetResourceAllocationInfo1` (slot 56, dual-convention sret sentinel
     /// `{u64::MAX, 0}`).
-    pub get_resource_allocation_info1:
+    pub get_resource_allocation_info1: nyxia_guest_fn_ptr!(
         unsafe extern "win64" fn(
             *mut c_void,
             *mut c_void,
@@ -592,41 +667,44 @@ pub struct ID3D12DeviceVtbl {
             u32,
             *const D3D12_RESOURCE_DESC,
             *mut c_void,
-        ) -> *mut D3D12_RESOURCE_ALLOCATION_INFO,
+        ) -> *mut D3D12_RESOURCE_ALLOCATION_INFO
+    ),
     /// `ID3D12Device5::CreateLifetimeTracker` (slot 57, `E_NOTIMPL` stub).
     pub create_lifetime_tracker:
-        unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> HRESULT,
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> HRESULT),
     /// `ID3D12Device5::RemoveDevice` (slot 58, void no-op).
-    pub remove_device: unsafe extern "win64" fn(*mut c_void),
+    pub remove_device: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void)),
     /// `ID3D12Device5::EnumerateMetaCommands` (slot 59, `E_NOTIMPL` stub).
     pub enumerate_meta_commands:
-        unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> HRESULT,
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> HRESULT),
     /// `ID3D12Device5::EnumerateMetaCommandParameters` (slot 60, `E_NOTIMPL` stub).
     pub enumerate_meta_command_parameters:
-        unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> HRESULT,
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> HRESULT),
     /// Slot 61: Windows-origin `ID3D12Device5::CreateMetaCommand` (`E_NOTIMPL` stub) /
     /// Xbox-origin observed console `CreateSamplerX`.
-    pub create_meta_command: unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> HRESULT,
+    pub create_meta_command:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> HRESULT),
     /// Slot 62: Windows-origin `ID3D12Device5::CreateStateObject` (`E_NOTIMPL` stub) /
     /// Xbox-origin observed console `CreateComputePipelineStateX` (ABI-widened word signature).
     pub create_state_object: ID3D12DeviceSlot62Fn,
     /// `ID3D12Device5::GetRaytracingAccelerationStructurePrebuildInfo` (slot 63, void no-op).
     pub get_raytracing_acceleration_structure_prebuild_info:
-        unsafe extern "win64" fn(*mut c_void, *const c_void, *mut c_void),
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, *const c_void, *mut c_void)),
     /// `ID3D12Device5::CheckDriverMatchingIdentifier` (slot 64, returns `1` unsupported).
     pub check_driver_matching_identifier:
-        unsafe extern "win64" fn(*mut c_void, u32, *const c_void) -> i32,
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, u32, *const c_void) -> i32),
     /// `ID3D12Device6::SetBackgroundProcessingMode` (slot 65, `E_NOTIMPL` stub).
     pub set_background_processing_mode:
-        unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> HRESULT,
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> HRESULT),
     /// `ID3D12Device7::AddToStateObject` (slot 66, `E_NOTIMPL` stub).
-    pub add_to_state_object: unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> HRESULT,
+    pub add_to_state_object:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> HRESULT),
     /// `ID3D12Device7::CreateProtectedResourceSession1` (slot 67, `E_NOTIMPL` stub).
     pub create_protected_resource_session1:
-        unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> HRESULT,
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> HRESULT),
     /// `ID3D12Device8::GetResourceAllocationInfo2` (slot 68, dual-convention sret sentinel
     /// `{u64::MAX, 0}`).
-    pub get_resource_allocation_info2:
+    pub get_resource_allocation_info2: nyxia_guest_fn_ptr!(
         unsafe extern "win64" fn(
             *mut c_void,
             *mut c_void,
@@ -634,85 +712,99 @@ pub struct ID3D12DeviceVtbl {
             u32,
             *const c_void,
             *mut c_void,
-        ) -> *mut D3D12_RESOURCE_ALLOCATION_INFO,
+        ) -> *mut D3D12_RESOURCE_ALLOCATION_INFO
+    ),
     /// `ID3D12Device8::CreateCommittedResource2` (slot 69).
-    pub create_committed_resource2: unsafe extern "win64" fn(
-        *mut c_void,
-        *const D3D12_HEAP_PROPERTIES,
-        D3D12_HEAP_FLAGS,
-        *const D3D12_RESOURCE_DESC1,
-        D3D12_RESOURCE_STATES,
-        *const c_void,
-        *mut c_void,
-        *const GUID,
-        *mut *mut c_void,
-    ) -> HRESULT,
+    pub create_committed_resource2: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            *mut c_void,
+            *const D3D12_HEAP_PROPERTIES,
+            D3D12_HEAP_FLAGS,
+            *const D3D12_RESOURCE_DESC1,
+            D3D12_RESOURCE_STATES,
+            *const c_void,
+            *mut c_void,
+            *const GUID,
+            *mut *mut c_void,
+        ) -> HRESULT
+    ),
     /// `ID3D12Device8::CreatePlacedResource1` (slot 70).
-    pub create_placed_resource1: unsafe extern "win64" fn(
-        *mut c_void,
-        *mut c_void,
-        u64,
-        *const D3D12_RESOURCE_DESC1,
-        D3D12_RESOURCE_STATES,
-        *const c_void,
-        *const GUID,
-        *mut *mut c_void,
-    ) -> HRESULT,
+    pub create_placed_resource1: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            *mut c_void,
+            *mut c_void,
+            u64,
+            *const D3D12_RESOURCE_DESC1,
+            D3D12_RESOURCE_STATES,
+            *const c_void,
+            *const GUID,
+            *mut *mut c_void,
+        ) -> HRESULT
+    ),
     /// `ID3D12Device8::CreateSamplerFeedbackUnorderedAccessView` (slot 71, void no-op).
-    pub create_sampler_feedback_unordered_access_view: unsafe extern "win64" fn(
-        *mut c_void,
-        *mut c_void,
-        *mut c_void,
-        D3D12_CPU_DESCRIPTOR_HANDLE,
+    pub create_sampler_feedback_unordered_access_view: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            *mut c_void,
+            *mut c_void,
+            *mut c_void,
+            D3D12_CPU_DESCRIPTOR_HANDLE,
+        )
     ),
     /// `ID3D12Device8::GetCopyableFootprints1` (slot 72, void no-op).
-    pub get_copyable_footprints1: unsafe extern "win64" fn(
-        *mut c_void,
-        *const c_void,
-        u32,
-        u32,
-        u64,
-        *mut c_void,
-        *mut u32,
-        *mut u64,
-        *mut u64,
+    pub get_copyable_footprints1: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            *mut c_void,
+            *const c_void,
+            u32,
+            u32,
+            u64,
+            *mut c_void,
+            *mut u32,
+            *mut u64,
+            *mut u64,
+        )
     ),
     /// `ID3D12Device9::CreateShaderCacheSession` (slot 73, Windows origin) /
     /// observed console command-list extension (slot 73, Xbox origin).
     pub create_shader_cache_session: ID3D12DeviceSlot73Fn,
     /// Slot 74: Windows-origin `ID3D12Device9::ShaderCacheControl` (`E_NOTIMPL` stub) /
     /// Xbox-origin virtual memory GPU page mapping extension.
-    pub shader_cache_control: unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> HRESULT,
+    pub shader_cache_control:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> HRESULT),
     /// `ID3D12Device9::CreateCommandQueue1` (slot 75, `E_NOTIMPL` stub).
     pub create_command_queue1:
-        unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> HRESULT,
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> HRESULT),
     /// `ID3D12Device10::CreateCommittedResource3` (slot 76).
-    pub create_committed_resource3: unsafe extern "win64" fn(
-        *mut c_void,
-        *const D3D12_HEAP_PROPERTIES,
-        D3D12_HEAP_FLAGS,
-        *const D3D12_RESOURCE_DESC1,
-        D3D12_BARRIER_LAYOUT,
-        *const c_void,
-        *mut c_void,
-        u32,
-        *const DXGI_FORMAT,
-        *const GUID,
-        *mut *mut c_void,
-    ) -> HRESULT,
+    pub create_committed_resource3: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            *mut c_void,
+            *const D3D12_HEAP_PROPERTIES,
+            D3D12_HEAP_FLAGS,
+            *const D3D12_RESOURCE_DESC1,
+            D3D12_BARRIER_LAYOUT,
+            *const c_void,
+            *mut c_void,
+            u32,
+            *const DXGI_FORMAT,
+            *const GUID,
+            *mut *mut c_void,
+        ) -> HRESULT
+    ),
     /// `ID3D12Device10::CreatePlacedResource2` (slot 77).
-    pub create_placed_resource2: unsafe extern "win64" fn(
-        *mut c_void,
-        *mut c_void,
-        u64,
-        *const D3D12_RESOURCE_DESC1,
-        D3D12_BARRIER_LAYOUT,
-        *const c_void,
-        u32,
-        *const DXGI_FORMAT,
-        *const GUID,
-        *mut *mut c_void,
-    ) -> HRESULT,
+    pub create_placed_resource2: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            *mut c_void,
+            *mut c_void,
+            u64,
+            *const D3D12_RESOURCE_DESC1,
+            D3D12_BARRIER_LAYOUT,
+            *const c_void,
+            u32,
+            *const DXGI_FORMAT,
+            *const GUID,
+            *mut *mut c_void,
+        ) -> HRESULT
+    ),
     /// Slot 78: Windows-origin `ID3D12Device10::CreateReservedResource2` /
     /// Xbox-origin observed console `SetFrameIntervalX` (ABI-widened word signature).
     pub create_reserved_resource2: ID3D12DeviceSlot78Fn,
@@ -1133,6 +1225,7 @@ pub fn is_active_device(this: *const c_void) -> bool {
     device_registry::is_active_device(this)
 }
 
+nyxia_guest_fn! {
 /// `extern "win64"` ABI helper for `D3D12CreateDevice`-style HLE dispatch.
 ///
 /// # Safety
@@ -1164,15 +1257,19 @@ pub unsafe extern "win64" fn d3d12_create_device(
     unsafe { *pp_device = dev.into_raw() as *mut c_void };
     S_OK
 }
+}
 
 /// Number of adapter nodes exposed by the synthetic device (`GetNodeCount`).
 const DEVICE_NODE_COUNT: u32 = 1;
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn dev_get_node_count(this: *mut c_void) -> u32 {
     trace_device_slot(7, "GetNodeCount", this);
     DEVICE_NODE_COUNT
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn dev_create_command_queue(
     this: *mut c_void,
     desc: *const D3D12_COMMAND_QUEUE_DESC,
@@ -1201,7 +1298,9 @@ unsafe extern "win64" fn dev_create_command_queue(
     );
     return_com_interface(q, riid, pp_command_queue)
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn dev_create_command_allocator(
     this: *mut c_void,
     ty: D3D12_COMMAND_LIST_TYPE,
@@ -1221,7 +1320,9 @@ unsafe extern "win64" fn dev_create_command_allocator(
     let alloc = new_command_allocator_for_origin(ty, dev.state.device_origin);
     return_com_interface(alloc, riid, pp_allocator)
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn dev_create_command_list(
     this: *mut c_void,
     _node_mask: u32,
@@ -1261,6 +1362,7 @@ unsafe extern "win64" fn dev_create_command_list(
         return E_FAIL;
     };
     return_com_interface(cl, riid, pp_command_list)
+}
 }
 
 fn format_support_for_dxgi(format: DXGI_FORMAT) -> (u32, u32) {
@@ -1362,6 +1464,7 @@ fn format_support_for_dxgi(format: DXGI_FORMAT) -> (u32, u32) {
     }
 }
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn dev_check_feature_support(
     this: *mut c_void,
     feature: D3D12_FEATURE,
@@ -1615,6 +1718,7 @@ unsafe extern "win64" fn dev_check_feature_support(
         }
         _ => E_INVALIDARG,
     }
+}
 }
 
 const DESCRIPTOR_HEAP_BACKING_NONE: &str = "none";
@@ -1872,6 +1976,7 @@ where
     (hr, backing_label)
 }
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn dev_create_descriptor_heap(
     this: *mut c_void,
     desc: *const D3D12_DESCRIPTOR_HEAP_DESC,
@@ -1886,7 +1991,9 @@ unsafe extern "win64" fn dev_create_descriptor_heap(
     trace_create_descriptor_heap(this, desc_copy, pp_heap.is_null(), riid_copy, backing, hr);
     hr
 }
+}
 
+nyxia_guest_fn! {
 /// `ID3D12Device::GetDescriptorHandleIncrementSize` (slot 15): uniform `32` bytes per slot.
 ///
 /// Public docs leave the increment implementation/device specific (it includes padding), but
@@ -1900,7 +2007,9 @@ unsafe extern "win64" fn dev_get_descriptor_handle_increment_size(
     trace_device_slot(15, "GetDescriptorHandleIncrementSize", this);
     DESCRIPTOR_HANDLE_INCREMENT as u32
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn dev_create_root_signature(
     this: *mut c_void,
     _node_mask: u32,
@@ -1957,6 +2066,7 @@ unsafe extern "win64" fn dev_create_root_signature(
         );
     }
     hr
+}
 }
 
 /// Validate the shared compute-PSO descriptor fields for slots 11 and Xbox slot 62.
@@ -2161,6 +2271,7 @@ unsafe fn create_compute_pipeline_state_object_with_budget(
     Ok(new_compute_pipeline(Arc::clone(&dev.state.host), id))
 }
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn dev_create_compute_pipeline_state(
     this: *mut c_void,
     desc: *const D3D12_COMPUTE_PIPELINE_STATE_DESC,
@@ -2191,6 +2302,7 @@ unsafe extern "win64" fn dev_create_compute_pipeline_state(
         Err(hr) => return hr,
     };
     return_com_interface(pso, riid, pp_pipeline_state)
+}
 }
 
 /// Build the paired Vertex/Pixel diagnostic events emitted when graphics PSO descriptor
@@ -2619,6 +2731,7 @@ unsafe fn create_graphics_pipeline_state_object_with_budget(
     Ok(new_graphics_pipeline(Arc::clone(&dev.state.host), template))
 }
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn dev_create_graphics_pipeline_state(
     this: *mut c_void,
     desc: *const D3D12_GRAPHICS_PIPELINE_STATE_DESC,
@@ -2645,6 +2758,7 @@ unsafe extern "win64" fn dev_create_graphics_pipeline_state(
         Err(hr) => return hr,
     };
     return_com_interface(pso, riid, pp_pipeline_state)
+}
 }
 
 const STREAM_ALIGN: usize = align_of::<*mut c_void>();
@@ -3101,6 +3215,7 @@ unsafe fn create_pipeline_state_inner(
     return_com_interface(pso, riid_ptr, pp_pipeline_state)
 }
 
+nyxia_guest_fn! {
 /// `ID3D12Device2::CreatePipelineState` (slot 47).
 pub(crate) unsafe extern "win64" fn dev_create_pipeline_state(
     this: *mut c_void,
@@ -3126,7 +3241,9 @@ pub(crate) unsafe extern "win64" fn dev_create_pipeline_state(
     );
     hr
 }
+}
 
+nyxia_guest_fn! {
 /// Xbox-origin device discovery slot 86 (`CreatePipelineState` stream handler).
 ///
 /// Shares the widened [`crate::xbox_device::XboxDeviceExtensionFn`] signature; only the first
@@ -3179,6 +3296,7 @@ pub(crate) unsafe extern "win64" fn dev_xbox_create_pipeline_state(
         hr,
     );
     hr
+}
 }
 
 fn resolve_descriptor_destination(
@@ -3376,6 +3494,7 @@ fn resolve_or_auto_import_xbox_host_address(
         .ok_or("import_failed")
 }
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn dev_create_constant_buffer_view(
     this: *mut c_void,
     desc: *const D3D12_CONSTANT_BUFFER_VIEW_DESC,
@@ -3425,7 +3544,9 @@ unsafe extern "win64" fn dev_create_constant_buffer_view(
     let view = Descriptor::Buffer(BufferView::raw(address, size));
     let _ = write_shader_descriptor(&*dev.state.host, &resolved.entry, resolved.slot, view);
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn dev_create_shader_resource_view(
     this: *mut c_void,
     resource: *mut c_void,
@@ -3541,7 +3662,9 @@ unsafe extern "win64" fn dev_create_shader_resource_view(
         }
     }
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn dev_create_unordered_access_view(
     this: *mut c_void,
     resource: *mut c_void,
@@ -3710,6 +3833,7 @@ unsafe extern "win64" fn dev_create_unordered_access_view(
         }
     }
 }
+}
 
 /// Return a static privacy-safe name for a Gantry [`Format`].
 const fn format_name(fmt: Format) -> &'static str {
@@ -3781,6 +3905,7 @@ const fn format_name(fmt: Format) -> &'static str {
     }
 }
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn dev_create_render_target_view(
     this: *mut c_void,
     resource: *mut c_void,
@@ -3872,7 +3997,9 @@ unsafe extern "win64" fn dev_create_render_target_view(
     }
     trace_rtv_dsv_create("RTV", "ok", tex_fmt, view_fmt_name, dim, base_mip);
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn dev_create_depth_stencil_view(
     this: *mut c_void,
     resource: *mut c_void,
@@ -3962,7 +4089,9 @@ unsafe extern "win64" fn dev_create_depth_stencil_view(
     }
     trace_rtv_dsv_create("DSV", "ok", tex_fmt, view_fmt_name, dim, base_mip);
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn dev_create_sampler(
     this: *mut c_void,
     desc: *const D3D12_SAMPLER_DESC,
@@ -3989,6 +4118,7 @@ unsafe extern "win64" fn dev_create_sampler(
         resolved.slot,
         Descriptor::Sampler(sampler),
     );
+}
 }
 
 fn write_shader_descriptor(
@@ -4456,6 +4586,7 @@ fn copy_descriptor_ranges(
     }
 }
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn dev_copy_descriptors(
     this: *mut c_void,
     num_dest_ranges: u32,
@@ -4513,7 +4644,9 @@ unsafe extern "win64" fn dev_copy_descriptors(
     }
     copy_descriptor_ranges(dev, heaps_type, &dest_ranges, &src_ranges, dest_total);
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn dev_copy_descriptors_simple(
     this: *mut c_void,
     num_descriptors: u32,
@@ -4559,12 +4692,14 @@ unsafe extern "win64" fn dev_copy_descriptors_simple(
         u64::from(num_descriptors),
     );
 }
+}
 
 struct CreateSampler2Trace {
     desc: Option<D3D12_SAMPLER_DESC2>,
     status: &'static str,
 }
 
+nyxia_guest_fn! {
 /// `ID3D12Device11::CreateSampler2` (slot 79, Windows-origin public ABI).
 ///
 /// ABI-widened wrapper: on Windows-origin devices `rdx` is `pDesc` and `r8` is the 8-byte
@@ -4586,6 +4721,7 @@ unsafe extern "win64" fn dev_create_sampler2(
     unsafe { sampler2_inner(this, a1 as *const D3D12_SAMPLER_DESC2, dest, &mut trace) };
     trace_create_sampler2(this, trace.desc, dest, trace.status);
     S_OK
+}
 }
 
 /// Checked `CreateSampler2` core: validates the destination sampler-heap handle before reading
@@ -5231,6 +5367,7 @@ fn validate_reserved_resource_shape(rd: &D3D12_RESOURCE_DESC) -> Result<(), HRES
     }
 }
 
+nyxia_guest_fn! {
 /// `ID3D12Device10::CreateReservedResource2` (slot 78, Windows-origin public ABI).
 ///
 /// ABI-widened wrapper: on Windows-origin devices `rdx = pDesc`, `r8d = InitialLayout`,
@@ -5288,6 +5425,7 @@ unsafe extern "win64" fn dev_create_reserved_resource2(
         hr,
     );
     hr
+}
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5407,6 +5545,7 @@ unsafe fn create_reserved_resource2_inner(
     return_com_interface(res, riid_ptr, ppv_resource)
 }
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn dev_create_committed_resource(
     this: *mut c_void,
     heap_properties: *const D3D12_HEAP_PROPERTIES,
@@ -5511,7 +5650,9 @@ unsafe extern "win64" fn dev_create_committed_resource(
     }
     hr
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn dev_create_fence(
     this: *mut c_void,
     initial_value: u64,
@@ -5541,7 +5682,9 @@ unsafe extern "win64" fn dev_create_fence(
     );
     return_com_interface(fence, riid, pp_fence)
 }
+}
 
+nyxia_guest_fn! {
 /// `ID3D12Device::CreateQueryHeap` (slot 39).
 unsafe extern "win64" fn dev_create_query_heap(
     this: *mut c_void,
@@ -5584,7 +5727,9 @@ unsafe extern "win64" fn dev_create_query_heap(
     trace_create_query_heap(this, Some(desc), Some(iid), hr);
     hr
 }
+}
 
+nyxia_guest_fn! {
 /// `ID3D12Device::CreateCommandSignature` (slot 41).
 unsafe extern "win64" fn dev_create_command_signature(
     this: *mut c_void,
@@ -5695,7 +5840,9 @@ unsafe extern "win64" fn dev_create_command_signature(
     );
     hr
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn dev_create_heap(
     this: *mut c_void,
     desc: *const D3D12_HEAP_DESC,
@@ -5735,7 +5882,9 @@ unsafe extern "win64" fn dev_create_heap(
     let heap = new_memory_heap(Arc::clone(&dev.state.host), heap_id, hd, memory_class);
     return_com_interface(heap, riid, ppv_heap)
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn dev_create_placed_resource(
     this: *mut c_void,
     p_heap: *mut c_void,
@@ -5816,6 +5965,7 @@ unsafe extern "win64" fn dev_create_placed_resource(
     );
     return_com_interface(res, riid, ppv_resource)
 }
+}
 
 /// Initial state or enhanced-barrier layout supplied to public `ResourceDesc1` creation methods.
 enum InitialResourceSpec {
@@ -5843,6 +5993,7 @@ unsafe fn read_and_validate_desc1(
     Ok(desc1.prefix())
 }
 
+nyxia_guest_fn! {
 /// `ID3D12Device4::CreateHeap1` (slot 54).
 unsafe extern "win64" fn dev_create_heap1(
     this: *mut c_void,
@@ -5886,7 +6037,9 @@ unsafe extern "win64" fn dev_create_heap1(
     // SAFETY: Protected session is null and `ppv_heap` is non-null and aligned; delegate to slot 28.
     unsafe { dev_create_heap(this, p_desc, riid, ppv_heap) }
 }
+}
 
+nyxia_guest_fn! {
 /// `ID3D12Device8::CreateCommittedResource2` (slot 69).
 unsafe extern "win64" fn dev_create_committed_resource2(
     this: *mut c_void,
@@ -5917,7 +6070,9 @@ unsafe extern "win64" fn dev_create_committed_resource2(
         )
     }
 }
+}
 
+nyxia_guest_fn! {
 /// `ID3D12Device10::CreateCommittedResource3` (slot 76).
 unsafe extern "win64" fn dev_create_committed_resource3(
     this: *mut c_void,
@@ -5949,6 +6104,7 @@ unsafe extern "win64" fn dev_create_committed_resource3(
             ppv_resource,
         )
     }
+}
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6104,6 +6260,7 @@ unsafe fn create_committed_resource_public_inner(
     hr
 }
 
+nyxia_guest_fn! {
 /// `ID3D12Device8::CreatePlacedResource1` (slot 70).
 unsafe extern "win64" fn dev_create_placed_resource1(
     this: *mut c_void,
@@ -6132,7 +6289,9 @@ unsafe extern "win64" fn dev_create_placed_resource1(
         )
     }
 }
+}
 
+nyxia_guest_fn! {
 /// `ID3D12Device10::CreatePlacedResource2` (slot 77).
 unsafe extern "win64" fn dev_create_placed_resource2(
     this: *mut c_void,
@@ -6162,6 +6321,7 @@ unsafe extern "win64" fn dev_create_placed_resource2(
             ppv_resource,
         )
     }
+}
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6328,6 +6488,7 @@ struct OpenExistingHeapTrace {
     desc: Option<D3D12_HEAP_DESC>,
 }
 
+nyxia_guest_fn! {
 /// `ID3D12Device3::OpenExistingHeapFromAddress` (slot 48).
 ///
 /// Reads `riid` once into a local copy; `pAddress` is opaque and never dereferenced.
@@ -6361,6 +6522,7 @@ unsafe extern "win64" fn dev_open_existing_heap_from_address(
         hr,
     );
     hr
+}
 }
 
 unsafe fn open_existing_heap_inner(
@@ -6458,6 +6620,7 @@ struct CreateShaderCacheSessionTrace {
     riid: Option<GUID>,
 }
 
+nyxia_guest_fn! {
 /// `ID3D12Device9::CreateShaderCacheSession` (slot 73, Windows-origin public Windows ABI).
 ///
 /// The public Windows call supplies only the first four registers (`this`, `pDesc`, `riid`,
@@ -6489,12 +6652,14 @@ unsafe extern "win64" fn dev_create_shader_cache_session(
     trace_create_shader_cache_session(this, trace.desc, trace.riid, hr);
     hr
 }
+}
 
 struct XboxCreateCommandListTrace {
     ty: Option<D3D12_COMMAND_LIST_TYPE>,
     riid: Option<GUID>,
 }
 
+nyxia_guest_fn! {
 /// Console-origin `ID3D12Device` slot-73 command-list creation extension (`CreateCommandListX`).
 ///
 /// Observed live slot-73 Win64 layout: `rcx = this`, `rdx = console descriptor pointer whose
@@ -6528,6 +6693,7 @@ unsafe extern "win64" fn dev_xbox_create_command_list_x(
     };
     trace_xbox_create_command_list(this, trace.ty, trace.riid, hr);
     hr
+}
 }
 
 unsafe fn xbox_create_command_list_x_inner(
@@ -6650,6 +6816,7 @@ struct XboxCommandQueueTrace {
     riid: Option<GUID>,
 }
 
+nyxia_guest_fn! {
 /// Console-origin `ID3D12Device` slot-48 command-queue creation extension (`CreateCommandQueueX`).
 ///
 /// The live console descriptor maps directly to the public [`D3D12_COMMAND_QUEUE_DESC`] fields
@@ -6670,6 +6837,7 @@ unsafe extern "win64" fn dev_xbox_create_command_queue_x(
         unsafe { xbox_create_command_queue_x_inner(this, desc_ptr, riid, ppv_queue, &mut trace) };
     trace_xbox_create_command_queue(this, trace.desc, trace.riid, hr);
     hr
+}
 }
 
 unsafe fn xbox_create_command_queue_x_inner(
@@ -6723,6 +6891,7 @@ unsafe fn xbox_create_command_queue_x_inner(
     return_com_interface(queue, riid_ptr, ppv_queue)
 }
 
+nyxia_guest_fn! {
 /// Console-origin slot-78 `SetFrameIntervalX` (observed Xbox ABI, ABI-widened wrapper).
 ///
 /// Observed live layout: `rcx = this`, `rdx = pOutput` (opaque output pointer, may be null),
@@ -6757,6 +6926,7 @@ unsafe extern "win64" fn dev_xbox_set_frame_interval_x(
     );
     hr
 }
+}
 
 unsafe fn xbox_set_frame_interval_x_inner(
     this: *mut c_void,
@@ -6787,6 +6957,7 @@ unsafe fn xbox_set_frame_interval_x_inner(
     S_OK
 }
 
+nyxia_guest_fn! {
 /// Console-origin slot-79 `ScheduleFrameEventX` (observed Xbox ABI, ABI-widened wrapper).
 ///
 /// Observed live layout: `rcx = this`, `edx = Event`, `r8d = DelayMicroseconds`,
@@ -6808,6 +6979,7 @@ unsafe extern "win64" fn dev_xbox_schedule_frame_event_x(
     let hr = unsafe { xbox_schedule_frame_event_x_inner(this, event, delay_us, a3, flags) };
     trace_xbox_schedule_frame_event_x(this, event, delay_us, handle_present, flags, hr);
     hr
+}
 }
 
 unsafe fn xbox_schedule_frame_event_x_inner(
@@ -6880,6 +7052,7 @@ fn trace_xbox_wait_frame_event_x(
     }
 }
 
+nyxia_guest_fn! {
 /// Console-origin slot-80 `WaitFrameEventX` (discovery index 0, byte offset `0x280`).
 ///
 /// Matches the public Microsoft GDK `ID3D12Device::WaitFrameEventX` call shape:
@@ -6917,6 +7090,7 @@ pub(crate) unsafe extern "win64" fn dev_xbox_wait_frame_event_x(
     );
     hr
 }
+}
 
 unsafe fn xbox_wait_frame_event_x_inner(
     this: *mut c_void,
@@ -6951,6 +7125,7 @@ unsafe fn xbox_wait_frame_event_x_inner(
 /// Page size in bytes assumed by Xbox-origin slot-74 virtual memory mappings (`64 KiB`).
 const XBOX_VIRTUAL_PAGE_SIZE: u64 = 65_536;
 
+nyxia_guest_fn! {
 /// Console-origin slot-74 virtual memory GPU page mapping (`MapVirtualMemoryX`).
 ///
 /// Observed Win64 call shape: `rcx = this`, `rdx = virtual_address`,
@@ -6979,6 +7154,7 @@ unsafe extern "win64" fn dev_xbox_map_virtual_memory_x(
     };
     trace_xbox_map_virtual_memory_x(this, va, num_pages, byte_len, out_va, hr);
     hr
+}
 }
 
 unsafe fn xbox_map_virtual_memory_x_inner(
@@ -7037,6 +7213,7 @@ struct XboxCreateSamplerXTrace {
     status: &'static str,
 }
 
+nyxia_guest_fn! {
 /// Console-origin slot-61 extended sampler descriptor creation (`CreateSamplerX`).
 ///
 /// Observed Win64 call shape: `rcx = this`, `rdx = p_desc` (`*const D3D12_SAMPLER_DESC_X`),
@@ -7060,6 +7237,7 @@ unsafe extern "win64" fn dev_xbox_create_sampler_x(
     };
     trace_xbox_create_sampler_x(this, trace.desc.as_ref(), dest, trace.status, hr);
     hr
+}
 }
 
 unsafe fn xbox_create_sampler_x_inner(
@@ -7115,6 +7293,7 @@ struct XboxCreateSrvXTrace {
     status: &'static str,
 }
 
+nyxia_guest_fn! {
 /// Console-origin slot-70 extended shader resource view creation (`CreateShaderResourceViewX`).
 ///
 /// Shares the Win64 `ID3D12Device8::CreatePlacedResource1` vtable signature; only the four
@@ -7150,6 +7329,7 @@ unsafe extern "win64" fn dev_xbox_create_shader_resource_view_x(
     };
     trace_xbox_create_shader_resource_view_x(this, trace.desc.as_ref(), dest, trace.status, hr);
     hr
+}
 }
 
 unsafe fn xbox_create_shader_resource_view_x_inner(
@@ -7600,6 +7780,7 @@ struct XboxCreateUavXTrace {
     status: &'static str,
 }
 
+nyxia_guest_fn! {
 /// Console-origin slot-71 extended unordered access view creation (`CreateUnorderedAccessViewX`).
 ///
 /// Shares the Win64 `ID3D12Device8::CreateSamplerFeedbackUnorderedAccessView` vtable signature
@@ -7630,6 +7811,7 @@ unsafe extern "win64" fn dev_xbox_create_unordered_access_view_x(
         dest_descriptor,
         trace.status,
     );
+}
 }
 
 unsafe fn xbox_create_unordered_access_view_x_inner(
@@ -7890,6 +8072,7 @@ struct XboxCreatePlacedResourceXTrace {
     backing: &'static str,
 }
 
+nyxia_guest_fn! {
 /// Console-origin device discovery slot 133 (`CreatePlacedResourceX`).
 ///
 /// Public console call shape: `(this, D3D12_GPU_VIRTUAL_ADDRESS ResourceLocation,
@@ -7944,6 +8127,7 @@ pub(crate) unsafe extern "win64" fn dev_xbox_create_placed_resource_x(
         hr,
     );
     hr
+}
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -8199,6 +8383,7 @@ struct XboxCreateCommittedResource3Trace {
     backing: &'static str,
 }
 
+nyxia_guest_fn! {
 /// Console-origin device discovery slot 127 (enhanced-barrier committed-resource creation).
 ///
 /// Public `CreateCommittedResource3`-style Win64 call shape:
@@ -8269,6 +8454,7 @@ pub(crate) unsafe extern "win64" fn dev_xbox_create_committed_resource3(
         hr,
     );
     hr
+}
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -8443,6 +8629,7 @@ struct XboxCreateComputePipelineStateXTrace {
     riid: Option<GUID>,
 }
 
+nyxia_guest_fn! {
 /// Console-origin `ID3D12Device` slot-62 compute pipeline-state creation extension
 /// (`CreateComputePipelineStateX`).
 ///
@@ -8486,6 +8673,7 @@ pub(crate) unsafe extern "win64" fn dev_xbox_create_compute_pipeline_state_x(
         hr,
     );
     hr
+}
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -8552,6 +8740,7 @@ unsafe fn xbox_create_compute_pipeline_state_x_inner(
     return_com_interface(pso, riid_ptr, pp_pipeline_state)
 }
 
+nyxia_guest_fn! {
 /// `ID3D12Device::GetResourceAllocationInfo` (slot 25) with dual-convention sret support:
 /// `rcx = arg1`, `rdx = arg2`, `r8d = visible_mask`, `r9d = num_resource_descs`, and
 /// `resource_descs` on the stack. If `arg1` is a registered live device pointer this is the MSVC
@@ -8635,6 +8824,7 @@ unsafe extern "win64" fn dev_get_resource_allocation_info(
         };
     }
     result
+}
 }
 
 fn align_up_checked(value: u64, align: u64) -> Option<u64> {
@@ -8829,6 +9019,7 @@ fn resource_alloc_info_for_desc(
     Some((size, align))
 }
 
+nyxia_guest_fn! {
 /// Xbox-origin discovery slot 108 (`GetResourceAllocationInfo1`) with dual-convention `sret`
 /// support returning the output pointer in `rax`.
 ///
@@ -8961,7 +9152,9 @@ pub(crate) unsafe extern "win64" fn dev_xbox_get_resource_allocation_info1(
     );
     result
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn dev_get_copyable_footprints(
     this: *mut c_void,
     resource_desc: *const D3D12_RESOURCE_DESC,
@@ -9114,6 +9307,7 @@ unsafe extern "win64" fn dev_get_copyable_footprints(
         unsafe { *total_bytes = computed_total };
     }
 }
+}
 
 fn return_com_interface<V: 'static, S: ComImpl>(
     ptr: ComPtr<ComObject<V, S>>,
@@ -9136,6 +9330,7 @@ fn return_com_interface<V: 'static, S: ComImpl>(
     }
 }
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn stub_get_private_data(
     this: *mut c_void,
     _guid: *const GUID,
@@ -9145,7 +9340,9 @@ unsafe extern "win64" fn stub_get_private_data(
     trace_device_slot(3, "GetPrivateData", this);
     E_NOTIMPL
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn stub_set_private_data(
     this: *mut c_void,
     _guid: *const GUID,
@@ -9155,7 +9352,9 @@ unsafe extern "win64" fn stub_set_private_data(
     trace_device_slot(4, "SetPrivateData", this);
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn stub_set_private_data_interface(
     this: *mut c_void,
     _guid: *const GUID,
@@ -9164,10 +9363,13 @@ unsafe extern "win64" fn stub_set_private_data_interface(
     trace_device_slot(5, "SetPrivateDataInterface", this);
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn stub_set_name(this: *mut c_void, _name: *const u16) -> HRESULT {
     trace_device_slot(6, "SetName", this);
     S_OK
+}
 }
 
 #[cfg(test)]

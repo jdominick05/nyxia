@@ -1,3 +1,4 @@
+use nyxia_hle::nyxia_guest_fn_ptr;
 use std::ffi::c_void;
 use std::mem::{offset_of, size_of};
 use std::sync::Mutex;
@@ -30,7 +31,7 @@ fn unknown_guid() -> [u8; 16] {
 }
 
 fn read_expected_from_flat(
-    f: unsafe extern "win64" fn(usize, *mut u8, *mut usize) -> i32,
+    f: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(usize, *mut u8, *mut usize) -> i32),
 ) -> Vec<u8> {
     let mut needed = 0usize;
     // SAFETY: querying required length with null buffer and valid `used` pointer.

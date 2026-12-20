@@ -42,32 +42,40 @@ pub struct ID3D12ShaderCacheSessionVtbl {
     /// `IUnknown` base (slots 0..=2).
     pub unknown: IUnknownVtbl,
     /// `ID3D12Object::GetPrivateData` (slot 3).
-    pub get_private_data:
-        unsafe extern "win64" fn(*mut c_void, *const GUID, *mut u32, *mut c_void) -> HRESULT,
+    pub get_private_data: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, *const GUID, *mut u32, *mut c_void) -> HRESULT
+    ),
     /// `ID3D12Object::SetPrivateData` (slot 4).
-    pub set_private_data:
-        unsafe extern "win64" fn(*mut c_void, *const GUID, u32, *const c_void) -> HRESULT,
+    pub set_private_data: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, *const GUID, u32, *const c_void) -> HRESULT
+    ),
     /// `ID3D12Object::SetPrivateDataInterface` (slot 5).
-    pub set_private_data_interface:
-        unsafe extern "win64" fn(*mut c_void, *const GUID, *const c_void) -> HRESULT,
+    pub set_private_data_interface: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, *const GUID, *const c_void) -> HRESULT
+    ),
     /// `ID3D12Object::SetName` (slot 6).
-    pub set_name: unsafe extern "win64" fn(*mut c_void, *const u16) -> HRESULT,
+    pub set_name: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, *const u16) -> HRESULT),
     /// `ID3D12DeviceChild::GetDevice` (slot 7).
-    pub get_device: unsafe extern "win64" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
+    pub get_device: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT
+    ),
     /// `ID3D12ShaderCacheSession::FindValue` (slot 8).
-    pub find_value:
-        unsafe extern "win64" fn(*mut c_void, *const c_void, u32, *mut c_void, *mut u32) -> HRESULT,
+    pub find_value: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, *const c_void, u32, *mut c_void, *mut u32) -> HRESULT
+    ),
     /// `ID3D12ShaderCacheSession::StoreValue` (slot 9).
-    pub store_value:
-        unsafe extern "win64" fn(*mut c_void, *const c_void, u32, *const c_void, u32) -> HRESULT,
+    pub store_value: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, *const c_void, u32, *const c_void, u32) -> HRESULT
+    ),
     /// `ID3D12ShaderCacheSession::SetDeleteOnDestroy` (slot 10, returns `void`).
-    pub set_delete_on_destroy: unsafe extern "win64" fn(*mut c_void),
+    pub set_delete_on_destroy: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void)),
     /// `ID3D12ShaderCacheSession::GetDesc` (slot 11, dual-convention sret).
     ///
     /// Accepts both `(this, result)` (MSVC member order) and `(result, this)` (guest sret-first
     /// order) on live sessions, resolving roles by live-session registry membership.
-    pub get_desc:
-        unsafe extern "win64" fn(*mut c_void, *mut c_void) -> *mut D3D12_SHADER_CACHE_SESSION_DESC,
+    pub get_desc: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, *mut c_void) -> *mut D3D12_SHADER_CACHE_SESSION_DESC
+    ),
 }
 
 #[derive(Default)]
@@ -206,6 +214,7 @@ fn effective_max_entries(desc: &D3D12_SHADER_CACHE_SESSION_DESC) -> u32 {
     }
 }
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn session_find_value(
     this: *mut c_void,
     p_key: *const c_void,
@@ -279,7 +288,9 @@ unsafe extern "win64" fn session_find_value(
     unsafe { std::ptr::write_unaligned(p_value_size, len) };
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn session_store_value(
     this: *mut c_void,
     p_key: *const c_void,
@@ -359,7 +370,9 @@ unsafe extern "win64" fn session_store_value(
     guard.total_bytes = new_total;
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn session_set_delete_on_destroy(this: *mut c_void) {
     if !is_active_session(this) {
         return;
@@ -372,6 +385,7 @@ unsafe extern "win64" fn session_set_delete_on_destroy(this: *mut c_void) {
         .state
         .delete_on_destroy
         .store(true, Ordering::Release);
+}
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -425,6 +439,7 @@ fn resolve_session_sret(arg1: *mut c_void, arg2: *mut c_void) -> ResolvedSession
     }
 }
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn session_get_desc(
     arg1: *mut c_void,
     arg2: *mut c_void,
@@ -447,7 +462,9 @@ unsafe extern "win64" fn session_get_desc(
     unsafe { std::ptr::write(result, session.state.desc) };
     result
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn stub_get_private_data(
     _this: *mut c_void,
     _guid: *const GUID,
@@ -456,7 +473,9 @@ unsafe extern "win64" fn stub_get_private_data(
 ) -> HRESULT {
     E_NOTIMPL
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn stub_set_private_data(
     _this: *mut c_void,
     _guid: *const GUID,
@@ -465,7 +484,9 @@ unsafe extern "win64" fn stub_set_private_data(
 ) -> HRESULT {
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn stub_set_private_data_interface(
     _this: *mut c_void,
     _guid: *const GUID,
@@ -473,11 +494,15 @@ unsafe extern "win64" fn stub_set_private_data_interface(
 ) -> HRESULT {
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn stub_set_name(_this: *mut c_void, _name: *const u16) -> HRESULT {
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn stub_get_device(
     _this: *mut c_void,
     _riid: *const GUID,
@@ -488,4 +513,5 @@ unsafe extern "win64" fn stub_get_device(
         unsafe { *ppv = std::ptr::null_mut() };
     }
     E_NOTIMPL
+}
 }

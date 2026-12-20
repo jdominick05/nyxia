@@ -433,12 +433,13 @@ pub const IID_IDXGI_SWAP_CHAIN3: GUID = GUID::new(
 #[repr(C)]
 pub struct IUnknownVtbl {
     /// `IUnknown::QueryInterface`.
-    pub query_interface:
-        unsafe extern "win64" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
+    pub query_interface: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT
+    ),
     /// `IUnknown::AddRef`.
-    pub add_ref: unsafe extern "win64" fn(*mut c_void) -> u32,
+    pub add_ref: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void) -> u32),
     /// `IUnknown::Release`.
-    pub release: unsafe extern "win64" fn(*mut c_void) -> u32,
+    pub release: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void) -> u32),
 }
 
 /// Marker trait for COM object state types that declare supported interface IIDs.
@@ -619,75 +620,81 @@ impl<V: 'static, S: ComImpl> ComObject<V, S> {
         Some(unsafe { &*(this as *const Self) })
     }
 
+    nyxia_guest_fn! {
     /// Increment reference count (`IUnknown::AddRef`).
     ///
     /// # Safety
     /// `this` must be a valid pointer to `ComObject<V, S>` with refcount `>= 1`.
     pub unsafe extern "win64" fn add_ref(this: *mut c_void) -> u32 {
-        if this.is_null() {
-            return 0;
+            if this.is_null() {
+                return 0;
+            }
+            // SAFETY: Caller guarantees `this` is a valid live `ComObject<V, S>`.
+            let obj = unsafe { &*(this as *const Self) };
+            obj.refcount.fetch_add(1, Ordering::Relaxed) + 1
         }
-        // SAFETY: Caller guarantees `this` is a valid live `ComObject<V, S>`.
-        let obj = unsafe { &*(this as *const Self) };
-        obj.refcount.fetch_add(1, Ordering::Relaxed) + 1
     }
 
+    nyxia_guest_fn! {
     /// Decrement reference count and drop on 0 (`IUnknown::Release`).
     ///
     /// # Safety
     /// `this` must be a valid pointer to `ComObject<V, S>` with refcount `>= 1`.
     pub unsafe extern "win64" fn release(this: *mut c_void) -> u32 {
-        if this.is_null() {
-            return 0;
-        }
-        // SAFETY: Caller guarantees `this` is a valid live `ComObject<V, S>`.
-        let obj = unsafe { &*(this as *const Self) };
-        let prev = obj.refcount.fetch_sub(1, Ordering::Release);
-        if prev == 1 {
-            fence(Ordering::Acquire);
-            // SAFETY: Refcount reached 0; this thread has exclusive ownership to free.
-            unsafe {
-                drop(Box::from_raw(this as *mut Self));
+            if this.is_null() {
+                return 0;
             }
-            0
-        } else {
-            prev - 1
+            // SAFETY: Caller guarantees `this` is a valid live `ComObject<V, S>`.
+            let obj = unsafe { &*(this as *const Self) };
+            let prev = obj.refcount.fetch_sub(1, Ordering::Release);
+            if prev == 1 {
+                fence(Ordering::Acquire);
+                // SAFETY: Refcount reached 0; this thread has exclusive ownership to free.
+                unsafe {
+                    drop(Box::from_raw(this as *mut Self));
+                }
+                0
+            } else {
+                prev - 1
+            }
         }
     }
 
+    nyxia_guest_fn! {
     /// Query for an interface IID (`IUnknown::QueryInterface`).
     ///
     /// # Safety
     /// `this` must be a valid live `ComObject<V, S>`; `riid` and `ppv_object` must be
     /// valid pointers if non-null.
     pub unsafe extern "win64" fn query_interface(
-        this: *mut c_void,
-        riid: *const GUID,
-        ppv_object: *mut *mut c_void,
-    ) -> HRESULT {
-        if ppv_object.is_null() {
-            return E_POINTER;
+            this: *mut c_void,
+            riid: *const GUID,
+            ppv_object: *mut *mut c_void,
+        ) -> HRESULT {
+            if ppv_object.is_null() {
+                return E_POINTER;
+            }
+            // SAFETY: `ppv_object` was checked non-null.
+            unsafe { *ppv_object = std::ptr::null_mut() };
+            if this.is_null() || riid.is_null() {
+                return E_INVALIDARG;
+            }
+            // SAFETY: `riid` was checked non-null.
+            let iid = unsafe { *riid };
+            let console_command_list_alias = iid == IID_ID3D12_XBOX_GRAPHICS_COMMAND_LIST
+                && S::IIDS.contains(&IID_ID3D12GRAPHICS_COMMAND_LIST);
+            let hr = if iid == IID_IUNKNOWN || S::IIDS.contains(&iid) || console_command_list_alias {
+                // SAFETY: `this` is valid and live.
+                unsafe { Self::add_ref(this) };
+                // SAFETY: `ppv_object` is valid.
+                unsafe { *ppv_object = this };
+                S_OK
+            } else {
+                E_NOINTERFACE
+            };
+            crate::trace::trace_query_interface(this, &iid, hr);
+            hr
         }
-        // SAFETY: `ppv_object` was checked non-null.
-        unsafe { *ppv_object = std::ptr::null_mut() };
-        if this.is_null() || riid.is_null() {
-            return E_INVALIDARG;
-        }
-        // SAFETY: `riid` was checked non-null.
-        let iid = unsafe { *riid };
-        let console_command_list_alias = iid == IID_ID3D12_XBOX_GRAPHICS_COMMAND_LIST
-            && S::IIDS.contains(&IID_ID3D12GRAPHICS_COMMAND_LIST);
-        let hr = if iid == IID_IUNKNOWN || S::IIDS.contains(&iid) || console_command_list_alias {
-            // SAFETY: `this` is valid and live.
-            unsafe { Self::add_ref(this) };
-            // SAFETY: `ppv_object` is valid.
-            unsafe { *ppv_object = this };
-            S_OK
-        } else {
-            E_NOINTERFACE
-        };
-        crate::trace::trace_query_interface(this, &iid, hr);
-        hr
     }
 }
 
@@ -805,15 +812,17 @@ mod tests {
     #[repr(C)]
     struct TestFourSlotVtbl {
         unknown: IUnknownVtbl,
-        extra: unsafe extern "win64" fn(*mut c_void) -> u32,
+        extra: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void) -> u32),
     }
 
     impl super::sealed::Sealed for TestFourSlotVtbl {}
     // SAFETY: `TestFourSlotVtbl` is a `#[repr(C)]` struct of 4 `extern "win64"` fn pointers.
     unsafe impl ComVtable for TestFourSlotVtbl {}
 
+    nyxia_guest_fn! {
     unsafe extern "win64" fn dummy_extra(_this: *mut c_void) -> u32 {
-        42
+            42
+        }
     }
 
     static TEST_FOUR_SLOT_VTBL: TestFourSlotVtbl = TestFourSlotVtbl {

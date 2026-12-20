@@ -580,18 +580,23 @@ pub struct ID3D12CommandSignatureVtbl {
     /// `IUnknown` base (slots 0..=2).
     pub unknown: IUnknownVtbl,
     /// `ID3D12Object::GetPrivateData` (slot 3).
-    pub get_private_data:
-        unsafe extern "win64" fn(*mut c_void, *const GUID, *mut u32, *mut c_void) -> HRESULT,
+    pub get_private_data: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, *const GUID, *mut u32, *mut c_void) -> HRESULT
+    ),
     /// `ID3D12Object::SetPrivateData` (slot 4).
-    pub set_private_data:
-        unsafe extern "win64" fn(*mut c_void, *const GUID, u32, *const c_void) -> HRESULT,
+    pub set_private_data: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, *const GUID, u32, *const c_void) -> HRESULT
+    ),
     /// `ID3D12Object::SetPrivateDataInterface` (slot 5).
-    pub set_private_data_interface:
-        unsafe extern "win64" fn(*mut c_void, *const GUID, *const c_void) -> HRESULT,
+    pub set_private_data_interface: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, *const GUID, *const c_void) -> HRESULT
+    ),
     /// `ID3D12Object::SetName` (slot 6).
-    pub set_name: unsafe extern "win64" fn(*mut c_void, *const u16) -> HRESULT,
+    pub set_name: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, *const u16) -> HRESULT),
     /// `ID3D12DeviceChild::GetDevice` (slot 7).
-    pub get_device: unsafe extern "win64" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
+    pub get_device: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT
+    ),
 }
 
 /// Inner state of `ID3D12CommandSignature`.
@@ -704,6 +709,7 @@ pub(crate) fn new_command_signature(
     obj
 }
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn cmdsig_query_interface(
     this: *mut c_void,
     riid: *const GUID,
@@ -720,7 +726,9 @@ unsafe extern "win64" fn cmdsig_query_interface(
     // SAFETY: `this` was confirmed live in the command-signature registry and `riid` is non-null.
     unsafe { ID3D12CommandSignature::query_interface(this, riid, ppv) }
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn cmdsig_add_ref(this: *mut c_void) -> u32 {
     if !is_live_command_signature(this) {
         return 0;
@@ -728,7 +736,9 @@ unsafe extern "win64" fn cmdsig_add_ref(this: *mut c_void) -> u32 {
     // SAFETY: `this` was confirmed live in the command-signature registry.
     unsafe { ID3D12CommandSignature::add_ref(this) }
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn cmdsig_release(this: *mut c_void) -> u32 {
     if !is_live_command_signature(this) {
         return 0;
@@ -736,7 +746,9 @@ unsafe extern "win64" fn cmdsig_release(this: *mut c_void) -> u32 {
     // SAFETY: `this` was confirmed live in the command-signature registry.
     unsafe { ID3D12CommandSignature::release(this) }
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn cmdsig_get_device(
     this: *mut c_void,
     riid: *const GUID,
@@ -762,7 +774,9 @@ unsafe extern "win64" fn cmdsig_get_device(
         ((*vtbl).query_interface)(dev as *mut c_void, riid, ppv_device)
     }
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn stub_get_private_data(
     _this: *mut c_void,
     _guid: *const GUID,
@@ -771,7 +785,9 @@ unsafe extern "win64" fn stub_get_private_data(
 ) -> HRESULT {
     E_NOTIMPL
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn stub_set_private_data(
     _this: *mut c_void,
     _guid: *const GUID,
@@ -780,7 +796,9 @@ unsafe extern "win64" fn stub_set_private_data(
 ) -> HRESULT {
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn stub_set_private_data_interface(
     _this: *mut c_void,
     _guid: *const GUID,
@@ -788,9 +806,12 @@ unsafe extern "win64" fn stub_set_private_data_interface(
 ) -> HRESULT {
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn stub_set_name(_this: *mut c_void, _name: *const u16) -> HRESULT {
     S_OK
+}
 }
 
 #[cfg(test)]

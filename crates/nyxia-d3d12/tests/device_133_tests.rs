@@ -3,6 +3,7 @@
 //!
 //! All VAs, descriptors, and GUIDs are synthetic; no live title data is used.
 
+use nyxia_d3d12::nyxia_guest_fn_ptr;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -65,19 +66,21 @@ use nyxia_d3d12::{
     D3D12RuntimeContext, FrameSink, win64_d3d12_create_device, win64_d3d12_xbox_create_device,
 };
 
-type Slot133Fn = unsafe extern "win64" fn(
-    *mut c_void,
-    usize,
-    usize,
-    usize,
-    usize,
-    usize,
-    usize,
-    usize,
-    usize,
-    usize,
-    usize,
-) -> i32;
+type Slot133Fn = nyxia_guest_fn_ptr!(
+    unsafe extern "win64" fn(
+        *mut c_void,
+        usize,
+        usize,
+        usize,
+        usize,
+        usize,
+        usize,
+        usize,
+        usize,
+        usize,
+        usize,
+    ) -> i32
+);
 
 fn make_ctx(host: Arc<dyn HostGpu>) -> Arc<D3D12RuntimeContext> {
     D3D12RuntimeContext::new(host, Arc::new(FrameSink::new()), None)

@@ -1,3 +1,4 @@
+use nyxia_hle::{nyxia_guest_fn, nyxia_guest_fn_ptr};
 use std::ffi::c_void;
 use std::fs;
 use std::path::PathBuf;
@@ -267,13 +268,14 @@ fn all_m6j_exports_resolve_via_dll_and_apiset() {
 #[test]
 fn slist_push_pop_flush_depth() {
     let reg = make_registry();
-    let push: unsafe extern "win64" fn(*mut SListHeader, *mut SListEntry) -> *mut SListEntry =
-        unsafe { std::mem::transmute(resolve_fn(&reg, "kernel32", "InterlockedPushEntrySList")) };
-    let pop: unsafe extern "win64" fn(*mut SListHeader) -> *mut SListEntry =
+    let push: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut SListHeader, *mut SListEntry) -> *mut SListEntry
+    ) = unsafe { std::mem::transmute(resolve_fn(&reg, "kernel32", "InterlockedPushEntrySList")) };
+    let pop: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut SListHeader) -> *mut SListEntry) =
         unsafe { std::mem::transmute(resolve_fn(&reg, "kernel32", "InterlockedPopEntrySList")) };
-    let flush: unsafe extern "win64" fn(*mut SListHeader) -> *mut SListEntry =
+    let flush: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut SListHeader) -> *mut SListEntry) =
         unsafe { std::mem::transmute(resolve_fn(&reg, "kernel32", "InterlockedFlushSList")) };
-    let depth: unsafe extern "win64" fn(*const SListHeader) -> u16 =
+    let depth: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*const SListHeader) -> u16) =
         unsafe { std::mem::transmute(resolve_fn(&reg, "kernel32", "QueryDepthSList")) };
 
     let mut head = SListHeader {
@@ -304,6 +306,7 @@ fn slist_push_pop_flush_depth() {
 
 static INIT_ONCE_CALLS: AtomicU32 = AtomicU32::new(0);
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn sample_init_once(
     _init_once: *mut usize,
     param: *mut c_void,
@@ -315,16 +318,14 @@ unsafe extern "win64" fn sample_init_once(
     }
     1
 }
+}
 
 #[test]
 fn init_once_executes_exactly_once() {
     let reg = make_registry();
-    let init_once_fn: unsafe extern "win64" fn(
-        *mut usize,
-        usize,
-        *mut c_void,
-        *mut *mut c_void,
-    ) -> i32 = unsafe { std::mem::transmute(resolve_fn(&reg, "kernel32", "InitOnceExecuteOnce")) };
+    let init_once_fn: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut usize, usize, *mut c_void, *mut *mut c_void) -> i32
+    ) = unsafe { std::mem::transmute(resolve_fn(&reg, "kernel32", "InitOnceExecuteOnce")) };
 
     INIT_ONCE_CALLS.store(0, Ordering::SeqCst);
     let mut once: usize = 0;
@@ -359,25 +360,27 @@ fn init_once_executes_exactly_once() {
 
 static TP_WORK_COUNT: AtomicU32 = AtomicU32::new(0);
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn sample_tp_work(_instance: usize, context: usize, _work: usize) {
     TP_WORK_COUNT.fetch_add(context as u32, Ordering::SeqCst);
+}
 }
 
 #[test]
 fn threadpool_work_submit_wait_close() {
     let reg = make_registry();
-    let create_work: extern "win64" fn(usize, usize, *const c_void) -> usize =
+    let create_work: nyxia_guest_fn_ptr!(extern "win64" fn(usize, usize, *const c_void) -> usize) =
         unsafe { std::mem::transmute(resolve_fn(&reg, "kernel32", "CreateThreadpoolWork")) };
-    let submit_work: extern "win64" fn(usize) =
+    let submit_work: nyxia_guest_fn_ptr!(extern "win64" fn(usize)) =
         unsafe { std::mem::transmute(resolve_fn(&reg, "kernel32", "SubmitThreadpoolWork")) };
-    let wait_work: extern "win64" fn(usize, i32) = unsafe {
+    let wait_work: nyxia_guest_fn_ptr!(extern "win64" fn(usize, i32)) = unsafe {
         std::mem::transmute(resolve_fn(
             &reg,
             "kernel32",
             "WaitForThreadpoolWorkCallbacks",
         ))
     };
-    let close_work: extern "win64" fn(usize) =
+    let close_work: nyxia_guest_fn_ptr!(extern "win64" fn(usize)) =
         unsafe { std::mem::transmute(resolve_fn(&reg, "kernel32", "CloseThreadpoolWork")) };
 
     TP_WORK_COUNT.store(0, Ordering::SeqCst);
@@ -393,24 +396,21 @@ fn threadpool_work_submit_wait_close() {
 #[test]
 fn winrt_hstring_and_oleaut32_bstr_round_trip() {
     let reg = make_registry();
-    let create_str: unsafe extern "win64" fn(*const u16, u32, *mut usize) -> i32 =
-        unsafe { std::mem::transmute(resolve_fn(&reg, "combase", "WindowsCreateString")) };
-    let create_ref: unsafe extern "win64" fn(
-        *const u16,
-        u32,
-        *mut HstringHeader,
-        *mut usize,
-    ) -> i32 =
-        unsafe { std::mem::transmute(resolve_fn(&reg, "combase", "WindowsCreateStringReference")) };
-    let dup_str: unsafe extern "win64" fn(usize, *mut usize) -> i32 =
+    let create_str: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*const u16, u32, *mut usize) -> i32
+    ) = unsafe { std::mem::transmute(resolve_fn(&reg, "combase", "WindowsCreateString")) };
+    let create_ref: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*const u16, u32, *mut HstringHeader, *mut usize) -> i32
+    ) = unsafe { std::mem::transmute(resolve_fn(&reg, "combase", "WindowsCreateStringReference")) };
+    let dup_str: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(usize, *mut usize) -> i32) =
         unsafe { std::mem::transmute(resolve_fn(&reg, "combase", "WindowsDuplicateString")) };
-    let del_str: unsafe extern "win64" fn(usize) -> i32 =
+    let del_str: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(usize) -> i32) =
         unsafe { std::mem::transmute(resolve_fn(&reg, "combase", "WindowsDeleteString")) };
-    let get_len: extern "win64" fn(usize) -> u32 =
+    let get_len: nyxia_guest_fn_ptr!(extern "win64" fn(usize) -> u32) =
         unsafe { std::mem::transmute(resolve_fn(&reg, "combase", "WindowsGetStringLen")) };
-    let get_buf: unsafe extern "win64" fn(usize, *mut u32) -> *const u16 =
+    let get_buf: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(usize, *mut u32) -> *const u16) =
         unsafe { std::mem::transmute(resolve_fn(&reg, "combase", "WindowsGetStringRawBuffer")) };
-    let cmp_ord: unsafe extern "win64" fn(usize, usize, *mut i32) -> i32 =
+    let cmp_ord: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(usize, usize, *mut i32) -> i32) =
         unsafe { std::mem::transmute(resolve_fn(&reg, "combase", "WindowsCompareStringOrdinal")) };
 
     let hello = utf16_nul("Nyxia");
@@ -442,9 +442,9 @@ fn winrt_hstring_and_oleaut32_bstr_round_trip() {
     }
 
     // oleaut32 BSTR via Ordinal(#4) and Ordinal(#6)
-    let sys_alloc: unsafe extern "win64" fn(*const u16, u32) -> *mut u16 =
+    let sys_alloc: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*const u16, u32) -> *mut u16) =
         unsafe { std::mem::transmute(resolve_ord(&reg, "oleaut32", 4)) };
-    let sys_free: unsafe extern "win64" fn(*mut u16) =
+    let sys_free: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut u16)) =
         unsafe { std::mem::transmute(resolve_ord(&reg, "oleaut32", 6)) };
     unsafe {
         let bstr = sys_alloc(hello.as_ptr(), 5);
@@ -460,15 +460,17 @@ fn winrt_hstring_and_oleaut32_bstr_round_trip() {
 #[test]
 fn crypt_string_to_binary_and_etw_and_tail_apis() {
     let reg = make_registry();
-    let crypt_str_to_bin: unsafe extern "win64" fn(
-        *const u16,
-        u32,
-        u32,
-        *mut u8,
-        *mut u32,
-        *mut u32,
-        *mut u32,
-    ) -> i32 = unsafe { std::mem::transmute(resolve_fn(&reg, "crypt32", "CryptStringToBinaryW")) };
+    let crypt_str_to_bin: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            *const u16,
+            u32,
+            u32,
+            *mut u8,
+            *mut u32,
+            *mut u32,
+            *mut u32,
+        ) -> i32
+    ) = unsafe { std::mem::transmute(resolve_fn(&reg, "crypt32", "CryptStringToBinaryW")) };
 
     // Base64 "SGVsbG8=" -> b"Hello"
     let b64 = utf16_nul("SGVsbG8=");
@@ -525,9 +527,10 @@ fn crypt_string_to_binary_and_etw_and_tail_apis() {
     }
 
     // ETW register / write / unregister
-    let etw_reg: unsafe extern "win64" fn(*const c_void, usize, *mut c_void, *mut u64) -> u32 =
-        unsafe { std::mem::transmute(resolve_fn(&reg, "advapi32", "EventRegister")) };
-    let etw_unreg: extern "win64" fn(u64) -> u32 =
+    let etw_reg: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*const c_void, usize, *mut c_void, *mut u64) -> u32
+    ) = unsafe { std::mem::transmute(resolve_fn(&reg, "advapi32", "EventRegister")) };
+    let etw_unreg: nyxia_guest_fn_ptr!(extern "win64" fn(u64) -> u32) =
         unsafe { std::mem::transmute(resolve_fn(&reg, "advapi32", "EventUnregister")) };
     let mut handle = 0u64;
     unsafe {
@@ -540,16 +543,13 @@ fn crypt_string_to_binary_and_etw_and_tail_apis() {
     assert_eq!(etw_unreg(handle), 0);
 
     // WinHTTP WinHttpQueryOption
-    let winhttp_open: unsafe extern "win64" fn(
-        *const u16,
-        u32,
-        *const u16,
-        *const u16,
-        u32,
-    ) -> usize = unsafe { std::mem::transmute(resolve_fn(&reg, "winhttp", "WinHttpOpen")) };
-    let winhttp_query_opt: unsafe extern "win64" fn(usize, u32, *mut c_void, *mut u32) -> i32 =
-        unsafe { std::mem::transmute(resolve_fn(&reg, "winhttp", "WinHttpQueryOption")) };
-    let winhttp_close: unsafe extern "win64" fn(usize) -> i32 =
+    let winhttp_open: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*const u16, u32, *const u16, *const u16, u32) -> usize
+    ) = unsafe { std::mem::transmute(resolve_fn(&reg, "winhttp", "WinHttpOpen")) };
+    let winhttp_query_opt: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(usize, u32, *mut c_void, *mut u32) -> i32
+    ) = unsafe { std::mem::transmute(resolve_fn(&reg, "winhttp", "WinHttpQueryOption")) };
+    let winhttp_close: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(usize) -> i32) =
         unsafe { std::mem::transmute(resolve_fn(&reg, "winhttp", "WinHttpCloseHandle")) };
     unsafe {
         let sess = winhttp_open(std::ptr::null(), 0, std::ptr::null(), std::ptr::null(), 0);
@@ -581,11 +581,12 @@ fn vfs_files_env_console_veh_and_locale_semantics() {
     let reg = make_registry();
 
     // Console + VEH + DebugBreak (must not crash)
-    let get_csbi: unsafe extern "win64" fn(usize, *mut CONSOLE_SCREEN_BUFFER_INFO) -> i32 =
-        unsafe { std::mem::transmute(resolve_fn(&reg, "kernel32", "GetConsoleScreenBufferInfo")) };
-    let debug_break: extern "win64" fn() =
+    let get_csbi: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(usize, *mut CONSOLE_SCREEN_BUFFER_INFO) -> i32
+    ) = unsafe { std::mem::transmute(resolve_fn(&reg, "kernel32", "GetConsoleScreenBufferInfo")) };
+    let debug_break: nyxia_guest_fn_ptr!(extern "win64" fn()) =
         unsafe { std::mem::transmute(resolve_fn(&reg, "kernel32", "DebugBreak")) };
-    let sys_info_fn: unsafe extern "win64" fn(*mut SYSTEM_INFO) =
+    let sys_info_fn: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut SYSTEM_INFO)) =
         unsafe { std::mem::transmute(resolve_fn(&reg, "kernel32", "GetNativeSystemInfo")) };
     unsafe {
         let mut csbi = CONSOLE_SCREEN_BUFFER_INFO::default();
@@ -598,14 +599,17 @@ fn vfs_files_env_console_veh_and_locale_semantics() {
     }
 
     // CreateFile2 + SetFilePointer + GetFileInformationByHandle + DuplicateHandle
-    let create_file2: unsafe extern "win64" fn(*const u16, u32, u32, u32, *const c_void) -> u64 =
-        unsafe { std::mem::transmute(resolve_fn(&reg, "kernel32", "CreateFile2")) };
-    let set_fp: unsafe extern "win64" fn(u64, i32, *mut i32, u32) -> u32 =
+    let create_file2: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*const u16, u32, u32, u32, *const c_void) -> u64
+    ) = unsafe { std::mem::transmute(resolve_fn(&reg, "kernel32", "CreateFile2")) };
+    let set_fp: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(u64, i32, *mut i32, u32) -> u32) =
         unsafe { std::mem::transmute(resolve_fn(&reg, "kernel32", "SetFilePointer")) };
-    let get_finfo: unsafe extern "win64" fn(u64, *mut BY_HANDLE_FILE_INFORMATION) -> i32 =
-        unsafe { std::mem::transmute(resolve_fn(&reg, "kernel32", "GetFileInformationByHandle")) };
-    let dup_handle: unsafe extern "win64" fn(u64, u64, u64, *mut u64, u32, i32, u32) -> i32 =
-        unsafe { std::mem::transmute(resolve_fn(&reg, "kernel32", "DuplicateHandle")) };
+    let get_finfo: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(u64, *mut BY_HANDLE_FILE_INFORMATION) -> i32
+    ) = unsafe { std::mem::transmute(resolve_fn(&reg, "kernel32", "GetFileInformationByHandle")) };
+    let dup_handle: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(u64, u64, u64, *mut u64, u32, i32, u32) -> i32
+    ) = unsafe { std::mem::transmute(resolve_fn(&reg, "kernel32", "DuplicateHandle")) };
 
     let path = utf16_nul("sample.txt");
     unsafe {
@@ -622,9 +626,9 @@ fn vfs_files_env_console_veh_and_locale_semantics() {
     }
 
     // Virtual Env (must not mutate host env)
-    let set_env_a: unsafe extern "win64" fn(*const u8, *const u8) -> i32 =
+    let set_env_a: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*const u8, *const u8) -> i32) =
         unsafe { std::mem::transmute(resolve_fn(&reg, "kernel32", "SetEnvironmentVariableA")) };
-    let get_env_a: unsafe extern "win64" fn(*const u8, *mut u8, u32) -> u32 =
+    let get_env_a: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*const u8, *mut u8, u32) -> u32) =
         unsafe { std::mem::transmute(resolve_fn(&reg, "kernel32", "GetEnvironmentVariableA")) };
     unsafe {
         assert_eq!(
@@ -639,17 +643,19 @@ fn vfs_files_env_console_veh_and_locale_semantics() {
     assert!(std::env::var_os("NYXIA_TEST_VAR").is_none());
 
     // CompareStringEx
-    let cmp_str_ex: unsafe extern "win64" fn(
-        *const u16,
-        u32,
-        *const u16,
-        i32,
-        *const u16,
-        i32,
-        *mut c_void,
-        *mut c_void,
-        usize,
-    ) -> i32 = unsafe { std::mem::transmute(resolve_fn(&reg, "kernel32", "CompareStringEx")) };
+    let cmp_str_ex: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            *const u16,
+            u32,
+            *const u16,
+            i32,
+            *const u16,
+            i32,
+            *mut c_void,
+            *mut c_void,
+            usize,
+        ) -> i32
+    ) = unsafe { std::mem::transmute(resolve_fn(&reg, "kernel32", "CompareStringEx")) };
     let a = utf16_nul("Alpha");
     let b = utf16_nul("alpha");
     unsafe {
@@ -673,10 +679,13 @@ fn vfs_files_env_console_veh_and_locale_semantics() {
 static TP_TIMER_COUNT: AtomicU32 = AtomicU32::new(0);
 static TP_WAIT_RESULT: AtomicU32 = AtomicU32::new(u32::MAX);
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn sample_tp_timer(_instance: usize, _context: usize, _timer: usize) {
     TP_TIMER_COUNT.fetch_add(1, Ordering::SeqCst);
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn sample_tp_wait(
     _instance: usize,
     _context: usize,
@@ -685,24 +694,25 @@ unsafe extern "win64" fn sample_tp_wait(
 ) {
     TP_WAIT_RESULT.store(wait_result, Ordering::SeqCst);
 }
+}
 
 #[test]
 fn threadpool_periodic_timer_absolute_due_time_and_null_timeout_wait() {
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     let reg = make_registry();
-    let create_timer: extern "win64" fn(usize, usize, *const c_void) -> usize =
+    let create_timer: nyxia_guest_fn_ptr!(extern "win64" fn(usize, usize, *const c_void) -> usize) =
         unsafe { std::mem::transmute(resolve_fn(&reg, "kernel32", "CreateThreadpoolTimer")) };
-    let set_timer: unsafe extern "win64" fn(usize, *const i64, u32, u32) =
+    let set_timer: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(usize, *const i64, u32, u32)) =
         unsafe { std::mem::transmute(resolve_fn(&reg, "kernel32", "SetThreadpoolTimer")) };
-    let wait_timer: extern "win64" fn(usize, i32) = unsafe {
+    let wait_timer: nyxia_guest_fn_ptr!(extern "win64" fn(usize, i32)) = unsafe {
         std::mem::transmute(resolve_fn(
             &reg,
             "kernel32",
             "WaitForThreadpoolTimerCallbacks",
         ))
     };
-    let close_timer: extern "win64" fn(usize) =
+    let close_timer: nyxia_guest_fn_ptr!(extern "win64" fn(usize)) =
         unsafe { std::mem::transmute(resolve_fn(&reg, "kernel32", "CloseThreadpoolTimer")) };
 
     // 1. Periodic timer fires multiple times, and WaitForThreadpoolTimerCallbacks(FALSE)
@@ -750,18 +760,18 @@ fn threadpool_periodic_timer_absolute_due_time_and_null_timeout_wait() {
     let _guard = KernelContext::enter(&ctx);
 
     let ev = ctx.create_event(true, false);
-    let create_wait: extern "win64" fn(usize, usize, *const c_void) -> usize =
+    let create_wait: nyxia_guest_fn_ptr!(extern "win64" fn(usize, usize, *const c_void) -> usize) =
         unsafe { std::mem::transmute(resolve_fn(&reg, "kernel32", "CreateThreadpoolWait")) };
-    let set_wait: unsafe extern "win64" fn(usize, u64, *const i64) =
+    let set_wait: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(usize, u64, *const i64)) =
         unsafe { std::mem::transmute(resolve_fn(&reg, "kernel32", "SetThreadpoolWait")) };
-    let wait_wait: extern "win64" fn(usize, i32) = unsafe {
+    let wait_wait: nyxia_guest_fn_ptr!(extern "win64" fn(usize, i32)) = unsafe {
         std::mem::transmute(resolve_fn(
             &reg,
             "kernel32",
             "WaitForThreadpoolWaitCallbacks",
         ))
     };
-    let close_wait: extern "win64" fn(usize) =
+    let close_wait: nyxia_guest_fn_ptr!(extern "win64" fn(usize)) =
         unsafe { std::mem::transmute(resolve_fn(&reg, "kernel32", "CloseThreadpoolWait")) };
 
     TP_WAIT_RESULT.store(u32::MAX, Ordering::SeqCst);
@@ -785,12 +795,14 @@ fn duplicate_handle_shares_file_cursor() {
     let _guard = KernelContext::enter(&ctx);
 
     let reg = make_registry();
-    let create_file2: unsafe extern "win64" fn(*const u16, u32, u32, u32, *const c_void) -> u64 =
-        unsafe { std::mem::transmute(resolve_fn(&reg, "kernel32", "CreateFile2")) };
-    let set_fp: unsafe extern "win64" fn(u64, i32, *mut i32, u32) -> u32 =
+    let create_file2: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*const u16, u32, u32, u32, *const c_void) -> u64
+    ) = unsafe { std::mem::transmute(resolve_fn(&reg, "kernel32", "CreateFile2")) };
+    let set_fp: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(u64, i32, *mut i32, u32) -> u32) =
         unsafe { std::mem::transmute(resolve_fn(&reg, "kernel32", "SetFilePointer")) };
-    let dup_handle: unsafe extern "win64" fn(u64, u64, u64, *mut u64, u32, i32, u32) -> i32 =
-        unsafe { std::mem::transmute(resolve_fn(&reg, "kernel32", "DuplicateHandle")) };
+    let dup_handle: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(u64, u64, u64, *mut u64, u32, i32, u32) -> i32
+    ) = unsafe { std::mem::transmute(resolve_fn(&reg, "kernel32", "DuplicateHandle")) };
 
     let path = utf16_nul("data.bin");
     unsafe {
@@ -840,6 +852,7 @@ struct TestExceptionPointers {
     context_record: *mut c_void,
 }
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn sample_veh_handler(ptrs: *mut TestExceptionPointers) -> i32 {
     unsafe {
         let rec = &*(*ptrs).exception_record;
@@ -849,20 +862,21 @@ unsafe extern "win64" fn sample_veh_handler(ptrs: *mut TestExceptionPointers) ->
     }
     -1 // EXCEPTION_CONTINUE_EXECUTION
 }
+}
 
 #[test]
 fn raise_exception_passes_arguments_to_veh() {
     let reg = make_registry();
-    let add_veh: extern "win64" fn(u32, usize) -> usize =
+    let add_veh: nyxia_guest_fn_ptr!(extern "win64" fn(u32, usize) -> usize) =
         unsafe { std::mem::transmute(resolve_fn(&reg, "kernel32", "AddVectoredExceptionHandler")) };
-    let rem_veh: extern "win64" fn(usize) -> u32 = unsafe {
+    let rem_veh: nyxia_guest_fn_ptr!(extern "win64" fn(usize) -> u32) = unsafe {
         std::mem::transmute(resolve_fn(
             &reg,
             "kernel32",
             "RemoveVectoredExceptionHandler",
         ))
     };
-    let raise_exc: unsafe extern "win64" fn(u32, u32, u32, *const usize) =
+    let raise_exc: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(u32, u32, u32, *const usize)) =
         unsafe { std::mem::transmute(resolve_fn(&reg, "kernel32", "RaiseException")) };
 
     VEH_SEEN_ARG0.store(0, Ordering::SeqCst);
@@ -877,12 +891,15 @@ fn raise_exception_passes_arguments_to_veh() {
     assert_eq!(rem_veh(h), 1);
 }
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn remote_thread_entry(param: usize) -> u32 {
     let flag = unsafe { &*(param as *const AtomicU32) };
     flag.store(0xCAFE_1234, Ordering::SeqCst);
     99
 }
+}
 
+#[cfg(target_arch = "x86_64")]
 #[test]
 fn create_remote_thread_ex_passes_start_address_and_parameter() {
     let dir = TempDir::new("remote-thread");
@@ -891,21 +908,23 @@ fn create_remote_thread_ex_passes_start_address_and_parameter() {
     let _guard = KernelContext::enter(&ctx);
 
     let reg = make_registry();
-    let create_remote: unsafe extern "win64" fn(
-        u64,
-        *mut c_void,
-        usize,
-        usize,
-        usize,
-        u32,
-        *mut c_void,
-        *mut u32,
-    ) -> u64 = unsafe { std::mem::transmute(resolve_fn(&reg, "kernel32", "CreateRemoteThreadEx")) };
-    let wait_single: extern "win64" fn(u64, u32) -> u32 =
+    let create_remote: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            u64,
+            *mut c_void,
+            usize,
+            usize,
+            usize,
+            u32,
+            *mut c_void,
+            *mut u32,
+        ) -> u64
+    ) = unsafe { std::mem::transmute(resolve_fn(&reg, "kernel32", "CreateRemoteThreadEx")) };
+    let wait_single: nyxia_guest_fn_ptr!(extern "win64" fn(u64, u32) -> u32) =
         unsafe { std::mem::transmute(resolve_fn(&reg, "kernel32", "WaitForSingleObject")) };
-    let get_exit_code: unsafe extern "win64" fn(u64, *mut u32) -> i32 =
+    let get_exit_code: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(u64, *mut u32) -> i32) =
         unsafe { std::mem::transmute(resolve_fn(&reg, "kernel32", "GetExitCodeThread")) };
-    let close_handle: extern "win64" fn(u64) -> i32 =
+    let close_handle: nyxia_guest_fn_ptr!(extern "win64" fn(u64) -> i32) =
         unsafe { std::mem::transmute(resolve_fn(&reg, "kernel32", "CloseHandle")) };
 
     let flag = AtomicU32::new(0);
@@ -933,11 +952,13 @@ fn create_remote_thread_ex_passes_start_address_and_parameter() {
     assert_ne!(close_handle(handle), 0);
 }
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn tp_work_check_ctx(_instance: usize, context: usize, _work: usize) {
     let seen = unsafe { &*(context as *const AtomicU32) };
     if KernelContext::current().is_some() {
         seen.store(1, Ordering::SeqCst);
     }
+}
 }
 
 struct QuwiCheckState {
@@ -945,6 +966,7 @@ struct QuwiCheckState {
     done_event: u64,
 }
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn quwi_check_ctx(context: usize) -> u32 {
     let state = unsafe { &*(context as *const QuwiCheckState) };
     if let Some(ctx) = KernelContext::current() {
@@ -952,6 +974,7 @@ unsafe extern "win64" fn quwi_check_ctx(context: usize) -> u32 {
         let _ = ctx.set_event(state.done_event);
     }
     0
+}
 }
 
 #[test]
@@ -962,20 +985,20 @@ fn threadpool_work_and_queue_user_work_item_propagate_kernel_context() {
     let _guard = KernelContext::enter(&ctx);
 
     let reg = make_registry();
-    let create_work: extern "win64" fn(usize, usize, *const c_void) -> usize =
+    let create_work: nyxia_guest_fn_ptr!(extern "win64" fn(usize, usize, *const c_void) -> usize) =
         unsafe { std::mem::transmute(resolve_fn(&reg, "kernel32", "CreateThreadpoolWork")) };
-    let submit_work: extern "win64" fn(usize) =
+    let submit_work: nyxia_guest_fn_ptr!(extern "win64" fn(usize)) =
         unsafe { std::mem::transmute(resolve_fn(&reg, "kernel32", "SubmitThreadpoolWork")) };
-    let wait_work: extern "win64" fn(usize, i32) = unsafe {
+    let wait_work: nyxia_guest_fn_ptr!(extern "win64" fn(usize, i32)) = unsafe {
         std::mem::transmute(resolve_fn(
             &reg,
             "kernel32",
             "WaitForThreadpoolWorkCallbacks",
         ))
     };
-    let close_work: extern "win64" fn(usize) =
+    let close_work: nyxia_guest_fn_ptr!(extern "win64" fn(usize)) =
         unsafe { std::mem::transmute(resolve_fn(&reg, "kernel32", "CloseThreadpoolWork")) };
-    let queue_user_work_item: extern "win64" fn(usize, usize, u32) -> i32 =
+    let queue_user_work_item: nyxia_guest_fn_ptr!(extern "win64" fn(usize, usize, u32) -> i32) =
         unsafe { std::mem::transmute(resolve_fn(&reg, "kernel32", "QueueUserWorkItem")) };
 
     let tp_seen = AtomicU32::new(0);
@@ -1008,6 +1031,7 @@ fn threadpool_work_and_queue_user_work_item_propagate_kernel_context() {
     let _ = ctx.close_handle(done_event);
 }
 
+#[cfg(target_arch = "x86_64")]
 fn build_tls_callback_pe64() -> Vec<u8> {
     use nyxia_hle::pe::{
         IMAGE_DIRECTORY_ENTRY_BASERELOC, IMAGE_DIRECTORY_ENTRY_IMPORT, IMAGE_DIRECTORY_ENTRY_TLS,
@@ -1157,16 +1181,19 @@ fn build_tls_callback_pe64() -> Vec<u8> {
     img
 }
 
+#[cfg(target_arch = "x86_64")]
 #[test]
 fn threadpool_work_and_queue_user_work_item_dispatch_static_tls_callbacks() {
     use std::sync::Mutex;
 
     static TLS_EVENTS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+    nyxia_guest_fn! {
     unsafe extern "win64" fn tp_tls_cb(_hinst: usize, reason: u32, _reserved: usize) {
-        TLS_EVENTS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(reason);
+            TLS_EVENTS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(reason);
+        }
     }
 
     TLS_EVENTS.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -1193,20 +1220,20 @@ fn threadpool_work_and_queue_user_work_item_dispatch_static_tls_callbacks() {
     }
 
     let reg = make_registry();
-    let create_work: extern "win64" fn(usize, usize, *const c_void) -> usize =
+    let create_work: nyxia_guest_fn_ptr!(extern "win64" fn(usize, usize, *const c_void) -> usize) =
         unsafe { std::mem::transmute(resolve_fn(&reg, "kernel32", "CreateThreadpoolWork")) };
-    let submit_work: extern "win64" fn(usize) =
+    let submit_work: nyxia_guest_fn_ptr!(extern "win64" fn(usize)) =
         unsafe { std::mem::transmute(resolve_fn(&reg, "kernel32", "SubmitThreadpoolWork")) };
-    let wait_work: extern "win64" fn(usize, i32) = unsafe {
+    let wait_work: nyxia_guest_fn_ptr!(extern "win64" fn(usize, i32)) = unsafe {
         std::mem::transmute(resolve_fn(
             &reg,
             "kernel32",
             "WaitForThreadpoolWorkCallbacks",
         ))
     };
-    let close_work: extern "win64" fn(usize) =
+    let close_work: nyxia_guest_fn_ptr!(extern "win64" fn(usize)) =
         unsafe { std::mem::transmute(resolve_fn(&reg, "kernel32", "CloseThreadpoolWork")) };
-    let queue_user_work_item: extern "win64" fn(usize, usize, u32) -> i32 =
+    let queue_user_work_item: nyxia_guest_fn_ptr!(extern "win64" fn(usize, usize, u32) -> i32) =
         unsafe { std::mem::transmute(resolve_fn(&reg, "kernel32", "QueueUserWorkItem")) };
 
     // 1. SubmitThreadpoolWork must trigger DLL_THREAD_ATTACH (2) and DLL_THREAD_DETACH (3).

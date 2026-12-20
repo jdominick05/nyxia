@@ -4,6 +4,7 @@
 //!
 //! All descriptors, addresses, handles, and host values are synthetic.
 
+use nyxia_d3d12::nyxia_guest_fn_ptr;
 use std::ffi::c_void;
 use std::mem::{offset_of, size_of, transmute};
 use std::sync::Arc;
@@ -58,7 +59,8 @@ use nyxia_d3d12::{
     D3D12RuntimeContext, FrameSink, win64_d3d12_create_device, win64_d3d12_xbox_create_device,
 };
 
-type SlotFn = unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> HRESULT;
+type SlotFn =
+    nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> HRESULT);
 
 fn make_ctx(host: Arc<dyn HostGpu>) -> Arc<D3D12RuntimeContext> {
     D3D12RuntimeContext::new(host, Arc::new(FrameSink::new()), None)
@@ -746,22 +748,26 @@ fn srv_and_uav_desc_x_layouts_match_contract() {
     );
 }
 
-type Slot70Fn = unsafe extern "win64" fn(
-    *mut c_void,
-    *const c_void,
-    u64,
-    *const c_void,
-    u32,
-    *const c_void,
-    *const GUID,
-    *mut *mut c_void,
-) -> HRESULT;
+type Slot70Fn = nyxia_guest_fn_ptr!(
+    unsafe extern "win64" fn(
+        *mut c_void,
+        *const c_void,
+        u64,
+        *const c_void,
+        u32,
+        *const c_void,
+        *const GUID,
+        *mut *mut c_void,
+    ) -> HRESULT
+);
 
-type Slot71Fn = unsafe extern "win64" fn(
-    *mut c_void,
-    *const c_void,
-    *const c_void,
-    D3D12_CPU_DESCRIPTOR_HANDLE,
+type Slot71Fn = nyxia_guest_fn_ptr!(
+    unsafe extern "win64" fn(
+        *mut c_void,
+        *const c_void,
+        *const c_void,
+        D3D12_CPU_DESCRIPTOR_HANDLE,
+    )
 );
 
 #[test]
@@ -1384,14 +1390,16 @@ impl StreamBuilder {
 }
 
 fn create_root_sig(dev_ptr: *mut c_void, params: Vec<RootParamMeta>) -> *mut c_void {
-    type Slot16Fn = unsafe extern "win64" fn(
-        *mut c_void,
-        u32,
-        *const c_void,
-        usize,
-        *const GUID,
-        *mut *mut c_void,
-    ) -> HRESULT;
+    type Slot16Fn = nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            *mut c_void,
+            u32,
+            *const c_void,
+            usize,
+            *const GUID,
+            *mut *mut c_void,
+        ) -> HRESULT
+    );
     let encoded = NyrsRootSignature {
         parameters: params,
         static_samplers: Vec::new(),
@@ -2150,13 +2158,15 @@ fn xbox_slot108_handles_non_4byte_typeless_formats() {
 
 #[test]
 fn slot25_handles_typeless_depth_stencil_small_align_unaligned_and_invalid_descs() {
-    type Slot25Fn = unsafe extern "win64" fn(
-        *mut c_void,
-        *mut c_void,
-        u32,
-        u32,
-        *const D3D12_RESOURCE_DESC,
-    ) -> *mut D3D12_RESOURCE_ALLOCATION_INFO;
+    type Slot25Fn = nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            *mut c_void,
+            *mut c_void,
+            u32,
+            u32,
+            *const D3D12_RESOURCE_DESC,
+        ) -> *mut D3D12_RESOURCE_ALLOCATION_INFO
+    );
 
     const DXGI_FORMAT_R32G32B32A32_TYPELESS: u32 = 1;
     const DXGI_FORMAT_D32_FLOAT_S8X24_UINT: u32 = 20;

@@ -1,6 +1,7 @@
 //! Clean-room synthetic tests for M8J: `ID3D12Device3::OpenExistingHeapFromAddress` (slot 48),
 //! its guest virtual-allocation query bridge, descriptor properties, and placed-resource use.
 
+use nyxia_d3d12::nyxia_guest_fn_ptr;
 use std::ffi::c_void;
 use std::mem::{size_of, transmute};
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
@@ -97,8 +98,9 @@ fn expected_heap_desc() -> D3D12_HEAP_DESC {
     }
 }
 
-type OpenExistingHeapFn =
-    unsafe extern "win64" fn(*mut c_void, *const c_void, *const GUID, *mut *mut c_void) -> HRESULT;
+type OpenExistingHeapFn = nyxia_guest_fn_ptr!(
+    unsafe extern "win64" fn(*mut c_void, *const c_void, *const GUID, *mut *mut c_void) -> HRESULT
+);
 
 fn open_existing_heap_fn(dev_ptr: *mut c_void) -> OpenExistingHeapFn {
     // SAFETY: `dev_ptr` is a live `ID3D12Device` COM pointer.

@@ -5,6 +5,7 @@
 //! - Topological `DllMain` / static TLS `DLL_PROCESS_ATTACH` & reverse `DLL_PROCESS_DETACH`
 //! - Rollback on `DllMain` returning `FALSE` with zero leaked `.pdata` registrations
 
+use nyxia_hle::{nyxia_guest_fn, nyxia_guest_fn_ptr};
 use std::cell::RefCell;
 use std::fs;
 use std::path::PathBuf;
@@ -27,9 +28,11 @@ thread_local! {
     static EVENT_LOG: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
 }
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn host_record_event(code: u32) -> u64 {
     EVENT_LOG.with(|log| log.borrow_mut().push(code));
     1
+}
 }
 
 fn clear_events() {
@@ -689,8 +692,9 @@ fn live_boot_session_multi_dll_pdata_delay_load_and_reverse_detach_e2e() {
             },
         )
         .unwrap();
-    let rtl_pc_to_file_header: unsafe extern "win64" fn(usize, *mut usize) -> usize =
-        unsafe { std::mem::transmute(rtl_pc_fn_addr) };
+    let rtl_pc_to_file_header: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(usize, *mut usize) -> usize
+    ) = unsafe { std::mem::transmute(rtl_pc_fn_addr) };
 
     let mut out_base = 0usize;
     assert_eq!(
@@ -1073,12 +1077,14 @@ fn windows_x64_static_tls_gs_58_execution_and_host_tls_preservation() {
         static HOST_TLS_COUNTER: Cell<u32> = const { Cell::new(0) };
     }
 
+    nyxia_guest_fn! {
     extern "win64" fn host_tls_tick() -> u32 {
-        HOST_TLS_COUNTER.with(|c| {
-            let next = c.get() + 1;
-            c.set(next);
-            next
-        })
+            HOST_TLS_COUNTER.with(|c| {
+                let next = c.get() + 1;
+                c.set(next);
+                next
+            })
+        }
     }
 
     let mut exports = make_test_exports();
@@ -1646,9 +1652,9 @@ fn system_and_windows_directory_w_exports_work() {
         )
         .expect("GetWindowsDirectoryW must be registered");
 
-    let get_sys_dir: unsafe extern "win64" fn(*mut u16, u32) -> u32 =
+    let get_sys_dir: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut u16, u32) -> u32) =
         unsafe { std::mem::transmute(sys_addr) };
-    let get_win_dir: unsafe extern "win64" fn(*mut u16, u32) -> u32 =
+    let get_win_dir: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut u16, u32) -> u32) =
         unsafe { std::mem::transmute(win_addr) };
 
     let mut buf = [0u16; 64];
@@ -1669,12 +1675,14 @@ fn create_thread_invokes_thread_attach_and_detach_tls_callbacks() {
     use std::sync::Mutex;
 
     static THREAD_TLS_EVENTS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+    nyxia_guest_fn! {
     unsafe extern "win64" fn record_thread_tls_event(code: u32) -> u64 {
-        THREAD_TLS_EVENTS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(code);
-        1
+            THREAD_TLS_EVENTS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(code);
+            1
+        }
     }
 
     THREAD_TLS_EVENTS
@@ -1807,20 +1815,22 @@ fn windows_x64_slot0_local_exec_and_6arg_trampoline_roundtrip() {
         static HOST_SLOT0_COUNTER: std::cell::Cell<u64> = const { std::cell::Cell::new(100) };
     }
 
+    nyxia_guest_fn! {
     unsafe extern "win64" fn six_arg_host_tls_thunk(
-        a1: u64,
-        a2: u64,
-        a3: u64,
-        a4: u64,
-        a5: u64,
-        a6: u64,
-    ) -> u64 {
-        let prev = HOST_SLOT0_COUNTER.with(|c| {
-            let v = c.get();
-            c.set(v + 1);
-            v
-        });
-        a1 + a2 * 2 + a3 * 3 + a4 * 4 + a5 * 5 + a6 * 6 + prev
+            a1: u64,
+            a2: u64,
+            a3: u64,
+            a4: u64,
+            a5: u64,
+            a6: u64,
+        ) -> u64 {
+            let prev = HOST_SLOT0_COUNTER.with(|c| {
+                let v = c.get();
+                c.set(v + 1);
+                v
+            });
+            a1 + a2 * 2 + a3 * 3 + a4 * 4 + a5 * 5 + a6 * 6 + prev
+        }
     }
 
     assert!(nyxia_hle::tls_bridge::slot0_bridge_available());
@@ -1971,21 +1981,23 @@ fn windows_x64_slot0_exit_process_restores_host_tls_and_ret_sp() {
 fn windows_x64_slot0_seh_unwinds_through_bridge_to_guest_handler() {
     use nyxia_hle::{KernelContext, RuntimeFunction};
 
+    nyxia_guest_fn! {
     unsafe extern "win64" fn host_raise_seh_thunk() -> u64 {
-        #[link(name = "kernel32")]
-        unsafe extern "system" {
-            fn RaiseException(
-                dw_exception_code: u32,
-                dw_exception_flags: u32,
-                n_number_of_arguments: u32,
-                lp_arguments: *const usize,
-            );
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn RaiseException(
+                    dw_exception_code: u32,
+                    dw_exception_flags: u32,
+                    n_number_of_arguments: u32,
+                    lp_arguments: *const usize,
+                );
+            }
+            // SAFETY: Raises a non-continuable-style custom SEH exception so Windows
+            // `RtlDispatchException` walks through `nyxia_guest_to_host_bridge`'s `.pdata`
+            // frame to the guest caller's `.pdata` exception handler.
+            unsafe { RaiseException(0xE000_5E40, 0, 0, std::ptr::null()) };
+            0
         }
-        // SAFETY: Raises a non-continuable-style custom SEH exception so Windows
-        // `RtlDispatchException` walks through `nyxia_guest_to_host_bridge`'s `.pdata`
-        // frame to the guest caller's `.pdata` exception handler.
-        unsafe { RaiseException(0xE000_5E40, 0, 0, std::ptr::null()) };
-        0
     }
 
     #[link(name = "kernel32")]
@@ -2108,22 +2120,24 @@ fn windows_x64_slot0_seh_unwinds_through_bridge_to_guest_handler() {
 
     // Also verify ExceptionContinueExecution (0xE000_5E41) preserves host TLS in the resumed
     // host thunk, and ExceptionContinueSearch preserves host TLS for outer host handlers.
+    nyxia_guest_fn! {
     unsafe extern "win64" fn host_continue_exec_thunk() -> u64 {
-        std::thread_local! {
-            static HOST_RESUME_TLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0xBEEF_4242) };
+            std::thread_local! {
+                static HOST_RESUME_TLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0xBEEF_4242) };
+            }
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn RaiseException(
+                    dw_exception_code: u32,
+                    dw_exception_flags: u32,
+                    n_number_of_arguments: u32,
+                    lp_arguments: *const usize,
+                );
+            }
+            unsafe { RaiseException(0xE000_5E41, 0, 0, std::ptr::null()) };
+            assert_eq!(HOST_RESUME_TLS.with(std::cell::Cell::get), 0xBEEF_4242);
+            0xBEEF_4242
         }
-        #[link(name = "kernel32")]
-        unsafe extern "system" {
-            fn RaiseException(
-                dw_exception_code: u32,
-                dw_exception_flags: u32,
-                n_number_of_arguments: u32,
-                lp_arguments: *const usize,
-            );
-        }
-        unsafe { RaiseException(0xE000_5E41, 0, 0, std::ptr::null()) };
-        assert_eq!(HOST_RESUME_TLS.with(std::cell::Cell::get), 0xBEEF_4242);
-        0xBEEF_4242
     }
     ctx.modules().register_export(
         "test_hle",
@@ -2262,161 +2276,173 @@ mod dispatch164_tests {
             .expect("child test observations initialized")
     }
 
+    nyxia_guest_fn! {
     unsafe extern "win64" fn host_record_event(code: u32, guest_tls: u32) -> u64 {
-        let mut guard = OBSERVATIONS.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(state) = guard.as_mut() {
-            state.host_tls_ok &= host_tls_checks_pass(state);
-            state.guest_tls_ok &= guest_tls == TLS_VALUE;
-            state.events.push(code);
+            let mut guard = OBSERVATIONS.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(state) = guard.as_mut() {
+                state.host_tls_ok &= host_tls_checks_pass(state);
+                state.guest_tls_ok &= guest_tls == TLS_VALUE;
+                state.events.push(code);
+            }
+            1
         }
-        1
     }
 
+    nyxia_guest_fn! {
     unsafe extern "win64" fn host_observe_veh(ptrs: *mut ExceptionPointers, guest_tls: u32) -> u64 {
-        let mut guard = OBSERVATIONS.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(state) = guard.as_mut() {
-            state.host_tls_ok &= host_tls_checks_pass(state);
-            state.guest_tls_ok &= guest_tls == TLS_VALUE;
-            let mut pointers_nonnull = false;
-            let mut record_code_ok = false;
-            let mut context_was_null = true;
-            let mut exception_address_was_null = true;
-            let mut rip_in_module = false;
-            if !ptrs.is_null() {
-                // SAFETY: OS-provided EXCEPTION_POINTERS supplied through the guest handler.
-                let pointers = unsafe { &*ptrs };
-                context_was_null = pointers.context_record.is_null();
-                if !pointers.exception_record.is_null() {
-                    // SAFETY: OS-provided EXCEPTION_RECORD pointer.
-                    let record = unsafe { &*pointers.exception_record };
-                    pointers_nonnull = !pointers.context_record.is_null();
-                    record_code_ok = record.exception_code == EXCEPTION_BREAKPOINT;
-                    exception_address_was_null = record.exception_address.is_null();
+            let mut guard = OBSERVATIONS.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(state) = guard.as_mut() {
+                state.host_tls_ok &= host_tls_checks_pass(state);
+                state.guest_tls_ok &= guest_tls == TLS_VALUE;
+                let mut pointers_nonnull = false;
+                let mut record_code_ok = false;
+                let mut context_was_null = true;
+                let mut exception_address_was_null = true;
+                let mut rip_in_module = false;
+                if !ptrs.is_null() {
+                    // SAFETY: OS-provided EXCEPTION_POINTERS supplied through the guest handler.
+                    let pointers = unsafe { &*ptrs };
+                    context_was_null = pointers.context_record.is_null();
+                    if !pointers.exception_record.is_null() {
+                        // SAFETY: OS-provided EXCEPTION_RECORD pointer.
+                        let record = unsafe { &*pointers.exception_record };
+                        pointers_nonnull = !pointers.context_record.is_null();
+                        record_code_ok = record.exception_code == EXCEPTION_BREAKPOINT;
+                        exception_address_was_null = record.exception_address.is_null();
+                    }
+                    if !pointers.context_record.is_null() {
+                        // SAFETY: OS-provided CONTEXT pointer with documented Rip offset.
+                        let context = unsafe { &*pointers.context_record.cast::<Win64ContextPrefix>() };
+                        let rip = context.rip as usize;
+                        rip_in_module =
+                            nyxia_hle::lookup_module_base_for_pc(rip) == Some(state.expected_base);
+                    }
                 }
-                if !pointers.context_record.is_null() {
-                    // SAFETY: OS-provided CONTEXT pointer with documented Rip offset.
-                    let context = unsafe { &*pointers.context_record.cast::<Win64ContextPrefix>() };
-                    let rip = context.rip as usize;
-                    rip_in_module =
-                        nyxia_hle::lookup_module_base_for_pc(rip) == Some(state.expected_base);
-                }
+                state.pointers_nonnull &= pointers_nonnull;
+                state.record_code_ok &= record_code_ok;
+                state.context_was_null &= context_was_null;
+                state.exception_address_was_null &= exception_address_was_null;
+                state.rip_in_module &= rip_in_module;
+                state.veh_observe_count = state.veh_observe_count.saturating_add(1);
+                state.events.push(0xA0);
             }
-            state.pointers_nonnull &= pointers_nonnull;
-            state.record_code_ok &= record_code_ok;
-            state.context_was_null &= context_was_null;
-            state.exception_address_was_null &= exception_address_was_null;
-            state.rip_in_module &= rip_in_module;
-            state.veh_observe_count = state.veh_observe_count.saturating_add(1);
-            state.events.push(0xA0);
+            1
         }
-        1
     }
 
+    nyxia_guest_fn! {
     unsafe extern "win64" fn host_observe_filter(
-        ptrs: *mut ExceptionPointers,
-        guest_tls: u32,
-    ) -> u64 {
-        let mut guard = OBSERVATIONS.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(state) = guard.as_mut() {
-            state.host_tls_ok &= host_tls_checks_pass(state);
-            state.guest_tls_ok &= guest_tls == TLS_VALUE;
-            let mut pointers_nonnull = false;
-            let mut record_code_ok = false;
-            let mut context_was_null = true;
-            let mut exception_address_was_null = true;
-            let mut rip_in_module = false;
-            if !ptrs.is_null() {
-                // SAFETY: OS-provided EXCEPTION_POINTERS supplied through the guest filter.
-                let pointers = unsafe { &*ptrs };
-                context_was_null = pointers.context_record.is_null();
-                if !pointers.exception_record.is_null() {
-                    // SAFETY: OS-provided EXCEPTION_RECORD pointer.
-                    let record = unsafe { &*pointers.exception_record };
-                    pointers_nonnull = !pointers.context_record.is_null();
-                    record_code_ok = record.exception_code == EXCEPTION_BREAKPOINT;
-                    exception_address_was_null = record.exception_address.is_null();
+            ptrs: *mut ExceptionPointers,
+            guest_tls: u32,
+        ) -> u64 {
+            let mut guard = OBSERVATIONS.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(state) = guard.as_mut() {
+                state.host_tls_ok &= host_tls_checks_pass(state);
+                state.guest_tls_ok &= guest_tls == TLS_VALUE;
+                let mut pointers_nonnull = false;
+                let mut record_code_ok = false;
+                let mut context_was_null = true;
+                let mut exception_address_was_null = true;
+                let mut rip_in_module = false;
+                if !ptrs.is_null() {
+                    // SAFETY: OS-provided EXCEPTION_POINTERS supplied through the guest filter.
+                    let pointers = unsafe { &*ptrs };
+                    context_was_null = pointers.context_record.is_null();
+                    if !pointers.exception_record.is_null() {
+                        // SAFETY: OS-provided EXCEPTION_RECORD pointer.
+                        let record = unsafe { &*pointers.exception_record };
+                        pointers_nonnull = !pointers.context_record.is_null();
+                        record_code_ok = record.exception_code == EXCEPTION_BREAKPOINT;
+                        exception_address_was_null = record.exception_address.is_null();
+                    }
+                    if !pointers.context_record.is_null() {
+                        // SAFETY: OS-provided CONTEXT pointer with documented Rip offset.
+                        let context = unsafe { &*pointers.context_record.cast::<Win64ContextPrefix>() };
+                        let rip = context.rip as usize;
+                        rip_in_module =
+                            nyxia_hle::lookup_module_base_for_pc(rip) == Some(state.expected_base);
+                    }
                 }
-                if !pointers.context_record.is_null() {
-                    // SAFETY: OS-provided CONTEXT pointer with documented Rip offset.
-                    let context = unsafe { &*pointers.context_record.cast::<Win64ContextPrefix>() };
-                    let rip = context.rip as usize;
-                    rip_in_module =
-                        nyxia_hle::lookup_module_base_for_pc(rip) == Some(state.expected_base);
-                }
+                state.pointers_nonnull &= pointers_nonnull;
+                state.record_code_ok &= record_code_ok;
+                state.context_was_null &= context_was_null;
+                state.exception_address_was_null &= exception_address_was_null;
+                state.rip_in_module &= rip_in_module;
+                state.filter_observe_count = state.filter_observe_count.saturating_add(1);
+                state.events.push(0xF1);
             }
-            state.pointers_nonnull &= pointers_nonnull;
-            state.record_code_ok &= record_code_ok;
-            state.context_was_null &= context_was_null;
-            state.exception_address_was_null &= exception_address_was_null;
-            state.rip_in_module &= rip_in_module;
-            state.filter_observe_count = state.filter_observe_count.saturating_add(1);
-            state.events.push(0xF1);
+            1
         }
-        1
     }
 
+    nyxia_guest_fn! {
     unsafe extern "win64" fn host_observe_synthetic(
-        ptrs: *mut ExceptionPointers,
-        guest_tls: u32,
-    ) -> u64 {
-        let mut guard = OBSERVATIONS.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(state) = guard.as_mut() {
-            state.host_tls_ok &= host_tls_checks_pass(state);
-            state.guest_tls_ok &= guest_tls == TLS_VALUE;
-            let mut pointers_nonnull = false;
-            let mut record_code_ok = false;
-            let mut context_was_null = false;
-            let mut exception_address_was_null = false;
-            if !ptrs.is_null() {
-                // SAFETY: Synthetic stack EXCEPTION_POINTERS supplied by the HLE helper.
-                let pointers = unsafe { &*ptrs };
-                context_was_null = pointers.context_record.is_null();
-                if !pointers.exception_record.is_null() {
-                    // SAFETY: Synthetic stack EXCEPTION_RECORD from the HLE helper.
-                    let record = unsafe { &*pointers.exception_record };
-                    pointers_nonnull = true;
-                    record_code_ok =
-                        record.exception_code == SYMBOLIC_CODE && record.exception_record.is_null();
-                    exception_address_was_null = record.exception_address.is_null();
+            ptrs: *mut ExceptionPointers,
+            guest_tls: u32,
+        ) -> u64 {
+            let mut guard = OBSERVATIONS.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(state) = guard.as_mut() {
+                state.host_tls_ok &= host_tls_checks_pass(state);
+                state.guest_tls_ok &= guest_tls == TLS_VALUE;
+                let mut pointers_nonnull = false;
+                let mut record_code_ok = false;
+                let mut context_was_null = false;
+                let mut exception_address_was_null = false;
+                if !ptrs.is_null() {
+                    // SAFETY: Synthetic stack EXCEPTION_POINTERS supplied by the HLE helper.
+                    let pointers = unsafe { &*ptrs };
+                    context_was_null = pointers.context_record.is_null();
+                    if !pointers.exception_record.is_null() {
+                        // SAFETY: Synthetic stack EXCEPTION_RECORD from the HLE helper.
+                        let record = unsafe { &*pointers.exception_record };
+                        pointers_nonnull = true;
+                        record_code_ok =
+                            record.exception_code == SYMBOLIC_CODE && record.exception_record.is_null();
+                        exception_address_was_null = record.exception_address.is_null();
+                    }
                 }
+                state.pointers_nonnull &= pointers_nonnull;
+                state.record_code_ok &= record_code_ok;
+                state.context_was_null &= context_was_null;
+                state.exception_address_was_null &= exception_address_was_null;
+                state.synthetic_observe_count = state.synthetic_observe_count.saturating_add(1);
+                state.events.push(0x516);
             }
-            state.pointers_nonnull &= pointers_nonnull;
-            state.record_code_ok &= record_code_ok;
-            state.context_was_null &= context_was_null;
-            state.exception_address_was_null &= exception_address_was_null;
-            state.synthetic_observe_count = state.synthetic_observe_count.saturating_add(1);
-            state.events.push(0x516);
+            1
         }
-        1
     }
 
+    nyxia_guest_fn! {
     unsafe extern "win64" fn host_unexpected_filter_called() -> u64 {
-        let mut guard = OBSERVATIONS.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(state) = guard.as_mut() {
-            state.unexpected_filter_calls = state.unexpected_filter_calls.saturating_add(1);
-            state.events.push(0xBAD);
+            let mut guard = OBSERVATIONS.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(state) = guard.as_mut() {
+                state.unexpected_filter_calls = state.unexpected_filter_calls.saturating_add(1);
+                state.events.push(0xBAD);
+            }
+            1
         }
-        1
     }
 
+    nyxia_guest_fn! {
     unsafe extern "win64" fn host_observe_guest_tls(
-        tag: u32,
-        gs_ptr: u64,
-        slot0: u32,
-        slot1: u32,
-    ) -> u64 {
-        let mut guard = OBSERVATIONS.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(state) = guard.as_mut() {
-            state.host_tls_ok &= host_tls_checks_pass(state);
-            state.probes.push(GuestTlsProbe {
-                tag,
-                gs: gs_ptr as usize,
-                slot0,
-                slot1,
-            });
-            state.events.push(tag);
+            tag: u32,
+            gs_ptr: u64,
+            slot0: u32,
+            slot1: u32,
+        ) -> u64 {
+            let mut guard = OBSERVATIONS.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(state) = guard.as_mut() {
+                state.host_tls_ok &= host_tls_checks_pass(state);
+                state.probes.push(GuestTlsProbe {
+                    tag,
+                    gs: gs_ptr as usize,
+                    slot0,
+                    slot1,
+                });
+                state.events.push(tag);
+            }
+            1
         }
-        1
     }
 
     fn is_child() -> bool {

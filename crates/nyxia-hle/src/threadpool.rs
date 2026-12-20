@@ -170,6 +170,7 @@ fn sleep_interruptible(
     }
 }
 
+nyxia_guest_fn! {
 /// `CreateThreadpoolWork(pfnwk, pv, pcbe)`.
 pub extern "win64" fn win64_create_threadpool_work(
     pfnwk: usize,
@@ -197,7 +198,9 @@ pub extern "win64" fn win64_create_threadpool_work(
     set_last_error(ERROR_SUCCESS);
     handle
 }
+}
 
+nyxia_guest_fn! {
 /// `SubmitThreadpoolWork(pwk)`.
 pub extern "win64" fn win64_submit_threadpool_work(pwk: usize) {
     let state = WORK_TABLE
@@ -231,10 +234,11 @@ pub extern "win64" fn win64_submit_threadpool_work(pwk: usize) {
         };
         if !state.cancelled.load(Ordering::Acquire)
             && state.generation.load(Ordering::Acquire) == generation
+            && crate::error::may_invoke_guest_callback(state.callback)
         {
             let mut worker_ctx = enter_tp_worker_ctx(parent_ctx.as_ref(), catch_faults);
             // SAFETY: `state.callback` is a guest `PTP_WORK_CALLBACK`.
-            let cb: unsafe extern "win64" fn(usize, usize, usize) =
+            let cb: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(usize, usize, usize)) =
                 unsafe { std::mem::transmute(state.callback) };
             let _ = invoke_tp_callback(
                 parent_ctx.as_ref(),
@@ -247,7 +251,9 @@ pub extern "win64" fn win64_submit_threadpool_work(pwk: usize) {
         }
     });
 }
+}
 
+nyxia_guest_fn! {
 /// `WaitForThreadpoolWorkCallbacks(pwk, fCancelPendingCallbacks)`.
 pub extern "win64" fn win64_wait_for_threadpool_work_callbacks(
     pwk: usize,
@@ -270,7 +276,9 @@ pub extern "win64" fn win64_wait_for_threadpool_work_callbacks(
         count = state.cv.wait(count).unwrap_or_else(|e| e.into_inner());
     }
 }
+}
 
+nyxia_guest_fn! {
 /// `CloseThreadpoolWork(pwk)`.
 pub extern "win64" fn win64_close_threadpool_work(pwk: usize) {
     if let Some(state) = WORK_TABLE
@@ -282,7 +290,9 @@ pub extern "win64" fn win64_close_threadpool_work(pwk: usize) {
         state.generation.fetch_add(1, Ordering::AcqRel);
     }
 }
+}
 
+nyxia_guest_fn! {
 /// `CreateThreadpoolTimer(pfnti, pv, pcbe)`.
 pub extern "win64" fn win64_create_threadpool_timer(
     pfnti: usize,
@@ -310,7 +320,9 @@ pub extern "win64" fn win64_create_threadpool_timer(
     set_last_error(ERROR_SUCCESS);
     handle
 }
+}
 
+nyxia_guest_fn! {
 /// `SetThreadpoolTimer(pti, pftDueTime, msPeriod, msWindowLength)`.
 ///
 /// # Safety
@@ -376,8 +388,11 @@ pub unsafe extern "win64" fn win64_set_threadpool_timer(
                 if let Some(ref c) = parent_ctx {
                     c.modules().sync_active_guest_static_tls();
                 }
+                if !crate::error::may_invoke_guest_callback(state.callback) {
+                    break;
+                }
                 // SAFETY: `state.callback` is a guest `PTP_TIMER_CALLBACK`.
-                let cb: unsafe extern "win64" fn(usize, usize, usize) =
+                let cb: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(usize, usize, usize)) =
                     unsafe { std::mem::transmute(state.callback) };
                 let notify_tls_attach = !tls_attached;
                 tls_attached = true;
@@ -406,7 +421,9 @@ pub unsafe extern "win64" fn win64_set_threadpool_timer(
         }
     });
 }
+}
 
+nyxia_guest_fn! {
 /// `WaitForThreadpoolTimerCallbacks(pti, fCancelPendingCallbacks)`.
 pub extern "win64" fn win64_wait_for_threadpool_timer_callbacks(
     pti: usize,
@@ -429,7 +446,9 @@ pub extern "win64" fn win64_wait_for_threadpool_timer_callbacks(
         count = state.cv.wait(count).unwrap_or_else(|e| e.into_inner());
     }
 }
+}
 
+nyxia_guest_fn! {
 /// `CloseThreadpoolTimer(pti)`.
 pub extern "win64" fn win64_close_threadpool_timer(pti: usize) {
     if let Some(state) = TIMER_TABLE
@@ -441,7 +460,9 @@ pub extern "win64" fn win64_close_threadpool_timer(pti: usize) {
         state.generation.fetch_add(1, Ordering::AcqRel);
     }
 }
+}
 
+nyxia_guest_fn! {
 /// `CreateThreadpoolWait(pfnwa, pv, pcbe)`.
 pub extern "win64" fn win64_create_threadpool_wait(
     pfnwa: usize,
@@ -469,7 +490,9 @@ pub extern "win64" fn win64_create_threadpool_wait(
     set_last_error(ERROR_SUCCESS);
     handle
 }
+}
 
+nyxia_guest_fn! {
 /// `SetThreadpoolWait(pwa, h, pftTimeout)`.
 ///
 /// # Safety
@@ -545,10 +568,11 @@ pub unsafe extern "win64" fn win64_set_threadpool_wait(
         };
         if !state.cancelled.load(Ordering::Acquire)
             && state.generation.load(Ordering::Acquire) == generation
+            && crate::error::may_invoke_guest_callback(state.callback)
         {
             let mut worker_ctx = enter_tp_worker_ctx(parent_ctx.as_ref(), catch_faults);
             // SAFETY: `state.callback` is a guest `PTP_WAIT_CALLBACK`.
-            let cb: unsafe extern "win64" fn(usize, usize, usize, u32) =
+            let cb: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(usize, usize, usize, u32)) =
                 unsafe { std::mem::transmute(state.callback) };
             let _ = invoke_tp_callback(
                 parent_ctx.as_ref(),
@@ -561,7 +585,9 @@ pub unsafe extern "win64" fn win64_set_threadpool_wait(
         }
     });
 }
+}
 
+nyxia_guest_fn! {
 /// `WaitForThreadpoolWaitCallbacks(pwa, fCancelPendingCallbacks)`.
 pub extern "win64" fn win64_wait_for_threadpool_wait_callbacks(
     pwa: usize,
@@ -584,7 +610,9 @@ pub extern "win64" fn win64_wait_for_threadpool_wait_callbacks(
         count = state.cv.wait(count).unwrap_or_else(|e| e.into_inner());
     }
 }
+}
 
+nyxia_guest_fn! {
 /// `CloseThreadpoolWait(pwa)`.
 pub extern "win64" fn win64_close_threadpool_wait(pwa: usize) {
     if let Some(state) = WAIT_TABLE
@@ -596,18 +624,26 @@ pub extern "win64" fn win64_close_threadpool_wait(pwa: usize) {
         state.generation.fetch_add(1, Ordering::AcqRel);
     }
 }
+}
 
+nyxia_guest_fn! {
 /// `CallbackMayRunLong(pci)`.
 pub extern "win64" fn win64_callback_may_run_long(_pci: usize) -> i32 {
     1
 }
+}
 
+nyxia_guest_fn! {
 /// `DisassociateCurrentThreadFromCallback(pci)`.
 pub extern "win64" fn win64_disassociate_current_thread_from_callback(_pci: usize) {}
+}
 
+nyxia_guest_fn! {
 /// `FreeLibraryWhenCallbackReturns(pci, mod)`.
 pub extern "win64" fn win64_free_library_when_callback_returns(_pci: usize, _mod_handle: usize) {}
+}
 
+nyxia_guest_fn! {
 /// `QueueUserWorkItem(Function, Context, Flags)`.
 pub extern "win64" fn win64_queue_user_work_item(
     function: usize,
@@ -615,6 +651,10 @@ pub extern "win64" fn win64_queue_user_work_item(
     _flags: u32,
 ) -> i32 {
     if function == 0 {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    if !crate::error::may_invoke_guest_callback(function) {
         set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
@@ -630,7 +670,7 @@ pub extern "win64" fn win64_queue_user_work_item(
     std::thread::spawn(move || {
         let mut worker_ctx = enter_tp_worker_ctx(parent_ctx.as_ref(), catch_faults);
         // SAFETY: `function` is a guest `LPTHREAD_START_ROUTINE`.
-        let cb: unsafe extern "win64" fn(usize) -> u32 = unsafe { std::mem::transmute(function) };
+        let cb: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(usize) -> u32)= unsafe { std::mem::transmute(function) };
         let _ = invoke_tp_callback(
             parent_ctx.as_ref(),
             worker_ctx.as_mut(),
@@ -644,6 +684,7 @@ pub extern "win64" fn win64_queue_user_work_item(
     });
     set_last_error(ERROR_SUCCESS);
     1
+}
 }
 
 /// Register all Win32 Threadpool exports on `"kernelbase"` (aliased to `"kernel32"`).

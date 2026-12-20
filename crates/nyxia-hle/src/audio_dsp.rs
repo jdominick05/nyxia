@@ -243,6 +243,7 @@ static APU_HEAP: LazyLock<Mutex<ApuHeapState>> = LazyLock::new(|| Mutex::new(Apu
 // acphal.dll — APU Heap Manager & ACP HAL
 // ============================================================================
 
+nyxia_guest_fn! {
 /// `ApuCreateHeap(cachedSizeInBytes, nonCachedSizeInBytes)`.
 pub unsafe extern "win64" fn win64_apu_create_heap(
     cached_size_in_bytes: u32,
@@ -259,7 +260,9 @@ pub unsafe extern "win64" fn win64_apu_create_heap(
         .saturating_add(non_cached_size_in_bytes);
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 /// `ApuAlloc(ppVirtualAddress, pHeapAddress, sizeInBytes, alignmentInBytes, flags)`.
 pub unsafe extern "win64" fn win64_apu_alloc(
     pp_virtual_address: *mut *mut c_void,
@@ -319,7 +322,9 @@ pub unsafe extern "win64" fn win64_apu_alloc(
     }
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 /// `ApuFree(pVirtualAddress)`.
 pub unsafe extern "win64" fn win64_apu_free(p_virtual_address: *mut c_void) -> i32 {
     if p_virtual_address.is_null() {
@@ -337,7 +342,9 @@ pub unsafe extern "win64" fn win64_apu_free(p_virtual_address: *mut c_void) -> i
     unsafe { dealloc(alloc.ptr as *mut u8, alloc.layout) };
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 /// `ApuIsVirtualAddressValid(pVirtualAddress, sizeInBytes)` — returns `BOOL` (`1` or `0`).
 pub unsafe extern "win64" fn win64_apu_is_virtual_address_valid(
     p_virtual_address: *const c_void,
@@ -357,7 +364,9 @@ pub unsafe extern "win64" fn win64_apu_is_virtual_address_valid(
         .any(|a| addr >= a.ptr && end <= a.ptr.saturating_add(a.size));
     i32::from(valid)
 }
+}
 
+nyxia_guest_fn! {
 /// `ApuMapVirtualAddress(pVirtualAddress)` — returns 32-bit APU address or `0`.
 pub unsafe extern "win64" fn win64_apu_map_virtual_address(
     p_virtual_address: *const c_void,
@@ -374,7 +383,9 @@ pub unsafe extern "win64" fn win64_apu_map_virtual_address(
     }
     0
 }
+}
 
+nyxia_guest_fn! {
 /// `ApuMapApuAddress(apuAddress)` — returns virtual address or null.
 pub unsafe extern "win64" fn win64_apu_map_apu_address(apu_address: u32) -> *mut c_void {
     if apu_address == 0 {
@@ -389,6 +400,7 @@ pub unsafe extern "win64" fn win64_apu_map_apu_address(apu_address: u32) -> *mut
         }
     }
     ptr::null_mut()
+}
 }
 
 /// Clean-room vtable for the non-`IUnknown` `IAcpHal` C++ interface (`acphal.h`).
@@ -406,36 +418,42 @@ pub unsafe extern "win64" fn win64_apu_map_apu_address(apu_address: u32) -> *mut
 #[repr(C)]
 pub struct IAcpHalVtbl {
     /// Slot 0 (`+0x00`): `Connect(numCommands, numMessages) -> HRESULT`.
-    pub connect: unsafe extern "win64" fn(
-        this: *mut c_void,
-        command_queue_length: u32,
-        message_queue_length: u32,
-    ) -> i32,
+    pub connect: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            this: *mut c_void,
+            command_queue_length: u32,
+            message_queue_length: u32,
+        ) -> i32
+    ),
     /// Slot 1 (`+0x08`): `Disconnect() -> HRESULT`.
-    pub disconnect: unsafe extern "win64" fn(this: *mut c_void) -> i32,
+    pub disconnect: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(this: *mut c_void) -> i32),
     /// Slot 2 (`+0x10`): `SubmitCommand(commandType, commandId, audioFrame, pCommandData, notification) -> HRESULT`.
     ///
     /// In headless silent-DSP sink mode, validates connection state and queue
     /// capacity, records metadata in the bounded software ring log, retires the
     /// command immediately, and returns `S_OK`.
-    pub submit_command: unsafe extern "win64" fn(
-        this: *mut c_void,
-        command_type: u32,
-        command_id: u64,
-        audio_frame: u32,
-        command_data: *const c_void,
-        notification: u32,
-    ) -> i32,
+    pub submit_command: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            this: *mut c_void,
+            command_type: u32,
+            command_id: u64,
+            audio_frame: u32,
+            command_data: *const c_void,
+            notification: u32,
+        ) -> i32
+    ),
     /// Slot 3 (`+0x18`): `PopMessage(pMessage) -> bool`.
     ///
     /// Pops one queued message if present and returns `true`; in silent-sink
     /// mode the queue is empty, leaving `*message` untouched and returning
     /// `false`.
-    pub pop_message: unsafe extern "win64" fn(this: *mut c_void, message: *mut c_void) -> bool,
+    pub pop_message: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(this: *mut c_void, message: *mut c_void) -> bool
+    ),
     /// Slot 4 (`+0x20`): `GetNumMessages() -> UINT32`.
-    pub get_num_messages: unsafe extern "win64" fn(this: *mut c_void) -> u32,
+    pub get_num_messages: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(this: *mut c_void) -> u32),
     /// Slot 5 (`+0x28`): Assumed clean-room teardown slot releasing the instance.
-    pub release: unsafe extern "win64" fn(this: *mut c_void) -> u32,
+    pub release: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(this: *mut c_void) -> u32),
 }
 
 /// Recorded metadata for a command accepted by `IAcpHal::SubmitCommand` in
@@ -560,6 +578,7 @@ static ACP_HAL_VTBL: LazyLock<IAcpHalVtbl> = LazyLock::new(|| {
     vtbl
 });
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn acp_hal_connect(
     this: *mut c_void,
     command_queue_length: u32,
@@ -610,7 +629,9 @@ unsafe extern "win64" fn acp_hal_connect(
     ));
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn acp_hal_disconnect(this: *mut c_void) -> i32 {
     if this.is_null() {
         return E_INVALIDARG;
@@ -636,7 +657,9 @@ unsafe extern "win64" fn acp_hal_disconnect(this: *mut c_void) -> i32 {
     crate::trace::record_hle_call(format!("IAcpHal::Disconnect() -> {S_OK:#x}"));
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 /// Headless silent-DSP sink implementation of `IAcpHal::SubmitCommand`.
 ///
 /// Validates `this`, connection state, and non-zero command queue capacity,
@@ -685,7 +708,9 @@ unsafe extern "win64" fn acp_hal_submit_command(
     }
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn acp_hal_pop_message(this: *mut c_void, message: *mut c_void) -> bool {
     if this.is_null() || message.is_null() {
         return false;
@@ -709,7 +734,9 @@ unsafe extern "win64" fn acp_hal_pop_message(this: *mut c_void, message: *mut c_
     }
     true
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn acp_hal_get_num_messages(this: *mut c_void) -> u32 {
     if this.is_null() {
         return 0;
@@ -721,7 +748,9 @@ unsafe extern "win64" fn acp_hal_get_num_messages(this: *mut c_void) -> u32 {
     let state = obj.state.lock().unwrap_or_else(|e| e.into_inner());
     state.messages.len() as u32
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn acp_hal_release(this: *mut c_void) -> u32 {
     if this.is_null() {
         return 0;
@@ -757,7 +786,9 @@ unsafe extern "win64" fn acp_hal_release(this: *mut c_void) -> u32 {
         }
     }
 }
+}
 
+nyxia_guest_fn! {
 /// `AcpHalCreate(ppAcpHal)`.
 ///
 /// Allocates a clean-room [`AcpHalObject`] implementing the non-`IUnknown`
@@ -791,7 +822,9 @@ pub unsafe extern "win64" fn win64_acp_hal_create(pp_acp_hal: *mut *mut c_void) 
     ));
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 /// `AcpHalAllocateShapeContexts(pShapeContexts)`.
 ///
 /// Allocates 64-byte-aligned zeroed shape context buffers and unique
@@ -942,7 +975,9 @@ pub unsafe extern "win64" fn win64_acp_hal_allocate_shape_contexts(
     ));
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 /// `AcpHalReleaseShapeContexts(pShapeContexts)`.
 ///
 /// Frees all tracked context buffers referenced by `p_shape_contexts->contexts`
@@ -993,11 +1028,13 @@ pub unsafe extern "win64" fn win64_acp_hal_release_shape_contexts(
     ));
     S_OK
 }
+}
 
 // ============================================================================
 // xapu.dll — XAPU Command Queue HLE (clean-room session lifecycle)
 // ============================================================================
 
+nyxia_guest_fn! {
 /// `XApuConnect(pInput, pOutput, pHandle)`.
 ///
 /// Creates a tracked opaque session handle. When `p_output` is non-null:
@@ -1096,7 +1133,9 @@ pub unsafe extern "win64" fn win64_xapu_connect(
     ));
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 /// `XApuDisconnect(handle)`.
 ///
 /// Validates and removes a tracked session handle, freeing any tracked
@@ -1128,7 +1167,9 @@ pub unsafe extern "win64" fn win64_xapu_disconnect(handle: *mut c_void) -> i32 {
     crate::trace::record_hle_call(format!("XApuDisconnect(handle={id:#x}) -> {S_OK:#x}"));
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 /// `XApuEnqueueCommand(handle, pCommand, sizeInBytes)`.
 ///
 /// Validates the active session handle and non-null command buffer when
@@ -1158,7 +1199,9 @@ pub unsafe extern "win64" fn win64_xapu_enqueue_command(
     ));
     E_NOTIMPL
 }
+}
 
+nyxia_guest_fn! {
 /// `XApuDequeueResult(handle, pResult, sizeInBytes)`.
 ///
 /// Validates the active session handle and non-null output buffer when
@@ -1185,7 +1228,9 @@ pub unsafe extern "win64" fn win64_xapu_dequeue_result(
     }
     S_FALSE
 }
+}
 
+nyxia_guest_fn! {
 /// `XApuGetResultCount(handle, pCount)`.
 ///
 /// Validates the active session handle and `p_count` before writing `0`.
@@ -1210,11 +1255,13 @@ pub unsafe extern "win64" fn win64_xapu_get_result_count(
     unsafe { *p_count = 0 };
     S_OK
 }
+}
 
 // ============================================================================
 // chad.dll — Xbox DSP HLE (headless silent-DSP session lifecycle)
 // ============================================================================
 
+nyxia_guest_fn! {
 /// `XDspConnectWithMaximumStreamLimit(baseBuffer, baseBufferLength, arg3, maxStreamLimit, flags, ppDsp)`.
 ///
 /// Registers an opaque silent-DSP session handle in the global session table
@@ -1273,7 +1320,9 @@ pub unsafe extern "win64" fn win64_xdsp_connect_with_max_stream_limit(
     ));
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 /// `XDspDisconnect(pDsp)`.
 ///
 /// Validates and removes a live silent-DSP session handle. Returns
@@ -1304,7 +1353,9 @@ pub unsafe extern "win64" fn win64_xdsp_disconnect(p_dsp: *mut c_void) -> i32 {
     ));
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 /// `XDspActivate(pDsp, ...)`.
 ///
 /// Accepts up to 4 Win64 register parameters (`rcx`, `rdx`, `r8`, `r9`) without
@@ -1353,7 +1404,9 @@ pub unsafe extern "win64" fn win64_xdsp_activate(
     }
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 /// `XDspDeactivate(pDsp)`.
 ///
 /// Decrements the reference-counted `active_count` for a live silent-DSP
@@ -1401,7 +1454,9 @@ pub unsafe extern "win64" fn win64_xdsp_deactivate(p_dsp: *mut c_void) -> i32 {
         }
     }
 }
+}
 
+nyxia_guest_fn! {
 /// `XDspSubmitCommand(pDsp, pCommand, sizeInBytes)`.
 ///
 /// Uses the 3-argument Win64 register ABI without ever dereferencing
@@ -1465,6 +1520,7 @@ pub unsafe extern "win64" fn win64_xdsp_submit_command(
         ));
     }
     S_OK
+}
 }
 
 /// Register all `acphal.dll`, `xapu.dll`, and `chad.dll` exports.

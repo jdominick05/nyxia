@@ -25,7 +25,7 @@ pub const XBOX_ALLOCATOR_EXT_SLOT_COUNT: usize = 7;
 /// Only `this` (`rcx`) and up to three register arguments (`rdx`, `r8`, `r9`) are passed;
 /// discovery stubs never dereference any pointer or print raw guest addresses.
 pub type XboxCommandAllocatorExtFn =
-    unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> HRESULT;
+    nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> HRESULT);
 
 /// Process-wide registry of live `ID3D12CommandAllocator` COM object pointers.
 ///
@@ -89,20 +89,25 @@ pub struct ID3D12CommandAllocatorVtbl {
     /// `IUnknown` base (slots `0..=2`).
     pub unknown: IUnknownVtbl,
     /// `ID3D12Object::GetPrivateData` (slot `3`).
-    pub get_private_data:
-        unsafe extern "win64" fn(*mut c_void, *const GUID, *mut u32, *mut c_void) -> HRESULT,
+    pub get_private_data: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, *const GUID, *mut u32, *mut c_void) -> HRESULT
+    ),
     /// `ID3D12Object::SetPrivateData` (slot `4`).
-    pub set_private_data:
-        unsafe extern "win64" fn(*mut c_void, *const GUID, u32, *const c_void) -> HRESULT,
+    pub set_private_data: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, *const GUID, u32, *const c_void) -> HRESULT
+    ),
     /// `ID3D12Object::SetPrivateDataInterface` (slot `5`).
-    pub set_private_data_interface:
-        unsafe extern "win64" fn(*mut c_void, *const GUID, *const c_void) -> HRESULT,
+    pub set_private_data_interface: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, *const GUID, *const c_void) -> HRESULT
+    ),
     /// `ID3D12Object::SetName` (slot `6`).
-    pub set_name: unsafe extern "win64" fn(*mut c_void, *const u16) -> HRESULT,
+    pub set_name: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, *const u16) -> HRESULT),
     /// `ID3D12DeviceChild::GetDevice` (slot `7`).
-    pub get_device: unsafe extern "win64" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
+    pub get_device: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT
+    ),
     /// `ID3D12CommandAllocator::Reset` (slot `8`).
-    pub reset: unsafe extern "win64" fn(*mut c_void) -> HRESULT,
+    pub reset: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void) -> HRESULT),
     /// Nyxia-owned Xbox extension tail (slots `9..=15`, byte offset `0x48`).
     pub xbox_ext: [XboxCommandAllocatorExtFn; XBOX_ALLOCATOR_EXT_SLOT_COUNT],
 }
@@ -210,6 +215,7 @@ pub fn new_command_allocator(ty: D3D12_COMMAND_LIST_TYPE) -> ComPtr<ID3D12Comman
     new_command_allocator_for_origin(ty, DeviceOrigin::Windows)
 }
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn allocator_reset(this: *mut c_void) -> HRESULT {
     // SAFETY: Caller passes a valid `ID3D12CommandAllocator`.
     let Some(_obj) = (unsafe { ID3D12CommandAllocator::from_raw(this) }) else {
@@ -217,7 +223,9 @@ unsafe extern "win64" fn allocator_reset(this: *mut c_void) -> HRESULT {
     };
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win_allocator_ext_notimpl(
     _this: *mut c_void,
     _a1: usize,
@@ -226,7 +234,9 @@ unsafe extern "win64" fn win_allocator_ext_notimpl(
 ) -> HRESULT {
     E_NOTIMPL
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn xbox_allocator_set_allocation_callbacks(
     this: *mut c_void,
     callback: usize,
@@ -289,9 +299,11 @@ unsafe extern "win64" fn xbox_allocator_set_allocation_callbacks(
     }
     S_OK
 }
+}
 
 macro_rules! xbox_allocator_discovery_stub {
     ($name:ident, $slot:expr) => {
+        nyxia_guest_fn! {
         /// Traced `E_NOTIMPL` discovery stub that never dereferences pointers or logs raw addresses.
         unsafe extern "win64" fn $name(
             this: *mut c_void,
@@ -314,6 +326,7 @@ macro_rules! xbox_allocator_discovery_stub {
             }
             E_NOTIMPL
         }
+        }
     };
 }
 
@@ -324,6 +337,7 @@ xbox_allocator_discovery_stub!(xbox_allocator_ext_slot_13, 13);
 xbox_allocator_discovery_stub!(xbox_allocator_ext_slot_14, 14);
 xbox_allocator_discovery_stub!(xbox_allocator_ext_slot_15, 15);
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn stub_get_private_data(
     _this: *mut c_void,
     _guid: *const GUID,
@@ -332,7 +346,9 @@ unsafe extern "win64" fn stub_get_private_data(
 ) -> HRESULT {
     E_NOTIMPL
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn stub_set_private_data(
     _this: *mut c_void,
     _guid: *const GUID,
@@ -341,7 +357,9 @@ unsafe extern "win64" fn stub_set_private_data(
 ) -> HRESULT {
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn stub_set_private_data_interface(
     _this: *mut c_void,
     _guid: *const GUID,
@@ -349,11 +367,15 @@ unsafe extern "win64" fn stub_set_private_data_interface(
 ) -> HRESULT {
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn stub_set_name(_this: *mut c_void, _name: *const u16) -> HRESULT {
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn stub_get_device(
     _this: *mut c_void,
     _riid: *const GUID,
@@ -364,4 +386,5 @@ unsafe extern "win64" fn stub_get_device(
         unsafe { *ppv = std::ptr::null_mut() };
     }
     E_NOTIMPL
+}
 }

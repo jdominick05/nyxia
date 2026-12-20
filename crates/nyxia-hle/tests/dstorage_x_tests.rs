@@ -1,3 +1,4 @@
+use nyxia_hle::nyxia_guest_fn_ptr;
 use std::ffi::c_void;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -53,58 +54,69 @@ struct ComObject<V> {
 
 #[repr(C)]
 struct IGameInputVtblPartial {
-    query_interface:
-        unsafe extern "win64" fn(this: *mut c_void, riid: *const u8, ppv: *mut *mut c_void) -> i32,
-    add_ref: unsafe extern "win64" fn(this: *mut c_void) -> u32,
-    release: unsafe extern "win64" fn(this: *mut c_void) -> u32,
-    get_current_timestamp: unsafe extern "win64" fn(this: *mut c_void) -> u64,
-    get_current_reading: unsafe extern "win64" fn(
-        this: *mut c_void,
-        input_kind: u32,
-        device: *mut c_void,
-        reading: *mut *mut c_void,
-    ) -> i32,
+    query_interface: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(this: *mut c_void, riid: *const u8, ppv: *mut *mut c_void) -> i32
+    ),
+    add_ref: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(this: *mut c_void) -> u32),
+    release: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(this: *mut c_void) -> u32),
+    get_current_timestamp: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(this: *mut c_void) -> u64),
+    get_current_reading: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            this: *mut c_void,
+            input_kind: u32,
+            device: *mut c_void,
+            reading: *mut *mut c_void,
+        ) -> i32
+    ),
     get_next_reading: usize,
     get_previous_reading: usize,
     get_temporal_reading: usize,
-    register_reading_callback: unsafe extern "win64" fn(
-        this: *mut c_void,
-        dev: *mut c_void,
-        kind: u32,
-        threshold: f32,
-        ctx: *mut c_void,
-        cb: usize,
-        token: *mut u64,
-    ) -> i32,
-    register_device_callback: unsafe extern "win64" fn(
-        this: *mut c_void,
-        dev: *mut c_void,
-        kind: u32,
-        status: u32,
-        enum_kind: u32,
-        ctx: *mut c_void,
-        cb: usize,
-        token: *mut u64,
-    ) -> i32,
-    register_system_button_callback: unsafe extern "win64" fn(
-        this: *mut c_void,
-        dev: *mut c_void,
-        mask: u32,
-        ctx: *mut c_void,
-        cb: usize,
-        token: *mut u64,
-    ) -> i32,
+    register_reading_callback: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            this: *mut c_void,
+            dev: *mut c_void,
+            kind: u32,
+            threshold: f32,
+            ctx: *mut c_void,
+            cb: usize,
+            token: *mut u64,
+        ) -> i32
+    ),
+    register_device_callback: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            this: *mut c_void,
+            dev: *mut c_void,
+            kind: u32,
+            status: u32,
+            enum_kind: u32,
+            ctx: *mut c_void,
+            cb: usize,
+            token: *mut u64,
+        ) -> i32
+    ),
+    register_system_button_callback: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            this: *mut c_void,
+            dev: *mut c_void,
+            mask: u32,
+            ctx: *mut c_void,
+            cb: usize,
+            token: *mut u64,
+        ) -> i32
+    ),
     register_keyboard_layout_callback: usize,
     stop_callback: usize,
     unregister_callback: usize,
-    create_dispatcher: unsafe extern "win64" fn(this: *mut c_void, out: *mut *mut c_void) -> i32,
+    create_dispatcher: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(this: *mut c_void, out: *mut *mut c_void) -> i32
+    ),
     create_aggregate_device: usize,
     find_device_from_id: usize,
     find_device_from_object: usize,
     find_device_from_platform_handle: usize,
     find_device_from_platform_string: usize,
     enable_oem_device_support: usize,
-    set_focus_policy: unsafe extern "win64" fn(this: *mut c_void, policy: u32),
+    set_focus_policy: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(this: *mut c_void, policy: u32)),
 }
 
 struct TempDir(PathBuf);
@@ -346,7 +358,7 @@ fn dstorage_factory_windows_vs_xbox_dispatch_and_methods() {
     // 2. Xbox factory via dstorage.dll (X/X1/X2) and xcrdapi.dll (null/X/X1/X2)
     let xbox_factories: [(
         *const u8,
-        unsafe extern "win64" fn(*const u8, *mut *mut c_void) -> i32,
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*const u8, *mut *mut c_void) -> i32),
     ); 7] = [
         (IID_IDSTORAGE_FACTORY_X.as_ptr(), win64_dstorage_get_factory),
         (

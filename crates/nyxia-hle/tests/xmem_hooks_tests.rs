@@ -4,6 +4,7 @@
 //! All PE images, tables, callbacks, pointers, and payloads are synthetic; no game data
 //! or external binaries are used.
 
+use nyxia_hle::{nyxia_guest_fn, nyxia_guest_fn_ptr};
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::fs;
@@ -247,8 +248,8 @@ struct ExportFns {
     free: usize,
 }
 
-type AllocFn = unsafe extern "win64" fn(usize, u64) -> *mut c_void;
-type FreeFn = unsafe extern "win64" fn(*mut c_void, u64);
+type AllocFn = nyxia_guest_fn_ptr!(unsafe extern "win64" fn(usize, u64) -> *mut c_void);
+type FreeFn = nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, u64));
 
 struct HookConfig {
     alloc_calls: Vec<(usize, u64)>,
@@ -294,6 +295,7 @@ fn take_hook_config() -> HookConfig {
     HOOK_CONFIG.with(|cell| std::mem::take(&mut *cell.borrow_mut()))
 }
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn synthetic_alloc_hook(size: usize, attributes: u64) -> *mut c_void {
     let (result, barrier, nested, fns) = HOOK_CONFIG.with(|cell| {
         let mut cfg = cell.borrow_mut();
@@ -371,7 +373,9 @@ unsafe extern "win64" fn synthetic_alloc_hook(size: usize, attributes: u64) -> *
     }
     result as *mut c_void
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn synthetic_free_hook(address: *mut c_void, attributes: u64) {
     let (nested, fns) = HOOK_CONFIG.with(|cell| {
         let mut cfg = cell.borrow_mut();
@@ -404,6 +408,7 @@ unsafe extern "win64" fn synthetic_free_hook(address: *mut c_void, attributes: u
             }
         }
     }
+}
 }
 
 fn hle_registry() -> ExportRegistry {
@@ -556,8 +561,9 @@ struct TestWorkingSetStatistics {
 
 fn stats_virtual_bytes(_ctx: &KernelContext) -> u64 {
     let reg = hle_registry();
-    let stats_fn: unsafe extern "win64" fn(u32, *mut TestWorkingSetStatistics) -> i32 =
-        unsafe { std::mem::transmute(resolve_export(&reg, "XMemGetWorkingSetStatistics")) };
+    let stats_fn: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(u32, *mut TestWorkingSetStatistics) -> i32
+    ) = unsafe { std::mem::transmute(resolve_export(&reg, "XMemGetWorkingSetStatistics")) };
     let mut stats = TestWorkingSetStatistics::default();
     // SAFETY: synthetic stack output buffer matches the public statistics layout.
     assert_eq!(unsafe { stats_fn(0, &mut stats) }, 1);
@@ -1022,11 +1028,9 @@ fn default_allocator_symmetry_alignment_lazy_backing_and_query() {
     let fns = export_fns(&reg);
     let alloc_default: AllocFn = unsafe { std::mem::transmute(fns.alloc_default) };
     let free_default: FreeFn = unsafe { std::mem::transmute(fns.free_default) };
-    let query: unsafe extern "win64" fn(
-        *const c_void,
-        *mut TestMemoryBasicInformation,
-        usize,
-    ) -> usize = unsafe { std::mem::transmute(resolve_export(&reg, "XMemVirtualQuery")) };
+    let query: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*const c_void, *mut TestMemoryBasicInformation, usize) -> usize
+    ) = unsafe { std::mem::transmute(resolve_export(&reg, "XMemVirtualQuery")) };
 
     memory.clear();
     let before = stats_virtual_bytes(&kernel);
@@ -1141,8 +1145,9 @@ fn default_allocator_symmetry_alignment_lazy_backing_and_query() {
     unsafe { free_default(no_ctx, 0x4000) };
     assert_eq!(stats_virtual_bytes(&kernel), before);
 
-    let xmem_valloc: unsafe extern "win64" fn(*mut c_void, usize, u32, u64, u32) -> *mut c_void =
-        unsafe { std::mem::transmute(resolve_export(&reg, "XMemVirtualAlloc")) };
+    let xmem_valloc: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, usize, u32, u64, u32) -> *mut c_void
+    ) = unsafe { std::mem::transmute(resolve_export(&reg, "XMemVirtualAlloc")) };
     let fallback = unsafe {
         xmem_valloc(
             std::ptr::null_mut(),

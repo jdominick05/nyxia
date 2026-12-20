@@ -105,6 +105,7 @@ unsafe fn set_endptr(nptr: *const u8, endptr: *mut *mut u8, consumed: usize) {
     }
 }
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_strtoll(nptr: *const u8, endptr: *mut *mut u8, base: i32) -> i64 {
     if nptr.is_null() {
         set_errno_val(EINVAL);
@@ -143,7 +144,9 @@ unsafe extern "win64" fn win64_strtoll(nptr: *const u8, endptr: *mut *mut u8, ba
         mag as i64
     }
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_strtoull(nptr: *const u8, endptr: *mut *mut u8, base: i32) -> u64 {
     if nptr.is_null() {
         set_errno_val(EINVAL);
@@ -168,7 +171,9 @@ unsafe extern "win64" fn win64_strtoull(nptr: *const u8, endptr: *mut *mut u8, b
     }
     if negative { mag.wrapping_neg() } else { mag }
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_strtol(nptr: *const u8, endptr: *mut *mut u8, base: i32) -> i32 {
     // SAFETY: delegates to `strtoll`.
     let val = unsafe { win64_strtoll(nptr, endptr, base) };
@@ -182,7 +187,9 @@ unsafe extern "win64" fn win64_strtol(nptr: *const u8, endptr: *mut *mut u8, bas
         val as i32
     }
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_strtoul(nptr: *const u8, endptr: *mut *mut u8, base: i32) -> u32 {
     // SAFETY: delegates to `strtoull`.
     let val = unsafe { win64_strtoull(nptr, endptr, base) };
@@ -193,17 +200,23 @@ unsafe extern "win64" fn win64_strtoul(nptr: *const u8, endptr: *mut *mut u8, ba
         val as u32
     }
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_atoi(nptr: *const u8) -> i32 {
     // SAFETY: delegates to `strtoll`.
     unsafe { win64_strtoll(nptr, std::ptr::null_mut(), 10) as i32 }
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_atoll(nptr: *const u8) -> i64 {
     // SAFETY: delegates to `strtoll`.
     unsafe { win64_strtoll(nptr, std::ptr::null_mut(), 10) }
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_strtod(nptr: *const u8, endptr: *mut *mut u8) -> f64 {
     if nptr.is_null() {
         set_errno_val(EINVAL);
@@ -287,7 +300,9 @@ unsafe extern "win64" fn win64_strtod(nptr: *const u8, endptr: *mut *mut u8) -> 
     unsafe { set_endptr(nptr, endptr, i) };
     val
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_strtof(nptr: *const u8, endptr: *mut *mut u8) -> f32 {
     // SAFETY: delegates to `strtod`.
     let val = unsafe { win64_strtod(nptr, endptr) } as f32;
@@ -296,12 +311,16 @@ unsafe extern "win64" fn win64_strtof(nptr: *const u8, endptr: *mut *mut u8) -> 
     }
     val
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_atof(nptr: *const u8) -> f64 {
     // SAFETY: delegates to `strtod`.
     unsafe { win64_strtod(nptr, std::ptr::null_mut()) }
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_itoa(value: i32, buffer: *mut u8, radix: i32) -> *mut u8 {
     if buffer.is_null() || !(2..=36).contains(&radix) {
         set_errno_val(EINVAL);
@@ -340,6 +359,7 @@ unsafe extern "win64" fn win64_itoa(value: i32, buffer: *mut u8, radix: i32) -> 
     // SAFETY: trailing NUL.
     unsafe { *buffer.add(out_idx) = 0 };
     buffer
+}
 }
 
 unsafe fn read_wstr_units<'a>(s: *const u16) -> &'a [u16] {
@@ -445,11 +465,14 @@ fn parse_unsigned_wide(units: &[u16], mut base: i32, allow_sign: bool) -> (u64, 
     (acc, negative, overflow, consumed)
 }
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_atol(nptr: *const u8) -> i32 {
     // SAFETY: on Win64 `long` is 32-bit; delegates to `strtol`.
     unsafe { win64_strtol(nptr, std::ptr::null_mut(), 10) }
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_wcstoull(nptr: *const u16, endptr: *mut *mut u16, base: i32) -> u64 {
     if nptr.is_null() {
         set_errno_val(EINVAL);
@@ -474,7 +497,9 @@ unsafe extern "win64" fn win64_wcstoull(nptr: *const u16, endptr: *mut *mut u16,
     }
     if negative { mag.wrapping_neg() } else { mag }
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_wcstoul(nptr: *const u16, endptr: *mut *mut u16, base: i32) -> u32 {
     // SAFETY: delegates to `wcstoull`.
     let val = unsafe { win64_wcstoull(nptr, endptr, base) };
@@ -485,7 +510,9 @@ unsafe extern "win64" fn win64_wcstoul(nptr: *const u16, endptr: *mut *mut u16, 
         val as u32
     }
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_wtoi(str_ptr: *const u16) -> i32 {
     if str_ptr.is_null() {
         set_errno_val(EINVAL);
@@ -509,7 +536,9 @@ unsafe extern "win64" fn win64_wtoi(str_ptr: *const u16) -> i32 {
         mag as i32
     }
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_itow_s(
     value: i32,
     buffer: *mut u16,
@@ -571,13 +600,16 @@ unsafe extern "win64" fn win64_itow_s(
     unsafe { *buffer.add(out_idx) = 0 };
     0
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_btowc(c: i32) -> u16 {
     if !(0..=0xFF).contains(&c) {
         0xFFFF // WEOF
     } else {
         c as u16
     }
+}
 }
 
 fn utf16_to_utf8_bytes(units: &[u16]) -> Option<Vec<u8>> {
@@ -592,6 +624,7 @@ fn utf16_to_utf8_bytes(units: &[u16]) -> Option<Vec<u8>> {
     Some(out)
 }
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_wcstombs(mbstr: *mut u8, wcstr: *const u16, count: usize) -> usize {
     if wcstr.is_null() {
         set_errno_val(EINVAL);
@@ -617,7 +650,9 @@ unsafe extern "win64" fn win64_wcstombs(mbstr: *mut u8, wcstr: *const u16, count
     }
     copy_len
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_wcstombs_s(
     p_return_value: *mut usize,
     mbstr: *mut u8,
@@ -699,6 +734,7 @@ unsafe extern "win64" fn win64_wcstombs_s(
         unsafe { *p_return_value = copy_len + 1 };
     }
     0
+}
 }
 
 /// Register all 20 `api-ms-win-crt-convert-*` exports on `ucrtbase`.

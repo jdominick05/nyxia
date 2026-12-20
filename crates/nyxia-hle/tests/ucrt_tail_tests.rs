@@ -1,3 +1,4 @@
+use nyxia_hle::{nyxia_guest_fn, nyxia_guest_fn_ptr};
 use std::ffi::c_void;
 use std::fs;
 use std::path::PathBuf;
@@ -217,21 +218,22 @@ fn aligned_and_base_heap_behavior() {
     let ctx = make_ctx(&dir);
     let _guard = KernelContext::enter(&ctx);
 
-    let aligned_malloc: unsafe extern "win64" fn(usize, usize) -> *mut c_void =
+    let aligned_malloc: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(usize, usize) -> *mut c_void) =
         unsafe { std::mem::transmute(resolve_sym(&reg, "ucrtbase", "_aligned_malloc")) };
-    let aligned_offset_malloc: unsafe extern "win64" fn(usize, usize, usize) -> *mut c_void =
-        unsafe { std::mem::transmute(resolve_sym(&reg, "ucrtbase", "_aligned_offset_malloc")) };
-    let aligned_free: unsafe extern "win64" fn(*mut c_void) =
+    let aligned_offset_malloc: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(usize, usize, usize) -> *mut c_void
+    ) = unsafe { std::mem::transmute(resolve_sym(&reg, "ucrtbase", "_aligned_offset_malloc")) };
+    let aligned_free: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void)) =
         unsafe { std::mem::transmute(resolve_sym(&reg, "ucrtbase", "_aligned_free")) };
-    let calloc_base: unsafe extern "win64" fn(usize, usize) -> usize =
+    let calloc_base: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(usize, usize) -> usize) =
         unsafe { std::mem::transmute(resolve_sym(&reg, "ucrtbase", "_calloc_base")) };
-    let free_base: unsafe extern "win64" fn(usize) =
+    let free_base: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(usize)) =
         unsafe { std::mem::transmute(resolve_sym(&reg, "ucrtbase", "_free_base")) };
-    let set_new_handler: unsafe extern "win64" fn(usize) -> usize =
+    let set_new_handler: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(usize) -> usize) =
         unsafe { std::mem::transmute(resolve_sym(&reg, "ucrtbase", "_set_new_handler")) };
-    let callnewh: unsafe extern "win64" fn(usize) -> i32 =
+    let callnewh: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(usize) -> i32) =
         unsafe { std::mem::transmute(resolve_sym(&reg, "ucrtbase", "_callnewh")) };
-    let errno_fn: unsafe extern "win64" fn() -> *mut i32 =
+    let errno_fn: nyxia_guest_fn_ptr!(unsafe extern "win64" fn() -> *mut i32) =
         unsafe { std::mem::transmute(resolve_sym(&reg, "ucrtbase", "_errno")) };
 
     unsafe {
@@ -266,9 +268,11 @@ fn aligned_and_base_heap_behavior() {
 
         // _set_new_handler + _callnewh
         static HANDLER_CALLED: AtomicUsize = AtomicUsize::new(0);
+        nyxia_guest_fn! {
         unsafe extern "win64" fn my_handler(sz: usize) -> i32 {
-            HANDLER_CALLED.store(sz, Ordering::SeqCst);
-            1
+                    HANDLER_CALLED.store(sz, Ordering::SeqCst);
+                    1
+                }
         }
         let prev = set_new_handler(my_handler as *const () as usize);
         assert_eq!(prev, 0);
@@ -286,29 +290,35 @@ fn convert_and_wide_safe_strings() {
     let ctx = make_ctx(&dir);
     let _guard = KernelContext::enter(&ctx);
 
-    let itow_s: unsafe extern "win64" fn(i32, *mut u16, usize, i32) -> i32 =
+    let itow_s: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(i32, *mut u16, usize, i32) -> i32) =
         unsafe { std::mem::transmute(resolve_sym(&reg, "ucrtbase", "_itow_s")) };
-    let wtoi: unsafe extern "win64" fn(*const u16) -> i32 =
+    let wtoi: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*const u16) -> i32) =
         unsafe { std::mem::transmute(resolve_sym(&reg, "ucrtbase", "_wtoi")) };
-    let atol: unsafe extern "win64" fn(*const u8) -> i32 =
+    let atol: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*const u8) -> i32) =
         unsafe { std::mem::transmute(resolve_sym(&reg, "ucrtbase", "atol")) };
-    let btowc: unsafe extern "win64" fn(i32) -> u16 =
+    let btowc: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(i32) -> u16) =
         unsafe { std::mem::transmute(resolve_sym(&reg, "ucrtbase", "btowc")) };
-    let wcstombs_s: unsafe extern "win64" fn(*mut usize, *mut u8, usize, *const u16, usize) -> i32 =
-        unsafe { std::mem::transmute(resolve_sym(&reg, "ucrtbase", "wcstombs_s")) };
-    let wcstoul: unsafe extern "win64" fn(*const u16, *mut *mut u16, i32) -> u32 =
-        unsafe { std::mem::transmute(resolve_sym(&reg, "ucrtbase", "wcstoul")) };
-    let wcscpy_s: unsafe extern "win64" fn(*mut u16, usize, *const u16) -> i32 =
-        unsafe { std::mem::transmute(resolve_sym(&reg, "ucrtbase", "wcscpy_s")) };
-    let wcsncpy_s: unsafe extern "win64" fn(*mut u16, usize, *const u16, usize) -> i32 =
-        unsafe { std::mem::transmute(resolve_sym(&reg, "ucrtbase", "wcsncpy_s")) };
-    let wcsncat_s: unsafe extern "win64" fn(*mut u16, usize, *const u16, usize) -> i32 =
-        unsafe { std::mem::transmute(resolve_sym(&reg, "ucrtbase", "wcsncat_s")) };
-    let wcstok_s: unsafe extern "win64" fn(*mut u16, *const u16, *mut *mut u16) -> *mut u16 =
-        unsafe { std::mem::transmute(resolve_sym(&reg, "ucrtbase", "wcstok_s")) };
-    let wcsdup: unsafe extern "win64" fn(*const u16) -> *mut u16 =
+    let wcstombs_s: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut usize, *mut u8, usize, *const u16, usize) -> i32
+    ) = unsafe { std::mem::transmute(resolve_sym(&reg, "ucrtbase", "wcstombs_s")) };
+    let wcstoul: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*const u16, *mut *mut u16, i32) -> u32
+    ) = unsafe { std::mem::transmute(resolve_sym(&reg, "ucrtbase", "wcstoul")) };
+    let wcscpy_s: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut u16, usize, *const u16) -> i32
+    ) = unsafe { std::mem::transmute(resolve_sym(&reg, "ucrtbase", "wcscpy_s")) };
+    let wcsncpy_s: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut u16, usize, *const u16, usize) -> i32
+    ) = unsafe { std::mem::transmute(resolve_sym(&reg, "ucrtbase", "wcsncpy_s")) };
+    let wcsncat_s: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut u16, usize, *const u16, usize) -> i32
+    ) = unsafe { std::mem::transmute(resolve_sym(&reg, "ucrtbase", "wcsncat_s")) };
+    let wcstok_s: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut u16, *const u16, *mut *mut u16) -> *mut u16
+    ) = unsafe { std::mem::transmute(resolve_sym(&reg, "ucrtbase", "wcstok_s")) };
+    let wcsdup: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*const u16) -> *mut u16) =
         unsafe { std::mem::transmute(resolve_sym(&reg, "ucrtbase", "_wcsdup")) };
-    let free_fn: unsafe extern "win64" fn(usize) =
+    let free_fn: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(usize)) =
         unsafe { std::mem::transmute(resolve_sym(&reg, "ucrtbase", "free")) };
 
     unsafe {
@@ -412,48 +422,40 @@ fn locale_math_runtime_and_time_behavior() {
     let ctx = make_ctx(&dir);
     let _guard = KernelContext::enter(&ctx);
 
-    let setlocale: unsafe extern "win64" fn(i32, *const u8) -> *mut u8 =
+    let setlocale: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(i32, *const u8) -> *mut u8) =
         unsafe { std::mem::transmute(resolve_sym(&reg, "ucrtbase", "setlocale")) };
-    let pctype_func: unsafe extern "win64" fn() -> *const u16 =
+    let pctype_func: nyxia_guest_fn_ptr!(unsafe extern "win64" fn() -> *const u16) =
         unsafe { std::mem::transmute(resolve_sym(&reg, "ucrtbase", "__pctype_func")) };
-    let lock_locales: unsafe extern "win64" fn() =
+    let lock_locales: nyxia_guest_fn_ptr!(unsafe extern "win64" fn()) =
         unsafe { std::mem::transmute(resolve_sym(&reg, "ucrtbase", "_lock_locales")) };
-    let unlock_locales: unsafe extern "win64" fn() =
+    let unlock_locales: nyxia_guest_fn_ptr!(unsafe extern "win64" fn()) =
         unsafe { std::mem::transmute(resolve_sym(&reg, "ucrtbase", "_unlock_locales")) };
 
-    let frexp: unsafe extern "win64" fn(f64, *mut i32) -> f64 =
+    let frexp: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(f64, *mut i32) -> f64) =
         unsafe { std::mem::transmute(resolve_sym(&reg, "ucrtbase", "frexp")) };
-    let ldexp: unsafe extern "win64" fn(f64, i32) -> f64 =
+    let ldexp: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(f64, i32) -> f64) =
         unsafe { std::mem::transmute(resolve_sym(&reg, "ucrtbase", "ldexp")) };
-    let dsign: unsafe extern "win64" fn(f64) -> i32 =
+    let dsign: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(f64) -> i32) =
         unsafe { std::mem::transmute(resolve_sym(&reg, "ucrtbase", "_dsign")) };
-    let isnan: unsafe extern "win64" fn(f64) -> i32 =
+    let isnan: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(f64) -> i32) =
         unsafe { std::mem::transmute(resolve_sym(&reg, "ucrtbase", "_isnan")) };
 
-    let exec_onexit: unsafe extern "win64" fn(*mut CrtOnexitTable) -> i32 =
+    let exec_onexit: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut CrtOnexitTable) -> i32) =
         unsafe { std::mem::transmute(resolve_sym(&reg, "ucrtbase", "_execute_onexit_table")) };
-    let rand_s: unsafe extern "win64" fn(*mut u32) -> i32 =
+    let rand_s: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut u32) -> i32) =
         unsafe { std::mem::transmute(resolve_sym(&reg, "ucrtbase", "rand_s")) };
 
-    let getdays: unsafe extern "win64" fn() -> *mut u8 =
+    let getdays: nyxia_guest_fn_ptr!(unsafe extern "win64" fn() -> *mut u8) =
         unsafe { std::mem::transmute(resolve_sym(&reg, "ucrtbase", "_Getdays")) };
-    let w_getmonths: unsafe extern "win64" fn() -> *mut u16 =
+    let w_getmonths: nyxia_guest_fn_ptr!(unsafe extern "win64" fn() -> *mut u16) =
         unsafe { std::mem::transmute(resolve_sym(&reg, "ucrtbase", "_W_Getmonths")) };
-    let c_strftime: unsafe extern "win64" fn(
-        *mut u8,
-        usize,
-        *const u8,
-        *const CrtTm,
-        *mut c_void,
-    ) -> usize = unsafe { std::mem::transmute(resolve_sym(&reg, "ucrtbase", "_Strftime")) };
-    let c_wcsftime: unsafe extern "win64" fn(
-        *mut u16,
-        usize,
-        *const u16,
-        *const CrtTm,
-        *mut c_void,
-    ) -> usize = unsafe { std::mem::transmute(resolve_sym(&reg, "ucrtbase", "_Wcsftime")) };
-    let free_fn: unsafe extern "win64" fn(usize) =
+    let c_strftime: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut u8, usize, *const u8, *const CrtTm, *mut c_void) -> usize
+    ) = unsafe { std::mem::transmute(resolve_sym(&reg, "ucrtbase", "_Strftime")) };
+    let c_wcsftime: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut u16, usize, *const u16, *const CrtTm, *mut c_void) -> usize
+    ) = unsafe { std::mem::transmute(resolve_sym(&reg, "ucrtbase", "_Wcsftime")) };
+    let free_fn: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(usize)) =
         unsafe { std::mem::transmute(resolve_sym(&reg, "ucrtbase", "free")) };
 
     unsafe {
@@ -488,13 +490,17 @@ fn locale_math_runtime_and_time_behavior() {
 
         // _execute_onexit_table LIFO
         static ORDER: AtomicUsize = AtomicUsize::new(0);
+        nyxia_guest_fn! {
         unsafe extern "win64" fn fn_a() -> i32 {
-            ORDER.store(ORDER.load(Ordering::SeqCst) * 10 + 1, Ordering::SeqCst);
-            0
+                    ORDER.store(ORDER.load(Ordering::SeqCst) * 10 + 1, Ordering::SeqCst);
+                    0
+                }
         }
+        nyxia_guest_fn! {
         unsafe extern "win64" fn fn_b() -> i32 {
-            ORDER.store(ORDER.load(Ordering::SeqCst) * 10 + 2, Ordering::SeqCst);
-            0
+                    ORDER.store(ORDER.load(Ordering::SeqCst) * 10 + 2, Ordering::SeqCst);
+                    0
+                }
         }
         let mut entries = [fn_a as *const () as usize, fn_b as *const () as usize];
         let mut table = CrtOnexitTable {
@@ -566,44 +572,38 @@ fn stdio_vsnprintf_s_fd_io_and_sandbox_fs() {
     let ctx = make_ctx(&dir);
     let _guard = KernelContext::enter(&ctx);
 
-    let vsnprintf_s: unsafe extern "win64" fn(
-        u64,
-        *mut u8,
-        usize,
-        usize,
-        *const u8,
-        usize,
-        *const usize,
-    ) -> i32 =
-        unsafe { std::mem::transmute(resolve_sym(&reg, "ucrtbase", "__stdio_common_vsnprintf_s")) };
-    let open_fn: unsafe extern "win64" fn(*const u8, i32, i32) -> i32 =
+    let vsnprintf_s: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(u64, *mut u8, usize, usize, *const u8, usize, *const usize) -> i32
+    ) = unsafe { std::mem::transmute(resolve_sym(&reg, "ucrtbase", "__stdio_common_vsnprintf_s")) };
+    let open_fn: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*const u8, i32, i32) -> i32) =
         unsafe { std::mem::transmute(resolve_sym(&reg, "ucrtbase", "_open")) };
-    let read_fn: unsafe extern "win64" fn(i32, *mut u8, u32) -> i32 =
+    let read_fn: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(i32, *mut u8, u32) -> i32) =
         unsafe { std::mem::transmute(resolve_sym(&reg, "ucrtbase", "_read")) };
-    let write_fn: unsafe extern "win64" fn(i32, *const u8, u32) -> i32 =
+    let write_fn: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(i32, *const u8, u32) -> i32) =
         unsafe { std::mem::transmute(resolve_sym(&reg, "ucrtbase", "_write")) };
-    let lseeki64_fn: unsafe extern "win64" fn(i32, i64, i32) -> i64 =
+    let lseeki64_fn: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(i32, i64, i32) -> i64) =
         unsafe { std::mem::transmute(resolve_sym(&reg, "ucrtbase", "_lseeki64")) };
-    let close_fn: unsafe extern "win64" fn(i32) -> i32 =
+    let close_fn: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(i32) -> i32) =
         unsafe { std::mem::transmute(resolve_sym(&reg, "ucrtbase", "_close")) };
 
-    let wchdir: unsafe extern "win64" fn(*const u16) -> i32 =
+    let wchdir: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*const u16) -> i32) =
         unsafe { std::mem::transmute(resolve_sym(&reg, "ucrtbase", "_wchdir")) };
-    let wgetcwd: unsafe extern "win64" fn(*mut u16, i32) -> *mut u16 =
+    let wgetcwd: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut u16, i32) -> *mut u16) =
         unsafe { std::mem::transmute(resolve_sym(&reg, "ucrtbase", "_wgetcwd")) };
-    let wremove: unsafe extern "win64" fn(*const u16) -> i32 =
+    let wremove: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*const u16) -> i32) =
         unsafe { std::mem::transmute(resolve_sym(&reg, "ucrtbase", "_wremove")) };
-    let putenv_s: unsafe extern "win64" fn(*const u8, *const u8) -> i32 =
+    let putenv_s: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*const u8, *const u8) -> i32) =
         unsafe { std::mem::transmute(resolve_sym(&reg, "ucrtbase", "_putenv_s")) };
-    let fsopen_fn: unsafe extern "win64" fn(*const u8, *const u8, i32) -> *mut CrtFile =
-        unsafe { std::mem::transmute(resolve_sym(&reg, "ucrtbase", "_fsopen")) };
-    let fclose_fn: unsafe extern "win64" fn(*mut CrtFile) -> i32 =
+    let fsopen_fn: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*const u8, *const u8, i32) -> *mut CrtFile
+    ) = unsafe { std::mem::transmute(resolve_sym(&reg, "ucrtbase", "_fsopen")) };
+    let fclose_fn: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut CrtFile) -> i32) =
         unsafe { std::mem::transmute(resolve_sym(&reg, "ucrtbase", "fclose")) };
-    let ftelli64_fn: unsafe extern "win64" fn(*mut CrtFile) -> i64 =
+    let ftelli64_fn: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut CrtFile) -> i64) =
         unsafe { std::mem::transmute(resolve_sym(&reg, "ucrtbase", "_ftelli64")) };
-    let fgetwc_fn: unsafe extern "win64" fn(*mut CrtFile) -> u16 =
+    let fgetwc_fn: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut CrtFile) -> u16) =
         unsafe { std::mem::transmute(resolve_sym(&reg, "ucrtbase", "fgetwc")) };
-    let ungetwc_fn: unsafe extern "win64" fn(u16, *mut CrtFile) -> u16 =
+    let ungetwc_fn: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(u16, *mut CrtFile) -> u16) =
         unsafe { std::mem::transmute(resolve_sym(&reg, "ucrtbase", "ungetwc")) };
 
     unsafe {

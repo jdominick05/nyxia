@@ -15,122 +15,181 @@ const FP_ZERO: i16 = 0;
 
 static USER_MATHERR_HANDLER: AtomicUsize = AtomicUsize::new(0);
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_sin(x: f64) -> f64 {
     x.sin()
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_sinf(x: f32) -> f32 {
     x.sin()
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_cos(x: f64) -> f64 {
     x.cos()
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_cosf(x: f32) -> f32 {
     x.cos()
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_tan(x: f64) -> f64 {
     x.tan()
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_tanf(x: f32) -> f32 {
     x.tan()
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_asin(x: f64) -> f64 {
     x.asin()
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_asinf(x: f32) -> f32 {
     x.asin()
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_acos(x: f64) -> f64 {
     x.acos()
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_acosf(x: f32) -> f32 {
     x.acos()
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_atan(x: f64) -> f64 {
     x.atan()
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_atanf(x: f32) -> f32 {
     x.atan()
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_atan2(y: f64, x: f64) -> f64 {
     y.atan2(x)
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_atan2f(y: f32, x: f32) -> f32 {
     y.atan2(x)
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_exp(x: f64) -> f64 {
     x.exp()
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_expf(x: f32) -> f32 {
     x.exp()
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_exp2(x: f64) -> f64 {
     x.exp2()
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_exp2f(x: f32) -> f32 {
     x.exp2()
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_log(x: f64) -> f64 {
     x.ln()
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_logf(x: f32) -> f32 {
     x.ln()
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_log2(x: f64) -> f64 {
     x.log2()
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_log2f(x: f32) -> f32 {
     x.log2()
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_log10f(x: f32) -> f32 {
     x.log10()
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_pow(x: f64, y: f64) -> f64 {
     x.powf(y)
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_powf(x: f32, y: f32) -> f32 {
     x.powf(y)
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_fmod(x: f64, y: f64) -> f64 {
     x % y
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_fmodf(x: f32, y: f32) -> f32 {
     x % y
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_ceilf(x: f32) -> f32 {
     x.ceil()
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_cbrtf(x: f32) -> f32 {
     x.cbrt()
 }
+}
 
+nyxia_guest_fn! {
 /// Clean-room `erff(x)` using Abramowitz & Stegun 7.1.26 rational approximation
 /// in `f64` for full `f32` precision.
 unsafe extern "win64" fn win64_erff(x: f32) -> f32 {
@@ -153,11 +212,15 @@ unsafe extern "win64" fn win64_erff(x: f32) -> f32 {
     let y = 1.0 - poly * (-ax * ax).exp();
     (sign * y) as f32
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_sinhf(x: f32) -> f32 {
     x.sinh()
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_lroundf(x: f32) -> i32 {
     if x.is_nan() || x >= i32::MAX as f32 {
         return i32::MAX;
@@ -167,7 +230,9 @@ unsafe extern "win64" fn win64_lroundf(x: f32) -> i32 {
     }
     x.round() as i32
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_modf(x: f64, iptr: *mut f64) -> f64 {
     if x.is_nan() {
         if !iptr.is_null() {
@@ -186,7 +251,9 @@ unsafe extern "win64" fn win64_modf(x: f64, iptr: *mut f64) -> f64 {
     }
     (x - int_part).copysign(x)
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_modff(x: f32, iptr: *mut f32) -> f32 {
     if x.is_nan() {
         if !iptr.is_null() {
@@ -205,7 +272,9 @@ unsafe extern "win64" fn win64_modff(x: f32, iptr: *mut f32) -> f32 {
     }
     (x - int_part).copysign(x)
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_nextafterf(x: f32, y: f32) -> f32 {
     if x.is_nan() || y.is_nan() {
         return x + y;
@@ -225,7 +294,9 @@ unsafe extern "win64" fn win64_nextafterf(x: f32, y: f32) -> f32 {
     };
     f32::from_bits(next_bits)
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_nexttowardf(x: f32, y: f64) -> f32 {
     if x.is_nan() || y.is_nan() {
         return f32::NAN;
@@ -246,7 +317,9 @@ unsafe extern "win64" fn win64_nexttowardf(x: f32, y: f64) -> f32 {
     };
     f32::from_bits(next_bits)
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_remainderf(x: f32, y: f32) -> f32 {
     if x.is_nan() || y.is_nan() || x.is_infinite() || y == 0.0 {
         return f32::NAN;
@@ -257,6 +330,7 @@ unsafe extern "win64" fn win64_remainderf(x: f32, y: f32) -> f32 {
     let q = (x / y).round_ties_even();
     let r = x - q * y;
     if r == 0.0 { 0.0_f32.copysign(x) } else { r }
+}
 }
 
 fn classify_to_crt(cat: FpCategory) -> i16 {
@@ -269,6 +343,7 @@ fn classify_to_crt(cat: FpCategory) -> i16 {
     }
 }
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_dtest(px: *const f64) -> i16 {
     if px.is_null() {
         return FP_NAN;
@@ -277,7 +352,9 @@ unsafe extern "win64" fn win64_dtest(px: *const f64) -> i16 {
     let x = unsafe { *px };
     classify_to_crt(x.classify())
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_fdtest(px: *const f32) -> i16 {
     if px.is_null() {
         return FP_NAN;
@@ -286,7 +363,9 @@ unsafe extern "win64" fn win64_fdtest(px: *const f32) -> i16 {
     let x = unsafe { *px };
     classify_to_crt(x.classify())
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_fdsign(x: f32) -> i32 {
     if (x.to_bits() & 0x8000_0000) != 0 {
         0x8000
@@ -294,51 +373,75 @@ unsafe extern "win64" fn win64_fdsign(x: f32) -> i32 {
         0
     }
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_setusermatherr(handler: usize) {
     USER_MATHERR_HANDLER.store(handler, Ordering::Relaxed);
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_dsign(x: f64) -> i32 {
     if x.is_sign_negative() { 0x8000 } else { 0 }
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_isnan(x: f64) -> i32 {
     i32::from(x.is_nan())
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_ceil(x: f64) -> f64 {
     x.ceil()
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_floor(x: f64) -> f64 {
     x.floor()
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_sqrt(x: f64) -> f64 {
     x.sqrt()
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_sqrtf(x: f32) -> f32 {
     x.sqrt()
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_sinh(x: f64) -> f64 {
     x.sinh()
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_cosh(x: f64) -> f64 {
     x.cosh()
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_expm1(x: f64) -> f64 {
     x.exp_m1()
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_log1p(x: f64) -> f64 {
     x.ln_1p()
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_frexp(x: f64, expptr: *mut i32) -> f64 {
     if x == 0.0 || x.is_nan() || x.is_infinite() {
         if !expptr.is_null() {
@@ -366,7 +469,9 @@ unsafe extern "win64" fn win64_frexp(x: f64, expptr: *mut i32) -> f64 {
     }
     f64::from_bits(sign | (1022u64 << 52) | mant)
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_ldexp(x: f64, exp: i32) -> f64 {
     if x == 0.0 || x.is_nan() || x.is_infinite() || exp == 0 {
         return x;
@@ -397,6 +502,7 @@ unsafe extern "win64" fn win64_ldexp(x: f64, exp: i32) -> f64 {
         set_errno_val(ERANGE);
     }
     val
+}
 }
 
 /// Register all 54 `api-ms-win-crt-math-*` exports on `ucrtbase`.

@@ -5,6 +5,7 @@
 //!
 //! All descriptors, GUIDs, and buffers are synthetic; no third-party or title data is used.
 
+use nyxia_d3d12::nyxia_guest_fn_ptr;
 use std::ffi::c_void;
 use std::mem::{align_of, offset_of, size_of, transmute};
 use std::sync::Arc;
@@ -91,26 +92,33 @@ fn desc_disk() -> D3D12_SHADER_CACHE_SESSION_DESC {
     }
 }
 
-type CreateShaderCacheSessionFn = unsafe extern "win64" fn(
-    *mut c_void,
-    *const D3D12_SHADER_CACHE_SESSION_DESC,
-    *const GUID,
-    *mut *mut c_void,
-) -> HRESULT;
-type FindValueFn =
-    unsafe extern "win64" fn(*mut c_void, *const c_void, u32, *mut c_void, *mut u32) -> HRESULT;
-type StoreValueFn =
-    unsafe extern "win64" fn(*mut c_void, *const c_void, u32, *const c_void, u32) -> HRESULT;
-type GetDescFn =
-    unsafe extern "win64" fn(*mut c_void, *mut c_void) -> *mut D3D12_SHADER_CACHE_SESSION_DESC;
-type XboxCreateCommandListXFn = unsafe extern "win64" fn(
-    *mut c_void,
-    *const c_void,
-    *const c_void,
-    *mut c_void,
-    *const GUID,
-    *mut *mut c_void,
-) -> HRESULT;
+type CreateShaderCacheSessionFn = nyxia_guest_fn_ptr!(
+    unsafe extern "win64" fn(
+        *mut c_void,
+        *const D3D12_SHADER_CACHE_SESSION_DESC,
+        *const GUID,
+        *mut *mut c_void,
+    ) -> HRESULT
+);
+type FindValueFn = nyxia_guest_fn_ptr!(
+    unsafe extern "win64" fn(*mut c_void, *const c_void, u32, *mut c_void, *mut u32) -> HRESULT
+);
+type StoreValueFn = nyxia_guest_fn_ptr!(
+    unsafe extern "win64" fn(*mut c_void, *const c_void, u32, *const c_void, u32) -> HRESULT
+);
+type GetDescFn = nyxia_guest_fn_ptr!(
+    unsafe extern "win64" fn(*mut c_void, *mut c_void) -> *mut D3D12_SHADER_CACHE_SESSION_DESC
+);
+type XboxCreateCommandListXFn = nyxia_guest_fn_ptr!(
+    unsafe extern "win64" fn(
+        *mut c_void,
+        *const c_void,
+        *const c_void,
+        *mut c_void,
+        *const GUID,
+        *mut *mut c_void,
+    ) -> HRESULT
+);
 
 #[repr(C, align(8))]
 struct GuardedDesc {
@@ -1537,7 +1545,9 @@ fn check_feature_support_shader_cache_and_remaining_slot74_stub() {
 
         // Slot 74 (and other generic slots) remain E_NOTIMPL with sentinel and null args.
         let raw_vtbl = raw_dev_vtbl(dev_ptr);
-        type HrSlotFn = unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> HRESULT;
+        type HrSlotFn = nyxia_guest_fn_ptr!(
+            unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> HRESULT
+        );
         let slot74: HrSlotFn = unsafe { transmute(*raw_vtbl.add(74)) };
         assert_eq!(
             unsafe { slot74(dev_ptr, usize::MAX, usize::MAX - 1, 0x7FFF_FFFF_FFFF_FFFF) },
@@ -1592,7 +1602,8 @@ fn check_feature_support_shader_cache_and_remaining_slot74_stub() {
     );
     assert_eq!(unknown.support_flags, 0xABCD);
     let raw_vtbl = raw_dev_vtbl(dev_ptr);
-    type HrSlotFn = unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> HRESULT;
+    type HrSlotFn =
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> HRESULT);
     let slot74: HrSlotFn = unsafe { transmute(*raw_vtbl.add(74)) };
     // Xbox-origin slot 74 now maps virtual memory ranges instead of stubbing `ShaderCacheControl`.
     assert_eq!(

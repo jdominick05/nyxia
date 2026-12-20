@@ -3,6 +3,7 @@
 //! Run explicitly with:
 //! `cargo test --release -p nyxia-d3d12 --test vk_bridge_e2e -- --ignored --nocapture`
 
+use nyxia_d3d12::nyxia_guest_fn_ptr;
 use std::ffi::c_void;
 use std::sync::Arc;
 
@@ -8844,19 +8845,21 @@ fn xbox_slot_133_sampled_depth_stencil_shader_resource_e2e() {
     };
     use nyxia_d3d12::{D3D12RuntimeContext, FrameSink, win64_d3d12_xbox_create_device};
 
-    type Slot133Fn = unsafe extern "win64" fn(
-        *mut c_void,
-        usize,
-        usize,
-        usize,
-        usize,
-        usize,
-        usize,
-        usize,
-        usize,
-        usize,
-        usize,
-    ) -> i32;
+    type Slot133Fn = nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            *mut c_void,
+            usize,
+            usize,
+            usize,
+            usize,
+            usize,
+            usize,
+            usize,
+            usize,
+            usize,
+            usize,
+        ) -> i32
+    );
 
     let baseline = validation_errors();
     let vk_ctx = Context::new(true, None, None).expect("Vulkan context with validation");

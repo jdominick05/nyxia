@@ -37,23 +37,25 @@ pub const XBOX_DEVICE_EXT_SLOT_COUNT: usize = 64;
 /// Generic stubs trace only the first three argument registers and ignore trailing words;
 /// slot 133 consumes the first three stack words and ignores its four trailing words. Values
 /// are never dereferenced by stubs or trace formatting.
-pub type XboxDeviceExtensionFn = unsafe extern "win64" fn(
-    *mut c_void,
-    usize,
-    usize,
-    usize,
-    usize,
-    usize,
-    usize,
-    usize,
-    usize,
-    usize,
-    usize,
-) -> i32;
+pub type XboxDeviceExtensionFn = nyxia_guest_fn_ptr!(
+    unsafe extern "win64" fn(
+        *mut c_void,
+        usize,
+        usize,
+        usize,
+        usize,
+        usize,
+        usize,
+        usize,
+        usize,
+        usize,
+        usize,
+    ) -> i32
+);
 
 /// Win64 ABI signature for Xbox-origin slot 108 (`GetResourceAllocationInfo1`),
 /// using the COM `sret` convention returning the output pointer in `rax`.
-pub type XboxDeviceSretAllocInfo1Fn =
+pub type XboxDeviceSretAllocInfo1Fn = nyxia_guest_fn_ptr!(
     unsafe extern "win64" fn(
         *mut c_void,
         *mut c_void,
@@ -61,7 +63,8 @@ pub type XboxDeviceSretAllocInfo1Fn =
         u32,
         *const D3D12_RESOURCE_DESC,
         *mut D3D12_RESOURCE_ALLOCATION_INFO1,
-    ) -> *mut D3D12_RESOURCE_ALLOCATION_INFO;
+    ) -> *mut D3D12_RESOURCE_ALLOCATION_INFO
+);
 
 /// One 8-byte vtable slot in [`ID3D12DeviceXboxDiscoveryVtbl`].
 #[repr(C)]
@@ -103,6 +106,7 @@ impl ID3D12DeviceXboxDiscoveryVtbl {
 
 macro_rules! xbox_discovery_stub {
     ($name:ident, $index:expr) => {
+        nyxia_guest_fn! {
         /// Traced `E_NOTIMPL` discovery stub that never dereferences its arguments.
         #[allow(clippy::too_many_arguments)]
         unsafe extern "win64" fn $name(
@@ -120,6 +124,7 @@ macro_rules! xbox_discovery_stub {
         ) -> i32 {
             trace_xbox_ext_slot(XBOX_DEVICE_EXT_BASE_SLOT + $index, this, arg1, arg2, arg3);
             E_NOTIMPL
+        }
         }
     };
 }

@@ -1,5 +1,6 @@
 //! Cross-platform synthetic tests for documented Windows x64 guest exception dispatch.
 
+use nyxia_hle::nyxia_guest_fn;
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::fs;
@@ -158,41 +159,56 @@ impl Drop for RemoveGuard {
     }
 }
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn record_1(_ptrs: *mut ExceptionPointers) -> i32 {
     push_event(1);
     EXCEPTION_CONTINUE_SEARCH
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn record_2(_ptrs: *mut ExceptionPointers) -> i32 {
     push_event(2);
     EXCEPTION_CONTINUE_SEARCH
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn record_3(_ptrs: *mut ExceptionPointers) -> i32 {
     push_event(3);
     EXCEPTION_CONTINUE_SEARCH
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn record_4(_ptrs: *mut ExceptionPointers) -> i32 {
     push_event(4);
     EXCEPTION_CONTINUE_SEARCH
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn record_continue_execution(_ptrs: *mut ExceptionPointers) -> i32 {
     push_event(10);
     EXCEPTION_CONTINUE_EXECUTION
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn record_execute_handler(_ptrs: *mut ExceptionPointers) -> i32 {
     push_event(11);
     EXCEPTION_EXECUTE_HANDLER
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn record_unknown_disposition(_ptrs: *mut ExceptionPointers) -> i32 {
     push_event(12);
     42
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn capture_and_continue(ptrs: *mut ExceptionPointers) -> i32 {
     let mut captured = CapturedRecord {
         ptrs_null: true,
@@ -226,7 +242,9 @@ unsafe extern "win64" fn capture_and_continue(ptrs: *mut ExceptionPointers) -> i
     push_event(5);
     EXCEPTION_CONTINUE_SEARCH
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn nested_veh_handler(ptrs: *mut ExceptionPointers) -> i32 {
     push_event(20);
     let _ = ptrs;
@@ -235,11 +253,13 @@ unsafe extern "win64" fn nested_veh_handler(ptrs: *mut ExceptionPointers) -> i32
     NESTED_RESULT.with(|cell| cell.set(nested));
     EXCEPTION_CONTINUE_SEARCH
 }
+}
 
 static SELF_MUTATE_HANDLE: AtomicUsize = AtomicUsize::new(0);
 static LATE_REGISTER_HANDLE: AtomicUsize = AtomicUsize::new(0);
 static SELF_MUTATE_REMOVED_OK: AtomicBool = AtomicBool::new(false);
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn self_mutating_handler(_ptrs: *mut ExceptionPointers) -> i32 {
     push_event(30);
     let late = register_vectored_exception_handler(false, record_4 as *const () as usize);
@@ -250,32 +270,42 @@ unsafe extern "win64" fn self_mutating_handler(_ptrs: *mut ExceptionPointers) ->
     push_event(31);
     EXCEPTION_CONTINUE_SEARCH
 }
+}
 
 static CONCURRENT_BASE_CALLS: AtomicU32 = AtomicU32::new(0);
 static CONCURRENT_TRANSIENT_A_CALLS: AtomicU32 = AtomicU32::new(0);
 static CONCURRENT_TRANSIENT_B_CALLS: AtomicU32 = AtomicU32::new(0);
 static CONCURRENT_REGISTER_FAILURES: AtomicU32 = AtomicU32::new(0);
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn concurrent_base_handler(_ptrs: *mut ExceptionPointers) -> i32 {
     CONCURRENT_BASE_CALLS.fetch_add(1, Ordering::AcqRel);
     EXCEPTION_CONTINUE_SEARCH
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn concurrent_transient_a_handler(_ptrs: *mut ExceptionPointers) -> i32 {
     CONCURRENT_TRANSIENT_A_CALLS.fetch_add(1, Ordering::AcqRel);
     EXCEPTION_CONTINUE_SEARCH
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn concurrent_transient_b_handler(_ptrs: *mut ExceptionPointers) -> i32 {
     CONCURRENT_TRANSIENT_B_CALLS.fetch_add(1, Ordering::AcqRel);
     EXCEPTION_CONTINUE_SEARCH
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn capacity_handler(_ptrs: *mut ExceptionPointers) -> i32 {
     CONCURRENT_BASE_CALLS.fetch_add(1, Ordering::AcqRel);
     EXCEPTION_CONTINUE_SEARCH
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn veh_record_1(ptrs: *mut ExceptionPointers) -> i32 {
     VEH_CALLS.with(|cell| cell.set(cell.get().saturating_add(1)));
     VEH_LAST_PTRS.with(|cell| cell.set(ptrs as usize));
@@ -290,7 +320,9 @@ unsafe extern "win64" fn veh_record_1(ptrs: *mut ExceptionPointers) -> i32 {
     push_event(1);
     EXCEPTION_CONTINUE_SEARCH
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn veh_nested_handler(ptrs: *mut ExceptionPointers) -> i32 {
     VEH_CALLS.with(|cell| cell.set(cell.get().saturating_add(1)));
     // SAFETY: Reentrant dispatch with the same fabricated OS pointers.
@@ -299,31 +331,41 @@ unsafe extern "win64" fn veh_nested_handler(ptrs: *mut ExceptionPointers) -> i32
     push_event(99);
     EXCEPTION_CONTINUE_SEARCH
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn filter_search(ptrs: *mut ExceptionPointers) -> i32 {
     FILTER_CALLS.with(|cell| cell.set(cell.get().saturating_add(1)));
     FILTER_LAST_PTRS.with(|cell| cell.set(ptrs as usize));
     EXCEPTION_CONTINUE_SEARCH
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn filter_continue_execution(ptrs: *mut ExceptionPointers) -> i32 {
     FILTER_CALLS.with(|cell| cell.set(cell.get().saturating_add(1)));
     FILTER_LAST_PTRS.with(|cell| cell.set(ptrs as usize));
     EXCEPTION_CONTINUE_EXECUTION
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn filter_execute_handler(ptrs: *mut ExceptionPointers) -> i32 {
     FILTER_CALLS.with(|cell| cell.set(cell.get().saturating_add(1)));
     FILTER_LAST_PTRS.with(|cell| cell.set(ptrs as usize));
     EXCEPTION_EXECUTE_HANDLER
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn filter_unknown(ptrs: *mut ExceptionPointers) -> i32 {
     FILTER_CALLS.with(|cell| cell.set(cell.get().saturating_add(1)));
     FILTER_LAST_PTRS.with(|cell| cell.set(ptrs as usize));
     42
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn filter_edit_context(ptrs: *mut ExceptionPointers) -> i32 {
     FILTER_CALLS.with(|cell| cell.set(cell.get().saturating_add(1)));
     FILTER_LAST_PTRS.with(|cell| cell.set(ptrs as usize));
@@ -339,7 +381,9 @@ unsafe extern "win64" fn filter_edit_context(ptrs: *mut ExceptionPointers) -> i3
     }
     EXCEPTION_CONTINUE_EXECUTION
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn filter_nested(ptrs: *mut ExceptionPointers) -> i32 {
     FILTER_CALLS.with(|cell| cell.set(cell.get().saturating_add(1)));
     let previous = NESTED_FILTER_PREVIOUS.with(Cell::get);
@@ -348,20 +392,26 @@ unsafe extern "win64" fn filter_nested(ptrs: *mut ExceptionPointers) -> i32 {
     NESTED_FILTER_RESULT.with(|cell| cell.set(nested));
     EXCEPTION_CONTINUE_SEARCH
 }
+}
 
 static PREVIOUS_CALLS: AtomicU32 = AtomicU32::new(0);
 static CROSS_THREAD_GUEST_CALLS: AtomicU32 = AtomicU32::new(0);
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn previous_filter_execute_handler(_ptrs: *mut ExceptionPointers) -> i32 {
     PREVIOUS_CALLS.fetch_add(1, Ordering::AcqRel);
     EXCEPTION_EXECUTE_HANDLER
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn previous_filter_continue_execution(_ptrs: *mut ExceptionPointers) -> i32 {
     PREVIOUS_CALLS.fetch_add(1, Ordering::AcqRel);
     EXCEPTION_CONTINUE_EXECUTION
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn previous_filter_reentrant(ptrs: *mut ExceptionPointers) -> i32 {
     PREVIOUS_CALLS.fetch_add(1, Ordering::AcqRel);
     // Re-enter the top-level dispatch from inside the previous host filter with itself as
@@ -372,17 +422,22 @@ unsafe extern "win64" fn previous_filter_reentrant(ptrs: *mut ExceptionPointers)
     NESTED_PREVIOUS_FILTER_RESULT.with(|cell| cell.set(nested));
     EXCEPTION_EXECUTE_HANDLER
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn cross_thread_filter(_ptrs: *mut ExceptionPointers) -> i32 {
     CROSS_THREAD_GUEST_CALLS.fetch_add(1, Ordering::AcqRel);
     EXCEPTION_CONTINUE_EXECUTION
 }
+}
 
 static SPAN_CALLS: AtomicU32 = AtomicU32::new(0);
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn span_handler(_ptrs: *mut ExceptionPointers) -> i32 {
     SPAN_CALLS.fetch_add(1, Ordering::AcqRel);
     EXCEPTION_CONTINUE_SEARCH
+}
 }
 
 fn new_record(code: u32, rip: usize) -> ExceptionRecord {

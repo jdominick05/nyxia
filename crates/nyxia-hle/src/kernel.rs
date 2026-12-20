@@ -2515,6 +2515,10 @@ impl KernelContext {
                 "CreateThread start_address cannot be null".into(),
             ));
         }
+        if let Err(err) = crate::error::require_x86_64_guest_execution() {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return Err(err);
+        }
 
         let suspended = (creation_flags & CREATE_SUSPENDED) != 0;
         let done_event = Arc::new(HostEvent::new(EventResetMode::Manual, false));
@@ -2579,7 +2583,7 @@ impl KernelContext {
                     }
                     ctx_child.modules.sync_active_guest_static_tls();
                     // SAFETY: caller guarantees `start_address` is valid `extern "win64" fn(usize) -> u32`.
-                    let entry: unsafe extern "win64" fn(usize) -> u32 =
+                    let entry: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(usize) -> u32)=
                         unsafe { std::mem::transmute(start_address) };
                     if catch_faults {
                         match run_guest_entry_catching_faults(|| {
@@ -3797,67 +3801,72 @@ pub mod abi {
         None
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `CreateFileA`.
     ///
     /// # Safety
     /// `lp_file_name` must be null or point to a valid NUL-terminated C string.
     pub unsafe extern "win64" fn win64_create_file_a(
-        lp_file_name: *const u8,
-        dw_desired_access: u32,
-        _dw_share_mode: u32,
-        _lp_security_attributes: usize,
-        dw_creation_disposition: u32,
-        _dw_flags_and_attributes: u32,
-        _h_template_file: u64,
-    ) -> u64 {
-        let Some(ctx) = active_ctx() else {
-            return INVALID_HANDLE_VALUE;
-        };
-        if lp_file_name.is_null() {
-            set_last_error(ERROR_INVALID_PARAMETER);
-            return INVALID_HANDLE_VALUE;
+            lp_file_name: *const u8,
+            dw_desired_access: u32,
+            _dw_share_mode: u32,
+            _lp_security_attributes: usize,
+            dw_creation_disposition: u32,
+            _dw_flags_and_attributes: u32,
+            _h_template_file: u64,
+        ) -> u64 {
+            let Some(ctx) = active_ctx() else {
+                return INVALID_HANDLE_VALUE;
+            };
+            if lp_file_name.is_null() {
+                set_last_error(ERROR_INVALID_PARAMETER);
+                return INVALID_HANDLE_VALUE;
+            }
+            // SAFETY: `lp_file_name` is non-null and NUL-terminated per Win64 contract.
+            let cstr = unsafe { CStr::from_ptr(lp_file_name.cast()) };
+            let Ok(path) = cstr.to_str() else {
+                set_last_error(ERROR_INVALID_PARAMETER);
+                return INVALID_HANDLE_VALUE;
+            };
+            let handle = ctx.create_file(path, dw_desired_access, dw_creation_disposition);
+            crate::trace::record_hle_call(format!(
+                "CreateFileA(\"{path}\", access={dw_desired_access:#x}, disp={dw_creation_disposition}) -> {handle:#x}"
+            ));
+            handle
         }
-        // SAFETY: `lp_file_name` is non-null and NUL-terminated per Win64 contract.
-        let cstr = unsafe { CStr::from_ptr(lp_file_name.cast()) };
-        let Ok(path) = cstr.to_str() else {
-            set_last_error(ERROR_INVALID_PARAMETER);
-            return INVALID_HANDLE_VALUE;
-        };
-        let handle = ctx.create_file(path, dw_desired_access, dw_creation_disposition);
-        crate::trace::record_hle_call(format!(
-            "CreateFileA(\"{path}\", access={dw_desired_access:#x}, disp={dw_creation_disposition}) -> {handle:#x}"
-        ));
-        handle
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `CreateFileW`.
     ///
     /// # Safety
     /// `lp_file_name` must be null or point to a valid NUL-terminated UTF-16 string.
     pub unsafe extern "win64" fn win64_create_file_w(
-        lp_file_name: *const u16,
-        dw_desired_access: u32,
-        _dw_share_mode: u32,
-        _lp_security_attributes: usize,
-        dw_creation_disposition: u32,
-        _dw_flags_and_attributes: u32,
-        _h_template_file: u64,
-    ) -> u64 {
-        let Some(ctx) = active_ctx() else {
-            return INVALID_HANDLE_VALUE;
-        };
-        // SAFETY: `lp_file_name` is null-checked inside `read_utf16_z`.
-        let Some(path) = (unsafe { read_utf16_z(lp_file_name) }) else {
-            set_last_error(ERROR_INVALID_PARAMETER);
-            return INVALID_HANDLE_VALUE;
-        };
-        let handle = ctx.create_file(&path, dw_desired_access, dw_creation_disposition);
-        crate::trace::record_hle_call(format!(
-            "CreateFileW(\"{path}\", access={dw_desired_access:#x}, disp={dw_creation_disposition}) -> {handle:#x}"
-        ));
-        handle
+            lp_file_name: *const u16,
+            dw_desired_access: u32,
+            _dw_share_mode: u32,
+            _lp_security_attributes: usize,
+            dw_creation_disposition: u32,
+            _dw_flags_and_attributes: u32,
+            _h_template_file: u64,
+        ) -> u64 {
+            let Some(ctx) = active_ctx() else {
+                return INVALID_HANDLE_VALUE;
+            };
+            // SAFETY: `lp_file_name` is null-checked inside `read_utf16_z`.
+            let Some(path) = (unsafe { read_utf16_z(lp_file_name) }) else {
+                set_last_error(ERROR_INVALID_PARAMETER);
+                return INVALID_HANDLE_VALUE;
+            };
+            let handle = ctx.create_file(&path, dw_desired_access, dw_creation_disposition);
+            crate::trace::record_hle_call(format!(
+                "CreateFileW(\"{path}\", access={dw_desired_access:#x}, disp={dw_creation_disposition}) -> {handle:#x}"
+            ));
+            handle
+        }
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `ReadFile`.
     ///
     /// # Safety
@@ -3865,100 +3874,101 @@ pub mod abi {
     /// (when non-null), and `lp_overlapped` (when non-zero) must point to valid
     /// writable guest memory.
     pub unsafe extern "win64" fn win64_read_file(
-        h_file: u64,
-        lp_buffer: *mut u8,
-        n_number_of_bytes_to_read: u32,
-        lp_number_of_bytes_read: *mut u32,
-        lp_overlapped: usize,
-    ) -> i32 {
-        let Some(ctx) = active_ctx() else {
-            return 0;
-        };
-        let len = n_number_of_bytes_to_read as usize;
-        if len > 0 && lp_buffer.is_null() {
-            set_last_error(ERROR_INVALID_PARAMETER);
-            return 0;
-        }
-        // SAFETY: caller provides writable buffer of `len` bytes.
-        let slice = if len == 0 {
-            &mut [][..]
-        } else {
-            unsafe { std::slice::from_raw_parts_mut(lp_buffer, len) }
-        };
-        if lp_overlapped == 0 {
-            return match ctx.read_file(h_file, slice) {
-                Ok(bytes_read) => {
+            h_file: u64,
+            lp_buffer: *mut u8,
+            n_number_of_bytes_to_read: u32,
+            lp_number_of_bytes_read: *mut u32,
+            lp_overlapped: usize,
+        ) -> i32 {
+            let Some(ctx) = active_ctx() else {
+                return 0;
+            };
+            let len = n_number_of_bytes_to_read as usize;
+            if len > 0 && lp_buffer.is_null() {
+                set_last_error(ERROR_INVALID_PARAMETER);
+                return 0;
+            }
+            // SAFETY: caller provides writable buffer of `len` bytes.
+            let slice = if len == 0 {
+                &mut [][..]
+            } else {
+                unsafe { std::slice::from_raw_parts_mut(lp_buffer, len) }
+            };
+            if lp_overlapped == 0 {
+                return match ctx.read_file(h_file, slice) {
+                    Ok(bytes_read) => {
+                        if !lp_number_of_bytes_read.is_null() {
+                            // SAFETY: `lp_number_of_bytes_read` is non-null and writable per Win64 contract.
+                            unsafe { *lp_number_of_bytes_read = bytes_read };
+                        }
+                        if crate::trace::hle_trace_stderr_enabled() {
+                            crate::trace::record_hle_call(format!(
+                                "ReadFile(h={h_file:#x}, len={len}) -> 1 (read={bytes_read})"
+                            ));
+                        }
+                        1
+                    }
+                    Err(_) => {
+                        if crate::trace::hle_trace_stderr_enabled() {
+                            crate::trace::record_hle_call(format!(
+                                "ReadFile(h={h_file:#x}, len={len}) -> 0"
+                            ));
+                        }
+                        0
+                    }
+                };
+            }
+
+            // SAFETY: `lp_overlapped` is non-zero and points to writable `Overlapped` storage.
+            let ov = unsafe { &mut *(lp_overlapped as *mut Overlapped) };
+            let event_handle = ov.h_event & !1;
+            let offset = (u64::from(ov.offset_high) << 32) | u64::from(ov.offset);
+            match ctx.read_file_at(h_file, offset, slice) {
+                Ok((_bytes_read, true)) => {
+                    ov.internal = STATUS_END_OF_FILE;
+                    ov.internal_high = 0;
+                    if !lp_number_of_bytes_read.is_null() {
+                        // SAFETY: `lp_number_of_bytes_read` is non-null and writable per Win64 contract.
+                        unsafe { *lp_number_of_bytes_read = 0 };
+                    }
+                    if event_handle != 0 {
+                        let _ = ctx.set_event(event_handle);
+                    }
+                    set_last_error(ERROR_HANDLE_EOF);
+                    if crate::trace::hle_trace_stderr_enabled() {
+                        crate::trace::record_hle_call(format!(
+                            "ReadFile(h={h_file:#x}, len={len}, ov_off={offset:#x}) -> 0 (EOF)"
+                        ));
+                    }
+                    0
+                }
+                Ok((bytes_read, false)) => {
+                    ov.internal = 0;
+                    ov.internal_high = bytes_read as usize;
                     if !lp_number_of_bytes_read.is_null() {
                         // SAFETY: `lp_number_of_bytes_read` is non-null and writable per Win64 contract.
                         unsafe { *lp_number_of_bytes_read = bytes_read };
                     }
+                    if event_handle != 0 {
+                        let _ = ctx.set_event(event_handle);
+                    }
+                    set_last_error(ERROR_SUCCESS);
                     if crate::trace::hle_trace_stderr_enabled() {
                         crate::trace::record_hle_call(format!(
-                            "ReadFile(h={h_file:#x}, len={len}) -> 1 (read={bytes_read})"
+                            "ReadFile(h={h_file:#x}, len={len}, ov_off={offset:#x}) -> 1 (read={bytes_read})"
                         ));
                     }
                     1
                 }
                 Err(_) => {
+                    ov.internal = STATUS_INVALID_HANDLE;
                     if crate::trace::hle_trace_stderr_enabled() {
                         crate::trace::record_hle_call(format!(
-                            "ReadFile(h={h_file:#x}, len={len}) -> 0"
+                            "ReadFile(h={h_file:#x}, len={len}, ov_off={offset:#x}) -> 0 (err)"
                         ));
                     }
                     0
                 }
-            };
-        }
-
-        // SAFETY: `lp_overlapped` is non-zero and points to writable `Overlapped` storage.
-        let ov = unsafe { &mut *(lp_overlapped as *mut Overlapped) };
-        let event_handle = ov.h_event & !1;
-        let offset = (u64::from(ov.offset_high) << 32) | u64::from(ov.offset);
-        match ctx.read_file_at(h_file, offset, slice) {
-            Ok((_bytes_read, true)) => {
-                ov.internal = STATUS_END_OF_FILE;
-                ov.internal_high = 0;
-                if !lp_number_of_bytes_read.is_null() {
-                    // SAFETY: `lp_number_of_bytes_read` is non-null and writable per Win64 contract.
-                    unsafe { *lp_number_of_bytes_read = 0 };
-                }
-                if event_handle != 0 {
-                    let _ = ctx.set_event(event_handle);
-                }
-                set_last_error(ERROR_HANDLE_EOF);
-                if crate::trace::hle_trace_stderr_enabled() {
-                    crate::trace::record_hle_call(format!(
-                        "ReadFile(h={h_file:#x}, len={len}, ov_off={offset:#x}) -> 0 (EOF)"
-                    ));
-                }
-                0
-            }
-            Ok((bytes_read, false)) => {
-                ov.internal = 0;
-                ov.internal_high = bytes_read as usize;
-                if !lp_number_of_bytes_read.is_null() {
-                    // SAFETY: `lp_number_of_bytes_read` is non-null and writable per Win64 contract.
-                    unsafe { *lp_number_of_bytes_read = bytes_read };
-                }
-                if event_handle != 0 {
-                    let _ = ctx.set_event(event_handle);
-                }
-                set_last_error(ERROR_SUCCESS);
-                if crate::trace::hle_trace_stderr_enabled() {
-                    crate::trace::record_hle_call(format!(
-                        "ReadFile(h={h_file:#x}, len={len}, ov_off={offset:#x}) -> 1 (read={bytes_read})"
-                    ));
-                }
-                1
-            }
-            Err(_) => {
-                ov.internal = STATUS_INVALID_HANDLE;
-                if crate::trace::hle_trace_stderr_enabled() {
-                    crate::trace::record_hle_call(format!(
-                        "ReadFile(h={h_file:#x}, len={len}, ov_off={offset:#x}) -> 0 (err)"
-                    ));
-                }
-                0
             }
         }
     }
@@ -4029,1102 +4039,1242 @@ pub mod abi {
         1
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `GetOverlappedResult`.
     ///
     /// # Safety
     /// `lp_overlapped` and `lp_number_of_bytes_transferred` must point to valid guest memory.
     pub unsafe extern "win64" fn win64_get_overlapped_result(
-        h_file: u64,
-        lp_overlapped: *const Overlapped,
-        lp_number_of_bytes_transferred: *mut u32,
-        b_wait: i32,
-    ) -> i32 {
-        let wait_timeout = if b_wait != 0 { Some(INFINITE) } else { None };
-        // SAFETY: Caller guarantees pointer validity.
-        unsafe {
-            get_overlapped_result_impl(
-                h_file,
-                lp_overlapped,
-                lp_number_of_bytes_transferred,
-                wait_timeout,
-                "GetOverlappedResult",
-            )
+            h_file: u64,
+            lp_overlapped: *const Overlapped,
+            lp_number_of_bytes_transferred: *mut u32,
+            b_wait: i32,
+        ) -> i32 {
+            let wait_timeout = if b_wait != 0 { Some(INFINITE) } else { None };
+            // SAFETY: Caller guarantees pointer validity.
+            unsafe {
+                get_overlapped_result_impl(
+                    h_file,
+                    lp_overlapped,
+                    lp_number_of_bytes_transferred,
+                    wait_timeout,
+                    "GetOverlappedResult",
+                )
+            }
         }
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `GetOverlappedResultEx`.
     ///
     /// # Safety
     /// `lp_overlapped` and `lp_number_of_bytes_transferred` must point to valid guest memory.
     pub unsafe extern "win64" fn win64_get_overlapped_result_ex(
-        h_file: u64,
-        lp_overlapped: *const Overlapped,
-        lp_number_of_bytes_transferred: *mut u32,
-        dw_milliseconds: u32,
-        _b_alertable: i32,
-    ) -> i32 {
-        let wait_timeout = if dw_milliseconds != 0 {
-            Some(dw_milliseconds)
-        } else {
-            None
-        };
-        // SAFETY: Caller guarantees pointer validity.
-        unsafe {
-            get_overlapped_result_impl(
-                h_file,
-                lp_overlapped,
-                lp_number_of_bytes_transferred,
-                wait_timeout,
-                "GetOverlappedResultEx",
-            )
+            h_file: u64,
+            lp_overlapped: *const Overlapped,
+            lp_number_of_bytes_transferred: *mut u32,
+            dw_milliseconds: u32,
+            _b_alertable: i32,
+        ) -> i32 {
+            let wait_timeout = if dw_milliseconds != 0 {
+                Some(dw_milliseconds)
+            } else {
+                None
+            };
+            // SAFETY: Caller guarantees pointer validity.
+            unsafe {
+                get_overlapped_result_impl(
+                    h_file,
+                    lp_overlapped,
+                    lp_number_of_bytes_transferred,
+                    wait_timeout,
+                    "GetOverlappedResultEx",
+                )
+            }
         }
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `SetFilePointerEx`.
     ///
     /// # Safety
     /// `lp_new_file_pointer` must be null or point to writable `i64` storage.
     pub unsafe extern "win64" fn win64_set_file_pointer_ex(
-        h_file: u64,
-        li_distance_to_move: i64,
-        lp_new_file_pointer: *mut i64,
-        dw_move_method: u32,
-    ) -> i32 {
-        let Some(ctx) = active_ctx() else {
-            return 0;
-        };
-        match ctx.set_file_pointer_ex(h_file, li_distance_to_move, dw_move_method) {
-            Ok(pos) => {
-                if !lp_new_file_pointer.is_null() {
-                    // SAFETY: `lp_new_file_pointer` is non-null and writable per caller contract.
-                    unsafe { *lp_new_file_pointer = pos as i64 };
+            h_file: u64,
+            li_distance_to_move: i64,
+            lp_new_file_pointer: *mut i64,
+            dw_move_method: u32,
+        ) -> i32 {
+            let Some(ctx) = active_ctx() else {
+                return 0;
+            };
+            match ctx.set_file_pointer_ex(h_file, li_distance_to_move, dw_move_method) {
+                Ok(pos) => {
+                    if !lp_new_file_pointer.is_null() {
+                        // SAFETY: `lp_new_file_pointer` is non-null and writable per caller contract.
+                        unsafe { *lp_new_file_pointer = pos as i64 };
+                    }
+                    if crate::trace::hle_trace_stderr_enabled() {
+                        crate::trace::record_hle_call(format!(
+                            "SetFilePointerEx(h={h_file:#x}, dist={li_distance_to_move}, method={dw_move_method}) -> 1 (pos={pos})"
+                        ));
+                    }
+                    1
                 }
-                if crate::trace::hle_trace_stderr_enabled() {
-                    crate::trace::record_hle_call(format!(
-                        "SetFilePointerEx(h={h_file:#x}, dist={li_distance_to_move}, method={dw_move_method}) -> 1 (pos={pos})"
-                    ));
+                Err(_) => {
+                    if crate::trace::hle_trace_stderr_enabled() {
+                        crate::trace::record_hle_call(format!(
+                            "SetFilePointerEx(h={h_file:#x}, dist={li_distance_to_move}, method={dw_move_method}) -> 0"
+                        ));
+                    }
+                    0
                 }
-                1
-            }
-            Err(_) => {
-                if crate::trace::hle_trace_stderr_enabled() {
-                    crate::trace::record_hle_call(format!(
-                        "SetFilePointerEx(h={h_file:#x}, dist={li_distance_to_move}, method={dw_move_method}) -> 0"
-                    ));
-                }
-                0
             }
         }
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `GetFileSizeEx`.
     ///
     /// # Safety
     /// `lp_file_size` must point to writable `i64` storage.
     pub unsafe extern "win64" fn win64_get_file_size_ex(
-        h_file: u64,
-        lp_file_size: *mut i64,
-    ) -> i32 {
-        let Some(ctx) = active_ctx() else {
-            return 0;
-        };
-        if lp_file_size.is_null() {
-            set_last_error(ERROR_INVALID_PARAMETER);
-            return 0;
-        }
-        match ctx.get_file_size_ex(h_file) {
-            Ok(sz) => {
-                // SAFETY: `lp_file_size` is non-null and writable per caller contract.
-                unsafe { *lp_file_size = sz as i64 };
-                if crate::trace::hle_trace_stderr_enabled() {
-                    crate::trace::record_hle_call(format!(
-                        "GetFileSizeEx(h={h_file:#x}) -> 1 (size={sz})"
-                    ));
-                }
-                1
+            h_file: u64,
+            lp_file_size: *mut i64,
+        ) -> i32 {
+            let Some(ctx) = active_ctx() else {
+                return 0;
+            };
+            if lp_file_size.is_null() {
+                set_last_error(ERROR_INVALID_PARAMETER);
+                return 0;
             }
-            Err(_) => {
-                if crate::trace::hle_trace_stderr_enabled() {
-                    crate::trace::record_hle_call(format!("GetFileSizeEx(h={h_file:#x}) -> 0"));
+            match ctx.get_file_size_ex(h_file) {
+                Ok(sz) => {
+                    // SAFETY: `lp_file_size` is non-null and writable per caller contract.
+                    unsafe { *lp_file_size = sz as i64 };
+                    if crate::trace::hle_trace_stderr_enabled() {
+                        crate::trace::record_hle_call(format!(
+                            "GetFileSizeEx(h={h_file:#x}) -> 1 (size={sz})"
+                        ));
+                    }
+                    1
                 }
-                0
+                Err(_) => {
+                    if crate::trace::hle_trace_stderr_enabled() {
+                        crate::trace::record_hle_call(format!("GetFileSizeEx(h={h_file:#x}) -> 0"));
+                    }
+                    0
+                }
             }
         }
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `CloseHandle`.
     pub extern "win64" fn win64_close_handle(h_object: u64) -> i32 {
-        let Some(ctx) = active_ctx() else {
-            return 0;
-        };
-        i32::from(ctx.close_handle(h_object).is_ok())
+            let Some(ctx) = active_ctx() else {
+                return 0;
+            };
+            i32::from(ctx.close_handle(h_object).is_ok())
+        }
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `VirtualAlloc`.
     pub extern "win64" fn win64_virtual_alloc(
-        lp_address: usize,
-        dw_size: usize,
-        fl_allocation_type: u32,
-        fl_protect: u32,
-    ) -> usize {
-        let Some(ctx) = active_ctx() else {
-            return 0;
-        };
-        let addr = ctx.virtual_alloc(lp_address, dw_size, fl_allocation_type, fl_protect);
-        if crate::trace::hle_trace_stderr_enabled() {
-            crate::trace::record_hle_call(format!(
-                "VirtualAlloc(addr={lp_address:#x}, size={dw_size:#x}, type={fl_allocation_type:#x}, prot={fl_protect:#x}) -> {addr:#x}"
-            ));
+            lp_address: usize,
+            dw_size: usize,
+            fl_allocation_type: u32,
+            fl_protect: u32,
+        ) -> usize {
+            let Some(ctx) = active_ctx() else {
+                return 0;
+            };
+            let addr = ctx.virtual_alloc(lp_address, dw_size, fl_allocation_type, fl_protect);
+            if crate::trace::hle_trace_stderr_enabled() {
+                crate::trace::record_hle_call(format!(
+                    "VirtualAlloc(addr={lp_address:#x}, size={dw_size:#x}, type={fl_allocation_type:#x}, prot={fl_protect:#x}) -> {addr:#x}"
+                ));
+            }
+            addr
         }
-        addr
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `VirtualProtect`.
     ///
     /// # Safety
     /// `lpfl_old_protect` must be non-null and point to writable `u32` storage.
     pub unsafe extern "win64" fn win64_virtual_protect(
-        lp_address: usize,
-        dw_size: usize,
-        fl_new_protect: u32,
-        lpfl_old_protect: *mut u32,
-    ) -> i32 {
-        let Some(ctx) = active_ctx() else {
-            return 0;
-        };
-        if lpfl_old_protect.is_null() {
-            set_last_error(ERROR_INVALID_PARAMETER);
-            return 0;
-        }
-        match ctx.virtual_protect(lp_address, dw_size, fl_new_protect) {
-            Ok(old) => {
-                // SAFETY: `lpfl_old_protect` is non-null and writable per Win64 contract.
-                unsafe { *lpfl_old_protect = old };
-                1
+            lp_address: usize,
+            dw_size: usize,
+            fl_new_protect: u32,
+            lpfl_old_protect: *mut u32,
+        ) -> i32 {
+            let Some(ctx) = active_ctx() else {
+                return 0;
+            };
+            if lpfl_old_protect.is_null() {
+                set_last_error(ERROR_INVALID_PARAMETER);
+                return 0;
             }
-            Err(_) => 0,
+            match ctx.virtual_protect(lp_address, dw_size, fl_new_protect) {
+                Ok(old) => {
+                    // SAFETY: `lpfl_old_protect` is non-null and writable per Win64 contract.
+                    unsafe { *lpfl_old_protect = old };
+                    1
+                }
+                Err(_) => 0,
+            }
         }
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `VirtualFree`.
     pub extern "win64" fn win64_virtual_free(
-        lp_address: usize,
-        dw_size: usize,
-        dw_free_type: u32,
-    ) -> i32 {
-        let Some(ctx) = active_ctx() else {
-            return 0;
-        };
-        let result = i32::from(ctx.virtual_free(lp_address, dw_size, dw_free_type));
-        if crate::trace::hle_trace_stderr_enabled() {
-            crate::trace::record_hle_call(format!(
-                "VirtualFree(addr={lp_address:#x}, size={dw_size:#x}, type={dw_free_type:#x}) -> {result}"
-            ));
+            lp_address: usize,
+            dw_size: usize,
+            dw_free_type: u32,
+        ) -> i32 {
+            let Some(ctx) = active_ctx() else {
+                return 0;
+            };
+            let result = i32::from(ctx.virtual_free(lp_address, dw_size, dw_free_type));
+            if crate::trace::hle_trace_stderr_enabled() {
+                crate::trace::record_hle_call(format!(
+                    "VirtualFree(addr={lp_address:#x}, size={dw_size:#x}, type={dw_free_type:#x}) -> {result}"
+                ));
+            }
+            result
         }
-        result
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `QueryPerformanceCounter`.
     ///
     /// # Safety
     /// `lp_performance_count` must point to writable `i64` storage.
     pub unsafe extern "win64" fn win64_query_performance_counter(
-        lp_performance_count: *mut i64,
-    ) -> i32 {
-        let Some(ctx) = active_ctx() else {
-            return 0;
-        };
-        if lp_performance_count.is_null() {
-            set_last_error(ERROR_INVALID_PARAMETER);
-            return 0;
+            lp_performance_count: *mut i64,
+        ) -> i32 {
+            let Some(ctx) = active_ctx() else {
+                return 0;
+            };
+            if lp_performance_count.is_null() {
+                set_last_error(ERROR_INVALID_PARAMETER);
+                return 0;
+            }
+            // SAFETY: `lp_performance_count` is non-null and writable per Win64 contract.
+            unsafe { *lp_performance_count = ctx.query_performance_counter() as i64 };
+            1
         }
-        // SAFETY: `lp_performance_count` is non-null and writable per Win64 contract.
-        unsafe { *lp_performance_count = ctx.query_performance_counter() as i64 };
-        1
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `QueryPerformanceFrequency`.
     ///
     /// # Safety
     /// `lp_frequency` must point to writable `i64` storage.
     pub unsafe extern "win64" fn win64_query_performance_frequency(lp_frequency: *mut i64) -> i32 {
-        let Some(ctx) = active_ctx() else {
-            return 0;
-        };
-        if lp_frequency.is_null() {
-            set_last_error(ERROR_INVALID_PARAMETER);
-            return 0;
+            let Some(ctx) = active_ctx() else {
+                return 0;
+            };
+            if lp_frequency.is_null() {
+                set_last_error(ERROR_INVALID_PARAMETER);
+                return 0;
+            }
+            // SAFETY: `lp_frequency` is non-null and writable per Win64 contract.
+            unsafe { *lp_frequency = ctx.query_performance_frequency() as i64 };
+            1
         }
-        // SAFETY: `lp_frequency` is non-null and writable per Win64 contract.
-        unsafe { *lp_frequency = ctx.query_performance_frequency() as i64 };
-        1
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `Sleep`.
     pub extern "win64" fn win64_sleep(dw_milliseconds: u32) {
-        if let Some(ctx) = active_ctx() {
-            ctx.sleep_ms(dw_milliseconds);
+            if let Some(ctx) = active_ctx() {
+                ctx.sleep_ms(dw_milliseconds);
+            }
         }
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `CreateEventA`.
     pub extern "win64" fn win64_create_event_a(
-        _lp_event_attributes: usize,
-        b_manual_reset: i32,
-        b_initial_state: i32,
-        _lp_name: *const u8,
-    ) -> u64 {
-        let Some(ctx) = active_ctx() else {
-            return 0;
-        };
-        let handle = ctx.create_event(b_manual_reset != 0, b_initial_state != 0);
-        if handle == INVALID_HANDLE_VALUE {
-            0
-        } else {
-            handle
+            _lp_event_attributes: usize,
+            b_manual_reset: i32,
+            b_initial_state: i32,
+            _lp_name: *const u8,
+        ) -> u64 {
+            let Some(ctx) = active_ctx() else {
+                return 0;
+            };
+            let handle = ctx.create_event(b_manual_reset != 0, b_initial_state != 0);
+            if handle == INVALID_HANDLE_VALUE {
+                0
+            } else {
+                handle
+            }
         }
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `SetEvent`.
     pub extern "win64" fn win64_set_event(h_event: u64) -> i32 {
-        let Some(ctx) = active_ctx() else {
-            return 0;
-        };
-        i32::from(ctx.set_event(h_event).is_ok())
+            let Some(ctx) = active_ctx() else {
+                return 0;
+            };
+            i32::from(ctx.set_event(h_event).is_ok())
+        }
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `ResetEvent`.
     pub extern "win64" fn win64_reset_event(h_event: u64) -> i32 {
-        let Some(ctx) = active_ctx() else {
-            return 0;
-        };
-        i32::from(ctx.reset_event(h_event).is_ok())
+            let Some(ctx) = active_ctx() else {
+                return 0;
+            };
+            i32::from(ctx.reset_event(h_event).is_ok())
+        }
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `WaitForSingleObject`.
     pub extern "win64" fn win64_wait_for_single_object(h_handle: u64, dw_milliseconds: u32) -> u32 {
-        let Some(ctx) = active_ctx() else {
-            return WAIT_FAILED;
-        };
-        ctx.wait_for_single_object(h_handle, dw_milliseconds)
+            let Some(ctx) = active_ctx() else {
+                return WAIT_FAILED;
+            };
+            ctx.wait_for_single_object(h_handle, dw_milliseconds)
+        }
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `GetLastError`.
     pub extern "win64" fn win64_get_last_error() -> u32 {
-        get_last_error()
+            get_last_error()
+        }
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `SetLastError`.
     pub extern "win64" fn win64_set_last_error(dw_err_code: u32) {
-        set_last_error(dw_err_code);
+            set_last_error(dw_err_code);
+        }
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `LoadLibraryA`.
     ///
     /// # Safety
     /// `lp_lib_file_name` must be null or a valid NUL-terminated ASCII C string.
     pub unsafe extern "win64" fn win64_load_library_a(lp_lib_file_name: *const u8) -> usize {
-        let Some(ctx) = active_ctx() else {
-            return 0;
-        };
-        if lp_lib_file_name.is_null() {
-            set_last_error(ERROR_INVALID_PARAMETER);
-            return 0;
+            let Some(ctx) = active_ctx() else {
+                return 0;
+            };
+            if lp_lib_file_name.is_null() {
+                set_last_error(ERROR_INVALID_PARAMETER);
+                return 0;
+            }
+            // SAFETY: `lp_lib_file_name` is non-null and NUL-terminated per Win64 contract.
+            let Ok(name) = (unsafe { CStr::from_ptr(lp_lib_file_name.cast()) }).to_str() else {
+                set_last_error(ERROR_INVALID_PARAMETER);
+                return 0;
+            };
+            // SAFETY: caller guarantees loaded guest DLL callbacks/DllMain are valid Win64 code.
+            let res = match unsafe {
+                ctx.modules
+                    .load_library_handle(&*ctx.vfs, &ctx.memory, name, None)
+            } {
+                Ok(base) => {
+                    set_last_error(ERROR_SUCCESS);
+                    base
+                }
+                Err(_) => {
+                    set_last_error(ERROR_MOD_NOT_FOUND);
+                    0
+                }
+            };
+            crate::trace::record_hle_call(format!("LoadLibraryA(\"{name}\") -> {res:#x}"));
+            res
         }
-        // SAFETY: `lp_lib_file_name` is non-null and NUL-terminated per Win64 contract.
-        let Ok(name) = (unsafe { CStr::from_ptr(lp_lib_file_name.cast()) }).to_str() else {
-            set_last_error(ERROR_INVALID_PARAMETER);
-            return 0;
-        };
-        // SAFETY: caller guarantees loaded guest DLL callbacks/DllMain are valid Win64 code.
-        let res = match unsafe {
-            ctx.modules
-                .load_library_handle(&*ctx.vfs, &ctx.memory, name, None)
-        } {
-            Ok(base) => {
-                set_last_error(ERROR_SUCCESS);
-                base
-            }
-            Err(_) => {
-                set_last_error(ERROR_MOD_NOT_FOUND);
-                0
-            }
-        };
-        crate::trace::record_hle_call(format!("LoadLibraryA(\"{name}\") -> {res:#x}"));
-        res
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `LoadLibraryW`.
     ///
     /// # Safety
     /// `lp_lib_file_name` must be null or a valid NUL-terminated UTF-16 string.
     pub unsafe extern "win64" fn win64_load_library_w(lp_lib_file_name: *const u16) -> usize {
-        let Some(ctx) = active_ctx() else {
-            return 0;
-        };
-        // SAFETY: `lp_lib_file_name` is null-checked inside `read_utf16_z`.
-        let Some(name) = (unsafe { read_utf16_z(lp_lib_file_name) }) else {
-            set_last_error(ERROR_INVALID_PARAMETER);
-            return 0;
-        };
-        // SAFETY: caller guarantees loaded guest DLL callbacks/DllMain are valid Win64 code.
-        let res = match unsafe {
-            ctx.modules
-                .load_library_handle(&*ctx.vfs, &ctx.memory, &name, None)
-        } {
-            Ok(base) => {
-                set_last_error(ERROR_SUCCESS);
-                base
-            }
-            Err(_) => {
-                set_last_error(ERROR_MOD_NOT_FOUND);
-                0
-            }
-        };
-        crate::trace::record_hle_call(format!("LoadLibraryW(\"{name}\") -> {res:#x}"));
-        res
+            let Some(ctx) = active_ctx() else {
+                return 0;
+            };
+            // SAFETY: `lp_lib_file_name` is null-checked inside `read_utf16_z`.
+            let Some(name) = (unsafe { read_utf16_z(lp_lib_file_name) }) else {
+                set_last_error(ERROR_INVALID_PARAMETER);
+                return 0;
+            };
+            // SAFETY: caller guarantees loaded guest DLL callbacks/DllMain are valid Win64 code.
+            let res = match unsafe {
+                ctx.modules
+                    .load_library_handle(&*ctx.vfs, &ctx.memory, &name, None)
+            } {
+                Ok(base) => {
+                    set_last_error(ERROR_SUCCESS);
+                    base
+                }
+                Err(_) => {
+                    set_last_error(ERROR_MOD_NOT_FOUND);
+                    0
+                }
+            };
+            crate::trace::record_hle_call(format!("LoadLibraryW(\"{name}\") -> {res:#x}"));
+            res
+        }
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `GetModuleHandleA`.
     ///
     /// # Safety
     /// `lp_module_name` must be null or a valid NUL-terminated ASCII C string.
     pub unsafe extern "win64" fn win64_get_module_handle_a(lp_module_name: *const u8) -> usize {
-        let Some(ctx) = active_ctx() else {
-            return 0;
-        };
-        let name = if lp_module_name.is_null() {
-            None
-        } else {
-            // SAFETY: `lp_module_name` is non-null and NUL-terminated per Win64 contract.
-            let Ok(s) = (unsafe { CStr::from_ptr(lp_module_name.cast()) }).to_str() else {
-                set_last_error(ERROR_INVALID_PARAMETER);
+            let Some(ctx) = active_ctx() else {
                 return 0;
             };
-            Some(s)
-        };
-        let res = match ctx.modules.get_module_handle(name) {
-            Some(base) => {
-                set_last_error(ERROR_SUCCESS);
-                base
-            }
-            None => {
-                set_last_error(ERROR_MOD_NOT_FOUND);
-                0
-            }
-        };
-        crate::trace::record_hle_call(format!(
-            "GetModuleHandleA({}) -> {res:#x}",
-            name.unwrap_or("<null>")
-        ));
-        res
+            let name = if lp_module_name.is_null() {
+                None
+            } else {
+                // SAFETY: `lp_module_name` is non-null and NUL-terminated per Win64 contract.
+                let Ok(s) = (unsafe { CStr::from_ptr(lp_module_name.cast()) }).to_str() else {
+                    set_last_error(ERROR_INVALID_PARAMETER);
+                    return 0;
+                };
+                Some(s)
+            };
+            let res = match ctx.modules.get_module_handle(name) {
+                Some(base) => {
+                    set_last_error(ERROR_SUCCESS);
+                    base
+                }
+                None => {
+                    set_last_error(ERROR_MOD_NOT_FOUND);
+                    0
+                }
+            };
+            crate::trace::record_hle_call(format!(
+                "GetModuleHandleA({}) -> {res:#x}",
+                name.unwrap_or("<null>")
+            ));
+            res
+        }
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `GetModuleHandleW`.
     ///
     /// # Safety
     /// `lp_module_name` must be null or a valid NUL-terminated UTF-16 string.
     pub unsafe extern "win64" fn win64_get_module_handle_w(lp_module_name: *const u16) -> usize {
-        let Some(ctx) = active_ctx() else {
-            return 0;
-        };
-        let owned = if lp_module_name.is_null() {
-            None
-        } else {
-            // SAFETY: `lp_module_name` is null-checked inside `read_utf16_z`.
-            let Some(s) = (unsafe { read_utf16_z(lp_module_name) }) else {
-                set_last_error(ERROR_INVALID_PARAMETER);
+            let Some(ctx) = active_ctx() else {
                 return 0;
             };
-            Some(s)
-        };
-        let res = match ctx.modules.get_module_handle(owned.as_deref()) {
-            Some(base) => {
-                set_last_error(ERROR_SUCCESS);
-                base
-            }
-            None => {
-                set_last_error(ERROR_MOD_NOT_FOUND);
-                0
-            }
-        };
-        crate::trace::record_hle_call(format!(
-            "GetModuleHandleW({}) -> {res:#x}",
-            owned.as_deref().unwrap_or("<null>")
-        ));
-        res
+            let owned = if lp_module_name.is_null() {
+                None
+            } else {
+                // SAFETY: `lp_module_name` is null-checked inside `read_utf16_z`.
+                let Some(s) = (unsafe { read_utf16_z(lp_module_name) }) else {
+                    set_last_error(ERROR_INVALID_PARAMETER);
+                    return 0;
+                };
+                Some(s)
+            };
+            let res = match ctx.modules.get_module_handle(owned.as_deref()) {
+                Some(base) => {
+                    set_last_error(ERROR_SUCCESS);
+                    base
+                }
+                None => {
+                    set_last_error(ERROR_MOD_NOT_FOUND);
+                    0
+                }
+            };
+            crate::trace::record_hle_call(format!(
+                "GetModuleHandleW({}) -> {res:#x}",
+                owned.as_deref().unwrap_or("<null>")
+            ));
+            res
+        }
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `GetProcAddress`.
     ///
     /// # Safety
     /// If `(lp_proc_name as usize) > 0xFFFF`, it must point to a valid NUL-terminated ASCII C string.
     pub unsafe extern "win64" fn win64_get_proc_address(
-        h_module: usize,
-        lp_proc_name: *const u8,
-    ) -> usize {
-        let Some(ctx) = active_ctx() else {
-            return 0;
-        };
-        let raw = lp_proc_name as usize;
-        if raw == 0 || h_module == 0 {
-            set_last_error(ERROR_INVALID_PARAMETER);
-            return 0;
-        }
-        let symbol = if raw <= 0xFFFF {
-            ImportSymbol::Ordinal(raw as u16)
-        } else {
-            // SAFETY: `raw > 0xFFFF` indicates a C string pointer per Win64 `GetProcAddress` contract.
-            let Ok(name) = (unsafe { CStr::from_ptr(lp_proc_name.cast()) }).to_str() else {
-                set_last_error(ERROR_INVALID_PARAMETER);
+            h_module: usize,
+            lp_proc_name: *const u8,
+        ) -> usize {
+            let Some(ctx) = active_ctx() else {
                 return 0;
             };
-            ImportSymbol::Name {
-                hint: 0,
-                name: name.to_string(),
+            let raw = lp_proc_name as usize;
+            if raw == 0 || h_module == 0 {
+                set_last_error(ERROR_INVALID_PARAMETER);
+                return 0;
             }
-        };
-        let res = match ctx.modules.get_proc_address(h_module, &symbol) {
-            Some(addr) => {
-                set_last_error(ERROR_SUCCESS);
-                addr
-            }
-            None => {
-                set_last_error(ERROR_PROC_NOT_FOUND);
-                0
-            }
-        };
-        let mod_name = ctx
-            .modules
-            .module_name_for_handle(h_module)
-            .unwrap_or_else(|| "<unknown>".to_string());
-        let sym_display = match &symbol {
-            ImportSymbol::Name { name, .. } => format!("\"{name}\""),
-            ImportSymbol::Ordinal(ord) => format!("#{ord}"),
-        };
-        crate::trace::record_hle_call(format!(
-            "GetProcAddress({mod_name} [{h_module:#x}], {sym_display}) -> {res:#x}"
-        ));
-        res
+            let symbol = if raw <= 0xFFFF {
+                ImportSymbol::Ordinal(raw as u16)
+            } else {
+                // SAFETY: `raw > 0xFFFF` indicates a C string pointer per Win64 `GetProcAddress` contract.
+                let Ok(name) = (unsafe { CStr::from_ptr(lp_proc_name.cast()) }).to_str() else {
+                    set_last_error(ERROR_INVALID_PARAMETER);
+                    return 0;
+                };
+                ImportSymbol::Name {
+                    hint: 0,
+                    name: name.to_string(),
+                }
+            };
+            let res = match ctx.modules.get_proc_address(h_module, &symbol) {
+                Some(addr) => {
+                    set_last_error(ERROR_SUCCESS);
+                    addr
+                }
+                None => {
+                    set_last_error(ERROR_PROC_NOT_FOUND);
+                    0
+                }
+            };
+            let mod_name = ctx
+                .modules
+                .module_name_for_handle(h_module)
+                .unwrap_or_else(|| "<unknown>".to_string());
+            let sym_display = match &symbol {
+                ImportSymbol::Name { name, .. } => format!("\"{name}\""),
+                ImportSymbol::Ordinal(ord) => format!("#{ord}"),
+            };
+            crate::trace::record_hle_call(format!(
+                "GetProcAddress({mod_name} [{h_module:#x}], {sym_display}) -> {res:#x}"
+            ));
+            res
+        }
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `FreeLibrary`.
     ///
     /// # Safety
     /// If the library is unloaded, its `DllMain`/`TLS` detach callbacks must be valid Win64 code.
     pub unsafe extern "win64" fn win64_free_library(h_lib_module: usize) -> i32 {
-        let Some(ctx) = active_ctx() else {
-            return 0;
-        };
-        // SAFETY: caller guarantees mapped teardown callbacks are valid Win64 code.
-        match unsafe { ctx.modules.free_library(h_lib_module) } {
-            Ok(true) => {
-                set_last_error(ERROR_SUCCESS);
-                1
-            }
-            _ => {
-                set_last_error(ERROR_MOD_NOT_FOUND);
-                0
+            let Some(ctx) = active_ctx() else {
+                return 0;
+            };
+            // SAFETY: caller guarantees mapped teardown callbacks are valid Win64 code.
+            match unsafe { ctx.modules.free_library(h_lib_module) } {
+                Ok(true) => {
+                    set_last_error(ERROR_SUCCESS);
+                    1
+                }
+                _ => {
+                    set_last_error(ERROR_MOD_NOT_FOUND);
+                    0
+                }
             }
         }
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `TlsAlloc`.
     pub extern "win64" fn win64_tls_alloc() -> u32 {
-        let Some(ctx) = active_ctx() else {
-            return TLS_OUT_OF_INDEXES;
-        };
-        let idx = ctx.tls.alloc();
-        if idx == TLS_OUT_OF_INDEXES {
-            set_last_error(ERROR_NOT_ENOUGH_MEMORY);
-        } else {
-            set_last_error(ERROR_SUCCESS);
+            let Some(ctx) = active_ctx() else {
+                return TLS_OUT_OF_INDEXES;
+            };
+            let idx = ctx.tls.alloc();
+            if idx == TLS_OUT_OF_INDEXES {
+                set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            } else {
+                set_last_error(ERROR_SUCCESS);
+            }
+            if crate::trace::hle_trace_stderr_enabled() {
+                crate::trace::record_hle_call(format!("TlsAlloc() -> {idx:#x}"));
+            }
+            idx
         }
-        if crate::trace::hle_trace_stderr_enabled() {
-            crate::trace::record_hle_call(format!("TlsAlloc() -> {idx:#x}"));
-        }
-        idx
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `TlsFree`.
     pub extern "win64" fn win64_tls_free(dw_tls_index: u32) -> i32 {
-        let Some(ctx) = active_ctx() else {
-            return 0;
-        };
-        if ctx.tls.free(dw_tls_index) {
-            set_last_error(ERROR_SUCCESS);
-            1
-        } else {
-            set_last_error(ERROR_INVALID_PARAMETER);
-            0
-        }
-    }
-
-    /// Win64 ABI thunk for `TlsGetValue`.
-    pub extern "win64" fn win64_tls_get_value(dw_tls_index: u32) -> usize {
-        let Some(ctx) = active_ctx() else {
-            return 0;
-        };
-        match ctx.tls.get_value(dw_tls_index) {
-            Ok(v) => {
+            let Some(ctx) = active_ctx() else {
+                return 0;
+            };
+            if ctx.tls.free(dw_tls_index) {
                 set_last_error(ERROR_SUCCESS);
-                v
-            }
-            Err(()) => {
+                1
+            } else {
                 set_last_error(ERROR_INVALID_PARAMETER);
                 0
             }
         }
     }
 
-    /// Win64 ABI thunk for `TlsSetValue`.
-    pub extern "win64" fn win64_tls_set_value(dw_tls_index: u32, lp_tls_value: usize) -> i32 {
-        let Some(ctx) = active_ctx() else {
-            return 0;
-        };
-        if ctx.tls.set_value(dw_tls_index, lp_tls_value) {
-            set_last_error(ERROR_SUCCESS);
-            if crate::trace::should_trace_capped_hle_call() {
-                crate::trace::record_hle_call(format!(
-                    "TlsSetValue(idx={dw_tls_index:#x}, val={lp_tls_value:#x}) -> 1"
-                ));
+    nyxia_guest_fn! {
+    /// Win64 ABI thunk for `TlsGetValue`.
+    pub extern "win64" fn win64_tls_get_value(dw_tls_index: u32) -> usize {
+            let Some(ctx) = active_ctx() else {
+                return 0;
+            };
+            match ctx.tls.get_value(dw_tls_index) {
+                Ok(v) => {
+                    set_last_error(ERROR_SUCCESS);
+                    v
+                }
+                Err(()) => {
+                    set_last_error(ERROR_INVALID_PARAMETER);
+                    0
+                }
             }
-            1
-        } else {
-            set_last_error(ERROR_INVALID_PARAMETER);
-            0
         }
     }
 
+    nyxia_guest_fn! {
+    /// Win64 ABI thunk for `TlsSetValue`.
+    pub extern "win64" fn win64_tls_set_value(dw_tls_index: u32, lp_tls_value: usize) -> i32 {
+            let Some(ctx) = active_ctx() else {
+                return 0;
+            };
+            if ctx.tls.set_value(dw_tls_index, lp_tls_value) {
+                set_last_error(ERROR_SUCCESS);
+                if crate::trace::should_trace_capped_hle_call() {
+                    crate::trace::record_hle_call(format!(
+                        "TlsSetValue(idx={dw_tls_index:#x}, val={lp_tls_value:#x}) -> 1"
+                    ));
+                }
+                1
+            } else {
+                set_last_error(ERROR_INVALID_PARAMETER);
+                0
+            }
+        }
+    }
+
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `CreateThread`.
     ///
     /// # Safety
     /// `lp_start_address` must point to valid `extern "win64" fn(usize) -> u32` code,
     /// and `lp_thread_id` (when non-null) must point to writable `u32` storage.
     pub unsafe extern "win64" fn win64_create_thread(
-        _lp_thread_attributes: usize,
-        dw_stack_size: usize,
-        lp_start_address: usize,
-        lp_parameter: usize,
-        dw_creation_flags: u32,
-        lp_thread_id: *mut u32,
-    ) -> u64 {
-        let Some(ctx) = active_ctx() else {
-            return 0;
-        };
-        // SAFETY: caller guarantees `lp_start_address` is valid Win64 thread entry code.
-        let (handle, tid_out) = match unsafe {
-            ctx.create_thread(
-                dw_stack_size,
-                lp_start_address,
-                lp_parameter,
-                dw_creation_flags,
-            )
-        } {
-            Ok((handle, tid)) => {
-                if !lp_thread_id.is_null() {
-                    // SAFETY: `lp_thread_id` is non-null and writable per Win64 contract.
-                    unsafe { *lp_thread_id = tid };
+            _lp_thread_attributes: usize,
+            dw_stack_size: usize,
+            lp_start_address: usize,
+            lp_parameter: usize,
+            dw_creation_flags: u32,
+            lp_thread_id: *mut u32,
+        ) -> u64 {
+            let Some(ctx) = active_ctx() else {
+                return 0;
+            };
+            // SAFETY: caller guarantees `lp_start_address` is valid Win64 thread entry code.
+            let (handle, tid_out) = match unsafe {
+                ctx.create_thread(
+                    dw_stack_size,
+                    lp_start_address,
+                    lp_parameter,
+                    dw_creation_flags,
+                )
+            } {
+                Ok((handle, tid)) => {
+                    if !lp_thread_id.is_null() {
+                        // SAFETY: `lp_thread_id` is non-null and writable per Win64 contract.
+                        unsafe { *lp_thread_id = tid };
+                    }
+                    (handle, tid)
                 }
-                (handle, tid)
-            }
-            Err(_) => (0, 0),
-        };
-        crate::trace::record_hle_call(format!(
-            "CreateThread(start={lp_start_address:#x}, param={lp_parameter:#x}, flags={dw_creation_flags:#x}) -> handle={handle:#x}, tid={tid_out}"
-        ));
-        handle
+                Err(_) => (0, 0),
+            };
+            crate::trace::record_hle_call(format!(
+                "CreateThread(start={lp_start_address:#x}, param={lp_parameter:#x}, flags={dw_creation_flags:#x}) -> handle={handle:#x}, tid={tid_out}"
+            ));
+            handle
+        }
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `ResumeThread`.
     pub extern "win64" fn win64_resume_thread(h_thread: u64) -> u32 {
-        let Some(ctx) = active_ctx() else {
-            return u32::MAX;
-        };
-        ctx.resume_thread(h_thread)
+            let Some(ctx) = active_ctx() else {
+                return u32::MAX;
+            };
+            ctx.resume_thread(h_thread)
+        }
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `GetCurrentThreadId`.
     pub extern "win64" fn win64_get_current_thread_id() -> u32 {
-        current_thread_id() as u32
+            current_thread_id() as u32
+        }
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `GetCurrentProcessId`.
     pub extern "win64" fn win64_get_current_process_id() -> u32 {
-        std::process::id()
+            std::process::id()
+        }
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `SwitchToThread`.
     pub extern "win64" fn win64_switch_to_thread() -> i32 {
-        std::thread::yield_now();
-        1
+            std::thread::yield_now();
+            1
+        }
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `GetExitCodeThread`.
     ///
     /// # Safety
     /// `lp_exit_code` must point to writable `u32` storage.
     pub unsafe extern "win64" fn win64_get_exit_code_thread(
-        h_thread: u64,
-        lp_exit_code: *mut u32,
-    ) -> i32 {
-        let Some(ctx) = active_ctx() else {
-            return 0;
-        };
-        if lp_exit_code.is_null() {
-            set_last_error(ERROR_INVALID_PARAMETER);
-            return 0;
-        }
-        match ctx.get_exit_code_thread(h_thread) {
-            Ok(code) => {
-                // SAFETY: `lp_exit_code` is non-null and writable per Win64 contract.
-                unsafe { *lp_exit_code = code };
-                1
+            h_thread: u64,
+            lp_exit_code: *mut u32,
+        ) -> i32 {
+            let Some(ctx) = active_ctx() else {
+                return 0;
+            };
+            if lp_exit_code.is_null() {
+                set_last_error(ERROR_INVALID_PARAMETER);
+                return 0;
             }
-            Err(_) => 0,
+            match ctx.get_exit_code_thread(h_thread) {
+                Ok(code) => {
+                    // SAFETY: `lp_exit_code` is non-null and writable per Win64 contract.
+                    unsafe { *lp_exit_code = code };
+                    1
+                }
+                Err(_) => 0,
+            }
         }
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `WaitForMultipleObjects`.
     ///
     /// # Safety
     /// `lp_handles` must be readable for `n_count` `u64` handle elements.
     pub unsafe extern "win64" fn win64_wait_for_multiple_objects(
-        n_count: u32,
-        lp_handles: *const u64,
-        b_wait_all: i32,
-        dw_milliseconds: u32,
-    ) -> u32 {
-        let Some(ctx) = active_ctx() else {
-            return WAIT_FAILED;
-        };
-        let count = n_count as usize;
-        if count == 0 || count > MAXIMUM_WAIT_OBJECTS || lp_handles.is_null() {
-            set_last_error(ERROR_INVALID_PARAMETER);
-            return WAIT_FAILED;
+            n_count: u32,
+            lp_handles: *const u64,
+            b_wait_all: i32,
+            dw_milliseconds: u32,
+        ) -> u32 {
+            let Some(ctx) = active_ctx() else {
+                return WAIT_FAILED;
+            };
+            let count = n_count as usize;
+            if count == 0 || count > MAXIMUM_WAIT_OBJECTS || lp_handles.is_null() {
+                set_last_error(ERROR_INVALID_PARAMETER);
+                return WAIT_FAILED;
+            }
+            // SAFETY: caller guarantees `lp_handles` points to `count` valid `u64` handles.
+            let handles = unsafe { std::slice::from_raw_parts(lp_handles, count) };
+            ctx.wait_for_multiple_objects(handles, b_wait_all != 0, dw_milliseconds)
         }
-        // SAFETY: caller guarantees `lp_handles` points to `count` valid `u64` handles.
-        let handles = unsafe { std::slice::from_raw_parts(lp_handles, count) };
-        ctx.wait_for_multiple_objects(handles, b_wait_all != 0, dw_milliseconds)
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `InitializeCriticalSection`.
     pub extern "win64" fn win64_initialize_critical_section(lp_critical_section: usize) {
-        if let Some(ctx) = active_ctx() {
-            ctx.initialize_critical_section(lp_critical_section);
+            if let Some(ctx) = active_ctx() {
+                ctx.initialize_critical_section(lp_critical_section);
+            }
         }
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `InitializeCriticalSectionAndSpinCount`.
     pub extern "win64" fn win64_initialize_critical_section_and_spin_count(
-        lp_critical_section: usize,
-        _dw_spin_count: u32,
-    ) -> i32 {
-        let Some(ctx) = active_ctx() else {
-            return 0;
-        };
-        ctx.initialize_critical_section(lp_critical_section);
-        1
+            lp_critical_section: usize,
+            _dw_spin_count: u32,
+        ) -> i32 {
+            let Some(ctx) = active_ctx() else {
+                return 0;
+            };
+            ctx.initialize_critical_section(lp_critical_section);
+            1
+        }
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `EnterCriticalSection`.
     pub extern "win64" fn win64_enter_critical_section(lp_critical_section: usize) {
-        if let Some(ctx) = active_ctx() {
-            ctx.enter_critical_section(lp_critical_section);
+            if let Some(ctx) = active_ctx() {
+                ctx.enter_critical_section(lp_critical_section);
+            }
         }
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `TryEnterCriticalSection`.
     pub extern "win64" fn win64_try_enter_critical_section(lp_critical_section: usize) -> i32 {
-        let Some(ctx) = active_ctx() else {
-            return 0;
-        };
-        i32::from(ctx.try_enter_critical_section(lp_critical_section))
+            let Some(ctx) = active_ctx() else {
+                return 0;
+            };
+            i32::from(ctx.try_enter_critical_section(lp_critical_section))
+        }
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `LeaveCriticalSection`.
     pub extern "win64" fn win64_leave_critical_section(lp_critical_section: usize) {
-        if let Some(ctx) = active_ctx() {
-            ctx.leave_critical_section(lp_critical_section);
+            if let Some(ctx) = active_ctx() {
+                ctx.leave_critical_section(lp_critical_section);
+            }
         }
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `DeleteCriticalSection`.
     pub extern "win64" fn win64_delete_critical_section(lp_critical_section: usize) {
-        if let Some(ctx) = active_ctx() {
-            ctx.delete_critical_section(lp_critical_section);
+            if let Some(ctx) = active_ctx() {
+                ctx.delete_critical_section(lp_critical_section);
+            }
         }
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `InitializeSRWLock`.
     pub extern "win64" fn win64_initialize_srw_lock(srw_lock: usize) {
-        if let Some(ctx) = active_ctx() {
-            ctx.initialize_srw_lock(srw_lock);
+            if let Some(ctx) = active_ctx() {
+                ctx.initialize_srw_lock(srw_lock);
+            }
         }
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `AcquireSRWLockExclusive`.
     pub extern "win64" fn win64_acquire_srw_lock_exclusive(srw_lock: usize) {
-        if let Some(ctx) = active_ctx() {
-            ctx.acquire_srw_exclusive(srw_lock);
+            if let Some(ctx) = active_ctx() {
+                ctx.acquire_srw_exclusive(srw_lock);
+            }
         }
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `ReleaseSRWLockExclusive`.
     pub extern "win64" fn win64_release_srw_lock_exclusive(srw_lock: usize) {
-        if let Some(ctx) = active_ctx() {
-            ctx.release_srw_exclusive(srw_lock);
+            if let Some(ctx) = active_ctx() {
+                ctx.release_srw_exclusive(srw_lock);
+            }
         }
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `AcquireSRWLockShared`.
     pub extern "win64" fn win64_acquire_srw_lock_shared(srw_lock: usize) {
-        if let Some(ctx) = active_ctx() {
-            ctx.acquire_srw_shared(srw_lock);
+            if let Some(ctx) = active_ctx() {
+                ctx.acquire_srw_shared(srw_lock);
+            }
         }
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `ReleaseSRWLockShared`.
     pub extern "win64" fn win64_release_srw_lock_shared(srw_lock: usize) {
-        if let Some(ctx) = active_ctx() {
-            ctx.release_srw_shared(srw_lock);
+            if let Some(ctx) = active_ctx() {
+                ctx.release_srw_shared(srw_lock);
+            }
         }
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `TryAcquireSRWLockExclusive`.
     pub extern "win64" fn win64_try_acquire_srw_lock_exclusive(srw_lock: usize) -> u8 {
-        let Some(ctx) = active_ctx() else {
-            return 0;
-        };
-        u8::from(ctx.try_acquire_srw_exclusive(srw_lock))
+            let Some(ctx) = active_ctx() else {
+                return 0;
+            };
+            u8::from(ctx.try_acquire_srw_exclusive(srw_lock))
+        }
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `TryAcquireSRWLockShared`.
     pub extern "win64" fn win64_try_acquire_srw_lock_shared(srw_lock: usize) -> u8 {
-        let Some(ctx) = active_ctx() else {
-            return 0;
-        };
-        u8::from(ctx.try_acquire_srw_shared(srw_lock))
+            let Some(ctx) = active_ctx() else {
+                return 0;
+            };
+            u8::from(ctx.try_acquire_srw_shared(srw_lock))
+        }
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `InitializeConditionVariable`.
     pub extern "win64" fn win64_initialize_condition_variable(cv: usize) {
-        if let Some(ctx) = active_ctx() {
-            ctx.initialize_condition_variable(cv);
+            if let Some(ctx) = active_ctx() {
+                ctx.initialize_condition_variable(cv);
+            }
         }
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `SleepConditionVariableCS`.
     pub extern "win64" fn win64_sleep_condition_variable_cs(
-        cv: usize,
-        cs: usize,
-        dw_milliseconds: u32,
-    ) -> i32 {
-        let Some(ctx) = active_ctx() else {
-            return 0;
-        };
-        i32::from(ctx.sleep_condition_variable_cs(cv, cs, dw_milliseconds))
+            cv: usize,
+            cs: usize,
+            dw_milliseconds: u32,
+        ) -> i32 {
+            let Some(ctx) = active_ctx() else {
+                return 0;
+            };
+            i32::from(ctx.sleep_condition_variable_cs(cv, cs, dw_milliseconds))
+        }
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `SleepConditionVariableSRW`.
     pub extern "win64" fn win64_sleep_condition_variable_srw(
-        cv: usize,
-        srw: usize,
-        dw_milliseconds: u32,
-        flags: u32,
-    ) -> i32 {
-        let Some(ctx) = active_ctx() else {
-            return 0;
-        };
-        i32::from(ctx.sleep_condition_variable_srw(cv, srw, dw_milliseconds, flags))
+            cv: usize,
+            srw: usize,
+            dw_milliseconds: u32,
+            flags: u32,
+        ) -> i32 {
+            let Some(ctx) = active_ctx() else {
+                return 0;
+            };
+            i32::from(ctx.sleep_condition_variable_srw(cv, srw, dw_milliseconds, flags))
+        }
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `WakeConditionVariable`.
     pub extern "win64" fn win64_wake_condition_variable(cv: usize) {
-        if let Some(ctx) = active_ctx() {
-            ctx.wake_condition_variable(cv);
+            if let Some(ctx) = active_ctx() {
+                ctx.wake_condition_variable(cv);
+            }
         }
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `WakeAllConditionVariable`.
     pub extern "win64" fn win64_wake_all_condition_variable(cv: usize) {
-        if let Some(ctx) = active_ctx() {
-            ctx.wake_all_condition_variable(cv);
+            if let Some(ctx) = active_ctx() {
+                ctx.wake_all_condition_variable(cv);
+            }
         }
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `CreateSemaphoreA`.
     pub extern "win64" fn win64_create_semaphore_a(
-        _lp_semaphore_attributes: usize,
-        l_initial_count: i32,
-        l_maximum_count: i32,
-        _lp_name: *const u8,
-    ) -> u64 {
-        let Some(ctx) = active_ctx() else {
-            return 0;
-        };
-        ctx.create_semaphore(l_initial_count, l_maximum_count)
+            _lp_semaphore_attributes: usize,
+            l_initial_count: i32,
+            l_maximum_count: i32,
+            _lp_name: *const u8,
+        ) -> u64 {
+            let Some(ctx) = active_ctx() else {
+                return 0;
+            };
+            ctx.create_semaphore(l_initial_count, l_maximum_count)
+        }
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `CreateSemaphoreW`.
     pub extern "win64" fn win64_create_semaphore_w(
-        _lp_semaphore_attributes: usize,
-        l_initial_count: i32,
-        l_maximum_count: i32,
-        _lp_name: *const u16,
-    ) -> u64 {
-        let Some(ctx) = active_ctx() else {
-            return 0;
-        };
-        ctx.create_semaphore(l_initial_count, l_maximum_count)
+            _lp_semaphore_attributes: usize,
+            l_initial_count: i32,
+            l_maximum_count: i32,
+            _lp_name: *const u16,
+        ) -> u64 {
+            let Some(ctx) = active_ctx() else {
+                return 0;
+            };
+            ctx.create_semaphore(l_initial_count, l_maximum_count)
+        }
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `ReleaseSemaphore`.
     ///
     /// # Safety
     /// `lp_previous_count` must be null or point to writable `i32` storage.
     pub unsafe extern "win64" fn win64_release_semaphore(
-        h_semaphore: u64,
-        l_release_count: i32,
-        lp_previous_count: *mut i32,
-    ) -> i32 {
-        let Some(ctx) = active_ctx() else {
-            return 0;
-        };
-        match ctx.release_semaphore(h_semaphore, l_release_count) {
-            Ok(prev) => {
-                if !lp_previous_count.is_null() {
-                    // SAFETY: `lp_previous_count` is non-null and writable per Win64 contract.
-                    unsafe { *lp_previous_count = prev as i32 };
+            h_semaphore: u64,
+            l_release_count: i32,
+            lp_previous_count: *mut i32,
+        ) -> i32 {
+            let Some(ctx) = active_ctx() else {
+                return 0;
+            };
+            match ctx.release_semaphore(h_semaphore, l_release_count) {
+                Ok(prev) => {
+                    if !lp_previous_count.is_null() {
+                        // SAFETY: `lp_previous_count` is non-null and writable per Win64 contract.
+                        unsafe { *lp_previous_count = prev as i32 };
+                    }
+                    1
                 }
-                1
+                Err(_) => 0,
             }
-            Err(_) => 0,
         }
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `CreateMutexA`.
     pub extern "win64" fn win64_create_mutex_a(
-        _lp_mutex_attributes: usize,
-        b_initial_owner: i32,
-        _lp_name: *const u8,
-    ) -> u64 {
-        let Some(ctx) = active_ctx() else {
-            return 0;
-        };
-        ctx.create_mutex(b_initial_owner != 0)
+            _lp_mutex_attributes: usize,
+            b_initial_owner: i32,
+            _lp_name: *const u8,
+        ) -> u64 {
+            let Some(ctx) = active_ctx() else {
+                return 0;
+            };
+            ctx.create_mutex(b_initial_owner != 0)
+        }
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `CreateMutexW`.
     pub extern "win64" fn win64_create_mutex_w(
-        _lp_mutex_attributes: usize,
-        b_initial_owner: i32,
-        _lp_name: *const u16,
-    ) -> u64 {
-        let Some(ctx) = active_ctx() else {
-            return 0;
-        };
-        ctx.create_mutex(b_initial_owner != 0)
+            _lp_mutex_attributes: usize,
+            b_initial_owner: i32,
+            _lp_name: *const u16,
+        ) -> u64 {
+            let Some(ctx) = active_ctx() else {
+                return 0;
+            };
+            ctx.create_mutex(b_initial_owner != 0)
+        }
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `ReleaseMutex`.
     pub extern "win64" fn win64_release_mutex(h_mutex: u64) -> i32 {
-        let Some(ctx) = active_ctx() else {
-            return 0;
-        };
-        i32::from(ctx.release_mutex(h_mutex).is_ok())
+            let Some(ctx) = active_ctx() else {
+                return 0;
+            };
+            i32::from(ctx.release_mutex(h_mutex).is_ok())
+        }
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `WaitOnAddress`.
     ///
     /// # Safety
     /// `address` and `compare_address` must be readable for `address_size` bytes.
     pub unsafe extern "win64" fn win64_wait_on_address(
-        address: *const u8,
-        compare_address: *const u8,
-        address_size: usize,
-        dw_milliseconds: u32,
-    ) -> i32 {
-        let Some(ctx) = active_ctx() else {
-            return 0;
-        };
-        // SAFETY: caller guarantees `address` and `compare_address` are readable.
-        i32::from(unsafe {
-            ctx.wait_on_address(address, compare_address, address_size, dw_milliseconds)
-        })
+            address: *const u8,
+            compare_address: *const u8,
+            address_size: usize,
+            dw_milliseconds: u32,
+        ) -> i32 {
+            let Some(ctx) = active_ctx() else {
+                return 0;
+            };
+            // SAFETY: caller guarantees `address` and `compare_address` are readable.
+            i32::from(unsafe {
+                ctx.wait_on_address(address, compare_address, address_size, dw_milliseconds)
+            })
+        }
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `WakeByAddressSingle`.
     pub extern "win64" fn win64_wake_by_address_single(address: usize) {
-        if let Some(ctx) = active_ctx() {
-            ctx.wake_by_address_single(address);
+            if let Some(ctx) = active_ctx() {
+                ctx.wake_by_address_single(address);
+            }
         }
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `WakeByAddressAll`.
     pub extern "win64" fn win64_wake_by_address_all(address: usize) {
-        if let Some(ctx) = active_ctx() {
-            ctx.wake_by_address_all(address);
+            if let Some(ctx) = active_ctx() {
+                ctx.wake_by_address_all(address);
+            }
         }
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `GetProcessHeap`.
     pub extern "win64" fn win64_get_process_heap() -> usize {
-        let Some(ctx) = active_ctx() else {
-            return 0;
-        };
-        set_last_error(ERROR_SUCCESS);
-        ctx.heap.process_heap()
+            let Some(ctx) = active_ctx() else {
+                return 0;
+            };
+            set_last_error(ERROR_SUCCESS);
+            ctx.heap.process_heap()
+        }
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `HeapCreate`.
     pub extern "win64" fn win64_heap_create(
-        fl_options: u32,
-        dw_initial_size: usize,
-        dw_maximum_size: usize,
-    ) -> usize {
-        let Some(ctx) = active_ctx() else {
-            return 0;
-        };
-        set_last_error(ERROR_SUCCESS);
-        let heap = ctx.heap.create_heap();
-        if crate::trace::hle_trace_stderr_enabled() {
-            crate::trace::record_hle_call(format!(
-                "HeapCreate(flags={fl_options:#x}, init={dw_initial_size}, max={dw_maximum_size}) -> {heap:#x}"
-            ));
+            fl_options: u32,
+            dw_initial_size: usize,
+            dw_maximum_size: usize,
+        ) -> usize {
+            let Some(ctx) = active_ctx() else {
+                return 0;
+            };
+            set_last_error(ERROR_SUCCESS);
+            let heap = ctx.heap.create_heap();
+            if crate::trace::hle_trace_stderr_enabled() {
+                crate::trace::record_hle_call(format!(
+                    "HeapCreate(flags={fl_options:#x}, init={dw_initial_size}, max={dw_maximum_size}) -> {heap:#x}"
+                ));
+            }
+            heap
         }
-        heap
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `HeapDestroy`.
     pub extern "win64" fn win64_heap_destroy(h_heap: usize) -> i32 {
-        let Some(ctx) = active_ctx() else {
-            return 0;
-        };
-        if ctx.heap.destroy_heap(h_heap) {
-            set_last_error(ERROR_SUCCESS);
-            1
-        } else {
-            set_last_error(ERROR_INVALID_HANDLE);
-            0
+            let Some(ctx) = active_ctx() else {
+                return 0;
+            };
+            if ctx.heap.destroy_heap(h_heap) {
+                set_last_error(ERROR_SUCCESS);
+                1
+            } else {
+                set_last_error(ERROR_INVALID_HANDLE);
+                0
+            }
         }
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `HeapAlloc`.
     pub extern "win64" fn win64_heap_alloc(h_heap: usize, dw_flags: u32, dw_bytes: usize) -> usize {
-        let Some(ctx) = active_ctx() else {
-            return 0;
-        };
-        let ptr = ctx.heap.alloc(h_heap, dw_flags, dw_bytes);
-        if ptr == 0 {
-            set_last_error(ERROR_NOT_ENOUGH_MEMORY);
-        } else {
-            set_last_error(ERROR_SUCCESS);
+            let Some(ctx) = active_ctx() else {
+                return 0;
+            };
+            let ptr = ctx.heap.alloc(h_heap, dw_flags, dw_bytes);
+            if ptr == 0 {
+                set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            } else {
+                set_last_error(ERROR_SUCCESS);
+            }
+            if crate::trace::should_trace_capped_hle_call() {
+                crate::trace::record_hle_call(format!(
+                    "HeapAlloc(heap={h_heap:#x}, flags={dw_flags:#x}, bytes={dw_bytes}) -> {ptr:#x}"
+                ));
+            }
+            ptr
         }
-        if crate::trace::should_trace_capped_hle_call() {
-            crate::trace::record_hle_call(format!(
-                "HeapAlloc(heap={h_heap:#x}, flags={dw_flags:#x}, bytes={dw_bytes}) -> {ptr:#x}"
-            ));
-        }
-        ptr
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `HeapReAlloc`.
     pub extern "win64" fn win64_heap_realloc(
-        h_heap: usize,
-        dw_flags: u32,
-        lp_mem: usize,
-        dw_bytes: usize,
-    ) -> usize {
-        let Some(ctx) = active_ctx() else {
-            return 0;
-        };
-        let ptr = ctx.heap.realloc(h_heap, dw_flags, lp_mem, dw_bytes);
-        if ptr == 0 {
-            set_last_error(ERROR_INVALID_PARAMETER);
-        } else {
-            set_last_error(ERROR_SUCCESS);
+            h_heap: usize,
+            dw_flags: u32,
+            lp_mem: usize,
+            dw_bytes: usize,
+        ) -> usize {
+            let Some(ctx) = active_ctx() else {
+                return 0;
+            };
+            let ptr = ctx.heap.realloc(h_heap, dw_flags, lp_mem, dw_bytes);
+            if ptr == 0 {
+                set_last_error(ERROR_INVALID_PARAMETER);
+            } else {
+                set_last_error(ERROR_SUCCESS);
+            }
+            ptr
         }
-        ptr
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `HeapFree`.
     pub extern "win64" fn win64_heap_free(h_heap: usize, _dw_flags: u32, lp_mem: usize) -> i32 {
-        let Some(ctx) = active_ctx() else {
-            return 0;
-        };
-        if ctx.heap.free(h_heap, lp_mem) {
-            set_last_error(ERROR_SUCCESS);
-            1
-        } else {
-            set_last_error(ERROR_INVALID_PARAMETER);
-            0
+            let Some(ctx) = active_ctx() else {
+                return 0;
+            };
+            if ctx.heap.free(h_heap, lp_mem) {
+                set_last_error(ERROR_SUCCESS);
+                1
+            } else {
+                set_last_error(ERROR_INVALID_PARAMETER);
+                0
+            }
         }
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `HeapSize`.
     pub extern "win64" fn win64_heap_size(h_heap: usize, _dw_flags: u32, lp_mem: usize) -> usize {
-        let Some(ctx) = active_ctx() else {
-            return usize::MAX;
-        };
-        match ctx.heap.size(h_heap, lp_mem) {
-            Some(sz) => {
-                set_last_error(ERROR_SUCCESS);
-                sz
-            }
-            None => {
-                set_last_error(ERROR_INVALID_PARAMETER);
-                usize::MAX
+            let Some(ctx) = active_ctx() else {
+                return usize::MAX;
+            };
+            match ctx.heap.size(h_heap, lp_mem) {
+                Some(sz) => {
+                    set_last_error(ERROR_SUCCESS);
+                    sz
+                }
+                None => {
+                    set_last_error(ERROR_INVALID_PARAMETER);
+                    usize::MAX
+                }
             }
         }
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `XInputGetState`.
     ///
     /// # Safety
     /// `p_state` must point to writable [`XInputState`] storage.
     pub unsafe extern "win64" fn win64_xinput_get_state(
-        dw_user_index: u32,
-        p_state: *mut XInputState,
-    ) -> u32 {
-        let Some(ctx) = active_ctx() else {
-            return ERROR_DEVICE_NOT_CONNECTED;
-        };
-        if p_state.is_null() {
-            return ERROR_INVALID_PARAMETER;
-        }
-        match ctx.xinput_get_state(dw_user_index) {
-            Ok(state) => {
-                // SAFETY: `p_state` is non-null and writable per Win64 XInput contract.
-                unsafe { *p_state = state };
-                ERROR_SUCCESS
+            dw_user_index: u32,
+            p_state: *mut XInputState,
+        ) -> u32 {
+            let Some(ctx) = active_ctx() else {
+                return ERROR_DEVICE_NOT_CONNECTED;
+            };
+            if p_state.is_null() {
+                return ERROR_INVALID_PARAMETER;
             }
-            Err(code) => code,
+            match ctx.xinput_get_state(dw_user_index) {
+                Ok(state) => {
+                    // SAFETY: `p_state` is non-null and writable per Win64 XInput contract.
+                    unsafe { *p_state = state };
+                    ERROR_SUCCESS
+                }
+                Err(code) => code,
+            }
         }
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `XInputGetCapabilities`.
     ///
     /// # Safety
     /// `p_capabilities` must point to writable [`XInputCapabilities`] storage.
     pub unsafe extern "win64" fn win64_xinput_get_capabilities(
-        dw_user_index: u32,
-        _dw_flags: u32,
-        p_capabilities: *mut XInputCapabilities,
-    ) -> u32 {
-        let Some(ctx) = active_ctx() else {
-            return ERROR_DEVICE_NOT_CONNECTED;
-        };
-        if p_capabilities.is_null() {
-            return ERROR_INVALID_PARAMETER;
-        }
-        match ctx.xinput_get_capabilities(dw_user_index) {
-            Ok(caps) => {
-                // SAFETY: `p_capabilities` is non-null and writable per Win64 XInput contract.
-                unsafe { *p_capabilities = caps };
-                ERROR_SUCCESS
+            dw_user_index: u32,
+            _dw_flags: u32,
+            p_capabilities: *mut XInputCapabilities,
+        ) -> u32 {
+            let Some(ctx) = active_ctx() else {
+                return ERROR_DEVICE_NOT_CONNECTED;
+            };
+            if p_capabilities.is_null() {
+                return ERROR_INVALID_PARAMETER;
             }
-            Err(code) => code,
+            match ctx.xinput_get_capabilities(dw_user_index) {
+                Ok(caps) => {
+                    // SAFETY: `p_capabilities` is non-null and writable per Win64 XInput contract.
+                    unsafe { *p_capabilities = caps };
+                    ERROR_SUCCESS
+                }
+                Err(code) => code,
+            }
         }
     }
 
@@ -5155,189 +5305,207 @@ pub mod abi {
         pub lead_byte: [u8; 12],
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `kernel32!GetCommandLineA`.
     pub extern "win64" fn win64_get_command_line_a() -> *const u8 {
-        let Some(ctx) = active_ctx() else {
-            return b"\0".as_ptr();
-        };
-        if crate::trace::hle_trace_stderr_enabled() {
-            crate::trace::record_hle_call("GetCommandLineA()".to_string());
+            let Some(ctx) = active_ctx() else {
+                return b"\0".as_ptr();
+            };
+            if crate::trace::hle_trace_stderr_enabled() {
+                crate::trace::record_hle_call("GetCommandLineA()".to_string());
+            }
+            ctx.command_line_a.as_ptr()
         }
-        ctx.command_line_a.as_ptr()
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `kernel32!GetCommandLineW`.
     pub extern "win64" fn win64_get_command_line_w() -> *const u16 {
-        static EMPTY: [u16; 1] = [0];
-        let Some(ctx) = active_ctx() else {
-            return EMPTY.as_ptr();
-        };
-        if crate::trace::hle_trace_stderr_enabled() {
-            crate::trace::record_hle_call("GetCommandLineW()".to_string());
+            static EMPTY: [u16; 1] = [0];
+            let Some(ctx) = active_ctx() else {
+                return EMPTY.as_ptr();
+            };
+            if crate::trace::hle_trace_stderr_enabled() {
+                crate::trace::record_hle_call("GetCommandLineW()".to_string());
+            }
+            ctx.command_line_w.as_ptr()
         }
-        ctx.command_line_w.as_ptr()
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `kernel32!GetEnvironmentStringsW`.
     pub extern "win64" fn win64_get_environment_strings_w() -> *mut u16 {
-        static EMPTY: [u16; 2] = [0, 0];
-        let Some(ctx) = active_ctx() else {
-            return EMPTY.as_ptr() as *mut u16;
-        };
-        ctx.env_strings_w.as_ptr() as *mut u16
+            static EMPTY: [u16; 2] = [0, 0];
+            let Some(ctx) = active_ctx() else {
+                return EMPTY.as_ptr() as *mut u16;
+            };
+            ctx.env_strings_w.as_ptr() as *mut u16
+        }
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `kernel32!FreeEnvironmentStringsW`.
     pub extern "win64" fn win64_free_environment_strings_w(_penv: *mut u16) -> i32 {
-        1
+            1
+        }
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `kernel32!GetStdHandle`.
     pub extern "win64" fn win64_get_std_handle(n_std_handle: u32) -> isize {
-        match n_std_handle as i32 {
-            -10 => STD_INPUT_VAL,
-            -11 => STD_OUTPUT_VAL,
-            -12 => STD_ERROR_VAL,
-            _ => {
-                set_last_error(ERROR_INVALID_PARAMETER);
-                INVALID_HANDLE_VALUE as isize
+            match n_std_handle as i32 {
+                -10 => STD_INPUT_VAL,
+                -11 => STD_OUTPUT_VAL,
+                -12 => STD_ERROR_VAL,
+                _ => {
+                    set_last_error(ERROR_INVALID_PARAMETER);
+                    INVALID_HANDLE_VALUE as isize
+                }
             }
         }
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `kernel32!GetFileType`.
     pub extern "win64" fn win64_get_file_type(h_file: isize) -> u32 {
-        if matches!(h_file, STD_INPUT_VAL | STD_OUTPUT_VAL | STD_ERROR_VAL) {
-            return 2; // FILE_TYPE_CHAR
+            if matches!(h_file, STD_INPUT_VAL | STD_OUTPUT_VAL | STD_ERROR_VAL) {
+                return 2; // FILE_TYPE_CHAR
+            }
+            let Some(ctx) = active_ctx() else {
+                return 0;
+            };
+            if ctx
+                .handles
+                .with_file_mut(HleHandle::from_raw(h_file as u64), |_| Ok(()))
+                .is_ok()
+            {
+                return 1; // FILE_TYPE_DISK
+            }
+            set_last_error(ERROR_INVALID_HANDLE);
+            0
         }
-        let Some(ctx) = active_ctx() else {
-            return 0;
-        };
-        if ctx
-            .handles
-            .with_file_mut(HleHandle::from_raw(h_file as u64), |_| Ok(()))
-            .is_ok()
-        {
-            return 1; // FILE_TYPE_DISK
-        }
-        set_last_error(ERROR_INVALID_HANDLE);
-        0
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `kernel32!WriteFile`.
     ///
     /// # Safety
     /// `lp_buffer` must be readable for `n_number_of_bytes_to_write` bytes, and
     /// `lp_number_of_bytes_written` (if non-null) must be writable.
     pub unsafe extern "win64" fn win64_write_file(
-        h_file: isize,
-        lp_buffer: *const u8,
-        n_number_of_bytes_to_write: u32,
-        lp_number_of_bytes_written: *mut u32,
-        _lp_overlapped: *mut c_void,
-    ) -> i32 {
-        let Some(ctx) = active_ctx() else {
-            return 0;
-        };
-        if lp_buffer.is_null() && n_number_of_bytes_to_write > 0 {
-            set_last_error(ERROR_INVALID_PARAMETER);
-            return 0;
+            h_file: isize,
+            lp_buffer: *const u8,
+            n_number_of_bytes_to_write: u32,
+            lp_number_of_bytes_written: *mut u32,
+            _lp_overlapped: *mut c_void,
+        ) -> i32 {
+            let Some(ctx) = active_ctx() else {
+                return 0;
+            };
+            if lp_buffer.is_null() && n_number_of_bytes_to_write > 0 {
+                set_last_error(ERROR_INVALID_PARAMETER);
+                return 0;
+            }
+            // SAFETY: Caller guarantees `n_number_of_bytes_to_write` readable bytes.
+            let bytes = if n_number_of_bytes_to_write == 0 {
+                &[]
+            } else {
+                unsafe { std::slice::from_raw_parts(lp_buffer, n_number_of_bytes_to_write as usize) }
+            };
+            if h_file == STD_OUTPUT_VAL {
+                ctx.stdout_log
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .extend_from_slice(bytes);
+            } else if h_file == STD_ERROR_VAL {
+                ctx.stderr_log
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .extend_from_slice(bytes);
+            } else {
+                set_last_error(ERROR_INVALID_HANDLE);
+                return 0;
+            }
+            if !lp_number_of_bytes_written.is_null() {
+                // SAFETY: Checked non-null.
+                unsafe { *lp_number_of_bytes_written = n_number_of_bytes_to_write };
+            }
+            set_last_error(ERROR_SUCCESS);
+            1
         }
-        // SAFETY: Caller guarantees `n_number_of_bytes_to_write` readable bytes.
-        let bytes = if n_number_of_bytes_to_write == 0 {
-            &[]
-        } else {
-            unsafe { std::slice::from_raw_parts(lp_buffer, n_number_of_bytes_to_write as usize) }
-        };
-        if h_file == STD_OUTPUT_VAL {
-            ctx.stdout_log
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .extend_from_slice(bytes);
-        } else if h_file == STD_ERROR_VAL {
-            ctx.stderr_log
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .extend_from_slice(bytes);
-        } else {
-            set_last_error(ERROR_INVALID_HANDLE);
-            return 0;
-        }
-        if !lp_number_of_bytes_written.is_null() {
-            // SAFETY: Checked non-null.
-            unsafe { *lp_number_of_bytes_written = n_number_of_bytes_to_write };
-        }
-        set_last_error(ERROR_SUCCESS);
-        1
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `kernel32!WriteConsoleA`.
     ///
     /// # Safety
     /// `lp_buffer` must be readable for `n_number_of_chars_to_write` bytes.
     pub unsafe extern "win64" fn win64_write_console_a(
-        h_console_output: isize,
-        lp_buffer: *const u8,
-        n_number_of_chars_to_write: u32,
-        lp_number_of_chars_written: *mut u32,
-        _lp_reserved: *mut c_void,
-    ) -> i32 {
-        unsafe {
-            win64_write_file(
-                h_console_output,
-                lp_buffer,
-                n_number_of_chars_to_write,
-                lp_number_of_chars_written,
-                std::ptr::null_mut(),
-            )
+            h_console_output: isize,
+            lp_buffer: *const u8,
+            n_number_of_chars_to_write: u32,
+            lp_number_of_chars_written: *mut u32,
+            _lp_reserved: *mut c_void,
+        ) -> i32 {
+            unsafe {
+                win64_write_file(
+                    h_console_output,
+                    lp_buffer,
+                    n_number_of_chars_to_write,
+                    lp_number_of_chars_written,
+                    std::ptr::null_mut(),
+                )
+            }
         }
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `kernel32!WriteConsoleW`.
     ///
     /// # Safety
     /// `lp_buffer` must be readable for `n_number_of_chars_to_write` `u16` units.
     pub unsafe extern "win64" fn win64_write_console_w(
-        h_console_output: isize,
-        lp_buffer: *const u16,
-        n_number_of_chars_to_write: u32,
-        lp_number_of_chars_written: *mut u32,
-        _lp_reserved: *mut c_void,
-    ) -> i32 {
-        let Some(ctx) = active_ctx() else {
-            return 0;
-        };
-        if lp_buffer.is_null() && n_number_of_chars_to_write > 0 {
-            set_last_error(ERROR_INVALID_PARAMETER);
-            return 0;
+            h_console_output: isize,
+            lp_buffer: *const u16,
+            n_number_of_chars_to_write: u32,
+            lp_number_of_chars_written: *mut u32,
+            _lp_reserved: *mut c_void,
+        ) -> i32 {
+            let Some(ctx) = active_ctx() else {
+                return 0;
+            };
+            if lp_buffer.is_null() && n_number_of_chars_to_write > 0 {
+                set_last_error(ERROR_INVALID_PARAMETER);
+                return 0;
+            }
+            // SAFETY: Caller guarantees `n_number_of_chars_to_write` valid `u16` units.
+            let units = if n_number_of_chars_to_write == 0 {
+                &[]
+            } else {
+                unsafe { std::slice::from_raw_parts(lp_buffer, n_number_of_chars_to_write as usize) }
+            };
+            let text = String::from_utf16_lossy(units);
+            if h_console_output == STD_OUTPUT_VAL {
+                ctx.stdout_log
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .extend_from_slice(text.as_bytes());
+            } else if h_console_output == STD_ERROR_VAL {
+                ctx.stderr_log
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .extend_from_slice(text.as_bytes());
+            } else {
+                set_last_error(ERROR_INVALID_HANDLE);
+                return 0;
+            }
+            if !lp_number_of_chars_written.is_null() {
+                // SAFETY: Checked non-null.
+                unsafe { *lp_number_of_chars_written = n_number_of_chars_to_write };
+            }
+            set_last_error(ERROR_SUCCESS);
+            1
         }
-        // SAFETY: Caller guarantees `n_number_of_chars_to_write` valid `u16` units.
-        let units = if n_number_of_chars_to_write == 0 {
-            &[]
-        } else {
-            unsafe { std::slice::from_raw_parts(lp_buffer, n_number_of_chars_to_write as usize) }
-        };
-        let text = String::from_utf16_lossy(units);
-        if h_console_output == STD_OUTPUT_VAL {
-            ctx.stdout_log
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .extend_from_slice(text.as_bytes());
-        } else if h_console_output == STD_ERROR_VAL {
-            ctx.stderr_log
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .extend_from_slice(text.as_bytes());
-        } else {
-            set_last_error(ERROR_INVALID_HANDLE);
-            return 0;
-        }
-        if !lp_number_of_chars_written.is_null() {
-            // SAFETY: Checked non-null.
-            unsafe { *lp_number_of_chars_written = n_number_of_chars_to_write };
-        }
-        set_last_error(ERROR_SUCCESS);
-        1
     }
 
     fn exit_process_impl(u_exit_code: u32, trace_label: &str) {
@@ -5358,487 +5526,535 @@ pub mod abi {
         }
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `kernel32!ExitProcess` (records exit code in [`KernelContext`] and
     /// transfers control back to the active [`run_guest_entry`] landing pad).
     pub extern "win64" fn win64_exit_process(u_exit_code: u32) {
-        exit_process_impl(u_exit_code, "ExitProcess");
+            exit_process_impl(u_exit_code, "ExitProcess");
+        }
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `kernel32!GetModuleFileNameA`.
     ///
     /// # Safety
     /// `lp_filename` must be writable for `n_size` bytes.
     pub unsafe extern "win64" fn win64_get_module_file_name_a(
-        _h_module: isize,
-        lp_filename: *mut u8,
-        n_size: u32,
-    ) -> u32 {
-        if lp_filename.is_null() || n_size == 0 {
-            return 0;
+            _h_module: isize,
+            lp_filename: *mut u8,
+            n_size: u32,
+        ) -> u32 {
+            if lp_filename.is_null() || n_size == 0 {
+                return 0;
+            }
+            let path = b"C:\\nyxia-guest.exe";
+            let max_copy = (n_size as usize).saturating_sub(1);
+            let copy_len = path.len().min(max_copy);
+            // SAFETY: `lp_filename` is writable for `n_size` bytes.
+            unsafe {
+                std::ptr::copy_nonoverlapping(path.as_ptr(), lp_filename, copy_len);
+                *lp_filename.add(copy_len) = 0;
+            }
+            copy_len as u32
         }
-        let path = b"C:\\nyxia-guest.exe";
-        let max_copy = (n_size as usize).saturating_sub(1);
-        let copy_len = path.len().min(max_copy);
-        // SAFETY: `lp_filename` is writable for `n_size` bytes.
-        unsafe {
-            std::ptr::copy_nonoverlapping(path.as_ptr(), lp_filename, copy_len);
-            *lp_filename.add(copy_len) = 0;
-        }
-        copy_len as u32
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `kernel32!GetModuleFileNameW`.
     ///
     /// # Safety
     /// `lp_filename` must be writable for `n_size` `u16` units.
     pub unsafe extern "win64" fn win64_get_module_file_name_w(
-        _h_module: isize,
-        lp_filename: *mut u16,
-        n_size: u32,
-    ) -> u32 {
-        if lp_filename.is_null() || n_size == 0 {
-            return 0;
+            _h_module: isize,
+            lp_filename: *mut u16,
+            n_size: u32,
+        ) -> u32 {
+            if lp_filename.is_null() || n_size == 0 {
+                return 0;
+            }
+            let units: Vec<u16> = "C:\\nyxia-guest.exe".encode_utf16().collect();
+            let max_copy = (n_size as usize).saturating_sub(1);
+            let copy_len = units.len().min(max_copy);
+            // SAFETY: `lp_filename` is writable for `n_size` `u16` units.
+            unsafe {
+                std::ptr::copy_nonoverlapping(units.as_ptr(), lp_filename, copy_len);
+                *lp_filename.add(copy_len) = 0;
+            }
+            copy_len as u32
         }
-        let units: Vec<u16> = "C:\\nyxia-guest.exe".encode_utf16().collect();
-        let max_copy = (n_size as usize).saturating_sub(1);
-        let copy_len = units.len().min(max_copy);
-        // SAFETY: `lp_filename` is writable for `n_size` `u16` units.
-        unsafe {
-            std::ptr::copy_nonoverlapping(units.as_ptr(), lp_filename, copy_len);
-            *lp_filename.add(copy_len) = 0;
-        }
-        copy_len as u32
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `kernel32!GetStartupInfoW`.
     ///
     /// # Safety
     /// `lp_startup_info` must point to at least 104 bytes of writable `STARTUPINFOW` storage.
     pub unsafe extern "win64" fn win64_get_startup_info_w(lp_startup_info: *mut u8) {
-        if lp_startup_info.is_null() {
-            return;
-        }
-        // Win64 `STARTUPINFOW` is 104 bytes; `cb` is the first `u32`.
-        // SAFETY: Caller guarantees valid `STARTUPINFOW` buffer.
-        unsafe {
-            std::ptr::write_bytes(lp_startup_info, 0, 104);
-            *(lp_startup_info as *mut u32) = 104;
-        }
-        if crate::trace::hle_trace_stderr_enabled() {
-            crate::trace::record_hle_call(format!(
-                "GetStartupInfoW(lp={:#x})",
-                lp_startup_info as usize
-            ));
+            if lp_startup_info.is_null() {
+                return;
+            }
+            // Win64 `STARTUPINFOW` is 104 bytes; `cb` is the first `u32`.
+            // SAFETY: Caller guarantees valid `STARTUPINFOW` buffer.
+            unsafe {
+                std::ptr::write_bytes(lp_startup_info, 0, 104);
+                *(lp_startup_info as *mut u32) = 104;
+            }
+            if crate::trace::hle_trace_stderr_enabled() {
+                crate::trace::record_hle_call(format!(
+                    "GetStartupInfoW(lp={:#x})",
+                    lp_startup_info as usize
+                ));
+            }
         }
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `kernel32!GetSystemTimeAsFileTime`.
     ///
     /// # Safety
     /// `lp_system_time_as_file_time` must point to writable [`FILETIME`] storage.
     pub unsafe extern "win64" fn win64_get_system_time_as_file_time(
-        lp_system_time_as_file_time: *mut FILETIME,
-    ) {
-        if lp_system_time_as_file_time.is_null() {
-            return;
-        }
-        // 100ns intervals between 1601-01-01 and 1970-01-01.
-        const EPOCH_DIFF_100NS: u64 = 116_444_736_000_000_000;
-        let unix_100ns = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| (d.as_nanos() / 100) as u64)
-            .unwrap_or(0);
-        let ft = EPOCH_DIFF_100NS.saturating_add(unix_100ns);
-        // SAFETY: Checked non-null.
-        unsafe {
-            *lp_system_time_as_file_time = FILETIME {
-                dw_low_date_time: ft as u32,
-                dw_high_date_time: (ft >> 32) as u32,
-            };
+            lp_system_time_as_file_time: *mut FILETIME,
+        ) {
+            if lp_system_time_as_file_time.is_null() {
+                return;
+            }
+            // 100ns intervals between 1601-01-01 and 1970-01-01.
+            const EPOCH_DIFF_100NS: u64 = 116_444_736_000_000_000;
+            let unix_100ns = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| (d.as_nanos() / 100) as u64)
+                .unwrap_or(0);
+            let ft = EPOCH_DIFF_100NS.saturating_add(unix_100ns);
+            // SAFETY: Checked non-null.
+            unsafe {
+                *lp_system_time_as_file_time = FILETIME {
+                    dw_low_date_time: ft as u32,
+                    dw_high_date_time: (ft >> 32) as u32,
+                };
+            }
         }
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `kernel32!IsProcessorFeaturePresent`.
     pub extern "win64" fn win64_is_processor_feature_present(processor_feature: u32) -> i32 {
-        // Report standard x86-64 baseline features (FP, MMX, SSE, SSE2, SSE3, CMPXCHG16B, RDTSC, NX).
-        match processor_feature {
-            0 | 3 | 6 | 10 | 12 | 13 | 14 | 17 | 20 => 1,
-            _ => 0,
+            // Report standard x86-64 baseline features (FP, MMX, SSE, SSE2, SSE3, CMPXCHG16B, RDTSC, NX).
+            match processor_feature {
+                0 | 3 | 6 | 10 | 12 | 13 | 14 | 17 | 20 => 1,
+                _ => 0,
+            }
         }
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `kernel32!IsDebuggerPresent`.
     pub extern "win64" fn win64_is_debugger_present() -> i32 {
-        0
+            0
+        }
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `kernel32!SetUnhandledExceptionFilter`.
     pub extern "win64" fn win64_set_unhandled_exception_filter(
-        lp_top_level_exception_filter: usize,
-    ) -> usize {
-        let Some(ctx) = active_ctx() else {
-            return 0;
-        };
-        let prev = ctx
-            .unhandled_exception_filter
-            .swap(lp_top_level_exception_filter, Ordering::AcqRel);
-        ctx.unhandled_exception_filter_configured
-            .store(true, Ordering::Release);
-        if crate::trace::should_trace_capped(crate::trace::HleTraceCategory::Exception) {
-            crate::trace::record_hle_call(format!(
-                "SetUnhandledExceptionFilter(filter={lp_top_level_exception_filter:#x}) -> {prev:#x}"
-            ));
+            lp_top_level_exception_filter: usize,
+        ) -> usize {
+            let Some(ctx) = active_ctx() else {
+                return 0;
+            };
+            let prev = ctx
+                .unhandled_exception_filter
+                .swap(lp_top_level_exception_filter, Ordering::AcqRel);
+            ctx.unhandled_exception_filter_configured
+                .store(true, Ordering::Release);
+            if crate::trace::should_trace_capped(crate::trace::HleTraceCategory::Exception) {
+                crate::trace::record_hle_call(format!(
+                    "SetUnhandledExceptionFilter(filter={lp_top_level_exception_filter:#x}) -> {prev:#x}"
+                ));
+            }
+            prev
         }
-        prev
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `kernel32!UnhandledExceptionFilter`.
     pub extern "win64" fn win64_unhandled_exception_filter(_exception_info: *const c_void) -> i32 {
-        1 // EXCEPTION_EXECUTE_HANDLER
+            1 // EXCEPTION_EXECUTE_HANDLER
+        }
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `kernel32!EncodePointer`.
     pub extern "win64" fn win64_encode_pointer(ptr: usize) -> usize {
-        ptr ^ POINTER_COOKIE
+            ptr ^ POINTER_COOKIE
+        }
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `kernel32!DecodePointer`.
     pub extern "win64" fn win64_decode_pointer(ptr: usize) -> usize {
-        ptr ^ POINTER_COOKIE
+            ptr ^ POINTER_COOKIE
+        }
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `kernel32!FlsAlloc`.
     pub extern "win64" fn win64_fls_alloc(lp_callback: usize) -> u32 {
-        let Some(ctx) = active_ctx() else {
-            return u32::MAX;
-        };
-        let mut slots = ctx.fls_callbacks.lock().unwrap_or_else(|e| e.into_inner());
-        let idx = if let Some((idx, slot)) = slots.iter_mut().enumerate().find(|(_, s)| s.is_none())
-        {
-            *slot = Some(lp_callback);
-            idx as u32
-        } else {
-            let idx = slots.len();
-            slots.push(Some(lp_callback));
-            idx as u32
-        };
-        drop(slots);
-        if crate::trace::hle_trace_stderr_enabled() {
-            crate::trace::record_hle_call(format!("FlsAlloc(cb={lp_callback:#x}) -> {idx:#x}"));
+            let Some(ctx) = active_ctx() else {
+                return u32::MAX;
+            };
+            let mut slots = ctx.fls_callbacks.lock().unwrap_or_else(|e| e.into_inner());
+            let idx = if let Some((idx, slot)) = slots.iter_mut().enumerate().find(|(_, s)| s.is_none())
+            {
+                *slot = Some(lp_callback);
+                idx as u32
+            } else {
+                let idx = slots.len();
+                slots.push(Some(lp_callback));
+                idx as u32
+            };
+            drop(slots);
+            if crate::trace::hle_trace_stderr_enabled() {
+                crate::trace::record_hle_call(format!("FlsAlloc(cb={lp_callback:#x}) -> {idx:#x}"));
+            }
+            idx
         }
-        idx
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `kernel32!FlsFree`.
     pub extern "win64" fn win64_fls_free(dw_fls_index: u32) -> i32 {
-        let Some(ctx) = active_ctx() else {
-            return 0;
-        };
-        let cb = {
-            let mut slots = ctx.fls_callbacks.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(slot) = slots.get_mut(dw_fls_index as usize) else {
-                set_last_error(ERROR_INVALID_PARAMETER);
+            let Some(ctx) = active_ctx() else {
                 return 0;
             };
-            let Some(cb) = slot.take() else {
-                set_last_error(ERROR_INVALID_PARAMETER);
-                return 0;
+            let cb = {
+                let mut slots = ctx.fls_callbacks.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(slot) = slots.get_mut(dw_fls_index as usize) else {
+                    set_last_error(ERROR_INVALID_PARAMETER);
+                    return 0;
+                };
+                let Some(cb) = slot.take() else {
+                    set_last_error(ERROR_INVALID_PARAMETER);
+                    return 0;
+                };
+                cb
             };
-            cb
-        };
-        let mut vals_to_free = Vec::new();
-        {
-            let mut vals = ctx.fls_values.lock().unwrap_or_else(|e| e.into_inner());
-            let keys: Vec<_> = vals
-                .keys()
-                .filter(|&&(_, idx)| idx == dw_fls_index)
-                .copied()
-                .collect();
-            for k in keys {
-                if let Some(v) = vals.remove(&k)
-                    && v != 0
-                {
-                    vals_to_free.push(v);
+            let mut vals_to_free = Vec::new();
+            {
+                let mut vals = ctx.fls_values.lock().unwrap_or_else(|e| e.into_inner());
+                let keys: Vec<_> = vals
+                    .keys()
+                    .filter(|&&(_, idx)| idx == dw_fls_index)
+                    .copied()
+                    .collect();
+                for k in keys {
+                    if let Some(v) = vals.remove(&k)
+                        && v != 0
+                    {
+                        vals_to_free.push(v);
+                    }
                 }
             }
-        }
-        if cb != 0 {
-            type FlsCallbackFn = unsafe extern "win64" fn(*mut c_void);
-            // SAFETY: `cb` was registered via `FlsAlloc`.
-            let func: FlsCallbackFn = unsafe { std::mem::transmute(cb) };
-            let _exec_scope = crate::tls_bridge::GuestTlsExecScope::enter();
-            for v in vals_to_free {
-                unsafe { func(v as *mut c_void) };
+            if cb != 0 && crate::error::may_invoke_guest_callback(cb) {
+                type FlsCallbackFn = nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void));
+                // SAFETY: `cb` was registered via `FlsAlloc`.
+                let func: FlsCallbackFn = unsafe { std::mem::transmute(cb) };
+                let _exec_scope = crate::tls_bridge::GuestTlsExecScope::enter();
+                for v in vals_to_free {
+                    unsafe { func(v as *mut c_void) };
+                }
             }
+            1
         }
-        1
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `kernel32!FlsGetValue`.
     pub extern "win64" fn win64_fls_get_value(dw_fls_index: u32) -> usize {
-        let Some(ctx) = active_ctx() else {
-            return 0;
-        };
-        let valid = ctx
-            .fls_callbacks
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(dw_fls_index as usize)
-            .copied()
-            .flatten()
-            .is_some();
-        if !valid {
-            set_last_error(ERROR_INVALID_PARAMETER);
-            return 0;
+            let Some(ctx) = active_ctx() else {
+                return 0;
+            };
+            let valid = ctx
+                .fls_callbacks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(dw_fls_index as usize)
+                .copied()
+                .flatten()
+                .is_some();
+            if !valid {
+                set_last_error(ERROR_INVALID_PARAMETER);
+                return 0;
+            }
+            let tid = std::thread::current().id();
+            let val = ctx
+                .fls_values
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&(tid, dw_fls_index))
+                .copied()
+                .unwrap_or(0);
+            set_last_error(ERROR_SUCCESS);
+            val
         }
-        let tid = std::thread::current().id();
-        let val = ctx
-            .fls_values
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&(tid, dw_fls_index))
-            .copied()
-            .unwrap_or(0);
-        set_last_error(ERROR_SUCCESS);
-        val
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `kernel32!FlsSetValue`.
     pub extern "win64" fn win64_fls_set_value(dw_fls_index: u32, lp_fls_data: usize) -> i32 {
-        let Some(ctx) = active_ctx() else {
-            return 0;
-        };
-        let valid = ctx
-            .fls_callbacks
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(dw_fls_index as usize)
-            .copied()
-            .flatten()
-            .is_some();
-        if !valid {
-            set_last_error(ERROR_INVALID_PARAMETER);
-            return 0;
+            let Some(ctx) = active_ctx() else {
+                return 0;
+            };
+            let valid = ctx
+                .fls_callbacks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(dw_fls_index as usize)
+                .copied()
+                .flatten()
+                .is_some();
+            if !valid {
+                set_last_error(ERROR_INVALID_PARAMETER);
+                return 0;
+            }
+            let tid = std::thread::current().id();
+            ctx.fls_values
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert((tid, dw_fls_index), lp_fls_data);
+            set_last_error(ERROR_SUCCESS);
+            if crate::trace::should_trace_capped_hle_call() {
+                crate::trace::record_hle_call(format!(
+                    "FlsSetValue(idx={dw_fls_index:#x}, val={lp_fls_data:#x}) -> 1"
+                ));
+            }
+            1
         }
-        let tid = std::thread::current().id();
-        ctx.fls_values
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert((tid, dw_fls_index), lp_fls_data);
-        set_last_error(ERROR_SUCCESS);
-        if crate::trace::should_trace_capped_hle_call() {
-            crate::trace::record_hle_call(format!(
-                "FlsSetValue(idx={dw_fls_index:#x}, val={lp_fls_data:#x}) -> 1"
-            ));
-        }
-        1
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `kernel32!InitializeSListHead`.
     ///
     /// # Safety
     /// `list_head` must point to 16 bytes of writable `SLIST_HEADER` storage.
     pub unsafe extern "win64" fn win64_initialize_slist_head(list_head: *mut [u64; 2]) {
-        if !list_head.is_null() {
-            // SAFETY: Checked non-null.
-            unsafe { *list_head = [0, 0] };
+            if !list_head.is_null() {
+                // SAFETY: Checked non-null.
+                unsafe { *list_head = [0, 0] };
+            }
         }
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `kernel32!GetACP`.
     pub extern "win64" fn win64_get_acp() -> u32 {
-        65001 // CP_UTF8
+            65001 // CP_UTF8
+        }
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `kernel32!GetCPInfo`.
     ///
     /// # Safety
     /// `lp_cp_info` must point to writable [`CPINFO`] storage.
     pub unsafe extern "win64" fn win64_get_cp_info(code_page: u32, lp_cp_info: *mut CPINFO) -> i32 {
-        if lp_cp_info.is_null() {
-            set_last_error(ERROR_INVALID_PARAMETER);
-            return 0;
+            if lp_cp_info.is_null() {
+                set_last_error(ERROR_INVALID_PARAMETER);
+                return 0;
+            }
+            let max_char = if code_page == 65001 { 4 } else { 1 };
+            // SAFETY: Checked non-null.
+            unsafe {
+                *lp_cp_info = CPINFO {
+                    max_char_size: max_char,
+                    default_char: [b'?', 0],
+                    lead_byte: [0; 12],
+                };
+            }
+            1
         }
-        let max_char = if code_page == 65001 { 4 } else { 1 };
-        // SAFETY: Checked non-null.
-        unsafe {
-            *lp_cp_info = CPINFO {
-                max_char_size: max_char,
-                default_char: [b'?', 0],
-                lead_byte: [0; 12],
-            };
-        }
-        1
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `kernel32!MultiByteToWideChar`.
     ///
     /// # Safety
     /// `src` and `dst` must be valid for their respective lengths.
     pub unsafe extern "win64" fn win64_multi_byte_to_wide_char(
-        _code_page: u32,
-        _dw_flags: u32,
-        lp_multi_byte_str: *const u8,
-        cb_multi_byte: i32,
-        lp_wide_char_str: *mut u16,
-        cch_wide_char: i32,
-    ) -> i32 {
-        if lp_multi_byte_str.is_null() {
-            set_last_error(ERROR_INVALID_PARAMETER);
-            return 0;
-        }
-        let src_bytes: &[u8] = if cb_multi_byte < 0 {
-            let mut len = 0usize;
-            while len < 65536 {
-                // SAFETY: Caller guarantees NUL-terminated string when `cb_multi_byte == -1`.
-                if unsafe { *lp_multi_byte_str.add(len) } == 0 {
-                    len += 1;
-                    break;
-                }
-                len += 1;
+            _code_page: u32,
+            _dw_flags: u32,
+            lp_multi_byte_str: *const u8,
+            cb_multi_byte: i32,
+            lp_wide_char_str: *mut u16,
+            cch_wide_char: i32,
+        ) -> i32 {
+            if lp_multi_byte_str.is_null() {
+                set_last_error(ERROR_INVALID_PARAMETER);
+                return 0;
             }
-            // SAFETY: `len` bytes are valid.
-            unsafe { std::slice::from_raw_parts(lp_multi_byte_str, len) }
-        } else {
-            // SAFETY: `cb_multi_byte` bytes are valid.
-            unsafe { std::slice::from_raw_parts(lp_multi_byte_str, cb_multi_byte as usize) }
-        };
-        let utf16: Vec<u16> = String::from_utf8_lossy(src_bytes).encode_utf16().collect();
-        if cch_wide_char == 0 {
-            return utf16.len() as i32;
+            let src_bytes: &[u8] = if cb_multi_byte < 0 {
+                let mut len = 0usize;
+                while len < 65536 {
+                    // SAFETY: Caller guarantees NUL-terminated string when `cb_multi_byte == -1`.
+                    if unsafe { *lp_multi_byte_str.add(len) } == 0 {
+                        len += 1;
+                        break;
+                    }
+                    len += 1;
+                }
+                // SAFETY: `len` bytes are valid.
+                unsafe { std::slice::from_raw_parts(lp_multi_byte_str, len) }
+            } else {
+                // SAFETY: `cb_multi_byte` bytes are valid.
+                unsafe { std::slice::from_raw_parts(lp_multi_byte_str, cb_multi_byte as usize) }
+            };
+            let utf16: Vec<u16> = String::from_utf8_lossy(src_bytes).encode_utf16().collect();
+            if cch_wide_char == 0 {
+                return utf16.len() as i32;
+            }
+            if lp_wide_char_str.is_null() || (cch_wide_char as usize) < utf16.len() {
+                set_last_error(ERROR_INSUFFICIENT_BUFFER);
+                return 0;
+            }
+            // SAFETY: `lp_wide_char_str` has capacity >= `utf16.len()`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(utf16.as_ptr(), lp_wide_char_str, utf16.len());
+            }
+            utf16.len() as i32
         }
-        if lp_wide_char_str.is_null() || (cch_wide_char as usize) < utf16.len() {
-            set_last_error(ERROR_INSUFFICIENT_BUFFER);
-            return 0;
-        }
-        // SAFETY: `lp_wide_char_str` has capacity >= `utf16.len()`.
-        unsafe {
-            std::ptr::copy_nonoverlapping(utf16.as_ptr(), lp_wide_char_str, utf16.len());
-        }
-        utf16.len() as i32
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `kernel32!WideCharToMultiByte`.
     ///
     /// # Safety
     /// `src` and `dst` must be valid for their respective lengths.
     pub unsafe extern "win64" fn win64_wide_char_to_multi_byte(
-        _code_page: u32,
-        _dw_flags: u32,
-        lp_wide_char_str: *const u16,
-        cch_wide_char: i32,
-        lp_multi_byte_str: *mut u8,
-        cb_multi_byte: i32,
-        _lp_default_char: *const u8,
-        _lp_used_default_char: *mut i32,
-    ) -> i32 {
-        if lp_wide_char_str.is_null() {
-            set_last_error(ERROR_INVALID_PARAMETER);
-            return 0;
-        }
-        let src_units: &[u16] = if cch_wide_char < 0 {
-            let mut len = 0usize;
-            while len < 65536 {
-                // SAFETY: Caller guarantees NUL-terminated UTF-16 string.
-                if unsafe { *lp_wide_char_str.add(len) } == 0 {
-                    len += 1;
-                    break;
-                }
-                len += 1;
+            _code_page: u32,
+            _dw_flags: u32,
+            lp_wide_char_str: *const u16,
+            cch_wide_char: i32,
+            lp_multi_byte_str: *mut u8,
+            cb_multi_byte: i32,
+            _lp_default_char: *const u8,
+            _lp_used_default_char: *mut i32,
+        ) -> i32 {
+            if lp_wide_char_str.is_null() {
+                set_last_error(ERROR_INVALID_PARAMETER);
+                return 0;
             }
-            // SAFETY: `len` units are valid.
-            unsafe { std::slice::from_raw_parts(lp_wide_char_str, len) }
-        } else {
-            // SAFETY: `cch_wide_char` units are valid.
-            unsafe { std::slice::from_raw_parts(lp_wide_char_str, cch_wide_char as usize) }
-        };
-        let utf8 = String::from_utf16_lossy(src_units);
-        let bytes = utf8.as_bytes();
-        if cb_multi_byte == 0 {
-            return bytes.len() as i32;
+            let src_units: &[u16] = if cch_wide_char < 0 {
+                let mut len = 0usize;
+                while len < 65536 {
+                    // SAFETY: Caller guarantees NUL-terminated UTF-16 string.
+                    if unsafe { *lp_wide_char_str.add(len) } == 0 {
+                        len += 1;
+                        break;
+                    }
+                    len += 1;
+                }
+                // SAFETY: `len` units are valid.
+                unsafe { std::slice::from_raw_parts(lp_wide_char_str, len) }
+            } else {
+                // SAFETY: `cch_wide_char` units are valid.
+                unsafe { std::slice::from_raw_parts(lp_wide_char_str, cch_wide_char as usize) }
+            };
+            let utf8 = String::from_utf16_lossy(src_units);
+            let bytes = utf8.as_bytes();
+            if cb_multi_byte == 0 {
+                return bytes.len() as i32;
+            }
+            if lp_multi_byte_str.is_null() || (cb_multi_byte as usize) < bytes.len() {
+                set_last_error(ERROR_INSUFFICIENT_BUFFER);
+                return 0;
+            }
+            // SAFETY: `lp_multi_byte_str` has capacity >= `bytes.len()`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), lp_multi_byte_str, bytes.len());
+            }
+            bytes.len() as i32
         }
-        if lp_multi_byte_str.is_null() || (cb_multi_byte as usize) < bytes.len() {
-            set_last_error(ERROR_INSUFFICIENT_BUFFER);
-            return 0;
-        }
-        // SAFETY: `lp_multi_byte_str` has capacity >= `bytes.len()`.
-        unsafe {
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), lp_multi_byte_str, bytes.len());
-        }
-        bytes.len() as i32
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `kernel32!OutputDebugStringA`.
     ///
     /// # Safety
     /// `lp_output_string` (if non-null) must be a NUL-terminated ASCII/UTF-8 string.
     pub unsafe extern "win64" fn win64_output_debug_string_a(lp_output_string: *const u8) {
-        let Some(ctx) = KernelContext::current() else {
-            return;
-        };
-        if lp_output_string.is_null() {
-            return;
-        }
-        let mut len = 0usize;
-        while len < 4096 {
-            // SAFETY: Caller guarantees NUL-terminated string.
-            if unsafe { *lp_output_string.add(len) } == 0 {
-                break;
+            let Some(ctx) = KernelContext::current() else {
+                return;
+            };
+            if lp_output_string.is_null() {
+                return;
             }
-            len += 1;
+            let mut len = 0usize;
+            while len < 4096 {
+                // SAFETY: Caller guarantees NUL-terminated string.
+                if unsafe { *lp_output_string.add(len) } == 0 {
+                    break;
+                }
+                len += 1;
+            }
+            // SAFETY: `len` bytes are valid.
+            let slice = unsafe { std::slice::from_raw_parts(lp_output_string, len) };
+            let msg = String::from_utf8_lossy(slice).into_owned();
+            crate::trace::record_hle_call(format!("OutputDebugStringA(\"{msg}\")"));
+            ctx.debug_strings
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(msg);
         }
-        // SAFETY: `len` bytes are valid.
-        let slice = unsafe { std::slice::from_raw_parts(lp_output_string, len) };
-        let msg = String::from_utf8_lossy(slice).into_owned();
-        crate::trace::record_hle_call(format!("OutputDebugStringA(\"{msg}\")"));
-        ctx.debug_strings
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(msg);
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `kernel32!OutputDebugStringW`.
     ///
     /// # Safety
     /// `lp_output_string` (if non-null) must be a NUL-terminated UTF-16 string.
     pub unsafe extern "win64" fn win64_output_debug_string_w(lp_output_string: *const u16) {
-        let Some(ctx) = KernelContext::current() else {
-            return;
-        };
-        if let Some(s) = unsafe { read_utf16_z(lp_output_string) } {
-            crate::trace::record_hle_call(format!("OutputDebugStringW(\"{s}\")"));
-            ctx.debug_strings
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push(s);
+            let Some(ctx) = KernelContext::current() else {
+                return;
+            };
+            if let Some(s) = unsafe { read_utf16_z(lp_output_string) } {
+                crate::trace::record_hle_call(format!("OutputDebugStringW(\"{s}\")"));
+                ctx.debug_strings
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(s);
+            }
         }
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `kernel32!GetTickCount64`.
     pub extern "win64" fn win64_get_tick_count64() -> u64 {
-        let Some(ctx) = active_ctx() else {
-            return 0;
-        };
-        let freq = u128::from(ctx.query_performance_frequency().max(1));
-        let count = u128::from(ctx.query_performance_counter());
-        ((count * 1000) / freq) as u64
+            let Some(ctx) = active_ctx() else {
+                return 0;
+            };
+            let freq = u128::from(ctx.query_performance_frequency().max(1));
+            let count = u128::from(ctx.query_performance_counter());
+            ((count * 1000) / freq) as u64
+        }
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `kernel32!LocalFree`.
     pub extern "win64" fn win64_local_free(h_mem: usize) -> usize {
-        if h_mem == 0 {
-            set_last_error(ERROR_SUCCESS);
-            return 0;
-        }
-        let Some(ctx) = active_ctx() else {
-            return h_mem;
-        };
-        if ctx.heap.free(ctx.heap.process_heap(), h_mem) {
-            set_last_error(ERROR_SUCCESS);
-            0
-        } else {
-            set_last_error(ERROR_INVALID_PARAMETER);
-            h_mem
+            if h_mem == 0 {
+                set_last_error(ERROR_SUCCESS);
+                return 0;
+            }
+            let Some(ctx) = active_ctx() else {
+                return h_mem;
+            };
+            if ctx.heap.free(ctx.heap.process_heap(), h_mem) {
+                set_last_error(ERROR_SUCCESS);
+                0
+            } else {
+                set_last_error(ERROR_INVALID_PARAMETER);
+                h_mem
+            }
         }
     }
 
@@ -5874,64 +6090,68 @@ pub mod abi {
         args
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `shell32!CommandLineToArgvW`.
     ///
     /// # Safety
     /// `lp_cmd_line` (if non-null) must be a NUL-terminated UTF-16 string and
     /// `p_num_args` must point to writable `i32` storage.
     pub unsafe extern "win64" fn win64_command_line_to_argv_w(
-        lp_cmd_line: *const u16,
-        p_num_args: *mut i32,
-    ) -> *mut *mut u16 {
-        let Some(ctx) = active_ctx() else {
-            return std::ptr::null_mut();
-        };
-        if p_num_args.is_null() {
-            set_last_error(ERROR_INVALID_PARAMETER);
-            return std::ptr::null_mut();
-        }
-        let cmd = unsafe { read_utf16_z(lp_cmd_line) }
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| {
-                let slice = &ctx.command_line_w;
-                let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
-                String::from_utf16_lossy(&slice[..end])
-            });
-        let args = split_command_line_args(&cmd);
-        let utf16_args: Vec<Vec<u16>> = args
-            .iter()
-            .map(|a| a.encode_utf16().chain(std::iter::once(0)).collect())
-            .collect();
-        let table_bytes = (utf16_args.len() + 1) * std::mem::size_of::<usize>();
-        let str_bytes: usize = utf16_args.iter().map(|v| v.len() * 2).sum();
-        let total_bytes = table_bytes + str_bytes;
-        let base = ctx.heap.alloc(ctx.heap.process_heap(), 0, total_bytes);
-        if base == 0 {
-            set_last_error(ERROR_NOT_ENOUGH_MEMORY);
-            return std::ptr::null_mut();
-        }
-        let table_ptr = base as *mut usize;
-        let mut str_cursor = base + table_bytes;
-        for (i, units) in utf16_args.iter().enumerate() {
-            // SAFETY: `base` was allocated with `total_bytes` capacity.
-            unsafe {
-                *table_ptr.add(i) = str_cursor;
-                std::ptr::copy_nonoverlapping(units.as_ptr(), str_cursor as *mut u16, units.len());
+            lp_cmd_line: *const u16,
+            p_num_args: *mut i32,
+        ) -> *mut *mut u16 {
+            let Some(ctx) = active_ctx() else {
+                return std::ptr::null_mut();
+            };
+            if p_num_args.is_null() {
+                set_last_error(ERROR_INVALID_PARAMETER);
+                return std::ptr::null_mut();
             }
-            str_cursor += units.len() * 2;
+            let cmd = unsafe { read_utf16_z(lp_cmd_line) }
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| {
+                    let slice = &ctx.command_line_w;
+                    let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+                    String::from_utf16_lossy(&slice[..end])
+                });
+            let args = split_command_line_args(&cmd);
+            let utf16_args: Vec<Vec<u16>> = args
+                .iter()
+                .map(|a| a.encode_utf16().chain(std::iter::once(0)).collect())
+                .collect();
+            let table_bytes = (utf16_args.len() + 1) * std::mem::size_of::<usize>();
+            let str_bytes: usize = utf16_args.iter().map(|v| v.len() * 2).sum();
+            let total_bytes = table_bytes + str_bytes;
+            let base = ctx.heap.alloc(ctx.heap.process_heap(), 0, total_bytes);
+            if base == 0 {
+                set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                return std::ptr::null_mut();
+            }
+            let table_ptr = base as *mut usize;
+            let mut str_cursor = base + table_bytes;
+            for (i, units) in utf16_args.iter().enumerate() {
+                // SAFETY: `base` was allocated with `total_bytes` capacity.
+                unsafe {
+                    *table_ptr.add(i) = str_cursor;
+                    std::ptr::copy_nonoverlapping(units.as_ptr(), str_cursor as *mut u16, units.len());
+                }
+                str_cursor += units.len() * 2;
+            }
+            // SAFETY: Trailing NULL pointer in argv table + valid `p_num_args`.
+            unsafe {
+                *table_ptr.add(utf16_args.len()) = 0;
+                *p_num_args = utf16_args.len() as i32;
+            }
+            set_last_error(ERROR_SUCCESS);
+            base as *mut *mut u16
         }
-        // SAFETY: Trailing NULL pointer in argv table + valid `p_num_args`.
-        unsafe {
-            *table_ptr.add(utf16_args.len()) = 0;
-            *p_num_args = utf16_args.len() as i32;
-        }
-        set_last_error(ERROR_SUCCESS);
-        base as *mut *mut u16
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `kernel32!GetCurrentProcess`.
     pub extern "win64" fn win64_get_current_process() -> isize {
-        -1
+            -1
+        }
     }
 
     const GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS: u32 = 0x0000_0004;
@@ -5949,454 +6169,532 @@ pub mod abi {
         (ok, base)
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `kernel32!GetModuleHandleExA`.
     ///
     /// # Safety
     /// `ph_module` must be writable if non-null; `lp_module_name` must be null,
     /// a valid NUL-terminated ASCII string, or an image address when `dw_flags & 4 != 0`.
     pub unsafe extern "win64" fn win64_get_module_handle_ex_a(
-        dw_flags: u32,
-        lp_module_name: *const u8,
-        ph_module: *mut usize,
-    ) -> i32 {
-        if ph_module.is_null() {
-            set_last_error(ERROR_INVALID_PARAMETER);
-            return 0;
-        }
-        if (dw_flags & GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS) != 0 {
-            let addr = lp_module_name as usize;
+            dw_flags: u32,
+            lp_module_name: *const u8,
+            ph_module: *mut usize,
+        ) -> i32 {
+            if ph_module.is_null() {
+                set_last_error(ERROR_INVALID_PARAMETER);
+                return 0;
+            }
+            if (dw_flags & GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS) != 0 {
+                let addr = lp_module_name as usize;
+                // SAFETY: `ph_module` is non-null and writable.
+                let (ok, base) = unsafe { get_module_handle_from_address(addr, ph_module) };
+                if crate::trace::hle_trace_stderr_enabled() {
+                    crate::trace::record_hle_call(format!(
+                        "GetModuleHandleExA(flags={dw_flags:#x}, addr={addr:#x}) -> {ok} (base={base:#x})"
+                    ));
+                }
+                return ok;
+            }
+            // SAFETY: caller guarantees `lp_module_name` is null or valid ASCII C string.
+            let h = unsafe { win64_get_module_handle_a(lp_module_name) };
             // SAFETY: `ph_module` is non-null and writable.
-            let (ok, base) = unsafe { get_module_handle_from_address(addr, ph_module) };
+            unsafe { *ph_module = h };
+            let ok = i32::from(h != 0);
             if crate::trace::hle_trace_stderr_enabled() {
                 crate::trace::record_hle_call(format!(
-                    "GetModuleHandleExA(flags={dw_flags:#x}, addr={addr:#x}) -> {ok} (base={base:#x})"
+                    "GetModuleHandleExA(flags={dw_flags:#x}) -> {ok} (base={h:#x})"
                 ));
             }
-            return ok;
+            ok
         }
-        // SAFETY: caller guarantees `lp_module_name` is null or valid ASCII C string.
-        let h = unsafe { win64_get_module_handle_a(lp_module_name) };
-        // SAFETY: `ph_module` is non-null and writable.
-        unsafe { *ph_module = h };
-        let ok = i32::from(h != 0);
-        if crate::trace::hle_trace_stderr_enabled() {
-            crate::trace::record_hle_call(format!(
-                "GetModuleHandleExA(flags={dw_flags:#x}) -> {ok} (base={h:#x})"
-            ));
-        }
-        ok
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `kernel32!GetModuleHandleExW`.
     ///
     /// # Safety
     /// `ph_module` must be writable if non-null; `lp_module_name` must be null,
     /// a valid UTF-16 string, or an image address when `dw_flags & 4 != 0`.
     pub unsafe extern "win64" fn win64_get_module_handle_ex_w(
-        dw_flags: u32,
-        lp_module_name: *const u16,
-        ph_module: *mut usize,
-    ) -> i32 {
-        if ph_module.is_null() {
-            set_last_error(ERROR_INVALID_PARAMETER);
-            return 0;
-        }
-        if (dw_flags & GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS) != 0 {
-            let addr = lp_module_name as usize;
+            dw_flags: u32,
+            lp_module_name: *const u16,
+            ph_module: *mut usize,
+        ) -> i32 {
+            if ph_module.is_null() {
+                set_last_error(ERROR_INVALID_PARAMETER);
+                return 0;
+            }
+            if (dw_flags & GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS) != 0 {
+                let addr = lp_module_name as usize;
+                // SAFETY: `ph_module` is non-null and writable.
+                let (ok, base) = unsafe { get_module_handle_from_address(addr, ph_module) };
+                if crate::trace::hle_trace_stderr_enabled() {
+                    crate::trace::record_hle_call(format!(
+                        "GetModuleHandleExW(flags={dw_flags:#x}, addr={addr:#x}) -> {ok} (base={base:#x})"
+                    ));
+                }
+                return ok;
+            }
+            // SAFETY: caller guarantees `lp_module_name` is null or valid UTF-16 string.
+            let h = unsafe { win64_get_module_handle_w(lp_module_name) };
             // SAFETY: `ph_module` is non-null and writable.
-            let (ok, base) = unsafe { get_module_handle_from_address(addr, ph_module) };
+            unsafe { *ph_module = h };
+            let ok = i32::from(h != 0);
             if crate::trace::hle_trace_stderr_enabled() {
                 crate::trace::record_hle_call(format!(
-                    "GetModuleHandleExW(flags={dw_flags:#x}, addr={addr:#x}) -> {ok} (base={base:#x})"
+                    "GetModuleHandleExW(flags={dw_flags:#x}) -> {ok} (base={h:#x})"
                 ));
             }
-            return ok;
+            ok
         }
-        // SAFETY: caller guarantees `lp_module_name` is null or valid UTF-16 string.
-        let h = unsafe { win64_get_module_handle_w(lp_module_name) };
-        // SAFETY: `ph_module` is non-null and writable.
-        unsafe { *ph_module = h };
-        let ok = i32::from(h != 0);
-        if crate::trace::hle_trace_stderr_enabled() {
-            crate::trace::record_hle_call(format!(
-                "GetModuleHandleExW(flags={dw_flags:#x}) -> {ok} (base={h:#x})"
-            ));
-        }
-        ok
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `kernel32!InitializeCriticalSectionEx`.
     pub extern "win64" fn win64_initialize_critical_section_ex(
-        cs: usize,
-        _dw_spin_count: u32,
-        _flags: u32,
-    ) -> i32 {
-        if let Some(ctx) = active_ctx() {
-            ctx.initialize_critical_section(cs);
-            1
-        } else {
-            0
+            cs: usize,
+            _dw_spin_count: u32,
+            _flags: u32,
+        ) -> i32 {
+            if let Some(ctx) = active_ctx() {
+                ctx.initialize_critical_section(cs);
+                1
+            } else {
+                0
+            }
         }
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `kernel32!TerminateProcess`.
     pub extern "win64" fn win64_terminate_process(_h_process: isize, u_exit_code: u32) -> i32 {
-        exit_process_impl(u_exit_code, "TerminateProcess");
-        1
+            exit_process_impl(u_exit_code, "TerminateProcess");
+            1
+        }
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `RtlCaptureContext` (happy-path CRT/SEH stub: zeroes `CONTEXT`
     /// and sets `CONTEXT_AMD64 | CONTEXT_CONTROL` without capturing live host registers).
     ///
     /// # Safety
     /// `context_record` (if non-null) must point to 1232 bytes of writable `CONTEXT` storage.
     pub unsafe extern "win64" fn win64_rtl_capture_context(context_record: *mut u8) {
-        if !context_record.is_null() {
-            // SAFETY: Win64 `CONTEXT` is 1232 bytes.
-            unsafe {
-                std::ptr::write_bytes(context_record, 0, 1232);
-                // ContextFlags at offset 0x30 = CONTEXT_AMD64 (0x0010_0000) | CONTEXT_CONTROL (0x1)
-                *(context_record.add(0x30) as *mut u32) = 0x0010_0001;
+            if !context_record.is_null() {
+                // SAFETY: Win64 `CONTEXT` is 1232 bytes.
+                unsafe {
+                    std::ptr::write_bytes(context_record, 0, 1232);
+                    // ContextFlags at offset 0x30 = CONTEXT_AMD64 (0x0010_0000) | CONTEXT_CONTROL (0x1)
+                    *(context_record.add(0x30) as *mut u32) = 0x0010_0001;
+                }
             }
         }
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `RtlLookupFunctionEntry`.
     ///
     /// # Safety
     /// `image_base` (if non-null) must be writable.
     pub unsafe extern "win64" fn win64_rtl_lookup_function_entry(
-        _control_pc: u64,
-        image_base: *mut u64,
-        _history_table: *mut u8,
-    ) -> usize {
-        if !image_base.is_null() {
-            // SAFETY: Checked non-null.
-            unsafe { *image_base = 0 };
+            _control_pc: u64,
+            image_base: *mut u64,
+            _history_table: *mut u8,
+        ) -> usize {
+            if !image_base.is_null() {
+                // SAFETY: Checked non-null.
+                unsafe { *image_base = 0 };
+            }
+            0
         }
-        0
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `RtlVirtualUnwind`.
     ///
     /// # Safety
     /// `handler_data` and `establisher_frame` (if non-null) must be writable.
     pub unsafe extern "win64" fn win64_rtl_virtual_unwind(
-        _handler_type: u32,
-        _image_base: u64,
-        _control_pc: u64,
-        _function_entry: usize,
-        _context_record: *mut u8,
-        handler_data: *mut usize,
-        establisher_frame: *mut u64,
-        _context_pointers: *mut u8,
-    ) -> usize {
-        if !handler_data.is_null() {
-            unsafe { *handler_data = 0 };
+            _handler_type: u32,
+            _image_base: u64,
+            _control_pc: u64,
+            _function_entry: usize,
+            _context_record: *mut u8,
+            handler_data: *mut usize,
+            establisher_frame: *mut u64,
+            _context_pointers: *mut u8,
+        ) -> usize {
+            if !handler_data.is_null() {
+                unsafe { *handler_data = 0 };
+            }
+            if !establisher_frame.is_null() {
+                unsafe { *establisher_frame = 0 };
+            }
+            0
         }
-        if !establisher_frame.is_null() {
-            unsafe { *establisher_frame = 0 };
-        }
-        0
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `RtlAddFunctionTable` (happy-path CRT/SEH stub: returns `TRUE`
     /// without registering dynamic unwind tables).
     pub extern "win64" fn win64_rtl_add_function_table(
-        _function_table: usize,
-        _entry_count: u32,
-        _base_address: u64,
-    ) -> u8 {
-        1
+            _function_table: usize,
+            _entry_count: u32,
+            _base_address: u64,
+        ) -> u8 {
+            1
+        }
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `RtlDeleteFunctionTable`.
     pub extern "win64" fn win64_rtl_delete_function_table(_function_table: usize) -> u8 {
-        1
+            1
+        }
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `ucrtbase!_initterm`.
     ///
     /// # Safety
     /// `pfbegin..pfend` must be a valid range of `usize` function pointers (`extern "win64" fn()`).
     pub unsafe extern "win64" fn win64_crt_initterm(pfbegin: *const usize, pfend: *const usize) {
-        if pfbegin.is_null() || pfend.is_null() || pfbegin >= pfend {
-            return;
-        }
-        let mut cur = pfbegin;
-        while cur < pfend {
-            // SAFETY: Caller guarantees valid function pointer table range.
-            let addr = unsafe { *cur };
-            if addr != 0 {
-                // SAFETY: Non-null `_initterm` entry is `extern "win64" fn()`.
-                let f: unsafe extern "win64" fn() = unsafe { std::mem::transmute(addr) };
-                let _exec_scope = crate::tls_bridge::GuestTlsExecScope::enter();
-                unsafe { f() };
+            if pfbegin.is_null() || pfend.is_null() || pfbegin >= pfend {
+                return;
             }
-            cur = unsafe { cur.add(1) };
+            let mut cur = pfbegin;
+            while cur < pfend {
+                // SAFETY: Caller guarantees valid function pointer table range.
+                let addr = unsafe { *cur };
+                if addr != 0 && crate::error::may_invoke_guest_callback(addr) {
+                    // SAFETY: Non-null `_initterm` entry is `extern "win64" fn()`.
+                    let f: nyxia_guest_fn_ptr!(unsafe extern "win64" fn()) = unsafe { std::mem::transmute(addr) };
+                    let _exec_scope = crate::tls_bridge::GuestTlsExecScope::enter();
+                    unsafe { f() };
+                }
+                cur = unsafe { cur.add(1) };
+            }
         }
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `ucrtbase!_initterm_e`.
     ///
     /// # Safety
     /// `pfbegin..pfend` must be a valid range of `usize` function pointers (`extern "win64" fn() -> i32`).
     pub unsafe extern "win64" fn win64_crt_initterm_e(
-        pfbegin: *const usize,
-        pfend: *const usize,
-    ) -> i32 {
-        if pfbegin.is_null() || pfend.is_null() || pfbegin >= pfend {
-            return 0;
-        }
-        let mut cur = pfbegin;
-        while cur < pfend {
-            // SAFETY: Caller guarantees valid function pointer table range.
-            let addr = unsafe { *cur };
-            if addr != 0 {
-                // SAFETY: Non-null `_initterm_e` entry is `extern "win64" fn() -> i32`.
-                let f: unsafe extern "win64" fn() -> i32 = unsafe { std::mem::transmute(addr) };
-                let _exec_scope = crate::tls_bridge::GuestTlsExecScope::enter();
-                let rc = unsafe { f() };
-                if rc != 0 {
-                    return rc;
-                }
+            pfbegin: *const usize,
+            pfend: *const usize,
+        ) -> i32 {
+            if pfbegin.is_null() || pfend.is_null() || pfbegin >= pfend {
+                return 0;
             }
-            cur = unsafe { cur.add(1) };
+            let mut cur = pfbegin;
+            while cur < pfend {
+                // SAFETY: Caller guarantees valid function pointer table range.
+                let addr = unsafe { *cur };
+                if addr != 0 && crate::error::may_invoke_guest_callback(addr) {
+                    // SAFETY: Non-null `_initterm_e` entry is `extern "win64" fn() -> i32`.
+                    let f: nyxia_guest_fn_ptr!(unsafe extern "win64" fn() -> i32)= unsafe { std::mem::transmute(addr) };
+                    let _exec_scope = crate::tls_bridge::GuestTlsExecScope::enter();
+                    let rc = unsafe { f() };
+                    if rc != 0 {
+                        return rc;
+                    }
+                } else if addr != 0 {
+                    return -1;
+                }
+                cur = unsafe { cur.add(1) };
+            }
+            0
         }
-        0
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `ucrtbase!_crt_atexit`.
     pub extern "win64" fn win64_crt_atexit(_func: usize) -> i32 {
-        0
+            0
+        }
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `ucrtbase!_configure_narrow_argv`.
     pub extern "win64" fn win64_crt_configure_narrow_argv(_mode: i32) -> i32 {
-        0
+            0
+        }
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `ucrtbase!_configure_wide_argv`.
     pub extern "win64" fn win64_crt_configure_wide_argv(_mode: i32) -> i32 {
-        0
+            0
+        }
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `ucrtbase!_initialize_narrow_environment`.
     pub extern "win64" fn win64_crt_initialize_narrow_environment() -> i32 {
-        0
+            0
+        }
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `ucrtbase!_initialize_wide_environment`.
     pub extern "win64" fn win64_crt_initialize_wide_environment() -> i32 {
-        0
+            0
+        }
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `ucrtbase!__p___argc`.
     pub extern "win64" fn win64_crt_p_argc() -> *mut i32 {
-        static mut GUEST_ARGC: i32 = 1;
-        std::ptr::addr_of_mut!(GUEST_ARGC)
+            static mut GUEST_ARGC: i32 = 1;
+            std::ptr::addr_of_mut!(GUEST_ARGC)
+        }
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `ucrtbase!__p___argv`.
     pub extern "win64" fn win64_crt_p_argv() -> *mut *mut *mut u8 {
-        static mut ARG0: [u8; 16] = *b"nyxia-guest.exe\0";
-        static mut ARGV_LIST: [*mut u8; 2] = [
-            std::ptr::addr_of_mut!(ARG0) as *mut u8,
-            std::ptr::null_mut(),
-        ];
-        static mut ARGV_PTR: *mut *mut u8 = std::ptr::addr_of_mut!(ARGV_LIST) as *mut *mut u8;
-        std::ptr::addr_of_mut!(ARGV_PTR)
+            static mut ARG0: [u8; 16] = *b"nyxia-guest.exe\0";
+            static mut ARGV_LIST: [*mut u8; 2] = [
+                std::ptr::addr_of_mut!(ARG0) as *mut u8,
+                std::ptr::null_mut(),
+            ];
+            static mut ARGV_PTR: *mut *mut u8 = std::ptr::addr_of_mut!(ARGV_LIST) as *mut *mut u8;
+            std::ptr::addr_of_mut!(ARGV_PTR)
+        }
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `ucrtbase!__p___wargv`.
     pub extern "win64" fn win64_crt_p_wargv() -> *mut *mut *mut u16 {
-        static mut WARG0: [u16; 16] = [
-            b'n' as u16,
-            b'y' as u16,
-            b'x' as u16,
-            b'i' as u16,
-            b'a' as u16,
-            b'-' as u16,
-            b'g' as u16,
-            b'u' as u16,
-            b'e' as u16,
-            b's' as u16,
-            b't' as u16,
-            b'.' as u16,
-            b'e' as u16,
-            b'x' as u16,
-            b'e' as u16,
-            0,
-        ];
-        static mut WARGV_LIST: [*mut u16; 2] = [
-            std::ptr::addr_of_mut!(WARG0) as *mut u16,
-            std::ptr::null_mut(),
-        ];
-        static mut WARGV_PTR: *mut *mut u16 = std::ptr::addr_of_mut!(WARGV_LIST) as *mut *mut u16;
-        std::ptr::addr_of_mut!(WARGV_PTR)
+            static mut WARG0: [u16; 16] = [
+                b'n' as u16,
+                b'y' as u16,
+                b'x' as u16,
+                b'i' as u16,
+                b'a' as u16,
+                b'-' as u16,
+                b'g' as u16,
+                b'u' as u16,
+                b'e' as u16,
+                b's' as u16,
+                b't' as u16,
+                b'.' as u16,
+                b'e' as u16,
+                b'x' as u16,
+                b'e' as u16,
+                0,
+            ];
+            static mut WARGV_LIST: [*mut u16; 2] = [
+                std::ptr::addr_of_mut!(WARG0) as *mut u16,
+                std::ptr::null_mut(),
+            ];
+            static mut WARGV_PTR: *mut *mut u16 = std::ptr::addr_of_mut!(WARGV_LIST) as *mut *mut u16;
+            std::ptr::addr_of_mut!(WARGV_PTR)
+        }
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `ucrtbase!_set_app_type`.
     pub extern "win64" fn win64_crt_set_app_type(_app_type: i32) {}
-
-    /// Win64 ABI thunk for `ucrtbase!_set_fmode`.
-    pub extern "win64" fn win64_crt_set_fmode(_mode: i32) -> i32 {
-        0
     }
 
+    nyxia_guest_fn! {
+    /// Win64 ABI thunk for `ucrtbase!_set_fmode`.
+    pub extern "win64" fn win64_crt_set_fmode(_mode: i32) -> i32 {
+            0
+        }
+    }
+
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `memcpy`.
     ///
     /// # Safety
     /// `dst` and `src` must be valid for `count` bytes.
     pub unsafe extern "win64" fn win64_crt_memcpy(
-        dst: *mut u8,
-        src: *const u8,
-        count: usize,
-    ) -> *mut u8 {
-        if count > 0 && !dst.is_null() && !src.is_null() {
-            unsafe { std::ptr::copy(src, dst, count) };
+            dst: *mut u8,
+            src: *const u8,
+            count: usize,
+        ) -> *mut u8 {
+            if count > 0 && !dst.is_null() && !src.is_null() {
+                unsafe { std::ptr::copy(src, dst, count) };
+            }
+            dst
         }
-        dst
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `memmove`.
     ///
     /// # Safety
     /// `dst` and `src` must be valid for `count` bytes.
     pub unsafe extern "win64" fn win64_crt_memmove(
-        dst: *mut u8,
-        src: *const u8,
-        count: usize,
-    ) -> *mut u8 {
-        if count > 0 && !dst.is_null() && !src.is_null() {
-            unsafe { std::ptr::copy(src, dst, count) };
+            dst: *mut u8,
+            src: *const u8,
+            count: usize,
+        ) -> *mut u8 {
+            if count > 0 && !dst.is_null() && !src.is_null() {
+                unsafe { std::ptr::copy(src, dst, count) };
+            }
+            dst
         }
-        dst
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `memset`.
     ///
     /// # Safety
     /// `dst` must be writable for `count` bytes.
     pub unsafe extern "win64" fn win64_crt_memset(dst: *mut u8, val: i32, count: usize) -> *mut u8 {
-        if count > 0 && !dst.is_null() {
-            unsafe { std::ptr::write_bytes(dst, val as u8, count) };
+            if count > 0 && !dst.is_null() {
+                unsafe { std::ptr::write_bytes(dst, val as u8, count) };
+            }
+            dst
         }
-        dst
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `memcmp`.
     ///
     /// # Safety
     /// `a` and `b` must be readable for `count` bytes.
     pub unsafe extern "win64" fn win64_crt_memcmp(a: *const u8, b: *const u8, count: usize) -> i32 {
-        if count == 0 || a.is_null() || b.is_null() {
-            return 0;
-        }
-        let sa = unsafe { std::slice::from_raw_parts(a, count) };
-        let sb = unsafe { std::slice::from_raw_parts(b, count) };
-        match sa.cmp(sb) {
-            std::cmp::Ordering::Less => -1,
-            std::cmp::Ordering::Equal => 0,
-            std::cmp::Ordering::Greater => 1,
+            if count == 0 || a.is_null() || b.is_null() {
+                return 0;
+            }
+            let sa = unsafe { std::slice::from_raw_parts(a, count) };
+            let sb = unsafe { std::slice::from_raw_parts(b, count) };
+            match sa.cmp(sb) {
+                std::cmp::Ordering::Less => -1,
+                std::cmp::Ordering::Equal => 0,
+                std::cmp::Ordering::Greater => 1,
+            }
         }
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `strlen`.
     ///
     /// # Safety
     /// `s` (if non-null) must be a NUL-terminated C string.
     pub unsafe extern "win64" fn win64_crt_strlen(s: *const u8) -> usize {
-        if s.is_null() {
-            return 0;
+            if s.is_null() {
+                return 0;
+            }
+            unsafe { CStr::from_ptr(s.cast()).to_bytes().len() }
         }
-        unsafe { CStr::from_ptr(s.cast()).to_bytes().len() }
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `malloc`.
     pub extern "win64" fn win64_crt_malloc(size: usize) -> usize {
-        let Some(ctx) = active_ctx() else {
-            return 0;
-        };
-        ctx.heap.alloc(ctx.heap.process_heap(), 0, size)
+            let Some(ctx) = active_ctx() else {
+                return 0;
+            };
+            ctx.heap.alloc(ctx.heap.process_heap(), 0, size)
+        }
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `calloc`.
     pub extern "win64" fn win64_crt_calloc(num: usize, size: usize) -> usize {
-        let Some(ctx) = active_ctx() else {
-            return 0;
-        };
-        let Some(total) = num.checked_mul(size) else {
-            return 0;
-        };
-        ctx.heap
-            .alloc(ctx.heap.process_heap(), crate::HEAP_ZERO_MEMORY, total)
+            let Some(ctx) = active_ctx() else {
+                return 0;
+            };
+            let Some(total) = num.checked_mul(size) else {
+                return 0;
+            };
+            ctx.heap
+                .alloc(ctx.heap.process_heap(), crate::HEAP_ZERO_MEMORY, total)
+        }
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `realloc`.
     pub extern "win64" fn win64_crt_realloc(ptr: usize, new_size: usize) -> usize {
-        let Some(ctx) = active_ctx() else {
-            return 0;
-        };
-        if ptr == 0 {
-            return ctx.heap.alloc(ctx.heap.process_heap(), 0, new_size);
+            let Some(ctx) = active_ctx() else {
+                return 0;
+            };
+            if ptr == 0 {
+                return ctx.heap.alloc(ctx.heap.process_heap(), 0, new_size);
+            }
+            ctx.heap.realloc(ctx.heap.process_heap(), 0, ptr, new_size)
         }
-        ctx.heap.realloc(ctx.heap.process_heap(), 0, ptr, new_size)
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `free`.
     pub extern "win64" fn win64_crt_free(ptr: usize) {
-        if ptr == 0 {
-            return;
-        }
-        if let Some(ctx) = active_ctx() {
-            ctx.heap.free(ctx.heap.process_heap(), ptr);
+            if ptr == 0 {
+                return;
+            }
+            if let Some(ctx) = active_ctx() {
+                ctx.heap.free(ctx.heap.process_heap(), ptr);
+            }
         }
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `__C_specific_handler`.
     pub extern "win64" fn win64_crt_c_specific_handler(
-        _exception_record: usize,
-        _establisher_frame: usize,
-        _context_record: usize,
-        _dispatcher_context: usize,
-    ) -> i32 {
-        1 // ExceptionContinueSearch
+            _exception_record: usize,
+            _establisher_frame: usize,
+            _context_record: usize,
+            _dispatcher_context: usize,
+        ) -> i32 {
+            1 // ExceptionContinueSearch
+        }
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `_cexit`.
     pub extern "win64" fn win64_crt_cexit() {}
+    }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `_register_onexit_function`.
     pub extern "win64" fn win64_crt_register_onexit_function(_table: usize, _func: usize) -> i32 {
-        0
+            0
+        }
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `_initialize_onexit_table`.
     pub extern "win64" fn win64_crt_initialize_onexit_table(_table: usize) -> i32 {
-        0
+            0
+        }
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `_seh_filter_exe` / `_seh_filter_dll`.
     pub extern "win64" fn win64_crt_seh_filter(_xcpt_num: u32, _pxcpt_info: usize) -> i32 {
-        1 // EXCEPTION_EXECUTE_HANDLER
+            1 // EXCEPTION_EXECUTE_HANDLER
+        }
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `_get_initial_narrow_environment`.
     pub extern "win64" fn win64_crt_get_initial_narrow_environment() -> *mut *mut u8 {
-        static mut EMPTY_ENV: [*mut u8; 1] = [std::ptr::null_mut()];
-        std::ptr::addr_of_mut!(EMPTY_ENV) as *mut *mut u8
+            static mut EMPTY_ENV: [*mut u8; 1] = [std::ptr::null_mut()];
+            std::ptr::addr_of_mut!(EMPTY_ENV) as *mut *mut u8
+        }
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `_get_initial_wide_environment`.
     pub extern "win64" fn win64_crt_get_initial_wide_environment() -> *mut *mut u16 {
-        static mut EMPTY_WENV: [*mut u16; 1] = [std::ptr::null_mut()];
-        std::ptr::addr_of_mut!(EMPTY_WENV) as *mut *mut u16
+            static mut EMPTY_WENV: [*mut u16; 1] = [std::ptr::null_mut()];
+            std::ptr::addr_of_mut!(EMPTY_WENV) as *mut *mut u16
+        }
     }
 
+    nyxia_guest_fn! {
     /// Win64 ABI thunk for `abort` / `terminate`.
     pub extern "win64" fn win64_crt_abort() {
-        win64_exit_process(3);
+            win64_exit_process(3);
+        }
     }
 }
 

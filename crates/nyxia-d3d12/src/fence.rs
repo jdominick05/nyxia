@@ -34,7 +34,8 @@ const IID_ID3D12FENCE1: GUID = GUID::new(
 /// Win64 ABI signature for trailing Xbox `ID3D12Fence` discovery slots (`13..=15`).
 ///
 /// Arguments are never dereferenced by the `E_NOTIMPL` stubs.
-pub type XboxFenceExtFn = unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> HRESULT;
+pub type XboxFenceExtFn =
+    nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> HRESULT);
 
 /// `ID3D12Fence` / `ID3D12Fence1` Win64 COM vtable (16 slots, 128 bytes).
 #[repr(C)]
@@ -42,28 +43,35 @@ pub struct ID3D12FenceVtbl {
     /// `IUnknown` base (slots `0..=2`).
     pub unknown: IUnknownVtbl,
     /// `ID3D12Object::GetPrivateData` (slot `3`).
-    pub get_private_data:
-        unsafe extern "win64" fn(*mut c_void, *const GUID, *mut u32, *mut c_void) -> HRESULT,
+    pub get_private_data: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, *const GUID, *mut u32, *mut c_void) -> HRESULT
+    ),
     /// `ID3D12Object::SetPrivateData` (slot `4`).
-    pub set_private_data:
-        unsafe extern "win64" fn(*mut c_void, *const GUID, u32, *const c_void) -> HRESULT,
+    pub set_private_data: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, *const GUID, u32, *const c_void) -> HRESULT
+    ),
     /// `ID3D12Object::SetPrivateDataInterface` (slot `5`).
-    pub set_private_data_interface:
-        unsafe extern "win64" fn(*mut c_void, *const GUID, *const c_void) -> HRESULT,
+    pub set_private_data_interface: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, *const GUID, *const c_void) -> HRESULT
+    ),
     /// `ID3D12Object::SetName` (slot `6`).
-    pub set_name: unsafe extern "win64" fn(*mut c_void, *const u16) -> HRESULT,
+    pub set_name: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, *const u16) -> HRESULT),
     /// `ID3D12DeviceChild::GetDevice` (slot `7`).
-    pub get_device: unsafe extern "win64" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
+    pub get_device: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT
+    ),
     /// `ID3D12Fence::GetCompletedValue` (slot `8`, `+0x40`).
-    pub get_completed_value: unsafe extern "win64" fn(*mut c_void) -> u64,
+    pub get_completed_value: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void) -> u64),
     /// `ID3D12Fence::SetEventOnCompletion` (slot `9`, `+0x48`).
-    pub set_event_on_completion: unsafe extern "win64" fn(*mut c_void, u64, *mut c_void) -> HRESULT,
+    pub set_event_on_completion:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, u64, *mut c_void) -> HRESULT),
     /// `ID3D12Fence::Signal` (slot `10`, `+0x50`).
-    pub signal: unsafe extern "win64" fn(*mut c_void, u64) -> HRESULT,
+    pub signal: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, u64) -> HRESULT),
     /// `ID3D12Fence1::GetCreationFlags` (slot `11`, `+0x58`).
-    pub get_creation_flags: unsafe extern "win64" fn(*mut c_void) -> u32,
+    pub get_creation_flags: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void) -> u32),
     /// Xbox `ID3D12Fence::GetCompletedValuePointer` (slot `12`, `+0x60`).
-    pub get_completed_value_pointer: unsafe extern "win64" fn(*mut c_void) -> *const u64,
+    pub get_completed_value_pointer:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void) -> *const u64),
     /// Trailing Xbox discovery tail (slots `13..=15`, `+0x68..+0x78`).
     pub xbox_discovery: [XboxFenceExtFn; 3],
 }
@@ -310,6 +318,7 @@ pub fn new_fence(
     new_fence_with_flags(host, id, initial_value, 0, event_signaler)
 }
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn fence_get_completed_value(this: *mut c_void) -> u64 {
     // SAFETY: Caller passes a valid `ID3D12Fence`.
     let Some(obj) = (unsafe { ID3D12Fence::from_raw(this) }) else {
@@ -321,7 +330,9 @@ unsafe extern "win64" fn fence_get_completed_value(this: *mut c_void) -> u64 {
     obj.state.mirror.completed.0.fetch_max(v, Ordering::Release);
     v
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn fence_set_event_on_completion(
     this: *mut c_void,
     value: u64,
@@ -365,7 +376,9 @@ unsafe extern "win64" fn fence_set_event_on_completion(
     }
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn fence_signal(this: *mut c_void, value: u64) -> HRESULT {
     // SAFETY: Caller passes a valid `ID3D12Fence`.
     let Some(obj) = (unsafe { ID3D12Fence::from_raw(this) }) else {
@@ -374,13 +387,16 @@ unsafe extern "win64" fn fence_signal(this: *mut c_void, value: u64) -> HRESULT 
     obj.state.record_cpu_signal(value);
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn fence_get_creation_flags(this: *mut c_void) -> u32 {
     // SAFETY: Caller passes a valid `ID3D12Fence` (or null).
     let Some(obj) = (unsafe { ID3D12Fence::from_raw(this) }) else {
         return 0;
     };
     obj.state.creation_flags
+}
 }
 
 fn trace_fence_get_completed_value_pointer(this: *mut c_void, value: u64) {
@@ -396,6 +412,7 @@ fn trace_fence_get_completed_value_pointer(this: *mut c_void, value: u64) {
     );
 }
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn fence_get_completed_value_pointer(this: *mut c_void) -> *const u64 {
     // SAFETY: Caller passes a valid `ID3D12Fence` (or null).
     let Some(obj) = (unsafe { ID3D12Fence::from_raw(this) }) else {
@@ -419,6 +436,7 @@ unsafe extern "win64" fn fence_get_completed_value_pointer(this: *mut c_void) ->
     trace_fence_get_completed_value_pointer(this, synced);
     (&obj.state.mirror.completed.0 as *const AtomicU64).cast::<u64>()
 }
+}
 
 fn trace_fence_ext_slot(slot: u32, this: *mut c_void, arg1: usize, arg2: usize, arg3: usize) {
     if !crate::trace::d3d12_trace_enabled() {
@@ -439,6 +457,7 @@ fn trace_fence_ext_slot(slot: u32, this: *mut c_void, arg1: usize, arg2: usize, 
     );
 }
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn fence_xbox_ext_slot_13(
     this: *mut c_void,
     arg1: usize,
@@ -448,7 +467,9 @@ unsafe extern "win64" fn fence_xbox_ext_slot_13(
     trace_fence_ext_slot(13, this, arg1, arg2, arg3);
     E_NOTIMPL
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn fence_xbox_ext_slot_14(
     this: *mut c_void,
     arg1: usize,
@@ -458,7 +479,9 @@ unsafe extern "win64" fn fence_xbox_ext_slot_14(
     trace_fence_ext_slot(14, this, arg1, arg2, arg3);
     E_NOTIMPL
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn fence_xbox_ext_slot_15(
     this: *mut c_void,
     arg1: usize,
@@ -468,7 +491,9 @@ unsafe extern "win64" fn fence_xbox_ext_slot_15(
     trace_fence_ext_slot(15, this, arg1, arg2, arg3);
     E_NOTIMPL
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn stub_get_private_data(
     _this: *mut c_void,
     _guid: *const GUID,
@@ -477,7 +502,9 @@ unsafe extern "win64" fn stub_get_private_data(
 ) -> HRESULT {
     E_NOTIMPL
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn stub_set_private_data(
     _this: *mut c_void,
     _guid: *const GUID,
@@ -486,7 +513,9 @@ unsafe extern "win64" fn stub_set_private_data(
 ) -> HRESULT {
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn stub_set_private_data_interface(
     _this: *mut c_void,
     _guid: *const GUID,
@@ -494,11 +523,15 @@ unsafe extern "win64" fn stub_set_private_data_interface(
 ) -> HRESULT {
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn stub_set_name(_this: *mut c_void, _name: *const u16) -> HRESULT {
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn stub_get_device(
     _this: *mut c_void,
     _riid: *const GUID,
@@ -509,4 +542,5 @@ unsafe extern "win64" fn stub_get_device(
         unsafe { *ppv = std::ptr::null_mut() };
     }
     E_NOTIMPL
+}
 }

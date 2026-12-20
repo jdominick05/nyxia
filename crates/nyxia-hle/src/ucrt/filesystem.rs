@@ -175,6 +175,7 @@ fn resolve_virtual_path(current_cwd: &str, raw: &str) -> Option<String> {
     Some(stack.join("/"))
 }
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_putenv_s(varname: *const u8, value_string: *const u8) -> i32 {
     if varname.is_null() || value_string.is_null() {
         set_errno_val(EINVAL);
@@ -198,7 +199,9 @@ unsafe extern "win64" fn win64_putenv_s(varname: *const u8, value_string: *const
     });
     0
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_wgetcwd(buffer: *mut u16, maxlen: i32) -> *mut u16 {
     if maxlen < 0 {
         set_errno_val(EINVAL);
@@ -229,7 +232,9 @@ unsafe extern "win64" fn win64_wgetcwd(buffer: *mut u16, maxlen: i32) -> *mut u1
     unsafe { std::ptr::copy_nonoverlapping(wide.as_ptr(), buffer, wide.len()) };
     buffer
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_wchdir(dirname: *const u16) -> i32 {
     if dirname.is_null() {
         set_errno_val(EINVAL);
@@ -267,6 +272,7 @@ unsafe extern "win64" fn win64_wchdir(dirname: *const u16) -> i32 {
     with_process_fs(|s| s.cwd = next_cwd);
     0
 }
+}
 
 fn read_only_fs_errno(raw: &str, ro_err: i32) -> i32 {
     if let Some(ctx) = KernelContext::current() {
@@ -280,6 +286,7 @@ fn read_only_fs_errno(raw: &str, ro_err: i32) -> i32 {
     ro_err
 }
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_wremove(path: *const u16) -> i32 {
     if path.is_null() {
         set_errno_val(EINVAL);
@@ -294,7 +301,9 @@ unsafe extern "win64" fn win64_wremove(path: *const u16) -> i32 {
     set_errno_val(read_only_fs_errno(&raw, EROFS));
     -1
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_wrename(oldname: *const u16, newname: *const u16) -> i32 {
     if oldname.is_null() || newname.is_null() {
         set_errno_val(EINVAL);
@@ -311,7 +320,9 @@ unsafe extern "win64" fn win64_wrename(oldname: *const u16, newname: *const u16)
     set_errno_val(read_only_fs_errno(&old_s, EACCES));
     -1
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_wrmdir(dirname: *const u16) -> i32 {
     if dirname.is_null() {
         set_errno_val(EINVAL);
@@ -325,6 +336,7 @@ unsafe extern "win64" fn win64_wrmdir(dirname: *const u16) -> i32 {
     }
     set_errno_val(read_only_fs_errno(&raw, EROFS));
     -1
+}
 }
 
 /// Register virtual environment & filesystem tail exports on `ucrtbase`.

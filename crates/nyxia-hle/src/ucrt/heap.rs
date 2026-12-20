@@ -7,6 +7,7 @@ use crate::kernel::abi::{win64_crt_calloc, win64_crt_free, win64_crt_malloc};
 
 use super::{EINVAL, ENOMEM, runtime, set_errno_val};
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_aligned_offset_malloc(
     size: usize,
     alignment: usize,
@@ -50,12 +51,16 @@ unsafe extern "win64" fn win64_aligned_offset_malloc(
 
     user_addr as *mut c_void
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_aligned_malloc(size: usize, alignment: usize) -> *mut c_void {
     // SAFETY: delegates to `_aligned_offset_malloc` with zero offset.
     unsafe { win64_aligned_offset_malloc(size, alignment, 0) }
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_aligned_free(memblock: *mut c_void) {
     if memblock.is_null() {
         return;
@@ -66,19 +71,23 @@ unsafe extern "win64" fn win64_aligned_free(memblock: *mut c_void) {
     let raw = unsafe { ((memblock as usize - ptr_size) as *const usize).read_unaligned() };
     win64_crt_free(raw);
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_callnewh(size: usize) -> i32 {
     let handler = runtime::get_new_handler();
-    if handler == 0 {
+    if handler == 0 || !crate::error::may_invoke_guest_callback(handler) {
         return 0;
     }
     // SAFETY: caller registered a valid Win64 `_PNH` (`int (*)(size_t)`) via `_set_new_handler`.
-    let func: unsafe extern "win64" fn(usize) -> i32 = unsafe { std::mem::transmute(handler) };
+    let func: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(usize) -> i32)= unsafe { std::mem::transmute(handler) };
     // SAFETY: invoking registered Win64 new-handler callback.
     let _exec_scope = crate::tls_bridge::GuestTlsExecScope::enter();
     unsafe { func(size) }
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_calloc_base(num: usize, size: usize) -> usize {
     let ptr = win64_crt_calloc(num, size);
     if ptr == 0 && num != 0 && size != 0 {
@@ -86,9 +95,12 @@ unsafe extern "win64" fn win64_calloc_base(num: usize, size: usize) -> usize {
     }
     ptr
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_free_base(ptr: usize) {
     win64_crt_free(ptr);
+}
 }
 
 /// Register aligned and base heap UCRT exports on `ucrtbase`.

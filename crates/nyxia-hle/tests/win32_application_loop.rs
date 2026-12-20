@@ -1,6 +1,7 @@
 //! Integration test for the Microsoft `Win32Application` window & message loop
 //! lifecycle on `nyxia-hle`.
 
+use nyxia_hle::nyxia_guest_fn;
 use std::ffi::c_void;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -27,6 +28,7 @@ struct SampleState {
     paint_count: AtomicUsize,
 }
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn sample_wnd_proc(
     hwnd: isize,
     msg: u32,
@@ -54,6 +56,7 @@ unsafe extern "win64" fn sample_wnd_proc(
         }
         _ => win64_def_window_proc_w(hwnd, msg, wparam, lparam),
     }
+}
 }
 
 fn utf16z(s: &str) -> Vec<u16> {
@@ -203,6 +206,7 @@ fn win32_application_lifecycle_and_shell32_argv() {
     assert_eq!(win64_destroy_window(hwnd), 1);
 }
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn def_paint_wnd_proc(
     hwnd: isize,
     msg: u32,
@@ -225,6 +229,7 @@ unsafe extern "win64" fn def_paint_wnd_proc(
         }
         _ => win64_def_window_proc_w(hwnd, msg, wparam, lparam),
     }
+}
 }
 
 #[test]

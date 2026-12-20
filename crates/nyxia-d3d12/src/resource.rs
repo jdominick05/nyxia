@@ -473,45 +473,58 @@ pub struct ID3D12ResourceVtbl {
     /// `IUnknown` base.
     pub unknown: IUnknownVtbl,
     /// `ID3D12Object::GetPrivateData`.
-    pub get_private_data:
-        unsafe extern "win64" fn(*mut c_void, *const GUID, *mut u32, *mut c_void) -> HRESULT,
+    pub get_private_data: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, *const GUID, *mut u32, *mut c_void) -> HRESULT
+    ),
     /// `ID3D12Object::SetPrivateData`.
-    pub set_private_data:
-        unsafe extern "win64" fn(*mut c_void, *const GUID, u32, *const c_void) -> HRESULT,
+    pub set_private_data: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, *const GUID, u32, *const c_void) -> HRESULT
+    ),
     /// `ID3D12Object::SetPrivateDataInterface`.
-    pub set_private_data_interface:
-        unsafe extern "win64" fn(*mut c_void, *const GUID, *const c_void) -> HRESULT,
+    pub set_private_data_interface: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, *const GUID, *const c_void) -> HRESULT
+    ),
     /// `ID3D12Object::SetName`.
-    pub set_name: unsafe extern "win64" fn(*mut c_void, *const u16) -> HRESULT,
+    pub set_name: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, *const u16) -> HRESULT),
     /// `ID3D12DeviceChild::GetDevice`.
-    pub get_device: unsafe extern "win64" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
+    pub get_device: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT
+    ),
     /// `ID3D12Resource::Map`.
-    pub map:
-        unsafe extern "win64" fn(*mut c_void, u32, *const D3D12_RANGE, *mut *mut c_void) -> HRESULT,
+    pub map: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, u32, *const D3D12_RANGE, *mut *mut c_void) -> HRESULT
+    ),
     /// `ID3D12Resource::Unmap`.
-    pub unmap: unsafe extern "win64" fn(*mut c_void, u32, *const D3D12_RANGE),
+    pub unmap: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, u32, *const D3D12_RANGE)),
     /// `ID3D12Resource::GetDesc` (dual-convention sret).
     ///
     /// Accepts both `(this, result)` (MSVC member order) and `(result, this)` (guest sret-first
     /// order) on live resources, resolving roles by live-resource registry membership.
-    pub get_desc: unsafe extern "win64" fn(*mut c_void, *mut c_void) -> *mut D3D12_RESOURCE_DESC,
+    pub get_desc: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, *mut c_void) -> *mut D3D12_RESOURCE_DESC
+    ),
     /// `ID3D12Resource::GetGPUVirtualAddress`.
-    pub get_gpu_virtual_address: unsafe extern "win64" fn(*mut c_void) -> D3D12_GPU_VIRTUAL_ADDRESS,
+    pub get_gpu_virtual_address:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void) -> D3D12_GPU_VIRTUAL_ADDRESS),
     /// `ID3D12Resource::WriteToSubresource`.
-    pub write_to_subresource: unsafe extern "win64" fn(
-        *mut c_void,
-        u32,
-        *const c_void,
-        *const c_void,
-        u32,
-        u32,
-    ) -> HRESULT,
+    pub write_to_subresource: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            *mut c_void,
+            u32,
+            *const c_void,
+            *const c_void,
+            u32,
+            u32,
+        ) -> HRESULT
+    ),
     /// `ID3D12Resource::ReadFromSubresource`.
-    pub read_from_subresource:
-        unsafe extern "win64" fn(*mut c_void, *mut c_void, u32, u32, u32, *const c_void) -> HRESULT,
+    pub read_from_subresource: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, *mut c_void, u32, u32, u32, *const c_void) -> HRESULT
+    ),
     /// `ID3D12Resource::GetHeapProperties`.
-    pub get_heap_properties:
-        unsafe extern "win64" fn(*mut c_void, *mut D3D12_HEAP_PROPERTIES, *mut u32) -> HRESULT,
+    pub get_heap_properties: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, *mut D3D12_HEAP_PROPERTIES, *mut u32) -> HRESULT
+    ),
 }
 
 /// Inner state of `ID3D12Resource`.
@@ -796,6 +809,7 @@ fn new_resource_inner(
     ptr
 }
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn resource_map(
     this: *mut c_void,
     _subresource: u32,
@@ -808,7 +822,9 @@ unsafe extern "win64" fn resource_map(
     };
     obj.state.inner.map(pp_data)
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn resource_unmap(
     this: *mut c_void,
     _subresource: u32,
@@ -819,6 +835,7 @@ unsafe extern "win64" fn resource_unmap(
         return;
     };
     obj.state.inner.unmap();
+}
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -872,6 +889,7 @@ fn resolve_resource_sret(arg1: *mut c_void, arg2: *mut c_void) -> ResolvedResour
     }
 }
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn resource_get_desc(
     arg1: *mut c_void,
     arg2: *mut c_void,
@@ -894,7 +912,9 @@ unsafe extern "win64" fn resource_get_desc(
     unsafe { std::ptr::write(result, obj.state.inner.desc) };
     result
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn resource_get_gpu_virtual_address(
     this: *mut c_void,
 ) -> D3D12_GPU_VIRTUAL_ADDRESS {
@@ -904,7 +924,9 @@ unsafe extern "win64" fn resource_get_gpu_virtual_address(
     };
     obj.state.inner.gpu_address
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn resource_get_heap_properties(
     this: *mut c_void,
     heap_properties: *mut D3D12_HEAP_PROPERTIES,
@@ -927,7 +949,9 @@ unsafe extern "win64" fn resource_get_heap_properties(
     }
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn stub_get_private_data(
     _this: *mut c_void,
     _guid: *const GUID,
@@ -936,7 +960,9 @@ unsafe extern "win64" fn stub_get_private_data(
 ) -> HRESULT {
     E_NOTIMPL
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn stub_set_private_data(
     _this: *mut c_void,
     _guid: *const GUID,
@@ -945,7 +971,9 @@ unsafe extern "win64" fn stub_set_private_data(
 ) -> HRESULT {
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn stub_set_private_data_interface(
     _this: *mut c_void,
     _guid: *const GUID,
@@ -953,11 +981,15 @@ unsafe extern "win64" fn stub_set_private_data_interface(
 ) -> HRESULT {
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn stub_set_name(_this: *mut c_void, _name: *const u16) -> HRESULT {
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn stub_get_device(
     _this: *mut c_void,
     _riid: *const GUID,
@@ -969,7 +1001,9 @@ unsafe extern "win64" fn stub_get_device(
     }
     E_NOTIMPL
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn stub_write_to_subresource(
     _this: *mut c_void,
     _dst_subresource: u32,
@@ -980,7 +1014,9 @@ unsafe extern "win64" fn stub_write_to_subresource(
 ) -> HRESULT {
     E_NOTIMPL
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn stub_read_from_subresource(
     _this: *mut c_void,
     _dst_data: *mut c_void,
@@ -990,4 +1026,5 @@ unsafe extern "win64" fn stub_read_from_subresource(
     _src_box: *const c_void,
 ) -> HRESULT {
     E_NOTIMPL
+}
 }

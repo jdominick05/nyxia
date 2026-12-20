@@ -101,6 +101,7 @@ impl CodeEmitter {
 }
 
 /// Deterministic checksum matching the guest x86-64 loop over `payload[0..16]`.
+#[cfg(target_arch = "x86_64")]
 fn expected_checksum(payload: &[u8; 16]) -> u64 {
     let mut acc: u64 = 0;
     for &b in payload {
@@ -1186,10 +1187,13 @@ fn multi_module_szvd_dll_tls_threads_sync_heap_xinput_e2e() {
     }
 
     #[cfg(not(target_arch = "x86_64"))]
-    let _ = app_img;
+    {
+        let _ = (&ctx, &payload);
+    }
 }
 
 /// Build a tiny DLL that exports a single symbol and optionally imports another DLL.
+#[cfg(target_arch = "x86_64")]
 fn build_minimal_dll(
     dll_name: &str,
     export_name: &str,
@@ -1276,6 +1280,7 @@ fn build_minimal_dll(
     )
 }
 
+#[cfg(target_arch = "x86_64")]
 #[test]
 fn multi_module_cycle_detection_dedup_and_forwarders() {
     use nyxia_hle::kernel::abi;

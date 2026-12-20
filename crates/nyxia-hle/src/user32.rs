@@ -255,6 +255,7 @@ fn is_atom(ptr: *const u16) -> Option<u16> {
     }
 }
 
+nyxia_guest_fn! {
 /// Win64 ABI thunk for `user32.dll!RegisterClassExW`.
 ///
 /// # Safety
@@ -287,7 +288,9 @@ pub unsafe extern "win64" fn win64_register_class_ex_w(lpwcx: *const WNDCLASSEXW
         .insert(atom, cls);
     atom
 }
+}
 
+nyxia_guest_fn! {
 /// Win64 ABI thunk for `user32.dll!CreateWindowExW`.
 ///
 /// # Safety
@@ -349,7 +352,7 @@ pub unsafe extern "win64" fn win64_create_window_ex_w(
                 visible: false,
             },
         );
-    if wnd_proc != 0 {
+    if wnd_proc != 0 && crate::error::may_invoke_guest_callback(wnd_proc) {
         let create_struct = CREATESTRUCTW {
             lp_create_params: lp_param,
             h_instance,
@@ -364,7 +367,7 @@ pub unsafe extern "win64" fn win64_create_window_ex_w(
             lpsz_class: lp_class_name,
             dw_ex_style,
         };
-        type WndProcFn = unsafe extern "win64" fn(isize, u32, usize, isize) -> isize;
+        type WndProcFn = nyxia_guest_fn_ptr!(unsafe extern "win64" fn(isize, u32, usize, isize) -> isize);
         // SAFETY: `wnd_proc` was registered via `RegisterClassExW`.
         let proc: WndProcFn = unsafe { std::mem::transmute(wnd_proc) };
         let _exec_scope = crate::tls_bridge::GuestTlsExecScope::enter();
@@ -379,6 +382,7 @@ pub unsafe extern "win64" fn win64_create_window_ex_w(
         }
     }
     hwnd
+}
 }
 
 unsafe fn read_ansi_str(ptr: *const u8) -> Option<String> {
@@ -399,6 +403,7 @@ unsafe fn read_ansi_str(ptr: *const u8) -> Option<String> {
     Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
+nyxia_guest_fn! {
 /// Win64 ABI thunk for `user32.dll!RegisterClassExA`.
 ///
 /// # Safety
@@ -429,7 +434,9 @@ pub unsafe extern "win64" fn win64_register_class_ex_a(lpwcx: *const WNDCLASSEXA
         .insert(atom, cls);
     atom
 }
+}
 
+nyxia_guest_fn! {
 /// Win64 ABI thunk for `user32.dll!CreateWindowExA`.
 ///
 /// # Safety
@@ -492,7 +499,7 @@ pub unsafe extern "win64" fn win64_create_window_ex_a(
                 visible: false,
             },
         );
-    if wnd_proc != 0 {
+    if wnd_proc != 0 && crate::error::may_invoke_guest_callback(wnd_proc) {
         let create_struct = CREATESTRUCTW {
             lp_create_params: lp_param,
             h_instance,
@@ -507,7 +514,7 @@ pub unsafe extern "win64" fn win64_create_window_ex_a(
             lpsz_class: lp_class_name.cast::<u16>(),
             dw_ex_style,
         };
-        type WndProcFn = unsafe extern "win64" fn(isize, u32, usize, isize) -> isize;
+        type WndProcFn = nyxia_guest_fn_ptr!(unsafe extern "win64" fn(isize, u32, usize, isize) -> isize);
         // SAFETY: `wnd_proc` was registered via `RegisterClassExA`.
         let proc: WndProcFn = unsafe { std::mem::transmute(wnd_proc) };
         let _exec_scope = crate::tls_bridge::GuestTlsExecScope::enter();
@@ -523,7 +530,9 @@ pub unsafe extern "win64" fn win64_create_window_ex_a(
     }
     hwnd
 }
+}
 
+nyxia_guest_fn! {
 /// Win64 ABI thunk for `user32.dll!DestroyWindow`.
 pub extern "win64" fn win64_destroy_window(hwnd: isize) -> i32 {
     let Some(ctx) = KernelContext::current() else {
@@ -539,8 +548,8 @@ pub extern "win64" fn win64_destroy_window(hwnd: isize) -> i32 {
     let Some(wnd_proc) = wnd_proc else {
         return 0;
     };
-    if wnd_proc != 0 {
-        type WndProcFn = unsafe extern "win64" fn(isize, u32, usize, isize) -> isize;
+    if wnd_proc != 0 && crate::error::may_invoke_guest_callback(wnd_proc) {
+        type WndProcFn = nyxia_guest_fn_ptr!(unsafe extern "win64" fn(isize, u32, usize, isize) -> isize);
         // SAFETY: `wnd_proc` was registered via `RegisterClassExW`.
         let proc: WndProcFn = unsafe { std::mem::transmute(wnd_proc) };
         let _exec_scope = crate::tls_bridge::GuestTlsExecScope::enter();
@@ -553,7 +562,9 @@ pub extern "win64" fn win64_destroy_window(hwnd: isize) -> i32 {
         .remove(&hwnd);
     1
 }
+}
 
+nyxia_guest_fn! {
 /// Win64 ABI thunk for `user32.dll!ShowWindow`.
 pub extern "win64" fn win64_show_window(hwnd: isize, n_cmd_show: i32) -> i32 {
     let Some(ctx) = KernelContext::current() else {
@@ -574,7 +585,9 @@ pub extern "win64" fn win64_show_window(hwnd: isize, n_cmd_show: i32) -> i32 {
     }
     i32::from(was_visible)
 }
+}
 
+nyxia_guest_fn! {
 /// Win64 ABI thunk for `user32.dll!SetWindowLongPtrW` (and `SetWindowLongPtrA`).
 pub extern "win64" fn win64_set_window_long_ptr_w(
     hwnd: isize,
@@ -600,7 +613,9 @@ pub extern "win64" fn win64_set_window_long_ptr_w(
         0
     }
 }
+}
 
+nyxia_guest_fn! {
 /// Win64 ABI thunk for `user32.dll!GetWindowLongPtrW` (and `GetWindowLongPtrA`).
 pub extern "win64" fn win64_get_window_long_ptr_w(hwnd: isize, n_index: i32) -> isize {
     let Some(ctx) = KernelContext::current() else {
@@ -620,7 +635,9 @@ pub extern "win64" fn win64_get_window_long_ptr_w(hwnd: isize, n_index: i32) -> 
         0
     }
 }
+}
 
+nyxia_guest_fn! {
 /// Win64 ABI thunk for `user32.dll!SetWindowTextW`.
 ///
 /// # Safety
@@ -641,7 +658,9 @@ pub unsafe extern "win64" fn win64_set_window_text_w(hwnd: isize, lp_string: *co
     win.title = title;
     1
 }
+}
 
+nyxia_guest_fn! {
 /// Win64 ABI thunk for `user32.dll!ValidateRect`.
 pub extern "win64" fn win64_validate_rect(hwnd: isize, _lp_rect: *const RECT) -> i32 {
     let Some(ctx) = KernelContext::current() else {
@@ -664,7 +683,9 @@ pub extern "win64" fn win64_validate_rect(hwnd: isize, _lp_rect: *const RECT) ->
     win.needs_paint = false;
     1
 }
+}
 
+nyxia_guest_fn! {
 /// Win64 ABI thunk for `user32.dll!InvalidateRect`.
 pub extern "win64" fn win64_invalidate_rect(
     hwnd: isize,
@@ -691,7 +712,9 @@ pub extern "win64" fn win64_invalidate_rect(
     win.needs_paint = true;
     1
 }
+}
 
+nyxia_guest_fn! {
 /// Win64 ABI thunk for `user32.dll!UpdateWindow`.
 pub extern "win64" fn win64_update_window(hwnd: isize) -> i32 {
     let Some(ctx) = KernelContext::current() else {
@@ -703,6 +726,7 @@ pub extern "win64" fn win64_update_window(hwnd: isize) -> i32 {
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     i32::from(guard.contains_key(&hwnd))
+}
 }
 
 fn pop_matching_message(
@@ -767,6 +791,7 @@ fn pending_paint_msg(
     })
 }
 
+nyxia_guest_fn! {
 /// Win64 ABI thunk for `user32.dll!PeekMessageW`.
 ///
 /// # Safety
@@ -807,7 +832,9 @@ pub unsafe extern "win64" fn win64_peek_message_w(
         }
     }
 }
+}
 
+nyxia_guest_fn! {
 /// Win64 ABI thunk for `user32.dll!GetMessageW`.
 ///
 /// # Safety
@@ -860,12 +887,16 @@ pub unsafe extern "win64" fn win64_get_message_w(
         }
     }
 }
+}
 
+nyxia_guest_fn! {
 /// Win64 ABI thunk for `user32.dll!TranslateMessage`.
 pub extern "win64" fn win64_translate_message(_lp_msg: *const MSG) -> i32 {
     1
 }
+}
 
+nyxia_guest_fn! {
 /// Win64 ABI thunk for `user32.dll!DispatchMessageW`.
 ///
 /// # Safety
@@ -888,8 +919,8 @@ pub unsafe extern "win64" fn win64_dispatch_message_w(lp_msg: *const MSG) -> isi
         .get(&msg.hwnd)
         .map(|w| w.wnd_proc)
         .unwrap_or(0);
-    if wnd_proc != 0 {
-        type WndProcFn = unsafe extern "win64" fn(isize, u32, usize, isize) -> isize;
+    if wnd_proc != 0 && crate::error::may_invoke_guest_callback(wnd_proc) {
+        type WndProcFn = nyxia_guest_fn_ptr!(unsafe extern "win64" fn(isize, u32, usize, isize) -> isize);
         // SAFETY: `wnd_proc` was registered via `RegisterClassExW`.
         let proc: WndProcFn = unsafe { std::mem::transmute(wnd_proc) };
         let _exec_scope = crate::tls_bridge::GuestTlsExecScope::enter();
@@ -901,7 +932,9 @@ pub unsafe extern "win64" fn win64_dispatch_message_w(lp_msg: *const MSG) -> isi
         0
     }
 }
+}
 
+nyxia_guest_fn! {
 /// Win64 ABI thunk for `user32.dll!DefWindowProcW`.
 pub extern "win64" fn win64_def_window_proc_w(
     hwnd: isize,
@@ -916,7 +949,9 @@ pub extern "win64" fn win64_def_window_proc_w(
     }
     0
 }
+}
 
+nyxia_guest_fn! {
 /// Win64 ABI thunk for `user32.dll!GetClientRect`.
 ///
 /// # Safety
@@ -947,7 +982,9 @@ pub unsafe extern "win64" fn win64_get_client_rect(hwnd: isize, lp_rect: *mut RE
     }
     1
 }
+}
 
+nyxia_guest_fn! {
 /// Win64 ABI thunk for `user32.dll!AdjustWindowRect`.
 ///
 /// # Safety
@@ -975,7 +1012,9 @@ pub unsafe extern "win64" fn win64_adjust_window_rect(
     }
     1
 }
+}
 
+nyxia_guest_fn! {
 /// Win64 ABI thunk for `user32.dll!PostQuitMessage`.
 pub extern "win64" fn win64_post_quit_message(n_exit_code: i32) {
     if let Some(ctx) = KernelContext::current() {
@@ -992,6 +1031,7 @@ pub extern "win64" fn win64_post_quit_message(n_exit_code: i32) {
             pt: POINT::default(),
         });
     }
+}
 }
 
 /// Register virtual headless `user32.dll` exports on `registry`.

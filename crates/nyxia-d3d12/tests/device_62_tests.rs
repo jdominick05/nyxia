@@ -4,6 +4,7 @@
 //!
 //! All pointers, descriptors, GUIDs, shaders, and host values are synthetic; no live data is used.
 
+use nyxia_d3d12::nyxia_guest_fn_ptr;
 use std::ffi::c_void;
 use std::mem::{align_of, offset_of, size_of, transmute};
 use std::process::Command;
@@ -60,22 +61,29 @@ use nyxia_d3d12::{
 
 const FILL_CS_DXIL: &[u8] = include_bytes!("fixtures/fill_cs_6_0.dxil");
 
-type Slot62Fn = unsafe extern "win64" fn(*mut c_void, usize, usize, usize, usize, usize) -> HRESULT;
-type Slot62PublicFn = unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> HRESULT;
-type Slot11Fn = unsafe extern "win64" fn(
-    *mut c_void,
-    *const D3D12_COMPUTE_PIPELINE_STATE_DESC,
-    *const GUID,
-    *mut *mut c_void,
-) -> HRESULT;
-type Slot16Fn = unsafe extern "win64" fn(
-    *mut c_void,
-    u32,
-    *const c_void,
-    usize,
-    *const GUID,
-    *mut *mut c_void,
-) -> HRESULT;
+type Slot62Fn = nyxia_guest_fn_ptr!(
+    unsafe extern "win64" fn(*mut c_void, usize, usize, usize, usize, usize) -> HRESULT
+);
+type Slot62PublicFn =
+    nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> HRESULT);
+type Slot11Fn = nyxia_guest_fn_ptr!(
+    unsafe extern "win64" fn(
+        *mut c_void,
+        *const D3D12_COMPUTE_PIPELINE_STATE_DESC,
+        *const GUID,
+        *mut *mut c_void,
+    ) -> HRESULT
+);
+type Slot16Fn = nyxia_guest_fn_ptr!(
+    unsafe extern "win64" fn(
+        *mut c_void,
+        u32,
+        *const c_void,
+        usize,
+        *const GUID,
+        *mut *mut c_void,
+    ) -> HRESULT
+);
 
 macro_rules! slot_fn {
     ($dev:expr, $slot:expr, $ty:ty) => {{

@@ -225,6 +225,7 @@ fn eq_ascii_ci(slice: &[u16], ascii_lower: &[u8]) -> bool {
             .all(|(&c, &b)| c <= 0x7F && (c as u8).to_ascii_lowercase() == b)
 }
 
+nyxia_guest_fn! {
 /// `WinHttpOpen(pszAgentW, dwAccessType, pszProxyW, pszProxyBypassW, dwFlags)`.
 pub unsafe extern "win64" fn win64_winhttp_open(
     _psz_agent_w: *const u16,
@@ -240,7 +241,9 @@ pub unsafe extern "win64" fn win64_winhttp_open(
     }
     h
 }
+}
 
+nyxia_guest_fn! {
 /// `WinHttpConnect(hSession, pswzServerName, nServerPort, dwReserved)`.
 pub unsafe extern "win64" fn win64_winhttp_connect(
     h_session: usize,
@@ -266,7 +269,9 @@ pub unsafe extern "win64" fn win64_winhttp_connect(
     set_last_error(ERROR_SUCCESS);
     h
 }
+}
 
+nyxia_guest_fn! {
 /// `WinHttpOpenRequest(hConnect, pwszVerb, pwszObjectName, pwszVersion, pwszReferrer, ppwszAcceptTypes, dwFlags)`.
 pub unsafe extern "win64" fn win64_winhttp_open_request(
     h_connect: usize,
@@ -291,7 +296,9 @@ pub unsafe extern "win64" fn win64_winhttp_open_request(
     set_last_error(ERROR_SUCCESS);
     h
 }
+}
 
+nyxia_guest_fn! {
 /// `WinHttpAddRequestHeaders(hRequest, lpszHeaders, dwHeadersLength, dwModifiers)`.
 pub unsafe extern "win64" fn win64_winhttp_add_request_headers(
     h_request: usize,
@@ -316,7 +323,9 @@ pub unsafe extern "win64" fn win64_winhttp_add_request_headers(
     set_last_error(ERROR_SUCCESS);
     1
 }
+}
 
+nyxia_guest_fn! {
 /// `WinHttpSetTimeouts(hInternet, nResolveTimeout, nConnectTimeout, nSendTimeout, nReceiveTimeout)`.
 pub unsafe extern "win64" fn win64_winhttp_set_timeouts(
     h_internet: usize,
@@ -339,7 +348,9 @@ pub unsafe extern "win64" fn win64_winhttp_set_timeouts(
     set_last_error(ERROR_SUCCESS);
     1
 }
+}
 
+nyxia_guest_fn! {
 /// `WinHttpSetOption(hInternet, dwOption, lpBuffer, dwBufferLength)`.
 pub unsafe extern "win64" fn win64_winhttp_set_option(
     h_internet: usize,
@@ -354,7 +365,9 @@ pub unsafe extern "win64" fn win64_winhttp_set_option(
     set_last_error(ERROR_SUCCESS);
     1
 }
+}
 
+nyxia_guest_fn! {
 /// `WinHttpQueryOption(hInternet, dwOption, lpBuffer, lpdwBufferLength)`.
 ///
 /// # Safety
@@ -423,7 +436,9 @@ pub unsafe extern "win64" fn win64_winhttp_query_option(
     set_last_error(ERROR_SUCCESS);
     1
 }
+}
 
+nyxia_guest_fn! {
 /// `WinHttpSetStatusCallback(hInternet, lpfnInternetCallback, dwNotificationFlags, dwReserved)`.
 pub unsafe extern "win64" fn win64_winhttp_set_status_callback(
     h_internet: usize,
@@ -441,7 +456,9 @@ pub unsafe extern "win64" fn win64_winhttp_set_status_callback(
     set_last_error(ERROR_SUCCESS);
     prev
 }
+}
 
+nyxia_guest_fn! {
 /// `WinHttpCloseHandle(hInternet)`.
 pub unsafe extern "win64" fn win64_winhttp_close_handle(h_internet: usize) -> i32 {
     let mut table = HANDLES.lock().unwrap_or_else(|e| e.into_inner());
@@ -453,7 +470,9 @@ pub unsafe extern "win64" fn win64_winhttp_close_handle(h_internet: usize) -> i3
         0
     }
 }
+}
 
+nyxia_guest_fn! {
 /// `WinHttpCrackUrl(pwszUrl, dwUrlLength, dwFlags, lpUrlComponents)`.
 pub unsafe extern "win64" fn win64_winhttp_crack_url(
     pwsz_url: *const u16,
@@ -635,6 +654,7 @@ pub unsafe extern "win64" fn win64_winhttp_crack_url(
     set_last_error(ERROR_SUCCESS);
     1
 }
+}
 
 // --- Offline-safe WinHTTP network operations (honest failure) ---------------
 
@@ -647,6 +667,7 @@ fn offline_fail(h_request: usize) -> i32 {
     0
 }
 
+nyxia_guest_fn! {
 /// `WinHttpSendRequest(...)` — offline-safe `FALSE` + `ERROR_WINHTTP_CANNOT_CONNECT`.
 pub unsafe extern "win64" fn win64_winhttp_send_request(
     h_request: usize,
@@ -659,7 +680,9 @@ pub unsafe extern "win64" fn win64_winhttp_send_request(
 ) -> i32 {
     offline_fail(h_request)
 }
+}
 
+nyxia_guest_fn! {
 /// `WinHttpReceiveResponse(hRequest, lpReserved)` — offline-safe `FALSE`.
 pub unsafe extern "win64" fn win64_winhttp_receive_response(
     h_request: usize,
@@ -667,7 +690,9 @@ pub unsafe extern "win64" fn win64_winhttp_receive_response(
 ) -> i32 {
     offline_fail(h_request)
 }
+}
 
+nyxia_guest_fn! {
 /// `WinHttpQueryHeaders(...)` — offline-safe `FALSE`.
 pub unsafe extern "win64" fn win64_winhttp_query_headers(
     h_request: usize,
@@ -679,7 +704,9 @@ pub unsafe extern "win64" fn win64_winhttp_query_headers(
 ) -> i32 {
     offline_fail(h_request)
 }
+}
 
+nyxia_guest_fn! {
 /// `WinHttpQueryDataAvailable(hRequest, lpdwNumberOfBytesAvailable)` — offline-safe `FALSE`.
 pub unsafe extern "win64" fn win64_winhttp_query_data_available(
     h_request: usize,
@@ -690,7 +717,9 @@ pub unsafe extern "win64" fn win64_winhttp_query_data_available(
     }
     offline_fail(h_request)
 }
+}
 
+nyxia_guest_fn! {
 /// `WinHttpReadData(hRequest, lpBuffer, dwNumberOfBytesToRead, lpdwNumberOfBytesRead)` — offline-safe `FALSE`.
 pub unsafe extern "win64" fn win64_winhttp_read_data(
     h_request: usize,
@@ -703,7 +732,9 @@ pub unsafe extern "win64" fn win64_winhttp_read_data(
     }
     offline_fail(h_request)
 }
+}
 
+nyxia_guest_fn! {
 /// `WinHttpWriteData(hRequest, lpBuffer, dwNumberOfBytesToWrite, lpdwNumberOfBytesWritten)` — offline-safe `FALSE`.
 pub unsafe extern "win64" fn win64_winhttp_write_data(
     h_request: usize,
@@ -715,6 +746,7 @@ pub unsafe extern "win64" fn win64_winhttp_write_data(
         unsafe { *lpdw_number_of_bytes_written = 0 };
     }
     offline_fail(h_request)
+}
 }
 
 /// Register all `winhttp.dll` exports.

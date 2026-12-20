@@ -598,28 +598,36 @@ pub struct ID3D12DescriptorHeapVtbl {
     /// `IUnknown` base.
     pub unknown: IUnknownVtbl,
     /// `ID3D12Object::GetPrivateData`.
-    pub get_private_data:
-        unsafe extern "win64" fn(*mut c_void, *const GUID, *mut u32, *mut c_void) -> HRESULT,
+    pub get_private_data: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, *const GUID, *mut u32, *mut c_void) -> HRESULT
+    ),
     /// `ID3D12Object::SetPrivateData`.
-    pub set_private_data:
-        unsafe extern "win64" fn(*mut c_void, *const GUID, u32, *const c_void) -> HRESULT,
+    pub set_private_data: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, *const GUID, u32, *const c_void) -> HRESULT
+    ),
     /// `ID3D12Object::SetPrivateDataInterface`.
-    pub set_private_data_interface:
-        unsafe extern "win64" fn(*mut c_void, *const GUID, *const c_void) -> HRESULT,
+    pub set_private_data_interface: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, *const GUID, *const c_void) -> HRESULT
+    ),
     /// `ID3D12Object::SetName`.
-    pub set_name: unsafe extern "win64" fn(*mut c_void, *const u16) -> HRESULT,
+    pub set_name: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, *const u16) -> HRESULT),
     /// `ID3D12DeviceChild::GetDevice`.
-    pub get_device: unsafe extern "win64" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
+    pub get_device: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT
+    ),
     /// `ID3D12DescriptorHeap::GetDesc` (dual-convention sret).
     ///
     /// Accepts both `(this, result)` (MSVC member order) and `(result, this)` (guest sret-first
     /// order) on live descriptor heaps, resolving roles by live-heap registry membership.
-    pub get_desc:
-        unsafe extern "win64" fn(*mut c_void, *mut c_void) -> *mut D3D12_DESCRIPTOR_HEAP_DESC,
+    pub get_desc: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, *mut c_void) -> *mut D3D12_DESCRIPTOR_HEAP_DESC
+    ),
     /// `ID3D12DescriptorHeap::GetCPUDescriptorHandleForHeapStart`.
-    pub get_cpu_handle: unsafe extern "win64" fn(*mut c_void) -> D3D12_CPU_DESCRIPTOR_HANDLE,
+    pub get_cpu_handle:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void) -> D3D12_CPU_DESCRIPTOR_HANDLE),
     /// `ID3D12DescriptorHeap::GetGPUDescriptorHandleForHeapStart`.
-    pub get_gpu_handle: unsafe extern "win64" fn(*mut c_void) -> D3D12_GPU_DESCRIPTOR_HANDLE,
+    pub get_gpu_handle:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void) -> D3D12_GPU_DESCRIPTOR_HANDLE),
 }
 
 /// Inner state of `ID3D12DescriptorHeap`.
@@ -748,6 +756,7 @@ static HEAP_VTBL: ID3D12DescriptorHeapVtbl = ID3D12DescriptorHeapVtbl {
     get_gpu_handle: heap_get_gpu_handle,
 };
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn heap_query_interface(
     this: *mut c_void,
     riid: *const GUID,
@@ -769,7 +778,9 @@ unsafe extern "win64" fn heap_query_interface(
         ComObject::<ID3D12DescriptorHeapVtbl, DescriptorHeapState>::query_interface(this, riid, ppv)
     }
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn heap_add_ref(this: *mut c_void) -> u32 {
     if !is_live_heap(this) {
         return 0;
@@ -777,13 +788,16 @@ unsafe extern "win64" fn heap_add_ref(this: *mut c_void) -> u32 {
     // SAFETY: `this` was confirmed live in the process-wide heap registry.
     unsafe { ComObject::<ID3D12DescriptorHeapVtbl, DescriptorHeapState>::add_ref(this) }
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn heap_release(this: *mut c_void) -> u32 {
     if !is_live_heap(this) {
         return 0;
     }
     // SAFETY: `this` was confirmed live in the process-wide heap registry.
     unsafe { ComObject::<ID3D12DescriptorHeapVtbl, DescriptorHeapState>::release(this) }
+}
 }
 
 /// Create a new `ID3D12DescriptorHeap` COM object from prepared backing storage.
@@ -888,6 +902,7 @@ fn resolve_descriptor_heap_sret(
     }
 }
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn heap_get_desc(
     arg1: *mut c_void,
     arg2: *mut c_void,
@@ -912,7 +927,9 @@ unsafe extern "win64" fn heap_get_desc(
     crate::trace::trace_heap_get_desc(call.this, Some(desc));
     result
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn heap_get_cpu_handle(this: *mut c_void) -> D3D12_CPU_DESCRIPTOR_HANDLE {
     let Some((_heap_id, entry)) = lookup_live_heap(this) else {
         crate::trace::trace_heap_get_cpu_handle(this, None, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: 0 });
@@ -924,7 +941,9 @@ unsafe extern "win64" fn heap_get_cpu_handle(this: *mut c_void) -> D3D12_CPU_DES
     crate::trace::trace_heap_get_cpu_handle(this, Some(entry.desc), handle);
     handle
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn heap_get_gpu_handle(this: *mut c_void) -> D3D12_GPU_DESCRIPTOR_HANDLE {
     let Some((heap_id, entry)) = lookup_live_heap(this) else {
         crate::trace::trace_heap_get_gpu_handle(this, None, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: 0 });
@@ -942,7 +961,9 @@ unsafe extern "win64" fn heap_get_gpu_handle(this: *mut c_void) -> D3D12_GPU_DES
     crate::trace::trace_heap_get_gpu_handle(this, Some(desc), handle);
     handle
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn stub_get_private_data(
     _this: *mut c_void,
     _guid: *const GUID,
@@ -951,7 +972,9 @@ unsafe extern "win64" fn stub_get_private_data(
 ) -> HRESULT {
     E_NOTIMPL
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn stub_set_private_data(
     _this: *mut c_void,
     _guid: *const GUID,
@@ -960,7 +983,9 @@ unsafe extern "win64" fn stub_set_private_data(
 ) -> HRESULT {
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn stub_set_private_data_interface(
     _this: *mut c_void,
     _guid: *const GUID,
@@ -968,11 +993,15 @@ unsafe extern "win64" fn stub_set_private_data_interface(
 ) -> HRESULT {
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn stub_set_name(_this: *mut c_void, _name: *const u16) -> HRESULT {
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn stub_get_device(
     _this: *mut c_void,
     _riid: *const GUID,
@@ -983,6 +1012,7 @@ unsafe extern "win64" fn stub_get_device(
         unsafe { *ppv = std::ptr::null_mut() };
     }
     E_NOTIMPL
+}
 }
 
 /// Process-wide registry of live `ID3D12Heap` COM object pointers.
@@ -1035,23 +1065,30 @@ pub struct ID3D12HeapVtbl {
     /// `IUnknown` base.
     pub unknown: IUnknownVtbl,
     /// `ID3D12Object::GetPrivateData`.
-    pub get_private_data:
-        unsafe extern "win64" fn(*mut c_void, *const GUID, *mut u32, *mut c_void) -> HRESULT,
+    pub get_private_data: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, *const GUID, *mut u32, *mut c_void) -> HRESULT
+    ),
     /// `ID3D12Object::SetPrivateData`.
-    pub set_private_data:
-        unsafe extern "win64" fn(*mut c_void, *const GUID, u32, *const c_void) -> HRESULT,
+    pub set_private_data: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, *const GUID, u32, *const c_void) -> HRESULT
+    ),
     /// `ID3D12Object::SetPrivateDataInterface`.
-    pub set_private_data_interface:
-        unsafe extern "win64" fn(*mut c_void, *const GUID, *const c_void) -> HRESULT,
+    pub set_private_data_interface: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, *const GUID, *const c_void) -> HRESULT
+    ),
     /// `ID3D12Object::SetName`.
-    pub set_name: unsafe extern "win64" fn(*mut c_void, *const u16) -> HRESULT,
+    pub set_name: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, *const u16) -> HRESULT),
     /// `ID3D12DeviceChild::GetDevice`.
-    pub get_device: unsafe extern "win64" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
+    pub get_device: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT
+    ),
     /// `ID3D12Heap::GetDesc` (dual-convention sret).
     ///
     /// Accepts both `(this, result)` (MSVC member order) and `(result, this)` (guest sret-first
     /// order) on live heaps, resolving roles by live-heap registry membership.
-    pub get_desc: unsafe extern "win64" fn(*mut c_void, *mut c_void) -> *mut D3D12_HEAP_DESC,
+    pub get_desc: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, *mut c_void) -> *mut D3D12_HEAP_DESC
+    ),
 }
 
 /// Inner state of `ID3D12Heap`.
@@ -1176,6 +1213,7 @@ fn resolve_memory_heap_sret(arg1: *mut c_void, arg2: *mut c_void) -> ResolvedMem
     }
 }
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn memory_heap_get_desc(
     arg1: *mut c_void,
     arg2: *mut c_void,
@@ -1197,6 +1235,7 @@ unsafe extern "win64" fn memory_heap_get_desc(
     // pointer; the caller provides writable storage for one descriptor.
     unsafe { std::ptr::write(result, obj.state.desc) };
     result
+}
 }
 
 #[cfg(test)]

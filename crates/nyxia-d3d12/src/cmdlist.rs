@@ -171,7 +171,7 @@ pub const XBOX_CMDLIST_TAIL_SLOT_COUNT: usize = 194;
 /// container passes `this` and three register words; the real handlers decode only the consumed
 /// register positions proven by live observation and never dereference raw argument words.
 pub type XboxGraphicsCommandListExtensionFn =
-    unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> i32;
+    nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> i32);
 
 /// `ID3D12GraphicsCommandList` Win64 COM vtable.
 ///
@@ -188,222 +188,273 @@ pub struct ID3D12GraphicsCommandListVtbl {
     /// `IUnknown` base (slots `0..=2`).
     pub unknown: IUnknownVtbl,
     /// `ID3D12Object::GetPrivateData` (public slot 3).
-    pub get_private_data:
-        unsafe extern "win64" fn(*mut c_void, *const GUID, *mut u32, *mut c_void) -> HRESULT,
+    pub get_private_data: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, *const GUID, *mut u32, *mut c_void) -> HRESULT
+    ),
     /// `ID3D12Object::SetPrivateData` (public slot 4).
-    pub set_private_data:
-        unsafe extern "win64" fn(*mut c_void, *const GUID, u32, *const c_void) -> HRESULT,
+    pub set_private_data: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, *const GUID, u32, *const c_void) -> HRESULT
+    ),
     /// `ID3D12Object::SetPrivateDataInterface` (public slot 5).
-    pub set_private_data_interface:
-        unsafe extern "win64" fn(*mut c_void, *const GUID, *const c_void) -> HRESULT,
+    pub set_private_data_interface: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, *const GUID, *const c_void) -> HRESULT
+    ),
     /// `ID3D12Object::SetName` (public slot 6).
-    pub set_name: unsafe extern "win64" fn(*mut c_void, *const u16) -> HRESULT,
+    pub set_name: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, *const u16) -> HRESULT),
     /// `ID3D12DeviceChild::GetDevice` (public slot 7).
-    pub get_device: unsafe extern "win64" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
+    pub get_device: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT
+    ),
     /// `ID3D12CommandList::GetType` (public slot 8).
-    pub get_type: unsafe extern "win64" fn(*mut c_void) -> D3D12_COMMAND_LIST_TYPE,
+    pub get_type:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void) -> D3D12_COMMAND_LIST_TYPE),
     /// `ID3D12GraphicsCommandList::Close` (public slot 9).
-    pub close: unsafe extern "win64" fn(*mut c_void) -> HRESULT,
+    pub close: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void) -> HRESULT),
     /// `ID3D12GraphicsCommandList::Reset` (public slot 10).
-    pub reset: unsafe extern "win64" fn(*mut c_void, *mut c_void, *mut c_void) -> HRESULT,
+    pub reset: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, *mut c_void, *mut c_void) -> HRESULT
+    ),
     /// `ID3D12GraphicsCommandList::ClearState` (public slot 11).
-    pub clear_state: unsafe extern "win64" fn(*mut c_void, *mut c_void),
+    pub clear_state: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, *mut c_void)),
     /// `ID3D12GraphicsCommandList::DrawInstanced` (public slot 12).
-    pub draw_instanced: unsafe extern "win64" fn(*mut c_void, u32, u32, u32, u32),
+    pub draw_instanced:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, u32, u32, u32, u32)),
     /// `ID3D12GraphicsCommandList::DrawIndexedInstanced` (public slot 13).
-    pub draw_indexed_instanced: unsafe extern "win64" fn(*mut c_void, u32, u32, u32, i32, u32),
+    pub draw_indexed_instanced:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, u32, u32, u32, i32, u32)),
     /// `ID3D12GraphicsCommandList::Dispatch` (public slot 14).
-    pub dispatch: unsafe extern "win64" fn(*mut c_void, u32, u32, u32),
+    pub dispatch: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, u32, u32, u32)),
     /// `ID3D12GraphicsCommandList::CopyBufferRegion` (public slot 15).
-    pub copy_buffer_region:
-        unsafe extern "win64" fn(*mut c_void, *mut c_void, u64, *mut c_void, u64, u64),
+    pub copy_buffer_region: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, *mut c_void, u64, *mut c_void, u64, u64)
+    ),
     /// `ID3D12GraphicsCommandList::CopyTextureRegion` (public slot 16).
-    pub copy_texture_region: unsafe extern "win64" fn(
-        *mut c_void,
-        *const D3D12_TEXTURE_COPY_LOCATION,
-        u32,
-        u32,
-        u32,
-        *const D3D12_TEXTURE_COPY_LOCATION,
-        *const D3D12_BOX,
+    pub copy_texture_region: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            *mut c_void,
+            *const D3D12_TEXTURE_COPY_LOCATION,
+            u32,
+            u32,
+            u32,
+            *const D3D12_TEXTURE_COPY_LOCATION,
+            *const D3D12_BOX,
+        )
     ),
     /// `ID3D12GraphicsCommandList::CopyResource` (public slot 17).
-    pub copy_resource: unsafe extern "win64" fn(*mut c_void, *mut c_void, *mut c_void),
+    pub copy_resource:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, *mut c_void, *mut c_void)),
     /// `ID3D12GraphicsCommandList::CopyTiles` (public slot 18).
     ///
     /// Exact C signature: `void (ID3D12Resource*, const D3D12_TILED_RESOURCE_COORDINATE*,
     /// const D3D12_TILE_REGION_SIZE*, ID3D12Resource*, UINT64, D3D12_TILE_COPY_FLAGS)`.
-    pub copy_tiles: unsafe extern "win64" fn(
-        *mut c_void,
-        *mut c_void,
-        *const c_void,
-        *const c_void,
-        *mut c_void,
-        u64,
-        u32,
+    pub copy_tiles: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            *mut c_void,
+            *mut c_void,
+            *const c_void,
+            *const c_void,
+            *mut c_void,
+            u64,
+            u32,
+        )
     ),
     /// `ID3D12GraphicsCommandList::ResolveSubresource` (public slot 19).
     ///
     /// Exact C signature: `void (ID3D12Resource*, UINT, ID3D12Resource*, UINT, DXGI_FORMAT)`.
-    pub resolve_subresource:
-        unsafe extern "win64" fn(*mut c_void, *mut c_void, u32, *mut c_void, u32, DXGI_FORMAT),
+    pub resolve_subresource: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, *mut c_void, u32, *mut c_void, u32, DXGI_FORMAT)
+    ),
     /// `ID3D12GraphicsCommandList::IASetPrimitiveTopology` (public slot 20).
-    pub ia_set_primitive_topology: unsafe extern "win64" fn(*mut c_void, D3D_PRIMITIVE_TOPOLOGY),
+    pub ia_set_primitive_topology:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, D3D_PRIMITIVE_TOPOLOGY)),
     /// `ID3D12GraphicsCommandList::RSSetViewports` (public slot 21).
-    pub rs_set_viewports: unsafe extern "win64" fn(*mut c_void, u32, *const D3D12_VIEWPORT),
+    pub rs_set_viewports:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, u32, *const D3D12_VIEWPORT)),
     /// `ID3D12GraphicsCommandList::RSSetScissorRects` (public slot 22).
-    pub rs_set_scissor_rects: unsafe extern "win64" fn(*mut c_void, u32, *const D3D12_RECT),
+    pub rs_set_scissor_rects:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, u32, *const D3D12_RECT)),
     /// `ID3D12GraphicsCommandList::OMSetBlendFactor` (public slot 23).
-    pub om_set_blend_factor: unsafe extern "win64" fn(*mut c_void, *const [f32; 4]),
+    pub om_set_blend_factor:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, *const [f32; 4])),
     /// `ID3D12GraphicsCommandList::OMSetStencilRef` (public slot 24).
-    pub om_set_stencil_ref: unsafe extern "win64" fn(*mut c_void, u32),
+    pub om_set_stencil_ref: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, u32)),
     /// `ID3D12GraphicsCommandList::SetPipelineState` (public slot 25).
-    pub set_pipeline_state: unsafe extern "win64" fn(*mut c_void, *mut c_void),
+    pub set_pipeline_state: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, *mut c_void)),
     /// `ID3D12GraphicsCommandList::ResourceBarrier` (public slot 26).
-    pub resource_barrier: unsafe extern "win64" fn(*mut c_void, u32, *const D3D12_RESOURCE_BARRIER),
+    pub resource_barrier: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, u32, *const D3D12_RESOURCE_BARRIER)
+    ),
     /// `ID3D12GraphicsCommandList::ExecuteBundle` (public slot 27).
     ///
     /// Exact C signature: `void (ID3D12GraphicsCommandList*)`.
-    pub execute_bundle: unsafe extern "win64" fn(*mut c_void, *mut c_void),
+    pub execute_bundle: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, *mut c_void)),
     /// `ID3D12GraphicsCommandList::SetDescriptorHeaps` (public slot 28).
-    pub set_descriptor_heaps: unsafe extern "win64" fn(*mut c_void, u32, *const *mut c_void),
+    pub set_descriptor_heaps:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, u32, *const *mut c_void)),
     /// `ID3D12GraphicsCommandList::SetComputeRootSignature` (public slot 29).
-    pub set_compute_root_signature: unsafe extern "win64" fn(*mut c_void, *mut c_void),
+    pub set_compute_root_signature:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, *mut c_void)),
     /// `ID3D12GraphicsCommandList::SetGraphicsRootSignature` (public slot 30).
-    pub set_graphics_root_signature: unsafe extern "win64" fn(*mut c_void, *mut c_void),
+    pub set_graphics_root_signature:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, *mut c_void)),
     /// `ID3D12GraphicsCommandList::SetComputeRootDescriptorTable` (public slot 31).
-    pub set_compute_root_descriptor_table:
-        unsafe extern "win64" fn(*mut c_void, u32, D3D12_GPU_DESCRIPTOR_HANDLE),
+    pub set_compute_root_descriptor_table: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, u32, D3D12_GPU_DESCRIPTOR_HANDLE)
+    ),
     /// `ID3D12GraphicsCommandList::SetGraphicsRootDescriptorTable` (public slot 32).
-    pub set_graphics_root_descriptor_table:
-        unsafe extern "win64" fn(*mut c_void, u32, D3D12_GPU_DESCRIPTOR_HANDLE),
+    pub set_graphics_root_descriptor_table: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, u32, D3D12_GPU_DESCRIPTOR_HANDLE)
+    ),
     /// `ID3D12GraphicsCommandList::SetComputeRoot32BitConstant` (public slot 33).
-    pub set_compute_root_32bit_constant: unsafe extern "win64" fn(*mut c_void, u32, u32, u32),
+    pub set_compute_root_32bit_constant:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, u32, u32, u32)),
     /// `ID3D12GraphicsCommandList::SetGraphicsRoot32BitConstant` (public slot 34).
-    pub set_graphics_root_32bit_constant: unsafe extern "win64" fn(*mut c_void, u32, u32, u32),
+    pub set_graphics_root_32bit_constant:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, u32, u32, u32)),
     /// `ID3D12GraphicsCommandList::SetComputeRoot32BitConstants` (public slot 35).
     pub set_compute_root_32bit_constants:
-        unsafe extern "win64" fn(*mut c_void, u32, u32, *const c_void, u32),
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, u32, u32, *const c_void, u32)),
     /// `ID3D12GraphicsCommandList::SetGraphicsRoot32BitConstants` (public slot 36).
     pub set_graphics_root_32bit_constants:
-        unsafe extern "win64" fn(*mut c_void, u32, u32, *const c_void, u32),
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, u32, u32, *const c_void, u32)),
     /// `ID3D12GraphicsCommandList::SetComputeRootConstantBufferView` (public slot 37).
     pub set_compute_root_constant_buffer_view:
-        unsafe extern "win64" fn(*mut c_void, u32, D3D12_GPU_VIRTUAL_ADDRESS),
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, u32, D3D12_GPU_VIRTUAL_ADDRESS)),
     /// `ID3D12GraphicsCommandList::SetGraphicsRootConstantBufferView` (public slot 38).
     pub set_graphics_root_constant_buffer_view:
-        unsafe extern "win64" fn(*mut c_void, u32, D3D12_GPU_VIRTUAL_ADDRESS),
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, u32, D3D12_GPU_VIRTUAL_ADDRESS)),
     /// `ID3D12GraphicsCommandList::SetComputeRootShaderResourceView` (public slot 39).
     pub set_compute_root_shader_resource_view:
-        unsafe extern "win64" fn(*mut c_void, u32, D3D12_GPU_VIRTUAL_ADDRESS),
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, u32, D3D12_GPU_VIRTUAL_ADDRESS)),
     /// `ID3D12GraphicsCommandList::SetGraphicsRootShaderResourceView` (public slot 40).
     pub set_graphics_root_shader_resource_view:
-        unsafe extern "win64" fn(*mut c_void, u32, D3D12_GPU_VIRTUAL_ADDRESS),
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, u32, D3D12_GPU_VIRTUAL_ADDRESS)),
     /// `ID3D12GraphicsCommandList::SetComputeRootUnorderedAccessView` (public slot 41).
     pub set_compute_root_unordered_access_view:
-        unsafe extern "win64" fn(*mut c_void, u32, D3D12_GPU_VIRTUAL_ADDRESS),
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, u32, D3D12_GPU_VIRTUAL_ADDRESS)),
     /// `ID3D12GraphicsCommandList::SetGraphicsRootUnorderedAccessView` (public slot 42).
     pub set_graphics_root_unordered_access_view:
-        unsafe extern "win64" fn(*mut c_void, u32, D3D12_GPU_VIRTUAL_ADDRESS),
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, u32, D3D12_GPU_VIRTUAL_ADDRESS)),
     /// `ID3D12GraphicsCommandList::IASetIndexBuffer` (public slot 43).
-    pub ia_set_index_buffer: unsafe extern "win64" fn(*mut c_void, *const D3D12_INDEX_BUFFER_VIEW),
+    pub ia_set_index_buffer:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, *const D3D12_INDEX_BUFFER_VIEW)),
     /// `ID3D12GraphicsCommandList::IASetVertexBuffers` (public slot 44).
-    pub ia_set_vertex_buffers:
-        unsafe extern "win64" fn(*mut c_void, u32, u32, *const D3D12_VERTEX_BUFFER_VIEW),
+    pub ia_set_vertex_buffers: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, u32, u32, *const D3D12_VERTEX_BUFFER_VIEW)
+    ),
     /// `ID3D12GraphicsCommandList::SOSetTargets` (public slot 45).
     ///
     /// Exact C signature: `void (UINT, UINT, const D3D12_STREAM_OUTPUT_BUFFER_VIEW*)`.
-    pub so_set_targets: unsafe extern "win64" fn(*mut c_void, u32, u32, *const c_void),
+    pub so_set_targets:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, u32, u32, *const c_void)),
     /// `ID3D12GraphicsCommandList::OMSetRenderTargets` (public slot 46).
-    pub om_set_render_targets: unsafe extern "win64" fn(
-        *mut c_void,
-        u32,
-        *const D3D12_CPU_DESCRIPTOR_HANDLE,
-        i32,
-        *const D3D12_CPU_DESCRIPTOR_HANDLE,
+    pub om_set_render_targets: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            *mut c_void,
+            u32,
+            *const D3D12_CPU_DESCRIPTOR_HANDLE,
+            i32,
+            *const D3D12_CPU_DESCRIPTOR_HANDLE,
+        )
     ),
     /// `ID3D12GraphicsCommandList::ClearDepthStencilView` (public slot 47).
-    pub clear_depth_stencil_view: unsafe extern "win64" fn(
-        *mut c_void,
-        D3D12_CPU_DESCRIPTOR_HANDLE,
-        D3D12_CLEAR_FLAGS,
-        f32,
-        u8,
-        u32,
-        *const D3D12_RECT,
+    pub clear_depth_stencil_view: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            *mut c_void,
+            D3D12_CPU_DESCRIPTOR_HANDLE,
+            D3D12_CLEAR_FLAGS,
+            f32,
+            u8,
+            u32,
+            *const D3D12_RECT,
+        )
     ),
     /// `ID3D12GraphicsCommandList::ClearRenderTargetView` (public slot 48).
-    pub clear_render_target_view: unsafe extern "win64" fn(
-        *mut c_void,
-        D3D12_CPU_DESCRIPTOR_HANDLE,
-        *const [f32; 4],
-        u32,
-        *const D3D12_RECT,
+    pub clear_render_target_view: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            *mut c_void,
+            D3D12_CPU_DESCRIPTOR_HANDLE,
+            *const [f32; 4],
+            u32,
+            *const D3D12_RECT,
+        )
     ),
     /// `ID3D12GraphicsCommandList::ClearUnorderedAccessViewUint` (public slot 49).
     ///
     /// Exact C signature: `void (D3D12_GPU_DESCRIPTOR_HANDLE, D3D12_CPU_DESCRIPTOR_HANDLE,
     /// ID3D12Resource*, const UINT[4], UINT, const D3D12_RECT*)`.
-    pub clear_unordered_access_view_uint: unsafe extern "win64" fn(
-        *mut c_void,
-        D3D12_GPU_DESCRIPTOR_HANDLE,
-        D3D12_CPU_DESCRIPTOR_HANDLE,
-        *mut c_void,
-        *const [u32; 4],
-        u32,
-        *const D3D12_RECT,
+    pub clear_unordered_access_view_uint: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            *mut c_void,
+            D3D12_GPU_DESCRIPTOR_HANDLE,
+            D3D12_CPU_DESCRIPTOR_HANDLE,
+            *mut c_void,
+            *const [u32; 4],
+            u32,
+            *const D3D12_RECT,
+        )
     ),
     /// `ID3D12GraphicsCommandList::ClearUnorderedAccessViewFloat` (public slot 50).
     ///
     /// Exact C signature: `void (D3D12_GPU_DESCRIPTOR_HANDLE, D3D12_CPU_DESCRIPTOR_HANDLE,
     /// ID3D12Resource*, const FLOAT[4], UINT, const D3D12_RECT*)`.
-    pub clear_unordered_access_view_float: unsafe extern "win64" fn(
-        *mut c_void,
-        D3D12_GPU_DESCRIPTOR_HANDLE,
-        D3D12_CPU_DESCRIPTOR_HANDLE,
-        *mut c_void,
-        *const [f32; 4],
-        u32,
-        *const D3D12_RECT,
+    pub clear_unordered_access_view_float: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            *mut c_void,
+            D3D12_GPU_DESCRIPTOR_HANDLE,
+            D3D12_CPU_DESCRIPTOR_HANDLE,
+            *mut c_void,
+            *const [f32; 4],
+            u32,
+            *const D3D12_RECT,
+        )
     ),
     /// `ID3D12GraphicsCommandList::DiscardResource` (public slot 51).
     ///
     /// Exact C signature: `void (ID3D12Resource*, const D3D12_DISCARD_REGION*)`.
-    pub discard_resource: unsafe extern "win64" fn(*mut c_void, *mut c_void, *const c_void),
+    pub discard_resource:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, *mut c_void, *const c_void)),
     /// `ID3D12GraphicsCommandList::BeginQuery` (public slot 52).
     ///
     /// Exact C signature: `void (ID3D12QueryHeap*, D3D12_QUERY_TYPE, UINT)`.
-    pub begin_query: unsafe extern "win64" fn(*mut c_void, *mut c_void, u32, u32),
+    pub begin_query:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, *mut c_void, u32, u32)),
     /// `ID3D12GraphicsCommandList::EndQuery` (public slot 53).
     ///
     /// Exact C signature: `void (ID3D12QueryHeap*, D3D12_QUERY_TYPE, UINT)`.
-    pub end_query: unsafe extern "win64" fn(*mut c_void, *mut c_void, u32, u32),
+    pub end_query:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, *mut c_void, u32, u32)),
     /// `ID3D12GraphicsCommandList::ResolveQueryData` (public slot 54).
     ///
     /// Exact C signature: `void (ID3D12QueryHeap*, D3D12_QUERY_TYPE, UINT, UINT,
     /// ID3D12Resource*, UINT64)`.
-    pub resolve_query_data:
-        unsafe extern "win64" fn(*mut c_void, *mut c_void, u32, u32, u32, *mut c_void, u64),
+    pub resolve_query_data: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, *mut c_void, u32, u32, u32, *mut c_void, u64)
+    ),
     /// `ID3D12GraphicsCommandList::SetPredication` (public slot 55).
     ///
     /// Exact C signature: `void (ID3D12Resource*, UINT64, D3D12_PREDICATION_OP)`.
-    pub set_predication: unsafe extern "win64" fn(*mut c_void, *mut c_void, u64, u32),
+    pub set_predication:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, *mut c_void, u64, u32)),
     /// `ID3D12GraphicsCommandList::SetMarker` (public slot 56).
     ///
     /// Exact C signature: `void (UINT, const void*, UINT)`.
-    pub set_marker: unsafe extern "win64" fn(*mut c_void, u32, *const c_void, u32),
+    pub set_marker:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, u32, *const c_void, u32)),
     /// `ID3D12GraphicsCommandList::BeginEvent` (public slot 57).
     ///
     /// Exact C signature: `void (UINT, const void*, UINT)`.
-    pub begin_event: unsafe extern "win64" fn(*mut c_void, u32, *const c_void, u32),
+    pub begin_event:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, u32, *const c_void, u32)),
     /// `ID3D12GraphicsCommandList::EndEvent` (public slot 58).
-    pub end_event: unsafe extern "win64" fn(*mut c_void),
+    pub end_event: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void)),
     /// `ID3D12GraphicsCommandList::ExecuteIndirect` (public slot 59).
     ///
     /// Exact C signature: `void (ID3D12CommandSignature*, UINT, ID3D12Resource*, UINT64,
     /// ID3D12Resource*, UINT64)`.
-    pub execute_indirect:
-        unsafe extern "win64" fn(*mut c_void, *mut c_void, u32, *mut c_void, u64, *mut c_void, u64),
+    pub execute_indirect: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, *mut c_void, u32, *mut c_void, u64, *mut c_void, u64)
+    ),
     /// Nyxia-owned tail for slots `60..=255` (offset 480, 1568 bytes).
     ///
     /// 193 distinct traced `E_NOTIMPL` discovery stubs plus the observed console-origin handlers
@@ -425,186 +476,235 @@ pub struct ID3D12XboxGraphicsCommandListVtbl {
     /// `IUnknown` base (slots `0..=2`).
     pub unknown: IUnknownVtbl,
     /// `ID3D12Object::GetPrivateData` (slot 3).
-    pub get_private_data:
-        unsafe extern "win64" fn(*mut c_void, *const GUID, *mut u32, *mut c_void) -> HRESULT,
+    pub get_private_data: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, *const GUID, *mut u32, *mut c_void) -> HRESULT
+    ),
     /// `ID3D12Object::SetPrivateData` (slot 4).
-    pub set_private_data:
-        unsafe extern "win64" fn(*mut c_void, *const GUID, u32, *const c_void) -> HRESULT,
+    pub set_private_data: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, *const GUID, u32, *const c_void) -> HRESULT
+    ),
     /// `ID3D12Object::SetPrivateDataInterface` (slot 5).
-    pub set_private_data_interface:
-        unsafe extern "win64" fn(*mut c_void, *const GUID, *const c_void) -> HRESULT,
+    pub set_private_data_interface: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, *const GUID, *const c_void) -> HRESULT
+    ),
     /// `ID3D12Object::SetName` (slot 6).
-    pub set_name: unsafe extern "win64" fn(*mut c_void, *const u16) -> HRESULT,
+    pub set_name: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, *const u16) -> HRESULT),
     /// `ID3D12DeviceChild::GetDevice` (slot 7).
-    pub get_device: unsafe extern "win64" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
+    pub get_device: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT
+    ),
     /// `ID3D12CommandList::GetType` (slot 8).
-    pub get_type: unsafe extern "win64" fn(*mut c_void) -> D3D12_COMMAND_LIST_TYPE,
+    pub get_type:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void) -> D3D12_COMMAND_LIST_TYPE),
     /// `ID3D12GraphicsCommandList::Close` (slot 9).
-    pub close: unsafe extern "win64" fn(*mut c_void) -> HRESULT,
+    pub close: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void) -> HRESULT),
     /// `ID3D12GraphicsCommandList::Reset` (slot 10).
-    pub reset: unsafe extern "win64" fn(*mut c_void, *mut c_void, *mut c_void) -> HRESULT,
+    pub reset: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, *mut c_void, *mut c_void) -> HRESULT
+    ),
     /// `ID3D12GraphicsCommandList::ClearState` (slot 11).
-    pub clear_state: unsafe extern "win64" fn(*mut c_void, *mut c_void),
+    pub clear_state: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, *mut c_void)),
     /// `ID3D12GraphicsCommandList::DrawInstanced` (slot 12).
-    pub draw_instanced: unsafe extern "win64" fn(*mut c_void, u32, u32, u32, u32),
+    pub draw_instanced:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, u32, u32, u32, u32)),
     /// `ID3D12GraphicsCommandList::DrawIndexedInstanced` (slot 13).
-    pub draw_indexed_instanced: unsafe extern "win64" fn(*mut c_void, u32, u32, u32, i32, u32),
+    pub draw_indexed_instanced:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, u32, u32, u32, i32, u32)),
     /// `ID3D12GraphicsCommandList::Dispatch` (slot 14).
-    pub dispatch: unsafe extern "win64" fn(*mut c_void, u32, u32, u32),
+    pub dispatch: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, u32, u32, u32)),
     /// `ID3D12GraphicsCommandList::CopyBufferRegion` (slot 15).
-    pub copy_buffer_region:
-        unsafe extern "win64" fn(*mut c_void, *mut c_void, u64, *mut c_void, u64, u64),
+    pub copy_buffer_region: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, *mut c_void, u64, *mut c_void, u64, u64)
+    ),
     /// `ID3D12GraphicsCommandList::CopyTextureRegion` (slot 16).
-    pub copy_texture_region: unsafe extern "win64" fn(
-        *mut c_void,
-        *const D3D12_TEXTURE_COPY_LOCATION,
-        u32,
-        u32,
-        u32,
-        *const D3D12_TEXTURE_COPY_LOCATION,
-        *const D3D12_BOX,
+    pub copy_texture_region: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            *mut c_void,
+            *const D3D12_TEXTURE_COPY_LOCATION,
+            u32,
+            u32,
+            u32,
+            *const D3D12_TEXTURE_COPY_LOCATION,
+            *const D3D12_BOX,
+        )
     ),
     /// `ID3D12GraphicsCommandList::CopyResource` (slot 17).
-    pub copy_resource: unsafe extern "win64" fn(*mut c_void, *mut c_void, *mut c_void),
+    pub copy_resource:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, *mut c_void, *mut c_void)),
     /// `ID3D12GraphicsCommandList::CopyTiles` (slot 18).
-    pub copy_tiles: unsafe extern "win64" fn(
-        *mut c_void,
-        *mut c_void,
-        *const c_void,
-        *const c_void,
-        *mut c_void,
-        u64,
-        u32,
+    pub copy_tiles: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            *mut c_void,
+            *mut c_void,
+            *const c_void,
+            *const c_void,
+            *mut c_void,
+            u64,
+            u32,
+        )
     ),
     /// `ID3D12GraphicsCommandList::ResolveSubresource` (slot 19).
-    pub resolve_subresource:
-        unsafe extern "win64" fn(*mut c_void, *mut c_void, u32, *mut c_void, u32, DXGI_FORMAT),
+    pub resolve_subresource: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, *mut c_void, u32, *mut c_void, u32, DXGI_FORMAT)
+    ),
     /// `ID3D12GraphicsCommandList::IASetPrimitiveTopology` (slot 20).
-    pub ia_set_primitive_topology: unsafe extern "win64" fn(*mut c_void, D3D_PRIMITIVE_TOPOLOGY),
+    pub ia_set_primitive_topology:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, D3D_PRIMITIVE_TOPOLOGY)),
     /// `ID3D12GraphicsCommandList::RSSetViewports` (slot 21).
-    pub rs_set_viewports: unsafe extern "win64" fn(*mut c_void, u32, *const D3D12_VIEWPORT),
+    pub rs_set_viewports:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, u32, *const D3D12_VIEWPORT)),
     /// `ID3D12GraphicsCommandList::RSSetScissorRects` (slot 22).
-    pub rs_set_scissor_rects: unsafe extern "win64" fn(*mut c_void, u32, *const D3D12_RECT),
+    pub rs_set_scissor_rects:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, u32, *const D3D12_RECT)),
     /// `ID3D12GraphicsCommandList::OMSetBlendFactor` (slot 23).
-    pub om_set_blend_factor: unsafe extern "win64" fn(*mut c_void, *const [f32; 4]),
+    pub om_set_blend_factor:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, *const [f32; 4])),
     /// `ID3D12GraphicsCommandList::OMSetStencilRef` (slot 24).
-    pub om_set_stencil_ref: unsafe extern "win64" fn(*mut c_void, u32),
+    pub om_set_stencil_ref: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, u32)),
     /// `ID3D12GraphicsCommandList::SetPipelineState` (slot 25).
-    pub set_pipeline_state: unsafe extern "win64" fn(*mut c_void, *mut c_void),
+    pub set_pipeline_state: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, *mut c_void)),
     /// `ID3D12GraphicsCommandList::ResourceBarrier` (slot 26).
-    pub resource_barrier: unsafe extern "win64" fn(*mut c_void, u32, *const D3D12_RESOURCE_BARRIER),
+    pub resource_barrier: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, u32, *const D3D12_RESOURCE_BARRIER)
+    ),
     /// Traced non-dereferencing Xbox discovery stubs (slots `27..=31`).
     pub xbox_pre_heaps_discovery:
         [XboxGraphicsCommandListExtensionFn; XBOX_CMDLIST_PRE_HEAPS_SLOT_COUNT],
     /// `ID3D12GraphicsCommandList::SetDescriptorHeaps` (Xbox slot 32).
-    pub set_descriptor_heaps: unsafe extern "win64" fn(*mut c_void, u32, *const *mut c_void),
+    pub set_descriptor_heaps:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, u32, *const *mut c_void)),
     /// `ID3D12GraphicsCommandList::SetComputeRootSignature` (Xbox slot 33).
-    pub set_compute_root_signature: unsafe extern "win64" fn(*mut c_void, *mut c_void),
+    pub set_compute_root_signature:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, *mut c_void)),
     /// `ID3D12GraphicsCommandList::SetGraphicsRootSignature` (Xbox slot 34).
-    pub set_graphics_root_signature: unsafe extern "win64" fn(*mut c_void, *mut c_void),
+    pub set_graphics_root_signature:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, *mut c_void)),
     /// `ID3D12GraphicsCommandList::SetComputeRootDescriptorTable` (Xbox slot 35).
-    pub set_compute_root_descriptor_table:
-        unsafe extern "win64" fn(*mut c_void, u32, D3D12_GPU_DESCRIPTOR_HANDLE),
+    pub set_compute_root_descriptor_table: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, u32, D3D12_GPU_DESCRIPTOR_HANDLE)
+    ),
     /// `ID3D12GraphicsCommandList::SetGraphicsRootDescriptorTable` (Xbox slot 36).
-    pub set_graphics_root_descriptor_table:
-        unsafe extern "win64" fn(*mut c_void, u32, D3D12_GPU_DESCRIPTOR_HANDLE),
+    pub set_graphics_root_descriptor_table: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, u32, D3D12_GPU_DESCRIPTOR_HANDLE)
+    ),
     /// `ID3D12GraphicsCommandList::SetComputeRoot32BitConstant` (Xbox slot 37).
-    pub set_compute_root_32bit_constant: unsafe extern "win64" fn(*mut c_void, u32, u32, u32),
+    pub set_compute_root_32bit_constant:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, u32, u32, u32)),
     /// `ID3D12GraphicsCommandList::SetGraphicsRoot32BitConstant` (Xbox slot 38).
-    pub set_graphics_root_32bit_constant: unsafe extern "win64" fn(*mut c_void, u32, u32, u32),
+    pub set_graphics_root_32bit_constant:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, u32, u32, u32)),
     /// `ID3D12GraphicsCommandList::SetComputeRoot32BitConstants` (Xbox slot 39).
     pub set_compute_root_32bit_constants:
-        unsafe extern "win64" fn(*mut c_void, u32, u32, *const c_void, u32),
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, u32, u32, *const c_void, u32)),
     /// `ID3D12GraphicsCommandList::SetGraphicsRoot32BitConstants` (Xbox slot 40).
     pub set_graphics_root_32bit_constants:
-        unsafe extern "win64" fn(*mut c_void, u32, u32, *const c_void, u32),
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, u32, u32, *const c_void, u32)),
     /// `ID3D12GraphicsCommandList::SetComputeRootConstantBufferView` (Xbox slot 41).
     pub set_compute_root_constant_buffer_view:
-        unsafe extern "win64" fn(*mut c_void, u32, D3D12_GPU_VIRTUAL_ADDRESS),
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, u32, D3D12_GPU_VIRTUAL_ADDRESS)),
     /// `ID3D12GraphicsCommandList::SetGraphicsRootConstantBufferView` (Xbox slot 42).
     pub set_graphics_root_constant_buffer_view:
-        unsafe extern "win64" fn(*mut c_void, u32, D3D12_GPU_VIRTUAL_ADDRESS),
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, u32, D3D12_GPU_VIRTUAL_ADDRESS)),
     /// `ID3D12GraphicsCommandList::SetComputeRootShaderResourceView` (Xbox slot 43).
     pub set_compute_root_shader_resource_view:
-        unsafe extern "win64" fn(*mut c_void, u32, D3D12_GPU_VIRTUAL_ADDRESS),
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, u32, D3D12_GPU_VIRTUAL_ADDRESS)),
     /// `ID3D12GraphicsCommandList::SetGraphicsRootShaderResourceView` (Xbox slot 44).
     pub set_graphics_root_shader_resource_view:
-        unsafe extern "win64" fn(*mut c_void, u32, D3D12_GPU_VIRTUAL_ADDRESS),
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, u32, D3D12_GPU_VIRTUAL_ADDRESS)),
     /// `ID3D12GraphicsCommandList::SetComputeRootUnorderedAccessView` (Xbox slot 45).
     pub set_compute_root_unordered_access_view:
-        unsafe extern "win64" fn(*mut c_void, u32, D3D12_GPU_VIRTUAL_ADDRESS),
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, u32, D3D12_GPU_VIRTUAL_ADDRESS)),
     /// `ID3D12GraphicsCommandList::SetGraphicsRootUnorderedAccessView` (Xbox slot 46).
     pub set_graphics_root_unordered_access_view:
-        unsafe extern "win64" fn(*mut c_void, u32, D3D12_GPU_VIRTUAL_ADDRESS),
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, u32, D3D12_GPU_VIRTUAL_ADDRESS)),
     /// `ID3D12GraphicsCommandList::IASetIndexBuffer` (Xbox slot 47).
-    pub ia_set_index_buffer: unsafe extern "win64" fn(*mut c_void, *const D3D12_INDEX_BUFFER_VIEW),
+    pub ia_set_index_buffer:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, *const D3D12_INDEX_BUFFER_VIEW)),
     /// `ID3D12GraphicsCommandList::IASetVertexBuffers` (Xbox slot 48).
-    pub ia_set_vertex_buffers:
-        unsafe extern "win64" fn(*mut c_void, u32, u32, *const D3D12_VERTEX_BUFFER_VIEW),
+    pub ia_set_vertex_buffers: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, u32, u32, *const D3D12_VERTEX_BUFFER_VIEW)
+    ),
     /// `ID3D12GraphicsCommandList::SOSetTargets` (Xbox slot 49).
-    pub so_set_targets: unsafe extern "win64" fn(*mut c_void, u32, u32, *const c_void),
+    pub so_set_targets:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, u32, u32, *const c_void)),
     /// `ID3D12GraphicsCommandList::OMSetRenderTargets` (Xbox slot 50).
-    pub om_set_render_targets: unsafe extern "win64" fn(
-        *mut c_void,
-        u32,
-        *const D3D12_CPU_DESCRIPTOR_HANDLE,
-        i32,
-        *const D3D12_CPU_DESCRIPTOR_HANDLE,
+    pub om_set_render_targets: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            *mut c_void,
+            u32,
+            *const D3D12_CPU_DESCRIPTOR_HANDLE,
+            i32,
+            *const D3D12_CPU_DESCRIPTOR_HANDLE,
+        )
     ),
     /// `ID3D12GraphicsCommandList::ClearDepthStencilView` (Xbox slot 51).
-    pub clear_depth_stencil_view: unsafe extern "win64" fn(
-        *mut c_void,
-        D3D12_CPU_DESCRIPTOR_HANDLE,
-        D3D12_CLEAR_FLAGS,
-        f32,
-        u8,
-        u32,
-        *const D3D12_RECT,
+    pub clear_depth_stencil_view: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            *mut c_void,
+            D3D12_CPU_DESCRIPTOR_HANDLE,
+            D3D12_CLEAR_FLAGS,
+            f32,
+            u8,
+            u32,
+            *const D3D12_RECT,
+        )
     ),
     /// `ID3D12GraphicsCommandList::ClearRenderTargetView` (Xbox slot 52).
-    pub clear_render_target_view: unsafe extern "win64" fn(
-        *mut c_void,
-        D3D12_CPU_DESCRIPTOR_HANDLE,
-        *const [f32; 4],
-        u32,
-        *const D3D12_RECT,
+    pub clear_render_target_view: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            *mut c_void,
+            D3D12_CPU_DESCRIPTOR_HANDLE,
+            *const [f32; 4],
+            u32,
+            *const D3D12_RECT,
+        )
     ),
     /// `ID3D12GraphicsCommandList::ClearUnorderedAccessViewUint` (Xbox slot 53).
-    pub clear_unordered_access_view_uint: unsafe extern "win64" fn(
-        *mut c_void,
-        D3D12_GPU_DESCRIPTOR_HANDLE,
-        D3D12_CPU_DESCRIPTOR_HANDLE,
-        *mut c_void,
-        *const [u32; 4],
-        u32,
-        *const D3D12_RECT,
+    pub clear_unordered_access_view_uint: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            *mut c_void,
+            D3D12_GPU_DESCRIPTOR_HANDLE,
+            D3D12_CPU_DESCRIPTOR_HANDLE,
+            *mut c_void,
+            *const [u32; 4],
+            u32,
+            *const D3D12_RECT,
+        )
     ),
     /// `ID3D12GraphicsCommandList::ClearUnorderedAccessViewFloat` (Xbox slot 54).
-    pub clear_unordered_access_view_float: unsafe extern "win64" fn(
-        *mut c_void,
-        D3D12_GPU_DESCRIPTOR_HANDLE,
-        D3D12_CPU_DESCRIPTOR_HANDLE,
-        *mut c_void,
-        *const [f32; 4],
-        u32,
-        *const D3D12_RECT,
+    pub clear_unordered_access_view_float: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            *mut c_void,
+            D3D12_GPU_DESCRIPTOR_HANDLE,
+            D3D12_CPU_DESCRIPTOR_HANDLE,
+            *mut c_void,
+            *const [f32; 4],
+            u32,
+            *const D3D12_RECT,
+        )
     ),
     /// `ID3D12GraphicsCommandList::DiscardResource` (Xbox slot 55).
-    pub discard_resource: unsafe extern "win64" fn(*mut c_void, *mut c_void, *const c_void),
+    pub discard_resource:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, *mut c_void, *const c_void)),
     /// `ID3D12GraphicsCommandList::BeginQuery` (Xbox slot 56).
-    pub begin_query: unsafe extern "win64" fn(*mut c_void, *mut c_void, u32, u32),
+    pub begin_query:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, *mut c_void, u32, u32)),
     /// `ID3D12GraphicsCommandList::EndQuery` (Xbox slot 57).
-    pub end_query: unsafe extern "win64" fn(*mut c_void, *mut c_void, u32, u32),
+    pub end_query:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, *mut c_void, u32, u32)),
     /// `ID3D12GraphicsCommandList::ResolveQueryData` (Xbox slot 58).
-    pub resolve_query_data:
-        unsafe extern "win64" fn(*mut c_void, *mut c_void, u32, u32, u32, *mut c_void, u64),
+    pub resolve_query_data: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, *mut c_void, u32, u32, u32, *mut c_void, u64)
+    ),
     /// `ID3D12GraphicsCommandList::SetPredication` (Xbox slot 59).
-    pub set_predication: unsafe extern "win64" fn(*mut c_void, *mut c_void, u64, u32),
+    pub set_predication:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, *mut c_void, u64, u32)),
     /// Traced non-dereferencing Xbox discovery stub (slot 60).
     pub xbox_slot_60_discovery: XboxGraphicsCommandListExtensionFn,
     /// `ID3D12GraphicsCommandList::ExecuteIndirect` (Xbox slot 61).
-    pub execute_indirect:
-        unsafe extern "win64" fn(*mut c_void, *mut c_void, u32, *mut c_void, u64, *mut c_void, u64),
+    pub execute_indirect: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, *mut c_void, u32, *mut c_void, u64, *mut c_void, u64)
+    ),
     /// Nyxia-owned tail for slots `62..=255` (offset 496, 1552 bytes), preserving observed
     /// console-origin handlers at slots `131` (index 69), `132` (index 70), and `139`
     /// (index 77, `ResetX`).
@@ -1852,6 +1952,7 @@ fn new_command_list_with_vtbl(
     Ok(ptr)
 }
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn cmd_get_type(this: *mut c_void) -> D3D12_COMMAND_LIST_TYPE {
     // SAFETY: Valid command list pointer.
     let Some(obj) = (unsafe { ID3D12GraphicsCommandList::from_raw(this) }) else {
@@ -1863,7 +1964,9 @@ unsafe extern "win64" fn cmd_get_type(this: *mut c_void) -> D3D12_COMMAND_LIST_T
         .unwrap_or_else(|p| p.into_inner())
         .list_type
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn cmd_close(this: *mut c_void) -> HRESULT {
     // SAFETY: Valid command list pointer.
     let Some(obj) = (unsafe { ID3D12GraphicsCommandList::from_raw(this) }) else {
@@ -1900,6 +2003,7 @@ unsafe extern "win64" fn cmd_close(this: *mut c_void) -> HRESULT {
     } else {
         S_OK
     }
+}
 }
 
 /// Shared reset implementation for standard `ID3D12GraphicsCommandList::Reset` (slot 10) and
@@ -2004,6 +2108,7 @@ unsafe fn cmd_reset_inner(
     S_OK
 }
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn cmd_reset(
     this: *mut c_void,
     allocator: *mut c_void,
@@ -2012,7 +2117,9 @@ unsafe extern "win64" fn cmd_reset(
     // SAFETY: Caller passes a valid command list pointer and optional PSO pointer.
     unsafe { cmd_reset_inner(this, allocator, initial_pso) }
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn cmd_clear_state(this: *mut c_void, pso: *mut c_void) {
     // SAFETY: Valid command list pointer.
     let Some(obj) = (unsafe { ID3D12GraphicsCommandList::from_raw(this) }) else {
@@ -2048,7 +2155,9 @@ unsafe extern "win64" fn cmd_clear_state(this: *mut c_void, pso: *mut c_void) {
         unsafe { cmd_set_pipeline_state(this, pso) };
     }
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn cmd_draw_instanced(
     this: *mut c_void,
     vertex_count_per_instance: u32,
@@ -2121,7 +2230,9 @@ unsafe extern "win64" fn cmd_draw_instanced(
     }
     rec.record_err(r);
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn cmd_draw_indexed_instanced(
     this: *mut c_void,
     index_count_per_instance: u32,
@@ -2199,7 +2310,9 @@ unsafe extern "win64" fn cmd_draw_indexed_instanced(
     }
     rec.record_err(r);
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn cmd_dispatch(this: *mut c_void, x: u32, y: u32, z: u32) {
     crate::trace::record_compute_dispatch_attempted();
     // SAFETY: Valid command list pointer.
@@ -2250,7 +2363,9 @@ unsafe extern "win64" fn cmd_dispatch(this: *mut c_void, x: u32, y: u32, z: u32)
     }
     rec.record_err(r);
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn cmd_copy_buffer_region(
     this: *mut c_void,
     dst_resource: *mut c_void,
@@ -2292,7 +2407,9 @@ unsafe extern "win64" fn cmd_copy_buffer_region(
     let r = obj.state.host.copy_buffer(cmd, &copy);
     rec.record_op(r, ReplayOp::CopyBuffer(copy));
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn cmd_copy_texture_region(
     this: *mut c_void,
     dst_loc: *const D3D12_TEXTURE_COPY_LOCATION,
@@ -2439,7 +2556,9 @@ unsafe extern "win64" fn cmd_copy_texture_region(
         _ => {}
     }
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn cmd_copy_resource(
     this: *mut c_void,
     dst_resource: *mut c_void,
@@ -2498,7 +2617,9 @@ unsafe extern "win64" fn cmd_copy_resource(
         _ => {}
     }
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn cmd_ia_set_primitive_topology(
     this: *mut c_void,
     topology: D3D_PRIMITIVE_TOPOLOGY,
@@ -2514,7 +2635,9 @@ unsafe extern "win64" fn cmd_ia_set_primitive_topology(
         .unwrap_or_else(|p| p.into_inner());
     rec.topology = Some(d3d_topology_to_gantry(topology));
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn cmd_rs_set_viewports(
     this: *mut c_void,
     num_viewports: u32,
@@ -2562,7 +2685,9 @@ unsafe extern "win64" fn cmd_rs_set_viewports(
         }
     }
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn cmd_rs_set_scissor_rects(
     this: *mut c_void,
     num_rects: u32,
@@ -2607,7 +2732,9 @@ unsafe extern "win64" fn cmd_rs_set_scissor_rects(
         }
     }
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn cmd_om_set_blend_factor(this: *mut c_void, factor: *const [f32; 4]) {
     // SAFETY: Valid command list pointer.
     let Some(obj) = (unsafe { ID3D12GraphicsCommandList::from_raw(this) }) else {
@@ -2631,7 +2758,9 @@ unsafe extern "win64" fn cmd_om_set_blend_factor(this: *mut c_void, factor: *con
         }
     }
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn cmd_om_set_stencil_ref(this: *mut c_void, stencil_ref: u32) {
     // SAFETY: Valid command list pointer.
     let Some(obj) = (unsafe { ID3D12GraphicsCommandList::from_raw(this) }) else {
@@ -2655,7 +2784,9 @@ unsafe extern "win64" fn cmd_om_set_stencil_ref(this: *mut c_void, stencil_ref: 
         }
     }
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn cmd_set_pipeline_state(this: *mut c_void, pso_ptr: *mut c_void) {
     // SAFETY: Valid command list pointer.
     let Some(obj) = (unsafe { ID3D12GraphicsCommandList::from_raw(this) }) else {
@@ -2698,7 +2829,9 @@ unsafe extern "win64" fn cmd_set_pipeline_state(this: *mut c_void, pso_ptr: *mut
         }
     }
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn cmd_resource_barrier(
     this: *mut c_void,
     num_barriers: u32,
@@ -2805,7 +2938,9 @@ unsafe extern "win64" fn cmd_resource_barrier(
         rec.record_op(r, ReplayOp::Barriers(translated));
     }
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn cmd_set_descriptor_heaps(
     this: *mut c_void,
     num_heaps: u32,
@@ -2902,7 +3037,9 @@ unsafe extern "win64" fn cmd_set_descriptor_heaps(
     }
     crate::trace::trace_cmdlist_set_descriptor_heaps(num_heaps, resolved_count);
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn cmd_set_compute_root_signature(this: *mut c_void, root_sig: *mut c_void) {
     // SAFETY: Valid command list pointer.
     let Some(obj) = (unsafe { ID3D12GraphicsCommandList::from_raw(this) }) else {
@@ -2924,7 +3061,9 @@ unsafe extern "win64" fn cmd_set_compute_root_signature(this: *mut c_void, root_
     rec.compute_root.params = rs.state.parameters.clone();
     crate::trace::trace_cmdlist_set_root_signature("SetComputeRootSignature", param_count);
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn cmd_set_graphics_root_signature(this: *mut c_void, root_sig: *mut c_void) {
     // SAFETY: Valid command list pointer.
     let Some(obj) = (unsafe { ID3D12GraphicsCommandList::from_raw(this) }) else {
@@ -2945,6 +3084,7 @@ unsafe extern "win64" fn cmd_set_graphics_root_signature(this: *mut c_void, root
     rec.graphics_root.bound = true;
     rec.graphics_root.params = rs.state.parameters.clone();
     crate::trace::trace_cmdlist_set_root_signature("SetGraphicsRootSignature", param_count);
+}
 }
 
 /// Whether a public descriptor range kind is compatible with a D3D12 descriptor heap type.
@@ -3043,6 +3183,7 @@ fn record_root_table(
     phase.dirty = true;
 }
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn cmd_set_compute_root_descriptor_table(
     this: *mut c_void,
     param_index: u32,
@@ -3054,7 +3195,9 @@ unsafe extern "win64" fn cmd_set_compute_root_descriptor_table(
     };
     record_root_table(obj, true, param_index, base_descriptor);
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn cmd_set_graphics_root_descriptor_table(
     this: *mut c_void,
     param_index: u32,
@@ -3065,6 +3208,7 @@ unsafe extern "win64" fn cmd_set_graphics_root_descriptor_table(
         return;
     };
     record_root_table(obj, false, param_index, base_descriptor);
+}
 }
 
 /// Public D3D12 per-parameter maximum for inline 32-bit root constants.
@@ -3217,6 +3361,7 @@ fn record_root_constants(
     phase.dirty = true;
 }
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn cmd_set_compute_root_32bit_constant(
     this: *mut c_void,
     param_index: u32,
@@ -3235,7 +3380,9 @@ unsafe extern "win64" fn cmd_set_compute_root_32bit_constant(
         dest_offset,
     );
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn cmd_set_graphics_root_32bit_constant(
     this: *mut c_void,
     param_index: u32,
@@ -3254,7 +3401,9 @@ unsafe extern "win64" fn cmd_set_graphics_root_32bit_constant(
         dest_offset,
     );
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn cmd_set_compute_root_32bit_constants(
     this: *mut c_void,
     param_index: u32,
@@ -3283,7 +3432,9 @@ unsafe extern "win64" fn cmd_set_compute_root_32bit_constants(
         dest_offset,
     );
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn cmd_set_graphics_root_32bit_constants(
     this: *mut c_void,
     param_index: u32,
@@ -3311,6 +3462,7 @@ unsafe extern "win64" fn cmd_set_graphics_root_32bit_constants(
         },
         dest_offset,
     );
+}
 }
 
 /// Root-descriptor setter family, matched against the active root parameter metadata.
@@ -3386,6 +3538,7 @@ fn record_root_descriptor(
     phase.dirty = true;
 }
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn cmd_set_compute_root_constant_buffer_view(
     this: *mut c_void,
     param_index: u32,
@@ -3397,7 +3550,9 @@ unsafe extern "win64" fn cmd_set_compute_root_constant_buffer_view(
     };
     record_root_descriptor(obj, true, param_index, gpu_va, RootDescriptorKind::Cbv);
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn cmd_set_graphics_root_constant_buffer_view(
     this: *mut c_void,
     param_index: u32,
@@ -3409,7 +3564,9 @@ unsafe extern "win64" fn cmd_set_graphics_root_constant_buffer_view(
     };
     record_root_descriptor(obj, false, param_index, gpu_va, RootDescriptorKind::Cbv);
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn cmd_set_compute_root_shader_resource_view(
     this: *mut c_void,
     param_index: u32,
@@ -3421,7 +3578,9 @@ unsafe extern "win64" fn cmd_set_compute_root_shader_resource_view(
     };
     record_root_descriptor(obj, true, param_index, gpu_va, RootDescriptorKind::Srv);
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn cmd_set_graphics_root_shader_resource_view(
     this: *mut c_void,
     param_index: u32,
@@ -3433,7 +3592,9 @@ unsafe extern "win64" fn cmd_set_graphics_root_shader_resource_view(
     };
     record_root_descriptor(obj, false, param_index, gpu_va, RootDescriptorKind::Srv);
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn cmd_set_compute_root_unordered_access_view(
     this: *mut c_void,
     param_index: u32,
@@ -3445,7 +3606,9 @@ unsafe extern "win64" fn cmd_set_compute_root_unordered_access_view(
     };
     record_root_descriptor(obj, true, param_index, gpu_va, RootDescriptorKind::Uav);
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn cmd_set_graphics_root_unordered_access_view(
     this: *mut c_void,
     param_index: u32,
@@ -3457,7 +3620,9 @@ unsafe extern "win64" fn cmd_set_graphics_root_unordered_access_view(
     };
     record_root_descriptor(obj, false, param_index, gpu_va, RootDescriptorKind::Uav);
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn cmd_ia_set_index_buffer(
     this: *mut c_void,
     view: *const D3D12_INDEX_BUFFER_VIEW,
@@ -3501,7 +3666,9 @@ unsafe extern "win64" fn cmd_ia_set_index_buffer(
     }
     crate::trace::trace_cmdlist_ia_set_index_buffer(true, v.format, true);
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn cmd_ia_set_vertex_buffers(
     this: *mut c_void,
     start_slot: u32,
@@ -3576,7 +3743,9 @@ unsafe extern "win64" fn cmd_ia_set_vertex_buffers(
     }
     crate::trace::trace_cmdlist_ia_set_vertex_buffers(start_slot, num_views, resolved_count);
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn cmd_om_set_render_targets(
     this: *mut c_void,
     num_rtvs: u32,
@@ -3839,7 +4008,9 @@ unsafe extern "win64" fn cmd_om_set_render_targets(
         rec.bound_dsv.is_some(),
     );
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn cmd_clear_depth_stencil_view(
     this: *mut c_void,
     dsv: D3D12_CPU_DESCRIPTOR_HANDLE,
@@ -3955,7 +4126,9 @@ unsafe extern "win64" fn cmd_clear_depth_stencil_view(
     }
     rec.record_err(r);
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn cmd_clear_render_target_view(
     this: *mut c_void,
     rtv: D3D12_CPU_DESCRIPTOR_HANDLE,
@@ -4066,7 +4239,9 @@ unsafe extern "win64" fn cmd_clear_render_target_view(
     }
     rec.record_err(r);
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn stub_get_private_data(
     _this: *mut c_void,
     _guid: *const GUID,
@@ -4075,7 +4250,9 @@ unsafe extern "win64" fn stub_get_private_data(
 ) -> HRESULT {
     E_NOTIMPL
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn stub_set_private_data(
     _this: *mut c_void,
     _guid: *const GUID,
@@ -4084,7 +4261,9 @@ unsafe extern "win64" fn stub_set_private_data(
 ) -> HRESULT {
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn stub_set_private_data_interface(
     _this: *mut c_void,
     _guid: *const GUID,
@@ -4092,11 +4271,15 @@ unsafe extern "win64" fn stub_set_private_data_interface(
 ) -> HRESULT {
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn stub_set_name(_this: *mut c_void, _name: *const u16) -> HRESULT {
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn stub_get_device(
     _this: *mut c_void,
     _riid: *const GUID,
@@ -4107,6 +4290,7 @@ unsafe extern "win64" fn stub_get_device(
         unsafe { *ppv = std::ptr::null_mut() };
     }
     E_NOTIMPL
+}
 }
 
 /// Hard cap on per-call staging allocation size for texture `ClearUAV` lowering (64 MiB).
@@ -5110,6 +5294,7 @@ unsafe fn record_clear_uav(
     }
 }
 
+nyxia_guest_fn! {
 /// `ID3D12GraphicsCommandList::ClearUnorderedAccessViewUint` (public slot 49).
 unsafe extern "win64" fn cmd_clear_unordered_access_view_uint(
     this: *mut c_void,
@@ -5135,7 +5320,9 @@ unsafe extern "win64" fn cmd_clear_unordered_access_view_uint(
         );
     }
 }
+}
 
+nyxia_guest_fn! {
 /// `ID3D12GraphicsCommandList::ClearUnorderedAccessViewFloat` (public slot 50).
 unsafe extern "win64" fn cmd_clear_unordered_access_view_float(
     this: *mut c_void,
@@ -5161,7 +5348,9 @@ unsafe extern "win64" fn cmd_clear_unordered_access_view_float(
         );
     }
 }
+}
 
+nyxia_guest_fn! {
 /// `ID3D12GraphicsCommandList::ResolveSubresource` (public slot 19).
 ///
 /// Single-sample (`1 -> 1`) resolves lower directly to `HostGpu::copy_texture`. True MSAA resolves
@@ -5371,7 +5560,9 @@ unsafe extern "win64" fn cmd_resolve_subresource(
         }
     }
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn stub_copy_tiles(
     _this: *mut c_void,
     _tiled_resource: *mut c_void,
@@ -5382,9 +5573,13 @@ unsafe extern "win64" fn stub_copy_tiles(
     _flags: u32,
 ) {
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn stub_execute_bundle(_this: *mut c_void, _command_list: *mut c_void) {}
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn stub_so_set_targets(
     _this: *mut c_void,
     _start_slot: u32,
@@ -5392,14 +5587,18 @@ unsafe extern "win64" fn stub_so_set_targets(
     _views: *const c_void,
 ) {
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn stub_discard_resource(
     _this: *mut c_void,
     _resource: *mut c_void,
     _region: *const c_void,
 ) {
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn stub_begin_query(
     _this: *mut c_void,
     _query_heap: *mut c_void,
@@ -5407,7 +5606,9 @@ unsafe extern "win64" fn stub_begin_query(
     _index: u32,
 ) {
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn stub_end_query(
     _this: *mut c_void,
     _query_heap: *mut c_void,
@@ -5415,7 +5616,9 @@ unsafe extern "win64" fn stub_end_query(
     _index: u32,
 ) {
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn stub_resolve_query_data(
     _this: *mut c_void,
     _query_heap: *mut c_void,
@@ -5426,7 +5629,9 @@ unsafe extern "win64" fn stub_resolve_query_data(
     _aligned_destination_buffer_offset: u64,
 ) {
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn stub_set_predication(
     _this: *mut c_void,
     _buffer: *mut c_void,
@@ -5434,7 +5639,9 @@ unsafe extern "win64" fn stub_set_predication(
     _operation: u32,
 ) {
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn stub_set_marker(
     _this: *mut c_void,
     _metadata: u32,
@@ -5442,7 +5649,9 @@ unsafe extern "win64" fn stub_set_marker(
     _size: u32,
 ) {
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn stub_begin_event(
     _this: *mut c_void,
     _metadata: u32,
@@ -5450,9 +5659,13 @@ unsafe extern "win64" fn stub_begin_event(
     _size: u32,
 ) {
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn stub_end_event(_this: *mut c_void) {}
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn stub_execute_indirect(
     _this: *mut c_void,
     _command_signature: *mut c_void,
@@ -5464,6 +5677,7 @@ unsafe extern "win64" fn stub_execute_indirect(
 ) {
     crate::trace::record_execute_indirect_call();
     crate::trace::trace_cmdlist_execute_indirect(max_command_count, !count_buffer.is_null());
+}
 }
 
 /// Classification of the observed `this` pointer for slot 131/132/139 handler tracing.
@@ -5628,6 +5842,7 @@ fn trace_xbox_cmdlist_ext_handler(
     }
 }
 
+nyxia_guest_fn! {
 /// Console-origin observed extension handler for command-list vtable slot 131.
 ///
 /// Discovery index 71, byte offset 1048. On Win64 `rcx = this`, and only `rdx` (a1) and `r8`
@@ -5702,7 +5917,9 @@ unsafe extern "win64" fn xbox_cmdlist_ext_slot_131(
     );
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 /// Console-origin observed extension handler for command-list vtable slot 132.
 ///
 /// Discovery index 72, byte offset 1056. Invoked immediately before slot 131 on live console
@@ -5771,7 +5988,9 @@ unsafe extern "win64" fn xbox_cmdlist_ext_slot_132(
     );
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 /// Console-origin `ID3D12GraphicsCommandList::ResetX` handler for vtable slot 139.
 ///
 /// Discovery index 79, byte offset 1112 (`0x458`). On Win64 `rcx = this`, `rdx = pAllocator`,
@@ -5831,9 +6050,11 @@ unsafe extern "win64" fn xbox_cmdlist_ext_slot_139(
     );
     hr
 }
+}
 
 macro_rules! xbox_cmdlist_discovery_stub {
     ($name:ident, $index:expr) => {
+        nyxia_guest_fn! {
         /// Traced `E_NOTIMPL` discovery stub that never dereferences its arguments.
         unsafe extern "win64" fn $name(
             this: *mut c_void,
@@ -5850,11 +6071,13 @@ macro_rules! xbox_cmdlist_discovery_stub {
             );
             E_NOTIMPL
         }
+        }
     };
 }
 
 macro_rules! xbox_cmdlist_pre_heaps_stub {
     ($name:ident, $slot:expr) => {
+        nyxia_guest_fn! {
         /// Traced `E_NOTIMPL` Xbox pre-`SetDescriptorHeaps` discovery stub that never
         /// dereferences its arguments.
         unsafe extern "win64" fn $name(
@@ -5865,6 +6088,7 @@ macro_rules! xbox_cmdlist_pre_heaps_stub {
         ) -> i32 {
             trace_xbox_cmdlist_pre_heaps_slot($slot, this, arg1, arg2, arg3);
             E_NOTIMPL
+        }
         }
     };
 }

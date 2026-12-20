@@ -1,6 +1,7 @@
 //! Clean-room synthetic tests for M8K: canonical 19-slot public `ID3D12CommandQueue` vtable,
 //! relocated existing handlers, safe public stubs, and the bounded Xbox discovery tail.
 
+use nyxia_d3d12::nyxia_guest_fn_ptr;
 use std::ffi::c_void;
 use std::mem::{align_of, offset_of, size_of};
 use std::process::Command;
@@ -117,7 +118,7 @@ fn create_test_queue() -> ComPtr<ID3D12CommandQueue> {
 unsafe fn com_release(ptr: *mut c_void) -> u32 {
     // SAFETY: Caller passes a live COM object pointer whose first word is a vtable pointer.
     let vtbl = unsafe { *(ptr as *const *const usize) };
-    type ReleaseFn = unsafe extern "win64" fn(*mut c_void) -> u32;
+    type ReleaseFn = nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void) -> u32);
     let release = unsafe { std::mem::transmute::<usize, ReleaseFn>(*vtbl.add(2)) };
     unsafe { release(ptr) }
 }
@@ -212,13 +213,17 @@ fn queue_query_interface_refcount_and_lifecycle() {
     assert_eq!(header_before, queue.vtbl as usize);
     assert_eq!(queue.ref_count(), 1);
 
-    type QueryInterfaceFn =
-        unsafe extern "win64" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT;
-    type ReleaseFn = unsafe extern "win64" fn(*mut c_void) -> u32;
-    type GetDescFn =
-        unsafe extern "win64" fn(*mut c_void, *mut c_void) -> *mut D3D12_COMMAND_QUEUE_DESC;
-    type SetMarkerFn = unsafe extern "win64" fn(*mut c_void, u32, *const c_void, u32);
-    type TailFn = unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> i32;
+    type QueryInterfaceFn = nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT
+    );
+    type ReleaseFn = nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void) -> u32);
+    type GetDescFn = nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, *mut c_void) -> *mut D3D12_COMMAND_QUEUE_DESC
+    );
+    type SetMarkerFn =
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, u32, *const c_void, u32));
+    type TailFn =
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> i32);
 
     let qi = slot_fn!(raw, 0usize, QueryInterfaceFn);
     let release = slot_fn!(raw, 2usize, ReleaseFn);
@@ -291,8 +296,9 @@ fn queue_get_desc_round_trip() {
     let header_before = unsafe { *(qp as *const usize) };
     let header2_before = unsafe { *(qp2 as *const usize) };
 
-    type GetDescFn =
-        unsafe extern "win64" fn(*mut c_void, *mut c_void) -> *mut D3D12_COMMAND_QUEUE_DESC;
+    type GetDescFn = nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, *mut c_void) -> *mut D3D12_COMMAND_QUEUE_DESC
+    );
     let raw_get_desc = slot_fn!(raw, 18usize, GetDescFn);
 
     // MSVC C++ member convention: (this, out).
@@ -415,8 +421,10 @@ fn queue_existing_handlers_preserve_mock_behavior() {
     let q_obj = unsafe { &*(queue_ptr as *const ID3D12CommandQueue) };
     let q_vt = unsafe { &*q_obj.vtbl };
 
-    type ExecuteFn = unsafe extern "win64" fn(*mut c_void, u32, *const *mut c_void);
-    type SignalWaitFn = unsafe extern "win64" fn(*mut c_void, *mut c_void, u64) -> HRESULT;
+    type ExecuteFn =
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, u32, *const *mut c_void));
+    type SignalWaitFn =
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, *mut c_void, u64) -> HRESULT);
     let execute = slot_fn!(q_raw, 10usize, ExecuteFn);
     let signal = slot_fn!(q_raw, 14usize, SignalWaitFn);
     let wait = slot_fn!(q_raw, 15usize, SignalWaitFn);
@@ -502,13 +510,17 @@ fn queue_object_stubs_do_not_dereference_or_write() {
     let qp = queue.as_void_ptr();
     let raw = unsafe { *(qp as *const *const usize) };
 
-    type GetPrivateDataFn =
-        unsafe extern "win64" fn(*mut c_void, *const GUID, *mut u32, *mut c_void) -> HRESULT;
-    type SetPrivateDataFn =
-        unsafe extern "win64" fn(*mut c_void, *const GUID, u32, *const c_void) -> HRESULT;
-    type SetPrivateDataInterfaceFn =
-        unsafe extern "win64" fn(*mut c_void, *const GUID, *const c_void) -> HRESULT;
-    type SetNameFn = unsafe extern "win64" fn(*mut c_void, *const u16) -> HRESULT;
+    type GetPrivateDataFn = nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, *const GUID, *mut u32, *mut c_void) -> HRESULT
+    );
+    type SetPrivateDataFn = nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, *const GUID, u32, *const c_void) -> HRESULT
+    );
+    type SetPrivateDataInterfaceFn = nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, *const GUID, *const c_void) -> HRESULT
+    );
+    type SetNameFn =
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, *const u16) -> HRESULT);
 
     let get_private_data = slot_fn!(raw, 3usize, GetPrivateDataFn);
     let set_private_data = slot_fn!(raw, 4usize, SetPrivateDataFn);
@@ -595,8 +607,9 @@ fn queue_get_device_stub_validates_out_pointer() {
     let qp = queue.as_void_ptr();
     let raw = unsafe { *(qp as *const *const usize) };
 
-    type GetDeviceFn =
-        unsafe extern "win64" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT;
+    type GetDeviceFn = nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT
+    );
     let get_device = slot_fn!(raw, 7usize, GetDeviceFn);
 
     assert_eq!(
@@ -646,30 +659,35 @@ fn queue_void_noops_ignore_arguments() {
     let qp = queue.as_void_ptr();
     let raw = unsafe { *(qp as *const *const usize) };
 
-    type UpdateTileMappingsFn = unsafe extern "win64" fn(
-        *mut c_void,
-        *mut c_void,
-        u32,
-        *const c_void,
-        *const c_void,
-        *mut c_void,
-        u32,
-        *const c_void,
-        *const c_void,
-        *const c_void,
-        u32,
+    type UpdateTileMappingsFn = nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            *mut c_void,
+            *mut c_void,
+            u32,
+            *const c_void,
+            *const c_void,
+            *mut c_void,
+            u32,
+            *const c_void,
+            *const c_void,
+            *const c_void,
+            u32,
+        )
     );
-    type CopyTileMappingsFn = unsafe extern "win64" fn(
-        *mut c_void,
-        *mut c_void,
-        *const c_void,
-        *mut c_void,
-        *const c_void,
-        *const c_void,
-        u32,
+    type CopyTileMappingsFn = nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            *mut c_void,
+            *mut c_void,
+            *const c_void,
+            *mut c_void,
+            *const c_void,
+            *const c_void,
+            u32,
+        )
     );
-    type MarkerEventFn = unsafe extern "win64" fn(*mut c_void, u32, *const c_void, u32);
-    type EndEventFn = unsafe extern "win64" fn(*mut c_void);
+    type MarkerEventFn =
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, u32, *const c_void, u32));
+    type EndEventFn = nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void));
 
     let update = slot_fn!(raw, 8usize, UpdateTileMappingsFn);
     let copy = slot_fn!(raw, 9usize, CopyTileMappingsFn);
@@ -771,9 +789,10 @@ fn queue_timestamp_frequency_and_clock_calibration() {
     let qp = queue.as_void_ptr();
     let raw = unsafe { *(qp as *const *const usize) };
 
-    type GetTimestampFrequencyFn = unsafe extern "win64" fn(*mut c_void, *mut u64) -> HRESULT;
+    type GetTimestampFrequencyFn =
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, *mut u64) -> HRESULT);
     type GetClockCalibrationFn =
-        unsafe extern "win64" fn(*mut c_void, *mut u64, *mut u64) -> HRESULT;
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, *mut u64, *mut u64) -> HRESULT);
     let get_frequency = slot_fn!(raw, 16usize, GetTimestampFrequencyFn);
     let get_calibration = slot_fn!(raw, 17usize, GetClockCalibrationFn);
 
@@ -935,7 +954,8 @@ fn queue_discovery_tail_is_safe_e_notimpl() {
     let q_obj = unsafe { &*(qp as *const ID3D12CommandQueue) };
     let q_vt = unsafe { &*q_obj.vtbl };
 
-    type TailFn = unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> i32;
+    type TailFn =
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> i32);
     let mut guard = [0xA5u8; 32];
     let guard_before = guard;
     let guard_ptr = guard.as_mut_ptr();
@@ -1002,7 +1022,8 @@ fn queue_trace_child_mode() {
     let queue = create_test_queue();
     let qp = queue.as_void_ptr();
     let raw = unsafe { *(qp as *const *const usize) };
-    type TailFn = unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> i32;
+    type TailFn =
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> i32);
 
     // Invoke every discovery slot once with deterministic arguments; repeat slot 19 to
     // verify first-hit suppression. Slot 32 is bound to PresentX (a1=96 is out of range,
@@ -1212,7 +1233,8 @@ fn xbox_queue_slot18_writes_only_eight_bytes_preserving_adjacent_sentinel() {
     let raw = unsafe { *(qp as *const *const usize) };
     let header_before = unsafe { *(qp as *const usize) };
 
-    type GetTimestampFrequencyFn = unsafe extern "win64" fn(*mut c_void, *mut u64) -> HRESULT;
+    type GetTimestampFrequencyFn =
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, *mut u64) -> HRESULT);
     let get_freq = slot_fn!(raw, 18usize, GetTimestampFrequencyFn);
 
     let mut out = [0u64, 0xDEAD_BEEF_CAFE_BABE];
@@ -1241,7 +1263,7 @@ fn xbox_queue_slot19_clock_calibration_writes_both_timestamps() {
     let raw = unsafe { *(qp as *const *const usize) };
 
     type GetClockCalibrationFn =
-        unsafe extern "win64" fn(*mut c_void, *mut u64, *mut u64) -> HRESULT;
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, *mut u64, *mut u64) -> HRESULT);
     let get_cal = slot_fn!(raw, 19usize, GetClockCalibrationFn);
 
     let mut gpu1 = 0x1111_1111_1111_1111u64;
@@ -1294,8 +1316,9 @@ fn xbox_queue_slot20_get_desc_dual_convention_sret_and_refusals() {
     let header_before = unsafe { *(qp as *const usize) };
     let header2_before = unsafe { *(qp2 as *const usize) };
 
-    type GetDescFn =
-        unsafe extern "win64" fn(*mut c_void, *mut c_void) -> *mut D3D12_COMMAND_QUEUE_DESC;
+    type GetDescFn = nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, *mut c_void) -> *mut D3D12_COMMAND_QUEUE_DESC
+    );
     let get_desc = slot_fn!(raw, 20usize, GetDescFn);
 
     let sentinel = D3D12_COMMAND_QUEUE_DESC {
@@ -1352,7 +1375,8 @@ fn xbox_queue_unbound_tail_returns_notimpl_safely() {
     let queue = create_xbox_test_queue(non_default_desc());
     let qp = queue.as_void_ptr();
     let raw = unsafe { *(qp as *const *const usize) };
-    type TailFn = unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> i32;
+    type TailFn =
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> i32);
 
     let mut guard = [0xA5u8; 32];
     let guard_before = guard;
@@ -1388,7 +1412,8 @@ fn xbox_queue_suspend_x_and_resume_x_validate_active_queue() {
     let queue = create_xbox_test_queue(non_default_desc());
     let qp = queue.as_void_ptr();
     let raw = unsafe { *(qp as *const *const usize) };
-    type TailFn = unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> i32;
+    type TailFn =
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> i32);
 
     let suspend_x = slot_fn!(raw, 23usize, TailFn);
     let resume_x = slot_fn!(raw, 24usize, TailFn);
@@ -1452,8 +1477,9 @@ fn xbox_queue_signal_and_wait_slots_16_17() {
     );
     assert!(!fence_ptr.is_null());
 
-    type SignalWaitFn = unsafe extern "win64" fn(*mut c_void, *mut c_void, u64) -> HRESULT;
-    type GetCompletedValueFn = unsafe extern "win64" fn(*mut c_void) -> u64;
+    type SignalWaitFn =
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, *mut c_void, u64) -> HRESULT);
+    type GetCompletedValueFn = nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void) -> u64);
     let signal = slot_fn!(q_raw, XBOX_QUEUE_SIGNAL_SLOT as usize, SignalWaitFn);
     let wait = slot_fn!(q_raw, XBOX_QUEUE_WAIT_SLOT as usize, SignalWaitFn);
     let fence_raw = unsafe { *(fence_ptr as *const *const usize) };
@@ -1505,10 +1531,12 @@ fn xbox_queue_execute_command_lists_x_slot_35() {
     let qp = queue.as_void_ptr();
     let q_raw = unsafe { *(qp as *const *const usize) };
 
-    type ExecuteCommandListsXFn =
-        unsafe extern "win64" fn(*mut c_void, u32, *const *mut c_void, u64, u32) -> HRESULT;
-    type SignalWaitFn = unsafe extern "win64" fn(*mut c_void, *mut c_void, u64) -> HRESULT;
-    type GetCompletedValueFn = unsafe extern "win64" fn(*mut c_void) -> u64;
+    type ExecuteCommandListsXFn = nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, u32, *const *mut c_void, u64, u32) -> HRESULT
+    );
+    type SignalWaitFn =
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, *mut c_void, u64) -> HRESULT);
+    type GetCompletedValueFn = nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void) -> u64);
     let exec_x = slot_fn!(
         q_raw,
         XBOX_QUEUE_EXECUTE_COMMAND_LISTS_X_SLOT as usize,
@@ -1635,8 +1663,9 @@ fn xbox_queue_execute_command_lists_x_trace_child_mode() {
     let qp = queue.as_void_ptr();
     let q_raw = unsafe { *(qp as *const *const usize) };
 
-    type ExecuteCommandListsXFn =
-        unsafe extern "win64" fn(*mut c_void, u32, *const *mut c_void, u64, u32) -> HRESULT;
+    type ExecuteCommandListsXFn = nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, u32, *const *mut c_void, u64, u32) -> HRESULT
+    );
     let exec_x = slot_fn!(
         q_raw,
         XBOX_QUEUE_EXECUTE_COMMAND_LISTS_X_SLOT as usize,
@@ -1780,10 +1809,12 @@ fn windows_queue_slots_16_17_35_remain_unchanged() {
     let qp = queue.as_void_ptr();
     let raw = unsafe { *(qp as *const *const usize) };
 
-    type GetTimestampFrequencyFn = unsafe extern "win64" fn(*mut c_void, *mut u64) -> HRESULT;
+    type GetTimestampFrequencyFn =
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, *mut u64) -> HRESULT);
     type GetClockCalibrationFn =
-        unsafe extern "win64" fn(*mut c_void, *mut u64, *mut u64) -> HRESULT;
-    type TailFn = unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> i32;
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, *mut u64, *mut u64) -> HRESULT);
+    type TailFn =
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> i32);
 
     let get_freq = slot_fn!(raw, 16usize, GetTimestampFrequencyFn);
     let get_cal = slot_fn!(raw, 17usize, GetClockCalibrationFn);
@@ -1813,19 +1844,24 @@ fn device_create_command_queue_selects_vtable_by_origin() {
     let ctx = D3D12RuntimeContext::new(host, Arc::new(FrameSink::new()), None);
     let _guard = ctx.enter();
     let desc = non_default_desc();
-    type GetTimestampFrequencyFn = unsafe extern "win64" fn(*mut c_void, *mut u64) -> HRESULT;
-    type CreateQueueFn = unsafe extern "win64" fn(
-        *mut c_void,
-        *const D3D12_COMMAND_QUEUE_DESC,
-        *const GUID,
-        *mut *mut c_void,
-    ) -> HRESULT;
-    type CreateQueueXFn = unsafe extern "win64" fn(
-        *mut c_void,
-        *const c_void,
-        *const GUID,
-        *mut *mut c_void,
-    ) -> HRESULT;
+    type GetTimestampFrequencyFn =
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, *mut u64) -> HRESULT);
+    type CreateQueueFn = nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            *mut c_void,
+            *const D3D12_COMMAND_QUEUE_DESC,
+            *const GUID,
+            *mut *mut c_void,
+        ) -> HRESULT
+    );
+    type CreateQueueXFn = nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            *mut c_void,
+            *const c_void,
+            *const GUID,
+            *mut *mut c_void,
+        ) -> HRESULT
+    );
 
     // Windows-origin device: CreateCommandQueue (slot 8) returns Windows-origin queue
     // (slot 16 = GetTimestampFrequency writing 8 bytes).

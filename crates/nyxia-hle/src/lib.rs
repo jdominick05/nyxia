@@ -1,5 +1,8 @@
 //! Clean-room PE32+ (AMD64) loader and Win64/kernel HLE over `nyxia-os` and `nyxia-vfs`.
 
+#[macro_use]
+mod guest_abi;
+
 pub mod audio_dsp;
 pub mod audit;
 pub mod dstorage;
@@ -33,7 +36,7 @@ pub use audit::{
     DllImportAudit, ImportedSymbolAudit, PeImportAudit, SymbolAuditStatus, VfsImportAudit,
     audit_pe_imports, audit_pe_imports_with_registry, audit_vfs_imports,
 };
-pub use error::{HleError, HleResult};
+pub use error::{HleError, HleResult, may_invoke_guest_callback, require_x86_64_guest_execution};
 pub use etw_crypt::register_etw_crypt_exports;
 pub use exception_dispatch::{
     EXCEPTION_ACCESS_VIOLATION, EXCEPTION_BREAKPOINT, EXCEPTION_CONTINUE_EXECUTION,

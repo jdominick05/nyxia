@@ -1,6 +1,7 @@
 //! Clean-room guest PE32+ runtime launcher, retail import diagnostics,
 //! and built-in D3D12 + GFX10.3 homebrew demo.
 
+use nyxia_hle::nyxia_guest_fn;
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::fs;
@@ -92,6 +93,7 @@ thread_local! {
         const { RefCell::new(None) };
 }
 
+nyxia_guest_fn! {
 extern "win64" fn guest_paced_sleep(ms: u32) {
     if ms != 16 {
         if ms > 0 {
@@ -127,6 +129,7 @@ extern "win64" fn guest_paced_sleep(ms: u32) {
     if !handled && ms > 0 {
         std::thread::sleep(Duration::from_millis(u64::from(ms)));
     }
+}
 }
 
 pub const DEMO_WIDTH: u32 = 256;
@@ -2406,6 +2409,7 @@ fn build_homebrew_szvd(dest_szvd: &Path) -> Result<()> {
 mod tests {
     use super::*;
     use nyxia_d3d12::shader::ShaderCache;
+    use nyxia_hle::nyxia_guest_fn_ptr;
 
     #[test]
     fn homebrew_nyxs_compiles_to_spirv_cleanly() {
@@ -2490,6 +2494,7 @@ mod tests {
         assert!(query(reserved).is_some());
     }
 
+    #[cfg(target_arch = "x86_64")]
     #[test]
     fn homebrew_pe_executes_on_mock_host() {
         use gantry_host_api::mock::MockHost;
@@ -2556,20 +2561,24 @@ mod tests {
         });
     }
 
+    nyxia_guest_fn! {
     unsafe extern "win64" fn app_test_alloc_hook(size: usize, attributes: u64) -> *mut c_void {
-        APP_HOOK_STATE.with(|cell| {
-            let mut state = cell.borrow_mut();
-            state.alloc_calls.push((size, attributes));
-            state.alloc_result as *mut c_void
-        })
+            APP_HOOK_STATE.with(|cell| {
+                let mut state = cell.borrow_mut();
+                state.alloc_calls.push((size, attributes));
+                state.alloc_result as *mut c_void
+            })
+        }
     }
 
+    nyxia_guest_fn! {
     unsafe extern "win64" fn app_test_free_hook(address: *mut c_void, attributes: u64) {
-        APP_HOOK_STATE.with(|cell| {
-            cell.borrow_mut()
-                .free_calls
-                .push((address as usize, attributes));
-        });
+            APP_HOOK_STATE.with(|cell| {
+                cell.borrow_mut()
+                    .free_calls
+                    .push((address as usize, attributes));
+            });
+        }
     }
 
     fn app_test_reset(alloc_result: usize) {
@@ -2804,16 +2813,18 @@ mod tests {
         assert_eq!(dev_hr, 0);
         assert!(!dev_ptr.is_null());
 
-        type AppSlot27Fn = unsafe extern "win64" fn(
-            *mut c_void,
-            *const nyxia_d3d12::types::D3D12_HEAP_PROPERTIES,
-            u32,
-            *const nyxia_d3d12::types::D3D12_RESOURCE_DESC,
-            u32,
-            *const c_void,
-            *const nyxia_d3d12::com::GUID,
-            *mut *mut c_void,
-        ) -> i32;
+        type AppSlot27Fn = nyxia_guest_fn_ptr!(
+            unsafe extern "win64" fn(
+                *mut c_void,
+                *const nyxia_d3d12::types::D3D12_HEAP_PROPERTIES,
+                u32,
+                *const nyxia_d3d12::types::D3D12_RESOURCE_DESC,
+                u32,
+                *const c_void,
+                *const nyxia_d3d12::com::GUID,
+                *mut *mut c_void,
+            ) -> i32
+        );
         let vtbl = unsafe { *(dev_ptr as *const *const usize) };
         let raw_slot27 = unsafe { *vtbl.add(27) };
         let slot27: AppSlot27Fn = unsafe { std::mem::transmute(raw_slot27) };
